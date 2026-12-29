@@ -126,8 +126,15 @@ fn open_audit_log(path: &Path) -> CliResult<File> {
     opts.create(true).append(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    opts.open(path)
-        .map_err(|e| CliError::io(&format!("could not open MCP audit log \"{}\"", path.display()), &e))
+    let file = opts.open(path)
+        .map_err(|e| CliError::io(&format!("could not open MCP audit log \"{}\"", path.display()), &e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| CliError::io(&format!("could not chmod 0600 MCP audit log \"{}\"", path.display()), &e))?;
+    }
+    Ok(file)
 }
 
 fn append_audit_entry(
@@ -195,18 +202,15 @@ fn read_bounded_line<R: BufRead>(
 ) -> io::Result<Option<bool>> {
     use std::io::Read as _;
     buf.clear();
-    let limit = max_bytes.saturating_add(1) as u64;
-    let n = reader.take(limit).read_line(buf)?;
+    let mut raw = Vec::new();
+    let n = reader.take(max_bytes.saturating_add(1) as u64).read_until(b'\n', &mut raw)?;
     if n == 0 {
         return Ok(None);
     }
-    if buf.len() > max_bytes && !buf.ends_with('\n') {
-        // Discard the rest of the oversized line without buffering it.
+    if raw.len() > max_bytes && !raw.ends_with(b"\n") {
         loop {
             let chunk = reader.fill_buf()?;
-            if chunk.is_empty() {
-                break;
-            }
+            if chunk.is_empty() { break; }
             if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
                 reader.consume(pos + 1);
                 break;
@@ -214,9 +218,9 @@ fn read_bounded_line<R: BufRead>(
             let len = chunk.len();
             reader.consume(len);
         }
-        buf.clear();
         return Ok(Some(false));
     }
+    *buf = String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Some(true))
 }
 
@@ -845,313 +849,108 @@ fn create_safety_snapshot(db: &Database, branch: &str, allow_reuse: bool) -> Res
     Ok(Some(label))
 }
 
-const FORBIDDEN_READ_ONLY_TOKENS: &[&str] = &[
+const BRANCH_MUTATION_FNS: &[&str] = &[
+    "pgarbor_create_branch", "pgarbor_create_branch_at", "pgarbor_delete_branch",
+    "pgarbor_reset_branch", "pgarbor_reset_branch_to_snapshot", "pgarbor_rewind_branch",
+    "pgarbor_rename_branch", "pgarbor_create_snapshot",
+];
+
+const FORBIDDEN_READ_ONLY_KEYWORDS: &[&str] = &[
     "insert", "update", "delete", "merge", "drop", "create", "alter", "truncate", "copy",
     "grant", "revoke", "do", "call", "set", "reset", "vacuum", "analyze", "reindex",
     "lock", "into", "commit", "rollback", "begin", "savepoint", "prepare", "execute",
     "deallocate", "discard", "load", "listen", "notify", "unlisten", "cluster",
     "checkpoint", "refresh", "reassign", "abort",
-    // Mutating / side-effecting SQL functions callable from SELECT / WHERE.
-    "set_config", "pgarbor_delete_branch", "pgarbor_reset_branch", "pgarbor_rename_branch",
-    "pgarbor_create_branch", "nextval", "setval", "lo_unlink",
-    "pg_create_logical_replication_slot", "pg_terminate_backend",
 ];
 
-/// Conservative single-statement checker sharing the same lexer rules as [`is_read_only_sql`].
-/// Allows an optional trailing semicolon followed only by whitespace/comments.
-fn is_single_statement_sql(sql: &str) -> bool {
+const FORBIDDEN_READ_ONLY_FUNCTIONS: &[&str] = &[
+    "set_config", "pgarbor_delete_branch", "pgarbor_reset_branch", "pgarbor_rename_branch",
+    "pgarbor_create_branch", "pgarbor_create_branch_at", "pgarbor_reset_branch_to_snapshot",
+    "pgarbor_rewind_branch", "pgarbor_create_snapshot", "pgarbor_read_csv", "pgarbor_read_jsonl",
+    "pgarbor_file_schema", "pg_read_file", "pg_read_binary_file", "pg_ls_dir",
+    "pg_advisory_lock", "pg_advisory_xact_lock", "pg_try_advisory_lock", "pg_try_advisory_xact_lock",
+    "pg_cancel_backend", "pg_terminate_backend", "pg_create_logical_replication_slot",
+    "nextval", "setval", "lo_import", "lo_export", "lo_create", "lo_unlink", "pg_stat_reset",
+];
+
+enum SqlScanTok { Word(String), Ident(String), Semi }
+
+/// Tokenize SQL handling comments, `''`/`E'...'`/`$tag$` strings, and unquoted `"..."` identifiers.
+/// Returns `Err(reason)` on unterminated comments, strings, or quoted identifiers.
+fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlScanTok>, &'static str> {
     let bytes = sql.as_bytes();
-    let mut i = 0usize;
-    let mut saw_semi = false;
+    let (mut i, mut out) = (0usize, Vec::new());
     while i < bytes.len() {
         let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
+        if b.is_ascii_whitespace() { i += 1; continue; }
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
+            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
             continue;
         }
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             let mut depth = 1usize;
             while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') { depth += 1; i += 2; }
+                else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') { depth -= 1; i += 2; }
+                else { i += 1; }
             }
-            if depth != 0 {
-                return false;
-            }
+            if depth != 0 { return Err("unterminated block comment"); }
             continue;
         }
-        if saw_semi {
-            return false;
-        }
-        if b == b';' {
-            saw_semi = true;
-            i += 1;
-            continue;
-        }
+        if b == b';' { out.push(SqlScanTok::Semi); i += 1; continue; }
         if (b == b'E' || b == b'e') && bytes.get(i + 1) == Some(&b'\'') {
             i += 2;
             let mut closed = false;
             while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = i.saturating_add(2);
-                } else if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
+                if bytes[i] == b'\\' { i = i.saturating_add(2); }
+                else if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') { i += 2; }
+                    else { i += 1; closed = true; break; }
+                } else { i += 1; }
             }
-            if !closed {
-                return false;
-            }
+            if !closed { return Err("unterminated escape string literal"); }
             continue;
         }
-        if b == b'\'' || b == b'"' {
-            let quote = b;
-            i += 1;
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == quote {
-                    if bytes.get(i + 1) == Some(&quote) {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if !closed {
-                return false;
-            }
-            continue;
-        }
-        if b == b'$' {
-            let mut end = i + 1;
-            let valid_start = end < bytes.len()
-                && (bytes[end] == b'$' || bytes[end].is_ascii_alphabetic() || bytes[end] == b'_');
-            if valid_start {
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
-                    end += 1;
-                }
-                if end < bytes.len() && bytes[end] == b'$' {
-                    let delim = &bytes[i..=end];
-                    let mut search = end + 1;
-                    let mut found = None;
-                    while search + delim.len() <= bytes.len() {
-                        if &bytes[search..search + delim.len()] == delim {
-                            found = Some(search + delim.len());
-                            break;
-                        }
-                        search += 1;
-                    }
-                    let Some(next_i) = found else {
-                        return false;
-                    };
-                    i = next_i;
-                    continue;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Conservative SQL read-only classifier handling line comments, nested block comments,
-/// single-quoted strings (`''` and `E'...'` escapes), double-quoted identifiers, and `$tag$...$tag$`
-/// dollar-quoted strings. Returns `false` if any statement may mutate data, schema, or session state.
-pub fn is_read_only_sql(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    let mut i = 0usize;
-    let mut stmt_tokens: Vec<String> = Vec::new();
-
-    let check_stmt = |tokens: &[String]| -> bool {
-        if tokens.is_empty() {
-            return true;
-        }
-        let first = tokens[0].as_str();
-        if !matches!(first, "select" | "with" | "values" | "table" | "show" | "explain") {
-            return false;
-        }
-        for (idx, tok) in tokens.iter().enumerate() {
-            let s = tok.as_str();
-            if FORBIDDEN_READ_ONLY_TOKENS.contains(&s) {
-                return false;
-            }
-            if s == "share" {
-                let prev = idx.checked_sub(1).and_then(|p| tokens.get(p)).map(String::as_str);
-                if matches!(prev, Some("for" | "key")) {
-                    return false;
-                }
-            }
-        }
-        true
-    };
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        // Whitespace.
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        // Line comment `-- ...`.
-        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
-        }
-        // Nested block comment `/* ... */`.
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            if depth != 0 {
-                return false;
-            }
-            continue;
-        }
-        // Statement separator.
-        if b == b';' {
-            if !check_stmt(&stmt_tokens) {
-                return false;
-            }
-            stmt_tokens.clear();
-            i += 1;
-            continue;
-        }
-        // Escape string literal `E'...'` / `e'...'`.
-        if (b == b'E' || b == b'e') && bytes.get(i + 1) == Some(&b'\'') {
-            i += 2;
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = i.saturating_add(2);
-                } else if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if !closed {
-                return false;
-            }
-            continue;
-        }
-        // Single-quoted string literal `'...'`.
         if b == b'\'' {
             i += 1;
             let mut closed = false;
             while i < bytes.len() {
                 if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
+                    if bytes.get(i + 1) == Some(&b'\'') { i += 2; }
+                    else { i += 1; closed = true; break; }
+                } else { i += 1; }
             }
-            if !closed {
-                return false;
-            }
+            if !closed { return Err("unterminated string literal"); }
             continue;
         }
-        // Double-quoted identifier `"..."` (never treated as a SQL keyword).
         if b == b'"' {
             i += 1;
-            let mut closed = false;
+            let (mut raw, mut closed) = (Vec::new(), false);
             while i < bytes.len() {
                 if bytes[i] == b'"' {
-                    if bytes.get(i + 1) == Some(&b'"') {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
+                    if bytes.get(i + 1) == Some(&b'"') { raw.push(b'"'); i += 2; }
+                    else { i += 1; closed = true; break; }
+                } else { raw.push(bytes[i]); i += 1; }
             }
-            if !closed {
-                return false;
-            }
+            if !closed { return Err("unterminated quoted identifier"); }
+            out.push(SqlScanTok::Ident(String::from_utf8_lossy(&raw).to_ascii_lowercase()));
             continue;
         }
-        // Dollar-quoted string `$tag$...$tag$`.
         if b == b'$' {
             let mut end = i + 1;
-            let valid_start = end < bytes.len()
-                && (bytes[end] == b'$' || bytes[end].is_ascii_alphabetic() || bytes[end] == b'_');
-            if valid_start {
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
-                    end += 1;
-                }
+            if end < bytes.len() && (bytes[end] == b'$' || bytes[end].is_ascii_alphabetic() || bytes[end] == b'_') {
+                while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') { end += 1; }
                 if end < bytes.len() && bytes[end] == b'$' {
                     let delim = &bytes[i..=end];
                     let mut search = end + 1;
-                    let mut found = None;
-                    while search + delim.len() <= bytes.len() {
-                        if &bytes[search..search + delim.len()] == delim {
-                            found = Some(search + delim.len());
-                            break;
-                        }
+                    let found = loop {
+                        if search + delim.len() > bytes.len() { break None; }
+                        if &bytes[search..search + delim.len()] == delim { break Some(search + delim.len()); }
                         search += 1;
-                    }
-                    let Some(next_i) = found else {
-                        return false;
                     };
+                    let Some(next_i) = found else { return Err("unterminated dollar-quoted string"); };
                     i = next_i;
                     continue;
                 }
@@ -1159,23 +958,97 @@ pub fn is_read_only_sql(sql: &str) -> bool {
             i += 1;
             continue;
         }
-        // Unquoted identifier / keyword.
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
-                i += 1;
-            }
-            let word = String::from_utf8_lossy(&bytes[start..i]).to_ascii_lowercase();
-            stmt_tokens.push(word);
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') { i += 1; }
+            out.push(SqlScanTok::Word(String::from_utf8_lossy(&bytes[start..i]).to_ascii_lowercase()));
             continue;
         }
-        // Skip parentheses/punctuation/digits (leading `(` before `SELECT` is fine).
         i += 1;
     }
+    Ok(out)
+}
 
+fn contains_branch_mutation_sql(sql: &str) -> bool {
+    match scan_sql_tokens(sql) {
+        Err(_) => false,
+        Ok(toks) => toks.iter().any(|t| match t {
+            SqlScanTok::Word(w) | SqlScanTok::Ident(w) => BRANCH_MUTATION_FNS.contains(&w.as_str()),
+            SqlScanTok::Semi => false,
+        }),
+    }
+}
+
+fn has_any_protected_branch(db: &Database, config: &McpConfig) -> bool {
+    if !config.protected_branches.is_empty() { return true; }
+    let mgr = db.engine().branches();
+    let default_id = mgr.default_branch().ok().flatten().map(|d| d.id);
+    mgr.list(false).ok().is_some_and(|list| {
+        list.iter().any(|b| default_id == Some(b.id) || mgr.is_protected(&b.id).unwrap_or(false))
+    })
+}
+
+fn branch_mutation_blocked_error(msg: &str) -> Value {
+    tool_err(json!({
+        "error": msg,
+        "sqlstate": SqlState::READ_ONLY_SQL_TRANSACTION.code(),
+        "protected": true
+    }))
+}
+
+/// Conservative single-statement checker sharing the same lexer rules as [`is_read_only_sql`].
+/// Allows an optional trailing semicolon followed only by whitespace/comments.
+fn is_single_statement_sql(sql: &str) -> bool {
+    let Ok(tokens) = scan_sql_tokens(sql) else { return false };
+    let mut saw_semi = false;
+    for tok in tokens {
+        if saw_semi { return false; }
+        if matches!(tok, SqlScanTok::Semi) { saw_semi = true; }
+    }
+    true
+}
+
+/// Conservative SQL read-only classifier handling line comments, nested block comments,
+/// single-quoted strings (`''` and `E'...'` escapes), unquoted double-quoted identifiers,
+/// and `$tag$...$tag$` dollar-quoted strings. Returns `false` if any statement may mutate
+/// data, schema, or session state.
+pub fn is_read_only_sql(sql: &str) -> bool {
+    let Ok(tokens) = scan_sql_tokens(sql) else { return false };
+    let mut stmt_tokens: Vec<&SqlScanTok> = Vec::new();
+    let check_stmt = |toks: &[&SqlScanTok]| -> bool {
+        let Some(first) = toks.first() else { return true };
+        let SqlScanTok::Word(f) = first else { return false };
+        if !matches!(f.as_str(), "select" | "with" | "values" | "table" | "show" | "explain") { return false; }
+        for (idx, tok) in toks.iter().enumerate() {
+            match tok {
+                SqlScanTok::Ident(id) => {
+                    if FORBIDDEN_READ_ONLY_FUNCTIONS.contains(&id.as_str()) { return false; }
+                }
+                SqlScanTok::Word(w) => {
+                    let s = w.as_str();
+                    if FORBIDDEN_READ_ONLY_KEYWORDS.contains(&s) || FORBIDDEN_READ_ONLY_FUNCTIONS.contains(&s) {
+                        return false;
+                    }
+                    if s == "share" {
+                        if let Some(SqlScanTok::Word(prev)) = idx.checked_sub(1).and_then(|p| toks.get(p)) {
+                            if matches!(prev.as_str(), "for" | "key") { return false; }
+                        }
+                    }
+                }
+                SqlScanTok::Semi => {}
+            }
+        }
+        true
+    };
+    for tok in &tokens {
+        if matches!(tok, SqlScanTok::Semi) {
+            if !check_stmt(&stmt_tokens) { return false; }
+            stmt_tokens.clear();
+        } else {
+            stmt_tokens.push(tok);
+        }
+    }
     check_stmt(&stmt_tokens)
 }
 
@@ -1256,6 +1129,17 @@ fn call_query(
     let confirm_protected = opt_bool(args, "confirm_protected")?;
     let sql_ro = is_read_only_sql(sql);
     let is_protected = branch_is_protected(db, config, branch);
+
+    if !config.read_only
+        && !config.allow_protected_writes
+        && !confirm_protected
+        && contains_branch_mutation_sql(sql)
+        && has_any_protected_branch(db, config)
+    {
+        return Ok(branch_mutation_blocked_error(
+            "database-wide pgarbor_* branch-mutation SQL refused while protected branches exist",
+        ));
+    }
 
     if !config.read_only
         && !sql_ro
@@ -1527,6 +1411,17 @@ fn call_explain(
     let is_protected = branch_is_protected(db, config, branch);
 
     if !config.read_only
+        && analyze
+        && !config.allow_protected_writes
+        && !confirm_protected
+        && contains_branch_mutation_sql(sql)
+        && has_any_protected_branch(db, config)
+    {
+        return Ok(branch_mutation_blocked_error(
+            "database-wide pgarbor_* branch-mutation SQL refused while protected branches exist",
+        ));
+    }
+    if !config.read_only
         && mutates
         && is_protected
         && !config.allow_protected_writes
@@ -1739,145 +1634,32 @@ fn validate_read_only_filter(filter: &str) -> Result<(), PgError> {
             "filter must be a single read-only SQL WHERE predicate without semicolons or comments",
         ));
     }
-    let bytes = filter.as_bytes();
-    let mut i = 0usize;
-    let check_word = |word: &str| -> Result<(), PgError> {
-        let lower = word.to_ascii_lowercase();
-        if FORBIDDEN_READ_ONLY_TOKENS.contains(&lower.as_str()) {
-            return Err(PgError::new(
-                SqlState::READ_ONLY_SQL_TRANSACTION,
-                format!("forbidden keyword \"{word}\" in read-only vector search filter"),
-            ));
-        }
-        Ok(())
-    };
-    while i < bytes.len() {
-        let b = bytes[i];
-        // Escape string literal `E'...'` / `e'...'`.
-        if (b == b'E' || b == b'e') && bytes.get(i + 1) == Some(&b'\'') {
-            i += 2;
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    i = i.saturating_add(2);
-                } else if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
+    let tokens = scan_sql_tokens(filter).map_err(|msg| PgError::new(SqlState::SYNTAX_ERROR, format!("{msg} in filter")))?;
+    for tok in tokens {
+        match tok {
+            SqlScanTok::Word(w) => {
+                if FORBIDDEN_READ_ONLY_KEYWORDS.contains(&w.as_str()) || FORBIDDEN_READ_ONLY_FUNCTIONS.contains(&w.as_str()) {
+                    return Err(PgError::new(
+                        SqlState::READ_ONLY_SQL_TRANSACTION,
+                        format!("forbidden keyword \"{w}\" in read-only vector search filter"),
+                    ));
                 }
             }
-            if !closed {
+            SqlScanTok::Ident(id) => {
+                if FORBIDDEN_READ_ONLY_FUNCTIONS.contains(&id.as_str()) {
+                    return Err(PgError::new(
+                        SqlState::READ_ONLY_SQL_TRANSACTION,
+                        format!("forbidden function \"{id}\" in read-only vector search filter"),
+                    ));
+                }
+            }
+            SqlScanTok::Semi => {
                 return Err(PgError::new(
-                    SqlState::SYNTAX_ERROR,
-                    "unterminated escape string literal in filter",
+                    SqlState::READ_ONLY_SQL_TRANSACTION,
+                    "filter must be a single read-only SQL WHERE predicate without semicolons or comments",
                 ));
             }
-            continue;
         }
-        // Single-quoted string literal `'...'`.
-        if b == b'\'' {
-            i += 1;
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if !closed {
-                return Err(PgError::new(
-                    SqlState::SYNTAX_ERROR,
-                    "unterminated string literal in filter",
-                ));
-            }
-            continue;
-        }
-        // Double-quoted identifier `"..."`.
-        if b == b'"' {
-            i += 1;
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if bytes.get(i + 1) == Some(&b'"') {
-                        i += 2;
-                    } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-            if !closed {
-                return Err(PgError::new(
-                    SqlState::SYNTAX_ERROR,
-                    "unterminated quoted identifier in filter",
-                ));
-            }
-            continue;
-        }
-        // Dollar-quoted string `$tag$...$tag$`.
-        if b == b'$' {
-            let mut end = i + 1;
-            let valid_start = end < bytes.len()
-                && (bytes[end] == b'$' || bytes[end].is_ascii_alphabetic() || bytes[end] == b'_');
-            if valid_start {
-                while end < bytes.len()
-                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
-                {
-                    end += 1;
-                }
-                if end < bytes.len() && bytes[end] == b'$' {
-                    let delim = &bytes[i..=end];
-                    let mut search = end + 1;
-                    let mut found = None;
-                    while search + delim.len() <= bytes.len() {
-                        if &bytes[search..search + delim.len()] == delim {
-                            found = Some(search + delim.len());
-                            break;
-                        }
-                        search += 1;
-                    }
-                    let Some(next_i) = found else {
-                        return Err(PgError::new(
-                            SqlState::SYNTAX_ERROR,
-                            "unterminated dollar-quoted string in filter",
-                        ));
-                    };
-                    i = next_i;
-                    continue;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        // Unquoted identifier / keyword.
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
-                i += 1;
-            }
-            check_word(&filter[start..i])?;
-            continue;
-        }
-        i += 1;
     }
     Ok(())
 }
@@ -2139,6 +1921,11 @@ fn call_branch_ephemeral_query(
             "ephemeral branch query is not permitted in read-only mode",
         ))));
     }
+    if contains_branch_mutation_sql(sql) {
+        return Ok(branch_mutation_blocked_error(
+            "pgarbor_* branch-mutation SQL is not permitted in ephemeral branch queries",
+        ));
+    }
 
     let seq = EPHEMERAL_BRANCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let scratch = format!("__mcp_ephemeral_{}_{}", std::process::id(), seq);
@@ -2278,6 +2065,11 @@ fn call_migration_dry_run(
             SqlState::READ_ONLY_SQL_TRANSACTION,
             "migration dry run is not permitted in read-only mode",
         ))));
+    }
+    if contains_branch_mutation_sql(sql) {
+        return Ok(branch_mutation_blocked_error(
+            "pgarbor_* branch-mutation SQL is not permitted in migration dry runs",
+        ));
     }
 
     let seq = EPHEMERAL_BRANCH_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -3629,8 +3421,27 @@ fn merge_codex_toml(existing: &str, bin: &str, mcp_args: &[String], path: &Path)
     Ok(merged)
 }
 
+fn atomic_write_file(path: &Path, content: &str) -> CliResult<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let seq = EPHEMERAL_BRANCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
+    let tmp = dir.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)
+        .map_err(|e| CliError::io(&format!("could not create temp file \"{}\"", tmp.display()), &e))?;
+    let write_res = f.write_all(content.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(CliError::io(&format!("could not write temp file \"{}\"", tmp.display()), &e));
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        CliError::io(&format!("could not replace \"{}\"", path.display()), &e)
+    })
+}
+
 fn write_setup_target(target: &SetupTarget, bin: &str, mcp_args: &[String]) -> CliResult<()> {
-    if let Some(parent) = target.path.parent() {
+    if let Some(parent) = target.path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| {
             CliError::io(&format!("could not create directory \"{}\"", parent.display()), &e)
         })?;
@@ -3644,10 +3455,7 @@ fn write_setup_target(target: &SetupTarget, bin: &str, mcp_args: &[String]) -> C
             String::new()
         };
         let out = merge_codex_toml(&existing, bin, mcp_args, &target.path)?;
-        fs::write(&target.path, out).map_err(|e| {
-            CliError::io(&format!("could not write \"{}\"", target.path.display()), &e)
-        })?;
-        return Ok(());
+        return atomic_write_file(&target.path, &out);
     }
 
     let root_key = if target.client == "vscode" { "servers" } else { "mcpServers" };
@@ -3687,10 +3495,7 @@ fn write_setup_target(target: &SetupTarget, bin: &str, mcp_args: &[String]) -> C
     let mut out = serde_json::to_string_pretty(&root)
         .map_err(|e| CliError::internal(format!("JSON serialization failed: {e}")))?;
     out.push('\n');
-    fs::write(&target.path, out).map_err(|e| {
-        CliError::io(&format!("could not write \"{}\"", target.path.display()), &e)
-    })?;
-    Ok(())
+    atomic_write_file(&target.path, &out)
 }
 
 fn run_setup(ctx: &mut Ctx, args: &McpArgs, client: &str) -> CliResult<Exit> {
@@ -3819,6 +3624,23 @@ mod tests {
         assert!(!is_read_only_sql("SELECT lo_unlink(1)"));
         assert!(!is_read_only_sql("SELECT pg_create_logical_replication_slot('s', 'pgoutput')"));
         assert!(!is_read_only_sql("SELECT pg_terminate_backend(1)"));
+        for f in [
+            "pgarbor_create_branch_at('x','0/1')", "pgarbor_reset_branch_to_snapshot('x','s')",
+            "pgarbor_rewind_branch('x','0/1')", "pgarbor_create_snapshot('x','s')",
+            "pgarbor_read_csv('/etc/passwd')", "pgarbor_read_jsonl('/etc/passwd')",
+            "pgarbor_file_schema('/etc/passwd')", "pg_read_file('/etc/passwd')",
+            "pg_read_binary_file('/etc/passwd')", "pg_ls_dir('.')", "pg_advisory_lock(1)",
+            "pg_advisory_xact_lock(1)", "pg_try_advisory_lock(1)", "pg_try_advisory_xact_lock(1)",
+            "pg_cancel_backend(1)", "lo_import('/etc/passwd')", "lo_export(1,'/tmp/x')",
+            "lo_create(0)", "lo_unlink(1)", "pg_stat_reset()",
+        ] {
+            assert!(!is_read_only_sql(&format!("SELECT {f}")), "expected blocked: {f}");
+        }
+        assert!(!is_read_only_sql("SELECT \"pgarbor_delete_branch\"('main')"));
+        assert!(!is_read_only_sql("SELECT \"set_config\"('a','b',false)"));
+        assert!(contains_branch_mutation_sql("SELECT \"pgarbor_reset_branch\"('main','dev')"));
+        assert!(contains_branch_mutation_sql("SELECT \"pgarbor_create_branch_at\"('x','0/1')"));
+        assert!(!contains_branch_mutation_sql("SELECT 'pgarbor_delete_branch(''main'')'"));
     }
 
     #[test]
@@ -3867,6 +3689,8 @@ mod tests {
         assert!(validate_read_only_filter("note = $$unterminated").is_err());
         assert!(validate_read_only_filter("note = E'unterminated\\'").is_err());
         assert!(validate_read_only_filter("pgarbor_delete_branch('main') IS NOT NULL").is_err());
+        assert!(validate_read_only_filter("\"pgarbor_delete_branch\"('main') IS NOT NULL").is_err());
+        assert!(validate_read_only_filter("\"pg_read_file\"('/etc/passwd') IS NOT NULL").is_err());
         assert!(validate_read_only_filter("nextval('s') > 0").is_err());
     }
 
@@ -3879,6 +3703,11 @@ mod tests {
         assert_eq!(read_bounded_line(&mut cursor, &mut buf, 32).expect("read 2"), Some(true));
         assert_eq!(buf.trim(), "{\"ok\":true}");
         assert_eq!(read_bounded_line(&mut cursor, &mut buf, 32).expect("eof"), None);
+        // Oversized line split mid-UTF-8 codepoint must return Some(false), not InvalidData.
+        let utf8_over = format!("{}é{}\n", "a".repeat(31), "b".repeat(10));
+        let mut c2 = io::Cursor::new(utf8_over.into_bytes());
+        assert_eq!(read_bounded_line(&mut c2, &mut buf, 32).expect("utf8 boundary"), Some(false));
+        assert_eq!(read_bounded_line(&mut c2, &mut buf, 32).expect("utf8 eof"), None);
     }
 
     #[cfg(unix)]
@@ -3890,6 +3719,27 @@ mod tests {
         let _f = open_audit_log(&path).expect("open audit log");
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "expected 0600, got {:o}", mode);
+        // Existing world-readable file must also be tightened to 0600.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let _f2 = open_audit_log(&path).expect("reopen audit log");
+        assert_eq!(std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn cross_branch_mutation_guard_blocks_query_ephemeral_and_dry_run() {
+        let db = Database::in_memory().expect("db");
+        db.create_branch("dev", "main").expect("branch");
+        let cfg = McpConfig::new("dev", false);
+        let mut q = Map::new();
+        q.insert("branch".into(), json!("dev"));
+        q.insert("sql".into(), json!("SELECT \"pgarbor_delete_branch\"('main')"));
+        assert_eq!(call_query(&db, &cfg, &q).expect("query")["isError"], true);
+        let mut ep = Map::new();
+        ep.insert("from".into(), json!("dev"));
+        ep.insert("sql".into(), json!("SELECT pgarbor_reset_branch('main', 'dev')"));
+        assert_eq!(call_branch_ephemeral_query(&db, "dev", false, &ep).expect("eph")["isError"], true);
+        assert_eq!(call_migration_dry_run(&db, "dev", false, &ep).expect("dry")["isError"], true);
+        db.close().expect("close");
     }
 
     #[test]

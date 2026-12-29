@@ -57,7 +57,8 @@ export function splitSqlStatements(sql: string): SqlStatementSpan[] {
   let lastNonWsLine = 0;
   let lastNonWsCol = 0;
 
-  let inSingle = false;
+  let inSingleStart = false;
+  let escapeSingle = false;
   let inDouble = false;
   let inLineComment = false;
   let blockCommentDepth = 0;
@@ -129,14 +130,19 @@ export function splitSqlStatements(sql: string): SqlStatementSpan[] {
       continue;
     }
 
-    if (inSingle) {
+    if (inSingleStart) {
       markToken(i, line, col);
-      if (ch === "'" && next === "'") {
+      if (escapeSingle && ch === "\\" && i + 1 < sql.length) {
+        advance(1);
+        markToken(i, line, col);
+        advance(1);
+      } else if (ch === "'" && next === "'") {
         advance(1);
         markToken(i, line, col);
         advance(1);
       } else if (ch === "'") {
-        inSingle = false;
+        inSingleStart = false;
+        escapeSingle = false;
         advance(1);
       } else {
         advance(1);
@@ -171,8 +177,19 @@ export function splitSqlStatements(sql: string): SqlStatementSpan[] {
       continue;
     }
 
+    if ((ch === "E" || ch === "e") && next === "'") {
+      inSingleStart = true;
+      escapeSingle = true;
+      markToken(i, line, col);
+      advance(1);
+      markToken(i, line, col);
+      advance(1);
+      continue;
+    }
+
     if (ch === "'") {
-      inSingle = true;
+      inSingleStart = true;
+      escapeSingle = false;
       markToken(i, line, col);
       advance(1);
       continue;
@@ -236,6 +253,7 @@ function stripStringsAndComments(sql: string): string {
   let out = "";
   let i = 0;
   let inSingle = false;
+  let escapeSingle = false;
   let inDouble = false;
   let inLineComment = false;
   let blockDepth = 0;
@@ -282,11 +300,15 @@ function stripStringsAndComments(sql: string): string {
       continue;
     }
     if (inSingle) {
-      if (ch === "'" && next === "'") {
+      if (escapeSingle && ch === "\\" && i + 1 < sql.length) {
+        out += next === "\n" ? " \n" : "  ";
+        i += 2;
+      } else if (ch === "'" && next === "'") {
         out += "  ";
         i += 2;
       } else if (ch === "'") {
         inSingle = false;
+        escapeSingle = false;
         out += " ";
         i += 1;
       } else {
@@ -321,8 +343,16 @@ function stripStringsAndComments(sql: string): string {
       i += 2;
       continue;
     }
+    if ((ch === "E" || ch === "e") && next === "'") {
+      inSingle = true;
+      escapeSingle = true;
+      out += "  ";
+      i += 2;
+      continue;
+    }
     if (ch === "'") {
       inSingle = true;
+      escapeSingle = false;
       out += " ";
       i += 1;
       continue;

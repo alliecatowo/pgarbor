@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.PgarborCli = exports.PgarborCliError = exports.MCP_CLIENTS = void 0;
+exports.shellQuote = shellQuote;
 exports.buildStatusArgs = buildStatusArgs;
 exports.buildBranchListArgs = buildBranchListArgs;
 exports.buildBranchCreateArgs = buildBranchCreateArgs;
@@ -34,6 +35,29 @@ exports.MCP_CLIENTS = [
     "codex",
     "all"
 ];
+function utf8ByteLength(text) {
+    let bytes = 0;
+    for (let i = 0; i < text.length; i += 1) {
+        const code = text.charCodeAt(i);
+        if (code < 0x80) {
+            bytes += 1;
+        }
+        else if (code < 0x800) {
+            bytes += 2;
+        }
+        else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length && (text.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+            bytes += 4;
+            i += 1;
+        }
+        else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+function shellQuote(arg) {
+    return /^[A-Za-z0-9_./:=+-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`;
+}
 class PgarborCliError extends Error {
     kind;
     exitCode;
@@ -644,8 +668,10 @@ class PgarborCli {
                 let settled = false;
                 let stdout = "";
                 let stderr = "";
+                let totalBytes = 0;
                 let timedOut = false;
                 let overflowed = false;
+                let killTimer;
                 const child = (0, node_child_process_1.spawn)(this.binaryPath, args, {
                     cwd: this.cwd,
                     env: this.env,
@@ -653,32 +679,64 @@ class PgarborCli {
                     windowsHide: true,
                     stdio: ["pipe", "pipe", "pipe"]
                 });
+                const proc = child;
+                const terminateChild = () => {
+                    try {
+                        proc.kill("SIGTERM");
+                    }
+                    catch {
+                        // Process may already have exited.
+                    }
+                    if (!killTimer) {
+                        const handle = setTimeout(() => {
+                            if (proc.exitCode === null && proc.signalCode === null) {
+                                try {
+                                    proc.kill("SIGKILL");
+                                }
+                                catch {
+                                    // Ignore exit races.
+                                }
+                            }
+                        }, 250);
+                        handle.unref?.();
+                        killTimer = handle;
+                    }
+                };
+                const cleanupTimers = () => {
+                    clearTimeout(timer);
+                    if (killTimer) {
+                        clearTimeout(killTimer);
+                        killTimer = undefined;
+                    }
+                };
                 const finishError = (err) => {
                     if (settled) {
                         return;
                     }
                     settled = true;
-                    clearTimeout(timer);
+                    cleanupTimers();
                     reject(err);
                 };
                 const timer = setTimeout(() => {
                     timedOut = true;
-                    child.kill();
+                    terminateChild();
                 }, this.timeoutMs);
                 child.stdout?.setEncoding("utf8");
                 child.stderr?.setEncoding("utf8");
                 child.stdout?.on("data", (chunk) => {
                     stdout += chunk;
-                    if (stdout.length + stderr.length > this.maxBufferBytes) {
+                    totalBytes += utf8ByteLength(chunk);
+                    if (totalBytes > this.maxBufferBytes) {
                         overflowed = true;
-                        child.kill();
+                        terminateChild();
                     }
                 });
                 child.stderr?.on("data", (chunk) => {
                     stderr += chunk;
-                    if (stdout.length + stderr.length > this.maxBufferBytes) {
+                    totalBytes += utf8ByteLength(chunk);
+                    if (totalBytes > this.maxBufferBytes) {
                         overflowed = true;
-                        child.kill();
+                        terminateChild();
                     }
                 });
                 child.stdin?.on("error", () => {
@@ -692,13 +750,23 @@ class PgarborCli {
                         return;
                     }
                     settled = true;
-                    clearTimeout(timer);
+                    cleanupTimers();
                     if (timedOut) {
-                        reject(parseCliError(stderr, stdout, `pgarbor timed out after ${this.timeoutMs}ms`, code));
+                        reject(new PgarborCliError(`pgarbor timed out after ${this.timeoutMs}ms`, {
+                            kind: "timeout",
+                            exitCode: code,
+                            stderr,
+                            stdout
+                        }));
                         return;
                     }
                     if (overflowed) {
-                        reject(parseCliError(stderr, stdout, "pgarbor output exceeded maxBuffer", code));
+                        reject(new PgarborCliError("pgarbor output exceeded maxBuffer", {
+                            kind: "max_buffer",
+                            exitCode: code,
+                            stderr,
+                            stdout
+                        }));
                         return;
                     }
                     if (code !== 0 && !allowNonZero) {
@@ -717,6 +785,7 @@ class PgarborCli {
                 env: this.env,
                 encoding: "utf8",
                 timeout: this.timeoutMs,
+                killSignal: "SIGKILL",
                 maxBuffer: this.maxBufferBytes,
                 shell: false,
                 windowsHide: true

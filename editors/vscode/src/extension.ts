@@ -4,7 +4,7 @@ import * as path from "node:path";
 import * as vscode from "vscode";
 import { createBranchTreeProvider, type BranchTreeNode } from "./branchTree";
 import { createDiffContentProvider, PGARBOR_DIFF_SCHEME } from "./diffView";
-import { buildLspArgs, MCP_CLIENTS, PgarborCli, PgarborCliError, type McpClient } from "./pgarborCli";
+import { buildLspArgs, MCP_CLIENTS, PgarborCli, PgarborCliError, shellQuote, type McpClient } from "./pgarborCli";
 import {
   createSqlCodeLensProvider,
   formatExecResultsAsHtml,
@@ -530,7 +530,7 @@ export function activate(context: vscode.ExtensionContext): void {
     }
     const dbPath = await resolveDbPath();
     const args = buildLspArgs(dbPath, cachedActiveBranch);
-    const fullCmd = [readBinaryPath(), ...args].join(" ");
+    const fullCmd = [readBinaryPath(), ...args].map(shellQuote).join(" ");
     await vscode.env.clipboard.writeText(fullCmd);
     channel.appendLine(`[lsp] ${fullCmd}`);
     void vscode.window.showInformationMessage(`Copied PGArbor LSP command: ${fullCmd}`);

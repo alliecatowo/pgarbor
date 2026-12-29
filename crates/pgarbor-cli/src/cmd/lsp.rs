@@ -15,6 +15,9 @@ use crate::exit::Exit;
 use crate::open::{open_database, OpenSpec};
 
 const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADERS: usize = 32;
+const MAX_DOCUMENTS: usize = 128;
 const MAX_COMPLETIONS: usize = 200;
 const PARSE_ERROR: i64 = -32700;
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -36,39 +39,20 @@ const FALLBACK_KEYWORDS: &[&str] = &[
 
 #[derive(Debug, Clone)]
 pub struct ColumnEntry { pub name: String, pub data_type: String, pub not_null: bool }
-
 #[derive(Debug, Clone)]
-pub struct RelationEntry {
-    pub schema: String, pub name: String, pub kind: String, pub columns: Vec<ColumnEntry>,
-}
-
+pub struct RelationEntry { pub schema: String, pub name: String, pub kind: String, pub columns: Vec<ColumnEntry> }
 impl RelationEntry {
     fn is_system(&self) -> bool { is_system_schema(&self.schema) }
-    fn lsp_kind(&self) -> u64 { match self.kind.as_str() { "v" | "m" => KIND_INTERFACE, _ => KIND_CLASS } }
+    fn lsp_kind(&self) -> u64 { if matches!(self.kind.as_str(), "v" | "m") { KIND_INTERFACE } else { KIND_CLASS } }
     fn kind_label(&self) -> &'static str {
-        match self.kind.as_str() {
-            "r" | "p" => "TABLE", "v" => "VIEW", "m" => "MATERIALIZED VIEW",
-            "f" => "FOREIGN TABLE", "S" => "SEQUENCE", _ => "RELATION",
-        }
+        match self.kind.as_str() { "r" | "p" => "TABLE", "v" => "VIEW", "m" => "MATERIALIZED VIEW", "f" => "FOREIGN TABLE", "S" => "SEQUENCE", _ => "RELATION" }
     }
 }
-
 #[derive(Debug, Clone)]
-pub struct FunctionEntry {
-    pub schema: String, pub name: String, pub args: String, pub returns: String, pub kind: String,
-}
-
-impl FunctionEntry {
-    fn is_system(&self) -> bool { is_system_schema(&self.schema) }
-}
-
+pub struct FunctionEntry { pub schema: String, pub name: String, pub args: String, pub returns: String, pub kind: String }
+impl FunctionEntry { fn is_system(&self) -> bool { is_system_schema(&self.schema) } }
 #[derive(Debug, Default, Clone)]
-pub struct CatalogIndex {
-    pub keywords: Vec<String>,
-    pub schemas: Vec<String>,
-    pub relations: Vec<RelationEntry>,
-    pub functions: Vec<FunctionEntry>,
-}
+pub struct CatalogIndex { pub keywords: Vec<String>, pub schemas: Vec<String>, pub relations: Vec<RelationEntry>, pub functions: Vec<FunctionEntry> }
 
 fn is_system_schema(name: &str) -> bool {
     name == "pg_catalog" || name == "information_schema" || name.starts_with("pg_toast")
@@ -202,22 +186,26 @@ fn resolve_branch(db: &Database, explicit: Option<&str>) -> CliResult<String> {
 
 /// Read one `Content-Length`-framed LSP message. Returns `Ok(None)` on clean EOF.
 pub fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
-    let (mut content_length, mut header, mut saw_header) = (None, String::new(), false);
+    use std::io::Read as _;
+    let (mut content_length, mut raw_line, mut headers) = (None, Vec::new(), 0usize);
     loop {
-        header.clear();
-        if reader.read_line(&mut header)? == 0 {
-            return if !saw_header { Ok(None) } else { Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated LSP headers")) };
+        raw_line.clear();
+        let n = reader.take((MAX_HEADER_LINE_BYTES + 1) as u64).read_until(b'\n', &mut raw_line)?;
+        if n == 0 {
+            return if headers == 0 { Ok(None) } else { Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated LSP headers")) };
         }
+        if raw_line.len() > MAX_HEADER_LINE_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "LSP header line exceeds size limit"));
+        }
+        let header = String::from_utf8(raw_line.clone()).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "LSP header is not valid UTF-8"))?;
         let trimmed = header.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() { break; }
-        saw_header = true;
+        headers += 1;
+        if headers > MAX_HEADERS { return Err(io::Error::new(io::ErrorKind::InvalidData, "too many LSP headers")); }
         if let Some((name, val)) = trimmed.split_once(':') {
             if name.trim().eq_ignore_ascii_case("content-length") {
-                let len = val.trim().parse::<usize>()
-                    .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length"))?;
-                if len > MAX_MESSAGE_BYTES {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "LSP message exceeds size limit"));
-                }
+                let len = val.trim().parse::<usize>().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length"))?;
+                if len > MAX_MESSAGE_BYTES { return Err(io::Error::new(io::ErrorKind::InvalidData, "LSP message exceeds size limit")); }
                 content_length = Some(len);
             }
         }
@@ -235,16 +223,7 @@ pub fn write_message<W: Write>(writer: &mut W, payload: &Value) -> io::Result<()
     writer.write_all(&body)?;
     writer.flush()
 }
-
-pub struct LspServer<'a> {
-    session: &'a mut Session,
-    live_db: bool,
-    catalog: CatalogIndex,
-    documents: BTreeMap<String, String>,
-    shutdown_requested: bool,
-    exited: bool,
-    exit_code: u8,
-}
+pub struct LspServer<'a> { session: &'a mut Session, live_db: bool, catalog: CatalogIndex, documents: BTreeMap<String, String>, shutdown_requested: bool, exited: bool, exit_code: u8 }
 
 impl<'a> LspServer<'a> {
     pub fn new(session: &'a mut Session, live_db: bool) -> Self {
@@ -274,12 +253,16 @@ impl<'a> LspServer<'a> {
         }
     }
 
-    fn on_did_open(&mut self, params: &Value) -> Vec<Value> {
-        let Some(td) = params.get("textDocument") else { return Vec::new() };
-        let Some(uri) = td.get("uri").and_then(Value::as_str) else { return Vec::new() };
-        let text = td.get("text").and_then(Value::as_str).unwrap_or("").to_string();
-        let diags = diagnose_document(self.session, self.live_db, &text);
+    fn store_doc(&mut self, uri: &str, text: String) {
+        if !self.documents.contains_key(uri) && self.documents.len() >= MAX_DOCUMENTS { self.documents.pop_first(); }
         self.documents.insert(uri.to_string(), text);
+    }
+
+    fn on_did_open(&mut self, params: &Value) -> Vec<Value> {
+        let Some(uri) = params.get("textDocument").and_then(|t| t.get("uri")).and_then(Value::as_str) else { return Vec::new() };
+        let text = params["textDocument"].get("text").and_then(Value::as_str).unwrap_or("").to_string();
+        let diags = diagnose_document(self.session, self.live_db, &text);
+        self.store_doc(uri, text);
         vec![publish_diagnostics(uri, diags)]
     }
 
@@ -288,7 +271,7 @@ impl<'a> LspServer<'a> {
         let Some(changes) = params.get("contentChanges").and_then(Value::as_array) else { return Vec::new() };
         let updated = apply_content_changes(self.documents.get(uri).map_or("", String::as_str), changes);
         let diags = diagnose_document(self.session, self.live_db, &updated);
-        self.documents.insert(uri.to_string(), updated);
+        self.store_doc(uri, updated);
         vec![publish_diagnostics(uri, diags)]
     }
 
@@ -459,13 +442,22 @@ fn hover_markdown(catalog: &CatalogIndex, qualifier: Option<&str>, word: &str) -
     })
 }
 
+fn sql_code_fence(body: &str) -> String {
+    let (mut max_run, mut cur) = (0usize, 0usize);
+    for ch in body.chars() {
+        if ch == '`' { cur += 1; max_run = max_run.max(cur); } else { cur = 0; }
+    }
+    let fence = "`".repeat(max_run.max(2) + 1);
+    format!("{fence}sql\n{body}\n{fence}")
+}
+
 fn format_column_hover(rel: &RelationEntry, col: &ColumnEntry) -> String {
     let nn = if col.not_null { " NOT NULL" } else { "" };
-    format!("```sql\n{}.{}.{}: {}{nn}\n```", rel.schema, rel.name, col.name, col.data_type)
+    sql_code_fence(&format!("{}.{}.{}: {}{nn}", rel.schema, rel.name, col.name, col.data_type))
 }
 
 fn format_relation_hover(rel: &RelationEntry) -> String {
-    if rel.columns.is_empty() { return format!("```sql\n{} {}.{}\n```", rel.kind_label(), rel.schema, rel.name); }
+    if rel.columns.is_empty() { return sql_code_fence(&format!("{} {}.{}", rel.kind_label(), rel.schema, rel.name)); }
     let mut lines = vec![format!("{} {}.{}(", rel.kind_label(), rel.schema, rel.name)];
     for (idx, col) in rel.columns.iter().enumerate() {
         let nn = if col.not_null { " NOT NULL" } else { "" };
@@ -473,7 +465,7 @@ fn format_relation_hover(rel: &RelationEntry) -> String {
         lines.push(format!("  {} {}{nn}{comma}", col.name, col.data_type));
     }
     lines.push(")".to_string());
-    format!("```sql\n{}\n```", lines.join("\n"))
+    sql_code_fence(&lines.join("\n"))
 }
 
 fn format_functions_hover(funcs: &[&FunctionEntry]) -> String {
@@ -481,7 +473,7 @@ fn format_functions_hover(funcs: &[&FunctionEntry]) -> String {
         if f.returns.is_empty() { format!("{} {}.{}({})", f.kind, f.schema, f.name, f.args) }
         else { format!("{} {}.{}({}) -> {}", f.kind, f.schema, f.name, f.args, f.returns) }
     }).collect();
-    format!("```sql\n{}\n```", lines.join("\n"))
+    sql_code_fence(&lines.join("\n"))
 }
 
 fn should_report_offline(err: &PgError) -> bool {
@@ -531,7 +523,7 @@ fn token_end(text: &str, start: usize) -> usize {
 pub fn split_statements(text: &str) -> Vec<(usize, &str)> {
     let bytes = text.as_bytes();
     let (mut out, mut start, mut i) = (Vec::new(), 0usize, 0usize);
-    let (mut in_single, mut in_double, mut in_line_comment, mut block_depth) = (false, false, false, 0u32);
+    let (mut in_single, mut esc_single, mut in_double, mut in_line_comment, mut block_depth) = (false, false, false, false, 0u32);
     let mut dollar_tag: Option<&str> = None;
     while i < bytes.len() {
         let b = bytes[i];
@@ -543,16 +535,18 @@ pub fn split_statements(text: &str) -> Vec<(usize, &str)> {
             else if b == b'*' && bytes.get(i + 1) == Some(&b'/') { block_depth -= 1; i += 2; }
             else { i += 1; }
         } else if let Some(tag) = dollar_tag {
-            if text[i..].starts_with(tag) { i += tag.len(); dollar_tag = None; } else { i += 1; }
+            if bytes[i..].starts_with(tag.as_bytes()) { i += tag.len(); dollar_tag = None; } else { i += 1; }
         } else if in_single {
-            if b == b'\'' && bytes.get(i + 1) == Some(&b'\'') { i += 2; }
-            else { if b == b'\'' { in_single = false; } i += 1; }
+            if esc_single && b == b'\\' { i = (i + 2).min(bytes.len()); }
+            else if b == b'\'' && bytes.get(i + 1) == Some(&b'\'') { i += 2; }
+            else { if b == b'\'' { in_single = false; esc_single = false; } i += 1; }
         } else if in_double {
             if b == b'"' && bytes.get(i + 1) == Some(&b'"') { i += 2; }
             else { if b == b'"' { in_double = false; } i += 1; }
         } else {
             match b {
-                b'\'' => { in_single = true; i += 1; }
+                b'E' | b'e' if bytes.get(i + 1) == Some(&b'\'') => { in_single = true; esc_single = true; i += 2; }
+                b'\'' => { in_single = true; esc_single = false; i += 1; }
                 b'"' => { in_double = true; i += 1; }
                 b'-' if bytes.get(i + 1) == Some(&b'-') => { in_line_comment = true; i += 2; }
                 b'/' if bytes.get(i + 1) == Some(&b'*') => { block_depth = 1; i += 2; }
@@ -610,7 +604,7 @@ fn apply_content_changes(initial: &str, changes: &[Value]) -> String {
     for change in changes {
         let Some(new_text) = change.get("text").and_then(Value::as_str) else { continue };
         if let Some(range) = change.get("range") {
-            let coord = |end: &str, k: &str| range.get(end).and_then(|p| p.get(k)).and_then(Value::as_u64).unwrap_or(0) as u32;
+            let coord = |end: &str, k: &str| range.get(end).and_then(|p| p.get(k)).and_then(Value::as_u64).unwrap_or(0).min(u32::MAX as u64) as u32;
             let start = position_to_offset(&text, coord("start", "line"), coord("start", "character"));
             let end = position_to_offset(&text, coord("end", "line"), coord("end", "character")).max(start);
             text.replace_range(start..end, new_text);
@@ -655,23 +649,13 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    fn frame(v: &Value) -> Vec<u8> {
-        let mut out = Vec::new();
-        write_message(&mut out, v).expect("frame message");
-        out
-    }
-
+    fn frame(v: &Value) -> Vec<u8> { let mut out = Vec::new(); write_message(&mut out, v).expect("frame message"); out }
     fn read_all(bytes: &[u8]) -> Vec<Value> {
         let (mut cursor, mut msgs) = (Cursor::new(bytes), Vec::new());
-        while let Some(raw) = read_message(&mut cursor).expect("read framed") {
-            msgs.push(serde_json::from_str(&raw).expect("valid json"));
-        }
+        while let Some(raw) = read_message(&mut cursor).expect("read framed") { msgs.push(serde_json::from_str(&raw).expect("valid json")); }
         msgs
     }
-
-    fn send(server: &mut LspServer<'_>, payload: Value) -> Vec<Value> {
-        server.handle_raw(&serde_json::to_string(&payload).expect("json"))
-    }
+    fn send(server: &mut LspServer<'_>, payload: Value) -> Vec<Value> { server.handle_raw(&serde_json::to_string(&payload).expect("json")) }
 
     #[test]
     fn content_length_framing_roundtrip_and_errors() {
@@ -714,24 +698,15 @@ mod tests {
         let db = Database::in_memory().expect("in-memory db");
         let mut session = db.session("main", SessionOptions::default()).expect("session");
         let mut server = LspServer::new(&mut session, false);
-        let open_res = send(&mut server, json!({
-            "jsonrpc": "2.0", "method": "textDocument/didOpen",
-            "params": {"textDocument": {"uri": "file:///q.sql", "text": "SELECT 1;\nSELEC 2;"}}
-        }));
+        let open_res = send(&mut server, json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": "file:///q.sql", "text": "SELECT 1;\nSELEC 2;"}}}));
         let diags = open_res[0]["params"]["diagnostics"].as_array().expect("diags");
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0]["code"], "42601");
         assert_eq!(diags[0]["range"]["start"]["line"], 1);
         assert_eq!(diags[0]["range"]["start"]["character"], 0);
-        let missing_res = send(&mut server, json!({
-            "jsonrpc": "2.0", "method": "textDocument/didChange",
-            "params": {"textDocument": {"uri": "file:///q.sql"}, "contentChanges": [{"text": "SELECT id FROM nonexistent_tbl;"}]}
-        }));
+        let missing_res = send(&mut server, json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": "file:///q.sql"}, "contentChanges": [{"text": "SELECT id FROM nonexistent_tbl;"}]}}));
         assert_eq!(missing_res[0]["params"]["diagnostics"].as_array().expect("diags").len(), 0);
-        let comp = send(&mut server, json!({
-            "jsonrpc": "2.0", "id": 7, "method": "textDocument/completion",
-            "params": {"textDocument": {"uri": "file:///q.sql"}, "position": {"line": 0, "character": 3}}
-        }));
+        let comp = send(&mut server, json!({"jsonrpc": "2.0", "id": 7, "method": "textDocument/completion", "params": {"textDocument": {"uri": "file:///q.sql"}, "position": {"line": 0, "character": 3}}}));
         assert!(comp[0]["result"]["items"].as_array().expect("items").iter().any(|it| it["label"] == "SELECT"));
         session.close();
         let _ = db.close();
@@ -745,45 +720,43 @@ mod tests {
         setup.close();
         let mut session = db.session("main", SessionOptions::default()).expect("session");
         let mut server = LspServer::new(&mut session, true);
-        let open = send(&mut server, json!({
-            "jsonrpc": "2.0", "method": "textDocument/didOpen",
-            "params": {"textDocument": {"uri": "file:///live.sql", "text": "SELECT users.missing_col FROM users;"}}
-        }));
+        let open = send(&mut server, json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {"uri": "file:///live.sql", "text": "SELECT users.missing_col FROM users;"}}}));
         let diags = open[0]["params"]["diagnostics"].as_array().expect("diags");
         assert_eq!(diags.len(), 1);
         assert_eq!(diags[0]["code"], "42703");
-        let _ = send(&mut server, json!({
-            "jsonrpc": "2.0", "method": "textDocument/didChange",
-            "params": {"textDocument": {"uri": "file:///live.sql"}, "contentChanges": [{"text": "SELECT users. FROM users"}]}
-        }));
-        let comp = send(&mut server, json!({
-            "jsonrpc": "2.0", "id": 2, "method": "textDocument/completion",
-            "params": {"textDocument": {"uri": "file:///live.sql"}, "position": {"line": 0, "character": 13}}
-        }));
+        let _ = send(&mut server, json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": "file:///live.sql"}, "contentChanges": [{"text": "SELECT users. FROM users"}]}}));
+        let comp = send(&mut server, json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/completion", "params": {"textDocument": {"uri": "file:///live.sql"}, "position": {"line": 0, "character": 13}}}));
         let items = comp[0]["result"]["items"].as_array().expect("items");
         assert!(items.iter().any(|it| it["label"] == "email") && items.iter().any(|it| it["label"] == "id"));
-        let hover_tbl = send(&mut server, json!({
-            "jsonrpc": "2.0", "id": 3, "method": "textDocument/hover",
-            "params": {"textDocument": {"uri": "file:///live.sql"}, "position": {"line": 0, "character": 22}}
-        }));
+        let hover_tbl = send(&mut server, json!({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": {"textDocument": {"uri": "file:///live.sql"}, "position": {"line": 0, "character": 22}}}));
         let md = hover_tbl[0]["result"]["contents"]["value"].as_str().expect("table hover");
         assert!(md.contains("TABLE public.users") && md.contains("email text"));
-        let _ = send(&mut server, json!({
-            "jsonrpc": "2.0", "method": "textDocument/didChange",
-            "params": {"textDocument": {"uri": "file:///live.sql"}, "contentChanges": [{"text": "SELECT greet('world');"}]}
-        }));
-        let hover_fn = send(&mut server, json!({
-            "jsonrpc": "2.0", "id": 4, "method": "textDocument/hover",
-            "params": {"textDocument": {"uri": "file:///live.sql"}, "position": {"line": 0, "character": 9}}
-        }));
+        let _ = send(&mut server, json!({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {"textDocument": {"uri": "file:///live.sql"}, "contentChanges": [{"text": "SELECT greet('world');"}]}}));
+        let hover_fn = send(&mut server, json!({"jsonrpc": "2.0", "id": 4, "method": "textDocument/hover", "params": {"textDocument": {"uri": "file:///live.sql"}, "position": {"line": 0, "character": 9}}}));
         let fmd = hover_fn[0]["result"]["contents"]["value"].as_str().expect("fn hover");
         assert!(fmd.contains("public.greet") && fmd.contains("text"));
-        let close = send(&mut server, json!({
-            "jsonrpc": "2.0", "method": "textDocument/didClose",
-            "params": {"textDocument": {"uri": "file:///live.sql"}}
-        }));
+        let close = send(&mut server, json!({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": "file:///live.sql"}}}));
         assert_eq!(close[0]["params"]["diagnostics"].as_array().expect("empty").len(), 0);
         session.close();
+        let _ = db.close();
+    }
+
+    #[test]
+    fn hardening_utf8_dollar_escape_headers_bounds_and_backticks() {
+        assert_eq!(split_statements("SELECT $$héllo; world$$; SELECT E'it\\';still';").len(), 2);
+        let long_hdr = format!("X-Pad: {}\r\nContent-Length: 2\r\n\r\n{{}}", "a".repeat(MAX_HEADER_LINE_BYTES + 1));
+        assert!(read_message(&mut Cursor::new(long_hdr.as_bytes())).is_err());
+        let many_hdrs = format!("{}Content-Length: 2\r\n\r\n{{}}", "X-H: 1\r\n".repeat(MAX_HEADERS + 1));
+        assert!(read_message(&mut Cursor::new(many_hdrs.as_bytes())).is_err());
+        let rel = RelationEntry { schema: "s```x".into(), name: "t".into(), kind: "r".into(), columns: vec![] };
+        assert!(format_relation_hover(&rel).starts_with("````sql\n"));
+        assert_eq!(apply_content_changes("ab", &[json!({"range": {"start": {"line": 0, "character": 1u64 << 40}, "end": {"line": 0, "character": 1u64 << 40}}, "text": "c"})]), "abc");
+        let db = Database::in_memory().expect("in-memory db");
+        let mut s = db.session("main", SessionOptions::default()).expect("session");
+        let mut srv = LspServer::new(&mut s, false);
+        for i in 0..(MAX_DOCUMENTS + 5) { srv.store_doc(&format!("file:///{i}.sql"), String::new()); }
+        assert_eq!(srv.documents.len(), MAX_DOCUMENTS);
+        s.close();
         let _ = db.close();
     }
 }

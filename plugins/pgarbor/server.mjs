@@ -102,6 +102,7 @@ function buildNativeArgs() {
 }
 
 const MAX_STDERR_TAIL = 16384;
+const MAX_STDIN_LINE_BYTES = 16 * 1024 * 1024;
 
 class NativeBridge {
   constructor() {
@@ -187,8 +188,20 @@ class NativeBridge {
       : {jsonrpc:'2.0', id, method, params};
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
+        const err = new Error(`pgarbor mcp timed out on ${method}`);
         this.pending.delete(id);
-        reject(new Error(`pgarbor mcp timed out on ${method}`));
+        reject(err);
+        const stuck = this.child;
+        this.child = null;
+        this.closed = true;
+        for (const entry of this.pending.values()) {
+          clearTimeout(entry.timer);
+          entry.reject(err);
+        }
+        this.pending.clear();
+        if (stuck) {
+          try { stuck.kill('SIGKILL'); } catch {}
+        }
       }, timeoutMs);
       this.pending.set(id, {resolve, reject, timer});
       this.writeLine(payload, err => {
@@ -476,22 +489,66 @@ async function dispatch(req) {
   }
 }
 
-try {
-  for await (const line of createInterface({input:process.stdin})) {
-    let req;
-    try { req = JSON.parse(line); }
-    catch { send(response({id:null, error:{code:-32700, message:'Parse error'}})); continue; }
-    if (Array.isArray(req) && req.length) {
-      const results = [];
-      for (const item of req) {
-        const res = await dispatch(item);
-        if (res) results.push(res);
-      }
-      if (results.length) send(results);
-    } else {
-      const result = await dispatch(req);
-      if (result) send(result);
+async function handleLine(line) {
+  let req;
+  try { req = JSON.parse(line); }
+  catch { send(response({id:null, error:{code:-32700, message:'Parse error'}})); return; }
+  if (Array.isArray(req) && req.length) {
+    const results = [];
+    for (const item of req) {
+      const res = await dispatch(item);
+      if (res) results.push(res);
     }
+    if (results.length) send(results);
+  } else {
+    const result = await dispatch(req);
+    if (result) send(result);
+  }
+}
+
+try {
+  let chunks = [];
+  let buffered = 0;
+  let dropping = false;
+  for await (const raw of process.stdin) {
+    let chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    while (chunk.length > 0) {
+      const nl = chunk.indexOf(0x0a);
+      if (dropping) {
+        if (nl === -1) break;
+        dropping = false;
+        chunk = chunk.subarray(nl + 1);
+        continue;
+      }
+      if (nl === -1) {
+        if (buffered + chunk.length > MAX_STDIN_LINE_BYTES) {
+          chunks = [];
+          buffered = 0;
+          dropping = true;
+          send(response({id:null, error:{code:-32600, message:`Request line exceeds maximum size of ${MAX_STDIN_LINE_BYTES} bytes`}}));
+          break;
+        }
+        chunks.push(chunk);
+        buffered += chunk.length;
+        break;
+      }
+      const part = chunk.subarray(0, nl);
+      if (buffered + part.length > MAX_STDIN_LINE_BYTES) {
+        chunks = [];
+        buffered = 0;
+        send(response({id:null, error:{code:-32600, message:`Request line exceeds maximum size of ${MAX_STDIN_LINE_BYTES} bytes`}}));
+      } else {
+        chunks.push(part);
+        const line = Buffer.concat(chunks, buffered + part.length).toString('utf8');
+        chunks = [];
+        buffered = 0;
+        await handleLine(line);
+      }
+      chunk = chunk.subarray(nl + 1);
+    }
+  }
+  if (!dropping && buffered > 0) {
+    await handleLine(Buffer.concat(chunks, buffered).toString('utf8'));
   }
 } finally {
   await bridge.close();
