@@ -531,7 +531,15 @@ impl Join {
             (Some(partner), inner)
         } else {
             let Some(outer) = self.outer.run(ex, kept, was_kept)? else { return Ok(None) };
-            let inner = self.inner_beside(ex, &outer, &partner, &partner)?;
+            // `partner` was just returned fresh from `lookup.plan` (which already evaluated its own quals).
+            // When `inner` has no outer params and its projected `Recheck` dropped a tested column (`Unknown`),
+            // keep `partner` instead of aborting with 40001; `self.joins(ex, &outer, &inner)` still re-checks
+            // the join condition against the new `outer` row.
+            let inner = if self.params.is_none() && matches!(self.inner, Recheck::Unknown) {
+                Some(partner)
+            } else {
+                self.inner_beside(ex, &outer, &partner, &partner)?
+            };
             (Some(outer), inner)
         };
         let (Some(outer), Some(inner)) = (outer, inner) else { return Ok(None) };

@@ -787,7 +787,7 @@ pub use unix::{HostClient, SpawnedHost};
 
 #[cfg(not(unix))]
 mod non_unix {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::ExitStatus;
 
     use pgarbor_common::{PgError, Result};
