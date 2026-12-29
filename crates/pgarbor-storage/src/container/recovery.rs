@@ -384,5 +384,124 @@ mod tests {
         assert_eq!(r.report.commit_seq, CommitSeq(1));
         assert!(r.report.fell_back_to_older_slot);
     }
+
+    #[test]
+    fn torn_newest_slot0_falls_back_to_valid_slot1() {
+        let vfs = MemVfs::new();
+        drop(initialize(&vfs, p(), &copts()).unwrap());
+        let mut bytes = vfs.read_bytes(p()).unwrap();
+        let base_sb = *Superblock::decode(&bytes[..SUPERBLOCK_SLOT_SIZE]).unwrap().valid().unwrap();
+        let mut sb_v2 = base_sb;
+        sb_v2.commit_seq = CommitSeq(2);
+        bytes[SUPERBLOCK_SLOT_SIZE..2 * SUPERBLOCK_SLOT_SIZE]
+            .copy_from_slice(&sb_v2.encode().unwrap());
+        let mut sb_v3 = base_sb;
+        sb_v3.commit_seq = CommitSeq(3);
+        let mut torn_v3 = sb_v3.encode().unwrap();
+        // Simulate a mid-write torn superblock in slot 0 (header prefix written, tail zeroed).
+        torn_v3[40..92].fill(0);
+        bytes[..SUPERBLOCK_SLOT_SIZE].copy_from_slice(&torn_v3);
+        vfs.write_bytes(p(), bytes);
+
+        for policy in [RecoveryPolicy::Strict, RecoveryPolicy::FallbackToOlderSlot] {
+            let r = recover(&vfs, p(), &OpenOptions { recovery: policy, ..oopts() }).unwrap();
+            assert_eq!(r.report.chosen_slot, 1);
+            assert_eq!(r.report.commit_seq, CommitSeq(2));
+            assert!(matches!(r.report.slots[0], SlotStatus::BadChecksum { .. }));
+            assert_eq!(r.report.slots[1], SlotStatus::Valid(sb_v2));
+            assert!(!r.report.fell_back_to_older_slot);
+        }
+    }
+
+    #[test]
+    fn torn_slot1_falls_back_to_valid_slot0() {
+        let vfs = MemVfs::new();
+        drop(initialize(&vfs, p(), &copts()).unwrap());
+        let mut bytes = vfs.read_bytes(p()).unwrap();
+        let sb_v1 = *Superblock::decode(&bytes[..SUPERBLOCK_SLOT_SIZE]).unwrap().valid().unwrap();
+        let mut sb_v2 = sb_v1;
+        sb_v2.commit_seq = CommitSeq(2);
+        let mut torn_v2 = sb_v2.encode().unwrap();
+        // Flip a byte inside the encoded superblock body to simulate torn/bitrot slot 1.
+        torn_v2[52] ^= 0x5A;
+        bytes[SUPERBLOCK_SLOT_SIZE..2 * SUPERBLOCK_SLOT_SIZE].copy_from_slice(&torn_v2);
+        vfs.write_bytes(p(), bytes);
+
+        for policy in [RecoveryPolicy::Strict, RecoveryPolicy::FallbackToOlderSlot] {
+            let r = recover(&vfs, p(), &OpenOptions { recovery: policy, ..oopts() }).unwrap();
+            assert_eq!(r.report.chosen_slot, 0);
+            assert_eq!(r.report.commit_seq, CommitSeq(1));
+            assert_eq!(r.report.slots[0], SlotStatus::Valid(sb_v1));
+            assert!(matches!(r.report.slots[1], SlotStatus::BadChecksum { .. }));
+            assert!(!r.report.fell_back_to_older_slot);
+        }
+    }
+
+    #[test]
+    fn unacknowledged_tail_past_page_count_is_reported_and_truncated() {
+        let vfs = MemVfs::new();
+        let page_size = 4096u32;
+        drop(initialize(&vfs, p(), &CreateOptions { page_size, ..copts() }).unwrap());
+        let mut bytes = vfs.read_bytes(p()).unwrap();
+        let mut sb = *Superblock::decode(&bytes[..SUPERBLOCK_SLOT_SIZE]).unwrap().valid().unwrap();
+        sb.commit_seq = CommitSeq(2);
+        sb.page_count = 2;
+        let committed_len = sb.committed_len();
+        assert_eq!(committed_len, 2 * SUPERBLOCK_SLOT_SIZE as u64 + 2 * u64::from(page_size));
+        bytes[SUPERBLOCK_SLOT_SIZE..2 * SUPERBLOCK_SLOT_SIZE]
+            .copy_from_slice(&sb.encode().unwrap());
+        bytes.resize(committed_len as usize + 512, 0xCD);
+        vfs.write_bytes(p(), bytes.clone());
+
+        // Read-only reopen must not modify the file or report truncation performed.
+        let ro = recover(&vfs, p(), &OpenOptions { read_only: true, ..oopts() }).unwrap();
+        assert_eq!(ro.report.chosen_slot, 1);
+        assert_eq!(ro.report.committed_len, committed_len);
+        assert_eq!(ro.report.file_len, committed_len + 512);
+        assert_eq!(ro.report.truncated_tail_bytes, 0);
+        assert_eq!(vfs.read_bytes(p()).unwrap().len(), committed_len as usize + 512);
+        drop(ro);
+
+        // Writable reopen reports and removes the exact unacknowledged tail past page_count.
+        let rw = recover(&vfs, p(), &oopts()).unwrap();
+        assert_eq!(rw.report.chosen_slot, 1);
+        assert_eq!(rw.report.commit_seq, CommitSeq(2));
+        assert_eq!(rw.report.committed_len, committed_len);
+        assert_eq!(rw.report.file_len, committed_len + 512);
+        assert_eq!(rw.report.truncated_tail_bytes, 512);
+        assert_eq!(vfs.read_bytes(p()).unwrap().len(), committed_len as usize);
+    }
+
+    #[test]
+    fn both_slots_corrupted_fails_cleanly_with_corruption_error() {
+        let vfs = MemVfs::new();
+        drop(initialize(&vfs, p(), &copts()).unwrap());
+        let orig = vfs.read_bytes(p()).unwrap();
+        let sb_v1 = *Superblock::decode(&orig[..SUPERBLOCK_SLOT_SIZE]).unwrap().valid().unwrap();
+        let mut corrupt_a = sb_v1.encode().unwrap();
+        corrupt_a[40] ^= 0xFF;
+        let mut corrupt_b = sb_v1.encode().unwrap();
+        corrupt_b[48..92].fill(0);
+
+        let mut both = orig.clone();
+        both[..SUPERBLOCK_SLOT_SIZE].copy_from_slice(&corrupt_a);
+        both[SUPERBLOCK_SLOT_SIZE..2 * SUPERBLOCK_SLOT_SIZE].copy_from_slice(&corrupt_b);
+        vfs.write_bytes(p(), both);
+
+        for policy in [RecoveryPolicy::Strict, RecoveryPolicy::FallbackToOlderSlot] {
+            let err = recover(&vfs, p(), &OpenOptions { recovery: policy, ..oopts() }).unwrap_err();
+            assert_eq!(err.sqlstate.code(), "XX001");
+            assert!(err.message.contains("could not find a valid superblock"));
+        }
+
+        // One torn slot + one empty slot also fails closed with XX001.
+        let mut one_torn_one_empty = orig;
+        one_torn_one_empty[..SUPERBLOCK_SLOT_SIZE].copy_from_slice(&corrupt_a);
+        one_torn_one_empty[SUPERBLOCK_SLOT_SIZE..2 * SUPERBLOCK_SLOT_SIZE].fill(0);
+        vfs.write_bytes(p(), one_torn_one_empty);
+        let err = recover(&vfs, p(), &oopts()).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "XX001");
+        assert!(err.message.contains("could not find a valid superblock"));
+    }
 }
 

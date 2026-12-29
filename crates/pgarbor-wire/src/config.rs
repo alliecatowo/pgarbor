@@ -200,6 +200,8 @@ impl ServerConfig {
     }
 
     /// Atomically replace the active HBA rule set (used on `SIGHUP` live reload).
+    /// Rejects rules that require a client CA when this listener has no per-rule CA configured,
+    /// leaving the active HBA snapshot untouched.
     pub fn reload_hba(&self, rules: crate::hba::Rules) -> Result<()> {
         let Some(slot) = &self.hba else {
             return Err(PgError::new(
@@ -207,9 +209,37 @@ impl ServerConfig {
                 "cannot reload pg_hba.conf: no HBA configuration is attached",
             ));
         };
+        let hba_needs_ca = rules.needs_client_ca();
+        let per_rule = self.tls_identity.as_ref().is_some_and(|identity| identity.per_rule());
+        if hba_needs_ca && !per_rule {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "hba_file certificate rules require TLS and a per-rule client CA",
+            ));
+        }
+        if self.tls == TlsPolicy::Required && hba_needs_ca != per_rule {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "hba_file certificate rules require TLS and a per-rule client CA",
+            ));
+        }
         let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
         *guard = rules;
         Ok(())
+    }
+
+    /// Re-read and parse the attached `pg_hba.conf` file, then atomically swap the immutable
+    /// HBA snapshot. Read/parse/validation errors leave the active policy untouched.
+    pub fn reload_hba_file(&self) -> Result<()> {
+        let Some(slot) = &self.hba else {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "cannot reload pg_hba.conf: no HBA configuration is attached",
+            ));
+        };
+        let path = slot.read().unwrap_or_else(|e| e.into_inner()).path.clone();
+        let rules = crate::hba::Rules::load(std::path::Path::new(&path))?;
+        self.reload_hba(rules)
     }
 
     /// What connections are bound to: the identity when known, else the name.
