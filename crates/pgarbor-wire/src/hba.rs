@@ -64,18 +64,27 @@ impl Rules {
         self.records.iter().any(|rule| rule.client.is_some())
     }
 
-    pub(crate) fn select(&self, peer: &PeerInfo, encrypted: bool, database: &str, user: &str)
-        -> Result<(AuthPolicy, Option<ClientCert>)>
-    {
-        let matched = self.records.iter().find(|rule| rule.matches(peer, encrypted, database, user));
+    pub(crate) fn select(
+        &self,
+        peer: &PeerInfo,
+        encrypted: bool,
+        database: &str,
+        user: &str,
+        is_replication: bool,
+    ) -> Result<(AuthPolicy, Option<ClientCert>)> {
+        let matched = self
+            .records
+            .iter()
+            .find(|rule| rule.matches(peer, encrypted, database, user, is_replication));
         if let Some(rule) = matched && let Some(method) = rule.method {
             return Ok((method, rule.client));
         }
         let reason = if matched.is_some() { "pg_hba.conf rejects connection" } else { "no pg_hba.conf entry" };
         let host = peer.addr.map_or_else(|| "local".into(), |addr| addr.ip().to_string());
         let encryption = if encrypted { "SSL encryption" } else { "no encryption" };
+        let db_display = if is_replication { "replication" } else { database };
         Err(PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
-            format!("{reason} for host \"{host}\", user \"{user}\", database \"{database}\", {encryption}")))
+            format!("{reason} for host \"{host}\", user \"{user}\", database \"{db_display}\", {encryption}")))
     }
 }
 
@@ -84,7 +93,7 @@ fn names(field: &str, database: bool) -> std::result::Result<Vec<String>, &'stat
         if name.is_empty() || name.len() > 63 || !name.chars().all(|c| c.is_alphanumeric() || "_$.-".contains(c)) {
             return Err("unsupported name selector, expected a comma-separated list of simple names");
         }
-        if database && matches!(name, "samegroup" | "samerole" | "replication") {
+        if database && matches!(name, "samegroup" | "samerole") {
             return Err("unsupported database selector");
         }
         Ok(name.to_owned())
@@ -136,7 +145,7 @@ impl Record {
         Ok(Self { transport, databases, roles, method, client })
     }
 
-    fn matches(&self, peer: &PeerInfo, tls: bool, database: &str, user: &str) -> bool {
+    fn matches(&self, peer: &PeerInfo, tls: bool, database: &str, user: &str, is_replication: bool) -> bool {
         let transport = match self.transport {
             Transport::Local => peer.is_unix,
             Transport::Tcp { encrypted, network } => !peer.is_unix
@@ -144,8 +153,17 @@ impl Record {
                 && peer.addr.is_some_and(|addr| network.is_none_or(|net| net.contains(&addr.ip()))),
         };
         transport && self.roles.iter().any(|role| role == "all" || role == user)
-            && self.databases.iter().any(|db| match db.as_str() {
-                "all" => true, "sameuser" => user == database, _ => db == database,
+            && self.databases.iter().any(|db| {
+                if is_replication {
+                    db == "replication"
+                } else {
+                    match db.as_str() {
+                        "all" => true,
+                        "sameuser" => user == database,
+                        "replication" => false,
+                        _ => db == database,
+                    }
+                }
             })
     }
 }
@@ -168,11 +186,11 @@ mod tests {
             hostssl all all 10.0.0.0/8 scram-sha-256 clientcert=verify-full\n\
             host all all all md5");
         let peer = tcp("10.2.0.1:1234");
-        assert!(file.select(&peer, true, "qa", "Alice").expect_err("rejected").message.contains("rejects"));
-        assert_eq!(file.select(&peer, true, "qa", "alice").expect("scram"),
+        assert!(file.select(&peer, true, "qa", "Alice", false).expect_err("rejected").message.contains("rejects"));
+        assert_eq!(file.select(&peer, true, "qa", "alice", false).expect("scram"),
             (AuthPolicy::ScramSha256, Some(ClientCert::VerifyFull)));
-        assert_eq!(file.select(&peer, false, "qa", "Alice").expect("md5"), (AuthPolicy::Md5, None));
-        assert_eq!(file.select(&tcp("10.3.0.1:1234"), true, "dev", "bob").expect("scram").0, AuthPolicy::ScramSha256);
+        assert_eq!(file.select(&peer, false, "qa", "Alice", false).expect("md5"), (AuthPolicy::Md5, None));
+        assert_eq!(file.select(&tcp("10.3.0.1:1234"), true, "dev", "bob", false).expect("scram").0, AuthPolicy::ScramSha256);
     }
 
     #[test]
@@ -180,15 +198,32 @@ mod tests {
         let file = rules("local all all trust\nhostnossl sameuser all 127.0.0.1/32 scram-sha-256\n\
             hostssl all all 2001:db8::/32 cert");
         let local = PeerInfo { addr: None, is_unix: true };
-        assert_eq!(file.select(&local, false, "db", "a").expect("unix").0, AuthPolicy::Trust);
+        assert_eq!(file.select(&local, false, "db", "a", false).expect("unix").0, AuthPolicy::Trust);
         let v4 = tcp("127.0.0.1:5432");
-        assert_eq!(file.select(&v4, false, "a", "a").expect("tcp").0, AuthPolicy::ScramSha256);
-        assert!(file.select(&v4, true, "a", "a").is_err());
-        assert!(file.select(&v4, false, "b", "a").is_err());
-        assert!(file.select(&tcp("[::ffff:127.0.0.1]:5432"), false, "a", "a").is_err());
-        assert_eq!(file.select(&tcp("[2001:db8::1]:5432"), true, "db", "a").expect("v6"),
+        assert_eq!(file.select(&v4, false, "a", "a", false).expect("tcp").0, AuthPolicy::ScramSha256);
+        assert!(file.select(&v4, true, "a", "a", false).is_err());
+        assert!(file.select(&v4, false, "b", "a", false).is_err());
+        assert!(file.select(&tcp("[::ffff:127.0.0.1]:5432"), false, "a", "a", false).is_err());
+        assert_eq!(file.select(&tcp("[2001:db8::1]:5432"), true, "db", "a", false).expect("v6"),
             (AuthPolicy::Cert, Some(ClientCert::VerifyFull)));
-        assert!(file.select(&tcp("[2001:db9::1]:5432"), true, "db", "a").is_err());
+        assert!(file.select(&tcp("[2001:db9::1]:5432"), true, "db", "a", false).is_err());
+    }
+
+    #[test]
+    fn replication_selector_is_isolated_from_all_and_regular_databases() {
+        let file = rules("host all all 127.0.0.1/32 trust\nhost replication repl_user 127.0.0.1/32 scram-sha-256");
+        let v4 = tcp("127.0.0.1:5432");
+        // Regular connection matches `all`, not `replication`.
+        assert_eq!(file.select(&v4, false, "postgres", "repl_user", false).expect("sql").0, AuthPolicy::Trust);
+        assert_eq!(file.select(&v4, false, "replication", "repl_user", false).expect("db named replication").0, AuthPolicy::Trust);
+        // Replication connection does NOT match `all`; only `replication` selector matches.
+        assert_eq!(file.select(&v4, false, "postgres", "repl_user", true).expect("repl").0, AuthPolicy::ScramSha256);
+        assert!(file.select(&v4, false, "postgres", "other_user", true).is_err());
+        let all_only = rules("host all all 127.0.0.1/32 trust");
+        assert!(all_only.select(&v4, false, "postgres", "repl_user", true).is_err());
+        let repl_only = rules("host replication all 127.0.0.1/32 trust");
+        assert!(repl_only.select(&v4, false, "replication", "repl_user", false).is_err());
+        assert_eq!(repl_only.select(&v4, false, "postgres", "repl_user", true).expect("repl only").0, AuthPolicy::Trust);
     }
 
     #[test]

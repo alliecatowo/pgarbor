@@ -368,7 +368,7 @@ pub fn encode_backend(msg: &Backend, codec: TextCodec, out: &mut Vec<u8>) -> Res
                 }
             }
         }
-        w.finish();
+        w.finish()?;
         Ok(())
     })();
     if result.is_err() {

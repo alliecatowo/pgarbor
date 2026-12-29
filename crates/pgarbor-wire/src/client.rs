@@ -84,20 +84,20 @@ impl WireClient {
 
     #[allow(unused_variables)]
     pub fn simple_query(&mut self, sql: &str) -> Result<QueryResponse> {
-        let mut data = Vec::new(); let mut w = MsgWriter::begin(&mut data, b'Q'); w.put_cstr(sql); w.finish(); self.send_raw(&data)?; self.read_response()
+        let mut data = Vec::new(); let mut w = MsgWriter::begin(&mut data, b'Q'); w.put_cstr(sql); w.finish()?; self.send_raw(&data)?; self.read_response()
     }
 
     #[allow(unused_variables)]
     pub fn extended_query(&mut self, sql: &str, params: &[Option<&str>]) -> Result<QueryResponse> {
         let count = i16::try_from(params.len()).map_err(|_| protocol("too many parameters"))?;
         let mut data = Vec::new();
-        let mut w = MsgWriter::begin(&mut data, b'P'); w.put_cstr(""); w.put_cstr(sql); w.put_i16(0); w.finish();
+        let mut w = MsgWriter::begin(&mut data, b'P'); w.put_cstr(""); w.put_cstr(sql); w.put_i16(0); w.finish()?;
         let mut w = MsgWriter::begin(&mut data, b'B'); w.put_cstr(""); w.put_cstr(""); w.put_i16(0); w.put_i16(count);
         for value in params { match value { None => w.put_i32(-1), Some(v) => { w.put_i32(i32::try_from(v.len()).map_err(|_| protocol("parameter too large"))?); w.put_bytes(v.as_bytes()); } } }
-        w.put_i16(0); w.finish();
-        let mut w = MsgWriter::begin(&mut data, b'D'); w.put_u8(b'P'); w.put_cstr(""); w.finish();
-        let mut w = MsgWriter::begin(&mut data, b'E'); w.put_cstr(""); w.put_i32(0); w.finish();
-        MsgWriter::begin(&mut data, b'S').finish(); self.send_raw(&data)?; self.read_response()
+        w.put_i16(0); w.finish()?;
+        let mut w = MsgWriter::begin(&mut data, b'D'); w.put_u8(b'P'); w.put_cstr(""); w.finish()?;
+        let mut w = MsgWriter::begin(&mut data, b'E'); w.put_cstr(""); w.put_i32(0); w.finish()?;
+        MsgWriter::begin(&mut data, b'S').finish()?; self.send_raw(&data)?; self.read_response()
     }
 
     /// Write raw bytes (already framed) to the socket.
@@ -176,10 +176,10 @@ impl WireClient {
             match tag {
                 b'R' => match r.read_i32()? {
                     0 => r.finish()?,
-                    3 => { let pass = password.ok_or_else(|| protocol("password required"))?; let mut data = Vec::new(); let mut w = MsgWriter::begin(&mut data,b'p'); w.put_cstr(pass);w.finish();client.send_raw(&data)?; },
-                    5 => { use md5::{Digest, Md5}; let pass = password.ok_or_else(|| protocol("password required"))?; let salt = r.take(4)?;r.finish()?; let inner = format!("{:x}", Md5::digest(format!("{pass}{user}").as_bytes())); let mut h = Md5::new();h.update(inner.as_bytes());h.update(salt);let pass = format!("md5{:x}",h.finalize());let mut data = Vec::new();let mut w = MsgWriter::begin(&mut data,b'p');w.put_cstr(&pass);w.finish();client.send_raw(&data)?; },
-                    10 => { let mut supported = false;loop { let name = r.read_cstr()?; if name.is_empty() { break; } supported |= name == "SCRAM-SHA-256"; } r.finish()?; if !supported { return Err(protocol("unsupported SASL mechanism")); } let mut c = crate::scram::ScramClient::new(password.ok_or_else(|| protocol("password required"))?);let first = c.client_first()?; let mut data = Vec::new();let mut w = MsgWriter::begin(&mut data,b'p');w.put_cstr("SCRAM-SHA-256");w.put_i32(first.len() as i32);w.put_bytes(first.as_bytes());w.finish();client.send_raw(&data)?;scram = Some(c); },
-                    11 => { let text = std::str::from_utf8(r.read_rest()).map_err(|_| protocol("invalid SASL text"))?;let c = scram.as_mut().ok_or_else(|| protocol("unexpected SASL continuation"))?;let final_msg = c.client_final(text)?;let mut data = Vec::new();let mut w = MsgWriter::begin(&mut data,b'p');w.put_bytes(final_msg.as_bytes());w.finish();client.send_raw(&data)?; },
+                    3 => { let pass = password.ok_or_else(|| protocol("password required"))?; let mut data = Vec::new(); let mut w = MsgWriter::begin(&mut data,b'p'); w.put_cstr(pass);w.finish()?;client.send_raw(&data)?; },
+                    5 => { use md5::{Digest, Md5}; let pass = password.ok_or_else(|| protocol("password required"))?; let salt = r.take(4)?;r.finish()?; let inner = format!("{:x}", Md5::digest(format!("{pass}{user}").as_bytes())); let mut h = Md5::new();h.update(inner.as_bytes());h.update(salt);let pass = format!("md5{:x}",h.finalize());let mut data = Vec::new();let mut w = MsgWriter::begin(&mut data,b'p');w.put_cstr(&pass);w.finish()?;client.send_raw(&data)?; },
+                    10 => { let mut supported = false;loop { let name = r.read_cstr()?; if name.is_empty() { break; } supported |= name == "SCRAM-SHA-256"; } r.finish()?; if !supported { return Err(protocol("unsupported SASL mechanism")); } let mut c = crate::scram::ScramClient::new(password.ok_or_else(|| protocol("password required"))?);let first = c.client_first()?; let mut data = Vec::new();let mut w = MsgWriter::begin(&mut data,b'p');w.put_cstr("SCRAM-SHA-256");w.put_i32(first.len() as i32);w.put_bytes(first.as_bytes());w.finish()?;client.send_raw(&data)?;scram = Some(c); },
+                    11 => { let text = std::str::from_utf8(r.read_rest()).map_err(|_| protocol("invalid SASL text"))?;let c = scram.as_mut().ok_or_else(|| protocol("unexpected SASL continuation"))?;let final_msg = c.client_final(text)?;let mut data = Vec::new();let mut w = MsgWriter::begin(&mut data,b'p');w.put_bytes(final_msg.as_bytes());w.finish()?;client.send_raw(&data)?; },
                     12 => { let text = std::str::from_utf8(r.read_rest()).map_err(|_| protocol("invalid SASL text"))?;scram.as_ref().ok_or_else(|| protocol("unexpected SASL final"))?.verify_server_final(text)?; },
                     _ => return Err(PgError::unimplemented("WIR-21", "authentication method")),
                 },

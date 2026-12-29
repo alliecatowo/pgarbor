@@ -110,7 +110,7 @@ impl ConnIo {
             w.put_i32(c.type_mod);
             w.put_i16(format_for_column(formats, i).as_i16());
         }
-        w.finish();
+        w.finish()?;
         self.push_scratch(B_ROW_DESCRIPTION, "RowDescription")
     }
 
@@ -120,7 +120,7 @@ impl ConnIo {
         self.scratch.clear();
         let mut w = MsgWriter::begin(&mut self.scratch, B_COMMAND_COMPLETE);
         w.put_text(self.codec, tag)?;
-        w.finish();
+        w.finish()?;
         self.push_scratch(B_COMMAND_COMPLETE, "CommandComplete")
     }
 
@@ -129,7 +129,7 @@ impl ConnIo {
         self.scratch.clear();
         let mut w = MsgWriter::begin(&mut self.scratch, B_READY_FOR_QUERY);
         w.put_u8(status.byte());
-        w.finish();
+        w.finish()?;
         self.push_scratch(B_READY_FOR_QUERY, "ReadyForQuery")
     }
 

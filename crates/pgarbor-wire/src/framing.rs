@@ -125,15 +125,33 @@ impl FrameReader {
         Ok(())
     }
 
-    fn read_more(&mut self, timeout: Option<Duration>, eof_message: &'static str) -> WireResult<ReadChunk> {
+    fn read_more(
+        &mut self,
+        timeout: Option<Duration>,
+        eof_message: &'static str,
+        max_buf: usize,
+        too_large_message: &'static str,
+    ) -> WireResult<ReadChunk> {
         self.compact();
-        if self.buf.len().saturating_sub(self.end) < MIN_READ_SPARE_BYTES {
+        if self.end >= max_buf {
+            return Err(WireError::fatal(PgError::new(SqlState::PROTOCOL_VIOLATION, too_large_message)));
+        }
+        if self.buf.len().saturating_sub(self.end) < MIN_READ_SPARE_BYTES && self.buf.len() < max_buf {
             let next_len = if self.buf.is_empty() {
-                READ_CHUNK_BYTES
+                READ_CHUNK_BYTES.min(max_buf.max(1))
             } else {
-                self.buf.len().saturating_mul(2).max(self.end.saturating_add(READ_CHUNK_BYTES))
+                self.buf
+                    .len()
+                    .saturating_mul(2)
+                    .max(self.end.saturating_add(READ_CHUNK_BYTES))
+                    .min(max_buf)
             };
-            self.buf.resize(next_len, 0);
+            if next_len > self.buf.len() {
+                self.buf.resize(next_len, 0);
+            }
+        }
+        if self.end >= self.buf.len() {
+            return Err(WireError::fatal(PgError::new(SqlState::PROTOCOL_VIOLATION, too_large_message)));
         }
         self.set_read_timeout_cached(timeout)?;
         loop {
@@ -191,7 +209,8 @@ impl FrameReader {
                     return Ok(Polled::Ready(Frame { tag, body }));
                 }
             }
-            match self.read_more(timeout, "unexpected EOF while reading message")? {
+            let max_buf = self.max_body.saturating_add(5);
+            match self.read_more(timeout, "unexpected EOF while reading message", max_buf, "invalid message length")? {
                 ReadChunk::Data => {}
                 ReadChunk::TimedOut => return Ok(Polled::TimedOut),
                 ReadChunk::Eof => return Ok(Polled::Eof),
@@ -220,7 +239,7 @@ impl FrameReader {
                     return Ok(Polled::Ready(body));
                 }
             }
-            match self.read_more(timeout, "unexpected EOF while reading startup packet")? {
+            match self.read_more(timeout, "unexpected EOF while reading startup packet", max_len, "invalid length of startup packet")? {
                 ReadChunk::Data => {}
                 ReadChunk::TimedOut => return Ok(Polled::TimedOut),
                 ReadChunk::Eof => return Ok(Polled::Eof),

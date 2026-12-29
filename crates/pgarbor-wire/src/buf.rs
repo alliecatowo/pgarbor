@@ -135,11 +135,20 @@ impl<'a> MsgWriter<'a> {
         }
         self.out.push(0);
     }
-    /// Patch the length field (counts itself, not the tag). Saturates at `i32::MAX`.
-    pub fn finish(self) {
-        let len = (self.out.len() - self.start - 1).min(i32::MAX as usize) as i32;
+    /// Patch the length field (counts itself, not the tag). Fails with `54000` and truncates the
+    /// buffer back to `self.start` if the message exceeds `i32::MAX` bytes.
+    pub fn finish(self) -> Result<()> {
+        let len = self.out.len().saturating_sub(self.start + 1);
+        let Ok(len) = i32::try_from(len) else {
+            self.out.truncate(self.start);
+            return Err(PgError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                "wire message exceeds maximum protocol length",
+            ));
+        };
         let at = self.start + 1;
         self.out[at..at + 4].copy_from_slice(&len.to_be_bytes());
+        Ok(())
     }
 }
 
@@ -164,7 +173,7 @@ mod tests {
         let mut out = Vec::new();
         let mut w = MsgWriter::begin(&mut out, b'Z');
         w.put_u8(b'I');
-        w.finish();
+        w.finish().expect("finish fits in i32");
         assert_eq!(out, vec![b'Z', 0, 0, 0, 5, b'I']);
     }
 }

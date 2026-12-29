@@ -172,6 +172,12 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         return Err(CliError::refused("TLS settings require -c ssl=on"));
     }
     let has_ssl_setting = setting("ssl").is_some();
+    let has_cli_ssl = opts.ssl_cert.is_some() || opts.ssl_key.is_some() || opts.ssl_ca.is_some();
+    if has_ssl_setting && has_cli_ssl {
+        return Err(CliError::refused(
+            "-c ssl=... conflicts with --ssl-cert/--ssl-key/--ssl-ca",
+        ));
+    }
     cfg.command_line_gucs = settings;
     cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: host.clone(), port: opts.port }];
     if let Some(dir) = &opts.socket_dir {
@@ -248,7 +254,23 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     cfg.validate()
         .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
     let listening = |port| crate::pid_file::Listening { port, socket_dir: opts.socket_dir.as_deref().and_then(|p| p.to_str()), host: &host };
-    let pid_file = crate::pid_file::PidFile::create(&params.target.db_path, &listening(opts.port))?;
+    struct PidFileGuard(Option<crate::pid_file::PidFile>);
+    impl PidFileGuard {
+        fn remove(mut self) -> CliResult<()> {
+            match self.0.take() {
+                Some(pf) => pf.remove(),
+                None => Ok(()),
+            }
+        }
+    }
+    impl Drop for PidFileGuard {
+        fn drop(&mut self) {
+            if let Some(pf) = self.0.take() {
+                let _ = pf.remove();
+            }
+        }
+    }
+    let pid_file = PidFileGuard(Some(crate::pid_file::PidFile::create(&params.target.db_path, &listening(opts.port))?));
     let repl_server = match repl_cfg {
         Some(rcfg) => {
             let srv = pgarbor_repl::ReplicationServer::start(db.clone(), rcfg)?;
@@ -274,15 +296,13 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         db.on_config_reload(move || handle.reload_hba());
     }
     let addr = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
-    pid_file.ready(&listening(addr.port()))?;
+    if let Some(pf) = pid_file.0.as_ref() {
+        pf.ready(&listening(addr.port()))?;
+    }
     if let Some(ref repl) = repl_server {
         ctx.info(&format!("pgarbor: replication listening on {}", repl.local_addr()));
     }
-    let url = if cfg.tls == pgarbor_wire::TlsPolicy::Optional {
-        server.url("postgres", "postgres").replace("sslmode=disable", "sslmode=require")
-    } else {
-        server.url("postgres", "postgres")
-    };
+    let url = server.url("postgres", "postgres");
     let socket_dir = opts.socket_dir.as_ref().map(|p| p.display().to_string());
     let mut control = None;
     if !opts.no_registry {
@@ -347,6 +367,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     let sweep_thread = if !opts.read_only {
         let stop_flag = std::sync::Arc::clone(&sweep_stop);
         let sweep_db = db.clone();
+        let sweep_handle = server.handle();
         std::thread::Builder::new()
             .name("pgarbor-branch-sweep".into())
             .spawn(move || {
@@ -357,7 +378,9 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
                     if waited >= 1200 {
                         waited = 0;
                         let now = crate::humanize::now_unix_ms();
-                        let _ = sweep_db.engine().branches().sweep_expired(now, |_| false);
+                        let _ = sweep_db.engine().branches().sweep_expired(now, |id| {
+                            sweep_handle.has_sessions_on_branch(&id.to_hyphenated())
+                        });
                     }
                 }
             })

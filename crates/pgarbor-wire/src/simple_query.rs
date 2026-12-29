@@ -128,7 +128,13 @@ fn try_encode_simple_rows(
     }
     if !columns
         .iter()
-        .all(|c| c.record_shape == -1 && c.type_mod == -1 && is_plain_scalar_oid(c.type_oid))
+        .all(|c| {
+            c.record_shape == -1
+                && c.type_mod == -1
+                && is_plain_scalar_oid(c.type_oid)
+                && !has_raw_bytes(&c.name)
+        })
+        || has_raw_bytes(tag)
     {
         return None;
     }
@@ -141,11 +147,19 @@ fn try_encode_simple_rows(
     }) {
         return None;
     }
-    write_direct_rows(columns, rows, tag, out);
+    if write_direct_rows(columns, rows, tag, out).is_err() {
+        out.clear();
+        return None;
+    }
     Some(rows.len() as u64 + 2)
 }
 
-fn write_direct_rows(columns: &[ColumnInfo], rows: &[Vec<Datum>], tag: &str, out: &mut Vec<u8>) {
+fn write_direct_rows(
+    columns: &[ColumnInfo],
+    rows: &[Vec<Datum>],
+    tag: &str,
+    out: &mut Vec<u8>,
+) -> pgarbor_common::Result<()> {
     out.clear();
     let mut rd = MsgWriter::begin(out, B_ROW_DESCRIPTION);
     rd.put_i16(columns.len() as i16);
@@ -158,7 +172,7 @@ fn write_direct_rows(columns: &[ColumnInfo], rows: &[Vec<Datum>], tag: &str, out
         rd.put_i32(c.type_mod);
         rd.put_i16(0);
     }
-    rd.finish();
+    rd.finish()?;
 
     let mut num_buf = [0u8; 24];
     for row in rows {
@@ -193,12 +207,12 @@ fn write_direct_rows(columns: &[ColumnInfo], rows: &[Vec<Datum>], tag: &str, out
                 _ => {}
             }
         }
-        dr.finish();
+        dr.finish()?;
     }
 
     let mut cc = MsgWriter::begin(out, B_COMMAND_COMPLETE);
     cc.put_cstr(tag);
-    cc.finish();
+    cc.finish()
 }
 
 /// Handle one Query message (module docs).

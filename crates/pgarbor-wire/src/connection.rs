@@ -20,6 +20,16 @@ use crate::transport::Stream;
 /// Run one connection to completion. `_threads_permit` is released on every return or unwind.
 pub fn serve_connection(shared: Arc<Shared>, stream: Stream, _threads_permit: ConnGuard) {
     let conn_id = shared.next_conn_id();
+    serve_connection_with_id(shared, stream, _threads_permit, conn_id);
+}
+
+/// Run one connection using a pre-allocated connection id so thread names and logs match.
+pub(crate) fn serve_connection_with_id(
+    shared: Arc<Shared>,
+    stream: Stream,
+    _threads_permit: ConnGuard,
+    conn_id: u64,
+) {
     let result = catch_unwind(AssertUnwindSafe(|| run_connection_inner(&shared, stream, conn_id)));
     if let Err(payload) = result {
         let message = payload
@@ -107,10 +117,17 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         command_line_gucs: startup.command_line_gucs,
         converts_text: true,
     };
-    let branch = startup
-        .branch_id
-        .map(pgarbor::BranchRef::id)
-        .unwrap_or_else(|| shared.config.branch_ref());
+    let (branch, resolved_branch_id) = match startup.requested_branch.as_deref() {
+        Some(branch_name) => match crate::startup_flow::resolve_routed_branch(shared, branch_name) {
+            Ok(id) => (pgarbor::BranchRef::id(id), Some(id)),
+            Err(error) => {
+                send_fatal(&mut io, error);
+                io.shutdown();
+                return Ok(());
+            }
+        },
+        None => (shared.config.branch_ref(), shared.config.branch_id),
+    };
     let opened = crate::tls::session_stats(io.reader.stream()).and_then(|tls| match tls {
         Some(stats) => shared.db.session_on_tls(&branch, options.clone(), stats),
         None => shared.db.session_on(&branch, options.clone()),
@@ -157,6 +174,18 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         return Err(error);
     }
     shared.registry.set_session(conn_id, session.cancel_token(), &user);
+    let reg_branch_name = match &branch {
+        pgarbor::BranchRef::Name(name) => name.clone(),
+        pgarbor::BranchRef::Id(id) => shared
+            .db
+            .engine()
+            .branches()
+            .get(&pgarbor::BranchRef::id(*id))
+            .map(|r| r.name)
+            .unwrap_or_else(|_| shared.config.branch.clone()),
+    };
+    let reg_branch_id = resolved_branch_id.map(|id| id.to_hyphenated());
+    shared.registry.set_session_branch(conn_id, &reg_branch_name, reg_branch_id.as_deref());
     if let Err(error) = io.writer.end_on_terminate(session.cancel_token()) {
         session.close();
         io.shutdown();

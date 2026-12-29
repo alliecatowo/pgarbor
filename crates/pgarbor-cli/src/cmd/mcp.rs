@@ -122,10 +122,11 @@ pub fn run(ctx: &mut Ctx, args: &McpArgs) -> CliResult<Exit> {
 }
 
 fn open_audit_log(path: &Path) -> CliResult<File> {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path)
         .map_err(|e| CliError::io(&format!("could not open MCP audit log \"{}\"", path.display()), &e))
 }
 
@@ -182,6 +183,43 @@ pub fn serve_io<R: BufRead, W: Write>(
     serve_io_with_audit(db, &config, reader, writer, None)
 }
 
+const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Read a single newline-delimited request without exceeding `max_bytes`.
+/// Returns `Ok(None)` on EOF, `Ok(Some(true))` for a normal line, or `Ok(Some(false))`
+/// when the line exceeded `max_bytes` (the remainder of the oversized line is drained).
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> io::Result<Option<bool>> {
+    use std::io::Read as _;
+    buf.clear();
+    let limit = max_bytes.saturating_add(1) as u64;
+    let n = reader.take(limit).read_line(buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes && !buf.ends_with('\n') {
+        // Discard the rest of the oversized line without buffering it.
+        loop {
+            let chunk = reader.fill_buf()?;
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                reader.consume(pos + 1);
+                break;
+            }
+            let len = chunk.len();
+            reader.consume(len);
+        }
+        buf.clear();
+        return Ok(Some(false));
+    }
+    Ok(Some(true))
+}
+
 /// Serve line-delimited JSON-RPC 2.0 MCP requests with full [`McpConfig`] and optional audit log.
 pub fn serve_io_with_audit<R: BufRead, W: Write>(
     db: &Database,
@@ -192,12 +230,26 @@ pub fn serve_io_with_audit<R: BufRead, W: Write>(
 ) -> CliResult<()> {
     let mut line = String::new();
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| CliError::io("could not read MCP request from stdin", &e))?;
-        if n == 0 {
-            break;
+        match read_bounded_line(&mut reader, &mut line, MAX_MCP_LINE_BYTES)
+            .map_err(|e| CliError::io("could not read MCP request from stdin", &e))?
+        {
+            None => break,
+            Some(false) => {
+                let err_resp = rpc_error(
+                    Value::Null,
+                    INVALID_REQUEST,
+                    format!("MCP request line exceeds maximum size of {MAX_MCP_LINE_BYTES} bytes"),
+                );
+                let encoded = serde_json::to_string(&err_resp)
+                    .map_err(|e| CliError::internal(format!("JSON serialization failed: {e}")))?;
+                writeln!(writer, "{encoded}")
+                    .map_err(|e| CliError::io("could not write MCP response to stdout", &e))?;
+                writer
+                    .flush()
+                    .map_err(|e| CliError::io("could not flush MCP response to stdout", &e))?;
+                continue;
+            }
+            Some(true) => {}
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -793,6 +845,145 @@ fn create_safety_snapshot(db: &Database, branch: &str, allow_reuse: bool) -> Res
     Ok(Some(label))
 }
 
+const FORBIDDEN_READ_ONLY_TOKENS: &[&str] = &[
+    "insert", "update", "delete", "merge", "drop", "create", "alter", "truncate", "copy",
+    "grant", "revoke", "do", "call", "set", "reset", "vacuum", "analyze", "reindex",
+    "lock", "into", "commit", "rollback", "begin", "savepoint", "prepare", "execute",
+    "deallocate", "discard", "load", "listen", "notify", "unlisten", "cluster",
+    "checkpoint", "refresh", "reassign", "abort",
+    // Mutating / side-effecting SQL functions callable from SELECT / WHERE.
+    "set_config", "pgarbor_delete_branch", "pgarbor_reset_branch", "pgarbor_rename_branch",
+    "pgarbor_create_branch", "nextval", "setval", "lo_unlink",
+    "pg_create_logical_replication_slot", "pg_terminate_backend",
+];
+
+/// Conservative single-statement checker sharing the same lexer rules as [`is_read_only_sql`].
+/// Allows an optional trailing semicolon followed only by whitespace/comments.
+fn is_single_statement_sql(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut saw_semi = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth != 0 {
+                return false;
+            }
+            continue;
+        }
+        if saw_semi {
+            return false;
+        }
+        if b == b';' {
+            saw_semi = true;
+            i += 1;
+            continue;
+        }
+        if (b == b'E' || b == b'e') && bytes.get(i + 1) == Some(&b'\'') {
+            i += 2;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = i.saturating_add(2);
+                } else if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return false;
+            }
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return false;
+            }
+            continue;
+        }
+        if b == b'$' {
+            let mut end = i + 1;
+            let valid_start = end < bytes.len()
+                && (bytes[end] == b'$' || bytes[end].is_ascii_alphabetic() || bytes[end] == b'_');
+            if valid_start {
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == b'$' {
+                    let delim = &bytes[i..=end];
+                    let mut search = end + 1;
+                    let mut found = None;
+                    while search + delim.len() <= bytes.len() {
+                        if &bytes[search..search + delim.len()] == delim {
+                            found = Some(search + delim.len());
+                            break;
+                        }
+                        search += 1;
+                    }
+                    let Some(next_i) = found else {
+                        return false;
+                    };
+                    i = next_i;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Conservative SQL read-only classifier handling line comments, nested block comments,
 /// single-quoted strings (`''` and `E'...'` escapes), double-quoted identifiers, and `$tag$...$tag$`
 /// dollar-quoted strings. Returns `false` if any statement may mutate data, schema, or session state.
@@ -809,16 +1000,9 @@ pub fn is_read_only_sql(sql: &str) -> bool {
         if !matches!(first, "select" | "with" | "values" | "table" | "show" | "explain") {
             return false;
         }
-        const FORBIDDEN: &[&str] = &[
-            "insert", "update", "delete", "merge", "drop", "create", "alter", "truncate", "copy",
-            "grant", "revoke", "do", "call", "set", "reset", "vacuum", "analyze", "reindex",
-            "lock", "into", "commit", "rollback", "begin", "savepoint", "prepare", "execute",
-            "deallocate", "discard", "load", "listen", "notify", "unlisten", "cluster",
-            "checkpoint", "refresh", "reassign", "abort",
-        ];
         for (idx, tok) in tokens.iter().enumerate() {
             let s = tok.as_str();
-            if FORBIDDEN.contains(&s) {
+            if FORBIDDEN_READ_ONLY_TOKENS.contains(&s) {
                 return false;
             }
             if s == "share" {
@@ -1326,7 +1510,20 @@ fn call_explain(
     let analyze = opt_bool(args, "analyze")?;
     let confirm_protected = opt_bool(args, "confirm_protected")?;
     let branch = opt_str(args, "branch")?.unwrap_or(&config.default_branch);
-    let mutates = analyze && !is_read_only_sql(sql);
+    if !is_single_statement_sql(sql) {
+        return Ok(tool_err(pg_error_value(&PgError::new(
+            SqlState::SYNTAX_ERROR,
+            "pgarbor_explain accepts only a single SQL statement",
+        ))));
+    }
+    let sql_ro = is_read_only_sql(sql);
+    if !analyze && !sql_ro {
+        return Ok(tool_err(pg_error_value(&PgError::new(
+            SqlState::READ_ONLY_SQL_TRANSACTION,
+            "pgarbor_explain with analyze=false only accepts read-only SQL",
+        ))));
+    }
+    let mutates = analyze && !sql_ro;
     let is_protected = branch_is_protected(db, config, branch);
 
     if !config.read_only
@@ -1478,7 +1675,8 @@ fn call_branch_reset(
         ))));
     }
     let is_protected = branch_is_protected(db, config, name);
-    if is_protected && !config.allow_protected_writes && !confirm_protected {
+    let allow_protected = config.allow_protected_writes || confirm_protected;
+    if is_protected && !allow_protected {
         return Ok(protected_branch_error(name, "pgarbor_branch_reset"));
     }
     let undo_snapshot = match next_safety_snapshot_label(db, name, false) {
@@ -1487,7 +1685,7 @@ fn call_branch_reset(
         Err(err) => return Ok(tool_err(pg_error_value(&err))),
     };
     let target = ResetTarget::Branch(BranchRef::name(to.to_string()));
-    match db.reset_branch_with_recovery(name, target, undo_snapshot.as_deref(), false) {
+    match db.reset_branch_with_recovery(name, target, undo_snapshot.as_deref(), allow_protected) {
         Ok(info) => {
             let mut payload = json!({
                 "name": info.name,
@@ -1541,62 +1739,145 @@ fn validate_read_only_filter(filter: &str) -> Result<(), PgError> {
             "filter must be a single read-only SQL WHERE predicate without semicolons or comments",
         ));
     }
-    const FORBIDDEN: &[&str] = &[
-        "insert", "update", "delete", "merge", "drop", "create", "alter", "truncate", "copy",
-        "grant", "revoke", "do", "call", "set", "reset", "vacuum", "analyze", "reindex", "lock",
-        "into", "commit", "rollback", "begin", "savepoint", "prepare", "execute", "deallocate",
-        "discard", "load", "listen", "notify", "unlisten", "cluster", "checkpoint",
-    ];
-    let mut token = String::new();
-    let mut in_single = false;
-    let mut chars = filter.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if in_single {
-            if ch == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    chars.next();
+    let bytes = filter.as_bytes();
+    let mut i = 0usize;
+    let check_word = |word: &str| -> Result<(), PgError> {
+        let lower = word.to_ascii_lowercase();
+        if FORBIDDEN_READ_ONLY_TOKENS.contains(&lower.as_str()) {
+            return Err(PgError::new(
+                SqlState::READ_ONLY_SQL_TRANSACTION,
+                format!("forbidden keyword \"{word}\" in read-only vector search filter"),
+            ));
+        }
+        Ok(())
+    };
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Escape string literal `E'...'` / `e'...'`.
+        if (b == b'E' || b == b'e') && bytes.get(i + 1) == Some(&b'\'') {
+            i += 2;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = i.saturating_add(2);
+                } else if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
                 } else {
-                    in_single = false;
+                    i += 1;
                 }
+            }
+            if !closed {
+                return Err(PgError::new(
+                    SqlState::SYNTAX_ERROR,
+                    "unterminated escape string literal in filter",
+                ));
             }
             continue;
         }
-        if ch == '\'' {
-            if !token.is_empty() {
-                let lower = token.to_ascii_lowercase();
-                if FORBIDDEN.contains(&lower.as_str()) {
-                    return Err(PgError::new(
-                        SqlState::READ_ONLY_SQL_TRANSACTION,
-                        format!("forbidden keyword \"{token}\" in read-only vector search filter"),
-                    ));
+        // Single-quoted string literal `'...'`.
+        if b == b'\'' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
                 }
-                token.clear();
             }
-            in_single = true;
-        } else if ch.is_ascii_alphanumeric() || ch == '_' {
-            token.push(ch);
-        } else if !token.is_empty() {
-            let lower = token.to_ascii_lowercase();
-            if FORBIDDEN.contains(&lower.as_str()) {
+            if !closed {
                 return Err(PgError::new(
-                    SqlState::READ_ONLY_SQL_TRANSACTION,
-                    format!("forbidden keyword \"{token}\" in read-only vector search filter"),
+                    SqlState::SYNTAX_ERROR,
+                    "unterminated string literal in filter",
                 ));
             }
-            token.clear();
+            continue;
         }
-    }
-    if in_single {
-        return Err(PgError::new(SqlState::SYNTAX_ERROR, "unterminated string literal in filter"));
-    }
-    if !token.is_empty() {
-        let lower = token.to_ascii_lowercase();
-        if FORBIDDEN.contains(&lower.as_str()) {
-            return Err(PgError::new(
-                SqlState::READ_ONLY_SQL_TRANSACTION,
-                format!("forbidden keyword \"{token}\" in read-only vector search filter"),
-            ));
+        // Double-quoted identifier `"..."`.
+        if b == b'"' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == b'"' {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if !closed {
+                return Err(PgError::new(
+                    SqlState::SYNTAX_ERROR,
+                    "unterminated quoted identifier in filter",
+                ));
+            }
+            continue;
         }
+        // Dollar-quoted string `$tag$...$tag$`.
+        if b == b'$' {
+            let mut end = i + 1;
+            let valid_start = end < bytes.len()
+                && (bytes[end] == b'$' || bytes[end].is_ascii_alphabetic() || bytes[end] == b'_');
+            if valid_start {
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if end < bytes.len() && bytes[end] == b'$' {
+                    let delim = &bytes[i..=end];
+                    let mut search = end + 1;
+                    let mut found = None;
+                    while search + delim.len() <= bytes.len() {
+                        if &bytes[search..search + delim.len()] == delim {
+                            found = Some(search + delim.len());
+                            break;
+                        }
+                        search += 1;
+                    }
+                    let Some(next_i) = found else {
+                        return Err(PgError::new(
+                            SqlState::SYNTAX_ERROR,
+                            "unterminated dollar-quoted string in filter",
+                        ));
+                    };
+                    i = next_i;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Unquoted identifier / keyword.
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            check_word(&filter[start..i])?;
+            continue;
+        }
+        i += 1;
     }
     Ok(())
 }
@@ -1933,10 +2214,9 @@ fn call_branch_ephemeral_query(
         Value::Null
     };
 
-    // Always delete the scratch branch before returning.
-    let cleanup = db.delete_branch(&scratch, true);
-    let (deleted, cleanup_error) = match cleanup {
-        Ok(_) => (true, Value::Null),
+    // Always delete and purge the scratch branch before returning.
+    let (deleted, cleanup_error) = match delete_and_purge_scratch_result(db, &scratch) {
+        Ok(()) => (true, Value::Null),
         Err(err) => (false, pg_error_value(&err)),
     };
 
@@ -1966,12 +2246,16 @@ fn call_branch_ephemeral_query(
     })))
 }
 
-fn delete_and_purge_scratch(db: &Database, scratch: &str) {
-    if let Ok(info) = db.delete_branch(scratch, true) {
-        if let Some(id) = BranchId::parse(&info.id) {
-            let _ = db.engine().branches().purge_deleted(&PurgeFilter::Id(id));
-        }
+fn delete_and_purge_scratch_result(db: &Database, scratch: &str) -> Result<(), PgError> {
+    let info = db.delete_branch(scratch, true)?;
+    if let Some(id) = BranchId::parse(&info.id) {
+        let _ = db.engine().branches().purge_deleted(&PurgeFilter::Id(id));
     }
+    Ok(())
+}
+
+fn delete_and_purge_scratch(db: &Database, scratch: &str) {
+    let _ = delete_and_purge_scratch_result(db, scratch);
 }
 
 fn table_parent_name(name: &str) -> &str {
@@ -3357,6 +3641,88 @@ mod tests {
         assert!(!is_read_only_sql("SELECT 'unterminated"));
         assert!(!is_read_only_sql("SELECT /* unterminated"));
         assert!(!is_read_only_sql("SELECT $$unterminated"));
+        assert!(!is_read_only_sql("SELECT set_config('default_transaction_read_only', 'off', false)"));
+        assert!(!is_read_only_sql("SELECT pg_catalog.set_config('a', 'b', false)"));
+        assert!(!is_read_only_sql("SELECT pgarbor_delete_branch('main')"));
+        assert!(!is_read_only_sql("SELECT pgarbor_reset_branch('main', 'x')"));
+        assert!(!is_read_only_sql("SELECT pgarbor_rename_branch('main', 'x')"));
+        assert!(!is_read_only_sql("SELECT pgarbor_create_branch('x', 'main')"));
+        assert!(!is_read_only_sql("SELECT nextval('s')"));
+        assert!(!is_read_only_sql("SELECT setval('s', 1)"));
+        assert!(!is_read_only_sql("SELECT lo_unlink(1)"));
+        assert!(!is_read_only_sql("SELECT pg_create_logical_replication_slot('s', 'pgoutput')"));
+        assert!(!is_read_only_sql("SELECT pg_terminate_backend(1)"));
+    }
+
+    #[test]
+    fn explain_rejects_multi_statement_and_mutating_sql_without_analyze() {
+        let db = Database::in_memory().expect("db");
+        let cfg = McpConfig::new("main", false);
+        let mut s = db.session("main", SessionOptions::default()).expect("session");
+        s.simple_query("CREATE TABLE users (id int); INSERT INTO users VALUES (1);").expect("seed");
+        s.close();
+
+        // Multi-statement bypass with analyze=false must be rejected.
+        let mut args = Map::new();
+        args.insert("sql".into(), json!("SELECT 1; SET default_transaction_read_only = off; DROP TABLE users"));
+        args.insert("analyze".into(), json!(false));
+        let res = call_explain(&db, &cfg, &args).expect("call_explain");
+        assert_eq!(res["isError"], true, "multi-statement explain must fail: {res}");
+
+        // Mutating SQL with analyze=false must be rejected.
+        let mut args2 = Map::new();
+        args2.insert("sql".into(), json!("DELETE FROM users WHERE id = 1"));
+        args2.insert("analyze".into(), json!(false));
+        let res2 = call_explain(&db, &cfg, &args2).expect("call_explain mut");
+        assert_eq!(res2["isError"], true, "mutating explain without analyze must fail: {res2}");
+
+        // Read-only single-statement explain works (including trailing semicolon).
+        let mut args3 = Map::new();
+        args3.insert("sql".into(), json!("SELECT * FROM users;"));
+        args3.insert("analyze".into(), json!(false));
+        let res3 = call_explain(&db, &cfg, &args3).expect("call_explain ok");
+        assert_ne!(res3["isError"], true, "valid read-only explain failed: {res3}");
+
+        // `users` table must still exist untouched.
+        let mut s = db.session("main", SessionOptions::default()).expect("check session");
+        let out = s.simple_query_raw("SELECT count(*) FROM users");
+        assert!(out.error.is_none());
+        s.close();
+        db.close().expect("close");
+    }
+
+    #[test]
+    fn filter_validator_handles_escape_and_dollar_quotes_and_blocks_mutating_funcs() {
+        assert!(validate_read_only_filter("note = E'it\\'s ok'").is_ok());
+        assert!(validate_read_only_filter("note = $$DROP TABLE x$$").is_ok());
+        assert!(validate_read_only_filter("note = E'a\\' OR pgarbor_delete_branch('main') IS NOT NULL").is_err());
+        assert!(validate_read_only_filter("note = $$ok$$ OR set_config('x','y',false) = 'y'").is_err());
+        assert!(validate_read_only_filter("note = $$unterminated").is_err());
+        assert!(validate_read_only_filter("note = E'unterminated\\'").is_err());
+        assert!(validate_read_only_filter("pgarbor_delete_branch('main') IS NOT NULL").is_err());
+        assert!(validate_read_only_filter("nextval('s') > 0").is_err());
+    }
+
+    #[test]
+    fn bounded_line_reader_rejects_oversized_line_and_recovers() {
+        let input = format!("{}\n{{\"ok\":true}}\n", "a".repeat(64));
+        let mut cursor = io::Cursor::new(input.into_bytes());
+        let mut buf = String::new();
+        assert_eq!(read_bounded_line(&mut cursor, &mut buf, 32).expect("read 1"), Some(false));
+        assert_eq!(read_bounded_line(&mut cursor, &mut buf, 32).expect("read 2"), Some(true));
+        assert_eq!(buf.trim(), "{\"ok\":true}");
+        assert_eq!(read_bounded_line(&mut cursor, &mut buf, 32).expect("eof"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_log_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.jsonl");
+        let _f = open_audit_log(&path).expect("open audit log");
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600, got {:o}", mode);
     }
 
     #[test]
