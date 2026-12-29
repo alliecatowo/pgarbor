@@ -25,6 +25,7 @@
 //! wait, as PostgreSQL does.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
+use std::time::Duration;
 
 use pgarbor_catalog::ddl::spec::IndexSpec;
 use pgarbor_catalog::model::{IndexState, ObjClass, ObjectAddress};
@@ -323,13 +324,52 @@ fn build(cx: &mut ExecContext, table: Oid, index: Oid) -> Result<BuiltIndex> {
 /// A row to look at, with the keys it may have entries under.
 type Suspect = (u64, BTreeSet<Vec<u8>>);
 
+/// Bounded exponential backoff when `validate()` hits contended row locks without a `wait_for` key.
+const RETRY_BACKOFF_INITIAL: Duration = Duration::from_millis(1);
+const RETRY_BACKOFF_MAX: Duration = Duration::from_millis(50);
+const RETRY_SLEEP_SLICE: Duration = Duration::from_millis(5);
+
+struct RetryBackoff {
+    next: Duration,
+}
+
+impl RetryBackoff {
+    fn new() -> Self {
+        Self { next: RETRY_BACKOFF_INITIAL }
+    }
+
+    fn reset(&mut self) {
+        self.next = RETRY_BACKOFF_INITIAL;
+    }
+
+    fn next_delay(&mut self) -> Duration {
+        let delay = self.next.min(RETRY_BACKOFF_MAX);
+        self.next = delay.saturating_mul(2).min(RETRY_BACKOFF_MAX);
+        delay
+    }
+
+    fn sleep_interruptible(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
+        let mut remaining = self.next_delay();
+        while !remaining.is_zero() {
+            check()?;
+            let step = remaining.min(RETRY_SLEEP_SLICE);
+            #[cfg(not(target_arch = "wasm32"))]
+            std::thread::sleep(step);
+            remaining = remaining.saturating_sub(step);
+        }
+        check()
+    }
+}
+
 /// Correct the entries of the rows that changed after `built_from`, the snapshot the index was built from
 /// (module docs). Returns a snapshot under which the index is right.
 fn validate(cx: &mut ExecContext, table: Oid, index: Oid, built_from: &TxnSnapshot) -> Result<Option<TxnSnapshot>> {
     let mut suspects = suspects(cx, table, index, built_from)?;
+    let mut backoff = RetryBackoff::new();
     while !suspects.is_empty() {
         cx.txn.check_interrupts()?;
         let batch: Vec<Suspect> = suspects.drain(..suspects.len().min(ROWS_AT_ONCE)).collect();
+        let batch_len = batch.len();
         // The rows nobody else is changing stay as they are until the corrections are committed.
         let mut locked = BTreeSet::new();
         for (rowid, _) in &batch {
@@ -338,12 +378,19 @@ fn validate(cx: &mut ExecContext, table: Oid, index: Oid, built_from: &TxnSnapsh
                 locked.insert(*rowid);
             }
         }
+        let any_unlocked = locked.len() < batch_len;
         cx.txn.refresh_snapshot()?;
         let (again, wait_for) = correct(cx, table, index, batch, &locked)?;
+        let again_len = again.len();
         suspects.extend(again);
         next_for(cx, index)?;
         if let Some(key) = wait_for {
+            backoff.reset();
             cx.txn.wait_for_key(&key, WaitPolicy::Block)?;
+        } else if again_len > 0 && (again_len >= batch_len || (suspects.len() == again_len && any_unlocked)) {
+            backoff.sleep_interruptible(|| cx.txn.check_interrupts())?;
+        } else {
+            backoff.reset();
         }
     }
     Ok(cx.txn.data_snapshot())
@@ -522,4 +569,33 @@ pub(crate) fn exclusion_not_supported() -> PgError {
         pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
         "concurrent index creation for exclusion constraints is not supported",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn retry_backoff_is_bounded_and_resets() {
+        let mut b = RetryBackoff::new();
+        let seq: Vec<u128> = (0..10).map(|_| b.next_delay().as_millis()).collect();
+        assert_eq!(seq, vec![1, 2, 4, 8, 16, 32, 50, 50, 50, 50]);
+        b.reset();
+        assert_eq!(b.next_delay(), RETRY_BACKOFF_INITIAL);
+    }
+
+    #[test]
+    fn retry_backoff_sleep_checks_interrupts() {
+        let mut b = RetryBackoff::new();
+        let calls = Cell::new(0usize);
+        let err = b
+            .sleep_interruptible(|| {
+                calls.set(calls.get() + 1);
+                Err(PgError::new(pgarbor_common::SqlState::QUERY_CANCELED, "canceled"))
+            })
+            .expect_err("should propagate cancel");
+        assert_eq!(err.sqlstate, pgarbor_common::SqlState::QUERY_CANCELED);
+        assert_eq!(calls.get(), 1);
+    }
 }
