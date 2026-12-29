@@ -115,18 +115,9 @@ impl Thesaurus {
                 break;
             };
             live.retain(|rule| rule.sample.get(index).is_some_and(|s| s.accepts(&lexemes)));
-            let complete: Vec<&Rule> = live.iter().copied().filter(|r| r.sample.len() == index + 1).collect();
-            if !complete.is_empty() {
-                let mut out = Vec::new();
-                for (variant, rule) in complete.iter().enumerate() {
-                    out.extend(rule.substitute.iter().cloned().map(|mut lexeme| {
-                        if complete.len() > 1 {
-                            lexeme.variant = variant as u16 + 1;
-                        }
-                        lexeme
-                    }));
-                }
-                best = Some((index + 1, out));
+            // PG dict_thesaurus.c: when multiple rules share the same phrase, the last rule wins.
+            if let Some(rule) = live.iter().rev().copied().find(|r| r.sample.len() == index + 1) {
+                best = Some((index + 1, rule.substitute.clone()));
             }
             if live.iter().all(|r| r.sample.len() <= index + 1) {
                 break;
@@ -137,5 +128,36 @@ impl Thesaurus {
 
     pub(super) fn lexize(&self, ctype: Ctype, token: &str) -> Option<Vec<Lexeme>> {
         self.longest(ctype, std::iter::once(token)).map(|(_, lexemes)| lexemes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tslex::dict::Template;
+
+    #[test]
+    fn tied_rules_return_last_match_only() {
+        let none = |_: &str| Err(PgError::internal("no subdictionary"));
+        let simple = Dictionary::build(Ctype::Ascii, Template::Simple, &[], &none).unwrap();
+        let rules = "foo : *first\nfoo : *second\nfoo bar : *short\nfoo bar : *winner\nfoo bar baz : *longest\n";
+        let ths = Thesaurus::load(Ctype::Ascii, rules, simple).unwrap();
+
+        let (used, lexemes) = ths.longest(Ctype::Ascii, ["foo"].into_iter()).unwrap();
+        assert_eq!(used, 1);
+        assert_eq!(lexemes.len(), 1);
+        assert_eq!(lexemes[0].text, "second");
+        assert_eq!(lexemes[0].variant, 0);
+
+        let (used, lexemes) = ths.longest(Ctype::Ascii, ["foo", "bar"].into_iter()).unwrap();
+        assert_eq!(used, 2);
+        assert_eq!(lexemes.len(), 1);
+        assert_eq!(lexemes[0].text, "winner");
+        assert_eq!(lexemes[0].variant, 0);
+
+        let (used, lexemes) = ths.longest(Ctype::Ascii, ["foo", "bar", "baz"].into_iter()).unwrap();
+        assert_eq!(used, 3);
+        assert_eq!(lexemes.len(), 1);
+        assert_eq!(lexemes[0].text, "longest");
     }
 }

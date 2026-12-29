@@ -903,7 +903,11 @@ fn read_leaf(r: &mut Reader<'_>, tag: u8) -> Result<Datum> {
         T_UUID => Datum::Uuid(r.array::<16>()?),
         T_INET => {
             let (family, bits) = (r.u8()?, r.u8()?);
-            let len = if family == 2 { 4 } else { 16 };
+            let len = match family {
+                2 => 4,
+                3 => 16,
+                _ => return Err(bad("invalid network address")),
+            };
             let value = crate::datum::Inet::from_parts(family, bits, r.take(len)?);
             Datum::Inet(value.ok_or_else(|| bad("invalid network address"))?)
         }
@@ -1059,9 +1063,14 @@ fn skip_leaf(r: &mut Reader<'_>, tag: u8) -> Result<()> {
             r.take(16)?;
         }
         T_INET => {
-            let family = r.u8()?;
-            r.u8()?;
-            r.take(if family == 2 { 4 } else { 16 })?;
+            let (family, bits) = (r.u8()?, r.u8()?);
+            let len = match family {
+                2 => 4,
+                3 => 16,
+                _ => return Err(bad("invalid network address")),
+            };
+            crate::datum::Inet::from_parts(family, bits, r.take(len)?)
+                .ok_or_else(|| bad("invalid network address"))?;
         }
         T_MACADDR => {
             r.take(6)?;
@@ -1105,6 +1114,9 @@ fn skip_record(r: &mut Reader<'_>, depth: usize) -> Result<()> {
 fn skip_range(r: &mut Reader<'_>, depth: usize) -> Result<()> {
     let (_, flags) = read_range_header(r)?;
     for _ in 0..Range::stored_bounds(flags) {
+        if depth <= MAX_DEPTH && r.buf.get(r.pos) == Some(&T_NULL) {
+            return Err(bad("NULL range bound"));
+        }
         skip_value(r, depth)?;
     }
     Ok(())
@@ -1274,6 +1286,38 @@ mod tests {
     #[test]
     fn non_minimal_varint_rejected() {
         assert_eq!(decode_row(&[1, 0x80, 0x00]).unwrap_err().sqlstate.code(), "XX001");
+    }
+
+    #[test]
+    fn partial_decode_validates_skipped_inet_and_range() {
+        // Invalid IPv4 prefix (/33), invalid IPv6 prefix (/129), and unknown address family (99).
+        for inet_bytes in [
+            vec![1, 1, T_INET, 2, 33, 127, 0, 0, 1],
+            [vec![1, 1, T_INET, 3, 129], vec![0u8; 16]].concat(),
+            vec![1, 1, T_INET, 99, 0],
+        ] {
+            let full = decode_row(&inet_bytes).unwrap_err();
+            let partial = decode_columns(&inet_bytes, &[], 1).unwrap_err();
+            assert_eq!(full.sqlstate.code(), "XX001");
+            assert_eq!(partial.sqlstate.code(), "XX001");
+        }
+        // Valid IPv4 /32 and IPv6 /128 are skipped cleanly.
+        assert!(decode_columns(&[1, 1, T_INET, 2, 32, 127, 0, 0, 1], &[], 1).is_ok());
+        let valid_v6 = [vec![1, 1, T_INET, 3, 128], vec![0u8; 16]].concat();
+        assert!(decode_columns(&valid_v6, &[], 1).is_ok());
+
+        // Range (v2) with NULL lower bound or NULL upper bound fails in both full and partial reads.
+        let null_lower = vec![2, 1, T_RANGE, 0x94, 0x1e, 0x00, T_NULL, T_INT4, 1, 0, 0, 0];
+        let null_upper = vec![2, 1, T_RANGE, 0x94, 0x1e, 0x00, T_INT4, 1, 0, 0, 0, T_NULL];
+        for bytes in [null_lower, null_upper] {
+            let full = decode_row(&bytes).unwrap_err();
+            let partial = decode_columns(&bytes, &[], 1).unwrap_err();
+            assert_eq!(full.sqlstate.code(), "XX001");
+            assert_eq!(partial.sqlstate.code(), "XX001");
+        }
+        // Valid range is skipped cleanly.
+        let valid_range = vec![2, 1, T_RANGE, 0x94, 0x1e, 0x02, T_INT4, 1, 0, 0, 0, T_INT4, 2, 0, 0, 0];
+        assert!(decode_columns(&valid_range, &[], 1).is_ok());
     }
 
     #[test]

@@ -317,14 +317,14 @@ pub(crate) fn multirange_recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Dat
     let range_ty = TypeId::new(range_of_multirange(ctx.env, ty.oid)?, ty.typmod);
     let mut msg = Message(buf);
     let count = msg.int4()?;
-    // PostgreSQL allocates one pointer per announced range before it reads any of them.
-    let size = 8 * i64::from(count);
     if count < 0 {
         return Err(PgError::new(
-            SqlState::PROGRAM_LIMIT_EXCEEDED,
-            format!("invalid memory allocation request size 8 * {}", i64::from(count) as u64),
+            SqlState::INVALID_BINARY_REPRESENTATION,
+            format!("invalid multirange range count: {count}"),
         ));
     }
+    // PostgreSQL allocates one pointer per announced range before it reads any of them.
+    let size = 8 * i64::from(count);
     if size > 0x3fff_ffff {
         return Err(PgError::internal(format!("invalid memory alloc request size {size}")));
     }
@@ -346,4 +346,23 @@ pub(crate) fn multirange_send(ctx: &IoCtx, d: &Datum) -> Result<Vec<u8>> {
         put_field(&mut out, &range_bytes(ctx, r)?)?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::IoConfig;
+    use crate::oids;
+
+    #[test]
+    fn multirange_recv_rejects_negative_count_with_22p03() {
+        let env = crate::registry::builtin_env();
+        let cfg = IoConfig::default();
+        let ctx = IoCtx::new(env, &cfg);
+        let ty = TypeId::of(oids::INT4MULTIRANGE);
+        for bad_count in [-1i32, -42, i32::MIN] {
+            let err = multirange_recv(&ctx, ty, &bad_count.to_be_bytes()).unwrap_err();
+            assert_eq!(err.sqlstate, SqlState::INVALID_BINARY_REPRESENTATION);
+        }
+    }
 }
