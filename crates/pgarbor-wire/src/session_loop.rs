@@ -271,8 +271,10 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                         return Ok(());
                     }
                     Action::Query | Action::Extended | Action::Sync | Action::FunctionCall => {
+                        let skip_checkout = matches!(msg, Frontend::Flush)
+                            || (action == Action::Sync && ctx.skipping_until_sync);
                         if let Some(pool_state) = ctx.pool_state.as_mut()
-                            && !matches!(msg, Frontend::Flush)
+                            && !skip_checkout
                             && let Err(pool_err) = pool_state.begin_statement()
                         {
                             let err = pool_err.to_pg_error();
@@ -319,6 +321,20 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                                         &mut ctx.portal_formats,
                                     ) {
                                         Ok(changed) => {
+                                            if session.txn_status() != TxnStatus::Idle {
+                                                pool_state.release_with_reset(false, true);
+                                                if let Some(m) = &ctx.shared.config.metrics {
+                                                    m.inc_errors();
+                                                }
+                                                let fatal = PgError::new(
+                                                    SqlState::ACTIVE_SQL_TRANSACTION,
+                                                    "pool reset_sql left session in transaction",
+                                                )
+                                                .with_severity(Severity::Fatal);
+                                                let mut io = ctx.io.borrow_mut();
+                                                send_fatal(&mut io, &mut ctx.reporter, &fatal)?;
+                                                return Ok(());
+                                            }
                                             if !changed.is_empty() {
                                                 ctx.reporter.note_all(&changed);
                                             }
@@ -327,12 +343,25 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                                                 let mut io = ctx.io.borrow_mut();
                                                 if io.codec != codec {
                                                     io.codec = codec;
+                                                    if let Ok(enc_name) = session.setting("client_encoding") {
+                                                        ctx.reporter.note("client_encoding", &enc_name);
+                                                    }
+                                                }
+                                                let pending_params = ctx.reporter.drain();
+                                                if !pending_params.is_empty() {
+                                                    for param in pending_params {
+                                                        io.send(&param)?;
+                                                    }
+                                                    io.flush()?;
                                                 }
                                             }
                                             pool_state.release_with_reset(true, false);
                                         }
                                         Err(err) => {
                                             pool_state.release_with_reset(false, true);
+                                            if let Some(m) = &ctx.shared.config.metrics {
+                                                m.inc_errors();
+                                            }
                                             let fatal = err.with_severity(Severity::Fatal);
                                             let mut io = ctx.io.borrow_mut();
                                             send_fatal(&mut io, &mut ctx.reporter, &fatal)?;
@@ -459,5 +488,176 @@ mod tests {
             pos += 1 + len;
         }
         assert_eq!(tags, vec![b'1', b'2', b'D', b'C', b'Z']);
+    }
+
+    fn push_frame(buf: &mut Vec<u8>, tag: u8, body: &[u8]) {
+        buf.push(tag);
+        buf.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        buf.extend_from_slice(body);
+    }
+
+    fn parse_frames(buf: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        while pos < buf.len() {
+            let len = u32::from_be_bytes(buf[pos + 1..pos + 5].try_into().expect("len")) as usize;
+            out.push((buf[pos], buf[pos + 5..pos + 1 + len].to_vec()));
+            pos += 1 + len;
+        }
+        out
+    }
+
+    #[test]
+    fn tx_pool_reset_syncs_parameter_status_and_codec() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        let pool = crate::pool::ConnectionPool::new(
+            crate::pool::PoolConfig {
+                mode: crate::pool::PoolMode::Transaction,
+                max_backends: 1,
+                max_waiters: 1,
+                wait_timeout: Duration::from_millis(200),
+                reset_sql: crate::pool::DEFAULT_RESET_SQL.into(),
+            },
+            vec![crate::pool::PoolSlot { id: 0 }],
+        )
+        .expect("pool");
+        let db = pgarbor::Database::in_memory().expect("db");
+        let shared = Arc::new(crate::shared::Shared::new(db, crate::ServerConfig::loopback("main")));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        let (server, _) = listener.accept().expect("accept");
+        let mut io = ConnIo::new(crate::transport::Stream::Tcp(server), 1, &shared.config).expect("io");
+        let mut session = shared.db.session_on(&shared.config.branch_ref(), pgarbor::SessionOptions::default()).expect("session");
+        io.codec = session.text_codec().expect("codec");
+        let initial = session.startup_param_status().expect("startup params");
+        let shared_io = Rc::new(RefCell::new(io));
+        let mut ctx = SessionCtx::new(Rc::clone(&shared_io), &shared, &initial);
+        ctx.pool_state = Some(crate::pool::ClientPoolState::new(pool));
+
+        let mut req = Vec::new();
+        push_frame(&mut req, b'Q', b"SET client_encoding = 'LATIN1'\0");
+        push_frame(&mut req, b'X', b"");
+        client.write_all(&req).expect("write");
+        run(&mut ctx, &mut session).expect("run");
+        assert_eq!(shared_io.borrow().codec, session.text_codec().expect("utf8 codec"));
+        drop(ctx);
+        drop(shared_io);
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).expect("read");
+        let frames = parse_frames(&resp);
+        let enc_updates: Vec<&[u8]> = frames
+            .iter()
+            .filter(|(t, b)| *t == b'S' && b.starts_with(b"client_encoding\0"))
+            .map(|(_, b)| &b[b"client_encoding\0".len()..])
+            .collect();
+        assert_eq!(enc_updates.last().copied(), Some(&b"UTF8\0"[..]), "reset must emit UTF8: {enc_updates:?}");
+    }
+
+    #[test]
+    fn tx_pool_reset_leaving_in_txn_discards_slot_and_fatals() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        let metrics = Arc::new(crate::metrics::MetricsRegistry::new());
+        let pool = crate::pool::ConnectionPool::new(
+            crate::pool::PoolConfig {
+                mode: crate::pool::PoolMode::Transaction,
+                max_backends: 1,
+                max_waiters: 1,
+                wait_timeout: Duration::from_millis(200),
+                reset_sql: "BEGIN".into(),
+            },
+            vec![crate::pool::PoolSlot { id: 0 }],
+        )
+        .expect("pool");
+        let db = pgarbor::Database::in_memory().expect("db");
+        let mut cfg = crate::ServerConfig::loopback("main");
+        cfg.metrics = Some(Arc::clone(&metrics));
+        let shared = Arc::new(crate::shared::Shared::new(db, cfg));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        let (server, _) = listener.accept().expect("accept");
+        let mut io = ConnIo::new(crate::transport::Stream::Tcp(server), 1, &shared.config).expect("io");
+        let mut session = shared.db.session_on(&shared.config.branch_ref(), pgarbor::SessionOptions::default()).expect("session");
+        io.codec = session.text_codec().expect("codec");
+        let initial = session.startup_param_status().expect("startup params");
+        let shared_io = Rc::new(RefCell::new(io));
+        let mut ctx = SessionCtx::new(Rc::clone(&shared_io), &shared, &initial);
+        ctx.pool_state = Some(crate::pool::ClientPoolState::new(pool.clone()));
+
+        let mut req = Vec::new();
+        push_frame(&mut req, b'Q', b"SELECT 1\0");
+        client.write_all(&req).expect("write");
+        run(&mut ctx, &mut session).expect("run returns Ok after fatal");
+        drop(ctx);
+        drop(shared_io);
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).expect("read");
+        assert!(resp.windows(6).any(|w| w == b"C25001"), "expected FATAL 25001");
+        let snap = pool.stats().snapshot();
+        assert_eq!(snap.active, 0);
+        assert_eq!(snap.idle, 0, "slot must be discarded when reset leaves InTransaction");
+        assert_eq!(snap.resets_total, 0);
+        assert_eq!(metrics.errors_total(), 1);
+    }
+
+    #[test]
+    fn tx_pool_sync_while_skipping_skips_checkout() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        let pool = crate::pool::ConnectionPool::new(
+            crate::pool::PoolConfig {
+                mode: crate::pool::PoolMode::Transaction,
+                max_backends: 1,
+                max_waiters: 1,
+                wait_timeout: Duration::from_millis(50),
+                reset_sql: crate::pool::DEFAULT_RESET_SQL.into(),
+            },
+            vec![crate::pool::PoolSlot { id: 0 }],
+        )
+        .expect("pool");
+        let _held = pool.acquire().expect("hold only slot");
+
+        let db = pgarbor::Database::in_memory().expect("db");
+        let shared = Arc::new(crate::shared::Shared::new(db, crate::ServerConfig::loopback("main")));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        let (server, _) = listener.accept().expect("accept");
+        let mut io = ConnIo::new(crate::transport::Stream::Tcp(server), 1, &shared.config).expect("io");
+        let mut session = shared.db.session_on(&shared.config.branch_ref(), pgarbor::SessionOptions::default()).expect("session");
+        io.codec = session.text_codec().expect("codec");
+        let initial = session.startup_param_status().expect("startup params");
+        let shared_io = Rc::new(RefCell::new(io));
+        let mut ctx = SessionCtx::new(Rc::clone(&shared_io), &shared, &initial);
+        ctx.pool_state = Some(crate::pool::ClientPoolState::new(pool.clone()));
+        ctx.skipping_until_sync = true;
+
+        let mut req = Vec::new();
+        push_frame(&mut req, b'S', b"");
+        push_frame(&mut req, b'X', b"");
+        client.write_all(&req).expect("write");
+        run(&mut ctx, &mut session).expect("run");
+        assert!(!ctx.skipping_until_sync);
+        drop(ctx);
+        drop(shared_io);
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).expect("read");
+        assert!(!resp.windows(6).any(|w| w == b"C53300"), "Sync while skipping must not checkout");
+        assert_eq!(parse_frames(&resp).last().map(|(t, b)| (*t, b.as_slice())), Some((b'Z', &b"I"[..])));
     }
 }

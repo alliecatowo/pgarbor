@@ -146,5 +146,66 @@ fn interleaved_appends_from_multiple_handles_preserve_valid_chain() {
         let link = dir.path().join("link.jsonl");
         std::os::unix::fs::symlink(&target, &link).expect("symlink");
         assert!(AuditLog::open(&link).is_err(), "symlink audit log must be rejected");
+        assert!(verify_chain(&link).is_err(), "verify_chain must reject symlink via O_NOFOLLOW");
+        assert!(verify_chain(dir.path()).is_err(), "verify_chain must reject directory");
     }
+}
+
+#[test]
+fn append_detects_rotation_truncation_and_same_length_overwrites() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Rotation / inode swap.
+    let rot_path = dir.path().join("rot.jsonl");
+    let rot = AuditLog::open(&rot_path).expect("open rot");
+    rot.append_at(1, sample_event("e1", "alpha")).expect("append 1");
+    let rotated = dir.path().join("rot.jsonl.1");
+    std::fs::rename(&rot_path, &rotated).expect("rename");
+    std::fs::write(&rot_path, "").expect("replace with fresh file");
+    let err = rot.append_at(2, sample_event("e2", "beta")).expect_err("rotation must fail");
+    assert_eq!(err.sqlstate.code(), "58030");
+
+    // 2. Unlink.
+    let unl_path = dir.path().join("unl.jsonl");
+    let unl = AuditLog::open(&unl_path).expect("open unl");
+    unl.append_at(1, sample_event("e1", "alpha")).expect("append 1");
+    std::fs::remove_file(&unl_path).expect("unlink");
+    assert!(unl.append_at(2, sample_event("e2", "beta")).is_err());
+
+    // 3. Truncation.
+    let trunc_path = dir.path().join("trunc.jsonl");
+    let trunc = AuditLog::open(&trunc_path).expect("open trunc");
+    trunc.append_at(1, sample_event("e1", "alpha")).expect("append 1");
+    std::fs::write(&trunc_path, "").expect("truncate");
+    let err = trunc.append_at(2, sample_event("e2", "beta")).expect_err("truncation must fail");
+    assert_eq!(err.sqlstate.code(), "XX001");
+
+    // 4. Same-length overwrite in middle record (detected on next append).
+    let ow_path = dir.path().join("ow.jsonl");
+    let ow = AuditLog::open(&ow_path).expect("open ow");
+    ow.append_at(1, sample_event("e1", "aaaa")).expect("r1");
+    ow.append_at(2, sample_event("e2", "bbbb")).expect("r2");
+    ow.append_at(3, sample_event("e3", "cccc")).expect("r3");
+    let mut data = std::fs::read(&ow_path).expect("read");
+    let pos = data.windows(4).position(|w| w == b"bbbb").expect("find bbbb");
+    data[pos] = b'X';
+    std::fs::write(&ow_path, &data).expect("overwrite middle same length");
+    let err = ow.append_at(4, sample_event("e4", "dddd")).expect_err("same-len overwrite must fail");
+    assert_eq!(err.sqlstate.code(), "XX001");
+
+    // 5. Tail overwrite followed by external append (detected before O(delta) verify).
+    let tail_path = dir.path().join("tail.jsonl");
+    let tail = AuditLog::open(&tail_path).expect("open tail");
+    tail.append_at(1, sample_event("e1", "aaaa")).expect("r1");
+    let mut data = std::fs::read(&tail_path).expect("read");
+    let pos = data.windows(4).position(|w| w == b"aaaa").expect("find aaaa");
+    data[pos] = b'Z';
+    let mut f = std::fs::OpenOptions::new().write(true).open(&tail_path).expect("open raw");
+    f.write_all(&data).expect("write tampered tail");
+    f.write_all(b"{}\n").expect("append extra bytes");
+    f.sync_data().expect("sync");
+    drop(f);
+    let err = tail.append_at(2, sample_event("e2", "bbbb")).expect_err("tail overwrite+append must fail");
+    assert_eq!(err.sqlstate.code(), "XX001");
 }

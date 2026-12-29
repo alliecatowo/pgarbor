@@ -75,6 +75,7 @@ pub enum AuthMethod {
     Cleartext,
     Md5,
     Scram,
+    Oidc,
 }
 
 /// Pick the method (module docs table) or refuse the connection (`28000` pg_hba-style message).
@@ -102,6 +103,7 @@ fn choose_method_with_tls(
     let method = match policy {
         AuthPolicy::Trust => AuthMethod::Trust,
         AuthPolicy::Cert => AuthMethod::Cert,
+        AuthPolicy::Oidc => AuthMethod::Oidc,
         AuthPolicy::Password => AuthMethod::Cleartext,
         AuthPolicy::Md5 => if scram { AuthMethod::Scram } else { AuthMethod::Md5 },
         AuthPolicy::ScramSha256 => AuthMethod::Scram,
@@ -174,7 +176,7 @@ pub fn authenticate(
         },
         None => shared.config.branch_ref(),
     };
-    let (policy, client, cert_map) = if let Some(hba_lock) = &shared.config.hba {
+    let (policy, client, auth_map) = if let Some(hba_lock) = &shared.config.hba {
         let rules = hba_lock.read().unwrap_or_else(|e| e.into_inner()).clone();
         let role_groups = if rules.has_group_selectors() {
             load_role_membership(shared, &auth_branch, &startup.user)
@@ -207,9 +209,19 @@ pub fn authenticate(
         return send_fatal(io, PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
             format!("certificate authentication failed for user \"{}\"", startup.user)));
     }
+    if policy == AuthPolicy::Oidc {
+        if !encrypted && !io.peer().is_unix {
+            return send_fatal(io, PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+                "oidc authentication requires TLS or local Unix socket"));
+        }
+        if shared.config.oidc.is_none() {
+            return send_fatal(io, PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+                "oidc authentication is not configured"));
+        }
+    }
     if let Some(client_policy) = client {
-        let permitted = match (&cert_map, client_policy) {
-            (Some((maps, map_name)), crate::tls::ClientCert::VerifyFull) => {
+        let permitted = match (policy, &auth_map, client_policy) {
+            (AuthPolicy::Cert, Some((maps, map_name)), crate::tls::ClientCert::VerifyFull) => {
                 extract_client_cn(io.reader.stream())
                     .zip(maps.as_ref())
                     .is_some_and(|(cn, maps)| maps.allows(map_name, &cn, &startup.user))
@@ -252,6 +264,28 @@ pub fn authenticate(
                     Some(v) => verify_plain_password(v, &startup.user, &password).map_err(WireError::Pg)?,
                     None => false,
                 };
+            }
+            AuthMethod::Oidc => {
+                let Some(oidc) = shared.config.oidc.as_ref() else {
+                    return Err(WireError::fatal(PgError::new(
+                        SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+                        "oidc authentication is not configured",
+                    )));
+                };
+                io.send_flush(&Backend::AuthenticationCleartextPassword)?;
+                let body = read_password(io, deadline)?;
+                let token = crate::frontend::parse_password(&body).map_err(WireError::Pg)?;
+                authenticated = !expired
+                    && role.is_some()
+                    && match oidc.verify_now(&token) {
+                        Ok((_claims, claimed_identity)) => match &auth_map {
+                            Some((maps, map_name)) => maps
+                                .as_ref()
+                                .is_some_and(|m| m.allows(map_name, &claimed_identity, &startup.user)),
+                            None => claimed_identity == startup.user,
+                        },
+                        Err(_) => false,
+                    };
             }
             AuthMethod::Md5 => {
                 let mut salt = [0u8; 4];

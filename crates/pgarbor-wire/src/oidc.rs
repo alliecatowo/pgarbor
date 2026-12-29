@@ -4,14 +4,13 @@
 //! Provides constant-time HS256 verification and the pluggable [`SignatureVerifier`]
 //! trait for RS256/ES256 KMS or JWKS hooks without adding cryptographic dependencies.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hmac::{Hmac, Mac};
 use pgarbor_common::{PgError, Result, SqlState};
-use sha2::Sha256;
 
-type HmacSha256 = Hmac<Sha256>;
 const MAX_TOKEN_LEN: usize = 16 * 1024;
 const MAX_JSON_DEPTH: usize = 16;
 /// Maximum allowed clock-skew leeway in seconds (5 minutes).
@@ -113,9 +112,78 @@ impl SignatureVerifier for Hs256Verifier {
         {
             return Err(auth_error("JWT key identifier (kid) mismatch"));
         }
-        let mut mac = HmacSha256::new_from_slice(&self.secret).map_err(|_| auth_error("invalid HS256 key"))?;
-        mac.update(signing_input);
-        mac.verify_slice(signature).map_err(|_| auth_error("JWT signature verification failed"))
+        let expected = pgarbor_common::crypto::hmac_sha256(&self.secret, signing_input);
+        if !pgarbor_common::crypto::ct_eq(&expected, signature) {
+            return Err(auth_error("JWT signature verification failed"));
+        }
+        Ok(())
+    }
+}
+
+/// Ready-to-use OIDC token authenticator pairing validation policy with a signature verifier.
+#[derive(Clone)]
+pub struct OidcAuth {
+    config: OidcConfig,
+    verifier: Arc<dyn SignatureVerifier>,
+}
+
+impl std::fmt::Debug for OidcAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OidcAuth")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OidcAuth {
+    /// Construct an authenticator from policy config and a signature verifier.
+    pub fn new(config: OidcConfig, verifier: Arc<dyn SignatureVerifier>) -> Result<Self> {
+        if config.issuer.is_empty() || config.audience.is_empty() {
+            return Err(config_error("OIDC issuer and audience must not be empty"));
+        }
+        Ok(Self { config, verifier })
+    }
+
+    /// Construct a constant-time HS256 authenticator with default strict policy.
+    pub fn hs256(
+        issuer: impl Into<String>,
+        audience: impl Into<String>,
+        secret: impl Into<Vec<u8>>,
+    ) -> Result<Self> {
+        Self::hs256_with_config(OidcConfig::new(issuer, audience), secret)
+    }
+
+    /// Construct a constant-time HS256 authenticator with custom [`OidcConfig`].
+    pub fn hs256_with_config(config: OidcConfig, secret: impl Into<Vec<u8>>) -> Result<Self> {
+        let verifier = Hs256Verifier::new(secret)?;
+        Self::new(config, Arc::new(verifier))
+    }
+
+    /// Return the underlying validation policy.
+    pub fn config(&self) -> &OidcConfig {
+        &self.config
+    }
+
+    /// Verify a JWT at the specified Unix timestamp (seconds).
+    pub fn verify_token(&self, token: &str, now_unix_secs: i64) -> Result<OidcClaims> {
+        self.config.verify_token(token, self.verifier.as_ref(), now_unix_secs)
+    }
+
+    /// Verify a JWT at the specified Unix timestamp and resolve its mapped role claim.
+    pub fn verify_and_resolve_role(&self, token: &str, now_unix_secs: i64) -> Result<(OidcClaims, String)> {
+        let claims = self.verify_token(token, now_unix_secs)?;
+        let role = self.config.resolve_role(&claims)?;
+        Ok((claims, role))
+    }
+
+    /// Verify a JWT against the current wall-clock time (fails closed on clock error).
+    pub fn verify_now(&self, token: &str) -> Result<(OidcClaims, String)> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| auth_error("system clock precedes Unix epoch"))?;
+        let now_secs = i64::try_from(now.as_secs())
+            .map_err(|_| auth_error("system clock overflow"))?;
+        self.verify_and_resolve_role(token, now_secs)
     }
 }
 
@@ -524,9 +592,8 @@ mod tests {
             URL_SAFE_NO_PAD.encode(header_json.as_bytes()),
             URL_SAFE_NO_PAD.encode(payload_json.as_bytes())
         );
-        let mut mac = HmacSha256::new_from_slice(secret).expect("hmac key");
-        mac.update(input.as_bytes());
-        format!("{input}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+        let sig = pgarbor_common::crypto::hmac_sha256(secret, input.as_bytes());
+        format!("{input}.{}", URL_SAFE_NO_PAD.encode(sig))
     }
 
     fn base_config() -> OidcConfig {
@@ -681,3 +748,7 @@ mod tests {
         assert!(cfg.verify_token(&format!("{no_typ}.{payload}.{}", URL_SAFE_NO_PAD.encode(b"kms-ok")), &MockRs256Verifier, NOW).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "oidc_tests.rs"]
+mod wire_tests;

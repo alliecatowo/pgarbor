@@ -123,6 +123,10 @@ impl Rules {
         self.records.iter().any(|rule| rule.client.is_some())
     }
 
+    pub fn needs_oidc(&self) -> bool {
+        self.records.iter().any(|rule| rule.method == Some(AuthPolicy::Oidc))
+    }
+
     /// True when any rule uses `+group` role-membership matching.
     pub(crate) fn has_group_selectors(&self) -> bool {
         self.records
@@ -269,6 +273,7 @@ impl Record {
         let method = match method_raw.as_str() {
             "reject" => None,
             "cert" if kind == "hostssl" => Some(AuthPolicy::Cert),
+            "oidc" if matches!(kind.as_str(), "hostssl" | "local") => Some(AuthPolicy::Oidc),
             "scram-sha-256" => Some(AuthPolicy::ScramSha256),
             "md5" => Some(AuthPolicy::Md5),
             "password" => Some(AuthPolicy::Password),
@@ -299,7 +304,7 @@ impl Record {
                     });
                 }
                 "map" => {
-                    if method != Some(AuthPolicy::Cert) {
+                    if !matches!(method, Some(AuthPolicy::Cert | AuthPolicy::Oidc)) {
                         return Err("unsupported map option for this authentication method");
                     }
                     if val.text.is_empty() {

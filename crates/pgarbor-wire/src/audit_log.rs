@@ -76,11 +76,83 @@ pub struct VerifyReport {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TailDigest {
+    offset: u64,
+    len: usize,
+    sha256: [u8; 32],
+}
+
+impl TailDigest {
+    fn compute(offset: u64, bytes: &[u8]) -> Self {
+        Self { offset, len: bytes.len(), sha256: pgarbor_common::crypto::sha256(bytes) }
+    }
+}
+
+#[cfg(unix)]
+fn file_dev_ino(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(unix)]
+fn file_stamp(meta: &std::fs::Metadata) -> (i64, i64, i64, i64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.ctime(), meta.ctime_nsec(), meta.mtime(), meta.mtime_nsec())
+}
+
+#[cfg(not(unix))]
+fn file_stamp(_meta: &std::fs::Metadata) -> (i64, i64, i64, i64) {
+    (0, 0, 0, 0)
+}
+
+fn open_regular_file(path: &Path, create_append: bool) -> Result<(File, std::fs::Metadata)> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    if create_append {
+        opts.create(true).append(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if create_append {
+            opts.mode(0o600);
+        }
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|err| {
+        let verb = if create_append { "open" } else { "read" };
+        PgError::new(SqlState::IO_ERROR, format!("cannot {verb} audit log: {err}"))
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot inspect audit log: {err}")))?;
+    if !meta.is_file() {
+        return Err(PgError::new(SqlState::IO_ERROR, "audit log path must be a regular file"));
+    }
+    Ok((file, meta))
+}
+
+fn tail_matches(mut file: &File, tail: Option<TailDigest>) -> Result<bool> {
+    let Some(t) = tail else { return Ok(true); };
+    file.seek(SeekFrom::Start(t.offset))
+        .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot seek audit log: {err}")))?;
+    let mut buf = vec![0u8; t.len];
+    if file.read_exact(&mut buf).is_err() {
+        return Ok(false);
+    }
+    Ok(pgarbor_common::crypto::ct_eq(&pgarbor_common::crypto::sha256(&buf), &t.sha256))
+}
+
 struct AuditLogInner {
     file: File,
     next_seq: u64,
     prev_hash: String,
     last_len: u64,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    last_stamp: (i64, i64, i64, i64),
+    last_tail: Option<TailDigest>,
 }
 
 /// Thread-safe append-only audit log writer (created with mode `0600` on Unix).
@@ -100,35 +172,20 @@ impl AuditLog {
     /// hash after verifying any existing chain.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let mut opts = OpenOptions::new();
-        opts.create(true).read(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let file = opts
-            .open(&path)
-            .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot open audit log: {err}")))?;
-        let meta = file
-            .metadata()
-            .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot inspect audit log: {err}")))?;
-        if !meta.is_file() {
-            return Err(PgError::new(SqlState::IO_ERROR, "audit log path must be a regular file"));
-        }
+        let (file, meta) = open_regular_file(&path, true)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot chmod audit log to 0600: {err}")))?;
         }
-        let (report, last_len) = {
+        let (report, last_tail, last_len, last_stamp) = {
             let _lock = FileLock::exclusive(&file)?;
-            let len = file
+            let meta = file
                 .metadata()
-                .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot inspect audit log: {err}")))?
-                .len();
-            (verify_chain_file(&file)?, len)
+                .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot inspect audit log: {err}")))?;
+            let (report, tail) = verify_chain_from(&file, 0, 1, GENESIS_PREV_HASH.to_owned())?;
+            (report, tail, meta.len(), file_stamp(&meta))
         };
         if !report.valid {
             return Err(PgError::new(
@@ -149,6 +206,10 @@ impl AuditLog {
                 next_seq,
                 prev_hash: report.head_hash,
                 last_len,
+                #[cfg(unix)]
+                dev_ino: file_dev_ino(&meta),
+                last_stamp,
+                last_tail,
             }),
         })
     }
@@ -169,15 +230,43 @@ impl AuditLog {
     /// Append a record with an explicit Unix timestamp in milliseconds.
     pub fn append_at(&self, ts_unix_ms: u64, event: AuditEvent) -> Result<AuditRecord> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let AuditLogInner { file, next_seq: cur_next_seq, prev_hash: cur_prev_hash, last_len } = &mut *inner;
+        let AuditLogInner {
+            file, next_seq: cur_next_seq, prev_hash: cur_prev_hash, last_len,
+            #[cfg(unix)] dev_ino, last_stamp, last_tail,
+        } = &mut *inner;
         let (seq, prev_hash, hash) = {
             let _lock = FileLock::exclusive(file)?;
-            let current_len = file
+            let meta = file
                 .metadata()
-                .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot inspect audit log: {err}")))?
-                .len();
-            if current_len != *last_len {
-                let report = verify_chain_file(file)?;
+                .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot inspect audit log: {err}")))?;
+            #[cfg(unix)]
+            {
+                let path_meta = std::fs::symlink_metadata(&self.path).map_err(|_| {
+                    PgError::new(SqlState::IO_ERROR, "audit log file was rotated or replaced")
+                })?;
+                if !path_meta.is_file()
+                    || file_dev_ino(&path_meta) != *dev_ino
+                    || file_dev_ino(&meta) != *dev_ino
+                {
+                    return Err(PgError::new(SqlState::IO_ERROR, "audit log file was rotated or replaced"));
+                }
+            }
+            let current_len = meta.len();
+            let current_stamp = file_stamp(&meta);
+            if current_len < *last_len {
+                return Err(PgError::new(
+                    SqlState::DATA_CORRUPTED,
+                    "audit log integrity check failed: file truncated or replaced",
+                ));
+            } else if current_len > *last_len {
+                if !tail_matches(file, *last_tail)? {
+                    return Err(PgError::new(
+                        SqlState::DATA_CORRUPTED,
+                        "audit log integrity check failed: tail record modified",
+                    ));
+                }
+                let (report, tail) =
+                    verify_chain_from(file, *last_len, *cur_next_seq, cur_prev_hash.clone())?;
                 if !report.valid {
                     return Err(PgError::new(
                         SqlState::DATA_CORRUPTED,
@@ -192,6 +281,21 @@ impl AuditLog {
                 })?;
                 *cur_prev_hash = report.head_hash;
                 *last_len = current_len;
+                *last_tail = tail;
+                *last_stamp = current_stamp;
+            } else if current_stamp != *last_stamp || !tail_matches(file, *last_tail)? {
+                let (report, tail) = verify_chain_from(file, 0, 1, GENESIS_PREV_HASH.to_owned())?;
+                if !report.valid {
+                    return Err(PgError::new(
+                        SqlState::DATA_CORRUPTED,
+                        format!(
+                            "audit log integrity check failed: {}",
+                            report.error.as_deref().unwrap_or("corrupted chain")
+                        ),
+                    ));
+                }
+                *last_tail = tail;
+                *last_stamp = current_stamp;
             }
             let seq = *cur_next_seq;
             let next_seq = seq.checked_add(1).ok_or_else(|| {
@@ -211,6 +315,10 @@ impl AuditLog {
             *cur_next_seq = next_seq;
             *cur_prev_hash = hash.clone();
             *last_len = current_len.saturating_add(line.len() as u64);
+            *last_tail = Some(TailDigest::compute(current_len, line.as_bytes()));
+            if let Ok(after_meta) = file.metadata() {
+                *last_stamp = file_stamp(&after_meta);
+            }
             (seq, prev_hash, hash)
         };
         Ok(AuditRecord {
@@ -231,22 +339,28 @@ impl AuditLog {
 /// Verify the SHA-256 hash chain, sequence continuity, canonical JSON formatting, and completeness
 /// of an audit log file by streaming line-by-line with a bounded per-line buffer.
 pub fn verify_chain(path: impl AsRef<Path>) -> Result<VerifyReport> {
-    let file = File::open(path.as_ref())
-        .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot read audit log: {err}")))?;
+    let (file, _meta) = open_regular_file(path.as_ref(), false)?;
     let _lock = FileLock::shared(&file)?;
-    verify_chain_file(&file)
+    verify_chain_from(&file, 0, 1, GENESIS_PREV_HASH.to_owned()).map(|(r, _)| r)
 }
 
-fn verify_chain_file(mut file: &File) -> Result<VerifyReport> {
-    file.seek(SeekFrom::Start(0))
+fn verify_chain_from(
+    mut file: &File,
+    start_offset: u64,
+    start_seq: u64,
+    start_prev_hash: String,
+) -> Result<(VerifyReport, Option<TailDigest>)> {
+    file.seek(SeekFrom::Start(start_offset))
         .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot seek audit log: {err}")))?;
     let mut reader = BufReader::new(file);
     let mut line_buf = Vec::new();
-    let mut expected_seq: u64 = 1;
-    let mut expected_prev = GENESIS_PREV_HASH.to_owned();
+    let mut expected_seq: u64 = start_seq;
+    let mut expected_prev = start_prev_hash;
     let mut first_seq = None;
     let mut last_seq = None;
     let mut count: u64 = 0;
+    let mut pos = start_offset;
+    let mut last_tail = None;
 
     loop {
         line_buf.clear();
@@ -257,85 +371,87 @@ fn verify_chain_file(mut file: &File) -> Result<VerifyReport> {
         if read == 0 {
             break;
         }
-        let line_no = count.saturating_add(1);
+        let line_no = start_seq.saturating_add(count);
+        let line_offset = pos;
+        pos = pos.saturating_add(read as u64);
         if line_buf.len() > MAX_LINE_BYTES && !line_buf.ends_with(b"\n") {
-            return Ok(invalid_report(
+            return Ok((invalid_report(
                 count,
                 first_seq,
                 last_seq,
                 expected_prev,
                 format!("line {line_no}: record exceeds {MAX_LINE_BYTES} byte limit"),
-            ));
+            ), last_tail));
         }
         if !line_buf.ends_with(b"\n") {
-            return Ok(invalid_report(
+            return Ok((invalid_report(
                 count,
                 first_seq,
                 last_seq,
                 expected_prev,
                 "truncated audit log: missing trailing newline".into(),
-            ));
+            ), last_tail));
         }
         let raw_line = &line_buf[..line_buf.len() - 1];
         if raw_line.len() > MAX_LINE_BYTES {
-            return Ok(invalid_report(
+            return Ok((invalid_report(
                 count,
                 first_seq,
                 last_seq,
                 expected_prev,
                 format!("line {line_no}: record exceeds {MAX_LINE_BYTES} byte limit"),
-            ));
+            ), last_tail));
         }
         let line = match std::str::from_utf8(raw_line) {
             Ok(s) => s,
             Err(err) => {
-                return Ok(invalid_report(
+                return Ok((invalid_report(
                     count,
                     first_seq,
                     last_seq,
                     expected_prev,
                     format!("line {line_no}: audit log is not valid UTF-8: {err}"),
-                ));
+                ), last_tail));
             }
         };
         if line.is_empty() || line.ends_with('\r') {
-            return Ok(invalid_report(
+            return Ok((invalid_report(
                 count,
                 first_seq,
                 last_seq,
                 expected_prev,
                 format!("line {line_no}: empty or non-LF terminated record"),
-            ));
+            ), last_tail));
         }
         let rec = match parse_record(line) {
             Ok(rec) => rec,
             Err(msg) => {
-                return Ok(invalid_report(
+                return Ok((invalid_report(
                     count,
                     first_seq,
                     last_seq,
                     expected_prev,
                     format!("line {line_no}: {msg}"),
-                ));
+                ), last_tail));
             }
         };
         if rec.seq != expected_seq {
-            return Ok(invalid_report(
+            return Ok((invalid_report(
                 count,
                 first_seq,
                 last_seq,
                 expected_prev,
                 format!("line {line_no}: expected seq {expected_seq}, found {}", rec.seq),
-            ));
+            ), last_tail));
         }
         if rec.prev_hash != expected_prev {
-            return Ok(invalid_report(
+            return Ok((invalid_report(
                 count,
                 first_seq,
                 last_seq,
                 expected_prev,
                 format!("line {line_no}: prev_hash mismatch"),
-            ));
+            ), last_tail));
         }
         let event = AuditEvent {
             event: rec.event.clone(),
@@ -348,54 +464,55 @@ fn verify_chain_file(mut file: &File) -> Result<VerifyReport> {
         let without_hash = canonical_without_hash(rec.seq, rec.ts_unix_ms, &event, &rec.prev_hash);
         let expected_hash = compute_hash(&rec.prev_hash, &without_hash);
         if rec.hash != expected_hash {
-            return Ok(invalid_report(
+            return Ok((invalid_report(
                 count,
                 first_seq,
                 last_seq,
                 expected_prev,
                 format!("line {line_no}: hash mismatch"),
-            ));
+            ), last_tail));
         }
         let mut expected_line = String::with_capacity(without_hash.len() + expected_hash.len() + 10);
         expected_line.push_str(&without_hash[..without_hash.len() - 1]);
         let _ = write!(expected_line, ",\"hash\":\"{expected_hash}\"}}");
         if line != expected_line {
-            return Ok(invalid_report(
+            return Ok((invalid_report(
                 count,
                 first_seq,
                 last_seq,
                 expected_prev,
                 format!("line {line_no}: non-canonical JSON record"),
-            ));
+            ), last_tail));
         }
         if first_seq.is_none() {
             first_seq = Some(rec.seq);
         }
         last_seq = Some(rec.seq);
+        last_tail = Some(TailDigest::compute(line_offset, &line_buf));
         count = count.saturating_add(1);
         expected_seq = match expected_seq.checked_add(1) {
             Some(next) => next,
             None => {
-                return Ok(invalid_report(
+                return Ok((invalid_report(
                     count,
                     first_seq,
                     last_seq,
                     expected_prev,
                     format!("line {line_no}: sequence overflow"),
-                ));
+                ), last_tail));
             }
         };
         expected_prev = rec.hash;
     }
 
-    Ok(VerifyReport {
+    Ok((VerifyReport {
         records: count,
         valid: true,
         first_seq,
         last_seq,
         head_hash: expected_prev,
         error: None,
-    })
+    }, last_tail))
 }
 
 fn invalid_report(

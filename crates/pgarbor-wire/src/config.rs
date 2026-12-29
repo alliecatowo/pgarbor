@@ -9,6 +9,7 @@
 //! | `Password` | AuthenticationCleartextPassword for every role (verifier may be plain `md5..` or SCRAM; the password is checked against whatever is stored) |
 //! | `Md5` | md5 challenge; roles with a SCRAM verifier are challenged with SCRAM instead (PG behavior) |
 //! | `ScramSha256` | SCRAM-SHA-256 for every role; a role with an md5 verifier fails with `28P01` |
+//! | `Oidc` | JWT/OIDC bearer token delivered over cleartext password framing (`hostssl`/`local` only) |
 //!
 //! ## TLS
 //! Plain TCP is the default. ServerConfig::require_tls loads a mandatory TLS identity.
@@ -44,10 +45,11 @@ pub enum AuthPolicy {
     Md5,
     ScramSha256,
     Cert,
+    Oidc,
 }
 
 impl AuthPolicy {
-    /// Parse the CLI spelling: `auto`, `cert`, `trust`, `password`, `md5`, `scram-sha-256` (also `scram`).
+    /// Parse the CLI spelling: `auto`, `cert`, `trust`, `password`, `md5`, `scram-sha-256` (also `scram`), `oidc`.
     pub fn parse(s: &str) -> Option<AuthPolicy> {
         match s.to_ascii_lowercase().as_str() {
             "auto" => Some(AuthPolicy::Auto),
@@ -56,6 +58,7 @@ impl AuthPolicy {
             "password" | "cleartext" => Some(AuthPolicy::Password),
             "md5" => Some(AuthPolicy::Md5),
             "scram-sha-256" | "scram" => Some(AuthPolicy::ScramSha256),
+            "oidc" => Some(AuthPolicy::Oidc),
             _ => None,
         }
     }
@@ -67,6 +70,7 @@ impl AuthPolicy {
             AuthPolicy::Password => "password",
             AuthPolicy::Md5 => "md5",
             AuthPolicy::ScramSha256 => "scram-sha-256",
+            AuthPolicy::Oidc => "oidc",
         }
     }
 }
@@ -138,6 +142,8 @@ pub struct ServerConfig {
     /// Optional branch check invoked after auth and branch resolution (e.g. disk-delta quota
     /// returning SQLSTATE `53100` and idle-TTL activity tracking).
     pub branch_session_check: Option<Arc<dyn Fn(&BranchId) -> Result<()> + Send + Sync>>,
+    /// Optional OIDC/JWT token authenticator used by `AuthPolicy::Oidc` and `oidc` HBA rules.
+    pub oidc: Option<crate::auth::oidc::OidcAuth>,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -168,6 +174,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("audit_log", &self.audit_log.is_some())
             .field("pool", &self.pool.is_some())
             .field("branch_session_check", &self.branch_session_check.is_some())
+            .field("oidc", &self.oidc.is_some())
             .finish()
     }
 }
@@ -201,6 +208,7 @@ impl ServerConfig {
             audit_log: None,
             pool: None,
             branch_session_check: None,
+            oidc: None,
         }
     }
 
@@ -238,6 +246,12 @@ impl ServerConfig {
             return Err(PgError::new(
                 SqlState::INVALID_PARAMETER_VALUE,
                 "hba_file certificate rules require TLS and a per-rule client CA",
+            ));
+        }
+        if rules.needs_oidc() && self.oidc.is_none() {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "hba_file oidc rules require oidc configuration",
             ));
         }
         let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
@@ -315,10 +329,27 @@ impl ServerConfig {
             .hba
             .as_ref()
             .is_some_and(|rules| rules.read().unwrap_or_else(|e| e.into_inner()).needs_client_ca());
+        let hba_needs_oidc = self
+            .hba
+            .as_ref()
+            .is_some_and(|rules| rules.read().unwrap_or_else(|e| e.into_inner()).needs_oidc());
         let client = self.tls_identity.as_ref().and_then(|identity| identity.client_policy());
         let per_rule = self.tls_identity.as_ref().is_some_and(|identity| identity.per_rule());
         if self.hba.is_some() && (self.auth != AuthPolicy::Auto || client.is_some()) {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "hba_file conflicts with a listener-wide authentication policy"));
+        }
+        if hba_needs_oidc && self.oidc.is_none() {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "hba_file oidc rules require oidc configuration"));
+        }
+        if self.auth == AuthPolicy::Oidc {
+            if self.oidc.is_none() {
+                return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "oidc authentication requires oidc configuration"));
+            }
+            if self.tls == TlsPolicy::Disabled
+                && self.listen.iter().any(|l| matches!(l, ListenAddr::Tcp { .. }))
+            {
+                return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "oidc authentication requires TLS for TCP listeners"));
+            }
         }
         if hba_needs_ca && !per_rule {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "hba_file certificate rules require TLS and a per-rule client CA"));
