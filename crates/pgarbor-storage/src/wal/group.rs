@@ -205,11 +205,12 @@ impl WalGroupCommit {
                     // Isolate stale/duplicate commit_seq frames cleanly so valid siblings proceed,
                     // moving frame_bytes by ownership without cloning.
                     let mut expected_seq = ring.last_commit_seq();
+                    let page_size = ring.header().page_size;
                     let mut encoded: Vec<(CommitSeq, Vec<u8>)> = Vec::with_capacity(sorted.len());
                     let mut valid_waiters: Vec<Arc<PendingWaiter>> = Vec::with_capacity(sorted.len());
                     let mut rejected: Vec<(Arc<PendingWaiter>, PgError)> = Vec::new();
                     for item in sorted {
-                        if let Err(err) = crate::wal::ring_codec::validate_v2_commit_frame_buf(&item.frame_bytes, item.commit_seq) {
+                        if let Err(err) = crate::wal::ring_codec::validate_v2_commit_frame_buf(&item.frame_bytes, item.commit_seq, page_size) {
                             rejected.push((item.waiter, err));
                         } else if item.commit_seq <= expected_seq {
                             let err = PgError::internal(format!(

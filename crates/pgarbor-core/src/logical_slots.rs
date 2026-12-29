@@ -66,6 +66,26 @@ fn inflight_writers(engine: &Engine, branch: BranchId, database: Oid, caller: Se
     active
 }
 
+fn ensure_no_write_xid(session: &SessionShared) -> Result<()> {
+    if session.backend_xid().is_some() {
+        return Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot create logical replication slot in transaction that has performed writes",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_temp_session_active(engine: &Engine, session: &Arc<SessionShared>, temporary: bool) -> Result<()> {
+    if temporary && !engine.sessions().get(session.id).is_some_and(|s| Arc::ptr_eq(&s, session)) {
+        return Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot create temporary replication slot for an inactive session",
+        ));
+    }
+    Ok(())
+}
+
 /// In-process coordinator for logical replication slots.
 #[derive(Debug, Default)]
 pub struct LogicalSlotManager {
@@ -284,20 +304,27 @@ impl LogicalSlotManager {
         change_log: &LogicalChangeLog,
         timeout: Option<Duration>,
     ) -> Result<CreateSlotResult> {
-        if opts.export_snapshot {
-            return Err(PgError::internal("create_slot_for_session does not support export_snapshot"));
-        }
-        if session.backend_xid().is_some() {
-            return Err(PgError::new(
-                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                "cannot create logical replication slot in transaction that has performed writes",
+        if opts.failover {
+            return Err(PgError::unimplemented(
+                "REPL-FAILOVER",
+                "failover logical replication slots are not supported",
             ));
         }
+        if opts.export_snapshot {
+            return Err(PgError::unimplemented(
+                "REPL-EXPORT-SNAPSHOT",
+                "export_snapshot is not supported by create_slot_for_session",
+            ));
+        }
+        ensure_no_write_xid(session)?;
         validate_create_opts(opts)?;
         ensure_slot_absent(&self.lock(), &opts.name)?;
+        ensure_temp_session_active(engine, session, opts.temporary)?;
         let branch = session.branch;
         let database = session.database_oid;
         self.wait_for_inflight_writers(engine, branch, database, session.id, &session.interrupts, timeout)?;
+        session.interrupts.check()?;
+        ensure_no_write_xid(session)?;
         let head = engine.branch_head(&branch, database)?;
         let consistent_seq = head.snapshot.commit_seq();
         let branch_generation = head.record.generation;
@@ -314,6 +341,9 @@ impl LogicalSlotManager {
             exported_snapshot: None,
         });
         let mut slots = self.lock();
+        session.interrupts.check()?;
+        ensure_no_write_xid(session)?;
+        ensure_temp_session_active(engine, session, opts.temporary)?;
         ensure_slot_absent(&slots, &opts.name)?;
         slots.insert(opts.name.clone(), slot.clone());
         self.slot_count.store(slots.len(), Ordering::Release);
@@ -675,5 +705,125 @@ mod tests {
         assert!(e.logical_slots().get_slot("perm_main").is_some());
         e.logical_slots().drop_slot_on_branch("perm_main", None, Some(main_branch)).unwrap();
         assert!(e.logical_slots().get_slot("perm_main").is_none());
+    }
+
+    #[test]
+    fn create_slot_for_session_rejects_failover_and_export_snapshot_0a000() {
+        let e = test_engine();
+        let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+
+        let mut failover_opts = slot_opts("s_failover", false);
+        failover_opts.failover = true;
+        let err = e
+            .logical_slots()
+            .create_slot_for_session(&e, s.shared(), &failover_opts, e.logical_change_log(), Some(Duration::from_millis(50)))
+            .unwrap_err();
+        assert_eq!(err.sqlstate.code(), "0A000");
+        assert!(e.logical_slots().get_slot("s_failover").is_none());
+
+        let mut export_opts = slot_opts("s_export", false);
+        export_opts.export_snapshot = true;
+        let err = e
+            .logical_slots()
+            .create_slot_for_session(&e, s.shared(), &export_opts, e.logical_change_log(), Some(Duration::from_millis(50)))
+            .unwrap_err();
+        assert_eq!(err.sqlstate.code(), "0A000");
+        assert!(e.logical_slots().get_slot("s_export").is_none());
+    }
+
+    #[test]
+    fn create_slot_for_session_rejects_dropped_temp_session() {
+        let e = test_engine();
+        let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let shared = Arc::clone(s.shared());
+        drop(s);
+        let err = e
+            .logical_slots()
+            .create_slot_for_session(&e, &shared, &slot_opts("orphan_tmp", true), e.logical_change_log(), Some(Duration::from_millis(50)))
+            .unwrap_err();
+        assert_eq!(err.sqlstate.code(), "55000");
+        assert!(e.logical_slots().get_slot("orphan_tmp").is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn create_slot_for_session_rejects_post_wait_write_xid_and_dup_race() {
+        let e = test_engine();
+        let req = SessionRequest::embedded("main");
+
+        // Post-wait backend_xid check: caller acquires a write XID while waiting on another writer.
+        let writer = e.attach_session(&req).unwrap();
+        let mut wtxn = e.begin(&writer, &TxnOptions { kind: TxnKind::Explicit, ..Default::default() }).unwrap();
+        wtxn.begin_statement().unwrap();
+        wtxn.kv("INSERT").put(b"k1", b"v1").unwrap();
+        wtxn.request_xid();
+
+        let caller = e.attach_session(&req).unwrap();
+        let caller_shared = Arc::clone(caller.shared());
+        let e_bg = Arc::clone(&e);
+        let handle = std::thread::spawn(move || {
+            e_bg.logical_slots().create_slot_for_session(
+                &e_bg,
+                &caller_shared,
+                &slot_opts("s_post_wait_xid", false),
+                e_bg.logical_change_log(),
+                Some(Duration::from_secs(2)),
+            )
+        });
+        while e.logical_slots().waiters.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        let mut ctxn = e.begin(&caller, &TxnOptions { kind: TxnKind::Explicit, ..Default::default() }).unwrap();
+        ctxn.begin_statement().unwrap();
+        ctxn.kv("INSERT").put(b"k2", b"v2").unwrap();
+        ctxn.request_xid();
+        let _ = wtxn.rollback();
+        e.logical_slots().notify_writer_finished();
+
+        let err = handle.join().unwrap().unwrap_err();
+        assert_eq!(err.sqlstate.code(), "55000");
+        assert!(e.logical_slots().get_slot("s_post_wait_xid").is_none());
+        let _ = ctxn.rollback();
+
+        // Duplicate-slot race while waiting: another session registers the same slot name before waiter resumes.
+        let writer2 = e.attach_session(&req).unwrap();
+        let mut wtxn2 = e.begin(&writer2, &TxnOptions { kind: TxnKind::Explicit, ..Default::default() }).unwrap();
+        wtxn2.begin_statement().unwrap();
+        wtxn2.kv("INSERT").put(b"k3", b"v3").unwrap();
+        wtxn2.request_xid();
+
+        let caller2 = e.attach_session(&req).unwrap();
+        let caller2_shared = Arc::clone(caller2.shared());
+        let e_bg2 = Arc::clone(&e);
+        let handle2 = std::thread::spawn(move || {
+            e_bg2.logical_slots().create_slot_for_session(
+                &e_bg2,
+                &caller2_shared,
+                &slot_opts("s_race", false),
+                e_bg2.logical_change_log(),
+                Some(Duration::from_secs(2)),
+            )
+        });
+        while e.logical_slots().waiters.load(Ordering::Acquire) == 0 {
+            std::thread::yield_now();
+        }
+        let racer_slot = build_logical_slot(NewSlotParams {
+            opts: &slot_opts("s_race", false),
+            branch: caller2.shared().branch,
+            branch_generation: 0,
+            database: caller2.shared().database_oid,
+            owner_session: writer2.id().0,
+            consistent_point_lsn: 1,
+            catalog_xmin: 1,
+            consistent_commit_seq: pgarbor_common::CommitSeq(1),
+            exported_snapshot: None,
+        });
+        e.logical_slots().lock().insert("s_race".to_string(), racer_slot);
+        let _ = wtxn2.rollback();
+        e.logical_slots().notify_writer_finished();
+
+        let err2 = handle2.join().unwrap().unwrap_err();
+        assert_eq!(err2.sqlstate.code(), "42710");
+        assert_eq!(e.logical_slots().get_slot("s_race").unwrap().consistent_commit_seq.0, 1);
     }
 }
