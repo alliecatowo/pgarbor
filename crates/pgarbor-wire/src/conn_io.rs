@@ -167,7 +167,7 @@ impl ConnIo {
 
     /// Wait up to `timeout` for one decoded frontend message (module docs). `Eof` = clean close.
     pub fn poll(&mut self, timeout: Option<Duration>) -> WireResult<Polled<Frontend>> {
-        match self.poll_raw_inner(timeout, false)? {
+        match self.poll_raw_inner(timeout, None, false)? {
             Polled::Ready(frame) => match crate::frontend::decode_frontend(frame.tag, &frame.body, self.codec) {
                 Ok(frontend) => {
                     self.record(TranscriptDirection::ClientToServer, Some(frame.tag), frontend.name(), &frame.body);
@@ -195,15 +195,29 @@ impl ConnIo {
     /// Next RAW frame without decoding (authentication reads `p` messages by context, COPY mode
     /// needs the tag to produce PG's `unexpected message type` error). Records it like `poll`.
     pub fn poll_raw(&mut self, timeout: Option<Duration>) -> WireResult<Polled<Frame>> {
-        self.poll_raw_inner(timeout, true)
+        self.poll_raw_inner(timeout, None, true)
     }
 
-    fn poll_raw_inner(&mut self, timeout: Option<Duration>, record_now: bool) -> WireResult<Polled<Frame>> {
+    /// Next RAW frame bounded by an absolute `deadline` (prevents slowloris byte-trickle resets).
+    pub fn poll_raw_deadline(&mut self, deadline: Instant) -> WireResult<Polled<Frame>> {
+        self.poll_raw_inner(None, Some(deadline), true)
+    }
+
+    fn poll_raw_inner(
+        &mut self,
+        timeout: Option<Duration>,
+        deadline: Option<Instant>,
+        record_now: bool,
+    ) -> WireResult<Polled<Frame>> {
         // PG `pq_getbyte`: flush pending output only when about to block on the socket.
         if self.writer.pending() > 0 && !self.reader.has_buffered_data() {
             self.writer.flush()?;
         }
-        match self.reader.poll_frame(timeout)? {
+        let polled = match deadline {
+            Some(dl) => self.reader.poll_frame_deadline(dl)?,
+            None => self.reader.poll_frame(timeout)?,
+        };
+        match polled {
             Polled::Ready(frame) => {
                 self.extended = matches!(frame.tag, b'P' | b'B' | b'D' | b'E' | b'C' | b'H');
                 if record_now {
@@ -225,6 +239,22 @@ impl ConnIo {
             self.writer.flush()?;
         }
         match self.reader.poll_startup(timeout, MAX_STARTUP_PACKET_LEN)? {
+            Polled::Ready(packet) => {
+                let name = startup_name(&packet);
+                self.record(TranscriptDirection::ClientToServer, None, name, &packet);
+                Ok(Polled::Ready(packet))
+            }
+            Polled::TimedOut => Ok(Polled::TimedOut),
+            Polled::Eof => Ok(Polled::Eof),
+        }
+    }
+
+    /// Read the untagged first packet bounded by an absolute `deadline`.
+    pub fn poll_startup_deadline(&mut self, deadline: Instant) -> WireResult<Polled<Vec<u8>>> {
+        if self.writer.pending() > 0 {
+            self.writer.flush()?;
+        }
+        match self.reader.poll_startup_deadline(deadline, MAX_STARTUP_PACKET_LEN)? {
             Polled::Ready(packet) => {
                 let name = startup_name(&packet);
                 self.record(TranscriptDirection::ClientToServer, None, name, &packet);
