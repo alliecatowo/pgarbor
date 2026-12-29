@@ -147,6 +147,19 @@ Opening Cloud SQL includes the saved branch schema. Switching branches hides unr
 
 Use **Run** to test changes on a disposable copy. Select SQL and press Ctrl or Cmd + Enter to run just that selection. **Run & save** executes the full editor after confirmation. The saved file changes only when the batch succeeds, all transactions finish and the project revision still matches. A failed statement discards the whole batch, even statements before a COMMIT. On a lost connection, reopen Projects and check the saved state before retrying. Use **Open database** for browser execution and session settings that last across queries.
 
+#### Rewind one development branch
+
+Use **Rewind branch** when an app needs to keep connecting to the same branch after a bad migration. A rewind restores the postgres database on that branch to a named snapshot and saves the displaced data on a new branch in the same operation. Other branches keep their current data.
+
+1. Before changing a development branch, select it in **Cloud SQL** and choose **New snapshot**. Give it a name like `before-refund`.
+2. To inspect a recovery point first, use **Restore as branch** and query the copy. This leaves the original untouched.
+3. As the project owner, switch back to the original branch. Pause writers and check which apps use it. Under **Snapshots**, choose **Rewind branch** beside the snapshot you want. Check the commit, type the branch name and select **Rewind and keep backup**.
+4. Run a query to verify the restored data. Use the branch picker to inspect the previous state under the new `before-rewind-…` name. Editors and apps with access to all branches can access that branch too. [Protect it](#protect-a-branch-from-app-and-team-saves) to restrict saves.
+
+The backup shares the project’s 1 MiB limit. The rewind uses one Cloud SQL request and may expire the oldest save. If another save wins or the backup would exceed the limit, the rewind cannot overwrite the project. If the connection drops, reopen Cloud SQL and check the branch list and Activity before retrying.
+
+Rewind is available for owner-managed development branches in the primary cloud project. The engine protects `main` from reset. Use **Restore as branch** for `main`, database previews and branches with engine reset protection. The separate owner-only save policy governs who may write.
+
 #### Work with query tabs
 
 Use **New tab** for a blank editor or **Duplicate tab** to copy the current SQL and branch. You can keep up to eight tabs open. To compare a migration by hand, run a query on main, duplicate the tab, choose a different branch and run again. Switch between the tabs to inspect both results. Opening and switching tabs uses no SQL requests.

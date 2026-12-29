@@ -26,6 +26,7 @@ export default function Snapshots({
   inTransaction,
   cloud = false,
   preventSnapshot = false,
+  rewind,
   save,
   restore,
 }: {
@@ -35,10 +36,14 @@ export default function Snapshots({
   inTransaction: boolean;
   cloud?: boolean;
   preventSnapshot?: boolean;
+  rewind?: (label: string, sequence: string) => void;
   save: (label: string) => void;
   restore: (point: Point, name: string) => void;
 }) {
   const [dialog, open] = useState<Point | "save" | null>(null);
+  const [target, confirmTarget] = useState<
+    (Point & { sequence: string }) | null
+  >(null);
   const [name, rename] = useState("");
   const source = dialog && dialog !== "save" ? dialog : null;
   const points = branches
@@ -92,6 +97,19 @@ export default function Snapshots({
               {p.branch} · Commit {p.sequence}
             </p>
           </div>
+          {rewind && active === p.branch && active !== "main" && (
+            <Button
+              variant="outline"
+              disabled={disabled}
+              aria-label={"Rewind " + active + " to " + p.label}
+              onClick={() => {
+                rename("");
+                confirmTarget(p);
+              }}
+            >
+              <History /> Rewind branch
+            </Button>
+          )}
           <Button
             variant="outline"
             disabled={disabled}
@@ -111,6 +129,82 @@ export default function Snapshots({
           ? "Snapshots are saved in the cloud database and count toward its 1 MiB limit. Each change uses one request and may expire the oldest save."
           : "Snapshots stay in this tab. Choose Files → Save .pga copy before refreshing to keep them."}
       </p>
+      <Dialog
+        open={!!target}
+        onOpenChange={(v) => {
+          if (!v) confirmTarget(null);
+        }}
+      >
+        <DialogContent className="grid-cols-1 max-h-[90dvh] overflow-auto sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle className="break-all">Rewind {active}?</DialogTitle>
+            <DialogDescription className="break-words">
+              Restore data and schema in the postgres database on this branch.
+              Other branches keep their current data.
+            </DialogDescription>
+          </DialogHeader>
+          {target && (
+            <form
+              className="grid gap-4 text-sm"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (
+                  disabled ||
+                  !rewind ||
+                  name !== active ||
+                  target.branch !== active
+                )
+                  return;
+                rewind(target.label, target.sequence);
+                confirmTarget(null);
+              }}
+            >
+              <div className="rounded-lg border p-3 break-all">
+                <p className="text-muted-foreground">
+                  Snapshot · commit {target.sequence}
+                </p>
+                <strong>{target.label}</strong>
+              </div>
+              <p>
+                Your current state will stay on a new{" "}
+                <code>before-rewind-…</code> branch. Anyone with access to all
+                branches can read that copy.
+              </p>
+              <p className="rounded-lg bg-amber-50 p-3 text-amber-950">
+                Apps using this branch will see the restored data immediately.
+                The oldest project save may expire.
+              </p>
+              <label className="grid gap-2 break-all">
+                Type {active} to confirm
+                <Input
+                  value={name}
+                  required
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  onChange={(e) => rename(e.target.value)}
+                />
+              </label>
+              <div className="flex flex-wrap justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => confirmTarget(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={
+                    disabled || name !== active || target.branch !== active
+                  }
+                >
+                  Rewind and keep backup
+                </Button>
+              </div>
+            </form>
+          )}
+        </DialogContent>
+      </Dialog>
       <Dialog
         open={!!dialog}
         onOpenChange={(v) => {

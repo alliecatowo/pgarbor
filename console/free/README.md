@@ -358,3 +358,18 @@ The security log records each rule change by short ID. Readers can still copy da
 Before rolling back to a gateway without enforcement, revoke team editors and
 pause integrations for protected projects. Keep the migration and leave writes
 disabled until a gateway enforcing the rules is serving all requests.
+
+### Rewind a development branch
+
+Apply migration 0034, regenerate the private engine wrapper with
+`mise exec -- node console/free/prepare-sql.mjs` from the repository root and
+deploy compute before the gateway and console. The gateway records a rewind as
+a restore with a discriminator so older activity readers can still read the log.
+Leave the column installed on rollback.
+
+Only a project owner can rewind. Compute validates the source branch, snapshot
+label and commit against the supplied revision before calling branch_undo.
+This matters because the engine can also resolve branch names and time targets.
+The gateway chooses a fresh backup name and saves both heads in a single
+revision-checked write. Existing grants covering all branches include the backup.
+Run the cloud SQL browser drill to verify both heads after reopening the file.
