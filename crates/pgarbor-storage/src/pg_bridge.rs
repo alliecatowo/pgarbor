@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error;
-use crate::io::{parent_dir, sibling_path, FileIo, LockMode};
+use crate::io::{parent_dir, sibling_path, FileIo};
 
 const TAR_BLOCK: usize = 512;
 const MAX_USTAR_NAME: usize = 100;
@@ -69,7 +69,7 @@ fn open_shared_pga(pga_path: &Path) -> Result<(Box<dyn FileIo>, u64)> {
     { return Err(error::open_failed(pga_path, &io::Error::new(io::ErrorKind::Unsupported, "filesystem unavailable on wasm32"))); }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        use crate::io::{OpenMode, Vfs};
+        use crate::io::{LockMode, OpenMode, Vfs};
         let file = crate::io::OsVfs.open(pga_path, OpenMode::ReadOnly).map_err(|e| error::open_failed(pga_path, &e))?;
         file.try_lock(LockMode::Shared).map_err(|e| {
             if e.kind() == io::ErrorKind::WouldBlock { error::locked(pga_path) }

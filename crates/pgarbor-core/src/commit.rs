@@ -105,7 +105,7 @@ impl Txn {
         }
         crate::ssi::finish_txn(&self, true);
         if let Some(xid) = self.xid {
-            engine.record_logical_committed(xid.0);
+            engine.record_logical_committed(xid.0, seq.unwrap_or_else(|| engine.container().commit_seq()));
         }
         engine.sequences().clear_session_pending(&self);
         match seq {

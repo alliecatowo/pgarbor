@@ -731,7 +731,7 @@ impl EncryptedFile {
             && (buf.len() as u64) % slot_size == 0
             && end <= PAGES_OFFSET;
         if !is_slot_aligned {
-            return self.inner.write_at(offset, buf);
+            return Err(EncryptedPageError::UnalignedAccess { offset, len: buf.len(), page_size: SUPERBLOCK_SLOT_SIZE as u32 }.into());
         }
 
         let mut patched = buf.to_vec();

@@ -168,11 +168,21 @@ impl<W: Write> CapsuleWriter<W> {
 }
 
 impl CapsuleWriter<BufWriter<File>> {
-    /// Create or truncate a capsule JSONL file at `path`.
+    /// Create or truncate a capsule JSONL file at `path` (owner-only `0o600` on Unix).
     pub fn create(path: impl AsRef<Path>, redact: bool) -> Result<Self> {
         let p = path.as_ref();
-        let file = File::create(p)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)] {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let file = opts.open(p)
             .map_err(|e| PgError::io(&format!("could not create capsule file \"{}\"", p.display()), &e))?;
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
         Ok(Self::new(BufWriter::new(file), redact))
     }
 }
@@ -325,10 +335,11 @@ pub fn redact_sql_literals(sql: &str) -> String { redact_sql_inner(sql).0 }
 fn redact_sql_inner(sql: &str) -> (String, Vec<usize>) {
     let bytes = sql.as_bytes();
     let (mut out, mut secret_params) = (String::with_capacity(sql.len()), Vec::new());
-    let (mut i, mut last_ident, mut pending_cols, mut values_cols) = (0usize, String::new(), Vec::<String>::new(), None::<(Vec<String>, usize)>);
-    let (mut saw_insert, mut capturing_cols, mut paren_depth, mut set_cfg_arg) = (false, false, 0usize, 0u8);
-    let active_secret = |last: &str, vc: &Option<(Vec<String>, usize)>, sc: u8| -> bool {
-        sc == 2 || is_secret_key(last) || vc.as_ref().and_then(|(c, idx)| c.get(*idx)).is_some_and(|n| is_secret_key(n))
+    let (mut i, mut last_ident, mut pending_cols, mut values_cols) = (0usize, String::new(), Vec::<String>::new(), None::<(Vec<String>, usize, bool)>);
+    let (mut saw_insert, mut saw_update, mut saw_update_set, mut capturing_cols, mut paren_depth) = (false, false, false, false, 0usize);
+    let (mut set_cfg_arg, mut set_cfg_depth) = (0u8, 0usize);
+    let active_secret = |last: &str, vc: &Option<(Vec<String>, usize, bool)>, sc: u8| -> bool {
+        sc == 3 || is_secret_key(last) || vc.as_ref().and_then(|(c, idx, _)| c.get(*idx)).is_some_and(|n| is_secret_key(n))
     };
     while i < bytes.len() {
         let b = bytes[i];
@@ -358,21 +369,23 @@ fn redact_sql_inner(sql: &str) -> (String, Vec<usize>) {
                 i += 1;
             }
             let inner = &sql[cs..i];
-            if set_cfg_arg == 1 {
+            if set_cfg_arg == 1 && paren_depth == set_cfg_depth {
                 out.push_str(&redact_pii_text(inner));
                 set_cfg_arg = if is_secret_key(&inner.to_ascii_lowercase()) { 2 } else { 0 };
             } else if active_secret(&last_ident, &values_cols, set_cfg_arg) {
-                let pii = redact_pii_text(inner);
-                out.push_str(if pii != inner { &pii } else { "[REDACTED_SECRET]" });
-                if set_cfg_arg == 2 { set_cfg_arg = 0; }
+                out.push_str("[REDACTED_SECRET]");
             } else { out.push_str(&redact_pii_text(inner)); }
             if i < bytes.len() { out.push('\''); i += 1; }
         } else if b == b'$' {
             if let Some(tag_len) = parse_dollar_tag(&bytes[i..]) {
                 let tag = &sql[i..i + tag_len]; out.push_str(tag); i += tag_len; let cs = i;
                 let (end, adv) = sql[i..].find(tag).map_or((bytes.len(), 0), |rel| (i + rel, tag_len));
-                if active_secret(&last_ident, &values_cols, set_cfg_arg) { out.push_str("[REDACTED_SECRET]"); }
-                else { out.push_str(&redact_pii_text(&sql[cs..end])); }
+                let inner = &sql[cs..end];
+                if set_cfg_arg == 1 && paren_depth == set_cfg_depth {
+                    out.push_str(&redact_pii_text(inner));
+                    set_cfg_arg = if is_secret_key(&inner.to_ascii_lowercase()) { 2 } else { 0 };
+                } else if active_secret(&last_ident, &values_cols, set_cfg_arg) { out.push_str("[REDACTED_SECRET]"); }
+                else { out.push_str(&redact_pii_text(inner)); }
                 if adv > 0 { out.push_str(tag); i = end + adv; } else { break; }
             } else {
                 let s = i; i += 1;
@@ -380,34 +393,55 @@ fn redact_sql_inner(sql: &str) -> (String, Vec<usize>) {
                 out.push_str(&sql[s..i]);
                 if i > s + 1 && active_secret(&last_ident, &values_cols, set_cfg_arg)
                     && let Ok(n) = sql[s + 1..i].parse::<usize>()
-                { secret_params.push(n); if set_cfg_arg == 2 { set_cfg_arg = 0; } }
+                { secret_params.push(n); }
             }
         } else if is_ident_start(b) {
             let s = i; i += 1; while i < bytes.len() && is_ident_char(bytes[i]) { i += 1; }
             let word = &sql[s..i]; out.push_str(word); let lower = word.to_ascii_lowercase();
-            if lower == "insert" { saw_insert = true; pending_cols.clear(); values_cols = None; }
-            else if lower == "values" && !pending_cols.is_empty() { values_cols = Some((std::mem::take(&mut pending_cols), 0)); saw_insert = false; }
-            else if lower == "set_config" { set_cfg_arg = 1; }
+            if lower == "insert" { saw_insert = true; saw_update = false; saw_update_set = false; pending_cols.clear(); values_cols = None; }
+            else if lower == "update" { saw_insert = false; saw_update = true; saw_update_set = false; pending_cols.clear(); values_cols = None; }
+            else if lower == "set" && saw_update { saw_update_set = true; pending_cols.clear(); values_cols = None; }
+            else if lower == "where" && saw_update_set { saw_update_set = false; saw_update = false; pending_cols.clear(); values_cols = None; }
+            else if lower == "values" && !pending_cols.is_empty() { values_cols = Some((std::mem::take(&mut pending_cols), 0, true)); saw_insert = false; last_ident.clear(); }
+            else if lower == "set_config" { set_cfg_arg = 1; set_cfg_depth = paren_depth + 1; }
             if capturing_cols && paren_depth == 1 { pending_cols.push(lower.clone()); }
             if !matches!(lower.as_str(), "like" | "ilike" | "not" | "is" | "by" | "to" | "with" | "set" | "lower" | "upper" | "trim" | "btrim" | "md5" | "sha256" | "coalesce" | "cast" | "pgp_sym_encrypt") {
                 last_ident = lower;
             }
         } else {
             match b {
-                b'(' => { paren_depth += 1; if saw_insert && paren_depth == 1 && pending_cols.is_empty() { capturing_cols = true; } }
+                b'(' => { paren_depth += 1; if (saw_insert || saw_update_set) && paren_depth == 1 && pending_cols.is_empty() { capturing_cols = true; } }
+                b'=' => {
+                    if saw_update_set && paren_depth == 0 && !pending_cols.is_empty() {
+                        values_cols = Some((std::mem::take(&mut pending_cols), 0, false));
+                        last_ident.clear();
+                    }
+                }
                 b')' => {
                     if capturing_cols && paren_depth == 1 { capturing_cols = false; }
-                    if values_cols.is_some() && paren_depth == 1 { if let Some((_, idx)) = values_cols.as_mut() { *idx = 0; } }
+                    if paren_depth == 1 {
+                        match values_cols.as_mut() {
+                            Some((_, idx, true)) => *idx = 0,
+                            Some((_, _, false)) => values_cols = None,
+                            None => {}
+                        }
+                    }
+                    if set_cfg_arg != 0 && paren_depth == set_cfg_depth { set_cfg_arg = 0; set_cfg_depth = 0; }
                     paren_depth = paren_depth.saturating_sub(1);
                     let keep = values_cols.is_none() && is_secret_key(&last_ident)
                         && bytes[i + 1..].iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|&c| matches!(c, b'=' | b'!' | b'<' | b'>' | b'l' | b'L' | b'i' | b'I'));
                     if !keep { last_ident.clear(); }
                 }
                 b',' => {
-                    if let Some((_, idx)) = values_cols.as_mut() && paren_depth == 1 { *idx += 1; }
-                    if set_cfg_arg == 1 { /* wait for value arg */ } else { last_ident.clear(); }
+                    if let Some((_, idx, _)) = values_cols.as_mut() && paren_depth == 1 { *idx += 1; }
+                    if set_cfg_arg != 0 && paren_depth == set_cfg_depth {
+                        set_cfg_arg = match set_cfg_arg { 2 => 3, _ => 0 };
+                    } else { last_ident.clear(); }
                 }
-                b';' => { last_ident.clear(); saw_insert = false; capturing_cols = false; pending_cols.clear(); values_cols = None; set_cfg_arg = 0; }
+                b';' => {
+                    last_ident.clear(); saw_insert = false; saw_update = false; saw_update_set = false;
+                    capturing_cols = false; pending_cols.clear(); values_cols = None; set_cfg_arg = 0; set_cfg_depth = 0;
+                }
                 _ => {}
             }
             if let Some(ch) = sql[i..].chars().next() { out.push(ch); i += ch.len_utf8(); } else { break; }
@@ -726,8 +760,8 @@ mod tests {
         writer.flush().unwrap();
         let events = read_capsule_file(&path).unwrap();
         assert_eq!(events.len(), 1);
-        assert!(events[0].sql.contains("[REDACTED_EMAIL]") && events[0].sql.contains("[REDACTED_SSN]"));
-        assert!(events[0].sql.contains("[REDACTED_CC]") && !events[0].sql.contains("alice@example.com"));
+        assert!(events[0].sql.contains("[REDACTED_EMAIL]") && events[0].sql.contains("[REDACTED_SECRET]"));
+        assert!(events[0].sql.contains("[REDACTED_CC]") && !events[0].sql.contains("alice@example.com") && !events[0].sql.contains("123-45-6789"));
         assert_eq!(events[0].params, vec!["[REDACTED_EMAIL]", "[REDACTED_SSN]"]);
     }
 
@@ -790,7 +824,19 @@ mod tests {
         assert_eq!(ev.redacted().params, vec!["[REDACTED_SECRET]"]);
         assert!(redact_sql_literals("INSERT INTO u (id, password) VALUES (1, 'hunter2')").contains("'[REDACTED_SECRET]'"));
         assert!(redact_sql_literals("SELECT set_config('app.api_key', 'k999', true)").contains("'[REDACTED_SECRET]'"));
+        assert!(redact_sql_literals("SELECT set_config($$app.api_key$$, $$k999$$, true)").contains("$$[REDACTED_SECRET]$$"));
+        assert!(redact_sql_literals("SELECT set_config(dynamic_key, 'keep_val', true)").contains("'keep_val'"));
+        assert!(redact_sql_literals("SELECT set_config('app.api_key', other_col, 'keep_flag')").contains("'keep_flag'"));
+        assert!(redact_sql_literals("UPDATE u SET (name, password) = ('alice', 'alice@example.com-pw')").contains("('alice', '[REDACTED_SECRET]')"));
+        assert!(redact_sql_literals("UPDATE u SET password = 'alice@example.com-pw'").contains("'[REDACTED_SECRET]'"));
         assert!(redact_sql_literals("SELECT * FROM u WHERE lower(password) = 'abc'").contains("'[REDACTED_SECRET]'"));
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("secret.jsonl");
+            drop(CapsuleWriter::create(&p, true).unwrap());
+            assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o077, 0);
+        }
         assert!(redact_pii_text("order-123-45-6789").contains("[REDACTED_SSN]"));
         assert_eq!(CapsuleEvent::from_json_line(&sample_event(1, "\u{1F600}", &[], None).to_json_line().replace('\u{1F600}', "\\uD83D\\uDE00")).unwrap().sql, "\u{1F600}");
         let big = vec![b'x'; MAX_CAPSULE_LINE_LEN + 100];

@@ -26,6 +26,7 @@ pub const WAL_FRAME_MAGIC: [u8; 4] = *b"PGWF";
 pub const WAL_FRAME_HEADER_LEN: usize = 48;
 pub const WAL_FRAME_CRC_LEN: usize = 4;
 pub const WAL_SUFFIX: &str = ".wal";
+pub const MAX_WAL_FRAME_BYTES: u64 = 64 * 1024 * 1024;
 const ENTRY_ID_LEN: usize = 8;
 
 /// Validated identity header stored at offset `0..WAL_HEADER_LEN`.
@@ -259,9 +260,30 @@ impl MicroWal {
         };
         let mut folded: BTreeMap<PageId, Vec<u8>> = BTreeMap::new();
         let mut merged_features = sb.feature_flags;
+        let mut prev_page_count = sb.page_count;
         for frame in &report.frames {
+            if frame.page_count < prev_page_count {
+                return Err(error::corrupt(format!(
+                    "WAL frame commit_seq {} shrinks page_count from {prev_page_count} to {}",
+                    frame.commit_seq.0, frame.page_count
+                )));
+            }
+            prev_page_count = frame.page_count;
             merged_features |= frame.feature_flags;
-            for (id, bytes) in &frame.pages { folded.insert(*id, bytes.clone()); }
+            for (id, bytes) in &frame.pages {
+                if id.0 <= sb.page_count {
+                    return Err(error::corrupt(format!(
+                        "WAL frame commit_seq {} overwrites existing page id {} (base page_count {})",
+                        frame.commit_seq.0, id.0, sb.page_count
+                    )));
+                }
+                folded.insert(*id, bytes.clone());
+            }
+        }
+        if last.page_count < sb.page_count {
+            return Err(error::corrupt(format!(
+                "WAL checkpoint shrinks page_count from {} to {}", sb.page_count, last.page_count
+            )));
         }
         for (&id, bytes) in &folded { decode_page(sb.page_size, id, bytes)?; }
 
@@ -334,7 +356,11 @@ pub fn read_valid_frames(
             Ok(p) => p,
             Err(reason) => { stop_reason = Some(reason); break; }
         };
-        let mut body = vec![0u8; parsed.frame_total as usize - WAL_FRAME_HEADER_LEN];
+        let frame_total_usize = match usize::try_from(parsed.frame_total) {
+            Ok(n) => n,
+            Err(_) => { stop_reason = Some(format!("frame size overflow at offset {offset}")); break; }
+        };
+        let mut body = vec![0u8; frame_total_usize - WAL_FRAME_HEADER_LEN];
         file.read_exact_at(offset + WAL_FRAME_HEADER_LEN as u64, &mut body)
             .map_err(|e| error::read_failed(path, &e))?;
         let crc_off = body.len() - WAL_FRAME_CRC_LEN;
@@ -383,6 +409,8 @@ fn parse_frame_header(
     let expected_payload = (entry_count as u64).checked_mul(entry_size).ok_or_else(|| format!("frame payload overflow at offset {offset}"))?;
     if payload_len != expected_payload { return Err(format!("frame payload length mismatch at offset {offset}")); }
     let frame_total = (WAL_FRAME_HEADER_LEN as u64).checked_add(payload_len).and_then(|n| n.checked_add(WAL_FRAME_CRC_LEN as u64)).ok_or_else(|| format!("frame size overflow at offset {offset}"))?;
+    if frame_total > MAX_WAL_FRAME_BYTES { return Err(format!("frame size {frame_total} exceeds MAX_WAL_FRAME_BYTES at offset {offset}")); }
+    if usize::try_from(frame_total).is_err() { return Err(format!("frame size {frame_total} overflows usize at offset {offset}")); }
     if frame_total > remaining { return Err(format!("torn frame payload at offset {offset} (need {frame_total}, have {remaining})")); }
     validate_frame_meta(commit_seq, directory_root, page_count, feature_flags).map_err(|e| format!("{} at offset {offset}", e.message))?;
     if commit_seq <= prev_seq { return Err(format!("non-monotonic commit_seq {} after {} at offset {offset}", commit_seq.0, prev_seq.0)); }
@@ -618,5 +646,59 @@ mod tests {
         // Disclosure: both runs used SyncMode::Full (OsFile::sync_data -> fdatasync/F_FULLFSYNC).
         eprintln!("micro-WAL timing (SyncMode::Full, n={n}): WAL 1-flush={wal_ms:.2}ms, CoW 2-flush={cow_ms:.2}ms");
         assert_eq!(wal.frames_written(), n);
+    }
+
+    #[test]
+    fn checkpoint_rejects_in_place_overwrite_and_shrinking_page_count() {
+        let (mem, db_path, wal_path) = (Arc::new(MemVfs::new()), Path::new("/cow.pga"), Path::new("/cow.pga.wal"));
+        let c = Container::create_with(mem.clone(), db_path, &CreateOptions { page_size: 4096, sync: SyncMode::Off, ..Default::default() }).unwrap();
+        let mut w = c.begin_write().unwrap();
+        let dir = w.put(w.directory_root(), b"k", b"v").unwrap().root;
+        w.set_directory_root(dir);
+        let seq1 = w.commit().unwrap();
+        let base_sb = c.superblock();
+        assert!(base_sb.page_count >= 1);
+
+        // Overwriting an existing page id (<= sb.page_count) must be rejected before write_pages.
+        let mut wal = MicroWal::create(mem.as_ref(), wal_path, sample_hdr(&base_sb, 1), SyncMode::Off).unwrap();
+        let p = Page { id: PageId(1), kind: PageKind::Leaf, commit_seq: CommitSeq(seq1.0 + 1), payload: vec![0xAA; 16] };
+        wal.append_commit(&WalCommitFrame {
+            commit_seq: CommitSeq(seq1.0 + 1), directory_root: PageId(1), page_count: base_sb.page_count + 1,
+            feature_flags: base_sb.feature_flags, pages: vec![(PageId(1), encode_page(4096, &p).unwrap())],
+        }).unwrap();
+        let err = wal.checkpoint_into(&c, 1).unwrap_err();
+        assert!(err.message.contains("overwrites existing page id 1"), "err={}", err.message);
+        assert_eq!(c.commit_seq(), seq1);
+
+        // Shrinking page_count must also be rejected.
+        wal.reset(seq1, 1).unwrap();
+        let shrink_pc = base_sb.page_count - 1;
+        wal.append_commit(&WalCommitFrame {
+            commit_seq: CommitSeq(seq1.0 + 1), directory_root: PageId(shrink_pc), page_count: shrink_pc,
+            feature_flags: base_sb.feature_flags, pages: vec![],
+        }).unwrap();
+        let err = wal.checkpoint_into(&c, 1).unwrap_err();
+        assert!(err.message.contains("shrinks page_count"), "err={}", err.message);
+        assert_eq!(c.commit_seq(), seq1);
+    }
+
+    #[test]
+    fn oversized_frame_header_rejected_without_allocation() {
+        let (vfs, sb, path) = (MemVfs::new(), sample_sb(), Path::new("/huge.wal"));
+        let wal = MicroWal::create(&vfs, path, sample_hdr(&sb, 0), SyncMode::Off).unwrap();
+        let entry_count = (MAX_WAL_FRAME_BYTES / (ENTRY_ID_LEN as u64 + 4096)) as u32 + 1;
+        let payload_len = entry_count as u64 * (ENTRY_ID_LEN as u64 + 4096);
+        let mut fhdr = [0u8; WAL_FRAME_HEADER_LEN];
+        fhdr[0..4].copy_from_slice(&WAL_FRAME_MAGIC);
+        fhdr[4..8].copy_from_slice(&entry_count.to_le_bytes());
+        fhdr[8..16].copy_from_slice(&2u64.to_le_bytes());
+        fhdr[16..24].copy_from_slice(&1u64.to_le_bytes());
+        fhdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+        fhdr[40..48].copy_from_slice(&payload_len.to_le_bytes());
+        wal.file.write_all_at(WAL_HEADER_LEN as u64, &fhdr).unwrap();
+        drop(wal);
+        let (_, report) = MicroWal::open(&vfs, path, &sb, 0, SyncMode::Off).unwrap();
+        assert!(report.truncated_tail && report.frames.is_empty());
+        assert!(report.stop_reason.unwrap().contains("MAX_WAL_FRAME_BYTES"));
     }
 }

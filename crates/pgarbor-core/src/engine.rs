@@ -333,7 +333,7 @@ pub struct Engine {
     logical_change_log: crate::logical_changes::LogicalChangeLog,
     logical_slots: crate::logical_slots::LogicalSlotManager,
     logical_pending: std::sync::Mutex<std::collections::HashMap<u64, PendingLogicalTxn>>,
-    logical_committed: std::sync::Mutex<std::collections::HashSet<u64>>,
+    logical_committed: std::sync::Mutex<std::collections::HashMap<u64, pgarbor_common::CommitSeq>>,
     /// Serializes `flush_logical_committed` so `commit_seq` assignment and `LogicalChangeLog::append`
     /// always occur in strictly non-decreasing commit order across concurrent callers.
     logical_flush_mu: std::sync::Mutex<()>,
@@ -401,7 +401,7 @@ impl Engine {
             logical_change_log: crate::logical_changes::LogicalChangeLog::new(),
             logical_slots: crate::logical_slots::LogicalSlotManager::new(),
             logical_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
-            logical_committed: std::sync::Mutex::new(std::collections::HashSet::new()),
+            logical_committed: std::sync::Mutex::new(std::collections::HashMap::new()),
             logical_flush_mu: std::sync::Mutex::new(()),
             logical_wake: LogicalWake::default(),
             checkpointer: Checkpointer::new(),
@@ -655,13 +655,11 @@ impl Engine {
         self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid);
     }
 
-    /// Record an explicitly committed transaction id for logical change log flushing.
-    pub fn record_logical_committed(&self, xid: u64) {
-        if !self.has_logical_slots() { return; }
+    /// Record an explicitly committed transaction id and its real commit sequence for logical log flushing.
+    pub fn record_logical_committed(&self, xid: u64, commit_seq: pgarbor_common::CommitSeq) {
+        if !self.has_logical_slots() { self.logical_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid); return; }
         let pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.contains_key(&xid) {
-            self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).insert(xid);
-        }
+        if pending.contains_key(&xid) { self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).insert(xid, commit_seq); }
     }
 
     /// Seal and append all buffered logical transactions that have durably committed,
@@ -670,7 +668,7 @@ impl Engine {
 
     pub(crate) fn flush_logical_committed_checked(&self) -> Result<()> {
         let _flush_guard = self.logical_flush_mu.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ready: Vec<PendingLogicalTxn> = Vec::new();
+        let mut ready: Vec<(PendingLogicalTxn, pgarbor_common::CommitSeq)> = Vec::new();
         {
             let mut pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
             if pending.is_empty() { return Ok(()); }
@@ -678,19 +676,19 @@ impl Engine {
             let (mut aborted_xids, mut committed_xids) = (Vec::new(), Vec::new());
             for &xid in pending.keys() {
                 if self.aborted.contains(xid) { aborted_xids.push(xid); }
-                else if explicit.contains(&xid) { committed_xids.push(xid); }
+                else if let Some(&seq) = explicit.get(&xid) { committed_xids.push((seq, xid)); }
             }
             for xid in aborted_xids { pending.remove(&xid); explicit.remove(&xid); }
             drop(explicit);
             committed_xids.sort_unstable();
-            for xid in committed_xids { if let Some(entry) = pending.remove(&xid) { ready.push(entry); } }
+            for (seq, xid) in committed_xids { if let Some(entry) = pending.remove(&xid) { ready.push((entry, seq)); } }
         }
         if ready.is_empty() { return Ok(()); }
-        let (commit_seq, commit_time_us) = (self.container.commit_seq(), crate::logical_changes::unix_ms_to_pg_us(now_unix_ms()));
+        let commit_time_us = crate::logical_changes::unix_ms_to_pg_us(now_unix_ms());
         let (mut appended, mut first_err, mut retry) = (false, None, Vec::new());
-        for entry in ready {
+        for (entry, seq) in ready {
             let xid = entry.xid;
-            let Some(record) = entry.recorder.clone().finish_commit(commit_seq, commit_time_us) else {
+            let Some(record) = entry.recorder.clone().finish_commit(seq, commit_time_us) else {
                 self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid);
                 continue;
             };
@@ -827,14 +825,14 @@ impl Engine {
     }
 
     /// Latest committed head of one database of a branch (module docs).
-    fn enable_history_reclaim(&self) {
+    pub fn enable_history_reclaim(&self) {
         if !self.has_history_reclaim.swap(true, Ordering::SeqCst) {
             let cutoff = self.container.commit_seq().0.saturating_add(1);
             self.pre_reclaim_cutoff.store(cutoff, Ordering::SeqCst);
         }
     }
 
-    fn has_active_pre_reclaim_snapshot(&self) -> bool {
+    pub fn has_active_pre_reclaim_snapshot(&self) -> bool {
         let cutoff = self.pre_reclaim_cutoff.load(Ordering::SeqCst);
         if cutoff == 0 {
             return false;
@@ -1198,17 +1196,18 @@ impl Engine {
 
     /// Record the current file's `(dev, ino)` identity and page generation in directory metadata.
     pub fn record_file_identity(&self) -> Result<history::FileIdentityRecord> {
-        use pgarbor_common::KvRead;
-        let snap = self.container.snapshot();
-        let (dev, ino) = snap.pager().file().identity().map_err(|e| pgarbor_storage::error::read_failed(self.container.path(), &e))?;
-        let d = snap.directory();
-        let id_gen = directory::file_identity(&d)?.map_or(0, |r| r.page_generation);
-        let bkp_gen = d.get(pgarbor_storage::backup::META_BACKUP_IDENTITY)?.and_then(|b| serde_json::from_slice::<pgarbor_storage::backup::SourceIdentity>(&b).ok()).map_or(0, |s| s.page_generation);
-        let repl_gen = d.get(b"Mpage_generation")?.and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok()).map_or(0, u64::from_le_bytes);
-        drop(d); drop(snap);
-        let rec = history::FileIdentityRecord { dev, ino, page_generation: id_gen.max(bkp_gen).max(repl_gen).max(1) };
-        self.branches.write(|dir, _| directory::store_file_identity(dir, &rec))?;
-        Ok(rec)
+        self.branches.write(|dir, _| {
+            let (dev, ino) = self.container.snapshot().pager().file().identity().map_err(|e| pgarbor_storage::error::read_failed(self.container.path(), &e))?;
+            let id_gen = directory::file_identity(dir)?.map_or(0, |r| r.page_generation);
+            let bkp_gen = match dir.get(pgarbor_storage::backup::META_BACKUP_IDENTITY)? {
+                Some(b) => serde_json::from_slice::<pgarbor_storage::backup::SourceIdentity>(&b).map_err(|e| pgarbor_storage::error::corrupt(format!("bad backup identity metadata: {e}")))?.page_generation, None => 0,
+            };
+            let repl_gen = match dir.get(b"Mpage_generation")? {
+                Some(b) => u64::from_le_bytes(<[u8; 8]>::try_from(b.as_slice()).map_err(|_| PgError::corruption("malformed Mpage_generation"))?), None => 0,
+            };
+            let rec = history::FileIdentityRecord { dev, ino, page_generation: id_gen.max(bkp_gen).max(repl_gen).max(1) };
+            directory::store_file_identity(dir, &rec)?; Ok(rec)
+        }).map(|(r, _)| r)
     }
 
     /// Atomically snapshot a branch's current head into the `(branch, commit_seq)` history index,

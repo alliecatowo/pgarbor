@@ -106,22 +106,30 @@ fn run_reclaim_pass_inner(db: &Database, cfg: &ReclaimWorkerConfig, now_us: u64,
             Some(engine.trim_history(&policy, now_us, est, cfg.disk_pressure)?)
         } else { None }
     } else { None };
+    drop(snap);
     if (container.superblock().feature_flags & FEATURE_HISTORY_RECLAIM) == 0 {
         return Ok(ReclaimPassReport { trim, reclaim: None, skipped_reason: Some("FEATURE_HISTORY_RECLAIM not enabled".into()) });
     }
-    let page_generation = directory::file_identity(&container.snapshot().directory())?.map_or(0, |r| r.page_generation);
-    let gc_cfg = ReclaimConfig { mode: cfg.mode, grace_us: cfg.grace_us.max(RECLAIM_GRACE_US), max_file_bytes: EXT4_ASSUMED_MAX_FILE_BYTES, page_generation };
+    engine.enable_history_reclaim();
+    if engine.has_active_pre_reclaim_snapshot() {
+        return Ok(ReclaimPassReport { trim, reclaim: None, skipped_reason: Some("pre-reclaim snapshot still active".into()) });
+    }
     let coord = engine.reclaim_coordinator();
-    if coord.candidates().is_none() {
+    let page_generation = {
         let Some(_maint) = coord.try_lock_maintenance() else {
             return Ok(ReclaimPassReport { trim, reclaim: None, skipped_reason: Some("compaction in progress".into()) });
         };
-        let (_s, cands) = reclaim_mark(container, &BranchRootResolver, coord, page_generation, now_us)?;
-        if cands.candidates.is_empty() {
-            coord.clear_candidates();
-            return Ok(ReclaimPassReport { trim, reclaim: None, skipped_reason: Some("no unreachable candidates".into()) });
+        let page_generation = directory::file_identity(&container.snapshot().directory())?.map_or(0, |r| r.page_generation);
+        if coord.candidates().is_none() {
+            let (_s, cands) = reclaim_mark(container, &BranchRootResolver, coord, page_generation, now_us)?;
+            if cands.candidates.is_empty() {
+                coord.clear_candidates();
+                return Ok(ReclaimPassReport { trim, reclaim: None, skipped_reason: Some("no unreachable candidates".into()) });
+            }
         }
-    }
+        page_generation
+    };
+    let gc_cfg = ReclaimConfig { mode: cfg.mode, grace_us: cfg.grace_us.max(RECLAIM_GRACE_US), max_file_bytes: EXT4_ASSUMED_MAX_FILE_BYTES, page_generation };
     match reclaim_punch(container, coord, &gc_cfg, now_us) {
         Ok(rep) => Ok(ReclaimPassReport { trim, skipped_reason: rep.skipped_reason.clone(), reclaim: Some(rep) }),
         Err(e) if e.sqlstate == SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE => {
