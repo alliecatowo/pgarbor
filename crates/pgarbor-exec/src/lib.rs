@@ -156,6 +156,7 @@ mod spill;
 mod store_space;
 pub mod spi;
 pub mod sub_apply;
+pub mod sub_sync;
 pub mod temp;
 pub mod subplan;
 pub mod tablespace;

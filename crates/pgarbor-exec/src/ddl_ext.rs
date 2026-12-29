@@ -48,6 +48,9 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
         }
         return Ok(ExecResult::command(tag));
     }
+    if matches!(stmt, ExtDdl::CreateSubscription { .. } | ExtDdl::AlterSubscription { .. } | ExtDdl::DropSubscription { .. }) {
+        return crate::sub_sync::exec_subscription(cx, stmt);
+    }
     let before = cx.se.env.clone();
     let mut unvalidated = None;
     let applied = run_ddl(cx, |ddl| match stmt {
