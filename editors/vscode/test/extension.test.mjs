@@ -24,7 +24,8 @@ import {
   parseMigrateCheck,
   parseStatus,
   PgarborCli,
-  PgarborCliError
+  PgarborCliError,
+  shellQuote
 } from "../out/pgarborCli.js";
 import { buildBranchTree, formatBranchNodeDisplay } from "../out/branchTree.js";
 import {
@@ -754,3 +755,37 @@ test(
     }
   }
 );
+
+test("shellQuote, E'...' escapes, UTF-8 byte buffer limit, and SIGKILL timeout escalation", async () => {
+  assert.equal(shellQuote("pgarbor"), "pgarbor");
+  assert.equal(shellQuote("/path with space/a'b.pga"), "'/path with space/a'\\''b.pga'");
+
+  const spans = splitSqlStatements("SELECT E'it\\'s; fine'; SELECT 2;");
+  assert.equal(spans.length, 2);
+  const lenses = detectSqlCodeLenses("SELECT E'it\\'s DROP TABLE users';");
+  assert.equal(lenses.length, 1);
+  assert.equal(lenses[0].hazards.length, 0);
+
+  // UTF-8 byte counting: 4-byte emoji exceeds maxBufferBytes=12 even though .length is 8 UTF-16 units.
+  const cliBuf = new PgarborCli({
+    binaryPath: process.execPath,
+    maxBufferBytes: 12,
+    timeoutMs: 3000
+  });
+  await assert.rejects(
+    () => cliBuf.runRaw(["-e", "process.stdout.write('😀😀😀😀')"], false, ""),
+    (err) => err instanceof PgarborCliError && /maxBuffer/.test(err.message)
+  );
+
+  // Child ignoring SIGTERM must be killed by SIGKILL escalation on timeout.
+  const cliKill = new PgarborCli({
+    binaryPath: process.execPath,
+    timeoutMs: 200
+  });
+  const start = Date.now();
+  await assert.rejects(
+    () => cliKill.runRaw(["-e", "process.on('SIGTERM', () => {}); setInterval(() => {}, 1000);"], false, ""),
+    (err) => err instanceof PgarborCliError && /timed out/.test(err.message)
+  );
+  assert.ok(Date.now() - start < 2000, "SIGKILL escalation should terminate hung child quickly");
+});

@@ -117,11 +117,12 @@ fn fail_with_report(ctx: &mut Ctx, mut report: SchemaApplyReport, err: CliError,
 fn apply_on(ctx: &mut Ctx, db: &Database, target_branch: &str, desired_stmts: &[String], args: &SchemaApplyArgs) -> CliResult<Exit> {
     // 1. Validate desired schema SQL on a fresh temporary database and introspect both schemas.
     let temp = TempDbGuard::create()?;
-    if let Err(err) = exec_statements(&temp.db, "main", desired_stmts, "pgarbor schema apply (desired)") {
+    let temp_db = temp.db()?;
+    if let Err(err) = exec_statements(temp_db, "main", desired_stmts, "pgarbor schema apply (desired)") {
         return fail_with_report(ctx, SchemaApplyReport::base(target_branch, args), err, None);
     }
     let current_model = introspect_schema(db, target_branch)?;
-    let desired_model = introspect_schema(&temp.db, "main")?;
+    let desired_model = introspect_schema(temp_db, "main")?;
     drop(temp);
 
     // 2. Compute ordered DDL statements and hazard classification.
@@ -192,19 +193,16 @@ fn emit_human_plan(ctx: &mut Ctx, report: &SchemaApplyReport, verb: &str) {
 
 // ----------------------------------------------------------------------------- RAII guards & SQL runners
 
-struct TempDbGuard { dir: PathBuf, db: Database }
+struct TempDbGuard { db: Option<Database>, _dir: tempfile::TempDir }
 impl TempDbGuard {
     fn create() -> CliResult<Self> {
-        let dir = std::env::temp_dir().join(unique_id("pgarbor_schema_desired"));
-        std::fs::create_dir_all(&dir).map_err(|e| CliError::io("could not create temp dir for schema apply", &e))?;
-        let db = Database::create(dir.join("desired.pga"), OpenOptions::default()).map_err(|e| {
-            let _ = std::fs::remove_dir_all(&dir);
-            CliError::from(e)
-        })?;
-        Ok(Self { dir, db })
+        let dir = tempfile::TempDir::new().map_err(|e| CliError::io("could not create temp dir for schema apply", &e))?;
+        let db = Database::create(dir.path().join("desired.pga"), OpenOptions::default()).map_err(CliError::from)?;
+        Ok(Self { db: Some(db), _dir: dir })
     }
+    fn db(&self) -> CliResult<&Database> { self.db.as_ref().ok_or_else(|| CliError::internal("temp db closed")) }
 }
-impl Drop for TempDbGuard { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); } }
+impl Drop for TempDbGuard { fn drop(&mut self) { if let Some(db) = self.db.take() { let _ = db.close(); } } }
 
 struct ScratchGuard<'a> { db: &'a Database, name: String, id: Option<BranchId>, cleaned: bool }
 impl<'a> ScratchGuard<'a> {
@@ -300,7 +298,7 @@ struct IndexModel { schema: String, name: String, def_sql: String }
 #[derive(Clone, PartialEq, Eq)]
 struct ViewModel { is_mat: bool, def_sql: String }
 #[derive(Clone, PartialEq, Eq)]
-struct FunctionModel { is_proc: bool, def_sql: String }
+struct FunctionModel { is_proc: bool, drop_sig: String, def_sql: String }
 
 fn introspect_schema(db: &Database, branch: &str) -> CliResult<SchemaModel> {
     let mut s = db.session(branch, SessionOptions { application_name: "pgarbor schema introspect".into(), ..SessionOptions::default() }).map_err(CliError::from)?;
@@ -413,12 +411,13 @@ fn introspect_on_session(s: &mut Session) -> CliResult<SchemaModel> {
          FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE {ns_filter} AND p.prokind IN ('f','p') ORDER BY 2, 3, 5"
     );
     for r in text_rows(s, &fn_q)? {
-        let oid = required(&r, 0)?;
-        let key = format!("{}.{}({})", required(&r, 1)?, required(&r, 2)?, required(&r, 4)?);
+        let (oid, sc, nm, id_args) = (required(&r, 0)?, required(&r, 1)?, required(&r, 2)?, required(&r, 4)?);
+        let key = format!("{sc}.{nm}({id_args})");
+        let drop_sig = format!("{}({id_args})", format_qname(sc, nm)?);
         let raw = text_rows(s, &format!("SELECT pg_get_functiondef({oid}::oid)"))?
             .first().and_then(|d| d.first()).and_then(Option::as_deref).unwrap_or("").trim_end().to_string();
         let def_sql = if raw.ends_with(';') { raw } else { format!("{raw};") };
-        model.functions.insert(key, FunctionModel { is_proc: required(&r, 3)? == "p", def_sql });
+        model.functions.insert(key, FunctionModel { is_proc: required(&r, 3)? == "p", drop_sig, def_sql });
     }
     Ok(model)
 }
@@ -456,7 +455,7 @@ fn format_col_def(name: &str, col: &ColumnModel) -> CliResult<String> {
 
 fn is_destructive_stmt(stmt: &str) -> bool {
     let u = stmt.trim().to_ascii_uppercase();
-    if ["DROP TABLE ", "DROP TYPE ", "DROP DOMAIN ", "DROP SCHEMA ", "TRUNCATE "].iter().any(|p| u.starts_with(p))
+    if ["DROP TABLE ", "DROP SEQUENCE ", "DROP TYPE ", "DROP DOMAIN ", "DROP SCHEMA ", "TRUNCATE "].iter().any(|p| u.starts_with(p))
         || (u.starts_with("ALTER TABLE ") && u.contains(" DROP COLUMN "))
     {
         return true;
@@ -640,7 +639,7 @@ fn diff_models(cur: &SchemaModel, des: &SchemaModel) -> CliResult<SchemaPlan> {
     for (sig, cf) in &cur.functions {
         if !des.functions.contains_key(sig) {
             let (kw, ot) = if cf.is_proc { ("PROCEDURE", "procedure") } else { ("FUNCTION", "function") };
-            drop_views.push(format!("DROP {kw} {sig};"));
+            drop_views.push(format!("DROP {kw} {};", cf.drop_sig));
             push_ch(&mut changes, "removed", ot, sig.clone(), vec![], false);
         }
     }
@@ -785,11 +784,17 @@ mod tests {
         let (exit, out, _) = run_cmd(&db_path, &same, false, false, true);
         assert_eq!(exit, Exit::OK);
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["no_op"], true);
-        assert_eq!(v["applied"], false);
-        assert_eq!(v["destructive"], false);
+        assert_eq!((v["no_op"].as_bool(), v["applied"].as_bool(), v["destructive"].as_bool()), (Some(true), Some(false), Some(false)));
         let empty = write_schema(&dir, "empty.sql", "   -- only comment\n");
-        assert!(read_desired_sql(&empty).is_err());
-        assert!(read_desired_sql(&dir.path().join("missing.sql")).is_err());
+        assert!(read_desired_sql(&empty).is_err() && read_desired_sql(&dir.path().join("missing.sql")).is_err());
+    }
+
+    #[test]
+    fn drop_sequence_is_destructive_and_drop_function_quotes_idents() {
+        assert!(is_destructive_stmt("DROP SEQUENCE public.my_seq;"));
+        let mut cur = SchemaModel::default();
+        cur.functions.insert("MySchema.my fn(integer)".into(), FunctionModel { is_proc: false, drop_sig: "\"MySchema\".\"my fn\"(integer)".into(), def_sql: String::new() });
+        let plan = diff_models(&cur, &SchemaModel::default()).unwrap();
+        assert_eq!(plan.statements, vec!["DROP FUNCTION \"MySchema\".\"my fn\"(integer);"]);
     }
 }

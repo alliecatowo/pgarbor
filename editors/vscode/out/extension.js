@@ -496,7 +496,7 @@ function activate(context) {
         }
         const dbPath = await resolveDbPath();
         const args = (0, pgarborCli_1.buildLspArgs)(dbPath, cachedActiveBranch);
-        const fullCmd = [readBinaryPath(), ...args].join(" ");
+        const fullCmd = [readBinaryPath(), ...args].map(pgarborCli_1.shellQuote).join(" ");
         await vscode.env.clipboard.writeText(fullCmd);
         channel.appendLine(`[lsp] ${fullCmd}`);
         void vscode.window.showInformationMessage(`Copied PGArbor LSP command: ${fullCmd}`);
