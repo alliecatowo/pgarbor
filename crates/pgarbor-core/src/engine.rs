@@ -350,6 +350,7 @@ pub struct Engine {
     database_users_wait_ms: AtomicU64,
     logical_change_log: crate::logical_changes::LogicalChangeLog,
     logical_slots: crate::logical_slots::LogicalSlotManager,
+    walsenders: crate::walsender::WalsenderRegistry,
     pub(crate) logical_pending: std::sync::Mutex<std::collections::HashMap<u64, PendingLogicalTxn>>,
     pub(crate) logical_committed: std::sync::Mutex<std::collections::HashMap<u64, (pgarbor_common::CommitSeq, bool)>>,
     /// Serializes `flush_logical_committed` so `commit_seq` assignment and `LogicalChangeLog::append`
@@ -418,6 +419,7 @@ impl Engine {
             database_users_wait_ms: AtomicU64::new(crate::txn::DATABASE_USERS_WAIT.as_millis() as u64),
             logical_change_log: crate::logical_changes::LogicalChangeLog::new(),
             logical_slots: crate::logical_slots::LogicalSlotManager::new(),
+            walsenders: crate::walsender::WalsenderRegistry::new(),
             logical_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
             logical_committed: std::sync::Mutex::new(std::collections::HashMap::new()),
             logical_flush_mu: std::sync::Mutex::new(()),
@@ -623,6 +625,7 @@ impl Engine {
     /// Shared per-engine logical change log used by executor capture and walsenders.
     pub fn logical_change_log(&self) -> &crate::logical_changes::LogicalChangeLog { &self.logical_change_log }
     pub fn logical_slots(&self) -> &crate::logical_slots::LogicalSlotManager { &self.logical_slots }
+    pub fn walsenders(&self) -> &crate::walsender::WalsenderRegistry { &self.walsenders }
     pub fn has_logical_slots(&self) -> bool { self.logical_slots.has_slots() }
     pub fn logical_wake_seq(&self) -> u64 { self.logical_wake.seq() }
     pub fn notify_logical_waiters(&self) { self.logical_wake.notify_all(); }

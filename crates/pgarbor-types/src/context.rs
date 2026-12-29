@@ -234,7 +234,7 @@ pub trait SessionContext {
 
 /// `DateStyle` output format component.
 // CONTRACT
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum DateStyle {
     #[default]
     Iso,
@@ -245,7 +245,7 @@ pub enum DateStyle {
 
 /// `DateStyle` field-order component (input disambiguation + Postgres/SQL output).
 // CONTRACT
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum DateOrder {
     #[default]
     Mdy,
@@ -255,7 +255,7 @@ pub enum DateOrder {
 
 /// `IntervalStyle`.
 // CONTRACT
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum IntervalStyle {
     #[default]
     Postgres,
@@ -266,7 +266,7 @@ pub enum IntervalStyle {
 
 /// `bytea_output`.
 // CONTRACT
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum ByteaOutput {
     #[default]
     Hex,
@@ -275,7 +275,7 @@ pub enum ByteaOutput {
 
 /// Session `TimeZone` setting (parsed by `datetime::tz::parse_timezone_setting`).
 // CONTRACT
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub enum TimeZoneSetting {
     /// `UTC` / `GMT` / `Etc/UTC` / `Z` (the pinned oracle setting).
     #[default]
@@ -291,7 +291,7 @@ pub enum TimeZoneSetting {
 /// GUC-derived I/O configuration. `Default` = pinned oracle settings:
 /// `DateStyle=ISO, MDY`, `IntervalStyle=postgres`, `TimeZone=UTC`, `extra_float_digits=1`, `bytea_output=hex`.
 // CONTRACT
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct IoConfig {
     pub date_style: DateStyle,
     pub date_order: DateOrder,
@@ -313,7 +313,7 @@ pub struct IoConfig {
 }
 
 /// What reading a composite value altered after its creation does.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum CompositeMismatch {
     #[default]
     Error,

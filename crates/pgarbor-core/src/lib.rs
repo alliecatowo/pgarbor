@@ -50,6 +50,7 @@ pub mod txn;
 pub mod txn_kv;
 pub mod types;
 pub mod versions;
+pub mod walsender;
 mod aborted;
 mod autovacuum;
 pub mod attempt;
@@ -75,3 +76,4 @@ pub use types::{
     AcquireResult, CommitOutcome, IsolationLevel, LockOutcome, SessionId, SubXactId, TxnKind, TxnOptions, TxnState,
     WaitLimits, WaitPolicy,
 };
+pub use walsender::{WalsenderGuard, WalsenderRegistry, WalsenderState};

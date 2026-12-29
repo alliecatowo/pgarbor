@@ -759,6 +759,8 @@ pub struct WindowFunc {
     pub is_agg: bool,
     pub star: bool,
     pub distinct: bool,
+    /// Called with explicit `VARIADIC` argument keyword.
+    pub variadic: bool,
     pub filter: Option<Box<BoundExpr>>,
     /// `IGNORE NULLS` (accepted by the parser; PG 18 rejects it for most functions with 0A000).
     pub ignore_nulls: bool,

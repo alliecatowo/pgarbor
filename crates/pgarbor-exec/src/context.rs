@@ -358,6 +358,10 @@ pub trait EngineServices {
     fn replication_slots(&self) -> Result<Vec<pgarbor_catalog::session::ReplicationSlotRow>> {
         Ok(Vec::new())
     }
+    /// Active replication walsenders visible in this database engine (`pg_stat_replication`).
+    fn stat_replication(&self) -> Result<Vec<pgarbor_catalog::session::StatReplicationRow>> {
+        Ok(Vec::new())
+    }
     /// Create a logical replication slot (`pg_create_logical_replication_slot`).
     fn create_logical_replication_slot(
         &self,

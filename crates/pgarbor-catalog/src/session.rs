@@ -238,6 +238,32 @@ pub struct ReplicationSlotRow {
     pub synced: bool,
 }
 
+/// Row representation for `pg_stat_get_wal_senders()` and `pg_catalog.pg_stat_replication`
+/// (PostgreSQL 18.7 column set).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatReplicationRow {
+    pub pid: i32,
+    pub usesysid: Option<Oid>,
+    pub usename: Option<String>,
+    pub application_name: String,
+    pub client_addr: Option<String>,
+    pub client_hostname: Option<String>,
+    pub client_port: Option<i32>,
+    pub backend_start: i64,
+    pub backend_xmin: Option<u64>,
+    pub state: String,
+    pub sent_lsn: Option<u64>,
+    pub write_lsn: Option<u64>,
+    pub flush_lsn: Option<u64>,
+    pub replay_lsn: Option<u64>,
+    pub write_lag: Option<i64>,
+    pub flush_lag: Option<i64>,
+    pub replay_lag: Option<i64>,
+    pub sync_priority: i32,
+    pub sync_state: String,
+    pub reply_time: Option<i64>,
+}
+
 pub struct BranchTable<'a> {
     pub branch: &'a str,
     pub table: &'a str,
@@ -355,6 +381,10 @@ pub trait SessionInfo {
     }
     /// Logical replication slots visible in this database engine (`pg_replication_slots`).
     fn replication_slots(&self) -> Result<Vec<ReplicationSlotRow>> {
+        Ok(Vec::new())
+    }
+    /// Active replication walsenders visible in this database engine (`pg_stat_replication`).
+    fn stat_replication(&self) -> Result<Vec<StatReplicationRow>> {
         Ok(Vec::new())
     }
     /// Name of the branch this session is on, `None` when the session has no database behind it.

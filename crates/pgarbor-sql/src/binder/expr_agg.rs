@@ -644,6 +644,7 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
         is_agg,
         star: is_agg && is_star_call(f),
         distinct: false,
+        variadic: false,
         filter: filter.map(Box::new),
         ignore_nulls: ignores,
         window,

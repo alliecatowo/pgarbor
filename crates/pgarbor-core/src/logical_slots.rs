@@ -28,7 +28,7 @@ use crate::engine::Engine;
 use crate::logical_changes::{
     commit_lsn_for_seq, LogicalChangeLog, LogicalCommitRecord, OriginFilter, WalLevel,
 };
-use crate::session::{Interrupts, SessionHandle};
+use crate::session::{Interrupts, SessionHandle, SessionShared};
 use crate::txn::Txn;
 use crate::types::{IsolationLevel, SessionId, TxnKind, TxnOptions};
 
@@ -476,8 +476,101 @@ impl LogicalSlotManager {
         Ok(created.result)
     }
 
-    /// Drop a logical replication slot (`DROP_REPLICATION_SLOT`).
-    pub fn drop_slot(&self, name: &str, requester: Option<SessionId>) -> Result<LogicalSlot> {
+    /// Create a logical replication slot owned directly by an existing `SessionShared` without
+    /// registering an ephemeral internal `SessionHandle` (SQL `pg_create_logical_replication_slot`).
+    pub fn create_slot_for_session(
+        &self,
+        engine: &Arc<Engine>,
+        session: &Arc<SessionShared>,
+        opts: &CreateSlotOptions,
+        change_log: &LogicalChangeLog,
+        timeout: Option<Duration>,
+    ) -> Result<CreateSlotResult> {
+        if opts.export_snapshot {
+            return Err(PgError::internal("create_slot_for_session does not support export_snapshot"));
+        }
+        if session.backend_xid().is_some() {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot create logical replication slot in transaction that has performed writes",
+            ));
+        }
+        validate_slot_name(&opts.name)?;
+        if !opts.wal_level.records_logical_changes() {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "logical decoding requires \"wal_level\" >= \"logical\"",
+            )
+            .with_hint("Set \"wal_level\" to \"logical\" and try again."));
+        }
+        if opts.plugin.is_empty() {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "logical decoding output plugin must not be empty",
+            ));
+        }
+        if !opts.allowed_plugins.iter().any(|p| p == &opts.plugin) {
+            return Err(PgError::new(
+                SqlState::INSUFFICIENT_PRIVILEGE,
+                format!("output plugin \"{}\" is not allowed", opts.plugin),
+            )
+            .with_hint("Check the \"output_plugin_libraries\" setting."));
+        }
+        {
+            let slots = self.lock();
+            if slots.contains_key(&opts.name) {
+                return Err(PgError::new(
+                    SqlState::DUPLICATE_OBJECT,
+                    format!("replication slot \"{}\" already exists", opts.name),
+                ));
+            }
+        }
+        let branch = session.branch;
+        let database = session.database_oid;
+        self.wait_for_inflight_writers(engine, branch, database, session.id, &session.interrupts, timeout)?;
+        let head = engine.branch_head(&branch, database)?;
+        let consistent_seq = head.snapshot.commit_seq();
+        let branch_generation = head.record.generation;
+        let consistent_point_lsn = commit_lsn_for_seq(consistent_seq).max(change_log.latest_lsn(branch, database));
+        let slot = LogicalSlot {
+            name: opts.name.clone(),
+            plugin: opts.plugin.clone(),
+            branch,
+            branch_generation,
+            database,
+            temporary: opts.temporary,
+            owner_session: opts.temporary.then_some(session.id.0),
+            active_pid: None,
+            two_phase: opts.two_phase,
+            failover: opts.failover,
+            restart_lsn: consistent_point_lsn,
+            confirmed_flush_lsn: consistent_point_lsn,
+            catalog_xmin: engine.oldest_xid(),
+            consistent_commit_seq: consistent_seq,
+            exported_snapshot: None,
+            invalidation: None,
+            wal_status: SlotWalStatus::Reserved,
+            created_unix_ms: now_unix_ms(),
+        };
+        let mut slots = self.lock();
+        if slots.contains_key(&opts.name) {
+            return Err(PgError::new(
+                SqlState::DUPLICATE_OBJECT,
+                format!("replication slot \"{}\" already exists", opts.name),
+            ));
+        }
+        slots.insert(opts.name.clone(), slot.clone());
+        self.slot_count.store(slots.len(), Ordering::Release);
+        Ok(CreateSlotResult { slot, consistent_point_lsn, snapshot_name: None })
+    }
+
+    /// Drop a logical replication slot (`DROP_REPLICATION_SLOT`), optionally scoped to `branch`.
+    pub fn drop_slot_on_branch(
+        &self,
+        name: &str,
+        requester: Option<SessionId>,
+        branch: Option<BranchId>,
+    ) -> Result<LogicalSlot> {
         let mut slots = self.lock();
         let Some(existing) = slots.get(name) else {
             return Err(PgError::new(
@@ -485,6 +578,14 @@ impl LogicalSlotManager {
                 format!("replication slot \"{name}\" does not exist"),
             ));
         };
+        if let Some(b) = branch
+            && existing.branch != b
+        {
+            return Err(PgError::new(
+                SqlState::UNDEFINED_OBJECT,
+                format!("replication slot \"{name}\" does not exist"),
+            ));
+        }
         if let Some(pid) = existing.active_pid
             && requester.is_none_or(|r| r.0 != pid)
         {
@@ -498,6 +599,11 @@ impl LogicalSlotManager {
             .ok_or_else(|| PgError::new(SqlState::UNDEFINED_OBJECT, format!("replication slot \"{name}\" does not exist")))?;
         self.slot_count.store(slots.len(), Ordering::Release);
         Ok(removed)
+    }
+
+    /// Drop a logical replication slot (`DROP_REPLICATION_SLOT`).
+    pub fn drop_slot(&self, name: &str, requester: Option<SessionId>) -> Result<LogicalSlot> {
+        self.drop_slot_on_branch(name, requester, None)
     }
 
     /// Drop temporary slots owned by `session_id` (called on session disconnect).
