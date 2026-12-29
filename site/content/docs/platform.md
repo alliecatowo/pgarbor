@@ -253,7 +253,8 @@ async function query(batch) {
     redirect: "error",
     body: JSON.stringify(batch)
   })
-  if (!response.ok) throw new Error("Cloud SQL HTTP " + response.status)
+  const id = response.headers.get("x-pgarbor-request-id")
+  if (!response.ok) throw new Error("Cloud SQL HTTP " + response.status + (id ? " · " + id : ""))
   return response.json()
 }
 const result = await query({
@@ -600,6 +601,17 @@ Choose **Activity** in Projects or Cloud SQL. The daily request meter follows yo
 The chart shows the current UTC hour and the previous 23 hours. Select a bar to filter by hour. **Errors only** shows failed commands, conflicting writes and unavailable compute. **Refresh** fetches the latest data. **Export JSON** downloads all retained events, including those hidden by your filters. Times in the export are Unix seconds and elapsed durations are milliseconds.
 
 The log keeps up to 240 events for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For GitHub checks and PR previews it includes the repository name. Preview names remain in activity after the copy expires. For team edits and preview reviews it also records the username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
+
+#### Investigate a slow or failed request
+
+For a query you just ran in the project’s Cloud SQL editor, choose **Activity → Find this tab’s last run**. The shortcut follows the last run in that tab, even if another app has queried the database since then.
+
+1. In your backend, capture the `X-PGArbor-Request-ID` response header alongside the HTTP status in your application logs. This opaque value also works as a Sentry event attribute. Keep tokens, parameters, SQL and result data out of logs. Avoid using a unique request ID as a metrics label.
+2. In **Activity**, paste the ID or its first few characters into **Request ID**. The search runs locally. Use the full ID if several requests match. An early rejection, proxy timeout or older request can lack an ID. A missing ID cannot tell you whether a save succeeded.
+3. Clear the search to investigate related requests. Filter by **Source**, select a UTC hour and choose **Slowest first** or **Highest CPU**. The chart follows the ID and source filters. The summary covers the matching list, including requests outside the chart when no hour is selected. **Reset filters** restores the full list.
+4. **Compute p95** uses the nearest rank among matching timed requests. **Total CPU** sums measured worker CPU milliseconds. Measurements arrive asynchronously. Choose **Refresh** to check again. Missing measurements stay unknown. Team editor and reviewer CPU belongs to the teammate and stays out of the project owner’s log.
+
+The JSON export includes `requestId` and `cpuMs` when available. Filters only change the display. If a write timed out, check its outcome and the saved data before deciding whether to retry it.
 
 ### Connect monitoring
 

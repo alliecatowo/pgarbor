@@ -373,3 +373,14 @@ This matters because the engine can also resolve branch names and time targets.
 The gateway chooses a fresh backup name and saves both heads in a single
 revision-checked write. Existing grants covering all branches include the backup.
 Run the cloud SQL browser drill to verify both heads after reopening the file.
+
+### Request diagnostics
+
+Apply 0035 before the gateway and console. Each Cloud SQL admission gets a
+random request ID independent of the SQL worker’s private metering trace.
+The gateway returns it in X-PGArbor-Request-ID and the owner can match it in
+Activity. CPU receipts join on both the private trace and the account. Editor
+and reviewer requests omit the trace. Missing or expired receipts return null.
+Existing activity remains readable without IDs. Keep both nullable columns on
+rollback. Run the usage check and browser suite to verify receipt isolation
+and header forwarding through Next.

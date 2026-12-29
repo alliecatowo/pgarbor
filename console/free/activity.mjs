@@ -2,11 +2,16 @@
 // The event references the current workspace. A late response cannot add
 // history to a replacement database or recreate a deleted account.
 export const beginActivity =
-  "INSERT INTO cloud_activity(owner,operation,rewind,source,repository) SELECT owner,?,?,?,? FROM workspace WHERE owner=? AND revision=? AND NOT EXISTS (SELECT 1 FROM query_budget WHERE owner=workspace.owner AND (day>? OR (day=? AND used>=120))) RETURNING id";
+  "INSERT INTO cloud_activity(owner,operation,rewind,source,repository,request_id) SELECT owner,?,?,?,?,lower(hex(randomblob(16))) FROM workspace WHERE owner=? AND revision=? AND NOT EXISTS (SELECT 1 FROM query_budget WHERE owner=workspace.owner AND (day>? OR (day=? AND used>=120))) RETURNING id,request_id";
 export const finishActivity =
-  "UPDATE cloud_activity SET outcome=?,elapsed=?,rows=? WHERE owner=? AND id=?";
-export const recentActivity =
-  "SELECT started,CASE WHEN rewind=1 THEN 'rewind' ELSE operation END AS operation,source,client_id,outcome,elapsed,rows,editor,team,branch,preview,repository FROM cloud_activity WHERE owner=? ORDER BY id DESC LIMIT 240";
+  "UPDATE cloud_activity SET outcome=?,elapsed=?,rows=?,compute_trace=? WHERE owner=? AND id=?";
+export const recentActivity = `SELECT a.started,CASE WHEN a.rewind=1 THEN 'rewind' ELSE a.operation END AS operation,
+    a.source,a.client_id,a.outcome,a.elapsed,a.rows,a.editor,a.team,a.branch,a.preview,a.repository,
+    a.request_id AS requestId,t.cpu_ms AS cpuMs
+  FROM cloud_activity a
+  LEFT JOIN request_meter m ON m.trace=a.compute_trace AND m.owner=a.owner
+  LEFT JOIN sql_timing t ON t.admission=m.id
+  WHERE a.owner=? ORDER BY a.id DESC LIMIT 240`;
 export async function activity(db, owner) {
   const [summary, events] = await db.batch([
     db

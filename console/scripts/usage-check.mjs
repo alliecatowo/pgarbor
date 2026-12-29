@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { db, env } from "./cloud-test-db.mjs";
 import { usage, sampleUsage, recordResponse } from "../free/usage.mjs";
 import { reserveQuery } from "../free/budget.mjs";
+import { activity } from "../free/activity.mjs";
 import meter from "../free/meter/tail.mjs";
 import { cloudQuery } from "../free/query.mjs";
 
@@ -64,8 +65,20 @@ const run = (revision) =>
     { sql: "SELECT 1", branch: "main", save: false },
     "console",
   );
-assert.equal((await run(1)).status, 409);
-assert.equal((await run(2)).status, 422);
+const stale = await run(1);
+assert.equal(stale.status, 409);
+assert.equal(stale.headers.has("x-pgarbor-request-id"), false);
+const failure = await run(2);
+assert.equal(failure.status, 422);
+const requestId = failure.headers.get("x-pgarbor-request-id");
+assert.match(requestId, /^[0-9a-f]{32}$/);
+assert.notEqual(requestId, trace);
+const events = async (owner) =>
+  (await (await activity(env.DB, owner)).json()).events;
+const [unmeasured] = await events("alice");
+assert.equal(unmeasured.requestId, requestId);
+assert.equal(unmeasured.cpuMs, null);
+assert.equal((await events("bob")).length, 0);
 assert.match(trace, /^[a-f0-9]{32}$/);
 const event = {
   scriptName: "pgarbor-sql",
@@ -85,6 +98,16 @@ await meter.tail(
 );
 assert.equal(db.prepare("SELECT count(*) n FROM sql_timing").get().n, 0);
 await meter.tail([event, { ...event, cpuTime: 123 }], env);
+const [measured] = await events("alice");
+assert.deepEqual(measured, { ...unmeasured, cpuMs: 19 });
+assert(!JSON.stringify(measured).includes(trace));
+db.prepare(
+  "INSERT INTO cloud_activity(owner,operation,compute_trace) VALUES('bob','run',?)",
+).run(trace);
+const [foreign] = await events("bob");
+assert.equal(foreign.cpuMs, null);
+assert.equal(foreign.requestId, null);
+assert(!JSON.stringify(foreign).includes(trace));
 await sampleUsage(env.DB);
 await sampleUsage(env.DB);
 const initial = await report("alice");

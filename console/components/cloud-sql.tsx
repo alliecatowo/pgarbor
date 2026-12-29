@@ -113,7 +113,11 @@ export async function execute(
     throw Error(
       "Could not confirm execution. Check your project before retrying.",
     );
-  return (await response.json()) as State & {
+  return {
+    ...(await response.json()),
+    requestId: response.headers.get("x-pgarbor-request-id") ?? "",
+  } as State & {
+    requestId: string;
     backup?: string;
     error?: string;
     results?: Result[];
@@ -194,7 +198,9 @@ export default function CloudSql({
     update({
       error: "",
       status: "",
-      ...(action === "catalog" ? {} : { results: [], sample: sql, index: 0 }),
+      ...(action === "catalog"
+        ? {}
+        : { results: [], sample: sql, index: 0, requestId: "" }),
     });
     const start = performance.now();
     try {
@@ -224,6 +230,8 @@ export default function CloudSql({
         branches: data.branches ?? state.branches,
         revision: data.revision ?? state.revision,
       });
+      if (!change && action !== "catalog")
+        update({ requestId: data.requestId });
       if (data.error) throw Error(data.error);
       if (action === "catalog") {
         if (data.catalog?.branch !== branch)
@@ -309,6 +317,7 @@ export default function CloudSql({
                 update({
                   branch: e.target.value,
                   results: [],
+                  requestId: "",
                   status: "",
                   error: "",
                   sample: "",
@@ -385,6 +394,7 @@ export default function CloudSql({
                 invalidateOthers();
                 update({
                   results: [],
+                  requestId: "",
                   sample: "",
                   error: "",
                   status:
@@ -458,6 +468,7 @@ export default function CloudSql({
           )}
           {!shared && !preview && (
             <CloudActivity
+              lastRun={current.requestId}
               revision={state.revision}
               owner={owner}
               disabled={busy}
@@ -540,6 +551,7 @@ export default function CloudSql({
                       update({
                         text: sql,
                         results: [],
+                        requestId: "",
                         index: 0,
                         error: "",
                         sample: "",

@@ -107,7 +107,10 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   await rows(await call(read, { ...change, save: false }), 76);
   await rows(await call(read, { sql, branch: "review" }), 42);
   expect((await call(write, { ...change, params: [76] })).status).toBe(400);
-  expect((await call(write, { ...change, params: [] })).status).toBe(422);
+  const failed = await call(write, { ...change, params: [] });
+  expect(failed.status).toBe(422);
+  const failureId = failed.headers.get("x-pgarbor-request-id");
+  expect(failureId).toMatch(/^[0-9a-f]{32}$/);
   const spec = await (await fetch(baseURL + "/openapi.json")).json();
   const example =
     spec.paths["/api/free/sql"].post.requestBody.content["application/json"]
@@ -120,7 +123,10 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   });
   expect(sample.status).toBe(200);
   expect((await sample.json()).results[0].rows).toEqual([[note, null]]);
-  const saved = await rows(await call(write, change), 76);
+  const response = await call(write, change);
+  const saveId = response.headers.get("x-pgarbor-request-id");
+  expect(saveId).toMatch(/^[0-9a-f]{32}$/);
+  const saved = await rows(response, 76);
   expect(saved.revision).toBe(revision + 1);
   expect((await call(write, change)).status).toBe(409);
   await rows(await call(read, { sql, branch: "review" }), 76);
@@ -129,6 +135,9 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
     await (await api.get("/api/free/activity", { headers })).json()
   ).events;
   expect(events.length).toBe(8);
+  expect(events.find((e) => e.requestId === failureId)?.outcome).toBe("failed");
+  expect(events.find((e) => e.requestId === saveId)?.outcome).toBe("ok");
+  expect(new Set(events.map((e) => e.requestId)).size).toBe(8);
   expect(JSON.stringify(events).includes(note)).toBe(false);
   expect(events.every((e) => e.source === "api" && e.client && !e.sql)).toBe(
     true,

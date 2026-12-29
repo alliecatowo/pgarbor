@@ -207,15 +207,15 @@ export async function cloudQuery(
   const [events, budgets] = await env.DB.batch([
     client && !preview
       ? env.DB.prepare(
-          `INSERT INTO cloud_activity(owner,operation,client_id,branch)
-      SELECT owner,?,?,? FROM workspace WHERE ${match}
-      AND NOT EXISTS(SELECT 1 FROM query_budget b WHERE b.owner=workspace.owner AND (b.day>? OR (b.day=? AND b.used>=120))) RETURNING id`,
+          `INSERT INTO cloud_activity(owner,operation,client_id,branch,request_id)
+      SELECT owner,?,?,?,lower(hex(randomblob(16))) FROM workspace WHERE ${match}
+      AND NOT EXISTS(SELECT 1 FROM query_budget b WHERE b.owner=workspace.owner AND (b.day>? OR (b.day=? AND b.used>=120))) RETURNING id,request_id`,
         ).bind(operation, client, input.branch, ...keys, day, day)
       : preview
         ? env.DB.prepare(
-            `INSERT INTO cloud_activity(owner,operation,source,preview,editor,team,branch,repository,client_id)
-       SELECT owner,?,?,name,?,?,?,repository,? FROM live_preview WHERE ${match}
-       AND NOT EXISTS(SELECT 1 FROM query_budget WHERE owner=? AND (day>? OR (day=? AND used>=120))) RETURNING id`,
+            `INSERT INTO cloud_activity(owner,operation,source,preview,editor,team,branch,repository,client_id,request_id)
+       SELECT owner,?,?,name,?,?,?,repository,?,lower(hex(randomblob(16))) FROM live_preview WHERE ${match}
+       AND NOT EXISTS(SELECT 1 FROM query_budget WHERE owner=? AND (day>? OR (day=? AND used>=120))) RETURNING id,request_id`,
           ).bind(
             operation,
             source.check ? "github" : "console",
@@ -230,11 +230,11 @@ export async function cloudQuery(
           )
         : editor
           ? env.DB.prepare(
-              `INSERT INTO cloud_activity(owner,operation,source,editor,team,branch)
-      SELECT w.owner,?,'console',e.actor,e.team,? FROM workspace w JOIN active_editor e ON w.owner=e.owner
+              `INSERT INTO cloud_activity(owner,operation,source,editor,team,branch,request_id)
+      SELECT w.owner,?,'console',e.actor,e.team,?,lower(hex(randomblob(16))) FROM workspace w JOIN active_editor e ON w.owner=e.owner
       WHERE w.owner=? AND w.revision=? AND e.id=? AND e.recipient=? ${guard}
       AND NOT EXISTS(SELECT 1 FROM query_budget b WHERE b.owner=e.recipient AND (b.day>? OR (b.day=? AND b.used>=120)))
-      RETURNING id`,
+      RETURNING id,request_id`,
             ).bind(operation, input.branch, ...keys, day, day)
           : env.DB.prepare(beginActivity).bind(
               rewind ? "restore" : operation,
@@ -301,6 +301,11 @@ export async function cloudQuery(
       .first();
     return reject(current?.revision === head ? 429 : 409);
   }
+  const headers = { "x-pgarbor-request-id": event.request_id };
+  const failed = (status) => new Response(null, { status, headers });
+  const reply = (body, init = {}) => Response.json(body, { ...init, headers });
+  // A teammate's metering data belongs to their own account.
+  const trace = editor || review ? null : budget.trace;
   const remaining = 120 - budget.used;
   const started = Date.now();
   const finish = (outcome, count = null) =>
@@ -308,6 +313,7 @@ export async function cloudQuery(
       outcome,
       Math.max(0, Date.now() - started),
       count,
+      trace,
       owner,
       event.id,
     );
@@ -339,7 +345,7 @@ export async function cloudQuery(
           );
   } catch {
     await finish("unavailable").run();
-    return reject(503);
+    return failed(503);
   }
   if (
     repository &&
@@ -350,7 +356,7 @@ export async function cloudQuery(
       .first())
   ) {
     await finish("conflict").run();
-    return reject(403);
+    return failed(403);
   }
   if (
     client &&
@@ -361,7 +367,7 @@ export async function cloudQuery(
       .first())
   ) {
     await finish("conflict").run();
-    return reject(401);
+    return failed(401);
   }
   if (
     editor &&
@@ -372,7 +378,7 @@ export async function cloudQuery(
       .first())
   ) {
     await finish("conflict").run();
-    return reject(403);
+    return failed(403);
   }
   if (
     preview &&
@@ -381,11 +387,11 @@ export async function cloudQuery(
       .first())
   ) {
     await finish("conflict").run();
-    return reject(review ? 403 : 409);
+    return failed(review ? 403 : 409);
   }
   if (result.error) {
     await finish("failed").run();
-    return Response.json({ error: result.error, remaining }, { status: 422 });
+    return reply({ error: result.error, remaining }, { status: 422 });
   }
   const rows =
     result.results?.reduce((sum, entry) => sum + entry.total, 0) ?? null;
@@ -397,7 +403,7 @@ export async function cloudQuery(
       result.image.length > 1048576
     ) {
       await finish("unavailable").run();
-      return reject(502);
+      return failed(502);
     }
     if (files) {
       const staged = await env.DB.prepare(
@@ -422,8 +428,8 @@ export async function cloudQuery(
         )
         .first();
       await finish(staged ? "ok" : "conflict").run();
-      if (!staged) return reject(409);
-      return Response.json({
+      if (!staged) return failed(409);
+      return reply({
         candidate: staged.id,
         expires: staged.expires,
         remaining,
@@ -440,11 +446,12 @@ export async function cloudQuery(
       editor || preview
         ? finish("conflict", rows)
         : env.DB.prepare(
-            `UPDATE cloud_activity SET outcome=CASE WHEN EXISTS(SELECT 1 FROM workspace WHERE ${match}) THEN 'ok' ELSE 'conflict' END,elapsed=?,rows=? WHERE owner=? AND id=?`,
+            `UPDATE cloud_activity SET outcome=CASE WHEN EXISTS(SELECT 1 FROM workspace WHERE ${match}) THEN 'ok' ELSE 'conflict' END,elapsed=?,rows=?,compute_trace=? WHERE owner=? AND id=?`,
           ).bind(
             ...keys,
             Math.max(0, Date.now() - started),
             rows,
+            trace,
             owner,
             event.id,
           ),
@@ -454,10 +461,10 @@ export async function cloudQuery(
           : `UPDATE workspace SET image=?, revision=revision+1,updated=CURRENT_TIMESTAMP${stamp} WHERE ${match} RETURNING revision`,
       ).bind(result.image, ...writeKeys),
     ]);
-    if (!write.results.length) return reject(409);
+    if (!write.results.length) return failed(409);
     revision++;
   } else await finish("ok", rows).run();
-  return Response.json({
+  return reply({
     revision,
     remaining,
     backup: rewind ? change.name : undefined,

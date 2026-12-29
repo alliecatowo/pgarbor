@@ -129,7 +129,12 @@ async function handle(request: Request) {
       "cache-control": "private, no-store",
       "x-content-type-options": "nosniff",
     });
-    for (const name of ["content-type", "x-revision", "retry-after"]) {
+    for (const name of [
+      "content-type",
+      "x-revision",
+      "retry-after",
+      "x-pgarbor-request-id",
+    ]) {
       const value = res.headers.get(name);
       if (value) out.set(name, value);
     }
