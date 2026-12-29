@@ -287,6 +287,12 @@ impl OpenOptions {
         } else {
             self.vfs.clone()
         };
+        let mut wal_sync_method = pgarbor_storage::WalSyncMethod::default();
+        if let Some((_, value)) = self.settings.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("wal_sync_method"))
+            && let Ok(decision) = pgarbor_core::durability::validate_wal_sync_method(value)
+        {
+            wal_sync_method = decision.method;
+        }
         let micro_wal = self.micro_wal || std::env::var("PGARBOR_MICRO_WAL").ok().is_some_and(|v| {
             matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
         });
@@ -301,7 +307,7 @@ impl OpenOptions {
             initial_branch: self.initial_branch.clone(),
             max_sessions: self.max_sessions,
             micro_wal,
-            wal_sync_method: pgarbor_storage::WalSyncMethod::default(),
+            wal_sync_method,
             wal_ring_bytes: 64 << 20,
         }
     }
@@ -449,6 +455,22 @@ mod tests {
         assert_eq!(o.to_engine_options().sync, SyncMode::Off);
         o.settings.push(("FSYNC".into(), "on".into()));
         assert_eq!(o.to_engine_options().sync, SyncMode::Full);
+    }
+
+    #[test]
+    fn wal_sync_method_setting_propagates_to_engine_options() {
+        let mut o = OpenOptions::default();
+        assert_eq!(o.to_engine_options().wal_sync_method, pgarbor_storage::WalSyncMethod::Fdatasync);
+        o.settings.push(("wal_sync_method".into(), "fsync_writethrough".into()));
+        assert_eq!(
+            o.to_engine_options().wal_sync_method,
+            pgarbor_storage::WalSyncMethod::FsyncWritethrough
+        );
+        o.settings.push(("WAL_SYNC_METHOD".into(), "open_datasync".into()));
+        assert_eq!(
+            o.to_engine_options().wal_sync_method,
+            pgarbor_storage::WalSyncMethod::OpenDatasync
+        );
     }
 
     #[test]

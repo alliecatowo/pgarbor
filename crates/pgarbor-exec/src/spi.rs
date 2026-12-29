@@ -348,17 +348,6 @@ pub(crate) fn without_masking<T>(cx: &mut ExecContext, f: impl FnOnce(&mut ExecC
     match res { Ok(v) => v, Err(p) => std::panic::resume_unwind(p) }
 }
 
-/// Like [`without_masking`], for callers holding an [`crate::runtime::Executor`].
-pub(crate) fn without_masking_exec<T>(
-    ex: &mut crate::runtime::Executor,
-    f: impl FnOnce(&mut crate::runtime::Executor) -> T,
-) -> T {
-    let saved = ex.cx.stmt.masking.take();
-    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(ex)));
-    ex.cx.stmt.masking = saved;
-    match res { Ok(v) => v, Err(p) => std::panic::resume_unwind(p) }
-}
-
 /// Execute a bound (and, when plannable, planned) statement with `$n` = `values` (module docs).
 pub fn execute_bound(cx: &mut ExecContext, stmt: &BoundStatement, plan: Option<&pgarbor_plan::Plan>, types: &[TypeId], values: &[Datum]) -> Result<SpiResult> {
     use BoundStatement as S;

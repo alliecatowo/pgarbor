@@ -266,7 +266,12 @@ pub(crate) fn check_matview_masking_oids(
         return Ok(());
     }
     let snap = cx.se.env.snapshot();
-    for oid in oids {
+    let mut visited = HashSet::new();
+    let mut stack: Vec<Oid> = oids.into_iter().collect();
+    while let Some(oid) = stack.pop() {
+        if !visited.insert(oid) {
+            continue;
+        }
         let Some(rel) = snap.relation(oid) else { continue };
         let schema = snap.namespace(rel.namespace).map(|n| n.name.as_str()).unwrap_or("public");
         if mask.registry.policies().iter().any(|p| {
@@ -282,6 +287,13 @@ pub(crate) fn check_matview_masking_oids(
                     schema, rel.name
                 ),
             ));
+        }
+        if let Some(view) = rel.view.as_ref() {
+            for dep in &view.query.depends_on {
+                if dep.class == pgarbor_catalog::model::ObjClass::Relation {
+                    stack.push(dep.oid);
+                }
+            }
         }
     }
     Ok(())
@@ -302,15 +314,13 @@ pub fn analyze_create_matview(cx: &mut ExecContext, v: &BoundCreateView, plan: &
             other => crate::ddl_followup::run_followups(cx, std::slice::from_ref(other), None, &[])?,
         }
     }
-    let actuals = crate::spi::without_masking(cx, |cx| -> Result<_> {
-        match relation {
-            Some(oid) => {
-                let td = tabledesc::table_desc(&*cx, oid)?;
-                Ok(insert_beside_nested(&mut *cx, plan, &td, &before, None)?.1)
-            }
-            None => Ok(open_plan(plan, cx)?.actuals()),
+    let actuals = match relation {
+        Some(oid) => {
+            let td = tabledesc::table_desc(&*cx, oid)?;
+            insert_beside_nested(&mut *cx, plan, &td, &before, None)?.1
         }
-    })?;
+        None => open_plan(plan, cx)?.actuals(),
+    };
     actuals.ok_or_else(|| PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan"))
 }
 
@@ -405,7 +415,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
             .unwrap_or_default();
         check_matview_masking_oids(cx, Some(mask), dep_oids)?;
     }
-    crate::spi::without_masking(cx, |cx| populate_unmasked(cx, relation, concurrently, caller_mask.as_ref()))
+    populate_unmasked(cx, relation, concurrently, caller_mask.as_ref())
 }
 
 fn populate_unmasked(
@@ -1190,6 +1200,144 @@ mod tests {
             };
             assert!(xml.contains("[REDACTED]"), "expected redacted xml, got: {xml}");
             assert!(!xml.contains("alice@example.com"), "xml leaked plaintext PII: {xml}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn matview_with_table_to_xml_stays_masked() -> Result<()> {
+        use pgarbor_catalog::masking::{MaskPolicy, MaskRegistry, MaskRule};
+        use std::rc::Rc;
+
+        with_session(|cx| {
+            run_sql(cx, "CREATE TABLE pii_mv_xml (id int, email text)")?;
+            run_sql(cx, "INSERT INTO pii_mv_xml VALUES (1, 'alice@example.com')")?;
+            let mut reg = MaskRegistry::new();
+            reg.register(MaskPolicy::new("public", "pii_mv_xml", "email", MaskRule::Redact));
+            let analyst = Rc::new(crate::context::MaskConfig {
+                registry: reg,
+                role: "analyst".into(),
+                branch: "main".into(),
+                salt: b"salt".to_vec(),
+            });
+            cx.stmt.masking = Some(Rc::clone(&analyst));
+
+            // Static regclass arg puts the masked table in depends_on, failing closed (42501).
+            let err = run_sql(
+                cx,
+                "CREATE MATERIALIZED VIEW mv_xml_static AS SELECT table_to_xml('pii_mv_xml'::regclass, false, false, '')::text AS doc",
+            )
+            .err()
+            .expect("static regclass table_to_xml over masked table must be denied");
+            assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+
+            // Runtime table_to_xml/query_to_xml bypass depends_on and must stay masked (C-P0-1b).
+            // Schema-qualify because REFRESH MATERIALIZED VIEW runs under restricted search_path.
+            run_sql(
+                cx,
+                "CREATE MATERIALIZED VIEW mv_xml AS SELECT query_to_xml('SELECT email FROM public.pii_mv_xml ORDER BY id', false, false, '')::text AS doc",
+            )?;
+            run_sql(
+                cx,
+                "CREATE MATERIALIZED VIEW mv_xml_dyn AS SELECT table_to_xml(('public.pii_mv_xml'::text)::regclass, false, false, '')::text AS doc",
+            )?;
+
+            cx.stmt.masking = None;
+            for mv in ["mv_xml", "mv_xml_dyn"] {
+                let ExecResult::Rows { rows, .. } = run_sql(cx, &format!("SELECT doc FROM {mv}"))? else {
+                    panic!("expected rows");
+                };
+                let Datum::Text(xml) = &rows[0][0] else {
+                    panic!("expected text xml, got {:?}", rows[0][0]);
+                };
+                assert!(xml.contains("[REDACTED]"), "CREATE MV {mv} xml not redacted: {xml}");
+                assert!(!xml.contains("alice@example.com"), "CREATE MV {mv} leaked plaintext PII: {xml}");
+            }
+
+            run_sql(cx, "INSERT INTO pii_mv_xml VALUES (2, 'bob@example.com')")?;
+            cx.stmt.masking = Some(analyst);
+            run_sql(cx, "REFRESH MATERIALIZED VIEW mv_xml")?;
+            run_sql(cx, "REFRESH MATERIALIZED VIEW mv_xml_dyn")?;
+
+            cx.stmt.masking = None;
+            for mv in ["mv_xml", "mv_xml_dyn"] {
+                let ExecResult::Rows { rows, .. } = run_sql(cx, &format!("SELECT doc FROM {mv}"))? else {
+                    panic!("expected rows");
+                };
+                let Datum::Text(xml) = &rows[0][0] else {
+                    panic!("expected text xml, got {:?}", rows[0][0]);
+                };
+                assert!(xml.contains("[REDACTED]"), "REFRESH MV {mv} xml not redacted: {xml}");
+                assert!(!xml.contains("alice@example.com"), "REFRESH MV {mv} leaked alice: {xml}");
+                assert!(!xml.contains("bob@example.com"), "REFRESH MV {mv} leaked bob: {xml}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn matview_with_no_data_over_masked_view_denied() -> Result<()> {
+        use pgarbor_catalog::masking::{MaskPolicy, MaskRegistry, MaskRule};
+        use std::rc::Rc;
+
+        with_session(|cx| {
+            run_sql(cx, "CREATE TABLE pii_base (id int, email text)")?;
+            run_sql(cx, "CREATE VIEW v_pii AS SELECT id, email FROM pii_base")?;
+            run_sql(cx, "CREATE VIEW v_pii_2 AS SELECT id, email FROM v_pii")?;
+            let mut reg = MaskRegistry::new();
+            reg.register(MaskPolicy::new("public", "pii_base", "email", MaskRule::Redact));
+            cx.stmt.masking = Some(Rc::new(crate::context::MaskConfig {
+                registry: reg,
+                role: "analyst".into(),
+                branch: "main".into(),
+                salt: b"salt".to_vec(),
+            }));
+
+            let err1 = run_sql(cx, "CREATE MATERIALIZED VIEW mv_v AS SELECT * FROM v_pii WITH NO DATA")
+                .err()
+                .expect("WITH NO DATA over masked view must be denied");
+            assert_eq!(err1.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+
+            let err2 = run_sql(cx, "CREATE MATERIALIZED VIEW mv_v2 AS SELECT * FROM v_pii_2 WITH NO DATA")
+                .err()
+                .expect("WITH NO DATA over nested masked view must be denied");
+            assert_eq!(err2.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn default_table_to_xml_stays_masked() -> Result<()> {
+        use pgarbor_catalog::masking::{MaskPolicy, MaskRegistry, MaskRule};
+        use std::rc::Rc;
+
+        with_session(|cx| {
+            run_sql(cx, "CREATE TABLE pii_def (id int, email text)")?;
+            run_sql(cx, "INSERT INTO pii_def VALUES (1, 'alice@example.com')")?;
+            run_sql(
+                cx,
+                "CREATE TABLE sink_def (id int, doc text DEFAULT table_to_xml('pii_def'::regclass, false, false, '')::text)",
+            )?;
+            let mut reg = MaskRegistry::new();
+            reg.register(MaskPolicy::new("public", "pii_def", "email", MaskRule::Redact));
+            cx.stmt.masking = Some(Rc::new(crate::context::MaskConfig {
+                registry: reg,
+                role: "analyst".into(),
+                branch: "main".into(),
+                salt: b"salt".to_vec(),
+            }));
+
+            run_sql(cx, "INSERT INTO sink_def (id) VALUES (1)")?;
+
+            cx.stmt.masking = None;
+            let ExecResult::Rows { rows, .. } = run_sql(cx, "SELECT doc FROM sink_def")? else {
+                panic!("expected rows");
+            };
+            let Datum::Text(xml) = &rows[0][0] else {
+                panic!("expected text xml, got {:?}", rows[0][0]);
+            };
+            assert!(xml.contains("[REDACTED]"), "DEFAULT xml not redacted: {xml}");
+            assert!(!xml.contains("alice@example.com"), "DEFAULT xml leaked plaintext PII: {xml}");
             Ok(())
         })
     }

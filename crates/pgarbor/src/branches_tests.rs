@@ -233,8 +233,9 @@ fn masking_isolates_plpgsql_cursors_preserves_client_cursors_and_xml_and_set_rol
     s.simple_query("CLOSE c_client").unwrap();
     s.simple_query("COMMIT").unwrap();
 
-    // C-P1-1: PL/pgSQL internal cursors (OPEN/FETCH, FOR IN SELECT, FOR IN cursor, EXECUTE FETCH)
-    // see real unmasked underlying rows.
+    // C-P1-1: PL/pgSQL internal cursors (OPEN/FETCH, FOR IN SELECT, FOR IN cursor) see real
+    // unmasked underlying rows; dynamic SQL `EXECUTE 'FETCH ...'` goes through `cursor_commands.rs`
+    // (C-P1-3b) and stays masked for active masked roles.
     s.simple_query("RESET ROLE").unwrap();
     s.simple_query(
         "CREATE OR REPLACE FUNCTION read_cursors() RETURNS text[] LANGUAGE plpgsql AS $$
@@ -281,7 +282,7 @@ fn masking_isolates_plpgsql_cursors_preserves_client_cursors_and_xml_and_set_rol
                         Datum::Text("alice@example.com".into()),
                         Datum::Text("alice@example.com".into()),
                         Datum::Text("alice@example.com".into()),
-                        Datum::Text("alice@example.com".into()),
+                        Datum::Text("[REDACTED]".into()),
                     ]
                 );
             }
@@ -377,4 +378,51 @@ fn with_hold_and_dml_returning_cursors_respect_masking_across_set_role() {
     let err = s.simple_query("FETCH 1 FROM c_hold_view").unwrap_err();
     assert_eq!(err.sqlstate.code(), "42501", "unexpected error: {err}");
     s.simple_query("CLOSE c_hold_view").unwrap();
+
+    // 3. C-P1-3b: SQL FETCH via dynamic EXECUTE (cursor_commands.rs) works for the owning masked
+    // role, re-masks exempt-held rows (masked_for: None) for viewer, and refuses cross-role fetch.
+    s.simple_query("SET ROLE viewer").unwrap();
+    s.simple_query("BEGIN").unwrap();
+    s.simple_query("DECLARE c_exec_view SCROLL CURSOR WITH HOLD FOR SELECT email FROM secrets ORDER BY id").unwrap();
+    s.simple_query("COMMIT").unwrap();
+    let exec_fetch_one = |s: &mut crate::Session, name: &str| {
+        s.simple_query(&format!(
+            "CREATE OR REPLACE FUNCTION _fetch_{name}() RETURNS text LANGUAGE plpgsql AS $$ \
+             DECLARE v text; BEGIN EXECUTE 'FETCH 1 FROM {name}' INTO v; RETURN v; END; $$"
+        ))
+        .unwrap();
+    };
+    s.simple_query("RESET ROLE").unwrap();
+    exec_fetch_one(&mut s, "c_exec_view");
+    s.simple_query("SET ROLE viewer").unwrap();
+    assert_eq!(first_text(&mut s, "SELECT _fetch_c_exec_view()"), "[REDACTED]");
+    s.simple_query("SET ROLE auditor").unwrap();
+    let err = s.simple_query("SELECT _fetch_c_exec_view()").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "42501", "unexpected cross-role EXECUTE FETCH error: {err}");
+    s.simple_query("CLOSE c_exec_view").unwrap();
+
+    s.simple_query("SET ROLE auditor").unwrap();
+    s.simple_query("BEGIN").unwrap();
+    s.simple_query("DECLARE c_exec_audit SCROLL CURSOR WITH HOLD FOR SELECT email FROM secrets ORDER BY id").unwrap();
+    s.simple_query("COMMIT").unwrap();
+    s.simple_query("RESET ROLE").unwrap();
+    exec_fetch_one(&mut s, "c_exec_audit");
+    s.simple_query("SET ROLE auditor").unwrap();
+    assert_eq!(first_text(&mut s, "SELECT _fetch_c_exec_audit()"), "alice@example.com");
+    s.simple_query("SET ROLE viewer").unwrap();
+    assert_eq!(first_text(&mut s, "SELECT _fetch_c_exec_audit()"), "[REDACTED]");
+    s.simple_query("CLOSE c_exec_audit").unwrap();
+
+    // 4. C-P1-3a: WITH HOLD + COMMIT + table_to_xml keeps embedded XML masked when held on COMMIT.
+    s.simple_query("SET ROLE viewer").unwrap();
+    s.simple_query("BEGIN").unwrap();
+    s.simple_query(
+        "DECLARE c_hold_xml CURSOR WITH HOLD FOR SELECT table_to_xml('secrets'::regclass, false, false, '')::text",
+    )
+    .unwrap();
+    s.simple_query("COMMIT").unwrap();
+    let xml = first_text(&mut s, "FETCH 1 FROM c_hold_xml");
+    assert!(xml.contains("[REDACTED]"), "WITH HOLD xml not redacted: {xml}");
+    assert!(!xml.contains("alice@example.com"), "WITH HOLD xml leaked plaintext PII: {xml}");
+    s.simple_query("CLOSE c_hold_xml").unwrap();
 }

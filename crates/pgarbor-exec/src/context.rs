@@ -598,11 +598,16 @@ impl<'a> SessionEnv<'a> {
 /// - **SQL/XML mapping functions** (`table_to_xml`, `query_to_xml`, `schema_to_xml`,
 ///   `database_to_xml`, `cursor_to_xml`) via `spi::execute_bound_with_masking`.
 /// - **Client cursors** (`DECLARE`, `FETCH`, `WITH HOLD`, DML `RETURNING` cursors), while
-///   PL/pgSQL internal cursors, `DEFAULT`, and `CHECK` evaluations run unmasked.
-/// - **Materialized views**: creating or refreshing a materialized view over a masked relation is
-///   refused with `42501 INSUFFICIENT_PRIVILEGE` for non-exempt roles.
+///   PL/pgSQL internal cursors run unmasked.
+/// - **Materialized views**: creating or refreshing a materialized view over a masked relation
+///   (including transitively through views) is refused with `42501 INSUFFICIENT_PRIVILEGE` for
+///   non-exempt roles; embedded functions remain masked.
+/// - **`DEFAULT` and `CHECK` expressions**: evaluated with active masking so embedded
+///   query/XML functions cannot leak unmasked data.
 ///
 /// The `Debug` implementation redacts `salt` (showing only `salt_len`), and `Drop` zeroizes `salt`.
+/// `salt` stays `pub` because `crates/pgarbor-wire/src/connection.rs` constructs `MaskConfig`
+/// directly from its wire masking config.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MaskConfig {
     pub registry: pgarbor_catalog::masking::MaskRegistry,

@@ -94,7 +94,7 @@ pub fn check_constraints(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Re
         return Ok(());
     }
     for c in checks_in_name_order(td) {
-        let v = crate::spi::without_masking_exec(ex, |ex| eval_bool3(ex, &c.expr, row))?;
+        let v = eval_bool3(ex, &c.expr, row)?;
         if v == Some(false) {
             let detail = visible::failing_row(ex, td, row)?;
             return Err(visible::with_detail(check_violation(&td.schema, &td.name, &c.name, ""), detail));

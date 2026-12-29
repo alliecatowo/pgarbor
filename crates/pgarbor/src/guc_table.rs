@@ -5514,7 +5514,7 @@ pub static GUC_DEFS: &[GucDef] = &[
         unit: "",
         min_val: "",
         max_val: "",
-        enumvals: &["fsync", "fdatasync", "open_sync", "open_datasync"],
+        enumvals: &["fsync", "fdatasync", "open_sync", "open_datasync", "fsync_writethrough"],
         boot_val: "fdatasync",
         report: false,
     },
