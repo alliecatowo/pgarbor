@@ -232,7 +232,7 @@ impl<'t> TxnKv<'t> {
         &self,
         start: &[u8],
         end: &[u8],
-        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+        f: RawRangeVisitor<'_>,
     ) -> Result<bool> {
         let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
         if start >= end {
@@ -517,7 +517,7 @@ impl<B: std::ops::Deref<Target = Txn>> TxnKv<'_, B> {
     /// `get` as of `view`.
     pub fn get_in(&self, view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let snap = view.base.as_deref().or(self.txn.snapshot.as_ref()).ok_or_else(no_snapshot)?;
-        ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
+        ssi_read(&self.txn, Bound::Included(key), Bound::Included(key))?;
         match self.txn.overlay.view_get(view, key) {
             Some(entry) => Ok(entry),
             None => snap.base_get(key),
@@ -533,7 +533,7 @@ impl<B: std::ops::Deref<Target = Txn>> TxnKv<'_, B> {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         let snap = view.base.as_deref().or(self.txn.snapshot.as_ref()).ok_or_else(no_snapshot)?;
-        ssi_read(&*self.txn, lower, upper)?;
+        ssi_read(&self.txn, lower, upper)?;
         let base = snap.base_scan(lower, upper)?;
         self.txn.overlay.view_scan(view, base, lower, upper, limit)
     }
@@ -545,11 +545,13 @@ impl<B: std::ops::Deref<Target = Txn>> TxnKv<'_, B> {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        ssi_read(&*self.txn, lower, upper)?;
+        ssi_read(&self.txn, lower, upper)?;
         let base = at.base.base_scan(lower, upper)?;
         self.txn.overlay.view_scan(&at.own, base, lower, upper, usize::MAX)
     }
 }
+
+type RawRangeVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<bool>;
 
 fn no_snapshot() -> pgarbor_common::PgError {
     error::internal("no snapshot: begin_statement was not called")
@@ -581,7 +583,7 @@ impl<B: std::ops::Deref<Target = Txn>> TxnKv<'_, B> {
     /// The query used what it knows of `key` without reading it: a SERIALIZABLE transaction conflicts with
     /// writers of the key as if it had.
     pub fn note_read(&self, key: &[u8]) -> Result<()> {
-        ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))
+        ssi_read(&self.txn, Bound::Included(key), Bound::Included(key))
     }
 
     /// `get` for upkeep and constraint checks, which PostgreSQL does under a dirty snapshot: a SERIALIZABLE
@@ -602,14 +604,14 @@ impl<B: std::ops::Deref<Target = Txn>> TxnKv<'_, B> {
     /// The command fails because of the committed value of `key`: a SERIALIZABLE transaction conflicts with
     /// readers of the key as if it had written it.
     pub fn note_write_attempt(&self, key: &[u8]) -> Result<()> {
-        ssi_write(&*self.txn, key)
+        ssi_write(&self.txn, key)
     }
 }
 
 impl<B: std::ops::Deref<Target = Txn>> KvRead for TxnKv<'_, B> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
-        ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
+        ssi_read(&self.txn, Bound::Included(key), Bound::Included(key))?;
         self.get_untracked(key)
     }
     fn committed_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -620,13 +622,13 @@ impl<B: std::ops::Deref<Target = Txn>> KvRead for TxnKv<'_, B> {
     }
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
-        ssi_read(&*self.txn, lower, upper)?;
+        ssi_read(&self.txn, lower, upper)?;
         let base = snap.base_scan(lower, upper)?;
         crate::overlay::merge_scan(base, &self.txn.overlay, lower, upper)
     }
     fn scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
-        ssi_read(&*self.txn, lower, upper)?;
+        ssi_read(&self.txn, lower, upper)?;
         let base = snap.scan_rev(lower, upper)?;
         crate::overlay::merge_scan_rev(base, &self.txn.overlay, lower, upper)
     }
@@ -635,7 +637,7 @@ impl<B: std::ops::Deref<Target = Txn>> KvRead for TxnKv<'_, B> {
 impl KvWrite for TxnKv<'_> {
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.prepare_write(key, true)?;
-        ssi_write(&*self.txn, key)?;
+        ssi_write(self.txn, key)?;
         self.txn.overlay.put(key, value)?;
         self.note_write(key);
         Ok(())

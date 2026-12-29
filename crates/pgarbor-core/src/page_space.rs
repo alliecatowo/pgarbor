@@ -302,12 +302,14 @@ impl PageSpace {
     }
 }
 
+pub type BeginFreeSlots = (u64, Vec<Range<u64>>, Vec<(Range<u64>, u32)>);
+
 impl Txn {
     /// Before VACUUM looks for the room on the pages of `relid`: the first slot no version has had, the slots
     /// known to be empty, and those taken by versions of running transactions, which reads do not see.
     /// Versions written from now on get that first slot or later ones. Writers need not be locked out, unless
     /// [`Txn::has_restored_prepared`].
-    pub fn begin_free_slots(&mut self, relid: RelId) -> Result<(u64, Vec<Range<u64>>, Vec<(Range<u64>, u32)>)> {
+    pub fn begin_free_slots(&mut self, relid: RelId) -> Result<BeginFreeSlots> {
         let next = self.next_slot(relid)?;
         let key = (self.branch, self.database, relid);
         let (next, space, taken) = self.engine.ids().vacuum_begins(&key, next, || self.engine.running_transactions());
@@ -341,7 +343,7 @@ mod tests {
     #[test]
     fn the_lowest_page_with_room_is_filled_first() {
         let room = |block, free, next, holes: &[Range<u16>]| PageRoom { block, free, next, holes: holes.to_vec() };
-        let mut space = PageSpace::of_vacuum(&[room(0, 30, 200, &[3..4]), room(2, 80, 100, &[7..8]), room(5, 8000, 1, &[])]);
+        let mut space = PageSpace::of_vacuum(&[room(0, 30, 200, std::slice::from_ref(&(3..4))), room(2, 80, 100, std::slice::from_ref(&(7..8))), room(5, 8000, 1, &[])]);
         assert_eq!(space.take(32, 32), Some(slot_at(2, 7)));
         // The next search starts behind the page found last.
         assert_eq!(space.take(32, 32), Some(slot_at(5, 1)));

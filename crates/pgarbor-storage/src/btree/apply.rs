@@ -576,7 +576,7 @@ pub(crate) fn apply_sorted(sink: &mut dyn PageSink, root: PageId, ops: &[Op]) ->
         FastOutcome::Replaced(new_root) => return Ok(new_root),
         FastOutcome::Fallback => {}
     }
-    let Some(mut content) = apply_node(sink, root, Vec::new(), None, ops, true, 0, &mut scratch)? else {
+    let Some(mut content) = apply_node(sink, page_ref_root(root, None, true, 0), ops, &mut scratch)? else {
         return Ok(root);
     };
     if let Cells::Ready(pieces) = content.cells {
@@ -921,18 +921,27 @@ fn open(sink: &mut dyn PageSink, (lower, page): Piece) -> Result<Content> {
     Ok(Content { lower, cells, old: vec![page], append: false })
 }
 
-/// The new cells of the node at `page`, or `None` when it stays as it is. They can be of a lower
-/// level than the node was, when only one child is left.
-fn apply_node(
-    sink: &mut dyn PageSink,
+struct NodePos {
     page: PageId,
     lower: Vec<u8>,
     expect_level: Option<u16>,
-    mut ops: &[Op],
     rightmost: bool,
     depth: usize,
+}
+
+fn page_ref_root(page: PageId, expect_level: Option<u16>, rightmost: bool, depth: usize) -> NodePos {
+    NodePos { page, lower: Vec::new(), expect_level, rightmost, depth }
+}
+
+/// The new cells of the node at `pos.page`, or `None` when it stays as it is. They can be of a lower
+/// level than the node was, when only one child is left.
+fn apply_node(
+    sink: &mut dyn PageSink,
+    pos: NodePos,
+    mut ops: &[Op],
     scratch: &mut ApplyScratch,
 ) -> Result<Option<Content>> {
+    let NodePos { page, lower, expect_level, rightmost, depth } = pos;
     if depth > MAX_DEPTH {
         return Err(error::invalid_page(page, "b-tree too deep, possible cycle"));
     }
@@ -1007,7 +1016,18 @@ fn apply_node(
             None
         } else {
             let last = rightmost && i + 1 == count;
-            apply_node(sink, child.1, child.0.clone(), Some(child_level), mine, last, depth + 1, scratch)?
+            apply_node(
+                sink,
+                NodePos {
+                    page: child.1,
+                    lower: child.0.clone(),
+                    expect_level: Some(child_level),
+                    rightmost: last,
+                    depth: depth + 1,
+                },
+                mine,
+                scratch,
+            )?
         };
         let slot = match new {
             None => Slot::Kept(child),

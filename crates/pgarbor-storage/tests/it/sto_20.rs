@@ -371,7 +371,8 @@ fn run_ranges(entries: &[(Vec<u8>, Vec<u8>)], lo_key: &[u8], hi_key: &[u8]) -> R
 
     // Every combination of bound kinds, in both key orders (the second is an inverted range
     // whenever lo_key < hi_key), plus equal-key ranges.
-    let mut cases: Vec<(Bound<Vec<u8>>, Bound<Vec<u8>>)> = Vec::new();
+    type BoundPair = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+    let mut cases: Vec<BoundPair> = Vec::new();
     for (a, b) in [(lo_key, hi_key), (hi_key, lo_key), (lo_key, lo_key)] {
         for lk in 0..3u8 {
             for hk in 0..3u8 {
@@ -464,7 +465,8 @@ fn range_degenerate_cases() {
     for k in [A, B, C] {
         root = w.put(root, k, k).expect("put").root;
     }
-    let cases: Vec<(Bound<&[u8]>, Bound<&[u8]>, usize)> = vec![
+    type BoundCase<'a> = (Bound<&'a [u8]>, Bound<&'a [u8]>, usize);
+    let cases: Vec<BoundCase<'_>> = vec![
         (Bound::Included(B), Bound::Excluded(B), 0),
         (Bound::Excluded(B), Bound::Excluded(B), 0),
         (Bound::Excluded(B), Bound::Included(B), 0),

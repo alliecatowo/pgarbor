@@ -327,10 +327,10 @@ impl ShardInner {
 
     /// One more run names the group of `run`, if it names one.
     fn acquire(&mut self, run: &Run) {
-        if run.holder == Holder::Group {
-            if let Some(group) = self.groups.get_mut(&run.mark.xmax) {
-                group.runs += 1;
-            }
+        if run.holder == Holder::Group
+            && let Some(group) = self.groups.get_mut(&run.mark.xmax)
+        {
+            group.runs += 1;
         }
     }
 
@@ -341,10 +341,10 @@ impl ShardInner {
         }
         let Some(group) = self.groups.get_mut(&run.mark.xmax) else { return };
         group.runs -= 1;
-        if group.runs == 0 {
-            if let Some(group) = self.groups.remove(&run.mark.xmax) {
-                self.group_ids.remove(&group.members);
-            }
+        if group.runs == 0
+            && let Some(group) = self.groups.remove(&run.mark.xmax)
+        {
+            self.group_ids.remove(&group.members);
         }
     }
 

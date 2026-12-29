@@ -360,6 +360,8 @@ fn verify_and_parse_manifest(raw: &[u8]) -> Result<BridgeManifest> {
     Ok(BridgeManifest { version: MANIFEST_VERSION, files, wal_ranges, manifest_checksum: stored_checksum.to_string() })
 }
 
+type ParsedManifestObj = (serde_json::Map<String, serde_json::Value>, Option<usize>, Option<usize>);
+
 fn parse_strict_manifest_obj(text: &str) -> Result<(serde_json::Map<String, serde_json::Value>, usize, usize)> {
     struct Cur<'a> { s: &'a [u8], pos: usize }
     impl<'a> Cur<'a> {
@@ -402,7 +404,7 @@ fn parse_strict_manifest_obj(text: &str) -> Result<(serde_json::Map<String, serd
                 None => Err(error::corrupt("unexpected EOF in backup_manifest JSON")),
             }
         }
-        fn parse_obj(&mut self, depth: usize) -> Result<(serde_json::Map<String, serde_json::Value>, Option<usize>, Option<usize>)> {
+        fn parse_obj(&mut self, depth: usize) -> Result<ParsedManifestObj> {
             self.eat(b'{')?;
             let (mut map, mut csum_start, mut csum_end) = (serde_json::Map::new(), None, None);
             self.ws();
@@ -734,7 +736,7 @@ mod tests {
             path: "a".into(), size: 1, last_modified: "1970-01-01 00:00:00 GMT".into(),
             checksum_algorithm: CHECKSUM_ALGO_SHA256.into(), checksum: "0".repeat(64),
         };
-        let (good, csum) = encode_backup_manifest_v2(&[f.clone()], &[]).unwrap();
+        let (good, csum) = encode_backup_manifest_v2(std::slice::from_ref(&f), &[]).unwrap();
         assert!(verify_and_parse_manifest(&good).is_ok());
 
         // Reject duplicate manifest.files paths.

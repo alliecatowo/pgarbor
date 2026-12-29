@@ -209,17 +209,38 @@ impl MicroWal {
         Ok(())
     }
 
-    /// Create or truncate a micro-WAL file, write its CRC32C header, and sync according to `sync`.
+    /// Create or replace a micro-WAL file atomically via `<path>.tmp`, `sync_data`, `rename`,
+    /// and `sync_dir`, then reopen read-write.
     pub fn create(vfs: Arc<dyn Vfs>, path: &Path, header: WalHeader, sync: SyncMode) -> Result<MicroWal> {
         Self::reject_encrypted(vfs.as_ref(), 0)?;
         let encoded = header.encode()?;
-        let file = vfs.open(path, OpenMode::CreateTruncate).map_err(|e| error::open_failed(path, &e))?;
-        file.write_all_at(0, &encoded).map_err(|e| error::write_failed(path, &e))?;
+        let tmp_path = sibling_path(path, ".tmp");
+        if vfs.exists(&tmp_path).unwrap_or(false) {
+            let _ = vfs.remove_file(&tmp_path);
+        }
+        let tmp = vfs.open(&tmp_path, OpenMode::CreateTruncate)
+            .map_err(|e| error::open_failed(&tmp_path, &e))?;
+        let prep = (|| -> Result<()> {
+            tmp.write_all_at(0, &encoded).map_err(|e| error::write_failed(&tmp_path, &e))?;
+            if sync == SyncMode::Full {
+                sync_wal_file(tmp.as_ref(), &tmp_path)?;
+            }
+            Ok(())
+        })();
+        drop(tmp);
+        if let Err(e) = prep {
+            let _ = vfs.remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = vfs.rename(&tmp_path, path) {
+            let _ = vfs.remove_file(&tmp_path);
+            return Err(error::rename_failed(&tmp_path, path, &e));
+        }
         if sync == SyncMode::Full {
-            sync_wal_file(file.as_ref(), path)?;
             let dir = parent_dir(path);
             vfs.sync_dir(&dir).map_err(|e| error::fsync_failed(&dir, &e))?;
         }
+        let file = vfs.open(path, OpenMode::ReadWrite).map_err(|e| error::open_failed(path, &e))?;
         Ok(MicroWal {
             vfs, file: Some(file), path: path.to_path_buf(), header,
             write_offset: WAL_HEADER_LEN as u64, last_commit_seq: header.base_commit_seq,
@@ -270,11 +291,11 @@ impl MicroWal {
             .ok_or_else(|| PgError::internal("WAL file offset overflow"))?;
         let file = self.file_ref()?;
         file.write_all_at(self.write_offset, &encoded).map_err(|e| error::write_failed(&self.path, &e))?;
-        if self.sync == SyncMode::Full {
-            if let Err(e) = sync_wal_file(file, &self.path) {
-                self.poisoned = Some(format!("sync after WAL append failed: {}", e.message));
-                return Err(e);
-            }
+        if self.sync == SyncMode::Full
+            && let Err(e) = sync_wal_file(file, &self.path)
+        {
+            self.poisoned = Some(format!("sync after WAL append failed: {}", e.message));
+            return Err(e);
         }
         self.write_offset = next_offset;
         self.last_commit_seq = frame.commit_seq;
@@ -489,7 +510,11 @@ impl MicroWal {
             container.inner.poison(format!("fsync before WAL checkpoint superblock failed: {}", e.message));
             return Err(e);
         }
-        let next_slot = 1 - st.slot;
+        let next_slot = {
+            let mut meta = container.inner.meta.lock().unwrap_or_else(|e| e.into_inner());
+            meta.sync_after_compaction(&st.pager, &sb, st.slot);
+            1 - meta.durable_slot
+        };
         if let Err(e) = st.pager.write_slot(next_slot, &slot_image) {
             container.inner.poison(format!("WAL checkpoint superblock write failed: {}", e.message));
             return Err(e);
@@ -506,6 +531,7 @@ impl MicroWal {
             let mut meta = container.inner.meta.lock().unwrap_or_else(|e| e.into_inner());
             (meta.durable_sb, meta.durable_slot) = (new_sb, next_slot);
             (meta.durable_pager, meta.pending_durable) = (Arc::downgrade(&st.pager), None);
+            container.inner.unlogged_deferred.store(false, Ordering::Release);
             container.inner.has_pending.store(false, Ordering::Release);
         }
         self.reset(new_sb.commit_seq, page_generation)?;
@@ -632,6 +658,39 @@ pub fn wal_enc_error() -> PgError {
     PgError::unimplemented("STORAGE-WAL-ENC", "micro-WAL does not support encrypted containers")
 }
 
+/// Read the highest recorded `page_generation` across `Mfile_identity` (24-byte LE binary record:
+/// `dev`, `ino`, `page_generation`), `Mbackup_identity` (JSON `SourceIdentity`), and
+/// `Mpage_generation` (8-byte LE `u64`).
+pub fn read_directory_page_generation(snap: &crate::container::Snapshot) -> Result<u64> {
+    use pgarbor_common::KvRead;
+    let dir = snap.directory();
+    let id_gen = match dir.get(b"Mfile_identity")? {
+        Some(bytes) => {
+            if bytes.len() != 24 {
+                return Err(error::corrupt("bad file identity marker"));
+            }
+            read_u64(&bytes, 16)?
+        }
+        None => 0,
+    };
+    let bkp_gen = match dir.get(crate::backup::META_BACKUP_IDENTITY)? {
+        Some(b) => serde_json::from_slice::<crate::backup::SourceIdentity>(&b)
+            .map_err(|e| error::corrupt(format!("bad backup identity metadata: {e}")))?
+            .page_generation,
+        None => 0,
+    };
+    let repl_gen = match dir.get(b"Mpage_generation")? {
+        Some(b) => {
+            if b.len() != 8 {
+                return Err(PgError::corruption("malformed Mpage_generation"));
+            }
+            read_u64(&b, 0)?
+        }
+        None => 0,
+    };
+    Ok(id_gen.max(bkp_gen).max(repl_gen))
+}
+
 impl Container {
     /// Attach an open/created [`MicroWal`] with its matching `page_generation`.
     pub fn attach_wal(&self, wal: MicroWal, page_generation: u64) {
@@ -641,11 +700,27 @@ impl Container {
     }
     pub fn has_wal(&self) -> bool { self.inner.wal.lock().unwrap_or_else(|e| e.into_inner()).is_some() }
     pub fn wal_page_generation(&self) -> u64 { self.inner.wal_page_generation.load(Ordering::Acquire) }
-    /// Update the attached micro-WAL's `page_generation` cleanly (full flush+reset in Lane A).
+    /// Flush pending durable frames, update the stored `page_generation`, and reset any attached
+    /// micro-WAL under `writer -> slot_sync -> wal` so subsequent commits match.
     pub fn update_wal_page_generation(&self, page_generation: u64) -> Result<()> {
-        let _dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
-        self.inner.wal_page_generation.store(page_generation, Ordering::Release);
-        Ok(())
+        if self.inner.read_only { return Ok(()); }
+        loop {
+            self.flush_durable()?;
+            let _writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let _dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.check_writable()?;
+            if self.inner.has_pending.load(Ordering::Acquire) { continue; }
+            let sb = self.inner.current().sb;
+            self.inner.wal_page_generation.store(page_generation, Ordering::Release);
+            let mut wal_guard = self.inner.wal.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(wal) = wal_guard.as_mut()
+                && let Err(e) = wal.reset(sb.commit_seq, page_generation)
+            {
+                self.inner.poison(format!("WAL page_generation reset failed: {}", e.message));
+                return Err(e);
+            }
+            return Ok(());
+        }
     }
     /// Remove the attached WAL handle (dropping the file handle first) and unlink `<path>.wal`.
     pub fn unlink_wal_clean(&self) -> Result<()> {
@@ -665,11 +740,24 @@ impl Container {
     /// Create and attach `<path>.wal` for the current container superblock and `page_generation`.
     pub fn create_and_attach_wal(&self, page_generation: u64) -> Result<()> {
         if self.inner.read_only { return Ok(()); }
-        let sb = self.superblock();
-        let hdr = WalHeader { db_uuid: sb.db_uuid, page_size: sb.page_size, base_commit_seq: sb.commit_seq, base_page_generation: page_generation };
-        let wal = MicroWal::create(self.inner.vfs.clone(), &wal_path_for(&self.inner.path), hdr, self.inner.sync)?;
-        self.attach_wal(wal, page_generation);
-        Ok(())
+        loop {
+            self.flush_durable()?;
+            let _writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let _dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.check_writable()?;
+            if self.inner.has_pending.load(Ordering::Acquire) { continue; }
+            let sb = self.inner.current().sb;
+            let hdr = WalHeader {
+                db_uuid: sb.db_uuid,
+                page_size: sb.page_size,
+                base_commit_seq: sb.commit_seq,
+                base_page_generation: page_generation,
+            };
+            let wal = MicroWal::create(self.inner.vfs.clone(), &wal_path_for(&self.inner.path), hdr, self.inner.sync)?;
+            self.inner.wal_page_generation.store(page_generation, Ordering::Release);
+            *self.inner.wal.lock().unwrap_or_else(|e| e.into_inner()) = Some(wal);
+            return Ok(());
+        }
     }
 }
 
@@ -678,8 +766,11 @@ impl Container {
 pub(crate) fn try_commit_wal(
     tx: &mut WriteTxn<'_>, page_count: u64, new_features: u64,
 ) -> Result<Option<(CommitSeq, bool)>> {
-    if !tx.spilled.is_empty() || tx.inner.unlogged_deferred.load(Ordering::Acquire)
-        || tx.inner.vfs.is_encrypted() || (new_features & FEATURE_ENCRYPTED_PAGES) != 0
+    if tx.new_wal_page_generation.is_some()
+        || !tx.spilled.is_empty()
+        || tx.inner.unlogged_deferred.load(Ordering::Acquire)
+        || tx.inner.vfs.is_encrypted()
+        || (new_features & FEATURE_ENCRYPTED_PAGES) != 0
     {
         return Ok(None);
     }
@@ -711,7 +802,7 @@ pub(crate) fn try_commit_wal(
         commit_seq: tx.commit_seq, directory_root: tx.directory_root,
         page_count, feature_flags: new_features, ..tx.base
     };
-    let grown = u64::from(page_count.saturating_sub(tx.base.page_count));
+    let grown = page_count.saturating_sub(tx.base.page_count);
     pgarbor_common::iocounts::note(|c| {
         c.wal_records += 1;
         c.wal_bytes += frame_bytes;

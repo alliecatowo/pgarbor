@@ -448,7 +448,7 @@ impl Pager {
     /// Encode and write all pinned deferred/in-flight pages together with caller-provided `images`.
     /// On write failure, unwritten pages stay in `in_flight` so already-published in-memory
     /// commits remain readable and a subsequent flush retries them.
-    pub fn flush_deferred_with(&self, images: &mut Vec<(PageId, Vec<u8>)>) -> Result<usize> {
+    pub fn flush_deferred_with(&self, images: &mut [(PageId, Vec<u8>)]) -> Result<usize> {
         let _w = self.write_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.take_deferred_to_in_flight();
         let removed = self.write_in_flight_locked()?;

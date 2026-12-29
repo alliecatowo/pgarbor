@@ -294,9 +294,10 @@ impl IdAllocator {
     /// Versions ended by a committed transaction: `(slot, transaction, heap-only)`.
     /// Appended to block-sharded queues so commits never contend on `TableEntry::counters`.
     pub(crate) fn versions_ended(&self, table: &TableKey, ended: impl Iterator<Item = (u64, u64, bool)>) {
+        type EndedItemsGuard<'a> = (&'a PendingEndedShard, MutexGuard<'a, Vec<(u64, u64, bool)>>);
         let Some(entry) = self.get_entry(table) else { return };
         let mut last_idx: Option<usize> = None;
-        let mut guard: Option<(&PendingEndedShard, MutexGuard<'_, Vec<(u64, u64, bool)>>)> = None;
+        let mut guard: Option<EndedItemsGuard<'_>> = None;
         for (slot, xid, heap_only) in ended {
             let idx = (page::block_of(slot) as usize) & (ENDED_SHARDS - 1);
             if last_idx != Some(idx) {
@@ -314,10 +315,10 @@ impl IdAllocator {
                 items.push((slot, xid, heap_only));
             }
         }
-        if let Some((prev_shard, prev_items)) = guard.take() {
-            if !prev_items.is_empty() {
-                prev_shard.has_any.store(true, Ordering::Release);
-            }
+        if let Some((prev_shard, prev_items)) = guard.take()
+            && !prev_items.is_empty()
+        {
+            prev_shard.has_any.store(true, Ordering::Release);
         }
     }
 
@@ -600,6 +601,8 @@ impl RowCounters {
     }
 }
 
+type PlacedRows = (Vec<(u64, u64, bool)>, bool);
+
 /// Row ids, slots, and whether the row id does not tell the slot, for new rows of `sizes` bytes.
 pub(crate) fn place_rows(
     txn: &Txn,
@@ -607,7 +610,7 @@ pub(crate) fn place_rows(
     sizes: &[u32],
     reserve: u32,
     mut storage: Option<(&mut u64, &mut PageFill)>,
-) -> Result<(Vec<(u64, u64, bool)>, bool)> {
+) -> Result<PlacedRows> {
     with_counters(txn, relid, |c| {
         let mut rows = Vec::with_capacity(sizes.len());
         for size in sizes {
@@ -968,14 +971,14 @@ mod tests {
             saved: None,
             space: PageSpace::default(),
             target: Target::default(),
-            gaps: vec![2..4],
+            gaps: std::iter::once(2..4).collect(),
             taken: HashMap::new(),
             fill: PageFill::default(),
             failed_take: None,
         };
         a.shard(&key).0.write().unwrap().insert(key, Arc::new(TableEntry::new(c)));
         assert_eq!(a.unsaved_slots(&key), Some(10));
-        assert_eq!(a.take_gaps(&key), vec![2..4]);
+        assert_eq!(a.take_gaps(&key), vec![std::ops::Range { start: 2, end: 4 }]);
         assert!(a.take_gaps(&key).is_empty());
 
         a.slots_saved(&key, 100);

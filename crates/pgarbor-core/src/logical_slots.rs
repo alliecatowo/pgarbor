@@ -482,13 +482,13 @@ impl LogicalSlotManager {
                 format!("replication slot \"{name}\" does not exist"),
             ));
         };
-        if let Some(pid) = existing.active_pid {
-            if requester.is_none_or(|r| r.0 != pid) {
-                return Err(PgError::new(
-                    SqlState::OBJECT_IN_USE,
-                    format!("replication slot \"{name}\" is active for PID {pid}"),
-                ));
-            }
+        if let Some(pid) = existing.active_pid
+            && requester.is_none_or(|r| r.0 != pid)
+        {
+            return Err(PgError::new(
+                SqlState::OBJECT_IN_USE,
+                format!("replication slot \"{name}\" is active for PID {pid}"),
+            ));
         }
         let removed = slots
             .remove(name)
@@ -552,13 +552,13 @@ impl LogicalSlotManager {
                 )
                 .with_detail(detail));
             }
-            if let Some(pid) = slot.active_pid {
-                if pid != opts.session_id.0 {
-                    return Err(PgError::new(
-                        SqlState::OBJECT_IN_USE,
-                        format!("replication slot \"{}\" is active for PID {pid}", slot.name),
-                    ));
-                }
+            if let Some(pid) = slot.active_pid
+                && pid != opts.session_id.0
+            {
+                return Err(PgError::new(
+                    SqlState::OBJECT_IN_USE,
+                    format!("replication slot \"{}\" is active for PID {pid}", slot.name),
+                ));
             }
             slot.active_pid = Some(opts.session_id.0);
             slot.clone()

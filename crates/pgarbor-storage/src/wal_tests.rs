@@ -53,7 +53,7 @@ impl Vfs for CountingVfs {
     fn exists(&self, path: &Path) -> io::Result<bool> { self.inner.exists(path) }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         if self.fail_rename.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Other, "injected rename failure"));
+            return Err(io::Error::other("injected rename failure"));
         }
         self.inner.rename(from, to)
     }
@@ -61,7 +61,7 @@ impl Vfs for CountingVfs {
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         self.dir_syncs.fetch_add(1, Ordering::Relaxed);
         if self.fail_sync_dir.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::Other, "injected sync_dir failure"));
+            return Err(io::Error::other("injected sync_dir failure"));
         }
         self.inner.sync_dir(dir)
     }
@@ -159,12 +159,12 @@ fn checkpoint_folds_frames_into_container_and_resets_wal() {
     let next_seq = w.commit().unwrap();
     let sc_sb = sc.superblock();
     let pages = (1..=sc_sb.page_count).map(|pid| (PageId(pid), sc.inner.current().pager.read_raw(PageId(pid)).unwrap())).collect();
-    let mut wal = MicroWal::create(mem.clone(), wal_path, sample_hdr(&base_sb, 1), SyncMode::Full).unwrap();
+    let mut wal = MicroWal::create(mem.clone(), wal_path, sample_hdr(&base_sb, 0), SyncMode::Full).unwrap();
     wal.append_commit(&WalCommitFrame {
         commit_seq: next_seq, directory_root: sc_sb.directory_root,
         page_count: sc_sb.page_count, feature_flags: sc_sb.feature_flags, pages,
     }).unwrap();
-    assert_eq!(wal.checkpoint_into(&c, 1).unwrap(), Some(next_seq));
+    assert_eq!(wal.checkpoint_into(&c, 0).unwrap(), Some(next_seq));
     assert_eq!((c.commit_seq(), wal.write_offset(), wal.header().base_commit_seq), (next_seq, WAL_HEADER_LEN as u64, next_seq));
     assert_eq!(c.snapshot().directory().get(b"wal_key").unwrap(), Some(b"wal_val".to_vec()));
     c.close().unwrap();
@@ -583,4 +583,162 @@ fn os_container_micro_wal_durable_tps_check() {
         "Container durable TPS (OsVfs, SyncMode::Full, 4 KiB, n={n}): WAL 1-flush={:.1} TPS ({:.2}ms), CoW 2-flush={:.1} TPS ({:.2}ms)",
         n as f64 / wal_s, wal_s * 1000.0, n as f64 / cow_s, cow_s * 1000.0
     );
+}
+
+#[test]
+fn a_p0_1_bump_page_generation_under_micro_wal_stays_in_sync() {
+    let mem = Arc::new(MemVfs::new());
+    let path = Path::new("/bkp_gen.pga");
+    let c = Container::create_with(
+        mem.clone(), path,
+        &CreateOptions { page_size: 4096, sync: SyncMode::Full, micro_wal: true, ..Default::default() },
+    ).unwrap();
+    let mut w = c.begin_write().unwrap();
+    let d = w.put(w.directory_root(), b"before", b"1").unwrap().root;
+    w.set_directory_root(d);
+    w.commit().unwrap();
+
+    let id = crate::backup::bump_page_generation(&c).unwrap();
+    assert_eq!(id.page_generation, 1);
+    assert_eq!(c.wal_page_generation(), 1);
+    let mut w2 = c.begin_write().unwrap();
+    let d2 = w2.put(w2.directory_root(), b"after", b"2").unwrap().root;
+    w2.set_directory_root(d2);
+    w2.commit().unwrap();
+    c.flush_durable().unwrap();
+    c.close().unwrap();
+
+    let reopened = Container::open_with(
+        mem, path,
+        &OpenOptions { sync: SyncMode::Full, micro_wal: true, ..Default::default() },
+    ).unwrap();
+    assert_eq!(reopened.snapshot().directory().get(b"before").unwrap(), Some(b"1".to_vec()));
+    assert_eq!(reopened.snapshot().directory().get(b"after").unwrap(), Some(b"2".to_vec()));
+    assert_eq!(reopened.wal_page_generation(), 1);
+}
+
+#[test]
+fn a_p0_2_open_with_enforces_wal_ro_encrypted_and_checkpoint() {
+    let mem = Arc::new(MemVfs::new());
+    let path = Path::new("/enforce.pga");
+    let wal_path = wal_path_for(path);
+    let c = Container::create_with(
+        mem.clone(), path,
+        &CreateOptions { page_size: 4096, sync: SyncMode::Off, micro_wal: true, ..Default::default() },
+    ).unwrap();
+    let mut w = c.begin_write().unwrap();
+    let d = w.put(w.directory_root(), b"k1", b"v1").unwrap().root;
+    w.set_directory_root(d);
+    w.commit().unwrap();
+    // Simulate crash: drop handle without flushing durable/unlinking WAL.
+    drop(c);
+    assert!(mem.exists(&wal_path).unwrap());
+
+    // Read-only open must fail closed with 55000 when un-checkpointed frames exist.
+    let err = Container::open_with(
+        mem.clone(), path,
+        &OpenOptions { read_only: true, sync: SyncMode::Off, micro_wal: false, ..Default::default() },
+    ).unwrap_err();
+    assert_eq!(err.sqlstate.code(), "55000", "unexpected err: {err}");
+
+    // Read-write open with micro_wal=false must checkpoint frames and unlink <path>.wal.
+    let rw = Container::open_with(
+        mem.clone(), path,
+        &OpenOptions { read_only: false, sync: SyncMode::Off, micro_wal: false, ..Default::default() },
+    ).unwrap();
+    assert!(!mem.exists(&wal_path).unwrap());
+    assert_eq!(rw.snapshot().directory().get(b"k1").unwrap(), Some(b"v1".to_vec()));
+    rw.close().unwrap();
+
+    // Encrypted container with stray .wal must fail closed with 0A000 even on read-only open.
+    let enc_mem = MemVfs::new();
+    let enc_vfs = Arc::new(EncryptedVfs::new(enc_mem.clone(), EncryptionKey::from_raw([0x44; 32])));
+    let enc_path = Path::new("/enc_stray.pga");
+    let enc_c = Container::create_with(enc_vfs.clone(), enc_path, &CreateOptions::default()).unwrap();
+    enc_c.close().unwrap();
+    let enc_wal = wal_path_for(enc_path);
+    enc_mem.write_bytes(&enc_wal, vec![0; WAL_HEADER_LEN]);
+    let enc_err = Container::open_with(
+        enc_vfs, enc_path,
+        &OpenOptions { read_only: true, micro_wal: false, ..Default::default() },
+    ).unwrap_err();
+    assert_eq!(enc_err.sqlstate.code(), "0A000");
+}
+
+#[test]
+fn a_p0_3_create_uses_atomic_tmp_and_cleans_up_on_failure() {
+    let mem = MemVfs::new();
+    let vfs = Arc::new(CountingVfs::new(mem.clone()));
+    let sb = sample_sb();
+    let path = Path::new("/create_atomic.wal");
+    let tmp = sibling_path(path, ".tmp");
+    mem.write_bytes(&tmp, vec![0xDE, 0xAD]);
+    vfs.fail_rename.store(true, Ordering::Relaxed);
+    assert!(MicroWal::create(vfs.clone(), path, sample_hdr(&sb, 0), SyncMode::Full).is_err());
+    assert!(!mem.exists(&tmp).unwrap());
+    assert!(!mem.exists(path).unwrap());
+    vfs.fail_rename.store(false, Ordering::Relaxed);
+    let dir_syncs_before = vfs.dir_syncs.load(Ordering::Relaxed);
+    let _wal = MicroWal::create(vfs.clone(), path, sample_hdr(&sb, 0), SyncMode::Full).unwrap();
+    assert!(vfs.dir_syncs.load(Ordering::Relaxed) > dir_syncs_before);
+    assert!(!mem.exists(&tmp).unwrap());
+    assert_eq!(mem.read_bytes(path).unwrap().len(), WAL_HEADER_LEN);
+}
+
+#[test]
+fn a_p1_2_cow_commit_returns_ok_and_poisons_when_post_sync_wal_reset_fails() {
+    let mem = MemVfs::new();
+    let vfs = Arc::new(CountingVfs::new(mem.clone()));
+    let path = Path::new("/post_sync.pga");
+    let c = Container::create_with(
+        vfs.clone(), path,
+        &CreateOptions { page_size: 4096, sync: SyncMode::Full, micro_wal: true, ..Default::default() },
+    ).unwrap();
+    // Force the CoW commit path by setting a new wal page_generation, then fail WAL reset rename.
+    vfs.fail_rename.store(true, Ordering::Relaxed);
+    let mut w = c.begin_write().unwrap();
+    let d = w.put(w.directory_root(), b"durable_k", b"durable_v").unwrap().root;
+    w.set_directory_root(d);
+    w.set_wal_page_generation(1);
+    let seq = w.commit().expect("post-sync WAL reset failure must still return Ok(commit_seq)");
+    assert_eq!(seq, CommitSeq(2));
+    assert!(c.is_poisoned());
+    let err = c.begin_write().unwrap_err();
+    assert_eq!(err.sqlstate.code(), "58030");
+}
+
+#[test]
+fn a_p1_1_backup_restore_overwrite_removes_stale_wal_and_tmp() {
+    let mem = Arc::new(MemVfs::new());
+    let src = Path::new("/src_bkp.pga");
+    let bkp = Path::new("/full.pgab");
+    let dest = Path::new("/dst_restore.pga");
+    let c = Container::create_with(
+        mem.clone(), src,
+        &CreateOptions { page_size: 4096, sync: SyncMode::Off, ..Default::default() },
+    ).unwrap();
+    let mut w = c.begin_write().unwrap();
+    let d = w.put(w.directory_root(), b"bk", b"bv").unwrap().root;
+    w.set_directory_root(d);
+    w.commit().unwrap();
+    crate::backup::write_backup(
+        mem.clone(), &c.snapshot(), bkp, None,
+        &crate::backup::BackupOptions { sync: SyncMode::Off, ..Default::default() },
+    ).unwrap();
+    c.close().unwrap();
+
+    // Pre-populate stale dest, dest.wal, and dest.wal.tmp.
+    mem.write_bytes(dest, vec![1, 2, 3]);
+    mem.write_bytes(&wal_path_for(dest), vec![4, 5, 6]);
+    mem.write_bytes(&wal_tmp_path_for(dest), vec![7, 8, 9]);
+
+    crate::backup::restore_from_backups(
+        mem.clone(), dest, bkp, &[], &[],
+        &crate::roots::NoNestedRoots,
+        &crate::backup::RestoreOptions { overwrite: true, sync: SyncMode::Off, verify: crate::VerifyLevel::None, ..Default::default() },
+    ).unwrap();
+    assert!(!mem.exists(&wal_path_for(dest)).unwrap());
+    assert!(!mem.exists(&wal_tmp_path_for(dest)).unwrap());
+    let reopened = Container::open_with(mem, dest, &OpenOptions { sync: SyncMode::Off, ..Default::default() }).unwrap();
+    assert_eq!(reopened.snapshot().directory().get(b"bk").unwrap(), Some(b"bv".to_vec()));
 }

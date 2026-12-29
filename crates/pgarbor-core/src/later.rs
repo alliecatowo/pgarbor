@@ -346,12 +346,13 @@ impl LaterCatalog {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
     ) -> Result<KvIter<'a>> {
+        type BoundPair<'k> = (Bound<&'k [u8]>, Bound<&'k [u8]>);
         fn clip_tail<'k>(
             lower: Bound<&'k [u8]>,
             upper: Bound<&'k [u8]>,
             low: &'k [u8],
             high: Option<&'k [u8]>,
-        ) -> Option<(Bound<&'k [u8]>, Bound<&'k [u8]>)> {
+        ) -> Option<BoundPair<'k>> {
             match high {
                 Some(high) => shared_keys::clip(lower, upper, low, high),
                 None => {

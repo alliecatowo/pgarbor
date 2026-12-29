@@ -95,6 +95,8 @@ pub struct OuterSnapshot {
     xids: Option<XidSnapshot>,
 }
 
+type RangeVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<bool>;
+
 impl TxnSnapshot {
     /// Committed value of `key`, from the tree that owns it.
     pub(crate) fn base_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -115,7 +117,7 @@ impl TxnSnapshot {
         &self,
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
-        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+        f: RangeVisitor<'_>,
     ) -> Result<()> {
         if bounds_are_empty(lower, upper) {
             return Ok(());
@@ -125,8 +127,8 @@ impl TxnSnapshot {
         {
             return self.tree.visit_range(lower, upper, f);
         }
-        let mut iter = self.base_scan(lower, upper)?;
-        while let Some(pair) = iter.next() {
+        let iter = self.base_scan(lower, upper)?;
+        for pair in iter {
             let (k, v) = pair?;
             if !f(&k, &v)? {
                 break;
@@ -256,7 +258,7 @@ fn visit_snapshot_with_overlay(
     overlay: &Overlay,
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
-    f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    f: RangeVisitor<'_>,
 ) -> Result<()> {
     if bounds_are_empty(lower, upper) {
         return Ok(());
@@ -274,8 +276,8 @@ fn visit_snapshot_with_overlay(
         });
     if has_rd || has_runs {
         let base = snap.base_scan(lower, upper)?;
-        let mut iter = crate::overlay::merge_scan(base, overlay, lower, upper)?;
-        while let Some(pair) = iter.next() {
+        let iter = crate::overlay::merge_scan(base, overlay, lower, upper)?;
+        for pair in iter {
             let (k, v) = pair?;
             if !f(&k, &v)? {
                 break;
@@ -948,7 +950,7 @@ impl Txn {
         &self,
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
-        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+        f: RangeVisitor<'_>,
     ) -> Result<()> {
         let snap = self.snapshot.as_ref().ok_or_else(|| error::internal("no snapshot: begin_statement was not called"))?;
         if !self.untracked_reads {
@@ -965,7 +967,7 @@ impl Txn {
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
         limit: usize,
-        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+        f: RangeVisitor<'_>,
     ) -> Result<()> {
         if limit == 0 || bounds_are_empty(lower, upper) {
             return Ok(());

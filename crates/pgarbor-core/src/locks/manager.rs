@@ -1425,10 +1425,10 @@ impl LockManager {
         aux.session_txn.insert(session, txn);
         if let Some(from) = from {
             let mut woken = Vec::new();
-            for s in 0..LOCK_SHARDS {
+            for (s, shard_guard) in shard_guards.iter_mut().enumerate() {
                 self.release_matching_in(
                     s,
-                    &mut shard_guards[s],
+                    shard_guard,
                     from,
                     &|_, g| matches!(g.scope, LockScope::Transaction { txn: x, .. } if x == txn),
                     &mut woken,
