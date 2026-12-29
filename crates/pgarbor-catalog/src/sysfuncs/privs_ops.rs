@@ -160,7 +160,7 @@ pub fn has_large_object_privilege(
         return Err(PgError::internal("large object argument must be an oid"));
     };
     let mask = parse_privs(text_arg(p.priv_arg)?, LARGEOBJECT_WORDS, false)?;
-    let Some((owner, acl)) = find(oid, mask.plain & acl_mode::SELECT != 0)? else {
+    let Some((owner, acl)) = find(oid, (mask.plain | mask.grant) & acl_mode::UPDATE == 0)? else {
         return Ok(Datum::Null);
     };
     if lo_compat {
