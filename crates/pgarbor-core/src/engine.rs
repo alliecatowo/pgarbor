@@ -1181,19 +1181,35 @@ impl Engine {
     /// Compact the file (module docs). Excludes concurrent reclaim passes and invalidates any
     /// staged reclaim candidate set.
     pub fn compact(&self, opts: &CompactOptions) -> Result<CompactReport> {
+        use pgarbor_storage::backup::{META_BACKUP_IDENTITY, SourceIdentity, WriterEntry, WriterId};
         let _maint = self.reclaim.lock_maintenance();
         self.reclaim.clear_candidates();
         let report = self.branches.compact(opts)?;
-        // Bump page generation and update recorded identity only when identity tracking is active.
-        let existing = directory::file_identity(&self.container.snapshot().directory())?;
-        if let Some(mut ident) = existing {
-            ident.page_generation = ident.page_generation.saturating_add(1);
-            if let Ok((dev, ino)) = self.container.snapshot().pager().file().identity() {
-                ident.dev = dev;
-                ident.ino = ino;
+        let snap = self.container.snapshot();
+        let (db_uuid, file_id) = (snap.db_uuid(), snap.pager().file().identity().ok());
+        drop(snap);
+        // Atomically bump Mfile_identity (if active), Mbackup_identity, and Mpage_generation.
+        self.branches.write(|dir, ctx| {
+            if let Some(mut ident) = directory::file_identity(dir)? {
+                ident.page_generation = ident.page_generation.saturating_add(1);
+                if let Some((dev, ino)) = file_id { (ident.dev, ident.ino) = (dev, ino); }
+                directory::store_file_identity(dir, &ident)?;
             }
-            self.branches.write(|dir, _| directory::store_file_identity(dir, &ident))?;
-        }
+            let mut bkp = match dir.get(META_BACKUP_IDENTITY)? {
+                Some(b) => serde_json::from_slice::<SourceIdentity>(&b).map_err(|e| pgarbor_storage::error::corrupt(format!("bad backup identity metadata: {e}")))?,
+                None => SourceIdentity { db_uuid, page_generation: 0, writer_id: WriterId::ZERO, commit_seq: ctx.commit_seq.0, lineage: Vec::new() },
+            };
+            let w = WriterId::random();
+            (bkp.db_uuid, bkp.page_generation, bkp.writer_id, bkp.commit_seq) = (db_uuid, bkp.page_generation.saturating_add(1), w, ctx.commit_seq.0);
+            bkp.lineage = vec![WriterEntry { writer_id: w, start_commit_seq: ctx.commit_seq.0, end_commit_seq: ctx.commit_seq.0 }];
+            dir.put(META_BACKUP_IDENTITY, &serde_json::to_vec(&bkp).map_err(|e| PgError::internal(format!("failed to encode backup identity: {e}")))?)?;
+            let cur_gen = match dir.get(b"Mpage_generation")? {
+                Some(v) => u64::from_le_bytes(<[u8; 8]>::try_from(v.as_slice()).map_err(|_| PgError::corruption("malformed Mpage_generation"))?),
+                None => 0,
+            };
+            let next_gen = cur_gen.checked_add(1).ok_or_else(|| PgError::internal("page generation counter overflow"))?;
+            dir.put(b"Mpage_generation", &next_gen.to_le_bytes())
+        })?;
         Ok(report)
     }
 
@@ -1685,9 +1701,7 @@ mod tests {
         let e = engine();
         e.create_branch("b", &CreateSource::branch("main"), &CreateOptions::default()).unwrap();
         let _s = e.attach_session(&SessionRequest::embedded("b")).unwrap();
-        let err = e
-            .delete_branch(&BranchRef::name("b"), &DeleteOptions::default(), &BranchAdminOptions::default())
-            .unwrap_err();
+        let err = e.delete_branch(&BranchRef::name("b"), &DeleteOptions::default(), &BranchAdminOptions::default()).unwrap_err();
         assert_eq!(err.sqlstate.code(), "55006");
         assert_eq!(err.detail.as_deref(), Some("There is 1 other session using the branch."));
     }
@@ -1697,8 +1711,7 @@ mod tests {
         let e = engine();
         e.create_branch("b", &CreateSource::branch("main"), &CreateOptions::default()).unwrap();
         let s = e.attach_session(&SessionRequest::embedded("b")).unwrap();
-        let admin = BranchAdminOptions { force: false, caller: Some(s.id()) };
-        e.delete_branch(&BranchRef::name("b"), &DeleteOptions::default(), &admin).unwrap();
+        e.delete_branch(&BranchRef::name("b"), &DeleteOptions::default(), &BranchAdminOptions { force: false, caller: Some(s.id()) }).unwrap();
     }
 
     #[test]
@@ -1706,19 +1719,16 @@ mod tests {
         let e = engine();
         e.create_branch("b", &CreateSource::branch("main"), &CreateOptions::default()).unwrap();
         let s = e.attach_session(&SessionRequest::embedded("b")).unwrap();
-        let admin = BranchAdminOptions { force: true, caller: None };
-        e.delete_branch(&BranchRef::name("b"), &DeleteOptions::default(), &admin).unwrap();
+        e.delete_branch(&BranchRef::name("b"), &DeleteOptions::default(), &BranchAdminOptions { force: true, caller: None }).unwrap();
         let err = s.interrupts().check().unwrap_err();
-        assert_eq!(err.sqlstate.code(), "57P01");
-        assert_eq!(err.severity, pgarbor_common::Severity::Fatal);
+        assert_eq!((err.sqlstate.code(), err.severity), ("57P01", pgarbor_common::Severity::Fatal));
     }
 
     #[test]
     fn terminating_sessions_are_ignored() {
         let e = engine();
         e.create_branch("c", &CreateSource::branch("main"), &CreateOptions::default()).unwrap();
-        let s = e.attach_session(&SessionRequest::embedded("c")).unwrap();
-        s.interrupts().request_terminate();
+        e.attach_session(&SessionRequest::embedded("c")).unwrap().interrupts().request_terminate();
         e.delete_branch(&BranchRef::name("c"), &DeleteOptions::default(), &BranchAdminOptions::default()).unwrap();
     }
 
@@ -1727,11 +1737,8 @@ mod tests {
         let e = engine();
         let main = e.branches().get(&BranchRef::name("main")).unwrap();
         let child = e.create_branch("f", &CreateSource::branch("main"), &CreateOptions::default()).unwrap();
-        let h_main = e.branch_head(&main.id, DB).unwrap();
-        let h_child = e.branch_head(&child.id, DB).unwrap();
-        assert_eq!(h_main.tree.root(), h_child.tree.root());
-        assert_eq!(h_child.record.id, child.id);
-        assert_eq!(h_child.snapshot.commit_seq(), h_child.tree.snapshot().commit_seq());
+        let (h_main, h_child) = (e.branch_head(&main.id, DB).unwrap(), e.branch_head(&child.id, DB).unwrap());
+        assert_eq!((h_main.tree.root(), h_child.record.id, h_child.snapshot.commit_seq()), (h_child.tree.root(), child.id, h_child.tree.snapshot().commit_seq()));
     }
 
     #[test]
@@ -1838,50 +1845,39 @@ mod tests {
 
     #[test]
     fn flush_logical_committed_excludes_prepared_xids() {
+        use crate::logical_changes::{LogicalChangeKind::Message, OriginFilter::Any};
         let e = engine();
         let main = e.branches().get(&BranchRef::name("main")).unwrap();
         let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
-        let mut slot_opts = crate::logical_slots::CreateSlotOptions::new("s1", "pgoutput");
-        slot_opts.temporary = true;
-        slot_opts.two_phase = true;
-        slot_opts.export_snapshot = false;
-        e.logical_slots()
-            .create_slot_with_snapshot(&e, &s, &slot_opts, e.logical_change_log(), Some(std::time::Duration::from_secs(1)))
-            .unwrap();
-
+        let mut opts = crate::logical_slots::CreateSlotOptions::new("s1", "pgoutput");
+        (opts.temporary, opts.two_phase, opts.export_snapshot) = (true, true, false);
+        e.logical_slots().create_slot_with_snapshot(&e, &s, &opts, e.logical_change_log(), Some(std::time::Duration::from_secs(1))).unwrap();
         let mut txn = e.begin(&s, &TxnOptions::default()).unwrap();
         txn.begin_statement().unwrap();
         txn.kv("INSERT").put(b"k", b"v").unwrap();
         let xid = txn.request_xid().0;
-        e.record_logical_change(
-            s.id(),
-            main.id,
-            DB,
-            xid,
-            None,
-            crate::logical_changes::LogicalChangeKind::Message {
-                transactional: true,
-                prefix: "p".into(),
-                content: b"hello".to_vec(),
-            },
-        );
+        e.record_logical_change(s.id(), main.id, DB, xid, None, Message { transactional: true, prefix: "p".into(), content: b"hello".to_vec() });
         txn.prepare_two_phase("g_log", 10, 4).unwrap();
-
         e.flush_logical_committed();
-        assert!(
-            e.logical_change_log()
-                .commits_since(main.id, DB, 0, crate::logical_changes::OriginFilter::Any)
-                .is_empty(),
-            "prepared txn must not be flushed to logical log before COMMIT PREPARED"
-        );
-
+        assert!(e.logical_change_log().commits_since(main.id, DB, 0, Any).is_empty(), "prepared txn must not be flushed before COMMIT PREPARED");
         e.finish_prepared("g_log", true).unwrap();
         e.flush_logical_committed();
-        assert_eq!(
-            e.logical_change_log()
-                .commits_since(main.id, DB, 0, crate::logical_changes::OriginFilter::Any)
-                .len(),
-            1
-        );
+        assert_eq!(e.logical_change_log().commits_since(main.id, DB, 0, Any).len(), 1);
+    }
+
+    #[test]
+    fn compact_bumps_all_page_generation_keys_atomically() {
+        use pgarbor_common::KvRead;
+        let e = engine();
+        let read_u64 = || e.container().snapshot().directory().get(b"Mpage_generation").unwrap().map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
+        let read_bkp = || pgarbor_storage::backup::read_source_identity(&e.container().snapshot()).unwrap();
+        e.compact(&CompactOptions::default()).unwrap();
+        assert!(directory::file_identity(&e.container().snapshot().directory()).unwrap().is_none());
+        assert_eq!((read_bkp().unwrap().page_generation, read_u64()), (1, 1));
+        assert_eq!(e.record_file_identity().unwrap().page_generation, 1);
+        e.compact(&CompactOptions::default()).unwrap();
+        assert_eq!(directory::file_identity(&e.container().snapshot().directory()).unwrap().unwrap().page_generation, 2);
+        let bkp = read_bkp().unwrap();
+        assert_eq!((bkp.page_generation, bkp.db_uuid, bkp.lineage.len(), bkp.lineage[0].writer_id, read_u64()), (2, e.container().db_uuid(), 1, bkp.writer_id, 2));
     }
 }
