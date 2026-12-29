@@ -483,12 +483,17 @@ fn decode_query_key(raw: &str) -> Result<Vec<u8>> {
             if decoded == b'=' {
                 return Err(io_status("OCI upload Location query key must not contain encoded '='"));
             }
-            if matches!(decoded, b'%' | b'&' | b';' | b'#' | b'\0' | b'\r' | b'\n' | b' ' | b'\t') {
+            if decoded.is_ascii_control()
+                || matches!(decoded, b'%' | b'&' | b';' | b'#' | b'+' | b' ')
+            {
                 return Err(io_status("OCI upload Location query key must not contain forbidden encoded character"));
             }
             out.push(decoded);
             i += 3;
         } else {
+            if bytes[i] == b'+' {
+                return Err(io_status("OCI upload Location query key must not contain '+'"));
+            }
             out.push(bytes[i]);
             i += 1;
         }
@@ -549,6 +554,7 @@ fn resolve_upload_location(location: &str, ep: &ParsedEndpoint, uploads_prefix: 
     if !path.starts_with(uploads_prefix)
         || path.contains("//")
         || has_encoded_traversal_or_sep(path)
+        || has_malformed_percent(path)
         || path.split('/').any(|seg| seg == "." || seg == "..")
     {
         return Err(io_status("OCI upload Location path escapes repository uploads prefix"));

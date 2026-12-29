@@ -1375,3 +1375,37 @@ fn validate_kid_str_rejects_expanded_unicode_spaces_and_variation_selectors() {
         assert!(validate_kid_str(valid, "kid").is_ok(), "expected valid kid {valid:?}");
     }
 }
+
+#[test]
+fn validate_kid_str_rejects_bp2_4_invisible_and_tag_chars() {
+    for ch in [
+        '\u{2065}',
+        '\u{17B4}',
+        '\u{17B5}',
+        '\u{180B}',
+        '\u{180D}',
+        '\u{180F}',
+        '\u{FFA0}',
+        '\u{E0000}',
+        '\u{E0020}',
+        '\u{E007F}',
+    ] {
+        assert!(is_forbidden_kid_char(ch), "expected forbidden kid char U+{:04X}", ch as u32);
+        for candidate in [format!("{ch}k"), format!("k{ch}1"), format!("k{ch}")] {
+            let err = validate_kid_str(&candidate, "kid")
+                .expect_err("B-P2-4 forbidden kid char must be rejected");
+            assert_eq!(
+                err.sqlstate,
+                SqlState::INVALID_PARAMETER_VALUE,
+                "char U+{:04X} in {candidate:?}",
+                ch as u32
+            );
+            assert_eq!(err.sqlstate.code(), "22023");
+        }
+    }
+
+    for valid in ["k1", "rsa-2026.01", "idp_key/1:v2", "é-kid", "日本語"] {
+        assert!(valid.chars().all(|c| !is_forbidden_kid_char(c)), "unexpected forbidden char in {valid:?}");
+        assert!(validate_kid_str(valid, "kid").is_ok(), "expected valid kid {valid:?}");
+    }
+}
