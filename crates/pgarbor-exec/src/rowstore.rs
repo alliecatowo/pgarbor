@@ -1347,6 +1347,7 @@ pub fn delete_relation_data(ex: &mut Executor, relid: Oid) -> Result<u64> {
     if let Some(prior) = prior {
         ex.txn().end_latest_read(prior);
     }
+    crate::vector_index::invalidate_node_cache(relid);
     deleted
 }
 

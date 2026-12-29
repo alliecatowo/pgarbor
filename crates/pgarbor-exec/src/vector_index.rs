@@ -4432,7 +4432,8 @@ fn register_sq8_engine(engine_addr: usize, engine: &Arc<Engine>) {
             alive
         });
         map.insert(engine_addr, Arc::downgrade(engine));
-        drop(map);
+        // Keep `sq8_engines()` held across invalidation (strict lock order:
+        // `sq8_engines -> global_disk_node_cache`) to close the ABA window.
         let mut cache = crate::vector_sq8::global_disk_node_cache()
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
@@ -4452,7 +4453,7 @@ fn sq8_snapshot_scope(
 ) -> Option<crate::vector_sq8::DiskNodeCacheScope> {
     let idx_prefix = index_key::index_prefix(idx_oid);
     let idx_upper = prefix_upper_bound(&idx_prefix)?;
-    let (engine, branch, db_oid, snap_seq, root) = {
+    let (engine, branch, db_oid, branch_generation, snap_seq, root) = {
         let txn = ex.txn().parallel_reader()?;
         if txn.isolation() == IsolationLevel::Serializable {
             return None;
@@ -4468,18 +4469,18 @@ fn sq8_snapshot_scope(
             Arc::clone(txn.engine()),
             txn.branch(),
             txn.database(),
+            txn.generation(),
             snap.commit_seq.0,
             snap.tree.root().0,
         )
     };
-    let head = engine.branch_head(&branch, db_oid).ok()?;
     let engine_addr = Arc::as_ptr(&engine) as usize;
     register_sq8_engine(engine_addr, &engine);
     Some(crate::vector_sq8::DiskNodeCacheScope {
         engine_addr,
         db_oid,
         branch,
-        branch_generation: head.record.generation,
+        branch_generation,
         root,
         idx_oid,
         metric: metric_to_u8(metric),
@@ -4490,6 +4491,11 @@ fn sq8_snapshot_scope(
 /// Remove all cached SQ8 node entries for `idx_oid` from the process-wide shared cache.
 pub fn invalidate_node_cache(idx_oid: Oid) {
     crate::vector_sq8::invalidate_global_node_cache(idx_oid);
+}
+
+struct LoadedSq8 {
+    qbytes: Vec<u8>,
+    node_bytes: Option<Vec<u8>>,
 }
 
 impl HnswSearch {
@@ -4630,7 +4636,6 @@ impl HnswSearch {
         }
 
         // Uncached fallback path: zero-alloc raw node decode + stack keys + local L0 neighbor cache.
-        let query = self.query.as_ref().map_err(Clone::clone)?;
         let is_bit = self.metric.is_bit();
         let Some(meta_bytes) = ex.txn().get(&meta_key(self.idx_oid))? else {
             self.exhausted = true;
@@ -4658,11 +4663,12 @@ impl HnswSearch {
         }
         let (ep_payload, _) = split_hnsw_node_raw(&ep_bytes, is_bit)?;
         let mut cur_id = ep_id;
-        let mut cur_dist = if let (Some(q_sq8), Some(ep_q)) = (self.sq8_query.as_ref(), sq8_ep_q.as_ref()) {
+        let sq8_query = self.sq8_query.clone();
+        let mut cur_dist = if let (Some(q_sq8), Some(ep_q)) = (sq8_query.as_ref(), sq8_ep_q.as_ref()) {
             use crate::vector_sq8::Quantizer as _;
             crate::vector_sq8::Sq8Quantizer.distance(self.metric, q_sq8, ep_q)?
         } else {
-            query.dist_to_raw(self.metric, ep_payload)
+            self.query.as_ref().map_err(Clone::clone)?.dist_to_raw(self.metric, ep_payload)
         };
         let mut cur_bytes = ep_bytes;
 
@@ -4677,15 +4683,21 @@ impl HnswSearch {
                 decode_neighbor_ids(raw_nbs, &mut nb_buf);
                 let mut improved = false;
                 for &nb_id in &nb_buf {
-                    if let Some(q_sq8) = self.sq8_query.as_ref() {
+                    if let Some(q_sq8) = sq8_query.as_deref() {
                         use crate::vector_sq8::Quantizer as _;
-                        let Some(nb_q) = crate::vector_sq8::load_sq8_bytes(&*ex.txn(), self.idx_oid, nb_id)? else {
+                        let Some(loaded) = self.load_or_encode_sq8_bytes(ex, nb_id)? else {
                             continue;
                         };
-                        let d = crate::vector_sq8::Sq8Quantizer.distance(self.metric, q_sq8, &nb_q)?;
+                        let d = crate::vector_sq8::Sq8Quantizer.distance(self.metric, q_sq8, &loaded.qbytes)?;
                         if d < cur_dist {
-                            let Some(nb_bytes) = ex.txn().get(&node_key_stack(self.idx_oid, nb_id))? else {
-                                continue;
+                            let nb_bytes = match loaded.node_bytes {
+                                Some(bytes) => bytes,
+                                None => {
+                                    let Some(bytes) = ex.txn().get(&node_key_stack(self.idx_oid, nb_id))? else {
+                                        continue;
+                                    };
+                                    bytes
+                                }
                             };
                             cur_dist = d;
                             cur_id = nb_id;
@@ -4697,7 +4709,7 @@ impl HnswSearch {
                             continue;
                         };
                         let (nb_payload, _) = split_hnsw_node_raw(&nb_bytes, is_bit)?;
-                        let d = query.dist_to_raw(self.metric, nb_payload);
+                        let d = self.query.as_ref().map_err(Clone::clone)?.dist_to_raw(self.metric, nb_payload);
                         if d < cur_dist {
                             cur_dist = d;
                             cur_id = nb_id;
@@ -4788,6 +4800,44 @@ impl HnswSearch {
         }
     }
 
+    /// Encode a raw dense HNSW node payload to SQ8 bytes on the fly when `TAG_SQ8` is missing.
+    fn encode_raw_payload_sq8(&self, payload: &[u8]) -> Result<Option<Vec<u8>>> {
+        if self.metric.is_bit()
+            || (payload.len() >= 4
+                && u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                    == SPARSE_ELEM_TAG)
+        {
+            return Ok(None);
+        }
+        let nb_vec = decode_f32_bytes(payload)?;
+        Ok(crate::vector_sq8::encode_sq8_if_supported(self.metric, &nb_vec))
+    }
+
+    /// Load SQ8 bytes for `rowid` from cache, `TAG_SQ8`, or on-the-fly encoding of `TAG_NODE`,
+    /// caching the result via `sq8_cache_put_qbytes`.
+    fn load_or_encode_sq8_bytes(
+        &mut self,
+        ex: &mut Executor,
+        rowid: u64,
+    ) -> Result<Option<LoadedSq8>> {
+        if let Some(qbytes) = self.sq8_cache_get_qbytes(rowid) {
+            return Ok(Some(LoadedSq8 { qbytes, node_bytes: None }));
+        }
+        if let Some(qbytes) = crate::vector_sq8::load_sq8_bytes(&*ex.txn(), self.idx_oid, rowid)? {
+            self.sq8_cache_put_qbytes(rowid, qbytes.clone());
+            return Ok(Some(LoadedSq8 { qbytes, node_bytes: None }));
+        }
+        let Some(nb_bytes) = ex.txn().get(&node_key_stack(self.idx_oid, rowid))? else {
+            return Ok(None);
+        };
+        let (nb_payload, _) = split_hnsw_node_raw(&nb_bytes, self.metric.is_bit())?;
+        let Some(qbytes) = self.encode_raw_payload_sq8(nb_payload)? else {
+            return Ok(None);
+        };
+        self.sq8_cache_put_qbytes(rowid, qbytes.clone());
+        Ok(Some(LoadedSq8 { qbytes, node_bytes: Some(nb_bytes) }))
+    }
+
     fn expand_sq8_beam(
         &mut self,
         ex: &mut Executor,
@@ -4832,40 +4882,10 @@ impl HnswSearch {
                 if !self.visited.insert(nb_id) {
                     continue;
                 }
-                let d = if let Some(nb_q) = self.sq8_cache_get_qbytes(nb_id) {
-                    quantizer.distance(self.metric, q_sq8, &nb_q)?
-                } else if let Some(nb_q) =
-                    crate::vector_sq8::load_sq8_bytes(&*ex.txn(), self.idx_oid, nb_id)?
-                {
-                    let d = quantizer.distance(self.metric, q_sq8, &nb_q)?;
-                    self.sq8_cache_put_qbytes(nb_id, nb_q);
-                    d
-                } else {
-                    // On-the-fly SQ8 encode for neighbors missing TAG_SQ8 so all beam distances
-                    // stay in the same quantized metric space (never mix exact f32 with SQ8).
-                    let Some(nb_bytes) = ex.txn().get(&node_key_stack(self.idx_oid, nb_id))? else {
-                        continue;
-                    };
-                    let (nb_payload, _) = split_hnsw_node_raw(&nb_bytes, is_bit)?;
-                    if is_bit
-                        || (nb_payload.len() >= 4
-                            && u32::from_le_bytes([
-                                nb_payload[0],
-                                nb_payload[1],
-                                nb_payload[2],
-                                nb_payload[3],
-                            ]) == SPARSE_ELEM_TAG)
-                    {
-                        continue;
-                    }
-                    let nb_vec = decode_f32_bytes(nb_payload)?;
-                    let Some(nb_q) =
-                        crate::vector_sq8::encode_sq8_if_supported(self.metric, &nb_vec)
-                    else {
-                        continue;
-                    };
-                    quantizer.distance(self.metric, q_sq8, &nb_q)?
+                let Some(loaded) = self.load_or_encode_sq8_bytes(ex, nb_id)? else {
+                    continue;
                 };
+                let d = quantizer.distance(self.metric, q_sq8, &loaded.qbytes)?;
                 self.candidates.push(MinDist { dist: d, id: nb_id });
             }
         }
@@ -4916,32 +4936,45 @@ impl HnswSearch {
             return Ok(emitted_batch);
         };
         let is_bit = self.metric.is_bit();
-        let mut did_expand = false;
+        let mut expanded_in_call = 0usize;
         while emitted_batch.len() < target && self.scanned < MAX_SCAN_TUPLES {
             let remaining_target = target.saturating_sub(emitted_batch.len());
+            let scan_budget = MAX_SCAN_TUPLES.saturating_sub(self.scanned);
             let need_more = self.pending_reranked.len() < remaining_target;
-            let need_order_refresh = !did_expand
-                && self.mode == IterativeScan::StrictOrder
-                && self.candidates.peek().is_some_and(|c| {
-                    self.pending_reranked.peek().is_none_or(|p| c.dist < p.dist)
-                });
+            let need_order_refresh = self.mode == IterativeScan::StrictOrder
+                && !self.candidates.is_empty()
+                && if self.quant.rerank {
+                    // `candidates` holds SQ8 distances while `pending_reranked` holds exact f32
+                    // distances; never compare them directly or advance `sq8_watermark` past an
+                    // un-expanded candidate whose exact distance could be smaller.
+                    expanded_in_call < scan_budget
+                } else {
+                    self.candidates.peek().is_some_and(|c| {
+                        self.pending_reranked.peek().is_none_or(|p| c.dist < p.dist)
+                    })
+                };
             if (need_more || need_order_refresh) && !self.candidates.is_empty() {
-                let scan_budget = MAX_SCAN_TUPLES.saturating_sub(self.scanned);
                 let base_need = if need_more {
                     remaining_target.saturating_sub(self.pending_reranked.len())
                 } else {
                     remaining_target
                 };
                 let beam_ef = if self.quant.rerank {
+                    let cap = if need_order_refresh {
+                        scan_budget.saturating_sub(expanded_in_call).max(1)
+                    } else {
+                        scan_budget
+                    };
                     base_need
                         .saturating_mul(self.quant.rerank_k_mult)
                         .max(base_need)
-                        .min(scan_budget)
+                        .min(cap)
                 } else {
                     base_need.min(scan_budget)
                 };
                 let raw_batch = self.expand_sq8_beam(ex, &q_sq8, beam_ef)?;
-                did_expand = true;
+                // Always count at least 1 so vanished nodes cannot spin indefinitely.
+                expanded_in_call = expanded_in_call.saturating_add(raw_batch.len().max(1));
                 if self.quant.rerank {
                     let query = self.query.as_ref().map_err(Clone::clone)?;
                     for (_, rowid) in raw_batch {
@@ -4956,6 +4989,9 @@ impl HnswSearch {
                     for (dist, rowid) in raw_batch {
                         self.pending_reranked.push(MinDist { dist, id: rowid });
                     }
+                }
+                if need_order_refresh {
+                    continue;
                 }
             }
             self.drain_pending_sq8(&mut emitted_batch, target);
@@ -6107,6 +6143,147 @@ mod wave53_tests {
             search.ef = 3;
             let res = search.next_batch(ex)?;
             assert_eq!(res, vec![1, 2, 3]);
+            assert!(
+                search.sq8_cache_get_qbytes(2).is_some(),
+                "on-the-fly encoded SQ8 bytes must be cached"
+            );
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn sq8_strict_order_rerank_does_not_skip_closer_candidate_with_higher_sq8_dist() {
+        with_test_ex(|ex| {
+            let idx_oid = 77707u32;
+            let vecs = vec![
+                (1u64, vec![0.0f32, 0.0]),
+                (2u64, vec![3.0f32, 0.0]),   // exact dist = 9.0
+                (3u64, vec![2.9f32, 0.0]),   // exact dist = 8.41
+                (4u64, vec![10.0f32, 0.0]),  // exact dist = 100.0
+            ];
+            let info = seed_sq8_graph(ex, idx_oid, &vecs, true, 1)?;
+            let mut search = HnswSearch::new(ex, idx_oid, info, vec![0.0f32, 0.0]);
+            search.mode = IterativeScan::StrictOrder;
+            search.ef = 1;
+            search.initialized = true;
+            // Seed exact pending node 2 (dist 9.0) and un-expanded candidate 3 with SQ8 distance
+            // rounded slightly above 9.0 (9.5) while its exact distance is smaller (8.41).
+            search.visited.insert(1);
+            search.visited.insert(2);
+            search.visited.insert(3);
+            search.visited.insert(4);
+            search.emitted.insert(1);
+            search.pending_reranked.push(MinDist { dist: 9.0, id: 2 });
+            search.pending_reranked.push(MinDist { dist: 100.0, id: 4 });
+            search.candidates.push(MinDist { dist: 9.5, id: 3 });
+
+            let mut all_ids = Vec::new();
+            while !search.exhausted {
+                let batch = search.next_batch(ex)?;
+                all_ids.extend(batch);
+            }
+            assert_eq!(all_ids, vec![3, 2, 4]);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn sq8_strict_order_no_rerank_refreshes_past_first_expansion() {
+        with_test_ex(|ex| {
+            let idx_oid = 77708u32;
+            let metric = VectorMetric::L2;
+            let vecs = vec![
+                (1u64, vec![0.0f32, 0.0]),
+                (2u64, vec![5.0f32, 0.0]),
+                (3u64, vec![2.0f32, 0.0]),
+                (4u64, vec![1.0f32, 0.0]),
+            ];
+            let info = VectorIndexInfo {
+                am: VectorAm::Hnsw,
+                metric,
+                m: 16,
+                ef_construction: 64,
+                lists: 1,
+                quant: crate::vector_sq8::HnswQuantOptions {
+                    quant_mode: crate::vector_sq8::QUANT_SQ8,
+                    rerank: false,
+                    rerank_k_mult: 1,
+                    node_cache_mb: 1,
+                },
+            };
+            let mut meta = HnswMeta::new(info);
+            meta.entry_point = Some(1);
+            meta.max_level = 0;
+            meta.count = vecs.len() as u64;
+            meta.dim = 2;
+            ex.txn().put(&meta_key(idx_oid), &meta.encode())?;
+            let rowids: Vec<u64> = vecs.iter().map(|(r, _)| *r).collect();
+            // Chain: 1 -> 2 -> 3 -> 4 so closer nodes are discovered after the first expansion.
+            let adj: [&[usize]; 4] = [&[1], &[2], &[3], &[]];
+            for (idx, (rowid, v)) in vecs.iter().enumerate() {
+                let mut buf = Vec::new();
+                encode_hnsw_node_into(&mut buf, 0, &Elem::Dense(v.clone()), &[adj[idx].to_vec()], &rowids);
+                ex.txn().put(&node_key(idx_oid, *rowid), &buf)?;
+                let qb = crate::vector_sq8::encode_sq8_if_supported(metric, v).expect("sq8");
+                ex.txn().put(&crate::vector_sq8::sq8_key(idx_oid, *rowid), &qb)?;
+            }
+            let mut search = HnswSearch::new(ex, idx_oid, info, vec![0.0f32, 0.0]);
+            search.mode = IterativeScan::StrictOrder;
+            search.ef = 1;
+            let mut all_ids = Vec::new();
+            while !search.exhausted {
+                let batch = search.next_batch(ex)?;
+                all_ids.extend(batch);
+            }
+            // Entry node 1 is emitted first, then expanding 2 discovers 3 then 4; continuing to
+            // refresh past the first expansion must visit 4 before emitting 3 or 2.
+            assert_eq!(all_ids, vec![1, 4, 3, 2]);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn sq8_upper_layer_missing_sq8_encodes_and_caches() {
+        with_test_ex(|ex| {
+            let idx_oid = 77709u32;
+            let metric = VectorMetric::L2;
+            let info = VectorIndexInfo {
+                am: VectorAm::Hnsw,
+                metric,
+                m: 16,
+                ef_construction: 64,
+                lists: 1,
+                quant: crate::vector_sq8::HnswQuantOptions {
+                    quant_mode: crate::vector_sq8::QUANT_SQ8,
+                    rerank: false,
+                    rerank_k_mult: 1,
+                    node_cache_mb: 1,
+                },
+            };
+            let mut meta = HnswMeta::new(info);
+            meta.entry_point = Some(1);
+            meta.max_level = 1;
+            meta.count = 2;
+            meta.dim = 2;
+            ex.txn().put(&meta_key(idx_oid), &meta.encode())?;
+            let rowids = vec![1u64, 2u64];
+            let mut buf1 = Vec::new();
+            encode_hnsw_node_into(&mut buf1, 1, &Elem::Dense(vec![10.0, 0.0]), &[vec![1], vec![1]], &rowids);
+            ex.txn().put(&node_key(idx_oid, 1), &buf1)?;
+            let qb1 = crate::vector_sq8::encode_sq8_if_supported(metric, &[10.0, 0.0]).expect("sq8");
+            ex.txn().put(&crate::vector_sq8::sq8_key(idx_oid, 1), &qb1)?;
+            let mut buf2 = Vec::new();
+            encode_hnsw_node_into(&mut buf2, 1, &Elem::Dense(vec![0.0, 0.0]), &[vec![0], vec![0]], &rowids);
+            ex.txn().put(&node_key(idx_oid, 2), &buf2)?;
+            // Intentionally omit TAG_SQ8 for upper-layer neighbor 2.
+
+            let mut search = HnswSearch::new(ex, idx_oid, info, vec![0.0, 0.0]);
+            search.init(ex)?;
+            assert!(
+                search.sq8_cache_get_qbytes(2).is_some(),
+                "upper-layer descent must cache on-the-fly encoded SQ8 bytes"
+            );
+            assert_eq!(search.candidates.peek().map(|c| c.id), Some(2));
             Ok(())
         });
     }
