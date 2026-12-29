@@ -123,8 +123,12 @@ fn missing_column(attnum: i16, rel: &str) -> PgError {
     PgError::new(SqlState::UNDEFINED_COLUMN, format!("column number {attnum} of relation \"{rel}\" does not exist"))
 }
 
-/// Column name for a 1-based sequence attribute (`last_value`, `log_cnt`, `is_called`).
+/// Column name for a sequence attribute: system columns (`-6`..`-1`) or 1-based state columns
+/// (`last_value`, `log_cnt`, `is_called`).
 fn sequence_column_name(attnum: i16) -> Option<&'static str> {
+    if attnum < 0 {
+        return crate::model::SYSTEM_COLUMNS.iter().find(|(n, _)| *n == attnum).map(|(_, name)| *name);
+    }
     let idx = usize::try_from(attnum.checked_sub(1)?).ok()?;
     crate::ddl::seclabel::SEQUENCE_COLUMNS.get(idx).copied()
 }

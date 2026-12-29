@@ -462,7 +462,7 @@ fn column_check(
         if column_mask_any(graph, user, seq.owner, &col_acl, mask)? {
             return Ok(Some(true));
         }
-    } else if attnum < 0 && !crate::model::SYSTEM_COLUMNS.iter().any(|(n, _)| *n == attnum) {
+    } else {
         return Ok(None);
     }
     let Some(table) = class_owned(snap, oid) else {
@@ -1083,6 +1083,99 @@ mod tests {
         assert_eq!(
             call_named(&env, "has_column_privilege", &[t("public"), t("s_priv"), t("tableoid"), t("SELECT")])?,
             Datum::Bool(true)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn index_system_column_privilege_is_null() -> Result<()> {
+        use crate::ddl::spec::{ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec};
+        use crate::model::{Persistence, RelKind};
+        use pgarbor_types::TypeId;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut created = None;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let mut id = ColumnSpec::new("id", TypeId::new(23, -1));
+            id.not_null = Some(None);
+            let spec = CreateTableSpec {
+                namespace: builtin::PUBLIC_NAMESPACE,
+                name: "t_chk".into(),
+                owner: builtin::BOOTSTRAP_SUPERUSER,
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![id],
+                constraints: vec![ConstraintSpec::new(ConstraintSpecKind::PrimaryKey {
+                    columns: vec!["id".into()],
+                    include: Vec::new(),
+                })],
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: Default::default(),
+            };
+            created = t.create_table(&spec)?;
+            Ok(())
+        })?;
+        let table = created.ok_or_else(|| PgError::internal("table missing"))?.table;
+        let idx = env.snapshot().primary_key(table).ok_or_else(|| PgError::internal("pk missing"))?.index;
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("postgres"), Datum::Oid(idx), Datum::Int2(-6), t("SELECT")])?,
+            Datum::Null
+        );
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("postgres"), Datum::Oid(idx), Datum::Int2(-1), t("SELECT")])?,
+            Datum::Null
+        );
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("postgres"), Datum::Oid(idx), Datum::Int2(1), t("SELECT")])?,
+            Datum::Null
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_system_column_grant_not_in_has_any_column() -> Result<()> {
+        use crate::ddl::spec::{CreateSequenceSpec, GrantSpec, GrantTarget, PrivilegeSet, SequenceOptions};
+        use crate::model::{ObjectAddress, Persistence};
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut seq_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let spec = CreateSequenceSpec {
+                namespace: builtin::PUBLIC_NAMESPACE,
+                name: "s_syscol".into(),
+                owner: builtin::BOOTSTRAP_SUPERUSER,
+                persistence: Persistence::Permanent,
+                options: SequenceOptions::default(),
+                owned_by: None,
+                if_not_exists: false,
+            };
+            seq_oid = t.create_sequence(&spec)?.ok_or_else(|| PgError::internal("seq missing"))?;
+            t.grant_object_privileges(
+                &GrantSpec {
+                    target: GrantTarget::Object(ObjectAddress::relation(seq_oid)),
+                    privileges: PrivilegeSet::Bits(acl_mode::SELECT),
+                    grantees: vec![0],
+                    grant_option: false,
+                    grantor: builtin::BOOTSTRAP_SUPERUSER,
+                    columns: vec![-6],
+                    cascade: false,
+                },
+                false,
+            )
+        })?;
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("public"), t("s_syscol"), t("tableoid"), t("SELECT")])?,
+            Datum::Bool(true)
+        );
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("public"), t("s_syscol"), t("last_value"), t("SELECT")])?,
+            Datum::Bool(false)
+        );
+        assert_eq!(
+            call_named(&env, "has_any_column_privilege", &[t("public"), t("s_syscol"), t("SELECT")])?,
+            Datum::Bool(false)
         );
         Ok(())
     }

@@ -292,3 +292,65 @@ fn sequence_column_privileges_select_warns_and_masks() -> Result<()> {
     assert!(env.snapshot().sequence(seq_oid).expect("seq").column_acl(1).is_none());
     Ok(())
 }
+
+#[test]
+fn sequence_column_name_supports_system_and_state_columns() {
+    assert_eq!(sequence_column_name(-6), Some("tableoid"));
+    assert_eq!(sequence_column_name(-5), Some("cmax"));
+    assert_eq!(sequence_column_name(-4), Some("xmax"));
+    assert_eq!(sequence_column_name(-3), Some("cmin"));
+    assert_eq!(sequence_column_name(-2), Some("xmin"));
+    assert_eq!(sequence_column_name(-1), Some("ctid"));
+    assert_eq!(sequence_column_name(1), Some("last_value"));
+    assert_eq!(sequence_column_name(2), Some("log_cnt"));
+    assert_eq!(sequence_column_name(3), Some("is_called"));
+    assert_eq!(sequence_column_name(-7), None);
+    assert_eq!(sequence_column_name(0), None);
+    assert_eq!(sequence_column_name(4), None);
+}
+
+#[test]
+fn sequence_system_column_grant_and_revoke() -> Result<()> {
+    let (mut kv, env) = testing::bootstrapped()?;
+    let mut seq_oid = 0;
+    let (_, env) = testing::run(&mut kv, &env, |t| {
+        let spec = CreateSequenceSpec {
+            namespace: 2200,
+            name: "s_syscol".into(),
+            owner: 10,
+            persistence: Persistence::Permanent,
+            options: SequenceOptions::default(),
+            owned_by: None,
+            if_not_exists: false,
+        };
+        seq_oid = t.create_sequence(&spec)?.expect("created sequence");
+        Ok(())
+    })?;
+    let grant = |privs: PrivilegeSet, cols: Vec<i16>| GrantSpec {
+        target: GrantTarget::Object(ObjectAddress::relation(seq_oid)),
+        privileges: privs,
+        grantees: vec![0],
+        grant_option: false,
+        grantor: 10,
+        columns: cols,
+        cascade: false,
+    };
+    let (_, env) = testing::run(&mut kv, &env, |t| {
+        t.grant_object_privileges(&grant(PrivilegeSet::Bits(acl_mode::SELECT), vec![-6]), false)
+    })?;
+    let stored = env.snapshot().sequence(seq_oid).expect("seq").column_acl(-6).cloned().expect("col acl");
+    assert!(stored.iter().any(|i| i.grantee == 0 && (i.privileges & acl_mode::SELECT) != 0));
+
+    let err = testing::run(&mut kv, &env, |t| {
+        t.grant_object_privileges(&grant(PrivilegeSet::Bits(acl_mode::SELECT), vec![-7]), false)
+    })
+    .unwrap_err();
+    assert_eq!(err.sqlstate, SqlState::UNDEFINED_COLUMN);
+
+    // Sequence-level REVOKE SELECT clears system-column ACLs too.
+    let (_, env) = testing::run(&mut kv, &env, |t| {
+        t.grant_object_privileges(&grant(PrivilegeSet::Bits(acl_mode::SELECT), Vec::new()), true)
+    })?;
+    assert!(env.snapshot().sequence(seq_oid).expect("seq").column_acl(-6).is_none());
+    Ok(())
+}
