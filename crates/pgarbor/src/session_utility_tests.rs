@@ -177,3 +177,116 @@ fn sequence_column_select_acl_end_to_end() -> Result<()> {
     s.simple_query("DROP OWNED BY r_seq; DROP ROLE r_seq;")?;
     Ok(())
 }
+
+fn listening_channels(s: &mut Session) -> Result<Vec<String>> {
+    let out = s.simple_query("SELECT * FROM pg_listening_channels() ORDER BY 1")?;
+    match out.first().map(|o| &o.result) {
+        Some(StatementResult::Rows { rows, .. }) => Ok(rows
+            .iter()
+            .filter_map(|r| match r.first() {
+                Some(Datum::Text(v)) => Some(v.clone()),
+                _ => None,
+            })
+            .collect()),
+        _ => panic!("expected rows from pg_listening_channels()"),
+    }
+}
+
+#[test]
+fn do_block_listen_subtransaction_rollback_and_unlisten() -> Result<()> {
+    let db = Database::in_memory()?;
+    let mut s = db.session("main", SessionOptions::default())?;
+    s.simple_query(
+        "LISTEN outer_ch; \
+         DO $$ \
+         BEGIN \
+             BEGIN \
+                 LISTEN inner_ch; \
+                 RAISE EXCEPTION 'boom'; \
+             EXCEPTION WHEN others THEN \
+                 NULL; \
+             END; \
+         END $$;",
+    )?;
+    assert_eq!(listening_channels(&mut s)?, vec!["outer_ch".to_string()]);
+
+    s.simple_query("DO $$ BEGIN UNLISTEN outer_ch; END $$;")?;
+    assert!(listening_channels(&mut s)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn do_block_discard_sequences_clears_currval() -> Result<()> {
+    let db = Database::in_memory()?;
+    let mut s = db.session("main", SessionOptions::default())?;
+    s.simple_query("CREATE SEQUENCE s_disc; SELECT nextval('s_disc');")?;
+    s.simple_query("DO $$ BEGIN DISCARD SEQUENCES; END $$;")?;
+    let err = s.simple_query("SELECT currval('s_disc')").expect_err("currval must fail after DISCARD SEQUENCES");
+    assert_eq!(err.sqlstate.code(), "55000");
+    Ok(())
+}
+
+#[test]
+fn do_block_discard_temp_drops_temp_tables_and_rolls_back() -> Result<()> {
+    let db = Database::in_memory()?;
+    let mut s = db.session("main", SessionOptions::default())?;
+    s.simple_query("CREATE TEMP TABLE t_disc (id int); INSERT INTO t_disc VALUES (1);")?;
+
+    s.simple_query("BEGIN; DO $$ BEGIN DISCARD TEMP; END $$;")?;
+    let missing = s.simple_query("SELECT count(*) FROM t_disc").expect_err("temp table dropped inside txn");
+    assert_eq!(missing.sqlstate.code(), "42P01");
+    s.simple_query("ROLLBACK;")?;
+
+    let restored = s.simple_query("SELECT count(*) FROM t_disc")?;
+    match restored.first().map(|o| &o.result) {
+        Some(StatementResult::Rows { rows, .. }) => {
+            assert_eq!(rows.first().and_then(|r| r.first()), Some(&Datum::Int8(1)));
+        }
+        _ => panic!("expected count(*) row after rollback"),
+    }
+
+    s.simple_query("DO $$ BEGIN DISCARD TEMP; END $$;")?;
+    let gone = s.simple_query("SELECT count(*) FROM t_disc").expect_err("temp table dropped after commit");
+    assert_eq!(gone.sqlstate.code(), "42P01");
+    Ok(())
+}
+
+#[test]
+fn do_block_discard_plans_drains_flag_and_clears_cached_plans() -> Result<()> {
+    let db = Database::in_memory()?;
+    let mut s = db.session("main", SessionOptions::default())?;
+    s.simple_query(
+        "CREATE TABLE t_plan (a int); \
+         INSERT INTO t_plan VALUES (7); \
+         SET plan_cache_mode = 'force_generic_plan'; \
+         PREPARE p_disc (int) AS SELECT $1 + 1; \
+         EXECUTE p_disc(1); \
+         CREATE FUNCTION f_disc() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v int; BEGIN SELECT a INTO v FROM t_plan WHERE a IS NOT NULL LIMIT 1; RETURN v; END $$; \
+         SELECT f_disc();",
+    )?;
+    assert!(!s.prepared.plpgsql.borrow().is_empty(), "expected cached plpgsql plan before DISCARD PLANS");
+
+    s.simple_query("DO $$ BEGIN DISCARD PLANS; END $$;")?;
+    assert!(!s.prepared.plans_discarded.get(), "plans_discarded flag must be drained after with_exec");
+    assert!(s.prepared.plpgsql.borrow().is_empty());
+    assert!(s.prepared.plsql_plans.borrow().is_empty());
+    assert!(s.prepared.get("p_disc").and_then(|p| p.generic_plan.as_ref()).is_none());
+
+    let out = s.simple_query("EXECUTE p_disc(41)")?;
+    match out.first().map(|o| &o.result) {
+        Some(StatementResult::Rows { rows, .. }) => {
+            assert_eq!(rows.first().and_then(|r| r.first()), Some(&Datum::Int4(42)));
+        }
+        _ => panic!("expected EXECUTE p_disc(41) to return 42"),
+    }
+    Ok(())
+}
+
+#[test]
+fn do_block_discard_all_is_rejected() -> Result<()> {
+    let db = Database::in_memory()?;
+    let mut s = db.session("main", SessionOptions::default())?;
+    let err = s.simple_query("DO $$ BEGIN DISCARD ALL; END $$;").expect_err("DISCARD ALL must fail inside DO");
+    assert_eq!(err.sqlstate.code(), "25001");
+    Ok(())
+}

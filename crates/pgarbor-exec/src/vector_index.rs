@@ -4843,8 +4843,8 @@ impl HnswSearch {
 
     /// Expand up to `beam_ef` un-emitted live nodes from the SQ8 beam frontier.
     ///
-    /// `expand_budget` bounds total candidate pops (emitted, vanished, and already-emitted live
-    /// nodes) so global SQ8 expansion stays capped at `MAX_SCAN_TUPLES`.
+    /// `expand_budget` bounds total candidate pops (newly queued live, vanished, and already-emitted
+    /// live nodes) so global SQ8 expansion stays capped at `MAX_SCAN_TUPLES`.
     fn expand_sq8_beam(
         &mut self,
         ex: &mut Executor,
@@ -6463,6 +6463,53 @@ mod wave53_tests {
             assert_eq!(strict.sq8_expanded, MAX_SCAN_TUPLES);
             assert_eq!(strict.candidates.len(), 7);
             assert!(strict.exhausted);
+
+            // 0-layer node (TAG_NODE present with no layer 0 neighbors, raw_l0 == None):
+            // un-emitted node is queued in raw_batch and counted against expand_budget.
+            let zero_idx = 77714u32;
+            let zero_info = seed_sq8_graph(ex, zero_idx, &live_vecs, false, 1)?;
+            let mut zero_buf = Vec::new();
+            encode_hnsw_node_into(&mut zero_buf, 0, &Elem::Dense(vec![0.3f32, 0.0]), &[], &[]);
+            ex.txn().put(&node_key(zero_idx, 3), &zero_buf)?;
+            let zero_qb =
+                crate::vector_sq8::encode_sq8_if_supported(VectorMetric::L2, &[0.3f32, 0.0]).expect("sq8");
+            ex.txn().put(&crate::vector_sq8::sq8_key(zero_idx, 3), &zero_qb)?;
+
+            let mut zero_unemitted = HnswSearch::new(ex, zero_idx, zero_info, vec![0.0f32, 0.0]);
+            zero_unemitted.mode = IterativeScan::RelaxedOrder;
+            zero_unemitted.ef = 10;
+            zero_unemitted.initialized = true;
+            zero_unemitted.sq8_expanded = MAX_SCAN_TUPLES - 5;
+            zero_unemitted.visited.insert(3);
+            zero_unemitted.candidates.push(MinDist { dist: 0.3, id: 3 });
+            for id in 100u64..110 {
+                zero_unemitted.candidates.push(MinDist { dist: id as f64, id });
+            }
+            let batch = zero_unemitted.next_batch(ex)?;
+            assert_eq!(batch, vec![3]);
+            assert_eq!(zero_unemitted.sq8_cache_get_l0(3), Some(Vec::new()));
+            assert_eq!(zero_unemitted.sq8_expanded, MAX_SCAN_TUPLES);
+            assert_eq!(zero_unemitted.candidates.len(), 6);
+            assert!(zero_unemitted.exhausted);
+
+            // Already-emitted 0-layer node is counted in skipped_pops against expand_budget.
+            let mut zero_emitted = HnswSearch::new(ex, zero_idx, zero_info, vec![0.0f32, 0.0]);
+            zero_emitted.mode = IterativeScan::RelaxedOrder;
+            zero_emitted.ef = 10;
+            zero_emitted.initialized = true;
+            zero_emitted.sq8_expanded = MAX_SCAN_TUPLES - 5;
+            zero_emitted.visited.insert(3);
+            zero_emitted.emitted.insert(3);
+            zero_emitted.candidates.push(MinDist { dist: 0.3, id: 3 });
+            for id in 100u64..110 {
+                zero_emitted.candidates.push(MinDist { dist: id as f64, id });
+            }
+            let batch = zero_emitted.next_batch(ex)?;
+            assert!(batch.is_empty());
+            assert_eq!(zero_emitted.sq8_cache_get_l0(3), Some(Vec::new()));
+            assert_eq!(zero_emitted.sq8_expanded, MAX_SCAN_TUPLES);
+            assert_eq!(zero_emitted.candidates.len(), 6);
+            assert!(zero_emitted.exhausted);
             Ok(())
         });
     }

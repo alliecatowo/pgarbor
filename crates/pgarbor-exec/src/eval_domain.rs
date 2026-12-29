@@ -1,0 +1,297 @@
+//! Domain-checking helpers extracted from `eval_cast.rs` (lease EXE-07).
+//!
+//! Enforces domain NOT NULL and CHECK constraints (PG `ExecEvalConstraintNotNull/Check` /
+//! `domain_in`), caching bound CHECK expressions per execution in `ex.rt.domains`.
+
+use std::rc::Rc;
+
+use pgarbor_catalog::model::{StoredExpr, TypeDef};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, ExprCtx};
+use pgarbor_sql::binder::expr::bind_expr;
+use pgarbor_sql::binder::stored::table_expr_scope;
+use pgarbor_sql::ir::{BoundExpr, CoerceToDomain};
+use pgarbor_sql::{parse_expr_text, SourceMap};
+use pgarbor_types::range::Range;
+use pgarbor_types::{Datum, TypeEnv, TypeId};
+
+use crate::context::{EngineServices, ExecContext, SessionEnv};
+use crate::eval::eval;
+use crate::runtime::{DomainCheckRt, DomainRt, Executor};
+use crate::tabledesc::columns_to_input_refs;
+
+/// Guard against corrupt catalogs whose domains are nested without end.
+const MAX_DOMAIN_DEPTH: usize = 64;
+
+/// `CoerceToDomain`: NOT NULL and CHECK enforcement of `c.domain` (module docs). The bound constraints
+/// are cached per execution in `ex.rt.domains`.
+pub fn eval_coerce_to_domain(ex: &mut Executor, c: &CoerceToDomain, result_type: TypeId, row: &[Datum]) -> Result<Datum> {
+    let _ = result_type;
+    let value = eval(ex, &c.arg, row)?;
+    // A literal of a container type reports the error at the literal, as PG's input function does.
+    check_value_domains(ex, c.domain, &value).map_err(PgError::from).map_err(|e| match c.pos {
+        Some(p) => e.with_position(p),
+        None => e,
+    })?;
+    Ok(value)
+}
+
+/// Input conversion may report a failed domain constraint softly; an error
+/// raised by an expression evaluating the constraint remains a hard error.
+pub(crate) enum DomainCheckError {
+    Soft(PgError),
+    Hard(PgError),
+}
+
+impl From<PgError> for DomainCheckError {
+    fn from(error: PgError) -> Self { Self::Hard(error) }
+}
+
+impl From<DomainCheckError> for PgError {
+    fn from(error: DomainCheckError) -> Self {
+        match error {
+            DomainCheckError::Soft(e) | DomainCheckError::Hard(e) => e,
+        }
+    }
+}
+
+pub(super) type DomainCheckResult = std::result::Result<(), DomainCheckError>;
+
+/// The domain constraints an input function applies to its result (PG `domain_in`): `value` was read as
+/// type `ty`, which may be a domain or hold domains in array elements or composite fields.
+pub(crate) fn check_domain_input(ex: &mut Executor, ty: TypeId, value: &Datum) -> DomainCheckResult {
+    check_value_domains(ex, ty.oid, value)
+}
+
+/// Whether a value of type `ty` is, or can hold, a value of a domain.
+pub fn holds_domain(env: &dyn TypeEnv, ty: Oid) -> bool {
+    let Some(info) = env.type_info(ty) else { return false };
+    if info.is_domain() {
+        return true;
+    }
+    if info.is_array() {
+        return holds_domain(env, info.elem);
+    }
+    if info.is_composite() {
+        return env
+            .composite_fields(ty)
+            .is_some_and(|cols| cols.iter().any(|col| !col.dropped && holds_domain(env, col.type_id.oid)));
+    }
+    pgarbor_types::range::range_subtype_of(env, ty).is_some_and(|sub| holds_domain(env, sub))
+}
+
+/// The domain constraints on a parameter value read as type `ty` (PG `exec_bind_message`, which applies
+/// them in the type's input or receive function, NULL included).
+pub fn check_param_domains(cx: &mut ExecContext, ty: TypeId, value: &Datum) -> Result<()> {
+    let mut rt = crate::runtime::Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    Ok(check_domain_input(&mut ex, ty, value)?)
+}
+
+/// Checks every domain value held by `value`, of type `ty`: `ty` itself when it is a domain (its
+/// constraints, then the base type's parts), and the elements and fields of arrays and composites at
+/// any depth. PG checks these while building the value, so NULL elements and fields are checked too.
+pub(super) fn check_value_domains(ex: &mut Executor, ty: Oid, value: &Datum) -> DomainCheckResult {
+    let Some(info) = ex.se().env.type_info(ty) else { return Ok(()) };
+    if info.is_domain() {
+        check_domain_value(ex, ty, value)?;
+        let base = pgarbor_types::registry::base_type(&ex.se().env, ty);
+        return check_container_parts(ex, base, value);
+    }
+    check_container_parts(ex, ty, value)
+}
+
+/// The element or field checks of a non-domain `ty` (arrays and composites); scalars have none.
+pub(super) fn check_container_parts(ex: &mut Executor, ty: Oid, value: &Datum) -> DomainCheckResult {
+    if value.is_null() {
+        return Ok(());
+    }
+    let Some(info) = ex.se().env.type_info(ty) else { return Ok(()) };
+    match value {
+        Datum::Array(arr) if info.is_array() => {
+            for item in &arr.items {
+                check_value_domains(ex, info.elem, item)?;
+            }
+        }
+        Datum::Record(fields) if info.is_composite() => {
+            if let Some(cols) = ex.se().env.composite_fields(ty) {
+                for (col, field) in cols.iter().zip(fields) {
+                    if !col.dropped {
+                        check_value_domains(ex, col.type_id.oid, field)?;
+                    }
+                }
+            }
+        }
+        Datum::Range(range) if info.is_range() => check_range_bounds(ex, ty, range)?,
+        Datum::Multirange(multi) if info.is_multirange() => {
+            for range in &multi.ranges {
+                check_range_bounds(ex, range.type_oid, range)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The bounds of a range are values of its subtype, which may be or hold a domain.
+fn check_range_bounds(ex: &mut Executor, ty: Oid, range: &Range) -> DomainCheckResult {
+    if let Some(subtype) = pgarbor_types::range::range_subtype_of(&ex.se().env, ty) {
+        for bound in range.values() {
+            check_value_domains(ex, subtype, bound)?;
+        }
+    }
+    Ok(())
+}
+
+/// PG `ExecEvalConstraintNotNull` / `ExecEvalConstraintCheck` for `domain` over `value`: NOT NULL
+/// violations and CHECK results of FALSE are errors; a NULL check result passes.
+pub(super) fn check_domain_value(ex: &mut Executor, domain: Oid, value: &Datum) -> DomainCheckResult {
+    let rt = domain_rt(ex, domain)?;
+    if rt.not_null && value.is_null() {
+        let name = domain_name(ex, domain)?;
+        let shown = domain_shown(ex, domain)?;
+        let msg = format!("domain {shown} does not allow null values");
+        let mut err = PgError::new(SqlState::NOT_NULL_VIOLATION, msg).with_datatype(name);
+        err.schema = domain_schema(ex, domain);
+        return Err(DomainCheckError::Soft(err));
+    }
+    for check in &rt.checks {
+        let result = eval(ex, &check.expr, std::slice::from_ref(value))?;
+        if matches!(result, Datum::Bool(false)) {
+            let name = domain_name(ex, domain)?;
+            let shown = domain_shown(ex, domain)?;
+            let msg = format!("value for domain {shown} violates check constraint \"{}\"", check.name);
+            let mut err = PgError::new(SqlState::CHECK_VIOLATION, msg)
+                .with_datatype(name)
+                .with_constraint(check.name.clone());
+            err.schema = domain_schema(ex, domain);
+            return Err(DomainCheckError::Soft(err));
+        }
+    }
+    Ok(())
+}
+
+/// Name of a domain for error messages (`format_type_be` in PG; the unqualified type name here).
+pub(super) fn domain_name(ex: &Executor, domain: Oid) -> Result<String> {
+    ex.se()
+        .env
+        .snapshot()
+        .type_obj(domain)
+        .map(|t| t.name.clone())
+        .or_else(|| pgarbor_types::catalog_data::builtin_type(domain).map(|t| t.name.to_string()))
+        .ok_or_else(|| PgError::internal(format!("domain type {domain} does not exist")))
+}
+
+/// Domain as PG `format_type_be` prints it in messages: schema-qualified unless the schema is on
+/// the search path (the DATATYPE field stays the bare name, see `domain_name`).
+fn domain_shown(ex: &Executor, domain: Oid) -> Result<String> {
+    pgarbor_types::names::format_type(&ex.se().env, domain, -1)
+}
+
+/// Schema name of a domain for error fields (PG `errdatatype` sets `schema_name` from the type's namespace).
+fn domain_schema(ex: &Executor, domain: Oid) -> Option<String> {
+    let snap = ex.se().env.snapshot();
+    let ns = snap.type_obj(domain)?.namespace;
+    snap.namespace(ns).map(|n| n.name.clone())
+}
+
+/// Bound constraints of `domain`, from the per-execution cache or freshly bound and cached.
+pub(super) fn domain_rt(ex: &mut Executor, domain: Oid) -> Result<Rc<DomainRt>> {
+    if let Some(found) = ex.rt.domains.get(&domain) {
+        return Ok(found.clone());
+    }
+    let built = Rc::new(build_domain_rt(ex.se(), domain)?);
+    ex.rt.domains.insert(domain, built.clone());
+    Ok(built)
+}
+
+/// Bind every domain's CHECK constraints again after a composite type's attribute changed its type,
+/// so that one which no longer binds refuses the change.
+pub(crate) fn rebind_domain_checks(se: &SessionEnv) -> Result<()> {
+    for domain in se.env.snapshot().user_domains() {
+        build_domain_rt(se, domain).map_err(|mut e| {
+            e.position = None;
+            e
+        })?;
+    }
+    Ok(())
+}
+
+/// Collect the NOT NULL flags and bound CHECKs of `domain` and of every domain it is built on,
+/// base-first (module docs).
+fn build_domain_rt(se: &SessionEnv, domain: Oid) -> Result<DomainRt> {
+    let snap = se.env.snapshot();
+    // (domain oid, base type, not_null), outermost domain first.
+    let mut levels: Vec<(Oid, TypeId, bool)> = Vec::new();
+    let mut cur = domain;
+    loop {
+        if levels.len() >= MAX_DOMAIN_DEPTH {
+            return Err(PgError::internal(format!("domain {domain} nests too deeply")));
+        }
+        let (base, not_null) = match snap.type_obj(cur) {
+            Some(obj) => match &obj.def {
+                TypeDef::Domain { base, not_null, .. } => (*base, *not_null),
+                _ => return Err(PgError::internal(format!("type {cur} is not a domain"))),
+            },
+            // Builtin information_schema domains (sql_identifier, character_data, ...) live in the
+            // static type table, not in the user-type catalog; they carry no enforced NOT NULL.
+            None => match pgarbor_types::catalog_data::builtin_type(cur) {
+                Some(t) if t.typtype == b'd' => (TypeId::new(t.basetype, t.typmod), false),
+                _ => return Err(PgError::internal(format!("domain type {cur} does not exist"))),
+            },
+        };
+        levels.push((cur, base, not_null));
+        let base_is_domain = snap.type_obj(base.oid).is_some_and(|t| t.is_domain());
+        if !base_is_domain {
+            break;
+        }
+        cur = base.oid;
+    }
+
+    let mut out = DomainRt { not_null: false, checks: Vec::new() };
+    for &(dom, base, not_null) in levels.iter().rev() {
+        if not_null {
+            out.not_null = true;
+        }
+        // PG `load_domaintype_info` applies one domain's CHECKs in constraint-name order (`dcs_cmp`,
+        // strcmp), so the first failing name is the one reported.
+        let mut cons = snap.domain_constraints(dom);
+        cons.sort_by(|a, b| a.name.cmp(&b.name));
+        for con in cons {
+            if con.kind != pgarbor_catalog::ConstraintKind::Check || !con.enforced {
+                continue;
+            }
+            let stored = con
+                .check
+                .as_ref()
+                .ok_or_else(|| PgError::internal(format!("check constraint {} has no expression", con.name)))?;
+            let expr = bind_domain_check(se, base, stored)?;
+            out.checks.push(DomainCheckRt { name: con.name.clone(), expr });
+        }
+    }
+    Ok(out)
+}
+
+/// Parse and bind one stored CHECK text whose `VALUE` is a column of type `base`, then rewrite it to
+/// read the value from `InputRef(0)`.
+fn bind_domain_check(se: &SessionEnv, base: TypeId, stored: &StoredExpr) -> Result<BoundExpr> {
+    let sql = stored.sql.as_str();
+    let env = se.stored_text_env();
+    let _names = env.enter_stored(&stored.sql, &stored.depends_on);
+    let _casts = env.enter_stored_casts(stored);
+    let ctx = BindContext {
+        env: &env,
+        session: BindSession { database: EngineServices::database_name(se.services) },
+        io_config: se.io.clone(),
+        statement_timestamp: se.statement_ts,
+        declared_params: Vec::new(),
+        transform_null_equals: false,
+    };
+    let src = SourceMap::new(sql);
+    let mut b = Binder::new(&ctx, &src);
+    table_expr_scope(&mut b, "domain", &[("value".to_string(), base)])?;
+    let parsed = parse_expr_text(sql)?;
+    let bound = bind_expr(&mut b, &parsed, ExprCtx::check())?;
+    b.scopes.pop();
+    columns_to_input_refs(bound)
+}

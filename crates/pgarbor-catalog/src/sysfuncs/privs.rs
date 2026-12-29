@@ -34,7 +34,10 @@
 //! - `row_security_active(table)` -> whether policies apply to the current user (relrowsecurity without policies
 //!   does not hide rows from owners; return `rowsecurity && !owner/bypass` = false in v1).
 //! - `has_foreign_data_wrapper_privilege` and `has_server_privilege` read the object's ACL;
-//!   large object variants answer NULL; `has_parameter_privilege(name, priv)` reads `pg_parameter_acl`.
+//!   `has_largeobject_privilege` checks owner/ACL via `privs_ops::has_large_object_privilege`
+//!   using the executor's `find` lookup closure (returning NULL when the OID is unknown, or `true`
+//!   for an existing object when `lo_compat_privileges` is set);
+//!   `has_parameter_privilege(name, priv)` reads `pg_parameter_acl`.
 use super::CatalogCallCtx;
 use crate::acl::{self, AclObject, RoleGraph};
 use crate::builtin;

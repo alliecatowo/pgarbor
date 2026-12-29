@@ -1,5 +1,5 @@
 use super::*;
-use crate::context::{GucAccess, MaskConfig, NoServices, SessionEnv};
+use crate::context::{EngineServices, GucAccess, MaskConfig, NoServices, SessionEnv};
 use crate::cursors::{self, Direction, Portal, Source};
 use crate::memtxn::MemTxn;
 use pgarbor_catalog::masking::{MaskPolicy, MaskRegistry, MaskRule};
@@ -87,11 +87,38 @@ fn setup_mask_ctx<'a>(
     txn: &'a mut MemTxn,
     env: pgarbor_catalog::CatalogEnv,
     guc: &'a RoleGuc,
-    services: &'a NoServices,
+    services: &'a dyn EngineServices,
     rng: &'a Cell<u128>,
 ) -> ExecContext<'a> {
     let se = SessionEnv::new(env, IoConfig::default(), guc, services, rng, 0, 0);
     ExecContext::new(txn, se)
+}
+
+#[derive(Default)]
+struct RecordingServices {
+    listened: RefCell<Vec<String>>,
+    unlistened: RefCell<Vec<Option<String>>>,
+    discard_plans_calls: Cell<usize>,
+    discard_sequences_calls: Cell<usize>,
+}
+
+impl EngineServices for RecordingServices {
+    fn listen(&self, channel: &str) -> Result<()> {
+        self.listened.borrow_mut().push(channel.to_string());
+        Ok(())
+    }
+    fn unlisten(&self, channel: Option<&str>) -> Result<()> {
+        self.unlistened.borrow_mut().push(channel.map(str::to_string));
+        Ok(())
+    }
+    fn discard_plans(&self) -> Result<()> {
+        self.discard_plans_calls.set(self.discard_plans_calls.get() + 1);
+        Ok(())
+    }
+    fn discard_sequences(&self) -> Result<()> {
+        self.discard_sequences_calls.set(self.discard_sequences_calls.get() + 1);
+        Ok(())
+    }
 }
 
 #[test]
@@ -198,12 +225,15 @@ fn reset_all_and_show_all_inside_spi() -> Result<()> {
 
     run_text(&mut cx, "CREATE SCHEMA alt; CREATE ROLE plain_user LOGIN;", &[], &[])?;
     let plain_oid = cx.se.env.snapshot().role_by_name("plain_user").expect("plain_user").oid;
+    let alt_oid = cx.se.env.snapshot().namespace_by_name("alt").expect("alt").oid;
 
     // Mutate session settings and verify RESET ALL restores defaults and refreshes env flags.
     set_setting(&mut cx, "search_path", "alt", false)?;
     set_setting(&mut cx, "row_security", "off", false)?;
     set_setting(&mut cx, "session_replication_role", "replica", false)?;
     set_setting(&mut cx, "work_mem", "16MB", false)?;
+    assert!(cx.se.env.path().explicit.contains(&alt_oid));
+    assert!(cx.se.env.path().effective.contains(&alt_oid));
     assert!(!cx.se.env.row_security());
     assert!(cx.se.env.replica_role());
 
@@ -214,6 +244,8 @@ fn reset_all_and_show_all_inside_spi() -> Result<()> {
     assert!(!reset_res[0].returns_rows);
     assert_eq!(guc.reset_all_calls.get(), 1);
     assert!(cx.stmt.snapshot_unused, "RESET ALL must not mark snapshot used");
+    assert!(!cx.se.env.path().explicit.contains(&alt_oid));
+    assert!(!cx.se.env.path().effective.contains(&alt_oid));
     assert!(cx.se.env.row_security());
     assert!(!cx.se.env.replica_role());
     assert_eq!(guc.get("work_mem").as_deref(), Some("4MB"));
@@ -248,5 +280,64 @@ fn reset_all_and_show_all_inside_spi() -> Result<()> {
     switch_role(&mut cx, "plain_user", plain_oid, false)?;
     let show_plain = run_text(&mut cx, "SHOW ALL", &[], &[])?;
     assert_eq!(setting_of(&show_plain[0], "is_superuser"), Some("off"));
+    Ok(())
+}
+
+#[test]
+fn listen_unlisten_discard_inside_spi() -> Result<()> {
+    let (kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+    let guc = RoleGuc::new();
+    let services = RecordingServices::default();
+    let rng = Cell::new(1u128);
+    let mut txn = MemTxn::new();
+    txn.kv = kv;
+    let mut cx = setup_mask_ctx(&mut txn, env, &guc, &services, &rng);
+
+    let res = run_text(&mut cx, "LISTEN ch", &[], &[])?;
+    assert_eq!(res[0].tag, "LISTEN");
+    assert_eq!(services.listened.borrow().as_slice(), &["ch".to_string()]);
+
+    let res = run_text(&mut cx, "UNLISTEN ch", &[], &[])?;
+    assert_eq!(res[0].tag, "UNLISTEN");
+    let res = run_text(&mut cx, "UNLISTEN *", &[], &[])?;
+    assert_eq!(res[0].tag, "UNLISTEN");
+    assert_eq!(
+        services.unlistened.borrow().as_slice(),
+        &[Some("ch".to_string()), None]
+    );
+
+    let res = run_text(&mut cx, "DISCARD PLANS", &[], &[])?;
+    assert_eq!(res[0].tag, "DISCARD PLANS");
+    assert_eq!(services.discard_plans_calls.get(), 1);
+
+    let res = run_text(&mut cx, "DISCARD SEQUENCES", &[], &[])?;
+    assert_eq!(res[0].tag, "DISCARD SEQUENCES");
+    assert_eq!(services.discard_sequences_calls.get(), 1);
+
+    let res = run_text(&mut cx, "DISCARD TEMP", &[], &[])?;
+    assert_eq!(res[0].tag, "DISCARD TEMP");
+
+    let err = run_text(&mut cx, "DISCARD ALL", &[], &[]).expect_err("DISCARD ALL must fail");
+    assert_eq!(err.sqlstate.code(), "25001");
+    assert_eq!(err.sqlstate, SqlState::ACTIVE_SQL_TRANSACTION);
+
+    cx.stmt.security_restricted = true;
+    for sql in [
+        "LISTEN ch",
+        "UNLISTEN ch",
+        "UNLISTEN *",
+        "DISCARD PLANS",
+        "DISCARD SEQUENCES",
+        "DISCARD TEMP",
+        "DISCARD ALL",
+    ] {
+        let err = run_text(&mut cx, sql, &[], &[]).expect_err("restricted op must fail");
+        assert_eq!(err.sqlstate.code(), "42501", "{sql}");
+        assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE, "{sql}");
+    }
+    assert_eq!(services.listened.borrow().len(), 1);
+    assert_eq!(services.unlistened.borrow().len(), 2);
+    assert_eq!(services.discard_plans_calls.get(), 1);
+    assert_eq!(services.discard_sequences_calls.get(), 1);
     Ok(())
 }
