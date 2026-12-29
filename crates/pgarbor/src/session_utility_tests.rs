@@ -497,14 +497,14 @@ fn parallel_worker_pg_settings_preserves_raw_units() -> Result<()> {
          CREATE FUNCTION f_worker_setting(p text) RETURNS text LANGUAGE sql PARALLEL SAFE AS $$ \
              SELECT setting FROM pg_settings WHERE name = p \
          $$; \
-         SET debug_parallel_query = 'regress'; \
+         SET debug_parallel_query = 'on'; \
          SET max_parallel_workers_per_gather = 2; \
          SET parallel_setup_cost = 0; \
          SET parallel_tuple_cost = 0; \
          SET work_mem = '4MB';",
     )?;
     let explain = s.simple_query(
-        "EXPLAIN SELECT f_worker_setting('work_mem') FROM t_p LIMIT 1",
+        "EXPLAIN SELECT f_worker_setting('work_mem') FROM t_p",
     )?;
     let plan_text = match explain.first().map(|o| &o.result) {
         Some(StatementResult::Rows { rows, .. }) => rows
@@ -518,13 +518,13 @@ fn parallel_worker_pg_settings_preserves_raw_units() -> Result<()> {
         _ => panic!("expected EXPLAIN rows"),
     };
     assert!(plan_text.contains("Gather"), "expected Gather in plan:\n{plan_text}");
-    assert_eq!(scalar_text(&mut s, "SELECT f_worker_setting('work_mem') FROM t_p LIMIT 1")?, "4096");
+    assert_eq!(scalar_text(&mut s, "SELECT f_worker_setting('work_mem') FROM t_p")?, "4096");
     assert_eq!(
-        scalar_text(&mut s, "SELECT f_worker_setting('max_parallel_workers_per_gather') FROM t_p LIMIT 1")?,
+        scalar_text(&mut s, "SELECT f_worker_setting('max_parallel_workers_per_gather') FROM t_p")?,
         "0"
     );
     assert_eq!(
-        scalar_text(&mut s, "SELECT f_worker_setting('debug_parallel_query') FROM t_p LIMIT 1")?,
+        scalar_text(&mut s, "SELECT f_worker_setting('debug_parallel_query') FROM t_p")?,
         "off"
     );
     Ok(())
