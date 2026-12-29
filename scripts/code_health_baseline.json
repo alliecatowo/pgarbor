@@ -4,8 +4,8 @@
     "controls_count": 52,
     "guc_wiring": {
       "total": 400,
-      "unwired": 212,
-      "wired": 188
+      "unwired": 211,
+      "wired": 189
     },
     "packaging_canonical": "0.1.0-pre-alpha.5"
   },
@@ -25,6 +25,7 @@
       "non_upper_case_globals": 1,
       "unreachable_code": 7,
       "unused_imports": 15,
+      "unused_mut": 4,
       "unused_variables": 108
     },
     "contrib_controls_overlap": 0,
@@ -327,12 +328,14 @@
       "crates/pgarbor-catalog/src/ddl/inherit.rs::merge_attributes": 428,
       "crates/pgarbor-catalog/src/ddl/table.rs::create_table": 360,
       "crates/pgarbor-catalog/src/sysfuncs/info.rs::identify": 366,
+      "crates/pgarbor-cli/src/cmd/dump.rs::build_dump": 468,
       "crates/pgarbor-cli/src/cmd/migrate.rs::analyze_migration_hazards": 287,
       "crates/pgarbor-cli/src/cmd/migrate.rs::emit_diff_ddl": 352,
       "crates/pgarbor-cli/src/cmd/serve.rs::run_serve": 466,
       "crates/pgarbor-core/src/group_commit.rs::execute_batch": 810,
       "crates/pgarbor-exec/src/dml_insert.rs::insert_rows_bulk": 586,
       "crates/pgarbor-exec/src/explain_exec.rs::renumber_after_start_prune": 265,
+      "crates/pgarbor-exec/src/index_build.rs::try_build_scalar_int_index": 260,
       "crates/pgarbor-exec/src/modify.rs::run_merge": 289,
       "crates/pgarbor-exec/src/session_fns.rs::call_named": 286,
       "crates/pgarbor-exec/src/vector_index.rs::build_from_txn": 292,
@@ -344,6 +347,7 @@
       "crates/pgarbor-plan/src/explain.rs::node_props": 728,
       "crates/pgarbor-plan/src/narrow.rs::cut": 293,
       "crates/pgarbor-plan/src/optimizer/prepunion.rs::generate_union_paths": 271,
+      "crates/pgarbor-plan/src/partitionwise.rs::paths": 291,
       "crates/pgarbor-plan/src/pull_up.rs::merge": 252,
       "crates/pgarbor-repl/src/standby.rs::run_follower_session": 284,
       "crates/pgarbor-sql/src/binder/ddl_alter.rs::bind_op": 256,
@@ -351,6 +355,7 @@
       "crates/pgarbor-sql/src/binder/ddl_function.rs::bind_call_function": 298,
       "crates/pgarbor-sql/src/binder/expr_agg.rs::bind_aggregate": 418,
       "crates/pgarbor-sql/src/deparse/expr.rs::expr": 414,
+      "crates/pgarbor-sql/src/deparse/query.rs::range_item": 261,
       "crates/pgarbor-sql/src/nodetree/mod.rs::node": 346,
       "crates/pgarbor-sql/src/parser_ext.rs::parse": 287,
       "crates/pgarbor-sql/src/strict_check.rs::check": 355,
@@ -366,15 +371,19 @@
       "crates/pgarbor/src/run_stmt.rs::run_attempt": 348,
       "crates/pgarbor/src/simple_query.rs::run_and_cache_simple": 284
     },
-    "packaging_version_drift": [],
-    "parser_nul_markers": 102,
+    "packaging_version_drift": [
+      "bindings/php/composer.json"
+    ],
+    "parser_nul_markers": 89,
     "parser_rs_loc": 11473,
-    "unchecked_abs_count": 28,
+    "unchecked_abs_count": 33,
     "unchecked_abs_files": [
       "crates/pgarbor-catalog/src/deparse.rs",
       "crates/pgarbor-exec/src/vector_index.rs",
+      "crates/pgarbor-exec/src/vector_index_tests.rs",
       "crates/pgarbor-exec/src/window_funcs.rs",
       "crates/pgarbor-types/src/contrib/btree_gist.rs",
+      "crates/pgarbor-types/src/contrib/cube.rs",
       "crates/pgarbor-types/src/contrib/earthdistance.rs",
       "crates/pgarbor-types/src/datetime/funcs.rs",
       "crates/pgarbor-types/src/datetime/time.rs",

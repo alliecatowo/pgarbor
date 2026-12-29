@@ -293,23 +293,37 @@ jobs:
               fi
             done
           fi
-          mkdir -p ../artifacts
+          mkdir -p ../artifacts/embedded-ci
           set +e
           "${cmd[@]}" > ../artifacts/embedded-ci.summary.json
           rc=$?
           set -e
           echo "embedded runner exit code: $rc"
+          # embedded.py returns 0 when every selected case PASSes and 1 when any
+          # selected case is non-PASS (e.g. the known 9 oracle-unrecordable
+          # BLOCKED/INVALID_CASE rows). Any other exit code indicates a runner
+          # crash, signal, or CLI error.
+          if [[ "$rc" -ne 0 && "$rc" -ne 1 ]]; then
+            echo "ERROR: embedded runner exited unexpectedly with code $rc" >&2
+            exit "$rc"
+          fi
+          printf '%s\n' "$rc" > ../artifacts/embedded-ci/exit-code.txt
           ls -la ../artifacts/embedded-ci
       - name: Gate on embedded differential outcomes
+        env:
+          AFFECTED_CORPUS_FAMILIES: ${{ needs.changes.outputs.affected_corpus_families }}
+          FULL_WORKSPACE: ${{ needs.changes.outputs.full_workspace }}
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, pathlib, sys
+          import json, os, pathlib, sys
           results_path = pathlib.Path("artifacts/embedded-ci/results.jsonl")
           if not results_path.is_file():
               print("ERROR: artifacts/embedded-ci/results.jsonl not found", file=sys.stderr)
               sys.exit(1)
+          exit_code_path = pathlib.Path("artifacts/embedded-ci/exit-code.txt")
+          runner_exit_code = int(exit_code_path.read_text().strip()) if exit_code_path.is_file() else None
           rows = [json.loads(line) for line in results_path.read_text().splitlines() if line.strip()]
           total = len(rows)
           by_outcome = {}
@@ -326,12 +340,13 @@ jobs:
                   severes.append((r.get("case_id"), o, r.get("reason")))
               if r.get("executed") and o != "PASS":
                   non_pass_executed.append((r.get("case_id"), o, r.get("reason")))
-          print(f"Total corpus rows: {total}")
+          print(f"Total corpus rows: {total} (runner_exit_code={runner_exit_code})")
           print("Outcomes:", json.dumps(by_outcome, sort_keys=True))
           if by_reason:
               print("Non-PASS breakdown:", json.dumps(by_reason, sort_keys=True))
           summary = {
               "total": total,
+              "runner_exit_code": runner_exit_code,
               "outcomes": by_outcome,
               "non_pass_breakdown": by_reason,
               "severe_count": len(severes),
@@ -340,9 +355,21 @@ jobs:
               "non_pass_executed_sample": non_pass_executed[:20],
           }
           pathlib.Path("artifacts/embedded-ci/gate-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-          # Strict gate: zero severe outcomes (CRASH/HANG/CORRUPTION/HARNESS_ERROR) and
-          # zero executed non-PASS SQL cases.
+          # Strict gate: valid exit code, full minimum row count, zero severe outcomes
+          # (CRASH/HANG/CORRUPTION/HARNESS_ERROR), and zero executed non-PASS SQL cases.
           failures = []
+          if runner_exit_code not in (0, 1):
+              failures.append(f"unexpected embedded runner exit code: {runner_exit_code}")
+          is_full_run = (
+              os.environ.get("FULL_WORKSPACE") == "true"
+              or not os.environ.get("AFFECTED_CORPUS_FAMILIES", "").strip()
+          )
+          min_expected_rows = 5800 if is_full_run else 1
+          if total < min_expected_rows:
+              failures.append(
+                  f"parsed corpus row count {total} is below minimum {min_expected_rows} "
+                  f"(possible crash or truncated results.jsonl)"
+              )
           if severes:
               failures.append(f"{len(severes)} severe outcome(s): {severes[:10]}")
           if non_pass_executed:
@@ -488,6 +515,12 @@ jobs:
           rm -f /tmp/ci-lint-artifacts.jsonl
           cargo clippy --locked --workspace --lib --bins --examples --message-format=json-render-diagnostics -- -A warnings \
             | tee /tmp/ci-lint-artifacts.jsonl >/dev/null
+      - name: Check workspace with --no-default-features
+        env:
+          CARGO_INCREMENTAL: "0"
+          MISE_AUTO_INSTALL: "false"
+        shell: bash
+        run: cargo check --locked --workspace --no-default-features
       - name: Prune stale target artifacts before cache save
         if: success()
         shell: bash
@@ -932,11 +965,46 @@ jobs:
           make -C tools/pgarbor-pg-host BUILD_DIR=/tmp/pgarbor-pg-host-ci all
           make -C tools/pgarbor-pg-host BUILD_DIR=/tmp/pgarbor-pg-host-ci ASAN_BUILD_DIR=/tmp/pgarbor-pg-host-ci-asan test-asan
 
+  test-sdk-extras:
+    name: WASM, Testcontainers & VS Code unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: node python uv
+          cache: false
+      - name: Cache uv packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-harness-${{ runner.os }}-${{ hashFiles('harness/uv.lock') }}
+          restore-keys: |
+            uv-harness-${{ runner.os }}-
+      - name: Test WASM JS wrapper
+        run: node --test bindings/wasm/test/*.test.js
+      - name: Test Testcontainers Node wrapper
+        run: node --test bindings/testcontainers/node/index.test.js
+      - name: Test Testcontainers Python wrapper
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv sync --frozen
+          uv run --frozen --no-sync pytest ../bindings/testcontainers/python/test_container.py -o addopts="" -v
+      - name: Test VS Code extension
+        run: node --test editors/vscode/test/extension.test.mjs
+
   tests:
     name: Tests
     needs:
       - changes
       - code-health
+      - test-sdk-extras
       - build-linux
       - test-rust
       - test-corpus
@@ -958,6 +1026,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           CHANGES: ${{ needs.changes.result }}
           CODE_HEALTH: ${{ needs.code-health.result }}
+          TEST_SDK_EXTRAS: ${{ needs.test-sdk-extras.result }}
           BUILD_LINUX: ${{ needs.build-linux.result }}
           TEST_RUST: ${{ needs.test-rust.result }}
           TEST_CORPUS: ${{ needs.test-corpus.result }}
@@ -998,11 +1067,12 @@ jobs:
             NEED_TEST_MACOS=true
           fi
 
-          echo "changes=$CHANGES code-health=$CODE_HEALTH build-linux=$BUILD_LINUX test-rust=$TEST_RUST test-corpus=$TEST_CORPUS bindings-harness=$TEST_BINDINGS_HARNESS lint-and-doc=$LINT_AND_DOC wasm=$WASM build-macos=$BUILD_MACOS test-macos=$TEST_MACOS platform-sdk-wire=$PLATFORM_SDK_WIRE platform-projects=$PLATFORM_PROJECTS platform-smoke=$PLATFORM_SMOKE platform-stack=$PLATFORM_STACK"
+          echo "changes=$CHANGES code-health=$CODE_HEALTH test-sdk-extras=$TEST_SDK_EXTRAS build-linux=$BUILD_LINUX test-rust=$TEST_RUST test-corpus=$TEST_CORPUS bindings-harness=$TEST_BINDINGS_HARNESS lint-and-doc=$LINT_AND_DOC wasm=$WASM build-macos=$BUILD_MACOS test-macos=$TEST_MACOS platform-sdk-wire=$PLATFORM_SDK_WIRE platform-projects=$PLATFORM_PROJECTS platform-smoke=$PLATFORM_SMOKE platform-stack=$PLATFORM_STACK"
           # passed RESULT NEEDED: success, or skipped because the change did not need the job.
           passed() { [[ "$1" == success || ( "$1" == skipped && "$2" == false ) ]]; }
           [[ "$CHANGES" == success ]]
           [[ "$CODE_HEALTH" == success ]]
+          [[ "$TEST_SDK_EXTRAS" == success ]]
           passed "$BUILD_LINUX" "$NEED_BUILD_LINUX"
           passed "$TEST_RUST" "$RUN_ENGINE"
           passed "$TEST_CORPUS" "$RUN_CORPUS"

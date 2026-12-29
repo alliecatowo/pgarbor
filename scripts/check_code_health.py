@@ -25,16 +25,18 @@ CLAUDE_SESSION_LINK_RE = re.compile(
     re.IGNORECASE,
 )
 HEADER_FN_RE = re.compile(
-    r'\b(?:const\s+)?(?:char|int|void|uint32_t|uint64_t)\s*\*?\s*(pga(?:rbor)?_[A-Za-z0-9_]+)\s*\(',
+    r'\b(?:const\s+)?(?:char|int|void|bool|double|size_t|int32_t|int64_t|uint32_t|uint64_t)\s*\**\s*(pga(?:rbor)?_[A-Za-z0-9_]+)\s*\(',
 )
 RUST_FFI_FN_RE = re.compile(
     r'#\[(?:unsafe\()?no_mangle\)?\]\s*(?:#\[[^\]]*\]\s*)*pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(pga(?:rbor)?_[A-Za-z0-9_]+)\s*\(',
     re.DOTALL,
 )
 ALLOW_ATTR_RE = re.compile(r'#!?\[allow\(')
-ALLOW_ATTR_ITEMS_RE = re.compile(r'#!?\[allow\(([^)]*)\)\]', re.DOTALL)
+ATTR_ALLOW_START_RE = re.compile(r'#!?\[\s*(allow|cfg_attr)\s*\(')
+ALLOW_CALL_RE = re.compile(r'\ballow\s*\(')
+ALLOW_REASON_ITEM_RE = re.compile(r'^reason\s*=')
 LARGE_FN_LOC_LIMIT = 250
-RUST_FN_DEF_RE = re.compile(r'\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<|\()')
+RUST_FN_DEF_RE = re.compile(r'(?<!\.)(?<!::)\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<|\()')
 RUST_NON_CODE_RE = re.compile(
     r'//[^\n]*'
     r'|/\*.*?\*/'
@@ -43,7 +45,13 @@ RUST_NON_CODE_RE = re.compile(
     r"|'(?:\\.|[^'\\])'",
     re.DOTALL,
 )
-CFG_TEST_RE = re.compile(r'(?m)^\s*#\[cfg\(test\)\]')
+RUST_COMMENT_OR_STRING_RE = re.compile(
+    r'(//[^\n]*|/\*.*?\*/)'
+    r'|(b?r(#*)".*?"\3|b?"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\')',
+    re.DOTALL,
+)
+CFG_TEST_RE = re.compile(r'#\[\s*cfg\s*\(\s*test\s*\)\s*\]')
+PARSER_NUL_RE = re.compile(r'\\0(?![0-9])|\\x00|\\u\{0+\}|char::from\(\s*0\s*\)|NUL_SENTINEL|sentinel')
 UNSAFE_SITE_RE = re.compile(r'\bunsafe\s*(?:\{|fn\b|extern\b|impl\b|trait\b)')
 UNIMPL_SITE_RE = re.compile(r'PgError::unimplemented\b')
 # Unchecked integer .abs() heuristic: `.abs()` on non-float-looking expressions in Rust code
@@ -101,6 +109,7 @@ def _check_claude_session_links(repo_root: Path, all_files: list[str]) -> list[s
             ".rs", ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
             ".go", ".c", ".h", ".sh", ".ps1", ".md", ".toml", ".yml", ".yaml",
             ".json", ".txt", ".sql",
+            ".swift", ".java", ".rb", ".php", ".cs", ".csproj", ".gemspec",
         } and Path(rel).name not in {"Makefile", "Dockerfile", "AGENTS.md", "README"}:
             continue
         text = _read_text(repo_root / rel)
@@ -117,8 +126,8 @@ def _check_ffi_header_sync(repo_root: Path) -> dict[str, Any]:
         return {"ok": True, "header_count": 0, "rust_count": 0, "missing_in_rust": [], "missing_in_header": []}
 
     header_text = _read_text(header_path)
-    # Strip C comments so prose examples do not trigger matches.
-    header_clean = re.sub(r'/\*.*?\*/', '', header_text, flags=re.S)
+    # Strip C block and line comments so prose examples do not trigger matches.
+    header_clean = re.sub(r'//[^\n]*|/\*.*?\*/', '', header_text, flags=re.S)
     header_fns = set(HEADER_FN_RE.findall(header_clean))
 
     rust_fns: set[str] = set()
@@ -182,6 +191,9 @@ def _check_packaging_versions(repo_root: Path) -> dict[str, Any]:
     # JSON manifests
     for rel in (
         "bindings/node/package.json",
+        "bindings/wasm/package.json",
+        "bindings/testcontainers/node/package.json",
+        "bindings/php/composer.json",
         "editors/vscode/package.json",
         "plugins/pgarbor/plugin.json",
         "plugins/pgarbor/.claude-plugin/plugin.json",
@@ -189,9 +201,28 @@ def _check_packaging_versions(repo_root: Path) -> dict[str, Any]:
         p = repo_root / rel
         if p.is_file():
             try:
-                manifests[rel] = str(json.loads(_read_text(p)).get("version"))
+                val = json.loads(_read_text(p)).get("version")
+                manifests[rel] = str(val) if val is not None else None
             except json.JSONDecodeError:
                 manifests[rel] = None
+
+    # bindings/ruby/pgarbor.gemspec
+    gemspec = repo_root / "bindings/ruby/pgarbor.gemspec"
+    if gemspec.is_file():
+        m = re.search(r'''(?m)^\s*spec\.version\s*=\s*['"]([^'"]+)['"]''', _read_text(gemspec))
+        manifests["bindings/ruby/pgarbor.gemspec"] = m.group(1) if m else None
+
+    # bindings/ruby/lib/pgarbor.rb
+    ruby_lib = repo_root / "bindings/ruby/lib/pgarbor.rb"
+    if ruby_lib.is_file():
+        m = re.search(r'''(?m)^\s*VERSION\s*=\s*['"]([^'"]+)['"]''', _read_text(ruby_lib))
+        manifests["bindings/ruby/lib/pgarbor.rb"] = m.group(1) if m else None
+
+    # bindings/dotnet/PGArbor.csproj
+    csproj = repo_root / "bindings/dotnet/PGArbor.csproj"
+    if csproj.is_file():
+        m = re.search(r'<Version>\s*([^<\s]+)\s*</Version>', _read_text(csproj))
+        manifests["bindings/dotnet/PGArbor.csproj"] = m.group(1) if m else None
 
     # packaging/install.sh DEFAULT_VERSION
     install_sh = repo_root / "packaging/install.sh"
@@ -204,11 +235,21 @@ def _check_packaging_versions(repo_root: Path) -> dict[str, Any]:
     if m_pre:
         pep440 = f"{m_pre.group(1)}a{m_pre.group(2)}"
 
-    drift = sorted(
-        k
-        for k, v in manifests.items()
-        if v != (pep440 if k == "bindings/python/pyproject.toml" else canonical)
-    )
+    rubygems = canonical
+    m_rb_pre = re.fullmatch(r"([0-9]+[.][0-9]+[.][0-9]+)-pre-([0-9A-Za-z.-]+)", canonical)
+    if m_rb_pre:
+        rubygems = f"{m_rb_pre.group(1)}.pre.{m_rb_pre.group(2).replace('-', '.')}"
+    elif "-" in canonical:
+        rubygems = canonical.replace("-", ".pre.")
+
+    def _expected_version(rel: str) -> str:
+        if rel == "bindings/python/pyproject.toml":
+            return pep440
+        if rel in ("bindings/ruby/pgarbor.gemspec", "bindings/ruby/lib/pgarbor.rb"):
+            return rubygems
+        return canonical
+
+    drift = sorted(k for k, v in manifests.items() if v != _expected_version(k))
     return {
         "valid": valid,
         "canonical": canonical,
@@ -223,22 +264,136 @@ def _strip_rust_non_code(text: str) -> str:
     return RUST_NON_CODE_RE.sub(lambda m: "".join("\n" if ch == "\n" else " " for ch in m.group(0)), text)
 
 
-def _strip_cfg_test_tail(text: str) -> str:
-    m = CFG_TEST_RE.search(text)
-    return text[:m.start()] if m else text
+def _strip_rust_comments_keep_strings(text: str) -> str:
+    """Replace Rust comments with spaces while preserving strings, chars, and line numbers."""
+    def _repl(m: re.Match[str]) -> str:
+        if m.group(1) is not None:
+            return "".join("\n" if ch == "\n" else " " for ch in m.group(1))
+        return m.group(2)
+
+    return RUST_COMMENT_OR_STRING_RE.sub(_repl, text)
+
+
+def _strip_cfg_test_blocks(text: str) -> str:
+    """Blank out `#[cfg(test)]` items using brace/semicolon depth so later production code stays visible."""
+    clean = _strip_rust_non_code(text)
+    if not CFG_TEST_RE.search(clean):
+        return text
+    out = list(text)
+    n = len(clean)
+    pos = 0
+    while True:
+        m = CFG_TEST_RE.search(clean, pos)
+        if not m:
+            break
+        start = m.start()
+        idx = m.end()
+        # Skip whitespace and any stacked attributes following `#[cfg(test)]`.
+        while idx < n:
+            if clean[idx].isspace():
+                idx += 1
+            elif clean[idx:idx + 2] == "#[":
+                depth = 1
+                idx += 2
+                while idx < n and depth > 0:
+                    if clean[idx] == "[":
+                        depth += 1
+                    elif clean[idx] == "]":
+                        depth -= 1
+                    idx += 1
+            else:
+                break
+        paren = 0
+        bracket = 0
+        brace = 0
+        end = n
+        while idx < n:
+            ch = clean[idx]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "{":
+                brace += 1
+                if paren == 0 and bracket == 0 and brace == 1:
+                    idx += 1
+                    while idx < n and brace > 0:
+                        if clean[idx] == "{":
+                            brace += 1
+                        elif clean[idx] == "}":
+                            brace -= 1
+                        idx += 1
+                    # Consume optional trailing `;` after brace-initialized const/static/struct.
+                    j = idx
+                    while j < n and clean[j].isspace():
+                        j += 1
+                    if j < n and clean[j] == ";":
+                        idx = j + 1
+                    end = idx
+                    break
+            elif ch == "}":
+                brace = max(0, brace - 1)
+            elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+                end = idx + 1
+                break
+            idx += 1
+        for k in range(start, end):
+            if out[k] != "\n":
+                out[k] = " "
+        pos = end
+    return "".join(out)
+
+
+def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int] | None:
+    """Given index of `(`, return `(inner_text, index_after_close_paren)`."""
+    if open_idx < 0 or open_idx >= len(text) or text[open_idx] != "(":
+        return None
+    depth = 1
+    p = open_idx + 1
+    n = len(text)
+    while p < n and depth > 0:
+        if text[p] == "(":
+            depth += 1
+        elif text[p] == ")":
+            depth -= 1
+        p += 1
+    if depth != 0:
+        return None
+    return text[open_idx + 1:p - 1], p
 
 
 def _collect_large_functions(repo_root: Path, rust_files: list[str]) -> dict[str, int]:
-    """Collect non-test Rust functions >= LARGE_FN_LOC_LIMIT lines (file::fn -> max LOC)."""
+    """Collect non-test Rust functions >= LARGE_FN_LOC_LIMIT lines (disambiguating duplicates)."""
     large: dict[str, int] = {}
     for rel in rust_files:
         if "/tests/" in rel or rel.endswith("_test.rs"):
             continue
-        raw = _strip_cfg_test_tail(_read_text(repo_root / rel))
+        raw = _strip_cfg_test_blocks(_read_text(repo_root / rel))
         clean = _strip_rust_non_code(raw)
         n = len(clean)
+        per_file_counts: dict[str, int] = {}
         for m in RUST_FN_DEF_RE.finditer(clean):
             p = m.end() - 1
+            # Reject type-syntax forms: after optional generics `<...>`, a real fn def must have `(`.
+            if clean[p] == "<":
+                angle = 1
+                p += 1
+                while p < n and angle > 0:
+                    if clean[p] == "<":
+                        angle += 1
+                    elif clean[p] == ">":
+                        angle -= 1
+                    p += 1
+                if angle != 0:
+                    continue
+                while p < n and clean[p].isspace():
+                    p += 1
+                if p >= n or clean[p] != "(":
+                    continue
             paren = 0
             angle = 0
             body = -1
@@ -276,21 +431,69 @@ def _collect_large_functions(repo_root: Path, rust_files: list[str]) -> dict[str
             end_line = clean.count("\n", 0, q - 1) + 1
             loc = end_line - start_line + 1
             if loc >= LARGE_FN_LOC_LIMIT:
-                key = f"{rel}::{m.group(1)}"
-                large[key] = max(large.get(key, 0), loc)
+                name = m.group(1)
+                occ = per_file_counts.get(name, 0) + 1
+                per_file_counts[name] = occ
+                key = f"{rel}::{name}" if occ == 1 else f"{rel}::{name}#{occ}"
+                large[key] = loc
     return dict(sorted(large.items()))
 
 
+def _extract_allow_lints_from_body(body: str) -> list[str]:
+    lints: list[str] = []
+    for item in body.split(","):
+        lint = item.strip()
+        if not lint or ALLOW_REASON_ITEM_RE.match(lint):
+            continue
+        lints.append(lint)
+    return lints
+
+
+def _collect_allow_attrs_by_lint_text(text: str, counts: dict[str, int]) -> None:
+    clean = _strip_rust_non_code(text)
+    n = len(clean)
+    pos = 0
+    while True:
+        m = ATTR_ALLOW_START_RE.search(clean, pos)
+        if not m:
+            break
+        kind = m.group(1)
+        bracket_start = clean.index("[", m.start())
+        bdepth = 1
+        end = bracket_start + 1
+        while end < n and bdepth > 0:
+            if clean[end] == "[":
+                bdepth += 1
+            elif clean[end] == "]":
+                bdepth -= 1
+            end += 1
+        pos = end
+        if kind == "allow":
+            parsed = _extract_balanced_parens(clean, m.end() - 1)
+            if parsed is not None:
+                for lint in _extract_allow_lints_from_body(parsed[0]):
+                    counts[lint] = counts.get(lint, 0) + 1
+        else:
+            # #[cfg_attr(..., allow(...), allow(...))]
+            inner = clean[m.end() - 1:end - 1]
+            apos = 0
+            while True:
+                am = ALLOW_CALL_RE.search(inner, apos)
+                if not am:
+                    break
+                parsed = _extract_balanced_parens(inner, am.end() - 1)
+                if parsed is None:
+                    break
+                for lint in _extract_allow_lints_from_body(parsed[0]):
+                    counts[lint] = counts.get(lint, 0) + 1
+                apos = parsed[1]
+
+
 def _collect_allow_attrs_by_lint(repo_root: Path, rust_files: list[str]) -> dict[str, int]:
-    """Count `#[allow(...)]` / `#![allow(...)]` occurrences per lint name."""
+    """Count `#[allow(...)]`, `#![allow(...)]`, and `#[cfg_attr(..., allow(...))]` per lint name."""
     counts: dict[str, int] = {}
     for rel in rust_files:
-        clean = _strip_rust_non_code(_read_text(repo_root / rel))
-        for m in ALLOW_ATTR_ITEMS_RE.finditer(clean):
-            for item in m.group(1).split(","):
-                lint = item.strip()
-                if lint:
-                    counts[lint] = counts.get(lint, 0) + 1
+        _collect_allow_attrs_by_lint_text(_read_text(repo_root / rel), counts)
     return dict(sorted(counts.items()))
 
 
@@ -306,7 +509,7 @@ def _collect_guc_wiring(repo_root: Path, rust_files: list[str]) -> dict[str, int
     for rel in rust_files:
         if rel in skip_files or "/tests/" in rel or rel.endswith("_test.rs"):
             continue
-        text = _strip_cfg_test_tail(_read_text(repo_root / rel))
+        text = _strip_cfg_test_blocks(_read_text(repo_root / rel))
         for tok in quoted_re.findall(text):
             quoted_lower.add(tok.lower())
     wired = sum(1 for name in guc_names if name.lower() in quoted_lower)
@@ -316,27 +519,22 @@ def _collect_guc_wiring(repo_root: Path, rust_files: list[str]) -> dict[str, int
 def _collect_unchecked_abs(repo_root: Path, rust_files: list[str]) -> list[str]:
     """Collect non-test `.abs()` calls that are not clearly floating-point math.
 
-    Float math (e.g., `(a - b).abs()`, `x.abs()` with `f32`/`f64`/decimal literals on the line,
+    Float math (e.g., `f32`/`f64`/decimal literals on the line, trig/sqrt calls,
     or test assertions) is excluded; remaining integer/unchecked `.abs()` calls are returned as
-    `path:line:snippet` entries and ratcheted.
+    `path:line` entries and ratcheted.
     """
     hits: list[str] = []
-    float_hint_re = re.compile(r'(\d+\.\d+|\be-\d+|f32|f64|float|sqrt|sin|cos|recall|cost|penalty|scale|rel\b|diff_f|norm|dist|eps|tol)', re.I)
+    float_hint_re = re.compile(r'(\d+\.\d+|\be-\d+|f32|f64|float|sqrt|sin|cos|recall|penalty|diff_f|eps|tol)', re.I)
     for rel in rust_files:
         if "/tests/" in rel or rel.endswith("_test.rs"):
             continue
-        lines = _read_text(repo_root / rel).splitlines()
-        in_test_mod = False
-        for idx, raw in enumerate(lines, 1):
-            if re.match(r'\s*#\[cfg\(test\)\]', raw):
-                in_test_mod = True
-            if in_test_mod:
+        raw = _strip_cfg_test_blocks(_read_text(repo_root / rel))
+        clean = _strip_rust_non_code(raw)
+        for idx, (raw_line, clean_line) in enumerate(zip(raw.splitlines(), clean.splitlines()), 1):
+            if not ABS_CALL_RE.search(clean_line):
                 continue
-            code = _strip_rust_line_comment(raw)
-            if not ABS_CALL_RE.search(code):
-                continue
-            stripped = code.strip()
-            if stripped.startswith("assert") or float_hint_re.search(code):
+            code = _strip_rust_line_comment(raw_line)
+            if code.strip().startswith("assert") or float_hint_re.search(code):
                 continue
             hits.append(f"{rel}:{idx}")
     return hits
@@ -367,9 +565,8 @@ def collect_metrics(repo_root: Path) -> dict[str, Any]:
     parser_path = repo_root / "crates/pgarbor-sql/src/parser.rs"
     parser_text = _read_text(parser_path) if parser_path.is_file() else ""
     parser_loc = parser_text.count("\n") + (1 if parser_text and not parser_text.endswith("\n") else 0)
-    parser_nul_re = re.compile(r'\\0|NUL_SENTINEL|sentinel')
     parser_nul_markers = sum(
-        len(parser_nul_re.findall(_read_text(repo_root / rel)))
+        len(PARSER_NUL_RE.findall(_strip_rust_comments_keep_strings(_strip_cfg_test_blocks(_read_text(repo_root / rel)))))
         for rel in rust_files
         if rel.startswith("crates/pgarbor-sql/src/parser") and rel.endswith(".rs")
     )
@@ -607,6 +804,48 @@ def _self_test() -> int:
     assert CLAUDE_SESSION_LINK_RE.search(f"https://{host}/chat/abc123")
     assert CLAUDE_SESSION_LINK_RE.search(f"https://{host}/code/session_123")
     assert not CLAUDE_SESSION_LINK_RE.search(f"Set values in {host}/code settings")
+
+    # Brace-depth #[cfg(test)] stripping keeps production code after inline test blocks.
+    sample_rs = (
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    fn t() { let _ = \"}\"; }\n"
+        "}\n"
+        "pub fn prod() { let _ = 1; }\n"
+    )
+    stripped_rs = _strip_cfg_test_blocks(sample_rs)
+    assert "fn t()" not in stripped_rs
+    assert "pub fn prod()" in stripped_rs
+
+    # #[allow(..., reason = "...")] and #[cfg_attr(..., allow(...))] parsing.
+    allow_counts: dict[str, int] = {}
+    _collect_allow_attrs_by_lint_text(
+        '#[allow(dead_code, reason = "kept, for later")]\n'
+        '#[cfg_attr(target_family = "wasm", allow(unused_mut))]\n'
+        '#[cfg_attr(all(unix, not(miri)), allow(unused_imports), allow(unused_variables))]\n',
+        allow_counts,
+    )
+    assert allow_counts == {
+        "dead_code": 1,
+        "unused_mut": 1,
+        "unused_imports": 1,
+        "unused_variables": 1,
+    }, allow_counts
+
+    # FFI header sync regex ignores // comments and supports extended return types.
+    hdr_sample = "// int pga_commented(void);\nsize_t pga_sz(void);\nint32_t pga_i32(void);\nint64_t pga_i64(void);\nbool pga_b(void);\ndouble pga_d(void);\n"
+    hdr_clean = re.sub(r'//[^\n]*|/\*.*?\*/', '', hdr_sample, flags=re.S)
+    assert set(HEADER_FN_RE.findall(hdr_clean)) == {"pga_sz", "pga_i32", "pga_i64", "pga_b", "pga_d"}
+
+    # Parser NUL marker matcher skips comments and #[cfg(test)], matches \x00, '\u{0}', char::from(0).
+    nul_sample = (
+        "// \"\\0comment\"\n"
+        "#[cfg(test)] fn test_only() { let _ = \"\\0test\"; }\n"
+        "const A: &str = \"\\x00a\";\n"
+        "const B: char = '\\u{0}';\n"
+        "const C: char = char::from(0);\n"
+    )
+    assert len(PARSER_NUL_RE.findall(_strip_rust_comments_keep_strings(_strip_cfg_test_blocks(nul_sample)))) == 3
 
     print("check_code_health self-test: all checks passed.")
     return 0
