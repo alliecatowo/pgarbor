@@ -2211,10 +2211,17 @@ pub fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
             if norm == 0.0 {
                 return scalar(Datum::Text(a.to_text()));
             }
-            for v in &mut a.values {
-                *v = check_f32((f64::from(*v) / norm) as f32, "sparsevec")?;
+            let mut indices = Vec::with_capacity(a.indices.len());
+            let mut values = Vec::with_capacity(a.values.len());
+            for (&idx, &v) in a.indices.iter().zip(a.values.iter()) {
+                let nv = check_f32((f64::from(v) / norm) as f32, "sparsevec")?;
+                if nv != 0.0 {
+                    indices.push(idx);
+                    values.push(nv);
+                }
             }
-            a.values.retain(|&v| v != 0.0);
+            a.indices = indices;
+            a.values = values;
             scalar(Datum::Text(a.to_text()))
         }
         "sparsevec_eq" | "sparsevec_ne" | "sparsevec_lt" | "sparsevec_le" | "sparsevec_gt" | "sparsevec_ge" | "sparsevec_cmp" => {
@@ -2593,5 +2600,19 @@ mod tests {
         ] {
             assert_eq!(res.unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
         }
+    }
+
+    #[test]
+    fn sparsevec_l2_normalize_keeps_indices_aligned_on_underflow() {
+        let out = call("sparsevec_l2_normalize", &[Datum::Text("{1:1e-30,2:1e20}/5".to_string())])
+            .expect("call ok")
+            .expect("handled");
+        let Output::Scalar(Datum::Text(text)) = out else {
+            panic!("expected scalar text");
+        };
+        assert_eq!(text, "{2:1}/5");
+        let parsed = Sparsevec::parse(&text).expect("valid sparsevec");
+        assert_eq!(parsed.indices, vec![1]);
+        assert_eq!(parsed.values, vec![1.0]);
     }
 }
