@@ -178,6 +178,43 @@ impl Sampler {
         keeps(self.spec.method, cutoff, seed, (block, offset))
     }
 
+    fn prepare_block_sampler(&mut self, nblocks: u32, is_scan_start: bool) -> Result<()> {
+        match self.block_sampler.as_mut() {
+            None => {
+                let bs = match self.spec.method {
+                    SampleMethod::SystemRows => {
+                        let ntuples = self.row_limit.unwrap_or(0);
+                        BlockState::Rows(SystemRowsSampler::begin(ntuples, nblocks, self.random_seed)?)
+                    }
+                    SampleMethod::SystemTime => {
+                        let millis = self.time_limit.unwrap_or(0.0);
+                        BlockState::Time(SystemTimeSampler::begin(millis, nblocks, self.random_seed)?)
+                    }
+                    SampleMethod::Bernoulli | SampleMethod::System => {
+                        return Err(PgError::internal("percent sampling method called as block sampler"));
+                    }
+                };
+                self.block_sampler = Some(bs);
+            }
+            Some(BlockState::Rows(s)) => {
+                s.ntuples = self.row_limit.unwrap_or(0);
+                if s.probe.nblocks != nblocks {
+                    s.probe = LinearBlockProbe::new(nblocks, self.random_seed);
+                }
+            }
+            Some(BlockState::Time(s)) => {
+                s.millis = self.time_limit.unwrap_or(0.0);
+                if s.probe.nblocks != nblocks {
+                    s.probe = LinearBlockProbe::new(nblocks, self.random_seed);
+                }
+                if is_scan_start {
+                    s.start = pgarbor_common::time::Instant::now();
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Sample an already-materialized list of rows (e.g., a virtual catalog scan).
     pub fn sample_rows(&mut self, ex: &mut Executor, rows: Vec<Row>) -> Result<Vec<Row>> {
         self.start(ex)?;
@@ -210,39 +247,7 @@ impl Sampler {
                     map.entry(block).or_default().push(row);
                 }
                 let nblocks = max_block.map_or(0, |m| m.saturating_add(1));
-                match self.block_sampler.as_mut() {
-                    None => {
-                        let bs = match self.spec.method {
-                            SampleMethod::SystemRows => {
-                                let ntuples = self.row_limit.unwrap_or(0);
-                                BlockState::Rows(SystemRowsSampler::begin(ntuples, nblocks, self.random_seed)?)
-                            }
-                            SampleMethod::SystemTime => {
-                                let millis = self.time_limit.unwrap_or(0.0);
-                                BlockState::Time(SystemTimeSampler::begin(millis, nblocks, self.random_seed)?)
-                            }
-                            SampleMethod::Bernoulli | SampleMethod::System => {
-                                return Err(PgError::internal("percent sampling method called as block sampler"));
-                            }
-                        };
-                        self.block_sampler = Some(bs);
-                    }
-                    Some(BlockState::Rows(s)) => {
-                        s.ntuples = self.row_limit.unwrap_or(0);
-                        if s.probe.nblocks != nblocks {
-                            s.probe = LinearBlockProbe::new(nblocks, self.random_seed);
-                        }
-                    }
-                    Some(BlockState::Time(s)) => {
-                        s.millis = self.time_limit.unwrap_or(0.0);
-                        if s.probe.nblocks != nblocks {
-                            s.probe = LinearBlockProbe::new(nblocks, self.random_seed);
-                        }
-                    }
-                }
-                if let Some(BlockState::Time(s)) = self.block_sampler.as_mut() {
-                    s.start = pgarbor_common::time::Instant::now();
-                }
+                self.prepare_block_sampler(nblocks, true)?;
                 let mut out = Vec::new();
                 loop {
                     let next_blk = match self.block_sampler.as_mut() {
@@ -295,32 +300,19 @@ impl Sampler {
             let nblocks = max_block.map_or(0, |m| m.saturating_add(1));
             self.blocks = Some((nblocks, map));
         }
-        let Some((nblocks, map)) = self.blocks.as_ref() else {
+        let Some(nblocks) = self.blocks.as_ref().map(|(n, _)| *n) else {
             return Ok(None);
         };
-        if self.block_sampler.is_none() {
-            let bs = match self.spec.method {
-                SampleMethod::SystemRows => {
-                    let ntuples = self.row_limit.unwrap_or(0);
-                    BlockState::Rows(SystemRowsSampler::begin(ntuples, *nblocks, self.random_seed)?)
-                }
-                SampleMethod::SystemTime => {
-                    let millis = self.time_limit.unwrap_or(0.0);
-                    BlockState::Time(SystemTimeSampler::begin(millis, *nblocks, self.random_seed)?)
-                }
-                SampleMethod::Bernoulli | SampleMethod::System => {
-                    return Err(PgError::internal("percent sampling method called as block sampler"));
-                }
-            };
-            self.block_sampler = Some(bs);
-        } else if let Some(BlockState::Time(s)) = self.block_sampler.as_mut()
-            && s.probe.doneblocks == 0
-            && self.current_block.is_empty()
-        {
-            s.start = pgarbor_common::time::Instant::now();
-        }
+        let is_scan_start = self.current_block.is_empty()
+            && matches!(self.block_sampler.as_ref(), Some(BlockState::Time(s)) if s.probe.doneblocks == 0);
+        self.prepare_block_sampler(nblocks, is_scan_start)?;
+        let Some((_, map)) = self.blocks.as_ref() else {
+            return Ok(None);
+        };
+        let mut ticks = 0;
         loop {
             while let Some(rowid) = self.current_block.pop_front() {
+                ex.tick(&mut ticks)?;
                 if let Some(BlockState::Rows(s)) = self.block_sampler.as_ref()
                     && s.donetuples >= s.ntuples {
                         return Ok(None);
@@ -333,6 +325,7 @@ impl Sampler {
                     return Ok(Some((rowid, version, row)));
                 }
             }
+            ex.tick(&mut ticks)?;
             let next_blk = match self.block_sampler.as_mut() {
                 Some(BlockState::Rows(s)) => s.next_block(),
                 Some(BlockState::Time(s)) => s.next_block(),
@@ -691,6 +684,94 @@ mod tests {
             growing.reset();
             let grown_2 = growing.sample_rows(ex, large)?;
             assert_eq!(grown_2, grown_1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn sample_rows_system_time_rescan_updates_limit() -> Result<()> {
+        with_exec(|ex| {
+            let rows = make_rows((ROWS_PER_BLOCK as usize) * 2 + 3);
+            let expected = rows.len();
+            let mut st = Sampler::new(&sample_spec(SampleMethod::SystemTime, Datum::Float8(10_000.0), None));
+            assert_eq!(st.sample_rows(ex, rows.clone())?.len(), expected);
+            assert!(matches!(&st.block_sampler, Some(BlockState::Time(s)) if s.millis == 10_000.0));
+
+            st.reset();
+            st.spec = sample_spec(SampleMethod::SystemTime, Datum::Float8(0.0), None);
+            assert!(st.sample_rows(ex, rows.clone())?.is_empty());
+
+            st.reset();
+            st.spec = sample_spec(SampleMethod::SystemTime, Datum::Float8(5_000.0), None);
+            assert_eq!(st.sample_rows(ex, rows)?.len(), expected);
+            assert!(matches!(&st.block_sampler, Some(BlockState::Time(s)) if s.millis == 5_000.0));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn next_block_row_rescan_updates_limits_and_ticks() -> Result<()> {
+        with_exec(|ex| {
+            let td = TableDesc {
+                oid: 99_999,
+                schema: "public".into(),
+                name: "ts_test".into(),
+                kind: pgarbor_catalog::RelKind::Table,
+                cols: Vec::new(),
+                indexes: Vec::new(),
+                unfinished: Vec::new(),
+                checks: Vec::new(),
+                virtual_not_null: Vec::new(),
+                stored_generated: Vec::new(),
+                fks_out: Vec::new(),
+                fks_in: Vec::new(),
+                renamed_labels: None,
+                toast_target: None,
+                fill_reserve: 0,
+            };
+            let mut sr = Sampler::new(&sample_spec(SampleMethod::SystemRows, Datum::Int8(3), None));
+            sr.blocks = Some((2, BTreeMap::new()));
+            sr.start(ex)?;
+            assert!(sr.next_block_row(ex, &td)?.is_none());
+            assert!(matches!(&sr.block_sampler, Some(BlockState::Rows(s)) if s.ntuples == 3 && s.probe.nblocks == 2));
+
+            sr.reset();
+            sr.spec = sample_spec(SampleMethod::SystemRows, Datum::Int8(7), None);
+            sr.blocks = Some((4, BTreeMap::new()));
+            sr.start(ex)?;
+            assert!(sr.next_block_row(ex, &td)?.is_none());
+            assert!(matches!(&sr.block_sampler, Some(BlockState::Rows(s)) if s.ntuples == 7 && s.probe.nblocks == 4));
+
+            sr.reset();
+            sr.spec = sample_spec(SampleMethod::SystemRows, Datum::Int8(3), None);
+            sr.start(ex)?;
+            assert!(sr.next_block_row(ex, &td)?.is_none());
+            assert!(matches!(&sr.block_sampler, Some(BlockState::Rows(s)) if s.ntuples == 3 && s.probe.nblocks == 4));
+
+            let mut st = Sampler::new(&sample_spec(SampleMethod::SystemTime, Datum::Float8(10_000.0), None));
+            st.blocks = Some((2, BTreeMap::new()));
+            st.start(ex)?;
+            assert!(st.next_block_row(ex, &td)?.is_none());
+            let initial_start = match &st.block_sampler {
+                Some(BlockState::Time(s)) => {
+                    assert_eq!(s.millis, 10_000.0);
+                    s.start
+                }
+                _ => return Err(PgError::internal("expected SystemTime block sampler")),
+            };
+            // Mid-scan call must not reset start timestamp.
+            if let Some(BlockState::Time(s)) = st.block_sampler.as_mut() {
+                s.probe.doneblocks = 1;
+            }
+            st.prepare_block_sampler(2, false)?;
+            assert!(matches!(&st.block_sampler, Some(BlockState::Time(s)) if s.start == initial_start));
+
+            st.reset();
+            st.spec = sample_spec(SampleMethod::SystemTime, Datum::Float8(5_000.0), None);
+            st.blocks = Some((3, BTreeMap::new()));
+            st.start(ex)?;
+            assert!(st.next_block_row(ex, &td)?.is_none());
+            assert!(matches!(&st.block_sampler, Some(BlockState::Time(s)) if s.millis == 5_000.0 && s.probe.nblocks == 3));
             Ok(())
         })
     }
