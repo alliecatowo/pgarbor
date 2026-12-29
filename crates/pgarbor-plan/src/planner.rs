@@ -560,7 +560,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
         ScanSource::Table { .. } | ScanSource::Sample { .. } => {
             let (table, is_virtual) = match source {
                 ScanSource::Table { table, is_virtual } => (table, *is_virtual),
-                ScanSource::Sample { table, .. } => (table, false),
+                ScanSource::Sample { table, .. } => (table, table.oid < pgarbor_common::FIRST_NORMAL_OID),
                 _ => return Err(PgError::internal("not a base table scan")),
             };
             if !is_virtual && st.is_inherit_scan(lp.level, scan.rt_index) {
@@ -2192,6 +2192,15 @@ mod tests {
         let sel_out_fast = crate::explain_plan(&plan_sel_fast, &explain_opts, &session)?;
         let sel_out_slow = crate::explain_plan(&plan_sel_slow, &explain_opts, &session)?;
         assert_eq!(sel_out_fast, sel_out_slow, "SELECT VALUES EXPLAIN (VERBOSE, COSTS ON) must match identically");
+        Ok(())
+    }
+
+    #[test]
+    fn sampled_catalog_skips_relation_deps() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let bound = bind_sql(&env, "SELECT * FROM pg_class TABLESAMPLE SYSTEM(10)")?;
+        let plan = crate::plan(&bound.statement, &plan_ctx(&env))?;
+        assert!(plan.deps.relations.is_empty(), "sampled system catalog must not record catalog OID in plan.deps.relations");
         Ok(())
     }
 

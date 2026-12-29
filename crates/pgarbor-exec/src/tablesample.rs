@@ -202,30 +202,48 @@ impl Sampler {
                 }
                 let mut map: BTreeMap<u32, Vec<Row>> = BTreeMap::new();
                 let mut max_block: Option<u32> = None;
+                let mut ticks = 0;
                 for (i, row) in rows.into_iter().enumerate() {
+                    ex.tick(&mut ticks)?;
                     let block = u32::try_from((i as u64) / ROWS_PER_BLOCK).unwrap_or(u32::MAX);
                     max_block = Some(max_block.map_or(block, |m| m.max(block)));
                     map.entry(block).or_default().push(row);
                 }
                 let nblocks = max_block.map_or(0, |m| m.saturating_add(1));
-                if self.block_sampler.is_none() {
-                    let bs = match self.spec.method {
-                        SampleMethod::SystemRows => {
-                            let ntuples = self.row_limit.unwrap_or(0);
-                            BlockState::Rows(SystemRowsSampler::begin(ntuples, nblocks, self.random_seed)?)
+                match self.block_sampler.as_mut() {
+                    None => {
+                        let bs = match self.spec.method {
+                            SampleMethod::SystemRows => {
+                                let ntuples = self.row_limit.unwrap_or(0);
+                                BlockState::Rows(SystemRowsSampler::begin(ntuples, nblocks, self.random_seed)?)
+                            }
+                            SampleMethod::SystemTime => {
+                                let millis = self.time_limit.unwrap_or(0.0);
+                                BlockState::Time(SystemTimeSampler::begin(millis, nblocks, self.random_seed)?)
+                            }
+                            SampleMethod::Bernoulli | SampleMethod::System => {
+                                return Err(PgError::internal("percent sampling method called as block sampler"));
+                            }
+                        };
+                        self.block_sampler = Some(bs);
+                    }
+                    Some(BlockState::Rows(s)) => {
+                        s.ntuples = self.row_limit.unwrap_or(0);
+                        if s.probe.nblocks != nblocks {
+                            s.probe = LinearBlockProbe::new(nblocks, self.random_seed);
                         }
-                        SampleMethod::SystemTime => {
-                            let millis = self.time_limit.unwrap_or(0.0);
-                            BlockState::Time(SystemTimeSampler::begin(millis, nblocks, self.random_seed)?)
+                    }
+                    Some(BlockState::Time(s)) => {
+                        s.millis = self.time_limit.unwrap_or(0.0);
+                        if s.probe.nblocks != nblocks {
+                            s.probe = LinearBlockProbe::new(nblocks, self.random_seed);
                         }
-                        SampleMethod::Bernoulli | SampleMethod::System => {
-                            return Err(PgError::internal("percent sampling method called as block sampler"));
-                        }
-                    };
-                    self.block_sampler = Some(bs);
+                    }
+                }
+                if let Some(BlockState::Time(s)) = self.block_sampler.as_mut() {
+                    s.start = pgarbor_common::time::Instant::now();
                 }
                 let mut out = Vec::new();
-                let mut ticks = 0;
                 loop {
                     let next_blk = match self.block_sampler.as_mut() {
                         Some(BlockState::Rows(s)) => s.next_block(),
@@ -238,6 +256,7 @@ impl Sampler {
                     ex.tick(&mut ticks)?;
                     if let Some(block_rows) = map.remove(&block) {
                         for row in block_rows {
+                            ex.tick(&mut ticks)?;
                             if let Some(BlockState::Rows(s)) = self.block_sampler.as_mut()
                                 && !s.take_tuple()
                             {
@@ -294,6 +313,11 @@ impl Sampler {
                 }
             };
             self.block_sampler = Some(bs);
+        } else if let Some(BlockState::Time(s)) = self.block_sampler.as_mut()
+            && s.probe.doneblocks == 0
+            && self.current_block.is_empty()
+        {
+            s.start = pgarbor_common::time::Instant::now();
         }
         loop {
             while let Some(rowid) = self.current_block.pop_front() {
@@ -472,7 +496,6 @@ impl SystemTimeSampler {
 
     /// Reset for rescan.
     pub fn rescan(&mut self) {
-        self.start = pgarbor_common::time::Instant::now();
         self.probe.restart();
     }
 }
@@ -628,6 +651,46 @@ mod tests {
             let mut st_pos = Sampler::new(&sample_spec(SampleMethod::SystemTime, Datum::Float8(10_000.0), None));
             let st_got = st_pos.sample_rows(ex, rows.clone())?;
             assert_eq!(st_got.len(), rows.len());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn sample_rows_system_rows_rescan_updates_limit_and_nblocks() -> Result<()> {
+        with_exec(|ex| {
+            let small = make_rows((ROWS_PER_BLOCK as usize) + 5);
+            let large = make_rows((ROWS_PER_BLOCK as usize) * 4 + 5);
+
+            // Parameterized rescan with different ntuples, keeping traversal repeatable when unchanged.
+            let mut sr = Sampler::new(&sample_spec(SampleMethod::SystemRows, Datum::Int8(3), None));
+            let got_3a = sr.sample_rows(ex, small.clone())?;
+            assert_eq!(got_3a.len(), 3);
+
+            sr.reset();
+            sr.spec = sample_spec(SampleMethod::SystemRows, Datum::Int8(7), None);
+            let got_7 = sr.sample_rows(ex, small.clone())?;
+            assert_eq!(got_7.len(), 7);
+
+            sr.reset();
+            sr.spec = sample_spec(SampleMethod::SystemRows, Datum::Int8(3), None);
+            let got_3b = sr.sample_rows(ex, small.clone())?;
+            assert_eq!(got_3b, got_3a);
+
+            // Growing nblocks across rescans, including 0 -> N rows.
+            let mut growing = Sampler::new(&sample_spec(SampleMethod::SystemRows, Datum::Int8(5), None));
+            assert!(growing.sample_rows(ex, Vec::new())?.is_empty());
+
+            growing.reset();
+            let after_zero = growing.sample_rows(ex, small)?;
+            assert_eq!(after_zero.len(), 5);
+
+            growing.reset();
+            let grown_1 = growing.sample_rows(ex, large.clone())?;
+            assert_eq!(grown_1.len(), 5);
+
+            growing.reset();
+            let grown_2 = growing.sample_rows(ex, large)?;
+            assert_eq!(grown_2, grown_1);
             Ok(())
         })
     }

@@ -268,14 +268,20 @@ pub fn write_auto_conf_atomic(path: &Path, entries: &[(String, String)]) -> Resu
     Ok(())
 }
 
+/// Read `postgresql.auto.conf` from disk, returning `Ok(None)` if the file does not exist.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_auto_conf_file_if_present(path: &Path) -> Result<Option<Vec<(String, String)>>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse_auto_conf_entries(&text).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(PgError::io("read postgresql.auto.conf", &e)),
+    }
+}
+
 /// Read `postgresql.auto.conf` from disk. Returns an empty vec if the file does not exist.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_auto_conf_file(path: &Path) -> Result<Vec<(String, String)>> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => parse_auto_conf_entries(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(PgError::io("read postgresql.auto.conf", &e)),
-    }
+    read_auto_conf_file_if_present(path).map(Option::unwrap_or_default)
 }
 
 struct InnerState {
@@ -560,10 +566,11 @@ pub(crate) fn reload_server_settings_atomic(db: &Database) -> Result<()> {
 }
 
 /// Trigger a live configuration reload on `db` (equivalent to `SELECT pg_reload_conf()` / `SIGHUP`).
-/// When `auto_conf_path` is supplied and exists, its entries are validated before syncing into the
-/// database's stored `auto_conf` or reloading live settings. File sync and live install execute
-/// under a single `ServerSettings::reload_lock` acquisition so concurrent reloads cannot observe
-/// or interleave partial state.
+/// When `auto_conf_path` is supplied and present, its entries are validated before syncing into the
+/// database's stored `auto_conf` or reloading live settings. Missing files (`NotFound`) are skipped
+/// without clearing stored `auto_conf`. File sync and live install execute under a single
+/// `ServerSettings::reload_lock` acquisition so concurrent reloads cannot observe or interleave
+/// partial state.
 pub fn reload_database_config(
     db: &Database,
     #[cfg(not(target_arch = "wasm32"))] auto_conf_path: Option<&Path>,
@@ -571,9 +578,8 @@ pub fn reload_database_config(
     db.inner.server.with_reload_lock(|| -> Result<()> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = auto_conf_path
-            && path.exists()
+            && let Some(file_entries) = read_auto_conf_file_if_present(path)?
         {
-            let file_entries = read_auto_conf_file(path)?;
             validate_wal_sync_method_entries(&file_entries)?;
             db.engine().branches().alter_auto_conf(|settings| {
                 *settings = file_entries;
