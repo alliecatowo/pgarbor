@@ -26,11 +26,20 @@ pub(crate) struct Loaded {
 }
 
 impl ServerSettings {
-    /// Install already-read settings atomically.
-    pub(crate) fn install(&self, entries: Vec<(String, String)>) {
+    /// Install already-read settings atomically while holding the mutex across `f`.
+    pub(crate) fn install_with<F, R>(&self, entries: Vec<(String, String)>, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
         let entries = Arc::new(entries);
         let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
         *loaded = Loaded { generation: loaded.generation + 1, entries };
+        f()
+    }
+
+    /// Install already-read settings atomically.
+    pub(crate) fn install(&self, entries: Vec<(String, String)>) {
+        self.install_with(entries, || {});
     }
 
     /// Read what is stored (PG `ProcessConfigFile`).
@@ -133,4 +142,21 @@ const NOT_IN_FILES: &[&str] = &[
 
 fn denied(message: String) -> PgError {
     PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_with_holds_lock_across_callback() {
+        let settings = ServerSettings::default();
+        let locked_during_cb = settings.install_with(vec![("work_mem".into(), "8MB".into())], || {
+            settings.loaded.try_lock().is_err()
+        });
+        assert!(locked_during_cb);
+        let loaded = settings.current();
+        assert_eq!(loaded.generation, 1);
+        assert_eq!(loaded.entries.as_slice(), &[("work_mem".into(), "8MB".into())]);
+    }
 }

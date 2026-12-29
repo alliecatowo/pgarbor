@@ -539,12 +539,6 @@ fn validate_wal_sync_method_entries(
     }
 }
 
-/// Validate stored `auto_conf` entries for `wal_sync_method` before loading them into `db.inner.server`.
-pub(crate) fn validate_auto_conf(db: &Database) -> Result<()> {
-    let entries = db.engine().branches().auto_conf()?;
-    validate_wal_sync_method_entries(&entries).map(|_| ())
-}
-
 /// Read `auto_conf()` once, validate `wal_sync_method`, then atomically install both
 /// `ServerSettings` and the effective `wal_sync_method` (falling back to the open-time default
 /// when `wal_sync_method` has been reset/removed).
@@ -552,8 +546,9 @@ pub(crate) fn reload_server_settings_atomic(db: &Database) -> Result<()> {
     let entries = db.engine().branches().auto_conf()?;
     let effective = validate_wal_sync_method_entries(&entries)?
         .unwrap_or(db.inner.default_wal_sync_method);
-    db.inner.server.install(entries);
-    db.inner.engine.set_wal_sync_method(effective);
+    db.inner.server.install_with(entries, || {
+        db.inner.engine.set_wal_sync_method(effective);
+    });
     Ok(())
 }
 
@@ -565,20 +560,11 @@ pub fn reload_database_config(
     #[cfg(not(target_arch = "wasm32"))] auto_conf_path: Option<&Path>,
 ) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
-    let candidate_entries = if let Some(path) = auto_conf_path
+    if let Some(path) = auto_conf_path
         && path.exists()
     {
         let file_entries = read_auto_conf_file(path)?;
         validate_wal_sync_method_entries(&file_entries)?;
-        Some(file_entries)
-    } else {
-        validate_auto_conf(db)?;
-        None
-    };
-    #[cfg(target_arch = "wasm32")]
-    validate_auto_conf(db)?;
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(file_entries) = candidate_entries {
         db.engine().branches().alter_auto_conf(|settings| {
             *settings = file_entries;
         })?;
