@@ -90,4 +90,25 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn studio_assets_enforce_security_defaults() {
+        let server = include_str!("../../assets/dashboard/server.mjs");
+        assert!(server.contains(".listen(port, '127.0.0.1', done)"), "must bind loopback only");
+        assert!(server.contains("Bearer "), "must enforce Bearer token auth");
+        assert!(server.contains("req.headers.origin !== origin"), "must check Origin header");
+        assert!(server.contains("req.headers.host !== host"), "must check Host header");
+        assert!(server.contains("Content-Security-Policy"), "must set CSP header");
+        assert!(server.contains("payload.allowWrite === true"), "row edits must require explicit read-write opt-in");
+        assert!(server.contains("payload.confirm === true"), "compaction must require explicit confirmation");
+        assert!(server.contains("'agent-trace'"), "must integrate agent-trace branch diff");
+
+        let app = include_str!("../../assets/dashboard/app.jsx");
+        assert!(!app.contains("dangerouslySetInnerHTML"), "must never use dangerouslySetInnerHTML");
+        assert!(app.contains("Branch DAG"), "must include Branch DAG view");
+        assert!(app.contains("Read-only rewind preview"), "must include read-only rewind preview");
+        assert!(app.contains("Interactive Flamegraph"), "must include EXPLAIN flamegraph");
+        assert!(app.contains("Nearest neighbors"), "must include pgvector neighbor explorer");
+        assert!(app.contains("pg_stat_statements"), "must include slow-query inspector");
+    }
 }
