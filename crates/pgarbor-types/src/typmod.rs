@@ -18,7 +18,7 @@
 //!   (numeric(5,6) is VALID in PG18.)
 //! - time/timestamp(p): p < 0 → 22023 `TIMESTAMP(-1) precision must not be negative`
 //!   (`TIME(-1) WITH TIME ZONE precision must not be negative`); p > 6 → WARNING (returned, not an
-//!   error; severity Warning, SQLSTATE 01000) `TIMESTAMP(7) precision reduced to maximum allowed, 6`,
+//!   error; severity Warning, SQLSTATE 22023) `TIMESTAMP(7) precision reduced to maximum allowed, 6`,
 //!   `TIMESTAMP(7) WITH TIME ZONE precision reduced to maximum allowed, 6`, `TIME(7) precision reduced to
 //!   maximum allowed, 6`, and typmod 6 (all oracle-verified).
 //! - types without typmodin (text, int4, ...) → 42601 `type modifier is not allowed for type "text"`.
@@ -265,7 +265,7 @@ fn invalid_type_modifier() -> PgError {
 }
 
 fn typmod_warning(message: String) -> PgError {
-    PgError::new(SqlState::WARNING, message).with_severity(Severity::Warning)
+    PgError::new(SqlState::INVALID_PARAMETER_VALUE, message).with_severity(Severity::Warning)
 }
 
 /// 42601 for a type that has no typmodin.
@@ -588,7 +588,7 @@ mod tests {
         assert_eq!(w.len(), 1);
         assert_eq!(w[0].message, "TIMESTAMP(7) WITH TIME ZONE precision reduced to maximum allowed, 6");
         assert_eq!(w[0].severity, Severity::Warning);
-        assert_eq!(w[0].sqlstate, SqlState::WARNING);
+        assert_eq!(w[0].sqlstate, SqlState::INVALID_PARAMETER_VALUE);
 
         let (t, w) = typmod_in(oids::TIMESTAMP, &[7]).unwrap();
         assert_eq!(t, 6);
