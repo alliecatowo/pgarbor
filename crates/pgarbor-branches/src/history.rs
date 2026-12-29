@@ -984,6 +984,17 @@ pub fn reset(
     let generation = rec.generation.checked_add(1).ok_or_else(|| PgError::internal("branch generation overflow"))?;
 
     let previous_root = rec.data_root;
+    // Backfill snapshots created by an older version before moving the branch's fork point,
+    // otherwise their fallback in `resolve_target` (`f.seq <= snap.created_seq`) strands them.
+    if let Some(prev) = &previous_fork {
+        if new_fork.as_ref() != Some(prev) {
+            for snap in &mut rec.snapshots {
+                if snap.kind != SnapshotKind::Inherited && snap.fork.is_none() && prev.seq <= snap.created_seq {
+                    snap.fork = Some(prev.clone());
+                }
+            }
+        }
+    }
     if let Some(label) = recovery_label {
         rec.snapshots.push(NamedSnapshot {
             label: label.to_string(),
@@ -1334,6 +1345,61 @@ mod tests {
         let after = load(&kv, &feat.id);
         assert_eq!(fork_of(&after), Some((main, PageId(20))));
         assert_eq!(after.fork.map(|f| f.seq), Some(CommitSeq(4)));
+    }
+
+    #[test]
+    fn moving_fork_point_preserves_older_version_snapshots() {
+        let (mut kv, main) = setup();
+        let opts = CreateOptions::default();
+        let feat = ops::create(&mut kv, &ctx(2), "feat", &CreateSource::branch("main"), &opts).unwrap();
+        let initial_fork = feat.fork.clone().expect("fork recorded at create");
+        ops::advance_head(&mut kv, &ctx(3), &feat.id, 1, 5, PageId(15)).unwrap();
+
+        // Simulate snapshots written by an older version without a stored fork point:
+        // one taken after the fork (must keep `initial_fork`), one older than the fork
+        // (must stay `None`), and one inherited (must stay `None` so it still forks from itself).
+        let mut rec = load(&kv, &feat.id);
+        rec.snapshots.push(NamedSnapshot {
+            label: "old-after".into(),
+            root: PageId(15),
+            created_seq: CommitSeq(3),
+            created_unix_ms: 1_003,
+            kind: SnapshotKind::User,
+            fork: None,
+        });
+        rec.snapshots.push(NamedSnapshot {
+            label: "old-before".into(),
+            root: PageId(12),
+            created_seq: CommitSeq(1),
+            created_unix_ms: 1_001,
+            kind: SnapshotKind::User,
+            fork: None,
+        });
+        rec.snapshots.push(NamedSnapshot {
+            label: "old-inherited".into(),
+            root: PageId(10),
+            created_seq: CommitSeq(3),
+            created_unix_ms: 1_003,
+            kind: SnapshotKind::Inherited,
+            fork: None,
+        });
+        directory::store_record(&mut kv, &rec).unwrap();
+
+        // Advance main and reset `feat` to parent, moving `feat.fork` forward to seq 5.
+        set_main_root(&mut kv, &main, 4, 30);
+        let name = BranchRef::name("feat");
+        reset(&mut kv, &ctx(5), &name, &ResetTarget::Parent, &ResetOptions::default()).unwrap();
+        let moved = load(&kv, &feat.id);
+        assert_eq!(moved.fork.as_ref().map(|f| f.seq), Some(CommitSeq(5)));
+        assert_eq!(moved.snapshot("old-after").unwrap().fork, Some(initial_fork.clone()));
+        assert_eq!(moved.snapshot("old-before").unwrap().fork, None);
+        assert_eq!(moved.snapshot("old-inherited").unwrap().fork, None);
+
+        // Resetting back to the older snapshot must restore its original fork point.
+        reset(&mut kv, &ctx(6), &name, &ResetTarget::Snapshot("old-after".into()), &ResetOptions::default()).unwrap();
+        let restored = load(&kv, &feat.id);
+        assert_eq!(restored.data_root, PageId(15));
+        assert_eq!(restored.fork, Some(initial_fork));
     }
 
     #[test]

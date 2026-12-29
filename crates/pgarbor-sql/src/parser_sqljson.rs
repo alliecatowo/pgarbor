@@ -46,7 +46,12 @@ pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<
         return Ok(None);
     }
     let sig: Vec<TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).cloned().collect();
-    Rewriter { src }.expand(&sig).map(Some)
+    let parens = match_parens(&sig);
+    let table_factors = sig
+        .iter()
+        .any(|t| word(t).as_deref() == Some("JSON_TABLE"))
+        .then(|| compute_table_factors(&sig));
+    Rewriter { src }.expand(&sig, 0, &parens, table_factors.as_deref()).map(Some)
 }
 
 fn word(t: &TokenWithSpan) -> Option<String> {
@@ -133,9 +138,27 @@ fn close_of(toks: &[TokenWithSpan], open: usize) -> Option<usize> {
     None
 }
 
+/// For each `Token::LParen` index in `toks`, the index of its matching `Token::RParen`.
+fn match_parens(toks: &[TokenWithSpan]) -> Vec<Option<usize>> {
+    let mut close = vec![None; toks.len()];
+    let mut stack = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        match t.token {
+            Token::LParen => stack.push(i),
+            Token::RParen => {
+                if let Some(open) = stack.pop() {
+                    close[open] = Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    close
+}
+
 /// Mark CTE names with column lists in a `WITH [RECURSIVE]` clause. Their parentheses resemble
 /// function arguments, but an `AS materialized` output or table alias can follow a real call.
-fn mark_cte_names(toks: &[TokenWithSpan], with: usize, names: &mut HashSet<usize>) {
+fn mark_cte_names(toks: &[TokenWithSpan], base: usize, parens: &[Option<usize>], with: usize, names: &mut HashSet<usize>) {
     let mut c = Cursor { toks, at: with + 1 };
     c.eat("RECURSIVE");
     while matches!(c.peek(), Some(Token::Word(_))) {
@@ -143,7 +166,7 @@ fn mark_cte_names(toks: &[TokenWithSpan], with: usize, names: &mut HashSet<usize
         c.at += 1;
         let columns = matches!(c.peek(), Some(Token::LParen));
         if columns {
-            let Some(end) = close_of(toks, c.at) else { break };
+            let Some(end) = parens[base + c.at].map(|g| g - base) else { break };
             c.at = end + 1;
         }
         if !c.eat("AS") {
@@ -156,7 +179,7 @@ fn mark_cte_names(toks: &[TokenWithSpan], with: usize, names: &mut HashSet<usize
         if !matches!(c.peek(), Some(Token::LParen)) {
             break;
         }
-        let Some(end) = close_of(toks, c.at) else { break };
+        let Some(end) = parens[base + c.at].map(|g| g - base) else { break };
         if columns {
             names.insert(name);
         }
@@ -244,52 +267,75 @@ fn one_column_alias(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
     synth(Token::Word(Word { value: name.to_string(), quote_style, keyword: Keyword::NoKeyword }), like)
 }
 
-/// Whether the `USING` at `at` introduces a table list: DELETE's `DELETE FROM t USING tables` or MERGE's
-/// `MERGE INTO t USING source`. Any other USING, such as `ALTER COLUMN c TYPE t USING expr`, takes an expression.
-fn using_starts_table_list(toks: &[TokenWithSpan], at: usize) -> bool {
-    let mut depth = 0usize;
-    for j in (0..at).rev() {
-        match toks[j].token {
-            Token::RParen => depth += 1,
-            Token::LParen => depth = depth.saturating_sub(1),
-            Token::SemiColon => return false,
-            _ if depth == 0 && matches!(word(&toks[j]).as_deref(), Some("DELETE" | "MERGE")) => {
-                // The verb starts its statement, or ends the WITH clause before it.
-                return j == 0 || matches!(toks[j - 1].token, Token::RParen);
-            }
-            _ => {}
-        }
-    }
-    false
-}
+/// Precompute, for every token index `at`, whether a table of `FROM` may begin there
+/// (including as the first element of a parenthesized join, or after `DELETE`/`MERGE ... USING`).
+/// Runs in O(n) time instead of scanning backward at every token.
+fn compute_table_factors(toks: &[TokenWithSpan]) -> Vec<bool> {
+    let mut out = vec![false; toks.len()];
+    let mut from_stack: Vec<Option<bool>> = vec![None];
+    let mut dm_stack: Vec<bool> = vec![false];
+    let mut immediate_comma = false;
+    let mut prev_non_lparen_factor = false;
 
-/// Whether a table of FROM may begin at token `at`, also as the first one of a parenthesized join.
-fn starts_table_factor(toks: &[TokenWithSpan], at: usize) -> bool {
-    let from_word = |t: &TokenWithSpan| matches!(word(t).as_deref(), Some("FROM" | "JOIN" | "LATERAL"));
-    let mut i = at;
-    while i > 0 && toks[i - 1].token == Token::LParen {
-        i -= 1;
-    }
-    let Some(before_at) = i.checked_sub(1) else { return false };
-    let Some(before) = toks.get(before_at) else { return false };
-    if before.token != Token::Comma {
-        return from_word(before) || (word(before).as_deref() == Some("USING") && using_starts_table_list(toks, before_at));
-    }
-    if i == at {
-        return true;
-    }
-    // `, (`: a list of FROM, unless a SELECT list comes first going back.
-    let mut depth = 0usize;
-    for t in toks[..i - 1].iter().rev() {
-        match t.token {
-            Token::RParen => depth += 1,
-            Token::LParen => depth = depth.saturating_sub(1),
-            _ if depth == 0 && from_word(t) => return true,
-            _ if depth == 0 && word(t).as_deref() == Some("SELECT") => return false,
-            _ => {}
+    for at in 0..toks.len() {
+        out[at] = if immediate_comma { true } else { prev_non_lparen_factor };
+        match &toks[at].token {
+            Token::LParen => {
+                // Keep `prev_non_lparen_factor` across contiguous runs of `(`.
+                immediate_comma = false;
+                let cur_from = *from_stack.last().unwrap_or(&None);
+                from_stack.push(cur_from);
+                let cur_dm = *dm_stack.last().unwrap_or(&false);
+                dm_stack.push(cur_dm);
+            }
+            t => {
+                let w = word(&toks[at]);
+                if *t == Token::Comma {
+                    immediate_comma = true;
+                    prev_non_lparen_factor = from_stack.last().copied().flatten().unwrap_or(false);
+                } else {
+                    immediate_comma = false;
+                    prev_non_lparen_factor = match w.as_deref() {
+                        Some("FROM" | "JOIN" | "LATERAL") => true,
+                        Some("USING") => *dm_stack.last().unwrap_or(&false),
+                        _ => false,
+                    };
+                }
+                if *t == Token::RParen {
+                    if from_stack.len() > 1 {
+                        from_stack.pop();
+                    }
+                    if dm_stack.len() > 1 {
+                        dm_stack.pop();
+                    }
+                } else if *t == Token::SemiColon {
+                    dm_stack.fill(false);
+                } else {
+                    match w.as_deref() {
+                        Some("FROM" | "JOIN" | "LATERAL") => {
+                            if let Some(top) = from_stack.last_mut() {
+                                *top = Some(true);
+                            }
+                        }
+                        Some("SELECT") => {
+                            if let Some(top) = from_stack.last_mut() {
+                                *top = Some(false);
+                            }
+                        }
+                        Some("DELETE" | "MERGE") => {
+                            // The verb starts its statement, or ends the WITH clause before it.
+                            let ok = at == 0 || matches!(toks[at - 1].token, Token::RParen);
+                            if let Some(top) = dm_stack.last_mut() {
+                                *top = ok;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
-    false
+    out
 }
 
 /// Whether token `at` is the word `name` and not a field of that name after a period.
@@ -329,7 +375,13 @@ impl Rewriter<'_> {
         }
     }
 
-    fn expand(&mut self, toks: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
+    fn expand(
+        &mut self,
+        toks: &[TokenWithSpan],
+        base: usize,
+        parens: &[Option<usize>],
+        table_factors: Option<&[bool]>,
+    ) -> Result<Vec<TokenWithSpan>> {
         pgarbor_common::stack::check()?;
         // Not sized for all of `toks`: every level of a nest would reserve room for the levels below.
         let mut out: Vec<TokenWithSpan> = Vec::new();
@@ -339,7 +391,7 @@ impl Rewriter<'_> {
             let t = &toks[i];
             let w = word(t);
             if w.as_deref() == Some("WITH") {
-                mark_cte_names(toks, i, &mut cte_names);
+                mark_cte_names(toks, base, parens, i, &mut cte_names);
             }
             if w.as_deref() == Some("IS") {
                 if let Some((marker, used)) = is_json(&toks[i..]) {
@@ -355,36 +407,55 @@ impl Rewriter<'_> {
                     continue;
                 }
             }
-            let table_ref = starts_table_factor(toks, i);
-            let qualified = i > 0 && matches!(toks[i - 1].token, Token::Period | Token::DoubleColon);
-            // `AS name(...)` is an alias, not a call.
-            let alias = i > 0 && word(&toks[i - 1]).as_deref() == Some("AS");
-            let call = !qualified && !alias && !cte_names.contains(&i)
-                && matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen));
-            let end = if call { close_of(toks, i + 1) } else { None };
             // `WITH UNIQUE KEYS` has already renamed its constructor.
             let marked = match &t.token {
                 Token::Word(w) => w.value.strip_suffix(crate::parser::JSON_UNIQUE_KEYS_MARKER).map(str::to_ascii_uppercase),
                 _ => None,
             };
-            if let (Some(name), Some(end)) = (marked.as_deref().or(w.as_deref()), end) {
+            let candidate = marked.as_deref().or(w.as_deref());
+            let is_target = matches!(
+                candidate,
+                Some(
+                    "JSON_VALUE"
+                        | "JSON_QUERY"
+                        | "JSON_EXISTS"
+                        | "JSON_TABLE"
+                        | "JSON_ARRAY"
+                        | "JSON"
+                        | "JSON_OBJECT"
+                        | "JSON_ARRAYAGG"
+                        | "JSON_OBJECTAGG"
+                        | "JSON_SERIALIZE"
+                )
+            );
+            let qualified = i > 0 && matches!(toks[i - 1].token, Token::Period | Token::DoubleColon);
+            // `AS name(...)` is an alias, not a call.
+            let alias = i > 0 && word(&toks[i - 1]).as_deref() == Some("AS");
+            let call = is_target
+                && !qualified
+                && !alias
+                && !cte_names.contains(&i)
+                && matches!(toks.get(i + 1).map(|t| &t.token), Some(Token::LParen));
+            let end = if call { parens[base + i + 1].map(|g| g - base) } else { None };
+            if let (Some(name), Some(end)) = (candidate, end) {
                 let inner = &toks[i + 2..end];
+                let inner_base = base + i + 2;
                 let replaced = match name {
                     "JSON_VALUE" | "JSON_QUERY" | "JSON_EXISTS" => {
-                        let inner = self.expand(inner)?;
+                        let inner = self.expand(inner, inner_base, parens, table_factors)?;
                         Some(self.query_function(name, t, &inner)?)
                     }
                     // Only a table reference can be JSON_TABLE; anywhere else the grammar stops at its `(`.
-                    "JSON_TABLE" if !table_ref => {
+                    "JSON_TABLE" if !(i > 0 && table_factors.is_some_and(|tf| tf[base + i])) => {
                         let at = toks.get(i + 1).unwrap_or(t);
                         return Err(self.error_at(PgError::syntax("syntax error at or near \"(\"", None), at));
                     }
                     "JSON_TABLE" => {
-                        let inner = self.expand(inner)?;
+                        let inner = self.expand(inner, inner_base, parens, table_factors)?;
                         Some(self.table(t, &inner)?)
                     }
                     "JSON_ARRAY" if matches!(inner.first().and_then(word).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE")) => {
-                        let inner = self.expand(inner)?;
+                        let inner = self.expand(inner, inner_base, parens, table_factors)?;
                         Some(self.array_query(t, &inner)?)
                     }
                     "JSON" if inner.is_empty() => {
@@ -393,11 +464,11 @@ impl Rewriter<'_> {
                         return Err(self.error_at(PgError::syntax("syntax error at or near \")\"", None), close));
                     }
                     "JSON" => {
-                        let inner = self.expand(inner)?;
+                        let inner = self.expand(inner, inner_base, parens, table_factors)?;
                         self.constructor(t, &inner)?
                     }
                     "JSON_ARRAY" | "JSON_OBJECT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" | "JSON_SERIALIZE" => {
-                        let inner = self.expand(inner)?;
+                        let inner = self.expand(inner, inner_base, parens, table_factors)?;
                         let object = matches!(name, "JSON_OBJECT" | "JSON_OBJECTAGG");
                         let (args, output) = self.format_values(&inner, object)?;
                         let named = match output {
@@ -1016,5 +1087,42 @@ mod tests {
         let err = rewrite(&tokens, &src).err().expect("syntax error");
         assert_eq!(err.message, "syntax error at or near \")\"");
         assert_eq!(err.position, Some(13));
+    }
+
+    #[test]
+    fn wide_statement_table_factor_context_matches_sql_rules() {
+        let items = (0..500).map(|i| format!("({i})")).collect::<Vec<_>>().join(", ");
+        // Parenthesized elements after `,` in a SELECT list are not table references.
+        let select_query = format!("SELECT {items}, (JSON_TABLE('[1]', '$[*]'))");
+        let src = SourceMap::new(&select_query);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, &select_query).tokenize_with_location().expect("tokenize");
+        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        assert_eq!(err.message, "syntax error at or near \"(\"");
+
+        // Parenthesized elements after `,` in a FROM list are table references.
+        let from_query = format!(
+            "SELECT * FROM t, {items}, (JSON_TABLE('[1]', '$[*]' COLUMNS (n int PATH '$'))) AS jt"
+        );
+        let src = SourceMap::new(&from_query);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, &from_query).tokenize_with_location().expect("tokenize");
+        assert!(rewrite(&tokens, &src).is_ok());
+        let sig: Vec<_> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).cloned().collect();
+        let tf = compute_table_factors(&sig);
+        let jt_idx = sig.iter().position(|t| word(t).as_deref() == Some("JSON_TABLE")).unwrap();
+        assert!(tf[jt_idx]);
+
+        // Statement boundary clears DELETE/MERGE USING context.
+        let multi = "DELETE FROM a USING b; ALTER TABLE c ALTER COLUMN d TYPE int USING JSON_TABLE('[1]', '$')";
+        let src = SourceMap::new(multi);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, multi).tokenize_with_location().expect("tokenize");
+        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        assert_eq!(err.message, "syntax error at or near \"(\"");
+
+        // Nested SELECT inside FROM resets `, (` back to SELECT list.
+        let nested = "SELECT * FROM (SELECT 1, (JSON_TABLE('[1]', '$')))";
+        let src = SourceMap::new(nested);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, nested).tokenize_with_location().expect("tokenize");
+        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        assert_eq!(err.message, "syntax error at or near \"(\"");
     }
 }
