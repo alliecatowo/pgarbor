@@ -96,7 +96,11 @@ impl Rules {
         let mut records = Vec::new();
         for conf in lines {
             let error = |reason: &str| {
-                let message = format!("hba_file: line {}: {reason}", conf.line);
+                let message = if conf.file.is_empty() {
+                    format!("hba_file: line {}: {reason}", conf.line)
+                } else {
+                    format!("hba_file: {}: line {}: {reason}", conf.file, conf.line)
+                };
                 if reason.starts_with("unsupported") {
                     PgError::unimplemented("WIRE-18", message)
                 } else {
@@ -300,6 +304,9 @@ impl Record {
                     }
                     if val.text.is_empty() {
                         return Err("map name must not be empty");
+                    }
+                    if val.text.chars().any(|c| c == '\0' || c.is_control()) {
+                        return Err("map name must not contain control characters");
                     }
                     if map.is_some() {
                         return Err("duplicate map option");
@@ -534,6 +541,14 @@ mod tests {
         let bad = dir.path().join("bad.conf");
         std::fs::write(&bad, "include does_not_exist.conf\n").expect("write bad");
         assert!(Rules::load(&bad).is_err());
+
+        // Error in an included file preserves the included filename in the message.
+        let bad_inc = drop_in.join("30-bad.conf");
+        std::fs::write(&bad_inc, "hostssl all all all cert map=bad\x07name\n").expect("write bad inc");
+        let err = Rules::load(&main).expect_err("control char in map name must fail");
+        assert!(err.message.contains("30-bad.conf"), "got: {}", err.message);
+        assert!(err.message.contains("line 1"), "got: {}", err.message);
+        assert!(err.message.contains("control"), "got: {}", err.message);
     }
 
     #[test]

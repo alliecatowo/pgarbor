@@ -129,6 +129,15 @@ pub struct ServerConfig {
     pub auto_branch: bool,
     /// Optional post-commit callback invoked with the durable `commit_seq` after a SQL commit.
     pub on_commit: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    /// Optional Prometheus metrics registry updated by connection/auth/error paths.
+    pub metrics: Option<Arc<crate::metrics::MetricsRegistry>>,
+    /// Optional hash-chained audit log receiving auth-success and auth-failure events.
+    pub audit_log: Option<Arc<crate::audit_log::AuditLog>>,
+    /// Optional bounded connection pool gating active client sessions (`PGARBOR_POOL_*`).
+    pub pool: Option<Arc<crate::pool::ConnectionPool<crate::pool::PoolSlot>>>,
+    /// Optional branch check invoked after auth and branch resolution (e.g. disk-delta quota
+    /// returning SQLSTATE `53100` and idle-TTL activity tracking).
+    pub branch_session_check: Option<Arc<dyn Fn(&BranchId) -> Result<()> + Send + Sync>>,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -155,6 +164,10 @@ impl std::fmt::Debug for ServerConfig {
             .field("branch_routing", &self.branch_routing)
             .field("auto_branch", &self.auto_branch)
             .field("on_commit", &self.on_commit.is_some())
+            .field("metrics", &self.metrics.is_some())
+            .field("audit_log", &self.audit_log.is_some())
+            .field("pool", &self.pool.is_some())
+            .field("branch_session_check", &self.branch_session_check.is_some())
             .finish()
     }
 }
@@ -184,6 +197,10 @@ impl ServerConfig {
             branch_routing: false,
             auto_branch: false,
             on_commit: None,
+            metrics: None,
+            audit_log: None,
+            pool: None,
+            branch_session_check: None,
         }
     }
 
@@ -228,8 +245,8 @@ impl ServerConfig {
         Ok(())
     }
 
-    /// Re-read and parse the attached `pg_hba.conf` file, then atomically swap the immutable
-    /// HBA snapshot. Read/parse/validation errors leave the active policy untouched.
+    /// Re-read and parse the attached `pg_hba.conf` (and `pg_ident.conf` if attached), then
+    /// atomically swap the immutable HBA snapshot. Errors leave the active policy untouched.
     pub fn reload_hba_file(&self) -> Result<()> {
         let Some(slot) = &self.hba else {
             return Err(PgError::new(
@@ -237,8 +254,17 @@ impl ServerConfig {
                 "cannot reload pg_hba.conf: no HBA configuration is attached",
             ));
         };
-        let path = slot.read().unwrap_or_else(|e| e.into_inner()).path.clone();
-        let rules = crate::hba::Rules::load(std::path::Path::new(&path))?;
+        let (hba_path, ident_path) = {
+            let guard = slot.read().unwrap_or_else(|e| e.into_inner());
+            (guard.path.clone(), guard.ident_maps().and_then(|m| m.path()).map(str::to_owned))
+        };
+        let rules = match ident_path {
+            Some(ident) => crate::hba::Rules::load_with_ident(
+                std::path::Path::new(&hba_path),
+                std::path::Path::new(&ident),
+            )?,
+            None => crate::hba::Rules::load(std::path::Path::new(&hba_path))?,
+        };
         self.reload_hba(rules)
     }
 

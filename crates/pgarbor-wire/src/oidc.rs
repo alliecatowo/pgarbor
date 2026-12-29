@@ -14,6 +14,8 @@ use sha2::Sha256;
 type HmacSha256 = Hmac<Sha256>;
 const MAX_TOKEN_LEN: usize = 16 * 1024;
 const MAX_JSON_DEPTH: usize = 16;
+/// Maximum allowed clock-skew leeway in seconds (5 minutes).
+pub const MAX_LEEWAY_SECS: i64 = 300;
 
 /// Minimal JSON value parsed from JWT header/payload objects.
 #[derive(Clone, Debug, PartialEq)]
@@ -113,11 +115,7 @@ impl SignatureVerifier for Hs256Verifier {
         }
         let mut mac = HmacSha256::new_from_slice(&self.secret).map_err(|_| auth_error("invalid HS256 key"))?;
         mac.update(signing_input);
-        let expected = mac.finalize().into_bytes();
-        if !constant_time_eq(expected.as_slice(), signature) {
-            return Err(auth_error("JWT signature verification failed"));
-        }
-        Ok(())
+        mac.verify_slice(signature).map_err(|_| auth_error("JWT signature verification failed"))
     }
 }
 
@@ -142,14 +140,14 @@ impl OidcConfig {
             leeway_secs: 60,
             role_claim_order: vec![RoleClaim::PreferredUsername, RoleClaim::Email, RoleClaim::Sub],
             allowed_roles: None,
-            require_email_verified: false,
+            require_email_verified: true,
             require_typ_jwt: false,
         }
     }
 
-    /// Override clock-skew leeway in seconds (negative values are clamped to 0).
+    /// Override clock-skew leeway in seconds (clamped to `0..=MAX_LEEWAY_SECS`).
     pub fn with_leeway_secs(mut self, leeway_secs: i64) -> Self {
-        self.leeway_secs = leeway_secs.max(0);
+        self.leeway_secs = leeway_secs.clamp(0, MAX_LEEWAY_SECS);
         self
     }
 
@@ -228,7 +226,7 @@ impl OidcConfig {
         if !claims.aud.iter().any(|a| a == &self.audience) {
             return Err(auth_error("JWT audience (aud) mismatch"));
         }
-        let leeway = self.leeway_secs.max(0);
+        let leeway = self.leeway_secs.clamp(0, MAX_LEEWAY_SECS);
         if now_unix_secs.saturating_sub(leeway) >= claims.exp {
             return Err(auth_error("JWT has expired"));
         }
@@ -236,6 +234,11 @@ impl OidcConfig {
             && nbf > now_unix_secs.saturating_add(leeway)
         {
             return Err(auth_error("JWT is not yet valid (nbf)"));
+        }
+        if let Some(iat) = claims.iat
+            && iat > now_unix_secs.saturating_add(leeway)
+        {
+            return Err(auth_error("JWT issued-at (iat) is in the future"));
         }
         Ok(())
     }
@@ -272,14 +275,6 @@ fn auth_error(msg: &'static str) -> PgError {
 
 fn config_error(msg: &'static str) -> PgError {
     PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg)
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff = a.len() ^ b.len();
-    for i in 0..a.len().max(b.len()) {
-        diff |= usize::from(*a.get(i).unwrap_or(&0) ^ *b.get(i).unwrap_or(&0));
-    }
-    diff == 0
 }
 
 fn decode_b64url(input: &str, label: &str) -> Result<Vec<u8>> {
@@ -457,6 +452,7 @@ impl<'a> JsonParser<'a> {
                         } else {
                             u32::from(first)
                         };
+                        if code < 0x20 { return Err(()); }
                         out.push(char::from_u32(code).ok_or(())?);
                     }
                     _ => return Err(()),
@@ -611,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_exp_and_nbf_with_leeway() {
+    fn enforces_exp_nbf_future_iat_and_leeway_cap() {
         let verifier = Hs256Verifier::new(SECRET).expect("verifier");
         let cfg = base_config().with_leeway_secs(30);
         let mk = |p: String| sign_hs256(r#"{"alg":"HS256"}"#, &p, SECRET);
@@ -619,6 +615,27 @@ mod tests {
         assert!(cfg.verify_token(&mk(format!(r#"{{"iss":"https://idp.example.com","aud":"pgarbor","exp":{}}}"#, NOW - 29)), &verifier, NOW).is_ok());
         assert!(cfg.verify_token(&mk(format!(r#"{{"iss":"https://idp.example.com","aud":"pgarbor","exp":{},"nbf":{}}}"#, NOW + 600, NOW + 31)), &verifier, NOW).is_err());
         assert!(cfg.verify_token(&mk(format!(r#"{{"iss":"https://idp.example.com","aud":"pgarbor","exp":{},"nbf":{}}}"#, NOW + 600, NOW + 30)), &verifier, NOW).is_ok());
+        assert!(cfg.verify_token(&mk(format!(r#"{{"iss":"https://idp.example.com","aud":"pgarbor","exp":{},"iat":{}}}"#, NOW + 600, NOW + 31)), &verifier, NOW).is_err());
+        assert!(cfg.verify_token(&mk(format!(r#"{{"iss":"https://idp.example.com","aud":"pgarbor","exp":{},"iat":{}}}"#, NOW + 600, NOW + 30)), &verifier, NOW).is_ok());
+
+        let capped = base_config().with_leeway_secs(99_999);
+        assert_eq!(capped.leeway_secs, MAX_LEEWAY_SECS);
+        assert!(capped.verify_token(&mk(format!(r#"{{"iss":"https://idp.example.com","aud":"pgarbor","exp":{}}}"#, NOW - MAX_LEEWAY_SECS - 1)), &verifier, NOW).is_err());
+        assert!(capped.verify_token(&mk(format!(r#"{{"iss":"https://idp.example.com","aud":"pgarbor","exp":{}}}"#, NOW - MAX_LEEWAY_SECS + 1)), &verifier, NOW).is_ok());
+    }
+
+    #[test]
+    fn default_requires_email_verified_and_rejects_control_escapes() {
+        let verifier = Hs256Verifier::new(SECRET).expect("verifier");
+        let cfg = base_config();
+        assert!(cfg.require_email_verified);
+        let p = format!(r#"{{"iss":"https://idp.example.com","aud":"pgarbor","email":"bob@example.com","exp":{}}}"#, NOW + 60);
+        let claims = cfg.verify_token(&sign_hs256(r#"{"alg":"HS256"}"#, &p, SECRET), &verifier, NOW).expect("tok");
+        assert!(cfg.resolve_role(&claims).is_err());
+        for esc in [r"\u0000", r"\u0001", r"\u001f"] {
+            let bad = format!(r#"{{"iss":"https://idp.example.com","aud":"pgarbor","sub":"a{esc}b","exp":{}}}"#, NOW + 60);
+            assert!(cfg.verify_token(&sign_hs256(r#"{"alg":"HS256"}"#, &bad, SECRET), &verifier, NOW).is_err(), "esc={esc}");
+        }
     }
 
     #[test]
@@ -635,7 +652,8 @@ mod tests {
         assert_eq!(check(r#""preferred_username":"alice","email":"bob@example.com","email_verified":true,"sub":"sub-99""#).expect("r1"), "alice");
         assert_eq!(check(r#""preferred_username":"  ","email":"bob@example.com","email_verified":false,"sub":"sub-99""#).expect("r2"), "sub-99");
         assert!(check(r#""preferred_username":"mallory""#).is_err());
-        assert!(check(r#""preferred_username":"alice\u0000admin""#).is_err());
+        let nul_p = format!(r#"{{"iss":"https://idp.example.com","aud":"pgarbor","preferred_username":"alice\u0000admin","exp":{}}}"#, NOW + 60);
+        assert!(cfg.verify_token(&sign_hs256(r#"{"alg":"HS256"}"#, &nul_p, SECRET), &verifier, NOW).is_err());
     }
 
     #[test]

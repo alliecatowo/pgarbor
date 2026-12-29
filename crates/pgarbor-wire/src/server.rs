@@ -82,6 +82,16 @@ impl ServerHandle {
     pub fn reload_hba(&self) -> Result<()> {
         self.shared.config.reload_hba_file()
     }
+    /// Atomically reload the attached TLS certificate/key/CA/CRL material.
+    pub fn reload_tls(&self) -> Result<()> {
+        let Some(identity) = &self.shared.config.tls_identity else {
+            return Err(PgError::new(
+                pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
+                "cannot reload TLS: no TLS identity is configured",
+            ));
+        };
+        identity.reload()
+    }
 }
 
 impl Server {
@@ -157,6 +167,16 @@ impl Server {
     /// Atomically reload the attached `pg_hba.conf` snapshot without disrupting active sessions.
     pub fn reload_hba(&self) -> Result<()> {
         self.shared.config.reload_hba_file()
+    }
+    /// Atomically reload the attached TLS certificate/key/CA/CRL material.
+    pub fn reload_tls(&self) -> Result<()> {
+        let Some(identity) = &self.shared.config.tls_identity else {
+            return Err(PgError::new(
+                pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
+                "cannot reload TLS: no TLS identity is configured",
+            ));
+        };
+        identity.reload()
     }
 
     /// Connection URL (module docs).

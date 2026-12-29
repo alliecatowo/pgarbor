@@ -369,7 +369,22 @@ fn expand_file(
             &format!("include cycle detected for \"{}\"", target.display()),
         ));
     }
-    let contents = std::fs::read_to_string(&canon).map_err(|_| {
+    let mut file = std::fs::File::open(&canon).map_err(|_| {
+        line_error(label, caller_file, caller_line, &format!("cannot open include file \"{}\"", target.display()))
+    })?;
+    let meta = file.metadata().map_err(|_| {
+        line_error(label, caller_file, caller_line, &format!("cannot inspect include file \"{}\"", target.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(line_error(
+            label,
+            caller_file,
+            caller_line,
+            &format!("include file \"{}\" is not a regular file", target.display()),
+        ));
+    }
+    let mut contents = String::new();
+    std::io::Read::read_to_string(&mut file, &mut contents).map_err(|_| {
         line_error(label, caller_file, caller_line, &format!("cannot read UTF-8 include file \"{}\"", target.display()))
     })?;
     stack.push(canon);
@@ -456,7 +471,15 @@ fn substitute_captures(template: &str, subject: &str, m: &RegexMatch) -> Option<
 impl IdentMaps {
     /// Load and parse a `pg_ident.conf` file (expanding any `include*` directives).
     pub fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
+        let mut file = std::fs::File::open(path)
+            .map_err(|_| invalid_config("ident_file", "cannot open file"))?;
+        let meta = file.metadata()
+            .map_err(|_| invalid_config("ident_file", "cannot inspect file"))?;
+        if !meta.is_file() {
+            return Err(invalid_config("ident_file", "must be a regular file"));
+        }
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut file, &mut text)
             .map_err(|_| invalid_config("ident_file", "cannot read UTF-8 file"))?;
         Self::parse(path, &text)
     }
@@ -509,6 +532,9 @@ impl IdentEntry {
         let map_tok = unquote_token(fields[0])?;
         if map_tok.text.is_empty() {
             return Err("map name must not be empty");
+        }
+        if map_tok.text.chars().any(|c| c == '\0' || c.is_control()) {
+            return Err("map name must not contain control characters");
         }
         let sys_tok = unquote_token(fields[1])?;
         if sys_tok.text.is_empty() {
@@ -659,5 +685,17 @@ corp   admin           \"my role\" # trailing comment
         std::fs::write(&b, "include a.conf\n").expect("write b");
         let err = IdentMaps::load(&a).expect_err("cycle must fail");
         assert!(err.message.contains("cycle"), "got: {}", err.message);
+
+        // Directory include target rejected by metadata().is_file().
+        let dir_inc = dir.path().join("dir_inc.conf");
+        std::fs::write(&dir_inc, format!("include \"{}\"\n", inc_dir.display())).expect("write dir_inc");
+        let err = IdentMaps::load(&dir_inc).expect_err("directory include must fail");
+        assert!(err.message.contains("regular file"), "got: {}", err.message);
+
+        // Control chars rejected in map names.
+        let err = IdentMaps::parse(Path::new("pg_ident.conf"), "bad\tmap u r\n");
+        assert!(err.is_err());
+        let err = IdentMaps::parse(Path::new("pg_ident.conf"), "bad\x07map u r\n").expect_err("ctrl");
+        assert!(err.message.contains("control"), "got: {}", err.message);
     }
 }

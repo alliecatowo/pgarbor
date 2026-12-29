@@ -135,7 +135,14 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         if opts.auth != AuthArg::Auto || opts.clientcert.is_some() {
             return Err(CliError::refused("hba_file selects authentication; omit --auth and --clientcert"));
         }
-        cfg = cfg.with_hba(pgarbor_wire::hba::Rules::load(Path::new(path)).map_err(|e| CliError::refused(e.into_inner().message))?);
+        let rules = match setting("ident_file") {
+            Some(ident) => pgarbor_wire::hba::Rules::load_with_ident(Path::new(path), Path::new(ident)),
+            None => pgarbor_wire::hba::Rules::load(Path::new(path)),
+        }
+        .map_err(|e| CliError::refused(e.into_inner().message))?;
+        cfg = cfg.with_hba(rules);
+    } else if setting("ident_file").is_some() {
+        return Err(CliError::refused("ident_file requires hba_file"));
     }
     let hba_certs = cfg
         .hba
@@ -271,10 +278,17 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         }
     }
     let pid_file = PidFileGuard(Some(crate::pid_file::PidFile::create(&params.target.db_path, &listening(opts.port))?));
-    let metrics_port = parse_metrics_port_env()?;
-    let audit_log = open_audit_log_env()?;
-    let limits = parse_pool_and_quota_env(max_connections)?;
+    let metrics_port = crate::serve_runtime::parse_metrics_port_env()?;
+    let audit_log = crate::serve_runtime::open_audit_log_env()?;
+    let limits = crate::serve_runtime::parse_pool_and_quota_env(max_connections)?;
     let metrics_registry = metrics_port.map(|_| std::sync::Arc::new(pgarbor_wire::metrics::MetricsRegistry::new()));
+    cfg.metrics = metrics_registry.clone();
+    cfg.audit_log = audit_log.clone();
+    if let Some(ref pool_cfg) = limits.pool {
+        cfg.pool = Some(crate::serve_runtime::build_connection_pool(pool_cfg)?);
+    }
+    cfg.branch_session_check =
+        crate::serve_runtime::build_branch_session_check(&db, &limits.quota, &limits.activity_tracker);
     let repl_server = match repl_cfg {
         Some(rcfg) => {
             let srv = pgarbor_repl::ReplicationServer::start(db.clone(), rcfg)?;
@@ -305,10 +319,12 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             return Err(err.into());
         }
     };
-    if cfg.hba.is_some() {
-        let handle = server.handle();
-        db.on_config_reload(move || handle.reload_hba());
-    }
+    crate::serve_runtime::install_config_reload_hook(
+        &db,
+        server.handle(),
+        cfg.hba.is_some(),
+        cfg.tls_identity.is_some(),
+    );
     let addr = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
     let metrics_server = match (metrics_port, metrics_registry.as_ref()) {
         (Some(port), Some(reg)) => {
@@ -425,6 +441,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         let sweep_db = db.clone();
         let sweep_handle = server.handle();
         let sweep_tracker = limits.activity_tracker.clone();
+        let sweep_quota = limits.quota.clone();
         std::thread::Builder::new()
             .name("pgarbor-branch-sweep".into())
             .spawn(move || {
@@ -440,6 +457,13 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
                             if active { sweep_tracker.touch(&id.to_hyphenated(), now); }
                             active
                         });
+                        let _ = crate::serve_runtime::sweep_idle_branches(
+                            &sweep_db,
+                            &sweep_quota,
+                            &sweep_tracker,
+                            now,
+                            |id| sweep_handle.has_sessions_on_branch(&id.to_hyphenated()),
+                        );
                     }
                 }
             })
@@ -472,11 +496,11 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
                 match handle.reload_hba() {
                     Ok(()) => {
                         eprintln!("pgarbor: reloaded pg_hba.conf");
-                        audit_reload(&audit_log, &server.config().branch, &listen_label, "hba_reload", "ok");
+                        crate::serve_runtime::audit_reload(&audit_log, &server.config().branch, &listen_label, "hba_reload", "ok");
                     }
                     Err(err) => {
                         eprintln!("pgarbor: failed to reload pg_hba.conf: {err}");
-                        audit_reload(&audit_log, &server.config().branch, &listen_label, "hba_reload_failed", &err.to_string());
+                        crate::serve_runtime::audit_reload(&audit_log, &server.config().branch, &listen_label, "hba_reload_failed", &err.to_string());
                     }
                 }
             }
@@ -484,11 +508,11 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
                 match tls.reload() {
                     Ok(()) => {
                         eprintln!("pgarbor: reloaded TLS configuration");
-                        audit_reload(&audit_log, &server.config().branch, &listen_label, "tls_reload", "ok");
+                        crate::serve_runtime::audit_reload(&audit_log, &server.config().branch, &listen_label, "tls_reload", "ok");
                     }
                     Err(err) => {
                         eprintln!("pgarbor: failed to reload TLS configuration: {err}");
-                        audit_reload(&audit_log, &server.config().branch, &listen_label, "tls_reload_failed", &err.to_string());
+                        crate::serve_runtime::audit_reload(&audit_log, &server.config().branch, &listen_label, "tls_reload_failed", &err.to_string());
                     }
                 }
             }
@@ -539,6 +563,7 @@ const SERVED_SERVER_SETTINGS: &[&str] = &[
     "pgarbor.branch_ports",
     "pgarbor.replication_listen",
     "hba_file",
+    "ident_file",
     "ssl",
     "ssl_cert_file",
     "ssl_key_file",
@@ -596,175 +621,4 @@ fn command_line_settings(raw: &[String]) -> CliResult<Vec<(String, String)>> {
         out.push((name.to_string(), table.show(name)?));
     }
     Ok(out)
-}
-
-#[derive(Clone, Debug, Default)]
-struct ServePoolAndQuota {
-    pool: Option<pgarbor_wire::pool::PoolConfig>,
-    quota: pgarbor_branches::quota::QuotaPolicy,
-    activity_tracker: pgarbor_branches::quota::BranchActivityTracker,
-}
-
-fn read_optional_env_utf8(name: &str) -> CliResult<Option<String>> {
-    let Some(raw) = std::env::var_os(name) else {
-        return Ok(None);
-    };
-    raw.into_string()
-        .map(Some)
-        .map_err(|_| CliError::refused(format!("invalid {name}: must be valid UTF-8")))
-}
-
-fn parse_pool_mode_str(raw: &str) -> CliResult<Option<pgarbor_wire::pool::PoolMode>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    pgarbor_wire::pool::PoolMode::parse(trimmed)
-        .map(Some)
-        .map_err(|e| CliError::refused(format!("invalid PGARBOR_POOL_MODE \"{raw}\": {e}")))
-}
-
-fn parse_positive_u64_str(name: &str, raw: &str) -> CliResult<Option<u64>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    match trimmed.parse::<u64>() {
-        Ok(n) if n >= 1 => Ok(Some(n)),
-        _ => Err(CliError::refused(format!("invalid {name} \"{raw}\": expected positive integer >= 1"))),
-    }
-}
-
-fn parse_pool_size_str(raw: &str) -> CliResult<Option<usize>> {
-    let Some(n) = parse_positive_u64_str("PGARBOR_POOL_SIZE", raw)? else {
-        return Ok(None);
-    };
-    usize::try_from(n)
-        .map(Some)
-        .map_err(|_| CliError::refused(format!("invalid PGARBOR_POOL_SIZE \"{raw}\": value out of range")))
-}
-
-fn parse_branch_quota_mb_str(raw: &str) -> CliResult<Option<u64>> {
-    let Some(mb) = parse_positive_u64_str("PGARBOR_BRANCH_QUOTA_MB", raw)? else {
-        return Ok(None);
-    };
-    mb.checked_mul(1024 * 1024)
-        .map(Some)
-        .ok_or_else(|| CliError::refused(format!("invalid PGARBOR_BRANCH_QUOTA_MB \"{raw}\": byte size overflow")))
-}
-
-fn parse_branch_idle_ttl_secs_str(raw: &str) -> CliResult<Option<std::time::Duration>> {
-    Ok(parse_positive_u64_str("PGARBOR_BRANCH_IDLE_TTL_SECS", raw)?.map(std::time::Duration::from_secs))
-}
-
-fn parse_pool_and_quota_env(default_max_conns: usize) -> CliResult<ServePoolAndQuota> {
-    let mode = read_optional_env_utf8("PGARBOR_POOL_MODE")?.map(|s| parse_pool_mode_str(&s)).transpose()?.flatten();
-    let size = read_optional_env_utf8("PGARBOR_POOL_SIZE")?.map(|s| parse_pool_size_str(&s)).transpose()?.flatten();
-    let max_delta_bytes = read_optional_env_utf8("PGARBOR_BRANCH_QUOTA_MB")?.map(|s| parse_branch_quota_mb_str(&s)).transpose()?.flatten();
-    let idle_ttl = read_optional_env_utf8("PGARBOR_BRANCH_IDLE_TTL_SECS")?.map(|s| parse_branch_idle_ttl_secs_str(&s)).transpose()?.flatten();
-    let pool = if mode.is_some() || size.is_some() {
-        let mut cfg = pgarbor_wire::pool::PoolConfig::default();
-        if let Some(m) = mode { cfg.mode = m; }
-        cfg.max_backends = size.unwrap_or_else(|| if default_max_conns > 0 { default_max_conns } else { cfg.max_backends });
-        cfg.validate().map_err(|e| CliError::refused(e.to_string()))?;
-        Some(cfg)
-    } else {
-        None
-    };
-    Ok(ServePoolAndQuota {
-        pool,
-        quota: pgarbor_branches::quota::QuotaPolicy { max_delta_bytes, idle_ttl, exempt_branches: Vec::new() },
-        activity_tracker: pgarbor_branches::quota::BranchActivityTracker::new(),
-    })
-}
-
-fn parse_metrics_port_str(raw: &str) -> CliResult<Option<u16>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    trimmed
-        .parse::<u16>()
-        .map(Some)
-        .map_err(|_| CliError::refused(format!("invalid PGARBOR_METRICS_PORT \"{raw}\": expected port 0..=65535")))
-}
-
-fn parse_metrics_port_env() -> CliResult<Option<u16>> {
-    let Some(raw) = std::env::var_os("PGARBOR_METRICS_PORT") else {
-        return Ok(None);
-    };
-    let text = raw
-        .into_string()
-        .map_err(|_| CliError::refused("invalid PGARBOR_METRICS_PORT: must be valid UTF-8"))?;
-    parse_metrics_port_str(&text)
-}
-
-fn open_audit_log_env() -> CliResult<Option<pgarbor_wire::audit_log::AuditLog>> {
-    let Some(raw) = std::env::var_os("PGARBOR_AUDIT_LOG") else {
-        return Ok(None);
-    };
-    if raw.is_empty() {
-        return Ok(None);
-    }
-    pgarbor_wire::audit_log::AuditLog::open(std::path::Path::new(&raw))
-        .map(Some)
-        .map_err(|e| CliError::refused(e.into_inner().message))
-}
-
-fn audit_reload(
-    audit_log: &Option<pgarbor_wire::audit_log::AuditLog>,
-    branch: &str,
-    client: &str,
-    event: &str,
-    detail: &str,
-) {
-    if let Some(audit) = audit_log {
-        let _ = audit.append(pgarbor_wire::audit_log::AuditEvent {
-            event: event.into(),
-            branch: branch.into(),
-            client: client.into(),
-            detail: detail.into(),
-            ..pgarbor_wire::audit_log::AuditEvent::default()
-        });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_metrics_port_handles_empty_valid_and_invalid() {
-        assert_eq!(parse_metrics_port_str("").expect("empty"), None);
-        assert_eq!(parse_metrics_port_str("   ").expect("whitespace"), None);
-        assert_eq!(parse_metrics_port_str("9090").expect("valid"), Some(9090));
-        assert_eq!(parse_metrics_port_str("0").expect("ephemeral"), Some(0));
-        assert!(parse_metrics_port_str("70000").is_err());
-        assert!(parse_metrics_port_str("abc").is_err());
-    }
-
-    #[test]
-    fn parse_pool_and_quota_env_helpers_validate_inputs() {
-        use pgarbor_wire::pool::PoolMode;
-        assert_eq!(parse_pool_mode_str("").expect("empty"), None);
-        assert_eq!(parse_pool_mode_str("session").expect("session"), Some(PoolMode::Session));
-        assert_eq!(parse_pool_mode_str(" Transaction ").expect("txn"), Some(PoolMode::Transaction));
-        assert!(parse_pool_mode_str("bogus").is_err());
-
-        assert_eq!(parse_pool_size_str("  ").expect("empty"), None);
-        assert_eq!(parse_pool_size_str("8").expect("valid"), Some(8));
-        assert!(parse_pool_size_str("0").is_err());
-        assert!(parse_pool_size_str("-1").is_err());
-        assert!(parse_pool_size_str("abc").is_err());
-
-        assert_eq!(parse_branch_quota_mb_str("").expect("empty"), None);
-        assert_eq!(parse_branch_quota_mb_str("64").expect("valid"), Some(64 * 1024 * 1024));
-        assert!(parse_branch_quota_mb_str("0").is_err());
-        assert!(parse_branch_quota_mb_str("99999999999999999").is_err());
-
-        assert_eq!(parse_branch_idle_ttl_secs_str("").expect("empty"), None);
-        assert_eq!(parse_branch_idle_ttl_secs_str("300").expect("valid"), Some(std::time::Duration::from_secs(300)));
-        assert!(parse_branch_idle_ttl_secs_str("0").is_err());
-        assert!(parse_branch_idle_ttl_secs_str("nope").is_err());
-    }
 }

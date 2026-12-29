@@ -2,13 +2,38 @@
 //! Append-only, tamper-evident SHA-256 hash-chained JSONL audit log.
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pgarbor_common::{PgError, Result, SqlState};
 use sha2::{Digest, Sha256};
+
+/// Maximum permitted length in bytes of one serialized JSONL audit record.
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+struct FileLock<'a>(&'a File);
+
+impl<'a> FileLock<'a> {
+    fn exclusive(file: &'a File) -> Result<Self> {
+        file.lock()
+            .map(|()| Self(file))
+            .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot lock audit log: {err}")))
+    }
+
+    fn shared(file: &'a File) -> Result<Self> {
+        file.lock_shared()
+            .map(|()| Self(file))
+            .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot lock audit log: {err}")))
+    }
+}
+
+impl Drop for FileLock<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
 
 /// Genesis `prev_hash` for the first record (`seq = 1`) in a fresh audit chain.
 pub const GENESIS_PREV_HASH: &str =
@@ -90,7 +115,10 @@ impl AuditLog {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot chmod audit log to 0600: {err}")))?;
         }
-        let report = verify_chain(&path)?;
+        let report = {
+            let _lock = FileLock::exclusive(&file)?;
+            verify_chain_file(&file)?
+        };
         if !report.valid {
             return Err(PgError::new(
                 SqlState::DATA_CORRUPTED,
@@ -100,7 +128,9 @@ impl AuditLog {
                 ),
             ));
         }
-        let next_seq = report.last_seq.unwrap_or(0).saturating_add(1);
+        let next_seq = report.last_seq.unwrap_or(0).checked_add(1).ok_or_else(|| {
+            PgError::new(SqlState::INTERNAL_ERROR, "audit log sequence overflow")
+        })?;
         Ok(Self {
             path,
             inner: Mutex::new(AuditLogInner {
@@ -128,21 +158,24 @@ impl AuditLog {
     pub fn append_at(&self, ts_unix_ms: u64, event: AuditEvent) -> Result<AuditRecord> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let seq = inner.next_seq;
+        let next_seq = seq.checked_add(1).ok_or_else(|| {
+            PgError::new(SqlState::INTERNAL_ERROR, "audit log sequence overflow")
+        })?;
         let prev_hash = inner.prev_hash.clone();
         let without_hash = canonical_without_hash(seq, ts_unix_ms, &event, &prev_hash);
         let hash = compute_hash(&prev_hash, &without_hash);
         let mut line = String::with_capacity(without_hash.len() + hash.len() + 12);
         line.push_str(&without_hash[..without_hash.len() - 1]);
         let _ = writeln!(line, ",\"hash\":\"{hash}\"}}");
-        inner
-            .file
-            .write_all(line.as_bytes())
-            .and_then(|()| inner.file.flush())
-            .and_then(|()| inner.file.sync_data())
-            .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot append audit log: {err}")))?;
-        inner.next_seq = seq.checked_add(1).ok_or_else(|| {
-            PgError::new(SqlState::INTERNAL_ERROR, "audit log sequence overflow")
-        })?;
+        {
+            let mut file = &inner.file;
+            let _lock = FileLock::exclusive(file)?;
+            file.write_all(line.as_bytes())
+                .and_then(|()| file.flush())
+                .and_then(|()| file.sync_data())
+                .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot append audit log: {err}")))?;
+        }
+        inner.next_seq = next_seq;
         inner.prev_hash = hash.clone();
         Ok(AuditRecord {
             seq,
@@ -160,54 +193,75 @@ impl AuditLog {
 }
 
 /// Verify the SHA-256 hash chain, sequence continuity, canonical JSON formatting, and completeness
-/// of an audit log file.
+/// of an audit log file by streaming line-by-line with a bounded per-line buffer.
 pub fn verify_chain(path: impl AsRef<Path>) -> Result<VerifyReport> {
-    let mut file = File::open(path.as_ref())
+    let file = File::open(path.as_ref())
         .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot read audit log: {err}")))?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)
-        .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot read audit log: {err}")))?;
-    if raw.is_empty() {
-        return Ok(VerifyReport {
-            records: 0,
-            valid: true,
-            first_seq: None,
-            last_seq: None,
-            head_hash: GENESIS_PREV_HASH.to_owned(),
-            error: None,
-        });
-    }
-    let text = match std::str::from_utf8(&raw) {
-        Ok(s) => s,
-        Err(err) => {
-            return Ok(VerifyReport {
-                records: 0,
-                valid: false,
-                first_seq: None,
-                last_seq: None,
-                head_hash: GENESIS_PREV_HASH.to_owned(),
-                error: Some(format!("audit log is not valid UTF-8: {err}")),
-            });
-        }
-    };
-    if !text.ends_with('\n') {
-        return Ok(VerifyReport {
-            records: 0,
-            valid: false,
-            first_seq: None,
-            last_seq: None,
-            head_hash: GENESIS_PREV_HASH.to_owned(),
-            error: Some("truncated audit log: missing trailing newline".into()),
-        });
-    }
+    let _lock = FileLock::shared(&file)?;
+    verify_chain_file(&file)
+}
+
+fn verify_chain_file(mut file: &File) -> Result<VerifyReport> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot seek audit log: {err}")))?;
+    let mut reader = BufReader::new(file);
+    let mut line_buf = Vec::new();
     let mut expected_seq: u64 = 1;
     let mut expected_prev = GENESIS_PREV_HASH.to_owned();
     let mut first_seq = None;
     let mut last_seq = None;
     let mut count: u64 = 0;
 
-    for (idx, line) in text[..text.len() - 1].split('\n').enumerate() {
-        let line_no = idx + 1;
+    loop {
+        line_buf.clear();
+        let read = (&mut reader)
+            .take((MAX_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line_buf)
+            .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot read audit log: {err}")))?;
+        if read == 0 {
+            break;
+        }
+        let line_no = count.saturating_add(1);
+        if line_buf.len() > MAX_LINE_BYTES && !line_buf.ends_with(b"\n") {
+            return Ok(invalid_report(
+                count,
+                first_seq,
+                last_seq,
+                expected_prev,
+                format!("line {line_no}: record exceeds {MAX_LINE_BYTES} byte limit"),
+            ));
+        }
+        if !line_buf.ends_with(b"\n") {
+            return Ok(invalid_report(
+                count,
+                first_seq,
+                last_seq,
+                expected_prev,
+                "truncated audit log: missing trailing newline".into(),
+            ));
+        }
+        let raw_line = &line_buf[..line_buf.len() - 1];
+        if raw_line.len() > MAX_LINE_BYTES {
+            return Ok(invalid_report(
+                count,
+                first_seq,
+                last_seq,
+                expected_prev,
+                format!("line {line_no}: record exceeds {MAX_LINE_BYTES} byte limit"),
+            ));
+        }
+        let line = match std::str::from_utf8(raw_line) {
+            Ok(s) => s,
+            Err(err) => {
+                return Ok(invalid_report(
+                    count,
+                    first_seq,
+                    last_seq,
+                    expected_prev,
+                    format!("line {line_no}: audit log is not valid UTF-8: {err}"),
+                ));
+            }
+        };
         if line.is_empty() || line.ends_with('\r') {
             return Ok(invalid_report(
                 count,
@@ -675,5 +729,22 @@ mod tests {
         // Missing trailing newline only.
         std::fs::write(&path, orig.trim_end_matches('\n')).expect("write no nl");
         assert!(!verify_chain(&path).expect("verify no nl").valid);
+    }
+
+    #[test]
+    fn verify_chain_rejects_oversized_line_and_append_checks_seq_overflow() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("big.jsonl");
+        let oversized = "x".repeat(MAX_LINE_BYTES + 16);
+        std::fs::write(&path, format!("{oversized}\n")).expect("write big");
+        let report = verify_chain(&path).expect("verify big");
+        assert!(!report.valid);
+        assert!(report.error.as_deref().unwrap_or("").contains("byte limit"));
+
+        let ovf_path = dir.path().join("ovf.jsonl");
+        let log = AuditLog::open(&ovf_path).expect("open ovf");
+        log.inner.lock().unwrap().next_seq = u64::MAX;
+        assert!(log.append_at(1, sample_event("e", "d")).is_err());
+        assert_eq!(std::fs::metadata(&ovf_path).expect("meta").len(), 0);
     }
 }

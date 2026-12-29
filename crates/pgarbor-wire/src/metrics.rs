@@ -279,6 +279,7 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn handle_connection(mut stream: TcpStream, registry: &MetricsRegistry) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -290,7 +291,20 @@ fn handle_connection(mut stream: TcpStream, registry: &MetricsRegistry) -> io::R
             Ok(0) => break,
             Ok(n) => n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Ok(()),
+            Err(err) if matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                if buf.is_empty() {
+                    return Ok(());
+                }
+                return write_response(
+                    &mut stream,
+                    "408 Request Timeout",
+                    "text/plain; charset=utf-8",
+                    b"request timeout\n",
+                    false,
+                    None,
+                );
+            }
+            Err(err) => return Err(err),
         };
         let remaining = MAX_REQUEST_BYTES.saturating_sub(buf.len());
         if remaining == 0 {
@@ -406,7 +420,9 @@ fn write_response(
     if !head_only {
         stream.write_all(body)?;
     }
-    stream.flush()
+    stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    Ok(())
 }
 
 #[cfg(test)]

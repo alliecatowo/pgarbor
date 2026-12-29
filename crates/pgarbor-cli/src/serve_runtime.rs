@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+//! Runtime wiring helpers for `pgarbor serve`: pooler, branch disk-delta quotas, idle TTL
+//! sweeping, metrics/audit env parsing, and combined HBA+TLS config reload.
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use pgarbor::Database;
+use pgarbor_branches::options::{BranchRef, DeleteOptions};
+use pgarbor_branches::quota::{
+    check_quota, find_expired_idle, BranchActivityTracker, BranchUsage, QuotaPolicy,
+};
+use pgarbor_common::{BranchId, PgError, Result, SqlState};
+use pgarbor_wire::audit_log::{AuditEvent, AuditLog};
+use pgarbor_wire::pool::{ConnectionPool, PoolConfig, PoolMode, PoolSlot};
+use pgarbor_wire::ServerHandle;
+
+use crate::ctx::{CliError, CliResult};
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ServePoolAndQuota {
+    pub(crate) pool: Option<PoolConfig>,
+    pub(crate) quota: QuotaPolicy,
+    pub(crate) activity_tracker: BranchActivityTracker,
+}
+
+fn read_optional_env_utf8(name: &str) -> CliResult<Option<String>> {
+    let Some(raw) = std::env::var_os(name) else { return Ok(None) };
+    raw.into_string().map(Some)
+        .map_err(|_| CliError::refused(format!("invalid {name}: must be valid UTF-8")))
+}
+
+pub(crate) fn parse_pool_mode_str(raw: &str) -> CliResult<Option<PoolMode>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return Ok(None); }
+    PoolMode::parse(trimmed).map(Some)
+        .map_err(|e| CliError::refused(format!("invalid PGARBOR_POOL_MODE \"{raw}\": {e}")))
+}
+
+fn parse_positive_u64_str(name: &str, raw: &str) -> CliResult<Option<u64>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return Ok(None); }
+    match trimmed.parse::<u64>() {
+        Ok(n) if n >= 1 => Ok(Some(n)),
+        _ => Err(CliError::refused(format!("invalid {name} \"{raw}\": expected positive integer >= 1"))),
+    }
+}
+
+pub(crate) fn parse_pool_size_str(raw: &str) -> CliResult<Option<usize>> {
+    let Some(n) = parse_positive_u64_str("PGARBOR_POOL_SIZE", raw)? else { return Ok(None) };
+    usize::try_from(n).map(Some)
+        .map_err(|_| CliError::refused(format!("invalid PGARBOR_POOL_SIZE \"{raw}\": value out of range")))
+}
+
+pub(crate) fn parse_branch_quota_mb_str(raw: &str) -> CliResult<Option<u64>> {
+    let Some(mb) = parse_positive_u64_str("PGARBOR_BRANCH_QUOTA_MB", raw)? else { return Ok(None) };
+    mb.checked_mul(1024 * 1024).map(Some)
+        .ok_or_else(|| CliError::refused(format!("invalid PGARBOR_BRANCH_QUOTA_MB \"{raw}\": byte size overflow")))
+}
+
+pub(crate) fn parse_branch_idle_ttl_secs_str(raw: &str) -> CliResult<Option<Duration>> {
+    Ok(parse_positive_u64_str("PGARBOR_BRANCH_IDLE_TTL_SECS", raw)?.map(Duration::from_secs))
+}
+
+pub(crate) fn parse_pool_and_quota_env(default_max_conns: usize) -> CliResult<ServePoolAndQuota> {
+    let mode = read_optional_env_utf8("PGARBOR_POOL_MODE")?.map(|s| parse_pool_mode_str(&s)).transpose()?.flatten();
+    let size = read_optional_env_utf8("PGARBOR_POOL_SIZE")?.map(|s| parse_pool_size_str(&s)).transpose()?.flatten();
+    let max_delta_bytes = read_optional_env_utf8("PGARBOR_BRANCH_QUOTA_MB")?.map(|s| parse_branch_quota_mb_str(&s)).transpose()?.flatten();
+    let idle_ttl = read_optional_env_utf8("PGARBOR_BRANCH_IDLE_TTL_SECS")?.map(|s| parse_branch_idle_ttl_secs_str(&s)).transpose()?.flatten();
+    let pool = if mode.is_some() || size.is_some() {
+        let mut cfg = PoolConfig::default();
+        if let Some(m) = mode { cfg.mode = m; }
+        cfg.max_backends = size.unwrap_or_else(|| if default_max_conns > 0 { default_max_conns } else { cfg.max_backends });
+        cfg.validate().map_err(|e| CliError::refused(e.to_string()))?;
+        Some(cfg)
+    } else {
+        None
+    };
+    Ok(ServePoolAndQuota {
+        pool,
+        quota: QuotaPolicy { max_delta_bytes, idle_ttl, exempt_branches: Vec::new() },
+        activity_tracker: BranchActivityTracker::new(),
+    })
+}
+
+pub(crate) fn parse_metrics_port_str(raw: &str) -> CliResult<Option<u16>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() { return Ok(None); }
+    trimmed.parse::<u16>().map(Some)
+        .map_err(|_| CliError::refused(format!("invalid PGARBOR_METRICS_PORT \"{raw}\": expected port 0..=65535")))
+}
+
+pub(crate) fn parse_metrics_port_env() -> CliResult<Option<u16>> {
+    let Some(raw) = std::env::var_os("PGARBOR_METRICS_PORT") else { return Ok(None) };
+    let text = raw.into_string()
+        .map_err(|_| CliError::refused("invalid PGARBOR_METRICS_PORT: must be valid UTF-8"))?;
+    parse_metrics_port_str(&text)
+}
+
+pub(crate) fn open_audit_log_env() -> CliResult<Option<Arc<AuditLog>>> {
+    let Some(raw) = std::env::var_os("PGARBOR_AUDIT_LOG") else { return Ok(None) };
+    if raw.is_empty() { return Ok(None); }
+    AuditLog::open(Path::new(&raw)).map(Arc::new).map(Some)
+        .map_err(|e| CliError::refused(e.into_inner().message))
+}
+
+pub(crate) fn audit_reload(
+    audit_log: &Option<Arc<AuditLog>>,
+    branch: &str,
+    client: &str,
+    event: &str,
+    detail: &str,
+) {
+    if let Some(audit) = audit_log {
+        let _ = audit.append(AuditEvent {
+            event: event.into(),
+            branch: branch.into(),
+            client: client.into(),
+            detail: detail.into(),
+            ..AuditEvent::default()
+        });
+    }
+}
+
+/// Build the shared bounded [`ConnectionPool`] enforcing `PGARBOR_POOL_MODE`/`PGARBOR_POOL_SIZE`.
+pub(crate) fn build_connection_pool(cfg: &PoolConfig) -> CliResult<Arc<ConnectionPool<PoolSlot>>> {
+    let slots = (0..cfg.max_backends).map(|id| PoolSlot { id }).collect();
+    ConnectionPool::new_with_reset(cfg.clone(), slots, Some(Arc::new(|_, _| Ok(()))))
+        .map(Arc::new)
+        .map_err(|e| CliError::refused(e.to_string()))
+}
+
+/// Evaluate disk-delta quota for `branch_id`, returning `53100 DISK_FULL` for non-protected
+/// branches exceeding `policy.max_delta_bytes`.
+pub(crate) fn check_branch_quota(
+    db: &Database,
+    policy: &QuotaPolicy,
+    branch_id: &BranchId,
+    tracker: &BranchActivityTracker,
+) -> Result<()> {
+    let now = crate::humanize::now_unix_ms();
+    tracker.touch(&branch_id.to_hyphenated(), now);
+    if policy.max_delta_bytes.is_none() {
+        return Ok(());
+    }
+    let mgr = db.engine().branches();
+    let rec = mgr.get(&BranchRef::Id(*branch_id))?;
+    let protected = mgr.is_protected(branch_id)?;
+    if protected || policy.is_exempt(&rec.name) {
+        return Ok(());
+    }
+    let (spaces, _) = mgr.space()?;
+    let exclusive_bytes = spaces
+        .iter()
+        .find(|s| s.id == *branch_id)
+        .map_or(0, |s| s.exclusive_bytes);
+    let usage = BranchUsage {
+        name: rec.name,
+        exclusive_bytes,
+        last_active_unix_ms: now,
+        protected,
+    };
+    check_quota(policy, &usage).map_err(|e| e.to_pg_error())
+}
+
+/// Build the session-time hook wired into `ServerConfig::branch_session_check`.
+/// Returns `None` when neither quota nor idle TTL is configured (zero overhead when unset).
+pub(crate) fn build_branch_session_check(
+    db: &Database,
+    policy: &QuotaPolicy,
+    tracker: &BranchActivityTracker,
+) -> Option<Arc<dyn Fn(&BranchId) -> Result<()> + Send + Sync>> {
+    if policy.max_delta_bytes.is_none() && policy.idle_ttl.is_none() {
+        return None;
+    }
+    let db = db.clone();
+    let policy = policy.clone();
+    let tracker = tracker.clone();
+    Some(Arc::new(move |branch_id| check_branch_quota(&db, &policy, branch_id, &tracker)))
+}
+
+/// Soft-delete expired idle non-protected branches that have no active sessions or active children.
+pub(crate) fn sweep_idle_branches(
+    db: &Database,
+    policy: &QuotaPolicy,
+    tracker: &BranchActivityTracker,
+    now_unix_ms: u64,
+    has_active_sessions: impl Fn(&BranchId) -> bool,
+) -> Vec<String> {
+    if policy.idle_ttl.is_none() {
+        return Vec::new();
+    }
+    let mgr = db.engine().branches();
+    let Ok(active) = mgr.list(false) else {
+        return Vec::new();
+    };
+    let active_parents: BTreeSet<BranchId> = active.iter().filter_map(|r| r.parent).collect();
+    let mut usages = Vec::with_capacity(active.len());
+    let mut ids_by_name = std::collections::BTreeMap::new();
+    for rec in &active {
+        let id_str = rec.id.to_hyphenated();
+        let active_sessions = has_active_sessions(&rec.id);
+        if active_sessions {
+            tracker.touch(&id_str, now_unix_ms);
+        }
+        let is_protected = mgr.is_protected(&rec.id).unwrap_or(true);
+        let has_children = active_parents.contains(&rec.id);
+        let meta_last = mgr
+            .dx_meta(&rec.id)
+            .ok()
+            .and_then(|m| m.last_connected_unix_ms)
+            .unwrap_or(0);
+        let tracked = tracker
+            .last_active(&id_str)
+            .or_else(|| tracker.last_active(&rec.name))
+            .unwrap_or(0);
+        let last_active_unix_ms = tracked
+            .max(meta_last)
+            .max(rec.updated_unix_ms)
+            .max(rec.created_unix_ms);
+        ids_by_name.insert(rec.name.clone(), id_str);
+        usages.push(BranchUsage {
+            name: rec.name.clone(),
+            exclusive_bytes: 0,
+            last_active_unix_ms,
+            protected: is_protected || active_sessions || has_children,
+        });
+    }
+    let mut deleted = Vec::new();
+    for name in find_expired_idle(policy, &usages, now_unix_ms) {
+        if mgr
+            .delete_checked(&BranchRef::Name(name.clone()), &DeleteOptions { retain: true, allow_default: false })
+            .is_ok()
+        {
+            if let Some(id_str) = ids_by_name.get(&name) {
+                tracker.remove(id_str);
+            }
+            tracker.remove(&name);
+            deleted.push(name);
+        }
+    }
+    deleted
+}
+
+/// Register `db.on_config_reload` to reload HBA (with ident maps) and TLS together.
+pub(crate) fn install_config_reload_hook(
+    db: &Database,
+    handle: ServerHandle,
+    has_hba: bool,
+    has_tls: bool,
+) {
+    if !has_hba && !has_tls {
+        return;
+    }
+    db.on_config_reload(move || {
+        let mut errors = Vec::new();
+        if has_hba {
+            if let Err(err) = handle.reload_hba() {
+                errors.push(format!("hba: {}", err.message));
+            }
+        }
+        if has_tls {
+            if let Err(err) = handle.reload_tls() {
+                errors.push(format!("tls: {}", err.message));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("config reload failed: {}", errors.join("; ")),
+            ))
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_metrics_port_handles_empty_valid_and_invalid() {
+        assert_eq!(parse_metrics_port_str("").expect("empty"), None);
+        assert_eq!(parse_metrics_port_str("   ").expect("whitespace"), None);
+        assert_eq!(parse_metrics_port_str("9090").expect("valid"), Some(9090));
+        assert_eq!(parse_metrics_port_str("0").expect("ephemeral"), Some(0));
+        assert!(parse_metrics_port_str("70000").is_err());
+        assert!(parse_metrics_port_str("abc").is_err());
+    }
+
+    #[test]
+    fn parse_pool_and_quota_env_helpers_validate_inputs() {
+        assert_eq!(parse_pool_mode_str("").expect("empty"), None);
+        assert_eq!(parse_pool_mode_str("session").expect("session"), Some(PoolMode::Session));
+        assert_eq!(parse_pool_mode_str(" Transaction ").expect("txn"), Some(PoolMode::Transaction));
+        assert!(parse_pool_mode_str("bogus").is_err());
+
+        assert_eq!(parse_pool_size_str("  ").expect("empty"), None);
+        assert_eq!(parse_pool_size_str("8").expect("valid"), Some(8));
+        assert!(parse_pool_size_str("0").is_err());
+        assert!(parse_pool_size_str("-1").is_err());
+        assert!(parse_pool_size_str("abc").is_err());
+
+        assert_eq!(parse_branch_quota_mb_str("").expect("empty"), None);
+        assert_eq!(parse_branch_quota_mb_str("64").expect("valid"), Some(64 * 1024 * 1024));
+        assert!(parse_branch_quota_mb_str("0").is_err());
+        assert!(parse_branch_quota_mb_str("99999999999999999").is_err());
+
+        assert_eq!(parse_branch_idle_ttl_secs_str("").expect("empty"), None);
+        assert_eq!(parse_branch_idle_ttl_secs_str("300").expect("valid"), Some(Duration::from_secs(300)));
+        assert!(parse_branch_idle_ttl_secs_str("0").is_err());
+        assert!(parse_branch_idle_ttl_secs_str("nope").is_err());
+    }
+
+    #[test]
+    fn quota_check_returns_53100_for_over_quota_unprotected_branch_and_spares_main() {
+        let db = Database::in_memory().expect("db");
+        let main_id = db.engine().branches().get(&BranchRef::name("main")).expect("main").id;
+        db.create_branch("feat", "main").expect("create feat");
+        let feat_id = db.engine().branches().get(&BranchRef::name("feat")).expect("feat").id;
+        {
+            let mut s = db.session("feat", pgarbor::SessionOptions::default()).expect("session");
+            s.simple_query("CREATE TABLE big (id int, body text); INSERT INTO big SELECT g, repeat('x', 500) FROM generate_series(1, 200) g;").expect("insert");
+            s.close();
+        }
+        let policy = QuotaPolicy { max_delta_bytes: Some(1024), idle_ttl: None, exempt_branches: Vec::new() };
+        let tracker = BranchActivityTracker::new();
+        assert!(check_branch_quota(&db, &policy, &main_id, &tracker).is_ok());
+        let err = check_branch_quota(&db, &policy, &feat_id, &tracker).expect_err("feat over quota");
+        assert_eq!(err.sqlstate.code(), "53100");
+        assert!(err.message.contains("feat"), "got: {}", err.message);
+    }
+
+    #[test]
+    fn sweep_idle_branches_deletes_only_expired_unprotected_inactive_branches() {
+        let db = Database::in_memory().expect("db");
+        db.create_branch("idle-drop", "main").expect("create idle-drop");
+        db.create_branch("busy-keep", "main").expect("create busy-keep");
+        let busy_id = db.engine().branches().get(&BranchRef::name("busy-keep")).expect("busy").id;
+        let policy = QuotaPolicy {
+            max_delta_bytes: None,
+            idle_ttl: Some(Duration::from_secs(60)),
+            exempt_branches: Vec::new(),
+        };
+        let tracker = BranchActivityTracker::new();
+        let future_now = crate::humanize::now_unix_ms().saturating_add(120_000);
+        let deleted = sweep_idle_branches(&db, &policy, &tracker, future_now, |id| *id == busy_id);
+        assert_eq!(deleted, vec!["idle-drop".to_string()]);
+        let remaining: Vec<String> = db.list_branches(false).expect("list").into_iter().map(|b| b.name).collect();
+        assert!(remaining.contains(&"main".to_string()));
+        assert!(remaining.contains(&"busy-keep".to_string()));
+        assert!(!remaining.contains(&"idle-drop".to_string()));
+    }
+}
