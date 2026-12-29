@@ -158,7 +158,52 @@ const TABLE_AT_SHAPED: BuiltinProc = BuiltinProc {
 pub const TABLE_AT_OID: u32 = 9911;
 pub const TABLE_AT_SHAPED_OID: u32 = 9912;
 
+/// `pgarbor_create_branch_at(name, target)` and `pgarbor_create_branch_at(name, from_branch, target)`.
+const CREATE_BRANCH_AT: BuiltinProc = BuiltinProc {
+    oid: 9913,
+    name: "pgarbor_create_branch_at",
+    prosrc: "pgarbor_create_branch_at",
+    volatility: Volatility::Volatile,
+    nargs: 2,
+    arg_types: &[25, 25],
+    arg_names: &["name", "target"],
+    ..CURRENT_BRANCH
+};
+const CREATE_BRANCH_AT_FROM: BuiltinProc = BuiltinProc {
+    oid: 9914,
+    name: "pgarbor_create_branch_at",
+    prosrc: "pgarbor_create_branch_at",
+    volatility: Volatility::Volatile,
+    nargs: 3,
+    arg_types: &[25, 25, 25],
+    arg_names: &["name", "from_branch", "target"],
+    ..CURRENT_BRANCH
+};
+
+/// `pgarbor_rewind_branch(name, target)` and `pgarbor_rewind_branch(name, target, undo_name)`.
+const REWIND_BRANCH: BuiltinProc = BuiltinProc {
+    oid: 9915,
+    name: "pgarbor_rewind_branch",
+    prosrc: "pgarbor_rewind_branch",
+    volatility: Volatility::Volatile,
+    nargs: 2,
+    arg_types: &[25, 25],
+    arg_names: &["name", "target"],
+    ..CURRENT_BRANCH
+};
+const REWIND_BRANCH_NAMED: BuiltinProc = BuiltinProc {
+    oid: 9916,
+    name: "pgarbor_rewind_branch",
+    prosrc: "pgarbor_rewind_branch",
+    volatility: Volatility::Volatile,
+    nargs: 3,
+    arg_types: &[25, 25, 25],
+    arg_names: &["name", "target", "undo_name"],
+    ..CURRENT_BRANCH
+};
+
 pub const PGARBOR_PROCS: &[BuiltinProc] = &[
     TABLE_AT, TABLE_AT_SHAPED,
     CURRENT_BRANCH, BRANCHES, CREATE, CREATE_FROM, CREATE_AT, RENAME, DELETE, RESET, RESET_FROM, RESET_TO, SNAPSHOT,
+    CREATE_BRANCH_AT, CREATE_BRANCH_AT_FROM, REWIND_BRANCH, REWIND_BRANCH_NAMED,
 ];

@@ -667,6 +667,11 @@ impl LogicalChangeLog {
         state.scopes.get(&(branch, database)).map_or(0, |s| s.commits.len())
     }
 
+    /// Return all `(branch, database)` scopes currently retaining commit records.
+    pub fn scopes(&self) -> Vec<(BranchId, Oid)> {
+        self.lock().scopes.keys().copied().collect()
+    }
+
     /// Drop retained commits strictly before `min_restart_lsn` (`end_lsn <= min_restart_lsn`).
     /// Returns the number of evicted commit records.
     pub fn truncate_before(&self, branch: BranchId, database: Oid, min_restart_lsn: u64) -> usize {

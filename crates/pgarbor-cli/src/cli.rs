@@ -297,6 +297,9 @@ pub enum Command {
     /// Promote a streaming standby to a writable primary.
     #[command(after_help = "Examples:\n  pgarbor promote standby.pga\n  pgarbor promote --data standby.pga --no-verify")]
     Promote(crate::cmd::promote::PromoteArgs),
+    /// Stream immutable CoW page snapshots to an object store, verify, inspect, or restore.
+    #[command(after_help = "Examples:\n  pgarbor replicate app.pga --target store --once\n  pgarbor replicate app.pga --target store --interval 1000\n  pgarbor replicate verify --target store\n  pgarbor replicate restore --target store --to out.pga\n  pgarbor replicate status --target store")]
+    Replicate(crate::cmd::replicate::ReplicateArgs),
     /// Run a command with DATABASE_URL pointing at an expiring branch.
     #[command(after_help = "Examples:\n  pgarbor run --ephemeral -- npm test\n  pgarbor run --branch pr-42 --from main --expires 2d -- pytest")]
     Run(RunArgs),
@@ -1569,10 +1572,7 @@ mod tests {
         assert!(matches!(c.command, Command::Init(_)));
         let c = parse(&["serve", "x.pga", "--host", "127.0.0.1", "--port", "0", "--branch", "main"]).unwrap();
         match c.command {
-            Command::Serve(s) => {
-                assert_eq!(s.opts.port, 0);
-                assert_eq!(s.target.branch.as_deref(), Some("main"));
-            }
+            Command::Serve(s) => { assert_eq!(s.opts.port, 0); assert_eq!(s.target.branch.as_deref(), Some("main")); }
             _ => panic!("not serve"),
         }
     }

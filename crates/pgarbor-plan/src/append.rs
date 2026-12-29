@@ -11,7 +11,7 @@ use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 
 use crate::context::PlannerState;
-use crate::cost::{CPU_OPERATOR_COST, CPU_TUPLE_COST};
+use crate::cost::{cpu_operator_cost, cpu_tuple_cost};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalSetKind, ScanSource};
 use crate::ordered_append::PartitionOrder;
 use crate::partprune::{PruneMember, PruneTree};
@@ -357,12 +357,12 @@ pub(crate) fn append_cost(inputs: &[Rc<Path>], merges: bool) -> (Cost, f64) {
     // What an `Append` does with a row, as a part of `cpu_tuple_cost`.
     const SHARE: f64 = 0.5;
     let rows: f64 = inputs.iter().map(|p| p.rows).sum();
-    let total: f64 = inputs.iter().map(|p| p.cost.total).sum::<f64>() + CPU_TUPLE_COST * SHARE * rows;
+    let total: f64 = inputs.iter().map(|p| p.cost.total).sum::<f64>() + cpu_tuple_cost() * SHARE * rows;
     if !merges {
         return (Cost { startup: inputs.first().map_or(0.0, |p| p.cost.startup), total }, rows);
     }
     let streams = (inputs.len() as f64).max(2.0);
-    let compare = 2.0 * CPU_OPERATOR_COST * streams.log2();
+    let compare = 2.0 * cpu_operator_cost() * streams.log2();
     let startup = inputs.iter().map(|p| p.cost.startup).sum::<f64>() + compare * streams;
     (Cost { startup, total: total + compare * streams + compare * rows }, rows)
 }
@@ -451,7 +451,7 @@ pub(crate) fn parallel_append_cost(
     }
     let nonpartial: Vec<f64> = subpaths[..first_partial_path].iter().map(|p| p.cost.total).collect();
     cost.total += append_nonpartial_cost(&nonpartial, parallel_workers);
-    cost.total += CPU_TUPLE_COST * SHARE * rows;
+    cost.total += cpu_tuple_cost() * SHARE * rows;
     (cost, rows, disabled)
 }
 

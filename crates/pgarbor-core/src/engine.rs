@@ -574,34 +574,34 @@ impl Engine {
         }
         if self.has_logical_slots() {
             self.flush_logical_committed_checked()?;
+            self.prune_logical_change_log();
         }
         Ok(())
     }
 
+    /// Evict logical change records at or before each active slot's `restart_lsn`,
+    /// or all records for scopes with no non-invalidated slots.
+    pub fn prune_logical_change_log(&self) -> usize {
+        let mut evicted = 0usize;
+        for (branch, database) in self.logical_change_log.scopes() {
+            let cutoff = self.logical_slots.min_restart_lsn(branch, database).unwrap_or(u64::MAX);
+            evicted = evicted.saturating_add(self.logical_change_log.truncate_before(branch, database, cutoff));
+        }
+        evicted
+    }
+
+    fn invalidate_logical_branch(&self, branch: BranchId, cause: crate::logical_slots::SlotInvalidationCause) {
+        if !self.logical_slots.invalidate_branch(branch, cause, &self.logical_change_log).is_empty() {
+            self.logical_wake.notify_all();
+        }
+    }
+
     /// Shared per-engine logical change log used by executor capture and walsenders.
-    pub fn logical_change_log(&self) -> &crate::logical_changes::LogicalChangeLog {
-        &self.logical_change_log
-    }
-
-    /// Shared per-engine logical replication slot manager.
-    pub fn logical_slots(&self) -> &crate::logical_slots::LogicalSlotManager {
-        &self.logical_slots
-    }
-
-    /// Lock-free fast-path check for whether at least one logical slot exists.
-    pub fn has_logical_slots(&self) -> bool {
-        self.logical_slots.has_slots()
-    }
-
-    /// Current wakeup sequence number for waiting walsender streams.
-    pub fn logical_wake_seq(&self) -> u64 {
-        self.logical_wake.seq()
-    }
-
-    /// Wake all waiting walsender streams (after a logical commit or shutdown).
-    pub fn notify_logical_waiters(&self) {
-        self.logical_wake.notify_all();
-    }
+    pub fn logical_change_log(&self) -> &crate::logical_changes::LogicalChangeLog { &self.logical_change_log }
+    pub fn logical_slots(&self) -> &crate::logical_slots::LogicalSlotManager { &self.logical_slots }
+    pub fn has_logical_slots(&self) -> bool { self.logical_slots.has_slots() }
+    pub fn logical_wake_seq(&self) -> u64 { self.logical_wake.seq() }
+    pub fn notify_logical_waiters(&self) { self.logical_wake.notify_all(); }
 
     /// Wait up to `timeout` for a logical commit or shutdown notification.
     pub fn wait_for_logical_event(&self, seen_seq: u64, timeout: std::time::Duration) -> u64 {
@@ -633,46 +633,19 @@ impl Engine {
                 xid,
             ),
         });
+        use crate::logical_changes::LogicalChangeKind as Lck;
         match kind {
-            crate::logical_changes::LogicalChangeKind::Insert { rel_id, new_tuple } => {
-                entry.recorder.record_insert(relation, rel_id, new_tuple);
+            Lck::Insert { rel_id, new_tuple } => entry.recorder.record_insert(relation, rel_id, new_tuple),
+            Lck::Update { rel_id, old_key, old_tuple, new_tuple } => {
+                entry.recorder.record_update(relation, rel_id, old_key, old_tuple, new_tuple)
             }
-            crate::logical_changes::LogicalChangeKind::Update {
-                rel_id,
-                old_key,
-                old_tuple,
-                new_tuple,
-            } => {
-                entry.recorder.record_update(relation, rel_id, old_key, old_tuple, new_tuple);
+            Lck::Delete { rel_id, old_key, old_tuple } => entry.recorder.record_delete(relation, rel_id, old_key, old_tuple),
+            Lck::Truncate { rel_ids, cascade, restart_identity } => {
+                entry.recorder.record_truncate(relation.into_iter().collect(), rel_ids, cascade, restart_identity)
             }
-            crate::logical_changes::LogicalChangeKind::Delete {
-                rel_id,
-                old_key,
-                old_tuple,
-            } => {
-                entry.recorder.record_delete(relation, rel_id, old_key, old_tuple);
-            }
-            crate::logical_changes::LogicalChangeKind::Truncate {
-                rel_ids,
-                cascade,
-                restart_identity,
-            } => {
-                let rels = relation.into_iter().collect();
-                entry.recorder.record_truncate(rels, rel_ids, cascade, restart_identity);
-            }
-            crate::logical_changes::LogicalChangeKind::Relation(rel) => {
-                entry.recorder.record_relation(rel);
-            }
-            crate::logical_changes::LogicalChangeKind::Message {
-                transactional,
-                prefix,
-                content,
-            } => {
-                entry.recorder.record_message(transactional, prefix, content);
-            }
-            crate::logical_changes::LogicalChangeKind::Origin(meta) => {
-                entry.recorder.set_origin(Some(meta));
-            }
+            Lck::Relation(rel) => { entry.recorder.record_relation(rel); }
+            Lck::Message { transactional, prefix, content } => entry.recorder.record_message(transactional, prefix, content),
+            Lck::Origin(meta) => entry.recorder.set_origin(Some(meta)),
         }
     }
 
@@ -754,6 +727,7 @@ impl Engine {
             }
         }
         if appended {
+            self.prune_logical_change_log();
             self.logical_wake.notify_all();
         }
         match first_err {
@@ -1150,6 +1124,8 @@ impl Engine {
         let tomb = self.write_flushed(&mut seqs, &[&by_id], |dir, ctx| ops::delete(dir, ctx, &by_id, opts))?;
         self.terminate_sessions(&others);
         self.forget_branch_caches(&mut seqs, &rec.id);
+        drop(seqs);
+        self.invalidate_logical_branch(rec.id, crate::logical_slots::SlotInvalidationCause::BranchDeleted);
         Ok(tomb)
     }
 
@@ -1181,6 +1157,8 @@ impl Engine {
         let report = self.write_flushed(&mut seqs, &flush, |dir, ctx| history::reset(dir, ctx, &by_id, target, opts))?;
         self.terminate_sessions(&others);
         self.forget_branch_caches(&mut seqs, &rec.id);
+        drop(seqs);
+        self.invalidate_logical_branch(rec.id, crate::logical_slots::SlotInvalidationCause::BranchReset);
         Ok(report)
     }
 
@@ -1193,7 +1171,11 @@ impl Engine {
 
     /// Purge tombstones (no session can be bound to a deleted branch, so no check is needed).
     pub fn purge_deleted(&self, filter: &PurgeFilter) -> Result<Vec<BranchId>> {
-        self.branches.purge_deleted(filter)
+        let purged = self.branches.purge_deleted(filter)?;
+        for &id in &purged {
+            self.invalidate_logical_branch(id, crate::logical_slots::SlotInvalidationCause::BranchDeleted);
+        }
+        Ok(purged)
     }
 
     /// Compact the file (module docs). Excludes concurrent reclaim passes and invalidates any
@@ -1328,6 +1310,8 @@ impl Engine {
         w.commit()?;
         self.terminate_sessions(&others);
         self.forget_branch_caches(&mut seqs, &rec.id);
+        drop(seqs);
+        self.invalidate_logical_branch(rec.id, crate::logical_slots::SlotInvalidationCause::BranchReset);
         Ok(res)
     }
 

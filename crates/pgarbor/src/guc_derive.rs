@@ -125,6 +125,14 @@ pub fn plan_options(g: &GucTable) -> Result<PlanOptions> {
         constraint_exclusion: ConstraintExclusion::named(&g.show("constraint_exclusion")?),
         work_mem: int_setting(g, "work_mem")? as f64 * 1024.0,
         hash_mem: int_setting(g, "work_mem")? as f64 * 1024.0 * g.show("hash_mem_multiplier")?.parse::<f64>().unwrap_or(2.0),
+        cost: pgarbor_plan::context::CostParams {
+            seq_page_cost: real_setting(g, "seq_page_cost")?,
+            random_page_cost: real_setting(g, "random_page_cost")?,
+            effective_cache_size: int_setting(g, "effective_cache_size")? as f64,
+            cpu_tuple_cost: real_setting(g, "cpu_tuple_cost")?,
+            cpu_index_tuple_cost: real_setting(g, "cpu_index_tuple_cost")?,
+            cpu_operator_cost: real_setting(g, "cpu_operator_cost")?,
+        },
         io_config: io_config(g)?,
         ..PlanOptions::default()
     })
@@ -212,6 +220,14 @@ pub(crate) fn int_setting(g: &GucTable, name: &str) -> Result<i64> {
     let def = def_of(name)?;
     let text = g.show(name)?;
     guc_value::parse_int(def, &text)
+}
+
+fn real_setting(g: &GucTable, name: &str) -> Result<f64> {
+    let text = g.show(name)?;
+    match text.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => Ok(v),
+        _ => Err(stored_error(name, &text)),
+    }
 }
 
 /// `transform_null_equals`: whether `expr = NULL` means `expr IS NULL` (binder).
@@ -373,10 +389,33 @@ mod tests {
         let g = GucTable::new(true);
         let po = plan_options(&g).unwrap();
         assert_eq!(po.enable_seqscan, PlanOptions::default().enable_seqscan);
+        assert_eq!(po.cost, pgarbor_plan::context::CostParams::DEFAULT);
         assert_eq!(idle_in_transaction_timeout_ms(&g).unwrap(), 0);
         let limits = wait_limits(&g, Instant::now()).unwrap();
         assert_eq!(limits.lock_timeout_ms, 0);
         assert_eq!(limits.deadlock_timeout_ms, 1000);
         assert!(limits.statement_deadline.is_none());
+    }
+
+    #[test]
+    fn custom_cost_gucs_populate_plan_options() {
+        let g = GucTable::new(true);
+        for (name, val) in [
+            ("seq_page_cost", "2.5"),
+            ("random_page_cost", "1.1"),
+            ("effective_cache_size", "64kB"),
+            ("cpu_tuple_cost", "0.02"),
+            ("cpu_index_tuple_cost", "0.009"),
+            ("cpu_operator_cost", "0.004"),
+        ] {
+            g.set(name, &[val.to_string()], crate::guc::GucScope::Session).unwrap();
+        }
+        let po = plan_options(&g).unwrap();
+        assert_eq!(po.cost.seq_page_cost, 2.5);
+        assert_eq!(po.cost.random_page_cost, 1.1);
+        assert_eq!(po.cost.effective_cache_size, 8.0);
+        assert_eq!(po.cost.cpu_tuple_cost, 0.02);
+        assert_eq!(po.cost.cpu_index_tuple_cost, 0.009);
+        assert_eq!(po.cost.cpu_operator_cost, 0.004);
     }
 }

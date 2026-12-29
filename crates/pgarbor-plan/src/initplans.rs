@@ -4,7 +4,7 @@
 use pgarbor_sql::ir::SubLinkKind;
 
 use crate::context::PlannerState;
-use crate::cost::{CPU_OPERATOR_COST, CPU_TUPLE_COST};
+use crate::cost::{cpu_operator_cost, cpu_tuple_cost};
 use crate::plan::{CteBodyPlan, Estimate, PlanNode};
 
 /// Iterations PostgreSQL expects of a recursive query.
@@ -18,7 +18,7 @@ pub(crate) fn worktable_rows(seed: f64) -> f64 {
 /// The estimate of `non_recursive UNION [ALL] recursive`.
 pub(crate) fn recursive_union(non_recursive: &Estimate, recursive: &Estimate) -> Estimate {
     let rows = non_recursive.rows + RECURSIONS * recursive.rows;
-    let total_cost = non_recursive.total_cost + RECURSIONS * recursive.total_cost + CPU_TUPLE_COST * rows;
+    let total_cost = non_recursive.total_cost + RECURSIONS * recursive.total_cost + cpu_tuple_cost() * rows;
     Estimate { startup_cost: non_recursive.startup_cost, total_cost, rows, width: non_recursive.width.max(recursive.width) }
 }
 
@@ -33,7 +33,7 @@ pub(crate) fn cte_estimate(body: &CteBodyPlan) -> Estimate {
 /// filled once, before the first row is tested.
 pub(crate) fn note_subplan(st: &mut PlannerState, kind: SubLinkKind, hashed: bool, plan: &Estimate) {
     st.initplan_cost += match kind {
-        SubLinkKind::Any | SubLinkKind::All if hashed => plan.total_cost + CPU_OPERATOR_COST * plan.rows,
+        SubLinkKind::Any | SubLinkKind::All if hashed => plan.total_cost + cpu_operator_cost() * plan.rows,
         SubLinkKind::Any | SubLinkKind::All => 0.0,
         SubLinkKind::Exists => plan.startup_cost + (plan.total_cost - plan.startup_cost) / plan.rows.max(1.0),
         _ => plan.total_cost,

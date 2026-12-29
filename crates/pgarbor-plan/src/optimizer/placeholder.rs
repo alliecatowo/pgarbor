@@ -184,7 +184,7 @@ impl Problem {
     /// What it costs to compute for one row of `relids` the values that the rows of `inputs` do not have.
     pub(super) fn computed_cost(&self, st: &PlannerState, relids: Relids, inputs: &[Relids]) -> f64 {
         let own = self.passed_on(relids).filter(|c| !inputs.iter().any(|i| c.at.within(*i)));
-        own.map(|c| crate::qual_order::per_row(st.ctx.env, &st.subplans, &c.expr)).sum::<f64>() * crate::cost::CPU_OPERATOR_COST
+        own.map(|c| crate::qual_order::per_row(st.ctx.env, &st.subplans, &c.expr)).sum::<f64>() * crate::cost::cpu_operator_cost()
     }
 
     /// The values computed from rows of `outer` and of `above`, the outer rows that a join of `outer` depends on (PG

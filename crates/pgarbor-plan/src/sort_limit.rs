@@ -36,7 +36,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::append::{append, Shape};
 use crate::context::PlannerState;
-use crate::cost::CPU_OPERATOR_COST;
+use crate::cost::cpu_operator_cost;
 use crate::logical::{LogicalBindCtes, LogicalDistinct, LogicalLimit, LogicalNode, LogicalPlan, LogicalProject, LogicalSetKind, LogicalSetOp, LogicalSort};
 use crate::paths::{Goal, Path, Rel};
 use crate::plan::{DistinctNode, DistinctStrategy, LimitNode, NodeKind, PlanNode, SortKeySpec, SortNode};
@@ -498,7 +498,7 @@ fn distinct_node(st: &mut PlannerState, input: PlanNode, strategy: DistinctStrat
 
 /// The first row of each run of equal ones (PG `create_upper_unique_path`).
 fn unique(st: &PlannerState, input: &Path, keys: usize, groups: f64, made: Made) -> Path {
-    let cost = Cost { total: input.cost.total + CPU_OPERATOR_COST * input.rows * keys as f64, ..input.cost };
+    let cost = Cost { total: input.cost.total + cpu_operator_cost() * input.rows * keys as f64, ..input.cost };
     let path = input.above(st, cost, move |st, input| Ok(distinct_node(st, input, DistinctStrategy::Sorted, &made)));
     Path { rows: groups, ..path }
 }
@@ -508,7 +508,7 @@ fn hashed(st: &PlannerState, input: &Path, exprs: &[BoundExpr], keys: usize, gro
     // PG `create_agg_path` (`pathnode.c:3442-3444`): add target-list evaluation cost per output row.
     let tlist_per_row: f64 = exprs
         .iter()
-        .map(|e| crate::qual_order::per_row(st.ctx.env, &st.subplans, e) * CPU_OPERATOR_COST)
+        .map(|e| crate::qual_order::per_row(st.ctx.env, &st.subplans, e) * cpu_operator_cost())
         .sum();
     let cost = Cost { total: cost.total + tlist_per_row * groups, ..cost };
     let path = input.above(st, cost, move |st, input| Ok(distinct_node(st, input, DistinctStrategy::Hashed, &made)));

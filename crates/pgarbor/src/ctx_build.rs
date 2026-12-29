@@ -90,7 +90,7 @@ const ENV_GUC_NAMES: [&str; 7] = [
     "icu_validation_level",
 ];
 
-const PLAN_GUC_NAMES: [&str; 37] = [
+const PLAN_GUC_NAMES: [&str; 43] = [
     "enable_seqscan",
     "enable_indexscan",
     "enable_self_join_elimination",
@@ -126,8 +126,8 @@ const PLAN_GUC_NAMES: [&str; 37] = [
     "min_parallel_index_scan_size",
     "enable_parallel_hash",
     "enable_gathermerge",
-    "parallel_leader_participation",
-    "enable_parallel_append",
+    "parallel_leader_participation", "enable_parallel_append",
+    "seq_page_cost", "random_page_cost", "effective_cache_size", "cpu_tuple_cost", "cpu_index_tuple_cost", "cpu_operator_cost",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,8 +152,8 @@ struct GucDerivedDefaults {
     env_slots: [usize; 7],
     env_raw: [String; 7],
     env_val: StaticEnvGucs,
-    plan_slots: [usize; 37],
-    plan_raw: [String; 37],
+    plan_slots: [usize; 43],
+    plan_raw: [String; 43],
     plan_val: PlanOptions,
     search_path_slot: usize,
     search_path_raw: String,
@@ -265,7 +265,7 @@ struct DerivedGucCache {
     txn: Option<([String; 3], TxnOptions)>,
     io: Option<([String; 11], IoConfig)>,
     env: Option<([String; 7], StaticEnvGucs)>,
-    plan: Option<([String; 37], PlanOptions)>,
+    plan: Option<([String; 43], PlanOptions)>,
     search_path: Option<(String, SearchPath)>,
     transform_null: Option<(String, bool)>,
     track_counts: Option<(String, bool)>,

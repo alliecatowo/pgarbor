@@ -65,6 +65,6 @@ pub(crate) fn scan_node(
     let width = crate::cost::output_width(out);
     let mut n = st.new_node(NodeKind::ForeignScan(Box::new(node)), out.to_vec());
     n.vars = vars.to_vec();
-    n.est = crate::index::estimate(base, base * crate::cost::CPU_TUPLE_COST, width);
+    n.est = crate::index::estimate(base, base * crate::cost::cpu_tuple_cost(), width);
     Some(n)
 }

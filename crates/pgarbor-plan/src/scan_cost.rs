@@ -5,12 +5,11 @@ use pgarbor_catalog::model::{Index, IndexMethod};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, SubLinkKind};
 use pgarbor_sql::predicate::implied_by;
 
-use crate::cost::{CPU_INDEX_TUPLE_COST, CPU_OPERATOR_COST, CPU_TUPLE_COST, RANDOM_PAGE_COST};
+use crate::cost::{cpu_index_tuple_cost, cpu_operator_cost, cpu_tuple_cost, effective_cache_size, random_page_cost, seq_page_cost};
 use crate::index::IndexMatch;
 use crate::plan::{SubPlanDef, TidSearch, TidTest};
 use crate::relstats::{clamp_rows, RelEstimate, DEFAULT_RANGE_INEQ_SEL, UNKNOWN_ARRAY_LENGTH};
 
-const SEQ_PAGE_COST: f64 = 1.0;
 /// `DEFAULT_PAGE_CPU_MULTIPLIER`: operators charged for reading one index page.
 const PAGE_CPU: f64 = 50.0;
 /// Paths whose costs differ by less than this factor count as equal (`STD_FUZZ_FACTOR`).
@@ -58,7 +57,7 @@ impl Cost {
         let startup = sort.startup + self.startup + read;
         let run = (sort.total - sort.startup) + (sort.total + read) * (groups - 1.0);
         // Rows are copied and compared to find the end of a batch, and the sort is set up anew for each.
-        Cost { startup, total: startup + run + CPU_TUPLE_COST * rows + 2.0 * CPU_TUPLE_COST * groups }
+        Cost { startup, total: startup + run + cpu_tuple_cost() * rows + 2.0 * cpu_tuple_cost() * groups }
     }
 
     /// `cost_tuplesort`.
@@ -73,27 +72,27 @@ impl Cost {
             // Tapes that are merged at a time, with their buffers.
             let order = (size.memory / (2.0 * PAGE + 32.0 * PAGE)).floor().clamp(6.0, 500.0);
             let passes = if runs > order { (runs.ln() / order.ln()).ceil() } else { 1.0 };
-            let io = 2.0 * pages * passes * (0.75 * SEQ_PAGE_COST + 0.25 * RANDOM_PAGE_COST);
-            2.0 * CPU_OPERATOR_COST * rows * rows.log2() + io
+            let io = 2.0 * pages * passes * (0.75 * seq_page_cost() + 0.25 * random_page_cost());
+            2.0 * cpu_operator_cost() * rows * rows.log2() + io
         } else if rows > 2.0 * kept || bytes(rows) > size.memory {
-            2.0 * CPU_OPERATOR_COST * rows * (2.0 * kept).log2()
+            2.0 * cpu_operator_cost() * rows * (2.0 * kept).log2()
         } else {
-            2.0 * CPU_OPERATOR_COST * rows * rows.log2()
+            2.0 * cpu_operator_cost() * rows * rows.log2()
         };
-        Cost { startup: compared, total: compared + CPU_OPERATOR_COST * rows }
+        Cost { startup: compared, total: compared + cpu_operator_cost() * rows }
     }
 
     /// With the sorted rows grouped on `keys` keys (`cost_agg`, or `cost_group` without aggregates).
     pub fn grouped(self, rows: f64, groups: f64, keys: usize, transitions: f64, aggregates: bool) -> Cost {
-        let per_row = CPU_OPERATOR_COST * (keys as f64 + transitions) * rows;
-        let emit = if aggregates { CPU_TUPLE_COST * groups } else { 0.0 };
+        let per_row = cpu_operator_cost() * (keys as f64 + transitions) * rows;
+        let emit = if aggregates { cpu_tuple_cost() * groups } else { 0.0 };
         Cost { startup: self.startup, total: self.total + per_row + emit }
     }
 
     /// With the rows hashed into groups (`cost_agg`).
     pub fn hashed(self, rows: f64, groups: f64, keys: usize, transitions: f64) -> Cost {
-        let startup = self.total + CPU_OPERATOR_COST * (keys as f64 + transitions) * rows;
-        Cost { startup, total: startup + CPU_TUPLE_COST * groups }
+        let startup = self.total + cpu_operator_cost() * (keys as f64 + transitions) * rows;
+        Cost { startup, total: startup + cpu_tuple_cost() * groups }
     }
 
     /// Of the first part `fraction` of the rows.
@@ -121,8 +120,8 @@ impl Cost {
         let batches = (groups * entry / limit).max(groups / (limit / entry).max(1.0)).ceil().max(1.0);
         let depth = (batches.ln() / partitions.max(2.0).ln()).ceil();
         let pages = rows * (24.0 + aligned(width)) / PAGE * depth;
-        let written = pages * 2.0 * RANDOM_PAGE_COST + depth * rows * 2.0 * CPU_TUPLE_COST;
-        Cost { startup: self.startup + written, total: self.total + written + pages * 2.0 * SEQ_PAGE_COST }
+        let written = pages * 2.0 * random_page_cost() + depth * rows * 2.0 * cpu_tuple_cost();
+        Cost { startup: self.startup + written, total: self.total + written + pages * 2.0 * seq_page_cost() }
     }
 }
 
@@ -157,7 +156,7 @@ pub(crate) fn array_length(e: &BoundExpr) -> f64 {
 }
 
 fn row_cost<'q>(rel: &RelEstimate, quals: impl IntoIterator<Item = &'q BoundExpr>) -> f64 {
-    CPU_TUPLE_COST + quals.into_iter().map(|q| rel.per_row(q)).sum::<f64>() * CPU_OPERATOR_COST
+    cpu_tuple_cost() + quals.into_iter().map(|q| rel.per_row(q)).sum::<f64>() * cpu_operator_cost()
 }
 
 /// Per-row cost of evaluating non-initplan `SubPlan` nodes in `quals` (PG `cost_subplan` in `costsize.c`).
@@ -173,13 +172,13 @@ pub(crate) fn subplan_eval_cost<'q>(subplans: &[SubPlanDef], quals: impl IntoIte
             if let ExprKind::SubPlan(sub) = &n.kind {
                 if let Some(def) = subplans.get(sub.plan_id as usize).filter(|d| !d.is_initplan) {
                     if sub.use_hash {
-                        total += sub.ops.len() as f64 * CPU_OPERATOR_COST;
+                        total += sub.ops.len() as f64 * cpu_operator_cost();
                     } else {
                         let run = (def.plan.est.total_cost - def.plan.est.startup_cost).max(0.0);
                         let per_call = match sub.kind {
                             SubLinkKind::Exists => run / clamp_rows(def.plan.est.rows),
                             SubLinkKind::Any | SubLinkKind::All => {
-                                0.5 * run + 0.5 * def.plan.est.rows * CPU_OPERATOR_COST
+                                0.5 * run + 0.5 * def.plan.est.rows * cpu_operator_cost()
                             }
                             _ => run,
                         };
@@ -194,20 +193,20 @@ pub(crate) fn subplan_eval_cost<'q>(subplans: &[SubPlanDef], quals: impl IntoIte
 }
 
 pub(crate) fn sequential(rel: &RelEstimate, quals: &[BoundExpr]) -> Cost {
-    Cost { startup: 0.0, total: rel.pages * SEQ_PAGE_COST + rel.tuples * row_cost(rel, quals) }
+    Cost { startup: 0.0, total: rel.pages * seq_page_cost() + rel.tuples * row_cost(rel, quals) }
 }
 
 /// `cost_tidscan` and `cost_tidrangescan`: a page per row looked up, or the pages of the range in order.
 pub(crate) fn tid_scan(rel: &RelEstimate, tid: &TidSearch, quals: &[BoundExpr]) -> Cost {
-    let test = tid.conds.iter().map(|q| rel.per_row(q)).sum::<f64>() * CPU_OPERATOR_COST;
+    let test = tid.conds.iter().map(|q| rel.per_row(q)).sum::<f64>() * cpu_operator_cost();
     let (io, rows) = if tid.is_range() {
         let share = rel.conjunction(&tid.conds);
         let pages = (share * rel.pages).ceil().max(1.0);
-        (RANDOM_PAGE_COST + (pages - 1.0) * SEQ_PAGE_COST, share * rel.tuples)
+        (random_page_cost() + (pages - 1.0) * seq_page_cost(), share * rel.tuples)
     } else {
         let found = |t: &TidTest| if let TidTest::AnyOf(values) = t { array_length(values) } else { 1.0 };
         let rows = tid.tests.iter().map(found).sum::<f64>();
-        (rows * RANDOM_PAGE_COST, rows)
+        (rows * random_page_cost(), rows)
     };
     Cost { startup: test, total: test + io + rows * (row_cost(rel, quals) - test) }
 }
@@ -298,9 +297,9 @@ pub(crate) fn btree_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExp
     let conditions = conds.len() as f64;
     let height = if pages > SMALL_INDEX_PAGES { (pages.ln() / FANOUT.ln()).ceil() } else { 0.0 };
     let comparisons = if tuples > 1.0 { tuples.log2().ceil() } else { 0.0 };
-    let descent = (comparisons + (height + 1.0) * PAGE_CPU) * CPU_OPERATOR_COST;
-    let total = read * RANDOM_PAGE_COST
-        + entries * searches * (CPU_INDEX_TUPLE_COST + conditions * CPU_OPERATOR_COST)
+    let descent = (comparisons + (height + 1.0) * PAGE_CPU) * cpu_operator_cost();
+    let total = read * random_page_cost()
+        + entries * searches * (cpu_index_tuple_cost() + conditions * cpu_operator_cost())
         + descent * searches;
     let correlation = match idx.key_columns() {
         [k, rest @ ..] => {
@@ -322,20 +321,20 @@ fn tree_search(rel: &RelEstimate, pages: f64, tuples: f64, selectivity: f64, qua
     let index_pages = if pages > 1.0 && tuples > 1.0 { (rows * pages / tuples).ceil() } else { 1.0 };
     let loops = rel.loops;
     let page_io = if loops > 1.0 {
-        fetched(index_pages * loops, pages) * RANDOM_PAGE_COST / loops
+        fetched(index_pages * loops, pages) * random_page_cost() / loops
     } else {
-        index_pages * RANDOM_PAGE_COST
+        index_pages * random_page_cost()
     };
-    let qual_op_cost = CPU_OPERATOR_COST * quals_and_orders as f64;
+    let qual_op_cost = cpu_operator_cost() * quals_and_orders as f64;
     let mut startup = 0.0;
-    let mut total = page_io + rows * (CPU_INDEX_TUPLE_COST + qual_op_cost);
+    let mut total = page_io + rows * (cpu_index_tuple_cost() + qual_op_cost);
     if tuples > 1.0 {
-        let descent = tuples.ln().ceil() * CPU_OPERATOR_COST;
+        let descent = tuples.ln().ceil() * cpu_operator_cost();
         startup += descent;
         total += descent;
     }
     let height = if pages > 1.0 { (pages.ln() / 100f64.ln()).floor() } else { 0.0 };
-    let descent = (height + 1.0) * PAGE_CPU * CPU_OPERATOR_COST;
+    let descent = (height + 1.0) * PAGE_CPU * cpu_operator_cost();
     startup += descent;
     total += descent;
     IndexSearch { cost: Cost { startup, total }, rows, selectivity, correlation: 0.0, pages: index_pages }
@@ -359,7 +358,7 @@ pub(crate) fn method_search(
         rel.conjunction(&with_predicate(predicate, conds))
     };
     let (pages, tuples) = rel.index_size(idx, predicate_sel);
-    let test = (conds.len() + distances) as f64 * CPU_OPERATOR_COST;
+    let test = (conds.len() + distances) as f64 * cpu_operator_cost();
     let searches: f64 = conds
         .iter()
         .map(|c| if let ExprKind::ScalarArrayOp(s) = &c.kind { array_length(&s.right).max(1.0) } else { 1.0 })
@@ -374,8 +373,8 @@ pub(crate) fn method_search(
             let read = if correlation < 1.0e-10 { ranges } else { (least / correlation).min(ranges) };
             // Pages of the range map after its first one.
             let map_pages = (ranges / 1360.0).floor();
-            let startup = SEQ_PAGE_COST * map_pages;
-            let total = startup + RANDOM_PAGE_COST * (pages - map_pages).max(0.0) + 0.1 * CPU_OPERATOR_COST * read * per_range;
+            let startup = seq_page_cost() * map_pages;
+            let total = startup + random_page_cost() * (pages - map_pages).max(0.0) + 0.1 * cpu_operator_cost() * read * per_range;
             of(Cost { startup, total }, read / ranges)
         }
         IndexMethod::Gin => {
@@ -388,19 +387,19 @@ pub(crate) fn method_search(
             let entry_pages = (pages * 0.9).floor();
             let data_pages = pages - entry_pages;
             let entries = (entry_pages * 100.0).max(1.0);
-            let page_cpu = PAGE_CPU * CPU_OPERATOR_COST;
-            let descent = entries.log2().ceil() * CPU_OPERATOR_COST * searched;
+            let page_cpu = PAGE_CPU * cpu_operator_cost();
+            let descent = entries.log2().ceil() * cpu_operator_cost() * searched;
             let read = (searched * entry_pages.powf(0.15).round_ties_even()).ceil();
             let from_disk = cached(read, entry_pages, 1.0, rel.loops);
-            let startup = descent + from_disk * RANDOM_PAGE_COST + read * page_cpu;
+            let startup = descent + from_disk * random_page_cost() + read * page_cpu;
             let by_entries = (data_pages * searched / entries).ceil();
             let by_rows = (selectivity * (tuples / (8192.0 / 3.0))).ceil();
             let total = startup
                 + descent
                 + (searched + read) * page_cpu
-                + cached(by_entries.max(by_rows), data_pages, 1.0, rel.loops) * RANDOM_PAGE_COST
+                + cached(by_entries.max(by_rows), data_pages, 1.0, rel.loops) * random_page_cost()
                 + by_entries.max(by_rows) * page_cpu
-                + tuples * selectivity * CPU_INDEX_TUPLE_COST;
+                + tuples * selectivity * cpu_index_tuple_cost();
             of(Cost { startup, total: total * searches }, selectivity)
         }
         IndexMethod::Gist | IndexMethod::SpGist => tree_search(rel, pages, tuples, selectivity, conds.len() + distances),
@@ -413,9 +412,9 @@ pub(crate) fn method_search(
             } else {
                 let height = if pages > 1.0 { (pages.ln() / 100f64.ln()).floor() } else { 0.0 };
                 let comparisons = if tuples > 1.0 { tuples.log2().ceil() } else { 0.0 };
-                (comparisons + (height + 1.0) * PAGE_CPU) * CPU_OPERATOR_COST
+                (comparisons + (height + 1.0) * PAGE_CPU) * cpu_operator_cost()
             };
-            let total = read * RANDOM_PAGE_COST + entries * searches * (CPU_INDEX_TUPLE_COST + test) + descent * searches;
+            let total = read * random_page_cost() + entries * searches * (cpu_index_tuple_cost() + test) + descent * searches;
             of(Cost { startup: descent, total }, selectivity)
         }
     }
@@ -429,7 +428,19 @@ fn is_array(e: &BoundExpr) -> bool {
 /// (`index_pages_fetched`).
 fn fetched(tuples: f64, pages: f64) -> f64 {
     let pages = pages.max(1.0);
-    (2.0 * pages * tuples / (2.0 * pages + tuples)).min(pages).ceil()
+    let b = effective_cache_size();
+    if b == crate::context::CostParams::DEFAULT.effective_cache_size || pages <= b {
+        (2.0 * pages * tuples / (2.0 * pages + tuples)).min(pages).ceil()
+    } else {
+        // PG `costsize.c::index_pages_fetched` Mackert-Lohman formula when table exceeds cache.
+        let lim = (2.0 * pages * b) / (2.0 * pages - b);
+        let est = if tuples <= lim {
+            (2.0 * pages * tuples) / (2.0 * pages + tuples)
+        } else {
+            b + (tuples - lim) * (pages - b) / pages
+        };
+        est.ceil()
+    }
 }
 
 /// The share of one of `loops` equal rounds in the pages they all read. A round makes `searches` searches, which read
@@ -466,12 +477,12 @@ pub(crate) fn index_scan<'q>(
 ) -> Cost {
     let visited = |pages: f64| if only { (pages * (1.0 - rel.visible)).ceil() } else { pages };
     let loops = rel.loops;
-    let scattered = visited(fetched(search.rows * loops, rel.pages)) * RANDOM_PAGE_COST / loops;
+    let scattered = visited(fetched(search.rows * loops, rel.pages)) * random_page_cost() / loops;
     let share = if rel.tuples > 0.0 { search.rows / rel.tuples } else { 1.0 };
     let clustered = match visited((share * rel.pages).ceil()) {
-        p if loops > 1.0 => visited(fetched(p * loops, rel.pages)) * RANDOM_PAGE_COST / loops,
-        p if p > 1.0 => RANDOM_PAGE_COST + (p - 1.0) * SEQ_PAGE_COST,
-        p if p > 0.0 => RANDOM_PAGE_COST,
+        p if loops > 1.0 => visited(fetched(p * loops, rel.pages)) * random_page_cost() / loops,
+        p if p > 1.0 => random_page_cost() + (p - 1.0) * seq_page_cost(),
+        p if p > 0.0 => random_page_cost(),
         _ => 0.0,
     };
     let io = scattered + search.correlation * search.correlation * (clustered - scattered);
@@ -485,9 +496,9 @@ pub(crate) fn bitmap_scan(rel: &RelEstimate, startup: f64, selectivity: f64, qua
     let rows = clamp_rows(rel.tuples * selectivity);
     let read = fetched(rows * rel.loops, pages) / rel.loops;
     let per_page = if read >= 2.0 {
-        RANDOM_PAGE_COST - (RANDOM_PAGE_COST - SEQ_PAGE_COST) * (read / pages).sqrt()
+        random_page_cost() - (random_page_cost() - seq_page_cost()) * (read / pages).sqrt()
     } else {
-        RANDOM_PAGE_COST
+        random_page_cost()
     };
     Cost { startup, total: startup + read * per_page + rows * row_cost(rel, quals) }
 }
@@ -568,10 +579,10 @@ mod tests {
 
         let (any_def, any_expr) = dummy_subplan(SubLinkKind::Any, 0.0, 10.0, 100.0, false, false);
         let any_cost = subplan_eval_cost(&[any_def], [&any_expr]);
-        assert!((any_cost - (5.0 + 50.0 * CPU_OPERATOR_COST)).abs() < 1e-12, "got {any_cost}");
+        assert!((any_cost - (5.0 + 50.0 * cpu_operator_cost())).abs() < 1e-12, "got {any_cost}");
 
         let (hash_def, hash_expr) = dummy_subplan(SubLinkKind::Any, 0.0, 10.0, 100.0, false, true);
-        assert!((subplan_eval_cost(&[hash_def], [&hash_expr]) - CPU_OPERATOR_COST).abs() < 1e-12);
+        assert!((subplan_eval_cost(&[hash_def], [&hash_expr]) - cpu_operator_cost()).abs() < 1e-12);
     }
 
     #[test]
@@ -702,5 +713,40 @@ mod tests {
         // (5 * 0.75).round_ties_even() = 4.0, times 2 array elements = 8.0 (vs 2.0 if treated as `=`).
         assert_eq!(boundary(&rel, &idx, &[], &m, 100.0), (2, 8.0));
         Ok(())
+    }
+
+    #[test]
+    fn cost_params_override_and_restore_all_six_gucs() {
+        let base_default = crate::cost::cost_node("seqscan", 1000.0, 8192, &[]).unwrap();
+        let idx_default = crate::cost::cost_node("indexscan", 10.0, 8, &[]).unwrap();
+        let op_default = crate::cost::cost_node("filter", 100.0, 8, &[crate::plan::Estimate { rows: 100.0, ..Default::default() }]).unwrap();
+        let f_default = fetched(500.0, 1000.0);
+
+        {
+            let _g = crate::context::install_cost_params(crate::context::CostParams {
+                seq_page_cost: 3.0,
+                random_page_cost: 10.0,
+                effective_cache_size: 16.0,
+                cpu_tuple_cost: 0.05,
+                cpu_index_tuple_cost: 0.02,
+                cpu_operator_cost: 0.01,
+            });
+            let base = crate::cost::cost_node("seqscan", 1000.0, 8192, &[]).unwrap();
+            assert!((base.total_cost - (1000.0 * 3.0 + 1000.0 * 0.05)).abs() < 1e-9);
+            assert!(base.total_cost > base_default.total_cost);
+            let idx = crate::cost::cost_node("indexscan", 10.0, 8, &[]).unwrap();
+            assert!((idx.startup_cost - 10.0).abs() < 1e-9);
+            assert!((idx.total_cost - (10.0 + 10.0 * (0.02 + 0.05 + 10.0))).abs() < 1e-9);
+            assert!(idx.total_cost > idx_default.total_cost);
+            let flt = crate::cost::cost_node("filter", 100.0, 8, &[crate::plan::Estimate { rows: 100.0, ..Default::default() }]).unwrap();
+            assert!((flt.total_cost - 1.0).abs() < 1e-9);
+            assert!(flt.total_cost > op_default.total_cost);
+            assert!(fetched(500.0, 1000.0) > f_default);
+        }
+
+        // Guard drop restores exact defaults.
+        assert_eq!(crate::cost::cost_node("seqscan", 1000.0, 8192, &[]).unwrap().total_cost, base_default.total_cost);
+        assert_eq!(crate::cost::cost_node("indexscan", 10.0, 8, &[]).unwrap().total_cost, idx_default.total_cost);
+        assert_eq!(fetched(500.0, 1000.0), f_default);
     }
 }

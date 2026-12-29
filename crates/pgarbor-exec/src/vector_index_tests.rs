@@ -96,8 +96,8 @@ fn build_test_hnsw_graph<const M: u8>(
     let mut l0_edges: Vec<u32> = vec![0u32; n * m0];
     let mut l0_dists: Vec<f32> = vec![0.0f32; n * m0];
     let mut l0_len: Vec<u8> = vec![0u8; n];
-    let mut l0_sel_mask: Vec<u64> = vec![0u64; n];
-    let mut l0_tested_mask: Vec<u64> = vec![0u64; n];
+    let mut l0_sel_mask: Vec<u128> = vec![0u128; n];
+    let mut l0_tested_mask: Vec<u128> = vec![0u128; n];
     let mut upper_slot: Vec<u32> = vec![u32::MAX; n];
     let mut upper_nodes: Vec<Vec<Vec<u32>>> = Vec::new();
     let mut visited: Vec<u32> = vec![0u32; n];
@@ -409,20 +409,14 @@ fn vector_hnsw_clustered_recall_and_distance_ordering() {
 /// pass on the full `m0 + 1` merged candidate list on every single reverse insertion.
 #[test]
 fn vector_hnsw_add_reverse_edge_exact_fuzz() {
-    let n = 120usize;
+    let n = 160usize;
     let dim = 16usize;
-    let m0 = 16usize;
     let mut rng = 0x9999_1380_BEEF_4242u64;
     let mut flat = Vec::with_capacity(n * dim);
     for _ in 0..n {
         let v = normalize_f32((0..dim).map(|_| (rand_unit_f64(&mut rng) * 2.0 - 1.0) as f32).collect());
         flat.extend_from_slice(&v);
     }
-    let mut l0_edges = vec![0u32; m0];
-    let mut l0_dists = vec![0.0f32; m0];
-    let mut l0_len = vec![0u8; 1];
-    let mut l0_sel_mask = vec![0u64; 1];
-    let mut l0_tested_mask = vec![0u64; 1];
     let mut sel = Vec::new();
     let mut disc = Vec::new();
     let mut flags = Vec::new();
@@ -430,25 +424,33 @@ fn vector_hnsw_add_reverse_edge_exact_fuzz() {
     let mut merged_dists = Vec::new();
     let mut out_pairs = Vec::new();
 
-    for new_id in 1..n as u32 {
-        let d_new = metric_dist_f32::<METRIC_COSINE>(row_slice(&flat, dim, 0), row_slice(&flat, dim, new_id));
-        let cur_len = l0_len[0] as usize;
-        let mut expected_cands: Vec<(f32, u32)> = (0..cur_len).map(|j| (l0_dists[j], l0_edges[j])).collect();
-        expected_cands.push((d_new, new_id));
-        let (exp_sel, exp_tested) = select_neighbors_forward_f32::<METRIC_COSINE>(
-            &flat, dim, &mut expected_cands, m0, &mut sel, &mut disc, &mut flags, &mut out_pairs,
-        );
-        add_reverse_edge_l0_f32::<METRIC_COSINE>(
-            &flat, dim, &mut l0_edges, &mut l0_dists, &mut l0_len,
-            &mut l0_sel_mask, &mut l0_tested_mask, m0, 0, new_id, d_new,
-            &mut sel, &mut disc, &mut merged_ids, &mut merged_dists,
-        );
-        let got_len = l0_len[0] as usize;
-        let got_pairs: Vec<(f32, u32)> = (0..got_len).map(|j| (l0_dists[j], l0_edges[j])).collect();
-        assert_eq!(got_pairs, out_pairs, "step new_id={new_id}: pruned list mismatch");
-        if got_len == m0 {
-            assert_eq!(l0_sel_mask[0] & l0_tested_mask[0], exp_sel & exp_tested, "step {new_id}: sel_mask");
-            assert_eq!(l0_tested_mask[0], exp_tested, "step {new_id}: tested_mask");
+    // Test m0=16, m0=64 (m=32, crosses u64 boundary), and m0=126 (m=63, max u128 mask).
+    for m0 in [16usize, 64usize, 126usize] {
+        let mut l0_edges = vec![0u32; m0];
+        let mut l0_dists = vec![0.0f32; m0];
+        let mut l0_len = vec![0u8; 1];
+        let mut l0_sel_mask = vec![0u128; 1];
+        let mut l0_tested_mask = vec![0u128; 1];
+        for new_id in 1..n as u32 {
+            let d_new = metric_dist_f32::<METRIC_COSINE>(row_slice(&flat, dim, 0), row_slice(&flat, dim, new_id));
+            let cur_len = l0_len[0] as usize;
+            let mut expected_cands: Vec<(f32, u32)> = (0..cur_len).map(|j| (l0_dists[j], l0_edges[j])).collect();
+            expected_cands.push((d_new, new_id));
+            let (exp_sel, exp_tested) = select_neighbors_forward_f32::<METRIC_COSINE>(
+                &flat, dim, &mut expected_cands, m0, &mut sel, &mut disc, &mut flags, &mut out_pairs,
+            );
+            add_reverse_edge_l0_f32::<METRIC_COSINE>(
+                &flat, dim, &mut l0_edges, &mut l0_dists, &mut l0_len,
+                &mut l0_sel_mask, &mut l0_tested_mask, m0, 0, new_id, d_new,
+                &mut sel, &mut disc, &mut merged_ids, &mut merged_dists,
+            );
+            let got_len = l0_len[0] as usize;
+            let got_pairs: Vec<(f32, u32)> = (0..got_len).map(|j| (l0_dists[j], l0_edges[j])).collect();
+            assert_eq!(got_pairs, out_pairs, "m0={m0} step new_id={new_id}: pruned list mismatch");
+            if got_len == m0 {
+                assert_eq!(l0_sel_mask[0] & l0_tested_mask[0], exp_sel & exp_tested, "m0={m0} step {new_id}: sel_mask");
+                assert_eq!(l0_tested_mask[0], exp_tested, "m0={m0} step {new_id}: tested_mask");
+            }
         }
     }
 }
@@ -473,8 +475,8 @@ fn vector_hnsw_incremental_prune_matches_naive_algorithm_4() {
     let mut l0_edges = vec![0u32; n * m0];
     let mut l0_dists = vec![0.0f32; n * m0];
     let mut l0_len = vec![0u8; n];
-    let mut l0_sel_mask = vec![0u64; n];
-    let mut l0_tested_mask = vec![0u64; n];
+    let mut l0_sel_mask = vec![0u128; n];
+    let mut l0_tested_mask = vec![0u128; n];
     let mut upper_slot = vec![u32::MAX; n];
     let mut upper_nodes: Vec<Vec<Vec<u32>>> = Vec::new();
     let mut visited = vec![0u32; n];
@@ -668,14 +670,14 @@ fn vector_hnsw_incremental_prune_matches_naive_algorithm_4() {
             assert!(prev < cur, "node {i}: l0 not strictly sorted at {w}");
         }
         if l0_sel_mask[i] != 0 || l0_tested_mask[i] != 0 {
-            let mut expected_sel = 0u64;
+            let mut expected_sel = 0u128;
             let mut sel_rows: Vec<u32> = Vec::new();
             for j in 0..deg {
                 let e_id = l0_edges[base + j];
                 let d_qe = l0_dists[base + j];
                 let e_row = row_slice(flat, dim, e_id);
                 if sel_rows.iter().all(|&r_id| metric_dist_f32::<METRIC_COSINE>(e_row, row_slice(flat, dim, r_id)) > d_qe) {
-                    expected_sel |= 1u64 << j;
+                    expected_sel |= 1u128 << j;
                     sel_rows.push(e_id);
                 }
             }

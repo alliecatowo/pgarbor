@@ -35,7 +35,7 @@ use crate::build;
 use crate::context::PlannerState;
 use crate::logical::{LogicalDistinct, LogicalNode, LogicalPlan, LogicalSetKind, LogicalSetOp};
 use crate::append::{Input, Shape};
-use crate::cost::CPU_OPERATOR_COST;
+use crate::cost::cpu_operator_cost;
 use crate::paths::{Goal, Path, Rel};
 use crate::plan::{NodeKind, OutCol, PlanNode, ProjectNode, SetOpCmd, SetOpNode, SortKeySpec, SubqueryScan};
 use crate::scan_cost::Cost;
@@ -740,10 +740,10 @@ fn matched_paths(st: &mut PlannerState, s: &LogicalSetOp, cmd: SetOpCmd, goal: G
         });
         Path { disabled, ..path }
     };
-    let compared = |l: &Path, r: &Path| CPU_OPERATOR_COST * (l.rows + r.rows) * columns;
+    let compared = |l: &Path, r: &Path| cpu_operator_cost() * (l.rows + r.rows) * columns;
     if hashes {
         let startup = l.cost.total + r.cost.total + compared(l, r);
-        let mut path = make(st, l, r, false, Cost { startup, total: startup + CPU_OPERATOR_COST * rows });
+        let mut path = make(st, l, r, false, Cost { startup, total: startup + cpu_operator_cost() * rows });
         let entry = (l.width / 8.0).ceil() * 8.0 + 16.0;
         path.disabled += u32::from(!st.ctx.options.enable_hashagg) + u32::from(entry * groups > st.ctx.options.hash_mem);
         out.add(path);
@@ -755,7 +755,7 @@ fn matched_paths(st: &mut PlannerState, s: &LogicalSetOp, cmd: SetOpCmd, goal: G
             _ => Rc::new(crate::paths::sort(st, cheapest, side.columns.clone(), 0, 1.0, None)),
         };
         let (l, r) = (sorted(st, left, l), sorted(st, right, r));
-        let total = l.cost.total + r.cost.total + compared(&l, &r) + CPU_OPERATOR_COST * rows;
+        let total = l.cost.total + r.cost.total + compared(&l, &r) + cpu_operator_cost() * rows;
         let path = make(st, &l, &r, true, Cost { startup: l.cost.startup + r.cost.startup, total });
         let spec = |expr: BoundExpr| SortKeySpec { expr, descending: false, nulls_first: false, collation: 0, using_op: None };
         let order = Equal::default().needed(&distinguishable(exprs).into_iter().map(spec).collect::<Vec<_>>());

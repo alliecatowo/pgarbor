@@ -15,7 +15,7 @@ use super::pathnodes::{
 };
 use super::relids::Relids;
 use crate::context::PlannerState;
-use crate::cost::CPU_OPERATOR_COST;
+use crate::cost::cpu_operator_cost;
 use crate::scan_cost::{Cost, SortSize};
 
 /// `CostSelector`.
@@ -458,7 +458,7 @@ impl PlannerInfo {
 
     /// PG `create_memoize_path`.
     pub(crate) fn create_memoize_path(&self, st: &PlannerState, subpath: &Rc<Path>, param_exprs: Vec<BoundExpr>, binary_mode: bool, calls: f64) -> Result<Path> {
-        let cost = Cost { startup: subpath.cost.startup + crate::cost::CPU_TUPLE_COST, total: subpath.cost.total + crate::cost::CPU_TUPLE_COST };
+        let cost = Cost { startup: subpath.cost.startup + crate::cost::cpu_tuple_cost(), total: subpath.cost.total + crate::cost::cpu_tuple_cost() };
         let rescan = self.cost_memoize_rescan(st, subpath, &param_exprs, calls)?;
         let parallel_safe = self.rels[subpath.parent].consider_parallel && subpath.parallel_safe;
         let node = PathNode::Memoize(MemoizePath { subpath: Rc::clone(subpath), param_exprs, binary_mode });
@@ -539,7 +539,7 @@ impl PlannerInfo {
         let sorted = by.sorts.then(|| {
             let size = SortSize { rows: rel_rows, width: subpath.width, kept: None, memory: st.ctx.options.work_mem };
             let mut cost = subpath.cost.sorted(size);
-            cost.total += CPU_OPERATOR_COST * rel_rows * num_cols as f64;
+            cost.total += cpu_operator_cost() * rel_rows * num_cols as f64;
             (u32::from(!st.ctx.options.enable_sort), cost)
         });
         let fits = (subpath.width + 64.0) * rows <= st.ctx.options.hash_mem;
@@ -579,7 +579,7 @@ impl PlannerInfo {
     /// PG `create_sort_path`.
     pub(crate) fn create_sort_path(&self, st: &PlannerState, subpath: &Rc<Path>, pathkeys: Vec<PathKey>, limit_tuples: f64) -> Path {
         let (disabled_nodes, cost) = self.cost_sort(st, subpath.disabled_nodes, subpath.cost.total, subpath.rows, subpath.width, limit_tuples);
-        let rescan = Cost { startup: 0.0, total: CPU_OPERATOR_COST * subpath.rows };
+        let rescan = Cost { startup: 0.0, total: cpu_operator_cost() * subpath.rows };
         let node = PathNode::Sort(SortPath { subpath: Rc::clone(subpath), presorted: 0 });
         Path { node, parallel_aware: false, disabled_nodes, cost, rescan, pathkeys, ..subpath.as_ref().clone() }
     }

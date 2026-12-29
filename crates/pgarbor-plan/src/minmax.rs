@@ -90,9 +90,9 @@ pub(crate) fn by_index(
     let one = Share { limit: Some(RowCount::Known(1.0)), ..Share::default() };
     let cost_of = |n: &PlanNode| one.limited(Cost { startup: n.est.startup_cost, total: n.est.total_cost }, n.est.rows).0;
     let lookups: f64 = found.iter().map(|f| cost_of(&f.scan).total).sum();
-    let per_row = crate::cost::CPU_OPERATOR_COST * transitions;
+    let per_row = crate::cost::cpu_operator_cost() * transitions;
     let whole = child.est.total_cost + per_row * child.est.rows;
-    let (indexed, all) = (lookups + crate::cost::CPU_TUPLE_COST, whole + crate::cost::CPU_TUPLE_COST);
+    let (indexed, all) = (lookups + crate::cost::cpu_tuple_cost(), whole + crate::cost::cpu_tuple_cost());
     // Fewer disabled nodes win before any cost.
     let options = &st.ctx.options;
     let disabled: usize = found.iter().map(|f| disabled_nodes(&f.scan, options)).sum();
@@ -290,12 +290,12 @@ fn first_row_union(
     let key = SortKeySpec { expr: first_arg.clone(), descending, nulls_first, collation: 0, using_op: None };
     let n_streams = (children.len() as f64).max(2.0);
     let log_n = n_streams.log2();
-    let cmp_cost = 2.0 * crate::cost::CPU_OPERATOR_COST;
+    let cmp_cost = 2.0 * crate::cost::cpu_operator_cost();
     let input_startup: f64 = children.iter().map(|c| c.est.startup_cost).sum();
     let input_total: f64 = children.iter().map(|c| c.est.total_cost).sum();
     let rows: f64 = children.iter().map(|c| c.est.rows).sum();
     let startup_cost = cmp_cost * n_streams * log_n + input_startup;
-    let total_cost = startup_cost + rows * (cmp_cost * log_n + crate::cost::CPU_TUPLE_COST * 0.5) + (input_total - input_startup);
+    let total_cost = startup_cost + rows * (cmp_cost * log_n + crate::cost::cpu_tuple_cost() * 0.5) + (input_total - input_startup);
     let out = first.out.clone();
     let vars = first.vars.clone();
     let level = first.level;

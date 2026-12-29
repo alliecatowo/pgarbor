@@ -156,24 +156,40 @@ fn shared_catalog_indexes_are_reported_in_global() {
 }
 
 /// PG adds up the databases whose files are in pg_default. A database whose default tablespace is elsewhere, and
-/// that holds no relation in pg_default, adds nothing, so its presence does not block the size of pg_default.
-/// The size is the current database's, as before this rule (PG also adds the template databases).
+/// that holds no relation in pg_default, adds nothing to pg_default and is counted in its own tablespace.
 #[test]
-fn a_database_in_another_default_tablespace_does_not_block_pg_default_size() {
+fn a_database_in_another_default_tablespace_is_counted_in_its_own_tablespace() {
     let db = Database::in_memory().expect("database");
     let mut main = with_spaces(&db);
+    let default_before = rows(&mut main, "SELECT pg_tablespace_size('pg_default')")[0][0].clone();
     execute(&mut main, "CREATE DATABASE app TABLESPACE one");
-    assert_eq!(rows(&mut main, "SELECT pg_tablespace_size('pg_default') = pg_database_size(current_database())"), [[Datum::Bool(true)]]);
+    assert_eq!(rows(&mut main, "SELECT pg_tablespace_size('pg_default')")[0][0], default_before);
+    assert_eq!(rows(&mut main, "SELECT pg_tablespace_size('one') > 0 AND pg_tablespace_size('one') = pg_database_size('app')"), [[Datum::Bool(true)]]);
 }
 
-/// The same database refuses once it holds a relation in pg_default, whose size is not read here.
+/// Relations placed in another database's non-default tablespace are counted in the tablespace that holds them.
 #[test]
-fn a_database_with_a_relation_in_pg_default_blocks_pg_default_size() {
+fn a_database_with_a_relation_in_pg_default_contributes_to_pg_default_size() {
     let db = Database::in_memory().expect("database");
     let mut main = with_spaces(&db);
+    let i64_val = |sess: &mut Session, sql: &str| match rows(sess, sql)[0][0] {
+        Datum::Int8(n) => n,
+        ref d => panic!("expected Int8 for {sql}, got {d:?}"),
+    };
     execute(&mut main, "CREATE DATABASE app TABLESPACE one");
+    let default_before = i64_val(&mut main, "SELECT pg_tablespace_size('pg_default')");
     let mut app = connect(&db, "app");
     execute(&mut app, "CREATE TABLE away (a int) TABLESPACE pg_default");
+    execute(&mut app, "INSERT INTO away SELECT generate_series(1, 500)");
+    let away_size = i64_val(&mut app, "SELECT pg_total_relation_size('away')");
+    execute(&mut app, "CREATE TABLE placed (b int) TABLESPACE two");
+    execute(&mut app, "INSERT INTO placed SELECT generate_series(1, 200)");
+    let placed_size = i64_val(&mut app, "SELECT pg_total_relation_size('placed')");
     drop(app);
-    assert_eq!(error(&mut main, "SELECT pg_tablespace_size('pg_default')").0, "0A000");
+
+    assert_eq!(i64_val(&mut main, "SELECT pg_tablespace_size('pg_default')"), default_before + away_size);
+    assert_eq!(i64_val(&mut main, "SELECT pg_tablespace_size('two')"), placed_size);
+    let total_spaces = i64_val(&mut main, "SELECT pg_tablespace_size('pg_default') + pg_tablespace_size('one') + pg_tablespace_size('two')");
+    let total_dbs = i64_val(&mut main, "SELECT sum(pg_database_size(oid))::bigint FROM pg_database");
+    assert_eq!(total_spaces, total_dbs);
 }

@@ -379,12 +379,38 @@ fn a_size_that_counts_the_indexes_of_a_system_catalog_is_unsupported() {
     assert_eq!(rows(&mut s, "SELECT pg_database_size(current_database()) > 0"), [[Datum::Bool(true)]]);
 }
 
-/// PostgreSQL counts every database of a tablespace; what a created one holds is not known here.
+/// PostgreSQL sums every database in a tablespace, including databases other than the current one
+/// and compiled-in template databases.
 #[test]
-fn a_tablespace_size_is_refused_when_another_database_would_add_to_it() {
-    let (_db, mut s) = crate::support::open_main();
-    assert_eq!(rows(&mut s, "SELECT pg_tablespace_size('pg_default') > 0"), [[Datum::Bool(true)]]);
+fn database_and_tablespace_sizes_include_other_databases() {
+    let db = pgarbor::Database::in_memory().expect("database");
+    let mut s = crate::support::session(&db, "main");
+    let i64_val = |sess: &mut pgarbor::Session, sql: &str| match rows(sess, sql)[0][0] {
+        Datum::Int8(n) => n,
+        ref d => panic!("expected Int8 for {sql}, got {d:?}"),
+    };
+    let t0 = i64_val(&mut s, "SELECT pg_database_size('template0')");
+    let t1 = i64_val(&mut s, "SELECT pg_database_size('template1')");
+    let pg = i64_val(&mut s, "SELECT pg_database_size(current_database())");
+    assert!(t0 > 0 && t1 > 0 && pg > 0);
+    assert_eq!(i64_val(&mut s, "SELECT pg_tablespace_size('pg_default')"), pg + t0 + t1);
+
     execute(&mut s, "CREATE DATABASE other");
-    let e = s.simple_query("SELECT pg_tablespace_size('pg_default')").unwrap_err();
-    assert_eq!(e.sqlstate.code(), "0A000");
+    let other_before = i64_val(&mut s, "SELECT pg_database_size('other')");
+    let other_by_oid = i64_val(&mut s, "SELECT pg_database_size(oid) FROM pg_database WHERE datname = 'other'");
+    assert!(other_before > 0);
+    assert_eq!(other_before, other_by_oid);
+    assert_eq!(i64_val(&mut s, "SELECT pg_tablespace_size('pg_default')"), pg + t0 + t1 + other_before);
+
+    let mut other = crate::support::db_connect(&db, "other");
+    execute(&mut other, "CREATE TABLE big (id int PRIMARY KEY, payload text)");
+    execute(&mut other, "INSERT INTO big SELECT g, repeat('x', 500) FROM generate_series(1, 200) g");
+    let big_size = i64_val(&mut other, "SELECT pg_total_relation_size('big')");
+    drop(other);
+
+    let other_after = i64_val(&mut s, "SELECT pg_database_size('other')");
+    assert!(other_after >= other_before + big_size, "{other_after} < {other_before} + {big_size}");
+    let default_after = i64_val(&mut s, "SELECT pg_tablespace_size('pg_default')");
+    let sum_all = i64_val(&mut s, "SELECT sum(pg_database_size(oid))::bigint FROM pg_database");
+    assert_eq!(default_after, sum_all);
 }

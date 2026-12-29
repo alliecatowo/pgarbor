@@ -578,7 +578,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
         full_partitionwise,
     });
     // The conditions on the groups are evaluated for each.
-    let tested = |cost: Cost| Cost { total: cost.total + test * cost::CPU_OPERATOR_COST * groups, ..cost };
+    let tested = |cost: Cost| Cost { total: cost.total + test * cost::cpu_operator_cost() * groups, ..cost };
     let grouped = |st: &PlannerState, below: &Path, strategy: AggStrategy, cost: Cost, order: Vec<SortKeySpec>| {
         // The keys in the sequence in which they are sorted by or, for a hash table, wanted.
         let sequence = if order.is_empty() { &keys } else { &order };
@@ -721,7 +721,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
                                 kept: None,
                                 memory: st.ctx.options.work_mem,
                             });
-                            let merge_cmp = total_groups * cost::CPU_OPERATOR_COST * f64::from(plan.workers + 1).log2().max(1.0);
+                            let merge_cmp = total_groups * cost::cpu_operator_cost() * f64::from(plan.workers + 1).log2().max(1.0);
                             let gs = sorted_cost.startup + p.setup_cost;
                             let gt = sorted_cost.total + merge_cmp + p.setup_cost + p.tuple_cost * total_groups;
                             let fc = Cost { startup: gs, total: gt }
@@ -1054,7 +1054,7 @@ fn plan_degenerate_group(st: &mut PlannerState, lp: &LogicalPlan, a: &LogicalAgg
         Vec::new()
     };
     let width = cost::output_width(&lp.out);
-    let single_est = Estimate { startup_cost: 0.0, total_cost: cost::CPU_TUPLE_COST, rows: 1.0, width };
+    let single_est = Estimate { startup_cost: 0.0, total_cost: cost::cpu_tuple_cost(), rows: 1.0, width };
     let make_one = |st: &mut PlannerState| {
         let mut node = st.new_node(
             NodeKind::Result(crate::plan::ResultNode {

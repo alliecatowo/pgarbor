@@ -39,11 +39,7 @@ const NOT_EQ_SEL: f64 = 0.995;
 const DEFAULT_NUM_DISTINCT: f64 = 200.0;
 /// Row estimate of a virtual catalog relation without a row-count hint.
 pub(crate) const VIRTUAL_REL_ROWS: f64 = 100.0;
-pub(crate) const CPU_TUPLE_COST: f64 = 0.01;
-pub(crate) const CPU_OPERATOR_COST: f64 = 0.0025;
-pub(crate) const SEQ_PAGE_COST: f64 = 1.0;
-pub(crate) const RANDOM_PAGE_COST: f64 = 4.0;
-pub(crate) const CPU_INDEX_TUPLE_COST: f64 = 0.005;
+pub(crate) use crate::context::{cpu_index_tuple_cost, cpu_operator_cost, cpu_tuple_cost, effective_cache_size, random_page_cost, seq_page_cost};
 const BLCKSZ: f64 = 8192.0;
 
 /// Replace a non-finite or non-positive row estimate by 1 (PG clamps row estimates to at least one).
@@ -454,7 +450,7 @@ fn logical_rows(st: &PlannerState, plan: &LogicalPlan) -> Result<f64> {
 
 /// Cost of evaluating a target list over `rows` input rows (`cost_qual_eval` of the targets).
 pub(crate) fn projection_cost(st: &PlannerState, exprs: &[BoundExpr], rows: f64) -> f64 {
-    rows * exprs.iter().map(|e| crate::qual_order::per_row(st.ctx.env, &st.subplans, e)).sum::<f64>() * CPU_OPERATOR_COST
+    rows * exprs.iter().map(|e| crate::qual_order::per_row(st.ctx.env, &st.subplans, e)).sum::<f64>() * cpu_operator_cost()
 }
 
 /// Cost estimate of common node shapes: returns `Estimate` with startup/total cost filled from the
@@ -472,40 +468,40 @@ pub fn cost_node(shape: &str, rows: f64, width: u32, children: &[Estimate]) -> R
         "seqscan" => {
             // Pages from the output width; one page-read per page plus one tuple cost per row.
             let pages = rows * width as f64 / BLCKSZ;
-            (0.0, pages * SEQ_PAGE_COST + rows * CPU_TUPLE_COST)
+            (0.0, pages * seq_page_cost() + rows * cpu_tuple_cost())
         }
         "indexscan" => {
             // Descend the tree once (startup), then per row an index tuple, a heap tuple and a heap page.
-            let s = RANDOM_PAGE_COST;
-            (s, s + rows * (CPU_INDEX_TUPLE_COST + CPU_TUPLE_COST + RANDOM_PAGE_COST))
+            let s = random_page_cost();
+            (s, s + rows * (cpu_index_tuple_cost() + cpu_tuple_cost() + random_page_cost()))
         }
-        "filter" => (c0.startup_cost, c0.total_cost + c0.rows * CPU_OPERATOR_COST),
+        "filter" => (c0.startup_cost, c0.total_cost + c0.rows * cpu_operator_cost()),
         // Passing columns through is free; [`projection_cost`] adds what the target list evaluates.
         "project" => (c0.startup_cost, c0.total_cost),
         "sort" => {
             // Blocking: all input is consumed before the first row; cost 2 * cpu_operator * n * log2(n).
             let n = rows.max(1.0);
-            let sort_cost = 2.0 * CPU_OPERATOR_COST * n * n.log2();
+            let sort_cost = 2.0 * cpu_operator_cost() * n * n.log2();
             let startup = c0.total_cost + sort_cost;
-            (startup, startup + rows * CPU_TUPLE_COST)
+            (startup, startup + rows * cpu_tuple_cost())
         }
         "hashagg" => {
-            let startup = c0.total_cost + c0.rows * CPU_OPERATOR_COST;
-            (startup, startup + rows * CPU_TUPLE_COST)
+            let startup = c0.total_cost + c0.rows * cpu_operator_cost();
+            (startup, startup + rows * cpu_tuple_cost())
         }
-        "groupagg" => (c0.startup_cost, c0.total_cost + c0.rows * CPU_OPERATOR_COST + rows * CPU_TUPLE_COST),
+        "groupagg" => (c0.startup_cost, c0.total_cost + c0.rows * cpu_operator_cost() + rows * cpu_tuple_cost()),
         "hashjoin" => {
             // Build the hash table from the inner (build) child, then probe with the outer child.
-            let startup = c1.total_cost + c1.rows * CPU_OPERATOR_COST;
-            (startup, startup + c0.total_cost + c0.rows * CPU_OPERATOR_COST + rows * CPU_TUPLE_COST)
+            let startup = c1.total_cost + c1.rows * cpu_operator_cost();
+            (startup, startup + c0.total_cost + c0.rows * cpu_operator_cost() + rows * cpu_tuple_cost())
         }
         "mergejoin" => (
             c0.startup_cost + c1.startup_cost,
-            c0.total_cost + c1.total_cost + (c0.rows + c1.rows) * CPU_OPERATOR_COST + rows * CPU_TUPLE_COST,
+            c0.total_cost + c1.total_cost + (c0.rows + c1.rows) * cpu_operator_cost() + rows * cpu_tuple_cost(),
         ),
         "nestloop" => {
             // The inner child is re-scanned once per outer row.
-            (c0.startup_cost + c1.startup_cost, c0.total_cost + c0.rows * c1.total_cost + rows * CPU_TUPLE_COST)
+            (c0.startup_cost + c1.startup_cost, c0.total_cost + c0.rows * c1.total_cost + rows * cpu_tuple_cost())
         }
         "limit" => {
             // Only the fraction of the input actually consumed is paid for after startup.
@@ -516,25 +512,25 @@ pub fn cost_node(shape: &str, rows: f64, width: u32, children: &[Estimate]) -> R
         "append" => {
             let startup = children.first().map(|c| c.startup_cost).unwrap_or(0.0);
             let total: f64 = children.iter().map(|c| c.total_cost).sum();
-            (startup, total + rows * CPU_TUPLE_COST)
+            (startup, total + rows * cpu_tuple_cost())
         }
-        "unique" => (c0.startup_cost, c0.total_cost + c0.rows * CPU_OPERATOR_COST),
+        "unique" => (c0.startup_cost, c0.total_cost + c0.rows * cpu_operator_cost()),
         "setop" => {
             let input_rows: f64 = children.iter().map(|c| c.rows).sum();
             let input_cost: f64 = children.iter().map(|c| c.total_cost).sum();
-            let startup = input_cost + input_rows * CPU_OPERATOR_COST;
-            (startup, startup + rows * CPU_TUPLE_COST)
+            let startup = input_cost + input_rows * cpu_operator_cost();
+            (startup, startup + rows * cpu_tuple_cost())
         }
         "window" => {
-            let startup = c0.total_cost + c0.rows * CPU_OPERATOR_COST;
-            (startup, startup + rows * CPU_TUPLE_COST)
+            let startup = c0.total_cost + c0.rows * cpu_operator_cost();
+            (startup, startup + rows * cpu_tuple_cost())
         }
-        "materialize" => (c0.startup_cost, c0.total_cost + c0.rows * CPU_OPERATOR_COST),
+        "materialize" => (c0.startup_cost, c0.total_cost + c0.rows * cpu_operator_cost()),
         // PG cost_valuesscan: one operator eval and one tuple cost per row (3 VALUES rows cost 0.04).
-        "values" => (0.0, rows * (CPU_OPERATOR_COST + CPU_TUPLE_COST)),
-        "function" => (0.0, rows * CPU_TUPLE_COST),
+        "values" => (0.0, rows * (cpu_operator_cost() + cpu_tuple_cost())),
+        "function" => (0.0, rows * cpu_tuple_cost()),
         // PG create_result_path: a one-row Result costs one cpu_tuple_cost (EXPLAIN SELECT 1 shows 0.01).
-        "result" => (0.0, CPU_TUPLE_COST),
+        "result" => (0.0, cpu_tuple_cost()),
         _ => return Err(PgError::internal(format!("cost_node: unknown node shape '{}'", shape))),
     };
     Ok(Estimate { startup_cost: startup, total_cost: total, rows, width })

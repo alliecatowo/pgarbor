@@ -1934,7 +1934,7 @@ fn cmp_dist_id_f32(a: &(f32, u32), b: &(f32, u32)) -> Ordering {
 }
 
 /// Forward-pass Algorithm 4 heuristic over `f32` candidates. Returns survivors in ascending
-/// `(dist, id)` order alongside exact `(sel_mask, tested_mask)` bitmasks (valid when `max_m <= 63`).
+/// `(dist, id)` order alongside exact `(sel_mask, tested_mask)` bitmasks (valid when `max_m <= 126`).
 #[allow(clippy::too_many_arguments)]
 fn select_neighbors_forward_f32<const M: u8>(
     flat: &[f32],
@@ -1945,7 +1945,7 @@ fn select_neighbors_forward_f32<const M: u8>(
     discarded: &mut Vec<usize>,
     keep_flags: &mut Vec<u8>,
     out_pairs: &mut Vec<(f32, u32)>,
-) -> (u64, u64) {
+) -> (u128, u128) {
     out_pairs.clear();
     if max_m == 0 || candidates.is_empty() {
         return (0, 0);
@@ -1956,7 +1956,7 @@ fn select_neighbors_forward_f32<const M: u8>(
         return (0, 0);
     }
 
-    let track_masks = max_m <= 62;
+    let track_masks = max_m <= 126;
     keep_flags.clear();
     keep_flags.resize(candidates.len(), 0u8);
     selected.clear();
@@ -1986,12 +1986,12 @@ fn select_neighbors_forward_f32<const M: u8>(
         }
     }
 
-    let mut sel_mask = 0u64;
-    let mut tested_mask = 0u64;
+    let mut sel_mask = 0u128;
+    let mut tested_mask = 0u128;
     for (pos, &flag) in keep_flags.iter().enumerate() {
         if (flag & (2 | 4)) != 0 {
             if track_masks {
-                let bit = 1u64 << out_pairs.len();
+                let bit = 1u128 << out_pairs.len();
                 if (flag & 2) != 0 {
                     sel_mask |= bit;
                     tested_mask |= bit;
@@ -2014,8 +2014,8 @@ fn add_reverse_edge_l0_f32<const M: u8>(
     l0_edges: &mut [u32],
     l0_dists: &mut [f32],
     l0_len: &mut [u8],
-    l0_sel_mask: &mut [u64],
-    l0_tested_mask: &mut [u64],
+    l0_sel_mask: &mut [u128],
+    l0_tested_mask: &mut [u128],
     m0: usize,
     nb_id: u32,
     new_id: u32,
@@ -2049,13 +2049,12 @@ fn add_reverse_edge_l0_f32<const M: u8>(
         l0_edges[base + p] = new_id;
         l0_dists[base + p] = d_new;
         l0_len[nb] = (len + 1) as u8;
-        l0_sel_mask[nb] = 0;
-        l0_tested_mask[nb] = 0;
+        if m0 <= 126 { l0_sel_mask[nb] = 0; l0_tested_mask[nb] = 0; }
         return;
     }
 
     // Full (`len == m0`): check O(1) exact reject when all `m0` existing edges are already diverse.
-    let track_masks = m0 <= 62;
+    let track_masks = m0 <= 126;
     let old_sel = if track_masks { l0_sel_mask[nb] } else { 0 };
     let old_tested = if track_masks { l0_tested_mask[nb] } else { 0 };
     if track_masks && p == m0 && old_sel.count_ones() as usize == m0 {
@@ -2073,8 +2072,8 @@ fn add_reverse_edge_l0_f32<const M: u8>(
     merged_dists.extend_from_slice(&l0_dists[base + p..base + m0]);
 
     let total = m0 + 1;
-    let mut new_sel = 0u64;
-    let mut new_tested = 0u64;
+    let mut new_sel = 0u128;
+    let mut new_tested = 0u128;
     let mut idx_added = false;
     let mut changed = false;
     selected.clear();
@@ -2123,12 +2122,12 @@ fn add_reverse_edge_l0_f32<const M: u8>(
         };
 
         if track_masks {
-            new_tested |= 1u64 << i;
+            new_tested |= 1u128 << i;
         }
         if is_closer {
             selected.push(e_id);
             if track_masks {
-                new_sel |= 1u64 << i;
+                new_sel |= 1u128 << i;
             }
         } else {
             discarded.push(i);
@@ -2148,7 +2147,7 @@ fn add_reverse_edge_l0_f32<const M: u8>(
         }
         if selected.len() == m0 {
             // Find the single index not in `new_sel`.
-            let full_mask = (1u64 << total) - 1;
+            let full_mask = (1u128 << total) - 1;
             let missing = (!new_sel) & full_mask;
             if missing != 0 {
                 dropped = missing.trailing_zeros() as usize;
@@ -2178,8 +2177,8 @@ fn add_reverse_edge_l0_f32<const M: u8>(
 
     // Compact surviving `m0` entries in sorted ascending order and shift bitmasks down past `dropped`.
     let mut w = 0usize;
-    let mut out_sel = 0u64;
-    let mut out_tested = 0u64;
+    let mut out_sel = 0u128;
+    let mut out_tested = 0u128;
     for i in 0..total {
         if i == dropped {
             continue;
@@ -2187,10 +2186,10 @@ fn add_reverse_edge_l0_f32<const M: u8>(
         l0_edges[base + w] = merged_ids[i];
         l0_dists[base + w] = merged_dists[i];
         if ((new_sel >> i) & 1) != 0 {
-            out_sel |= 1u64 << w;
+            out_sel |= 1u128 << w;
         }
         if ((new_tested >> i) & 1) != 0 {
-            out_tested |= 1u64 << w;
+            out_tested |= 1u128 << w;
         }
         w += 1;
     }
@@ -2220,8 +2219,8 @@ fn hnsw_build_dense_f32<const M: u8>(
     let mut l0_edges: Vec<u32> = vec![0u32; n.saturating_mul(m0)];
     let mut l0_dists: Vec<f32> = vec![0.0f32; n.saturating_mul(m0)];
     let mut l0_len: Vec<u8> = vec![0u8; n];
-    let mut l0_sel_mask: Vec<u64> = if m0 <= 62 { vec![0u64; n] } else { Vec::new() };
-    let mut l0_tested_mask: Vec<u64> = if m0 <= 62 { vec![0u64; n] } else { Vec::new() };
+    let mut l0_sel_mask: Vec<u128> = if m0 <= 126 { vec![0u128; n] } else { Vec::new() };
+    let mut l0_tested_mask: Vec<u128> = if m0 <= 126 { vec![0u128; n] } else { Vec::new() };
     let mut upper_slot: Vec<u32> = vec![u32::MAX; n];
     let mut upper_nodes: Vec<Vec<Vec<u32>>> = Vec::new();
 
@@ -2386,13 +2385,13 @@ fn hnsw_build_dense_f32<const M: u8>(
             l0_dists[my_base + j] = d;
         }
         l0_len[idx_usize] = chosen_buf.len() as u8;
-        if m0 <= 62 {
+        if m0 <= 126 {
             l0_sel_mask[idx_usize] = sel_mask;
             l0_tested_mask[idx_usize] = tested_mask;
         }
 
-        let sel_slice: &mut [u64] = &mut l0_sel_mask;
-        let tested_slice: &mut [u64] = &mut l0_tested_mask;
+        let sel_slice: &mut [u128] = &mut l0_sel_mask;
+        let tested_slice: &mut [u128] = &mut l0_tested_mask;
         for &(d_nb, nb_id) in &chosen_buf {
             add_reverse_edge_l0_f32::<M>(
                 flat,

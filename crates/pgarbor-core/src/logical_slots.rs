@@ -230,6 +230,8 @@ pub struct LogicalSlotManager {
     slots: Mutex<BTreeMap<String, LogicalSlot>>,
     slot_count: AtomicUsize,
     #[cfg(not(target_arch = "wasm32"))]
+    waiters: AtomicUsize,
+    #[cfg(not(target_arch = "wasm32"))]
     wait_mu: Mutex<u64>,
     #[cfg(not(target_arch = "wasm32"))]
     wait_cv: std::sync::Condvar,
@@ -263,6 +265,11 @@ impl LogicalSlotManager {
     pub fn notify_writer_finished(&self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            // Pairs with waiter's `SeqCst` increment before checking `inflight_writers`.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.waiters.load(Ordering::Acquire) == 0 {
+                return;
+            }
             let mut seq = self.wait_mu.lock().unwrap_or_else(PoisonError::into_inner);
             *seq = seq.wrapping_add(1);
             self.wait_cv.notify_all();
@@ -281,56 +288,46 @@ impl LogicalSlotManager {
         interrupts: &Interrupts,
         timeout: Option<Duration>,
     ) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        #[cfg(not(target_arch = "wasm32"))]
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let _waiter_guard = { self.waiters.fetch_add(1, Ordering::SeqCst); WaiterGuard(&self.waiters) };
         let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
         loop {
             interrupts.check()?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let seen_seq = *self.wait_mu.lock().unwrap_or_else(PoisonError::into_inner);
             let writers = inflight_writers(engine, branch, database, caller);
-            if writers.is_empty() {
-                return Ok(());
+            if writers.is_empty() { return Ok(()); }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let wait_for = match deadline {
+                    Some(dl) => {
+                        let now = Instant::now();
+                        if now >= dl {
+                            return Err(PgError::new(
+                                SqlState::QUERY_CANCELED,
+                                format!("timed out waiting for {} in-flight write transaction(s) while creating replication slot", writers.len()),
+                            ));
+                        }
+                        dl.saturating_duration_since(now).min(INFLIGHT_WAIT_POLL)
+                    }
+                    None => INFLIGHT_WAIT_POLL,
+                };
+                let guard = self.wait_mu.lock().unwrap_or_else(PoisonError::into_inner);
+                if *guard == seen_seq { let _ = self.wait_cv.wait_timeout(guard, wait_for); }
             }
-            if let Some(dl) = deadline {
-                let now = Instant::now();
-                if now >= dl {
-                    return Err(PgError::new(
-                        SqlState::QUERY_CANCELED,
-                        format!(
-                            "timed out waiting for {} in-flight write transaction(s) while creating replication slot",
-                            writers.len()
-                        ),
-                    ));
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let wait_for = dl.saturating_duration_since(now).min(INFLIGHT_WAIT_POLL);
-                    let guard = self.wait_mu.lock().unwrap_or_else(PoisonError::into_inner);
-                    let _ = self.wait_cv.wait_timeout(guard, wait_for);
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    return Err(PgError::new(
-                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                        format!(
-                            "cannot wait for {} in-flight write transaction(s) on single-threaded target",
-                            writers.len()
-                        ),
-                    ));
-                }
-            } else {
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let guard = self.wait_mu.lock().unwrap_or_else(PoisonError::into_inner);
-                    let _ = self.wait_cv.wait_timeout(guard, INFLIGHT_WAIT_POLL);
-                }
-                #[cfg(target_arch = "wasm32")]
-                {
-                    return Err(PgError::new(
-                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                        format!(
-                            "cannot wait for {} in-flight write transaction(s) on single-threaded target",
-                            writers.len()
-                        ),
-                    ));
-                }
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = deadline;
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("cannot wait for {} in-flight write transaction(s) on single-threaded target", writers.len()),
+                ));
             }
         }
     }

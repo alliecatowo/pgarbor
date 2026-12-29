@@ -22,7 +22,7 @@ use pgarbor_types::TypeId;
 
 use super::relids::Relids;
 use crate::context::PlannerState;
-use crate::cost::{CPU_OPERATOR_COST, CPU_TUPLE_COST};
+use crate::cost::{cpu_operator_cost, cpu_tuple_cost};
 use crate::plan::SetOpCmd;
 use crate::relstats::clamp_rows;
 use crate::scan_cost::Cost;
@@ -667,7 +667,7 @@ fn generate_recursion_path(
 
     let cost = Cost {
         startup: lpath.cost.startup,
-        total: lpath.cost.total + rpath.cost.total + CPU_TUPLE_COST * (lpath.rows + rpath.rows * 10.0),
+        total: lpath.cost.total + rpath.cost.total + cpu_tuple_cost() * (lpath.rows + rpath.rows * 10.0),
     };
     let rows = clamp_rows(lpath.rows + rpath.rows * 10.0);
     let width = lpath.width.max(rpath.width);
@@ -772,8 +772,8 @@ fn build_setop_child_paths(
                         limit_tuples: subroot.limit_tuples,
                     },
                     cost: Cost {
-                        startup: subpath.cost.total + CPU_OPERATOR_COST * subpath.rows * (subpath.rows.max(2.0)).log2(),
-                        total: subpath.cost.total + CPU_OPERATOR_COST * subpath.rows * (subpath.rows.max(2.0)).log2() + CPU_TUPLE_COST * subpath.rows,
+                        startup: subpath.cost.total + cpu_operator_cost() * subpath.rows * (subpath.rows.max(2.0)).log2(),
+                        total: subpath.cost.total + cpu_operator_cost() * subpath.rows * (subpath.rows.max(2.0)).log2() + cpu_tuple_cost() * subpath.rows,
                     },
                     rows: subpath.rows,
                     width: subpath.width,
@@ -791,8 +791,8 @@ fn build_setop_child_paths(
                         limit_tuples: subroot.limit_tuples,
                     },
                     cost: Cost {
-                        startup: subpath.cost.startup + CPU_OPERATOR_COST * subpath.rows.max(1.0),
-                        total: subpath.cost.total + CPU_OPERATOR_COST * subpath.rows * 1.5,
+                        startup: subpath.cost.startup + cpu_operator_cost() * subpath.rows.max(1.0),
+                        total: subpath.cost.total + cpu_operator_cost() * subpath.rows * 1.5,
                     },
                     rows: subpath.rows,
                     width: subpath.width,
@@ -1040,8 +1040,8 @@ fn generate_union_paths(
                         limit_tuples: -1.0,
                     },
                     cost: Cost {
-                        startup: path.cost.total + CPU_OPERATOR_COST * path.rows * path.rows.max(2.0).log2(),
-                        total: path.cost.total + CPU_OPERATOR_COST * path.rows * path.rows.max(2.0).log2() + CPU_TUPLE_COST * path.rows,
+                        startup: path.cost.total + cpu_operator_cost() * path.rows * path.rows.max(2.0).log2(),
+                        total: path.cost.total + cpu_operator_cost() * path.rows * path.rows.max(2.0).log2() + cpu_tuple_cost() * path.rows,
                     },
                     rows: path.rows,
                     width: path.width,
@@ -1060,7 +1060,7 @@ fn generate_union_paths(
                         num_cols: nkeys,
                         num_groups: d_num_groups,
                     },
-                    cost: Cost { total: path.cost.total + CPU_OPERATOR_COST * path.rows * nkeys as f64, ..path.cost },
+                    cost: Cost { total: path.cost.total + cpu_operator_cost() * path.rows * nkeys as f64, ..path.cost },
                     rows: d_num_groups,
                     width: path.width,
                     disabled_nodes: path.disabled_nodes,
@@ -1078,8 +1078,8 @@ fn generate_union_paths(
                         limit_tuples: -1.0,
                     },
                     cost: Cost {
-                        startup: gp.cost.total + CPU_OPERATOR_COST * gp.rows * gp.rows.max(2.0).log2(),
-                        total: gp.cost.total + CPU_OPERATOR_COST * gp.rows * gp.rows.max(2.0).log2() + CPU_TUPLE_COST * gp.rows,
+                        startup: gp.cost.total + cpu_operator_cost() * gp.rows * gp.rows.max(2.0).log2(),
+                        total: gp.cost.total + cpu_operator_cost() * gp.rows * gp.rows.max(2.0).log2() + cpu_tuple_cost() * gp.rows,
                     },
                     rows: gp.rows,
                     width: gp.width,
@@ -1097,7 +1097,7 @@ fn generate_union_paths(
                             num_cols: nkeys,
                             num_groups: d_num_groups,
                         },
-                        cost: Cost { total: sp.cost.total + CPU_OPERATOR_COST * sp.rows * nkeys as f64, ..sp.cost },
+                        cost: Cost { total: sp.cost.total + cpu_operator_cost() * sp.rows * nkeys as f64, ..sp.cost },
                         rows: d_num_groups,
                         width: sp.width,
                         disabled_nodes: sp.disabled_nodes,
@@ -1119,7 +1119,7 @@ fn generate_union_paths(
                         num_cols: tlist.len(),
                         num_groups: d_num_groups,
                     },
-                    cost: Cost { total: mapath.cost.total + CPU_OPERATOR_COST * mapath.rows * tlist.len() as f64, ..mapath.cost },
+                    cost: Cost { total: mapath.cost.total + cpu_operator_cost() * mapath.rows * tlist.len() as f64, ..mapath.cost },
                     rows: d_num_groups,
                     width: mapath.width,
                     disabled_nodes: mapath.disabled_nodes,
@@ -1144,7 +1144,7 @@ fn make_append_path(subpaths: &[SetOpPath], first_partial_path: usize, parallel_
     let width = subpaths.iter().map(|p| p.width).fold(0.0, f64::max);
     let disabled_nodes: u32 = subpaths.iter().map(|p| p.disabled_nodes).sum();
     let startup = subpaths.first().map_or(0.0, |p| p.cost.startup);
-    let total = subpaths.iter().map(|p| p.cost.total).sum::<f64>() + CPU_TUPLE_COST * APPEND_CPU_COST_MULTIPLIER * rows;
+    let total = subpaths.iter().map(|p| p.cost.total).sum::<f64>() + cpu_tuple_cost() * APPEND_CPU_COST_MULTIPLIER * rows;
     let parallel_safe = subpaths.iter().all(|p| p.parallel_safe);
     SetOpPath {
         kind: SetOpPathKind::Append {
@@ -1168,10 +1168,10 @@ fn make_merge_append_path(subpaths: &[SetOpPath], pathkeys: Vec<u32>) -> SetOpPa
     let width = subpaths.iter().map(|p| p.width).fold(0.0, f64::max);
     let disabled_nodes: u32 = subpaths.iter().map(|p| p.disabled_nodes).sum();
     let streams = (subpaths.len() as f64).max(2.0);
-    let compare = 2.0 * CPU_OPERATOR_COST * streams.log2();
+    let compare = 2.0 * cpu_operator_cost() * streams.log2();
     let startup = subpaths.iter().map(|p| p.cost.startup).sum::<f64>() + compare * streams;
     let total = subpaths.iter().map(|p| p.cost.total).sum::<f64>()
-        + CPU_TUPLE_COST * APPEND_CPU_COST_MULTIPLIER * rows
+        + cpu_tuple_cost() * APPEND_CPU_COST_MULTIPLIER * rows
         + compare * streams
         + compare * rows;
     let parallel_safe = subpaths.iter().all(|p| p.parallel_safe);
@@ -1320,7 +1320,7 @@ fn generate_nonunion_paths(
 
     let ncols = tlist.len() as f64;
     if can_hash {
-        let startup = lpath.cost.total + rpath.cost.total + CPU_OPERATOR_COST * (lpath.rows + rpath.rows) * ncols;
+        let startup = lpath.cost.total + rpath.cost.total + cpu_operator_cost() * (lpath.rows + rpath.rows) * ncols;
         let disabled = lpath.disabled_nodes + rpath.disabled_nodes + u32::from(!root.st.ctx.options.enable_hashagg);
         add_setop_path(
             &mut result_rel,
@@ -1334,7 +1334,7 @@ fn generate_nonunion_paths(
                     num_groups: d_num_groups,
                     num_output_rows: d_num_output_rows,
                 },
-                cost: Cost { startup, total: startup + CPU_OPERATOR_COST * d_num_output_rows },
+                cost: Cost { startup, total: startup + cpu_operator_cost() * d_num_output_rows },
                 rows: d_num_output_rows,
                 width: lpath.width,
                 disabled_nodes: disabled,
@@ -1359,8 +1359,8 @@ fn generate_nonunion_paths(
                         limit_tuples: -1.0,
                     },
                     cost: Cost {
-                        startup: cheapest.cost.total + CPU_OPERATOR_COST * cheapest.rows * cheapest.rows.max(2.0).log2(),
-                        total: cheapest.cost.total + CPU_OPERATOR_COST * cheapest.rows * cheapest.rows.max(2.0).log2() + CPU_TUPLE_COST * cheapest.rows,
+                        startup: cheapest.cost.total + cpu_operator_cost() * cheapest.rows * cheapest.rows.max(2.0).log2(),
+                        total: cheapest.cost.total + cpu_operator_cost() * cheapest.rows * cheapest.rows.max(2.0).log2() + cpu_tuple_cost() * cheapest.rows,
                     },
                     rows: cheapest.rows,
                     width: cheapest.width,
@@ -1373,7 +1373,7 @@ fn generate_nonunion_paths(
         };
         let slpath = ensure_sorted(&left.rel, &lpath);
         let srpath = ensure_sorted(&right.rel, &rpath);
-        let total = slpath.cost.total + srpath.cost.total + CPU_OPERATOR_COST * (slpath.rows + srpath.rows) * ncols + CPU_OPERATOR_COST * d_num_output_rows;
+        let total = slpath.cost.total + srpath.cost.total + cpu_operator_cost() * (slpath.rows + srpath.rows) * ncols + cpu_operator_cost() * d_num_output_rows;
         add_setop_path(
             &mut result_rel,
             SetOpPath {

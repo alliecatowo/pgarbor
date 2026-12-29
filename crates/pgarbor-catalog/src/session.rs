@@ -184,10 +184,14 @@ pub struct BranchRow {
 pub enum BranchOp {
     /// Fork `name` from `from` (the session's branch when `None`), or from a snapshot of it.
     Create { name: String, from: Option<String>, snapshot: Option<String> },
+    /// Fork `name` from `from` (the session's branch when `None`) at a historical timestamp or LSN.
+    CreateAt { name: String, from: Option<String>, at: String },
     Rename { name: String, new_name: String },
     Delete { name: String },
     /// Replace `name`'s data with its parent's head, another branch's head or one of its snapshots.
     Reset { name: String, from: Option<String>, snapshot: Option<String> },
+    /// Rewind `name` to a historical timestamp or LSN, preserving the old head as an undo branch.
+    Rewind { name: String, at: String, undo_name: Option<String> },
     Snapshot { branch: String, label: String },
 }
 

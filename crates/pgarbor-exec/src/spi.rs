@@ -172,6 +172,9 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
     let g = cx.se.guc;
     let on = |name: &str| g.get(name).map(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1")).unwrap_or(true);
     let standard = PlanOptions::default();
+    let real = |n: &str, d: f64| g.get(n).and_then(|v| v.parse::<f64>().ok()).unwrap_or(d);
+    let ecs = g.get("effective_cache_size").and_then(|v| if v.bytes().all(|b| b.is_ascii_digit()) { v.parse::<f64>().ok() } else { crate::memory_model::bytes(&v).map(|b| b as f64 / 8192.0) }).unwrap_or(standard.cost.effective_cache_size);
+    let sc = standard.cost;
     PlanOptions {
         parallel: pgarbor_plan::parallel::ParallelOptions::from_settings(|name| g.get(name)),
         enable_seqscan: on("enable_seqscan"),
@@ -200,6 +203,7 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
         constraint_exclusion: g.get("constraint_exclusion").map_or(standard.constraint_exclusion, |v| ConstraintExclusion::named(&v)),
         hash_mem: crate::memory_model::hash_mem(cx) as f64,
         work_mem: g.get("work_mem").and_then(|v| crate::memory_model::bytes(&v)).map_or(standard.work_mem, |b| b as f64),
+        cost: pgarbor_plan::context::CostParams { seq_page_cost: real("seq_page_cost", sc.seq_page_cost), random_page_cost: real("random_page_cost", sc.random_page_cost), effective_cache_size: ecs, cpu_tuple_cost: real("cpu_tuple_cost", sc.cpu_tuple_cost), cpu_index_tuple_cost: real("cpu_index_tuple_cost", sc.cpu_index_tuple_cost), cpu_operator_cost: real("cpu_operator_cost", sc.cpu_operator_cost) },
         io_config: cx.se.io.clone(),
         ..standard
     }

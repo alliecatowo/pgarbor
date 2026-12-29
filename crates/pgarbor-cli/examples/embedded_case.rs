@@ -179,7 +179,7 @@ mod tests {
     fn unsupported_size_keeps_the_transcript_going() {
         let t = run(json!({"id":"t","steps":[
             sql("a","SET TIME ZONE 'Europe/London'"),
-            sql("a","SELECT pg_database_size('template1')"),
+            sql("a","SELECT pg_indexes_size('pg_catalog.pg_class')"),
             sql("a","SET TIME ZONE 'UTC'"),
             sql("a","SELECT timestamptz '2001-07-01 12:00:00+00' AS utc")]}))
             .unwrap_or_else(|e| panic!("CAT-49 escaped as bridge_error: {e:?}"));
@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn unsupported_error_ends_simple_query_results() {
         let t=run(json!({"id":"t","steps":[sql("a",
-            "SET TIME ZONE 'Europe/London'; SELECT 1 AS one; SELECT pg_database_size('template1'); SELECT 2 AS two")]}))
+            "SET TIME ZONE 'Europe/London'; SELECT 1 AS one; SELECT pg_indexes_size('pg_catalog.pg_class'); SELECT 2 AS two")]}))
             .unwrap_or_else(|e| panic!("CAT-49 escaped as bridge_error: {e:?}"));
         let results=t["steps"][0]["results"].as_array().cloned().unwrap_or_default();
         let kinds:Vec<_>=results.iter().map(|r|r["kind"].clone()).collect();
@@ -211,7 +211,7 @@ mod tests {
     fn unsupported_error_skips_following_statement_and_prevents_commit() {
         let t=run(json!({"id":"t","setup":"CREATE TABLE marker(id int)","steps":[
             sql("a","SET TIME ZONE 'Europe/London'"),sql("a","BEGIN"),
-            sql("a","SELECT pg_database_size('template1'); INSERT INTO marker VALUES (1)"),
+            sql("a","SELECT pg_indexes_size('pg_catalog.pg_class'); INSERT INTO marker VALUES (1)"),
             sql("a","COMMIT"),sql("a","SELECT count(*) AS n FROM marker")]}))
             .unwrap_or_else(|e| panic!("CAT-49 escaped as bridge_error: {e:?}"));
         assert_eq!(t["steps"][2]["txn_status"],"E","{t}");

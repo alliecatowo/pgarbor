@@ -140,6 +140,7 @@ mod recheck;
 mod record_check;
 mod rel_locks;
 mod relsize;
+mod relsize_other_db;
 mod currtid;
 pub mod plpgsql;
 pub mod result;
