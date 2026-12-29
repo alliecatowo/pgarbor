@@ -191,17 +191,9 @@ impl Drop for PrivateTempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&
 fn set_private_mode(path: &Path) -> CliResult<()> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let not_regular = || CliError::refused(format!("temporary database path \"{}\" is not a regular file", path.display()));
-    let is_symlink_err = |e: &std::io::Error| match e.raw_os_error() {
-        Some(libc::ELOOP) => true,
-        #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
-        Some(libc::EMLINK) => true,
-        #[cfg(target_os = "netbsd")]
-        Some(libc::EFTYPE) => true,
-        _ => false,
-    };
     let file = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
         Ok(f) => f,
-        Err(e) if is_symlink_err(&e) => return Err(not_regular()),
+        Err(e) if crate::open::is_symlink_open_error(&e) => return Err(not_regular()),
         Err(e) => return Err(CliError::io("open temp database to set permissions", &e)),
     };
     if !file.metadata().map_err(|e| CliError::io("inspect temp database permissions", &e))?.is_file() {
