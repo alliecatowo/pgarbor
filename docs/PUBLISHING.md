@@ -76,9 +76,9 @@ In **crates.io -> Crate Settings -> Trusted Publishing** (for each publishable c
 
 Fallback: set `CARGO_REGISTRY_TOKEN` as a secret inside the `crates` GitHub Environment. When present, the `crates` job uses it instead of `rust-lang/crates-io-auth-action`.
 
-Before the first live crates.io upload:
-1. Add explicit `version` fields alongside workspace path dependencies in root `Cargo.toml`.
-2. Ensure publishable crates do not depend on `publish = false` crates (check `pgarbor`'s optional `pgarbor-regress` dependency).
+Run `mise run crates-package` for a local install check. The task stages the public workspace in a fresh directory under `target`. It retains external lockfile pins, copies dashboard assets and notices, and removes the source-only regression feature from the release copy. It then unpacks Cargo's archives, builds with local overrides for the unpublished crates, installs the CLI, starts the dashboard and tests branch isolation in a Rust application.
+
+For a registry dry run, dispatch `mise exec -- gh workflow run publish.yml -f publish_crates=true -f dry_run=true`. The read-only job checks all crates together and stores the archives and SHA256SUMS on GitHub. A live run requires explicit registry access. Only the publishing job requests identity credentials. It verifies the source bundle and publishes the workspace with Cargo's dependency ordering.
 
 ### 3. npmjs.org (`--provenance`)
 
@@ -99,7 +99,7 @@ Every run of `publish.yml` renders [`packaging/homebrew/pgarbor.rb.tmpl`](../pac
 
 ### 5. Tag-Triggered Full Release
 
-Pushing a version tag matching `packaging/VERSION` triggers all jobs in `publish.yml` with `dry_run=false`:
+Pushing a stable version tag matching `packaging/VERSION` triggers all jobs in `publish.yml` with `dry_run=false`. Prerelease tags skip crates.io, PyPI and npmjs.org. Use the GitHub prerelease workflow for pre-alpha builds.
 
 ```sh
 git tag -s "v$(cat packaging/VERSION)" -m "PGArbor v$(cat packaging/VERSION)"
@@ -121,10 +121,10 @@ python3 scripts/check_publish_readiness.py --print-crate-order
 python3 packaging/npm-ghpkg.py --self-test
 ```
 
-Use `--strict-crates` to fail on crates.io prerequisites (unversioned workspace path dependencies and optional dependencies on `publish = false` crates):
+Use the package task to run strict crate validation on the staged release. Running the checker directly with `--strict-crates` against the development checkout also reports its private regression dependency.
 
 ```sh
-python3 scripts/check_publish_readiness.py --strict-crates
+mise run crates-package
 ```
 
 ### Common issues
@@ -135,6 +135,6 @@ python3 scripts/check_publish_readiness.py --strict-crates
 | `403 Forbidden` pushing to GHCR or GitHub Packages npm | Confirm repository workflow permissions allow `packages: write` and the package scope (`@alliecatowo`) matches the repository owner. |
 | PyPI job rejects wheel for `Private :: Do Not Upload` | Remove `"Private :: Do Not Upload"` from `bindings/python/pyproject.toml` when ready to publish publicly. |
 | `crates` job fails on unpublished internal crate or missing version | Add `version = "..."` to internal workspace deps in root `Cargo.toml` and verify `pgarbor` does not reference `publish = false` crates when packaging. |
-| `crates` job hits dependency-not-found on crates.io | Wait for crates.io index propagation (the workflow sleeps 15s between crates); rerun the failed job if needed. |
+| `crates` job hits dependency-not-found on crates.io | Check which versions are already published before retrying. Cargo handles dependency ordering within the workspace. |
 | `npm publish --provenance` fails with auth/env error | Confirm `NPM_TOKEN` is set in Environment `npm` and the job has `id-token: write`. |
 | `homebrew` artifact has `REPLACE_WITH_*_SHA256` | Run `prerelease.yml` first so the GitHub Release provides `SHA256SUMS`, then re-run `publish.yml`. |

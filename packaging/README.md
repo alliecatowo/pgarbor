@@ -9,14 +9,14 @@ cargo install --locked --git https://github.com/alliecatowo/pgarbor pgarbor-cli
 pgarbor version
 ```
 
-For the embedded Rust API use `pgarbor = { git = "https://github.com/alliecatowo/pgarbor" }` and pin a tested revision. Registry publication still requires versioned internal dependency metadata, self-contained crate assets (the CLI and catalog embed workspace files), ordered publication and trusted publishing configuration.
+For the embedded Rust API use `pgarbor = { git = "https://github.com/alliecatowo/pgarbor" }` and pin a tested revision. For a versioned local build, download and verify the release below. The individual `.crate` archives are for registry staging. The source bundle includes all PGArbor dependencies and the CLI dashboard.
 
 ## Install from a GitHub release
 
 Choose a published tag from [GitHub prereleases](https://github.com/alliecatowo/pgarbor/releases). Keep the same tag across your CLI, SDKs and container. These commands download every asset to a fresh directory so you can verify the complete checksum list. Stop if any check fails.
 
 ```sh
-tag=v0.1.0-pre-alpha.4
+tag=v0.1.0-pre-alpha.5
 gh release download "$tag" -R alliecatowo/pgarbor -D "packages-$tag"
 cd "packages-$tag"
 shasum -a 256 -c SHA256SUMS
@@ -38,9 +38,21 @@ pgarbor init quickstart.pga
 pgarbor exec quickstart.pga -c "SELECT 42 AS answer"
 ```
 
+### Build with Cargo
+
+Use Rust 1.97, a C toolchain and CMake. From the verified download directory, unpack the Rust workspace and build the CLI. Cargo downloads external dependencies according to the lockfile.
+
+```sh
+tar -xzf "pgarbor-source-${tag#v}.tar.gz"
+cargo install --locked --path "pgarbor-${tag#v}/crates/pgarbor-cli"
+pgarbor version
+```
+
+To embed the engine, keep the extracted directory and run `cargo add pgarbor --path /absolute/path/to/pgarbor-0.1.0-pre-alpha.5/crates/pgarbor` in your application.
+
 ### Connect from your application
 
-Install the Node tarball or Python wheel for your host. Both bundle the native library. Leave `PGARBOR_LIB` unset to use it. Python uses the equivalent version `0.1.0a4`.
+Install the Node tarball or Python wheel for your host. Both bundle the native library. Leave `PGARBOR_LIB` unset to use it. Python uses the equivalent version `0.1.0a5`.
 
 ```sh
 npm install "./pgarbor-node-$platform.tgz"
@@ -49,7 +61,7 @@ node -e 'const db=require("pgarbor").connect("quickstart.pga"); console.log(db.e
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install --no-index --find-links=. pgarbor==0.1.0a4
+.venv/bin/python -m pip install --no-index --find-links=. pgarbor==0.1.0a5
 .venv/bin/python -c 'import pgarbor; db=pgarbor.connect("quickstart.pga"); print(db.execute("SELECT 42").fetchall()); db.close()'
 ```
 
@@ -57,7 +69,7 @@ The [Go adapter](../bindings/go) uses the CLI on your PATH. From your Go module 
 
 ```toml
 [dependencies]
-pgarbor = { git = "https://github.com/alliecatowo/pgarbor", tag = "v0.1.0-pre-alpha.4" }
+pgarbor = { git = "https://github.com/alliecatowo/pgarbor", tag = "v0.1.0-pre-alpha.5" }
 ```
 
 See the [embedding guide](https://pgarbor.vercel.app/docs/embedding/) for query examples.
@@ -77,6 +89,6 @@ Connect as postgres to database postgres. Only the password options above and th
 
 ## Release procedure
 
-Set a fresh prerelease in [VERSION](VERSION), update the pinned examples here and run `mise run native`. Dispatch GitHub prerelease packages on main after review. The workflow derives the release, Go module and image tags from VERSION. The build verifies isolated installs, Go calls and a PostgreSQL client across a container restart. Publication runs only after both architectures and the container pass. Check GitHub package visibility separately. The image archive remains available even if GHCR denies the push.
+Set a fresh prerelease in [VERSION](VERSION), match the workspace version and internal pins in Cargo.toml, refresh Cargo.lock, update the examples here and run `mise run native` and `mise run crates-package`. Dispatch GitHub prerelease packages on main after review. The workflow derives the release, Go module and image tags from VERSION. The build verifies isolated installs, Go calls and a PostgreSQL client across a container restart. Publication runs only after both architectures, the Cargo install and the container pass. Check GitHub package visibility separately. The image archive remains available even if GHCR denies the push.
 
-After publication, download the full release into a fresh directory. From the repository root run `mise exec -- python3 packaging/site-release.py packages-v0.1.0-pre-alpha.4` with the download directory as the argument. Review the generated manifest against the published GitHub digests before merging it. The [install page](https://pgarbor.vercel.app/install/) pins that verified release so it can render commands and check files without a live API call.
+After publication, download the full release into a fresh directory. From the repository root run `mise exec -- python3 packaging/site-release.py packages-v0.1.0-pre-alpha.5` with the download directory as the argument. Review the generated manifest against the published GitHub digests before merging it. The [install page](https://pgarbor.vercel.app/install/) pins that verified release so it can render commands and check files without a live API call.

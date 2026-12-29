@@ -35,6 +35,33 @@ jobs:
           path: target/assets/*
           if-no-files-found: error
           retention-days: 3
+  cargo:
+    if: github.ref == 'refs/heads/main' && github.repository == 'alliecatowo/pgarbor'
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28
+        with:
+          version: 2026.11.2
+          install_args: rust node python
+          cache: false
+      - id: package
+        env:
+          MISE_AUTO_INSTALL: "false"
+        run: mise run crates-package
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: packages-cargo
+          path: |
+            ${{ steps.package.outputs.work }}/dist/*.crate
+            ${{ steps.package.outputs.work }}/dist/pgarbor-source-*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
   image:
     outputs:
       tag: ${{ steps.version.outputs.tag }}
@@ -64,7 +91,7 @@ jobs:
           path: pgarbor-image-linux-x64.tar.gz
           retention-days: 3
   publish:
-    needs: [native, image]
+    needs: [native, image, cargo]
     env:
       TAG: ${{ needs.image.outputs.tag }}
     runs-on: ubuntu-24.04
@@ -84,7 +111,12 @@ jobs:
         run: |
           set -euo pipefail
           cd assets
-          test "$(find . -type f | wc -l)" -eq 7
+          version="${TAG#v}"
+          test -s "pgarbor-source-$version.tar.gz"
+          test -s "pgarbor-$version.crate"
+          test -s "pgarbor-cli-$version.crate"
+          test "$(find . -type f -name "pgarbor*-$version.crate" | wc -l)" -eq 15
+          test "$(find . -type f | wc -l)" -eq 23
           for arch in linux-x64 darwin-arm64; do
             test "v$(tar -xOzf "pgarbor-$arch.tar.gz" pgarbor/VERSION)" = "$TAG"
           done
@@ -100,7 +132,7 @@ jobs:
           ensure_tag "bindings/go/$TAG"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --target "$GITHUB_SHA" --draft --prerelease --title "PGArbor $TAG" \
-              --notes "Pre-alpha for disposable local data. [Install and verify](https://github.com/$GH_REPO/blob/$TAG/packaging/README.md) · [License](https://github.com/$GH_REPO/blob/$TAG/LICENSING.md) · [SQL compatibility](https://github.com/$GH_REPO/blob/$TAG/docs/PARITY.md). Includes CLI and C libraries, Node tarballs, Python wheels and a Linux x64 Docker archive. Go module tag bindings/go/$TAG. No npm, PyPI or crates.io publication."
+              --notes "Pre-alpha for disposable local data. [Install and verify](https://github.com/$GH_REPO/blob/$TAG/packaging/README.md) · [License](https://github.com/$GH_REPO/blob/$TAG/LICENSING.md) · [SQL compatibility](https://github.com/$GH_REPO/blob/$TAG/docs/PARITY.md). Includes CLI and C libraries, a Rust workspace and Cargo archives, Node tarballs, Python wheels and a Linux x64 Docker archive. Go module tag bindings/go/$TAG. No npm, PyPI or crates.io publication."
           fi
           test "$(gh release view "$TAG" --json tagName --jq .tagName)" = "$TAG"
           if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = true ]; then

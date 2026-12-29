@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import sys
+import tomllib
 
 here = Path(__file__).resolve().parent
 version = (here / 'VERSION').read_text().strip()
@@ -21,6 +22,7 @@ for key, filename in {
     'linuxNode': 'pgarbor-node-linux-x64.tgz',
     'macNode': 'pgarbor-node-darwin-arm64.tgz',
     'docker': 'pgarbor-image-linux-x64.tar.gz',
+    'rust': f'pgarbor-source-{version}.tar.gz',
 }.items():
     assets[key] = filename
 for key, suffix in [('linuxPython', 'linux_x86_64'), ('macPython', 'macosx_*_arm64')]:
@@ -35,6 +37,15 @@ for key, filename in assets.items():
         digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     sums.remove(f'{digest}  ./{filename}')
     manifest[key] = dict(name=filename, bytes=path.stat().st_size, sha256=digest)
+members = tomllib.loads((here.parent / 'Cargo.toml').read_text())["workspace"]["members"]
+for member in members:
+    package = tomllib.loads((here.parent / member / "Cargo.toml").read_text())["package"]
+    if package.get("publish") is False:
+        continue
+    path = folder / f'{package["name"]}-{version}.crate'
+    with path.open('rb') as stream:
+        digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+    sums.remove(f'{digest}  ./{path.name}')
 if sums:
     raise SystemExit('Unrecognized checksums')
 output = here.parent / 'console/app/(site)/install/release.json'

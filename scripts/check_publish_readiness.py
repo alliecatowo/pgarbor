@@ -33,6 +33,7 @@ EXPECTED_WORKFLOW_JOBS = (
     "github-npm",
     "pypi",
     "npmjs",
+    "cargo-archives",
     "crates",
     "homebrew",
 )
