@@ -249,3 +249,52 @@ fn redact_wave46_all_five_bypasses() {
     let oc3 = redact_sql_literals("INSERT INTO u (id) VALUES (1) ON CONFLICT DO NOTHING\nSELECT 'literal_not_sql'");
     assert!(oc3.contains("'literal_not_sql'"), "oc3={oc3}");
 }
+
+#[test]
+fn redact_rule_do_instead_also_and_unicode_hex_guard() {
+    // CREATE RULE ... DO INSTEAD with secret dollar-quoted literal must redact unconditionally.
+    let rule_instead = redact_sql_literals(
+        "CREATE RULE r1 AS ON INSERT TO t DO INSTEAD UPDATE t SET password = $$rule_secret$$",
+    );
+    assert!(!rule_instead.contains("rule_secret") && rule_instead.contains("$$[REDACTED_SECRET]$$"), "rule_instead={rule_instead}");
+
+    let rule_instead_direct = redact_sql_literals(
+        "CREATE RULE r2 AS ON INSERT TO t DO INSTEAD SELECT set_config('app.api_key', 'nested_sec', true)",
+    );
+    assert!(!rule_instead_direct.contains("nested_sec") && rule_instead_direct.contains("[REDACTED_SECRET]"), "rule_instead_direct={rule_instead_direct}");
+
+    // Even if saw_do immediately precedes a dollar-quoted literal in an active secret context,
+    // `active` wins and masks the entire literal unconditionally.
+    let active_do_dollar = redact_sql_literals(
+        "INSERT INTO u (id, password) VALUES (1, DO $$active_wins$$)",
+    );
+    assert!(!active_do_dollar.contains("active_wins") && active_do_dollar.contains("$$[REDACTED_SECRET]$$"), "active_do_dollar={active_do_dollar}");
+
+    // CREATE RULE ... DO ALSO SELECT set_config(...) must clear saw_do so the key arg is tracked.
+    let rule_also = redact_sql_literals(
+        "CREATE RULE r3 AS ON INSERT TO t DO ALSO SELECT set_config('app.api_key', 'also_secret', true)",
+    );
+    assert!(!rule_also.contains("also_secret") && rule_also.contains("[REDACTED_SECRET]"), "rule_also={rule_also}");
+
+    // CREATE RULE ... DO DELETE ... $$secret$$ must clear saw_do before hitting the secret RHS.
+    let rule_del = redact_sql_literals(
+        "CREATE RULE r4 AS ON INSERT TO t DO DELETE FROM t WHERE token = $$del_secret$$",
+    );
+    assert!(!rule_del.contains("del_secret") && rule_del.contains("$$[REDACTED_SECRET]$$"), "rule_del={rule_del}");
+
+    // Valid DO LANGUAGE plpgsql $$...$$ still recursively redacts its body.
+    let do_lang = redact_sql_literals(
+        "DO LANGUAGE plpgsql $$ BEGIN PERFORM set_config('app.secret', 'lang_sec', true); END $$;",
+    );
+    assert!(!do_lang.contains("lang_sec") && do_lang.contains("[REDACTED_SECRET]"), "do_lang={do_lang}");
+
+    // CREATE TRIGGER ... EXECUTE FUNCTION must clear saw_execute.
+    let trig = redact_sql_literals(
+        "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_config('app.api_key', 'trig_sec', true)",
+    );
+    assert!(!trig.contains("trig_sec") && trig.contains("[REDACTED_SECRET]"), "trig={trig}");
+
+    // Signed hex escape like U&'\+041' must NOT be accepted by decode_pg_unicode_escapes.
+    assert_eq!(decode_pg_unicode_escapes("\\+041", '\\'), "\\+041");
+    assert_eq!(decode_pg_unicode_escapes("\\+000041", '\\'), "A");
+}

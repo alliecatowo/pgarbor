@@ -302,6 +302,7 @@ pub fn bump_page_generation(db: &Database) -> Result<u64> {
     t.put(META_PAGE_GENERATION, &next.to_le_bytes())?;
     let new_dir = t.root();
     w.set_directory_root(new_dir);
+    w.set_wal_page_generation(next);
     w.commit()?;
     Ok(next)
 }

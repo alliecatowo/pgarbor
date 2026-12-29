@@ -23,6 +23,7 @@ use pgarbor_storage::format::consts::{
 use pgarbor_storage::format::page::decode_page;
 use pgarbor_storage::format::superblock::Superblock;
 use pgarbor_storage::io::{parent_dir, sibling_path};
+use pgarbor_storage::wal::{wal_path_for, wal_tmp_path_for};
 
 use crate::meta::{diverged_err, read_identity_from_kv};
 use crate::object_store_codec::{
@@ -214,12 +215,51 @@ pub fn read_manifest<S: ObjectStore>(store: &S) -> Result<Option<ObjStoreManifes
     Ok(Some(decode_manifest_json(text)?))
 }
 
+/// Maximum flush retries while waiting for concurrent deferred commits to quiesce before sync.
+const MAX_SYNC_QUIESCE_ATTEMPTS: usize = 8;
+
+/// Unlink any stale `<target>.wal` and `<target>.wal.tmp` sidecars next to `target_path`.
+/// Returns `Ok(true)` if at least one file was removed.
+pub(crate) fn remove_stale_wal_sidecars(target_path: &Path) -> Result<bool> {
+    let mut removed = false;
+    for path in [wal_path_for(target_path), wal_tmp_path_for(target_path)] {
+        match fs::remove_file(&path) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(PgError::io(
+                    &format!("remove stale WAL sidecar \"{}\"", path.display()),
+                    &e,
+                ));
+            }
+        }
+    }
+    Ok(removed)
+}
+
 /// Stream the current committed snapshot of `db` into `store`.
 /// Rejects encrypted containers with SQLSTATE `0A000` (`REPL-OBJSTORE-ENC`).
 pub fn sync_database<S: ObjectStore>(store: &S, db: &Database) -> Result<ObjStoreSyncReport> {
     let container = db.engine().container();
-    container.flush_durable()?;
-    let snap = container.snapshot();
+    let snap = {
+        let mut chosen = None;
+        for _ in 0..MAX_SYNC_QUIESCE_ATTEMPTS {
+            container.flush_durable()?;
+            let s = container.snapshot();
+            if s.pager().deferred_page_count() == 0 {
+                chosen = Some(s);
+                break;
+            }
+        }
+        chosen.ok_or_else(|| {
+            PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!(
+                    "cannot sync database: deferred commits did not quiesce after {MAX_SYNC_QUIESCE_ATTEMPTS} flush attempts"
+                ),
+            )
+        })?
+    };
     if let Ok(slots) = read_slots(snap.pager().file(), container.path())
         && slots.iter().any(|s| s.valid().is_some_and(|sb| (sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0))
     {
@@ -415,8 +455,12 @@ pub fn restore_to_with_overwrite<S: ObjectStore>(
         f.sync_all().map_err(|e| PgError::io("sync restore temp", &e))?;
         drop(f);
         if overwrite {
+            if remove_stale_wal_sidecars(target_path)? {
+                sync_directory(&dir).map_err(|e| PgError::io(&format!("sync dir \"{}\"", dir.display()), &e))?;
+            }
             fs::rename(&tmp, target_path)
                 .map_err(|e| PgError::io(&format!("restore to \"{}\"", target_path.display()), &e))?;
+            let _ = remove_stale_wal_sidecars(target_path)?;
         } else {
             fs::hard_link(&tmp, target_path).map_err(|e| {
                 if e.kind() == io::ErrorKind::AlreadyExists {
@@ -426,6 +470,7 @@ pub fn restore_to_with_overwrite<S: ObjectStore>(
                 }
             })?;
             let _ = fs::remove_file(&tmp);
+            let _ = remove_stale_wal_sidecars(target_path)?;
         }
         sync_directory(&dir).map_err(|e| PgError::io(&format!("sync dir \"{}\"", dir.display()), &e))?;
         Ok((sb, pages_restored))
@@ -748,7 +793,27 @@ mod tests {
         let target = dir.path().join("out.pga");
         restore_to(&store, &target, None).unwrap();
         assert_eq!(restore_to(&store, &target, None).unwrap_err().sqlstate, SqlState(*b"58P02"));
+        let wal_path = wal_path_for(&target);
+        let wal_tmp_path = wal_tmp_path_for(&target);
+        fs::write(&wal_path, b"stale-wal").unwrap();
+        fs::write(&wal_tmp_path, b"stale-wal-tmp").unwrap();
         assert!(restore_to_with_overwrite(&store, &target, None, true).is_ok());
+        assert!(!wal_path.exists() && !wal_tmp_path.exists());
+
+        // Non-overwrite restore must fail with 58P02 without deleting an existing DB's WAL sidecar.
+        fs::write(&wal_path, b"keep-wal").unwrap();
+        assert_eq!(restore_to(&store, &target, None).unwrap_err().sqlstate, SqlState(*b"58P02"));
+        assert!(wal_path.exists());
+        fs::remove_file(&wal_path).unwrap();
+
+        // Non-overwrite restore into a new path still cleans orphaned stale WAL sidecars.
+        let orphan_target = dir.path().join("orphan.pga");
+        let orphan_wal = wal_path_for(&orphan_target);
+        let orphan_wal_tmp = wal_tmp_path_for(&orphan_target);
+        fs::write(&orphan_wal, b"stale").unwrap();
+        fs::write(&orphan_wal_tmp, b"stale-tmp").unwrap();
+        assert!(restore_to(&store, &orphan_target, None).is_ok());
+        assert!(!orphan_wal.exists() && !orphan_wal_tmp.exists());
 
         // Reject control chars, quotes, symlinks, empty segments, and mismatched latest_commit_seq.
         assert!(validate_key("a\nb").is_err() && validate_key("a\"b").is_err());

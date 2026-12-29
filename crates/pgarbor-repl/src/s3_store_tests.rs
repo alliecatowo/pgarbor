@@ -211,4 +211,14 @@ fn wave46_s3_dns_limit_xml_refs_bucket_and_strict_http() {
     assert!(read_http_response_from(&mut std::io::Cursor::new(b"HTTP/1.1 +200 OK\r\nContent-Length: 0\r\n\r\n".as_slice()), false, 64).is_err());
     assert!(read_http_response_from(&mut std::io::Cursor::new(b"HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n".as_slice()), false, 64).is_err());
     assert!(read_chunked(&mut std::io::Cursor::new(b"5\nhello\r\n0\r\n\r\n".as_slice()), 64).is_err());
+
+    // Reject ASCII space and control chars in host/region.
+    for bad_region in ["us-east 1", "us-east\t1", "us-east\r\n1", "us-east\x7f1"] {
+        let cfg = S3Config::from_uri_and_env("s3://ok/p", Some("http://127.0.0.1:9000"), Some(bad_region)).unwrap();
+        assert!(S3ObjectStore::new(cfg).is_err(), "accepted region {bad_region:?}");
+    }
+    for bad_ep in ["http://bad host:9000", "http://bad\thost:9000", "http://bad\nhost:9000"] {
+        let cfg = S3Config::from_uri_and_env("s3://ok/p", Some(bad_ep), Some("us-east-1")).unwrap();
+        assert!(S3ObjectStore::new(cfg).is_err(), "accepted endpoint {bad_ep:?}");
+    }
 }

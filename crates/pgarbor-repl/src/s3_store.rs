@@ -131,13 +131,20 @@ fn reject_ctrl(val: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
+fn reject_ctrl_or_space(val: &str, field: &str) -> Result<()> {
+    if val.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid whitespace or control character in S3 {field}")));
+    }
+    Ok(())
+}
+
 impl S3ObjectStore {
     pub fn new(cfg: S3Config) -> Result<Self> {
         let ep = parse_endpoint(&cfg.endpoint)?;
         validate_bucket(&cfg.bucket, &format!("{:?}", cfg.bucket))?;
         if !cfg.prefix.is_empty() { validate_key(&cfg.prefix)?; }
-        reject_ctrl(&ep.host, "host")?;
-        reject_ctrl(&cfg.region, "region")?;
+        reject_ctrl_or_space(&ep.host, "host")?;
+        reject_ctrl_or_space(&cfg.region, "region")?;
         if let Some(ak) = cfg.access_key_id.as_deref() { reject_ctrl(ak, "access_key_id")?; }
         if let Some(sk) = cfg.secret_access_key.as_deref() { reject_ctrl(sk, "secret_access_key")?; }
         if let Some(tok) = cfg.session_token.as_deref() { reject_ctrl(tok, "session_token")?; }
