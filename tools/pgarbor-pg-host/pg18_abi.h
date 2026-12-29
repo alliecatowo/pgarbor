@@ -27,10 +27,16 @@
 #ifndef PGARBOR_PG18_ABI_H
 #define PGARBOR_PG18_ABI_H
 
+#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE) && !defined(_DARWIN_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include <setjmp.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -115,6 +121,7 @@ typedef enum PgArborRetKind {
     PGARBOR_RET_INT64 = 2,
     PGARBOR_RET_CSTRING = 3,
     PGARBOR_RET_NULL = 4,
+    PGARBOR_RET_TEXT = 5,
 } PgArborRetKind;
 
 typedef struct NullableDatum {
@@ -208,6 +215,232 @@ static inline const char *pgarbor_arg_cstring(FunctionCallInfo fcinfo, int n) {
         fcinfo->pgarbor_ret_kind = PGARBOR_RET_NULL;                             \
         return (Datum)0;                                                         \
     } while (0)
+
+/* -------------------------------------------------------------------------- */
+/* Error reporting & PG_TRY / PG_CATCH / PG_END_TRY / PG_RE_THROW             */
+/* -------------------------------------------------------------------------- */
+
+#define DEBUG5  10
+#define DEBUG4  11
+#define DEBUG3  12
+#define DEBUG2  13
+#define DEBUG1  14
+#define LOG     15
+#define INFO    17
+#define NOTICE  18
+#define WARNING 19
+#define ERROR   21
+#define FATAL   22
+#define PANIC   23
+
+#define PGSIXBIT(ch) (((ch) - '0') & 0x3F)
+#define PGUNSIXBIT(val) (((val) & 0x3F) + '0')
+#define MAKE_SQLSTATE(ch1, ch2, ch3, ch4, ch5)                                   \
+    (PGSIXBIT(ch1) + (PGSIXBIT(ch2) << 6) + (PGSIXBIT(ch3) << 12) +              \
+     (PGSIXBIT(ch4) << 18) + (PGSIXBIT(ch5) << 24))
+
+#define ERRCODE_SUCCESSFUL_COMPLETION   MAKE_SQLSTATE('0', '0', '0', '0', '0')
+#define ERRCODE_FEATURE_NOT_SUPPORTED   MAKE_SQLSTATE('0', 'A', '0', '0', '0')
+#define ERRCODE_DATA_EXCEPTION          MAKE_SQLSTATE('2', '2', '0', '0', '0')
+#define ERRCODE_INVALID_PARAMETER_VALUE MAKE_SQLSTATE('2', '2', '0', '2', '3')
+#define ERRCODE_OUT_OF_MEMORY           MAKE_SQLSTATE('5', '3', '2', '0', '0')
+#define ERRCODE_INTERNAL_ERROR          MAKE_SQLSTATE('X', 'X', '0', '0', '0')
+
+typedef struct ErrorData {
+    int elevel;
+    int sqlerrcode;
+    char message[1024];
+    char detail[1024];
+    char hint[1024];
+    bool has_detail;
+    bool has_hint;
+} ErrorData;
+
+extern PG_EXPORT sigjmp_buf *PG_exception_stack;
+
+PG_EXPORT void pgarbor_err_start(int elevel, const char *filename, int lineno, const char *funcname);
+PG_EXPORT int errcode(int sqlerrcode);
+PG_EXPORT int errmsg(const char *fmt, ...);
+PG_EXPORT int errdetail(const char *fmt, ...);
+PG_EXPORT int errhint(const char *fmt, ...);
+PG_EXPORT void pgarbor_err_finish(void);
+PG_EXPORT void pgarbor_re_throw(void);
+PG_EXPORT const ErrorData *pgarbor_current_error_data(void);
+PG_EXPORT ErrorData *CopyErrorData(void);
+PG_EXPORT void FlushErrorState(void);
+
+#define ereport(elevel, ...)                                                     \
+    do {                                                                         \
+        pgarbor_err_start((elevel), __FILE__, __LINE__, __func__);               \
+        (void)(__VA_ARGS__);                                                     \
+        pgarbor_err_finish();                                                    \
+    } while (0)
+
+#define PG_TRY()                                                                 \
+    do {                                                                         \
+        sigjmp_buf *volatile _save_exception_stack = PG_exception_stack;         \
+        sigjmp_buf _local_sigjmp_buf;                                            \
+        if (sigsetjmp(_local_sigjmp_buf, 0) == 0) {                              \
+            PG_exception_stack = &_local_sigjmp_buf
+
+#define PG_CATCH()                                                               \
+        } else {                                                                 \
+            PG_exception_stack = _save_exception_stack;                          \
+            {
+
+#define PG_END_TRY()                                                             \
+            }                                                                    \
+        }                                                                        \
+        PG_exception_stack = _save_exception_stack;                              \
+    } while (0)
+
+#define PG_RE_THROW() pgarbor_re_throw()
+
+/* -------------------------------------------------------------------------- */
+/* Per-call tracked MemoryContext arena                                       */
+/* -------------------------------------------------------------------------- */
+
+typedef struct MemoryContextData *MemoryContext;
+
+extern PG_EXPORT MemoryContext TopMemoryContext;
+extern PG_EXPORT MemoryContext CurrentMemoryContext;
+
+#define MaxAllocSize ((size_t)0x3fffffffu)
+
+static inline bool pgarbor_checked_mul(size_t a, size_t b, size_t *out) {
+    if (a != 0 && b > SIZE_MAX / a) {
+        return false;
+    }
+    *out = a * b;
+    return true;
+}
+
+PG_EXPORT void *MemoryContextAlloc(MemoryContext ctx, size_t size);
+PG_EXPORT void *MemoryContextAllocZero(MemoryContext ctx, size_t size);
+PG_EXPORT void *palloc(size_t size);
+PG_EXPORT void *palloc0(size_t size);
+PG_EXPORT void *pgarbor_palloc_array(size_t count, size_t elem_size);
+PG_EXPORT void *pgarbor_palloc0_array(size_t count, size_t elem_size);
+PG_EXPORT void *repalloc(void *pointer, size_t size);
+PG_EXPORT void pfree(void *pointer);
+PG_EXPORT char *pstrdup(const char *in);
+PG_EXPORT char *pnstrdup(const char *in, size_t len);
+
+#define palloc_array(type, count) ((type *)pgarbor_palloc_array((count), sizeof(type)))
+#define palloc0_array(type, count) ((type *)pgarbor_palloc0_array((count), sizeof(type)))
+
+/* -------------------------------------------------------------------------- */
+/* varlena / text helpers (endian-independent 4-byte LE header)               */
+/* -------------------------------------------------------------------------- */
+
+typedef struct varlena {
+    char vl_len_[4];
+    char vl_dat[];
+} varlena;
+
+typedef varlena text;
+
+#define VARHDRSZ ((int32_t)sizeof(int32_t))
+
+static inline void pgarbor_set_varsize(void *ptr, size_t len) {
+    uint32_t hdr = ((uint32_t)len) << 2;
+    unsigned char b[4];
+    b[0] = (unsigned char)(hdr & 0xFFu);
+    b[1] = (unsigned char)((hdr >> 8) & 0xFFu);
+    b[2] = (unsigned char)((hdr >> 16) & 0xFFu);
+    b[3] = (unsigned char)((hdr >> 24) & 0xFFu);
+    memcpy(ptr, b, sizeof(b));
+}
+
+static inline size_t pgarbor_varsize_any(const void *ptr) {
+    unsigned char b[4] = { 0, 0, 0, 0 };
+    memcpy(b, ptr, 1);
+    if ((b[0] & 0x01u) != 0) {
+        return (size_t)(b[0] >> 1);
+    }
+    memcpy(b, ptr, sizeof(b));
+    uint32_t hdr = (uint32_t)b[0]
+        | ((uint32_t)b[1] << 8)
+        | ((uint32_t)b[2] << 16)
+        | ((uint32_t)b[3] << 24);
+    return (size_t)(hdr >> 2);
+}
+
+static inline size_t pgarbor_varsize_any_exhdr(const void *ptr) {
+    unsigned char first = 0;
+    memcpy(&first, ptr, 1);
+    size_t total = pgarbor_varsize_any(ptr);
+    size_t hdr_len = (first & 0x01u) != 0 ? 1u : (size_t)VARHDRSZ;
+    return total > hdr_len ? total - hdr_len : 0;
+}
+
+static inline const char *pgarbor_vardata_any(const void *ptr) {
+    unsigned char first = 0;
+    memcpy(&first, ptr, 1);
+    return (const char *)ptr + ((first & 0x01u) != 0 ? 1u : (size_t)VARHDRSZ);
+}
+
+#define SET_VARSIZE(PTR, len) pgarbor_set_varsize((PTR), (size_t)(len))
+#define VARSIZE_ANY(PTR) pgarbor_varsize_any((PTR))
+#define VARSIZE_ANY_EXHDR(PTR) pgarbor_varsize_any_exhdr((PTR))
+#define VARDATA_ANY(PTR) pgarbor_vardata_any((PTR))
+#define VARSIZE(PTR) pgarbor_varsize_any((PTR))
+#define VARDATA(PTR) ((char *)(PTR) + VARHDRSZ)
+
+PG_EXPORT text *cstring_to_text(const char *s);
+PG_EXPORT text *cstring_to_text_with_len(const char *s, int len);
+PG_EXPORT char *text_to_cstring(const text *t);
+
+static inline text *pgarbor_arg_text(FunctionCallInfo fcinfo, int n) {
+    if (n < 0 || n >= fcinfo->nargs || fcinfo->args[n].isnull) {
+        return NULL;
+    }
+    if (fcinfo->args[n].raw_text != NULL) {
+        return cstring_to_text(fcinfo->args[n].raw_text);
+    }
+    return (text *)(uintptr_t)fcinfo->args[n].value;
+}
+
+#define PG_GETARG_TEXT_PP(n) pgarbor_arg_text(fcinfo, (n))
+#define PG_GETARG_TEXT_P(n) pgarbor_arg_text(fcinfo, (n))
+
+#define PG_RETURN_TEXT_P(x)                                                      \
+    do {                                                                         \
+        fcinfo->isnull = false;                                                  \
+        fcinfo->pgarbor_ret_kind = PGARBOR_RET_TEXT;                             \
+        return (Datum)(uintptr_t)(const text *)(x);                              \
+    } while (0)
+
+/* -------------------------------------------------------------------------- */
+/* Custom GUC registration stub                                               */
+/* -------------------------------------------------------------------------- */
+
+typedef enum GucContext {
+    PGC_INTERNAL = 0,
+    PGC_POSTMASTER = 1,
+    PGC_SIGHUP = 2,
+    PGC_SU_BACKEND = 3,
+    PGC_BACKEND = 4,
+    PGC_SUSET = 5,
+    PGC_USERSET = 6,
+} GucContext;
+
+typedef bool (*GucStringCheckHook)(char **newval, void **extra, int source);
+typedef void (*GucStringAssignHook)(const char *newval, void *extra);
+typedef const char *(*GucShowHook)(void);
+
+PG_EXPORT void DefineCustomStringVariable(
+    const char *name,
+    const char *short_desc,
+    const char *long_desc,
+    char **valueAddr,
+    const char *bootValue,
+    GucContext context,
+    int flags,
+    GucStringCheckHook check_hook,
+    GucStringAssignHook assign_hook,
+    GucShowHook show_hook
+);
 
 /* Exported host hook globals (monitored fail-closed after every _PG_init). */
 extern PG_EXPORT void *ExecutorStart_hook;
