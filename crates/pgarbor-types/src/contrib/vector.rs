@@ -757,10 +757,11 @@ impl Sparsevec {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Distance math (dense & sparse) — 4-way loop-unrolled, zero unsafe, autovectorizable, wasm32-clean
+// Distance math (dense & sparse) — NEON / AVX2+FMA f64 SIMD with safe scalar fallback
 // ---------------------------------------------------------------------------------------------
 
-pub fn dense_l2_squared(a: &[f32], b: &[f32]) -> f64 {
+#[inline]
+fn dense_l2_squared_scalar(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let mut s0 = 0.0f64;
@@ -787,11 +788,8 @@ pub fn dense_l2_squared(a: &[f32], b: &[f32]) -> f64 {
     (s0 + s1) + (s2 + s3) + rem
 }
 
-pub fn dense_l2(a: &[f32], b: &[f32]) -> f64 {
-    dense_l2_squared(a, b).sqrt()
-}
-
-pub fn dense_dot(a: &[f32], b: &[f32]) -> f64 {
+#[inline]
+fn dense_dot_scalar(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let mut s0 = 0.0f64;
@@ -813,28 +811,8 @@ pub fn dense_dot(a: &[f32], b: &[f32]) -> f64 {
     (s0 + s1) + (s2 + s3) + rem
 }
 
-pub fn dense_norm(a: &[f32]) -> f64 {
-    let mut s0 = 0.0f64;
-    let mut s1 = 0.0f64;
-    let mut s2 = 0.0f64;
-    let mut s3 = 0.0f64;
-    let mut ac = a.chunks_exact(4);
-    for x in ac.by_ref() {
-        let (x0, x1, x2, x3) = (f64::from(x[0]), f64::from(x[1]), f64::from(x[2]), f64::from(x[3]));
-        s0 += x0 * x0;
-        s1 += x1 * x1;
-        s2 += x2 * x2;
-        s3 += x3 * x3;
-    }
-    let mut rem = 0.0f64;
-    for &x in ac.remainder() {
-        let fx = f64::from(x);
-        rem += fx * fx;
-    }
-    ((s0 + s1) + (s2 + s3) + rem).sqrt()
-}
-
-pub fn dense_cosine_distance(a: &[f32], b: &[f32]) -> f64 {
+#[inline]
+fn dense_cosine_distance_scalar(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let (mut d0, mut d1, mut d2, mut d3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -867,7 +845,8 @@ pub fn dense_cosine_distance(a: &[f32], b: &[f32]) -> f64 {
     1.0 - sim
 }
 
-pub fn dense_l1(a: &[f32], b: &[f32]) -> f64 {
+#[inline]
+fn dense_l1_scalar(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let mut s0 = 0.0f64;
@@ -887,6 +866,505 @@ pub fn dense_l1(a: &[f32], b: &[f32]) -> f64 {
         rem += (f64::from(x) - f64::from(y)).abs();
     }
     (s0 + s1) + (s2 + s3) + rem
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn dense_l2_squared_neon(a: &[f32], b: &[f32]) -> f64 {
+    use core::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut s0 = vdupq_n_f64(0.0);
+    let mut s1 = vdupq_n_f64(0.0);
+    let mut s2 = vdupq_n_f64(0.0);
+    let mut s3 = vdupq_n_f64(0.0);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n <= a.len().min(b.len())`; `vld1q_f32` permits unaligned loads.
+        unsafe {
+            let a0 = vld1q_f32(pa.add(i));
+            let b0 = vld1q_f32(pb.add(i));
+            let a1 = vld1q_f32(pa.add(i + 4));
+            let b1 = vld1q_f32(pb.add(i + 4));
+            let d0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(a0)), vcvt_f64_f32(vget_low_f32(b0)));
+            let d1 = vsubq_f64(vcvt_high_f64_f32(a0), vcvt_high_f64_f32(b0));
+            let d2 = vsubq_f64(vcvt_f64_f32(vget_low_f32(a1)), vcvt_f64_f32(vget_low_f32(b1)));
+            let d3 = vsubq_f64(vcvt_high_f64_f32(a1), vcvt_high_f64_f32(b1));
+            s0 = vfmaq_f64(s0, d0, d0);
+            s1 = vfmaq_f64(s1, d1, d1);
+            s2 = vfmaq_f64(s2, d2, d2);
+            s3 = vfmaq_f64(s3, d3, d3);
+        }
+        i += 8;
+    }
+    if i + 4 <= n {
+        // SAFETY: `i + 4 <= n <= a.len().min(b.len())`; `vld1q_f32` permits unaligned loads.
+        unsafe {
+            let a0 = vld1q_f32(pa.add(i));
+            let b0 = vld1q_f32(pb.add(i));
+            let d0 = vsubq_f64(vcvt_f64_f32(vget_low_f32(a0)), vcvt_f64_f32(vget_low_f32(b0)));
+            let d1 = vsubq_f64(vcvt_high_f64_f32(a0), vcvt_high_f64_f32(b0));
+            s0 = vfmaq_f64(s0, d0, d0);
+            s1 = vfmaq_f64(s1, d1, d1);
+        }
+        i += 4;
+    }
+    let mut sum = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
+    while i < n {
+        let d = f64::from(a[i]) - f64::from(b[i]);
+        sum += d * d;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn dense_dot_neon(a: &[f32], b: &[f32]) -> f64 {
+    use core::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut s0 = vdupq_n_f64(0.0);
+    let mut s1 = vdupq_n_f64(0.0);
+    let mut s2 = vdupq_n_f64(0.0);
+    let mut s3 = vdupq_n_f64(0.0);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n <= a.len().min(b.len())`; `vld1q_f32` permits unaligned loads.
+        unsafe {
+            let a0 = vld1q_f32(pa.add(i));
+            let b0 = vld1q_f32(pb.add(i));
+            let a1 = vld1q_f32(pa.add(i + 4));
+            let b1 = vld1q_f32(pb.add(i + 4));
+            s0 = vfmaq_f64(s0, vcvt_f64_f32(vget_low_f32(a0)), vcvt_f64_f32(vget_low_f32(b0)));
+            s1 = vfmaq_f64(s1, vcvt_high_f64_f32(a0), vcvt_high_f64_f32(b0));
+            s2 = vfmaq_f64(s2, vcvt_f64_f32(vget_low_f32(a1)), vcvt_f64_f32(vget_low_f32(b1)));
+            s3 = vfmaq_f64(s3, vcvt_high_f64_f32(a1), vcvt_high_f64_f32(b1));
+        }
+        i += 8;
+    }
+    if i + 4 <= n {
+        // SAFETY: `i + 4 <= n <= a.len().min(b.len())`; `vld1q_f32` permits unaligned loads.
+        unsafe {
+            let a0 = vld1q_f32(pa.add(i));
+            let b0 = vld1q_f32(pb.add(i));
+            s0 = vfmaq_f64(s0, vcvt_f64_f32(vget_low_f32(a0)), vcvt_f64_f32(vget_low_f32(b0)));
+            s1 = vfmaq_f64(s1, vcvt_high_f64_f32(a0), vcvt_high_f64_f32(b0));
+        }
+        i += 4;
+    }
+    let mut sum = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
+    while i < n {
+        sum += f64::from(a[i]) * f64::from(b[i]);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn dense_cosine_distance_neon(a: &[f32], b: &[f32]) -> f64 {
+    use core::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let (mut d0, mut d1) = (vdupq_n_f64(0.0), vdupq_n_f64(0.0));
+    let (mut a0_acc, mut a1_acc) = (vdupq_n_f64(0.0), vdupq_n_f64(0.0));
+    let (mut b0_acc, mut b1_acc) = (vdupq_n_f64(0.0), vdupq_n_f64(0.0));
+    let mut i = 0usize;
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n <= a.len().min(b.len())`; `vld1q_f32` permits unaligned loads.
+        unsafe {
+            let va = vld1q_f32(pa.add(i));
+            let vb = vld1q_f32(pb.add(i));
+            let xa0 = vcvt_f64_f32(vget_low_f32(va));
+            let yb0 = vcvt_f64_f32(vget_low_f32(vb));
+            let xa1 = vcvt_high_f64_f32(va);
+            let yb1 = vcvt_high_f64_f32(vb);
+            d0 = vfmaq_f64(d0, xa0, yb0);
+            a0_acc = vfmaq_f64(a0_acc, xa0, xa0);
+            b0_acc = vfmaq_f64(b0_acc, yb0, yb0);
+            d1 = vfmaq_f64(d1, xa1, yb1);
+            a1_acc = vfmaq_f64(a1_acc, xa1, xa1);
+            b1_acc = vfmaq_f64(b1_acc, yb1, yb1);
+        }
+        i += 4;
+    }
+    let mut dot = vaddvq_f64(vaddq_f64(d0, d1));
+    let mut na = vaddvq_f64(vaddq_f64(a0_acc, a1_acc));
+    let mut nb = vaddvq_f64(vaddq_f64(b0_acc, b1_acc));
+    while i < n {
+        let (fx, fy) = (f64::from(a[i]), f64::from(b[i]));
+        dot += fx * fy;
+        na += fx * fx;
+        nb += fy * fy;
+        i += 1;
+    }
+    let denom = (na * nb).sqrt();
+    if denom == 0.0 {
+        return f64::NAN;
+    }
+    let sim = (dot / denom).clamp(-1.0, 1.0);
+    1.0 - sim
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn dense_l1_neon(a: &[f32], b: &[f32]) -> f64 {
+    use core::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut s0 = vdupq_n_f64(0.0);
+    let mut s1 = vdupq_n_f64(0.0);
+    let mut s2 = vdupq_n_f64(0.0);
+    let mut s3 = vdupq_n_f64(0.0);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n <= a.len().min(b.len())`; `vld1q_f32` permits unaligned loads.
+        unsafe {
+            let a0 = vld1q_f32(pa.add(i));
+            let b0 = vld1q_f32(pb.add(i));
+            let a1 = vld1q_f32(pa.add(i + 4));
+            let b1 = vld1q_f32(pb.add(i + 4));
+            s0 = vaddq_f64(s0, vabdq_f64(vcvt_f64_f32(vget_low_f32(a0)), vcvt_f64_f32(vget_low_f32(b0))));
+            s1 = vaddq_f64(s1, vabdq_f64(vcvt_high_f64_f32(a0), vcvt_high_f64_f32(b0)));
+            s2 = vaddq_f64(s2, vabdq_f64(vcvt_f64_f32(vget_low_f32(a1)), vcvt_f64_f32(vget_low_f32(b1))));
+            s3 = vaddq_f64(s3, vabdq_f64(vcvt_high_f64_f32(a1), vcvt_high_f64_f32(b1)));
+        }
+        i += 8;
+    }
+    if i + 4 <= n {
+        // SAFETY: `i + 4 <= n <= a.len().min(b.len())`; `vld1q_f32` permits unaligned loads.
+        unsafe {
+            let a0 = vld1q_f32(pa.add(i));
+            let b0 = vld1q_f32(pb.add(i));
+            s0 = vaddq_f64(s0, vabdq_f64(vcvt_f64_f32(vget_low_f32(a0)), vcvt_f64_f32(vget_low_f32(b0))));
+            s1 = vaddq_f64(s1, vabdq_f64(vcvt_high_f64_f32(a0), vcvt_high_f64_f32(b0)));
+        }
+        i += 4;
+    }
+    let mut sum = vaddvq_f64(vaddq_f64(vaddq_f64(s0, s1), vaddq_f64(s2, s3)));
+    while i < n {
+        sum += (f64::from(a[i]) - f64::from(b[i])).abs();
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum_m256d(
+    #[cfg(target_arch = "x86")] v: core::arch::x86::__m256d,
+    #[cfg(target_arch = "x86_64")] v: core::arch::x86_64::__m256d,
+) -> f64 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    let hi = _mm256_extractf128_pd(v, 1);
+    let lo = _mm256_castpd256_pd128(v);
+    let sum2 = _mm_add_pd(lo, hi);
+    let shuf = _mm_unpackhi_pd(sum2, sum2);
+    _mm_cvtsd_f64(_mm_add_sd(sum2, shuf))
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dense_l2_squared_avx2(a: &[f32], b: &[f32]) -> f64 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut s0 = _mm256_setzero_pd();
+    let mut s1 = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 8 <= n`; `_mm_loadu_ps` permits unaligned loads.
+        unsafe {
+            let a0 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i)));
+            let b0 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i)));
+            let a1 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i + 4)));
+            let b1 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i + 4)));
+            let d0 = _mm256_sub_pd(a0, b0);
+            let d1 = _mm256_sub_pd(a1, b1);
+            s0 = _mm256_fmadd_pd(d0, d0, s0);
+            s1 = _mm256_fmadd_pd(d1, d1, s1);
+        }
+        i += 8;
+    }
+    if i + 4 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 4 <= n`; `_mm_loadu_ps` permits unaligned loads.
+        unsafe {
+            let a0 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i)));
+            let b0 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i)));
+            let d0 = _mm256_sub_pd(a0, b0);
+            s0 = _mm256_fmadd_pd(d0, d0, s0);
+        }
+        i += 4;
+    }
+    // SAFETY: Caller verified AVX2.
+    let mut sum = unsafe { hsum_m256d(_mm256_add_pd(s0, s1)) };
+    while i < n {
+        let d = f64::from(a[i]) - f64::from(b[i]);
+        sum += d * d;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dense_dot_avx2(a: &[f32], b: &[f32]) -> f64 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut s0 = _mm256_setzero_pd();
+    let mut s1 = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 8 <= n`; `_mm_loadu_ps` permits unaligned loads.
+        unsafe {
+            let a0 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i)));
+            let b0 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i)));
+            let a1 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i + 4)));
+            let b1 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i + 4)));
+            s0 = _mm256_fmadd_pd(a0, b0, s0);
+            s1 = _mm256_fmadd_pd(a1, b1, s1);
+        }
+        i += 8;
+    }
+    if i + 4 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 4 <= n`; `_mm_loadu_ps` permits unaligned loads.
+        unsafe {
+            let a0 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i)));
+            let b0 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i)));
+            s0 = _mm256_fmadd_pd(a0, b0, s0);
+        }
+        i += 4;
+    }
+    // SAFETY: Caller verified AVX2.
+    let mut sum = unsafe { hsum_m256d(_mm256_add_pd(s0, s1)) };
+    while i < n {
+        sum += f64::from(a[i]) * f64::from(b[i]);
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dense_cosine_distance_avx2(a: &[f32], b: &[f32]) -> f64 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let (mut d0, mut d1) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+    let (mut a0_acc, mut a1_acc) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+    let (mut b0_acc, mut b1_acc) = (_mm256_setzero_pd(), _mm256_setzero_pd());
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 8 <= n`; `_mm_loadu_ps` permits unaligned loads.
+        unsafe {
+            let x0 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i)));
+            let y0 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i)));
+            let x1 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i + 4)));
+            let y1 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i + 4)));
+            d0 = _mm256_fmadd_pd(x0, y0, d0);
+            a0_acc = _mm256_fmadd_pd(x0, x0, a0_acc);
+            b0_acc = _mm256_fmadd_pd(y0, y0, b0_acc);
+            d1 = _mm256_fmadd_pd(x1, y1, d1);
+            a1_acc = _mm256_fmadd_pd(x1, x1, a1_acc);
+            b1_acc = _mm256_fmadd_pd(y1, y1, b1_acc);
+        }
+        i += 8;
+    }
+    if i + 4 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 4 <= n`; `_mm_loadu_ps` permits unaligned loads.
+        unsafe {
+            let x0 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i)));
+            let y0 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i)));
+            d0 = _mm256_fmadd_pd(x0, y0, d0);
+            a0_acc = _mm256_fmadd_pd(x0, x0, a0_acc);
+            b0_acc = _mm256_fmadd_pd(y0, y0, b0_acc);
+        }
+        i += 4;
+    }
+    // SAFETY: Caller verified AVX2.
+    let (mut dot, mut na, mut nb) = unsafe {
+        (
+            hsum_m256d(_mm256_add_pd(d0, d1)),
+            hsum_m256d(_mm256_add_pd(a0_acc, a1_acc)),
+            hsum_m256d(_mm256_add_pd(b0_acc, b1_acc)),
+        )
+    };
+    while i < n {
+        let (fx, fy) = (f64::from(a[i]), f64::from(b[i]));
+        dot += fx * fy;
+        na += fx * fx;
+        nb += fy * fy;
+        i += 1;
+    }
+    let denom = (na * nb).sqrt();
+    if denom == 0.0 {
+        return f64::NAN;
+    }
+    let sim = (dot / denom).clamp(-1.0, 1.0);
+    1.0 - sim
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dense_l1_avx2(a: &[f32], b: &[f32]) -> f64 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let sign_mask = _mm256_set1_pd(-0.0);
+    let mut s0 = _mm256_setzero_pd();
+    let mut s1 = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 8 <= n`; `_mm_loadu_ps` permits unaligned loads.
+        unsafe {
+            let a0 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i)));
+            let b0 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i)));
+            let a1 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i + 4)));
+            let b1 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i + 4)));
+            s0 = _mm256_add_pd(s0, _mm256_andnot_pd(sign_mask, _mm256_sub_pd(a0, b0)));
+            s1 = _mm256_add_pd(s1, _mm256_andnot_pd(sign_mask, _mm256_sub_pd(a1, b1)));
+        }
+        i += 8;
+    }
+    if i + 4 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 4 <= n`; `_mm_loadu_ps` permits unaligned loads.
+        unsafe {
+            let a0 = _mm256_cvtps_pd(_mm_loadu_ps(pa.add(i)));
+            let b0 = _mm256_cvtps_pd(_mm_loadu_ps(pb.add(i)));
+            s0 = _mm256_add_pd(s0, _mm256_andnot_pd(sign_mask, _mm256_sub_pd(a0, b0)));
+        }
+        i += 4;
+    }
+    // SAFETY: Caller verified AVX2.
+    let mut sum = unsafe { hsum_m256d(_mm256_add_pd(s0, s1)) };
+    while i < n {
+        sum += (f64::from(a[i]) - f64::from(b[i])).abs();
+        i += 1;
+    }
+    sum
+}
+
+pub fn dense_l2_squared(a: &[f32], b: &[f32]) -> f64 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
+        return unsafe { dense_l2_squared_neon(a, b) };
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
+            return unsafe { dense_l2_squared_avx2(a, b) };
+        }
+    }
+    #[allow(unreachable_code)]
+    dense_l2_squared_scalar(a, b)
+}
+
+pub fn dense_l2(a: &[f32], b: &[f32]) -> f64 {
+    dense_l2_squared(a, b).sqrt()
+}
+
+pub fn dense_dot(a: &[f32], b: &[f32]) -> f64 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
+        return unsafe { dense_dot_neon(a, b) };
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
+            return unsafe { dense_dot_avx2(a, b) };
+        }
+    }
+    #[allow(unreachable_code)]
+    dense_dot_scalar(a, b)
+}
+
+pub fn dense_norm(a: &[f32]) -> f64 {
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let mut ac = a.chunks_exact(4);
+    for x in ac.by_ref() {
+        let (x0, x1, x2, x3) = (f64::from(x[0]), f64::from(x[1]), f64::from(x[2]), f64::from(x[3]));
+        s0 += x0 * x0;
+        s1 += x1 * x1;
+        s2 += x2 * x2;
+        s3 += x3 * x3;
+    }
+    let mut rem = 0.0f64;
+    for &x in ac.remainder() {
+        let fx = f64::from(x);
+        rem += fx * fx;
+    }
+    ((s0 + s1) + (s2 + s3) + rem).sqrt()
+}
+
+pub fn dense_cosine_distance(a: &[f32], b: &[f32]) -> f64 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
+        return unsafe { dense_cosine_distance_neon(a, b) };
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
+            return unsafe { dense_cosine_distance_avx2(a, b) };
+        }
+    }
+    #[allow(unreachable_code)]
+    dense_cosine_distance_scalar(a, b)
+}
+
+pub fn dense_l1(a: &[f32], b: &[f32]) -> f64 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
+        return unsafe { dense_l1_neon(a, b) };
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
+            return unsafe { dense_l1_avx2(a, b) };
+        }
+    }
+    #[allow(unreachable_code)]
+    dense_l1_scalar(a, b)
 }
 
 /// Validate smoothing constant `k` and compute single-list Reciprocal Rank Fusion score
@@ -1213,6 +1691,7 @@ fn bits_arg(args: &[Datum], i: usize) -> Result<&BitString> {
 
 /// Exact Hamming distance over bit-packed MSB-first byte slices of length `bit_len` bits.
 /// Unused trailing bits in the final byte are masked out before counting.
+/// Uses a 4x64-bit word `u64::count_ones()` fast path (endian-independent) with safe tail handling.
 pub fn bit_hamming_bytes(a: &[u8], b: &[u8], bit_len: u32) -> f64 {
     let nbytes = (bit_len as usize).div_ceil(8);
     if nbytes == 0 || a.len() < nbytes || b.len() < nbytes {
@@ -1224,17 +1703,33 @@ pub fn bit_hamming_bytes(a: &[u8], b: &[u8], bit_len: u32) -> f64 {
     let last_mask = if rem_bits == 0 { 0xFFu8 } else { 0xFFu8 << (8 - rem_bits) };
     let full = if rem_bits == 0 { nbytes } else { nbytes - 1 };
 
-    let mut dist = 0u64;
-    let mut i = 0usize;
-    while i + 8 <= full {
-        let xa = u64::from_le_bytes([a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5], a[i + 6], a[i + 7]]);
-        let xb = u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]);
-        dist += (xa ^ xb).count_ones() as u64;
-        i += 8;
+    let (mut d0, mut d1, mut d2, mut d3) = (0u64, 0u64, 0u64, 0u64);
+    let mut ac32 = a[..full].chunks_exact(32);
+    let mut bc32 = b[..full].chunks_exact(32);
+    for (xa, xb) in ac32.by_ref().zip(bc32.by_ref()) {
+        d0 += (u64::from_ne_bytes([xa[0], xa[1], xa[2], xa[3], xa[4], xa[5], xa[6], xa[7]])
+            ^ u64::from_ne_bytes([xb[0], xb[1], xb[2], xb[3], xb[4], xb[5], xb[6], xb[7]]))
+            .count_ones() as u64;
+        d1 += (u64::from_ne_bytes([xa[8], xa[9], xa[10], xa[11], xa[12], xa[13], xa[14], xa[15]])
+            ^ u64::from_ne_bytes([xb[8], xb[9], xb[10], xb[11], xb[12], xb[13], xb[14], xb[15]]))
+            .count_ones() as u64;
+        d2 += (u64::from_ne_bytes([xa[16], xa[17], xa[18], xa[19], xa[20], xa[21], xa[22], xa[23]])
+            ^ u64::from_ne_bytes([xb[16], xb[17], xb[18], xb[19], xb[20], xb[21], xb[22], xb[23]]))
+            .count_ones() as u64;
+        d3 += (u64::from_ne_bytes([xa[24], xa[25], xa[26], xa[27], xa[28], xa[29], xa[30], xa[31]])
+            ^ u64::from_ne_bytes([xb[24], xb[25], xb[26], xb[27], xb[28], xb[29], xb[30], xb[31]]))
+            .count_ones() as u64;
     }
-    while i < full {
-        dist += (a[i] ^ b[i]).count_ones() as u64;
-        i += 1;
+    let mut dist = (d0 + d1) + (d2 + d3);
+    let mut ac8 = ac32.remainder().chunks_exact(8);
+    let mut bc8 = bc32.remainder().chunks_exact(8);
+    for (xa, xb) in ac8.by_ref().zip(bc8.by_ref()) {
+        let wa = u64::from_ne_bytes([xa[0], xa[1], xa[2], xa[3], xa[4], xa[5], xa[6], xa[7]]);
+        let wb = u64::from_ne_bytes([xb[0], xb[1], xb[2], xb[3], xb[4], xb[5], xb[6], xb[7]]);
+        dist += (wa ^ wb).count_ones() as u64;
+    }
+    for (&xa, &xb) in ac8.remainder().iter().zip(bc8.remainder().iter()) {
+        dist += (xa ^ xb).count_ones() as u64;
     }
     if rem_bits != 0 {
         dist += ((a[full] ^ b[full]) & last_mask).count_ones() as u64;
@@ -1244,6 +1739,7 @@ pub fn bit_hamming_bytes(a: &[u8], b: &[u8], bit_len: u32) -> f64 {
 
 /// Exact Jaccard distance (`1 - |A ∩ B| / |A ∪ B|`) over bit-packed MSB-first byte slices of
 /// length `bit_len` bits. Returns `0.0` when both bit strings are all zeros.
+/// Uses a 4x64-bit word `u64::count_ones()` fast path (endian-independent) with safe tail handling.
 pub fn bit_jaccard_bytes(a: &[u8], b: &[u8], bit_len: u32) -> f64 {
     let nbytes = (bit_len as usize).div_ceil(8);
     if nbytes == 0 || a.len() < nbytes || b.len() < nbytes {
@@ -1255,20 +1751,41 @@ pub fn bit_jaccard_bytes(a: &[u8], b: &[u8], bit_len: u32) -> f64 {
     let last_mask = if rem_bits == 0 { 0xFFu8 } else { 0xFFu8 << (8 - rem_bits) };
     let full = if rem_bits == 0 { nbytes } else { nbytes - 1 };
 
-    let mut inter = 0u64;
-    let mut union = 0u64;
-    let mut i = 0usize;
-    while i + 8 <= full {
-        let xa = u64::from_le_bytes([a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4], a[i + 5], a[i + 6], a[i + 7]]);
-        let xb = u64::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3], b[i + 4], b[i + 5], b[i + 6], b[i + 7]]);
+    let (mut i0, mut i1, mut i2, mut i3) = (0u64, 0u64, 0u64, 0u64);
+    let (mut u0, mut u1, mut u2, mut u3) = (0u64, 0u64, 0u64, 0u64);
+    let mut ac32 = a[..full].chunks_exact(32);
+    let mut bc32 = b[..full].chunks_exact(32);
+    for (xa, xb) in ac32.by_ref().zip(bc32.by_ref()) {
+        let a0 = u64::from_ne_bytes([xa[0], xa[1], xa[2], xa[3], xa[4], xa[5], xa[6], xa[7]]);
+        let b0 = u64::from_ne_bytes([xb[0], xb[1], xb[2], xb[3], xb[4], xb[5], xb[6], xb[7]]);
+        let a1 = u64::from_ne_bytes([xa[8], xa[9], xa[10], xa[11], xa[12], xa[13], xa[14], xa[15]]);
+        let b1 = u64::from_ne_bytes([xb[8], xb[9], xb[10], xb[11], xb[12], xb[13], xb[14], xb[15]]);
+        let a2 = u64::from_ne_bytes([xa[16], xa[17], xa[18], xa[19], xa[20], xa[21], xa[22], xa[23]]);
+        let b2 = u64::from_ne_bytes([xb[16], xb[17], xb[18], xb[19], xb[20], xb[21], xb[22], xb[23]]);
+        let a3 = u64::from_ne_bytes([xa[24], xa[25], xa[26], xa[27], xa[28], xa[29], xa[30], xa[31]]);
+        let b3 = u64::from_ne_bytes([xb[24], xb[25], xb[26], xb[27], xb[28], xb[29], xb[30], xb[31]]);
+        i0 += (a0 & b0).count_ones() as u64;
+        u0 += (a0 | b0).count_ones() as u64;
+        i1 += (a1 & b1).count_ones() as u64;
+        u1 += (a1 | b1).count_ones() as u64;
+        i2 += (a2 & b2).count_ones() as u64;
+        u2 += (a2 | b2).count_ones() as u64;
+        i3 += (a3 & b3).count_ones() as u64;
+        u3 += (a3 | b3).count_ones() as u64;
+    }
+    let mut inter = (i0 + i1) + (i2 + i3);
+    let mut union = (u0 + u1) + (u2 + u3);
+    let mut ac8 = ac32.remainder().chunks_exact(8);
+    let mut bc8 = bc32.remainder().chunks_exact(8);
+    for (xa, xb) in ac8.by_ref().zip(bc8.by_ref()) {
+        let wa = u64::from_ne_bytes([xa[0], xa[1], xa[2], xa[3], xa[4], xa[5], xa[6], xa[7]]);
+        let wb = u64::from_ne_bytes([xb[0], xb[1], xb[2], xb[3], xb[4], xb[5], xb[6], xb[7]]);
+        inter += (wa & wb).count_ones() as u64;
+        union += (wa | wb).count_ones() as u64;
+    }
+    for (&xa, &xb) in ac8.remainder().iter().zip(bc8.remainder().iter()) {
         inter += (xa & xb).count_ones() as u64;
         union += (xa | xb).count_ones() as u64;
-        i += 8;
-    }
-    while i < full {
-        inter += (a[i] & b[i]).count_ones() as u64;
-        union += (a[i] | b[i]).count_ones() as u64;
-        i += 1;
     }
     if rem_bits != 0 {
         let xa = a[full] & last_mask;
@@ -1850,6 +2367,132 @@ mod tests {
             assert!((dense_cosine_distance(&a, &b) - (1.0 - (dot / (na * nb).sqrt()).clamp(-1.0, 1.0))).abs() < 1e-10, "len={len}");
             assert!((dense_l1(&a, &b) - l1).abs() < 1e-10, "len={len}");
         }
+    }
+
+    fn assert_rel_eq(actual: f64, expected: f64, label: &str) {
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "{label}: expected NaN, got {actual}");
+            return;
+        }
+        if expected.is_infinite() {
+            assert!(
+                actual.is_infinite() && actual.is_sign_positive() == expected.is_sign_positive(),
+                "{label}: expected {expected}, got {actual}"
+            );
+            return;
+        }
+        let scale = expected.abs().max(1.0);
+        let err = (actual - expected).abs() / scale;
+        assert!(err < 1e-10, "{label}: actual={actual} expected={expected} rel_err={err}");
+    }
+
+    #[test]
+    fn simd_kernels_match_scalar_0_to_2048() {
+        let mut a = Vec::with_capacity(2048);
+        let mut b = Vec::with_capacity(2048);
+        for i in 0..2048usize {
+            a.push(((i as f32) * 0.371 + 0.25).sin() * 1.7 + ((i % 13) as f32) * 0.125 - 0.75);
+            b.push(((i as f32) * 0.531 + 0.15).cos() * 1.3 - ((i % 11) as f32) * 0.09 + 0.4);
+        }
+        // Exhaustively check every length 0..=2048 (covers all odd tails plus 384, 768, 1536).
+        for len in 0..=2048usize {
+            let sa = &a[..len];
+            let sb = &b[..len];
+            assert_rel_eq(dense_l2_squared(sa, sb), dense_l2_squared_scalar(sa, sb), &format!("l2sq len={len}"));
+            assert_rel_eq(dense_dot(sa, sb), dense_dot_scalar(sa, sb), &format!("dot len={len}"));
+            assert_rel_eq(dense_cosine_distance(sa, sb), dense_cosine_distance_scalar(sa, sb), &format!("cos len={len}"));
+            assert_rel_eq(dense_l1(sa, sb), dense_l1_scalar(sa, sb), &format!("l1 len={len}"));
+        }
+        // Explicit mismatched lengths honor min(a.len(), b.len()).
+        for (la, lb) in [(0, 17), (17, 0), (5, 384), (768, 385), (1536, 1533)] {
+            assert_rel_eq(dense_l2_squared(&a[..la], &b[..lb]), dense_l2_squared_scalar(&a[..la], &b[..lb]), "mismatch l2sq");
+            assert_rel_eq(dense_dot(&a[..la], &b[..lb]), dense_dot_scalar(&a[..la], &b[..lb]), "mismatch dot");
+            assert_rel_eq(dense_cosine_distance(&a[..la], &b[..lb]), dense_cosine_distance_scalar(&a[..la], &b[..lb]), "mismatch cos");
+            assert_rel_eq(dense_l1(&a[..la], &b[..lb]), dense_l1_scalar(&a[..la], &b[..lb]), "mismatch l1");
+        }
+    }
+
+    #[test]
+    fn simd_kernels_edge_cases_nan_inf_zero_and_bit_vectors() {
+        let zeros_384 = vec![0.0f32; 384];
+        let ones_384 = vec![1.0f32; 384];
+        for len in [1usize, 3, 4, 7, 8, 9, 15, 384] {
+            let z = &zeros_384[..len];
+            let o = &ones_384[..len];
+            assert_eq!(dense_l2_squared(z, z), 0.0);
+            assert_eq!(dense_dot(z, o), 0.0);
+            assert_eq!(dense_l1(z, z), 0.0);
+            assert!(dense_cosine_distance(z, o).is_nan());
+            assert!(dense_cosine_distance(o, z).is_nan());
+            assert!(dense_cosine_distance(z, z).is_nan());
+
+            // NaN in first, middle, and tail lanes.
+            for nan_pos in [0usize, len / 2, len - 1] {
+                let mut nan_v = o.to_vec();
+                nan_v[nan_pos] = f32::NAN;
+                assert!(dense_l2_squared(&nan_v, o).is_nan());
+                assert!(dense_dot(&nan_v, o).is_nan());
+                assert!(dense_cosine_distance(&nan_v, o).is_nan());
+                assert!(dense_l1(&nan_v, o).is_nan());
+            }
+
+            // Inf / -Inf propagation matches scalar exactly.
+            for inf_val in [f32::INFINITY, f32::NEG_INFINITY] {
+                let mut inf_v = o.to_vec();
+                inf_v[len - 1] = inf_val;
+                assert_rel_eq(dense_l2_squared(&inf_v, o), dense_l2_squared_scalar(&inf_v, o), "inf l2sq");
+                assert_rel_eq(dense_dot(&inf_v, o), dense_dot_scalar(&inf_v, o), "inf dot");
+                assert_rel_eq(dense_cosine_distance(&inf_v, o), dense_cosine_distance_scalar(&inf_v, o), "inf cos");
+                assert_rel_eq(dense_l1(&inf_v, o), dense_l1_scalar(&inf_v, o), "inf l1");
+                assert_rel_eq(dense_l2_squared(&inf_v, &inf_v), dense_l2_squared_scalar(&inf_v, &inf_v), "inf-inf l2sq");
+                assert_rel_eq(dense_l1(&inf_v, &inf_v), dense_l1_scalar(&inf_v, &inf_v), "inf-inf l1");
+            }
+        }
+
+        // Bit-vector Hamming & Jaccard across word/tail boundaries (incl. 0, odd bits, 384, 768, 1536, 2048).
+        let bit_lens = [
+            0u32, 1, 7, 8, 9, 63, 64, 65, 127, 128, 255, 256, 257, 319, 320, 321, 384, 768, 1536, 2048,
+        ];
+        for blen in bit_lens {
+            let nbytes = (blen as usize).div_ceil(8);
+            let mut ba = vec![0u8; nbytes];
+            let mut bb = vec![0u8; nbytes];
+            for i in 0..nbytes {
+                ba[i] = (i.wrapping_mul(73).wrapping_add(19)) as u8;
+                bb[i] = (i.wrapping_mul(41).wrapping_add(211)) as u8;
+            }
+            // Deliberately dirty unused trailing bits in final byte to prove masking works.
+            if blen % 8 != 0 && nbytes > 0 {
+                let tail_dirty = !(0xFFu8 << (8 - (blen % 8)));
+                ba[nbytes - 1] |= tail_dirty;
+                bb[nbytes - 1] &= !tail_dirty;
+            }
+            let mut ref_ham = 0u64;
+            let mut ref_inter = 0u64;
+            let mut ref_union = 0u64;
+            for bit in 0..blen as usize {
+                let byte_idx = bit / 8;
+                let mask = 0x80u8 >> (bit % 8);
+                let xa = (ba[byte_idx] & mask) != 0;
+                let xb = (bb[byte_idx] & mask) != 0;
+                if xa != xb {
+                    ref_ham += 1;
+                }
+                if xa && xb {
+                    ref_inter += 1;
+                }
+                if xa || xb {
+                    ref_union += 1;
+                }
+            }
+            let ref_jac = if ref_union == 0 { 0.0 } else { 1.0 - (ref_inter as f64) / (ref_union as f64) };
+            assert_eq!(bit_hamming_bytes(&ba, &bb, blen), ref_ham as f64, "hamming blen={blen}");
+            assert!((bit_jaccard_bytes(&ba, &bb, blen) - ref_jac).abs() < 1e-12, "jaccard blen={blen}");
+        }
+        // Zero bit vectors return 0.0 for Jaccard and Hamming.
+        let zbits = vec![0u8; 64];
+        assert_eq!(bit_hamming_bytes(&zbits, &zbits, 512), 0.0);
+        assert_eq!(bit_jaccard_bytes(&zbits, &zbits, 512), 0.0);
     }
 
     #[test]
