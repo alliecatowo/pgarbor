@@ -848,3 +848,198 @@ func (db DB) Query(ctx context.Context, sql string) ([]Result, error) {
 	}
 	return db.run(ctx, sql, "exec", path, "--branch="+db.branch(), "--command-stdin")
 }
+
+// ErrTxClosed is returned when a Tx method is called after Commit or Rollback.
+var ErrTxClosed = errors.New("pgarbor: transaction is closed")
+
+// Conn is a persistent PostgreSQL wire-protocol session bound to a single branch.
+// Repeated queries stay on the same TCP socket with no subprocess spawning per call.
+type Conn struct {
+	wire      *wireConn
+	server    *Server
+	branch    string
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// Open starts a managed `pgarbor serve --port 0 --branch-routing` process and returns a persistent
+// wire-protocol Conn targeting db's branch. Close stops both the connection and the managed server.
+func (db DB) Open(ctx context.Context) (*Conn, error) {
+	branch := db.branch()
+	srv, err := db.StartServer(ctx, ServerOptions{
+		Branch:     branch,
+		NoRegistry: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	branchURL, err := srv.BranchDSN(branch)
+	if err != nil {
+		_ = srv.Close()
+		return nil, err
+	}
+	cfg, _, err := parsePostgresURL(branchURL)
+	if err != nil {
+		_ = srv.Close()
+		return nil, err
+	}
+	wc, err := dialWireConn(ctx, cfg)
+	if err != nil {
+		_ = srv.Close()
+		return nil, err
+	}
+	return &Conn{
+		wire:   wc,
+		server: srv,
+		branch: branch,
+	}, nil
+}
+
+// Connect opens a persistent wire-protocol Conn directly to an existing postgres:// URL without
+// spawning a subprocess.
+func Connect(ctx context.Context, rawURL string) (*Conn, error) {
+	cfg, branch, err := parsePostgresURL(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	wc, err := dialWireConn(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &Conn{
+		wire:   wc,
+		branch: branch,
+	}, nil
+}
+
+// Branch returns the branch this connection is routed to (may be empty for direct URLs without a branch).
+func (c *Conn) Branch() string { return c.branch }
+
+// Query executes one or more SQL statements over the simple query protocol on the persistent wire connection.
+func (c *Conn) Query(ctx context.Context, sql string) ([]Result, error) {
+	raw, err := c.wire.simpleQuery(ctx, sql)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Result, len(raw))
+	for i, wr := range raw {
+		out[i] = wr.toResult()
+	}
+	return out, nil
+}
+
+// QueryParams executes a parameterized SQL statement using the extended query protocol ($1..$N).
+func (c *Conn) QueryParams(ctx context.Context, sql string, args ...any) ([]Result, error) {
+	wr, err := c.wire.extendedQuery(ctx, sql, args)
+	if err != nil {
+		return nil, err
+	}
+	return []Result{wr.toResult()}, nil
+}
+
+// Exec executes SQL on the persistent wire connection and returns the final statement Result.
+// When args are empty, simple query protocol is used so multi-statement DDL/DML works.
+func (c *Conn) Exec(ctx context.Context, sql string, args ...any) (Result, error) {
+	if len(args) == 0 {
+		results, err := c.Query(ctx, sql)
+		if err != nil {
+			return Result{}, err
+		}
+		if len(results) == 0 {
+			return Result{}, nil
+		}
+		return results[len(results)-1], nil
+	}
+	wr, err := c.wire.extendedQuery(ctx, sql, args)
+	if err != nil {
+		return Result{}, err
+	}
+	return wr.toResult(), nil
+}
+
+// Begin starts a transaction on the persistent wire connection.
+func (c *Conn) Begin(ctx context.Context) (*Tx, error) {
+	if _, err := c.wire.simpleQuery(ctx, "BEGIN"); err != nil {
+		return nil, err
+	}
+	return &Tx{conn: c}, nil
+}
+
+// Close sends Terminate, closes the TCP connection, and shuts down the managed server if owned.
+func (c *Conn) Close() error {
+	c.closeOnce.Do(func() {
+		wireErr := c.wire.close()
+		var srvErr error
+		if c.server != nil {
+			srvErr = c.server.Close()
+		}
+		c.closeErr = errors.Join(wireErr, srvErr)
+	})
+	return c.closeErr
+}
+
+// Tx represents an active transaction on a persistent Conn.
+type Tx struct {
+	mu   sync.Mutex
+	conn *Conn
+	done bool
+}
+
+func (tx *Tx) ensureOpen() error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.done {
+		return ErrTxClosed
+	}
+	return nil
+}
+
+// Query executes one or more SQL statements within the transaction.
+func (tx *Tx) Query(ctx context.Context, sql string) ([]Result, error) {
+	if err := tx.ensureOpen(); err != nil {
+		return nil, err
+	}
+	return tx.conn.Query(ctx, sql)
+}
+
+// QueryParams executes a parameterized SQL statement within the transaction.
+func (tx *Tx) QueryParams(ctx context.Context, sql string, args ...any) ([]Result, error) {
+	if err := tx.ensureOpen(); err != nil {
+		return nil, err
+	}
+	return tx.conn.QueryParams(ctx, sql, args...)
+}
+
+// Exec executes SQL within the transaction and returns the final statement Result.
+func (tx *Tx) Exec(ctx context.Context, sql string, args ...any) (Result, error) {
+	if err := tx.ensureOpen(); err != nil {
+		return Result{}, err
+	}
+	return tx.conn.Exec(ctx, sql, args...)
+}
+
+// Commit commits the transaction.
+func (tx *Tx) Commit(ctx context.Context) error {
+	tx.mu.Lock()
+	if tx.done {
+		tx.mu.Unlock()
+		return ErrTxClosed
+	}
+	tx.done = true
+	tx.mu.Unlock()
+	_, err := tx.conn.wire.simpleQuery(ctx, "COMMIT")
+	return err
+}
+
+// Rollback aborts the transaction.
+func (tx *Tx) Rollback(ctx context.Context) error {
+	tx.mu.Lock()
+	if tx.done {
+		tx.mu.Unlock()
+		return ErrTxClosed
+	}
+	tx.done = true
+	tx.mu.Unlock()
+	_, err := tx.conn.wire.simpleQuery(ctx, "ROLLBACK")
+	return err
+}
