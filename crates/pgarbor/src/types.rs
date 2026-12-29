@@ -258,6 +258,24 @@ impl OpenOptions {
         OpenOptions { vfs: Some(Arc::new(MemVfs::new())), sync: SyncMode::Off, ..OpenOptions::default() }
     }
 
+    /// Validate `wal_sync_method` (if configured in `self.settings`) and return the effective method.
+    pub fn validated_wal_sync_method(&self) -> pgarbor_common::Result<pgarbor_storage::WalSyncMethod> {
+        if let Some((_, value)) = self.settings.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("wal_sync_method")) {
+            Ok(pgarbor_core::durability::validate_wal_sync_method(value)?.method)
+        } else {
+            Ok(pgarbor_storage::WalSyncMethod::default())
+        }
+    }
+
+    /// Validating variant of [`OpenOptions::to_engine_options`]: rejects invalid `wal_sync_method`
+    /// values instead of silently falling back to the default.
+    pub fn try_to_engine_options(&self) -> pgarbor_common::Result<pgarbor_core::EngineOptions> {
+        let wal_sync_method = self.validated_wal_sync_method()?;
+        let mut opts = self.to_engine_options();
+        opts.wal_sync_method = wal_sync_method;
+        Ok(opts)
+    }
+
     /// The core engine options these map to.
     pub fn to_engine_options(&self) -> pgarbor_core::EngineOptions {
         let mut sync = self.sync;
@@ -471,6 +489,8 @@ mod tests {
             o.to_engine_options().wal_sync_method,
             pgarbor_storage::WalSyncMethod::OpenDatasync
         );
+        o.settings.push(("wal_sync_method".into(), "bogus_sync".into()));
+        assert_eq!(o.try_to_engine_options().unwrap_err().sqlstate.code(), "22023");
     }
 
     #[test]

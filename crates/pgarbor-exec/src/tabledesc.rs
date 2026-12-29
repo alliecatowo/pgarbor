@@ -22,7 +22,13 @@
 //!   Errors: unknown OID or a non-table relation kind -> XX000 `cache lookup failed for relation N`
 //!   (`error::relation_vanished`).
 use crate::plfunc::{LANG_C, LANG_INTERNAL};
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
+use std::fmt::{self, Write as _};
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use pgarbor_catalog::index_am::{key_encoding_type, key_rule, support_proc, KeyRule, key_check, KeyCheck, returnable};
 use pgarbor_catalog::model::{
@@ -876,12 +882,148 @@ pub fn bind_column_default_text(
     bind_stored_text_as(se, stored, rel_oid, Some((col_name, col_type)))
 }
 
+const BOUND_EXPR_CACHE_MAX: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct BoundExprCacheKey {
+    catalog_version: u64,
+    rel_oid: Oid,
+    sql_hash: u64,
+    sql_len: usize,
+    expr_ctx_tag: u8,
+    target_type: Option<TypeId>,
+    io_date_style_hash: u64,
+}
+
+struct BoundExprCacheEntry {
+    sql: String,
+    casts: Vec<pgarbor_catalog::model::StoredCast>,
+    xml_names: Vec<Vec<String>>,
+    expr: Arc<BoundExpr>,
+}
+
+struct BoundExprCache {
+    map: HashMap<BoundExprCacheKey, BoundExprCacheEntry>,
+    order: VecDeque<BoundExprCacheKey>,
+    #[cfg(test)]
+    hits: u64,
+    #[cfg(test)]
+    misses: u64,
+}
+
+impl BoundExprCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            #[cfg(test)]
+            hits: 0,
+            #[cfg(test)]
+            misses: 0,
+        }
+    }
+
+    fn get(&mut self, key: &BoundExprCacheKey, stored: &StoredExpr) -> Option<Arc<BoundExpr>> {
+        if let Some(entry) = self.map.get(key)
+            && entry.sql == stored.sql
+            && entry.casts == stored.casts
+            && entry.xml_names == stored.xml_names
+        {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            return Some(Arc::clone(&entry.expr));
+        }
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        None
+    }
+
+    fn insert(&mut self, key: BoundExprCacheKey, stored: &StoredExpr, expr: Arc<BoundExpr>) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(key) {
+            e.insert(BoundExprCacheEntry {
+                sql: stored.sql.clone(),
+                casts: stored.casts.clone(),
+                xml_names: stored.xml_names.clone(),
+                expr,
+            });
+            return;
+        }
+        while self.map.len() >= BOUND_EXPR_CACHE_MAX {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key);
+        self.map.insert(
+            key,
+            BoundExprCacheEntry {
+                sql: stored.sql.clone(),
+                casts: stored.casts.clone(),
+                xml_names: stored.xml_names.clone(),
+                expr,
+            },
+        );
+    }
+}
+
+thread_local! {
+    static BOUND_EXPR_CACHE: RefCell<BoundExprCache> = RefCell::new(BoundExprCache::new());
+}
+
+struct HashWriter<'a>(&'a mut DefaultHasher);
+
+impl fmt::Write for HashWriter<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn bound_expr_cache_key(
+    se: &SessionEnv,
+    stored: &StoredExpr,
+    rel_oid: Oid,
+    target_type: Option<TypeId>,
+) -> BoundExprCacheKey {
+    let mut vh = DefaultHasher::new();
+    se.env.snapshot().version().hash(&mut vh);
+    let catalog_version = vh.finish();
+
+    let mut sh = DefaultHasher::new();
+    stored.sql.hash(&mut sh);
+    let sql_hash = sh.finish();
+
+    let mut ioh = DefaultHasher::new();
+    let _ = write!(HashWriter(&mut ioh), "{:?}", se.io);
+    let io_date_style_hash = ioh.finish();
+
+    BoundExprCacheKey {
+        catalog_version,
+        rel_oid,
+        sql_hash,
+        sql_len: stored.sql.len(),
+        expr_ctx_tag: u8::from(target_type.is_some()),
+        target_type,
+        io_date_style_hash,
+    }
+}
+
 fn bind_stored_text_as(
     se: &SessionEnv,
     stored: &StoredExpr,
     rel_oid: Oid,
     target: Option<(&str, TypeId)>,
 ) -> Result<BoundExpr> {
+    let cache_key = bound_expr_cache_key(se, stored, rel_oid, target.map(|(_, ty)| ty));
+    if let Some(hit) = BOUND_EXPR_CACHE.with(|c| c.borrow_mut().get(&cache_key, stored)) {
+        return Ok((*hit).clone());
+    }
     let env = se.stored_text_env();
     let ctx = BindContext {
         env: &env,
@@ -910,14 +1052,16 @@ fn bind_stored_text_as(
         Some(rel) => spell_out_row(bound, rel_oid, rel.columns.iter().map(|c| (c.name.as_str(), c.type_id, c.dropped)))?,
         None => bound,
     };
-    match target {
-        None => Ok(bound),
+    let result = match target {
+        None => bound,
         // The text leaves the implicit cast to the column type out; the casts recorded with it do not.
         Some((name, ty)) => {
             let _casts = env.enter_stored_casts(stored);
-            coerce_assignment(&mut binder, &BoundArg::new(bound, None), name, ty)
+            coerce_assignment(&mut binder, &BoundArg::new(bound, None), name, ty)?
         }
-    }
+    };
+    BOUND_EXPR_CACHE.with(|c| c.borrow_mut().insert(cache_key, stored, Arc::new(result.clone())));
+    Ok(result)
 }
 
 /// Rewrite bind-time `Column{levels_up: 0, rt_index: 1, attnum}` into `InputRef(attnum - 1)` (uses
@@ -1157,6 +1301,58 @@ mod tests {
         assert!(td.checks[0].validated);
         assert!(td.checks[0].expr.any(&mut |e: &BoundExpr| matches!(e.kind, ExprKind::InputRef(0))));
         assert!(!td.checks[0].expr.any(&mut |e: &BoundExpr| matches!(e.kind, ExprKind::Column(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn bound_expr_cache_hits_and_invalidates_on_ddl_version() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (t, env) = make_table(
+            &mut kv,
+            &env,
+            "t_ir_cache",
+            vec![ColumnSpec::new("a", TypeId::INT4)],
+            Vec::new(),
+        )?;
+        let stored = StoredExpr::new("(a > 0)");
+        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
+        let se1 = session(env.clone(), &guc, &services, &rng);
+
+        let before = BOUND_EXPR_CACHE.with(|c| {
+            let st = c.borrow();
+            (st.hits, st.misses)
+        });
+        let _first = bind_stored_text(&se1, &stored, t)?;
+        let _second = bind_stored_text(&se1, &stored, t)?;
+        let after_two = BOUND_EXPR_CACHE.with(|c| {
+            let st = c.borrow();
+            (st.hits, st.misses)
+        });
+        assert_eq!(after_two.1, before.1 + 1, "first bind should miss");
+        assert_eq!(after_two.0, before.0 + 1, "second bind at same version should hit");
+
+        // Changing stored.casts with identical SQL must miss.
+        let mut altered_casts = stored.clone();
+        altered_casts.casts.push(pgarbor_catalog::model::StoredCast {
+            source: TypeId::INT4.oid,
+            target: TypeId::INT8.oid,
+            func: 0,
+            context: b'i',
+            method: b'b',
+        });
+        let _third = bind_stored_text(&se1, &altered_casts, t)?;
+        let after_cast_change = BOUND_EXPR_CACHE.with(|c| c.borrow().misses);
+        assert_eq!(after_cast_change, after_two.1 + 1, "cast change must miss");
+
+        // DDL version bump invalidates automatically.
+        let (_, env2) = testing::run(&mut kv, &env, |x| {
+            x.add_column(t, &ColumnSpec::new("b", TypeId::INT4), false).map(|_| ())
+        })?;
+        assert_ne!(env.snapshot().version(), env2.snapshot().version());
+        let se2 = session(env2, &guc, &services, &rng);
+        let _fourth = bind_stored_text(&se2, &stored, t)?;
+        let after_ddl = BOUND_EXPR_CACHE.with(|c| c.borrow().misses);
+        assert_eq!(after_ddl, after_cast_change + 1, "DDL bump must miss");
         Ok(())
     }
 }
