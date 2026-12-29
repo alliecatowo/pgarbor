@@ -295,10 +295,15 @@ fn column_name(env: &CatalogEnv, rel: Oid, attnum: i16) -> Option<String> {
         }
         return index.keys.get(attnum as usize - 1).map(|k| k.name.clone());
     }
-    if snap.sequence(rel).is_some() && attnum >= 1 {
-        return crate::ddl::seclabel::SEQUENCE_COLUMNS
-            .get((attnum - 1) as usize)
-            .map(|name| (*name).to_string());
+    if snap.sequence(rel).is_some() {
+        if attnum < 0 {
+            return system_column_name(attnum).map(str::to_string);
+        }
+        if attnum >= 1 {
+            return crate::ddl::seclabel::SEQUENCE_COLUMNS
+                .get((attnum - 1) as usize)
+                .map(|name| (*name).to_string());
+        }
     }
     None
 }
@@ -521,6 +526,37 @@ mod tests {
         assert_eq!(expect_desc(&env, &ObjectAddress::namespace(ns))?, "schema zz_scratch");
         assert_eq!(expect_desc(&env, &ObjectAddress::relation(table))?, "table zz_scratch.t");
         assert_eq!(expect_desc(&env, &ObjectAddress::column(table, 1))?, "column id of table zz_scratch.t");
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_columns_include_system_columns() -> Result<()> {
+        use crate::ddl::spec::{CreateSequenceSpec, SequenceOptions};
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut seq_oid = None;
+        let (_res, env) = testing::run(&mut kv, &env, |t| {
+            let spec = CreateSequenceSpec {
+                namespace: builtin::PUBLIC_NAMESPACE,
+                name: "s_desc".into(),
+                owner: builtin::BOOTSTRAP_SUPERUSER,
+                persistence: Persistence::Permanent,
+                options: SequenceOptions::default(),
+                owned_by: None,
+                if_not_exists: false,
+            };
+            seq_oid = t.create_sequence(&spec)?;
+            Ok(())
+        })?;
+        let seq = seq_oid.ok_or_else(|| PgError::internal("create_sequence returned no oid"))?;
+        assert_eq!(expect_desc(&env, &ObjectAddress::column(seq, -6))?, "column tableoid of sequence s_desc");
+        assert_eq!(expect_desc(&env, &ObjectAddress::column(seq, -1))?, "column ctid of sequence s_desc");
+        assert_eq!(expect_desc(&env, &ObjectAddress::column(seq, 1))?, "column last_value of sequence s_desc");
+        assert_eq!(expect_desc(&env, &ObjectAddress::column(seq, 3))?, "column is_called of sequence s_desc");
+        assert_eq!(describe(&env, &ObjectAddress::column(seq, -7))?, None);
+        assert_eq!(column_name(&env, seq, 0), None);
+        assert_eq!(describe(&env, &ObjectAddress::column(seq, 0))?, Some("sequence s_desc".to_string()));
+        assert_eq!(describe(&env, &ObjectAddress::column(seq, 4))?, None);
         Ok(())
     }
 }

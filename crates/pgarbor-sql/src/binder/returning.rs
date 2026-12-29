@@ -16,16 +16,13 @@ use sqlparser::ast::{SelectItem, Spanned};
 
 use super::context::{Binder, ExprCtx};
 use super::rule_walk::walk_expr;
-use super::scope::{add_range_entry, mark_access, AccessKind};
+use super::scope::{add_range_entry, mark_access, AccessKind, TABLEOID_ATTNUM};
 use super::target::bind_target_list;
 use crate::diag::{self, ExprClause};
 use crate::ir::{
     AccessNeeded, BoundExpr, CaseArm, CaseExpr, ColumnOrigin, ExprKind, NullTest, PseudoRelation, RangeKind, TargetEntry,
 };
 use crate::parser_returning::split_options;
-
-/// `tableoid` system column attnum.
-const TABLEOID_ATTNUM: i16 = -6;
 
 /// A bound RETURNING list.
 #[derive(Debug, Default)]

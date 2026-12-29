@@ -13,6 +13,7 @@ static RELOAD_ENABLED: AtomicBool = AtomicBool::new(false);
 static LAST_SIGNAL: AtomicI32 = AtomicI32::new(0);
 static FRONT_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static FRONT_RELOAD: AtomicBool = AtomicBool::new(false);
+#[cfg(all(unix, test))]
 static FRONT_LAST_SIG: AtomicI32 = AtomicI32::new(0);
 
 pub const SIGHUP: i32 = 1;
@@ -37,6 +38,7 @@ extern "C" fn on_signal(sig: i32) {
 
 #[cfg(unix)]
 extern "C" fn on_front_signal(sig: i32) {
+    #[cfg(test)]
     FRONT_LAST_SIG.store(sig, Ordering::SeqCst);
     if sig == SIGHUP {
         FRONT_RELOAD.store(true, Ordering::SeqCst);
@@ -59,6 +61,7 @@ fn install_handler(sig: i32, handler: extern "C" fn(i32)) -> std::io::Result<usi
 pub(crate) fn install_front_handlers() -> std::io::Result<()> {
     FRONT_SHUTDOWN.store(false, Ordering::SeqCst);
     FRONT_RELOAD.store(false, Ordering::SeqCst);
+    #[cfg(all(unix, test))]
     FRONT_LAST_SIG.store(0, Ordering::SeqCst);
     #[cfg(unix)]
     {

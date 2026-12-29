@@ -114,6 +114,7 @@ impl OciObjectStore {
             && (ep.base_path.contains('\\')
                 || ep.base_path.contains(';')
                 || ep.base_path.contains("//")
+                || has_malformed_percent(&ep.base_path)
                 || has_encoded_traversal_or_sep(&ep.base_path)
                 || ep.base_path.split('/').skip(1).any(|seg| seg.is_empty() || seg == "." || seg == ".."))
         {
@@ -439,6 +440,24 @@ fn has_encoded_traversal_or_sep(s: &str) -> bool {
     })
 }
 
+fn has_malformed_percent(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let valid = bytes.get(i + 1).copied().and_then(hex_nibble).is_some()
+                && bytes.get(i + 2).copied().and_then(hex_nibble).is_some();
+            if !valid {
+                return true;
+            }
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
@@ -463,6 +482,9 @@ fn decode_query_key(raw: &str) -> Result<Vec<u8>> {
             let decoded = (hi << 4) | lo;
             if decoded == b'=' {
                 return Err(io_status("OCI upload Location query key must not contain encoded '='"));
+            }
+            if matches!(decoded, b'%' | b'&' | b';' | b'#' | b'\0' | b'\r' | b'\n' | b' ' | b'\t') {
+                return Err(io_status("OCI upload Location query key must not contain forbidden encoded character"));
             }
             out.push(decoded);
             i += 3;

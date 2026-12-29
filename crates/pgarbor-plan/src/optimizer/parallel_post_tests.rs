@@ -265,12 +265,12 @@ fn align_nested_append_aliases_handles_three_equal_cost_children() -> Result<()>
 }
 
 #[test]
-fn resolve_scan_rt_walks_subplan_args_and_skips_test_and_sublink() {
+fn resolve_scan_rt_walks_subplan_test_and_args_and_skips_sublink() {
     let range_names = vec![
         vec![],
         vec![("t1".into(), vec!["a".into()])],
     ];
-    let subplan_with_test_only = BoundExpr::new(
+    let subplan_with_local_test = BoundExpr::new(
         ExprKind::SubPlan(Box::new(SubPlanRef {
             plan_id: 0,
             kind: SubLinkKind::Any,
@@ -283,25 +283,26 @@ fn resolve_scan_rt_walks_subplan_args_and_skips_test_and_sublink() {
         })),
         TypeId::BOOL,
     );
+    assert_eq!(first_local_rt(&subplan_with_local_test), Some(9));
     let mut scan = seq_scan(100, "t", "t1", 5.0, 10.0);
     scan.level = 1;
     if let NodeKind::SeqScan(s) = &mut scan.kind {
-        s.filter = Some(subplan_with_test_only.clone());
+        s.filter = Some(subplan_with_local_test.clone());
     }
-    assert_eq!(resolve_scan_rt(&scan, &range_names), Some(1));
+    assert_eq!(resolve_scan_rt(&scan, &range_names), Some(9));
 
     let mut scan_no_alias_match = seq_scan(100, "t", "unlisted", 5.0, 10.0);
     scan_no_alias_match.level = 1;
     if let NodeKind::SeqScan(s) = &mut scan_no_alias_match.kind {
-        s.filter = Some(subplan_with_test_only.clone());
+        s.filter = Some(subplan_with_local_test);
     }
-    assert_eq!(resolve_scan_rt(&scan_no_alias_match, &range_names), None);
+    assert_eq!(resolve_scan_rt(&scan_no_alias_match, &range_names), Some(9));
 
-    let subplan_with_outer_arg = BoundExpr::new(
+    let subplan_with_outer_test_and_local_arg = BoundExpr::new(
         ExprKind::SubPlan(Box::new(SubPlanRef {
             plan_id: 0,
             kind: SubLinkKind::Any,
-            test: Some(Box::new(BoundExpr::column(0, 9, 1, TypeId::INT4))),
+            test: Some(Box::new(BoundExpr::column(1, 9, 1, TypeId::INT4))),
             ops: Vec::new(),
             eq_ops: Vec::new(),
             args: vec![BoundExpr::column(0, 8, 1, TypeId::INT4)],
@@ -310,15 +311,39 @@ fn resolve_scan_rt_walks_subplan_args_and_skips_test_and_sublink() {
         })),
         TypeId::BOOL,
     );
+    assert_eq!(first_local_rt(&subplan_with_outer_test_and_local_arg), Some(8));
     if let NodeKind::SeqScan(s) = &mut scan_no_alias_match.kind {
-        s.filter = Some(subplan_with_outer_arg);
+        s.filter = Some(subplan_with_outer_test_and_local_arg);
     }
     assert_eq!(resolve_scan_rt(&scan_no_alias_match, &range_names), Some(8));
+
+    let subplan_outer_only = BoundExpr::new(
+        ExprKind::SubPlan(Box::new(SubPlanRef {
+            plan_id: 0,
+            kind: SubLinkKind::Any,
+            test: Some(Box::new(BoundExpr::column(1, 9, 1, TypeId::INT4))),
+            ops: Vec::new(),
+            eq_ops: Vec::new(),
+            args: vec![BoundExpr::column(1, 7, 1, TypeId::INT4)],
+            use_hash: false,
+            unknown_eq_false: false,
+        })),
+        TypeId::BOOL,
+    );
+    assert_eq!(first_local_rt(&subplan_outer_only), None);
+    if let NodeKind::SeqScan(s) = &mut scan.kind {
+        s.filter = Some(subplan_outer_only.clone());
+    }
+    assert_eq!(resolve_scan_rt(&scan, &range_names), Some(1));
+    if let NodeKind::SeqScan(s) = &mut scan_no_alias_match.kind {
+        s.filter = Some(subplan_outer_only.clone());
+    }
+    assert_eq!(resolve_scan_rt(&scan_no_alias_match, &range_names), None);
 
     let and_filter = BoundExpr::new(
         ExprKind::Bool(Box::new(pgarbor_sql::ir::BoolExpr {
             op: pgarbor_sql::ir::BoolOp::And,
-            args: vec![subplan_with_test_only, BoundExpr::column(0, 3, 1, TypeId::INT4)],
+            args: vec![subplan_outer_only, BoundExpr::column(0, 3, 1, TypeId::INT4)],
         })),
         TypeId::BOOL,
     );

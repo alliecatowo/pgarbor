@@ -36,7 +36,7 @@
 //! true, `attnotnull` false.
 //! Index rows: per key `IndexKey` (`attnum` = 1..n): `attname` = `IndexKey::name`, `atttypid`/typmod
 //! from the key, `attcollation` = key collation, `attnotnull` false, storage/len/align from the type,
-//! no system columns. Sequence rows: attnum 1..3 as above, `attnotnull` true.
+//! no system columns. Sequence rows: system columns (-6..-1) plus attnum 1..3 as above, `attnotnull` true.
 //!
 //! ## pg_attrdef
 //! One row per column with a default or generation expression, ordered by `adrelid, adnum`:
@@ -395,8 +395,11 @@ fn system_column_fields(relid: Oid, acl: Option<&Acl>, def: (i16, &'static str, 
     }
 }
 
-/// Sequence state columns (attnum 1..3), all NOT NULL.
+/// Sequence system columns (attnum -6 first, as PG orders them) and state columns (attnum 1..3), all NOT NULL.
 fn push_sequence_rows(ctx: &ScanContext, schema: &'static SystemRel, seq: &crate::model::Sequence, out: &mut Vec<Row>) -> Result<()> {
+    for def in SYSTEM_COLUMN_DEFS.iter().rev() {
+        out.push(attr_row(schema, system_column_fields(seq.oid, seq.column_acl(def.0), *def))?);
+    }
     const SEQUENCE_COLUMN_TYPES: [Oid; 3] = [20, 20, 16];
     for (i, (&name, &type_oid)) in crate::ddl::seclabel::SEQUENCE_COLUMNS.iter().zip(&SEQUENCE_COLUMN_TYPES).enumerate() {
         let info = type_meta(ctx, type_oid)?;
@@ -700,13 +703,35 @@ mod tests {
         let ctx = ScanContext { env: &env, session: &session, io_config: &io };
         let schema = PgAttribute.schema()?;
         let rows = PgAttribute.scan(&ctx, &ScanRequest { eq: vec![(0, d::oid(seq_oid))] })?;
-        assert_eq!(rows.len(), 3);
-        assert_eq!(cell(schema, &rows[0], "attname")?, &Datum::Text("last_value".into()));
-        assert!(matches!(cell(schema, &rows[0], "attacl")?, Datum::Array(a) if a.items.len() == 1));
-        assert_eq!(cell(schema, &rows[1], "attname")?, &Datum::Text("log_cnt".into()));
-        assert_eq!(cell(schema, &rows[1], "attacl")?, &Datum::Null);
-        assert_eq!(cell(schema, &rows[2], "attname")?, &Datum::Text("is_called".into()));
-        assert_eq!(cell(schema, &rows[2], "attacl")?, &Datum::Null);
+        assert_eq!(rows.len(), 6 + 3);
+        let expected_sys: [(i16, &str, Oid, i16, u8, u8, bool); 6] = [
+            (-6, "tableoid", 26, 4, b'i', b'p', true),
+            (-5, "cmax", 29, 4, b'i', b'p', true),
+            (-4, "xmax", 28, 4, b'i', b'p', true),
+            (-3, "cmin", 29, 4, b'i', b'p', true),
+            (-2, "xmin", 28, 4, b'i', b'p', true),
+            (-1, "ctid", 27, 6, b's', b'p', false),
+        ];
+        for (idx, (attnum, name, typid, len, align, storage, byval)) in expected_sys.into_iter().enumerate() {
+            assert_eq!(cell(schema, &rows[idx], "attnum")?, &Datum::Int2(attnum));
+            assert_eq!(cell(schema, &rows[idx], "attname")?, &Datum::Text(name.into()));
+            assert_eq!(cell(schema, &rows[idx], "atttypid")?, &Datum::Oid(typid));
+            assert_eq!(cell(schema, &rows[idx], "attlen")?, &Datum::Int2(len));
+            assert_eq!(cell(schema, &rows[idx], "attalign")?, &Datum::Char(align));
+            assert_eq!(cell(schema, &rows[idx], "attstorage")?, &Datum::Char(storage));
+            assert_eq!(cell(schema, &rows[idx], "attbyval")?, &Datum::Bool(byval));
+            assert_eq!(cell(schema, &rows[idx], "attnotnull")?, &Datum::Bool(true));
+            assert_eq!(cell(schema, &rows[idx], "attacl")?, &Datum::Null);
+        }
+        assert_eq!(cell(schema, &rows[6], "attnum")?, &Datum::Int2(1));
+        assert_eq!(cell(schema, &rows[6], "attname")?, &Datum::Text("last_value".into()));
+        assert!(matches!(cell(schema, &rows[6], "attacl")?, Datum::Array(a) if a.items.len() == 1));
+        assert_eq!(cell(schema, &rows[7], "attnum")?, &Datum::Int2(2));
+        assert_eq!(cell(schema, &rows[7], "attname")?, &Datum::Text("log_cnt".into()));
+        assert_eq!(cell(schema, &rows[7], "attacl")?, &Datum::Null);
+        assert_eq!(cell(schema, &rows[8], "attnum")?, &Datum::Int2(3));
+        assert_eq!(cell(schema, &rows[8], "attname")?, &Datum::Text("is_called".into()));
+        assert_eq!(cell(schema, &rows[8], "attacl")?, &Datum::Null);
         Ok(())
     }
 }

@@ -381,7 +381,7 @@ pub(crate) fn note_expr_deps(st: &mut PlannerState, e: &BoundExpr) {
 }
 
 /// `tableoid` system column attnum.
-pub(crate) const TABLEOID_ATTNUM: i16 = -6;
+pub(crate) use pgarbor_sql::TABLEOID_ATTNUM;
 use crate::planner::CTID_ATTNUM;
 
 /// Slot of a column of the DML target row (`attnum - 1`). Whole-row references and the system columns

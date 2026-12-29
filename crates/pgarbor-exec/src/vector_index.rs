@@ -3207,6 +3207,7 @@ pub struct HnswSearch {
     sq8_cache_scope: Option<crate::vector_sq8::DiskNodeCacheScope>,
     pending_reranked: BinaryHeap<MinDist>,
     sq8_watermark: Option<f64>,
+    sq8_expanded: usize,
     /// Immutable snapshot graph when served from `HNSW_CACHE`.
     cached_graph: Option<Arc<CachedHnswGraph>>,
     cached_visited: Vec<u64>,
@@ -4531,6 +4532,7 @@ impl HnswSearch {
             sq8_cache_scope: None,
             pending_reranked: BinaryHeap::new(),
             sq8_watermark: None,
+            sq8_expanded: 0,
             cached_graph: None,
             cached_visited: Vec::new(),
             cached_emitted: Vec::new(),
@@ -4576,6 +4578,7 @@ impl HnswSearch {
             sq8_cache_scope: None,
             pending_reranked: BinaryHeap::new(),
             sq8_watermark: None,
+            sq8_expanded: 0,
             cached_graph: None,
             cached_visited: Vec::new(),
             cached_emitted: Vec::new(),
@@ -4936,10 +4939,11 @@ impl HnswSearch {
             return Ok(emitted_batch);
         };
         let is_bit = self.metric.is_bit();
-        let mut expanded_in_call = 0usize;
         while emitted_batch.len() < target && self.scanned < MAX_SCAN_TUPLES {
             let remaining_target = target.saturating_sub(emitted_batch.len());
             let scan_budget = MAX_SCAN_TUPLES.saturating_sub(self.scanned);
+            let expand_budget = MAX_SCAN_TUPLES.saturating_sub(self.sq8_expanded);
+            let step_budget = scan_budget.min(expand_budget);
             let need_more = self.pending_reranked.len() < remaining_target;
             let need_order_refresh = self.mode == IterativeScan::StrictOrder
                 && !self.candidates.is_empty()
@@ -4947,34 +4951,29 @@ impl HnswSearch {
                     // `candidates` holds SQ8 distances while `pending_reranked` holds exact f32
                     // distances; never compare them directly or advance `sq8_watermark` past an
                     // un-expanded candidate whose exact distance could be smaller.
-                    expanded_in_call < scan_budget
+                    step_budget > 0
                 } else {
                     self.candidates.peek().is_some_and(|c| {
                         self.pending_reranked.peek().is_none_or(|p| c.dist < p.dist)
                     })
                 };
-            if (need_more || need_order_refresh) && !self.candidates.is_empty() {
+            if (need_more || need_order_refresh) && !self.candidates.is_empty() && step_budget > 0 {
                 let base_need = if need_more {
                     remaining_target.saturating_sub(self.pending_reranked.len())
                 } else {
                     remaining_target
                 };
                 let beam_ef = if self.quant.rerank {
-                    let cap = if need_order_refresh {
-                        scan_budget.saturating_sub(expanded_in_call).max(1)
-                    } else {
-                        scan_budget
-                    };
                     base_need
                         .saturating_mul(self.quant.rerank_k_mult)
                         .max(base_need)
-                        .min(cap)
+                        .min(step_budget)
                 } else {
-                    base_need.min(scan_budget)
+                    base_need.min(step_budget)
                 };
                 let raw_batch = self.expand_sq8_beam(ex, &q_sq8, beam_ef)?;
                 // Always count at least 1 so vanished nodes cannot spin indefinitely.
-                expanded_in_call = expanded_in_call.saturating_add(raw_batch.len().max(1));
+                self.sq8_expanded = self.sq8_expanded.saturating_add(raw_batch.len().max(1));
                 if self.quant.rerank {
                     let query = self.query.as_ref().map_err(Clone::clone)?;
                     for (_, rowid) in raw_batch {
@@ -4997,6 +4996,7 @@ impl HnswSearch {
             self.drain_pending_sq8(&mut emitted_batch, target);
             if self.mode == IterativeScan::Off
                 || self.candidates.is_empty()
+                || self.sq8_expanded >= MAX_SCAN_TUPLES
                 || (self.pending_reranked.is_empty() && emitted_batch.len() >= target)
             {
                 break;
@@ -5004,7 +5004,8 @@ impl HnswSearch {
         }
         if self.mode == IterativeScan::Off
             || self.scanned >= MAX_SCAN_TUPLES
-            || (self.candidates.is_empty() && self.pending_reranked.is_empty())
+            || (self.pending_reranked.is_empty()
+                && (self.candidates.is_empty() || self.sq8_expanded >= MAX_SCAN_TUPLES))
         {
             self.exhausted = true;
         }
@@ -6284,6 +6285,62 @@ mod wave53_tests {
                 "upper-layer descent must cache on-the-fly encoded SQ8 bytes"
             );
             assert_eq!(search.candidates.peek().map(|c| c.id), Some(2));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn sq8_strict_order_rerank_persists_expanded_cap_across_batches() {
+        with_test_ex(|ex| {
+            let idx_oid = 77710u32;
+            let vecs = vec![
+                (1u64, vec![0.0f32, 0.0]),
+                (2u64, vec![2.0f32, 0.0]),
+                (3u64, vec![1.0f32, 0.0]),
+                (4u64, vec![3.0f32, 0.0]),
+                (5u64, vec![4.0f32, 0.0]),
+            ];
+            let info = seed_sq8_graph(ex, idx_oid, &vecs, true, 1)?;
+            let mut search = HnswSearch::new(ex, idx_oid, info, vec![0.0f32, 0.0]);
+            search.mode = IterativeScan::StrictOrder;
+            search.ef = 1;
+            search.initialized = true;
+            // Pre-consume all but 2 expansions of MAX_SCAN_TUPLES so batch 1 exhausts the cap.
+            search.sq8_expanded = MAX_SCAN_TUPLES - 2;
+            for id in [1u64, 2, 3, 4, 5] {
+                search.visited.insert(id);
+            }
+            search.emitted.insert(1);
+            search.candidates.push(MinDist { dist: 1.0, id: 2 });
+            search.candidates.push(MinDist { dist: 2.0, id: 3 });
+            search.candidates.push(MinDist { dist: 3.0, id: 4 });
+            search.candidates.push(MinDist { dist: 4.0, id: 5 });
+
+            let b1 = search.next_batch(ex)?;
+            assert_eq!(b1, vec![3]);
+            assert_eq!(search.sq8_expanded, MAX_SCAN_TUPLES);
+            assert!(!search.exhausted, "remaining reranked item must still be drained");
+            assert_eq!(search.candidates.len(), 2);
+
+            // Second batch must NOT reset expansion counter or pop the remaining candidates.
+            let b2 = search.next_batch(ex)?;
+            assert_eq!(b2, vec![2]);
+            assert_eq!(search.sq8_expanded, MAX_SCAN_TUPLES);
+            assert_eq!(search.candidates.len(), 2);
+            assert!(search.exhausted, "exhausted once pending is empty and expansion cap reached");
+
+            // Also verify starting at the cap expands zero candidates while still draining pending.
+            let mut capped = HnswSearch::new(ex, idx_oid, info, vec![0.0f32, 0.0]);
+            capped.mode = IterativeScan::StrictOrder;
+            capped.ef = 1;
+            capped.initialized = true;
+            capped.sq8_expanded = MAX_SCAN_TUPLES;
+            capped.pending_reranked.push(MinDist { dist: 1.0, id: 3 });
+            capped.candidates.push(MinDist { dist: 0.5, id: 2 });
+            assert_eq!(capped.next_batch(ex)?, vec![3]);
+            assert_eq!(capped.sq8_expanded, MAX_SCAN_TUPLES);
+            assert_eq!(capped.candidates.len(), 1);
+            assert!(capped.exhausted);
             Ok(())
         });
     }

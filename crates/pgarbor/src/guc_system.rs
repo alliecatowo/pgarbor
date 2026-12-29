@@ -541,15 +541,18 @@ fn validate_wal_sync_method_entries(
 
 /// Read `auto_conf()` once, validate `wal_sync_method`, then atomically install both
 /// `ServerSettings` and the effective `wal_sync_method` (falling back to the open-time default
-/// when `wal_sync_method` has been reset/removed).
+/// when `wal_sync_method` has been reset/removed). Serialized under `ServerSettings::reload_lock`
+/// so concurrent reloads cannot overwrite newer consistent state with older consistent state.
 pub(crate) fn reload_server_settings_atomic(db: &Database) -> Result<()> {
-    let entries = db.engine().branches().auto_conf()?;
-    let effective = validate_wal_sync_method_entries(&entries)?
-        .unwrap_or(db.inner.default_wal_sync_method);
-    db.inner.server.install_with(entries, || {
-        db.inner.engine.set_wal_sync_method(effective);
-    });
-    Ok(())
+    db.inner.server.with_reload_lock(|| {
+        let entries = db.engine().branches().auto_conf()?;
+        let effective = validate_wal_sync_method_entries(&entries)?
+            .unwrap_or(db.inner.default_wal_sync_method);
+        db.inner.server.install_with(entries, || {
+            db.inner.engine.set_wal_sync_method(effective);
+        });
+        Ok(())
+    })
 }
 
 /// Trigger a live configuration reload on `db` (equivalent to `SELECT pg_reload_conf()` / `SIGHUP`).

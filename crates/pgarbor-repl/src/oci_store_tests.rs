@@ -306,10 +306,17 @@ fn endpoint_path_and_upload_location_hardening() {
         "http://127.0.0.1:5000/reg%00x",
         "http://127.0.0.1:5000/reg%0ax",
         "http://127.0.0.1:5000/reg%0Dx",
+        "http://127.0.0.1:5000/reg%",
+        "http://127.0.0.1:5000/reg%/",
+        "http://127.0.0.1:5000/reg%2",
+        "http://127.0.0.1:5000/reg%ZZ/x",
+        "http://127.0.0.1:5000/reg%2g/x",
+        "http://127.0.0.1:5000/reg/%%20/x",
     ] {
         assert!(OciObjectStore::new(OciConfig::new(bad_ep, "pgarbor/db", "latest")).is_err(), "accepted {bad_ep:?}");
     }
     assert!(OciObjectStore::new(OciConfig::new("http://127.0.0.1:5000/oci/proxy", "pgarbor/db", "latest")).is_ok());
+    assert!(OciObjectStore::new(OciConfig::new("http://127.0.0.1:5000/oci/a%2Db", "pgarbor/db", "latest")).is_ok());
 
     // B-P2-1: resolve_upload_location rejects //, \, existing digest=, wrong prefix, traversal, query authority trick.
     let ep = parse_http_endpoint("http://127.0.0.1:5000", "OCI", "OCI-TLS").expect("ep");
@@ -322,6 +329,17 @@ fn endpoint_path_and_upload_location_hardening() {
     assert_eq!(
         resolve_upload_location("http://127.0.0.1:5000/v2/pgarbor/db/blobs/uploads/uuid-1?_state=xyz", &ep, uploads, &hex).unwrap(),
         format!("/v2/pgarbor/db/blobs/uploads/uuid-1?_state=xyz&digest=sha256:{hex}")
+    );
+    // Legitimate percent-encoded query values (including delimiters/whitespace) remain allowed.
+    assert_eq!(
+        resolve_upload_location(
+            "/v2/pgarbor/db/blobs/uploads/uuid-1?_state=abc%2Bdef%3D%2F%20%26%3B%23%25xyz",
+            &ep,
+            uploads,
+            &hex
+        )
+        .unwrap(),
+        format!("/v2/pgarbor/db/blobs/uploads/uuid-1?_state=abc%2Bdef%3D%2F%20%26%3B%23%25xyz&digest=sha256:{hex}")
     );
     for bad_loc in [
         "//127.0.0.1:5000/v2/pgarbor/db/blobs/uploads/1",
@@ -363,6 +381,18 @@ fn endpoint_path_and_upload_location_hardening() {
         "/v2/pgarbor/db/blobs/uploads/1%0Dx",
         "/v2/pgarbor/db/blobs/uploads/1%0ax",
         "/v2/pgarbor/db/blobs/uploads/1%0Ax",
+        "/v2/pgarbor/db/blobs/uploads/1?%2564igest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?a%26digest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?a%3bdigest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?a%3Bdigest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?a%20b=1",
+        "/v2/pgarbor/db/blobs/uploads/1?a%00b=1",
+        "/v2/pgarbor/db/blobs/uploads/1?a%0ab=1",
+        "/v2/pgarbor/db/blobs/uploads/1?a%0Ab=1",
+        "/v2/pgarbor/db/blobs/uploads/1?a%0db=1",
+        "/v2/pgarbor/db/blobs/uploads/1?a%0Db=1",
+        "/v2/pgarbor/db/blobs/uploads/1?a%23b=1",
+        "/v2/pgarbor/db/blobs/uploads/1?a%09b=1",
     ] {
         assert!(resolve_upload_location(bad_loc, &ep, uploads, &hex).is_err(), "accepted {bad_loc:?}");
     }

@@ -1342,3 +1342,36 @@ fn validate_kid_str_enforces_max_length_and_invisible_chars() {
         assert_eq!(validate_kid_str(&format!("k{ch}1"), "kid").expect_err("invis").sqlstate, SqlState::INVALID_PARAMETER_VALUE);
     }
 }
+
+#[test]
+fn validate_kid_str_rejects_expanded_unicode_spaces_and_variation_selectors() {
+    let mut forbidden = vec![
+        '\u{1680}', // Ogham space mark
+        '\u{202F}', // narrow no-break space
+        '\u{205F}', // medium mathematical space
+        '\u{2800}', // braille pattern blank
+        '\u{3000}', // ideographic space
+        '\u{E0100}', // variation selector supplement start
+        '\u{E0177}', // variation selector supplement interior
+        '\u{E01EF}', // variation selector supplement end
+    ];
+    forbidden.extend('\u{2000}'..='\u{200A}');
+    for ch in forbidden {
+        assert!(is_forbidden_kid_char(ch), "expected forbidden kid char U+{:04X}", ch as u32);
+        for candidate in [format!("k{ch}1"), format!("{ch}k"), format!("k{ch}")] {
+            let err = validate_kid_str(&candidate, "kid")
+                .expect_err("expanded forbidden kid char must be rejected");
+            assert_eq!(
+                err.sqlstate,
+                SqlState::INVALID_PARAMETER_VALUE,
+                "char U+{:04X} in {candidate:?}",
+                ch as u32
+            );
+        }
+    }
+
+    for valid in ["k1", "rsa-2026.01", "idp_key/1:v2", "é-kid", "日本語", "k\u{2010}1"] {
+        assert!(valid.chars().all(|c| !is_forbidden_kid_char(c)), "unexpected forbidden char in {valid:?}");
+        assert!(validate_kid_str(valid, "kid").is_ok(), "expected valid kid {valid:?}");
+    }
+}
