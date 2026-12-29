@@ -339,9 +339,12 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                     // `client_encoding` can be one of them.
                     io.codec = session.text_codec()?;
                     result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &error, &changed)?;
-                    if !extended { result_encode::finish_cycle(&mut io, &mut ctx.reporter, session.txn_status())?; }
                 }
-                if extended { ctx.skipping_until_sync = true; }
+                if extended {
+                    ctx.skipping_until_sync = true;
+                } else {
+                    ctx.finish_command_cycle(session, session.txn_status(), false)?;
+                }
                 continue;
             }
             Err(e) => return Err(e),
@@ -741,5 +744,63 @@ mod tests {
         client.read_to_end(&mut resp).expect("read");
         assert!(!resp.windows(6).any(|w| w == b"C53300"), "Sync while skipping must not checkout");
         assert_eq!(parse_frames(&resp).last().map(|(t, b)| (*t, b.as_slice())), Some((b'Z', &b"I"[..])));
+    }
+
+    #[test]
+    fn malformed_non_extended_frame_routes_through_finish_command_cycle() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        let pool = crate::pool::ConnectionPool::new(
+            crate::pool::PoolConfig {
+                mode: crate::pool::PoolMode::Transaction,
+                max_backends: 1,
+                max_waiters: 1,
+                wait_timeout: Duration::from_millis(200),
+                reset_sql: crate::pool::DEFAULT_RESET_SQL.into(),
+            },
+            vec![crate::pool::PoolSlot { id: 0 }],
+        )
+        .expect("pool");
+        let db = pgarbor::Database::in_memory().expect("db");
+        let shared = Arc::new(crate::shared::Shared::new(db, crate::ServerConfig::loopback("main")));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        let (server, _) = listener.accept().expect("accept");
+        let mut io = ConnIo::new(crate::transport::Stream::Tcp(server), 1, &shared.config).expect("io");
+        let mut session = shared.db.session_on(&shared.config.branch_ref(), pgarbor::SessionOptions::default()).expect("session");
+        io.codec = session.text_codec().expect("codec");
+        // Dirty session state so we verify DISCARD ALL runs on malformed non-extended Q frame.
+        session.simple_query("SET work_mem = '128MB'").expect("set work_mem");
+        let initial = session.startup_param_status().expect("startup params");
+        let shared_io = Rc::new(RefCell::new(io));
+        let mut ctx = SessionCtx::new(Rc::clone(&shared_io), &shared, &initial);
+        let mut pool_state = crate::pool::ClientPoolState::new(pool.clone());
+        pool_state.begin_statement().expect("acquire slot");
+        ctx.pool_state = Some(pool_state);
+
+        // Send a malformed Query frame (missing NUL terminator) followed by Terminate.
+        let mut req = Vec::new();
+        push_frame(&mut req, b'Q', b"SELECT 1");
+        push_frame(&mut req, b'X', b"");
+        client.write_all(&req).expect("write");
+        run(&mut ctx, &mut session).expect("run");
+
+        let snap = pool.stats().snapshot();
+        assert_eq!(snap.active, 0, "tx-pool slot must be released after malformed non-extended frame");
+        assert_eq!(snap.idle, 1, "tx-pool slot must return to idle");
+        assert_eq!(snap.resets_total, 1, "DISCARD ALL must run once");
+        assert_ne!(session.setting("work_mem").expect("work_mem"), "128MB");
+
+        drop(ctx);
+        drop(shared_io);
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).expect("read");
+        let frames = parse_frames(&resp);
+        assert!(frames.iter().any(|(t, _)| *t == b'E'), "expected error response: {frames:?}");
+        assert_eq!(frames.last().map(|(t, b)| (*t, b.as_slice())), Some((b'Z', &b"I"[..])));
     }
 }

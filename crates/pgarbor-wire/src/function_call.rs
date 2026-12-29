@@ -2,11 +2,11 @@
 //! and the result format; answered with FunctionCallResponse or ErrorResponse, then ReadyForQuery.
 
 use pgarbor::{FormatCode, Session};
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{PgError, Result, Severity, SqlState};
 
 use crate::backend::Backend;
 use crate::buf::MsgReader;
-use crate::error::WireResult;
+use crate::error::{WireError, WireResult};
 use crate::result_encode;
 use crate::session_loop::SessionCtx;
 
@@ -65,7 +65,12 @@ pub(crate) fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, body: &[u8
             let value = output.rows.into_iter().next().and_then(|row| row.into_iter().next()).flatten();
             io.send(&Backend::FunctionCallResponse(value))?;
         }
-        Err(err) => result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &err, &[])?,
+        Err(err) => {
+            if matches!(err.severity, Severity::Fatal | Severity::Panic) {
+                return Err(WireError::Pg(err));
+            }
+            result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &err, &[])?;
+        }
     }
     drop(io);
     ctx.finish_command_cycle(session, session.txn_status(), false)
