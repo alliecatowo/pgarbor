@@ -3873,7 +3873,7 @@ fn ann_shown(
     }
     // Preserve internal planner-to-parallelize marker props across EXPLAIN annotation.
     for p in node.props.iter() {
-        if (p.key == crate::parallel::DEFERRED_GATHER_PROP || p.key == crate::parallel::PLANNER_HANDLED_PROP)
+        if matches!(p.key.as_str(), crate::parallel::DEFERRED_GATHER_PROP | crate::parallel::PLANNER_HANDLED_PROP | crate::parallel::FULL_PART_AGG_PROP)
             && !props.iter().any(|existing| existing.key == p.key)
         {
             props.push(p.clone());
@@ -5757,6 +5757,22 @@ mod tests {
     }
 
     #[test]
+    fn annotate_preserves_full_part_agg_prop() {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let ctx = PlanContext { env: &env, param_types: Vec::new(), param_values: None, options: PlanOptions { for_explain: true, ..PlanOptions::default() }, rows_written: None, notices: Default::default(), functions: Default::default() };
+        let mut st = PlannerState::new(&ctx);
+        st.enter_level(vec![("t".to_string(), vec!["a".to_string()])]);
+        let mut node = seq("t", "t");
+        for k in [crate::parallel::FULL_PART_AGG_PROP, crate::parallel::DEFERRED_GATHER_PROP, crate::parallel::PLANNER_HANDLED_PROP] {
+            node.props.push(Prop { key: k.to_string(), value: PropValue::Bool(true) });
+        }
+        annotate_plan(&mut st, &mut node).expect("annotate");
+        for k in [crate::parallel::FULL_PART_AGG_PROP, crate::parallel::DEFERRED_GATHER_PROP, crate::parallel::PLANNER_HANDLED_PROP] {
+            assert!(node.props.iter().any(|p| p.key == k), "missing preserved prop {k}");
+        }
+    }
+
+    #[test]
     fn explain_parallel_hash_and_workers_planned_text() {
         let mut join = hash_join(JoinType::RightSemi);
         if let NodeKind::HashJoin(h) = &mut join.kind {
@@ -6667,15 +6683,8 @@ mod tests {
         };
         let st = PlannerState::new(&ctx);
         let tref = |name: &str, alias: &str| TableRef {
-            check_as: None,
-            select_cols: Vec::new(),
-            select_acl: None,
-            oid: 100,
-            schema: "pg_temp".into(),
-            name: name.into(),
-            alias: alias.into(),
-            ncols: 4,
-            col_types: vec![TypeId::INT4, TypeId::TEXT, TypeId::INT4, TypeId::INT8],
+            check_as: None, select_cols: Vec::new(), select_acl: None, oid: 100, schema: "pg_temp".into(),
+            name: name.into(), alias: alias.into(), ncols: 4, col_types: vec![TypeId::INT4, TypeId::TEXT, TypeId::INT4, TypeId::INT8],
         };
         let j_ctid = BoundExpr::column(0, 2, crate::planner::ROWID_ATTNUM, TypeId::TID);
         let j_other = BoundExpr::column(0, 2, 2, TypeId::INT4);
@@ -6685,14 +6694,7 @@ mod tests {
         let f2_ctid = BoundExpr::column(0, 3, crate::planner::ROWID_ATTNUM, TypeId::TID);
         let f2_f2 = BoundExpr::column(0, 3, 2, TypeId::TEXT);
         let f2_oid = BoundExpr::column(0, 3, crate::build_dml::TABLEOID_ATTNUM, TypeId::OID);
-        let eq_op = pgarbor_sql::ir::OpRef {
-            op: 98,
-            proc: 67,
-            name: "=".into(),
-            volatility: pgarbor_types::catalog_data::Volatility::Immutable,
-            strict: true,
-            collation: 100,
-        };
+        let eq_op = pgarbor_sql::ir::OpRef { op: 98, proc: 67, name: "=".into(), volatility: pgarbor_types::catalog_data::Volatility::Immutable, strict: true, collation: 100 };
         let mut s_j = PlanNode::new(
             NodeKind::SeqScan(SeqScan { table: tref("joinme", "joinme"), filter: None, with_rowid: true, system: Vec::new(), needed: vec![true, true], sample: None, tid: None }),
             vec![OutCol { name: "f2j".into(), ty: TypeId::TEXT }, OutCol { name: "other".into(), ty: TypeId::INT4 }, OutCol { name: "ctid".into(), ty: TypeId::TID }],
@@ -6700,13 +6702,7 @@ mod tests {
         s_j.vars = vec![j_f2j.clone(), j_other.clone(), j_ctid.clone()];
         let mut s_f = PlanNode::new(
             NodeKind::SeqScan(SeqScan { table: tref("foo", "foo_2"), filter: None, with_rowid: true, system: Vec::new(), needed: vec![true; 4], sample: None, tid: None }),
-            vec![
-                OutCol { name: "f1".into(), ty: TypeId::INT4 },
-                OutCol { name: "f2".into(), ty: TypeId::TEXT },
-                OutCol { name: "f3".into(), ty: TypeId::INT4 },
-                OutCol { name: "tableoid".into(), ty: TypeId::OID },
-                OutCol { name: "ctid".into(), ty: TypeId::TID },
-            ],
+            vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }, OutCol { name: "f2".into(), ty: TypeId::TEXT }, OutCol { name: "f3".into(), ty: TypeId::INT4 }, OutCol { name: "tableoid".into(), ty: TypeId::OID }, OutCol { name: "ctid".into(), ty: TypeId::TID }],
         );
         s_f.vars = vec![f2_f1.clone(), f2_f2.clone(), f2_f3.clone(), f2_oid.clone(), f2_ctid.clone()];
         let mut hj = PlanNode::new(
