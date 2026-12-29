@@ -30,6 +30,12 @@ pub struct Sha256 {
     total_len: u64,
 }
 
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Sha256 {
     /// Create a new SHA-256 hasher initialized to the FIPS 180-4 IV.
     pub const fn new() -> Self {
