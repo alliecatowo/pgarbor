@@ -61,11 +61,10 @@ pub fn not_owner(env: &CatalogEnv, addr: &ObjectAddress, written: Option<Written
 
 /// [`require`] for a command that drops `addr`, which the owner of its schema may do, too.
 pub fn require_drop(env: &CatalogEnv, addr: &ObjectAddress, written: Written) -> Result<()> {
-    if let Some(ns) = schema_of(env.snapshot(), addr) {
-        if owns(env, &ObjectAddress::namespace(ns))? {
+    if let Some(ns) = schema_of(env.snapshot(), addr)
+        && owns(env, &ObjectAddress::namespace(ns))? {
             return Ok(());
         }
-    }
     require(env, addr, Some(written))
 }
 

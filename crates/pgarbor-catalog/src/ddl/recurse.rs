@@ -516,11 +516,10 @@ impl<'a> CatalogTxn<'a> {
         let partitioned = rel.kind == RelKind::PartitionedTable;
         // A primary key added to an existing table names a missing column as the relation's
         // (`ATPrepAddPrimaryKey`), unlike other keys.
-        if let ConstraintSpecKind::PrimaryKey { columns, .. } = &spec.kind {
-            if let Some(missing) = columns.iter().find(|c| rel.column_by_name(c).is_none() && !is_system_column_name(c)) {
+        if let ConstraintSpecKind::PrimaryKey { columns, .. } = &spec.kind
+            && let Some(missing) = columns.iter().find(|c| rel.column_by_name(c).is_none() && !is_system_column_name(c)) {
                 return Err(crate::errors::column_of_relation_does_not_exist(missing, &rel.name));
             }
-        }
         if let (true, ConstraintSpecKind::PrimaryKey { columns, .. }) = (only, &spec.kind) {
             self.not_null_for_only_primary_key(&rel, columns)?;
         }

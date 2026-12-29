@@ -347,7 +347,7 @@ fn user_row(
             notnull = *not_null;
             default = def.as_ref().map(|e| e.sql.as_str());
             let base = match &obj.def {
-                TypeDef::Domain { base, .. } => Some(base.clone()),
+                TypeDef::Domain { base, .. } => Some(*base),
                 _ => None,
             };
             default_expr = def.as_ref().map(|e| Cow::Owned(env.tree_stored(TextOwner::Constant, e, base)));
@@ -369,16 +369,14 @@ fn user_row(
         default = b.default.as_deref();
     }
     // An array takes the modifiers of its element, and a domain writes and sends as its base type does.
-    if let UserTypeRef::TypeArray(element) = uref {
-        if let Some(TypeDef::Base(b)) = snapshot.type_obj(element).map(|obj| &obj.def) {
+    if let UserTypeRef::TypeArray(element) = uref
+        && let Some(TypeDef::Base(b)) = snapshot.type_obj(element).map(|obj| &obj.def) {
             modifiers = (b.typmod_in, b.typmod_out);
         }
-    }
-    if info.typtype == b'd' {
-        if let Some(b) = base_of_domain(snapshot, info.basetype) {
+    if info.typtype == b'd'
+        && let Some(b) = base_of_domain(snapshot, info.basetype) {
             (io[1], io[3]) = (b.output, b.send);
         }
-    }
     let [input, output, receive, send] = io;
     let name: &str = &info.name;
     TypeRow {
@@ -419,7 +417,7 @@ fn user_row(
 }
 
 fn keep_oid(want: Option<Oid>, oid: Oid) -> bool {
-    want.map_or(true, |w| w == oid)
+    want.is_none_or(|w| w == oid)
 }
 
 fn keep_oid_col(req: &ScanRequest, col: usize, oid: Oid) -> bool {

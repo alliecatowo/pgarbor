@@ -71,7 +71,7 @@ define_vrel!(
         };
         let settings = ctx.session.settings()?;
         let mut rows = Vec::with_capacity(settings.len());
-        for s in settings.iter().filter(|s| only_name.map_or(true, |n| s.name == n)) {
+        for s in settings.iter().filter(|s| only_name.is_none_or(|n| s.name == n)) {
             let mut b = RowBuilder::new(schema);
             b.set("name", d::text(&s.name))
                 .set("setting", d::opt_text(s.setting.as_deref()))
@@ -310,7 +310,8 @@ define_vrel!(
             .and_then(|p| p.parent().map(|dir| dir.join("pg_hba.conf").to_string_lossy().into_owned()))
             .unwrap_or_else(|| "pg_hba.conf".to_string());
         let all = vec!["all".to_string()];
-        let rules: &[(i32, i32, &str, Option<&str>, Option<&str>, &str)] = &[
+        type HbaRule<'a> = (i32, i32, &'a str, Option<&'a str>, Option<&'a str>, &'a str);
+        let rules: &[HbaRule<'_>] = &[
             (1, 1, "local", None, None, "trust"),
             (2, 2, "host", Some("127.0.0.1"), Some("255.255.255.255"), "trust"),
             (3, 3, "host", Some("::1"), Some("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), "trust"),

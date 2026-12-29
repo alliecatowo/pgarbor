@@ -14,6 +14,7 @@
 //! - [`WithOids`]: adapter combining any `&mut dyn KvWrite` with any [`OidSource`] ([`MemoryOids`] in-memory
 //!   counter seeded with [`oid_seed`], or [`RangeOids`], a pre-reserved range);
 //! - the free function `allocate_oid`, the implementation behind `impl OidSource for MemKv`.
+//!
 //! `allocate_oid` semantics (PG `GetNewOidWithIndex`, simplified):
 //! - Counter key `cat:next_oid` (u32 BE). Absent -> `oid_seed(kv)` (>= 16384, above every OID in use).
 //! - Returns the counter value and stores value+1. On reaching `u32::MAX` wraps to 16384. OID 0 is
@@ -260,11 +261,10 @@ impl OidSource for RangeOids {
 pub fn oid_seed(kv: &dyn KvRead) -> Result<Oid> {
     let data = codec::load_data(kv)?;
     let mut hi = data.max_oid().max(FIRST_NORMAL_OID - 1);
-    if let Some(b) = kv.get(&keys::next_oid_key())? {
-        if b.len() == 4 {
+    if let Some(b) = kv.get(&keys::next_oid_key())?
+        && b.len() == 4 {
             hi = hi.max(u32::from_be_bytes([b[0], b[1], b[2], b[3]]).saturating_sub(1));
         }
-    }
     Ok(hi.saturating_add(1))
 }
 

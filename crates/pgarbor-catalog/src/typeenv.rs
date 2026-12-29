@@ -51,6 +51,7 @@
 //!   with `NONE` for a missing side; `Namespace` → schema; `Role` → role; `Collation` → collation;
 //!   `Config`, `Dictionary` → lookup of built-in text search objects in `pg_catalog`.
 //! - `Ok(None)` when not found (the types crate raises the PG error).
+//!
 //! Output (`reg_name_impl`): `Class` → `quote_identifier(relname)`, schema-qualified when not
 //! visible (`qualified_class_name`); `Type` → `pgarbor_types::names::format_type(self, oid, -1)`;
 //! `Proc` → proname, qualified when not visible; `Procedure` → `name(argtype,argtype)` with
@@ -95,9 +96,8 @@ pub fn split_qualified(s: &str, encoding: i32) -> Option<Vec<String>> {
         if i >= n {
             return None;
         }
-        let ident: String;
         let quoted = b[i] == b'"';
-        if quoted {
+        let ident: String = if quoted {
             i += 1;
             let mut cur: Vec<u8> = Vec::new();
             loop {
@@ -116,14 +116,14 @@ pub fn split_qualified(s: &str, encoding: i32) -> Option<Vec<String>> {
                 cur.push(b[i]);
                 i += 1;
             }
-            ident = String::from_utf8(cur).ok()?;
+            String::from_utf8(cur).ok()?
         } else {
             let start = i;
             while i < n && b[i] != b'.' && !is_space(b[i]) {
                 i += 1;
             }
-            ident = pgarbor_types::text::encoding::clip_identifier(encoding, &s[start..i].to_ascii_lowercase()).to_string();
-        }
+            pgarbor_types::text::encoding::clip_identifier(encoding, &s[start..i].to_ascii_lowercase()).to_string()
+        };
         // `""` is an (empty) name; an unquoted part must have something in it.
         if ident.is_empty() && !quoted {
             return None;

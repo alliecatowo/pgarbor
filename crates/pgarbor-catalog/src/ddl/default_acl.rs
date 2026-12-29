@@ -36,7 +36,7 @@ fn objtype_plural(code: u8) -> &'static str {
     }
 }
 
-fn find<'s>(snap: &'s CatalogSnapshot, role: Oid, namespace: Oid, objtype: u8) -> Option<&'s DefaultAcl> {
+fn find(snap: &CatalogSnapshot, role: Oid, namespace: Oid, objtype: u8) -> Option<&DefaultAcl> {
     snap.default_acls().find(|d| d.role == role && d.namespace == namespace && d.objtype == objtype)
 }
 

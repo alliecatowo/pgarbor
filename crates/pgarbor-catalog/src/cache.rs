@@ -17,6 +17,7 @@
 //!    `CatalogEnv` (`env.with_snapshot(snap)`; re-resolve search_path when `Invalidation::schemas`),
 //!    and revalidate prepared statements with `invalidation::plan_is_stale` (CAT-12).
 //! 3. A session never swaps snapshots in the middle of a statement.
+//!
 //! Version `ZERO` (branch not bootstrapped) is never cached.
 use crate::persist::{self, CatalogVersion};
 use crate::snapshot::CatalogSnapshot;
@@ -66,11 +67,10 @@ impl CatalogCache {
     /// Snapshot of the catalog visible through `kv` (module docs, step 1).
     pub fn snapshot(&self, kv: &dyn KvRead) -> Result<CatalogSnapshot> {
         let version = persist::read_version(kv)?;
-        if version != CatalogVersion::ZERO {
-            if let Some(s) = self.find((version, persist::stats::read_stats_stamp(kv)?)) {
+        if version != CatalogVersion::ZERO
+            && let Some(s) = self.find((version, persist::stats::read_stats_stamp(kv)?)) {
                 return Ok(s);
             }
-        }
         let mut snap = CatalogSnapshot::load(kv)?;
         if let Some(upgrade) = self.upgrade {
             let latest = self.entries.lock().unwrap_or_else(|p| p.into_inner()).last().map(|(_, s)| s.clone());

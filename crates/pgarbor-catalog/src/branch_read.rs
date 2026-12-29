@@ -40,7 +40,7 @@ pub fn resolve_on_branch(env: &CatalogEnv, other: &CatalogEnv, branch: &str, tab
         if !same_type(env, other, column.type_id.oid) {
             return Err(PgError::unimplemented(
                 "feat-sql",
-                &format!("column \"{}\" of a type that differs between the branches", column.name),
+                format!("column \"{}\" of a type that differs between the branches", column.name),
             ));
         }
     }

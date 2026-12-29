@@ -10,6 +10,7 @@
 //!   increment/bounds/cycle/cache changes the definition (the core re-reads it per `nextval`
 //!   through its params struct; the executor passes new params with the follow-up if needed);
 //! - DROP is `drop.rs` (queues `DropSequenceState`).
+//!
 //! Renaming / SET SCHEMA / OWNER TO are `alter_column::{rename_relation, set_relation_schema,
 //! alter_relation_owner}`.
 //!
@@ -31,6 +32,7 @@
 //!   new type's defaults; otherwise they are kept and range-checked (error above).
 //! - `cache` default 1; < 1 -> 22023 `CACHE (0) must be greater than zero`. `cycle` default false.
 //! - ALTER without START keeps start; with `restart` the value is `Some(v)` or the (new) start.
+//!
 //! Return type: `ResolvedSequence`.
 //!
 //! ## CREATE SEQUENCE checks

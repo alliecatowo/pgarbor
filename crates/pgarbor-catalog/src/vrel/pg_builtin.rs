@@ -62,14 +62,13 @@ fn text_rows(ctx: &ScanContext, data: &TextRows, req: &ScanRequest) -> Result<Ve
         for (col, cell) in schema.columns.iter().zip(cells.iter()) {
             row.push(match cell {
                 None => Datum::Null,
-                Some(text) => io::input(&io_ctx, TypeId::new(col.type_oid, col.typmod), *text)?,
+                Some(text) => io::input(&io_ctx, TypeId::new(col.type_oid, col.typmod), text)?,
             });
         }
-        if let Some(want) = req.oid_eq_on(0) {
-            if !matches!(row.first(), Some(Datum::Oid(o)) if *o == want) {
+        if let Some(want) = req.oid_eq_on(0)
+            && !matches!(row.first(), Some(Datum::Oid(o)) if *o == want) {
                 continue;
             }
-        }
         out.push(row);
     }
     Ok(out)

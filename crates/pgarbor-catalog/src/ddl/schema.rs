@@ -518,15 +518,14 @@ impl<'a> CatalogTxn<'a> {
                 format!("permission denied to copy database \"{template_name}\""),
             ));
         }
-        if let Some(s) = new.strategy {
-            if !s.eq_ignore_ascii_case("wal_log") && !s.eq_ignore_ascii_case("file_copy") {
+        if let Some(s) = new.strategy
+            && !s.eq_ignore_ascii_case("wal_log") && !s.eq_ignore_ascii_case("file_copy") {
                 let e = PgError::new(
                     SqlState::INVALID_PARAMETER_VALUE,
                     format!("invalid create database strategy \"{s}\""),
                 );
                 return Err(e.with_hint("Valid strategies are \"wal_log\" and \"file_copy\"."));
             }
-        }
         let pristine = !self.data.databases.contains_key(&template.oid);
         let template_oid = template.oid;
         let superuser = graph.is_superuser(current);
@@ -878,14 +877,13 @@ impl<'a> CatalogTxn<'a> {
         is_template: Option<bool>,
     ) -> Result<()> {
         // PG AlterDatabase: the connection limit is validated before the catalog lookup.
-        if let Some(limit) = conn_limit {
-            if limit < -1 {
+        if let Some(limit) = conn_limit
+            && limit < -1 {
                 return Err(PgError::new(
                     SqlState::INVALID_PARAMETER_VALUE,
                     format!("invalid connection limit: {limit}"),
                 ));
             }
-        }
         let snap = self.snapshot()?;
         let current = self.current_user();
         let session_db = self.session_database()?;

@@ -552,15 +552,14 @@ impl CatalogTxn<'_> {
             } else {
                 (!self.publication_member_schemas(publication.oid)?.is_empty()).then_some("FOR TABLES IN SCHEMA")
             };
-            if let Some(kind) = needs_superuser {
-                if !self.is_superuser(owner)? {
+            if let Some(kind) = needs_superuser
+                && !self.is_superuser(owner)? {
                     return Err(PgError::new(
                         SqlState::INSUFFICIENT_PRIVILEGE,
                         format!("permission denied to change owner of publication \"{}\"", publication.name),
                     )
                     .with_hint(format!("The owner of a {kind} publication must be a superuser.")));
                 }
-            }
         }
         publication.owner = owner;
         Ok(())

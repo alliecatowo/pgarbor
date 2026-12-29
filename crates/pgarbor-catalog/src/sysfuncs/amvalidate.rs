@@ -544,13 +544,12 @@ impl Validator<'_> {
                 1 => {
                     let ok = self.has_signature(p.proc, &exact(oids::VOID, &[INTERNAL, INTERNAL]))?;
                     let mut leaf = if self.class.key_type == 0 { p.lefttype } else { self.class.key_type };
-                    if ok {
-                        if let Some(own) = self.config_leaf_type(p.proc)?.filter(|own| *own != leaf) {
+                    if ok
+                        && let Some(own) = self.config_leaf_type(p.proc)?.filter(|own| *own != leaf) {
                             let (is, declared) = (format_type(self.env, own, -1)?, format_type(self.env, leaf, -1)?);
                             self.report(format!("SP-GiST leaf data type {is} does not match declared type {declared}"));
                             leaf = own;
                         }
-                    }
                     // Values stored as they are need no compress function.
                     if leaf == p.lefttype {
                         for g in groups.iter_mut().filter(|g| g.left == p.lefttype && g.right == p.righttype) {

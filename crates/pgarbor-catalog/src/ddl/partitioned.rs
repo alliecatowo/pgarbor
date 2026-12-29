@@ -132,17 +132,15 @@ impl<'a> CatalogTxn<'a> {
                 None => {
                     if let Some(e) = &item.expr {
                         for d in &e.depends_on {
-                            if d.class == ObjClass::Relation && d.oid == SELF_REL && d.sub_id > 0 {
-                                if let Some(c) = spec.columns.get((d.sub_id - 1) as usize) {
-                                    if c.generated.is_some() {
+                            if d.class == ObjClass::Relation && d.oid == SELF_REL && d.sub_id > 0
+                                && let Some(c) = spec.columns.get((d.sub_id - 1) as usize)
+                                    && c.generated.is_some() {
                                         return Err(PgError::new(
                                             SqlState::INVALID_OBJECT_DEFINITION,
                                             "cannot use generated column in partition key",
                                         )
                                         .with_detail(format!("Column \"{}\" is a generated column.", c.name)));
                                     }
-                                }
-                            }
                         }
                     }
                     item.expr_type.unwrap_or(pgarbor_types::TypeId::TEXT)
@@ -216,11 +214,10 @@ impl<'a> CatalogTxn<'a> {
     /// Store the partition key and validate a new partition's bound against its siblings.
     pub(crate) fn finish_partitioning(&mut self, table: Oid, spec: &CreateTableSpec) -> Result<()> {
         self.set_partition_key(table, spec)?;
-        if let Some(p) = &spec.extra.partition_of {
-            if let Some(default) = self.check_partition_bound(table, &spec.name, p.parent, &p.bound, &p.positions)? {
+        if let Some(p) = &spec.extra.partition_of
+            && let Some(default) = self.check_partition_bound(table, &spec.name, p.parent, &p.bound, &p.positions)? {
                 self.follow_up(FollowUp::ValidatePartitionRows { table: default, default_update: true, attaching: false });
             }
-        }
         // Constraints written by this CREATE TABLE precede the partition key: check them now.
         self.check_partitioned_indexes(table)?;
         if let Some(p) = &spec.extra.partition_of {

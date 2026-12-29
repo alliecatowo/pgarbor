@@ -560,9 +560,9 @@ impl<'a> Session<'a> {
         let mut b = RowBuilder::new(s);
         b.set("character_set_catalog", Datum::Null)
             .set("character_set_schema", Datum::Null)
-            .set("character_set_name", d::text(&encoding))
-            .set("character_repertoire", d::text(if encoding == "UTF8" { "UCS" } else { &encoding }))
-            .set("form_of_use", d::text(&encoding))
+            .set("character_set_name", d::text(encoding))
+            .set("character_repertoire", d::text(if encoding == "UTF8" { "UCS" } else { encoding }))
+            .set("form_of_use", d::text(encoding))
             .set("default_collate_catalog", d::text(&self.db_name))
             .set("default_collate_schema", d::opt_text(collate_schema))
             .set("default_collate_name", d::opt_text(collate_name.as_deref()));
@@ -593,7 +593,7 @@ impl<'a> Session<'a> {
                 .set("collation_name", d::text(&c.name))
                 .set("character_set_catalog", Datum::Null)
                 .set("character_set_schema", Datum::Null)
-                .set("character_set_name", d::text(&crate::ext::encoding_name(self.env.database_encoding())));
+                .set("character_set_name", d::text(crate::ext::encoding_name(self.env.database_encoding())));
             rows.push(b.finish()?);
         }
         Ok(rows)

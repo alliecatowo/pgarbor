@@ -426,17 +426,15 @@ impl<'a> CatalogTxn<'a> {
             let partitioned = snapshot.user_relations().filter(|r| {
                 r.partition_key.as_ref().is_some_and(|k| k.expr_types.iter().any(|t| t.oid == ty))
             });
-            if let Some(r) = partitioned.map(|r| r.oid).next() {
-                if let Some(object) = crate::describe::describe(&env, &ObjectAddress::relation(r))? {
+            if let Some(r) = partitioned.map(|r| r.oid).next()
+                && let Some(object) = crate::describe::describe(&env, &ObjectAddress::relation(r))? {
                     return Ok(Some(object));
                 }
-            }
             let statistic = self.data().statistics_objects().find(|s| s.expr_types.iter().any(|t| t.oid == ty));
-            if let Some(s) = statistic {
-                if let Some(object) = crate::describe::describe(&env, &ObjectAddress::new(ObjClass::Statistic, s.oid))? {
+            if let Some(s) = statistic
+                && let Some(object) = crate::describe::describe(&env, &ObjectAddress::new(ObjClass::Statistic, s.oid))? {
                     return Ok(Some(object));
                 }
-            }
         }
         Ok(None)
     }
@@ -552,14 +550,13 @@ impl<'a> CatalogTxn<'a> {
         self.require_type_usage(column.type_id.oid)?;
 
         // Identity columns need an integer type (checked before any write).
-        if !composite {
-            if let Some(idn) = &column.identity {
+        if !composite
+            && let Some(idn) = &column.identity {
                 let t = idn.options.type_oid.unwrap_or(column.type_id.oid);
                 if seq_type_bounds(column.type_id.oid).is_none() || seq_type_bounds(t).is_none() {
                     return Err(errors::identity_bad_type());
                 }
             }
-        }
 
         let env = self.env()?;
         let info = env
@@ -821,11 +818,10 @@ impl<'a> CatalogTxn<'a> {
             let own = r.oid == rel;
             let mut def_edits: Vec<(usize, StoredExpr)> = Vec::new();
             for (i, c) in r.columns.iter().enumerate() {
-                if let Some(d) = &c.default {
-                    if let Some(n) = rewrite_if(&d.expr, own, &addr, &change, rewriter, &env)? {
+                if let Some(d) = &c.default
+                    && let Some(n) = rewrite_if(&d.expr, own, &addr, &change, rewriter, &env)? {
                         def_edits.push((i, n));
                     }
-                }
             }
             let mut pk_edits: Vec<(usize, StoredExpr)> = Vec::new();
             if let Some(pk) = &r.partition_key {
@@ -853,23 +849,21 @@ impl<'a> CatalogTxn<'a> {
         }
 
         for c in self.data.constraints.values() {
-            if let Some(chk) = &c.check {
-                if let Some(n) = rewrite_if(chk, c.table == rel, &addr, &change, rewriter, &env)? {
+            if let Some(chk) = &c.check
+                && let Some(n) = rewrite_if(chk, c.table == rel, &addr, &change, rewriter, &env)? {
                     let mut nc = c.clone();
                     nc.check = Some(n);
                     puts.push(CatalogObject::Constraint(nc));
                 }
-            }
         }
 
         for ix in self.data.indexes.values() {
             let mut key_edits: Vec<(usize, StoredExpr)> = Vec::new();
             for (i, k) in ix.keys.iter().enumerate() {
-                if let Some(e) = &k.expr {
-                    if let Some(n) = rewrite_if(e, ix.table == rel, &addr, &change, rewriter, &env)? {
+                if let Some(e) = &k.expr
+                    && let Some(n) = rewrite_if(e, ix.table == rel, &addr, &change, rewriter, &env)? {
                         key_edits.push((i, n));
                     }
-                }
             }
             let pred_edit = match &ix.predicate {
                 Some(p) => rewrite_if(p, ix.table == rel, &addr, &change, rewriter, &env)?,
@@ -993,19 +987,17 @@ impl<'a> CatalogTxn<'a> {
 
         // Where nothing is stored PG looks for users of the row type before it looks at what reads the column;
         // a table with rows is checked when it is rewritten (PG `ATPrepAlterColumnType`).
-        if !rel.kind.has_storage() || old_col.generated == Some(GeneratedKind::Virtual) {
-            if let Some(refusal) = self.row_type_refusal(&rel)? {
+        if (!rel.kind.has_storage() || old_col.generated == Some(GeneratedKind::Virtual))
+            && let Some(refusal) = self.row_type_refusal(&rel)? {
                 return Err(refusal);
             }
-        }
         // Views / matviews reading the column.
         for r in snap.user_relations() {
-            if let Some(v) = &r.view {
-                if v.query.depends_on.contains(&addr) && !snap.dependency_removed(ObjectAddress::relation(r.oid), addr) {
+            if let Some(v) = &r.view
+                && v.query.depends_on.contains(&addr) && !snap.dependency_removed(ObjectAddress::relation(r.oid), addr) {
                     let vname = env.qualified_class_name(r.oid)?;
                     return Err(errors::cannot_alter_type_used_by_view(&vname, column));
                 }
-            }
         }
         self.check_column_free_of_triggers(table, attnum, column)?;
         self.check_column_free_of_policies(table, attnum, column)?;
@@ -1014,11 +1006,10 @@ impl<'a> CatalogTxn<'a> {
             if c.dropped || c.attnum == attnum || c.generated.is_none() {
                 continue;
             }
-            if let Some(d) = &c.default {
-                if d.expr.depends_on.contains(&addr) {
+            if let Some(d) = &c.default
+                && d.expr.depends_on.contains(&addr) {
                     return Err(errors::cannot_alter_type_used_by_generated(column, &c.name));
                 }
-            }
         }
 
 
@@ -1059,7 +1050,8 @@ impl<'a> CatalogTxn<'a> {
         let col_name_of = |r: Oid, a: i16| -> String {
             snap.relation(r).and_then(|x| x.column(a)).map(|c| c.name.clone()).unwrap_or_default()
         };
-        let mut fk_updates: Vec<(Oid, Vec<Oid>, Vec<Oid>, Vec<Oid>)> = Vec::new();
+        type FkUpdate = (Oid, Vec<Oid>, Vec<Oid>, Vec<Oid>);
+        let mut fk_updates: Vec<FkUpdate> = Vec::new();
         for c in snap.constraints_of(table).into_iter().chain(snap.foreign_keys_referencing(table)) {
             let fk = match (&c.kind, &c.fk) {
                 (ConstraintKind::ForeignKey, Some(fk)) => fk,
@@ -1162,15 +1154,14 @@ impl<'a> CatalogTxn<'a> {
                     }
                 } else {
                     // A class that was named stays, if it takes the new type.
-                    if let Some(class) = env.opclass_info(key.opclass) {
-                        if !is_binary_coercible(&env, new_type.oid, class.input_type)? {
+                    if let Some(class) = env.opclass_info(key.opclass)
+                        && !is_binary_coercible(&env, new_type.oid, class.input_type)? {
                             let tn = pgarbor_types::names::display_name(&env, new_type.oid);
                             return Err(PgError::new(
                                 SqlState::DATATYPE_MISMATCH,
                                 format!("operator class \"{}\" does not accept data type {tn}", class.name),
                             ));
                         }
-                    }
                     key.opclass
                 };
                 if ix.method != IndexMethod::Btree {
@@ -1415,8 +1406,8 @@ impl<'a> CatalogTxn<'a> {
         }
         self.replace_dependent(&ObjectAddress::relation(old_ix), &ObjectAddress::relation(new_ix))?;
 
-        if let (Some(old_c), Some(new_c)) = (old_con, new_con) {
-            if let Some(src_c) = self.data.constraints.get(&old_c).cloned() {
+        if let (Some(old_c), Some(new_c)) = (old_con, new_con)
+            && let Some(src_c) = self.data.constraints.get(&old_c).cloned() {
                 let con_comments: Vec<(DescriptionKey, String)> = self
                     .data
                     .descriptions
@@ -1455,7 +1446,6 @@ impl<'a> CatalogTxn<'a> {
                 }
                 self.replace_dependent(&ObjectAddress::constraint(old_c), &ObjectAddress::constraint(new_c))?;
             }
-        }
 
         if self.data.stats.contains_key(&table) {
             self.update_stats(table, |s| {

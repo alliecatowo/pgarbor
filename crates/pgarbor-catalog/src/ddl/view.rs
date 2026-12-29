@@ -186,17 +186,16 @@ fn view_columns(env: &CatalogEnv, columns: &[ColumnSpec]) -> Result<Vec<Column>>
     let mut out = Vec::with_capacity(columns.len());
     for (i, c) in columns.iter().enumerate() {
         let info = env.type_info(c.type_id.oid);
-        if let Some(t) = &info {
-            if t.typtype == b'p' {
+        if let Some(t) = &info
+            && t.typtype == b'p' {
                 let type_name = names::display_name(env, c.type_id.oid);
                 return Err(errors::column_has_pseudo_type(&c.name, &type_name));
             }
-        }
         let collation = match c.collation {
             Some(coll) => coll,
             None => info.as_ref().map(|t| t.collation).unwrap_or(0),
         };
-        let mut col = Column::new((i + 1) as i16, c.name.clone(), c.type_id.clone(), collation);
+        let mut col = Column::new((i + 1) as i16, c.name.clone(), c.type_id, collation);
         col.ndims = c.ndims;
         out.push(col);
     }
@@ -487,7 +486,7 @@ impl<'a> CatalogTxn<'a> {
                 "CONCURRENTLY cannot be used when the materialized view is not populated",
             ));
         }
-        let has_unique = snap.indexes_of(matview).iter().any(|ix| usable(*ix));
+        let has_unique = snap.indexes_of(matview).iter().any(|ix| usable(ix));
         if has_unique {
             return Ok(());
         }

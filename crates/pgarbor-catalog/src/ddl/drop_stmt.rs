@@ -159,12 +159,11 @@ fn notice_type_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
     if let Some(b) = builtin_type(oid) {
         // An array argument prints as its element spelling plus `[]` (the parser's TypeName keeps
         // the array bounds, so `int[]` reads back as `pg_catalog.int4[]`).
-        if b.category == b'A' && b.elem != 0 {
-            if let Some(elem) = builtin_type(b.elem) {
+        if b.category == b'A' && b.elem != 0
+            && let Some(elem) = builtin_type(b.elem) {
                 let inner = notice_type_name_builtin(elem);
                 return Ok(format!("{inner}[]"));
             }
-        }
         return Ok(notice_type_name_builtin(b));
     }
     Ok(pgarbor_types::names::display_name(env, oid))
@@ -280,11 +279,10 @@ fn check_routine_kind(kind: DropKind, cand: &FuncCandidate, qualified: &str, sig
                 return Err(errors::wrong_routine_kind(sig, "procedure"));
             }
         }
-        DropKind::Aggregate => {
-            if !matches!(cand.kind, ProcKind::Aggregate) {
+        DropKind::Aggregate
+            if !matches!(cand.kind, ProcKind::Aggregate) => {
                 return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("function {sig} is not an aggregate")));
             }
-        }
         _ => {}
     }
     Ok(())
@@ -346,11 +344,10 @@ impl<'a> CatalogTxn<'a> {
                 }
                 _ => self.resolve_relation_target(env, kind, t, if_exists)?,
             };
-            if let Some(addr) = found {
-                if seen.insert(addr) {
+            if let Some(addr) = found
+                && seen.insert(addr) {
                     addrs.push(addr);
                 }
-            }
         }
         Ok(addrs)
     }

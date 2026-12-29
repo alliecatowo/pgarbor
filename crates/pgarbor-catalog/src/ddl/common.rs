@@ -54,6 +54,7 @@ pub const MAX_COLUMNS: usize = 1600;
 ///   of table "t"`; generated+default -> 42601 `both default and generation expression specified
 ///   for column "x" of table "t"`; generated+identity -> 42601 `both identity and generation
 ///   expression specified for column "x" of table "t"`.
+///
 /// `table_name` is used in those messages.
 // CONTRACT
 pub fn validate_column_specs(
@@ -276,12 +277,11 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn check_creatable_namespace(&mut self, ns: Oid, name: &str) -> Result<()> {
         self.ensure_temp_namespace(ns)?;
-        if let Some(toast) = self.env()?.path().temp_namespace.map(crate::temp_schema::toast_namespace_of_temp) {
-            if ns == toast {
+        if let Some(toast) = self.env()?.path().temp_namespace.map(crate::temp_schema::toast_namespace_of_temp)
+            && ns == toast {
                 let schema = self.env()?.snapshot().namespace(ns).map_or_else(String::new, |n| n.name.clone());
                 return Err(errors::system_catalog_create_denied(&schema, name));
             }
-        }
         match ns {
             PG_CATALOG_NAMESPACE => Err(errors::system_catalog_create_denied("pg_catalog", name)),
             PG_TOAST_NAMESPACE => Err(errors::system_catalog_create_denied("pg_toast", name)),

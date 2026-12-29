@@ -37,6 +37,7 @@
 //!   `if_not_exists` NOTICE `relation "i" already exists, skipping` + `Ok(None)`), else
 //!   `naming::choose_index_name` with `naming::choose_index_column_names` (e.g. `zz_p_a_idx`,
 //!   `t_lower_idx`, `t_expr_expr1_idx`).
+//!
 //! Stores `Index{oid, name, namespace = table's, table, owner = table owner, method, keys, n_key_columns,
 //! unique, primary=false, immediate = true, valid = true, constraint = None, ...}` where each
 //! `IndexKey.name` comes from `choose_index_column_names`, `type_id` from the column (typmod kept) or
@@ -260,7 +261,7 @@ impl<'a> CatalogTxn<'a> {
         let filenode = self.data().indexes.get(&copy).map_or(0, |i| i.filenode);
         self.put(CatalogObject::Index(Index { oid: copy, valid: true, state: IndexState::Unready, tablespace, filenode, ..source }))?;
         // Copies an earlier command has left of this index now follow the one that takes its place.
-        let followers: Vec<Index> = self.data().indexes.values().filter(|i| i.checked_with == index).map(|i| Index::clone(i)).collect();
+        let followers: Vec<Index> = self.data().indexes.values().filter(|i| i.checked_with == index).map(Index::clone).collect();
         for follower in followers {
             self.put(CatalogObject::Index(Index { checked_with: copy, ..follower }))?;
         }
@@ -637,8 +638,8 @@ fn key_column(rel: &Relation, name: &str) -> Result<ColRef> {
     if let Some(c) = rel.column_by_name(name) {
         return Ok(ColRef { attnum: c.attnum, name: c.name.clone(), type_id: c.type_id, collation: c.collation });
     }
-    if rel.kind.has_system_columns() {
-        if let Some(attnum) = system_column_attnum(name) {
+    if rel.kind.has_system_columns()
+        && let Some(attnum) = system_column_attnum(name) {
             return Ok(ColRef {
                 attnum,
                 name: name.to_string(),
@@ -646,7 +647,6 @@ fn key_column(rel: &Relation, name: &str) -> Result<ColRef> {
                 collation: 0,
             });
         }
-    }
     Err(errors::column_does_not_exist(name))
 }
 

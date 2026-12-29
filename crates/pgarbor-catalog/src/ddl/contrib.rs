@@ -1009,12 +1009,11 @@ impl<'a> CatalogTxn<'a> {
             Some(n) => Some(n.name.clone()),
             None => env.path().temp_namespace.filter(|t| *t == namespace).map(crate::search_path::temp_namespace_name),
         };
-        if let Some(n) = schema {
-            if n == "$user" || n == "pg_temp" || n.starts_with("pg_temp_") || n.starts_with("pg_toast_temp_") {
+        if let Some(n) = schema
+            && (n == "$user" || n == "pg_temp" || n.starts_with("pg_temp_") || n.starts_with("pg_toast_temp_")) {
                 let message = format!("unacceptable extension schema name \"{n}\"");
                 return Err(PgError::new(SqlState(*b"42939"), message));
             }
-        }
         let mut missing = Vec::new();
         for dep in control.requires {
             if env.extension_oid(dep).is_some() {

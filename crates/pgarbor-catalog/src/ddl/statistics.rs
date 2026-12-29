@@ -559,8 +559,8 @@ fn check_pseudo_within(env: &CatalogEnv, ty: Oid) -> Result<()> {
     if info.typtype == b'd' {
         return check_pseudo_within(env, info.basetype);
     }
-    if info.typtype == b'c' {
-        if let Some(rel) = env.snapshot().relation(info.relid) {
+    if info.typtype == b'c'
+        && let Some(rel) = env.snapshot().relation(info.relid) {
             for col in rel.visible_columns() {
                 let cinfo = pgarbor_types::registry::type_info(env, col.type_id.oid)?;
                 if cinfo.is_pseudo() {
@@ -571,7 +571,6 @@ fn check_pseudo_within(env: &CatalogEnv, ty: Oid) -> Result<()> {
                 check_pseudo_within(env, col.type_id.oid)?;
             }
         }
-    }
     if info.is_array() && info.elem != 0 && info.elem != ty {
         return check_pseudo_within(env, info.elem);
     }
@@ -686,11 +685,10 @@ pub fn default_operators(env: &CatalogEnv, ty: Oid) -> Option<SortOperators> {
             .map(|a| a.6)
     };
     // The container classes (arrays, composites) only work when the types inside do.
-    if pgarbor_types::compare::is_orderable(env, TypeId::of(ty)).unwrap_or(false) {
-        if let (Some(eq), lt @ Some(_)) = (member(BTREE, 3), member(BTREE, 1)) {
+    if pgarbor_types::compare::is_orderable(env, TypeId::of(ty)).unwrap_or(false)
+        && let (Some(eq), lt @ Some(_)) = (member(BTREE, 3), member(BTREE, 1)) {
             return Some(SortOperators { eq, lt });
         }
-    }
     let container = env.type_info(ty).is_some_and(|i| matches!(i.category, b'A' | b'C'));
     (!container).then(|| member(HASH, 1)).flatten().map(|eq| SortOperators { eq, lt: None })
 }

@@ -560,23 +560,21 @@ impl<'a> CatalogTxn<'a> {
         for r in self.data.relations.values() {
             let mut nr: Option<Relation> = None;
             for (i, c) in r.columns.iter().enumerate() {
-                if let Some(d) = &c.default {
-                    if let Some(ne) = rw(&d.expr)? {
+                if let Some(d) = &c.default
+                    && let Some(ne) = rw(&d.expr)? {
                         let target = nr.get_or_insert_with(|| r.clone());
                         if let Some(cd) = target.columns[i].default.as_mut() {
                             cd.expr = ne;
                         }
                     }
-                }
             }
-            if let Some(v) = r.view.as_ref().filter(|_| views) {
-                if let Some(ne) = rw(&v.query)? {
+            if let Some(v) = r.view.as_ref().filter(|_| views)
+                && let Some(ne) = rw(&v.query)? {
                     let target = nr.get_or_insert_with(|| r.clone());
                     if let Some(vv) = target.view.as_mut() {
                         vv.query = ne;
                     }
                 }
-            }
             if let Some(pk) = &r.partition_key {
                 for (i, e) in pk.exprs.iter().enumerate() {
                     if let Some(ne) = rw(e)? {
@@ -593,57 +591,52 @@ impl<'a> CatalogTxn<'a> {
         }
 
         for c in self.data.constraints.values() {
-            if let Some(ch) = &c.check {
-                if let Some(ne) = rw(ch)? {
+            if let Some(ch) = &c.check
+                && let Some(ne) = rw(ch)? {
                     let mut n = c.clone();
                     n.check = Some(ne);
                     updated.push(CatalogObject::Constraint(n));
                 }
-            }
         }
 
         for ix in self.data.indexes.values() {
             let mut ni: Option<Index> = None;
             for (i, k) in ix.keys.iter().enumerate() {
-                if let Some(e) = &k.expr {
-                    if let Some(ne) = rw(e)? {
+                if let Some(e) = &k.expr
+                    && let Some(ne) = rw(e)? {
                         let target = ni.get_or_insert_with(|| ix.clone());
                         target.keys[i].expr = Some(ne);
                     }
-                }
             }
-            if let Some(p) = &ix.predicate {
-                if let Some(ne) = rw(p)? {
+            if let Some(p) = &ix.predicate
+                && let Some(ne) = rw(p)? {
                     let target = ni.get_or_insert_with(|| ix.clone());
                     target.predicate = Some(ne);
                 }
-            }
             if let Some(n) = ni {
                 updated.push(CatalogObject::Index(n));
             }
         }
 
         for t in self.data.types.values() {
-            if let TypeDef::Domain { default: Some(d), .. } = &t.def {
-                if let Some(ne) = rw(d)? {
+            if let TypeDef::Domain { default: Some(d), .. } = &t.def
+                && let Some(ne) = rw(d)? {
                     let mut n = t.clone();
                     if let TypeDef::Domain { default, .. } = &mut n.def {
                         *default = Some(ne);
                     }
                     updated.push(CatalogObject::Type(n));
                 }
-            }
         }
 
         for f in self.data.functions.values() {
             let mut nf: Option<Function> = None;
             for (i, a) in f.args.iter().enumerate() {
-                if let Some(d) = &a.default {
-                    if let Some(ne) = rw(d)? {
+                if let Some(d) = &a.default
+                    && let Some(ne) = rw(d)? {
                         let target = nf.get_or_insert_with(|| f.clone());
                         target.args[i].default = Some(ne);
                     }
-                }
             }
             if let Some(n) = nf {
                 updated.push(CatalogObject::Function(n));
@@ -873,8 +866,8 @@ impl<'a> CatalogTxn<'a> {
         if *options != SequenceOptions::default() {
             self.alter_sequence(ident.sequence, options, None)?;
         }
-        if let Some(k) = kind {
-            if k != ident.kind {
+        if let Some(k) = kind
+            && k != ident.kind {
                 self.update_relation(table, |r| {
                     if let Some(i) = r.columns[idx].identity.as_mut() {
                         i.kind = k;
@@ -882,7 +875,6 @@ impl<'a> CatalogTxn<'a> {
                     Ok(())
                 })?;
             }
-        }
         Ok(())
     }
 
@@ -1269,8 +1261,8 @@ impl<'a> CatalogTxn<'a> {
                 return Err(unmovable(format!("cannot change schema of index \"{name}\""), "Change the schema of the table instead."));
             }
             RelKind::Sequence => {
-                if let Some(seq) = snap.sequence(rel) {
-                    if seq.owned_by.is_some() || seq.identity {
+                if let Some(seq) = snap.sequence(rel)
+                    && (seq.owned_by.is_some() || seq.identity) {
                         let table_name = seq
                             .owned_by
                             .and_then(|(t, _)| snap.class_identity(t).map(|(_, n, _)| n.to_string()))
@@ -1281,7 +1273,6 @@ impl<'a> CatalogTxn<'a> {
                         )
                         .with_detail(format!("Sequence \"{name}\" is linked to table \"{table_name}\".")));
                     }
-                }
             }
             _ => {}
         }
@@ -1463,9 +1454,9 @@ impl<'a> CatalogTxn<'a> {
                 .with_hint("Change the ownership of the index's table instead."));
             }
             RelKind::Sequence => {
-                if old_owner != new_owner {
-                    if let Some(seq) = snap.sequence(rel) {
-                        if seq.owned_by.is_some() || seq.identity {
+                if old_owner != new_owner
+                    && let Some(seq) = snap.sequence(rel)
+                        && (seq.owned_by.is_some() || seq.identity) {
                             let table_name = seq
                                 .owned_by
                                 .and_then(|(t, _)| snap.class_identity(t).map(|(_, n, _)| n.to_string()))
@@ -1476,8 +1467,6 @@ impl<'a> CatalogTxn<'a> {
                             )
                             .with_detail(format!("Sequence \"{name}\" is linked to table \"{table_name}\".")));
                         }
-                    }
-                }
             }
             RelKind::Toast => {
                 return Err(PgError::new(
@@ -1678,8 +1667,8 @@ impl<'a> CatalogTxn<'a> {
                     if fk.ref_table == table {
                         continue;
                     }
-                    if let Some(other) = snap.relation(fk.ref_table) {
-                        if other.persistence != Persistence::Permanent {
+                    if let Some(other) = snap.relation(fk.ref_table)
+                        && other.persistence != Persistence::Permanent {
                             return Err(PgError::new(
                                 SqlState::INVALID_TABLE_DEFINITION,
                                 format!(
@@ -1689,7 +1678,6 @@ impl<'a> CatalogTxn<'a> {
                             )
                             .with_constraint(c.name.clone()));
                         }
-                    }
                 }
             }
         } else {
@@ -1698,8 +1686,8 @@ impl<'a> CatalogTxn<'a> {
                 if c.table == table {
                     continue;
                 }
-                if let Some(other) = snap.relation(c.table) {
-                    if other.persistence == Persistence::Permanent {
+                if let Some(other) = snap.relation(c.table)
+                    && other.persistence == Persistence::Permanent {
                         return Err(PgError::new(
                             SqlState::INVALID_TABLE_DEFINITION,
                             format!(
@@ -1709,7 +1697,6 @@ impl<'a> CatalogTxn<'a> {
                         )
                         .with_constraint(c.name.clone()));
                     }
-                }
             }
         }
         let idx_oids: Vec<Oid> = snap.indexes_of(table).iter().map(|i| i.oid).collect();

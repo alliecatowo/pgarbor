@@ -268,13 +268,11 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             out.push(SharedDep { object: addr, kind: SharedDepKind::Owner });
         }
         // PG never records an ACL dependency for the owner itself (pg_shdepend.c).
-        if owner != Some(role) {
-            if let Some(acl) = acl {
-                if acl.iter().any(|a| a.grantee == role || a.grantor == role) {
+        if owner != Some(role)
+            && let Some(acl) = acl
+                && acl.iter().any(|a| a.grantee == role || a.grantor == role) {
                     out.push(SharedDep { object: addr, kind: SharedDepKind::Acl });
                 }
-            }
-        }
     };
 
     for n in snapshot.namespaces() {
@@ -518,11 +516,10 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
         let t = if Some(*p) == partition_parent { DepType::Auto } else { DepType::Normal };
         push(out, me, ObjectAddress::relation(*p), t);
     }
-    if let Some(p) = partition_parent {
-        if !r.inherits.contains(&p) {
+    if let Some(p) = partition_parent
+        && !r.inherits.contains(&p) {
             push(out, me, ObjectAddress::relation(p), DepType::Auto);
         }
-    }
     if r.access_method != 0 {
         let am = ObjectAddress::new(ObjClass::AccessMethod, r.access_method);
         push(out, ObjectAddress::relation(r.oid), am, DepType::Normal);

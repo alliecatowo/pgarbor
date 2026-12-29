@@ -164,11 +164,10 @@ fn pg_stats(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result<Vec<Row>> {
         if !readable {
             continue;
         }
-        if let Some(table) = named.table {
-            if crate::acl::row_security_applies(snap, &graph, table, ctx.env.current_user())? {
+        if let Some(table) = named.table
+            && crate::acl::row_security_applies(snap, &graph, table, ctx.env.current_user())? {
                 continue;
             }
-        }
         let mut b = RowBuilder::new(rel.schema()?);
         b.set("schemaname", d::name(&schema_name(snap, named.namespace)))
             .set("tablename", d::name(named.name))

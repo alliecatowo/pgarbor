@@ -134,7 +134,7 @@ define_vrel!(
             let schemaname = schema_name(snap, rel.namespace)?;
             let has_indexes = rel.had_index || !snap.indexes_of(rel.oid).is_empty();
             // `relispopulated` is recorded on the view metadata (WITH NO DATA -> false).
-            let populated = rel.view.as_ref().map_or(true, |v| v.populated);
+            let populated = rel.view.as_ref().is_none_or(|v| v.populated);
             let definition = required_definition(deparse::viewdef(&env, rel.oid, PrintStyle::default())?, rel.oid)?;
             let mut b = RowBuilder::new(schema);
             b.set("schemaname", d::name(&schemaname))

@@ -258,11 +258,10 @@ impl<'a> CatalogTxn<'a> {
             }),
             _ => None,
         };
-        if let CatalogObject::Relation(new) = &obj {
-            if matches!(new.kind, RelKind::Table | RelKind::MatView) && !self.data.relations.contains_key(&new.oid) {
+        if let CatalogObject::Relation(new) = &obj
+            && matches!(new.kind, RelKind::Table | RelKind::MatView) && !self.data.relations.contains_key(&new.oid) {
                 self.new_storage.push(new.oid);
             }
-        }
         let versions = self.version.map(|by| {
             let old = self.data.get(obj.kind(), obj.oid());
             self.data.versions.after_change(old.as_ref(), &obj, by)
@@ -324,7 +323,7 @@ impl<'a> CatalogTxn<'a> {
             self.remove(ObjKind::Ext, acl)?;
         }
         let lost_parents = match kind {
-            ObjKind::Relation => self.data.relations.get(&oid).map(|r| parents(r)).unwrap_or_default(),
+            ObjKind::Relation => self.data.relations.get(&oid).map(parents).unwrap_or_default(),
             _ => Vec::new(),
         };
         let indexed = match kind {

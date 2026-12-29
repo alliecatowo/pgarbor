@@ -75,7 +75,7 @@ define_vrel!(
     /// the object's kind, namespace and name). Covers tables, views, materialized views, sequences,
     /// foreign tables and schemas; the other kinds have no labels in PGArbor yet.
     pub PgSeclabels => relid::PG_SECLABELS; scan(self, ctx, req) {
-        seclabels_view_rows(&ctx.env, req, self.schema()?)
+        seclabels_view_rows(ctx.env, req, self.schema()?)
 });
 
 define_vrel!(
@@ -87,7 +87,7 @@ define_vrel!(
 /// Equality filter check for an OID column. A filter that is not an OID is ignored (the executor
 /// re-applies the WHERE clause, so ignoring a filter is always correct).
 fn keep(req: &ScanRequest, idx: usize, value: Oid) -> bool {
-    req.oid_eq_on(idx).map_or(true, |want| want == value)
+    req.oid_eq_on(idx).is_none_or(|want| want == value)
 }
 
 /// `pg_shdescription` classes: roles, databases and tablespaces.
@@ -101,7 +101,7 @@ fn is_shared_class(classoid: Oid) -> bool {
 fn merged_descriptions(snapshot: &CatalogSnapshot, object: Option<Oid>) -> Vec<(DescriptionKey, &str)> {
     let persisted = &snapshot.data().descriptions;
     let first = DescriptionKey { objoid: object.unwrap_or(0), classoid: 0, objsubid: i32::MIN };
-    let asked = |objoid: Oid| object.map_or(true, |o| o == objoid);
+    let asked = |objoid: Oid| object.is_none_or(|o| o == objoid);
     let builtins = builtins_by_object();
     let from = builtins.partition_point(|(k, _)| k.objoid < first.objoid);
     let mut out: Vec<(DescriptionKey, &str)> =
@@ -149,7 +149,7 @@ fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static S
         .filter(|e| keep(req, 1, e.dependent.oid) && keep(req, 4, e.referenced.oid))
         .collect();
     let mut found: Vec<DependRow> = edges.into_iter().map(|e| depend::shown_row(snapshot, e)).collect();
-    for view in snapshot.user_relations().into_iter().filter(|r| r.view.is_some()) {
+    for view in snapshot.user_relations().filter(|r| r.view.is_some()) {
         if keep(req, 1, view.oid) && keep(req, 4, view.oid) {
             found.push(DependRow {
                 classid: class_oid::PG_REWRITE,

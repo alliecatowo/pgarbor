@@ -510,7 +510,7 @@ fn text_rows(oid: Oid, columns: &[&str], mut tuples: Vec<Vec<String>>) -> Result
     for t in &tuples {
         let mut b = RowBuilder::new(rel);
         for (c, v) in columns.iter().zip(t.iter()) {
-            b.set(*c, d::text(v));
+            b.set(c, d::text(v));
         }
         rows.push(b.finish()?);
     }
@@ -547,13 +547,12 @@ fn routines(ctx: &ScanContext) -> Result<Vec<Row>> {
             .set("routine_type", d::opt_text(routine_type(kind)));
         if !is_proc {
             b.set("data_type", d::text(&sc.simple_data_type(p.ret(), ret_info.as_ref())?));
-            if let Some(t) = &ret_info {
-                if let Some(tns) = sc.nsp(t.namespace) {
+            if let Some(t) = &ret_info
+                && let Some(tns) = sc.nsp(t.namespace) {
                     b.set("type_udt_catalog", d::text(sc.db))
                         .set("type_udt_schema", d::text(tns))
                         .set("type_udt_name", d::text(&t.name));
                 }
-            }
             b.set("dtd_identifier", d::text("0"));
         }
         b.set("routine_body", d::text(if lang.name == "sql" { "SQL" } else { "EXTERNAL" }))

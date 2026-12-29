@@ -198,16 +198,14 @@ fn composite_columns(env: &CatalogEnv, attrs: &[ColumnSpec]) -> Result<Vec<Colum
                 &pgarbor_types::names::display_name(env, a.type_id.oid),
             ));
         }
-        if info.is_array() {
-            if let Some(elem) = env.type_info(info.elem) {
-                if elem.is_pseudo() {
+        if info.is_array()
+            && let Some(elem) = env.type_info(info.elem)
+                && elem.is_pseudo() {
                     return Err(errors::column_has_pseudo_type(
                         &a.name,
                         &pgarbor_types::names::display_name(env, info.elem),
                     ));
                 }
-            }
-        }
         let collation = match a.collation {
             Some(c) => {
                 if c != 0 && info.collation == 0 {
@@ -233,7 +231,7 @@ fn composite_columns(env: &CatalogEnv, attrs: &[ColumnSpec]) -> Result<Vec<Colum
 /// What an `ALTER TYPE` target OID turned out to be.
 enum Alterable {
     /// An enum or domain.
-    Obj(TypeObj),
+    Obj(Box<TypeObj>),
     /// A free-standing composite type: the relation OID.
     Composite(Oid),
 }
@@ -295,7 +293,7 @@ impl<'a> CatalogTxn<'a> {
     /// and array types).
     fn alterable_type(&mut self, ty: Oid) -> Result<Alterable> {
         if let Some(t) = self.data.types.get(&ty) {
-            return Ok(Alterable::Obj(t.clone()));
+            return Ok(Alterable::Obj(Box::new(t.clone())));
         }
         let row = self.data.relations.values().find(|r| r.rowtype != 0 && r.rowtype == ty).map(|r| (r.oid, r.kind));
         if let Some((rel, kind)) = row {
@@ -403,19 +401,17 @@ impl<'a> CatalogTxn<'a> {
             .collect();
         for oid in rel_oids {
             self.update_relation(oid, |r| {
-                if let Some(v) = r.view.as_mut() {
-                    if hit(&v.query) {
+                if let Some(v) = r.view.as_mut()
+                    && hit(&v.query) {
                         let new = rewriter.rewrite(&v.query, change, &env)?;
                         v.query = new;
                     }
-                }
                 for c in r.columns.iter_mut() {
-                    if let Some(d) = c.default.as_mut() {
-                        if hit(&d.expr) {
+                    if let Some(d) = c.default.as_mut()
+                        && hit(&d.expr) {
                             let new = rewriter.rewrite(&d.expr, change, &env)?;
                             d.expr = new;
                         }
-                    }
                 }
                 Ok(())
             })?;
@@ -425,7 +421,7 @@ impl<'a> CatalogTxn<'a> {
             .data
             .constraints
             .values()
-            .filter(|c| c.check.as_ref().is_some_and(|e| hit(e)))
+            .filter(|c| c.check.as_ref().is_some_and(&hit))
             .map(|c| c.oid)
             .collect();
         for oid in con_oids {
@@ -460,25 +456,23 @@ impl<'a> CatalogTxn<'a> {
             .indexes
             .values()
             .filter(|i| {
-                i.predicate.as_ref().is_some_and(|e| hit(e)) || i.keys.iter().any(|k| k.expr.as_ref().is_some_and(|e| hit(e)))
+                i.predicate.as_ref().is_some_and(&hit) || i.keys.iter().any(|k| k.expr.as_ref().is_some_and(&hit))
             })
             .map(|i| i.oid)
             .collect();
         for oid in idx_oids {
             self.update_index(oid, |i| {
-                if let Some(e) = i.predicate.as_mut() {
-                    if hit(&*e) {
+                if let Some(e) = i.predicate.as_mut()
+                    && hit(&*e) {
                         let new = rewriter.rewrite(e, change, &env)?;
                         *e = new;
                     }
-                }
                 for k in i.keys.iter_mut() {
-                    if let Some(e) = k.expr.as_mut() {
-                        if hit(&*e) {
+                    if let Some(e) = k.expr.as_mut()
+                        && hit(&*e) {
                             let new = rewriter.rewrite(e, change, &env)?;
                             *e = new;
                         }
-                    }
                 }
                 Ok(())
             })?;
@@ -489,19 +483,18 @@ impl<'a> CatalogTxn<'a> {
             .functions
             .values()
             .filter(|f| {
-                f.args.iter().any(|a| a.default.as_ref().is_some_and(|e| hit(e)))
+                f.args.iter().any(|a| a.default.as_ref().is_some_and(&hit))
             })
             .map(|f| f.oid)
             .collect();
         for oid in fn_oids {
             self.update_function(oid, |f| {
                 for a in f.args.iter_mut() {
-                    if let Some(e) = a.default.as_mut() {
-                        if hit(&*e) {
+                    if let Some(e) = a.default.as_mut()
+                        && hit(&*e) {
                             let new = rewriter.rewrite(e, change, &env)?;
                             *e = new;
                         }
-                    }
                 }
                 Ok(())
             })?;

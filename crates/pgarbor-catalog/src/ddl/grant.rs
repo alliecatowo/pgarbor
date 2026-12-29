@@ -23,6 +23,7 @@
 //!    REVOKE of table-level privileges follows PG (`ExecGrant_Attribute`; `REVOKE SELECT ON t` also
 //!    clears column-level SELECT grants).
 //! 4. a GRANT to a non-existent role is the binder's 42704; granting to `0` (PUBLIC) is allowed.
+//!
 //! Ownership is not required: any role holding the privilege WITH GRANT OPTION may grant it
 //! (the grantor-selection step inside `acl::grant_privileges` (PG `select_best_grantor`)); if neither -> 42501 `permission denied for table t` (or
 //! `must be owner of`, PG `aclcheck_error` rules: owner-only kinds report `must be owner of`).
@@ -124,13 +125,13 @@ fn missing_column(attnum: i16, rel: &str) -> PgError {
 
 /// A target object resolved for a privilege change (owned copy of the stored object).
 enum Found {
-    Relation(Relation),
+    Relation(Box<Relation>),
     Sequence(Sequence),
     /// OID, name, owner and current ACL.
     Type(Oid, String, Oid, Option<Acl>),
     Namespace(Namespace),
     BuiltinSchema(Namespace),
-    Function(Function),
+    Function(Box<Function>),
     BuiltinRoutine(&'static BuiltinProc),
     BuiltinLanguage(Language),
     Database(Database),
@@ -178,7 +179,7 @@ impl<'a> CatalogTxn<'a> {
             GrantTarget::AllTablesInSchema(ns) => {
                 if !data.namespaces.contains_key(ns) {
                     let system = builtin::builtin_relations().iter().filter(|r| r.namespace == *ns);
-                    return Ok(system.filter_map(|r| snap.relation(r.oid)).map(|r| Found::Relation(r.clone())).collect());
+                    return Ok(system.filter_map(|r| snap.relation(r.oid)).map(|r| Found::Relation(Box::new(r.clone()))).collect());
                 }
                 // PG `objectsInSchemaToOids` lists one relation kind after the other.
                 let kinds =
@@ -186,7 +187,7 @@ impl<'a> CatalogTxn<'a> {
                 Ok(kinds
                     .into_iter()
                     .flat_map(|kind| data.relations.values().filter(move |r| r.namespace == *ns && r.kind == kind))
-                    .map(|r| Found::Relation(r.clone()))
+                    .map(|r| Found::Relation(Box::new(r.clone())))
                     .collect())
             }
             GrantTarget::AllSequencesInSchema(ns) => {
@@ -206,7 +207,7 @@ impl<'a> CatalogTxn<'a> {
                 let builtin = snap.builtin_routines(*ns).filter(|p| p.kind != ProcKind::Procedure);
                 let stored =
                     data.functions.values().filter(|f| f.namespace == *ns && !matches!(f.kind, FuncKind::Procedure));
-                Ok(builtin.map(Found::BuiltinRoutine).chain(stored.map(|f| Found::Function(f.clone()))).collect())
+                Ok(builtin.map(Found::BuiltinRoutine).chain(stored.map(|f| Found::Function(Box::new(f.clone())))).collect())
             }
         }
     }
@@ -221,7 +222,7 @@ impl<'a> CatalogTxn<'a> {
                     return match r.kind {
                         RelKind::CompositeType => Err(not_grantable(&r.name, "a composite type")),
                         RelKind::Index | RelKind::PartitionedIndex => Err(not_grantable(&r.name, "an index")),
-                        _ => Ok(Found::Relation(r.clone())),
+                        _ => Ok(Found::Relation(Box::new(r.clone()))),
                     };
                 }
                 if let Some(s) = data.sequences.get(&oid) {
@@ -234,7 +235,7 @@ impl<'a> CatalogTxn<'a> {
                     if r.kind == RelKind::Toast {
                         return Err(PgError::unimplemented("CAT-49", "privileges on a TOAST table"));
                     }
-                    return Ok(Found::Relation(r.clone()));
+                    return Ok(Found::Relation(Box::new(r.clone())));
                 }
                 if let Some(s) = snap.sequence(oid) {
                     return Err(errors::system_catalog_permission(&s.name));
@@ -269,7 +270,7 @@ impl<'a> CatalogTxn<'a> {
             }
             ObjClass::Proc => {
                 if let Some(f) = data.functions.get(&oid) {
-                    return Ok(Found::Function(f.clone()));
+                    return Ok(Found::Function(Box::new(f.clone())));
                 }
                 if snap.function(oid).is_some() {
                     return Err(errors::system_catalog_permission("pg_proc"));
@@ -348,7 +349,7 @@ impl<'a> CatalogTxn<'a> {
                 let acl = self.grant_plain(snap, kind, &name, owner, current, bits, spec, revoke)?;
                 self.store_parameter_acl(row.map(|r| r.oid), name, acl)
             }
-            Found::Relation(rel) => self.grant_relation(snap, rel, spec, revoke),
+            Found::Relation(rel) => self.grant_relation(snap, *rel, spec, revoke),
             Found::Sequence(seq) => {
                 let bits = requested_bits(spec.privileges, acl_mode::ALL_SEQUENCE, acl_mode::ALL_SEQUENCE, "sequence")?;
                 let acl = self.grant_plain(

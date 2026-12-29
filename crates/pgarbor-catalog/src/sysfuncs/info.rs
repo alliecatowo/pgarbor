@@ -423,11 +423,10 @@ pub fn resolve_relation_text(env: &CatalogEnv, text: &str) -> Result<(Oid, Strin
     match env.reg_lookup_impl(RegKind::Class, text)? {
         Some(oid) => Ok((oid, name.to_string())),
         None => {
-            if let Some(s) = schema {
-                if !s.starts_with("pg_temp") && env.snapshot().namespace_by_name(s).is_none() {
+            if let Some(s) = schema
+                && !s.starts_with("pg_temp") && env.snapshot().namespace_by_name(s).is_none() {
                     return Err(errors::schema_does_not_exist(s));
                 }
-            }
             Err(errors::relation_does_not_exist(schema, name))
         }
     }
@@ -457,7 +456,7 @@ fn pg_get_expr(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
     }
     // A partition bound holds constants only.
     if !pretty_arg(args, 2) || text.starts_with("FOR VALUES") || text == "DEFAULT" {
-        return Ok(Datum::text(&deparse::case_layout(text)));
+        return Ok(Datum::text(deparse::case_layout(text)));
     }
     let style = PrintStyle::new(true);
     if rel == 0 {
@@ -465,13 +464,13 @@ fn pg_get_expr(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
         let checks = snap.data().constraints.values().filter(|c| c.is_domain_constraint());
         let same = checks.filter_map(|c| Some((c, c.check.as_ref()?))).find(|(c, e)| env.list_stored(c.text_owner(), e) == text);
         if let Some((c, check)) = same {
-            return Ok(Datum::text(&deparse::case_layout(&env.print_stored(c.text_owner(), check, style)?)));
+            return Ok(Datum::text(deparse::case_layout(&env.print_stored(c.text_owner(), check, style)?)));
         }
     }
     // `indexprs`, `partexprs`, `stxexprs` and `proargdefaults` hold a list.
     let items = split_top_level_commas(text);
     let printed = items.iter().map(|item| env.restyle_text(rel, item.trim(), style)).collect::<Result<Vec<_>>>()?;
-    Ok(Datum::text(&deparse::case_layout(&printed.join(", "))))
+    Ok(Datum::text(deparse::case_layout(&printed.join(", "))))
 }
 
 fn viewdef_call(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {

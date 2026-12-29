@@ -149,9 +149,7 @@ fn tokens(sql: &str) -> Vec<Token> {
             i += 1;
             let start = i;
             while i < c.len() {
-                if escapes && c[i] == '\\' {
-                    i += 2;
-                } else if c[i] == '\'' && at(i + 1) == '\'' {
+                if (escapes && c[i] == '\\') || (c[i] == '\'' && at(i + 1) == '\'') {
                     i += 2;
                 } else if c[i] == '\'' {
                     break;
@@ -489,11 +487,10 @@ impl CatalogEnv {
         deps.extend(elements);
         let mut found: Vec<(Oid, Oid)> = Vec::new();
         for oid in deps {
-            if let Some((ns, type_name)) = self.type_identity(oid) {
-                if type_name == name && !found.contains(&(oid, ns)) {
+            if let Some((ns, type_name)) = self.type_identity(oid)
+                && type_name == name && !found.contains(&(oid, ns)) {
                     found.push((oid, ns));
                 }
-            }
         }
         self.unique_stored(name, found, NameUse::Type)
     }

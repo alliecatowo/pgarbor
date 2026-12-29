@@ -483,24 +483,21 @@ fn add_role_mems(
             .cloned();
         if let Some(mut e) = existing {
             let mut changed = false;
-            if let Some(a) = opts.admin {
-                if e.admin_option != a {
+            if let Some(a) = opts.admin
+                && e.admin_option != a {
                     e.admin_option = a;
                     changed = true;
                 }
-            }
-            if let Some(i) = opts.inherit {
-                if e.inherit_option != i {
+            if let Some(i) = opts.inherit
+                && e.inherit_option != i {
                     e.inherit_option = i;
                     changed = true;
                 }
-            }
-            if let Some(s) = opts.set {
-                if e.set_option != s {
+            if let Some(s) = opts.set
+                && e.set_option != s {
                     e.set_option = s;
                     changed = true;
                 }
-            }
             if !changed {
                 let n = already_granted_notice(&txn.data, m, &rolename, grantor);
                 txn.notice(n);

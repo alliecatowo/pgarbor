@@ -974,7 +974,7 @@ fn hash_aclitem(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
 fn hash_aclitem_extended(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let Some(item) = acl_item_arg(ctx, args, 0)? else { return Ok(Datum::Null) };
     let Some(seed) = args.get(1).and_then(|d| d.as_i64()) else { return Ok(Datum::Null) };
-    let sum = item.privileges.wrapping_add(item.grantee).wrapping_add(item.grantor) as u32;
+    let sum = item.privileges.wrapping_add(item.grantee).wrapping_add(item.grantor);
     let hash = if seed == 0 { u64::from(sum) } else { pgarbor_types::compare::pg_hash_uint32_extended(sum, seed as u64)? };
     Ok(Datum::Int8(hash as i64))
 }
