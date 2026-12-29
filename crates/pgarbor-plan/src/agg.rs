@@ -962,9 +962,40 @@ impl Parts {
         )? {
             return Ok(rewritten);
         }
+        let gather_input = if !plan.merge_order.is_empty() && matches!(plan.partial_strategy, AggStrategy::Hashed) {
+            let p_est = partial.est;
+            let sort_size = crate::scan_cost::SortSize {
+                rows: p_est.rows.max(1.0),
+                width: f64::from(p_est.width),
+                kept: None,
+                memory: st.ctx.options.work_mem,
+            };
+            let sort_cost = Cost { startup: p_est.total_cost, total: p_est.total_cost }.sorted(sort_size);
+            let mut sort_node = st.new_node(
+                NodeKind::Sort(Box::new(crate::plan::SortNode {
+                    input: partial,
+                    keys: plan.merge_order.clone(),
+                    limit: None,
+                    presorted: 0,
+                })),
+                out.clone(),
+            );
+            sort_node.vars = vars.clone();
+            sort_node.ordering = ordering.clone();
+            sort_node.level = level;
+            sort_node.est = Estimate {
+                startup_cost: sort_cost.startup,
+                total_cost: sort_cost.total,
+                rows: p_est.rows,
+                width: p_est.width,
+            };
+            sort_node
+        } else {
+            partial
+        };
         let mut gathered = st.new_node(
             NodeKind::Gather(Box::new(GatherNode {
-                input: partial,
+                input: gather_input,
                 workers: plan.workers,
                 single_copy: false,
                 merge: plan.merge_order.clone(),

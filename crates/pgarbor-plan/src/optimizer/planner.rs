@@ -748,8 +748,8 @@ pub(crate) fn gather_grouping_paths(
                 disabled,
             });
         } else if partial_strategy == AggStrategy::Hashed && !order.is_empty() {
-            // Gather Merge -> Sort -> Partial HashAggregate (parallel::insert_partial_agg_sort
-            // materializes the Sort node between Gather Merge and Partial HashAggregate).
+            // Gather Merge -> Sort -> Partial HashAggregate (`agg::build_partial` and
+            // `partition_agg::split_partial` materialize the Sort node).
             let sort_size = crate::scan_cost::SortSize {
                 rows: partial_est.rows.max(1.0),
                 width: f64::from(partial_est.width),

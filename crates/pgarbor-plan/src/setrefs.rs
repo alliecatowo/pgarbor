@@ -1104,10 +1104,20 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
                     NodeKind::Aggregate(p) => Some(p),
                     _ => None,
                 }),
-                NodeKind::Gather(gather) => match &gather.input.kind {
-                    NodeKind::Aggregate(p) => Some(p),
-                    _ => None,
-                },
+                NodeKind::Gather(gather) => {
+                    let below = match &gather.input.kind {
+                        NodeKind::Sort(s) if s.limit.is_none() => &s.input.kind,
+                        other => other,
+                    };
+                    match below {
+                        NodeKind::Aggregate(p) => Some(p),
+                        NodeKind::Append(append) => append.children.first().and_then(|c| match &c.kind {
+                            NodeKind::Aggregate(p) => Some(p),
+                            _ => None,
+                        }),
+                        _ => None,
+                    }
+                }
                 _ => None,
             };
             if let Some(part) = part {
