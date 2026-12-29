@@ -542,7 +542,7 @@ fn evaluate_then_fold(
         for cells in slots {
             let is_def = matches!(cells[i].kind, ExprKind::SetToDefault { .. });
             if is_base && (!is_def || has_vdef) {
-                computed &= matches!(supplied_fate(col, overriding)?, SuppliedFate::UseDefault);
+                computed &= matches!(supplied_fate(col, overriding)?, SuppliedFate::UseDefault) || matches!((col.identity, overriding), (Some(IdentityKind::ByDefault), Some(Overriding::User)));
             } else {
                 computed &= is_def || matches!(col.identity, Some(IdentityKind::ByDefault)) && overriding == Some(Overriding::User);
             }

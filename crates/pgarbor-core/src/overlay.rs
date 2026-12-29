@@ -16,6 +16,7 @@
 //! `put_unlogged` writes WITHOUT an undo record: used for non-transactional state that happens to
 //! live in the overlay (state of a sequence created in this same transaction: `nextval` must not
 //! be undone by ROLLBACK TO SAVEPOINT, as in PostgreSQL).
+
 use crate::txn::TxnSnapshot;
 use pgarbor_common::{KvIter, PgError, Result};
 use pgarbor_storage::batch::SortedRun;
@@ -725,7 +726,6 @@ pub fn merge_scan_rev<'a>(
     };
     Ok(it)
 }
-
 
 type OverlayRangeItem<'a> = (&'a [u8], Option<&'a [u8]>);
 type OverlayRangeIter<'a> = Box<dyn Iterator<Item = OverlayRangeItem<'a>> + 'a>;

@@ -209,12 +209,8 @@ define_vrel!(
         for db in databases_sorted(snap) {
             let builtin_row = builtin::DATABASES.iter().find(|b| b.oid == db.oid);
             let frozen_xid = snap.datfrozenxid(db.oid, ctx.session.oldest_xid()) as u32;
-            // Persisted databases (the bootstrap `postgres` row) carry PGArbor's own values; the
-            // compiled-in templates carry the PG 18.6 ones.
-            let min_mxid = match builtin_row {
-                Some(b) if !snap.data().databases.contains_key(&db.oid) => b.min_mxid,
-                _ => PERSISTED_MIN_MXID,
-            };
+            // Built-in templates keep PG 18.6 min_mxid (1); persisted databases use PERSISTED_MIN_MXID.
+            let min_mxid = builtin_row.map_or(PERSISTED_MIN_MXID, |b| b.min_mxid);
             let coll_version = db.coll_version.as_deref().or(builtin_row.and_then(|b| b.coll_version));
 
             let mut b = RowBuilder::new(schema);

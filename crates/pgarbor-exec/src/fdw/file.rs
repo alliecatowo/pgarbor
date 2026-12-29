@@ -267,7 +267,7 @@ mod tests {
                 namespace: PUBLIC_NAMESPACE,
                 name: "ft_def".to_string(),
                 owner: 10,
-                kind: RelKind::Table,
+                kind: RelKind::ForeignTable,
                 persistence: Persistence::Permanent,
                 columns: vec![a, b, c],
                 constraints: Vec::new(),

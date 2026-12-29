@@ -31,6 +31,7 @@
 //!   2000-01-01 UTC: transaction start = captured when the core transaction starts (store it in the
 //!   `Session`... derive from `Txn`'s start time `started_unix_us` via activity `xact_start_us`);
 //!   statement = now at statement start. (`now()` must be stable inside a transaction.)
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};

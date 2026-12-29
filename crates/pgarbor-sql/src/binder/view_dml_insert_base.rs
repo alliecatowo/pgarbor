@@ -3,10 +3,11 @@
 use super::*;
 
 /// Move the column defaults of the view at `level` onto the base columns.
-pub(super) fn overlay_defaults(tt: &mut TargetTable, info: &ViewInfo, level: usize, view_tt: &TargetTable) {
+pub(super) fn overlay_defaults(tt: &mut TargetTable, info: &ViewInfo, level: usize, view_tt: &TargetTable, skip_id: bool) {
     for vc in view_tt.columns.iter().filter(|c| !c.dropped) {
         if let (Some(d), Some(ba)) = (&vc.default, info.base_attnum_from(level, vc.attnum))
-            && let Some(bc) = tt.columns.get_mut((ba as usize).saturating_sub(1)) {
+            && let Some(bc) = tt.columns.iter_mut().find(|c| c.attnum == ba)
+            && !(skip_id && bc.identity.is_some()) {
                 bc.default = Some(d.clone());
             }
     }
@@ -24,6 +25,12 @@ pub(in super::super) fn insert_base(b: &mut Binder, view_tt: &TargetTable) -> Re
     if info.base.is_none() {
         return Ok(None);
     }
+    let role = b.env.replica_role();
+    for level in &info.levels {
+        if super::super::rule_rewrite::has_conditional_instead_rule(view_relation(b, level.view_oid)?, DmlKind::Insert, role) {
+            return Ok(None);
+        }
+    }
     let base_oid = info.base.ok_or_else(|| PgError::internal("view base vanished"))?;
     let base = b.env.snapshot().relation(base_oid).ok_or_else(|| PgError::internal("view base table vanished"))?;
     let mut tt = build_target_table(b, base, true)?;
@@ -31,7 +38,7 @@ pub(in super::super) fn insert_base(b: &mut Binder, view_tt: &TargetTable) -> Re
     let mark = |defs: &mut Vec<i16>, tt: &mut TargetTable, level: usize, vtt: &TargetTable| {
         for vc in vtt.columns.iter().filter(|c| !c.dropped) {
             if let (Some(d), Some(ba)) = (&vc.default, info.base_attnum_from(level, vc.attnum))
-                && let Some(bc) = tt.columns.get_mut((ba as usize).saturating_sub(1))
+                && let Some(bc) = tt.columns.iter_mut().find(|c| c.attnum == ba)
             {
                 bc.default = Some(d.clone());
                 if !defs.contains(&ba) { defs.push(ba); }

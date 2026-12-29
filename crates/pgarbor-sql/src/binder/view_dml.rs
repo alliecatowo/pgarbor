@@ -748,7 +748,7 @@ mod insert_base_mod;
 pub(super) use insert_base_mod::insert_base;
 
 /// Base `TargetTable` with the column defaults of every view on the way moved onto the base columns.
-fn base_target(b: &mut Binder, info: &ViewInfo, view_tt: &TargetTable, bind_defaults: bool) -> Result<TargetTable> {
+fn base_target(b: &mut Binder, info: &ViewInfo, view_tt: &TargetTable, bind_defaults: bool, skip_id: bool) -> Result<TargetTable> {
     // A view with no base table is not automatically updatable; modifying MERGE actions are rejected
     // with 55000 in `rewrite_merge` before reaching here. In PG 18.7 (`rewriteHandler.c:2581-2585,3219`),
     // a DO NOTHING-only MERGE skips `rewriteTargetView` and succeeds, which needs a non-triggered view
@@ -766,11 +766,11 @@ fn base_target(b: &mut Binder, info: &ViewInfo, view_tt: &TargetTable, bind_defa
             if !level.default_cols.is_empty() {
                 let view = view_relation(b, level.view_oid)?;
                 let inner = build_target_table(b, view, true)?;
-                insert_base_mod::overlay_defaults(&mut tt, info, depth, &inner);
+                insert_base_mod::overlay_defaults(&mut tt, info, depth, &inner, skip_id);
             }
         }
     }
-    insert_base_mod::overlay_defaults(&mut tt, info, 0, view_tt);
+    insert_base_mod::overlay_defaults(&mut tt, info, 0, view_tt, skip_id);
     Ok(tt)
 }
 
@@ -971,7 +971,7 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
         modified.extend(assigned);
     }
     check_updatable(&info, &kinds, false, &modified)?;
-    let mut tt = base_target(b, &info, &ins.target, true)?;
+    let mut tt = base_target(b, &info, &ins.target, true, ins.overriding == Some(crate::ir::Overriding::User))?;
     tt.wco = view_wcos(&info);
     if do_update {
         tt.wco.extend(view_conflict_wcos(&info));
@@ -1065,7 +1065,7 @@ pub fn rewrite_update(b: &mut Binder, upd: &mut BoundUpdate) -> Result<()> {
     super::rule_rewrite::check_auto_update(b, &info, DmlKind::Update)?;
     let modified: Vec<i16> = upd.assignments.iter().flat_map(|a| a.targets.iter().map(|t| t.attnum)).collect();
     check_updatable(&info, &[DmlKind::Update], false, &modified)?;
-    let mut tt = base_target(b, &info, &upd.target, true)?;
+    let mut tt = base_target(b, &info, &upd.target, true, false)?;
     tt.wco = view_wcos(&info);
     let entry = range_entry(&mut upd.range_table, upd.target_rt);
     require_levels(&info, &mut tt, entry, vec![(acl_mode::UPDATE, modified)])?;
@@ -1086,7 +1086,7 @@ pub fn rewrite_delete(b: &mut Binder, del: &mut BoundDelete) -> Result<()> {
     let info = analyze_view(b, &view, Some(DmlKind::Delete))?;
     super::rule_rewrite::check_auto_update(b, &info, DmlKind::Delete)?;
     check_updatable(&info, &[DmlKind::Delete], false, &[])?;
-    let mut tt = base_target(b, &info, &del.target, false)?;
+    let mut tt = base_target(b, &info, &del.target, false, false)?;
     let entry = range_entry(&mut del.range_table, del.target_rt);
     require_levels(&info, &mut tt, entry, vec![(acl_mode::DELETE, Vec::new())])?;
     let quals = view_quals(&info, del.target_rt)?;
@@ -1172,7 +1172,7 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
         }
         check_updatable(&info, &kinds, true, &modified)?;
     }
-    let mut tt = base_target(b, &info, &m.target, true)?;
+    let mut tt = base_target(b, &info, &m.target, true, false)?;
     tt.wco = view_wcos(&info);
     require_levels(&info, &mut tt, range_entry(&mut m.range_table, m.target_rt), writes)?;
     for w in m.whens.iter_mut() {

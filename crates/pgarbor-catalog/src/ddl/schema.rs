@@ -445,7 +445,7 @@ impl<'a> CatalogTxn<'a> {
 
     /// ALTER DATABASE `name` RENAME TO `new_name`: unknown -> 3D000 `database "x" does not exist`;
     /// the CURRENT database -> 55006 `current database cannot be renamed`; builtin templates ->
-    /// 0A000-class refusal `permission denied to rename database`; duplicate -> 42P04
+    /// 42501 refusal `permission denied to rename database`; duplicate -> 42P04
     /// `database "x" already exists`; must be owner + CREATEDB (42501).
     // CONTRACT
     pub fn rename_database(&mut self, name: &str, new_name: &str) -> Result<()> {

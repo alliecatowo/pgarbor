@@ -502,14 +502,18 @@ impl<'a> CatalogTxn<'a> {
         if name == "datacl" {
             return self.set_database_acl(oid, value);
         }
-        let Some(mut db) = stored(&self.data().databases, oid, "database")? else { return Ok(false) };
-        match name {
-            "datconnlimit" => db.conn_limit = int4(value)?,
-            "datallowconn" => db.allow_conn = boolean(value)?,
-            "datistemplate" => db.is_template = boolean(value)?,
-            _ => return Err(refused(format_args!("updating \"{name}\" in pg_database"))),
+        if self.snapshot()?.database(oid).is_none() {
+            return Ok(false);
         }
-        self.put(CatalogObject::Database(db))?;
+        self.update_database(oid, |db| {
+            match name {
+                "datconnlimit" => db.conn_limit = int4(value)?,
+                "datallowconn" => db.allow_conn = boolean(value)?,
+                "datistemplate" => db.is_template = boolean(value)?,
+                _ => return Err(refused(format_args!("updating \"{name}\" in pg_database"))),
+            }
+            Ok(())
+        })?;
         Ok(true)
     }
 

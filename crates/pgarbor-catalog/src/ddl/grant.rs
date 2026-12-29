@@ -289,15 +289,10 @@ impl<'a> CatalogTxn<'a> {
                 }
                 Err(errors::cache_lookup_failed("function", oid))
             }
-            ObjClass::Database => {
-                if let Some(d) = data.databases.get(&oid) {
-                    return Ok(Found::Database(d.clone()));
-                }
-                if snap.database(oid).is_some() {
-                    return Err(errors::system_catalog_permission("pg_database"));
-                }
-                Err(errors::cache_lookup_failed("database", oid))
-            }
+            ObjClass::Database => snap
+                .database(oid)
+                .map(|d| Found::Database(d.clone()))
+                .ok_or_else(|| errors::cache_lookup_failed("database", oid)),
             ObjClass::Language => match self.ext_object(oid) {
                 Some(ExtObject::Language(l)) => Ok(Found::Language(l)),
                 // The pg_language row of a built-in language is compiled in; only its ACL is stored.

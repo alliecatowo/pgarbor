@@ -83,8 +83,8 @@ pub struct Tablespace {
     pub options: Vec<String>,
 }
 
-/// A database (`pg_database`). `template1` (1) and `template0` (4) are compiled in; `postgres` (5) and
-/// the databases made by `CREATE DATABASE` are stored rows.
+/// A database (`pg_database`). `template1` (1) and `template0` (4) start from compiled-in defaults
+/// and are materialized on first metadata update; `postgres` (5) and user databases are stored rows.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Database {

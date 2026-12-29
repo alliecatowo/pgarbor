@@ -8,7 +8,10 @@
   `CatalogSnapshot::build` overlays `data.databases` on top of `defaults.databases`.
 - `ALTER DATABASE` metadata mutations (`OWNER TO`, `SET`/`RESET`, `REFRESH COLLATION VERSION`,
   options `ALLOW_CONNECTIONS`/`CONNECTION LIMIT`/`IS_TEMPLATE`, and `set_database_acl` for
-  `UPDATE pg_database SET datacl`) now work on `template0` and `template1` without `0A000`.
+  `UPDATE pg_database SET datacl`), `GRANT`/`REVOKE ... ON DATABASE`, direct
+  `UPDATE pg_database SET datconnlimit|datallowconn|datistemplate`, and
+  `ALTER ROLE ALL IN DATABASE ... SET ...` now work uniformly on `template0` and `template1`
+  without `0A000` or state-dependent flips based on prior materialization.
 - Operations tied to compiled-in template identity check `matches!(oid, 1 | 4)` instead of
   `!self.data.databases.contains_key(&oid)`:
   - `rename_database` still rejects renaming `template0`/`template1` (`42501`).

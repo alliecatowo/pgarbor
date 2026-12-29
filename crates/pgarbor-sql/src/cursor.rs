@@ -1071,19 +1071,19 @@ fn has_dml(query: &sqlparser::ast::Query) -> Option<&'static str> {
     while top.with.is_none() {
         match &*top.body { SetExpr::Query(inner) => top = inner, _ => break }
     }
-    if has_cte_dml(top) {
-        return Some("DECLARE CURSOR must not contain data-modifying statements in WITH");
-    }
-    struct NestedDml;
+    struct NestedDml { top: *const sqlparser::ast::Query }
     impl sqlparser::ast::Visitor for NestedDml {
         type Break = ();
         fn pre_visit_query(&mut self, q: &sqlparser::ast::Query) -> std::ops::ControlFlow<()> {
+            if std::ptr::eq(q, self.top) { return std::ops::ControlFlow::Continue(()); }
             let dml = q.with.as_ref().is_some_and(|w| w.cte_tables.iter().any(|c| is_dml(&c.query.body)));
             if dml { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
         }
     }
-    query.visit(&mut NestedDml).is_break()
-        .then_some("WITH clause containing a data-modifying statement must be at the top level")
+    if query.visit(&mut NestedDml { top }).is_break() {
+        return Some("WITH clause containing a data-modifying statement must be at the top level");
+    }
+    has_cte_dml(top).then_some("DECLARE CURSOR must not contain data-modifying statements in WITH")
 }
 
 fn modifying_body(body: &sqlparser::ast::SetExpr) -> bool {
