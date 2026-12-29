@@ -92,7 +92,15 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
         }
         Frontend::Execute { portal, max_rows } => {
             let before_head = crate::logical_repl::capture_before_head(ctx.shared, session);
-            let output = match session.execute(&portal, if max_rows <= 0 { 0 } else { max_rows as u32 }) {
+            let started = ctx.shared.config.metrics.as_ref().map(|_| std::time::Instant::now());
+            let exec_result = session.execute(&portal, if max_rows <= 0 { 0 } else { max_rows as u32 });
+            if let Some(m) = &ctx.shared.config.metrics {
+                m.inc_queries();
+                if let Some(t) = started {
+                    m.observe_query_duration(t.elapsed());
+                }
+            }
+            let output = match exec_result {
                 Ok(v) => v, Err(e) => return report_error(ctx, session, e),
             };
             crate::logical_repl::after_sql_statement(ctx.shared, session, before_head, "");
@@ -154,6 +162,9 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
                     if e.severity == Severity::Fatal || e.severity == Severity::Panic {
                         ctx.skipping_until_sync = false;
                         return Err(WireError::Pg(e));
+                    }
+                    if let Some(m) = &ctx.shared.config.metrics {
+                        m.inc_errors();
                     }
                     result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &e, &changed)?;
                     session.txn_status()
@@ -222,6 +233,11 @@ fn report_error(ctx: &mut SessionCtx<'_>, session: &mut Session, err: PgError) -
     // A failed COPY leaves no channel state behind for the next one.
     if let Some(copy) = &ctx.copy {
         copy.finish_statement(false, &ctx.io)?;
+    }
+    if let Some(m) = &ctx.shared.config.metrics
+        && !matches!(err.severity, Severity::Fatal | Severity::Panic)
+    {
+        m.inc_errors();
     }
     ctx.skipping_until_sync = true;
     let mut io = ctx.io.borrow_mut();

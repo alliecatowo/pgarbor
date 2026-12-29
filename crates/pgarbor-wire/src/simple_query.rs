@@ -229,6 +229,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
     let mut synced_codec = false;
     let mut client_encoding_changed = false;
     let before_head = crate::logical_repl::capture_before_head(ctx.shared, session);
+    let started = ctx.shared.config.metrics.as_ref().map(|_| std::time::Instant::now());
     let out = session.simple_query_streaming_checked_output(sql, |session, output| {
         let has_transcript = io.borrow().transcript.is_some();
         if !has_transcript {
@@ -338,6 +339,17 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
         }
     });
     drop(wire_buf);
+    if let Some(m) = &ctx.shared.config.metrics {
+        m.inc_queries();
+        if let Some(t) = started {
+            m.observe_query_duration(t.elapsed());
+        }
+        if transport_error.is_none()
+            && out.error.as_ref().is_some_and(|e| !matches!(e.severity, Severity::Fatal | Severity::Panic))
+        {
+            m.inc_errors();
+        }
+    }
     if out.error.is_some() || transport_error.is_some() {
         if let Some(sink) = streamed {
             // A failed statement leaves its mark behind.

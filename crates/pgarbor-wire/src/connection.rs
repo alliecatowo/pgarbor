@@ -181,17 +181,21 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         io.shutdown();
         return Ok(());
     }
-    let _pool_guard = match &shared.config.pool {
-        Some(pool) => match pool.acquire() {
-            Ok(guard) => Some(guard),
-            Err(err) => {
-                inc_error(shared);
-                send_fatal(&mut io, err.to_pg_error());
-                io.shutdown();
-                return Ok(());
+    let pool_ref = shared.config.pool.as_deref();
+    let tx_pooling = pool_ref.is_some_and(|p| p.config().mode == crate::pool::PoolMode::Transaction);
+    let _pool_guard = match pool_ref {
+        Some(pool) if !tx_pooling || replication_mode == crate::repl_proto::ReplicationMode::Database => {
+            match pool.acquire() {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    inc_error(shared);
+                    send_fatal(&mut io, err.to_pg_error());
+                    io.shutdown();
+                    return Ok(());
+                }
             }
-        },
-        None => None,
+        }
+        _ => None,
     };
     let opened = crate::tls::session_stats(io.reader.stream()).and_then(|tls| match tls {
         Some(stats) => shared.db.session_on_tls(&branch, options.clone(), stats),
@@ -303,6 +307,9 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     );
     ctx.copy = Some(copy_handle);
     ctx.rows = Some(row_sink);
+    if tx_pooling && let Some(pool) = pool_ref {
+        ctx.pool_state = Some(crate::pool::ClientPoolState::new(pool.clone()));
+    }
     let outcome = catch_unwind(AssertUnwindSafe(|| crate::session_loop::run(&mut ctx, &mut session)));
     match outcome {
         Ok(Ok(())) | Ok(Err(WireError::Closed | WireError::Io(_))) => {}
@@ -497,5 +504,149 @@ mod duplex_e2e {
         assert!(out3.lock().expect("out").windows(6).any(|w| w == b"C53100"), "expected 53100 disk_full");
         let report = crate::audit_log::verify_chain(&audit_path).expect("verify");
         assert!(report.valid && report.records >= 2, "{report:?}");
+    }
+
+    #[test]
+    fn wire_queries_update_prometheus_metrics_and_errors() {
+        let metrics = Arc::new(crate::metrics::MetricsRegistry::new());
+        let db = pgarbor::Database::in_memory().expect("db");
+        let mut cfg = crate::ServerConfig::loopback("main");
+        cfg.metrics = Some(Arc::clone(&metrics));
+        let shared = crate::shared::Shared::new(db, cfg);
+        let mut input = startup();
+        query(&mut input, "SELECT 1");
+        query(&mut input, "SELECT 1/0");
+        frame(&mut input, b'P', b"\0SELECT $1::int + 1\0\0\0");
+        frame(&mut input, b'B', b"\0\0\0\0\0\x01\0\0\0\x0241\0\0");
+        frame(&mut input, b'E', b"\0\0\0\0\0");
+        frame(&mut input, b'S', b"");
+        frame(&mut input, b'P', b"\0SELECT 1/0\0\0\0");
+        frame(&mut input, b'B', b"\0\0\0\0\0\0\0\0");
+        frame(&mut input, b'E', b"\0\0\0\0\0");
+        frame(&mut input, b'S', b"");
+        frame(&mut input, b'X', &[]);
+        let (stream, out) = crate::transport::scripted(input);
+        run_connection(&shared, stream).expect("run wire connection");
+        let bytes = out.lock().expect("out");
+        assert!(bytes.windows(6).any(|w| w == b"C22012"), "expected division by zero error");
+
+        // Simple SELECT 1, simple SELECT 1/0, and extended SELECT $1::int + 1 execute (3);
+        // extended SELECT 1/0 fails during Bind before Execute, still incrementing errors_total.
+        assert_eq!(metrics.queries_total(), 3);
+        assert_eq!(metrics.errors_total(), 2);
+        let prom = metrics.render_prometheus();
+        assert!(prom.contains("pgarbor_queries_total 3\n"), "{prom}");
+        assert!(prom.contains("pgarbor_query_duration_seconds_count 3\n"), "{prom}");
+        assert!(prom.contains("pgarbor_errors_total 2\n"), "{prom}");
+    }
+
+    #[test]
+    fn transaction_pool_interleaves_two_clients_on_single_slot() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        fn read_until_ready(stream: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+            let mut frames = Vec::new();
+            loop {
+                let mut hdr = [0u8; 5];
+                stream.read_exact(&mut hdr).expect("read header");
+                let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+                let mut body = vec![0u8; len];
+                stream.read_exact(&mut body).expect("read body");
+                let tag = hdr[0];
+                frames.push((tag, body));
+                if tag == b'Z' {
+                    return frames;
+                }
+            }
+        }
+
+        fn send_simple(stream: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+            let mut buf = Vec::new();
+            query(&mut buf, sql);
+            stream.write_all(&buf).expect("write query");
+            stream.flush().expect("flush");
+            read_until_ready(stream)
+        }
+
+        let pool = crate::pool::ConnectionPool::new_with_reset(
+            crate::pool::PoolConfig {
+                mode: crate::pool::PoolMode::Transaction,
+                max_backends: 1,
+                max_waiters: 4,
+                wait_timeout: Duration::from_secs(2),
+                reset_sql: crate::pool::DEFAULT_RESET_SQL.into(),
+            },
+            vec![crate::pool::PoolSlot { id: 0 }],
+            Some(Arc::new(|_, _| Ok(()))),
+        ).expect("pool");
+        let db = pgarbor::Database::in_memory().expect("db");
+        let mut cfg = crate::ServerConfig::loopback("main");
+        cfg.auth = crate::config::AuthPolicy::Trust;
+        cfg.pool = Some(Arc::new(pool.clone()));
+        let server = crate::server::Server::start(db, cfg).expect("start server");
+        let addr = server.tcp_addr().expect("tcp addr");
+
+        let connect = || {
+            let mut s = TcpStream::connect(addr).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+            s.write_all(&startup()).expect("startup");
+            s.flush().expect("flush startup");
+            let ready = read_until_ready(&mut s);
+            assert_eq!(ready.last().map(|(t, b)| (*t, b.as_slice())), Some((b'Z', &b"I"[..])));
+            s
+        };
+
+        let mut c1 = connect();
+        let mut c2 = connect();
+
+        // Client 1 opens a transaction and holds the single pool slot.
+        let begin_out = send_simple(&mut c1, "BEGIN");
+        no_errors(&begin_out);
+        assert_eq!(begin_out.last().map(|(t, b)| (*t, b.as_slice())), Some((b'Z', &b"T"[..])));
+        assert_eq!(pool.stats().snapshot().active, 1);
+
+        // Client 2 runs SELECT 2 while client 1 holds the slot; it waits until COMMIT.
+        let c2_thread = std::thread::spawn(move || {
+            let out = send_simple(&mut c2, "SELECT 2");
+            no_errors(&out);
+            assert_eq!(rows(&out), vec![vec![Some("2".into())]]);
+            c2
+        });
+        assert!(pool.wait_for_waiters(1, Duration::from_secs(2)), "client 2 should wait for slot");
+
+        let commit_out = send_simple(&mut c1, "COMMIT");
+        no_errors(&commit_out);
+        assert_eq!(commit_out.last().map(|(t, b)| (*t, b.as_slice())), Some((b'Z', &b"I"[..])));
+
+        let mut c2 = c2_thread.join().expect("client 2 finished without timeout");
+
+        // Both clients remain connected and interleave autocommit queries on the 1-slot pool.
+        for (sql1, val1, sql2, val2) in [
+            ("SELECT 10", "10", "SELECT 20", "20"),
+            ("SELECT 30", "30", "SELECT 40", "40"),
+        ] {
+            let out1 = send_simple(&mut c1, sql1);
+            no_errors(&out1);
+            assert_eq!(rows(&out1), vec![vec![Some(val1.into())]]);
+            let out2 = send_simple(&mut c2, sql2);
+            no_errors(&out2);
+            assert_eq!(rows(&out2), vec![vec![Some(val2.into())]]);
+        }
+
+        let mut term = Vec::new();
+        frame(&mut term, b'X', &[]);
+        let _ = c1.write_all(&term);
+        let _ = c2.write_all(&term);
+        drop(c1);
+        drop(c2);
+        server.shutdown().expect("shutdown");
+
+        let snap = pool.stats().snapshot();
+        assert_eq!(snap.timeouts_total, 0);
+        assert_eq!(snap.active, 0);
+        assert_eq!(snap.idle, 1);
+        assert!(snap.resets_total >= 6, "expected reset on each Idle ReadyForQuery, got {snap:?}");
     }
 }
