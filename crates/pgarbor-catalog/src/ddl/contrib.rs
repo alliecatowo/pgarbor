@@ -236,6 +236,7 @@ pub(crate) static CONTROLS: &[Control] = &[
         versions: &["1.5"],
         comment: "functions for verifying relation integrity",
         trusted: false,
+        requires: &["plpgsql"],
         scripts: scripts::amcheck::SCRIPTS,
         sql: scripts::amcheck::SQL,
         ..NOTHING
@@ -569,6 +570,7 @@ pub(crate) static CONTROLS: &[Control] = &[
         versions: &["1.6"],
         comment: "examine the shared buffer cache",
         trusted: false,
+        requires: &["plpgsql"],
         scripts: scripts::pg_buffercache::SCRIPTS,
         sql: scripts::pg_buffercache::SQL,
         ..NOTHING
@@ -578,6 +580,7 @@ pub(crate) static CONTROLS: &[Control] = &[
         versions: &["1.2", "1.3"],
         comment: "examine the free space map (FSM)",
         trusted: false,
+        requires: &["plpgsql"],
         scripts: scripts::pg_freespacemap::SCRIPTS,
         sql: scripts::pg_freespacemap::SQL,
         ..NOTHING
@@ -596,6 +599,7 @@ pub(crate) static CONTROLS: &[Control] = &[
         versions: &["1.2"],
         comment: "prewarm relation data",
         trusted: false,
+        requires: &["plpgsql"],
         scripts: scripts::pg_prewarm::SCRIPTS,
         sql: scripts::pg_prewarm::SQL,
         ..NOTHING
@@ -614,6 +618,7 @@ pub(crate) static CONTROLS: &[Control] = &[
         versions: &["1.2"],
         comment: "examine the visibility map (VM) and page-level visibility info",
         trusted: false,
+        requires: &["plpgsql"],
         scripts: scripts::pg_visibility::SCRIPTS,
         sql: scripts::pg_visibility::SQL,
         ..NOTHING
@@ -632,6 +637,7 @@ pub(crate) static CONTROLS: &[Control] = &[
         versions: &["1.2"],
         comment: "show row-level locking information",
         trusted: false,
+        requires: &["plpgsql"],
         scripts: scripts::pgrowlocks::SCRIPTS,
         sql: scripts::pgrowlocks::SQL,
         ..NOTHING
@@ -641,6 +647,7 @@ pub(crate) static CONTROLS: &[Control] = &[
         versions: &["1.5"],
         comment: "show tuple-level statistics",
         trusted: false,
+        requires: &["plpgsql"],
         scripts: scripts::pgstattuple::SCRIPTS,
         sql: scripts::pgstattuple::SQL,
         ..NOTHING
@@ -650,6 +657,7 @@ pub(crate) static CONTROLS: &[Control] = &[
         versions: &["1.2"],
         comment: "information about SSL certificates",
         trusted: false,
+        requires: &["plpgsql"],
         scripts: scripts::sslinfo::SCRIPTS,
         sql: scripts::sslinfo::SQL,
         ..NOTHING
@@ -707,8 +715,9 @@ struct FamilyChange {
 struct Changes {
     add: Contents,
     families: Vec<FamilyChange>,
-    /// Operators that the new version drops.
+    /// Operators and functions that the new version drops.
     dropped: Vec<&'static OperatorSpec>,
+    dropped_fns: Vec<&'static FunctionSpec>,
 }
 
 /// What `new` has that `old` has not. `None` if something of `old` is gone.
@@ -739,7 +748,7 @@ impl Contents {
         let is_new = |n: &&'static OpClassSpec| !self.opclasses.iter().any(|o| o.name == n.name && o.method == n.method);
         let contents = Contents {
             types: added(&self.types, &new.types)?,
-            functions: added(&self.functions, &new.functions)?,
+            functions: new.functions.iter().copied().filter(|f| !self.functions.contains(f)).collect(),
             aggregates: added(&self.aggregates, &new.aggregates)?,
             operators: new.operators.iter().copied().filter(|o| !self.operators.contains(o)).collect(),
             casts: added(&self.casts, &new.casts)?,
@@ -747,7 +756,8 @@ impl Contents {
             parallel: new.parallel,
         };
         let dropped = self.operators.iter().copied().filter(|o| !new.operators.contains(o)).collect();
-        Some(Changes { add: contents, families, dropped })
+        let dropped_fns = self.functions.iter().copied().filter(|f| !new.functions.contains(f)).collect();
+        Some(Changes { add: contents, families, dropped, dropped_fns })
     }
 }
 
@@ -1267,7 +1277,7 @@ impl<'a> CatalogTxn<'a> {
         let control = plan.control;
         let from = plan.from.ok_or_else(|| PgError::internal("extension update without a version to start from"))?;
         let (old, all) = (control.contents(from), control.contents(plan.version));
-        let Some(Changes { add, families, dropped }) = old.changes(&all) else {
+        let Some(Changes { add, families, dropped, dropped_fns }) = old.changes(&all) else {
             let (from, to) = (control.versions[from], control.versions[plan.version]);
             let what = format!("updating extension \"{}\" from version \"{from}\" to version \"{to}\"", control.name);
             return Err(PgError::unimplemented(LEASE, what));
@@ -1286,10 +1296,17 @@ impl<'a> CatalogTxn<'a> {
         }
         if all.parallel && !old.parallel {
             // The script names each function, so one that was renamed or moved away fails the update.
-            for spec in &old.functions {
+            for spec in old.functions.iter().filter(|f| !dropped_fns.contains(f)) {
                 let oid = self.script_function(&x, spec, &snap)?;
                 self.alter_function_attrs(oid, &FunctionChanges { parallel: Some(spec.parallel), ..FunctionChanges::default() })?;
             }
+        }
+        if !dropped_fns.is_empty() {
+            let gone: Vec<Oid> = dropped_fns.iter().map(|s| self.script_function(&x, s, &snap)).collect::<Result<_>>()?;
+            extension.members.retain(|m| m.class != ObjClass::Proc || !gone.contains(&m.oid));
+            self.put_ext(ExtObject::Extension(extension.clone()))?;
+            let addrs: Vec<_> = gone.into_iter().map(ObjectAddress::proc).collect();
+            self.drop_objects(&addrs, DropBehavior::Restrict)?;
         }
         self.install_contents(&mut x, &add, &all)?;
         for family in &families {
@@ -1555,62 +1572,28 @@ mod tests {
     /// Pinned `trusted` flags from PostgreSQL 18.7 `contrib/**/*.control` and
     /// `src/pl/plpgsql/src/plpgsql.control` (missing `trusted = true` defaults to `false`).
     const PG18_TRUSTED: &[(&str, bool)] = &[
-        ("amcheck", false),
-        ("autoinc", false),
-        ("bloom", false),
-        ("btree_gin", true),
-        ("btree_gist", true),
-        ("citext", true),
-        ("cube", true),
-        ("dblink", false),
-        ("dict_int", true),
-        ("dict_xsyn", false),
-        ("earthdistance", false),
-        ("file_fdw", false),
-        ("fuzzystrmatch", true),
-        ("hstore", true),
-        ("insert_username", false),
-        ("intagg", false),
-        ("intarray", true),
-        ("isn", true),
-        ("lo", true),
-        ("ltree", true),
-        ("moddatetime", false),
-        ("pageinspect", false),
-        ("pg_buffercache", false),
-        ("pg_freespacemap", false),
-        ("pg_logicalinspect", false),
-        ("pg_prewarm", false),
-        ("pg_stat_statements", false),
-        ("pg_surgery", false),
-        ("pg_trgm", true),
-        ("pg_visibility", false),
-        ("pg_walinspect", false),
-        ("pgcrypto", true),
-        ("pgrowlocks", false),
-        ("pgstattuple", false),
-        ("plpgsql", true),
-        ("postgres_fdw", false),
-        ("refint", false),
-        ("seg", true),
-        ("sslinfo", false),
-        ("tablefunc", true),
-        ("tcn", true),
-        ("tsm_system_rows", true),
-        ("tsm_system_time", true),
-        ("unaccent", true),
-        ("uuid-ossp", true),
+        ("amcheck", false), ("autoinc", false), ("bloom", false),
+        ("btree_gin", true), ("btree_gist", true), ("citext", true),
+        ("cube", true), ("dblink", false), ("dict_int", true),
+        ("dict_xsyn", false), ("earthdistance", false), ("file_fdw", false),
+        ("fuzzystrmatch", true), ("hstore", true), ("insert_username", false),
+        ("intagg", false), ("intarray", true), ("isn", true),
+        ("lo", true), ("ltree", true), ("moddatetime", false),
+        ("pageinspect", false), ("pg_buffercache", false), ("pg_freespacemap", false),
+        ("pg_logicalinspect", false), ("pg_prewarm", false), ("pg_stat_statements", false),
+        ("pg_surgery", false), ("pg_trgm", true), ("pg_visibility", false),
+        ("pg_walinspect", false), ("pgcrypto", true), ("pgrowlocks", false),
+        ("pgstattuple", false), ("plpgsql", true), ("postgres_fdw", false),
+        ("refint", false), ("seg", true), ("sslinfo", false),
+        ("tablefunc", true), ("tcn", true), ("tsm_system_rows", true),
+        ("tsm_system_time", true), ("unaccent", true), ("uuid-ossp", true),
         ("xml2", false),
     ];
 
     /// Bundled third-party extensions not shipped in PostgreSQL 18.7 core/contrib.
     const EXTERNAL_EXTENSIONS: &[(&str, bool)] = &[
-        ("pg_cron", false),
-        ("pg_jsonschema", true),
-        ("pg_net", false),
-        ("pgjwt", true),
-        ("supabase_vault", true),
-        ("vector", true),
+        ("pg_cron", false), ("pg_jsonschema", true), ("pg_net", false),
+        ("pgjwt", true), ("supabase_vault", true), ("vector", true),
     ];
 
     fn parse_control_trusted(path: &Path) -> bool {
@@ -1718,20 +1701,8 @@ mod tests {
                 "bloom",
                 None,
                 &[
-                    OpClassItemSpec::Operator {
-                        number: 1,
-                        op: eq.clone(),
-                        types: Some((Some(int4_tn.clone()), Some(int4_tn.clone()))),
-                        order_family: None,
-                    },
-                    OpClassItemSpec::Function {
-                        number: 1,
-                        types: None,
-                        func: FuncRef {
-                            name: QName::new(None, "hashint4"),
-                            args: Some(vec![int4_tn.clone()]),
-                        },
-                    },
+                    OpClassItemSpec::Operator { number: 1, op: eq.clone(), types: Some((Some(int4_tn.clone()), Some(int4_tn.clone()))), order_family: None },
+                    OpClassItemSpec::Function { number: 1, types: None, func: FuncRef { name: QName::new(None, "hashint4"), args: Some(vec![int4_tn.clone()]) } },
                 ],
             )?;
             t.create_opclass(
@@ -1741,20 +1712,8 @@ mod tests {
                 "bloom",
                 None,
                 &[
-                    OpClassItemSpec::Operator {
-                        number: 1,
-                        op: eq,
-                        types: Some((Some(text_tn.clone()), Some(text_tn.clone()))),
-                        order_family: None,
-                    },
-                    OpClassItemSpec::Function {
-                        number: 1,
-                        types: None,
-                        func: FuncRef {
-                            name: QName::new(None, "hashtext"),
-                            args: Some(vec![text_tn.clone()]),
-                        },
-                    },
+                    OpClassItemSpec::Operator { number: 1, op: eq, types: Some((Some(text_tn.clone()), Some(text_tn.clone()))), order_family: None },
+                    OpClassItemSpec::Function { number: 1, types: None, func: FuncRef { name: QName::new(None, "hashtext"), args: Some(vec![text_tn.clone()]) } },
                 ],
             )?;
             // PG bloom supports only proc 1 (hash) and proc 2 (options); proc 3 must be rejected.
@@ -1764,14 +1723,7 @@ mod tests {
                 &int4_tn,
                 "bloom",
                 None,
-                &[OpClassItemSpec::Function {
-                    number: 3,
-                    types: None,
-                    func: FuncRef {
-                        name: QName::new(None, "hashint4"),
-                        args: Some(vec![int4_tn.clone()]),
-                    },
-                }],
+                &[OpClassItemSpec::Function { number: 3, types: None, func: FuncRef { name: QName::new(None, "hashint4"), args: Some(vec![int4_tn.clone()]) } }],
             );
             assert!(bad.is_err(), "bloom must reject support function number 3");
             t.adopt_script_objects(&plan, &before)
@@ -1982,6 +1934,45 @@ mod tests {
             r#"SELECT "My Ext".pg_freespace(rel, 0)"#
         );
         assert_eq!(plan.namespace, ns_oid);
+        Ok(())
+    }
+
+    #[test]
+    fn plpgsql_requires_and_postgres_fdw_1_1_to_1_2_update() -> pgarbor_common::Result<()> {
+        use crate::testing;
+        let plpgsql_exts = ["amcheck", "pg_buffercache", "pg_freespacemap", "pg_prewarm", "pg_visibility", "pgrowlocks", "pgstattuple", "sslinfo"];
+        for name in plpgsql_exts {
+            let ctrl = CONTROLS.iter().find(|c| c.name == name).expect("control");
+            assert!(ctrl.requires.contains(&"plpgsql"), "{name} must require plpgsql");
+        }
+        let (mut kv, env) = testing::bootstrapped()?;
+        // Without plpgsql, CREATE EXTENSION fails cleanly; CASCADE plans installing plpgsql first.
+        let (_, env) = testing::run(&mut kv, &env, |t| t.drop_extensions(false, &["plpgsql".into()], false))?;
+        let _ = testing::run(&mut kv, &env, |t| {
+            let err = t.plan_extension(false, "amcheck", None, None, false).err().expect("missing plpgsql");
+            assert!(err.message.contains("required extension \"plpgsql\" is not installed"), "got {}", err.message);
+            let plan = t.plan_extension(false, "amcheck", None, None, true)?.expect("cascade plan");
+            assert_eq!(plan.missing, vec!["plpgsql"]);
+            Ok(())
+        })?;
+        // Install postgres_fdw 1.1 and verify ALTER EXTENSION UPDATE TO '1.2' replaces get_connections.
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let plan = t.plan_extension(false, "postgres_fdw", None, Some("1.1"), false)?.expect("plan 1.1");
+            t.install_extension(&plan)?;
+            Ok(())
+        })?;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let upd = t.plan_extension_update("postgres_fdw", Some("1.2"))?.expect("plan 1.1->1.2");
+            t.update_extension(&upd)
+        })?;
+        let snap = env.snapshot();
+        let ext = snap.user_extensions().find(|e| e.name == "postgres_fdw").expect("postgres_fdw");
+        assert_eq!(ext.version, "1.2");
+        let conns: Vec<_> = snap.data().functions.values().filter(|f| f.name == "postgres_fdw_get_connections").collect();
+        assert_eq!(conns.len(), 1, "old 0-arg postgres_fdw_get_connections must be dropped");
+        assert_eq!(conns[0].body, "postgres_fdw_get_connections_1_2");
+        assert_eq!(conns[0].args.iter().filter(|a| a.mode == crate::model::ArgMode::In).count(), 1);
         Ok(())
     }
 }

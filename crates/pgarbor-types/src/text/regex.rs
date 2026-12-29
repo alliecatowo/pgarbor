@@ -1643,6 +1643,7 @@ impl<'a> Vm<'a> {
     /// Run from `pc0` at `pos0`. `sub` is `None` for the top-level program and `Some(must_end)` for
     /// a look-around body.
     fn run(&mut self, pc0: usize, pos0: usize, sub: Option<Option<usize>>) -> PResult<bool> {
+        if pgarbor_common::stack::check().is_err() { return Err(E_TOOBIG); }
         let prog: &'a Program = self.p;
         let s: &'a [char] = self.s;
         let n = s.len();
@@ -1652,9 +1653,6 @@ impl<'a> Vm<'a> {
         'outer: loop {
             self.steps += 1;
             if self.steps > STEP_LIMIT || stack.len() > STACK_LIMIT {
-                if sub.is_none() && self.best.is_some() {
-                    return Ok(true);
-                }
                 return Err(E_TOOBIG);
             }
             let mut ok = true;
@@ -3067,11 +3065,13 @@ mod tests {
 
     #[test]
     fn budget_does_not_hang() {
-        let subject = "a".repeat(24);
-        let r = re("(a*)*b");
-        let _ = is_match(&r, &subject);
-        let r = re("(a|aa)+$");
-        let _ = is_match(&r, &format!("{}b", "a".repeat(60)));
+        let _ = is_match(&re("(a*)*b"), &"a".repeat(24));
+        let _ = is_match(&re("(a|aa)+$"), &format!("{}b", "a".repeat(60)));
+        let (p, s) = (re("a"), ['a']);
+        let mut vm = Vm { p: &p.prog, s: &s, slots: vec![UNSET; p.prog.nslots], steps: STEP_LIMIT, best: Some((1, vec![])), longest: true, target: None };
+        assert_eq!(vm.run(0, 0, None), Err(E_TOOBIG));
+        let deep = format!("{}a{}", "(?=".repeat(200), ")".repeat(200));
+        assert!(match is_match(&re(&deep), "a") { Ok(true) => true, Err(e) => e.sqlstate.code() == "2201B", _ => false });
     }
 
     #[test]
@@ -3174,9 +3174,6 @@ mod tests {
         assert_eq!(replace_core(&with_nul, "^caf(.)$", "\\1", flags, 0, 1).unwrap(), "é");
         // NUL inside multibyte char: 0xc3 0x00 is one wchar (0x00c0), captured bytes are raw \xc3\x00
         let trunc_nul = enc(b"caf\xc3\x00dcba");
-        assert_eq!(
-            replace_core(&trunc_nul, "^caf(.)dcba$", "\\1", flags, 0, 1).unwrap(),
-            enc(b"\xc3\x00")
-        );
+        assert_eq!(replace_core(&trunc_nul, "^caf(.)dcba$", "\\1", flags, 0, 1).unwrap(), enc(b"\xc3\x00"));
     }
 }
