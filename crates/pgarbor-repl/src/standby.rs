@@ -5,13 +5,14 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crc32c::crc32c;
 use pgarbor::{Database, OpenOptions, VerifyLevel};
 use pgarbor_common::{KvRead, KvWrite, PageId, PgError, Result, SqlState};
+use pgarbor_storage::format::consts::FEATURE_ENCRYPTED_PAGES;
 use pgarbor_storage::format::{
     decode_page, file_len_for, is_valid_page_size, page_offset, SUPERBLOCK_SLOT_SIZE,
 };
@@ -41,6 +42,9 @@ const STANDBY_HISTORY_SUFFIX: &str = ".standby-history";
 const REPL_TEMP_SUFFIX: &str = ".repl-tmp";
 const STATE_MAGIC: [u8; 8] = *b"PGASTB\x01\0";
 const HISTORY_FILE_MAGIC: [u8; 8] = *b"PGAHST\x01\0";
+const MAX_PENDING_BATCH_PAGES: usize = 65_536;
+const MAX_PENDING_BATCH_BYTES: usize = 256 * 1024 * 1024;
+const MAX_STANDBY_HISTORY_IN_MEM: usize = 10_000;
 
 fn acquire_standby_lock(data_path: &Path) -> Result<File> {
     let lock_path = sibling_path(data_path, STANDBY_LOCK_SUFFIX);
@@ -190,6 +194,9 @@ fn read_history_file(data_path: &Path) -> Result<Vec<HistoryEntry>> {
 struct StandbyReadServer {
     addr: SocketAddr,
     current: Arc<RwLock<Arc<Shared>>>,
+    /// Tracks all previously swapped `Shared` instances so active pre-swap readers remain pinned
+    /// against reclaim hole-punching and are cleanly terminated on shutdown.
+    live: Mutex<Vec<Weak<Shared>>>,
     stop: Arc<AtomicBool>,
     accept_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -222,7 +229,9 @@ impl StandbyReadServer {
         if cfg.branch_id.is_none() {
             cfg.branch_id = Some(db.engine().branches().get(&cfg.branch_ref())?.id);
         }
-        let current = Arc::new(RwLock::new(Shared::new(db, cfg)));
+        let current_shared = Shared::new(db, cfg);
+        let live = Mutex::new(vec![Arc::downgrade(&current_shared)]);
+        let current = Arc::new(RwLock::new(current_shared));
         let stop = Arc::new(AtomicBool::new(false));
         let t_cur = Arc::clone(&current);
         let t_stop = Arc::clone(&stop);
@@ -261,6 +270,7 @@ impl StandbyReadServer {
         Ok(Self {
             addr,
             current,
+            live,
             stop,
             accept_thread: Mutex::new(Some(accept_thread)),
         })
@@ -271,6 +281,11 @@ impl StandbyReadServer {
         let mut cfg = old.config.clone();
         cfg.branch_id = Some(new_db.engine().branches().get(&cfg.branch_ref())?.id);
         let next = Shared::new(new_db, cfg);
+        {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            live.retain(|w| w.strong_count() > 0);
+            live.push(Arc::downgrade(&next));
+        }
         *self.current.write().unwrap_or_else(|e| e.into_inner()) = next;
         Ok(())
     }
@@ -279,16 +294,23 @@ impl StandbyReadServer {
         self.current.read().unwrap_or_else(|e| e.into_inner()).db.clone()
     }
 
-    fn pinned_dir_root(&self) -> u64 {
-        self.current
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .db
-            .engine()
-            .container()
-            .superblock()
-            .directory_root
-            .0
+    /// Returns `(pinned_dir_roots, has_stale_readers)`.
+    fn pinned_snapshot_state(&self) -> (Vec<u64>, bool) {
+        let cur = self.current.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut roots = vec![cur.db.engine().container().superblock().directory_root.0];
+        let mut has_stale = false;
+        let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        live.retain(|w| {
+            let Some(s) = w.upgrade() else { return false };
+            if !Arc::ptr_eq(&s, &cur) {
+                has_stale = true;
+                roots.push(s.db.engine().container().superblock().directory_root.0);
+            }
+            true
+        });
+        roots.sort_unstable();
+        roots.dedup();
+        (roots, has_stale)
     }
 
     fn addr(&self) -> SocketAddr {
@@ -297,13 +319,31 @@ impl StandbyReadServer {
 
     fn shutdown(&self) {
         self.stop.store(true, Ordering::Release);
-        let cur = self.current.read().unwrap_or_else(|e| e.into_inner()).clone();
-        cur.request_stop();
-        cur.registry.terminate_all();
+        let mut all: Vec<Arc<Shared>> = Vec::new();
+        {
+            let cur = self.current.read().unwrap_or_else(|e| e.into_inner()).clone();
+            all.push(cur);
+        }
+        {
+            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+            for w in live.drain(..) {
+                if let Some(s) = w.upgrade()
+                    && !all.iter().any(|existing| Arc::ptr_eq(existing, &s))
+                {
+                    all.push(s);
+                }
+            }
+        }
+        for s in &all {
+            s.request_stop();
+            s.registry.terminate_all();
+        }
         if let Some(h) = self.accept_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = h.join();
         }
-        cur.registry.close_all_sockets();
+        for s in &all {
+            s.registry.close_all_sockets();
+        }
     }
 }
 
@@ -338,7 +378,14 @@ impl StandbyNode {
             .standby_id
             .or_else(|| existing_sc.as_ref().map(|s| s.standby_id))
             .unwrap_or_else(random_id16);
-        let existing_history = read_history_file(&cfg.data_path)?;
+        let existing_history = {
+            let mut h = read_history_file(&cfg.data_path)?;
+            if h.len() > MAX_STANDBY_HISTORY_IN_MEM {
+                let drop_n = h.len() - MAX_STANDBY_HISTORY_IN_MEM;
+                h.drain(0..drop_n);
+            }
+            h
+        };
 
         let initial_status = StandbyStatus {
             standby_id,
@@ -389,23 +436,34 @@ impl StandbyNode {
         let reclaim_thread = std::thread::Builder::new()
             .name("pgarbor-standby-reclaim".to_string())
             .spawn(move || {
+                let mut next_run = Instant::now() + r_interval;
                 while !r_shared.stop.load(Ordering::Acquire) {
-                    std::thread::sleep(r_interval.min(Duration::from_millis(200)));
+                    let now = Instant::now();
+                    let sleep_for = next_run
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(200));
+                    if !sleep_for.is_zero() {
+                        std::thread::sleep(sleep_for);
+                    }
                     if r_shared.stop.load(Ordering::Acquire) {
                         break;
                     }
+                    if Instant::now() < next_run {
+                        continue;
+                    }
+                    next_run = Instant::now() + r_interval;
                     if r_shared.data_path.exists() {
-                        let pinned = r_shared
+                        let (pinned, has_stale) = r_shared
                             .read_server
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .as_ref()
-                            .map(StandbyReadServer::pinned_dir_root)
-                            .into_iter()
-                            .collect::<Vec<_>>();
+                            .map(StandbyReadServer::pinned_snapshot_state)
+                            .unwrap_or_default();
                         let _ = r_shared.reclaimer.lock().unwrap_or_else(|e| e.into_inner()).run_pass(
                             &r_shared.data_path,
                             &pinned,
+                            has_stale,
                             Instant::now(),
                             r_grace,
                             r_report_only,
@@ -431,6 +489,12 @@ impl StandbyNode {
             ..OpenOptions::default()
         };
         let db = Database::open(&shared.data_path, open_opts)?;
+        if (db.engine().container().superblock().feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
+            return Err(PgError::unimplemented(
+                "REPL-ENC",
+                "streaming replication is unsupported on encrypted databases",
+            ));
+        }
         let mut slot = shared.read_server.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(srv) = slot.as_ref() {
             srv.swap_db(db)?;
@@ -499,18 +563,18 @@ impl StandbyNode {
 
     /// Run one independent reclaim pass immediately against the standby file.
     pub fn run_reclaim_pass(&self) -> Result<ReclaimReport> {
-        let pinned = self
+        let (pinned, has_stale) = self
             .shared
             .read_server
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(StandbyReadServer::pinned_dir_root)
-            .into_iter()
-            .collect::<Vec<_>>();
+            .map(StandbyReadServer::pinned_snapshot_state)
+            .unwrap_or_default();
         self.shared.reclaimer.lock().unwrap_or_else(|e| e.into_inner()).run_pass(
             &self.shared.data_path,
             &pinned,
+            has_stale,
             Instant::now(),
             self.cfg.reclaim_grace,
             self.cfg.reclaim_report_only,
@@ -579,7 +643,7 @@ impl StandbyNode {
 
 impl Drop for StandbyNode {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Ordering::Release);
+        self.shutdown();
     }
 }
 
@@ -628,6 +692,12 @@ fn build_hello(data_path: &Path, standby_id: [u8; 16], allow_full_copy: bool) ->
         });
     }
     let db = Database::open(data_path, OpenOptions { read_only: true, verify: VerifyLevel::Roots, ..OpenOptions::default() })?;
+    if (db.engine().container().superblock().feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
+        return Err(PgError::unimplemented(
+            "REPL-ENC",
+            "streaming replication is unsupported on encrypted databases",
+        ));
+    }
     let id = read_identity(&db)?;
     Ok(HelloMsg {
         protocol_version: REPL_PROTOCOL_VERSION,
@@ -663,6 +733,10 @@ fn run_follower_session(
         return Err(protocol_err("primary returned invalid replication magic"));
     }
 
+    if let Some(token) = cfg.auth_token.as_ref() {
+        send_repl_frame(&mut stream, &ReplFrame::Auth { token: token.as_bytes().to_vec() })?;
+        stream.flush().map_err(|e| PgError::io("replication auth flush", &e))?;
+    }
     let hello = build_hello(&shared.data_path, standby_id, cfg.allow_full_copy)?;
     send_repl_frame(&mut stream, &ReplFrame::Hello(hello.clone()))?;
     stream.flush().map_err(|e| PgError::io("replication hello flush", &e))?;
@@ -708,6 +782,7 @@ fn run_follower_session(
     }
 
     let mut pending_pages: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut pending_bytes: usize = 0;
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     while !shared.stop.load(Ordering::Acquire) {
         let frame = match recv_repl_frame_poll(&mut stream) {
@@ -743,17 +818,38 @@ fn run_follower_session(
                         "incremental stream attempted to overwrite existing page {page_id} (applied page_count {cur_page_count})"
                     )));
                 }
+                let next_bytes = pending_bytes
+                    .checked_add(raw.len())
+                    .ok_or_else(|| protocol_err("pending replication batch size overflow"))?;
+                if pending_pages.len() >= MAX_PENDING_BATCH_PAGES || next_bytes > MAX_PENDING_BATCH_BYTES {
+                    return Err(protocol_err("pending replication batch exceeded memory limit"));
+                }
+                pending_bytes = next_bytes;
                 pending_pages.push((page_id, raw));
             }
             ReplFrame::CommitBatch(batch) => {
                 let sb = decode_superblock_slot(&batch.superblock_image)?
                     .ok_or_else(|| PgError::corruption("CommitBatch carries empty superblock"))?;
+                if (sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
+                    return Err(PgError::unimplemented(
+                        "REPL-ENC",
+                        "streaming replication is unsupported on encrypted databases",
+                    ));
+                }
                 if sb.db_uuid.0 != welcome.db_uuid || sb.page_size != welcome.page_size {
                     return Err(diverged_err("CommitBatch superblock identity mismatch"));
                 }
                 if sb.commit_seq.0 != batch.commit_seq || sb.page_count != batch.page_count {
                     return Err(PgError::corruption("CommitBatch header disagrees with superblock image"));
                 }
+                if pending_pages.len() as u64 != batch.pages_sent {
+                    return Err(protocol_err(format!(
+                        "CommitBatch pages_sent mismatch: expected {}, received {}",
+                        batch.pages_sent,
+                        pending_pages.len()
+                    )));
+                }
+                pending_bytes = 0;
                 if !is_full && batch.commit_seq < cur_seq {
                     return Err(diverged_err(format!(
                         "CommitBatch commit_seq {} regressed below applied {}",
@@ -855,6 +951,10 @@ fn run_follower_session(
                 {
                     let mut hist = shared.history.lock().unwrap_or_else(|e| e.into_inner());
                     hist.extend(batch.history_entries);
+                    if hist.len() > MAX_STANDBY_HISTORY_IN_MEM {
+                        let drop_n = hist.len() - MAX_STANDBY_HISTORY_IN_MEM;
+                        hist.drain(0..drop_n);
+                    }
                     let mut st = shared.status.lock().unwrap_or_else(|e| e.into_inner());
                     st.writer_id = batch.writer_id;
                     st.writer_epoch = batch.writer_epoch;
@@ -888,7 +988,7 @@ fn run_follower_session(
             }
             ReplFrame::Ping => {}
             ReplFrame::Bye => return Ok(()),
-            ReplFrame::Hello(_) | ReplFrame::Ack(_) | ReplFrame::Welcome(_) => {
+            ReplFrame::Auth { .. } | ReplFrame::Hello(_) | ReplFrame::Ack(_) | ReplFrame::Welcome(_) => {
                 return Err(protocol_err("unexpected client frame received from primary"));
             }
         }

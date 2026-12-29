@@ -7,21 +7,23 @@
 //! - RFC 2104 / RFC 4231 HMAC-SHA256 + branchless constant-time comparison ([`ct_eq`])
 //! - PBKDF2-HMAC-SHA256 (RFC 2898 / RFC 6070 PRF construction; RFC 7914 §11 vectors)
 //! - Domain-separated `enc_key` and `mac_key` derived from `(master_key, db_uuid)` via SHA-256
-//! - Per-page `(db_uuid, page_id)` Encrypt-then-MAC (`ciphertext || tag`, 32-byte tag appended)
+//! - Per-write fresh CSPRNG nonce Encrypt-then-MAC (`nonce || ciphertext || tag`, 12-byte nonce
+//!   prepended and 32-byte HMAC-SHA256 tag appended)
 //!
 //! Offset mapping in [`EncryptedVfs`]:
 //! - Superblock slots `[0, 8192)` remain unencrypted for crash recovery and feature gating. When
 //!   a valid superblock slot is written through `EncryptedVfs`, `FEATURE_ENCRYPTED_PAGES` is set
 //!   and the CRC32C trailer is resealed.
 //! - Data pages at logical offset `>= 8192` map bijectively:
-//!   `logical_offset = 8192 + idx * page_size` <-> `physical_offset = 8192 + idx * (page_size + 32)`.
+//!   `logical_offset = 8192 + idx * page_size` <->
+//!   `physical_offset = 8192 + idx * (page_size + PAGE_BLOCK_OVERHEAD)`.
 
 use super::file_io::{FileIo, LockMode};
 use super::vfs::{OpenMode, Vfs};
 use crate::format::consts::{
     FEATURE_ENCRYPTED_PAGES, PAGES_OFFSET, SUPERBLOCK_SLOT_SIZE, is_valid_page_size, slot_offset,
 };
-use crate::format::superblock::{SlotStatus, Superblock, choose_slot};
+use crate::format::superblock::{SlotStatus, Superblock, choose_slot, fill_os_random};
 use pgarbor_common::DatabaseUuid;
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -37,6 +39,8 @@ pub const ENCRYPTION_KEY_LEN: usize = 32;
 pub const PAGE_NONCE_LEN: usize = 12;
 /// Length in bytes of the per-page HMAC-SHA256 authentication tag appended to each page block.
 pub const PAGE_MAC_LEN: usize = 32;
+/// Total per-page physical overhead (`PAGE_NONCE_LEN + PAGE_MAC_LEN`).
+pub const PAGE_BLOCK_OVERHEAD: usize = PAGE_NONCE_LEN + PAGE_MAC_LEN;
 /// Default PBKDF2-HMAC-SHA256 iteration count for passphrase-derived keys.
 pub const DEFAULT_PBKDF2_ITERATIONS: u32 = 100_000;
 
@@ -46,7 +50,7 @@ const CHACHA20_INITIAL_COUNTER: u32 = 1;
 const ENC_KEY_DOMAIN: &[u8] = b"PGARBOR-ENC-V1\0";
 const MAC_KEY_DOMAIN: &[u8] = b"PGARBOR-MAC-V1\0";
 const NONCE_DOMAIN: &[u8] = b"PGARBOR-NONCE-V1\0";
-const TAG_DOMAIN: &[u8] = b"PGARBOR-TAG-V1\0";
+const TAG_DOMAIN: &[u8] = b"PGARBOR-TAG-V2\0";
 
 /// Errors produced by encryption primitives or [`EncryptedVfs`] validation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +64,7 @@ pub enum EncryptedPageError {
     AuthenticationFailed { page_id: u64 },
     InvalidSuperblock(String),
     OffsetOverflow,
+    RngFailed(String),
 }
 
 impl fmt::Display for EncryptedPageError {
@@ -90,6 +95,7 @@ impl fmt::Display for EncryptedPageError {
                 write!(f, "invalid superblock in encrypted file: {msg}")
             }
             EncryptedPageError::OffsetOverflow => write!(f, "encrypted file offset overflow"),
+            EncryptedPageError::RngFailed(msg) => write!(f, "failed to generate cryptographic nonce: {msg}"),
         }
     }
 }
@@ -108,6 +114,7 @@ impl From<EncryptedPageError> for io::Error {
             | EncryptedPageError::TruncatedPage { .. }
             | EncryptedPageError::AuthenticationFailed { .. }
             | EncryptedPageError::InvalidSuperblock(_) => io::ErrorKind::InvalidData,
+            EncryptedPageError::RngFailed(_) => io::ErrorKind::Other,
         };
         io::Error::new(kind, err)
     }
@@ -176,9 +183,9 @@ impl EncryptionKey {
         salt: &[u8],
         iterations: u32,
     ) -> Result<Self, EncryptedPageError> {
-        let mut out = [0u8; ENCRYPTION_KEY_LEN];
-        pbkdf2_hmac_sha256(passphrase, salt, iterations, &mut out)?;
-        Ok(Self(out))
+        let mut out = KeyMaterial([0u8; ENCRYPTION_KEY_LEN]);
+        pbkdf2_hmac_sha256(passphrase, salt, iterations, &mut out.0)?;
+        Ok(Self(out.0))
     }
 
     /// Derive a 32-byte master key using PBKDF2-HMAC-SHA256 with [`DEFAULT_PBKDF2_ITERATIONS`].
@@ -386,36 +393,40 @@ pub fn pbkdf2_hmac_sha256(
     let mut base_outer = Sha256::new();
     base_outer.update(opad.0);
 
-    let mut u = [0u8; ENCRYPTION_KEY_LEN];
-    let mut t = [0u8; ENCRYPTION_KEY_LEN];
+    let mut first = KeyMaterial([0u8; ENCRYPTION_KEY_LEN]);
+    let mut mid = KeyMaterial([0u8; ENCRYPTION_KEY_LEN]);
+    let mut u = KeyMaterial([0u8; ENCRYPTION_KEY_LEN]);
+    let mut t = KeyMaterial([0u8; ENCRYPTION_KEY_LEN]);
     for (block_idx, chunk) in out.chunks_mut(ENCRYPTION_KEY_LEN).enumerate() {
         let block_num = u32::try_from(block_idx + 1)
             .map_err(|_| EncryptedPageError::InvalidParameters("PBKDF2 output too large"))?;
         let mut inner = base_inner.clone();
         inner.update(salt);
         inner.update(block_num.to_be_bytes());
-        let first: [u8; ENCRYPTION_KEY_LEN] = inner.finalize().into();
+        first.0 = inner.finalize().into();
 
         let mut outer = base_outer.clone();
-        outer.update(first);
-        u = outer.finalize().into();
-        t = u;
+        outer.update(first.0);
+        u.0 = outer.finalize().into();
+        t.0 = u.0;
 
         for _ in 1..iterations {
             let mut inner = base_inner.clone();
-            inner.update(u);
-            let mid: [u8; ENCRYPTION_KEY_LEN] = inner.finalize().into();
+            inner.update(u.0);
+            mid.0 = inner.finalize().into();
             let mut outer = base_outer.clone();
-            outer.update(mid);
-            u = outer.finalize().into();
-            for (acc, &next) in t.iter_mut().zip(u.iter()) {
+            outer.update(mid.0);
+            u.0 = outer.finalize().into();
+            for (acc, &next) in t.0.iter_mut().zip(u.0.iter()) {
                 *acc ^= next;
             }
         }
-        chunk.copy_from_slice(&t[..chunk.len()]);
+        chunk.copy_from_slice(&t.0[..chunk.len()]);
     }
-    zeroize_bytes(&mut u);
-    zeroize_bytes(&mut t);
+    // Overwrite cloned HMAC base hashers' internal state before returning.
+    base_inner.reset();
+    base_outer.reset();
+    compiler_fence(Ordering::SeqCst);
     Ok(())
 }
 
@@ -439,7 +450,29 @@ pub fn derive_file_keys(
     (enc_key, mac_key)
 }
 
-/// Derive the 12-byte RFC 8439 ChaCha20 nonce for `(db_uuid, page_id)`.
+fn derive_file_key_material(
+    master_key: &EncryptionKey,
+    db_uuid: DatabaseUuid,
+) -> (KeyMaterial, KeyMaterial) {
+    let (mut enc, mut mac) = derive_file_keys(master_key, db_uuid);
+    let enc_m = KeyMaterial(enc);
+    let mac_m = KeyMaterial(mac);
+    zeroize_bytes(&mut enc);
+    zeroize_bytes(&mut mac);
+    (enc_m, mac_m)
+}
+
+/// Generate a fresh CSPRNG 12-byte RFC 8439 ChaCha20 nonce for each physical page write.
+fn random_page_nonce() -> Result<[u8; PAGE_NONCE_LEN], EncryptedPageError> {
+    let mut nonce = [0u8; PAGE_NONCE_LEN];
+    fill_os_random(&mut nonce).map_err(|e| EncryptedPageError::RngFailed(e.to_string()))?;
+    Ok(nonce)
+}
+
+/// Legacy deterministic nonce derivation for `(db_uuid, page_id)`.
+#[deprecated(
+    note = "deterministic nonces cause ChaCha20 nonce reuse across rewrites, spills, and compactions; encrypt_page_block uses a fresh CSPRNG nonce per write"
+)]
 pub fn derive_page_nonce(db_uuid: DatabaseUuid, page_id: u64) -> [u8; PAGE_NONCE_LEN] {
     let mut h = Sha256::new();
     h.update(NONCE_DOMAIN);
@@ -455,14 +488,16 @@ fn compute_page_tag(
     mac_key: &[u8; ENCRYPTION_KEY_LEN],
     db_uuid: DatabaseUuid,
     page_id: u64,
+    nonce: &[u8; PAGE_NONCE_LEN],
     ciphertext: &[u8],
 ) -> [u8; PAGE_MAC_LEN] {
     let page_le = page_id.to_le_bytes();
-    hmac_sha256_parts(mac_key, &[TAG_DOMAIN, &db_uuid.0, &page_le, ciphertext])
+    hmac_sha256_parts(mac_key, &[TAG_DOMAIN, &db_uuid.0, &page_le, nonce, ciphertext])
 }
 
-/// Encrypt a single plaintext page and append its 32-byte HMAC-SHA256 tag into `out`
-/// (`out.len()` must equal `plaintext.len() + PAGE_MAC_LEN`).
+/// Encrypt a single plaintext page using a fresh CSPRNG nonce and write
+/// `nonce || ciphertext || tag` into `out` (`out.len()` must equal
+/// `plaintext.len() + PAGE_BLOCK_OVERHEAD`).
 pub fn encrypt_page_block(
     enc_key: &[u8; ENCRYPTION_KEY_LEN],
     mac_key: &[u8; ENCRYPTION_KEY_LEN],
@@ -473,22 +508,25 @@ pub fn encrypt_page_block(
 ) -> Result<(), EncryptedPageError> {
     let expected = plaintext
         .len()
-        .checked_add(PAGE_MAC_LEN)
+        .checked_add(PAGE_BLOCK_OVERHEAD)
         .ok_or(EncryptedPageError::OffsetOverflow)?;
     if out.len() != expected {
         return Err(EncryptedPageError::InvalidParameters("output block size mismatch"));
     }
-    let (ciphertext, tag_slot) = out.split_at_mut(plaintext.len());
+    let nonce = random_page_nonce()?;
+    let (nonce_slot, rest) = out.split_at_mut(PAGE_NONCE_LEN);
+    let (ciphertext, tag_slot) = rest.split_at_mut(plaintext.len());
+    nonce_slot.copy_from_slice(&nonce);
     ciphertext.copy_from_slice(plaintext);
-    let nonce = derive_page_nonce(db_uuid, page_id);
     chacha20_xor(enc_key, CHACHA20_INITIAL_COUNTER, &nonce, ciphertext)?;
-    let tag = compute_page_tag(mac_key, db_uuid, page_id, ciphertext);
+    let tag = compute_page_tag(mac_key, db_uuid, page_id, &nonce, ciphertext);
     tag_slot.copy_from_slice(&tag);
     Ok(())
 }
 
-/// Verify the 32-byte HMAC-SHA256 tag in constant time before decrypting `block` into `out`
-/// (`block.len()` must equal `out.len() + PAGE_MAC_LEN`). On failure, `out` is zeroized.
+/// Verify the 32-byte HMAC-SHA256 tag (covering `db_uuid`, `page_id`, `nonce`, and `ciphertext`)
+/// in constant time before decrypting `block` into `out` (`block.len()` must equal
+/// `out.len() + PAGE_BLOCK_OVERHEAD`). On failure, `out` is zeroized.
 pub fn decrypt_page_block(
     enc_key: &[u8; ENCRYPTION_KEY_LEN],
     mac_key: &[u8; ENCRYPTION_KEY_LEN],
@@ -499,7 +537,7 @@ pub fn decrypt_page_block(
 ) -> Result<(), EncryptedPageError> {
     let expected = out
         .len()
-        .checked_add(PAGE_MAC_LEN)
+        .checked_add(PAGE_BLOCK_OVERHEAD)
         .ok_or(EncryptedPageError::OffsetOverflow)?;
     if block.len() != expected {
         zeroize_bytes(out);
@@ -509,14 +547,16 @@ pub fn decrypt_page_block(
             actual: block.len(),
         });
     }
-    let (ciphertext, stored_tag) = block.split_at(out.len());
-    let expected_tag = compute_page_tag(mac_key, db_uuid, page_id, ciphertext);
+    let (nonce_slice, rest) = block.split_at(PAGE_NONCE_LEN);
+    let mut nonce = [0u8; PAGE_NONCE_LEN];
+    nonce.copy_from_slice(nonce_slice);
+    let (ciphertext, stored_tag) = rest.split_at(out.len());
+    let expected_tag = compute_page_tag(mac_key, db_uuid, page_id, &nonce, ciphertext);
     if !ct_eq(stored_tag, &expected_tag) {
         zeroize_bytes(out);
         return Err(EncryptedPageError::AuthenticationFailed { page_id });
     }
     out.copy_from_slice(ciphertext);
-    let nonce = derive_page_nonce(db_uuid, page_id);
     if let Err(err) = chacha20_xor(enc_key, CHACHA20_INITIAL_COUNTER, &nonce, out) {
         zeroize_bytes(out);
         return Err(err);
@@ -524,11 +564,11 @@ pub fn decrypt_page_block(
     Ok(())
 }
 
-/// Physical byte length of one encrypted page block (`page_size + PAGE_MAC_LEN`).
+/// Physical byte length of one encrypted page block (`page_size + PAGE_BLOCK_OVERHEAD`).
 #[inline]
 fn physical_page_size(page_size: u32) -> Result<u64, EncryptedPageError> {
     u64::from(page_size)
-        .checked_add(PAGE_MAC_LEN as u64)
+        .checked_add(PAGE_BLOCK_OVERHEAD as u64)
         .ok_or(EncryptedPageError::OffsetOverflow)
 }
 
@@ -559,9 +599,10 @@ pub fn logical_to_physical_len(logical_len: u64, page_size: u32) -> Result<u64, 
 
 /// Convert a physical file length to its logical file length.
 ///
-/// Partial trailing blocks (`0 < rem < page_size + PAGE_MAC_LEN`) clamp to `rem.min(page_size - 1)`
-/// so a truncated MAC tag remains strictly shorter than `committed_len` while an uncommitted tail
-/// beyond `committed_len` stays visible for recovery truncation.
+/// Partial trailing blocks (`0 < rem < page_size + PAGE_BLOCK_OVERHEAD`) clamp to
+/// `rem.min(page_size - 1)` so a truncated nonce/MAC block remains strictly shorter than
+/// `committed_len` while an uncommitted tail beyond `committed_len` stays visible for recovery
+/// truncation.
 pub fn physical_to_logical_len(physical_len: u64, page_size: u32) -> Result<u64, EncryptedPageError> {
     if !is_valid_page_size(page_size) {
         return Err(EncryptedPageError::InvalidParameters("invalid page size"));
@@ -596,13 +637,8 @@ struct DerivedFileState {
 
 impl DerivedFileState {
     fn derive(master_key: &EncryptionKey, db_uuid: DatabaseUuid, page_size: u32) -> Self {
-        let (enc, mac) = derive_file_keys(master_key, db_uuid);
-        Self {
-            db_uuid,
-            page_size,
-            enc_key: KeyMaterial(enc),
-            mac_key: KeyMaterial(mac),
-        }
+        let (enc_key, mac_key) = derive_file_key_material(master_key, db_uuid);
+        Self { db_uuid, page_size, enc_key, mac_key }
     }
 }
 
@@ -743,7 +779,7 @@ impl EncryptedFile {
         let ps_u32 = state.page_size;
         let ps = ps_u32 as usize;
         let phys_ps = ps
-            .checked_add(PAGE_MAC_LEN)
+            .checked_add(PAGE_BLOCK_OVERHEAD)
             .ok_or_else(|| io::Error::from(EncryptedPageError::OffsetOverflow))?;
         let phys_ps_u64 = phys_ps as u64;
 
@@ -804,7 +840,7 @@ impl EncryptedFile {
         let ps_u32 = state.page_size;
         let ps = ps_u32 as usize;
         let phys_ps = ps
-            .checked_add(PAGE_MAC_LEN)
+            .checked_add(PAGE_BLOCK_OVERHEAD)
             .ok_or_else(|| io::Error::from(EncryptedPageError::OffsetOverflow))?;
         let rel = offset - PAGES_OFFSET;
         if rel % ps as u64 != 0 || buf.len() % ps != 0 {
@@ -890,8 +926,35 @@ impl FileIo for EncryptedFile {
             return self.write_data_region(offset, buf);
         }
         let prefix_len = (PAGES_OFFSET - offset) as usize;
-        // Validate data-region alignment before mutating the superblock area.
-        let state = self.ensure_meta(false)?;
+        // Resolve crypto identity from cached meta, from a valid superblock inside `buf[..prefix_len]`
+        // (for brand-new files), or from disk, and validate data-region alignment BEFORE mutating.
+        let cached = self.meta.read().map_err(|_| meta_lock_err())?.clone();
+        let state = match cached {
+            Some(m) => m,
+            None => {
+                let slot_size = SUPERBLOCK_SLOT_SIZE as u64;
+                let mut from_buf: Option<(DatabaseUuid, u32)> = None;
+                if offset % slot_size == 0 && (prefix_len as u64) % slot_size == 0 {
+                    for s in 0..(prefix_len / SUPERBLOCK_SLOT_SIZE) {
+                        let start = s * SUPERBLOCK_SLOT_SIZE;
+                        if let Ok(SlotStatus::Valid(sb)) =
+                            Superblock::decode(&buf[start..start + SUPERBLOCK_SLOT_SIZE])
+                        {
+                            if let Some((prev_uuid, prev_ps)) = from_buf
+                                && (prev_uuid != sb.db_uuid || prev_ps != sb.page_size)
+                            {
+                                return Err(EncryptedPageError::IdentityMismatch.into());
+                            }
+                            from_buf = Some((sb.db_uuid, sb.page_size));
+                        }
+                    }
+                }
+                match from_buf {
+                    Some((uuid, ps)) => DerivedFileState::derive(&self.key, uuid, ps),
+                    None => self.ensure_meta(false)?,
+                }
+            }
+        };
         let suffix_len = buf.len() - prefix_len;
         if suffix_len % state.page_size as usize != 0 {
             return Err(EncryptedPageError::UnalignedAccess {
@@ -1240,7 +1303,7 @@ mod tests {
         let raw = mem.read_bytes(path).expect("raw bytes");
         assert_eq!(
             raw.len() as u64,
-            PAGES_OFFSET + page_count * (4096 + PAGE_MAC_LEN as u64)
+            PAGES_OFFSET + page_count * (4096 + PAGE_BLOCK_OVERHEAD as u64)
         );
         for needle in [secret_key.as_slice(), secret_val.as_slice(), b"PGAp"] {
             assert!(
@@ -1323,15 +1386,21 @@ mod tests {
         let err = Container::open_with(bad_vfs, path, &oopts).expect_err("wrong key must fail");
         assert!(err.message.contains("authentication") || err.detail.as_deref().unwrap_or("").contains("authentication"));
 
-        // 1-bit flip in ciphertext (first byte of page 1).
+        // 1-bit flip in nonce (first byte of page 1).
+        let mut flipped_nonce = original.clone();
+        flipped_nonce[PAGES_OFFSET as usize] ^= 0x01;
+        mem.write_bytes(path, flipped_nonce);
+        assert!(Container::open_with(good_vfs.clone(), path, &oopts).is_err());
+
+        // 1-bit flip in ciphertext (first byte after nonce in page 1).
         let mut flipped_ct = original.clone();
-        flipped_ct[PAGES_OFFSET as usize] ^= 0x01;
+        flipped_ct[PAGES_OFFSET as usize + PAGE_NONCE_LEN] ^= 0x01;
         mem.write_bytes(path, flipped_ct);
         assert!(Container::open_with(good_vfs.clone(), path, &oopts).is_err());
 
         // 1-bit flip in MAC tag (last byte of page 1's 32-byte tag).
         let mut flipped_tag = original.clone();
-        let tag_last = PAGES_OFFSET as usize + 4096 + PAGE_MAC_LEN - 1;
+        let tag_last = PAGES_OFFSET as usize + 4096 + PAGE_BLOCK_OVERHEAD - 1;
         flipped_tag[tag_last] ^= 0x80;
         mem.write_bytes(path, flipped_tag);
         assert!(Container::open_with(good_vfs.clone(), path, &oopts).is_err());
@@ -1442,7 +1511,7 @@ mod tests {
 
         // Swap encrypted physical blocks of page 1 and page 2 -> page_id binding rejects both.
         let mut raw = mem.read_bytes(path).expect("raw");
-        let phys_ps = 4096 + PAGE_MAC_LEN;
+        let phys_ps = 4096 + PAGE_BLOCK_OVERHEAD;
         let off1 = PAGES_OFFSET as usize;
         let off2 = off1 + phys_ps;
         let b1 = raw[off1..off1 + phys_ps].to_vec();
@@ -1598,5 +1667,62 @@ mod tests {
         assert_eq!(exp_reopened.snapshot().directory().get(b"live").expect("get"), Some(secret.to_vec()));
         assert_eq!(exp_reopened.snapshot().directory().get(b"dead").expect("get"), Some(b"overwritten".to_vec()));
         exp_reopened.close().expect("close exported");
+    }
+
+    #[test]
+    fn fresh_csprng_nonce_prevents_reuse_across_rewrites_and_compaction() {
+        let key = EncryptionKey::from_raw([0x88u8; 32]);
+        let uuid = DatabaseUuid([0x12u8; 16]);
+        let (enc, mac) = derive_file_key_material(&key, uuid);
+        let p1 = vec![0x41u8; 4096];
+        let p2 = vec![0x42u8; 4096];
+        let mut b1 = vec![0u8; 4096 + PAGE_BLOCK_OVERHEAD];
+        let mut b2 = vec![0u8; 4096 + PAGE_BLOCK_OVERHEAD];
+        let mut b3 = vec![0u8; 4096 + PAGE_BLOCK_OVERHEAD];
+
+        encrypt_page_block(enc.as_bytes(), mac.as_bytes(), uuid, 1, &p1, &mut b1).expect("enc1");
+        encrypt_page_block(enc.as_bytes(), mac.as_bytes(), uuid, 1, &p1, &mut b2).expect("enc2");
+        encrypt_page_block(enc.as_bytes(), mac.as_bytes(), uuid, 1, &p2, &mut b3).expect("enc3");
+
+        assert_ne!(&b1[..PAGE_NONCE_LEN], &b2[..PAGE_NONCE_LEN]);
+        assert_ne!(&b1[..PAGE_NONCE_LEN], &b3[..PAGE_NONCE_LEN]);
+        assert_ne!(
+            &b1[PAGE_NONCE_LEN..PAGE_NONCE_LEN + 4096],
+            &b2[PAGE_NONCE_LEN..PAGE_NONCE_LEN + 4096]
+        );
+
+        let mut out = vec![0u8; 4096];
+        decrypt_page_block(enc.as_bytes(), mac.as_bytes(), uuid, 1, &b1, &mut out).expect("dec1");
+        assert_eq!(out, p1);
+        decrypt_page_block(enc.as_bytes(), mac.as_bytes(), uuid, 1, &b3, &mut out).expect("dec3");
+        assert_eq!(out, p2);
+
+        // Tampering with the nonce alone must fail authentication and zeroize output.
+        b1[0] ^= 0x01;
+        out.fill(0xFF);
+        assert_eq!(
+            decrypt_page_block(enc.as_bytes(), mac.as_bytes(), uuid, 1, &b1, &mut out),
+            Err(EncryptedPageError::AuthenticationFailed { page_id: 1 })
+        );
+        assert!(out.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn write_at_spanning_pages_offset_works_on_new_file() {
+        let mem = MemVfs::new();
+        let key = EncryptionKey::from_raw([0x99u8; 32]);
+        let path = Path::new("/span.pga");
+        let vfs = Arc::new(EncryptedVfs::new(mem, key));
+        let f = vfs.open(path, OpenMode::CreateNew).expect("create");
+        let sb = Superblock::new_empty(4096, DatabaseUuid([0xABu8; 16]), 456);
+        let mut combined = sb.encode().expect("encode");
+        combined.resize(PAGES_OFFSET as usize, 0);
+        let page1 = vec![0x5Au8; 4096];
+        combined.extend_from_slice(&page1);
+        assert_eq!(f.write_at(0, &combined).expect("spanning write"), combined.len());
+
+        let mut got = vec![0u8; 4096];
+        assert_eq!(f.read_at(PAGES_OFFSET, &mut got).expect("read p1"), 4096);
+        assert_eq!(got, page1);
     }
 }

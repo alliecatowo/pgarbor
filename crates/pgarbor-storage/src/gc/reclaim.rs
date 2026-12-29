@@ -458,12 +458,18 @@ impl ReclaimCoordinator {
 }
 
 /// Safely probe whether the container's filesystem supports hole punching by creating, punching,
-/// and removing a temporary sibling file. Never touches the live `.pga` file.
+/// and removing a unique temporary sibling file. Never touches the live `.pga` file.
 pub fn probe_punch_hole(container: &Container) -> bool {
     let vfs = container.vfs();
+    if vfs.is_encrypted() {
+        return false;
+    }
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
     let ps = container.page_size();
-    let probe_path = sibling_path(container.path(), PUNCH_PROBE_SUFFIX);
-    let file = match vfs.open(&probe_path, OpenMode::CreateTruncate) {
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_suffix = format!(".punch-probe-{}-{seq}.tmp", pgarbor_common::time::process_id());
+    let probe_path = sibling_path(container.path(), &probe_suffix);
+    let file = match vfs.open(&probe_path, OpenMode::CreateNew) {
         Ok(f) => f,
         Err(_) => return false,
     };
@@ -744,13 +750,19 @@ pub fn reclaim_punch(
         });
     }
 
-    if container.is_read_only() {
-        return Err(error::read_only(container.path()));
-    }
+    container.inner.check_writable()?;
 
-    // Fail closed: never punch holes in a file whose superblock lacks FEATURE_HISTORY_RECLAIM,
-    // or an older binary could open it without understanding sparse holes.
-    if (snap.superblock().feature_flags & FEATURE_HISTORY_RECLAIM) == 0 {
+    // Fail closed: never punch holes in a file whose DURABLE superblock lacks
+    // FEATURE_HISTORY_RECLAIM, or an older/recovering binary could open it without understanding
+    // sparse holes.
+    let durable_flags = container
+        .inner
+        .meta
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .durable_sb
+        .feature_flags;
+    if (durable_flags & FEATURE_HISTORY_RECLAIM) == 0 {
         return Err(PgError::new(
             SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "cannot punch holes before FEATURE_HISTORY_RECLAIM is durably set in the superblock",
@@ -1094,5 +1106,31 @@ mod tests {
         assert!(!rep.punch_supported);
         assert_eq!(rep.punched_pages, 0);
         assert_eq!(rep.skipped_reason.as_deref(), Some("hole punching unsupported"));
+    }
+
+    #[test]
+    fn punch_checks_durable_feature_bit_not_deferred_in_memory_sb() {
+        let (_vfs, c) = mk();
+        let resolver = PrefixU64Roots::new(b"R");
+        let coord = ReclaimCoordinator::new();
+        // Durable commits lack FEATURE_HISTORY_RECLAIM.
+        let _r1 = commit_kv(&c, b"k", b"v1", false);
+        let _r2 = commit_kv(&c, b"k", b"v2", false);
+        // Deferred commit sets FEATURE_HISTORY_RECLAIM only in memory.
+        {
+            let mut w = c.begin_write().unwrap();
+            let nr = w.put(w.directory_root(), b"k", b"v3").unwrap().root;
+            w.set_directory_root(nr);
+            w.require_feature(FEATURE_HISTORY_RECLAIM);
+            w.commit_deferred().unwrap();
+        }
+        reclaim_mark(&c, &resolver, &coord, 0, 0).unwrap();
+        let cfg = ReclaimConfig { mode: ReclaimMode::Punch, ..Default::default() };
+        let err = reclaim_punch(&c, &coord, &cfg, RECLAIM_GRACE_US).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE);
+        // Once durably flushed, punching is allowed.
+        c.flush_durable().unwrap();
+        let rep = reclaim_punch(&c, &coord, &cfg, RECLAIM_GRACE_US).unwrap();
+        assert!(rep.skipped_reason.is_none());
     }
 }

@@ -186,12 +186,18 @@ impl FileIo for OsFile {
             let fp_length = libc::off_t::try_from(len)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole length out of range"))?;
             let mut arg = libc::fpunchhole_t { fp_flags: 0, reserved: 0, fp_offset, fp_length };
-            // SAFETY: valid open fd and initialized fpunchhole_t pointer for the duration of fcntl.
-            let rc = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_PUNCHHOLE, &mut arg) };
-            if rc == -1 {
-                return Err(io::Error::last_os_error());
+            loop {
+                // SAFETY: valid open fd and initialized fpunchhole_t pointer for the duration of fcntl.
+                let rc = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_PUNCHHOLE, &mut arg) };
+                if rc != -1 {
+                    return Ok(());
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
-            Ok(())
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -200,19 +206,25 @@ impl FileIo for OsFile {
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole offset out of range"))?;
             let length = libc::off_t::try_from(len)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole length out of range"))?;
-            // SAFETY: valid open fd; FALLOC_FL_KEEP_SIZE preserves logical file size.
-            let rc = unsafe {
-                libc::fallocate(
-                    self.file.as_raw_fd(),
-                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                    off,
-                    length,
-                )
-            };
-            if rc == -1 {
-                return Err(io::Error::last_os_error());
+            loop {
+                // SAFETY: valid open fd; FALLOC_FL_KEEP_SIZE preserves logical file size.
+                let rc = unsafe {
+                    libc::fallocate(
+                        self.file.as_raw_fd(),
+                        libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                        off,
+                        length,
+                    )
+                };
+                if rc != -1 {
+                    return Ok(());
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
-            Ok(())
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
         {

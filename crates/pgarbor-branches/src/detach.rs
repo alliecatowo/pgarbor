@@ -109,7 +109,9 @@ pub fn detach_branch(container: &Container, branch: &BranchRef, dest: &Path, opt
     if opts.strategy == DetachStrategy::Copy {
         return export::export_branch(container, branch, dest, opts);
     }
-    let pre = if !opts.include_statistics {
+    let pre = if container.vfs().is_encrypted() {
+        Some("reflink cloning is unsupported on encrypted databases".to_string())
+    } else if !opts.include_statistics {
         Some("copy export is used to exclude planner statistics samples".to_string())
     } else if !opts.os_filesystem {
         Some("the database is not on the operating system file system".to_string())
@@ -143,6 +145,9 @@ pub fn reflink_detach(
     dest: &Path,
     opts: &DetachOptions,
 ) -> Result<std::result::Result<DetachReport, String>> {
+    if container.vfs().is_encrypted() {
+        return Ok(Err("reflink cloning is unsupported on encrypted databases".to_string()));
+    }
     if !opts.include_statistics {
         return Ok(Err("reflink cloning cannot drop planner statistics samples".to_string()));
     }
@@ -162,8 +167,18 @@ pub fn reflink_detach(
     let _publication = export::PublicationGuard::acquire(&vfs, dest)?;
     export::remove_stale_temp(&vfs, &temp)?;
 
-    // 2. Barrier: the writer lock keeps commits and spills out while the clone is taken.
+    // 2. Barrier: the writer lock keeps commits and spills out while the clone is taken;
+    // flush any deferred commits so the cloned file bytes match the snapshot superblock.
     let barrier = if container.is_read_only() { None } else { Some(container.begin_write()?) };
+    if !container.is_read_only() {
+        container.flush_durable()?;
+    }
+    if container.has_pending_durable() {
+        if let Some(w) = barrier {
+            w.abort();
+        }
+        return Ok(Err("reflink cloning cannot proceed while deferred commits remain unflushed".to_string()));
+    }
     let snap = container.snapshot();
     let rec = directory::resolve(&snap.directory(), branch)?;
 
