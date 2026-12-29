@@ -756,15 +756,13 @@ pub fn changed_keys(a: &TreeSnapshot, b: &TreeSnapshot, lower: &[u8], upper: Opt
 }
 
 type ValueEq<'a> = &'a (dyn Fn(&[u8], &LeafValue, &LeafValue) -> Result<bool> + 'a);
-
 /// Merge two cursors in key order and hand every difference to `emit`, until it returns false.
 /// `shared_pages`: a page id means the same page in both trees, so that common subtrees are skipped unread.
 fn walk(
     mut ca: Cursor<'_>,
     mut cb: Cursor<'_>,
     shared_pages: bool,
-    same: ValueEq<'_>,
-    emit: &mut dyn FnMut(&[u8], Change) -> bool,
+    same: ValueEq<'_>, emit: &mut dyn FnMut(&[u8], Change) -> bool,
 ) -> Result<()> {
     loop {
         ca.settle();

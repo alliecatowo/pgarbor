@@ -182,10 +182,7 @@ impl MicroWal {
 
     fn reject_encrypted(vfs: &dyn Vfs, feature_flags: u64) -> Result<()> {
         if vfs.is_encrypted() || (feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
-            return Err(PgError::unimplemented(
-                "STORAGE-WAL-ENC",
-                "micro-WAL does not support encrypted containers",
-            ));
+            return Err(wal_enc_error());
         }
         Ok(())
     }
@@ -514,6 +511,13 @@ fn decode_entries(
     Ok(out)
 }
 
+fn wal_enc_error() -> PgError {
+    PgError::unimplemented(
+        "STORAGE-WAL-ENC",
+        "micro-WAL does not support encrypted containers",
+    )
+}
+
 fn validate_frame_meta(commit_seq: CommitSeq, directory_root: PageId, page_count: u64, feature_flags: u64) -> Result<()> {
     if commit_seq.0 == 0 || commit_seq.0 == u64::MAX {
         return Err(PgError::internal(format!("invalid WAL commit_seq {}", commit_seq.0)));
@@ -522,10 +526,7 @@ fn validate_frame_meta(commit_seq: CommitSeq, directory_root: PageId, page_count
         return Err(PgError::internal(format!("WAL directory_root {} beyond page_count {page_count}", directory_root.0)));
     }
     if (feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
-        return Err(PgError::unimplemented(
-            "STORAGE-WAL-ENC",
-            "micro-WAL does not support encrypted containers",
-        ));
+        return Err(wal_enc_error());
     }
     let unknown = feature_flags & FEATURE_REQUIRED_MASK & !KNOWN_FEATURES;
     if unknown != 0 {

@@ -590,15 +590,7 @@ pub fn check_archive_command(cmd: &str) -> Result<()> {
                 continue;
             }
             if let Some(tool) = match_refused_tool(&base) {
-                return Err(PgError::unimplemented(
-                    "ARC-01",
-                    format!(
-                        "PostgreSQL physical archive tool \"{tool}\" is not supported in archive_command"
-                    ),
-                )
-                .with_hint(
-                    "PGArbor uses page-tail .pgarc archive segments. Use `pgarbor archive` instead.",
-                ));
+                return Err(arc_refused_tool_error(tool));
             }
             break;
         }
@@ -607,19 +599,19 @@ pub fn check_archive_command(cmd: &str) -> Result<()> {
             let unquoted = strip_quotes(tok);
             let base = basename_lower(unquoted);
             if let Some(tool) = match_refused_tool(&base) {
-                return Err(PgError::unimplemented(
-                    "ARC-01",
-                    format!(
-                        "PostgreSQL physical archive tool \"{tool}\" is not supported in archive_command"
-                    ),
-                )
-                .with_hint(
-                    "PGArbor uses page-tail .pgarc archive segments. Use `pgarbor archive` instead.",
-                ));
+                return Err(arc_refused_tool_error(tool));
             }
         }
     }
     Ok(())
+}
+
+fn arc_refused_tool_error(tool: &str) -> PgError {
+    PgError::unimplemented(
+        "ARC-01",
+        format!("PostgreSQL physical archive tool \"{tool}\" is not supported in archive_command"),
+    )
+    .with_hint("PGArbor uses page-tail .pgarc archive segments. Use `pgarbor archive` instead.")
 }
 
 fn match_refused_tool(name: &str) -> Option<&'static str> {
