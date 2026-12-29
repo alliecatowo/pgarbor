@@ -21,7 +21,7 @@
 //! COPY messages a later statement writes during execution follow the earlier results.
 use pgarbor::{ColumnInfo, Datum, PgError, Session, Severity, StatementOutput, StatementResult};
 use pgarbor_types::oids;
-use pgarbor_types::text::encoding::{TextCodec, UTF8};
+use pgarbor_types::text::encoding::{has_raw_bytes, TextCodec, UTF8};
 
 use crate::buf::MsgWriter;
 use crate::consts::{B_COMMAND_COMPLETE, B_DATA_ROW, B_ROW_DESCRIPTION};
@@ -78,7 +78,7 @@ fn matches_plain_scalar(oid: u32, d: &Datum) -> bool {
         (oids::INT2, Datum::Int2(_)) => true,
         (oids::INT4, Datum::Int4(_)) => true,
         (oids::INT8, Datum::Int8(_)) => true,
-        (oids::TEXT, Datum::Text(s)) => s.len() <= i32::MAX as usize,
+        (oids::TEXT, Datum::Text(s)) => s.len() <= i32::MAX as usize && !has_raw_bytes(s),
         _ => false,
     }
 }
@@ -467,6 +467,33 @@ mod tests {
         encode_backend(&Backend::CommandComplete { tag: "SELECT 2".to_string() }, TextCodec::default(), &mut expected)
             .ok();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn direct_simple_rows_declines_raw_byte_escaped_text() {
+        let escaped = pgarbor_types::text::encoding::encode_raw_bytes(b"caf\xc3\x00");
+        let output = StatementOutput {
+            earlier: Vec::new(),
+            result: StatementResult::Rows {
+                columns: vec![ColumnInfo {
+                    record_shape: -1,
+                    name: "s".to_string(),
+                    type_oid: oids::TEXT,
+                    type_mod: -1,
+                    type_len: -1,
+                    table_oid: 0,
+                    column_attnum: 0,
+                }],
+                rows: vec![vec![Datum::Text(escaped)]],
+                tag: "SELECT 1".to_string(),
+            },
+            notices: Vec::new(),
+            param_status: Vec::new(),
+            result_formats: Vec::new(),
+        };
+        let mut buf = Vec::new();
+        assert_eq!(try_encode_simple_rows(&output, TextCodec::default(), &mut buf), None);
+        assert!(buf.is_empty());
     }
 
     #[test]
