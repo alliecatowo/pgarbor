@@ -43,6 +43,8 @@ pub fn dispatch(ctx: &mut Ctx, cli: &Cli) -> CliResult<Exit> {
             command: a.command.clone(),
         }),
         Command::History(a) => cmd::history::run(ctx, &a.branch, &a.db),
+        Command::Rewind(a) => cmd::branch::dx::rewind(ctx, a),
+        Command::Bisect(a) => cmd::bisect::run(ctx, a),
         Command::Branch(b) => cmd::branch::run(ctx, b),
         Command::Open(a) => cmd::open::run(ctx, a),
         Command::Completions(a) => cmd::completions::run(ctx, a),

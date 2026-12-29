@@ -378,3 +378,186 @@ fn encrypted_primary_refuses_replication_with_0a000() {
     assert_eq!(err.sqlstate.code(), "0A000");
     primary_db.close().expect("close");
 }
+
+#[test]
+fn canonical_history_replaces_mrepl_h_and_survives_compact() {
+    use pgarbor_branches::{directory, BranchRef, POSTGRES_DATABASE_OID};
+    use pgarbor_common::{BranchId, CommitSeq, KvRead, PageId};
+    use pgarbor_storage::format::consts::FEATURE_HISTORY_RECLAIM;
+    use pgarbor_storage::CompactOptions;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("repl_hist.pga");
+    let db = Database::create(&db_path, OpenOptions::default()).expect("create");
+    let main_rec = db
+        .engine()
+        .branches()
+        .get(&BranchRef::name("main"))
+        .expect("main branch");
+    let alt_rec = db
+        .engine()
+        .branches()
+        .create(
+            "alt",
+            &pgarbor_branches::CreateSource::branch("main"),
+            &pgarbor_branches::CreateOptions::default(),
+        )
+        .expect("alt branch");
+
+    // Commit tree root r1 ("v1"), then r2 ("v2") in separate WriteTxns so CoW preserves r1.
+    let container = db.engine().container();
+    let (r1, seq1) = {
+        let mut w = container.begin_write().expect("w1");
+        let root = w.put(PageId::NONE, b"k", b"v1").expect("put v1").root;
+        let droot = w.directory_root();
+        let ctx = pgarbor_branches::OpCtx { commit_seq: w.commit_seq(), now_unix_ms: 1000 };
+        let new_dir = {
+            let mut t = w.tree(droot);
+            pgarbor_branches::ops::advance_head(
+                &mut t,
+                &ctx,
+                &main_rec.id,
+                main_rec.generation,
+                POSTGRES_DATABASE_OID,
+                root,
+            )
+            .expect("advance 1");
+            t.root()
+        };
+        w.set_directory_root(new_dir);
+        let seq = w.commit().expect("commit 1");
+        (root, seq)
+    };
+    let main_after1 = db
+        .engine()
+        .branches()
+        .get(&BranchRef::name("main"))
+        .expect("main after 1");
+    {
+        let mut w = container.begin_write().expect("w2");
+        let r2 = w.put(r1, b"k", b"v2").expect("put v2").root;
+        let droot = w.directory_root();
+        let ctx = pgarbor_branches::OpCtx { commit_seq: w.commit_seq(), now_unix_ms: 2000 };
+        let new_dir = {
+            let mut t = w.tree(droot);
+            pgarbor_branches::ops::advance_head(
+                &mut t,
+                &ctx,
+                &main_after1.id,
+                main_after1.generation,
+                POSTGRES_DATABASE_OID,
+                r2,
+            )
+            .expect("advance 2");
+            t.root()
+        };
+        w.set_directory_root(new_dir);
+        w.commit().expect("commit 2");
+    }
+
+    // Record r1 on main AND a second entry on alt at the SAME commit_seq.
+    crate::record_history_entry(
+        &db,
+        &crate::HistoryEntry {
+            branch_id: main_rec.id.0,
+            commit_seq: seq1.0,
+            unix_us: 1_000_000,
+            data_root: r1.0,
+            directory_root: 0,
+            extra_databases: Vec::new(),
+        },
+    )
+    .expect("record main history");
+    crate::record_history_entry(
+        &db,
+        &crate::HistoryEntry {
+            branch_id: alt_rec.id.0,
+            commit_seq: seq1.0,
+            unix_us: 1_000_500,
+            data_root: PageId::NONE.0,
+            directory_root: 0,
+            extra_databases: Vec::new(),
+        },
+    )
+    .expect("record alt history");
+
+    // Verify no legacy Mrepl_h: key was written, canonical H keys exist, and FEATURE_HISTORY_RECLAIM is set.
+    {
+        let snap = container.snapshot();
+        assert_ne!(snap.superblock().feature_flags & FEATURE_HISTORY_RECLAIM, 0);
+        let d = snap.directory();
+        let mut legacy = b"Mrepl_h:".to_vec();
+        legacy.extend_from_slice(&seq1.0.to_be_bytes());
+        assert!(d.get(&legacy).expect("get legacy").is_none(), "legacy Mrepl_h: key must not be written");
+        assert!(directory::load_history_entry(&d, &main_rec.id, seq1).expect("load main").is_some());
+        assert!(directory::load_history_entry(&d, &alt_rec.id, seq1).expect("load alt").is_some());
+
+        // Both branches coexist at seq1 and read_history_entries_after returns monotonic commit_seq order.
+        let streamed = crate::meta::read_history_entries_after(&d, seq1.0 - 1, seq1.0).expect("read after");
+        assert_eq!(streamed.len(), 2);
+        assert_eq!(streamed[0].commit_seq, seq1.0);
+        assert_eq!(streamed[1].commit_seq, seq1.0);
+        assert!(streamed[0].branch_id < streamed[1].branch_id);
+        assert!(streamed.iter().all(|e| e.directory_root == 0));
+    }
+
+    // Invalid extra_databases (db_oid == 5) is rejected cleanly.
+    let bad = crate::record_history_entry(
+        &db,
+        &crate::HistoryEntry {
+            branch_id: main_rec.id.0,
+            commit_seq: seq1.0 + 999,
+            unix_us: 3_000_000,
+            data_root: PageId::NONE.0,
+            directory_root: 0,
+            extra_databases: vec![(POSTGRES_DATABASE_OID, PageId::NONE.0)],
+        },
+    );
+    assert!(bad.is_err());
+
+    // Compact must trace and remap the canonical H entry's data_root so "v1" stays readable!
+    db.engine()
+        .branches()
+        .compact(&CompactOptions::default())
+        .expect("compact");
+    {
+        let snap = container.snapshot();
+        let d = snap.directory();
+        let remapped = directory::load_history_entry(&d, &main_rec.id, seq1)
+            .expect("load remapped")
+            .expect("remapped entry present");
+        let val = snap
+            .tree(remapped.data_root)
+            .expect("open remapped tree")
+            .get(b"k")
+            .expect("get k");
+        assert_eq!(val, Some(b"v1".to_vec()), "compact must preserve and remap H data_root");
+    }
+
+    // Promote writes canonical H keys too (no Mrepl_h:).
+    let pending_seq = CommitSeq(seq1.0 + 10);
+    let pending = vec![crate::HistoryEntry {
+        branch_id: main_rec.id.0,
+        commit_seq: pending_seq.0,
+        unix_us: 4_000_000,
+        data_root: PageId::NONE.0,
+        directory_root: 0,
+        extra_databases: Vec::new(),
+    }];
+    let report = crate::standby::promote_database_with_history(&db, &pending).expect("promote");
+    assert_eq!(report.history_entries_imported, 1);
+    {
+        let snap = container.snapshot();
+        let d = snap.directory();
+        let mut legacy = b"Mrepl_h:".to_vec();
+        legacy.extend_from_slice(&pending_seq.0.to_be_bytes());
+        assert!(d.get(&legacy).expect("get legacy").is_none());
+        assert!(
+            directory::load_history_entry(&d, &BranchId(main_rec.id.0), pending_seq)
+                .expect("load promoted")
+                .is_some()
+        );
+    }
+
+    db.close().expect("close");
+}
