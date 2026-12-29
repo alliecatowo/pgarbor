@@ -228,6 +228,14 @@ jobs:
             --no-fail-fast \
             --no-tests=pass \
             --workspace-remap "$GITHUB_WORKSPACE"
+      - name: Upload nextest JUnit XML on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nextest-junit-linux-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 7
 
   test-corpus:
     name: Embedded differential corpus gate
@@ -478,7 +486,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -f /tmp/ci-lint-artifacts.jsonl
-          cargo clippy --locked --workspace --lib --bins --message-format=json-render-diagnostics -- -A warnings \
+          cargo clippy --locked --workspace --lib --bins --examples --message-format=json-render-diagnostics -- -A warnings \
             | tee /tmp/ci-lint-artifacts.jsonl >/dev/null
       - name: Prune stale target artifacts before cache save
         if: success()
@@ -678,6 +686,14 @@ jobs:
             --no-fail-fast \
             --no-tests=pass \
             --workspace-remap "$GITHUB_WORKSPACE"
+      - name: Upload nextest JUnit XML on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nextest-junit-macos-${{ matrix.shard }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 7
 
   platform-sdk-wire:
     name: Platform SDKs, wire TLS & cloud tests

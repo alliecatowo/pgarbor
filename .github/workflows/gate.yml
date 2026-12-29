@@ -121,7 +121,7 @@ jobs:
         timeout-minutes: 12
         run: |
           set -o pipefail
-          cargo nextest run --locked --workspace --no-fail-fast --retries 1 2>&1 | tee out/nextest.log
+          cargo nextest run --locked --workspace --profile ci --no-fail-fast --retries 1 2>&1 | tee out/nextest.log
 
       - name: Recorded corpus
         id: corpus
@@ -188,3 +188,12 @@ jobs:
         run: |
           cat out/failures.txt
           test ! -s out/failures.txt
+
+      - name: Upload nextest JUnit XML on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gate-nextest-junit-${{ github.run_attempt }}
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: ignore
+          retention-days: 7

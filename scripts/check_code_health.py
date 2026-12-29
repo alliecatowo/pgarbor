@@ -32,6 +32,18 @@ RUST_FFI_FN_RE = re.compile(
     re.DOTALL,
 )
 ALLOW_ATTR_RE = re.compile(r'#!?\[allow\(')
+ALLOW_ATTR_ITEMS_RE = re.compile(r'#!?\[allow\(([^)]*)\)\]', re.DOTALL)
+LARGE_FN_LOC_LIMIT = 250
+RUST_FN_DEF_RE = re.compile(r'\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<|\()')
+RUST_NON_CODE_RE = re.compile(
+    r'//[^\n]*'
+    r'|/\*.*?\*/'
+    r'|b?r(#*)".*?"\1'
+    r'|b?"(?:\\.|[^"\\])*"'
+    r"|'(?:\\.|[^'\\])'",
+    re.DOTALL,
+)
+CFG_TEST_RE = re.compile(r'(?m)^\s*#\[cfg\(test\)\]')
 UNSAFE_SITE_RE = re.compile(r'\bunsafe\s*(?:\{|fn\b|extern\b|impl\b|trait\b)')
 UNIMPL_SITE_RE = re.compile(r'PgError::unimplemented\b')
 # Unchecked integer .abs() heuristic: `.abs()` on non-float-looking expressions in Rust code
@@ -206,6 +218,101 @@ def _check_packaging_versions(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def _strip_rust_non_code(text: str) -> str:
+    """Replace Rust comments, strings, and char literals with spaces while preserving line numbers."""
+    return RUST_NON_CODE_RE.sub(lambda m: "".join("\n" if ch == "\n" else " " for ch in m.group(0)), text)
+
+
+def _strip_cfg_test_tail(text: str) -> str:
+    m = CFG_TEST_RE.search(text)
+    return text[:m.start()] if m else text
+
+
+def _collect_large_functions(repo_root: Path, rust_files: list[str]) -> dict[str, int]:
+    """Collect non-test Rust functions >= LARGE_FN_LOC_LIMIT lines (file::fn -> max LOC)."""
+    large: dict[str, int] = {}
+    for rel in rust_files:
+        if "/tests/" in rel or rel.endswith("_test.rs"):
+            continue
+        raw = _strip_cfg_test_tail(_read_text(repo_root / rel))
+        clean = _strip_rust_non_code(raw)
+        n = len(clean)
+        for m in RUST_FN_DEF_RE.finditer(clean):
+            p = m.end() - 1
+            paren = 0
+            angle = 0
+            body = -1
+            while p < n:
+                ch = clean[p]
+                if ch == "(":
+                    paren += 1
+                elif ch == ")":
+                    paren = max(0, paren - 1)
+                elif ch == "<" and paren == 0:
+                    angle += 1
+                elif ch == ">" and paren == 0 and angle > 0:
+                    angle -= 1
+                elif paren == 0 and angle == 0:
+                    if ch == ";":
+                        break
+                    if ch == "{":
+                        body = p
+                        break
+                p += 1
+            if body == -1:
+                continue
+            depth = 1
+            q = body + 1
+            while q < n and depth > 0:
+                ch = clean[q]
+                if ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                q += 1
+            if depth != 0:
+                continue
+            start_line = clean.count("\n", 0, m.start()) + 1
+            end_line = clean.count("\n", 0, q - 1) + 1
+            loc = end_line - start_line + 1
+            if loc >= LARGE_FN_LOC_LIMIT:
+                key = f"{rel}::{m.group(1)}"
+                large[key] = max(large.get(key, 0), loc)
+    return dict(sorted(large.items()))
+
+
+def _collect_allow_attrs_by_lint(repo_root: Path, rust_files: list[str]) -> dict[str, int]:
+    """Count `#[allow(...)]` / `#![allow(...)]` occurrences per lint name."""
+    counts: dict[str, int] = {}
+    for rel in rust_files:
+        clean = _strip_rust_non_code(_read_text(repo_root / rel))
+        for m in ALLOW_ATTR_ITEMS_RE.finditer(clean):
+            for item in m.group(1).split(","):
+                lint = item.strip()
+                if lint:
+                    counts[lint] = counts.get(lint, 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def _collect_guc_wiring(repo_root: Path, rust_files: list[str]) -> dict[str, int]:
+    """Report wired vs unwired `GUC_DEFS` entries (exact quoted literal in non-test Rust)."""
+    table_path = repo_root / "crates/pgarbor/src/guc_table.rs"
+    if not table_path.is_file():
+        return {"total": 0, "wired": 0, "unwired": 0}
+    guc_names = re.findall(r'name:\s*"([^"]+)"', _read_text(table_path))
+    skip_files = {"crates/pgarbor/src/guc_table.rs", "crates/pgarbor-types/src/guc_flags.rs"}
+    quoted_lower: set[str] = set()
+    quoted_re = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"')
+    for rel in rust_files:
+        if rel in skip_files or "/tests/" in rel or rel.endswith("_test.rs"):
+            continue
+        text = _strip_cfg_test_tail(_read_text(repo_root / rel))
+        for tok in quoted_re.findall(text):
+            quoted_lower.add(tok.lower())
+    wired = sum(1 for name in guc_names if name.lower() in quoted_lower)
+    return {"total": len(guc_names), "wired": wired, "unwired": len(guc_names) - wired}
+
+
 def _collect_unchecked_abs(repo_root: Path, rust_files: list[str]) -> list[str]:
     """Collect non-test `.abs()` calls that are not clearly floating-point math.
 
@@ -260,8 +367,16 @@ def collect_metrics(repo_root: Path) -> dict[str, Any]:
     parser_path = repo_root / "crates/pgarbor-sql/src/parser.rs"
     parser_text = _read_text(parser_path) if parser_path.is_file() else ""
     parser_loc = parser_text.count("\n") + (1 if parser_text and not parser_text.endswith("\n") else 0)
-    parser_nul_markers = len(re.findall(r'\\0|NUL_SENTINEL|sentinel', parser_text))
+    parser_nul_re = re.compile(r'\\0|NUL_SENTINEL|sentinel')
+    parser_nul_markers = sum(
+        len(parser_nul_re.findall(_read_text(repo_root / rel)))
+        for rel in rust_files
+        if rel.startswith("crates/pgarbor-sql/src/parser") and rel.endswith(".rs")
+    )
 
+    large_functions = _collect_large_functions(repo_root, rust_files)
+    allow_attrs_by_lint = _collect_allow_attrs_by_lint(repo_root, rust_files)
+    guc_wiring = _collect_guc_wiring(repo_root, rust_files)
     unchecked_abs = _collect_unchecked_abs(repo_root, rust_files)
     contrib_overlap = _check_contrib_controls_overlap(repo_root)
     versions = _check_packaging_versions(repo_root)
@@ -282,14 +397,17 @@ def collect_metrics(repo_root: Path) -> dict[str, Any]:
             "packaging_manifests": versions["manifests"],
             "contrib_count": contrib_overlap["contrib_count"],
             "controls_count": contrib_overlap["controls_count"],
-            "parser_nul_markers": parser_nul_markers,
+            "guc_wiring": guc_wiring,
         },
         "ratchets": {
             "large_files": dict(sorted(large_files.items())),
+            "large_functions": large_functions,
             "allow_attrs": allow_count,
+            "allow_attrs_by_lint": allow_attrs_by_lint,
             "unsafe_sites": unsafe_count,
             "unimplemented_sites": unimplemented_count,
             "parser_rs_loc": parser_loc,
+            "parser_nul_markers": parser_nul_markers,
             "unchecked_abs_count": len(unchecked_abs),
             "unchecked_abs_files": sorted({h.split(":", 1)[0] for h in unchecked_abs}),
             "contrib_controls_overlap": len(contrib_overlap["overlap"]),
@@ -335,6 +453,7 @@ def evaluate_against_baseline(
         "unsafe_sites",
         "unimplemented_sites",
         "parser_rs_loc",
+        "parser_nul_markers",
         "unchecked_abs_count",
         "contrib_controls_overlap",
     ):
@@ -360,6 +479,38 @@ def evaluate_against_baseline(
     for path in sorted(set(base_large) - set(cur_large)):
         improvements.append(f"large_files[{path}]: removed from >{NEW_FILE_LOC_LIMIT} LOC list")
 
+    # Per-function LOC ratchet (>= LARGE_FN_LOC_LIMIT).
+    if "large_functions" not in base_r:
+        failures.append(f"baseline missing key ratchets.large_functions (current={len(cur_r['large_functions'])})")
+    else:
+        cur_fns = cur_r["large_functions"]
+        base_fns = base_r["large_functions"]
+        for fn_key, loc in cur_fns.items():
+            if fn_key not in base_fns:
+                failures.append(f"new large function >= {LARGE_FN_LOC_LIMIT} LOC: {fn_key} ({loc} LOC)")
+            elif loc > base_fns[fn_key]:
+                failures.append(f"large function grew: {fn_key} ({base_fns[fn_key]} -> {loc} LOC)")
+            elif loc < base_fns[fn_key]:
+                improvements.append(f"large_functions[{fn_key}]: {base_fns[fn_key]} -> {loc}")
+        for fn_key in sorted(set(base_fns) - set(cur_fns)):
+            improvements.append(f"large_functions[{fn_key}]: removed from >={LARGE_FN_LOC_LIMIT} LOC list")
+
+    # Per-lint #[allow(...)] ratchet.
+    if "allow_attrs_by_lint" not in base_r:
+        failures.append(f"baseline missing key ratchets.allow_attrs_by_lint (current={len(cur_r['allow_attrs_by_lint'])})")
+    else:
+        cur_allow = cur_r["allow_attrs_by_lint"]
+        base_allow = base_r["allow_attrs_by_lint"]
+        for lint, cnt in cur_allow.items():
+            if lint not in base_allow:
+                failures.append(f"new #[allow({lint})] lint introduced ({cnt})")
+            elif cnt > base_allow[lint]:
+                failures.append(f"#[allow({lint})] grew: {base_allow[lint]} -> {cnt}")
+            elif cnt < base_allow[lint]:
+                improvements.append(f"allow_attrs_by_lint[{lint}]: {base_allow[lint]} -> {cnt}")
+        for lint in sorted(set(base_allow) - set(cur_allow)):
+            improvements.append(f"allow_attrs_by_lint[{lint}]: removed (was {base_allow[lint]})")
+
     # Packaging version drift list ratchet (no new drifted manifests).
     cur_drift = set(cur_r["packaging_version_drift"])
     base_drift = set(base_r.get("packaging_version_drift", []))
@@ -381,18 +532,19 @@ def check_monotonic_update(
     if existing is None or allow_increase:
         return []
     failures, _ = evaluate_against_baseline(current, existing)
-    return failures
+    return [f for f in failures if not f.startswith("baseline missing key ")]
 
 
 def _build_baseline_doc(metrics: dict[str, Any]) -> dict[str, Any]:
     return {
         "schema_version": 1,
         "new_file_loc_limit": NEW_FILE_LOC_LIMIT,
+        "large_fn_loc_limit": LARGE_FN_LOC_LIMIT,
         "info": {
             "packaging_canonical": metrics["info"]["packaging_canonical"],
             "contrib_count": metrics["info"]["contrib_count"],
             "controls_count": metrics["info"]["controls_count"],
-            "parser_nul_markers": metrics["info"]["parser_nul_markers"],
+            "guc_wiring": metrics["info"]["guc_wiring"],
         },
         "ratchets": metrics["ratchets"],
     }
@@ -402,10 +554,13 @@ def _self_test() -> int:
     base = {
         "ratchets": {
             "large_files": {"crates/a.rs": 1000},
+            "large_functions": {"crates/a.rs::big": 300},
             "allow_attrs": 10,
+            "allow_attrs_by_lint": {"dead_code": 2, "unused_variables": 8},
             "unsafe_sites": 5,
             "unimplemented_sites": 20,
             "parser_rs_loc": 2000,
+            "parser_nul_markers": 100,
             "unchecked_abs_count": 3,
             "contrib_controls_overlap": 43,
             "packaging_version_drift": ["bindings/node/package.json"],
@@ -421,10 +576,13 @@ def _self_test() -> int:
         },
         "ratchets": {
             "large_files": {"crates/a.rs": 950},
+            "large_functions": {"crates/a.rs::big": 280},
             "allow_attrs": 9,
+            "allow_attrs_by_lint": {"dead_code": 2, "unused_variables": 7},
             "unsafe_sites": 5,
             "unimplemented_sites": 20,
             "parser_rs_loc": 1990,
+            "parser_nul_markers": 95,
             "unchecked_abs_count": 3,
             "contrib_controls_overlap": 43,
             "packaging_version_drift": ["bindings/node/package.json"],
@@ -432,15 +590,18 @@ def _self_test() -> int:
     }
     failures, improvements = evaluate_against_baseline(good, base)
     assert not failures, failures
-    assert len(improvements) == 3, improvements
+    assert len(improvements) == 6, improvements
 
     bad = json.loads(json.dumps(good))
     bad["hard"]["escaping_includes"] = ["crates/x.rs:1: include_str!(\"../../../foo\")"]
     bad["ratchets"]["large_files"]["crates/new.rs"] = 850
+    bad["ratchets"]["large_functions"]["crates/new.rs::huge"] = 260
     bad["ratchets"]["allow_attrs"] = 11
+    bad["ratchets"]["allow_attrs_by_lint"]["unused_imports"] = 1
+    bad["ratchets"]["parser_nul_markers"] = 105
     bad["ratchets"]["packaging_version_drift"] = ["bindings/node/package.json", "editors/vscode/package.json"]
     failures, _ = evaluate_against_baseline(bad, base)
-    assert len(failures) == 4, failures
+    assert len(failures) == 7, failures
 
     host = "claude" + ".ai"
     assert CLAUDE_SESSION_LINK_RE.search(f"https://{host}/chat/abc123")
@@ -502,16 +663,22 @@ def main(argv: list[str] | None = None) -> int:
         }, indent=2, sort_keys=True))
     else:
         r = metrics["ratchets"]
+        info = metrics["info"]
         ffi = metrics["hard"]["ffi_header_sync"]
+        gw = info["guc_wiring"]
         print(
             "code-health metrics: "
             f"large_files={len(r['large_files'])} "
+            f"large_fns={len(r['large_functions'])} "
             f"allow_attrs={r['allow_attrs']} "
+            f"allow_lints={len(r['allow_attrs_by_lint'])} "
             f"unsafe_sites={r['unsafe_sites']} "
             f"unimplemented_sites={r['unimplemented_sites']} "
             f"parser_rs_loc={r['parser_rs_loc']} "
+            f"parser_nul={r['parser_nul_markers']} "
             f"unchecked_abs={r['unchecked_abs_count']} "
             f"contrib_overlap={r['contrib_controls_overlap']} "
+            f"guc_wired={gw['wired']}/{gw['total']} "
             f"ffi_syms={ffi['header_count']}/{ffi['rust_count']} "
             f"version_drift={len(r['packaging_version_drift'])}"
         )
