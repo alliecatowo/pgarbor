@@ -3,6 +3,7 @@
 //! tests and wasm use [`MemFile`]/[`MemVfs`], fault injection uses `pgarbor_fault::FaultVfs`.
 pub mod encrypted;
 pub mod file_io;
+#[cfg(not(target_arch = "wasm32"))] pub mod http_range;
 pub mod mem;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod os;
