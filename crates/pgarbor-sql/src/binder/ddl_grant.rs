@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 use pgarbor_catalog::acl::AclObject;
 use pgarbor_catalog::ddl::seclabel::SEQUENCE_COLUMNS;
 use pgarbor_catalog::ddl::spec::{DefaultPrivilegesSpec, GrantSpec, GrantTarget, MembershipOption, MembershipSpec, PrivilegeSet};
-use pgarbor_catalog::model::{acl_mode, FuncKind, Function};
+use pgarbor_catalog::model::{acl_mode, FuncKind, Function, SYSTEM_COLUMNS};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{errors as cat_errors, CatalogEnv, ObjClass, ObjectAddress, RelKind};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
@@ -1095,7 +1095,8 @@ fn schema_target(b: &mut Binder, env: &CatalogEnv, name: &ObjectName) -> Result<
 }
 
 /// Column attnums for `GRANT priv (cols) ON obj` (PG `expand_col_privileges`). A sequence is a relation
-/// with the columns in [`SEQUENCE_COLUMNS`], so its column lists resolve against them.
+/// with the columns in [`SEQUENCE_COLUMNS`] and the system columns in [`SYSTEM_COLUMNS`], so its column
+/// lists resolve against both.
 fn column_attnums(env: &CatalogEnv, obj: &Resolved, names: &[String]) -> Result<Vec<i16>> {
     if matches!(obj.target, GrantTarget::AllTablesInSchema(_)) {
         return Err(PgError::new(
@@ -1110,7 +1111,11 @@ fn column_attnums(env: &CatalogEnv, obj: &Resolved, names: &[String]) -> Result<
     let mut out: Vec<i16> = Vec::with_capacity(names.len());
     for name in names {
         let attnum = if obj.is_sequence {
-            SEQUENCE_COLUMNS.iter().position(|c| *c == name).map(|i| (i + 1) as i16)
+            SEQUENCE_COLUMNS
+                .iter()
+                .position(|c| *c == name)
+                .map(|i| (i + 1) as i16)
+                .or_else(|| SYSTEM_COLUMNS.iter().find(|(_, n)| *n == name).map(|(a, _)| *a))
         } else {
             rel.and_then(|r| r.column_by_name(name).map(|c| c.attnum).or_else(|| r.system_column(name)))
         };
@@ -1372,6 +1377,45 @@ mod tests {
         let (_kv, env) = testing::bootstrapped()?;
         let e = error_of(&env, "grant select on pg_class to postgres granted by no_such_grantor_for_test");
         assert_eq!(e.sqlstate.code(), "42704");
+        Ok(())
+    }
+
+    #[test]
+    fn grant_and_revoke_select_sequence_system_columns() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::CreateSequenceSpec;
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut seq_oid = None;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            seq_oid = t.create_sequence(&CreateSequenceSpec {
+                namespace: pgarbor_catalog::builtin::PUBLIC_NAMESPACE,
+                name: "s".into(),
+                owner: 10,
+                persistence: pgarbor_catalog::model::Persistence::Permanent,
+                options: Default::default(),
+                owned_by: None,
+                if_not_exists: false,
+            })?;
+            Ok(())
+        })?;
+        let seq_oid = seq_oid.ok_or_else(|| PgError::internal("sequence not created"))?;
+
+        let grant = specs_of(bind_sql(&env, "grant select (tableoid) on s to postgres")?);
+        assert_eq!(grant.len(), 1);
+        assert_eq!(grant[0].target, GrantTarget::Object(ObjectAddress::relation(seq_oid)));
+        assert_eq!(grant[0].columns, vec![-6]);
+        assert_eq!(grant[0].privileges, PrivilegeSet::Bits(acl_mode::SELECT));
+
+        let revoke_stmt = bind_sql(&env, "revoke select (tableoid, cmax, xmax, cmin, xmin, ctid, last_value) on s from postgres")?;
+        match &revoke_stmt {
+            BoundStatement::Grant { revoke, .. } => assert!(*revoke),
+            _ => return Err(PgError::internal("expected a REVOKE statement")),
+        }
+        let revoke = specs_of(revoke_stmt);
+        assert_eq!(revoke.len(), 1);
+        assert_eq!(revoke[0].columns, vec![-6, -5, -4, -3, -2, -1, 1]);
+
+        let e = error_of(&env, "grant select (no_such_col) on s to postgres");
+        assert_eq!(e.sqlstate.code(), "42703");
         Ok(())
     }
 }
