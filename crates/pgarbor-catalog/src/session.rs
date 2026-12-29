@@ -212,6 +212,32 @@ pub struct SequenceStateRow {
 
 /// One `pgarbor_table_at` read.
 // CONTRACT
+/// Row representation for `pg_get_replication_slots()` and `pg_catalog.pg_replication_slots`
+/// (PostgreSQL 18.7 column set).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReplicationSlotRow {
+    pub slot_name: String,
+    pub plugin: Option<String>,
+    pub slot_type: String,
+    pub datoid: Option<Oid>,
+    pub temporary: bool,
+    pub active: bool,
+    pub active_pid: Option<i32>,
+    pub xmin: Option<u64>,
+    pub catalog_xmin: Option<u64>,
+    pub restart_lsn: Option<u64>,
+    pub confirmed_flush_lsn: Option<u64>,
+    pub wal_status: String,
+    pub safe_wal_size: Option<i64>,
+    pub two_phase: bool,
+    pub two_phase_at: Option<u64>,
+    pub inactive_since: Option<i64>,
+    pub conflicting: bool,
+    pub invalidation_reason: Option<String>,
+    pub failover: bool,
+    pub synced: bool,
+}
+
 pub struct BranchTable<'a> {
     pub branch: &'a str,
     pub table: &'a str,
@@ -325,6 +351,10 @@ pub trait SessionInfo {
     }
     /// This session's open cursors.
     fn cursors(&self) -> Result<Vec<CursorRow>> {
+        Ok(Vec::new())
+    }
+    /// Logical replication slots visible in this database engine (`pg_replication_slots`).
+    fn replication_slots(&self) -> Result<Vec<ReplicationSlotRow>> {
         Ok(Vec::new())
     }
     /// Name of the branch this session is on, `None` when the session has no database behind it.

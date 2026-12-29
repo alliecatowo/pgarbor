@@ -354,6 +354,10 @@ pub trait EngineServices {
     fn cursors(&self) -> Result<Vec<CursorRow>> {
         Ok(Vec::new())
     }
+    /// Logical replication slots visible in this database engine (`pg_replication_slots`).
+    fn replication_slots(&self) -> Result<Vec<pgarbor_catalog::session::ReplicationSlotRow>> {
+        Ok(Vec::new())
+    }
     fn current_branch(&self) -> Result<Option<String>> {
         Ok(None)
     }
