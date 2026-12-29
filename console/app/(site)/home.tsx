@@ -61,7 +61,10 @@ export default async function Home() {
             </Link>
           </div>
           <p className="byline">
-            Rust engine ·{" "}
+            <Link href="/what-is-pgarbor/" className="underline">
+              What is PGArbor?
+            </Link>{" "}
+            ·{" "}
             <Link href="/compatibility" className="underline">
               PostgreSQL 18.7 test results
             </Link>
@@ -115,6 +118,20 @@ export default async function Home() {
           ))}
         </div>
       </section>
+      <div className="bound product-strip">
+        <Link href="/features/">
+          All features <ArrowRight size={16} />
+        </Link>
+        <Link href="/use-cases/">
+          Use cases <ArrowRight size={16} />
+        </Link>
+        <Link href="/integrations/">
+          Integrations <ArrowRight size={16} />
+        </Link>
+        <Link href="/trust/">
+          Trust center <ArrowRight size={16} />
+        </Link>
+      </div>
       <section className="bound install">
         <div>
           <p className="kicker">Your first database</p>

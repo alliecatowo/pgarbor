@@ -2,6 +2,13 @@ import docs from "@/docs.json";
 export default function sitemap() {
   return [
     "/",
+    "/what-is-pgarbor/",
+    "/features/",
+    "/use-cases/",
+    "/integrations/",
+    "/trust/",
+    "/changelog/",
+    "/support/",
     "/install/",
     "/compatibility",
     "/pricing/",

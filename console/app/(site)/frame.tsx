@@ -1,4 +1,6 @@
 import "./site.css";
+import "./public.css";
+import { ProductMenu } from "./product-menu";
 import Link from "next/link";
 import Image from "next/image";
 import { ArrowUpRight } from "lucide-react";
@@ -14,13 +16,14 @@ export function Frame({ children }: { children: React.ReactNode }) {
             PGArbor
           </Link>
           <div className="links">
+            <ProductMenu />
             <Link href="/install/">Install</Link>
             <Link href="/docs/">Docs</Link>
             <Link prefetch={false} href="/demo/">
               Playground
             </Link>
             <Link href="/pricing/">Pricing</Link>
-            <a href={repo}>
+            <a className="repo-link" href={repo}>
               GitHub <ArrowUpRight size={14} />
             </a>
           </div>
@@ -31,12 +34,38 @@ export function Frame({ children }: { children: React.ReactNode }) {
         </div>
       </header>
       <main>{children}</main>
-      <footer className="bound">
-        <b>PGArbor</b>
-        <Link href="/compatibility">Compatibility</Link>
-        <a href={repo + "/blob/main/LICENSING.md"}>License</a>
-        <a href={repo + "/issues"}>Issues</a>
-        <a href={repo + "/releases"}>Releases ↗</a>
+      <footer className="bound site-footer">
+        <div>
+          <Link className="site-brand" href="/">
+            <Image src="/icon.svg" width={28} height={28} alt="" />
+            PGArbor
+          </Link>
+          <p>A branchable SQL database in one file.</p>
+        </div>
+        <div>
+          <b>Product</b>
+          <Link href="/what-is-pgarbor/">What is PGArbor?</Link>
+          <Link href="/features/">Features</Link>
+          <Link href="/use-cases/">Use cases</Link>
+          <Link href="/integrations/">Integrations</Link>
+          <Link href="/pricing/">Pricing</Link>
+        </div>
+        <div>
+          <b>Developers</b>
+          <Link href="/docs/">Documentation</Link>
+          <Link href="/docs/cloud-sdks/">Cloud SDKs</Link>
+          <Link href="/compatibility">Compatibility</Link>
+          <Link href="/changelog/">Changelog</Link>
+          <a href={repo + "/releases"}>Releases ↗</a>
+        </div>
+        <div>
+          <b>Resources</b>
+          <Link href="/trust/">Trust center</Link>
+          <Link href="/support/">Support</Link>
+          <a href={repo + "/blob/main/LICENSING.md"}>License</a>
+          <a href={repo + "/issues"}>Issues</a>
+          <a href={repo}>GitHub ↗</a>
+        </div>
       </footer>
     </div>
   );

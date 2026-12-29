@@ -103,13 +103,42 @@ export function SearchDocs() {
     </Dialog>
   );
 }
-export function Snippet({ text, demo }: { text: string; demo?: string }) {
+export function Snippet({
+  text,
+  demo,
+  language,
+  highlighted,
+}: {
+  text: string;
+  demo?: string;
+  language?: string;
+  highlighted?: string;
+}) {
   const [label, setLabel] = useState("Copy");
   return (
     <div className="snippet">
-      {demo && <a href={demo}>Open in playground</a>}
+      {demo ? (
+        <a href={demo}>Open in playground</a>
+      ) : (
+        language && (
+          <span className="code-lang">
+            {language === "sh"
+              ? "Shell"
+              : language === "text"
+                ? "Output"
+                : language}
+          </span>
+        )
+      )}
       <pre>
-        <code>{text}</code>
+        {highlighted ? (
+          <code
+            className={"language-" + language}
+            dangerouslySetInnerHTML={{ __html: highlighted }}
+          />
+        ) : (
+          <code>{text}</code>
+        )}
       </pre>
       <Button
         aria-label="Copy code"

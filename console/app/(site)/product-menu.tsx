@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+"use client";
+import Link from "next/link";
+import {
+  ChevronDown,
+  Trees,
+  Layers,
+  Workflow,
+  Cable,
+  ShieldCheck,
+  LifeBuoy,
+  History,
+} from "lucide-react";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+export function ProductMenu() {
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger className="flex items-center gap-1">
+        Product <ChevronDown size={13} />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent className="w-60 p-2" sideOffset={10}>
+        {(
+          [
+            [Trees, "What is PGArbor?", "what-is-pgarbor"],
+            [Layers, "Features", "features"],
+            [Workflow, "Use cases", "use-cases"],
+            [Cable, "Integrations", "integrations"],
+            [ShieldCheck, "Trust center", "trust"],
+            [History, "Changelog", "changelog"],
+            [LifeBuoy, "Support", "support"],
+          ] as const
+        ).map(([Icon, title, slug]) => (
+          <DropdownMenuItem
+            key={slug}
+            className="cursor-pointer gap-3 px-3 py-2.5 text-emerald-950"
+            render={<Link href={"/" + slug + "/"} prefetch={false} />}
+          >
+            <Icon className="text-emerald-700" />
+            {title}
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
