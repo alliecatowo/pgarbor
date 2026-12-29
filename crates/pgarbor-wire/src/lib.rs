@@ -49,6 +49,7 @@
 
 pub mod auth;
 pub mod hba;
+pub mod ident;
 pub mod backend;
 pub mod buf;
 pub mod cancel;
