@@ -18,7 +18,7 @@ mod unix {
         read_frame, write_frame, HookRegistry, HookSnapshot, HostReply, HostRequest,
     };
 
-    const SPAWN_ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
+    const SPAWN_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
     const SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
     /// Spawned out-of-process `pgarbor-pg-host` child paired with its [`HostClient`].

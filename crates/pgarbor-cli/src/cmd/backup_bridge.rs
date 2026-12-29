@@ -275,6 +275,7 @@ mod tests {
         let tar_path = dir.path().join("backup.tar");
         let db = Database::create(&db_path, OpenOptions::default()).expect("create");
         db.close().expect("close");
+        drop(db);
 
         let (out, err) = (Sink::default(), Sink::default());
         let mut ctx = Ctx::with_sinks(true, Box::new(out.clone()), Box::new(err));

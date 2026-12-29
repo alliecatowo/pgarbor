@@ -315,8 +315,8 @@ fn hex_key(key: &[u8]) -> String {
 
 /// Fail closed with `BR-MERGE` (`0A000`) when any branch record carries additional logical databases.
 pub fn reject_extra_databases(
-    r_src: &pgarbor_storage::BranchRecord,
-    r_dst: &pgarbor_storage::BranchRecord,
+    r_src: &crate::BranchRecord,
+    r_dst: &crate::BranchRecord,
     base: &MergeBase,
 ) -> Result<()> {
     if !r_src.extra_databases.is_empty() || !r_dst.extra_databases.is_empty() || !base.extra_databases.is_empty() {

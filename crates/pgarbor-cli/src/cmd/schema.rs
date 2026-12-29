@@ -193,16 +193,16 @@ fn emit_human_plan(ctx: &mut Ctx, report: &SchemaApplyReport, verb: &str) {
 
 // ----------------------------------------------------------------------------- RAII guards & SQL runners
 
-struct TempDbGuard { db: Option<Database>, _dir: tempfile::TempDir }
+struct TempDbGuard { db: Option<Database>, dir: std::path::PathBuf }
 impl TempDbGuard {
     fn create() -> CliResult<Self> {
-        let dir = tempfile::TempDir::new().map_err(|e| CliError::io("could not create temp dir for schema apply", &e))?;
-        let db = Database::create(dir.path().join("desired.pga"), OpenOptions::default()).map_err(CliError::from)?;
-        Ok(Self { db: Some(db), _dir: dir })
+        let dir = (0..16).find_map(|_| { let p = std::env::temp_dir().join(unique_id("pgarbor-schema")); let mut b = std::fs::DirBuilder::new(); #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt; b.mode(0o700); } b.create(&p).ok().map(|_| p) }).ok_or_else(|| CliError::internal("could not create unique temp dir for schema apply"))?;
+        let db = Database::create(dir.join("desired.pga"), OpenOptions::default()).map_err(|e| { let _ = std::fs::remove_dir_all(&dir); CliError::from(e) })?;
+        Ok(Self { db: Some(db), dir })
     }
     fn db(&self) -> CliResult<&Database> { self.db.as_ref().ok_or_else(|| CliError::internal("temp db closed")) }
 }
-impl Drop for TempDbGuard { fn drop(&mut self) { if let Some(db) = self.db.take() { let _ = db.close(); } } }
+impl Drop for TempDbGuard { fn drop(&mut self) { if let Some(db) = self.db.take() { let _ = db.close(); } let _ = std::fs::remove_dir_all(&self.dir); } }
 
 struct ScratchGuard<'a> { db: &'a Database, name: String, id: Option<BranchId>, cleaned: bool }
 impl<'a> ScratchGuard<'a> {
