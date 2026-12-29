@@ -17,6 +17,8 @@ static char *g_greeting = NULL;
 static char *g_suset_var = NULL;
 static char *g_postmaster_var = NULL;
 static char *g_checked_var = NULL;
+static const char *g_last_assigned = NULL;
+static const char *g_cached_greeting_ptr = NULL;
 
 static bool check_abi_guc(char **newval, void **extra, int source) {
     (void)extra;
@@ -39,6 +41,8 @@ static bool check_abi_guc(char **newval, void **extra, int source) {
 
 static void assign_abi_guc(const char *newval, void *extra) {
     (void)extra;
+    /* Intentionally cache newval to prove host retires (not frees) GUC strings. */
+    g_last_assigned = newval;
     if (newval != NULL && strcmp(newval, "assign_throw") == 0) {
         ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("assign_hook boom")));
     }
@@ -99,6 +103,31 @@ PG_FUNCTION_INFO_V1(read_guc);
 PG_EXPORT Datum read_guc(PG_FUNCTION_ARGS) {
     (void)fcinfo;
     PG_RETURN_CSTRING(g_greeting != NULL ? g_greeting : "");
+}
+
+PG_FUNCTION_INFO_V1(cache_greeting_ptr);
+PG_EXPORT Datum cache_greeting_ptr(PG_FUNCTION_ARGS) {
+    (void)fcinfo;
+    g_cached_greeting_ptr = g_greeting;
+    PG_RETURN_CSTRING(g_cached_greeting_ptr != NULL ? g_cached_greeting_ptr : "");
+}
+
+PG_FUNCTION_INFO_V1(read_cached_greeting_ptr);
+PG_EXPORT Datum read_cached_greeting_ptr(PG_FUNCTION_ARGS) {
+    (void)fcinfo;
+    PG_RETURN_CSTRING(g_cached_greeting_ptr != NULL ? g_cached_greeting_ptr : "");
+}
+
+PG_FUNCTION_INFO_V1(read_suset_guc);
+PG_EXPORT Datum read_suset_guc(PG_FUNCTION_ARGS) {
+    (void)fcinfo;
+    PG_RETURN_CSTRING(g_suset_var != NULL ? g_suset_var : "");
+}
+
+PG_FUNCTION_INFO_V1(read_last_assigned);
+PG_EXPORT Datum read_last_assigned(PG_FUNCTION_ARGS) {
+    (void)fcinfo;
+    PG_RETURN_CSTRING(g_last_assigned != NULL ? g_last_assigned : "");
 }
 
 PG_FUNCTION_INFO_V1(read_checked_guc);
@@ -277,4 +306,88 @@ PG_EXPORT Datum parse_int32_arg(PG_FUNCTION_ARGS) {
 PG_FUNCTION_INFO_V1(parse_int64_arg);
 PG_EXPORT Datum parse_int64_arg(PG_FUNCTION_ARGS) {
     PG_RETURN_INT64(PG_GETARG_INT64(0));
+}
+
+PG_FUNCTION_INFO_V1(return_oversized_text);
+PG_EXPORT Datum return_oversized_text(PG_FUNCTION_ARGS) {
+    (void)fcinfo;
+    /* Raw length fits inside 16 MiB, but JSON wrapper pushes total frame over limit. */
+    size_t len = (16u * 1024u * 1024u) - 16u;
+    text *t = (text *)palloc((size_t)VARHDRSZ + len);
+    SET_VARSIZE(t, (size_t)VARHDRSZ + len);
+    memset(VARDATA(t), 'a', len);
+    PG_RETURN_TEXT_P(t);
+}
+
+PG_FUNCTION_INFO_V1(return_oversized_escaped_text);
+PG_EXPORT Datum return_oversized_escaped_text(PG_FUNCTION_ARGS) {
+    (void)fcinfo;
+    /* Raw length is ~8 MiB, but JSON escaping ('\n' -> "\\n") pushes frame over 16 MiB. */
+    size_t len = (8u * 1024u * 1024u) + 16u;
+    text *t = (text *)palloc((size_t)VARHDRSZ + len);
+    SET_VARSIZE(t, (size_t)VARHDRSZ + len);
+    memset(VARDATA(t), '\n', len);
+    PG_RETURN_TEXT_P(t);
+}
+
+PG_FUNCTION_INFO_V1(return_oversized_cstring);
+PG_EXPORT Datum return_oversized_cstring(PG_FUNCTION_ARGS) {
+    (void)fcinfo;
+    size_t len = (16u * 1024u * 1024u) - 16u;
+    char *s = (char *)palloc(len + 1u);
+    memset(s, 'b', len);
+    s[len] = '\0';
+    PG_RETURN_CSTRING(s);
+}
+
+PG_FUNCTION_INFO_V1(return_invalid_utf8_cstring);
+PG_EXPORT Datum return_invalid_utf8_cstring(PG_FUNCTION_ARGS) {
+    (void)fcinfo;
+    PG_RETURN_CSTRING("\xff\xfe");
+}
+
+PG_FUNCTION_INFO_V1(six_caught_errors);
+PG_EXPORT Datum six_caught_errors(PG_FUNCTION_ARGS) {
+    (void)fcinfo;
+    int volatile caught = 0;
+    for (int volatile i = 0; i < 6; i++) {
+        PG_TRY();
+        {
+            ereport(
+                ERROR,
+                (errcode(ERRCODE_DATA_EXCEPTION), errmsg("caught error %d", i))
+            );
+        }
+        PG_CATCH();
+        {
+            /* Intentionally omit FlushErrorState() to verify PG_END_TRY unwinding. */
+            caught++;
+        }
+        PG_END_TRY();
+    }
+    if (caught != 6) {
+        ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("expected 6 caught errors")));
+    }
+    PG_RETURN_CSTRING("six_ok");
+}
+
+PG_FUNCTION_INFO_V1(spi_roundtrip_abi);
+PG_EXPORT Datum spi_roundtrip_abi(PG_FUNCTION_ARGS) {
+    const char *sql = (PG_NARGS() >= 1 && !PG_ARGISNULL(0)) ? PG_GETARG_CSTRING(0) : "SELECT 1";
+    char *val = NULL;
+    char *err = NULL;
+    int rc = pgarbor_spi_execute(sql, true, 1, &val, &err);
+    char *out = NULL;
+    if (rc != 0) {
+        size_t n = strlen("SPI_ERR:") + (err != NULL ? strlen(err) : 7) + 1;
+        out = (char *)palloc(n);
+        snprintf(out, n, "SPI_ERR:%s", err != NULL ? err : "unknown");
+    } else {
+        size_t n = strlen("SPI_OK:") + (val != NULL ? strlen(val) : 4) + 1;
+        out = (char *)palloc(n);
+        snprintf(out, n, "SPI_OK:%s", val != NULL ? val : "NULL");
+    }
+    free(val);
+    free(err);
+    PG_RETURN_CSTRING(out);
 }

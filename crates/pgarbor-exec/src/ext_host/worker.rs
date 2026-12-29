@@ -69,6 +69,10 @@ mod unix {
             }
         }
 
+        pub fn set_guc(&mut self, name: &str, value: &str, is_superuser: bool) -> Result<()> {
+            self.client.set_guc(name, value, is_superuser)
+        }
+
         /// Gracefully send `shutdown`, wait for the ack, and reap the host process.
         pub fn shutdown(mut self) -> Result<ExitStatus> {
             self.client.shutdown()?;
@@ -242,30 +246,21 @@ mod unix {
         pub fn load(&mut self, path: &str, libdir: &str) -> Result<HookSnapshot> {
             self.ensure_alive()?;
             let frame_id = self.alloc_frame_id();
-            let req = HostRequest::Load {
-                frame_id,
-                path: path.to_string(),
-                libdir: libdir.to_string(),
-            };
-            write_frame(&mut self.stream, &req, self.max_frame_bytes)?;
-            let reply: HostReply = read_frame(&mut self.stream, self.max_frame_bytes)?;
+            let req = HostRequest::Load { frame_id, path: path.to_string(), libdir: libdir.to_string() };
+            write_frame(&mut self.stream, &req, self.max_frame_bytes)
+                .inspect_err(|_| self.poisoned = true)?;
+            let reply: HostReply = read_frame(&mut self.stream, self.max_frame_bytes)
+                .inspect_err(|_| self.poisoned = true)?;
             match reply {
-                HostReply::Loaded {
-                    frame_id: reply_id,
-                    library,
-                    magic,
-                    hooks,
-                } => {
-                    check_frame_id(frame_id, reply_id)?;
+                HostReply::Loaded { frame_id: reply_id, library, magic, hooks } => {
                     let check = (|| {
+                        check_frame_id(frame_id, reply_id)?;
                         let decoded_magic = magic.to_magic()?;
                         validate_magic(&library, Some(&decoded_magic))?;
-                        self.hooks.check_diff(&library, &hooks)?;
-                        Ok::<(), PgError>(())
+                        self.hooks.check_diff(&library, &hooks)
                     })();
                     if let Err(err) = check {
-                        // The rejected library may already be loaded or have mutated hooks in the
-                        // worker; poison this client so it cannot service subsequent requests.
+                        // The rejected library may already be loaded or have mutated hooks.
                         self.poisoned = true;
                         return Err(err);
                     }
@@ -277,7 +272,10 @@ mod unix {
                     check_frame_id(frame_id, reply_id)?;
                     Err(reply_to_pg_error(&sqlstate, message, detail, hint))
                 }
-                other => Err(unexpected_reply("Loaded", &other)),
+                other => {
+                    self.poisoned = true;
+                    Err(unexpected_reply("Loaded", &other))
+                }
             }
         }
 
@@ -305,28 +303,18 @@ mod unix {
                 args,
                 fn_id,
             };
-            write_frame(&mut self.stream, &req, self.max_frame_bytes)?;
+            write_frame(&mut self.stream, &req, self.max_frame_bytes)
+                .inspect_err(|_| self.poisoned = true)?;
             loop {
-                let reply: HostReply = read_frame(&mut self.stream, self.max_frame_bytes)?;
+                let reply: HostReply = read_frame(&mut self.stream, self.max_frame_bytes)
+                    .inspect_err(|_| self.poisoned = true)?;
                 match reply {
-                    HostReply::Notice {
-                        frame_id: reply_id,
-                        sqlstate,
-                        message,
-                        detail,
-                        hint,
-                    } => {
-                        check_frame_id(frame_id, reply_id)?;
+                    HostReply::Notice { frame_id: reply_id, sqlstate, message, detail, hint } => {
+                        check_frame_id(frame_id, reply_id).inspect_err(|_| self.poisoned = true)?;
                         on_notice(&sqlstate, &message, detail.as_deref(), hint.as_deref());
                     }
-                    HostReply::SpiExecute {
-                        frame_id: reply_id,
-                        call_id,
-                        sql,
-                        read_only,
-                        count,
-                    } => {
-                        check_frame_id(frame_id, reply_id)?;
+                    HostReply::SpiExecute { frame_id: reply_id, call_id, sql, read_only, count } => {
+                        check_frame_id(frame_id, reply_id).inspect_err(|_| self.poisoned = true)?;
                         let spi_outcome = on_spi(self, call_id, &sql, read_only, count);
                         let response = match spi_outcome {
                             Ok(val) => HostRequest::Call {
@@ -344,38 +332,29 @@ mod unix {
                                 fn_id: call_id,
                             },
                         };
-                        write_frame(&mut self.stream, &response, self.max_frame_bytes)?;
+                        write_frame(&mut self.stream, &response, self.max_frame_bytes)
+                            .inspect_err(|_| self.poisoned = true)?;
                     }
-                    HostReply::Value {
-                        frame_id: reply_id,
-                        value,
-                    } => {
-                        check_frame_id(frame_id, reply_id)?;
+                    HostReply::Value { frame_id: reply_id, value } => {
+                        check_frame_id(frame_id, reply_id).inspect_err(|_| self.poisoned = true)?;
                         return Ok(value);
                     }
-                    HostReply::Error {
-                        frame_id: reply_id,
-                        sqlstate,
-                        message,
-                        detail,
-                        hint,
-                    } => {
-                        check_frame_id(frame_id, reply_id)?;
+                    HostReply::Error { frame_id: reply_id, sqlstate, message, detail, hint } => {
+                        check_frame_id(frame_id, reply_id).inspect_err(|_| self.poisoned = true)?;
                         return Err(reply_to_pg_error(&sqlstate, message, detail, hint));
                     }
-                    other => return Err(unexpected_reply("Value/Error/SpiExecute/Notice", &other)),
+                    other => {
+                        self.poisoned = true;
+                        return Err(unexpected_reply("Value/Error/SpiExecute/Notice", &other));
+                    }
                 }
             }
         }
 
-        pub fn set_guc(&mut self, name: &str, value: &str) -> Result<()> {
+        pub fn set_guc(&mut self, name: &str, value: &str, is_superuser: bool) -> Result<()> {
             self.ensure_alive()?;
             let frame_id = self.alloc_frame_id();
-            let req = HostRequest::SetGuc {
-                frame_id,
-                name: name.to_string(),
-                value: value.to_string(),
-            };
+            let req = HostRequest::SetGuc { frame_id, name: name.to_string(), value: value.to_string(), is_superuser };
             self.send_ack(frame_id, &req)
         }
 
@@ -397,23 +376,22 @@ mod unix {
         }
 
         fn send_ack(&mut self, frame_id: u64, req: &HostRequest) -> Result<()> {
-            write_frame(&mut self.stream, req, self.max_frame_bytes)?;
-            let reply: HostReply = read_frame(&mut self.stream, self.max_frame_bytes)?;
+            write_frame(&mut self.stream, req, self.max_frame_bytes)
+                .inspect_err(|_| self.poisoned = true)?;
+            let reply: HostReply = read_frame(&mut self.stream, self.max_frame_bytes)
+                .inspect_err(|_| self.poisoned = true)?;
             match reply {
-                HostReply::Value {
-                    frame_id: reply_id, ..
-                } => check_frame_id(frame_id, reply_id),
-                HostReply::Error {
-                    frame_id: reply_id,
-                    sqlstate,
-                    message,
-                    detail,
-                    hint,
-                } => {
-                    check_frame_id(frame_id, reply_id)?;
+                HostReply::Value { frame_id: reply_id, .. } => {
+                    check_frame_id(frame_id, reply_id).inspect_err(|_| self.poisoned = true)
+                }
+                HostReply::Error { frame_id: reply_id, sqlstate, message, detail, hint } => {
+                    check_frame_id(frame_id, reply_id).inspect_err(|_| self.poisoned = true)?;
                     Err(reply_to_pg_error(&sqlstate, message, detail, hint))
                 }
-                other => Err(unexpected_reply("Value/Error", &other)),
+                other => {
+                    self.poisoned = true;
+                    Err(unexpected_reply("Value/Error", &other))
+                }
             }
         }
     }
@@ -605,7 +583,7 @@ mod unix {
             )?;
             assert_eq!(result.as_deref(), Some("outer(inner:7)"));
             assert_eq!(notices, vec![("00000".to_string(), "starting outer".to_string())]);
-            client.set_guc("work_mem", "16MB")?;
+            client.set_guc("work_mem", "16MB", false)?;
             client.invalidate("pg_proc", vec![12345])?;
             client.shutdown()?;
             handle
@@ -641,7 +619,7 @@ mod unix {
             assert!(err.message.contains("planner_hook"));
             // Poisoned client must reject subsequent operations without talking to the worker.
             assert!(client.load("other.so", "/mock/lib").is_err());
-            assert!(client.set_guc("work_mem", "16MB").is_err());
+            assert!(client.set_guc("work_mem", "16MB", false).is_err());
             handle
                 .join()
                 .map_err(|_| PgError::internal("loopback worker panicked"))??;
@@ -799,6 +777,10 @@ mod non_unix {
             &mut self.client
         }
 
+        pub fn set_guc(&mut self, _name: &str, _value: &str, _is_superuser: bool) -> Result<()> {
+            Err(unsupported_host())
+        }
+
         pub fn shutdown(self) -> Result<ExitStatus> {
             Err(unsupported_host())
         }
@@ -826,7 +808,7 @@ mod non_unix {
             Err(unsupported())
         }
 
-        pub fn set_guc(&mut self, _name: &str, _value: &str) -> Result<()> {
+        pub fn set_guc(&mut self, _name: &str, _value: &str, _is_superuser: bool) -> Result<()> {
             Err(unsupported())
         }
 

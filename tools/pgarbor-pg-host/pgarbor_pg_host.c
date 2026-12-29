@@ -42,6 +42,7 @@ static uint64_t g_shmem_bytes = 0;
 
 static int g_sock_fd = -1;
 static bool g_in_call = false;
+static bool g_protocol_error = false;
 static uint64_t g_active_frame_id = 0;
 static uint64_t g_next_call_id = 1;
 
@@ -205,6 +206,16 @@ PG_EXPORT ErrorData *CopyErrorData(void) {
 PG_EXPORT void FlushErrorState(void) {
     memset(g_err_stack, 0, sizeof(g_err_stack));
     g_err_depth = -1;
+}
+
+PG_EXPORT int pgarbor_err_depth(void) {
+    return g_err_depth;
+}
+
+PG_EXPORT void pgarbor_err_unwind(int depth) {
+    while (g_err_depth > depth && g_err_depth >= 0) {
+        pop_error_state();
+    }
 }
 
 PG_EXPORT void pgarbor_re_throw(void) {
@@ -590,6 +601,18 @@ static void retire_guc_str(char *s) {
     g_retired_guc_strs[g_retired_guc_strs_len++] = s;
 }
 
+static void unretire_guc_str(char *s, size_t since) {
+    if (s == NULL) {
+        return;
+    }
+    for (size_t i = since; i < g_retired_guc_strs_len; i++) {
+        if (g_retired_guc_strs[i] == s) {
+            g_retired_guc_strs[i] = NULL;
+            return;
+        }
+    }
+}
+
 static void rollback_gucs_to(size_t prev_len) {
     while (g_gucs_len > prev_len) {
         g_gucs_len--;
@@ -599,6 +622,54 @@ static void rollback_gucs_to(size_t prev_len) {
         free(g_gucs[g_gucs_len].current_val);
         memset(&g_gucs[g_gucs_len], 0, sizeof(g_gucs[g_gucs_len]));
     }
+}
+
+static void rollback_init_state(
+    void *prev_exec_start,
+    void *prev_exec_run,
+    void *prev_planner,
+    void *prev_proc_util,
+    size_t prev_bgworkers_len,
+    uint64_t prev_shmem_bytes,
+    const GucStringEntry *saved_gucs,
+    size_t prev_gucs_len,
+    size_t prev_retired_len,
+    MemoryContext init_ctx
+) {
+    ExecutorStart_hook = prev_exec_start;
+    ExecutorRun_hook = prev_exec_run;
+    planner_hook = prev_planner;
+    ProcessUtility_hook = prev_proc_util;
+    while (g_bgworkers_len > prev_bgworkers_len) {
+        g_bgworkers_len--;
+        free(g_bgworkers[g_bgworkers_len]);
+        g_bgworkers[g_bgworkers_len] = NULL;
+    }
+    g_shmem_bytes = prev_shmem_bytes;
+    rollback_gucs_to(prev_gucs_len);
+    if (saved_gucs != NULL) {
+        for (size_t i = 0; i < prev_gucs_len; i++) {
+            GucStringEntry *cur = &g_gucs[i];
+            const GucStringEntry *prev = &saved_gucs[i];
+            if (cur->short_desc != prev->short_desc) {
+                retire_guc_str(cur->short_desc);
+                unretire_guc_str(prev->short_desc, prev_retired_len);
+            }
+            if (cur->long_desc != prev->long_desc) {
+                retire_guc_str(cur->long_desc);
+                unretire_guc_str(prev->long_desc, prev_retired_len);
+            }
+            if (cur->current_val != prev->current_val) {
+                retire_guc_str(cur->current_val);
+                unretire_guc_str(prev->current_val, prev_retired_len);
+            }
+            *cur = *prev;
+            if (cur->value_addr != NULL) {
+                *cur->value_addr = cur->current_val;
+            }
+        }
+    }
+    pgarbor_mcxt_reset(init_ctx);
 }
 
 static GucStringEntry *find_guc(const char *name) {
@@ -834,11 +905,99 @@ static void sb_push_fmt(StrBuf *sb, const char *fmt, ...) {
     sb->len += (size_t)needed;
 }
 
-static void sb_push_json_str(StrBuf *sb, const char *s) {
+static bool utf8_validate_and_json_len(
+    const char *s,
+    size_t len,
+    size_t *out_encoded_len,
+    bool *out_has_nul,
+    bool *out_valid_utf8
+) {
+    size_t enc = 0;
+    bool has_nul = false;
+    bool valid = true;
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == 0) {
+            has_nul = true;
+            valid = false;
+            break;
+        }
+        size_t add = 1;
+        if (c < 0x80u) {
+            switch (c) {
+                case '"':
+                case '\\':
+                case '\b':
+                case '\f':
+                case '\n':
+                case '\r':
+                case '\t':
+                    add = 2;
+                    break;
+                default:
+                    if (c < 0x20u) {
+                        add = 6;
+                    }
+                    break;
+            }
+            i++;
+        } else {
+            size_t need = 0;
+            uint32_t cp = 0;
+            uint32_t min_cp = 0;
+            if (c >= 0xC2u && c <= 0xDFu) {
+                need = 1;
+                cp = (uint32_t)(c & 0x1Fu);
+                min_cp = 0x80u;
+            } else if (c >= 0xE0u && c <= 0xEFu) {
+                need = 2;
+                cp = (uint32_t)(c & 0x0Fu);
+                min_cp = 0x800u;
+            } else if (c >= 0xF0u && c <= 0xF4u) {
+                need = 3;
+                cp = (uint32_t)(c & 0x07u);
+                min_cp = 0x10000u;
+            } else {
+                valid = false;
+                break;
+            }
+            if (len - i - 1 < need) {
+                valid = false;
+                break;
+            }
+            for (size_t k = 1; k <= need; k++) {
+                unsigned char cont = (unsigned char)s[i + k];
+                if ((cont & 0xC0u) != 0x80u) {
+                    valid = false;
+                    break;
+                }
+                cp = (cp << 6) | (uint32_t)(cont & 0x3Fu);
+            }
+            if (!valid || cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                valid = false;
+                break;
+            }
+            add = 1 + need;
+            i += add;
+        }
+        if (add > SIZE_MAX - enc) {
+            enc = SIZE_MAX;
+            break;
+        }
+        enc += add;
+    }
+    *out_encoded_len = enc;
+    *out_has_nul = has_nul;
+    *out_valid_utf8 = valid;
+    return valid;
+}
+
+static void sb_push_json_bytes(StrBuf *sb, const char *s, size_t len) {
     sb_push_char(sb, '"');
     if (s != NULL) {
-        for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
-            unsigned char c = *p;
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)s[i];
             switch (c) {
                 case '"':
                     sb_push_bytes(sb, "\\\"", 2);
@@ -862,7 +1021,7 @@ static void sb_push_json_str(StrBuf *sb, const char *s) {
                     sb_push_bytes(sb, "\\t", 2);
                     break;
                 default:
-                    if (c < 0x20) {
+                    if (c < 0x20u) {
                         sb_push_fmt(sb, "\\u%04x", (unsigned int)c);
                     } else {
                         sb_push_char(sb, (char)c);
@@ -872,6 +1031,10 @@ static void sb_push_json_str(StrBuf *sb, const char *s) {
         }
     }
     sb_push_char(sb, '"');
+}
+
+static void sb_push_json_str(StrBuf *sb, const char *s) {
+    sb_push_json_bytes(sb, s, s != NULL ? strlen(s) : 0);
 }
 
 static void sb_push_json_opt_str(StrBuf *sb, const char *s) {
@@ -1584,6 +1747,65 @@ static bool send_value(uint64_t frame_id, const char *value) {
     return ok;
 }
 
+static bool send_checked_string_value(
+    uint64_t frame_id,
+    const char *s,
+    size_t len,
+    const char *too_large_msg
+) {
+    if (len > MAX_FRAME_BYTES || len > MaxAllocSize) {
+        return send_error(frame_id, "54000", too_large_msg, NULL, NULL);
+    }
+    size_t encoded_len = 0;
+    bool has_nul = false;
+    bool valid_utf8 = false;
+    utf8_validate_and_json_len(s, len, &encoded_len, &has_nul, &valid_utf8);
+    if (has_nul) {
+        return send_error(
+            frame_id,
+            "22021",
+            "invalid byte sequence for encoding \"UTF8\": 0x00",
+            NULL,
+            NULL
+        );
+    }
+    if (!valid_utf8) {
+        return send_error(
+            frame_id,
+            "22021",
+            "invalid byte sequence for encoding \"UTF8\"",
+            NULL,
+            NULL
+        );
+    }
+    char prefix[64];
+    int prefix_len = snprintf(
+        prefix,
+        sizeof(prefix),
+        "{\"op\":\"value\",\"frame_id\":%" PRIu64 ",\"value\":",
+        frame_id
+    );
+    if (prefix_len < 0 || (size_t)prefix_len >= sizeof(prefix)) {
+        return send_error(frame_id, "XX000", "failed to format value frame header", NULL, NULL);
+    }
+    size_t overhead = (size_t)prefix_len + 3u; /* '"', '"', '}' */
+    if (overhead > MAX_FRAME_BYTES || encoded_len > MAX_FRAME_BYTES - overhead) {
+        return send_error(frame_id, "54000", too_large_msg, NULL, NULL);
+    }
+    StrBuf sb;
+    sb_init(&sb);
+    if (!sb_reserve(&sb, overhead + encoded_len)) {
+        sb_free(&sb);
+        return send_error(frame_id, "53200", "out of memory", NULL, NULL);
+    }
+    sb_push_bytes(&sb, prefix, (size_t)prefix_len);
+    sb_push_json_bytes(&sb, s, len);
+    sb_push_char(&sb, '}');
+    bool ok = send_sb(&sb);
+    sb_free(&sb);
+    return ok;
+}
+
 static void sb_push_hook_snapshot(StrBuf *sb) {
     sb_push_str(sb, "{\"hooks\":{");
     sb_push_fmt(
@@ -1690,79 +1912,106 @@ PG_EXPORT int pgarbor_spi_execute(
     bool sent = send_sb(&sb);
     sb_free(&sb);
     if (!sent) {
+        g_protocol_error = true;
         if (out_err != NULL) {
             *out_err = xstrdup("failed to send SPI execute frame");
         }
         return -1;
     }
 
-    char *raw = NULL;
-    size_t raw_len = 0;
-    if (!recv_frame(g_sock_fd, &raw, &raw_len)) {
-        if (out_err != NULL) {
-            *out_err = xstrdup("failed to read SPI reply frame");
-        }
-        return -1;
-    }
-    JsonVal *msg = json_parse(raw, raw_len);
-    free(raw);
-    if (msg == NULL) {
-        if (out_err != NULL) {
-            *out_err = xstrdup("malformed JSON in SPI reply frame");
-        }
-        return -1;
-    }
-
-    const char *op = json_get_str(msg, "op");
-    const char *lib = json_get_str(msg, "library");
-    const char *sym = json_get_str(msg, "symbol");
-    uint64_t fn_id = 0;
-    uint64_t reply_frame_id = 0;
-    const JsonVal *args = json_get(msg, "args");
-    bool matched = op != NULL && strcmp(op, "call") == 0
-        && lib != NULL && strcmp(lib, "$spi") == 0
-        && sym != NULL
-        && json_get_u64(msg, "frame_id", &reply_frame_id) && reply_frame_id == g_active_frame_id
-        && json_get_u64(msg, "fn_id", &fn_id) && fn_id == call_id
-        && args != NULL && args->kind == JSON_ARRAY;
-    if (!matched) {
-        json_free(msg);
-        if (out_err != NULL) {
-            *out_err = xstrdup("unexpected frame while awaiting SPI reply");
-        }
-        return -1;
-    }
-
-    if (strcmp(sym, "result") == 0) {
-        if (out_val != NULL && args->items_len >= 1) {
-            const JsonVal *first = args->items[0];
-            if (first->kind == JSON_STRING) {
-                *out_val = xstrdup(first->str_val);
+    for (;;) {
+        char *raw = NULL;
+        size_t raw_len = 0;
+        if (!recv_frame(g_sock_fd, &raw, &raw_len)) {
+            g_protocol_error = true;
+            if (out_err != NULL) {
+                *out_err = xstrdup("failed to read SPI reply frame");
             }
+            return -1;
         }
-        json_free(msg);
-        return 0;
-    }
+        JsonVal *msg = json_parse(raw, raw_len);
+        free(raw);
+        if (msg == NULL) {
+            g_protocol_error = true;
+            if (out_err != NULL) {
+                *out_err = xstrdup("malformed JSON in SPI reply frame");
+            }
+            return -1;
+        }
 
-    if (strcmp(sym, "error") == 0) {
-        const char *err_msg = "SPI execute failed";
-        if (args->items_len >= 2 && args->items[1]->kind == JSON_STRING) {
-            err_msg = args->items[1]->str_val;
-        } else if (args->items_len >= 1 && args->items[0]->kind == JSON_STRING) {
-            err_msg = args->items[0]->str_val;
+        const char *op = json_get_str(msg, "op");
+        const char *lib = json_get_str(msg, "library");
+        const char *sym = json_get_str(msg, "symbol");
+        uint64_t fn_id = 0;
+        uint64_t reply_frame_id = 0;
+        const JsonVal *args = json_get(msg, "args");
+        bool has_frame_id = json_get_u64(msg, "frame_id", &reply_frame_id);
+        bool is_spi_call = op != NULL && strcmp(op, "call") == 0
+            && lib != NULL && strcmp(lib, "$spi") == 0;
+        bool matched = is_spi_call
+            && sym != NULL
+            && has_frame_id && reply_frame_id == g_active_frame_id
+            && json_get_u64(msg, "fn_id", &fn_id) && fn_id == call_id
+            && args != NULL && args->kind == JSON_ARRAY;
+        if (!matched) {
+            if (op != NULL && has_frame_id && !is_spi_call && reply_frame_id != g_active_frame_id) {
+                bool err_sent = send_error(
+                    reply_frame_id,
+                    "08P01",
+                    "nested RPC is not supported while awaiting SPI reply",
+                    NULL,
+                    NULL
+                );
+                json_free(msg);
+                if (!err_sent) {
+                    g_protocol_error = true;
+                    if (out_err != NULL) {
+                        *out_err = xstrdup("failed to send protocol error for nested RPC");
+                    }
+                    return -1;
+                }
+                continue;
+            }
+            json_free(msg);
+            g_protocol_error = true;
+            if (out_err != NULL) {
+                *out_err = xstrdup("unexpected frame while awaiting SPI reply");
+            }
+            return -1;
         }
-        if (out_err != NULL) {
-            *out_err = xstrdup(err_msg);
+
+        if (strcmp(sym, "result") == 0) {
+            if (out_val != NULL && args->items_len >= 1) {
+                const JsonVal *first = args->items[0];
+                if (first->kind == JSON_STRING) {
+                    *out_val = xstrdup(first->str_val);
+                }
+            }
+            json_free(msg);
+            return 0;
         }
+
+        if (strcmp(sym, "error") == 0) {
+            const char *err_msg = "SPI execute failed";
+            if (args->items_len >= 2 && args->items[1]->kind == JSON_STRING) {
+                err_msg = args->items[1]->str_val;
+            } else if (args->items_len >= 1 && args->items[0]->kind == JSON_STRING) {
+                err_msg = args->items[0]->str_val;
+            }
+            if (out_err != NULL) {
+                *out_err = xstrdup(err_msg);
+            }
+            json_free(msg);
+            return -1;
+        }
+
         json_free(msg);
+        g_protocol_error = true;
+        if (out_err != NULL) {
+            *out_err = xstrdup("unknown $spi reply symbol");
+        }
         return -1;
     }
-
-    json_free(msg);
-    if (out_err != NULL) {
-        *out_err = xstrdup("unknown $spi reply symbol");
-    }
-    return -1;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1974,7 +2223,7 @@ static bool handle_load(uint64_t frame_id, const JsonVal *req) {
     }
 
     dlerror();
-    void *handle = dlopen(resolved, RTLD_NOW | RTLD_GLOBAL);
+    void *handle = dlopen(resolved, RTLD_NOW | RTLD_LOCAL);
     if (handle == NULL) {
         const char *reason = dlerror();
         StrBuf msg;
@@ -2031,7 +2280,30 @@ static bool handle_load(uint64_t frame_id, const JsonVal *req) {
 
     /* Run _PG_init once if exported, in a resettable context guarded by PG_TRY / PG_CATCH. */
     struct MemoryContextData init_ctx = { NULL, "InitMemoryContext" };
+    void *prev_exec_start = ExecutorStart_hook;
+    void *prev_exec_run = ExecutorRun_hook;
+    void *prev_planner = planner_hook;
+    void *prev_proc_util = ProcessUtility_hook;
+    size_t prev_bgworkers_len = g_bgworkers_len;
+    uint64_t prev_shmem_bytes = g_shmem_bytes;
     size_t prev_gucs_len = g_gucs_len;
+    size_t prev_retired_len = g_retired_guc_strs_len;
+    GucStringEntry *saved_gucs = NULL;
+    if (prev_gucs_len > 0) {
+        if (prev_gucs_len > SIZE_MAX / sizeof(GucStringEntry)) {
+            dlclose(handle);
+            free(resolved);
+            return send_error(frame_id, "53200", "out of memory", NULL, NULL);
+        }
+        saved_gucs = (GucStringEntry *)malloc(prev_gucs_len * sizeof(GucStringEntry));
+        if (saved_gucs == NULL) {
+            dlclose(handle);
+            free(resolved);
+            return send_error(frame_id, "53200", "out of memory", NULL, NULL);
+        }
+        memcpy(saved_gucs, g_gucs, prev_gucs_len * sizeof(GucStringEntry));
+    }
+
     dlerror();
     void *init_sym = dlsym(handle, "_PG_init");
     if (init_sym != NULL) {
@@ -2061,8 +2333,19 @@ static bool handle_load(uint64_t frame_id, const JsonVal *req) {
         if (init_failed) {
             char sqlstate[6];
             decode_sqlstate(init_err.sqlerrcode, sqlstate);
-            rollback_gucs_to(prev_gucs_len);
-            pgarbor_mcxt_reset(&init_ctx);
+            rollback_init_state(
+                prev_exec_start,
+                prev_exec_run,
+                prev_planner,
+                prev_proc_util,
+                prev_bgworkers_len,
+                prev_shmem_bytes,
+                saved_gucs,
+                prev_gucs_len,
+                prev_retired_len,
+                &init_ctx
+            );
+            free(saved_gucs);
             dlclose(handle);
             free(resolved);
             return send_error(
@@ -2080,16 +2363,38 @@ static bool handle_load(uint64_t frame_id, const JsonVal *req) {
     if (g_libs_len == g_libs_cap) {
         size_t next = g_libs_cap == 0 ? 4 : g_libs_cap * 2;
         if (next > SIZE_MAX / sizeof(LoadedLib)) {
-            rollback_gucs_to(prev_gucs_len);
-            pgarbor_mcxt_reset(&init_ctx);
+            rollback_init_state(
+                prev_exec_start,
+                prev_exec_run,
+                prev_planner,
+                prev_proc_util,
+                prev_bgworkers_len,
+                prev_shmem_bytes,
+                saved_gucs,
+                prev_gucs_len,
+                prev_retired_len,
+                &init_ctx
+            );
+            free(saved_gucs);
             dlclose(handle);
             free(resolved);
             return send_error(frame_id, "53200", "out of memory", NULL, NULL);
         }
         LoadedLib *grown = (LoadedLib *)realloc(g_libs, next * sizeof(LoadedLib));
         if (grown == NULL) {
-            rollback_gucs_to(prev_gucs_len);
-            pgarbor_mcxt_reset(&init_ctx);
+            rollback_init_state(
+                prev_exec_start,
+                prev_exec_run,
+                prev_planner,
+                prev_proc_util,
+                prev_bgworkers_len,
+                prev_shmem_bytes,
+                saved_gucs,
+                prev_gucs_len,
+                prev_retired_len,
+                &init_ctx
+            );
+            free(saved_gucs);
             dlclose(handle);
             free(resolved);
             return send_error(frame_id, "53200", "out of memory", NULL, NULL);
@@ -2099,12 +2404,24 @@ static bool handle_load(uint64_t frame_id, const JsonVal *req) {
     }
     char *req_dup = xstrdup(path);
     if (req_dup == NULL) {
-        rollback_gucs_to(prev_gucs_len);
-        pgarbor_mcxt_reset(&init_ctx);
+        rollback_init_state(
+            prev_exec_start,
+            prev_exec_run,
+            prev_planner,
+            prev_proc_util,
+            prev_bgworkers_len,
+            prev_shmem_bytes,
+            saved_gucs,
+            prev_gucs_len,
+            prev_retired_len,
+            &init_ctx
+        );
+        free(saved_gucs);
         dlclose(handle);
         free(resolved);
         return send_error(frame_id, "53200", "out of memory", NULL, NULL);
     }
+    free(saved_gucs);
     /* Adopt long-lived _PG_init allocations into TopMemoryContext so they stay valid. */
     mcxt_adopt(TopMemoryContext, &init_ctx);
     g_libs[g_libs_len].requested_path = req_dup;
@@ -2280,7 +2597,17 @@ static bool handle_call(uint64_t frame_id, const JsonVal *req) {
             }
             case PGARBOR_RET_CSTRING: {
                 const char *s = (const char *)(uintptr_t)ret;
-                ok = send_value(frame_id, s);
+                if (s == NULL) {
+                    ok = send_value(frame_id, NULL);
+                } else {
+                    size_t slen = strnlen(s, MAX_FRAME_BYTES + 1);
+                    ok = send_checked_string_value(
+                        frame_id,
+                        s,
+                        slen,
+                        "cstring return value exceeds maximum allowed size"
+                    );
+                }
                 break;
             }
             case PGARBOR_RET_TEXT: {
@@ -2289,35 +2616,12 @@ static bool handle_call(uint64_t frame_id, const JsonVal *req) {
                     ok = send_value(frame_id, NULL);
                 } else {
                     size_t tlen = VARSIZE_ANY_EXHDR(t);
-                    if (tlen > MAX_FRAME_BYTES || tlen > MaxAllocSize || tlen >= SIZE_MAX) {
-                        ok = send_error(
-                            frame_id,
-                            "54000",
-                            "text return value exceeds maximum allowed size",
-                            NULL,
-                            NULL
-                        );
-                    } else if (tlen > 0 && memchr(VARDATA_ANY(t), '\0', tlen) != NULL) {
-                        ok = send_error(
-                            frame_id,
-                            "22021",
-                            "invalid byte sequence for encoding \"UTF8\": 0x00",
-                            NULL,
-                            NULL
-                        );
-                    } else {
-                        char *tmp = (char *)malloc(tlen + 1);
-                        if (tmp == NULL) {
-                            ok = send_error(frame_id, "53200", "out of memory", NULL, NULL);
-                        } else {
-                            if (tlen > 0) {
-                                memcpy(tmp, VARDATA_ANY(t), tlen);
-                            }
-                            tmp[tlen] = '\0';
-                            ok = send_value(frame_id, tmp);
-                            free(tmp);
-                        }
-                    }
+                    ok = send_checked_string_value(
+                        frame_id,
+                        tlen > 0 ? VARDATA_ANY(t) : "",
+                        tlen,
+                        "text return value exceeds maximum allowed size"
+                    );
                 }
                 break;
             }
@@ -2432,6 +2736,7 @@ static bool handle_set_guc(uint64_t frame_id, const JsonVal *req) {
         );
     }
     if (!check_ok) {
+        FlushErrorState();
         pgarbor_mcxt_reset(&guc_ctx);
         CurrentMemoryContext = prev_ctx;
         free(orig_candidate);
@@ -2481,7 +2786,7 @@ static bool handle_set_guc(uint64_t frame_id, const JsonVal *req) {
     free(orig_candidate);
 
     if (assign_threw) {
-        free(accepted);
+        retire_guc_str(accepted);
         char sqlstate[6];
         decode_sqlstate(err_copy.sqlerrcode, sqlstate);
         return send_error(
@@ -2498,7 +2803,7 @@ static bool handle_set_guc(uint64_t frame_id, const JsonVal *req) {
     if (entry->value_addr != NULL) {
         *entry->value_addr = entry->current_val;
     }
-    free(old_val);
+    retire_guc_str(old_val);
     return send_value(frame_id, NULL);
 }
 
@@ -2633,8 +2938,9 @@ int main(int argc, char **argv) {
             ok = send_error(frame_id, "0A000", "unsupported host operation", NULL, NULL);
         }
 
+        FlushErrorState();
         json_free(req);
-        if (!ok) {
+        if (!ok || g_protocol_error) {
             exit_code = 1;
             break;
         }

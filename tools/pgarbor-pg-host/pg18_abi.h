@@ -252,6 +252,8 @@ PG_EXPORT void pgarbor_re_throw(void);
 PG_EXPORT const ErrorData *pgarbor_current_error_data(void);
 PG_EXPORT ErrorData *CopyErrorData(void);
 PG_EXPORT void FlushErrorState(void);
+PG_EXPORT int pgarbor_err_depth(void);
+PG_EXPORT void pgarbor_err_unwind(int depth);
 
 #define ereport(elevel, ...)                                                     \
     do {                                                                         \
@@ -270,6 +272,7 @@ PG_EXPORT void FlushErrorState(void);
 #define PG_TRY()                                                                 \
     do {                                                                         \
         sigjmp_buf *volatile _save_exception_stack = PG_exception_stack;         \
+        int volatile _save_err_depth = pgarbor_err_depth();                      \
         sigjmp_buf _local_sigjmp_buf;                                            \
         if (sigsetjmp(_local_sigjmp_buf, 0) == 0) {                              \
             PG_exception_stack = &_local_sigjmp_buf
@@ -283,6 +286,7 @@ PG_EXPORT void FlushErrorState(void);
             }                                                                    \
         }                                                                        \
         PG_exception_stack = _save_exception_stack;                              \
+        pgarbor_err_unwind(_save_err_depth);                                     \
     } while (0)
 
 #define PG_RE_THROW() pgarbor_re_throw()

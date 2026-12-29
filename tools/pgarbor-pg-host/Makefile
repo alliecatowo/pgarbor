@@ -20,7 +20,8 @@ EXT_LIBS := \
   $(BUILD_DIR)/sample_ext$(DLSUFFIX) \
   $(BUILD_DIR)/bad_magic_ext$(DLSUFFIX) \
   $(BUILD_DIR)/hook_ext$(DLSUFFIX) \
-  $(BUILD_DIR)/abi_v18_ext$(DLSUFFIX)
+  $(BUILD_DIR)/abi_v18_ext$(DLSUFFIX) \
+  $(BUILD_DIR)/failing_init_ext$(DLSUFFIX)
 
 .PHONY: all test-asan clean
 
@@ -33,7 +34,8 @@ ASAN_EXT_LIBS := \
   $(ASAN_BUILD_DIR)/sample_ext$(DLSUFFIX) \
   $(ASAN_BUILD_DIR)/bad_magic_ext$(DLSUFFIX) \
   $(ASAN_BUILD_DIR)/hook_ext$(DLSUFFIX) \
-  $(ASAN_BUILD_DIR)/abi_v18_ext$(DLSUFFIX)
+  $(ASAN_BUILD_DIR)/abi_v18_ext$(DLSUFFIX) \
+  $(ASAN_BUILD_DIR)/failing_init_ext$(DLSUFFIX)
 
 test-asan: $(ASAN_HOST_BIN) $(ASAN_EXT_LIBS)
 	@echo "Built ASan/UBSan C11 host and test extensions in $(ASAN_BUILD_DIR)"
@@ -42,7 +44,7 @@ test-asan: $(ASAN_HOST_BIN) $(ASAN_EXT_LIBS)
 	fi
 	@printf '%s\n' \
 	  'import json, os, socket, struct, subprocess, sys, tempfile' \
-	  'host_bin, libdir, ext = sys.argv[1], sys.argv[2], sys.argv[3]' \
+	  'host_bin, libdir, ext, fail_ext, sample_ext = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]' \
 	  'def send(s, obj):' \
 	  '    data = json.dumps(obj).encode("utf-8")' \
 	  '    s.sendall(struct.pack("<I", len(data)) + data)' \
@@ -82,7 +84,44 @@ test-asan: $(ASAN_HOST_BIN) $(ASAN_EXT_LIBS)
 	  '            r = recv(conn); assert r["op"] == "error" and r["sqlstate"] == "22000" and r["message"] == "boom:kaboom" and r["detail"] == "detail text" and r["hint"] == "hint text", r' \
 	  '            send(conn, {"op": "call", "frame_id": 9, "library": ext, "symbol": "arena_text_roundtrip", "args": ["still_alive"], "fn_id": 7})' \
 	  '            assert recv(conn)["value"] == "hi:still_alive"' \
-	  '            send(conn, {"op": "shutdown", "frame_id": 10})' \
+	  '            send(conn, {"op": "call", "frame_id": 10, "library": ext, "symbol": "cache_greeting_ptr", "args": [], "fn_id": 8})' \
+	  '            assert recv(conn)["value"] == "hi"' \
+	  '            send(conn, {"op": "load", "frame_id": 11, "path": fail_ext, "libdir": libdir})' \
+	  '            r = recv(conn); assert r["op"] == "error" and r["sqlstate"] == "XX000" and "init failed intentionally" in r["message"], r' \
+	  '            send(conn, {"op": "load", "frame_id": 12, "path": sample_ext, "libdir": libdir})' \
+	  '            r = recv(conn); assert r["op"] == "loaded", r' \
+	  '            assert all(v == 0 for v in r["hooks"]["hooks"].values()), r' \
+	  '            assert r["hooks"]["bgworkers"] == [], r' \
+	  '            assert r["hooks"]["shmem_bytes"] == 0, r' \
+	  '            send(conn, {"op": "call", "frame_id": 13, "library": ext, "symbol": "read_guc", "args": [], "fn_id": 9})' \
+	  '            assert recv(conn)["value"] == "hi"' \
+	  '            send(conn, {"op": "set_guc", "frame_id": 14, "name": "abi_v18.greeting", "value": "after_rb"})' \
+	  '            assert recv(conn)["op"] == "value"' \
+	  '            send(conn, {"op": "call", "frame_id": 15, "library": ext, "symbol": "read_cached_greeting_ptr", "args": [], "fn_id": 10})' \
+	  '            assert recv(conn)["value"] == "hi"' \
+	  '            send(conn, {"op": "set_guc", "frame_id": 16, "name": "abi_v18.suset_var", "value": "nope"})' \
+	  '            r = recv(conn); assert r["op"] == "error" and r["sqlstate"] == "42501", r' \
+	  '            send(conn, {"op": "set_guc", "frame_id": 17, "name": "abi_v18.suset_var", "value": "su_val", "is_superuser": True})' \
+	  '            assert recv(conn)["op"] == "value"' \
+	  '            send(conn, {"op": "call", "frame_id": 18, "library": ext, "symbol": "read_suset_guc", "args": [], "fn_id": 11})' \
+	  '            assert recv(conn)["value"] == "su_val"' \
+	  '            send(conn, {"op": "set_guc", "frame_id": 19, "name": "abi_v18.checked_var", "value": "assign_throw"})' \
+	  '            r = recv(conn); assert r["op"] == "error" and r["sqlstate"] == "XX000", r' \
+	  '            send(conn, {"op": "call", "frame_id": 20, "library": ext, "symbol": "read_last_assigned", "args": [], "fn_id": 12})' \
+	  '            assert recv(conn)["value"] == "assign_throw"' \
+	  '            send(conn, {"op": "call", "frame_id": 21, "library": ext, "symbol": "six_caught_errors", "args": [], "fn_id": 13})' \
+	  '            assert recv(conn)["value"] == "six_ok"' \
+	  '            send(conn, {"op": "call", "frame_id": 22, "library": ext, "symbol": "return_oversized_text", "args": [], "fn_id": 14})' \
+	  '            r = recv(conn); assert r["op"] == "error" and r["sqlstate"] == "54000", r' \
+	  '            send(conn, {"op": "call", "frame_id": 23, "library": ext, "symbol": "return_oversized_escaped_text", "args": [], "fn_id": 15})' \
+	  '            r = recv(conn); assert r["op"] == "error" and r["sqlstate"] == "54000", r' \
+	  '            send(conn, {"op": "call", "frame_id": 24, "library": ext, "symbol": "return_oversized_cstring", "args": [], "fn_id": 16})' \
+	  '            r = recv(conn); assert r["op"] == "error" and r["sqlstate"] == "54000", r' \
+	  '            send(conn, {"op": "call", "frame_id": 25, "library": ext, "symbol": "return_invalid_utf8_cstring", "args": [], "fn_id": 17})' \
+	  '            r = recv(conn); assert r["op"] == "error" and r["sqlstate"] == "22021", r' \
+	  '            send(conn, {"op": "call", "frame_id": 26, "library": ext, "symbol": "read_guc", "args": [], "fn_id": 18})' \
+	  '            assert recv(conn)["value"] == "after_rb"' \
+	  '            send(conn, {"op": "shutdown", "frame_id": 27})' \
 	  '            assert recv(conn)["op"] == "value"' \
 	  '        finally:' \
 	  '            conn.close()' \
@@ -90,7 +129,7 @@ test-asan: $(ASAN_HOST_BIN) $(ASAN_EXT_LIBS)
 	  '        rc = proc.wait(timeout=5)' \
 	  '        srv.close()' \
 	  '        assert rc == 0, f"host exited with {rc}"' \
-	| python3 - "$(ASAN_HOST_BIN)" "$(ASAN_BUILD_DIR)" "$(ASAN_BUILD_DIR)/abi_v18_ext$(DLSUFFIX)"
+	| python3 - "$(ASAN_HOST_BIN)" "$(ASAN_BUILD_DIR)" "$(ASAN_BUILD_DIR)/abi_v18_ext$(DLSUFFIX)" "$(ASAN_BUILD_DIR)/failing_init_ext$(DLSUFFIX)" "$(ASAN_BUILD_DIR)/sample_ext$(DLSUFFIX)"
 	@echo "ASan/UBSan smoke check passed"
 
 $(ASAN_BUILD_DIR):
@@ -111,6 +150,9 @@ $(ASAN_BUILD_DIR)/hook_ext$(DLSUFFIX): test_ext/hook_ext.c pg18_abi.h | $(ASAN_B
 $(ASAN_BUILD_DIR)/abi_v18_ext$(DLSUFFIX): test_ext/abi_v18_ext.c pg18_abi.h | $(ASAN_BUILD_DIR)
 	$(CC) $(CFLAGS) $(ASAN_FLAGS) -fPIC $(EXT_LDFLAGS) -o $@ test_ext/abi_v18_ext.c
 
+$(ASAN_BUILD_DIR)/failing_init_ext$(DLSUFFIX): test_ext/failing_init_ext.c pg18_abi.h | $(ASAN_BUILD_DIR)
+	$(CC) $(CFLAGS) $(ASAN_FLAGS) -fPIC $(EXT_LDFLAGS) -o $@ test_ext/failing_init_ext.c
+
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
@@ -128,6 +170,9 @@ $(BUILD_DIR)/hook_ext$(DLSUFFIX): test_ext/hook_ext.c pg18_abi.h | $(BUILD_DIR)
 
 $(BUILD_DIR)/abi_v18_ext$(DLSUFFIX): test_ext/abi_v18_ext.c pg18_abi.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -fPIC $(EXT_LDFLAGS) -o $@ test_ext/abi_v18_ext.c
+
+$(BUILD_DIR)/failing_init_ext$(DLSUFFIX): test_ext/failing_init_ext.c pg18_abi.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -fPIC $(EXT_LDFLAGS) -o $@ test_ext/failing_init_ext.c
 
 clean:
 	rm -rf $(BUILD_DIR) $(ASAN_BUILD_DIR)
