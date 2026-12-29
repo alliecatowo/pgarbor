@@ -133,7 +133,7 @@ fn for_each_float8(rows: &[Row], col: usize, mut f: impl FnMut(f64) -> Result<()
 }
 
 #[inline]
-fn add_int8_exact(sum: &mut i128, overflow: &mut Option<Box<Numeric>>, v: i64) -> Result<()> {
+pub(crate) fn add_int8_exact(sum: &mut i128, overflow: &mut Option<Box<Numeric>>, v: i64) -> Result<()> {
     if let Some(num) = overflow.as_mut() {
         **num = arith::add(num, &Numeric::from_i64(v))?;
     } else if let Some(next) = sum.checked_add(i128::from(v)) {
@@ -145,7 +145,7 @@ fn add_int8_exact(sum: &mut i128, overflow: &mut Option<Box<Numeric>>, v: i64) -
 }
 
 #[inline]
-fn step_float8_sum(cur: &mut Option<f64>, v: f64) -> Result<()> {
+pub(crate) fn step_float8_sum(cur: &mut Option<f64>, v: f64) -> Result<()> {
     *cur = Some(match *cur {
         None => v,
         Some(s) => {
@@ -161,7 +161,7 @@ fn step_float8_sum(cur: &mut Option<f64>, v: f64) -> Result<()> {
 
 /// PG 18.7 `float8_accum` (Youngs-Cramer) update matching `pgarbor_types::agg::basic::FloatAvg`.
 #[inline]
-fn step_float8_avg(n: &mut i64, sx: &mut f64, sxx: &mut f64, v: f64) -> Result<()> {
+pub(crate) fn step_float8_avg(n: &mut i64, sx: &mut f64, sxx: &mut f64, v: f64) -> Result<()> {
     let prev_n = *n as f64;
     let next_n = prev_n + 1.0;
     let next_sx = *sx + v;

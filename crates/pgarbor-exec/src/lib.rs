@@ -33,6 +33,7 @@ mod cursor_commands;
 mod in_use;
 pub mod after;
 pub(crate) mod batch;
+pub(crate) mod batch_hashagg;
 mod stat_counts;
 mod trigger_stats;
 mod triggers;
