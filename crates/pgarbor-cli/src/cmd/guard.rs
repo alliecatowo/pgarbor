@@ -156,17 +156,7 @@ fn parse_string_list(item: &toml_edit::Item, key: &str) -> CliResult<BTreeSet<St
 // ----------------------------------------------------------------------------- SQL lexer
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum TokKind {
-    Word(String), // unquoted ASCII-uppercased keyword/identifier
-    Ident(String), // double-quoted identifier (raw lowercased for matching)
-    StringLit,
-    LParen,
-    RParen,
-    Dot,
-    Comma,
-    Semi,
-    Other,
-}
+enum TokKind { Word(String), Ident(String), StringLit, UnicodeEscape, LParen, RParen, Dot, Comma, Semi, Other }
 
 #[derive(Clone, Debug)]
 struct Tok {
@@ -191,23 +181,34 @@ impl Tok {
 }
 
 fn dollar_tag_at(bytes: &[u8], pos: usize) -> Option<usize> {
-    if bytes.get(pos) != Some(&b'$') {
-        return None;
-    }
+    if bytes.get(pos) != Some(&b'$') { return None; }
     let mut i = pos + 1;
-    if i < bytes.len() && bytes[i] == b'$' {
-        return Some(i + 1);
-    }
-    if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+    if bytes.get(i) == Some(&b'$') { return Some(i + 1); }
+    if bytes.get(i).is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_' || b >= 0x80) {
         i += 1;
-        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
-        }
-        if bytes.get(i) == Some(&b'$') {
-            return Some(i + 1);
+        while bytes.get(i).is_some_and(|&b| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80) { i += 1; }
+        if bytes.get(i) == Some(&b'$') { return Some(i + 1); }
+    }
+    None
+}
+
+fn str_continuation(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
+    let (mut i, mut nl, mut lines) = (from, false, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => { nl = true; lines += 1; i += 1; }
+            b'\r' => { nl = true; i += 1; }
+            b' ' | b'\t' | 0x0b | 0x0c => i += 1,
+            b'-' if bytes.get(i + 1) == Some(&b'-') => { i += 2; while i < bytes.len() && bytes[i] != b'\n' { i += 1; } }
+            b'\'' => return nl.then_some((i, lines)),
+            _ => return None,
         }
     }
     None
+}
+
+fn is_ident_prev(bytes: &[u8], i: usize) -> bool {
+    i.checked_sub(1).and_then(|p| bytes.get(p)).is_some_and(|p| p.is_ascii_alphanumeric() || *p == b'_' || *p == b'$' || *p >= 0x80)
 }
 
 fn lex_sql(sql: &str) -> Vec<Tok> {
@@ -238,15 +239,26 @@ fn lex_sql(sql: &str) -> Vec<Tok> {
             }
             continue;
         }
-        // E'...' escaped string literal (preceding char must not be [A-Za-z0-9_$])
-        if matches!(b, b'E' | b'e') && bytes.get(i + 1) == Some(&b'\'')
-            && !i.checked_sub(1).and_then(|p| bytes.get(p)).is_some_and(|p| p.is_ascii_alphanumeric() || *p == b'_' || *p == b'$')
-        {
-            let (start, start_line) = (i, line); i += 2;
+        // U&"..." / U&'...' unicode-escaped identifiers and strings (rejected by check_sql).
+        if matches!(b, b'U' | b'u') && bytes.get(i + 1) == Some(&b'&') && matches!(bytes.get(i + 2), Some(b'"' | b'\'')) && !is_ident_prev(bytes, i) {
+            let (q, start, start_line) = (bytes[i + 2], i, line); i += 3;
             while i < bytes.len() {
-                if bytes[i] == b'\\' { if bytes.get(i + 1) == Some(&b'\n') { line += 1; } i = (i + 2).min(bytes.len()); }
-                else if bytes[i] == b'\'' { i += 1; if bytes.get(i) == Some(&b'\'') { i += 1; } else { break; } }
+                if bytes[i] == q { i += 1; if bytes.get(i) == Some(&q) { i += 1; } else { break; } }
                 else { if bytes[i] == b'\n' { line += 1; } i += 1; }
+            }
+            out.push(Tok { kind: TokKind::UnicodeEscape, line: start_line, start, end: i });
+            continue;
+        }
+        // E'...' escaped string literal with newline-separated continuations.
+        if matches!(b, b'E' | b'e') && bytes.get(i + 1) == Some(&b'\'') && !is_ident_prev(bytes, i) {
+            let (start, start_line) = (i, line); i += 2;
+            loop {
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' { if bytes.get(i + 1) == Some(&b'\n') { line += 1; } i = (i + 2).min(bytes.len()); }
+                    else if bytes[i] == b'\'' { i += 1; if bytes.get(i) == Some(&b'\'') { i += 1; } else { break; } }
+                    else { if bytes[i] == b'\n' { line += 1; } i += 1; }
+                }
+                if let Some((next_q, add_lines)) = str_continuation(bytes, i) { line += add_lines; i = next_q + 1; } else { break; }
             }
             out.push(Tok { kind: TokKind::StringLit, line: start_line, start, end: i });
             continue;
@@ -314,53 +326,41 @@ fn lex_sql(sql: &str) -> Vec<Tok> {
 }
 
 fn split_statements(tokens: &[Tok]) -> Vec<&[Tok]> {
-    let mut stmts = Vec::new();
-    let mut start = 0usize;
+    let (mut stmts, mut start) = (Vec::new(), 0usize);
     for (idx, tok) in tokens.iter().enumerate() {
         if tok.kind == TokKind::Semi {
-            let slice = &tokens[start..idx];
-            if !slice.is_empty() {
-                stmts.push(slice);
-            }
+            if start < idx { stmts.push(&tokens[start..idx]); }
             start = idx + 1;
         }
     }
-    if start < tokens.len() {
-        stmts.push(&tokens[start..]);
-    }
+    if start < tokens.len() { stmts.push(&tokens[start..]); }
     stmts
 }
 
+fn skip_parens(tokens: &[Tok], open: usize) -> usize {
+    let (mut i, mut depth) = (open + 1, 1usize);
+    while i < tokens.len() && depth > 0 {
+        match tokens[i].kind { TokKind::LParen => depth += 1, TokKind::RParen => depth -= 1, _ => {} }
+        i += 1;
+    }
+    i
+}
+
 fn main_verb_index(tokens: &[Tok]) -> Option<usize> {
-    let first = tokens.first()?;
-    if !first.is_kw("WITH") {
-        return Some(0);
-    }
+    if !tokens.first()?.is_kw("WITH") { return Some(0); }
     // Skip `WITH [RECURSIVE] name [(cols)] AS [NOT] [MATERIALIZED] ( ... ) [, ...]`
-    let mut i = 1usize;
-    if tokens.get(i).is_some_and(|t| t.is_kw("RECURSIVE")) {
-        i += 1;
-    }
-    let mut depth = 0usize;
+    let mut i = 1 + usize::from(tokens.get(1).is_some_and(|t| t.is_kw("RECURSIVE")));
     while i < tokens.len() {
-        match tokens[i].kind {
-            TokKind::LParen => depth += 1,
-            TokKind::RParen => depth = depth.saturating_sub(1),
-            _ if depth == 0 => {
-                if tokens[i].is_kw("SELECT")
-                    || tokens[i].is_kw("INSERT")
-                    || tokens[i].is_kw("UPDATE")
-                    || tokens[i].is_kw("DELETE")
-                    || tokens[i].is_kw("VALUES")
-                    || tokens[i].is_kw("TABLE")
-                    || tokens[i].is_kw("MERGE")
-                {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
+        if tokens.get(i).and_then(Tok::ident_lower).is_none() { return Some(0); }
         i += 1;
+        if tokens.get(i).is_some_and(|t| t.kind == TokKind::LParen) { i = skip_parens(tokens, i); }
+        if !tokens.get(i).is_some_and(|t| t.is_kw("AS")) { return Some(0); }
+        i += 1;
+        while tokens.get(i).is_some_and(|t| t.is_kw("NOT") || t.is_kw("MATERIALIZED")) { i += 1; }
+        if !tokens.get(i).is_some_and(|t| t.kind == TokKind::LParen) { return Some(0); }
+        i = skip_parens(tokens, i);
+        if tokens.get(i).is_some_and(|t| t.kind == TokKind::Comma) { i += 1; continue; }
+        return Some(i.min(tokens.len().saturating_sub(1)));
     }
     Some(0)
 }
@@ -404,9 +404,7 @@ fn is_table_list_end(tok: &Tok) -> bool {
             | "ROW" | "EXCLUSIVE" | "NOWAIT"))
 }
 
-fn is_dml_or_query_verb(tok: &Tok) -> bool {
-    matches!(&tok.kind, TokKind::Word(w) if matches!(w.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "VALUES" | "TABLE" | "MERGE" | "WITH"))
-}
+fn is_explain_analyze_kw(tok: &Tok) -> bool { tok.is_kw("ANALYZE") || tok.is_kw("ANALYSE") }
 
 fn explain_analyzed_body(tokens: &[Tok]) -> Option<&[Tok]> {
     if !tokens.first().is_some_and(|t| t.is_kw("EXPLAIN")) { return None; }
@@ -416,14 +414,14 @@ fn explain_analyzed_body(tokens: &[Tok]) -> Option<&[Tok]> {
         while i < tokens.len() && depth > 0 {
             match tokens[i].kind {
                 TokKind::LParen => depth += 1, TokKind::RParen => depth -= 1,
-                _ if depth == 1 && tokens[i].is_kw("ANALYZE") => saw_analyze |= !tokens.get(i + 1).is_some_and(|t| t.is_kw("FALSE") || t.is_kw("OFF") || matches!(&t.kind, TokKind::Word(w) if w == "0")),
+                _ if depth == 1 && is_explain_analyze_kw(&tokens[i]) => saw_analyze |= !tokens.get(i + 1).is_some_and(|t| t.is_kw("FALSE") || t.is_kw("OFF") || matches!(&t.kind, TokKind::Word(w) if w == "0")),
                 _ => {}
             }
             i += 1;
         }
     } else {
-        while tokens.get(i).is_some_and(|t| t.is_kw("ANALYZE") || t.is_kw("VERBOSE")) {
-            saw_analyze |= tokens[i].is_kw("ANALYZE"); i += 1;
+        while tokens.get(i).is_some_and(|t| is_explain_analyze_kw(t) || t.is_kw("VERBOSE")) {
+            saw_analyze |= is_explain_analyze_kw(&tokens[i]); i += 1;
         }
     }
     if !saw_analyze { return None; }
@@ -441,6 +439,11 @@ fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) 
         if let Some(body) = explain_analyzed_body(tokens) { check_unbounded_dml_in(body, out); }
         return;
     }
+    if tokens.first().is_some_and(|t| t.is_kw("COPY")) && tokens.get(1).is_some_and(|t| t.kind == TokKind::LParen) {
+        let end = skip_parens(tokens, 1);
+        if end > 2 { check_unbounded_dml_in(&tokens[2..end - 1], out); }
+        return;
+    }
     let verb_idx = main_verb_index(tokens).unwrap_or(0);
     if let Some(TokKind::Word(w)) = tokens.get(verb_idx).map(|t| &t.kind) {
         if matches!(w.as_str(), "UPDATE" | "DELETE" | "MERGE") && !has_top_level_kw(tokens, verb_idx + 1, "WHERE") {
@@ -451,31 +454,20 @@ fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) 
     let mut i = 0usize;
     while i < tokens.len() {
         if tokens[i].is_kw("WITH") {
-            let (mut j, mut depth) = (i + 1, 0usize);
+            let mut j = i + 1 + usize::from(tokens.get(i + 1).is_some_and(|t| t.is_kw("RECURSIVE")));
             while j < tokens.len() {
-                match tokens[j].kind {
-                    TokKind::LParen => depth += 1,
-                    TokKind::RParen if depth == 0 => break,
-                    TokKind::RParen => depth -= 1,
-                    _ if depth == 0 && tokens[j].is_kw("AS") => {
-                        let mut k = j + 1;
-                        while tokens.get(k).is_some_and(|t| t.is_kw("NOT") || t.is_kw("MATERIALIZED")) { k += 1; }
-                        if tokens.get(k).is_some_and(|t| t.kind == TokKind::LParen) {
-                            let (mut d, open) = (1usize, k);
-                            k += 1;
-                            while k < tokens.len() && d > 0 {
-                                match tokens[k].kind { TokKind::LParen => d += 1, TokKind::RParen => d -= 1, _ => {} }
-                                k += 1;
-                            }
-                            if k > open + 1 { check_unbounded_dml_in(&tokens[open + 1..k - 1], out); }
-                            j = k;
-                            continue;
-                        }
-                    }
-                    _ if depth == 0 && is_dml_or_query_verb(&tokens[j]) => break,
-                    _ => {}
-                }
+                if tokens.get(j).and_then(Tok::ident_lower).is_none() { break; }
                 j += 1;
+                if tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) { j = skip_parens(tokens, j); }
+                if !tokens.get(j).is_some_and(|t| t.is_kw("AS")) { break; }
+                j += 1;
+                while tokens.get(j).is_some_and(|t| t.is_kw("NOT") || t.is_kw("MATERIALIZED")) { j += 1; }
+                if !tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) { break; }
+                let (open, end) = (j, skip_parens(tokens, j));
+                if end > open + 1 { check_unbounded_dml_in(&tokens[open + 1..end - 1], out); }
+                j = end;
+                if tokens.get(j).is_some_and(|t| t.kind == TokKind::Comma) { j += 1; continue; }
+                break;
             }
             i = j;
             continue;
@@ -492,50 +484,50 @@ fn is_non_table_on_target(tok: &Tok) -> bool {
 
 fn extract_referenced_tables(tokens: &[Tok]) -> (Vec<(String, usize, usize)>, BTreeMap<String, String>) {
     let (mut refs, mut aliases, mut merge_depth) = (Vec::new(), BTreeMap::new(), None::<usize>);
-    let (mut paren_stack, mut after_join, mut i) = (Vec::<bool>::new(), false, 0usize);
+    let (mut paren_stack, mut from_stack, mut after_join, mut i) = (Vec::<bool>::new(), vec![false], false, 0usize);
     while i < tokens.len() {
         let tok = &tokens[i];
         if tok.kind == TokKind::LParen {
             paren_stack.push(i > 0 && (tokens[i - 1].is_kw("EXTRACT") || tokens[i - 1].is_kw("SUBSTRING") || tokens[i - 1].is_kw("TRIM")));
-            i += 1; continue;
+            from_stack.push(false); i += 1; continue;
         }
-        if tok.kind == TokKind::RParen { paren_stack.pop(); after_join = false; i += 1; continue; }
-        if tok.is_kw("WHERE") || tok.is_kw("GROUP") || tok.is_kw("ORDER") || tok.is_kw("HAVING") || tok.is_kw("LIMIT") { after_join = false; }
+        if tok.kind == TokKind::RParen { paren_stack.pop(); if from_stack.len() > 1 { from_stack.pop(); } after_join = false; i += 1; continue; }
+        if matches!(&tok.kind, TokKind::Word(w) if matches!(w.as_str(), "WHERE" | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "OFFSET" | "FETCH" | "WINDOW" | "UNION" | "INTERSECT" | "EXCEPT" | "RETURNING" | "SET" | "FOR" | "VALUES" | "SELECT" | "INTO")) {
+            after_join = false; if let Some(top) = from_stack.last_mut() { *top = false; }
+        }
         if tok.is_kw("MERGE") { merge_depth = Some(paren_stack.len()); }
         let in_expr_from = paren_stack.last().copied().unwrap_or(false);
         let is_merge_on = tok.is_kw("ON") && merge_depth == Some(paren_stack.len());
         let is_join_cond = (after_join && (tok.is_kw("ON") || tok.is_kw("USING"))) || is_merge_on;
         if is_join_cond { after_join = false; if is_merge_on { merge_depth = None; } i += 1; continue; }
         if tok.is_kw("JOIN") { after_join = true; }
+        if tok.is_kw("FROM") && !in_expr_from { if let Some(top) = from_stack.last_mut() { *top = true; } }
+        let is_from_comma = tok.kind == TokKind::Comma && from_stack.last().copied().unwrap_or(false);
         let is_on_table = tok.is_kw("ON") && !tokens.get(i + 1).is_some_and(is_non_table_on_target);
-        let is_list_kw = (tok.is_kw("FROM") && !in_expr_from) || tok.is_kw("TRUNCATE") || tok.is_kw("LOCK") || tok.is_kw("TABLE") || tok.is_kw("USING") || is_on_table;
+        let is_list_kw = (tok.is_kw("FROM") && !in_expr_from) || is_from_comma || tok.is_kw("TRUNCATE") || tok.is_kw("LOCK") || tok.is_kw("TABLE") || tok.is_kw("USING") || is_on_table;
         let triggers_table = is_list_kw || tok.is_kw("JOIN") || tok.is_kw("INTO") || tok.is_kw("UPDATE") || tok.is_kw("COPY");
         if triggers_table {
             let mut j = i + 1;
             if (tok.is_kw("TRUNCATE") || tok.is_kw("LOCK") || tok.is_kw("ON")) && tokens.get(j).is_some_and(|t| t.is_kw("TABLE")) { j += 1; }
-            if tokens.get(j).is_some_and(|t| t.is_kw("ONLY")) { j += 1; }
+            while tokens.get(j).is_some_and(|t| t.is_kw("ONLY") || t.is_kw("LATERAL")) { j += 1; }
             if tokens.get(j).is_some_and(|t| t.is_kw("IF")) && tokens.get(j + 1).is_some_and(|t| t.is_kw("EXISTS")) { j += 2; }
             if tokens.get(j).is_some_and(|t| t.is_kw("IF")) && tokens.get(j + 1).is_some_and(|t| t.is_kw("NOT")) && tokens.get(j + 2).is_some_and(|t| t.is_kw("EXISTS")) { j += 3; }
             let is_action_update = tok.is_kw("UPDATE") && i > 0 && (tokens[i - 1].is_kw("ON") || tokens[i - 1].is_kw("DO") || tokens[i - 1].is_kw("FOR"));
             let is_dml_into = tok.is_kw("INTO") && i > 0 && (tokens[i - 1].is_kw("INSERT") || tokens[i - 1].is_kw("MERGE"));
-            let track_alias = (tok.is_kw("FROM") && !in_expr_from) || tok.is_kw("JOIN") || tok.is_kw("UPDATE") || tok.is_kw("USING") || is_dml_into;
+            let track_alias = (tok.is_kw("FROM") && !in_expr_from) || is_from_comma || tok.is_kw("JOIN") || tok.is_kw("UPDATE") || tok.is_kw("USING") || is_dml_into;
+            let fn_call_ok = tok.is_kw("FROM") || is_from_comma || tok.is_kw("JOIN") || tok.is_kw("USING");
             if !is_action_update {
                 loop {
-                    if tokens.get(j).is_some_and(|t| t.is_kw("ONLY")) { j += 1; }
+                    while tokens.get(j).is_some_and(|t| t.is_kw("ONLY") || t.is_kw("LATERAL")) { j += 1; }
                     let Some(next_tok) = tokens.get(j) else { break };
                     let tbl_name = if next_tok.kind == TokKind::LParen {
                         if !(is_list_kw && !tok.is_kw("USING") && !tok.is_kw("ON")) { break; }
-                        let mut depth = 1usize; j += 1;
-                        while j < tokens.len() && depth > 0 {
-                            match tokens[j].kind { TokKind::LParen => depth += 1, TokKind::RParen => depth -= 1, _ => {} }
-                            j += 1;
-                        }
-                        None
+                        j = skip_parens(tokens, j); None
                     } else if next_tok.is_kw("SET") || next_tok.is_kw("KEY") || next_tok.is_kw("NO") || next_tok.is_kw("WHERE") || next_tok.is_kw("OF") {
                         break;
                     } else if let Some((name, end_j)) = read_qualified_name(tokens, j) {
-                        refs.push((name.clone(), j, end_j));
-                        j = end_j;
+                        refs.push((name.clone(), j, end_j)); j = end_j;
+                        if fn_call_ok && tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) { j = skip_parens(tokens, j); }
                         Some(name)
                     } else { break };
                     if tokens.get(j).is_some_and(|t| t.is_kw("AS")) {
@@ -549,13 +541,7 @@ fn extract_referenced_tables(tokens: &[Tok]) -> (Vec<(String, usize, usize)>, BT
                         j += 1;
                     }
                     if !is_list_kw { break; }
-                    if tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) {
-                        let mut depth = 1usize; j += 1;
-                        while j < tokens.len() && depth > 0 {
-                            match tokens[j].kind { TokKind::LParen => depth += 1, TokKind::RParen => depth -= 1, _ => {} }
-                            j += 1;
-                        }
-                    }
+                    if tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) { j = skip_parens(tokens, j); }
                     if tokens.get(j).is_some_and(|t| t.kind == TokKind::Comma) { j += 1; continue; }
                     break;
                 }
@@ -602,20 +588,13 @@ fn is_explainable_verb(verb: &str) -> bool {
 }
 
 fn snippet_of(sql: &str, tokens: &[Tok]) -> String {
-    let (Some(first), Some(last)) = (tokens.first(), tokens.last()) else {
-        return String::new();
-    };
-    let raw = sql.get(first.start..last.end).unwrap_or("");
-    let compact = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let (Some(first), Some(last)) = (tokens.first(), tokens.last()) else { return String::new() };
+    let compact = sql.get(first.start..last.end).unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ");
     if compact.len() > 96 {
         let mut end = 93;
-        while !compact.is_char_boundary(end) {
-            end -= 1;
-        }
+        while !compact.is_char_boundary(end) { end -= 1; }
         format!("{}...", &compact[..end])
-    } else {
-        compact
-    }
+    } else { compact }
 }
 
 fn check_sql(
@@ -635,31 +614,34 @@ fn check_sql(
         let line = stmt_tokens.first().map(|t| t.line).unwrap_or(1);
         let snippet = snippet_of(sql, stmt_tokens);
         let verb_idx = main_verb_index(stmt_tokens).unwrap_or(0);
-        let verb = match &stmt_tokens[verb_idx].kind {
-            TokKind::Word(w) => w.as_str(),
-            _ => "",
-        };
-
-        let is_opaque = matches!(verb, "DO" | "CALL" | "PREPARE" | "EXECUTE");
+        let verb = match &stmt_tokens[verb_idx].kind { TokKind::Word(w) => w.as_str(), _ => "" };
         let push_v = |vs: &mut Vec<GuardViolation>, rule: &'static str, msg: String| {
             vs.push(GuardViolation { statement_index: stmt_idx, line, rule, severity: "high", message: msg, statement: snippet.clone() });
         };
-        if policy.block_truncate && (verb == "TRUNCATE" || is_opaque) {
+        if stmt_tokens.iter().any(|t| t.kind == TokKind::UnicodeEscape) {
+            push_v(&mut violations, "unicode_escape", "unicode-escaped identifier or string literal is rejected for safety".into());
+            continue;
+        }
+        let explain_body = explain_analyzed_body(stmt_tokens);
+        let explain_verb = explain_body.and_then(|b| match &b.get(main_verb_index(b).unwrap_or(0))?.kind { TokKind::Word(w) => Some(w.as_str()), _ => None });
+        let is_opaque = matches!(verb, "DO" | "CALL" | "PREPARE" | "EXECUTE") || explain_verb.is_some_and(|v| matches!(v, "DO" | "CALL" | "PREPARE" | "EXECUTE"));
+        if policy.block_truncate && (verb == "TRUNCATE" || explain_verb == Some("TRUNCATE") || is_opaque) {
             push_v(&mut violations, "block_truncate", format!("{verb} statement is blocked by block_truncate policy"));
         }
-        if policy.block_drop && (verb == "DROP" || is_opaque) {
+        if policy.block_drop && (verb == "DROP" || explain_verb == Some("DROP") || is_opaque) {
             push_v(&mut violations, "block_drop", format!("{verb} statement is blocked by block_drop policy"));
         }
         let is_ddl_verb = |v: &str| matches!(v,
             "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" | "COMMENT" | "RENAME"
             | "REINDEX" | "CLUSTER" | "SET" | "COPY" | "VACUUM" | "ANALYZE" | "REFRESH" | "SECURITY"
+            | "REASSIGN" | "IMPORT" | "RESET" | "DISCARD" | "LOCK" | "LOAD" | "CHECKPOINT"
             | "DO" | "CALL" | "PREPARE" | "EXECUTE");
-        let explain_ddl = explain_analyzed_body(stmt_tokens).and_then(|b| {
-            let vi = main_verb_index(b).unwrap_or(0);
-            match &b.get(vi)?.kind { TokKind::Word(w) if is_ddl_verb(w.as_str()) => Some(w.as_str()), _ => None }
-        });
-        if policy.block_ddl && (is_opaque || is_ddl_verb(verb) || explain_ddl.is_some()) {
-            push_v(&mut violations, "block_ddl", format!("DDL/opaque statement ({}) is blocked by policy", explain_ddl.unwrap_or(verb)));
+        let select_into = (verb == "SELECT" && has_top_level_kw(stmt_tokens, verb_idx + 1, "INTO"))
+            || (explain_verb == Some("SELECT") && explain_body.is_some_and(|b| has_top_level_kw(b, main_verb_index(b).unwrap_or(0) + 1, "INTO")));
+        let explain_ddl = explain_verb.filter(|v| is_ddl_verb(v));
+        if policy.block_ddl && (is_opaque || is_ddl_verb(verb) || explain_ddl.is_some() || select_into) {
+            let label = if select_into { "SELECT INTO" } else { explain_ddl.unwrap_or(verb) };
+            push_v(&mut violations, "block_ddl", format!("DDL/opaque statement ({label}) is blocked by policy"));
         }
         if policy.block_unbounded_dml {
             if is_opaque {
@@ -696,7 +678,11 @@ fn check_sql(
                     aliases.get(&chain[0]).map(|t| t.split('.').map(str::to_string).chain(std::iter::once(chain[1].clone())).collect::<Vec<_>>())
                 } else { None };
                 let matched_rule = match_mask_rule(&chain, &policy.mask_columns)
-                    .or_else(|| resolved_chain.as_deref().and_then(|rc| match_mask_rule(rc, &policy.mask_columns)));
+                    .or_else(|| resolved_chain.as_deref().and_then(|rc| match_mask_rule(rc, &policy.mask_columns)))
+                    .or_else(|| (chain.len() == 1).then(|| table_refs.iter().find_map(|(tbl, _, _)| {
+                        let full: Vec<String> = tbl.split('.').map(str::to_string).chain(std::iter::once(chain[0].clone())).collect();
+                        match_mask_rule(&full, &policy.mask_columns)
+                    })).flatten());
                 if let Some(rule) = matched_rule {
                     let full = chain.join(".");
                     if reported_cols.insert(full.clone()) {
@@ -913,10 +899,16 @@ mod tests {
         }
         assert!(is_explainable_verb("MERGE"));
         let ddl = GuardPolicy { block_ddl: true, ..GuardPolicy::default() };
-        for s in ["DO $$ BEGIN END $$", "CALL p()", "PREPARE q AS SELECT 1", "EXECUTE q", "SET x=1", "COPY t TO STDOUT", "VACUUM t", "ANALYZE t", "REFRESH MATERIALIZED VIEW m", "SECURITY LABEL ON TABLE t IS 'x'", "EXPLAIN (ANALYZE) CREATE TABLE x AS SELECT 1", "EXPLAIN (ANALYZE) (CREATE TABLE x AS SELECT 1)"] {
+        for s in ["DO $$ BEGIN END $$", "CALL p()", "PREPARE q AS SELECT 1", "EXECUTE q", "SET x=1", "COPY t TO STDOUT", "VACUUM t", "ANALYZE t", "REFRESH MATERIALIZED VIEW m", "SECURITY LABEL ON TABLE t IS 'x'", "EXPLAIN (ANALYZE) CREATE TABLE x AS SELECT 1", "EXPLAIN (ANALYZE) (CREATE TABLE x AS SELECT 1)", "EXPLAIN (ANALYSE) CREATE TABLE x AS SELECT 1", "REASSIGN OWNED BY a TO b", "IMPORT FOREIGN SCHEMA s FROM SERVER srv INTO l", "RESET ALL", "DISCARD ALL", "LOCK TABLE t", "LOAD 'x'", "CHECKPOINT", "SELECT * INTO new_t FROM old_t", "EXPLAIN (ANALYSE) SELECT * INTO new_t FROM old_t"] {
             assert!(!check_sql(s, &ddl, None, None).unwrap().ok, "expected blocked: {s}");
         }
         assert!(check_sql("SELECT CASE WHEN a=1 THEN 'x' ELSE'a\\' END", &ddl, None, None).unwrap().ok);
         assert!(check_sql("EXPLAIN (ANALYZE FALSE) CREATE TABLE x AS SELECT 1", &ddl, None, None).unwrap().ok);
+        // Wave 46: B-P0-1 & B-P1-5 (all 7 bypasses + Auditor B repros).
+        for s in ["SELECT $é$'$é$; DELETE FROM users; --'", "SELECT E'a'\n'\\''; DELETE FROM users; --'", "SELECT $é$'$é$; DO $x$ BEGIN END $x$; --'", "SELECT U&\"users\"", "SELECT u&'\\0061'", "WITH values AS (SELECT 1) DELETE FROM users", "COPY (DELETE FROM users) TO STDOUT", "EXPLAIN (ANALYZE) EXECUTE q", "EXPLAIN (ANALYSE) DO $$ BEGIN END $$", "SELECT ssn FROM users", "SELECT 1 FROM a JOIN b ON a.id = b.id, secrets", "SELECT 1 FROM generate_series(1, 2) g, secrets", "SELECT 1 FROM a, LATERAL (SELECT 1) x, secrets"] {
+            assert!(!check_sql(s, &p, None, None).unwrap().ok, "expected Wave 46 bypass blocked: {s}");
+        }
+        assert!(!check_sql("EXPLAIN (ANALYZE) EXECUTE q", &GuardPolicy { block_drop: true, ..GuardPolicy::default() }, None, None).unwrap().ok);
+        assert!(!check_sql("EXPLAIN (ANALYSE) DO $$ BEGIN END $$", &GuardPolicy { block_truncate: true, ..GuardPolicy::default() }, None, None).unwrap().ok);
     }
 }

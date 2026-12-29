@@ -952,25 +952,15 @@ fn call_query(
     let branch = opt_str(args, "branch")?.unwrap_or(&config.default_branch);
     let confirm_protected = opt_bool(args, "confirm_protected")?;
     let sql_ro = is_read_only_sql(sql);
-    let is_protected = branch_is_protected(db, config, branch);
-
-    if !config.read_only
-        && !config.allow_protected_writes
-        && !confirm_protected
-        && contains_branch_mutation_sql(sql)
-        && has_any_protected_branch(db, config)
-    {
-        return Ok(branch_mutation_blocked_error(
-            "database-wide pgarbor_* branch-mutation SQL refused while protected branches exist",
-        ));
+    if config.read_only && !sql_ro {
+        return Ok(tool_err(pg_error_value(&PgError::new(SqlState::READ_ONLY_SQL_TRANSACTION, "non-read-only SQL is refused in --read-only mode"))));
     }
-
-    if !config.read_only
-        && !sql_ro
-        && is_protected
-        && !config.allow_protected_writes
-        && !confirm_protected
-    {
+    let is_protected = branch_is_protected(db, config, branch);
+    if !config.read_only && !config.allow_protected_writes && !confirm_protected
+        && contains_branch_mutation_sql(sql) && has_any_protected_branch(db, config) {
+        return Ok(branch_mutation_blocked_error("database-wide pgarbor_* branch-mutation SQL refused while protected branches exist"));
+    }
+    if !config.read_only && !sql_ro && is_protected && !config.allow_protected_writes && !confirm_protected {
         return Ok(protected_branch_error(branch, "pgarbor_query"));
     }
 
@@ -1225,32 +1215,17 @@ fn call_explain(
         ))));
     }
     let sql_ro = is_read_only_sql(sql);
-    if !analyze && !sql_ro {
-        return Ok(tool_err(pg_error_value(&PgError::new(
-            SqlState::READ_ONLY_SQL_TRANSACTION,
-            "pgarbor_explain with analyze=false only accepts read-only SQL",
-        ))));
+    if (config.read_only || !analyze) && !sql_ro {
+        let msg = if config.read_only { "non-read-only SQL is refused in --read-only mode" } else { "pgarbor_explain with analyze=false only accepts read-only SQL" };
+        return Ok(tool_err(pg_error_value(&PgError::new(SqlState::READ_ONLY_SQL_TRANSACTION, msg))));
     }
     let mutates = analyze && !sql_ro;
     let is_protected = branch_is_protected(db, config, branch);
-
-    if !config.read_only
-        && analyze
-        && !config.allow_protected_writes
-        && !confirm_protected
-        && contains_branch_mutation_sql(sql)
-        && has_any_protected_branch(db, config)
-    {
-        return Ok(branch_mutation_blocked_error(
-            "database-wide pgarbor_* branch-mutation SQL refused while protected branches exist",
-        ));
+    if !config.read_only && analyze && !config.allow_protected_writes && !confirm_protected
+        && contains_branch_mutation_sql(sql) && has_any_protected_branch(db, config) {
+        return Ok(branch_mutation_blocked_error("database-wide pgarbor_* branch-mutation SQL refused while protected branches exist"));
     }
-    if !config.read_only
-        && mutates
-        && is_protected
-        && !config.allow_protected_writes
-        && !confirm_protected
-    {
+    if !config.read_only && mutates && is_protected && !config.allow_protected_writes && !confirm_protected {
         return Ok(protected_branch_error(branch, "pgarbor_explain"));
     }
 
@@ -3631,5 +3606,28 @@ command = "keep-me"
         assert!(!quoted_merged.contains("dup-quoted"));
         let qdoc: toml_edit::DocumentMut = quoted_merged.parse().expect("valid quoted toml");
         assert_eq!(qdoc["mcp_servers"]["pgarbor"]["command"].as_str(), Some("/usr/local/bin/pgarbor"));
+    }
+
+    #[test]
+    fn read_only_mode_blocks_unsafe_sql_in_query_and_explain_before_session() {
+        let db = Database::in_memory().expect("db");
+        let cfg = McpConfig::new("main", true);
+        for sql in [
+            "SELECT * FROM pgarbor_read_csv('/etc/passwd')",
+            "COPY (SELECT 1) TO '/tmp/out.csv'",
+            "SELECT pg_sleep(10)",
+            "SET default_transaction_read_only = off",
+            "SELECT $é$'$é$; DELETE FROM users; --'",
+            "SELECT E'a'\n'\\''; DELETE FROM users; --'",
+        ] {
+            let mut q = Map::new();
+            q.insert("sql".into(), json!(sql));
+            assert_eq!(call_query(&db, &cfg, &q).expect("query")["isError"], true, "query allowed: {sql}");
+            let mut ex = Map::new();
+            ex.insert("sql".into(), json!(sql));
+            ex.insert("analyze".into(), json!(true));
+            assert_eq!(call_explain(&db, &cfg, &ex).expect("explain")["isError"], true, "explain allowed: {sql}");
+        }
+        db.close().expect("close");
     }
 }

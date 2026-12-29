@@ -65,18 +65,48 @@ const FORBIDDEN_FILTER_KEYWORDS: &[&str] = &[
     "select", "with", "from", "exists", "values", "table",
 ];
 
+const BRANCH_MUTATION_EXTRA_FNS: &[&str] = &[
+    "query_to_xml",
+    "query_to_xmlschema",
+    "query_to_xml_and_xmlschema",
+];
+
+fn is_branch_mutation_fn(name: &str) -> bool {
+    BRANCH_MUTATION_FNS.contains(&name)
+        || BRANCH_MUTATION_EXTRA_FNS.contains(&name)
+        || name.starts_with("dblink")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum SqlScanTok {
     Word(String),
     Ident(String),
     Str(String),
+    EscStr(String),
     LParen,
     RParen,
     Semi,
 }
 
 fn is_ident_cont_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+}
+
+fn sql_str_continuation(bytes: &[u8], from: usize) -> Option<usize> {
+    let (mut i, mut nl) = (from, false);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' | b'\r' => { nl = true; i += 1; }
+            b' ' | b'\t' | 0x0b | 0x0c => i += 1,
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+            }
+            b'\'' => return nl.then_some(i),
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Tokenize SQL handling comments, `''`/`E'...'`/`$tag$` strings, parentheses, and `"..."` identifiers.
@@ -132,33 +162,45 @@ pub(super) fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlScanTok>, &'static str
         }
         if (b == b'E' || b == b'e') && !prev_is_ident && bytes.get(i + 1) == Some(&b'\'') {
             i += 2;
-            let (mut raw, mut closed) = (Vec::new(), false);
-            while i < bytes.len() {
-                if bytes[i] == b'\\' {
-                    if let Some(&esc) = bytes.get(i + 1) {
-                        raw.push(esc);
-                        i += 2;
+            let (mut raw, mut obf_escape) = (Vec::new(), false);
+            loop {
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        if let Some(&esc) = bytes.get(i + 1) {
+                            if matches!(esc, b'x' | b'u' | b'U' | b'0'..=b'7') {
+                                obf_escape = true;
+                            }
+                            raw.push(esc);
+                            i += 2;
+                        } else {
+                            i = bytes.len();
+                        }
+                    } else if bytes[i] == b'\'' {
+                        if bytes.get(i + 1) == Some(&b'\'') {
+                            raw.push(b'\'');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
                     } else {
-                        i = bytes.len();
-                    }
-                } else if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') {
-                        raw.push(b'\'');
-                        i += 2;
-                    } else {
+                        raw.push(bytes[i]);
                         i += 1;
-                        closed = true;
-                        break;
                     }
+                }
+                if !closed {
+                    return Err("unterminated escape string literal");
+                }
+                if let Some(next_quote) = sql_str_continuation(bytes, i) {
+                    i = next_quote + 1;
                 } else {
-                    raw.push(bytes[i]);
-                    i += 1;
+                    break;
                 }
             }
-            if !closed {
-                return Err("unterminated escape string literal");
-            }
-            out.push(SqlScanTok::Str(String::from_utf8_lossy(&raw).into_owned()));
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            out.push(if obf_escape { SqlScanTok::EscStr(text) } else { SqlScanTok::Str(text) });
             continue;
         }
         if b == b'\'' {
@@ -211,10 +253,10 @@ pub(super) fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlScanTok>, &'static str
         }
         if b == b'$' {
             let mut end = i + 1;
-            if end < bytes.len() && (bytes[end] == b'$' || bytes[end].is_ascii_alphabetic() || bytes[end] == b'_') {
+            if end < bytes.len() && (bytes[end] == b'$' || bytes[end].is_ascii_alphabetic() || bytes[end] == b'_' || bytes[end] >= 0x80) {
                 if bytes[end] != b'$' {
                     end += 1;
-                    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] >= 0x80) {
                         end += 1;
                     }
                 }
@@ -261,9 +303,10 @@ fn stmt_contains_branch_mutation(toks: &[&SqlScanTok]) -> bool {
     let mut i = 0usize;
     while i < toks.len() {
         match toks[i] {
-            SqlScanTok::Word(w) | SqlScanTok::Ident(w) if BRANCH_MUTATION_FNS.contains(&w.as_str()) => {
+            SqlScanTok::Word(w) | SqlScanTok::Ident(w) if is_branch_mutation_fn(w.as_str()) => {
                 return true;
             }
+            SqlScanTok::EscStr(_) => return true,
             SqlScanTok::Str(s) => {
                 let lower = s.to_ascii_lowercase();
                 if BRANCH_MUTATION_FNS.iter().any(|f| lower.contains(f)) {
@@ -376,7 +419,7 @@ pub fn is_read_only_sql(sql: &str) -> bool {
                         }
                     }
                 }
-                SqlScanTok::Str(_) | SqlScanTok::LParen | SqlScanTok::RParen | SqlScanTok::Semi => {}
+                SqlScanTok::Str(_) | SqlScanTok::EscStr(_) | SqlScanTok::LParen | SqlScanTok::RParen | SqlScanTok::Semi => {}
             }
         }
         true
@@ -441,7 +484,7 @@ pub(super) fn validate_read_only_filter(filter: &str) -> Result<(), PgError> {
                     "filter must be a single read-only SQL WHERE predicate without semicolons or comments",
                 ));
             }
-            SqlScanTok::Str(_) => {}
+            SqlScanTok::Str(_) | SqlScanTok::EscStr(_) => {}
         }
     }
     if paren_depth != 0 {
@@ -535,5 +578,52 @@ mod tests {
         ] {
             assert!(contains_branch_mutation_sql(s), "expected mutation blocked: {s}");
         }
+    }
+
+    #[test]
+    fn dollar_quote_unicode_and_e_string_continuations_close_auditor_b_repros() {
+        // Repro 1: Non-ASCII UTF-8 dollar-quote tag hiding a quote before DELETE.
+        let r1 = "SELECT $é$'$é$; DELETE FROM users; --'";
+        assert!(!is_read_only_sql(r1), "expected non-ASCII dollar quote repro blocked");
+        assert!(!is_single_statement_sql(r1));
+        assert!(contains_branch_mutation_sql("SELECT $é$'$é$; DO $x$ BEGIN END $x$; --'"));
+        assert!(validate_read_only_filter("x = $é$'$é$; DELETE FROM users; --'").is_err());
+
+        // Repro 2: E'...' newline-separated continuation containing \' before DELETE.
+        let r2 = "SELECT E'a'\n'\\''; DELETE FROM users; --'";
+        assert!(!is_read_only_sql(r2), "expected E-string continuation repro blocked");
+        assert!(!is_single_statement_sql(r2));
+        let r2_comment = "SELECT E'a' -- comment\n'\\''; DELETE FROM users; --'";
+        assert!(!is_read_only_sql(r2_comment), "expected E-string comment-continuation repro blocked");
+
+        // Repro 3: vector_search filter injection with E-string continuation and non-ASCII dollar quote.
+        assert!(validate_read_only_filter("category = E'a'\n'\\'' OR pg_sleep(5) IS NULL --'").is_err());
+        assert!(validate_read_only_filter("category = $é$'$é$ OR pg_sleep(5) IS NULL --'").is_err());
+        assert!(validate_read_only_filter("category = $é$safe$é$").is_ok());
+
+        // Repro 4: DO $x$ bypass hidden after unicode dollar quote or E-string continuation.
+        let r4a = "SELECT $é$'$é$; DO $x$ BEGIN PERFORM pgarbor_delete_branch('main'); END $x$; --'";
+        let r4b = "SELECT E'a'\n'\\''; DO $x$ BEGIN END $x$; --'";
+        assert!(!is_read_only_sql(r4a) && contains_branch_mutation_sql(r4a));
+        assert!(!is_read_only_sql(r4b) && contains_branch_mutation_sql(r4b));
+    }
+
+    #[test]
+    fn branch_mutation_blocks_xml_dblink_and_obfuscated_escape_strings() {
+        for s in [
+            "SELECT query_to_xml('DELETE FROM t', true, false, '')",
+            "SELECT \"query_to_xmlschema\"('SELECT 1', true, false, '')",
+            "SELECT query_to_xml_and_xmlschema('SELECT 1', true, false, '')",
+            "SELECT dblink('dbname=prod', 'DELETE FROM t')",
+            "SELECT \"dblink_exec\"('conn', 'DROP TABLE t')",
+            "SELECT dblink_connect_u('conn', 'host=evil')",
+            r"SELECT E'\x70garbor_delete_branch'",
+            r"SELECT E'\u0070garbor_delete_branch'",
+            r"SELECT E'\U00000070garbor_delete_branch'",
+            r"SELECT E'\160garbor_delete_branch'",
+        ] {
+            assert!(contains_branch_mutation_sql(s), "expected branch mutation blocked: {s}");
+        }
+        assert!(!contains_branch_mutation_sql(r"SELECT E'hello\nworld'"));
     }
 }

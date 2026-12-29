@@ -183,10 +183,11 @@ pub enum AuthArg {
     /// MD5 password challenge.
     Md5,
     /// SCRAM-SHA-256 password exchange.
-    #[value(name = "scram-sha-256")]
-    ScramSha256,
+    #[value(name = "scram-sha-256")] ScramSha256,
     /// Require a trusted certificate matching the login role instead of a password.
     Cert,
+    /// Verify a bearer JWT/OIDC token (configured via PGARBOR_OIDC_* environment variables).
+    #[value(name = "oidc")] Oidc,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -1598,9 +1599,7 @@ mod example_tests {
         for ch in line.chars() {
             match ch {
                 '\'' => { quoted = !quoted; in_word = true; }
-                c if c.is_whitespace() && !quoted => {
-                    if in_word { words.push(std::mem::take(&mut cur)); in_word = false; }
-                }
+                c if c.is_whitespace() && !quoted => { if in_word { words.push(std::mem::take(&mut cur)); in_word = false; } }
                 c => { cur.push(c); in_word = true; }
             }
         }

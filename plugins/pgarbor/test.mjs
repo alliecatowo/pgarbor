@@ -196,6 +196,65 @@ for await (const line of createInterface({input: process.stdin})) {
       env:{...process.env, HOME:symHome, USERPROFILE:symHome, PGARBOR_AGENT_DB:'', PGARBOR_BIN:noisyBin},
     }).trim();
     assert.equal(JSON.parse(symCfgOut).result?.isError,true);
+
+    // 8. EPIPE on child.stdin triggers failAll(err, target), kills stuck child, and respawns cleanly.
+    const epipeCount=join(mockDir,'epipe-count.txt');
+    const epipePid=join(mockDir,'epipe.pid');
+    const epipeJs=join(mockDir,'epipe-mcp.mjs');
+    const epipeBin=join(mockDir,'epipe-mcp.sh');
+    writeFileSync(epipeJs,`import {closeSync,existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {createInterface} from 'node:readline';
+const n = existsSync(${JSON.stringify(epipeCount)}) ? Number(readFileSync(${JSON.stringify(epipeCount)},'utf8')) + 1 : 1;
+writeFileSync(${JSON.stringify(epipeCount)}, String(n));
+if (n === 1) writeFileSync(${JSON.stringify(epipePid)}, String(process.pid));
+for await (const line of createInterface({input: process.stdin})) {
+  const msg = JSON.parse(line);
+  process.stdout.write(JSON.stringify({jsonrpc:'2.0', id: msg.id, result: {spawn: n}}) + '\\n');
+  if (n === 1) {
+    try { closeSync(0); } catch {}
+    setInterval(() => {}, 1000);
+    await new Promise(() => {});
+  }
+}
+`);
+    writeFileSync(epipeBin,`#!/bin/sh\nif [ "$1" = "mcp" ] && [ "$2" = "--help" ]; then exit 0; fi\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(epipeJs)} "$@"\n`);
+    chmodSync(epipeBin,0o755);
+    const epipeResp=await new Promise((resolve,reject)=>{
+      const proc=spawn(process.execPath,[serverPath],{
+        stdio:['pipe','pipe','pipe'],
+        env:{...process.env, PGARBOR_BIN:epipeBin, PGARBOR_AGENT_DB:mockDb},
+      });
+      const lines=[];
+      let buf='';
+      proc.stdout.on('data',d=>{
+        buf+=d.toString('utf8');
+        let idx;
+        while ((idx=buf.indexOf('\n'))!==-1) {
+          const msg=JSON.parse(buf.slice(0,idx));
+          buf=buf.slice(idx+1);
+          lines.push(msg);
+          if (lines.length===1) {
+            setTimeout(()=>proc.stdin.write(JSON.stringify({jsonrpc:'2.0',id:2,method:'initialize',params:{protocolVersion:'2025-11-25'}})+'\n'),100);
+          } else if (lines.length===2) {
+            proc.stdin.write(JSON.stringify({jsonrpc:'2.0',id:3,method:'initialize',params:{protocolVersion:'2025-11-25'}})+'\n');
+          } else {
+            proc.stdin.end();
+          }
+        }
+      });
+      proc.stdin.write(JSON.stringify({jsonrpc:'2.0',id:1,method:'initialize',params:{protocolVersion:'2025-11-25'}})+'\n');
+      const timer=setTimeout(()=>{ proc.kill('SIGKILL'); reject(new Error('epipe respawn timeout, lines='+JSON.stringify(lines))); },10000);
+      proc.on('exit',()=>{ clearTimeout(timer); resolve(lines); });
+    });
+    assert.equal(epipeResp.length,3);
+    assert.deepEqual(epipeResp[0].result,{spawn:1});
+    assert.ok(epipeResp[1].error,`expected EPIPE error on request 2, got ${JSON.stringify(epipeResp[1])}`);
+    assert.deepEqual(epipeResp[2].result,{spawn:2});
+    const deadPid=Number(readFileSync(epipePid,'utf8'));
+    await new Promise(r=>setTimeout(r,100));
+    let epipeAlive=true;
+    try { process.kill(deadPid,0); } catch { epipeAlive=false; }
+    assert.equal(epipeAlive,false,`expected failAll SIGKILL to terminate child pid ${deadPid}`);
   } finally {
     rmSync(mockDir,{recursive:true,force:true});
   }

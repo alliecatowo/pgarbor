@@ -63,6 +63,7 @@ pub fn run(ctx: &mut Ctx, args: &StandbyArgs) -> CliResult<Exit> {
         AuthArg::Password => pgarbor_wire::AuthPolicy::Password,
         AuthArg::Md5 => pgarbor_wire::AuthPolicy::Md5,
         AuthArg::ScramSha256 => pgarbor_wire::AuthPolicy::ScramSha256,
+        AuthArg::Oidc => pgarbor_wire::AuthPolicy::Oidc,
     };
     cfg.max_connections = args.max_connections;
     cfg.allow_nonloopback = args.allow_nonloopback;

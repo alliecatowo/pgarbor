@@ -602,17 +602,9 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     let ident_path = crate::serve_runtime::resolve_optional_path(&data_dir, loaded.get("ident_file"));
 
     let raw_listen = loaded.get("listen_addresses").unwrap_or("127.0.0.1").to_string();
-    let (host, allow_nonloopback) = if raw_listen == "*" {
-        ("0.0.0.0".to_string(), true)
-    } else if raw_listen.contains(',') {
-        return Err(CliError::from(pgarbor_common::PgError::unimplemented(
-            "POSTGRES-LISTEN-LIST",
-            "multiple comma-separated listen_addresses values are not supported",
-        )));
-    } else {
-        let non_loop = !pgarbor_wire::config::is_loopback_host(&raw_listen);
-        (raw_listen, non_loop)
-    };
+    let listen_hosts = crate::serve_runtime::parse_listen_addresses(&raw_listen);
+    let primary_host = listen_hosts.first().cloned().unwrap_or_default();
+    let allow_nonloopback = listen_hosts.iter().any(|h| !pgarbor_wire::config::is_loopback_host(h));
 
     // Match official postgres:18 docker-entrypoint behavior: on first init with a non-loopback
     // listener and no user-supplied pg_hba.conf, allow remote TCP clients using init_auth_host.
@@ -645,7 +637,7 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     }
 
     let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch).with_branch_id(branch_id);
-    cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: host.clone(), port }];
+    cfg.listen = listen_hosts.iter().map(|h| pgarbor_wire::ListenAddr::Tcp { host: h.clone(), port }).collect();
     if let Some(dir) = &socket_dir { cfg.listen.push(pgarbor_wire::ListenAddr::Unix { dir: dir.clone(), port }); }
     cfg.max_connections = max_connections;
     cfg.allow_nonloopback = allow_nonloopback;
@@ -661,32 +653,34 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     let online_gc = crate::serve_runtime::parse_online_gc_env()?;
     let metrics_reg = wire_runtime_cfg(&mut cfg, metrics_port, audit_log.clone(), limits.pool.as_ref())?;
     cfg.branch_session_check = crate::serve_runtime::build_branch_session_check(&db, &limits.quota, &limits.activity_tracker);
+    cfg.oidc = crate::serve_runtime::parse_oidc_env()?;
     cfg.validate().map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
-
-    let listening = |p| crate::pid_file::Listening { port: p, socket_dir: socket_dir.as_deref().and_then(|d| d.to_str()), host: &host };
+    let listening = |p| crate::pid_file::Listening { port: p, socket_dir: socket_dir.as_deref().and_then(|d| d.to_str()), host: &primary_host };
     let pid_file = crate::pid_file::PidFileGuard::create(&db_path, &listening(port))?;
     let server = pgarbor_wire::Server::start(db.clone(), cfg.clone())?;
     let metrics_server = match start_front_metrics(metrics_port, metrics_reg.as_ref()) {
-        Ok(ms) => ms,
-        Err(e) => { let _ = server.shutdown(); return Err(e); }
+        Ok(ms) => ms, Err(e) => { let _ = server.shutdown(); return Err(e); }
     };
-    let bound = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
-    let listen_label = format!("{host}:{}", bound.port());
+    let (real_port, listen_label) = match (server.tcp_addr(), server.unix_paths().first()) {
+        (Some(a), _) => (a.port(), format!("{primary_host}:{}", a.port())),
+        (None, Some(p)) => (p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(".s.PGSQL.")).and_then(|s| s.parse().ok()).unwrap_or(port), p.display().to_string()),
+        (None, None) => return Err(CliError::internal("server has no listener")),
+    };
     let in_sighup_reload = std::sync::Arc::new(AtomicBool::new(false));
     crate::serve_runtime::install_config_reload_hook_guarded(&db, server.handle(), crate::serve_runtime::ReloadHookOpts {
-        has_hba: cfg.hba.is_some(),
-        has_tls: cfg.tls_identity.is_some(),
-        skip_guard: Some(std::sync::Arc::clone(&in_sighup_reload)),
-        audit_log: audit_log.clone(),
-        branch: branch.clone(),
-        listen_label: listen_label.clone(),
+        has_hba: cfg.hba.is_some(), has_tls: cfg.tls_identity.is_some(),
+        skip_guard: Some(std::sync::Arc::clone(&in_sighup_reload)), audit_log: audit_log.clone(),
+        branch: branch.clone(), listen_label: listen_label.clone(),
     });
-    pid_file.ready(&listening(bound.port()))?;
+    pid_file.ready(&listening(real_port))?;
     crate::serve_runtime::audit_reload(&audit_log, &branch, &listen_label, "server_start", "ok");
     let (sweep_stop, sweep_thread, reclaim_worker) = crate::serve_runtime::start_runtime_workers_with_log(&mut |m| eprintln!("LOG:  {m}"), &db, false, &branch, server.handle(), &limits, online_gc.as_ref());
     eprintln!("LOG:  starting PostgreSQL {} (PGArbor)", crate::cmd::initdb::PG_COMPAT_VERSION);
-    eprintln!("LOG:  listening on IPv4 address \"{host}\", port {}", bound.port());
-    if let Some(dir) = &socket_dir { eprintln!("LOG:  listening on Unix socket \"{}/.s.PGSQL.{}\"", dir.display(), bound.port()); }
+    for a in server.tcp_addrs() {
+        let fam = if a.is_ipv6() { "IPv6" } else { "IPv4" };
+        eprintln!("LOG:  listening on {fam} address \"{}\", port {}", a.ip(), a.port());
+    }
+    if let Some(dir) = &socket_dir { eprintln!("LOG:  listening on Unix socket \"{}/.s.PGSQL.{real_port}\"", dir.display()); }
     eprintln!("LOG:  {READY_LOG_LINE}");
     let reload_ctx = ReloadCtx {
         data_dir: &data_dir, config_override, cli_overrides: &cli_overrides, hba_path: &hba_path,

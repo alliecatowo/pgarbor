@@ -285,6 +285,21 @@ pub(crate) fn spawn_branch_sweep(
         .ok()
 }
 
+pub(crate) fn parse_listen_addresses(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let host = match part.trim() {
+            "" => continue,
+            "*" => "0.0.0.0",
+            h => h,
+        };
+        if !out.iter().any(|existing: &String| existing == host) {
+            out.push(host.to_string());
+        }
+    }
+    out
+}
+
 pub(crate) fn parse_online_gc_bool_str(raw: &str) -> CliResult<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" | "0" | "false" | "no" | "off" => Ok(false),
@@ -311,6 +326,93 @@ pub(crate) fn parse_history_size_mb_str(raw: &str) -> CliResult<Option<u64>> {
     mb.checked_mul(1024 * 1024).map(Some).ok_or_else(|| {
         CliError::refused(format!("invalid PGARBOR_HISTORY_SIZE_MB \"{raw}\": byte size overflow"))
     })
+}
+
+fn parse_strict_bool(name: &str, raw: &str) -> CliResult<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(CliError::refused(format!("invalid {name}: expected 1/0, true/false, yes/no, or on/off"))),
+    }
+}
+
+fn read_oidc_secret_file(path: &Path) -> CliResult<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    { use std::os::unix::fs::OpenOptionsExt as _; opts.custom_flags(libc::O_NOFOLLOW); }
+    let file = opts.open(path).map_err(|e| CliError::refused(format!("could not open PGARBOR_OIDC_HS256_SECRET_FILE: {e}")))?;
+    if !file.metadata().map_err(|e| CliError::refused(format!("could not stat PGARBOR_OIDC_HS256_SECRET_FILE: {e}")))?.is_file() {
+        return Err(CliError::refused("PGARBOR_OIDC_HS256_SECRET_FILE must be a regular file"));
+    }
+    let mut buf = Vec::new();
+    file.take(65_537).read_to_end(&mut buf).map_err(|e| CliError::refused(format!("could not read PGARBOR_OIDC_HS256_SECRET_FILE: {e}")))?;
+    if buf.len() > 65_536 { return Err(CliError::refused("PGARBOR_OIDC_HS256_SECRET_FILE exceeds 64 KiB limit")); }
+    if buf.ends_with(b"\r\n") { buf.truncate(buf.len() - 2); } else if buf.ends_with(b"\n") { buf.pop(); }
+    Ok(buf)
+}
+
+pub(crate) fn parse_oidc_from(
+    lookup: impl Fn(&str) -> CliResult<Option<String>>,
+) -> CliResult<Option<pgarbor_wire::auth::oidc::OidcAuth>> {
+    use pgarbor_wire::auth::oidc::{Hs256Verifier, OidcAuth, OidcConfig, MAX_LEEWAY_SECS};
+    let get = |k| -> CliResult<Option<String>> { Ok(lookup(k)?.filter(|s| !s.is_empty())) };
+    let (issuer, audience) = (get("PGARBOR_OIDC_ISSUER")?, get("PGARBOR_OIDC_AUDIENCE")?);
+    let (sec_file, sec_env, sec_lit) = (
+        get("PGARBOR_OIDC_HS256_SECRET_FILE")?,
+        get("PGARBOR_OIDC_HS256_SECRET_ENV")?,
+        get("PGARBOR_OIDC_HS256_SECRET")?,
+    );
+    let (kid, leeway_raw) = (get("PGARBOR_OIDC_KID")?, get("PGARBOR_OIDC_LEEWAY_SECS")?);
+    let roles_raw = get("PGARBOR_OIDC_ALLOWED_ROLES")?;
+    let email_ver_raw = get("PGARBOR_OIDC_REQUIRE_EMAIL_VERIFIED")?;
+    let typ_jwt_raw = get("PGARBOR_OIDC_REQUIRE_TYP_JWT")?;
+    let any_set = [&issuer, &audience, &sec_file, &sec_env, &sec_lit, &kid, &leeway_raw, &roles_raw, &email_ver_raw, &typ_jwt_raw]
+        .iter().any(|v| v.is_some());
+    if !any_set { return Ok(None); }
+    let issuer = issuer.filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| CliError::refused("OIDC configuration requires PGARBOR_OIDC_ISSUER"))?;
+    let audience = audience.filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| CliError::refused("OIDC configuration requires PGARBOR_OIDC_AUDIENCE"))?;
+    let sources = usize::from(sec_file.is_some()) + usize::from(sec_env.is_some()) + usize::from(sec_lit.is_some());
+    if sources != 1 {
+        return Err(CliError::refused("OIDC configuration requires exactly one of PGARBOR_OIDC_HS256_SECRET_FILE, PGARBOR_OIDC_HS256_SECRET_ENV, or PGARBOR_OIDC_HS256_SECRET"));
+    }
+    let secret = if let Some(path) = sec_file {
+        read_oidc_secret_file(Path::new(&path))?
+    } else if let Some(var_name) = sec_env {
+        let name = var_name.trim();
+        if name.is_empty() || name == "PGARBOR_OIDC_HS256_SECRET_ENV" {
+            return Err(CliError::refused("invalid PGARBOR_OIDC_HS256_SECRET_ENV variable name"));
+        }
+        get(name)?.ok_or_else(|| CliError::refused(format!("PGARBOR_OIDC_HS256_SECRET_ENV target \"{name}\" is unset or empty")))?.into_bytes()
+    } else {
+        sec_lit.unwrap_or_default().into_bytes()
+    };
+    if secret.len() < 32 {
+        return Err(CliError::refused("OIDC HS256 secret must be at least 32 bytes"));
+    }
+    let mut config = OidcConfig::new(issuer, audience);
+    if let Some(raw) = leeway_raw {
+        let n: i64 = raw.trim().parse().ok().filter(|v| (0..=MAX_LEEWAY_SECS).contains(v))
+            .ok_or_else(|| CliError::refused(format!("invalid PGARBOR_OIDC_LEEWAY_SECS: expected integer 0..={MAX_LEEWAY_SECS}")))?;
+        config = config.with_leeway_secs(n);
+    }
+    if let Some(raw) = roles_raw {
+        let roles: Vec<String> = raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        if roles.is_empty() { return Err(CliError::refused("PGARBOR_OIDC_ALLOWED_ROLES must contain at least one role")); }
+        config = config.with_allowed_roles(roles);
+    }
+    if let Some(raw) = email_ver_raw { config = config.with_require_email_verified(parse_strict_bool("PGARBOR_OIDC_REQUIRE_EMAIL_VERIFIED", &raw)?); }
+    if let Some(raw) = typ_jwt_raw { config = config.with_require_typ_jwt(parse_strict_bool("PGARBOR_OIDC_REQUIRE_TYP_JWT", &raw)?); }
+    let mut verifier = Hs256Verifier::new(secret).map_err(|e| CliError::refused(e.into_inner().message))?;
+    if let Some(k) = kid.filter(|s| !s.trim().is_empty()) { verifier = verifier.with_kid(k); }
+    OidcAuth::new(config, Arc::new(verifier)).map(Some).map_err(|e| CliError::refused(e.into_inner().message))
+}
+
+pub(crate) fn parse_oidc_env() -> CliResult<Option<pgarbor_wire::auth::oidc::OidcAuth>> {
+    parse_oidc_from(read_optional_env_utf8)
 }
 
 /// Parse optional online GC env configuration; returns `Ok(None)` when unset or disabled.
@@ -630,5 +732,66 @@ mod tests {
         assert!(remaining.contains(&"main".to_string()));
         assert!(remaining.contains(&"busy-keep".to_string()));
         assert!(!remaining.contains(&"idle-drop".to_string()));
+    }
+
+    #[test]
+    fn parse_listen_addresses_handles_empty_wildcard_and_dedup() {
+        assert_eq!(parse_listen_addresses(""), Vec::<String>::new());
+        assert_eq!(parse_listen_addresses("  ,  "), Vec::<String>::new());
+        assert_eq!(parse_listen_addresses("*"), vec!["0.0.0.0"]);
+        assert_eq!(parse_listen_addresses(" 127.0.0.1 , *, ::1, 127.0.0.1 "), vec!["127.0.0.1", "0.0.0.0", "::1"]);
+    }
+
+    #[test]
+    fn parse_oidc_from_enforces_exclusivity_length_and_no_secret_echo() {
+        use std::collections::HashMap;
+        let map_lookup = |pairs: &[(&str, &str)]| {
+            let m: HashMap<String, String> = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            move |k: &str| Ok(m.get(k).cloned())
+        };
+        assert!(parse_oidc_from(map_lookup(&[])).expect("unset").is_none());
+        assert!(parse_oidc_from(map_lookup(&[("PGARBOR_OIDC_ISSUER", "https://idp")])).is_err());
+        let short = "super-short-secret-value";
+        let err = parse_oidc_from(map_lookup(&[
+            ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
+            ("PGARBOR_OIDC_HS256_SECRET", short),
+        ])).expect_err("short secret");
+        assert!(!err.message.contains(short), "secret leaked in error: {}", err.message);
+        let good_secret = "0123456789abcdef0123456789abcdef";
+        assert!(parse_oidc_from(map_lookup(&[
+            ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
+            ("PGARBOR_OIDC_HS256_SECRET", good_secret), ("PGARBOR_OIDC_HS256_SECRET_ENV", "MY_SEC"),
+        ])).is_err());
+        let dir = tempfile::tempdir().expect("td");
+        let sec_path = dir.path().join("oidc.key");
+        std::fs::write(&sec_path, format!("{good_secret}\n")).expect("write");
+        let auth = parse_oidc_from(map_lookup(&[
+            ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
+            ("PGARBOR_OIDC_HS256_SECRET_FILE", sec_path.to_str().expect("utf8")),
+            ("PGARBOR_OIDC_KID", "k1"), ("PGARBOR_OIDC_LEEWAY_SECS", "30"),
+            ("PGARBOR_OIDC_ALLOWED_ROLES", "app, admin"), ("PGARBOR_OIDC_REQUIRE_EMAIL_VERIFIED", "false"),
+            ("PGARBOR_OIDC_REQUIRE_TYP_JWT", "true"),
+        ])).expect("valid").expect("some");
+        assert_eq!(auth.config().leeway_secs, 30);
+        assert!(!auth.config().require_email_verified && auth.config().require_typ_jwt);
+        assert!(auth.config().allowed_roles.as_ref().is_some_and(|r| r.contains("app") && r.contains("admin")));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("oidc-link.key");
+            std::os::unix::fs::symlink(&sec_path, &link).expect("symlink");
+            assert!(parse_oidc_from(map_lookup(&[
+                ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
+                ("PGARBOR_OIDC_HS256_SECRET_FILE", link.to_str().expect("utf8")),
+            ])).is_err());
+        }
+        assert!(parse_oidc_from(map_lookup(&[
+            ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
+            ("PGARBOR_OIDC_HS256_SECRET_ENV", "MY_OIDC_SEC"), ("MY_OIDC_SEC", good_secret),
+            ("PGARBOR_OIDC_LEEWAY_SECS", "301"),
+        ])).is_err());
+        assert!(parse_oidc_from(map_lookup(&[
+            ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
+            ("PGARBOR_OIDC_HS256_SECRET", good_secret), ("PGARBOR_OIDC_ALLOWED_ROLES", " , "),
+        ])).is_err());
     }
 }
