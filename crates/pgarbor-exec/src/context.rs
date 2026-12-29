@@ -451,6 +451,22 @@ pub trait EngineServices {
     fn notify(&self, _channel: &str, _payload: &str) -> Result<()> {
         Ok(())
     }
+    /// `LISTEN channel` inside SPI: queue until the transaction commits.
+    fn listen(&self, _channel: &str) -> Result<()> {
+        Ok(())
+    }
+    /// `UNLISTEN channel` / `UNLISTEN *` (`None`) inside SPI: queue until the transaction commits.
+    fn unlisten(&self, _channel: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+    /// `DISCARD PLANS` inside SPI: clear cached plans for this session.
+    fn discard_plans(&self) -> Result<()> {
+        Ok(())
+    }
+    /// `DISCARD SEQUENCES` inside SPI: clear per-session sequence memory (`currval`/`lastval`).
+    fn discard_sequences(&self) -> Result<()> {
+        Ok(())
+    }
     /// `pg_notification_queue_usage()`.
     fn notification_queue_usage(&self) -> f64 {
         0.0

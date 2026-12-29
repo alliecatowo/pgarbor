@@ -4,7 +4,7 @@
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::plan::ColumnDesc;
-use pgarbor_sql::ir::{BoundStatement, SetValue, TransactionStmt};
+use pgarbor_sql::ir::{BoundStatement, DiscardKind, SetValue, TransactionStmt};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::context::{ExecContext, ParameterRights};
@@ -272,18 +272,30 @@ pub(super) fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> 
         }
         // Dynamic shared-library loading is not supported inside SPI.
         S::Load(_) => Err(PgError::unimplemented("SQL-14", "LOAD inside a function")),
-        // Needs SessionServices hooks for DISCARD / LISTEN / UNLISTEN (PG 18 allows them in utility.c).
-        S::Discard(_) => {
+        S::Discard(kind) => {
             restricted_operation(cx, "DISCARD")?;
-            Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag())))
+            match kind {
+                DiscardKind::All => {
+                    return Err(PgError::new(
+                        SqlState::ACTIVE_SQL_TRANSACTION,
+                        "DISCARD ALL cannot run inside a transaction block",
+                    ));
+                }
+                DiscardKind::Plans => cx.se.services.discard_plans()?,
+                DiscardKind::Sequences => cx.se.services.discard_sequences()?,
+                DiscardKind::Temp => crate::temp::discard_temp_objects(cx)?,
+            }
+            Ok(Some(SpiResult { tag: stmt.tag(), ..SpiResult::default() }))
         }
-        S::Listen(_) => {
+        S::Listen(channel) => {
             restricted_operation(cx, "LISTEN")?;
-            Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag())))
+            cx.se.services.listen(channel)?;
+            Ok(Some(SpiResult { tag: "LISTEN".into(), ..SpiResult::default() }))
         }
-        S::Unlisten(_) => {
+        S::Unlisten(channel) => {
             restricted_operation(cx, "UNLISTEN")?;
-            Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag())))
+            cx.se.services.unlisten(channel.as_deref())?;
+            Ok(Some(SpiResult { tag: "UNLISTEN".into(), ..SpiResult::default() }))
         }
         S::Deallocate(name) => {
             restricted_operation(cx, "DEALLOCATE")?;

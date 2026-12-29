@@ -669,6 +669,45 @@ impl EngineServices for SessionServices<'_> {
             .map_err(|_| PgError::internal("LISTEN/NOTIFY state is busy"))?;
         listen.queue_notify(channel, payload)
     }
+    fn listen(&self, channel: &str) -> Result<()> {
+        let mut listen = self
+            .listen
+            .try_borrow_mut()
+            .map_err(|_| PgError::internal("LISTEN/NOTIFY state is busy"))?;
+        listen.queue_op(crate::notify::ListenOp::Listen(channel.to_string()));
+        Ok(())
+    }
+    fn unlisten(&self, channel: Option<&str>) -> Result<()> {
+        let op = match channel {
+            Some(c) => crate::notify::ListenOp::Unlisten(c.to_string()),
+            None => crate::notify::ListenOp::UnlistenAll,
+        };
+        let mut listen = self
+            .listen
+            .try_borrow_mut()
+            .map_err(|_| PgError::internal("LISTEN/NOTIFY state is busy"))?;
+        listen.queue_op(op);
+        Ok(())
+    }
+    fn discard_plans(&self) -> Result<()> {
+        self.prepared
+            .plpgsql
+            .try_borrow_mut()
+            .map_err(|_| PgError::internal("plan cache state is busy"))?
+            .clear();
+        self.prepared
+            .plsql_plans
+            .try_borrow_mut()
+            .map_err(|_| PgError::internal("plan cache state is busy"))?
+            .clear();
+        self.prepared.plans_discarded.set(true);
+        pgarbor_exec::plpgsql::hook::forget_statements(self.shared.id.0);
+        Ok(())
+    }
+    fn discard_sequences(&self) -> Result<()> {
+        *self.shared.sequences.lock().unwrap_or_else(|e| e.into_inner()) = pgarbor_core::sequence::SessionSequences::default();
+        Ok(())
+    }
     fn notification_queue_usage(&self) -> f64 {
         self.db.inner.notify.queue_usage()
     }

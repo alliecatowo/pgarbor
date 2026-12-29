@@ -137,6 +137,9 @@ pub struct PreparedStore {
     /// Names a function has deallocated, to be removed (before `queued` is stored) once the running
     /// statement ends.
     pub(crate) dropped: RefCell<HashSet<String>>,
+    /// Set by `DISCARD PLANS` inside SPI so `with_exec` drops cached generic plans once `&mut self`
+    /// is free again.
+    pub(crate) plans_discarded: std::cell::Cell<bool>,
     /// PL/pgSQL statements analysed so far.
     pub(crate) plpgsql: RefCell<HashMap<PlStatementKey, PlAnalysis>>,
     /// Non-inlined SQL function statement plans cached across calls.
@@ -178,6 +181,7 @@ impl PreparedStore {
         self.unnamed = None;
         self.queued.get_mut().clear();
         self.dropped.get_mut().clear();
+        self.plans_discarded.set(false);
         self.plpgsql.get_mut().clear();
         self.plsql_plans.get_mut().clear();
     }
@@ -198,6 +202,7 @@ impl PreparedStore {
     }
     /// Drop cached generic plans (DISCARD PLANS, DDL invalidation).
     pub fn drop_plans(&mut self) {
+        self.plans_discarded.set(false);
         self.plpgsql.get_mut().clear();
         self.plsql_plans.get_mut().clear();
         for ps in self.named.values_mut() {

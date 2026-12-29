@@ -1042,6 +1042,9 @@ impl Session {
         f: impl FnOnce(&mut ExecContext) -> Result<R>,
     ) -> Result<(R, ExecSideEffects)> {
         let done = self.run_exec(command, env, params, param_types, f);
+        if self.prepared.plans_discarded.take() {
+            self.prepared.drop_plans();
+        }
         // `PREPARE` and `DEALLOCATE` are not transactional: what a function did stays even if it then
         // failed.
         for name in self.prepared.dropped.take() {
@@ -1192,6 +1195,7 @@ impl Session {
                     // Functions' PREPARE and DEALLOCATE run again with them.
                     prepared.queued.take();
                     prepared.dropped.take();
+                    prepared.plans_discarded.set(false);
                 }
                 false => txn.keep_attempt(mark)?,
             }
