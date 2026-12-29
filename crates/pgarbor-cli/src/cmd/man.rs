@@ -170,18 +170,86 @@ fn render(cmd: &ClapCommand, words: &[&str]) -> String {
         }
     }
 
-    // The examples are the `Examples:` block of `--help` (`after_help`), copied line for line.
-    if let Some(help) = cmd.get_after_help().map(|h| h.to_string()) {
-        let examples: Vec<&str> = help.lines().map(str::trim).skip_while(|l| *l != "Examples:").skip(1).filter(|l| !l.is_empty()).collect();
-        if !examples.is_empty() {
-            s.push_str(".SH EXAMPLES\n.nf\n");
-            for line in examples {
-                let _ = writeln!(s, "{}", esc_line(line));
-            }
-            s.push_str(".fi\n");
+    // The examples are the curated man-page block when present, else the `Examples:` section of
+    // `--help` (`after_help`), stopping at the next blank line so sections like `Environment:` do
+    // not leak into `.SH EXAMPLES`.
+    let examples = curated_examples(words).unwrap_or_else(|| help_examples(cmd));
+    if !examples.is_empty() {
+        s.push_str(".SH EXAMPLES\n.nf\n");
+        for line in examples {
+            let _ = writeln!(s, "{}", esc_line(&line));
         }
+        s.push_str(".fi\n");
     }
     s
+}
+
+fn help_examples(cmd: &ClapCommand) -> Vec<String> {
+    let Some(help) = cmd.get_after_help().map(|h| h.to_string()) else {
+        return Vec::new();
+    };
+    help.lines()
+        .map(str::trim)
+        .skip_while(|l| *l != "Examples:")
+        .skip(1)
+        .take_while(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn curated_examples(words: &[&str]) -> Option<Vec<String>> {
+    let items: &[&str] = match words {
+        ["pgarbor"] => &[
+            "pgarbor init app.pga",
+            "pgarbor shell app.pga",
+            "pgarbor exec app.pga -c 'select count(*) from users'",
+            "pgarbor branch create feature/login --from main",
+            "pgarbor branch list --tree",
+            "pgarbor serve app.pga --port 5432 --branch-routing",
+            "pgarbor open tableplus --db app.pga --branch feature/login --print",
+        ],
+        ["pgarbor", "branch"] => &[
+            "pgarbor branch list --tree",
+            "pgarbor branch create feature/login --from main",
+            "pgarbor branch diff feature/login --against main",
+            "pgarbor branch compare main feature/login",
+            "pgarbor branch url feature/login --db app.pga",
+            "pgarbor branch for-git --create --db app.pga",
+        ],
+        ["pgarbor", "serve"] => &[
+            "pgarbor serve app.pga",
+            "pgarbor serve app.pga --branch feature/login --port 5433",
+            "pgarbor serve app.pga --branch-routing --port 5432",
+            "pgarbor serve app.pga --auto-branch --port 5432",
+            "pgarbor serve app.pga --read-only --host 127.0.0.1 --port 0",
+        ],
+        ["pgarbor", "mcp"] => &[
+            "pgarbor mcp app.pga",
+            "pgarbor mcp app.pga --branch main --read-only",
+            "pgarbor mcp app.pga --create",
+        ],
+        ["pgarbor", "shell"] => &[
+            "pgarbor shell app.pga",
+            "pgarbor shell app.pga --branch feature/login",
+            "pgarbor shell app.pga -c '\\branch tree'",
+            "pgarbor shell app.pga -c 'select * from users limit 5'",
+            "pgarbor shell app.pga -f migrate.sql",
+        ],
+        ["pgarbor", "run"] => &[
+            "pgarbor run --ephemeral -- npm test",
+            "pgarbor run --branch pr-42 --from main --expires 2d -- pytest",
+            "pgarbor run --db app.pga --branch ci -- cargo test",
+        ],
+        ["pgarbor", "open"] => &[
+            "pgarbor open --db app.pga",
+            "pgarbor open psql --db app.pga --branch main",
+            "pgarbor open tableplus --db app.pga --branch feature/login --print",
+            "pgarbor open dbeaver --db app.pga --print",
+            "pgarbor open dashboard --db app.pga --print",
+        ],
+        _ => return None,
+    };
+    Some(items.iter().map(|s| (*s).to_string()).collect())
 }
 
 pub fn run(ctx: &mut Ctx, a: &ManArgs) -> CliResult<Exit> {
@@ -222,6 +290,24 @@ mod tests {
     fn every_page_carries_the_examples_of_its_command() {
         for page in pages() {
             assert!(page.text.contains(".SH EXAMPLES\n.nf\npgarbor "), "{} has no EXAMPLES section", page.file);
+        }
+    }
+
+    #[test]
+    fn key_pages_have_curated_examples_without_environment_leak() {
+        let all = pages();
+        for file in [
+            "pgarbor.1",
+            "pgarbor-branch.1",
+            "pgarbor-serve.1",
+            "pgarbor-mcp.1",
+            "pgarbor-shell.1",
+            "pgarbor-run.1",
+            "pgarbor-open.1",
+        ] {
+            let page = all.iter().find(|p| p.file == file).unwrap_or_else(|| panic!("missing {file}"));
+            assert!(page.text.contains(".SH EXAMPLES\n.nf\npgarbor "), "{file} missing EXAMPLES");
+            assert!(!page.text.contains("PGARBOR_EXTRAS"), "{file} leaked Environment section into EXAMPLES");
         }
     }
 

@@ -238,8 +238,8 @@ pub enum Command {
     #[command(after_help = "Examples:\n  pgarbor exec app.pga -c 'select now()'\n  pgarbor exec app.pga -f seed.sql --single-transaction\n  pgarbor exec app.pga --continue-on-error -f seed.sql")]
     Exec(ExecArgs),
     /// Show a one-screen summary of a database file.
-    #[command(after_help = "Examples:\n  pgarbor status app.pga\n  pgarbor --json status app.pga")]
-    Status(FileArgs),
+    #[command(after_help = "Examples:\n  pgarbor status app.pga\n  pgarbor status app.pga --watch\n  pgarbor status app.pga --watch=1\n  pgarbor --json status app.pga")]
+    Status(StatusArgs),
     /// Report the structure and space use of a database file in detail.
     #[command(after_help = "Examples:\n  pgarbor inspect app.pga\n  pgarbor --json inspect app.pga")]
     Inspect(InspectArgs),
@@ -291,6 +291,9 @@ pub enum Command {
     /// Create, list, compare, reset, copy and delete branches.
     #[command(subcommand, after_help = "Examples:\n  pgarbor branch list\n  pgarbor branch create feature/login --from main\n  pgarbor branch compare main feature/login")]
     Branch(BranchCommand),
+    /// Print a connection URL or open a branch in a SQL client or dashboard.
+    #[command(after_help = "Examples:\n  pgarbor open\n  pgarbor open psql --branch main\n  pgarbor open tableplus --db app.pga --print\n  pgarbor open dashboard --db app.pga --print")]
+    Open(OpenArgs),
     /// Print a shell completion script for pgarbor on stdout. Branch names (after -b/--branch) and
     /// .pga files (after --db) complete from the database and folder.
     #[command(after_help = "Examples:\n  pgarbor completions zsh\n  pgarbor completions fish")]
@@ -551,6 +554,61 @@ pub struct FileArgs {
     /// Database file (may be given with --db instead).
     #[arg(value_name = "FILE")]
     pub file: Option<PathBuf>,
+    #[command(flatten)]
+    pub db: DbFlag,
+}
+
+// CONTRACT
+#[derive(Args, Debug)]
+pub struct StatusArgs {
+    #[command(flatten)]
+    pub file: FileArgs,
+    /// Refresh status every SECONDS (default 2) until Ctrl-C.
+    #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "2", require_equals = true)]
+    pub watch: Option<f64>,
+}
+
+/// Client to open a branch connection with.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpenClient {
+    /// Print the connection URL.
+    #[default]
+    Url,
+    /// Open with `psql`.
+    Psql,
+    /// Open with TablePlus (`tableplus://`).
+    Tableplus,
+    /// Open with DBeaver (`dbeaver://`).
+    Dbeaver,
+    /// Open with DataGrip (`datagrip://`).
+    Datagrip,
+    /// Open with pgAdmin (`pgadmin4://`).
+    Pgadmin,
+    /// Start the local PGArbor dashboard for the database directory.
+    Dashboard,
+}
+
+/// Arguments for `pgarbor open`.
+#[derive(Args, Debug)]
+pub struct OpenArgs {
+    /// Client to open (default: `url`).
+    #[arg(value_enum, default_value_t = OpenClient::Url)]
+    pub client: OpenClient,
+    /// Branch to connect to (default: the served or default branch).
+    #[arg(short = 'b', long, value_name = "NAME")]
+    pub branch: Option<String>,
+    /// Role put in the connection URL.
+    #[arg(long, default_value = "postgres")]
+    pub user: String,
+    /// Database name put in the connection URL.
+    #[arg(long, default_value = "postgres")]
+    pub database: String,
+    /// Host to use when reporting a stored (non-live) branch port.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+    /// Print the URI or command without spawning a client or browser.
+    #[arg(long)]
+    pub print: bool,
     #[command(flatten)]
     pub db: DbFlag,
 }

@@ -21,7 +21,7 @@ use crate::render;
 use crate::sql_script::SplitState;
 
 /// Arguments `\branch` takes.
-const BRANCH_ARGUMENTS: &[&str] = &["list"];
+const BRANCH_ARGUMENTS: &[&str] = &["create", "delete", "diff", "list", "switch", "tree", "undo"];
 
 /// Relation kinds (`pg_class.relkind`) that SQL names: every relation but the indexes.
 const SQL_RELATION_KINDS: &str = "rpvmfS";
@@ -55,6 +55,7 @@ pub struct Catalog {
     pub columns: Vec<(String, String, String)>,
     pub functions: Vec<String>,
     pub settings: Vec<String>,
+    pub branches: Vec<String>,
 }
 
 /// Cheaply clonable snapshot of the [`Catalog`].
@@ -99,6 +100,15 @@ impl Names {
             functions: first_column(query(session,
                 "SELECT DISTINCT pg_catalog.quote_ident(proname) FROM pg_catalog.pg_proc ORDER BY 1")),
             settings: first_column(query(session, "SELECT name FROM pg_catalog.pg_settings ORDER BY 1")),
+            branches: session
+                .database()
+                .list_branches(false)
+                .map(|list| {
+                    let mut names: Vec<String> = list.into_iter().map(|b| b.name).collect();
+                    names.sort();
+                    names
+                })
+                .unwrap_or_default(),
         });
     }
 }
@@ -314,6 +324,9 @@ pub fn complete(line: &str, pos: usize, state: &SplitState, names: &Catalog, pen
             let found = crate::meta::COMMANDS.iter().map(|c| format!("\\{}", c.names[0])).filter(|c| c.starts_with(command));
             return (start, found.collect());
         }
+        if let Some((replace_start, candidates)) = complete_branch_meta(head, names) {
+            return (replace_start, candidates);
+        }
     }
     // Nothing to offer inside a literal or comment.
     let inside_text = line_spans(head, state).last().is_some_and(|(range, kind)| {
@@ -386,6 +399,78 @@ pub fn complete(line: &str, pos: usize, state: &SplitState, names: &Catalog, pen
         }
     };
     (start, sorted(found))
+}
+
+fn complete_branch_meta(head: &str, names: &Catalog) -> Option<(usize, Vec<String>)> {
+    let start = head.find('\\')?;
+    let body = head.get(start..)?;
+    let cmd_end = body.find(char::is_whitespace)?;
+    let cmd = body.get(..cmd_end)?;
+    if cmd != "\\branch" && cmd != "\\c" {
+        return None;
+    }
+    let rest_offset = start + cmd_end;
+    let rest = head.get(rest_offset..)?;
+    let trailing_ws = rest.ends_with(char::is_whitespace);
+
+    let mut words: Vec<(usize, &str)> = Vec::new();
+    let mut in_word = false;
+    let mut word_start = 0;
+    for (idx, ch) in rest.char_indices() {
+        if ch.is_whitespace() {
+            if in_word {
+                if let Some(w) = rest.get(word_start..idx) {
+                    words.push((rest_offset + word_start, w));
+                }
+                in_word = false;
+            }
+        } else if !in_word {
+            in_word = true;
+            word_start = idx;
+        }
+    }
+    if in_word {
+        if let Some(w) = rest.get(word_start..) {
+            words.push((rest_offset + word_start, w));
+        }
+    }
+
+    let (replace_start, word, prev_len) = if trailing_ws {
+        (head.len(), "", words.len())
+    } else if let Some(&(pos, w)) = words.last() {
+        (pos, w, words.len().saturating_sub(1))
+    } else {
+        (head.len(), "", 0)
+    };
+    let prev = |i: usize| words.get(i).map(|(_, w)| *w);
+    let match_branches = |prefix: &str| {
+        names
+            .branches
+            .iter()
+            .filter(|b| b.starts_with(prefix))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    if cmd == "\\c" {
+        return if prev_len == 0 {
+            Some((replace_start, match_branches(word)))
+        } else {
+            Some((replace_start, Vec::new()))
+        };
+    }
+
+    let candidates = match prev_len {
+        0 => BRANCH_ARGUMENTS
+            .iter()
+            .filter(|a| a.starts_with(word))
+            .map(|a| (*a).to_string())
+            .collect(),
+        1 if matches!(prev(0), Some("switch" | "delete" | "diff" | "undo")) => match_branches(word),
+        2 if prev(0) == Some("create") => match_branches(word),
+        _ => Vec::new(),
+    };
+    Some((replace_start, candidates))
 }
 
 /// A typed name as SQL folds it: unquoted names fold to lower case, quoted names keep their quotes.
@@ -524,6 +609,7 @@ mod tests {
             columns: vec![(s("public"), s("orders"), s("order_id"))],
             functions: vec![s("sum")],
             settings: vec![s("search_path")],
+            branches: vec![s("feature/login"), s("main"), s("pr-42")],
         }
     }
 
@@ -560,8 +646,20 @@ mod tests {
 
     #[test]
     fn completes_meta_command_arguments() {
-        assert_eq!(at("\\branch "), ["list"]);
+        assert_eq!(
+            at("\\branch "),
+            ["create", "delete", "diff", "list", "switch", "tree", "undo"]
+        );
         assert_eq!(at("\\branch l"), ["list"]);
+        assert_eq!(at("\\branch s"), ["switch"]);
+        assert_eq!(at("\\branch switch "), ["feature/login", "main", "pr-42"]);
+        assert_eq!(at("\\branch switch feature/"), ["feature/login"]);
+        assert_eq!(at("\\branch delete pr-"), ["pr-42"]);
+        assert_eq!(at("\\branch diff m"), ["main"]);
+        assert_eq!(at("\\branch undo "), ["feature/login", "main", "pr-42"]);
+        assert_eq!(at("\\branch create newb m"), ["main"]);
+        assert!(at("\\branch create ").is_empty());
+        assert_eq!(at("\\c f"), ["feature/login"]);
         assert_eq!(at("\\di "), ["orders_pkey", "public", "sales"]);
         assert_eq!(at("\\dt "), ["orders", "public", "sales"]);
         assert_eq!(at("\\dt+ or"), ["orders"]);

@@ -149,7 +149,7 @@ pub(crate) fn list_on(ctx: &mut Ctx, db: &Database, path: &str, args: &BranchLis
                 tree::Node { name: row.name.clone(), parent: row.parent.clone(), marks: marks.join(" ") }
             }).collect();
             let glyphs = tree::glyphs_for(ctx.terminal, tree::locale_from_env().as_deref());
-            let text = tree::render(&nodes, glyphs);
+            let text = tree::render_styled(&nodes, glyphs, ctx.color_out);
             if !text.is_empty() { ctx.out_line(&text); }
             return Ok(Exit::OK);
         }
@@ -173,9 +173,41 @@ pub(crate) fn list_on(ctx: &mut Ctx, db: &Database, path: &str, args: &BranchLis
                 cells.push(line);
             }
             let rendered = table::render_aligned(&Table { headers, rows: cells, right_align: vec![] }, false)?;
-            if !rendered.is_empty() { ctx.out_line(&rendered); }
+            if !rendered.is_empty() { ctx.out_line(&colorize_branch_table(&rendered, ctx.color_out)); }
         }
         Ok(Exit::OK)
+}
+
+fn colorize_branch_table(rendered: &str, color: bool) -> String {
+    if !color {
+        return rendered.to_string();
+    }
+    rendered
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| {
+            if idx == 0 {
+                return crate::style::paint(true, crate::style::SGR_BOLD, line);
+            }
+            if idx == 1 {
+                return crate::style::paint(true, crate::style::SGR_DIM, line);
+            }
+            let parts: Vec<&str> = line.split(" | ").collect();
+            parts
+                .into_iter()
+                .enumerate()
+                .map(|(col, cell)| match (col, cell.trim()) {
+                    (2, "*") => crate::style::paint(true, crate::style::SGR_BOLD_CYAN, cell),
+                    (3, "active") => crate::style::paint(true, crate::style::SGR_OK, cell),
+                    (3, "deleted") => crate::style::paint(true, crate::style::SGR_DIM, cell),
+                    (4, "yes") => crate::style::paint(true, crate::style::SGR_OK, cell),
+                    _ => cell.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(" | ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn rename(ctx: &mut Ctx, args: &BranchRenameArgs) -> CliResult<Exit> {
@@ -271,4 +303,22 @@ mod tests {
 
     #[test]
     fn branch_creation_reports_created_branch() {}
+
+    #[test]
+    fn colorize_branch_table_is_identity_when_off_and_styles_markers_when_on() {
+        let plain = " NAME | PARENT | DEFAULT | STATE   | SERVED\n------+--------+---------+---------+-------\n yes  |        | *       | active  | yes\n old  | yes    |         | deleted | no";
+        assert_eq!(colorize_branch_table(plain, false), plain);
+        let styled = colorize_branch_table(plain, true);
+        let mut lines = styled.lines();
+        assert!(lines.next().unwrap().starts_with("\x1b[1m"));
+        assert!(lines.next().unwrap().starts_with("\x1b[2m"));
+        let active_row = lines.next().unwrap();
+        // Branch named "yes" in col 0 stays uncolored.
+        assert!(active_row.starts_with(" yes  | "), "{active_row:?}");
+        assert!(active_row.contains("\x1b[01;36m*      \x1b[0m"), "{active_row:?}");
+        assert!(active_row.contains("\x1b[32mactive \x1b[0m"), "{active_row:?}");
+        assert!(active_row.contains("\x1b[32myes\x1b[0m"), "{active_row:?}");
+        let deleted_row = lines.next().unwrap();
+        assert!(deleted_row.contains("\x1b[2mdeleted\x1b[0m"), "{deleted_row:?}");
+    }
 }

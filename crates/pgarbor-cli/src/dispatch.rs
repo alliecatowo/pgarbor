@@ -41,6 +41,7 @@ pub fn dispatch(ctx: &mut Ctx, cli: &Cli) -> CliResult<Exit> {
         }),
         Command::History(a) => cmd::history::run(ctx, &a.branch, &a.db),
         Command::Branch(b) => cmd::branch::run(ctx, b),
+        Command::Open(a) => cmd::open::run(ctx, a),
         Command::Completions(a) => cmd::completions::run(ctx, a),
         Command::Man(a) => cmd::man::run(ctx, a),
         Command::Complete(a) => cmd::complete::run(ctx, a),

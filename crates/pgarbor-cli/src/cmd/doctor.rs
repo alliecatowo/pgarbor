@@ -189,12 +189,28 @@ pub fn run(ctx: &mut Ctx, args: &FileArgs) -> CliResult<Exit> {
     if ctx.json { ctx.emit_json(&output)?; }
     else {
         for c in &output.checks {
-            let label = match c.status.as_str() { "ok" => "ok", "warn" => "warn", "fail" => "FAIL", _ => "skip" };
-            ctx.out_line(&format!("[{label}] {}: {}", c.name, c.message));
-            if let Some(hint) = &c.hint { ctx.out_line(&format!("  hint: {hint}")); }
+            for line in format_check_lines(c, ctx.color_out) {
+                ctx.out_line(&line);
+            }
         }
     }
     Ok(exit)
+}
+
+fn format_check_lines(c: &DoctorCheck, color: bool) -> Vec<String> {
+    let (label, sgr) = match c.status.as_str() {
+        "ok" => ("ok", crate::style::SGR_OK),
+        "warn" => ("warn", crate::style::SGR_CHANGED),
+        "fail" => ("FAIL", crate::style::SGR_REMOVED),
+        _ => ("skip", crate::style::SGR_DIM),
+    };
+    let styled_label = crate::style::paint(color, sgr, label);
+    let mut lines = vec![format!("[{styled_label}] {}: {}", c.name, c.message)];
+    if let Some(hint) = &c.hint {
+        let hint_label = crate::style::paint(color, crate::style::SGR_HINT, "hint");
+        lines.push(format!("  {hint_label}: {hint}"));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -230,5 +246,15 @@ mod tests {
         let result = superblock_check(&db);
         assert_eq!(result.status, "fail");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn format_check_lines_colors_statuses_only_when_enabled() {
+        assert_eq!(format_check_lines(&check("file", "ok", "fine", None), false), vec!["[ok] file: fine"]);
+        assert_eq!(format_check_lines(&check("file", "ok", "fine", None), true), vec!["[\x1b[32mok\x1b[0m] file: fine"]);
+        assert_eq!(format_check_lines(&check("dir", "warn", "ro", Some("chmod")), true), vec!["[\x1b[33mwarn\x1b[0m] dir: ro", "  \x1b[01;36mhint\x1b[0m: chmod"]);
+        assert_eq!(format_check_lines(&check("sb", "fail", "bad", None), true), vec!["[\x1b[31mFAIL\x1b[0m] sb: bad"]);
+        assert_eq!(format_check_lines(&check("fs", "skip", "n/a", None), true), vec!["[\x1b[2mskip\x1b[0m] fs: n/a"]);
+        assert_eq!(format_check_lines(&check("dir", "warn", "ro", Some("chmod")), false), vec!["[warn] dir: ro", "  hint: chmod"]);
     }
 }

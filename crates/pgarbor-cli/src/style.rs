@@ -53,6 +53,12 @@ pub const SGR_HINT: &str = "01;36";
 pub const SGR_ADDED: &str = "32";
 pub const SGR_REMOVED: &str = "31";
 pub const SGR_CHANGED: &str = "33";
+/// Semantic status and emphasis tokens.
+pub const SGR_OK: &str = "32";
+pub const SGR_DIM: &str = "2";
+pub const SGR_BOLD: &str = "1";
+pub const SGR_CYAN: &str = "36";
+pub const SGR_BOLD_CYAN: &str = "01;36";
 
 /// The rule as a pure function: `is_terminal` is the stream's terminal state, `no_color` and
 /// `term` are the values of `NO_COLOR` and `TERM` (`None` when unset).
@@ -208,6 +214,16 @@ mod tests {
     fn paint_is_identity_when_off() {
         assert_eq!(paint(false, SGR_ERROR, "ERROR"), "ERROR");
         assert_eq!(paint(true, SGR_ERROR, "ERROR"), "\x1b[01;31mERROR\x1b[0m");
+    }
+
+    #[test]
+    fn semantic_tokens_format_expected_sgr_codes() {
+        assert_eq!(paint(true, SGR_OK, "ok"), "\x1b[32mok\x1b[0m");
+        assert_eq!(paint(true, SGR_DIM, "[deleted]"), "\x1b[2m[deleted]\x1b[0m");
+        assert_eq!(paint(true, SGR_BOLD, "file:"), "\x1b[1mfile:\x1b[0m");
+        assert_eq!(paint(true, SGR_CYAN, "served by"), "\x1b[36mserved by\x1b[0m");
+        assert_eq!(paint(true, SGR_BOLD_CYAN, "main"), "\x1b[01;36mmain\x1b[0m");
+        assert_eq!(paint(false, SGR_BOLD_CYAN, "main"), "main");
     }
 
     #[test]
