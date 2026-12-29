@@ -1,0 +1,12 @@
+{
+  "name": "@pgarbor/testcontainers",
+  "version": "0.1.0-pre-alpha.5",
+  "private": true,
+  "description": "Zero-dependency Testcontainers-style wrapper for PGArbor's drop-in Postgres container",
+  "license": "PolyForm-Small-Business-1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test index.test.js"
+  },
+  "type": "commonjs"
+}
