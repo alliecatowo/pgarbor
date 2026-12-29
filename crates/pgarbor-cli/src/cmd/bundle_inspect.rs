@@ -4,7 +4,8 @@ use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 
 use super::{
-    hash_remaining, open_and_read_manifest, BundleInspectReport, BundleOciReport,
+    hash_remaining, hash_remaining_labeled, hex_encode, open_and_read_manifest,
+    open_and_read_manifest_hashed, BundleInspectReport, BundleOciReport, Sha256,
     BUNDLE_MEDIA_TYPE,
 };
 
@@ -95,8 +96,22 @@ pub(super) fn run_oci_manifest(ctx: &mut Ctx, args: &BundleOciManifestArgs) -> C
             "invalid --ref: expected REGISTRY/REPO:TAG with no whitespace",
         ));
     }
-    let (mut file, bundle_manifest, _bundle_bytes) = open_and_read_manifest(&args.bundle)?;
-    let (actual_payload_sha, _) = hash_remaining(&mut file)?;
+    let mut bundle_hasher = Sha256::new();
+    let (mut file, bundle_manifest, header_len, expected_bundle_bytes) =
+        open_and_read_manifest_hashed(&args.bundle, Some(&mut bundle_hasher))?;
+    let (actual_payload_sha, payload_read) =
+        hash_remaining_labeled(&mut file, "could not read bundle", Some(&mut bundle_hasher))?;
+    let bundle_size = header_len
+        .checked_add(payload_read)
+        .ok_or_else(|| CliError::new(Exit::CORRUPT, "bundle size overflow"))?;
+    if bundle_size != expected_bundle_bytes {
+        return Err(CliError::new(
+            Exit::CORRUPT,
+            format!(
+                "bundle size mismatch: expected {expected_bundle_bytes} bytes, read {bundle_size} bytes"
+            ),
+        ));
+    }
     if !actual_payload_sha.eq_ignore_ascii_case(&bundle_manifest.sha256) {
         return Err(CliError::new(
             Exit::CORRUPT,
@@ -106,10 +121,7 @@ pub(super) fn run_oci_manifest(ctx: &mut Ctx, args: &BundleOciManifestArgs) -> C
             ),
         ));
     }
-    use std::io::Seek;
-    file.seek(std::io::SeekFrom::Start(0))
-        .map_err(|e| CliError::io("could not rewind bundle", &e))?;
-    let (bundle_sha, bundle_size) = hash_remaining(&mut file)?;
+    let bundle_sha = hex_encode(&bundle_hasher.finalize());
     let blob_digest = format!("sha256:{bundle_sha}");
     let title = args
         .bundle

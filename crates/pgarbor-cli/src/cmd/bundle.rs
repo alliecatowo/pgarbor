@@ -411,6 +411,15 @@ fn write_bundle_file(
 // ----------------------------------------------------------------------------- reading header
 
 fn open_and_read_manifest(path: &Path) -> CliResult<(File, BundleManifest, u64)> {
+    let (file, manifest, _header_len, bundle_bytes) =
+        open_and_read_manifest_hashed(path, None)?;
+    Ok((file, manifest, bundle_bytes))
+}
+
+pub(super) fn open_and_read_manifest_hashed(
+    path: &Path,
+    prefix_hasher: Option<&mut Sha256>,
+) -> CliResult<(File, BundleManifest, u64, u64)> {
     let mut file = File::open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             CliError::not_found(format!("bundle file \"{}\" does not exist", path.display()))
@@ -465,6 +474,11 @@ fn open_and_read_manifest(path: &Path) -> CliResult<(File, BundleManifest, u64)>
             format!("bundle \"{}\" is truncated in manifest JSON", path.display()),
         )
     })?;
+    if let Some(h) = prefix_hasher {
+        h.update(&magic);
+        h.update(&len_bytes);
+        h.update(&manifest_buf);
+    }
     let manifest: BundleManifest = serde_json::from_slice(&manifest_buf).map_err(|e| {
         CliError::new(
             Exit::CORRUPT,
@@ -492,24 +506,35 @@ fn open_and_read_manifest(path: &Path) -> CliResult<(File, BundleManifest, u64)>
             ),
         ));
     }
-    Ok((file, manifest, bundle_bytes))
+    Ok((file, manifest, header_len, bundle_bytes))
 }
 
-fn hash_remaining(file: &mut File) -> CliResult<(String, u64)> {
+pub(super) fn hash_remaining_labeled(
+    file: &mut File,
+    label: &str,
+    mut also_hash: Option<&mut Sha256>,
+) -> CliResult<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; IO_CHUNK];
     let mut total = 0u64;
     loop {
         let n = file
             .read(&mut buf)
-            .map_err(|e| CliError::io("could not read bundle payload", &e))?;
+            .map_err(|e| CliError::io(label, &e))?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        if let Some(other) = also_hash.as_deref_mut() {
+            other.update(&buf[..n]);
+        }
         total += n as u64;
     }
     Ok((hex_encode(&hasher.finalize()), total))
+}
+
+fn hash_remaining(file: &mut File) -> CliResult<(String, u64)> {
+    hash_remaining_labeled(file, "could not read bundle payload", None)
 }
 
 // ----------------------------------------------------------------------------- unpack
