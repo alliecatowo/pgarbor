@@ -465,8 +465,8 @@ impl<'a> CatalogTxn<'a> {
         if db.oid == session_db {
             return Err(PgError::new(SqlState(*b"55006"), "current database cannot be renamed"));
         }
-        if !self.data.databases.contains_key(&db.oid) {
-            // builtin template databases are compiled in and cannot be renamed
+        if matches!(db.oid, 1 | 4) {
+            // builtin template databases cannot be renamed
             return Err(crate::errors::permission_denied_to("rename database"));
         }
         let oid = db.oid;
@@ -526,7 +526,7 @@ impl<'a> CatalogTxn<'a> {
                 );
                 return Err(e.with_hint("Valid strategies are \"wal_log\" and \"file_copy\"."));
             }
-        let pristine = !self.data.databases.contains_key(&template.oid);
+        let pristine = matches!(template.oid, 1 | 4);
         let template_oid = template.oid;
         let superuser = graph.is_superuser(current);
         let inherited = DatabaseLocale::of(template);
@@ -685,6 +685,9 @@ impl<'a> CatalogTxn<'a> {
         if oid == 5 {
             return Err(PgError::unimplemented("BS-6", "DROP DATABASE of the branch's primary database"));
         }
+        if matches!(oid, 1 | 4) {
+            return Err(PgError::unimplemented("CAT-09", "DROP DATABASE of a builtin template database"));
+        }
         let subscriptions = snap.subscriptions().into_iter().filter(|s| s.database == oid).count();
         if subscriptions > 0 {
             let detail = if subscriptions == 1 {
@@ -716,9 +719,6 @@ impl<'a> CatalogTxn<'a> {
         let session_db = self.session_database()?;
 
         let db = snap.database_by_name(name).ok_or_else(|| crate::errors::database_does_not_exist(name))?;
-        if !self.data.databases.contains_key(&db.oid) {
-            return Err(PgError::unimplemented("CAT-09", "ALTER DATABASE OWNER on a builtin template database"));
-        }
         if db.owner == new_owner {
             return Ok(());
         }
@@ -794,16 +794,13 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Lookup and privilege check shared by the database-level `SET` / `RESET` forms: unknown database
-    /// 3D000, builtin template 0A000, not owner 42501. Returns the database oid.
-    pub fn database_config_target(&mut self, name: &str, what: &str) -> Result<Oid> {
+    /// 3D000, not owner 42501. Returns the database oid.
+    pub fn database_config_target(&mut self, name: &str, _what: &str) -> Result<Oid> {
         let snap = self.snapshot()?;
         let current = self.current_user();
         let session_db = self.session_database()?;
 
         let db = snap.database_by_name(name).ok_or_else(|| crate::errors::database_does_not_exist(name))?;
-        if !self.data.databases.contains_key(&db.oid) {
-            return Err(PgError::unimplemented("CAT-09", format!("{what} on a builtin template database")));
-        }
         let graph = RoleGraph::build(&snap, session_db)?;
         check_database_owner(&graph, db, current)?;
         Ok(db.oid)
@@ -827,7 +824,7 @@ impl<'a> CatalogTxn<'a> {
         if target == db.tablespace {
             return Ok(None);
         }
-        if !self.data.databases.contains_key(&db.oid) {
+        if matches!(db.oid, 1 | 4) {
             let what = "ALTER DATABASE SET TABLESPACE on a builtin template database";
             return Err(PgError::unimplemented("CAT-09", what));
         }
@@ -854,10 +851,7 @@ impl<'a> CatalogTxn<'a> {
     /// A superuser's `UPDATE pg_database SET datacl`. `false` when the database is gone.
     pub fn set_database_acl(&mut self, oid: Oid, value: &Datum) -> Result<bool> {
         let acl = crate::sysfuncs::introspect::acl_from_datum(&self.env()?, value)?;
-        if !self.data.databases.contains_key(&oid) {
-            if self.snapshot()?.database(oid).is_some() {
-                return Err(PgError::unimplemented("CAT-09", "updating a built-in template database"));
-            }
+        if self.snapshot()?.database(oid).is_none() {
             return Ok(false);
         }
         self.update_database(oid, |d| {
@@ -889,9 +883,6 @@ impl<'a> CatalogTxn<'a> {
         let session_db = self.session_database()?;
 
         let db = snap.database_by_name(name).ok_or_else(|| crate::errors::database_does_not_exist(name))?;
-        if !self.data.databases.contains_key(&db.oid) {
-            return Err(PgError::unimplemented("CAT-09", "ALTER DATABASE options on a builtin template database"));
-        }
         let graph = RoleGraph::build(&snap, session_db)?;
         check_database_owner(&graph, db, current)?;
         if allow_conn == Some(false) && db.oid == session_db {
@@ -920,6 +911,10 @@ impl<'a> CatalogTxn<'a> {
         self.data.namespaces.get(&oid)
     }
 }
+
+#[cfg(test)]
+#[path = "schema_tests.rs"]
+mod template_tests;
 
 #[cfg(test)]
 mod tests {

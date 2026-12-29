@@ -1,7 +1,7 @@
 use super::*;
 use crate::env::CatalogEnv;
 use crate::search_path::ResolvedSearchPath;
-use crate::session::{SequenceStateRow, SessionInfo};
+use crate::session::{NullSessionInfo, SequenceStateRow, SessionInfo};
 use crate::testing;
 use pgarbor_common::Result;
 use pgarbor_types::catalog_data::procs_named;
@@ -245,6 +245,26 @@ fn stat_get_wal_senders_empty_and_populated_12_columns() -> Result<()> {
             assert!(f[1..].iter().all(|d| matches!(d, Datum::Null)));
         }
         _ => panic!("pg_stat_get_wal_senders must emit records"),
+    }
+    Ok(())
+}
+
+#[test]
+fn wal_summarizer_state_matches_pg_disabled_state() -> Result<()> {
+    let (_kv, env) = testing::bootstrapped()?;
+    let io = IoConfig::default();
+    let session = NullSessionInfo;
+    let c = ctx(&env, &session, &io);
+    let out = call(&c, proc_named("pg_get_wal_summarizer_state"), &[])?;
+    match out {
+        Datum::Record(fields) => {
+            assert_eq!(fields.len(), 4);
+            assert!(matches!(fields[0], Datum::Int8(0)));
+            assert!(matches!(fields[1], Datum::Int8(0)));
+            assert!(matches!(fields[2], Datum::Int8(0)));
+            assert!(matches!(fields[3], Datum::Null));
+        }
+        other => panic!("expected Record, got {other:?}"),
     }
     Ok(())
 }

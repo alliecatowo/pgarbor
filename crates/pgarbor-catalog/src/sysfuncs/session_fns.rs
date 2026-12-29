@@ -674,33 +674,3 @@ fn extension_records(versions: bool) -> Vec<Datum> {
 #[cfg(test)]
 #[path = "session_fns_tests.rs"]
 mod tests;
-
-#[cfg(test)]
-mod wal_summarizer_tests {
-    use super::*;
-    use crate::session::NullSessionInfo;
-    use crate::testing;
-    use pgarbor_types::catalog_data::procs_named;
-    use pgarbor_types::IoConfig;
-
-    #[test]
-    fn wal_summarizer_state_matches_pg_disabled_state() -> Result<()> {
-        let (_kv, env) = testing::bootstrapped()?;
-        let io = IoConfig::default();
-        let session = NullSessionInfo;
-        let ctx = CatalogCallCtx { env: &env, session: &session, io_config: &io };
-        let proc = procs_named("pg_get_wal_summarizer_state").next().expect("builtin proc present");
-        let out = call(&ctx, proc, &[])?;
-        match out {
-            Datum::Record(fields) => {
-                assert_eq!(fields.len(), 4);
-                assert!(matches!(fields[0], Datum::Int8(0)));
-                assert!(matches!(fields[1], Datum::Int8(0)));
-                assert!(matches!(fields[2], Datum::Int8(0)));
-                assert!(matches!(fields[3], Datum::Null));
-            }
-            other => panic!("expected Record, got {other:?}"),
-        }
-        Ok(())
-    }
-}
