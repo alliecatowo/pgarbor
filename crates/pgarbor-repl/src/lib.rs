@@ -358,6 +358,10 @@ fn parse_primary_url_or_zero(trimmed: &str) -> Result<(String, u16)> {
 #[cfg(not(target_arch = "wasm32"))]
 pub mod meta;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod object_store;
+#[cfg(not(target_arch = "wasm32"))]
+mod object_store_codec;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod primary;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod protocol;
@@ -372,6 +376,12 @@ mod tests;
 pub use meta::{
     bump_page_generation, init_primary_identity, read_identity, record_history_entry,
     validate_follower_lineage, validate_stale_primary_rejoin,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use object_store::{
+    read_manifest, restore_to, sync_database, sync_snapshot, verify_store, LocalObjectStore,
+    ObjStoreManifest, ObjStoreRestoreReport, ObjStoreSyncReport, ObjStoreVerifyReport,
+    ObjectStore, SegmentKind, SegmentMeta, MANIFEST_KEY,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use primary::{ReplicatedServer, ReplicationServer, SyncAckHub};

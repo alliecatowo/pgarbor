@@ -6,6 +6,7 @@ pub mod file_io;
 pub mod mem;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod os;
+pub mod range_vfs;
 pub mod vfs;
 
 pub use encrypted::{
@@ -16,4 +17,8 @@ pub use file_io::{FileIo, LockMode};
 pub use mem::{MemFile, MemVfs};
 #[cfg(not(target_arch = "wasm32"))]
 pub use os::{OsFile, OsVfs};
+pub use range_vfs::{
+    DEFAULT_RANGE_BLOCK_SIZE, DEFAULT_RANGE_MAX_CACHED_BLOCKS, RangeCacheStats, RangeFile,
+    RangeReader, RangeVfs, RangeVfsConfig,
+};
 pub use vfs::{parent_dir, sibling_path, OpenMode, Vfs};
