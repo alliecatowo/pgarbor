@@ -16,7 +16,7 @@ use pgarbor_types::catalog_data::Volatility;
 
 use crate::bitmap::{bitmap_out, searches, Searched};
 use crate::context::PlannerState;
-use crate::cost::{self, CPU_OPERATOR_COST};
+use crate::cost::{self, cpu_operator_cost};
 use crate::index::{self, index_ref, Candidate, IndexMatch, MatchedQual};
 use crate::logical::LogicalScan;
 use crate::plan::{BitmapHeapScan, BitmapIndexScan, Estimate, NodeKind, OutCol, PlanNode, TableRef};
@@ -27,7 +27,9 @@ use crate::wanted::Wanted;
 use crate::simplify::{make_and, split_conjuncts};
 
 /// Combining two bitmaps (PG `cost_bitmap_and_node`).
-const COMBINE_COST: f64 = 100.0 * CPU_OPERATOR_COST;
+fn combine_cost() -> f64 {
+    100.0 * cpu_operator_cost()
+}
 
 /// A way to find rows of a table as a bitmap.
 pub(crate) struct Path<'c> {
@@ -91,7 +93,7 @@ impl<'c> Path<'c> {
         let searches: f64 = paths.iter().map(|p| p.cost(rel)).sum();
         let combined = paths.iter().skip(1).filter(|p| matches!(p.tree, Tree::And(_) | Tree::Or(_))).count();
         let selectivity = paths.iter().map(|p| p.selectivity).sum::<f64>().min(1.0);
-        let total = searches + combined as f64 * COMBINE_COST;
+        let total = searches + combined as f64 * combine_cost();
         Path { tree: Tree::Or(paths), total, selectivity, scan: total }
     }
 
@@ -102,7 +104,7 @@ impl<'c> Path<'c> {
     /// Cost of the search with the bitmap it makes (PG `cost_bitmap_tree_node`).
     fn cost(&self, rel: &RelEstimate) -> f64 {
         match &self.tree {
-            Tree::Btree { .. } | Tree::Other(_) => self.total + 0.1 * CPU_OPERATOR_COST * self.rows(rel),
+            Tree::Btree { .. } | Tree::Other(_) => self.total + 0.1 * cpu_operator_cost() * self.rows(rel),
             Tree::And(_) | Tree::Or(_) => self.total,
         }
     }
@@ -250,9 +252,9 @@ impl<'c> Path<'c> {
 
 /// Cost and selectivity of the rows that all of `paths` find.
 fn and_cost<'p, 'c: 'p>(rel: &RelEstimate, paths: impl Iterator<Item = &'p Path<'c>>) -> (f64, f64) {
-    let (mut total, mut selectivity) = (-COMBINE_COST, 1.0);
+    let (mut total, mut selectivity) = (-combine_cost(), 1.0);
     for p in paths {
-        total += p.cost(rel) + COMBINE_COST;
+        total += p.cost(rel) + combine_cost();
         selectivity *= p.selectivity;
     }
     (total, selectivity)

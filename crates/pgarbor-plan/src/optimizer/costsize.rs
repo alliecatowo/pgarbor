@@ -14,7 +14,7 @@ use super::initsplan::{Kind, Special};
 use super::pathnodes::{AppendPath, JoinCostWorkspace, JoinPathExtraData, JoinType, Path, PathKey, PathNode, PlannerInfo, RelId, RelOptInfo, SemiAntiJoinFactors, UniqueMethod};
 use super::relids::Relids;
 use crate::context::PlannerState;
-use crate::cost::{CPU_OPERATOR_COST, CPU_TUPLE_COST, RANDOM_PAGE_COST, SEQ_PAGE_COST};
+use crate::cost::{cpu_operator_cost, cpu_tuple_cost, random_page_cost, seq_page_cost};
 use crate::join_cost::Span;
 use crate::join_size;
 use crate::plan::{AggStrategy, SortKeySpec};
@@ -294,7 +294,7 @@ impl PlannerInfo {
             let nonpartial: Vec<f64> = subpaths[..*first_partial_path].iter().map(|p| p.cost.total).collect();
             cost.total += append_nonpartial_cost(&nonpartial, path.parallel_workers);
         }
-        cost.total += CPU_TUPLE_COST * APPEND_CPU_COST_MULTIPLIER * rows;
+        cost.total += cpu_tuple_cost() * APPEND_CPU_COST_MULTIPLIER * rows;
         (path.disabled_nodes, path.cost, path.rows) = (disabled_nodes, cost, rows);
     }
 
@@ -302,10 +302,10 @@ impl PlannerInfo {
     pub(crate) fn cost_merge_append(&self, n_streams: usize, input: Cost, tuples: f64) -> Cost {
         let n = (n_streams as f64).max(2.0);
         let log_n = n.log2();
-        let comparison_cost = 2.0 * CPU_OPERATOR_COST;
+        let comparison_cost = 2.0 * cpu_operator_cost();
         let startup_cost = comparison_cost * n * log_n;
         let mut run_cost = tuples * comparison_cost * log_n;
-        run_cost += CPU_TUPLE_COST * APPEND_CPU_COST_MULTIPLIER * tuples;
+        run_cost += cpu_tuple_cost() * APPEND_CPU_COST_MULTIPLIER * tuples;
         Cost { startup: startup_cost + input.startup, total: startup_cost + run_cost + input.total }
     }
 
@@ -313,10 +313,10 @@ impl PlannerInfo {
     pub(crate) fn cost_material(&self, st: &PlannerState, subpath: &Path) -> (Cost, Cost) {
         let tuples = subpath.rows;
         let nbytes = relation_byte_size(tuples, subpath.width);
-        let spilled = if nbytes > st.ctx.options.work_mem { SEQ_PAGE_COST * (nbytes / BLCKSZ).ceil() } else { 0.0 };
-        let run_cost = subpath.cost.total - subpath.cost.startup + 2.0 * CPU_OPERATOR_COST * tuples + spilled;
+        let spilled = if nbytes > st.ctx.options.work_mem { seq_page_cost() * (nbytes / BLCKSZ).ceil() } else { 0.0 };
+        let run_cost = subpath.cost.total - subpath.cost.startup + 2.0 * cpu_operator_cost() * tuples + spilled;
         let cost = Cost { startup: subpath.cost.startup, total: subpath.cost.startup + run_cost };
-        (cost, Cost { startup: 0.0, total: CPU_OPERATOR_COST * tuples + spilled })
+        (cost, Cost { startup: 0.0, total: cpu_operator_cost() * tuples + spilled })
     }
 
     /// PG `cost_memoize_rescan`.
@@ -337,7 +337,7 @@ impl PlannerInfo {
 
     /// PG `cost_qual_eval` of conditions: the operators evaluated for one row.
     pub(crate) fn cost_qual_eval(&self, st: &PlannerState, quals: &[usize]) -> f64 {
-        quals.iter().map(|c| crate::qual_order::per_row(st.ctx.env, &st.subplans, &self.p.clauses[*c].expr)).sum::<f64>() * CPU_OPERATOR_COST
+        quals.iter().map(|c| crate::qual_order::per_row(st.ctx.env, &st.subplans, &self.p.clauses[*c].expr)).sum::<f64>() * cpu_operator_cost()
     }
 
     /// PG `initial_cost_nestloop`.
@@ -412,7 +412,7 @@ impl PlannerInfo {
             }
             None => outer_path_rows * inner_path_rows,
         };
-        run_cost += (CPU_TUPLE_COST + self.cost_qual_eval(st, &join.joinrestrictinfo)) * ntuples;
+        run_cost += (cpu_tuple_cost() + self.cost_qual_eval(st, &join.joinrestrictinfo)) * ntuples;
         run_cost += self.rels[path.parent].target_cost * path.rows;
         path.cost = Cost { startup: startup_cost, total: startup_cost + run_cost };
     }
@@ -554,7 +554,7 @@ fn ranges_disjoint(left: &join_size::Values<'_>, right: &join_size::Values<'_>) 
         let rescannedtuples = if matches!(merge.join.outer.node, PathNode::Unique(_)) || merge.skip_mark_restore { 0.0 } else { (mergejointuples - inner_path_rows).max(0.0) };
         let rescanratio = 1.0 + rescannedtuples / workspace.inner_rows;
         let bare_inner_cost = workspace.inner_run_cost * rescanratio;
-        let mat_inner_cost = workspace.inner_run_cost + CPU_OPERATOR_COST * workspace.inner_rows * rescanratio;
+        let mat_inner_cost = workspace.inner_run_cost + cpu_operator_cost() * workspace.inner_rows * rescanratio;
         let enable_material = st.ctx.options.enable_material;
         merge.materialize_inner = if merge.skip_mark_restore {
             false
@@ -568,7 +568,7 @@ fn ranges_disjoint(left: &join_size::Values<'_>, right: &join_size::Values<'_>) 
         run_cost += if merge.materialize_inner { mat_inner_cost } else { bare_inner_cost };
         startup_cost += merge_qual_cost * (workspace.outer_skip_rows + workspace.inner_skip_rows * rescanratio);
         run_cost += merge_qual_cost * ((workspace.outer_rows - workspace.outer_skip_rows) + (workspace.inner_rows - workspace.inner_skip_rows) * rescanratio);
-        run_cost += (CPU_TUPLE_COST + qp_qual_cost) * mergejointuples;
+        run_cost += (cpu_tuple_cost() + qp_qual_cost) * mergejointuples;
         run_cost += target_cost * rows;
         path.cost = Cost { startup: startup_cost, total: startup_cost + run_cost };
         Ok(())
@@ -582,8 +582,8 @@ fn ranges_disjoint(left: &join_size::Values<'_>, right: &join_size::Values<'_>) 
         let mut startup_cost = outer_path.cost.startup;
         let mut run_cost = outer_path.cost.total - outer_path.cost.startup;
         startup_cost += inner_path.cost.total;
-        startup_cost += (CPU_OPERATOR_COST * num_hashclauses + CPU_TUPLE_COST) * inner_path_rows;
-        run_cost += CPU_OPERATOR_COST * num_hashclauses * outer_path_rows;
+        startup_cost += (cpu_operator_cost() * num_hashclauses + cpu_tuple_cost()) * inner_path_rows;
+        run_cost += cpu_operator_cost() * num_hashclauses * outer_path_rows;
         let mut inner_rows_total = inner_path_rows;
         if parallel_hash {
             inner_rows_total *= get_parallel_divisor(st, inner_path.parallel_workers);
@@ -592,8 +592,8 @@ fn ranges_disjoint(left: &join_size::Values<'_>, right: &join_size::Values<'_>) 
         if size.numbatches > 1.0 {
             let outerpages = page_size(outer_path_rows, outer_path.width);
             let innerpages = page_size(inner_path_rows, inner_path.width);
-            startup_cost += SEQ_PAGE_COST * innerpages;
-            run_cost += SEQ_PAGE_COST * (innerpages + 2.0 * outerpages);
+            startup_cost += seq_page_cost() * innerpages;
+            run_cost += seq_page_cost() * (innerpages + 2.0 * outerpages);
         }
         JoinCostWorkspace {
             disabled_nodes,
@@ -711,7 +711,7 @@ fn ranges_disjoint(left: &join_size::Values<'_>, right: &join_size::Values<'_>) 
                 self.approx_tuple_count(st, outer_path_rows, inner_path_rows, &hash.hashclauses)?
             }
         };
-        run_cost += (CPU_TUPLE_COST + qp_qual_cost) * hashjointuples;
+        run_cost += (cpu_tuple_cost() + qp_qual_cost) * hashjointuples;
         run_cost += target_cost * rows;
         path.cost = Cost { startup: startup_cost, total: startup_cost + run_cost };
         Ok(())
@@ -741,10 +741,10 @@ pub(crate) fn gather_merge_cost(st: &PlannerState, num_workers: u32, rows: f64, 
     let p = &st.ctx.options.parallel;
     let n = f64::from(num_workers) + 1.0;
     let log_n = n.log2();
-    let comparison_cost = 2.0 * CPU_OPERATOR_COST;
+    let comparison_cost = 2.0 * cpu_operator_cost();
     let startup_cost = comparison_cost * n * log_n + p.setup_cost;
     let mut run_cost = rows * comparison_cost * log_n;
-    run_cost += CPU_OPERATOR_COST * rows;
+    run_cost += cpu_operator_cost() * rows;
     run_cost += p.tuple_cost * rows * 1.05;
     let cost = Cost { startup: startup_cost + input.startup, total: startup_cost + run_cost + input.total };
     (input_disabled_nodes + u32::from(!p.gathermerge), cost)
@@ -812,7 +812,7 @@ pub(crate) struct UpperCost {
 pub(crate) fn cost_qual_eval_exprs(st: &PlannerState, quals: &[BoundExpr]) -> QualCost {
     let per_tuple = quals
         .iter()
-        .map(|q| crate::qual_order::per_row(st.ctx.env, &st.subplans, q) * CPU_OPERATOR_COST)
+        .map(|q| crate::qual_order::per_row(st.ctx.env, &st.subplans, q) * cpu_operator_cost())
         .sum();
     QualCost { startup: 0.0, per_tuple }
 }
@@ -847,7 +847,7 @@ pub(crate) fn cost_agg(
         startup_cost += aggcosts.trans_cost.per_tuple * input_tuples;
         startup_cost += aggcosts.final_cost.startup;
         startup_cost += aggcosts.final_cost.per_tuple;
-        total_cost = startup_cost + CPU_TUPLE_COST;
+        total_cost = startup_cost + cpu_tuple_cost();
         output_tuples = 1.0;
     } else if aggstrategy == AggStrategy::Sorted || mixed {
         startup_cost = input_cost.startup;
@@ -858,10 +858,10 @@ pub(crate) fn cost_agg(
         // Keep the same intermediate order as the hashed case to avoid roundoff drift.
         total_cost += aggcosts.trans_cost.startup;
         total_cost += aggcosts.trans_cost.per_tuple * input_tuples;
-        total_cost += (CPU_OPERATOR_COST * num_group_cols_f) * input_tuples;
+        total_cost += (cpu_operator_cost() * num_group_cols_f) * input_tuples;
         total_cost += aggcosts.final_cost.startup;
         total_cost += aggcosts.final_cost.per_tuple * num_groups;
-        total_cost += CPU_TUPLE_COST * num_groups;
+        total_cost += cpu_tuple_cost() * num_groups;
         output_tuples = num_groups;
     } else {
         // AGG_HASHED
@@ -871,11 +871,11 @@ pub(crate) fn cost_agg(
         }
         startup_cost += aggcosts.trans_cost.startup;
         startup_cost += aggcosts.trans_cost.per_tuple * input_tuples;
-        startup_cost += (CPU_OPERATOR_COST * num_group_cols_f) * input_tuples;
+        startup_cost += (cpu_operator_cost() * num_group_cols_f) * input_tuples;
         startup_cost += aggcosts.final_cost.startup;
         total_cost = startup_cost;
         total_cost += aggcosts.final_cost.per_tuple * num_groups;
-        total_cost += CPU_TUPLE_COST * num_groups;
+        total_cost += cpu_tuple_cost() * num_groups;
         output_tuples = num_groups;
     }
 
@@ -895,10 +895,10 @@ pub(crate) fn cost_agg(
             let pages = relation_byte_size(input_tuples, input_width) / BLCKSZ;
             let pages_written = pages * depth * 2.0;
             let pages_read = pages * depth * 2.0;
-            startup_cost += pages_written * RANDOM_PAGE_COST;
-            total_cost += pages_written * RANDOM_PAGE_COST;
-            total_cost += pages_read * SEQ_PAGE_COST;
-            let spill_cost = depth * input_tuples * 2.0 * CPU_TUPLE_COST;
+            startup_cost += pages_written * random_page_cost();
+            total_cost += pages_written * random_page_cost();
+            total_cost += pages_read * seq_page_cost();
+            let spill_cost = depth * input_tuples * 2.0 * cpu_tuple_cost();
             startup_cost += spill_cost;
             total_cost += spill_cost;
         }
@@ -991,7 +991,7 @@ pub(crate) fn cost_windowagg(
     let mut startup_cost = input_cost.startup;
     let mut total_cost = input_cost.total;
     for f in window_funcs {
-        let mut wfunccost = CPU_OPERATOR_COST;
+        let mut wfunccost = cpu_operator_cost();
         if let pgarbor_sql::ir::ExprKind::WindowFunc(wf) = &f.kind {
             let args = cost_qual_eval_exprs(st, &wf.args);
             startup_cost += args.startup;
@@ -1006,8 +1006,8 @@ pub(crate) fn cost_windowagg(
     }
     let num_part_cols = partition_by.len() as f64;
     let num_order_cols = order_by.len() as f64;
-    total_cost += CPU_OPERATOR_COST * (num_part_cols + num_order_cols) * input_tuples;
-    total_cost += CPU_TUPLE_COST * input_tuples;
+    total_cost += cpu_operator_cost() * (num_part_cols + num_order_cols) * input_tuples;
+    total_cost += cpu_tuple_cost() * input_tuples;
     let startup_tuples = get_windowclause_startup_tuples(st, lp, partition_by, order_by, units, end, input_tuples)?;
     if startup_tuples > 1.0 && input_tuples > 0.0 {
         startup_cost += (total_cost - startup_cost) / input_tuples * (startup_tuples - 1.0);
@@ -1027,7 +1027,7 @@ pub(crate) fn cost_group(
 ) -> Result<UpperCost> {
     let mut output_tuples = num_groups;
     let mut startup_cost = input_cost.startup;
-    let mut total_cost = input_cost.total + CPU_OPERATOR_COST * input_tuples * num_group_cols as f64;
+    let mut total_cost = input_cost.total + cpu_operator_cost() * input_tuples * num_group_cols as f64;
     if !quals.is_empty() {
         let qual_cost = cost_qual_eval_exprs(st, quals);
         startup_cost += qual_cost.startup;
@@ -1074,7 +1074,7 @@ mod tests {
         };
         let st = PlannerState::new(&ctx);
         let input = Cost { startup: 1.0, total: 10.0 };
-        let agg = AggClauseCosts { trans_cost: QualCost { startup: 0.0, per_tuple: CPU_OPERATOR_COST }, ..Default::default() };
+        let agg = AggClauseCosts { trans_cost: QualCost { startup: 0.0, per_tuple: cpu_operator_cost() }, ..Default::default() };
         let sorted = cost_agg(&st, AggStrategy::Sorted, false, Some(&agg), 2, 10.0, 1, &[], 0, input, 100.0, 8.0)?;
         let hashed = cost_agg(&st, AggStrategy::Hashed, false, Some(&agg), 2, 10.0, 1, &[], 0, input, 100.0, 8.0)?;
         assert!((sorted.cost.total - hashed.cost.total).abs() < 1e-12);
@@ -1082,7 +1082,7 @@ mod tests {
         assert_eq!(sorted.rows, 10.0);
         let plain = cost_agg(&st, AggStrategy::Plain, false, Some(&agg), 0, 1.0, 1, &[], 0, input, 100.0, 8.0)?;
         assert_eq!(plain.rows, 1.0);
-        assert_eq!(plain.cost.total, plain.cost.startup + CPU_TUPLE_COST);
+        assert_eq!(plain.cost.total, plain.cost.startup + cpu_tuple_cost());
         Ok(())
     }
 

@@ -1161,7 +1161,7 @@ impl PlannerInfo {
             inner = node;
         }
         if merge.materialize_inner {
-            let est = Estimate { total_cost: inner.est.total_cost + crate::cost::CPU_OPERATOR_COST * inner.est.rows, ..inner.est };
+            let est = Estimate { total_cost: inner.est.total_cost + crate::cost::cpu_operator_cost() * inner.est.rows, ..inner.est };
             let ordering = inner.ordering.clone();
             inner = over(st, inner, est, |input| NodeKind::Materialize(Box::new(MaterializeNode { input })));
             inner.ordering = ordering;

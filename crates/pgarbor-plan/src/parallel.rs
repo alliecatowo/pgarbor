@@ -1462,7 +1462,7 @@ fn partial_agg_per_row_cost(cx: Cx<'_, '_>, agg: &AggregateNode) -> f64 {
                 .sum::<f64>()
         })
         .sum();
-    (agg.group_keys.len() as f64 + work) * crate::cost::CPU_OPERATOR_COST
+    (agg.group_keys.len() as f64 + work) * crate::cost::cpu_operator_cost()
 }
 
 fn is_full_partkey_exprs(st: &PlannerState<'_>, leaf_oid: Oid, group_keys: &[BoundExpr]) -> bool {
@@ -1605,7 +1605,7 @@ fn partial_agg_push_is_cheaper(
     nonpartial_totals.sort_by(|a, b| b.total_cmp(a));
     let pushed_total = crate::append::append_nonpartial_cost(&nonpartial_totals, workers.max(1))
         + partial_sum
-        + 0.5 * crate::cost::CPU_TUPLE_COST * partial_rows.max(1.0);
+        + 0.5 * crate::cost::cpu_tuple_cost() * partial_rows.max(1.0);
     pushed_total < partial_total
 }
 

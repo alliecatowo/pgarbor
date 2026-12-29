@@ -60,8 +60,44 @@ pub struct PlanOptions {
     pub work_mem: f64,
     /// What a hash table may take, in bytes: `work_mem * hash_mem_multiplier`.
     pub hash_mem: f64,
+    /// Planner cost constants (`seq_page_cost`, `random_page_cost`, `effective_cache_size`, `cpu_*_cost`).
+    pub cost: CostParams,
     /// Session output settings: EXPLAIN prints constants (`'01-01-1997'::date`) the way the session shows them.
     pub io_config: IoConfig,
+}
+
+/// Planner cost constants (PG `optimizer/path/costsize.c` and the 6 `EXPLAIN (SETTINGS)` cost GUCs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CostParams {
+    pub seq_page_cost: f64,
+    pub random_page_cost: f64,
+    /// `effective_cache_size` in 8kB disk pages.
+    pub effective_cache_size: f64,
+    pub cpu_tuple_cost: f64,
+    pub cpu_index_tuple_cost: f64,
+    pub cpu_operator_cost: f64,
+}
+
+impl CostParams {
+    pub const DEFAULT: CostParams = CostParams {
+        seq_page_cost: 1.0,
+        random_page_cost: 4.0,
+        effective_cache_size: 524_288.0,
+        cpu_tuple_cost: 0.01,
+        cpu_index_tuple_cost: 0.005,
+        cpu_operator_cost: 0.0025,
+    };
+
+    #[inline]
+    pub fn is_default(&self) -> bool {
+        *self == Self::DEFAULT
+    }
+}
+
+impl Default for CostParams {
+    fn default() -> CostParams {
+        Self::DEFAULT
+    }
 }
 
 /// `constraint_exclusion`: which tables are left out of a plan because their constraints contradict the query.
@@ -120,6 +156,7 @@ impl Default for PlanOptions {
             cursor_scroll: false,
             work_mem: 4_194_304.0,
             hash_mem: 8_388_608.0,
+            cost: CostParams::DEFAULT,
             io_config: IoConfig::default(),
         }
     }
@@ -136,6 +173,62 @@ thread_local! {
     static PLPGSQL_EVAL_STACK: std::cell::RefCell<Vec<(u64, EvalPlpgsqlFn)>> = const { std::cell::RefCell::new(Vec::new()) };
     static PLPGSQL_EVAL_NEXT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
     static PLPGSQL_EVALUATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ACTIVE_COST: std::cell::Cell<CostParams> = const { std::cell::Cell::new(CostParams::DEFAULT) };
+}
+
+/// RAII guard restoring the previous thread-local [`CostParams`] on drop.
+pub struct CostParamsGuard(CostParams);
+
+impl Drop for CostParamsGuard {
+    fn drop(&mut self) {
+        ACTIVE_COST.with(|c| c.set(self.0));
+    }
+}
+
+/// Install `params` for the current thread until the returned guard is dropped.
+pub fn install_cost_params(params: CostParams) -> CostParamsGuard {
+    let prev = ACTIVE_COST.with(|c| {
+        let old = c.get();
+        c.set(params);
+        old
+    });
+    CostParamsGuard(prev)
+}
+
+/// Active planner cost parameters (defaults when no override is installed).
+#[inline]
+pub fn active_cost_params() -> CostParams {
+    ACTIVE_COST.with(std::cell::Cell::get)
+}
+
+#[inline]
+pub(crate) fn seq_page_cost() -> f64 {
+    active_cost_params().seq_page_cost
+}
+
+#[inline]
+pub(crate) fn random_page_cost() -> f64 {
+    active_cost_params().random_page_cost
+}
+
+#[inline]
+pub(crate) fn effective_cache_size() -> f64 {
+    active_cost_params().effective_cache_size
+}
+
+#[inline]
+pub(crate) fn cpu_tuple_cost() -> f64 {
+    active_cost_params().cpu_tuple_cost
+}
+
+#[inline]
+pub(crate) fn cpu_index_tuple_cost() -> f64 {
+    active_cost_params().cpu_index_tuple_cost
+}
+
+#[inline]
+pub(crate) fn cpu_operator_cost() -> f64 {
+    active_cost_params().cpu_operator_cost
 }
 
 /// RAII registration removing the scoped [`EvalPlpgsqlFn`] when dropped (safe across out-of-order drops).

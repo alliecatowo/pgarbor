@@ -9,7 +9,7 @@ use pgarbor_types::cast::CastStep;
 use pgarbor_types::catalog_data::{builtin_cost, builtin_leakproof, builtin_proc};
 
 use crate::context::PlannerState;
-use crate::cost::CPU_OPERATOR_COST;
+use crate::cost::cpu_operator_cost;
 use crate::logical::Policy;
 use crate::plan::SubPlanDef;
 use crate::scan_cost::array_length;
@@ -74,7 +74,7 @@ pub(crate) fn per_row(env: &CatalogEnv, subplans: &[SubPlanDef], e: &BoundExpr) 
             ExprKind::MinMax(_) | ExprKind::SqlValue(_) | ExprKind::CoerceToDomain(_) | ExprKind::SqlJson(_) => 1.0,
             ExprKind::SubPlan(sub) => {
                 let def = subplans.get(sub.plan_id as usize).filter(|d| !d.is_initplan);
-                let each = def.map_or(0.0, |d| d.plan.est.total_cost / CPU_OPERATOR_COST);
+                let each = def.map_or(0.0, |d| d.plan.est.total_cost / cpu_operator_cost());
                 // A hashed result is looked up.
                 total += if sub.use_hash { sub.ops.len() as f64 } else { each };
                 return false;

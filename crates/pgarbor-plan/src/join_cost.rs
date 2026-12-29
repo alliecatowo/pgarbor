@@ -1,6 +1,6 @@
 //! Costs of the ways to join two inputs (PG `costsize.c`: `cost_material`, `cost_memoize_rescan`, `cost_rescan` and the
 //! `initial_cost_*` and `final_cost_*` functions).
-use crate::cost::{CPU_OPERATOR_COST, CPU_TUPLE_COST, SEQ_PAGE_COST};
+use crate::cost::{cpu_operator_cost, cpu_tuple_cost, seq_page_cost};
 use crate::plan::{Estimate, JoinType, NodeKind, PlanNode};
 use crate::relstats::clamp_rows;
 use crate::scan_cost::{Cost, SortSize};
@@ -45,14 +45,14 @@ impl Input {
 
     pub fn sorted(self, memory: f64) -> Input {
         let cost = self.cost.sorted(SortSize { rows: self.rows, width: self.width, kept: None, memory });
-        Input { cost, again: Cost { startup: 0.0, total: CPU_OPERATOR_COST * self.rows }, ..self }
+        Input { cost, again: Cost { startup: 0.0, total: cpu_operator_cost() * self.rows }, ..self }
     }
 
     /// With the rows kept, so that reading them again costs next to nothing.
     pub fn kept(self, memory: f64) -> Input {
-        let spilled = if stored_bytes(self.rows, self.width) > memory { SEQ_PAGE_COST * self.pages() } else { 0.0 };
-        let total = self.cost.total + 2.0 * CPU_OPERATOR_COST * self.rows + spilled;
-        let again = Cost { startup: 0.0, total: CPU_OPERATOR_COST * self.rows + spilled };
+        let spilled = if stored_bytes(self.rows, self.width) > memory { seq_page_cost() * self.pages() } else { 0.0 };
+        let total = self.cost.total + 2.0 * cpu_operator_cost() * self.rows + spilled;
+        let again = Cost { startup: 0.0, total: cpu_operator_cost() * self.rows + spilled };
         Input { cost: Cost { startup: self.cost.startup, total }, again, ..self }
     }
 }
@@ -64,9 +64,9 @@ fn rescanned(node: &PlanNode, cost: Cost, rows: f64) -> Cost {
         NodeKind::Filter(n) => rescanned(&n.input, cost, rows),
         NodeKind::Project(n) => rescanned(&n.input, cost, rows),
         NodeKind::FunctionScan(_) | NodeKind::HashJoin(_) => Cost { startup: 0.0, total: cost.total - cost.startup },
-        NodeKind::CteScan(_) | NodeKind::WorkTableScan(_) => kept(CPU_TUPLE_COST),
-        NodeKind::Materialize(_) => kept(CPU_OPERATOR_COST),
-        NodeKind::Sort(n) if n.presorted == 0 => kept(CPU_OPERATOR_COST),
+        NodeKind::CteScan(_) | NodeKind::WorkTableScan(_) => kept(cpu_tuple_cost()),
+        NodeKind::Materialize(_) => kept(cpu_operator_cost()),
+        NodeKind::Sort(n) if n.presorted == 0 => kept(cpu_operator_cost()),
         _ => cost,
     }
 }
@@ -99,7 +99,7 @@ pub(crate) struct Pairs {
 }
 
 fn per_pair(filter: f64) -> f64 {
-    CPU_TUPLE_COST + filter * CPU_OPERATOR_COST
+    cpu_tuple_cost() + filter * cpu_operator_cost()
 }
 
 /// A nested loop. `filter` counts the operators evaluated for each pair of rows. `searched` if the inner side finds the
@@ -159,13 +159,13 @@ pub(crate) fn hash_table(rows: f64, width: f64, memory: f64) -> (f64, f64) {
 
 /// A hash join on `keys` keys. `bucket` is the share of the inner rows in the bucket of an outer row.
 pub(crate) fn hashed(outer: Input, inner: Input, pairs: Pairs, keys: usize, bucket: f64, filter: f64, memory: f64) -> Cost {
-    let compare = keys as f64 * CPU_OPERATOR_COST;
+    let compare = keys as f64 * cpu_operator_cost();
     let (buckets, batches) = hash_table(inner.rows, inner.width, memory);
-    let mut startup = outer.cost.startup + inner.cost.total + (compare + CPU_TUPLE_COST) * inner.rows;
+    let mut startup = outer.cost.startup + inner.cost.total + (compare + cpu_tuple_cost()) * inner.rows;
     let mut run = outer.run() + compare * outer.rows;
     if batches > 1.0 {
-        startup += SEQ_PAGE_COST * inner.pages();
-        run += SEQ_PAGE_COST * (inner.pages() + 2.0 * outer.pages());
+        startup += seq_page_cost() * inner.pages();
+        run += seq_page_cost() * (inner.pages() + 2.0 * outer.pages());
     }
     let found = if let Some((share, partners)) = pairs.first_only {
         let matched = (outer.rows * share).round_ties_even();
@@ -216,12 +216,12 @@ pub(crate) fn merged(outer: Input, inner: Input, spans: [Span; 2], pairs: Pairs,
     let again = if how.once { 0.0 } else { (pairs.on_keys - inner.rows).max(0.0) };
     let ratio = 1.0 + again / read[1];
     let bare = inner_run * ratio;
-    let keeping = inner_run + CPU_OPERATOR_COST * read[1] * ratio;
+    let keeping = inner_run + cpu_operator_cost() * read[1] * ratio;
     let kept = !how.once
         && ((how.may_keep && keeping < bare)
             || (!how.sorted && !how.goes_back)
             || (how.may_keep && how.sorted && stored_bytes(read[1], inner.width) > memory));
-    let compare = keys as f64 * CPU_OPERATOR_COST;
+    let compare = keys as f64 * cpu_operator_cost();
     let startup = outer_startup + inner_startup + compare * (skipped[0] + skipped[1] * ratio);
     let mut run = outer_run + if kept { keeping } else { bare };
     run += compare * ((read[0] - skipped[0]) + (read[1] - skipped[1]) * ratio);
@@ -244,10 +244,10 @@ pub(crate) fn remembered(inner: Input, calls: f64, distinct: f64, memory: f64) -
     let entries = distinct.min(fitting);
     let evicted = 1.0 - entries / distinct;
     let hits = (((calls - distinct) / calls) * (fitting / distinct.max(fitting))).clamp(0.0, 1.0);
-    let mut total = inner.cost.total * (1.0 - hits) + CPU_OPERATOR_COST;
-    total += CPU_TUPLE_COST * evicted + CPU_OPERATOR_COST / 10.0 * evicted * inner.rows;
-    total += CPU_TUPLE_COST + CPU_OPERATOR_COST * inner.rows;
-    let again = Cost { startup: inner.cost.startup * (1.0 - hits) + CPU_TUPLE_COST, total };
-    let cost = Cost { startup: inner.cost.startup + CPU_TUPLE_COST, total: inner.cost.total + CPU_TUPLE_COST };
+    let mut total = inner.cost.total * (1.0 - hits) + cpu_operator_cost();
+    total += cpu_tuple_cost() * evicted + cpu_operator_cost() / 10.0 * evicted * inner.rows;
+    total += cpu_tuple_cost() + cpu_operator_cost() * inner.rows;
+    let again = Cost { startup: inner.cost.startup * (1.0 - hits) + cpu_tuple_cost(), total };
+    let cost = Cost { startup: inner.cost.startup + cpu_tuple_cost(), total: inner.cost.total + cpu_tuple_cost() };
     Remembered { input: Input { cost, again, ..inner } }
 }

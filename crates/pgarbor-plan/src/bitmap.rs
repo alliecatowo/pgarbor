@@ -213,7 +213,7 @@ fn index_node(st: &PlannerState, all: &[Candidate], m: Match, table: &TableRef, 
     };
     let mut n = st.new_node(NodeKind::BitmapIndexScan(node), bitmap_out());
     n.vars = vars.to_vec();
-    n.est = Estimate { startup_cost: 0.0, total_cost: cost::RANDOM_PAGE_COST + rows * cost::CPU_INDEX_TUPLE_COST, rows, width: 0 };
+    n.est = Estimate { startup_cost: 0.0, total_cost: cost::random_page_cost() + rows * cost::cpu_index_tuple_cost(), rows, width: 0 };
     n
 }
 

@@ -85,10 +85,7 @@ use crate::paths;
 use crate::wanted::Wanted;
 
 /// Cost constants (PG `costsize.c` defaults, see the `cost` module docs).
-const CPU_TUPLE_COST: f64 = 0.01;
-const CPU_INDEX_TUPLE_COST: f64 = 0.005;
-const SEQ_PAGE_COST: f64 = 1.0;
-const RANDOM_PAGE_COST: f64 = 4.0;
+use crate::cost::{cpu_index_tuple_cost, cpu_tuple_cost, random_page_cost, seq_page_cost};
 /// PG `DEFAULT_EQ_SEL`.
 const DEFAULT_EQ_SEL: f64 = 0.005;
 
@@ -1470,8 +1467,8 @@ fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: V
     let total = match RelEstimate::of(st, table.oid)? {
         Some(rel) => scan_cost::sequential(&rel, &scan.quals).total,
         None => {
-            let cpu = CPU_TUPLE_COST + scan.quals.len() as f64 * cost::CPU_OPERATOR_COST;
-            base * cpu + pages * SEQ_PAGE_COST
+            let cpu = cpu_tuple_cost() + scan.quals.len() as f64 * cost::cpu_operator_cost();
+            base * cpu + pages * seq_page_cost()
         }
     };
     n.est = estimate(rows, total, width);
@@ -1508,7 +1505,7 @@ fn sample_scan_node(
     };
     let is_bernoulli = sample.method == pgarbor_sql::ir::SampleMethod::Bernoulli;
     // PG: SYSTEM assumes random block access (`NextSampleBlock != NULL`); BERNOULLI scans all pages sequentially.
-    let spc_page_cost = if is_bernoulli { SEQ_PAGE_COST } else { RANDOM_PAGE_COST };
+    let spc_page_cost = if is_bernoulli { seq_page_cost() } else { random_page_cost() };
     let sample_pages = if is_bernoulli {
         rel_pages
     } else {
@@ -1516,15 +1513,15 @@ fn sample_scan_node(
     };
     let sample_tuples = crate::relstats::clamp_rows(rel_tuples * samplefract);
     let qual_per_tuple = match &rel {
-        Some(r) => scan.quals.iter().map(|q| r.per_row(q)).sum::<f64>() * cost::CPU_OPERATOR_COST,
-        None => scan.quals.len() as f64 * cost::CPU_OPERATOR_COST,
+        Some(r) => scan.quals.iter().map(|q| r.per_row(q)).sum::<f64>() * cost::cpu_operator_cost(),
+        None => scan.quals.len() as f64 * cost::cpu_operator_cost(),
     } + scan_cost::subplan_eval_cost(&st.subplans, &scan.quals);
     let sel = match &rel {
         Some(r) => r.conjunction(&scan.quals),
         None => scan.quals.iter().fold(1.0, |acc, q| acc * cost::sel_of(q)),
     };
     let rows = crate::relstats::clamp_rows(sample_tuples * sel);
-    let total = spc_page_cost * sample_pages + sample_tuples * (CPU_TUPLE_COST + qual_per_tuple);
+    let total = spc_page_cost * sample_pages + sample_tuples * (cpu_tuple_cost() + qual_per_tuple);
     n.est = estimate(rows, total, n.est.width);
     Ok(n)
 }
@@ -1608,7 +1605,7 @@ fn index_scan_node(
     n.vars = vars;
     mark_unread(&mut n, scan.rt_index);
     n.ordering = ordering;
-    n.est = estimate(rows, rows * (RANDOM_PAGE_COST + CPU_INDEX_TUPLE_COST), width);
+    n.est = estimate(rows, rows * (random_page_cost() + cpu_index_tuple_cost()), width);
     n
 }
 
@@ -2237,7 +2234,7 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
         n.vars = vars;
         // Virtual relations retain their fixed cardinality. Applying table
         // selectivity here also changes which side of catalog joins builds.
-        n.est = estimate(base, base * CPU_TUPLE_COST, width);
+        n.est = estimate(base, base * cpu_tuple_cost(), width);
         return Ok(Some(n));
     }
 
