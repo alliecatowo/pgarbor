@@ -269,6 +269,10 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             return Err(err.into());
         }
     };
+    if cfg.hba.is_some() {
+        let handle = server.handle();
+        db.on_config_reload(move || handle.reload_hba());
+    }
     let addr = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
     pid_file.ready(&listening(addr.port()))?;
     if let Some(ref repl) = repl_server {

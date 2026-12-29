@@ -434,6 +434,9 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     let host_auth_method = std::env::var("POSTGRES_HOST_AUTH_METHOD").ok().filter(|s| !s.is_empty());
 
     let db_path = data_dir.join(crate::cmd::initdb::DB_FILE_NAME);
+    let default_hba_file = data_dir.join("pg_hba.conf");
+    let hba_existed = default_hba_file.exists();
+    let mut init_auth_host: Option<String> = None;
     let first_start = !db_path.exists();
     if first_start {
         if pg_password.is_none() && host_auth_method.as_deref() != Some("trust") {
@@ -478,6 +481,7 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
         for w in &outcome.warnings {
             eprintln!("{w}");
         }
+        init_auth_host = Some(init_opts.auth_host);
     }
 
     // Build effective -c overrides (CLI flags + explicit -c pairs).
@@ -508,17 +512,6 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
         }))
         .unwrap_or_else(|| data_dir.join("pg_hba.conf"));
 
-    let hba = if hba_path.exists() {
-        Some(pgarbor_wire::hba::Rules::load(&hba_path).map_err(|e| CliError::refused(e.into_inner().message))?)
-    } else if cli.hba_file.is_some() {
-        return Err(CliError::not_found(format!(
-            "could not open pg_hba.conf file \"{}\"",
-            hba_path.display()
-        )));
-    } else {
-        None
-    };
-
     let raw_listen = loaded.get("listen_addresses").unwrap_or("127.0.0.1").to_string();
     let (host, allow_nonloopback) = if raw_listen == "*" {
         ("0.0.0.0".to_string(), true)
@@ -530,6 +523,25 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     } else {
         let non_loop = !pgarbor_wire::config::is_loopback_host(&raw_listen);
         (raw_listen, non_loop)
+    };
+
+    // Match official postgres:18 docker-entrypoint behavior: on first init with a non-loopback
+    // listener and no user-supplied pg_hba.conf, allow remote TCP clients using init_auth_host.
+    if let Some(auth_host) = init_auth_host {
+        if !hba_existed && cli.hba_file.is_none() && allow_nonloopback && hba_path == default_hba_file {
+            append_remote_hba_rule(&default_hba_file, &auth_host)?;
+        }
+    }
+
+    let hba = if hba_path.exists() {
+        Some(pgarbor_wire::hba::Rules::load(&hba_path).map_err(|e| CliError::refused(e.into_inner().message))?)
+    } else if cli.hba_file.is_some() {
+        return Err(CliError::not_found(format!(
+            "could not open pg_hba.conf file \"{}\"",
+            hba_path.display()
+        )));
+    } else {
+        None
     };
     let port: u16 = match loaded.get("port") {
         Some(s) => s.parse().map_err(|_| CliError::usage(format!("invalid port \"{s}\"")))?,
@@ -636,6 +648,17 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     };
     let pid_file = crate::pid_file::PidFile::create(&db_path, &listening(port))?;
     let server = pgarbor_wire::Server::start(db.clone(), cfg.clone())?;
+    let in_sighup_reload = std::sync::Arc::new(AtomicBool::new(false));
+    if cfg.hba.is_some() {
+        let handle = server.handle();
+        let guard = std::sync::Arc::clone(&in_sighup_reload);
+        db.on_config_reload(move || {
+            if guard.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            handle.reload_hba()
+        });
+    }
     let bound = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
     pid_file.ready(&listening(bound.port()))?;
 
@@ -649,7 +672,7 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     while !shutdown_requested() {
         if take_reload_request() {
             eprintln!("LOG:  received SIGHUP, reloading configuration files");
-            match reload_all(&db, &data_dir, config_override, &cli_overrides, &hba_path, &cfg, &loaded) {
+            match reload_all(&db, &data_dir, config_override, &cli_overrides, &hba_path, &cfg, &loaded, &in_sighup_reload) {
                 Ok(next) => {
                     loaded = next;
                 }
@@ -670,6 +693,18 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn append_remote_hba_rule(path: &Path, auth_method: &str) -> CliResult<()> {
+    use std::io::Write as _;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .map_err(|e| CliError::io(&format!("could not open \"{}\"", path.display()), &e))?;
+    writeln!(file, "host    all             all             all                     {auth_method}")
+        .map_err(|e| CliError::io(&format!("could not update \"{}\"", path.display()), &e))?;
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn parse_pg_bool(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "on" | "true" | "yes" | "1" => Some(true),
@@ -687,6 +722,7 @@ fn reload_all(
     hba_path: &Path,
     cfg: &pgarbor_wire::ServerConfig,
     prev: &crate::config_file::LoadedConfig,
+    in_sighup_reload: &AtomicBool,
 ) -> CliResult<crate::config_file::LoadedConfig> {
     let next = crate::config_file::load_data_dir(data_dir, config_override, cli_overrides)?;
     let diff = prev.diff(&next);
@@ -706,6 +742,15 @@ fn reload_all(
         *settings = auto_pairs;
     })?;
     if let Ok(mut s) = db.connect(None, pgarbor::SessionOptions::default()) {
+        struct ResetGuard<'a>(&'a AtomicBool);
+        impl Drop for ResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        // SIGHUP already reloaded pg_hba.conf above; skip the duplicate reload inside the hook.
+        in_sighup_reload.store(true, Ordering::Release);
+        let _reset = ResetGuard(in_sighup_reload);
         let _ = s.simple_query("SELECT pg_reload_conf()");
         s.close();
     }
@@ -783,5 +828,21 @@ mod tests {
     #[test]
     fn ready_log_line_matches_postgres_convention() {
         assert_eq!(READY_LOG_LINE, "database system is ready to accept connections");
+    }
+
+    #[test]
+    fn appends_docker_remote_hba_rule_that_parses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hba = dir.path().join("pg_hba.conf");
+        std::fs::write(&hba, crate::hba::default_hba_conf("trust", "scram-sha-256")).expect("write");
+        append_remote_hba_rule(&hba, "scram-sha-256").expect("append");
+        let text = std::fs::read_to_string(&hba).expect("read");
+        assert!(text.contains("host    all             all             all                     scram-sha-256"));
+        let rules_count = text
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+            .count();
+        assert_eq!(rules_count, 4);
+        assert!(pgarbor_wire::hba::Rules::load(&hba).is_ok());
     }
 }
