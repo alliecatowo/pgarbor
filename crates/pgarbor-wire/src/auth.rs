@@ -50,6 +50,9 @@
 //! expected: FATAL `08P01` `expected password response, got message type <tag as decimal>`. EOF
 //! during auth: `WireError::Closed`. After success the caller (`connection.rs`) creates the session;
 //! role-level checks (`can_login`, unknown role under trust) are the session's job (28000).
+#[path = "oidc.rs"]
+pub mod oidc;
+
 use pgarbor::RoleAuth;
 use pgarbor_common::{PgError, Result, Severity, SqlState};
 
@@ -274,7 +277,7 @@ pub fn authenticate(
                 let initial = read_password(io, deadline)?;
                 let (mechanism, first) = crate::frontend::parse_sasl_initial(&initial).map_err(WireError::Pg)?;
                 let binding = match (mechanism.as_str(), endpoint) {
-                    (SASL_SCRAM_SHA_256_PLUS, Some(hash)) => ChannelBinding::Plus(hash.to_vec()),
+                    (SASL_SCRAM_SHA_256_PLUS, Some(hash)) => ChannelBinding::Plus(hash),
                     (SASL_SCRAM_SHA_256, Some(_)) => ChannelBinding::Offered,
                     (SASL_SCRAM_SHA_256, None) => ChannelBinding::Unavailable,
                     _ => return Err(WireError::fatal(PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,

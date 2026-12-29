@@ -54,6 +54,7 @@ pub mod ext;
 pub mod index_am;
 pub mod invalidation;
 pub mod large_object;
+pub mod masking;
 pub mod model;
 pub mod native;
 pub mod naming;
