@@ -1,18 +1,18 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "pgarbor",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": {
     "name": "PGArbor"
   },
-  "description": "Compare keyed rows and schemas across local branches, query disposable fixtures and preview changes with the CLI.",
+  "description": "Full MCP 2025-11-25 server bridging to native pgarbor mcp: 13 database/branch/vector/migration tools, compare_rows, resources, prompts, hybrid protected-branch safety, and auto-snapshot undo.",
   "extensions": {
     "com.openai": {
       "interface": {
         "displayName": "PGArbor",
         "developerName": "PGArbor",
         "shortDescription": "Explore database branches",
-        "longDescription": "Compare keyed rows and schemas across local branches, query disposable fixtures and preview changes with the CLI.",
+        "longDescription": "Full MCP 2025-11-25 server bridging to native pgarbor mcp: 13 database/branch/vector/migration tools, compare_rows, resources, prompts, hybrid protected-branch safety, and auto-snapshot undo.",
         "category": "Developer Tools",
         "capabilities": [
           "Interactive"
