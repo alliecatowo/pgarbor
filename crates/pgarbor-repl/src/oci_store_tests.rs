@@ -168,16 +168,19 @@ fn tls_fails_closed_auth_validated_and_redacted() {
     colon_user.auth = Some(OciAuth::Basic { username: "bad:user".into(), password: "pw".into() });
     assert!(OciObjectStore::new(colon_user).is_err());
 
-    for bad_repo in ["", "/a", "a/", "a/../b", "Upper/case", "a?b"] {
-        assert!(OciObjectStore::new(OciConfig::new("http://127.0.0.1:5000", bad_repo, "latest")).is_err());
+    for bad_repo in ["", "/a", "a/", "a/../b", "Upper/case", "a?b", "a.", "a-", "a_", "a..b", "a___b", "a.-b"] {
+        assert!(OciObjectStore::new(OciConfig::new("http://127.0.0.1:5000", bad_repo, "latest")).is_err(), "accepted repo {bad_repo:?}");
     }
+    assert!(OciObjectStore::new(OciConfig::new("http://127.0.0.1:5000", "pgarbor/my-db_v1.0", "latest")).is_ok());
     for bad_tag in ["", ".bad", "-bad", "a/b", "a b"] {
         assert!(OciObjectStore::new(OciConfig::new("http://127.0.0.1:5000", "pgarbor/db", bad_tag)).is_err());
     }
 
     let ep = parse_http_endpoint("http://127.0.0.1:5000", "OCI", "OCI-TLS").expect("ep");
-    assert!(resolve_upload_location("https://127.0.0.1:5000/v2/x", &ep, &"a".repeat(64)).unwrap_err().detail.as_deref().unwrap_or_default().contains("OCI-TLS"));
-    assert!(resolve_upload_location("http://evil.example.com:5000/v2/x", &ep, &"a".repeat(64)).is_err());
+    let uploads = "/v2/pgarbor/db/blobs/uploads/";
+    let hex = "a".repeat(64);
+    assert!(resolve_upload_location("https://127.0.0.1:5000/v2/pgarbor/db/blobs/uploads/1", &ep, uploads, &hex).unwrap_err().detail.as_deref().unwrap_or_default().contains("OCI-TLS"));
+    assert!(resolve_upload_location("http://evil.example.com:5000/v2/pgarbor/db/blobs/uploads/1", &ep, uploads, &hex).is_err());
 }
 
 #[test]
@@ -263,4 +266,142 @@ fn push_delta_dedup_restore_verify_and_corrupt_blob_fails_closed() {
 fn basic_auth_header_encoding() {
     let hdr = build_auth_header(&OciAuth::Basic { username: "Aladdin".into(), password: "open sesame".into() }).unwrap();
     assert_eq!(hdr, "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+}
+
+#[test]
+fn endpoint_path_and_upload_location_hardening() {
+    // B-P1-1: reject ?, #, ctrl/space in base_path, and ., .., //, \ segments for OCI.
+    for bad_ep in [
+        "http://127.0.0.1:5000/reg?foo=bar",
+        "http://127.0.0.1:5000/reg#frag",
+        "http://127.0.0.1:5000/reg path",
+        "http://127.0.0.1:5000/reg\tpath",
+        "http://127.0.0.1:5000/reg/../evil",
+        "http://127.0.0.1:5000/reg/./x",
+        "http://127.0.0.1:5000/reg//x",
+        "http://127.0.0.1:5000/reg\\x",
+    ] {
+        assert!(OciObjectStore::new(OciConfig::new(bad_ep, "pgarbor/db", "latest")).is_err(), "accepted {bad_ep:?}");
+    }
+    assert!(OciObjectStore::new(OciConfig::new("http://127.0.0.1:5000/oci/proxy", "pgarbor/db", "latest")).is_ok());
+
+    // B-P2-1: resolve_upload_location rejects //, \, existing digest=, wrong prefix, traversal, query authority trick.
+    let ep = parse_http_endpoint("http://127.0.0.1:5000", "OCI", "OCI-TLS").expect("ep");
+    let uploads = "/v2/pgarbor/db/blobs/uploads/";
+    let hex = "a".repeat(64);
+    assert_eq!(
+        resolve_upload_location("/v2/pgarbor/db/blobs/uploads/uuid-1", &ep, uploads, &hex).unwrap(),
+        format!("/v2/pgarbor/db/blobs/uploads/uuid-1?digest=sha256:{hex}")
+    );
+    assert_eq!(
+        resolve_upload_location("http://127.0.0.1:5000/v2/pgarbor/db/blobs/uploads/uuid-1?_state=xyz", &ep, uploads, &hex).unwrap(),
+        format!("/v2/pgarbor/db/blobs/uploads/uuid-1?_state=xyz&digest=sha256:{hex}")
+    );
+    for bad_loc in [
+        "//127.0.0.1:5000/v2/pgarbor/db/blobs/uploads/1",
+        "/v2/pgarbor/db/blobs/uploads/..\\secret",
+        "/v2/pgarbor/db/blobs/uploads/../other/1",
+        "/v2/pgarbor/db/blobs/uploads/./1",
+        "/v2/pgarbor/db/blobs/uploads//1",
+        "/v2/other/repo/blobs/uploads/1",
+        "/v2/pgarbor/db/blobs/uploads/1?digest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?foo=1&DIGEST=sha256:deadbeef",
+        "http://127.0.0.1:5000?x=1",
+        "http://127.0.0.1:5000@evil/v2/pgarbor/db/blobs/uploads/1",
+    ] {
+        assert!(resolve_upload_location(bad_loc, &ep, uploads, &hex).is_err(), "accepted {bad_loc:?}");
+    }
+}
+
+#[test]
+fn strict_status_200_head_digest_and_bare_cr_rejected() {
+    // Spawn a tiny one-shot HTTP server returning scripted raw responses.
+    let spawn_once = |raw: &'static [u8]| -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(raw);
+            }
+        });
+        format!("http://{addr}")
+    };
+    let hex = "b".repeat(64);
+    let mut cfg = OciConfig::new(spawn_once(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"), "pgarbor/db", "latest");
+    cfg.max_retries = 0;
+    assert!(OciObjectStore::new(cfg).unwrap().head_blob(&hex).is_err());
+
+    let mut cfg = OciConfig::new(spawn_once(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nhi"), "pgarbor/db", "latest");
+    cfg.max_retries = 0;
+    assert!(OciObjectStore::new(cfg).unwrap().get_blob(&hex).is_err());
+
+    // B-P1-3: 302 redirect fails closed (never followed).
+    let mut cfg = OciConfig::new(spawn_once(b"HTTP/1.1 302 Found\r\nLocation: http://evil.example/x\r\nContent-Length: 0\r\n\r\n"), "pgarbor/db", "latest");
+    cfg.max_retries = 0;
+    assert!(OciObjectStore::new(cfg).unwrap().get_manifest().is_err());
+
+    // B-P1-3: HEAD 200 with mismatched docker-content-digest -> DATA_CORRUPTED.
+    let mut cfg = OciConfig::new(
+        spawn_once(b"HTTP/1.1 200 OK\r\nDocker-Content-Digest: sha256:0000000000000000000000000000000000000000000000000000000000000000\r\nContent-Length: 0\r\n\r\n"),
+        "pgarbor/db",
+        "latest",
+    );
+    cfg.max_retries = 0;
+    let err = OciObjectStore::new(cfg).unwrap().head_blob(&hex).unwrap_err();
+    assert_eq!(err.sqlstate, SqlState::DATA_CORRUPTED);
+
+    // B-P2-6: bare embedded CR in HTTP header rejected; OCI error message uses "OCI", not "S3".
+    let mut cfg = OciConfig::new(
+        spawn_once(b"HTTP/1.1 200 OK\r\nX-Evil: a\rb\r\nContent-Length: 0\r\n\r\n"),
+        "pgarbor/db",
+        "latest",
+    );
+    cfg.max_retries = 0;
+    let err = OciObjectStore::new(cfg).unwrap().head_blob(&hex).unwrap_err();
+    assert!(err.message.contains("OCI") && !err.message.contains("S3"), "unexpected msg: {}", err.message);
+}
+
+#[test]
+fn manifest_json_parser_hardening() {
+    let hex = "c".repeat(64);
+    let hex2 = "d".repeat(64);
+    // Duplicate key rejected.
+    let dup = format!(
+        "{{\"schemaVersion\":2,\"schemaVersion\":2,\"artifactType\":\"{OCI_ARTIFACT_TYPE}\",\
+\"layers\":[{{\"mediaType\":\"{OCI_MANIFEST_LAYER_MEDIA_TYPE}\",\"digest\":\"sha256:{hex}\",\"size\":10}}]}}"
+    );
+    assert_eq!(parse_manifest_layer_descriptor(&dup, MAX_MANIFEST_BYTES).unwrap_err().sqlstate, SqlState::DATA_CORRUPTED);
+
+    // Leading zero in number rejected.
+    let lz = format!(
+        "{{\"schemaVersion\":02,\"artifactType\":\"{OCI_ARTIFACT_TYPE}\",\
+\"layers\":[{{\"mediaType\":\"{OCI_MANIFEST_LAYER_MEDIA_TYPE}\",\"digest\":\"sha256:{hex}\",\"size\":10}}]}}"
+    );
+    assert_eq!(parse_manifest_layer_descriptor(&lz, MAX_MANIFEST_BYTES).unwrap_err().sqlstate, SqlState::DATA_CORRUPTED);
+
+    // Multiple matching layers rejected as ambiguous.
+    let multi = format!(
+        "{{\"schemaVersion\":2,\"artifactType\":\"{OCI_ARTIFACT_TYPE}\",\
+\"layers\":[{{\"mediaType\":\"{OCI_MANIFEST_LAYER_MEDIA_TYPE}\",\"digest\":\"sha256:{hex}\",\"size\":10}},\
+{{\"mediaType\":\"{OCI_MANIFEST_LAYER_MEDIA_TYPE}\",\"digest\":\"sha256:{hex2}\",\"size\":12}}]}}"
+    );
+    assert_eq!(parse_manifest_layer_descriptor(&multi, MAX_MANIFEST_BYTES).unwrap_err().sqlstate, SqlState::DATA_CORRUPTED);
+
+    // Wrong mediaType on title-matched layer rejected.
+    let bad_mt = format!(
+        "{{\"schemaVersion\":2,\"artifactType\":\"{OCI_ARTIFACT_TYPE}\",\
+\"layers\":[{{\"mediaType\":\"application/octet-stream\",\"digest\":\"sha256:{hex}\",\"size\":10,\
+\"annotations\":{{\"{OCI_TITLE_ANNOTATION}\":\"{MANIFEST_KEY}\"}}}}]}}"
+    );
+    assert_eq!(parse_manifest_layer_descriptor(&bad_mt, MAX_MANIFEST_BYTES).unwrap_err().sqlstate, SqlState::DATA_CORRUPTED);
+
+    // Layer size capped at MAX_MANIFEST_BYTES.
+    let too_big = format!(
+        "{{\"schemaVersion\":2,\"artifactType\":\"{OCI_ARTIFACT_TYPE}\",\
+\"layers\":[{{\"mediaType\":\"{OCI_MANIFEST_LAYER_MEDIA_TYPE}\",\"digest\":\"sha256:{hex}\",\"size\":{}}}]}}",
+        MAX_MANIFEST_BYTES + 1
+    );
+    assert_eq!(parse_manifest_layer_descriptor(&too_big, MAX_MANIFEST_BYTES).unwrap_err().sqlstate, SqlState::DATA_CORRUPTED);
 }

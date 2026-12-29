@@ -267,7 +267,7 @@ pub fn sq8_l2(a: &[u8], b: &[u8]) -> Result<f64> {
         sum += d * d;
     }
     let dist = sum.sqrt();
-    if dist.is_finite() { Ok(dist) } else { Ok(0.0) }
+    if dist.is_finite() { Ok(dist) } else { Ok(f64::INFINITY) }
 }
 
 /// Compute squared Euclidean (L2²) distance between two SQ8 vectors without heap allocation or `sqrt`.
@@ -293,7 +293,7 @@ pub fn sq8_l2_sq(a: &[u8], b: &[u8]) -> Result<f64> {
         let d = xa - xb;
         sum += d * d;
     }
-    if sum.is_finite() { Ok(sum) } else { Ok(0.0) }
+    if sum.is_finite() { Ok(sum) } else { Ok(f64::INFINITY) }
 }
 
 /// Compute negative inner product (`-dot(a, b)`, matching pgvector `<#>`) between two SQ8 vectors
@@ -319,7 +319,7 @@ pub fn sq8_ip(a: &[u8], b: &[u8]) -> Result<f64> {
         let xb = vb.min + f64::from(qb) * vb.scale;
         dot += xa * xb;
     }
-    if dot.is_finite() { Ok(-dot) } else { Ok(0.0) }
+    if dot.is_nan() { Ok(f64::INFINITY) } else { Ok(-dot) }
 }
 
 /// Compute cosine distance (`1.0 - cosine_similarity`, clamped to `[0.0, 2.0]`) between two SQ8
@@ -704,5 +704,25 @@ mod tests {
         bad_scale[0..4].copy_from_slice(&1u32.to_le_bytes());
         bad_scale[8..12].copy_from_slice(&(-1.0f32).to_le_bytes());
         assert_eq!(sq8_dequantize(&bad_scale).unwrap_err().sqlstate.code(), "22000");
+
+        // Extreme finite values must never collapse to 0.0 and must preserve sign for IP.
+        let mk_extreme = |min: f32, scale: f32, q: u8| {
+            let mut buf = Vec::with_capacity(SQ8_HEADER_LEN + 4);
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&min.to_le_bytes());
+            buf.extend_from_slice(&scale.to_le_bytes());
+            buf.extend_from_slice(&[q; 4]);
+            buf
+        };
+        let pos = mk_extreme(f32::MAX, f32::MAX, 255);
+        let neg = mk_extreme(-f32::MAX, 0.0, 0);
+        let l2 = sq8_l2(&pos, &neg).unwrap();
+        let l2_sq = sq8_l2_sq(&pos, &neg).unwrap();
+        let ip_same = sq8_ip(&pos, &pos).unwrap();
+        let ip_opp = sq8_ip(&pos, &neg).unwrap();
+        assert!(l2 > 0.0 && l2 != 0.0, "expected positive l2, got {l2}");
+        assert!(l2_sq > 0.0 && l2_sq != 0.0, "expected positive l2_sq, got {l2_sq}");
+        assert!(ip_same < 0.0, "expected negative -dot for same-sign extreme vectors, got {ip_same}");
+        assert!(ip_opp > 0.0, "expected positive -dot for opposite-sign extreme vectors, got {ip_opp}");
     }
 }

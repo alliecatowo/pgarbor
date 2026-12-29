@@ -460,6 +460,10 @@ pub(crate) fn parse_http_endpoint(raw: &str, service: &str, tls_feature_id: &str
     if authority.is_empty() || authority.contains(['@', '?', '#']) {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid authority in {raw:?}")));
     }
+    if base_path.contains(['?', '#']) {
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid {service} endpoint path in {raw:?}")));
+    }
+    reject_ctrl_or_space(&base_path, &format!("{service} endpoint path"))?;
     let (host, port, explicit_port) = if let Some(inner) = authority.strip_prefix('[') {
         let (h, after) = inner.split_once(']').ok_or_else(|| PgError::new(SqlState::INVALID_PARAMETER_VALUE, "unclosed IPv6"))?;
         if let Some(p_s) = after.strip_prefix(':') { (h.to_string(), parse_port(p_s, raw)?, true) } else if after.is_empty() { (h.to_string(), 80, false) } else {
@@ -576,13 +580,19 @@ impl Write for DeadlineStream {
 pub(crate) fn send_http_once_deadline(
     ep: &ParsedEndpoint, method: &str, target: &str, headers: &[(String, String)], body: &[u8], deadline: Instant, max_body: usize,
 ) -> std::result::Result<HttpResponse, (PgError, bool)> {
+    send_http_once_deadline_for(ep, "S3", method, target, headers, body, deadline, max_body)
+}
+
+pub(crate) fn send_http_once_deadline_for(
+    ep: &ParsedEndpoint, service: &str, method: &str, target: &str, headers: &[(String, String)], body: &[u8], deadline: Instant, max_body: usize,
+) -> std::result::Result<HttpResponse, (PgError, bool)> {
     let addrs = resolve_with_deadline(&ep.host, ep.port, deadline)
-        .map_err(|e| io_err(&format!("resolve S3 {}", ep.host), &e))?;
+        .map_err(|e| io_err(&format!("resolve {service} {}", ep.host), &e))?;
     let (mut stream, mut last_err, mut saw_non_retryable) = (None, None, false);
     for addr in addrs {
         let now = Instant::now();
         if now >= deadline {
-            return Err((PgError::io("connect S3", &std::io::Error::new(std::io::ErrorKind::TimedOut, "S3 deadline exceeded")), !saw_non_retryable));
+            return Err((PgError::io(&format!("connect {service}"), &std::io::Error::new(std::io::ErrorKind::TimedOut, format!("{service} deadline exceeded"))), !saw_non_retryable));
         }
         match TcpStream::connect_timeout(&addr, deadline - now) {
             Ok(s) => { stream = Some(s); break; }
@@ -595,45 +605,53 @@ pub(crate) fn send_http_once_deadline(
     let stream = stream.ok_or_else(|| {
         let err = last_err.unwrap_or_else(|| std::io::Error::other("no addr"));
         let retryable = !saw_non_retryable && is_retryable_io(&err);
-        (PgError::io("connect S3", &err), retryable)
+        (PgError::io(&format!("connect {service}"), &err), retryable)
     })?;
     let mut stream = DeadlineStream { inner: stream, deadline };
     let mut req = format!("{method} {target} HTTP/1.1\r\n");
     for (k, v) in headers { req.push_str(&format!("{k}: {v}\r\n")); }
     if !body.is_empty() || matches!(method, "PUT" | "POST") { req.push_str(&format!("content-length: {}\r\n", body.len())); }
     req.push_str("connection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).map_err(|e| io_err("write S3 headers", &e))?;
-    if !body.is_empty() { stream.write_all(body).map_err(|e| io_err("write S3 body", &e))?; }
-    stream.flush().map_err(|e| io_err("flush S3", &e))?;
-    read_http_response(stream, method == "HEAD", max_body)
-}
-
-fn read_http_response(stream: DeadlineStream, is_head: bool, max_body: usize) -> std::result::Result<HttpResponse, (PgError, bool)> {
+    stream.write_all(req.as_bytes()).map_err(|e| io_err(&format!("write {service} headers"), &e))?;
+    if !body.is_empty() { stream.write_all(body).map_err(|e| io_err(&format!("write {service} body"), &e))?; }
+    stream.flush().map_err(|e| io_err(&format!("flush {service}"), &e))?;
     let mut reader = BufReader::new(stream);
-    read_http_response_from(&mut reader, is_head, max_body)
+    read_http_response_from_for(&mut reader, service, method == "HEAD", max_body)
 }
 
+#[cfg(test)]
 fn read_http_response_from(reader: &mut impl BufRead, is_head: bool, max_body: usize) -> std::result::Result<HttpResponse, (PgError, bool)> {
+    read_http_response_from_for(reader, "S3", is_head, max_body)
+}
+
+fn read_http_response_from_for(reader: &mut impl BufRead, service: &str, is_head: bool, max_body: usize) -> std::result::Result<HttpResponse, (PgError, bool)> {
     let (status, chunked, content_len, headers) = {
         let mut interim = 0usize;
         loop {
             let mut line = String::new();
-            let mut used = read_bounded(reader, &mut line, MAX_HEADER_BYTES)?;
-            if used == 0 { return Err((PgError::new(SqlState::IO_ERROR, "empty S3 HTTP response"), true)); }
-            let mut parts = line.split_whitespace();
+            let mut used = read_bounded_for(reader, service, &mut line, MAX_HEADER_BYTES)?;
+            if used == 0 { return Err((PgError::new(SqlState::IO_ERROR, format!("empty {service} HTTP response")), true)); }
+            let st_line = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
+            if st_line.contains('\r') {
+                return Err((PgError::new(SqlState::IO_ERROR, format!("bare CR in {service} status line")), false));
+            }
+            let mut parts = st_line.split_whitespace();
             let (ver, code_s) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
             let status = (matches!(ver, "HTTP/1.0" | "HTTP/1.1") && code_s.len() == 3 && code_s.bytes().all(|b| b.is_ascii_digit()))
                 .then(|| code_s.parse::<u16>().ok()).flatten()
-                .ok_or_else(|| (PgError::new(SqlState::IO_ERROR, format!("bad S3 status line: {line:?}")), false))?;
+                .ok_or_else(|| (PgError::new(SqlState::IO_ERROR, format!("bad {service} status line: {line:?}")), false))?;
             let (mut chunked, mut content_len, mut headers) = (false, None::<usize>, Vec::new());
             loop {
                 let mut h = String::new();
-                let hlen = read_bounded(reader, &mut h, MAX_HEADER_BYTES - used)?;
-                if hlen == 0 { return Err((PgError::new(SqlState::IO_ERROR, "truncated S3 headers"), true)); }
+                let hlen = read_bounded_for(reader, service, &mut h, MAX_HEADER_BYTES - used)?;
+                if hlen == 0 { return Err((PgError::new(SqlState::IO_ERROR, format!("truncated {service} headers")), true)); }
                 used += hlen;
-                let t = h.trim_end_matches(['\r', '\n']);
+                let t = h.strip_suffix("\r\n").or_else(|| h.strip_suffix('\n')).unwrap_or(&h);
+                if t.contains('\r') {
+                    return Err((PgError::new(SqlState::IO_ERROR, format!("bare CR in {service} header")), false));
+                }
                 if t.is_empty() { break; }
-                let (k, v) = t.split_once(':').ok_or_else(|| (PgError::new(SqlState::IO_ERROR, "malformed S3 header"), false))?;
+                let (k, v) = t.split_once(':').ok_or_else(|| (PgError::new(SqlState::IO_ERROR, format!("malformed {service} header")), false))?;
                 let kn = k.trim();
                 let val = v.trim();
                 if kn.eq_ignore_ascii_case("transfer-encoding") {
@@ -655,7 +673,7 @@ fn read_http_response_from(reader: &mut impl BufRead, is_head: bool, max_body: u
             if (100..200).contains(&status) && status != 101 {
                 interim += 1;
                 if interim > MAX_INTERIM_RESPONSES {
-                    return Err((PgError::new(SqlState::IO_ERROR, "too many 1xx interim S3 responses"), false));
+                    return Err((PgError::new(SqlState::IO_ERROR, format!("too many 1xx interim {service} responses")), false));
                 }
                 continue;
             }
@@ -666,59 +684,66 @@ fn read_http_response_from(reader: &mut impl BufRead, is_head: bool, max_body: u
         }
     };
     let body = if is_head || matches!(status, 204 | 304) { Vec::new() }
-    else if chunked { read_chunked(reader, max_body)? }
+    else if chunked { read_chunked_for(reader, service, max_body)? }
     else if let Some(cl) = content_len {
-        if cl > max_body { return Err((PgError::new(SqlState::IO_ERROR, format!("S3 body {cl} exceeds cap {max_body}")), false)); }
+        if cl > max_body { return Err((PgError::new(SqlState::IO_ERROR, format!("{service} body {cl} exceeds cap {max_body}")), false)); }
         let mut buf = Vec::with_capacity(cl.min(READ_CHUNK_BYTES));
         let (mut scratch, mut rem) = ([0u8; READ_CHUNK_BYTES], cl);
         while rem > 0 {
             let want = rem.min(READ_CHUNK_BYTES);
-            let n = reader.read(&mut scratch[..want]).map_err(|e| io_err("read S3 body", &e))?;
-            if n == 0 { return Err((PgError::io("read S3 body", &std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated S3 body")), true)); }
+            let n = reader.read(&mut scratch[..want]).map_err(|e| io_err(&format!("read {service} body"), &e))?;
+            if n == 0 { return Err((PgError::io(&format!("read {service} body"), &std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("truncated {service} body"))), true)); }
             buf.extend_from_slice(&scratch[..n]);
             rem -= n;
         }
         buf
     } else {
         let mut buf = Vec::new();
-        reader.take((max_body as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|e| io_err("read S3 body", &e))?;
-        if buf.len() > max_body { return Err((PgError::new(SqlState::IO_ERROR, "S3 body exceeds cap"), false)); }
+        reader.take((max_body as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|e| io_err(&format!("read {service} body"), &e))?;
+        if buf.len() > max_body { return Err((PgError::new(SqlState::IO_ERROR, format!("{service} body exceeds cap")), false)); }
         buf
     };
     Ok(HttpResponse { status, headers, body })
 }
 
-fn read_bounded(r: &mut impl BufRead, out: &mut String, cap: usize) -> std::result::Result<usize, (PgError, bool)> {
+fn read_bounded_for(r: &mut impl BufRead, service: &str, out: &mut String, cap: usize) -> std::result::Result<usize, (PgError, bool)> {
     let mut raw = Vec::new();
-    let n = r.by_ref().take((cap as u64).saturating_add(1)).read_until(b'\n', &mut raw).map_err(|e| io_err("read S3 line", &e))?;
-    if n > cap { return Err((PgError::new(SqlState::IO_ERROR, "S3 headers exceed cap"), false)); }
-    out.push_str(std::str::from_utf8(&raw).map_err(|_| (PgError::new(SqlState::IO_ERROR, "bad S3 header UTF-8"), false))?);
+    let n = r.by_ref().take((cap as u64).saturating_add(1)).read_until(b'\n', &mut raw).map_err(|e| io_err(&format!("read {service} line"), &e))?;
+    if n > cap { return Err((PgError::new(SqlState::IO_ERROR, format!("{service} headers exceed cap")), false)); }
+    out.push_str(std::str::from_utf8(&raw).map_err(|_| (PgError::new(SqlState::IO_ERROR, format!("bad {service} header UTF-8")), false))?);
     Ok(n)
 }
 
+#[cfg(test)]
 fn read_chunked(r: &mut impl BufRead, max_body: usize) -> std::result::Result<Vec<u8>, (PgError, bool)> {
+    read_chunked_for(r, "S3", max_body)
+}
+
+fn read_chunked_for(r: &mut impl BufRead, service: &str, max_body: usize) -> std::result::Result<Vec<u8>, (PgError, bool)> {
     let mut out = Vec::new();
     let mut scratch = [0u8; READ_CHUNK_BYTES];
     loop {
         let mut sz_line = String::new();
-        if read_bounded(r, &mut sz_line, 4096)? == 0 { return Err((PgError::new(SqlState::IO_ERROR, "truncated S3 chunk"), true)); }
-        if !sz_line.ends_with("\r\n") { return Err((PgError::new(SqlState::IO_ERROR, "missing CRLF in S3 chunk size line"), false)); }
-        let hex = sz_line.trim_end_matches("\r\n").split(';').next().unwrap_or("").trim();
+        if read_bounded_for(r, service, &mut sz_line, 4096)? == 0 { return Err((PgError::new(SqlState::IO_ERROR, format!("truncated {service} chunk")), true)); }
+        let Some(sz_body) = sz_line.strip_suffix("\r\n").filter(|s| !s.contains('\r')) else {
+            return Err((PgError::new(SqlState::IO_ERROR, format!("missing CRLF in {service} chunk size line")), false));
+        };
+        let hex = sz_body.split(';').next().unwrap_or("").trim();
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err((PgError::new(SqlState::IO_ERROR, "bad S3 chunk size"), false));
+            return Err((PgError::new(SqlState::IO_ERROR, format!("bad {service} chunk size")), false));
         }
         let sz = usize::from_str_radix(hex, 16)
-            .map_err(|_| (PgError::new(SqlState::IO_ERROR, "bad S3 chunk size"), false))?;
+            .map_err(|_| (PgError::new(SqlState::IO_ERROR, format!("bad {service} chunk size")), false))?;
         if sz == 0 {
             let mut trailer_used = 0usize;
             loop {
                 let mut trailer = String::new();
-                let n = read_bounded(r, &mut trailer, MAX_HEADER_BYTES - trailer_used)?;
+                let n = read_bounded_for(r, service, &mut trailer, MAX_HEADER_BYTES - trailer_used)?;
                 if n == 0 {
-                    return Err((PgError::io("read S3 trailer", &std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated S3 chunk trailer")), true));
+                    return Err((PgError::io(&format!("read {service} trailer"), &std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("truncated {service} chunk trailer"))), true));
                 }
-                if !trailer.ends_with("\r\n") {
-                    return Err((PgError::new(SqlState::IO_ERROR, "missing CRLF in S3 chunk trailer"), false));
+                if trailer.strip_suffix("\r\n").is_none_or(|s| s.contains('\r')) {
+                    return Err((PgError::new(SqlState::IO_ERROR, format!("missing CRLF in {service} chunk trailer")), false));
                 }
                 trailer_used += n;
                 if trailer == "\r\n" { break; }
@@ -726,22 +751,22 @@ fn read_chunked(r: &mut impl BufRead, max_body: usize) -> std::result::Result<Ve
             break;
         }
         if out.len().checked_add(sz).is_none_or(|t| t > max_body) {
-            return Err((PgError::new(SqlState::IO_ERROR, "S3 chunked body exceeds cap"), false));
+            return Err((PgError::new(SqlState::IO_ERROR, format!("{service} chunked body exceeds cap")), false));
         }
         let mut rem = sz;
         while rem > 0 {
             let want = rem.min(READ_CHUNK_BYTES);
-            let n = r.read(&mut scratch[..want]).map_err(|e| io_err("read S3 chunk", &e))?;
+            let n = r.read(&mut scratch[..want]).map_err(|e| io_err(&format!("read {service} chunk"), &e))?;
             if n == 0 {
-                return Err((PgError::io("read S3 chunk", &std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated S3 chunk data")), true));
+                return Err((PgError::io(&format!("read {service} chunk"), &std::io::Error::new(std::io::ErrorKind::UnexpectedEof, format!("truncated {service} chunk data"))), true));
             }
             out.extend_from_slice(&scratch[..n]);
             rem -= n;
         }
         let mut crlf = [0u8; 2];
-        r.read_exact(&mut crlf).map_err(|e| io_err("read S3 CRLF", &e))?;
+        r.read_exact(&mut crlf).map_err(|e| io_err(&format!("read {service} CRLF"), &e))?;
         if crlf != *b"\r\n" {
-            return Err((PgError::new(SqlState::IO_ERROR, "missing CRLF after S3 chunk"), false));
+            return Err((PgError::new(SqlState::IO_ERROR, format!("missing CRLF after {service} chunk")), false));
         }
     }
     Ok(out)

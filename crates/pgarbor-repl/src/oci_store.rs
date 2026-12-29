@@ -6,6 +6,9 @@
 //! - `manifest.json` maps to an OCI Image Manifest v1 (`artifactType: application/vnd.pgarbor.db.v1`)
 //!   referencing the manifest JSON as a layer blob (`PUT`/`GET`/`HEAD /v2/<repo>/manifests/<tag>`).
 //! - `https://` fails closed with SQLSTATE `0A000` (`OCI-TLS`) because no TLS client is linked.
+//! - HTTP `3xx` redirects are NOT followed automatically (fail closed as unexpected HTTP status).
+//!   Only same-origin `http://` upload `Location` headers returned on `POST` `202` are accepted, and
+//!   only when their path stays under `/v2/<repo>/blobs/uploads/` without traversal or `digest=`.
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
@@ -13,10 +16,10 @@ use std::time::Duration;
 use pgarbor_common::{PgError, Result, SqlState};
 
 use crate::object_store::{ObjectStore, MANIFEST_KEY};
-use crate::object_store_codec::{hex32, sha256_bytes, validate_key};
+use crate::object_store_codec::{hex32, sha256_bytes, validate_key, MAX_MANIFEST_BYTES};
 use crate::s3_store::{
     compute_deadline, parse_http_endpoint, reject_ctrl, reject_ctrl_or_space,
-    send_http_once_deadline, sleep_backoff, HttpResponse, ParsedEndpoint,
+    send_http_once_deadline_for, sleep_backoff, HttpResponse, ParsedEndpoint,
 };
 
 /// OCI image manifest media type.
@@ -107,6 +110,13 @@ impl OciObjectStore {
     pub fn new(cfg: OciConfig) -> Result<Self> {
         let ep = parse_http_endpoint(&cfg.endpoint, "OCI", "OCI-TLS")?;
         reject_ctrl_or_space(&ep.host, "OCI host")?;
+        if !ep.base_path.is_empty()
+            && (ep.base_path.contains('\\')
+                || ep.base_path.contains("//")
+                || ep.base_path.split('/').skip(1).any(|seg| seg.is_empty() || seg == "." || seg == ".."))
+        {
+            return Err(bad_param(format!("invalid OCI endpoint path {:?}", ep.base_path)));
+        }
         validate_repository(&cfg.repository)?;
         validate_tag(&cfg.tag)?;
         let auth_header = cfg.auth.as_ref().map(build_auth_header).transpose()?;
@@ -139,7 +149,7 @@ impl OciObjectStore {
         let hdrs = self.base_headers(content_type, accept);
         let mut last_err = None;
         for attempt in 0..=self.cfg.max_retries {
-            match send_http_once_deadline(&self.ep, method, target, &hdrs, body, deadline, self.cfg.max_response_bytes) {
+            match send_http_once_deadline_for(&self.ep, "OCI", method, target, &hdrs, body, deadline, self.cfg.max_response_bytes) {
                 Ok(resp) if (500..=599).contains(&resp.status) && attempt < self.cfg.max_retries => {
                     let err = io_status(format!("OCI HTTP {} on {method} {target}", resp.status));
                     if !sleep_backoff(deadline, attempt) { return Err(err); }
@@ -160,7 +170,17 @@ impl OciObjectStore {
         let resp = self.send_with_retry("HEAD", &self.blob_path(hex), None, None, &[])?;
         match resp.status {
             404 => Ok(false),
-            200..=299 => Ok(true),
+            200 => {
+                let expected = format!("sha256:{hex}");
+                for (k, v) in &resp.headers {
+                    if k.eq_ignore_ascii_case("docker-content-digest") && v != &expected {
+                        return Err(PgError::corruption(format!(
+                            "OCI HEAD blob digest mismatch: expected {expected}, got {v}"
+                        )));
+                    }
+                }
+                Ok(true)
+            }
             code => Err(io_status(format!("OCI HEAD blob sha256:{hex} HTTP {code}"))),
         }
     }
@@ -176,7 +196,7 @@ impl OciObjectStore {
         let mut last_err = None;
         for attempt in 0..=self.cfg.max_retries {
             let can_retry = attempt < self.cfg.max_retries;
-            let post_resp = match send_http_once_deadline(&self.ep, "POST", &uploads, &post_hdrs, &[], deadline, self.cfg.max_response_bytes) {
+            let post_resp = match send_http_once_deadline_for(&self.ep, "OCI", "POST", &uploads, &post_hdrs, &[], deadline, self.cfg.max_response_bytes) {
                 Ok(r) if (500..=599).contains(&r.status) && can_retry => {
                     let err = io_status(format!("OCI POST upload HTTP {}", r.status));
                     if !sleep_backoff(deadline, attempt) { return Err(err); }
@@ -196,8 +216,8 @@ impl OciObjectStore {
             }
             let loc = post_resp.header("location")
                 .ok_or_else(|| io_status("OCI POST upload 202 response missing Location header"))?;
-            let put_target = resolve_upload_location(loc, &self.ep, hex)?;
-            match send_http_once_deadline(&self.ep, "PUT", &put_target, &put_hdrs, data, deadline, self.cfg.max_response_bytes) {
+            let put_target = resolve_upload_location(loc, &self.ep, &uploads, hex)?;
+            match send_http_once_deadline_for(&self.ep, "OCI", "PUT", &put_target, &put_hdrs, data, deadline, self.cfg.max_response_bytes) {
                 Ok(r) if (200..=299).contains(&r.status) => return Ok(()),
                 Ok(r) if (500..=599).contains(&r.status) && can_retry => {
                     let err = io_status(format!("OCI PUT blob sha256:{hex} HTTP {}", r.status));
@@ -219,7 +239,7 @@ impl OciObjectStore {
         let resp = self.send_with_retry("GET", &self.blob_path(hex), None, None, &[])?;
         match resp.status {
             404 => Ok(None),
-            200..=299 => {
+            200 => {
                 let actual = hex32(&sha256_bytes(&resp.body));
                 if actual != hex {
                     return Err(PgError::corruption(format!("OCI blob sha256:{hex} SHA-256 mismatch (got sha256:{actual})")));
@@ -249,10 +269,17 @@ impl OciObjectStore {
         let resp = self.send_with_retry("GET", &self.manifest_path(), None, Some(OCI_MANIFEST_MEDIA_TYPE), &[])?;
         match resp.status {
             404 => Ok(None),
-            200..=299 => {
+            200 => {
+                let max_manifest_bytes = self.cfg.max_response_bytes.min(MAX_MANIFEST_BYTES);
+                if resp.body.len() > max_manifest_bytes {
+                    return Err(PgError::corruption(format!(
+                        "OCI manifest size {} exceeds cap {max_manifest_bytes}",
+                        resp.body.len()
+                    )));
+                }
                 let text = std::str::from_utf8(&resp.body)
                     .map_err(|e| PgError::corruption(format!("OCI manifest invalid UTF-8: {e}")))?;
-                let (hex, size) = parse_manifest_layer_descriptor(text, self.cfg.max_response_bytes)?;
+                let (hex, size) = parse_manifest_layer_descriptor(text, max_manifest_bytes)?;
                 let blob = self.get_blob(&hex)?
                     .ok_or_else(|| PgError::corruption(format!("OCI manifest references missing blob sha256:{hex}")))?;
                 if blob.len() as u64 != size {
@@ -268,7 +295,7 @@ impl OciObjectStore {
         let resp = self.send_with_retry("HEAD", &self.manifest_path(), None, Some(OCI_MANIFEST_MEDIA_TYPE), &[])?;
         match resp.status {
             404 => Ok(false),
-            200..=299 => Ok(true),
+            200 => Ok(true),
             code => Err(io_status(format!("OCI HEAD manifest {} HTTP {code}", self.cfg.tag))),
         }
     }
@@ -323,13 +350,46 @@ fn is_lower_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+fn is_valid_repo_segment(seg: &str) -> bool {
+    // OCI Distribution spec: [a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*
+    let b = seg.as_bytes();
+    let is_alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let mut i = 0usize;
+    if b.is_empty() || !is_alnum(b[0]) {
+        return false;
+    }
+    while i < b.len() {
+        while i < b.len() && is_alnum(b[i]) {
+            i += 1;
+        }
+        if i == b.len() {
+            return true;
+        }
+        match b[i] {
+            b'.' => i += 1,
+            b'_' => {
+                i += 1;
+                if i < b.len() && b[i] == b'_' {
+                    i += 1;
+                }
+            }
+            b'-' => {
+                while i < b.len() && b[i] == b'-' {
+                    i += 1;
+                }
+            }
+            _ => return false,
+        }
+        if i == b.len() || !is_alnum(b[i]) {
+            return false;
+        }
+    }
+    true
+}
+
 fn validate_repository(repo: &str) -> Result<()> {
     let ok = !repo.is_empty() && repo.len() <= 255 && !repo.starts_with('/') && !repo.ends_with('/')
-        && repo.split('/').all(|seg| {
-            !seg.is_empty() && seg != "." && seg != ".."
-                && seg.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                && seg.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
-        });
+        && repo.split('/').all(is_valid_repo_segment);
     if !ok { return Err(bad_param(format!("invalid OCI repository \"{repo}\""))); }
     Ok(())
 }
@@ -359,14 +419,20 @@ fn build_auth_header(auth: &OciAuth) -> Result<String> {
     }
 }
 
-fn resolve_upload_location(location: &str, ep: &ParsedEndpoint, hex: &str) -> Result<String> {
+/// Validate and resolve an OCI `POST 202` upload `Location` header.
+/// Fails closed on `https://` (`OCI-TLS`), cross-origin redirects, scheme-relative `//` URLs,
+/// backslashes, fragments, path traversal, paths outside `uploads_prefix`, and existing `digest=` params.
+fn resolve_upload_location(location: &str, ep: &ParsedEndpoint, uploads_prefix: &str, hex: &str) -> Result<String> {
     reject_ctrl_or_space(location, "OCI upload Location")?;
     if location.contains('#') { return Err(io_status("OCI upload Location must not contain fragment")); }
+    if location.contains('\\') { return Err(io_status("OCI upload Location must not contain backslash")); }
+    if location.starts_with("//") { return Err(io_status("OCI upload Location must not be scheme-relative")); }
     let pq = if location.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
         return Err(PgError::unimplemented("OCI-TLS", "OCI upload Location redirected to https://, which requires a TLS client stream"));
     } else if location.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
         let rest = &location[7..];
-        let (authority, pq) = rest.find('/').map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
+        let (authority, pq) = rest.find(['/', '?']).map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
+        if authority.is_empty() { return Err(io_status("invalid OCI upload Location authority")); }
         let loc_ep = parse_http_endpoint(&format!("http://{authority}"), "OCI", "OCI-TLS")?;
         if !loc_ep.host.eq_ignore_ascii_case(&ep.host) || loc_ep.port != ep.port {
             return Err(io_status("OCI upload Location redirected to a different origin"));
@@ -374,6 +440,18 @@ fn resolve_upload_location(location: &str, ep: &ParsedEndpoint, hex: &str) -> Re
         pq
     } else if location.starts_with('/') { location }
     else { return Err(io_status("invalid OCI upload Location header")); };
+    let (path, query) = pq.split_once('?').unwrap_or((pq, ""));
+    if !path.starts_with(uploads_prefix)
+        || path.contains("//")
+        || path.split('/').any(|seg| seg == "." || seg == "..")
+    {
+        return Err(io_status("OCI upload Location path escapes repository uploads prefix"));
+    }
+    if !query.is_empty()
+        && query.split('&').any(|kv| kv.split_once('=').map_or(kv, |(k, _)| k).eq_ignore_ascii_case("digest"))
+    {
+        return Err(io_status("OCI upload Location must not contain digest query parameter"));
+    }
     let sep = if pq.contains('?') { '&' } else { '?' };
     Ok(format!("{pq}{sep}digest=sha256:{hex}"))
 }
@@ -400,11 +478,17 @@ fn parse_manifest_layer_descriptor(json: &str, max_bytes: usize) -> Result<(Stri
     }
     let layers = obj.get("layers").and_then(JsonVal::as_array)
         .ok_or_else(|| PgError::corruption("OCI manifest missing layers array"))?;
+    let mut matched: Option<(String, u64)> = None;
     for layer in layers {
         let Some(lo) = layer.as_object() else { continue };
         let title_ok = lo.get("annotations").and_then(JsonVal::as_object)
             .and_then(|a| a.get(OCI_TITLE_ANNOTATION)).and_then(JsonVal::as_str) == Some(MANIFEST_KEY);
-        if !(title_ok || lo.get("mediaType").and_then(JsonVal::as_str) == Some(OCI_MANIFEST_LAYER_MEDIA_TYPE)) { continue; }
+        let mt_entry = lo.get("mediaType");
+        let mt_ok = mt_entry.and_then(JsonVal::as_str) == Some(OCI_MANIFEST_LAYER_MEDIA_TYPE);
+        if !(title_ok || mt_ok) { continue; }
+        if mt_entry.is_some() && !mt_ok {
+            return Err(PgError::corruption("unexpected OCI manifest layer mediaType"));
+        }
         let digest = lo.get("digest").and_then(JsonVal::as_str)
             .ok_or_else(|| PgError::corruption("OCI manifest layer missing digest"))?;
         let hex = digest.strip_prefix("sha256:").filter(|h| is_lower_sha256_hex(h))
@@ -414,9 +498,12 @@ fn parse_manifest_layer_descriptor(json: &str, max_bytes: usize) -> Result<(Stri
         if size > max_bytes as u64 {
             return Err(PgError::corruption(format!("OCI manifest blob size {size} exceeds cap {max_bytes}")));
         }
-        return Ok((hex.to_string(), size));
+        if matched.is_some() {
+            return Err(PgError::corruption("OCI manifest contains multiple matching manifest.json layers"));
+        }
+        matched = Some((hex.to_string(), size));
     }
-    Err(PgError::corruption("OCI manifest missing PGArbor manifest.json layer"))
+    matched.ok_or_else(|| PgError::corruption("OCI manifest missing PGArbor manifest.json layer"))
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -477,6 +564,9 @@ impl<'a> JsonParser<'a> {
         let start = self.pos;
         while self.peek().is_some_and(|b| b.is_ascii_digit()) { self.pos += 1; }
         let s = std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| PgError::corruption("invalid number in OCI JSON"))?;
+        if s.len() > 1 && s.starts_with('0') {
+            return Err(PgError::corruption("leading zero in OCI manifest JSON number"));
+        }
         s.parse::<u64>().map_err(|_| PgError::corruption("number overflow in OCI JSON"))
     }
     fn parse_object(&mut self, depth: usize) -> Result<JsonVal> {
@@ -489,7 +579,9 @@ impl<'a> JsonParser<'a> {
             let key = self.parse_string()?;
             self.skip_ws();
             self.expect(b':')?;
-            map.insert(key, self.parse_value(depth)?);
+            if map.insert(key, self.parse_value(depth)?).is_some() {
+                return Err(PgError::corruption("duplicate key in OCI manifest JSON"));
+            }
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
