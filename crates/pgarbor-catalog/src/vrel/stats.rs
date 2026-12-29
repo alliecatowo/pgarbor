@@ -1,13 +1,13 @@
 //! The `pg_stat_*` views of tables, indexes and functions, made of the cumulative statistics
 //! (`pgarbor_common::relstats`). System catalogs are not listed: what reads them is not counted.
-//! The `pg_statio_*` views of tables and indexes show the pages the scans of each asked for. TOAST values
-//! are stored with their rows, so their pages are those of the table. The views of sequences fail closed,
-//! as their reads are not counted (lease CAT-39, amendment pgarbor-catalog-07-statistics-fail-closed).
+//! The `pg_statio_*` views of tables, indexes and sequences show the pages the scans of each asked for.
+//! TOAST values are stored with their rows, so their pages are those of the table. Sequence counts default
+//! to 0 when uncollected.
 use pgarbor_common::relstats::{RelStats, TxnStats};
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, Result};
 
 use super::rowbuild::{d, RowBuilder};
-use super::{define_vrel, Row, ScanContext, ScanRequest, VirtualRelation};
+use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::relid;
 use crate::model::{Relation, RelKind};
 use crate::sysfuncs::stats::{collected, consistency};
@@ -28,9 +28,10 @@ enum View {
     XactTables,
     Functions,
     XactFunctions,
-    /// `pg_statio_*_tables` and `pg_statio_*_indexes`.
+    /// `pg_statio_*_tables`, `pg_statio_*_indexes`, and `pg_statio_*_sequences`.
     IoTables,
     IoIndexes,
+    IoSequences,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -213,6 +214,26 @@ impl Counted {
         }
         Ok(rows)
     }
+
+    fn sequence_rows(&self, ctx: &CatalogCallCtx, stats: &TxnStats) -> Result<Vec<Row>> {
+        let snap = ctx.env.snapshot();
+        let mut rows = Vec::new();
+        for seq in snap.data().sequences.values() {
+            let schema = snap.namespace(seq.namespace).map(|n| n.name.as_str()).unwrap_or_default();
+            if !self.lists(schema) {
+                continue;
+            }
+            let s = counts(stats, ctx, self.view, seq.oid)?;
+            let mut row = RowBuilder::new(self.schema()?);
+            row.set("relid", d::oid(seq.oid))
+                .set("schemaname", d::name(schema))
+                .set("relname", d::name(&seq.name))
+                .set("blks_read", d::int8(s.blocks_fetched - s.blocks_hit))
+                .set("blks_hit", d::int8(s.blocks_hit));
+            rows.push(row.finish()?);
+        }
+        Ok(rows)
+    }
 }
 
 impl VirtualRelation for Counted {
@@ -225,6 +246,9 @@ impl VirtualRelation for Counted {
         let stats = collected(&ctx)?;
         if matches!(self.view, View::Functions | View::XactFunctions) {
             return self.function_rows(&ctx, stats);
+        }
+        if self.view == View::IoSequences {
+            return self.sequence_rows(&ctx, stats);
         }
         let snap = ctx.env.snapshot();
         let mut rows = Vec::new();
@@ -294,24 +318,6 @@ impl VirtualRelation for Counted {
     }
 }
 
-define_vrel!(
-    /// Producer for `pg_statio_all_sequences`.
-    pub PgStatioAllSequences => relid::PG_STATIO_ALL_SEQUENCES; scan(self, _ctx, _req) {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-});
-
-define_vrel!(
-    /// Producer for `pg_statio_user_sequences`.
-    pub PgStatioUserSequences => relid::PG_STATIO_USER_SEQUENCES; scan(self, _ctx, _req) {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-});
-
-define_vrel!(
-    /// Producer for `pg_statio_sys_sequences`.
-    pub PgStatioSysSequences => relid::PG_STATIO_SYS_SEQUENCES; scan(self, _ctx, _req) {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-});
-
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &Counted { oid: relid::PG_STAT_ALL_TABLES, view: View::Tables, schemas: Schemas::All },
@@ -331,7 +337,75 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &Counted { oid: relid::PG_STATIO_ALL_INDEXES, view: View::IoIndexes, schemas: Schemas::All },
     &Counted { oid: relid::PG_STATIO_USER_INDEXES, view: View::IoIndexes, schemas: Schemas::User },
     &Counted { oid: relid::PG_STATIO_SYS_INDEXES, view: View::IoIndexes, schemas: Schemas::System },
-    &PgStatioAllSequences,
-    &PgStatioUserSequences,
-    &PgStatioSysSequences,
+    &Counted { oid: relid::PG_STATIO_ALL_SEQUENCES, view: View::IoSequences, schemas: Schemas::All },
+    &Counted { oid: relid::PG_STATIO_USER_SEQUENCES, view: View::IoSequences, schemas: Schemas::User },
+    &Counted { oid: relid::PG_STATIO_SYS_SEQUENCES, view: View::IoSequences, schemas: Schemas::System },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Persistence, Sequence};
+    use crate::session::{SequenceStateRow, SessionInfo, SettingRow};
+    use crate::testing;
+    use pgarbor_common::relstats::StatsStore;
+    use pgarbor_types::{Datum, IoConfig};
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    struct StatsSession(TxnStats);
+
+    impl SessionInfo for StatsSession {
+        fn statistics(&self) -> Option<&TxnStats> {
+            Some(&self.0)
+        }
+        fn settings(&self) -> Result<Vec<SettingRow>> {
+            Ok(Vec::new())
+        }
+        fn sequence_state(&self, _oid: Oid) -> Result<Option<SequenceStateRow>> {
+            Ok(None)
+        }
+    }
+
+    fn make_seq(oid: Oid, name: &str, namespace: Oid) -> Sequence {
+        Sequence {
+            oid, name: name.into(), namespace, owner: 10, persistence: Persistence::Permanent,
+            type_oid: 20, start: 1, increment: 1, min: 1, max: i64::MAX, cache: 1,
+            cycle: false, owned_by: None, identity: false, acl: None,
+        }
+    }
+
+    #[test]
+    fn statio_sequences_filters_schemas_and_defaults_counts() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let mut data = env.snapshot().data().clone();
+        data.sequences.insert(16384, make_seq(16384, "user_seq", crate::builtin::PUBLIC_NAMESPACE));
+        data.sequences.insert(16385, make_seq(16385, "sys_seq", crate::builtin::PG_CATALOG_NAMESPACE));
+        let snap = crate::snapshot::CatalogSnapshot::build(env.snapshot().version(), data)?;
+        let env = crate::CatalogEnv::with_default_path(snap);
+
+        let store = Arc::new(StatsStore::default());
+        let scope = (pgarbor_common::BranchId::default(), env.database());
+        let writer = TxnStats::new(Arc::clone(&store), scope);
+        let c = writer.reads(16384);
+        c.blocks_fetched.store(7, Ordering::Relaxed);
+        c.blocks_hit.store(5, Ordering::Relaxed);
+        writer.finish(true);
+
+        let session = StatsSession(TxnStats::new(store, scope));
+        let io = IoConfig::default();
+        let ctx = ScanContext { env: &env, session: &session, io_config: &io };
+        let req = ScanRequest::default();
+
+        let scan = |oid, schemas| Counted { oid, view: View::IoSequences, schemas }.scan(&ctx, &req);
+        let all = scan(relid::PG_STATIO_ALL_SEQUENCES, Schemas::All)?;
+        assert_eq!(all.len(), 2);
+        let user = scan(relid::PG_STATIO_USER_SEQUENCES, Schemas::User)?;
+        assert_eq!(user.len(), 1);
+        assert!(matches!(user[0].as_slice(), [Datum::Oid(16384), Datum::Text(s), Datum::Text(n), Datum::Int8(2), Datum::Int8(5)] if s == "public" && n == "user_seq"));
+        let sys = scan(relid::PG_STATIO_SYS_SEQUENCES, Schemas::System)?;
+        assert_eq!(sys.len(), 1);
+        assert!(matches!(sys[0].as_slice(), [Datum::Oid(16385), Datum::Text(s), Datum::Text(n), Datum::Int8(0), Datum::Int8(0)] if s == "pg_catalog" && n == "sys_seq"));
+        Ok(())
+    }
+}
