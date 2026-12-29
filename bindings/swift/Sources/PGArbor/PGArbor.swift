@@ -194,41 +194,67 @@ public final class PGArborClient: @unchecked Sendable {
                     }
                     return entry
                 }
-            let exts = (ProcessInfo.processInfo.environment["PATHEXT"] ?? ".EXE;.CMD;.BAT")
+            let rawExts = (ProcessInfo.processInfo.environment["PATHEXT"] ?? ".EXE;.CMD;.BAT")
                 .split(separator: ";")
-                .map(String.init)
+                .map { String($0).trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let exeExts = rawExts.filter { $0.lowercased() == ".exe" }
+            let orderedExts = (exeExts.isEmpty ? [".exe"] : exeExts) + rawExts.filter { $0.lowercased() != ".exe" }
             var found: URL?
+            var scriptFallback: URL?
             for dir in pathEntries where !dir.isEmpty {
-                let direct = URL(fileURLWithPath: dir).appendingPathComponent(binary)
-                if fm.isExecutableFile(atPath: direct.path) {
+                let dirURL = URL(fileURLWithPath: dir)
+                let direct = dirURL.appendingPathComponent(binary)
+                let directExt = direct.pathExtension.lowercased()
+                if directExt == "exe" && fm.isExecutableFile(atPath: direct.path) {
                     found = direct
                     break
                 }
-                for ext in exts {
-                    let withExt = URL(fileURLWithPath: dir).appendingPathComponent(binary + ext)
+                for ext in orderedExts {
+                    let withExt = dirURL.appendingPathComponent(binary + ext)
                     if fm.isExecutableFile(atPath: withExt.path) {
-                        found = withExt
-                        break
+                        let candidateExt = withExt.pathExtension.lowercased()
+                        if candidateExt == "cmd" || candidateExt == "bat" {
+                            if scriptFallback == nil {
+                                scriptFallback = withExt
+                            }
+                        } else {
+                            found = withExt
+                            break
+                        }
                     }
                 }
                 if found != nil {
                     break
                 }
+                if fm.isExecutableFile(atPath: direct.path) {
+                    if directExt == "cmd" || directExt == "bat" {
+                        if scriptFallback == nil {
+                            scriptFallback = direct
+                        }
+                    } else {
+                        found = direct
+                        break
+                    }
+                }
             }
-            guard let match = found else {
+            guard let match = found ?? scriptFallback else {
                 throw PGArborError(message: "could not locate executable '\(binary)' in PATH", exitCode: -1, stdout: "", stderr: "", sqlState: nil)
             }
             resolvedURL = match
         }
         let ext = resolvedURL.pathExtension.lowercased()
         if ext == "cmd" || ext == "bat" {
-            let comspec = ProcessInfo.processInfo.environment["COMSPEC"] ?? #"C:\Windows\System32\cmd.exe"#
-            process.executableURL = URL(fileURLWithPath: comspec)
-            process.arguments = ["/d", "/s", "/c", resolvedURL.path, "--json"] + args
-        } else {
-            process.executableURL = resolvedURL
-            process.arguments = ["--json"] + args
+            throw PGArborError(
+                message: "refusing to execute Windows batch script '\(resolvedURL.path)' via cmd.exe; specify a .exe binary directly",
+                exitCode: -1,
+                stdout: "",
+                stderr: "",
+                sqlState: nil
+            )
         }
+        process.executableURL = resolvedURL
+        process.arguments = ["--json"] + args
         #endif
 
         let outPipe = Pipe()

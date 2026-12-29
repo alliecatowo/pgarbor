@@ -6,8 +6,10 @@ import subprocess
 import sys
 import unittest
 
+from unittest import mock
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from pgarbor_container import DEFAULT_IMAGE, PGArborContainer, _parse_docker_port  # noqa: E402
+from pgarbor_container import DEFAULT_IMAGE, PGArborContainer, _default_probe_tcp, _parse_docker_port  # noqa: E402
 
 
 class FakeDocker:
@@ -133,6 +135,22 @@ class TestPGArborContainer(unittest.TestCase):
         run_cmd2, _ = docker2.calls[0]
         p_idx2 = run_cmd2.index("-p")
         self.assertEqual(run_cmd2[p_idx2 + 1], "[::1]::5432")
+
+    def test_pre_bracketed_ipv6_host_and_tcp_probe_unbracket(self) -> None:
+        docker = FakeDocker()
+        pg = PGArborContainer(host="[::1]", host_port=15432, runner=docker, probe_tcp=lambda *_: True)
+        with pg:
+            self.assertEqual(pg.get_connection_url(), "postgresql://postgres@[::1]:15432/postgres")
+        run_cmd, _ = docker.calls[0]
+        p_idx = run_cmd.index("-p")
+        self.assertEqual(run_cmd[p_idx + 1], "[::1]:15432:5432")
+
+        fake_conn = mock.MagicMock()
+        fake_conn.__enter__.return_value = fake_conn
+        fake_conn.__exit__.return_value = False
+        with mock.patch("pgarbor_container.socket.create_connection", return_value=fake_conn) as mock_conn:
+            self.assertTrue(_default_probe_tcp("[::1]", 15432, 0.25))
+            mock_conn.assert_called_once_with(("::1", 15432), timeout=0.25)
 
     def test_ephemeral_branch_preserves_user_exception_when_delete_fails(self) -> None:
         class FailingDeleteDocker(FakeDocker):

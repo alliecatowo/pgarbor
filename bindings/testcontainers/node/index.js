@@ -69,9 +69,14 @@ function defaultExecFile(bin, args, opts) {
   });
 }
 
+function formatHostSpec(host) {
+  return host.includes(':') && !(host.startsWith('[') && host.endsWith(']')) ? `[${host}]` : host;
+}
+
 function defaultProbeTcp(host, port, timeoutMs) {
+  const probeHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
   return new Promise((resolve) => {
-    const socket = net.createConnection({ host, port });
+    const socket = net.createConnection({ host: probeHost, port });
     let settled = false;
     const finish = (ok) => {
       if (settled) return;
@@ -133,7 +138,7 @@ class PGArborContainer {
     if (this.remove) args.push('--rm');
     if (this.name) args.push('--name', this.name);
 
-    const hostSpec = this.host.includes(':') && !this.host.startsWith('[') ? `[${this.host}]` : this.host;
+    const hostSpec = formatHostSpec(this.host);
     const publish = this.hostPort
       ? `${hostSpec}:${this.hostPort}:${this.port}`
       : `${hostSpec}::${this.port}`;
@@ -254,7 +259,7 @@ class PGArborContainer {
       validateBranchName(branch);
       dbPart = `${dbPart}%40${encodeURIComponent(branch)}`;
     }
-    const hostSpec = this.host.includes(':') && !this.host.startsWith('[') ? `[${this.host}]` : this.host;
+    const hostSpec = formatHostSpec(this.host);
     let url = `${scheme}://${auth}@${hostSpec}:${port}/${dbPart}`;
     if (opts.query && Object.keys(opts.query).length > 0) {
       url += `?${new URLSearchParams(opts.query).toString()}`;
@@ -324,4 +329,4 @@ if (typeof Symbol.asyncDispose === 'symbol') {
   };
 }
 
-module.exports = { PGArborContainer, DEFAULT_IMAGE, parseDockerPort };
+module.exports = { PGArborContainer, DEFAULT_IMAGE, parseDockerPort, defaultProbeTcp };

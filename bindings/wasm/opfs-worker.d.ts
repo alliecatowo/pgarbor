@@ -17,6 +17,11 @@ export interface DbChangeMessage {
   reason: string;
 }
 
+export type LockTimeoutHandler<R = unknown> = (
+  err: LockTimeoutError,
+  ctx: { mode: 'exclusive' | 'shared'; operation: string },
+) => R | Promise<R>;
+
 export interface OpfsCoordinatorOptions {
   fileName?: string;
   lockName?: string;
@@ -27,7 +32,7 @@ export interface OpfsCoordinatorOptions {
   storage?: StorageManagerLike | null;
   BroadcastChannel?: BroadcastChannelConstructorLike | null;
   onChange?: ((msg: DbChangeMessage) => void) | null;
-  onLockTimeout?: ((err: LockTimeoutError, ctx: { mode: 'exclusive' | 'shared'; operation: string }) => unknown) | null;
+  onLockTimeout?: LockTimeoutHandler<unknown> | null;
   now?: () => number;
 }
 
@@ -97,7 +102,12 @@ export class OpfsCoordinator {
   withLock<T, R = unknown>(
     mode: 'exclusive' | 'shared',
     fn: () => Promise<T> | T,
-    options: { operation?: string; timeoutMs?: number; onTimeout: (err: LockTimeoutError, ctx: { mode: 'exclusive' | 'shared'; operation: string }) => R | Promise<R> },
+    options: { operation?: string; timeoutMs?: number; onTimeout: LockTimeoutHandler<R> },
+  ): Promise<T | R>;
+  withLock<T, R = unknown>(
+    mode: 'exclusive' | 'shared',
+    fn: () => Promise<T> | T,
+    options?: { operation?: string; timeoutMs?: number; onTimeout?: LockTimeoutHandler<R> | null },
   ): Promise<T | R>;
   withExclusiveLock<T>(
     fn: () => Promise<T> | T,
@@ -105,7 +115,11 @@ export class OpfsCoordinator {
   ): Promise<T>;
   withExclusiveLock<T, R = unknown>(
     fn: () => Promise<T> | T,
-    options: { operation?: string; timeoutMs?: number; onTimeout: (err: LockTimeoutError, ctx: { mode: 'exclusive' | 'shared'; operation: string }) => R | Promise<R> },
+    options: { operation?: string; timeoutMs?: number; onTimeout: LockTimeoutHandler<R> },
+  ): Promise<T | R>;
+  withExclusiveLock<T, R = unknown>(
+    fn: () => Promise<T> | T,
+    options?: { operation?: string; timeoutMs?: number; onTimeout?: LockTimeoutHandler<R> | null },
   ): Promise<T | R>;
   withSharedLock<T>(
     fn: () => Promise<T> | T,
@@ -113,14 +127,26 @@ export class OpfsCoordinator {
   ): Promise<T>;
   withSharedLock<T, R = unknown>(
     fn: () => Promise<T> | T,
-    options: { operation?: string; timeoutMs?: number; onTimeout: (err: LockTimeoutError, ctx: { mode: 'exclusive' | 'shared'; operation: string }) => R | Promise<R> },
+    options: { operation?: string; timeoutMs?: number; onTimeout: LockTimeoutHandler<R> },
+  ): Promise<T | R>;
+  withSharedLock<T, R = unknown>(
+    fn: () => Promise<T> | T,
+    options?: { operation?: string; timeoutMs?: number; onTimeout?: LockTimeoutHandler<R> | null },
   ): Promise<T | R>;
   readBytes(): Promise<Uint8Array | null>;
   writeBytes(bytes: Uint8Array | ArrayBuffer | ArrayBufferView, reason?: string): Promise<{ version: number; persistent: boolean; bytesWritten: number }>;
   transact<T>(
     updater: (current: Uint8Array | null) => Promise<{ bytes?: Uint8Array | null; result?: T; reason?: string } | void | undefined> | { bytes?: Uint8Array | null; result?: T; reason?: string } | void | undefined,
-    options?: { operation?: string; timeoutMs?: number; onTimeout?: OpfsCoordinatorOptions['onLockTimeout'] },
+    options?: { operation?: string; timeoutMs?: number; onTimeout?: null },
   ): Promise<{ result: T | undefined; version: number; persistent: boolean }>;
+  transact<T, R = unknown>(
+    updater: (current: Uint8Array | null) => Promise<{ bytes?: Uint8Array | null; result?: T; reason?: string } | void | undefined> | { bytes?: Uint8Array | null; result?: T; reason?: string } | void | undefined,
+    options: { operation?: string; timeoutMs?: number; onTimeout: LockTimeoutHandler<R> },
+  ): Promise<{ result: T | undefined; version: number; persistent: boolean } | R>;
+  transact<T, R = unknown>(
+    updater: (current: Uint8Array | null) => Promise<{ bytes?: Uint8Array | null; result?: T; reason?: string } | void | undefined> | { bytes?: Uint8Array | null; result?: T; reason?: string } | void | undefined,
+    options?: { operation?: string; timeoutMs?: number; onTimeout?: LockTimeoutHandler<R> | null },
+  ): Promise<{ result: T | undefined; version: number; persistent: boolean } | R>;
   deleteFile(): Promise<{ version: number; persistent: boolean }>;
   status(): { fileName: string; lockName: string; channelName: string; tabId: string; version: number; stale: boolean; persistent: boolean };
   close(): void;
