@@ -40,6 +40,7 @@ type Member = {
   teamName: string;
   orgName: string;
   manager: number;
+  person: string | null;
   accepted: number;
   owner: string;
   recipient: string;
@@ -203,6 +204,13 @@ export function CloudTeams({
         {label}
       </Button>
     );
+  }
+  const people = new Map<string, Member[]>();
+  for (const member of directory?.members ?? []) {
+    if (!member.manager || !member.person) continue;
+    const entries = people.get(member.person) ?? [];
+    entries.push(member);
+    people.set(member.person, entries);
   }
   const editors = directory
     ? directory.members.filter((m) => m.manager && m.editor).length
@@ -417,6 +425,77 @@ export function CloudTeams({
                         SSO setup guide
                       </Link>
                     </details>
+                    {people.size > 0 && (
+                      <details className="min-w-0 rounded-lg border px-3 py-2">
+                        <summary className="cursor-pointer font-medium">
+                          People & access ({people.size})
+                        </summary>
+                        <p className="my-2 text-xs text-muted-foreground">
+                          Across all teams in {org.name}. Refresh teams to check
+                          recent changes.
+                        </p>
+                        {Array.from(people)
+                          .sort(([, a], [, b]) =>
+                            a[0].recipient.localeCompare(b[0].recipient),
+                          )
+                          .map(([person, entries]) => (
+                            <section
+                              key={person}
+                              className="grid min-w-0 gap-2 border-t py-3 break-all"
+                            >
+                              <strong>{entries[0].recipient}</strong>
+                              <ul className="grid gap-2 text-xs">
+                                {entries.map((m) => (
+                                  <li key={m.id}>
+                                    <span className="font-medium">
+                                      {m.teamName}
+                                    </span>{" "}
+                                    ·{" "}
+                                    {!m.accepted
+                                      ? "Invitation pending"
+                                      : m.editor
+                                        ? "Editor · " + m.liveName
+                                        : m.project
+                                          ? "Shared save " +
+                                            m.revision +
+                                            " · " +
+                                            m.project
+                                          : "Member"}
+                                    {(m.editorExpires || m.expires) && (
+                                      <span className="block text-muted-foreground">
+                                        Until{" "}
+                                        {new Date(
+                                          (m.editorExpires ?? m.expires!) *
+                                            1000,
+                                        ).toLocaleString()}
+                                      </span>
+                                    )}
+                                    {directory.reviews
+                                      .filter((r) => r.member === m.id)
+                                      .map((r) => (
+                                        <span key={r.id} className="block">
+                                          Review · {r.name} · r{r.revision} ·
+                                          until{" "}
+                                          {new Date(
+                                            r.expires * 1000,
+                                          ).toLocaleString()}
+                                        </span>
+                                      ))}
+                                  </li>
+                                ))}
+                              </ul>
+                              <div>
+                                {remove(
+                                  "Remove from all teams",
+                                  `Remove ${entries[0].recipient} from every team in ${org.name}? This cancels invitations and ends shared saves, editor access and preview reviews, including feedback. Downloaded copies and their account remain.`,
+                                  person,
+                                  "remove-person",
+                                )}
+                              </div>
+                            </section>
+                          ))}
+                      </details>
+                    )}
                     {directory.teams.length < 5 &&
                       entry("Team name", "Create team", "team", org.id)}
                   </div>
@@ -444,7 +523,7 @@ export function CloudTeams({
                               <small>{m.accepted ? "Member" : "Invited"}</small>
                               {remove(
                                 "Remove",
-                                "Remove this person and end their access?",
+                                "Remove this person from this team? Access through other teams stays active.",
                                 m.id,
                               )}
                             </div>

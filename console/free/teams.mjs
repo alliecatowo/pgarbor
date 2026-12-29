@@ -21,12 +21,14 @@ export async function teams(request, env, actor, auth, workplace) {
       sql(
         `SELECT m.id,m.accepted,t.id team,t.name teamName,o.name orgName,
      u.name owner,r.name recipient,o.owner=? manager,w.name project,w.revision,
+     CASE WHEN o.owner=? THEN min(m.id) OVER (PARTITION BY o.id,m.recipient) END person,
      CASE WHEN w.owner IS NOT NULL THEN m.expires END expires,
      e.id editor,e.expires editorExpires,live.name liveName,live.revision liveRevision
      ${joins} ${visible}
      LEFT JOIN active_editor e ON e.member=m.id
      LEFT JOIN workspace live ON live.owner=e.owner
      WHERE o.owner=? OR m.recipient=? ORDER BY o.name,t.name,r.name`,
+        actor,
         actor,
         actor,
         actor,
@@ -144,6 +146,19 @@ export async function teams(request, env, actor, auth, workplace) {
     );
   const managed =
     "team IN (SELECT t.id FROM cloud_team t JOIN cloud_org o ON o.id=t.org WHERE o.owner=?)";
+  // Resolve a current membership, never a display name or browser-supplied user ID.
+  // Both the anchor and every deleted row must belong to the acting owner.
+  if (action === "remove-person")
+    return change(
+      sql(
+        `DELETE FROM team_member WHERE ${managed} AND recipient=(
+        SELECT recipient FROM team_member WHERE id=? AND ${managed}
+      )`,
+        actor,
+        target,
+        actor,
+      ),
+    );
   if (action === "remove")
     return change(
       sql(
