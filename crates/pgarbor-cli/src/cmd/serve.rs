@@ -281,6 +281,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     let metrics_port = crate::serve_runtime::parse_metrics_port_env()?;
     let audit_log = crate::serve_runtime::open_audit_log_env()?;
     let limits = crate::serve_runtime::parse_pool_and_quota_env(max_connections)?;
+    let online_gc = crate::serve_runtime::parse_online_gc_env()?;
     let metrics_registry = metrics_port.map(|_| std::sync::Arc::new(pgarbor_wire::metrics::MetricsRegistry::new()));
     cfg.metrics = metrics_registry.clone();
     cfg.audit_log = audit_log.clone();
@@ -423,28 +424,15 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             ..pgarbor_wire::audit_log::AuditEvent::default()
         });
     }
-    if let Some(ref pool) = limits.pool {
-        ctx.info(&format!("pgarbor: pooler configured: mode={}, size={}", pool.mode, pool.max_backends));
-    }
-    if let Some(bytes) = limits.quota.max_delta_bytes {
-        ctx.info(&format!("pgarbor: branch disk-delta quota: {bytes} bytes"));
-    }
-    if let Some(ttl) = limits.quota.idle_ttl {
-        ctx.info(&format!("pgarbor: branch idle TTL: {}s", ttl.as_secs()));
-    }
-    if limits.quota.idle_ttl.is_some() {
-        limits.activity_tracker.touch(&server.config().branch, crate::humanize::now_unix_ms());
-    }
-    let sweep_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sweep_thread = (!opts.read_only).then(|| {
-        crate::serve_runtime::spawn_branch_sweep(
-            &db,
-            server.handle(),
-            std::sync::Arc::clone(&sweep_stop),
-            limits.activity_tracker.clone(),
-            limits.quota.clone(),
-        )
-    }).flatten();
+    let (sweep_stop, sweep_thread, reclaim_worker) = crate::serve_runtime::start_runtime_workers(
+        ctx,
+        &db,
+        opts.read_only,
+        &server.config().branch,
+        server.handle(),
+        &limits,
+        online_gc.as_ref(),
+    );
     struct SighupReloadGuard(bool);
     impl Drop for SighupReloadGuard {
         fn drop(&mut self) {
@@ -495,6 +483,9 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         if stop { closing.set(server.connection_count()); }
         stop
     });
+    if let Some(w) = reclaim_worker {
+        w.stop();
+    }
     sweep_stop.store(true, std::sync::atomic::Ordering::Release);
     if let Some(t) = sweep_thread {
         let _ = t.join();
