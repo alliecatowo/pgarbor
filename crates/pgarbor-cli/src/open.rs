@@ -394,10 +394,41 @@ impl pgarbor_storage::FileIo for ReadOnlyWalFile {
     }
 }
 
-/// Peek `PGAWAL02` ring metadata from `wal_path` read-only without following symlinks.
-pub(crate) fn inspect_wal_ring_meta_readonly(
-    wal_path: &Path,
-) -> Option<pgarbor_storage::wal::WalRingMeta> {
+#[derive(Debug)]
+enum WalOpenError {
+    NotRegular,
+    Open(std::io::Error),
+    Inspect(std::io::Error),
+}
+
+#[cfg(unix)]
+fn is_symlink_open_error(err: &std::io::Error) -> bool {
+    match err.raw_os_error() {
+        Some(libc::ELOOP) => true,
+        #[cfg(any(
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        Some(libc::EMLINK) => true,
+        _ => false,
+    }
+}
+
+/// Safely open `wal_path` read-only without following symlinks or accepting non-regular files.
+fn open_wal_readonly(wal_path: &Path) -> Result<Option<std::fs::File>, WalOpenError> {
+    #[cfg(not(unix))]
+    {
+        let meta = match std::fs::symlink_metadata(wal_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(WalOpenError::Inspect(e)),
+            Ok(m) => m,
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(WalOpenError::NotRegular);
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -405,10 +436,28 @@ pub(crate) fn inspect_wal_ring_meta_readonly(
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = opts.open(wal_path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+    let file = match opts.open(wal_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if is_symlink_open_error(&e) => return Err(WalOpenError::NotRegular),
+        Err(e) => return Err(WalOpenError::Open(e)),
+        Ok(f) => f,
+    };
+    match file.metadata() {
+        Err(e) => Err(WalOpenError::Inspect(e)),
+        Ok(m) if !m.is_file() => Err(WalOpenError::NotRegular),
+        Ok(_) => Ok(Some(file)),
     }
+}
+
+/// Peek `PGAWAL02` ring metadata from `wal_path` read-only without following symlinks.
+pub(crate) fn inspect_wal_ring_meta_readonly(
+    wal_path: &Path,
+) -> Option<pgarbor_storage::wal::WalRingMeta> {
+    let file = match open_wal_readonly(wal_path) {
+        Ok(Some(f)) => f,
+        Ok(None) | Err(_) => return None,
+    };
     pgarbor_storage::wal::peek_wal_ring_meta(&ReadOnlyWalFile(file), wal_path)
         .ok()
         .flatten()
@@ -417,45 +466,28 @@ pub(crate) fn inspect_wal_ring_meta_readonly(
 /// Inspect `<path>.wal` read-only against `container`'s superblock and `page_generation`.
 pub(crate) fn inspect_wal_sidecar(path: &Path, container: &Container) -> WalSidecarStatus {
     let wal_path = pgarbor_storage::wal::wal_path_for(path);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = match opts.open(&wal_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return WalSidecarStatus::Absent,
-        #[cfg(unix)]
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+    let file = match open_wal_readonly(&wal_path) {
+        Ok(None) => return WalSidecarStatus::Absent,
+        Ok(Some(f)) => f,
+        Err(WalOpenError::NotRegular) => {
             return WalSidecarStatus::Error {
                 wal_path,
                 message: "micro-WAL path is not a regular file".to_string(),
             };
         }
-        Err(e) => {
+        Err(WalOpenError::Open(e)) => {
             return WalSidecarStatus::Error {
                 wal_path,
                 message: format!("could not open micro-WAL: {e}"),
             };
         }
-        Ok(f) => f,
-    };
-    match file.metadata() {
-        Err(e) => {
+        Err(WalOpenError::Inspect(e)) => {
             return WalSidecarStatus::Error {
                 wal_path,
                 message: format!("could not inspect micro-WAL: {e}"),
             };
         }
-        Ok(m) if !m.is_file() => {
-            return WalSidecarStatus::Error {
-                wal_path,
-                message: "micro-WAL path is not a regular file".to_string(),
-            };
-        }
-        Ok(_) => {}
-    }
+    };
     let page_gen = match read_container_page_generation(container) {
         Ok(g) => g,
         Err(e) => {

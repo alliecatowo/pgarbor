@@ -403,44 +403,243 @@ fn is_disallowed_cycle_kw(w: &str) -> bool {
     )
 }
 
+fn is_radix_body(s: &str, valid_digit: impl Fn(u8) -> bool) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut k = 0;
+    let mut saw_digit = false;
+    while k < bytes.len() {
+        if bytes[k] == b'_' {
+            k += 1;
+            if k >= bytes.len() || !valid_digit(bytes[k]) {
+                return false;
+            }
+            saw_digit = true;
+            k += 1;
+        } else if valid_digit(bytes[k]) {
+            saw_digit = true;
+            k += 1;
+        } else {
+            return false;
+        }
+    }
+    saw_digit
+}
+
+fn is_dec_body(s: &str, allow_leading_underscore: bool) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut k = usize::from(allow_leading_underscore && bytes[0] == b'_');
+    let mut saw_digit = false;
+    let mut prev_underscore = false;
+    while k < bytes.len() {
+        let b = bytes[k];
+        if b.is_ascii_digit() {
+            saw_digit = true;
+            prev_underscore = false;
+            k += 1;
+        } else if b == b'_' && saw_digit && !prev_underscore {
+            prev_underscore = true;
+            k += 1;
+        } else {
+            return false;
+        }
+    }
+    saw_digit && !prev_underscore
+}
+
+/// Consume adjacent decimal digits with optional PG16+ underscores (`digit(_?digit)*`).
+/// Returns `(next_index, saw_digit, exponent_tail_if_E_word_consumed)`.
+fn consume_dec_run(tokens: &[Tok], mut i: usize) -> Option<(usize, bool, Option<String>)> {
+    let mut saw_digit = false;
+    let mut prev_end: Option<usize> = None;
+    while let Some(t) = tokens.get(i) {
+        if prev_end.is_some_and(|pe| pe != t.start) {
+            break;
+        }
+        if is_digit_tok(t) {
+            saw_digit = true;
+            prev_end = Some(t.end);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if let Some(t) = tokens.get(i)
+        && prev_end.is_some_and(|pe| pe == t.start)
+        && let TokKind::Word(w) = &t.kind
+    {
+        if let Some((before, after)) = w.split_once('E') {
+            if !before.is_empty() && (!saw_digit || !is_dec_body(before, true)) {
+                return None;
+            }
+            return Some((i + 1, saw_digit, Some(after.to_string())));
+        } else if w.starts_with('_') {
+            if !saw_digit || !is_dec_body(w, true) {
+                return None;
+            }
+            return Some((i + 1, true, None));
+        }
+    }
+    Some((i, saw_digit, None))
+}
+
 fn parse_cycle_number(tokens: &[Tok], mut i: usize) -> Option<usize> {
     if tokens.get(i).is_some_and(|t| is_other_char(t, '+') || is_other_char(t, '-')) {
         i += 1;
     }
-    let mut saw_digit = false;
-    while tokens.get(i).is_some_and(is_digit_tok) {
-        saw_digit = true;
-        i += 1;
+    // PG16+ hex/octal/binary integer literals: 0x..., 0o..., 0b...
+    if tokens.get(i).is_some_and(|t| is_other_char(t, '0'))
+        && let Some(next) = tokens.get(i + 1)
+        && tokens[i].end == next.start
+        && let TokKind::Word(w) = &next.kind
+    {
+        let base_ok = match w.as_bytes().first().copied() {
+            Some(b'X') => Some(is_radix_body(&w[1..], |b| b.is_ascii_hexdigit())),
+            Some(b'O') => Some(is_radix_body(&w[1..], |b| matches!(b, b'0'..=b'7'))),
+            Some(b'B') => Some(is_radix_body(&w[1..], |b| matches!(b, b'0' | b'1'))),
+            _ => None,
+        };
+        if let Some(ok) = base_ok {
+            return ok.then_some(i + 2);
+        }
     }
-    if tokens.get(i).is_some_and(|t| t.kind == TokKind::Dot) {
+    let (next_i, mut saw_digit, mut exp_tail) = consume_dec_run(tokens, i)?;
+    i = next_i;
+    if exp_tail.is_none()
+        && tokens.get(i).is_some_and(|t| t.kind == TokKind::Dot)
+        && (i == 0 || !saw_digit || tokens[i - 1].end == tokens[i].start)
+    {
+        let dot_end = tokens[i].end;
+        let next_adj = tokens.get(i + 1).is_some_and(|t| t.start == dot_end);
         i += 1;
-        while tokens.get(i).is_some_and(is_digit_tok) {
-            saw_digit = true;
-            i += 1;
+        if next_adj {
+            if let Some(TokKind::Word(w)) = tokens.get(i).map(|t| &t.kind)
+                && let Some(after) = w.strip_prefix('E')
+            {
+                if !saw_digit {
+                    return None;
+                }
+                i += 1;
+                exp_tail = Some(after.to_string());
+            } else {
+                let (frac_i, frac_digit, frac_exp) = consume_dec_run(tokens, i)?;
+                saw_digit |= frac_digit;
+                i = frac_i;
+                exp_tail = frac_exp;
+            }
         }
     }
     if !saw_digit {
         return None;
     }
-    if let Some(TokKind::Word(w)) = tokens.get(i).map(|t| &t.kind) {
-        if w == "E" {
-            let mut j = i + 1;
-            if tokens.get(j).is_some_and(|t| is_other_char(t, '+') || is_other_char(t, '-')) {
-                j += 1;
-            }
-            let exp_start = j;
-            while tokens.get(j).is_some_and(is_digit_tok) {
-                j += 1;
-            }
-            if j == exp_start {
+    if let Some(after_e) = exp_tail {
+        if after_e.is_empty() {
+            let e_end = tokens[i - 1].end;
+            if !tokens.get(i).is_some_and(|t| t.start == e_end) {
                 return None;
             }
-            i = j;
-        } else if w.starts_with('E') && w[1..].bytes().all(|b| b.is_ascii_digit()) {
-            i += 1;
+            if tokens.get(i).is_some_and(|t| is_other_char(t, '+') || is_other_char(t, '-')) {
+                let sign_end = tokens[i].end;
+                i += 1;
+                if !tokens.get(i).is_some_and(|t| t.start == sign_end) {
+                    return None;
+                }
+            }
+            let (exp_i, exp_digit, more_exp) = consume_dec_run(tokens, i)?;
+            if !exp_digit || more_exp.is_some() {
+                return None;
+            }
+            i = exp_i;
+        } else if !is_dec_body(&after_e, false) {
+            return None;
         }
     }
     Some(i)
+}
+
+fn skip_cycle_typmod(tokens: &[Tok], i: usize) -> Option<usize> {
+    if !tokens.get(i).is_some_and(|t| t.kind == TokKind::LParen) {
+        return None;
+    }
+    let mut j = i + 1;
+    let mut saw_digit = false;
+    while j < tokens.len() && tokens[j].kind != TokKind::RParen {
+        if is_digit_tok(&tokens[j]) {
+            saw_digit = true;
+            j += 1;
+        } else if tokens[j].kind == TokKind::Comma && saw_digit {
+            j += 1;
+        } else {
+            return None;
+        }
+    }
+    if !saw_digit || !tokens.get(j).is_some_and(|t| t.kind == TokKind::RParen) {
+        return None;
+    }
+    Some(j + 1)
+}
+
+fn skip_cycle_interval_qualifier(tokens: &[Tok], i: usize) -> Option<usize> {
+    let w = match tokens.get(i).map(|t| &t.kind) {
+        Some(TokKind::Word(w)) => w.as_str(),
+        _ => return None,
+    };
+    let parse_second = |idx: usize| -> Option<usize> {
+        if !tokens.get(idx).is_some_and(|t| t.is_kw("SECOND")) {
+            return None;
+        }
+        if tokens.get(idx + 1).is_some_and(|t| t.kind == TokKind::LParen) {
+            skip_cycle_typmod(tokens, idx + 1)
+        } else {
+            Some(idx + 1)
+        }
+    };
+    match w {
+        "YEAR" => {
+            if tokens.get(i + 1).is_some_and(|t| t.is_kw("TO")) {
+                tokens.get(i + 2).is_some_and(|t| t.is_kw("MONTH")).then_some(i + 3)
+            } else {
+                Some(i + 1)
+            }
+        }
+        "MONTH" => Some(i + 1),
+        "DAY" => {
+            if tokens.get(i + 1).is_some_and(|t| t.is_kw("TO")) {
+                if tokens.get(i + 2).is_some_and(|t| t.is_kw("HOUR") || t.is_kw("MINUTE")) {
+                    Some(i + 3)
+                } else {
+                    parse_second(i + 2)
+                }
+            } else {
+                Some(i + 1)
+            }
+        }
+        "HOUR" => {
+            if tokens.get(i + 1).is_some_and(|t| t.is_kw("TO")) {
+                if tokens.get(i + 2).is_some_and(|t| t.is_kw("MINUTE")) {
+                    Some(i + 3)
+                } else {
+                    parse_second(i + 2)
+                }
+            } else {
+                Some(i + 1)
+            }
+        }
+        "MINUTE" => {
+            if tokens.get(i + 1).is_some_and(|t| t.is_kw("TO")) {
+                parse_second(i + 2)
+            } else {
+                Some(i + 1)
+            }
+        }
+        "SECOND" => parse_second(i),
+        _ => None,
+    }
 }
 
 fn parse_cycle_type_name(tokens: &[Tok], mut i: usize) -> Option<usize> {
@@ -458,6 +657,12 @@ fn parse_cycle_type_name(tokens: &[Tok], mut i: usize) -> Option<usize> {
         }
         i += 2;
     }
+    let is_interval = tokens.get(i - 1).is_some_and(|t| t.is_kw("INTERVAL"));
+    let mut saw_typmod = false;
+    if tokens.get(i).is_some_and(|t| t.kind == TokKind::LParen) {
+        i = skip_cycle_typmod(tokens, i)?;
+        saw_typmod = true;
+    }
     while let Some(TokKind::Word(w)) = tokens.get(i).map(|t| &t.kind) {
         if matches!(w.as_str(), "PRECISION" | "VARYING" | "CHARACTER" | "CHAR" | "INT" | "INTEGER" | "DOUBLE") {
             i += 1;
@@ -470,23 +675,15 @@ fn parse_cycle_type_name(tokens: &[Tok], mut i: usize) -> Option<usize> {
             break;
         }
     }
-    if tokens.get(i).is_some_and(|t| t.kind == TokKind::LParen) {
-        let mut j = i + 1;
-        let mut saw_digit = false;
-        while j < tokens.len() && tokens[j].kind != TokKind::RParen {
-            if is_digit_tok(&tokens[j]) {
-                saw_digit = true;
-                j += 1;
-            } else if tokens[j].kind == TokKind::Comma && saw_digit {
-                j += 1;
-            } else {
-                return None;
-            }
-        }
-        if !saw_digit || !tokens.get(j).is_some_and(|t| t.kind == TokKind::RParen) {
-            return None;
-        }
-        i = j + 1;
+    if !saw_typmod
+        && is_interval
+        && let Some(after) = skip_cycle_interval_qualifier(tokens, i)
+    {
+        i = after;
+        saw_typmod = true;
+    }
+    if !saw_typmod && tokens.get(i).is_some_and(|t| t.kind == TokKind::LParen) {
+        i = skip_cycle_typmod(tokens, i)?;
     }
     while tokens.get(i).is_some_and(|t| is_other_char(t, '[')) {
         let mut j = i + 1;
@@ -499,6 +696,31 @@ fn parse_cycle_type_name(tokens: &[Tok], mut i: usize) -> Option<usize> {
         i = j + 1;
     }
     Some(i)
+}
+
+fn parse_cycle_array_body(tokens: &[Tok], i: usize, depth: usize) -> Option<usize> {
+    if depth >= MAX_CYCLE_CONST_DEPTH || !tokens.get(i).is_some_and(|t| is_other_char(t, '[')) {
+        return None;
+    }
+    let mut j = i + 1;
+    if !tokens.get(j).is_some_and(|t| is_other_char(t, ']')) {
+        loop {
+            j = if tokens.get(j).is_some_and(|t| is_other_char(t, '[')) {
+                parse_cycle_array_body(tokens, j, depth + 1)?
+            } else {
+                parse_cycle_const_expr(tokens, j, depth + 1)?
+            };
+            if tokens.get(j).is_some_and(|t| t.kind == TokKind::Comma) {
+                j += 1;
+                continue;
+            }
+            break;
+        }
+    }
+    if !tokens.get(j).is_some_and(|t| is_other_char(t, ']')) {
+        return None;
+    }
+    Some(j + 1)
 }
 
 fn cycle_const_binop_end(tokens: &[Tok], i: usize) -> Option<usize> {
@@ -518,31 +740,21 @@ fn parse_cycle_const_expr(tokens: &[Tok], i: usize, depth: usize) -> Option<usiz
         TokKind::StringLit(_) | TokKind::EscStringLit => i + 1,
         TokKind::Word(w) if matches!(w.as_str(), "NULL" | "TRUE" | "FALSE") => i + 1,
         TokKind::Word(w) if w == "ARRAY" && tokens.get(i + 1).is_some_and(|t| is_other_char(t, '[')) => {
-            if depth == MAX_CYCLE_CONST_DEPTH {
-                return None;
-            }
-            let mut j = i + 2;
-            if !tokens.get(j).is_some_and(|t| is_other_char(t, ']')) {
-                loop {
-                    j = parse_cycle_const_expr(tokens, j, depth + 1)?;
-                    if tokens.get(j).is_some_and(|t| t.kind == TokKind::Comma) {
-                        j += 1;
-                        continue;
-                    }
-                    break;
-                }
-            }
-            if !tokens.get(j).is_some_and(|t| is_other_char(t, ']')) {
-                return None;
-            }
-            j + 1
+            parse_cycle_array_body(tokens, i + 1, depth)?
         }
         TokKind::Word(w) if !is_disallowed_cycle_kw(w) => {
             let after_type = parse_cycle_type_name(tokens, i)?;
             if !tokens.get(after_type).is_some_and(|t| matches!(t.kind, TokKind::StringLit(_) | TokKind::EscStringLit)) {
                 return None;
             }
-            after_type + 1
+            let mut end = after_type + 1;
+            if w == "INTERVAL"
+                && after_type == i + 1
+                && let Some(after_qual) = skip_cycle_interval_qualifier(tokens, end)
+            {
+                end = after_qual;
+            }
+            end
         }
         TokKind::Ident(_) => {
             let after_type = parse_cycle_type_name(tokens, i)?;
@@ -763,6 +975,13 @@ fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) 
                 let (open, end) = (j, skip_parens(tokens, j));
                 if end > open + 1 { check_unbounded_dml_in(&tokens[open + 1..end - 1], out); }
                 j = skip_cte_search_and_cycle(tokens, end);
+                if let Some(tok) = tokens.get(j)
+                    && (tok.is_kw("SEARCH") || tok.is_kw("CYCLE"))
+                {
+                    let label = if tok.is_kw("SEARCH") { "SEARCH" } else { "CYCLE" };
+                    out.push((tok.line, label));
+                    break;
+                }
                 if tokens.get(j).is_some_and(|t| t.kind == TokKind::Comma) { j += 1; continue; }
                 break;
             }
@@ -1036,9 +1255,14 @@ fn check_sql(
             let mut hits = Vec::new();
             check_unbounded_dml_in(stmt_tokens, &mut hits);
             for (dline, dverb) in hits {
+                let message = if matches!(dverb, "SEARCH" | "CYCLE") {
+                    format!("{dverb} clause is blocked by block_unbounded_dml policy")
+                } else {
+                    format!("{dverb} without a top-level WHERE clause is blocked by policy")
+                };
                 violations.push(GuardViolation {
                     statement_index: stmt_idx, line: dline, rule: "block_unbounded_dml", severity: "high",
-                    message: format!("{dverb} without a top-level WHERE clause is blocked by policy"), statement: snippet.clone(),
+                    message, statement: snippet.clone(),
                 });
             }
         }
@@ -1403,6 +1627,65 @@ mod tests {
         assert!(!exp_search.ok);
         for rule in ["block_ddl", "block_drop", "block_truncate", "block_unbounded_dml"] {
             assert!(exp_search.violations.iter().any(|v| v.rule == rule && v.message.contains("SEARCH")), "expected {rule} to surface SEARCH: {:?}", exp_search.violations);
+        }
+        // Wave 52: B-P1-W51-1 — malformed CYCLE/SEARCH inside COPY (...) and nested WITH fails closed.
+        for (sql, label) in [
+            (
+                "COPY (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO (SELECT 1) DEFAULT 0 USING path, d AS (DELETE FROM users) SELECT * FROM r) TO STDOUT",
+                "CYCLE",
+            ),
+            (
+                "SELECT * FROM (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO (SELECT 1) DEFAULT 0 USING path, d AS (DELETE FROM users) SELECT * FROM r) s",
+                "CYCLE",
+            ),
+            (
+                "COPY (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) SEARCH DEPTH FIRST BY n, d AS (DELETE FROM users) SELECT * FROM r) TO STDOUT",
+                "SEARCH",
+            ),
+            (
+                "SELECT * FROM (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) SEARCH BREADTH FIRST BY n, d AS (DELETE FROM users) SELECT * FROM r) s",
+                "SEARCH",
+            ),
+            (
+                "SELECT * FROM (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) SEARCH DEPTH FIRST BY n SET ord CYCLE n SET is_cycle TO (SELECT 1) DEFAULT 0 USING path, d AS (DELETE FROM users) SELECT * FROM r) s",
+                "CYCLE",
+            ),
+        ] {
+            let res = check_sql(sql, &dml_only, None, None).unwrap();
+            assert!(!res.ok, "expected opaque {label} inside nested/COPY WITH blocked: {sql}");
+            assert!(
+                res.violations.iter().any(|v| v.rule == "block_unbounded_dml" && v.message.contains(label)),
+                "expected {label} violation: {sql} -> {:?}",
+                res.violations
+            );
+        }
+        // Wave 52: B-P2-W51-3 — valid PG 18.7 AexprConst forms do not false-positive.
+        for valid in [
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO timestamp(6) with time zone '2026-01-01' DEFAULT '12:34:56.789'::time(3) without time zone USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 1_000 DEFAULT 1_000.2_5e+1_0 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 0x10 DEFAULT -0o10 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 0b10_10 DEFAULT 0x1a_2F USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 1.e2 DEFAULT 1_0.5_0e-2 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO ARRAY[[1],[2]] DEFAULT ARRAY[[3, 4], [5, 6]]::int[][] USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO interval '1-2' year to month DEFAULT interval '1 2:3:4.5' day to second(3) USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO '1-2'::interval year to month DEFAULT '5'::interval minute USING path SELECT * FROM r",
+        ] {
+            let res = check_sql(valid, &dml_only, None, None).unwrap();
+            assert!(res.ok, "expected valid PG 18.7 CYCLE const allowed: {valid} -> {:?}", res.violations);
+        }
+        // Invalid PG16+ numeric / multidimensional array / interval qualifier forms still fail closed.
+        for bad in [
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 1__000 DEFAULT 0 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 0x1g DEFAULT 0 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 0o89 DEFAULT 0 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 0b12 DEFAULT 0 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 1 _000 DEFAULT 0 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO ARRAY[[(SELECT 1)]] DEFAULT ARRAY[[0]] USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO interval '1' day to (SELECT 1) DEFAULT '0' USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO timestamp(6) with time zone(6) '2026-01-01' DEFAULT '2026-01-01' USING path SELECT * FROM r",
+        ] {
+            let res = check_sql(bad, &all_policies, None, None).unwrap();
+            assert!(!res.ok, "expected invalid CYCLE const rejected: {bad}");
         }
     }
 }
