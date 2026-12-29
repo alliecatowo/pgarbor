@@ -306,8 +306,8 @@ impl PlanNode {
             // A sample scan cannot go back.
             NodeKind::SeqScan(scan) => scan.sample.is_none(),
             NodeKind::IndexScan(s) => s.method.as_ref().is_none_or(|m| m.backward),
-            NodeKind::VirtualScan(_)
-            | NodeKind::ForeignScan(_)
+            NodeKind::VirtualScan(scan) => scan.sample.is_none(),
+            NodeKind::ForeignScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::CteScan(_)
             | NodeKind::WorkTableScan(_)
@@ -841,6 +841,7 @@ pub struct VirtualScan {
     pub system: Vec<i16>,
     pub eq_filters: Vec<(i16, BoundExpr)>,
     pub filter: Option<BoundExpr>,
+    pub sample: Option<Box<TableSample>>,
 }
 
 /// `VALUES` list. Output row: one value per column. Cell expressions may use `OuterRef`/`Param`.

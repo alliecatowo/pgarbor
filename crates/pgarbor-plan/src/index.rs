@@ -2229,6 +2229,7 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
             system: scan.system.clone(),
             eq_filters: virtual_eq_filters(st.ctx.env, quals, rt),
             filter: crate::qual_order::filter(st, quals.clone()),
+            sample: None,
         };
         let mut n = st.new_node(NodeKind::VirtualScan(node), out);
         n.vars = vars;
