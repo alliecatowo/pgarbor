@@ -391,13 +391,13 @@ jobs:
           restore-keys: |
             uv-bindings-harness-${{ runner.os }}-
       - name: Cache npm packages
-        if: needs.changes.outputs.run_dashboard == 'true'
+        if: needs.changes.outputs.run_dashboard == 'true' || needs.changes.outputs.run_ffi == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.npm
-          key: npm-dashboard-${{ runner.os }}-${{ hashFiles('dashboard/package-lock.json') }}
+          key: npm-bindings-dashboard-${{ runner.os }}-${{ hashFiles('dashboard/package-lock.json', 'bindings/node/package-lock.json') }}
           restore-keys: |
-            npm-dashboard-${{ runner.os }}-
+            npm-bindings-dashboard-${{ runner.os }}-
       - name: Download Linux binaries
         uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
         with:
@@ -413,6 +413,13 @@ jobs:
         run: |
           PGARBOR_LIB="${GITHUB_WORKSPACE}/target/debug/libpgarbor_ffi.so" \
             uv run --no-project --with pytest python -m pytest tests -v
+      - name: Test Node bindings
+        if: needs.changes.outputs.run_ffi == 'true'
+        working-directory: bindings/node
+        run: |
+          npm ci --ignore-scripts
+          PGARBOR_LIB="${GITHUB_WORKSPACE}/target/debug/libpgarbor_ffi.so" \
+            node --test test/*.test.js
       - name: Check dashboard launch and database workflows
         if: needs.changes.outputs.run_dashboard == 'true'
         run: |
@@ -715,7 +722,8 @@ jobs:
           set -euo pipefail
           chmod +x target/debug/pgarbor
           export PGARBOR_BIN="${GITHUB_WORKSPACE}/target/debug/pgarbor"
-          node plugins/pgarbor/test.mjs
+          node --test plugins/pgarbor/test.mjs
+          python3 tests/apps/test_all_extensions.py --pgarbor-bin "${GITHUB_WORKSPACE}/target/debug/pgarbor"
           (cd bindings/go && go test ./...)
           mise run cloud-sdk
           mise run wire-tls
@@ -897,11 +905,16 @@ jobs:
           python3 scripts/check_code_health.py --self-test
           python3 scripts/check_code_health.py
           python3 scripts/ci-affected.py --self-test
+          python3 scripts/bench_vs_postgres.py --self-test
           python3 tests/apps/test_all_extensions.py --self-test
-          python3 -m py_compile scripts/check_code_health.py scripts/ci-affected.py tests/apps/test_all_extensions.py
-      - name: Build C11 extension host (-Wall -Wextra -Werror)
+          python3 -m py_compile scripts/check_code_health.py scripts/ci-affected.py scripts/bench_vs_postgres.py tests/apps/test_all_extensions.py
+          sh -n packaging/install.sh packaging/entrypoint.sh
+          sh packaging/install.sh --self-test
+      - name: Build C11 extension host (-Wall -Wextra -Werror + ASan/UBSan)
         shell: bash
-        run: make -C tools/pgarbor-pg-host BUILD_DIR=/tmp/pgarbor-pg-host-ci all
+        run: |
+          make -C tools/pgarbor-pg-host BUILD_DIR=/tmp/pgarbor-pg-host-ci all
+          make -C tools/pgarbor-pg-host BUILD_DIR=/tmp/pgarbor-pg-host-ci ASAN_BUILD_DIR=/tmp/pgarbor-pg-host-ci-asan test-asan
 
   tests:
     name: Tests

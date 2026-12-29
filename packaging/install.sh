@@ -7,7 +7,7 @@ set -eu
 
 DEFAULT_VERSION="v0.1.0-pre-alpha.5"
 DEFAULT_REPO="alliecatowo/pgarbor"
-DEFAULT_DIR="${HOME:-/tmp}/.local/bin"
+DEFAULT_DIR=""
 
 usage() {
   cat <<'EOF'
@@ -74,21 +74,141 @@ normalize_tag() {
 fetch_to_file() {
   url=$1
   dest=$2
+  case "$url" in
+    https://*) ;;
+    *) die "Refusing non-HTTPS URL: $url" ;;
+  esac
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$dest"
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 2 "$url" -o "$dest"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" "$url"
+    wget --https-only --secure-protocol=TLSv1_2 -qO "$dest" "$url"
   else
     die "Neither curl nor wget is available"
   fi
 }
 
-resolve_latest_tag() {
-  repo=$1
-  api_url="https://api.github.com/repos/${repo}/releases?per_page=20"
-  tmp_json=$2
-  fetch_to_file "$api_url" "$tmp_json"
-  if command -v python3 >/dev/null 2>&1; then
+parse_latest_tag_awk() {
+  json_file=$1
+  awk '
+    {
+      buf = buf $0 "\n"
+    }
+    END {
+      n = length(buf)
+      depth = 0
+      in_str = 0
+      esc = 0
+      expect_key = 0
+      expect_val = 0
+      cur_key = ""
+      str_buf = ""
+      tok = ""
+      in_tok = 0
+      tag = ""
+      draft = 0
+      pre = 0
+      stable_tag = ""
+      first_tag = ""
+
+      for (i = 1; i <= n; i++) {
+        c = substr(buf, i, 1)
+
+        if (in_str) {
+          if (esc) {
+            str_buf = str_buf c
+            esc = 0
+          } else if (c == "\\") {
+            esc = 1
+          } else if (c == "\"") {
+            in_str = 0
+            if (depth == 1) {
+              if (expect_key) {
+                cur_key = str_buf
+                expect_key = 0
+              } else if (expect_val) {
+                if (cur_key == "tag_name") tag = str_buf
+                cur_key = ""
+                expect_val = 0
+              }
+            }
+          } else {
+            str_buf = str_buf c
+          }
+          continue
+        }
+
+        if (in_tok) {
+          if (c ~ /[A-Za-z0-9_.+-]/) {
+            tok = tok c
+            continue
+          }
+          in_tok = 0
+          if (depth == 1 && expect_val) {
+            if (cur_key == "draft" && tok == "true") draft = 1
+            if (cur_key == "prerelease" && tok == "true") pre = 1
+            cur_key = ""
+            expect_val = 0
+          }
+          tok = ""
+        }
+
+        if (c == "\"") {
+          in_str = 1
+          str_buf = ""
+        } else if (c == "{") {
+          depth++
+          if (depth == 1) {
+            tag = ""
+            draft = 0
+            pre = 0
+            cur_key = ""
+            expect_key = 1
+            expect_val = 0
+          }
+        } else if (c == "}") {
+          if (depth == 1) {
+            if (tag != "" && !draft) {
+              if (first_tag == "") first_tag = tag
+              if (!pre && stable_tag == "") stable_tag = tag
+            }
+            cur_key = ""
+            expect_key = 0
+            expect_val = 0
+          }
+          if (depth > 0) depth--
+        } else if (c == ":") {
+          if (depth == 1 && cur_key != "") {
+            expect_val = 1
+          }
+        } else if (c == ",") {
+          if (depth == 1) {
+            cur_key = ""
+            expect_key = 1
+            expect_val = 0
+          }
+        } else if (c ~ /[A-Za-z0-9_-]/) {
+          if (depth == 1 && expect_val) {
+            in_tok = 1
+            tok = c
+          }
+        }
+      }
+
+      if (stable_tag != "") {
+        print stable_tag
+      } else if (first_tag != "") {
+        print first_tag
+      } else {
+        exit 1
+      }
+    }
+  ' "$json_file"
+}
+
+resolve_latest_tag_from_file() {
+  tmp_json=$1
+  force_awk=${2:-0}
+  if [ "$force_awk" -eq 0 ] && command -v python3 >/dev/null 2>&1; then
     python3 - "$tmp_json" <<'PY'
 import json, pathlib, sys
 releases = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -98,13 +218,43 @@ if not candidates:
     sys.exit("No published releases found")
 print(candidates[0]["tag_name"])
 PY
+  elif [ "$force_awk" -eq 0 ] && command -v jq >/dev/null 2>&1; then
+    tag_found=$(jq -r '([.[] | select(.draft != true and .prerelease != true and (.tag_name // "") != "")] | first // [.[] | select(.draft != true and (.tag_name // "") != "")] | first | .tag_name) // empty' "$tmp_json")
+    if [ -z "$tag_found" ]; then
+      die "Could not resolve latest release tag from GitHub API"
+    fi
+    printf '%s\n' "$tag_found"
   else
-    tag_found=$(awk -F'"' '/"tag_name"[[:space:]]*:/ { print $4; exit }' "$tmp_json")
+    tag_found=$(parse_latest_tag_awk "$tmp_json") || die "Could not resolve latest release tag from GitHub API"
     if [ -z "$tag_found" ]; then
       die "Could not resolve latest release tag from GitHub API"
     fi
     printf '%s\n' "$tag_found"
   fi
+}
+
+resolve_latest_tag() {
+  repo=$1
+  api_url="https://api.github.com/repos/${repo}/releases?per_page=20"
+  tmp_json=$2
+  fetch_to_file "$api_url" "$tmp_json"
+  resolve_latest_tag_from_file "$tmp_json"
+}
+
+print_dry_run() {
+  dr_repo=$1
+  dr_tag=$2
+  dr_platform=$3
+  dr_archive_url=$4
+  dr_sums_url=$5
+  dr_install_dir=$6
+  printf 'PGArbor install (dry-run)\n'
+  printf '  repository:   %s\n' "$dr_repo"
+  printf '  version:      %s\n' "$dr_tag"
+  printf '  platform:     %s\n' "$dr_platform"
+  printf '  archive:      %s\n' "$dr_archive_url"
+  printf '  checksums:    %s\n' "$dr_sums_url"
+  printf '  install dir:  %s\n' "$dr_install_dir"
 }
 
 compute_sha256() {
@@ -241,9 +391,33 @@ EOF
   [ -x "$dest/pgarbor" ] || die "installed binary is not executable"
   [ "$("$dest/pgarbor")" = "pgarbor-selftest" ] || die "installed binary output mismatch"
 
-  # Dry-run must not create target directory
+  # Latest-tag parser tests (minified JSON, drafts, prereleases, nested decoy tag_name)
+  api_min="$test_tmp/releases-min.json"
+  printf '%s' '[{"url":"https://api.github.com/draft","tag_name":"v9.9.9-draft","draft":true,"prerelease":false},{"url":"https://api.github.com/pre","tag_name":"v1.1.0-rc.1","draft":false,"prerelease":true},{"url":"https://api.github.com/stable","assets":[{"tag_name":"v0.0.0-decoy"}],"author":{"login":"bot"},"draft":false,"prerelease":false,"tag_name":"v1.0.0"}]' > "$api_min"
+  [ "$(resolve_latest_tag_from_file "$api_min" 0)" = "v1.0.0" ] || die "resolve_latest_tag_from_file primary failed"
+  [ "$(resolve_latest_tag_from_file "$api_min" 1)" = "v1.0.0" ] || die "resolve_latest_tag_from_file awk fallback failed"
+
+  api_pre="$test_tmp/releases-pre.json"
+  printf '%s' '[{"url":"https://api.github.com/draft","tag_name":"v9.0.0","draft":true,"prerelease":false},{"url":"https://api.github.com/pre","tag_name":"v0.2.0-alpha.1","draft":false,"prerelease":true}]' > "$api_pre"
+  [ "$(resolve_latest_tag_from_file "$api_pre" 0)" = "v0.2.0-alpha.1" ] || die "prerelease fallback primary failed"
+  [ "$(resolve_latest_tag_from_file "$api_pre" 1)" = "v0.2.0-alpha.1" ] || die "prerelease fallback awk failed"
+
+  api_empty="$test_tmp/releases-empty.json"
+  printf '%s' '[{"url":"https://api.github.com/draft","tag_name":"v9.0.0","draft":true,"prerelease":false}]' > "$api_empty"
+  if (resolve_latest_tag_from_file "$api_empty" 1 >/dev/null 2>&1); then
+    die "expected draft-only releases to fail in awk fallback"
+  fi
+
+  # Dry-run must not create target directory (and must work when piped via stdin)
   dry_dest="$test_tmp/should-not-exist"
-  sh "$0" --dry-run --version 0.1.0-pre-alpha.5 --dir "$dry_dest" >/dev/null
+  if [ -f "$0" ]; then
+    sh "$0" --dry-run --version 0.1.0-pre-alpha.5 --dir "$dry_dest" >/dev/null
+    if (env -u HOME -u PGARBOR_INSTALL_DIR sh "$0" --dry-run --version 0.1.0-pre-alpha.5 >/dev/null 2>&1); then
+      die "expected missing HOME without --dir to fail"
+    fi
+  else
+    print_dry_run "$DEFAULT_REPO" "v0.1.0-pre-alpha.5" "linux-x64" "https://example.invalid/a.tar.gz" "https://example.invalid/SHA256SUMS" "$dry_dest" >/dev/null
+  fi
   [ ! -e "$dry_dest" ] || die "--dry-run must not create install dir"
 
   rm -rf "$test_tmp"
@@ -298,6 +472,11 @@ main() {
     exit 0
   fi
 
+  if [ -z "$install_dir" ]; then
+    [ -n "${HOME:-}" ] || die "HOME is not set; specify --dir or PGARBOR_INSTALL_DIR"
+    install_dir="${HOME}/.local/bin"
+  fi
+
   validate_repo "$repo"
   os=$(detect_os "$(uname -s)")
   arch=$(detect_arch "$(uname -m)")
@@ -324,13 +503,7 @@ main() {
   sums_url="${base_url}/SHA256SUMS"
 
   if [ "$dry_run" -eq 1 ]; then
-    printf 'PGArbor install (dry-run)\n'
-    printf '  repository:   %s\n' "$repo"
-    printf '  version:      %s\n' "$tag"
-    printf '  platform:     %s\n' "$platform"
-    printf '  archive:      %s\n' "$archive_url"
-    printf '  checksums:    %s\n' "$sums_url"
-    printf '  install dir:  %s\n' "$install_dir"
+    print_dry_run "$repo" "$tag" "$platform" "$archive_url" "$sums_url" "$install_dir"
     exit 0
   fi
 
