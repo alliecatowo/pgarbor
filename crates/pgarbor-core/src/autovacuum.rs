@@ -3,8 +3,9 @@
 //! its database or branch to itself.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use pgarbor_common::time::Instant;
 use pgarbor_common::{BranchId, Oid};
 
 use crate::locks::manager::LockManager;

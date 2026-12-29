@@ -102,3 +102,69 @@ for (const [branch, expected] of [['restored', 'a'], ['main', 'new']]) {
   assert.deepEqual(JSON.parse(reopened.exec('SELECT n FROM t WHERE id = 1')).results[0].rows, [[expected]]);
 }
 console.log('Named snapshot recovery, persisted directory and source isolation OK');
+
+// Test new Wave 32 WASM API: branch_diff, branch_reset, branch_undo, snapshot_create, branch_from_snapshot.
+const api = await import(join(dir, 'pgarbor_wasm.js') + '?wave32');
+await api.default({ module_or_path: readFileSync(join(dir, 'pgarbor_wasm_bg.wasm')) });
+const wRun = (sql) => JSON.parse(api.exec(sql));
+assert.strictEqual(api.current_branch(), 'main');
+assert.ok(wRun('CREATE TABLE base_t(id int primary key, v text)').ok);
+assert.ok(wRun("INSERT INTO base_t VALUES (1, 'v1')").ok);
+assert.strictEqual(JSON.parse(api.snapshot_create('main', 'base_snap')).ok, true);
+assert.strictEqual(JSON.parse(api.fork_branch('feat', 'main')).ok, true);
+assert.strictEqual(JSON.parse(api.switch_branch('feat')).ok, true);
+assert.strictEqual(api.current_branch(), 'feat');
+assert.ok(wRun('CREATE TABLE feat_extra(id int primary key)').ok);
+assert.ok(wRun('INSERT INTO feat_extra VALUES (42)').ok);
+
+const diffAgainstMain = JSON.parse(api.branch_diff('feat', 'main'));
+assert.strictEqual(diffAgainstMain.ok, true);
+assert.strictEqual(diffAgainstMain.diff.branch, 'feat');
+assert.strictEqual(diffAgainstMain.diff.against, 'main');
+assert.match(diffAgainstMain.diff.rendered, /\+ table public\.feat_extra/);
+const diffForkPoint = JSON.parse(api.branch_diff('feat', undefined));
+assert.strictEqual(diffForkPoint.ok, true);
+assert.strictEqual(diffForkPoint.diff.against, null);
+assert.match(diffForkPoint.diff.rendered, /\+ table public\.feat_extra/);
+
+// Undo active branch preserves previous head as a backup branch.
+assert.ok(wRun('BEGIN').ok);
+assert.strictEqual(JSON.parse(api.branch_undo('feat', 'main', 'feat_bak')).error.sqlstate, '25001');
+assert.strictEqual(JSON.parse(api.branch_reset('feat', 'main')).error.sqlstate, '25001');
+assert.ok(wRun('ROLLBACK').ok);
+const undoRes = JSON.parse(api.branch_undo('feat', 'main', 'feat_bak'));
+assert.strictEqual(undoRes.ok, true);
+assert.strictEqual(undoRes.backup, 'feat_bak');
+assert.strictEqual(wRun('SELECT * FROM feat_extra').ok, false);
+
+// Reset active branch back to feat_bak re-attaches session cleanly.
+assert.strictEqual(JSON.parse(api.branch_reset('feat', 'feat_bak')).ok, true);
+assert.deepStrictEqual(wRun('SELECT id FROM feat_extra').results[0].rows, [['42']]);
+
+// branch_from_snapshot creates an isolated branch from the named snapshot.
+assert.strictEqual(JSON.parse(api.branch_from_snapshot('from_snap', 'main', 'base_snap')).ok, true);
+assert.strictEqual(JSON.parse(api.switch_branch('from_snap')).ok, true);
+assert.strictEqual(api.current_branch(), 'from_snap');
+assert.deepStrictEqual(wRun('SELECT v FROM base_t WHERE id = 1').results[0].rows, [['v1']]);
+assert.strictEqual(wRun('SELECT * FROM feat_extra').ok, false);
+
+// Verify pgvector starter SQL and binary image export/reopen roundtrip.
+assert.ok(wRun('CREATE EXTENSION IF NOT EXISTS vector').ok);
+assert.ok(wRun('CREATE TABLE docs(id int primary key, title text, embedding vector(3))').ok);
+assert.ok(wRun("INSERT INTO docs VALUES (1, 'a', '[0.95, 0.20, 0.10]'), (2, 'b', '[0.05, 0.15, 0.98]')").ok);
+const vecRows = wRun("SELECT id, title, round((embedding <=> '[1.0, 0.1, 0.1]')::numeric, 4) AS d FROM docs ORDER BY embedding <=> '[1.0, 0.1, 0.1]' LIMIT 1");
+assert.strictEqual(vecRows.ok, true, vecRows.error?.message);
+assert.strictEqual(vecRows.results[0].rows[0][0], '1');
+
+const imageBytes = api.save_image();
+assert.ok(imageBytes.length > 0);
+const apiReopened = await import(join(dir, 'pgarbor_wasm.js') + '?wave32-reopen');
+await apiReopened.default({ module_or_path: readFileSync(join(dir, 'pgarbor_wasm_bg.wasm')) });
+const reopenedBranches = apiReopened.open_image(imageBytes);
+assert.ok(reopenedBranches.includes('main'));
+assert.ok(reopenedBranches.includes('feat'));
+assert.ok(reopenedBranches.includes('feat_bak'));
+assert.ok(reopenedBranches.includes('from_snap'));
+assert.strictEqual(JSON.parse(apiReopened.switch_branch('from_snap')).ok, true);
+assert.strictEqual(JSON.parse(apiReopened.exec('SELECT count(*) FROM docs')).results[0].rows[0][0], '2');
+console.log('branch_diff, branch_reset, branch_undo, snapshot_create, branch_from_snapshot, pgvector & image roundtrip OK');
