@@ -355,6 +355,8 @@ fn parse_primary_url_or_zero(trimmed: &str) -> Result<(String, u16)> {
     Ok((host, port))
 }
 
+pub mod capsule;
+pub mod shadow;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod meta;
 #[cfg(not(target_arch = "wasm32"))]
