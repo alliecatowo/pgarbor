@@ -22,28 +22,28 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.0-pre-alpha.5"
 edition = "2024"
 license = "PolyForm-Small-Business-1.0.0"
 repository = "https://github.com/alliecatowo/pgarbor"
 rust-version = "1.97"
 
 [workspace.dependencies]
-pgarbor-common = { path = "crates/pgarbor-common" }
-pgarbor-storage = { path = "crates/pgarbor-storage" }
-pgarbor-fault = { path = "crates/pgarbor-fault" }
-pgarbor-branches = { path = "crates/pgarbor-branches" }
-pgarbor-pgdata = { path = "crates/pgarbor-pgdata" }
-pgarbor-types = { path = "crates/pgarbor-types" }
-pgarbor-catalog = { path = "crates/pgarbor-catalog" }
-pgarbor-core = { path = "crates/pgarbor-core" }
-pgarbor-sql = { path = "crates/pgarbor-sql" }
-pgarbor-plan = { path = "crates/pgarbor-plan" }
-pgarbor-exec = { path = "crates/pgarbor-exec" }
-pgarbor-regress = { path = "crates/pgarbor-regress" }
-pgarbor = { path = "crates/pgarbor" }
-pgarbor-wire = { path = "crates/pgarbor-wire" }
-pgarbor-repl = { path = "crates/pgarbor-repl" }
+pgarbor-common = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-common" }
+pgarbor-storage = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-storage" }
+pgarbor-fault = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-fault" }
+pgarbor-branches = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-branches" }
+pgarbor-pgdata = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-pgdata" }
+pgarbor-types = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-types" }
+pgarbor-catalog = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-catalog" }
+pgarbor-core = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-core" }
+pgarbor-sql = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-sql" }
+pgarbor-plan = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-plan" }
+pgarbor-exec = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-exec" }
+pgarbor-regress = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-regress" }
+pgarbor = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor" }
+pgarbor-wire = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-wire" }
+pgarbor-repl = { version = "=0.1.0-pre-alpha.5", path = "crates/pgarbor-repl" }
 sqlparser = { version = "=0.63.0", default-features = false, features = ["std"] }
 bigdecimal = "=0.4.11"
 num-bigint = "0.4"

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Package the public Cargo workspace and install from the resulting archives"
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+mkdir -p target
+work="$(mktemp -d "$PWD/target/cargo-release-XXXXXXXX")"
+# The release source and build directories stay outside the committed workspace.
+# Do not pass publishing credentials to builds of third-party dependencies.
+unset CARGO_REGISTRY_TOKEN CARGO_REGISTRIES_CRATES_IO_TOKEN
+cargo fetch --locked
+python scripts/stage_crates.py "$work/source"
+cargo package --manifest-path "$work/source/Cargo.toml" --workspace --frozen \
+  --no-verify --target-dir "$work/build"
+# Verify the real archives together in a fresh consumer workspace.
+python scripts/check_crate_archives.py "$work"
+PGARBOR_BIN="$work/test/installed/bin/pgarbor" node --test dashboard/launch.test.mjs
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  echo "work=$work" >> "$GITHUB_OUTPUT"
+fi

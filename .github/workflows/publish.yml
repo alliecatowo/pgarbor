@@ -106,9 +106,9 @@ jobs:
                   "dry_run": "false",
                   "publish_ghcr": "true",
                   "publish_github_npm": "true",
-                  "publish_pypi": "true",
-                  "publish_npmjs": "true",
-                  "publish_crates": "true",
+                  "publish_pypi": "false" if is_prerelease == "true" else "true",
+                  "publish_npmjs": "false" if is_prerelease == "true" else "true",
+                  "publish_crates": "false" if is_prerelease == "true" else "true",
               }
           else:
               flags = {
@@ -378,17 +378,45 @@ jobs:
             npm --userconfig "$npmrc" publish dist/npmjs-stage/package --provenance --access public
           fi
 
-  crates:
+  cargo-archives:
     needs: validate
     if: needs.validate.outputs.publish_crates == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      MISE_AUTO_INSTALL: "false"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: rust python node
+          cache: false
+      - name: Build archives, install the CLI and query the embedded database
+        id: package
+        run: mise run crates-package
+      - name: Check the whole workspace against crates.io without uploading
+        working-directory: ${{ steps.package.outputs.work }}/source
+        run: cargo publish --workspace --locked --dry-run --no-verify
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cargo-${{ needs.validate.outputs.tag }}
+          path: ${{ steps.package.outputs.work }}/dist/
+          if-no-files-found: error
+
+  crates:
+    needs: [validate, cargo-archives]
+    if: needs.validate.outputs.publish_crates == 'true' && needs.validate.outputs.dry_run != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     environment: crates
     permissions:
       contents: read
       id-token: write
-    env:
-      DRY_RUN: ${{ needs.validate.outputs.dry_run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -398,6 +426,17 @@ jobs:
           version: 2026.11.2
           install_args: rust
           cache: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: cargo-${{ needs.validate.outputs.tag }}
+          path: target/cargo-dist
+      - name: Restore the verified source workspace
+        working-directory: target/cargo-dist
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          sha256sum -c SHA256SUMS
+          tar -xzf "pgarbor-source-$VERSION.tar.gz"
       - name: Detect crates.io authentication mode
         id: auth_mode
         env:
@@ -412,32 +451,15 @@ jobs:
         id: auth
         if: needs.validate.outputs.dry_run != 'true' && steps.auth_mode.outputs.use_oidc == 'true'
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-      - name: Publish crates in topological order
+      - name: Publish the verified Cargo workspace
+        working-directory: target/cargo-dist/pgarbor-${{ needs.validate.outputs.version }}
         env:
           MISE_AUTO_INSTALL: "false"
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
         run: |
           set -euo pipefail
-          mapfile -t crates < <(python3 scripts/check_publish_readiness.py --print-crate-order)
-          echo "Topological publish order (${#crates[@]} crates): ${crates[*]}"
-          if [ "$DRY_RUN" != "true" ] && [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
-            echo "ERROR: Neither CARGO_REGISTRY_TOKEN nor OIDC token is available in Environment 'crates'. See docs/PUBLISHING.md." >&2
-            exit 1
-          fi
-          total="${#crates[@]}"
-          i=0
-          for crate in "${crates[@]}"; do
-            i=$((i + 1))
-            echo "[$i/$total] Publishing $crate"
-            if [ "$DRY_RUN" = "true" ]; then
-              cargo publish --dry-run --locked -p "$crate"
-            else
-              cargo publish --locked -p "$crate"
-              if [ "$i" -lt "$total" ]; then
-                sleep 15
-              fi
-            fi
-          done
+          test -n "$CARGO_REGISTRY_TOKEN"
+          cargo publish --locked --workspace --no-verify
 
   homebrew:
     needs: validate
