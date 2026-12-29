@@ -174,34 +174,34 @@ pub fn classify(stmt: &Statement) -> StmtClass {
         Statement::AlterUser { .. } => StmtClass::Handled(StmtFamily::AlterOther),
         Statement::Vacuum { .. } => StmtClass::Handled(StmtFamily::Maintenance),
         Statement::Reset { .. } => StmtClass::Handled(StmtFamily::Set),
-        // PostgreSQL syntax PGArbor does not implement (0A000)
         Statement::Load { .. } => StmtClass::Handled(StmtFamily::Load),
-        Statement::Close { .. } => StmtClass::Unsupported("CLOSE (cursors)"),
-        Statement::CreateServer { .. } => StmtClass::Unsupported("CREATE SERVER"),
         Statement::CreatePolicy { .. } => StmtClass::Handled(StmtFamily::Policy),
-        Statement::CreateOperator { .. } => StmtClass::Unsupported("CREATE OPERATOR"),
-        Statement::CreateOperatorFamily { .. } => StmtClass::Unsupported("CREATE OPERATOR FAMILY"),
-        Statement::CreateOperatorClass { .. } => StmtClass::Unsupported("CREATE OPERATOR CLASS"),
-        Statement::CreateTextSearch { .. } => StmtClass::Unsupported("CREATE TEXT SEARCH"),
-        Statement::AlterCollation { .. } => StmtClass::Unsupported("ALTER COLLATION"),
-        Statement::AlterOperator { .. } => StmtClass::Unsupported("ALTER OPERATOR"),
-        Statement::AlterOperatorFamily { .. } => StmtClass::Unsupported("ALTER OPERATOR FAMILY"),
-        Statement::AlterOperatorClass { .. } => StmtClass::Unsupported("ALTER OPERATOR CLASS"),
-        Statement::AlterTextSearch { .. } => StmtClass::Unsupported("ALTER TEXT SEARCH"),
         Statement::AlterPolicy { .. } => StmtClass::Handled(StmtFamily::Policy),
         Statement::DropPolicy { .. } => StmtClass::Handled(StmtFamily::Policy),
+        // Cursor forms go through `cursor`; kept as Unsupported for direct `classify` callers/tests.
+        Statement::Close { .. } => StmtClass::Unsupported("CLOSE (cursors)"),
         Statement::Declare { .. } => StmtClass::Unsupported("DECLARE (cursors)"),
-        Statement::CreateExtension { .. } => StmtClass::Unsupported("CREATE EXTENSION"),
-        Statement::CreateCollation { .. } => StmtClass::Unsupported("CREATE COLLATION"),
-        Statement::DropExtension { .. } => StmtClass::Unsupported("DROP EXTENSION"),
-        Statement::DropOperator { .. } => StmtClass::Unsupported("DROP OPERATOR"),
-        Statement::DropOperatorFamily { .. } => StmtClass::Unsupported("DROP OPERATOR FAMILY"),
-        Statement::DropOperatorClass { .. } => StmtClass::Unsupported("DROP OPERATOR CLASS"),
         Statement::Fetch { .. } => StmtClass::Unsupported("FETCH (cursors)"),
-        // PostgreSQL's own forms go to `parser_trigger`; what is left is `CREATE TEMPORARY TRIGGER` and
-        // the like.
-        Statement::CreateTrigger { .. } => StmtClass::NotPostgres,
-        Statement::DropTrigger { .. } => StmtClass::NotPostgres,
+        // PostgreSQL's own forms go to `parser_ext` or `parser_trigger`; anything that
+        // falls through to `sqlparser` here is invalid or non-PostgreSQL syntax (42601).
+        Statement::CreateServer { .. }
+        | Statement::CreateOperator { .. }
+        | Statement::CreateOperatorFamily { .. }
+        | Statement::CreateOperatorClass { .. }
+        | Statement::CreateTextSearch { .. }
+        | Statement::AlterCollation { .. }
+        | Statement::AlterOperator { .. }
+        | Statement::AlterOperatorFamily { .. }
+        | Statement::AlterOperatorClass { .. }
+        | Statement::AlterTextSearch { .. }
+        | Statement::CreateExtension { .. }
+        | Statement::CreateCollation { .. }
+        | Statement::DropExtension { .. }
+        | Statement::DropOperator { .. }
+        | Statement::DropOperatorFamily { .. }
+        | Statement::DropOperatorClass { .. }
+        | Statement::CreateTrigger { .. }
+        | Statement::DropTrigger { .. } => StmtClass::NotPostgres,
         Statement::Merge { .. } => StmtClass::Handled(StmtFamily::Merge),
         // Syntax of other database systems: PostgreSQL itself reports 42601
         Statement::Msck { .. } => StmtClass::NotPostgres,

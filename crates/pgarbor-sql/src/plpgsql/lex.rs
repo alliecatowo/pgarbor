@@ -144,14 +144,19 @@ fn scan(src: &str, out: &mut Vec<Tok>, standard_strings: bool) -> Result<()> {
             continue;
         }
         if lower == b'u' && bytes.get(i + 1) == Some(&b'&') && bytes.get(i + 2) == Some(&b'\'') {
-            let (val, end) = read_quoted(src, i + 2, false).map_err(|e| lex_error(&e.message, start))?;
+            let (raw_val, after_quote) = read_quoted(src, i + 2, false).map_err(|e| lex_error(&e.message, start))?;
+            let (escape, end) = read_optional_uescape(src, after_quote, start)?;
+            let val = decode_unicode_escapes(&raw_val, escape, start)?;
             line += count_lines(&src[i..end]);
             out.push(Tok { kind: TokKind::Str, text: val, start, end, line: start_line });
             i = end;
             continue;
         }
         if lower == b'u' && bytes.get(i + 1) == Some(&b'&') && bytes.get(i + 2) == Some(&b'"') {
-            let (val, end) = read_quoted_ident(src, i + 2).map_err(|e| lex_error(&e.message, start))?;
+            let (raw_val, after_quote) = read_quoted_ident(src, i + 2).map_err(|e| lex_error(&e.message, start))?;
+            let (escape, end) = read_optional_uescape(src, after_quote, start)?;
+            let val = decode_unicode_escapes(&raw_val, escape, start)?;
+            line += count_lines(&src[i..end]);
             out.push(Tok { kind: TokKind::QuotedIdent, text: val, start, end, line: start_line });
             i = end;
             continue;
@@ -223,7 +228,8 @@ fn scan(src: &str, out: &mut Vec<Tok>, standard_strings: bool) -> Result<()> {
                 }
                 j += cj.len_utf8();
             }
-            let word = src[i..j].to_lowercase();
+            let word = src[i..j].to_ascii_lowercase();
+            let word = pgarbor_types::text::encoding::clip_identifier(6, &word).to_string();
             out.push(Tok { kind: TokKind::Word, text: word, start, end: j, line: start_line });
             i = j;
             continue;
@@ -384,6 +390,136 @@ fn read_quoted_ident(src: &str, q: usize) -> Result<(String, usize)> {
     }
 }
 
+fn skip_ws_and_comments(src: &str, mut i: usize) -> Result<usize> {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    while i < n {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+        } else if bytes[i] == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            let mut depth = 0usize;
+            loop {
+                if i >= n {
+                    return Err(lex_error("unterminated /* comment", start));
+                }
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    Ok(i)
+}
+
+fn lex_error_with_state(state: SqlState, msg: &str, at: usize) -> PgError {
+    let mut e = PgError::new(state, msg.to_string());
+    e.internal_position = Some(at as u32);
+    e
+}
+
+fn read_optional_uescape(src: &str, after_quote: usize, err_at: usize) -> Result<(char, usize)> {
+    let kw_pos = skip_ws_and_comments(src, after_quote)?;
+    let bytes = src.as_bytes();
+    let kw = b"uescape";
+    if kw_pos + kw.len() > bytes.len()
+        || !bytes[kw_pos..kw_pos + kw.len()].eq_ignore_ascii_case(kw)
+        || src[kw_pos + kw.len()..].chars().next().is_some_and(is_ident_cont)
+    {
+        return Ok(('\\', after_quote));
+    }
+    let val_pos = skip_ws_and_comments(src, kw_pos + kw.len())?;
+    if bytes.get(val_pos) != Some(&b'\'') {
+        return Err(lex_error("UESCAPE must be followed by a simple string literal", err_at));
+    }
+    let (esc_str, end) = read_quoted(src, val_pos, false).map_err(|e| lex_error(&e.message, err_at))?;
+    let mut chars = esc_str.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_ascii_hexdigit() && !c.is_whitespace() && !matches!(c, '+' | '\'' | '"') => {
+            Ok((c, end))
+        }
+        _ => Err(lex_error("invalid Unicode escape character", err_at)),
+    }
+}
+
+fn decode_unicode_escapes(body: &str, escape: char, err_at: usize) -> Result<String> {
+    let chars: Vec<char> = body.chars().collect();
+    let hex = |start: usize, n: usize| -> Option<u32> {
+        let mut val: u32 = 0;
+        for k in 0..n {
+            val = (val << 4) | chars.get(start + k)?.to_digit(16)?;
+        }
+        Some(val)
+    };
+    let mut out = String::with_capacity(body.len());
+    let mut pending: Option<u32> = None;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == escape {
+            if chars.get(i + 1) == Some(&escape) {
+                if pending.is_some() {
+                    return Err(lex_error_with_state(SqlState::INVALID_ESCAPE_SEQUENCE, "invalid Unicode surrogate pair", err_at));
+                }
+                out.push(escape);
+                i += 2;
+                continue;
+            }
+            let (start, ndig) = if chars.get(i + 1) == Some(&'+') { (i + 2, 6) } else { (i + 1, 4) };
+            let Some(cp) = hex(start, ndig) else {
+                return Err(lex_error_with_state(SqlState::INVALID_ESCAPE_SEQUENCE, "invalid Unicode escape", err_at));
+            };
+            i = start + ndig;
+            if cp == 0 || cp > 0x10_FFFF {
+                return Err(lex_error("invalid Unicode escape value", err_at));
+            }
+            if let Some(high) = pending.take() {
+                if !(0xDC00..=0xDFFF).contains(&cp) {
+                    return Err(lex_error_with_state(SqlState::INVALID_ESCAPE_SEQUENCE, "invalid Unicode surrogate pair", err_at));
+                }
+                let combined = 0x10000 + ((high - 0xD800) << 10) + (cp - 0xDC00);
+                let Some(ch) = char::from_u32(combined) else {
+                    return Err(lex_error("invalid Unicode escape value", err_at));
+                };
+                out.push(ch);
+            } else if (0xD800..=0xDBFF).contains(&cp) {
+                pending = Some(cp);
+            } else if (0xDC00..=0xDFFF).contains(&cp) {
+                return Err(lex_error_with_state(SqlState::INVALID_ESCAPE_SEQUENCE, "invalid Unicode surrogate pair", err_at));
+            } else if let Some(ch) = char::from_u32(cp) {
+                out.push(ch);
+            } else {
+                return Err(lex_error("invalid Unicode escape value", err_at));
+            }
+        } else {
+            if pending.is_some() {
+                return Err(lex_error_with_state(SqlState::INVALID_ESCAPE_SEQUENCE, "invalid Unicode surrogate pair", err_at));
+            }
+            out.push(c);
+            i += 1;
+        }
+    }
+    if pending.is_some() {
+        return Err(lex_error_with_state(SqlState::INVALID_ESCAPE_SEQUENCE, "invalid Unicode surrogate pair", err_at));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,5 +531,42 @@ mod tests {
         assert!(lexical.is_none());
         let strs: Vec<&str> = toks.iter().filter(|t| t.kind == TokKind::Str).map(|t| t.text.as_str()).collect();
         assert_eq!(strs, vec!["foo\\bar!baz", "it's Aé'q"]);
+    }
+
+    #[test]
+    fn ascii_only_case_folding_and_truncation() {
+        let long = format!("A{}", "b".repeat(70));
+        let (toks, err) = tokenize(&format!("FOO ÄÖÜ İ {long}"));
+        assert!(err.is_none());
+        let words: Vec<&str> = toks.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(words[0], "foo");
+        assert_eq!(words[1], "ÄÖÜ");
+        assert_eq!(words[2], "İ");
+        assert_eq!(words[3].len(), 63);
+        assert!(words[3].starts_with('a'));
+    }
+
+    #[test]
+    fn unicode_escape_strings_idents_and_line_tracking() {
+        let (toks, err) = tokenize(
+            "U&'d\\0061t\\+000061' U&'a!!b' UESCAPE '!' U&'\\D83D\\DE00' U&\"x\\0061\ny\" foo",
+        );
+        assert!(err.is_none());
+        assert_eq!(toks[0].kind, TokKind::Str);
+        assert_eq!(toks[0].text, "data");
+        assert_eq!(toks[1].kind, TokKind::Str);
+        assert_eq!(toks[1].text, "a!b");
+        assert_eq!(toks[2].kind, TokKind::Str);
+        assert_eq!(toks[2].text, "😀");
+        assert_eq!(toks[3].kind, TokKind::QuotedIdent);
+        assert_eq!(toks[3].text, "xa\ny");
+        assert_eq!(toks[3].line, 1);
+        assert_eq!(toks[4].text, "foo");
+        assert_eq!(toks[4].line, 2);
+        // Invalid cases
+        assert!(tokenize(r"U&'\004'").1.is_some());
+        assert!(tokenize(r"U&'\D800'").1.is_some());
+        assert!(tokenize(r"U&'\0000'").1.is_some());
+        assert!(tokenize(r"U&'a' UESCAPE '0'").1.is_some());
     }
 }

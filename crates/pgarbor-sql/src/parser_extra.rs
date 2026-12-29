@@ -48,7 +48,7 @@ use crate::syntax_error::location_from_message;
 /// Decision table over the first non-whitespace tokens (case-insensitive keywords):
 /// * `REFRESH MATERIALIZED VIEW`, `REINDEX`, `CLUSTER`, `CHECKPOINT`, `SET CONSTRAINTS`,
 ///   `DO`, `DROP OWNED`, `REASSIGN OWNED`, `ALTER SEQUENCE`, `ALTER DOMAIN`, `ALTER DATABASE`,
-///   `ALTER MATERIALIZED VIEW`, `ALTER OPERATOR` (not FAMILY/CLASS) -> true;
+///   `ALTER MATERIALIZED VIEW` -> true;
 /// * recognized-unsupported PostgreSQL commands (the list in `extra_stmt` docs; also
 ///   `CREATE {RULE|CAST|TABLESPACE|FOREIGN TABLE|FOREIGN DATA WRAPPER|PUBLICATION|
 ///   SUBSCRIPTION|STATISTICS|LANGUAGE|ACCESS METHOD|TRANSFORM|AGGREGATE|CONVERSION|USER MAPPING|
@@ -57,7 +57,7 @@ use crate::syntax_error::location_from_message;
 ///   SCHEMA`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, `DROP {RULE|CAST|
 ///   FOREIGN TABLE|...}`) -> true (parsed to `Unsupported`);
 /// * everything else -> false (handled by `sqlparser`).
-/// `CREATE EXTENSION`, `CREATE POLICY`, `MERGE`, cursors are parsed by sqlparser
+/// `CREATE POLICY`, `MERGE`, cursors are parsed by sqlparser
 /// and rejected by `classify`, not here.
 pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
     if ext::is_ext_statement(tokens) || trigger::is_trigger_statement(tokens) {
@@ -186,7 +186,6 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterAllInTablespace => parse_alter_all_in_tablespace(&mut cx),
             Known::ReassignOwned => parse_reassign_owned(&mut cx),
             Known::AlterSequence => parse_alter_sequence(&mut cx),
-            Known::AlterOperator => parse_alter_operator(&mut cx),
             Known::CreateSequence => parse_create_sequence(&mut cx),
             Known::CreateRole => parse_create_role(&mut cx),
             Known::AlterRole => parse_alter_role(&mut cx),
@@ -209,7 +208,6 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
             Known::AlterTableCluster => parse_alter_table_cluster(&mut cx),
             Known::AlterTableInherit => parse_alter_table_inherit(&mut cx),
             Known::AlterTableOf => parse_alter_table_of(&mut cx),
-            Known::CreateExtension => parse_create_extension_unsupported(&mut cx),
             Known::AlterIndexColumn => parse_alter_index_column(&mut cx),
             Known::AlterIndexRename => parse_alter_index_rename(&mut cx),
             Known::AlterPartitionCmd => parse_alter_partition_cmd(&mut cx),
@@ -269,16 +267,12 @@ enum Known {
     AlterTableInherit,
     /// `ALTER TABLE [IF EXISTS] [ONLY] name OF type` / `NOT OF`.
     AlterTableOf,
-    /// `CREATE EXTENSION [IF NOT EXISTS] name` followed by options without `WITH` (always 0A000 after parsing).
-    CreateExtension,
     /// `ALTER INDEX [IF EXISTS] name ALTER [COLUMN] {column|n} SET STATISTICS n` (always 0A000 after parsing).
     AlterIndexColumn,
     /// `ALTER INDEX IF EXISTS name RENAME TO new` (sqlparser's `ALTER INDEX .. RENAME` has no `IF EXISTS`).
     AlterIndexRename,
     /// `ALTER {TABLE|INDEX} name {ATTACH|DETACH} PARTITION ..` (always 0A000 after parsing).
     AlterPartitionCmd,
-    /// `ALTER OPERATOR name (types) {SET (...) | OWNER TO | SET SCHEMA}` (always 0A000 after parsing).
-    AlterOperator,
     /// `CREATE [GLOBAL|LOCAL] [TEMP|TEMPORARY|UNLOGGED] SEQUENCE ...` (options in any order).
     CreateSequence,
     /// `CREATE {ROLE|USER|GROUP} ...` (options in any order, signed numbers).
@@ -338,24 +332,9 @@ const KNOWN_HEADS: &[(&[&str], Known)] = &[
 ];
 
 /// Recognized PostgreSQL commands PGArbor does not implement; the feature text is the 0A000 subject.
+/// (All other extensibility DDL is routed earlier by `parser_ext::is_ext_statement`.)
 const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
-    (&["CREATE", "CAST"], "CREATE CAST"),
-    (&["CREATE", "PUBLICATION"], "CREATE PUBLICATION"),
-    (&["CREATE", "SUBSCRIPTION"], "CREATE SUBSCRIPTION"),
-    (&["CREATE", "AGGREGATE"], "CREATE AGGREGATE"),
-    (&["CREATE", "CONVERSION"], "CREATE CONVERSION"),
-    (&["CREATE", "DEFAULT", "CONVERSION"], "CREATE CONVERSION"),
-    (&["ALTER", "TEXT", "SEARCH"], "ALTER TEXT SEARCH"),
-    (&["ALTER", "PUBLICATION"], "ALTER PUBLICATION"),
-    (&["ALTER", "SUBSCRIPTION"], "ALTER SUBSCRIPTION"),
-    (&["ALTER", "EXTENSION"], "ALTER EXTENSION"),
     (&["ALTER", "ACCESS", "METHOD"], "ALTER ACCESS METHOD"),
-    (&["ALTER", "CONVERSION"], "ALTER CONVERSION"),
-    (&["DROP", "CAST"], "DROP CAST"),
-    (&["DROP", "PUBLICATION"], "DROP PUBLICATION"),
-    (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
-    (&["DROP", "CONVERSION"], "DROP CONVERSION"),
-    (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
 ];
 
 /// Upper-cased unquoted words of the chunk's first significant tokens (`(` for itself, `""` for any other token),
@@ -422,10 +401,6 @@ fn route_special(head: &[String]) -> Option<Known> {
     if at(head, 0, "PREPARE") && at(head, 1, "TRANSACTION") && !at(head, 2, "AS") && !at(head, 2, "(") {
         return Some(Known::TwoPhase);
     }
-    // `ALTER OPERATOR FAMILY` and `ALTER OPERATOR CLASS` are sqlparser's, not this form.
-    if at(head, 0, "ALTER") && at(head, 1, "OPERATOR") && !at(head, 2, "FAMILY") && !at(head, 2, "CLASS") {
-        return Some(Known::AlterOperator);
-    }
     None
 }
 
@@ -465,16 +440,6 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         }
     };
     let is = |i: usize, kw: &str| word(i).as_deref() == Some(kw);
-    if is(0, "CREATE") && is(1, "EXTENSION") {
-        let mut i = 2;
-        if is(i, "IF") && is(i + 1, "NOT") && is(i + 2, "EXISTS") {
-            i += 3;
-        }
-        // The name, then an option keyword with no `WITH` (sqlparser only accepts `WITH SCHEMA ..`).
-        return (matches!(sig.get(i), Some(Token::Word(_)))
-            && ["SCHEMA", "VERSION", "FROM", "CASCADE"].iter().any(|kw| is(i + 1, kw)))
-        .then_some(Known::CreateExtension);
-    }
     if !is(0, "ALTER") {
         return None;
     }
@@ -1355,100 +1320,6 @@ fn parse_checkpoint(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     cx.expect_word("CHECKPOINT")?;
     cx.finish()?;
     Ok(ExtraStatement::Checkpoint)
-}
-
-/// PG `AlterOperatorStmt` (gram.y): `ALTER OPERATOR any_operator oper_argtypes
-/// { SET '(' operator_def_list ')' | OWNER TO RoleSpec | SET SCHEMA name }`, where `oper_argtypes` is
-/// `(Typename, Typename)`, `(NONE, Typename)` or `(Typename, NONE)`. Executing it needs `pg_operator`
-/// writes that PGArbor does not have, so a well-formed statement is 0A000. The option list is parsed
-/// in the grammar's generic form (`ColLabel [= def_arg]`), so `MERGES = false` and `RESTRICT = NONE`
-/// are syntax-valid as in PostgreSQL. The operator name arrives as one word (see `parser`).
-fn parse_alter_operator(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
-    cx.expect_word("ALTER")?;
-    cx.expect_word("OPERATOR")?;
-    cx.object_name()?;
-    cx.expect_token(&Token::LParen)?;
-    oper_argtype(cx)?;
-    if !cx.token(&Token::Comma) {
-        return Err(cx.fail_here());
-    }
-    oper_argtype(cx)?;
-    cx.expect_token(&Token::RParen)?;
-    if cx.word("OWNER") {
-        cx.expect_word("TO")?;
-        role_spec(cx)?;
-    } else if cx.word("SET") {
-        if cx.word("SCHEMA") {
-            cx.object_name()?;
-        } else {
-            cx.expect_token(&Token::LParen)?;
-            cx.comma_list(|c| operator_def(c))?;
-            cx.expect_token(&Token::RParen)?;
-        }
-    } else {
-        return Err(cx.fail_here());
-    }
-    cx.finish()?;
-    Ok(unsupported("ALTER OPERATOR"))
-}
-
-/// One operand type of `oper_argtypes`: `NONE` or a type name.
-fn oper_argtype(cx: &mut Cx<'_>) -> Result<()> {
-    if cx.word("NONE") {
-        Ok(())
-    } else {
-        cx.data_type().map(|_| ())
-    }
-}
-
-/// PG `operator_def_elem`: `ColLabel '=' NONE | ColLabel '=' def_arg | ColLabel`. The attribute name
-/// is checked as `AlterOperator` does (operatorcmds.c): unquoted names are lower-cased, and only
-/// RESTRICT, JOIN, COMMUTATOR, NEGATOR, MERGES and HASHES can be set. MERGES and HASHES take a Boolean.
-fn operator_def(cx: &mut Cx<'_>) -> Result<()> {
-    let label = cx.peek();
-    let Token::Word(w) = &label.token else {
-        return Err(cx.fail_at(&label));
-    };
-    let name = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() };
-    match name.as_str() {
-        "restrict" | "join" | "commutator" | "negator" | "merges" | "hashes" => {}
-        "leftarg" | "rightarg" | "function" | "procedure" => {
-            return Err(PgError::syntax(format!("operator attribute \"{name}\" cannot be changed"), None));
-        }
-        _ => return Err(PgError::syntax(format!("operator attribute \"{name}\" not recognized"), None)),
-    }
-    cx.p.next_token();
-    if cx.token(&Token::Eq) && !cx.word("NONE") {
-        if matches!(name.as_str(), "merges" | "hashes") {
-            cx.bool_value(&name)?;
-        } else {
-            def_arg(cx)?;
-        }
-    }
-    Ok(())
-}
-
-/// PG `def_arg` (the value of an operator option): a dotted name or reserved word, a signed number,
-/// or a string constant. Its meaning is checked by the binder, not here.
-fn def_arg(cx: &mut Cx<'_>) -> Result<()> {
-    let t = cx.peek();
-    match &t.token {
-        Token::Word(_) => {
-            cx.p.next_token();
-            while cx.token(&Token::Period) {
-                cx.ident()?;
-            }
-            Ok(())
-        }
-        Token::Number(..) | Token::Plus | Token::Minus => cx.numeric().map(|_| ()),
-        _ => {
-            if cx.string_const().is_some() {
-                Ok(())
-            } else {
-                Err(cx.fail_at(&t))
-            }
-        }
-    }
 }
 
 /// Which transaction command this chunk is, when it is one that carries `[NOT] DEFERRABLE` (a word
@@ -2788,52 +2659,6 @@ fn parse_alter_table_of(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
     }
     cx.finish()?;
     Ok(ExtraStatement::AlterTableOf { if_exists, name, of_type })
-}
-
-/// `CREATE EXTENSION [IF NOT EXISTS] name [WITH] {SCHEMA s | VERSION v | FROM v | CASCADE} ...`
-/// (PG `CreateExtensionStmt`), for the forms without `WITH` that sqlparser rejects. Parsed for its
-/// syntax; extensions are not installable yet, so the statement is 0A000.
-fn parse_create_extension_unsupported(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
-    cx.expect_word("CREATE")?;
-    cx.expect_word("EXTENSION")?;
-    if cx.word("IF") {
-        cx.expect_word("NOT")?;
-        cx.expect_word("EXISTS")?;
-    }
-    cx.ident()?;
-    cx.word("WITH");
-    // PG `CreateExtension` rejects a repeated option (`errorConflictingDefElem`) after the whole
-    // statement parsed; remember the first repeat and its token.
-    let mut seen = [false; 4];
-    let mut conflict: Option<TokenWithSpan> = None;
-    loop {
-        let t = cx.peek();
-        let which = if cx.word("SCHEMA") {
-            cx.ident()?;
-            0
-        } else if cx.word("VERSION") || cx.word("FROM") {
-            // `NonReservedWord_or_Sconst`
-            if matches!(cx.peek().token, Token::SingleQuotedString(_)) {
-                cx.p.next_token();
-            } else {
-                cx.ident()?;
-            }
-            if is_word(&t, "VERSION") { 1 } else { 2 }
-        } else if cx.word("CASCADE") {
-            3
-        } else {
-            break;
-        };
-        if seen[which] && conflict.is_none() {
-            conflict = Some(t);
-        }
-        seen[which] = true;
-    }
-    cx.finish()?;
-    if let Some(t) = conflict {
-        return Err(conflicting(cx, &t));
-    }
-    Ok(unsupported("CREATE EXTENSION"))
 }
 
 /// Is the chunk a role-membership `GRANT` / `REVOKE` (no `ON` keyword: `GRANT r TO m`)? Returns whether it
