@@ -642,3 +642,70 @@ fn system_catalog_index_stats_import() -> Result<()> {
     assert_eq!(err.message, "cannot modify statistics for shared relation");
     Ok(())
 }
+
+#[test]
+fn wave62_closures_and_file_fdw_plan_defaults() -> Result<()> {
+    let db = Database::in_memory()?;
+    let mut s = db.session("main", SessionOptions::default())?;
+
+    // TYP-42: currtid2 on a deleted row and unused slot returns the input tid.
+    s.simple_query("CREATE TABLE w62_ct(id int); INSERT INTO w62_ct VALUES (1); DELETE FROM w62_ct;")?;
+    assert_eq!(scalar_text(&mut s, "SELECT currtid2('w62_ct', '(0,1)')::text")?, "(0,1)");
+    assert_eq!(scalar_text(&mut s, "SELECT currtid2('w62_ct', '(0,99)')::text")?, "(0,99)");
+
+    // SQL-04: ON CONFLICT DO NOTHING on view invokes INSTEAD OF INSERT; arbiter raises 42P10.
+    s.simple_query(
+        "CREATE TABLE w62_bt(a int); \
+         CREATE VIEW w62_bv AS SELECT a FROM w62_bt; \
+         CREATE FUNCTION w62_io() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN INSERT INTO w62_bt VALUES (NEW.a); RETURN NEW; END $$; \
+         CREATE TRIGGER w62_tr INSTEAD OF INSERT ON w62_bv FOR EACH ROW EXECUTE FUNCTION w62_io(); \
+         INSERT INTO w62_bv VALUES (7) ON CONFLICT DO NOTHING;",
+    )?;
+    assert_eq!(scalar_text(&mut s, "SELECT a::text FROM w62_bt")?, "7");
+    let err = s
+        .simple_query("INSERT INTO w62_bv VALUES (8) ON CONFLICT (a) DO NOTHING")
+        .expect_err("view arbiter must fail 42P10");
+    assert_eq!(err.sqlstate.code(), "42P10");
+
+    // SQL-01: modifying CTE in DECLARE CURSOR emits exact PG 18.7 0A000 message.
+    let err = s
+        .simple_query("BEGIN; DECLARE c_w62 CURSOR FOR WITH d AS (DELETE FROM w62_bt RETURNING *) SELECT * FROM d;")
+        .expect_err("modifying cursor must fail 0A000");
+    assert_eq!(err.sqlstate.code(), "0A000");
+    assert_eq!(err.message, "DECLARE CURSOR must not contain data-modifying statements in WITH");
+    s.simple_query("ROLLBACK;")?;
+
+    // CAT-48: pg_get_wal_summarizer_state() with summarize_wal = off.
+    assert_eq!(
+        scalar_text(
+            &mut s,
+            "SELECT summarized_tli::text || '|' || summarized_lsn::text || '|' || pending_lsn::text || '|' || coalesce(summarizer_pid::text, 'NULL') FROM pg_get_wal_summarizer_state()",
+        )?,
+        "0|0/0|0/0|NULL"
+    );
+
+    // file_fdw DEFAULT + C-P2-1 constant-folding error on empty CSV file.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let csv = dir.path().join("def.csv");
+    let empty = dir.path().join("empty.csv");
+    std::fs::write(&csv, "1,\\D\n2,custom\n").expect("write csv");
+    std::fs::write(&empty, "").expect("write empty");
+    s.simple_query(&format!(
+        "CREATE EXTENSION file_fdw; \
+         CREATE SERVER w62_fs FOREIGN DATA WRAPPER file_fdw; \
+         CREATE FOREIGN TABLE w62_ft(id int, label text DEFAULT 'fallback') SERVER w62_fs \
+             OPTIONS (format 'csv', filename '{}', default '\\D'); \
+         CREATE FOREIGN TABLE w62_ft_bad(id int, bad int DEFAULT (1/0)) SERVER w62_fs \
+             OPTIONS (format 'csv', filename '{}', default '\\D');",
+        csv.display(),
+        empty.display()
+    ))?;
+    assert_eq!(
+        scalar_text(&mut s, "SELECT string_agg(id::text || ':' || label, ',' ORDER BY id) FROM w62_ft")?,
+        "1:fallback,2:custom"
+    );
+    let err = s.simple_query("SELECT * FROM w62_ft_bad").expect_err("empty CSV must still fold DEFAULT (1/0)");
+    assert_eq!(err.sqlstate.code(), "22012");
+    Ok(())
+}
