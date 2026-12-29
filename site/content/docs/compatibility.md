@@ -75,15 +75,14 @@ Read the [parity tracker](https://github.com/alliecatowo/pgarbor/blob/main/docs/
   `LOAD 'pgoutput'`, `LOAD 'pg_stat_statements'`, `uuid-ossp`, `pg_trgm`, `citext`, `hstore`, `ltree`, `btree_gin`,
   `btree_gist`, `cube`, `earthdistance`, `intarray`, `unaccent`, `fuzzystrmatch`, `tablefunc`, `dict_int`, `dict_xsyn`,
   `file_fdw`, `dblink`, `lo`, `tcn`, `moddatetime`, `autoinc`, `insert_username`, `refint`, `seg` 1.1–1.4, `isn`,
-  `tsm_system_rows`/`tsm_system_time`, `postgres_fdw`, `intagg` (`trusted = false` matching PG 18.7), `xml2`, and
-  `pg_stat_statements`.
+  `tsm_system_rows`/`tsm_system_time`, `postgres_fdw`, `intagg` (`trusted = false` matching PG 18.7), and `xml2`.
 - **Branching, wire routing, MCP `2025-11-25`, SDKs & developer tooling**: copy-on-write branching with 3-way branch
   merge (Wave 37), wire branch routing (`database@branch`, `-c pgarbor.branch=NAME`, `--branch-routing`,
   `--auto-branch`), `pgarbor branch for-git`, built-in **MCP `2025-11-25`** server (`pgarbor mcp`) exposing **13
   tools** with hybrid protected-branch guard, auto-snapshot undo, and JSONL `--audit-log`; SDKs (Rust, C ABI,
   Node/TS `./testing`, Python `pytest11`, Go persistent wire `Conn` + `database/sql` driver + `pgarbortest` + `pgx`
-  adapter helper, zero-dep Testcontainers wrappers in Python & Node, and starter SDKs in Java, Ruby, PHP, .NET, and
-  Swift); zero-dependency **VS Code / Cursor / Windsurf extension** (`editors/vscode/`, **9/9 `node --test`**);
+  adapter helper, zero-dep Testcontainers wrappers in Python & Node, and starter CLI subprocess-wrapper SDKs in
+  Java, Ruby, PHP, .NET, and Swift — no wire client); zero-dependency **VS Code / Cursor / Windsurf extension** (`editors/vscode/`, **9/9 `node --test`**);
   `pgarbor migrate check`, `diff-sql`, `plan-diff`, `pull --mask`, `bundle` (OCI `.pga`), `top`, `open`, `shell`,
   58 `man` pages; CI Actions (`setup-pgarbor`, `migration-review`), `install.sh`/`install.ps1`, and Docker drop-in
   image (`ghcr.io/alliecatowo/pgarbor-postgres-dropin`).

@@ -86,6 +86,9 @@ def test_branch_url_wave_30():
         pgarbor.branch_url("postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable", "feat/1", mode="options")
         == "postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable&options=-c%20pgarbor.branch%3Dfeat%2F1"
     )
+    with pytest.raises(ValueError) as exc_info:
+        pgarbor.branch_url("postgres:supersecret@localhost/db", "feat")
+    assert "supersecret" not in str(exc_info.value)
 
 
 def test_pytest_plugin_fixtures(pgarbor_branch, pgarbor_dsn):

@@ -109,7 +109,12 @@ function createDrizzleAdapter(connection) {
       return value;
     } catch (err) {
       try {
-        connection.exec(sp ? `ROLLBACK TO SAVEPOINT ${sp}` : 'ROLLBACK');
+        if (sp) {
+          connection.exec(`ROLLBACK TO SAVEPOINT ${sp}`);
+          connection.exec(`RELEASE SAVEPOINT ${sp}`);
+        } else {
+          connection.exec('ROLLBACK');
+        }
       } catch (_) {
         /* preserve original error */
       }

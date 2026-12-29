@@ -146,7 +146,12 @@ test('Drizzle adapter supports query, objects, drizzleCallback methods, and nest
   assert.ok(sqls.includes('BEGIN'));
   assert.ok(sqls.includes('SAVEPOINT pga_sp_1'));
   assert.ok(sqls.includes('ROLLBACK TO SAVEPOINT pga_sp_1'));
+  assert.ok(sqls.includes('RELEASE SAVEPOINT pga_sp_1'));
   assert.ok(sqls.includes('COMMIT'));
+
+  assert.throws(() => testing.createBranchHarness('x.pga', { prefix: '-bad' }), TypeError);
+  assert.throws(() => testing.createBranchHarness('x.pga', { prefix: '' }), TypeError);
+  assert.throws(() => testing.withBranchTest('x.pga', () => {}, { prefix: 'bad\x01' }), TypeError);
 
   await adapter.close();
   assert.strictEqual(conn.closed, true);

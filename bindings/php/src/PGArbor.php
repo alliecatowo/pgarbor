@@ -108,6 +108,7 @@ final class PGArbor
      */
     public function withEphemeralBranch(callable $callback, string $prefix = 'ephemeral'): mixed
     {
+        self::validateBranchName($prefix);
         self::$ephemeralSeq += 1;
         $name = sprintf('%s-%d-%d', $prefix, getmypid(), self::$ephemeralSeq);
         $scratch = $this->fork($name);
@@ -132,7 +133,7 @@ final class PGArbor
         [$withoutQuery, $query] = array_pad(explode('?', $withoutHash, 2), 2, null);
         $schemePos = strpos($withoutQuery, '://');
         if ($schemePos === false) {
-            throw new InvalidArgumentException("invalid PostgreSQL URL: {$baseUrl}");
+            throw new InvalidArgumentException("invalid PostgreSQL URL: missing scheme separator '://'");
         }
         $rest = substr($withoutQuery, $schemePos + 3);
         $slashPos = strpos($rest, '/');
@@ -163,7 +164,11 @@ final class PGArbor
 
     private function cliPath(): string
     {
-        if (str_starts_with($this->file, '/')) {
+        if (
+            str_starts_with($this->file, '/')
+            || str_starts_with($this->file, '\\')
+            || preg_match('/^[A-Za-z]:[\\\\\/]/', $this->file) === 1
+        ) {
             return $this->file;
         }
         return '.' . DIRECTORY_SEPARATOR . $this->file;
@@ -194,14 +199,68 @@ final class PGArbor
         if (!is_resource($proc)) {
             throw new PGArborException('failed to start pgarbor CLI');
         }
-        if ($stdin !== null && $stdin !== '') {
-            fwrite($pipes[0], $stdin);
+        foreach ($pipes as $pipe) {
+            stream_set_blocking($pipe, false);
         }
-        fclose($pipes[0]);
-        $stdout = (string) stream_get_contents($pipes[1]);
-        fclose($pipes[1]);
-        $stderr = (string) stream_get_contents($pipes[2]);
-        fclose($pipes[2]);
+        $write = [];
+        $stdinData = $stdin ?? '';
+        $stdinLen = strlen($stdinData);
+        $stdinOffset = 0;
+        if ($stdinLen > 0) {
+            $write[] = $pipes[0];
+        } else {
+            fclose($pipes[0]);
+        }
+        $read = [1 => $pipes[1], 2 => $pipes[2]];
+        $stdout = '';
+        $stderr = '';
+        while ($read !== [] || $write !== []) {
+            $r = array_values($read);
+            $w = array_values($write);
+            $e = null;
+            $ready = @stream_select($r, $w, $e, 1);
+            if ($ready === false) {
+                break;
+            }
+            foreach ($r as $stream) {
+                $key = $stream === $pipes[1] ? 1 : 2;
+                $chunk = fread($stream, 65536);
+                if ($chunk === false || ($chunk === '' && feof($stream))) {
+                    fclose($stream);
+                    unset($read[$key]);
+                } elseif ($key === 1) {
+                    $stdout .= $chunk;
+                } else {
+                    $stderr .= $chunk;
+                }
+            }
+            if ($w !== []) {
+                $written = @fwrite($pipes[0], substr($stdinData, $stdinOffset, 65536));
+                if ($written === false) {
+                    fclose($pipes[0]);
+                    $write = [];
+                } else {
+                    $stdinOffset += $written;
+                    if ($stdinOffset >= $stdinLen) {
+                        fclose($pipes[0]);
+                        $write = [];
+                    }
+                }
+            }
+        }
+        foreach ($read as $stream) {
+            $key = $stream === $pipes[1] ? 1 : 2;
+            $rest = (string) stream_get_contents($stream);
+            if ($key === 1) {
+                $stdout .= $rest;
+            } else {
+                $stderr .= $rest;
+            }
+            fclose($stream);
+        }
+        if ($write !== []) {
+            fclose($pipes[0]);
+        }
         $exitCode = proc_close($proc);
 
         if ($exitCode !== 0) {

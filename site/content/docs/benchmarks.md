@@ -5,8 +5,7 @@ weight = 55
 
 All benchmark numbers on this page come from real runs checked into [`docs/PARITY.md`](https://github.com/alliecatowo/pgarbor/blob/main/docs/PARITY.md) and [`docs/DROPIN_MATRIX.md`](https://github.com/alliecatowo/pgarbor/blob/main/docs/DROPIN_MATRIX.md).
 
-> [!WARNING]
-> **Mandatory durability disclosure — read before comparing numbers.**
+> **WARNING — Mandatory durability disclosure: read before comparing numbers.**
 >
 > - Default head-to-head runs (`scripts/bench_vs_pg.py`) ran PGArbor with **`fsync=off, synchronous_commit=off, full_page_writes=on`** against a PostgreSQL 18.7 container configured with **`fsync=off, synchronous_commit=off, full_page_writes=off`**.
 > - Durable group-commit runs (`scripts/bench_vs_pg.py --durable`) ran PGArbor with **`fsync=on, synchronous_commit=on, full_page_writes=on`** (two real `sync_data` barriers per commit batch on macOS arm64).

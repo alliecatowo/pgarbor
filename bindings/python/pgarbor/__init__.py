@@ -277,7 +277,7 @@ def branch_url(base_url: str, branch: str, *, mode: str = "dbname") -> str:
     without_query, _, query = without_hash.partition("?")
     scheme_idx = without_query.find("://")
     if scheme_idx < 0:
-        raise ValueError(f"invalid PostgreSQL URL: {base_url!r}")
+        raise ValueError("invalid PostgreSQL URL: missing scheme separator '://'")
     slash_idx = without_query.find("/", scheme_idx + 3)
     if slash_idx >= 0:
         authority = without_query[:slash_idx]

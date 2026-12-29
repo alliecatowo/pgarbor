@@ -86,6 +86,7 @@ public final class PGArborClient: @unchecked Sendable {
 
     /// Creates a unique ephemeral branch, executes `body`, and always deletes the branch afterwards.
     public func withEphemeralBranch<T>(prefix: String = "ephemeral", _ body: (PGArborClient) throws -> T) throws -> T {
+        try Self.validateBranchName(prefix)
         let seq = Self.nextSeq()
         let name = "\(prefix)-\(ProcessInfo.processInfo.processIdentifier)-\(seq)"
         let scratch = try fork(name)
@@ -111,7 +112,7 @@ public final class PGArborClient: @unchecked Sendable {
         let query = queryParts.count > 1 ? "?" + String(queryParts[1]) : ""
 
         guard let schemeRange = withoutQuery.range(of: "://") else {
-            throw PGArborError(message: "invalid PostgreSQL URL: \(baseURL)", exitCode: -1, stdout: "", stderr: "", sqlState: nil)
+            throw PGArborError(message: "invalid PostgreSQL URL: missing scheme separator '://'", exitCode: -1, stdout: "", stderr: "", sqlState: nil)
         }
         let rest = withoutQuery[schemeRange.upperBound...]
         let authority: String
@@ -140,7 +141,10 @@ public final class PGArborClient: @unchecked Sendable {
     }
 
     private func cliPath() -> String {
-        return file.hasPrefix("/") ? file : "./\(file)"
+        if file.hasPrefix("/") || file.hasPrefix("\\") || file.range(of: #"^[A-Za-z]:[\\/]"#, options: .regularExpression) != nil {
+            return file
+        }
+        return "./\(file)"
     }
 
     private static func nextSeq() -> UInt64 {
@@ -161,30 +165,73 @@ public final class PGArborClient: @unchecked Sendable {
         }
     }
 
+    private final class DataBox: @unchecked Sendable {
+        var data = Data()
+    }
+
     private func runCLI(_ args: [String], stdin: String? = nil) throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = [binary, "--json"] + args
+        process.arguments = ["--", binary, "--json"] + args
 
-        let inPipe = Pipe()
         let outPipe = Pipe()
         let errPipe = Pipe()
-        process.standardInput = inPipe
         process.standardOutput = outPipe
         process.standardError = errPipe
 
-        try process.run()
-        if let stdin = stdin, let data = stdin.data(using: .utf8) {
-            inPipe.fileHandleForWriting.write(data)
+        // Write non-empty stdin to a private 0600 temp file so >64 KB inputs never deadlock pipes or trigger SIGPIPE.
+        var tempStdinURL: URL?
+        var stdinReadHandle: FileHandle?
+        var inPipe: Pipe?
+        defer {
+            try? stdinReadHandle?.close()
+            if let url = tempStdinURL {
+                try? FileManager.default.removeItem(at: url)
+            }
         }
-        try? inPipe.fileHandleForWriting.close()
+        if let stdin = stdin, let data = stdin.data(using: .utf8), !data.isEmpty {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("pgarbor-stdin-\(UUID().uuidString)")
+            guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+                throw PGArborError(message: "failed to create temporary stdin file", exitCode: -1, stdout: "", stderr: "", sqlState: nil)
+            }
+            tempStdinURL = url
+            let writeHandle = try FileHandle(forWritingTo: url)
+            try writeHandle.write(contentsOf: data)
+            try writeHandle.close()
+            let handle = try FileHandle(forReadingFrom: url)
+            stdinReadHandle = handle
+            process.standardInput = handle
+        } else {
+            let pipe = Pipe()
+            inPipe = pipe
+            process.standardInput = pipe
+        }
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        try process.run()
+        try? inPipe?.fileHandleForWriting.close()
+
+        let outBox = DataBox()
+        let errBox = DataBox()
+        let group = DispatchGroup()
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        let outHandle = outPipe.fileHandleForReading
+        let errHandle = errPipe.fileHandleForReading
+
+        group.enter()
+        queue.async {
+            outBox.data = outHandle.readDataToEndOfFile()
+            group.leave()
+        }
+        group.enter()
+        queue.async {
+            errBox.data = errHandle.readDataToEndOfFile()
+            group.leave()
+        }
+        group.wait()
         process.waitUntilExit()
 
-        let stdout = String(data: outData, encoding: .utf8) ?? ""
-        let stderr = String(data: errData, encoding: .utf8) ?? ""
+        let stdout = String(data: outBox.data, encoding: .utf8) ?? ""
+        let stderr = String(data: errBox.data, encoding: .utf8) ?? ""
         guard process.terminationStatus == 0 else {
             let trimmedErr = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             var msg = trimmedErr.isEmpty ? stdout.trimmingCharacters(in: .whitespacesAndNewlines) : trimmedErr

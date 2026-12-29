@@ -103,6 +103,8 @@ pub struct PostgresCliOpts {
     pub port: Option<u16>,
     pub socket_dir: Option<String>,
     pub max_connections: Option<usize>,
+    pub branch_routing: bool,
+    pub auto_branch: bool,
     pub settings: Vec<(String, String)>,
 }
 
@@ -116,38 +118,34 @@ pub fn parse_postgres_args(args: &[String]) -> CliResult<PostgresAction> {
         match arg {
             "--help" | "-?" => return Ok(PostgresAction::Help),
             "--version" | "-V" => return Ok(PostgresAction::Version),
+            "--branch-routing" => opts.branch_routing = true,
+            "--auto-branch" => { opts.auto_branch = true; opts.branch_routing = true; }
             "-D" => {
                 i += 1;
-                let v = args.get(i).ok_or_else(|| CliError::usage("option -D requires an argument"))?;
-                opts.data_dir = Some(v.clone());
+                opts.data_dir = Some(args.get(i).ok_or_else(|| CliError::usage("option -D requires an argument"))?.clone());
             }
             "-c" => {
                 i += 1;
-                let v = args.get(i).ok_or_else(|| CliError::usage("option -c requires name=value"))?;
-                let (k, val) = parse_c_setting(v)?;
-                opts.settings.push((k, val));
+                let (k, val) = parse_c_setting(args.get(i).ok_or_else(|| CliError::usage("option -c requires name=value"))?)?;
+                apply_cli_setting(&mut opts, k, val)?;
             }
             "-h" => {
                 i += 1;
-                let v = args.get(i).ok_or_else(|| CliError::usage("option -h requires a host"))?;
-                opts.listen_addresses = Some(v.clone());
+                opts.listen_addresses = Some(args.get(i).ok_or_else(|| CliError::usage("option -h requires a host"))?.clone());
             }
             "-p" => {
                 i += 1;
                 let v = args.get(i).ok_or_else(|| CliError::usage("option -p requires a port"))?;
-                let port: u16 = v.parse().map_err(|_| CliError::usage(format!("invalid port \"{v}\"")))?;
-                opts.port = Some(port);
+                opts.port = Some(v.parse().map_err(|_| CliError::usage(format!("invalid port \"{v}\"")))?);
             }
             "-k" => {
                 i += 1;
-                let v = args.get(i).ok_or_else(|| CliError::usage("option -k requires a socket directory"))?;
-                opts.socket_dir = Some(v.clone());
+                opts.socket_dir = Some(args.get(i).ok_or_else(|| CliError::usage("option -k requires a socket directory"))?.clone());
             }
             "-N" => {
                 i += 1;
                 let v = args.get(i).ok_or_else(|| CliError::usage("option -N requires a number"))?;
-                let n: usize = v.parse().map_err(|_| CliError::usage(format!("invalid max_connections \"{v}\"")))?;
-                opts.max_connections = Some(n);
+                opts.max_connections = Some(v.parse().map_err(|_| CliError::usage(format!("invalid max_connections \"{v}\"")))?);
             }
             "-B" => {
                 i += 1;
@@ -156,32 +154,21 @@ pub fn parse_postgres_args(args: &[String]) -> CliResult<PostgresAction> {
             }
             "-C" => {
                 i += 1;
-                let v = args.get(i).ok_or_else(|| CliError::usage("option -C requires a parameter name"))?;
-                show_param = Some(v.clone());
+                show_param = Some(args.get(i).ok_or_else(|| CliError::usage("option -C requires a parameter name"))?.clone());
             }
-            s if s.starts_with("--config-file=") => {
-                opts.config_file = Some(s["--config-file=".len()..].to_string());
-            }
-            s if s.starts_with("--hba-file=") => {
-                opts.hba_file = Some(s["--hba-file=".len()..].to_string());
-            }
+            s if s.starts_with("--config-file=") => opts.config_file = Some(s["--config-file=".len()..].to_string()),
+            s if s.starts_with("--hba-file=") => opts.hba_file = Some(s["--hba-file=".len()..].to_string()),
             s if s.starts_with("--") && s.contains('=') => {
                 let (k, val) = parse_c_setting(&s[2..])?;
-                opts.settings.push((k, val));
+                apply_cli_setting(&mut opts, k, val)?;
             }
             s if s.starts_with("-c") && s.len() > 2 => {
                 let (k, val) = parse_c_setting(&s[2..])?;
-                opts.settings.push((k, val));
+                apply_cli_setting(&mut opts, k, val)?;
             }
-            s if s.starts_with("-D") && s.len() > 2 => {
-                opts.data_dir = Some(s[2..].to_string());
-            }
-            s if s.starts_with('-') => {
-                return Err(CliError::usage(format!("unrecognized postgres option \"{s}\"")));
-            }
-            other => {
-                return Err(CliError::usage(format!("unexpected argument \"{other}\"")));
-            }
+            s if s.starts_with("-D") && s.len() > 2 => opts.data_dir = Some(s[2..].to_string()),
+            s if s.starts_with('-') => return Err(CliError::usage(format!("unrecognized postgres option \"{s}\""))),
+            other => return Err(CliError::usage(format!("unexpected argument \"{other}\""))),
         }
         i += 1;
     }
@@ -189,6 +176,32 @@ pub fn parse_postgres_args(args: &[String]) -> CliResult<PostgresAction> {
         return Ok(PostgresAction::ShowConfig(param));
     }
     Ok(PostgresAction::Serve(opts))
+}
+
+fn apply_cli_setting(opts: &mut PostgresCliOpts, k: String, val: String) -> CliResult<()> {
+    match k.to_ascii_lowercase().as_str() {
+        "pgarbor.branch_routing" => opts.branch_routing = parse_pg_bool_opt(&k, &val)?,
+        "pgarbor.auto_branch" => {
+            let on = parse_pg_bool_opt(&k, &val)?;
+            opts.auto_branch = on;
+            if on { opts.branch_routing = true; }
+        }
+        _ => {}
+    }
+    opts.settings.push((k, val));
+    Ok(())
+}
+
+fn parse_pg_bool_opt(name: &str, raw: &str) -> CliResult<bool> {
+    parse_pg_bool(raw).ok_or_else(|| CliError::usage(format!("invalid value for parameter \"{name}\": \"{raw}\"")))
+}
+
+fn parse_pg_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
 }
 
 fn parse_c_setting(raw: &str) -> CliResult<(String, String)> {
@@ -468,6 +481,8 @@ pub fn run_postgres(args: &[String]) -> CliResult<Exit> {
             println!("  -C NAME                    print value of run-time parameter, then exit");
             println!("  --config-file=FILE         main configuration file");
             println!("  --hba-file=FILE            host-based authentication file");
+            println!("  --branch-routing           enable database@branch connection routing");
+            println!("  --auto-branch              auto-create missing branches (implies --branch-routing)");
             println!("  -V, --version              output version information, then exit");
             Ok(Exit::OK)
         }
@@ -533,63 +548,32 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
         if let Some(raw_args) = std::env::var("POSTGRES_INITDB_ARGS").ok().filter(|s| !s.is_empty()) {
             let parsed = split_initdb_args(&raw_args)?;
             if let crate::cmd::initdb::InitdbAction::Init(extra) = crate::cmd::initdb::parse_initdb_args(&parsed)? {
-                if extra.no_sync {
-                    init_opts.no_sync = true;
-                }
-                if let Some(a) = extra.auth {
-                    init_opts.auth_local = a.clone();
-                    init_opts.auth_host = a;
-                }
-                if let Some(a) = extra.auth_local {
-                    init_opts.auth_local = a;
-                }
-                if let Some(a) = extra.auth_host {
-                    init_opts.auth_host = a;
-                }
+                if extra.no_sync { init_opts.no_sync = true; }
+                if let Some(a) = extra.auth { init_opts.auth_local = a.clone(); init_opts.auth_host = a; }
+                if let Some(a) = extra.auth_local { init_opts.auth_local = a; }
+                if let Some(a) = extra.auth_host { init_opts.auth_host = a; }
             }
         }
-        if let Some(host) = &cli.listen_addresses {
-            init_opts.listen_addresses = host.clone();
-        }
-        if let Some(port) = cli.port {
-            init_opts.port = port;
-        }
-        if let Some(max_c) = cli.max_connections {
-            init_opts.max_connections = max_c;
-        }
+        if let Some(host) = &cli.listen_addresses { init_opts.listen_addresses = host.clone(); }
+        if let Some(port) = cli.port { init_opts.port = port; }
+        if let Some(max_c) = cli.max_connections { init_opts.max_connections = max_c; }
         let outcome = crate::cmd::initdb::init_data_dir(&init_opts)?;
-        for w in &outcome.warnings {
-            eprintln!("{w}");
-        }
+        for w in &outcome.warnings { eprintln!("{w}"); }
         init_auth_host = Some(init_opts.auth_host);
     }
 
     // Build effective -c overrides (CLI flags + explicit -c pairs).
     let mut cli_overrides = cli.settings.clone();
-    if let Some(h) = &cli.listen_addresses {
-        cli_overrides.push(("listen_addresses".to_string(), h.clone()));
-    }
-    if let Some(p) = cli.port {
-        cli_overrides.push(("port".to_string(), p.to_string()));
-    }
-    if let Some(k) = &cli.socket_dir {
-        cli_overrides.push(("unix_socket_directories".to_string(), k.clone()));
-    }
-    if let Some(n) = cli.max_connections {
-        cli_overrides.push(("max_connections".to_string(), n.to_string()));
-    }
+    if let Some(h) = &cli.listen_addresses { cli_overrides.push(("listen_addresses".into(), h.clone())); }
+    if let Some(p) = cli.port { cli_overrides.push(("port".into(), p.to_string())); }
+    if let Some(k) = &cli.socket_dir { cli_overrides.push(("unix_socket_directories".into(), k.clone())); }
+    if let Some(n) = cli.max_connections { cli_overrides.push(("max_connections".into(), n.to_string())); }
 
     let config_override = cli.config_file.as_deref().map(Path::new);
     let mut loaded = crate::config_file::load_data_dir(&data_dir, config_override, &cli_overrides)?;
 
-    let hba_path = cli
-        .hba_file
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(|| loaded.get("hba_file").map(|v| {
-            let p = Path::new(v);
-            if p.is_absolute() { p.to_path_buf() } else { data_dir.join(p) }
-        }))
+    let hba_path = cli.hba_file.as_deref().map(PathBuf::from)
+        .or_else(|| loaded.get("hba_file").map(|v| { let p = Path::new(v); if p.is_absolute() { p.to_path_buf() } else { data_dir.join(p) } }))
         .unwrap_or_else(|| data_dir.join("pg_hba.conf"));
 
     let raw_listen = loaded.get("listen_addresses").unwrap_or("127.0.0.1").to_string();
@@ -627,18 +611,9 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
         Some(s) => s.parse().map_err(|_| CliError::usage(format!("invalid port \"{s}\"")))?,
         None => std::env::var("PGPORT").ok().and_then(|s| s.parse().ok()).unwrap_or(5432),
     };
-    let max_connections: usize = loaded
-        .get("max_connections")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(100);
-    let max_prepared_transactions: usize = loaded
-        .get("max_prepared_transactions")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let socket_dir = loaded
-        .get("unix_socket_directories")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
+    let max_connections: usize = loaded.get("max_connections").and_then(|s| s.parse().ok()).unwrap_or(100);
+    let max_prepared_transactions: usize = loaded.get("max_prepared_transactions").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let socket_dir = loaded.get("unix_socket_directories").filter(|s| !s.is_empty()).map(PathBuf::from);
 
     let db = crate::open::open_database(
         &db_path,
@@ -680,16 +655,9 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     cfg.max_connections = max_connections;
     cfg.allow_nonloopback = allow_nonloopback;
     cfg.command_line_gucs = cli_overrides.clone();
+    apply_branch_routing(&mut cfg, &cli, &loaded)?;
     if let Some(ssl_raw) = loaded.get("ssl") {
-        match parse_pg_bool(ssl_raw) {
-            Some(true) => configure_optional_tls(&mut cfg, &loaded, &data_dir)?,
-            Some(false) => {}
-            None => {
-                return Err(CliError::usage(format!(
-                    "invalid value for parameter \"ssl\": \"{ssl_raw}\""
-                )));
-            }
-        }
+        if parse_pg_bool_opt("ssl", ssl_raw)? { configure_optional_tls(&mut cfg, &loaded, &data_dir)?; }
     }
     if let Some(hba_cfg) = hba {
         cfg = cfg.with_hba(hba_cfg);
@@ -763,12 +731,14 @@ fn append_remote_hba_rule(path: &Path, auth_method: &str) -> CliResult<()> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn parse_pg_bool(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "on" | "true" | "yes" | "1" => Some(true),
-        "off" | "false" | "no" | "0" => Some(false),
-        _ => None,
-    }
+fn apply_branch_routing(cfg: &mut pgarbor_wire::ServerConfig, cli: &PostgresCliOpts, loaded: &crate::config_file::LoadedConfig) -> CliResult<()> {
+    let auto = loaded.get("pgarbor.auto_branch")
+        .map(|v| parse_pg_bool_opt("pgarbor.auto_branch", v)).transpose()?.unwrap_or(cli.auto_branch);
+    let routing = loaded.get("pgarbor.branch_routing")
+        .map(|v| parse_pg_bool_opt("pgarbor.branch_routing", v)).transpose()?.unwrap_or(cli.branch_routing);
+    cfg.auto_branch = auto || cli.auto_branch;
+    cfg.branch_routing = cfg.auto_branch || routing || cli.branch_routing;
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -824,27 +794,48 @@ mod tests {
 
     #[test]
     fn parses_postgres_flags_and_show_config() {
-        let args: Vec<String> = [
-            "-D", "/pgdata",
-            "-h", "0.0.0.0",
-            "-p", "5433",
-            "-c", "work_mem=64MB",
-            "--hba-file=/etc/pg_hba.conf",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        let PostgresAction::Serve(opts) = parse_postgres_args(&args).expect("parse") else {
-            panic!("expected Serve");
-        };
+        let args: Vec<String> = ["-D", "/pgdata", "-h", "0.0.0.0", "-p", "5433", "-c", "work_mem=64MB", "--hba-file=/etc/pg_hba.conf"]
+            .into_iter().map(String::from).collect();
+        let PostgresAction::Serve(opts) = parse_postgres_args(&args).expect("parse") else { panic!("expected Serve") };
         assert_eq!(opts.data_dir.as_deref(), Some("/pgdata"));
         assert_eq!(opts.listen_addresses.as_deref(), Some("0.0.0.0"));
         assert_eq!(opts.port, Some(5433));
         assert_eq!(opts.settings, vec![("work_mem".to_string(), "64MB".to_string())]);
         assert_eq!(opts.hba_file.as_deref(), Some("/etc/pg_hba.conf"));
-
+        assert!(!opts.branch_routing && !opts.auto_branch);
         let show: Vec<String> = ["-C", "server_version"].into_iter().map(String::from).collect();
         assert_eq!(parse_postgres_args(&show).expect("show"), PostgresAction::ShowConfig("server_version".into()));
+    }
+
+    #[test]
+    fn parses_and_wires_branch_routing_and_auto_branch() {
+        let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let PostgresAction::Serve(o1) = parse_postgres_args(&sv(&["--branch-routing"])).expect("flag") else { panic!() };
+        assert!(o1.branch_routing && !o1.auto_branch);
+        let PostgresAction::Serve(o2) = parse_postgres_args(&sv(&["--auto-branch"])).expect("auto") else { panic!() };
+        assert!(o2.branch_routing && o2.auto_branch);
+        let PostgresAction::Serve(o3) = parse_postgres_args(&sv(&["-c", "pgarbor.branch_routing=on"])).expect("c routing") else { panic!() };
+        assert!(o3.branch_routing && !o3.auto_branch);
+        let PostgresAction::Serve(o4) = parse_postgres_args(&sv(&["-c", "pgarbor.auto_branch=true"])).expect("c auto") else { panic!() };
+        assert!(o4.branch_routing && o4.auto_branch);
+        assert!(parse_postgres_args(&sv(&["-c", "pgarbor.auto_branch=maybe"])).is_err());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("postgresql.conf"), "pgarbor.auto_branch = on\n").expect("write");
+        let loaded = crate::config_file::load_data_dir(dir.path(), None, &[]).expect("load");
+        let mut cfg = pgarbor_wire::ServerConfig::loopback("main");
+        apply_branch_routing(&mut cfg, &PostgresCliOpts::default(), &loaded).expect("wire conf");
+        assert!(cfg.branch_routing && cfg.auto_branch);
+
+        let mut cfg2 = pgarbor_wire::ServerConfig::loopback("main");
+        let empty = crate::config_file::load_data_dir(dir.path(), None, &[("pgarbor.auto_branch".into(), "off".into())]).expect("load off");
+        apply_branch_routing(&mut cfg2, &PostgresCliOpts::default(), &empty).expect("wire off");
+        assert!(!cfg2.branch_routing && !cfg2.auto_branch);
+
+        let mut cfg3 = pgarbor_wire::ServerConfig::loopback("main");
+        let loaded_empty = crate::config_file::load_data_dir(tempfile::tempdir().expect("td").path(), None, &[]).expect("load empty");
+        apply_branch_routing(&mut cfg3, &o2, &loaded_empty).expect("wire cli");
+        assert!(cfg3.branch_routing && cfg3.auto_branch);
     }
 
     #[test]
