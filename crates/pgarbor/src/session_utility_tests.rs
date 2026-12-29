@@ -539,8 +539,9 @@ fn do_block_load_library_checks_superuser_and_security_definer() -> Result<()> {
          CREATE FUNCTION f_load_auto_explain() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ \
          BEGIN LOAD 'auto_explain'; END $$;",
     )?;
-    // Superuser succeeds.
+    // Superuser succeeds and actually loads `auto_explain`.
     s.simple_query("DO $$ BEGIN LOAD 'auto_explain'; END $$;")?;
+    assert!(scalar_text(&mut s, "SHOW auto_explain.log_min_duration")?.len() > 0);
 
     // Non-superuser fails 42501 directly, succeeds via SECURITY DEFINER owned by superuser.
     let mut u = db.session("main", SessionOptions { user: "u_loader".into(), ..SessionOptions::default() })?;
@@ -574,12 +575,16 @@ fn do_block_explain_create_table_as_execute() -> Result<()> {
              FOR r IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) CREATE TEMP TABLE IF NOT EXISTS t_exp AS EXECUTE p_ctas(99)' LOOP \
                  INSERT INTO exp_log VALUES ('skip', r.\"QUERY PLAN\"); \
              END LOOP; \
+             FOR r IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) CREATE TEMP TABLE IF NOT EXISTS t_exp AS EXECUTE no_such_prep(1)' LOOP \
+                 INSERT INTO exp_log VALUES ('skip_missing', r.\"QUERY PLAN\"); \
+             END LOOP; \
          END $$;",
     )?;
     assert!(scalar_text(&mut s, "SELECT string_agg(line, E'\\n') FROM exp_log WHERE kind = 'plain'")?.contains("Result"));
-    assert!(scalar_text(&mut s, "SELECT string_agg(line, E'\\n') FROM exp_log WHERE kind = 'analyze'")?.contains("Result"));
+    let analyze_text = scalar_text(&mut s, "SELECT string_agg(line, E'\\n') FROM exp_log WHERE kind = 'analyze'")?;
+    assert!(analyze_text.contains("Result") && analyze_text.contains("actual rows="), "unexpected ANALYZE plan:\n{analyze_text}");
     assert!(scalar_text(&mut s, "SELECT string_agg(line, E'\\n') FROM exp_log WHERE kind = 'nodata'")?.contains("never executed"));
-    assert_eq!(scalar_text(&mut s, "SELECT count(*)::text FROM exp_log WHERE kind = 'skip'")?, "0");
+    assert_eq!(scalar_text(&mut s, "SELECT count(*)::text FROM exp_log WHERE kind IN ('skip', 'skip_missing')")?, "0");
     assert_eq!(scalar_text(&mut s, "SELECT v::text FROM t_exp")?, "42");
     assert_eq!(scalar_text(&mut s, "SELECT count(*)::text FROM t_exp_nd")?, "0");
     Ok(())
@@ -589,6 +594,10 @@ fn do_block_explain_create_table_as_execute() -> Result<()> {
 fn system_catalog_index_stats_import() -> Result<()> {
     let db = Database::in_memory()?;
     let mut s = db.session("main", SessionOptions::default())?;
+    let before_parent = scalar_text(
+        &mut s,
+        "SELECT relpages::text || '|' || reltuples::int4::text || '|' || relallvisible::text FROM pg_class WHERE relname = 'pg_class'",
+    )?;
     assert_eq!(
         scalar_text(
             &mut s,
@@ -607,9 +616,24 @@ fn system_catalog_index_stats_import() -> Result<()> {
     assert_eq!(
         scalar_text(
             &mut s,
+            "SELECT relpages::text || '|' || reltuples::int4::text || '|' || relallvisible::text FROM pg_class WHERE relname = 'pg_class'",
+        )?,
+        before_parent,
+        "restoring system index stats must not clobber owning system table stats"
+    );
+    assert_eq!(
+        scalar_text(
+            &mut s,
             "SELECT pg_restore_attribute_stats('version', 180000, 'schemaname', 'pg_catalog', 'relname', 'pg_class_oid_index', 'attnum', 1::int2, 'inherited', false, 'null_frac', 0.0::float4, 'avg_width', 4, 'n_distinct', (-1.0)::float4)::text",
         )?,
         "true"
+    );
+    assert_eq!(
+        scalar_text(
+            &mut s,
+            "SELECT schemaname || '|' || tablename || '|' || attname FROM pg_stats WHERE tablename = 'pg_class_oid_index'",
+        )?,
+        "pg_catalog|pg_class_oid_index|oid"
     );
     let err = s
         .simple_query("SELECT pg_restore_relation_stats('version', 180000, 'schemaname', 'pg_catalog', 'relname', 'pg_database_oid_index', 'relpages', 5)")

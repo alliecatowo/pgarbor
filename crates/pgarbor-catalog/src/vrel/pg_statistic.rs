@@ -146,10 +146,11 @@ fn pg_stats(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result<Vec<Row>> {
     let graph = RoleGraph::build(snap, ctx.env.database())?;
     let mut out = Vec::new();
     for (oid, c) in column_rows(snap) {
+        let index = snap.index(oid).or_else(|| crate::system_objects::index(oid));
         let (named, attname) = if let Some(table) = snap.relation(oid) {
             let Some(column) = table.columns.iter().find(|a| a.attnum == c.attnum && !a.dropped) else { continue };
             (Named { name: &table.name, namespace: table.namespace, table: Some(table) }, column.name.clone())
-        } else if let Some(index) = snap.index(oid) {
+        } else if let Some(index) = index {
             let key = usize::try_from(c.attnum - 1).ok().and_then(|i| index.keys.get(i));
             let Some(attname) = key.map(|k| k.name.clone()) else { continue };
             (Named { name: &index.name, namespace: index.namespace, table: snap.relation(index.table) }, attname)
@@ -157,7 +158,7 @@ fn pg_stats(ctx: &ScanContext, rel: &dyn VirtualRelation) -> Result<Vec<Row>> {
             continue;
         };
         // An index has no ACL of its own: only its owner's members may read it.
-        let readable = match snap.index(oid) {
+        let readable = match index {
             Some(index) => graph.has_privs_of_role(ctx.env.current_user(), index.owner)?,
             None => can_select_column(ctx.env, &graph, oid, c.attnum)?,
         };

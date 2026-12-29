@@ -157,12 +157,11 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     Ok(ExecResult::command(format!("SELECT {n}")))
 }
 
-/// `CREATE TABLE AS EXECUTE` inside a function: evaluate the arguments, then analyse and plan the
-/// prepared statement's query and create the table from it.
-pub(crate) fn resolve_create_table_as_execute(
+/// Bind `CREATE TABLE AS EXECUTE` inside a function without planning it (callers plan once).
+pub(crate) fn bind_create_table_as_execute(
     cx: &mut ExecContext,
     bound: &BoundCreateTableAs,
-) -> Result<(BoundCreateTableAs, Plan, Vec<Datum>, Vec<TypeId>)> {
+) -> Result<(BoundCreateTableAs, Vec<Datum>, Vec<TypeId>)> {
     let mut ctas = bound.clone();
     let Some(execute) = ctas.execute.take() else {
         return Err(PgError::internal("CREATE TABLE AS EXECUTE without EXECUTE"));
@@ -195,22 +194,23 @@ pub(crate) fn resolve_create_table_as_execute(
     ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns_in(&bctx, &query, &aliases)?;
     ctas.query = query;
     ctas.from_execute = true;
-    let statement = pgarbor_sql::ir::BoundStatement::CreateTableAs(Box::new(ctas));
-    let plan = crate::spi::plan(cx, &statement, &types)?.ok_or_else(|| PgError::internal("CREATE TABLE AS EXECUTE produced no plan"))?;
-    let pgarbor_sql::ir::BoundStatement::CreateTableAs(ctas) = statement else {
-        return Err(PgError::internal("CREATE TABLE AS changed its kind"));
-    };
-    Ok((*ctas, plan, values, types))
+    Ok((ctas, values, types))
+}
+
+/// Swap `cx.se.params`/`param_types` for `f`, restoring unconditionally even on panic.
+pub(crate) fn with_params<R>(cx: &mut ExecContext, values: Vec<Datum>, types: Vec<TypeId>, f: impl FnOnce(&mut ExecContext) -> R) -> R {
+    let (sv, st) = (std::mem::replace(&mut cx.se.params, values), std::mem::replace(&mut cx.se.param_types, types));
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx)));
+    (cx.se.params, cx.se.param_types) = (sv, st);
+    match out { Ok(r) => r, Err(p) => std::panic::resume_unwind(p) }
 }
 
 fn create_table_as_execute(cx: &mut ExecContext, bound: &BoundCreateTableAs) -> Result<ExecResult> {
-    let (ctas, plan, values, types) = resolve_create_table_as_execute(cx, bound)?;
-    let saved_values = std::mem::replace(&mut cx.se.params, values);
-    let saved_types = std::mem::replace(&mut cx.se.param_types, types);
-    let result = exec_create_table_as(cx, &ctas, Some(&plan));
-    cx.se.params = saved_values;
-    cx.se.param_types = saved_types;
-    result
+    let (ctas, values, types) = bind_create_table_as_execute(cx, bound)?;
+    let stmt = pgarbor_sql::ir::BoundStatement::CreateTableAs(Box::new(ctas));
+    let plan = crate::spi::plan(cx, &stmt, &types)?.ok_or_else(|| PgError::internal("CREATE TABLE AS EXECUTE produced no plan"))?;
+    let pgarbor_sql::ir::BoundStatement::CreateTableAs(ctas) = stmt else { return Err(PgError::internal("CREATE TABLE AS changed its kind")) };
+    with_params(cx, values, types, |cx| exec_create_table_as(cx, &ctas, Some(&plan)))
 }
 
 /// `EXPLAIN ANALYZE` of `CREATE TABLE AS` (PG: `ExplainOneUtility` hands the query to `ExplainOnePlan`

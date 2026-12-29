@@ -189,7 +189,7 @@ fn bind_marker_defaults(cx: &ExecContext, table: Oid, attnums: &[i16]) -> Result
     attnums
         .iter()
         .map(|attnum| {
-            let Some(col) = rel.columns.iter().find(|c| c.attnum == *attnum) else {
+            let Some(col) = rel.columns.iter().find(|c| c.attnum == *attnum && !c.dropped) else {
                 return Ok(None);
             };
             let Some(default) = col.default.as_ref().filter(|_| col.generated.is_none()) else {

@@ -68,7 +68,7 @@ impl Notices {
         }
         // Everything queued before the attempt has left the queue, so what is in it is the attempt's.
         queue.clear();
-        let gone = (ahead.sent.get() - self.sent) + self.skip.saturating_sub(ahead.skip.get());
+        let gone = ahead.sent.get().saturating_sub(self.sent) + self.skip.saturating_sub(ahead.skip.get());
         ahead.skip.set(ahead.skip.get() + gone.saturating_sub(self.reaching));
     }
 }
@@ -89,10 +89,16 @@ pub(crate) fn attempt<T>(
     let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cx))) {
         Ok(out) => out,
         Err(payload) => {
-            cx.stmt.deferred.rollback_level(deferred);
-            let _ = end(cx, level, true);
-            let _ = cx.txn.end_attempt(mark, true);
-            notices.unraise(cx);
+            let abandoned = cx.stmt.boundaries == boundaries;
+            match abandoned {
+                true => cx.stmt.deferred.rollback_level(deferred),
+                false => cx.stmt.deferred.release_level(deferred),
+            }
+            let _ = end(cx, level, abandoned);
+            let _ = cx.txn.end_attempt(mark, abandoned);
+            if abandoned {
+                notices.unraise(cx);
+            }
             std::panic::resume_unwind(payload);
         }
     };
@@ -136,5 +142,61 @@ pub fn end(cx: &mut ExecContext, level: Level, abandoned: bool) -> pgarbor_commo
         true if abandoned => cx.se.guc.pop_nest(),
         true => cx.se.guc.release_nest(),
         false => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{EngineServices, GucAccess, SessionEnv};
+    use crate::memtxn::MemTxn;
+    use pgarbor_types::IoConfig;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    struct NestTracker {
+        pushed: Cell<usize>,
+        popped: Cell<usize>,
+        released: Cell<usize>,
+        sub_ended: RefCell<Vec<bool>>,
+    }
+
+    impl GucAccess for NestTracker {
+        fn push_nest(&self) -> pgarbor_common::Result<()> {
+            self.pushed.set(self.pushed.get() + 1);
+            Ok(())
+        }
+        fn pop_nest(&self) -> pgarbor_common::Result<()> {
+            self.popped.set(self.popped.get() + 1);
+            Ok(())
+        }
+        fn release_nest(&self) -> pgarbor_common::Result<()> {
+            self.released.set(self.released.get() + 1);
+            Ok(())
+        }
+    }
+
+    impl EngineServices for NestTracker {
+        fn subtransaction_ended(&self, rolled_back: bool) {
+            self.sub_ended.borrow_mut().push(rolled_back);
+        }
+    }
+
+    #[test]
+    fn attempt_unwinds_and_aborts_level_on_panic() {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrapped");
+        let tracker = NestTracker::default();
+        let rng = Cell::new(0u128);
+        let mut txn = MemTxn::new();
+        let se = SessionEnv::new(env, IoConfig::default(), &tracker, &tracker, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = attempt(&mut cx, |_| true, |_| -> pgarbor_common::Result<()> { panic!("boom") });
+        }));
+        assert!(caught.is_err());
+        assert_eq!(tracker.pushed.get(), 1);
+        assert_eq!(tracker.popped.get(), 1);
+        assert_eq!(tracker.released.get(), 0);
+        assert_eq!(*tracker.sub_ended.borrow(), vec![true]);
     }
 }

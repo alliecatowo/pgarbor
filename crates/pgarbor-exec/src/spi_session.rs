@@ -118,7 +118,16 @@ fn reset_role(cx: &mut ExecContext, local: bool) -> Result<()> {
     reject_restricted_identity_change(cx, "role")?;
     let value = cx.se.guc.reset_value("role").unwrap_or_else(|| "none".to_string());
     // The login recorded the role's OID, which still names it after a rename.
-    let user = cx.se.guc.connection_value("role_oid").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let user = if value == "none" {
+        0
+    } else {
+        cx.se
+            .guc
+            .connection_value("role_oid")
+            .and_then(|v| v.parse::<Oid>().ok())
+            .filter(|&oid| oid != 0)
+            .ok_or_else(|| PgError::internal("session settings have no valid role_oid"))?
+    };
     switch_role(cx, &value, user, local)
 }
 
@@ -128,12 +137,12 @@ pub(crate) fn switch_role(cx: &mut ExecContext, value: &str, user: Oid, local: b
     let user = if value == "none" { session_user } else { user };
     let is_superuser = RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?.is_superuser(user);
     let role_oid = if value == "none" { 0 } else { user };
-    cx.se.guc.set_role(value, role_oid, is_superuser, local)?;
-    // The rest of this statement already runs as that user.
     let path = match cx.se.guc.get("search_path") {
         Some(p) => pgarbor_catalog::search_path::SearchPath::parse(&p)?,
         None => return Err(PgError::internal("session settings have no search_path")),
     };
+    cx.se.guc.set_role(value, role_oid, is_superuser, local)?;
+    // The rest of this statement already runs as that user.
     cx.se.env = cx.se.env.with_current_user(user, &path)?;
     sync_masking_role(cx);
     Ok(())
@@ -233,7 +242,7 @@ pub(super) fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> 
                 }
                 SetValue::FromCurrent => {
                     if s.name.eq_ignore_ascii_case("role") || s.name.eq_ignore_ascii_case("session_authorization") {
-                        reject_restricted_identity_change(cx, &s.name)?;
+                        reject_restricted_identity_change(cx, &s.name.to_ascii_lowercase())?;
                     }
                 }
             }

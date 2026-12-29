@@ -115,14 +115,9 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
     if let BoundStatement::CreateTableAs(ctas) = stmt
         && ctas.execute.is_some()
     {
-        let (resolved, _plan, values, types) = ctas::resolve_create_table_as_execute(cx, ctas)?;
-        let saved_values = std::mem::replace(&mut cx.se.params, values);
-        let saved_types = std::mem::replace(&mut cx.se.param_types, types);
+        let (resolved, values, types) = ctas::bind_create_table_as_execute(cx, ctas)?;
         let resolved_stmt = BoundStatement::CreateTableAs(Box::new(resolved));
-        let result = explain_lines(cx, &resolved_stmt, opts);
-        cx.se.params = saved_values;
-        cx.se.param_types = saved_types;
-        return result;
+        return ctas::with_params(cx, values, types, |cx| explain_lines(cx, &resolved_stmt, opts));
     }
     // Step 2: plan the inner statement, timing the planner for EXPLAIN ANALYZE.
     let mut planner = crate::spi::plan_options(cx);

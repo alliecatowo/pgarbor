@@ -68,6 +68,36 @@ fn bundle_header_round_trip_and_corruption_detection() {
     let (tsha, _) = hash_remaining(&mut tf).expect("hash tampered");
     assert_ne!(tsha, tm.sha256);
 
+    // oci-manifest computes exact full-bundle SHA-256 and size in a single pass.
+    #[derive(Clone, Default)]
+    struct SharedBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let out_buf = SharedBuf::default();
+    let mut ok_ctx = Ctx::with_sinks(true, Box::new(out_buf.clone()), Box::new(Vec::new()));
+    run_oci_manifest(
+        &mut ok_ctx,
+        &BundleOciManifestArgs {
+            bundle: bundle.clone(),
+            reference: "ghcr.io/example/db:v1".to_string(),
+        },
+    )
+    .expect("valid bundle oci-manifest");
+    let orig_raw = std::fs::read(&bundle).expect("read orig raw");
+    let expected_sha = format!("sha256:{}", hex_encode(&pgarbor_common::crypto::sha256(&orig_raw)));
+    let doc: serde_json::Value = serde_json::from_slice(&out_buf.0.lock().unwrap()).expect("oci json");
+    assert_eq!(doc["blob_digest"].as_str(), Some(expected_sha.as_str()));
+    assert_eq!(doc["blob_size"].as_u64(), Some(orig_raw.len() as u64));
+    assert_eq!(doc["manifest"]["layers"][0]["digest"].as_str(), Some(expected_sha.as_str()));
+    assert_eq!(doc["manifest"]["layers"][0]["size"].as_u64(), Some(orig_raw.len() as u64));
+
     // oci-manifest rejects tampered payload.
     let mut ctx = Ctx::with_sinks(false, Box::new(Vec::new()), Box::new(Vec::new()));
     let oci_err = run_oci_manifest(

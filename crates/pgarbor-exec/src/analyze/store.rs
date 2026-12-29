@@ -37,9 +37,14 @@ pub(crate) fn change(cx: &mut ExecContext, table: Oid, f: impl FnOnce(&mut Relat
 /// analyzed while the statement waited for its lock, which does not start it again.
 fn write(cx: &mut ExecContext, table: Oid, create: bool, f: impl FnOnce(&mut RelationStats)) -> Result<()> {
     let old = latest(cx, table)?;
-    let mut new = old.as_deref().cloned().unwrap_or_else(|| RelationStats::new(table));
+    let base = old
+        .as_deref()
+        .cloned()
+        .or_else(|| pgarbor_catalog::builtin::system_statistics::system_relation_stats(table).cloned())
+        .unwrap_or_else(|| RelationStats::new(table));
+    let mut new = base.clone();
     f(&mut new);
-    if old.as_deref() == Some(&new) || (!create && old.is_none() && new == RelationStats::new(table)) {
+    if old.as_deref() == Some(&new) || (!create && old.is_none() && new == base) {
         return Ok(());
     }
     let encode = |row: &RelationStats| codec::encode_object(&CatalogObject::Stats(Arc::new(row.clone())));

@@ -558,6 +558,8 @@ fn b_p2_3_identity_change_hardening() -> Result<()> {
         for name in ["role", "Session_Authorization"] {
             let err = spi_session::session_statement(&mut cx, &from_current(name)).expect_err("FROM CURRENT must fail");
             assert_eq!(err.sqlstate.code(), "42501", "{name}");
+            let lower = name.to_ascii_lowercase();
+            assert!(err.message.contains(&format!("\"{lower}\"")), "expected lowercase parameter in: {}", err.message);
         }
     }
     Ok(())
