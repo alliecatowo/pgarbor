@@ -51,7 +51,7 @@ fn set_config_refuses_a_role_the_session_user_is_not_a_member_of() {
     assert_eq!(code(&mut s, "SELECT set_config('role', 'boss', false)"), "42501");
     assert_eq!(code(&mut s, "SELECT set_config('ROLE', 'postgres', true)"), "42501");
     assert_eq!(code(&mut s, "SELECT set_config('role', 'nobody', false)"), "22023");
-    assert_eq!(code(&mut s, "SELECT set_config('session_authorization', 'boss', false)"), "0A000");
+    assert_eq!(code(&mut s, "SELECT set_config('session_authorization', 'boss', false)"), "42501");
     assert_eq!(text(&mut s, WHO), "low none");
     assert_eq!(code(&mut s, "SELECT * FROM secret"), "42501");
 }

@@ -371,15 +371,29 @@ fn identity_pair(s: &mut Session) -> Result<(String, String)> {
     }
 }
 
+fn scalar_text(s: &mut Session, sql: &str) -> Result<String> {
+    let out = s.simple_query(sql)?;
+    match out.first().map(|o| &o.result) {
+        Some(StatementResult::Rows { rows, .. }) => match rows.first().and_then(|r| r.first()) {
+            Some(Datum::Text(v)) => Ok(v.clone()),
+            other => panic!("expected single text datum from `{sql}`, got {other:?}"),
+        },
+        _ => panic!("expected row from `{sql}`"),
+    }
+}
+
 #[test]
 fn do_block_session_authorization_lifecycle() -> Result<()> {
     let db = Database::in_memory()?;
     let mut s = db.session("main", SessionOptions::default())?;
     s.simple_query("CREATE ROLE u1 LOGIN; CREATE ROLE u2 LOGIN;")?;
 
-    // SET SESSION AUTHORIZATION persists across DO completion.
+    // SET SESSION AUTHORIZATION persists across DO completion and clears role + is_superuser.
+    s.simple_query("SET ROLE u2;")?;
     s.simple_query("DO $$ BEGIN SET SESSION AUTHORIZATION u1; END $$;")?;
     assert_eq!(identity_pair(&mut s)?, ("u1".into(), "u1".into()));
+    assert_eq!(scalar_text(&mut s, "SHOW role")?, "none");
+    assert_eq!(scalar_text(&mut s, "SHOW is_superuser")?, "off");
 
     // Superuser authenticated session can still switch after SET SESSION AUTHORIZATION u1,
     // and SET LOCAL SESSION AUTHORIZATION reverts at statement commit.
@@ -394,15 +408,18 @@ fn do_block_session_authorization_lifecycle() -> Result<()> {
     )?;
     assert_eq!(identity_pair(&mut s)?, ("u1".into(), "u1".into()));
 
-    // Nested subtransaction rollback restores session_user and current_user.
+    // Nested subtransaction rollback restores session_user and current_user (assert switch before raise).
     s.simple_query(
         "DO $$ \
+         DECLARE su text; cu text; \
          BEGIN \
              BEGIN \
                  SET SESSION AUTHORIZATION u2; \
+                 SELECT session_user, current_user INTO su, cu; \
+                 IF su <> 'u2' OR cu <> 'u2' THEN RAISE EXCEPTION 'inner switch failed: %, %', su, cu; END IF; \
                  RAISE EXCEPTION 'rollback auth'; \
              EXCEPTION WHEN others THEN \
-                 NULL; \
+                 IF SQLERRM <> 'rollback auth' THEN RAISE; END IF; \
              END; \
          END $$;",
     )?;
@@ -413,14 +430,21 @@ fn do_block_session_authorization_lifecycle() -> Result<()> {
     assert_eq!(identity_pair(&mut s)?, ("u2".into(), "u2".into()));
     s.simple_query("DO $$ BEGIN RESET SESSION AUTHORIZATION; END $$;")?;
     assert_eq!(identity_pair(&mut s)?, ("postgres".into(), "postgres".into()));
+    assert_eq!(scalar_text(&mut s, "SHOW is_superuser")?, "on");
 
-    // SECURITY DEFINER function rejects SET SESSION AUTHORIZATION with 42501.
+    // SECURITY DEFINER function rejects SET/RESET/set_config('session_authorization') with 42501.
     s.simple_query(
         "CREATE FUNCTION f_secdef_auth() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ \
-         BEGIN SET SESSION AUTHORIZATION u1; END $$;",
+         BEGIN SET SESSION AUTHORIZATION u1; END $$; \
+         CREATE FUNCTION f_secdef_reset() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ \
+         BEGIN RESET SESSION AUTHORIZATION; END $$; \
+         CREATE FUNCTION f_secdef_cfg() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ \
+         BEGIN PERFORM set_config('session_authorization', 'u1', false); END $$;",
     )?;
-    let err = s.simple_query("SELECT f_secdef_auth()").expect_err("SECURITY DEFINER must reject 42501");
-    assert_eq!(err.sqlstate.code(), "42501");
+    for sql in ["SELECT f_secdef_auth()", "SELECT f_secdef_reset()", "SELECT f_secdef_cfg()"] {
+        let err = s.simple_query(sql).expect_err("SECURITY DEFINER must reject 42501");
+        assert_eq!(err.sqlstate.code(), "42501", "{sql}");
+    }
 
     // Non-superuser login denied 42501 for another role, allowed for self and RESET.
     let mut u1 = db.session("main", SessionOptions { user: "u1".into(), ..SessionOptions::default() })?;
@@ -430,5 +454,78 @@ fn do_block_session_authorization_lifecycle() -> Result<()> {
     assert_eq!(err.sqlstate.code(), "42501");
     u1.simple_query("DO $$ BEGIN SET SESSION AUTHORIZATION u1; RESET SESSION AUTHORIZATION; END $$;")?;
     assert_eq!(identity_pair(&mut u1)?, ("u1".into(), "u1".into()));
+    Ok(())
+}
+
+#[test]
+fn do_block_session_authorization_syncs_library_guc_rights() -> Result<()> {
+    let db = Database::in_memory()?;
+    let mut s = db.session("main", SessionOptions::default())?;
+    s.simple_query("CREATE ROLE u1 LOGIN;")?;
+
+    // Downgrade via DO block must also clear GucInner::rights.superuser for library GUCs.
+    s.simple_query("DO $$ BEGIN SET SESSION AUTHORIZATION u1; END $$;")?;
+    assert_eq!(identity_pair(&mut s)?, ("u1".into(), "u1".into()));
+    let err = s
+        .simple_query("SET pgcrypto.builtin_crypto_enabled = 'fips';")
+        .expect_err("non-superuser u1 must be denied library superuser GUC");
+    assert_eq!(err.sqlstate.code(), "42501");
+
+    // Reset back to superuser and verify library GUC succeeds again.
+    s.simple_query("DO $$ BEGIN RESET SESSION AUTHORIZATION; END $$;")?;
+    s.simple_query("SET pgcrypto.builtin_crypto_enabled = 'on';")?;
+
+    // Mirror rollback case: downgrade inside txn, trigger rights check as u1, then ROLLBACK.
+    s.simple_query("BEGIN; DO $$ BEGIN SET SESSION AUTHORIZATION u1; END $$; SET work_mem = '8MB';")?;
+    let err = s
+        .simple_query("SET pgcrypto.builtin_crypto_enabled = 'fips';")
+        .expect_err("u1 inside txn must be denied library superuser GUC");
+    assert_eq!(err.sqlstate.code(), "42501");
+    s.simple_query("ROLLBACK;")?;
+    assert_eq!(identity_pair(&mut s)?, ("postgres".into(), "postgres".into()));
+    s.simple_query("SET pgcrypto.builtin_crypto_enabled = 'on';")?;
+    Ok(())
+}
+
+#[test]
+fn parallel_worker_pg_settings_preserves_raw_units() -> Result<()> {
+    let db = Database::in_memory()?;
+    let mut s = db.session("main", SessionOptions::default())?;
+    s.simple_query(
+        "CREATE TABLE t_p(id int); \
+         INSERT INTO t_p SELECT g FROM generate_series(1, 10) g; \
+         CREATE FUNCTION f_worker_setting(p text) RETURNS text LANGUAGE sql PARALLEL SAFE AS $$ \
+             SELECT setting FROM pg_settings WHERE name = p \
+         $$; \
+         SET debug_parallel_query = 'regress'; \
+         SET max_parallel_workers_per_gather = 2; \
+         SET parallel_setup_cost = 0; \
+         SET parallel_tuple_cost = 0; \
+         SET work_mem = '4MB';",
+    )?;
+    let explain = s.simple_query(
+        "EXPLAIN SELECT f_worker_setting('work_mem') FROM t_p LIMIT 1",
+    )?;
+    let plan_text = match explain.first().map(|o| &o.result) {
+        Some(StatementResult::Rows { rows, .. }) => rows
+            .iter()
+            .filter_map(|r| match r.first() {
+                Some(Datum::Text(t)) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => panic!("expected EXPLAIN rows"),
+    };
+    assert!(plan_text.contains("Gather"), "expected Gather in plan:\n{plan_text}");
+    assert_eq!(scalar_text(&mut s, "SELECT f_worker_setting('work_mem') FROM t_p LIMIT 1")?, "4096");
+    assert_eq!(
+        scalar_text(&mut s, "SELECT f_worker_setting('max_parallel_workers_per_gather') FROM t_p LIMIT 1")?,
+        "0"
+    );
+    assert_eq!(
+        scalar_text(&mut s, "SELECT f_worker_setting('debug_parallel_query') FROM t_p LIMIT 1")?,
+        "off"
+    );
     Ok(())
 }

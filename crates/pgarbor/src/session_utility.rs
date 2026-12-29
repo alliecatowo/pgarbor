@@ -256,6 +256,7 @@ impl Session {
             .with_record_shapes(self.record_shapes.clone())
             // Within a transaction this tells what it has added itself (`check_safe_enum_use`).
             .with_committed(base.committed().cloned());
+        GucAccess::set_parameter_rights(&self.guc, ParameterRights::of(&env)?);
         self.env = Some(env);
         Ok(())
     }
@@ -339,9 +340,7 @@ impl Session {
         };
         let graph = RoleGraph::build(env.snapshot(), env.database())?;
         let is_super = graph.is_superuser(current);
-        if self.guc.show("is_superuser")? != on_off(is_super) {
-            self.guc.force_value("is_superuser", on_off(is_super))?;
-        }
+        self.guc.force_value("is_superuser", on_off(is_super))?;
         self.rebuild_env(&env, current, session)
     }
 
@@ -548,7 +547,11 @@ impl Session {
 
     /// Tell the parameter table what the current user may set, when setting `name` depends on it.
     fn sync_parameter_rights(&mut self, name: &str) -> Result<()> {
-        if crate::guc_def::find_def(name).is_some_and(|d| d.context == GucContext::Superuser) {
+        let needs_rights = match crate::guc_def::find_def(name) {
+            Some(d) => d.context == GucContext::Superuser,
+            None => true,
+        };
+        if needs_rights {
             let rights = ParameterRights::of(&self.refresh_env()?)?;
             GucAccess::set_parameter_rights(&self.guc, rights);
         }

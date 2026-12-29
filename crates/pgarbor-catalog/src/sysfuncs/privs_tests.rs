@@ -346,8 +346,9 @@ fn large_object_privilege_as_of_statement_flag() {
         ("SELECT", true),
         ("SELECT WITH GRANT OPTION", true),
         ("UPDATE", false),
-        ("UPDATE WITH GRANT OPTION", false),
+        ("UPDATE WITH GRANT OPTION", true),
         ("SELECT, UPDATE", false),
+        ("SELECT, UPDATE WITH GRANT OPTION", true),
     ];
     for (priv_str, expected) in cases {
         let mut seen = None;

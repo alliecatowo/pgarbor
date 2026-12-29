@@ -143,10 +143,11 @@ pub(super) fn simple_privilege(
 }
 
 /// `has_largeobject_privilege`: NULL for a missing object. The executor supplies `find` (owner and
-/// ACL), because large objects live outside the catalog snapshot. Its second argument is true for the reading
-/// privilege, which PostgreSQL checks on the object as the running statement sees it.
+/// ACL), because large objects live outside the catalog snapshot. Its second argument is true whenever
+/// plain `UPDATE` is not requested, in which case PostgreSQL checks the object under the active snapshot
+/// (`acl.c::has_lo_priv_byid`).
 ///
-/// `lo_compat`: the `lo_compat_privileges` setting. PG `has_lo_privilege_id` answers true for any object
+/// `lo_compat`: the `lo_compat_privileges` setting. PG `has_lo_priv_byid` answers true for any object
 /// that exists in that mode, whatever its ACL.
 pub fn has_large_object_privilege(
     env: &CatalogEnv,
@@ -160,7 +161,7 @@ pub fn has_large_object_privilege(
         return Err(PgError::internal("large object argument must be an oid"));
     };
     let mask = parse_privs(text_arg(p.priv_arg)?, LARGEOBJECT_WORDS, false)?;
-    let Some((owner, acl)) = find(oid, (mask.plain | mask.grant) & acl_mode::UPDATE == 0)? else {
+    let Some((owner, acl)) = find(oid, mask.plain & acl_mode::UPDATE == 0)? else {
         return Ok(Datum::Null);
     };
     if lo_compat {

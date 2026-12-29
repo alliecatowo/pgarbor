@@ -167,6 +167,8 @@ impl Participant {
 struct WorkerGuc<'a> {
     values: RefCell<HashMap<String, String>>,
     saved: RefCell<Vec<HashMap<String, String>>>,
+    mutated: RefCell<HashMap<String, String>>,
+    saved_mutated: RefCell<Vec<HashMap<String, String>>>,
     setting_rows: &'a [SettingRow],
 }
 
@@ -175,25 +177,33 @@ impl GucAccess for WorkerGuc<'_> {
         self.values.borrow().get(&name.to_ascii_lowercase()).cloned()
     }
     fn set(&self, name: &str, value: &str, _is_local: bool) -> Result<String> {
-        self.values.borrow_mut().insert(name.to_ascii_lowercase(), value.to_string());
+        let lower = name.to_ascii_lowercase();
+        self.values.borrow_mut().insert(lower.clone(), value.to_string());
+        self.mutated.borrow_mut().insert(lower, value.to_string());
         Ok(value.to_string())
     }
     fn set_role(&self, name: &str, _role_oid: Oid, _is_superuser: bool, _is_local: bool) -> Result<()> {
         self.values.borrow_mut().insert("role".into(), name.to_string());
+        self.mutated.borrow_mut().insert("role".into(), name.to_string());
         Ok(())
     }
     fn push_nest(&self) -> Result<()> {
         self.saved.borrow_mut().push(self.values.borrow().clone());
+        self.saved_mutated.borrow_mut().push(self.mutated.borrow().clone());
         Ok(())
     }
     fn pop_nest(&self) -> Result<()> {
         if let Some(values) = self.saved.borrow_mut().pop() {
             *self.values.borrow_mut() = values;
         }
+        if let Some(mutated) = self.saved_mutated.borrow_mut().pop() {
+            *self.mutated.borrow_mut() = mutated;
+        }
         Ok(())
     }
     fn release_nest(&self) -> Result<()> {
         self.saved.borrow_mut().pop();
+        self.saved_mutated.borrow_mut().pop();
         Ok(())
     }
     fn check_setting(&self, _name: &str, _value: &str) -> Result<()> {
@@ -206,13 +216,13 @@ impl GucAccess for WorkerGuc<'_> {
         Ok(())
     }
     fn settings(&self) -> Result<Vec<SettingRow>> {
-        let values = self.values.borrow();
+        let mutated = self.mutated.borrow();
         Ok(self
             .setting_rows
             .iter()
             .cloned()
             .map(|mut row| {
-                if let Some(value) = values.get(&row.name.to_ascii_lowercase()) {
+                if let Some(value) = mutated.get(&row.name.to_ascii_lowercase()) {
                     row.setting = Some(value.clone());
                 }
                 row
@@ -302,6 +312,8 @@ fn run_plan(leader: &Leader, stopped: &Cell<bool>, worker: bool) -> Result<Outpu
     let guc = WorkerGuc {
         values: RefCell::new(leader.settings.clone()),
         saved: RefCell::default(),
+        mutated: RefCell::default(),
+        saved_mutated: RefCell::default(),
         setting_rows: &leader.setting_rows,
     };
     let services = NoServices;
@@ -1237,17 +1249,22 @@ mod tests {
         let rows = vec![
             SettingRow {
                 name: "max_parallel_workers_per_gather".into(),
-                setting: Some("2".into()),
+                setting: Some("0".into()),
                 ..SettingRow::default()
             },
             SettingRow {
                 name: "debug_parallel_query".into(),
-                setting: Some("on".into()),
+                setting: Some("off".into()),
                 ..SettingRow::default()
             },
             SettingRow {
                 name: "work_mem".into(),
-                setting: Some("4MB".into()),
+                setting: Some("4096".into()),
+                ..SettingRow::default()
+            },
+            SettingRow {
+                name: "archive_command".into(),
+                setting: Some("(disabled)".into()),
                 ..SettingRow::default()
             },
         ];
@@ -1255,7 +1272,14 @@ mod tests {
         values.insert("max_parallel_workers_per_gather".into(), "0".into());
         values.insert("debug_parallel_query".into(), "off".into());
         values.insert("work_mem".into(), "4MB".into());
-        let guc = WorkerGuc { values: RefCell::new(values), saved: RefCell::default(), setting_rows: &rows };
+        values.insert("archive_command".into(), String::new());
+        let guc = WorkerGuc {
+            values: RefCell::new(values),
+            saved: RefCell::default(),
+            mutated: RefCell::default(),
+            saved_mutated: RefCell::default(),
+            setting_rows: &rows,
+        };
 
         let lookup = |rows: &[SettingRow], name: &str| {
             rows.iter().find(|r| r.name == name).and_then(|r| r.setting.as_deref()).map(str::to_string)
@@ -1263,13 +1287,20 @@ mod tests {
         let initial = guc.settings()?;
         assert_eq!(lookup(&initial, "max_parallel_workers_per_gather").as_deref(), Some("0"));
         assert_eq!(lookup(&initial, "debug_parallel_query").as_deref(), Some("off"));
-        assert_eq!(lookup(&initial, "work_mem").as_deref(), Some("4MB"));
+        assert_eq!(lookup(&initial, "work_mem").as_deref(), Some("4096"));
+        assert_eq!(lookup(&initial, "archive_command").as_deref(), Some("(disabled)"));
 
+        guc.push_nest()?;
         guc.set("WORK_MEM", "16MB", true)?;
         let updated = guc.settings()?;
         assert_eq!(lookup(&updated, "work_mem").as_deref(), Some("16MB"));
+        assert_eq!(lookup(&updated, "archive_command").as_deref(), Some("(disabled)"));
         assert_eq!(lookup(&updated, "max_parallel_workers_per_gather").as_deref(), Some("0"));
         assert_eq!(lookup(&updated, "debug_parallel_query").as_deref(), Some("off"));
+
+        guc.pop_nest()?;
+        let reverted = guc.settings()?;
+        assert_eq!(lookup(&reverted, "work_mem").as_deref(), Some("4096"));
         Ok(())
     }
 }

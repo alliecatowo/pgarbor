@@ -1167,7 +1167,6 @@ impl Session {
                     }
                 }))
             });
-            listen.borrow_mut().begin_level(None);
             let outcome = f(&mut cx);
             drop(plpgsql_guard);
             drop(waiting);
@@ -1190,12 +1189,6 @@ impl Session {
                 }
             }
             drop(cx);
-            if !ended_transaction {
-                if abandoned {
-                    listen.borrow_mut().rollback_level(None);
-                }
-                listen.borrow_mut().release_level(None);
-            }
             match abandoned {
                 true => {
                     *notices_sent += ahead.sent.get();

@@ -148,7 +148,7 @@ fn set_session_authorization(cx: &mut ExecContext, name: &str, local: bool) -> R
         .guc
         .connection_value("session_authorization_oid")
         .and_then(|v| v.parse::<Oid>().ok())
-        .unwrap_or_else(|| cx.se.env.session_user());
+        .ok_or_else(|| PgError::internal("session settings have no session_authorization_oid"))?;
     let Some(role) = cx.se.env.snapshot().role_by_name(name) else {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("role \"{name}\" does not exist")));
     };
@@ -171,7 +171,7 @@ fn reset_session_authorization(cx: &mut ExecContext, local: bool) -> Result<()> 
         .guc
         .connection_value("session_authorization_oid")
         .and_then(|v| v.parse::<Oid>().ok())
-        .unwrap_or_else(|| cx.se.env.session_user());
+        .ok_or_else(|| PgError::internal("session settings have no session_authorization_oid"))?;
     let auth_name = cx
         .se
         .guc
