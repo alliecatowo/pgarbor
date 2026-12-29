@@ -990,11 +990,10 @@ impl<'e> Printer<'e> {
     /// `get_rule_sortgroupclause` for an expression used as a sort, group or partition key: columns print
     /// bare or qualified, function-like calls are parenthesized.
     fn sort_ref_expr(&self, scope: &ScopeNamer<'_>, e: &BoundExpr) -> Result<String> {
-        if let ExprKind::Column(c) = &e.kind {
-            if let Some(text) = scope.column(c) {
+        if let ExprKind::Column(c) = &e.kind
+            && let Some(text) = scope.column(c) {
                 return Ok(text);
             }
-        }
         self.with_ctx(scope, |ctx| {
             let mut out = String::new();
             sort_key(ctx, e, &mut out)?;
@@ -1355,7 +1354,7 @@ impl<'e> Printer<'e> {
             return Ok(());
         }
         self.target_list(sel, scope, result_names, col_names_visible)?;
-        self.from_clause(" FROM ", sel, scope, enc)?;
+        self.emit_from_clause(" FROM ", sel, scope, enc)?;
         if let Some(w) = &sel.where_ {
             self.keyword(" WHERE ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 1);
             let t = self.expr(scope, w)?;
@@ -1463,7 +1462,7 @@ impl<'e> Printer<'e> {
     }
 
     /// `get_from_clause`.
-    fn from_clause(
+    fn emit_from_clause(
         &mut self,
         prefix: &str,
         sel: &BoundSelect,
@@ -1476,12 +1475,12 @@ impl<'e> Printer<'e> {
         self.keyword(prefix, -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
         for (i, item) in sel.from.iter().enumerate() {
             if i == 0 {
-                self.from_item(item, sel, scope, enc)?;
+                self.emit_from_item(item, sel, scope, enc)?;
                 continue;
             }
             self.buf.push_str(", ");
             let line = std::mem::take(&mut self.buf);
-            let printed = self.from_item(item, sel, scope, enc);
+            let printed = self.emit_from_item(item, sel, scope, enc);
             let text = std::mem::replace(&mut self.buf, line);
             printed?;
             if self.pretty && self.overflows(&text) {
@@ -1493,7 +1492,7 @@ impl<'e> Printer<'e> {
     }
 
     /// `get_from_clause_item`.
-    fn from_item(
+    fn emit_from_item(
         &mut self,
         item: &FromItem,
         sel: &BoundSelect,
@@ -1794,7 +1793,7 @@ impl<'e> Printer<'e> {
         if parens {
             self.buf.push('(');
         }
-        self.from_item(&j.left, sel, scope, enc)?;
+        self.emit_from_item(&j.left, sel, scope, enc)?;
         let keyword = match (j.kind, j.quals.is_some()) {
             (JoinKind::Inner, true) => " JOIN ",
             (JoinKind::Inner, false) => " CROSS JOIN ",
@@ -1813,7 +1812,7 @@ impl<'e> Printer<'e> {
         if right_parens {
             self.buf.push('(');
         }
-        self.from_item(&j.right, sel, scope, enc)?;
+        self.emit_from_item(&j.right, sel, scope, enc)?;
         if right_parens {
             self.buf.push(')');
         }
@@ -1885,7 +1884,7 @@ impl<'e> Printer<'e> {
         col_names_visible: bool,
     ) -> Result<()> {
         let need_paren_left =
-            plain_setop(&s.left).map_or(false, |l| l.op != s.op || l.all != s.all);
+            plain_setop(&s.left).is_some_and(|l| l.op != s.op || l.all != s.all);
         let mut subindent = 0;
         if need_paren_left {
             self.buf.push('(');
@@ -2670,8 +2669,8 @@ fn without_search_cycle(bq: &BoundQuery, spec: &SearchCycle) -> Result<WrittenCt
             _ => None,
         };
     }
-    set.left = Box::new(left);
-    set.right = Box::new(right);
+    *set.left = left;
+    *set.right = right;
     query.output.truncate(query.output.len().saturating_sub(added));
     Ok(WrittenCte { query, added, mark_values })
 }
@@ -2848,11 +2847,10 @@ fn collect_expr<'q>(
             d.add_type(node.ty.oid);
         }
         // XMLTABLE's columns are not expressions of their own.
-        if let ExprKind::Xml(x) = &node.kind {
-            if let XmlOp::Table { columns, .. } = &x.op {
+        if let ExprKind::Xml(x) = &node.kind
+            && let XmlOp::Table { columns, .. } = &x.op {
                 columns.iter().for_each(|c| d.add_type(c.ty.oid));
             }
-        }
         d.named.extend(crate::binder::type_usage::named_type(node));
         for op in node_operators(&node.kind) {
             d.add_operator(op);
@@ -2949,11 +2947,10 @@ fn add_function_row_type(c: &ColumnRef, ty: Oid, stack: &[&[RangeEntry]], d: &mu
         .checked_sub(1 + c.levels_up as usize)
         .zip((c.rt_index as usize).checked_sub(1))
         .and_then(|(level, idx)| stack[level].get(idx));
-    if c.attnum == 0 && entry.is_some_and(|e| matches!(e.kind, RangeKind::Function { .. })) {
-        if ty >= FIRST_NORMAL_OBJECT_ID {
+    if c.attnum == 0 && entry.is_some_and(|e| matches!(e.kind, RangeKind::Function { .. }))
+        && ty >= FIRST_NORMAL_OBJECT_ID {
             d.add(ObjAddr::type_in_text(ty));
         }
-    }
 }
 
 /// Records the relation column behind a `Column` reference (system and whole-row references add nothing;
@@ -2969,17 +2966,15 @@ fn add_column_dep(c: &ColumnRef, stack: &[&[RangeEntry]], d: &mut DepCollector) 
     let idx = (c.rt_index as usize)
         .checked_sub(1)
         .ok_or_else(|| PgError::internal("column reference to range table entry 0"))?;
-    if level == 0 && idx == 0 {
-        if let Some(table) = d.outer_table {
+    if level == 0 && idx == 0
+        && let Some(table) = d.outer_table {
             d.add(ObjAddr::column(table, c.attnum));
         }
-    }
     if let Some(entry) = stack[level].get(idx) {
-        if let RangeKind::Function { funcs, .. } = &entry.kind {
-            if let Some(dep) = function_attribute(d.env, funcs, c.attnum) {
+        if let RangeKind::Function { funcs, .. } = &entry.kind
+            && let Some(dep) = function_attribute(d.env, funcs, c.attnum) {
                 d.add(dep);
             }
-        }
         // A view is bound as the sub-select it expands to; the columns read are still its own.
         let oid = match &entry.kind {
             RangeKind::Relation { oid, .. } => Some(*oid),

@@ -402,8 +402,8 @@ fn settled(b: &Binder, e: BoundExpr) -> BoundExpr {
     match e.kind {
         ExprKind::Cast(mut c) => {
             c.arg = settled(b, c.arg);
-            if c.plan.user_functions().is_empty() {
-                if let Some(val) = c.arg.as_const() {
+            if c.plan.user_functions().is_empty()
+                && let Some(val) = c.arg.as_const() {
                     let ts = TestSession { now: b.ctx.statement_timestamp, ..TestSession::default() };
                     let no_types: [pgarbor_types::TypeId; 0] = [];
                     let ctx = FuncCtx {
@@ -418,7 +418,6 @@ fn settled(b: &Binder, e: BoundExpr) -> BoundExpr {
                         return BoundExpr::constant(d, ty);
                     }
                 }
-            }
             keep(ExprKind::Cast(c))
         }
         ExprKind::Op(mut o) => {
@@ -453,11 +452,10 @@ fn settled(b: &Binder, e: BoundExpr) -> BoundExpr {
         }
         ExprKind::NullTest(mut nt) => {
             nt.arg = settled(b, nt.arg);
-            if !nt.row_semantics {
-                if let Some(d) = nt.arg.as_const() {
+            if !nt.row_semantics
+                && let Some(d) = nt.arg.as_const() {
                     return BoundExpr::constant(Datum::Bool(d.is_null() == nt.is_null), ty);
                 }
-            }
             keep(ExprKind::NullTest(nt))
         }
         ExprKind::BooleanTest(mut bt) => {
@@ -482,11 +480,10 @@ fn settled(b: &Binder, e: BoundExpr) -> BoundExpr {
                 if a.is_null_const() {
                     continue;
                 }
-                if out.is_empty() {
-                    if let Some(d) = a.as_const() {
+                if out.is_empty()
+                    && let Some(d) = a.as_const() {
                         return BoundExpr::constant(d.clone(), ty);
                     }
-                }
                 out.push(a);
             }
             if out.is_empty() {

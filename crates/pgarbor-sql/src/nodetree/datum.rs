@@ -12,7 +12,7 @@ fn varlena(payload: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn pad(out: &mut Vec<u8>, align: usize) {
-    while out.len() % align != 0 {
+    while !out.len().is_multiple_of(align) {
         out.push(0);
     }
 }
@@ -91,7 +91,7 @@ fn container(out: &mut Vec<u8>, flags: u32, keys: &[&str], values: &[&Jsonb]) ->
     let mut index = 0usize;
     let mut put = |out: &mut Vec<u8>, kind: u32, start: usize| -> Option<()> {
         let len = u32::try_from(out.len() - start).ok()?;
-        let entry = if index % 32 == 0 {
+        let entry = if index.is_multiple_of(32) {
             kind | u32::try_from(out.len() - data).ok()? | 0x8000_0000
         } else {
             kind | len

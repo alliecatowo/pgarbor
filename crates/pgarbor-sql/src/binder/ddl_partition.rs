@@ -407,14 +407,13 @@ pub(super) fn bind_partition_by(
 fn bind_key_collation(b: &mut Binder, name: &ObjectName, ty: Option<TypeId>) -> Result<Oid> {
     let qn: QualName = b.qual(name)?;
     let oid = b.env.collation_oid(qn.schema_str(), &qn.name)?;
-    if let Some(ty) = ty {
-        if TypeEnv::type_info(b.env, ty.oid).is_none_or(|t| t.collation == 0) {
+    if let Some(ty) = ty
+        && TypeEnv::type_info(b.env, ty.oid).is_none_or(|t| t.collation == 0) {
             return Err(PgError::new(
                 SqlState::DATATYPE_MISMATCH,
                 format!("collations are not supported by type {}", b.type_name(ty)),
             ));
         }
-    }
     Ok(oid)
 }
 
@@ -450,11 +449,10 @@ fn bind_partition_expr(
         inner = &c.arg;
     }
     let stored_expr = stored::store_expr(b, inner, table, &names)?;
-    if let ExprKind::Column(c) = &inner.kind {
-        if let Some(name) = names(c.attnum) {
+    if let ExprKind::Column(c) = &inner.kind
+        && let Some(name) = names(c.attnum) {
             return Ok(PartitionKeyItemSpec { collation, ..PartitionKeyItemSpec::column(name) });
         }
-    }
     // PG `CheckAttributeType` with CHKATYPE_IS_PARTKEY: a pseudo-type key (record, unknown) is refused first.
     // A whole-row reference has its table's composite type in PG, not record, so it is not refused here.
     let whole_row = bound.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == 0));

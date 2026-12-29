@@ -79,15 +79,14 @@ pub(super) fn named_relation(b: &mut Binder, name: &ObjectName, missing_ok: bool
     // Before any lookup, so IF EXISTS cannot suppress it.
     check_relation_database(b, &qn)?;
     let env = b.env;
-    if let Some(schema) = qn.schema.as_deref() {
-        if env.namespace_oid(schema).is_err() {
+    if let Some(schema) = qn.schema.as_deref()
+        && env.namespace_oid(schema).is_err() {
             if missing_ok {
                 b.notices.push(PgError::notice(format!("schema \"{schema}\" does not exist, skipping")));
                 return Ok(None);
             }
             return Err(PgError::new(SqlState(*b"3F000"), format!("schema \"{schema}\" does not exist")));
         }
-    }
     match env.resolve_relation(qn.schema.as_deref(), &qn.name) {
         Ok(rel) => Ok(Some(rel.oid)),
         Err(e) if missing_ok && (e.sqlstate == SqlState::UNDEFINED_TABLE || e.sqlstate == SqlState(*b"3F000")) => {

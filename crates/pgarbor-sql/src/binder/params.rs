@@ -56,7 +56,7 @@ fn parse_placeholder(text: &str) -> Option<ParamRef> {
     let trimmed = digits.trim_start_matches('0');
     let shown = if trimmed.is_empty() { "0" } else { trimmed };
     match shown.parse::<u32>() {
-        Ok(n) if n >= 1 && n <= MAX_PARAMS => Some(ParamRef::Number(n)),
+        Ok(n) if (1..=MAX_PARAMS).contains(&n) => Some(ParamRef::Number(n)),
         _ => Some(ParamRef::OutOfRange(shown.to_string())),
     }
 }
@@ -175,7 +175,7 @@ pub fn resolve_param(b: &mut Binder, n: u32, target: TypeId, pos: Option<u32>) -
     let unpinnable = target.oid == oids::UNKNOWN
         || (target.oid != oids::RECORD && is_pseudo_type(target.oid))
         || is_polymorphic(target.oid)
-        || (target.oid != oids::RECORD && b.env.type_info(target.oid).map_or(false, |t| t.is_pseudo()));
+        || (target.oid != oids::RECORD && b.env.type_info(target.oid).is_some_and(|t| t.is_pseudo()));
     if unpinnable {
         return Ok(BoundExpr::param(n, current.unwrap_or(TypeId::UNKNOWN)));
     }

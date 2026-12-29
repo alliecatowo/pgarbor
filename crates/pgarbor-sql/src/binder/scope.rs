@@ -299,8 +299,8 @@ pub fn add_namespace_item(b: &mut Binder, rt_index: u32, rel_visible: bool, cols
             }
         }
     }
-    if rel_visible && check_alias {
-        if let Some(alias) = item.alias.as_deref() {
+    if rel_visible && check_alias
+        && let Some(alias) = item.alias.as_deref() {
             // PG checkNameSpaceConflicts: two visible relation items with the same name in one FROM list.
             // Names outside an aliased join are hidden by its alias, so they do not clash with names inside it.
             let scope = b.scope()?;
@@ -315,7 +315,6 @@ pub fn add_namespace_item(b: &mut Binder, rt_index: u32, rel_visible: bool, cols
                 return Err(diag::duplicate_alias(alias, None));
             }
         }
-    }
     b.scope_mut()?.namespace.push(item);
     Ok(())
 }
@@ -889,11 +888,10 @@ pub(super) const INHERITED_USING: &str = "inherited USING";
 /// Type of a whole-row reference: the relation's rowtype, or `record` for other range kinds.
 pub(super) fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Option<u32>) -> Result<TypeId> {
     // A view that was expanded still has rows of its own type.
-    if let Some(view) = entry.access.view.and_then(|oid| b.env.snapshot().relation(oid)) {
-        if view.rowtype != 0 && entry.columns.len() == view.columns.len() {
+    if let Some(view) = entry.access.view.and_then(|oid| b.env.snapshot().relation(oid))
+        && view.rowtype != 0 && entry.columns.len() == view.columns.len() {
             return Ok(TypeId::of(view.rowtype));
         }
-    }
     match &entry.table().kind {
         // The synthetic relation of a table expression scope (CHECK / DEFAULT / generation
         // expressions, `stored::table_expr_scope`) has no rowtype in the catalog.

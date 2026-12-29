@@ -71,7 +71,7 @@ pub fn bind_stored_expr_collation(
     ec: ExprCtx,
 ) -> Result<(BoundExpr, Oid)> {
     let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
-    let _casts = b.env.enter_stored_casts(&stored);
+    let _casts = b.env.enter_stored_casts(stored);
     b.in_stored_text(|b| {
         with_relation_scope(b, rel_oid, |b| {
             let mut bound = bind_text_in_scope(b, &stored.sql, ec)?;
@@ -93,7 +93,7 @@ pub fn bind_stored_default(
     col_type: TypeId,
 ) -> Result<BoundExpr> {
     let bound = bind_stored_expr(b, stored, rel_oid, ec)?;
-    let _casts = b.env.enter_stored_casts(&stored);
+    let _casts = b.env.enter_stored_casts(stored);
     coerce_assignment(b, &BoundArg::new(bound, None), col_name, col_type)
 }
 
@@ -118,11 +118,10 @@ pub(crate) fn with_transition_scope<T>(
     f: impl FnOnce(&mut Binder) -> Result<T>,
 ) -> Result<T> {
     let (kind, mut columns) = relation_range(rel);
-    if let Some((attnum, name)) = renamed {
-        if let Some(c) = usize::try_from(attnum - 1).ok().and_then(|i| columns.get_mut(i)) {
+    if let Some((attnum, name)) = renamed
+        && let Some(c) = usize::try_from(attnum - 1).ok().and_then(|i| columns.get_mut(i)) {
             c.name = name.to_string();
         }
-    }
     push_table_scope(b, "old", kind.clone(), columns.clone())?;
     let res = push_range(b, "new", kind, columns, NEW_ROW).and_then(|()| f(b));
     let _ = b.scopes.pop();
@@ -156,7 +155,7 @@ fn relation_range(rel: &Relation) -> (RangeKind, Vec<RangeColumn>) {
         oid: rel.oid,
         schema: String::new(),
         name: rel.name.clone(),
-        rel_kind: rel.kind.clone(),
+        rel_kind: rel.kind,
         only: false,
         pseudo: None,
         sample: None,
@@ -187,11 +186,10 @@ pub fn virtual_generation_exprs(b: &mut Binder, rel_oid: Oid, rt_index: u32) -> 
     for (slot, name, ty, col_coll, stored) in virtual_cols {
         let coerced = bind_stored_default(b, &stored, rel_oid, ExprCtx::generated(), &name, ty)?;
         let relocated = coerced.transform(&mut |mut e: BoundExpr| -> Result<BoundExpr> {
-            if let ExprKind::Column(c) = &mut e.kind {
-                if c.levels_up == 0 && c.rt_index == 1 {
+            if let ExprKind::Column(c) = &mut e.kind
+                && c.levels_up == 0 && c.rt_index == 1 {
                     c.rt_index = rt_index;
                 }
-            }
             Ok(e)
         })?;
         // PG: a reference to a virtual generated column carries the column's declared collation,
@@ -401,11 +399,10 @@ pub fn collect_dependencies(b: &Binder, e: &BoundExpr, table: Option<Oid>) -> Re
     let mut out: Vec<ObjectAddress> = Vec::new();
     visit_deps(b.env, e, table, &mut out)?;
     e.walk(&mut |node| {
-        if let ExprKind::FieldSelect(f) = &node.kind {
-            if let Some(dep) = super::expr_misc::field_dependency(b.env, f.arg.ty.oid, f.field) {
+        if let ExprKind::FieldSelect(f) = &node.kind
+            && let Some(dep) = super::expr_misc::field_dependency(b.env, f.arg.ty.oid, f.field) {
                 push_dep(&mut out, dep);
             }
-        }
         true
     });
     Ok(out)
@@ -719,15 +716,14 @@ fn visit_deps(env: &pgarbor_catalog::CatalogEnv, e: &BoundExpr, table: Option<Oi
             }
         }
         ExprKind::Column(c) => {
-            if let Some(t) = table {
-                if c.levels_up == 0 && c.rt_index == 1 {
+            if let Some(t) = table
+                && c.levels_up == 0 && c.rt_index == 1 {
                     if c.attnum > 0 {
                         push_dep(out, ObjectAddress::column(t, c.attnum));
                     } else if c.attnum == 0 {
                         push_dep(out, ObjectAddress::relation(t));
                     }
                 }
-            }
         }
         ExprKind::Const(Datum::Oid(_)) if e.ty.oid == pgarbor_types::oids::REGROLE => {
             return Err(regrole_constant_error())
@@ -773,11 +769,10 @@ fn visit_deps(env: &pgarbor_catalog::CatalogEnv, e: &BoundExpr, table: Option<Oi
                 push_dep(out, ObjectAddress::proc(a.agg));
             }
         }
-        ExprKind::WindowFunc(w) => {
-            if user(w.func) {
+        ExprKind::WindowFunc(w)
+            if user(w.func) => {
                 push_dep(out, ObjectAddress::proc(w.func));
             }
-        }
         _ => {}
     }
     // User types of any non-column node (casts, constants, arrays, enum/domain/composite results).

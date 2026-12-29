@@ -280,11 +280,10 @@ fn scan(src: &str, out: &mut Vec<Tok>, standard_strings: bool) -> Result<()> {
                 let mut j = i;
                 while j < n && OP_CHARS.as_bytes().contains(&bytes[j]) {
                     // Stop before the start of a comment.
-                    if (bytes[j] == b'-' && bytes.get(j + 1) == Some(&b'-')) || (bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*')) {
-                        if j > i {
+                    if ((bytes[j] == b'-' && bytes.get(j + 1) == Some(&b'-')) || (bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'*')))
+                        && j > i {
                             break;
                         }
-                    }
                     j += 1;
                 }
                 let mut op = &src[i..j];
@@ -343,8 +342,8 @@ fn read_quoted(src: &str, q: usize, escapes: bool) -> Result<(String, usize)> {
             // Adjacent string continuation across a newline ('a'\n'b') is rare in PL bodies; not merged.
             return Ok((val, i + 1));
         }
-        if escapes && c == b'\\' {
-            if let Some(&nx) = bytes.get(i + 1) {
+        if escapes && c == b'\\'
+            && let Some(&nx) = bytes.get(i + 1) {
                 match nx {
                     b'n' => val.push('\n'),
                     b't' => val.push('\t'),
@@ -361,7 +360,6 @@ fn read_quoted(src: &str, q: usize, escapes: bool) -> Result<(String, usize)> {
                 i += 2;
                 continue;
             }
-        }
         let ch = src[i..].chars().next().unwrap_or(' ');
         val.push(ch);
         i += ch.len_utf8();

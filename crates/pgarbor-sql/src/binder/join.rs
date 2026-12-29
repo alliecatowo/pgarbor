@@ -39,6 +39,7 @@
 //!    added with `cols_visible = true` and the merged column list; `ON` clauses are bound BEFORE this
 //!    change (they see both sides' columns).
 //! 6. Result: `FromItem::Join(Box<JoinItem { kind, left, right, quals }>)`.
+//!
 //! Chains `a JOIN b ON .. JOIN c ON ..` are left-deep: the left item of the second join is the first
 //! join (the ON of the second sees a, b, c).
 use pgarbor_common::{PgError, Result, SqlState};
@@ -66,14 +67,12 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
     let using_names: Vec<UsingName> = match constraint {
         JoinConstraint::Using(names) => {
             let mut names: &[ObjectName] = names;
-            if let Some((last, rest)) = names.split_last() {
-                if let [ObjectNamePart::Identifier(marker), ObjectNamePart::Identifier(alias)] = last.0.as_slice() {
-                    if marker.value == USING_ALIAS_MARKER {
+            if let Some((last, rest)) = names.split_last()
+                && let [ObjectNamePart::Identifier(marker), ObjectNamePart::Identifier(alias)] = last.0.as_slice()
+                    && marker.value == USING_ALIAS_MARKER {
                         using_alias = Some((b.ident(alias), b.pos_span(alias.span)));
                         names = rest;
                     }
-                }
-            }
             using_name_list(b, names)?
         }
         _ => Vec::new(),
@@ -324,7 +323,7 @@ fn last_ns_index(b: &Binder) -> Result<usize> {
 fn check_item_matches(b: &Binder, idx: usize, item: &FromItem) -> Result<()> {
     if let FromItem::Range(rt) = item {
         let ns = &b.scope()?.namespace;
-        let same = ns.get(idx).map_or(false, |ns_item| ns_item.rt_index == Some(*rt));
+        let same = ns.get(idx).is_some_and(|ns_item| ns_item.rt_index == Some(*rt));
         if !same {
             return Err(PgError::internal("binder: JOIN namespace out of step with the FROM tree"));
         }
@@ -614,11 +613,10 @@ fn push_unused(out: &mut Vec<NsColumn>, cols: &[NsColumn], used: &[bool]) {
 fn mark_select_access(b: &mut Binder, e: &BoundExpr) -> Result<()> {
     let mut refs: Vec<(u32, i16)> = Vec::new();
     e.walk(&mut |n: &BoundExpr| {
-        if let ExprKind::Column(c) = &n.kind {
-            if c.levels_up == 0 {
+        if let ExprKind::Column(c) = &n.kind
+            && c.levels_up == 0 {
                 refs.push((c.rt_index, c.attnum));
             }
-        }
         true
     });
     let scope = b.scope_mut()?;

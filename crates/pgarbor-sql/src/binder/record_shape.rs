@@ -96,14 +96,13 @@ fn cte_body<'a>(
     levels_up: u32,
     frame: usize,
 ) -> Option<&'a BoundQuery> {
-    if let Level::Query(q) = level {
-        if levels_up == 0 && !q.ctes.is_empty() {
+    if let Level::Query(q) = level
+        && levels_up == 0 && !q.ctes.is_empty() {
             return match &q.ctes.get(cte_index as usize)?.body {
                 CteBody::Query(body) => Some(body.as_ref()),
                 CteBody::Modify(_) => None,
             };
         }
-    }
     b.cte_frames.get(frame)?.entries.iter().find(|e| e.index == cte_index)?.body.as_deref()
 }
 

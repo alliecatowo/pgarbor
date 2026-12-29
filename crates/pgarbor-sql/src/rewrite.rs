@@ -24,6 +24,7 @@
 //!    aliases` semantics = bind with an environment overlay `{old name -> oid}`.
 //! 4. `deparse_expr` / `deparse_viewdef` -> new `sql`; `bound` stays `None`; `depends_on` unchanged
 //!    (names are not part of dependencies).
+//!
 //! Oracle fixtures: after `ALTER TABLE t RENAME b TO bb`: `pg_get_constraintdef` -> `CHECK ((bb <> ''::text))`;
 //! view `SELECT a, b AS b FROM t` -> ` SELECT a,\n    bb AS b\n   FROM t;` (output alias keeps the OLD
 //! view column name `b` — the view's own column is not renamed); after `ALTER SEQUENCE s RENAME TO s2`:
@@ -190,11 +191,10 @@ fn stored_names(env: &CatalogEnv, sql: &str, deps: &[ObjectAddress]) -> CatalogE
 
 /// The query of a stored view definition.
 fn stored_query(sql: &str) -> Result<Box<Query>> {
-    if let Parsed::Ast(stmt) = parse_one(sql)?.parsed {
-        if let Statement::Query(query) = *stmt {
+    if let Parsed::Ast(stmt) = parse_one(sql)?.parsed
+        && let Statement::Query(query) = *stmt {
             return Ok(query);
         }
-    }
     Err(PgError::internal("a stored view definition is not a query"))
 }
 
@@ -215,12 +215,11 @@ pub fn qualify_stored_definitions(
         let policies = changed.policies.iter_mut().flat_map(|p| [&mut p.using, &mut p.with_check]).flatten();
         for expr in changed.view.iter_mut().map(|v| &mut v.query).chain(policies) {
             // A definition that no longer binds stays as it is; using it reports why.
-            if let Ok(printed) = reprint(rel.oid, expr, &env, &env, true) {
-                if printed.bare_outer {
+            if let Ok(printed) = reprint(rel.oid, expr, &env, &env, true)
+                && printed.bare_outer {
                     expr.sql = printed.sql;
                     expr.generated_aliases = printed.generated_aliases;
                 }
-            }
         }
         if changed != *rel {
             fixed.push(changed);
@@ -453,18 +452,15 @@ fn apply_common_rules(
             Token::SingleQuotedString(s) => {
                 let cast_to_regclass = matches!(at(sig, j + 1), Some(Token::DoubleColon))
                     && is_kw(at(sig, j + 2), &["regclass"]);
-                if cast_to_regclass {
-                    if let Some(value) = regclass(s.as_str())? {
+                if cast_to_regclass
+                    && let Some(value) = regclass(s.as_str())? {
                         repl[idx] = Some(sql_literal(&value));
                     }
-                }
-                if let NameChange::RegObject { regtype, old_schema, old, new_schema, new } = change {
-                    if matches!(at(sig, j + 1), Some(Token::DoubleColon)) && is_kw(at(sig, j + 2), &[regtype]) {
-                        if let Some(value) = reg_object_value(s, [old_schema, old, new_schema, new])? {
+                if let NameChange::RegObject { regtype, old_schema, old, new_schema, new } = change
+                    && matches!(at(sig, j + 1), Some(Token::DoubleColon)) && is_kw(at(sig, j + 2), &[regtype])
+                        && let Some(value) = reg_object_value(s, [old_schema, old, new_schema, new])? {
                             repl[idx] = Some(sql_literal(&value));
                         }
-                    }
-                }
             }
             Token::Word(_) => match change {
                 NameChange::Schema { old, new, .. } => {
@@ -522,11 +518,10 @@ fn rename_object(
         Some((k, schema)) => {
             if schema == old_schema.as_str() {
                 repl[idx] = Some(quote_identifier(new)?);
-                if old_schema != new_schema {
-                    if let Some(&(schema_idx, _)) = sig.get(k) {
+                if old_schema != new_schema
+                    && let Some(&(schema_idx, _)) = sig.get(k) {
                         repl[schema_idx] = Some(quote_identifier(new_schema)?);
                     }
-                }
             }
         }
         None => {
@@ -707,11 +702,13 @@ pub(crate) fn with_binder<T>(env: &CatalogEnv, sql: &str, f: impl FnOnce(&mut Bi
 /// Column scope for the owner table: (table name, (name, type) in attnum order, names for the
 /// deparser). For a `Column` change the OLD name is used in the scope, so the stored text still binds
 /// to the same attnum. The deparser gets the NEW names.
+type TableScope = (String, Vec<(String, TypeId)>, Vec<String>);
+
 fn table_scope(
     env: &CatalogEnv,
     owner: Option<Oid>,
     change: &NameChange,
-) -> Result<(String, Vec<(String, TypeId)>, Vec<String>)> {
+) -> Result<TableScope> {
     let Some(oid) = owner else {
         return Ok((String::new(), Vec::new(), Vec::new()));
     };
@@ -719,7 +716,7 @@ fn table_scope(
         .snapshot()
         .relation(oid)
         .ok_or_else(|| PgError::internal(format!("relation {oid} not found while rewriting a stored expression")))?;
-    let mut scope: Vec<(String, TypeId)> = rel.columns.iter().map(|c| (c.name.clone(), c.type_id.clone())).collect();
+    let mut scope: Vec<(String, TypeId)> = rel.columns.iter().map(|c| (c.name.clone(), c.type_id)).collect();
     let post_names: Vec<String> = scope.iter().map(|(n, _)| n.clone()).collect();
     if let NameChange::Column { attnum, old, .. } = change {
         let slot = usize::try_from(i32::from(*attnum) - 1).ok().and_then(|i| scope.get_mut(i));

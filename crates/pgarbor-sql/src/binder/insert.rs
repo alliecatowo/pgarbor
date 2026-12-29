@@ -37,6 +37,7 @@
 //!    * stored generated column: any non-DEFAULT cell is 428C9 `cannot insert a non-DEFAULT value into
 //!      column "g"` DETAIL `Column "g" is a generated column.`;
 //!    * `DEFAULT` cell -> `SetToDefault{attnum}` (planner substitutes the default expression).
+//!
 //!    For a query source the check applies to the column list (columns named in the list that are
 //!    GENERATED ALWAYS identity or generated: same 428C9 error unless overriding).
 //! 5. `ON CONFLICT`: `on_conflict::bind_on_conflict` (needs the target and column list).
@@ -45,6 +46,7 @@
 //!    columns, source, overriding, on_conflict, returning }>)`. `WITH` on the INSERT (`ins.source`'s
 //!    own `with`, or the statement-level WITH in sqlparser's `Query` wrapping): `cte::bind_with` with
 //!    `top_level = true`; the CTEs go to `BoundInsert::ctes`.
+//!
 //! Privileges: `access.insert_cols` = target columns written; `select` for ON CONFLICT/RETURNING refs.
 use pgarbor_catalog::model::IdentityKind;
 use pgarbor_common::{PgError, Result, SqlState};
@@ -284,12 +286,11 @@ pub(super) fn resolve_column_list(b: &mut Binder, names: &[ObjectName], target: 
     let mut out: Vec<InsertCol> = Vec::with_capacity(names.len());
     for obj in names {
         let entry = insert_target::bind_entry(b, target, obj)?;
-        if let Some(prev) = out.iter().find(|p| p.attnum == entry.attnum) {
-            if prev.path.is_empty() || entry.path.is_empty() {
+        if let Some(prev) = out.iter().find(|p| p.attnum == entry.attnum)
+            && (prev.path.is_empty() || entry.path.is_empty()) {
                 let name = col_of(target, entry.attnum)?.name.clone();
                 return Err(diag::column_specified_twice(&name, entry.pos));
             }
-        }
         out.push(entry);
     }
     Ok(out)
@@ -340,12 +341,11 @@ fn bind_source(
         let r = expand_values_stars(b, vals).and_then(|expanded| {
             bind_values_source(b, expanded.as_ref().unwrap_or(vals), target, cols, explicit, overriding, written_rows)
         });
-        if let Some((i, rv, cv)) = first_saved {
-            if let Some(ns) = b.scope_mut()?.namespace.get_mut(i) {
+        if let Some((i, rv, cv)) = first_saved
+            && let Some(ns) = b.scope_mut()?.namespace.get_mut(i) {
                 ns.rel_visible = rv;
                 ns.cols_visible = cv;
             }
-        }
         for (i, rv, cv) in extra_saved {
             if let Some(ns) = b.scope_mut()?.namespace.get_mut(i) {
                 ns.rel_visible = rv;
@@ -624,12 +624,11 @@ pub(super) fn fold_cells(
     for &attnum in attnums {
         let col = col_of(target, attnum)?;
         let group: Vec<usize> = (0..used.len()).filter(|&i| used[i].attnum == attnum).collect();
-        if let [i] = group.as_slice() {
-            if used[*i].path.is_empty() {
+        if let [i] = group.as_slice()
+            && used[*i].path.is_empty() {
                 out.push(cells[*i].clone());
                 continue;
             }
-        }
         let parts: Vec<(&InsertCol, BoundExpr)> = group.iter().map(|&i| (&used[i], cells[i].clone())).collect();
         out.push(insert_target::fold(b, col, parts)?);
     }
@@ -668,7 +667,7 @@ fn bind_query_source(
     let used: &[InsertCol] = &cols[..width];
     let attnums = insert_target::distinct_attnums(used);
     // Source positions of the output columns, for errors raised by the per-column coercions.
-    let positions = setop::column_positions(b, &*query.body, width);
+    let positions = setop::column_positions(b, &query.body, width);
     for entry in used {
         // Query rows cannot say DEFAULT: identity ALWAYS / generated columns are errors unless
         // overridden (with OVERRIDING USER VALUE the executor ignores the supplied value).

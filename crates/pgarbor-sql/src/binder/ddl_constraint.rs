@@ -552,15 +552,14 @@ fn fk_spec(
     tctx: &ConstraintTableCtx,
 ) -> Result<ConstraintSpec> {
     let qn = b.qual(&fk.foreign_table)?;
-    if let Some(cat) = qn.catalog.as_deref() {
-        if cat != b.ctx.session.database.as_str() {
+    if let Some(cat) = qn.catalog.as_deref()
+        && cat != b.ctx.session.database.as_str() {
             let qualified = match &qn.schema {
                 Some(s) => format!("{cat}.{s}.{}", qn.name),
                 None => format!("{cat}.{}", qn.name),
             };
             return Err(diag::cross_database_relation(&qualified, qn.pos));
         }
-    }
 
     // A reference to the table being created is the catalog's SELF_REL sentinel.
     let same_schema = qn.schema.is_none() || qn.schema == tctx.schema;
@@ -570,11 +569,10 @@ fn fk_spec(
     } else {
         // PG looks the referenced table up with no parser position (`RangeVarGetRelid`), and a
         // missing or forbidden schema is reported before the relation.
-        if let Some(schema) = qn.schema.as_deref() {
-            if !matches!(schema, "pg_catalog" | "information_schema" | "pg_temp") {
+        if let Some(schema) = qn.schema.as_deref()
+            && !matches!(schema, "pg_catalog" | "information_schema" | "pg_temp") {
                 b.env.namespace_for_use(schema)?;
             }
-        }
         b.env.resolve_relation(qn.schema.as_deref(), &qn.name)?.oid
     };
 
@@ -633,17 +631,15 @@ fn check_spec(
     enforced: Option<bool>,
     tctx: &ConstraintTableCtx,
 ) -> Result<ConstraintSpec> {
-    if let Expr::BinaryOp { left, right, .. } = expr {
-        if let (Expr::Identifier(marker), Expr::Identifier(column)) = (left.as_ref(), right.as_ref()) {
-            if marker.value == crate::parser::TABLE_NOT_NULL_MARKER {
+    if let Expr::BinaryOp { left, right, .. } = expr
+        && let (Expr::Identifier(marker), Expr::Identifier(column)) = (left.as_ref(), right.as_ref())
+            && marker.value == crate::parser::TABLE_NOT_NULL_MARKER {
                 let column = b.ident(column);
                 let mut spec = ConstraintSpec::new(ConstraintSpecKind::NotNull { column, no_inherit });
                 spec.name = name;
                 spec.enforced = enforced.unwrap_or(true);
                 return Ok(spec);
             }
-        }
-    }
     let (stored_expr, columns, system_columns) = bind_check_in(b, expr, tctx)?;
     let child_checks = match tctx.table_oid {
         Some(oid) if reads_whole_row(&stored_expr, oid) => bind_check_below(b, expr, oid, tctx),

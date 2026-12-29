@@ -257,12 +257,12 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
         .lookup_type(qn.schema_str(), &qn.name)?
         .ok_or_else(|| errors::type_does_not_exist(&qn.display()))?;
     let base = domain_base(env, ty, &qn.display())?;
-    let value_col = [("value".to_string(), base.clone())];
+    let value_col = [("value".to_string(), base)];
 
     match action {
         AlterDomainAction::SetDefault(e) => {
             let (_bound, stored_default) =
-                bind_domain_expr(b, &qn.name, e, ExprCtx::column_default(), Some(base.clone()), &[])?;
+                bind_domain_expr(b, &qn.name, e, ExprCtx::column_default(), Some(base), &[])?;
             Ok(alter(AlterAction::DomainDefault { domain: ty, default: Some(stored_default) }))
         }
         AlterDomainAction::DropDefault => Ok(alter(AlterAction::DomainDefault { domain: ty, default: None })),
@@ -281,7 +281,7 @@ pub fn bind_alter_domain(b: &mut Binder, name: &ObjectName, action: &AlterDomain
                     err
                 })?;
             if bound.ty.oid != oids::BOOL {
-                let actual = b.type_name(bound.ty.clone());
+                let actual = b.type_name(bound.ty);
                 return Err(diag::not_boolean("CHECK", &actual, None));
             }
             stored_check.sql = stored::deparse_domain_check(b.env, &bound, crate::deparse::DeparseOptions::default())?;
@@ -357,8 +357,8 @@ pub fn bind_alter_type_owner(b: &mut Binder, name: &ObjectName, role: &Ident) ->
     classify_alter_type(env, ty, &qn.display())?;
     // A multirange type changes owner only along with its range type.
     let snap = env.snapshot();
-    if let Some(UserTypeRef::Type(t)) = snap.user_type(ty) {
-        if let Some(TypeDef::Multirange { range, .. }) = snap.type_obj(t).map(|o| &o.def) {
+    if let Some(UserTypeRef::Type(t)) = snap.user_type(ty)
+        && let Some(TypeDef::Multirange { range, .. }) = snap.type_obj(t).map(|o| &o.def) {
             return Err(PgError::new(
                 SqlState::WRONG_OBJECT_TYPE,
                 format!("cannot alter multirange type {}", pgarbor_types::names::display_name(env, ty)),
@@ -368,7 +368,6 @@ pub fn bind_alter_type_owner(b: &mut Binder, name: &ObjectName, role: &Ident) ->
                 pgarbor_types::names::display_name(env, *range)
             )));
         }
-    }
     Ok(alter(AlterAction::TypeOwner { ty, new_owner }))
 }
 
@@ -865,11 +864,10 @@ fn noop(tag: &str, notice: PgError) -> BoundStatement {
 /// Resolve an object name, rejecting a catalog part that is not the connected database (0A000).
 fn bind_name(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
     let qn = b.qual(name)?;
-    if let Some(cat) = &qn.catalog {
-        if cat != &b.ctx.session.database {
+    if let Some(cat) = &qn.catalog
+        && cat != &b.ctx.session.database {
             return Err(diag::cross_database(&format!("{}.{}", cat, qn.display()), qn.pos));
         }
-    }
     Ok(qn)
 }
 
@@ -1005,11 +1003,10 @@ fn role_changes(b: &mut Binder, options: &[RoleOptionItem]) -> Result<RoleChange
             }
         }
     }
-    if let Some(limit) = ch.conn_limit {
-        if limit < -1 {
+    if let Some(limit) = ch.conn_limit
+        && limit < -1 {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid connection limit: {limit}")));
         }
-    }
     if let Some((text, pos)) = valid_until {
         let _ = pos; // PG evaluates the VALID UNTIL string without a statement position
         let us = timestamptz_input(b, text)?;
@@ -1123,13 +1120,11 @@ fn bind_domain_expr(
 /// Base type of a domain (42809 `x is not a domain` otherwise).
 fn domain_base(env: &CatalogEnv, ty: Oid, name: &str) -> Result<TypeId> {
     let snap = env.snapshot();
-    if let Some(UserTypeRef::Type(t)) = snap.user_type(ty) {
-        if let Some(obj) = snap.type_obj(t) {
-            if let TypeDef::Domain { base, .. } = &obj.def {
-                return Ok(base.clone());
+    if let Some(UserTypeRef::Type(t)) = snap.user_type(ty)
+        && let Some(obj) = snap.type_obj(t)
+            && let TypeDef::Domain { base, .. } = &obj.def {
+                return Ok(*base);
             }
-        }
-    }
     Err(errors::not_a_domain(name))
 }
 
@@ -1298,7 +1293,7 @@ fn resolve_owned_by(b: &mut Binder, env: &CatalogEnv, cur: &SeqCur, name: &Objec
         None => return Err(errors::relation_does_not_exist(tschema, &tqn.name)),
         Some(ClassRef::Relation(o)) => {
             let r = env.snapshot().relation(o).ok_or_else(|| errors::cache_lookup_failed("relation", o))?;
-            (o, r.kind.clone())
+            (o, r.kind)
         }
         Some(ClassRef::Index(o)) | Some(ClassRef::SystemIndex(o)) => (o, RelKind::Index),
         Some(ClassRef::Sequence(o)) => (o, RelKind::Sequence),
@@ -1342,12 +1337,14 @@ fn resolve_owned_by(b: &mut Binder, env: &CatalogEnv, cur: &SeqCur, name: &Objec
 /// The merged list handed to `bind_sequence_options` carries the CURRENT values for every option
 /// the statement leaves out, so the range checks see the effective sequence, as PG does. Only the
 /// options the statement actually names are returned as `Some` in the result.
+type AlterSeqResult = (SequenceOptions, Option<Option<(Oid, i16)>>);
+
 fn alter_sequence_options(
     b: &mut Binder,
     env: &CatalogEnv,
     cur: &SeqCur,
     opts: &[SequenceOptionAst],
-) -> Result<(SequenceOptions, Option<Option<(Oid, i16)>>)> {
+) -> Result<AlterSeqResult> {
     let mut seen: Vec<&'static str> = Vec::new();
     let mut as_type: Option<TypeId> = None;
     let mut inc: Option<String> = None;
@@ -1424,22 +1421,23 @@ fn alter_sequence_options(
     let inc_text = inc.clone().unwrap_or_else(|| cur.increment.to_string());
     let start_text = start_opt.clone().unwrap_or_else(|| cur.start.to_string());
     let cache_text = cache_opt.clone().unwrap_or_else(|| cur.cache.to_string());
-    let mut merged: Vec<AstSequenceOption> = Vec::with_capacity(6);
-    merged.push(AstSequenceOption::IncrementBy(num_expr(&inc_text), true));
-    merged.push(AstSequenceOption::MinValue(match &min_opt {
-        Some(v) => v.as_deref().map(num_expr),
-        // NO MINVALUE or a reset takes the new type's own extreme, whatever the direction.
-        None if reset_min => Some(num_expr(&int_type_min(type_oid).to_string())),
-        None => Some(num_expr(&cur.min.to_string())),
-    }));
-    merged.push(AstSequenceOption::MaxValue(match &max_opt {
-        Some(v) => v.as_deref().map(num_expr),
-        None if reset_max => Some(num_expr(&int_type_max(type_oid).to_string())),
-        None => Some(num_expr(&cur.max.to_string())),
-    }));
-    merged.push(AstSequenceOption::StartWith(num_expr(&start_text), true));
-    merged.push(AstSequenceOption::Cache(num_expr(&cache_text)));
-    merged.push(AstSequenceOption::Cycle(cycle_opt.unwrap_or(cur.cycle)));
+    let merged: Vec<AstSequenceOption> = vec![
+        AstSequenceOption::IncrementBy(num_expr(&inc_text), true),
+        AstSequenceOption::MinValue(match &min_opt {
+            Some(v) => v.as_deref().map(num_expr),
+            // NO MINVALUE or a reset takes the new type's own extreme, whatever the direction.
+            None if reset_min => Some(num_expr(&int_type_min(type_oid).to_string())),
+            None => Some(num_expr(&cur.min.to_string())),
+        }),
+        AstSequenceOption::MaxValue(match &max_opt {
+            Some(v) => v.as_deref().map(num_expr),
+            None if reset_max => Some(num_expr(&int_type_max(type_oid).to_string())),
+            None => Some(num_expr(&cur.max.to_string())),
+        }),
+        AstSequenceOption::StartWith(num_expr(&start_text), true),
+        AstSequenceOption::Cache(num_expr(&cache_text)),
+        AstSequenceOption::Cycle(cycle_opt.unwrap_or(cur.cycle)),
+    ];
 
     let r = bind_sequence_options(b, &merged, type_oid, None)?;
 

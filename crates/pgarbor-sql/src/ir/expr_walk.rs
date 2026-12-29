@@ -569,11 +569,10 @@ impl BoundExpr {
     /// All `Column` references at `levels_up == level` found in the tree (sub-queries opaque).
     pub fn collect_columns(&self, level: u32, out: &mut Vec<ColumnRef>) {
         self.walk(&mut |e| {
-            if let ExprKind::Column(c) = &e.kind {
-                if c.levels_up == level {
+            if let ExprKind::Column(c) = &e.kind
+                && c.levels_up == level {
                     out.push(*c);
                 }
-            }
             true
         });
     }

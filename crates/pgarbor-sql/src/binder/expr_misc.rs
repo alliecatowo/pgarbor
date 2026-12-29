@@ -542,8 +542,8 @@ pub fn bind_collate(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> 
     let arg = bind_arg(b, expr, ec)?;
     let name = b.qual(collation)?;
     let name_pos = name.pos;
-    if let Some(catalog) = &name.catalog {
-        if *catalog != b.ctx.session.database {
+    if let Some(catalog) = &name.catalog
+        && *catalog != b.ctx.session.database {
             let qualified = [name.catalog.as_deref(), name.schema.as_deref(), Some(name.name.as_str())]
                 .into_iter()
                 .flatten()
@@ -551,7 +551,6 @@ pub fn bind_collate(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> 
                 .join(".");
             return Err(diag::cross_database(&qualified, name_pos));
         }
-    }
     // PG transformCollateClause: the collation is looked up first, then the operand type is checked.
     // Both errors are reported at the COLLATE keyword (`CollateClause.location`).
     let clause_pos = super::expr::collate_keyword_pos(b.src, expr).or(name_pos);
@@ -792,11 +791,10 @@ fn static_dims(e: &BoundExpr, pos: Option<u32>) -> Result<Option<Vec<usize>>> {
         return Ok(None);
     };
     let mut dims: Vec<usize> = vec![a.elements.len()];
-    if a.multidims {
-        if let Some(sub) = sibling_dims(&a.elements, pos)? {
+    if a.multidims
+        && let Some(sub) = sibling_dims(&a.elements, pos)? {
             dims.extend(sub);
         }
-    }
     Ok(Some(dims))
 }
 

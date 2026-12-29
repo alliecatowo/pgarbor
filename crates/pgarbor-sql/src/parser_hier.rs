@@ -117,11 +117,10 @@ pub fn mark_only_relations(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         let t = &toks[i].token;
         match t {
             Token::LParen => clause.push(None),
-            Token::RParen => {
-                if clause.len() > 1 {
+            Token::RParen
+                if clause.len() > 1 => {
                     clause.pop();
                 }
-            }
             _ => {}
         }
         let w = bare(t);
@@ -198,24 +197,21 @@ pub fn mark_only_relations(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 let before = if s > 0 { Some(&toks[sig[s - 1]].token) } else { None };
                 let before_word = before.and_then(bare);
                 let after = sig.get(k + 1).map(|&n| &toks[n].token);
-                let after_ok = match after {
-                    None | Some(Token::EOF) | Some(Token::Comma) | Some(Token::RParen) | Some(Token::SemiColon) => true,
-                    Some(Token::Word(_)) => true,
-                    _ => false,
-                };
+                let after_ok = matches!(
+                    after,
+                    None | Some(Token::EOF | Token::Comma | Token::RParen | Token::SemiColon | Token::Word(_))
+                );
                 if after_ok && relation_position(&before_word, before, s) {
                     remove[i] = true;
                 }
             }
         }
         // A word after `.` is part of a qualified name (`s.where`).
-        if let Some(word) = w.as_ref().filter(|_| !matches!(prev, Some(Token::Period))) {
-            if CLAUSES.contains(&word.as_str()) {
-                if let Some(c) = clause.last_mut() {
+        if let Some(word) = w.as_ref().filter(|_| !matches!(prev, Some(Token::Period)))
+            && CLAUSES.contains(&word.as_str())
+                && let Some(c) = clause.last_mut() {
                     *c = Some(word.clone());
                 }
-            }
-        }
         k += 1;
     }
     if !remove.iter().any(|r| *r) && insert_before.is_empty() {

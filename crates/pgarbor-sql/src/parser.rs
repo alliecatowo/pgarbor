@@ -82,6 +82,7 @@ use crate::view_trailer_opts::{self, ViewTrailer};
 
 /// A parsed statement: a `sqlparser` AST or one of the hand-parsed extras.
 // CONTRACT
+#[allow(clippy::large_enum_variant)] // CONTRACT enum; boxing ExtraStatement would break downstream crates
 #[derive(Clone, Debug, PartialEq)]
 pub enum Parsed {
     Ast(Box<Statement>),
@@ -534,8 +535,8 @@ fn stage_tokens(
         let recursive = recursive_view(&toks);
         let is_recursive_view = recursive.is_some();
         let toks = recursive.unwrap_or(toks);
-        if is_recursive_view {
-            if let Some(at) = trailer.as_ref().and_then(|t| t.check_option_at) {
+        if is_recursive_view
+            && let Some(at) = trailer.as_ref().and_then(|t| t.check_option_at) {
                 let mut e = PgError::new(
                     pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED,
                     "WITH CHECK OPTION not supported on recursive views",
@@ -543,7 +544,6 @@ fn stage_tokens(
                 e.position = src.char_pos(at);
                 return Err(e);
             }
-        }
         view_trailer = trailer;
         let (ast_toks, groups) = identity_opts::extract(&toks, src)?;
         identity_groups = groups;
@@ -1044,8 +1044,8 @@ fn gs_split_commas(s: &[TokenWithSpan], from: usize, to: usize) -> Vec<(usize, u
     let mut ranges = Vec::new();
     let mut depth = 0usize;
     let mut start = from;
-    for m in from..to {
-        match s[m].token {
+    for (m, tok) in s.iter().enumerate().take(to).skip(from) {
+        match tok.token {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
             Token::Comma if depth == 0 => {
@@ -1154,8 +1154,7 @@ fn flatten_nested_grouping_sets(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> 
         if word(k).as_deref() == Some("GROUPING")
             && word(k + 1).as_deref() == Some("SETS")
             && matches!(s.get(k + 2).map(|t| &t.token), Some(Token::LParen))
-        {
-            if let Some(close) = gs_matching_paren(&s, k + 2) {
+            && let Some(close) = gs_matching_paren(&s, k + 2) {
                 let mut elems: Vec<Vec<TokenWithSpan>> = Vec::new();
                 let mut ch = false;
                 if close > k + 3 && gs_expand(&s, k + 3, close, &mut elems, &mut ch) && ch {
@@ -1172,7 +1171,6 @@ fn flatten_nested_grouping_sets(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> 
                     continue;
                 }
             }
-        }
         out.push(s[k].clone());
         k += 1;
     }
@@ -1806,8 +1804,7 @@ pub(crate) fn pct_type_refs(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         let mut parts: Vec<String> = Vec::new();
         let mut start = m;
         let mut p = m;
-        loop {
-            let Some(Token::Word(w)) = p.checked_sub(1).and_then(|q| sig.get(q)).map(|&i| &toks[i].token) else { break };
+        while let Some(Token::Word(w)) = p.checked_sub(1).and_then(|q| sig.get(q)).map(|&i| &toks[i].token) {
             parts.push(if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() });
             start = p - 1;
             p -= 1;
@@ -1871,8 +1868,9 @@ fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     };
     // Raw token ranges to drop and raw positions to insert tokens before.
     let mut drop: Vec<(usize, usize)> = Vec::new();
+    type TokenInsert = (usize, Vec<(Token, Option<Span>)>);
     // A token that keeps a span of its own says where it was written; the others take that of their place.
-    let mut insert: Vec<(usize, Vec<(Token, Option<Span>)>)> = Vec::new();
+    let mut insert: Vec<TokenInsert> = Vec::new();
     let mut k = 2;
     while k < sig.len() {
         if word(k).as_deref() != Some("ALTER") {
@@ -1938,11 +1936,10 @@ fn alter_column_type_collation(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         for (_, new) in insert.iter().filter(|(at, _)| *at == i) {
             out.extend(new.iter().map(|(t, own)| TokenWithSpan::new(t.clone(), own.unwrap_or(span))));
         }
-        if let Some(t) = toks.get(i) {
-            if !drop.iter().any(|(a, b)| i >= *a && i <= *b) {
+        if let Some(t) = toks.get(i)
+            && !drop.iter().any(|(a, b)| i >= *a && i <= *b) {
                 out.push(t.clone());
             }
-        }
     }
     out
 }
@@ -2007,7 +2004,7 @@ fn recursive_view(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
         }
         k += 1;
     }
-    let Some(name_last) = name_last else { return None };
+    let name_last = name_last?;
     if !matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::LParen)) {
         return None;
     }
@@ -2028,7 +2025,7 @@ fn recursive_view(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
         }
         k += 1;
     }
-    let Some(cols_close) = cols_close else { return None };
+    let cols_close = cols_close?;
     // Optional `WITH (reloptions)`, then AS.
     let mut a = cols_close + 1;
     if word(a).as_deref() == Some("WITH") && matches!(sig.get(a + 1).map(|&i| &toks[i].token), Some(Token::LParen)) {
@@ -2131,13 +2128,11 @@ fn public_before_grantees(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         } else if grantees
             && word.as_deref() == Some("PUBLIC")
             && matches!(sig.get(k + 1).map(|&n| &toks[n].token), Some(Token::Comma))
-        {
-            if let Token::Word(w) = &mut toks[i].token {
+            && let Token::Word(w) = &mut toks[i].token {
                 w.value = "public".to_string();
                 w.quote_style = Some('"');
                 w.keyword = sqlparser::keywords::Keyword::NoKeyword;
             }
-        }
     }
     toks
 }
@@ -2289,8 +2284,8 @@ fn alter_function_parallel_value(toks: &[TokenWithSpan]) -> Result<()> {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
             t if depth == 0 && i > 2 && bare_word(t).as_deref() == Some("PARALLEL") => {
-                if let Some(Token::Word(w)) = sig.get(i + 1) {
-                    if w.quote_style.is_none()
+                if let Some(Token::Word(w)) = sig.get(i + 1)
+                    && w.quote_style.is_none()
                         && !matches!(w.value.to_ascii_uppercase().as_str(), "SAFE" | "RESTRICTED" | "UNSAFE")
                     {
                         return Err(PgError::new(
@@ -2298,7 +2293,6 @@ fn alter_function_parallel_value(toks: &[TokenWithSpan]) -> Result<()> {
                             "parameter \"parallel\" must be SAFE, RESTRICTED, or UNSAFE",
                         ));
                     }
-                }
             }
             _ => {}
         }
@@ -2405,11 +2399,10 @@ fn begin_atomic_body(toks: &[TokenWithSpan]) -> Option<usize> {
 fn drop_routine_as_function(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut out = toks.to_vec();
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    if let [a, b, ..] = sig.as_slice() {
-        if bare_word(&toks[*a].token).as_deref() == Some("DROP") && bare_word(&toks[*b].token).as_deref() == Some("ROUTINE") {
+    if let [a, b, ..] = sig.as_slice()
+        && bare_word(&toks[*a].token).as_deref() == Some("DROP") && bare_word(&toks[*b].token).as_deref() == Some("ROUTINE") {
             out[*b] = TokenWithSpan::new(Token::make_keyword("FUNCTION"), toks[*b].span);
         }
-    }
     out
 }
 
@@ -2818,9 +2811,9 @@ fn reject_set_placeholder(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()>
                     if is_placeholder(j) {
                         return Err(err(j));
                     }
-                } else if in_value_list && matches!(toks[prev].token, Token::Comma) && is_placeholder(j) {
-                    return Err(err(j));
-                } else if prev_word.as_deref() == Some("LEVEL") && is_placeholder(j) {
+                } else if (in_value_list && matches!(toks[prev].token, Token::Comma) || prev_word.as_deref() == Some("LEVEL"))
+                    && is_placeholder(j)
+                {
                     return Err(err(j));
                 } else if matches!(toks[prev].token, Token::SemiColon) {
                     in_value_list = false;
@@ -3140,9 +3133,9 @@ fn parenthesize_operator_subscripts(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSp
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
-        if matches!(toks[i].token, Token::LBracket) && follows_operand(&out) {
-            if let Some((close, has_operator)) = scan_subscript(&toks, i) {
-                if has_operator {
+        if matches!(toks[i].token, Token::LBracket) && follows_operand(&out)
+            && let Some((close, has_operator)) = scan_subscript(&toks, i)
+                && has_operator {
                     out.push(toks[i].clone());
                     out.push(TokenWithSpan::wrap(Token::LParen));
                     out.extend(toks[i + 1..close].iter().cloned());
@@ -3151,8 +3144,6 @@ fn parenthesize_operator_subscripts(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSp
                     i = close + 1;
                     continue;
                 }
-            }
-        }
         out.push(toks[i].clone());
         i += 1;
     }
@@ -3204,13 +3195,12 @@ fn prefix_qualified_operators(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Vec<
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
-        if bare_word(&toks[i].token).as_deref() == Some("OPERATOR") && !follows_operand(&out) {
-            if let Some(span) = prefix_operator_extent(&toks, i, src) {
+        if bare_word(&toks[i].token).as_deref() == Some("OPERATOR") && !follows_operand(&out)
+            && let Some(span) = prefix_operator_extent(&toks, i, src) {
                 out.push(TokenWithSpan::new(Token::Minus, span.0));
                 i = span.1 + 1;
                 continue;
             }
-        }
         out.push(toks[i].clone());
         i += 1;
     }
@@ -3540,7 +3530,7 @@ fn signature_arg(mut arg: &[TokenWithSpan]) -> SignatureArg<'_> {
             Some("OUT") => out = true,
             Some("IN" | "INOUT" | "VARIADIC") => {}
             // A second word that is not part of the type makes the first the argument's name, which must be an identifier.
-            _ if !named && !is_type(arg) && skip_space(&arg[1..]).first().is_some() => {
+            _ if !named && !is_type(arg) && !skip_space(&arg[1..]).is_empty() => {
                 if !matches!(first.token, Token::Word(_)) {
                     return SignatureArg::Malformed(total - arg.len());
                 }
@@ -4090,7 +4080,7 @@ fn mark_json_unique_keys(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     for k in 0..sig.len() {
         match &toks[sig[k]].token {
             Token::LParen => {
-                let name = match k.checked_sub(1).and_then(|p| word(p)).as_deref() {
+                let name = match k.checked_sub(1).and_then(&word).as_deref() {
                     Some("JSON_OBJECT" | "JSON_OBJECTAGG") => Some(sig[k - 1]),
                     _ => None,
                 };
@@ -4261,7 +4251,9 @@ fn ctas_as_after_element_list(toks: &[TokenWithSpan]) -> Option<usize> {
         match tok(m)? {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
-            _ if depth == 0 && word(m).as_deref() == Some("AS") => return Some(sig[m]),
+            _ if depth == 0 && word(m).as_deref() == Some("AS") => {
+                return sig.get(m).copied();
+            }
             _ => {}
         }
     }
@@ -4652,11 +4644,10 @@ fn param_name_before_mode(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             item.push(i);
             continue;
         }
-        if let [a, b, _, ..] = item.as_slice() {
-            if matches!(toks[*a].token, Token::Word(_)) && !is_mode(*a) && is_mode(*b) {
+        if let [a, b, _, ..] = item.as_slice()
+            && matches!(toks[*a].token, Token::Word(_)) && !is_mode(*a) && is_mode(*b) {
                 swaps.push((*a, *b));
             }
-        }
         item.clear();
         if matches!(toks[i].token, Token::RParen) {
             break;
@@ -4806,11 +4797,10 @@ fn bare_view_options(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             item.push(i);
             continue;
         }
-        if let [only] = item.as_slice() {
-            if matches!(toks[*only].token, Token::Word(_)) {
+        if let [only] = item.as_slice()
+            && matches!(toks[*only].token, Token::Word(_)) {
                 bare.push(*only);
             }
-        }
         item.clear();
         if matches!(toks[i].token, Token::RParen) {
             break;
@@ -5359,12 +5349,11 @@ fn synth(token: Token, span: Span) -> TokenWithSpan {
 /// `DROP GROUP role` is the legacy spelling of `DROP ROLE role` (PG `DropRoleStmt` takes both keywords).
 /// sqlparser knows only `ROLE`, so the word is rewritten in place; the span keeps error positions.
 fn drop_group_as_role(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
-    if let Some(first) = next_significant(&toks, 0).filter(|&d| bare_word(&toks[d].token).as_deref() == Some("DROP")) {
-        if let Some(g) = next_significant(&toks, first + 1).filter(|&g| bare_word(&toks[g].token).as_deref() == Some("GROUP")) {
+    if let Some(first) = next_significant(&toks, 0).filter(|&d| bare_word(&toks[d].token).as_deref() == Some("DROP"))
+        && let Some(g) = next_significant(&toks, first + 1).filter(|&g| bare_word(&toks[g].token).as_deref() == Some("GROUP")) {
             let span = toks[g].span;
             toks[g] = TokenWithSpan::new(Token::make_word("ROLE", None), span);
         }
-    }
     toks
 }
 
@@ -5372,8 +5361,8 @@ fn at_local(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
-        if bare_word(&toks[i].token).as_deref() == Some("AT") {
-            if let Some(n) = next_significant(&toks, i + 1).filter(|&n| bare_word(&toks[n].token).as_deref() == Some("LOCAL")) {
+        if bare_word(&toks[i].token).as_deref() == Some("AT")
+            && let Some(n) = next_significant(&toks, i + 1).filter(|&n| bare_word(&toks[n].token).as_deref() == Some("LOCAL")) {
                 let span = toks[n].span;
                 out.push(toks[i].clone());
                 out.push(TokenWithSpan::new(Token::make_word("TIME", None), span));
@@ -5385,7 +5374,6 @@ fn at_local(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 i = n + 1;
                 continue;
             }
-        }
         out.push(toks[i].clone());
         i += 1;
     }
@@ -6021,14 +6009,13 @@ fn qualified_function_names(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         if !matches!(toks[i - 1].token, Token::Period) || !called {
             continue;
         }
-        if let Token::Word(w) = &mut out[i].token {
-            if matches!(
+        if let Token::Word(w) = &mut out[i].token
+            && matches!(
                 w.keyword,
                 Keyword::SUBSTRING | Keyword::SUBSTR | Keyword::POSITION | Keyword::OVERLAY | Keyword::TRIM | Keyword::EXTRACT | Keyword::CEIL | Keyword::FLOOR
             ) {
                 w.keyword = Keyword::NoKeyword;
             }
-        }
     }
     out
 }
@@ -6283,11 +6270,9 @@ fn conflict_element(
     };
     if matches!(&parser.peek_token().token, Token::Word(w) if !matches!(w.value.to_ascii_uppercase().as_str(), "ASC" | "DESC"))
         && !nulls_order(&parser)
-    {
-        if let Ok(name) = parser.parse_object_name(false) {
+        && let Ok(name) = parser.parse_object_name(false) {
             opclass = name.to_string();
         }
-    }
     let mut order = "";
     if parser.parse_one_of_keywords(&[Keyword::ASC, Keyword::DESC]).is_some() {
         order = "ASC/DESC";
@@ -6372,15 +6357,12 @@ fn scan_statement_targets(toks: &[TokenWithSpan], head: usize, found: &mut Vec<I
             if let Some(open) = insert_column_list_open(toks, head) {
                 scan_target_list(toks, open, &[], true, found);
             }
-            if let Some(do_at) = find_depth0_word(toks, head + 1, "DO") {
-                if let Some(upd) = next_significant(toks, do_at + 1) {
-                    if bare_word(&toks[upd].token).as_deref() == Some("UPDATE") {
-                        if let Some(set) = find_depth0_word(toks, upd + 1, "SET") {
+            if let Some(do_at) = find_depth0_word(toks, head + 1, "DO")
+                && let Some(upd) = next_significant(toks, do_at + 1)
+                    && bare_word(&toks[upd].token).as_deref() == Some("UPDATE")
+                        && let Some(set) = find_depth0_word(toks, upd + 1, "SET") {
                             scan_target_list(toks, set + 1, &["WHERE", "RETURNING"], false, found);
                         }
-                    }
-                }
-            }
         }
         Some("MERGE") => {
             let mut at = head + 1;
@@ -6760,10 +6742,10 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, MergeIns
         default_values_of_insert.push(false);
         let mut k = next_significant(&toks, i + 1);
         // `DEFAULT VALUES`
-        if let Some(d) = k {
-            if bare_word(&toks[d].token).as_deref() == Some("DEFAULT") {
-                if let Some(v) = next_significant(&toks, d + 1) {
-                    if bare_word(&toks[v].token).as_deref() == Some("VALUES") {
+        if let Some(d) = k
+            && bare_word(&toks[d].token).as_deref() == Some("DEFAULT")
+                && let Some(v) = next_significant(&toks, d + 1)
+                    && bare_word(&toks[v].token).as_deref() == Some("VALUES") {
                         let span = toks[d].span;
                         out.push(TokenWithSpan::new(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), span));
                         out.push(TokenWithSpan::new(Token::make_keyword("VALUES"), toks[v].span));
@@ -6776,13 +6758,10 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, MergeIns
                         i = v + 1;
                         continue;
                     }
-                }
-            }
-        }
         // Optional column list, copied through.
         let mut j = i + 1;
-        if let Some(lp) = k {
-            if matches!(toks[lp].token, Token::LParen) {
+        if let Some(lp) = k
+            && matches!(toks[lp].token, Token::LParen) {
                 let mut depth = 0usize;
                 let mut close = None;
                 let mut q = lp;
@@ -6806,9 +6785,8 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, MergeIns
                     k = next_significant(&toks, j);
                 }
             }
-        }
-        if let Some(ov) = k {
-            if bare_word(&toks[ov].token).as_deref() == Some("OVERRIDING") {
+        if let Some(ov) = k
+            && bare_word(&toks[ov].token).as_deref() == Some("OVERRIDING") {
                 let kind_at = next_significant(&toks, ov + 1);
                 let kind = match kind_at.and_then(|x| bare_word(&toks[x].token)).as_deref() {
                     Some("SYSTEM") => Some(crate::ir::stmt::Overriding::System),
@@ -6816,16 +6794,14 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, MergeIns
                     _ => None,
                 };
                 let value_at = kind_at.and_then(|x| next_significant(&toks, x + 1));
-                if let (Some(kind), Some(v)) = (kind, value_at) {
-                    if bare_word(&toks[v].token).as_deref() == Some("VALUE") {
+                if let (Some(kind), Some(v)) = (kind, value_at)
+                    && bare_word(&toks[v].token).as_deref() == Some("VALUE") {
                         if let Some(last) = overriding_of_insert.last_mut() {
                             *last = Some(kind);
                         }
                         j = v + 1;
                     }
-                }
             }
-        }
         i = j;
     }
     (out, overriding_of_insert.into_iter().zip(default_values_of_insert).collect())
@@ -6865,14 +6841,12 @@ fn extract_cte_overriding(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<(
     let mut at = next_significant(&toks, 0);
     let mut previous = None;
     while let Some(i) = at {
-        if matches!(toks[i].token, Token::LParen) && matches!(previous.as_deref(), Some("AS" | "MATERIALIZED")) {
-            if let Some(body) = next_significant(&toks, i + 1) {
-                if let Some((clause, overriding)) = find_insert_overriding(&toks[body..], src)? {
+        if matches!(toks[i].token, Token::LParen) && matches!(previous.as_deref(), Some("AS" | "MATERIALIZED"))
+            && let Some(body) = next_significant(&toks, i + 1)
+                && let Some((clause, overriding)) = find_insert_overriding(&toks[body..], src)? {
                     found.push((toks[body].span.start, overriding));
                     clauses.push(body + clause.start..body + clause.end);
                 }
-            }
-        }
         previous = bare_word(&toks[i].token);
         at = next_significant(&toks, i + 1);
     }
@@ -6934,14 +6908,13 @@ fn find_insert_overriding(
         }
     }
     // Optional `AS alias`.
-    if let Some(i) = k {
-        if bare_word(&toks[i].token).as_deref() == Some("AS") {
+    if let Some(i) = k
+        && bare_word(&toks[i].token).as_deref() == Some("AS") {
             k = next_significant(toks, i + 1).and_then(|a| next_significant(toks, a + 1));
         }
-    }
     // Optional column list.
-    if let Some(i) = k {
-        if matches!(toks[i].token, Token::LParen) {
+    if let Some(i) = k
+        && matches!(toks[i].token, Token::LParen) {
             let first = next_significant(toks, i + 1);
             let query_start = first.is_some_and(|f| {
                 matches!(bare_word(&toks[f].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"))
@@ -6968,7 +6941,6 @@ fn find_insert_overriding(
             }
             k = close.and_then(|c| next_significant(toks, c + 1));
         }
-    }
     let Some(ov) = k else { return Ok(None) };
     if bare_word(&toks[ov].token).as_deref() != Some("OVERRIDING") {
         return Ok(None);
@@ -6983,11 +6955,10 @@ fn find_insert_overriding(
     if bare_word(&toks[value_at].token).as_deref() != Some("VALUE") {
         return Ok(None);
     }
-    if let Some(after) = next_significant(toks, value_at + 1) {
-        if bare_word(&toks[after].token).as_deref() == Some("DEFAULT") {
+    if let Some(after) = next_significant(toks, value_at + 1)
+        && bare_word(&toks[after].token).as_deref() == Some("DEFAULT") {
             return Err(syntax_error::token_problem(&toks[after], src));
         }
-    }
     Ok(Some((ov..value_at + 1, kind)))
 }
 
@@ -7000,11 +6971,10 @@ fn reject_table_command_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Resu
         return Ok(());
     }
     let mut k = next_significant(toks, j + 1);
-    if let Some(i) = k {
-        if bare_word(&toks[i].token).as_deref() == Some("ONLY") {
+    if let Some(i) = k
+        && bare_word(&toks[i].token).as_deref() == Some("ONLY") {
             k = next_significant(toks, i + 1);
         }
-    }
     // Qualified name: word (. word)*
     while let Some(i) = k {
         if !matches!(toks[i].token, Token::Word(_)) {
@@ -7016,11 +6986,10 @@ fn reject_table_command_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Resu
             _ => break,
         }
     }
-    if let Some(i) = k {
-        if matches!(toks[i].token, Token::Mul) {
+    if let Some(i) = k
+        && matches!(toks[i].token, Token::Mul) {
             k = next_significant(toks, i + 1);
         }
-    }
     if let Some(i) = k {
         let bad = matches!(
             bare_word(&toks[i].token).as_deref(),
@@ -7450,8 +7419,8 @@ fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<Toke
         } else {
             needs_quantified_marker(&t.token).then(|| (t.token.to_string(), i))
         };
-        if let Some((name, end)) = candidate {
-            if let Some(paren) = next_significant(toks, end + 1)
+        if let Some((name, end)) = candidate
+            && let Some(paren) = next_significant(toks, end + 1)
                 .filter(|&j| matches!(bare_word(&toks[j].token).as_deref(), Some("ANY" | "ALL" | "SOME")))
                 .and_then(|j| next_significant(toks, j + 1))
                 .filter(|&j| matches!(toks[j].token, Token::LParen))
@@ -7469,7 +7438,6 @@ fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<Toke
                     continue;
                 }
             }
-        }
         match t.token {
             Token::LParen => {
                 let marker = marked_parens.iter().position(|(p, ..)| *p == i).map(|idx| marked_parens.remove(idx));
@@ -8056,12 +8024,11 @@ fn expression_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<T
         let identity = word(object, "IDENTITY");
         let mut last = object;
         let mut name = if identity { DROP_IDENTITY_MARKER } else { DROP_EXPRESSION_MARKER };
-        if let Some(if_kw) = next_significant(toks, object + 1).filter(|&k| word(k, "IF")) {
-            if let Some(exists) = next_significant(toks, if_kw + 1).filter(|&k| word(k, "EXISTS")) {
+        if let Some(if_kw) = next_significant(toks, object + 1).filter(|&k| word(k, "IF"))
+            && let Some(exists) = next_significant(toks, if_kw + 1).filter(|&k| word(k, "EXISTS")) {
                 last = exists;
                 name = if identity { DROP_IDENTITY_IF_EXISTS_MARKER } else { DROP_EXPRESSION_IF_EXISTS_MARKER };
             }
-        }
         let replacement = vec![
             TokenWithSpan::new(Token::make_keyword("SET"), span),
             TokenWithSpan::new(Token::make_keyword("DEFAULT"), span),
@@ -8381,7 +8348,7 @@ fn language_privilege_statement(toks: &[TokenWithSpan]) -> Option<std::result::R
         return None;
     }
     let on_at = words.iter().position(|w| w == "ON")?;
-    if words.get(on_at + 1).map(String::as_str) != Some("LANGUAGE") || words.get(on_at + 2).map_or(true, |w| w.is_empty()) {
+    if words.get(on_at + 1).map(String::as_str) != Some("LANGUAGE") || words.get(on_at + 2).is_none_or(|w| w.is_empty()) {
         return None;
     }
     let mut start = 1;
@@ -8502,7 +8469,7 @@ fn is_radix_tail(word: &str) -> bool {
                 return false;
             }
             prev_underscore = true;
-        } else if c.to_digit(radix).is_some() {
+        } else if c.is_digit(radix) {
             seen_digit = true;
             prev_underscore = false;
         } else {
@@ -8525,16 +8492,14 @@ fn pg_lexical_tokens(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     while i < toks.len() {
         match &toks[i].token {
             Token::Number(n, _) if n.as_str() == "0" => {
-                if let Some(next) = toks.get(i + 1) {
-                    if let Token::Word(w) = &next.token {
-                        if w.quote_style.is_none() && next.span.start == toks[i].span.end && is_radix_tail(&w.value) {
+                if let Some(next) = toks.get(i + 1)
+                    && let Token::Word(w) = &next.token
+                        && w.quote_style.is_none() && next.span.start == toks[i].span.end && is_radix_tail(&w.value) {
                             let span = Span::new(toks[i].span.start, next.span.end);
                             out.push(TokenWithSpan::new(Token::Number(format!("0{}", w.value), false), span));
                             i += 2;
                             continue;
                         }
-                    }
-                }
             }
             Token::SingleQuotedString(first)
             | Token::NationalStringLiteral(first)
@@ -8733,11 +8698,10 @@ fn mark_where_current_of(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<
         if !matches!(toks[name].token, Token::Word(_)) {
             return Err(unexpected_token(toks, name, src));
         }
-        if let Some(after) = next_significant(toks, name + 1) {
-            if !matches!(toks[after].token, Token::SemiColon | Token::RParen | Token::EOF) && !word(after, "RETURNING") {
+        if let Some(after) = next_significant(toks, name + 1)
+            && !matches!(toks[after].token, Token::SemiColon | Token::RParen | Token::EOF) && !word(after, "RETURNING") {
                 return Err(unexpected_token(toks, after, src));
             }
-        }
         out.push(synth(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), toks[current].span));
         out.push(marker_word(CURRENT_OF_MARKER, toks[current].span));
         out.push(synth(Token::LParen, toks[of].span));
@@ -9388,8 +9352,8 @@ fn join_composite_compare_ops(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
-        if matches!(toks[i].token, Token::Mul) {
-            if let Some(next) = toks.get(i + 1) {
+        if matches!(toks[i].token, Token::Mul)
+            && let Some(next) = toks.get(i + 1) {
                 let suffix = match next.token {
                     Token::Eq => Some("="),
                     Token::Neq => Some("<>"),
@@ -9406,7 +9370,6 @@ fn join_composite_compare_ops(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                     continue;
                 }
             }
-        }
         out.push(toks[i].clone());
         i += 1;
     }
@@ -9427,8 +9390,8 @@ fn typed_literal_as_cast(toks: &[TokenWithSpan], applies: impl Fn(&str) -> bool)
         if let Token::Word(w) = &toks[i].token {
             let plain = (w.quote_style.is_some() || matches!(w.keyword, Keyword::NoKeyword | Keyword::NAME))
                 && applies(&w.value);
-            if let (true, Some(j)) = (plain, next_significant(toks, i + 1)) {
-                if matches!(toks[j].token, Token::SingleQuotedString(_)) {
+            if let (true, Some(j)) = (plain, next_significant(toks, i + 1))
+                && matches!(toks[j].token, Token::SingleQuotedString(_)) {
                     out.push(TokenWithSpan::new(Token::make_keyword("CAST"), toks[i].span));
                     out.push(TokenWithSpan::new(Token::LParen, toks[i].span));
                     out.push(toks[j].clone());
@@ -9439,7 +9402,6 @@ fn typed_literal_as_cast(toks: &[TokenWithSpan], applies: impl Fn(&str) -> bool)
                     i = j + 1;
                     continue;
                 }
-            }
         }
         out.push(toks[i].clone());
         i += 1;
@@ -9588,7 +9550,7 @@ fn cast_operand_start(toks: &[TokenWithSpan], sig: &[usize], end: usize) -> Opti
             | Token::Placeholder(_) => Some(e),
             Token::RParen => {
                 let open = open_of(e)?;
-                match open.checked_sub(1).map(|p| tok(p)) {
+                match open.checked_sub(1).map(&tok) {
                     Some(Token::Word(w)) if !NOT_CALL.contains(&w.value.to_ascii_uppercase().as_str()) || w.quote_style.is_some() => {
                         Some(open - 1)
                     }
@@ -9597,7 +9559,7 @@ fn cast_operand_start(toks: &[TokenWithSpan], sig: &[usize], end: usize) -> Opti
             }
             Token::RBracket => {
                 let open = open_of(e)?;
-                match open.checked_sub(1).map(|p| tok(p)) {
+                match open.checked_sub(1).map(&tok) {
                     Some(Token::Word(_) | Token::RParen | Token::RBracket) => Some(open - 1),
                     _ => Some(open),
                 }
@@ -9608,8 +9570,7 @@ fn cast_operand_start(toks: &[TokenWithSpan], sig: &[usize], end: usize) -> Opti
     let mut s = atom_start(end)?;
     // A call or subscript start returned the name token or the open bracket; walk further left over the
     // operand chain: `a.b`, `a[1]`, `x::t`.
-    loop {
-        let Some(p) = s.checked_sub(1) else { break };
+    while let Some(p) = s.checked_sub(1) {
         match tok(p) {
             Token::Period if p >= 1 => s = atom_start(p - 1)?,
             Token::DoubleColon if p >= 1 => s = atom_start(p - 1)?,
@@ -9909,15 +9870,13 @@ fn signed_connection_limit(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
         let (_,t)=significant[i];
         if i>=2 && bare_word(&significant[i-2].1.token).as_deref()==Some("CONNECTION")
             && bare_word(&significant[i-1].1.token).as_deref()==Some("LIMIT")
-            && matches!(t.token,Token::Minus | Token::Plus) {
-            if let Some((_,next))=significant.get(i+1) {
-                if let Token::Number(n,long)=&next.token {
+            && matches!(t.token,Token::Minus | Token::Plus)
+            && let Some((_,next))=significant.get(i+1)
+                && let Token::Number(n,long)=&next.token {
                     let sign=if matches!(t.token,Token::Minus) {"-"} else {""};
                     out.push(TokenWithSpan::new(Token::Number(format!("{sign}{n}"),*long),Span::new(t.span.start,next.span.end)));
                     i+=2;continue;
                 }
-            }
-        }
         out.push(t.clone());i+=1;
     }
     out

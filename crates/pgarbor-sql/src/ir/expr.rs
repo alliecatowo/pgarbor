@@ -190,8 +190,10 @@ pub struct FuncCallExpr {
     pub identity_next: bool,
     /// The call as written with `name => value`: how many arguments came by position, then the declared parameter and
     /// name of each named one, in written order. A stored definition prints it that way again.
-    pub written_args: Option<Box<(usize, Vec<(usize, String)>)>>,
+    pub written_args: Option<Box<WrittenArgs>>,
 }
+
+pub type WrittenArgs = (usize, Vec<(usize, String)>);
 
 /// Operator application (unary: 1 arg; binary: 2). PG `OpExpr`.
 // CONTRACT
@@ -928,6 +930,7 @@ impl BoundExpr {
         }
     }
     /// `NOT arg`.
+    #[allow(clippy::should_implement_trait)] // public API called as `BoundExpr::not(expr)` across crates
     pub fn not(arg: BoundExpr) -> BoundExpr {
         BoundExpr {
             kind: ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::Not, args: vec![arg] })),

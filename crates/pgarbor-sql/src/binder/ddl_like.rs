@@ -107,8 +107,8 @@ pub(super) fn like_columns(b: &Binder, src: &LikeSource, comments: &mut Vec<Like
         if o.compression {
             spec.compression = c.compression;
         }
-        if o.identity {
-            if let Some(id) = &c.identity {
+        if o.identity
+            && let Some(id) = &c.identity {
                 let seq = snap.sequence(id.sequence).ok_or_else(|| errors::cache_lookup_failed("sequence", id.sequence))?;
                 let options = SequenceOptions {
                     type_oid: None,
@@ -123,12 +123,10 @@ pub(super) fn like_columns(b: &Binder, src: &LikeSource, comments: &mut Vec<Like
                 };
                 spec.identity = Some(IdentitySpec { kind: id.kind, options, sequence_name: None });
             }
-        }
-        if o.comments {
-            if let Some(text) = comment_of(b, ObjectAddress::column(src.rel.oid, c.attnum)) {
+        if o.comments
+            && let Some(text) = comment_of(b, ObjectAddress::column(src.rel.oid, c.attnum)) {
                 comments.push(LikeComment::Column { name: c.name.clone(), text });
             }
-        }
         out.push(spec);
     }
     for con in snap.constraints_of(src.rel.oid) {
@@ -139,11 +137,10 @@ pub(super) fn like_columns(b: &Binder, src: &LikeSource, comments: &mut Vec<Like
         if let Some(spec) = out.iter_mut().find(|s| Some(s.name.as_str()) == column) {
             spec.not_null = Some(Some(con.name.clone()));
             spec.not_null_no_inherit = con.no_inherit;
-            if o.comments {
-                if let Some(text) = comment_of(b, ObjectAddress::constraint(con.oid)) {
+            if o.comments
+                && let Some(text) = comment_of(b, ObjectAddress::constraint(con.oid)) {
                     comments.push(LikeComment::Constraint { name: con.name.clone(), text });
                 }
-            }
         }
     }
     Ok(out)

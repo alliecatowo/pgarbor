@@ -286,8 +286,8 @@ impl Assign<'_, '_> {
     /// PG `assign_collations_walker`.
     fn expr(&mut self, e: &mut BoundExpr) -> Result<State> {
         let own = self.type_collation(e.ty.oid);
-        if let ExprKind::FuncCall(f) = &mut e.kind {
-            if f.func == super::expr_misc::PG_COLLATION_FOR {
+        if let ExprKind::FuncCall(f) = &mut e.kind
+            && f.func == super::expr_misc::PG_COLLATION_FOR {
                 // PG keeps `pg_collation_for` as a call: its collation is the input collation of the call,
                 // which the function reads at run time (0 and indeterminate give NULL).
                 let inputs = self.all(&mut f.args)?;
@@ -297,7 +297,6 @@ impl Assign<'_, '_> {
                 };
                 return Ok(inputs.result(own));
             }
-        }
         let state = match &mut e.kind {
             ExprKind::Param(number) if own != 0 => State::implicit(
                 super::plhook::param_collation(self.b.src, *number, self.b.env).unwrap_or_else(|| {
@@ -590,10 +589,10 @@ impl Assign<'_, '_> {
         Ok(columns.into_iter().map(State::collation).collect())
     }
 
-    fn from_item(&mut self, item: &mut FromItem) -> Result<()> {
+    fn walk_from_item(&mut self, item: &mut FromItem) -> Result<()> {
         if let FromItem::Join(j) = item {
-            self.from_item(&mut j.left)?;
-            self.from_item(&mut j.right)?;
+            self.walk_from_item(&mut j.left)?;
+            self.walk_from_item(&mut j.right)?;
             self.apart(&mut j.quals)?;
         }
         Ok(())
@@ -655,7 +654,7 @@ impl Assign<'_, '_> {
 
     fn select(&mut self, s: &mut BoundSelect) -> Result<Vec<State>> {
         self.set_ranges(&mut s.range_table)?;
-        s.from.iter_mut().try_for_each(|item| self.from_item(item))?;
+        s.from.iter_mut().try_for_each(|item| self.walk_from_item(item))?;
         self.apart(&mut s.where_)?;
         let columns = self.targets(&mut s.target_list)?;
         self.apart(&mut s.having)?;
@@ -718,7 +717,7 @@ impl Assign<'_, '_> {
             })),
             BoundStatement::Update(u) => self.nested(|a| a.with(&mut u.ctes, |a| {
                     a.set_ranges(&mut u.range_table)?;
-                    u.from.iter_mut().try_for_each(|item| a.from_item(item))?;
+                    u.from.iter_mut().try_for_each(|item| a.walk_from_item(item))?;
                     a.apart(u.assignments.iter_mut().map(|x| &mut x.value))?;
                     a.apart(&mut u.policies)?;
                     a.apart(&mut u.where_)?;
@@ -726,14 +725,14 @@ impl Assign<'_, '_> {
             })),
             BoundStatement::Delete(d) => self.nested(|a| a.with(&mut d.ctes, |a| {
                     a.set_ranges(&mut d.range_table)?;
-                    d.using.iter_mut().try_for_each(|item| a.from_item(item))?;
+                    d.using.iter_mut().try_for_each(|item| a.walk_from_item(item))?;
                     a.apart(&mut d.policies)?;
                     a.apart(&mut d.where_)?;
                     a.targets(&mut d.returning)
             })),
             BoundStatement::Merge(m) => self.nested(|a| a.with(&mut m.ctes, |a| {
                     a.set_ranges(&mut m.range_table)?;
-                    a.from_item(&mut m.source)?;
+                    a.walk_from_item(&mut m.source)?;
                     a.expr(&mut m.join_condition)?;
                     a.apart(&mut m.target_quals)?;
                     for when in &mut m.whens {

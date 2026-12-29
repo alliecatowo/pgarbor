@@ -50,15 +50,14 @@ const PARENTHESIZED: &str = "\0parenthesized";
 fn mark_listed_sub_selects(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut i = 0;
     while i < tokens.len() {
-        if is_keyword(&tokens[i].token, Keyword::IN) {
-            if let Some((open, close)) = listed_sub_select(&tokens, i) {
+        if is_keyword(&tokens[i].token, Keyword::IN)
+            && let Some((open, close)) = listed_sub_select(&tokens, i) {
                 let span = tokens[open].span;
                 let name = Token::Word(Word { value: PARENTHESIZED.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword });
                 let end = TokenWithSpan { token: Token::RParen, span: tokens[close].span };
                 tokens.insert(close + 1, end);
                 tokens.splice(open..open, [TokenWithSpan { token: name, span }, TokenWithSpan { token: Token::LParen, span }]);
             }
-        }
         i += 1;
     }
     tokens
@@ -122,8 +121,8 @@ fn spell_table_queries(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
         };
         let mut end = name;
         if matches!(tokens[name].token, Token::Word(_)) {
-            if let Some(dot) = next_significant(&tokens, name + 1) {
-                if matches!(tokens[dot].token, Token::Period) {
+            if let Some(dot) = next_significant(&tokens, name + 1)
+                && matches!(tokens[dot].token, Token::Period) {
                     match next_significant(&tokens, dot + 1) {
                         Some(part) if matches!(tokens[part].token, Token::Word(_)) => end = part,
                         _ => {
@@ -132,7 +131,6 @@ fn spell_table_queries(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                         }
                     }
                 }
-            }
         } else {
             i += 1;
             continue;
@@ -186,8 +184,8 @@ pub(crate) fn spell_typed_literals(tokens: &[TokenWithSpan]) -> Option<Vec<Token
     let mut i = 0;
     while i < tokens.len() {
         let after_period = previous_significant(tokens, i).is_some_and(|p| matches!(tokens[p].token, Token::Period));
-        if let Some(end) = typed_literal_name_end(tokens, i).filter(|_| !after_period) {
-            if let Some(s) = next_significant(tokens, end + 1).filter(|&s| is_string_constant(&tokens[s].token)) {
+        if let Some(end) = typed_literal_name_end(tokens, i).filter(|_| !after_period)
+            && let Some(s) = next_significant(tokens, end + 1).filter(|&s| is_string_constant(&tokens[s].token)) {
                 let span = tokens[i].span;
                 let word = |value: &str, keyword: Keyword| {
                     Token::Word(Word { value: value.to_string(), quote_style: None, keyword })
@@ -202,7 +200,6 @@ pub(crate) fn spell_typed_literals(tokens: &[TokenWithSpan]) -> Option<Vec<Token
                 i = s + 1;
                 continue;
             }
-        }
         out.push(tokens[i].clone());
         i += 1;
     }

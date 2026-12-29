@@ -251,7 +251,7 @@ pub fn classify(stmt: &Statement) -> StmtClass {
         Statement::UNCache { .. } => StmtClass::NotPostgres,
         Statement::Pragma { .. } => StmtClass::NotPostgres,
         Statement::LockTables { .. } => StmtClass::NotPostgres,
-        Statement::UnlockTables { .. } => StmtClass::NotPostgres,
+        Statement::UnlockTables => StmtClass::NotPostgres,
         Statement::Unload { .. } => StmtClass::NotPostgres,
         Statement::OptimizeTable { .. } => StmtClass::NotPostgres,
         Statement::LoadData { .. } => StmtClass::NotPostgres,

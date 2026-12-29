@@ -658,11 +658,10 @@ impl<'a> Parser<'a> {
 
     /// `variable%TYPE`, else `table.column%TYPE`.
     fn type_of_name(&self, name: &[String]) -> pgarbor_common::Result<VarType> {
-        if let Some((var, used)) = self.ns.lookup(name).filter(|_| name.len() < 3) {
-            if used == name.len() {
+        if let Some((var, used)) = self.ns.lookup(name).filter(|_| name.len() < 3)
+            && used == name.len() {
                 return Ok(self.ns.var(var).ty);
             }
-        }
         match name.split_last() {
             Some((column, relation)) if !relation.is_empty() => compile::column_type(self.env, relation, column),
             _ => Err(PgError::new(

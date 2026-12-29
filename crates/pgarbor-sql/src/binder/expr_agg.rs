@@ -517,7 +517,7 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
     let call_name = qualified_name(&f.name);
     let is_agg = matches!(resolved.kind, ProcKind::Aggregate);
     let agg_info = if is_agg { builtin_aggregate(resolved.oid) } else { None };
-    let mut ordered_set = agg_info.map_or(false, |info| !matches!(info.kind, AggKind::Normal));
+    let mut ordered_set = agg_info.is_some_and(|info| !matches!(info.kind, AggKind::Normal));
     if is_agg && agg_info.is_none() {
         match b.env.snapshot().aggregate_def(resolved.oid) {
             Some(def) => ordered_set = def.kind != b'n',
@@ -946,7 +946,7 @@ fn positional_count(f: &Function) -> usize {
 fn distinct_flag(f: &Function) -> bool {
     arg_list(f)
         .and_then(|l| l.duplicate_treatment.as_ref())
-        .map_or(false, |d| matches!(d, DuplicateTreatment::Distinct))
+        .is_some_and(|d| matches!(d, DuplicateTreatment::Distinct))
 }
 
 /// Identifier text as PG folds it (unquoted names lower-cased).

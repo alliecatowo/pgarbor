@@ -299,11 +299,10 @@ fn transform_ctx() -> ExprCtx {
 /// Qualified name with the cross-database check (only the connected database is allowed).
 fn qualify(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
     let qn = b.qual(name)?;
-    if let Some(cat) = &qn.catalog {
-        if *cat != b.ctx.session.database {
+    if let Some(cat) = &qn.catalog
+        && *cat != b.ctx.session.database {
             return Err(diag::cross_database_relation(&qn.display(), qn.pos));
         }
-    }
     Ok(qn)
 }
 
@@ -931,10 +930,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
         let option = &od.option;
         match option {
             ColumnOption::NotNull => {
-                let cname = match &od.name {
-                    Some(id) => Some(b.ident(id)),
-                    None => None,
-                };
+                let cname = od.name.as_ref().map(|id| b.ident(id));
                 let no_inherit = clause_attrs(ev, cd, at).no_inherit;
                 mark_not_null(&mut spec, cname, no_inherit, needs_inherited_not_null(serial.is_some(), &cd.options))?;
             }
@@ -1315,15 +1311,14 @@ fn cmd_alter_column_type(
     }
     // PG checks this before the USING expression or the cast is looked at.
     let snap = b.env.snapshot().clone();
-    if let Some(rowtype) = snap.relation(ev.oid).map(|r| r.rowtype).filter(|t| *t != 0) {
-        if holds_rows_of(b.env, rt.id.oid, rowtype) {
+    if let Some(rowtype) = snap.relation(ev.oid).map(|r| r.rowtype).filter(|t| *t != 0)
+        && holds_rows_of(b.env, rt.id.oid, rowtype) {
             let name = b.type_name(TypeId::of(rowtype));
             return Err(PgError::new(
                 SqlState::INVALID_TABLE_DEFINITION,
                 format!("composite type {name} cannot be made a member of itself"),
             ));
         }
-    }
     let new_ty = rt.id;
     // USING reads the rows as they are before the statement (PG transforms it in the preparation phase).
     let scope = Evolving::load(b.env, ev.oid, &ev.rel_name).scope_cols();
@@ -1532,11 +1527,10 @@ fn cmd_alter_column(
             ev.cols[idx].not_null = false;
         }
         AlterColumnOperation::SetDefault { value } => {
-            if let Some((marker, calls)) = marker_call(value) {
-                if marker == crate::parser::IDENTITY_ALTER_MARKER {
+            if let Some((marker, calls)) = marker_call(value)
+                && marker == crate::parser::IDENTITY_ALTER_MARKER {
                     return cmd_alter_identity(&col, &calls, out);
                 }
-            }
             if let Some((marker, args)) = marker_call(value) {
                 let reset = marker == crate::parser::RESET_COLUMN_OPTIONS_MARKER;
                 if reset || marker == crate::parser::SET_COLUMN_OPTIONS_MARKER {
@@ -2412,11 +2406,10 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
                 | AlterTableOperation::RenameConstraint { .. }
         )
     };
-    if at.operations.len() > 1 {
-        if let Some(at_rename) = at.operations.iter().position(renames) {
+    if at.operations.len() > 1
+        && let Some(at_rename) = at.operations.iter().position(renames) {
             return Err(syntax_at(if at_rename == 0 { "," } else { "RENAME" }));
         }
-    }
     let standalone = at.operations.iter().any(|op| {
         matches!(
             op,
@@ -2942,13 +2935,11 @@ fn detached_bound_check(b: &mut Binder, parent: Oid, child: Oid) -> Result<Vec<A
     };
     let mut commands = Vec::with_capacity(bound.commands.len());
     for cmd in bound.commands {
-        if let AlterTableCmd::AddConstraint(spec) = &cmd {
-            if let pgarbor_catalog::ddl::spec::ConstraintSpecKind::Check { expr, .. } = &spec.kind {
-                if implied_by_constraints(b, child, expr)? {
+        if let AlterTableCmd::AddConstraint(spec) = &cmd
+            && let pgarbor_catalog::ddl::spec::ConstraintSpecKind::Check { expr, .. } = &spec.kind
+                && implied_by_constraints(b, child, expr)? {
                     continue;
                 }
-            }
-        }
         commands.push(AlterTableCmd::OnTypedTable { table: child, cmd: Box::new(cmd) });
     }
     Ok(commands)
@@ -2997,15 +2988,14 @@ pub fn bind_detach_partition(
         }
         None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
-    if let Some((_, name, kind)) = b.env.snapshot().class_identity(oid) {
-        if kind != RelKind::PartitionedTable {
+    if let Some((_, name, kind)) = b.env.snapshot().class_identity(oid)
+        && kind != RelKind::PartitionedTable {
             let action = match mode {
                 crate::ir::DetachMode::Finalize => "DETACH PARTITION ... FINALIZE",
                 _ => "DETACH PARTITION",
             };
             return Err(errors::alter_action_not_supported(action, name, kind_plural(kind)));
         }
-    }
     let pn = qualify(b, partition)?;
     let child = match lookup_target(b, &pn)? {
         Some((p, _)) => p,

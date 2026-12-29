@@ -208,11 +208,10 @@ pub fn open_target_table(
 
     let alias_name: Option<String> = alias.map(|id| b.ident(id));
     let mut entry = target_range_entry(b, rel, alias_name.as_deref(), kind)?;
-    if crate::names::is_only_marked(name) {
-        if let crate::ir::RangeKind::Relation { only, .. } = &mut entry.kind {
+    if crate::names::is_only_marked(name)
+        && let crate::ir::RangeKind::Relation { only, .. } = &mut entry.kind {
             *only = true;
         }
-    }
     let rt = add_range_entry(b, entry)?;
     add_namespace_for_range(b, rt, true, true)?;
     let target = build_target_table(b, rel, bind_defaults)?;

@@ -202,13 +202,11 @@ impl Namespace {
             if let Some(idx) = find(level, first, !rest.is_empty()) {
                 return Some((idx, 1));
             }
-            if let Some((second, fields)) = rest.split_first() {
-                if level.label.as_ref() == Some(first) {
-                    if let Some(idx) = find(level, second, !fields.is_empty()) {
+            if let Some((second, fields)) = rest.split_first()
+                && level.label.as_ref() == Some(first)
+                    && let Some(idx) = find(level, second, !fields.is_empty()) {
                         return Some((idx, 2));
                     }
-                }
-            }
         }
         None
     }

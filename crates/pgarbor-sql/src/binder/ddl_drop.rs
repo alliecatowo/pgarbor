@@ -90,11 +90,10 @@ fn is_cascade(behavior: &Option<DropBehavior>) -> bool {
 /// `cross-database references are not implemented`, 0A000).
 fn name_of(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
     let q = b.qual(name)?;
-    if let Some(cat) = &q.catalog {
-        if *cat != b.ctx.session.database {
+    if let Some(cat) = &q.catalog
+        && *cat != b.ctx.session.database {
             return Err(diag::cross_database(&format!("{cat}.{}", q.display()), q.pos));
         }
-    }
     Ok(q)
 }
 
@@ -446,13 +445,13 @@ fn comment_relation(b: &mut Binder, name: &ObjectName, want: RelWant, if_exists:
     let (oid, kind_ok) = match class {
         ClassRef::Relation(oid) => {
             let kind = env.snapshot().relation(oid).map(|r| r.kind);
-            let ok = match (want, kind) {
-                (RelWant::Table, Some(RelKind::Table | RelKind::PartitionedTable)) => true,
-                (RelWant::View, Some(RelKind::View)) => true,
-                (RelWant::MatView, Some(RelKind::MatView)) => true,
-                (RelWant::ForeignTable, Some(RelKind::ForeignTable)) => true,
-                _ => false,
-            };
+            let ok = matches!(
+                (want, kind),
+                (RelWant::Table, Some(RelKind::Table | RelKind::PartitionedTable))
+                    | (RelWant::View, Some(RelKind::View))
+                    | (RelWant::MatView, Some(RelKind::MatView))
+                    | (RelWant::ForeignTable, Some(RelKind::ForeignTable))
+            );
             (oid, ok)
         }
         ClassRef::Index(oid) | ClassRef::SystemIndex(oid) => (oid, matches!(want, RelWant::Index)),

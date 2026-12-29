@@ -57,6 +57,7 @@ use crate::syntax_error::location_from_message;
 ///   SCHEMA`, `PREPARE TRANSACTION`, `COMMIT PREPARED`, `ROLLBACK PREPARED`, `DROP {RULE|CAST|
 ///   FOREIGN TABLE|...}`) -> true (parsed to `Unsupported`);
 /// * everything else -> false (handled by `sqlparser`).
+///
 /// `CREATE POLICY`, `MERGE`, cursors are parsed by sqlparser
 /// and rejected by `classify`, not here.
 pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
@@ -389,11 +390,10 @@ fn route_special(head: &[String]) -> Option<Known> {
             return Some(Known::CreateRole);
         }
     }
-    if at(head, 0, "ALTER") && (at(head, 1, "ROLE") || at(head, 1, "USER")) && !user_mapping(head) {
-        if head.len() >= 3 && !at(head, 3, "RENAME") {
+    if at(head, 0, "ALTER") && (at(head, 1, "ROLE") || at(head, 1, "USER")) && !user_mapping(head)
+        && head.len() >= 3 && !at(head, 3, "RENAME") {
             return Some(Known::AlterRole);
         }
-    }
     if at(head, 0, "ALTER") && at(head, 1, "GROUP") {
         return Some(Known::AlterRole);
     }
@@ -420,7 +420,7 @@ fn route(head: &[String]) -> Option<Route> {
     }
     for (pat, feature) in UNSUPPORTED_HEADS {
         if starts_with(head, pat) {
-            return Some(Route::Unsupported(*feature));
+            return Some(Route::Unsupported(feature));
         }
     }
     None
@@ -591,7 +591,7 @@ pub(crate) fn fail_at_token(t: &TokenWithSpan, src: &SourceMap) -> PgError {
     if is_eof(t) {
         return diag::syntax_error_eof(src.end_pos());
     }
-    let pos = src.pos_of_span(t.span.clone());
+    let pos = src.pos_of_span(t.span);
     match (src.byte_offset(t.span.start), src.byte_offset(t.span.end)) {
         (Some(s), Some(e)) => diag::syntax_error_near(src.slice(s, e), pos),
         _ => diag::syntax("syntax error", pos),
@@ -600,7 +600,7 @@ pub(crate) fn fail_at_token(t: &TokenWithSpan, src: &SourceMap) -> PgError {
 
 /// 42601 `conflicting or redundant options` at a repeated option (PG `errorConflictingDefElem`).
 fn conflicting(cx: &Cx<'_>, t: &TokenWithSpan) -> PgError {
-    diag::syntax("conflicting or redundant options", cx.src.pos_of_span(t.span.clone()))
+    diag::syntax("conflicting or redundant options", cx.src.pos_of_span(t.span))
 }
 
 impl<'a> Cx<'a> {
@@ -646,15 +646,14 @@ impl<'a> Cx<'a> {
                 PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded").with_hint(RECURSION_HINT)
             }
             ParserError::TokenizerError(msg) | ParserError::ParserError(msg) => {
-                if let Some(loc) = location_from_message(&msg) {
-                    if let Some(t) = self
+                if let Some(loc) = location_from_message(&msg)
+                    && let Some(t) = self
                         .tokens
                         .iter()
                         .find(|t| t.span.start.line == loc.line && t.span.start.column == loc.column)
                     {
                         return self.fail_at(t);
                     }
-                }
                 self.fail_here()
             }
         }
@@ -804,7 +803,7 @@ fn role_spec(cx: &mut Cx<'_>) -> Result<Ident> {
     for kw in ROLE_KEYWORDS.iter() {
         if is_word(&t, kw) {
             cx.p.next_token();
-            return Ok(Ident { value: (*kw).to_string(), quote_style: None, span: t.span.clone() });
+            return Ok(Ident { value: (*kw).to_string(), quote_style: None, span: t.span });
         }
     }
     if let Token::Word(w) = &t.token {
@@ -815,7 +814,7 @@ fn role_spec(cx: &mut Cx<'_>) -> Result<Ident> {
         }
         if w.value == "none" || (w.quote_style.is_none() && lower == "none") {
             let e = PgError::new(SqlState::RESERVED_NAME, "role name \"none\" is reserved");
-            return Err(match cx.src.pos_of_span(t.span.clone()) {
+            return Err(match cx.src.pos_of_span(t.span) {
                 Some(p) => e.with_position(p),
                 None => e,
             });
@@ -953,7 +952,7 @@ fn parse_cluster(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
             let name = if w.quote_style.is_some() { w.value.clone() } else { w.value.to_ascii_lowercase() };
             if name != "verbose" {
                 let e = PgError::syntax(format!("unrecognized CLUSTER option \"{name}\""), None);
-                return Err(diag::with_position(e, cx.src.pos_of_span(t.span.clone())));
+                return Err(diag::with_position(e, cx.src.pos_of_span(t.span)));
             }
             cx.p.next_token();
             verbose = matches!(cx.peek().token, Token::Comma | Token::RParen) || cx.bool_value("verbose")?;
@@ -1016,7 +1015,7 @@ fn parse_maintenance(cx: &mut Cx<'_>, vacuum: bool) -> Result<ExtraStatement> {
             let t = cx.peek();
             if is_word(&t, kw) || (*kw == "ANALYZE" && is_analyze(&t)) {
                 cx.p.next_token();
-                let pos = cx.src.pos_of_span(t.span.clone());
+                let pos = cx.src.pos_of_span(t.span);
                 options.push(MaintenanceOption { name: kw.to_string(), value: None, pos });
             }
         }
@@ -1064,7 +1063,7 @@ fn maintenance_option(cx: &mut Cx<'_>) -> Result<MaintenanceOption> {
         _ => return Err(cx.fail_at(&t)),
     };
     cx.p.next_token();
-    let pos = cx.src.pos_of_span(t.span.clone());
+    let pos = cx.src.pos_of_span(t.span);
     let v = cx.peek();
     let value = match &v.token {
         Token::Comma | Token::RParen => None,
@@ -1502,7 +1501,7 @@ fn parse_do(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
 fn language_name(cx: &mut Cx<'_>) -> Result<Ident> {
     let t = cx.peek();
     if let Some(s) = cx.string_const() {
-        return Ok(Ident { value: s, quote_style: Some('\''), span: t.span.clone() });
+        return Ok(Ident { value: s, quote_style: Some('\''), span: t.span });
     }
     cx.ident()
 }
@@ -1911,7 +1910,7 @@ fn role_options(cx: &mut Cx<'_>, create: bool) -> Result<Vec<RoleOptionItem>> {
         if is_eof(&t) {
             break;
         }
-        let pos = cx.src.pos_of_span(t.span.clone());
+        let pos = cx.src.pos_of_span(t.span);
         let option = if cx.word("PASSWORD") {
             if cx.word("NULL") {
                 RoleOptionAst::Password(None)
@@ -2066,9 +2065,7 @@ fn seq_options(cx: &mut Cx<'_>, for_create: bool) -> Result<Parsed<Vec<SequenceO
             cx.word("WITH");
             out.push(SequenceOptionAst::StartWith(cx.numeric()?));
         } else if cx.word("RESTART") {
-            if cx.word("WITH") {
-                out.push(SequenceOptionAst::Restart(Some(cx.numeric()?)));
-            } else if starts_numeric(cx) {
+            if cx.word("WITH") || starts_numeric(cx) {
                 out.push(SequenceOptionAst::Restart(Some(cx.numeric()?)));
             } else {
                 out.push(SequenceOptionAst::Restart(None));
@@ -2103,7 +2100,7 @@ fn seq_options(cx: &mut Cx<'_>, for_create: bool) -> Result<Parsed<Vec<SequenceO
 /// `CHECK constraints cannot be marked ENFORCED` / `NOT ENFORCED` at the attribute, for ALTER DOMAIN.
 fn domain_check_enforceability_error(cx: &Cx<'_>, attr: &TokenWithSpan, what: &str) -> PgError {
     let mut e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("CHECK constraints cannot be marked {what}"));
-    e.position = cx.src.pos_of_span(attr.span.clone());
+    e.position = cx.src.pos_of_span(attr.span);
     e
 }
 
@@ -2144,7 +2141,7 @@ fn parse_alter_domain(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
             if cx.word("NOT") {
                 cx.expect_word("VALID")?;
                 let mut e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "NOT NULL constraints cannot be marked NOT VALID");
-                e.position = cx.src.pos_of_span(not.span.clone());
+                e.position = cx.src.pos_of_span(not.span);
                 return Err(e);
             }
             cx.finish()?;
@@ -2876,7 +2873,7 @@ fn parse_alter_index_column(cx: &mut Cx<'_>) -> Result<ExtraStatement> {
             Ok(n) if n > 0 => IndexColumnSpec::Number(n),
             _ => {
                 let e = PgError::new(SqlState::INVALID_PARAMETER_VALUE, "column number must be in range from 1 to 32767");
-                return Err(diag::with_position(e, cx.src.pos_of_span(token.span.clone())));
+                return Err(diag::with_position(e, cx.src.pos_of_span(token.span)));
             }
         }
     } else {

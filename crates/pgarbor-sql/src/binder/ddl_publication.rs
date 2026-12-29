@@ -46,7 +46,7 @@ pub(super) fn bind_objects(
     }
 
     // `OpenTableList`: each table once, followed by the children it takes along.
-    let mut opened: Vec<(Oid, Option<&[Ident]>, Option<&Expr>)> = Vec::new();
+    let mut opened: Vec<OpenedTable<'_>> = Vec::new();
     for object in objects {
         let PublicationObject::Table { name, only, columns, filter } = object else { continue };
         let Some(table) = super::ddl_policy::named_relation(b, name, false)? else { continue };
@@ -91,10 +91,12 @@ pub(super) fn bind_objects(
     Ok((tables, schemas))
 }
 
+type OpenedTable<'a> = (Oid, Option<&'a [Ident]>, Option<&'a Expr>);
+
 /// A table named twice is allowed only when neither mention has a row filter or a column list.
 fn redundant(
     b: &Binder,
-    opened: &[(Oid, Option<&[Ident]>, Option<&Expr>)],
+    opened: &[OpenedTable<'_>],
     table: Oid,
     columns: bool,
     filter: bool,

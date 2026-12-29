@@ -91,7 +91,7 @@ pub(super) fn distinct_attnums(entries: &[InsertCol]) -> Vec<i16> {
 /// One piece of a column target after the column name: a field or a run-able subscript.
 enum Piece {
     Field(Ident),
-    Sub(AccessExpr),
+    Sub(Box<AccessExpr>),
 }
 
 /// Bind one INSERT column-list entry: a plain column name, or an indirected entry whose identifier
@@ -156,7 +156,7 @@ pub(super) fn bind_path(
     for access in chain {
         match access {
             AccessExpr::Dot(Expr::Identifier(id)) => pieces.push(Piece::Field(id)),
-            other => pieces.push(Piece::Sub(other)),
+            other => pieces.push(Piece::Sub(Box::new(other))),
         }
     }
     let mut path: Vec<Step> = Vec::new();
@@ -181,7 +181,7 @@ pub(super) fn bind_path(
                 let run: Vec<AccessExpr> = pieces[start..i]
                     .iter()
                     .filter_map(|p| match p {
-                        Piece::Sub(a) => Some(a.clone()),
+                        Piece::Sub(a) => Some((**a).clone()),
                         Piece::Field(_) => None,
                     })
                     .collect();
@@ -306,11 +306,10 @@ pub(super) fn compose(b: &mut Binder, container: BoundExpr, path: &[Step], value
 /// The value of target column `column` from its source entries (all for the same column, in source
 /// order). A whole-column entry is its value as it is; indirected entries fold into the NULL base.
 pub(super) fn fold(b: &mut Binder, column: &TargetColumn, parts: Vec<(&InsertCol, BoundExpr)>) -> Result<BoundExpr> {
-    if let [(entry, value)] = parts.as_slice() {
-        if entry.path.is_empty() {
+    if let [(entry, value)] = parts.as_slice()
+        && entry.path.is_empty() {
             return Ok(value.clone());
         }
-    }
     let mut acc = null_container(b, column.ty);
     for (entry, value) in parts {
         acc = compose(b, acc, &entry.path, value)?;

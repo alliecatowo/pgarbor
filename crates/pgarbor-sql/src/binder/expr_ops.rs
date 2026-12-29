@@ -237,13 +237,11 @@ fn coerce_operand(b: &mut Binder, arg: BoundArg, target: Oid) -> Result<BoundExp
 /// Bind an operand expression and reject a set-returning call where the context forbids it.
 fn bind_operand(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundArg> {
     let arg = bind_arg(b, e, ec)?;
-    if !ec.srf_ok {
-        if let ExprKind::FuncCall(f) = &arg.expr.kind {
-            if f.retset {
+    if !ec.srf_ok
+        && let ExprKind::FuncCall(f) = &arg.expr.kind
+            && f.retset {
                 return Err(diag::srf_not_allowed(ec.clause, arg.pos));
             }
-        }
-    }
     Ok(arg)
 }
 
@@ -651,11 +649,10 @@ fn row_comparison(
     for (x, y) in l.into_iter().zip(r) {
         pairs.push(row_pair_op(b, name, x, y, pos)?);
     }
-    if pairs.len() == 1 {
-        if let Some(only) = pairs.pop() {
+    if pairs.len() == 1
+        && let Some(only) = pairs.pop() {
             return Ok(only);
         }
-    }
     let Some(op) = pairs.first().and_then(pair_operator).map(|op| op.name.clone()) else {
         return Err(PgError::internal("binder: row comparison without an operator"));
     };
@@ -925,12 +922,11 @@ fn bind_in_items(
                 other => others.push(other.clone()),
             }
         }
-        if elements.len() > 1 {
-            if let Some(test) = in_array_test(b, name, left, elements, negated, pos)? {
+        if elements.len() > 1
+            && let Some(test) = in_array_test(b, name, left, elements, negated, pos)? {
                 parts.push(test);
                 separate = others;
             }
-        }
     }
     for item in separate {
         let (l, r) = match (row_fields_of(&x), row_fields_of(&item)) {

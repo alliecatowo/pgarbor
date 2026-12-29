@@ -24,10 +24,12 @@ use pgarbor_common::Result;
 pub struct IdentityGroup {
     /// `SEQUENCE NAME <name>` when the name is a single (possibly quoted) identifier.
     pub sequence_name: Option<String>,
+    /// The catalog of a 3-part `SEQUENCE NAME db.schema.name`; must match the connected database.
+    pub sequence_catalog: Option<String>,
     /// The schema of a qualified `SEQUENCE NAME schema.name`; it must be the table's schema.
     pub sequence_schema: Option<String>,
-    /// `SEQUENCE NAME` had more than two name parts (catalog-qualified); bound as unimplemented.
-    pub sequence_name_multipart: bool,
+    /// Dotted name when `SEQUENCE NAME` had more than three parts (`42601`).
+    pub sequence_too_many_parts: Option<String>,
     /// `LOGGED` / `UNLOGGED`: the identity sequence's persistence, where it is not the table's.
     pub logged: Option<bool>,
     /// The other options, in written order (`sequence.rs`-style: `IncrementBy(expr, has_by)`, ...).
@@ -139,7 +141,20 @@ fn parse_group(p: &mut Parser) -> std::result::Result<IdentityGroup, ParserError
                     g.sequence_schema = Some(fold(schema));
                     g.sequence_name = Some(fold(id));
                 }
-                _ => g.sequence_name_multipart = true,
+                [ObjectNamePart::Identifier(cat), ObjectNamePart::Identifier(schema), ObjectNamePart::Identifier(id)] => {
+                    g.sequence_catalog = Some(fold(cat));
+                    g.sequence_schema = Some(fold(schema));
+                    g.sequence_name = Some(fold(id));
+                }
+                parts => {
+                    let joined = parts
+                        .iter()
+                        .filter_map(|part| part.as_ident())
+                        .map(fold)
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    g.sequence_too_many_parts = Some(joined);
+                }
             }
         } else if is_word(&p.peek_token().token, "INCREMENT") {
             p.next_token();
@@ -213,8 +228,16 @@ mod tests {
     #[test]
     fn qualified_and_bad_sequence_names() {
         let stmts = parse("CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME s.q))").expect("parse");
+        assert_eq!(stmts[0].identity_groups[0].sequence_catalog, None);
         assert_eq!(stmts[0].identity_groups[0].sequence_schema.as_deref(), Some("s"));
         assert_eq!(stmts[0].identity_groups[0].sequence_name.as_deref(), Some("q"));
+        let stmts = parse("CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME db.s.q))").expect("parse");
+        assert_eq!(stmts[0].identity_groups[0].sequence_catalog.as_deref(), Some("db"));
+        assert_eq!(stmts[0].identity_groups[0].sequence_schema.as_deref(), Some("s"));
+        assert_eq!(stmts[0].identity_groups[0].sequence_name.as_deref(), Some("q"));
+        assert_eq!(stmts[0].identity_groups[0].sequence_too_many_parts, None);
+        let stmts = parse("CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME a.b.c.d))").expect("parse");
+        assert_eq!(stmts[0].identity_groups[0].sequence_too_many_parts.as_deref(), Some("a.b.c.d"));
         let err = parse("CREATE TABLE t (id int GENERATED ALWAYS AS IDENTITY (SEQUENCE x))").unwrap_err();
         assert_eq!(err.sqlstate.code(), "42601");
     }

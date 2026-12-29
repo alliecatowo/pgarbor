@@ -411,11 +411,10 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
     }
     spec.constraints = constraints;
     spec.inherits = hierarchy.parent_oids();
-    if let Some(schema) = qn.schema.as_deref() {
-        if likes.iter().any(|like| like.options.copied_later()) || has_follow_up(&spec) {
+    if let Some(schema) = qn.schema.as_deref()
+        && (likes.iter().any(|like| like.options.copied_later()) || has_follow_up(&spec)) {
             b.env.namespace_for_use(schema)?;
         }
-    }
     Ok(BoundStatement::CreateTable(Box::new(spec)))
 }
 
@@ -514,7 +513,7 @@ fn bind_column_def(b: &mut Binder, def: &ColumnDef, type_pos: Option<u32>) -> Re
         column.not_null = Some(None);
         return Ok(column);
     }
-    let pos = type_pos.or_else(|| b.pos_span(def.name.span.clone()));
+    let pos = type_pos.or_else(|| b.pos_span(def.name.span));
     let resolved = types::resolve_data_type(b, &def.data_type, pos)?;
     let mut column = ColumnSpec::new(name, resolved.id);
     column.ndims = resolved.ndims;
@@ -531,8 +530,8 @@ pub(super) fn check_storage_options(
     let (Some(w), Some(column)) = (written, column) else { return Ok(()) };
     let info = TypeEnv::type_info(b.env, column.type_id.oid);
     let toastable = info.is_some_and(|t| t.storage != b'p');
-    if let Some(method) = &w.compression {
-        if method != "default" {
+    if let Some(method) = &w.compression
+        && method != "default" {
             if !toastable {
                 return Err(PgError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
@@ -550,7 +549,6 @@ pub(super) fn check_storage_options(
                 }
             });
         }
-    }
     if let Some(storage) = &w.storage {
         let code = match storage.to_ascii_lowercase().as_str() {
             "plain" => b'p',
@@ -606,7 +604,7 @@ fn transform_column(
         };
         match &opt.option {
             ColumnOption::Null => {
-                if need_not_null || matches!(&column.not_null, Some(_)) {
+                if need_not_null || column.not_null.is_some() {
                     return error(conflicting);
                 }
                 saw_null = true;
@@ -791,11 +789,10 @@ pub(super) fn mark_not_null(column: &mut ColumnSpec, name: Option<String>, no_in
         column.not_null_no_inherit = no_inherit;
         return Ok(());
     };
-    if let (Some(prior), Some(name)) = (&*prior, &name) {
-        if prior != name {
+    if let (Some(prior), Some(name)) = (&*prior, &name)
+        && prior != name {
             return Err(PgError::internal(format!("conflicting not-null constraint names \"{prior}\" and \"{name}\"")));
         }
-    }
     if prior.is_none() {
         *prior = name;
     }
@@ -938,7 +935,8 @@ fn bind_key_constraints(
 /// `transformIndexConstraints` creates one index for constraints over the same key (`PRIMARY KEY (a),
 /// UNIQUE (a)`): the primary key, else the first one, stays and takes the other's name if it has none.
 fn merge_equal_keys(mut specs: Vec<ConstraintSpec>) -> Vec<ConstraintSpec> {
-    fn key(c: &ConstraintSpec) -> Option<(&[String], &[String], bool, bool, bool, bool)> {
+    type IndexKey<'a> = (&'a [String], &'a [String], bool, bool, bool, bool);
+    fn key(c: &ConstraintSpec) -> Option<IndexKey<'_>> {
         let (columns, include, nulls) = match &c.kind {
             ConstraintSpecKind::PrimaryKey { columns, include } => (columns, include, false),
             ConstraintSpecKind::Unique { columns, include, nulls_not_distinct } => (columns, include, *nulls_not_distinct),
@@ -976,11 +974,10 @@ fn bind_column_exprs(
         }
     }
     for &(column, like) in like_of {
-        if let (Some(column), Some(source)) = (columns.get(column), likes.get(like)) {
-            if source.options.generated && source.rel.column_by_name(&column.name).is_some_and(|c| c.generated.is_some()) {
+        if let (Some(column), Some(source)) = (columns.get(column), likes.get(like))
+            && source.options.generated && source.rel.column_by_name(&column.name).is_some_and(|c| c.generated.is_some()) {
                 generated.push(column.name.clone());
             }
-        }
     }
     for (i, column) in columns.iter_mut().enumerate() {
         if let Some((_, like)) = like_of.iter().find(|(c, _)| *c == i) {
@@ -1014,7 +1011,7 @@ fn bind_default(b: &mut Binder, expr: &Expr, column: &mut ColumnSpec, scope: &[(
     let (bound, stored_default) = stored::bind_ddl_column_default(
         b,
         expr,
-        column.type_id.clone(),
+        column.type_id,
         None,
         &column.name,
         &mut refs,
@@ -1041,13 +1038,11 @@ pub(super) fn reject_generated_refs(
     // The error position is the offending column reference (PG ParseState location).
     let mut ref_pos: Option<u32> = None;
     bound.walk(&mut |x| {
-        if ref_pos.is_none() {
-            if let crate::ir::ExprKind::Column(c) = &x.kind {
-                if c.levels_up == 0 && c.attnum == attnum && c.pos > 0 {
+        if ref_pos.is_none()
+            && let crate::ir::ExprKind::Column(c) = &x.kind
+                && c.levels_up == 0 && c.attnum == attnum && c.pos > 0 {
                     ref_pos = Some(c.pos);
                 }
-            }
-        }
         ref_pos.is_none()
     });
     Err(diag::with_position(
@@ -1126,9 +1121,18 @@ pub(super) fn identity_option_list(
 ) -> Result<(Vec<AstSequenceOption>, Option<String>, Option<bool>)> {
     match b.identity_groups.pop_front() {
         Some(g) => {
-            if g.sequence_name_multipart {
-                return Err(PgError::unimplemented("SQL-30", "SEQUENCE NAME with a catalog-qualified name"));
+            if let Some(too_many) = &g.sequence_too_many_parts {
+                return Err(PgError::syntax(
+                    format!("improper relation name (too many dotted names): {too_many}"),
+                    None,
+                ));
             }
+            if let Some(cat) = &g.sequence_catalog
+                && cat != &b.ctx.session.database {
+                    let schema = g.sequence_schema.as_deref().unwrap_or_default();
+                    let name = g.sequence_name.as_deref().unwrap_or_default();
+                    return Err(diag::cross_database_relation(&format!("{cat}.{schema}.{name}"), None));
+                }
             // PG 18 resolves the table by its name in the sequence's schema, so a schema that is not
             // the table's own fails as an unknown relation (42P01), not as a schema mismatch.
             if let Some(schema) = &g.sequence_schema {
@@ -1170,7 +1174,7 @@ fn bind_create_table_as_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundS
     }
     for def in &ct.columns {
         if !matches!(def.data_type, DataType::Unspecified) || !def.options.is_empty() {
-            let npos = b.pos_span(def.name.span.clone());
+            let npos = b.pos_span(def.name.span);
             return Err(diag::syntax_error_near(&def.name.value, npos));
         }
     }
@@ -1206,7 +1210,7 @@ fn bind_create_table_as_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundS
         }
         return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
     }
-    let with_data = ct.with_data.as_ref().map_or(true, |w| w.data);
+    let with_data = ct.with_data.as_ref().is_none_or(|w| w.data);
     let table = CreateTableSpec {
         namespace,
         name: qn.name,
@@ -1232,7 +1236,7 @@ pub fn bind_create_table_as_execute(b: &mut Binder, create: &Statement, execute:
     let mut ct = ct.clone();
     let aliases: Vec<String> = ct.columns.iter().map(|c| b.ident(&c.name)).collect();
     if let Some(def) = ct.columns.iter().find(|d| !matches!(d.data_type, DataType::Unspecified) || !d.options.is_empty()) {
-        let pos = b.pos_span(def.name.span.clone());
+        let pos = b.pos_span(def.name.span);
         return Err(diag::syntax_error_near(&def.name.value, pos));
     }
     ct.columns.clear();
@@ -1260,7 +1264,7 @@ fn query_without_into(q: &Query) -> Query {
 fn clear_leftmost_into(body: &mut SetExpr) {
     match body {
         SetExpr::Select(sel) => sel.into = None,
-        SetExpr::SetOperation { left, .. } => clear_leftmost_into(&mut **left),
+        SetExpr::SetOperation { left, .. } => clear_leftmost_into(left),
         _ => {}
     }
 }
@@ -1496,7 +1500,7 @@ fn into_name(b: &mut Binder, target: &Expr, pos: Option<u32>) -> Result<QualName
     if idents.is_empty() || idents.len() > 3 {
         return Err(diag::syntax_error_near("INTO", pos));
     }
-    let mut parts: Vec<String> = idents.iter().map(|id| b.ident(*id)).collect();
+    let mut parts: Vec<String> = idents.iter().map(|id| b.ident(id)).collect();
     let n = parts.len();
     let name = parts.pop().unwrap_or_default();
     let schema = if n >= 2 { parts.pop() } else { None };
@@ -1532,7 +1536,7 @@ pub fn ctas_columns(b: &Binder, bq: &BoundQuery, aliases: &[String]) -> Result<V
         if !seen.insert(name) {
             return Err(PgError::new(SqlState::DUPLICATE_COLUMN, format!("column \"{name}\" specified more than once")));
         }
-        let mut column = ColumnSpec::new(name, out.ty.clone());
+        let mut column = ColumnSpec::new(name, out.ty);
         column.collation = (collation != 0 && collation != oids::INDETERMINATE_COLLATION).then_some(collation);
         columns.push(column);
     }

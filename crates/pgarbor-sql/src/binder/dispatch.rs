@@ -9,6 +9,7 @@
 //!    [`bind_inner_statement`].
 //! 4. `params::finalize(&mut binder)` -> `param_types` (42P18 if unresolved).
 //! 5. Return `BindOutput { statement, param_types, notices: binder.notices }`.
+//!
 //! A `Statement::Query` with no rows to return and `INTO` is `CreateTableAs` (`SELECT .. INTO t`).
 //!
 //! ## Routing table
@@ -114,11 +115,10 @@ pub fn bind_statement_keeping(stmt: &RawStatement, ctx: &BindContext, lost: &mut
             b.scratch.insert(utility::PREPARE_POS_KEY, stmt.pos.to_string());
             b.scratch.insert(utility::PREPARE_SOURCE_KEY, stmt.source.text().to_string());
         }
-        if matches!(&**ast, Statement::Explain { .. }) {
-            if let Some(pos) = utility::explain_body_pos(&stmt.text, stmt.pos) {
+        if matches!(&**ast, Statement::Explain { .. })
+            && let Some(pos) = utility::explain_body_pos(&stmt.text, stmt.pos) {
                 b.scratch.insert(EXPLAIN_BODY_POS_KEY, pos.to_string());
             }
-        }
         if matches!(&**ast, Statement::DropFunction(_)) && is_drop_routine_text(&stmt.text) {
             b.scratch.insert(DROP_ROUTINE_KEY, "routine".to_string());
         }
@@ -139,7 +139,7 @@ pub fn bind_statement_keeping(stmt: &RawStatement, ctx: &BindContext, lost: &mut
         }
     }
     let bind = |b: &mut Binder<'_>| match &stmt.parsed {
-        Parsed::Ast(ast) => bind_inner_statement(b, &**ast, true),
+        Parsed::Ast(ast) => bind_inner_statement(b, ast, true),
         Parsed::Extra(extra) => bind_extra_statement(b, extra),
     };
     let rewritten = super::rule_rewrite::bind_levels(&mut b, bind).and_then(|levels| super::rule_rewrite::rewrite(&mut b, levels));
@@ -177,7 +177,7 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
     match stmt {
         // --- queries and DML ---
         // `SELECT ... INTO` is handled inside `bind_query_statement` (select.rs, module docs).
-        Statement::Query(q) => select::bind_query_statement(b, &**q),
+        Statement::Query(q) => select::bind_query_statement(b, q),
         Statement::Insert(ins) => insert::bind_insert(b, ins),
         Statement::Update(u) => update_delete::bind_update(b, u),
         Statement::Delete(d) => update_delete::bind_delete(b, d),

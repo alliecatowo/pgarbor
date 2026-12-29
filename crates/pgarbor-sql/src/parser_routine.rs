@@ -106,13 +106,12 @@ fn alter_action(cx: &mut Cx<'_>) -> Result<AlterRoutineAction> {
         return Ok(AlterRoutineAction::OwnerTo(role_spec(cx)?));
     }
     // `SET SCHEMA name` moves the routine; `SET SCHEMA 'name'` sets search_path (gram.y `set_rest_more`).
-    if is_word(&cx.peek(), "SET") && is_word(&cx.p.peek_nth_token(1), "SCHEMA") {
-        if let Token::Word(_) = cx.p.peek_nth_token(2).token {
+    if is_word(&cx.peek(), "SET") && is_word(&cx.p.peek_nth_token(1), "SCHEMA")
+        && let Token::Word(_) = cx.p.peek_nth_token(2).token {
             cx.expect_word("SET")?;
             cx.expect_word("SCHEMA")?;
             return Ok(AlterRoutineAction::SetSchema(cx.ident()?));
         }
-    }
     let remove = is_word(&cx.peek(), "NO") && is_word(&cx.p.peek_nth_token(1), "DEPENDS");
     if remove {
         cx.expect_word("NO")?;
@@ -144,11 +143,10 @@ fn param_list(cx: &mut Cx<'_>, raw: Option<&[TokenWithSpan]>) -> Result<Vec<Rout
     }
     let params = cx.comma_list(|cx| {
         let mut param = func_arg(cx)?;
-        if let Some(raw) = raw {
-            if cx.word("DEFAULT") || cx.token(&Token::Eq) {
+        if let Some(raw) = raw
+            && (cx.word("DEFAULT") || cx.token(&Token::Eq)) {
                 param.default = Some(default_expr(cx, raw)?);
             }
-        }
         Ok(param)
     })?;
     cx.expect_token(&Token::RParen)?;
@@ -613,11 +611,10 @@ const AFTER_EXPR_WORDS: [&str; 16] = [
 fn sole_expr(query: &Query, expr: &[TokenWithSpan], src: &SourceMap) -> Result<Expr> {
     if let SetExpr::Select(select) = &*query.body {
         let bare = Statement::Query(Box::new(query.clone())).to_string();
-        if let ([SelectItem::UnnamedExpr(e)], None) = (select.projection.as_slice(), &select.distinct) {
-            if bare == format!("SELECT {e}") {
+        if let ([SelectItem::UnnamedExpr(e)], None) = (select.projection.as_slice(), &select.distinct)
+            && bare == format!("SELECT {e}") {
                 return Ok(e.clone());
             }
-        }
         if let [SelectItem::ExprWithAlias { alias, .. }, ..] = select.projection.as_slice() {
             let named = expr.iter().position(|t| t.span.start == alias.span.start);
             if let Some(k) = named {
