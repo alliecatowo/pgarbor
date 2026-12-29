@@ -425,4 +425,210 @@ fn with_hold_and_dml_returning_cursors_respect_masking_across_set_role() {
     assert!(xml.contains("[REDACTED]"), "WITH HOLD xml not redacted: {xml}");
     assert!(!xml.contains("alice@example.com"), "WITH HOLD xml leaked plaintext PII: {xml}");
     s.simple_query("CLOSE c_hold_xml").unwrap();
+
+    // 5. Audit C P2: cross-role MOVE on a held masked cursor is refused (42501) just like FETCH.
+    s.simple_query("SET ROLE viewer").unwrap();
+    s.simple_query("BEGIN").unwrap();
+    s.simple_query("DECLARE c_move_view SCROLL CURSOR WITH HOLD FOR SELECT email FROM secrets ORDER BY id").unwrap();
+    s.simple_query("COMMIT").unwrap();
+    s.simple_query("SET ROLE auditor").unwrap();
+    let err = s.simple_query("MOVE 1 FROM c_move_view").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "42501", "unexpected cross-role MOVE error: {err}");
+    s.simple_query("CLOSE c_move_view").unwrap();
+}
+
+#[test]
+fn c_p1_1_plpgsql_nonatomic_commit_and_with_hold_cursor_masking() {
+    use crate::types::{SessionOptions, StatementResult};
+    use pgarbor_catalog::masking::{MaskPolicy, MaskRegistry, MaskRule};
+    use pgarbor_exec::context::MaskConfig;
+    use pgarbor_types::Datum;
+
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    s.simple_query("CREATE ROLE viewer").unwrap();
+    s.simple_query("CREATE ROLE auditor").unwrap();
+    s.simple_query("GRANT viewer, auditor TO postgres").unwrap();
+    s.simple_query("CREATE TABLE people (id int, email text)").unwrap();
+    s.simple_query("INSERT INTO people VALUES (1, 'alice@example.com'), (2, 'bob@example.com')").unwrap();
+    s.simple_query("CREATE TABLE out_log (tag text, val text)").unwrap();
+    s.simple_query("GRANT SELECT ON people TO viewer, auditor").unwrap();
+    s.simple_query("GRANT INSERT, SELECT ON out_log TO viewer, auditor").unwrap();
+
+    let mut reg = MaskRegistry::new();
+    reg.register(
+        MaskPolicy::new("public", "people", "email", MaskRule::Redact)
+            .with_exempt_role("auditor"),
+    );
+    s.set_masking(Some(MaskConfig {
+        registry: reg,
+        role: "viewer".into(),
+        branch: "main".into(),
+        salt: b"plpgsql-salt".to_vec(),
+    }));
+
+    // (i) Non-atomic PL/pgSQL FOR loop issuing COMMIT mid-loop under masked role.
+    s.simple_query(
+        "CREATE OR REPLACE PROCEDURE loop_commit() LANGUAGE plpgsql AS $$
+        DECLARE
+            r record;
+        BEGIN
+            FOR r IN SELECT email FROM people ORDER BY id LOOP
+                INSERT INTO out_log VALUES ('row', r.email);
+                COMMIT;
+            END LOOP;
+        END;
+        $$",
+    )
+    .unwrap();
+    s.simple_query("SET ROLE viewer").unwrap();
+    s.simple_query("CALL loop_commit()").unwrap();
+    let rows = match s.simple_query("SELECT val FROM out_log WHERE tag = 'row' ORDER BY ctid").unwrap().pop().unwrap().result {
+        StatementResult::Rows { rows, .. } => rows,
+        other => panic!("expected rows, got {other:?}"),
+    };
+    assert_eq!(rows.len(), 2, "FOR loop with mid-loop COMMIT should yield both rows: {rows:?}");
+    assert_eq!(rows[0][0], Datum::Text("alice@example.com".into()), "row 1 before COMMIT runs unmasked per C-P1-1");
+    assert_eq!(rows[1][0], Datum::Text("[REDACTED]".into()), "row 2 held on COMMIT stays masked and readable by viewer");
+
+    // (ii) Same non-atomic loop with table_to_xml: completes across COMMIT (no 42501);
+    // row 1 runs unmasked per C-P1-1 before COMMIT, row 2 is persisted with active masking on COMMIT.
+    s.simple_query("RESET ROLE").unwrap();
+    s.simple_query(
+        "CREATE OR REPLACE PROCEDURE loop_commit_xml() LANGUAGE plpgsql AS $$
+        DECLARE
+            r record;
+        BEGIN
+            FOR r IN SELECT table_to_xml('people'::regclass, false, false, '')::text AS x FROM (SELECT id FROM people ORDER BY id) t LOOP
+                INSERT INTO out_log VALUES ('xml', r.x);
+                COMMIT;
+            END LOOP;
+        END;
+        $$",
+    )
+    .unwrap();
+    s.simple_query("SET ROLE viewer").unwrap();
+    s.simple_query("CALL loop_commit_xml()").unwrap();
+    let xml_rows = match s.simple_query("SELECT val FROM out_log WHERE tag = 'xml' ORDER BY ctid").unwrap().pop().unwrap().result {
+        StatementResult::Rows { rows, .. } => rows,
+        other => panic!("expected rows, got {other:?}"),
+    };
+    assert_eq!(xml_rows.len(), 2);
+    let Datum::Text(xml1) = &xml_rows[0][0] else { panic!("expected text, got {:?}", xml_rows[0]) };
+    let Datum::Text(xml2) = &xml_rows[1][0] else { panic!("expected text, got {:?}", xml_rows[1]) };
+    assert!(xml1.contains("alice@example.com"), "row 1 before COMMIT runs unmasked per C-P1-1: {xml1}");
+    assert!(xml2.contains("[REDACTED]"), "row 2 held on COMMIT must be redacted: {xml2}");
+    assert!(!xml2.contains("alice@example.com") && !xml2.contains("bob@example.com"), "row 2 leaked PII: {xml2}");
+
+    // (iii) Cross-role SET ROLE refusal (42501) via PL/pgSQL exec_fetch and MOVE.
+    s.simple_query("RESET ROLE").unwrap();
+    s.simple_query(
+        "CREATE OR REPLACE FUNCTION fetch_named(cname text) RETURNS text LANGUAGE plpgsql AS $$
+        DECLARE
+            c refcursor := cname;
+            v text;
+        BEGIN
+            FETCH c INTO v;
+            RETURN v;
+        END;
+        $$",
+    )
+    .unwrap();
+    s.simple_query(
+        "CREATE OR REPLACE FUNCTION move_named(cname text) RETURNS int LANGUAGE plpgsql AS $$
+        DECLARE
+            c refcursor := cname;
+            n int;
+        BEGIN
+            MOVE FORWARD 1 IN c;
+            GET DIAGNOSTICS n = ROW_COUNT;
+            RETURN n;
+        END;
+        $$",
+    )
+    .unwrap();
+
+    // (iv) exec_fetch on masked role's own WITH HOLD cursor succeeds and returns masked row.
+    s.simple_query("SET ROLE viewer").unwrap();
+    s.simple_query("BEGIN").unwrap();
+    s.simple_query("DECLARE c_own SCROLL CURSOR WITH HOLD FOR SELECT email FROM people ORDER BY id").unwrap();
+    s.simple_query("COMMIT").unwrap();
+    let own = match s.simple_query("SELECT fetch_named('c_own')").unwrap().pop().unwrap().result {
+        StatementResult::Rows { rows, .. } => rows[0][0].clone(),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    assert_eq!(own, Datum::Text("[REDACTED]".into()));
+
+    s.simple_query("SET ROLE auditor").unwrap();
+    let err = s.simple_query("SELECT fetch_named('c_own')").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "42501", "unexpected cross-role exec_fetch error: {err}");
+    let err = s.simple_query("SELECT move_named('c_own')").unwrap_err();
+    assert_eq!(err.sqlstate.code(), "42501", "unexpected cross-role MOVE error: {err}");
+    s.simple_query("CLOSE c_own").unwrap();
+
+    // Procedure SET LOCAL ROLE followed by COMMIT reverts cx.stmt.masking back to session role.
+    s.simple_query("RESET ROLE").unwrap();
+    s.simple_query(
+        "CREATE OR REPLACE PROCEDURE revert_local_role() LANGUAGE plpgsql AS $$
+        DECLARE
+            x text;
+        BEGIN
+            SET LOCAL ROLE auditor;
+            COMMIT;
+            EXECUTE 'FETCH 1 FROM c_rv' INTO x;
+            INSERT INTO out_log VALUES ('after_revert', x);
+        END;
+        $$",
+    )
+    .unwrap();
+    s.simple_query("SET ROLE auditor").unwrap();
+    s.simple_query("BEGIN").unwrap();
+    s.simple_query("DECLARE c_rv SCROLL CURSOR WITH HOLD FOR SELECT email FROM people ORDER BY id").unwrap();
+    s.simple_query("COMMIT").unwrap();
+    s.simple_query("SET ROLE viewer").unwrap();
+    s.simple_query("CALL revert_local_role()").unwrap();
+    let after = match s.simple_query("SELECT val FROM out_log WHERE tag = 'after_revert'").unwrap().pop().unwrap().result {
+        StatementResult::Rows { rows, .. } => match &rows[0][0] {
+            Datum::Text(v) => v.clone(),
+            other => panic!("expected text, got {other:?}"),
+        },
+        other => panic!("expected rows, got {other:?}"),
+    };
+    assert_eq!(after, "[REDACTED]", "masking did not revert after COMMIT: {after}");
+    s.simple_query("CLOSE c_rv").unwrap();
+}
+
+#[test]
+fn security_definer_aggregate_support_function_runs_as_owner() {
+    use crate::types::{SessionOptions, StatementResult};
+    use pgarbor_types::Datum;
+
+    let db = Database::in_memory().unwrap();
+    let mut s = db.session("main", SessionOptions::default()).unwrap();
+    s.simple_query("CREATE ROLE agg_owner").unwrap();
+    s.simple_query("CREATE ROLE agg_caller").unwrap();
+    s.simple_query("GRANT agg_owner, agg_caller TO postgres").unwrap();
+    s.simple_query("GRANT CREATE ON SCHEMA public TO agg_owner").unwrap();
+    s.simple_query("SET ROLE agg_owner").unwrap();
+    s.simple_query(
+        "CREATE FUNCTION sd_sfunc(state text, val text) RETURNS text LANGUAGE sql SECURITY DEFINER AS $$
+         SELECT CASE WHEN state = '' THEN current_user || ':' || val ELSE state || ',' || current_user || ':' || val END
+         $$",
+    )
+    .unwrap();
+    s.simple_query(
+        "CREATE AGGREGATE sd_agg(text) (
+             SFUNC = sd_sfunc,
+             STYPE = text,
+             INITCOND = ''
+         )",
+    )
+    .unwrap();
+    s.simple_query("GRANT EXECUTE ON FUNCTION sd_agg(text) TO agg_caller").unwrap();
+    s.simple_query("SET ROLE agg_caller").unwrap();
+    let got = match s.simple_query("SELECT sd_agg(v) FROM (VALUES ('a'), ('b')) t(v)").unwrap().pop().unwrap().result {
+        StatementResult::Rows { rows, .. } => rows[0][0].clone(),
+        other => panic!("expected rows, got {other:?}"),
+    };
+    assert_eq!(got, Datum::Text("agg_owner:a,agg_owner:b".into()));
 }

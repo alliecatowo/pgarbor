@@ -597,8 +597,13 @@ impl<'a> SessionEnv<'a> {
 ///   rows are masked and embedded SQL/XML mapping calls see active masking.
 /// - **SQL/XML mapping functions** (`table_to_xml`, `query_to_xml`, `schema_to_xml`,
 ///   `database_to_xml`, `cursor_to_xml`) via `spi::execute_bound_with_masking`.
-/// - **Client cursors** (`DECLARE`, `FETCH`, `WITH HOLD`, DML `RETURNING` cursors), while
-///   PL/pgSQL internal cursors run unmasked.
+/// - **Client cursors** (`DECLARE`, `FETCH`, `MOVE`, `WITH HOLD`, DML `RETURNING` cursors), while
+///   PL/pgSQL internal cursors run unmasked (except when fetching/moving a held cursor already
+///   materialized under an active masking role, which keeps `cx.masking()` intact so the owning
+///   role can continue reading across a mid-loop `COMMIT` while cross-role access is refused).
+/// - **Non-inlined internal PL/pgSQL functions** (`C-P1-2` boundary): SQL statements executed
+///   inside PL/pgSQL via `spi::execute_bound` run unmasked per the `C-P1-1` contract; client-facing
+///   SQL/XML mapping calls and dynamic cursor `FETCH`/`MOVE` preserve active masking.
 /// - **Materialized views**: creating or refreshing a materialized view over a masked relation
 ///   (including transitively through views) is refused with `42501 INSUFFICIENT_PRIVILEGE` for
 ///   non-exempt roles; embedded functions remain masked.

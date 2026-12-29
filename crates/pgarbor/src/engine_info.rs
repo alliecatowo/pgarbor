@@ -616,6 +616,7 @@ impl EngineServices for SessionServices<'_> {
     }
     fn reload_config(&self) -> Result<()> {
         self.db.inner.server.load(&self.db.inner.engine)?;
+        crate::guc_system::apply_wal_sync_method_from_conf(self.db)?;
         if let Some(autovacuum) = &self.db.autovacuum {
             autovacuum.reloaded();
         }

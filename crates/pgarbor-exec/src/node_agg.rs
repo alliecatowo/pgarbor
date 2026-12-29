@@ -475,14 +475,12 @@ impl SupportFunction {
             return Ok(Self { oid, strict: p.strict, user_function: None });
         }
         let f = crate::plfunc::lookup(cx, oid)?;
-        if f.security_definer {
-            return Err(PgError::unimplemented("EXE-19", "SECURITY DEFINER aggregate support functions"));
-        }
         if f.kind != FuncKind::Function || f.retset {
             return Err(PgError::unimplemented("EXE-19", "non-scalar aggregate support function"));
         }
-        // nodeAgg.c checks support-function EXECUTE as the aggregate owner. The
-        // function body still runs with the calling statement's role and settings.
+        // nodeAgg.c checks support-function EXECUTE as the aggregate owner. When the support
+        // function is SECURITY DEFINER, `call_checked_function` -> `with_function_context`
+        // switches to its owner for the body.
         crate::perm::require_function_privilege_as(&cx.se, &f, owner)?;
         Ok(Self { oid, strict: f.strict, user_function: Some(Box::new(f)) })
     }

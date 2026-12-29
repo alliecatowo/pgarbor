@@ -11,9 +11,11 @@
 //!   buffered group for all left rows with the same key.
 //! * Join types: `Inner`; `Left` (unmatched left rows emit `left ++ NULLs`); `Right` (unmatched right rows
 //!   emit `NULLs ++ right`); `Full` (both); `Semi` (left row once at its first qualifying right row);
-//!   `Anti` (left rows without any qualifying right row). A left row whose group matches by key but
-//!   whose residual `qual` fails for every right row counts as unmatched.
-//! * Output `left ++ right` (Semi/Anti: left only). Emit lazily, one row per `next`.
+//!   `Anti` (left rows without any qualifying right row); `RightSemi` (right rows matching at least one
+//!   qualifying left row, emitted once when the group drops in right order); `RightAnti` (unmatched right
+//!   rows). A left row whose group matches by key but whose residual `qual` fails for every right row
+//!   counts as unmatched.
+//! * Output `left ++ right` (Semi/Anti: left only; RightSemi/RightAnti: right only). Emit lazily, one row per `next`.
 //! * `rescan(params)` rescans both children and clears all buffers.
 //!
 //! Implementation notes: the left input is consumed one row at a time. Each left row is processed in
@@ -231,7 +233,7 @@ struct MergeJoinOp {
     proj: Option<Vec<ProjSlot>>,
     /// Single-integer-key fast path state.
     fast_int: Option<FastIntKey>,
-    /// Track per-row `matched` bits on `fast_group` (only needed for Right/Full/RightAnti).
+    /// Track per-row `matched` bits on `fast_group` (needed for Right/Full/RightSemi/RightAnti).
     fast_track_matched: bool,
     fast_group: Vec<Row>,
     fast_group_matched: Vec<bool>,
@@ -314,11 +316,16 @@ impl MergeJoinOp {
         }
     }
 
-    /// Discard the buffered group, emitting its unmatched rows for Right/Full joins.
+    /// Discard the buffered group, emitting its unmatched rows for Right/Full/RightAnti joins
+    /// or its matched rows for RightSemi joins (preserving right-side input order).
     fn drop_group(&mut self) {
         let group = std::mem::take(&mut self.group);
         for e in group {
-            if !e.matched {
+            if self.join == JoinType::RightSemi {
+                if e.matched {
+                    self.queue.push_back(e.row);
+                }
+            } else if !e.matched {
                 self.emit_unmatched_right(e);
             }
         }
@@ -401,6 +408,9 @@ impl MergeJoinOp {
     fn pair_group(&mut self, ex: &mut Executor, lrow: &Row) -> Result<bool> {
         let mut matched = false;
         for i in 0..self.group.len() {
+            if self.join == JoinType::RightSemi && self.group[i].matched {
+                continue;
+            }
             let combined = concat_rows(lrow, &self.group[i].row);
             if !eval::eval_opt_qual(ex, &self.qual, &combined)? {
                 self.removed += 1;
@@ -414,8 +424,9 @@ impl MergeJoinOp {
                     break;
                 }
                 JoinType::Anti => break,
-                JoinType::RightAnti => {
+                JoinType::RightSemi | JoinType::RightAnti => {
                     // Keep scanning the group so every matching right row is marked matched.
+                    // RightSemi emits matched rows and RightAnti emits unmatched rows in drop_group.
                 }
                 _ => self.queue.push_back(combined),
             }
@@ -554,13 +565,27 @@ impl MergeJoinOp {
         }
     }
 
+    /// Format a right-only row directly (for RightSemi/RightAnti joins).
+    #[inline]
+    fn fast_format_right_only(&self, rrow: Row) -> Row {
+        #[cfg(test)]
+        if let Some(plan) = &self.proj {
+            return ProjSlot::project_inner_only(plan, &rrow);
+        }
+        rrow
+    }
+
     /// Discard the buffered fast group while preserving its `Vec` allocation.
     fn fast_drop_group(&mut self) {
         if self.fast_track_matched {
             let mut group = std::mem::take(&mut self.fast_group);
             let mut flags = std::mem::take(&mut self.fast_group_matched);
             for (rrow, matched) in group.drain(..).zip(flags.drain(..)) {
-                if !matched {
+                if self.join == JoinType::RightSemi {
+                    if matched {
+                        self.queue.push_back(self.fast_format_right_only(rrow));
+                    }
+                } else if !matched {
                     self.fast_emit_unmatched_right(rrow);
                 }
             }
@@ -659,7 +684,7 @@ impl MergeJoinOp {
                         self.fast_state = FastState::Tail;
                         continue;
                     }
-                    if self.fast_track_matched {
+                    if matches!(self.join, JoinType::Right | JoinType::Full | JoinType::RightAnti) {
                         if let Some((rrow, _)) = self.fast_right_next.take() {
                             self.fast_state = FastState::Tail;
                             return Ok(Some(self.fast_format_unmatched_right(rrow)));
@@ -682,6 +707,10 @@ impl MergeJoinOp {
                 FastState::EmitGroup { mut lrow, mut pos, mut matched } => {
                     let group_len = self.fast_group.len();
                     while pos < group_len {
+                        if self.join == JoinType::RightSemi && self.fast_group_matched[pos] {
+                            pos += 1;
+                            continue;
+                        }
                         if self.qual.is_some() {
                             let combined = concat_rows(&lrow, &self.fast_group[pos]);
                             if !eval::eval_opt_qual(ex, &self.qual, &combined)? {
@@ -705,7 +734,7 @@ impl MergeJoinOp {
                                 JoinType::Anti => {
                                     break;
                                 }
-                                JoinType::RightAnti => {
+                                JoinType::RightSemi | JoinType::RightAnti => {
                                     pos = next_pos;
                                     continue;
                                 }
@@ -737,7 +766,7 @@ impl MergeJoinOp {
                                 JoinType::Anti => {
                                     break;
                                 }
-                                JoinType::RightAnti => {
+                                JoinType::RightSemi | JoinType::RightAnti => {
                                     pos = next_pos;
                                     continue;
                                 }
@@ -914,9 +943,6 @@ impl RowSource for MergeJoinOp {
 
 pub fn build_merge_join(node: &PlanNode, n: &MergeJoinNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let _ = node;
-    if n.join_type == JoinType::RightSemi {
-        return Err(PgError::unimplemented("EXE-18", "merge right semi join"));
-    }
     if n.left_keys.len() != n.right_keys.len() {
         return Err(PgError::internal("merge join key counts differ"));
     }
@@ -932,7 +958,7 @@ pub fn build_merge_join(node: &PlanNode, n: &MergeJoinNode, b: &mut BuildCtx) ->
         && n.right_keys.is_empty()
         && n.qual.as_ref().is_some_and(is_const_false_qual);
     let fast_int = FastIntKey::compile(&n.left_keys, &n.right_keys);
-    let fast_track_matched = matches!(n.join_type, JoinType::Right | JoinType::Full | JoinType::RightAnti);
+    let fast_track_matched = matches!(n.join_type, JoinType::Right | JoinType::Full | JoinType::RightSemi | JoinType::RightAnti);
     Ok(Box::new(MergeJoinOp {
         join: n.join_type,
         left,
@@ -1045,7 +1071,7 @@ mod tests {
             right_width: 2,
             proj: None,
             fast_int,
-            fast_track_matched: matches!(join, JoinType::Right | JoinType::Full | JoinType::RightAnti),
+            fast_track_matched: matches!(join, JoinType::Right | JoinType::Full | JoinType::RightSemi | JoinType::RightAnti),
             fast_group: Vec::new(),
             fast_group_matched: Vec::new(),
             fast_group_key: 0,
@@ -1371,7 +1397,7 @@ mod tests {
             right_width: 2,
             proj,
             fast_int,
-            fast_track_matched: matches!(join, JoinType::Right | JoinType::Full | JoinType::RightAnti),
+            fast_track_matched: matches!(join, JoinType::Right | JoinType::Full | JoinType::RightSemi | JoinType::RightAnti),
             fast_group: Vec::new(),
             fast_group_matched: Vec::new(),
             fast_group_key: 0,
@@ -1573,6 +1599,76 @@ mod tests {
                 JoinType::RightAnti, left, right, TypeId::INT4, TypeId::INT4, false, false, None, true, Some(proj_inner),
             );
             assert_eq!(drain(&mut fast_ra, ex)?, want_ra, "proj mismatch RightAnti");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn right_semi_merge_join_fast_and_general_paths() -> Result<()> {
+        // Unmatched left, unmatched right, duplicate keys, NULL keys, and trailing right rows.
+        let left = vec![
+            int_row(Some(1), 10),
+            int_row(Some(1), 11),
+            int_row(Some(3), 12),
+            int_row(Some(5), 13),
+            int_row(None, 14),
+        ];
+        let right = vec![
+            int_row(Some(0), 100),
+            int_row(Some(1), 101),
+            int_row(Some(1), 102),
+            int_row(Some(2), 103),
+            int_row(Some(5), 104),
+            int_row(Some(6), 105),
+            int_row(None, 106),
+        ];
+        let want = vec![int_row(Some(1), 101), int_row(Some(1), 102), int_row(Some(5), 104)];
+        with_executor(|ex| {
+            let mut fast_op = custom_merge_op(
+                JoinType::RightSemi, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, true, None,
+            );
+            let mut gen_op = custom_merge_op(
+                JoinType::RightSemi, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, false, None,
+            );
+            assert_eq!(drain(&mut fast_op, ex)?, want);
+            assert_eq!(drain(&mut gen_op, ex)?, want);
+            fast_op.rescan(ex, &[])?;
+            assert_eq!(drain(&mut fast_op, ex)?, want);
+
+            // Residual qual: keep right row iff at least one matching left row has both flags true.
+            // (1, true) matches (1, true) and (1, false) -> only right (1, true) matches;
+            // (2, true) matches (2, false) -> dropped.
+            let qual = BoundExpr::new(
+                ExprKind::Bool(Box::new(pgarbor_sql::ir::BoolExpr {
+                    op: BoolOp::And,
+                    args: vec![
+                        BoundExpr::input_ref(1, TypeId::BOOL),
+                        BoundExpr::input_ref(3, TypeId::BOOL),
+                    ],
+                })),
+                TypeId::BOOL,
+            );
+            let q_left = vec![flag_row(Some(1), false), flag_row(Some(1), true), flag_row(Some(2), true)];
+            let q_right = vec![flag_row(Some(1), false), flag_row(Some(1), true), flag_row(Some(1), true), flag_row(Some(2), false)];
+            let want_q = vec![flag_row(Some(1), true), flag_row(Some(1), true)];
+            let mut fast_q = custom_merge_op(
+                JoinType::RightSemi, q_left.clone(), q_right.clone(), TypeId::INT4, TypeId::INT4, false, false, Some(qual.clone()), true, None,
+            );
+            let mut gen_q = custom_merge_op(
+                JoinType::RightSemi, q_left, q_right, TypeId::INT4, TypeId::INT4, false, false, Some(qual), false, None,
+            );
+            assert_eq!(drain(&mut fast_q, ex)?, want_q);
+            assert_eq!(drain(&mut gen_q, ex)?, want_q);
+
+            // Direct projection for RightSemi emits projected inner row only.
+            let proj_inner = ProjSlot::compile(&[BoundExpr::input_ref(3, TypeId::INT4)], 2, 2).expect("proj_inner");
+            let mut fast_p = custom_merge_op(
+                JoinType::RightSemi, left, right, TypeId::INT4, TypeId::INT4, false, false, None, true, Some(proj_inner),
+            );
+            assert_eq!(
+                drain(&mut fast_p, ex)?,
+                vec![vec![Datum::Int4(101)], vec![Datum::Int4(102)], vec![Datum::Int4(104)]]
+            );
             Ok(())
         })
     }

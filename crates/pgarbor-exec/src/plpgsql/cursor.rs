@@ -12,10 +12,29 @@ use super::state::{Flow, Interp, VarRef};
 use super::stmt::modifies;
 use crate::context::ExecContext;
 use crate::cursors::{self, Direction, Portal};
+use crate::runtime::Row;
 use crate::spi::SpiResult;
 
 pub(super) fn session(cx: &ExecContext) -> crate::context::SessionKey {
     cx.se.services.session_key()
+}
+
+/// Fetch or move a PL/pgSQL cursor. Unmasked cursors stay unmasked inside PL/pgSQL (C-P1-1);
+/// a held cursor materialized under an active masking role keeps `cx.masking()` intact so the
+/// owning masked role can continue reading after a mid-loop `COMMIT` while cross-role reads
+/// remain refused with 42501.
+fn fetch_plpgsql(
+    cx: &mut ExecContext,
+    name: &str,
+    dir: Direction,
+    count: i64,
+    wanted: bool,
+) -> Result<(Vec<Row>, u64)> {
+    if cursors::is_kept_masked(session(cx), cx.txn.txn_id(), name)? {
+        cursors::fetch(cx, name, dir, count, wanted)
+    } else {
+        crate::spi::without_masking(cx, |cx| cursors::fetch(cx, name, dir, count, wanted))
+    }
 }
 
 impl Interp {
@@ -201,7 +220,7 @@ impl Interp {
             let mut read = Vec::new().into_iter();
             let mut next = |cx: &mut ExecContext| {
                 if read.len() == 0 {
-                    read = crate::spi::without_masking(cx, |cx| cursors::fetch(cx, &name, Direction::Forward, ahead, true))?.0.into_iter();
+                    read = fetch_plpgsql(cx, &name, Direction::Forward, ahead, true)?.0.into_iter();
                     ahead = then;
                 }
                 Ok(read.next())
@@ -289,7 +308,7 @@ impl Interp {
         let (dir, count) = self.direction(cx, direction)?;
         let txn = cx.txn.txn_id();
         let columns = cursors::with_portal(session(cx), txn, &name, |p| Ok(p.columns.clone()))?;
-        let (rows, n) = crate::spi::without_masking(cx, |cx| cursors::fetch(cx, &name, dir, count, !is_move))?;
+        let (rows, n) = fetch_plpgsql(cx, &name, dir, count, !is_move)?;
         self.row_count = n;
         if is_move {
             self.set_found(n > 0);
@@ -373,7 +392,7 @@ impl Interp {
             let t = PlTarget { name: vec![target.to_string()], subscripts: Vec::new(), text: target.to_string(), offset: 0 };
             // One row at a time, so that `WHERE CURRENT OF` means the loop's row.
             let mut next = |cx: &mut ExecContext| {
-                Ok(crate::spi::without_masking(cx, |cx| cursors::fetch(cx, &name, Direction::Forward, 1, true))?.0.pop())
+                Ok(fetch_plpgsql(cx, &name, Direction::Forward, 1, true)?.0.pop())
             };
             cx.stmt.writable_loops += u32::from(writes.get());
             let flow = self.loop_over(cx, label, &[t], &types, &names, &mut next, body);
