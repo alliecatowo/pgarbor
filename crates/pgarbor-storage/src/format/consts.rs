@@ -50,7 +50,12 @@ pub const FEATURE_ROW_PLACEMENT: u64 = 1 << 32;
 /// Feature bits this build understands.
 pub const KNOWN_FEATURES: u64 =
     FEATURE_ROW_PLACEMENT | FEATURE_LONG_VALUES | FEATURE_LONG_KEYS | FEATURE_PREPARED_XACTS | FEATURE_PAGE_ROOM | FEATURE_COMPOSITE_VERSIONS
-    | FEATURE_BUILTIN_FAMILY_MEMBERS | FEATURE_HISTORY_RECLAIM;
+    | FEATURE_BUILTIN_FAMILY_MEMBERS | FEATURE_HISTORY_RECLAIM | FEATURE_ENCRYPTED_PAGES;
+// CONTRACT
+/// Required: data pages at file offset `>= PAGES_OFFSET` are encrypted and authenticated with
+/// per-page ChaCha20 + HMAC-SHA256 via `EncryptedVfs` (amendment `storage-encryption-at-rest`).
+/// Older builds fail closed instead of misreading ciphertext.
+pub const FEATURE_ENCRYPTED_PAGES: u64 = 1 << 40;
 // CONTRACT
 /// Required: the file may contain commit history directory entries (`H` prefix) or sparse holes
 /// punched from unreachable pages (amendment `storage-history-reclaim`). Set by the first history
