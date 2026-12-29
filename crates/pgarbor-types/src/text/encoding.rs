@@ -95,36 +95,34 @@ fn untranslatable(bytes: &[u8], from: i32, to: i32) -> PgError {
 pub const UNMAPPED: u32 = 0x10_FF00;
 pub const LATIN1: i32 = 8;
 
-/// Unicode noncharacters used to losslessly carry invalid UTF-8 and embedded NUL bytes inside a
-/// valid Rust `String` (for values created via `test_bytea_to_text` / `test_wchars_to_text` in a
-/// UTF-8 database). Normal SQL client input remains strictly validated.
-const RAW_ESC: char = '\u{FDD0}';
-const RAW_ESC_BYTES: [u8; 3] = [0xEF, 0xB7, 0x90];
+/// Plane 14 noncharacter prefix (`U+EFFFE U+EFFFF`) + two nibbles (`U+FDE0..=U+FDEF`) used to
+/// carry invalid UTF-8 and embedded NUL bytes inside a `String` for `test_bytea_to_text` /
+/// `test_wchars_to_text`. Avoids BMP noncharacters (`U+FDD0..=U+FDEF`) and `UNMAPPED` (`U+10FF00..`).
+/// Full separation from normal UTF-8 `text` requires a dedicated `Datum` variant (follow-up).
+const RAW_ESC_BYTES: [u8; 8] = [0xF3, 0xAF, 0xBF, 0xBE, 0xF3, 0xAF, 0xBF, 0xBF];
+const RAW_ESC_LEN: usize = RAW_ESC_BYTES.len() + 6;
 const RAW_NIBBLE_BASE: u32 = 0xFDE0;
 
 fn raw_escape_at(b: &[u8]) -> Option<u8> {
-    if b.len() >= 9
-        && b[..3] == RAW_ESC_BYTES
-        && b[3] == 0xEF
-        && b[4] == 0xB7
-        && (0xA0..=0xAF).contains(&b[5])
-        && b[6] == 0xEF
-        && b[7] == 0xB7
-        && (0xA0..=0xAF).contains(&b[8])
+    let n = RAW_ESC_BYTES.len();
+    if b.len() >= RAW_ESC_LEN
+        && b[..n] == RAW_ESC_BYTES
+        && b[n] == 0xEF && b[n + 1] == 0xB7 && (0xA0..=0xAF).contains(&b[n + 2])
+        && b[n + 3] == 0xEF && b[n + 4] == 0xB7 && (0xA0..=0xAF).contains(&b[n + 5])
     {
-        Some(((b[5] - 0xA0) << 4) | (b[8] - 0xA0))
+        Some(((b[n + 2] - 0xA0) << 4) | (b[n + 5] - 0xA0))
     } else {
         None
     }
 }
 
 fn find_raw_escape(b: &[u8]) -> Option<usize> {
-    if b.len() < 9 || !b.contains(&0xEF) {
+    if b.len() < RAW_ESC_LEN || !b.contains(&RAW_ESC_BYTES[0]) {
         return None;
     }
     let mut i = 0;
-    while i + 9 <= b.len() {
-        if b[i] == 0xEF && raw_escape_at(&b[i..]).is_some() {
+    while i + RAW_ESC_LEN <= b.len() {
+        if b[i] == RAW_ESC_BYTES[0] && raw_escape_at(&b[i..]).is_some() {
             return Some(i);
         }
         i += 1;
@@ -133,13 +131,10 @@ fn find_raw_escape(b: &[u8]) -> Option<usize> {
 }
 
 fn push_raw_byte(out: &mut String, byte: u8) {
-    out.push(RAW_ESC);
-    if let Some(hi) = char::from_u32(RAW_NIBBLE_BASE + u32::from(byte >> 4)) {
-        out.push(hi);
-    }
-    if let Some(lo) = char::from_u32(RAW_NIBBLE_BASE + u32::from(byte & 0x0F)) {
-        out.push(lo);
-    }
+    out.push('\u{EFFFE}');
+    out.push('\u{EFFFF}');
+    if let Some(hi) = char::from_u32(RAW_NIBBLE_BASE + u32::from(byte >> 4)) { out.push(hi); }
+    if let Some(lo) = char::from_u32(RAW_NIBBLE_BASE + u32::from(byte & 0x0F)) { out.push(lo); }
 }
 
 /// Whether `text` contains any raw-byte escape sequence produced by [`encode_raw_bytes`].
@@ -218,10 +213,10 @@ pub fn decode_raw_bytes(text: &str) -> Cow<'_, [u8]> {
     out.extend_from_slice(&b[..first]);
     let mut i = first;
     while i < b.len() {
-        if b[i] == 0xEF {
+        if b[i] == RAW_ESC_BYTES[0] {
             if let Some(byte) = raw_escape_at(&b[i..]) {
                 out.push(byte);
-                i += 9;
+                i += RAW_ESC_LEN;
                 continue;
             }
         }
@@ -238,10 +233,10 @@ pub fn raw_byte_len(text: &str) -> usize {
         return b.len();
     };
     let mut len = b.len();
-    while i + 9 <= b.len() {
-        if b[i] == 0xEF && raw_escape_at(&b[i..]).is_some() {
-            len -= 8;
-            i += 9;
+    while i + RAW_ESC_LEN <= b.len() {
+        if b[i] == RAW_ESC_BYTES[0] && raw_escape_at(&b[i..]).is_some() {
+            len -= RAW_ESC_LEN - 1;
+            i += RAW_ESC_LEN;
         } else {
             i += 1;
         }
@@ -1054,18 +1049,13 @@ mod tests {
     #[test]
     fn raw_bytes_round_trip_arbitrary_sequences() {
         let cases: &[&[u8]] = &[
-            b"",
-            b"caf\xc3\xa9",
-            b"caf\xc3",
-            b"caf\xc3\xa9\x00dcba",
-            b"caf\xc3\x00dcba",
-            b"\x00",
-            b"\x80",
-            b"\xfb\x82\x83\x84\x85",
-            b"\xfd\x82\x83\x84\x85\x86",
-            "\u{FDD0}".as_bytes(),
-            "\u{FDD0}\u{FDE0}\u{FDE0}".as_bytes(),
+            b"", b"caf\xc3\xa9", b"caf\xc3", b"caf\xc3\xa9\x00dcba", b"caf\xc3\x00dcba",
+            b"\x00", b"\x80", b"\xfb\x82\x83\x84\x85", b"\xfd\x82\x83\x84\x85\x86",
+            "\u{FDD0}".as_bytes(), "\u{FDD0}\u{FDE0}\u{FDE0}".as_bytes(),
+            "\u{FDD0}\u{FDE4}\u{FDE1}".as_bytes(),
+            "\u{EFFFE}\u{EFFFF}\u{FDE0}\u{FDE0}".as_bytes(),
             b"a\xef\xb7\x90\xef\xb7\xa0\xef\xb7\xa0\x00\xc3",
+            b"a\xf3\xaf\xbf\xbe\xf3\xaf\xbf\xbf\xef\xb7\xa0\xef\xb7\xa0\x00\xc3",
         ];
         for &bytes in cases {
             let encoded = encode_raw_bytes(bytes);
@@ -1075,10 +1065,13 @@ mod tests {
             assert_eq!(server_bytes(UTF8, &encoded).as_ref(), bytes, "{bytes:?}");
             assert_eq!(server_length(UTF8, &encoded), bytes.len(), "{bytes:?}");
         }
-        // Valid UTF-8 without NUL or escape sequence stays untouched.
-        assert!(!has_raw_bytes("café"));
-        assert!(!has_raw_bytes("\u{FDD0}"));
-        assert_eq!(encode_raw_bytes("café".as_bytes()), "café");
+        // Valid UTF-8 including BMP noncharacters U+FDD0..U+FDEF stays completely untouched.
+        for s in ["café", "\u{FDD0}", "\u{FDD0}\u{FDE4}\u{FDE1}", "\u{FDD0}\u{FDE0}\u{FDE0}"] {
+            assert!(!has_raw_bytes(s), "{s:?}");
+            assert_eq!(decode_raw_bytes(s).as_ref(), s.as_bytes(), "{s:?}");
+            assert_eq!(raw_byte_len(s), s.len(), "{s:?}");
+            assert_eq!(encode_raw_bytes(s.as_bytes()), s, "{s:?}");
+        }
     }
 
     #[test]
