@@ -4841,6 +4841,10 @@ impl HnswSearch {
         Ok(Some(LoadedSq8 { qbytes, node_bytes: Some(nb_bytes) }))
     }
 
+    /// Expand up to `beam_ef` un-emitted live nodes from the SQ8 beam frontier.
+    ///
+    /// `expand_budget` bounds total candidate pops (emitted, vanished, and already-emitted live
+    /// nodes) so global SQ8 expansion stays capped at `MAX_SCAN_TUPLES`.
     fn expand_sq8_beam(
         &mut self,
         ex: &mut Executor,
@@ -4853,9 +4857,9 @@ impl HnswSearch {
         let quantizer = crate::vector_sq8::Sq8Quantizer;
         let mut raw_batch: Vec<(f64, u64)> = Vec::with_capacity(beam_ef);
         let mut l0_scratch: Vec<u64> = Vec::with_capacity(64);
-        let mut vanished_pops: usize = 0;
+        let mut skipped_pops: usize = 0;
         while raw_batch.len() < beam_ef
-            && raw_batch.len().saturating_add(vanished_pops) < expand_budget
+            && raw_batch.len().saturating_add(skipped_pops) < expand_budget
         {
             let Some(cur) = self.candidates.pop() else {
                 break;
@@ -4868,10 +4872,7 @@ impl HnswSearch {
                 l0_scratch.as_slice()
             } else {
                 let Some(bytes) = ex.txn().get(&node_key_stack(self.idx_oid, cur.id))? else {
-                    vanished_pops += 1;
-                    if vanished_pops >= expand_budget {
-                        break;
-                    }
+                    skipped_pops += 1;
                     continue;
                 };
                 let (_, layers_buf) = split_hnsw_node_raw(&bytes, is_bit)?;
@@ -4879,6 +4880,8 @@ impl HnswSearch {
                     self.sq8_cache_put_l0(cur.id, Vec::new());
                     if !self.emitted.contains(cur.id) {
                         raw_batch.push((cur.dist, cur.id));
+                    } else {
+                        skipped_pops += 1;
                     }
                     continue;
                 };
@@ -4888,6 +4891,8 @@ impl HnswSearch {
             };
             if !self.emitted.contains(cur.id) {
                 raw_batch.push((cur.dist, cur.id));
+            } else {
+                skipped_pops += 1;
             }
             for &nb_id in neighbors {
                 if !self.visited.insert(nb_id) {
@@ -4900,7 +4905,7 @@ impl HnswSearch {
                 self.candidates.push(MinDist { dist: d, id: nb_id });
             }
         }
-        Ok((raw_batch, vanished_pops))
+        Ok((raw_batch, skipped_pops))
     }
 
     fn drain_pending_sq8(&mut self, emitted_batch: &mut Vec<u64>, target: usize) {
@@ -4979,11 +4984,12 @@ impl HnswSearch {
                 } else {
                     base_need.min(step_budget)
                 };
-                let (raw_batch, vanished_pops) =
+                let (raw_batch, skipped_pops) =
                     self.expand_sq8_beam(ex, &q_sq8, beam_ef, expand_budget)?;
-                // Account for vanished pops as well as expanded nodes so pathological vanished
-                // runs consume the `sq8_expanded` budget and terminate within MAX_SCAN_TUPLES.
-                let consumed = raw_batch.len().saturating_add(vanished_pops).max(1);
+                // Account for vanished and already-emitted pops as well as expanded nodes so
+                // pathological runs consume the `sq8_expanded` budget and terminate within
+                // MAX_SCAN_TUPLES.
+                let consumed = raw_batch.len().saturating_add(skipped_pops).max(1);
                 self.sq8_expanded =
                     self.sq8_expanded.saturating_add(consumed).min(MAX_SCAN_TUPLES);
                 if self.quant.rerank {
@@ -6393,6 +6399,70 @@ mod wave53_tests {
             assert_eq!(partial.sq8_expanded, MAX_SCAN_TUPLES);
             assert_eq!(partial.candidates.len(), 7);
             assert!(partial.exhausted);
+
+            // Mixed live + vanished: 2 live + 10 vanished with expand_budget = 5.
+            let mixed_idx = 77712u32;
+            let live_vecs = vec![(1u64, vec![0.1f32, 0.0]), (2u64, vec![0.2f32, 0.0])];
+            let mixed_info = seed_sq8_graph(ex, mixed_idx, &live_vecs, false, 1)?;
+            let mut mixed = HnswSearch::new(ex, mixed_idx, mixed_info, vec![0.0f32, 0.0]);
+            mixed.mode = IterativeScan::RelaxedOrder;
+            mixed.ef = 10;
+            mixed.initialized = true;
+            mixed.sq8_expanded = MAX_SCAN_TUPLES - 5;
+            mixed.visited.insert(1);
+            mixed.visited.insert(2);
+            mixed.candidates.push(MinDist { dist: 0.1, id: 1 });
+            mixed.candidates.push(MinDist { dist: 0.2, id: 2 });
+            for id in 100u64..110 {
+                mixed.candidates.push(MinDist { dist: id as f64, id });
+            }
+            let batch = mixed.next_batch(ex)?;
+            assert_eq!(batch, vec![1, 2]);
+            assert_eq!(mixed.sq8_expanded, MAX_SCAN_TUPLES);
+            assert_eq!(mixed.candidates.len(), 7);
+            assert!(mixed.exhausted);
+
+            // Already-emitted live nodes also count against expand_budget.
+            let mut dup_live = HnswSearch::new(ex, mixed_idx, mixed_info, vec![0.0f32, 0.0]);
+            dup_live.mode = IterativeScan::RelaxedOrder;
+            dup_live.ef = 10;
+            dup_live.initialized = true;
+            dup_live.sq8_expanded = MAX_SCAN_TUPLES - 5;
+            dup_live.visited.insert(1);
+            dup_live.visited.insert(2);
+            dup_live.emitted.insert(1);
+            dup_live.emitted.insert(2);
+            dup_live.candidates.push(MinDist { dist: 0.1, id: 1 });
+            dup_live.candidates.push(MinDist { dist: 0.2, id: 2 });
+            for id in 100u64..110 {
+                dup_live.candidates.push(MinDist { dist: id as f64, id });
+            }
+            let batch = dup_live.next_batch(ex)?;
+            assert!(batch.is_empty());
+            assert_eq!(dup_live.sq8_expanded, MAX_SCAN_TUPLES);
+            assert_eq!(dup_live.candidates.len(), 7);
+            assert!(dup_live.exhausted);
+
+            // StrictOrder + rerank=true with mixed live + vanished and expand_budget = 5.
+            let strict_idx = 77713u32;
+            let strict_info = seed_sq8_graph(ex, strict_idx, &live_vecs, true, 1)?;
+            let mut strict = HnswSearch::new(ex, strict_idx, strict_info, vec![0.0f32, 0.0]);
+            strict.mode = IterativeScan::StrictOrder;
+            strict.ef = 10;
+            strict.initialized = true;
+            strict.sq8_expanded = MAX_SCAN_TUPLES - 5;
+            strict.visited.insert(1);
+            strict.visited.insert(2);
+            strict.candidates.push(MinDist { dist: 0.1, id: 1 });
+            strict.candidates.push(MinDist { dist: 0.2, id: 2 });
+            for id in 100u64..110 {
+                strict.candidates.push(MinDist { dist: id as f64, id });
+            }
+            let batch = strict.next_batch(ex)?;
+            assert_eq!(batch, vec![1, 2]);
+            assert_eq!(strict.sq8_expanded, MAX_SCAN_TUPLES);
+            assert_eq!(strict.candidates.len(), 7);
+            assert!(strict.exhausted);
             Ok(())
         });
     }
