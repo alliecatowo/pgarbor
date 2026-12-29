@@ -1,0 +1,281 @@
+name: PGArbor Migration Review
+description: Run migrate check, diff-sql, and optional plan-diff and render a PR review summary
+author: PGArbor
+branding:
+  icon: git-pull-request
+  color: blue
+
+inputs:
+  sql-file:
+    description: Path to the SQL migration file to analyze with `pgarbor migrate check`
+    required: true
+  db-path:
+    description: Path to the `.pga` database file
+    required: true
+  branch:
+    description: Source/baseline branch (defaults to the database default branch)
+    required: false
+    default: ""
+  diff-branch:
+    description: Optional existing branch to pass to `diff-sql` and `plan-diff` instead of a scratch branch
+    required: false
+    default: ""
+  against-branch:
+    description: Optional base branch for `diff-sql --against` (defaults to `branch` when set)
+    required: false
+    default: ""
+  plan-diff-sql:
+    description: Optional inline SQL query or path to a `.sql` file for `pgarbor plan-diff --json`
+    required: false
+    default: ""
+  plan-diff-analyze:
+    description: Pass `--analyze` to `pgarbor plan-diff` to compare actual runtimes
+    required: false
+    default: "false"
+  strict:
+    description: Pass `--strict` to `pgarbor migrate check` (fails on high-severity hazards)
+    required: false
+    default: "true"
+  pgarbor-bin:
+    description: Path or command name for the `pgarbor` CLI binary
+    required: false
+    default: pgarbor
+  title:
+    description: Heading shown in the rendered Markdown review
+    required: false
+    default: PGArbor Migration Review
+  github-token:
+    description: Optional token to post or update a pull request comment on `pull_request` events
+    required: false
+    default: ""
+  update-comment:
+    description: Update an existing PGArbor migration review PR comment instead of creating duplicates
+    required: false
+    default: "true"
+
+outputs:
+  passed:
+    description: "`true` if migration check (and optional plan-diff regression check) succeeded, else `false`"
+    value: ${{ steps.review.outputs.passed }}
+  high-hazards:
+    description: Number of high-severity hazards reported by `migrate check`
+    value: ${{ steps.review.outputs.high-hazards }}
+  markdown-path:
+    description: Path to the rendered Markdown review comment file
+    value: ${{ steps.review.outputs.markdown-path }}
+  migrate-json-path:
+    description: Path to the raw `migrate check --json` output file
+    value: ${{ steps.review.outputs.migrate-json-path }}
+  diff-sql-path:
+    description: Path to the raw `diff-sql --json` output file
+    value: ${{ steps.review.outputs.diff-sql-path }}
+  plan-diff-path:
+    description: Path to the raw `plan-diff --json` output file (empty if not executed)
+    value: ${{ steps.review.outputs.plan-diff-path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Run migration checks and render review
+      id: review
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        PGARBOR_BIN: ${{ inputs.pgarbor-bin }}
+        SQL_FILE: ${{ inputs.sql-file }}
+        DB_PATH: ${{ inputs.db-path }}
+        BRANCH: ${{ inputs.branch }}
+        DIFF_BRANCH: ${{ inputs.diff-branch }}
+        AGAINST_BRANCH: ${{ inputs.against-branch }}
+        PLAN_DIFF_SQL: ${{ inputs.plan-diff-sql }}
+        PLAN_DIFF_ANALYZE: ${{ inputs.plan-diff-analyze }}
+        STRICT: ${{ inputs.strict }}
+        TITLE: ${{ inputs.title }}
+      run: |
+        set -euo pipefail
+
+        out_dir="${RUNNER_TEMP:-/tmp}/pgarbor-migration-review"
+        mkdir -p "$out_dir"
+        migrate_json="${out_dir}/migrate-check.json"
+        diff_sql_json="${out_dir}/diff-sql.json"
+        plan_diff_json="${out_dir}/plan-diff.json"
+        review_md="${out_dir}/review.md"
+
+        migrate_args=(migrate check "$SQL_FILE" --db "$DB_PATH" --json)
+        if [ -n "$BRANCH" ]; then
+          migrate_args+=(--branch "$BRANCH")
+        fi
+        if [ "$STRICT" = "true" ]; then
+          migrate_args+=(--strict)
+        fi
+
+        set +e
+        "$PGARBOR_BIN" "${migrate_args[@]}" > "$migrate_json"
+        migrate_rc=$?
+        set -e
+
+        base_branch="$AGAINST_BRANCH"
+        if [ -z "$base_branch" ]; then
+          base_branch="$BRANCH"
+        fi
+        if [ -z "$base_branch" ]; then
+          base_branch="$(python3 - "$migrate_json" <<'PY'
+        import json, pathlib, sys
+        try:
+            data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+            print(data.get("source_branch", ""))
+        except Exception:
+            pass
+        PY
+          )"
+        fi
+
+        scratch_branch=""
+        cleanup_scratch() {
+          if [ -n "$scratch_branch" ]; then
+            "$PGARBOR_BIN" branch delete "$scratch_branch" --db "$DB_PATH" --purge --yes >/dev/null 2>&1 || true
+          fi
+        }
+        trap cleanup_scratch EXIT
+
+        target_branch="$DIFF_BRANCH"
+        sql_applied_for_diff=1
+        if [ -z "$target_branch" ] && [ -n "$base_branch" ]; then
+          scratch_branch="__pgarbor_review_${GITHUB_RUN_ID:-local}_$$"
+          if "$PGARBOR_BIN" branch create "$scratch_branch" --from "$base_branch" --db "$DB_PATH" >/dev/null 2>&1; then
+            if "$PGARBOR_BIN" exec "$DB_PATH" --branch "$scratch_branch" -f "$SQL_FILE" >/dev/null 2>&1; then
+              target_branch="$scratch_branch"
+            else
+              sql_applied_for_diff=0
+            fi
+          else
+            scratch_branch=""
+            sql_applied_for_diff=0
+          fi
+        fi
+
+        diff_sql_arg=""
+        if [ -n "$target_branch" ] && [ "$sql_applied_for_diff" -eq 1 ]; then
+          diff_args=(diff-sql "$target_branch" --db "$DB_PATH" --json)
+          if [ -n "$base_branch" ]; then
+            diff_args+=(--against "$base_branch")
+          fi
+          if "$PGARBOR_BIN" "${diff_args[@]}" > "$diff_sql_json" 2>/dev/null; then
+            diff_sql_arg="$diff_sql_json"
+          fi
+        fi
+
+        plan_diff_arg=""
+        plan_rc=0
+        if [ -n "$PLAN_DIFF_SQL" ] && [ -n "$base_branch" ] && [ -n "$target_branch" ] && [ "$sql_applied_for_diff" -eq 1 ]; then
+          plan_args=(plan-diff "$base_branch" "$target_branch" --sql "$PLAN_DIFF_SQL" --db "$DB_PATH" --json)
+          if [ "$PLAN_DIFF_ANALYZE" = "true" ]; then
+            plan_args+=(--analyze)
+          fi
+          set +e
+          "$PGARBOR_BIN" "${plan_args[@]}" > "$plan_diff_json"
+          plan_rc=$?
+          set -e
+          if [ -s "$plan_diff_json" ]; then
+            plan_diff_arg="$plan_diff_json"
+          fi
+        fi
+
+        render_args=(python3 "${ACTION_PATH}/render_review.py" --migrate-json "$migrate_json" --title "$TITLE" --output "$review_md")
+        if [ -n "$diff_sql_arg" ]; then
+          render_args+=(--diff-sql "$diff_sql_arg")
+        fi
+        if [ -n "$plan_diff_arg" ]; then
+          render_args+=(--plan-diff-json "$plan_diff_arg")
+        fi
+        "${render_args[@]}"
+
+        if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$review_md" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        read -r high_hazards migrate_ok < <(python3 - "$migrate_json" <<'PY'
+        import json, pathlib, sys
+        try:
+            data = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+            print(int(data.get("high_hazards", 0)), "true" if data.get("ok") else "false")
+        except Exception:
+            print(0, "false")
+        PY
+        )
+
+        passed="true"
+        if [ "$migrate_rc" -ne 0 ] || [ "$migrate_ok" != "true" ] || [ "$plan_rc" -ne 0 ]; then
+          passed="false"
+        fi
+
+        {
+          echo "passed=${passed}"
+          echo "high-hazards=${high_hazards}"
+          echo "markdown-path=${review_md}"
+          echo "migrate-json-path=${migrate_json}"
+          echo "diff-sql-path=${diff_sql_arg}"
+          echo "plan-diff-path=${plan_diff_arg}"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Post pull request comment
+      if: inputs.github-token != '' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        MARKDOWN_PATH: ${{ steps.review.outputs.markdown-path }}
+        UPDATE_COMMENT: ${{ inputs.update-comment }}
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import json
+        import os
+        import pathlib
+        import sys
+        import urllib.request
+
+        token = os.environ["GH_TOKEN"]
+        repo = os.environ["REPO"]
+        pr_number = int(os.environ["PR_NUMBER"])
+        body = pathlib.Path(os.environ["MARKDOWN_PATH"]).read_text(encoding="utf-8")
+        update = os.environ.get("UPDATE_COMMENT", "true").lower() == "true"
+        marker = "<!-- pgarbor-migration-review -->"
+        api = f"https://api.github.com/repos/{repo}"
+
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "pgarbor-migration-review",
+            "Content-Type": "application/json",
+        }
+
+        def req(method, url, payload=None):
+            data = json.dumps(payload).encode("utf-8") if payload is not None else None
+            r = urllib.request.Request(url, data=data, headers=headers, method=method)
+            with urllib.request.urlopen(r, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        existing_id = None
+        if update:
+            comments = req("GET", f"{api}/issues/{pr_number}/comments?per_page=100")
+            for c in comments:
+                if marker in (c.get("body") or ""):
+                    existing_id = c["id"]
+                    break
+
+        if existing_id is not None:
+            req("PATCH", f"{api}/issues/comments/{existing_id}", {"body": body})
+            print(f"Updated PR comment {existing_id}")
+        else:
+            created = req("POST", f"{api}/issues/{pr_number}/comments", {"body": body})
+            print(f"Created PR comment {created.get('id')}")
+        PY
+
+    - name: Enforce migration review outcome
+      if: steps.review.outputs.passed != 'true'
+      shell: bash
+      run: |
+        echo "::error::PGArbor migration review failed; see job summary or PR comment." >&2
+        exit 1

@@ -1,0 +1,749 @@
+import type * as vscodeType from "vscode";
+import type { ExecReport, MigrateCheckReport } from "./pgarborCli";
+
+export interface SqlStatementSpan {
+  readonly sql: string;
+  readonly startLine: number;
+  readonly startColumn: number;
+  readonly endLine: number;
+  readonly endColumn: number;
+}
+
+export interface SqlHazardMatch {
+  readonly severity: "high" | "medium";
+  readonly rule: string;
+  readonly message: string;
+}
+
+export interface SqlCodeLensEntry {
+  readonly startLine: number;
+  readonly startColumn: number;
+  readonly endLine: number;
+  readonly endColumn: number;
+  readonly kind: string;
+  readonly title: string;
+  readonly commandId: "pgarbor.runSql" | "pgarbor.migrateCheck";
+  readonly sql: string;
+  readonly hazards: readonly SqlHazardMatch[];
+}
+
+export function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function matchDollarQuoteTag(text: string, index: number): string | null {
+  if (text[index] !== "$") {
+    return null;
+  }
+  const rest = text.slice(index);
+  const match = /^\$[A-Za-z0-9_]*\$/.exec(rest);
+  return match ? match[0] : null;
+}
+
+export function splitSqlStatements(sql: string): SqlStatementSpan[] {
+  const spans: SqlStatementSpan[] = [];
+  let line = 0;
+  let col = 0;
+
+  let startIdx = -1;
+  let startLine = 0;
+  let startCol = 0;
+  let lastNonWsIdx = -1;
+  let lastNonWsLine = 0;
+  let lastNonWsCol = 0;
+
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let blockCommentDepth = 0;
+  let dollarTag: string | null = null;
+
+  const advance = (count: number): void => {
+    for (let k = 0; k < count; k += 1) {
+      if (sql[i] === "\n") {
+        line += 1;
+        col = 0;
+      } else {
+        col += 1;
+      }
+      i += 1;
+    }
+  };
+
+  const markToken = (idx: number, tokenLine: number, tokenCol: number): void => {
+    if (startIdx === -1) {
+      startIdx = idx;
+      startLine = tokenLine;
+      startCol = tokenCol;
+    }
+    lastNonWsIdx = idx + 1;
+    lastNonWsLine = tokenLine;
+    lastNonWsCol = tokenCol + 1;
+  };
+
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+      }
+      advance(1);
+      continue;
+    }
+
+    if (blockCommentDepth > 0) {
+      if (ch === "/" && next === "*") {
+        blockCommentDepth += 1;
+        advance(2);
+      } else if (ch === "*" && next === "/") {
+        blockCommentDepth -= 1;
+        advance(2);
+      } else {
+        advance(1);
+      }
+      continue;
+    }
+
+    if (dollarTag !== null) {
+      if (sql.startsWith(dollarTag, i)) {
+        const len = dollarTag.length;
+        for (let k = 0; k < len; k += 1) {
+          markToken(i, line, col);
+          advance(1);
+        }
+        dollarTag = null;
+      } else {
+        if (ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") {
+          markToken(i, line, col);
+        }
+        advance(1);
+      }
+      continue;
+    }
+
+    if (inSingle) {
+      markToken(i, line, col);
+      if (ch === "'" && next === "'") {
+        advance(1);
+        markToken(i, line, col);
+        advance(1);
+      } else if (ch === "'") {
+        inSingle = false;
+        advance(1);
+      } else {
+        advance(1);
+      }
+      continue;
+    }
+
+    if (inDouble) {
+      markToken(i, line, col);
+      if (ch === '"' && next === '"') {
+        advance(1);
+        markToken(i, line, col);
+        advance(1);
+      } else if (ch === '"') {
+        inDouble = false;
+        advance(1);
+      } else {
+        advance(1);
+      }
+      continue;
+    }
+
+    if (ch === "-" && next === "-") {
+      inLineComment = true;
+      advance(2);
+      continue;
+    }
+
+    if (ch === "/" && next === "*") {
+      blockCommentDepth = 1;
+      advance(2);
+      continue;
+    }
+
+    if (ch === "'") {
+      inSingle = true;
+      markToken(i, line, col);
+      advance(1);
+      continue;
+    }
+
+    if (ch === '"') {
+      inDouble = true;
+      markToken(i, line, col);
+      advance(1);
+      continue;
+    }
+
+    if (ch === "$") {
+      const tag = matchDollarQuoteTag(sql, i);
+      if (tag !== null) {
+        dollarTag = tag;
+        for (let k = 0; k < tag.length; k += 1) {
+          markToken(i, line, col);
+          advance(1);
+        }
+        continue;
+      }
+    }
+
+    if (ch === ";") {
+      if (startIdx !== -1 && lastNonWsIdx > startIdx) {
+        spans.push({
+          sql: `${sql.slice(startIdx, lastNonWsIdx).trim()};`,
+          startLine,
+          startColumn: startCol,
+          endLine: lastNonWsLine,
+          endColumn: lastNonWsCol
+        });
+      }
+      startIdx = -1;
+      lastNonWsIdx = -1;
+      advance(1);
+      continue;
+    }
+
+    if (ch !== " " && ch !== "\t" && ch !== "\r" && ch !== "\n") {
+      markToken(i, line, col);
+    }
+    advance(1);
+  }
+
+  if (startIdx !== -1 && lastNonWsIdx > startIdx) {
+    spans.push({
+      sql: sql.slice(startIdx, lastNonWsIdx).trim(),
+      startLine,
+      startColumn: startCol,
+      endLine: lastNonWsLine,
+      endColumn: lastNonWsCol
+    });
+  }
+
+  return spans;
+}
+
+function stripStringsAndComments(sql: string): string {
+  let out = "";
+  let i = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inLineComment = false;
+  let blockDepth = 0;
+  let dollarTag: string | null = null;
+
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+        out += "\n";
+      } else {
+        out += " ";
+      }
+      i += 1;
+      continue;
+    }
+    if (blockDepth > 0) {
+      if (ch === "/" && next === "*") {
+        blockDepth += 1;
+        out += "  ";
+        i += 2;
+      } else if (ch === "*" && next === "/") {
+        blockDepth -= 1;
+        out += "  ";
+        i += 2;
+      } else {
+        out += ch === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (dollarTag !== null) {
+      if (sql.startsWith(dollarTag, i)) {
+        out += " ".repeat(dollarTag.length);
+        i += dollarTag.length;
+        dollarTag = null;
+      } else {
+        out += ch === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (inSingle) {
+      if (ch === "'" && next === "'") {
+        out += "  ";
+        i += 2;
+      } else if (ch === "'") {
+        inSingle = false;
+        out += " ";
+        i += 1;
+      } else {
+        out += ch === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"' && next === '"') {
+        out += "  ";
+        i += 2;
+      } else if (ch === '"') {
+        inDouble = false;
+        out += " ";
+        i += 1;
+      } else {
+        out += ch === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "-" && next === "-") {
+      inLineComment = true;
+      out += "  ";
+      i += 2;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      blockDepth = 1;
+      out += "  ";
+      i += 2;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += " ";
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      out += " ";
+      i += 1;
+      continue;
+    }
+    if (ch === "$") {
+      const tag = matchDollarQuoteTag(sql, i);
+      if (tag !== null) {
+        dollarTag = tag;
+        out += " ".repeat(tag.length);
+        i += tag.length;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+function classifyStatementKind(normalized: string): string {
+  const patterns: readonly [RegExp, string][] = [
+    [/^CREATE\s+(?:TEMP(?:ORARY)?\s+|UNLOGGED\s+)?TABLE\b/, "CREATE TABLE"],
+    [/^ALTER\s+TABLE\b/, "ALTER TABLE"],
+    [/^DROP\s+TABLE\b/, "DROP TABLE"],
+    [/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/, "CREATE INDEX"],
+    [/^DROP\s+INDEX\b/, "DROP INDEX"],
+    [/^TRUNCATE\b/, "TRUNCATE"],
+    [/^CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\b/, "CREATE VIEW"],
+    [/^CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b/, "CREATE FUNCTION"],
+    [/^CREATE\s+SCHEMA\b/, "CREATE SCHEMA"],
+    [/^DROP\s+SCHEMA\b/, "DROP SCHEMA"],
+    [/^SELECT\b/, "SELECT"],
+    [/^WITH\b/, "WITH"],
+    [/^INSERT\b/, "INSERT"],
+    [/^UPDATE\b/, "UPDATE"],
+    [/^DELETE\b/, "DELETE"],
+    [/^EXPLAIN\b/, "EXPLAIN"],
+    [/^BEGIN\b/, "BEGIN"],
+    [/^COMMIT\b/, "COMMIT"],
+    [/^ROLLBACK\b/, "ROLLBACK"]
+  ];
+  for (const [re, kind] of patterns) {
+    if (re.test(normalized)) {
+      return kind;
+    }
+  }
+  const firstWord = /^[A-Z_]+/.exec(normalized)?.[0];
+  return firstWord ?? "SQL";
+}
+
+function splitTopLevelCommas(text: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")" && depth > 0) {
+      depth -= 1;
+    } else if (ch === "," && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts;
+}
+
+export function detectStatementHazards(statementSql: string): SqlHazardMatch[] {
+  const normalized = stripStringsAndComments(statementSql).replace(/\s+/g, " ").trim().toUpperCase();
+  const hazards: SqlHazardMatch[] = [];
+
+  if (/^DROP\s+TABLE\b/.test(normalized)) {
+    hazards.push({
+      severity: "high",
+      rule: "drop_table",
+      message: "DROP TABLE causes destructive data loss"
+    });
+  }
+  if (/^TRUNCATE\b/.test(normalized)) {
+    hazards.push({
+      severity: "high",
+      rule: "truncate_table",
+      message: "TRUNCATE removes all rows and takes ACCESS EXCLUSIVE lock"
+    });
+  }
+  if (/^ALTER\s+TABLE\b/.test(normalized)) {
+    if (/\bADD\s+(?:COLUMN\s+)?(?!CONSTRAINT\b|PRIMARY\b|UNIQUE\b|FOREIGN\b|CHECK\b|EXCLUDE\b).*?\bNOT\s+NULL\b/.test(normalized)) {
+      const clauses = splitTopLevelCommas(normalized);
+      for (const clause of clauses) {
+        if (/\bADD\s+(?:COLUMN\s+)?/.test(clause) && /\bNOT\s+NULL\b/.test(clause) && !/\bDEFAULT\b/.test(clause)) {
+          hazards.push({
+            severity: "high",
+            rule: "add_column_not_null_no_default",
+            message: "ADD COLUMN ... NOT NULL without DEFAULT fails on populated tables"
+          });
+          break;
+        }
+      }
+    }
+    if (/\bDROP\s+(?:COLUMN\s+)(?:IF\s+EXISTS\s+)?\S+/.test(normalized) || /\bDROP\s+(?!CONSTRAINT\b|DEFAULT\b|NOT\s+NULL\b|IDENTITY\b|EXPRESSION\b)\S+/.test(normalized)) {
+      hazards.push({
+        severity: "high",
+        rule: "drop_column",
+        message: "DROP COLUMN removes data and can break older queries"
+      });
+    }
+    if (/\bALTER\s+(?:COLUMN\s+)?\S+\s+(?:SET\s+DATA\s+)?TYPE\b/.test(normalized)) {
+      hazards.push({
+        severity: "high",
+        rule: "alter_column_type",
+        message: "ALTER COLUMN TYPE may rewrite the table under an exclusive lock"
+      });
+    }
+  }
+  if (/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/.test(normalized) && !/\bCONCURRENTLY\b/.test(normalized)) {
+    hazards.push({
+      severity: "medium",
+      rule: "create_index_non_concurrent",
+      message: "CREATE INDEX without CONCURRENTLY blocks concurrent writes"
+    });
+  }
+  if (/^DROP\s+INDEX\b/.test(normalized) && !/\bCONCURRENTLY\b/.test(normalized)) {
+    hazards.push({
+      severity: "medium",
+      rule: "drop_index_non_concurrent",
+      message: "DROP INDEX without CONCURRENTLY acquires an exclusive lock"
+    });
+  }
+  if (/^UPDATE\b/.test(normalized) && !/\bWHERE\b/.test(normalized)) {
+    hazards.push({
+      severity: "medium",
+      rule: "update_without_where",
+      message: "UPDATE without WHERE modifies every row"
+    });
+  }
+  if (/^DELETE\s+FROM\b/.test(normalized) && !/\bWHERE\b/.test(normalized)) {
+    hazards.push({
+      severity: "medium",
+      rule: "delete_without_where",
+      message: "DELETE without WHERE deletes every row"
+    });
+  }
+
+  return hazards;
+}
+
+export function detectSqlCodeLenses(sql: string): SqlCodeLensEntry[] {
+  const spans = splitSqlStatements(sql);
+  const lenses: SqlCodeLensEntry[] = [];
+
+  for (const span of spans) {
+    const normalized = stripStringsAndComments(span.sql).replace(/\s+/g, " ").trim().toUpperCase();
+    if (!normalized) {
+      continue;
+    }
+    const kind = classifyStatementKind(normalized);
+    const hazards = detectStatementHazards(span.sql);
+
+    lenses.push({
+      startLine: span.startLine,
+      startColumn: span.startColumn,
+      endLine: span.endLine,
+      endColumn: span.endColumn,
+      kind,
+      title: `$(play) Run ${kind}`,
+      commandId: "pgarbor.runSql",
+      sql: span.sql,
+      hazards
+    });
+
+    if (hazards.length > 0) {
+      const top = hazards.find((h) => h.severity === "high") ?? hazards[0];
+      lenses.push({
+        startLine: span.startLine,
+        startColumn: span.startColumn,
+        endLine: span.endLine,
+        endColumn: span.endColumn,
+        kind,
+        title: `$(warning) ${top.severity.toUpperCase()}: ${top.rule} — Check Migration`,
+        commandId: "pgarbor.migrateCheck",
+        sql: span.sql,
+        hazards
+      });
+    }
+  }
+
+  return lenses;
+}
+
+function formatCell(value: unknown): string {
+  if (value === null || value === undefined) {
+    return "NULL";
+  }
+  if (typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return String(value);
+  }
+}
+
+export function formatExecResultsAsText(report: ExecReport): string {
+  const lines: string[] = [`Branch: ${report.branch} (${report.ok ? "ok" : "error"})`];
+  for (const stmt of report.statements) {
+    lines.push("");
+    lines.push(`-- Statement ${stmt.index}${stmt.tag ? ` (${stmt.tag})` : ""}`);
+    if (stmt.columns && stmt.rows) {
+      const headers = stmt.columns.map((c) => c.name);
+      const grid = stmt.rows.map((row) => row.map(formatCell));
+      const widths = headers.map((header, idx) =>
+        Math.max(header.length, ...grid.map((r) => (r[idx] ?? "").length))
+      );
+      lines.push(headers.map((h, idx) => h.padEnd(widths[idx])).join(" | "));
+      lines.push(widths.map((w) => "-".repeat(w)).join("-+-"));
+      for (const row of grid) {
+        lines.push(row.map((cell, idx) => cell.padEnd(widths[idx])).join(" | "));
+      }
+      lines.push(`(${grid.length} row${grid.length === 1 ? "" : "s"})`);
+    } else if (stmt.tag) {
+      lines.push(stmt.tag);
+    }
+    for (const notice of stmt.notices) {
+      lines.push(`NOTICE: ${notice}`);
+    }
+    if (stmt.error) {
+      const code = stmt.error.sqlstate ? `[${stmt.error.sqlstate}] ` : "";
+      lines.push(`ERROR: ${code}${stmt.error.message}`);
+      if (stmt.error.detail) {
+        lines.push(`DETAIL: ${stmt.error.detail}`);
+      }
+      if (stmt.error.hint) {
+        lines.push(`HINT: ${stmt.error.hint}`);
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
+function wrapHtmlPage(title: string, body: string): string {
+  return [
+    "<!DOCTYPE html>",
+    '<html lang="en">',
+    "<head>",
+    '<meta charset="utf-8">',
+    '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\';">',
+    `<title>${escapeHtml(title)}</title>`,
+    "<style>",
+    "body{font-family:var(--vscode-font-family,sans-serif);color:var(--vscode-foreground);background:var(--vscode-editor-background);padding:12px 16px;font-size:13px;}",
+    "h2{margin:0 0 8px;font-size:15px;}",
+    "h3{margin:16px 0 6px;font-size:13px;}",
+    "table{border-collapse:collapse;margin:6px 0 10px;width:100%;}",
+    "th,td{border:1px solid var(--vscode-panel-border,#444);padding:4px 8px;text-align:left;font-family:var(--vscode-editor-font-family,monospace);font-size:12px;}",
+    "th{background:var(--vscode-editorWidget-background,rgba(128,128,128,0.12));}",
+    ".null{opacity:0.6;font-style:italic;}",
+    ".err{color:var(--vscode-errorForeground,#f48771);padding:6px 8px;border-left:3px solid var(--vscode-errorForeground,#f48771);margin:6px 0;}",
+    ".warn{color:var(--vscode-editorWarning-foreground,#cca700);padding:4px 8px;border-left:3px solid var(--vscode-editorWarning-foreground,#cca700);margin:4px 0;}",
+    ".ok{color:var(--vscode-testing-iconPassed,#73c991);}",
+    ".meta{opacity:0.8;font-size:12px;}",
+    "</style>",
+    "</head>",
+    `<body>${body}</body>`,
+    "</html>"
+  ].join("\n");
+}
+
+export function formatExecResultsAsHtml(report: ExecReport): string {
+  const parts: string[] = [
+    `<h2>PGArbor SQL — ${escapeHtml(report.branch)}</h2>`,
+    `<p class="meta">Status: <strong class="${report.ok ? "ok" : "err"}">${report.ok ? "OK" : "ERROR"}</strong></p>`
+  ];
+
+  for (const stmt of report.statements) {
+    parts.push(`<h3>Statement ${stmt.index}${stmt.tag ? ` — ${escapeHtml(stmt.tag)}` : ""}</h3>`);
+    if (stmt.columns && stmt.rows) {
+      parts.push("<table><thead><tr>");
+      for (const col of stmt.columns) {
+        parts.push(`<th>${escapeHtml(col.name)}</th>`);
+      }
+      parts.push("</tr></thead><tbody>");
+      for (const row of stmt.rows) {
+        parts.push("<tr>");
+        for (const cell of row) {
+          if (cell === null || cell === undefined) {
+            parts.push('<td class="null">NULL</td>');
+          } else {
+            parts.push(`<td>${escapeHtml(formatCell(cell))}</td>`);
+          }
+        }
+        parts.push("</tr>");
+      }
+      parts.push(`</tbody></table><p class="meta">${stmt.rows.length} row${stmt.rows.length === 1 ? "" : "s"}</p>`);
+    }
+    for (const notice of stmt.notices) {
+      parts.push(`<div class="warn">NOTICE: ${escapeHtml(notice)}</div>`);
+    }
+    if (stmt.error) {
+      const code = stmt.error.sqlstate ? `[${escapeHtml(stmt.error.sqlstate)}] ` : "";
+      parts.push(`<div class="err">ERROR: ${code}${escapeHtml(stmt.error.message)}</div>`);
+      if (stmt.error.detail) {
+        parts.push(`<p class="meta">Detail: ${escapeHtml(stmt.error.detail)}</p>`);
+      }
+      if (stmt.error.hint) {
+        parts.push(`<p class="meta">Hint: ${escapeHtml(stmt.error.hint)}</p>`);
+      }
+    }
+  }
+
+  return wrapHtmlPage(`PGArbor SQL (${report.branch})`, parts.join("\n"));
+}
+
+export function formatMigrateCheckAsText(report: MigrateCheckReport): string {
+  const lines: string[] = [
+    `Migration check on branch "${report.sourceBranch}": ${report.ok ? "PASS" : "FAIL"}`,
+    `SQL ok: ${report.sqlOk ? "yes" : "no"} | High hazards: ${report.highHazards} | Medium hazards: ${report.mediumHazards}`
+  ];
+  if (report.error) {
+    const code = report.error.sqlstate ? `[${report.error.sqlstate}] ` : "";
+    lines.push(`ERROR: ${code}${report.error.message}`);
+    if (report.failedStatement) {
+      lines.push(`Failed statement: ${report.failedStatement}`);
+    }
+  }
+  if (report.hazards.length > 0) {
+    lines.push("", "Hazards:");
+    for (const h of report.hazards) {
+      lines.push(`- [${h.severity.toUpperCase()}] line ${h.line} (${h.rule}): ${h.message}`);
+    }
+  }
+  if (report.schema.length > 0) {
+    lines.push("", "Schema changes:");
+    for (const change of report.schema) {
+      const suffix = change.details.length > 0 ? ` (${change.details.join(", ")})` : "";
+      lines.push(`- ${change.kind} ${change.objectType} ${change.name}${suffix}`);
+    }
+  }
+  if (report.rowDeltas.length > 0) {
+    lines.push("", "Row deltas:");
+    for (const delta of report.rowDeltas) {
+      lines.push(
+        `- ${delta.table}: ${delta.before ?? "n/a"} -> ${delta.after ?? "n/a"} (delta: ${delta.delta ?? "n/a"})`
+      );
+    }
+  }
+  return lines.join("\n");
+}
+
+export function formatMigrateCheckAsHtml(report: MigrateCheckReport): string {
+  const parts: string[] = [
+    `<h2>Migration Check — ${escapeHtml(report.sourceBranch)}</h2>`,
+    `<p class="meta">Result: <strong class="${report.ok ? "ok" : "err"}">${report.ok ? "PASS" : "FAIL"}</strong> · SQL: ${report.sqlOk ? "ok" : "failed"} · High hazards: ${report.highHazards} · Medium hazards: ${report.mediumHazards}</p>`
+  ];
+  if (report.error) {
+    const code = report.error.sqlstate ? `[${escapeHtml(report.error.sqlstate)}] ` : "";
+    parts.push(`<div class="err">ERROR: ${code}${escapeHtml(report.error.message)}</div>`);
+    if (report.failedStatement) {
+      parts.push(`<p class="meta">Failed statement: <code>${escapeHtml(report.failedStatement)}</code></p>`);
+    }
+  }
+  if (report.hazards.length > 0) {
+    parts.push("<h3>Hazards</h3><table><thead><tr><th>Severity</th><th>Line</th><th>Rule</th><th>Message</th></tr></thead><tbody>");
+    for (const h of report.hazards) {
+      parts.push(
+        `<tr><td>${escapeHtml(h.severity.toUpperCase())}</td><td>${h.line}</td><td>${escapeHtml(h.rule)}</td><td>${escapeHtml(h.message)}</td></tr>`
+      );
+    }
+    parts.push("</tbody></table>");
+  }
+  if (report.schema.length > 0) {
+    parts.push("<h3>Schema Changes</h3><table><thead><tr><th>Kind</th><th>Type</th><th>Object</th><th>Details</th></tr></thead><tbody>");
+    for (const c of report.schema) {
+      parts.push(
+        `<tr><td>${escapeHtml(c.kind)}</td><td>${escapeHtml(c.objectType)}</td><td>${escapeHtml(c.name)}</td><td>${escapeHtml(c.details.join(", "))}</td></tr>`
+      );
+    }
+    parts.push("</tbody></table>");
+  }
+  if (report.rowDeltas.length > 0) {
+    parts.push("<h3>Row Deltas</h3><table><thead><tr><th>Table</th><th>Before</th><th>After</th><th>Delta</th></tr></thead><tbody>");
+    for (const d of report.rowDeltas) {
+      parts.push(
+        `<tr><td>${escapeHtml(d.table)}</td><td>${d.before ?? "n/a"}</td><td>${d.after ?? "n/a"}</td><td>${d.delta ?? "n/a"}</td></tr>`
+      );
+    }
+    parts.push("</tbody></table>");
+  }
+  return wrapHtmlPage(`PGArbor Migrate Check (${report.sourceBranch})`, parts.join("\n"));
+}
+
+export function createSqlCodeLensProvider(
+  vscode: typeof vscodeType
+): vscodeType.CodeLensProvider {
+  return {
+    provideCodeLenses(document: vscodeType.TextDocument): vscodeType.CodeLens[] {
+      const entries = detectSqlCodeLenses(document.getText());
+      return entries.map((entry) => {
+        const range = new vscode.Range(
+          entry.startLine,
+          entry.startColumn,
+          entry.startLine,
+          entry.startColumn
+        );
+        return new vscode.CodeLens(range, {
+          title: entry.title,
+          command: entry.commandId,
+          arguments: [entry.commandId === "pgarbor.runSql" ? entry.sql : document.uri]
+        });
+      });
+    }
+  };
+}

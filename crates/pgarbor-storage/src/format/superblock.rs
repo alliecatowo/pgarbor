@@ -492,9 +492,9 @@ mod tests {
     #[test]
     fn unsupported_required_feature() {
         let mut img = sample().encode().unwrap();
-        patch(&mut img, 16, &(1u64 << 40).to_le_bytes());
+        patch(&mut img, 16, &(1u64 << 41).to_le_bytes());
         reseal(&mut img);
-        assert_eq!(Superblock::decode(&img).unwrap(), SlotStatus::UnsupportedFeatures(1u64 << 40));
+        assert_eq!(Superblock::decode(&img).unwrap(), SlotStatus::UnsupportedFeatures(1u64 << 41));
     }
 
     #[test]
@@ -580,7 +580,7 @@ mod tests {
         let e = choose_slot(p, &[SlotStatus::UnsupportedVersion(2), valid(sample())]).unwrap_err();
         assert!(e.message.contains("unsupported format version 2"));
 
-        let e = choose_slot(p, &[valid(sample()), SlotStatus::UnsupportedFeatures(1 << 40)]).unwrap_err();
+        let e = choose_slot(p, &[valid(sample()), SlotStatus::UnsupportedFeatures(1 << 41)]).unwrap_err();
         assert!(e.message.contains("requires unsupported features"));
 
         let e = choose_slot(p, &[valid(older), valid(other_db)]).unwrap_err();

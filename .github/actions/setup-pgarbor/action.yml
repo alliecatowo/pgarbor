@@ -1,0 +1,449 @@
+name: Setup PGArbor
+description: Download, verify (SHA256SUMS), cache, and optionally start PGArbor in GitHub Actions
+author: PGArbor
+branding:
+  icon: database
+  color: green
+
+inputs:
+  version:
+    description: Release tag or version (e.g. v0.1.0-pre-alpha.5, 0.1.0-pre-alpha.5, or latest)
+    required: false
+    default: v0.1.0-pre-alpha.5
+  repository:
+    description: GitHub repository hosting PGArbor release assets (owner/repo)
+    required: false
+    default: alliecatowo/pgarbor
+  github-token:
+    description: Token used for GitHub API lookups and release downloads (defaults to github.token)
+    required: false
+    default: ${{ github.token }}
+  cache:
+    description: Cache verified PGArbor binaries with actions/cache
+    required: false
+    default: "true"
+  install-dir:
+    description: Optional directory to install the binary into (defaults to RUNNER_TOOL_CACHE)
+    required: false
+    default: ""
+  start-server:
+    description: Start `pgarbor serve` in the background after installing
+    required: false
+    default: "false"
+  db-path:
+    description: Database `.pga` file path used when start-server is true
+    required: false
+    default: .pgarbor/ci.pga
+  branch:
+    description: Optional branch name to serve when start-server is true
+    required: false
+    default: ""
+  branch-routing:
+    description: Pass `--branch-routing` to `pgarbor serve` when start-server is true
+    required: false
+    default: "false"
+  wal-level:
+    description: Optional PostgreSQL `wal_level` setting passed via `-c wal_level=<value>`
+    required: false
+    default: ""
+  host:
+    description: Bind host for `pgarbor serve`
+    required: false
+    default: 127.0.0.1
+  port:
+    description: TCP port for `pgarbor serve` (`0` picks an ephemeral free port)
+    required: false
+    default: "5432"
+  database:
+    description: Database name placed in the `database-url` output
+    required: false
+    default: postgres
+  user:
+    description: Role name placed in the `database-url` output
+    required: false
+    default: postgres
+  extra-args:
+    description: Additional whitespace-separated arguments appended to `pgarbor serve`
+    required: false
+    default: ""
+
+outputs:
+  binary-path:
+    description: Absolute path to the installed `pgarbor` executable
+    value: ${{ steps.install.outputs.binary-path }}
+  version:
+    description: Installed PGArbor version string
+    value: ${{ steps.install.outputs.version }}
+  database-url:
+    description: PostgreSQL connection URL when start-server is true (empty otherwise)
+    value: ${{ steps.server.outputs.database-url }}
+  pid:
+    description: Background `pgarbor serve` process ID when start-server is true (empty otherwise)
+    value: ${{ steps.server.outputs.pid }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve PGArbor platform and release tag
+      id: resolve
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_REPO: ${{ inputs.repository }}
+        INPUT_INSTALL_DIR: ${{ inputs.install-dir }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set -euo pipefail
+
+        if ! [[ "$INPUT_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+          echo "::error::Invalid repository input: $INPUT_REPO" >&2
+          exit 1
+        fi
+
+        case "${RUNNER_OS:-$(uname -s)}" in
+          Linux|linux) os="linux" ;;
+          macOS|Darwin|darwin) os="darwin" ;;
+          Windows|MINGW*|MSYS*|CYGWIN*) os="windows" ;;
+          *)
+            echo "::error::Unsupported runner OS: ${RUNNER_OS:-$(uname -s)}" >&2
+            exit 1
+            ;;
+        esac
+
+        raw_arch="${RUNNER_ARCH:-$(uname -m)}"
+        case "$raw_arch" in
+          X64|x86_64|amd64) arch="x64" ;;
+          ARM64|aarch64|arm64) arch="arm64" ;;
+          *)
+            echo "::error::Unsupported runner architecture: $raw_arch" >&2
+            exit 1
+            ;;
+        esac
+
+        platform="${os}-${arch}"
+        case "$platform" in
+          linux-x64|linux-arm64|darwin-arm64|darwin-x64)
+            asset="pgarbor-${platform}.tar.gz"
+            bin_name="pgarbor"
+            ;;
+          windows-x64)
+            asset="pgarbor-windows-x64.zip"
+            bin_name="pgarbor.exe"
+            ;;
+          *)
+            echo "::error::Unsupported target platform: $platform" >&2
+            exit 1
+            ;;
+        esac
+
+        tag="$INPUT_VERSION"
+        if [ "$tag" = "latest" ]; then
+          api_base="https://api.github.com/repos/${INPUT_REPO}"
+          auth_args=()
+          if [ -n "${GH_TOKEN:-}" ]; then
+            auth_args=(-H "Authorization: Bearer ${GH_TOKEN}")
+          fi
+          tag="$(curl -fsSL -H "Accept: application/vnd.github+json" "${auth_args[@]}" "${api_base}/releases?per_page=20" | python3 -c '
+        import json, sys
+        releases = json.load(sys.stdin)
+        stable = [r for r in releases if not r.get("draft") and not r.get("prerelease") and r.get("tag_name")]
+        candidates = stable or [r for r in releases if not r.get("draft") and r.get("tag_name")]
+        if not candidates:
+            sys.exit("No published releases found")
+        print(candidates[0]["tag_name"])
+        ')"
+        fi
+
+        if [[ "$tag" != v* ]]; then
+          tag="v${tag}"
+        fi
+        if ! [[ "$tag" =~ ^v[A-Za-z0-9._+-]+$ ]]; then
+          echo "::error::Invalid version tag: $tag" >&2
+          exit 1
+        fi
+
+        if [ -n "$INPUT_INSTALL_DIR" ]; then
+          install_dir="$INPUT_INSTALL_DIR"
+        else
+          tool_cache="${RUNNER_TOOL_CACHE:-${RUNNER_TEMP:-/tmp}}"
+          install_dir="${tool_cache}/pgarbor/${tag}/${platform}"
+        fi
+
+        {
+          echo "platform=${platform}"
+          echo "os=${os}"
+          echo "asset=${asset}"
+          echo "bin-name=${bin_name}"
+          echo "tag=${tag}"
+          echo "install-dir=${install_dir}"
+          echo "cache-key=pgarbor-${platform}-${tag}-${asset}"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore PGArbor cache
+      id: cache
+      if: inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.resolve.outputs.install-dir }}
+        key: ${{ steps.resolve.outputs.cache-key }}
+
+    - name: Download, verify, and install PGArbor
+      id: install
+      shell: bash
+      env:
+        INPUT_REPO: ${{ inputs.repository }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        TAG: ${{ steps.resolve.outputs.tag }}
+        OS: ${{ steps.resolve.outputs.os }}
+        PLATFORM: ${{ steps.resolve.outputs.platform }}
+        ASSET: ${{ steps.resolve.outputs.asset }}
+        BIN_NAME: ${{ steps.resolve.outputs.bin-name }}
+        INSTALL_DIR: ${{ steps.resolve.outputs.install-dir }}
+      run: |
+        set -euo pipefail
+
+        bin_path="${INSTALL_DIR}/${BIN_NAME}"
+
+        if [ ! -f "$bin_path" ]; then
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/pgarbor-setup.XXXXXX")"
+          trap 'rm -rf "$tmp_dir"' EXIT
+
+          base_url="https://github.com/${INPUT_REPO}/releases/download/${TAG}"
+          auth_args=()
+          if [ -n "${GH_TOKEN:-}" ]; then
+            auth_args=(-H "Authorization: Bearer ${GH_TOKEN}")
+          fi
+
+          echo "Downloading ${ASSET} and SHA256SUMS from ${INPUT_REPO}@${TAG} (${PLATFORM})"
+          curl -fsSL --retry 3 --retry-delay 2 "${auth_args[@]}" "${base_url}/SHA256SUMS" -o "${tmp_dir}/SHA256SUMS"
+          curl -fsSL --retry 3 --retry-delay 2 "${auth_args[@]}" "${base_url}/${ASSET}" -o "${tmp_dir}/${ASSET}"
+
+          python3 - "${tmp_dir}/SHA256SUMS" "${tmp_dir}/${ASSET}" "${ASSET}" <<'PY'
+        import hashlib
+        import pathlib
+        import re
+        import sys
+
+        sums_path = pathlib.Path(sys.argv[1])
+        archive_path = pathlib.Path(sys.argv[2])
+        target_name = sys.argv[3]
+
+        matches = []
+        for raw_line in sums_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = re.match(r"^([0-9a-fA-F]{64})\s+[*]?(.+)$", line)
+            if not m:
+                continue
+            digest, name = m.group(1).lower(), m.group(2).strip()
+            if name.startswith("./"):
+                name = name[2:]
+            if name == target_name:
+                matches.append(digest)
+
+        if not matches:
+            sys.exit(f"Asset {target_name!r} not found in SHA256SUMS")
+        unique = set(matches)
+        if len(unique) != 1:
+            sys.exit(f"Conflicting SHA256 entries for {target_name!r}: {sorted(unique)}")
+        expected = next(iter(unique))
+
+        h = hashlib.sha256()
+        with archive_path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        actual = h.hexdigest().lower()
+        if actual != expected:
+            sys.exit(f"SHA256 mismatch for {target_name}: expected {expected}, got {actual}")
+        print(f"Verified SHA256 for {target_name}: {actual}")
+        PY
+
+          mkdir -p "$INSTALL_DIR"
+          extract_dir="${tmp_dir}/extract"
+          mkdir -p "$extract_dir"
+          if [ "$OS" = "windows" ]; then
+            python3 - "${tmp_dir}/${ASSET}" "$extract_dir" <<'PY'
+        import pathlib
+        import sys
+        import zipfile
+
+        archive_path = pathlib.Path(sys.argv[1])
+        out_dir = pathlib.Path(sys.argv[2]).resolve()
+        with zipfile.ZipFile(archive_path) as zf:
+            for member in zf.infolist():
+                dest = (out_dir / member.filename).resolve()
+                if out_dir not in dest.parents and dest != out_dir:
+                    sys.exit(f"Refusing unsafe zip path: {member.filename!r}")
+            zf.extractall(out_dir)
+        PY
+          else
+            tar -xzf "${tmp_dir}/${ASSET}" -C "$extract_dir"
+          fi
+
+          found_bin="$(find "$extract_dir" -type f -name "$BIN_NAME" | head -n 1 || true)"
+          if [ -z "$found_bin" ]; then
+            echo "::error::Could not locate ${BIN_NAME} inside ${ASSET}" >&2
+            exit 1
+          fi
+
+          found_dir="$(dirname "$found_bin")"
+          cp -R "${found_dir}/." "$INSTALL_DIR/"
+          if [ "$OS" != "windows" ]; then
+            chmod 0755 "$bin_path"
+          fi
+        fi
+
+        echo "$INSTALL_DIR" >> "$GITHUB_PATH"
+
+        ver="$("$bin_path" version --json 2>/dev/null | python3 -c '
+        import json, sys
+        raw = sys.stdin.read().strip()
+        if raw:
+            print(json.loads(raw).get("version", ""))
+        ' || true)"
+        if [ -z "$ver" ]; then
+          ver="${TAG#v}"
+        fi
+
+        {
+          echo "binary-path=${bin_path}"
+          echo "version=${ver}"
+        } >> "$GITHUB_OUTPUT"
+        echo "Installed PGArbor ${ver} at ${bin_path}"
+
+    - name: Start PGArbor server
+      id: server
+      if: inputs.start-server == 'true'
+      shell: bash
+      env:
+        BIN_PATH: ${{ steps.install.outputs.binary-path }}
+        DB_PATH: ${{ inputs.db-path }}
+        BRANCH: ${{ inputs.branch }}
+        BRANCH_ROUTING: ${{ inputs.branch-routing }}
+        WAL_LEVEL: ${{ inputs.wal-level }}
+        HOST: ${{ inputs.host }}
+        PORT: ${{ inputs.port }}
+        DATABASE: ${{ inputs.database }}
+        DB_USER: ${{ inputs.user }}
+        EXTRA_ARGS: ${{ inputs.extra-args }}
+      run: |
+        set -euo pipefail
+
+        if ! [[ "$PORT" =~ ^[0-9]+$ ]]; then
+          echo "::error::Invalid port input: $PORT" >&2
+          exit 1
+        fi
+        if [ -n "$WAL_LEVEL" ] && ! [[ "$WAL_LEVEL" =~ ^[A-Za-z0-9_]+$ ]]; then
+          echo "::error::Invalid wal-level input: $WAL_LEVEL" >&2
+          exit 1
+        fi
+        if ! [[ "$HOST" =~ ^[]A-Za-z0-9._:[-]+$ ]]; then
+          echo "::error::Invalid host input: $HOST" >&2
+          exit 1
+        fi
+
+        db_dir="$(dirname "$DB_PATH")"
+        mkdir -p "$db_dir"
+        "$BIN_PATH" init --if-not-exists "$DB_PATH"
+
+        args=(serve "$DB_PATH" --host "$HOST" --port "$PORT")
+        if [ -n "$BRANCH" ]; then
+          args+=(--branch "$BRANCH")
+        fi
+        if [ "$BRANCH_ROUTING" = "true" ]; then
+          args+=(--branch-routing)
+        fi
+        if [ -n "$WAL_LEVEL" ]; then
+          args+=(-c "wal_level=${WAL_LEVEL}")
+        fi
+        if [ -n "$EXTRA_ARGS" ]; then
+          read -r -a extra_arr <<< "$EXTRA_ARGS"
+          args+=("${extra_arr[@]}")
+        fi
+
+        log_file="${RUNNER_TEMP:-/tmp}/pgarbor-serve.log"
+        nohup "$BIN_PATH" "${args[@]}" > "$log_file" 2>&1 < /dev/null &
+        pid=$!
+
+        actual_port="$PORT"
+        ready=0
+        for _ in $(seq 1 120); do
+          if ! kill -0 "$pid" 2>/dev/null; then
+            echo "::error::pgarbor serve exited early" >&2
+            cat "$log_file" >&2 || true
+            exit 1
+          fi
+          if [ "$actual_port" = "0" ]; then
+            detected="$(python3 - "${DB_PATH}.serve.json" "$log_file" <<'PY'
+        import json, pathlib, re, sys
+        reg_path = pathlib.Path(sys.argv[1])
+        log_path = pathlib.Path(sys.argv[2])
+        if reg_path.is_file():
+            try:
+                data = json.loads(reg_path.read_text(encoding="utf-8"))
+                port = data.get("port")
+                if not isinstance(port, int) or port <= 0:
+                    listeners = data.get("listeners") or []
+                    if listeners and isinstance(listeners[0], dict):
+                        port = listeners[0].get("port")
+                if isinstance(port, int) and port > 0:
+                    print(port)
+                    raise SystemExit(0)
+            except Exception:
+                pass
+        if log_path.is_file():
+            try:
+                text = log_path.read_text(encoding="utf-8", errors="ignore")
+                m = re.search(r"listening on [^:\s]+:(\d+)", text)
+                if not m:
+                    m = re.search(r"listening on \[[^\]]+\]:(\d+)", text)
+                if m:
+                    print(m.group(1))
+            except Exception:
+                pass
+        PY
+            )"
+            if [ -n "$detected" ]; then
+              actual_port="$detected"
+            fi
+          fi
+          if [ "$actual_port" != "0" ]; then
+            if python3 - "$HOST" "$actual_port" <<'PY'
+        import socket, sys
+        host = sys.argv[1].strip("[]")
+        port = int(sys.argv[2])
+        with socket.create_connection((host, port), timeout=0.5):
+            pass
+        PY
+            then
+              ready=1
+              break
+            fi
+          fi
+          sleep 0.25
+        done
+
+        if [ "$ready" -ne 1 ]; then
+          echo "::error::Timed out waiting for pgarbor serve on ${HOST}:${actual_port}" >&2
+          cat "$log_file" >&2 || true
+          kill "$pid" 2>/dev/null || true
+          exit 1
+        fi
+
+        url_host="$HOST"
+        if [[ "$url_host" == *:* && "$url_host" != \[*\] ]]; then
+          url_host="[${url_host}]"
+        fi
+        database_url="$(python3 - "$DB_USER" "$url_host" "$actual_port" "$DATABASE" <<'PY'
+        import sys, urllib.parse
+        user, host, port, db = sys.argv[1:5]
+        print(f"postgres://{urllib.parse.quote(user, safe='')}@{host}:{port}/{urllib.parse.quote(db, safe='')}")
+        PY
+        )"
+
+        {
+          echo "database-url=${database_url}"
+          echo "pid=${pid}"
+        } >> "$GITHUB_OUTPUT"
+        echo "PGArbor server ready (pid=${pid}, url=${database_url})"

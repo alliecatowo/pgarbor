@@ -33,37 +33,45 @@ pass every file in the same setup, because some need its C test library or anoth
 | 2026-12-28 | `5c05530ec` (Wave 28, PR `#427`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
 | 2026-12-28 | `dd27bf71c` (Wave 29, PR `#434`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
 | 2026-12-28 | `62bebe185` (Wave 30, PR `#443`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
-| 2026-12-29 | Wave 31 (`wave-31-merged`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
+| 2026-12-29 | Wave 31 (`5ed759cc2`, PR `#446`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
+| 2026-12-29 | Wave 32 (`wave-32-merged`), with the test library | **234 / 235** | **130 / 130** | **16 / 0** |
 
 The rows marked "with the test library" were built with the cargo feature `regress-library`: PostgreSQL's C test
 functions, written in Rust. Normal builds don't have them.
 
-At Wave 31 (`pgarbor-wave31`, built atop Wave 30 `62bebe185`, PR `#443`):
+At Wave 32 (`pgarbor-wave32`, atop Wave 31 `5ed759cc2`, PR `#446`):
 - **Isolation suite: 130 / 130 (100%, 0 diff lines)** — standalone run, surpassing PostgreSQL 18.7's 128/130 in the
   same container setup.
 - **Regression suite: 234 / 235 (16 total diff lines — ONLY `misc_functions:16`, the intentional single-file
   copy-on-write architecture boundary: lists `<db>.pga` + `postmaster.pid` and empty `pg_ls_waldir()` instead of fake
   `base/` or WAL files)** — standalone run with `--features regress-library` (surpassing PostgreSQL 18.7's 203/235).
-- **Recorded corpus (`./check`): 5,826 / 5,837 (macOS, `16.57s`)** — 0 regressions (2 known macOS fp last-digit diffs,
+- **Recorded corpus (`./check`): 5,826 / 5,837 (macOS, `14.5s`)** — 0 regressions (2 known macOS fp last-digit diffs,
   9 unrecordable on oracle).
-- **Rust tests (`nextest`): 7,555 / 7,555 passed** (`help_descriptions` fixed for `--setup` values; 11 skipped).
+- **Rust tests (`nextest --locked --workspace --no-fail-fast`): PASS** (plus `pgarbor-wire` **98/98** after adding the
+  `has_raw_bytes()` guard in `simple_query.rs` fixing `encoding.sql`).
 - **Random differential fuzz vs PG 18.7 (`seed 1`, 3,000 queries / 9,000 runs)**: **0 real wrong rows**
   (`seed 1 #2974 anti` verified as nondeterministic ICU `'b'` vs `'B'` spelling with identical counts).
-- **SDKs, MCP `2025-11-25` & Unified Plugin**: Node/TS SDK + `testing.js` (**5/5**), Python SDK + `pytest11` plugin
-  (**11/11**), Go SDK + `pgarbortest` + `StartServer` (**6/6**), `plugins/pgarbor` (`test.mjs` + `compare-test.mjs`
-  PASS), live MCP `2025-11-25` (13 tools w/ annotations, 3 resources, 3 templates, 4 prompts, hybrid protected-branch
-  guard + auto-snapshot undo + JSONL audit log, `--setup claude`).
-- **Security & Fault Hardening**: `pgcrypto` CR-1..CR-4 hardened (constant-time PKCS#1 v1.5 unpadding + unified error,
-  constant-width Montgomery exponent limbs, blinded RSA/ElGamal decrypt, volatile+`SeqCst` zeroization), live atomic
-  `pg_hba.conf` reload APIs, `intagg` `trusted` flag parity fix (`true -> false`) + 52-extension parity test, and
-  deterministic `MemVfs` torn-superblock recovery tests.
-- **Drop-in & driver matrices (`pgarbor-wave31`)**:
+- **Wave 32 Ecosystem, Security, WASM & RFC 003**:
+  - **VS Code / Cursor / Windsurf extension (`editors/vscode/`)**: zero npm deps, Branch Tree, `.pgabranch` status bar,
+    inline SQL + `migrate check` CodeLens, `pgarbor-diff:` viewer, 10 commands (**9/9 live `node --test` PASS**).
+  - **CI Actions, installers & Docker E2E**: `setup-pgarbor`, `migration-review`, `ci_capture_pga.py`,
+    `docker_dropin_e2e.py` (Dockerfile check PASS), `docker-compose.dropin.yml`, `install.sh` / `install.ps1`.
+  - **Data engineering & live TUI**: `pgarbor pull --mask` (deterministic PII scrubbing), `pgarbor bundle` (OCI `.pga`
+    archives), `pgarbor top` (live ANSI monitor).
+  - **Ultra-tiny WASM & OPFS playground**: `full-stemmers` feature gate (`--no-default-features` clean), `wasm-opt -Oz`
+    pipeline, **`brotli` `8.44 MiB`** (raw `33.05 MiB`, `gzip -9` `11.18 MiB`), `demo/test-node.mjs` PASS (incl. branch
+    `diff`/`reset`/`undo`/`snapshot`/`pgvector`/image roundtrip).
+  - **Per-page encryption at rest (`FEATURE_ENCRYPTED_PAGES = 1 << 40`)**: constant-time RFC 8439 ChaCha20 + HMAC-SHA256
+    + PBKDF2-HMAC-SHA256 `EncryptedVfs` (zero new crates, zero `Cargo.lock` changes), **236/236** `pgarbor-storage` tests.
+  - **RFC 003 C-extension host foundation**: `pgarbor-exec::ext_host` (`magic`, `loader`, `protocol`, `worker`,
+    fail-closed `0A000` when no host binary is configured).
+- **Drop-in & driver matrices (`pgarbor-wave32`)**:
   - `tests/apps/supabase_dropin_matrix.py` (`wal_level=logical`): **48 / 48 PASS** (incl. bidirectional plain + `-Fc` `pg_dump`).
   - `tests/apps/orm_dropin_matrix.py` (`sqlalchemy` + `pgvector` + 13 MCP tools + protected-branch refusal): **13 / 13 PASS**.
   - `tests/apps/driver_matrix.py`: **9 / 9 live PASS** (TLSv1.3 `require`/`verify-ca`/`verify-full`, `pg_dump` skipped: not in PATH).
   - `tests/apps/multi_orm_matrix.py`: **27 / 27 PASS** (Go `pgx` v5.13.0 **7/7**, `asyncpg 0.32.0` **6/6**, `psycopg2 2.9.13` **6/6**, Django 6.1.4 ORM **8/8**).
   - `tests/apps/sqlx` (`sqlx 0.8.6`, live run): **16 / 16 PASS**.
-  - `tests/apps/crash_torture.py` (`--rounds 5`, `fsync=on, synchronous_commit=on`): **5 / 5 PASS** (**1,395** committed txns / **0 lost**, **555** must-not-exist / **0 ghosts**, `doctor` rc **`0`** every round, cold startup **`40.94 ms`**, idle RSS **`11,952 KB`**).
+  - `tests/apps/crash_torture.py` (`--rounds 5`, `fsync=on, synchronous_commit=on`): **5 / 5 PASS** (**1,292** committed txns / **0 lost**, **521** must-not-exist / **0 ghosts**, `doctor` rc **`0`** every round, cold startup **`40.65 ms`**, idle RSS **`11,952 KB`**).
 - **Live `SIGKILL` (`kill -9`) crash-recovery torture (`tests/apps/crash_torture.py`, against `pgarbor-wave29`,
   `fsync=on, synchronous_commit=on, max_prepared_transactions=16`)**: **5 / 5 rounds PASS**, **1,136 committed txns
   verified** (`regular=831`, `savepoint_outer=202`, `2pc=103`, **0 lost**), **512 must-not-exist rows absent**
