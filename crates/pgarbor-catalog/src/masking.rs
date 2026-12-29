@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 //! Dynamic per-role and per-branch PII masking engine.
 //!
-//! Zero extra dependencies: includes pure-Rust FIPS 180-4 SHA-256 and
-//! RFC 2104 HMAC-SHA256 implementations for [`MaskRule::Sha256Hash`] and the
-//! keyed/salted rules ([`MaskRule::SaltedEmail`], [`MaskRule::SaltedPhone`],
-//! [`MaskRule::SaltedHash`], [`MaskRule::FakeName`]).
+//! Reuses shared FIPS 180-4 SHA-256 and RFC 2104 HMAC-SHA256 primitives from
+//! `pgarbor_common::crypto` for [`MaskRule::Sha256Hash`] and the keyed/salted rules
+//! ([`MaskRule::SaltedEmail`], [`MaskRule::SaltedPhone`], [`MaskRule::SaltedHash`],
+//! [`MaskRule::FakeName`]).
 use std::collections::BTreeSet;
 
+use pgarbor_common::{PgError, Result, SqlState};
 use serde::{Deserialize, Serialize};
+
+pub use pgarbor_common::crypto::{hmac_sha256, hmac_sha256_hex};
+use pgarbor_common::crypto::{hex_encode, hmac_sha256_parts, sha256};
 
 /// Transformation applied to a column value when masking is active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -26,14 +30,24 @@ pub enum MaskRule {
     Last4,
     /// Replace non-NULL values with their lowercase hex SHA-256 digest.
     Sha256Hash,
-    /// Deterministically replace non-NULL values with `user_<8 hex>@example.invalid` via HMAC-SHA256.
+    /// Deterministically replace non-NULL values with `user_<16 hex>@example.invalid` via HMAC-SHA256 (64-bit).
     SaltedEmail,
     /// Deterministically replace non-NULL values with `+1-555-010-XXXX` via HMAC-SHA256.
     SaltedPhone,
     /// Deterministically replace non-NULL values with a 16-hex-char HMAC-SHA256 digest prefix.
     SaltedHash,
-    /// Deterministically replace non-NULL values with `User <6 hex>` via HMAC-SHA256.
+    /// Deterministically replace non-NULL values with `User <12 hex>` via HMAC-SHA256 (48-bit).
     FakeName,
+}
+
+impl MaskRule {
+    /// Return `true` when this rule requires a non-empty HMAC salt in checked APIs.
+    pub const fn is_keyed(self) -> bool {
+        matches!(
+            self,
+            Self::SaltedEmail | Self::SaltedPhone | Self::SaltedHash | Self::FakeName
+        )
+    }
 }
 
 /// Role, branch, and HMAC salt context for evaluating dynamic masking policies.
@@ -123,11 +137,27 @@ impl MaskPolicy {
     }
 
     /// Evaluate the policy for `(role, branch)` and mask `value` when not exempt.
+    ///
+    /// Prefer [`Self::apply_checked`] or [`Self::apply_salted_checked`] so keyed rules
+    /// reject empty salts with `22023`.
     pub fn apply(&self, role: &str, branch: &str, value: Option<&str>) -> Option<String> {
         self.apply_salted(role, branch, value, &[])
     }
 
+    /// Evaluate the policy for `(role, branch)` and mask `value` when not exempt,
+    /// rejecting an empty salt for keyed rules with `SqlState::INVALID_PARAMETER_VALUE`.
+    pub fn apply_checked(
+        &self,
+        role: &str,
+        branch: &str,
+        value: Option<&str>,
+    ) -> Result<Option<String>> {
+        self.apply_salted_checked(role, branch, value, &[])
+    }
+
     /// Evaluate the policy for `(role, branch)` with an HMAC salt for keyed rules.
+    ///
+    /// Prefer [`Self::apply_salted_checked`] to reject empty salts on keyed rules.
     pub fn apply_salted(
         &self,
         role: &str,
@@ -136,9 +166,25 @@ impl MaskPolicy {
         salt: &[u8],
     ) -> Option<String> {
         if self.should_mask(role, branch) {
-            apply_mask_salted(self.rule, &self.table, &self.column, value, salt)
+            apply_mask_salted_scoped(self.rule, &self.schema, &self.table, &self.column, value, salt)
         } else {
             value.map(str::to_owned)
+        }
+    }
+
+    /// Evaluate the policy for `(role, branch)` with an HMAC salt for keyed rules,
+    /// returning `Err(22023)` if masking applies and `salt` is empty for a keyed rule.
+    pub fn apply_salted_checked(
+        &self,
+        role: &str,
+        branch: &str,
+        value: Option<&str>,
+        salt: &[u8],
+    ) -> Result<Option<String>> {
+        if self.should_mask(role, branch) {
+            apply_mask_salted_checked(self.rule, &self.schema, &self.table, &self.column, value, salt)
+        } else {
+            Ok(value.map(str::to_owned))
         }
     }
 }
@@ -176,6 +222,8 @@ impl MaskRegistry {
     }
 
     /// Apply any matching policy for `(schema, table, column, role, branch)`.
+    ///
+    /// Prefer [`Self::apply_column_checked`] so keyed rules reject empty salts with `22023`.
     pub fn apply_column(
         &self,
         schema: &str,
@@ -186,6 +234,26 @@ impl MaskRegistry {
         value: Option<&str>,
     ) -> Option<String> {
         self.apply_column_salted(schema, table, column, MaskContext::new(role, branch, &[]), value)
+    }
+
+    /// Apply any matching policy for `(schema, table, column, role, branch)`,
+    /// rejecting an empty salt for keyed rules with `SqlState::INVALID_PARAMETER_VALUE`.
+    pub fn apply_column_checked(
+        &self,
+        schema: &str,
+        table: &str,
+        column: &str,
+        role: &str,
+        branch: &str,
+        value: Option<&str>,
+    ) -> Result<Option<String>> {
+        self.apply_column_salted_checked(
+            schema,
+            table,
+            column,
+            MaskContext::new(role, branch, &[]),
+            value,
+        )
     }
 
     /// Apply any matching policy for `(schema, table, column)` using `ctx`.
@@ -200,6 +268,22 @@ impl MaskRegistry {
         match self.policy_for(schema, table, column) {
             Some(policy) => policy.apply_salted(ctx.role, ctx.branch, value, ctx.salt),
             None => value.map(str::to_owned),
+        }
+    }
+
+    /// Apply any matching policy for `(schema, table, column)` using `ctx`,
+    /// rejecting an empty salt for keyed rules with `SqlState::INVALID_PARAMETER_VALUE`.
+    pub fn apply_column_salted_checked(
+        &self,
+        schema: &str,
+        table: &str,
+        column: &str,
+        ctx: MaskContext<'_>,
+        value: Option<&str>,
+    ) -> Result<Option<String>> {
+        match self.policy_for(schema, table, column) {
+            Some(policy) => policy.apply_salted_checked(ctx.role, ctx.branch, value, ctx.salt),
+            None => Ok(value.map(str::to_owned)),
         }
     }
 
@@ -247,8 +331,42 @@ pub fn apply_mask(rule: MaskRule, value: Option<&str>) -> Option<String> {
 
 /// Apply `rule` to `value` with table/column domain separation and an HMAC-SHA256 `salt`.
 /// Always preserves SQL `NULL` (`None`).
+///
+/// Prefer [`apply_mask_salted_checked`], which includes `schema` domain separation and rejects
+/// empty salts for keyed rules.
 pub fn apply_mask_salted(
     rule: MaskRule,
+    table: &str,
+    column: &str,
+    value: Option<&str>,
+    salt: &[u8],
+) -> Option<String> {
+    apply_mask_salted_scoped(rule, "", table, column, value, salt)
+}
+
+/// Apply `rule` to `value` with schema/table/column domain separation and an HMAC-SHA256 `salt`,
+/// rejecting empty salts for keyed rules with `SqlState::INVALID_PARAMETER_VALUE`.
+/// Always preserves SQL `NULL` (`None`).
+pub fn apply_mask_salted_checked(
+    rule: MaskRule,
+    schema: &str,
+    table: &str,
+    column: &str,
+    value: Option<&str>,
+    salt: &[u8],
+) -> Result<Option<String>> {
+    if rule.is_keyed() && salt.is_empty() {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("masking rule {rule:?} requires a non-empty HMAC salt"),
+        ));
+    }
+    Ok(apply_mask_salted_scoped(rule, schema, table, column, value, salt))
+}
+
+fn apply_mask_salted_scoped(
+    rule: MaskRule,
+    schema: &str,
     table: &str,
     column: &str,
     value: Option<&str>,
@@ -262,39 +380,44 @@ pub fn apply_mask_salted(
         MaskRule::Email => Some(mask_email(val)),
         MaskRule::Phone => Some(mask_phone(val)),
         MaskRule::Last4 => Some(mask_last4(val)),
-        MaskRule::Sha256Hash => Some(sha256_hex(val.as_bytes())),
+        MaskRule::Sha256Hash => Some(hex_encode(&sha256(val.as_bytes()))),
         MaskRule::SaltedEmail => {
-            let d = digest_cell(table, column, val, salt);
-            Some(format!(
-                "user_{:02x}{:02x}{:02x}{:02x}@example.invalid",
-                d[0], d[1], d[2], d[3]
-            ))
+            let d = digest_cell(schema, table, column, val, salt);
+            Some(format!("user_{}@example.invalid", hex_encode(&d[..8])))
         }
         MaskRule::SaltedPhone => {
-            let d = digest_cell(table, column, val, salt);
+            let d = digest_cell(schema, table, column, val, salt);
             let n = u32::from_be_bytes([d[0], d[1], d[2], d[3]]) % 10_000;
             Some(format!("+1-555-010-{n:04}"))
         }
         MaskRule::SaltedHash => {
-            let d = digest_cell(table, column, val, salt);
+            let d = digest_cell(schema, table, column, val, salt);
             Some(hex_encode(&d[..8]))
         }
         MaskRule::FakeName => {
-            let d = digest_cell(table, column, val, salt);
-            Some(format!("User {:02x}{:02x}{:02x}", d[0], d[1], d[2]))
+            let d = digest_cell(schema, table, column, val, salt);
+            Some(format!("User {}", hex_encode(&d[..6])))
         }
     }
 }
 
-/// Compute domain-separated `HMAC-SHA256(salt, lower(table) "." lower(column) "\0" value)`.
-pub fn digest_cell(table: &str, column: &str, value: &str, salt: &[u8]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(table.len() + column.len() + value.len() + 2);
-    buf.extend_from_slice(table.to_ascii_lowercase().as_bytes());
-    buf.push(b'.');
-    buf.extend_from_slice(column.to_ascii_lowercase().as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(value.as_bytes());
-    hmac_sha256(salt, &buf)
+/// Compute domain-separated `HMAC-SHA256(salt, lower(schema) "." lower(table) "." lower(column) "\0" value)`.
+pub fn digest_cell(schema: &str, table: &str, column: &str, value: &str, salt: &[u8]) -> [u8; 32] {
+    let schema_lc = schema.to_ascii_lowercase();
+    let table_lc = table.to_ascii_lowercase();
+    let column_lc = column.to_ascii_lowercase();
+    hmac_sha256_parts(
+        salt,
+        &[
+            schema_lc.as_bytes(),
+            b".",
+            table_lc.as_bytes(),
+            b".",
+            column_lc.as_bytes(),
+            b"\0",
+            value.as_bytes(),
+        ],
+    )
 }
 
 fn mask_email(val: &str) -> String {
@@ -344,121 +467,6 @@ fn mask_last4(val: &str) -> String {
         out.push(*ch);
     }
     out
-}
-
-// Pure-Rust FIPS 180-4 SHA-256 returning the raw 32-byte digest.
-fn sha256_bytes(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
-    let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity((data.len() + 9).next_multiple_of(64));
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 64];
-    for chunk in msg.chunks_exact(64) {
-        for (i, slot) in w.iter_mut().take(16).enumerate() {
-            let j = i * 4;
-            *slot = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    let mut out = [0u8; 32];
-    for (i, word) in state.into_iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    hex_encode(&sha256_bytes(data))
-}
-
-/// Pure-Rust RFC 2104 HMAC-SHA256 returning the raw 32-byte MAC.
-pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
-    if key.len() > 64 {
-        let hashed = sha256_bytes(key);
-        k_block[..32].copy_from_slice(&hashed);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Vec::with_capacity(64 + message.len());
-    for byte in k_block {
-        inner.push(byte ^ 0x36);
-    }
-    inner.extend_from_slice(message);
-    let inner_digest = sha256_bytes(&inner);
-
-    let mut outer = [0u8; 64 + 32];
-    for (i, byte) in k_block.into_iter().enumerate() {
-        outer[i] = byte ^ 0x5c;
-    }
-    outer[64..].copy_from_slice(&inner_digest);
-    sha256_bytes(&outer)
-}
-
-/// Pure-Rust RFC 2104 HMAC-SHA256 returning lowercase hex.
-pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
-    hex_encode(&hmac_sha256(key, message))
 }
 
 #[cfg(test)]
@@ -623,6 +631,9 @@ mod tests {
         let e_other_col = apply_mask_salted(MaskRule::SaltedEmail, "users", "backup_email", Some("alice@corp.com"), salt_a).unwrap();
         assert_eq!(e1, e2);
         assert!(e1.starts_with("user_") && e1.ends_with("@example.invalid"));
+        // 64-bit token: "user_" (5) + 16 hex + "@example.invalid" (16) = 37 bytes.
+        assert_eq!(e1.len(), 37);
+        assert!(e1[5..21].bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
         assert_ne!(e1, e_other_salt);
         assert_ne!(e1, e_other_col);
 
@@ -635,11 +646,83 @@ mod tests {
         assert_ne!(h, apply_mask_salted(MaskRule::SaltedHash, "users", "ssn", Some("123-45-6789"), salt_b).unwrap());
 
         let n = apply_mask_salted(MaskRule::FakeName, "users", "full_name", Some("Alice"), salt_a).unwrap();
-        assert!(n.starts_with("User ") && n.len() == 11);
+        // 48-bit token: "User " (5) + 12 hex = 17 bytes.
+        assert!(n.starts_with("User ") && n.len() == 17);
+        assert!(n[5..].bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
 
         assert_eq!(
             apply_mask_salted(MaskRule::Keep, "users", "role", Some("admin"), salt_a).as_deref(),
             Some("admin")
+        );
+    }
+
+    #[test]
+    fn cross_schema_separation_empty_salt_errors_and_utf8_safety() {
+        let salt = b"schema-sep-salt";
+        assert_eq!(
+            digest_cell("PUBLIC", "users", "email", "a@b.test", salt),
+            digest_cell("public", "USERS", "EMAIL", "a@b.test", salt)
+        );
+        assert_ne!(
+            digest_cell("public", "users", "email", "a@b.test", salt),
+            digest_cell("billing", "users", "email", "a@b.test", salt)
+        );
+
+        let mut reg = MaskRegistry::new();
+        reg.register(MaskPolicy::new("public", "users", "email", MaskRule::SaltedEmail));
+        reg.register(MaskPolicy::new("billing", "users", "email", MaskRule::SaltedEmail));
+        let ctx = MaskContext::new("reader", "main", salt);
+        let pub_tok = reg.apply_column_salted_checked("public", "users", "email", ctx, Some("alice@example.com")).unwrap();
+        let bill_tok = reg.apply_column_salted_checked("billing", "users", "email", ctx, Some("alice@example.com")).unwrap();
+        assert_ne!(pub_tok, bill_tok);
+
+        // Checked APIs reject empty salt on every keyed rule with 22023.
+        for rule in [MaskRule::SaltedEmail, MaskRule::SaltedPhone, MaskRule::SaltedHash, MaskRule::FakeName] {
+            let err = apply_mask_salted_checked(rule, "public", "users", "c", Some("x"), &[]).unwrap_err();
+            assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE, "rule={rule:?}");
+            let err_null = apply_mask_salted_checked(rule, "public", "users", "c", None, &[]).unwrap_err();
+            assert_eq!(err_null.sqlstate, SqlState::INVALID_PARAMETER_VALUE, "null rule={rule:?}");
+
+            let policy = MaskPolicy::new("public", "users", "c", rule).with_exempt_role("admin");
+            assert_eq!(
+                policy.apply_checked("reader", "main", Some("x")).unwrap_err().sqlstate,
+                SqlState::INVALID_PARAMETER_VALUE
+            );
+            assert_eq!(
+                policy.apply_salted_checked("reader", "main", Some("x"), &[]).unwrap_err().sqlstate,
+                SqlState::INVALID_PARAMETER_VALUE
+            );
+            // Exempt role skips masking even with empty salt.
+            assert_eq!(policy.apply_checked("admin", "main", Some("x")).unwrap().as_deref(), Some("x"));
+
+            let mut r = MaskRegistry::new();
+            r.register(policy);
+            assert_eq!(
+                r.apply_column_checked("public", "users", "c", "reader", "main", Some("x")).unwrap_err().sqlstate,
+                SqlState::INVALID_PARAMETER_VALUE
+            );
+        }
+
+        // Non-keyed rules allow empty salt.
+        for rule in [MaskRule::Keep, MaskRule::Redact, MaskRule::Nullify, MaskRule::Email, MaskRule::Phone, MaskRule::Last4, MaskRule::Sha256Hash] {
+            assert!(apply_mask_salted_checked(rule, "public", "t", "c", Some("val"), &[]).is_ok());
+            assert_eq!(apply_mask_salted_checked(rule, "public", "t", "c", None, &[]).unwrap(), None);
+        }
+
+        // Multibyte UTF-8 safety across masking rules and schema/table identifiers.
+        assert_eq!(
+            apply_mask_salted_checked(MaskRule::Email, "públic", "用户", "メール", Some("日本語@例.jp"), salt).unwrap().as_deref(),
+            Some("日***@例.jp")
+        );
+        assert_eq!(
+            apply_mask_salted_checked(MaskRule::Last4, "públic", "用户", "カード", Some("🔐✨あいうえお"), salt).unwrap().as_deref(),
+            Some("***いうえお")
+        );
+        assert!(
+            apply_mask_salted_checked(MaskRule::FakeName, "públic", "用户", "名前", Some("山田太郎 🦀"), salt)
+                .unwrap()
+                .unwrap()
+                .starts_with("User ")
         );
     }
 

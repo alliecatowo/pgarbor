@@ -10,6 +10,8 @@
 use aes::cipher::generic_array::GenericArray;
 use aes::cipher::{BlockEncrypt, KeyInit};
 use aes::Aes256;
+use pgarbor_common::crypto::{hmac_sha256, hmac_sha256_parts};
+pub use pgarbor_common::crypto::ct_eq;
 use pgarbor_common::{PgError, Result, SqlState};
 
 use super::{arg, int4, random, scalar, text, Output, Session};
@@ -27,18 +29,6 @@ fn invalid_param(msg: impl Into<String>) -> PgError {
 
 fn invalid_text(msg: impl Into<String>) -> PgError {
     PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, msg)
-}
-
-/// Constant-time byte slice equality check (avoids timing side channels on MAC/JWT verification).
-pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let max_len = a.len().max(b.len());
-    let mut diff = a.len() ^ b.len();
-    for i in 0..max_len {
-        let x = a.get(i).copied().unwrap_or(0);
-        let y = b.get(i).copied().unwrap_or(0);
-        diff |= usize::from(x ^ y);
-    }
-    diff == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -186,6 +176,9 @@ impl HmacAlg {
     }
 
     fn hmac(self, key: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
+        if self == Self::Hs256 {
+            return Ok(hmac_sha256(key, msg).to_vec());
+        }
         let block = self.block_size();
         let mut k = if key.len() > block { self.digest(key)? } else { key.to_vec() };
         k.resize(block, 0);
@@ -200,20 +193,6 @@ impl HmacAlg {
         outer.extend_from_slice(&ih);
         self.digest(&outer)
     }
-}
-
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> Result<[u8; 32]> {
-    let mut msg = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
-    for p in parts {
-        msg.extend_from_slice(p);
-    }
-    let out = HmacAlg::Hs256.hmac(key, &msg)?;
-    let mut arr = [0u8; 32];
-    if out.len() != 32 {
-        return Err(PgError::internal("HMAC-SHA256 returned unexpected length"));
-    }
-    arr.copy_from_slice(&out);
-    Ok(arr)
 }
 
 // ---------------------------------------------------------------------------
@@ -340,7 +319,7 @@ pub fn vault_encrypt(plaintext: &[u8], key_id: &[u8; 16], master_key: &[u8]) -> 
     random(&mut nonce)?;
     let mut ciphertext = plaintext.to_vec();
     aes256_ctr_apply(&enc_key, &nonce, &mut ciphertext);
-    let tag = hmac_sha256(&mac_key, &[&[VAULT_BLOB_VERSION], &nonce, key_id, &ciphertext])?;
+    let tag = hmac_sha256_parts(&mac_key, &[&[VAULT_BLOB_VERSION], &nonce, key_id, &ciphertext]);
     let mut out = Vec::with_capacity(VAULT_MIN_BLOB_LEN + ciphertext.len());
     out.push(VAULT_BLOB_VERSION);
     out.extend_from_slice(&nonce);
@@ -364,7 +343,7 @@ pub fn vault_decrypt(blob: &[u8], key_id: &[u8; 16], master_key: &[u8]) -> Resul
     nonce.copy_from_slice(&blob[1..nonce_end]);
     let ciphertext = &blob[nonce_end..tag_start];
     let stored_tag = &blob[tag_start..];
-    let expected_tag = hmac_sha256(&mac_key, &[&[VAULT_BLOB_VERSION], &nonce, key_id, ciphertext])?;
+    let expected_tag = hmac_sha256_parts(&mac_key, &[&[VAULT_BLOB_VERSION], &nonce, key_id, ciphertext]);
     if !ct_eq(stored_tag, &expected_tag) {
         return Err(invalid_param("vault secret authentication failed"));
     }

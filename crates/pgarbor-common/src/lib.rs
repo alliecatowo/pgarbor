@@ -7,6 +7,7 @@
 pub const PG_VERSION: &str = "18.7";
 
 pub mod block_hook;
+pub mod crypto;
 pub mod error;
 pub mod time;
 pub mod ids;
