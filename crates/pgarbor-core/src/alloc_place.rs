@@ -8,11 +8,6 @@ use pgarbor_common::{KvRead, PgError, RelId, Result, TxnId};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-/// Row ids and slots of new rows with tuples of `sizes` bytes, as `(row id, slot, out of place)`. The first
-/// `reused.len()` rows take those freed slots; the others are placed after all slots, on pages filled with
-/// `reserve` bytes left free, or, if the transaction gave the table new storage, on its pages. A row placed
-/// after all others takes its slot as row id where that is still free, so that block numbers agree between
-/// what reads slots and what reads row ids. Also whether the tree stores a slot counter for the table.
 impl RowCounters {
     /// The page of the last slot handed out.
     fn last_page(&self) -> Option<u64> {
@@ -202,7 +197,7 @@ pub(crate) fn place_on_page_or_append(
     reserve: u32,
     horizon: Option<u64>,
 ) -> Result<(Option<u64>, Vec<u64>, bool)> {
-    place_on_page_inner(txn, relid, block, size, reserve, horizon, true)
+    place_on_page_inner(txn, relid, block, size, reserve, horizon)
 }
 
 fn place_on_page_inner(
@@ -212,7 +207,6 @@ fn place_on_page_inner(
     size: u32,
     reserve: u32,
     horizon: Option<u64>,
-    append_if_full: bool,
 ) -> Result<(Option<u64>, Vec<u64>, bool)> {
     let engine = txn.engine();
     let key = (txn.branch(), txn.database(), relid);
@@ -230,7 +224,7 @@ fn place_on_page_inner(
         }
         let mut freed = Vec::new();
         let (mut slot, due) = c.place_on(block, size, reserve, horizon, &mut freed);
-        if slot.is_none() && !due && append_if_full {
+        if slot.is_none() && !due {
             match c.place(relid, size, reserve) {
                 Ok((new_slot, _)) => slot = Some(new_slot),
                 Err(e) => {
@@ -294,7 +288,7 @@ pub(super) fn with_counters<T>(txn: &Txn, relid: RelId, take: impl FnOnce(&mut R
     taken
 }
 
-/// Up to `n` free slots of the table in `within`, the first ones.
+/// Decode a table's big-endian `u64` slot counter (next free slot number) from its stored bytes.
 pub(super) fn decode_slots(value: &[u8]) -> Result<u64> {
     value.try_into().map(u64::from_be_bytes).map_err(|_| PgError::corruption("invalid slot counter of a table"))
 }
