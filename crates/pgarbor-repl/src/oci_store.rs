@@ -112,7 +112,9 @@ impl OciObjectStore {
         reject_ctrl_or_space(&ep.host, "OCI host")?;
         if !ep.base_path.is_empty()
             && (ep.base_path.contains('\\')
+                || ep.base_path.contains(';')
                 || ep.base_path.contains("//")
+                || has_encoded_traversal_or_sep(&ep.base_path)
                 || ep.base_path.split('/').skip(1).any(|seg| seg.is_empty() || seg == "." || seg == ".."))
         {
             return Err(bad_param(format!("invalid OCI endpoint path {:?}", ep.base_path)));
@@ -171,14 +173,7 @@ impl OciObjectStore {
         match resp.status {
             404 => Ok(false),
             200 => {
-                let expected = format!("sha256:{hex}");
-                for (k, v) in &resp.headers {
-                    if k.eq_ignore_ascii_case("docker-content-digest") && v != &expected {
-                        return Err(PgError::corruption(format!(
-                            "OCI HEAD blob digest mismatch: expected {expected}, got {v}"
-                        )));
-                    }
-                }
+                verify_response_digest(&resp.headers, hex, "HEAD blob")?;
                 Ok(true)
             }
             code => Err(io_status(format!("OCI HEAD blob sha256:{hex} HTTP {code}"))),
@@ -218,7 +213,9 @@ impl OciObjectStore {
                 .ok_or_else(|| io_status("OCI POST upload 202 response missing Location header"))?;
             let put_target = resolve_upload_location(loc, &self.ep, &uploads, hex)?;
             match send_http_once_deadline_for(&self.ep, "OCI", "PUT", &put_target, &put_hdrs, data, deadline, self.cfg.max_response_bytes) {
-                Ok(r) if (200..=299).contains(&r.status) => return Ok(()),
+                Ok(r) if matches!(r.status, 200 | 201) => {
+                    return verify_response_digest(&r.headers, hex, "PUT blob");
+                }
                 Ok(r) if (500..=599).contains(&r.status) && can_retry => {
                     let err = io_status(format!("OCI PUT blob sha256:{hex} HTTP {}", r.status));
                     if !sleep_backoff(deadline, attempt) { return Err(err); }
@@ -260,9 +257,13 @@ impl OciObjectStore {
         let manifest_hex = hex32(&sha256_bytes(data));
         self.ensure_blob(&manifest_hex, data)?;
         let body = encode_oci_manifest(&empty_hex, &manifest_hex, data.len());
+        let body_hex = hex32(&sha256_bytes(body.as_bytes()));
         let resp = self.send_with_retry("PUT", &self.manifest_path(), Some(OCI_MANIFEST_MEDIA_TYPE), None, body.as_bytes())?;
-        if (200..=299).contains(&resp.status) { Ok(()) }
-        else { Err(io_status(format!("OCI PUT manifest {} HTTP {}", self.cfg.tag, resp.status))) }
+        if matches!(resp.status, 200 | 201) {
+            verify_response_digest(&resp.headers, &body_hex, "PUT manifest")
+        } else {
+            Err(io_status(format!("OCI PUT manifest {} HTTP {}", self.cfg.tag, resp.status)))
+        }
     }
 
     fn get_manifest(&self) -> Result<Option<Vec<u8>>> {
@@ -419,13 +420,37 @@ fn build_auth_header(auth: &OciAuth) -> Result<String> {
     }
 }
 
+fn has_encoded_traversal_or_sep(s: &str) -> bool {
+    s.as_bytes().windows(3).any(|w| {
+        w[0] == b'%'
+            && matches!(
+                (w[1].to_ascii_lowercase(), w[2].to_ascii_lowercase()),
+                (b'2', b'e') | (b'2', b'f') | (b'5', b'c') | (b'3', b'b') | (b'2', b'5')
+            )
+    })
+}
+
+fn verify_response_digest(headers: &[(String, String)], expected_hex: &str, op: &str) -> Result<()> {
+    let expected = format!("sha256:{expected_hex}");
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("docker-content-digest") && v != &expected {
+            return Err(PgError::corruption(format!(
+                "OCI {op} digest mismatch: expected {expected}, got {v}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validate and resolve an OCI `POST 202` upload `Location` header.
 /// Fails closed on `https://` (`OCI-TLS`), cross-origin redirects, scheme-relative `//` URLs,
-/// backslashes, fragments, path traversal, paths outside `uploads_prefix`, and existing `digest=` params.
+/// backslashes, `;` separators, percent-encoded traversal/separators, fragments, path traversal,
+/// paths outside `uploads_prefix`, and existing `digest=` params.
 fn resolve_upload_location(location: &str, ep: &ParsedEndpoint, uploads_prefix: &str, hex: &str) -> Result<String> {
     reject_ctrl_or_space(location, "OCI upload Location")?;
     if location.contains('#') { return Err(io_status("OCI upload Location must not contain fragment")); }
     if location.contains('\\') { return Err(io_status("OCI upload Location must not contain backslash")); }
+    if location.contains(';') { return Err(io_status("OCI upload Location must not contain semicolon")); }
     if location.starts_with("//") { return Err(io_status("OCI upload Location must not be scheme-relative")); }
     let pq = if location.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
         return Err(PgError::unimplemented("OCI-TLS", "OCI upload Location redirected to https://, which requires a TLS client stream"));
@@ -443,6 +468,7 @@ fn resolve_upload_location(location: &str, ep: &ParsedEndpoint, uploads_prefix: 
     let (path, query) = pq.split_once('?').unwrap_or((pq, ""));
     if !path.starts_with(uploads_prefix)
         || path.contains("//")
+        || has_encoded_traversal_or_sep(path)
         || path.split('/').any(|seg| seg == "." || seg == "..")
     {
         return Err(io_status("OCI upload Location path escapes repository uploads prefix"));
@@ -486,8 +512,8 @@ fn parse_manifest_layer_descriptor(json: &str, max_bytes: usize) -> Result<(Stri
         let mt_entry = lo.get("mediaType");
         let mt_ok = mt_entry.and_then(JsonVal::as_str) == Some(OCI_MANIFEST_LAYER_MEDIA_TYPE);
         if !(title_ok || mt_ok) { continue; }
-        if mt_entry.is_some() && !mt_ok {
-            return Err(PgError::corruption("unexpected OCI manifest layer mediaType"));
+        if !mt_ok {
+            return Err(PgError::corruption("OCI manifest layer missing or unexpected mediaType"));
         }
         let digest = lo.get("digest").and_then(JsonVal::as_str)
             .ok_or_else(|| PgError::corruption("OCI manifest layer missing digest"))?;

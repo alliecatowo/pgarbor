@@ -52,7 +52,7 @@ jobs:
         env:
           RUSTFLAGS: "-D warnings"
         run: |
-          set -o pipefail
+          set -euo pipefail
           mkdir -p out
           if ! cargo build --locked -p pgarbor-wasm --target wasm32-unknown-unknown 2>&1 | tee out/build.log; then
             { echo "the browser build failed (cargo build -p pgarbor-wasm --target wasm32-unknown-unknown):"; grep -A9 '^error' out/build.log | head -35; } > out/browser.txt

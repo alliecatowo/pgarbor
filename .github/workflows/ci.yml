@@ -576,6 +576,7 @@ jobs:
       - name: Build WASM and run Node smoke
         env:
           MISE_AUTO_INSTALL: "false"
+          RUSTFLAGS: "-D warnings"
         shell: bash
         run: |
           set -euo pipefail

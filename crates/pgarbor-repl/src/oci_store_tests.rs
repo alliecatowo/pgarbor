@@ -280,6 +280,15 @@ fn endpoint_path_and_upload_location_hardening() {
         "http://127.0.0.1:5000/reg/./x",
         "http://127.0.0.1:5000/reg//x",
         "http://127.0.0.1:5000/reg\\x",
+        "http://127.0.0.1:5000/reg;v=1",
+        "http://127.0.0.1:5000/reg/%2e%2e/evil",
+        "http://127.0.0.1:5000/reg/%2E/x",
+        "http://127.0.0.1:5000/reg%2fx",
+        "http://127.0.0.1:5000/reg%2Fx",
+        "http://127.0.0.1:5000/reg%5cx",
+        "http://127.0.0.1:5000/reg%5Cx",
+        "http://127.0.0.1:5000/reg%3bx",
+        "http://127.0.0.1:5000/reg%252e%252e/x",
     ] {
         assert!(OciObjectStore::new(OciConfig::new(bad_ep, "pgarbor/db", "latest")).is_err(), "accepted {bad_ep:?}");
     }
@@ -308,6 +317,18 @@ fn endpoint_path_and_upload_location_hardening() {
         "/v2/pgarbor/db/blobs/uploads/1?foo=1&DIGEST=sha256:deadbeef",
         "http://127.0.0.1:5000?x=1",
         "http://127.0.0.1:5000@evil/v2/pgarbor/db/blobs/uploads/1",
+        "/v2/pgarbor/db/blobs/uploads/..;/other/1",
+        "/v2/pgarbor/db/blobs/uploads/1;digest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?foo=1;digest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/%2e%2e/other/1",
+        "/v2/pgarbor/db/blobs/uploads/%2E/1",
+        "/v2/pgarbor/db/blobs/uploads/a%2fb",
+        "/v2/pgarbor/db/blobs/uploads/a%2Fb",
+        "/v2/pgarbor/db/blobs/uploads/a%5cb",
+        "/v2/pgarbor/db/blobs/uploads/a%5Cb",
+        "/v2/pgarbor/db/blobs/uploads/a%3bb",
+        "/v2/pgarbor/db/blobs/uploads/a%252eb",
+        "/v2/pgarbor/db/blobs/uploads/%%2e/1",
     ] {
         assert!(resolve_upload_location(bad_loc, &ep, uploads, &hex).is_err(), "accepted {bad_loc:?}");
     }
@@ -397,6 +418,14 @@ fn manifest_json_parser_hardening() {
     );
     assert_eq!(parse_manifest_layer_descriptor(&bad_mt, MAX_MANIFEST_BYTES).unwrap_err().sqlstate, SqlState::DATA_CORRUPTED);
 
+    // B-9: Missing mediaType on title-matched layer rejected.
+    let missing_mt = format!(
+        "{{\"schemaVersion\":2,\"artifactType\":\"{OCI_ARTIFACT_TYPE}\",\
+\"layers\":[{{\"digest\":\"sha256:{hex}\",\"size\":10,\
+\"annotations\":{{\"{OCI_TITLE_ANNOTATION}\":\"{MANIFEST_KEY}\"}}}}]}}"
+    );
+    assert_eq!(parse_manifest_layer_descriptor(&missing_mt, MAX_MANIFEST_BYTES).unwrap_err().sqlstate, SqlState::DATA_CORRUPTED);
+
     // Layer size capped at MAX_MANIFEST_BYTES.
     let too_big = format!(
         "{{\"schemaVersion\":2,\"artifactType\":\"{OCI_ARTIFACT_TYPE}\",\
@@ -404,4 +433,106 @@ fn manifest_json_parser_hardening() {
         MAX_MANIFEST_BYTES + 1
     );
     assert_eq!(parse_manifest_layer_descriptor(&too_big, MAX_MANIFEST_BYTES).unwrap_err().sqlstate, SqlState::DATA_CORRUPTED);
+}
+
+#[test]
+fn put_status_restricted_and_digest_verified() {
+    let data = b"oci-put-test-payload";
+    let hex = hex32(&sha256_bytes(data));
+    let spawn_upload = |put_resp: String| -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            // 1: POST upload -> 202
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(
+                    b"HTTP/1.1 202 Accepted\r\nLocation: /v2/pgarbor/db/blobs/uploads/1\r\nContent-Length: 0\r\n\r\n",
+                );
+            }
+            // 2: PUT upload -> scripted response
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(put_resp.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    };
+
+    // 204 on PUT blob rejected (must be 200 or 201).
+    let mut cfg = OciConfig::new(spawn_upload("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".into()), "pgarbor/db", "latest");
+    cfg.max_retries = 0;
+    assert!(OciObjectStore::new(cfg).unwrap().upload_blob(&hex, data).is_err());
+
+    // 202 on PUT blob rejected.
+    let mut cfg = OciConfig::new(spawn_upload("HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n".into()), "pgarbor/db", "latest");
+    cfg.max_retries = 0;
+    assert!(OciObjectStore::new(cfg).unwrap().upload_blob(&hex, data).is_err());
+
+    // 201 with mismatched docker-content-digest rejected as DATA_CORRUPTED.
+    let bad_digest = "0".repeat(64);
+    let mut cfg = OciConfig::new(
+        spawn_upload(format!("HTTP/1.1 201 Created\r\nDocker-Content-Digest: sha256:{bad_digest}\r\nContent-Length: 0\r\n\r\n")),
+        "pgarbor/db",
+        "latest",
+    );
+    cfg.max_retries = 0;
+    assert_eq!(OciObjectStore::new(cfg).unwrap().upload_blob(&hex, data).unwrap_err().sqlstate, SqlState::DATA_CORRUPTED);
+
+    // 200 with matching docker-content-digest succeeds.
+    let mut cfg = OciConfig::new(
+        spawn_upload(format!("HTTP/1.1 200 OK\r\nDocker-Content-Digest: sha256:{hex}\r\nContent-Length: 0\r\n\r\n")),
+        "pgarbor/db",
+        "latest",
+    );
+    cfg.max_retries = 0;
+    assert!(OciObjectStore::new(cfg).unwrap().upload_blob(&hex, data).is_ok());
+
+    // PUT manifest: 204 rejected and mismatched docker-content-digest rejected.
+    let spawn_manifest_put = |put_resp: String| -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                // HEAD empty config + HEAD manifest blob -> 200 present
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                }
+            }
+            // PUT manifest -> scripted response
+            if let Ok((mut s, _)) = listener.accept() {
+                let mut buf = [0u8; 2048];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(put_resp.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    };
+
+    let mut cfg = OciConfig::new(spawn_manifest_put("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".into()), "pgarbor/db", "latest");
+    cfg.max_retries = 0;
+    assert!(OciObjectStore::new(cfg).unwrap().put_manifest(data).is_err());
+
+    let mut cfg = OciConfig::new(
+        spawn_manifest_put(format!("HTTP/1.1 201 Created\r\nDocker-Content-Digest: sha256:{bad_digest}\r\nContent-Length: 0\r\n\r\n")),
+        "pgarbor/db",
+        "latest",
+    );
+    cfg.max_retries = 0;
+    assert_eq!(OciObjectStore::new(cfg).unwrap().put_manifest(data).unwrap_err().sqlstate, SqlState::DATA_CORRUPTED);
+
+    let empty_hex = hex32(&sha256_bytes(EMPTY_CONFIG_BYTES));
+    let manifest_json = encode_oci_manifest(&empty_hex, &hex, data.len());
+    let manifest_body_hex = hex32(&sha256_bytes(manifest_json.as_bytes()));
+    let mut cfg = OciConfig::new(
+        spawn_manifest_put(format!("HTTP/1.1 201 Created\r\nDocker-Content-Digest: sha256:{manifest_body_hex}\r\nContent-Length: 0\r\n\r\n")),
+        "pgarbor/db",
+        "latest",
+    );
+    cfg.max_retries = 0;
+    assert!(OciObjectStore::new(cfg).unwrap().put_manifest(data).is_ok());
 }
