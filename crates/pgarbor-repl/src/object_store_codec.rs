@@ -267,7 +267,7 @@ impl<'a> JsonCur<'a> {
         }
         Ok(std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| PgError::corruption("bad number"))?.into())
     }
-    fn parse_obj(&mut self) -> Result<(BTreeMap<String, String>, Option<Vec<BTreeMap<String, String>>>)> {
+    fn parse_obj(&mut self, depth: usize) -> Result<(BTreeMap<String, String>, Option<Vec<BTreeMap<String, String>>>)> {
         self.eat(b'{')?;
         let (mut scalars, mut segs) = (BTreeMap::new(), None);
         if self.peek() != Some(b'}') {
@@ -275,11 +275,17 @@ impl<'a> JsonCur<'a> {
                 let k = self.parse_str()?;
                 self.eat(b':')?;
                 if k == "segments" {
+                    if depth > 0 {
+                        return Err(PgError::corruption("nested \"segments\" field in manifest JSON"));
+                    }
+                    if segs.is_some() {
+                        return Err(PgError::corruption("duplicate \"segments\" field in manifest JSON"));
+                    }
                     self.eat(b'[')?;
                     let mut list = Vec::new();
                     if self.peek() != Some(b']') {
                         loop {
-                            list.push(self.parse_obj()?.0);
+                            list.push(self.parse_obj(depth + 1)?.0);
                             if self.peek() == Some(b',') { self.pos += 1; } else { break; }
                         }
                     }
@@ -309,7 +315,7 @@ fn req_str<'a>(m: &'a BTreeMap<String, String>, k: &str) -> Result<&'a str> {
 
 pub(crate) fn decode_manifest_json(text: &str) -> Result<ObjStoreManifest> {
     let mut cur = JsonCur { src: text.as_bytes(), pos: 0 };
-    let (root, raw_segs) = cur.parse_obj()?;
+    let (root, raw_segs) = cur.parse_obj(0)?;
     if cur.peek().is_some() {
         return Err(PgError::corruption("trailing bytes in manifest JSON"));
     }

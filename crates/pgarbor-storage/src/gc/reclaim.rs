@@ -730,17 +730,9 @@ pub fn reclaim_punch(
         );
     }
 
-    if crate::backup::is_backup_active_for(snap.db_uuid()) {
-        return skipped(
-            cands.commit_seq,
-            cands.page_count,
-            cands.reachable_pages,
-            cands.candidates.len() as u64,
-            0,
-            true,
-            "backup in progress",
-        );
-    }
+    let Some(_punch_guard) = crate::backup::try_begin_punch(snap.db_uuid()) else {
+        return skipped(cands.commit_seq, cands.page_count, cands.reachable_pages, cands.candidates.len() as u64, 0, true, "backup in progress");
+    };
 
     container.inner.check_writable()?;
 

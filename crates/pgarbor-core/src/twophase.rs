@@ -420,13 +420,16 @@ impl Engine {
         let mut removed_on_disk = false;
         let done = self.resolve(&record, &session, commit, &mut removed_on_disk);
         if done.is_ok() || removed_on_disk {
-            if done.is_ok() && commit { self.record_logical_committed(record.info.xid); } else { self.discard_logical_txn(record.info.xid); }
+            match &done {
+                Ok(seq) if commit => self.record_logical_committed(record.info.xid, seq.unwrap_or_else(|| self.container.commit_seq())),
+                _ => self.discard_logical_txn(record.info.xid),
+            }
             let mut inner = self.prepared.lock();
             inner.held.remove(gid);
             self.prepared.has_any.store(inner.held.values().any(Option::is_some), std::sync::atomic::Ordering::Release);
             busy_guard.removed = true;
         }
-        done
+        done.map(|_| ())
     }
 
     fn resolve(
@@ -435,7 +438,7 @@ impl Engine {
         session: &Arc<SessionShared>,
         commit: bool,
         removed_on_disk: &mut bool,
-    ) -> Result<()> {
+    ) -> Result<Option<pgarbor_common::CommitSeq>> {
         let gid = &record.info.gid;
         if !commit { store(self, &record.info.branch, "", record.generation, None, gid, None)?; *removed_on_disk = true; }
         let opts = TxnOptions { kind: TxnKind::Explicit, isolation: record.isolation, ..Default::default() };
@@ -465,9 +468,17 @@ impl Engine {
         // The statement that decides is what commits, whichever way it decides.
         txn.stats.count_as_commit();
         let stats = pgarbor_common::relstats::TxnStats::new(Arc::clone(&self.stats), (record.info.branch, record.info.database));
-        if commit { txn.commit()?; } else { txn.rollback()?; }
+        let seq = if commit {
+            match txn.commit()? {
+                crate::types::CommitOutcome::Committed { seq } => seq,
+                crate::types::CommitOutcome::RolledBack => None,
+            }
+        } else {
+            txn.rollback()?;
+            None
+        };
         stats.resolve_prepared(gid, commit);
-        Ok(())
+        Ok(seq)
     }
 
     /// Take up the transactions that were prepared when the file was last open.

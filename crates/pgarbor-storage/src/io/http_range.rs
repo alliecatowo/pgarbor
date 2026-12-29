@@ -10,12 +10,13 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::range_vfs::RangeReader;
 
 const HTTP_RANGE_DEVICE_ID: u64 = 0x4854_5450_524E_4745; // "HTTPRNGE"
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const READ_CHUNK_BYTES: usize = 64 * 1024;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_MAX_RETRIES: usize = 2;
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
@@ -87,6 +88,9 @@ impl HttpRangeReader {
 
     pub fn with_config(cfg: HttpRangeConfig) -> io::Result<Self> {
         let endpoint = parse_http_url(&cfg.base_url)?;
+        if cfg.timeout.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "timeout must be > 0"));
+        }
         if cfg.max_response_bytes == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "max_response_bytes must be > 0"));
         }
@@ -112,18 +116,24 @@ impl HttpRangeReader {
         Ok(guard.get(path).and_then(|m| m.etag.clone()))
     }
 
-    fn request_target(&self, path: &Path) -> String {
+    fn request_target(&self, path: &Path) -> io::Result<String> {
         let mut out = String::new();
         for seg in self.endpoint.base_path.trim_matches('/').split('/').filter(|s| !s.is_empty()) {
+            if matches!(seg, "." | "..") {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid path segment {seg:?}")));
+            }
             out.push('/');
             percent_encode_segment(seg, &mut out);
         }
         for seg in path.to_string_lossy().split('/').filter(|s| !s.is_empty()) {
+            if matches!(seg, "." | "..") {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid path segment {seg:?}")));
+            }
             out.push('/');
             percent_encode_segment(seg, &mut out);
         }
         if out.is_empty() { out.push('/'); }
-        out
+        Ok(out)
     }
 
     fn send_with_retries(&self, method: &str, target: &str, headers: &[(&str, &str)]) -> io::Result<HttpResponse> {
@@ -146,19 +156,23 @@ impl HttpRangeReader {
     }
 
     fn send_once(&self, method: &str, target: &str, headers: &[(&str, &str)]) -> io::Result<HttpResponse> {
+        let deadline = Instant::now() + self.timeout;
         let addrs = (self.endpoint.host.as_str(), self.endpoint.port).to_socket_addrs()?;
         let (mut stream, mut connect_err) = (None, None);
         for addr in addrs {
-            match TcpStream::connect_timeout(&addr, self.timeout) {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "HTTP request deadline exceeded"));
+            }
+            match TcpStream::connect_timeout(&addr, deadline - now) {
                 Ok(s) => { stream = Some(s); break; }
                 Err(e) => connect_err = Some(e),
             }
         }
-        let mut stream = stream.ok_or_else(|| {
+        let stream = stream.ok_or_else(|| {
             connect_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "no resolved address"))
         })?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
+        let mut stream = DeadlineStream { inner: stream, deadline };
         let mut req = format!("{method} {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", self.endpoint.host_header);
         for (k, v) in headers.iter().copied().chain(self.extra_headers.iter().map(|(k, v)| (k.as_str(), v.as_str()))) {
             req.push_str(&format!("{k}: {v}\r\n"));
@@ -173,7 +187,7 @@ impl HttpRangeReader {
         if let Some(m) = self.meta_cache.lock().map_err(|_| io::Error::other("meta cache poisoned"))?.get(path) {
             return Ok(m.clone());
         }
-        let target = self.request_target(path);
+        let target = self.request_target(path)?;
         let resp = self.send_with_retries("HEAD", &target, &[])?;
         match resp.status {
             404 => return Err(io::Error::new(io::ErrorKind::NotFound, format!("HTTP 404 for {target}"))),
@@ -211,7 +225,7 @@ impl RangeReader for HttpRangeReader {
         if let Some(etag) = meta.etag.as_deref() {
             hdrs.push(("If-Match", etag));
         }
-        let target = self.request_target(path);
+        let target = self.request_target(path)?;
         let resp = self.send_with_retries("GET", &target, &hdrs)?;
         match resp.status {
             412 => Err(io::Error::new(
@@ -221,16 +235,15 @@ impl RangeReader for HttpRangeReader {
             404 => Err(io::Error::new(io::ErrorKind::NotFound, format!("HTTP 404 for {target}"))),
             416 => Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("HTTP 416 for {target} ({range_val})"))),
             206 => {
-                if let Some(cr) = resp.header("Content-Range") {
-                    validate_content_range(cr, offset, meta.len)?;
-                }
+                verify_etag(meta.etag.as_deref(), resp.header("ETag"), false, path, 206)?;
+                let cr = resp.header("Content-Range")
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("HTTP 206 missing Content-Range for {target}")))?;
+                validate_content_range(cr, offset, meta.len)?;
                 let take = resp.body.len().min((end - offset + 1) as usize);
                 Ok(resp.body[..take].to_vec())
             }
             200 => {
-                if let (Some(exp), Some(act)) = (meta.etag.as_deref(), resp.header("ETag")) && exp != act.trim() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("ETag changed on 200 OK for \"{}\"", path.display())));
-                }
+                verify_etag(meta.etag.as_deref(), resp.header("ETag"), true, path, 200)?;
                 let start = usize::try_from(offset).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "range offset overflow"))?;
                 if start >= resp.body.len() { return Ok(Vec::new()); }
                 Ok(resp.body[start..start.saturating_add(len).min(resp.body.len())].to_vec())
@@ -240,16 +253,61 @@ impl RangeReader for HttpRangeReader {
     }
 }
 
+fn verify_etag(expected: Option<&str>, actual: Option<&str>, require_present: bool, path: &Path, status: u16) -> io::Result<()> {
+    if let Some(exp) = expected {
+        match actual.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(act) if act == exp => Ok(()),
+            Some(_) => Err(io::Error::new(io::ErrorKind::InvalidData, format!("ETag changed on HTTP {status} for \"{}\"", path.display()))),
+            None if require_present => Err(io::Error::new(io::ErrorKind::InvalidData, format!("HTTP {status} missing ETag for \"{}\"", path.display()))),
+            None => Ok(()),
+        }
+    } else {
+        Ok(())
+    }
+}
+
+struct DeadlineStream { inner: TcpStream, deadline: Instant }
+
+impl DeadlineStream {
+    fn remaining(&self) -> io::Result<Duration> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "HTTP request deadline exceeded"));
+        }
+        Ok(self.deadline - now)
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.set_read_timeout(Some(self.remaining()?))?;
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.inner.set_write_timeout(Some(self.remaining()?))?;
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.set_write_timeout(Some(self.remaining()?))?;
+        self.inner.flush()
+    }
+}
+
 fn parse_http_url(raw: &str) -> io::Result<ParsedEndpoint> {
     let trimmed = raw.trim();
-    if trimmed.starts_with("https://") {
+    if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "https:// endpoints require a TLS client stream, which is not available in zero-dep HttpRangeReader; use http:// or a local TLS proxy",
         ));
     }
-    let rest = trimmed.strip_prefix("http://")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("expected http:// URL, got {trimmed:?}")))?;
+    if !trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("expected http:// URL, got {trimmed:?}")));
+    }
+    let rest = &trimmed[7..];
     let (authority, base_path) = rest.find('/').map_or((rest, "/".to_string()), |i| (&rest[..i], rest[i..].to_string()));
     if authority.is_empty() || authority.contains(['@', '?', '#']) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid authority in {trimmed:?}")));
@@ -299,31 +357,39 @@ fn percent_encode_segment(seg: &str, out: &mut String) {
 fn validate_content_range(header: &str, expected_start: u64, expected_total: u64) -> io::Result<()> {
     let (range_part, total_part) = header.trim().strip_prefix("bytes ").and_then(|s| s.split_once('/'))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("malformed Content-Range: {header:?}")))?;
-    let (start_s, _) = range_part.split_once('-')
+    let (start_s, end_s) = range_part.split_once('-')
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("malformed Content-Range span: {header:?}")))?;
     let start = start_s.parse::<u64>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("bad Content-Range start: {header:?}")))?;
+    let end = end_s.parse::<u64>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("bad Content-Range end: {header:?}")))?;
     if start != expected_start {
         return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Content-Range start {start} != {expected_start}")));
     }
-    if total_part != "*" {
-        let total = total_part.parse::<u64>()
+    let total = if total_part != "*" {
+        let t = total_part.parse::<u64>()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, format!("bad Content-Range total: {header:?}")))?;
-        if total != expected_total {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Content-Range total {total} != {expected_total}")));
+        if t != expected_total {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Content-Range total {t} != {expected_total}")));
         }
+        t
+    } else {
+        expected_total
+    };
+    if end < start || end >= total {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("invalid Content-Range span {start}-{end}/{total}")));
     }
     Ok(())
 }
 
-fn read_http_response(stream: TcpStream, is_head: bool, max_body: usize) -> io::Result<HttpResponse> {
+fn read_http_response(stream: DeadlineStream, is_head: bool, max_body: usize) -> io::Result<HttpResponse> {
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     let mut used = read_bounded_line(&mut reader, &mut status_line, MAX_HEADER_BYTES)?;
     if used == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty HTTP response")); }
     let mut parts = status_line.split_whitespace();
     let (ver, code_s) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    let status = code_s.parse::<u16>().ok().filter(|_| ver.starts_with("HTTP/1."))
+    let status = code_s.parse::<u16>().ok().filter(|_| matches!(ver, "HTTP/1.0" | "HTTP/1.1"))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("bad HTTP status line: {status_line:?}")))?;
     let mut headers = Vec::new();
     loop {
@@ -348,8 +414,15 @@ fn read_http_response(stream: TcpStream, is_head: bool, max_body: usize) -> io::
         if cl > max_body {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("Content-Length {cl} exceeds cap {max_body}")));
         }
-        let mut buf = vec![0u8; cl];
-        reader.read_exact(&mut buf)?;
+        let mut buf = Vec::with_capacity(cl.min(READ_CHUNK_BYTES));
+        let (mut scratch, mut rem) = ([0u8; READ_CHUNK_BYTES], cl);
+        while rem > 0 {
+            let want = rem.min(READ_CHUNK_BYTES);
+            let n = reader.read(&mut scratch[..want])?;
+            if n == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated HTTP body")); }
+            buf.extend_from_slice(&scratch[..n]);
+            rem -= n;
+        }
         buf
     } else {
         let mut buf = Vec::new();
@@ -495,6 +568,14 @@ mod tests {
         assert_eq!((ep.host.as_str(), ep.port, ep.base_path.as_str()), ("127.0.0.1", 9000, "/bucket/pfx"));
         assert_eq!(parse_http_url("http://[::1]:8080/a").expect("v6").host_header, "[::1]:8080");
         assert_eq!(HttpRangeReader::new("https://example.com/db.pga").unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(HttpRangeReader::new("HTTPS://example.com/db.pga").unwrap_err().kind(), io::ErrorKind::Unsupported);
+        let r = HttpRangeReader::new("HTTP://127.0.0.1:9000/db").expect("ci");
+        assert!(r.request_target(Path::new("../secret")).is_err());
+        assert!(r.request_target(Path::new("./x")).is_err());
+        assert!(validate_content_range("bytes 10-5/100", 10, 100).is_err());
+        assert!(validate_content_range("bytes 10-100/100", 10, 100).is_err());
+        assert!(verify_etag(Some("\"v1\""), None, true, Path::new("a"), 200).is_err());
+        assert!(verify_etag(Some("\"v1\""), Some("\"v2\""), false, Path::new("a"), 206).is_err());
     }
 
     #[test]

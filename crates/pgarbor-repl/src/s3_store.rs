@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pgarbor_common::{PgError, Result, SqlState};
 use sha2::{Digest, Sha256};
@@ -17,6 +17,7 @@ use crate::object_store::ObjectStore;
 use crate::object_store_codec::{hex32, sha256_bytes, validate_key};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const READ_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_LIST_PAGES: usize = 1000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_RETRIES: usize = 3;
@@ -102,6 +103,13 @@ struct HttpResponse { status: u16, body: Vec<u8> }
 #[derive(Debug)]
 pub struct S3ObjectStore { cfg: S3Config, ep: ParsedEndpoint }
 
+fn reject_ctrl(val: &str, field: &str) -> Result<()> {
+    if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid control character in S3 {field}")));
+    }
+    Ok(())
+}
+
 impl S3ObjectStore {
     pub fn new(cfg: S3Config) -> Result<Self> {
         let ep = parse_endpoint(&cfg.endpoint)?;
@@ -109,8 +117,16 @@ impl S3ObjectStore {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "S3 bucket must not be empty"));
         }
         if !cfg.prefix.is_empty() { validate_key(&cfg.prefix)?; }
+        reject_ctrl(&ep.host, "host")?;
+        reject_ctrl(&cfg.region, "region")?;
+        if let Some(ak) = cfg.access_key_id.as_deref() { reject_ctrl(ak, "access_key_id")?; }
+        if let Some(sk) = cfg.secret_access_key.as_deref() { reject_ctrl(sk, "secret_access_key")?; }
+        if let Some(tok) = cfg.session_token.as_deref() { reject_ctrl(tok, "session_token")?; }
         if cfg.access_key_id.is_some() != cfg.secret_access_key.is_some() {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY must be set together"));
+        }
+        if cfg.timeout.is_zero() {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "S3 timeout must be > 0"));
         }
         if cfg.max_response_bytes == 0 {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "max_response_bytes must be > 0"));
@@ -188,11 +204,11 @@ impl S3ObjectStore {
                     last_err = Some(PgError::new(SqlState::IO_ERROR, format!("S3 HTTP {} on {method} {target}", resp.status)));
                 }
                 Ok(resp) => return Ok(resp),
-                Err(e) if attempt < self.cfg.max_retries => {
+                Err((e, retryable)) if retryable && attempt < self.cfg.max_retries => {
                     std::thread::sleep(Duration::from_millis(20u64 << attempt.min(6)));
                     last_err = Some(e);
                 }
-                Err(e) => return Err(e),
+                Err((e, _)) => return Err(e),
             }
         }
         Err(last_err.unwrap_or_else(|| PgError::new(SqlState::IO_ERROR, "S3 request exhausted retries")))
@@ -383,22 +399,30 @@ fn unescape_xml(s: &str) -> Result<String> {
 
 fn parse_endpoint(raw: &str) -> Result<ParsedEndpoint> {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.starts_with("https://") {
+    if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
             "S3 HTTPS endpoints require a TLS client stream, which is not available in this build; use an http:// endpoint (e.g. MinIO/LocalStack) or a local TLS proxy",
         ).with_detail("pgarbor-unimplemented: REPL-S3-TLS"));
     }
-    let rest = trimmed.strip_prefix("http://")
-        .ok_or_else(|| PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("expected http:// S3 endpoint, got {raw:?}")))?;
+    if !trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("expected http:// S3 endpoint, got {raw:?}")));
+    }
+    let rest = &trimmed[7..];
     let (authority, base_path) = rest.find('/').map_or((rest, String::new()), |i| (&rest[..i], rest[i..].to_string()));
+    if authority.is_empty() || authority.contains(['@', '?', '#']) {
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid authority in {raw:?}")));
+    }
     let (host, port, explicit_port) = if let Some(inner) = authority.strip_prefix('[') {
         let (h, after) = inner.split_once(']').ok_or_else(|| PgError::new(SqlState::INVALID_PARAMETER_VALUE, "unclosed IPv6"))?;
-        if let Some(p_s) = after.strip_prefix(':') { (h.to_string(), parse_port(p_s, raw)?, true) } else { (h.to_string(), 80, false) }
+        if let Some(p_s) = after.strip_prefix(':') { (h.to_string(), parse_port(p_s, raw)?, true) } else if after.is_empty() { (h.to_string(), 80, false) } else {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid IPv6 authority in {raw:?}")));
+        }
     } else if let Some((h, p_s)) = authority.rsplit_once(':') {
         (h.to_string(), parse_port(p_s, raw)?, true)
     } else { (authority.to_string(), 80, false) };
     if host.is_empty() { return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("missing host in {raw:?}"))); }
+    reject_ctrl(&host, "host")?;
     let host_header = match (host.contains(':'), explicit_port) {
         (true, true) => format!("[{host}]:{port}"), (true, false) => format!("[{host}]"),
         (false, true) => format!("{host}:{port}"), (false, false) => host.clone(),
@@ -412,86 +436,153 @@ fn parse_port(s: &str, raw: &str) -> Result<u16> {
     Ok(p)
 }
 
-fn send_http_once(ep: &ParsedEndpoint, method: &str, target: &str, headers: &[(String, String)], body: &[u8], timeout: Duration, max_body: usize) -> Result<HttpResponse> {
-    let addrs = (ep.host.as_str(), ep.port).to_socket_addrs().map_err(|e| PgError::io(&format!("resolve S3 {}", ep.host), &e))?;
+fn is_retryable_io(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
+fn io_err(ctx: &str, e: &std::io::Error) -> (PgError, bool) {
+    (PgError::io(ctx, e), is_retryable_io(e))
+}
+
+struct DeadlineStream { inner: TcpStream, deadline: Instant }
+
+impl DeadlineStream {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "S3 request deadline exceeded"));
+        }
+        Ok(self.deadline - now)
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.set_read_timeout(Some(self.remaining()?))?;
+        self.inner.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.set_write_timeout(Some(self.remaining()?))?;
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.set_write_timeout(Some(self.remaining()?))?;
+        self.inner.flush()
+    }
+}
+
+fn send_http_once(
+    ep: &ParsedEndpoint, method: &str, target: &str, headers: &[(String, String)], body: &[u8], timeout: Duration, max_body: usize,
+) -> std::result::Result<HttpResponse, (PgError, bool)> {
+    let deadline = Instant::now() + timeout;
+    let addrs = (ep.host.as_str(), ep.port).to_socket_addrs().map_err(|e| io_err(&format!("resolve S3 {}", ep.host), &e))?;
     let (mut stream, mut last_err) = (None, None);
     for addr in addrs {
-        match TcpStream::connect_timeout(&addr, timeout) { Ok(s) => { stream = Some(s); break; } Err(e) => last_err = Some(e) }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err((PgError::io("connect S3", &std::io::Error::new(std::io::ErrorKind::TimedOut, "S3 deadline exceeded")), true));
+        }
+        match TcpStream::connect_timeout(&addr, deadline - now) { Ok(s) => { stream = Some(s); break; } Err(e) => last_err = Some(e) }
     }
-    let mut stream = stream.ok_or_else(|| PgError::io("connect S3", &last_err.unwrap_or_else(|| std::io::Error::other("no addr"))))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+    let stream = stream.ok_or_else(|| io_err("connect S3", &last_err.unwrap_or_else(|| std::io::Error::other("no addr"))))?;
+    let mut stream = DeadlineStream { inner: stream, deadline };
     let mut req = format!("{method} {target} HTTP/1.1\r\n");
     for (k, v) in headers { req.push_str(&format!("{k}: {v}\r\n")); }
     if !body.is_empty() || matches!(method, "PUT" | "POST") { req.push_str(&format!("content-length: {}\r\n", body.len())); }
     req.push_str("connection: close\r\n\r\n");
-    stream.write_all(req.as_bytes()).map_err(|e| PgError::io("write S3 headers", &e))?;
-    if !body.is_empty() { stream.write_all(body).map_err(|e| PgError::io("write S3 body", &e))?; }
-    stream.flush().map_err(|e| PgError::io("flush S3", &e))?;
+    stream.write_all(req.as_bytes()).map_err(|e| io_err("write S3 headers", &e))?;
+    if !body.is_empty() { stream.write_all(body).map_err(|e| io_err("write S3 body", &e))?; }
+    stream.flush().map_err(|e| io_err("flush S3", &e))?;
     read_http_response(stream, method == "HEAD", max_body)
 }
 
-fn read_http_response(stream: TcpStream, is_head: bool, max_body: usize) -> Result<HttpResponse> {
+fn read_http_response(stream: DeadlineStream, is_head: bool, max_body: usize) -> std::result::Result<HttpResponse, (PgError, bool)> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let mut used = read_bounded(&mut reader, &mut line, MAX_HEADER_BYTES)?;
-    if used == 0 { return Err(PgError::new(SqlState::IO_ERROR, "empty S3 HTTP response")); }
+    if used == 0 { return Err((PgError::new(SqlState::IO_ERROR, "empty S3 HTTP response"), true)); }
     let mut parts = line.split_whitespace();
     let (ver, code_s) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-    let status = code_s.parse::<u16>().ok().filter(|_| ver.starts_with("HTTP/1."))
-        .ok_or_else(|| PgError::new(SqlState::IO_ERROR, format!("bad S3 status line: {line:?}")))?;
+    let status = code_s.parse::<u16>().ok().filter(|_| matches!(ver, "HTTP/1.0" | "HTTP/1.1"))
+        .ok_or_else(|| (PgError::new(SqlState::IO_ERROR, format!("bad S3 status line: {line:?}")), false))?;
     let (mut chunked, mut content_len) = (false, None);
     loop {
         let mut h = String::new();
         let hlen = read_bounded(&mut reader, &mut h, MAX_HEADER_BYTES - used)?;
-        if hlen == 0 { return Err(PgError::new(SqlState::IO_ERROR, "truncated S3 headers")); }
+        if hlen == 0 { return Err((PgError::new(SqlState::IO_ERROR, "truncated S3 headers"), true)); }
         used += hlen;
         let t = h.trim_end_matches(['\r', '\n']);
         if t.is_empty() { break; }
-        let (k, v) = t.split_once(':').ok_or_else(|| PgError::new(SqlState::IO_ERROR, "malformed S3 header"))?;
+        let (k, v) = t.split_once(':').ok_or_else(|| (PgError::new(SqlState::IO_ERROR, "malformed S3 header"), false))?;
         if k.trim().eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") { chunked = true; }
         else if k.trim().eq_ignore_ascii_case("content-length") {
-            content_len = Some(v.trim().parse::<usize>().map_err(|_| PgError::new(SqlState::IO_ERROR, "bad Content-Length"))?);
+            content_len = Some(v.trim().parse::<usize>().map_err(|_| (PgError::new(SqlState::IO_ERROR, "bad Content-Length"), false))?);
         }
     }
     let body = if is_head || matches!(status, 204 | 304) { Vec::new() }
     else if chunked { read_chunked(&mut reader, max_body)? }
     else if let Some(cl) = content_len {
-        if cl > max_body { return Err(PgError::new(SqlState::IO_ERROR, format!("S3 body {cl} exceeds cap {max_body}"))); }
-        let mut buf = vec![0u8; cl];
-        reader.read_exact(&mut buf).map_err(|e| PgError::io("read S3 body", &e))?;
+        if cl > max_body { return Err((PgError::new(SqlState::IO_ERROR, format!("S3 body {cl} exceeds cap {max_body}")), false)); }
+        let mut buf = Vec::with_capacity(cl.min(READ_CHUNK_BYTES));
+        let (mut scratch, mut rem) = ([0u8; READ_CHUNK_BYTES], cl);
+        while rem > 0 {
+            let want = rem.min(READ_CHUNK_BYTES);
+            let n = reader.read(&mut scratch[..want]).map_err(|e| io_err("read S3 body", &e))?;
+            if n == 0 { return Err((PgError::io("read S3 body", &std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated S3 body")), true)); }
+            buf.extend_from_slice(&scratch[..n]);
+            rem -= n;
+        }
         buf
     } else {
         let mut buf = Vec::new();
-        reader.take((max_body as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|e| PgError::io("read S3 body", &e))?;
-        if buf.len() > max_body { return Err(PgError::new(SqlState::IO_ERROR, "S3 body exceeds cap")); }
+        reader.take((max_body as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|e| io_err("read S3 body", &e))?;
+        if buf.len() > max_body { return Err((PgError::new(SqlState::IO_ERROR, "S3 body exceeds cap"), false)); }
         buf
     };
     Ok(HttpResponse { status, body })
 }
 
-fn read_bounded(r: &mut impl BufRead, out: &mut String, cap: usize) -> Result<usize> {
+fn read_bounded(r: &mut impl BufRead, out: &mut String, cap: usize) -> std::result::Result<usize, (PgError, bool)> {
     let mut raw = Vec::new();
-    let n = r.by_ref().take((cap as u64).saturating_add(1)).read_until(b'\n', &mut raw).map_err(|e| PgError::io("read S3 line", &e))?;
-    if n > cap { return Err(PgError::new(SqlState::IO_ERROR, "S3 headers exceed cap")); }
-    out.push_str(std::str::from_utf8(&raw).map_err(|_| PgError::new(SqlState::IO_ERROR, "bad S3 header UTF-8"))?);
+    let n = r.by_ref().take((cap as u64).saturating_add(1)).read_until(b'\n', &mut raw).map_err(|e| io_err("read S3 line", &e))?;
+    if n > cap { return Err((PgError::new(SqlState::IO_ERROR, "S3 headers exceed cap"), false)); }
+    out.push_str(std::str::from_utf8(&raw).map_err(|_| (PgError::new(SqlState::IO_ERROR, "bad S3 header UTF-8"), false))?);
     Ok(n)
 }
 
-fn read_chunked(r: &mut impl BufRead, max_body: usize) -> Result<Vec<u8>> {
+fn read_chunked(r: &mut impl BufRead, max_body: usize) -> std::result::Result<Vec<u8>, (PgError, bool)> {
     let mut out = Vec::new();
     loop {
         let mut sz_line = String::new();
-        if read_bounded(r, &mut sz_line, 4096)? == 0 { return Err(PgError::new(SqlState::IO_ERROR, "truncated S3 chunk")); }
+        if read_bounded(r, &mut sz_line, 4096)? == 0 { return Err((PgError::new(SqlState::IO_ERROR, "truncated S3 chunk"), true)); }
         let sz = usize::from_str_radix(sz_line.trim().split(';').next().unwrap_or("").trim(), 16)
-            .map_err(|_| PgError::new(SqlState::IO_ERROR, "bad S3 chunk size"))?;
-        if sz == 0 { break; }
-        if out.len().saturating_add(sz) > max_body { return Err(PgError::new(SqlState::IO_ERROR, "S3 chunked body exceeds cap")); }
+            .map_err(|_| (PgError::new(SqlState::IO_ERROR, "bad S3 chunk size"), false))?;
+        if sz == 0 {
+            let mut trailer = String::new();
+            let n = read_bounded(r, &mut trailer, 4096)?;
+            if n == 0 || !trailer.ends_with("\r\n") {
+                return Err((PgError::new(SqlState::IO_ERROR, "missing CRLF after final S3 chunk"), false));
+            }
+            break;
+        }
+        if out.len().saturating_add(sz) > max_body { return Err((PgError::new(SqlState::IO_ERROR, "S3 chunked body exceeds cap"), false)); }
         let off = out.len();
         out.resize(off + sz, 0);
-        r.read_exact(&mut out[off..]).map_err(|e| PgError::io("read S3 chunk", &e))?;
+        r.read_exact(&mut out[off..]).map_err(|e| io_err("read S3 chunk", &e))?;
         let mut crlf = [0u8; 2];
-        r.read_exact(&mut crlf).map_err(|e| PgError::io("read S3 CRLF", &e))?;
+        r.read_exact(&mut crlf).map_err(|e| io_err("read S3 CRLF", &e))?;
+        if crlf != *b"\r\n" {
+            return Err((PgError::new(SqlState::IO_ERROR, "missing CRLF after S3 chunk"), false));
+        }
     }
     Ok(out)
 }
@@ -534,9 +625,25 @@ mod tests {
         cfg.session_token = Some("TOK123".into());
         let dbg = format!("{cfg:?}");
         assert!(!dbg.contains("SUPERSECRET") && !dbg.contains("TOK123"));
+        assert!(dbg.contains("[REDACTED]"));
         let err = S3ObjectStore::new(cfg).unwrap_err();
         assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
         assert!(err.detail.as_deref().unwrap_or("").contains("REPL-S3-TLS"));
+        let upper = S3Config::from_uri_and_env("s3://b/p", Some("HTTPS://s3.example.com"), Some("us-west-2")).expect("cfg");
+        let err = S3ObjectStore::new(upper).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        assert!(err.detail.as_deref().unwrap_or("").contains("REPL-S3-TLS"));
+        assert!(parse_endpoint("http://user:pw@127.0.0.1:9000").is_err());
+        assert!(parse_endpoint("http://127.0.0.1:9000?x=1").is_err());
+        assert!(parse_endpoint("http://127.0.0.1:9000#frag").is_err());
+        let mut bad_tok = S3Config::from_uri_and_env("s3://b/p", Some("HTTP://127.0.0.1:9000"), Some("us-east-1")).unwrap();
+        bad_tok.session_token = Some("tok\r\nX-Injected: 1".into());
+        assert!(S3ObjectStore::new(bad_tok).is_err());
+        let mut zero_to = S3Config::from_uri_and_env("s3://b/p", Some("http://127.0.0.1:9000"), Some("us-east-1")).unwrap();
+        zero_to.timeout = Duration::ZERO;
+        assert!(S3ObjectStore::new(zero_to).is_err());
+        let mut bad_chunk = std::io::Cursor::new(b"5\r\nhelloXX0\r\n\r\n".as_slice());
+        assert!(read_chunked(&mut bad_chunk, 64).is_err());
     }
 
     #[test]
