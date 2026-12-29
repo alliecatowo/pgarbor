@@ -343,9 +343,9 @@ pub enum Command {
     /// Pack, unpack, inspect, and emit OCI manifests for portable `.pgabundle` archives.
     #[command(subcommand, after_help = "Examples:\n  pgarbor bundle pack app.pga -o app.pgabundle\n  pgarbor bundle inspect app.pgabundle\n  pgarbor bundle unpack app.pgabundle -o restored.pga --verify\n  pgarbor bundle oci-manifest app.pgabundle --ref ghcr.io/acme/app:dev")]
     Bundle(BundleCommand),
-    /// Show a live terminal monitor of a database file, its active server, and branch tree.
-    #[command(after_help = "Examples:\n  pgarbor top app.pga\n  pgarbor top app.pga --interval-ms 500 --once")] Top(TopArgs),
+    #[command(about = "Show a live terminal monitor of a database file, its active server, and branch tree.", after_help = "Examples:\n  pgarbor top app.pga\n  pgarbor top app.pga --interval-ms 500 --once")] Top(TopArgs),
     #[command(about = "Declaratively apply and validate schema files.", subcommand, after_help = "Examples:\n  pgarbor schema apply app.pga --file schema.sql\n  pgarbor schema apply --db app.pga --file schema.sql --dry-run")] Schema(crate::cmd::schema::SchemaCommand),
+    #[command(about = "Inspect or rotate encryption keys on a database file.", subcommand, after_help = "Examples:\n  pgarbor key status app.pga\n  pgarbor key rotate app.pga --key-file old.key --new-key-file new.key")] Key(crate::cmd::key::KeyCommand),
 }
 
 #[derive(Subcommand, Debug)]
