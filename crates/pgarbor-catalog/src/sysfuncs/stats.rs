@@ -142,7 +142,8 @@ fn have_stats(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     };
     let _ = collected(ctx)?;
     let here = *database == ctx.env.database() || *database == 0;
-    let object = Oid::try_from(*object).ok();
+    let raw_object = *object;
+    let object = Oid::try_from(raw_object).ok();
     let found = match kind.to_ascii_lowercase().as_str() {
         "archiver" | "bgwriter" | "checkpointer" | "io" | "slru" | "wal" => true,
         "database" => here && *database != 0 && object == Some(0),
@@ -153,7 +154,8 @@ fn have_stats(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         }),
         "function" => object.is_some_and(|o| here && ctx.env.snapshot().function(o).is_some()),
         "replslot" | "subscription" => false,
-        "backend" => return Err(PgError::unimplemented("CAT-39", "statistics of a backend")),
+        // Backend stats are keyed by (InvalidOid, ProcNumber) in PG 18.7 (`pgstatfuncs.c`).
+        "backend" => *database == 0 && ctx.session.activity()?.iter().any(|a| i64::from(a.number) == raw_object),
         _ => {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid statistics kind: \"{kind}\"")));
         }
@@ -224,4 +226,47 @@ pub(super) fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> 
         }
     }
     Ok(void())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{ActivityRow, SessionInfo};
+    use crate::testing;
+    use pgarbor_common::relstats::StatsStore;
+    use pgarbor_common::BranchId;
+    use pgarbor_types::catalog_data::procs_named;
+    use pgarbor_types::IoConfig;
+    use std::sync::Arc;
+
+    struct StatsTestSession {
+        stats: TxnStats,
+        activity: Vec<ActivityRow>,
+    }
+
+    impl SessionInfo for StatsTestSession {
+        fn settings(&self) -> Result<Vec<crate::session::SettingRow>> { Ok(Vec::new()) }
+        fn sequence_state(&self, _oid: Oid) -> Result<Option<crate::session::SequenceStateRow>> { Ok(None) }
+        fn statistics(&self) -> Option<&TxnStats> { Some(&self.stats) }
+        fn activity(&self) -> Result<Vec<ActivityRow>> { Ok(self.activity.clone()) }
+    }
+
+    #[test]
+    fn have_stats_backend_matches_proc_number_with_invalid_oid() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let io = IoConfig::default();
+        let store = Arc::new(StatsStore::default());
+        let session = StatsTestSession {
+            stats: TxnStats::new(store, (BranchId([0; 16]), env.database())),
+            activity: vec![ActivityRow { number: 3, pid: 4242, ..ActivityRow::default() }],
+        };
+        let ctx = CatalogCallCtx { env: &env, session: &session, io_config: &io };
+        let p = procs_named("pg_stat_have_stats").next().expect("pg_stat_have_stats");
+        let check = |db: Oid, obj: i64| call(&ctx, p, &[Datum::text("backend"), Datum::Oid(db), Datum::Int8(obj)]);
+        assert!(matches!(check(0, 3)?, Datum::Bool(true)));
+        assert!(matches!(check(env.database(), 3)?, Datum::Bool(false)));
+        assert!(matches!(check(0, 4242)?, Datum::Bool(false)));
+        assert!(matches!(check(0, -1)?, Datum::Bool(false)));
+        Ok(())
+    }
 }

@@ -31,8 +31,8 @@ use crate::ddl::contrib::CONTROLS;
 use crate::acl::RoleGraph;
 use crate::vrel::runtime::{may_read_stats, HIDDEN_QUERY, PRIVATE_ACTIVITY};
 use crate::session::{
-    ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SessionInfo,
-    SettingRow,
+    ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow,
+    ReplicationSlotRow, SessionInfo, SettingRow,
 };
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
@@ -309,14 +309,14 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
             let abbrevs = tz::default_abbrevs_at(timezone_clock(ctx.session)?)?;
             Ok(abbrevs.iter().map(|z| zone_record(None, z)).collect())
         }
+        "pg_get_replication_slots" => Ok(ctx.session.replication_slots()?.into_iter().map(replication_slot_record).collect()),
+        "pg_get_wal_resource_managers" => Ok(wal_resource_manager_records()),
         "pg_get_loaded_modules"
         | "pg_get_aios"
         | "pg_get_backend_memory_contexts"
         | "pg_get_shmem_allocations"
         | "pg_get_wait_events"
-        | "pg_get_replication_slots"
-        | "pg_get_multixact_members"
-        | "pg_get_wal_resource_managers" => Err(PgError::unimplemented("CAT-48", proc.name)),
+        | "pg_get_multixact_members" => Err(PgError::unimplemented("CAT-48", proc.name)),
         // PG: pg_numa_init() fails without libnuma, and the function raises elog(ERROR) before any row.
         "pg_get_shmem_allocations_numa" => Err(PgError::internal(crate::vrel::shmem::NUMA_UNAVAILABLE)),
         other => Err(PgError::internal(format!("function {other} is not a set-returning session function"))),
@@ -411,6 +411,30 @@ fn setting_record(s: SettingRow) -> Datum {
         opt_i32(s.sourceline),
         Datum::Bool(s.pending_restart),
     ])
+}
+
+fn replication_slot_record(s: ReplicationSlotRow) -> Datum {
+    Datum::record(vec![
+        Datum::Text(s.slot_name), opt_text(s.plugin), Datum::Text(s.slot_type), opt_oid(s.datoid),
+        Datum::Bool(s.temporary), Datum::Bool(s.active), opt_i32(s.active_pid), opt_xid(s.xmin), opt_xid(s.catalog_xmin),
+        opt_i64(s.restart_lsn.map(|v| v as i64)), opt_i64(s.confirmed_flush_lsn.map(|v| v as i64)),
+        Datum::Text(s.wal_status), opt_i64(s.safe_wal_size), Datum::Bool(s.two_phase),
+        opt_i64(s.two_phase_at.map(|v| v as i64)), opt_ts(s.inactive_since), Datum::Bool(s.conflicting),
+        opt_text(s.invalidation_reason), Datum::Bool(s.failover), Datum::Bool(s.synced),
+    ])
+}
+
+/// Built-in WAL resource managers matching PG 18.7 `src/include/access/rmgrlist.h`.
+const WAL_RESOURCE_MANAGERS: &[&str] = &[
+    "XLOG", "Transaction", "Storage", "CLOG", "Database", "Tablespace", "MultiXact", "RelMap",
+    "Standby", "Heap2", "Heap", "Btree", "Hash", "Gin", "Gist", "Sequence", "SPGist", "BRIN",
+    "CommitTs", "ReplicationOrigin", "Generic", "LogicalMessage",
+];
+
+fn wal_resource_manager_records() -> Vec<Datum> {
+    WAL_RESOURCE_MANAGERS.iter().enumerate()
+        .map(|(id, name)| Datum::record(vec![Datum::Int4(id as i32), Datum::text(*name), Datum::Bool(true)]))
+        .collect()
 }
 
 fn lock_record(l: &LockRow) -> Datum {
@@ -743,6 +767,20 @@ mod tests {
         let c = ctx(&env, &session, &io);
         let err = call_set(&c, proc_named("pg_get_aios"), &[]).err().expect("pg_get_aios is unsupported");
         assert!(err.is_unimplemented());
+        Ok(())
+    }
+
+    #[test]
+    fn replication_slots_and_wal_resource_managers_shape() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let io = IoConfig::default();
+        let session = TestSession::default();
+        let c = ctx(&env, &session, &io);
+        assert!(call_set(&c, proc_named("pg_get_replication_slots"), &[])?.is_empty());
+        let rm = call_set(&c, proc_named("pg_get_wal_resource_managers"), &[])?;
+        assert_eq!(rm.len(), 22);
+        assert!(matches!(&rm[0], Datum::Record(f) if f.len() == 3 && matches!(&f[0], Datum::Int4(0)) && f[1].as_str() == Some("XLOG") && matches!(&f[2], Datum::Bool(true))));
+        assert!(matches!(&rm[21], Datum::Record(f) if matches!(&f[0], Datum::Int4(21)) && f[1].as_str() == Some("LogicalMessage")));
         Ok(())
     }
 }

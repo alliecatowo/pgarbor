@@ -471,6 +471,29 @@ define_vrel!(
 });
 
 
+define_vrel!(
+    /// Producer for `pg_replication_slots` (PG 18.7 21-column set).
+    pub PgReplicationSlots => relid::PG_REPLICATION_SLOTS; scan(self, ctx, _req) {
+        let schema = self.schema()?;
+        let snap = ctx.env.snapshot();
+        ctx.session.replication_slots()?.iter().map(|s| {
+            let db = s.datoid.and_then(|o| snap.database(o)).map(|d| d.name.as_str());
+            let mut b = RowBuilder::new(schema);
+            b.set("slot_name", d::text(&s.slot_name)).set("plugin", d::opt_text(s.plugin.as_deref()))
+                .set("slot_type", d::text(&s.slot_type)).set("datoid", d::opt_oid(s.datoid)).set("database", d::opt_text(db))
+                .set("temporary", d::bool_(s.temporary)).set("active", d::bool_(s.active)).set("active_pid", d::opt_int4(s.active_pid))
+                .set("xmin", opt_xid(s.xmin)).set("catalog_xmin", opt_xid(s.catalog_xmin))
+                .set("restart_lsn", d::opt_int8(s.restart_lsn.map(|v| v as i64)))
+                .set("confirmed_flush_lsn", d::opt_int8(s.confirmed_flush_lsn.map(|v| v as i64)))
+                .set("wal_status", d::text(&s.wal_status)).set("safe_wal_size", d::opt_int8(s.safe_wal_size))
+                .set("two_phase", d::bool_(s.two_phase)).set("two_phase_at", d::opt_int8(s.two_phase_at.map(|v| v as i64)))
+                .set("inactive_since", d::opt_tstz(s.inactive_since)).set("conflicting", d::bool_(s.conflicting))
+                .set("invalidation_reason", d::opt_text(s.invalidation_reason.as_deref()))
+                .set("failover", d::bool_(s.failover)).set("synced", d::bool_(s.synced));
+            b.finish()
+        }).collect()
+});
+
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &PgSettings,
@@ -484,6 +507,7 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &PgHbaFileRules,
     &PgReplicationOrigin,
     &PgReplicationOriginStatus,
+    &PgReplicationSlots,
     &PgStatSsl,
     &PgStatGssapi,
     &PgTimezoneNames,
@@ -545,9 +569,11 @@ mod tests {
         locks: Vec<LockRow>,
         prepared: Vec<PreparedStatementRow>,
         cursors: Vec<CursorRow>,
+        slots: Vec<crate::session::ReplicationSlotRow>,
     }
 
     impl SessionInfo for FixedSession {
+        fn replication_slots(&self) -> Result<Vec<crate::session::ReplicationSlotRow>> { Ok(self.slots.clone()) }
         fn settings(&self) -> Result<Vec<SettingRow>> {
             Ok(self.settings.clone())
         }
@@ -740,6 +766,28 @@ mod tests {
         assert!(matches!(&tls_rows[0][5], Datum::Text(v) if v == "/CN=alice"));
         assert!(matches!(&tls_rows[0][6], Datum::Numeric(_)));
         assert!(matches!(&tls_rows[0][7], Datum::Text(v) if v == "/CN=test-ca"));
+        Ok(())
+    }
+
+    #[test]
+    fn replication_slots_emits_all_21_columns() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let io = pgarbor_types::IoConfig::default();
+        let session = FixedSession {
+            slots: vec![crate::session::ReplicationSlotRow {
+                slot_name: "s1".into(), plugin: Some("pgoutput".into()), slot_type: "logical".into(),
+                datoid: Some(5), temporary: false, active: true, active_pid: Some(7), xmin: None, catalog_xmin: Some(9),
+                restart_lsn: Some(16), confirmed_flush_lsn: Some(32), wal_status: "reserved".into(), safe_wal_size: Some(64),
+                two_phase: false, two_phase_at: None, inactive_since: None, conflicting: false, invalidation_reason: None,
+                failover: false, synced: false,
+            }],
+            ..FixedSession::default()
+        };
+        let rows = PgReplicationSlots.scan(&ctx(&env, &session, &io), &ScanRequest::all())?;
+        assert_eq!((rows.len(), rows[0].len()), (1, 21));
+        assert!(matches!(&rows[0][0], Datum::Text(n) if n == "s1"));
+        assert!(matches!(&rows[0][4], Datum::Text(n) if n == "postgres"));
+        assert!(matches!(&rows[0][10], Datum::Int8(16)));
         Ok(())
     }
 }
