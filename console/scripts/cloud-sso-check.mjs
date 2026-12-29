@@ -294,6 +294,15 @@ try {
       /Wrong workplace/,
     );
     const id = randomUUID();
+    db.prepare("INSERT INTO team_sso(org,id) VALUES(?,?)").run(
+      tenants[0].org,
+      randomUUID(),
+    );
+    assert.equal(add.run(randomUUID(), "forest", tenants[0].org).changes, 0);
+    assert.equal(
+      add.run(randomUUID(), forest.owner, tenants[0].org).changes,
+      0,
+    );
     add.run(id, studio.owner, tenants[0].org);
     assert.equal(
       (await studio.send("/teams", { action: "accept", target: id })).status,

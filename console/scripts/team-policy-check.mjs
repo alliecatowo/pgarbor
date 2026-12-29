@@ -25,6 +25,8 @@ const send = (actor, action, body = {}) =>
         }),
       },
     },
+    undefined,
+    actor + "-session",
   );
 const check = async (status, ...args) =>
   assert.equal((await send(...args)).status, status);
@@ -332,7 +334,53 @@ assert.equal((await list("bob")).members.length, 1);
 console.log(
   "Organization offboarding, independent grants, editor and review revocation, security history and stale re-invitation passed",
 );
+const requireSSO = { target, password: "valid" };
+await check(409, "alice", "require-sso", requireSSO); // No active session
+db.exec(`INSERT INTO session(id,expiresAt,token,createdAt,updatedAt,userId)
+SELECT id||'-session',4102444800000,id,0,0,id FROM user`);
+await check(409, "alice", "require-sso", requireSSO); // Pending invitations
+for (const member of (await list("alice")).members) {
+  assert.equal(member.workProfile, 0);
+  await check(204, member.recipient, "accept", { target: member.id });
+}
+await check(409, "alice", "require-sso", requireSSO); // Accepted memberships
+for (const member of (await list("alice")).members)
+  await check(204, "alice", "remove", { target: member.id });
+await check(409, "eve", "require-sso", requireSSO);
+await check(403, "alice", "require-sso", { ...requireSSO, password: "wrong" });
+await check(204, "alice", "require-sso", requireSSO);
+await check(409, "alice", "require-sso", requireSSO);
+const rule = (await list("alice")).org.ssoRule;
+assert.ok(rule);
+assert.equal((await list("eve")).org.ssoRule, null);
+const refused = await invite();
+await check(409, "alice", "invite", refused);
+await check(204, "eve", "invite", {
+  ...refused,
+  target: (await list("eve")).teams[0].id,
+});
+const allow = { ...requireSSO, rule };
+await check(409, "eve", "allow-personal", allow);
+await check(403, "alice", "allow-personal", { ...allow, password: "wrong" });
+await check(204, "alice", "allow-personal", allow);
+await check(204, "alice", "require-sso", requireSSO);
+await check(409, "alice", "allow-personal", allow);
+assert.equal(
+  db
+    .prepare(
+      "SELECT count(*) n FROM security_event WHERE owner='alice' AND ref=? AND area='Sharing'",
+    )
+    .get(rule.slice(0, 8)).n,
+  2,
+);
+await check(204, "eve", "remove", {
+  target: (await list("bob")).members[0].id,
+});
 db.exec("DELETE FROM user WHERE id='alice'");
+assert.equal(db.prepare("SELECT count(*) n FROM team_sso").get().n, 0);
+console.log(
+  "SSO policy checked pending and accepted members, independent tenants, stale reversal, audit and cleanup",
+);
 assert.deepEqual((await list("bob")).members, []);
 assert.equal(db.prepare("SELECT owner FROM workspace").get().owner, "bob");
 console.log(

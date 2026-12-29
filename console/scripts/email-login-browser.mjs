@@ -91,6 +91,7 @@ try {
     ["cloud-recovery-check.mjs", "--app"],
     ["cloud-teams-check.mjs", "--reviews"],
     ["cloud-teams-check.mjs", "--editing"],
+    ["cloud-teams-check.mjs", "--sso"],
     ["cloud-metrics-check.mjs"],
     ["cloud-onboarding.mjs"],
   ]) {

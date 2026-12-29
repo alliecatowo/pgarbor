@@ -72,6 +72,10 @@ Use `mise exec -- node console/scripts/cloud-teams-check.mjs http://localhost:81
 
 ## Hosted organization SSO
 
+Apply migration 0033 before the gateway and console. Existing organizations continue accepting personal invitations until their owner [requires SSO for teams](../../site/content/docs/platform.md#require-sso-for-teams). The database serializes policy activation with invitation creation. All accepted and pending members must have an organization-bound work profile. The owner retains a separate personal account. Keep the migration on rollback so the database continues rejecting personal invitations even on older gateways. Restore the current gateway before changing a policy.
+
+Provider configuration is independent of this rule. Removing a provider prevents work sessions from passing the gateway check and leaves the rule active. Restoring the original binding can restore access to retained memberships. Remove memberships when deprovisioning a user.
+
 Apply migration 0008 and deploy the Worker and site first. Confirm the organization ID and authorization to configure its issuer with the organization owner. Restrict the confidential OIDC client to intended employees at the provider. Require verified email, MFA and authorization code flow with S256 PKCE and client_secret_post. The provider must publish its discovery document under the issuer and use HTTPS endpoints on the same origin. The ID token must include a stable subject, email and boolean `email_verified: true`. Register a distinct client per organization with the exact redirect URI, for example `https://pgarbor.vercel.app/api/free/callback/sso-orchard`.
 
 Keep the complete JSON array in the operator’s secret manager. The sign-in code is the slug, 3–32 lowercase letters and internal hyphens. Each organization and slug may appear once. This example uses placeholders.

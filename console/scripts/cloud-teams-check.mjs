@@ -106,7 +106,37 @@ try {
   expect((await b.post(share)).status()).toBe(409);
   await a.click("Refresh teams");
   await a.page.getByText("Share Orchard", { exact: true }).click();
-  if (process.argv.includes("--reviews")) {
+  if (process.argv.includes("--sso")) {
+    await a.page.keyboard.press("Escape");
+    await a.click("Organizations & teams");
+    await a.page.getByText("Organization SSO", { exact: true }).click();
+    await expect(a.page.getByText(/Personal accounts .1./)).toBeVisible();
+    await expect(a.page.getByLabel("Owner password for SSO")).toHaveCount(0);
+    await a.page.getByText("People & access (1)", { exact: true }).click();
+    await expect(
+      a.page.getByText("Personal account", { exact: true }),
+    ).toBeVisible();
+    await a.click("Remove from all teams");
+    const policy = async (label) => {
+      await a.page.getByLabel("Owner password for SSO").fill(password);
+      await a.click(label);
+    };
+    await policy("Require SSO for teams");
+    await expect(a.page.getByText("Required for teams")).toBeVisible();
+    const invitation = {
+      action: "invite",
+      target: teams[0].id,
+      code: (await (await b.post({ action: "code" })).json()).code,
+    };
+    expect((await a.post(invitation)).status()).toBe(409);
+    expect((await b.list()).members).toEqual([]);
+    await policy("Allow personal invitations");
+    await expect(a.page.getByText("Required for teams")).toHaveCount(0);
+    expect((await a.post(invitation)).status()).toBe(204);
+    console.log(
+      "Mobile SSO policy blocked personal invitations and preserved unused codes",
+    );
+  } else if (process.argv.includes("--reviews")) {
     await a.page.keyboard.press("Escape");
     await a.click("Database previews");
     await a.page.getByLabel("Preview name").fill("checkout");
