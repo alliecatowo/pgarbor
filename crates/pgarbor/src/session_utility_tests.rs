@@ -359,3 +359,76 @@ fn do_block_discard_sequences_preserves_pending_durability() -> Result<()> {
     }
     Ok(())
 }
+
+fn identity_pair(s: &mut Session) -> Result<(String, String)> {
+    let out = s.simple_query("SELECT session_user::text, current_user::text")?;
+    match out.first().map(|o| &o.result) {
+        Some(StatementResult::Rows { rows, .. }) => match rows.first().map(Vec::as_slice) {
+            Some([Datum::Text(su), Datum::Text(cu)]) => Ok((su.clone(), cu.clone())),
+            other => panic!("expected (session_user, current_user) text row, got {other:?}"),
+        },
+        _ => panic!("expected rows from identity query"),
+    }
+}
+
+#[test]
+fn do_block_session_authorization_lifecycle() -> Result<()> {
+    let db = Database::in_memory()?;
+    let mut s = db.session("main", SessionOptions::default())?;
+    s.simple_query("CREATE ROLE u1 LOGIN; CREATE ROLE u2 LOGIN;")?;
+
+    // SET SESSION AUTHORIZATION persists across DO completion.
+    s.simple_query("DO $$ BEGIN SET SESSION AUTHORIZATION u1; END $$;")?;
+    assert_eq!(identity_pair(&mut s)?, ("u1".into(), "u1".into()));
+
+    // Superuser authenticated session can still switch after SET SESSION AUTHORIZATION u1,
+    // and SET LOCAL SESSION AUTHORIZATION reverts at statement commit.
+    s.simple_query(
+        "DO $$ \
+         DECLARE su text; cu text; \
+         BEGIN \
+             SET LOCAL SESSION AUTHORIZATION u2; \
+             SELECT session_user, current_user INTO su, cu; \
+             IF su <> 'u2' OR cu <> 'u2' THEN RAISE EXCEPTION 'local failed: %, %', su, cu; END IF; \
+         END $$;",
+    )?;
+    assert_eq!(identity_pair(&mut s)?, ("u1".into(), "u1".into()));
+
+    // Nested subtransaction rollback restores session_user and current_user.
+    s.simple_query(
+        "DO $$ \
+         BEGIN \
+             BEGIN \
+                 SET SESSION AUTHORIZATION u2; \
+                 RAISE EXCEPTION 'rollback auth'; \
+             EXCEPTION WHEN others THEN \
+                 NULL; \
+             END; \
+         END $$;",
+    )?;
+    assert_eq!(identity_pair(&mut s)?, ("u1".into(), "u1".into()));
+
+    // set_config('session_authorization', ...) and RESET SESSION AUTHORIZATION.
+    s.simple_query("SELECT set_config('session_authorization', 'u2', false);")?;
+    assert_eq!(identity_pair(&mut s)?, ("u2".into(), "u2".into()));
+    s.simple_query("DO $$ BEGIN RESET SESSION AUTHORIZATION; END $$;")?;
+    assert_eq!(identity_pair(&mut s)?, ("postgres".into(), "postgres".into()));
+
+    // SECURITY DEFINER function rejects SET SESSION AUTHORIZATION with 42501.
+    s.simple_query(
+        "CREATE FUNCTION f_secdef_auth() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ \
+         BEGIN SET SESSION AUTHORIZATION u1; END $$;",
+    )?;
+    let err = s.simple_query("SELECT f_secdef_auth()").expect_err("SECURITY DEFINER must reject 42501");
+    assert_eq!(err.sqlstate.code(), "42501");
+
+    // Non-superuser login denied 42501 for another role, allowed for self and RESET.
+    let mut u1 = db.session("main", SessionOptions { user: "u1".into(), ..SessionOptions::default() })?;
+    let err = u1
+        .simple_query("DO $$ BEGIN SET SESSION AUTHORIZATION u2; END $$;")
+        .expect_err("non-superuser must be denied 42501");
+    assert_eq!(err.sqlstate.code(), "42501");
+    u1.simple_query("DO $$ BEGIN SET SESSION AUTHORIZATION u1; RESET SESSION AUTHORIZATION; END $$;")?;
+    assert_eq!(identity_pair(&mut u1)?, ("u1".into(), "u1".into()));
+    Ok(())
+}

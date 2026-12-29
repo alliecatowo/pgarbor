@@ -1167,6 +1167,7 @@ impl Session {
                     }
                 }))
             });
+            listen.borrow_mut().begin_level(None);
             let outcome = f(&mut cx);
             drop(plpgsql_guard);
             drop(waiting);
@@ -1174,10 +1175,11 @@ impl Session {
                 Ok(_) => cx.stmt.deferred.release_level(level),
                 Err(_) => cx.stmt.deferred.rollback_level(level),
             }
-            let abandoned = matches!(&outcome, Err(e) if is_catalog_retry(e)) && !cx.stmt.ended_transaction;
+            let ended_transaction = cx.stmt.ended_transaction;
+            let abandoned = matches!(&outcome, Err(e) if is_catalog_retry(e)) && !ended_transaction;
             let ended = pgarbor_exec::restart::end(&mut cx, attempt, abandoned);
             std::mem::swap(&mut cx.stmt.deferred, deferred);
-            *mid_statement_commit |= cx.stmt.ended_transaction;
+            *mid_statement_commit |= ended_transaction;
             let mut notices = cx.se.take_notices();
             let catalog_changed = cx.stmt.catalog_changed;
             let new_env = if catalog_changed { Some(cx.se.env.clone()) } else { None };
@@ -1188,6 +1190,12 @@ impl Session {
                 }
             }
             drop(cx);
+            if !ended_transaction {
+                if abandoned {
+                    listen.borrow_mut().rollback_level(None);
+                }
+                listen.borrow_mut().release_level(None);
+            }
             match abandoned {
                 true => {
                     *notices_sent += ahead.sent.get();
