@@ -21,8 +21,10 @@ param(
             $env:PGARBOR_INSTALL_DIR
         } elseif ($env:LOCALAPPDATA) {
             Join-Path $env:LOCALAPPDATA "Programs\pgarbor\bin"
-        } else {
+        } elseif ($HOME) {
             Join-Path $HOME ".local/bin"
+        } else {
+            ""
         }
     ),
     [string]$Repo = $(if ($env:PGARBOR_REPO) { $env:PGARBOR_REPO } else { "alliecatowo/pgarbor" }),
@@ -36,6 +38,10 @@ $ErrorActionPreference = "Stop"
 # Ensure TLS 1.2 on Windows PowerShell 5.1.
 if ($PSVersionTable.PSVersion.Major -lt 6) {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+}
+
+if (-not $InstallDir) {
+    throw "Could not determine install directory; specify -InstallDir or PGARBOR_INSTALL_DIR"
 }
 
 if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
@@ -153,18 +159,46 @@ try {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
     $destPath = Join-Path $InstallDir "pgarbor.exe"
-    Copy-Item -LiteralPath $binary.FullName -Destination $destPath -Force
+    $tmpDest = Join-Path $InstallDir (".pgarbor.exe.tmp." + [Guid]::NewGuid().ToString("N"))
+    try {
+        Copy-Item -LiteralPath $binary.FullName -Destination $tmpDest -Force
+        Move-Item -LiteralPath $tmpDest -Destination $destPath -Force
+    } finally {
+        if (Test-Path -LiteralPath $tmpDest) {
+            Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
+        }
+    }
     Write-Host "Installed PGArbor to $destPath"
 
     if (-not $NoPathUpdate) {
-        $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-        $entries = @()
-        if ($userPath) { $entries = $userPath.Split(";") | Where-Object { $_ } }
-        $alreadyPresent = $entries | Where-Object { $_.TrimEnd("\") -ieq $InstallDir.TrimEnd("\") }
-        if (-not $alreadyPresent) {
-            $newPath = (@($entries) + $InstallDir) -join ";"
-            [Environment]::SetEnvironmentVariable("Path", $newPath, "User")
-            Write-Host "Added $InstallDir to your User PATH (restart your terminal to pick it up)."
+        $regKey = $null
+        try {
+            $regKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+            if (-not $regKey) {
+                $regKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+            }
+            $valueKind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+            $rawPath = ""
+            if ($regKey.GetValueNames() -contains "Path") {
+                $valueKind = $regKey.GetValueKind("Path")
+                $rawObj = $regKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                if ($null -ne $rawObj) { $rawPath = [string]$rawObj }
+            }
+            $entries = @()
+            if ($rawPath) { $entries = @($rawPath.Split(";") | Where-Object { $_ }) }
+            $targetNorm = [Environment]::ExpandEnvironmentVariables($InstallDir).TrimEnd("\")
+            $alreadyPresent = $entries | Where-Object {
+                $rawNorm = $_.TrimEnd("\")
+                $expNorm = [Environment]::ExpandEnvironmentVariables($_).TrimEnd("\")
+                ($rawNorm -ieq $InstallDir.TrimEnd("\")) -or ($expNorm -ieq $targetNorm)
+            }
+            if (-not $alreadyPresent) {
+                $newPath = (@($entries) + $InstallDir) -join ";"
+                $regKey.SetValue("Path", $newPath, $valueKind)
+                Write-Host "Added $InstallDir to your User PATH (restart your terminal to pick it up)."
+            }
+        } finally {
+            if ($regKey) { $regKey.Dispose() }
         }
     }
 } finally {
