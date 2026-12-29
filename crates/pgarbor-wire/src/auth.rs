@@ -161,24 +161,6 @@ pub fn authenticate(
 ) -> WireResult<()> {
     let encrypted = matches!(io.reader.stream(), crate::transport::Stream::Tls { .. });
     let is_replication = startup.replication != crate::repl_proto::ReplicationMode::False;
-    let (policy, client) = if let Some(hba_lock) = &shared.config.hba {
-        let selected = hba_lock
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .select(io.peer(), encrypted, &startup.database, &startup.user, is_replication);
-        match selected {
-            Ok(selected) => selected,
-            Err(error) => return send_fatal(io, error),
-        }
-    } else {
-        (shared.config.auth, shared.config.tls_identity.as_ref().and_then(|identity| identity.client_policy()))
-    };
-    if (policy == AuthPolicy::Cert && client != Some(crate::tls::ClientCert::VerifyFull))
-        || client.is_some_and(|policy| !crate::tls::permits_role(io.reader.stream(), policy, &startup.user))
-    {
-        return send_fatal(io, PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
-            format!("certificate authentication failed for user \"{}\"", startup.user)));
-    }
     // Authenticate against the routed branch when it already exists; fall back to the server's
     // base branch otherwise so unauthenticated peers cannot enumerate or create branches.
     let auth_branch = match startup.requested_branch.as_deref() {
@@ -189,6 +171,53 @@ pub fn authenticate(
         },
         None => shared.config.branch_ref(),
     };
+    let (policy, client, cert_map) = if let Some(hba_lock) = &shared.config.hba {
+        let rules = hba_lock.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let role_groups = if rules.has_group_selectors() {
+            load_role_membership(shared, &auth_branch, &startup.user)
+        } else {
+            None
+        };
+        let selected = rules.select_match(
+            io.peer(),
+            encrypted,
+            &startup.database,
+            &startup.user,
+            is_replication,
+            |group| role_groups.as_ref().is_some_and(|g| g.is_member_of(group)),
+        );
+        match selected {
+            Ok(sel) => {
+                let map = sel.map.map(|name| (rules.ident_maps().cloned(), name));
+                (sel.policy, sel.client, map)
+            }
+            Err(error) => return send_fatal(io, error),
+        }
+    } else {
+        (
+            shared.config.auth,
+            shared.config.tls_identity.as_ref().and_then(|identity| identity.client_policy()),
+            None,
+        )
+    };
+    if policy == AuthPolicy::Cert && client != Some(crate::tls::ClientCert::VerifyFull) {
+        return send_fatal(io, PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+            format!("certificate authentication failed for user \"{}\"", startup.user)));
+    }
+    if let Some(client_policy) = client {
+        let permitted = match (&cert_map, client_policy) {
+            (Some((maps, map_name)), crate::tls::ClientCert::VerifyFull) => {
+                extract_client_cn(io.reader.stream())
+                    .zip(maps.as_ref())
+                    .is_some_and(|(cn, maps)| maps.allows(map_name, &cn, &startup.user))
+            }
+            _ => crate::tls::permits_role(io.reader.stream(), client_policy, &startup.user),
+        };
+        if !permitted {
+            return send_fatal(io, PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+                format!("certificate authentication failed for user \"{}\"", startup.user)));
+        }
+    }
     let role = match shared.db.role_auth_on(&auth_branch, &startup.user) {
         Ok(r) => r,
         Err(e) => return send_fatal(io, e),
@@ -282,6 +311,61 @@ pub fn authenticate(
         Ok(true) => io.send_flush(&Backend::AuthenticationOk),
         Ok(false) => send_fatal(io, password_failure(&startup.user)),
     }
+}
+
+struct RoleMembership {
+    snapshot: pgarbor_catalog::snapshot::CatalogSnapshot,
+    graph: pgarbor_catalog::acl::RoleGraph,
+    user_oid: pgarbor_common::Oid,
+}
+
+impl RoleMembership {
+    fn is_member_of(&self, group_name: &str) -> bool {
+        let Some(group) = self.snapshot.role_by_name(group_name) else {
+            return false;
+        };
+        self.graph.is_member_of_role(self.user_oid, group.oid).unwrap_or(false)
+    }
+}
+
+fn load_role_membership(
+    shared: &Shared,
+    branch: &pgarbor::BranchRef,
+    user: &str,
+) -> Option<RoleMembership> {
+    const POSTGRES_DB_OID: pgarbor_common::Oid = 5;
+    let engine = shared.db.engine();
+    let rec = engine.branches().get(branch).ok()?;
+    let head = engine.branch_head(&rec.id, POSTGRES_DB_OID).ok()?;
+    if !pgarbor_catalog::persist::is_bootstrapped(&head.tree).ok()? {
+        return None;
+    }
+    let data = pgarbor_catalog::persist::load_data(&head.tree).ok()?;
+    let snapshot = pgarbor_catalog::snapshot::CatalogSnapshot::build(
+        pgarbor_catalog::persist::CatalogVersion::ZERO,
+        data,
+    )
+    .ok()?;
+    let user_oid = snapshot.role_by_name(user)?.oid;
+    let graph = pgarbor_catalog::acl::RoleGraph::build(&snapshot, POSTGRES_DB_OID).ok()?;
+    Some(RoleMembership { snapshot, graph, user_oid })
+}
+
+fn extract_client_cn(stream: &crate::transport::Stream) -> Option<String> {
+    let crate::transport::Stream::Tls { state, .. } = stream else {
+        return None;
+    };
+    let session = state.lock().ok()?;
+    let leaf = session.peer_certificates().and_then(|chain| chain.first())?;
+    let ([], cert) = x509_parser::parse_x509_certificate(leaf.as_ref()).ok()? else {
+        return None;
+    };
+    let mut names = cert.subject().iter_common_name();
+    let cn = names.next().and_then(|attr| attr.as_str().ok())?;
+    if cn.is_empty() || names.next().is_some() {
+        return None;
+    }
+    Some(cn.to_owned())
 }
 
 fn valid_md5_verifier(s: &str) -> bool {
@@ -381,5 +465,30 @@ mod tests {
             WireError::Pg(pg) => assert_eq!(pg.sqlstate.code(), "57014"),
             other => panic!("expected 57014 timeout error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn load_role_membership_resolves_transitive_groups() {
+        let db = pgarbor::Database::in_memory().expect("db");
+        {
+            let mut s = db.session("main", Default::default()).expect("seed session");
+            s.simple_query(
+                "CREATE ROLE base_grp; \
+                 CREATE ROLE mid_grp IN ROLE base_grp; \
+                 CREATE ROLE alice LOGIN IN ROLE mid_grp; \
+                 CREATE ROLE bob LOGIN;",
+            )
+            .expect("create roles");
+            s.close();
+        }
+        let shared = crate::shared::Shared::new(db, crate::config::ServerConfig::loopback("main"));
+        let branch = shared.config.branch_ref();
+        let alice = load_role_membership(&shared, &branch, "alice").expect("alice membership");
+        assert!(alice.is_member_of("mid_grp"));
+        assert!(alice.is_member_of("base_grp"));
+        assert!(!alice.is_member_of("nonexistent"));
+        let bob = load_role_membership(&shared, &branch, "bob").expect("bob membership");
+        assert!(!bob.is_member_of("base_grp"));
+        assert!(load_role_membership(&shared, &branch, "no_such_user").is_none());
     }
 }
