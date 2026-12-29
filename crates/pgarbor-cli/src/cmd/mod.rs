@@ -30,6 +30,7 @@ pub mod open;
 pub mod postgres_front;
 pub mod promote;
 pub mod pull;
+pub mod replicate;
 pub mod restore;
 pub mod run;
 pub mod serve;
