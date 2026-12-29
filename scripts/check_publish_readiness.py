@@ -31,6 +31,7 @@ EXPECTED_WORKFLOW_JOBS = (
     "validate",
     "ghcr-dropin",
     "github-npm",
+    "verify-github-npm",
     "pypi",
     "npmjs",
     "cargo-archives",
