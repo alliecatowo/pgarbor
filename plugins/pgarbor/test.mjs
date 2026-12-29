@@ -1,6 +1,6 @@
 import {checkComparisons} from './compare-test.mjs';
 import {execFileSync,spawn} from 'node:child_process';
-import {chmodSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {chmodSync,mkdirSync,mkdtempSync,readFileSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -182,6 +182,20 @@ for await (const line of createInterface({input: process.stdin})) {
       env:{...process.env, HOME:bigHome, USERPROFILE:bigHome, PGARBOR_AGENT_DB:'', PGARBOR_BIN:noisyBin},
     }).trim();
     assert.equal(JSON.parse(bigCfgOut).result?.isError,true);
+
+    // 7. Symlinked ~/.pgarbor/agent-db config is rejected safely.
+    const symHome=join(mockDir,'symhome');
+    mkdirSync(join(symHome,'.pgarbor'),{recursive:true});
+    const realCfg=join(mockDir,'real-agent-db');
+    writeFileSync(realCfg,mockDb + '\n');
+    symlinkSync(realCfg,join(symHome,'.pgarbor','agent-db'));
+    const symCfgOut=execFileSync(process.execPath,[serverPath],{
+      input:JSON.stringify({jsonrpc:'2.0', id:1, method:'tools/call', params:{name:'branches', arguments:{}}})+'\n',
+      encoding:'utf8',
+      timeout:10000,
+      env:{...process.env, HOME:symHome, USERPROFILE:symHome, PGARBOR_AGENT_DB:'', PGARBOR_BIN:noisyBin},
+    }).trim();
+    assert.equal(JSON.parse(symCfgOut).result?.isError,true);
   } finally {
     rmSync(mockDir,{recursive:true,force:true});
   }

@@ -400,7 +400,7 @@ fn is_table_list_end(tok: &Tok) -> bool {
             "WHERE" | "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "CROSS" | "NATURAL"
             | "GROUP" | "ORDER" | "HAVING" | "LIMIT" | "OFFSET" | "FETCH" | "UNION"
             | "INTERSECT" | "EXCEPT" | "WINDOW" | "FOR" | "ON" | "USING" | "SET"
-            | "RETURNING" | "INTO" | "VALUES" | "SELECT" | "IN" | "ACCESS" | "SHARE"
+            | "RETURNING" | "INTO" | "VALUES" | "SELECT" | "FROM" | "IN" | "ACCESS" | "SHARE"
             | "ROW" | "EXCLUSIVE" | "NOWAIT"))
 }
 
@@ -408,32 +408,44 @@ fn is_dml_or_query_verb(tok: &Tok) -> bool {
     matches!(&tok.kind, TokKind::Word(w) if matches!(w.as_str(), "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "VALUES" | "TABLE" | "MERGE" | "WITH"))
 }
 
-fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) {
-    if tokens.first().is_some_and(|t| t.is_kw("EXPLAIN")) {
-        let (mut i, mut depth, mut saw_analyze) = (1usize, 0usize, false);
-        while i < tokens.len() {
+fn explain_analyzed_body(tokens: &[Tok]) -> Option<&[Tok]> {
+    if !tokens.first().is_some_and(|t| t.is_kw("EXPLAIN")) { return None; }
+    let (mut i, mut saw_analyze) = (1usize, false);
+    if tokens.get(i).is_some_and(|t| t.kind == TokKind::LParen) {
+        let mut depth = 1usize; i += 1;
+        while i < tokens.len() && depth > 0 {
             match tokens[i].kind {
-                TokKind::LParen => depth += 1,
-                TokKind::RParen => depth = depth.saturating_sub(1),
-                _ if depth <= 1 && tokens[i].is_kw("ANALYZE") => {
-                    let off = tokens.get(i + 1).is_some_and(|t| t.is_kw("FALSE") || t.is_kw("OFF") || matches!(&t.kind, TokKind::Word(w) if w == "0"));
-                    if !off { saw_analyze = true; }
-                }
-                _ if depth == 0 && is_dml_or_query_verb(&tokens[i]) => {
-                    if saw_analyze { check_unbounded_dml_in(&tokens[i..], out); }
-                    return;
-                }
+                TokKind::LParen => depth += 1, TokKind::RParen => depth -= 1,
+                _ if depth == 1 && tokens[i].is_kw("ANALYZE") => saw_analyze |= !tokens.get(i + 1).is_some_and(|t| t.is_kw("FALSE") || t.is_kw("OFF") || matches!(&t.kind, TokKind::Word(w) if w == "0")),
                 _ => {}
             }
             i += 1;
         }
+    } else {
+        while tokens.get(i).is_some_and(|t| t.is_kw("ANALYZE") || t.is_kw("VERBOSE")) {
+            saw_analyze |= tokens[i].is_kw("ANALYZE"); i += 1;
+        }
+    }
+    if !saw_analyze { return None; }
+    let mut body = &tokens[i..];
+    while body.first().is_some_and(|t| t.kind == TokKind::LParen) && body.last().is_some_and(|t| t.kind == TokKind::RParen) {
+        let mut d = 0usize;
+        if !body.iter().enumerate().all(|(idx, t)| { match t.kind { TokKind::LParen => d += 1, TokKind::RParen => d -= 1, _ => {} } d > 0 || idx + 1 == body.len() }) { break; }
+        body = &body[1..body.len() - 1];
+    }
+    Some(body)
+}
+
+fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) {
+    if tokens.first().is_some_and(|t| t.is_kw("EXPLAIN")) {
+        if let Some(body) = explain_analyzed_body(tokens) { check_unbounded_dml_in(body, out); }
         return;
     }
     let verb_idx = main_verb_index(tokens).unwrap_or(0);
     if let Some(TokKind::Word(w)) = tokens.get(verb_idx).map(|t| &t.kind) {
-        if matches!(w.as_str(), "UPDATE" | "DELETE") && !has_top_level_kw(tokens, verb_idx + 1, "WHERE") {
-            let line = tokens.get(verb_idx).map_or(1, |t| t.line);
-            out.push((line, if w == "UPDATE" { "UPDATE" } else { "DELETE" }));
+        if matches!(w.as_str(), "UPDATE" | "DELETE" | "MERGE") && !has_top_level_kw(tokens, verb_idx + 1, "WHERE") {
+            let label = match w.as_str() { "UPDATE" => "UPDATE", "DELETE" => "DELETE", _ => "MERGE" };
+            out.push((tokens.get(verb_idx).map_or(1, |t| t.line), label));
         }
     }
     let mut i = 0usize;
@@ -479,7 +491,7 @@ fn is_non_table_on_target(tok: &Tok) -> bool {
 }
 
 fn extract_referenced_tables(tokens: &[Tok]) -> (Vec<(String, usize, usize)>, BTreeMap<String, String>) {
-    let (mut refs, mut aliases) = (Vec::new(), BTreeMap::new());
+    let (mut refs, mut aliases, mut merge_depth) = (Vec::new(), BTreeMap::new(), None::<usize>);
     let (mut paren_stack, mut after_join, mut i) = (Vec::<bool>::new(), false, 0usize);
     while i < tokens.len() {
         let tok = &tokens[i];
@@ -489,9 +501,11 @@ fn extract_referenced_tables(tokens: &[Tok]) -> (Vec<(String, usize, usize)>, BT
         }
         if tok.kind == TokKind::RParen { paren_stack.pop(); after_join = false; i += 1; continue; }
         if tok.is_kw("WHERE") || tok.is_kw("GROUP") || tok.is_kw("ORDER") || tok.is_kw("HAVING") || tok.is_kw("LIMIT") { after_join = false; }
+        if tok.is_kw("MERGE") { merge_depth = Some(paren_stack.len()); }
         let in_expr_from = paren_stack.last().copied().unwrap_or(false);
-        let is_join_cond = after_join && (tok.is_kw("ON") || tok.is_kw("USING"));
-        if is_join_cond { after_join = false; i += 1; continue; }
+        let is_merge_on = tok.is_kw("ON") && merge_depth == Some(paren_stack.len());
+        let is_join_cond = (after_join && (tok.is_kw("ON") || tok.is_kw("USING"))) || is_merge_on;
+        if is_join_cond { after_join = false; if is_merge_on { merge_depth = None; } i += 1; continue; }
         if tok.is_kw("JOIN") { after_join = true; }
         let is_on_table = tok.is_kw("ON") && !tokens.get(i + 1).is_some_and(is_non_table_on_target);
         let is_list_kw = (tok.is_kw("FROM") && !in_expr_from) || tok.is_kw("TRUNCATE") || tok.is_kw("LOCK") || tok.is_kw("TABLE") || tok.is_kw("USING") || is_on_table;
@@ -503,7 +517,8 @@ fn extract_referenced_tables(tokens: &[Tok]) -> (Vec<(String, usize, usize)>, BT
             if tokens.get(j).is_some_and(|t| t.is_kw("IF")) && tokens.get(j + 1).is_some_and(|t| t.is_kw("EXISTS")) { j += 2; }
             if tokens.get(j).is_some_and(|t| t.is_kw("IF")) && tokens.get(j + 1).is_some_and(|t| t.is_kw("NOT")) && tokens.get(j + 2).is_some_and(|t| t.is_kw("EXISTS")) { j += 3; }
             let is_action_update = tok.is_kw("UPDATE") && i > 0 && (tokens[i - 1].is_kw("ON") || tokens[i - 1].is_kw("DO") || tokens[i - 1].is_kw("FOR"));
-            let track_alias = (tok.is_kw("FROM") && !in_expr_from) || tok.is_kw("JOIN") || tok.is_kw("UPDATE") || tok.is_kw("USING");
+            let is_dml_into = tok.is_kw("INTO") && i > 0 && (tokens[i - 1].is_kw("INSERT") || tokens[i - 1].is_kw("MERGE"));
+            let track_alias = (tok.is_kw("FROM") && !in_expr_from) || tok.is_kw("JOIN") || tok.is_kw("UPDATE") || tok.is_kw("USING") || is_dml_into;
             if !is_action_update {
                 loop {
                     if tokens.get(j).is_some_and(|t| t.is_kw("ONLY")) { j += 1; }
@@ -571,18 +586,19 @@ fn dotted_ident_chain(tokens: &[Tok], pos: usize) -> Vec<String> {
 }
 
 fn match_mask_rule<'a>(chain: &[String], rules: &'a BTreeSet<String>) -> Option<&'a str> {
-    let full = chain.join(".");
     for start in 0..chain.len() {
         let suffix = chain[start..].join(".");
         if let Some(r) = rules.get(&suffix) { return Some(r.as_str()); }
     }
-    // Also match qualified rule like `users.email` against unqualified `email` only when rule has no qualifier;
-    // match `public.users.email` against `users.email`? Only exact suffix matches avoid false positives.
-    rules.iter().find(|r| r.as_str() == full.as_str()).map(String::as_str)
+    if chain.len() == 2 {
+        let tail = format!(".{}.{}", chain[0], chain[1]);
+        return rules.iter().find(|r| r.split('.').count() == 3 && r.ends_with(&tail)).map(String::as_str);
+    }
+    None
 }
 
 fn is_explainable_verb(verb: &str) -> bool {
-    matches!(verb, "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "VALUES" | "TABLE")
+    matches!(verb, "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "VALUES" | "TABLE" | "MERGE")
 }
 
 fn snippet_of(sql: &str, tokens: &[Tok]) -> String {
@@ -634,12 +650,16 @@ fn check_sql(
         if policy.block_drop && (verb == "DROP" || is_opaque) {
             push_v(&mut violations, "block_drop", format!("{verb} statement is blocked by block_drop policy"));
         }
-        if policy.block_ddl && (is_opaque || matches!(
-            verb,
+        let is_ddl_verb = |v: &str| matches!(v,
             "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" | "COMMENT" | "RENAME"
             | "REINDEX" | "CLUSTER" | "SET" | "COPY" | "VACUUM" | "ANALYZE" | "REFRESH" | "SECURITY"
-        )) {
-            push_v(&mut violations, "block_ddl", format!("DDL/opaque statement ({verb}) is blocked by policy"));
+            | "DO" | "CALL" | "PREPARE" | "EXECUTE");
+        let explain_ddl = explain_analyzed_body(stmt_tokens).and_then(|b| {
+            let vi = main_verb_index(b).unwrap_or(0);
+            match &b.get(vi)?.kind { TokKind::Word(w) if is_ddl_verb(w.as_str()) => Some(w.as_str()), _ => None }
+        });
+        if policy.block_ddl && (is_opaque || is_ddl_verb(verb) || explain_ddl.is_some()) {
+            push_v(&mut violations, "block_ddl", format!("DDL/opaque statement ({}) is blocked by policy", explain_ddl.unwrap_or(verb)));
         }
         if policy.block_unbounded_dml {
             if is_opaque {
@@ -772,13 +792,7 @@ fn check_sql(
         close_res?;
     }
 
-    Ok(GuardReport {
-        ok: violations.is_empty(),
-        statements_checked: stmts.len(),
-        violations,
-        warnings,
-        plans,
-    })
+    Ok(GuardReport { ok: violations.is_empty(), statements_checked: stmts.len(), violations, warnings, plans })
 }
 
 fn extract_plan_metrics(json_text: &str) -> Option<(f64, Option<f64>)> {
@@ -804,34 +818,15 @@ mod tests {
         assert!(r.violations.iter().all(|v| v.rule == "block_unbounded_dml"));
 
         // WHERE inside a subquery does not bound the outer DELETE.
-        let r_sub = check_sql("DELETE FROM users WHERE id IN (SELECT id FROM t);", &policy, None, None).unwrap();
-        assert!(r_sub.ok);
-        let r_cte = check_sql(
-            "WITH x AS (SELECT id FROM t WHERE active) DELETE FROM users;",
-            &policy,
-            None,
-            None,
-        )
-        .unwrap();
-        assert!(!r_cte.ok);
-        assert_eq!(r_cte.violations[0].rule, "block_unbounded_dml");
+        assert!(check_sql("DELETE FROM users WHERE id IN (SELECT id FROM t);", &policy, None, None).unwrap().ok);
+        let r_cte = check_sql("WITH x AS (SELECT id FROM t WHERE active) DELETE FROM users;", &policy, None, None).unwrap();
+        assert!(!r_cte.ok && r_cte.violations[0].rule == "block_unbounded_dml");
     }
 
     #[test]
     fn comments_and_string_literals_are_ignored() {
-        let policy = GuardPolicy {
-            block_unbounded_dml: true,
-            block_ddl: true,
-            block_truncate: true,
-            block_drop: true,
-            deny_tables: ["secrets".to_string()].into_iter().collect(),
-            ..GuardPolicy::default()
-        };
-        let sql = r#"
-            -- DROP TABLE secrets;
-            /* TRUNCATE secrets; /* nested DELETE FROM users */ */
-            SELECT 'DELETE FROM t', E'it\'s DROP TABLE secrets', $tag$TRUNCATE secrets$tag$;
-        "#;
+        let policy = GuardPolicy { block_unbounded_dml: true, block_ddl: true, block_truncate: true, block_drop: true, deny_tables: ["secrets".to_string()].into_iter().collect(), ..GuardPolicy::default() };
+        let sql = "-- DROP TABLE secrets;\n/* TRUNCATE secrets; /* nested DELETE FROM users */ */\nSELECT 'DELETE FROM t', E'it\\'s DROP TABLE secrets', $tag$TRUNCATE secrets$tag$;";
         let r = check_sql(sql, &policy, None, None).unwrap();
         assert!(r.ok, "unexpected violations: {:?}", r.violations);
         assert_eq!(r.statements_checked, 1);
@@ -839,23 +834,13 @@ mod tests {
 
     #[test]
     fn drop_truncate_ddl_and_denied_tables_fire() {
-        let policy = GuardPolicy {
-            block_ddl: true,
-            block_truncate: true,
-            block_drop: true,
-            deny_tables: ["audit_log".to_string(), "priv.secrets".to_string()].into_iter().collect(),
-            mask_columns: ["email".to_string()].into_iter().collect(),
-            ..GuardPolicy::default()
-        };
-
+        let policy = GuardPolicy { block_ddl: true, block_truncate: true, block_drop: true, deny_tables: ["audit_log".to_string(), "priv.secrets".to_string()].into_iter().collect(), mask_columns: ["email".to_string()].into_iter().collect(), ..GuardPolicy::default() };
         let r = check_sql("DROP TABLE public.audit_log; TRUNCATE users; SELECT email FROM priv.secrets;", &policy, None, None).unwrap();
         assert!(!r.ok);
         let rules: Vec<&str> = r.violations.iter().map(|v| v.rule).collect();
-        assert!(rules.contains(&"block_drop"), "{rules:?}");
-        assert!(rules.contains(&"block_truncate"), "{rules:?}");
-        assert!(rules.contains(&"block_ddl"), "{rules:?}");
-        assert!(rules.contains(&"deny_table"), "{rules:?}");
-        assert!(rules.contains(&"mask_column"), "{rules:?}");
+        for expected in ["block_drop", "block_truncate", "block_ddl", "deny_table", "mask_column"] {
+            assert!(rules.contains(&expected), "{rules:?}");
+        }
     }
 
     #[test]
@@ -914,30 +899,24 @@ mod tests {
 
     #[test]
     fn cte_dml_comma_join_copy_lock_qualified_rules_and_unicode() {
-        let p = GuardPolicy {
-            block_unbounded_dml: true,
-            deny_tables: ["public.secrets".into(), "données".into()].into_iter().collect(),
-            mask_columns: ["users.ssn".into()].into_iter().collect(),
-            ..GuardPolicy::default()
-        };
+        let p = GuardPolicy { block_unbounded_dml: true, deny_tables: ["public.secrets".into(), "données".into()].into_iter().collect(), mask_columns: ["users.ssn".into()].into_iter().collect(), ..GuardPolicy::default() };
         assert!(!check_sql("WITH d AS (DELETE FROM users) SELECT 1", &p, None, None).unwrap().ok);
         assert!(check_sql("WITH d AS (DELETE FROM users WHERE id = 1) SELECT 1", &p, None, None).unwrap().ok);
-        assert!(!check_sql("SELECT 1 FROM ok a, secrets b", &p, None, None).unwrap().ok);
-        assert!(!check_sql("COPY secrets TO STDOUT", &p, None, None).unwrap().ok);
-        assert!(!check_sql("LOCK TABLE ok, secrets IN ACCESS EXCLUSIVE MODE", &p, None, None).unwrap().ok);
-        assert!(!check_sql("SELECT users.ssn FROM users", &p, None, None).unwrap().ok);
-        assert!(!check_sql("SELECT u.ssn FROM users u", &p, None, None).unwrap().ok);
-        assert!(!check_sql("SELECT u.ssn FROM ok o JOIN public.users u ON u.id = o.id", &p, None, None).unwrap().ok);
-        assert!(!check_sql("SELECT * FROM données", &p, None, None).unwrap().ok);
-        assert!(!check_sql("DROP TABLE ok, secrets", &p, None, None).unwrap().ok);
-        assert!(!check_sql("DELETE FROM ok USING secrets WHERE id = 1", &p, None, None).unwrap().ok);
-        assert!(!check_sql("GRANT SELECT ON secrets TO public", &p, None, None).unwrap().ok);
-        assert!(!check_sql("EXPLAIN (ANALYZE) DELETE FROM users", &p, None, None).unwrap().ok);
-        assert!(!check_sql("SELECT * FROM (WITH d AS (DELETE FROM users) SELECT 1 FROM d) s", &p, None, None).unwrap().ok);
+        for s in ["SELECT 1 FROM ok a, secrets b", "COPY secrets TO STDOUT", "LOCK TABLE ok, secrets IN ACCESS EXCLUSIVE MODE", "SELECT users.ssn FROM users", "SELECT u.ssn FROM users u", "SELECT u.ssn FROM ok o JOIN public.users u ON u.id = o.id", "SELECT * FROM données", "DROP TABLE ok, secrets", "DELETE FROM ok USING secrets WHERE id = 1", "GRANT SELECT ON secrets TO public", "EXPLAIN (ANALYZE) DELETE FROM users", "EXPLAIN (ANALYZE) (DELETE FROM users)", "MERGE INTO users u USING src s ON u.id = s.id WHEN MATCHED THEN DELETE", "SELECT * FROM (WITH d AS (DELETE FROM users) SELECT 1 FROM d) s"] {
+            assert!(!check_sql(s, &p, None, None).unwrap().ok, "expected blocked: {s}");
+        }
+        let m = GuardPolicy { deny_tables: ["u".into()].into_iter().collect(), mask_columns: ["public.users.ssn".into()].into_iter().collect(), ..GuardPolicy::default() };
+        let mr = check_sql("MERGE INTO t AS u USING src s ON u.id = s.id WHEN MATCHED THEN UPDATE SET x = 1", &m, None, None).unwrap();
+        assert!(mr.ok, "MERGE ON should not trigger false table ref: {:?}", mr.violations);
+        for s in ["SELECT u.ssn FROM users u", "INSERT INTO users u (ssn) VALUES ('x') RETURNING u.ssn", "MERGE INTO users AS u USING src s ON u.id = s.id WHEN MATCHED THEN UPDATE SET x = u.ssn"] {
+            assert!(check_sql(s, &m, None, None).unwrap().violations.iter().any(|v| v.rule == "mask_column"), "expected mask_column: {s}");
+        }
+        assert!(is_explainable_verb("MERGE"));
         let ddl = GuardPolicy { block_ddl: true, ..GuardPolicy::default() };
-        for s in ["DO $$ BEGIN END $$", "CALL p()", "PREPARE q AS SELECT 1", "EXECUTE q", "SET x=1", "COPY t TO STDOUT", "VACUUM t", "ANALYZE t", "REFRESH MATERIALIZED VIEW m", "SECURITY LABEL ON TABLE t IS 'x'"] {
+        for s in ["DO $$ BEGIN END $$", "CALL p()", "PREPARE q AS SELECT 1", "EXECUTE q", "SET x=1", "COPY t TO STDOUT", "VACUUM t", "ANALYZE t", "REFRESH MATERIALIZED VIEW m", "SECURITY LABEL ON TABLE t IS 'x'", "EXPLAIN (ANALYZE) CREATE TABLE x AS SELECT 1", "EXPLAIN (ANALYZE) (CREATE TABLE x AS SELECT 1)"] {
             assert!(!check_sql(s, &ddl, None, None).unwrap().ok, "expected blocked: {s}");
         }
         assert!(check_sql("SELECT CASE WHEN a=1 THEN 'x' ELSE'a\\' END", &ddl, None, None).unwrap().ok);
+        assert!(check_sql("EXPLAIN (ANALYZE FALSE) CREATE TABLE x AS SELECT 1", &ddl, None, None).unwrap().ok);
     }
 }

@@ -2,7 +2,7 @@
 import {comparison,compareRows} from './compare.mjs';
 import {spawn,spawnSync} from 'node:child_process';
 import {homedir} from 'node:os';
-import {closeSync,lstatSync,openSync,readSync} from 'node:fs';
+import {closeSync,constants as fsConstants,fstatSync,lstatSync,openSync,readSync} from 'node:fs';
 import {isAbsolute,join} from 'node:path';
 import {StringDecoder} from 'node:string_decoder';
 import {isDeepStrictEqual} from 'node:util';
@@ -36,7 +36,9 @@ function selectedFile() {
   try {
     const st = lstatSync(config,{throwIfNoEntry:false});
     if (!st?.isFile()) return undefined;
-    fd = openSync(config,'r');
+    const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+    fd = openSync(config, flags);
+    if (!fstatSync(fd).isFile()) return undefined;
     const buf = Buffer.allocUnsafe(MAX_AGENT_DB_CONFIG_BYTES + 1);
     let total = 0;
     while (total < buf.length) {
@@ -127,6 +129,17 @@ class NativeBridge {
     this.stderrTail = '';
   }
 
+  failAll(err, target = this.child) {
+    if (target && this.child !== target) return;
+    if (this.closed && this.pending.size === 0) return;
+    this.closed = true;
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
   ensureStarted() {
     if (this.child && !this.closed) return;
     if (!isValidDbPath(db)) throw new Error(dbMissingMessage());
@@ -134,16 +147,7 @@ class NativeBridge {
     this.child = child;
     this.closed = false;
     this.stderrTail = '';
-    const failAll = err => {
-      if (this.child !== child) return;
-      if (this.closed && this.pending.size === 0) return;
-      this.closed = true;
-      for (const entry of this.pending.values()) {
-        clearTimeout(entry.timer);
-        entry.reject(err);
-      }
-      this.pending.clear();
-    };
+    const failAll = err => this.failAll(err, child);
     const handleResponseLine = line => {
       if (this.child !== child || !line.trim()) return;
       let msg;
@@ -311,6 +315,7 @@ class NativeBridge {
     const child = this.child;
     this.closed = true;
     if (child.exitCode !== null || child.signalCode !== null) {
+      this.failAll(new Error('pgarbor mcp closed'), child);
       this.child = null;
       return;
     }
@@ -329,6 +334,7 @@ class NativeBridge {
         try { child.kill('SIGTERM'); } catch {}
         forceTimer = setTimeout(() => {
           try { child.kill('SIGKILL'); } catch {}
+          this.failAll(new Error('pgarbor mcp forcefully closed'), child);
           done();
         }, 500);
         forceTimer.unref?.();

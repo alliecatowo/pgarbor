@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 //! Zero-dependency pure-Rust cryptographic primitives shared across workspace crates:
-//! - FIPS 180-4 SHA-256 (`sha256`, `sha256_parts`)
+//! - FIPS 180-4 SHA-256 (`Sha256`, `sha256`, `sha256_parts`)
 //! - RFC 2104 HMAC-SHA256 (`hmac_sha256`, `hmac_sha256_parts`, `hmac_sha256_hex`)
 //! - Constant-time byte slice comparison (`ct_eq`)
 //! - Lowercase hexadecimal encoding (`hex_encode`)
@@ -22,15 +22,17 @@ const IV: [u32; 8] = [
 ];
 
 /// Streaming FIPS 180-4 SHA-256 hasher with zero heap allocations.
-struct Sha256State {
+#[derive(Clone)]
+pub struct Sha256 {
     state: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
     total_len: u64,
 }
 
-impl Sha256State {
-    const fn new() -> Self {
+impl Sha256 {
+    /// Create a new SHA-256 hasher initialized to the FIPS 180-4 IV.
+    pub const fn new() -> Self {
         Self { state: IV, buf: [0u8; 64], buf_len: 0, total_len: 0 }
     }
 
@@ -72,7 +74,8 @@ impl Sha256State {
         state[7] = state[7].wrapping_add(h);
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    /// Feed additional bytes into the hasher.
+    pub fn update(&mut self, mut data: &[u8]) {
         self.total_len = self.total_len.wrapping_add(data.len() as u64);
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
@@ -96,7 +99,8 @@ impl Sha256State {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    /// Consume the hasher and return the 32-byte SHA-256 digest.
+    pub fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total_len.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -124,7 +128,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 
 /// Compute the FIPS 180-4 SHA-256 digest over concatenated byte slices without allocating.
 pub fn sha256_parts(parts: &[&[u8]]) -> [u8; 32] {
-    let mut h = Sha256State::new();
+    let mut h = Sha256::new();
     for part in parts {
         h.update(part);
     }
@@ -147,14 +151,14 @@ pub fn hmac_sha256_parts(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
         opad[i] ^= k_block[i];
     }
 
-    let mut inner = Sha256State::new();
+    let mut inner = Sha256::new();
     inner.update(&ipad);
     for part in parts {
         inner.update(part);
     }
     let inner_digest = inner.finalize();
 
-    let mut outer = Sha256State::new();
+    let mut outer = Sha256::new();
     outer.update(&opad);
     outer.update(&inner_digest);
     outer.finalize()
