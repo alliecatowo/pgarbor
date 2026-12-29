@@ -290,7 +290,8 @@ fn validate_branch_name(name: &str) -> Result<(), PgError> {
         && name.len() <= MAX_NAME_LEN
         && !name.starts_with('-')
         && !name.starts_with('/')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'));
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+        && name.split('/').all(|seg| !matches!(seg, "." | ".."));
     if valid {
         Ok(())
     } else {
@@ -347,6 +348,16 @@ mod tests {
     fn replication_false_spellings() {
         for value in ["false", "OFF", "no", "0"] { assert!(is_false(value)); }
         assert!(!is_false("true"));
+    }
+
+    #[test]
+    fn validate_branch_name_rejects_dot_segments() {
+        for bad in [".", "..", "a/./b", "a/../b", "../secret", "foo/.", "foo/.."] {
+            assert!(validate_branch_name(bad).is_err(), "expected rejection for {bad}");
+        }
+        for ok in ["main", "feature/auth", "v1.2_rc", "a..b", ".hidden"] {
+            assert!(validate_branch_name(ok).is_ok(), "expected valid name for {ok}");
+        }
     }
 
     #[test]

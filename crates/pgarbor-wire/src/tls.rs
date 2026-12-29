@@ -52,6 +52,7 @@ struct TlsSnapshot {
 #[derive(Clone)]
 pub struct ReloadableTlsConfig {
     active: Arc<RwLock<TlsSnapshot>>,
+    reload_mu: Arc<Mutex<()>>,
     paths: TlsPaths,
 }
 
@@ -75,6 +76,7 @@ impl ReloadableTlsConfig {
     /// Re-read and validate cert, key, CA, and CRL files before atomically swapping the active
     /// configuration. Any read or validation error leaves the previous valid config intact.
     pub fn reload(&self) -> Result<()> {
+        let _reload_guard = self.reload_mu.lock().unwrap_or_else(|e| e.into_inner());
         let client = self.paths.client.as_ref().map(|(policy, ca)| ClientTrust {
             policy: *policy,
             ca: ca.as_path(),
@@ -360,6 +362,7 @@ impl ServerConfig {
         };
         let reloadable = ReloadableTlsConfig {
             active: Arc::new(RwLock::new(TlsSnapshot { config: Arc::new(config), endpoint })),
+            reload_mu: Arc::new(Mutex::new(())),
             paths,
         };
         let identity = Identity {

@@ -80,6 +80,7 @@ struct AuditLogInner {
     file: File,
     next_seq: u64,
     prev_hash: String,
+    last_len: u64,
 }
 
 /// Thread-safe append-only audit log writer (created with mode `0600` on Unix).
@@ -104,20 +105,30 @@ impl AuditLog {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
         }
         let file = opts
             .open(&path)
             .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot open audit log: {err}")))?;
+        let meta = file
+            .metadata()
+            .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot inspect audit log: {err}")))?;
+        if !meta.is_file() {
+            return Err(PgError::new(SqlState::IO_ERROR, "audit log path must be a regular file"));
+        }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(std::fs::Permissions::from_mode(0o600))
                 .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot chmod audit log to 0600: {err}")))?;
         }
-        let report = {
+        let (report, last_len) = {
             let _lock = FileLock::exclusive(&file)?;
-            verify_chain_file(&file)?
+            let len = file
+                .metadata()
+                .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot inspect audit log: {err}")))?
+                .len();
+            (verify_chain_file(&file)?, len)
         };
         if !report.valid {
             return Err(PgError::new(
@@ -137,6 +148,7 @@ impl AuditLog {
                 file,
                 next_seq,
                 prev_hash: report.head_hash,
+                last_len,
             }),
         })
     }
@@ -157,26 +169,50 @@ impl AuditLog {
     /// Append a record with an explicit Unix timestamp in milliseconds.
     pub fn append_at(&self, ts_unix_ms: u64, event: AuditEvent) -> Result<AuditRecord> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let seq = inner.next_seq;
-        let next_seq = seq.checked_add(1).ok_or_else(|| {
-            PgError::new(SqlState::INTERNAL_ERROR, "audit log sequence overflow")
-        })?;
-        let prev_hash = inner.prev_hash.clone();
-        let without_hash = canonical_without_hash(seq, ts_unix_ms, &event, &prev_hash);
-        let hash = compute_hash(&prev_hash, &without_hash);
-        let mut line = String::with_capacity(without_hash.len() + hash.len() + 12);
-        line.push_str(&without_hash[..without_hash.len() - 1]);
-        let _ = writeln!(line, ",\"hash\":\"{hash}\"}}");
-        {
-            let mut file = &inner.file;
+        let AuditLogInner { file, next_seq: cur_next_seq, prev_hash: cur_prev_hash, last_len } = &mut *inner;
+        let (seq, prev_hash, hash) = {
             let _lock = FileLock::exclusive(file)?;
-            file.write_all(line.as_bytes())
-                .and_then(|()| file.flush())
-                .and_then(|()| file.sync_data())
+            let current_len = file
+                .metadata()
+                .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot inspect audit log: {err}")))?
+                .len();
+            if current_len != *last_len {
+                let report = verify_chain_file(file)?;
+                if !report.valid {
+                    return Err(PgError::new(
+                        SqlState::DATA_CORRUPTED,
+                        format!(
+                            "audit log integrity check failed: {}",
+                            report.error.as_deref().unwrap_or("corrupted chain")
+                        ),
+                    ));
+                }
+                *cur_next_seq = report.last_seq.unwrap_or(0).checked_add(1).ok_or_else(|| {
+                    PgError::new(SqlState::INTERNAL_ERROR, "audit log sequence overflow")
+                })?;
+                *cur_prev_hash = report.head_hash;
+                *last_len = current_len;
+            }
+            let seq = *cur_next_seq;
+            let next_seq = seq.checked_add(1).ok_or_else(|| {
+                PgError::new(SqlState::INTERNAL_ERROR, "audit log sequence overflow")
+            })?;
+            let prev_hash = cur_prev_hash.clone();
+            let without_hash = canonical_without_hash(seq, ts_unix_ms, &event, &prev_hash);
+            let hash = compute_hash(&prev_hash, &without_hash);
+            let mut line = String::with_capacity(without_hash.len() + hash.len() + 12);
+            line.push_str(&without_hash[..without_hash.len() - 1]);
+            let _ = writeln!(line, ",\"hash\":\"{hash}\"}}");
+            let mut out = &*file;
+            out.write_all(line.as_bytes())
+                .and_then(|()| out.flush())
+                .and_then(|()| out.sync_data())
                 .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot append audit log: {err}")))?;
-        }
-        inner.next_seq = next_seq;
-        inner.prev_hash = hash.clone();
+            *cur_next_seq = next_seq;
+            *cur_prev_hash = hash.clone();
+            *last_len = current_len.saturating_add(line.len() as u64);
+            (seq, prev_hash, hash)
+        };
         Ok(AuditRecord {
             seq,
             ts_unix_ms,
@@ -746,5 +782,37 @@ mod tests {
         log.inner.lock().unwrap().next_seq = u64::MAX;
         assert!(log.append_at(1, sample_event("e", "d")).is_err());
         assert_eq!(std::fs::metadata(&ovf_path).expect("meta").len(), 0);
+    }
+
+    #[test]
+    fn interleaved_appends_from_multiple_handles_preserve_valid_chain() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("multi.jsonl");
+        let log_a = AuditLog::open(&path).expect("open a");
+        let log_b = AuditLog::open(&path).expect("open b");
+
+        let r1 = log_a.append_at(10, sample_event("a1", "first")).expect("a1");
+        let r2 = log_b.append_at(11, sample_event("b1", "second")).expect("b1");
+        let r3 = log_a.append_at(12, sample_event("a2", "third")).expect("a2");
+        let r4 = log_b.append_at(13, sample_event("b2", "fourth")).expect("b2");
+
+        assert_eq!((r1.seq, r2.seq, r3.seq, r4.seq), (1, 2, 3, 4));
+        assert_eq!(r2.prev_hash, r1.hash);
+        assert_eq!(r3.prev_hash, r2.hash);
+        assert_eq!(r4.prev_hash, r3.hash);
+
+        let report = verify_chain(&path).expect("verify");
+        assert!(report.valid, "{report:?}");
+        assert_eq!(report.records, 4);
+        assert_eq!(report.head_hash, r4.hash);
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target.jsonl");
+            std::fs::write(&target, "").expect("create target");
+            let link = dir.path().join("link.jsonl");
+            std::os::unix::fs::symlink(&target, &link).expect("symlink");
+            assert!(AuditLog::open(&link).is_err(), "symlink audit log must be rejected");
+        }
     }
 }

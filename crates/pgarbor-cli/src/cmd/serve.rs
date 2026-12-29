@@ -261,23 +261,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     cfg.validate()
         .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
     let listening = |port| crate::pid_file::Listening { port, socket_dir: opts.socket_dir.as_deref().and_then(|p| p.to_str()), host: &host };
-    struct PidFileGuard(Option<crate::pid_file::PidFile>);
-    impl PidFileGuard {
-        fn remove(mut self) -> CliResult<()> {
-            match self.0.take() {
-                Some(pf) => pf.remove(),
-                None => Ok(()),
-            }
-        }
-    }
-    impl Drop for PidFileGuard {
-        fn drop(&mut self) {
-            if let Some(pf) = self.0.take() {
-                let _ = pf.remove();
-            }
-        }
-    }
-    let pid_file = PidFileGuard(Some(crate::pid_file::PidFile::create(&params.target.db_path, &listening(opts.port))?));
+    let pid_file = crate::pid_file::PidFileGuard::create(&params.target.db_path, &listening(opts.port))?;
     let metrics_port = crate::serve_runtime::parse_metrics_port_env()?;
     let audit_log = crate::serve_runtime::open_audit_log_env()?;
     let limits = crate::serve_runtime::parse_pool_and_quota_env(max_connections)?;
@@ -347,9 +331,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         }
         _ => None,
     };
-    if let Some(pf) = pid_file.0.as_ref() {
-        pf.ready(&listening(addr.port()))?;
-    }
+    pid_file.ready(&listening(addr.port()))?;
     if let Some(ref repl) = repl_server {
         ctx.info(&format!("pgarbor: replication listening on {}", repl.local_addr()));
     }

@@ -74,6 +74,12 @@ pub struct SessionCtx<'a> {
     pub rows: Option<crate::row_sink::SharedRowSink>,
     /// Per-client transaction-boundary pool lease state (`PoolMode::Transaction`).
     pub pool_state: Option<crate::pool::ClientPoolState<crate::pool::PoolSlot>>,
+    /// Suppresses forwarding notices to the client socket while running silent pool resets.
+    pub suppress_notices: Option<Rc<std::cell::Cell<bool>>>,
+    /// Resolved branch id for mid-session quota checks.
+    pub branch_id: Option<pgarbor_common::BranchId>,
+    /// Last container `commit_seq` checked against `branch_session_check`.
+    pub last_quota_commit_seq: u64,
 }
 
 impl<'a> SessionCtx<'a> {
@@ -87,8 +93,47 @@ impl<'a> SessionCtx<'a> {
             copy: None,
             rows: None,
             pool_state: None,
+            suppress_notices: None,
+            branch_id: None,
+            last_quota_commit_seq: 0,
         }
     }
+}
+
+struct NoticeSuppressGuard<'a>(Option<&'a std::cell::Cell<bool>>);
+
+impl<'a> NoticeSuppressGuard<'a> {
+    fn new(flag: Option<&'a std::cell::Cell<bool>>) -> Self {
+        if let Some(f) = flag {
+            f.set(true);
+        }
+        Self(flag)
+    }
+}
+
+impl Drop for NoticeSuppressGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0 {
+            f.set(false);
+        }
+    }
+}
+
+fn reset_session_silently(
+    session: &mut Session,
+    reset_sql: &str,
+    suppress_notices: Option<&std::cell::Cell<bool>>,
+    portal_formats: &mut HashMap<String, Vec<FormatCode>>,
+) -> Result<Vec<(String, String)>, PgError> {
+    let _suppress = NoticeSuppressGuard::new(suppress_notices);
+    portal_formats.clear();
+    let outputs = session.simple_query(reset_sql)?;
+    let mut changed = Vec::new();
+    for out in outputs {
+        changed.extend(out.param_status);
+    }
+    changed.extend(session.take_reported_changes());
+    Ok(changed)
 }
 
 /// Parse a GUC value in SHOW form into milliseconds: plain integer (`"0"`, `"5000"` = ms) or integer
@@ -194,6 +239,9 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                 if matches!(error.severity, Severity::Fatal | Severity::Panic) {
                     return Err(WireError::Pg(error));
                 }
+                if let Some(m) = &ctx.shared.config.metrics {
+                    m.inc_errors();
+                }
                 let extended = ctx.skipping_until_sync || ctx.io.borrow().extended;
                 let error = if ctx.skipping_until_sync { error } else { session.reject_message(error) };
                 // The failed message can have set parameters back.
@@ -261,7 +309,60 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                         if matches!(action, Action::Query | Action::Sync | Action::FunctionCall)
                             && let Some(pool_state) = ctx.pool_state.as_mut()
                         {
-                            pool_state.on_ready_for_query(session.txn_status());
+                            if pool_state.has_backend() && session.txn_status() == TxnStatus::Idle {
+                                let reset_sql = pool_state.reset_sql().to_owned();
+                                if !reset_sql.is_empty() {
+                                    match reset_session_silently(
+                                        session,
+                                        &reset_sql,
+                                        ctx.suppress_notices.as_deref(),
+                                        &mut ctx.portal_formats,
+                                    ) {
+                                        Ok(changed) => {
+                                            if !changed.is_empty() {
+                                                ctx.reporter.note_all(&changed);
+                                            }
+                                            let codec = session.text_codec()?;
+                                            {
+                                                let mut io = ctx.io.borrow_mut();
+                                                if io.codec != codec {
+                                                    io.codec = codec;
+                                                }
+                                            }
+                                            pool_state.release_with_reset(true, false);
+                                        }
+                                        Err(err) => {
+                                            pool_state.release_with_reset(false, true);
+                                            let fatal = err.with_severity(Severity::Fatal);
+                                            let mut io = ctx.io.borrow_mut();
+                                            send_fatal(&mut io, &mut ctx.reporter, &fatal)?;
+                                            return Ok(());
+                                        }
+                                    }
+                                } else {
+                                    pool_state.on_ready_for_query(TxnStatus::Idle);
+                                }
+                            } else {
+                                pool_state.on_ready_for_query(session.txn_status());
+                            }
+                        }
+                        if matches!(action, Action::Query | Action::Sync | Action::FunctionCall)
+                            && let (Some(check), Some(branch_id)) =
+                                (&ctx.shared.config.branch_session_check, ctx.branch_id.as_ref())
+                        {
+                            let cur_seq = ctx.shared.db.engine().container().commit_seq().0;
+                            if cur_seq > ctx.last_quota_commit_seq {
+                                ctx.last_quota_commit_seq = cur_seq;
+                                if let Err(quota_err) = check(branch_id) {
+                                    if let Some(m) = &ctx.shared.config.metrics {
+                                        m.inc_errors();
+                                    }
+                                    let fatal = quota_err.with_severity(Severity::Fatal);
+                                    let mut io = ctx.io.borrow_mut();
+                                    send_fatal(&mut io, &mut ctx.reporter, &fatal)?;
+                                    return Ok(());
+                                }
+                            }
                         }
                     }
                 }

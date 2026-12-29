@@ -597,8 +597,9 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     let mut loaded = crate::config_file::load_data_dir(&data_dir, config_override, &cli_overrides)?;
 
     let hba_path = cli.hba_file.as_deref().map(PathBuf::from)
-        .or_else(|| loaded.get("hba_file").map(|v| { let p = Path::new(v); if p.is_absolute() { p.to_path_buf() } else { data_dir.join(p) } }))
+        .or_else(|| crate::serve_runtime::resolve_optional_path(&data_dir, loaded.get("hba_file")))
         .unwrap_or_else(|| data_dir.join("pg_hba.conf"));
+    let ident_path = crate::serve_runtime::resolve_optional_path(&data_dir, loaded.get("ident_file"));
 
     let raw_listen = loaded.get("listen_addresses").unwrap_or("127.0.0.1").to_string();
     let (host, allow_nonloopback) = if raw_listen == "*" {
@@ -622,15 +623,10 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     }
 
     let hba = if hba_path.exists() {
-        Some(pgarbor_wire::hba::Rules::load(&hba_path).map_err(|e| CliError::refused(e.into_inner().message))?)
+        Some(crate::serve_runtime::load_hba_with_optional_ident(&hba_path, ident_path.as_deref())?)
     } else if cli.hba_file.is_some() {
-        return Err(CliError::not_found(format!(
-            "could not open pg_hba.conf file \"{}\"",
-            hba_path.display()
-        )));
-    } else {
-        None
-    };
+        return Err(CliError::not_found(format!("could not open pg_hba.conf file \"{}\"", hba_path.display())));
+    } else { None };
     let port: u16 = match loaded.get("port") {
         Some(s) => s.parse().map_err(|_| CliError::usage(format!("invalid port \"{s}\"")))?,
         None => std::env::var("PGPORT").ok().and_then(|s| s.parse().ok()).unwrap_or(5432),
@@ -662,26 +658,25 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     let metrics_port = crate::serve_runtime::parse_metrics_port_env()?;
     let audit_log = crate::serve_runtime::open_audit_log_env()?;
     let limits = crate::serve_runtime::parse_pool_and_quota_env(max_connections)?;
+    let online_gc = crate::serve_runtime::parse_online_gc_env()?;
     let metrics_reg = wire_runtime_cfg(&mut cfg, metrics_port, audit_log.clone(), limits.pool.as_ref())?;
+    cfg.branch_session_check = crate::serve_runtime::build_branch_session_check(&db, &limits.quota, &limits.activity_tracker);
     cfg.validate().map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
 
     let listening = |p| crate::pid_file::Listening { port: p, socket_dir: socket_dir.as_deref().and_then(|d| d.to_str()), host: &host };
-    let pid_file = crate::pid_file::PidFile::create(&db_path, &listening(port))?;
+    let pid_file = crate::pid_file::PidFileGuard::create(&db_path, &listening(port))?;
     let server = pgarbor_wire::Server::start(db.clone(), cfg.clone())?;
     let metrics_server = match start_front_metrics(metrics_port, metrics_reg.as_ref()) {
         Ok(ms) => ms,
         Err(e) => { let _ = server.shutdown(); return Err(e); }
     };
-    let in_sighup_reload = std::sync::Arc::new(AtomicBool::new(false));
-    if cfg.hba.is_some() {
-        let (handle, guard) = (server.handle(), std::sync::Arc::clone(&in_sighup_reload));
-        db.on_config_reload(move || if guard.load(Ordering::Acquire) { Ok(()) } else { handle.reload_hba() });
-    }
     let bound = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
-    pid_file.ready(&listening(bound.port()))?;
     let listen_label = format!("{host}:{}", bound.port());
+    let in_sighup_reload = std::sync::Arc::new(AtomicBool::new(false));
+    crate::serve_runtime::install_config_reload_hook_guarded(&db, server.handle(), cfg.hba.is_some(), cfg.tls_identity.is_some(), Some(std::sync::Arc::clone(&in_sighup_reload)), audit_log.clone(), branch.clone(), listen_label.clone());
+    pid_file.ready(&listening(bound.port()))?;
     crate::serve_runtime::audit_reload(&audit_log, &branch, &listen_label, "server_start", "ok");
-    if let Some(ref p) = limits.pool { eprintln!("LOG:  pooler configured: mode={}, size={}", p.mode, p.max_backends); }
+    let (sweep_stop, sweep_thread, reclaim_worker) = crate::serve_runtime::start_runtime_workers_with_log(&mut |m| eprintln!("LOG:  {m}"), &db, false, &branch, server.handle(), &limits, online_gc.as_ref());
     eprintln!("LOG:  starting PostgreSQL {} (PGArbor)", crate::cmd::initdb::PG_COMPAT_VERSION);
     eprintln!("LOG:  listening on IPv4 address \"{host}\", port {}", bound.port());
     if let Some(dir) = &socket_dir { eprintln!("LOG:  listening on Unix socket \"{}/.s.PGSQL.{}\"", dir.display(), bound.port()); }
@@ -689,7 +684,7 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     while !shutdown_requested() {
         if take_reload_request() {
             eprintln!("LOG:  received SIGHUP, reloading configuration files");
-            match reload_all(&db, &data_dir, config_override, &cli_overrides, &hba_path, &cfg, &loaded, &in_sighup_reload) {
+            match reload_all(&db, &data_dir, config_override, &cli_overrides, &hba_path, &cfg, &loaded, &in_sighup_reload, &audit_log, &branch, &listen_label) {
                 Ok(next) => loaded = next,
                 Err(e) => eprintln!("LOG:  configuration reload failed (keeping previous configuration): {}", e.message),
             }
@@ -697,6 +692,7 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     eprintln!("LOG:  received fast shutdown request");
+    crate::serve_runtime::stop_runtime_workers(&sweep_stop, sweep_thread, reclaim_worker);
     server.shutdown()?;
     if let Some(ms) = metrics_server { ms.shutdown(); }
     crate::serve_runtime::audit_reload(&audit_log, &branch, &listen_label, "server_stop", "ok");
@@ -730,41 +726,22 @@ fn apply_branch_routing(cfg: &mut pgarbor_wire::ServerConfig, cli: &PostgresCliO
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 fn reload_all(
-    db: &pgarbor::Database,
-    data_dir: &Path,
-    config_override: Option<&Path>,
-    cli_overrides: &[(String, String)],
-    hba_path: &Path,
-    cfg: &pgarbor_wire::ServerConfig,
-    prev: &crate::config_file::LoadedConfig,
-    in_sighup_reload: &AtomicBool,
+    db: &pgarbor::Database, data_dir: &Path, config_override: Option<&Path>, cli_overrides: &[(String, String)],
+    hba_path: &Path, cfg: &pgarbor_wire::ServerConfig, prev: &crate::config_file::LoadedConfig,
+    in_sighup_reload: &AtomicBool, audit_log: &Option<std::sync::Arc<pgarbor_wire::audit_log::AuditLog>>,
+    branch: &str, listen_label: &str,
 ) -> CliResult<crate::config_file::LoadedConfig> {
     let next = crate::config_file::load_data_dir(data_dir, config_override, cli_overrides)?;
     let diff = prev.diff(&next);
-    if hba_path.exists() {
-        let new_hba = pgarbor_wire::hba::Rules::load(hba_path).map_err(|e| CliError::refused(e.into_inner().message))?;
-        if cfg.hba.is_some() {
-            cfg.reload_hba(new_hba)?;
-        }
-    }
-    // Sync auto_conf entries and notify sessions via pg_reload_conf().
-    let auto_pairs: Vec<(String, String)> = next
-        .auto_entries
-        .iter()
-        .map(|e| (e.name.clone(), e.value.clone()))
-        .collect();
-    db.engine().branches().alter_auto_conf(|settings| {
-        *settings = auto_pairs;
-    })?;
+    let ident_path = crate::serve_runtime::resolve_optional_path(data_dir, next.get("ident_file"));
+    crate::serve_runtime::reload_front_hba_and_tls(hba_path, ident_path.as_deref(), cfg, audit_log, branch, listen_label)?;
+    let auto_pairs: Vec<(String, String)> = next.auto_entries.iter().map(|e| (e.name.clone(), e.value.clone())).collect();
+    db.engine().branches().alter_auto_conf(|settings| { *settings = auto_pairs; })?;
     if let Ok(mut s) = db.connect(None, pgarbor::SessionOptions::default()) {
         struct ResetGuard<'a>(&'a AtomicBool);
-        impl Drop for ResetGuard<'_> {
-            fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
-            }
-        }
-        // SIGHUP already reloaded pg_hba.conf above; skip the duplicate reload inside the hook.
+        impl Drop for ResetGuard<'_> { fn drop(&mut self) { self.0.store(false, Ordering::Release); } }
         in_sighup_reload.store(true, Ordering::Release);
         let _reset = ResetGuard(in_sighup_reload);
         let _ = s.simple_query("SELECT pg_reload_conf()");
