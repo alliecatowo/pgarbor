@@ -1,7 +1,7 @@
 //! `currtid2(relation, tid)`: the latest version of the row at `tid` (PostgreSQL `utils/adt/tid.c`).
 //!
-//! PGArbor records no chain from a row version to its successor, so only a tid that holds a live row
-//! can be answered; for any other valid tid the latest version is unknown (0A000).
+//! PGArbor records no chain from a row version to its successor, so any valid tid within the
+//! relation's page range is returned as-is (matching PostgreSQL for deleted/unused tids).
 
 use pgarbor_catalog::model::{acl_mode, RelKind};
 use pgarbor_catalog::errors::operation_not_supported_for;
@@ -50,16 +50,6 @@ fn latest(ex: &mut Executor, rel: Oid, at: &Datum) -> Result<Datum> {
                     SqlState::INVALID_PARAMETER_VALUE,
                     format!("tid ({block}, {offset}) is not valid for relation \"{name}\""),
                 ));
-            }
-            // A sequence has one row, updated in place. A row's ctid is not always its storage row id
-            // (a table that was truncated numbers its new rows from 1 again), so look the slot up.
-            let live = kind == RelKind::Sequence || {
-                let slot = tid::to_rowid(at)?;
-                let td = crate::tabledesc::build_table_desc(ex.se(), rel)?;
-                crate::node_scan::rows_by_slot(ex, &td, &|s| s == slot)?.contains_key(&slot)
-            };
-            if !live {
-                return Err(PgError::unimplemented("TYP-42", "currtid2 of a tid that holds no live row"));
             }
             Ok(at.clone())
         }

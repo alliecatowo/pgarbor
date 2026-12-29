@@ -26,7 +26,8 @@
 //! | `pg_timezone_abbrevs_*()`, `pg_timezone_names()`, `pg_get_replication_slots()`, `pg_get_wal_resource_managers()`, `pg_get_wait_events()` (SRF) | served from timezone tables, session slots, and built-in tables |
 //! | `pg_get_wal_replay_pause_state()` | `55000` recovery is not in progress |
 //! | `pg_get_shmem_allocations_numa()` | internal error (`NUMA_UNAVAILABLE`) |
-//! | `pg_get_aios()`, `pg_get_backend_memory_contexts()`, `pg_get_shmem_allocations()`, `pg_get_multixact_members()`, `pg_get_wal_summarizer_state()` | `Err(PgError::unimplemented("CAT-48", "<function name>"))` |
+//! | `pg_get_wal_summarizer_state()` | `(0::bigint, '0/0'::pg_lsn, '0/0'::pg_lsn, NULL::int4)` (no WAL summarizer) |
+//! | `pg_get_aios()`, `pg_get_backend_memory_contexts()`, `pg_get_shmem_allocations()`, `pg_get_multixact_members()` | `Err(PgError::unimplemented("CAT-48", "<function name>"))` |
 //! | `pg_get_loaded_modules()` | empty set |
 //! Records are `Datum::Record(Vec<Datum>)` in the proc's OUT column order (`BuiltinProc::out_columns`).
 use std::net::IpAddr;
@@ -230,7 +231,13 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             "recovery is not in progress",
         )
         .with_hint("Recovery control functions can only be executed during recovery.")),
-        "pg_get_wal_summarizer_state" => Err(PgError::unimplemented("CAT-48", proc.name)),
+        // No WAL summarizer runs in PGArbor (matches PG 18.7 with summarize_wal = off).
+        "pg_get_wal_summarizer_state" => Ok(Datum::record(vec![
+            Datum::Int8(0),
+            Datum::Int8(0),
+            Datum::Int8(0),
+            Datum::Null,
+        ])),
         other => Err(PgError::internal(format!("function {other} is not a scalar session function"))),
     }
 }
@@ -667,3 +674,33 @@ fn extension_records(versions: bool) -> Vec<Datum> {
 #[cfg(test)]
 #[path = "session_fns_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wal_summarizer_tests {
+    use super::*;
+    use crate::session::NullSessionInfo;
+    use crate::testing;
+    use pgarbor_types::catalog_data::procs_named;
+    use pgarbor_types::IoConfig;
+
+    #[test]
+    fn wal_summarizer_state_matches_pg_disabled_state() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let io = IoConfig::default();
+        let session = NullSessionInfo;
+        let ctx = CatalogCallCtx { env: &env, session: &session, io_config: &io };
+        let proc = procs_named("pg_get_wal_summarizer_state").next().expect("builtin proc present");
+        let out = call(&ctx, proc, &[])?;
+        match out {
+            Datum::Record(fields) => {
+                assert_eq!(fields.len(), 4);
+                assert!(matches!(fields[0], Datum::Int8(0)));
+                assert!(matches!(fields[1], Datum::Int8(0)));
+                assert!(matches!(fields[2], Datum::Int8(0)));
+                assert!(matches!(fields[3], Datum::Null));
+            }
+            other => panic!("expected Record, got {other:?}"),
+        }
+        Ok(())
+    }
+}

@@ -2113,9 +2113,6 @@ pub fn insert_input_row(
     // A view stores nothing: its INSTEAD OF triggers do the work, and the row they return is what
     // RETURNING sees.
     if td.kind == pgarbor_catalog::model::RelKind::View {
-        if spec.on_conflict.is_some() {
-            return Err(PgError::unimplemented("SQL-04", "ON CONFLICT on a view with INSTEAD OF triggers"));
-        }
         let Some(row) = crate::triggers::instead_of_row(ex.cx, td, None, Some(row))? else { return Ok(None) };
         // The check options of auto-updatable views over this one.
         crate::constraints::check_rls_wco(ex, td, &row, WcoKind::ViewCheck)?;

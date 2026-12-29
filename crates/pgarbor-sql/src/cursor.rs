@@ -1041,7 +1041,7 @@ impl Header<'_> {
                 "cannot specify both SCROLL and NO SCROLL",
             ))
         } else if has_dml(ast) {
-            Some(PgError::unimplemented("SQL-01", "modifying cursor query"))
+            Some(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "DECLARE CURSOR must not contain data-modifying statements in WITH"))
         } else if modifying_query(ast) {
             // Only `SELECT ... INTO` is left: PG rejects it while analyzing the cursor query.
             Some(PgError::syntax("SELECT ... INTO is not allowed here", into_target(ast).and_then(|e| self.src.pos_of_span(sqlparser::ast::Spanned::span(e)))))
@@ -1158,9 +1158,9 @@ mod tests {
             assert!(parse_simple(sql).is_ok(), "{sql}");
         }
         let err = parse_simple("DECLARE c CURSOR FOR WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d")
-            .err()
-            .expect("modifying cursor query");
-        assert_eq!(err.sqlstate.code(), "0A000");
+            .err().expect("modifying cursor query");
+        assert_eq!(err.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
+        assert_eq!(err.message, "DECLARE CURSOR must not contain data-modifying statements in WITH");
         // PG: SELECT ... INTO inside a cursor is 42601 at the INTO target name.
         let err = parse_simple("DECLARE c CURSOR FOR SELECT 1 INTO t").err().expect("select into in cursor");
         assert_eq!(err.sqlstate.code(), "42601");

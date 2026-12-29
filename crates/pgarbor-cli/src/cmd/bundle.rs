@@ -474,11 +474,6 @@ pub(super) fn open_and_read_manifest_hashed(
             format!("bundle \"{}\" is truncated in manifest JSON", path.display()),
         )
     })?;
-    if let Some(h) = prefix_hasher {
-        h.update(&magic);
-        h.update(&len_bytes);
-        h.update(&manifest_buf);
-    }
     let manifest: BundleManifest = serde_json::from_slice(&manifest_buf).map_err(|e| {
         CliError::new(
             Exit::CORRUPT,
@@ -506,6 +501,11 @@ pub(super) fn open_and_read_manifest_hashed(
             ),
         ));
     }
+    if let Some(h) = prefix_hasher {
+        h.update(&magic);
+        h.update(&len_bytes);
+        h.update(&manifest_buf);
+    }
     Ok((file, manifest, header_len, bundle_bytes))
 }
 
@@ -528,7 +528,7 @@ pub(super) fn hash_remaining_labeled(
         if let Some(other) = also_hash.as_deref_mut() {
             other.update(&buf[..n]);
         }
-        total += n as u64;
+        total = total.checked_add(n as u64).ok_or_else(|| CliError::new(Exit::CORRUPT, "bundle size overflow"))?;
     }
     Ok((hex_encode(&hasher.finalize()), total))
 }
