@@ -101,6 +101,7 @@ pub const NAMES: &[&str] = &[
     "pgarbor_rewind_branch",
     "pgarbor_create_snapshot",
     "pgarbor_table_at",
+    "pgarbor_bm25", "pgarbor_rrf", "pgarbor_sq8_quantize", "pgarbor_sq8_l2", "pgarbor_sq8_cosine",
 ];
 
 /// Set-returning procs among [`NAMES`].
@@ -127,6 +128,7 @@ pub const SET_NAMES: &[&str] = &[
     "pg_get_wal_resource_managers",
     "pgarbor_branches",
     "pgarbor_table_at",
+    "pgarbor_bm25", "pgarbor_rrf", "pgarbor_sq8_quantize", "pgarbor_sq8_l2", "pgarbor_sq8_cosine",
 ];
 
 /// Scalar dispatch on `proc.name`.
@@ -154,6 +156,9 @@ fn host_inet(address: Option<&str>) -> Datum {
 pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {
     match proc.name {
         "pgarbor_current_branch" => Ok(ctx.session.current_branch()?.map_or(Datum::Null, Datum::text)),
+        "pgarbor_bm25" | "pgarbor_rrf" | "pgarbor_sq8_quantize" | "pgarbor_sq8_l2" | "pgarbor_sq8_cosine" => {
+            pgarbor_types::contrib::hybrid_search::dispatch(proc.name, args)
+        }
         "pgarbor_create_branch" | "pgarbor_create_branch_at" | "pgarbor_rename_branch" | "pgarbor_delete_branch"
         | "pgarbor_reset_branch" | "pgarbor_reset_branch_to_snapshot" | "pgarbor_rewind_branch"
         | "pgarbor_create_snapshot" => branch_admin(ctx, proc.name, args),

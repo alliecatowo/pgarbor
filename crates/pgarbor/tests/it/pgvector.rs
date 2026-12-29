@@ -336,38 +336,10 @@ fn typmod_parsing_format_type_and_dimension_enforcement() {
     );
 
     // format_type(atttypid, atttypmod) reports exact typmods for pg_dump / ORMs / PostgREST.
-    assert_eq!(
-        text_val(
-            &mut s,
-            "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a \
-             WHERE a.attrelid = 'typed_vecs'::regclass AND a.attname = 'v'"
-        ),
-        "vector(3)"
-    );
-    assert_eq!(
-        text_val(
-            &mut s,
-            "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a \
-             WHERE a.attrelid = 'typed_vecs'::regclass AND a.attname = 'h'"
-        ),
-        "halfvec(4)"
-    );
-    assert_eq!(
-        text_val(
-            &mut s,
-            "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a \
-             WHERE a.attrelid = 'typed_vecs'::regclass AND a.attname = 's'"
-        ),
-        "sparsevec(5)"
-    );
-    assert_eq!(
-        text_val(
-            &mut s,
-            "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a \
-             WHERE a.attrelid = 'typed_vecs'::regclass AND a.attname = 'va'"
-        ),
-        "vector(2)[]"
-    );
+    assert_eq!(text_val(&mut s, "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a WHERE a.attrelid = 'typed_vecs'::regclass AND a.attname = 'v'"), "vector(3)");
+    assert_eq!(text_val(&mut s, "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a WHERE a.attrelid = 'typed_vecs'::regclass AND a.attname = 'h'"), "halfvec(4)");
+    assert_eq!(text_val(&mut s, "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a WHERE a.attrelid = 'typed_vecs'::regclass AND a.attname = 's'"), "sparsevec(5)");
+    assert_eq!(text_val(&mut s, "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a WHERE a.attrelid = 'typed_vecs'::regclass AND a.attname = 'va'"), "vector(2)[]");
 
     // Valid inserts and casts.
     execute(
@@ -432,14 +404,8 @@ fn vector_index_options_validation_and_am_introspection() {
     }
 
     // Valid HNSW and IVFFlat options.
-    execute(
-        &mut s,
-        "CREATE INDEX opt_hnsw ON opt_t USING hnsw (emb vector_l2_ops) WITH (m = 8, ef_construction = 32)",
-    );
-    execute(
-        &mut s,
-        "CREATE INDEX opt_ivf ON opt_t USING ivfflat (emb vector_l2_ops) WITH (lists = 4)",
-    );
+    execute(&mut s, "CREATE INDEX opt_hnsw ON opt_t USING hnsw (emb vector_l2_ops) WITH (m = 8, ef_construction = 32)");
+    execute(&mut s, "CREATE INDEX opt_ivf ON opt_t USING ivfflat (emb vector_l2_ops) WITH (lists = 4)");
 
     // pg_indexes / pg_get_indexdef report hnsw/ivfflat and stored WITH options.
     let hnsw_def = text_val(&mut s, "SELECT indexdef FROM pg_indexes WHERE indexname = 'opt_hnsw'");
@@ -603,41 +569,17 @@ fn bm25_score_and_hybrid_bm25_hnsw_rrf_search() {
     let (_db, mut s) = setup_db();
 
     // Default 4-arg call (k1=1.2, b=0.75), 5-arg call, and explicit 6-arg call.
-    let avg_exact = f8_val(
-        &mut s,
-        "SELECT bm25_score(to_tsvector('english', 'postgres vector search'), plainto_tsquery('english', 'postgres'), 3, 3.0)",
-    );
+    let avg_exact = f8_val(&mut s, "SELECT bm25_score(to_tsvector('english', 'postgres vector search'), plainto_tsquery('english', 'postgres'), 3, 3.0)");
     assert!((avg_exact - 1.0).abs() < 1e-12, "expected 1.0 at tf=1, dl=avgdl, got {avg_exact}");
-
-    let shorter = f8_val(
-        &mut s,
-        "SELECT bm25_score(to_tsvector('english', 'postgres'), plainto_tsquery('english', 'postgres'), 1, 5.0)",
-    );
-    let longer = f8_val(
-        &mut s,
-        "SELECT bm25_score(to_tsvector('english', 'postgres'), plainto_tsquery('english', 'postgres'), 10, 5.0)",
-    );
+    let shorter = f8_val(&mut s, "SELECT bm25_score(to_tsvector('english', 'postgres'), plainto_tsquery('english', 'postgres'), 1, 5.0)");
+    let longer = f8_val(&mut s, "SELECT bm25_score(to_tsvector('english', 'postgres'), plainto_tsquery('english', 'postgres'), 10, 5.0)");
     assert!(shorter > longer, "shorter doc ({shorter}) should outscore longer doc ({longer})");
-
-    let b_zero_a = f8_val(
-        &mut s,
-        "SELECT bm25_score(to_tsvector('english', 'postgres'), plainto_tsquery('english', 'postgres'), 1, 5.0, 1.2, 0.0)",
-    );
-    let b_zero_b = f8_val(
-        &mut s,
-        "SELECT bm25_score(to_tsvector('english', 'postgres'), plainto_tsquery('english', 'postgres'), 50, 5.0, 1.2, 0.0)",
-    );
+    let b_zero_a = f8_val(&mut s, "SELECT bm25_score(to_tsvector('english', 'postgres'), plainto_tsquery('english', 'postgres'), 1, 5.0, 1.2, 0.0)");
+    let b_zero_b = f8_val(&mut s, "SELECT bm25_score(to_tsvector('english', 'postgres'), plainto_tsquery('english', 'postgres'), 50, 5.0, 1.2, 0.0)");
     assert!((b_zero_a - b_zero_b).abs() < 1e-12);
-
     // Weighted tsvector (A > D).
-    let wt_a = f8_val(
-        &mut s,
-        "SELECT bm25_score(setweight(to_tsvector('english', 'postgres'), 'A'), to_tsquery('english', 'postgres'), 1, 1.0)",
-    );
-    let wt_d = f8_val(
-        &mut s,
-        "SELECT bm25_score(setweight(to_tsvector('english', 'postgres'), 'D'), to_tsquery('english', 'postgres'), 1, 1.0)",
-    );
+    let wt_a = f8_val(&mut s, "SELECT bm25_score(setweight(to_tsvector('english', 'postgres'), 'A'), to_tsquery('english', 'postgres'), 1, 1.0)");
+    let wt_d = f8_val(&mut s, "SELECT bm25_score(setweight(to_tsvector('english', 'postgres'), 'D'), to_tsquery('english', 'postgres'), 1, 1.0)");
     assert!(wt_a > wt_d, "weight A ({wt_a}) should outscore weight D ({wt_d})");
 
     // Validation errors -> 22023.
@@ -2150,6 +2092,43 @@ fn hnsw_concurrently_dml_vacuum_reindex_and_openai_1536d() {
     assert_eq!(text_val(&mut s, "SELECT ARRAY[1.5,2.5,3.5]::numeric[]::vector::text"), "[1.5,2.5,3.5]");
     assert_eq!(text_val(&mut s, "SELECT '[1,0,2.5]'::vector::halfvec::vector::text"), "[1,0,2.5]");
     assert_eq!(text_val(&mut s, "SELECT '[1,0,2.5]'::vector::sparsevec::vector::text"), "[1,0,2.5]");
+}
+
+#[test]
+fn pgarbor_builtin_hybrid_bm25_rrf_sq8() {
+    let db = Database::in_memory().expect("in-memory db");
+    let mut s = session(&db, "main", "postgres");
+    // Works with zero CREATE EXTENSION calls (built-in OIDs 9917..=9923).
+    assert!(f8_val(&mut s, "SELECT pgarbor_bm25('postgres vector', 'postgres vector search')") > f8_val(&mut s, "SELECT pgarbor_bm25('postgres vector', 'postgres storage')"));
+    assert_eq!(f8_val(&mut s, "SELECT pgarbor_bm25('postgres', 'unrelated text')"), 0.0);
+    let rare = f8_val(&mut s, "SELECT pgarbor_bm25('hnsw', 'hnsw index', 2.0, 100, 2, 1.2, 0.75)");
+    let common = f8_val(&mut s, "SELECT pgarbor_bm25('hnsw', 'hnsw index', 2.0, 100, 80, 1.2, 0.75)");
+    assert!(rare > common && common > 0.0);
+    assert!((f8_val(&mut s, "SELECT pgarbor_rrf(1, 2, 60)") - (1.0 / 61.0 + 1.0 / 62.0)).abs() < 1e-12);
+    assert!((f8_val(&mut s, "SELECT pgarbor_rrf(NULL, 2, NULL)") - 1.0 / 62.0).abs() < 1e-12);
+    assert_eq!(f8_val(&mut s, "SELECT pgarbor_rrf(0, -1, 60)"), 0.0);
+    assert!((f8_val(&mut s, "SELECT pgarbor_rrf(ARRAY[1, NULL, 0, 4]::int[], 60)") - (1.0 / 61.0 + 1.0 / 64.0)).abs() < 1e-12);
+    assert_eq!(f8_val(&mut s, "SELECT pgarbor_rrf(NULL::int[], 60)"), 0.0);
+    assert!((f8_val(&mut s, "SELECT pgarbor_sq8_l2(pgarbor_sq8_quantize(ARRAY[0,0]::real[]), pgarbor_sq8_quantize(ARRAY[3,4]::real[]))") - 5.0).abs() < 0.05);
+    assert!(f8_val(&mut s, "SELECT pgarbor_sq8_cosine(pgarbor_sq8_quantize(ARRAY[1,0,0]::real[]), pgarbor_sq8_quantize(ARRAY[0,1,0]::real[]))") > 0.99);
+    assert_eq!(s.simple_query("SELECT pgarbor_rrf(1, 2, -1)").unwrap_err().sqlstate.code(), "22023");
+    assert_eq!(s.simple_query("SELECT pgarbor_sq8_quantize(ARRAY[]::real[])").unwrap_err().sqlstate.code(), "22023");
+    assert_eq!(s.simple_query("SELECT pgarbor_sq8_quantize(ARRAY[1, NULL]::real[])").unwrap_err().sqlstate.code(), "22023");
+    assert_eq!(s.simple_query("SELECT pgarbor_sq8_l2(pgarbor_sq8_quantize(ARRAY[1,2]::real[]), pgarbor_sq8_quantize(ARRAY[1,2,3]::real[]))").unwrap_err().sqlstate.code(), "22000");
+    // End-to-end hybrid SQL: SQ8 dense cosine + BM25 lexical + RRF fusion.
+    execute(&mut s, "CREATE TABLE hdocs (id int PRIMARY KEY, body text, qemb bytea)");
+    execute(&mut s, "INSERT INTO hdocs VALUES
+        (1, 'postgres vector search hnsw index', pgarbor_sq8_quantize(ARRAY[0.99,0.1,0.0]::real[])),
+        (2, 'hybrid bm25 search with rrf fusion', pgarbor_sq8_quantize(ARRAY[0.9,0.35,0.0]::real[])),
+        (3, 'cats dogs birds pets gardening', pgarbor_sq8_quantize(ARRAY[0.0,1.0,0.0]::real[])),
+        (4, 'postgres mvcc transactions wal', pgarbor_sq8_quantize(ARRAY[0.6,0.8,0.0]::real[]))");
+    let ranked = ids_from(&mut s, "WITH q AS (SELECT pgarbor_sq8_quantize(ARRAY[0.98,0.15,0.0]::real[]) AS v),
+        dense AS (SELECT id, row_number() OVER (ORDER BY pgarbor_sq8_cosine(qemb, q.v) ASC, id ASC)::int AS rnk FROM hdocs, q),
+        lex AS (SELECT id, row_number() OVER (ORDER BY pgarbor_bm25('postgres vector hnsw', body) DESC, id ASC)::int AS rnk FROM hdocs WHERE pgarbor_bm25('postgres vector hnsw', body) > 0)
+        SELECT coalesce(dense.id, lex.id) AS id FROM dense FULL OUTER JOIN lex ON dense.id = lex.id
+        ORDER BY pgarbor_rrf(dense.rnk, lex.rnk, 60) DESC, id ASC LIMIT 3");
+    assert_eq!(ranked[0], 1, "expected doc 1 ranked first, got {ranked:?}");
+    assert!(!ranked[..2].contains(&3), "irrelevant doc 3 must not appear in top 2: {ranked:?}");
 }
 
 #[test]

@@ -202,8 +202,76 @@ const REWIND_BRANCH_NAMED: BuiltinProc = BuiltinProc {
     ..CURRENT_BRANCH
 };
 
+/// Built-in hybrid search functions: BM25, Reciprocal Rank Fusion, and SQ8 scalar quantization.
+const BM25_2: BuiltinProc = BuiltinProc {
+    oid: 9917,
+    name: "pgarbor_bm25",
+    prosrc: "pgarbor_bm25",
+    ret: 701,
+    volatility: Volatility::Immutable,
+    nargs: 2,
+    arg_types: &[25, 25],
+    arg_names: &["query", "doc"],
+    ..CURRENT_BRANCH
+};
+const BM25_7: BuiltinProc = BuiltinProc {
+    oid: 9918,
+    nargs: 7,
+    arg_types: &[25, 25, 701, 20, 20, 701, 701],
+    arg_names: &["query", "doc", "avgdl", "doc_count", "doc_freq", "k1", "b"],
+    ..BM25_2
+};
+const RRF_PAIR: BuiltinProc = BuiltinProc {
+    oid: 9919,
+    name: "pgarbor_rrf",
+    prosrc: "pgarbor_rrf",
+    ret: 701,
+    volatility: Volatility::Immutable,
+    strict: false,
+    nargs: 3,
+    arg_types: &[23, 23, 23],
+    arg_names: &["rank_a", "rank_b", "k"],
+    ..CURRENT_BRANCH
+};
+const RRF_ARRAY: BuiltinProc = BuiltinProc {
+    oid: 9920,
+    nargs: 2,
+    arg_types: &[1007, 23],
+    arg_names: &["ranks", "k"],
+    ..RRF_PAIR
+};
+const SQ8_QUANTIZE: BuiltinProc = BuiltinProc {
+    oid: 9921,
+    name: "pgarbor_sq8_quantize",
+    prosrc: "pgarbor_sq8_quantize",
+    ret: 17,
+    volatility: Volatility::Immutable,
+    nargs: 1,
+    arg_types: &[1021],
+    arg_names: &["v"],
+    ..CURRENT_BRANCH
+};
+const SQ8_L2: BuiltinProc = BuiltinProc {
+    oid: 9922,
+    name: "pgarbor_sq8_l2",
+    prosrc: "pgarbor_sq8_l2",
+    ret: 701,
+    volatility: Volatility::Immutable,
+    nargs: 2,
+    arg_types: &[17, 17],
+    arg_names: &["a", "b"],
+    ..CURRENT_BRANCH
+};
+const SQ8_COSINE: BuiltinProc = BuiltinProc {
+    oid: 9923,
+    name: "pgarbor_sq8_cosine",
+    prosrc: "pgarbor_sq8_cosine",
+    ..SQ8_L2
+};
+
 pub const PGARBOR_PROCS: &[BuiltinProc] = &[
     TABLE_AT, TABLE_AT_SHAPED,
     CURRENT_BRANCH, BRANCHES, CREATE, CREATE_FROM, CREATE_AT, RENAME, DELETE, RESET, RESET_FROM, RESET_TO, SNAPSHOT,
     CREATE_BRANCH_AT, CREATE_BRANCH_AT_FROM, REWIND_BRANCH, REWIND_BRANCH_NAMED,
+    BM25_2, BM25_7, RRF_PAIR, RRF_ARRAY, SQ8_QUANTIZE, SQ8_L2, SQ8_COSINE,
 ];
