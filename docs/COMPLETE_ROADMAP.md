@@ -1,6 +1,6 @@
 # PGArbor Complete Roadmap
 
-**Baseline:** `origin/main` @ `4e8c1225f` (Wave 33, PR `#454`, 2026-12-28)
+**Baseline:** `origin/main` @ `b74e9cd63` (Wave 34, PR `#460`, 2026-12-28)
 **Execution companion:** [`MASTER_PLAN_WAVES_34_40.md`](MASTER_PLAN_WAVES_34_40.md)
 **Purpose:** Exhaustive single source of truth for **every** item from the deep audit, the unconstrained feature brainstorm, and **all 31 open GitHub issues** — tracked with individual checkboxes, concrete acceptance criteria, current status, and wave tags.
 
@@ -55,20 +55,20 @@
 - [ ] `#234`: Clean up index entries of older row versions while a row's latest update is recent (per `core-vacuum-horizon.md`) — **Wave 35**.
 - [ ] `#237`: Eliminate `build_dml.rs` `PlaceHolderVar` limitation (UPDATE/DELETE subqueries needing a computed value below an outer join) & legacy `parallel.rs` post-planning fallback — **Wave 39**.
 - [ ] `#238`: Implement `WindowAgg` disk spill (`node_window.rs`), enforce `temp_file_limit` & `log_temp_files` in `spill.rs`, and wire `pg_stat_get_db_temp_files`/`temp_bytes` — **Wave 35**.
-- [ ] `#42`: Verify `cmd-create-statistics.planner-row-estimate-dependencies` passes under default deadline (live replay passed in `0.231 s` on `pgarbor-wave33`; ready to close in Wave 34).
-- [ ] `#78`: Verify `btree-index.delete-vacuum-reinsert` timing (live replay passed in `0.803 s` on `pgarbor-wave33`; ready to close in Wave 34).
-- [ ] `#160` item 1: Moving a branch's fork point must not strand a snapshot made by an older version (`crates/pgarbor-branches/src/history.rs`) — **Wave 34**.
-- [ ] `#160` item 2: Gate failure summary stays empty when test runner exits before first test (`.github/workflows/gate.yml`) — **Wave 34**.
-- [ ] `#160` item 3: Deferred unique recheck can reject a key whose previous owner was just deleted (`crates/pgarbor-exec/src/index_maint.rs`) — **Wave 34**.
-- [ ] `#160` item 4: SQL/JSON pre-pass quadratic time on wide statements (`crates/pgarbor-sql/src/parser_sqljson.rs`) — **Wave 34**.
-- [ ] `#160` item 5: Negative count in binary multirange accepted (`crates/pgarbor-types/src/range/io.rs`) — **Wave 34**.
-- [ ] `#160` item 6: `scripts/app-fixtures.sh` wrong binary with relative target folder (`scripts/app-fixtures.sh:20`) — **Wave 34**.
-- [ ] `#160` item 7: `scripts/app-fixtures.sh` continues when `mktemp -d` fails (`scripts/app-fixtures.sh:23`) — **Wave 34**.
-- [ ] `#160` item 8: Tied thesaurus rules return every replacement instead of the last one (`crates/pgarbor-types/src/tslex/thesaurus.rs`) — **Wave 34**.
-- [ ] `#160` item 9: Partial reads accept stored network address with impossible prefix (`crates/pgarbor-types/src/tuple.rs:934`) — **Wave 34**.
-- [ ] `#160` item 10: Partial reads accept stored range with missing bound (`crates/pgarbor-types/src/tuple.rs:978`) — **Wave 34**.
-- [ ] `#186`: True non-blocking 2-phase `CREATE INDEX CONCURRENTLY` (`ShareUpdateExclusive`, `indisvalid=false`/`indisready=true` → build without blocking writers → validate) — **Wave 34**.
-- [ ] `#186`: True non-blocking `REINDEX CONCURRENTLY` — **Wave 34**.
+- [x] `#42`: Verify `cmd-create-statistics.planner-row-estimate-dependencies` passes under default deadline (live replay passed in `0.231 s` on `pgarbor-wave33`; **CLOSED** after PR `#460`).
+- [x] `#78`: Verify `btree-index.delete-vacuum-reinsert` timing (live replay passed in `0.803 s` on `pgarbor-wave33`; **CLOSED** after PR `#460`).
+- [x] `#160` item 1: Moving a branch's fork point must not strand a snapshot made by an older version (`crates/pgarbor-branches/src/history.rs`) — **Wave 34 (PR `#460`, `#160` CLOSED)**.
+- [x] `#160` item 2: Gate failure summary stays empty when test runner exits before first test (`.github/workflows/gate.yml`) — **Wave 34 (PR `#460`)**.
+- [x] `#160` item 3: Deferred unique recheck can reject a key whose previous owner was just deleted (`crates/pgarbor-exec/src/index_maint.rs`) — **Wave 34 (PR `#460`)**.
+- [x] `#160` item 4: SQL/JSON pre-pass quadratic time on wide statements (`crates/pgarbor-sql/src/parser_sqljson.rs`) — **Wave 34 (PR `#460`)**.
+- [x] `#160` item 5: Negative count in binary multirange accepted (`crates/pgarbor-types/src/range/io.rs`) — **Wave 34 (PR `#460`)**.
+- [x] `#160` item 6: `scripts/app-fixtures.sh` wrong binary with relative target folder (`scripts/app-fixtures.sh:20`) — **Wave 34 (PR `#460`)**.
+- [x] `#160` item 7: `scripts/app-fixtures.sh` continues when `mktemp -d` fails (`scripts/app-fixtures.sh:23`) — **Wave 34 (PR `#460`)**.
+- [x] `#160` item 8: Tied thesaurus rules return every replacement instead of the last one (`crates/pgarbor-types/src/tslex/thesaurus.rs`) — **Wave 34 (PR `#460`)**.
+- [x] `#160` item 9: Partial reads accept stored network address with impossible prefix (`crates/pgarbor-types/src/tuple.rs:934`) — **Wave 34 (PR `#460`)**.
+- [x] `#160` item 10: Partial reads accept stored range with missing bound (`crates/pgarbor-types/src/tuple.rs:978`) — **Wave 34 (PR `#460`)**.
+- [x] `#186`: True non-blocking 2-phase `CREATE INDEX CONCURRENTLY` (`ShareUpdateExclusive`, `indisvalid=false`/`indisready=true` → build without blocking writers → validate) — **Wave 34 (PR `#460`, `#186` CLOSED)**.
+- [x] `#186`: True non-blocking `REINDEX CONCURRENTLY` — **Wave 34 (PR `#460`)**.
 - [ ] External TCP `CREATE SUBSCRIPTION` publisher connect (`SQL-SUBSCRIPTION-CONNECT`, `crates/pgarbor-catalog/src/ddl/subscription.rs:509`) — **Wave 36**.
 - [ ] `pg_ident.conf` role maps for mTLS/peer auth — **Wave 38**.
 - [ ] Full `pg_hba.conf` syntax: quoted names, role groups, hostnames, regexes, `include` directives, line continuations (`WIRE-18`) — **Wave 38**.
@@ -84,7 +84,7 @@
 - [ ] **Speculative Execution / Branch-Per-Agent-Turn**: Invisible CoW overlay per agent tool-call that merges back *only* if evals/tests pass, returning structured row+schema diff (`pgarbor diff --format agent-trace`) — **Wave 35**.
 - [ ] **Built-In Hybrid Search Engine (Beyond Raw `pgvector`)**: Native BM25 (`pg_search`-compatible) index/scoring + Reciprocal Rank Fusion (RRF) + Matryoshka / binary & scalar quantized HNSW + pluggable embedding hooks — **Wave 35 & 37**.
 - [ ] **Branchable Agent Memory**: First-class versioned SQL + vector memory/context tables where forking a conversation or spawning a subagent forks its memory in `~0.2 ms` — **Wave 35**.
-- [ ] **AI SQL Firewall (`pgarbor guard`)**: AST/lexer-aware guardrails blocking unbounded `DELETE`/`UPDATE` (missing `WHERE`), DDL/`DROP`/`TRUNCATE`, denied tables, pre-execution `EXPLAIN` estimated-row/cost ceilings, and policy TOML — **Wave 34**.
+- [x] **AI SQL Firewall (`pgarbor guard`)**: AST/lexer-aware guardrails blocking unbounded `DELETE`/`UPDATE` (missing `WHERE`), DDL/`DROP`/`TRUNCATE`, denied tables, pre-execution `EXPLAIN` estimated-row/cost ceilings, and policy TOML — **Wave 34 (PR `#460`)**.
 - [ ] **Auto PII Column Redaction for Agent Roles**: Dynamic per-role/per-branch column masking (`email`, `ssn`, secrets) enforced inside query execution — **Wave 38**.
 - [ ] **Hosted Authenticated MCP / ChatGPT Workspace (`#240`)**: Org/project/branch scoped remote MCP service, explicit mutation scopes, confirmation dialogs, branch lineage & inline result UI (never exposing local dashboard listener) — **Wave 40**.
 
@@ -97,7 +97,7 @@
 - [ ] **SQL Time-Travel Queries (`#137`, `#191`)**: Query another branch or past timestamp/snapshot directly from the current session (`pgarbor_table_at(...)` / `AS OF`) — **Wave 35**.
 - [ ] **Online Background Hole-Punching GC (`#191`)**: Reclaim expired history pages automatically via `F_PUNCHHOLE` / `fallocate` without blocking or running offline `pgarbor compact` — **Wave 35**.
 - [ ] **3-Way Branch Merge & Cherry-Pick (`#137`)**: `pgarbor branch merge <src> --into <dst>` with `--dry-run`, schema + row-level conflict detection, and structured conflict reports — **Wave 35**.
-- [ ] **Git-Hook & Worktree Auto-Sync (`pgarbor git-hook`)**: Idempotent `.git/hooks/post-checkout` installer (worktree-aware via `git rev-parse --git-path`) calling `pgarbor branch for-git --create` on branch switches — **Wave 34**.
+- [x] **Git-Hook & Worktree Auto-Sync (`pgarbor git-hook`)**: Idempotent `.git/hooks/post-checkout` installer (worktree-aware via `git rev-parse --git-path`) calling `pgarbor branch for-git --create` on branch switches — **Wave 34 (PR `#460`)**.
 - [ ] **Database Bisect (`pgarbor bisect`)**: `git bisect` over a `.pga` file's commit history to pinpoint the exact commit/statement that broke an invariant or regressed a query plan — **Wave 35**.
 - [ ] **1-File Time-Capsule Bug Repro (`pgarbor record` / `pgarbor replay`)**: Bundle a failing prod/CI incident into a single redacted `.pga` + wire trace; step backward/forward through exact MVCC/lock state — **Wave 35**.
 - [ ] **Declarative Schema Apply (`pgarbor schema apply schema.sql`)**: Compute safe DDL migration from desired-state SQL file on a CoW fork, run hazard/data checks, and apply (Atlas/Skeema built in) — **Wave 35**.
@@ -130,15 +130,15 @@
 ## Pillar 6 — Unfair Speed & Scalability Frontiers (`#138`)
 
 - [ ] **Optional Durable Micro-WAL / Adaptive Commit-Log**: Sequential 1-`fdatasync` durable OLTP commit log checkpointing into CoW trees — target **5–10× lower write amp** and **3–5× higher durable single-client TPS** while preserving instant CoW branching and passing `kill -9` crash torture — **Wave 37**.
-- [ ] **NEON / AVX2+FMA SIMD `pgvector` Distance Kernels**: Zero-dep `std::arch` kernels for `dense_l2_squared`, `dense_dot`, `dense_cosine_distance`, `dense_l1`, `bit_hamming`/`bit_jaccard` with exact `f64` precision & WASM scalar fallback — **Wave 34**.
+- [x] **NEON / AVX2+FMA SIMD `pgvector` Distance Kernels**: Zero-dep `std::arch` kernels for `dense_l2_squared`, `dense_dot`, `dense_cosine_distance`, `dense_l1`, `bit_hamming`/`bit_jaccard` with exact `f64` precision & WASM scalar fallback — **Wave 34 (PR `#460`: 2.22× L2 / 2.03× dot arm64 NEON)**.
 - [ ] **10k–1M Vector HNSW Scale Benchmark (`scripts/bench_vector_scale.py`)**: Build time, P50/P95/P99 KNN latency, and `recall@10` tracking — **Wave 34 (10k/100k) & Wave 37 (1M)**.
 - [ ] **Disk-Resident & PQ/Scalar-Quantized HNSW**: Sub-10 ms P99 search over 1M+ vectors with ~8× lower RAM (replacing eager full-graph RAM load) — **Wave 37**.
 - [ ] **Vectorized Batch Executor**: 64–256 tuple batched pull path on `SeqScan` → `Filter` → `HashAgg` / `HashJoin` targeting 3–10× faster analytics than PG 18.7 — **Wave 37**.
 - [ ] **Expression Bytecode / Fast-Path Evaluator**: Reduce per-tuple `Box<dyn RowSource>` / AST dispatch overhead on hot scans and filters — **Wave 37**.
 - [ ] **Compact Binary Space-1 Catalog (`FORMAT_V3`) + Lazy Relation Loading**: Replace full-scan `serde_json` catalog loading for `< 10 ms` cold open on 500–5,000-table schemas — **Wave 37**.
 - [ ] **Compiled / Cached `StoredExpr` IR**: Eliminate runtime 60-pass re-parsing/re-binding of CHECKs, defaults, generated columns, views, and RLS policies — **Wave 37**.
-- [ ] **Built-In Query Advisor (`pgarbor advisor`)**: Missing PKs, high seq-scan tables, unused/duplicate indexes, slow queries (`pg_stat_statements`), file bloat, and runnable SQL recommendations — **Wave 34**.
-- [ ] **Persistent Wire Go SDK & `database/sql` Driver**: Kill subprocess-per-query (~100× latency win + real multi-statement transactions) — **Wave 34**.
+- [x] **Built-In Query Advisor (`pgarbor advisor`)**: Missing PKs, high seq-scan tables, unused/duplicate indexes, slow queries (`pg_stat_statements`), file bloat, and runnable SQL recommendations — **Wave 34 (PR `#460`)**.
+- [x] **Persistent Wire Go SDK & `database/sql` Driver**: Kill subprocess-per-query (**79.8×** speedup measured: `0.103 ms/q` vs `8.190 ms/q` + real multi-statement transactions) — **Wave 34 (PR `#460`)**.
 - [ ] **Automated CI Benchmark Regression Gate & Public Benchmarks Page**: Track regressions per PR and publish hardware/settings/method with strict durability disclosures — **Wave 37**.
 
 ---
@@ -153,7 +153,7 @@
 - [ ] **Fine-Grained Branch RBAC & Dynamic Per-Role/Per-Branch PII Masking**: Enforce branch-scoped read/write/admin grants and masked views — **Wave 38**.
 - [ ] **Built-In Prometheus `/metrics` Endpoint (`--metrics-port`)**: Export QPS, latency histograms, active connections, cache hit ratio, CoW bytes/commit, branch count, replication lag, and bloat — **Wave 38**.
 - [ ] **OpenTelemetry Distributed Query Tracing**: Trace context propagation and spans for parse/bind/plan/exec/commit — **Wave 38**.
-- [ ] **`pgarbor doctor --fix`**: Safe cleanup of unlocked orphaned `.compact-tmp`/`.export-tmp` files, dead-PID `postmaster.pid`/registry entries, and optional `--compact` — **Wave 34**.
+- [x] **`pgarbor doctor --fix`**: Safe cleanup of unlocked orphaned `.compact-tmp`/`.export-tmp` files, dead-PID `postmaster.pid`/registry entries, and optional `--compact` — **Wave 34 (PR `#460`)**.
 - [ ] **`pgarbor bench --vs-postgres`**: One-command user-facing local benchmark comparing PGArbor vs a target Postgres instance with durability disclosures — **Wave 37**.
 
 ---
@@ -163,7 +163,7 @@
 - [ ] **True PostgreSQL 18 Grammar Parser (`#236`)**: Replace `sqlparser 0.63` + 11,473-LOC `parser.rs` token-rewrite shims & 125 NUL-sentinel hacks with a real PG 18 `scan.l`/`gram.y` parser — **Wave 39**.
 - [ ] **Retire Legacy `pgarbor-plan` Fallbacks**: Absorb remaining single-table/upper-plan bail-outs into `optimizer/`, delete ~8–11k LOC of legacy `join`/`index`/`parallel`/`cost`/`paths`, and remove magic `PlanNode.props` smuggling (`__pgarbor_deferred_gather`) — **Wave 39**.
 - [ ] **Split Monolithic Crates**: Split `pgarbor-sql` (108k LOC) into `pgarbor-parse` + `pgarbor-bind`, and split `pgarbor-fdw` out of `pgarbor-exec` — **Wave 39**.
-- [ ] **Unblock `crates.io` `cargo package`**: Move `dashboard/` assets into `crates/pgarbor-cli/assets/dashboard/` and remove out-of-crate `include_str!("../../../../dashboard/...")` — **Wave 34**.
+- [x] **Unblock `crates.io` `cargo package`**: Move `dashboard/` assets into `crates/pgarbor-cli/assets/dashboard/` and remove out-of-crate `include_str!("../../../../dashboard/...")` — **Wave 34 (PR `#460`, 0 escaping `include_str!`)**.
 - [ ] **Consolidate Dual Stemmers & Slim Binary Profiles**: Deduplicate `frostem` + `rust-stemmers` and add optional feature profiles targeting ~35–45 MB slim native binary and sub-8 MiB brotli WASM — **Wave 39**.
 - [ ] **Roll Up 532 Amendments into `contracts/v2/crates/*.md`**: Consolidate and archive historical `contracts/amendments/*.md` files — **Wave 39**.
 - [ ] **Consolidate Integration Tests & Repo Web Stacks**: Deduplicate repeated local helpers across ~680 wave-named files in `crates/pgarbor/tests/it/` and rationalize `cloud/` vs `console/` — **Wave 39**.
@@ -175,7 +175,7 @@
 ## Pillar 9 — Ecosystem: SDKs, Framework Plugins, Studio, LSP/IDEs, Site & Public Releases (`#139`, `#140`, `#141`, `#142`, `#143`, `#144`, `#240`)
 
 ### SDKs & Embedded Adapters (`#139`, `#140`)
-- [ ] Go SDK: Persistent wire `Conn`/`Tx`, zero-dep SCRAM-SHA-256, and standard `database/sql` driver `"pgarbor"` — **Wave 34**.
+- [x] Go SDK: Persistent wire `Conn`/`Tx`, zero-dep SCRAM-SHA-256, and standard `database/sql` driver `"pgarbor"` — **Wave 34 (PR `#460`)**.
 - [ ] Go SDK: `pgx` adapter helper — **Wave 40**.
 - [ ] Python SDK: Async support, full type hints, DB-API 2.0, and `pgarbor://` SQLAlchemy dialect — **Wave 35**.
 - [ ] Node/TS SDK: Bun & Deno verification + Prisma/Drizzle embedded driver adapters — **Wave 35**.
@@ -204,8 +204,8 @@
 
 ## Pillar 10 — All 31 Open GitHub Issues Tracker
 
-- [ ] `#42` — Extended statistics dependency row estimates (Wave 34 verify/close)
-- [ ] `#78` — 20k B-tree delete/VACUUM/reinsert replay profile (Wave 34 verify/close)
+- [x] `#42` — Extended statistics dependency row estimates (**CLOSED** after PR `#460`)
+- [x] `#78` — 20k B-tree delete/VACUUM/reinsert replay profile (**CLOSED** after PR `#460`)
 - [ ] `#134` — Small boxed `PgError` + `result_large_err` (Wave 34 verify/close)
 - [ ] `#136` — Binary compatibility with PG 18 C extensions / RFC 003 M3 (Wave 39)
 - [ ] `#137` — PGArbor-native features: merge, review, cross-branch query, bisect, time-travel (Wave 35)
@@ -217,20 +217,20 @@
 - [ ] `#143` — Rebuilt website & docs (Wave 40)
 - [ ] `#144` — Roadmap after PG parity umbrella (Wave 40)
 - [ ] `#146` — CLI & shell polish (Wave 34–35)
-- [ ] `#151` — `sql_drop` event triggers (Wave 34 verify/close)
-- [ ] `#160` — Smaller PG differences from parity merge (Wave 34 fix 10 remaining & close)
-- [ ] `#186` — Non-blocking `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` (Wave 34)
+- [x] `#151` — `sql_drop` event triggers (**CLOSED** after PR `#460`)
+- [x] `#160` — Smaller PostgreSQL differences from parity merge (**CLOSED** after PR `#460`)
+- [x] `#186` — Non-blocking `CREATE INDEX CONCURRENTLY` / `REINDEX CONCURRENTLY` (**CLOSED** after PR `#460`)
 - [ ] `#187` — Drop-in replacement umbrella (Wave 36)
 - [ ] `#188` — PG regression & isolation suites (Wave 34 verify/close)
 - [ ] `#189` — Drop-in checks: container, drivers, frameworks, tools (Wave 36)
 - [ ] `#190` — Replication, standby, PITR & 2PC (Wave 36)
 - [ ] `#191` — Branch from any point in time (Wave 35)
 - [ ] `#196` — Bridge to PG file format (`pg_basebackup`, WAL tools) (Wave 39)
-- [ ] `#210` — Page-fill `ctid` numbering (Wave 34 verify/close)
-- [ ] `#218` — Follow PG 18.7 (Wave 34 verify/close)
+- [x] `#210` — Page-fill `ctid` numbering (**CLOSED** after PR `#460`)
+- [x] `#218` — Follow PG 18.7 (**CLOSED** after PR `#460`)
 - [ ] `#232` — All PG contrib extensions (Wave 34 verify/close)
 - [ ] `#234` — Row-horizon VACUUM (Wave 34 verify/close)
-- [ ] `#235` — TLS encrypted connections (Wave 34 verify/close)
+- [x] `#235` — TLS encrypted connections (**CLOSED** after PR `#460`; hardening tracked in `#464`)
 - [ ] `#236` — PG 18 grammar parser (Wave 39)
 - [ ] `#237` — Match PG plans (Wave 34 verify/close or residual tracking)
 - [ ] `#238` — `work_mem` disk spills (Wave 34 verify/close)
@@ -253,4 +253,65 @@
 - [ ] **Whitespace, commit trailer & secret-leak guard**: enforce `git diff --check`, signed commits / `Co-Authored-By`, and no secrets/session links in CI — **Wave 35**.
 - [ ] **Multi-language deterministic CI checks**: C `-std=c11 -Wall -Wextra -Werror` (+ ASAN/UBSAN run on `tools/pgarbor-pg-host/`), Python `py_compile` + AST checks, Go `go vet` + `go test -race`, JS/TS `node --check` + tests (`editors/vscode/`, `plugins/pgarbor/`, `bindings/node/`), Shell `bash -n` — **Wave 35**.
 - [ ] **Asset & version sync checks**: `crates/pgarbor-cli/assets/dashboard/` == `dashboard/`, `packaging/VERSION` synced across Cargo/npm/PyPI/VS Code/Homebrew, `Cargo.lock` untouched unless approved — **Wave 35**.
-- [ ] **Continuous post-roadmap audit loop**: after Pillars 1–11 complete, re-run multi-auditor passes, file issues, write a new roadmap if anything remains, and iterate until audits produce zero actionable findings — **Wave 40+**.
+- [ ] **Continuous post-roadmap audit loop**: after Pillars 1–12 complete, re-run multi-auditor passes, file issues, write a new roadmap if anything remains, and iterate until audits produce zero actionable findings — **Wave 40+**.
+
+---
+
+## Pillar 12 — Wave 34 Five-Auditor Deep Findings & Dev-Harness Overhaul (`#461`–`#466`)
+
+> Full uncompressed 212 KB report saved at `.claude/swarm/DEEP_AUDIT_WAVE34.md` (artifact `deep-audit-wave34.md`). **25 verified P0 findings** must be burned down FIRST starting in **Wave 35**!
+
+### A. `#461` — Storage, Core, Branches, Fault & Replication (12 P0 + 12 P1)
+- [ ] **P0**: Fix ChaCha20 nonce reuse (two-time pad) on `compact()`, spill-abort, rollback & crash recovery — per-write CSPRNG nonce (`encrypted.rs:443-466`) — **Wave 35**.
+- [ ] **P0**: Fix `reflink_detach` + `reidentify` destroying encrypted DBs & corrupting deferred commits (`detach.rs:146-211`) — **Wave 35**.
+- [ ] **P0**: Fix `backup.rs` & streaming replication (`primary.rs`/`standby.rs`) bypassing `Pager::deferred`/`in_flight` and leaking plaintext with `FEATURE_ENCRYPTED_PAGES` set — **Wave 35**.
+- [ ] **P0**: Eliminate triple split-brain history formats (`H` vs untraced `Mhist:` vs untraced `Mrepl_h:`) & clean `H` keys on branch delete/purge (`#191` prerequisite!) — **Wave 35**.
+- [ ] **P0**: Serialize `overlay.range_deletes` & `txn.features` in `PREPARE TRANSACTION` (`twophase.rs:193,437-446`) — **Wave 35**.
+- [ ] **P0**: Fix `LockManager::wait_for_transaction` permanent deadlock & lock leak (`locks/manager.rs:1355-1370`) — **Wave 35**.
+- [ ] **P0**: Fix `GroupCommit` `LeaderGuard::drop` permanent follower deadlock on unwind/panic (`group_commit.rs:1244-1263,1380-1388`) — **Wave 35**.
+- [ ] **P0**: Fix `Engine::branch_head` `has_history_reclaim` fast path leaving pre-existing snapshots unpinned (`engine.rs:856-880`) — **Wave 35**.
+- [ ] **P0**: Fix `StandbyNode` hole-punching active reader pages & ignoring `FEATURE_HISTORY_RECLAIM` / torn slots (`standby.rs:329-338`, `reclaim.rs:42-69`) — **Wave 35**.
+- [ ] **P0**: Add auth/TLS + ack-identity binding to `ReplicationServer` & fix permanent standby rejection after 32 cumulative connections (`primary.rs:64-73,195-220`) — **Wave 35**.
+- [ ] **P0**: Add `x.scope == reader.scope` check to `SsiTracker::read_replaced` (`ssi.rs:425-445`) — **Wave 35**.
+- [ ] **P0**: Fix `Engine::flush_logical_committed` race dropping committed CDC transactions & ignoring `prepared` (`engine.rs:562,688-718`) — **Wave 35**.
+- [ ] **P1**: Fix `StandbyNode` 200ms reclaim clamp, `SyncReplMode::Sync` ignored, `pages_sent` unchecked, unbounded `pending_pages`/`history`, `Mbackup_identity`/`Mpage_generation` stale, `create_slot_with_snapshot` race, sequence cache rollback/crash bugs, `reclaim_punch` checking in-memory SB, `verify_tree`/`verify_file`, `EncryptedFile::write_at` spanning `PAGES_OFFSET`, `OsFile::punch_hole` `EINTR`, `random_db_uuid` checking `getrandom`, corrupt-input OOM/32-bit truncation, `Engine::drop` flush, `CountingAllocator` (`memcount.rs`), and wire/prune `DiskReserve`/`start_backup`/`durability.rs`/logical slot persistence — **Wave 35–36**.
+
+### B. `#462` — Types, Catalog, SQL & Extensions (3 P0 + 17 P1)
+- [ ] **P0**: Fix `SET TIME ZONE '-1e30'` `i64::MIN.abs()` panic/UTC bypass (`tz.rs:53-54,474-478,505-510`) — **Wave 35**.
+- [ ] **P0**: Fix `sparsevec_l2_normalize` silently corrupting sparse vector indices on underflow (`vector.rs:1691-1701`) — **Wave 35**.
+- [ ] **P0**: Fix `CREATE EXTENSION bloom` (`"blhandler"` missing from `index_am::method_of`, `index_am.rs:171-189`, linked `#232`) — **Wave 35**.
+- [ ] **P1**: Fix `RAW_ESC` corrupting valid UTF-8, `isn` `typoutput` OIDs/`isn_out()`, `adopt_script_objects` leaks on `DROP EXTENSION`, `supabase_vault` non-superuser/non-default-schema, `pgjwt` missing `"alg"` + malleable base64url + `aes256_ctr` 64-bit nonce, `pg_jsonschema` stub & ignored keywords, `numeric` sci carry & `log(0.5, +Inf)`, regex budget/recursion, `BETWEEN SYMMETRIC CASE` & nested quantified operators, PL/pgSQL ASCII folding & `U&` escapes, `vector::subvector`, `btree_gist::date_dist` overflow, `seg` `.5`/`1.`, `xml2::xpath_string`, `pgcrypto` `unbase64`/`strtoint`, `information_schema.transforms`, and 8 PL/pgSQL contrib scripts `requires: &["plpgsql"]` / `postgres_fdw` 1.1→1.2 — **Wave 35–36**.
+- [ ] **P2**: Delete dead `contrib/intagg.rs`, `vector_has_eq`, `StoredExpr::bound`, 16 dead `UNSUPPORTED_HEADS`, 43 stale `CONTRIB_EXTENSIONS`, 19 stale `classify.rs` arms — **Wave 36**.
+
+### C. `#463` — Plan, Exec, Parallelism, Spill, FDW, C11 Host & Embedded API (5 P0 + 7 P1)
+- [ ] **P0**: Fix permanent deadlock in parallel `Gather` + `SharedHashTable` on worker spawn failure or panic (`node_gather.rs:258-267,370-400`) — **Wave 35**.
+- [ ] **P0**: Fix uninitialized heap read (UB) on `""` in C11 `pgarbor_pg_host.c:134-160,372-389` — **Wave 35**.
+- [ ] **P0**: Fix `LockRows` EvalPlanQual bypass returning wrong rows violating `WHERE`/`JOIN` quals (`recheck.rs:135-145,290`, `node_lock.rs:119`) — **Wave 35**.
+- [ ] **P0**: Fix remote SQL injection via unquoted cursor names in `dblink` (`fdw/dblink.rs:173,293,309`) — **Wave 35**.
+- [ ] **P0**: Fix C11 host OOB magic read, pre-magic `_PG_init()`, poisoned worker on rejected `load`, unexpanded `find_lib` double-load, and PG18-incompatible ABI magic (`pgarbor_pg_host.c`, `pg18_abi.h`) — **Wave 35**.
+- [ ] **P1**: Fix `postgres_fdw` non-libpq option crash/precedence/`password_required`, `fdw/pq.rs` SCRAM auth-skip bypass & SSRF & unbounded `would_block()`, parallel `pg_postmaster_start_time()`/`SubPlan` locks, spill `EMFILE` FD exhaustion + `temp_file_limit`/`log_temp_files`/`pg_stat_get_db_temp_*`/`WindowAgg` spill (linked `#238`), `postgres_fdw` pushdown/DateStyle/fetch_size, `simple_query`/`extended` dropped notices & split `queryid`s & temp-table cache bypass, C11 host re-entrant SPI/`SIGPIPE`/`strtoull`, `dblink` panic poison, `program.rs` child leak — **Wave 35–36**.
+- [ ] **P2**: Wire 6 planner cost GUCs advertised by `EXPLAIN (SETTINGS)` (`seq_page_cost`, `random_page_cost`, `effective_cache_size`, `cpu_*_cost`), fix `concurrent_index.rs` busy-spin retry, `node_scan.rs` backward view scan interrupts, `HashAgg`/`Memoize`/`ON CONFLICT`/`HashJoin` EXPLAIN bugs, and `PlanNode.props` smuggling — **Wave 36–37**.
+
+### D. `#464` — Wire Protocol, CLI, MCP, SDKs, WASM, VS Code & Packaging (5 P0 + 21 P1)
+- [ ] **P0**: Defer branch resolution/auto-creation in `pgarbor-wire` until AFTER `sessions` gate & auth, and authenticate against routed branch (`startup_flow.rs:176-184,254-275`, `auth.rs:146`) — **Wave 35**.
+- [ ] **P0**: Close MCP protected-branch guard bypass (`pgarbor_explain(analyze=false)` multi-statement injection, mutating SQL functions inside `SELECT`, `validate_read_only_filter` quote desync, immutable engine-level read-only session) (`cmd/mcp.rs:799-996,1326-1361,1537-1601`) — **Wave 35**.
+- [ ] **P0**: Enforce `rolreplication || rolsuper` in `logical_repl.rs` (drop `internal: true`) & support `replication` HBA selector (`logical_repl.rs:274-489`, `hba.rs:84,142`) — **Wave 35**.
+- [ ] **P0**: Guard `signals::send_signal(pid: u32, sig)` against `u32::MAX` -> `kill(-1, sig)` (`signals.rs:146-152`) — **Wave 35**.
+- [ ] **P0**: Add `untrustedWorkspaces: { supported: false }` & `"scope": "machine"` on `pgarbor.binaryPath` in `editors/vscode/package.json` — **Wave 35**.
+- [ ] **P1**: Fix wire `MsgWriter::finish` length saturation, non-local HBA `trust` + `VALID UNTIL`, `FrameReader` 3× OOM & slowloris deadline, TLS stuck `write_timeout`/busy-spin/`GSSENCRequest`/optional CRL, `logical_repl` SQL queries/Extended commits/`wal_level`/`confirmed_flush_lsn`, `simple_query` column-name raw-byte guard, Windows `cmd /C start` injection, control socket `/tmp` hijack & `chmod` race, `--key-file` `0600` & 32-byte passphrase & per-DB salt, `serve.rs` `|_| false` expiry sweeper & `PidFile` leak & `SIGHUP` reload, `postgres_front` `.sh` init order & `ssl_crl_file`, `pull` `sslmode`/HMAC salt/encryption key/`pk_def`, MCP `reset` `allow_protected`/`ephemeral_query` purge/`read_line`/TOML/`0600` audit log, `bundle` format_version/RO/single-pass/`oci-manifest`, `migrate check` signal guard/data-only deltas/missing hazards, `pgarbor-ffi` `catch_unwind`/`nparams`/`LAST_ERROR`/`missing_safety_doc`, Python/Node/Go SDK bugs, WASM `"main"` & OPFS Safari, VS Code license/`--command-stdin`/dirty buffer/webview reuse, `plugins/pgarbor/server.mjs` stderr deadlock/`EPIPE`, `install.sh`/`install.ps1`/`entrypoint.sh`/`migration-review`/`setup-pgarbor` — **Wave 35–36**.
+
+### E. `#465` — Dev Harness, `mise.toml`, Env, Script/MD Sprawl & Tooling Overhaul
+- [ ] Remove `incremental = false` from `Cargo.toml:95` (keep `debug = 0`; CI sets `CARGO_INCREMENTAL=0`) — **Wave 35**.
+- [ ] Deploy clean `mise.toml` (`[settings] auto_install = false`, `[env]` table removing boilerplate, Python `3.13`, `postgres = "18.7"`, `binaryen`, `ruff`, `shellcheck`, `actionlint`, `taplo`, `lefthook`, `cargo-deny`, `cargo-machete`, 1-command tasks) + `console/mise.toml` + `chmod 644 mise.lock` — **Wave 35**.
+- [ ] Add `.cargo/config.toml` + `mise.local.toml.example` (wiring already-installed `sccache 0.19.0`) + root dev `pyproject.toml` (`psycopg[binary]`, `pytest`, `pyyaml`, `ruff`) — **Wave 35**.
+- [ ] Add `lefthook.yml` (whitespace, `gitleaks`, `commit-msg` `Co-Authored-By:` & session-link guard, protected-path guard, `ruff`, `shellcheck`) + guard `alias ls=eza` with `[[ -t 1 ]]` — **Wave 35**.
+- [ ] Delete 4 dead scripts (`scripts/startup_time.py`, `scripts/startup_time_test.py`, `scripts/paperclip-verify.sh`, `console/scripts/schema.mjs`) + empty root `runs/` — **Wave 35**.
+- [ ] Prune landed `.claude/worktrees/` (396 dirs, >61.5 GB `target/`) & superseded `.claude/swarm/` archives (16 GB), reclaiming **100+ GB** — **Wave 35 (respect keep-list!)**.
+- [ ] Replace stale 49 KB `docs/HANDOFF.md` (fixes wrong `MIT OR Apache-2.0` legal claim!) with lean `<100`-line `docs/STATUS.md`; archive old `PARITY.md` wave logs; add `CLAUDE.md -> AGENTS.md` symlink & lean `AGENTS.md` (`<=70` lines); update `.claude/agents/pgeng.md` & stale docs (`CI_AND_ORACLE.md`, `WASM.md`, `upgrading.md`, `KNOWN_GAPS.md`, `CLOUD.md`, `README.md`) — **Wave 35**.
+- [ ] Consolidate `pr-source.yml` + `gate.yml` + `prerelease.yml` into clean unified workflows; migrate `console/scripts/*-check.mjs` to `node --test` — **Wave 36**.
+
+### F. `#466` — Deterministic Code-Health & Lint Ratchet Gate
+- [ ] Remove `-- -A warnings` from `.github/workflows/ci.yml:474`, add `[workspace.lints.clippy]` denies (`result_large_err = "deny"`, `missing_safety_doc = "deny"`, `undocumented_unsafe_blocks = "deny"`, `let_underscore_must_use = "deny"`, `allow_attributes_without_reason = "deny"`, `unsafe_op_in_unsafe_fn = "deny"`), and fix `scripts/ci-affected.py` blind spots — **Wave 35**.
+- [ ] Build `scripts/check_code_health.py` + `scripts/code_health_baseline.json` + CI `code-health` job (hard checks + file/fn/`#[allow]`/`unsafe`/NUL-sentinel/GUC/planner-fallback ratchets + `include/pgarbor.h` ↔ FFI 1:1 check + `CONTRIB_EXTENSIONS` ∩ `CONTROLS` disjointness + `empty_list.inc` staleness + signed `.abs()` ban) — **Wave 35**.
+- [ ] Add automated CI suites: all-52-extension install/update/non-superuser/non-default-schema/drop test, extension symbol bijectivity test, `EncryptedVfs` & deferred-commit matrix, C11 `pgarbor-pg-host` `-Werror` + ASan/UBSan, `bindings/node` & `editors/vscode` & `plugins/pgarbor` & `install.sh --self-test`, and PG 18.7 `regress`+`isolation` nightly/merge-queue gate (`#188`) — **Wave 35–36**.
+- [ ] Fix `scripts/bench_vector_scale.py::start_pgarbor_server` flags (`serve <db.pga> --host 127.0.0.1 --port <port> --auth trust` instead of `--data-dir`/`--listen`) & capture live 10k/100k SIMD HNSW numbers — **Wave 35**.

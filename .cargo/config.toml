@@ -1,0 +1,12 @@
+# Portable Cargo config for PGArbor.
+# Do NOT hardcode `-fuse-ld=mold` or `rustc-wrapper = "sccache"` unconditionally here,
+# because CI runners and fresh checkouts may not have them installed.
+# To enable sccache locally across worktrees, copy mise.local.toml.example to mise.local.toml.
+# To enable mold/lld on Linux locally, set in ~/.cargo/config.toml:
+#   [target.x86_64-unknown-linux-gnu]
+#   rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+[alias]
+nt = "nextest run --locked"
+wasm-check = "check --locked -p pgarbor-wasm --target wasm32-unknown-unknown"
+lint-engine = "clippy --locked --workspace --lib --bins"
