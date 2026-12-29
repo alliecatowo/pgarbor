@@ -45,6 +45,17 @@ pub struct ServeParams {
     pub opts: ServeOpts,
 }
 
+fn resolve_listen_info(server: &pgarbor_wire::Server, primary_host: &str, default_port: u16) -> CliResult<(u16, String)> {
+    match (server.tcp_addr(), server.unix_paths().first()) {
+        (Some(a), _) => Ok((a.port(), format!("{primary_host}:{}", a.port()))),
+        (None, Some(p)) => {
+            let port = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(".s.PGSQL.")).and_then(|s| s.parse().ok()).unwrap_or(default_port);
+            Ok((port, p.display().to_string()))
+        }
+        (None, None) => Err(CliError::internal("server has no listener")),
+    }
+}
+
 pub fn run(ctx: &mut Ctx, args: &ServeArgs) -> CliResult<Exit> {
     let target = crate::paths::resolve_target(args.file.as_deref(), &args.target)?;
     run_serve(ctx, ServeParams { target, opts: args.opts.clone() })
@@ -308,14 +319,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         cfg.hba.is_some(),
         cfg.tls_identity.is_some(),
     );
-    let (real_port, listen_label) = match (server.tcp_addr(), server.unix_paths().first()) {
-        (Some(a), _) => (a.port(), format!("{primary_host}:{}", a.port())),
-        (None, Some(p)) => {
-            let port = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(".s.PGSQL.")).and_then(|s| s.parse().ok()).unwrap_or(opts.port);
-            (port, p.display().to_string())
-        }
-        (None, None) => return Err(CliError::internal("server has no listener")),
-    };
+    let (real_port, listen_label) = resolve_listen_info(&server, &primary_host, opts.port)?;
     let metrics_server = match (metrics_port, metrics_registry.as_ref()) {
         (Some(port), Some(reg)) => {
             let bind = std::net::SocketAddr::from(([127, 0, 0, 1], port));

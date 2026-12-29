@@ -271,6 +271,16 @@ pub fn redact_sql_literals(sql: &str) -> String { redact_sql_inner(sql).0 }
 
 fn redact_sql_inner(sql: &str) -> (String, Vec<usize>) { redact_sql_depth(sql, 0) }
 
+fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
+    i += 2; let mut d = 1usize;
+    while i < bytes.len() && d > 0 {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') { d += 1; i += 2; }
+        else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') { d -= 1; i += 2; }
+        else { i += 1; }
+    }
+    i
+}
+
 fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
     if depth >= MAX_REDACT_DEPTH { return (redact_pii_text(sql), Vec::new()); }
     let bytes = sql.as_bytes();
@@ -286,46 +296,27 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
     let (mut pending_kv_fn, mut kv_frames) = (false, Vec::<KvFrame>::new());
     let (mut pending_wrap_fn, mut secret_fn_depths) = (false, Vec::<usize>::new());
     let (mut secret_rhs_frames, mut case_stack, mut saw_json_arrow) = (Vec::<(usize, bool)>::new(), Vec::<(usize, bool, bool)>::new(), false);
-    let active_secret = |last: &str, vc: &Option<(Vec<String>, usize, bool)>, sc: &Option<(Vec<String>, usize, usize)>,
-                         cfgs: &[(u8, usize)], kvs: &[KvFrame], sf: &[usize], rhs: &[(usize, bool)], cases: &[(usize, bool, bool)]| -> bool {
-        cfgs.last().is_some_and(|&(st, _)| st == 3)
-            || kvs.last().is_some_and(|f| f.arg_idx % 2 == 1 && f.key_is_secret)
-            || !sf.is_empty()
-            || rhs.last().is_some_and(|&(_, on)| on)
-            || cases.last().is_some_and(|&(_, sec, res)| sec && res)
-            || is_secret_key(last)
-            || vc.as_ref().and_then(|(c, idx, _)| c.get(*idx)).is_some_and(|n| is_secret_key(n))
-            || sc.as_ref().and_then(|(c, idx, _)| c.get(*idx)).is_some_and(|n| is_secret_key(n))
-    };
     while i < bytes.len() {
         let b = bytes[i];
+        let active = set_cfg_stack.last().is_some_and(|&(st, _)| st == 3) || kv_frames.last().is_some_and(|f| f.arg_idx % 2 == 1 && f.key_is_secret)
+            || !secret_fn_depths.is_empty() || secret_rhs_frames.last().is_some_and(|&(_, on)| on) || case_stack.last().is_some_and(|&(_, sec, res)| sec && res)
+            || is_secret_key(&last_ident) || values_cols.as_ref().and_then(|(c, idx, _)| c.get(*idx)).is_some_and(|n| is_secret_key(n))
+            || select_cols.as_ref().and_then(|(c, idx, _)| c.get(*idx)).is_some_and(|n| is_secret_key(n));
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
             let s = i; while i < bytes.len() && bytes[i] != b'\n' { i += 1; } out.push_str(&sql[s..i]);
         } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let s = i; i += 2; let mut d = 1usize;
-            while i < bytes.len() && d > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') { d += 1; i += 2; }
-                else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') { d -= 1; i += 2; }
-                else { i += 1; }
-            }
-            out.push_str(&sql[s..i]);
+            let s = i; i = skip_block_comment(bytes, i); out.push_str(&sql[s..i]);
         } else if (b == b'-' || b == b'#') && bytes.get(i + 1) == Some(&b'>') {
             let n = if bytes.get(i + 2) == Some(&b'>') { 3 } else { 2 };
-            out.push_str(&sql[i..i + n]); i += n;
-            saw_json_arrow = true; last_ident.clear();
-        } else if ((b == b'U' || b == b'u') && bytes.get(i + 1) == Some(&b'&') && bytes.get(i + 2) == Some(&b'"')
-                    && (i == 0 || !is_ident_char(bytes[i - 1])))
-               || b == b'"'
-        {
-            let is_uni = b != b'"';
-            let s = i; if is_uni { i += 2; }
+            out.push_str(&sql[i..i + n]); i += n; saw_json_arrow = true; last_ident.clear();
+        } else if ((b == b'U' || b == b'u') && bytes.get(i + 1) == Some(&b'&') && bytes.get(i + 2) == Some(&b'"') && (i == 0 || !is_ident_char(bytes[i - 1]))) || b == b'"' {
+            let is_uni = b != b'"'; let s = i; if is_uni { i += 2; }
             i += 1; let cs = i; let (mut inner_end, mut has_close) = (i, false);
             while i < bytes.len() {
                 if bytes[i] == b'"' { inner_end = i; i += 1; if bytes.get(i) == Some(&b'"') { i += 1; continue; } has_close = true; break; }
                 i += 1;
             }
-            let inner = &sql[cs..if has_close { inner_end } else { i }];
-            let mut uesc_char = '\\';
+            let inner = &sql[cs..if has_close { inner_end } else { i }]; let mut uesc_char = '\\';
             if is_uni && has_close && let Some((end_pos, ec)) = parse_uescape(sql, i) { uesc_char = ec; i = end_pos; }
             out.push_str(&sql[s..i]);
             let unq = inner.replace("\"\"", "\"");
@@ -349,24 +340,16 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 if bytes[i] == b'\'' { if bytes.get(i + 1) == Some(&b'\'') { i += 2; continue; } break; }
                 i += 1;
             }
-            let inner = &sql[cs..i];
-            let has_close = i < bytes.len();
-            if has_close { i += 1; }
+            let inner = &sql[cs..i]; let has_close = i < bytes.len(); if has_close { i += 1; }
             let (mut uesc_suffix, mut uesc_char) = (None::<&str>, '\\');
-            if is_uni && has_close && let Some((end_pos, ec)) = parse_uescape(sql, i) {
-                uesc_char = ec; uesc_suffix = Some(&sql[i..end_pos]); i = end_pos;
-            }
+            if is_uni && has_close && let Some((end_pos, ec)) = parse_uescape(sql, i) { uesc_char = ec; uesc_suffix = Some(&sql[i..end_pos]); i = end_pos; }
             let decoded_owned = if is_uni { Some(decode_pg_unicode_escapes(&inner.replace("''", "'"), uesc_char)) }
                 else if is_esc { Some(unescape_e_str(inner)) } else { None };
-            let logical = decoded_owned.as_deref().unwrap_or(inner);
-            let logical_lower = logical.to_ascii_lowercase();
+            let logical_lower = decoded_owned.as_deref().unwrap_or(inner).to_ascii_lowercase();
             let is_arrow = saw_json_arrow; saw_json_arrow = false;
-            let is_sec = active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_fn_depths, &secret_rhs_frames, &case_stack);
-            let dyn_sql = (saw_do || saw_execute) && !is_sec;
-            if dyn_sql {
+            if (saw_do || saw_execute) && !active {
                 saw_do = false; saw_execute = false;
-                let unesc = decoded_owned.unwrap_or_else(|| inner.replace("''", "'"));
-                let (red, _) = redact_sql_depth(&unesc, depth + 1);
+                let (red, _) = redact_sql_depth(&decoded_owned.unwrap_or_else(|| inner.replace("''", "'")), depth + 1);
                 if is_esc { out.push_str(&escape_e_str(&red)); } else { out.push_str(&red.replace('\'', "''")); }
             } else if set_cfg_stack.last().is_some_and(|&(st, d)| st == 1 && paren_depth >= d) {
                 emit_pii_or_raw(&mut out, inner, decoded_owned.as_deref(), is_esc);
@@ -374,9 +357,8 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             } else if kv_frames.last().is_some_and(|f| paren_depth >= f.depth && f.arg_idx % 2 == 0) {
                 emit_pii_or_raw(&mut out, inner, decoded_owned.as_deref(), is_esc);
                 if let Some(top) = kv_frames.last_mut() { top.key_is_secret |= is_secret_key(&logical_lower); }
-            } else if is_sec {
-                out.push_str("[REDACTED_SECRET]");
-            } else {
+            } else if active { out.push_str("[REDACTED_SECRET]"); }
+            else {
                 emit_pii_or_raw(&mut out, inner, decoded_owned.as_deref(), is_esc);
                 if is_arrow && is_secret_json_key(&logical_lower) { last_ident = "secret".into(); }
                 else if sql[i..].trim_start().starts_with("=>") { last_ident = logical_lower; }
@@ -387,21 +369,16 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             if let Some(tag_len) = parse_dollar_tag(&bytes[i..]) {
                 let tag = &sql[i..i + tag_len]; out.push_str(tag); i += tag_len; let cs = i;
                 let (end, adv) = sql[i..].find(tag).map_or((bytes.len(), 0), |rel| (i + rel, tag_len));
-                let inner = &sql[cs..end];
-                let is_arrow = saw_json_arrow; saw_json_arrow = false;
-                let is_sec = active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_fn_depths, &secret_rhs_frames, &case_stack);
-                if saw_do || saw_execute {
-                    saw_do = false; saw_execute = false;
-                    out.push_str(&redact_sql_depth(inner, depth + 1).0);
-                } else if set_cfg_stack.last().is_some_and(|&(st, d)| st == 1 && paren_depth >= d) {
+                let inner = &sql[cs..end]; let is_arrow = saw_json_arrow; saw_json_arrow = false;
+                if saw_do || saw_execute { saw_do = false; saw_execute = false; out.push_str(&redact_sql_depth(inner, depth + 1).0); }
+                else if set_cfg_stack.last().is_some_and(|&(st, d)| st == 1 && paren_depth >= d) {
                     out.push_str(&redact_pii_text(inner));
                     if is_secret_key(&inner.to_ascii_lowercase()) && let Some(top) = set_cfg_stack.last_mut() { top.0 = 2; }
                 } else if kv_frames.last().is_some_and(|f| paren_depth >= f.depth && f.arg_idx % 2 == 0) {
                     out.push_str(&redact_pii_text(inner));
                     if let Some(top) = kv_frames.last_mut() { top.key_is_secret |= is_secret_key(&inner.to_ascii_lowercase()); }
-                } else if is_sec {
-                    out.push_str("[REDACTED_SECRET]");
-                } else {
+                } else if active { out.push_str("[REDACTED_SECRET]"); }
+                else {
                     out.push_str(&redact_pii_text(inner));
                     if is_arrow && is_secret_json_key(&inner.to_ascii_lowercase()) { last_ident = "secret".into(); }
                 }
@@ -410,9 +387,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 let s = i; i += 1; saw_json_arrow = false;
                 while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
                 out.push_str(&sql[s..i]);
-                if i > s + 1 && active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_fn_depths, &secret_rhs_frames, &case_stack)
-                    && let Ok(n) = sql[s + 1..i].parse::<usize>()
-                { secret_params.push(n); }
+                if i > s + 1 && active && let Ok(n) = sql[s + 1..i].parse::<usize>() { secret_params.push(n); }
             }
         } else if is_ident_start(b) {
             let s = i; i += 1; while i < bytes.len() && is_ident_char(bytes[i]) { i += 1; }
@@ -452,10 +427,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                     if let Some((_, _, false)) = values_cols && paren_depth == 1 { values_cols = None; }
                     if let Some(top) = secret_rhs_frames.last_mut() && paren_depth == top.0 { top.1 = false; }
                 }
-                "case" => {
-                    let sec = active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_fn_depths, &secret_rhs_frames, &case_stack);
-                    case_stack.push((paren_depth, sec, false));
-                }
+                "case" => { case_stack.push((paren_depth, active, false)); }
                 "when" => { if let Some(top) = case_stack.last_mut() && paren_depth == top.0 { top.2 = false; } }
                 "then" | "else" => { if let Some(top) = case_stack.last_mut() && paren_depth == top.0 { top.2 = true; } }
                 "end" => { if case_stack.last().is_some_and(|&(d, _, _)| d == paren_depth) { case_stack.pop(); } }
@@ -475,9 +447,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                     else if pending_kv_fn { pending_kv_fn = false; kv_frames.push(KvFrame { depth: paren_depth, arg_idx: 0, key_is_secret: false }); }
                     else if pending_wrap_fn {
                         pending_wrap_fn = false;
-                        if active_secret(&last_ident, &values_cols, &select_cols, &set_cfg_stack, &kv_frames, &secret_fn_depths, &secret_rhs_frames, &case_stack) {
-                            secret_fn_depths.push(paren_depth);
-                        }
+                        if active { secret_fn_depths.push(paren_depth); }
                     } else if saw_update_set && !saw_update_set_lhs && is_secret_key(&last_ident) && values_cols.is_none() {
                         secret_rhs_frames.push((paren_depth, true));
                     } else if ((saw_insert && select_cols.is_none() && values_cols.is_none()) || (saw_update_set && saw_update_set_lhs))

@@ -29,14 +29,6 @@ pub const REIDENTIFY_TEMP_SUFFIX: &str = ".reidentify-tmp";
 /// Suffix of the temporary file `MicroWal::reset` writes before renaming over `<path>.wal`.
 pub const WAL_TEMP_SUFFIX: &str = ".wal.tmp";
 
-fn zeroize_bytes(bytes: &mut [u8]) {
-    for b in bytes.iter_mut() {
-        // SAFETY: `b` is a valid, exclusively borrowed, aligned pointer to one `u8`.
-        unsafe { std::ptr::write_volatile(b, 0); }
-    }
-    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-}
-
 fn open_create_new_private(vfs: &dyn Vfs, path: &Path) -> io::Result<Box<dyn FileIo>> {
     #[cfg(all(unix, not(target_arch = "wasm32")))]
     if let Some(host_path) = vfs.host_path(path) {
@@ -395,7 +387,7 @@ pub fn reidentify_encrypted(
             decrypt_page_block(old_enc.as_bytes(), old_mac.as_bytes(), sb.db_uuid, page_id, &old_block, &mut plain)
                 .map_err(|e| error::corrupt(format!("database file \"{}\": {e}", path.display())))?;
             let enc_res = encrypt_page_block(new_enc.as_bytes(), new_mac.as_bytes(), new_uuid, page_id, &plain, &mut new_block);
-            zeroize_bytes(&mut plain);
+            crate::io::encrypted::zeroize_bytes(&mut plain);
             enc_res.map_err(|e| error::corrupt(format!("database file \"{}\": {e}", tmp_path.display())))?;
             tmp_file.write_all_at(phys_off, &new_block).map_err(|e| error::write_failed(&tmp_path, &e))?;
         }

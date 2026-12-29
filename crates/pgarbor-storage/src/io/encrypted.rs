@@ -122,7 +122,7 @@ impl From<EncryptedPageError> for io::Error {
 
 /// Zeroize `bytes` with volatile byte writes and a `SeqCst` compiler fence so dead-store
 /// elimination cannot remove scrubbing.
-fn zeroize_bytes(bytes: &mut [u8]) {
+pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
     for byte in bytes.iter_mut() {
         // SAFETY: `byte` is a valid, exclusively borrowed, aligned pointer to one `u8`.
         unsafe {

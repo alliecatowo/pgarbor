@@ -22,8 +22,35 @@ function matchDollarQuoteTag(text, index) {
         return null;
     }
     const rest = text.slice(index);
-    const match = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(rest);
+    const match = /^\$(?:[\p{L}_\u0080-\uFFFF][\p{L}\p{N}_\u0080-\uFFFF]*)?\$/u.exec(rest);
     return match ? match[0] : null;
+}
+function findStringContinuation(text, from) {
+    let k = from;
+    let sawNewline = false;
+    while (k < text.length) {
+        const c = text[k];
+        if (c === "\n" || c === "\r") {
+            sawNewline = true;
+            k += 1;
+        }
+        else if (c === " " || c === "\t" || c === "\v" || c === "\f") {
+            k += 1;
+        }
+        else if (c === "-" && text[k + 1] === "-") {
+            k += 2;
+            while (k < text.length && text[k] !== "\n") {
+                k += 1;
+            }
+        }
+        else if (c === "'") {
+            return sawNewline ? k : -1;
+        }
+        else {
+            return -1;
+        }
+    }
+    return -1;
 }
 function splitSqlStatements(sql) {
     const spans = [];
@@ -118,9 +145,21 @@ function splitSqlStatements(sql) {
                 advance(1);
             }
             else if (ch === "'") {
-                inSingleStart = false;
-                escapeSingle = false;
-                advance(1);
+                const contQuote = escapeSingle ? findStringContinuation(sql, i + 1) : -1;
+                if (contQuote !== -1) {
+                    advance(1);
+                    while (i <= contQuote) {
+                        if (sql[i] !== " " && sql[i] !== "\t" && sql[i] !== "\r" && sql[i] !== "\n") {
+                            markToken(i, line, col);
+                        }
+                        advance(1);
+                    }
+                }
+                else {
+                    inSingleStart = false;
+                    escapeSingle = false;
+                    advance(1);
+                }
             }
             else {
                 advance(1);
@@ -153,7 +192,7 @@ function splitSqlStatements(sql) {
             advance(2);
             continue;
         }
-        if ((ch === "E" || ch === "e") && next === "'" && !(i > 0 && /[A-Za-z0-9_$]/.test(sql[i - 1]))) {
+        if ((ch === "E" || ch === "e") && next === "'" && !(i > 0 && /[\p{L}\p{N}_$\u0080-\uFFFF]/u.test(sql[i - 1]))) {
             inSingleStart = true;
             escapeSingle = true;
             markToken(i, line, col);
@@ -279,10 +318,21 @@ function stripStringsAndComments(sql) {
                 i += 2;
             }
             else if (ch === "'") {
-                inSingle = false;
-                escapeSingle = false;
-                out += " ";
-                i += 1;
+                const contQuote = escapeSingle ? findStringContinuation(sql, i + 1) : -1;
+                if (contQuote !== -1) {
+                    out += " ";
+                    i += 1;
+                    while (i <= contQuote) {
+                        out += sql[i] === "\n" ? "\n" : " ";
+                        i += 1;
+                    }
+                }
+                else {
+                    inSingle = false;
+                    escapeSingle = false;
+                    out += " ";
+                    i += 1;
+                }
             }
             else {
                 out += ch === "\n" ? "\n" : " ";
@@ -318,7 +368,7 @@ function stripStringsAndComments(sql) {
             i += 2;
             continue;
         }
-        if ((ch === "E" || ch === "e") && next === "'" && !(i > 0 && /[A-Za-z0-9_$]/.test(sql[i - 1]))) {
+        if ((ch === "E" || ch === "e") && next === "'" && !(i > 0 && /[\p{L}\p{N}_$\u0080-\uFFFF]/u.test(sql[i - 1]))) {
             inSingle = true;
             escapeSingle = true;
             out += "  ";
