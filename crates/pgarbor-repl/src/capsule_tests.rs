@@ -298,3 +298,70 @@ fn redact_rule_do_instead_also_and_unicode_hex_guard() {
     assert_eq!(decode_pg_unicode_escapes("\\+041", '\\'), "\\+041");
     assert_eq!(decode_pg_unicode_escapes("\\+000041", '\\'), "A");
 }
+
+#[test]
+fn redact_wave48_execute_dynamic_function_bodies_and_depth_cap() {
+    // 1. Dynamic EXECUTE format(...) — both keyword in format string and secret key in arg.
+    let fmt1 = redact_sql_literals("EXECUTE format('ALTER ROLE %I WITH PASSWORD %L', 'app', 'fmt_secret_1');");
+    assert!(!fmt1.contains("fmt_secret_1") && fmt1.contains("[REDACTED_SECRET]"), "fmt1={fmt1}");
+    let fmt2 = redact_sql_literals("EXECUTE format('SELECT set_config(%L, %L, true)', 'app.api_key', 'fmt_secret_2');");
+    assert!(!fmt2.contains("fmt_secret_2") && fmt2.contains("[REDACTED_SECRET]"), "fmt2={fmt2}");
+    let fmt3 = redact_sql_literals("EXECUTE format('INSERT INTO u (id, %I) VALUES (1, %L)', 'password', 'fmt_secret_3');");
+    assert!(!fmt3.contains("fmt_secret_3") && fmt3.contains("[REDACTED_SECRET]"), "fmt3={fmt3}");
+    let fmt_ok = redact_sql_literals("EXECUTE format('SELECT * FROM u WHERE note = %L', 'alice@example.com');");
+    assert!(fmt_ok.contains("[REDACTED_EMAIL]") && !fmt_ok.contains("alice@example.com"), "fmt_ok={fmt_ok}");
+
+    // 2. Dynamic EXECUTE ... || ... (including quote_literal, split keyword, and USING).
+    let cat1 = redact_sql_literals("EXECUTE 'ALTER ROLE app WITH PASSWORD ' || quote_literal('cat_secret_1');");
+    assert!(!cat1.contains("cat_secret_1") && cat1.contains("[REDACTED_SECRET]"), "cat1={cat1}");
+    let cat2 = redact_sql_literals("EXECUTE 'UPDATE u SET password = ''' || 'cat_secret_2' || '''';");
+    assert!(!cat2.contains("cat_secret_2") && cat2.contains("[REDACTED_SECRET]"), "cat2={cat2}");
+    let cat3 = redact_sql_literals("EXECUTE 'ALTER ROLE app WITH ' || 'PASS' || 'WORD ' || quote_literal('cat_secret_3');");
+    assert!(!cat3.contains("cat_secret_3") && cat3.contains("[REDACTED_SECRET]"), "cat3={cat3}");
+    let cat4 = redact_sql_literals("EXECUTE 'SELECT set_config(' || quote_literal('app.token') || ', ' || quote_literal('cat_secret_4') || ', true)';");
+    assert!(!cat4.contains("cat_secret_4") && cat4.contains("[REDACTED_SECRET]"), "cat4={cat4}");
+    let exec_using = redact_sql_literals("EXECUTE 'ALTER ROLE app WITH PASSWORD $1' USING 'using_secret_5';");
+    assert!(!exec_using.contains("using_secret_5") && exec_using.contains("[REDACTED_SECRET]"), "exec_using={exec_using}");
+
+    // Subsequent statement after `;` must not remain stuck in dynamic EXECUTE redaction.
+    let after = redact_sql_literals("EXECUTE format('ALTER ROLE %I WITH PASSWORD %L', 'app', 'pw_a'); SELECT 'keep_after';");
+    assert!(!after.contains("pw_a") && after.contains("'keep_after'"), "after={after}");
+
+    // 3. EXECUTE (...) preserving saw_execute across `(`.
+    let par1 = redact_sql_literals("EXECUTE ('ALTER ROLE app WITH PASSWORD ''paren_secret_1''');");
+    assert!(!par1.contains("paren_secret_1") && par1.contains("[REDACTED_SECRET]"), "par1={par1}");
+    let par2 = redact_sql_literals("EXECUTE (($$ALTER ROLE app WITH PASSWORD 'paren_secret_2'$$));");
+    assert!(!par2.contains("paren_secret_2") && par2.contains("[REDACTED_SECRET]"), "par2={par2}");
+    let par3 = redact_sql_literals("EXECUTE (format('ALTER ROLE %I WITH PASSWORD %L', 'app', 'paren_secret_3'));");
+    assert!(!par3.contains("paren_secret_3") && par3.contains("[REDACTED_SECRET]"), "par3={par3}");
+    let par4 = redact_sql_literals("EXECUTE (SELECT 'ALTER ROLE app WITH PASSWORD ''paren_secret_4''');");
+    assert!(!par4.contains("paren_secret_4") && par4.contains("[REDACTED_SECRET]"), "par4={par4}");
+
+    // 4. CREATE [OR REPLACE] FUNCTION|PROCEDURE ... AS <str|$tag$> bodies.
+    let fn1 = redact_sql_literals(
+        "CREATE FUNCTION f() RETURNS void AS $$ BEGIN PERFORM set_config('app.api_key', 'fn_secret_1', true); END; $$ LANGUAGE plpgsql;",
+    );
+    assert!(!fn1.contains("fn_secret_1") && fn1.contains("[REDACTED_SECRET]"), "fn1={fn1}");
+    let fn2 = redact_sql_literals(
+        "CREATE OR REPLACE FUNCTION f(x text) RETURNS void LANGUAGE plpgsql AS $body$ BEGIN EXECUTE 'ALTER ROLE app WITH PASSWORD ''fn_secret_2'''; END; $body$;",
+    );
+    assert!(!fn2.contains("fn_secret_2") && fn2.contains("[REDACTED_SECRET]"), "fn2={fn2}");
+    let proc1 = redact_sql_literals(
+        "CREATE OR REPLACE PROCEDURE p() LANGUAGE plpgsql AS 'BEGIN ALTER ROLE app WITH PASSWORD ''proc_secret_3''; END;';",
+    );
+    assert!(!proc1.contains("proc_secret_3") && proc1.contains("[REDACTED_SECRET]"), "proc1={proc1}");
+
+    // Non-function CREATE ... AS statements must not be treated as function bodies.
+    let view_ok = redact_sql_literals("CREATE VIEW v AS SELECT 'keep_view' AS note;");
+    assert!(view_ok.contains("'keep_view'"), "view_ok={view_ok}");
+
+    // 5. Fail closed with "[REDACTED_SECRET]" when depth >= MAX_REDACT_DEPTH.
+    let mut nested = "ALTER ROLE app WITH PASSWORD 'deep_secret'".to_string();
+    for lvl in 0..=MAX_REDACT_DEPTH {
+        let tag = format!("$d{lvl}$");
+        nested = format!("DO {tag} {nested} {tag};");
+    }
+    let deep = redact_sql_literals(&nested);
+    assert!(!deep.contains("deep_secret") && deep.contains("[REDACTED_SECRET]"), "deep={deep}");
+    assert_eq!(redact_sql_depth("SELECT 'should_not_leak'", MAX_REDACT_DEPTH).0, "[REDACTED_SECRET]");
+}

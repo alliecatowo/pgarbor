@@ -281,8 +281,31 @@ fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+fn sql_mentions_secret(s: &str) -> bool {
+    let mut start = None::<usize>;
+    for (idx, b) in s.bytes().enumerate() {
+        if is_ident_char(b) {
+            if start.is_none() { start = Some(idx); }
+        } else if let Some(st) = start.take() && is_secret_key(&s[st..idx].to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    start.is_some_and(|st| is_secret_key(&s[st..].to_ascii_lowercase()))
+}
+
+fn push_exec_tail(tail: &mut String, piece: &str) {
+    for ch in piece.chars() {
+        tail.push(ch.to_ascii_lowercase());
+    }
+    if tail.len() > 64 {
+        let mut cut = tail.len() - 64;
+        while !tail.is_char_boundary(cut) { cut += 1; }
+        tail.drain(0..cut);
+    }
+}
+
 fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
-    if depth >= MAX_REDACT_DEPTH { return (redact_pii_text(sql), Vec::new()); }
+    if depth >= MAX_REDACT_DEPTH { return ("[REDACTED_SECRET]".into(), Vec::new()); }
     let bytes = sql.as_bytes();
     let (mut out, mut secret_params) = (String::with_capacity(sql.len()), Vec::new());
     let (mut i, mut last_ident) = (0usize, String::new());
@@ -292,6 +315,9 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
     let (mut saw_insert, mut saw_update, mut saw_update_set, mut saw_update_set_lhs) = (false, false, false, false);
     let (mut capturing_cols, mut paren_depth, mut in_insert_from) = (false, 0usize, false);
     let (mut saw_do, mut saw_execute, mut saw_do_lang) = (false, false, false);
+    let (mut exec_dyn, mut exec_dyn_secret, mut just_saw_exec_lit, mut last_exec_secret) = (false, false, false, false);
+    let mut exec_concat_tail = String::new();
+    let (mut saw_create, mut saw_create_or, mut saw_create_fn, mut saw_fn_as) = (false, false, false, false);
     let (mut pending_set_cfg, mut set_cfg_stack) = (false, Vec::<(u8, usize)>::new());
     let (mut pending_kv_fn, mut kv_frames) = (false, Vec::<KvFrame>::new());
     let (mut pending_wrap_fn, mut secret_fn_depths) = (false, Vec::<usize>::new());
@@ -349,10 +375,28 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             let logical_lower = decoded_owned.as_deref().unwrap_or(inner).to_ascii_lowercase();
             let is_arrow = saw_json_arrow; saw_json_arrow = false;
             let was_lang_name = saw_do_lang;
-            let was_exec_body = !was_lang_name && (saw_do || saw_execute);
+            let was_fn_body = !was_lang_name && saw_fn_as;
+            let was_exec_start = !was_lang_name && saw_execute;
+            let was_dyn_exec = !was_lang_name && exec_dyn;
+            let was_exec_body = !was_lang_name && (saw_do || was_exec_start || was_fn_body || (was_dyn_exec && !exec_dyn_secret));
             if was_lang_name { saw_do_lang = false; } else { saw_do = false; saw_execute = false; }
-            if was_exec_body && !active {
-                let (red, _) = redact_sql_depth(&decoded_owned.unwrap_or_else(|| inner.replace("''", "'")), depth + 1);
+            if was_fn_body { saw_fn_as = false; saw_create_fn = false; }
+            if was_dyn_exec && exec_dyn_secret {
+                out.push_str("[REDACTED_SECRET]");
+            } else if was_exec_body && !active {
+                let decoded_body = decoded_owned.unwrap_or_else(|| inner.replace("''", "'"));
+                if was_exec_start || was_dyn_exec {
+                    push_exec_tail(&mut exec_concat_tail, &decoded_body);
+                    let mentions = sql_mentions_secret(&decoded_body) || sql_mentions_secret(&exec_concat_tail);
+                    if was_dyn_exec {
+                        exec_dyn_secret |= mentions;
+                    } else {
+                        just_saw_exec_lit = true;
+                        last_exec_secret = mentions;
+                    }
+                }
+                let (mut red, _) = redact_sql_depth(&decoded_body, depth + 1);
+                if was_dyn_exec { red = redact_pii_text(&red); }
                 if is_esc { out.push_str(&escape_e_str(&red)); } else { out.push_str(&red.replace('\'', "''")); }
             } else if set_cfg_stack.last().is_some_and(|&(st, d)| st == 1 && paren_depth >= d) {
                 emit_pii_or_raw(&mut out, inner, decoded_owned.as_deref(), is_esc);
@@ -373,10 +417,29 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 let tag = &sql[i..i + tag_len]; out.push_str(tag); i += tag_len; let cs = i;
                 let (end, adv) = sql[i..].find(tag).map_or((bytes.len(), 0), |rel| (i + rel, tag_len));
                 let inner = &sql[cs..end]; let is_arrow = saw_json_arrow; saw_json_arrow = false;
-                let was_exec_body = saw_do || saw_execute;
+                let was_fn_body = saw_fn_as;
+                let was_exec_start = saw_execute;
+                let was_dyn_exec = exec_dyn;
+                let was_exec_body = saw_do || was_exec_start || was_fn_body || (was_dyn_exec && !exec_dyn_secret);
                 saw_do = false; saw_execute = false; saw_do_lang = false;
-                if was_exec_body && !active { out.push_str(&redact_sql_depth(inner, depth + 1).0); }
-                else if set_cfg_stack.last().is_some_and(|&(st, d)| st == 1 && paren_depth >= d) {
+                if was_fn_body { saw_fn_as = false; saw_create_fn = false; }
+                if was_dyn_exec && exec_dyn_secret {
+                    out.push_str("[REDACTED_SECRET]");
+                } else if was_exec_body && !active {
+                    if was_exec_start || was_dyn_exec {
+                        push_exec_tail(&mut exec_concat_tail, inner);
+                        let mentions = sql_mentions_secret(inner) || sql_mentions_secret(&exec_concat_tail);
+                        if was_dyn_exec {
+                            exec_dyn_secret |= mentions;
+                        } else {
+                            just_saw_exec_lit = true;
+                            last_exec_secret = mentions;
+                        }
+                    }
+                    let mut red = redact_sql_depth(inner, depth + 1).0;
+                    if was_dyn_exec { red = redact_pii_text(&red); }
+                    out.push_str(&red);
+                } else if set_cfg_stack.last().is_some_and(|&(st, d)| st == 1 && paren_depth >= d) {
                     out.push_str(&redact_pii_text(inner));
                     if is_secret_key(&inner.to_ascii_lowercase()) && let Some(top) = set_cfg_stack.last_mut() { top.0 = 2; }
                 } else if kv_frames.last().is_some_and(|f| paren_depth >= f.depth && f.arg_idx % 2 == 0) {
@@ -392,7 +455,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 let s = i; i += 1; saw_json_arrow = false;
                 while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
                 out.push_str(&sql[s..i]);
-                if i > s + 1 && active && let Ok(n) = sql[s + 1..i].parse::<usize>() { secret_params.push(n); }
+                if i > s + 1 && (active || (exec_dyn && exec_dyn_secret)) && let Ok(n) = sql[s + 1..i].parse::<usize>() { secret_params.push(n); }
             }
         } else if is_ident_start(b) {
             let s = i; i += 1; while i < bytes.len() && is_ident_char(bytes[i]) { i += 1; }
@@ -400,10 +463,42 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false; saw_json_arrow = false;
             let keep_do_for_lang = saw_do && lower == "language";
             let consume_lang_name = saw_do_lang;
+            let was_saw_execute = saw_execute;
+            let prev_saw_create = saw_create;
+            let prev_saw_create_or = saw_create_or;
+            saw_create = false;
+            saw_create_or = false;
             saw_do_lang = keep_do_for_lang;
             if !keep_do_for_lang && !consume_lang_name { saw_do = false; saw_execute = false; }
             else if consume_lang_name { saw_execute = false; }
+            let prev_just_exec = just_saw_exec_lit;
+            just_saw_exec_lit = false;
+            if was_saw_execute {
+                match lower.as_str() {
+                    "format" | "concat" | "concat_ws" | "quote_literal" | "quote_nullable" | "select" => {
+                        exec_dyn = true;
+                        saw_execute = false;
+                    }
+                    "function" | "procedure" => {
+                        saw_execute = false;
+                        exec_dyn = false;
+                        exec_dyn_secret = false;
+                        last_exec_secret = false;
+                        exec_concat_tail.clear();
+                    }
+                    _ => {}
+                }
+            }
             match lower.as_str() {
+                "create" => { saw_create = true; saw_create_or = false; saw_create_fn = false; saw_fn_as = false; }
+                "or" if prev_saw_create => { saw_create = true; saw_create_or = true; }
+                "replace" if prev_saw_create_or => { saw_create = true; }
+                "function" | "procedure" if prev_saw_create && !was_saw_execute => { saw_create_fn = true; saw_fn_as = false; }
+                "as" if saw_create_fn && paren_depth == 0 => { saw_fn_as = true; }
+                "using" if prev_just_exec || exec_dyn => {
+                    exec_dyn = true;
+                    exec_dyn_secret |= last_exec_secret;
+                }
                 "insert" => {
                     saw_insert = true; saw_update = false; saw_update_set = false; saw_update_set_lhs = false;
                     saw_do = false; saw_execute = false; in_insert_from = false;
@@ -448,8 +543,22 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             if capturing_cols && paren_depth == 1 { pending_cols.push(lower.clone()); }
             if !is_skip_ident(&lower) { last_ident = lower; }
         } else {
+            if b == b'|' && bytes.get(i + 1) == Some(&b'|') {
+                pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false;
+                saw_json_arrow = false; saw_do = false; saw_execute = false; saw_do_lang = false;
+                if just_saw_exec_lit || exec_dyn {
+                    exec_dyn = true;
+                    exec_dyn_secret |= last_exec_secret;
+                    just_saw_exec_lit = false;
+                }
+                out.push_str("||");
+                i += 2;
+                continue;
+            }
             if !b.is_ascii_whitespace() && b != b'(' { pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false; }
-            if !b.is_ascii_whitespace() { saw_json_arrow = false; saw_do = false; saw_execute = false; saw_do_lang = false; }
+            if !b.is_ascii_whitespace() { saw_json_arrow = false; saw_do = false; saw_do_lang = false; }
+            if !b.is_ascii_whitespace() && b != b'(' { saw_execute = false; }
+            if !b.is_ascii_whitespace() && b != b')' { just_saw_exec_lit = false; }
             match b {
                 b'(' => {
                     paren_depth += 1;
@@ -504,6 +613,8 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 b';' => {
                     last_ident.clear(); saw_insert = false; saw_update = false; saw_update_set = false; saw_update_set_lhs = false;
                     capturing_cols = false; in_insert_from = false; saw_do = false; saw_execute = false; saw_do_lang = false; saw_json_arrow = false;
+                    exec_dyn = false; exec_dyn_secret = false; just_saw_exec_lit = false; last_exec_secret = false; exec_concat_tail.clear();
+                    saw_create = false; saw_create_or = false; saw_create_fn = false; saw_fn_as = false;
                     pending_cols.clear(); insert_cols.clear(); values_cols = None; select_cols = None;
                     set_cfg_stack.clear(); kv_frames.clear(); secret_fn_depths.clear(); secret_rhs_frames.clear(); case_stack.clear();
                     pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false;
