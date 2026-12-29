@@ -647,43 +647,41 @@ pub fn reclaim_punch(
     let apparent_size_bytes = container.snapshot().pager().file_len().unwrap_or(0);
     let apparent_warn = apparent_size_warning(apparent_size_bytes, cfg.max_file_bytes);
 
+    let skipped = |commit_seq, page_count, reachable_pages, candidate_pages, grace_remaining_us, punch_supported, reason: &str| {
+        Ok(ReclaimReport {
+            mode: cfg.mode,
+            commit_seq,
+            page_count,
+            reachable_pages,
+            candidate_pages,
+            punched_pages: 0,
+            punched_bytes: 0,
+            grace_remaining_us,
+            punch_supported,
+            skipped_reason: Some(reason.to_string()),
+            doctor_comparison: None,
+            apparent_size_bytes,
+            apparent_size_warning: apparent_warn.clone(),
+        })
+    };
+
     let Some(_maint) = coord.try_lock_maintenance() else {
         let cands = coord.candidates();
         let sb = container.superblock();
-        return Ok(ReclaimReport {
-            mode: cfg.mode,
-            commit_seq: cands.as_ref().map_or(sb.commit_seq, |c| c.commit_seq),
-            page_count: cands.as_ref().map_or(sb.page_count, |c| c.page_count),
-            reachable_pages: cands.as_ref().map_or(0, |c| c.reachable_pages),
-            candidate_pages: cands.as_ref().map_or(0, |c| c.candidates.len() as u64),
-            punched_pages: 0,
-            punched_bytes: 0,
-            grace_remaining_us: 0,
-            punch_supported: true,
-            skipped_reason: Some("compaction in progress".to_string()),
-            doctor_comparison: None,
-            apparent_size_bytes,
-            apparent_size_warning: apparent_warn,
-        });
+        return skipped(
+            cands.as_ref().map_or(sb.commit_seq, |c| c.commit_seq),
+            cands.as_ref().map_or(sb.page_count, |c| c.page_count),
+            cands.as_ref().map_or(0, |c| c.reachable_pages),
+            cands.as_ref().map_or(0, |c| c.candidates.len() as u64),
+            0,
+            true,
+            "compaction in progress",
+        );
     };
 
     let Some(cands) = coord.candidates() else {
         let sb = container.superblock();
-        return Ok(ReclaimReport {
-            mode: cfg.mode,
-            commit_seq: sb.commit_seq,
-            page_count: sb.page_count,
-            reachable_pages: 0,
-            candidate_pages: 0,
-            punched_pages: 0,
-            punched_bytes: 0,
-            grace_remaining_us: 0,
-            punch_supported: true,
-            skipped_reason: Some("no staged candidates".to_string()),
-            doctor_comparison: None,
-            apparent_size_bytes,
-            apparent_size_warning: apparent_warn,
-        });
+        return skipped(sb.commit_seq, sb.page_count, 0, 0, 0, true, "no staged candidates");
     };
 
     let snap = container.snapshot();
@@ -694,60 +692,54 @@ pub fn reclaim_punch(
         || cands.page_size != snap.page_size()
     {
         coord.clear_candidates();
-        return Ok(ReclaimReport {
-            mode: cfg.mode,
-            commit_seq: cands.commit_seq,
-            page_count: cands.page_count,
-            reachable_pages: cands.reachable_pages,
-            candidate_pages: cands.candidates.len() as u64,
-            punched_pages: 0,
-            punched_bytes: 0,
-            grace_remaining_us: 0,
-            punch_supported: true,
-            skipped_reason: Some("file identity or generation changed".to_string()),
-            doctor_comparison: None,
-            apparent_size_bytes,
-            apparent_size_warning: apparent_warn,
-        });
+        return skipped(
+            cands.commit_seq,
+            cands.page_count,
+            cands.reachable_pages,
+            cands.candidates.len() as u64,
+            0,
+            true,
+            "file identity or generation changed",
+        );
     }
 
     let grace_us = cfg.effective_grace_us();
     let elapsed_us = now_us.saturating_sub(cands.captured_at_us);
     let grace_remaining_us = grace_us.saturating_sub(elapsed_us);
     if grace_remaining_us > 0 {
-        return Ok(ReclaimReport {
-            mode: cfg.mode,
-            commit_seq: cands.commit_seq,
-            page_count: cands.page_count,
-            reachable_pages: cands.reachable_pages,
-            candidate_pages: cands.candidates.len() as u64,
-            punched_pages: 0,
-            punched_bytes: 0,
+        return skipped(
+            cands.commit_seq,
+            cands.page_count,
+            cands.reachable_pages,
+            cands.candidates.len() as u64,
             grace_remaining_us,
-            punch_supported: true,
-            skipped_reason: Some("grace period not elapsed".to_string()),
-            doctor_comparison: None,
-            apparent_size_bytes,
-            apparent_size_warning: apparent_warn,
-        });
+            true,
+            "grace period not elapsed",
+        );
     }
 
     if cfg.mode == ReclaimMode::ReportOnly {
-        return Ok(ReclaimReport {
-            mode: cfg.mode,
-            commit_seq: cands.commit_seq,
-            page_count: cands.page_count,
-            reachable_pages: cands.reachable_pages,
-            candidate_pages: cands.candidates.len() as u64,
-            punched_pages: 0,
-            punched_bytes: 0,
-            grace_remaining_us: 0,
-            punch_supported: true,
-            skipped_reason: Some("report-only mode".to_string()),
-            doctor_comparison: None,
-            apparent_size_bytes,
-            apparent_size_warning: apparent_warn,
-        });
+        return skipped(
+            cands.commit_seq,
+            cands.page_count,
+            cands.reachable_pages,
+            cands.candidates.len() as u64,
+            0,
+            true,
+            "report-only mode",
+        );
+    }
+
+    if crate::backup::is_backup_active_for(snap.db_uuid()) {
+        return skipped(
+            cands.commit_seq,
+            cands.page_count,
+            cands.reachable_pages,
+            cands.candidates.len() as u64,
+            0,
+            true,
+            "backup in progress",
+        );
     }
 
     container.inner.check_writable()?;

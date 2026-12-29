@@ -104,14 +104,17 @@ mod native {
             const { Cell::new(Current { low: 0, reserve: SMALL_RESERVE, deepest: usize::MAX, budget: FULL }) };
     }
 
-    fn remaining() -> usize {
-        let low = CURRENT.get().low;
+    pub(super) fn remaining_from(low: usize, platform_remaining: Option<usize>) -> usize {
         if low == 0 {
-            // `None`: the platform does not tell, and the overflow it would prevent is as before.
-            stacker::remaining_stack().unwrap_or(usize::MAX)
+            // `None`: the platform does not tell; fail safe to growing or switching the stack.
+            platform_remaining.unwrap_or(0)
         } else {
             (stack_pointer() as usize).saturating_sub(low)
         }
+    }
+
+    fn remaining() -> usize {
+        remaining_from(CURRENT.get().low, stacker::remaining_stack())
     }
 
     pub(super) fn has_room() -> bool {
@@ -371,5 +374,12 @@ mod tests {
         assert!(first.abs_diff(deep(here)) < 4096);
         assert!(deep(|| recurse(0)) > 0);
         assert!(deep(|| deep(|| 7)) == 7);
+    }
+
+    #[test]
+    fn unknown_platform_remaining_fails_safe_to_zero() {
+        assert_eq!(native::remaining_from(0, None), 0);
+        assert_eq!(native::remaining_from(0, Some(4096)), 4096);
+        assert!(native::remaining_from(1, None) > 0);
     }
 }

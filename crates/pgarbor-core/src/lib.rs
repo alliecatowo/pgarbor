@@ -54,6 +54,8 @@ mod aborted;
 mod autovacuum;
 pub mod attempt;
 mod exported;
+#[cfg(test)]
+mod logical_audit_tests;
 
 pub use alloc::IdAllocator;
 pub use pgarbor_storage::{FEATURE_BUILTIN_FAMILY_MEMBERS, FEATURE_COMPOSITE_VERSIONS, FEATURE_LONG_VALUES, FEATURE_PAGE_ROOM};
