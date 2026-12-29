@@ -13,10 +13,23 @@ import ctypes
 import json
 import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, Iterator, Sequence
+from urllib.parse import quote, unquote
 
-__all__ = ["connect", "Connection", "Cursor", "Error", "version",
-           "TRANSACTION_STATUS_IDLE", "TRANSACTION_STATUS_INTRANS", "TRANSACTION_STATUS_INERROR"]
+__all__ = [
+    "connect",
+    "branch_url",
+    "Connection",
+    "EphemeralBranch",
+    "Cursor",
+    "Error",
+    "version",
+    "TRANSACTION_STATUS_IDLE",
+    "TRANSACTION_STATUS_INTRANS",
+    "TRANSACTION_STATUS_INERROR",
+]
 
 PGA_OPEN_CREATE = 1
 PGA_OPEN_READONLY = 2
@@ -32,6 +45,8 @@ _TXN_STATUS = {
     ord("T"): TRANSACTION_STATUS_INTRANS,
     ord("E"): TRANSACTION_STATUS_INERROR,
 }
+
+_ephemeral_seq = 0
 
 
 class Error(Exception):
@@ -79,24 +94,37 @@ def _load():
         return _lib
     lib = ctypes.CDLL(_find_lib())
     c_str = ctypes.c_char_p
+    c_void = ctypes.c_void_p
+    u32 = ctypes.c_uint32
     u64 = ctypes.c_uint64
     lib.pga_version.restype = c_str
     for fn in ("pga_errcode", "pga_errmsg", "pga_errdetail", "pga_errhint"):
         getattr(lib, fn).restype = c_str
         getattr(lib, fn).argtypes = []
-    lib.pga_open.argtypes = [c_str, ctypes.c_uint32, ctypes.POINTER(u64)]
+    lib.pga_open.argtypes = [c_str, u32, ctypes.POINTER(u64)]
     lib.pga_close.argtypes = [u64]
     lib.pga_session_open.argtypes = [u64, c_str, c_str, c_str, ctypes.POINTER(u64)]
     lib.pga_session_close.argtypes = [u64]
     lib.pga_exec_json.argtypes = [u64, c_str]
-    lib.pga_exec_json.restype = ctypes.c_void_p  # keep the raw pointer so we can free it
-    lib.pga_string_free.argtypes = [ctypes.c_void_p]
+    lib.pga_exec_json.restype = c_void  # keep the raw pointer so we can free it
+    lib.pga_exec_params_json.argtypes = [u64, c_str, u32, ctypes.POINTER(c_str)]
+    lib.pga_exec_params_json.restype = c_void
+    lib.pga_string_free.argtypes = [c_void]
     lib.pga_txn_status.argtypes = [u64]
     lib.pga_txn_status.restype = ctypes.c_int  # 'I', 'T' or 'E'; 0 on error
     lib.pga_branch_create.argtypes = [u64, c_str, c_str]
     lib.pga_branch_delete.argtypes = [u64, c_str]
     lib.pga_branch_list.argtypes = [u64]
     lib.pga_branch_list.restype = c_str
+    lib.pga_branch_directory_json.argtypes = [u64]
+    lib.pga_branch_directory_json.restype = c_void
+    lib.pga_snapshot_create.argtypes = [u64, c_str, c_str]
+    lib.pga_branch_from_snapshot.argtypes = [u64, c_str, c_str, c_str]
+    lib.pga_branch_diff_json.argtypes = [u64, c_str, c_str]
+    lib.pga_branch_diff_json.restype = c_void
+    lib.pga_branch_reset.argtypes = [u64, c_str, c_str]
+    lib.pga_branch_undo.argtypes = [u64, c_str, c_str, c_str]
+    lib.pga_compact.argtypes = [u64]
     _lib = lib
     return lib
 
@@ -106,6 +134,73 @@ def _last_error() -> Error:
     dec = lambda b: b.decode("utf-8", "replace") if b else None  # noqa: E731
     return Error(dec(lib.pga_errcode()) or "XX000", dec(lib.pga_errmsg()) or "unknown error",
                  dec(lib.pga_errdetail()), dec(lib.pga_errhint()))
+
+
+def _decode_owned_json(ptr: int | None) -> Any:
+    lib = _load()
+    if not ptr:
+        raise _last_error()
+    try:
+        return json.loads(ctypes.string_at(ptr).decode("utf-8"))
+    finally:
+        lib.pga_string_free(ptr)
+
+
+def _encode_param(value: Any) -> bytes | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return b"true" if value else b"false"
+    if isinstance(value, bytes):
+        return value
+    return str(value).encode("utf-8")
+
+
+def _next_ephemeral_name(prefix: str = "ephemeral") -> str:
+    global _ephemeral_seq
+    _ephemeral_seq += 1
+    return f"{prefix}-{os.getpid()}-{_ephemeral_seq}"
+
+
+def branch_url(base_url: str, branch: str, *, mode: str = "dbname") -> str:
+    """Rewrite a PostgreSQL URL to route to ``branch`` using Wave 30 wire routing.
+
+    By default appends ``%40branch`` to the database name path component. Passing
+    ``mode="options"`` emits ``?options=-c%20pgarbor.branch%3DNAME`` with ``=``
+    percent-encoded as ``%3D`` for strict libpq URI parsing.
+    """
+    if not base_url:
+        raise ValueError("base_url must be a non-empty string")
+    if not branch:
+        raise ValueError("branch must be a non-empty string")
+    if mode not in ("dbname", "options"):
+        raise ValueError(f"unsupported branch_url mode: {mode!r}")
+
+    without_hash, hash_sep, fragment = base_url.partition("#")
+    hash_part = f"{hash_sep}{fragment}"
+    without_query, _, query = without_hash.partition("?")
+    scheme_idx = without_query.find("://")
+    if scheme_idx < 0:
+        raise ValueError(f"invalid PostgreSQL URL: {base_url!r}")
+    slash_idx = without_query.find("/", scheme_idx + 3)
+    if slash_idx >= 0:
+        authority = without_query[:slash_idx]
+        raw_db = without_query[slash_idx + 1:]
+    else:
+        authority = without_query
+        raw_db = ""
+    decoded_db = unquote(raw_db) if raw_db else "postgres"
+    base_db = decoded_db.rsplit("@", 1)[0] if "@" in decoded_db else decoded_db
+    if not base_db:
+        base_db = "postgres"
+    encoded_db = quote(base_db, safe="")
+    encoded_branch = quote(branch, safe="")
+    if mode == "options":
+        existing = [p for p in query.split("&") if p and not p.startswith("options=")] if query else []
+        existing.append(f"options=-c%20pgarbor.branch%3D{encoded_branch}")
+        return f"{authority}/{encoded_db}?{'&'.join(existing)}{hash_part}"
+    qs = f"?{query}" if query else ""
+    return f"{authority}/{encoded_db}%40{encoded_branch}{qs}{hash_part}"
 
 
 def version() -> str:
@@ -121,18 +216,23 @@ class Cursor:
         self._rows: list[tuple] = []
         self._pos = 0
 
-    def execute(self, sql: str) -> "Cursor":
+    def execute(self, sql: str, params: Sequence[Any] | None = None) -> "Cursor":
         lib = _load()
         conn = self._conn
         if conn._session == 0:
             raise Error("08003", "connection is closed")
-        ptr = lib.pga_exec_json(conn._session, sql.encode("utf-8"))
-        if not ptr:
-            raise _last_error()
-        try:
-            doc = json.loads(ctypes.string_at(ptr).decode("utf-8"))
-        finally:
-            lib.pga_string_free(ptr)
+        if params is None:
+            ptr = lib.pga_exec_json(conn._session, sql.encode("utf-8"))
+        else:
+            encoded = [_encode_param(p) for p in params]
+            nparams = len(encoded)
+            if nparams:
+                arr_type = ctypes.c_char_p * nparams
+                arr = arr_type(*encoded)
+            else:
+                arr = None
+            ptr = lib.pga_exec_params_json(conn._session, sql.encode("utf-8"), nparams, arr)
+        doc = _decode_owned_json(ptr)
         # Multi-statement strings: the cursor exposes the last statement's result.
         last = doc[-1] if doc else {"columns": [], "rows": [], "tag": ""}
         self.description = [(c["name"], c["type_oid"], None, None, None, None, None) for c in last["columns"]] or None
@@ -163,15 +263,21 @@ class Cursor:
 
 
 class Connection:
-    def __init__(self, db: int, session: int):
+    def __init__(self, db: int, session: int, *, owns_db: bool = True, branch: str = "main"):
         self._db = db
         self._session = session
+        self._owns_db = owns_db
+        self._branch = branch
+
+    @property
+    def branch(self) -> str:
+        return self._branch
 
     def cursor(self) -> Cursor:
         return Cursor(self)
 
-    def execute(self, sql: str) -> Cursor:
-        return self.cursor().execute(sql)
+    def execute(self, sql: str, params: Sequence[Any] | None = None) -> Cursor:
+        return self.cursor().execute(sql, params)
 
     @property
     def transaction_status(self) -> str:
@@ -196,36 +302,137 @@ class Connection:
         except KeyError:
             raise Error("XX000", f"unexpected transaction status code {code!r} from pga_txn_status") from None
 
+    def _require_db(self) -> int:
+        if self._db == 0:
+            raise Error("08003", "connection is closed")
+        return self._db
+
     def create_branch(self, name: str, from_branch: str = "main") -> None:
-        if _load().pga_branch_create(self._db, name.encode(), from_branch.encode()) != 0:
+        if _load().pga_branch_create(self._require_db(), name.encode("utf-8"), from_branch.encode("utf-8")) != 0:
             raise _last_error()
 
     def delete_branch(self, name: str) -> None:
-        if _load().pga_branch_delete(self._db, name.encode()) != 0:
+        if _load().pga_branch_delete(self._require_db(), name.encode("utf-8")) != 0:
             raise _last_error()
 
     def branches(self) -> list[str]:
-        out = _load().pga_branch_list(self._db)
+        out = _load().pga_branch_list(self._require_db())
         if out is None:
             raise _last_error()
-        return [b for b in out.decode().split("\n") if b]
+        return [b for b in out.decode("utf-8").split("\n") if b]
+
+    def branch_directory(self) -> list[dict[str, Any]]:
+        return _decode_owned_json(_load().pga_branch_directory_json(self._require_db()))
+
+    def diff_branch(self, name: str, against: str | None = None) -> dict[str, Any]:
+        against_arg = against.encode("utf-8") if against is not None else None
+        return _decode_owned_json(_load().pga_branch_diff_json(self._require_db(), name.encode("utf-8"), against_arg))
+
+    def reset_branch(self, name: str, target: str) -> None:
+        if _load().pga_branch_reset(self._require_db(), name.encode("utf-8"), target.encode("utf-8")) != 0:
+            raise _last_error()
+
+    def undo_branch(self, name: str, to: str | None = None, undo_backup: str | None = None) -> None:
+        to_arg = to.encode("utf-8") if to is not None else None
+        backup_arg = undo_backup.encode("utf-8") if undo_backup is not None else None
+        if _load().pga_branch_undo(self._require_db(), name.encode("utf-8"), to_arg, backup_arg) != 0:
+            raise _last_error()
+
+    def create_snapshot(self, branch: str, label: str) -> None:
+        if _load().pga_snapshot_create(self._require_db(), branch.encode("utf-8"), label.encode("utf-8")) != 0:
+            raise _last_error()
+
+    def create_branch_from_snapshot(self, name: str, branch: str, label: str) -> None:
+        if _load().pga_branch_from_snapshot(
+            self._require_db(), name.encode("utf-8"), branch.encode("utf-8"), label.encode("utf-8")
+        ) != 0:
+            raise _last_error()
+
+    def compact(self) -> None:
+        if _load().pga_compact(self._require_db()) != 0:
+            raise _last_error()
+
+    def _open_branch_session(self, branch: str) -> "Connection":
+        db = self._require_db()
+        sess = ctypes.c_uint64(0)
+        if _load().pga_session_open(db, branch.encode("utf-8"), None, None, ctypes.byref(sess)) != 0:
+            raise _last_error()
+        return Connection(db, sess.value, owns_db=False, branch=branch)
+
+    @contextmanager
+    def ephemeral_branch(
+        self,
+        from_branch: str = "main",
+        *,
+        prefix: str = "ephemeral",
+        keep: bool = False,
+    ) -> Iterator["EphemeralBranch"]:
+        """Context manager creating a unique scratch branch deleted on exit unless kept."""
+        db = self._require_db()
+        name = _next_ephemeral_name(prefix)
+        self.create_branch(name, from_branch)
+        try:
+            sess = ctypes.c_uint64(0)
+            if _load().pga_session_open(db, name.encode("utf-8"), None, None, ctypes.byref(sess)) != 0:
+                raise _last_error()
+        except Exception:
+            if not keep:
+                try:
+                    self.delete_branch(name)
+                except Error:
+                    pass
+            raise
+        scratch = EphemeralBranch(db, sess.value, name, keep=keep)
+        try:
+            yield scratch
+        finally:
+            try:
+                scratch.close()
+            finally:
+                if not scratch._keep:
+                    try:
+                        self.delete_branch(name)
+                    except Error:
+                        pass
 
     def close(self) -> None:
         lib = _load()
         if self._session:
             lib.pga_session_close(self._session)
             self._session = 0
-        if self._db:
+        if self._owns_db and self._db:
             rc = lib.pga_close(self._db)
             self._db = 0
             if rc != 0:
                 raise _last_error()
+        elif not self._owns_db:
+            self._db = 0
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
         self.close()
+
+
+class EphemeralBranch(Connection):
+    """Scratch branch connection yielded by :meth:`Connection.ephemeral_branch`."""
+
+    def __init__(self, db: int, session: int, name: str, *, keep: bool = False):
+        super().__init__(db, session, owns_db=False, branch=name)
+        self._keep = keep
+
+    @property
+    def name(self) -> str:
+        return self._branch
+
+    def diff(self, against: str | None = None) -> dict[str, Any]:
+        return self.diff_branch(self._branch, against)
+
+    def keep(self) -> str:
+        """Opt out of automatic branch deletion on context exit."""
+        self._keep = True
+        return self._branch
 
 
 def connect(path: str, *, create: bool = True, read_only: bool = False, memory: bool = False,
@@ -237,8 +444,8 @@ def connect(path: str, *, create: bool = True, read_only: bool = False, memory: 
     if lib.pga_open(os.fsencode(path), flags, ctypes.byref(db)) != 0:
         raise _last_error()
     sess = ctypes.c_uint64(0)
-    if lib.pga_session_open(db.value, branch.encode(), None, None, ctypes.byref(sess)) != 0:
+    if lib.pga_session_open(db.value, branch.encode("utf-8"), None, None, ctypes.byref(sess)) != 0:
         err = _last_error()
         lib.pga_close(db.value)
         raise err
-    return Connection(db.value, sess.value)
+    return Connection(db.value, sess.value, owns_db=True, branch=branch)

@@ -89,7 +89,66 @@ impl std::fmt::Debug for Database {
     }
 }
 
+/// RAII guard for a scratch copy-on-write branch created by [`Database::ephemeral_branch`].
+/// Deletes the branch on drop unless [`EphemeralBranch::keep`] is called.
+pub struct EphemeralBranch<'a> {
+    db: &'a Database,
+    name: String,
+    keep: bool,
+}
+
+static EPHEMERAL_BRANCH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+impl<'a> EphemeralBranch<'a> {
+    /// Name of the scratch branch.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Open a session bound to this scratch branch.
+    pub fn open_session(&self, opts: SessionOptions) -> Result<Session> {
+        self.db.session(&self.name, opts)
+    }
+
+    /// Schema diff of this scratch branch relative to `base`.
+    pub fn diff(&self, base: &pgarbor_branches::DiffBase) -> Result<crate::types::BranchDiff> {
+        self.db.diff_branch(&self.name, base)
+    }
+
+    /// Opt out of automatic deletion on drop and return the branch name.
+    pub fn keep(mut self) -> String {
+        self.keep = true;
+        std::mem::take(&mut self.name)
+    }
+}
+
+impl Drop for EphemeralBranch<'_> {
+    fn drop(&mut self) {
+        if !self.keep && !self.name.is_empty() && !self.db.engine().is_closed() {
+            let _ = self.db.delete_branch(&self.name, false);
+        }
+    }
+}
+
 impl Database {
+    /// Create a unique scratch copy-on-write branch forked from `from`.
+    /// The branch is deleted automatically when the returned guard is dropped unless
+    /// [`EphemeralBranch::keep`] is called.
+    pub fn ephemeral_branch(&self, from: &str) -> Result<EphemeralBranch<'_>> {
+        let pid = pgarbor_common::time::process_id();
+        loop {
+            let seq = EPHEMERAL_BRANCH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let name = format!("ephemeral-{pid}-{seq}");
+            match self.create_branch(&name, from) {
+                Ok(_) => {
+                    return Ok(EphemeralBranch { db: self, name, keep: false });
+                }
+                Err(e) if e.sqlstate == pgarbor_common::SqlState::DUPLICATE_OBJECT => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Wrap an engine (shared by the constructors and by tests).
     pub(crate) fn from_engine(engine: Arc<Engine>, opts: OpenOptions, path: PathBuf) -> Database {
         #[cfg(feature = "regress-library")]
@@ -412,6 +471,48 @@ mod tests {
         let db2 = Database::open("/t/rt.pga", opts).unwrap();
         let mut s = db2.session("main", SessionOptions::default()).unwrap();
         s.simple_query("SELECT 1").unwrap();
+    }
+
+    #[test]
+    fn ephemeral_branch_cleans_up_on_drop_and_isolates_writes() {
+        let db = Database::in_memory().unwrap();
+        {
+            let mut s = db.session("main", SessionOptions::default()).unwrap();
+            s.simple_query("CREATE TABLE items(id int primary key)").unwrap();
+        }
+        let branch_name = {
+            let scratch = db.ephemeral_branch("main").unwrap();
+            assert!(scratch.name().starts_with("ephemeral-"));
+            let name = scratch.name().to_string();
+            {
+                let mut s = scratch.open_session(SessionOptions::default()).unwrap();
+                s.simple_query("INSERT INTO items VALUES (1)").unwrap();
+                s.simple_query("CREATE TABLE scratch_only(x int)").unwrap();
+            }
+            let diff = scratch.diff(&pgarbor_branches::DiffBase::ForkPoint).unwrap();
+            assert!(diff.schema.iter().any(|c| c.name == "public.scratch_only"));
+            let live: Vec<String> = db.list_branches(false).unwrap().into_iter().map(|b| b.name).collect();
+            assert!(live.contains(&name));
+            name
+        };
+        let live: Vec<String> = db.list_branches(false).unwrap().into_iter().map(|b| b.name).collect();
+        assert!(!live.contains(&branch_name));
+        let mut main = db.session("main", SessionOptions::default()).unwrap();
+        let out = main.simple_query("SELECT count(*) FROM items").unwrap();
+        assert_eq!(out[0].result.rows().len(), 1);
+        assert!(main.simple_query("SELECT * FROM scratch_only").is_err());
+    }
+
+    #[test]
+    fn ephemeral_branch_keep_preserves_branch() {
+        let db = Database::in_memory().unwrap();
+        let kept = {
+            let scratch = db.ephemeral_branch("main").unwrap();
+            scratch.keep()
+        };
+        let live: Vec<String> = db.list_branches(false).unwrap().into_iter().map(|b| b.name).collect();
+        assert!(live.contains(&kept));
+        db.delete_branch(&kept, false).unwrap();
     }
 }
 

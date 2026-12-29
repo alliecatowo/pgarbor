@@ -38,6 +38,8 @@ int pga_session_close(uint64_t session);
 int pga_exec(uint64_t session, const char *sql, PgaResult **out);
 /* One statement with text parameters; params[i] == NULL is SQL NULL. */
 int pga_exec_params(uint64_t session, const char *sql, uint32_t nparams, const char *const *params, PgaResult **out);
+/* JSON: same array format as pga_exec_json; free with pga_string_free; NULL on error. */
+char *pga_exec_params_json(uint64_t session, const char *sql, uint32_t nparams, const char *const *params);
 /* JSON: [{"columns":[{"name":..,"type_oid":..}],"rows":[[..]],"tag":".."}]; free with pga_string_free; NULL on error. */
 char *pga_exec_json(uint64_t session, const char *sql);
 void pga_string_free(char *s);
@@ -60,6 +62,16 @@ int pga_branch_create(uint64_t db, const char *name, const char *from);
 int pga_branch_delete(uint64_t db, const char *name);
 /* newline-separated names; valid until next pga_branch_list on this thread; NULL on error. */
 const char *pga_branch_list(uint64_t db);
+/* JSON: [{"name":..,"from":..,"snapshots":[{"label":..,"sequence":..}]}]; free with pga_string_free; NULL on error. */
+char *pga_branch_directory_json(uint64_t db);
+int pga_snapshot_create(uint64_t db, const char *branch, const char *label);
+int pga_branch_from_snapshot(uint64_t db, const char *name, const char *branch, const char *label);
+/* JSON: {"branch":..,"against":..,"base_seq":..,"head_seq":..,"rendered":..,"schema":[...]}; NULL against_or_null = fork point. */
+char *pga_branch_diff_json(uint64_t db, const char *name, const char *against_or_null);
+int pga_branch_reset(uint64_t db, const char *name, const char *to_branch);
+/* to_or_null = NULL uses the latest prior history point; undo_backup_or_null = NULL generates a name. */
+int pga_branch_undo(uint64_t db, const char *name, const char *to_or_null, const char *undo_backup_or_null);
+int pga_compact(uint64_t db);
 
 #ifdef __cplusplus
 }

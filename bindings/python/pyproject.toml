@@ -12,6 +12,9 @@ classifiers = [
 [project.urls]
 Repository = "https://github.com/alliecatowo/pgarbor"
 
+[project.entry-points.pytest11]
+pgarbor = "pgarbor.pytest_plugin"
+
 [build-system]
 requires = ["setuptools"]
 build-backend = "setuptools.build_meta"
