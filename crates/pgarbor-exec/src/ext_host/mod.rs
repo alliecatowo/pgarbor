@@ -27,4 +27,4 @@ pub use protocol::{
     encode_frame, read_frame, write_frame, HookRegistry, HookSnapshot, HostReply, HostRequest,
     MagicInfo, DEFAULT_MAX_FRAME_BYTES, HARD_MAX_FRAME_BYTES,
 };
-pub use worker::HostClient;
+pub use worker::{HostClient, SpawnedHost};

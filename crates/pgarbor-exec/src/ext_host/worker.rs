@@ -4,8 +4,12 @@
 
 #[cfg(unix)]
 mod unix {
-    use std::io::{Read, Write};
-    use std::os::unix::net::UnixStream;
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::Path;
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::time::{Duration, Instant};
 
     use pgarbor_common::{PgError, Result, SqlState};
 
@@ -13,6 +17,43 @@ mod unix {
     use crate::ext_host::protocol::{
         read_frame, write_frame, HookRegistry, HookSnapshot, HostReply, HostRequest,
     };
+
+    const SPAWN_ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
+    const SPAWN_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+    /// Spawned out-of-process `pgarbor-pg-host` child paired with its [`HostClient`].
+    ///
+    /// Dropping without calling [`Self::shutdown`] kills and reaps the child process.
+    pub struct SpawnedHost {
+        client: HostClient<UnixStream>,
+        child: Option<Child>,
+    }
+
+    impl SpawnedHost {
+        pub fn client_mut(&mut self) -> &mut HostClient<UnixStream> {
+            &mut self.client
+        }
+
+        /// Gracefully send `shutdown`, wait for the ack, and reap the host process.
+        pub fn shutdown(mut self) -> Result<ExitStatus> {
+            self.client.shutdown()?;
+            let Some(mut child) = self.child.take() else {
+                return Err(PgError::internal("extension host child handle missing"));
+            };
+            child.wait().map_err(|e| {
+                PgError::internal(format!("failed to wait on extension host process: {e}"))
+            })
+        }
+    }
+
+    impl Drop for SpawnedHost {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
 
     /// Pure-sync client driving one out-of-process extension host over a bidirectional stream.
     pub struct HostClient<S = UnixStream> {
@@ -32,6 +73,95 @@ mod unix {
                 PgError::internal(format!("failed to create extension host socketpair: {e}"))
             })?;
             Ok((Self::new(client_end, max_frame_bytes, hooks), worker_end))
+        }
+
+        /// Bind a private (`0700`) Unix listener, spawn `host_bin --socket <sock>`, accept the
+        /// connection with a timeout, immediately unlink the socket, and return [`SpawnedHost`].
+        pub fn spawn(
+            host_bin: &Path,
+            max_frame_bytes: usize,
+            hooks: HookRegistry,
+        ) -> Result<SpawnedHost> {
+            let dir = tempfile::Builder::new()
+                .prefix("pgh-")
+                .tempdir()
+                .map_err(|e| {
+                    PgError::internal(format!("failed to create extension host temp dir: {e}"))
+                })?;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).map_err(
+                |e| PgError::internal(format!("failed to chmod extension host temp dir: {e}")),
+            )?;
+            let sock_path = dir.path().join("s");
+            let listener = UnixListener::bind(&sock_path).map_err(|e| {
+                PgError::internal(format!("failed to bind extension host socket: {e}"))
+            })?;
+            listener.set_nonblocking(true).map_err(|e| {
+                PgError::internal(format!("failed to configure extension host listener: {e}"))
+            })?;
+
+            let mut child = Command::new(host_bin)
+                .arg("--socket")
+                .arg(&sock_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(|e| {
+                    PgError::internal(format!(
+                        "failed to spawn extension host \"{}\": {e}",
+                        host_bin.display()
+                    ))
+                })?;
+
+            let deadline = Instant::now() + SPAWN_ACCEPT_TIMEOUT;
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _addr)) => break stream,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        if let Some(status) = child.try_wait().map_err(|err| {
+                            PgError::internal(format!("failed to poll extension host child: {err}"))
+                        })? {
+                            let _ = std::fs::remove_file(&sock_path);
+                            return Err(PgError::internal(format!(
+                                "extension host exited before connecting (status {status})"
+                            )));
+                        }
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            let _ = std::fs::remove_file(&sock_path);
+                            return Err(PgError::internal(
+                                "timed out waiting for extension host to connect",
+                            ));
+                        }
+                        std::thread::sleep(SPAWN_POLL_INTERVAL);
+                    }
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&sock_path);
+                        return Err(PgError::internal(format!(
+                            "failed to accept extension host connection: {e}"
+                        )));
+                    }
+                }
+            };
+
+            // Unlink the socket path immediately; the connected stream remains valid.
+            let _ = std::fs::remove_file(&sock_path);
+            drop(listener);
+            drop(dir);
+
+            stream.set_nonblocking(false).map_err(|e| {
+                let _ = child.kill();
+                let _ = child.wait();
+                PgError::internal(format!("failed to set extension host stream blocking: {e}"))
+            })?;
+
+            Ok(SpawnedHost {
+                client: Self::new(stream, max_frame_bytes, hooks),
+                child: Some(child),
+            })
         }
     }
 
@@ -454,17 +584,150 @@ mod unix {
                 .map_err(|_| PgError::internal("loopback worker panicked"))??;
             Ok(())
         }
+
+        #[test]
+        fn spawned_c_host_e2e_sample_bad_magic_and_hook() -> Result<()> {
+            use crate::ext_host::loader::platform_dlsuffix;
+
+            let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+            let host_src_dir = workspace_root.join("tools/pgarbor-pg-host");
+            let build_dir = tempfile::Builder::new()
+                .prefix("pgh-build-")
+                .tempdir()
+                .map_err(|e| PgError::internal(format!("failed to create build tempdir: {e}")))?;
+
+            let make_status = Command::new("make")
+                .arg("-C")
+                .arg(&host_src_dir)
+                .arg(format!("BUILD_DIR={}", build_dir.path().display()))
+                .status()
+                .map_err(|e| PgError::internal(format!("failed to run make: {e}")))?;
+            assert!(make_status.success(), "make failed with status {make_status}");
+
+            let dlsuffix = platform_dlsuffix();
+            let host_bin = build_dir.path().join("pgarbor-pg-host");
+            let sample_ext = build_dir.path().join(format!("sample_ext{dlsuffix}"));
+            let bad_magic_ext = build_dir.path().join(format!("bad_magic_ext{dlsuffix}"));
+            let hook_ext = build_dir.path().join(format!("hook_ext{dlsuffix}"));
+            let libdir = build_dir.path().to_string_lossy().to_string();
+
+            let mut host = HostClient::spawn(
+                &host_bin,
+                DEFAULT_MAX_FRAME_BYTES,
+                HookRegistry::fail_closed_default(),
+            )?;
+
+            // 1. Load sample_ext succeeds & passes PG 18.7 magic + hook checks.
+            let sample_path = sample_ext.to_string_lossy().to_string();
+            host.client_mut().load(&sample_path, &libdir)?;
+
+            // 2. add_ints(["19", "23"]) -> Some("42").
+            let sum = host.client_mut().call_with_spi(
+                &sample_path,
+                "add_ints",
+                vec![Some("19".to_string()), Some("23".to_string())],
+                1,
+                &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+                &mut |_st, _msg, _d, _h| {},
+            )?;
+            assert_eq!(sum.as_deref(), Some("42"));
+
+            // 3. echo_upper(["pgarbor"]) -> Some("PGARBOR").
+            let upper = host.client_mut().call_with_spi(
+                &sample_path,
+                "echo_upper",
+                vec![Some("pgarbor".to_string())],
+                2,
+                &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+                &mut |_st, _msg, _d, _h| {},
+            )?;
+            assert_eq!(upper.as_deref(), Some("PGARBOR"));
+
+            // 4. spi_eval(["SELECT 6 * 7"]) round-trips through call_with_spi -> Some("42").
+            let mut seen_sql = Vec::new();
+            let spi_res = host.client_mut().call_with_spi(
+                &sample_path,
+                "spi_eval",
+                vec![Some("SELECT 6 * 7".to_string())],
+                3,
+                &mut |_c, call_id, sql, read_only, count| {
+                    assert_eq!(call_id, 1);
+                    assert!(read_only);
+                    assert_eq!(count, 1);
+                    seen_sql.push(sql.to_string());
+                    Ok(Some("42".to_string()))
+                },
+                &mut |_st, _msg, _d, _h| {},
+            )?;
+            assert_eq!(seen_sql, vec!["SELECT 6 * 7".to_string()]);
+            assert_eq!(spi_res.as_deref(), Some("42"));
+
+            // 5. bad_magic_ext fails with PG version mismatch (XX000).
+            let bad_magic_path = bad_magic_ext.to_string_lossy().to_string();
+            let Err(bad_err) = host.client_mut().load(&bad_magic_path, &libdir) else {
+                return Err(PgError::internal("expected PG version mismatch error"));
+            };
+            assert_eq!(bad_err.sqlstate, SqlState::INTERNAL_ERROR);
+            assert!(
+                bad_err.message.contains("version mismatch"),
+                "unexpected message: {}",
+                bad_err.message
+            );
+            assert_eq!(
+                bad_err.detail.as_deref(),
+                Some("Server is version 18, library is version 17.")
+            );
+
+            // 6. hook_ext fails closed with 0A000 (EXT-HOOK).
+            let hook_path = hook_ext.to_string_lossy().to_string();
+            let Err(hook_err) = host.client_mut().load(&hook_path, &libdir) else {
+                return Err(PgError::internal("expected fail-closed EXT-HOOK error"));
+            };
+            assert_eq!(hook_err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+            assert!(
+                hook_err.message.contains("planner_hook"),
+                "unexpected message: {}",
+                hook_err.message
+            );
+
+            // 7. shutdown() exits cleanly with status 0.
+            let status = host.shutdown()?;
+            assert!(status.success(), "host exited with non-zero status: {status}");
+            assert_eq!(status.code(), Some(0));
+
+            // Temp build dir is removed cleanly when `build_dir` drops.
+            drop(build_dir);
+            Ok(())
+        }
     }
 }
 
 #[cfg(unix)]
-pub use unix::HostClient;
+pub use unix::{HostClient, SpawnedHost};
 
 #[cfg(not(unix))]
 mod non_unix {
+    use std::path::Path;
+    use std::process::ExitStatus;
+
     use pgarbor_common::{PgError, Result};
 
     use crate::ext_host::protocol::{HookRegistry, HookSnapshot};
+
+    /// Non-Unix / WASM stub returning `0A000` (`FEATURE_NOT_SUPPORTED`).
+    pub struct SpawnedHost {
+        client: HostClient<()>,
+    }
+
+    impl SpawnedHost {
+        pub fn client_mut(&mut self) -> &mut HostClient<()> {
+            &mut self.client
+        }
+
+        pub fn shutdown(self) -> Result<ExitStatus> {
+            Err(unsupported_host())
+        }
+    }
 
     /// Non-Unix / WASM stub returning `0A000` (`FEATURE_NOT_SUPPORTED`).
     pub struct HostClient<S = ()> {
@@ -474,6 +737,14 @@ mod non_unix {
     impl<S> HostClient<S> {
         pub fn connect_pair(_max_frame_bytes: usize, _hooks: HookRegistry) -> Result<(Self, ())> {
             Err(unsupported())
+        }
+
+        pub fn spawn(
+            _host_bin: &Path,
+            _max_frame_bytes: usize,
+            _hooks: HookRegistry,
+        ) -> Result<SpawnedHost> {
+            Err(unsupported_host())
         }
 
         pub fn load(&mut self, _path: &str, _libdir: &str) -> Result<HookSnapshot> {
@@ -496,7 +767,11 @@ mod non_unix {
     fn unsupported() -> PgError {
         PgError::unimplemented("EXT-01", "C extension host requires a Unix platform")
     }
+
+    fn unsupported_host() -> PgError {
+        PgError::unimplemented("EXT-HOST", "C extension host requires a Unix platform")
+    }
 }
 
 #[cfg(not(unix))]
-pub use non_unix::HostClient;
+pub use non_unix::{HostClient, SpawnedHost};
