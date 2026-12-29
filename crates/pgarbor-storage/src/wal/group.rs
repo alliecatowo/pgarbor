@@ -81,6 +81,12 @@ impl WalGroupCommit {
         self.mu.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    #[cfg(test)]
+    pub(crate) fn state_snapshot(&self) -> (bool, usize) {
+        let st = self.lock_mu();
+        (st.leader_active, st.queue.len())
+    }
+
     /// Highest `CommitSeq` made durable through `WalGroupCommit` / `PGAWAL02`.
     pub fn durable_seq(&self) -> u64 {
         self.wal_durable_seq.load(Ordering::Acquire)

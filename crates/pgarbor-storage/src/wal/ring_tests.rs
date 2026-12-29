@@ -299,23 +299,30 @@ fn wal_group_commit_multithread_and_poison_propagation() {
     vfs.reset_counts();
 
     let n_threads = 8u64;
-    // Hold `wal` mutex while all 8 threads submit into `wal_group_mu` so thread 0 becomes the
-    // leader and blocks on `wal`, guaranteeing threads 1..8 coalesce behind it into 1 batch.
+    // Hold `wal` mutex while thread 0 becomes the leader (pops seq=2 and blocks on `wal`),
+    // then enqueue threads 1..8 behind it so they coalesce deterministically into 1 follower batch.
     let wal_hold = c.inner.wal.lock().unwrap();
-    let ready = Arc::new(AtomicU64::new(0));
-    let handles: Vec<_> = (0..n_threads).map(|i| {
+    let mut handles = Vec::with_capacity(n_threads as usize);
+    let c0 = c.clone();
+    handles.push(std::thread::spawn(move || {
+        let seq = CommitSeq(2);
+        let frame = encode_v2_commit_frame(&commit_frame(seq.0, 1, 1), 4096, 1).unwrap();
+        WalGroupCommit::submit_for_container(&c0.inner, seq, frame).unwrap()
+    }));
+    while c.inner.wal_group.state_snapshot() != (true, 0) {
+        std::thread::yield_now();
+    }
+    for i in 1..n_threads {
         let c = c.clone();
-        let ready = Arc::clone(&ready);
-        std::thread::spawn(move || {
+        handles.push(std::thread::spawn(move || {
             let seq = CommitSeq(i + 2);
             let frame = encode_v2_commit_frame(&commit_frame(seq.0, i + 1, (i + 1) as u8), 4096, 1).unwrap();
-            ready.fetch_add(1, Ordering::Release);
             WalGroupCommit::submit_for_container(&c.inner, seq, frame).unwrap()
-        })
-    }).collect();
-    while ready.load(Ordering::Acquire) < n_threads { std::thread::yield_now(); }
-    // Give threads a moment to enqueue inside `wal_group_mu` before releasing `wal`.
-    std::thread::sleep(std::time::Duration::from_millis(20));
+        }));
+    }
+    while c.inner.wal_group.state_snapshot() != (true, (n_threads - 1) as usize) {
+        std::thread::yield_now();
+    }
     drop(wal_hold);
     for h in handles {
         match h.join().unwrap() {
@@ -325,7 +332,7 @@ fn wal_group_commit_multithread_and_poison_propagation() {
     }
     assert_eq!(c.wal_durable_seq(), n_threads + 1);
     let syncs = vfs.c.sync_withs.load(Ordering::Relaxed);
-    assert!(syncs >= 1 && syncs <= n_threads, "expected 1..={n_threads} group syncs, got {syncs}");
+    assert!(syncs >= 1 && syncs <= 2, "expected 1..=2 group syncs, got {syncs}");
     assert_eq!(&vfs.inner.read_bytes(&wal_path).unwrap()[0..8], &WAL_V2_MAGIC);
 
     // Inject sync failure: must poison both WalRing and Container (58030) and wake all waiters.

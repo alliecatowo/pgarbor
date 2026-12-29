@@ -1126,22 +1126,20 @@ unsafe fn fast_dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
     let mut s2 = vdupq_n_f32(0.0);
     let mut s3 = vdupq_n_f32(0.0);
     let mut i = 0usize;
-    while i + 16 <= n {
-        // SAFETY: `i + 16 <= n <= a.len().min(b.len())`; `vld1q_f32` allows unaligned loads.
-        unsafe {
+    // SAFETY: Both loops guard loads with `i + 16 <= n` / `i + 4 <= n` where `n = a.len().min(b.len())`;
+    // `vld1q_f32` permits unaligned loads.
+    unsafe {
+        while i + 16 <= n {
             s0 = vfmaq_f32(s0, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
             s1 = vfmaq_f32(s1, vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4)));
             s2 = vfmaq_f32(s2, vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8)));
             s3 = vfmaq_f32(s3, vld1q_f32(pa.add(i + 12)), vld1q_f32(pb.add(i + 12)));
+            i += 16;
         }
-        i += 16;
-    }
-    while i + 4 <= n {
-        // SAFETY: `i + 4 <= n <= a.len().min(b.len())`.
-        unsafe {
+        while i + 4 <= n {
             s0 = vfmaq_f32(s0, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+            i += 4;
         }
-        i += 4;
     }
     let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
     while i < n {
@@ -1164,9 +1162,10 @@ unsafe fn fast_l2_sq_f32_neon(a: &[f32], b: &[f32]) -> f32 {
     let mut s2 = vdupq_n_f32(0.0);
     let mut s3 = vdupq_n_f32(0.0);
     let mut i = 0usize;
-    while i + 16 <= n {
-        // SAFETY: `i + 16 <= n <= a.len().min(b.len())`; `vld1q_f32` allows unaligned loads.
-        unsafe {
+    // SAFETY: Both loops guard loads with `i + 16 <= n` / `i + 4 <= n` where `n = a.len().min(b.len())`;
+    // `vld1q_f32` permits unaligned loads.
+    unsafe {
+        while i + 16 <= n {
             let d0 = vsubq_f32(vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
             let d1 = vsubq_f32(vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4)));
             let d2 = vsubq_f32(vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8)));
@@ -1175,16 +1174,13 @@ unsafe fn fast_l2_sq_f32_neon(a: &[f32], b: &[f32]) -> f32 {
             s1 = vfmaq_f32(s1, d1, d1);
             s2 = vfmaq_f32(s2, d2, d2);
             s3 = vfmaq_f32(s3, d3, d3);
+            i += 16;
         }
-        i += 16;
-    }
-    while i + 4 <= n {
-        // SAFETY: `i + 4 <= n <= a.len().min(b.len())`.
-        unsafe {
+        while i + 4 <= n {
             let d0 = vsubq_f32(vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
             s0 = vfmaq_f32(s0, d0, d0);
+            i += 4;
         }
-        i += 4;
     }
     let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
     while i < n {
@@ -1208,22 +1204,20 @@ unsafe fn fast_l1_f32_neon(a: &[f32], b: &[f32]) -> f32 {
     let mut s2 = vdupq_n_f32(0.0);
     let mut s3 = vdupq_n_f32(0.0);
     let mut i = 0usize;
-    while i + 16 <= n {
-        // SAFETY: `i + 16 <= n <= a.len().min(b.len())`; `vld1q_f32` allows unaligned loads.
-        unsafe {
+    // SAFETY: Both loops guard loads with `i + 16 <= n` / `i + 4 <= n` where `n = a.len().min(b.len())`;
+    // `vld1q_f32` permits unaligned loads.
+    unsafe {
+        while i + 16 <= n {
             s0 = vaddq_f32(s0, vabdq_f32(vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i))));
             s1 = vaddq_f32(s1, vabdq_f32(vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4))));
             s2 = vaddq_f32(s2, vabdq_f32(vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8))));
             s3 = vaddq_f32(s3, vabdq_f32(vld1q_f32(pa.add(i + 12)), vld1q_f32(pb.add(i + 12))));
+            i += 16;
         }
-        i += 16;
-    }
-    while i + 4 <= n {
-        // SAFETY: `i + 4 <= n <= a.len().min(b.len())`.
-        unsafe {
+        while i + 4 <= n {
             s0 = vaddq_f32(s0, vabdq_f32(vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i))));
+            i += 4;
         }
-        i += 4;
     }
     let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
     while i < n {
@@ -2654,6 +2648,39 @@ fn flush_hnsw_flat(
     Ok(n as u64)
 }
 
+fn prepare_hnsw_rows(rows: Vec<(u64, Elem)>) -> (Vec<u64>, Vec<Elem>) {
+    // Fast path: HeapCursor yields strictly ascending unique rowids, avoiding HashMap dedup and sort.
+    let strictly_sorted = rows.windows(2).all(|w| w[0].0 < w[1].0);
+    if strictly_sorted {
+        let mut r = Vec::with_capacity(rows.len());
+        let mut e = Vec::with_capacity(rows.len());
+        for (rowid, elem) in rows {
+            r.push(rowid);
+            e.push(elem);
+        }
+        return (r, e);
+    }
+    // Deduplicate by rowid keeping last occurrence, then sort ascending by rowid.
+    let mut unique_rows: Vec<(u64, Elem)> = Vec::with_capacity(rows.len());
+    let mut seen: HashMap<u64, usize> = HashMap::with_capacity(rows.len());
+    for (rowid, elem) in rows {
+        if let Some(&pos) = seen.get(&rowid) {
+            unique_rows[pos] = (rowid, elem);
+        } else {
+            seen.insert(rowid, unique_rows.len());
+            unique_rows.push((rowid, elem));
+        }
+    }
+    unique_rows.sort_unstable_by_key(|(id, _)| *id);
+    let mut r = Vec::with_capacity(unique_rows.len());
+    let mut e = Vec::with_capacity(unique_rows.len());
+    for (rowid, elem) in unique_rows {
+        r.push(rowid);
+        e.push(elem);
+    }
+    (r, e)
+}
+
 /// Bulk-build the entire multi-layer HNSW graph in memory (Algorithm 4 with
 /// `keep_pruned_connections = true`), using dense node indices and a generation-stamped
 /// visited table for zero-hashing graph construction, then flush all `TAG_NODE` and `TAG_META`
@@ -2671,37 +2698,7 @@ fn hnsw_build_from_rows(
         return Ok(0);
     }
 
-    // Fast path: HeapCursor yields strictly ascending unique rowids, avoiding HashMap dedup and sort.
-    let strictly_sorted = rows.windows(2).all(|w| w[0].0 < w[1].0);
-    let (rowids, elems): (Vec<u64>, Vec<Elem>) = if strictly_sorted {
-        let mut r = Vec::with_capacity(rows.len());
-        let mut e = Vec::with_capacity(rows.len());
-        for (rowid, elem) in rows {
-            r.push(rowid);
-            e.push(elem);
-        }
-        (r, e)
-    } else {
-        // Deduplicate by rowid keeping last occurrence, then sort ascending by rowid.
-        let mut unique_rows: Vec<(u64, Elem)> = Vec::with_capacity(rows.len());
-        let mut seen: HashMap<u64, usize> = HashMap::with_capacity(rows.len());
-        for (rowid, elem) in rows {
-            if let Some(&pos) = seen.get(&rowid) {
-                unique_rows[pos] = (rowid, elem);
-            } else {
-                seen.insert(rowid, unique_rows.len());
-                unique_rows.push((rowid, elem));
-            }
-        }
-        unique_rows.sort_unstable_by_key(|(id, _)| *id);
-        let mut r = Vec::with_capacity(unique_rows.len());
-        let mut e = Vec::with_capacity(unique_rows.len());
-        for (rowid, elem) in unique_rows {
-            r.push(rowid);
-            e.push(elem);
-        }
-        (r, e)
-    };
+    let (rowids, elems) = prepare_hnsw_rows(rows);
 
     let n = rowids.len();
     let store = MemVecStore::new(info.metric, elems);

@@ -2,7 +2,7 @@
 //! (PG `tablecmds.c` `PreCommit_on_commit_actions`, `namespace.c` `RemoveTempRelations`).
 
 use crate::context::ExecContext;
-use crate::ddl_driver::run_ddl;
+use crate::ddl_driver::{parallel_allowed, run_ddl, with_parallel_ddl};
 use crate::ddl_followup::run_followups;
 use crate::ddl_drop::truncate_storage;
 use pgarbor_catalog::ddl::spec::OnCommitAction;
@@ -127,7 +127,15 @@ pub fn on_commit(cx: &mut ExecContext) -> Result<()> {
     }
     truncate_storage(cx, snap, &emptied)?;
     if !dropped.is_empty() {
-        let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_quietly(&dropped))?;
+        // Own-session temp tables have no external dependents; keep parallel DDL mode so COMMIT
+        // does not upgrade `cat:version` from ForShare to ForUpdate and deadlock concurrent tests.
+        let parallel = parallel_allowed(cx)
+            && dropped.iter().all(|a| {
+                snap.foreign_keys_referencing(a.oid)
+                    .into_iter()
+                    .all(|fk| snap.relation(fk.table).is_some_and(|r| r.namespace == temp))
+            });
+        let (_, outcome) = with_parallel_ddl(cx, parallel, |cx| run_ddl(cx, |ddl| ddl.drop_quietly(&dropped)))?;
         run_followups(cx, &outcome.follow_ups, None, &[])?;
     }
     Ok(())

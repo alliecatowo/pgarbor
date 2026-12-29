@@ -5,8 +5,9 @@
 //! (`pgarbor_types::physical`), with the space of dead rows and the pages VACUUM emptied
 //! ([`crate::heap_space`]). The free-space and visibility maps are not counted.
 //!
-//! Every call reads the relation. The indexes of the system catalogs are not stored, so their size is
-//! reported as 0. `pg_database_size` leaves them out, as it does the catalogs that are not materialized.
+//! Every call reads the relation. The indexes of the system catalogs are not stored: asking for the size
+//! of one, or for a size of a catalog that counts them, is 0A000. `pg_database_size` leaves them out, as
+//! it does the catalogs that are not materialized.
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Bound;
@@ -106,7 +107,12 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
                 "pg_relation_size" | "pg_table_size" => Indexes::None,
                 _ => Indexes::All,
             };
-            // Indexes of pg_catalog tables are not stored; catalog_pages reports 0 index pages.
+            // Every table of pg_catalog has an index, and none of those are stored to be measured.
+            if matches!(indexes, Indexes::All)
+                && builtin::system_rel(oid).is_some_and(|r| r.namespace == builtin::PG_CATALOG_NAMESPACE)
+            {
+                return Err(PgError::unimplemented("CAT-49", "size of a system catalog index"));
+            }
             let t = table_pages(ex, oid, indexes)?;
             match name {
                 "pg_relation_size" => t.heap,
@@ -175,8 +181,7 @@ fn bytes(pages: u64) -> Datum {
 
 fn index_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
     let Some((table, valid)) = ex.cx.se.env.snapshot().index(oid).map(|i| (i.table, i.valid)) else {
-        // Built-in system catalog indexes are unstored and report size 0.
-        return Ok(0);
+        return Err(PgError::unimplemented("CAT-49", "size of a system catalog index"));
     };
     if !valid {
         // What the last build recorded; one that failed left an empty file.

@@ -18,7 +18,7 @@
 //!    writes (implicit txn) or becomes failed (explicit txn).
 use pgarbor_catalog::row_versions::RowVersion;
 use pgarbor_catalog::{CatalogData, CatalogSnapshot, CatalogTxn, DdlOutcome, FollowUp, ObjectAddress};
-use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateCompositeSpec, CreateEnumSpec, CreateTableSpec, OnCommitAction};
+use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateCompositeSpec, CreateEnumSpec, CreateTableSpec};
 use pgarbor_catalog::model::{ObjClass, ObjKind, RelKind};
 use pgarbor_catalog::snapshot::UserTypeRef;
 use std::ops::Bound;
@@ -94,7 +94,7 @@ pub(crate) fn own_relation(cx: &ExecContext, relation: Oid) -> Result<bool> {
 
 /// Which statements run as parallel DDL. An event trigger runs user commands within the statement,
 /// which would run as parallel DDL too.
-fn parallel_allowed(cx: &ExecContext) -> bool {
+pub(crate) fn parallel_allowed(cx: &ExecContext) -> bool {
     cx.se.env.snapshot().event_triggers().next().is_none()
 }
 
@@ -129,7 +129,6 @@ pub(crate) fn parallel_create_table(cx: &ExecContext, spec: &CreateTableSpec) ->
         && spec.kind == RelKind::Table
         && spec.inherits.is_empty()
         && spec.extra.partition_of.is_none()
-        && spec.extra.on_commit != OnCommitAction::Drop
         && spec.columns.iter().all(|c| free_column(cx, c))
         && spec.constraints.iter().all(|c| free_constraint(&c.kind))
 }
@@ -404,7 +403,7 @@ pub fn run_ddl<T>(
 mod tests {
     use std::cell::Cell;
 
-    use pgarbor_catalog::ddl::spec::{CreateTableSpec, OnCommitAction};
+    use pgarbor_catalog::ddl::spec::CreateTableSpec;
     use pgarbor_catalog::model::Persistence;
     use pgarbor_catalog::testing;
     use pgarbor_types::context::IoConfig;
@@ -414,7 +413,7 @@ mod tests {
     use crate::memtxn::MemTxn;
 
     #[test]
-    fn parallel_create_table_excludes_on_commit_drop() -> Result<()> {
+    fn parallel_create_table_allows_on_commit_drop_when_temp_drop_is_parallel() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
@@ -435,18 +434,9 @@ mod tests {
             extra: Default::default(),
         };
         assert!(parallel_create_table(&cx, &plain));
-
-        let mut preserve = plain.clone();
-        preserve.extra.on_commit = OnCommitAction::PreserveRows;
-        assert!(parallel_create_table(&cx, &preserve));
-
-        let mut delete = plain.clone();
-        delete.extra.on_commit = OnCommitAction::DeleteRows;
-        assert!(parallel_create_table(&cx, &delete));
-
         let mut drop_on_commit = plain;
-        drop_on_commit.extra.on_commit = OnCommitAction::Drop;
-        assert!(!parallel_create_table(&cx, &drop_on_commit));
+        drop_on_commit.extra.on_commit = pgarbor_catalog::ddl::spec::OnCommitAction::Drop;
+        assert!(parallel_create_table(&cx, &drop_on_commit));
         Ok(())
     }
 }
