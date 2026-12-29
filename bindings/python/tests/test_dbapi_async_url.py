@@ -101,9 +101,23 @@ def test_branch_url_preserves_existing_options_and_replaces_branch():
         )
         == "postgres://u@127.0.0.1:5432/app?options=-c%20statement_timeout%3D1000%20-c%20pgarbor.branch%3Dnew#frag"
     )
+    assert (
+        pgarbor.branch_url(
+            "postgres://u@127.0.0.1:5432/app#section",
+            "feat",
+            mode="options",
+        )
+        == "postgres://u@127.0.0.1:5432/app?options=-c%20pgarbor.branch%3Dfeat#section"
+    )
+    for bad in ("feat 1", "feat\t1", "feat\n1", "feat\r1", "feat\x001", "feat\x7f1"):
+        with pytest.raises(ValueError):
+            pgarbor.branch_url("postgres://u@127.0.0.1:5432/app", bad, mode="options")
 
 
-def test_ephemeral_name_thread_safety():
+def test_ephemeral_name_validation_and_thread_safety():
+    for bad in ("", "-bad", "bad\x00", "bad\nname", "bad\x7f"):
+        with pytest.raises(ValueError):
+            pgarbor._next_ephemeral_name(bad)
     names = []
     lock = threading.Lock()
 

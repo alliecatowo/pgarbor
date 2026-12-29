@@ -171,7 +171,8 @@ class PGArborContainer:
         if self.name:
             cmd.extend(["--name", self.name])
 
-        publish = f"{self.host}:{self.host_port}:{self.port}" if self.host_port else f"{self.host}::{self.port}"
+        host_spec = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+        publish = f"{host_spec}:{self.host_port}:{self.port}" if self.host_port else f"{host_spec}::{self.port}"
         cmd.extend(["-p", publish])
 
         child_env: dict[str, str] = {}
@@ -331,10 +332,18 @@ class PGArborContainer:
     ) -> Iterator[EphemeralBranch]:
         name = _next_ephemeral_name(prefix)
         self.create_branch(name, from_branch=from_branch)
+        primary_exc: BaseException | None = None
         try:
             yield EphemeralBranch(name=name, url=self.get_connection_url(branch=name, driver=driver))
+        except BaseException as exc:
+            primary_exc = exc
+            raise
         finally:
-            self.delete_branch(name)
+            try:
+                self.delete_branch(name)
+            except Exception:
+                if primary_exc is None:
+                    raise
 
     def __enter__(self) -> "PGArborContainer":
         return self.start()

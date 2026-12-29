@@ -298,10 +298,20 @@ class PGArborContainer {
   async withEphemeralBranch(fn, options = {}) {
     const name = nextEphemeralName(options.prefix || 'ephemeral');
     const url = await this.createBranch(name, { from: options.from });
+    let hasError = false;
     try {
       return await fn(url, name);
+    } catch (err) {
+      hasError = true;
+      throw err;
     } finally {
-      await this.deleteBranch(name);
+      try {
+        await this.deleteBranch(name);
+      } catch (cleanupErr) {
+        if (!hasError) {
+          throw cleanupErr;
+        }
+      }
     }
   }
 }

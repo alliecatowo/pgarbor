@@ -101,8 +101,8 @@ function createDrizzleAdapter(connection) {
 
   const transaction = async (fn) => {
     const sp = txDepth > 0 ? `pga_sp_${txDepth}` : null;
-    txDepth += 1;
     connection.exec(sp ? `SAVEPOINT ${sp}` : 'BEGIN');
+    txDepth += 1;
     try {
       const value = await fn(adapter);
       connection.exec(sp ? `RELEASE SAVEPOINT ${sp}` : 'COMMIT');

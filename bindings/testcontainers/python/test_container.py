@@ -117,6 +117,39 @@ class TestPGArborContainer(unittest.TestCase):
         self.assertIsNone(pg.container_id)
         self.assertTrue(any(cmd[1] == "stop" for cmd, _ in docker.calls))
 
+    def test_ipv6_host_is_bracketed_in_publish_spec(self) -> None:
+        docker = FakeDocker()
+        pg = PGArborContainer(host="::1", host_port=15432, runner=docker, probe_tcp=lambda *_: True)
+        with pg:
+            pass
+        run_cmd, _ = docker.calls[0]
+        p_idx = run_cmd.index("-p")
+        self.assertEqual(run_cmd[p_idx + 1], "[::1]:15432:5432")
+
+        docker2 = FakeDocker()
+        pg2 = PGArborContainer(host="::1", runner=docker2, probe_tcp=lambda *_: True)
+        with pg2:
+            pass
+        run_cmd2, _ = docker2.calls[0]
+        p_idx2 = run_cmd2.index("-p")
+        self.assertEqual(run_cmd2[p_idx2 + 1], "[::1]::5432")
+
+    def test_ephemeral_branch_preserves_user_exception_when_delete_fails(self) -> None:
+        class FailingDeleteDocker(FakeDocker):
+            def __call__(self, cmd, *, capture_output=True, text=True, env=None, check=True):
+                if len(cmd) > 5 and cmd[1] == "exec" and cmd[4:6] == ["branch", "delete"]:
+                    raise RuntimeError("delete failed")
+                return super().__call__(cmd, capture_output=capture_output, text=text, env=env, check=check)
+
+        docker = FailingDeleteDocker()
+        with PGArborContainer(runner=docker, probe_tcp=lambda *_: True) as pg:
+            with self.assertRaisesRegex(ValueError, "user boom"):
+                with pg.with_ephemeral_branch():
+                    raise ValueError("user boom")
+            with self.assertRaisesRegex(RuntimeError, "delete failed"):
+                with pg.with_ephemeral_branch():
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()

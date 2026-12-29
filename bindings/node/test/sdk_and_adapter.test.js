@@ -200,3 +200,39 @@ test('Prisma adapter supports queryRaw, executeRaw, executeScript, and transacti
   await adapter.dispose();
   assert.strictEqual(conn.closed, true);
 });
+
+test('Drizzle adapter keeps txDepth balanced when BEGIN or SAVEPOINT fails', async () => {
+  let failNextBegin = true;
+  let failNextSavepoint = true;
+  const conn = makeFakeConnection((kind, sql) => {
+    if (sql === 'BEGIN' && failNextBegin) {
+      failNextBegin = false;
+      throw new Error('begin failed');
+    }
+    if (sql === 'SAVEPOINT pga_sp_1' && failNextSavepoint) {
+      failNextSavepoint = false;
+      throw new Error('savepoint failed');
+    }
+    return { columns: [], rows: [], tag: sql, rowCount: 0, all: [] };
+  });
+  const adapter = createDrizzleAdapter(conn);
+
+  await assert.rejects(() => adapter.transaction(async () => 'never'), /begin failed/);
+  await adapter.transaction(async (tx) => {
+    await assert.rejects(() => tx.transaction(async () => 'never'), /savepoint failed/);
+    await tx.transaction(async (inner) => {
+      await inner.execute('SELECT 1');
+    });
+  });
+
+  const sqls = conn.calls.filter((c) => c.kind === 'exec').map((c) => c.sql);
+  assert.deepStrictEqual(sqls, [
+    'BEGIN',
+    'BEGIN',
+    'SAVEPOINT pga_sp_1',
+    'SAVEPOINT pga_sp_1',
+    'SELECT 1',
+    'RELEASE SAVEPOINT pga_sp_1',
+    'COMMIT',
+  ]);
+});

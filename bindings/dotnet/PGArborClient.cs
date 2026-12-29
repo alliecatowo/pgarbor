@@ -118,13 +118,26 @@ public sealed class PGArborClient
         var seq = Interlocked.Increment(ref _ephemeralSeq);
         var name = $"{prefix}-{Environment.ProcessId}-{seq}";
         var scratch = await ForkAsync(name, ct).ConfigureAwait(false);
+        Exception? primaryException = null;
         try
         {
             return await action(scratch).ConfigureAwait(false);
         }
+        catch (Exception ex)
+        {
+            primaryException = ex;
+            throw;
+        }
         finally
         {
-            await DeleteBranchAsync(name, CancellationToken.None).ConfigureAwait(false);
+            try
+            {
+                await DeleteBranchAsync(name, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch when (primaryException is not null)
+            {
+                // Preserve the original user exception thrown by action.
+            }
         }
     }
 
@@ -169,7 +182,7 @@ public sealed class PGArborClient
     }
 
     private string CliPath() =>
-        Path.IsPathRooted(FilePath) ? FilePath : $".{Path.DirectorySeparatorChar}{FilePath}";
+        Path.IsPathFullyQualified(FilePath) ? FilePath : $".{Path.DirectorySeparatorChar}{FilePath}";
 
     private static void ValidateBranchName(string name)
     {
@@ -204,46 +217,80 @@ public sealed class PGArborClient
         }
 
         using var proc = Process.Start(psi) ?? throw new PGArborException("Failed to start pgarbor CLI.");
-        if (!string.IsNullOrEmpty(stdin))
+        try
         {
-            await proc.StandardInput.WriteAsync(stdin.AsMemory(), ct).ConfigureAwait(false);
-        }
-        proc.StandardInput.Close();
-
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
-        await proc.WaitForExitAsync(ct).ConfigureAwait(false);
-        var stdout = await stdoutTask.ConfigureAwait(false);
-        var stderr = await stderrTask.ConfigureAwait(false);
-
-        if (proc.ExitCode != 0)
-        {
-            var msg = string.IsNullOrWhiteSpace(stderr) ? stdout.Trim() : stderr.Trim();
-            string? sqlState = null;
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+            var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+            Exception? stdinError = null;
             try
             {
-                using var doc = JsonDocument.Parse(msg);
-                var root = doc.RootElement;
-                if (root.TryGetProperty("error", out var errProp) && errProp.ValueKind == JsonValueKind.Object)
+                if (!string.IsNullOrEmpty(stdin))
                 {
-                    root = errProp;
+                    await proc.StandardInput.WriteAsync(stdin.AsMemory(), ct).ConfigureAwait(false);
                 }
-                if (root.TryGetProperty("sqlstate", out var st))
-                {
-                    sqlState = st.GetString();
-                }
-                if (root.TryGetProperty("message", out var mp) && mp.GetString() is { } parsedMsg)
-                {
-                    msg = parsedMsg;
-                }
+                proc.StandardInput.Close();
             }
-            catch (JsonException)
+            catch (IOException ex)
             {
-                // Keep raw stderr/stdout message.
+                stdinError = ex;
+                try { proc.StandardInput.Close(); } catch (IOException) { }
             }
-            throw new PGArborException(msg, proc.ExitCode, stdout, stderr, sqlState);
+
+            await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+            var stdout = await stdoutTask.ConfigureAwait(false);
+            var stderr = await stderrTask.ConfigureAwait(false);
+
+            if (proc.ExitCode != 0)
+            {
+                var msg = string.IsNullOrWhiteSpace(stderr) ? stdout.Trim() : stderr.Trim();
+                string? sqlState = null;
+                try
+                {
+                    using var doc = JsonDocument.Parse(msg);
+                    var root = doc.RootElement;
+                    if (root.TryGetProperty("error", out var errProp) && errProp.ValueKind == JsonValueKind.Object)
+                    {
+                        root = errProp;
+                    }
+                    if (root.TryGetProperty("sqlstate", out var st))
+                    {
+                        sqlState = st.GetString();
+                    }
+                    if (root.TryGetProperty("message", out var mp) && mp.GetString() is { } parsedMsg)
+                    {
+                        msg = parsedMsg;
+                    }
+                }
+                catch (JsonException)
+                {
+                    // Keep raw stderr/stdout message.
+                }
+                throw new PGArborException(msg, proc.ExitCode, stdout, stderr, sqlState);
+            }
+            if (stdinError is not null)
+            {
+                throw new PGArborException(
+                    $"Failed to write stdin to pgarbor CLI: {stdinError.Message}",
+                    proc.ExitCode,
+                    stdout,
+                    stderr);
+            }
+            return stdout;
         }
-        return stdout;
+        finally
+        {
+            if (!proc.HasExited)
+            {
+                try
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+                catch (InvalidOperationException)
+                {
+                    // Process exited between HasExited check and Kill.
+                }
+            }
+        }
     }
 
     private async Task<JsonDocument> RunJsonAsync(IEnumerable<string> args, string? stdin, CancellationToken ct)

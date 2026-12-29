@@ -252,6 +252,8 @@ def _encode_param(value: Any) -> bytes | None:
 
 def _next_ephemeral_name(prefix: str = "ephemeral") -> str:
     global _ephemeral_seq
+    if not prefix or prefix.startswith("-") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in prefix):
+        raise ValueError(f"invalid ephemeral branch prefix: {prefix!r}")
     with _ephemeral_lock:
         _ephemeral_seq += 1
         seq = _ephemeral_seq
@@ -292,6 +294,10 @@ def branch_url(base_url: str, branch: str, *, mode: str = "dbname") -> str:
     encoded_db = quote(base_db, safe="")
     encoded_branch = quote(branch, safe="")
     if mode == "options":
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in branch):
+            raise ValueError(
+                "branch name must not contain whitespace or control characters in options mode"
+            )
         other_params: list[str] = []
         option_parts: list[str] = []
         if query:
