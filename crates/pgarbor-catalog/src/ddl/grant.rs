@@ -233,6 +233,8 @@ impl<'a> CatalogTxn<'a> {
                 }
                 if let Some(r) = snap.relation(oid) {
                     if r.kind == RelKind::Toast {
+                        // PG 18.7 `ExecGrant_Relation` allows grants on TOAST tables for their owner/superuser,
+                        // but PGArbor synthesizes TOAST relations without ACL storage in `update_relation_acl`.
                         return Err(PgError::unimplemented("CAT-49", "privileges on a TOAST table"));
                     }
                     return Ok(Found::Relation(Box::new(r.clone())));
@@ -321,6 +323,10 @@ impl<'a> CatalogTxn<'a> {
             match &found {
                 Found::Relation(_) => {}
                 Found::Sequence(_) => {
+                    // PG 18.7 `aclchk.c:2059-2074` emits WARNING 0LP01
+                    // `sequence "%s" only supports SELECT column privileges` for non-SELECT bits,
+                    // masks to ACL_SELECT, and stores per-column ACLs via `ExecGrant_Attribute`.
+                    // `model::Sequence` has no per-column ACL storage yet.
                     return Err(PgError::unimplemented("CAT-21", "column privileges on sequences"));
                 }
                 _ => {

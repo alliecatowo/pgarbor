@@ -1,4 +1,4 @@
-//! Unicode 16.0 properties as PostgreSQL 18.6 reports them. Generated data.
+//! Unicode 16.0 properties as PostgreSQL 18.7 reports them. Generated data.
 
 /// Inclusive code point ranges for which `unicode_assigned` is true.
 pub static ASSIGNED: &[(u32, u32)] = &[

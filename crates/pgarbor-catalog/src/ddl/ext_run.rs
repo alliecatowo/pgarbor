@@ -352,8 +352,17 @@ fn resolve_column_member(env: &CatalogEnv, table: &QName, column: &str) -> Resul
             let attnum = snap.relation(oid).and_then(|r| r.column_by_name(column)).filter(|c| !c.dropped).map(|c| c.attnum);
             (oid, attnum)
         }
-        ClassRef::Index(_) | ClassRef::SystemIndex(_) => {
-            return Err(PgError::unimplemented("SEC-LABEL-KIND", "SECURITY LABEL on a column of an index"));
+        ClassRef::Index(oid) => {
+            // PG `get_object_address_attribute` finds index columns too; callers (`ExecSecLabelStmt`,
+            // `CommentObject`) reject unsupported relkinds with 42809.
+            let attnum = snap.index(oid).and_then(|i| i.keys.iter().position(|k| k.name == column)).map(|p| p as i16 + 1);
+            (oid, attnum)
+        }
+        ClassRef::SystemIndex(oid) => {
+            let attnum = crate::builtin::system_rel(oid)
+                .and_then(|r| r.columns.iter().find(|c| c.name == column))
+                .map(|c| c.attnum);
+            (oid, attnum)
         }
     };
     let attnum = attnum.ok_or_else(|| {
@@ -420,5 +429,110 @@ fn resolve_routine_member(env: &CatalogEnv, keyword: &str, func: &FuncRef) -> Re
                 None => errors::no_function_named(kind, &shown),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ddl::spec::{ColumnSpec, CreateTableSpec};
+    use crate::seclabel::LabelProvider;
+    use crate::testing;
+    use pgarbor_types::TypeId;
+
+    fn test_provider() -> LabelProvider {
+        LabelProvider { name: "dummy".into(), check: std::sync::Arc::new(|_, _| Ok(())) }
+    }
+
+    #[test]
+    fn security_label_on_index_column_is_42809() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let tspec = CreateTableSpec {
+            namespace: 2200,
+            name: "t_idx".into(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let mut idx_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let table = t.create_table(&tspec)?.expect("created table").table;
+            idx_oid = t.new_oid()?;
+            t.put(CatalogObject::Index(Index {
+                checked_with: 0,
+                filenode: 0,
+                tablespace: 0,
+                oid: idx_oid,
+                name: "t_idx_a_idx".into(),
+                namespace: 2200,
+                table,
+                owner: 10,
+                method: IndexMethod::Btree,
+                user_am: 0,
+                keys: vec![IndexKey {
+                    column: Some(1),
+                    expr: None,
+                    name: "a".into(),
+                    type_id: TypeId::INT4,
+                    collation: 0,
+                    expr_collation: 0,
+                    opclass: 1978,
+                    descending: false,
+                    nulls_first: false,
+                    stat_target: None,
+                    opclass_options: Vec::new(),
+                    entry_collation: 0,
+                }],
+                n_key_columns: 1,
+                unique: false,
+                nulls_not_distinct: false,
+                primary: false,
+                exclusion: false,
+                immediate: true,
+                clustered: false,
+                valid: true,
+                state: Default::default(),
+                replident: false,
+                predicate: None,
+                constraint: None,
+                options: Vec::new(),
+                persistence: Persistence::Permanent,
+                parent: 0,
+                citext_by_ctype: true,
+                keys_by_opclass: true,
+            }))
+        })?;
+        let idx_col = QName { schema: Some("public".into()), name: "t_idx_a_idx".into() };
+        let addr = resolve_column_member(&env, &idx_col, "a")?;
+        assert_eq!(addr, ObjectAddress::column(idx_oid, 1));
+        let err = testing::run(&mut kv, &env, |t| t.security_label(&addr, &test_provider(), Some("lbl"))).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
+        assert_eq!(err.message, "cannot set security label on relation \"t_idx_a_idx\"");
+        assert_eq!(err.detail.as_deref(), Some("This operation is not supported for indexes."));
+
+        // Missing column on an index reports 42703.
+        let missing = resolve_column_member(&env, &idx_col, "no_such_col").unwrap_err();
+        assert_eq!(missing.sqlstate, SqlState::UNDEFINED_COLUMN);
+        assert_eq!(missing.message, "column \"no_such_col\" of relation \"t_idx_a_idx\" does not exist");
+
+        // System index column also resolves and is rejected with 42809 by security_label.
+        let sys_idx = crate::builtin::SYSTEM_RELS
+            .iter()
+            .find(|r| r.kind == b'i' && !r.columns.is_empty())
+            .expect("builtin system index");
+        let sys_qname = QName { schema: Some("pg_catalog".into()), name: sys_idx.name.into() };
+        let sys_addr = resolve_column_member(&env, &sys_qname, sys_idx.columns[0].name)?;
+        assert_eq!(sys_addr, ObjectAddress::column(sys_idx.oid, sys_idx.columns[0].attnum));
+        let err = testing::run(&mut kv, &env, |t| t.security_label(&sys_addr, &test_provider(), Some("lbl"))).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
+        assert_eq!(err.message, format!("cannot set security label on relation \"{}\"", sys_idx.name));
+        assert_eq!(err.detail.as_deref(), Some("This operation is not supported for indexes."));
+        Ok(())
     }
 }

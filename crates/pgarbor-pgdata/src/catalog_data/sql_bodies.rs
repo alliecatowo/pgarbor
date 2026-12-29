@@ -1,4 +1,4 @@
-//! The bodies of the builtin SQL-standard functions (`prosqlbody`, PostgreSQL 18.6), as
+//! The bodies of the builtin SQL-standard functions (`prosqlbody`, PostgreSQL 18.7), as
 //! `pg_get_functiondef` prints them after the header: `RETURN <expr>` or `BEGIN ATOMIC ... END`.
 //! Generated from the oracle with `COPY (select p.oid, pg_get_functiondef(p.oid) from pg_proc p
 //! where p.prolang = 14 and p.prosqlbody is not null order by 1) TO STDOUT WITH (FORMAT csv)`,

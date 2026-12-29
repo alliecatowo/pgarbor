@@ -744,12 +744,16 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::OpFamily
                 | ObjClass::Conversion
                 | ObjClass::Collation
+                | ObjClass::Statistic
+                | ObjClass::TsConfig
                 | ObjClass::TsDictionary
+                | ObjClass::TsParser
                 | ObjClass::TsTemplate => {
                     Some(self.ext_ns_owner(&member)?.0)
                 }
-                ObjClass::Cast | ObjClass::Namespace => None,
-                _ => return Err(PgError::unimplemented("CAT-EXT-07", "ALTER EXTENSION SET SCHEMA with this member kind")),
+                // PG `AlterObjectNamespace_oid` default branch: ignore object types without
+                // schema-qualified names.
+                _ => None,
             };
             let Some(current) = current else { continue };
             if current != source {
@@ -1103,6 +1107,70 @@ mod ownership_tests {
             let error = txn.alter_extension_schema("test_ext", schema, &NoRewrite).expect_err("no CREATE");
             assert_eq!(error.sqlstate.code(), "42501", "{schema}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn extension_set_schema_moves_ts_and_stats_and_ignores_unqualified_members() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (mut target_ns, mut parser_oid, mut cfg_oid, mut stat_oid, mut lang_oid, mut ext_oid) = (0, 0, 0, 0, 0, 0);
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            target_ns = t.create_schema("ext_dest", 10, false)?.expect("schema oid");
+            let tspec = CreateTableSpec {
+                namespace: 2200, name: "st_tbl".into(), owner: 10,
+                kind: RelKind::Table, persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("a", TypeId::INT4), ColumnSpec::new("b", TypeId::INT4)],
+                constraints: Vec::new(), options: Vec::new(), if_not_exists: false,
+                inherits: Vec::new(), extra: Default::default(),
+            };
+            let table = t.create_table(&tspec)?.expect("created table").table;
+            parser_oid = t.new_oid()?;
+            t.put_ext(ExtObject::TsParser(crate::model::ext::TsParser {
+                oid: parser_oid, name: "ext_prs".into(), namespace: 2200,
+                start: 0, token: 0, end: 0, lextype: 0, headline: 0,
+            }))?;
+            cfg_oid = t.new_oid()?;
+            t.put_ext(ExtObject::TsConfig(crate::model::ext::TsConfig {
+                oid: cfg_oid, name: "ext_cfg".into(), namespace: 2200, owner: 10,
+                parser: parser_oid, mappings: Default::default(),
+            }))?;
+            stat_oid = t.new_oid()?;
+            t.put_ext(ExtObject::Statistic(crate::model::stats::StatisticExt {
+                oid: stat_oid, name: "ext_stat".into(), namespace: 2200, owner: 10,
+                relation: table, keys: vec![1, 2], kinds: vec![b'd'],
+                exprs: Vec::new(), expr_types: Vec::new(), target: None,
+            }))?;
+            lang_oid = t.new_oid()?;
+            t.put_ext(ExtObject::Language(crate::model::ext::Language {
+                oid: lang_oid, name: "ext_lang".into(), owner: 10, is_pl: true,
+                trusted: true, call_handler: 0, inline_handler: 0, validator: 0, acl: None,
+            }))?;
+            ext_oid = t.new_oid()?;
+            t.put_ext(ExtObject::Extension(crate::model::ext::Extension {
+                oid: ext_oid, name: "move_ext".into(), namespace: 2200, owner: 10,
+                version: "1".into(), relocatable: true,
+                members: vec![
+                    ObjectAddress::new(ObjClass::TsParser, parser_oid),
+                    ObjectAddress::new(ObjClass::TsConfig, cfg_oid),
+                    ObjectAddress::new(ObjClass::Statistic, stat_oid),
+                    ObjectAddress::new(ObjClass::Language, lang_oid),
+                ],
+                auto_dependents: Vec::new(), requires: Vec::new(),
+            }))
+        })?;
+        let (_, moved) = testing::run(&mut kv, &env, |t| t.alter_extension_schema("move_ext", "ext_dest", &NoRewrite))?;
+        let snap = moved.snapshot();
+        assert_eq!(snap.user_extension(ext_oid).map(|e| e.namespace), Some(target_ns));
+        for oid in [parser_oid, cfg_oid, stat_oid] {
+            let ns = match snap.data().ext.get(&oid) {
+                Some(ExtObject::TsParser(p)) => p.namespace,
+                Some(ExtObject::TsConfig(c)) => c.namespace,
+                Some(ExtObject::Statistic(s)) => s.namespace,
+                other => return Err(PgError::internal(format!("unexpected ext object: {other:?}"))),
+            };
+            assert_eq!(ns, target_ns, "member {oid} should move to ext_dest");
+        }
+        assert!(matches!(snap.data().ext.get(&lang_oid), Some(ExtObject::Language(_))));
         Ok(())
     }
 }
