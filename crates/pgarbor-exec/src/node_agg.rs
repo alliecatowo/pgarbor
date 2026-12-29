@@ -2649,7 +2649,7 @@ impl AggregateOp {
     fn consume_fast_plain(&mut self, ex: &mut Executor) -> Result<()> {
         let Some(specs) = self.fast_plain.as_deref() else { return Ok(()) };
         let mut accs: Vec<FastAgg> = specs.iter().copied().map(FastAggSpec::init).collect();
-        let mut finished = false;
+        let (mut consumed, mut finished) = (0u64, false);
         if let Ok(single_col) = FastAggSpec::single_col_of_specs(specs) {
             let folded = match (specs, accs.as_mut_slice()) {
                 ([FastAggSpec::CountStar], [FastAgg::Count { n }]) => {
@@ -2695,23 +2695,22 @@ impl AggregateOp {
                     Ok(true)
                 })?,
             };
-            if let Some((_consumed, done)) = folded {
-                finished = done;
+            if let Some((n, done)) = folded {
+                (consumed, finished) = (n, done);
             }
         }
-        if !finished {
-            let mut scratch = Row::new();
-            while self.input.next_into(ex, &mut scratch)? {
-                ex.tick(&mut self.ticks)?;
-                for (spec, acc) in specs.iter().copied().zip(accs.iter_mut()) {
-                    spec.step(acc, &scratch)?;
+        let out = if !finished && consumed == 0
+            && let Some(row) = crate::batch::try_fast_scalar_agg(&mut *self.input, ex, self.calls.iter().map(|c| &c.call), &mut self.ticks)?
+        { row } else {
+            if !finished {
+                let mut batch = crate::batch::RowBatch::new();
+                while batch.fill(&mut *self.input, ex)? > 0 {
+                    ex.check_interrupts()?;
+                    for row in batch.as_slice() { for (spec, acc) in specs.iter().copied().zip(accs.iter_mut()) { spec.step(acc, row)?; } }
                 }
             }
-        }
-        let mut out = Vec::with_capacity(accs.len());
-        for acc in &accs {
-            out.push(acc.finalize()?);
-        }
+            accs.iter().map(FastAgg::finalize).collect::<Result<Vec<_>>>()?
+        };
         if eval_opt_qual(ex, &self.having, &out)? {
             self.fast_out.push_back(out);
         } else {
