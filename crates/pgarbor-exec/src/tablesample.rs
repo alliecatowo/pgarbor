@@ -178,6 +178,80 @@ impl Sampler {
         keeps(self.spec.method, cutoff, seed, (block, offset))
     }
 
+    /// Sample an already-materialized list of rows (e.g., a virtual catalog scan).
+    pub fn sample_rows(&mut self, ex: &mut Executor, rows: Vec<Row>) -> Result<Vec<Row>> {
+        self.start(ex)?;
+        match self.spec.method {
+            SampleMethod::Bernoulli | SampleMethod::System => {
+                let mut out = Vec::new();
+                let mut ticks = 0;
+                for (i, row) in rows.into_iter().enumerate() {
+                    ex.tick(&mut ticks)?;
+                    if self.keep((i + 1) as u64)? {
+                        out.push(row);
+                    }
+                }
+                Ok(out)
+            }
+            SampleMethod::SystemRows | SampleMethod::SystemTime => {
+                if self.spec.method == SampleMethod::SystemRows && self.row_limit == Some(0) {
+                    return Ok(Vec::new());
+                }
+                if self.spec.method == SampleMethod::SystemTime && self.time_limit == Some(0.0) {
+                    return Ok(Vec::new());
+                }
+                let mut map: BTreeMap<u32, Vec<Row>> = BTreeMap::new();
+                let mut max_block: Option<u32> = None;
+                for (i, row) in rows.into_iter().enumerate() {
+                    let block = u32::try_from((i as u64) / ROWS_PER_BLOCK).unwrap_or(u32::MAX);
+                    max_block = Some(max_block.map_or(block, |m| m.max(block)));
+                    map.entry(block).or_default().push(row);
+                }
+                let nblocks = max_block.map_or(0, |m| m.saturating_add(1));
+                if self.block_sampler.is_none() {
+                    let bs = match self.spec.method {
+                        SampleMethod::SystemRows => {
+                            let ntuples = self.row_limit.unwrap_or(0);
+                            BlockState::Rows(SystemRowsSampler::begin(ntuples, nblocks, self.random_seed)?)
+                        }
+                        SampleMethod::SystemTime => {
+                            let millis = self.time_limit.unwrap_or(0.0);
+                            BlockState::Time(SystemTimeSampler::begin(millis, nblocks, self.random_seed)?)
+                        }
+                        SampleMethod::Bernoulli | SampleMethod::System => {
+                            return Err(PgError::internal("percent sampling method called as block sampler"));
+                        }
+                    };
+                    self.block_sampler = Some(bs);
+                }
+                let mut out = Vec::new();
+                let mut ticks = 0;
+                loop {
+                    let next_blk = match self.block_sampler.as_mut() {
+                        Some(BlockState::Rows(s)) => s.next_block(),
+                        Some(BlockState::Time(s)) => s.next_block(),
+                        None => None,
+                    };
+                    let Some(block) = next_blk else {
+                        break;
+                    };
+                    ex.tick(&mut ticks)?;
+                    if let Some(block_rows) = map.remove(&block) {
+                        for row in block_rows {
+                            if let Some(BlockState::Rows(s)) = self.block_sampler.as_mut()
+                                && !s.take_tuple()
+                            {
+                                return Ok(out);
+                            }
+                            out.push(row);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
     /// Next sampled row for `SYSTEM_ROWS`/`SYSTEM_TIME`.
     pub fn next_block_row(&mut self, ex: &mut Executor, td: &TableDesc) -> Result<Option<(u64, RowHeader, Row)>> {
         if self.spec.method == SampleMethod::SystemRows && self.row_limit == Some(0) {
@@ -452,5 +526,109 @@ mod tests {
         let mut zero = SystemTimeSampler::begin(0.0, 5, 1)?;
         assert!(zero.next_block().is_none());
         Ok(())
+    }
+
+    fn with_exec<T>(f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let rng = std::cell::Cell::new(1u128);
+        let se = crate::context::SessionEnv::new(
+            env,
+            pgarbor_types::context::IoConfig::default(),
+            &crate::context::NoGuc,
+            &crate::context::NoServices,
+            &rng,
+            0,
+            0,
+        );
+        let mut txn = crate::memtxn::MemTxn::new();
+        let mut cx = crate::context::ExecContext::new(&mut txn, se);
+        let mut rt = crate::runtime::Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut cx);
+        f(&mut ex)
+    }
+
+    fn sample_spec(method: SampleMethod, param: Datum, repeatable: Option<f64>) -> TableSample {
+        use pgarbor_sql::ir::{BoundExpr, ExprKind};
+        use pgarbor_types::TypeId;
+        let ty = match &param {
+            Datum::Float4(_) => TypeId::FLOAT4,
+            Datum::Float8(_) => TypeId::FLOAT8,
+            Datum::Int8(_) => TypeId::INT8,
+            _ => TypeId::INT4,
+        };
+        TableSample {
+            method,
+            percent: BoundExpr { kind: ExprKind::Const(param), ty, collation: 0 },
+            repeatable: repeatable.map(|seed| BoundExpr {
+                kind: ExprKind::Const(Datum::Float8(seed)),
+                ty: TypeId::FLOAT8,
+                collation: 0,
+            }),
+        }
+    }
+
+    fn make_rows(count: usize) -> Vec<Row> {
+        (0..count).map(|i| vec![Datum::Int4(i as i32)]).collect()
+    }
+
+    #[test]
+    fn sample_rows_bernoulli_and_system() -> Result<()> {
+        with_exec(|ex| {
+            let bern_rows = make_rows(100);
+            let mut s0 = Sampler::new(&sample_spec(SampleMethod::Bernoulli, Datum::Float4(0.0), Some(7.0)));
+            assert!(s0.sample_rows(ex, bern_rows.clone())?.is_empty());
+
+            let mut s100 = Sampler::new(&sample_spec(SampleMethod::Bernoulli, Datum::Float4(100.0), Some(7.0)));
+            assert_eq!(s100.sample_rows(ex, bern_rows.clone())?, bern_rows);
+
+            let mut s50 = Sampler::new(&sample_spec(SampleMethod::Bernoulli, Datum::Float4(50.0), Some(42.0)));
+            let first = s50.sample_rows(ex, bern_rows.clone())?;
+            s50.reset();
+            let second = s50.sample_rows(ex, bern_rows.clone())?;
+            assert_eq!(first, second);
+            assert!(!first.is_empty() && first.len() < bern_rows.len());
+
+            // Span multiple blocks so SYSTEM 50% exercises block-level selection.
+            let sys_rows = make_rows((ROWS_PER_BLOCK as usize) * 8);
+            let mut sys0 = Sampler::new(&sample_spec(SampleMethod::System, Datum::Float4(0.0), Some(7.0)));
+            assert!(sys0.sample_rows(ex, sys_rows.clone())?.is_empty());
+
+            let mut sys100 = Sampler::new(&sample_spec(SampleMethod::System, Datum::Float4(100.0), Some(7.0)));
+            assert_eq!(sys100.sample_rows(ex, sys_rows.clone())?, sys_rows);
+
+            let mut sys50 = Sampler::new(&sample_spec(SampleMethod::System, Datum::Float4(50.0), Some(42.0)));
+            let sys_first = sys50.sample_rows(ex, sys_rows.clone())?;
+            sys50.reset();
+            let sys_second = sys50.sample_rows(ex, sys_rows.clone())?;
+            assert_eq!(sys_first, sys_second);
+            assert!(!sys_first.is_empty() && sys_first.len() < sys_rows.len());
+            assert_eq!(sys_first.len() % (ROWS_PER_BLOCK as usize), 0);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn sample_rows_system_rows_and_system_time() -> Result<()> {
+        with_exec(|ex| {
+            let rows = make_rows((ROWS_PER_BLOCK as usize) * 3 + 5);
+
+            let mut sr0 = Sampler::new(&sample_spec(SampleMethod::SystemRows, Datum::Int8(0), None));
+            assert!(sr0.sample_rows(ex, rows.clone())?.is_empty());
+
+            let mut srk = Sampler::new(&sample_spec(SampleMethod::SystemRows, Datum::Int8(7), None));
+            let got1 = srk.sample_rows(ex, rows.clone())?;
+            assert_eq!(got1.len(), 7);
+            srk.reset();
+            let got2 = srk.sample_rows(ex, rows.clone())?;
+            assert_eq!(got1, got2);
+
+            let mut st0 = Sampler::new(&sample_spec(SampleMethod::SystemTime, Datum::Float8(0.0), None));
+            assert!(st0.sample_rows(ex, rows.clone())?.is_empty());
+
+            let mut st_pos = Sampler::new(&sample_spec(SampleMethod::SystemTime, Datum::Float8(10_000.0), None));
+            let st_got = st_pos.sample_rows(ex, rows.clone())?;
+            assert_eq!(st_got.len(), rows.len());
+            Ok(())
+        })
     }
 }

@@ -1880,6 +1880,7 @@ struct VirtualScanSource {
     system: Vec<i16>,
     /// What `EXPLAIN ANALYZE` measures of the nodes below a bitmap scan of a catalog.
     bitmap: Option<BitmapCounts>,
+    sample: Option<Sampler>,
     eq_filters: Vec<(i16, BoundExpr)>,
     filter: Option<BoundExpr>,
     /// Optional row cap passed down via [`RowSource::set_tuple_bound`] (when no filter/index/bitmap/CTID).
@@ -1904,8 +1905,8 @@ impl VirtualScanSource {
         let mut eq: Vec<(usize, Datum)> = Vec::with_capacity(self.eq_filters.len());
         // The position of a row is its place among all rows.
         let numbered = self.system.contains(&CTID);
-        // Every row of the catalog is looked at to count what each index of a bitmap finds.
-        let all_rows = numbered || self.bitmap.is_some();
+        // Every row of the catalog is looked at to count what each index of a bitmap finds, or to sample.
+        let all_rows = numbered || self.bitmap.is_some() || self.sample.is_some();
         for (attnum, expr) in self.eq_filters.iter().filter(|_| !all_rows) {
             let value = eval(ex, expr, &[])?;
             // A NULL hint can never match; the complete `filter` is re-applied anyway, so skip it.
@@ -1928,6 +1929,7 @@ impl VirtualScanSource {
         } else {
             if self.index.is_none()
                 && self.bitmap.is_none()
+                && self.sample.is_none()
                 && self.system.is_empty()
                 && self.filter.is_some()
                 && self.limit.is_some()
@@ -1989,6 +1991,7 @@ impl VirtualScanSource {
                 let ctx = ScanContext { env: &env, session: &info, io_config: &ex.cx.se.io };
                 let cap = if self.index.is_none()
                     && self.bitmap.is_none()
+                    && self.sample.is_none()
                     && self.filter.is_none()
                     && !numbered
                     && eq.len() == self.eq_filters.len()
@@ -2002,6 +2005,9 @@ impl VirtualScanSource {
         };
         if !self.system.is_empty() {
             self.add_system_columns(ex, &mut rows, is_sequence)?;
+        }
+        if let Some(sample) = &mut self.sample {
+            rows = sample.sample_rows(ex, rows)?;
         }
         if let Some(bitmap) = &self.bitmap {
             bitmap.add(ex, &rows)?;
@@ -2087,6 +2093,9 @@ impl RowSource for VirtualScanSource {
     }
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
+        if let Some(sample) = &mut self.sample {
+            sample.reset();
+        }
         self.loaded = false;
         self.filter_applied = false;
         self.buf.clear();
@@ -2095,6 +2104,9 @@ impl RowSource for VirtualScanSource {
     }
 
     fn read_both_ways(&mut self) -> bool {
+        if self.sample.is_some() {
+            return false;
+        }
         self.trail.get_or_insert_with(Trail::new);
         true
     }
@@ -2167,6 +2179,7 @@ pub(crate) fn build_catalog_bitmap_scan(node: &PlanNode, n: &pgarbor_plan::plan:
         width: node.width(),
         system: Vec::new(),
         bitmap: BitmapCounts::of(b, &n.source),
+        sample: None,
         eq_filters: pgarbor_plan::system_index::equality_hints(&conditions),
         filter: pgarbor_plan::system_index::all_of(conditions),
         limit: None,
@@ -2189,6 +2202,7 @@ fn build_catalog_index_scan(node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) ->
         width: node.width(),
         system: Vec::new(),
         bitmap: None,
+        sample: None,
         eq_filters: pgarbor_plan::system_index::equality_hints(&conditions),
         filter: n.filter.clone(),
         limit: None,
@@ -2220,6 +2234,7 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
         width: node.width().saturating_sub(n.system.len()),
         system: n.system.clone(),
         bitmap: None,
+        sample: n.sample.as_ref().map(|s| Sampler::new(s)),
         eq_filters: n.eq_filters.clone(),
         filter: n.filter.clone(),
         limit: None,
@@ -2621,6 +2636,7 @@ mod tests {
                 width: pgarbor_catalog::builtin::system_rel(relid::PG_PROC).unwrap().columns.len(),
                 system: Vec::new(),
                 bitmap: None,
+                sample: None,
                 eq_filters: Vec::new(),
                 filter: Some(BoundExpr { kind: ExprKind::Const(Datum::Bool(true)), ty: TypeId::BOOL, collation: 0 }),
                 limit: None,
