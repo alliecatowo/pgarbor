@@ -5,7 +5,27 @@ use pgarbor_branches::compare::CompareReport;
 use pgarbor_branches::options::{AtTarget, BranchRef, DetachOptions, DetachStrategy};
 use pgarbor_common::BranchId;
 
-use crate::cli::{BranchForGitArgs, DbFlag};
+use crate::cli::DbFlag;
+use crate::cmd::bisect::RewindArgs;
+
+/// Arguments for `pgarbor branch for-git`.
+#[derive(clap::Args, Debug)]
+pub struct BranchForGitArgs {
+    /// Source branch to fork from when creating (default: the default branch).
+    #[arg(long)]
+    pub from: Option<String>,
+    /// Prefix prepended to the sanitized git branch name.
+    #[arg(long, default_value = "git/")]
+    pub prefix: String,
+    /// Create the PGArbor branch if it does not already exist.
+    #[arg(long)]
+    pub create: bool,
+    /// Override git branch detection (`git rev-parse --abbrev-ref HEAD`).
+    #[arg(long, value_name = "NAME")]
+    pub git_branch: Option<String>,
+    #[command(flatten)]
+    pub db: DbFlag,
+}
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 use crate::{open, paths, serve_registry};
@@ -125,6 +145,37 @@ pub fn reset_at(
         ));
     }
     Ok(Exit::OK)
+}
+
+/// Rewind a branch (default branch when `--branch` is omitted) to `--to <TIME|LSN>`,
+/// requiring `--confirm` and preserving the old head as an undo branch.
+pub fn rewind(ctx: &mut Ctx, args: &RewindArgs) -> CliResult<Exit> {
+    let path = paths::resolve_db(args.file.as_deref(), args.db.db.as_deref())?;
+    open::require_exists(&path)?;
+    let branch = match args.branch.as_deref() {
+        Some(name) => name.to_string(),
+        None => {
+            let db = open::open_database(&path, &open::OpenSpec::read_only())?;
+            let found = db
+                .list_branches(false)?
+                .into_iter()
+                .find(|b| b.is_default)
+                .map(|b| b.name);
+            let close_res = db.close();
+            drop(db);
+            close_res.map_err(CliError::from)?;
+            found.ok_or_else(|| CliError::usage("database has no default branch: pass --branch"))?
+        }
+    };
+    let db_flag = DbFlag { db: Some(path) };
+    reset_at(
+        ctx,
+        &db_flag,
+        &branch,
+        &args.to,
+        args.confirm,
+        args.undo_name.as_deref(),
+    )
 }
 
 /// Sweep expired branches (`deleted` after expiry, `purged` after history window).
@@ -616,5 +667,79 @@ mod tests {
         control.stop().expect("stop control");
         let _ = crate::serve_registry::remove_info(&path);
         db.close().expect("close");
+    }
+
+    #[test]
+    fn rewind_requires_confirm_and_preserves_undo_branch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("rewind.pga");
+        let db = Database::create(&path, pgarbor::OpenOptions::default()).expect("create");
+        {
+            let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+            s.simple_query("CREATE TABLE items (id int primary key, v text)").expect("create t");
+            s.simple_query("INSERT INTO items VALUES (1, 'v1')").expect("insert 1");
+        }
+        let mgr = db.engine().branches();
+        let rec1 = mgr.get(&BranchRef::name("main")).expect("get main 1");
+        let lsn1 = AtTarget::format_lsn(pgarbor_branches::history::commit_seq_to_lsn(rec1.head_seq));
+        mgr.record_history_point(
+            &BranchRef::Id(rec1.id),
+            pgarbor_branches::manager::HistoryPoint {
+                commit_seq: rec1.head_seq,
+                lsn: pgarbor_branches::history::commit_seq_to_lsn(rec1.head_seq),
+                time_unix_us: 1_000_000,
+                data_root: rec1.data_root,
+                extra_databases: Vec::new(),
+                kind: "commit".to_string(),
+            },
+        )
+        .expect("record 1");
+        {
+            let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+            s.simple_query("INSERT INTO items VALUES (2, 'v2')").expect("insert 2");
+        }
+        // Unprotect main so rewind can reset it.
+        mgr.set_protected(&BranchRef::name("main"), false).expect("unprotect");
+        db.close().expect("close");
+        drop(db);
+
+        let unconfirmed = RewindArgs {
+            file: Some(path.clone()),
+            to: lsn1.clone(),
+            branch: None,
+            confirm: false,
+            undo_name: Some("before-rewind".to_string()),
+            db: DbFlag::default(),
+        };
+        let mut ctx = Ctx::with_sinks(true, Box::new(CaptureBuf::default()), Box::new(CaptureBuf::default()));
+        let err = rewind(&mut ctx, &unconfirmed).expect_err("must require --confirm");
+        assert_eq!(err.exit, Exit::REFUSED);
+
+        let confirmed = RewindArgs { confirm: true, ..unconfirmed };
+        let out = CaptureBuf::default();
+        let mut ctx = Ctx::with_sinks(true, Box::new(out.clone()), Box::new(CaptureBuf::default()));
+        let exit = rewind(&mut ctx, &confirmed).expect("rewind ok");
+        assert_eq!(exit, Exit::OK);
+        let json: serde_json::Value =
+            serde_json::from_slice(&out.0.lock().expect("lock")).expect("json");
+        assert_eq!(json["branch"], "main");
+        assert_eq!(json["undo_branch"], "before-rewind");
+
+        let db2 = Database::open(&path, pgarbor::OpenOptions::default()).expect("reopen");
+        let mut s_main = db2.session("main", pgarbor::SessionOptions::default()).expect("s_main");
+        let r_main = s_main.simple_query("SELECT count(*) FROM items").expect("count main");
+        let mut s_undo = db2.session("before-rewind", pgarbor::SessionOptions::default()).expect("s_undo");
+        let r_undo = s_undo.simple_query("SELECT count(*) FROM items").expect("count undo");
+        let count_of = |res: Vec<pgarbor::StatementOutput>| -> String {
+            match &res[0].result {
+                pgarbor::StatementResult::Rows { rows, .. } => format!("{:?}", rows[0][0]),
+                other => panic!("expected rows, got {other:?}"),
+            }
+        };
+        assert_eq!(count_of(r_main), "Int8(1)");
+        assert_eq!(count_of(r_undo), "Int8(2)");
+        drop(s_main);
+        drop(s_undo);
+        db2.close().expect("close");
     }
 }

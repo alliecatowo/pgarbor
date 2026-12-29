@@ -3,6 +3,7 @@
 pub mod advisor;
 pub mod archive;
 pub mod backup;
+pub mod bisect;
 pub mod branch;
 pub mod bundle;
 pub mod compact;

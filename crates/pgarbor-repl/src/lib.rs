@@ -16,7 +16,8 @@
 //! - `Mwriter_history`: bounded list of `(writer_id, max_commit_seq)` proving lineage.
 //! - `Mstandby_mode`: 1-byte marker (`1` = standby, `0`/absent = writable primary).
 //! - `Mpromoted_from`: audit record of the writer replaced by `promote`.
-//! - `Mrepl_h:<commit_seq BE>`: replicated history entries under page checksums.
+//! - `H<branch_id><commit_seq BE>`: canonical commit history entries (traced and remapped by
+//!   `pgarbor_branches::BranchRootResolver` during `compact()` and `reclaim_punch()`).
 #![allow(clippy::too_many_arguments)]
 
 use pgarbor_common::{PgError, Result, SqlState};
@@ -39,7 +40,6 @@ pub const META_PAGE_GENERATION: &[u8] = b"Mpage_generation";
 pub const META_WRITER_HISTORY: &[u8] = b"Mwriter_history";
 pub const META_STANDBY_MODE: &[u8] = b"Mstandby_mode";
 pub const META_PROMOTED_FROM: &[u8] = b"Mpromoted_from";
-pub const META_HISTORY_PREFIX: &[u8] = b"Mrepl_h:";
 
 /// Lineage entry recording the highest commit sequence known to belong to `writer_id`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

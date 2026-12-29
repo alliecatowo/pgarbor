@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use crc32c::crc32c;
 use pgarbor::{Database, OpenOptions, VerifyLevel};
-use pgarbor_common::{KvRead, KvWrite, PageId, PgError, Result, SqlState};
-use pgarbor_storage::format::consts::FEATURE_ENCRYPTED_PAGES;
+use pgarbor_common::{KvWrite, PageId, PgError, Result, SqlState};
+use pgarbor_storage::format::consts::{FEATURE_ENCRYPTED_PAGES, FEATURE_HISTORY_RECLAIM};
 use pgarbor_storage::format::{
     decode_page, file_len_for, is_valid_page_size, page_offset, SUPERBLOCK_SLOT_SIZE,
 };
@@ -21,8 +21,8 @@ use pgarbor_wire::shared::Shared;
 use pgarbor_wire::{ListenAddr, ServerConfig};
 
 use crate::meta::{
-    decode_history_entry, diverged_err, encode_history_entry, encode_writer_history, history_key,
-    random_id16, read_identity, read_identity_from_kv,
+    decode_history_entry, diverged_err, encode_history_entry, encode_writer_history,
+    import_canonical_history, random_id16, read_identity, read_identity_from_kv,
 };
 use crate::protocol::{
     protocol_err, read_arr, read_bytes, read_u32_le, read_u64_le, recv_repl_frame,
@@ -1021,7 +1021,7 @@ pub fn promote_database(db: &Database) -> Result<PromoteReport> {
     promote_database_with_history(db, &[])
 }
 
-fn promote_database_with_history(db: &Database, pending_history: &[HistoryEntry]) -> Result<PromoteReport> {
+pub(crate) fn promote_database_with_history(db: &Database, pending_history: &[HistoryEntry]) -> Result<PromoteReport> {
     let container = db.engine().container();
     if container.is_read_only() {
         return Err(PgError::new(
@@ -1058,16 +1058,12 @@ fn promote_database_with_history(db: &Database, pending_history: &[HistoryEntry]
     t.put(META_PROMOTED_FROM, &promoted_from)?;
     t.put(META_STANDBY_MODE, &[0])?;
 
-    let mut imported = 0usize;
-    for h in pending_history {
-        let key = history_key(h.commit_seq);
-        if t.get(&key)?.is_none() {
-            t.put(&key, &encode_history_entry(h))?;
-            imported += 1;
-        }
-    }
+    let imported = import_canonical_history(&mut t, pending_history)?;
     let new_dir = t.root();
     w.set_directory_root(new_dir);
+    if imported > 0 {
+        w.require_feature(FEATURE_HISTORY_RECLAIM);
+    }
     let committed_seq = w.commit()?;
     Ok(PromoteReport {
         old_writer_id: cur.writer_id,
