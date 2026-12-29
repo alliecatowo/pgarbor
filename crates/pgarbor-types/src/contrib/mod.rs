@@ -13,6 +13,7 @@ mod dmetaphone;
 pub mod earthdistance;
 pub mod fuzzystrmatch;
 pub mod hstore;
+pub mod hybrid_search;
 pub mod intarray;
 pub mod isn;
 pub mod ltree;
