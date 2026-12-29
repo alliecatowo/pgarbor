@@ -365,6 +365,8 @@ struct TableDescCacheKey {
     io_hash: u64,
     database_oid: Oid,
     search_path_hash: u64,
+    current_user: Oid,
+    temp_namespace: Option<Oid>,
     rel_oid: Oid,
 }
 
@@ -417,6 +419,11 @@ impl TableDescCache {
         None
     }
 
+    fn prune_dead(&mut self) {
+        self.map.retain(|_, entry| entry.owner.strong_count() > 0);
+        self.order.retain(|k| self.map.contains_key(k));
+    }
+
     fn insert(
         &mut self,
         key: TableDescCacheKey,
@@ -429,6 +436,9 @@ impl TableDescCache {
         if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(key) {
             e.insert(entry);
             return;
+        }
+        if self.map.len() >= TABLE_DESC_CACHE_MAX {
+            self.prune_dead();
         }
         while self.map.len() >= TABLE_DESC_CACHE_MAX {
             if let Some(oldest) = self.order.pop_front() {
@@ -496,6 +506,8 @@ fn table_desc_cache_key(se: &SessionEnv, shapes: &Arc<RecordShapes>, oid: Oid) -
         io_hash: hash_value(&se.io),
         database_oid: se.env.database(),
         search_path_hash: hash_value(se.env.search_path()),
+        current_user: se.env.current_user(),
+        temp_namespace: se.env.existing_temp_namespace(),
         rel_oid: oid,
     }
 }
@@ -1133,6 +1145,11 @@ impl BoundExprCache {
         None
     }
 
+    fn prune_dead(&mut self) {
+        self.map.retain(|_, entry| entry.owner.strong_count() > 0);
+        self.order.retain(|k| self.map.contains_key(k));
+    }
+
     fn insert(
         &mut self,
         key: BoundExprCacheKey,
@@ -1158,6 +1175,9 @@ impl BoundExprCache {
             e.insert(entry);
             return;
         }
+        if self.map.len() >= BOUND_EXPR_CACHE_MAX {
+            self.prune_dead();
+        }
         while self.map.len() >= BOUND_EXPR_CACHE_MAX {
             if let Some(oldest) = self.order.pop_front() {
                 self.map.remove(&oldest);
@@ -1172,6 +1192,22 @@ impl BoundExprCache {
 
 thread_local! {
     static BOUND_EXPR_CACHE: RefCell<BoundExprCache> = RefCell::new(BoundExprCache::new());
+    static STORED_TEXT_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+struct StoredTextGuard;
+
+impl StoredTextGuard {
+    fn enter() -> Self {
+        STORED_TEXT_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for StoredTextGuard {
+    fn drop(&mut self) {
+        STORED_TEXT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
 }
 
 fn bound_expr_cache_key(
@@ -1203,10 +1239,14 @@ fn bind_stored_text_as(
     rel_oid: Oid,
     target: Option<(&str, TypeId)>,
 ) -> Result<BoundExpr> {
+    let nested = STORED_TEXT_DEPTH.with(|d| d.get() > 0);
+    let _guard = StoredTextGuard::enter();
     let ver = se.env.snapshot().version();
-    let cacheable = ver.over == 0
+    let cacheable = !nested
+        && ver.over == 0
         && ver.shared_over == 0
         && se.stored_env.is_none()
+        && se.env.renamed_labels().is_empty()
         && !is_timestamp_sensitive_sql(&stored.sql);
     let cache_bundle = if cacheable {
         let shapes = se.env.shared_record_shapes();
@@ -1671,6 +1711,93 @@ mod tests {
         assert!(!with_renames.renamed_labels().is_empty(), "renamed_labels should be non-empty");
         let se_ren = session(with_renames, &guc, &services, &rng);
         assert!(!table_desc_cacheable(&se_ren, t), "renamed_labels must bypass");
+        Ok(())
+    }
+
+    #[test]
+    fn cache_keys_isolate_user_and_temp_namespace_and_prune_dead_weak_entries() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (t, env) = make_table(
+            &mut kv,
+            &env,
+            "t_cache_iso",
+            vec![ColumnSpec::new("a", TypeId::INT4)],
+            Vec::new(),
+        )?;
+        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
+        let shapes = env.shared_record_shapes();
+
+        // TableDescCacheKey includes current_user and temp_namespace.
+        let se_u1 = session(env.clone(), &guc, &services, &rng);
+        let k_u1 = table_desc_cache_key(&se_u1, &shapes, t);
+        let env_u2 = CatalogEnv::with_resolved(env.snapshot().clone(), env.path().clone(), 999);
+        let se_u2 = session(env_u2, &guc, &services, &rng);
+        let k_u2 = table_desc_cache_key(&se_u2, &shapes, t);
+        assert_ne!(k_u1, k_u2, "current_user must differentiate TableDescCacheKey");
+
+        let path = pgarbor_catalog::SearchPath::parse("public")?;
+        let env_tmp = env.clone().with_temp_namespace(pgarbor_catalog::builtin::PUBLIC_NAMESPACE, &path)?;
+        let se_tmp = session(env_tmp, &guc, &services, &rng);
+        let k_tmp = table_desc_cache_key(&se_tmp, &shapes, t);
+        assert_eq!(k_tmp.temp_namespace, Some(pgarbor_catalog::builtin::PUBLIC_NAMESPACE));
+        assert_ne!(k_u1, k_tmp, "temp_namespace must differentiate TableDescCacheKey");
+
+        // BoundExprCache bypasses when nested inside another stored-text bind.
+        let stored = StoredExpr::new("(a > 0)");
+        let before = BOUND_EXPR_CACHE.with(|c| {
+            let st = c.borrow();
+            (st.hits.get(), st.misses.get())
+        });
+        {
+            let _nested = StoredTextGuard::enter();
+            let _ = bind_stored_text(&se_u1, &stored, t)?;
+        }
+        let after_nested = BOUND_EXPR_CACHE.with(|c| {
+            let st = c.borrow();
+            (st.hits.get(), st.misses.get())
+        });
+        assert_eq!(after_nested, before, "nested stored-text bind must bypass BoundExprCache");
+
+        // BoundExprCache bypasses when renamed_labels is non-empty.
+        let mut enum_oid = 0;
+        let (_, env_enum) = testing::run(&mut kv, &env, |x| {
+            let spec = pgarbor_catalog::ddl::spec::CreateEnumSpec {
+                namespace: pgarbor_catalog::builtin::PUBLIC_NAMESPACE,
+                name: "mood_expr".into(),
+                owner: env.current_user(),
+                labels: vec!["ok".into()],
+            };
+            enum_oid = x.create_enum(&spec)?;
+            Ok(())
+        })?;
+        let (_, env_renamed) = testing::run(&mut kv, &env_enum, |x| {
+            x.rename_enum_value(enum_oid, "ok", "good")
+        })?;
+        let with_renames = env_enum
+            .clone()
+            .with_transaction_catalog(Some(env_renamed.snapshot().clone()), true);
+        let se_ren = session(with_renames, &guc, &services, &rng);
+        let _ = bind_stored_text(&se_ren, &stored, t)?;
+        let after_ren = BOUND_EXPR_CACHE.with(|c| {
+            let st = c.borrow();
+            (st.hits.get(), st.misses.get())
+        });
+        assert_eq!(after_ren, before, "renamed_labels must bypass BoundExprCache");
+
+        // Dead Weak entries are pruned before live entries are evicted.
+        let mut cache = TableDescCache::new();
+        let live_owner = Arc::new(RecordShapes::default());
+        let dummy_desc = Rc::new(build_table_desc(&se_u1, t)?);
+        let live_key = TableDescCacheKey { rel_oid: 1, ..k_u1 };
+        cache.insert(live_key, Arc::downgrade(&live_owner), IoConfig::default(), Vec::new(), Rc::clone(&dummy_desc));
+        for i in 0..TABLE_DESC_CACHE_MAX {
+            let dead_owner = Arc::new(RecordShapes::default());
+            let k = TableDescCacheKey { rel_oid: 1000 + i as Oid, ..k_u1 };
+            cache.insert(k, Arc::downgrade(&dead_owner), IoConfig::default(), Vec::new(), Rc::clone(&dummy_desc));
+            drop(dead_owner);
+        }
+        assert!(cache.get(&live_key, &live_owner, &IoConfig::default(), &[]).is_some(), "live entry must survive dead-entry pruning");
+        assert!(cache.map.len() < TABLE_DESC_CACHE_MAX, "dead weak entries should be pruned");
         Ok(())
     }
 }

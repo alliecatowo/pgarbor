@@ -89,8 +89,8 @@ pub(crate) fn require_relation_privilege_as(
         return Ok(());
     }
     if snap.relation(rel).is_none() && snap.sequence(rel).is_some() {
-        // `SELECT * FROM seq`: the sequence's own ACL decides.
-        return require_sequence_privilege_as(se, rel, mode, user);
+        // `SELECT last_value FROM seq`: the sequence's ACL (and column ACL fallback) decides.
+        return require_sequence_columns_as(se, rel, mode, columns, user);
     }
     let r = snap.relation(rel).ok_or_else(|| missing_relation(rel))?;
     let owner = r.owner;
@@ -151,11 +151,20 @@ pub(crate) fn require_columns(se: &SessionEnv, rel: Oid, mode: u32, columns: &[i
         return check(columns);
     }
     let Err(denied) = check(&[]) else { return Ok(()) };
-    let columns = se.env.snapshot().relation(rel).map(|r| r.columns.iter().filter(|c| !c.dropped));
-    match columns.into_iter().flatten().any(|c| check(&[c.attnum]).is_ok()) {
-        true => Ok(()),
-        false => Err(denied),
+    let snap = se.env.snapshot();
+    if let Some(r) = snap.relation(rel) {
+        return match r.columns.iter().filter(|c| !c.dropped).any(|c| check(&[c.attnum]).is_ok()) {
+            true => Ok(()),
+            false => Err(denied),
+        };
     }
+    if snap.sequence(rel).is_some() {
+        return match (1..=3i16).any(|attnum| check(&[attnum]).is_ok()) {
+            true => Ok(()),
+            false => Err(denied),
+        };
+    }
+    Err(denied)
 }
 
 /// `SELECT` on the built-in catalog relation `name`, reading `columns` (empty: any one column will
@@ -214,6 +223,18 @@ pub fn require_sequence_privilege(se: &SessionEnv, seq: Oid, mode: u32) -> Resul
 }
 
 fn require_sequence_privilege_as(se: &SessionEnv, seq: Oid, mode: u32, user: Oid) -> Result<()> {
+    require_sequence_columns_as(se, seq, mode, &[], user)
+}
+
+/// Require `mode` on sequence `seq` for `user`, falling back to `Sequence::column_acls` for
+/// column-level bits when `columns` is non-empty (mirroring `Table` column ACL checks).
+fn require_sequence_columns_as(
+    se: &SessionEnv,
+    seq: Oid,
+    mode: u32,
+    columns: &[i16],
+    user: Oid,
+) -> Result<()> {
     if mode == 0 {
         return Ok(());
     }
@@ -228,6 +249,22 @@ fn require_sequence_privilege_as(se: &SessionEnv, seq: Oid, mode: u32, user: Oid
     }
     let acl = effective_acl(AclObject::Sequence, s.owner, s.acl.as_ref())?;
     if privilege_mask(&graph, user, s.owner, &acl, mode, false)? != 0 {
+        return Ok(());
+    }
+    let col_mask = mode & acl_mode::ALL_COLUMN;
+    if col_mask != 0 && !columns.is_empty() {
+        for &attnum in columns {
+            if !(1..=3).contains(&attnum) {
+                return Err(PgError::new(
+                    SqlState::UNDEFINED_COLUMN,
+                    format!("column number {attnum} of relation \"{}\" does not exist", s.name),
+                ));
+            }
+            let col_acl = effective_acl(AclObject::Column, s.owner, s.column_acl(attnum))?;
+            if privilege_mask(&graph, user, s.owner, &col_acl, col_mask, false)? == 0 {
+                return Err(permission_denied_for("sequence", &s.name));
+            }
+        }
         return Ok(());
     }
     Err(permission_denied_for("sequence", &s.name))
@@ -486,6 +523,56 @@ mod tests {
         // The fixture creates no sequence (CREATE SEQUENCE is outside this test); OID 1 must be an error.
         let (_kv, env, alice, _bob, _t) = setup()?;
         assert!(check_seq(&as_user(&env, alice), 1, acl_mode::USAGE).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_column_grant_allows_only_granted_column() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{CreateSequenceSpec, SequenceOptions};
+
+        let (mut kv, env, alice, _bob, _t) = setup()?;
+        let mut seq: Oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let spec = CreateSequenceSpec {
+                namespace: PUBLIC_NAMESPACE,
+                name: "s_perm".to_string(),
+                owner: POSTGRES,
+                persistence: Persistence::Permanent,
+                options: SequenceOptions::default(),
+                owned_by: None,
+                if_not_exists: false,
+            };
+            seq = t
+                .create_sequence(&spec)?
+                .ok_or_else(|| PgError::internal("create_sequence returned no sequence"))?;
+            Ok(())
+        })?;
+        // attnum 1 = last_value, 2 = log_cnt, 3 = is_called
+        let env = grant(&mut kv, &env, seq, acl_mode::SELECT, vec![alice], vec![1], false)?;
+        let alice_env = as_user(&env, alice);
+
+        // Column-level SELECT allows last_value (1), denies log_cnt (2) and whole-sequence access.
+        check_rel(&alice_env, seq, acl_mode::SELECT, &[1])?;
+        let e = check_rel(&alice_env, seq, acl_mode::SELECT, &[2]).expect_err("log_cnt must be denied");
+        assert_eq!(e.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+        assert_eq!(e.message, "permission denied for sequence s_perm");
+        assert!(check_rel(&alice_env, seq, acl_mode::SELECT, &[1, 2]).is_err());
+        assert!(check_rel(&alice_env, seq, acl_mode::SELECT, &[]).is_err());
+        assert!(check_seq(&alice_env, seq, acl_mode::SELECT).is_err());
+        assert!(check_seq(&alice_env, seq, acl_mode::USAGE).is_err());
+        assert!(check_rel(&alice_env, seq, acl_mode::SELECT, &[9]).is_err());
+
+        // `SELECT count(*) FROM seq` (empty columns via require_columns) passes when any column is granted.
+        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
+        let se = SessionEnv::new(alice_env.clone(), IoConfig::default(), &guc, &services, &rng, 0, 0);
+        require_columns(&se, seq, acl_mode::SELECT, &[], None)?;
+
+        // Revoking removes column-level access and `SELECT count(*)` fails again.
+        let env = grant(&mut kv, &env, seq, acl_mode::SELECT, vec![alice], vec![1], true)?;
+        let alice_env = as_user(&env, alice);
+        assert!(check_rel(&alice_env, seq, acl_mode::SELECT, &[1]).is_err());
+        let se = SessionEnv::new(alice_env, IoConfig::default(), &guc, &services, &rng, 0, 0);
+        assert!(require_columns(&se, seq, acl_mode::SELECT, &[], None).is_err());
         Ok(())
     }
 }

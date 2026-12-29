@@ -1363,8 +1363,10 @@ fn reserve_seq_batch_counted(
     let prev_temp = ex.txn().set_temp_writes(is_temp);
     let reserved = ex.txn().reserve_sequence_batch(seq_oid, params, n);
     ex.txn().set_temp_writes(prev_temp);
-    if matches!(&reserved, Ok(Some(_))) {
-        crate::session_fns::record_seq_io(ex, seq_oid);
+    if let Ok(Some(vals)) = &reserved
+        && let Ok(hits) = i64::try_from(vals.len())
+    {
+        crate::session_fns::record_seq_io_n(ex, seq_oid, hits);
     }
     reserved
 }

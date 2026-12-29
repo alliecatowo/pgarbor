@@ -181,6 +181,8 @@ pub(crate) fn parallel_create_table(cx: &ExecContext, spec: &CreateTableSpec) ->
     if !parallel_allowed(cx)
         || spec.kind != RelKind::Table
         || spec.extra.partition_of.is_some()
+        || spec.extra.of_type.is_some()
+        || clashes_with_array_type(cx, spec.namespace, &spec.name)
         || !spec.columns.iter().all(|c| free_column(cx, c))
         || !spec.extra.like_objects.iter().all(free_like_object)
     {
@@ -535,9 +537,13 @@ mod tests {
         ext_fk.constraints.push(fk(pgarbor_common::FIRST_NORMAL_OID + 99));
         assert!(!parallel_create_table(&cx, &ext_fk)?);
 
-        let mut ext_inherit = plain;
+        let mut ext_inherit = plain.clone();
         ext_inherit.inherits.push(pgarbor_common::FIRST_NORMAL_OID + 99);
         assert!(!parallel_create_table(&cx, &ext_inherit)?);
+
+        let mut typed = plain.clone();
+        typed.extra.of_type = Some(pgarbor_common::FIRST_NORMAL_OID + 42);
+        assert!(!parallel_create_table(&cx, &typed)?);
         Ok(())
     }
 }

@@ -371,11 +371,21 @@ fn sleep_for(ex: &Executor, total: Duration) -> Result<()> {
     }
 }
 
+/// Record `n` sequence block fetch+hit entries for `pg_statio_*_sequences`.
+pub(crate) fn record_seq_io_n(ex: &mut Executor, relid: Oid, n: i64) {
+    if n <= 0 {
+        return;
+    }
+    let counter = crate::stat_counts::reads(ex, relid);
+    if let Some(counter) = counter {
+        counter.blocks_fetched.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        counter.blocks_hit.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Record one sequence block fetch+hit for `pg_statio_*_sequences`.
 pub(crate) fn record_seq_io(ex: &mut Executor, relid: Oid) {
-    let counter = crate::stat_counts::reads(ex, relid);
-    crate::stat_counts::add(&counter, |c| &c.blocks_fetched);
-    crate::stat_counts::add(&counter, |c| &c.blocks_hit);
+    record_seq_io_n(ex, relid, 1);
 }
 
 /// Run a sequence write. PostgreSQL lets a read-only transaction advance a temporary sequence, and only

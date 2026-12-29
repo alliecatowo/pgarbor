@@ -1,6 +1,5 @@
 //! Replication slot and walsender helpers for [`super::SessionServices`].
 
-use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::session::{ReplicationSlotRow, StatReplicationRow};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::logical_changes::WalLevel;
@@ -9,7 +8,7 @@ use pgarbor_core::Engine;
 use pgarbor_exec::context::CreateLogicalSlotRequest;
 use pgarbor_exec::EngineServices;
 
-use super::{SessionServices, PG_READ_ALL_STATS};
+use super::SessionServices;
 
 fn check_replication_privilege(
     svc: &SessionServices<'_>,
@@ -85,77 +84,40 @@ pub(super) fn replication_slots(svc: &SessionServices<'_>) -> Result<Vec<Replica
         .collect())
 }
 
+/// Return raw, unredacted walsender rows for this branch; `pg_stat_replication`
+/// (`vrel/runtime.rs`) and `pg_stat_get_wal_senders` (`sysfuncs/session_fns.rs`) apply
+/// role-based redaction using the live `current_user()` and transaction catalog snapshot.
 pub(super) fn stat_replication(svc: &SessionServices<'_>) -> Result<Vec<StatReplicationRow>> {
     let walsenders = svc
         .db
         .engine()
         .walsenders()
         .snapshot_for_branch(svc.shared.branch);
-    if walsenders.is_empty() {
-        return Ok(Vec::new());
-    }
-    let viewer = svc.shared.authenticated_role;
-    let branch = svc.current_branch()?.unwrap_or_default();
-    let (_, catalog) = crate::bootstrap::read_catalog(svc.db, &branch)?;
-    let graph = RoleGraph::build(&catalog, svc.shared.database_oid)?;
-    let see_all = graph.is_superuser(viewer) || graph.has_privs_of_role(viewer, PG_READ_ALL_STATS)?;
-
-    let mut out = Vec::with_capacity(walsenders.len());
-    for w in walsenders {
-        let visible = see_all
-            || w.usesysid == Some(viewer)
-            || w.usesysid
-                .is_some_and(|u| graph.has_privs_of_role(viewer, u).unwrap_or(false));
-        let row = if visible {
-            StatReplicationRow {
-                pid: w.pid.0,
-                usesysid: w.usesysid,
-                usename: w.usename,
-                application_name: w.application_name,
-                client_addr: w.client_addr,
-                client_hostname: w.client_hostname,
-                client_port: w.client_port,
-                backend_start: w.backend_start,
-                backend_xmin: w.backend_xmin,
-                state: w.state,
-                sent_lsn: w.sent_lsn,
-                write_lsn: w.write_lsn,
-                flush_lsn: w.flush_lsn,
-                replay_lsn: w.replay_lsn,
-                write_lag: w.write_lag,
-                flush_lag: w.flush_lag,
-                replay_lag: w.replay_lag,
-                sync_priority: w.sync_priority,
-                sync_state: w.sync_state,
-                reply_time: w.reply_time,
-            }
-        } else {
-            StatReplicationRow {
-                pid: w.pid.0,
-                usesysid: w.usesysid,
-                usename: w.usename,
-                application_name: w.application_name,
-                client_addr: None,
-                client_hostname: None,
-                client_port: None,
-                backend_start: w.backend_start,
-                backend_xmin: None,
-                state: String::new(),
-                sent_lsn: None,
-                write_lsn: None,
-                flush_lsn: None,
-                replay_lsn: None,
-                write_lag: None,
-                flush_lag: None,
-                replay_lag: None,
-                sync_priority: 0,
-                sync_state: String::new(),
-                reply_time: None,
-            }
-        };
-        out.push(row);
-    }
-    Ok(out)
+    Ok(walsenders
+        .into_iter()
+        .map(|w| StatReplicationRow {
+            pid: w.pid.0,
+            usesysid: w.usesysid,
+            usename: w.usename,
+            application_name: w.application_name,
+            client_addr: w.client_addr,
+            client_hostname: w.client_hostname,
+            client_port: w.client_port,
+            backend_start: w.backend_start,
+            backend_xmin: w.backend_xmin,
+            state: w.state,
+            sent_lsn: w.sent_lsn,
+            write_lsn: w.write_lsn,
+            flush_lsn: w.flush_lsn,
+            replay_lsn: w.replay_lsn,
+            write_lag: w.write_lag,
+            flush_lag: w.flush_lag,
+            replay_lag: w.replay_lag,
+            sync_priority: w.sync_priority,
+            sync_state: w.sync_state,
+            reply_time: w.reply_time,
+        })
+        .collect())
 }
 
 pub(super) fn create_logical_replication_slot(
@@ -350,32 +312,63 @@ mod tests {
             reply_time: Some(200),
         });
 
-        let check = |user: &str, expect_visible: bool| {
+        // Raw service returns unredacted rows regardless of authenticated_role.
+        {
             let mut opts = SessionOptions::default();
-            opts.user = user.to_string();
+            opts.user = "other_u".to_string();
             let s = db.session("main", opts).expect("session");
             let shared = s.handle.shared().clone();
             let svc = make_svc(&db, &shared, &s);
             let rows = svc.stat_replication().expect("stat_replication");
             assert_eq!(rows.len(), 1);
-            if expect_visible {
-                assert_eq!(rows[0].client_addr.as_deref(), Some("10.0.0.2"));
-                assert_eq!(rows[0].state, "streaming");
-                assert_eq!(rows[0].sent_lsn, Some(10));
-            } else {
-                assert_eq!(rows[0].client_addr, None);
-                assert_eq!(rows[0].state, "");
-                assert_eq!(rows[0].sent_lsn, None);
-                assert_eq!(rows[0].write_lsn, None);
-                assert_eq!(rows[0].flush_lsn, None);
-                assert_eq!(rows[0].replay_lsn, None);
-                assert_eq!(rows[0].reply_time, None);
+            assert_eq!(rows[0].client_addr.as_deref(), Some("10.0.0.2"));
+            assert_eq!(rows[0].state, "streaming");
+            assert_eq!(rows[0].sent_lsn, Some(10));
+        }
+
+        // Redaction happens in pg_stat_replication using live current_user() (including SET ROLE).
+        use crate::types::StatementResult;
+        use pgarbor_types::Datum;
+        let query_row = |user: &str, prefix: &str| {
+            let mut opts = SessionOptions::default();
+            opts.user = user.to_string();
+            let mut s = db.session("main", opts).expect("session");
+            let sql = format!(
+                "{prefix}SELECT client_addr::text, state, sent_lsn::text FROM pg_stat_replication"
+            );
+            let out = s.simple_query(&sql).expect("query pg_stat_replication");
+            match &out.last().expect("result").result {
+                StatementResult::Rows { rows, .. } => {
+                    assert_eq!(rows.len(), 1);
+                    rows[0].clone()
+                }
+                _ => panic!("expected rows"),
             }
         };
 
-        check("postgres", true);
-        check("stats_u", true);
-        check("owner_u", true);
-        check("other_u", false);
+        let pg_row = query_row("postgres", "");
+        assert_eq!(pg_row[0], Datum::Text("10.0.0.2/32".into()));
+        assert_eq!(pg_row[1], Datum::Text("streaming".into()));
+        assert_eq!(pg_row[2], Datum::Text("0/A".into()));
+
+        let stats_row = query_row("stats_u", "");
+        assert_eq!(stats_row[0], Datum::Text("10.0.0.2/32".into()));
+        assert_eq!(stats_row[1], Datum::Text("streaming".into()));
+
+        let owner_row = query_row("owner_u", "");
+        assert_eq!(owner_row[0], Datum::Text("10.0.0.2/32".into()));
+        assert_eq!(owner_row[1], Datum::Null);
+        assert_eq!(owner_row[2], Datum::Null);
+
+        let other_row = query_row("other_u", "");
+        assert_eq!(other_row[0], Datum::Null);
+        assert_eq!(other_row[1], Datum::Null);
+        assert_eq!(other_row[2], Datum::Null);
+
+        // SET ROLE switches live visibility even when authenticated_role is superuser.
+        let downgraded = query_row("postgres", "SET ROLE other_u; ");
+        assert_eq!(downgraded[0], Datum::Null);
+        assert_eq!(downgraded[1], Datum::Null);
+        assert_eq!(downgraded[2], Datum::Null);
     }
 }

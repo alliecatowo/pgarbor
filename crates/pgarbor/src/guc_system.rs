@@ -545,16 +545,14 @@ pub(crate) fn validate_auto_conf(db: &Database) -> Result<()> {
     validate_wal_sync_method_entries(&entries).map(|_| ())
 }
 
-/// Load `ServerSettings` and validate/apply `wal_sync_method` against that exact loaded snapshot
-/// before mutating live engine state.
+/// Read `auto_conf()` once, validate `wal_sync_method`, then atomically install both
+/// `ServerSettings` and the effective `wal_sync_method` (falling back to the open-time default
+/// when `wal_sync_method` has been reset/removed).
 pub(crate) fn reload_server_settings_atomic(db: &Database) -> Result<()> {
     let entries = db.engine().branches().auto_conf()?;
-    let method = validate_wal_sync_method_entries(&entries)?
+    let effective = validate_wal_sync_method_entries(&entries)?
         .unwrap_or(db.inner.default_wal_sync_method);
-    db.inner.server.load(&db.inner.engine)?;
-    let loaded = db.inner.server.current();
-    let effective = validate_wal_sync_method_entries(&loaded.entries)?
-        .unwrap_or(method);
+    db.inner.server.install(entries);
     db.inner.engine.set_wal_sync_method(effective);
     Ok(())
 }
@@ -709,5 +707,53 @@ mod tests {
         assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
         let stored = db.engine().branches().auto_conf().expect("auto_conf");
         assert!(stored.iter().any(|(k, v)| k == "wal_sync_method" && v == "fsync"));
+    }
+
+    #[test]
+    fn reload_server_settings_atomic_is_single_read_and_clears_reset_wal_sync_method() {
+        use pgarbor_storage::WalSyncMethod;
+
+        let db = Database::in_memory().expect("in_memory db");
+        assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fdatasync);
+
+        db.engine()
+            .branches()
+            .alter_auto_conf(|s| {
+                s.push(("work_mem".to_string(), "16MB".to_string()));
+                s.push(("wal_sync_method".to_string(), "fsync".to_string()));
+            })
+            .expect("seed auto_conf");
+        reload_server_settings_atomic(&db).expect("valid reload");
+        assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+        let ok_loaded = db.inner.server.current();
+        assert!(ok_loaded.entries.iter().any(|(k, v)| k == "work_mem" && v == "16MB"));
+
+        // Inject an invalid wal_sync_method directly into stored auto_conf: reload must fail
+        // without installing the invalid snapshot or changing the live wal_sync_method.
+        db.engine()
+            .branches()
+            .alter_auto_conf(|s| {
+                s.clear();
+                s.push(("work_mem".to_string(), "32MB".to_string()));
+                s.push(("wal_sync_method".to_string(), "bogus".to_string()));
+            })
+            .expect("poison auto_conf");
+        let err = reload_server_settings_atomic(&db).expect_err("invalid wal_sync_method");
+        assert_eq!(err.sqlstate.code(), "22023");
+        assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+        assert!(db.inner.server.current().entries.iter().any(|(k, v)| k == "work_mem" && v == "16MB"));
+        assert!(!db.inner.server.current().entries.iter().any(|(k, v)| k == "work_mem" && v == "32MB"));
+
+        // Removing wal_sync_method (ALTER SYSTEM RESET) clears the stale engine value back to default.
+        db.engine()
+            .branches()
+            .alter_auto_conf(|s| {
+                s.clear();
+                s.push(("work_mem".to_string(), "32MB".to_string()));
+            })
+            .expect("reset wal_sync_method in auto_conf");
+        reload_server_settings_atomic(&db).expect("reset reload");
+        assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fdatasync);
+        assert!(db.inner.server.current().entries.iter().any(|(k, v)| k == "work_mem" && v == "32MB"));
     }
 }
