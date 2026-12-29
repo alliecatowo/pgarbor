@@ -285,7 +285,13 @@ fn first_local_rt(e: &BoundExpr) -> Option<u32> {
             return false;
         }
         if let ExprKind::SubPlan(sp) = &x.kind {
-            // Walk outer-level `sp.args` while skipping `sp.test` and `SubLink`.
+            // Walk outer-level `sp.test` and `sp.args` while skipping `SubLink`.
+            if let Some(test) = &sp.test
+                && let Some(rt) = first_local_rt(test)
+            {
+                found = Some(rt);
+                return false;
+            }
             for arg in &sp.args {
                 if let Some(rt) = first_local_rt(arg) {
                     found = Some(rt);
