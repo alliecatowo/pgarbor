@@ -73,8 +73,11 @@ static char *xstrdup(const char *s) {
 /* Error reporting & PG_TRY / PG_CATCH runtime                                */
 /* -------------------------------------------------------------------------- */
 
+#define ERRORDATA_STACK_SIZE 5
+
 PG_EXPORT sigjmp_buf *PG_exception_stack = NULL;
-static ErrorData g_err_data;
+static ErrorData g_err_stack[ERRORDATA_STACK_SIZE];
+static int g_err_depth = -1;
 
 static bool send_notice(
     uint64_t frame_id,
@@ -97,112 +100,160 @@ static void decode_sqlstate(int code, char out[6]) {
     out[5] = '\0';
 }
 
+static ErrorData *current_err_slot(void) {
+    if (g_err_depth < 0 || g_err_depth >= ERRORDATA_STACK_SIZE) {
+        return NULL;
+    }
+    return &g_err_stack[g_err_depth];
+}
+
+static void pop_error_state(void) {
+    if (g_err_depth >= 0) {
+        memset(&g_err_stack[g_err_depth], 0, sizeof(g_err_stack[g_err_depth]));
+        g_err_depth--;
+    }
+}
+
 PG_EXPORT void pgarbor_err_start(int elevel, const char *filename, int lineno, const char *funcname) {
     (void)filename;
     (void)lineno;
     (void)funcname;
-    memset(&g_err_data, 0, sizeof(g_err_data));
-    g_err_data.elevel = elevel;
-    g_err_data.sqlerrcode = 0;
+    if (g_err_depth + 1 >= ERRORDATA_STACK_SIZE) {
+        fprintf(stderr, "pgarbor-pg-host: error stack overflow (depth=%d)\n", g_err_depth + 1);
+        abort();
+    }
+    g_err_depth++;
+    ErrorData *ed = &g_err_stack[g_err_depth];
+    memset(ed, 0, sizeof(*ed));
+    ed->elevel = elevel;
+    ed->sqlerrcode = 0;
 }
 
 PG_EXPORT int errcode(int sqlerrcode) {
-    g_err_data.sqlerrcode = sqlerrcode;
+    ErrorData *ed = current_err_slot();
+    if (ed != NULL) {
+        ed->sqlerrcode = sqlerrcode;
+    }
     return 0;
 }
 
 PG_EXPORT int errmsg(const char *fmt, ...) {
+    ErrorData *ed = current_err_slot();
+    if (ed == NULL) {
+        return 0;
+    }
     if (fmt == NULL) {
-        g_err_data.message[0] = '\0';
+        ed->message[0] = '\0';
         return 0;
     }
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(g_err_data.message, sizeof(g_err_data.message), fmt, ap);
+    vsnprintf(ed->message, sizeof(ed->message), fmt, ap);
     va_end(ap);
     return 0;
 }
 
 PG_EXPORT int errdetail(const char *fmt, ...) {
+    ErrorData *ed = current_err_slot();
+    if (ed == NULL) {
+        return 0;
+    }
     if (fmt == NULL) {
-        g_err_data.detail[0] = '\0';
-        g_err_data.has_detail = false;
+        ed->detail[0] = '\0';
+        ed->has_detail = false;
         return 0;
     }
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(g_err_data.detail, sizeof(g_err_data.detail), fmt, ap);
+    vsnprintf(ed->detail, sizeof(ed->detail), fmt, ap);
     va_end(ap);
-    g_err_data.has_detail = true;
+    ed->has_detail = true;
     return 0;
 }
 
 PG_EXPORT int errhint(const char *fmt, ...) {
+    ErrorData *ed = current_err_slot();
+    if (ed == NULL) {
+        return 0;
+    }
     if (fmt == NULL) {
-        g_err_data.hint[0] = '\0';
-        g_err_data.has_hint = false;
+        ed->hint[0] = '\0';
+        ed->has_hint = false;
         return 0;
     }
     va_list ap;
     va_start(ap, fmt);
-    vsnprintf(g_err_data.hint, sizeof(g_err_data.hint), fmt, ap);
+    vsnprintf(ed->hint, sizeof(ed->hint), fmt, ap);
     va_end(ap);
-    g_err_data.has_hint = true;
+    ed->has_hint = true;
     return 0;
 }
 
 PG_EXPORT const ErrorData *pgarbor_current_error_data(void) {
-    return &g_err_data;
+    return current_err_slot();
 }
 
 PG_EXPORT ErrorData *CopyErrorData(void) {
-    ErrorData *copy = (ErrorData *)palloc(sizeof(ErrorData));
-    memcpy(copy, &g_err_data, sizeof(ErrorData));
+    ErrorData *ed = current_err_slot();
+    ErrorData *copy = (ErrorData *)palloc0(sizeof(ErrorData));
+    if (ed != NULL) {
+        memcpy(copy, ed, sizeof(ErrorData));
+    }
     return copy;
 }
 
 PG_EXPORT void FlushErrorState(void) {
-    memset(&g_err_data, 0, sizeof(g_err_data));
+    memset(g_err_stack, 0, sizeof(g_err_stack));
+    g_err_depth = -1;
 }
 
 PG_EXPORT void pgarbor_re_throw(void) {
+    ErrorData *ed = current_err_slot();
+    if (ed == NULL) {
+        fprintf(stderr, "pgarbor-pg-host: PG_RE_THROW with empty error stack\n");
+        abort();
+    }
     if (PG_exception_stack != NULL) {
         siglongjmp(*PG_exception_stack, 1);
     }
-    fprintf(stderr, "pgarbor-pg-host: PG_RE_THROW without active PG_TRY: %s\n", g_err_data.message);
+    fprintf(stderr, "pgarbor-pg-host: PG_RE_THROW without active PG_TRY: %s\n", ed->message);
     abort();
 }
 
 PG_EXPORT void pgarbor_err_finish(void) {
-    int elevel = g_err_data.elevel;
+    ErrorData *ed = current_err_slot();
+    if (ed == NULL) {
+        return;
+    }
+    int elevel = ed->elevel;
     if (elevel < ERROR) {
         if (g_in_call && g_sock_fd >= 0 && elevel >= INFO) {
             char sqlstate[6];
-            decode_sqlstate(g_err_data.sqlerrcode, sqlstate);
-            if (g_err_data.sqlerrcode == 0) {
+            decode_sqlstate(ed->sqlerrcode, sqlstate);
+            if (ed->sqlerrcode == 0) {
                 memcpy(sqlstate, elevel == WARNING ? "01000" : "00000", 6);
             }
             (void)send_notice(
                 g_active_frame_id,
                 sqlstate,
-                g_err_data.message,
-                g_err_data.has_detail ? g_err_data.detail : NULL,
-                g_err_data.has_hint ? g_err_data.hint : NULL
+                ed->message,
+                ed->has_detail ? ed->detail : NULL,
+                ed->has_hint ? ed->hint : NULL
             );
         }
-        FlushErrorState();
+        pop_error_state();
         return;
     }
-    if (g_err_data.sqlerrcode == 0) {
-        g_err_data.sqlerrcode = ERRCODE_INTERNAL_ERROR;
+    if (ed->sqlerrcode == 0) {
+        ed->sqlerrcode = ERRCODE_INTERNAL_ERROR;
     }
-    if (g_err_data.message[0] == '\0') {
-        snprintf(g_err_data.message, sizeof(g_err_data.message), "extension raised error");
+    if (ed->message[0] == '\0') {
+        snprintf(ed->message, sizeof(ed->message), "extension raised error");
     }
     if (PG_exception_stack != NULL) {
         siglongjmp(*PG_exception_stack, 1);
     }
-    fprintf(stderr, "pgarbor-pg-host: uncaught error (elevel=%d): %s\n", elevel, g_err_data.message);
+    fprintf(stderr, "pgarbor-pg-host: uncaught error (elevel=%d): %s\n", elevel, ed->message);
     abort();
 }
 
@@ -210,7 +261,11 @@ PG_EXPORT void pgarbor_err_finish(void) {
 /* Per-call tracked MemoryContext arena                                       */
 /* -------------------------------------------------------------------------- */
 
+#define PGARBOR_ALLOC_MAGIC_LIVE  UINT64_C(0x50474152424F5231)
+#define PGARBOR_ALLOC_MAGIC_FREED UINT64_C(0x50474152424F5200)
+
 typedef struct PgarborAllocHeader {
+    uint64_t magic;
     struct PgarborAllocHeader *prev;
     struct PgarborAllocHeader *next;
     MemoryContext ctx;
@@ -261,7 +316,22 @@ static void pgarbor_mcxt_reset(MemoryContext ctx) {
     ctx->head = NULL;
     while (cur != NULL) {
         PgarborAllocHeader *next = cur->next;
+        cur->magic = PGARBOR_ALLOC_MAGIC_FREED;
+        cur->ctx = NULL;
         free(cur);
+        cur = next;
+    }
+}
+
+static void mcxt_adopt(MemoryContext dst, MemoryContext src) {
+    if (dst == NULL || src == NULL || src == dst) {
+        return;
+    }
+    PgarborAllocHeader *cur = src->head;
+    src->head = NULL;
+    while (cur != NULL) {
+        PgarborAllocHeader *next = cur->next;
+        mcxt_link(dst, cur);
         cur = next;
     }
 }
@@ -287,6 +357,7 @@ static void *mcxt_alloc_impl(MemoryContext ctx, size_t size, bool zero) {
             (errcode(ERRCODE_OUT_OF_MEMORY), errmsg("out of memory"))
         );
     }
+    hdr->magic = PGARBOR_ALLOC_MAGIC_LIVE;
     hdr->size = size;
     mcxt_link(ctx, hdr);
     return (unsigned char *)hdr + PGARBOR_ALLOC_HDR_SIZE;
@@ -345,6 +416,10 @@ PG_EXPORT void *repalloc(void *pointer, size_t size) {
     }
     PgarborAllocHeader *old_hdr =
         (PgarborAllocHeader *)((unsigned char *)pointer - PGARBOR_ALLOC_HDR_SIZE);
+    if (old_hdr->magic != PGARBOR_ALLOC_MAGIC_LIVE) {
+        fprintf(stderr, "pgarbor-pg-host: invalid or freed repalloc (magic=0x%" PRIx64 ")\n", old_hdr->magic);
+        abort();
+    }
     MemoryContext ctx = old_hdr->ctx;
     mcxt_unlink(old_hdr);
     size_t total = PGARBOR_ALLOC_HDR_SIZE + size;
@@ -357,6 +432,7 @@ PG_EXPORT void *repalloc(void *pointer, size_t size) {
             (errcode(ERRCODE_OUT_OF_MEMORY), errmsg("out of memory"))
         );
     }
+    new_hdr->magic = PGARBOR_ALLOC_MAGIC_LIVE;
     new_hdr->size = size;
     mcxt_link(ctx, new_hdr);
     return (unsigned char *)new_hdr + PGARBOR_ALLOC_HDR_SIZE;
@@ -368,7 +444,13 @@ PG_EXPORT void pfree(void *pointer) {
     }
     PgarborAllocHeader *hdr =
         (PgarborAllocHeader *)((unsigned char *)pointer - PGARBOR_ALLOC_HDR_SIZE);
+    if (hdr->magic != PGARBOR_ALLOC_MAGIC_LIVE) {
+        fprintf(stderr, "pgarbor-pg-host: invalid or double pfree (magic=0x%" PRIx64 ")\n", hdr->magic);
+        abort();
+    }
+    hdr->magic = PGARBOR_ALLOC_MAGIC_FREED;
     mcxt_unlink(hdr);
+    hdr->ctx = NULL;
     free(hdr);
 }
 
@@ -485,6 +567,40 @@ static GucStringEntry *g_gucs = NULL;
 static size_t g_gucs_len = 0;
 static size_t g_gucs_cap = 0;
 
+static char **g_retired_guc_strs = NULL;
+static size_t g_retired_guc_strs_len = 0;
+static size_t g_retired_guc_strs_cap = 0;
+
+static void retire_guc_str(char *s) {
+    if (s == NULL) {
+        return;
+    }
+    if (g_retired_guc_strs_len == g_retired_guc_strs_cap) {
+        size_t next = g_retired_guc_strs_cap == 0 ? 8 : g_retired_guc_strs_cap * 2;
+        if (next > SIZE_MAX / sizeof(char *)) {
+            return;
+        }
+        char **grown = (char **)realloc(g_retired_guc_strs, next * sizeof(char *));
+        if (grown == NULL) {
+            return;
+        }
+        g_retired_guc_strs = grown;
+        g_retired_guc_strs_cap = next;
+    }
+    g_retired_guc_strs[g_retired_guc_strs_len++] = s;
+}
+
+static void rollback_gucs_to(size_t prev_len) {
+    while (g_gucs_len > prev_len) {
+        g_gucs_len--;
+        free(g_gucs[g_gucs_len].name);
+        free(g_gucs[g_gucs_len].short_desc);
+        free(g_gucs[g_gucs_len].long_desc);
+        free(g_gucs[g_gucs_len].current_val);
+        memset(&g_gucs[g_gucs_len], 0, sizeof(g_gucs[g_gucs_len]));
+    }
+}
+
 static GucStringEntry *find_guc(const char *name) {
     for (size_t i = 0; i < g_gucs_len; i++) {
         if (strcmp(g_gucs[i].name, name) == 0) {
@@ -509,16 +625,48 @@ PG_EXPORT void DefineCustomStringVariable(
     if (name == NULL || name[0] == '\0') {
         return;
     }
+    /* Duplicate all strings before mutating any existing entry (OOM & alias safe). */
+    char *new_short = (short_desc != NULL) ? xstrdup(short_desc) : NULL;
+    if (short_desc != NULL && new_short == NULL) {
+        return;
+    }
+    char *new_long = (long_desc != NULL) ? xstrdup(long_desc) : NULL;
+    if (long_desc != NULL && new_long == NULL) {
+        free(new_short);
+        return;
+    }
+    char *new_val = (bootValue != NULL) ? xstrdup(bootValue) : NULL;
+    if (bootValue != NULL && new_val == NULL) {
+        free(new_short);
+        free(new_long);
+        return;
+    }
+
     GucStringEntry *entry = find_guc(name);
     if (entry == NULL) {
+        char *new_name = xstrdup(name);
+        if (new_name == NULL) {
+            free(new_short);
+            free(new_long);
+            free(new_val);
+            return;
+        }
         if (g_gucs_len == g_gucs_cap) {
             size_t next = g_gucs_cap == 0 ? 8 : g_gucs_cap * 2;
             if (next > SIZE_MAX / sizeof(GucStringEntry)) {
+                free(new_name);
+                free(new_short);
+                free(new_long);
+                free(new_val);
                 return;
             }
             GucStringEntry *grown =
                 (GucStringEntry *)realloc(g_gucs, next * sizeof(GucStringEntry));
             if (grown == NULL) {
+                free(new_name);
+                free(new_short);
+                free(new_long);
+                free(new_val);
                 return;
             }
             g_gucs = grown;
@@ -526,20 +674,17 @@ PG_EXPORT void DefineCustomStringVariable(
         }
         entry = &g_gucs[g_gucs_len++];
         memset(entry, 0, sizeof(*entry));
-        entry->name = xstrdup(name);
-        if (entry->name == NULL) {
-            g_gucs_len--;
-            return;
-        }
+        entry->name = new_name;
     } else {
-        free(entry->short_desc);
-        free(entry->long_desc);
-        free(entry->current_val);
+        /* Retire previous strings until cleanup_state() so cached pointers never UAF. */
+        retire_guc_str(entry->short_desc);
+        retire_guc_str(entry->long_desc);
+        retire_guc_str(entry->current_val);
     }
-    entry->short_desc = xstrdup(short_desc);
-    entry->long_desc = xstrdup(long_desc);
+    entry->short_desc = new_short;
+    entry->long_desc = new_long;
     entry->value_addr = valueAddr;
-    entry->current_val = xstrdup(bootValue);
+    entry->current_val = new_val;
     entry->context = context;
     entry->flags = flags;
     entry->check_hook = check_hook;
@@ -942,8 +1087,47 @@ static char *jp_parse_raw_string(JsonParser *p) {
                     sb_free(&sb);
                     return NULL;
             }
-        } else {
+        } else if (c < 0x80) {
             sb_push_char(&sb, (char)c);
+        } else {
+            /* Strict RFC 3629 UTF-8 validation for multi-byte sequences. */
+            size_t need = 0;
+            uint32_t cp = 0;
+            uint32_t min_cp = 0;
+            if (c >= 0xC2 && c <= 0xDF) {
+                need = 1;
+                cp = (uint32_t)(c & 0x1Fu);
+                min_cp = 0x80u;
+            } else if (c >= 0xE0 && c <= 0xEF) {
+                need = 2;
+                cp = (uint32_t)(c & 0x0Fu);
+                min_cp = 0x800u;
+            } else if (c >= 0xF0 && c <= 0xF4) {
+                need = 3;
+                cp = (uint32_t)(c & 0x07u);
+                min_cp = 0x10000u;
+            } else {
+                sb_free(&sb);
+                return NULL;
+            }
+            if (p->len - p->pos < need) {
+                sb_free(&sb);
+                return NULL;
+            }
+            sb_push_char(&sb, (char)c);
+            for (size_t i = 0; i < need; i++) {
+                unsigned char cont = (unsigned char)p->src[p->pos++];
+                if ((cont & 0xC0u) != 0x80u) {
+                    sb_free(&sb);
+                    return NULL;
+                }
+                cp = (cp << 6) | (uint32_t)(cont & 0x3Fu);
+                sb_push_char(&sb, (char)cont);
+            }
+            if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) {
+                sb_free(&sb);
+                return NULL;
+            }
         }
     }
     sb_free(&sb);
@@ -1533,10 +1717,12 @@ PG_EXPORT int pgarbor_spi_execute(
     const char *lib = json_get_str(msg, "library");
     const char *sym = json_get_str(msg, "symbol");
     uint64_t fn_id = 0;
+    uint64_t reply_frame_id = 0;
     const JsonVal *args = json_get(msg, "args");
     bool matched = op != NULL && strcmp(op, "call") == 0
         && lib != NULL && strcmp(lib, "$spi") == 0
         && sym != NULL
+        && json_get_u64(msg, "frame_id", &reply_frame_id) && reply_frame_id == g_active_frame_id
         && json_get_u64(msg, "fn_id", &fn_id) && fn_id == call_id
         && args != NULL && args->kind == JSON_ARRAY;
     if (!matched) {
@@ -1843,16 +2029,20 @@ static bool handle_load(uint64_t frame_id, const JsonVal *req) {
         return sent_ok;
     }
 
-    /* Run _PG_init once if exported, guarded by PG_TRY / PG_CATCH. */
+    /* Run _PG_init once if exported, in a resettable context guarded by PG_TRY / PG_CATCH. */
+    struct MemoryContextData init_ctx = { NULL, "InitMemoryContext" };
+    size_t prev_gucs_len = g_gucs_len;
     dlerror();
     void *init_sym = dlsym(handle, "_PG_init");
     if (init_sym != NULL) {
         typedef void (*PgInitFunc)(void);
         PgInitFunc init_fn;
         memcpy(&init_fn, &init_sym, sizeof(init_fn));
+        MemoryContext volatile prev_ctx = CurrentMemoryContext;
         bool volatile init_failed = false;
         ErrorData init_err;
         memset(&init_err, 0, sizeof(init_err));
+        CurrentMemoryContext = &init_ctx;
         PG_TRY();
         {
             init_fn();
@@ -1860,13 +2050,20 @@ static bool handle_load(uint64_t frame_id, const JsonVal *req) {
         PG_CATCH();
         {
             init_failed = true;
-            init_err = g_err_data;
+            const ErrorData *ed = pgarbor_current_error_data();
+            if (ed != NULL) {
+                init_err = *ed;
+            }
             FlushErrorState();
         }
         PG_END_TRY();
+        CurrentMemoryContext = prev_ctx;
         if (init_failed) {
             char sqlstate[6];
             decode_sqlstate(init_err.sqlerrcode, sqlstate);
+            rollback_gucs_to(prev_gucs_len);
+            pgarbor_mcxt_reset(&init_ctx);
+            dlclose(handle);
             free(resolved);
             return send_error(
                 frame_id,
@@ -1876,17 +2073,24 @@ static bool handle_load(uint64_t frame_id, const JsonVal *req) {
                 init_err.has_hint ? init_err.hint : NULL
             );
         }
+        FlushErrorState();
     }
 
     /* Record library entry. */
     if (g_libs_len == g_libs_cap) {
         size_t next = g_libs_cap == 0 ? 4 : g_libs_cap * 2;
         if (next > SIZE_MAX / sizeof(LoadedLib)) {
+            rollback_gucs_to(prev_gucs_len);
+            pgarbor_mcxt_reset(&init_ctx);
+            dlclose(handle);
             free(resolved);
             return send_error(frame_id, "53200", "out of memory", NULL, NULL);
         }
         LoadedLib *grown = (LoadedLib *)realloc(g_libs, next * sizeof(LoadedLib));
         if (grown == NULL) {
+            rollback_gucs_to(prev_gucs_len);
+            pgarbor_mcxt_reset(&init_ctx);
+            dlclose(handle);
             free(resolved);
             return send_error(frame_id, "53200", "out of memory", NULL, NULL);
         }
@@ -1895,9 +2099,14 @@ static bool handle_load(uint64_t frame_id, const JsonVal *req) {
     }
     char *req_dup = xstrdup(path);
     if (req_dup == NULL) {
+        rollback_gucs_to(prev_gucs_len);
+        pgarbor_mcxt_reset(&init_ctx);
+        dlclose(handle);
         free(resolved);
         return send_error(frame_id, "53200", "out of memory", NULL, NULL);
     }
+    /* Adopt long-lived _PG_init allocations into TopMemoryContext so they stay valid. */
+    mcxt_adopt(TopMemoryContext, &init_ctx);
     g_libs[g_libs_len].requested_path = req_dup;
     g_libs[g_libs_len].resolved_path = resolved;
     g_libs[g_libs_len].handle = handle;
@@ -2021,10 +2230,17 @@ static bool handle_call(uint64_t frame_id, const JsonVal *req) {
     PG_CATCH();
     {
         call_failed = true;
-        err_copy = g_err_data;
+        const ErrorData *ed = pgarbor_current_error_data();
+        if (ed != NULL) {
+            err_copy = *ed;
+        }
         FlushErrorState();
     }
     PG_END_TRY();
+
+    if (!call_failed && !prev_in_call) {
+        FlushErrorState();
+    }
 
     g_in_call = prev_in_call;
     g_active_frame_id = prev_frame_id;
@@ -2073,16 +2289,34 @@ static bool handle_call(uint64_t frame_id, const JsonVal *req) {
                     ok = send_value(frame_id, NULL);
                 } else {
                     size_t tlen = VARSIZE_ANY_EXHDR(t);
-                    char *tmp = (char *)malloc(tlen + 1);
-                    if (tmp == NULL) {
-                        ok = send_error(frame_id, "53200", "out of memory", NULL, NULL);
+                    if (tlen > MAX_FRAME_BYTES || tlen > MaxAllocSize || tlen >= SIZE_MAX) {
+                        ok = send_error(
+                            frame_id,
+                            "54000",
+                            "text return value exceeds maximum allowed size",
+                            NULL,
+                            NULL
+                        );
+                    } else if (tlen > 0 && memchr(VARDATA_ANY(t), '\0', tlen) != NULL) {
+                        ok = send_error(
+                            frame_id,
+                            "22021",
+                            "invalid byte sequence for encoding \"UTF8\": 0x00",
+                            NULL,
+                            NULL
+                        );
                     } else {
-                        if (tlen > 0) {
-                            memcpy(tmp, VARDATA_ANY(t), tlen);
+                        char *tmp = (char *)malloc(tlen + 1);
+                        if (tmp == NULL) {
+                            ok = send_error(frame_id, "53200", "out of memory", NULL, NULL);
+                        } else {
+                            if (tlen > 0) {
+                                memcpy(tmp, VARDATA_ANY(t), tlen);
+                            }
+                            tmp[tlen] = '\0';
+                            ok = send_value(frame_id, tmp);
+                            free(tmp);
                         }
-                        tmp[tlen] = '\0';
-                        ok = send_value(frame_id, tmp);
-                        free(tmp);
                     }
                 }
                 break;
@@ -2109,28 +2343,162 @@ static bool handle_call(uint64_t frame_id, const JsonVal *req) {
 static bool handle_set_guc(uint64_t frame_id, const JsonVal *req) {
     const char *name = json_get_str(req, "name");
     const char *value = json_get_str(req, "value");
-    if (name != NULL && value != NULL) {
-        GucStringEntry *entry = find_guc(name);
-        if (entry != NULL) {
-            char *candidate = xstrdup(value);
-            if (candidate == NULL) {
-                return send_error(frame_id, "53200", "out of memory", NULL, NULL);
+    if (name == NULL || value == NULL) {
+        return send_value(frame_id, NULL);
+    }
+    GucStringEntry *entry = find_guc(name);
+    if (entry == NULL) {
+        return send_value(frame_id, NULL);
+    }
+
+    /* Enforce GucContext fail-closed before touching hooks or value storage. */
+    if (entry->context == PGC_SUSET) {
+        const JsonVal *su_val = json_get(req, "is_superuser");
+        bool is_su = (su_val != NULL && su_val->kind == JSON_BOOL && su_val->bool_val);
+        if (!is_su) {
+            StrBuf msg;
+            sb_init(&msg);
+            sb_push_fmt(&msg, "permission denied to set parameter \"%s\"", name);
+            bool ok = send_error(
+                frame_id,
+                "42501",
+                msg.data != NULL ? msg.data : "permission denied to set parameter",
+                NULL,
+                NULL
+            );
+            sb_free(&msg);
+            return ok;
+        }
+    } else if (entry->context != PGC_USERSET) {
+        StrBuf msg;
+        sb_init(&msg);
+        sb_push_fmt(&msg, "parameter \"%s\" cannot be changed now", name);
+        bool ok = send_error(
+            frame_id,
+            "55P02",
+            msg.data != NULL ? msg.data : "parameter cannot be changed now",
+            NULL,
+            NULL
+        );
+        sb_free(&msg);
+        return ok;
+    }
+
+    char *orig_candidate = xstrdup(value);
+    if (orig_candidate == NULL) {
+        return send_error(frame_id, "53200", "out of memory", NULL, NULL);
+    }
+
+    struct MemoryContextData guc_ctx = { NULL, "GucCheckContext" };
+    MemoryContext volatile prev_ctx = CurrentMemoryContext;
+    CurrentMemoryContext = &guc_ctx;
+
+    char *hook_val = orig_candidate;
+    void *extra = NULL;
+    bool volatile check_ok = true;
+    bool volatile check_threw = false;
+    ErrorData err_copy;
+    memset(&err_copy, 0, sizeof(err_copy));
+
+    if (entry->check_hook != NULL) {
+        PG_TRY();
+        {
+            check_ok = entry->check_hook(&hook_val, &extra, 0);
+        }
+        PG_CATCH();
+        {
+            check_threw = true;
+            const ErrorData *ed = pgarbor_current_error_data();
+            if (ed != NULL) {
+                err_copy = *ed;
             }
-            void *extra = NULL;
-            if (entry->check_hook != NULL && !entry->check_hook(&candidate, &extra, 0)) {
-                free(candidate);
-                return send_error(frame_id, "22023", "invalid value for parameter", name, NULL);
-            }
-            free(entry->current_val);
-            entry->current_val = candidate;
-            if (entry->value_addr != NULL) {
-                *entry->value_addr = entry->current_val;
-            }
-            if (entry->assign_hook != NULL) {
-                entry->assign_hook(entry->current_val, extra);
-            }
+            FlushErrorState();
+        }
+        PG_END_TRY();
+    }
+
+    if (check_threw) {
+        pgarbor_mcxt_reset(&guc_ctx);
+        CurrentMemoryContext = prev_ctx;
+        free(orig_candidate);
+        char sqlstate[6];
+        decode_sqlstate(err_copy.sqlerrcode, sqlstate);
+        return send_error(
+            frame_id,
+            sqlstate,
+            err_copy.message,
+            err_copy.has_detail ? err_copy.detail : NULL,
+            err_copy.has_hint ? err_copy.hint : NULL
+        );
+    }
+    if (!check_ok) {
+        pgarbor_mcxt_reset(&guc_ctx);
+        CurrentMemoryContext = prev_ctx;
+        free(orig_candidate);
+        return send_error(frame_id, "22023", "invalid value for parameter", name, NULL);
+    }
+
+    /*
+     * Copy *newval safely when check_hook replaces the pointer so we never call
+     * free() on a palloc()'d or static string returned by the extension hook.
+     */
+    char *accepted = NULL;
+    if (hook_val == orig_candidate) {
+        accepted = orig_candidate;
+        orig_candidate = NULL;
+    } else if (hook_val != NULL) {
+        accepted = xstrdup(hook_val);
+        if (accepted == NULL) {
+            pgarbor_mcxt_reset(&guc_ctx);
+            CurrentMemoryContext = prev_ctx;
+            free(orig_candidate);
+            return send_error(frame_id, "53200", "out of memory", NULL, NULL);
         }
     }
+
+    bool volatile assign_threw = false;
+    memset(&err_copy, 0, sizeof(err_copy));
+    if (entry->assign_hook != NULL) {
+        PG_TRY();
+        {
+            entry->assign_hook(accepted, extra);
+        }
+        PG_CATCH();
+        {
+            assign_threw = true;
+            const ErrorData *ed = pgarbor_current_error_data();
+            if (ed != NULL) {
+                err_copy = *ed;
+            }
+            FlushErrorState();
+        }
+        PG_END_TRY();
+    }
+
+    FlushErrorState();
+    pgarbor_mcxt_reset(&guc_ctx);
+    CurrentMemoryContext = prev_ctx;
+    free(orig_candidate);
+
+    if (assign_threw) {
+        free(accepted);
+        char sqlstate[6];
+        decode_sqlstate(err_copy.sqlerrcode, sqlstate);
+        return send_error(
+            frame_id,
+            sqlstate,
+            err_copy.message,
+            err_copy.has_detail ? err_copy.detail : NULL,
+            err_copy.has_hint ? err_copy.hint : NULL
+        );
+    }
+
+    char *old_val = entry->current_val;
+    entry->current_val = accepted;
+    if (entry->value_addr != NULL) {
+        *entry->value_addr = entry->current_val;
+    }
+    free(old_val);
     return send_value(frame_id, NULL);
 }
 
@@ -2163,6 +2531,14 @@ static void cleanup_state(void) {
     g_gucs = NULL;
     g_gucs_len = 0;
     g_gucs_cap = 0;
+
+    for (size_t i = 0; i < g_retired_guc_strs_len; i++) {
+        free(g_retired_guc_strs[i]);
+    }
+    free(g_retired_guc_strs);
+    g_retired_guc_strs = NULL;
+    g_retired_guc_strs_len = 0;
+    g_retired_guc_strs_cap = 0;
 
     pgarbor_mcxt_reset(&g_top_memory_context);
 }

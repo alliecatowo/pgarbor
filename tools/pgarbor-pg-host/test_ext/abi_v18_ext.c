@@ -14,6 +14,35 @@
 PG_MODULE_MAGIC;
 
 static char *g_greeting = NULL;
+static char *g_suset_var = NULL;
+static char *g_postmaster_var = NULL;
+static char *g_checked_var = NULL;
+
+static bool check_abi_guc(char **newval, void **extra, int source) {
+    (void)extra;
+    (void)source;
+    if (newval == NULL || *newval == NULL) {
+        return false;
+    }
+    if (strcmp(*newval, "bad") == 0) {
+        return false;
+    }
+    if (strcmp(*newval, "throw") == 0) {
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("check_hook boom")));
+    }
+    if (strcmp(*newval, "norm") == 0) {
+        /* Replace with palloc'd string to prove host never free()s palloc pointers. */
+        *newval = pstrdup("normalized");
+    }
+    return true;
+}
+
+static void assign_abi_guc(const char *newval, void *extra) {
+    (void)extra;
+    if (newval != NULL && strcmp(newval, "assign_throw") == 0) {
+        ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("assign_hook boom")));
+    }
+}
 
 PG_EXPORT void _PG_init(void) {
     DefineCustomStringVariable(
@@ -28,12 +57,54 @@ PG_EXPORT void _PG_init(void) {
         NULL,
         NULL
     );
+    DefineCustomStringVariable(
+        "abi_v18.suset_var",
+        "Superuser-only test GUC.",
+        NULL,
+        &g_suset_var,
+        "secret",
+        PGC_SUSET,
+        0,
+        NULL,
+        NULL,
+        NULL
+    );
+    DefineCustomStringVariable(
+        "abi_v18.postmaster_var",
+        "Postmaster-only test GUC.",
+        NULL,
+        &g_postmaster_var,
+        "fixed",
+        PGC_POSTMASTER,
+        0,
+        NULL,
+        NULL,
+        NULL
+    );
+    DefineCustomStringVariable(
+        "abi_v18.checked_var",
+        "Checked test GUC.",
+        NULL,
+        &g_checked_var,
+        "ok",
+        PGC_USERSET,
+        0,
+        check_abi_guc,
+        assign_abi_guc,
+        NULL
+    );
 }
 
 PG_FUNCTION_INFO_V1(read_guc);
 PG_EXPORT Datum read_guc(PG_FUNCTION_ARGS) {
     (void)fcinfo;
     PG_RETURN_CSTRING(g_greeting != NULL ? g_greeting : "");
+}
+
+PG_FUNCTION_INFO_V1(read_checked_guc);
+PG_EXPORT Datum read_checked_guc(PG_FUNCTION_ARGS) {
+    (void)fcinfo;
+    PG_RETURN_CSTRING(g_checked_var != NULL ? g_checked_var : "");
 }
 
 PG_FUNCTION_INFO_V1(arena_text_roundtrip);
@@ -162,4 +233,48 @@ PG_EXPORT Datum alloc_overflow(PG_FUNCTION_ARGS) {
         ereport(ERROR, (errcode(ERRCODE_INTERNAL_ERROR), errmsg("overflow was not caught")));
     }
     PG_RETURN_CSTRING(pstrdup("overflow_caught"));
+}
+
+PG_FUNCTION_INFO_V1(nested_error_stack_rethrow);
+PG_EXPORT Datum nested_error_stack_rethrow(PG_FUNCTION_ARGS) {
+    (void)fcinfo;
+    PG_TRY();
+    {
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_DATA_EXCEPTION),
+             errmsg("outer:original"),
+             errdetail("outer detail"),
+             errhint("outer hint"))
+        );
+    }
+    PG_CATCH();
+    {
+        /* Emitting NOTICE/WARNING inside PG_CATCH must not wipe the outer error. */
+        ereport(NOTICE, (errmsg("notice inside catch")));
+        ereport(WARNING, (errmsg("warning inside catch")));
+        PG_RE_THROW();
+    }
+    PG_END_TRY();
+    PG_RETURN_NULL();
+}
+
+PG_FUNCTION_INFO_V1(return_text_with_nul);
+PG_EXPORT Datum return_text_with_nul(PG_FUNCTION_ARGS) {
+    (void)fcinfo;
+    const char payload[5] = { 'a', 'b', '\0', 'c', 'd' };
+    text *t = (text *)palloc((size_t)VARHDRSZ + sizeof(payload));
+    SET_VARSIZE(t, (size_t)VARHDRSZ + sizeof(payload));
+    memcpy(VARDATA(t), payload, sizeof(payload));
+    PG_RETURN_TEXT_P(t);
+}
+
+PG_FUNCTION_INFO_V1(parse_int32_arg);
+PG_EXPORT Datum parse_int32_arg(PG_FUNCTION_ARGS) {
+    PG_RETURN_INT32(PG_GETARG_INT32(0));
+}
+
+PG_FUNCTION_INFO_V1(parse_int64_arg);
+PG_EXPORT Datum parse_int64_arg(PG_FUNCTION_ARGS) {
+    PG_RETURN_INT64(PG_GETARG_INT64(0));
 }

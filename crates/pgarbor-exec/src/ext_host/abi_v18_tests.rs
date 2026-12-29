@@ -2,11 +2,14 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::thread;
 
 use pgarbor_common::{PgError, Result, SqlState};
 
 use crate::ext_host::loader::{ext_host_enabled_from, platform_dlsuffix};
-use crate::ext_host::protocol::{HookRegistry, DEFAULT_MAX_FRAME_BYTES};
+use crate::ext_host::protocol::{
+    read_frame, write_frame, HookRegistry, HostReply, HostRequest, DEFAULT_MAX_FRAME_BYTES,
+};
 use crate::ext_host::worker::HostClient;
 
 #[test]
@@ -38,7 +41,9 @@ fn spawned_c_host_e2e_abi_v18_and_gate() -> Result<()> {
     assert_eq!(ext_host_enabled_from(Some("0"), Some(&host_bin_str)), None);
     let enabled_bin = ext_host_enabled_from(Some("1"), Some(&host_bin_str))
         .ok_or_else(|| PgError::internal("expected ext_host_enabled_from to return Some"))?;
-    assert_eq!(enabled_bin, host_bin);
+    let expected_bin = std::fs::canonicalize(&host_bin)
+        .map_err(|e| PgError::internal(format!("canonicalize failed: {e}")))?;
+    assert_eq!(enabled_bin, expected_bin);
 
     let mut host = HostClient::spawn(
         &enabled_bin,
@@ -124,20 +129,176 @@ fn spawned_c_host_e2e_abi_v18_and_gate() -> Result<()> {
     assert_eq!(err.detail.as_deref(), Some("detail text"));
     assert_eq!(err.hint.as_deref(), Some("hint text"));
 
-    // 7. Subsequent call on the SAME worker still succeeds cleanly.
+    // 7. Nested error stack preserves active exception across NOTICE/WARNING inside PG_CATCH.
+    let mut notices = Vec::new();
+    let Err(nested_err) = host.client_mut().call_with_spi(
+        &abi_path,
+        "nested_error_stack_rethrow",
+        vec![],
+        7,
+        &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+        &mut |st, msg, _d, _h| notices.push((st.to_string(), msg.to_string())),
+    ) else {
+        return Err(PgError::internal("expected nested rethrown error"));
+    };
+    assert_eq!(nested_err.sqlstate, SqlState::DATA_EXCEPTION);
+    assert_eq!(nested_err.message, "outer:original");
+    assert_eq!(nested_err.detail.as_deref(), Some("outer detail"));
+    assert_eq!(nested_err.hint.as_deref(), Some("outer hint"));
+    assert_eq!(
+        notices,
+        vec![
+            ("00000".to_string(), "notice inside catch".to_string()),
+            ("01000".to_string(), "warning inside catch".to_string()),
+        ]
+    );
+
+    // 8. PGARBOR_RET_TEXT rejects embedded NUL byte with SQLSTATE 22021.
+    let Err(nul_err) = host.client_mut().call_with_spi(
+        &abi_path,
+        "return_text_with_nul",
+        vec![],
+        8,
+        &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+        &mut |_st, _msg, _d, _h| {},
+    ) else {
+        return Err(PgError::internal("expected 22021 for embedded NUL in returned text"));
+    };
+    assert_eq!(nul_err.sqlstate, SqlState::CHARACTER_NOT_IN_REPERTOIRE);
+
+    // 9. handle_set_guc enforces GucContext, catches hook errors, and copies palloc'd *newval.
+    let Err(su_err) = host.client_mut().set_guc("abi_v18.suset_var", "x") else {
+        return Err(PgError::internal("expected 42501 for PGC_SUSET"));
+    };
+    assert_eq!(su_err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+
+    let Err(pm_err) = host.client_mut().set_guc("abi_v18.postmaster_var", "x") else {
+        return Err(PgError::internal("expected 55P02 for PGC_POSTMASTER"));
+    };
+    assert_eq!(pm_err.sqlstate.code(), "55P02");
+
+    let Err(bad_guc) = host.client_mut().set_guc("abi_v18.checked_var", "bad") else {
+        return Err(PgError::internal("expected 22023 when check_hook returns false"));
+    };
+    assert_eq!(bad_guc.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+
+    let Err(check_throw) = host.client_mut().set_guc("abi_v18.checked_var", "throw") else {
+        return Err(PgError::internal("expected error when check_hook calls ereport(ERROR)"));
+    };
+    assert_eq!(check_throw.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+    assert_eq!(check_throw.message, "check_hook boom");
+
+    let Err(assign_throw) = host.client_mut().set_guc("abi_v18.checked_var", "assign_throw") else {
+        return Err(PgError::internal("expected error when assign_hook calls ereport(ERROR)"));
+    };
+    assert_eq!(assign_throw.sqlstate, SqlState::INTERNAL_ERROR);
+    assert_eq!(assign_throw.message, "assign_hook boom");
+
+    host.client_mut().set_guc("abi_v18.checked_var", "norm")?;
+    let checked_val = host.client_mut().call_with_spi(
+        &abi_path,
+        "read_checked_guc",
+        vec![],
+        9,
+        &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+        &mut |_st, _msg, _d, _h| {},
+    )?;
+    assert_eq!(checked_val.as_deref(), Some("normalized"));
+
+    // 10. Strict integer parsing in PG_GETARG_INT32 / PG_GETARG_INT64.
+    let i32_ok = host.client_mut().call_with_spi(
+        &abi_path,
+        "parse_int32_arg",
+        vec![Some("42".to_string())],
+        10,
+        &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+        &mut |_st, _msg, _d, _h| {},
+    )?;
+    assert_eq!(i32_ok.as_deref(), Some("42"));
+    let Err(i32_ovf) = host.client_mut().call_with_spi(
+        &abi_path,
+        "parse_int32_arg",
+        vec![Some("999999999999".to_string())],
+        11,
+        &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+        &mut |_st, _msg, _d, _h| {},
+    ) else {
+        return Err(PgError::internal("expected int32 overflow error"));
+    };
+    assert_eq!(i32_ovf.sqlstate.code(), "22003");
+    let Err(i32_junk) = host.client_mut().call_with_spi(
+        &abi_path,
+        "parse_int32_arg",
+        vec![Some("42abc".to_string())],
+        12,
+        &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+        &mut |_st, _msg, _d, _h| {},
+    ) else {
+        return Err(PgError::internal("expected int32 syntax error"));
+    };
+    assert_eq!(i32_junk.sqlstate.code(), "22P02");
+    let Err(i64_ovf) = host.client_mut().call_with_spi(
+        &abi_path,
+        "parse_int64_arg",
+        vec![Some("99999999999999999999999".to_string())],
+        13,
+        &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+        &mut |_st, _msg, _d, _h| {},
+    ) else {
+        return Err(PgError::internal("expected int64 overflow error"));
+    };
+    assert_eq!(i64_ovf.sqlstate.code(), "22003");
+
+    // 11. Subsequent call on the SAME worker still succeeds cleanly.
     let after_err = host.client_mut().call_with_spi(
         &abi_path,
         "arena_text_roundtrip",
         vec![Some("still_alive".to_string())],
-        7,
+        14,
         &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
         &mut |_st, _msg, _d, _h| {},
     )?;
     assert_eq!(after_err.as_deref(), Some("hi:still_alive"));
 
-    // 8. Clean shutdown.
+    // 12. Clean shutdown.
     let status = host.shutdown()?;
     assert!(status.success(), "host exited with non-zero status: {status}");
     drop(build_dir);
+    Ok(())
+}
+
+#[test]
+fn host_client_load_error_poisons_client() -> Result<()> {
+    let (mut client, mut worker) =
+        HostClient::connect_pair(DEFAULT_MAX_FRAME_BYTES, HookRegistry::fail_closed_default())?;
+    let handle = thread::spawn(move || -> Result<()> {
+        let req: HostRequest = read_frame(&mut worker, DEFAULT_MAX_FRAME_BYTES)?;
+        write_frame(
+            &mut worker,
+            &HostReply::Error {
+                frame_id: req.frame_id(),
+                sqlstate: "XX000".to_string(),
+                message: "_PG_init failed".to_string(),
+                detail: None,
+                hint: None,
+            },
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+    });
+
+    let Err(err) = client.load("failing_init.so", "/mock/lib") else {
+        return Err(PgError::internal("expected load error"));
+    };
+    assert_eq!(err.sqlstate, SqlState::INTERNAL_ERROR);
+    assert_eq!(err.message, "_PG_init failed");
+
+    // Client must be poisoned so subsequent operations fail without hitting the worker.
+    assert!(client.load("other.so", "/mock/lib").is_err());
+    assert!(client.set_guc("abi_v18.greeting", "x").is_err());
+    assert!(client.invalidate("pg_proc", vec![1]).is_err());
+
+    handle
+        .join()
+        .map_err(|_| PgError::internal("loopback worker panicked"))??;
     Ok(())
 }
