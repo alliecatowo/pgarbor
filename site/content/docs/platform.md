@@ -268,9 +268,11 @@ Tokens expire after 24 hours. Keep up to two during rotation. **Activity** ident
 [Use a Cloud SQL SDK](/docs/cloud-sdks/#vercel-identity) or follow the HTTP example below. A Vercel Function can query PGArbor using a [Vercel-issued identity](https://vercel.com/docs/oidc/reference) scoped to one connection. Enable OIDC in the Vercel project and install `@vercel/oidc` 6.0.8 or later in your server app. Keep the exchanged JWT private. The same short-lived token can serve multiple requests until expiry.
 
 1. In [Projects](/console), choose **Connect an app** for production or **Database previews → Connect preview app** for an isolated deployment. Check **Use Vercel identity**.
-2. Enter the Vercel team slug, team ID (`team_…`) and project ID (`prj_…`). Find the IDs in Vercel settings or a linked project’s `.vercel/project.json` as `orgId` and `projectId`. For a preview, enter the exact Vercel deployment ID (`dpl_…`) from the deployment details.
-3. Leave **Allow saves** off for queries that should discard changes. Confirm your PGArbor password and select **Authorize Vercel**. Copy **OIDC audience** into your server configuration as `PGARBOR_AUDIENCE`. The audience identifies the grant. Send requests to the fixed SQL endpoint below.
+2. **For a preview**, choose **Reserve audience**. Copy the reserved URL into `PGARBOR_AUDIENCE` for that deployment only and deploy your app. For example, run `mise exec -- vercel deploy --env PGARBOR_AUDIENCE="$PGARBOR_AUDIENCE"` from your linked app with the variable set locally. Wait for the deployment ID (`dpl_…`). Call SQL at runtime after authorization. Builds and requests before authorization cannot use the reservation. If you closed the panel, reserve again to recover the same unused URL.
+3. Enter the team slug, team ID (`team_…`) and project ID (`prj_…`) from Vercel settings or the linked app’s `.vercel/project.json` (`orgId` and `projectId`). For previews also enter the exact deployment ID. Leave **Allow saves** off to discard changes. Confirm your password and select **Authorize Vercel**. For previews, verify **OIDC audience** matches the reserved URL. For **production**, set `PGARBOR_AUDIENCE` to the issued URL and deploy now.
 4. Run this code only inside the trusted deployment. Keep SQL under server control and bind user values. Check **Activity** for the connection ID.
+
+Each new preview deployment needs its own reservation and authorization. Replacing an environment variable and redeploying creates another deployment ID. Revoke old connections after switching. A database preview can have two active connections and one unused reservation. Removing the preview removes all three.
 
 ```js
 import { getVercelOidcToken } from "@vercel/oidc"

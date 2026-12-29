@@ -88,6 +88,7 @@ try {
     ["cloud-sql-check.mjs"],
     ["account-recovery-browser.mjs"],
     ["cloud-recovery-check.mjs", "--history"],
+    ["cloud-recovery-check.mjs", "--app"],
     ["cloud-teams-check.mjs", "--reviews"],
     ["cloud-metrics-check.mjs"],
     ["cloud-onboarding.mjs"],

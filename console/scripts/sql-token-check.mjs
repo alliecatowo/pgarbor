@@ -304,13 +304,46 @@ console.log(
     db.exec(
       "UPDATE github_access SET expires=unixepoch()+300 WHERE id='second'",
     );
-    const staged = await (
-      await managePreview(sibling, "POST", {
-        password: "test",
-        writable: true,
-        vercel: { ...rule, deployment_id },
-      })
-    ).json();
+    const reserve = (user = "eve", revision = 1) =>
+      managePreview(sibling, "POST", { reserve: true }, user, revision);
+    assert.equal((await reserve("bob")).status, 409);
+    assert.equal((await reserve("eve", 2)).status, 409);
+    assert.equal((await manage("POST", { reserve: true })).status, 400);
+    const { reservation } = await (await reserve()).json();
+    assert.match(reservation, /^[a-f0-9-]{36}$/);
+    assert.equal((await (await reserve()).json()).reservation, reservation);
+    const previewJWT = await sign(reservation, "preview");
+    assert.equal((await query(previewJWT)).status, 401);
+    const pin = {
+      password: "test",
+      writable: true,
+      vercel: { ...rule, deployment_id },
+      reservation,
+    };
+    assert.equal(
+      (await managePreview(sibling, "POST", { ...pin, password: "wrong" }))
+        .status,
+      403,
+    );
+    assert.equal(
+      (await managePreview(sibling, "POST", { ...pin, vercel: undefined }))
+        .status,
+      400,
+    );
+    assert.equal(
+      (
+        await managePreview(sibling, "POST", {
+          ...pin,
+          reservation: crypto.randomUUID(),
+        })
+      ).status,
+      409,
+    );
+    assert.equal((await managePreview(p, "POST", pin)).status, 409);
+    const staged = await (await managePreview(sibling, "POST", pin)).json();
+    assert.equal(staged.id, reservation);
+    assert.equal((await managePreview(sibling, "POST", pin)).status, 409);
+    assert.notEqual((await (await reserve()).json()).reservation, reservation);
     assert.equal(
       (await query(await sign(staged.id, "production"))).status,
       401,
@@ -323,7 +356,7 @@ console.log(
       ).status,
       401,
     );
-    const previewJWT = await sign(staged.id, "preview");
+
     pause();
     assert.equal((await query(previewJWT, save)).status, 401);
     assert.equal((await query(jwt)).status, 401);
@@ -334,6 +367,10 @@ console.log(
     assert.equal((await manage("DELETE", { id: grant.id })).status, 204);
     assert.equal((await query(jwt)).status, 401);
     db.exec("DELETE FROM cloud_preview");
+    assert.equal(
+      db.prepare("SELECT count(*) AS n FROM preview_audience").get().n,
+      0,
+    );
     assert.equal((await query(previewJWT)).status, 401);
     console.log(
       "Vercel team, project, audience, production and exact preview pin, authorization and revocation passed",
