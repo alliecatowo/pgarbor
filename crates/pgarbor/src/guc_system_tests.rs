@@ -162,13 +162,81 @@ fn reload_server_settings_atomic_is_single_read_and_clears_reset_wal_sync_method
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+struct TempDirGuard(PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{id}",
+            pgarbor_common::time::process_id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn missing_or_unlinked_auto_conf_preserves_stored_settings() {
+    use pgarbor_storage::WalSyncMethod;
+
+    let db = Database::in_memory().expect("in_memory db");
+    let guard = TempDirGuard::new("pgarbor-autoconf-missing");
+    let path = guard.path().join("postgresql.auto.conf");
+    let conf = format_auto_conf(&[
+        ("work_mem".to_string(), "32MB".to_string()),
+        ("wal_sync_method".to_string(), "fsync".to_string()),
+    ]);
+    std::fs::write(&path, conf).expect("write auto.conf");
+
+    reload_database_config(&db, Some(&path)).expect("initial reload");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+    assert!(db.inner.server.current().entries.iter().any(|(k, v)| k == "work_mem" && v == "32MB"));
+
+    // Unlink the file externally and reload again: stored auto_conf and live settings must persist.
+    std::fs::remove_file(&path).expect("unlink auto.conf");
+    assert_eq!(read_auto_conf_file_if_present(&path).expect("read if present"), None);
+    assert!(read_auto_conf_file(&path).expect("read empty").is_empty());
+    reload_database_config(&db, Some(&path)).expect("reload after unlink");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+    assert!(db.inner.server.current().entries.iter().any(|(k, v)| k == "work_mem" && v == "32MB"));
+    let stored = db.engine().branches().auto_conf().expect("stored auto_conf");
+    assert!(stored.iter().any(|(k, v)| k == "work_mem" && v == "32MB"));
+    assert!(stored.iter().any(|(k, v)| k == "wal_sync_method" && v == "fsync"));
+
+    // A path that never existed must also leave stored auto_conf intact.
+    let never_existed = guard.path().join("does-not-exist.auto.conf");
+    reload_database_config(&db, Some(&never_existed)).expect("reload with nonexistent path");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+    let stored_after = db.engine().branches().auto_conf().expect("stored auto_conf after");
+    assert!(stored_after.iter().any(|(k, v)| k == "work_mem" && v == "32MB"));
+    assert!(stored_after.iter().any(|(k, v)| k == "wal_sync_method" && v == "fsync"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn concurrent_reloads_keep_work_mem_and_wal_sync_method_coherent() {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Barrier};
     use std::thread;
     use pgarbor_storage::WalSyncMethod;
 
-    fn assert_coherent(db: &Database) {
+    fn check_coherent(db: &Database) -> (bool, bool) {
         let entries = db.inner.server.current().entries;
         let work_mem = entries.iter().rev().find(|(k, _)| k == "work_mem").map(|(_, v)| v.as_str());
         let method = db.engine().wal_sync_method();
@@ -190,16 +258,23 @@ fn concurrent_reloads_keep_work_mem_and_wal_sync_method_coherent() {
             pair_a || pair_b,
             "incoherent reload state: work_mem={work_mem:?}, method={method:?}, stored={stored:?}"
         );
+        (pair_a, pair_b)
+    }
+
+    fn record_coherent(db: &Database, seen: &(AtomicBool, AtomicBool)) {
+        let (pair_a, pair_b) = check_coherent(db);
+        if pair_a {
+            seen.0.store(true, Ordering::Relaxed);
+        }
+        if pair_b {
+            seen.1.store(true, Ordering::Relaxed);
+        }
     }
 
     let db = Arc::new(Database::in_memory().expect("in_memory db"));
-    let dir = std::env::temp_dir().join(format!(
-        "pgarbor-reload-race-{}",
-        pgarbor_common::time::process_id()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    let path_a = Arc::new(dir.join("a.auto.conf"));
-    let path_b = Arc::new(dir.join("b.auto.conf"));
+    let guard = TempDirGuard::new("pgarbor-reload-race");
+    let path_a = Arc::new(guard.path().join("a.auto.conf"));
+    let path_b = Arc::new(guard.path().join("b.auto.conf"));
     let conf_a = format_auto_conf(&[
         ("work_mem".to_string(), "16MB".to_string()),
         ("wal_sync_method".to_string(), "fsync".to_string()),
@@ -216,6 +291,7 @@ fn concurrent_reloads_keep_work_mem_and_wal_sync_method_coherent() {
 
     const ITERS: usize = 40;
     let barrier = Arc::new(Barrier::new(4));
+    let seen = Arc::new((AtomicBool::new(false), AtomicBool::new(false)));
     let mut handles = Vec::new();
 
     // Thread 1: alternates file A and file B through `reload_database_config`.
@@ -224,11 +300,13 @@ fn concurrent_reloads_keep_work_mem_and_wal_sync_method_coherent() {
         let path_a = Arc::clone(&path_a);
         let path_b = Arc::clone(&path_b);
         let barrier = Arc::clone(&barrier);
+        let seen = Arc::clone(&seen);
         handles.push(thread::spawn(move || -> Result<()> {
             barrier.wait();
             for i in 0..ITERS {
                 let path = if i % 2 == 0 { path_a.as_ref() } else { path_b.as_ref() };
                 reload_database_config(&db, Some(path))?;
+                db.inner.server.with_reload_lock(|| record_coherent(&db, &seen));
             }
             Ok(())
         }));
@@ -240,11 +318,13 @@ fn concurrent_reloads_keep_work_mem_and_wal_sync_method_coherent() {
         let path_a = Arc::clone(&path_a);
         let path_b = Arc::clone(&path_b);
         let barrier = Arc::clone(&barrier);
+        let seen = Arc::clone(&seen);
         handles.push(thread::spawn(move || -> Result<()> {
             barrier.wait();
             for i in 0..ITERS {
                 let path = if i % 2 == 0 { path_b.as_ref() } else { path_a.as_ref() };
                 reload_database_config(&db, Some(path))?;
+                db.inner.server.with_reload_lock(|| record_coherent(&db, &seen));
             }
             Ok(())
         }));
@@ -267,19 +347,25 @@ fn concurrent_reloads_keep_work_mem_and_wal_sync_method_coherent() {
     {
         let db = Arc::clone(&db);
         let barrier = Arc::clone(&barrier);
+        let seen = Arc::clone(&seen);
         handles.push(thread::spawn(move || -> Result<()> {
             barrier.wait();
             for _ in 0..ITERS {
-                db.inner.server.with_reload_lock(|| assert_coherent(&db));
+                db.inner.server.with_reload_lock(|| record_coherent(&db, &seen));
             }
             Ok(())
         }));
     }
 
     let results: Vec<_> = handles.into_iter().map(|h| h.join().expect("thread join")).collect();
-    let _ = std::fs::remove_dir_all(&dir);
     for res in results {
         res.expect("reload must succeed without error");
     }
-    assert_coherent(&db);
+    let _ = check_coherent(&db);
+    let saw_a = seen.0.load(Ordering::Relaxed);
+    let saw_b = seen.1.load(Ordering::Relaxed);
+    assert!(
+        saw_a && saw_b,
+        "expected both pair_a and pair_b to be observed during reload race (saw_a={saw_a}, saw_b={saw_b})"
+    );
 }
