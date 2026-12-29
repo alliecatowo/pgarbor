@@ -4,8 +4,9 @@
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use pgarbor_common::{PgError, Result, SqlState};
@@ -31,8 +32,69 @@ enum ClientMode {
 }
 
 #[derive(Clone)]
-pub struct Identity {
+struct TlsPaths {
+    cert: PathBuf,
+    key: PathBuf,
+    minimum: String,
+    client: Option<(ClientMode, PathBuf)>,
+    crl: Option<PathBuf>,
+}
+
+#[derive(Clone)]
+struct TlsSnapshot {
     config: Arc<rustls::ServerConfig>,
+    endpoint: Option<Vec<u8>>,
+}
+
+/// Live-reloadable TLS configuration wrapper shared by listeners and handshakes.
+/// Reloads build and validate the new `rustls::ServerConfig` completely before swapping,
+/// preserving the previous valid configuration on any error.
+#[derive(Clone)]
+pub struct ReloadableTlsConfig {
+    active: Arc<RwLock<TlsSnapshot>>,
+    paths: TlsPaths,
+    initial_endpoint: Option<Vec<u8>>,
+    endpoint_current: Arc<AtomicBool>,
+}
+
+impl ReloadableTlsConfig {
+    /// Snapshot the currently active `rustls::ServerConfig` for a new handshake.
+    pub fn current_config(&self) -> Arc<rustls::ServerConfig> {
+        self.active.read().unwrap_or_else(|e| e.into_inner()).config.clone()
+    }
+
+    /// Snapshot the RFC 5929 `tls-server-end-point` digest of the active leaf certificate.
+    pub fn current_endpoint(&self) -> Option<Vec<u8>> {
+        self.active.read().unwrap_or_else(|e| e.into_inner()).endpoint.clone()
+    }
+
+    /// Re-read and validate cert, key, CA, and CRL files before atomically swapping the active
+    /// configuration. Any read or validation error leaves the previous valid config intact.
+    pub fn reload(&self) -> Result<()> {
+        let client = self.paths.client.as_ref().map(|(policy, ca)| ClientTrust {
+            policy: *policy,
+            ca: ca.as_path(),
+            crl: self.paths.crl.as_deref(),
+        });
+        let (config, endpoint) =
+            build_server_config(&self.paths.cert, &self.paths.key, &self.paths.minimum, client.as_ref())?;
+        let matches_initial = endpoint == self.initial_endpoint;
+        let mut guard = self.active.write().unwrap_or_else(|e| e.into_inner());
+        *guard = TlsSnapshot { config: Arc::new(config), endpoint };
+        self.endpoint_current.store(matches_initial, Ordering::Release);
+        Ok(())
+    }
+}
+
+impl std::fmt::Debug for ReloadableTlsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReloadableTlsConfig")
+    }
+}
+
+#[derive(Clone)]
+pub struct Identity {
+    reloadable: ReloadableTlsConfig,
     endpoint: Option<Vec<u8>>,
     cert: String,
     key: String,
@@ -74,8 +136,23 @@ fn server_endpoint(leaf: &CertificateDer<'_>) -> Option<Vec<u8>> {
 }
 
 impl Identity {
+    /// Handle for triggering live cert/key/CA/CRL reloads on `SIGHUP`.
+    pub fn reloadable(&self) -> ReloadableTlsConfig {
+        self.reloadable.clone()
+    }
+
+    /// Atomically reload TLS material from the configured paths, keeping the previous valid config
+    /// on any error.
+    pub fn reload(&self) -> Result<()> {
+        self.reloadable.reload()
+    }
+
     pub(crate) fn channel_binding(&self, stream: &Stream) -> Option<&[u8]> {
         if !matches!(stream, Stream::Tls { .. }) { return None; }
+        // `auth.rs` expects `Option<&[u8]>` borrowing `self`. Keep SCRAM-SHA-256-PLUS enabled
+        // while the leaf matches the initial cert (including CRL-only reloads); disable it after
+        // a leaf swap to avoid advertising a stale channel-binding digest.
+        if !self.reloadable.endpoint_current.load(Ordering::Acquire) { return None; }
         self.endpoint.as_deref()
     }
 
@@ -142,6 +219,69 @@ fn revocation_lists(path: &Path) -> Result<Vec<CertificateRevocationListDer<'sta
     Ok(lists)
 }
 
+fn build_server_config(
+    cert: &Path, key: &Path, minimum: &str, client: Option<&ClientTrust<'_>>,
+) -> Result<(rustls::ServerConfig, Option<Vec<u8>>)> {
+    let versions = match minimum {
+        "TLSv1.3" => &[&rustls::version::TLS13][..],
+        "TLSv1.2" => rustls::DEFAULT_VERSIONS,
+        _ => return Err(invalid("ssl_min_protocol_version must be TLSv1.2 or TLSv1.3")),
+    };
+    let chain = CertificateDer::pem_file_iter(cert)
+        .map_err(|_| invalid("cannot open ssl_cert_file"))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| invalid("invalid PEM in ssl_cert_file"))?;
+    let file = File::open(key).map_err(|_| invalid("cannot open ssl_key_file"))?;
+    let meta = file.metadata().map_err(|_| invalid("cannot inspect ssl_key_file"))?;
+    if !meta.is_file() {
+        return Err(invalid("ssl_key_file must be a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(invalid("ssl_key_file must be private (chmod 600)"));
+        }
+    }
+    let private_key = PrivateKeyDer::from_pem_reader(BufReader::new(file))
+        .map_err(|_| invalid("expected an unencrypted PEM key in ssl_key_file"))?;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(versions)
+        .map_err(|_| invalid("unsupported TLS version"))?;
+    let crl = client.and_then(|trust| trust.crl);
+    let builder = if let Some(trust) = client {
+        let mut roots = rustls::RootCertStore::empty();
+        for item in CertificateDer::pem_file_iter(trust.ca).map_err(|_| invalid("cannot open ssl_ca_file"))? {
+            let anchor = item.map_err(|_| invalid("invalid PEM in ssl_ca_file"))?;
+            roots.add(anchor).map_err(|_| invalid("invalid certificate in ssl_ca_file"))?;
+        }
+        if roots.is_empty() { return Err(invalid("ssl_ca_file must contain trusted client CA certificates")); }
+        let mut verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+        if matches!(trust.policy, ClientMode::PerRule) {
+            verifier = verifier.allow_unauthenticated();
+        }
+        if let Some(path) = crl {
+            verifier = verifier.with_crls(revocation_lists(path)?).enforce_revocation_expiration();
+        }
+        let verifier = verifier.build().map_err(|_| invalid("unsupported revocation list in ssl_crl_file"))?;
+        builder.with_client_cert_verifier(verifier)
+    } else {
+        builder.with_no_client_auth()
+    };
+    let endpoint = chain.first().and_then(server_endpoint);
+    let mut config = builder
+        .with_single_cert(chain, private_key)
+        .map_err(|err| invalid("invalid TLS certificate chain or mismatched private key").with_detail(err.to_string()))?;
+    if crl.is_some() {
+        // Resumed sessions could outlive the list used for the original handshake.
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+    }
+    config.alpn_protocols = vec![b"postgresql".to_vec()];
+    Ok((config, endpoint))
+}
+
 impl ServerConfig {
     /// Load and check PEM material once, before any listener starts.
     pub fn require_tls(&mut self, cert: &Path, key: &Path, minimum: &str) -> Result<()> {
@@ -201,66 +341,27 @@ impl ServerConfig {
     ) -> Result<()> {
         self.tls = policy;
         self.tls_identity = None;
-        let versions = match minimum {
-            "TLSv1.3" => &[&rustls::version::TLS13][..],
-            "TLSv1.2" => rustls::DEFAULT_VERSIONS,
-            _ => return Err(invalid("ssl_min_protocol_version must be TLSv1.2 or TLSv1.3")),
-        };
-        let chain = CertificateDer::pem_file_iter(cert)
-            .map_err(|_| invalid("cannot open ssl_cert_file"))?
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|_| invalid("invalid PEM in ssl_cert_file"))?;
-        let file = File::open(key).map_err(|_| invalid("cannot open ssl_key_file"))?;
-        let meta = file.metadata().map_err(|_| invalid("cannot inspect ssl_key_file"))?;
-        if !meta.is_file() {
-            return Err(invalid("ssl_key_file must be a regular file"));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
-                return Err(invalid("ssl_key_file must be private (chmod 600)"));
-            }
-        }
-        let private_key = PrivateKeyDer::from_pem_reader(BufReader::new(file))
-            .map_err(|_| invalid("expected an unencrypted PEM key in ssl_key_file"))?;
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
-            .with_protocol_versions(versions)
-            .map_err(|_| invalid("unsupported TLS version"))?;
+        let (config, endpoint) = build_server_config(cert, key, minimum, client.as_ref())?;
         let crl = client.as_ref().and_then(|trust| trust.crl);
-        let builder = if let Some(trust) = &client {
-            let mut roots = rustls::RootCertStore::empty();
-            for item in CertificateDer::pem_file_iter(trust.ca).map_err(|_| invalid("cannot open ssl_ca_file"))? {
-                let anchor = item.map_err(|_| invalid("invalid PEM in ssl_ca_file"))?;
-                roots.add(anchor).map_err(|_| invalid("invalid certificate in ssl_ca_file"))?;
-            }
-            if roots.is_empty() { return Err(invalid("ssl_ca_file must contain trusted client CA certificates")); }
-            let mut verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
-            if matches!(trust.policy, ClientMode::PerRule) {
-                verifier = verifier.allow_unauthenticated();
-            }
-            if let Some(path) = crl {
-                verifier = verifier.with_crls(revocation_lists(path)?).enforce_revocation_expiration();
-            }
-            let verifier = verifier.build().map_err(|_| invalid("unsupported revocation list in ssl_crl_file"))?;
-            builder.with_client_cert_verifier(verifier)
-        } else {
-            builder.with_no_client_auth()
+        let paths = TlsPaths {
+            cert: cert.to_path_buf(),
+            key: key.to_path_buf(),
+            minimum: minimum.to_owned(),
+            client: client.as_ref().map(|trust| (trust.policy, trust.ca.to_path_buf())),
+            crl: crl.map(Path::to_path_buf),
         };
-        let endpoint = chain.first().and_then(server_endpoint);
-        let mut config = builder
-            .with_single_cert(chain, private_key)
-            .map_err(|err| invalid("invalid TLS certificate chain or mismatched private key").with_detail(err.to_string()))?;
-        if crl.is_some() {
-            // Resumed sessions could outlive the list used for the original handshake.
-            config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-            config.send_tls13_tickets = 0;
-        }
-        config.alpn_protocols = vec![b"postgresql".to_vec()];
+        let reloadable = ReloadableTlsConfig {
+            active: Arc::new(RwLock::new(TlsSnapshot {
+                config: Arc::new(config),
+                endpoint: endpoint.clone(),
+            })),
+            paths,
+            initial_endpoint: endpoint.clone(),
+            endpoint_current: Arc::new(AtomicBool::new(true)),
+        };
         self.tls_identity = Some(Identity {
+            reloadable,
             endpoint,
-            config: Arc::new(config),
             cert: cert.to_string_lossy().into_owned(),
             key: key.to_string_lossy().into_owned(),
             minimum: minimum.to_owned(),
@@ -497,7 +598,7 @@ pub(crate) fn accept(stream: Stream, config: &ServerConfig, deadline: Instant) -
                 prefetched,
             });
         }
-        let mut session = rustls::ServerConnection::new(identity.config.clone()).map_err(io::Error::other)?;
+        let mut session = rustls::ServerConnection::new(identity.reloadable.current_config()).map_err(io::Error::other)?;
         session.complete_io(&mut transport)?;
         if session.is_handshaking() || (direct && session.alpn_protocol() != Some(b"postgresql")) {
             return Err(io::ErrorKind::InvalidData.into());
@@ -523,7 +624,7 @@ pub(crate) fn accept(stream: Stream, config: &ServerConfig, deadline: Instant) -
         if request != SSL_REQUEST_CODE { return Err(io::ErrorKind::InvalidData.into()); }
         transport.write_all(b"S")?;
     }
-    let mut session = rustls::ServerConnection::new(identity.config.clone()).map_err(io::Error::other)?;
+    let mut session = rustls::ServerConnection::new(identity.reloadable.current_config()).map_err(io::Error::other)?;
     session.complete_io(&mut transport)?;
     if session.is_handshaking() || (direct && session.alpn_protocol() != Some(b"postgresql")) {
         return Err(io::ErrorKind::InvalidData.into());
@@ -625,5 +726,54 @@ mod tests {
             other => panic!("expected 08P01, got {other:?}"),
         }
         let _ = writer.join().expect("join writer");
+    }
+
+    fn write_self_signed(cert_path: &Path, key_path: &Path, san: &str) {
+        let cert = rcgen::generate_simple_self_signed(vec![san.into()]).expect("self-signed");
+        std::fs::write(cert_path, cert.cert.pem()).expect("write cert");
+        std::fs::write(key_path, cert.key_pair.serialize_pem()).expect("write key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+        }
+    }
+
+    #[test]
+    fn reloadable_tls_config_reloads_and_preserves_previous_on_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("server.crt");
+        let key_path = dir.path().join("server.key");
+        write_self_signed(&cert_path, &key_path, "first.local");
+
+        let mut cfg = ServerConfig::loopback("main");
+        cfg.require_tls(&cert_path, &key_path, "TLSv1.2").expect("require tls");
+        let identity = cfg.tls_identity.as_ref().expect("identity");
+        let reloadable = identity.reloadable();
+        let initial_ptr = Arc::as_ptr(&reloadable.current_config());
+        let initial_ep = reloadable.current_endpoint();
+        assert!(initial_ep.is_some());
+
+        // Successful reload swaps config and updates active endpoint.
+        write_self_signed(&cert_path, &key_path, "second.local");
+        reloadable.reload().expect("reload succeeds");
+        let reloaded_cfg = reloadable.current_config();
+        assert_ne!(Arc::as_ptr(&reloaded_cfg), initial_ptr);
+        assert_ne!(reloadable.current_endpoint(), initial_ep);
+        assert!(!reloadable.endpoint_current.load(Ordering::Acquire));
+        rustls::ServerConnection::new(reloaded_cfg.clone()).expect("reloaded config usable");
+
+        // Failed reload (corrupt key) returns Err and preserves previous valid config.
+        let before_err_ptr = Arc::as_ptr(&reloaded_cfg);
+        let before_err_ep = reloadable.current_endpoint();
+        std::fs::write(&key_path, "not a valid pem").expect("corrupt key");
+        assert!(reloadable.reload().is_err());
+        assert_eq!(Arc::as_ptr(&reloadable.current_config()), before_err_ptr);
+        assert_eq!(reloadable.current_endpoint(), before_err_ep);
+
+        // Failed reload (missing cert) also preserves previous valid config.
+        std::fs::remove_file(&cert_path).expect("remove cert");
+        assert!(reloadable.reload().is_err());
+        assert_eq!(Arc::as_ptr(&reloadable.current_config()), before_err_ptr);
     }
 }
