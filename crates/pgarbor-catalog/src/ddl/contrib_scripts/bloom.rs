@@ -1,8 +1,5 @@
 //! Objects of the `bloom` extension as PostgreSQL 18.7 catalogs record them
 //! (`contrib/bloom/bloom--1.0.sql`).
-//!
-//! Unregistered in this unit — wire into `contrib_scripts/mod.rs` and `contrib.rs`
-//! (see unit `registrations`).
 
 use super::super::contrib::{f, Script};
 

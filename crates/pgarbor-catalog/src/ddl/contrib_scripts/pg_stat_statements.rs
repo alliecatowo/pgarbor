@@ -1,10 +1,5 @@
 //! Objects of the `pg_stat_statements` extension as PostgreSQL 18.7 catalogs record them
 //! (`contrib/pg_stat_statements/pg_stat_statements--1.4.sql` .. `--1.11--1.12.sql`).
-//!
-//! Unregistered in this unit — wire into `contrib_scripts/mod.rs`, `contrib.rs`, and
-//! `contrib_sql.rs` (plus the executor/virtual-function dispatch for symbols
-//! `pg_stat_statements_1_12`, `pg_stat_statements_info`, and
-//! `pg_stat_statements_reset_1_11`).
 
 use super::super::contrib::{f, Script};
 
