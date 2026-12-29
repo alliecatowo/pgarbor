@@ -215,6 +215,9 @@ struct LogicalWake {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl LogicalWake {
+    fn new() -> Self {
+        Self::default()
+    }
     fn seq(&self) -> u64 {
         *self.mu.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -239,6 +242,9 @@ struct LogicalWake;
 
 #[cfg(target_arch = "wasm32")]
 impl LogicalWake {
+    fn new() -> Self {
+        Self
+    }
     fn seq(&self) -> u64 {
         0
     }
@@ -415,7 +421,7 @@ impl Engine {
             logical_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
             logical_committed: std::sync::Mutex::new(std::collections::HashMap::new()),
             logical_flush_mu: std::sync::Mutex::new(()),
-            logical_wake: LogicalWake::default(),
+            logical_wake: LogicalWake::new(),
             checkpointer: Checkpointer::new(),
             closed: AtomicBool::new(false),
         }

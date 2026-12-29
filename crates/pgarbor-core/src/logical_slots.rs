@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
+#[cfg(not(target_arch = "wasm32"))]
+use pgarbor_common::time::Instant;
+use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 use pgarbor_common::{BranchId, CommitSeq, Oid, PgError, Result, SqlState};
 use serde::{Deserialize, Serialize};
 
@@ -288,23 +290,32 @@ impl LogicalSlotManager {
         interrupts: &Interrupts,
         timeout: Option<Duration>,
     ) -> Result<()> {
-        #[cfg(not(target_arch = "wasm32"))]
-        struct WaiterGuard<'a>(&'a AtomicUsize);
-        #[cfg(not(target_arch = "wasm32"))]
-        impl Drop for WaiterGuard<'_> {
-            fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+        interrupts.check()?;
+        let writers = inflight_writers(engine, branch, database, caller);
+        if writers.is_empty() {
+            return Ok(());
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = timeout;
+            Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot wait for {} in-flight write transaction(s) on single-threaded target", writers.len()),
+            ))
         }
         #[cfg(not(target_arch = "wasm32"))]
-        let _waiter_guard = { self.waiters.fetch_add(1, Ordering::SeqCst); WaiterGuard(&self.waiters) };
-        let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
-        loop {
-            interrupts.check()?;
-            #[cfg(not(target_arch = "wasm32"))]
-            let seen_seq = *self.wait_mu.lock().unwrap_or_else(PoisonError::into_inner);
-            let writers = inflight_writers(engine, branch, database, caller);
-            if writers.is_empty() { return Ok(()); }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
+        {
+            struct WaiterGuard<'a>(&'a AtomicUsize);
+            impl Drop for WaiterGuard<'_> {
+                fn drop(&mut self) { self.0.fetch_sub(1, Ordering::SeqCst); }
+            }
+            let _waiter_guard = { self.waiters.fetch_add(1, Ordering::SeqCst); WaiterGuard(&self.waiters) };
+            let deadline = timeout.and_then(|d| Instant::now().checked_add(d));
+            loop {
+                interrupts.check()?;
+                let seen_seq = *self.wait_mu.lock().unwrap_or_else(PoisonError::into_inner);
+                let writers = inflight_writers(engine, branch, database, caller);
+                if writers.is_empty() { return Ok(()); }
                 let wait_for = match deadline {
                     Some(dl) => {
                         let now = Instant::now();
@@ -320,14 +331,6 @@ impl LogicalSlotManager {
                 };
                 let guard = self.wait_mu.lock().unwrap_or_else(PoisonError::into_inner);
                 if *guard == seen_seq { let _ = self.wait_cv.wait_timeout(guard, wait_for); }
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                let _ = deadline;
-                return Err(PgError::new(
-                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    format!("cannot wait for {} in-flight write transaction(s) on single-threaded target", writers.len()),
-                ));
             }
         }
     }

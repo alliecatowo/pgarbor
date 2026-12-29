@@ -450,3 +450,48 @@ fn ring_clean_zeroed_tail_reopen_performs_zero_advance_syncs() {
     assert!(bad.truncated_tail);
     assert!(bad.stop_reason.as_deref().unwrap_or("").contains("bad PGW2 frame magic"));
 }
+
+#[test]
+fn ring_recovers_from_slot_b_when_slot_a_magic_is_corrupt() {
+    let mem = MemVfs::new();
+    let vfs = Arc::new(RingCountVfs::new(mem.clone()));
+    let sb = sample_sb();
+    let path = Path::new("/slot_b_only.wal");
+    let ring_bytes = 64 * 1024;
+    let mut ring = WalRing::create_unchecked_min(
+        vfs.clone(), path, sample_hdr(&sb, 0), ring_bytes, SyncMode::Full, WalSyncMethod::Fdatasync,
+    ).unwrap();
+    // Advance header so Slot B holds epoch=2, base_commit_seq=2, head_offset=8192.
+    ring.advance_header(CommitSeq(2), 0, 8192).unwrap();
+    ring.append_commit(&commit_frame(3, 1, 0x33)).unwrap();
+    ring.append_commit(&commit_frame(4, 2, 0x44)).unwrap();
+    drop(ring);
+
+    // Corrupt Slot A bytes 0..8 while Slot B remains valid.
+    let mut raw = mem.read_bytes(path).unwrap();
+    raw[0..8].copy_from_slice(b"CORRUPT!");
+    mem.write_bytes(path, raw.clone());
+
+    let mut sb_after_adv = sb;
+    sb_after_adv.commit_seq = CommitSeq(2);
+    let f = vfs.open(path, OpenMode::ReadOnly).unwrap();
+    let meta = peek_wal_ring_meta(f.as_ref(), path).unwrap().expect("must detect PGAWAL02 from Slot B");
+    assert_eq!(meta.format, "PGAWAL02");
+    assert_eq!(meta.wal_epoch, 2);
+    assert_eq!(meta.ring_capacity, ring_bytes);
+    assert_eq!(meta.head_offset, 8192);
+
+    let rep = read_valid_frames(f.as_ref(), path, &sb_after_adv, 0).unwrap();
+    assert!(!rep.truncated_tail);
+    assert_eq!(rep.frames.iter().map(|fr| fr.commit_seq.0).collect::<Vec<_>>(), vec![3, 4]);
+    assert_eq!(rep.ring_meta, Some(meta));
+    assert_eq!(peek_wal_magic(f.as_ref(), path).unwrap(), WAL_V2_MAGIC);
+    drop(f);
+
+    // Corrupting Slot B magic as well must fail both entry points cleanly.
+    raw[WAL_V2_SLOT_B_OFFSET as usize..WAL_V2_SLOT_B_OFFSET as usize + 8].copy_from_slice(b"BADSLTB!");
+    mem.write_bytes(path, raw);
+    let f2 = vfs.open(path, OpenMode::ReadOnly).unwrap();
+    assert!(peek_wal_ring_meta(f2.as_ref(), path).is_err());
+    assert!(read_valid_frames(f2.as_ref(), path, &sb_after_adv, 0).is_err());
+}
