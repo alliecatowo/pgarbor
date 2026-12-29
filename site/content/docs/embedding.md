@@ -3,8 +3,21 @@ title = "Embedding and bindings"
 weight = 30
 +++
 
-Nothing is on a package registry yet; use the bindings from a clone of the repository. APIs can change
-without notice.
+Run SQL inside your application with a local database file or an in-memory WebAssembly instance. For a hosted project, use the [Cloud SQL clients](/docs/cloud-sdks/) instead. These APIs are pre-alpha. Use disposable data and review the [license](https://github.com/alliecatowo/pgarbor/blob/main/LICENSING.md).
+
+## Install from GitHub Packages
+
+The native Node.js package targets Linux x64. The WebAssembly package runs in Node.js or a browser. Use [release downloads](/install/) for the macOS ARM64 native library or if your account lacks GitHub Packages access.
+
+1. Follow [GitHub’s npm authentication guide](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-npm-registry) with an account that can read the packages. For local installs, use a classic personal access token with `read:packages` as the password when prompted. Keep credentials out of your project files.
+2. In a project directory, configure the scope and sign in.
+
+```sh
+mise exec -- npm config set @alliecatowo:registry https://npm.pkg.github.com --location=project
+mise exec -- npm login --scope=@alliecatowo --registry=https://npm.pkg.github.com --auth-type=legacy
+```
+
+3. Install the package for your runtime below. Keep `PGARBOR_LIB` unset to use the bundled native library. Mixing an older shared library with newer JavaScript bindings can cause missing function errors.
 
 ## Rust
 
@@ -69,6 +82,24 @@ except pgarbor.Error as e:
 
 ## Node
 
+On Linux x64 with Node.js 24, install the pinned package and run a query.
+
+```sh
+mise exec -- npm install --save-exact @alliecatowo/pgarbor@0.1.0-pre-alpha.5
+```
+
+```js
+const pg = require('@alliecatowo/pgarbor');
+const db = pg.connect('orchard.pga');
+try {
+  console.log(db.exec('SELECT 6 * 7 AS answer').rows); // [['42']]
+} finally {
+  db.close();
+}
+```
+
+### Build from source
+
 A [koffi](https://koffi.dev) wrapper in `bindings/node`. Build `pgarbor-ffi`, then run `npm install`
 in that directory.
 
@@ -81,6 +112,24 @@ c.close();
 ```
 
 ## WebAssembly
+
+Install the package and run this example in a Node.js 24 ES module (`.mjs`).
+
+```sh
+mise exec -- npm install --save-exact @alliecatowo/pgarbor-wasm@0.1.0-pre-alpha.5
+```
+
+```js
+import { readFileSync } from 'node:fs';
+import init, { exec_params } from '@alliecatowo/pgarbor-wasm';
+
+const wasm = import.meta.resolve('@alliecatowo/pgarbor-wasm/pgarbor_wasm_bg.wasm');
+await init({ module_or_path: readFileSync(new URL(wasm)) });
+const result = JSON.parse(exec_params('SELECT $1::int * 7', ['6']));
+console.log(result.results[0].rows); // [['42']]
+```
+
+### Build WebAssembly from source
 
 The engine builds for `wasm32-unknown-unknown` with an in-memory database: no file persistence, one
 thread, and a `.wasm` of about 34 MiB. [Try the demo](/demo/), or
