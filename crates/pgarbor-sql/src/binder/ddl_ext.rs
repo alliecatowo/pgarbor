@@ -1019,6 +1019,32 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                         (Some(_), Err(e)) => ExtObjRef::Unresolved(Box::new(e)),
                     }
                 }
+                // PG `SecLabelSupportsObjectType` (`seclabel.c:37-82,157`): these object types do not
+                // accept security labels. Checked after provider lookup via `ExtObjRef::Unresolved`.
+                o if matches!(
+                    o,
+                    ObjectRef::Collation(_)
+                        | ObjectRef::Conversion(_)
+                        | ObjectRef::Extension(_)
+                        | ObjectRef::OpClass { .. }
+                        | ObjectRef::OpFamily { .. }
+                        | ObjectRef::Policy { .. }
+                ) || matches!(o, ObjectRef::Relation { keyword, .. } if keyword == "INDEX")
+                    || matches!(o, ObjectRef::Named { keyword, .. } if keyword == "FOREIGN DATA WRAPPER")
+                    || matches!(
+                        o,
+                        ObjectRef::Other { keyword }
+                            if matches!(keyword.as_str(), "TEXT SEARCH" | "STATISTICS" | "ACCESS METHOD" | "SERVER")
+                    ) =>
+                {
+                    ExtObjRef::Unresolved(Box::new(PgError::new(
+                        SqlState::WRONG_OBJECT_TYPE,
+                        "security labels are not supported for this type of object",
+                    )))
+                }
+                // Remaining parsed kinds (FUNCTION/PROCEDURE/ROUTINE/AGGREGATE/DATABASE/ROLE/
+                // LARGE OBJECT/EVENT TRIGGER/LANGUAGE/PUBLICATION/SUBSCRIPTION) are supported by PG
+                // `SecLabelSupportsObjectType` and await binder/catalog wiring.
                 _ => ExtObjRef::Unresolved(Box::new(PgError::unimplemented(
                     "SEC-LABEL-KIND",
                     "SECURITY LABEL on this kind of object",
@@ -1062,4 +1088,63 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
 fn unpositioned(mut e: PgError) -> PgError {
     e.position = None;
     e
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::BoundStatement;
+
+    fn bind_seclabel_err(sql: &str) -> PgError {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let ctx = crate::binder::BindContext {
+            env: &env,
+            session: crate::binder::BindSession { database: "postgres".to_string() },
+            io_config: pgarbor_types::context::IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let stmt = crate::parse_one(sql).expect("parses");
+        let BoundStatement::Ext(ext) = crate::bind(&stmt, &ctx).expect("binds with deferred error").statement else {
+            panic!("expected Ext SecurityLabel for: {sql}");
+        };
+        let ExtDdl::SecurityLabel { object: ExtObjRef::Unresolved(err), .. } = *ext else {
+            panic!("expected unresolved SecurityLabel error for: {sql}");
+        };
+        *err
+    }
+
+    #[test]
+    fn security_label_rejects_pg_unsupported_kinds_with_42809() {
+        for sql in [
+            "SECURITY LABEL FOR dummy ON INDEX i IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON COLLATION c IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON CONVERSION c IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON EXTENSION e IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON FOREIGN DATA WRAPPER fdw IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON SERVER s IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON ACCESS METHOD am IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON STATISTICS st IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON TEXT SEARCH PARSER p IS 'lbl'",
+        ] {
+            let err = bind_seclabel_err(sql);
+            assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE, "{sql}");
+            assert_eq!(err.message, "security labels are not supported for this type of object", "{sql}");
+        }
+    }
+
+    #[test]
+    fn security_label_keeps_0a000_for_pg_supported_unimplemented_kinds() {
+        for sql in [
+            "SECURITY LABEL FOR dummy ON FUNCTION f() IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON DATABASE d IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON ROLE r IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON LARGE OBJECT 1234 IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON EVENT TRIGGER et IS 'lbl'",
+        ] {
+            let err = bind_seclabel_err(sql);
+            assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED, "{sql}");
+        }
+    }
 }

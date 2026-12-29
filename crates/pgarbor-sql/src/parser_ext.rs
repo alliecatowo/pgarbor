@@ -2100,19 +2100,23 @@ fn security_label_object(cx: &mut Cx<'_>) -> Result<ObjectRef> {
     }
     let named = if cx.word("ACCESS") {
         cx.expect_word("METHOD")?;
-        true
+        Some("ACCESS METHOD")
     } else if cx.word("EVENT") {
         cx.expect_word("TRIGGER")?;
-        true
+        Some("NAMED")
     } else if cx.word("PROCEDURAL") {
         cx.expect_word("LANGUAGE")?;
-        true
+        Some("NAMED")
+    } else if cx.word("SERVER") {
+        Some("SERVER")
+    } else if ["LANGUAGE", "PUBLICATION", "DATABASE", "ROLE", "SUBSCRIPTION", "TABLESPACE"].iter().any(|w| cx.word(w)) {
+        Some("NAMED")
     } else {
-        ["LANGUAGE", "PUBLICATION", "SERVER", "DATABASE", "ROLE", "SUBSCRIPTION", "TABLESPACE"].iter().any(|w| cx.word(w))
+        None
     };
-    if named {
+    if let Some(keyword) = named {
         cx.ident()?;
-        return Ok(ObjectRef::Other { keyword: "NAMED".into() });
+        return Ok(ObjectRef::Other { keyword: keyword.into() });
     }
     // `OPERATOR` and `CAST` have comments but no security labels.
     if is_word(&t, "OPERATOR") || is_word(&t, "CAST") || is_word(&t, "TRANSFORM") {
