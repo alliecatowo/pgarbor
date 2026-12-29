@@ -26,7 +26,7 @@ use pgarbor_core::logical_changes::{
     LogicalTuple, LogicalColumnValue, OriginFilter, WalLevel,
 };
 use pgarbor_core::logical_slots::{CreateSlotOptions, LogicalSlot, StartReplicationOptions};
-use pgarbor_core::{SessionRequest, SessionId};
+use pgarbor_core::{SessionId, SessionRequest, WalsenderGuard, WalsenderState};
 
 use crate::backend::{Backend, CopyResponse, RowField};
 use crate::conn_io::ConnIo;
@@ -220,35 +220,14 @@ fn to_pgoutput_tuple(t: &LogicalTuple) -> Vec<PgOutputTupleValue> {
 }
 
 fn text_field(name: &str) -> RowField {
-    RowField {
-        name: name.to_owned(),
-        table_oid: 0,
-        column_attnum: 0,
-        type_oid: TEXT_OID,
-        type_len: -1,
-        type_mod: -1,
-        format: 0,
-    }
+    RowField { name: name.to_owned(), table_oid: 0, column_attnum: 0, type_oid: TEXT_OID, type_len: -1, type_mod: -1, format: 0 }
 }
 
 fn int4_field(name: &str) -> RowField {
-    RowField {
-        name: name.to_owned(),
-        table_oid: 0,
-        column_attnum: 0,
-        type_oid: INT4_OID,
-        type_len: 4,
-        type_mod: -1,
-        format: 0,
-    }
+    RowField { name: name.to_owned(), table_oid: 0, column_attnum: 0, type_oid: INT4_OID, type_len: 4, type_mod: -1, format: 0 }
 }
 
-fn send_single_row(
-    io: &mut ConnIo,
-    fields: Vec<RowField>,
-    row: Vec<Option<Vec<u8>>>,
-    tag: &str,
-) -> WireResult<()> {
+fn send_single_row(io: &mut ConnIo, fields: Vec<RowField>, row: Vec<Option<Vec<u8>>>, tag: &str) -> WireResult<()> {
     io.send(&Backend::RowDescription(fields))?;
     io.send(&Backend::DataRow(row))?;
     io.send_command_complete(tag)?;
@@ -317,19 +296,38 @@ fn run_walsender_loop(
     session_id: SessionId,
 ) -> WireResult<()> {
     let initial_params = session.startup_param_status().unwrap_or_default();
-    let mut sql_ctx = crate::session_loop::SessionCtx::new(
-        std::rc::Rc::clone(shared_io),
-        shared,
-        &initial_params,
-    );
+    let mut sql_ctx = crate::session_loop::SessionCtx::new(std::rc::Rc::clone(shared_io), shared, &initial_params);
+    let peer = shared_io.borrow().peer().clone();
+    let walsender = shared.db.engine().walsenders().register(WalsenderState {
+        pid: session_id,
+        branch: branch_id,
+        usesysid: Some(session.current_user_oid()),
+        usename: Some(session.user_name().to_owned()),
+        application_name: session.setting("application_name").unwrap_or_default(),
+        client_addr: peer.client_addr(),
+        client_hostname: None,
+        client_port: peer.client_port().or_else(|| peer.is_unix.then_some(-1)),
+        backend_start: now_pg_us(),
+        backend_xmin: None,
+        state: "startup".to_owned(),
+        sent_lsn: None,
+        write_lsn: None,
+        flush_lsn: None,
+        replay_lsn: None,
+        write_lag: None,
+        flush_lag: None,
+        replay_lag: None,
+        sync_priority: 0,
+        sync_state: "async".to_owned(),
+        reply_time: None,
+    });
     loop {
         if shared.is_stopping() {
             let err = PgError::new(SqlState::ADMIN_SHUTDOWN, "terminating connection due to administrator command")
                 .with_severity(Severity::Fatal);
             return Err(WireError::Pg(err));
         }
-        let polled = shared_io.borrow_mut().poll(Some(shared.config.idle_poll))?;
-        let msg = match polled {
+        let msg = match shared_io.borrow_mut().poll(Some(shared.config.idle_poll))? {
             Polled::Eof => return Ok(()),
             Polled::TimedOut => continue,
             Polled::Ready(m) => m,
@@ -339,92 +337,42 @@ fn run_walsender_loop(
             Frontend::Query(sql) => {
                 let parsed = match parse_repl_command(&sql) {
                     Ok(Some(cmd)) => cmd,
-                    Ok(None) => {
-                        crate::simple_query::handle(&mut sql_ctx, session, &sql)?;
-                        continue;
-                    }
-                    Err(err) => {
-                        let mut io = shared_io.borrow_mut();
-                        send_cmd_error(&mut io, &err)?;
-                        continue;
-                    }
+                    Ok(None) => { crate::simple_query::handle(&mut sql_ctx, session, &sql)?; continue; }
+                    Err(err) => { send_cmd_error(&mut shared_io.borrow_mut(), &err)?; continue; }
                 };
                 match parsed {
                     ReplCommand::IdentifySystem => {
-                        let seq = shared.db.engine().container().commit_seq();
-                        let xlogpos = format_lsn(commit_lsn_for_seq(seq));
+                        let xlogpos = format_lsn(commit_lsn_for_seq(shared.db.engine().container().commit_seq()));
                         let sysid = format_db_system_id(&shared.db);
                         let dbname = Some(session.database_name().as_bytes().to_vec());
-                        let mut io = shared_io.borrow_mut();
                         send_single_row(
-                            &mut io,
-                            vec![
-                                text_field("systemid"),
-                                int4_field("timeline"),
-                                text_field("xlogpos"),
-                                text_field("dbname"),
-                            ],
-                            vec![
-                                Some(sysid.into_bytes()),
-                                Some(b"1".to_vec()),
-                                Some(xlogpos.into_bytes()),
-                                dbname,
-                            ],
+                            &mut shared_io.borrow_mut(),
+                            vec![text_field("systemid"), int4_field("timeline"), text_field("xlogpos"), text_field("dbname")],
+                            vec![Some(sysid.into_bytes()), Some(b"1".to_vec()), Some(xlogpos.into_bytes()), dbname],
                             "IDENTIFY_SYSTEM",
                         )?;
                     }
                     ReplCommand::Show(name) => match session.setting(&name) {
-                        Ok(val) => {
-                            let mut io = shared_io.borrow_mut();
-                            send_single_row(
-                                &mut io,
-                                vec![text_field(&name)],
-                                vec![Some(val.into_bytes())],
-                                "SHOW",
-                            )?;
-                        }
-                        Err(err) => {
-                            let mut io = shared_io.borrow_mut();
-                            send_cmd_error(&mut io, &err)?;
-                        }
+                        Ok(val) => send_single_row(&mut shared_io.borrow_mut(), vec![text_field(&name)], vec![Some(val.into_bytes())], "SHOW")?,
+                        Err(err) => send_cmd_error(&mut shared_io.borrow_mut(), &err)?,
                     },
                     ReplCommand::CreateLogicalSlot { name, temporary, plugin, options } => {
                         match create_logical_slot(
-                            shared,
-                            session,
-                            branch_ref,
-                            branch_id,
-                            db_oid,
-                            name,
-                            temporary,
-                            plugin,
-                            options.snapshot != SnapshotAction::Nothing,
-                            options.two_phase,
-                            options.failover,
+                            shared, session, branch_ref, branch_id, db_oid, name, temporary, plugin,
+                            options.snapshot != SnapshotAction::Nothing, options.two_phase, options.failover,
                         ) {
-                            Ok(slot_res) => {
-                                let mut io = shared_io.borrow_mut();
-                                send_single_row(
-                                    &mut io,
-                                    vec![
-                                        text_field("slot_name"),
-                                        text_field("consistent_point"),
-                                        text_field("snapshot_name"),
-                                        text_field("output_plugin"),
-                                    ],
-                                    vec![
-                                        Some(slot_res.slot.name.into_bytes()),
-                                        Some(format_lsn(slot_res.consistent_point_lsn).into_bytes()),
-                                        slot_res.snapshot_name.map(String::into_bytes),
-                                        Some(slot_res.slot.plugin.into_bytes()),
-                                    ],
-                                    "CREATE_REPLICATION_SLOT",
-                                )?;
-                            }
-                            Err(err) => {
-                                let mut io = shared_io.borrow_mut();
-                                send_cmd_error(&mut io, &err)?;
-                            }
+                            Ok(slot_res) => send_single_row(
+                                &mut shared_io.borrow_mut(),
+                                vec![text_field("slot_name"), text_field("consistent_point"), text_field("snapshot_name"), text_field("output_plugin")],
+                                vec![
+                                    Some(slot_res.slot.name.into_bytes()),
+                                    Some(format_lsn(slot_res.consistent_point_lsn).into_bytes()),
+                                    slot_res.snapshot_name.map(String::into_bytes),
+                                    Some(slot_res.slot.plugin.into_bytes()),
+                                ],
+                                "CREATE_REPLICATION_SLOT",
+                            )?,
+                            Err(err) => send_cmd_error(&mut shared_io.borrow_mut(), &err)?,
                         }
                     }
                     ReplCommand::DropSlot { name, wait: _ } => {
@@ -435,34 +383,18 @@ fn run_walsender_loop(
                                 io.send_ready(pgarbor::TxnStatus::Idle)?;
                                 io.flush()?;
                             }
-                            Err(err) => {
-                                let mut io = shared_io.borrow_mut();
-                                send_cmd_error(&mut io, &err)?;
-                            }
+                            Err(err) => send_cmd_error(&mut shared_io.borrow_mut(), &err)?,
                         }
                     }
                     ReplCommand::StartLogicalReplication { slot_name, start_lsn, plugin_options } => {
-                        stream_logical_slot(
-                            shared_io,
-                            shared,
-                            branch_id,
-                            db_oid,
-                            session_id,
-                            &slot_name,
-                            start_lsn,
-                            &plugin_options,
-                        )?;
+                        stream_logical_slot(shared_io, shared, branch_id, db_oid, session_id, &slot_name, start_lsn, &plugin_options, &walsender)?;
                     }
                 }
             }
             Frontend::CopyData(_) | Frontend::CopyDone | Frontend::CopyFail(_) => {}
             _ => {
-                let err = PgError::new(
-                    SqlState::PROTOCOL_VIOLATION,
-                    "unexpected message in replication mode",
-                );
-                let mut io = shared_io.borrow_mut();
-                send_cmd_error(&mut io, &err)?;
+                let err = PgError::new(SqlState::PROTOCOL_VIOLATION, "unexpected message in replication mode");
+                send_cmd_error(&mut shared_io.borrow_mut(), &err)?;
             }
         }
     }
@@ -534,49 +466,31 @@ fn stream_logical_slot(
     slot_name: &str,
     start_lsn: u64,
     plugin_options: &[(String, String)],
+    walsender: &WalsenderGuard,
 ) -> WireResult<()> {
     let pg_opts = match PgOutputOptions::parse(plugin_options) {
         Ok(o) => o,
-        Err(err) => {
-            let mut io = shared_io.borrow_mut();
-            return send_cmd_error(&mut io, &err);
-        }
+        Err(err) => return send_cmd_error(&mut shared_io.borrow_mut(), &err),
     };
     let origin_filter = match pg_opts.origin {
         crate::pgoutput::OriginMode::Any => OriginFilter::Any,
         crate::pgoutput::OriginMode::None => OriginFilter::None,
     };
     let start_opts = StartReplicationOptions {
-        slot_name: slot_name.to_owned(),
-        start_lsn,
-        origin_filter,
-        session_id,
-        plugin_options: plugin_options.to_vec(),
+        slot_name: slot_name.to_owned(), start_lsn, origin_filter, session_id, plugin_options: plugin_options.to_vec(),
     };
     let engine = shared.db.engine();
-    let (slot, backlog) = match engine
-        .logical_slots()
-        .start_replication(&start_opts, engine.logical_change_log())
-    {
+    let (slot, backlog) = match engine.logical_slots().start_replication(&start_opts, engine.logical_change_log()) {
         Ok(pair) => pair,
-        Err(err) => {
-            let mut io = shared_io.borrow_mut();
-            return send_cmd_error(&mut io, &err);
-        }
+        Err(err) => return send_cmd_error(&mut shared_io.borrow_mut(), &err),
     };
 
+    walsender.update_state("streaming");
     let result = stream_copy_both_loop(
-        shared_io,
-        shared,
-        branch_id,
-        db_oid,
-        &slot,
-        backlog,
-        pg_opts,
-        start_lsn,
-        origin_filter,
+        shared_io, shared, branch_id, db_oid, &slot, backlog, pg_opts, start_lsn, origin_filter, walsender,
     );
     let _ = engine.logical_slots().stop_replication(slot_name, session_id);
+    walsender.update_state("startup");
     result
 }
 
@@ -590,13 +504,11 @@ fn stream_copy_both_loop(
     pg_opts: PgOutputOptions,
     start_lsn: u64,
     origin_filter: OriginFilter,
+    walsender: &WalsenderGuard,
 ) -> WireResult<()> {
     {
         let mut io = shared_io.borrow_mut();
-        io.send(&Backend::CopyBothResponse(CopyResponse {
-            overall_format: 0,
-            column_formats: Vec::new(),
-        }))?;
+        io.send(&Backend::CopyBothResponse(CopyResponse { overall_format: 0, column_formats: Vec::new() }))?;
         io.flush()?;
     }
 
@@ -604,63 +516,34 @@ fn stream_copy_both_loop(
     let mut encoder = PgOutputEncoder::new(pg_opts);
     let mut cursor_lsn = if start_lsn == 0 { slot.confirmed_flush_lsn } else { start_lsn };
 
-    send_commits(
-        shared_io,
-        shared,
-        branch_id,
-        db_oid,
-        &mut encoder,
-        &pub_filter,
-        backlog,
-        &mut cursor_lsn,
-    )?;
+    send_commits(shared_io, shared, branch_id, db_oid, &mut encoder, &pub_filter, backlog, &mut cursor_lsn, walsender)?;
 
     let mut last_keepalive = pgarbor_common::time::Instant::now();
     let engine = shared.db.engine();
     while !shared.is_stopping() {
         let wake_seq = engine.logical_wake_seq();
-        let next_commits = engine.logical_change_log().commits_since(
-            branch_id,
-            db_oid,
-            cursor_lsn,
-            origin_filter,
-        );
+        let next_commits = engine.logical_change_log().commits_since(branch_id, db_oid, cursor_lsn, origin_filter);
         if !next_commits.is_empty() {
-            send_commits(
-                shared_io,
-                shared,
-                branch_id,
-                db_oid,
-                &mut encoder,
-                &pub_filter,
-                next_commits,
-                &mut cursor_lsn,
-            )?;
+            send_commits(shared_io, shared, branch_id, db_oid, &mut encoder, &pub_filter, next_commits, &mut cursor_lsn, walsender)?;
         }
 
         // Poll client for StandbyStatusUpdate ('r'), HotStandbyFeedback ('h'), CopyDone ('c'), Terminate ('X').
         let polled = shared_io.borrow_mut().poll(Some(STREAM_POLL_INTERVAL))?;
         match polled {
-            Polled::Ready(Frontend::CopyData(data)) => {
-                match decode_copy_both_message(&data) {
-                    Ok(CopyBothMessage::StandbyStatusUpdate { flush_lsn, apply_lsn: _, reply_requested, .. }) => {
-                        if flush_lsn > 0 {
-                            let _ = engine.logical_slots().advance_confirmed_flush(
-                                &slot.name,
-                                flush_lsn,
-                                Some(flush_lsn),
-                            );
-                        }
-                        if reply_requested {
-                            send_keepalive(shared_io, shared, cursor_lsn, false)?;
-                            last_keepalive = pgarbor_common::time::Instant::now();
-                        }
+            Polled::Ready(Frontend::CopyData(data)) => match decode_copy_both_message(&data) {
+                Ok(CopyBothMessage::StandbyStatusUpdate { write_lsn, flush_lsn, apply_lsn, reply_requested, .. }) => {
+                    walsender.update_lsns(write_lsn, flush_lsn, apply_lsn, Some(now_pg_us()));
+                    if flush_lsn > 0 {
+                        let _ = engine.logical_slots().advance_confirmed_flush(&slot.name, flush_lsn, Some(flush_lsn));
                     }
-                    Ok(CopyBothMessage::HotStandbyFeedback { .. }) => {}
-                    Ok(_) => {}
-                    Err(err) => return Err(WireError::Pg(err)),
+                    if reply_requested {
+                        send_keepalive(shared_io, shared, cursor_lsn, false)?;
+                        last_keepalive = pgarbor_common::time::Instant::now();
+                    }
                 }
-            }
+                Ok(CopyBothMessage::HotStandbyFeedback { .. }) | Ok(_) => {}
+                Err(err) => return Err(WireError::Pg(err)),
+            },
             Polled::Ready(Frontend::CopyDone) => {
                 let mut io = shared_io.borrow_mut();
                 io.send(&Backend::CopyDone)?;
@@ -684,21 +567,28 @@ fn stream_copy_both_loop(
     Ok(())
 }
 
-fn send_keepalive(
-    shared_io: &SharedIo,
-    shared: &Shared,
-    cursor_lsn: u64,
-    reply_requested: bool,
-) -> WireResult<()> {
+fn send_keepalive(shared_io: &SharedIo, shared: &Shared, cursor_lsn: u64, reply_requested: bool) -> WireResult<()> {
     let wal_end = commit_lsn_for_seq(shared.db.engine().container().commit_seq()).max(cursor_lsn);
     let body = encode_copy_both_message(&CopyBothMessage::PrimaryKeepalive {
-        wal_end,
-        server_time_us: now_pg_us(),
-        reply_requested,
+        wal_end, server_time_us: now_pg_us(), reply_requested,
     });
     let mut io = shared_io.borrow_mut();
     io.send(&Backend::CopyData(body))?;
     io.flush()
+}
+
+fn push_rel_if_changed(
+    pending_rels: &HashMap<RelId, PgOutputRelation>,
+    rel_id: RelId,
+    encoder: &mut PgOutputEncoder,
+    frames: &mut Vec<Vec<u8>>,
+) -> Result<()> {
+    if let Some(rel) = pending_rels.get(&rel_id)
+        && let Some(rbytes) = encoder.encode_relation_if_changed(rel.clone())?
+    {
+        frames.push(rbytes);
+    }
+    Ok(())
 }
 
 fn send_commits(
@@ -710,19 +600,17 @@ fn send_commits(
     pub_filter: &PubFilter,
     commits: Vec<LogicalCommitRecord>,
     cursor_lsn: &mut u64,
+    walsender: &WalsenderGuard,
 ) -> WireResult<()> {
     if commits.is_empty() {
         return Ok(());
     }
-    let cat_snap = shared
-        .db
-        .engine()
-        .branch_head(&branch_id, db_oid)
-        .ok()
+    let cat_snap = shared.db.engine().branch_head(&branch_id, db_oid).ok()
         .and_then(|head| CatalogSnapshot::load(&head).ok());
 
     let mut io = shared_io.borrow_mut();
     let mut sent_any = false;
+    let mut last_sent_lsn = 0u64;
     for rec in commits {
         let mut pending_rels: HashMap<RelId, PgOutputRelation> = HashMap::new();
         let mut frames: Vec<Vec<u8>> = Vec::new();
@@ -730,89 +618,42 @@ fn send_commits(
 
         for ev in &rec.changes {
             match &ev.kind {
-                LogicalChangeKind::Relation(rel) => {
-                    pending_rels.insert(rel.rel_id, to_pgoutput_relation(rel));
-                }
+                LogicalChangeKind::Relation(rel) => { pending_rels.insert(rel.rel_id, to_pgoutput_relation(rel)); }
                 LogicalChangeKind::Insert { rel_id, new_tuple } => {
-                    if !pub_filter.allows(cat_snap.as_ref(), *rel_id, PubOp::Insert) {
-                        continue;
-                    }
-                    if let Some(rel) = pending_rels.get(rel_id)
-                        && let Some(rbytes) = encoder.encode_relation_if_changed(rel.clone())?
-                    {
-                        frames.push(rbytes);
-                    }
-                    let msg = PgOutputMessage::Insert {
-                        stream_xid: None,
-                        rel_id: *rel_id,
-                        new_tuple: to_pgoutput_tuple(new_tuple),
-                    };
-                    frames.push(encoder.encode(&msg)?);
+                    if !pub_filter.allows(cat_snap.as_ref(), *rel_id, PubOp::Insert) { continue; }
+                    push_rel_if_changed(&pending_rels, *rel_id, encoder, &mut frames)?;
+                    frames.push(encoder.encode(&PgOutputMessage::Insert {
+                        stream_xid: None, rel_id: *rel_id, new_tuple: to_pgoutput_tuple(new_tuple),
+                    })?);
                 }
                 LogicalChangeKind::Update { rel_id, old_key, old_tuple, new_tuple } => {
-                    if !pub_filter.allows(cat_snap.as_ref(), *rel_id, PubOp::Update) {
-                        continue;
-                    }
-                    if let Some(rel) = pending_rels.get(rel_id)
-                        && let Some(rbytes) = encoder.encode_relation_if_changed(rel.clone())?
-                    {
-                        frames.push(rbytes);
-                    }
-                    let msg = PgOutputMessage::Update {
-                        stream_xid: None,
-                        rel_id: *rel_id,
+                    if !pub_filter.allows(cat_snap.as_ref(), *rel_id, PubOp::Update) { continue; }
+                    push_rel_if_changed(&pending_rels, *rel_id, encoder, &mut frames)?;
+                    frames.push(encoder.encode(&PgOutputMessage::Update {
+                        stream_xid: None, rel_id: *rel_id,
                         old_key: old_key.as_ref().map(to_pgoutput_tuple),
                         old_tuple: old_tuple.as_ref().map(to_pgoutput_tuple),
                         new_tuple: to_pgoutput_tuple(new_tuple),
-                    };
-                    frames.push(encoder.encode(&msg)?);
+                    })?);
                 }
                 LogicalChangeKind::Delete { rel_id, old_key, old_tuple } => {
-                    if !pub_filter.allows(cat_snap.as_ref(), *rel_id, PubOp::Delete) {
-                        continue;
-                    }
-                    if let Some(rel) = pending_rels.get(rel_id)
-                        && let Some(rbytes) = encoder.encode_relation_if_changed(rel.clone())?
-                    {
-                        frames.push(rbytes);
-                    }
-                    let msg = PgOutputMessage::Delete {
-                        stream_xid: None,
-                        rel_id: *rel_id,
+                    if !pub_filter.allows(cat_snap.as_ref(), *rel_id, PubOp::Delete) { continue; }
+                    push_rel_if_changed(&pending_rels, *rel_id, encoder, &mut frames)?;
+                    frames.push(encoder.encode(&PgOutputMessage::Delete {
+                        stream_xid: None, rel_id: *rel_id,
                         old_key: old_key.as_ref().map(to_pgoutput_tuple),
                         old_tuple: old_tuple.as_ref().map(to_pgoutput_tuple),
-                    };
-                    frames.push(encoder.encode(&msg)?);
+                    })?);
                 }
                 LogicalChangeKind::Truncate { rel_ids, cascade, restart_identity } => {
-                    let allowed: Vec<Oid> = rel_ids
-                        .iter()
-                        .copied()
-                        .filter(|&id| pub_filter.allows(cat_snap.as_ref(), id, PubOp::Truncate))
-                        .collect();
-                    if allowed.is_empty() {
-                        continue;
-                    }
-                    for &id in &allowed {
-                        if let Some(rel) = pending_rels.get(&id)
-                            && let Some(rbytes) = encoder.encode_relation_if_changed(rel.clone())?
-                        {
-                            frames.push(rbytes);
-                        }
-                    }
+                    let allowed: Vec<Oid> = rel_ids.iter().copied()
+                        .filter(|&id| pub_filter.allows(cat_snap.as_ref(), id, PubOp::Truncate)).collect();
+                    if allowed.is_empty() { continue; }
+                    for &id in &allowed { push_rel_if_changed(&pending_rels, id, encoder, &mut frames)?; }
                     let mut options = 0u8;
-                    if *cascade {
-                        options |= TRUNCATE_CASCADE;
-                    }
-                    if *restart_identity {
-                        options |= TRUNCATE_RESTART_IDENTITY;
-                    }
-                    let msg = PgOutputMessage::Truncate {
-                        stream_xid: None,
-                        options,
-                        rel_ids: allowed,
-                    };
-                    frames.push(encoder.encode(&msg)?);
+                    if *cascade { options |= TRUNCATE_CASCADE; }
+                    if *restart_identity { options |= TRUNCATE_RESTART_IDENTITY; }
+                    frames.push(encoder.encode(&PgOutputMessage::Truncate { stream_xid: None, options, rel_ids: allowed })?);
                 }
                 LogicalChangeKind::Origin(_) | LogicalChangeKind::Message { .. } => {}
             }
@@ -820,37 +661,29 @@ fn send_commits(
 
         if !frames.is_empty() {
             let begin = encoder.encode(&PgOutputMessage::Begin {
-                final_lsn: rec.lsn,
-                commit_time_us: rec.commit_time_us,
-                xid,
+                final_lsn: rec.lsn, commit_time_us: rec.commit_time_us, xid,
             })?;
             let commit = encoder.encode(&PgOutputMessage::Commit {
-                flags: 0,
-                commit_lsn: rec.lsn,
-                end_lsn: rec.end_lsn,
-                commit_time_us: rec.commit_time_us,
+                flags: 0, commit_lsn: rec.lsn, end_lsn: rec.end_lsn, commit_time_us: rec.commit_time_us,
             })?;
             let server_time_us = now_pg_us();
             let push_xlog = |io: &mut ConnIo, payload: Vec<u8>| -> WireResult<()> {
                 let body = encode_copy_both_message(&CopyBothMessage::XLogData {
-                    wal_start: rec.lsn,
-                    wal_end: rec.end_lsn,
-                    server_time_us,
-                    data: payload,
+                    wal_start: rec.lsn, wal_end: rec.end_lsn, server_time_us, data: payload,
                 });
                 io.send(&Backend::CopyData(body))
             };
             push_xlog(&mut io, begin)?;
-            for frame in frames {
-                push_xlog(&mut io, frame)?;
-            }
+            for frame in frames { push_xlog(&mut io, frame)?; }
             push_xlog(&mut io, commit)?;
             sent_any = true;
+            last_sent_lsn = last_sent_lsn.max(rec.end_lsn);
         }
         *cursor_lsn = (*cursor_lsn).max(rec.end_lsn);
     }
     if sent_any {
         io.flush()?;
+        walsender.update_sent_lsn(last_sent_lsn);
     }
     Ok(())
 }

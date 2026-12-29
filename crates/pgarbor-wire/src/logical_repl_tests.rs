@@ -365,3 +365,117 @@ fn walsender_dispatches_sql_enforces_wal_level_and_uses_flush_lsn() {
     write_msg(&mut repl2, b'X', &[]);
     srv2.shutdown().expect("shutdown2");
 }
+
+#[test]
+fn walsender_registers_transitions_updates_lsns_and_unregisters_on_drop() {
+    let db = Database::in_memory().expect("db");
+    let mut cfg = ServerConfig::loopback("main");
+    cfg.command_line_gucs.push(("wal_level".into(), "logical".into()));
+    let branch_id = db.engine().branches().get(&BranchRef::name("main")).expect("main branch").id;
+    let srv = Server::start(db.clone(), cfg).expect("start");
+    let addr = srv.tcp_addr().expect("addr");
+
+    let mut sql_client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("sql");
+    let setup = sql_client
+        .simple_query("CREATE TABLE ws_t (id int primary key); CREATE PUBLICATION ws_pub FOR TABLE ws_t;")
+        .expect("setup");
+    assert!(setup.error.is_none(), "setup error: {:?}", setup.error);
+
+    let mut repl = TcpStream::connect(addr).expect("connect");
+    repl.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+    write_startup(
+        &mut repl,
+        &[
+            ("user", "postgres"),
+            ("database", "postgres"),
+            ("replication", "database"),
+            ("application_name", "ws-test-app"),
+        ],
+    );
+    let _ = read_until_ready(&mut repl);
+
+    // Sending IDENTIFY_SYSTEM guarantees run_walsender_loop has registered the guard.
+    write_query(&mut repl, "IDENTIFY_SYSTEM");
+    let _ = read_until_ready(&mut repl);
+    let rows = db.engine().walsenders().snapshot_for_branch(branch_id);
+    assert_eq!(rows.len(), 1, "expected 1 active walsender: {rows:?}");
+    let ws = &rows[0];
+    assert_eq!(ws.branch, branch_id);
+    assert_eq!(ws.usename.as_deref(), Some("postgres"));
+    assert!(ws.usesysid.is_some());
+    assert_eq!(ws.application_name, "ws-test-app");
+    assert_eq!(ws.client_addr.as_deref(), Some("127.0.0.1"));
+    assert!(ws.client_port.is_some_and(|p| p > 0));
+    assert!(ws.backend_start > 0);
+    assert_eq!(ws.state, "startup");
+    assert_eq!(ws.sync_priority, 0);
+    assert_eq!(ws.sync_state, "async");
+    assert_eq!(ws.sent_lsn, None);
+
+    write_query(&mut repl, "CREATE_REPLICATION_SLOT ws_slot LOGICAL pgoutput");
+    let slot_msgs = read_until_ready(&mut repl);
+    assert!(!slot_msgs.iter().any(|(t, _)| *t == b'E'), "create slot err: {slot_msgs:?}");
+
+    write_query(
+        &mut repl,
+        "START_REPLICATION SLOT ws_slot LOGICAL 0/0 (proto_version '1', publication_names 'ws_pub')",
+    );
+    let (cb_tag, _) = read_msg(&mut repl);
+    assert_eq!(cb_tag, b'W');
+    let streaming = db.engine().walsenders().snapshot_for_branch(branch_id);
+    assert_eq!(streaming.len(), 1);
+    assert_eq!(streaming[0].state, "streaming");
+
+    let dml = sql_client.simple_query("INSERT INTO ws_t VALUES (1)").expect("insert");
+    assert!(dml.error.is_none(), "insert err: {:?}", dml.error);
+    let mut last_end_lsn = 0u64;
+    for _ in 0..4 {
+        let (tag, body) = read_msg(&mut repl);
+        assert_eq!(tag, b'd');
+        if let CopyBothMessage::XLogData { wal_end, .. } = decode_copy_both_message(&body).expect("copyboth") {
+            last_end_lsn = last_end_lsn.max(wal_end);
+        }
+    }
+    assert!(last_end_lsn > 0);
+    let after_send = db.engine().walsenders().snapshot_for_branch(branch_id);
+    assert_eq!(after_send[0].sent_lsn, Some(last_end_lsn));
+
+    let write_lsn = last_end_lsn;
+    let flush_lsn = last_end_lsn.saturating_sub(1);
+    let replay_lsn = last_end_lsn.saturating_sub(2);
+    let status = encode_copy_both_message(&CopyBothMessage::StandbyStatusUpdate {
+        write_lsn,
+        flush_lsn,
+        apply_lsn: replay_lsn,
+        client_time_us: 0,
+        reply_requested: true,
+    });
+    write_msg(&mut repl, b'd', &status);
+    let (ktag, _) = read_msg(&mut repl);
+    assert_eq!(ktag, b'd');
+
+    let after_status = db.engine().walsenders().snapshot_for_branch(branch_id);
+    assert_eq!(after_status[0].write_lsn, Some(write_lsn));
+    assert_eq!(after_status[0].flush_lsn, Some(flush_lsn));
+    assert_eq!(after_status[0].replay_lsn, Some(replay_lsn));
+    assert!(after_status[0].reply_time.is_some());
+
+    // CopyDone returns state to "startup".
+    write_msg(&mut repl, b'c', &[]);
+    let _ = read_until_ready(&mut repl);
+    let after_done = db.engine().walsenders().snapshot_for_branch(branch_id);
+    assert_eq!(after_done.len(), 1);
+    assert_eq!(after_done[0].state, "startup");
+
+    // Disconnect unregisters the guard automatically.
+    write_msg(&mut repl, b'X', &[]);
+    drop(repl);
+    let deadline = pgarbor_common::time::Instant::now() + Duration::from_secs(2);
+    while !db.engine().walsenders().snapshot_for_branch(branch_id).is_empty() {
+        assert!(pgarbor_common::time::Instant::now() < deadline, "walsender guard was not dropped on disconnect");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let _ = sql_client.terminate();
+    srv.shutdown().expect("shutdown");
+}
