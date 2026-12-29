@@ -16,6 +16,10 @@ const POLL: Duration = Duration::from_millis(20);
 const MAX_MESSAGE: usize = 1 << 30;
 /// Cap buffered unread bytes during non-blocking polls (`dblink_is_busy` / `consume`).
 const MAX_BUFFERED_INPUT: usize = 64 * 1024 * 1024;
+/// Cap untrusted server-chosen SCRAM-SHA-256 PBKDF2 iteration count.
+const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
+/// Cap accumulated `Outcome::Rows` memory per query result.
+const MAX_RESULT_BYTES: usize = 256 * 1024 * 1024;
 
 /// Ends a wait with the error of a cancel or a timeout.
 pub(crate) type Interrupted<'a> = &'a dyn Fn() -> Result<()>;
@@ -332,7 +336,7 @@ impl Conn {
                         };
                         let salt = STANDARD.decode(s).map_err(|_| broken("malformed SCRAM message"))?;
                         let iterations: u32 = i.parse().map_err(|_| broken("malformed SCRAM message"))?;
-                        if !r.starts_with(nonce.as_str()) || iterations == 0 || iterations > 10_000_000 {
+                        if !r.starts_with(nonce.as_str()) || iterations == 0 || iterations > MAX_SCRAM_ITERATIONS {
                             return Err(broken("invalid SCRAM response"));
                         }
                         // PBKDF2 with one block, in steps a cancel can end: the server chose the count.
@@ -463,8 +467,13 @@ impl Conn {
 
     /// The next result of the query sent, `None` after the last (PG `PQgetResult`).
     pub(crate) fn result(&mut self, check: Interrupted<'_>) -> Result<Option<Outcome>> {
+        self.result_with_limit(check, MAX_RESULT_BYTES)
+    }
+
+    fn result_with_limit(&mut self, check: Interrupted<'_>, max_bytes: usize) -> Result<Option<Outcome>> {
         let mut columns = None;
         let mut rows = Vec::new();
+        let mut result_bytes: usize = 0;
         while self.busy {
             let (tag, body) = self.receive(check)?;
             let mut body = body.as_slice();
@@ -482,22 +491,40 @@ impl Conn {
                 b'D' => {
                     let count = u16::from_be_bytes(take::<2>(&mut body)?);
                     let mut row = Vec::new();
+                    let mut row_bytes = std::mem::size_of::<Vec<Option<String>>>();
                     for _ in 0..count {
                         let length = i32::from_be_bytes(take::<4>(&mut body)?);
-                        row.push(match usize::try_from(length) {
-                            Err(_) => None,
-                            Ok(n) if n <= body.len() => {
-                                let (value, rest) = body.split_at(n);
-                                body = rest;
-                                Some(String::from_utf8(value.to_vec()).map_err(|_| {
-                                    PgError::new(SqlState(*b"22021"), "invalid byte sequence for encoding \"UTF8\"")
-                                })?)
-                            }
-                            Ok(_) => return Err(broken("malformed message")),
-                        });
+                        row_bytes = row_bytes.saturating_add(std::mem::size_of::<Option<String>>());
+                        if length == -1 {
+                            row.push(None);
+                            continue;
+                        }
+                        if length < -1 {
+                            return Err(PgError::new(
+                                SqlState::PROTOCOL_VIOLATION,
+                                format!("invalid column length {length} in DataRow message"),
+                            ));
+                        }
+                        let n = length as usize;
+                        if n > body.len() {
+                            return Err(broken("malformed message"));
+                        }
+                        let (value, rest) = body.split_at(n);
+                        body = rest;
+                        row_bytes = row_bytes.saturating_add(n);
+                        row.push(Some(String::from_utf8(value.to_vec()).map_err(|_| {
+                            PgError::new(SqlState(*b"22021"), "invalid byte sequence for encoding \"UTF8\"")
+                        })?));
                     }
                     if columns.as_ref().is_none_or(|c: &Vec<Column>| c.len() != row.len()) {
                         return Err(broken("malformed message"));
+                    }
+                    result_bytes = result_bytes.saturating_add(row_bytes);
+                    if result_bytes > max_bytes {
+                        return Err(PgError::new(
+                            SqlState::PROGRAM_LIMIT_EXCEEDED,
+                            "remote query result exceeds maximum allowed size",
+                        ));
                     }
                     rows.push(row);
                 }
@@ -637,5 +664,114 @@ mod tests {
             "unexpected error: {err}"
         );
         server.join().unwrap();
+    }
+
+    fn mock_conn(server_fn: impl FnOnce(TcpStream) + Send + 'static) -> (Conn, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            server_fn(sock);
+        });
+        let target = Target {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            user: "postgres".into(),
+            password: "secret".into(),
+            dbname: "postgres".into(),
+            sslmode: "disable".into(),
+            connect_timeout: Some(Duration::from_secs(5)),
+            startup: Vec::new(),
+        };
+        let conn = Conn::connect(&target, &|| Ok(())).unwrap().expect("mock connect ok");
+        (conn, handle)
+    }
+
+    fn row_desc_one_col() -> Vec<u8> {
+        let mut b = 1u16.to_be_bytes().to_vec();
+        b.extend_from_slice(b"c\0");
+        b.extend_from_slice(&[0u8; 18]);
+        message(b'T', &b)
+    }
+
+    #[test]
+    fn rejects_excessive_scram_iterations() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).unwrap();
+            let mut sasl = 10u32.to_be_bytes().to_vec();
+            sasl.extend_from_slice(b"SCRAM-SHA-256\0\0");
+            sock.write_all(&message(b'R', &sasl)).unwrap();
+            let n = sock.read(&mut buf).unwrap();
+            let first = String::from_utf8_lossy(&buf[..n]);
+            let nonce = first.split("r=").nth(1).unwrap_or("x").trim_end_matches('\0');
+            let mut cont = 11u32.to_be_bytes().to_vec();
+            cont.extend_from_slice(format!("r={nonce}srv,s=AAAA,i={}", MAX_SCRAM_ITERATIONS + 1).as_bytes());
+            sock.write_all(&message(b'R', &cont)).unwrap();
+        });
+        let target = Target {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            user: "postgres".into(),
+            password: "secret".into(),
+            dbname: "postgres".into(),
+            sslmode: "disable".into(),
+            connect_timeout: Some(Duration::from_secs(5)),
+            startup: Vec::new(),
+        };
+        let err = match Conn::connect(&target, &|| Ok(())) {
+            Ok(Err(e)) => e,
+            _ => panic!("expected SCRAM iteration limit rejection"),
+        };
+        assert!(err.contains("invalid SCRAM response"), "unexpected error: {err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_negative_column_len_as_protocol_violation() {
+        let (mut conn, handle) = mock_conn(|mut sock| {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).unwrap();
+            sock.write_all(&message(b'R', &0u32.to_be_bytes())).unwrap();
+            sock.write_all(&message(b'Z', b"I")).unwrap();
+            let _ = sock.read(&mut buf).unwrap();
+            sock.write_all(&row_desc_one_col()).unwrap();
+            let mut d = 1u16.to_be_bytes().to_vec();
+            d.extend_from_slice(&(-2i32).to_be_bytes());
+            sock.write_all(&message(b'D', &d)).unwrap();
+            sock.write_all(&message(b'C', b"SELECT 1\0")).unwrap();
+            sock.write_all(&message(b'Z', b"I")).unwrap();
+        });
+        conn.send_query("SELECT 1", &|| Ok(())).unwrap();
+        let err = conn.result(&|| Ok(())).err().expect("expected protocol violation");
+        assert_eq!(err.sqlstate, SqlState::PROTOCOL_VIOLATION);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn bounds_outcome_rows_accumulation() {
+        let (mut conn, handle) = mock_conn(|mut sock| {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).unwrap();
+            sock.write_all(&message(b'R', &0u32.to_be_bytes())).unwrap();
+            sock.write_all(&message(b'Z', b"I")).unwrap();
+            let _ = sock.read(&mut buf).unwrap();
+            sock.write_all(&row_desc_one_col()).unwrap();
+            for _ in 0..5 {
+                let mut d = 1u16.to_be_bytes().to_vec();
+                d.extend_from_slice(&64i32.to_be_bytes());
+                d.extend_from_slice(&[b'a'; 64]);
+                sock.write_all(&message(b'D', &d)).unwrap();
+            }
+            sock.write_all(&message(b'C', b"SELECT 5\0")).unwrap();
+            sock.write_all(&message(b'Z', b"I")).unwrap();
+        });
+        conn.send_query("SELECT x", &|| Ok(())).unwrap();
+        let err = conn.result_with_limit(&|| Ok(()), 200).err().expect("expected limit exceeded");
+        assert_eq!(err.sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
+        handle.join().unwrap();
     }
 }

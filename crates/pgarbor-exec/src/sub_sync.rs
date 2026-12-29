@@ -12,7 +12,7 @@ use std::time::Duration;
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::ddl::ext_spec::ExtDdl;
 use pgarbor_catalog::ddl::subscription::{
-    check_proxy_options, conninfo_options, AlterSubscriptionPlan,
+    check_proxy_options, check_slot_name, conninfo_options, AlterSubscriptionPlan,
 };
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::context::{DateOrder, IntervalStyle};
@@ -109,6 +109,12 @@ fn parse_targets(cx: &ExecContext, sub_name: &str, conninfo: &str) -> Result<Vec
     let ports: Vec<&str> = get("port")
         .map(|p| p.split(',').collect())
         .unwrap_or_default();
+    if hosts.len() > 1 && ports.len() > 1 && hosts.len() != ports.len() {
+        return Err(connect_err(
+            sub_name,
+            &format!("could not match {} port numbers to {} hosts", ports.len(), hosts.len()),
+        ));
+    }
 
     let mut targets = Vec::with_capacity(hosts.len().max(ports.len()));
     for i in 0..hosts.len().max(ports.len()).max(1) {
@@ -203,13 +209,9 @@ fn verify_publications(cx: &ExecContext, conn: &mut Conn, publications: &[String
     Ok(())
 }
 
-fn create_remote_slot(
-    cx: &ExecContext,
-    conn: &mut Conn,
-    slot_name: &str,
-    two_phase: bool,
-    failover: bool,
-) -> Result<()> {
+fn format_create_slot_cmd(slot_name: &str, two_phase: bool, failover: bool) -> Result<String> {
+    check_slot_name(slot_name)?;
+    let qslot = quote_identifier(slot_name)?;
     let mut opts = vec!["SNAPSHOT 'nothing'"];
     if two_phase {
         opts.push("TWO_PHASE");
@@ -217,10 +219,23 @@ fn create_remote_slot(
     if failover {
         opts.push("FAILOVER");
     }
-    let cmd = format!(
-        "CREATE_REPLICATION_SLOT {slot_name} LOGICAL pgoutput ({})",
-        opts.join(", ")
-    );
+    Ok(format!("CREATE_REPLICATION_SLOT {qslot} LOGICAL pgoutput ({})", opts.join(", ")))
+}
+
+fn format_drop_slot_cmd(slot_name: &str) -> Result<String> {
+    check_slot_name(slot_name)?;
+    let qslot = quote_identifier(slot_name)?;
+    Ok(format!("DROP_REPLICATION_SLOT {qslot} WAIT"))
+}
+
+fn create_remote_slot(
+    cx: &ExecContext,
+    conn: &mut Conn,
+    slot_name: &str,
+    two_phase: bool,
+    failover: bool,
+) -> Result<()> {
+    let cmd = format_create_slot_cmd(slot_name, two_phase, failover)?;
     match conn.execute(&cmd, &|| cx.check_interrupts())? {
         Outcome::Failed(report) => Err(remote_pg_err(
             &report,
@@ -231,7 +246,7 @@ fn create_remote_slot(
 }
 
 fn drop_remote_slot(cx: &ExecContext, conn: &mut Conn, slot_name: &str) -> Result<()> {
-    let cmd = format!("DROP_REPLICATION_SLOT {slot_name} WAIT");
+    let cmd = format_drop_slot_cmd(slot_name)?;
     match conn.execute(&cmd, &|| cx.check_interrupts())? {
         Outcome::Failed(report) => Err(remote_pg_err(
             &report,
@@ -565,5 +580,52 @@ mod tests {
         assert_eq!(err.sqlstate, SqlState::CONNECTION_FAILURE);
         assert_eq!(err.message, "subscription \"sub1\" could not connect to the publisher: connection refused");
         assert_eq!(parse_pg_name_array("{a,b,c}"), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn slot_commands_validate_and_quote_and_default_slot_checked() {
+        assert_eq!(
+            format_create_slot_cmd("my_slot", true, false).unwrap(),
+            "CREATE_REPLICATION_SLOT my_slot LOGICAL pgoutput (SNAPSHOT 'nothing', TWO_PHASE)"
+        );
+        assert_eq!(
+            format_create_slot_cmd("1slot", false, false).unwrap(),
+            "CREATE_REPLICATION_SLOT \"1slot\" LOGICAL pgoutput (SNAPSHOT 'nothing')"
+        );
+        assert_eq!(format_drop_slot_cmd("my_slot").unwrap(), "DROP_REPLICATION_SLOT my_slot WAIT");
+        for bad in ["s; DROP TABLE x; --", "Upper", "", "a-b"] {
+            assert_eq!(format_create_slot_cmd(bad, false, false).unwrap_err().sqlstate, SqlState(*b"42602"));
+            assert_eq!(format_drop_slot_cmd(bad).unwrap_err().sqlstate, SqlState(*b"42602"));
+        }
+
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
+        let err = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            t.prepare_create_subscription("s; DROP TABLE x; --", "dbname=x", &["p".into()], &[]).map(|_| ())
+        })
+        .unwrap_err();
+        assert_eq!(err.sqlstate, SqlState(*b"42602"));
+    }
+
+    #[test]
+    fn parse_targets_rejects_mismatched_host_and_port_lists() {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
+        let rng = std::cell::Cell::new(1u128);
+        let mut txn = crate::memtxn::MemTxn::new();
+        let se = crate::context::SessionEnv::new(
+            env,
+            pgarbor_types::context::IoConfig::default(),
+            &crate::context::NoGuc,
+            &crate::context::NoServices,
+            &rng,
+            0,
+            0,
+        );
+        let cx = ExecContext::new(&mut txn, se);
+        let err = parse_targets(&cx, "s1", "host=h1,h2,h3 port=5432,5433").err().expect("mismatch error");
+        assert_eq!(err.sqlstate, SqlState::CONNECTION_FAILURE);
+        assert!(err.message.contains("could not match 2 port numbers to 3 hosts"), "got: {}", err.message);
+        assert_eq!(parse_targets(&cx, "s1", "host=h1,h2 port=5432").unwrap().len(), 2);
+        assert_eq!(parse_targets(&cx, "s1", "host=h1 port=5432,5433").unwrap().len(), 2);
+        assert_eq!(parse_targets(&cx, "s1", "host=h1,h2 port=5432,5433").unwrap().len(), 2);
     }
 }
