@@ -418,7 +418,6 @@ fn insert_ordered(buckets: &mut Vec<(u32, BTreeSet<u32>)>, level: u32, iter: imp
 
 struct NameCollector<'a, 'c> {
     st: &'a PlannerState<'c>,
-    skip_append_rels: HashSet<*const PlanNode>,
     root_level: u32,
     root_entries: BTreeSet<u32>,
     primary: Vec<(u32, BTreeSet<u32>)>,
@@ -456,9 +455,6 @@ impl<'a, 'c> NameCollector<'a, 'c> {
     }
 
     fn walk(&mut self, node: &PlanNode, bucket: Bucket) {
-        if let Some(app_ptr) = crate::parallel::will_push_partial_agg_into_append(self.st, node) {
-            self.skip_append_rels.insert(app_ptr);
-        }
         if let NodeKind::BindCtes(b) = &node.kind {
             self.pending_ctes.extend(b.binds.iter().map(|bind| bind.cte_id));
         }
@@ -480,11 +476,7 @@ impl<'a, 'c> NameCollector<'a, 'c> {
         let shown: Vec<u32> = match &node.kind {
             NodeKind::Append(a) => {
                 if !a.rels.is_empty() {
-                    if self.skip_append_rels.contains(&std::ptr::from_ref(node)) {
-                        Vec::new()
-                    } else {
-                        a.rels.clone()
-                    }
+                    a.rels.clone()
                 } else if let Some(parent) = intermediate_append_parent(&self.st.append_rels, node) {
                     vec![parent]
                 } else {
@@ -590,7 +582,6 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
     let (root_entries, primary, union_all_primary, deferred, cte_entries, subplan_entries) = {
         let mut collector = NameCollector {
             st,
-            skip_append_rels: HashSet::new(),
             root_level,
             root_entries: BTreeSet::new(),
             primary: Vec::new(),
@@ -1009,12 +1000,15 @@ mod tests {
             })),
             Vec::new(),
         );
+        crate::optimizer::parallel_append_agg::push(&st, &mut gather);
         super::name_ranges(&mut st, &mut gather);
         let super::NodeKind::Gather(g) = &gather.kind else { unreachable!() };
-        let super::NodeKind::Aggregate(a) = &g.input.kind else { unreachable!() };
-        let super::NodeKind::Append(app) = &a.input.kind else { unreachable!() };
-        let super::NodeKind::SeqScan(q1) = &app.children[0].kind else { unreachable!() };
-        let super::NodeKind::SeqScan(q2) = &app.children[1].kind else { unreachable!() };
+        let super::NodeKind::Append(app) = &g.input.kind else { unreachable!() };
+        assert!(app.rels.is_empty());
+        let super::NodeKind::Aggregate(a1) = &app.children[0].kind else { unreachable!() };
+        let super::NodeKind::Aggregate(a2) = &app.children[1].kind else { unreachable!() };
+        let super::NodeKind::SeqScan(q1) = &a1.input.kind else { unreachable!() };
+        let super::NodeKind::SeqScan(q2) = &a2.input.kind else { unreachable!() };
         assert_eq!(q1.table.alias, "pagg_tab_para");
         assert_eq!(q2.table.alias, "pagg_tab_para_1");
     }
