@@ -91,6 +91,17 @@ pub enum Outcome {
 
 /// Run the startup phase (module docs).
 pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireResult<Outcome> {
+    negotiate_with_gss(io, shared, deadline, false)
+}
+
+/// Run the startup phase preserving whether `GSSENCRequest` was already answered during
+/// optional TLS negotiation.
+pub(crate) fn negotiate_with_gss(
+    io: &mut ConnIo,
+    shared: &Shared,
+    deadline: Instant,
+    already_saw_gss: bool,
+) -> WireResult<Outcome> {
     let mut saw_ssl = matches!(io.reader.stream(), crate::transport::Stream::Tls { .. });
     let tls_ok = match shared.config.tls {
         TlsPolicy::Required => saw_ssl,
@@ -100,14 +111,14 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
     if !tls_ok {
         return Err(WireError::Closed);
     }
-    let mut saw_gss = saw_ssl;
+    let mut saw_gss = saw_ssl || already_saw_gss;
 
     for _ in 0..3 {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return send_fatal(io, authentication_timeout());
         }
-        let body = match io.poll_startup(Some(remaining)) {
+        let body = match io.poll_startup_deadline(deadline) {
             Ok(Polled::Ready(body)) => body,
             Ok(Polled::Eof) => return Ok(Outcome::Dropped),
             Ok(Polled::TimedOut) => return send_fatal(io, authentication_timeout()),

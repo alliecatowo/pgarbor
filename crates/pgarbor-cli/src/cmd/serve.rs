@@ -388,8 +388,29 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     } else {
         None
     };
+    struct SighupReloadGuard(bool);
+    impl Drop for SighupReloadGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                crate::signals::set_sighup_reload(false);
+            }
+        }
+    }
+    let reload_handle = server.config().hba.is_some().then(|| server.handle());
+    let _sighup_guard = SighupReloadGuard(reload_handle.is_some());
+    if reload_handle.is_some() {
+        crate::signals::set_sighup_reload(true);
+    }
     let closing = std::cell::Cell::new(0);
     let waited = server.wait_for(&|| {
+        if let Some(ref handle) = reload_handle
+            && crate::signals::take_reload_request()
+        {
+            match handle.reload_hba() {
+                Ok(()) => eprintln!("pgarbor: reloaded pg_hba.conf"),
+                Err(err) => eprintln!("pgarbor: failed to reload pg_hba.conf: {err}"),
+            }
+        }
         let stop = crate::signals::shutdown_requested();
         if stop { closing.set(server.connection_count()); }
         stop

@@ -27,7 +27,7 @@
 //! streams instead of accumulating. Write errors (`BrokenPipe`, `ConnectionReset`) are returned as
 //! `WireError::Io`.
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pgarbor::CancelToken;
 use pgarbor_common::{PgError, SqlState};
@@ -125,9 +125,29 @@ impl FrameReader {
         Ok(())
     }
 
+    /// Prepend already-read bytes ahead of future socket reads (used when optional TLS
+    /// negotiation consumed a partial header that turned out to be plaintext).
+    pub fn prepend(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let available = self.end.saturating_sub(self.pos);
+        let needed = bytes.len().saturating_add(available);
+        if self.buf.len() < needed {
+            self.buf.resize(needed.max(READ_CHUNK_BYTES), 0);
+        }
+        if available > 0 {
+            self.buf.copy_within(self.pos..self.end, bytes.len());
+        }
+        self.buf[..bytes.len()].copy_from_slice(bytes);
+        self.pos = 0;
+        self.end = needed;
+    }
+
     fn read_more(
         &mut self,
         timeout: Option<Duration>,
+        deadline: Option<Instant>,
         eof_message: &'static str,
         max_buf: usize,
         too_large_message: &'static str,
@@ -153,8 +173,24 @@ impl FrameReader {
         if self.end >= self.buf.len() {
             return Err(WireError::fatal(PgError::new(SqlState::PROTOCOL_VIOLATION, too_large_message)));
         }
-        self.set_read_timeout_cached(timeout)?;
         loop {
+            let effective_timeout = match (timeout, deadline) {
+                (_, Some(dl)) => {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Ok(ReadChunk::TimedOut);
+                    }
+                    Some(timeout.map_or(rem, |t| t.min(rem)))
+                }
+                (Some(t), None) => {
+                    if t.is_zero() {
+                        return Ok(ReadChunk::TimedOut);
+                    }
+                    Some(t)
+                }
+                (None, None) => None,
+            };
+            self.set_read_timeout_cached(effective_timeout)?;
             match self.stream.read(&mut self.buf[self.end..]) {
                 Ok(0) => {
                     if self.pos == self.end {
@@ -187,6 +223,16 @@ impl FrameReader {
     /// is buffered else `Io(UnexpectedEof)`. A timeout error returns `TimedOut`.}
     /// The timeout applies per `read` call, which is sufficient for idle polling.
     pub fn poll_frame(&mut self, timeout: Option<Duration>) -> WireResult<Polled<Frame>> {
+        self.poll_frame_inner(timeout, None)
+    }
+
+    /// Wait until absolute `deadline` for one complete tagged frame so trickling bytes
+    /// cannot reset the socket timeout indefinitely.
+    pub fn poll_frame_deadline(&mut self, deadline: Instant) -> WireResult<Polled<Frame>> {
+        self.poll_frame_inner(None, Some(deadline))
+    }
+
+    fn poll_frame_inner(&mut self, timeout: Option<Duration>, deadline: Option<Instant>) -> WireResult<Polled<Frame>> {
         loop {
             let available = self.end.saturating_sub(self.pos);
             if available >= 5 {
@@ -210,7 +256,7 @@ impl FrameReader {
                 }
             }
             let max_buf = self.max_body.saturating_add(5);
-            match self.read_more(timeout, "unexpected EOF while reading message", max_buf, "invalid message length")? {
+            match self.read_more(timeout, deadline, "unexpected EOF while reading message", max_buf, "invalid message length")? {
                 ReadChunk::Data => {}
                 ReadChunk::TimedOut => return Ok(Polled::TimedOut),
                 ReadChunk::Eof => return Ok(Polled::Eof),
@@ -221,6 +267,16 @@ impl FrameReader {
     /// Like [`FrameReader::poll_frame`] for the untagged first packet; returns the bytes after the
     /// length field. `max_len` is `MAX_STARTUP_PACKET_LEN`.
     pub fn poll_startup(&mut self, timeout: Option<Duration>, max_len: usize) -> WireResult<Polled<Vec<u8>>> {
+        let deadline = timeout.and_then(|t| Instant::now().checked_add(t));
+        self.poll_startup_inner(timeout, deadline, max_len)
+    }
+
+    /// Like [`FrameReader::poll_startup`], bounded by an absolute `deadline`.
+    pub fn poll_startup_deadline(&mut self, deadline: Instant, max_len: usize) -> WireResult<Polled<Vec<u8>>> {
+        self.poll_startup_inner(None, Some(deadline), max_len)
+    }
+
+    fn poll_startup_inner(&mut self, timeout: Option<Duration>, deadline: Option<Instant>, max_len: usize) -> WireResult<Polled<Vec<u8>>> {
         loop {
             let available = self.end.saturating_sub(self.pos);
             if available >= 4 {
@@ -239,7 +295,7 @@ impl FrameReader {
                     return Ok(Polled::Ready(body));
                 }
             }
-            match self.read_more(timeout, "unexpected EOF while reading startup packet", max_len, "invalid length of startup packet")? {
+            match self.read_more(timeout, deadline, "unexpected EOF while reading startup packet", max_len, "invalid length of startup packet")? {
                 ReadChunk::Data => {}
                 ReadChunk::TimedOut => return Ok(Polled::TimedOut),
                 ReadChunk::Eof => return Ok(Polled::Eof),
@@ -519,5 +575,66 @@ mod tests {
         );
         assert!(!reader.has_buffered_data());
         writer.join().expect("join writer");
+    }
+
+    #[test]
+    fn expired_deadline_times_out_immediately() {
+        let (stream, _peer) = connected();
+        let mut reader = FrameReader::new(stream, 1024);
+        let past = Instant::now() - Duration::from_secs(1);
+        assert_eq!(reader.poll_startup_deadline(past, 64).expect("startup"), Polled::TimedOut);
+        assert_eq!(reader.poll_frame_deadline(past).expect("frame"), Polled::TimedOut);
+    }
+
+    #[test]
+    fn startup_absolute_deadline_rejects_slow_byte_trickle() {
+        let (stream, mut peer) = connected();
+        let mut reader = FrameReader::new(stream, 1024);
+        let writer = thread::spawn(move || {
+            let pkt = b"\0\0\0\x10\0\x03\0\0user\0a\0\0";
+            for b in pkt {
+                if peer.write_all(&[*b]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(90);
+        assert_eq!(reader.poll_startup_deadline(deadline, 1024).expect("poll"), Polled::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(300), "trickle extended deadline: {:?}", start.elapsed());
+        let _ = writer.join();
+    }
+
+    #[test]
+    fn frame_absolute_deadline_rejects_slow_byte_trickle() {
+        let (stream, mut peer) = connected();
+        let mut reader = FrameReader::new(stream, 1024);
+        let writer = thread::spawn(move || {
+            let pkt = b"p\0\0\0\x0csecret\0\0";
+            for b in pkt {
+                if peer.write_all(&[*b]).is_err() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(90);
+        assert_eq!(reader.poll_frame_deadline(deadline).expect("poll"), Polled::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(300), "trickle extended deadline: {:?}", start.elapsed());
+        let _ = writer.join();
+    }
+
+    #[test]
+    fn prepend_preserves_prefetched_header_bytes() {
+        let (stream, mut peer) = connected();
+        let mut reader = FrameReader::new(stream, 1024);
+        reader.prepend(b"\0\0\0\x08");
+        peer.write_all(b"\x04\xd2\x16\x2f").expect("write tail");
+        assert_eq!(
+            reader.poll_startup_deadline(Instant::now() + Duration::from_secs(1), 64).expect("startup"),
+            Polled::Ready(vec![4, 210, 22, 47])
+        );
     }
 }

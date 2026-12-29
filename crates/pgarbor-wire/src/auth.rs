@@ -323,8 +323,10 @@ fn send_fatal<T>(io: &mut ConnIo, err: PgError) -> WireResult<T> {
 }
 
 fn read_password(io: &mut ConnIo, deadline: std::time::Instant) -> WireResult<Vec<u8>> {
-    let timeout = deadline.checked_duration_since(std::time::Instant::now()).unwrap_or_default();
-    match io.poll_raw(Some(timeout))? {
+    if deadline.saturating_duration_since(std::time::Instant::now()).is_zero() {
+        return Err(WireError::fatal(PgError::new(SqlState::QUERY_CANCELED, "canceling authentication due to timeout")));
+    }
+    match io.poll_raw_deadline(deadline)? {
         Polled::TimedOut => Err(WireError::fatal(PgError::new(SqlState::QUERY_CANCELED, "canceling authentication due to timeout"))),
         Polled::Eof => Err(WireError::Closed),
         Polled::Ready(Frame { tag: b'p', body }) => Ok(body),
@@ -366,5 +368,18 @@ mod tests {
         assert_eq!(choose_method(AuthPolicy::Trust, None, &remote, "u", "d").unwrap(), AuthMethod::Trust);
         let e_tls = choose_method_with_tls(AuthPolicy::Auto, None, &remote, "u", "d", true).unwrap_err();
         assert!(e_tls.message.contains("SSL encryption"), "got: {}", e_tls.message);
+    }
+
+    #[test]
+    fn read_password_with_expired_deadline_times_out_immediately() {
+        let (server, _client) = crate::transport::scripted(Vec::new());
+        let cfg = crate::config::ServerConfig::loopback("main");
+        let mut io = ConnIo::new(server, 1, &cfg).expect("conn_io");
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let err = read_password(&mut io, past).unwrap_err();
+        match err {
+            WireError::Pg(pg) => assert_eq!(pg.sqlstate.code(), "57014"),
+            other => panic!("expected 57014 timeout error, got {other:?}"),
+        }
     }
 }

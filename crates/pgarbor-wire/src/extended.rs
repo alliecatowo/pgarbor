@@ -91,9 +91,11 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
             }
         }
         Frontend::Execute { portal, max_rows } => {
+            let before_head = crate::logical_repl::capture_before_head(ctx.shared, session);
             let output = match session.execute(&portal, if max_rows <= 0 { 0 } else { max_rows as u32 }) {
                 Ok(v) => v, Err(e) => return report_error(ctx, session, e),
             };
+            crate::logical_repl::after_sql_statement(ctx.shared, session, before_head, "");
             let codec = session.text_codec()?;
             if !output.param_status.is_empty() {
                 ctx.reporter.note_all(&output.param_status);
@@ -365,5 +367,39 @@ mod tests {
         assert!(!frames.iter().any(|(t, _)| *t == b'S'), "no stranded ParameterStatus expected: {frames:?}");
         let row = frames.iter().find(|(t, _)| *t == b'D').expect("show row");
         assert!(row.1.ends_with(b"before_sync_err"), "expected reverted app name: {:?}", row.1);
+    }
+
+    #[test]
+    fn execute_commit_triggers_on_commit_before_sync() {
+        use std::cell::RefCell;
+        use std::net::{TcpListener, TcpStream};
+        use std::rc::Rc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let seen = Arc::new(AtomicU64::new(0));
+        let seen_cb = Arc::clone(&seen);
+        let db = pgarbor::Database::in_memory().expect("db");
+        let mut cfg = crate::config::ServerConfig::loopback("main");
+        cfg.on_commit = Some(Arc::new(move |seq| {
+            seen_cb.store(seq, Ordering::SeqCst);
+        }));
+        let shared = crate::shared::Shared::new(db.clone(), cfg.clone());
+        let mut session = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        server.set_read_timeout(Some(Duration::from_secs(2))).ok();
+        let io = Rc::new(RefCell::new(crate::conn_io::ConnIo::new(crate::transport::Stream::Tcp(server), 1, &cfg).expect("conn_io")));
+        let mut ctx = SessionCtx::new(io, &shared, &[]);
+
+        for sql in ["BEGIN", "CREATE TABLE ext_commit_t (id int)", "COMMIT"] {
+            handle(&mut ctx, &mut session, Frontend::Parse { name: String::new(), query: sql.into(), param_oids: vec![] }).expect("parse");
+            handle(&mut ctx, &mut session, Frontend::Bind { portal: String::new(), statement: String::new(), param_formats: vec![], params: vec![], result_formats: vec![] }).expect("bind");
+            handle(&mut ctx, &mut session, Frontend::Execute { portal: String::new(), max_rows: 0 }).expect("execute");
+        }
+        assert!(seen.load(Ordering::SeqCst) > 0, "COMMIT via Execute must notify on_commit before Sync");
     }
 }

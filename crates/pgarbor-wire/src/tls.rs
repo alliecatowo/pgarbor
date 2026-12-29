@@ -175,7 +175,18 @@ impl ServerConfig {
     pub fn enable_optional_tls(
         &mut self, cert: &Path, key: &Path, minimum: &str, ca: Option<&Path>,
     ) -> Result<()> {
-        let trust = ca.map(|ca| ClientTrust { policy: ClientMode::PerRule, ca, crl: None });
+        self.enable_optional_tls_with_crl(cert, key, minimum, ca, None)
+    }
+
+    /// Enable optional TLS on TCP listeners with an optional client CA and CRL.
+    /// Plaintext TCP connections continue to be accepted unless an HBA rule requires `hostssl`.
+    pub fn enable_optional_tls_with_crl(
+        &mut self, cert: &Path, key: &Path, minimum: &str, ca: Option<&Path>, crl: Option<&Path>,
+    ) -> Result<()> {
+        if crl.is_some() && ca.is_none() {
+            return Err(invalid("ssl_crl_file requires ssl_ca_file"));
+        }
+        let trust = ca.map(|ca| ClientTrust { policy: ClientMode::PerRule, ca, crl });
         self.configure_tls_with_policy(TlsPolicy::Optional, cert, key, minimum, trust)
     }
 
@@ -341,6 +352,27 @@ struct Handshake {
     deadline: Instant,
 }
 
+/// Outcome of TLS negotiation prior to startup packet parsing.
+pub(crate) struct AcceptedTls {
+    pub(crate) stream: Stream,
+    /// True when `GSSENCRequest` was already answered with `N` during TLS negotiation.
+    pub(crate) saw_gss: bool,
+    /// Any plaintext startup bytes already consumed while inspecting a split header.
+    pub(crate) prefetched: Vec<u8>,
+}
+
+enum OptionalHeader {
+    DirectTls,
+    SslRequest { consumed: bool },
+    GssEncRequest { consumed: bool },
+    Plaintext(Vec<u8>),
+}
+
+fn clear_timeouts(socket: &TcpStream) {
+    let _ = socket.set_read_timeout(None);
+    let _ = socket.set_write_timeout(None);
+}
+
 impl Handshake {
     fn remaining(&self) -> io::Result<std::time::Duration> {
         self.deadline.checked_duration_since(Instant::now())
@@ -356,28 +388,44 @@ impl Handshake {
         Ok(u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]))
     }
 
-    /// Peek up to 8 bytes for Optional TLS negotiation without misclassifying a split
-    /// 8-byte `SSLRequest` or `GSSENCRequest` TCP segment as plaintext.
-    fn peek_header(&mut self) -> io::Result<([u8; 8], usize)> {
+    /// Inspect the leading bytes for Optional TLS negotiation without busy-spinning on
+    /// split 4-byte or 8-byte TCP segments.
+    fn inspect_optional_header(&mut self) -> io::Result<OptionalHeader> {
         let prefix = 8u32.to_be_bytes();
         let mut buf = [0u8; 8];
-        let mut yields = 0u32;
-        loop {
-            self.socket.set_read_timeout(Some(self.remaining()?))?;
-            let n = self.socket.peek(&mut buf)?;
-            if n == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
+        self.socket.set_read_timeout(Some(self.remaining()?))?;
+        let n = self.socket.peek(&mut buf)?;
+        if n == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        if buf[0] == 0x16 {
+            return Ok(OptionalHeader::DirectTls);
+        }
+        if buf[..n.min(4)] != prefix[..n.min(4)] {
+            return Ok(OptionalHeader::Plaintext(Vec::new()));
+        }
+        let consumed = if n == 8 {
+            false
+        } else {
+            // A partial prefix of `00 00 00 08` arrived; block in the kernel via read_exact
+            // bounded by `self.deadline` instead of spinning on MSG_PEEK.
+            self.read_exact(&mut buf[..4])?;
+            if buf[..4] != prefix {
+                return Ok(OptionalHeader::Plaintext(buf[..4].to_vec()));
             }
-            if buf[0] == 0x16 || n == 8 || buf[..n.min(4)] != prefix[..n.min(4)] {
-                return Ok((buf, n));
+            self.read_exact(&mut buf[4..8])?;
+            true
+        };
+        if buf[..4] == prefix {
+            let code = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
+            if code == SSL_REQUEST_CODE {
+                return Ok(OptionalHeader::SslRequest { consumed });
             }
-            if yields < 8 {
-                yields += 1;
-                std::thread::yield_now();
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(1).min(self.remaining()?));
+            if code == GSSENC_REQUEST_CODE {
+                return Ok(OptionalHeader::GssEncRequest { consumed });
             }
         }
+        Ok(OptionalHeader::Plaintext(if consumed { buf.to_vec() } else { Vec::new() }))
     }
 }
 
@@ -395,10 +443,12 @@ impl Write for Handshake {
     fn flush(&mut self) -> io::Result<()> { self.socket.flush() }
 }
 
-pub(crate) fn accept(stream: Stream, config: &ServerConfig, deadline: Instant) -> io::Result<Stream> {
-    if config.tls == TlsPolicy::Disabled { return Ok(stream); }
+pub(crate) fn accept(stream: Stream, config: &ServerConfig, deadline: Instant) -> io::Result<AcceptedTls> {
+    if config.tls == TlsPolicy::Disabled {
+        return Ok(AcceptedTls { stream, saw_gss: false, prefetched: Vec::new() });
+    }
     if config.tls == TlsPolicy::Optional && !matches!(stream, Stream::Tcp(_)) {
-        return Ok(stream);
+        return Ok(AcceptedTls { stream, saw_gss: false, prefetched: Vec::new() });
     }
     let (Stream::Tcp(socket), Some(identity)) = (stream, &config.tls_identity) else {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -406,53 +456,68 @@ pub(crate) fn accept(stream: Stream, config: &ServerConfig, deadline: Instant) -
     let mut transport = Handshake { socket, deadline };
     transport.socket.set_read_timeout(Some(transport.remaining()?))?;
     if config.tls == TlsPolicy::Optional {
-        let (head, n) = transport.peek_header()?;
-        let direct = head[0] == 0x16;
-        let upgraded = if direct {
-            true
-        } else if n == 8 && head[..4] == 8u32.to_be_bytes() {
-            let code = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
-            if code == SSL_REQUEST_CODE {
-                let _ = transport.request()?;
-                transport.write_all(b"S")?;
-                true
-            } else if code == GSSENC_REQUEST_CODE {
-                let _ = transport.request()?;
-                transport.write_all(b"N")?;
-                let (next, m) = transport.peek_header()?;
-                if m == 8 && next[..4] == 8u32.to_be_bytes()
-                    && u32::from_be_bytes([next[4], next[5], next[6], next[7]]) == SSL_REQUEST_CODE
-                {
-                    let _ = transport.request()?;
+        let mut saw_gss = false;
+        let (direct, upgraded, prefetched) = loop {
+            match transport.inspect_optional_header()? {
+                OptionalHeader::DirectTls => break (true, true, Vec::new()),
+                OptionalHeader::SslRequest { consumed } => {
+                    if !consumed {
+                        let _ = transport.request()?;
+                    }
                     transport.write_all(b"S")?;
-                    true
-                } else {
-                    false
+                    break (false, true, Vec::new());
                 }
-            } else {
-                false
+                OptionalHeader::GssEncRequest { consumed } => {
+                    if saw_gss {
+                        // Let startup_flow see the duplicate GSSENCRequest and return FATAL 08P01.
+                        let bytes = if consumed {
+                            let mut pkt = [0u8; 8];
+                            pkt[..4].copy_from_slice(&8u32.to_be_bytes());
+                            pkt[4..8].copy_from_slice(&GSSENC_REQUEST_CODE.to_be_bytes());
+                            pkt.to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        break (false, false, bytes);
+                    }
+                    if !consumed {
+                        let _ = transport.request()?;
+                    }
+                    transport.write_all(b"N")?;
+                    saw_gss = true;
+                }
+                OptionalHeader::Plaintext(bytes) => break (false, false, bytes),
             }
-        } else {
-            false
         };
         if !upgraded {
-            return Ok(Stream::Tcp(transport.socket));
+            clear_timeouts(&transport.socket);
+            return Ok(AcceptedTls {
+                stream: Stream::Tcp(transport.socket),
+                saw_gss,
+                prefetched,
+            });
         }
         let mut session = rustls::ServerConnection::new(identity.config.clone()).map_err(io::Error::other)?;
         session.complete_io(&mut transport)?;
         if session.is_handshaking() || (direct && session.alpn_protocol() != Some(b"postgresql")) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        transport.socket.set_write_timeout(Some(transport.remaining()?))?;
-        return Ok(Stream::Tls { socket: transport.socket, state: Arc::new(Mutex::new(session)) });
+        clear_timeouts(&transport.socket);
+        return Ok(AcceptedTls {
+            stream: Stream::Tls { socket: transport.socket, state: Arc::new(Mutex::new(session)) },
+            saw_gss,
+            prefetched: Vec::new(),
+        });
     }
     let mut first = [0];
     if transport.socket.peek(&mut first)? == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
     let direct = first[0] == 0x16;
+    let mut saw_gss = false;
     if !direct {
         let mut request = transport.request()?;
         if request == GSSENC_REQUEST_CODE {
             transport.write_all(b"N")?;
+            saw_gss = true;
             request = transport.request()?;
         }
         if request != SSL_REQUEST_CODE { return Err(io::ErrorKind::InvalidData.into()); }
@@ -463,6 +528,102 @@ pub(crate) fn accept(stream: Stream, config: &ServerConfig, deadline: Instant) -
     if session.is_handshaking() || (direct && session.alpn_protocol() != Some(b"postgresql")) {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    transport.socket.set_write_timeout(Some(transport.remaining()?))?;
-    Ok(Stream::Tls { socket: transport.socket, state: Arc::new(Mutex::new(session)) })
+    clear_timeouts(&transport.socket);
+    Ok(AcceptedTls {
+        stream: Stream::Tls { socket: transport.socket, state: Arc::new(Mutex::new(session)) },
+        saw_gss,
+        prefetched: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    fn make_optional_tls_config() -> (tempfile::TempDir, ServerConfig) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("self-signed");
+        let cert_path = dir.path().join("server.crt");
+        let key_path = dir.path().join("server.key");
+        std::fs::write(&cert_path, cert.cert.pem()).expect("write cert");
+        std::fs::write(&key_path, cert.key_pair.serialize_pem()).expect("write key");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).expect("chmod key");
+        }
+        let mut cfg = ServerConfig::loopback("main");
+        cfg.enable_optional_tls(&cert_path, &key_path, "TLSv1.2", None).expect("optional tls");
+        (dir, cfg)
+    }
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        (server, client)
+    }
+
+    #[test]
+    fn enable_optional_tls_with_crl_requires_ca() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("self-signed");
+        let cert_path = dir.path().join("server.crt");
+        let key_path = dir.path().join("server.key");
+        let crl_path = dir.path().join("crl.pem");
+        std::fs::write(&cert_path, cert.cert.pem()).expect("write cert");
+        std::fs::write(&key_path, cert.key_pair.serialize_pem()).expect("write key");
+        std::fs::write(&crl_path, "").expect("write crl");
+        let mut cfg = ServerConfig::loopback("main");
+        let err = cfg
+            .enable_optional_tls_with_crl(&cert_path, &key_path, "TLSv1.2", None, Some(&crl_path))
+            .expect_err("crl without ca must fail");
+        assert_eq!(err.sqlstate.code(), "22023");
+    }
+
+    #[test]
+    fn optional_tls_split_gss_clears_timeouts_and_rejects_duplicate_gss() {
+        let (_dir, cfg) = make_optional_tls_config();
+        let (server, mut client) = tcp_pair();
+        client.set_read_timeout(Some(Duration::from_secs(2))).expect("client timeout");
+        let writer = std::thread::spawn(move || {
+            let mut gss = [0u8; 8];
+            gss[..4].copy_from_slice(&8u32.to_be_bytes());
+            gss[4..8].copy_from_slice(&GSSENC_REQUEST_CODE.to_be_bytes());
+            // Split the first GSSENCRequest across two segments to exercise partial-header handling.
+            client.write_all(&gss[..4]).expect("gss part 1");
+            std::thread::sleep(Duration::from_millis(20));
+            client.write_all(&gss[4..]).expect("gss part 2");
+            let mut answer = [0u8; 1];
+            client.read_exact(&mut answer).expect("read gss answer");
+            assert_eq!(answer, [b'N']);
+            // Send a duplicate GSSENCRequest.
+            client.write_all(&gss).expect("dup gss");
+            client
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let accepted = accept(Stream::Tcp(server), &cfg, deadline).expect("tls accept");
+        assert!(accepted.saw_gss, "accepted must report saw_gss=true");
+        let Stream::Tcp(ref sock) = accepted.stream else {
+            panic!("expected plaintext TCP fallback");
+        };
+        assert_eq!(sock.read_timeout().expect("read_timeout"), None);
+        assert_eq!(sock.write_timeout().expect("write_timeout"), None);
+
+        let db = pgarbor::Database::in_memory().expect("db");
+        let shared = crate::shared::Shared::new(db, cfg.clone());
+        let mut io = crate::conn_io::ConnIo::new(accepted.stream, 1, &cfg).expect("conn_io");
+        io.reader.prepend(&accepted.prefetched);
+        let err = crate::startup_flow::negotiate_with_gss(&mut io, &shared, deadline, accepted.saw_gss)
+            .expect_err("duplicate GSSENCRequest must be rejected");
+        match err {
+            crate::error::WireError::Pg(pg) => assert_eq!(pg.sqlstate.code(), "08P01"),
+            other => panic!("expected 08P01, got {other:?}"),
+        }
+        let _ = writer.join().expect("join writer");
+    }
 }
