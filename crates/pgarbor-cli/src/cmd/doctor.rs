@@ -419,6 +419,13 @@ fn wal_check(path: &Path) -> DoctorCheck {
             format!("micro-WAL \"{}\" present; skipped validation while database is locked", wal_path.display()),
             Some("stop the process holding the database lock before inspecting the micro-WAL"),
         ),
+        Err(e) if e.sqlstate.as_deref() == Some(pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE.code())
+            && e.message.contains("un-checkpointed frame") => check(
+            "wal",
+            "warn",
+            format!("micro-WAL \"{}\" present: {}", wal_path.display(), e.message),
+            Some("open the database writable (without --read-only) to replay and checkpoint pending micro-WAL frames"),
+        ),
         Err(e) => check(
             "wal",
             "fail",

@@ -12,8 +12,6 @@ use std::rc::Rc;
 
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
-use pgarbor_types::cast::CastStep;
-use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{Datum, TypeId};
 
 use super::costsize::{cost_agg, cost_group, gather_merge_cost, get_parallel_divisor, AggClauseCosts, QualCost};
@@ -1092,34 +1090,8 @@ fn distinct_hashable(st: &PlannerState, keys: &[BoundExpr]) -> Result<bool> {
     Ok(hashable)
 }
 
-fn func_is_volatile(st: &PlannerState, proc: Oid) -> bool {
-    st.ctx.env.snapshot().function(proc).is_some_and(|f| f.volatility == pgarbor_catalog::model::FuncVolatility::Volatile)
-}
-
-fn cast_is_volatile(st: &PlannerState, steps: &[CastStep]) -> bool {
-    steps.iter().any(|step| match step {
-        CastStep::Func { proc, .. } => func_is_volatile(st, *proc),
-        CastStep::ArrayCoerce { elem_plan } => cast_is_volatile(st, &elem_plan.steps),
-        _ => false,
-    })
-}
-
-/// Reject volatile expressions from partial DISTINCT workers even if marked parallel-safe.
-fn expr_contains_volatile(st: &PlannerState, e: &BoundExpr) -> bool {
-    e.any(&mut |x| match &x.kind {
-        ExprKind::FuncCall(f) => f.volatility == Volatility::Volatile || func_is_volatile(st, f.func),
-        ExprKind::Op(o) => func_is_volatile(st, o.op.proc),
-        ExprKind::DistinctFrom(d) => func_is_volatile(st, d.eq.proc),
-        ExprKind::NullIf(n) => func_is_volatile(st, n.eq.proc),
-        ExprKind::ScalarArrayOp(a) => func_is_volatile(st, a.op.proc),
-        ExprKind::RowCompare(r) => r.ops.iter().any(|o| func_is_volatile(st, o.proc)),
-        ExprKind::Cast(c) => cast_is_volatile(st, &c.plan.steps),
-        _ => false,
-    })
-}
-
 fn exprs_ok_for_partial_distinct(st: &PlannerState, exprs: &[BoundExpr]) -> bool {
-    exprs.iter().all(|e| parallel::is_parallel_safe(st, e) && !expr_contains_volatile(st, e))
+    exprs.iter().all(|e| parallel::is_parallel_safe(st, e))
 }
 
 /// Bundled parameters for [`create_partial_distinct_paths`].
@@ -1162,11 +1134,15 @@ pub(crate) fn create_partial_distinct_paths(
     if cheapest_partial.workers == 0 {
         return Ok(None);
     }
-    let divisor = get_parallel_divisor(st, cheapest_partial.workers);
+    // PG planner.c:5127: estimate_num_groups(root, distinctExprs, cheapest_partial_path->rows, NULL, NULL).
     let partial_rows = if keys.is_empty() {
         1.0
+    } else if crate::sort_limit::has_groups(source) {
+        cheapest_partial.rows.max(1.0)
     } else {
-        (groups / divisor).max(1.0).min(cheapest_partial.rows.max(1.0))
+        crate::join_size::groups(st, source, exprs, cheapest_partial.rows.max(1.0))?.0
+            .max(1.0)
+            .min(cheapest_partial.rows.max(1.0))
     };
     let made = DistinctMade { slots: key_slots.to_vec(), collations: collations.to_vec() };
     let mut partial_rel = input.next();
@@ -1767,7 +1743,11 @@ mod tests {
         let best = built_rel.cheapest()?;
         let node = best.build(&mut st)?;
         let NodeKind::Distinct(top) = &node.kind else { panic!("expected final Distinct, got {:?}", node.kind) };
-        let NodeKind::Gather(g) = &top.input.kind else { panic!("expected Gather below final Distinct, got {:?}", top.input.kind) };
+        let below_top = match &top.input.kind {
+            NodeKind::Sort(s) => &s.input.kind,
+            other => other,
+        };
+        let NodeKind::Gather(g) = below_top else { panic!("expected Gather (or Sort -> Gather) below final Distinct, got {:?}", top.input.kind) };
         assert_eq!(g.workers, 2);
         let has_partial_distinct = match &g.input.kind {
             NodeKind::Distinct(_) => true,
