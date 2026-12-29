@@ -399,8 +399,56 @@ impl Container {
                 unlogged_deferred: AtomicBool::new(false), flush_waker: OnceLock::new(),
             }),
         };
-        if opts.micro_wal && (c.vfs().is_encrypted() || (sb.feature_flags & crate::format::consts::FEATURE_ENCRYPTED_PAGES) != 0) {
+        let wal_path = crate::wal::wal_path_for(path);
+        let wal_exists = c.vfs().exists(&wal_path).map_err(|e| error::open_failed(&wal_path, &e))?;
+        let is_encrypted = c.vfs().is_encrypted()
+            || (sb.feature_flags & crate::format::consts::FEATURE_ENCRYPTED_PAGES) != 0;
+        if (wal_exists || opts.micro_wal) && is_encrypted {
             return Err(crate::wal::wal_enc_error());
+        }
+        if wal_exists || (opts.micro_wal && !opts.read_only) {
+            let page_gen = crate::wal::read_directory_page_generation(&c.snapshot())?;
+            if wal_exists {
+                if opts.read_only {
+                    let file = c.vfs().open(&wal_path, crate::io::OpenMode::ReadOnly)
+                        .map_err(|e| error::open_failed(&wal_path, &e))?;
+                    let report = crate::wal::read_valid_frames(file.as_ref(), &wal_path, &sb, page_gen)?;
+                    if !report.frames.is_empty() {
+                        return Err(PgError::new(
+                            pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            format!(
+                                "cannot open database \"{}\" read-only: micro-WAL \"{}\" contains {} un-checkpointed frame(s); open read-write first to checkpoint",
+                                path.display(), wal_path.display(), report.frames.len()
+                            ),
+                        ));
+                    }
+                } else {
+                    let (mut wal, _rep) = crate::wal::MicroWal::open(
+                        Arc::clone(c.vfs()), &wal_path, &sb, page_gen, opts.sync,
+                    )?;
+                    wal.checkpoint_into(&c, page_gen)?;
+                    let page_gen_after = crate::wal::read_directory_page_generation(&c.snapshot())?;
+                    if opts.micro_wal {
+                        if page_gen_after != page_gen {
+                            wal.reset(c.commit_seq(), page_gen_after)?;
+                        }
+                        c.attach_wal(wal, page_gen_after);
+                    } else {
+                        drop(wal);
+                        match c.vfs().remove_file(&wal_path) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(PgError::io(&format!("could not remove file \"{}\"", wal_path.display()), &e)),
+                        }
+                        if opts.sync == SyncMode::Full {
+                            let dir = crate::io::parent_dir(&wal_path);
+                            c.vfs().sync_dir(&dir).map_err(|e| error::fsync_failed(&dir, &e))?;
+                        }
+                    }
+                }
+            } else {
+                c.create_and_attach_wal(page_gen)?;
+            }
         }
         Ok(c)
     }

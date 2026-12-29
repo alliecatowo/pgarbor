@@ -260,12 +260,15 @@ fn internal_bound_pos(
 /// Inline keys and values are borrowed directly from the leaf page buffer; a single scratch
 /// `Vec<u8>` is reused for overflow values. Callback returns `Ok(true)` to continue or
 /// `Ok(false)` to stop early.
+type RangeVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<bool>;
+type ParsedSlot = Option<(Weak<Page>, Parsed)>;
+
 pub fn visit_range(
     src: &dyn PageSource,
     root: PageId,
     lower: Bound<&[u8]>,
     upper: Bound<&[u8]>,
-    f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    f: RangeVisitor<'_>,
 ) -> Result<()> {
     if root.is_none() || bounds_are_empty(lower, upper) {
         return Ok(());
@@ -286,7 +289,7 @@ fn visit_range_rec(
     upper: Bound<&[u8]>,
     depth: usize,
     overflow_buf: &mut Vec<u8>,
-    f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    f: RangeVisitor<'_>,
 ) -> Result<bool> {
     if depth >= MAX_DEPTH {
         return Err(too_deep(id));
@@ -456,7 +459,7 @@ enum Parsed {
 }
 
 thread_local! {
-    static PARSED: RefCell<[Option<(Weak<Page>, Parsed)>; PARSED_SLOTS]> =
+    static PARSED: RefCell<[ParsedSlot; PARSED_SLOTS]> =
         const { RefCell::new([const { None }; PARSED_SLOTS]) };
 }
 
@@ -956,8 +959,10 @@ mod tests {
         st.write_new(PageKind::Internal, n.encode(PS).unwrap()).unwrap()
     }
 
+    type BuiltTree = (Store, PageId, BTreeMap<Vec<u8>, Vec<u8>>, Vec<u8>);
+
     /// Leaves {b,d} {f,h} {j,l}; "l" is an overflow value.
-    fn build() -> (Store, PageId, BTreeMap<Vec<u8>, Vec<u8>>, Vec<u8>) {
+    fn build() -> BuiltTree {
         let mut st = Store::default();
         let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
         let first = write_overflow(&mut st, &big).unwrap();

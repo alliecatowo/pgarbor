@@ -35,7 +35,7 @@ impl SortedRun {
             SortedRun::Pairs(v) => v.len(),
             SortedRun::Fixed { key_len, val_len, bytes } => {
                 let stride = key_len.saturating_add(*val_len);
-                if stride == 0 { 0 } else { bytes.len() / stride }
+                bytes.len().checked_div(stride).unwrap_or(0)
             }
             SortedRun::Packed { key_offsets, .. } => key_offsets.len().saturating_sub(1),
         }

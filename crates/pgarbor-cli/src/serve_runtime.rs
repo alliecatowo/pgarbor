@@ -73,7 +73,7 @@ pub(crate) fn parse_pool_and_quota_env(default_max_conns: usize) -> CliResult<Se
     let pool = if mode.is_some() || size.is_some() {
         let mut cfg = PoolConfig::default();
         if let Some(m) = mode { cfg.mode = m; }
-        cfg.max_backends = size.unwrap_or_else(|| if default_max_conns > 0 { default_max_conns } else { cfg.max_backends });
+        cfg.max_backends = size.unwrap_or(if default_max_conns > 0 { default_max_conns } else { cfg.max_backends });
         cfg.validate().map_err(|e| CliError::refused(e.to_string()))?;
         Some(cfg)
     } else {
@@ -176,7 +176,7 @@ pub(crate) fn build_branch_session_check(
     db: &Database,
     policy: &QuotaPolicy,
     tracker: &BranchActivityTracker,
-) -> Option<Arc<dyn Fn(&BranchId) -> Result<()> + Send + Sync>> {
+) -> Option<pgarbor_wire::config::BranchSessionCheck> {
     if policy.max_delta_bytes.is_none() && policy.idle_ttl.is_none() {
         return None;
     }
@@ -285,15 +285,27 @@ pub(crate) fn spawn_branch_sweep(
         .ok()
 }
 
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
+    let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
 pub(crate) fn parse_listen_addresses(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
     for part in raw.split(',') {
-        let host = match part.trim() {
+        let trimmed = part.trim();
+        let host = match trimmed {
             "" => continue,
             "*" => "0.0.0.0",
-            h => h,
+            h => h.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(h),
         };
-        if !out.iter().any(|existing: &String| existing == host) {
+        let key = host.to_ascii_lowercase();
+        if seen.insert(key) {
             out.push(host.to_string());
         }
     }
@@ -336,27 +348,67 @@ fn parse_strict_bool(name: &str, raw: &str) -> CliResult<bool> {
     }
 }
 
-fn read_oidc_secret_file(path: &Path) -> CliResult<Vec<u8>> {
+const MAX_SECRET_FILE_BYTES: usize = 64 * 1024;
+const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
+
+fn read_regular_file_bounded(
+    path: &Path,
+    label: &str,
+    max_bytes: usize,
+    strip_trailing_newline: bool,
+) -> CliResult<Vec<u8>> {
     use std::io::Read as _;
+    #[cfg(not(unix))]
+    {
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| CliError::refused(format!("could not inspect {label}: {e}")))?;
+        if meta.file_type().is_symlink() {
+            return Err(CliError::refused(format!("{label} must not be a symlink")));
+        }
+        if !meta.file_type().is_file() {
+            return Err(CliError::refused(format!("{label} must be a regular file")));
+        }
+    }
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
-    { use std::os::unix::fs::OpenOptionsExt as _; opts.custom_flags(libc::O_NOFOLLOW); }
-    let file = opts.open(path).map_err(|e| CliError::refused(format!("could not open PGARBOR_OIDC_HS256_SECRET_FILE: {e}")))?;
-    if !file.metadata().map_err(|e| CliError::refused(format!("could not stat PGARBOR_OIDC_HS256_SECRET_FILE: {e}")))?.is_file() {
-        return Err(CliError::refused("PGARBOR_OIDC_HS256_SECRET_FILE must be a regular file"));
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| CliError::refused(format!("could not open {label}: {e}")))?;
+    if !file
+        .metadata()
+        .map_err(|e| CliError::refused(format!("could not stat {label}: {e}")))?
+        .is_file()
+    {
+        return Err(CliError::refused(format!("{label} must be a regular file")));
     }
     let mut buf = Vec::new();
-    file.take(65_537).read_to_end(&mut buf).map_err(|e| CliError::refused(format!("could not read PGARBOR_OIDC_HS256_SECRET_FILE: {e}")))?;
-    if buf.len() > 65_536 { return Err(CliError::refused("PGARBOR_OIDC_HS256_SECRET_FILE exceeds 64 KiB limit")); }
-    if buf.ends_with(b"\r\n") { buf.truncate(buf.len() - 2); } else if buf.ends_with(b"\n") { buf.pop(); }
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| CliError::refused(format!("could not read {label}: {e}")))?;
+    if buf.len() > max_bytes {
+        return Err(CliError::refused(format!("{label} exceeds {max_bytes} byte limit")));
+    }
+    if strip_trailing_newline {
+        if buf.ends_with(b"\r\n") {
+            buf.truncate(buf.len() - 2);
+        } else if buf.ends_with(b"\n") {
+            buf.pop();
+        }
+    }
     Ok(buf)
 }
 
 pub(crate) fn parse_oidc_from(
     lookup: impl Fn(&str) -> CliResult<Option<String>>,
 ) -> CliResult<Option<pgarbor_wire::auth::oidc::OidcAuth>> {
-    use pgarbor_wire::auth::oidc::{Hs256Verifier, OidcAuth, OidcConfig, MAX_LEEWAY_SECS};
+    use pgarbor_wire::auth::oidc::{
+        AsymmetricVerifier, Hs256Verifier, OidcAuth, OidcConfig, SignatureVerifier, MAX_LEEWAY_SECS,
+    };
     let get = |k| -> CliResult<Option<String>> { Ok(lookup(k)?.filter(|s| !s.is_empty())) };
     let (issuer, audience) = (get("PGARBOR_OIDC_ISSUER")?, get("PGARBOR_OIDC_AUDIENCE")?);
     let (sec_file, sec_env, sec_lit) = (
@@ -364,34 +416,48 @@ pub(crate) fn parse_oidc_from(
         get("PGARBOR_OIDC_HS256_SECRET_ENV")?,
         get("PGARBOR_OIDC_HS256_SECRET")?,
     );
-    let (kid, leeway_raw) = (get("PGARBOR_OIDC_KID")?, get("PGARBOR_OIDC_LEEWAY_SECS")?);
+    let (jwks_file, pubkey_file) = (
+        get("PGARBOR_OIDC_JWKS_FILE")?,
+        get("PGARBOR_OIDC_PUBLIC_KEY_FILE")?,
+    );
+    let kid = match lookup("PGARBOR_OIDC_KID")? {
+        Some(raw) if !raw.is_empty() => {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(CliError::refused("PGARBOR_OIDC_KID must not be blank"));
+            }
+            Some(trimmed)
+        }
+        _ => None,
+    };
+    let leeway_raw = get("PGARBOR_OIDC_LEEWAY_SECS")?;
     let roles_raw = get("PGARBOR_OIDC_ALLOWED_ROLES")?;
     let email_ver_raw = get("PGARBOR_OIDC_REQUIRE_EMAIL_VERIFIED")?;
     let typ_jwt_raw = get("PGARBOR_OIDC_REQUIRE_TYP_JWT")?;
-    let any_set = [&issuer, &audience, &sec_file, &sec_env, &sec_lit, &kid, &leeway_raw, &roles_raw, &email_ver_raw, &typ_jwt_raw]
-        .iter().any(|v| v.is_some());
-    if !any_set { return Ok(None); }
-    let issuer = issuer.filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| CliError::refused("OIDC configuration requires PGARBOR_OIDC_ISSUER"))?;
-    let audience = audience.filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| CliError::refused("OIDC configuration requires PGARBOR_OIDC_AUDIENCE"))?;
-    let sources = usize::from(sec_file.is_some()) + usize::from(sec_env.is_some()) + usize::from(sec_lit.is_some());
-    if sources != 1 {
-        return Err(CliError::refused("OIDC configuration requires exactly one of PGARBOR_OIDC_HS256_SECRET_FILE, PGARBOR_OIDC_HS256_SECRET_ENV, or PGARBOR_OIDC_HS256_SECRET"));
+    let any_set = [
+        &issuer, &audience, &sec_file, &sec_env, &sec_lit, &jwks_file, &pubkey_file,
+        &kid, &leeway_raw, &roles_raw, &email_ver_raw, &typ_jwt_raw,
+    ]
+    .iter()
+    .any(|v| v.is_some());
+    if !any_set {
+        return Ok(None);
     }
-    let secret = if let Some(path) = sec_file {
-        read_oidc_secret_file(Path::new(&path))?
-    } else if let Some(var_name) = sec_env {
-        let name = var_name.trim();
-        if name.is_empty() || name == "PGARBOR_OIDC_HS256_SECRET_ENV" {
-            return Err(CliError::refused("invalid PGARBOR_OIDC_HS256_SECRET_ENV variable name"));
-        }
-        get(name)?.ok_or_else(|| CliError::refused(format!("PGARBOR_OIDC_HS256_SECRET_ENV target \"{name}\" is unset or empty")))?.into_bytes()
-    } else {
-        sec_lit.unwrap_or_default().into_bytes()
-    };
-    if secret.len() < 32 {
-        return Err(CliError::refused("OIDC HS256 secret must be at least 32 bytes"));
+    let issuer = issuer
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| CliError::refused("OIDC configuration requires PGARBOR_OIDC_ISSUER"))?;
+    let audience = audience
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| CliError::refused("OIDC configuration requires PGARBOR_OIDC_AUDIENCE"))?;
+    let sources = usize::from(sec_file.is_some())
+        + usize::from(sec_env.is_some())
+        + usize::from(sec_lit.is_some())
+        + usize::from(jwks_file.is_some())
+        + usize::from(pubkey_file.is_some());
+    if sources != 1 {
+        return Err(CliError::refused(
+            "OIDC configuration requires exactly one of PGARBOR_OIDC_HS256_SECRET_FILE, PGARBOR_OIDC_HS256_SECRET_ENV, PGARBOR_OIDC_HS256_SECRET, PGARBOR_OIDC_JWKS_FILE, or PGARBOR_OIDC_PUBLIC_KEY_FILE",
+        ));
     }
     let mut config = OidcConfig::new(issuer, audience);
     if let Some(raw) = leeway_raw {
@@ -401,18 +467,188 @@ pub(crate) fn parse_oidc_from(
     }
     if let Some(raw) = roles_raw {
         let roles: Vec<String> = raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-        if roles.is_empty() { return Err(CliError::refused("PGARBOR_OIDC_ALLOWED_ROLES must contain at least one role")); }
+        if roles.is_empty() {
+            return Err(CliError::refused("PGARBOR_OIDC_ALLOWED_ROLES must contain at least one role"));
+        }
         config = config.with_allowed_roles(roles);
     }
-    if let Some(raw) = email_ver_raw { config = config.with_require_email_verified(parse_strict_bool("PGARBOR_OIDC_REQUIRE_EMAIL_VERIFIED", &raw)?); }
-    if let Some(raw) = typ_jwt_raw { config = config.with_require_typ_jwt(parse_strict_bool("PGARBOR_OIDC_REQUIRE_TYP_JWT", &raw)?); }
-    let mut verifier = Hs256Verifier::new(secret).map_err(|e| CliError::refused(e.into_inner().message))?;
-    if let Some(k) = kid.filter(|s| !s.trim().is_empty()) { verifier = verifier.with_kid(k); }
-    OidcAuth::new(config, Arc::new(verifier)).map(Some).map_err(|e| CliError::refused(e.into_inner().message))
+    if let Some(raw) = email_ver_raw {
+        config = config.with_require_email_verified(parse_strict_bool("PGARBOR_OIDC_REQUIRE_EMAIL_VERIFIED", &raw)?);
+    }
+    if let Some(raw) = typ_jwt_raw {
+        config = config.with_require_typ_jwt(parse_strict_bool("PGARBOR_OIDC_REQUIRE_TYP_JWT", &raw)?);
+    }
+    let verifier: Arc<dyn SignatureVerifier> = if let Some(path) = jwks_file {
+        let bytes = read_regular_file_bounded(Path::new(&path), "PGARBOR_OIDC_JWKS_FILE", MAX_CONFIG_FILE_BYTES, false)?;
+        Arc::new(AsymmetricVerifier::from_jwks_json(&bytes, kid).map_err(|e| CliError::refused(e.into_inner().message))?)
+    } else if let Some(path) = pubkey_file {
+        let bytes = read_regular_file_bounded(Path::new(&path), "PGARBOR_OIDC_PUBLIC_KEY_FILE", MAX_SECRET_FILE_BYTES, false)?;
+        Arc::new(AsymmetricVerifier::from_pem(&bytes, kid).map_err(|e| CliError::refused(e.into_inner().message))?)
+    } else {
+        let secret = if let Some(path) = sec_file {
+            read_regular_file_bounded(Path::new(&path), "PGARBOR_OIDC_HS256_SECRET_FILE", MAX_SECRET_FILE_BYTES, true)?
+        } else if let Some(var_name) = sec_env {
+            let name = var_name.trim();
+            if name.is_empty() || name == "PGARBOR_OIDC_HS256_SECRET_ENV" {
+                return Err(CliError::refused("invalid PGARBOR_OIDC_HS256_SECRET_ENV variable name"));
+            }
+            get(name)?.ok_or_else(|| CliError::refused(format!("PGARBOR_OIDC_HS256_SECRET_ENV target \"{name}\" is unset or empty")))?.into_bytes()
+        } else {
+            sec_lit.unwrap_or_default().into_bytes()
+        };
+        if secret.len() < 32 {
+            return Err(CliError::refused("OIDC HS256 secret must be at least 32 bytes"));
+        }
+        let mut v = Hs256Verifier::new(secret).map_err(|e| CliError::refused(e.into_inner().message))?;
+        if let Some(k) = kid {
+            v = v.with_kid(k);
+        }
+        Arc::new(v)
+    };
+    OidcAuth::new(config, verifier).map(Some).map_err(|e| CliError::refused(e.into_inner().message))
 }
 
 pub(crate) fn parse_oidc_env() -> CliResult<Option<pgarbor_wire::auth::oidc::OidcAuth>> {
     parse_oidc_from(read_optional_env_utf8)
+}
+
+fn parse_mask_rule(raw: &str) -> CliResult<pgarbor::MaskRule> {
+    use pgarbor::MaskRule;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "keep" => Ok(MaskRule::Keep),
+        "redact" => Ok(MaskRule::Redact),
+        "nullify" => Ok(MaskRule::Nullify),
+        "email" => Ok(MaskRule::Email),
+        "phone" => Ok(MaskRule::Phone),
+        "last4" => Ok(MaskRule::Last4),
+        "sha256_hash" => Ok(MaskRule::Sha256Hash),
+        "salted_email" => Ok(MaskRule::SaltedEmail),
+        "salted_phone" => Ok(MaskRule::SaltedPhone),
+        "salted_hash" => Ok(MaskRule::SaltedHash),
+        "fake_name" => Ok(MaskRule::FakeName),
+        other => Err(CliError::refused(format!(
+            "unknown masking rule \"{other}\": expected one of keep, redact, nullify, email, phone, last4, sha256_hash, salted_email, salted_phone, salted_hash, fake_name"
+        ))),
+    }
+}
+
+fn parse_mask_string_array(item: &toml_edit::Item, key: &str, idx: usize) -> CliResult<Vec<String>> {
+    let arr = item
+        .as_array()
+        .ok_or_else(|| CliError::refused(format!("masking rule #{idx} key '{key}' must be an array of strings")))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for v in arr {
+        let s = v
+            .as_str()
+            .ok_or_else(|| CliError::refused(format!("masking rule #{idx} key '{key}' must contain only strings")))?;
+        if s.trim().is_empty() {
+            return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not contain blank entries")));
+        }
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+pub(crate) fn parse_masking_config_toml(text: &str) -> CliResult<pgarbor_wire::config::ServerMasking> {
+    let doc: toml_edit::DocumentMut = text
+        .parse()
+        .map_err(|e| CliError::refused(format!("invalid masking config TOML: {e}")))?;
+    for (k, _) in doc.as_table().iter() {
+        if !matches!(k, "salt" | "rules") {
+            return Err(CliError::refused(format!("unknown masking config top-level key '{k}'")));
+        }
+    }
+    let salt = match doc.get("salt") {
+        Some(item) => {
+            let s = item
+                .as_str()
+                .ok_or_else(|| CliError::refused("masking config key 'salt' must be a string"))?;
+            s.as_bytes().to_vec()
+        }
+        None => Vec::new(),
+    };
+    let mut registry = pgarbor::MaskRegistry::new();
+    let mut needs_salt = false;
+    if let Some(rules_item) = doc.get("rules") {
+        let rules = rules_item
+            .as_array_of_tables()
+            .ok_or_else(|| CliError::refused("masking config key 'rules' must be an array of tables ([[rules]])"))?;
+        for (i, tbl) in rules.iter().enumerate() {
+            let idx = i + 1;
+            for (k, _) in tbl.iter() {
+                if !matches!(k, "schema" | "table" | "column" | "rule" | "exempt_roles" | "exempt_branches") {
+                    return Err(CliError::refused(format!("unknown masking rule #{idx} key '{k}'")));
+                }
+            }
+            let req_nonempty = |key: &str| -> CliResult<String> {
+                let s = tbl
+                    .get(key)
+                    .and_then(toml_edit::Item::as_str)
+                    .ok_or_else(|| CliError::refused(format!("masking rule #{idx} requires string key '{key}'")))?;
+                if s.trim().is_empty() {
+                    return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not be empty")));
+                }
+                Ok(s.to_string())
+            };
+            let schema = match tbl.get("schema") {
+                Some(item) => {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| CliError::refused(format!("masking rule #{idx} key 'schema' must be a string")))?;
+                    if s.trim().is_empty() {
+                        return Err(CliError::refused(format!("masking rule #{idx} key 'schema' must not be empty")));
+                    }
+                    s.to_string()
+                }
+                None => "public".to_string(),
+            };
+            let table = req_nonempty("table")?;
+            let column = req_nonempty("column")?;
+            let rule_str = req_nonempty("rule")?;
+            let rule = parse_mask_rule(&rule_str)?;
+            needs_salt |= rule.is_keyed();
+            let mut policy = pgarbor::MaskPolicy::new(schema, table, column, rule);
+            if let Some(item) = tbl.get("exempt_roles") {
+                policy = policy.with_exempt_roles(parse_mask_string_array(item, "exempt_roles", idx)?);
+            }
+            if let Some(item) = tbl.get("exempt_branches") {
+                policy = policy.with_exempt_branches(parse_mask_string_array(item, "exempt_branches", idx)?);
+            }
+            registry.register(policy);
+        }
+    }
+    if needs_salt && salt.is_empty() {
+        return Err(CliError::refused("masking config requires a non-empty 'salt' when any keyed rule is configured"));
+    }
+    Ok(pgarbor_wire::config::ServerMasking {
+        registry: Arc::new(registry),
+        salt,
+    })
+}
+
+pub(crate) fn load_masking_config_from(
+    cli_path: Option<&Path>,
+    lookup: impl Fn(&str) -> CliResult<Option<String>>,
+) -> CliResult<Option<pgarbor_wire::config::ServerMasking>> {
+    let owned_env;
+    let (path, label) = if let Some(p) = cli_path {
+        (p, "--masking-config")
+    } else if let Some(raw) = lookup("PGARBOR_MASKING_CONFIG")?.filter(|s| !s.is_empty()) {
+        owned_env = PathBuf::from(raw);
+        (owned_env.as_path(), "PGARBOR_MASKING_CONFIG")
+    } else {
+        return Ok(None);
+    };
+    let bytes = read_regular_file_bounded(path, label, MAX_CONFIG_FILE_BYTES, false)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| CliError::refused(format!("{label} must be valid UTF-8")))?;
+    parse_masking_config_toml(&text).map(Some)
+}
+
+pub(crate) fn load_masking_config(
+    cli_path: Option<&Path>,
+) -> CliResult<Option<pgarbor_wire::config::ServerMasking>> {
+    load_masking_config_from(cli_path, read_optional_env_utf8)
 }
 
 /// Parse optional online GC env configuration; returns `Ok(None)` when unset or disabled.
@@ -740,6 +976,10 @@ mod tests {
         assert_eq!(parse_listen_addresses("  ,  "), Vec::<String>::new());
         assert_eq!(parse_listen_addresses("*"), vec!["0.0.0.0"]);
         assert_eq!(parse_listen_addresses(" 127.0.0.1 , *, ::1, 127.0.0.1 "), vec!["127.0.0.1", "0.0.0.0", "::1"]);
+        assert_eq!(parse_listen_addresses("[::1], ::1, localhost, LOCALHOST"), vec!["::1", "localhost"]);
+        assert_eq!(format_host_port("::1", 5432), "[::1]:5432");
+        assert_eq!(format_host_port("[::1]", 5432), "[::1]:5432");
+        assert_eq!(format_host_port("127.0.0.1", 5432), "127.0.0.1:5432");
     }
 
     #[test]
@@ -793,5 +1033,111 @@ mod tests {
             ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
             ("PGARBOR_OIDC_HS256_SECRET", good_secret), ("PGARBOR_OIDC_ALLOWED_ROLES", " , "),
         ])).is_err());
+        // Blank KID must be rejected (B-P2-3).
+        let blank_kid = parse_oidc_from(map_lookup(&[
+            ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
+            ("PGARBOR_OIDC_HS256_SECRET", good_secret), ("PGARBOR_OIDC_KID", "   "),
+        ])).expect_err("blank kid");
+        assert!(blank_kid.message.contains("PGARBOR_OIDC_KID"), "{}", blank_kid.message);
+        // Asymmetric files mutually exclusive with HS256 and each other.
+        let jwks_path = dir.path().join("jwks.json");
+        let pem_path = dir.path().join("pub.pem");
+        std::fs::write(&jwks_path, b"{\"keys\":[]}").expect("write jwks");
+        std::fs::write(&pem_path, b"-----BEGIN PUBLIC KEY-----\n-----END PUBLIC KEY-----\n").expect("write pem");
+        let jwks_s = jwks_path.to_str().expect("utf8");
+        let pem_s = pem_path.to_str().expect("utf8");
+        for pairs in [
+            vec![("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"), ("PGARBOR_OIDC_JWKS_FILE", jwks_s), ("PGARBOR_OIDC_PUBLIC_KEY_FILE", pem_s)],
+            vec![("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"), ("PGARBOR_OIDC_JWKS_FILE", jwks_s), ("PGARBOR_OIDC_HS256_SECRET", good_secret)],
+            vec![("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"), ("PGARBOR_OIDC_PUBLIC_KEY_FILE", pem_s), ("PGARBOR_OIDC_HS256_SECRET", good_secret)],
+        ] {
+            let err = parse_oidc_from(map_lookup(&pairs)).expect_err("must reject multiple sources");
+            assert!(err.message.contains("exactly one"), "{}", err.message);
+        }
+        #[cfg(unix)]
+        {
+            let jwks_link = dir.path().join("jwks-link.json");
+            std::os::unix::fs::symlink(&jwks_path, &jwks_link).expect("symlink");
+            let err = parse_oidc_from(map_lookup(&[
+                ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
+                ("PGARBOR_OIDC_JWKS_FILE", jwks_link.to_str().expect("utf8")),
+            ])).expect_err("symlink jwks");
+            assert!(err.message.contains("PGARBOR_OIDC_JWKS_FILE"), "{}", err.message);
+        }
+        // Single JWKS/PEM source reaches AsymmetricVerifier loader (not rejected by env parser).
+        let jwks_err = parse_oidc_from(map_lookup(&[
+            ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
+            ("PGARBOR_OIDC_JWKS_FILE", jwks_s),
+        ])).expect_err("jwks stub/empty");
+        assert!(!jwks_err.message.contains("exactly one") && !jwks_err.message.contains("could not open"), "{}", jwks_err.message);
+        let pem_err = parse_oidc_from(map_lookup(&[
+            ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
+            ("PGARBOR_OIDC_PUBLIC_KEY_FILE", pem_s),
+        ])).expect_err("pem stub/invalid");
+        assert!(!pem_err.message.contains("exactly one") && !pem_err.message.contains("could not open"), "{}", pem_err.message);
+    }
+
+    #[test]
+    fn parse_masking_config_validates_rules_salt_keys_and_files() {
+        use std::collections::HashMap;
+        let toml_ok = r#"
+            salt = "my-secret-salt"
+
+            [[rules]]
+            table = "users"
+            column = "email"
+            rule = "salted_email"
+            exempt_roles = ["admin"]
+            exempt_branches = ["staging"]
+
+            [[rules]]
+            schema = "billing"
+            table = "cards"
+            column = "number"
+            rule = "last4"
+        "#;
+        let parsed = parse_masking_config_toml(toml_ok).expect("valid masking config");
+        assert_eq!(parsed.salt, b"my-secret-salt");
+        let email_pol = parsed.registry.policy_for("public", "users", "email").expect("email policy");
+        assert_eq!(email_pol.rule, pgarbor::MaskRule::SaltedEmail);
+        assert!(email_pol.exempt_roles.contains("admin"));
+        assert!(email_pol.exempt_branches.contains("staging"));
+        let card_pol = parsed.registry.policy_for("billing", "cards", "number").expect("card policy");
+        assert_eq!(card_pol.rule, pgarbor::MaskRule::Last4);
+
+        // Unkeyed-only config does not require salt.
+        let unkeyed = "[[rules]]\ntable = \"u\"\ncolumn = \"ssn\"\nrule = \"redact\"\n";
+        assert!(parse_masking_config_toml(unkeyed).expect("unkeyed ok").salt.is_empty());
+
+        // Keyed rule without salt fails closed.
+        let keyed_no_salt = "[[rules]]\ntable = \"u\"\ncolumn = \"ssn\"\nrule = \"salted_hash\"\n";
+        assert!(parse_masking_config_toml(keyed_no_salt).is_err());
+
+        // Unknown rule names (including zero/constant) and unknown keys fail closed.
+        for bad in [
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"zero\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"constant\"\n",
+            "bogus = true\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nunknown = 1\n",
+            "[[rules]]\nschema = \"\"\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\n",
+        ] {
+            assert!(parse_masking_config_toml(bad).is_err(), "expected rejected: {bad}");
+        }
+
+        // File + env fallback + symlink check.
+        let dir = tempfile::tempdir().expect("td");
+        let cfg_path = dir.path().join("mask.toml");
+        std::fs::write(&cfg_path, toml_ok).expect("write");
+        let env_map: HashMap<String, String> = [("PGARBOR_MASKING_CONFIG".to_string(), cfg_path.to_str().expect("utf8").to_string())].into_iter().collect();
+        let lookup = |k: &str| Ok(env_map.get(k).cloned());
+        assert!(load_masking_config_from(None, lookup).expect("from env").is_some());
+        assert!(load_masking_config_from(Some(&cfg_path), |_| Ok(None)).expect("from cli").is_some());
+        assert!(load_masking_config_from(None, |_| Ok(None)).expect("unset").is_none());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("mask-link.toml");
+            std::os::unix::fs::symlink(&cfg_path, &link).expect("symlink");
+            assert!(load_masking_config_from(Some(&link), |_| Ok(None)).is_err());
+        }
     }
 }

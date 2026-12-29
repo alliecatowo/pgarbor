@@ -153,9 +153,8 @@ fn lex(text: &str, backslash_escapes: bool) -> (Vec<usize>, LexState, u32, bool)
                     state = LexState::Single(escape); meaningful = true; i += 1; continue;
                 }
                 if c[i] == '"' { state = LexState::Double; meaningful = true; i += 1; continue; }
-                if c[i] == '$' {
-                    if let Some(tag) = dollar_delimiter(&c, i) { i += tag.chars().count(); state = LexState::Dollar(tag); meaningful = true; continue; }
-                }
+                if c[i] == '$'
+                    && let Some(tag) = dollar_delimiter(&c, i) { i += tag.chars().count(); state = LexState::Dollar(tag); meaningful = true; continue; }
                 if c[i].is_alphabetic() || c[i] == '_' || !c[i].is_ascii() {
                     let start = i;
                     while i < c.len() && (identifier_char(c[i]) || !c[i].is_ascii() && !c[i].is_whitespace()) { i += 1; }

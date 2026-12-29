@@ -95,13 +95,12 @@ pub fn reset(ctx: &mut Ctx, args: &BranchResetArgs) -> CliResult<Exit> {
 
     let path = paths::resolve_db(None, args.db.db.as_deref())?;
     let db = open::open_database(&path, &open::OpenSpec::existing())?;
-    if let Ok(rec) = db.engine().branches().get(&BranchRef::name(&args.name)) {
-        if db.engine().branches().dx_meta(&rec.id).map(|m| m.protected == Some(true)).unwrap_or(false) {
+    if let Ok(rec) = db.engine().branches().get(&BranchRef::name(&args.name))
+        && db.engine().branches().dx_meta(&rec.id).map(|m| m.protected == Some(true)).unwrap_or(false) {
             let _ = db.close();
             return Err(CliError::refused(format!("cannot reset protected branch \"{}\"", args.name))
                 .with_hint(format!("unprotect it first with: pgarbor branch unprotect {}", args.name)));
         }
-    }
     // One validated write: a bad target, duplicate label or busy branch leaves no snapshot behind.
     let info = db
         .reset_branch_with_recovery(&args.name, target, args.recovery_snapshot.as_deref(), args.force)

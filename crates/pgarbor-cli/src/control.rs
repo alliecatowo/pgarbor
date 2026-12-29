@@ -253,8 +253,7 @@ impl ControlServer {
                             if let Ok(worker) = std::thread::Builder::new()
                                 .name("pgarbor-control-client".into())
                                 .spawn(move || serve_connection(stream, st, inf))
-                            {
-                                if let Ok(mut workers) = thread_state.workers.lock() {
+                                && let Ok(mut workers) = thread_state.workers.lock() {
                                     let mut active = Vec::with_capacity(workers.len() + 1);
                                     for handle in workers.drain(..) {
                                         if handle.is_finished() {
@@ -266,7 +265,6 @@ impl ControlServer {
                                     active.push(worker);
                                     *workers = active;
                                 }
-                            }
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -306,11 +304,10 @@ impl ControlServer {
         #[cfg(unix)]
         {
             let already_stopped = self.state.stopped.swap(true, std::sync::atomic::Ordering::AcqRel);
-            if let Ok(mut slot) = self.accept_thread.lock() {
-                if let Some(thread) = slot.take() {
+            if let Ok(mut slot) = self.accept_thread.lock()
+                && let Some(thread) = slot.take() {
                     let _ = thread.join();
                 }
-            }
             if let Ok(mut entries) = self.state.entries.lock() {
                 for (_, entry) in entries.drain() {
                     let _ = entry.server.shutdown();
@@ -364,11 +361,10 @@ fn socket_identity(path: &std::path::Path) -> Option<(u64, u64)> {
 
 #[cfg(unix)]
 fn remove_bound_socket(path: &std::path::Path, expected: Option<(u64, u64)>) {
-    if let Some(id) = expected {
-        if socket_identity(path) == Some(id) {
+    if let Some(id) = expected
+        && socket_identity(path) == Some(id) {
             let _ = crate::serve_registry::remove_socket_if_socket(path);
         }
-    }
 }
 
 #[cfg(unix)]

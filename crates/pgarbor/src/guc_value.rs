@@ -432,8 +432,8 @@ pub fn parse_real(def: &GucDef, text: &str) -> Result<f64> {
     };
     let lo = parse_bound_f64(def.min_val);
     let hi = parse_bound_f64(def.max_val);
-    let below = lo.map_or(false, |l| value < l);
-    let above = hi.map_or(false, |h| value > h);
+    let below = lo.is_some_and(|l| value < l);
+    let above = hi.is_some_and(|h| value > h);
     if below || above {
         let u = if def.unit.is_empty() { String::new() } else { format!(" {}", def.unit) };
         let lo_text = format_g(lo.unwrap_or(value));
@@ -535,14 +535,13 @@ pub fn parse_enum(def: &GucDef, text: &str) -> Result<&'static str> {
         }
     }
     // The message levels accept `debug` as a hidden spelling of `debug2`.
-    if text.eq_ignore_ascii_case("debug") {
-        if let Some(label) = def.enumvals.iter().find(|l| **l == "debug2") {
+    if text.eq_ignore_ascii_case("debug")
+        && let Some(label) = def.enumvals.iter().find(|l| **l == "debug2") {
             return Ok(*label);
         }
-    }
     // Boolean aliases for enums that have on/off labels.
-    let has_on = def.enumvals.iter().any(|l| *l == "on");
-    let has_off = def.enumvals.iter().any(|l| *l == "off");
+    let has_on = def.enumvals.contains(&"on");
+    let has_off = def.enumvals.contains(&"off");
     if has_on && has_off {
         let lower = text.to_ascii_lowercase();
         let target = match lower.as_str() {

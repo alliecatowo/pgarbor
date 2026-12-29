@@ -475,6 +475,94 @@ impl Database {
         })
     }
 
+    /// Schema changes leading from `base` to the head of branch `name`, in the named `database`.
+    /// Table rows and the object kinds `pgarbor_catalog::diff` does not cover are not compared.
+    pub fn diff_branch_database(&self, name: &str, database: &str, base: &DiffBase) -> Result<BranchDiff> {
+        stack::deep(|| self.diff_branch_database_deep(name, database, base))
+    }
+
+    fn diff_branch_database_deep(&self, name: &str, database: &str, base: &DiffBase) -> Result<BranchDiff> {
+        use pgarbor_branches::POSTGRES_DATABASE_OID;
+        use pgarbor_catalog::{CatalogData, CatalogSnapshot, CatalogVersion};
+        use pgarbor_common::PageId;
+
+        let all = self.inner.engine.branches().diff_roots_all(&BranchRef::name(name), base)?;
+        let load = |roots: &pgarbor_branches::DiffRoots, root: PageId| {
+            let tree = roots.snapshot.tree(root)?;
+            if !persist::is_bootstrapped(&tree)? {
+                return Err(PgError::new(SqlState(*b"XX001"), "database is not initialized"));
+            }
+            self.inner.catalog_cache.snapshot(&tree)
+        };
+        let (_, pg_roots) = all
+            .iter()
+            .find(|(oid, _)| *oid == POSTGRES_DATABASE_OID)
+            .ok_or_else(|| PgError::new(SqlState(*b"XX001"), "database is not initialized"))?;
+        let roots = if database == "postgres" {
+            pg_roots
+        } else {
+            let head_pg = load(pg_roots, pg_roots.head_root)?;
+            let db_oid = match head_pg.database_by_name(database) {
+                Some(d) => d.oid,
+                None => {
+                    let base_pg = load(pg_roots, pg_roots.base_root)?;
+                    base_pg
+                        .database_by_name(database)
+                        .map(|d| d.oid)
+                        .ok_or_else(|| pgarbor_catalog::errors::database_does_not_exist(database))?
+                }
+            };
+            if let Some((_, target)) = all.iter().find(|(oid, _)| *oid == db_oid) {
+                target
+            } else {
+                // Fallback to DiffRoots::{head_extra_databases, base_extra_databases} when populated.
+                let head_root = pg_roots
+                    .head_extra_databases
+                    .iter()
+                    .find(|d| d.db_oid == db_oid)
+                    .map(|d| d.root)
+                    .unwrap_or(PageId::NONE);
+                let base_root = pg_roots
+                    .base_extra_databases
+                    .iter()
+                    .find(|d| d.db_oid == db_oid)
+                    .map(|d| d.root)
+                    .unwrap_or(PageId::NONE);
+                if head_root.is_none() && base_root.is_none() {
+                    return Err(pgarbor_catalog::errors::database_does_not_exist(database));
+                }
+                let load_extra = |root: PageId| {
+                    if root.is_none() {
+                        CatalogSnapshot::build(CatalogVersion::ZERO, CatalogData::default())
+                    } else {
+                        load(pg_roots, root)
+                    }
+                };
+                let schema = diff_schemas(&load_extra(base_root)?, &load_extra(head_root)?)?;
+                return Ok(BranchDiff {
+                    branch: pg_roots.branch.clone(),
+                    base_seq: pg_roots.base_seq.0,
+                    head_seq: pg_roots.head_seq.0,
+                    schema,
+                });
+            }
+        };
+        let load_side = |root: PageId| {
+            if root.is_none() {
+                CatalogSnapshot::build(CatalogVersion::ZERO, CatalogData::default())
+            } else {
+                load(roots, root)
+            }
+        };
+        let schema = diff_schemas(&load_side(roots.base_root)?, &load_side(roots.head_root)?)?;
+        Ok(BranchDiff {
+            branch: roots.branch.clone(),
+            base_seq: roots.base_seq.0,
+            head_seq: roots.head_seq.0,
+            schema,
+        })
+    }
+
     /// Give up the retained fork point of branch `name` so that compaction can reclaim its pages.
     /// Returns false when it was already released. Comparing with and resetting to the fork point
     /// fail afterwards.
@@ -602,7 +690,7 @@ mod tests {
         a.deleted_at_seq = CommitSeq(5);
         let mut b = rec(5, "scratch", None, BranchState::Deleted);
         b.deleted_at_seq = CommitSeq(8);
-        let all = vec![a.clone(), b.clone()];
+        let all = [a.clone(), b.clone()];
         let mut best: Option<&BranchRecord> = None;
         for r in all.iter().filter(|r| r.name == "scratch" && r.state == BranchState::Deleted) {
             let better = match best {
@@ -727,5 +815,146 @@ mod tests {
         assert_eq!(text(&mut s, "SELECT set_config('role', NULL, false)"), "none");
         let err = s.simple_query("SELECT set_config('no_such_param', NULL, false)").unwrap_err();
         assert_eq!(err.sqlstate.code(), "42704");
+    }
+
+    #[test]
+    fn masking_isolates_plpgsql_cursors_preserves_client_cursors_and_xml_and_set_role() {
+        use crate::types::{SessionOptions, StatementResult};
+        use pgarbor_catalog::masking::{MaskPolicy, MaskRegistry, MaskRule};
+        use pgarbor_exec::context::MaskConfig;
+        use pgarbor_types::Datum;
+
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        s.simple_query("CREATE ROLE viewer").unwrap();
+        s.simple_query("CREATE ROLE auditor").unwrap();
+        s.simple_query("GRANT auditor TO postgres").unwrap();
+        s.simple_query("GRANT viewer TO postgres").unwrap();
+        s.simple_query("CREATE TABLE people (id int, email text)").unwrap();
+        s.simple_query("INSERT INTO people VALUES (1, 'alice@example.com'), (2, 'bob@example.com')").unwrap();
+        s.simple_query("GRANT SELECT ON people TO viewer, auditor").unwrap();
+
+        let mut reg = MaskRegistry::new();
+        reg.register(
+            MaskPolicy::new("public", "people", "email", MaskRule::Redact)
+                .with_exempt_role("auditor"),
+        );
+        s.set_masking(Some(MaskConfig {
+            registry: reg,
+            role: "viewer".into(),
+            branch: "main".into(),
+            salt: b"test-salt".to_vec(),
+        }));
+
+        let first_text = |s: &mut crate::Session, sql: &str| match s.simple_query(sql).unwrap().pop().unwrap().result {
+            StatementResult::Rows { rows, .. } => match &rows[0][0] {
+                Datum::Text(v) => v.clone(),
+                other => panic!("expected text for {sql}, got {other:?}"),
+            },
+            other => panic!("expected rows for {sql}, got {other:?}"),
+        };
+
+        // SET ROLE dynamically updates effective masking role (C-P2-1 / dynamic role check).
+        s.simple_query("SET ROLE viewer").unwrap();
+        assert_eq!(first_text(&mut s, "SELECT email FROM people WHERE id = 1"), "[REDACTED]");
+        s.simple_query("SET ROLE auditor").unwrap();
+        assert_eq!(first_text(&mut s, "SELECT email FROM people WHERE id = 1"), "alice@example.com");
+        s.simple_query("RESET ROLE").unwrap();
+        s.simple_query("SET ROLE viewer").unwrap();
+        assert_eq!(first_text(&mut s, "SELECT email FROM people WHERE id = 1"), "[REDACTED]");
+
+        // C-P1-1: Top-level client cursor remains masked.
+        s.simple_query("BEGIN").unwrap();
+        s.simple_query("DECLARE c_client CURSOR FOR SELECT email FROM people ORDER BY id").unwrap();
+        assert_eq!(first_text(&mut s, "FETCH 1 FROM c_client"), "[REDACTED]");
+        s.simple_query("CLOSE c_client").unwrap();
+        s.simple_query("COMMIT").unwrap();
+
+        // C-P1-1: PL/pgSQL internal cursors (OPEN/FETCH, FOR IN SELECT, FOR IN cursor, EXECUTE FETCH)
+        // see real unmasked underlying rows.
+        s.simple_query("RESET ROLE").unwrap();
+        s.simple_query(
+            "CREATE OR REPLACE FUNCTION read_cursors() RETURNS text[] LANGUAGE plpgsql AS $$
+            DECLARE
+                c1 CURSOR FOR SELECT email FROM people ORDER BY id;
+                c2 refcursor;
+                r record;
+                v1 text;
+                v2 text;
+                v3 text;
+                v4 text;
+            BEGIN
+                OPEN c1;
+                FETCH c1 INTO v1;
+                CLOSE c1;
+
+                FOR r IN SELECT email FROM people ORDER BY id LOOP
+                    v2 := r.email;
+                    EXIT;
+                END LOOP;
+
+                FOR r IN c1 LOOP
+                    v3 := r.email;
+                    EXIT;
+                END LOOP;
+
+                EXECUTE 'DECLARE c_dyn CURSOR FOR SELECT email FROM people ORDER BY id';
+                EXECUTE 'FETCH 1 FROM c_dyn' INTO v4;
+                EXECUTE 'CLOSE c_dyn';
+
+                RETURN ARRAY[v1, v2, v3, v4];
+            END;
+            $$",
+        )
+        .unwrap();
+        s.simple_query("SET ROLE viewer").unwrap();
+        let res = s.simple_query("SELECT read_cursors()").unwrap().pop().unwrap().result;
+        match res {
+            StatementResult::Rows { rows, .. } => match &rows[0][0] {
+                Datum::Array(arr) => {
+                    assert_eq!(
+                        arr.items,
+                        vec![
+                            Datum::Text("alice@example.com".into()),
+                            Datum::Text("alice@example.com".into()),
+                            Datum::Text("alice@example.com".into()),
+                            Datum::Text("alice@example.com".into()),
+                        ]
+                    );
+                }
+                other => panic!("expected array, got {other:?}"),
+            },
+            other => panic!("expected rows, got {other:?}"),
+        }
+
+        // C-P1-3: SQL/XML mapping functions preserve active masking (must not leak plaintext PII).
+        for sql in [
+            "SELECT table_to_xml('people'::regclass, false, false, '')::text",
+            "SELECT query_to_xml('SELECT email FROM people ORDER BY id', false, false, '')::text",
+            "SELECT schema_to_xml('public', false, false, '')::text",
+            "SELECT database_to_xml(false, false, '')::text",
+        ] {
+            let xml = first_text(&mut s, sql);
+            assert!(xml.contains("[REDACTED]"), "{sql} should contain [REDACTED]: {xml}");
+            assert!(!xml.contains("alice@example.com"), "{sql} leaked plaintext PII: {xml}");
+        }
+    }
+
+    #[test]
+    fn diff_branch_database_handles_postgres_and_missing_database() {
+        use crate::types::SessionOptions;
+
+        let db = Database::in_memory().unwrap();
+        db.create_branch("feature", "main").unwrap();
+        let mut s = db.session("feature", SessionOptions::default()).unwrap();
+        s.simple_query("CREATE TABLE added_tbl (id int)").unwrap();
+        drop(s);
+
+        let diff = db.diff_branch_database("feature", "postgres", &DiffBase::ForkPoint).unwrap();
+        assert_eq!(diff.branch, "feature");
+        assert!(diff.schema.iter().any(|c| c.name == "public.added_tbl"));
+
+        let err = db.diff_branch_database("feature", "no_such_db", &DiffBase::ForkPoint).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "3D000");
     }
 }

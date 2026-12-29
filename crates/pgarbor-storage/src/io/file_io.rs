@@ -87,6 +87,11 @@ pub trait FileIo: Send + Sync + fmt::Debug {
         Ok(())
     }
 
+    /// Whether the file has zero length.
+    fn is_empty(&self) -> io::Result<bool> {
+        Ok(self.len()? == 0)
+    }
+
     /// Write all of `buf` or fail. A zero-progress write becomes ENOSPC
     /// (`from_raw_os_error(28)`), mirroring PG md.c which assumes a short write means disk full.
     /// Retries `ErrorKind::Interrupted`.

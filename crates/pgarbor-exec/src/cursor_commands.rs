@@ -95,7 +95,7 @@ pub(crate) fn run(
         SimpleStatement::Read { name, direction, moving } => {
             let (direction, count) = cursors::Direction::of(*direction);
             let columns = cursors::with_portal(session, txn, name, |p| Ok(p.columns.clone()))?;
-            let (rows, processed) = cursors::fetch(cx, name, direction, count, !moving)?;
+            let (rows, processed) = spi::without_masking(cx, |cx| cursors::fetch(cx, name, direction, count, !moving))?;
             if *moving {
                 return Ok(done(format!("MOVE {processed}")));
             }

@@ -137,8 +137,8 @@ impl KvRead for TreeSnapshot {
             Bound::Unbounded => false,
         };
         if bound_long(lower) || bound_long(upper) {
-            let mut iter = KeyIter::new(&self.snap, self.root, lower, upper)?;
-            while let Some(pair) = iter.next() {
+            let iter = KeyIter::new(&self.snap, self.root, lower, upper)?;
+            for pair in iter {
                 let (k, v) = pair?;
                 if !f(&k, &v)? {
                     break;
@@ -155,8 +155,8 @@ impl KvRead for TreeSnapshot {
             f(k, v)
         })?;
         if let Some(prefix) = fallback_prefix {
-            let mut iter = KeyIter::new(&self.snap, self.root, Bound::Included(&prefix), upper)?;
-            while let Some(pair) = iter.next() {
+            let iter = KeyIter::new(&self.snap, self.root, Bound::Included(&prefix), upper)?;
+            for pair in iter {
                 let (k, v) = pair?;
                 if !f(&k, &v)? {
                     break;
@@ -184,7 +184,7 @@ mod tests {
         let opts = CreateOptions { page_size: 4096, ..CreateOptions::default() };
         let c = Container::create_with(vfs, "snap-visit.pga".as_ref(), &opts).unwrap();
         let shared = crate::btree::node::max_key_len(4096) + 1 - 32;
-        let mut keys = vec![
+        let mut keys = [
             b"a".to_vec(),
             vec![1u8; shared - 1],
             vec![1u8; shared + 10],

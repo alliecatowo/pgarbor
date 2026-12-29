@@ -201,7 +201,7 @@ impl Interp {
             let mut read = Vec::new().into_iter();
             let mut next = |cx: &mut ExecContext| {
                 if read.len() == 0 {
-                    read = cursors::fetch(cx, &name, Direction::Forward, ahead, true)?.0.into_iter();
+                    read = crate::spi::without_masking(cx, |cx| cursors::fetch(cx, &name, Direction::Forward, ahead, true))?.0.into_iter();
                     ahead = then;
                 }
                 Ok(read.next())
@@ -289,7 +289,7 @@ impl Interp {
         let (dir, count) = self.direction(cx, direction)?;
         let txn = cx.txn.txn_id();
         let columns = cursors::with_portal(session(cx), txn, &name, |p| Ok(p.columns.clone()))?;
-        let (rows, n) = cursors::fetch(cx, &name, dir, count, !is_move)?;
+        let (rows, n) = crate::spi::without_masking(cx, |cx| cursors::fetch(cx, &name, dir, count, !is_move))?;
         self.row_count = n;
         if is_move {
             self.set_found(n > 0);
@@ -373,7 +373,7 @@ impl Interp {
             let t = PlTarget { name: vec![target.to_string()], subscripts: Vec::new(), text: target.to_string(), offset: 0 };
             // One row at a time, so that `WHERE CURRENT OF` means the loop's row.
             let mut next = |cx: &mut ExecContext| {
-                Ok(cursors::fetch(cx, &name, Direction::Forward, 1, true)?.0.pop())
+                Ok(crate::spi::without_masking(cx, |cx| cursors::fetch(cx, &name, Direction::Forward, 1, true))?.0.pop())
             };
             cx.stmt.writable_loops += u32::from(writes.get());
             let flow = self.loop_over(cx, label, &[t], &types, &names, &mut next, body);

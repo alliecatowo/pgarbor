@@ -23,6 +23,7 @@
 //!   `role "x" does not exist` for trust).
 //! * [`Database::cancel_request`]: `Engine::cancel_request(pid, secret)`.
 //! * [`Database::close`]: `Engine::close` (flush sequence state); sessions fail afterwards with 57P01.
+//!
 //! Branch administration is in `branches.rs` (same type, more `impl` blocks).
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64};

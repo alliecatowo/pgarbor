@@ -29,10 +29,9 @@ impl JsonlFileSink {
 
 impl TranscriptSink for JsonlFileSink {
     fn record(&self, entry: TranscriptEntry) {
-        if let Ok(line) = to_jsonl(&entry) {
-            if let Ok(mut f) = self.file.lock() {
+        if let Ok(line) = to_jsonl(&entry)
+            && let Ok(mut f) = self.file.lock() {
                 let _ = writeln!(f, "{line}");
             }
-        }
     }
 }

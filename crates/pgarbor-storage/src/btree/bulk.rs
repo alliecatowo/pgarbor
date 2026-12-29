@@ -173,6 +173,10 @@ fn join_right(
     }
 }
 
+type SpliceResult = (PageId, Option<(Vec<u8>, PageId)>);
+type RangeVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<bool>;
+type LeafRanges = Vec<(std::ops::Range<usize>, usize)>;
+
 fn split_internal_node(
     sink: &mut dyn PageSink,
     old_id: PageId,
@@ -180,7 +184,7 @@ fn split_internal_node(
     first_child: PageId,
     mut entries: Vec<InternalEntry>,
     cap: usize,
-) -> Result<(PageId, Option<(Vec<u8>, PageId)>)> {
+) -> Result<SpliceResult> {
     let ps = sink.page_size();
     let node = InternalNode { level, first_child, entries };
     if node.encoded_len() <= cap {
@@ -211,7 +215,7 @@ fn append_right_spine(
     right_level: u16,
     right_first_key: Vec<u8>,
     cap: usize,
-) -> Result<(PageId, Option<(Vec<u8>, PageId)>)> {
+) -> Result<SpliceResult> {
     let pg = sink.read_page(page)?;
     let Node::Internal(mut node) = decode_node(&pg)? else {
         return Err(error::invalid_page(page, "expected internal node in subtree splice"));
@@ -240,7 +244,7 @@ fn prepend_left_spine(
     left_level: u16,
     right_first_key: Vec<u8>,
     cap: usize,
-) -> Result<(PageId, Option<(Vec<u8>, PageId)>)> {
+) -> Result<SpliceResult> {
     let pg = sink.read_page(page)?;
     let Node::Internal(mut node) = decode_node(&pg)? else {
         return Err(error::invalid_page(page, "expected internal node in subtree splice"));
@@ -414,12 +418,13 @@ pub fn for_each_range(
     root: PageId,
     start: &[u8],
     end: &[u8],
-    f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    f: RangeVisitor<'_>,
 ) -> Result<bool> {
     if root.is_none() || start >= end {
         return Ok(true);
     }
-    for_each_range_rec(src, root, None, false, start, end, 0, f)
+    let ctx = ForEachCtx { src, start, end };
+    for_each_range_rec(&ctx, root, None, false, 0, f)
 }
 
 fn leaf_cell_key_at(payload: &[u8], id: PageId, nkeys: usize, idx: usize) -> Result<&[u8]> {
@@ -451,16 +456,21 @@ fn leaf_lower_bound(payload: &[u8], id: PageId, nkeys: usize, target: &[u8]) -> 
     Ok(lo)
 }
 
+struct ForEachCtx<'a> {
+    src: &'a dyn PageSource,
+    start: &'a [u8],
+    end: &'a [u8],
+}
+
 fn for_each_range_rec(
-    src: &dyn PageSource,
+    ctx: &ForEachCtx<'_>,
     id: PageId,
     expect_level: Option<u16>,
     all_inside: bool,
-    start: &[u8],
-    end: &[u8],
     depth: usize,
-    f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+    f: RangeVisitor<'_>,
 ) -> Result<bool> {
+    let ForEachCtx { src, start, end } = *ctx;
     if depth > 64 {
         return Err(error::invalid_page(id, "b-tree too deep, possible cycle"));
     }
@@ -538,11 +548,11 @@ fn for_each_range_rec(
             }
             let child_level = level - 1;
             if all_inside {
-                if !for_each_range_rec(src, first_child, Some(child_level), true, start, end, depth + 1, f)? {
+                if !for_each_range_rec(ctx, first_child, Some(child_level), true, depth + 1, f)? {
                     return Ok(false);
                 }
                 for span in &spans {
-                    if !for_each_range_rec(src, span.child, Some(child_level), true, start, end, depth + 1, f)? {
+                    if !for_each_range_rec(ctx, span.child, Some(child_level), true, depth + 1, f)? {
                         return Ok(false);
                     }
                 }
@@ -554,7 +564,7 @@ fn for_each_range_rec(
             };
             let first_hi = spans.first().map(sep_key);
             if !first_hi.is_some_and(|h| h <= start)
-                && !for_each_range_rec(src, first_child, Some(child_level), false, start, end, depth + 1, f)?
+                && !for_each_range_rec(ctx, first_child, Some(child_level), false, depth + 1, f)?
             {
                 return Ok(false);
             }
@@ -568,7 +578,7 @@ fn for_each_range_rec(
                     continue;
                 }
                 let inside = child_lo >= start && child_hi.is_some_and(|h| h <= end);
-                if !for_each_range_rec(src, spans[i].child, Some(child_level), inside, start, end, depth + 1, f)? {
+                if !for_each_range_rec(ctx, spans[i].child, Some(child_level), inside, depth + 1, f)? {
                     return Ok(false);
                 }
             }
@@ -664,7 +674,7 @@ fn partition_packed_inline(
     page_size: u32,
     max_key: usize,
     max_inline: usize,
-) -> Result<Option<Vec<(std::ops::Range<usize>, usize)>>> {
+) -> Result<Option<LeafRanges>> {
     if key_offsets.len() != val_offsets.len() {
         return Err(PgError::internal("bulk build input keys are not strictly ascending"));
     }
@@ -700,7 +710,7 @@ fn partition_packed_inline(
         }
         let k_len = k_hi - k_lo;
         let v_len = v_hi - v_lo;
-        if i > 0 && &keys[prev_k_lo..prev_k_hi] >= &keys[k_lo..k_hi] {
+        if i > 0 && keys[prev_k_lo..prev_k_hi] >= keys[k_lo..k_hi] {
             return Err(PgError::internal("bulk build input keys are not strictly ascending"));
         }
         prev_k_lo = k_lo;
@@ -788,7 +798,7 @@ fn validate_run_inline(page_size: u32, run: &SortedRun) -> Result<Option<()>> {
             let mut prev_start = 0usize;
             for i in 1..n {
                 let cur_start = i * stride;
-                if &bytes[prev_start..prev_start + *key_len] >= &bytes[cur_start..cur_start + *key_len] {
+                if bytes[prev_start..prev_start + *key_len] >= bytes[cur_start..cur_start + *key_len] {
                     return Err(PgError::internal("bulk build input keys are not strictly ascending"));
                 }
                 prev_start = cur_start;
@@ -830,7 +840,7 @@ fn validate_run_inline(page_size: u32, run: &SortedRun) -> Result<Option<()>> {
                 if k_lo > k_hi || v_lo > v_hi {
                     return Err(PgError::internal("bulk build input keys are not strictly ascending"));
                 }
-                if i > 0 && &keys[prev_k_lo..prev_k_hi] >= &keys[k_lo..k_hi] {
+                if i > 0 && keys[prev_k_lo..prev_k_hi] >= keys[k_lo..k_hi] {
                     return Err(PgError::internal("bulk build input keys are not strictly ascending"));
                 }
                 prev_k_lo = k_lo;

@@ -15,6 +15,7 @@
 //! ## Entry points
 //! * [`run_from_env`]: parse `std::env::args_os`, run, return the process `ExitCode`.
 //! * [`run_with`]: same with explicit args and sinks (tests).
+//!
 //! Clap usage errors exit 64 (not clap's default 2: exit 2 is reserved for "address in use" by
 //! harness-02); `--help`/`--version` exit 0 and print to stdout.
 

@@ -507,8 +507,8 @@ impl CatalogEnv {
             [] => Ok(QName::new(None, name)),
             [schema] => Ok(QName::new(Some(schema.clone()), name)),
             [db, schema] if self.snapshot().database(self.database()).is_some_and(|d| d.name == *db) => Ok(QName::new(Some(schema.clone()), name)),
-            [_, _] => Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cross-database references are not implemented: \"{text}\""))),
-            _ => Err(PgError::new(SqlState::SYNTAX_ERROR, format!("improper qualified name (too many dotted names): \"{text}\""))),
+            [_, _] => Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cross-database references are not implemented: {text}"))),
+            _ => Err(PgError::new(SqlState::SYNTAX_ERROR, format!("improper qualified name (too many dotted names): {text}"))),
         }
     }
 }
@@ -1067,10 +1067,6 @@ impl CatalogTxn<'_> {
             if let Some(config) = config {
                 let addr = address(config.oid);
                 self.require_drop(&addr, Written::as_named(&name.display()))?;
-                if addr.is_pinned() {
-                    let msg = format!("cannot drop text search configuration {} because it is required by the database system", name.name);
-                    return Err(PgError::new(SqlState::DEPENDENT_OBJECTS_STILL_EXIST, msg));
-                }
                 targets.push(addr);
             } else if if_exists { self.notice(PgError::notice(format!("{}, skipping", missing("configuration", name).message))); } else { return Err(missing("configuration", name)); }
         }
@@ -1085,11 +1081,23 @@ mod tests {
         let (mut kv, env) = crate::testing::bootstrapped()?;
         assert_eq!(env.qualified_name("postgres.pg_catalog.english")?, QName::new(Some("pg_catalog".into()), "english"));
         let e1 = env.qualified_name("otherdb.pg_catalog.english").unwrap_err();
-        assert_eq!((e1.sqlstate, e1.message.as_str()), (SqlState::FEATURE_NOT_SUPPORTED, "cross-database references are not implemented: \"otherdb.pg_catalog.english\""));
-        assert_eq!(env.qualified_name("a.b.c.d").unwrap_err().sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!((e1.sqlstate, e1.message.as_str()), (SqlState::FEATURE_NOT_SUPPORTED, "cross-database references are not implemented: otherdb.pg_catalog.english"));
+        let e_many = env.qualified_name("a.b.c.d").unwrap_err();
+        assert_eq!((e_many.sqlstate, e_many.message.as_str()), (SqlState::SYNTAX_ERROR, "improper qualified name (too many dotted names): a.b.c.d"));
         crate::testing::run(&mut kv, &env, |t| {
             let e2 = t.drop_ts_configs(&[QName::new(Some("pg_catalog".into()), "english")], false, false).unwrap_err();
             assert_eq!((e2.sqlstate, e2.message.as_str()), (SqlState::DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop text search configuration english because it is required by the database system"));
+            Ok(())
+        })?;
+        // When a user schema shadows `english`, dropping `pg_catalog.english` must qualify the name.
+        let path = crate::search_path::SearchPath::parse("public, pg_catalog")?;
+        let shadowed = CatalogEnv::new(env.snapshot().clone(), &path, env.current_user())?;
+        let (_, shadowed) = crate::testing::run(&mut kv, &shadowed, |t| {
+            t.create_ts_config(&QName::new(Some("public".into()), "english"), &[("copy".into(), TsOptionValue::Name(QName::new(Some("pg_catalog".into()), "english")))])
+        })?;
+        crate::testing::run(&mut kv, &shadowed, |t| {
+            let e3 = t.drop_ts_configs(&[QName::new(Some("pg_catalog".into()), "english")], false, false).unwrap_err();
+            assert_eq!((e3.sqlstate, e3.message.as_str()), (SqlState::DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop text search configuration pg_catalog.english because it is required by the database system"));
             Ok(())
         }).map(|_| ())
     }

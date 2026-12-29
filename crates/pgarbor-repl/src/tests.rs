@@ -686,3 +686,27 @@ fn standby_rejects_commit_batch_pages_sent_mismatch() {
     standby.shutdown();
     mock.join().expect("join mock");
 }
+
+#[test]
+fn standby_full_resync_removes_stale_wal_sidecars() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let primary_path = dir.path().join("wal_primary.pga");
+    let standby_path = dir.path().join("wal_standby.pga");
+    let stale_wal = pgarbor_storage::wal::wal_path_for(&standby_path);
+    let stale_wal_tmp = pgarbor_storage::wal::wal_tmp_path_for(&standby_path);
+    std::fs::write(&stale_wal, b"stale-wal").expect("seed wal");
+    std::fs::write(&stale_wal_tmp, b"stale-wal-tmp").expect("seed wal tmp");
+
+    let primary_db = Database::create(&primary_path, OpenOptions::default()).expect("create");
+    let repl_srv = ReplicationServer::start(primary_db.clone(), ReplicationServerConfig::default())
+        .expect("start repl");
+    let standby = StandbyNode::start(StandbyConfig::new(repl_srv.url(), &standby_path))
+        .expect("start standby");
+    standby.wait_ready(Duration::from_secs(10)).expect("ready");
+    assert!(!stale_wal.exists(), "stale .wal must be unlinked on full resync");
+    assert!(!stale_wal_tmp.exists(), "stale .wal.tmp must be unlinked on full resync");
+
+    standby.shutdown();
+    repl_srv.shutdown().expect("stop repl");
+    primary_db.close().expect("close primary");
+}

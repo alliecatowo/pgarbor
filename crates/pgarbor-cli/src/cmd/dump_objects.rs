@@ -106,7 +106,8 @@ pub(super) fn types(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> Cli
         }
         if row.get(8).is_some_and(Option::is_some) {
             let source = format!("pg_type t, aclexplode(t.typacl) a WHERE t.oid={oid}");
-            for statement in super::dump_extras::acl_statements(s, &roles, &source, &name, owner, grant_kind, "type", blockers)? {
+            let target = super::dump_extras::AclTarget { source: &source, object: &name, owner, grant_kind, what: "type" };
+            for statement in super::dump_extras::acl_statements(s, &roles, &target, blockers)? {
                 ddl.push_str(&statement);
             }
         }

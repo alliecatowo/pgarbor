@@ -554,55 +554,45 @@ impl TrackedGucState {
             let inner = guc.inner.borrow();
             let mut changed = false;
             for (idx, cached) in &mut self.watched {
-                if let Some(slot) = inner.slots.get(*idx) {
-                    if slot.value != *cached {
+                if let Some(slot) = inner.slots.get(*idx)
+                    && slot.value != *cached {
                         cached.clone_from(&slot.value);
                         changed = true;
                     }
-                }
             }
             if changed {
                 self.epoch = self.epoch.wrapping_add(1);
-                if let Some(idx) = self.search_path_idx {
-                    if let Some(slot) = inner.slots.get(idx) {
+                if let Some(idx) = self.search_path_idx
+                    && let Some(slot) = inner.slots.get(idx) {
                         self.search_path_val = Rc::from(slot.value.as_str());
                     }
-                }
-                if let Some(idx) = self.discard_caches_idx {
-                    if let Some(slot) = inner.slots.get(idx) {
+                if let Some(idx) = self.discard_caches_idx
+                    && let Some(slot) = inner.slots.get(idx) {
                         self.discard_caches_val = slot.value.parse::<i64>().unwrap_or(0);
                     }
-                }
-                if let Some(idx) = self.plan_cache_mode_idx {
-                    if let Some(slot) = inner.slots.get(idx) {
+                if let Some(idx) = self.plan_cache_mode_idx
+                    && let Some(slot) = inner.slots.get(idx) {
                         self.plan_cache_mode_val.clone_from(&slot.value);
                     }
-                }
             }
-            if let Some(idx) = self.lock_timeout_idx {
-                if let Some(slot) = inner.slots.get(idx) {
-                    if slot.value != self.lock_timeout_raw {
+            if let Some(idx) = self.lock_timeout_idx
+                && let Some(slot) = inner.slots.get(idx)
+                    && slot.value != self.lock_timeout_raw {
                         self.lock_timeout_raw.clone_from(&slot.value);
                         timeout_changed = true;
                     }
-                }
-            }
-            if let Some(idx) = self.deadlock_timeout_idx {
-                if let Some(slot) = inner.slots.get(idx) {
-                    if slot.value != self.deadlock_timeout_raw {
+            if let Some(idx) = self.deadlock_timeout_idx
+                && let Some(slot) = inner.slots.get(idx)
+                    && slot.value != self.deadlock_timeout_raw {
                         self.deadlock_timeout_raw.clone_from(&slot.value);
                         timeout_changed = true;
                     }
-                }
-            }
-            if let Some(idx) = self.statement_timeout_idx {
-                if let Some(slot) = inner.slots.get(idx) {
-                    if slot.value != self.statement_timeout_raw {
+            if let Some(idx) = self.statement_timeout_idx
+                && let Some(slot) = inner.slots.get(idx)
+                    && slot.value != self.statement_timeout_raw {
                         self.statement_timeout_raw.clone_from(&slot.value);
                         timeout_changed = true;
                     }
-                }
-            }
             let qid_on = self
                 .compute_query_id_idx
                 .and_then(|i| inner.slots.get(i))
@@ -833,15 +823,14 @@ impl Session {
                 let kv = txn.kv("SELECT");
                 self.db.inner.catalog_cache.snapshot(&kv)?
             };
-            if let Some(old) = self.env.as_ref() {
-                if old.snapshot().ptr_eq(&snap)
+            if let Some(old) = self.env.as_ref()
+                && old.snapshot().ptr_eq(&snap)
                     && old.snapshot().version() == snap.version()
                     && old.snapshot().reads_same_partitions(&snap)
                     && old.committed().is_none_or(|c| c.ptr_eq(&snap))
                 {
                     return Ok(old.clone());
                 }
-            }
         }
         let env = self.refresh_env()?;
         let record_epoch = self.kept_members.is_empty()
@@ -956,11 +945,10 @@ impl Session {
         SESSION_PLAN_CACHES.with(|caches| {
             if let Some(cache) = caches.borrow_mut().get_mut(&key) {
                 cache.hits += 1;
-                if let Some(entries) = cache.extended.get_mut(sql) {
-                    if let Some((_, hits, _)) = entries.iter_mut().find(|(_, _, e)| e.declared == declared) {
+                if let Some(entries) = cache.extended.get_mut(sql)
+                    && let Some((_, hits, _)) = entries.iter_mut().find(|(_, _, e)| e.declared == declared) {
                         *hits = hits.saturating_add(1);
                     }
-                }
             }
         });
     }
@@ -968,14 +956,13 @@ impl Session {
     pub(crate) fn remove_extended_plan(&self, sql: &str, declared: &[TypeId]) {
         let key = self.plan_cache_key();
         SESSION_PLAN_CACHES.with(|caches| {
-            if let Some(cache) = caches.borrow_mut().get_mut(&key) {
-                if let Some(entries) = cache.extended.get_mut(sql) {
+            if let Some(cache) = caches.borrow_mut().get_mut(&key)
+                && let Some(entries) = cache.extended.get_mut(sql) {
                     entries.retain(|(_, _, e)| e.declared != declared);
                     if entries.is_empty() {
                         cache.extended.remove(sql);
                     }
                 }
-            }
         });
     }
 
@@ -1013,46 +1000,40 @@ impl Session {
     ) {
         let key = self.plan_cache_key();
         SESSION_PLAN_CACHES.with(|caches| {
-            if let Some(cache) = caches.borrow_mut().get_mut(&key) {
-                if let Some(entries) = cache.extended.get_mut(sql) {
-                    if let Some((_, _, entry)) = entries.iter_mut().find(|(_, _, e)| e.declared == declared) {
+            if let Some(cache) = caches.borrow_mut().get_mut(&key)
+                && let Some(entries) = cache.extended.get_mut(sql)
+                    && let Some((_, _, entry)) = entries.iter_mut().find(|(_, _, e)| e.declared == declared) {
                         let updated = Rc::make_mut(entry);
                         updated.generic_plan = Some(generic);
                         updated.generic_cost = Some(generic_cost);
                         updated.meta = meta;
                     }
-                }
-            }
         });
     }
 
     pub(crate) fn set_extended_generic_cost(&self, sql: &str, declared: &[TypeId], generic_cost: f64) {
         let key = self.plan_cache_key();
         SESSION_PLAN_CACHES.with(|caches| {
-            if let Some(cache) = caches.borrow_mut().get_mut(&key) {
-                if let Some(entries) = cache.extended.get_mut(sql) {
-                    if let Some((_, _, entry)) = entries.iter_mut().find(|(_, _, e)| e.declared == declared) {
+            if let Some(cache) = caches.borrow_mut().get_mut(&key)
+                && let Some(entries) = cache.extended.get_mut(sql)
+                    && let Some((_, _, entry)) = entries.iter_mut().find(|(_, _, e)| e.declared == declared) {
                         let updated = Rc::make_mut(entry);
                         updated.generic_plan = None;
                         updated.generic_cost = Some(generic_cost);
                     }
-                }
-            }
         });
     }
 
     pub(crate) fn record_extended_custom_plan(&self, sql: &str, declared: &[TypeId], cost: f64) {
         let key = self.plan_cache_key();
         SESSION_PLAN_CACHES.with(|caches| {
-            if let Some(cache) = caches.borrow_mut().get_mut(&key) {
-                if let Some(entries) = cache.extended.get_mut(sql) {
-                    if let Some((_, _, entry)) = entries.iter_mut().find(|(_, _, e)| e.declared == declared) {
+            if let Some(cache) = caches.borrow_mut().get_mut(&key)
+                && let Some(entries) = cache.extended.get_mut(sql)
+                    && let Some((_, _, entry)) = entries.iter_mut().find(|(_, _, e)| e.declared == declared) {
                         let updated = Rc::make_mut(entry);
                         updated.custom_plans = updated.custom_plans.saturating_add(1);
                         updated.total_custom_cost += cost;
                     }
-                }
-            }
         });
     }
 }

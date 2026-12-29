@@ -192,10 +192,9 @@ fn execute_batch(
             .as_map()
             .keys()
             .all(|k| k.len() <= MAX_COALESCED_KEY_LEN)
+        && let Some(req) = batch.pop()
     {
-        if let Some(req) = batch.pop() {
-            return vec![execute_single_plain_no_pending(engine, counters, req)];
-        }
+        return vec![execute_single_plain_no_pending(engine, counters, req)];
     }
     let mut outcomes: Vec<Option<Result<CommitOutcome>>> = vec![None; len];
     let mut saved_slots: Vec<Vec<(RelId, u64)>> = vec![Vec::new(); len];
@@ -305,9 +304,7 @@ fn execute_batch(
     let mut handled = vec![false; len];
     if all_plain_same_scope {
         let (branch, db) = first_scope;
-        for h in &mut handled {
-            *h = true;
-        }
+        handled.fill(true);
         let cp = w.checkpoint();
         let dir = w.directory_root();
         let rec = match directory::load_record(&w.tree(dir), &branch) {
@@ -771,7 +768,8 @@ fn execute_batch(
 
     // Flush pending sequence ceilings for touched or explicitly requested scopes, excluding keys
     // written by succeeded members in this batch so RESTART/DROP are never overwritten.
-    let mut flushed_pending: Vec<(BranchId, Oid, Vec<(RelId, SequenceState)>)> = Vec::new();
+    type ScopePending = (BranchId, Oid, Vec<(RelId, SequenceState)>);
+    let mut flushed_pending: Vec<ScopePending> = Vec::new();
     for ((branch, db), raw_pending) in pending_by_scope {
         let op_indices = only_pending_indices.remove(&(branch, db)).unwrap_or_default();
         let touched_gen = touched_scopes.get(&(branch, db)).copied();

@@ -171,7 +171,12 @@ pub fn merge_on(db: &Database, src: &str, dst: &str, dry_run: bool, resolution: 
     let mut ddl = plan_schema_merge(&mut src_s, &mut dst_s, &src_schema, &dst_schema, resolution, &mut report)?;
     let (mut dml_sql, mut seq_sql) = (Vec::new(), Vec::new());
     plan_row_merge(&mut base_s, &mut src_s, &mut dst_s, &ddl, resolution, &mut report, &mut dml_sql)?;
-    plan_sequence_merge(&mut base_s, &mut src_s, &mut dst_s, &src_schema, &dst_schema, resolution, &mut report, &mut seq_sql)?;
+    let seq_ctx = SequenceMergeInput {
+        src_schema: &src_schema,
+        dst_schema: &dst_schema,
+        resolution,
+    };
+    plan_sequence_merge(&mut base_s, &mut src_s, &mut dst_s, &seq_ctx, &mut report, &mut seq_sql)?;
     drop((base_s, src_s, dst_s, temps));
 
     let mut all_sql = Vec::with_capacity(ddl.pre.len() + dml_sql.len() + seq_sql.len() + ddl.post.len());
@@ -403,11 +408,9 @@ fn plan_schema_merge(
     let replaceable = |t: &str| matches!(t, "view" | "function" | "procedure");
 
     for sc in src_schema {
-        if matches!(sc.object_type, "column" | "constraint") && sc.kind == ChangeKind::Added {
-            if let Some((s, t, _)) = split_col(&sc.name) {
-                if new_tbls.contains(format!("{s}.{t}").as_str()) { continue; }
-            }
-        }
+        if matches!(sc.object_type, "column" | "constraint") && sc.kind == ChangeKind::Added
+            && let Some((s, t, _)) = split_col(&sc.name)
+                && new_tbls.contains(format!("{s}.{t}").as_str()) { continue; }
         let label = format!("{} {}", sc.object_type, sc.name);
         let dc = dst_map.get(&(sc.object_type, sc.name.as_str())).copied();
         let emit = |list: &mut Vec<String>, rep: &mut MergeReport, stmt: String| {
@@ -441,7 +444,7 @@ fn plan_schema_merge(
             (ChangeKind::Removed, Some(_)) => {
                 mark_blocked(&mut ddl, sc);
                 record_conflict(report, res, "schema", label.clone(), None, "delete_modify", format!("source dropped {label} while target modified it"));
-                if res == MergeResolution::Theirs { if let Some(stmt) = synth_drop(sc) { record_meta(&mut ddl, sc, false); emit(&mut ddl.post, report, stmt); } }
+                if res == MergeResolution::Theirs && let Some(stmt) = synth_drop(sc) { record_meta(&mut ddl, sc, false); emit(&mut ddl.post, report, stmt); }
             }
             (ChangeKind::Modified, None) if sc.object_type == "table" => {}
             (ChangeKind::Modified, None) if replaceable(sc.object_type) => {
@@ -456,15 +459,14 @@ fn plan_schema_merge(
                 let (s_sql, d_sql) = (synth_create(src_s, sc)?, dc.map(|d| synth_create(dst_s, d)).transpose()?.flatten());
                 if s_sql.as_deref().zip(d_sql.as_deref()).is_some_and(|(a, b)| norm_sql(a) == norm_sql(b)) { continue; }
                 record_conflict(report, res, "schema", label.clone(), None, "modify_modify", format!("both branches modified {label} differently"));
-                if res == MergeResolution::Theirs { if let Some(st) = s_sql { emit(&mut ddl.pre, report, st); } }
+                if res == MergeResolution::Theirs && let Some(st) = s_sql { emit(&mut ddl.pre, report, st); }
             }
             (ChangeKind::Modified, Some(other)) => {
                 let ctype = if other == ChangeKind::Removed { "modify_delete" } else { "modify_modify" };
                 mark_blocked(&mut ddl, sc);
                 record_conflict(report, res, "schema", label.clone(), None, ctype, format!("conflicting schema changes on {label}"));
-                if res == MergeResolution::Theirs && replaceable(sc.object_type) {
-                    if let Some(st) = synth_create(src_s, sc)? { emit(&mut ddl.pre, report, st); }
-                }
+                if res == MergeResolution::Theirs && replaceable(sc.object_type)
+                    && let Some(st) = synth_create(src_s, sc)? { emit(&mut ddl.pre, report, st); }
             }
             (_, Some(_)) => {
                 mark_blocked(&mut ddl, sc);
@@ -487,9 +489,8 @@ fn record_meta(ddl: &mut PlannedDdl, sc: &SchemaChange, added: bool) {
 
 fn mark_blocked(ddl: &mut PlannedDdl, sc: &SchemaChange) {
     if sc.object_type == "table" { ddl.blocked_tables.insert(sc.name.clone()); }
-    else if sc.object_type == "column" {
-        if let Some((s, t, _)) = split_col(&sc.name) { ddl.blocked_tables.insert(format!("{s}.{t}")); }
-    }
+    else if sc.object_type == "column"
+        && let Some((s, t, _)) = split_col(&sc.name) { ddl.blocked_tables.insert(format!("{s}.{t}")); }
 }
 
 fn plan_row_merge(
@@ -569,11 +570,17 @@ fn plan_row_merge(
     Ok(())
 }
 
+struct SequenceMergeInput<'a> {
+    src_schema: &'a [SchemaChange],
+    dst_schema: &'a [SchemaChange],
+    resolution: MergeResolution,
+}
+
 fn plan_sequence_merge(
     base_s: &mut Session, src_s: &mut Session, dst_s: &mut Session,
-    src_schema: &[SchemaChange], dst_schema: &[SchemaChange],
-    res: MergeResolution, report: &mut MergeReport, seq_sql: &mut Vec<String>,
+    input: &SequenceMergeInput<'_>, report: &mut MergeReport, seq_sql: &mut Vec<String>,
 ) -> Result<(), PgError> {
+    let (src_schema, dst_schema, res) = (input.src_schema, input.dst_schema, input.resolution);
     let (bs, ss, ds) = (list_relations(base_s, "'S'")?, list_relations(src_s, "'S'")?, list_relations(dst_s, "'S'")?);
     let read_seq = |s: &mut Session, t: &TableInfo| -> Result<Option<(String, String)>, PgError> {
         Ok(query_text(s, &format!("SELECT last_value::text, is_called::text FROM {}", t.sql))?.pop().and_then(|r| match r.as_slice() {

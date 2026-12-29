@@ -47,7 +47,7 @@ pub struct ServeParams {
 
 fn resolve_listen_info(server: &pgarbor_wire::Server, primary_host: &str, default_port: u16) -> CliResult<(u16, String)> {
     match (server.tcp_addr(), server.unix_paths().first()) {
-        (Some(a), _) => Ok((a.port(), format!("{primary_host}:{}", a.port()))),
+        (Some(a), _) => Ok((a.port(), crate::serve_runtime::format_host_port(primary_host, a.port()))),
         (None, Some(p)) => {
             let port = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(".s.PGSQL.")).and_then(|s| s.parse().ok()).unwrap_or(default_port);
             Ok((port, p.display().to_string()))
@@ -111,6 +111,8 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         }
         let _ = db.engine().branches().record_connection(&branch_id, crate::humanize::now_unix_ms());
     }
+    let listen_hosts = crate::serve_runtime::parse_listen_addresses(&host);
+    let primary_host = listen_hosts.first().cloned().unwrap_or_default();
     if let Some(range) = branch_port_range {
         let recorded = db.engine().branches().all_branch_ports().unwrap_or_default();
         let _allocator = pgarbor_wire::listener::BranchPortAllocator::new(range.start, range.end)
@@ -124,8 +126,9 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             .flatten()
             .is_some_and(|d| d.id == branch_id);
         if !is_default {
+            let probe_hosts = if listen_hosts.is_empty() { vec![host.clone()] } else { listen_hosts.clone() };
             let _ = db.engine().branches().assign_branch_port(&branch_id, range, |p| {
-                std::net::TcpListener::bind((host.as_str(), p)).is_err()
+                probe_hosts.iter().any(|h| std::net::TcpListener::bind((h.as_str(), p)).is_err())
             });
         }
         ctx.info(&format!("pgarbor: branch port range enabled: {range}"));
@@ -191,8 +194,6 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         ));
     }
     cfg.command_line_gucs = settings;
-    let listen_hosts = crate::serve_runtime::parse_listen_addresses(&host);
-    let primary_host = listen_hosts.first().cloned().unwrap_or_default();
     cfg.listen = listen_hosts.iter().map(|h| pgarbor_wire::ListenAddr::Tcp { host: h.clone(), port: opts.port }).collect();
     if let Some(dir) = &opts.socket_dir {
         cfg.listen.push(pgarbor_wire::ListenAddr::Unix { dir: dir.clone(), port: opts.port });
@@ -267,6 +268,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         None
     };
     cfg.oidc = crate::serve_runtime::parse_oidc_env()?;
+    cfg.masking = crate::serve_runtime::load_masking_config(opts.masking_config.as_deref())?;
     cfg.validate()
         .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
     let listening = |port| crate::pid_file::Listening { port, socket_dir: opts.socket_dir.as_deref().and_then(|p| p.to_str()), host: &primary_host };

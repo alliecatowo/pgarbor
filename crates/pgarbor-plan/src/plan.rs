@@ -187,7 +187,11 @@ impl PlanNode {
             NodeKind::NestedLoop(n) => n.outer.driving_scans(found),
             NodeKind::MergeJoin(n) => n.left.driving_scans(found),
             NodeKind::Append(_) => self.children().into_iter().for_each(|c| c.driving_scans(found)),
-            NodeKind::Project(_) | NodeKind::Filter(_) | NodeKind::Sort(_) | NodeKind::Aggregate(_) => {
+            NodeKind::Project(_)
+            | NodeKind::Filter(_)
+            | NodeKind::Sort(_)
+            | NodeKind::Aggregate(_)
+            | NodeKind::Distinct(_) => {
                 self.children().into_iter().for_each(|c| c.driving_scans(found))
             }
             _ => {}

@@ -15,7 +15,7 @@ pub(super) const BRANCH_MUTATION_FNS: &[&str] = &[
 
 pub(super) const FORBIDDEN_READ_ONLY_KEYWORDS: &[&str] = &[
     "insert", "update", "delete", "merge", "drop", "create", "alter", "truncate", "copy",
-    "grant", "revoke", "do", "call", "set", "reset", "vacuum", "analyze", "reindex",
+    "grant", "revoke", "do", "call", "set", "reset", "vacuum", "analyze", "analyse", "reindex",
     "lock", "into", "commit", "rollback", "begin", "savepoint", "prepare", "execute",
     "deallocate", "discard", "load", "listen", "notify", "unlisten", "cluster",
     "checkpoint", "refresh", "reassign", "abort",
@@ -100,7 +100,7 @@ fn sql_str_continuation(bytes: &[u8], from: usize) -> Option<usize> {
             b' ' | b'\t' | 0x0b | 0x0c => i += 1,
             b'-' if bytes.get(i + 1) == Some(&b'-') => {
                 i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' { i += 1; }
             }
             b'\'' => return nl.then_some(i),
             _ => return None,
@@ -122,7 +122,7 @@ pub(super) fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlScanTok>, &'static str
         }
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
             i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -298,7 +298,95 @@ pub(super) fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlScanTok>, &'static str
     Ok(out)
 }
 
+const LEXER_DESYNC_GUCS: &[&str] = &["standard_conforming_strings", "backslash_quote"];
+
+fn is_lexer_desync_guc(name: &str) -> bool {
+    let trimmed = name.trim().to_ascii_lowercase();
+    LEXER_DESYNC_GUCS.iter().any(|g| trimmed == *g)
+}
+
+fn stmt_has_lexer_desync(toks: &[&SqlScanTok]) -> bool {
+    let mut i = 0usize;
+    while i < toks.len() {
+        match toks[i] {
+            SqlScanTok::Word(w) if w == "set" => {
+                let mut j = i + 1;
+                if let Some(SqlScanTok::Word(scope)) = toks.get(j)
+                    && matches!(scope.as_str(), "local" | "session")
+                {
+                    j += 1;
+                }
+                if let Some(SqlScanTok::Word(guc) | SqlScanTok::Ident(guc)) = toks.get(j)
+                    && is_lexer_desync_guc(guc)
+                {
+                    return true;
+                }
+            }
+            SqlScanTok::Word(w) if w == "reset" => {
+                if let Some(SqlScanTok::Word(target) | SqlScanTok::Ident(target)) = toks.get(i + 1)
+                    && (target == "all" || is_lexer_desync_guc(target))
+                {
+                    return true;
+                }
+            }
+            SqlScanTok::Word(w) | SqlScanTok::Ident(w) if w == "set_config" => {
+                if matches!(toks.get(i + 1), Some(SqlScanTok::LParen)) {
+                    let mut depth = 0usize;
+                    let mut first_arg_plain_safe = true;
+                    let mut seen_arg_tok = false;
+                    let mut arg_str = String::new();
+                    for tok in toks.iter().skip(i + 1) {
+                        match tok {
+                            SqlScanTok::LParen => {
+                                depth += 1;
+                                if depth > 1 {
+                                    first_arg_plain_safe = false;
+                                }
+                            }
+                            SqlScanTok::RParen => {
+                                if depth == 1 {
+                                    break;
+                                }
+                                depth = depth.saturating_sub(1);
+                            }
+                            SqlScanTok::Str(s) if depth == 1 => {
+                                if seen_arg_tok {
+                                    // Adjacent or concatenated literal parts: combine conservatively.
+                                    first_arg_plain_safe = false;
+                                }
+                                seen_arg_tok = true;
+                                arg_str.push_str(&s.to_ascii_lowercase());
+                            }
+                            SqlScanTok::EscStr(_) => {
+                                return true;
+                            }
+                            _ if depth >= 1 => {
+                                first_arg_plain_safe = false;
+                                if let SqlScanTok::Word(arg_w) | SqlScanTok::Ident(arg_w) = tok
+                                    && is_lexer_desync_guc(arg_w)
+                                {
+                                    return true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if is_lexer_desync_guc(&arg_str) || !seen_arg_tok || !first_arg_plain_safe {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 fn stmt_contains_branch_mutation(toks: &[&SqlScanTok]) -> bool {
+    if stmt_has_lexer_desync(toks) {
+        return true;
+    }
     let mut concat_str = String::new();
     let mut i = 0usize;
     while i < toks.len() {
@@ -317,10 +405,10 @@ fn stmt_contains_branch_mutation(toks: &[&SqlScanTok]) -> bool {
             SqlScanTok::Word(w) => match w.as_str() {
                 "do" | "prepare" | "execute" | "call" | "copy" => return true,
                 "alter" => {
-                    if let Some(SqlScanTok::Word(obj)) = toks.get(i + 1) {
-                        if matches!(obj.as_str(), "system" | "role" | "database" | "user") {
-                            return true;
-                        }
+                    if let Some(SqlScanTok::Word(obj)) = toks.get(i + 1)
+                        && matches!(obj.as_str(), "system" | "role" | "database" | "user")
+                    {
+                        return true;
                     }
                 }
                 "create" => {
@@ -332,13 +420,13 @@ fn stmt_contains_branch_mutation(toks: &[&SqlScanTok]) -> bool {
                             break;
                         }
                     }
-                    if let Some(SqlScanTok::Word(obj)) = toks.get(j) {
-                        if matches!(
+                    if let Some(SqlScanTok::Word(obj)) = toks.get(j)
+                        && matches!(
                             obj.as_str(),
                             "function" | "procedure" | "trigger" | "rule" | "extension" | "aggregate" | "operator"
-                        ) {
-                            return true;
-                        }
+                        )
+                    {
+                        return true;
                     }
                 }
                 _ => {}
@@ -411,12 +499,11 @@ pub fn is_read_only_sql(sql: &str) -> bool {
                     if FORBIDDEN_READ_ONLY_KEYWORDS.contains(&s) || FORBIDDEN_READ_ONLY_FUNCTIONS.contains(&s) {
                         return false;
                     }
-                    if s == "share" {
-                        if let Some(SqlScanTok::Word(prev)) = idx.checked_sub(1).and_then(|p| toks.get(p)) {
-                            if matches!(prev.as_str(), "for" | "key") {
-                                return false;
-                            }
-                        }
+                    if s == "share"
+                        && let Some(SqlScanTok::Word(prev)) = idx.checked_sub(1).and_then(|p| toks.get(p))
+                        && matches!(prev.as_str(), "for" | "key")
+                    {
+                        return false;
                     }
                 }
                 SqlScanTok::Str(_) | SqlScanTok::EscStr(_) | SqlScanTok::LParen | SqlScanTok::RParen | SqlScanTok::Semi => {}
@@ -625,5 +712,46 @@ mod tests {
             assert!(contains_branch_mutation_sql(s), "expected branch mutation blocked: {s}");
         }
         assert!(!contains_branch_mutation_sql(r"SELECT E'hello\nworld'"));
+    }
+
+    #[test]
+    fn bare_cr_terminates_line_comments_and_continuations() {
+        let bare_cr = "SELECT 1 -- hi\r; DROP TABLE x";
+        assert!(!is_read_only_sql(bare_cr), "bare CR must end -- comment");
+        assert!(!is_single_statement_sql(bare_cr), "bare CR must reveal second statement");
+        assert!(contains_branch_mutation_sql("SELECT 1 -- hi\r; DO $$ BEGIN END $$"));
+        assert!(is_read_only_sql("-- hi\r\nSELECT 1"));
+        assert!(is_single_statement_sql("-- hi\r\nSELECT 1"));
+        let e_cont_cr = "SELECT E'a' -- comment\r'\\''; DELETE FROM users; --'";
+        assert!(!is_read_only_sql(e_cont_cr), "bare CR inside E-string continuation comment");
+        assert!(!is_single_statement_sql(e_cont_cr));
+        assert!(!is_read_only_sql("ANALYSE users"));
+        assert!(!is_read_only_sql("EXPLAIN ANALYSE SELECT 1"));
+        assert!(!is_read_only_sql("/* multi\rline\ncomment */ ANALYSE users"));
+    }
+
+    #[test]
+    fn lexer_desync_gucs_and_set_config_are_rejected() {
+        for q in [
+            "SET standard_conforming_strings = off",
+            "set local Standard_Conforming_Strings to 'off'",
+            "SET SESSION backslash_quote = on",
+            "SET \"standard_conforming_strings\" = off",
+            "RESET standard_conforming_strings",
+            "RESET backslash_quote",
+            "RESET ALL",
+            "SELECT set_config('standard_conforming_strings', 'off', false)",
+            "SELECT pg_catalog.set_config('STANDARD_CONFORMING_STRINGS', 'off', true)",
+            "SELECT \"set_config\"('backslash_quote', 'on', false)",
+            "SELECT pg_catalog.\"set_config\"($tag$standard_conforming_strings$tag$, 'off', false)",
+            "SELECT set_config(E'standard_conforming_strings', 'off', false)",
+            "SELECT set_config(E'\\x73tandard_conforming_strings', 'off', false)",
+            "SELECT set_config(U&'\\0073tandard_conforming_strings', 'off', false)",
+            "SELECT set_config('standard_' || 'conforming_strings', 'off', false)",
+        ] {
+            assert!(!is_read_only_sql(q), "expected not read-only: {q}");
+            assert!(contains_branch_mutation_sql(q), "expected blocked in branch mutation: {q}");
+            assert!(validate_read_only_filter(q).is_err(), "expected blocked in filter: {q}");
+        }
     }
 }

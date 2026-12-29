@@ -96,72 +96,21 @@ impl crate::engine::Engine {
 
     /// Read the highest recorded `page_generation` across file identity, backup, and replication metadata.
     pub(crate) fn read_page_generation(container: &pgarbor_storage::Container) -> Result<u64> {
-        let snap = container.snapshot();
-        let dir = snap.directory();
-        let id_gen = directory::file_identity(&dir)?.map_or(0, |r| r.page_generation);
-        let bkp_gen = match dir.get(pgarbor_storage::backup::META_BACKUP_IDENTITY)? {
-            Some(b) => serde_json::from_slice::<pgarbor_storage::backup::SourceIdentity>(&b)
-                .map_err(|e| pgarbor_storage::error::corrupt(format!("bad backup identity metadata: {e}")))?.page_generation,
-            None => 0,
-        };
-        let repl_gen = match dir.get(b"Mpage_generation")? {
-            Some(b) => u64::from_le_bytes(<[u8; 8]>::try_from(b.as_slice())
-                .map_err(|_| pgarbor_common::PgError::corruption("malformed Mpage_generation"))?),
-            None => 0,
-        };
-        Ok(id_gen.max(bkp_gen).max(repl_gen))
+        pgarbor_storage::wal::read_directory_page_generation(&container.snapshot())
     }
 
-    /// Inspect `<path>.wal` on open (even when `options.micro_wal == false`), replay on writable
-    /// open, fail closed `55000` on read-only open with un-checkpointed frames, and attach or unlink.
+    /// Idempotent engine-level guard: WAL recovery, read-only un-checkpointed rejection,
+    /// encrypted rejection, and attach/unlink are enforced directly in `Container::open_with`.
     pub(crate) fn recover_or_attach_wal(
-        container: &pgarbor_storage::Container, path: &std::path::Path, options: &crate::options::EngineOptions,
+        container: &pgarbor_storage::Container, _path: &std::path::Path, options: &crate::options::EngineOptions,
     ) -> Result<()> {
         let sb = container.superblock();
         let vfs = container.vfs();
         if options.micro_wal && (vfs.is_encrypted() || (sb.feature_flags & pgarbor_storage::FEATURE_ENCRYPTED_PAGES) != 0) {
             return Err(pgarbor_storage::wal::wal_enc_error());
         }
-        let wal_path = pgarbor_storage::wal::wal_path_for(path);
-        let wal_exists = vfs.exists(&wal_path).map_err(|e| pgarbor_storage::error::open_failed(&wal_path, &e))?;
-        let page_gen = Self::read_page_generation(container)?;
-        if wal_exists {
-            if options.read_only {
-                let file = vfs.open(&wal_path, pgarbor_storage::OpenMode::ReadOnly)
-                    .map_err(|e| pgarbor_storage::error::open_failed(&wal_path, &e))?;
-                let report = pgarbor_storage::wal::read_valid_frames(file.as_ref(), &wal_path, &sb, page_gen)?;
-                if !report.frames.is_empty() {
-                    return Err(pgarbor_common::PgError::new(
-                        pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                        format!("cannot open database \"{}\" read-only: micro-WAL \"{}\" contains {} un-checkpointed frame(s)",
-                            path.display(), wal_path.display(), report.frames.len()),
-                    ));
-                }
-                return Ok(());
-            }
-            let (mut wal, _rep) = pgarbor_storage::wal::MicroWal::open(
-                Arc::clone(vfs), &wal_path, &sb, page_gen, options.sync,
-            )?;
-            wal.checkpoint_into(container, page_gen)?;
-            let page_gen_after = Self::read_page_generation(container)?;
-            if options.micro_wal {
-                if page_gen_after != page_gen {
-                    wal.reset(container.commit_seq(), page_gen_after)?;
-                }
-                container.attach_wal(wal, page_gen_after);
-            } else {
-                drop(wal);
-                match vfs.remove_file(&wal_path) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(pgarbor_common::PgError::io(&format!("could not remove file \"{}\"", wal_path.display()), &e)),
-                }
-                if options.sync == pgarbor_storage::SyncMode::Full {
-                    let dir = pgarbor_storage::io::parent_dir(&wal_path);
-                    vfs.sync_dir(&dir).map_err(|e| pgarbor_storage::error::fsync_failed(&dir, &e))?;
-                }
-            }
-        } else if options.micro_wal && !options.read_only {
+        if options.micro_wal && !options.read_only && !container.has_wal() {
+            let page_gen = Self::read_page_generation(container)?;
             container.create_and_attach_wal(page_gen)?;
         }
         Ok(())
@@ -446,10 +395,9 @@ pub(crate) fn apply_commit_with_pending(
     apply_parts_with_pending(txn, map, range_deletes, sorted_runs, pending, w)
 }
 
-fn split_shared_and_local(
-    db: Oid,
-    map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
-) -> (BTreeMap<Vec<u8>, Option<Vec<u8>>>, BTreeMap<Vec<u8>, Option<Vec<u8>>>) {
+type OverlayKvMap = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
+fn split_shared_and_local(db: Oid, map: OverlayKvMap) -> (OverlayKvMap, OverlayKvMap) {
     if db == SHARED_DATABASE_OID || !map.keys().any(|k| is_shared_key(k)) {
         return (BTreeMap::new(), map);
     }

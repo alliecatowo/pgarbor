@@ -707,11 +707,10 @@ fn with_fork_role_names(base: &CatalogSnapshot, parent: &CatalogSnapshot) -> Res
     let mut data = parent.data().clone();
     let mut taken: BTreeSet<String> = data.roles.values().map(|r| r.name.clone()).collect();
     for (oid, role) in data.roles.iter_mut() {
-        if let Some(old) = base.role(*oid) {
-            if old.name != role.name && taken.insert(old.name.clone()) {
+        if let Some(old) = base.role(*oid)
+            && old.name != role.name && taken.insert(old.name.clone()) {
                 role.name = old.name.clone();
             }
-        }
     }
     CatalogSnapshot::build(parent.version(), data)
 }
@@ -870,7 +869,7 @@ fn insert_statement(t: &TableChanges, after: &[&Row]) -> String {
     }
     let overriding = if t.shape.identity_always.contains(&true) { " OVERRIDING SYSTEM VALUE" } else { "" };
     let values: Vec<_> = after.iter().map(|row| {
-        let values: Vec<_> = row.iter().zip(&t.shape.writable).filter_map(|(v, w)| w.then(|| literal(v))).collect();
+        let values: Vec<_> = row.iter().zip(&t.shape.writable).filter(|&(_, w)| *w).map(|(v, _)| literal(v)).collect();
         format!("({})", values.join(", "))
     }).collect();
     format!("INSERT INTO {} ({}){overriding} VALUES {}", t.table.sql, columns.join(", "), values.join(", "))
@@ -1241,12 +1240,11 @@ fn release<'a>(target: &mut Session, held: &mut Vec<Pending<'a>>, pending: &mut 
         target.simple_query("RELEASE SAVEPOINT pgarbor_release")?;
         Ok(safe)
     };
-    if let Some(together) = replace_together(held) {
-        if run_safely(target, &together)? {
+    if let Some(together) = replace_together(held)
+        && run_safely(target, &together)? {
             held.clear();
             return Ok(());
         }
-    }
     let before = held.len();
     let mut kept = Vec::new();
     for delete in std::mem::take(held) {

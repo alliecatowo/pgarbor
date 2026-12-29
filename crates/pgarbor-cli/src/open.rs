@@ -280,18 +280,23 @@ fn nearby_database(path: &Path) -> Option<std::path::PathBuf> {
 }
 
 fn cli_open_error(path: &Path, err: PgError) -> CliError {
+    if err.sqlstate == SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE && err.message.contains("micro-WAL") {
+        return CliError::from(err).with_hint(
+            "open the database writable (without --read-only) to replay and checkpoint pending micro-WAL frames",
+        );
+    }
     if err.sqlstate == SqlState::OBJECT_IN_USE {
         let mut cli = CliError::from(err);
         cli.message = format!("database file \"{}\" is in use by another process", path.display());
         cli.hint = Some("Close the other PGArbor process, or connect to it through its server.".to_string());
-        if let Ok(Some(info)) = crate::serve_registry::read_info(path) {
-            if let Some(listener) = info.listeners.first() {
-                cli.message = format!(
-                    "database file \"{}\" is in use by pgarbor serve (pid {}, branch {} on {}:{})",
-                    path.display(), info.pid, listener.branch, listener.host, listener.port
-                );
-                cli.hint = Some("use pgarbor branch exec to reach other branches of a served database, or stop the server".to_string());
-            }
+        if let Ok(Some(info)) = crate::serve_registry::read_info(path)
+            && let Some(listener) = info.listeners.first()
+        {
+            cli.message = format!(
+                "database file \"{}\" is in use by pgarbor serve (pid {}, branch {} on {}:{})",
+                path.display(), info.pid, listener.branch, listener.host, listener.port
+            );
+            cli.hint = Some("use pgarbor branch exec to reach other branches of a served database, or stop the server".to_string());
         }
         return cli;
     }
@@ -299,6 +304,112 @@ fn cli_open_error(path: &Path, err: PgError) -> CliError {
         return missing_file(path);
     }
     CliError::from(err)
+}
+
+/// Outcome of inspecting a `<path>.wal` micro-WAL sidecar against an open container.
+pub(crate) enum WalSidecarStatus {
+    Absent,
+    Clean { wal_path: std::path::PathBuf },
+    PendingFrames { wal_path: std::path::PathBuf, frames: usize, valid_bytes: u64, file_bytes: u64 },
+    TruncatedTail { wal_path: std::path::PathBuf, reason: String },
+    Error { wal_path: std::path::PathBuf, message: String },
+}
+
+fn read_container_page_generation(container: &Container) -> pgarbor_common::Result<u64> {
+    use pgarbor_common::KvRead as _;
+    let snap = container.snapshot();
+    let dir = snap.directory();
+    let id_gen = pgarbor_branches::directory::file_identity(&dir)?.map_or(0, |r| r.page_generation);
+    let bkp_gen = pgarbor_storage::backup::read_source_identity(&snap)?.map_or(0, |s| s.page_generation);
+    let repl_gen = match dir.get(b"Mpage_generation")? {
+        Some(b) => u64::from_le_bytes(
+            <[u8; 8]>::try_from(b.as_slice())
+                .map_err(|_| PgError::corruption("malformed Mpage_generation"))?,
+        ),
+        None => 0,
+    };
+    Ok(id_gen.max(bkp_gen).max(repl_gen))
+}
+
+/// Inspect `<path>.wal` read-only against `container`'s superblock and `page_generation`.
+pub(crate) fn inspect_wal_sidecar(path: &Path, container: &Container) -> WalSidecarStatus {
+    use pgarbor_storage::{OpenMode, Vfs as _};
+    let wal_path = pgarbor_storage::wal::wal_path_for(path);
+    match std::fs::symlink_metadata(&wal_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return WalSidecarStatus::Absent,
+        Err(e) => {
+            return WalSidecarStatus::Error {
+                wal_path,
+                message: format!("could not inspect micro-WAL: {e}"),
+            };
+        }
+        Ok(m) if !m.is_file() => {
+            return WalSidecarStatus::Error {
+                wal_path,
+                message: "micro-WAL path is not a regular file".to_string(),
+            };
+        }
+        Ok(_) => {}
+    }
+    let page_gen = match read_container_page_generation(container) {
+        Ok(g) => g,
+        Err(e) => {
+            return WalSidecarStatus::Error {
+                wal_path,
+                message: format!("could not read page generation: {}", e.message),
+            };
+        }
+    };
+    let vfs = pgarbor_storage::OsVfs;
+    let file = match vfs.open(&wal_path, OpenMode::ReadOnly) {
+        Ok(f) => f,
+        Err(e) => {
+            return WalSidecarStatus::Error {
+                wal_path,
+                message: format!("could not open micro-WAL: {e}"),
+            };
+        }
+    };
+    let sb = container.superblock();
+    match pgarbor_storage::wal::read_valid_frames(file.as_ref(), &wal_path, &sb, page_gen) {
+        Err(e) => WalSidecarStatus::Error { wal_path, message: e.message.clone() },
+        Ok(report) if !report.frames.is_empty() => WalSidecarStatus::PendingFrames {
+            wal_path,
+            frames: report.frames.len(),
+            valid_bytes: report.valid_bytes,
+            file_bytes: report.file_bytes,
+        },
+        Ok(report) if report.truncated_tail => WalSidecarStatus::TruncatedTail {
+            wal_path,
+            reason: report.stop_reason.unwrap_or_else(|| "truncated or corrupt tail".to_string()),
+        },
+        Ok(_) => WalSidecarStatus::Clean { wal_path },
+    }
+}
+
+/// Fail closed with an actionable message if `<path>.wal` has un-checkpointed frames or errors.
+pub(crate) fn ensure_no_pending_wal(path: &Path, container: &Container, action: &str) -> CliResult<()> {
+    match inspect_wal_sidecar(path, container) {
+        WalSidecarStatus::Absent | WalSidecarStatus::Clean { .. } => Ok(()),
+        WalSidecarStatus::PendingFrames { wal_path, frames, .. } => Err(CliError::refused(format!(
+            "cannot {action} \"{}\": micro-WAL \"{}\" contains {frames} un-checkpointed frame(s)",
+            path.display(),
+            wal_path.display()
+        ))
+        .with_hint("open the database writable to replay and checkpoint pending micro-WAL frames before retrying")),
+        WalSidecarStatus::TruncatedTail { wal_path, reason } => Err(CliError::refused(format!(
+            "cannot {action} \"{}\": micro-WAL \"{}\" has truncated/corrupt tail ({reason})",
+            path.display(),
+            wal_path.display()
+        ))
+        .with_hint("open the database writable (or run pgarbor doctor) to inspect and recover the micro-WAL before retrying")),
+        WalSidecarStatus::Error { wal_path, message } => Err(CliError::refused(format!(
+            "cannot {action} \"{}\": micro-WAL \"{}\" could not be validated: {message}",
+            path.display(),
+            wal_path.display()
+        ))
+        .with_hint("run pgarbor doctor to inspect the database and its micro-WAL sidecar")),
+    }
 }
 
 #[cfg(test)]

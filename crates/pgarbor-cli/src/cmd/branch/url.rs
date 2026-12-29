@@ -3,6 +3,7 @@
 //! Resolution order:
 //! 1. Live `pgarbor serve` discovery file (`<db>.serve.json`), matched by branch id then name.
 //! 2. Stable recorded port in directory metadata (`Mbranch_ports`).
+//!
 //! Never silently falls back to another branch's port.
 use std::path::Path;
 
@@ -80,8 +81,8 @@ fn resolve_from_serve_info(
             live: true,
         });
     }
-    if info.branch_routing {
-        if let Some(listener) = info.listeners.first() {
+    if info.branch_routing
+        && let Some(listener) = info.listeners.first() {
             let host = normalize_client_host(&listener.host);
             let url = format_routed_url(user, &host, listener.port, database, branch_name);
             return Some(BranchUrlReport {
@@ -93,7 +94,6 @@ fn resolve_from_serve_info(
                 live: true,
             });
         }
-    }
     None
 }
 
@@ -122,11 +122,10 @@ pub fn resolve_branch_url(
     database: &str,
     default_host: &str,
 ) -> CliResult<BranchUrlReport> {
-    if let Some(info) = serve_registry::read_info(db_path)? {
-        if let Some(report) = resolve_from_serve_info(&info, branch_name, user, database) {
+    if let Some(info) = serve_registry::read_info(db_path)?
+        && let Some(report) = resolve_from_serve_info(&info, branch_name, user, database) {
             return Ok(report);
         }
-    }
 
     let db = open::open_database(db_path, &open::OpenSpec::read_only())?;
     let branches = db.list_branches(false)?;

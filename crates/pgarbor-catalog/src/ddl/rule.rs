@@ -201,7 +201,8 @@ impl<'a> CatalogTxn<'a> {
     /// ALTER TABLE .. ENABLE | DISABLE [REPLICA | ALWAYS] RULE name (PG `EnableDisableRule`): sets the rule's
     /// `ev_enabled` to `mode` (`'O'`, `'D'`, `'R'` or `'A'`). Nothing changes when it already has that value.
     pub fn set_rule_enabled(&mut self, table: Oid, name: &str, mode: u8) -> Result<()> {
-        let rel = self.rule_relation(table)?;
+        let snap = self.snapshot()?;
+        let rel = snap.relation(table).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
         if rel.kind == RelKind::View {
             let action = match mode {
                 b'D' => "DISABLE RULE",
@@ -215,6 +216,7 @@ impl<'a> CatalogTxn<'a> {
             )
             .with_detail("This operation is not supported for views."));
         }
+        let rel = self.rule_relation(table)?;
         match rel.rules.iter().find(|r| r.name == name) {
             None => return Err(missing_rule(name, &rel.name)),
             Some(r) if r.enabled == mode => return Ok(()),
@@ -257,6 +259,15 @@ mod tests {
                 assert_eq!(err.message, format!("ALTER action {action} cannot be performed on relation \"v\""));
                 assert_eq!(err.detail.as_deref(), Some("This operation is not supported for views."));
             }
+            Ok(())
+        })?;
+        // System views must report 42809 WRONG_OBJECT_TYPE before IsSystemRelation (42501).
+        let sys_view_oid = _env.resolve_relation(Some("pg_catalog"), "pg_views")?.oid;
+        crate::testing::run(&mut kv, &_env, |t| {
+            let err = t.set_rule_enabled(sys_view_oid, RETURN_RULE, b'D').unwrap_err();
+            assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
+            assert_eq!(err.message, "ALTER action DISABLE RULE cannot be performed on relation \"pg_views\"");
+            assert_eq!(err.detail.as_deref(), Some("This operation is not supported for views."));
             Ok(())
         })?;
         Ok(())

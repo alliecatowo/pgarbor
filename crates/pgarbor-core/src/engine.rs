@@ -67,9 +67,14 @@ use std::sync::Arc;
 /// (amendment pgarbor-common-row-versions).
 pub const FIRST_TXN_ID: u64 = 3;
 
-/// Background checkpointer wakeup interval for flushing deferred commits.
+/// Background checkpointer wakeup interval for flushing unlogged deferred commits (`synchronous_commit=off`).
 #[cfg(not(target_arch = "wasm32"))]
 const CHECKPOINTER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Maximum age before the background checkpointer checkpoints a micro-WAL on timeout (keeps
+/// APFS `F_FULLFSYNC` bursts off hot single-client WAL workloads).
+#[cfg(not(target_arch = "wasm32"))]
+const WAL_CHECKPOINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Reserved backend PID for the real background checkpointer thread (distinct from
 /// autovacuum launcher at `FIRST_PID - 1` and client backends starting at `FIRST_PID`).
@@ -121,13 +126,15 @@ impl Checkpointer {
         let spawned = std::thread::Builder::new()
             .name("pgarbor-checkpointer".into())
             .spawn(move || {
+                let mut last_checkpoint = std::time::Instant::now();
                 loop {
                     let (lock, cv) = &*stop;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     if *guard {
                         break;
                     }
-                    if !wake.swap(false, Ordering::AcqRel) {
+                    let mut explicit_wake = wake.swap(false, Ordering::AcqRel);
+                    if !explicit_wake {
                         let (next_guard, _) = cv
                             .wait_timeout(guard, CHECKPOINTER_INTERVAL)
                             .unwrap_or_else(|e| e.into_inner());
@@ -135,14 +142,19 @@ impl Checkpointer {
                         if *guard {
                             break;
                         }
-                        wake.store(false, Ordering::Release);
+                        explicit_wake = wake.swap(false, Ordering::AcqRel);
                     }
                     drop(guard);
                     if container.is_poisoned() {
                         break;
                     }
-                    if container.has_pending_durable() {
+                    let should_flush = container.has_unlogged_deferred()
+                        || (explicit_wake && container.has_pending_durable())
+                        || (container.has_pending_durable()
+                            && last_checkpoint.elapsed() >= WAL_CHECKPOINT_TIMEOUT);
+                    if should_flush {
                         let _ = container.flush_durable();
+                        last_checkpoint = std::time::Instant::now();
                     }
                 }
             });
@@ -455,7 +467,8 @@ impl Engine {
         let vfs = Self::vfs_of(options);
         let oopts = pgarbor_storage::OpenOptions {
             read_only: options.read_only, sync: options.sync,
-            cache_pages: options.cache_pages, verify: options.verify, ..Default::default()
+            cache_pages: options.cache_pages, verify: options.verify,
+            micro_wal: options.micro_wal, ..Default::default()
         };
         let container = Container::open_with(vfs, path, &oopts)?;
         Self::recover_or_attach_wal(&container, path, options)?;
@@ -501,9 +514,14 @@ impl Engine {
             return Ok(());
         }
         let seq_res = self.sequences.flush_all(self);
-        let dur_res = self.container.flush_durable();
-        let wal_res = if seq_res.is_ok() && dur_res.is_ok() { self.container.unlink_wal_clean() } else { Ok(()) };
-        seq_res?; dur_res?; wal_res
+        if seq_res.is_ok() {
+            let wal_res = self.container.detach_and_unlink_wal();
+            seq_res?;
+            wal_res
+        } else {
+            let _ = self.container.flush_durable();
+            seq_res
+        }
     }
 
     /// Real background checkpointer `(pid, start_unix_ms)` while running (file-backed writable
@@ -1147,7 +1165,17 @@ impl Engine {
         use pgarbor_storage::backup::{META_BACKUP_IDENTITY, SourceIdentity, WriterEntry, WriterId};
         let _maint = self.reclaim.lock_maintenance();
         self.reclaim.clear_candidates();
-        let report = self.branches.compact(opts)?;
+        let report = match self.branches.compact(opts) {
+            Ok(r) => r,
+            Err(e) => {
+                if self.options.micro_wal && !self.is_read_only() && !self.container.has_wal() && !self.container.is_poisoned()
+                    && let Ok(cur_gen) = pgarbor_storage::wal::read_directory_page_generation(&self.container.snapshot())
+                {
+                    let _ = self.container.create_and_attach_wal(cur_gen);
+                }
+                return Err(e);
+            }
+        };
         let snap = self.container.snapshot();
         let (db_uuid, file_id) = (snap.db_uuid(), snap.pager().file().identity().ok());
         drop(snap);
@@ -1191,18 +1219,32 @@ impl Engine {
 
     /// Record the current file's `(dev, ino)` identity and page generation in directory metadata.
     pub fn record_file_identity(&self) -> Result<history::FileIdentityRecord> {
-        self.branches.write(|dir, _| {
-            let (dev, ino) = self.container.snapshot().pager().file().identity().map_err(|e| pgarbor_storage::error::read_failed(self.container.path(), &e))?;
-            let id_gen = directory::file_identity(dir)?.map_or(0, |r| r.page_generation);
-            let bkp_gen = match dir.get(pgarbor_storage::backup::META_BACKUP_IDENTITY)? {
-                Some(b) => serde_json::from_slice::<pgarbor_storage::backup::SourceIdentity>(&b).map_err(|e| pgarbor_storage::error::corrupt(format!("bad backup identity metadata: {e}")))?.page_generation, None => 0,
+        use pgarbor_common::KvRead;
+        let mut w = self.container.begin_write()?;
+        let (dev, ino) = self.container.snapshot().pager().file().identity()
+            .map_err(|e| pgarbor_storage::error::read_failed(self.container.path(), &e))?;
+        let dir = w.directory_root();
+        let (rec, new_dir) = {
+            let mut t = w.tree(dir);
+            let id_gen = directory::file_identity(&t)?.map_or(0, |r| r.page_generation);
+            let bkp_gen = match t.get(pgarbor_storage::backup::META_BACKUP_IDENTITY)? {
+                Some(b) => serde_json::from_slice::<pgarbor_storage::backup::SourceIdentity>(&b)
+                    .map_err(|e| pgarbor_storage::error::corrupt(format!("bad backup identity metadata: {e}")))?.page_generation,
+                None => 0,
             };
-            let repl_gen = match dir.get(b"Mpage_generation")? {
-                Some(b) => u64::from_le_bytes(<[u8; 8]>::try_from(b.as_slice()).map_err(|_| PgError::corruption("malformed Mpage_generation"))?), None => 0,
+            let repl_gen = match t.get(b"Mpage_generation")? {
+                Some(b) => u64::from_le_bytes(<[u8; 8]>::try_from(b.as_slice())
+                    .map_err(|_| PgError::corruption("malformed Mpage_generation"))?),
+                None => 0,
             };
             let rec = history::FileIdentityRecord { dev, ino, page_generation: id_gen.max(bkp_gen).max(repl_gen).max(1) };
-            directory::store_file_identity(dir, &rec)?; Ok(rec)
-        }).map(|(r, _)| r)
+            directory::store_file_identity(&mut t, &rec)?;
+            (rec, t.root())
+        };
+        w.set_directory_root(new_dir);
+        w.set_wal_page_generation(rec.page_generation);
+        w.commit()?;
+        Ok(rec)
     }
 
     /// Atomically snapshot a branch's current head into the `(branch, commit_seq)` history index,
@@ -1327,6 +1369,9 @@ impl Engine {
 
     /// Run mark-and-sweep reclaim in report-only mode and verify candidates against `doctor`.
     pub fn reclaim_report(&self, now_us: u64) -> Result<pgarbor_storage::gc::ReclaimReport> {
+        if self.container.has_pending_durable() {
+            self.container.flush_durable()?;
+        }
         self.enable_history_reclaim();
         let page_generation = directory::file_identity(&self.container.snapshot().directory())?
             .map_or(0, |r| r.page_generation);
@@ -1347,6 +1392,9 @@ impl Engine {
     /// Run mark-and-sweep reclaim in punch mode (enforces 10-min grace, file identity, page
     /// generation, `FEATURE_HISTORY_RECLAIM`, and mutual exclusion with `compact`).
     pub fn reclaim_punch(&self, now_us: u64) -> Result<pgarbor_storage::gc::ReclaimReport> {
+        if self.container.has_pending_durable() {
+            self.container.flush_durable()?;
+        }
         self.enable_history_reclaim();
         if self.has_active_pre_reclaim_snapshot() {
             let sb = self.container.superblock();
@@ -1848,5 +1896,60 @@ mod tests {
         assert_eq!((bkp.page_generation, bkp.db_uuid, bkp.lineage.len(), bkp.lineage[0].writer_id, read_u64()), (3, e.container().db_uuid(), 1, bkp.writer_id, 3));
         assert!(e.reset_branch_at(&BranchRef::name("main"), &history::HistoryTarget::TimeUs(1), &ResetOptions::default(), &BranchAdminOptions::default(), 1).is_err());
         assert!(!e.has_history_reclaim.load(Ordering::SeqCst));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn micro_wal_record_file_identity_reclaim_close_reopen() {
+        use pgarbor_common::KvRead;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal_ident.pga");
+        let wal_path = pgarbor_storage::wal::wal_path_for(&path);
+        let opts = EngineOptions { sync: SyncMode::Full, micro_wal: true, ..Default::default() };
+        let e = Engine::create(&path, &opts).unwrap();
+        let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+
+        let mut t1 = e.begin(&s, &TxnOptions::default()).unwrap();
+        t1.begin_statement().unwrap();
+        t1.kv("INSERT").put(b"k1", b"v1").unwrap();
+        t1.commit().unwrap();
+        assert!(e.container().has_pending_durable());
+
+        let rec = e.record_file_identity().unwrap();
+        assert_eq!(rec.page_generation, 1);
+        assert_eq!(e.container().wal_page_generation(), 1);
+
+        let mut t2 = e.begin(&s, &TxnOptions::default()).unwrap();
+        t2.begin_statement().unwrap();
+        t2.kv("INSERT").put(b"k2", b"v2").unwrap();
+        t2.commit().unwrap();
+        assert!(e.container().has_pending_durable());
+
+        // reclaim_report must flush pending WAL commits before inspecting snapshot.
+        let _rep = e.reclaim_report(1_000_000).unwrap();
+        assert!(!e.container().has_pending_durable());
+
+        let mut t3 = e.begin(&s, &TxnOptions::default()).unwrap();
+        t3.begin_statement().unwrap();
+        t3.kv("INSERT").put(b"k3", b"v3").unwrap();
+        t3.commit().unwrap();
+        assert!(e.container().has_pending_durable());
+
+        // Engine::close atomically flushes, detaches, and unlinks <path>.wal.
+        drop(s);
+        e.close().unwrap();
+        drop(e);
+        assert!(!wal_path.exists());
+
+        let e2 = Engine::open(&path, &opts).unwrap();
+        assert_eq!(e2.container().wal_page_generation(), 1);
+        let s2 = e2.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut r = e2.begin(&s2, &TxnOptions::default()).unwrap();
+        r.begin_statement().unwrap();
+        assert_eq!(r.kv("SELECT").get(b"k1").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(r.kv("SELECT").get(b"k2").unwrap(), Some(b"v2".to_vec()));
+        assert_eq!(r.kv("SELECT").get(b"k3").unwrap(), Some(b"v3".to_vec()));
+        r.rollback().unwrap();
+        e2.close().unwrap();
     }
 }

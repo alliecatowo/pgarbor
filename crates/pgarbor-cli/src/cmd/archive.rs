@@ -68,8 +68,9 @@ pub fn run(ctx: &mut Ctx, args: &ArchiveArgs) -> CliResult<Exit> {
         open_container_readonly(&path, VerifyLevel::Roots)?
     };
 
+    crate::open::ensure_no_pending_wal(&path, &container, "archive")?;
     let snap = container.snapshot();
-    let vfs = Arc::new(OsVfs::default());
+    let vfs = Arc::new(OsVfs);
     let (prev_path, next_seg_no) = match &args.prev {
         Some(p) => {
             let (_hdr, meta, _sb) = read_archive_manifest(vfs.as_ref(), p).map_err(CliError::from)?;

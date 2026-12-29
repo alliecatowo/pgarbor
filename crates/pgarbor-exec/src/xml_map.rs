@@ -149,7 +149,7 @@ fn run_query(cx: &mut ExecContext, sql: &str, execute: bool) -> Result<Data> {
         let plan = spi::plan(cx, &bound.statement, &types)?;
         check_no_row_locks(query, plan.as_ref(), sql)?;
         let rows = if execute {
-            spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &[])?.rows
+            spi::execute_bound_with_masking(cx, &bound.statement, plan.as_ref(), &types, &[])?.rows
         } else {
             Vec::new()
         };

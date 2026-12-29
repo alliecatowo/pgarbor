@@ -256,13 +256,12 @@ fn filter_points(
     from_seq: Option<u64>,
     to_seq: Option<u64>,
 ) -> CliResult<Vec<HistoryPoint>> {
-    if let (Some(a), Some(b)) = (from_seq, to_seq) {
-        if a > b {
+    if let (Some(a), Some(b)) = (from_seq, to_seq)
+        && a > b {
             return Err(CliError::usage(format!(
                 "--from-seq ({a}) must be <= --to-seq ({b})"
             )));
         }
-    }
     Ok(points
         .into_iter()
         .filter(|p| from_seq.is_none_or(|lo| p.commit_seq.0 >= lo))

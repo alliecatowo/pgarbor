@@ -70,7 +70,7 @@ pub enum PortalState {
     /// Bound, not started.
     Ready,
     /// A running plan (queries and DML).
-    Streaming(PlanStream),
+    Streaming(Box<PlanStream>),
     /// Rows already produced (utility statements with a result set), not yet delivered.
     Buffered { rows: std::collections::VecDeque<Vec<Datum>>, tag: String },
     /// Finished; the tag is kept for repeated Execute.
@@ -253,6 +253,9 @@ fn decode_with(ctx: &IoCtx, ty: TypeId, bytes: Option<&[u8]>, format: FormatCode
         }
     }
 }
+
+/// Encoded text output with OIDs of relations and types referenced by `reg*` outputs.
+pub type EncodedTextNaming = (Option<Vec<u8>>, Vec<u32>, Vec<u32>);
 
 impl Session {
     /// Type metadata for I/O: the live catalog env when a statement has run, otherwise the builtin
@@ -492,7 +495,7 @@ impl Session {
 
     /// Text output of a non-NULL `value`, with the OIDs of the relations and of the types that
     /// its `reg*` output names, at any depth: `(text, relations, types)`.
-    pub fn encode_text_naming(&self, ty: TypeId, value: &Datum) -> Result<(Option<Vec<u8>>, Vec<u32>, Vec<u32>)> {
+    pub fn encode_text_naming(&self, ty: TypeId, value: &Datum) -> Result<EncodedTextNaming> {
         let seen = pgarbor_catalog::env::RegSeen::default();
         let env = self.env.clone().map(|env| env.with_reg_seen(seen.clone()));
         let cfg = crate::ctx_build::cached_io_config(&self.handle, &self.guc)?;
@@ -589,7 +592,7 @@ impl Session {
             PortalState::Streaming(stream) => {
                 // Its first rows have left: what it meets from here on cannot start it again.
                 self.set_output_left(true);
-                let out = self.fetch_stream(portal, stream, limit, notices, Vec::new());
+                let out = self.fetch_stream(portal, *stream, limit, notices, Vec::new());
                 self.set_output_left(false);
                 out
             }
@@ -945,7 +948,7 @@ impl Session {
         let mut portal = self.portals.remove(name).ok_or_else(|| PgError::internal("the portal is gone"))?;
         let mut notices = Vec::new();
         let mut stream = match std::mem::replace(&mut portal.state, PortalState::Ready) {
-            PortalState::Streaming(stream) => stream,
+            PortalState::Streaming(stream) => *stream,
             PortalState::Ready => {
                 self.open_stream(&mut portal, false, &mut notices)?
             }
@@ -954,7 +957,7 @@ impl Session {
         let rows = self.pull_stream(&portal, &mut stream, Some(limit), &mut notices, None)?;
         let done = stream.is_done();
         if !done {
-            portal.state = PortalState::Streaming(stream);
+            portal.state = PortalState::Streaming(Box::new(stream));
             self.portals.insert(portal);
         }
         Ok((rows, done))
@@ -1015,7 +1018,7 @@ impl Session {
             state => {
                 let mut notices = Vec::new();
                 let mut stream = match state {
-                    PortalState::Streaming(stream) => stream,
+                    PortalState::Streaming(stream) => *stream,
                     _ => match (portal.plan.clone(), portal.statement.as_ref()) {
                         (Some(_), Some(BoundStatement::Query(_))) => {
                             self.open_stream(portal, true, &mut notices)?
@@ -1034,7 +1037,7 @@ impl Session {
                 let rows = rows?;
                 self.pending_notices.append(&mut notices);
                 if !stream.is_done() {
-                    portal.state = PortalState::Streaming(stream);
+                    portal.state = PortalState::Streaming(Box::new(stream));
                 }
                 rows
             }
@@ -1070,7 +1073,7 @@ impl Session {
             Ok((PortalState::Done { tag: done }, portal_output(encoded, status_for(&tag), notices, param_status)))
         } else {
             Ok((
-                PortalState::Streaming(stream),
+                PortalState::Streaming(Box::new(stream)),
                 portal_output(encoded, PortalStatus::Suspended, notices, param_status),
             ))
         }

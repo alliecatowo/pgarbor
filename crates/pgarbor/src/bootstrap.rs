@@ -614,8 +614,7 @@ mod tests {
     #[test]
     fn connect_resolves_role_and_database() {
         let db = Database::in_memory().expect("in-memory database");
-        let mut unknown = SessionOptions::default();
-        unknown.user = "x".to_string();
+        let unknown = SessionOptions { user: "x".to_string(), ..SessionOptions::default() };
         match connect_session(&db, &BranchRef::name("main"), unknown) {
             Ok(_) => panic!("unknown role must not connect"),
             Err(e) => {
@@ -623,14 +622,12 @@ mod tests {
                 assert_eq!(e.message, "role \"x\" does not exist");
             }
         }
-        let mut no_db = SessionOptions::default();
-        no_db.database = "nope".to_string();
+        let no_db = SessionOptions { database: "nope".to_string(), ..SessionOptions::default() };
         match connect_session(&db, &BranchRef::name("main"), no_db) {
             Ok(_) => panic!("unknown database must not connect"),
             Err(e) => assert_eq!(e.sqlstate.code(), "3D000"),
         }
-        let mut named = SessionOptions::default();
-        named.application_name = "tests".to_string();
+        let named = SessionOptions { application_name: "tests".to_string(), ..SessionOptions::default() };
         let s = connect_session(&db, &BranchRef::name("main"), named).expect("connect as postgres");
         assert_eq!(s.setting("application_name").expect("show"), "tests");
     }

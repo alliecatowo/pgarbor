@@ -47,12 +47,14 @@ fn shared_ranges() -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 /// `[lower, upper)`-style intersection of the caller's bounds with `[low, high)`; None when empty.
+type BoundPair<'k> = (Bound<&'k [u8]>, Bound<&'k [u8]>);
+
 pub(crate) fn clip<'k>(
     lower: Bound<&'k [u8]>,
     upper: Bound<&'k [u8]>,
     low: &'k [u8],
     high: &'k [u8],
-) -> Option<(Bound<&'k [u8]>, Bound<&'k [u8]>)> {
+) -> Option<BoundPair<'k>> {
     let lower = match lower {
         Bound::Included(k) | Bound::Excluded(k) if k >= low => lower,
         _ => Bound::Included(low),

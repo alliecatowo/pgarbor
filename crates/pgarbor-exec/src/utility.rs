@@ -331,7 +331,7 @@ pub(crate) fn restart_transaction(
             "cannot perform transaction commands inside a cursor loop that is not read-only",
         ));
     }
-    crate::cursors::hold_pinned(cx)?;
+    crate::spi::without_masking(cx, |cx| crate::cursors::hold_pinned(cx))?;
     if commit {
         // A deferred trigger may declare a cursor, and the query of a cursor may postpone triggers.
         loop {

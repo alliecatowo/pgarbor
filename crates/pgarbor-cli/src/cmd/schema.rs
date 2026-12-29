@@ -257,12 +257,11 @@ fn exec_in_transaction(db: &Database, branch: &str, stmts: &[String], app: &str)
             }
         }
     }
-    if err_out.is_none() {
-        if let Some(err) = s.simple_query_raw("COMMIT").error {
+    if err_out.is_none()
+        && let Some(err) = s.simple_query_raw("COMMIT").error {
             let _ = s.simple_query_raw("ROLLBACK");
             err_out = Some(CliError::from(err));
         }
-    }
     s.close();
     err_out.map_or(Ok(()), Err)
 }

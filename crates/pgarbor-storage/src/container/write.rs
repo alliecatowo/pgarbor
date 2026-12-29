@@ -335,7 +335,11 @@ impl<'c> WriteTxn<'c> {
     /// pages itself but earlier deferred commits are pending, flushes them durably.
     pub fn commit(mut self) -> Result<CommitSeq> {
         // Step 0: nothing to do (flush earlier deferred commits if any are pending).
-        if self.dirty.is_empty() && self.spilled.is_empty() && self.directory_root == self.base.directory_root {
+        if self.dirty.is_empty()
+            && self.spilled.is_empty()
+            && self.directory_root == self.base.directory_root
+            && self.new_wal_page_generation.is_none()
+        {
             if self.inner.has_pending.load(Ordering::Acquire) {
                 drop(self.guard);
                 return self.inner.flush_durable_seq();
@@ -399,7 +403,7 @@ impl<'c> WriteTxn<'c> {
 
         // The superblock is the commit record: the log of the file.
         let synced = u64::from(self.inner.syncing());
-        let grown = u64::from(page_count.saturating_sub(self.base.page_count));
+        let grown = page_count.saturating_sub(self.base.page_count);
         pgarbor_common::iocounts::note(|c| {
             c.wal_records += 1;
             c.wal_bytes += crate::format::consts::SUPERBLOCK_SLOT_SIZE as u64;
@@ -421,9 +425,11 @@ impl<'c> WriteTxn<'c> {
         self.inner.publish(crate::container::handle::ContainerState {
             pager: self.pager.clone(), sb: new_sb, slot: new_slot,
         });
+        if let Some(pg) = self.new_wal_page_generation {
+            self.inner.wal_page_generation.store(pg, Ordering::Release);
+        }
         if let Err(e) = crate::wal::reset_wal_locked(self.inner, new_sb.commit_seq, false) {
             self.inner.poison(format!("WAL reset after CoW commit failed: {}", e.message));
-            return Err(e);
         }
         self.guard.commits += 1;
         drop(dur);
@@ -494,7 +500,7 @@ impl<'c> WriteTxn<'c> {
             ..self.base
         };
 
-        let grown = u64::from(page_count.saturating_sub(self.base.page_count));
+        let grown = page_count.saturating_sub(self.base.page_count);
         pgarbor_common::iocounts::note(|c| {
             c.wal_records += 1;
             c.wal_bytes += crate::format::consts::SUPERBLOCK_SLOT_SIZE as u64;

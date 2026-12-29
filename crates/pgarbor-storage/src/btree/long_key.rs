@@ -347,11 +347,11 @@ impl<'a> KeyIter<'a> {
 
     fn fill(&mut self) -> Result<Option<Pair>> {
         loop {
-            if let Some(mut group) = self.group.take() {
-                if let Some(pair) = self.merge(&mut group)? {
-                    self.group = Some(group);
-                    return Ok(Some(pair));
-                }
+            if let Some(mut group) = self.group.take()
+                && let Some(pair) = self.merge(&mut group)?
+            {
+                self.group = Some(group);
+                return Ok(Some(pair));
             }
             let shared = self.shared;
             let Some(found) = self.pairs.advance_loading(&|key| key.len() < shared)? else { return Ok(None) };
@@ -505,11 +505,11 @@ impl<'a> RevKeyIter<'a> {
 
     fn fill(&mut self) -> Result<Option<Pair>> {
         loop {
-            if let Some(mut group) = self.group.take() {
-                if let Some(pair) = self.merge(&mut group)? {
-                    self.group = Some(group);
-                    return Ok(Some(pair));
-                }
+            if let Some(mut group) = self.group.take()
+                && let Some(pair) = self.merge(&mut group)?
+            {
+                self.group = Some(group);
+                return Ok(Some(pair));
             }
             let shared = self.shared;
             let Some(found) = self.pairs.advance_loading(&|key| key.len() < shared)? else { return Ok(None) };

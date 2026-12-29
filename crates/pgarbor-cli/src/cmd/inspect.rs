@@ -9,6 +9,7 @@
 //! * `--page N`: `pgarbor_storage::doctor::inspect_page(&container.snapshot(), PageId(N))` ->
 //!   `InspectOutput.page`; human: header fields, kind, level, entry count, first/last key hex, children.
 //!   Page 0 or beyond `page_count`: exit 64 `page N is out of range (1..=M)`.
+//!
 //! Opens the container read-only through `open::open_container_readonly` (works while no process holds
 //! the exclusive lock; when `pgarbor serve` owns the file print the exit-4 error with the serve hint).
 use pgarbor_branches::BranchManager;

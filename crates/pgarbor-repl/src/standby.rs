@@ -898,11 +898,18 @@ fn run_follower_session(
                         .map_err(|e| PgError::io("standby temp slot 1 zero", &e))?;
                     f.sync_all().map_err(|e| PgError::io("standby temp sync_all", &e))?;
                     drop(f);
+                    let data_dir = parent_dir(&shared.data_path);
+                    if crate::object_store::remove_stale_wal_sidecars(&shared.data_path)? {
+                        OsVfs
+                            .sync_dir(&data_dir)
+                            .map_err(|e| PgError::io("standby dir sync after wal unlink", &e))?;
+                    }
                     OsVfs
                         .rename(&tmp, &shared.data_path)
                         .map_err(|e| PgError::io("standby atomic rename", &e))?;
+                    let _ = crate::object_store::remove_stale_wal_sidecars(&shared.data_path)?;
                     OsVfs
-                        .sync_dir(&parent_dir(&shared.data_path))
+                        .sync_dir(&data_dir)
                         .map_err(|e| PgError::io("standby dir sync", &e))?;
                     is_full = false;
                     0usize

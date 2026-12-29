@@ -291,7 +291,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
     let mut select_cols: Option<(Vec<String>, usize, usize)> = None;
     let (mut saw_insert, mut saw_update, mut saw_update_set, mut saw_update_set_lhs) = (false, false, false, false);
     let (mut capturing_cols, mut paren_depth, mut in_insert_from) = (false, 0usize, false);
-    let (mut saw_do, mut saw_execute) = (false, false);
+    let (mut saw_do, mut saw_execute, mut saw_do_lang) = (false, false, false);
     let (mut pending_set_cfg, mut set_cfg_stack) = (false, Vec::<(u8, usize)>::new());
     let (mut pending_kv_fn, mut kv_frames) = (false, Vec::<KvFrame>::new());
     let (mut pending_wrap_fn, mut secret_fn_depths) = (false, Vec::<usize>::new());
@@ -322,6 +322,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             let unq = inner.replace("\"\"", "\"");
             let lower = if is_uni { decode_pg_unicode_escapes(&unq, uesc_char) } else { unq }.to_ascii_lowercase();
             pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false; saw_json_arrow = false;
+            if saw_do_lang { saw_do_lang = false; saw_execute = false; } else { saw_do = false; saw_execute = false; }
             dispatch_fn_ident(&lower, &mut pending_set_cfg, &mut pending_kv_fn, &mut pending_wrap_fn);
             if capturing_cols && paren_depth == 1 { pending_cols.push(lower.clone()); }
             if !is_skip_ident(&lower) { last_ident = lower; }
@@ -347,8 +348,10 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 else if is_esc { Some(unescape_e_str(inner)) } else { None };
             let logical_lower = decoded_owned.as_deref().unwrap_or(inner).to_ascii_lowercase();
             let is_arrow = saw_json_arrow; saw_json_arrow = false;
-            if (saw_do || saw_execute) && !active {
-                saw_do = false; saw_execute = false;
+            let was_lang_name = saw_do_lang;
+            let was_exec_body = !was_lang_name && (saw_do || saw_execute);
+            if was_lang_name { saw_do_lang = false; } else { saw_do = false; saw_execute = false; }
+            if was_exec_body && !active {
                 let (red, _) = redact_sql_depth(&decoded_owned.unwrap_or_else(|| inner.replace("''", "'")), depth + 1);
                 if is_esc { out.push_str(&escape_e_str(&red)); } else { out.push_str(&red.replace('\'', "''")); }
             } else if set_cfg_stack.last().is_some_and(|&(st, d)| st == 1 && paren_depth >= d) {
@@ -370,7 +373,9 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 let tag = &sql[i..i + tag_len]; out.push_str(tag); i += tag_len; let cs = i;
                 let (end, adv) = sql[i..].find(tag).map_or((bytes.len(), 0), |rel| (i + rel, tag_len));
                 let inner = &sql[cs..end]; let is_arrow = saw_json_arrow; saw_json_arrow = false;
-                if saw_do || saw_execute { saw_do = false; saw_execute = false; out.push_str(&redact_sql_depth(inner, depth + 1).0); }
+                let was_exec_body = saw_do || saw_execute;
+                saw_do = false; saw_execute = false; saw_do_lang = false;
+                if was_exec_body && !active { out.push_str(&redact_sql_depth(inner, depth + 1).0); }
                 else if set_cfg_stack.last().is_some_and(|&(st, d)| st == 1 && paren_depth >= d) {
                     out.push_str(&redact_pii_text(inner));
                     if is_secret_key(&inner.to_ascii_lowercase()) && let Some(top) = set_cfg_stack.last_mut() { top.0 = 2; }
@@ -393,6 +398,11 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             let s = i; i += 1; while i < bytes.len() && is_ident_char(bytes[i]) { i += 1; }
             let word = &sql[s..i]; out.push_str(word); let lower = word.to_ascii_lowercase();
             pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false; saw_json_arrow = false;
+            let keep_do_for_lang = saw_do && lower == "language";
+            let consume_lang_name = saw_do_lang;
+            saw_do_lang = keep_do_for_lang;
+            if !keep_do_for_lang && !consume_lang_name { saw_do = false; saw_execute = false; }
+            else if consume_lang_name { saw_execute = false; }
             match lower.as_str() {
                 "insert" => {
                     saw_insert = true; saw_update = false; saw_update_set = false; saw_update_set_lhs = false;
@@ -439,7 +449,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             if !is_skip_ident(&lower) { last_ident = lower; }
         } else {
             if !b.is_ascii_whitespace() && b != b'(' { pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false; }
-            if !b.is_ascii_whitespace() { saw_json_arrow = false; }
+            if !b.is_ascii_whitespace() { saw_json_arrow = false; saw_do = false; saw_execute = false; saw_do_lang = false; }
             match b {
                 b'(' => {
                     paren_depth += 1;
@@ -493,7 +503,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 }
                 b';' => {
                     last_ident.clear(); saw_insert = false; saw_update = false; saw_update_set = false; saw_update_set_lhs = false;
-                    capturing_cols = false; in_insert_from = false; saw_do = false; saw_execute = false; saw_json_arrow = false;
+                    capturing_cols = false; in_insert_from = false; saw_do = false; saw_execute = false; saw_do_lang = false; saw_json_arrow = false;
                     pending_cols.clear(); insert_cols.clear(); values_cols = None; select_cols = None;
                     set_cfg_stack.clear(); kv_frames.clear(); secret_fn_depths.clear(); secret_rhs_frames.clear(); case_stack.clear();
                     pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false;
@@ -564,7 +574,9 @@ fn decode_pg_unicode_escapes(s: &str, esc: char) -> String {
     let chars: Vec<char> = s.chars().collect();
     let (mut out, mut i) = (String::with_capacity(s.len()), 0usize);
     let hex_n = |start: usize, n: usize| -> Option<u32> {
-        let slice: String = chars.get(start..start + n)?.iter().collect();
+        let sl = chars.get(start..start + n)?;
+        if !sl.iter().all(char::is_ascii_hexdigit) { return None; }
+        let slice: String = sl.iter().collect();
         u32::from_str_radix(&slice, 16).ok()
     };
     while i < chars.len() {

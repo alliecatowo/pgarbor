@@ -52,6 +52,19 @@ pub struct StandbyArgs {
 }
 
 pub fn run(ctx: &mut Ctx, args: &StandbyArgs) -> CliResult<Exit> {
+    match args.auth {
+        AuthArg::Oidc => {
+            return Err(CliError::refused(
+                "--auth oidc is not supported on pgarbor standby (OIDC verifier is not wired for standby listeners)",
+            ));
+        }
+        AuthArg::Cert => {
+            return Err(CliError::refused(
+                "--auth cert is not supported on pgarbor standby (client certificate TLS is not wired for standby listeners)",
+            ));
+        }
+        _ => {}
+    }
     crate::signals::install()?;
     let mut cfg = StandbyConfig::new(&args.primary, &args.data);
     cfg.read_host = args.host.clone();
@@ -110,4 +123,36 @@ pub fn run(ctx: &mut Ctx, args: &StandbyArgs) -> CliResult<Exit> {
         return Err(CliError::from(err));
     }
     Ok(Exit::OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_args(auth: AuthArg) -> StandbyArgs {
+        StandbyArgs {
+            primary: "pgarbor-repl://127.0.0.1:1".to_string(),
+            data: PathBuf::from("nonexistent-standby.pga"),
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            auth,
+            max_connections: 10,
+            allow_nonloopback: false,
+            reclaim_interval_ms: 60_000,
+            reclaim_grace_secs: 600,
+            reclaim_report_only: false,
+            reconnect_interval_ms: 250,
+            allow_full_copy: false,
+        }
+    }
+
+    #[test]
+    fn standby_rejects_oidc_and_cert_before_connecting() {
+        for (auth, needle) in [(AuthArg::Oidc, "oidc"), (AuthArg::Cert, "cert")] {
+            let mut ctx = Ctx::with_sinks(false, Box::new(Vec::<u8>::new()), Box::new(Vec::<u8>::new()));
+            let err = run(&mut ctx, &test_args(auth)).expect_err("unsupported auth must fail fast");
+            assert_eq!(err.exit, Exit::REFUSED);
+            assert!(err.message.to_ascii_lowercase().contains(needle), "got: {}", err.message);
+        }
+    }
 }

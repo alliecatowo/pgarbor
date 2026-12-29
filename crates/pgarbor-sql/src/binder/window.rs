@@ -489,23 +489,31 @@ fn bind_sort_item(b: &mut Binder, item: &OrderByExpr) -> Result<SortExpr> {
     let pos = b.pos(&item.expr);
     let expr = bind_expr(b, &item.expr, ExprCtx::window_def(ExprClause::WindowOrderBy))?;
     let expr = if expr.ty.oid == oids::UNKNOWN { resolve_unknown_output(b, &BoundArg::new(expr, pos))? } else { expr };
-    let (descending, default_nulls_first) = match &item.options.sort {
-        Some(OrderBySort::Desc) => (true, true),
-        Some(OrderBySort::Asc) | None => (false, false),
-        // `ORDER BY x USING op` needs the operator lookup owned by the operator binder.
-        Some(OrderBySort::Using(_)) => {
-            return Err(PgError::unimplemented("SQL-22", "window ORDER BY USING <operator>"));
+    let (descending, default_nulls_first, using_op) = match &item.options.sort {
+        Some(OrderBySort::Desc) => (true, true, None),
+        Some(OrderBySort::Asc) | None => (false, false, None),
+        Some(OrderBySort::Using(name)) => {
+            let op_name = super::expr_ops::using_operator_name(name);
+            let op = super::expr_ops::resolve_named_op(b, &op_name, expr.ty, expr.ty, pos)?;
+            let desc = pgarbor_catalog::index_am::ordering_operator(b.env, op.op).ok_or_else(|| {
+                diag::with_position(
+                    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("operator {op_name} is not a valid ordering operator"))
+                        .with_hint("Ordering operators must be \"<\" or \">\" members of btree operator families."),
+                    pos,
+                )
+            })?;
+            (desc, desc, Some(op))
         }
     };
     let nulls_first = item.options.nulls_first.unwrap_or(default_nulls_first);
     let env: &dyn TypeEnv = b.env;
-    if !compare::is_orderable(env, expr.ty)? || !compare::has_default_comparison(env, expr.ty.oid) {
+    if using_op.is_none() && (!compare::is_orderable(env, expr.ty)? || !compare::has_default_comparison(env, expr.ty.oid)) {
         return Err(PgError::new(
             SqlState::UNDEFINED_FUNCTION,
             format!("could not identify an ordering operator for type {}", b.type_name(expr.ty)),
         ));
     }
-    Ok(SortExpr { expr, descending, nulls_first, using_op: None })
+    Ok(SortExpr { expr, descending, nulls_first, using_op })
 }
 
 /// One PARTITION BY key of a window (PG `transformGroupClause` with SQL-99 rules).

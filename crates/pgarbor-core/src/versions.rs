@@ -132,11 +132,11 @@ impl TxnVersions {
 
 /// Add `n` (a slot or a row id) to `runs`.
 fn extend(runs: &mut Vec<EndedRun>, xid: u64, key: StorageKey, n: u64) {
-    if let Some(run) = runs.last_mut().filter(|r| r.xid == xid && r.key == key) {
-        if run.last.checked_add(1) == Some(n) {
-            run.last = n;
-            return;
-        }
+    if let Some(run) = runs.last_mut().filter(|r| r.xid == xid && r.key == key)
+        && run.last.checked_add(1) == Some(n)
+    {
+        run.last = n;
+        return;
     }
     runs.push(EndedRun { xid, key, first: n, last: n });
 }

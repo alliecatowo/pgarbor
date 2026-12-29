@@ -288,11 +288,10 @@ fn rel_name_map(db: &Database, branch: &str) -> BTreeMap<u32, (String, String)> 
     };
     if let Ok(rows) = text_rows(&mut s, "SELECT c.oid, n.nspname, c.relname, c.relkind FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid >= 16384") {
         for r in rows {
-            if let (Ok(oid_s), Ok(ns), Ok(rn), Ok(rk)) = (required(&r, 0), required(&r, 1), required(&r, 2), required(&r, 3)) {
-                if let Ok(oid) = oid_s.parse::<u32>() {
+            if let (Ok(oid_s), Ok(ns), Ok(rn), Ok(rk)) = (required(&r, 0), required(&r, 1), required(&r, 2), required(&r, 3))
+                && let Ok(oid) = oid_s.parse::<u32>() {
                     map.insert(oid, (format!("{ns}.{rn}"), rk.to_string()));
                 }
-            }
         }
     }
     s.close();

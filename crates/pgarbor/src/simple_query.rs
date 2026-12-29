@@ -8,21 +8,22 @@
 //!    `Failed`). Oracle: `create table t(a int); begin; insert ...; select 1/0; commit;` leaves nothing.
 //! 3. Zero statements -> one `StatementResult::Empty` (EmptyQueryResponse).
 //! 4. `use_implicit_block = statements.len() > 1`. For each statement `i`:
-//!    a. if `block == Failed` and the statement is not COMMIT/ROLLBACK/ROLLBACK TO the error is 25P02
-//!       (decided in `run_statement`; transaction statements are recognized after binding with the cached
-//!       env);
-//!    b. `ensure_txn()` (Idle -> Started);
-//!    c. if `use_implicit_block`: `begin_implicit_block()` (done on EVERY iteration: a COMMIT in the middle
-//!       ends the block and the next statement starts a new implicit one - oracle: `create table a1(x int);
-//!       commit; create table a2(x int); select 1/0;` keeps `a1`, discards `a2`);
-//!    d. `run_statement(raw, &ParamValues::default())`;
-//!    e. last statement: `end_implicit_block()` then `finish_command()` (commit if `Started`). The commit happens
-//!       BEFORE the last statement's output is returned, so commit-time errors replace its CommandComplete;
-//!       not last: if the statement was a transaction-control statement `finish_command()` (commits an
-//!       autocommit transaction, e.g. after COMMIT), else nothing (the implicit transaction continues).
-//!    f. on error: record it with the statement's already queued notices, call `abort_after_error(&err)`,
-//!       stop executing (the remaining statements are skipped), return.
+//!    - a. if `block == Failed` and the statement is not COMMIT/ROLLBACK/ROLLBACK TO the error is 25P02
+//!      (decided in `run_statement`; transaction statements are recognized after binding with the cached
+//!      env);
+//!    - b. `ensure_txn()` (Idle -> Started);
+//!    - c. if `use_implicit_block`: `begin_implicit_block()` (done on EVERY iteration: a COMMIT in the middle
+//!      ends the block and the next statement starts a new implicit one - oracle: `create table a1(x int);
+//!      commit; create table a2(x int); select 1/0;` keeps `a1`, discards `a2`);
+//!    - d. `run_statement(raw, &ParamValues::default())`;
+//!    - e. last statement: `end_implicit_block()` then `finish_command()` (commit if `Started`). The commit happens
+//!      BEFORE the last statement's output is returned, so commit-time errors replace its CommandComplete;
+//!      not last: if the statement was a transaction-control statement `finish_command()` (commits an
+//!      autocommit transaction, e.g. after COMMIT), else nothing (the implicit transaction continues).
+//!    - f. on error: record it with the statement's already queued notices, call `abort_after_error(&err)`,
+//!      stop executing (the remaining statements are skipped), return.
 //! 5. Return all outputs and `status = txn_status()`.
+//!
 //! Results of statements before the failing one ARE returned (their effects stay inside the implicit
 //! transaction, which is rolled back as a whole on error: with no `BEGIN` the earlier statements' rows are
 //! still reported but their changes are not durable - same as PG).
@@ -196,8 +197,8 @@ impl Session {
         let started = now_unix_us();
         let utf8_fast = self.opts.converts_text
             || self.guc.text_codec().is_ok_and(|c| c.server == UTF8);
-        if self.block != BlockState::Failed && self.declaring.is_none() && utf8_fast {
-            if let Some(step) = self.try_run_cached_simple(sql, started, check_output) {
+        if self.block != BlockState::Failed && self.declaring.is_none() && utf8_fast
+            && let Some(step) = self.try_run_cached_simple(sql, started, check_output) {
                 match step {
                     Ok(output) => {
                         if let Err(error) = emit(self, output) {
@@ -213,7 +214,6 @@ impl Session {
                 out.status = self.txn_status();
                 return out;
             }
-        }
 
         let text = if utf8_fast {
             Ok(std::borrow::Cow::Borrowed(sql))
@@ -471,12 +471,11 @@ impl Session {
         })();
         shared.interrupts.end_statement();
 
-        if let Err(e) = &outcome {
-            if is_catalog_retry(e) && !self.mid_statement_commit && !self.rows_left && !self.copied {
+        if let Err(e) = &outcome
+            && is_catalog_retry(e) && !self.mid_statement_commit && !self.rows_left && !self.copied {
                 self.remove_simple_plan(sql);
                 return None;
             }
-        }
         if let (Some(t0), Ok(o)) = (pgss_t0, &outcome) {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let qid = query_id.unwrap_or_else(|| crate::query_id::query_id(sql));
@@ -664,9 +663,9 @@ impl Session {
                     let had_any_notices = !notices.is_empty()
                         || plan_had_notices
                         || self.pending_notices.len() > queued_before;
-                    if !had_any_notices && self.kept_members.is_empty() {
-                        if let Some(built) = generic {
-                            if let Some(command) = cacheable_command_name(
+                    if !had_any_notices && self.kept_members.is_empty()
+                        && let Some(built) = generic
+                            && let Some(command) = cacheable_command_name(
                                 &statement,
                                 &env,
                                 &built.plan.deps,
@@ -702,8 +701,6 @@ impl Session {
                                     temp_schema_present: snap.namespace(self.temp_namespace_oid()).is_some(),
                                 });
                             }
-                        }
-                    }
 
                     let res = match exec_result {
                         ExecResult::Empty => StatementResult::Empty,
@@ -760,11 +757,10 @@ impl Session {
         }
 
         self.record_plan_cache_miss();
-        if outcome.is_ok() {
-            if let Some(entry) = cache_entry {
+        if outcome.is_ok()
+            && let Some(entry) = cache_entry {
                 self.insert_simple_plan(sql.to_string(), entry);
             }
-        }
         if let (Some(t0), Ok(o)) = (pgss_t0, &outcome) {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let qid = crate::query_id::query_id(sql);
@@ -1408,11 +1404,9 @@ mod row_trigger_tests {
             CREATE TABLE t (n int);
             CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
         ").unwrap();
-        for definition in [
-            "CREATE TRIGGER bad BEFORE INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION f()",
-        ] {
-            assert_eq!(s.simple_query(definition).unwrap_err().sqlstate.code(), "42P17", "{definition}");
-        }
+        let definition =
+            "CREATE TRIGGER bad BEFORE INSERT ON t REFERENCING NEW TABLE AS n FOR EACH STATEMENT EXECUTE FUNCTION f()";
+        assert_eq!(s.simple_query(definition).unwrap_err().sqlstate.code(), "42P17", "{definition}");
         assert_eq!(s.simple_query("DROP TRIGGER bad ON t").unwrap_err().sqlstate.code(), "42704");
         s.simple_query("CREATE TRIGGER bad BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()").unwrap();
         assert_eq!(s.simple_query("CREATE TRIGGER bad BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()")

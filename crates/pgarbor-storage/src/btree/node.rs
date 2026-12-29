@@ -731,12 +731,12 @@ pub(crate) fn internal_header(id: PageId, payload: &[u8]) -> Result<(u16, PageId
 /// Validate and decode a single internal cell `i` (`i < nkeys`), returning
 /// `(child_id, child_byte_offset, separator_key)`.
 #[inline(always)]
-pub(crate) fn internal_cell_at<'a>(
+pub(crate) fn internal_cell_at(
     id: PageId,
-    payload: &'a [u8],
+    payload: &[u8],
     slots_end: usize,
     i: usize,
-) -> Result<(PageId, usize, &'a [u8])> {
+) -> Result<(PageId, usize, &[u8])> {
     let slot_at = INTERNAL_HEADER_LEN + i * SLOT_LEN;
     let off = u16::from_le_bytes([payload[slot_at], payload[slot_at + 1]]) as usize;
     if off < slots_end {

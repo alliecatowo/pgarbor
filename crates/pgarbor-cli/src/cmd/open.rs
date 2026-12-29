@@ -52,13 +52,12 @@ fn percent_decode(value: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
                 out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
-        }
         out.push(bytes[i]);
         i += 1;
     }
@@ -178,11 +177,10 @@ fn resolve_branch_name(db_path: &Path, explicit: Option<&str>) -> CliResult<Stri
     if let Some(name) = explicit {
         return Ok(name.to_string());
     }
-    if let Some(info) = serve_registry::read_info(db_path)? {
-        if let Some(first) = info.listeners.first() {
+    if let Some(info) = serve_registry::read_info(db_path)?
+        && let Some(first) = info.listeners.first() {
             return Ok(first.branch.clone());
         }
-    }
     let db = open::open_database(db_path, &open::OpenSpec::read_only())?;
     let default = db
         .list_branches(false)?

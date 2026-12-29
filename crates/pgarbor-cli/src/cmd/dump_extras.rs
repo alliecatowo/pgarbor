@@ -468,11 +468,10 @@ pub(super) fn aggregates(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -
         // A normal aggregate defaults to read-only final functions, an ordered-set one to read-write.
         let default_modify = if kind == "n" { "r" } else { "w" };
         let modify = required(&r, 17)?;
-        if modify != default_modify {
-            if let Some(keyword) = modify_keyword(modify) {
+        if modify != default_modify
+            && let Some(keyword) = modify_keyword(modify) {
                 options.push(format!("FINALFUNC_MODIFY = {keyword}"));
             }
-        }
         for (slot, keyword) in [(5, "COMBINEFUNC"), (6, "SERIALFUNC"), (7, "DESERIALFUNC")] {
             if let Some(function) = optional(slot) {
                 options.push(format!("{keyword} = {function}"));
@@ -496,11 +495,10 @@ pub(super) fn aggregates(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -
                 options.push("MFINALFUNC_EXTRA".to_owned());
             }
             let mmodify = required(&r, 26)?;
-            if mmodify != default_modify {
-                if let Some(keyword) = modify_keyword(mmodify) {
+            if mmodify != default_modify
+                && let Some(keyword) = modify_keyword(mmodify) {
                     options.push(format!("MFINALFUNC_MODIFY = {keyword}"));
                 }
-            }
             if let Some(initial) = r.get(27).and_then(|v| v.as_deref()) {
                 options.push(format!("MINITCOND = {}", quote_literal(initial)?));
             }
@@ -601,7 +599,21 @@ pub(super) fn role_names(s: &mut pgarbor::Session) -> CliResult<std::collections
 /// `aclexplode` reads the ACL of the object from. The ACL is written as a REVOKE of everything from
 /// PUBLIC and the owner, then one GRANT per grantee and grant option. A grant made by someone other
 /// than the owner is added to `blockers`, since a reload cannot recreate its grantor.
-pub(super) fn acl_statements(s: &mut pgarbor::Session, roles: &std::collections::HashMap<String, String>, source: &str, object: &str, owner: &str, grant_kind: &str, what: &str, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
+pub(super) struct AclTarget<'a> {
+    pub(super) source: &'a str,
+    pub(super) object: &'a str,
+    pub(super) owner: &'a str,
+    pub(super) grant_kind: &'a str,
+    pub(super) what: &'a str,
+}
+
+pub(super) fn acl_statements(
+    s: &mut pgarbor::Session,
+    roles: &std::collections::HashMap<String, String>,
+    target: &AclTarget<'_>,
+    blockers: &mut Vec<String>,
+) -> CliResult<Vec<String>> {
+    let AclTarget { source, object, owner, grant_kind, what } = *target;
     let owner_name = match roles.get(owner) {
         Some(name) => quote_ident(name)?,
         None => return Err(CliError::internal("object names a missing owner")),
@@ -704,7 +716,8 @@ pub(super) fn relation_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<S
         }
         if required(&r, 5)? == "t" {
             let source = format!("pg_class c, aclexplode(c.relacl) a WHERE c.oid={}", required(&r, 0)?);
-            access.privileges.extend(acl_statements(s, &roles, &source, &object, owner, grant_kind, kind, blockers)?);
+            let target = AclTarget { source: &source, object: &object, owner, grant_kind, what: kind };
+            access.privileges.extend(acl_statements(s, &roles, &target, blockers)?);
         }
     }
     Ok(access)
@@ -743,7 +756,8 @@ pub(super) fn foreign_servers(s: &mut pgarbor::Session, blockers: &mut Vec<Strin
         }
         if required(&r, 5)? == "t" {
             let source = format!("pg_foreign_data_wrapper f, aclexplode(f.fdwacl) a WHERE f.oid={oid}");
-            after.extend(acl_statements(s, &roles, &source, &name, owner, "FOREIGN DATA WRAPPER", "foreign-data wrapper", blockers)?);
+            let target = AclTarget { source: &source, object: &name, owner, grant_kind: "FOREIGN DATA WRAPPER", what: "foreign-data wrapper" };
+            after.extend(acl_statements(s, &roles, &target, blockers)?);
         }
     }
     for r in text_rows(s, "SELECT s.oid, s.srvname, s.srvowner, s.srvtype, s.srvversion, w.fdwname, s.srvacl IS NOT NULL FROM pg_foreign_server s JOIN pg_foreign_data_wrapper w ON w.oid=s.srvfdw ORDER BY s.oid")? {
@@ -765,7 +779,8 @@ pub(super) fn foreign_servers(s: &mut pgarbor::Session, blockers: &mut Vec<Strin
         }
         if required(&r, 6)? == "t" {
             let source = format!("pg_foreign_server f, aclexplode(f.srvacl) a WHERE f.oid={oid}");
-            after.extend(acl_statements(s, &roles, &source, &name, owner, "FOREIGN SERVER", "foreign server", blockers)?);
+            let target = AclTarget { source: &source, object: &name, owner, grant_kind: "FOREIGN SERVER", what: "foreign server" };
+            after.extend(acl_statements(s, &roles, &target, blockers)?);
         }
     }
     for r in text_rows(s, "SELECT m.oid, m.umuser, s.srvname FROM pg_user_mapping m JOIN pg_foreign_server s ON s.oid=m.umserver ORDER BY m.oid")? {
@@ -844,7 +859,8 @@ pub(super) fn schema_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<Str
         }
         if has_acl && !initial_acl {
             let source = format!("pg_namespace n, aclexplode(n.nspacl) a WHERE n.oid={}", required(&r, 0)?);
-            statements.extend(acl_statements(s, &roles, &source, &object, owner, "SCHEMA", "schema", blockers)?);
+            let target = AclTarget { source: &source, object: &object, owner, grant_kind: "SCHEMA", what: "schema" };
+            statements.extend(acl_statements(s, &roles, &target, blockers)?);
         }
     }
     Ok(statements)
@@ -884,7 +900,8 @@ pub(super) fn routine_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<St
         let owner = required(&r, 4)?;
         if required(&r, 5)? == "t" {
             let source = format!("pg_proc p, aclexplode(p.proacl) a WHERE p.oid={}", required(&r, 0)?);
-            statements.extend(acl_statements(s, &roles, &source, &object, owner, kind, "routine", blockers)?);
+            let target = AclTarget { source: &source, object: &object, owner, grant_kind: kind, what: "routine" };
+            statements.extend(acl_statements(s, &roles, &target, blockers)?);
         }
     }
     Ok(statements)
@@ -920,7 +937,8 @@ pub(super) fn large_objects(s: &mut pgarbor::Session, blockers: &mut Vec<String>
         let source = format!("pg_largeobject_metadata m, aclexplode(m.lomacl) a WHERE m.oid={oid}");
         // An ACL without entries explodes to no rows, yet it takes the owner's rights away.
         if !text_rows(s, &format!("SELECT 1 FROM pg_largeobject_metadata WHERE oid={oid} AND lomacl IS NOT NULL"))?.is_empty() {
-            definitions.extend(acl_statements(s, &roles, &source, &object, owner, "LARGE OBJECT", "large object", blockers)?);
+            let target = AclTarget { source: &source, object: &object, owner, grant_kind: "LARGE OBJECT", what: "large object" };
+            definitions.extend(acl_statements(s, &roles, &target, blockers)?);
         }
     }
     Ok((creates, contents, definitions))
@@ -948,7 +966,8 @@ pub(super) fn language_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<S
     for r in text_rows(s, "SELECT oid, lanname, lanowner FROM pg_language WHERE lanacl IS NOT NULL ORDER BY oid")? {
         let source = format!("pg_language l, aclexplode(l.lanacl) a WHERE l.oid={}", required(&r, 0)?);
         let name = quote_ident(required(&r, 1)?)?;
-        statements.extend(acl_statements(s, &roles, &source, &name, required(&r, 2)?, "LANGUAGE", "language", blockers)?);
+        let target = AclTarget { source: &source, object: &name, owner: required(&r, 2)?, grant_kind: "LANGUAGE", what: "language" };
+        statements.extend(acl_statements(s, &roles, &target, blockers)?);
     }
     Ok(statements)
 }

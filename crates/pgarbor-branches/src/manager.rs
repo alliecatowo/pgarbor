@@ -282,8 +282,8 @@ impl BranchManager {
                     head_seq: rec.head_seq,
                     base_root,
                     base_seq,
-                    head_extra_databases: Vec::new(),
-                    base_extra_databases: Vec::new(),
+                    head_extra_databases: rec.extra_databases.clone(),
+                    base_extra_databases: base_extras.clone(),
                 },
             ));
         }

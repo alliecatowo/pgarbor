@@ -6,6 +6,7 @@
 //! * any `Error` issue -> exit 3 and stderr contains the word `corrupt` (e.g. `database file is
 //!   corrupt: 2 errors (first: <message>)`).
 //! * file missing -> exit 5; lock held by another process -> exit 4 (hint from `open.rs`).
+//!
 //! Human output: `verified dev.pga: 1342 pages checked, 1201 reachable, 141 unreachable (garbage) - OK`
 //! then one line per issue `error|warning|info: page N (tree T): message`. `--json`: the
 //! `DoctorReport` itself (`report.to_json()` shape via serde), printed on stdout also when exit is 3.
@@ -25,7 +26,7 @@ pub fn run(ctx: &mut Ctx, args: &VerifyArgs) -> CliResult<Exit> {
         crate::cli::LevelArg::Roots => VerifyLevel::Roots,
         crate::cli::LevelArg::Full => VerifyLevel::Full,
     };
-    let report = verify_file(Arc::new(OsVfs::default()), &path, &BranchRootResolver, level)
+    let report = verify_file(Arc::new(OsVfs), &path, &BranchRootResolver, level)
         .map_err(CliError::from)?;
 
     if ctx.json {

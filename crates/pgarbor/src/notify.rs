@@ -87,12 +87,11 @@ impl NotifyHub {
 
     pub fn listen(&self, pid: i32, channel: &str) {
         let mut g = self.lock();
-        if let Some(b) = g.get_mut(&pid) {
-            if !b.channels.iter().any(|c| c == channel) {
+        if let Some(b) = g.get_mut(&pid)
+            && !b.channels.iter().any(|c| c == channel) {
                 b.channels.push(channel.to_string());
                 self.has_listeners.store(true, Ordering::Release);
             }
-        }
     }
 
     /// `None` = `UNLISTEN *`.

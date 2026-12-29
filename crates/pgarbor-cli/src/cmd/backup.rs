@@ -63,6 +63,7 @@ pub fn run(ctx: &mut Ctx, args: &BackupArgs) -> CliResult<Exit> {
         open_container_readonly(&path, VerifyLevel::Roots)?
     };
 
+    crate::open::ensure_no_pending_wal(&path, &container, "back up")?;
     let snap = container.snapshot();
     let opts = BackupOptions {
         sync: SyncMode::Full,
@@ -71,7 +72,7 @@ pub fn run(ctx: &mut Ctx, args: &BackupArgs) -> CliResult<Exit> {
         created_unix_ms: None,
     };
     let report = write_backup(
-        Arc::new(OsVfs::default()),
+        Arc::new(OsVfs),
         &snap,
         &args.out,
         args.incremental_from.as_deref(),

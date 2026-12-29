@@ -156,7 +156,7 @@ fn parse_string_list(item: &toml_edit::Item, key: &str) -> CliResult<BTreeSet<St
 // ----------------------------------------------------------------------------- SQL lexer
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum TokKind { Word(String), Ident(String), StringLit, UnicodeEscape, LParen, RParen, Dot, Comma, Semi, Other }
+enum TokKind { Word(String), Ident(String), StringLit(String), EscStringLit, UnicodeEscape, LParen, RParen, Dot, Comma, Semi, Other }
 
 #[derive(Clone, Debug)]
 struct Tok {
@@ -199,7 +199,7 @@ fn str_continuation(bytes: &[u8], from: usize) -> Option<(usize, usize)> {
             b'\n' => { nl = true; lines += 1; i += 1; }
             b'\r' => { nl = true; i += 1; }
             b' ' | b'\t' | 0x0b | 0x0c => i += 1,
-            b'-' if bytes.get(i + 1) == Some(&b'-') => { i += 2; while i < bytes.len() && bytes[i] != b'\n' { i += 1; } }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => { i += 2; while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' { i += 1; } }
             b'\'' => return nl.then_some((i, lines)),
             _ => return None,
         }
@@ -220,14 +220,14 @@ fn lex_sql(sql: &str) -> Vec<Tok> {
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
-            if b == b'\n' {
+            if b == b'\n' || (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')) {
                 line += 1;
             }
             i += 1;
             continue;
         }
-        // Line comment: -- ... \n
-        if b == b'-' && bytes.get(i + 1) == Some(&b'-') { i += 2; while i < bytes.len() && bytes[i] != b'\n' { i += 1; } continue; }
+        // Line comment: -- ... \n or \r (matching PG 18.7 scan.l)
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') { i += 2; while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' { i += 1; } continue; }
         // Nested block comment: /* ... */
         if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2; let mut depth = 1usize;
@@ -260,31 +260,34 @@ fn lex_sql(sql: &str) -> Vec<Tok> {
                 }
                 if let Some((next_q, add_lines)) = str_continuation(bytes, i) { line += add_lines; i = next_q + 1; } else { break; }
             }
-            out.push(Tok { kind: TokKind::StringLit, line: start_line, start, end: i });
+            out.push(Tok { kind: TokKind::EscStringLit, line: start_line, start, end: i });
             continue;
         }
         // Single-quoted string literal
         if b == b'\'' {
-            let (start, start_line) = (i, line); i += 1;
+            let (start, start_line, mut raw) = (i, line, Vec::new()); i += 1;
             while i < bytes.len() {
-                if bytes[i] == b'\'' { i += 1; if bytes.get(i) == Some(&b'\'') { i += 1; } else { break; } }
-                else { if bytes[i] == b'\n' { line += 1; } i += 1; }
+                if bytes[i] == b'\'' { i += 1; if bytes.get(i) == Some(&b'\'') { raw.push(b'\''); i += 1; } else { break; } }
+                else { if bytes[i] == b'\n' { line += 1; } raw.push(bytes[i]); i += 1; }
             }
-            out.push(Tok { kind: TokKind::StringLit, line: start_line, start, end: i });
+            out.push(Tok { kind: TokKind::StringLit(String::from_utf8_lossy(&raw).into_owned()), line: start_line, start, end: i });
             continue;
         }
         // Dollar-quoted string literal
-        if b == b'$' {
-            if let Some(tag_end) = dollar_tag_at(bytes, i) {
-                let (tag, start, start_line) = (&bytes[i..tag_end], i, line); i = tag_end;
-                while i < bytes.len() {
-                    if bytes[i..].starts_with(tag) { i += tag.len(); break; }
-                    if bytes[i] == b'\n' { line += 1; }
-                    i += 1;
-                }
-                out.push(Tok { kind: TokKind::StringLit, line: start_line, start, end: i });
-                continue;
+        if b == b'$'
+            && let Some(tag_end) = dollar_tag_at(bytes, i)
+        {
+            let (tag, start, start_line) = (&bytes[i..tag_end], i, line); i = tag_end;
+            let body_start = i;
+            let mut body_end = bytes.len();
+            while i < bytes.len() {
+                if bytes[i..].starts_with(tag) { body_end = i; i += tag.len(); break; }
+                if bytes[i] == b'\n' { line += 1; }
+                i += 1;
             }
+            let val = String::from_utf8_lossy(&bytes[body_start..body_end]).into_owned();
+            out.push(Tok { kind: TokKind::StringLit(val), line: start_line, start, end: i });
+            continue;
         }
         // Double-quoted identifier
         if b == b'"' {
@@ -346,9 +349,62 @@ fn skip_parens(tokens: &[Tok], open: usize) -> usize {
     i
 }
 
+fn skip_cte_search_and_cycle(tokens: &[Tok], mut i: usize) -> usize {
+    // PG 18.7 gram.y:
+    //   SEARCH {BREADTH|DEPTH} FIRST BY col [, ...] SET col
+    //   CYCLE col [, ...] SET col [TO const DEFAULT const] USING col
+    if tokens.get(i).is_some_and(|t| t.is_kw("SEARCH")) {
+        let saved = i;
+        i += 1;
+        let mut found_set = false;
+        while i < tokens.len() {
+            if tokens[i].kind == TokKind::Semi || tokens[i].kind == TokKind::Comma {
+                break;
+            }
+            if tokens[i].is_kw("SET") {
+                if tokens.get(i + 1).and_then(Tok::ident_lower).is_some() {
+                    i += 2;
+                    found_set = true;
+                }
+                break;
+            }
+            i += 1;
+        }
+        if !found_set {
+            return saved;
+        }
+    }
+    if tokens.get(i).is_some_and(|t| t.is_kw("CYCLE")) {
+        let saved = i;
+        i += 1;
+        let mut found_using = false;
+        while i < tokens.len() {
+            if tokens[i].kind == TokKind::LParen {
+                i = skip_parens(tokens, i);
+                continue;
+            }
+            if tokens[i].kind == TokKind::Semi {
+                break;
+            }
+            if tokens[i].is_kw("USING") {
+                if tokens.get(i + 1).and_then(Tok::ident_lower).is_some() {
+                    i += 2;
+                    found_using = true;
+                }
+                break;
+            }
+            i += 1;
+        }
+        if !found_using {
+            return saved;
+        }
+    }
+    i
+}
+
 fn main_verb_index(tokens: &[Tok]) -> Option<usize> {
     if !tokens.first()?.is_kw("WITH") { return Some(0); }
-    // Skip `WITH [RECURSIVE] name [(cols)] AS [NOT] [MATERIALIZED] ( ... ) [, ...]`
+    // Skip `WITH [RECURSIVE] name [(cols)] AS [NOT] [MATERIALIZED] ( ... ) [SEARCH ...] [CYCLE ...] [, ...]`
     let mut i = 1 + usize::from(tokens.get(1).is_some_and(|t| t.is_kw("RECURSIVE")));
     while i < tokens.len() {
         if tokens.get(i).and_then(Tok::ident_lower).is_none() { return Some(0); }
@@ -359,6 +415,7 @@ fn main_verb_index(tokens: &[Tok]) -> Option<usize> {
         while tokens.get(i).is_some_and(|t| t.is_kw("NOT") || t.is_kw("MATERIALIZED")) { i += 1; }
         if !tokens.get(i).is_some_and(|t| t.kind == TokKind::LParen) { return Some(0); }
         i = skip_parens(tokens, i);
+        i = skip_cte_search_and_cycle(tokens, i);
         if tokens.get(i).is_some_and(|t| t.kind == TokKind::Comma) { i += 1; continue; }
         return Some(i.min(tokens.len().saturating_sub(1)));
     }
@@ -445,11 +502,12 @@ fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) 
         return;
     }
     let verb_idx = main_verb_index(tokens).unwrap_or(0);
-    if let Some(TokKind::Word(w)) = tokens.get(verb_idx).map(|t| &t.kind) {
-        if matches!(w.as_str(), "UPDATE" | "DELETE" | "MERGE") && !has_top_level_kw(tokens, verb_idx + 1, "WHERE") {
-            let label = match w.as_str() { "UPDATE" => "UPDATE", "DELETE" => "DELETE", _ => "MERGE" };
-            out.push((tokens.get(verb_idx).map_or(1, |t| t.line), label));
-        }
+    if let Some(TokKind::Word(w)) = tokens.get(verb_idx).map(|t| &t.kind)
+        && matches!(w.as_str(), "UPDATE" | "DELETE" | "MERGE")
+        && !has_top_level_kw(tokens, verb_idx + 1, "WHERE")
+    {
+        let label = match w.as_str() { "UPDATE" => "UPDATE", "DELETE" => "DELETE", _ => "MERGE" };
+        out.push((tokens.get(verb_idx).map_or(1, |t| t.line), label));
     }
     let mut i = 0usize;
     while i < tokens.len() {
@@ -465,7 +523,7 @@ fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) 
                 if !tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) { break; }
                 let (open, end) = (j, skip_parens(tokens, j));
                 if end > open + 1 { check_unbounded_dml_in(&tokens[open + 1..end - 1], out); }
-                j = end;
+                j = skip_cte_search_and_cycle(tokens, end);
                 if tokens.get(j).is_some_and(|t| t.kind == TokKind::Comma) { j += 1; continue; }
                 break;
             }
@@ -482,7 +540,10 @@ fn is_non_table_on_target(tok: &Tok) -> bool {
         | "SEQUENCE" | "TYPE" | "DOMAIN" | "EXTENSION" | "LANGUAGE" | "TABLESPACE" | "ALL" | "DEFAULT" | "ONLY" | "UPDATE"))
 }
 
-fn extract_referenced_tables(tokens: &[Tok]) -> (Vec<(String, usize, usize)>, BTreeMap<String, String>) {
+type TableRefSpan = (String, usize, usize);
+type TableRefsAndAliases = (Vec<TableRefSpan>, BTreeMap<String, String>);
+
+fn extract_referenced_tables(tokens: &[Tok]) -> TableRefsAndAliases {
     let (mut refs, mut aliases, mut merge_depth) = (Vec::new(), BTreeMap::new(), None::<usize>);
     let (mut paren_stack, mut from_stack, mut after_join, mut i) = (Vec::<bool>::new(), vec![false], false, 0usize);
     while i < tokens.len() {
@@ -501,7 +562,7 @@ fn extract_referenced_tables(tokens: &[Tok]) -> (Vec<(String, usize, usize)>, BT
         let is_join_cond = (after_join && (tok.is_kw("ON") || tok.is_kw("USING"))) || is_merge_on;
         if is_join_cond { after_join = false; if is_merge_on { merge_depth = None; } i += 1; continue; }
         if tok.is_kw("JOIN") { after_join = true; }
-        if tok.is_kw("FROM") && !in_expr_from { if let Some(top) = from_stack.last_mut() { *top = true; } }
+        if tok.is_kw("FROM") && !in_expr_from && let Some(top) = from_stack.last_mut() { *top = true; }
         let is_from_comma = tok.kind == TokKind::Comma && from_stack.last().copied().unwrap_or(false);
         let is_on_table = tok.is_kw("ON") && !tokens.get(i + 1).is_some_and(is_non_table_on_target);
         let is_list_kw = (tok.is_kw("FROM") && !in_expr_from) || is_from_comma || tok.is_kw("TRUNCATE") || tok.is_kw("LOCK") || tok.is_kw("TABLE") || tok.is_kw("USING") || is_on_table;
@@ -533,11 +594,11 @@ fn extract_referenced_tables(tokens: &[Tok]) -> (Vec<(String, usize, usize)>, BT
                     if tokens.get(j).is_some_and(|t| t.is_kw("AS")) {
                         j += 1;
                         if let Some(a) = tokens.get(j).and_then(Tok::ident_lower) {
-                            if let Some(ref tn) = tbl_name { if track_alias { aliases.insert(a, tn.clone()); } }
+                            if track_alias && let Some(ref tn) = tbl_name { aliases.insert(a, tn.clone()); }
                             j += 1;
                         }
                     } else if let Some(a) = tokens.get(j).filter(|t| !is_table_list_end(t) && t.kind != TokKind::Comma && t.kind != TokKind::LParen).and_then(Tok::ident_lower) {
-                        if let Some(ref tn) = tbl_name { if track_alias { aliases.insert(a, tn.clone()); } }
+                        if track_alias && let Some(ref tn) = tbl_name { aliases.insert(a, tn.clone()); }
                         j += 1;
                     }
                     if !is_list_kw { break; }
@@ -597,6 +658,85 @@ fn snippet_of(sql: &str, tokens: &[Tok]) -> String {
     } else { compact }
 }
 
+fn is_lexer_desync_guc(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "standard_conforming_strings" | "backslash_quote"
+    )
+}
+
+fn check_lexer_desync_stmt(tokens: &[Tok]) -> Option<&'static str> {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok.is_kw("SET") {
+            let mut j = i + 1;
+            if tokens.get(j).is_some_and(|t| t.is_kw("LOCAL") || t.is_kw("SESSION")) {
+                j += 1;
+            }
+            if let Some(guc) = tokens.get(j).and_then(Tok::ident_lower)
+                && is_lexer_desync_guc(&guc)
+            {
+                return Some("changing standard_conforming_strings or backslash_quote is rejected for lexer safety");
+            }
+        } else if tok.is_kw("RESET") {
+            if let Some(target) = tokens.get(i + 1).and_then(Tok::ident_lower)
+                && (target == "all" || is_lexer_desync_guc(&target))
+            {
+                return Some("RESET standard_conforming_strings/backslash_quote/ALL is rejected for lexer safety");
+            }
+        } else if tok.ident_lower().as_deref() == Some("set_config")
+            && tokens.get(i + 1).is_some_and(|t| t.kind == TokKind::LParen)
+        {
+            let mut depth = 0usize;
+            let mut first_arg_plain = true;
+            let mut saw_str = false;
+            let mut arg_val = String::new();
+            for atok in &tokens[i + 1..] {
+                match &atok.kind {
+                    TokKind::LParen => {
+                        depth += 1;
+                        if depth > 1 {
+                            first_arg_plain = false;
+                        }
+                    }
+                    TokKind::RParen => {
+                        if depth == 1 {
+                            break;
+                        }
+                        depth = depth.saturating_sub(1);
+                    }
+                    TokKind::StringLit(s) if depth == 1 => {
+                        if saw_str {
+                            first_arg_plain = false;
+                        }
+                        saw_str = true;
+                        arg_val.push_str(&s.to_ascii_lowercase());
+                    }
+                    TokKind::EscStringLit | TokKind::UnicodeEscape => {
+                        return Some("set_config with escaped string argument is rejected for lexer safety");
+                    }
+                    TokKind::Comma if depth == 1 => break,
+                    _ if depth >= 1 => {
+                        first_arg_plain = false;
+                        if let Some(w) = atok.ident_lower()
+                            && is_lexer_desync_guc(&w)
+                        {
+                            return Some("set_config modifying standard_conforming_strings or backslash_quote is rejected");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if is_lexer_desync_guc(&arg_val) || !saw_str || !first_arg_plain {
+                return Some("set_config targeting string-escaping settings or dynamic names is rejected for lexer safety");
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn check_sql(
     sql: &str,
     policy: &GuardPolicy,
@@ -622,6 +762,9 @@ fn check_sql(
             push_v(&mut violations, "unicode_escape", "unicode-escaped identifier or string literal is rejected for safety".into());
             continue;
         }
+        if let Some(msg) = check_lexer_desync_stmt(stmt_tokens) {
+            push_v(&mut violations, "lexer_safety", msg.into());
+        }
         let explain_body = explain_analyzed_body(stmt_tokens);
         let explain_verb = explain_body.and_then(|b| match &b.get(main_verb_index(b).unwrap_or(0))?.kind { TokKind::Word(w) => Some(w.as_str()), _ => None });
         let is_opaque = matches!(verb, "DO" | "CALL" | "PREPARE" | "EXECUTE") || explain_verb.is_some_and(|v| matches!(v, "DO" | "CALL" | "PREPARE" | "EXECUTE"));
@@ -633,7 +776,7 @@ fn check_sql(
         }
         let is_ddl_verb = |v: &str| matches!(v,
             "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" | "COMMENT" | "RENAME"
-            | "REINDEX" | "CLUSTER" | "SET" | "COPY" | "VACUUM" | "ANALYZE" | "REFRESH" | "SECURITY"
+            | "REINDEX" | "CLUSTER" | "SET" | "COPY" | "VACUUM" | "ANALYZE" | "ANALYSE" | "REFRESH" | "SECURITY"
             | "REASSIGN" | "IMPORT" | "RESET" | "DISCARD" | "LOCK" | "LOAD" | "CHECKPOINT"
             | "DO" | "CALL" | "PREPARE" | "EXECUTE");
         let select_into = (verb == "SELECT" && has_top_level_kw(stmt_tokens, verb_idx + 1, "INTO"))
@@ -660,10 +803,10 @@ fn check_sql(
         if !policy.deny_tables.is_empty() {
             let mut reported = BTreeSet::new();
             for (tbl, _, _) in &table_refs {
-                if let Some(matched) = policy.deny_tables.iter().find(|d| table_matches_deny(tbl, d)) {
-                    if reported.insert(tbl.clone()) {
-                        push_v(&mut violations, "deny_table", format!("access to denied table '{tbl}' (rule: '{matched}')"));
-                    }
+                if let Some(matched) = policy.deny_tables.iter().find(|d| table_matches_deny(tbl, d))
+                    && reported.insert(tbl.clone())
+                {
+                    push_v(&mut violations, "deny_table", format!("access to denied table '{tbl}' (rule: '{matched}')"));
                 }
             }
         }
@@ -910,5 +1053,33 @@ mod tests {
         }
         assert!(!check_sql("EXPLAIN (ANALYZE) EXECUTE q", &GuardPolicy { block_drop: true, ..GuardPolicy::default() }, None, None).unwrap().ok);
         assert!(!check_sql("EXPLAIN (ANALYSE) DO $$ BEGIN END $$", &GuardPolicy { block_truncate: true, ..GuardPolicy::default() }, None, None).unwrap().ok);
+        // Wave 47: B-P0-1 bare CR comment terminator, B-P0-2 lexer-desync GUCs/set_config,
+        // B-P1-2 CTE SEARCH/CYCLE, and B-P2-4 British ANALYSE.
+        let cr_res = check_sql("SELECT 1 -- hi\r; DROP TABLE secrets", &p, None, None).unwrap();
+        assert!(!cr_res.ok && cr_res.violations.iter().any(|v| v.rule == "deny_table"), "{:?}", cr_res.violations);
+        assert!(check_sql("-- hi\r\nSELECT 1", &p, None, None).unwrap().ok);
+        assert!(!check_sql("ANALYSE users", &ddl, None, None).unwrap().ok);
+        assert!(!check_sql("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) SEARCH DEPTH FIRST BY n SET ord DELETE FROM users", &p, None, None).unwrap().ok);
+        assert!(!check_sql("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle USING path SELECT * INTO new_t FROM r", &ddl, None, None).unwrap().ok);
+        assert!(!check_sql("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) SEARCH BREADTH FIRST BY n SET ord CYCLE n SET is_cycle TO 'Y' DEFAULT 'N' USING path DELETE FROM users", &p, None, None).unwrap().ok);
+        let empty = GuardPolicy::default();
+        for q in [
+            "SET standard_conforming_strings = off",
+            "SET LOCAL backslash_quote = on",
+            "SET SESSION Standard_Conforming_Strings TO off",
+            "RESET standard_conforming_strings",
+            "RESET ALL",
+            "SELECT set_config('standard_conforming_strings', 'off', false)",
+            "SELECT pg_catalog.set_config('backslash_quote', 'on', true)",
+            "SELECT \"set_config\"($t$standard_conforming_strings$t$, 'off', false)",
+            "SELECT set_config(E'standard_conforming_strings', 'off', false)",
+            "SELECT set_config(U&'\\0073tandard_conforming_strings', 'off', false)",
+            "SELECT set_config('standard_' || 'conforming_strings', 'off', false)",
+        ] {
+            let r = check_sql(q, &empty, None, None).unwrap();
+            assert!(!r.ok, "expected lexer-desync rejected even with empty policy: {q}");
+        }
+        assert!(check_sql("SELECT set_config('search_path', 'public', true)", &empty, None, None).unwrap().ok);
+        assert!(check_sql("SET work_mem = '64MB'", &empty, None, None).unwrap().ok);
     }
 }

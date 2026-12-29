@@ -541,20 +541,19 @@ pub fn reclaim_mark_at(
 
     // Both superblock slots: keep the inactive valid slot's directory tree and all its roots too.
     for (idx, status) in slots.iter().enumerate() {
-        if let SlotStatus::Valid(sb) = status {
-            if sb.commit_seq <= snap.commit_seq()
-                && !sb.directory_root.is_none()
-                && sb.directory_root.0 <= page_count
-                && seen_dir_roots.insert(sb.directory_root)
-            {
-                let mut slot_roots = collect_roots(&snap, sb.directory_root, resolver)?;
-                for r in &mut slot_roots {
-                    if r.label == "directory" {
-                        r.label = format!("superblock slot {idx} directory");
-                    }
+        if let SlotStatus::Valid(sb) = status
+            && sb.commit_seq <= snap.commit_seq()
+            && !sb.directory_root.is_none()
+            && sb.directory_root.0 <= page_count
+            && seen_dir_roots.insert(sb.directory_root)
+        {
+            let mut slot_roots = collect_roots(&snap, sb.directory_root, resolver)?;
+            for r in &mut slot_roots {
+                if r.label == "directory" {
+                    r.label = format!("superblock slot {idx} directory");
                 }
-                roots.extend(slot_roots);
             }
+            roots.extend(slot_roots);
         }
     }
 

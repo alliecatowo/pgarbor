@@ -322,10 +322,6 @@ fn contains_gather(node: &PlanNode) -> bool {
     matches!(node.kind, NodeKind::Gather(_)) || node.children().into_iter().any(contains_gather)
 }
 
-fn contains_distinct(node: &PlanNode) -> bool {
-    matches!(node.kind, NodeKind::Distinct(_)) || node.children().into_iter().any(contains_distinct)
-}
-
 fn clear_dangling_parallel_hash(node: &mut PlanNode, under_gather: bool) {
     let under_gather = under_gather || matches!(node.kind, NodeKind::Gather(_));
     if !under_gather {
@@ -423,17 +419,6 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
     let cx = Cx { st, subplans: &subplans };
     let mut gathered = false;
     for def in plan.subplans.iter_mut().filter(|def| def.is_initplan && def.n_params == 0) {
-        if contains_distinct(&def.plan) {
-            strip_markers(&mut def.plan, true);
-            if !contains_gather(&def.plan) {
-                gathered |= descend(cx, &mut def.plan, st.orders_rows)?;
-            } else {
-                clear_dangling_parallel_hash(&mut def.plan, false);
-                ensure_gather_props(&mut def.plan);
-                gathered = true;
-            }
-            continue;
-        }
         let (mat, handled) = materialize_deferred(cx, &mut def.plan, None);
         let has_native = contains_gather(&def.plan);
         if mat || handled || has_native {
@@ -450,31 +435,16 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
     }
     let subplans = plan.subplans.clone();
     let cx = Cx { st, subplans: &subplans };
-    if contains_distinct(&plan.root) {
-        // Keep deferred gathers placed below `DISTINCT` (e.g. `Unique -> Nested Loop -> Gather Merge -> Sort`);
-        // only fall back to post-hoc `descend` when no gather was materialized below.
-        let (mat, handled) = materialize_deferred(cx, &mut plan.root, None);
-        let has_native = contains_gather(&plan.root);
-        if mat || handled || has_native {
-            clear_dangling_parallel_hash(&mut plan.root, false);
-            ensure_gather_props(&mut plan.root);
-            gathered |= mat || has_native;
-        } else {
-            strip_markers(&mut plan.root, true);
-            gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
-        }
+    let (mat, handled) = materialize_deferred(cx, &mut plan.root, None);
+    let has_native = contains_gather(&plan.root);
+    if mat || handled || has_native {
+        clear_dangling_parallel_hash(&mut plan.root, false);
+        ensure_gather_props(&mut plan.root);
+        gathered |= mat || has_native;
     } else {
-        let (mat, handled) = materialize_deferred(cx, &mut plan.root, None);
-        let has_native = contains_gather(&plan.root);
-        if mat || handled || has_native {
-            clear_dangling_parallel_hash(&mut plan.root, false);
-            ensure_gather_props(&mut plan.root);
-            gathered |= mat || has_native;
-        } else {
-            // Fallback for shapes not yet handled by `optimizer/planner.rs` partial paths
-            // (including legacy `join.rs` fallbacks and unhandled upper shapes).
-            gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
-        }
+        // Fallback for shapes not yet handled by `optimizer/planner.rs` partial paths
+        // (including legacy `join.rs` fallbacks and unhandled upper shapes).
+        gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
     }
     wrap_partitionwise_simple_agg_sort(cx, &mut plan.root);
     split_gather_append_initplans(cx, &mut plan.root);
@@ -2601,6 +2571,36 @@ mod tests {
         assert!(q.hints.deferred_gather.is_none());
         let crate::plan::CteBodyPlan::Recursive { non_recursive: nr, recursive: r, .. } = &plan.ctes[1].body else { panic!("expected Recursive") };
         assert!(nr.hints.deferred_gather.is_none() && r.hints.deferred_gather.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn parallelize_preserves_native_gather_under_distinct() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let mut opts = PlanOptions::default();
+        opts.parallel.workers_per_gather = 2;
+        let ctx = PlanContext { env: &env, param_types: Vec::new(), param_values: None, options: opts, rows_written: None, notices: Default::default(), functions: Default::default() };
+        let st = PlannerState::new(&ctx);
+
+        let scan = simple_seq_scan(100, "t", "t", 10000.0, 500.0);
+        let partial_d = PlanNode::new(
+            NodeKind::Distinct(Box::new(crate::plan::DistinctNode { strategy: DistinctStrategy::Hashed, input: scan, key_slots: vec![0], collations: vec![0] })),
+            vec![crate::plan::OutCol { name: "a".into(), ty: TypeId::INT4 }],
+        );
+        let gathered = gather(partial_d, 2, false, Vec::new(), false, false);
+        let final_d = PlanNode::new(
+            NodeKind::Distinct(Box::new(crate::plan::DistinctNode { strategy: DistinctStrategy::Hashed, input: gathered, key_slots: vec![0], collations: vec![0] })),
+            vec![crate::plan::OutCol { name: "a".into(), ty: TypeId::INT4 }],
+        );
+        let mut plan = Plan { kind: PlanKind::Select, root: final_d, subplans: Vec::new(), ctes: Vec::new(), output: Vec::new(), param_types: Vec::new(), view_access: Vec::new(), depends_on_role: false, deps: Default::default(), unscanned: Vec::new(), partitioned: Vec::new(), catalog_version: Default::default() };
+        parallelize(&st, &mut plan)?;
+
+        let NodeKind::Distinct(top) = &plan.root.kind else { panic!("expected top Distinct") };
+        let NodeKind::Gather(g) = &top.input.kind else { panic!("expected single Gather below top Distinct") };
+        assert_eq!(g.workers, 2);
+        let NodeKind::Distinct(part) = &g.input.kind else { panic!("expected partial Distinct below Gather") };
+        assert_eq!(part.strategy, DistinctStrategy::Hashed);
+        assert!(matches!(part.input.kind, NodeKind::SeqScan(_)));
         Ok(())
     }
 }

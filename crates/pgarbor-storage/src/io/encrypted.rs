@@ -581,7 +581,7 @@ pub fn logical_to_physical_len(logical_len: u64, page_size: u32) -> Result<u64, 
     }
     let tail = logical_len - PAGES_OFFSET;
     let ps = u64::from(page_size);
-    if tail % ps != 0 {
+    if !tail.is_multiple_of(ps) {
         return Err(EncryptedPageError::UnalignedAccess {
             offset: logical_len,
             len: 0,
@@ -727,8 +727,8 @@ impl EncryptedFile {
             .checked_add(buf.len() as u64)
             .ok_or_else(|| io::Error::from(EncryptedPageError::OffsetOverflow))?;
         let slot_size = SUPERBLOCK_SLOT_SIZE as u64;
-        let is_slot_aligned = offset % slot_size == 0
-            && (buf.len() as u64) % slot_size == 0
+        let is_slot_aligned = offset.is_multiple_of(slot_size)
+            && (buf.len() as u64).is_multiple_of(slot_size)
             && end <= PAGES_OFFSET;
         if !is_slot_aligned {
             return Err(EncryptedPageError::UnalignedAccess { offset, len: buf.len(), page_size: SUPERBLOCK_SLOT_SIZE as u32 }.into());
@@ -842,7 +842,7 @@ impl EncryptedFile {
             .checked_add(PAGE_BLOCK_OVERHEAD)
             .ok_or_else(|| io::Error::from(EncryptedPageError::OffsetOverflow))?;
         let rel = offset - PAGES_OFFSET;
-        if rel % ps as u64 != 0 || buf.len() % ps != 0 {
+        if !rel.is_multiple_of(ps as u64) || !buf.len().is_multiple_of(ps) {
             return Err(EncryptedPageError::UnalignedAccess {
                 offset,
                 len: buf.len(),
@@ -933,7 +933,7 @@ impl FileIo for EncryptedFile {
             None => {
                 let slot_size = SUPERBLOCK_SLOT_SIZE as u64;
                 let mut from_buf: Option<(DatabaseUuid, u32)> = None;
-                if offset % slot_size == 0 && (prefix_len as u64) % slot_size == 0 {
+                if offset.is_multiple_of(slot_size) && (prefix_len as u64).is_multiple_of(slot_size) {
                     for s in 0..(prefix_len / SUPERBLOCK_SLOT_SIZE) {
                         let start = s * SUPERBLOCK_SLOT_SIZE;
                         if let Ok(SlotStatus::Valid(sb)) =
@@ -955,7 +955,7 @@ impl FileIo for EncryptedFile {
             }
         };
         let suffix_len = buf.len() - prefix_len;
-        if suffix_len % state.page_size as usize != 0 {
+        if !suffix_len.is_multiple_of(state.page_size as usize) {
             return Err(EncryptedPageError::UnalignedAccess {
                 offset: PAGES_OFFSET,
                 len: suffix_len,
@@ -1187,7 +1187,8 @@ mod tests {
 
     #[test]
     fn pbkdf2_hmac_sha256_known_answer_vectors() {
-        let cases: &[(&[u8], &[u8], u32, usize, &str)] = &[
+        type Vector<'a> = (&'a [u8], &'a [u8], u32, usize, &'a str);
+        let cases: &[Vector<'_>] = &[
             (
                 b"password",
                 b"salt",

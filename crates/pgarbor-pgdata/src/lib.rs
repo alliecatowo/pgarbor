@@ -23,6 +23,10 @@ mod tests {
     fn pg_keywords_csv_matches_contract_reference() {
         let ref_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../contracts/reference/pg18/pg_keywords.csv");
+        if !ref_path.is_file() {
+            // Unpacked `.crate` tarballs do not include workspace-level `contracts/reference/`.
+            return;
+        }
         let expected = std::fs::read_to_string(&ref_path).expect("read contract pg_keywords.csv");
         assert_eq!(
             PG_KEYWORDS_CSV, expected,

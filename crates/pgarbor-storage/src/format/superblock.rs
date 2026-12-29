@@ -395,7 +395,7 @@ pub(crate) fn fill_os_random(out: &mut [u8]) -> io::Result<()> {
                 return Err(io::Error::last_os_error());
             }
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(all(
         unix,

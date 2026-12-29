@@ -276,20 +276,27 @@ pub fn split_initdb_args(raw: &str) -> CliResult<Vec<String>> {
     Ok(out)
 }
 
+/// Environment passed to `*.sql` and executable `*.sh` scripts in `/docker-entrypoint-initdb.d`.
+#[cfg(not(target_arch = "wasm32"))]
+pub struct InitdbScriptCtx<'a> {
+    pub initdb_d: &'a Path,
+    pub user: &'a str,
+    pub database: &'a str,
+    pub host: &'a str,
+    pub port: u16,
+    pub password: Option<&'a str>,
+    pub data_dir: &'a Path,
+}
+
 /// Run init scripts inside `initdb_d` in lexicographical order (official Docker behavior).
 /// Returns the number of scripts executed.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_initdb_d_scripts(
     db: &pgarbor::Database,
-    initdb_d: &Path,
-    user: &str,
-    database: &str,
-    host: &str,
-    port: u16,
-    password: Option<&str>,
-    data_dir: &Path,
+    ctx: &InitdbScriptCtx<'_>,
     log: &mut dyn FnMut(&str),
 ) -> CliResult<usize> {
+    let InitdbScriptCtx { initdb_d, user, database, host, port, password, data_dir } = *ctx;
     if !initdb_d.is_dir() {
         return Ok(0);
     }
@@ -400,22 +407,18 @@ fn has_shell_init_scripts(initdb_d: &Path) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_first_start_initdb_d(
     db: &pgarbor::Database,
-    initdb_d: &Path,
-    user: &str,
-    database: &str,
-    password: Option<&str>,
-    data_dir: &Path,
+    ctx: &InitdbScriptCtx<'_>,
     default_branch: &str,
     default_branch_id: pgarbor_common::BranchId,
     log: &mut dyn FnMut(&str),
 ) -> CliResult<usize> {
-    if !has_shell_init_scripts(initdb_d) {
-        return run_initdb_d_scripts(db, initdb_d, user, database, "127.0.0.1", 0, password, data_dir, log);
+    if !has_shell_init_scripts(ctx.initdb_d) {
+        return run_initdb_d_scripts(db, ctx, log);
     }
     let mut temp_cfg = pgarbor_wire::ServerConfig::loopback(default_branch).with_branch_id(default_branch_id);
     temp_cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: "127.0.0.1".to_string(), port: 0 }];
     temp_cfg.allow_nonloopback = false;
-    temp_cfg.auth = if password.is_some() {
+    temp_cfg.auth = if ctx.password.is_some() {
         pgarbor_wire::AuthPolicy::ScramSha256
     } else {
         pgarbor_wire::AuthPolicy::Trust
@@ -428,7 +431,8 @@ pub fn run_first_start_initdb_d(
             return Err(CliError::internal("temporary initdb listener has no TCP address"));
         }
     };
-    let run_res = run_initdb_d_scripts(db, initdb_d, user, database, "127.0.0.1", bound_port, password, data_dir, log);
+    let bound_ctx = InitdbScriptCtx { host: "127.0.0.1", port: bound_port, ..*ctx };
+    let run_res = run_initdb_d_scripts(db, &bound_ctx, log);
     let stop_res = temp_server.shutdown().map_err(CliError::from);
     let count = run_res?;
     stop_res?;
@@ -608,10 +612,13 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
 
     // Match official postgres:18 docker-entrypoint behavior: on first init with a non-loopback
     // listener and no user-supplied pg_hba.conf, allow remote TCP clients using init_auth_host.
-    if let Some(auth_host) = init_auth_host {
-        if !hba_existed && cli.hba_file.is_none() && allow_nonloopback && hba_path == default_hba_file {
-            append_remote_hba_rule(&default_hba_file, &auth_host)?;
-        }
+    if let Some(auth_host) = init_auth_host
+        && !hba_existed
+        && cli.hba_file.is_none()
+        && allow_nonloopback
+        && hba_path == default_hba_file
+    {
+        append_remote_hba_rule(&default_hba_file, &auth_host)?;
     }
 
     let hba = if hba_path.exists() {
@@ -633,7 +640,16 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     let branch_id = db.engine().branches().get(&pgarbor::BranchRef::name(branch.as_str()))?.id;
     if first_start {
         let mut log = |msg: &str| eprintln!("{msg}");
-        run_first_start_initdb_d(&db, Path::new(DEFAULT_INITDB_D), &pg_user, &pg_db, pg_password.as_deref(), &data_dir, &branch, branch_id, &mut log)?;
+        let script_ctx = InitdbScriptCtx {
+            initdb_d: Path::new(DEFAULT_INITDB_D),
+            user: &pg_user,
+            database: &pg_db,
+            host: "127.0.0.1",
+            port: 0,
+            password: pg_password.as_deref(),
+            data_dir: &data_dir,
+        };
+        run_first_start_initdb_d(&db, &script_ctx, &branch, branch_id, &mut log)?;
     }
 
     let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch).with_branch_id(branch_id);
@@ -654,6 +670,7 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     let metrics_reg = wire_runtime_cfg(&mut cfg, metrics_port, audit_log.clone(), limits.pool.as_ref())?;
     cfg.branch_session_check = crate::serve_runtime::build_branch_session_check(&db, &limits.quota, &limits.activity_tracker);
     cfg.oidc = crate::serve_runtime::parse_oidc_env()?;
+    cfg.masking = crate::serve_runtime::load_masking_config(None)?;
     cfg.validate().map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
     let listening = |p| crate::pid_file::Listening { port: p, socket_dir: socket_dir.as_deref().and_then(|d| d.to_str()), host: &primary_host };
     let pid_file = crate::pid_file::PidFileGuard::create(&db_path, &listening(port))?;
@@ -662,7 +679,7 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
         Ok(ms) => ms, Err(e) => { let _ = server.shutdown(); return Err(e); }
     };
     let (real_port, listen_label) = match (server.tcp_addr(), server.unix_paths().first()) {
-        (Some(a), _) => (a.port(), format!("{primary_host}:{}", a.port())),
+        (Some(a), _) => (a.port(), crate::serve_runtime::format_host_port(&primary_host, a.port())),
         (None, Some(p)) => (p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(".s.PGSQL.")).and_then(|s| s.parse().ok()).unwrap_or(port), p.display().to_string()),
         (None, None) => return Err(CliError::internal("server has no listener")),
     };
@@ -827,7 +844,11 @@ mod tests {
 
         let db = pgarbor::Database::in_memory().expect("db");
         let mut logs = Vec::new();
-        let ran = run_initdb_d_scripts(&db, &scripts, "postgres", "postgres", "127.0.0.1", 5432, None, dir.path(), &mut |m| logs.push(m.to_string())).expect("run");
+        let script_ctx = InitdbScriptCtx {
+            initdb_d: &scripts, user: "postgres", database: "postgres",
+            host: "127.0.0.1", port: 5432, password: None, data_dir: dir.path(),
+        };
+        let ran = run_initdb_d_scripts(&db, &script_ctx, &mut |m| logs.push(m.to_string())).expect("run");
         assert_eq!(ran, 2);
 
         let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
@@ -870,7 +891,11 @@ mod tests {
         let db = pgarbor::Database::in_memory().expect("db");
         let branch_id = db.engine().branches().get(&pgarbor::BranchRef::name("main")).expect("branch").id;
         let mut logs = Vec::new();
-        let ran = run_first_start_initdb_d(&db, &scripts, "postgres", "postgres", None, dir.path(), "main", branch_id, &mut |m| logs.push(m.to_string())).expect("run");
+        let script_ctx = InitdbScriptCtx {
+            initdb_d: &scripts, user: "postgres", database: "postgres",
+            host: "127.0.0.1", port: 0, password: None, data_dir: dir.path(),
+        };
+        let ran = run_first_start_initdb_d(&db, &script_ctx, "main", branch_id, &mut |m| logs.push(m.to_string())).expect("run");
         assert_eq!(ran, 1);
         let content = std::fs::read_to_string(&marker).expect("marker");
         let (host, port_s) = content.split_once(':').expect("host:port");

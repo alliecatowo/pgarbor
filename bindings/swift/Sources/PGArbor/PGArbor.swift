@@ -170,6 +170,39 @@ public final class PGArborClient: @unchecked Sendable {
         }
     }
 
+    private static func environmentValue(_ name: String, in env: [String: String]) -> String? {
+        if let exact = env[name] {
+            return exact
+        }
+        let target = name.lowercased()
+        guard let key = env.keys.sorted().first(where: { $0.lowercased() == target }) else {
+            return nil
+        }
+        return env[key]
+    }
+
+    private static func windowsExecutableExtensions(from pathext: String?) -> [String] {
+        let allowed: Set<String> = ["exe", "com", "cmd", "bat"]
+        let rawExts = (pathext ?? ".EXE;.COM;.CMD;.BAT")
+            .split(separator: ";")
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { ext in
+                guard !ext.isEmpty else { return false }
+                let normalized = ext.hasPrefix(".") ? String(ext.dropFirst()).lowercased() : ext.lowercased()
+                return allowed.contains(normalized)
+            }
+            .map { ext in ext.hasPrefix(".") ? ext : "." + ext }
+        var seen = Set<String>()
+        let deduped = rawExts.filter { seen.insert($0.lowercased()).inserted }
+        let exeExts = deduped.filter { $0.lowercased() == ".exe" }
+        let comExts = deduped.filter { $0.lowercased() == ".com" }
+        let scriptExts = deduped.filter {
+            let lower = $0.lowercased()
+            return lower == ".cmd" || lower == ".bat"
+        }
+        return (exeExts.isEmpty ? [".exe"] : exeExts) + comExts + scriptExts
+    }
+
     private final class DataBox: @unchecked Sendable {
         var data = Data()
     }
@@ -185,7 +218,8 @@ public final class PGArborClient: @unchecked Sendable {
         if binary.contains("\\") || binary.contains("/") || binary.range(of: #"^[A-Za-z]:"#, options: .regularExpression) != nil {
             resolvedURL = URL(fileURLWithPath: binary)
         } else {
-            let pathEntries = (ProcessInfo.processInfo.environment["PATH"] ?? "")
+            let env = ProcessInfo.processInfo.environment
+            let pathEntries = (Self.environmentValue("PATH", in: env) ?? "")
                 .split(separator: ";")
                 .map { raw -> String in
                     var entry = String(raw).trimmingCharacters(in: .whitespaces)
@@ -194,13 +228,9 @@ public final class PGArborClient: @unchecked Sendable {
                     }
                     return entry
                 }
-            let rawExts = (ProcessInfo.processInfo.environment["PATHEXT"] ?? ".EXE;.CMD;.BAT")
-                .split(separator: ";")
-                .map { String($0).trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty }
-            let exeExts = rawExts.filter { $0.lowercased() == ".exe" }
-            let orderedExts = (exeExts.isEmpty ? [".exe"] : exeExts) + rawExts.filter { $0.lowercased() != ".exe" }
+            let orderedExts = Self.windowsExecutableExtensions(from: Self.environmentValue("PATHEXT", in: env))
             var found: URL?
+            var nativeFallback: URL?
             var scriptFallback: URL?
             for dir in pathEntries where !dir.isEmpty {
                 let dirURL = URL(fileURLWithPath: dir)
@@ -214,13 +244,17 @@ public final class PGArborClient: @unchecked Sendable {
                     let withExt = dirURL.appendingPathComponent(binary + ext)
                     if fm.isExecutableFile(atPath: withExt.path) {
                         let candidateExt = withExt.pathExtension.lowercased()
-                        if candidateExt == "cmd" || candidateExt == "bat" {
+                        if candidateExt == "exe" {
+                            found = withExt
+                            break
+                        } else if candidateExt == "com" {
+                            if nativeFallback == nil {
+                                nativeFallback = withExt
+                            }
+                        } else if candidateExt == "cmd" || candidateExt == "bat" {
                             if scriptFallback == nil {
                                 scriptFallback = withExt
                             }
-                        } else {
-                            found = withExt
-                            break
                         }
                     }
                 }
@@ -228,17 +262,18 @@ public final class PGArborClient: @unchecked Sendable {
                     break
                 }
                 if fm.isExecutableFile(atPath: direct.path) {
-                    if directExt == "cmd" || directExt == "bat" {
+                    if directExt == "com" {
+                        if nativeFallback == nil {
+                            nativeFallback = direct
+                        }
+                    } else if directExt == "cmd" || directExt == "bat" {
                         if scriptFallback == nil {
                             scriptFallback = direct
                         }
-                    } else {
-                        found = direct
-                        break
                     }
                 }
             }
-            guard let match = found ?? scriptFallback else {
+            guard let match = found ?? nativeFallback ?? scriptFallback else {
                 throw PGArborError(message: "could not locate executable '\(binary)' in PATH", exitCode: -1, stdout: "", stderr: "", sqlState: nil)
             }
             resolvedURL = match
@@ -247,6 +282,15 @@ public final class PGArborClient: @unchecked Sendable {
         if ext == "cmd" || ext == "bat" {
             throw PGArborError(
                 message: "refusing to execute Windows batch script '\(resolvedURL.path)' via cmd.exe; specify a .exe binary directly",
+                exitCode: -1,
+                stdout: "",
+                stderr: "",
+                sqlState: nil
+            )
+        }
+        if ext != "exe" && ext != "com" {
+            throw PGArborError(
+                message: "refusing to execute non-executable Windows file '\(resolvedURL.path)'; specify a .exe or .com binary directly",
                 exitCode: -1,
                 stdout: "",
                 stderr: "",

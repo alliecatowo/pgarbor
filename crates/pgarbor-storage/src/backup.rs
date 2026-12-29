@@ -301,6 +301,26 @@ pub fn bump_page_generation(container: &Container) -> Result<SourceIdentity> {
         .map_err(|e| PgError::internal(format!("failed to encode backup identity: {e}")))?;
     let new_dir = txn.put(dir, META_BACKUP_IDENTITY, &encoded)?.root;
     txn.set_directory_root(new_dir);
+    let existing_max = {
+        let id_gen = match txn.get(dir, b"Mfile_identity")? {
+            Some(b) if b.len() == 24 => {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&b[16..24]);
+                u64::from_le_bytes(arr)
+            }
+            _ => 0,
+        };
+        let repl_gen = match txn.get(dir, b"Mpage_generation")? {
+            Some(b) if b.len() == 8 => {
+                let mut arr = [0u8; 8];
+                arr.copy_from_slice(&b);
+                u64::from_le_bytes(arr)
+            }
+            _ => 0,
+        };
+        id_gen.max(repl_gen)
+    };
+    txn.set_wal_page_generation(id.page_generation.max(existing_max));
     let committed = txn.commit()?;
     id.commit_seq = committed.0;
     if let Some(last) = id.lineage.last_mut() {
@@ -1908,15 +1928,13 @@ pub fn restore_from_backups(
                         commit_seq: meta.to_commit_seq,
                         lineage: meta.lineage.clone(),
                     };
-                    if let Err(e) = validate_lineage(
+                    validate_lineage(
                         &seg_identity,
                         cur_meta.db_uuid,
                         cur_meta.page_generation,
                         &cur_meta.writer_id,
                         cur_meta.commit_seq,
-                    ) {
-                        return Err(e);
-                    }
+                    )?;
                 }
                 let (next_sb, next_meta, applied) =
                     apply_archive_file(vfs.as_ref(), seg_path, out_file.as_ref(), &tmp, ps)?;
@@ -1996,6 +2014,18 @@ pub fn restore_from_backups(
         } else {
             error::rename_failed(&tmp, dest, &e)
         });
+    }
+    for stale in [crate::wal::wal_path_for(dest), crate::wal::wal_tmp_path_for(dest)] {
+        match vfs.remove_file(&stale) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(PgError::io(
+                    &format!("could not remove stale WAL file \"{}\"", stale.display()),
+                    &e,
+                ));
+            }
+        }
     }
     if opts.sync == SyncMode::Full {
         let dir = parent_dir(dest);

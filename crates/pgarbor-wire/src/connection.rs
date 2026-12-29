@@ -267,6 +267,15 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         }
     };
     register_session_branch(shared, conn_id, &branch, resolved_branch_id);
+    if let Some(masking) = &shared.config.masking {
+        let branch_name = startup.requested_branch.clone().unwrap_or_else(|| shared.config.branch.clone());
+        session.set_masking(Some(pgarbor::MaskConfig {
+            registry: (*masking.registry).clone(),
+            role: options.user.clone(),
+            branch: branch_name,
+            salt: masking.salt.clone(),
+        }));
+    }
 
     let initial_params = match session.startup_param_status() {
         Ok(params) => params,
@@ -754,5 +763,105 @@ mod duplex_e2e {
         let (stream, _out) = crate::transport::scripted(input);
         run_connection(&shared, stream).expect("run");
         assert_eq!(pool.stats().snapshot().resets_total, 0);
+    }
+
+    #[test]
+    fn server_masking_masks_non_exempt_roles_and_exempts_admin_over_tcp() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Duration;
+
+        fn read_until_ready(stream: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+            let mut frames = Vec::new();
+            loop {
+                let mut hdr = [0u8; 5];
+                stream.read_exact(&mut hdr).expect("read header");
+                let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+                let mut body = vec![0u8; len];
+                stream.read_exact(&mut body).expect("read body");
+                let tag = hdr[0];
+                frames.push((tag, body));
+                if tag == b'Z' {
+                    return frames;
+                }
+            }
+        }
+
+        fn send_simple(stream: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
+            let mut buf = Vec::new();
+            query(&mut buf, sql);
+            stream.write_all(&buf).expect("write query");
+            stream.flush().expect("flush");
+            read_until_ready(stream)
+        }
+
+        let db = pgarbor::Database::in_memory().expect("db");
+        {
+            let mut seed = db.session("main", Default::default()).expect("seed");
+            seed.simple_query(
+                "CREATE ROLE analyst LOGIN; \
+                 CREATE ROLE admin LOGIN; \
+                 CREATE TABLE users (id int, email text, ssn text); \
+                 INSERT INTO users VALUES (1, 'alice@example.com', '123-45-6789'); \
+                 GRANT SELECT ON users TO analyst, admin;",
+            )
+            .expect("seed schema");
+            seed.close();
+        }
+
+        let mut registry = pgarbor::MaskRegistry::new();
+        registry.register(
+            pgarbor::MaskPolicy::new("public", "users", "email", pgarbor::MaskRule::Email)
+                .with_exempt_role("admin"),
+        );
+        registry.register(
+            pgarbor::MaskPolicy::new("public", "users", "ssn", pgarbor::MaskRule::Last4)
+                .with_exempt_role("admin"),
+        );
+
+        let mut cfg = crate::ServerConfig::loopback("main")
+            .with_masking(crate::config::ServerMasking {
+                registry: Arc::new(registry),
+                salt: b"wire-masking-test-salt".to_vec(),
+            });
+        cfg.auth = crate::config::AuthPolicy::Trust;
+        let server = crate::server::Server::start(db, cfg).expect("start server");
+        let addr = server.tcp_addr().expect("tcp addr");
+
+        let connect_as = |user: &str| {
+            let mut s = TcpStream::connect(addr).expect("connect");
+            s.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+            let mut body = 196608u32.to_be_bytes().to_vec();
+            body.extend_from_slice(format!("user\0{user}\0database\0postgres\0\0").as_bytes());
+            let mut pkt = ((body.len() + 4) as u32).to_be_bytes().to_vec();
+            pkt.extend(body);
+            s.write_all(&pkt).expect("startup");
+            s.flush().expect("flush");
+            let ready = read_until_ready(&mut s);
+            assert_eq!(ready.last().map(|(t, b)| (*t, b.as_slice())), Some((b'Z', &b"I"[..])));
+            s
+        };
+
+        let mut analyst = connect_as("analyst");
+        let analyst_out = send_simple(&mut analyst, "SELECT email, ssn FROM users WHERE id = 1");
+        no_errors(&analyst_out);
+        assert_eq!(
+            rows(&analyst_out),
+            vec![vec![Some("a***@example.com".into()), Some("*******6789".into())]]
+        );
+        let mut term = Vec::new();
+        frame(&mut term, b'X', &[]);
+        let _ = analyst.write_all(&term);
+
+        let mut admin = connect_as("admin");
+        let admin_out = send_simple(&mut admin, "SELECT email, ssn FROM users WHERE id = 1");
+        no_errors(&admin_out);
+        assert_eq!(
+            rows(&admin_out),
+            vec![vec![Some("alice@example.com".into()), Some("123-45-6789".into())]]
+        );
+        let _ = admin.write_all(&term);
+
+        server.shutdown().expect("shutdown");
     }
 }

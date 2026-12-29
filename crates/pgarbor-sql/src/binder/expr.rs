@@ -174,7 +174,7 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
             Some(dt) if !*is_try && charset.is_none() && styles.is_empty() => {
                 bind_cast(b, &CastKind::Cast, expr, dt, pos, ec)
             }
-            _ => Err(PgError::unimplemented("SQL-10", "CONVERT(... USING ...) and TRY_CONVERT")),
+            _ => Err(diag::syntax_error_near(if *is_try { "TRY_CONVERT" } else { "CONVERT" }, pos)),
         },
         Expr::IsNull(x) => expr_ops::bind_is_test(b, x, "null", false, ec),
         Expr::IsNotNull(x) => expr_ops::bind_is_test(b, x, "null", true, ec),

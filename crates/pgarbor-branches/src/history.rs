@@ -1127,26 +1127,27 @@ pub struct DiffRoots {
 pub(crate) fn diff_roots(snapshot: Snapshot, branch: &BranchRef, base: &DiffBase) -> Result<DiffRoots> {
     let dir = snapshot.directory();
     let rec = directory::resolve(&dir, branch)?;
-    let mut extra = !rec.extra_databases.is_empty();
-    let (base_root, base_seq) = match base {
+    let head_extra_databases = rec.extra_databases.clone();
+    let (base_root, base_seq, base_extra_databases) = match base {
         DiffBase::ForkPoint => {
             let (fork, root, databases) = retained_fork(&rec)?;
-            extra |= !databases.is_empty();
-            (root, fork.seq)
+            (root, fork.seq, databases)
         }
         DiffBase::Branch(other) => {
             let other = directory::resolve(&dir, other)?;
-            extra |= !other.extra_databases.is_empty();
-            (other.data_root, other.head_seq)
+            (other.data_root, other.head_seq, other.extra_databases.clone())
         }
         DiffBase::Snapshot(label) => {
             let snap = rec.snapshot(label).ok_or_else(|| error::snapshot_not_found(&rec.name, label))?;
-            (snap.root, snap.created_seq)
+            if !rec.extra_databases.is_empty() {
+                return Err(PgError::unimplemented(
+                    "BR-06",
+                    "comparing branches with several databases against a snapshot",
+                ));
+            }
+            (snap.root, snap.created_seq, Vec::new())
         }
     };
-    if extra {
-        return Err(PgError::unimplemented("BR-06", "comparing branches with several databases"));
-    }
     drop(dir);
     Ok(DiffRoots {
         head_root: rec.data_root,
@@ -1154,8 +1155,8 @@ pub(crate) fn diff_roots(snapshot: Snapshot, branch: &BranchRef, base: &DiffBase
         branch: rec.name,
         base_root,
         base_seq,
-        head_extra_databases: Vec::new(),
-        base_extra_databases: Vec::new(),
+        head_extra_databases,
+        base_extra_databases,
         snapshot,
     })
 }
@@ -1640,5 +1641,59 @@ mod tests {
         assert!(purge.bypassed_floor);
         assert!(purge.warning.contains("bypassed the 10-minute floor"));
         assert_eq!(directory::list_history(&kv, &id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn diff_roots_populates_extra_databases_and_retains_br06_only_for_snapshot() {
+        use pgarbor_storage::{Container, MemVfs, SyncMode};
+        use std::path::Path;
+        use std::sync::Arc;
+
+        let opts = pgarbor_storage::CreateOptions { sync: SyncMode::Off, page_size: 4096, ..Default::default() };
+        let c = Container::create_with(Arc::new(MemVfs::new()), Path::new("d.pga"), &opts).unwrap();
+        let mgr = crate::manager::BranchManager::open(c).unwrap();
+
+        // Add an extra database root on main, then fork feat from main.
+        let extra_main = DatabaseRoot { db_oid: 16400, root: PageId(101) };
+        let extra_feat = DatabaseRoot { db_oid: 16400, root: PageId(202) };
+        let extra_only_feat = DatabaseRoot { db_oid: 16401, root: PageId(303) };
+
+        let mut main = mgr.get(&BranchRef::name("main")).unwrap();
+        main.extra_databases.push(extra_main);
+        let mut txn = mgr.container().begin_write().unwrap();
+        let mut bkey = vec![b'B'];
+        bkey.extend_from_slice(main.id.as_bytes());
+        let dir_root = txn.put(mgr.snapshot().directory_root(), &bkey, &main.encode().unwrap()).unwrap().root;
+        txn.set_directory_root(dir_root);
+        txn.commit().unwrap();
+
+        mgr.create("feat", &CreateSource::branch("main"), &CreateOptions::default()).unwrap();
+        let mut feat = mgr.get(&BranchRef::name("feat")).unwrap();
+        feat.extra_databases = vec![extra_feat, extra_only_feat];
+        let mut txn = mgr.container().begin_write().unwrap();
+        let mut bkey = vec![b'B'];
+        bkey.extend_from_slice(feat.id.as_bytes());
+        let dir_root = txn.put(mgr.snapshot().directory_root(), &bkey, &feat.encode().unwrap()).unwrap().root;
+        txn.set_directory_root(dir_root);
+        txn.commit().unwrap();
+
+        // ForkPoint diff populates head and base extra_databases without BR-06.
+        let fp = diff_roots(mgr.snapshot(), &BranchRef::name("feat"), &DiffBase::ForkPoint).unwrap();
+        assert_eq!(fp.head_extra_databases, vec![extra_feat, extra_only_feat]);
+        assert_eq!(fp.base_extra_databases, vec![extra_main]);
+
+        // Branch diff populates head and base extra_databases without BR-06.
+        let br = diff_roots(mgr.snapshot(), &BranchRef::name("feat"), &DiffBase::Branch(BranchRef::name("main"))).unwrap();
+        assert_eq!(br.head_extra_databases, vec![extra_feat, extra_only_feat]);
+        assert_eq!(br.base_extra_databases, vec![extra_main]);
+
+        // Snapshot diff retains BR-06 when extra_databases is non-empty.
+        mgr.create_snapshot(&BranchRef::name("feat"), "s1").unwrap();
+        let err = match diff_roots(mgr.snapshot(), &BranchRef::name("feat"), &DiffBase::Snapshot("s1".into())) {
+            Ok(_) => panic!("expected BR-06 for multi-db snapshot diff"),
+            Err(e) => e,
+        };
+        assert_eq!(err.sqlstate.code(), "0A000");
+        assert!(err.detail.as_deref().unwrap_or("").contains("BR-06"));
     }
 }

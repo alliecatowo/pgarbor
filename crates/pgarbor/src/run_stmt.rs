@@ -45,6 +45,7 @@
 //!    statement that has exchanged COPY data with the client is not run again.
 //! 8. **After success**: `guc.take_reported_changes()` -> `param_status`, pending notices, `listen`/NOTIFY
 //!    stay queued until commit. Row-returning results are materialized (`Vec<Vec<Datum>>`).
+//!
 //! Statement text for `pg_stat_activity.query`: the WHOLE submitted string (`raw.source.text()`).
 use std::sync::Arc;
 use std::rc::Rc;
@@ -76,6 +77,8 @@ use crate::guc_derive;
 use crate::session::Session;
 use crate::txn_block::{allowed_in_failed_block, BlockState};
 use crate::types::{StatementOutput, StatementResult};
+
+type ExplainExecuteParts = (BoundStatement, Vec<Datum>, Vec<TypeId>, Option<Rc<PlannedSizes>>);
 
 /// A COPY channel that notes that data went through it.
 struct Watched<'a> {
@@ -175,12 +178,11 @@ impl Session {
         shared.update_activity(|a| {
             a.query_id = query_id;
             a.state = BackendState::Active;
-            if update_query || a.query_start_us != Some(started) {
-                if a.query != text {
+            if (update_query || a.query_start_us != Some(started))
+                && a.query != text {
                     a.query.clear();
                     a.query.push_str(text);
                 }
-            }
             a.query_start_us = Some(started);
             a.state_change_ms = started / 1000;
         });
@@ -294,7 +296,7 @@ impl Session {
     /// Lock the relations that `bound` names, which is prepared but does not run now, as PG's analysis
     /// does. Fails like [`Session::lock_views`] if `bound` may be out of date.
     pub(crate) fn lock_prepared(&mut self, bound: &BoundStatement) -> Result<()> {
-        if self.txn.as_ref().map_or(true, |t| !t.has_snapshot()) || self.env.is_none() {
+        if self.txn.as_ref().is_none_or(|t| !t.has_snapshot()) || self.env.is_none() {
             return Ok(());
         }
         if let Some(oid) = simple_dml_lock_oid(bound) {
@@ -510,16 +512,14 @@ impl Session {
             let query_id = Some(pgarbor_sql::jumble::query_id(&statement));
             self.handle.shared().update_activity(|a| a.query_id = query_id);
         }
-        if let BoundStatement::Explain(explain) = &statement {
-            if let Some((n, position)) = explain.options.unbound_param {
-                if n as usize > params.values.len() {
+        if let BoundStatement::Explain(explain) = &statement
+            && let Some((n, position)) = explain.options.unbound_param
+                && n as usize > params.values.len() {
                     let mut error =
                         PgError::new(SqlState::UNDEFINED_PARAMETER, format!("there is no parameter ${n}"));
                     error.position = position;
                     return Err(error);
                 }
-            }
-        }
         self.lock_views(&views)?;
         // Every query of a rewritten statement is locked before the first one runs (PG `AcquireRewriteLocks`),
         // so that a change committed meanwhile is found while nothing is written yet.
@@ -529,12 +529,11 @@ impl Session {
             }
         }
 
-        if let BoundStatement::Drop(drop) = &mut statement {
-            if raw.drops_index_concurrently()? {
+        if let BoundStatement::Drop(drop) = &mut statement
+            && raw.drops_index_concurrently()? {
                 self.reject_concurrent_partitioned_drop(drop)?;
                 drop.concurrently = true;
             }
-        }
 
         // Step 5: session-level statements never reach the executor.
         if let Some(mut result) = self.exec_session_statement(&statement, Some(raw))? {
@@ -611,11 +610,10 @@ impl Session {
         }
 
         // Outside a transaction block VACUUM and ANALYZE commit between relations.
-        if let BoundStatement::Vacuum(v) = &statement {
-            if self.block == BlockState::Started {
+        if let BoundStatement::Vacuum(v) = &statement
+            && self.block == BlockState::Started {
                 return self.vacuum_in_own_transactions(v, notices);
             }
-        }
 
         let mut values = params.values.clone();
         let mut types = param_types;
@@ -645,12 +643,11 @@ impl Session {
             },
             _ => None,
         };
-        if let Some(ctas) = ctas {
-            if let Some((vals, ptypes)) = self.resolve_ctas_execute(ctas, raw)? {
+        if let Some(ctas) = ctas
+            && let Some((vals, ptypes)) = self.resolve_ctas_execute(ctas, raw)? {
                 values = vals;
                 types = ptypes;
             }
-        }
         let mut generic_explain = None;
         if let Some((explain_stmt, vals, ptypes, generic)) = substituted {
             statement = explain_stmt;
@@ -666,13 +663,12 @@ impl Session {
         let plan_t0 = (pgss.is_enabled() || self.guc.auto_explain_config().is_some()).then(Instant::now);
         let plan = self.plan_statement(&statement, &types, plan_values)?;
         let plan_ms = plan_t0.map(|t0| t0.elapsed().as_secs_f64() * 1000.0);
-        if let (Some(ms), Some(_)) = (plan_ms, plan.as_ref()) {
-            if pgss.is_enabled() {
+        if let (Some(ms), Some(_)) = (plan_ms, plan.as_ref())
+            && pgss.is_enabled() {
                 let text = raw.source.text();
                 let qid = pgarbor_sql::jumble::query_id(&statement);
                 pgss.record_plan(self.user_oid, self.database_oid, qid, true, text, ms);
             }
-        }
         let auto_cfg = if statement.is_plannable() && !matches!(statement, BoundStatement::Explain(_)) {
             self.guc.auto_explain_config().filter(|cfg| should_sample_auto_explain(cfg.sample_rate))
         } else {
@@ -763,9 +759,9 @@ impl Session {
         notices.append(&mut earlier);
         let (exec_result, side) = executed?;
         notices.extend(side.notices);
-        if let (Some(cfg), Some(plan_ref), Some(elapsed_ms)) = (auto_cfg, plan.as_ref(), auto_elapsed_ms) {
-            if elapsed_ms >= cfg.log_min_duration_ms as f64 {
-                if let Some(notice) = format_auto_explain_notice(
+        if let (Some(cfg), Some(plan_ref), Some(elapsed_ms)) = (auto_cfg, plan.as_ref(), auto_elapsed_ms)
+            && elapsed_ms >= cfg.log_min_duration_ms as f64
+                && let Some(notice) = format_auto_explain_notice(
                     cfg,
                     raw.source.text(),
                     plan_ref,
@@ -776,19 +772,16 @@ impl Session {
                 ) {
                     notices.push(notice);
                 }
-            }
-        }
         self.set_rule_results(&env, rule_rows)?;
         // Enable in-process `pg_stat_statements` collection once the extension is loaded.
-        if let BoundStatement::Ext(ext) = &statement {
-            if matches!(
+        if let BoundStatement::Ext(ext) = &statement
+            && matches!(
                 ext.as_ref(),
                 pgarbor_catalog::ddl::ext_spec::ExtDdl::CreateExtension { name, .. }
                     if name == "pg_stat_statements"
             ) {
                 crate::pg_stat_statements::global().set_enabled(true);
             }
-        }
 
         match exec_result {
             ExecResult::Empty => Ok(StatementResult::Empty),
@@ -949,7 +942,7 @@ impl Session {
         &mut self,
         exe: &BoundExecute,
         raw: &RawStatement,
-    ) -> Result<(BoundStatement, Vec<Datum>, Vec<TypeId>, Option<Rc<PlannedSizes>>)> {
+    ) -> Result<ExplainExecuteParts> {
         let prepared = self.ensure_current(&exe.name)?;
         let inner = prepared.bound.clone().ok_or_else(|| {
             PgError::internal(format!("prepared statement \"{}\" has no statement to explain", exe.name))

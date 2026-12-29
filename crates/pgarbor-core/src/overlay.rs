@@ -401,9 +401,7 @@ impl Overlay {
 
     /// Split committed state into point map entries, half-open `range_deletes`, and `sorted_runs`
     /// so commit passes bulk structures straight to `WriteTxn::apply` without `BTreeMap` cloning.
-    pub fn committed_parts(
-        &self,
-    ) -> (BTreeMap<Vec<u8>, Option<Vec<u8>>>, Vec<(Vec<u8>, Vec<u8>)>, Vec<SortedRun>) {
+    pub fn committed_parts(&self) -> CommittedParts {
         let mut map = self.map.clone();
         if !self.private.is_empty() {
             for key in &self.private {
@@ -415,9 +413,7 @@ impl Overlay {
 
     /// Move committed state out of this overlay without cloning `map`, `range_deletes`, or
     /// `sorted_runs`. Caller must not read this overlay afterwards.
-    pub(crate) fn take_committed_parts(
-        &mut self,
-    ) -> (BTreeMap<Vec<u8>, Option<Vec<u8>>>, Vec<(Vec<u8>, Vec<u8>)>, Vec<SortedRun>) {
+    pub(crate) fn take_committed_parts(&mut self) -> CommittedParts {
         let mut map = std::mem::take(&mut self.map);
         if !self.private.is_empty() {
             for key in std::mem::take(&mut self.private) {
@@ -579,22 +575,22 @@ impl Overlay {
             let undo_idx = self.undo.len() - 1;
             let Some(rec) = self.undo.pop() else { break };
             if self.run_undo.last().is_some_and(|&(u_idx, _)| u_idx == undo_idx) {
-                if let Some((_, prev_runs_len)) = self.run_undo.pop() {
-                    if prev_runs_len < self.sorted_runs.len() {
-                        if !self.views.is_empty() {
-                            let keys: Vec<Vec<u8>> = self.sorted_runs[prev_runs_len..]
-                                .iter()
-                                .flat_map(|run| (0..run.len()).map(|i| run.key_at(i).to_vec()))
-                                .collect();
-                            for key in keys {
-                                self.preserve(&key, true);
-                            }
+                if let Some((_, prev_runs_len)) = self.run_undo.pop()
+                    && prev_runs_len < self.sorted_runs.len()
+                {
+                    if !self.views.is_empty() {
+                        let keys: Vec<Vec<u8>> = self.sorted_runs[prev_runs_len..]
+                            .iter()
+                            .flat_map(|run| (0..run.len()).map(|i| run.key_at(i).to_vec()))
+                            .collect();
+                        for key in keys {
+                            self.preserve(&key, true);
                         }
-                        let removed_bytes: usize =
-                            self.sorted_runs[prev_runs_len..].iter().map(SortedRun::bytes_len).sum();
-                        self.sorted_runs.truncate(prev_runs_len);
-                        self.bytes = self.bytes.saturating_sub(removed_bytes);
                     }
+                    let removed_bytes: usize =
+                        self.sorted_runs[prev_runs_len..].iter().map(SortedRun::bytes_len).sum();
+                    self.sorted_runs.truncate(prev_runs_len);
+                    self.bytes = self.bytes.saturating_sub(removed_bytes);
                 }
                 continue;
             }
@@ -625,9 +621,9 @@ impl Overlay {
         &'a self,
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
-    ) -> Result<Box<dyn Iterator<Item = (&'a [u8], Option<&'a [u8]>)> + 'a>> {
-        let it: Box<dyn Iterator<Item = (&'a [u8], Option<&'a [u8]>)> + 'a> = match owned_bounds(lower, upper) {
-            None => Box::new(std::iter::empty::<(&'a [u8], Option<&'a [u8]>)>()),
+    ) -> Result<OverlayRangeIter<'a>> {
+        let it: OverlayRangeIter<'a> = match owned_bounds(lower, upper) {
+            None => Box::new(std::iter::empty::<OverlayRangeItem<'a>>()),
             Some((lo, hi)) => Box::new(
                 self.map
                     .range::<Vec<u8>, _>((lo, hi))
@@ -848,9 +844,15 @@ impl<'a> Iterator for FullMergeIter<'a> {
     }
 }
 
+type OverlayRangeItem<'a> = (&'a [u8], Option<&'a [u8]>);
+type OverlayRangeIter<'a> = Box<dyn Iterator<Item = OverlayRangeItem<'a>> + 'a>;
+type RevOverlayRange<'a> = Peekable<std::iter::Rev<btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>>>;
+type OwnedBoundPair = (Bound<Vec<u8>>, Bound<Vec<u8>>);
+pub type CommittedParts = (BTreeMap<Vec<u8>, Option<Vec<u8>>>, Vec<(Vec<u8>, Vec<u8>)>, Vec<SortedRun>);
+
 struct FullMergeRevIter<'a> {
     base: Peekable<KvIter<'a>>,
-    over: Peekable<std::iter::Rev<btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>>>,
+    over: RevOverlayRange<'a>,
     runs: RunsCursor<'a>,
     deletes: &'a [(Vec<u8>, Vec<u8>)],
     failed: bool,
@@ -903,7 +905,7 @@ impl<'a> Iterator for FullMergeRevIter<'a> {
 
 /// Owned copy of the bounds, or `None` when the range is empty (inverted, or both ends excluded
 /// at the same key). Mirrors `WriteBatch::range`, so `BTreeMap::range` is never asked to panic.
-fn owned_bounds(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Option<(Bound<Vec<u8>>, Bound<Vec<u8>>)> {
+fn owned_bounds(lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Option<OwnedBoundPair> {
     let lower = lower.map(|b| b.to_vec());
     let upper = upper.map(|b| b.to_vec());
     if bounds_are_empty(&lower, &upper) { None } else { Some((lower, upper)) }
@@ -985,7 +987,7 @@ impl<'a> Iterator for MergeIter<'a> {
 /// `merge_scan_rev`).
 struct MergeRevIter<'a> {
     base: Peekable<KvIter<'a>>,
-    over: Peekable<std::iter::Rev<btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>>>,
+    over: RevOverlayRange<'a>,
     failed: bool,
 }
 

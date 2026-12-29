@@ -306,6 +306,14 @@ fn json_for_text(oid: u32, text: &str) -> serde_json::Value {
     }
 }
 
+/// `StatementResult` helper used by summaries: `Some((rows, tag))` for row results.
+pub fn rows_of(r: &StatementResult) -> Option<(&[Vec<Datum>], &str)> {
+    match r {
+        StatementResult::Rows { rows, tag, .. } => Some((rows.as_slice(), tag.as_str())),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,13 +348,5 @@ mod tests {
         let (line, caret) = position_lines(&sql, 71).unwrap_or_default();
         assert_eq!(line, format!("LINE 1: ...{}nope{}...", "a".repeat(50), "b".repeat(6)));
         assert_eq!(caret, 61);
-    }
-}
-
-/// `StatementResult` helper used by summaries: `Some((rows, tag))` for row results.
-pub fn rows_of(r: &StatementResult) -> Option<(&[Vec<Datum>], &str)> {
-    match r {
-        StatementResult::Rows { rows, tag, .. } => Some((rows.as_slice(), tag.as_str())),
-        _ => None,
     }
 }
