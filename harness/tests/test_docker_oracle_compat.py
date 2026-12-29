@@ -123,6 +123,47 @@ class DockerOracleContainerTests(unittest.TestCase):
         podman_mounts = regress_mounts(Path("/tmp/src"), Path("/tmp/out"))
         self.assertEqual([m[2] for m in podman_mounts], ["ro,Z", "rw,Z"])
 
+    def test_docker_psql_runs_as_host_uid_gid(self) -> None:
+        from pgarbor_harness.regress import psql as regress_psql
+
+        if not hasattr(os, "getuid") or os.getuid() == 0:
+            self.skipTest("requires non-root POSIX uid")
+        self._set_runtime("docker")
+        expected_user = f"{os.getuid()}:{os.getgid()}"
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "src"
+            out = Path(td) / "out"
+            src.mkdir()
+            argv = regress_psql.psql_argv("psql", "127.0.0.1", 5432, "regression", src, out)
+            self.assertIn("--user", argv)
+            self.assertEqual(argv[argv.index("--user") + 1], expected_user)
+            self.assertIn("HOME=/tmp", argv)
+
+            seen: list[list[str]] = []
+            orig_run = regress_psql.subprocess.run
+
+            def fake_run(cmd, **_kw):
+                seen.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            regress_psql.subprocess.run = fake_run  # type: ignore[assignment]
+            try:
+                pool = regress_psql.PsqlContainerPool(src, out)
+                pool.start()
+                pool.stop()
+            finally:
+                regress_psql.subprocess.run = orig_run  # type: ignore[assignment]
+
+            self.assertTrue((out / "results").is_dir())
+            run_cmd = seen[0]
+            self.assertIn("--user", run_cmd)
+            self.assertEqual(run_cmd[run_cmd.index("--user") + 1], expected_user)
+            self.assertIn("HOME=/tmp", run_cmd)
+
+        self._set_runtime("podman")
+        podman_argv = regress_psql.psql_argv("psql", "127.0.0.1", 5432, "regression", Path("/tmp/src"), Path("/tmp/out"))
+        self.assertNotIn("--user", podman_argv)
+
     def test_docker_ensure_uses_image_inspect_and_pulls_when_absent(self) -> None:
         self._set_runtime("docker")
         self._install_fake_clock()

@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import Callable, Optional, Sequence
 
 from .. import config
-from ..oracle.container import OracleError, regress_mounts, runtime
+from ..oracle.container import OracleError, is_docker, regress_mounts, runtime
 
 #: Result file names derive from the test name; container names must match this charset.
 _UNSAFE_NAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
@@ -179,6 +179,17 @@ def psql_env_vars(test: str, host: str, port: int, regress_dir: Path, out_dir: P
     return env
 
 
+def _docker_user_args() -> list[str]:
+    """Run Docker psql containers as the host uid:gid so host-run PGArbor can overwrite
+    files created by psql (e.g. psql.sql's \\g + COPY TO :g_out_file) on Linux."""
+    if not is_docker() or not hasattr(os, "getuid"):
+        return []
+    uid = os.getuid()
+    if uid == 0:
+        return []
+    return ["--user", f"{uid}:{os.getgid()}", "-e", "HOME=/tmp"]
+
+
 def psql_argv(test: str, host: str, port: int, db: str, regress_dir: Path, out_dir: Path,
               image: str = config.PG_IMAGE) -> list[str]:
     """Build the exact podman/docker argv from the module docstring."""
@@ -187,6 +198,7 @@ def psql_argv(test: str, host: str, port: int, db: str, regress_dir: Path, out_d
     name = f"pgarbor-psql-{safe}-{os.getpid()}"
     env = psql_env_vars(test, host, port, regress_dir, out_dir)
     argv: list[str] = [runtime(), "run", "--rm", "-i", "--name", name, "--network", "host"]
+    argv += _docker_user_args()
     for key in sorted(env):
         argv += ["-e", f"{key}={env[key]}"]
     for host_path, cont_path, opts in regress_mounts(regress_dir, out_dir):
@@ -222,7 +234,9 @@ class PsqlContainerPool:
 
     def start(self) -> None:
         self.out_dir.mkdir(parents=True, exist_ok=True)
+        (self.out_dir / "results").mkdir(parents=True, exist_ok=True)
         argv: list[str] = [runtime(), "run", "-d", "--rm", "--name", self.name, "--network", "host"]
+        argv += _docker_user_args()
         for host_path, cont_path, opts in regress_mounts(self.regress_dir, self.out_dir):
             argv += ["-v", f"{host_path}:{cont_path}:{opts}"]
         argv += ["-w", str(self.out_dir), "--entrypoint", "sh", self.image,
