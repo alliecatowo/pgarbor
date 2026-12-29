@@ -348,7 +348,7 @@ mod tests {
             }),
             out: Vec::new(),
             est: Estimate { startup_cost: 0.0, total_cost: 12.5, rows: 1.0, width: 4 },
-            props: Vec::new(),
+            props: Vec::new(), hints: Default::default(),
             vars: Vec::new(),
             ordering: Vec::new(),
             level: 0,

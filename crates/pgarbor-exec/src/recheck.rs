@@ -666,7 +666,7 @@ mod tests {
             est: Default::default(),
             vars: Vec::new(),
             ordering: Vec::new(),
-            props: Vec::new(),
+            props: Vec::new(), hints: Default::default(),
             level: 0,
         }
     }
@@ -703,7 +703,7 @@ mod tests {
             est: Default::default(),
             vars: Vec::new(),
             ordering: Vec::new(),
-            props: Vec::new(),
+            props: Vec::new(), hints: Default::default(),
             level: 0,
         };
         let wrap = |input: PlanNode| PlanNode {
@@ -718,7 +718,7 @@ mod tests {
             est: Default::default(),
             vars: Vec::new(),
             ordering: Vec::new(),
-            props: Vec::new(),
+            props: Vec::new(), hints: Default::default(),
             level: 0,
         };
 
@@ -748,7 +748,7 @@ mod tests {
             est: Default::default(),
             vars: Vec::new(),
             ordering: Vec::new(),
-            props: Vec::new(),
+            props: Vec::new(), hints: Default::default(),
             level: 0,
         };
         assert!(matches!(Recheck::of(&project), Recheck::Unknown));
@@ -763,7 +763,7 @@ mod tests {
             est: Default::default(),
             vars: Vec::new(),
             ordering: Vec::new(),
-            props: Vec::new(),
+            props: Vec::new(), hints: Default::default(),
             level: 0,
         };
         assert!(matches!(Recheck::of(&outer), Recheck::Unknown));

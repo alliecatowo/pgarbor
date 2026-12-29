@@ -534,7 +534,7 @@ mod tests {
             }),
             out: vec![OutCol { name: "a".into(), ty: TypeId::INT4 }],
             est: Estimate { startup_cost: startup, total_cost: total, rows, width: 4 },
-            props: Vec::new(),
+            props: Vec::new(), hints: Default::default(),
             vars: Vec::new(),
             ordering: Vec::new(),
             level: 0,

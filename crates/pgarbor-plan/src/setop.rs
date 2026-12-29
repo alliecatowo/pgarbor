@@ -1102,7 +1102,7 @@ mod tests {
         let best = rel.cheapest()?;
         let built = best.build(&mut st)?;
         assert_eq!(best.rows, 52.0);
-        assert!(built.props.iter().any(|p| p.key == crate::parallel::DEFERRED_GATHER_PROP));
+        assert!(built.hints.deferred_gather.is_some());
         Ok(())
     }
 

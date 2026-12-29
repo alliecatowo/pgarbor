@@ -942,7 +942,7 @@ impl Parts {
         };
         partial.est = plan.partial_est;
         if self.full_partitionwise {
-            partial.props.push(Prop { key: crate::parallel::FULL_PART_AGG_PROP.to_string(), value: PropValue::Bool(true) });
+            partial.hints.full_part_agg = true;
         }
         let (out, vars, level) = (partial.out.clone(), partial.vars.clone(), partial.level);
         let ordering = plan.merge_order.clone();
