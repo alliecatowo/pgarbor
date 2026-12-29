@@ -1,4 +1,5 @@
 "use client";
+import { starters, type Starter } from "@/lib/starters";
 import { startWorker } from "@/lib/browser-engine";
 import type { Cloud } from "./free-workspace";
 import type { ReviewOrigin } from "./review-origin";
@@ -97,6 +98,7 @@ type Job = {
   preview?: boolean;
   sql?: string;
   start?: boolean;
+  template?: Starter;
   branch?: string;
   fork?: string;
   table?: string;
@@ -158,6 +160,7 @@ function Workspace({
       ? "Teams"
       : "SQL editor");
   const [preview, stage] = useState<ArrayBuffer | null>(null);
+  const [template, setTemplate] = useState<Starter>();
   const [filename, setFilename] = useState("");
   const [revision, setRevision] = useState(0);
   const [active, activate] = useState("main");
@@ -260,6 +263,7 @@ function Workspace({
         return;
       }
       if (task.start && task.fork && task.sql) {
+        setTemplate(task.template);
         const example = task.sql;
         edit((current) => (current === starter ? example : current));
       }
@@ -290,10 +294,15 @@ function Workspace({
       (location.pathname.replace(/\/$/, "") === "/demo" ||
         new URLSearchParams(location.search).get("playground") === "festival")
     ) {
+      const slug = new URLSearchParams(location.search).get("template");
+      const template = demo
+        ? starters.find((item) => item.id === slug)
+        : undefined;
       job.current = {
+        template,
         start: true,
         fork: "preview",
-        sql: festival["Sales by stage"],
+        sql: template?.query ?? festival["Sales by stage"],
       };
     }
     if (cloud) job.current = { image: cloud.image, branch: cloud.branch };
@@ -305,7 +314,7 @@ function Workspace({
       worker.current?.terminate();
       worker.current = null;
     };
-  }, [identity, cloud]);
+  }, [identity, cloud, demo]);
   const [origin, setOrigin] = useState<ReviewOrigin>();
   function replace(
     candidate: Worker,
@@ -325,6 +334,7 @@ function Workspace({
     previous.terminate();
     setOrigin(source);
     const migration = source?.migration;
+    setTemplate(undefined);
     setFilename(name);
     setRevision((value) => value + 1);
     setBranches(data.directory);
@@ -401,7 +411,7 @@ function Workspace({
         <div className="crumb">
           <ChevronRight />
           <span className="truncate">
-            {cloud?.name || filename || "Canopy Festival"}
+            {cloud?.name || filename || template?.name || "Canopy Festival"}
           </span>
           <ChevronRight />
         </div>
@@ -423,8 +433,8 @@ function Workspace({
           </DropdownMenuTrigger>
           <DropdownMenuContent align="start" className="w-64 max-w-[90vw]">
             <div className="px-2 py-1.5 text-xs text-muted-foreground truncate">
-              {cloud?.name || filename || "Canopy Festival"} · {branches.length}{" "}
-              {branches.length === 1 ? "branch" : "branches"}
+              {cloud?.name || filename || template?.name || "Canopy Festival"} ·{" "}
+              {branches.length} {branches.length === 1 ? "branch" : "branches"}
             </div>
             <DropdownMenuSeparator />
             {branches.map((b) => (
@@ -486,7 +496,7 @@ function Workspace({
           </div>
           <div>
             <span className="block max-w-36 truncate">
-              {cloud?.name || filename || "Canopy Festival"}
+              {cloud?.name || filename || template?.name || "Canopy Festival"}
             </span>
             <small>
               {cloud
@@ -632,7 +642,22 @@ function Workspace({
                       <ChevronDown />
                     </DropdownMenuTrigger>
                     <DropdownMenuContent>
-                      {filename || cloud ? (
+                      {template ? (
+                        <>
+                          <DropdownMenuItem
+                            onClick={() => edit(template.query)}
+                          >
+                            Baseline query
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            onClick={() =>
+                              edit(template.change + "\n\n" + template.query)
+                            }
+                          >
+                            {template.action}
+                          </DropdownMenuItem>
+                        </>
+                      ) : filename || cloud ? (
                         <DropdownMenuItem
                           onClick={() =>
                             edit("SELECT current_database(), version();")
@@ -700,6 +725,7 @@ function Workspace({
                   </Button>
                   {demo && !identity && !filename && (
                     <ShareSql
+                      template={template}
                       text={text}
                       locked={locked}
                       load={(sql) => {

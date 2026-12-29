@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { checkStarters } from "./starters.mjs";
 import { chromium, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
 const base = new URL(process.argv[2] || "http://127.0.0.1:8149");
@@ -48,6 +49,7 @@ try {
     await expect(page.locator(".results td").first()).toHaveText("83325", {
       timeout: 15000,
     });
+    await checkStarters(page);
     for (const path of [
       "features",
       "use-cases",

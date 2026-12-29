@@ -5,6 +5,7 @@ import {
   ChevronDown,
   Trees,
   Layers,
+  Database,
   Workflow,
   Cable,
   ShieldCheck,
@@ -28,6 +29,7 @@ export function ProductMenu() {
           [
             [Trees, "What is PGArbor?", "what-is-pgarbor"],
             [Layers, "Features", "features"],
+            [Database, "Starter databases", "templates"],
             [Workflow, "Use cases", "use-cases"],
             [Cable, "Integrations", "integrations"],
             [ShieldCheck, "Trust center", "trust"],

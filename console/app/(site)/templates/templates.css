@@ -1,0 +1,119 @@
+/* SPDX-License-Identifier: PolyForm-Small-Business-1.0.0 */
+.starter-gallery {
+  margin-top: 36px;
+}
+.starter-gallery [role="tablist"],
+.starter-tables {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.starter-gallery [role="tab"],
+.starter-download,
+.starter-sql > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 550;
+}
+.starter-gallery [role="tab"] {
+  padding: 10px 16px;
+  border-radius: 24px;
+  border: 1px solid #cdded4;
+  color: #18553e;
+  cursor: pointer;
+}
+.starter-gallery [role="tab"]:hover {
+  background: #ecf6f0;
+}
+.starter-gallery [role="tab"][aria-selected="true"] {
+  background: #103e2c;
+  color: white;
+}
+.starter-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  align-items: start;
+  gap: 5%;
+  border-top: 1px solid #cdded4;
+  margin-top: 24px;
+  padding-top: 34px;
+}
+.starter-panel h2 {
+  font-size: clamp(29px, 3vw, 42px);
+  line-height: 1.1;
+  letter-spacing: -0.045em;
+  margin: 20px 0;
+}
+.starter-panel p {
+  margin-bottom: 20px;
+  line-height: 1.6;
+  color: #405f50;
+}
+.starter-tables code {
+  font-size: 13px;
+  padding: 4px 9px;
+  color: #14623d;
+  background: #ddf5e8;
+  border-radius: 6px;
+}
+.starter-download {
+  margin-top: 18px;
+  color: #197549;
+  width: fit-content;
+}
+.starter-sql {
+  background: #102d24;
+  color: #e3f8e8;
+  border-radius: 16px;
+  min-width: 0;
+}
+.starter-sql > div,
+.starter-sql summary {
+  padding: 15px 22px;
+  color: #baf4cb;
+  font-size: 14px;
+}
+.starter-sql > div span {
+  margin-left: auto;
+}
+.starter-sql > div {
+  border-bottom: 1px solid #305747;
+}
+.starter-sql details {
+  border-top: 1px solid #305747;
+}
+.starter-sql summary {
+  cursor: pointer;
+}
+.starter-sql pre {
+  overflow: auto;
+  padding: 22px;
+  font: 14px/1.75 var(--font-geist-mono);
+}
+.starter-sql .hljs-keyword {
+  color: #ffacaa;
+}
+.starter-sql .hljs-string {
+  color: #ffdf97;
+}
+.starter-sql .hljs-number {
+  color: #9fd2ff;
+}
+.starter-sql .hljs-built_in {
+  color: #80ebbb;
+}
+@media (max-width: 850px) {
+  .starter-panel {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 26px;
+  }
+  .starter-gallery [role="tab"] {
+    font-size: 14px;
+    padding: 8px 12px;
+  }
+  .starter-sql pre {
+    padding: 16px;
+    font-size: 12px;
+  }
+}

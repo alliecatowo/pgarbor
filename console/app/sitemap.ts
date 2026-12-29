@@ -4,6 +4,7 @@ export default function sitemap() {
     "/",
     "/what-is-pgarbor/",
     "/features/",
+    "/templates/",
     "/use-cases/",
     "/integrations/",
     "/trust/",

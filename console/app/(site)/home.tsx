@@ -119,6 +119,9 @@ export default async function Home() {
         </div>
       </section>
       <div className="bound product-strip">
+        <Link href="/templates/">
+          Starter databases <ArrowRight size={16} />
+        </Link>
         <Link href="/features/">
           All features <ArrowRight size={16} />
         </Link>

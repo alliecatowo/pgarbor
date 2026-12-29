@@ -14,16 +14,19 @@ import {
   DialogTitle,
 } from "./ui/dialog";
 
+import type { Starter } from "@/lib/starters";
 import { readSql, sqlPath } from "@/lib/sql-link";
 function subscribe(change: () => void) {
   window.addEventListener("hashchange", change);
   return () => window.removeEventListener("hashchange", change);
 }
 export function ShareSql({
+  template,
   text,
   locked,
   load,
 }: {
+  template?: Starter;
   text: string;
   locked: boolean;
   load: (sql: string) => void;
@@ -36,7 +39,7 @@ export function ShareSql({
   const incoming = hash.startsWith("#sql=");
   const [sharing, setSharing] = useState(false);
   const sql = incoming ? readSql(hash) : sharing ? text : "";
-  const path = sharing && !incoming ? sqlPath(sql) : "";
+  const path = sharing && !incoming ? sqlPath(sql, template?.id) : "";
   const link = path && location.origin + path;
   function close() {
     setSharing(false);
@@ -82,7 +85,7 @@ export function ShareSql({
                   ? "Check this code before replacing your editor text. Only Run SQL or the keyboard shortcut will execute it."
                   : "Ask the sender for a new link. Your editor is unchanged."
                 : link
-                  ? "Anyone with the link can read this entire query, including comments and values. Remove secrets first. The link opens the festival demo without your data or edits to the database."
+                  ? `Anyone with the link can read this entire query, including comments and values. Remove secrets first. The link opens the ${template?.name ?? "festival"} demo without your data or edits to the database.`
                   : "Shorten your query to 4,096 UTF-8 bytes or less to share it."}
             </DialogDescription>
           </DialogHeader>
