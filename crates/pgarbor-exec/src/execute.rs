@@ -53,10 +53,78 @@ pub fn execute_plan(plan: &Plan, cx: &mut ExecContext) -> Result<ExecResult> {
     let tag = stream.command_tag();
     let has_result = matches!(plan.kind, PlanKind::Select) || !plan.output.is_empty();
     if has_result {
+        let mut rows = rows;
+        if let Some(mask) = cx.masking().cloned() {
+            apply_result_masking(&mask, &plan.output, &mut rows, cx)?;
+        }
         Ok(ExecResult::Rows { desc: plan.output.clone(), rows, tag })
     } else {
         Ok(ExecResult::Command { tag })
     }
+}
+
+/// Apply dynamic masking policies to query output rows using `ColumnDesc::{table_oid, column_attnum}`.
+fn apply_result_masking(
+    mask: &crate::context::MaskConfig,
+    desc: &[pgarbor_plan::plan::ColumnDesc],
+    rows: &mut [Vec<pgarbor_types::Datum>],
+    cx: &ExecContext,
+) -> Result<()> {
+    use pgarbor_catalog::masking::{MaskContext, MaskRule};
+    use pgarbor_types::Datum;
+
+    if mask.registry.policies().is_empty() || rows.is_empty() {
+        return Ok(());
+    }
+    let snap = cx.se.env.snapshot();
+    let mctx = MaskContext::new(&mask.role, &mask.branch, &mask.salt);
+    let mut targets: Vec<Option<(String, String, String, MaskRule)>> = Vec::with_capacity(desc.len());
+    let mut any = false;
+    for col in desc {
+        let resolved = if col.table_oid != 0 && col.column_attnum > 0 {
+            snap.relation(col.table_oid).and_then(|rel| {
+                let schema = snap.namespace(rel.namespace).map(|n| n.name.as_str()).unwrap_or("public");
+                let col_name = rel.column(col.column_attnum).map(|c| c.name.as_str())?;
+                let policy = mask.registry.policy_for(schema, &rel.name, col_name)?;
+                if !policy.should_mask(mctx.role, mctx.branch) {
+                    return None;
+                }
+                Some((schema.to_owned(), rel.name.clone(), col_name.to_owned(), policy.rule))
+            })
+        } else {
+            None
+        };
+        any |= resolved.is_some();
+        targets.push(resolved);
+    }
+    if !any {
+        return Ok(());
+    }
+    let io_ctx = cx.se.io_ctx();
+    for row in rows {
+        for (idx, cell) in row.iter_mut().enumerate() {
+            let Some(Some((schema, table, col_name, rule))) = targets.get(idx) else { continue };
+            if *rule == MaskRule::Keep {
+                continue;
+            }
+            let raw = match cell {
+                Datum::Null => None,
+                ref d => pgarbor_types::io::output_opt(&io_ctx, desc[idx].type_id, d)?,
+            };
+            let masked = mask.registry.apply_column_salted_checked(
+                schema,
+                table,
+                col_name,
+                mctx,
+                raw.as_deref(),
+            )?;
+            *cell = match masked {
+                None => Datum::Null,
+                Some(s) => Datum::Text(s),
+            };
+        }
+    }
+    Ok(())
 }
 
 /// A [`CopyChannel`] for sessions without a client COPY endpoint: any attempt to use it raises 0A000
@@ -227,5 +295,189 @@ fn dispatch(
             "statement {} must be executed by the session layer",
             stmt.tag()
         ))),
+    }
+}
+
+#[cfg(test)]
+mod masking_tests {
+    use super::*;
+    use crate::context::{MaskConfig, NoGuc, NoServices, SessionEnv};
+    use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+    use pgarbor_catalog::masking::{MaskContext, MaskPolicy, MaskRegistry, MaskRule};
+    use pgarbor_catalog::model::{Persistence, RelKind};
+    use pgarbor_common::SqlState;
+    use pgarbor_plan::plan::{ColumnDesc, NodeKind, Plan, PlanNode, ResultNode};
+    use pgarbor_types::{Datum, IoConfig, TypeId};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn setup_users() -> (crate::memtxn::MemTxn, pgarbor_catalog::CatalogEnv, Vec<ColumnDesc>) {
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let spec = CreateTableSpec {
+            namespace: 2200,
+            name: "users".to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![
+                ColumnSpec::new("id", TypeId::INT4),
+                ColumnSpec::new("email", TypeId::TEXT),
+                ColumnSpec::new("secret", TypeId::TEXT),
+                ColumnSpec::new("note", TypeId::TEXT),
+            ],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| t.create_table(&spec).map(|_| ())).expect("create users");
+        let oid = env.snapshot().user_relations().find(|r| r.name == "users").expect("users").oid;
+        let desc = vec![
+            ColumnDesc { name: "id".into(), type_id: TypeId::INT4, table_oid: oid, column_attnum: 1 },
+            ColumnDesc { name: "email".into(), type_id: TypeId::TEXT, table_oid: oid, column_attnum: 2 },
+            ColumnDesc { name: "secret".into(), type_id: TypeId::TEXT, table_oid: oid, column_attnum: 3 },
+            ColumnDesc { name: "note".into(), type_id: TypeId::TEXT, table_oid: oid, column_attnum: 4 },
+            ColumnDesc { name: "expr".into(), type_id: TypeId::TEXT, table_oid: 0, column_attnum: 0 },
+        ];
+        (crate::memtxn::MemTxn::new(), env, desc)
+    }
+
+    fn plan_for(desc: Vec<ColumnDesc>, row: Vec<pgarbor_sql::ir::BoundExpr>) -> Plan {
+        let root = PlanNode::new(
+            NodeKind::Result(ResultNode { exprs: row, one_time_filter: None, unscanned: Vec::new() }),
+            Vec::new(),
+        );
+        Plan {
+            kind: PlanKind::Select,
+            root,
+            subplans: Vec::new(),
+            ctes: Vec::new(),
+            output: desc,
+            param_types: Vec::new(),
+            view_access: Vec::new(),
+            depends_on_role: false,
+            deps: Default::default(),
+            unscanned: Vec::new(),
+            partitioned: Vec::new(),
+            catalog_version: pgarbor_catalog::CatalogVersion::ZERO,
+        }
+    }
+
+    fn sample_row(email: Option<&str>) -> Vec<pgarbor_sql::ir::BoundExpr> {
+        use pgarbor_sql::ir::BoundExpr;
+        let text = |s: Option<&str>| match s {
+            Some(v) => BoundExpr::constant(Datum::Text(v.to_string()), TypeId::TEXT),
+            None => BoundExpr::null(TypeId::TEXT),
+        };
+        vec![
+            BoundExpr::constant(Datum::Int4(42), TypeId::INT4),
+            text(email),
+            text(Some("top-secret")),
+            text(Some("keep-me")),
+            text(Some("computed")),
+        ]
+    }
+
+    #[test]
+    fn execute_plan_leaves_rows_unchanged_without_mask_config() {
+        let (mut kv, env, desc) = setup_users();
+        let guc = NoGuc;
+        let svc = NoServices;
+        let rng = Cell::new(1);
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &svc, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut kv, se);
+        let plan = plan_for(desc, sample_row(Some("alice@example.com")));
+        let ExecResult::Rows { rows, .. } = execute_plan(&plan, &mut cx).expect("execute") else {
+            panic!("expected rows");
+        };
+        assert_eq!(
+            rows,
+            vec![vec![
+                Datum::Int4(42),
+                Datum::Text("alice@example.com".into()),
+                Datum::Text("top-secret".into()),
+                Datum::Text("keep-me".into()),
+                Datum::Text("computed".into()),
+            ]]
+        );
+    }
+
+    #[test]
+    fn execute_plan_masks_deterministically_preserves_nulls_and_checks_empty_salt() {
+        let (mut kv, env, desc) = setup_users();
+        let mut reg = MaskRegistry::new();
+        reg.register(
+            MaskPolicy::new("public", "users", "email", MaskRule::SaltedEmail)
+                .with_exempt_role("admin"),
+        );
+        reg.register(MaskPolicy::new("public", "users", "secret", MaskRule::Redact));
+        reg.register(MaskPolicy::new("public", "users", "note", MaskRule::Keep));
+        reg.register(MaskPolicy::new("public", "users", "id", MaskRule::Keep));
+
+        let guc = NoGuc;
+        let svc = NoServices;
+        let rng = Cell::new(1);
+        let cfg = MaskConfig {
+            registry: reg.clone(),
+            role: "analyst".into(),
+            branch: "main".into(),
+            salt: b"exec-salt".to_vec(),
+        };
+        let expected_email = reg
+            .apply_column_salted_checked(
+                "public",
+                "users",
+                "email",
+                MaskContext::new("analyst", "main", b"exec-salt"),
+                Some("alice@example.com"),
+            )
+            .unwrap()
+            .unwrap();
+
+        let se = SessionEnv::new(env.clone(), IoConfig::default(), &guc, &svc, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut kv, se);
+        cx.stmt.masking = Some(Rc::new(cfg.clone()));
+
+        let plan = plan_for(desc.clone(), sample_row(Some("alice@example.com")));
+        let ExecResult::Rows { rows, .. } = execute_plan(&plan, &mut cx).expect("masked") else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows[0][0], Datum::Int4(42));
+        assert_eq!(rows[0][1], Datum::Text(expected_email.clone()));
+        assert_eq!(rows[0][2], Datum::Text("[REDACTED]".into()));
+        assert_eq!(rows[0][3], Datum::Text("keep-me".into()));
+        assert_eq!(rows[0][4], Datum::Text("computed".into()));
+
+        // NULL value stays NULL (not turned into a token).
+        let null_plan = plan_for(desc.clone(), sample_row(None));
+        let ExecResult::Rows { rows: null_rows, .. } = execute_plan(&null_plan, &mut cx).expect("null row") else {
+            panic!("expected rows");
+        };
+        assert_eq!(null_rows[0][1], Datum::Null);
+
+        // Exempt role sees plaintext even with empty salt.
+        cx.stmt.masking = Some(Rc::new(MaskConfig {
+            registry: reg.clone(),
+            role: "admin".into(),
+            branch: "main".into(),
+            salt: Vec::new(),
+        }));
+        let ExecResult::Rows { rows: admin_rows, .. } = execute_plan(&plan, &mut cx).expect("admin") else {
+            panic!("expected rows");
+        };
+        assert_eq!(admin_rows[0][1], Datum::Text("alice@example.com".into()));
+
+        // Empty salt on non-exempt keyed rule returns 22023 (including on NULL).
+        cx.stmt.masking = Some(Rc::new(MaskConfig {
+            registry: reg,
+            role: "analyst".into(),
+            branch: "main".into(),
+            salt: Vec::new(),
+        }));
+        let err = execute_plan(&plan, &mut cx).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        let null_err = execute_plan(&null_plan, &mut cx).unwrap_err();
+        assert_eq!(null_err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
     }
 }

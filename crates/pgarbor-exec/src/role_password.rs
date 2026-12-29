@@ -4,7 +4,7 @@
 //! would match comes back empty; the catalog clears it with a notice.
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use pgarbor_common::crypto::{hmac_sha256_parts, sha256};
+use pgarbor_common::crypto::{ct_eq, hmac_sha256_parts, sha256};
 use pgarbor_common::Result;
 use pgarbor_types::crypto::{parse_scram_secret, password_type, PasswordType};
 
@@ -50,11 +50,11 @@ fn md5_secret(password: &str, role: &str) -> Result<String> {
 fn matches_empty(secret: &str, role: &str, check: &dyn Fn() -> Result<()>) -> Result<bool> {
     match password_type(secret) {
         PasswordType::Plaintext => Ok(secret.is_empty()),
-        PasswordType::Md5 => Ok(md5_secret("", role)? == secret),
+        PasswordType::Md5 => Ok(ct_eq(md5_secret("", role)?.as_bytes(), secret.as_bytes())),
         PasswordType::ScramSha256 => {
             let Some(parts) = parse_scram_secret(secret) else { return Ok(false) };
             let salted = salted_password("", &parts.salt, parts.iterations, check)?;
-            Ok(hmac_sha256_parts(&salted, &[b"Server Key"]) == parts.server_key)
+            Ok(ct_eq(&hmac_sha256_parts(&salted, &[b"Server Key"]), &parts.server_key))
         }
     }
 }
