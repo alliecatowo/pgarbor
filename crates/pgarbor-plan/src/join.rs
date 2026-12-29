@@ -1335,6 +1335,9 @@ fn map_kind_exprs_down(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Resu
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::ForeignScan(n) => apply_opt(&mut n.filter, f)?,
         NodeKind::VirtualScan(n) => {
+            for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
+                apply(e, f)?;
+            }
             for (_, e) in n.eq_filters.iter_mut() {
                 apply(e, f)?;
             }
@@ -1554,6 +1557,9 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::ForeignScan(n) => map_opt(&mut n.filter, f)?,
         NodeKind::VirtualScan(n) => {
+            for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
+                map_in_place(e, f)?;
+            }
             for (_, e) in n.eq_filters.iter_mut() {
                 map_in_place(e, f)?;
             }

@@ -249,7 +249,10 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::BitmapOr(_) => "BitmapOr".to_string(),
         NodeKind::BitmapAnd(_) => "BitmapAnd".to_string(),
         NodeKind::ForeignScan(s) => format!("Foreign Scan on {}", rel_display(&s.table, verbose)?),
-        NodeKind::VirtualScan(v) => format!("Seq Scan on {}", rel_display(&v.table, verbose)?),
+        NodeKind::VirtualScan(v) => {
+            let kind = if v.sample.is_some() { "Sample Scan" } else { "Seq Scan" };
+            format!("{kind} on {}", rel_display(&v.table, verbose)?)
+        }
         NodeKind::ValuesScan(v) => format!("Values Scan on {}", quote_identifier(&v.alias)?),
         NodeKind::FunctionScan(f) => {
             if let Some(name) = table_function_name(f) {
@@ -1266,6 +1269,23 @@ fn push_filter(
     Ok(())
 }
 
+/// Appends the `Sampling` property of a `TABLESAMPLE` scan.
+fn push_sampling_prop(
+    st: &PlannerState<'_>,
+    props: &mut Vec<Prop>,
+    sample: Option<&pgarbor_sql::ir::TableSample>,
+    sc_scan: Scope<'_>,
+) -> Result<()> {
+    if let Some(sample) = sample {
+        let mut text = format!("{} ({})", sample.method.name(), render_one(st, &sample.percent, sc_scan)?);
+        if let Some(seed) = &sample.repeatable {
+            text.push_str(&format!(" REPEATABLE ({})", render_one(st, seed, sc_scan)?));
+        }
+        props.push(prop_text("Sampling", text));
+    }
+    Ok(())
+}
+
 /// The conjunction of `conds`, each with the query level of its terms.
 fn all_of(st: &PlannerState<'_>, conds: &[(BoundExpr, u32)], sc: Scope<'_>) -> Result<Option<String>> {
     let Some((_, level)) = conds.first() else { return Ok(None) };
@@ -1367,6 +1387,10 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::ForeignScan(s) => exprs.extend(s.filter.iter()),
         NodeKind::VirtualScan(v) => {
+            if let Some(sample) = &v.sample {
+                exprs.push(&sample.percent);
+                exprs.extend(sample.repeatable.iter());
+            }
             exprs.extend(v.eq_filters.iter().map(|(_, e)| e));
             exprs.extend(v.filter.iter());
         }
@@ -4976,13 +5000,7 @@ fn node_props(
         }
         NodeKind::Project(_) => push_filter(st, &mut props, "Filter", None, pend_all, Scope { qualify: true, ..sc_up })?,
         NodeKind::SeqScan(s) => {
-            if let Some(sample) = &s.sample {
-                let mut text = format!("{} ({})", sample.method.name(), render_one(st, &sample.percent, sc_scan)?);
-                if let Some(seed) = &sample.repeatable {
-                    text.push_str(&format!(" REPEATABLE ({})", render_one(st, seed, sc_scan)?));
-                }
-                props.push(prop_text("Sampling", text));
-            }
+            push_sampling_prop(st, &mut props, s.sample.as_deref(), sc_scan)?;
             if let Some(tid) = &s.tid {
                 props.push(prop_text("TID Cond", render_one(st, &tid.cond(), sc_scan)?));
             }
@@ -5068,7 +5086,10 @@ fn node_props(
                 props.push(prop_text("Foreign File Size", format!("{size} b")));
             }
         }
-        NodeKind::VirtualScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), pend_all, sc_scan)?,
+        NodeKind::VirtualScan(v) => {
+            push_sampling_prop(st, &mut props, v.sample.as_deref(), sc_scan)?;
+            push_filter(st, &mut props, "Filter", v.filter.as_ref(), pend_all, sc_scan)?;
+        }
         NodeKind::ValuesScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), pend_all, sc_scan)?,
         NodeKind::FunctionScan(f) => {
             if verbose {

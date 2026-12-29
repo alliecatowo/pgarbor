@@ -1210,6 +1210,9 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::ForeignScan(n) => visit_opt(&mut n.filter, f)?,
         NodeKind::VirtualScan(n) => {
+            for e in n.sample.iter_mut().flat_map(|s| s.exprs_mut()) {
+                f(e)?;
+            }
             for (_, e) in n.eq_filters.iter_mut() {
                 f(e)?;
             }
