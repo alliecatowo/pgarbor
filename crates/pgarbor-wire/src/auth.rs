@@ -82,6 +82,17 @@ pub fn choose_method(
     user: &str,
     database: &str,
 ) -> Result<AuthMethod> {
+    choose_method_with_tls(policy, role, peer, user, database, false)
+}
+
+fn choose_method_with_tls(
+    policy: AuthPolicy,
+    role: Option<&RoleAuth>,
+    peer: &PeerInfo,
+    user: &str,
+    database: &str,
+    encrypted: bool,
+) -> Result<AuthMethod> {
     let verifier = role.and_then(|r| r.password_verifier.as_deref());
     let scram = verifier.is_some_and(|v| v.starts_with("SCRAM-SHA-256$"));
     let md5 = verifier.is_some_and(valid_md5_verifier);
@@ -99,12 +110,9 @@ pub fn choose_method(
             (true, Some(_)) => AuthMethod::Trust,
             (false, Some(_)) if scram => AuthMethod::Scram,
             (false, Some(_)) if md5 => AuthMethod::Md5,
-            (false, _) => return Err(pg_hba_error(peer, user, database)),
+            (false, _) => return Err(pg_hba_error(peer, user, database, encrypted)),
         },
     };
-    if !peer.is_local() && method == AuthMethod::Trust {
-        return Err(pg_hba_error(peer, user, database));
-    }
     Ok(method)
 }
 
@@ -151,12 +159,13 @@ pub fn authenticate(
     startup: &StartupInfo,
     deadline: std::time::Instant,
 ) -> WireResult<()> {
+    let encrypted = matches!(io.reader.stream(), crate::transport::Stream::Tls { .. });
+    let is_replication = startup.replication != crate::repl_proto::ReplicationMode::False;
     let (policy, client) = if let Some(hba_lock) = &shared.config.hba {
-        let encrypted = matches!(io.reader.stream(), crate::transport::Stream::Tls { .. });
         let selected = hba_lock
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .select(io.peer(), encrypted, &startup.database, &startup.user);
+            .select(io.peer(), encrypted, &startup.database, &startup.user, is_replication);
         match selected {
             Ok(selected) => selected,
             Err(error) => return send_fatal(io, error),
@@ -170,11 +179,21 @@ pub fn authenticate(
         return send_fatal(io, PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
             format!("certificate authentication failed for user \"{}\"", startup.user)));
     }
-    let role = match shared.db.role_auth_on(&shared.config.branch_ref(), &startup.user) {
+    // Authenticate against the routed branch when it already exists; fall back to the server's
+    // base branch otherwise so unauthenticated peers cannot enumerate or create branches.
+    let auth_branch = match startup.requested_branch.as_deref() {
+        Some(name) => match shared.db.engine().branches().get(&pgarbor::BranchRef::name(name)) {
+            Ok(rec) => pgarbor::BranchRef::id(rec.id),
+            Err(e) if e.sqlstate.code() == "42704" => shared.config.branch_ref(),
+            Err(e) => return send_fatal(io, e),
+        },
+        None => shared.config.branch_ref(),
+    };
+    let role = match shared.db.role_auth_on(&auth_branch, &startup.user) {
         Ok(r) => r,
         Err(e) => return send_fatal(io, e),
     };
-    let method = match choose_method(policy, role.as_ref(), io.peer(), &startup.user, &startup.database) {
+    let method = match choose_method_with_tls(policy, role.as_ref(), io.peer(), &startup.user, &startup.database, encrypted) {
         Ok(m) => m,
         Err(e) => return send_fatal(io, e),
     };
@@ -192,7 +211,7 @@ pub fn authenticate(
             // As with trust, session creation checks role existence and LOGIN.
             // Certificate authentication skips the password challenge.
             AuthMethod::Cert => authenticated = true,
-            AuthMethod::Trust => authenticated = !expired,
+            AuthMethod::Trust => authenticated = true,
             AuthMethod::Cleartext => {
                 io.send_flush(&Backend::AuthenticationCleartextPassword)?;
                 let body = read_password(io, deadline)?;
@@ -284,10 +303,11 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn pg_hba_error(peer: &PeerInfo, user: &str, database: &str) -> PgError {
+fn pg_hba_error(peer: &PeerInfo, user: &str, database: &str, encrypted: bool) -> PgError {
     let host = peer.addr.map(|a| a.ip().to_string()).unwrap_or_else(|| "local".to_string());
+    let encryption = if encrypted { "SSL encryption" } else { "no encryption" };
     PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
-        format!("no pg_hba.conf entry for host \"{host}\", user \"{user}\", database \"{database}\", no encryption"))
+        format!("no pg_hba.conf entry for host \"{host}\", user \"{user}\", database \"{database}\", {encryption}"))
         .with_severity(Severity::Fatal)
 }
 
@@ -342,5 +362,9 @@ mod tests {
         let e = choose_method(AuthPolicy::Auto, None, &remote, "u", "d").unwrap_err();
         assert_eq!(e.sqlstate, SqlState::INVALID_AUTHORIZATION_SPECIFICATION);
         assert!(e.message.contains("no pg_hba.conf entry"));
+        // Explicit Trust policy is allowed for non-local peers (e.g. selected by pg_hba.conf).
+        assert_eq!(choose_method(AuthPolicy::Trust, None, &remote, "u", "d").unwrap(), AuthMethod::Trust);
+        let e_tls = choose_method_with_tls(AuthPolicy::Auto, None, &remote, "u", "d", true).unwrap_err();
+        assert!(e_tls.message.contains("SSL encryption"), "got: {}", e_tls.message);
     }
 }

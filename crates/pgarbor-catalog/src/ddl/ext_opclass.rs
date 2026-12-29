@@ -49,6 +49,18 @@ fn base_am(env: &CatalogEnv, am: Oid) -> Oid {
 }
 
 fn props_of(env: &CatalogEnv, am: Oid) -> Option<AmProps> {
+    if crate::index_am::is_bloom_am(env, am) {
+        // PG `contrib/bloom/blutils.c`: 1 strategy (`=`), 2 support procs (1=hash, 2=options).
+        return Some(AmProps {
+            strategies: 1,
+            support: 2,
+            opts_proc: 2,
+            can_order: false,
+            can_order_by_op: false,
+            can_hash: true,
+            storage: false,
+        });
+    }
     am_props(base_am(env, am))
 }
 

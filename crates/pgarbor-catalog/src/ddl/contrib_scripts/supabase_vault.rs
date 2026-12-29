@@ -106,6 +106,7 @@ pub(crate) static SQL: &[&str] = &[
         new_description text DEFAULT ''
     ) RETURNS uuid
     LANGUAGE sql
+    SECURITY DEFINER
     AS $$
         WITH kid AS (SELECT gen_random_uuid() AS id)
         INSERT INTO vault.secrets (name, description, secret, key_id)
@@ -128,6 +129,7 @@ pub(crate) static SQL: &[&str] = &[
         new_description text DEFAULT NULL
     ) RETURNS void
     LANGUAGE sql
+    SECURITY DEFINER
     AS $$
         UPDATE vault.secrets s
         SET

@@ -875,8 +875,10 @@ fn execute_batch(
             }
             Err(e) => {
                 w.rollback_to(cp);
-                for idx in op_indices {
-                    if outcomes[idx].is_none() {
+                // Fail every batch member in this (branch, db) scope still pending an outcome:
+                // normal writers in the same scope must not commit without durable sequence ceilings.
+                for (idx, item) in batch.iter().enumerate() {
+                    if item.txn.branch == branch && item.txn.database == db && outcomes[idx].is_none() {
                         outcomes[idx] = Some(Err(e.clone()));
                         counters.record_isolated_error();
                     }
@@ -928,7 +930,7 @@ fn execute_batch(
                 // holding `entries`, before any member wakes and releases its locks.
                 if let Some(mut guard) = entries.take() {
                     for (branch, db, flushed) in &flushed_pending {
-                        SequenceStore::clear_pending(&mut guard, branch, *db, flushed);
+                        engine.sequences().clear_pending(&mut guard, branch, *db, flushed);
                     }
                     for (i, item) in batch.iter().enumerate() {
                         if outcomes[i].is_none() && !item.only_pending {
@@ -1150,6 +1152,7 @@ mod native {
         Queued(Option<CommitRequest>),
         BecomeLeader(Option<CommitRequest>),
         Finished(Option<CommitResult>),
+        Aborted(Option<PgError>),
     }
 
     #[derive(Debug)]
@@ -1172,7 +1175,7 @@ mod native {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match &mut *guard {
                 SlotState::Queued(req) | SlotState::BecomeLeader(req) => req.take(),
-                SlotState::Finished(_) => None,
+                SlotState::Finished(_) | SlotState::Aborted(_) => None,
             }
         }
 
@@ -1275,15 +1278,10 @@ mod native {
             }
             for slot in self.followers.drain(..) {
                 let mut guard = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                if let SlotState::Queued(slot_req) = &mut *guard
-                    && let Some(req) = slot_req.take() {
-                        *guard = SlotState::Finished(Some(CommitResult {
-                            txn: req.txn,
-                            saved_slots: Vec::new(),
-                            outcome: Err(PgError::internal("group commit leader aborted")),
-                        }));
-                        slot.cv.notify_one();
-                    }
+                if matches!(&*guard, SlotState::Queued(_)) {
+                    *guard = SlotState::Aborted(Some(PgError::internal("group commit leader aborted")));
+                    slot.cv.notify_one();
+                }
             }
         }
     }
@@ -1308,6 +1306,32 @@ mod native {
         #[cfg(test)]
         pub(super) fn counters(&self) -> &GroupCommitCounters {
             &self.counters
+        }
+
+        #[cfg(test)]
+        pub(super) fn test_leader_guard_panic_wakes_taken_follower(
+            self: &Arc<Self>,
+            req_txn: Txn,
+        ) -> Result<CommitOutcome> {
+            let slot = CommitSlot::new(CommitRequest {
+                txn: req_txn,
+                seq_relids: Vec::new(),
+                only_pending: false,
+            });
+            // Simulate `drain_queue` having already popped the request (`SlotState::Queued(None)`).
+            let _taken = slot.take_request();
+            let waiter = Arc::clone(&slot);
+            let gc_wait = Arc::clone(self);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = LeaderGuard { gc: self, active: true, followers: vec![slot] };
+                std::thread::spawn(move || {
+                    let _ = tx.send(gc_wait.wait_as_follower(waiter));
+                });
+                panic!("simulated execute_batch panic");
+            }));
+            assert!(panic_res.is_err());
+            rx.recv_timeout(std::time::Duration::from_secs(2)).expect("follower deadlocked!")
         }
 
         /// Submit a prepared commit request. Either leads a batch immediately or waits on its
@@ -1382,6 +1406,13 @@ mod native {
                         };
                         return finalize_member(res);
                     }
+                    SlotState::Aborted(err) => {
+                        let err = err
+                            .take()
+                            .unwrap_or_else(|| PgError::internal("group commit leader aborted"));
+                        drop(guard);
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -1435,14 +1466,15 @@ mod native {
                 }
                 self.collect_batch(&engine, &mut guard.followers, &mut batch, &mut batch_sessions);
             }
-            let first_followers = std::mem::take(&mut guard.followers);
+            // Keep followers inside `guard` across `execute_batch` so a panic/unwind wakes every
+            // waiting follower slot via `LeaderGuard::drop`.
             let mut results = execute_batch(&engine, &self.counters, batch);
+            let mut prev_followers = std::mem::take(&mut guard.followers);
 
             // On the deferred / non-syncing fast path, drain up to MAX_DEFERRED_LEADER_DRAINS
             // consecutive deferred batches directly without waking a new leader via condvar,
             // waking the completed batch's followers while executing the next batch.
             let mut drains = 0usize;
-            let mut prev_followers = first_followers;
             let mut results_iter = results.drain(..);
             let leader_res = results_iter
                 .next()
@@ -2077,5 +2109,23 @@ mod tests {
                 assert_eq!(head.tree.get(&row_key(tid, i)).unwrap(), Some(b"def".to_vec()));
             }
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn leader_guard_drop_wakes_queued_follower_with_taken_request() {
+        let vfs: Arc<dyn Vfs> = Arc::new(MemVfs::new());
+        let engine = Engine::create(
+            Path::new("/t/gc_abort.pga"),
+            &EngineOptions { vfs: Some(vfs), sync: SyncMode::Off, ..Default::default() },
+        )
+        .unwrap();
+        let s1 = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut t1 = engine.begin(&s1, &TxnOptions::default()).unwrap();
+        t1.begin_statement().unwrap();
+
+        let gc = Arc::new(GroupCommit::new());
+        let err = gc.test_leader_guard_panic_wakes_taken_follower(t1);
+        assert!(err.is_err());
     }
 }

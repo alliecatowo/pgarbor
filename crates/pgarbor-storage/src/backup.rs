@@ -30,10 +30,12 @@
 
 use crate::container::handle::Container;
 use crate::container::options::{SyncMode, VerifyLevel};
+use crate::container::recovery::read_slots;
 use crate::container::snapshot::Snapshot;
 use crate::error;
 use crate::format::consts::{
-    file_len_for, is_valid_page_size, page_offset, slot_offset, PageKind, SUPERBLOCK_SLOT_SIZE,
+    file_len_for, is_valid_page_size, page_offset, slot_offset, PageKind, FEATURE_ENCRYPTED_PAGES,
+    SUPERBLOCK_SLOT_SIZE,
 };
 use crate::format::page::decode_page;
 use crate::format::superblock::{choose_slot, now_unix_ms, random_db_uuid, SlotStatus, Superblock};
@@ -1180,6 +1182,30 @@ fn read_meta_and_sb<T: for<'de> Deserialize<'de>>(
     Ok((meta, sb))
 }
 
+fn is_snapshot_encrypted(snap: &Snapshot, vfs: &dyn Vfs) -> bool {
+    if vfs.is_encrypted() || (snap.superblock().feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
+        return true;
+    }
+    read_slots(snap.pager().file(), snap.pager().path())
+        .map(|slots| {
+            slots
+                .iter()
+                .any(|s| s.valid().is_some_and(|sb| (sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0))
+        })
+        .unwrap_or(false)
+}
+
+fn ensure_backup_unencrypted(encrypted: bool) -> Result<()> {
+    if encrypted {
+        Err(PgError::unimplemented(
+            "BACKUP-ENC",
+            "backup, archive, and restore are unsupported on encrypted databases",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Write every non-free page in `(from_exclusive + 1)..=to_inclusive` from `snap` into `w`.
 /// Returns `(pages_written, pages_skipped_free)`.
 fn write_page_tail(
@@ -1188,6 +1214,12 @@ fn write_page_tail(
     to_inclusive: u64,
     w: &mut SeqWriter<'_>,
 ) -> Result<(u64, u64)> {
+    if snap.pager().deferred_page_count() > 0 {
+        return Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot back up snapshot while unflushed deferred commits exist; call Container::flush_durable() first",
+        ));
+    }
     let ps = snap.superblock().page_size;
     let file = snap.pager().file();
     let max_commit = snap.commit_seq();
@@ -1486,6 +1518,13 @@ pub fn write_backup(
     incremental_from: Option<&Path>,
     opts: &BackupOptions,
 ) -> Result<BackupReport> {
+    ensure_backup_unencrypted(is_snapshot_encrypted(snap, vfs.as_ref()))?;
+    if snap.pager().deferred_page_count() > 0 {
+        return Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot back up snapshot while unflushed deferred commits exist; call Container::flush_durable() first",
+        ));
+    }
     let sb = *snap.superblock();
     let src_id = read_source_identity(snap)?;
     let created_unix_ms = opts.created_unix_ms.unwrap_or_else(now_unix_ms);
@@ -1595,6 +1634,13 @@ pub fn write_archive_segment(
     segment_no: u64,
     opts: &BackupOptions,
 ) -> Result<ArchiveReport> {
+    ensure_backup_unencrypted(is_snapshot_encrypted(snap, vfs.as_ref()))?;
+    if snap.pager().deferred_page_count() > 0 {
+        return Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot archive snapshot while unflushed deferred commits exist; call Container::flush_durable() first",
+        ));
+    }
     let sb = *snap.superblock();
     let src_id = read_source_identity(snap)?;
     let created_unix_ms = opts.created_unix_ms.unwrap_or_else(now_unix_ms);
@@ -1696,6 +1742,7 @@ pub fn restore_from_backups(
     resolver: &dyn RootResolver,
     opts: &RestoreOptions,
 ) -> Result<RestoreReport> {
+    ensure_backup_unencrypted(vfs.is_encrypted())?;
     if !opts.overwrite && vfs.exists(dest).map_err(|e| error::open_failed(dest, &e))? {
         return Err(error::open_failed(
             dest,
@@ -1704,7 +1751,8 @@ pub fn restore_from_backups(
     }
 
     // Validate the full backup header first so target checks fail before creating output files.
-    let (full_hdr, full_meta, _full_sb) = read_backup_manifest(vfs.as_ref(), full_backup)?;
+    let (full_hdr, full_meta, full_sb) = read_backup_manifest(vfs.as_ref(), full_backup)?;
+    ensure_backup_unencrypted((full_sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0)?;
     if full_hdr.kind != BackupKind::Full {
         return Err(error::corrupt(format!(
             "base backup \"{}\" is not a full backup",
@@ -1723,7 +1771,8 @@ pub fn restore_from_backups(
     // Pre-read archive manifests so segments can be applied in commit order.
     let mut ordered_archives: Vec<(u64, u64, PathBuf)> = Vec::with_capacity(archives.len());
     for seg_path in archives {
-        let (hdr, _meta, _sb) = read_archive_manifest(vfs.as_ref(), seg_path)?;
+        let (hdr, _meta, seg_sb) = read_archive_manifest(vfs.as_ref(), seg_path)?;
+        ensure_backup_unencrypted((seg_sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0)?;
         ordered_archives.push((hdr.from_commit_seq, hdr.to_commit_seq, seg_path.clone()));
     }
     ordered_archives.sort_by_key(|(from, to, _)| (*from, *to));
@@ -1759,7 +1808,8 @@ pub fn restore_from_backups(
         }
 
         for inc_path in incrementals {
-            let (inc_hdr, inc_meta, _inc_sb) = read_backup_manifest(vfs.as_ref(), inc_path)?;
+            let (inc_hdr, inc_meta, inc_sb) = read_backup_manifest(vfs.as_ref(), inc_path)?;
+            ensure_backup_unencrypted((inc_sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0)?;
             if inc_hdr.kind != BackupKind::Incremental {
                 return Err(error::corrupt(format!(
                     "\"{}\" is not an incremental backup",
@@ -2389,5 +2439,71 @@ mod tests {
         assert!(is_backup_active());
         let stopped = stop_backup("test-backup-flag").unwrap();
         assert_eq!(stopped.label, entry.label);
+    }
+
+    #[test]
+    fn encrypted_backup_and_restore_fail_closed_with_0a000() {
+        use crate::io::{EncryptedVfs, EncryptionKey};
+
+        let mem = Arc::new(MemVfs::new());
+        let enc_vfs: Arc<dyn Vfs> = Arc::new(EncryptedVfs::new(
+            mem.clone(),
+            EncryptionKey::from_raw([0x33u8; 32]),
+        ));
+        let src = Path::new("/enc_bak/live.pga");
+        let bak = Path::new("/enc_bak/full.pgbak");
+        let dst = Path::new("/enc_bak/out.pga");
+        let c = Container::create_with(enc_vfs.clone(), src, &copts()).unwrap();
+        put_tree_kv(&c, "main", b"k", b"secret");
+        let err = write_backup(enc_vfs.clone(), &c.snapshot(), bak, None, &bopts()).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "0A000");
+        // Even with an unencrypted archive VFS, an encrypted source snapshot must fail closed.
+        let err2 = write_backup(mem.clone(), &c.snapshot(), bak, None, &bopts()).unwrap_err();
+        assert_eq!(err2.sqlstate.code(), "0A000");
+        let err3 = write_archive_segment(
+            mem,
+            &c.snapshot(),
+            Path::new("/enc_bak/0001.pgarc"),
+            None,
+            1,
+            &bopts(),
+        )
+        .unwrap_err();
+        assert_eq!(err3.sqlstate.code(), "0A000");
+        let err4 = restore_from_backups(
+            enc_vfs,
+            dst,
+            bak,
+            &[],
+            &[],
+            &PrefixU64Roots::new(b"R"),
+            &ropts(None),
+        )
+        .unwrap_err();
+        assert_eq!(err4.sqlstate.code(), "0A000");
+    }
+
+    #[test]
+    fn backup_refuses_snapshot_with_unflushed_deferred_commits() {
+        let vfs = Arc::new(MemVfs::new());
+        let src = Path::new("/def_bak/live.pga");
+        let bak = Path::new("/def_bak/full.pgbak");
+        let c = Container::create_with(
+            vfs.clone(),
+            src,
+            &CreateOptions { sync: SyncMode::Full, ..CreateOptions::default() },
+        )
+        .unwrap();
+        {
+            let mut w = c.begin_write().unwrap();
+            let nr = w.put(w.directory_root(), b"k", b"deferred").unwrap().root;
+            w.set_directory_root(nr);
+            w.commit_deferred().unwrap();
+        }
+        let err = write_backup(vfs.clone(), &c.snapshot(), bak, None, &bopts()).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE);
+        c.flush_durable().unwrap();
+        let rep = write_backup(vfs, &c.snapshot(), bak, None, &bopts()).unwrap();
+        assert_eq!(rep.commit_seq, c.commit_seq().0);
     }
 }

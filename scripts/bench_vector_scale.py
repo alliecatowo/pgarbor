@@ -245,9 +245,17 @@ def find_free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def wait_for_port(host: str, port: int, timeout_s: float = 30.0) -> None:
+def wait_for_port(
+    host: str,
+    port: int,
+    timeout_s: float = 30.0,
+    proc: Optional[subprocess.Popen[bytes]] = None,
+) -> None:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            raise RuntimeError(f"server exited early with code {proc.returncode}: {stderr_out.strip()}")
         try:
             with socket.create_connection((host, port), timeout=0.5):
                 return
@@ -256,16 +264,36 @@ def wait_for_port(host: str, port: int, timeout_s: float = 30.0) -> None:
     raise TimeoutError(f"server did not listen on {host}:{port} within {timeout_s}s")
 
 
-def start_pgarbor_server(binary: str, data_dir: str, port: int) -> subprocess.Popen[bytes]:
-    env = os.environ.copy()
-    cmd = [
+def build_serve_command(binary: str, db_path: str, port: int) -> List[str]:
+    return [
         binary,
         "serve",
-        "--data-dir",
-        data_dir,
-        "--listen",
-        f"127.0.0.1:{port}",
+        db_path,
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--auth",
+        "trust",
+        "--no-registry",
     ]
+
+
+def start_pgarbor_server(binary: str, data_dir: str, port: int) -> subprocess.Popen[bytes]:
+    env = os.environ.copy()
+    db_path = os.path.join(data_dir, "bench.pga")
+    if not os.path.exists(db_path):
+        init_res = subprocess.run(
+            [binary, "init", db_path],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        if init_res.returncode != 0:
+            err = init_res.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"pgarbor init failed (exit {init_res.returncode}): {err}")
+    cmd = build_serve_command(binary, db_path, port)
     proc = subprocess.Popen(
         cmd,
         env=env,
@@ -273,10 +301,11 @@ def start_pgarbor_server(binary: str, data_dir: str, port: int) -> subprocess.Po
         stderr=subprocess.PIPE,
     )
     try:
-        wait_for_port("127.0.0.1", port, timeout_s=30.0)
+        wait_for_port("127.0.0.1", port, timeout_s=30.0, proc=proc)
     except Exception:
-        proc.terminate()
-        proc.wait(timeout=5)
+        if proc.poll() is None:
+            proc.terminate()
+            proc.wait(timeout=5)
         raise
     return proc
 
@@ -522,7 +551,22 @@ def run_self_test() -> int:
     table = format_table([sample])
     assert "recall@k" in table and "1.0000" in table
 
-    print("bench_vector_scale.py self-test: OK (6/6 checks passed)")
+    # 7. Server CLI command builder matches `pgarbor serve <db.pga> --host ... --port ... --auth trust`
+    cmd = build_serve_command("/bin/pgarbor", "/tmp/bench.pga", 55432)
+    assert cmd == [
+        "/bin/pgarbor",
+        "serve",
+        "/tmp/bench.pga",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "55432",
+        "--auth",
+        "trust",
+        "--no-registry",
+    ]
+
+    print("bench_vector_scale.py self-test: OK (7/7 checks passed)")
     return 0
 
 

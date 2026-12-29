@@ -19,9 +19,42 @@ fn quoted(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "\\'"))
 }
 
+/// Explicit allowlist of libpq connection options forwarded to `conninfo_options`
+/// (matching `postgres_fdw.rs` `SERVER_LIBPQ_OPTIONS` and `MAPPING_LIBPQ_OPTIONS`).
+const LIBPQ_CONN_OPTIONS: &[&str] = &[
+    "service", "passfile", "channel_binding", "connect_timeout", "dbname", "host", "hostaddr", "port",
+    "options", "application_name", "keepalives", "keepalives_idle", "keepalives_interval", "keepalives_count",
+    "tcp_user_timeout", "sslmode", "sslnegotiation", "sslcompression", "sslcert", "sslkey", "sslcertmode",
+    "sslrootcert", "sslcrl", "sslcrldir", "sslsni", "requirepeer", "require_auth", "min_protocol_version",
+    "max_protocol_version", "ssl_min_protocol_version", "ssl_max_protocol_version", "gssencmode", "krbsrvname",
+    "gsslib", "gssdelegation", "target_session_attrs", "load_balance_hosts",
+    "user", "password", "sslpassword",
+];
+
+fn parse_bool_option(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" | "t" | "y" | "yes" => Some(true),
+        "false" | "off" | "0" | "f" | "n" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn format_libpq_conninfo<'a>(options: impl Iterator<Item = &'a (String, String)>) -> String {
+    options
+        .filter(|(k, _)| LIBPQ_CONN_OPTIONS.contains(&k.as_str()))
+        .map(|(k, v)| format!("{k}={}", quoted(v)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+struct ServerConnInfo {
+    conninfo: String,
+    password_required: bool,
+}
+
 /// The connection string of the foreign server `name`, `None` if there is no such server (PG
 /// `get_connect_string`).
-fn server_string(cx: &ExecContext, name: &str) -> Result<Option<String>> {
+fn server_string(cx: &ExecContext, name: &str) -> Result<Option<ServerConnInfo>> {
     let env = &cx.se.env;
     let snap = env.snapshot();
     let Some(server) = snap.foreign_server_by_name(name) else { return Ok(None) };
@@ -38,14 +71,14 @@ fn server_string(cx: &ExecContext, name: &str) -> Result<Option<String>> {
         return Err(pgarbor_catalog::errors::permission_denied_for("foreign server", &server.name));
     }
     let wrapper = snap.foreign_wrapper(server.wrapper).map(|w| w.options.clone()).unwrap_or_default();
-    let options = wrapper.iter().chain(&server.options).chain(&mapping.options);
-    Ok(Some(
-        options
-            .filter(|(k, _)| k != "use_scram_passthrough")
-            .map(|(k, v)| format!("{k}={}", quoted(v)))
-            .collect::<Vec<_>>()
-            .join(" "),
-    ))
+    let password_required = mapping
+        .options
+        .iter()
+        .rfind(|(k, _)| k == "password_required")
+        .and_then(|(_, v)| parse_bool_option(v))
+        .unwrap_or(true);
+    let conninfo = format_libpq_conninfo(wrapper.iter().chain(&server.options).chain(&mapping.options));
+    Ok(Some(ServerConnInfo { conninfo, password_required }))
 }
 
 fn unable(detail: String) -> PgError {
@@ -54,7 +87,10 @@ fn unable(detail: String) -> PgError {
 
 /// Connect to what `text` names: a foreign server of this database, or a connection string.
 pub(super) fn open(cx: &ExecContext, text: &str) -> Result<Conn> {
-    let conninfo = server_string(cx, text)?.unwrap_or_else(|| text.to_string());
+    let (conninfo, password_required) = match server_string(cx, text)? {
+        Some(info) => (info.conninfo, info.password_required),
+        None => (text.to_string(), true),
+    };
     let superuser = superuser(cx)?;
     let options = pgarbor_catalog::ddl::subscription::conninfo_options(&conninfo).map_err(|e| {
         let msg = e
@@ -64,15 +100,14 @@ pub(super) fn open(cx: &ExecContext, text: &str) -> Result<Conn> {
             .trim_end();
         unable(msg.to_string())
     })?;
-    let get = |name: &str| options.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty());
+    let get = |name: &str| options.iter().rfind(|(k, _)| k == name).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty());
     // `libpqsrv_check_proxy_conninfo` holds for a superuser too.
     pgarbor_catalog::ddl::subscription::check_proxy_options(&conninfo)?;
-    if !superuser {
-        if get("password").is_none() {
-            return Err(PgError::new(SqlState(*b"2F003"), "password or GSSAPI delegated credentials required").with_detail(
-                "Non-superusers must provide a password in the connection string or send delegated GSSAPI credentials.",
-            ));
-        }
+    let require_password = !superuser && password_required;
+    if require_password && get("password").is_none() {
+        return Err(PgError::new(SqlState(*b"2F003"), "password or GSSAPI delegated credentials required").with_detail(
+            "Non-superusers must provide a password in the connection string or send delegated GSSAPI credentials.",
+        ));
     }
     if let Some(unknown) = ["service", "passfile", "hostaddr"].into_iter().find(|k| get(k).is_some()) {
         return Err(PgError::unimplemented(super::LEASE, format!("the connection option \"{unknown}\"")));
@@ -119,10 +154,50 @@ pub(super) fn open(cx: &ExecContext, text: &str) -> Result<Conn> {
         startup: ["application_name", "options"].into_iter().filter_map(|k| get(k).map(|v| (k.into(), v.into()))).collect(),
     };
     let conn = Conn::connect(&target, &|| cx.check_interrupts())?.map_err(|why| unable(why.trim_end().to_string()))?;
-    if !superuser && !conn.used_password {
+    if require_password && !conn.used_password {
         return Err(PgError::new(SqlState(*b"2F003"), "password or GSSAPI delegated credentials required")
             .with_detail("Non-superusers may only connect using credentials they provide, eg: password in connection string or delegated GSSAPI credentials")
             .with_hint("Ensure provided credentials match target server's authentication method."));
     }
     Ok(conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_libpq_conninfo_filters_non_libpq_options() {
+        let wrapper = vec![
+            ("host".into(), "wrapper-host".into()),
+            ("fetch_size".into(), "1000".into()),
+        ];
+        let server = vec![
+            ("host".into(), "server-host".into()),
+            ("port".into(), "5433".into()),
+            ("updatable".into(), "false".into()),
+            ("use_remote_estimate".into(), "true".into()),
+            ("use_scram_passthrough".into(), "true".into()),
+        ];
+        let mapping = vec![
+            ("user".into(), "alice".into()),
+            ("password_required".into(), "false".into()),
+        ];
+        let s = format_libpq_conninfo(wrapper.iter().chain(&server).chain(&mapping));
+        assert_eq!(s, "host='wrapper-host' host='server-host' port='5433' user='alice'");
+        let opts = pgarbor_catalog::ddl::subscription::conninfo_options(&s).unwrap();
+        let last_host = opts.iter().rfind(|(k, _)| k == "host").map(|(_, v)| v.as_str());
+        assert_eq!(last_host, Some("server-host"));
+    }
+
+    #[test]
+    fn parse_bool_option_matches_pg() {
+        for truthy in ["true", "TRUE", "on", "1", "t", "y", "yes"] {
+            assert_eq!(parse_bool_option(truthy), Some(true));
+        }
+        for falsy in ["false", "FALSE", "off", "0", "f", "n", "no"] {
+            assert_eq!(parse_bool_option(falsy), Some(false));
+        }
+        assert_eq!(parse_bool_option("maybe"), None);
+    }
 }

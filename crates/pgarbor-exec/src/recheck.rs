@@ -139,8 +139,11 @@ impl Recheck {
                 let made_anew = matches!(input, Recheck::Result { .. });
                 let lost = |slot: usize| !made_anew && from.get(slot).is_none_or(Option::is_none);
                 // A condition on a column that did not come up cannot be tested again.
-                if matches!(input, Recheck::Kept | Recheck::KeptRows { .. }) || (0..from.len()).any(|slot| lost(slot) && input.tests(slot)) {
-                    return if matches!(input, Recheck::KeptRows { .. }) { input } else { Recheck::Kept };
+                if matches!(input, Recheck::Kept | Recheck::KeptRows { .. } | Recheck::Unknown) {
+                    return input;
+                }
+                if (0..from.len()).any(|slot| lost(slot) && input.tests(slot)) {
+                    return Recheck::Unknown;
                 }
                 let reads_lost = |e: &BoundExpr| e.any(&mut |x| matches!(&x.kind, ExprKind::InputRef(i) if lost(*i as usize)));
                 let exprs = p.exprs.iter().map(|e| (!reads_lost(e)).then(|| e.clone())).collect();
@@ -528,7 +531,15 @@ impl Join {
             (Some(partner), inner)
         } else {
             let Some(outer) = self.outer.run(ex, kept, was_kept)? else { return Ok(None) };
-            let inner = self.inner_beside(ex, &outer, &partner, &partner)?;
+            // `partner` was just returned fresh from `lookup.plan` (which already evaluated its own quals).
+            // When `inner` has no outer params and its projected `Recheck` dropped a tested column (`Unknown`),
+            // keep `partner` instead of aborting with 40001; `self.joins(ex, &outer, &inner)` still re-checks
+            // the join condition against the new `outer` row.
+            let inner = if self.params.is_none() && matches!(self.inner, Recheck::Unknown) {
+                Some(partner)
+            } else {
+                self.inner_beside(ex, &outer, &partner, &partner)?
+            };
             (Some(outer), inner)
         };
         let (Some(outer), Some(inner)) = (outer, inner) else { return Ok(None) };
@@ -720,5 +731,41 @@ mod tests {
 
         // Without `inner_unique`, a lost non-distinct inner side cannot be looked up safely.
         assert!(Recheck::of_join(&wrap(mk_join(false)), 1).is_none());
+    }
+
+    #[test]
+    fn project_dropping_tested_qual_column_returns_unknown() {
+        let mut scan = scan_node("t", 16400, true);
+        if let NodeKind::SeqScan(ref mut s) = scan.kind {
+            s.filter = Some(BoundExpr::input_ref(0, TypeId::INT4));
+        }
+        let project = PlanNode {
+            kind: NodeKind::Project(Box::new(ProjectNode::new(
+                scan,
+                vec![BoundExpr::input_ref(1, TypeId::TID)],
+            ))),
+            out: vec![OutCol { name: "ctid".to_string(), ty: TypeId::TID }],
+            est: Default::default(),
+            vars: Vec::new(),
+            ordering: Vec::new(),
+            props: Vec::new(),
+            level: 0,
+        };
+        assert!(matches!(Recheck::of(&project), Recheck::Unknown));
+
+        // An outer Project must preserve Recheck::Unknown rather than downgrading it to Kept.
+        let outer = PlanNode {
+            kind: NodeKind::Project(Box::new(ProjectNode::new(
+                project,
+                vec![BoundExpr::input_ref(0, TypeId::TID)],
+            ))),
+            out: vec![OutCol { name: "ctid".to_string(), ty: TypeId::TID }],
+            est: Default::default(),
+            vars: Vec::new(),
+            ordering: Vec::new(),
+            props: Vec::new(),
+            level: 0,
+        };
+        assert!(matches!(Recheck::of(&outer), Recheck::Unknown));
     }
 }

@@ -357,7 +357,9 @@ impl Overlay {
     }
 
     /// Insert/replace (`Some(value)` entry), logging the previous entry when `logging`; keep `bytes`.
+    /// Clears any prior `put_private` marker so a normal write to the same key is committed.
     pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.private.remove(key);
         self.preserve(key, false);
         let prev = self.write_entry(key, Some(value.to_vec()));
         if self.logging {
@@ -369,8 +371,9 @@ impl Overlay {
     /// `put` for a key no transaction ever commits: what this transaction still has to find although the
     /// committed data has moved on.
     pub fn put_private(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        self.put(key, value)?;
         self.private.insert(key.to_vec());
-        self.put(key, value)
+        Ok(())
     }
 
     /// Whether a commit leaves `key` out ([`Overlay::put_private`]).
@@ -540,6 +543,16 @@ impl Overlay {
 
     /// Forget every write. Open read views keep what they saw.
     pub(crate) fn forget_all(&mut self) {
+        if !self.views.is_empty() && !self.sorted_runs.is_empty() {
+            let run_keys: Vec<Vec<u8>> = self
+                .sorted_runs
+                .iter()
+                .flat_map(|run| (0..run.len()).map(|i| run.key_at(i).to_vec()))
+                .collect();
+            for key in run_keys {
+                self.preserve(&key, true);
+            }
+        }
         let keys: Vec<Vec<u8>> = self.map.keys().cloned().collect();
         for key in keys {
             self.preserve(&key, true);
@@ -633,6 +646,16 @@ impl Overlay {
     /// Drop everything (rollback).
     pub fn clear(&mut self) {
         if !self.views.is_empty() {
+            if !self.sorted_runs.is_empty() {
+                let run_keys: Vec<Vec<u8>> = self
+                    .sorted_runs
+                    .iter()
+                    .flat_map(|run| (0..run.len()).map(|i| run.key_at(i).to_vec()))
+                    .collect();
+                for key in run_keys {
+                    self.preserve(&key, true);
+                }
+            }
             let keys: Vec<Vec<u8>> = self.map.keys().cloned().collect();
             for key in keys {
                 self.preserve(&key, true);
@@ -1465,5 +1488,32 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert!(o.is_empty());
         assert_eq!(o.bytes(), 0);
+    }
+
+    #[test]
+    fn normal_put_clears_private_marker_and_clear_preserves_sorted_runs_for_views() {
+        let mut o = Overlay::new();
+        o.set_logging(true).unwrap();
+        let m0 = o.mark();
+        o.put_private(b"k", b"priv").unwrap();
+        assert!(o.is_private(b"k"));
+        o.rollback_to(m0).unwrap();
+        o.put(b"k", b"pub").unwrap();
+        assert!(!o.is_private(b"k"));
+        assert_eq!(o.committed_entries().get(&b"k"[..]), Some(&Some(b"pub".to_vec())));
+
+        let mut o2 = Overlay::new();
+        o2.put_sorted_fresh(vec![(b"r1".to_vec(), b"v1".to_vec())]).unwrap();
+        let v = o2.open_view();
+        o2.forget_all();
+        assert!(o2.sorted_runs().is_empty());
+        assert_eq!(o2.view_get(&v, b"r1"), Some(Some(b"v1".to_vec())));
+
+        let mut o3 = Overlay::new();
+        o3.put_sorted_fresh(vec![(b"r2".to_vec(), b"v2".to_vec())]).unwrap();
+        let v3 = o3.open_view();
+        o3.clear();
+        assert!(o3.sorted_runs().is_empty());
+        assert_eq!(o3.view_get(&v3, b"r2"), Some(Some(b"v2".to_vec())));
     }
 }

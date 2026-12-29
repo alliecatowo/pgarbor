@@ -254,15 +254,31 @@ struct Output {
     io: IoCounts,
 }
 
+/// RAII guard that signals all parallel participants and shared hash tables to abort
+/// unless disarmed after normal completion or successful worker spawn.
+struct AbortGuard<'a, 'b> {
+    leader: &'a Leader<'b>,
+    armed: bool,
+}
+
+impl Drop for AbortGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.leader.stop.store(true, Ordering::Release);
+            for (_, hash) in &self.leader.hashes {
+                hash.abort();
+            }
+        }
+    }
+}
+
 /// One participant's run, and whether it gave up because another had failed.
 fn participate(leader: &Leader, worker: bool) -> (Result<Output>, bool) {
     let stopped = Cell::new(false);
+    let mut guard = AbortGuard { leader, armed: true };
     let output = run_plan(leader, &stopped, worker);
-    if output.is_err() {
-        leader.stop.store(true, Ordering::Relaxed);
-        for (_, hash) in &leader.hashes {
-            hash.abort();
-        }
+    if output.is_ok() {
+        guard.armed = false;
     }
     (output, stopped.get())
 }
@@ -367,6 +383,7 @@ impl Drop for Workers {
 #[cfg(not(target_family = "wasm"))]
 fn run_participants(leader: &Leader, launched: usize, lead: bool) -> Result<Vec<Output>> {
     std::thread::scope(|scope| {
+        let mut spawn_guard = AbortGuard { leader, armed: true };
         let mut threads = Vec::with_capacity(launched);
         for i in 0..launched {
             let thread = std::thread::Builder::new()
@@ -384,6 +401,8 @@ fn run_participants(leader: &Leader, launched: usize, lead: bool) -> Result<Vec<
                 .map_err(|e| PgError::internal(format!("could not start a parallel worker: {e}")))?;
             threads.push(thread);
         }
+        // All workers spawned; individual failures or panics are handled by `participate`.
+        spawn_guard.armed = false;
         let mut outputs = Vec::with_capacity(launched + 1);
         if lead {
             outputs.push(participate(leader, false));

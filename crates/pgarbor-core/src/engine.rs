@@ -317,6 +317,10 @@ pub struct Engine {
     /// While false, `reclaim_punch` refuses to punch holes, so `branch_head()` avoids the global
     /// `reclaim.gate` mutex, per-call `fstat()`, and `RootPinGuard` allocation.
     has_history_reclaim: AtomicBool,
+    /// Commit-seq fence (`enable_seq + 1`) protecting snapshots opened before
+    /// `has_history_reclaim` flipped `false -> true`. `0` means no unpinned pre-reclaim snapshots
+    /// can exist; `u64::MAX` means the fence is still being recorded (fail closed).
+    pre_reclaim_cutoff: AtomicU64,
     /// Per-session `synchronous_commit` mode (defaults to `On` when absent).
     has_session_sync_override: AtomicBool,
     session_sync_commit: std::sync::RwLock<std::collections::HashMap<SessionId, crate::durability::SynchronousCommit>>,
@@ -330,6 +334,9 @@ pub struct Engine {
     logical_change_log: crate::logical_changes::LogicalChangeLog,
     logical_slots: crate::logical_slots::LogicalSlotManager,
     logical_pending: std::sync::Mutex<std::collections::HashMap<u64, PendingLogicalTxn>>,
+    /// Serializes `flush_logical_committed` so `commit_seq` assignment and `LogicalChangeLog::append`
+    /// always occur in strictly non-decreasing commit order across concurrent callers.
+    logical_flush_mu: std::sync::Mutex<()>,
     logical_wake: LogicalWake,
     checkpointer: Checkpointer,
     pub(crate) closed: AtomicBool,
@@ -338,6 +345,10 @@ pub struct Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.checkpointer.stop();
+        // Flush already-committed deferred writes on drop. Do NOT call `sequences.flush_all()`
+        // here: dropping without `close()` models an unclean shutdown, where persisted sequence
+        // ceilings must stay intact so reopened instances skip forward instead of reissuing values.
+        let _ = self.container.flush_durable();
     }
 }
 
@@ -381,6 +392,7 @@ impl Engine {
             group_commit: crate::group_commit::GroupCommit::new(),
             reclaim: pgarbor_storage::gc::ReclaimCoordinator::new(),
             has_history_reclaim: AtomicBool::new(has_history_reclaim),
+            pre_reclaim_cutoff: AtomicU64::new(if has_history_reclaim { 0 } else { u64::MAX }),
             has_session_sync_override: AtomicBool::new(false),
             session_sync_commit: std::sync::RwLock::new(std::collections::HashMap::new()),
             branch_cache: std::sync::RwLock::new(None),
@@ -389,6 +401,7 @@ impl Engine {
             logical_change_log: crate::logical_changes::LogicalChangeLog::new(),
             logical_slots: crate::logical_slots::LogicalSlotManager::new(),
             logical_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
+            logical_flush_mu: std::sync::Mutex::new(()),
             logical_wake: LogicalWake::default(),
             checkpointer: Checkpointer::new(),
             closed: AtomicBool::new(false),
@@ -560,7 +573,7 @@ impl Engine {
             self.last_flushed_checkpoint.store(cur, Ordering::Release);
         }
         if self.has_logical_slots() {
-            self.flush_logical_committed();
+            self.flush_logical_committed_checked()?;
         }
         Ok(())
     }
@@ -671,15 +684,20 @@ impl Engine {
     /// Seal and append all buffered logical transactions that have durably committed,
     /// and discard any that rolled back. Safe to call repeatedly (idempotent).
     pub fn flush_logical_committed(&self) {
+        let _ = self.flush_logical_committed_checked();
+    }
+
+    pub(crate) fn flush_logical_committed_checked(&self) -> Result<()> {
+        let _flush_guard = self.logical_flush_mu.lock().unwrap_or_else(|e| e.into_inner());
         let mut ready: Vec<PendingLogicalTxn> = Vec::new();
         {
             let mut pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
             if pending.is_empty() {
-                return;
+                return Ok(());
             }
             let sessions = self.sessions.sessions.read().unwrap_or_else(|e| e.into_inner());
             let mut aborted_xids = Vec::new();
-            let mut committed_xids = Vec::new();
+            let mut candidate_xids = Vec::new();
             for (&xid, entry) in pending.iter() {
                 if self.aborted.contains(xid) {
                     aborted_xids.push(xid);
@@ -689,11 +707,23 @@ impl Engine {
                             == Some(TxnId(entry.xid))
                     });
                     if !still_active {
-                        committed_xids.push(xid);
+                        candidate_xids.push(xid);
                     }
                 }
             }
             drop(sessions);
+            // Exclude prepared transactions until `COMMIT PREPARED` removes them from `prepared`.
+            // Checking `prepared` AFTER releasing `sessions` closes the prepare handoff window
+            // (`prepare_two_phase` inserts into `prepared` before clearing `backend_xid`).
+            let prepared_xids: std::collections::HashSet<u64> = if self.prepared.has_any() {
+                self.prepared_transactions().into_iter().map(|p| p.xid).collect()
+            } else {
+                std::collections::HashSet::new()
+            };
+            let mut committed_xids: Vec<u64> = candidate_xids
+                .into_iter()
+                .filter(|xid| !prepared_xids.contains(xid))
+                .collect();
             for xid in aborted_xids {
                 pending.remove(&xid);
             }
@@ -705,20 +735,30 @@ impl Engine {
             }
         }
         if ready.is_empty() {
-            return;
+            return Ok(());
         }
         let commit_seq = self.container.commit_seq();
         let commit_time_us = crate::logical_changes::unix_ms_to_pg_us(now_unix_ms());
         let mut appended = false;
+        let mut first_err: Option<PgError> = None;
         for entry in ready {
-            if let Some(record) = entry.recorder.finish_commit(commit_seq, commit_time_us)
-                && self.logical_change_log.append(record).is_ok()
-            {
-                appended = true;
+            if let Some(record) = entry.recorder.finish_commit(commit_seq, commit_time_us) {
+                match self.logical_change_log.append(record) {
+                    Ok(_) => appended = true,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
             }
         }
         if appended {
             self.logical_wake.notify_all();
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -842,12 +882,37 @@ impl Engine {
     }
 
     /// Latest committed head of one database of a branch (module docs).
+    fn enable_history_reclaim(&self) {
+        if !self.has_history_reclaim.swap(true, Ordering::SeqCst) {
+            let cutoff = self.container.commit_seq().0.saturating_add(1);
+            self.pre_reclaim_cutoff.store(cutoff, Ordering::SeqCst);
+        }
+    }
+
+    fn has_active_pre_reclaim_snapshot(&self) -> bool {
+        let cutoff = self.pre_reclaim_cutoff.load(Ordering::SeqCst);
+        if cutoff == 0 {
+            return false;
+        }
+        if cutoff == u64::MAX {
+            // Concurrent `enable_history_reclaim` has flipped the flag but not stored `cutoff` yet.
+            return self.container.pins().oldest().is_some();
+        }
+        if self.container.pins().oldest().is_some_and(|oldest| oldest.0 < cutoff) {
+            return true;
+        }
+        // All pre-reclaim snapshots have exited; drop the fence so future snapshots at `cutoff - 1`
+        // (with RootPinGuards) do not spuriously skip reclaim.
+        let _ = self.pre_reclaim_cutoff.compare_exchange(cutoff, 0, Ordering::SeqCst, Ordering::SeqCst);
+        false
+    }
+
     /// When `FEATURE_HISTORY_RECLAIM` is active (or any reclaim operation has started), atomically
     /// reads the snapshot and pins its `PageId` roots under
     /// [`pgarbor_storage::gc::ReclaimCoordinator`] (C1). While hole punching is impossible,
     /// skips the global `reclaim.gate` mutex, `fstat()`, and root-pin allocation.
     pub fn branch_head(&self, branch: &BranchId, database: Oid) -> Result<BranchHead> {
-        if !self.has_history_reclaim.load(Ordering::Acquire) {
+        if !self.has_history_reclaim.load(Ordering::SeqCst) {
             let snapshot = self.container.snapshot();
             return self.branch_head_on(snapshot, branch, database);
         }
@@ -856,12 +921,12 @@ impl Engine {
 
     /// [`Engine::branch_head`] reusing an already-acquired `Snapshot` when reclaim pinning is inactive.
     pub(crate) fn branch_head_on(&self, snapshot: Snapshot, branch: &BranchId, database: Oid) -> Result<BranchHead> {
-        if !self.has_history_reclaim.load(Ordering::Acquire) {
+        if !self.has_history_reclaim.load(Ordering::SeqCst) {
             let has_flag = (snapshot.superblock().feature_flags
                 & pgarbor_storage::format::FEATURE_HISTORY_RECLAIM)
                 != 0;
             if has_flag {
-                self.has_history_reclaim.store(true, Ordering::Release);
+                self.enable_history_reclaim();
             } else {
                 let record = self.load_branch_record_cached(&snapshot, branch)?;
                 if !record.is_active() {
@@ -875,7 +940,7 @@ impl Engine {
                     Some(shared_root) if database != SHARED_DATABASE_OID => Some(snapshot.tree(shared_root)?),
                     _ => None,
                 };
-                if !self.has_history_reclaim.load(Ordering::Acquire) {
+                if !self.has_history_reclaim.load(Ordering::SeqCst) {
                     return Ok(BranchHead { snapshot, record, tree, shared, pin: None });
                 }
             }
@@ -1145,7 +1210,7 @@ impl Engine {
                 ident.dev = dev;
                 ident.ino = ino;
             }
-            let _ = self.branches.write(|dir, _| directory::store_file_identity(dir, &ident));
+            self.branches.write(|dir, _| directory::store_file_identity(dir, &ident))?;
         }
         Ok(report)
     }
@@ -1182,7 +1247,7 @@ impl Engine {
     /// Atomically snapshot a branch's current head into the `(branch, commit_seq)` history index,
     /// marking the file with `FEATURE_HISTORY_RECLAIM`.
     pub fn record_history_entry(&self, branch: &BranchId, clock_us: u64) -> Result<history::HistoryEntry> {
-        self.has_history_reclaim.store(true, Ordering::Release);
+        self.enable_history_reclaim();
         let mut w = self.container.begin_write()?;
         let commit_seq = w.commit_seq();
         let dir = w.directory_root();
@@ -1218,7 +1283,7 @@ impl Engine {
         target: &history::HistoryTarget,
         opts: &CreateOptions,
     ) -> Result<(BranchRecord, history::HistoryEntry)> {
-        self.has_history_reclaim.store(true, Ordering::Release);
+        self.enable_history_reclaim();
         let mut w = self.container.begin_write()?;
         let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
         let dir = w.directory_root();
@@ -1243,13 +1308,15 @@ impl Engine {
         admin: &BranchAdminOptions,
         clock_us: u64,
     ) -> Result<(ResetReport, history::HistoryEntry)> {
-        self.has_history_reclaim.store(true, Ordering::Release);
+        self.enable_history_reclaim();
         let rec = self.branches.get(branch)?;
         let others = self.check_branch_idle(&rec, admin)?;
         let by_id = BranchRef::Id(rec.id);
         let mut seqs = self.sequences.lock_entries();
         let mut w = self.container.begin_write()?;
         let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
+        // Flush pending sequence state into the branch head before recording a recovery snapshot.
+        SequenceStore::flush_branch(&seqs, &mut w, &ctx, &rec.id)?;
         let dir = w.directory_root();
         let (res, new_dir) = {
             let mut t = w.tree(dir);
@@ -1293,7 +1360,7 @@ impl Engine {
 
     /// Run mark-and-sweep reclaim in report-only mode and verify candidates against `doctor`.
     pub fn reclaim_report(&self, now_us: u64) -> Result<pgarbor_storage::gc::ReclaimReport> {
-        self.has_history_reclaim.store(true, Ordering::Release);
+        self.enable_history_reclaim();
         let page_generation = directory::file_identity(&self.container.snapshot().directory())?
             .map_or(0, |r| r.page_generation);
         let cfg = pgarbor_storage::gc::ReclaimConfig {
@@ -1313,7 +1380,25 @@ impl Engine {
     /// Run mark-and-sweep reclaim in punch mode (enforces 10-min grace, file identity, page
     /// generation, `FEATURE_HISTORY_RECLAIM`, and mutual exclusion with `compact`).
     pub fn reclaim_punch(&self, now_us: u64) -> Result<pgarbor_storage::gc::ReclaimReport> {
-        self.has_history_reclaim.store(true, Ordering::Release);
+        self.enable_history_reclaim();
+        if self.has_active_pre_reclaim_snapshot() {
+            let sb = self.container.superblock();
+            return Ok(pgarbor_storage::gc::ReclaimReport {
+                mode: pgarbor_storage::gc::ReclaimMode::Punch,
+                commit_seq: sb.commit_seq,
+                page_count: sb.page_count,
+                reachable_pages: 0,
+                candidate_pages: 0,
+                punched_pages: 0,
+                punched_bytes: 0,
+                grace_remaining_us: 0,
+                punch_supported: true,
+                skipped_reason: Some("pre-reclaim snapshot still active".to_string()),
+                doctor_comparison: None,
+                apparent_size_bytes: 0,
+                apparent_size_warning: None,
+            });
+        }
         let page_generation = directory::file_identity(&self.container.snapshot().directory())?
             .map_or(0, |r| r.page_generation);
         let cfg = pgarbor_storage::gc::ReclaimConfig {
@@ -1751,5 +1836,68 @@ mod tests {
         assert!(!e.has_session_sync_override.load(Ordering::Acquire));
         assert_eq!(e.session_synchronous_commit(s.id()), crate::durability::SynchronousCommit::On);
         assert!(e.flush_checkpoint_if_needed().is_ok());
+    }
+
+    #[test]
+    fn pre_reclaim_snapshot_blocks_reclaim_punch_until_dropped() {
+        let e = engine();
+        let main = e.branches().get(&BranchRef::name("main")).unwrap();
+        let head = e.branch_head(&main.id, DB).unwrap();
+        assert!(head.pin.is_none());
+
+        let skipped = e.reclaim_punch(1_000_000).unwrap();
+        assert_eq!(skipped.skipped_reason.as_deref(), Some("pre-reclaim snapshot still active"));
+
+        drop(head);
+        assert!(!e.has_active_pre_reclaim_snapshot());
+    }
+
+    #[test]
+    fn flush_logical_committed_excludes_prepared_xids() {
+        let e = engine();
+        let main = e.branches().get(&BranchRef::name("main")).unwrap();
+        let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut slot_opts = crate::logical_slots::CreateSlotOptions::new("s1", "pgoutput");
+        slot_opts.temporary = true;
+        slot_opts.two_phase = true;
+        slot_opts.export_snapshot = false;
+        e.logical_slots()
+            .create_slot_with_snapshot(&e, &s, &slot_opts, e.logical_change_log(), Some(std::time::Duration::from_secs(1)))
+            .unwrap();
+
+        let mut txn = e.begin(&s, &TxnOptions::default()).unwrap();
+        txn.begin_statement().unwrap();
+        txn.kv("INSERT").put(b"k", b"v").unwrap();
+        let xid = txn.request_xid().0;
+        e.record_logical_change(
+            s.id(),
+            main.id,
+            DB,
+            xid,
+            None,
+            crate::logical_changes::LogicalChangeKind::Message {
+                transactional: true,
+                prefix: "p".into(),
+                content: b"hello".to_vec(),
+            },
+        );
+        txn.prepare_two_phase("g_log", 10, 4).unwrap();
+
+        e.flush_logical_committed();
+        assert!(
+            e.logical_change_log()
+                .commits_since(main.id, DB, 0, crate::logical_changes::OriginFilter::Any)
+                .is_empty(),
+            "prepared txn must not be flushed to logical log before COMMIT PREPARED"
+        );
+
+        e.finish_prepared("g_log", true).unwrap();
+        e.flush_logical_committed();
+        assert_eq!(
+            e.logical_change_log()
+                .commits_since(main.id, DB, 0, crate::logical_changes::OriginFilter::Any)
+                .len(),
+            1
+        );
     }
 }

@@ -187,6 +187,20 @@ pub fn method_of(env: &CatalogEnv, am: Oid) -> Option<IndexMethod> {
     })
 }
 
+/// Whether `am` is a user index access method backed by the `bloom` extension's `blhandler`.
+///
+/// Kept separate from [`method_of`] because `bloom` is not a core [`IndexMethod`] variant:
+/// mapping it to `Hash` would misreport `amcanmulticol`/`amvalidate` and silently execute as a
+/// hash index instead of returning `0A000` on `CREATE INDEX ... USING bloom`.
+pub fn is_bloom_am(env: &CatalogEnv, am: Oid) -> bool {
+    let Some(user) = env.snapshot().user_access_methods().into_iter().find(|a| a.oid == am && a.index) else {
+        return false;
+    };
+    env.internal_symbol(user.handler)
+        .or_else(|| env.snapshot().function(user.handler).map(|f| f.body.as_str()))
+        == Some("blhandler")
+}
+
 /// Which `pgvector` index access method `am` represents, if any.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VectorAm {

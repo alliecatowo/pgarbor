@@ -495,6 +495,7 @@ impl Inner {
         holding.any(|r| !r.is_point())
             || !self.xacts.iter().any(|(oid, x)| {
                 *oid != writer
+                    && x.scope == reader.scope
                     && x.status == Status::Committed
                     && x.commit_lo >= reader.snap_seq
                     && x.writes.contains(key)
@@ -1191,5 +1192,28 @@ mod siread_holder_tests {
         t.lock().finish(TxnId(1), false, 0);
         let left = t.siread_holders();
         assert_eq!(left.iter().map(|h| h.txn).collect::<Vec<_>>(), vec![TxnId(2)]);
+    }
+
+    #[test]
+    fn read_replaced_ignores_commits_in_other_scopes() {
+        let mut inner = Inner::default();
+        let sc_a: Scope = (BranchId([1; 16]), 5);
+        let sc_b: Scope = (BranchId([2; 16]), 5);
+        let key = row_key(16384, 1);
+
+        // Reader T1 in branch A reads `key` at snapshot 1.
+        inner.register(TxnId(1), sc_a, 1, false, SessionId(1));
+        inner.read(TxnId(1), KeyRange { lo: Bound::Included(key.clone()), hi: Bound::Included(key.clone()) }, 1).unwrap();
+
+        // Writer T2 in branch B writes the exact same raw key bytes and commits at seq 2.
+        inner.register(TxnId(2), sc_b, 1, false, SessionId(2));
+        inner.write(TxnId(2), &key).unwrap();
+        inner.finish(TxnId(2), true, 2);
+
+        // Writer T3 in branch A writes `key` — branch B's commit MUST NOT suppress the conflict!
+        inner.register(TxnId(3), sc_a, 1, false, SessionId(3));
+        inner.write(TxnId(3), &key).unwrap();
+        assert!(inner.xacts[&TxnId(1)].outs.contains(&TxnId(3)));
+        assert!(inner.xacts[&TxnId(3)].ins.contains(&TxnId(1)));
     }
 }

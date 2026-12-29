@@ -82,15 +82,20 @@ fn b64url_val(b: u8) -> Option<u8> {
         b'A'..=b'Z' => Some(b - b'A'),
         b'a'..=b'z' => Some(b - b'a' + 26),
         b'0'..=b'9' => Some(b - b'0' + 52),
-        b'-' | b'+' => Some(62),
-        b'_' | b'/' => Some(63),
+        b'-' => Some(62),
+        b'_' => Some(63),
         _ => None,
     }
 }
 
 /// Decode RFC 4648 base64url (with or without `=` padding).
+/// Rejects standard base64 `+`/`/`, malformed padding, and non-zero trailing padding bits.
 pub fn base64url_decode(input: &str) -> Result<Vec<u8>> {
     let trimmed = input.trim_end_matches('=');
+    let pad_len = input.len() - trimmed.len();
+    if pad_len > 2 || (pad_len > 0 && input.len() % 4 != 0) {
+        return Err(invalid_text("invalid base64url padding"));
+    }
     let bytes = trimmed.as_bytes();
     if bytes.len() % 4 == 1 {
         return Err(invalid_text("invalid base64url encoding length"));
@@ -112,6 +117,9 @@ pub fn base64url_decode(input: &str) -> Result<Vec<u8>> {
         2 => {
             let a = b64url_val(rem[0]).ok_or_else(|| invalid_text("invalid base64url character"))?;
             let b = b64url_val(rem[1]).ok_or_else(|| invalid_text("invalid base64url character"))?;
+            if (b & 0x0f) != 0 {
+                return Err(invalid_text("invalid base64url trailing padding bits"));
+            }
             let n = (u32::from(a) << 18) | (u32::from(b) << 12);
             out.push(((n >> 16) & 0xff) as u8);
         }
@@ -119,6 +127,9 @@ pub fn base64url_decode(input: &str) -> Result<Vec<u8>> {
             let a = b64url_val(rem[0]).ok_or_else(|| invalid_text("invalid base64url character"))?;
             let b = b64url_val(rem[1]).ok_or_else(|| invalid_text("invalid base64url character"))?;
             let c = b64url_val(rem[2]).ok_or_else(|| invalid_text("invalid base64url character"))?;
+            if (c & 0x03) != 0 {
+                return Err(invalid_text("invalid base64url trailing padding bits"));
+            }
             let n = (u32::from(a) << 18) | (u32::from(b) << 12) | (u32::from(c) << 6);
             out.push(((n >> 16) & 0xff) as u8);
             out.push(((n >> 8) & 0xff) as u8);
@@ -254,10 +265,7 @@ fn pgjwt_verify(token: &str, secret: &str, algorithm: &str) -> Result<(String, S
     let signables = format!("{header_b64}.{payload_b64}");
     let expected = pgjwt_algorithm_sign(&signables, secret, alg.as_str())?;
     let sig_matches = ct_eq(sig_b64.as_bytes(), expected.as_bytes());
-    let alg_matches = header_val
-        .get("alg")
-        .and_then(|v| v.as_str())
-        .is_none_or(|a| a == alg.as_str());
+    let alg_matches = header_val.get("alg").and_then(|v| v.as_str()) == Some(alg.as_str());
     Ok((header_str, payload_str, sig_matches && alg_matches))
 }
 
@@ -288,14 +296,10 @@ fn derive_vault_subkeys(master_key: &[u8], key_id: &[u8; 16]) -> Result<([u8; 32
 
 fn aes256_ctr_apply(key: &[u8; 32], nonce: &[u8; 16], data: &mut [u8]) {
     let cipher = Aes256::new(GenericArray::from_slice(key));
-    let mut base_ctr = [0u8; 8];
-    base_ctr.copy_from_slice(&nonce[8..16]);
-    let start_counter = u64::from_be_bytes(base_ctr);
-    let mut block_idx = 0u64;
+    let start_counter = u128::from_be_bytes(*nonce);
+    let mut block_idx = 0u128;
     for chunk in data.chunks_mut(16) {
-        let mut ctr_block = [0u8; 16];
-        ctr_block[..8].copy_from_slice(&nonce[..8]);
-        ctr_block[8..16].copy_from_slice(&start_counter.wrapping_add(block_idx).to_be_bytes());
+        let mut ctr_block = start_counter.wrapping_add(block_idx).to_be_bytes();
         let ga = GenericArray::from_mut_slice(&mut ctr_block);
         cipher.encrypt_block(ga);
         for (dst, &ks) in chunk.iter_mut().zip(ctr_block.iter()) {
@@ -780,6 +784,55 @@ mod tests {
         tampered[20] ^= 0x01;
         assert!(vault_decrypt(&tampered, &key_id, &master).is_err());
         assert!(vault_decrypt(&blob1, &[8u8; 16], &master).is_err());
+    }
+
+    #[test]
+    fn pgjwt_requires_alg_claim() {
+        let secret = "super-secret-key";
+        let payload_b64 = base64url_encode(br#"{"sub":"u1"}"#);
+        for hdr in [r#"{}"#, r#"{"alg":null}"#, r#"{"alg":123}"#, r#"{"alg":"HS512"}"#, r#"{"alg":"none"}"#] {
+            let hdr_b64 = base64url_encode(hdr.as_bytes());
+            let signables = format!("{hdr_b64}.{payload_b64}");
+            let sig = pgjwt_algorithm_sign(&signables, secret, "HS256").expect("sign");
+            let tok = format!("{signables}.{sig}");
+            let (_, _, valid) = pgjwt_verify(&tok, secret, "HS256").expect("verify");
+            assert!(!valid, "header {hdr} must be rejected");
+        }
+    }
+
+    #[test]
+    fn base64url_decode_strict() {
+        assert_eq!(base64url_decode("AQ").expect("valid 2-char"), vec![1]);
+        assert_eq!(base64url_decode("AQ==").expect("valid padded"), vec![1]);
+        assert_eq!(base64url_decode("AQI").expect("valid 3-char"), vec![1, 2]);
+        assert_eq!(base64url_decode("AQI=").expect("valid 3-char padded"), vec![1, 2]);
+        // Non-zero trailing padding bits must be rejected.
+        assert!(base64url_decode("AR").is_err());
+        assert!(base64url_decode("AQJ").is_err());
+        // Standard base64 '+' and '/' must be rejected (no mixing).
+        assert!(base64url_decode("ab+c").is_err());
+        assert!(base64url_decode("ab/c").is_err());
+        // Malformed padding must be rejected.
+        assert!(base64url_decode("AQ=").is_err());
+        assert!(base64url_decode("AQ===").is_err());
+    }
+
+    #[test]
+    fn aes256_ctr_carries_across_full_128_bit_nonce() {
+        let key = [0x11u8; 32];
+        // Low 64 bits all 1s: block 1 must carry into byte 7 (not wrap within bytes 8..16).
+        let nonce_hi0 = [0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        let nonce_hi1 = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut buf0 = [0u8; 32];
+        aes256_ctr_apply(&key, &nonce_hi0, &mut buf0);
+        let mut buf1 = [0u8; 16];
+        aes256_ctr_apply(&key, &nonce_hi1, &mut buf1);
+        assert_eq!(&buf0[16..32], &buf1[..], "second block keystream must match incremented 128-bit nonce");
+        // And must differ from wrapping only the low 64 bits to 0.
+        let nonce_wrap = [0u8; 16];
+        let mut buf_wrap = [0u8; 16];
+        aes256_ctr_apply(&key, &nonce_wrap, &mut buf_wrap);
+        assert_ne!(&buf0[16..32], &buf_wrap[..]);
     }
 
     #[test]

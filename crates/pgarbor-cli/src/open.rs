@@ -124,9 +124,29 @@ pub fn load_encryption_key(key_env: Option<&str>, key_file: Option<&Path>) -> Cl
             result.map(Some)
         }
         (None, Some(path)) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(path)
+                    .map_err(|e| CliError::io(&format!("could not inspect key file \"{}\"", path.display()), &e))?
+                    .permissions()
+                    .mode();
+                if mode & 0o077 != 0 {
+                    return Err(CliError::usage(format!(
+                        "key file \"{}\" has overly permissive mode {:o}; expected permissions with no group/other access (chmod 600)",
+                        path.display(),
+                        mode & 0o777
+                    )));
+                }
+            }
             let mut bytes = std::fs::read(path)
                 .map_err(|e| CliError::io(&format!("could not read key file \"{}\"", path.display()), &e))?;
-            if bytes.len() == ENCRYPTION_KEY_LEN {
+            // Check explicit text prefixes BEFORE the raw 32-byte branch so a 32-byte
+            // `passphrase:...` or `hex:...` file is never misparsed as raw key bytes.
+            if bytes.len() == ENCRYPTION_KEY_LEN
+                && !bytes.starts_with(b"passphrase:")
+                && !bytes.starts_with(b"hex:")
+            {
                 let mut raw = [0u8; ENCRYPTION_KEY_LEN];
                 raw.copy_from_slice(&bytes);
                 zeroize_bytes(&mut bytes);
@@ -353,15 +373,28 @@ mod tests {
         (exit, out.text(), err.text())
     }
 
+    fn write_secret_file(path: &Path, contents: impl AsRef<[u8]>) {
+        std::fs::write(path, contents).expect("write key file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod 600");
+        }
+    }
+
     #[test]
     fn key_loading_rejects_both_flags_and_parses_formats() {
         let dir = tempfile::tempdir().expect("tempdir");
         let raw_path = dir.path().join("raw.key");
         let hex_path = dir.path().join("hex.key");
         let pp_path = dir.path().join("pp.key");
-        std::fs::write(&raw_path, [0x42u8; 32]).expect("write raw");
-        std::fs::write(&hex_path, format!("hex:{}\n", "42".repeat(32))).expect("write hex");
-        std::fs::write(&pp_path, "passphrase:correct horse battery staple\n").expect("write pp");
+        let pp32_path = dir.path().join("pp32.key");
+        write_secret_file(&raw_path, [0x42u8; 32]);
+        write_secret_file(&hex_path, format!("hex:{}\n", "42".repeat(32)));
+        write_secret_file(&pp_path, "passphrase:correct horse battery staple\n");
+        let pp32_text = "passphrase:twentyonecharsecret!!";
+        assert_eq!(pp32_text.len(), ENCRYPTION_KEY_LEN);
+        write_secret_file(&pp32_path, pp32_text);
 
         let k_raw = load_encryption_key(None, Some(&raw_path)).expect("load raw").expect("some");
         let k_hex = load_encryption_key(None, Some(&hex_path)).expect("load hex").expect("some");
@@ -369,6 +402,19 @@ mod tests {
 
         let k_pp = load_encryption_key(None, Some(&pp_path)).expect("load pp").expect("some");
         assert_ne!(k_pp.as_bytes(), k_raw.as_bytes());
+
+        let k_pp32 = load_encryption_key(None, Some(&pp32_path)).expect("load pp32").expect("some");
+        assert_ne!(k_pp32.as_bytes(), pp32_text.as_bytes(), "32-byte passphrase must run KDF, not raw bytes");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let open_path = dir.path().join("open.key");
+            std::fs::write(&open_path, [0x42u8; 32]).expect("write open key");
+            std::fs::set_permissions(&open_path, std::fs::Permissions::from_mode(0o644)).expect("chmod 644");
+            let err = load_encryption_key(None, Some(&open_path)).expect_err("world-readable key must fail");
+            assert_eq!(err.exit, crate::exit::Exit::USAGE);
+        }
 
         let err = load_encryption_key(Some("IGNORED_VAR"), Some(&raw_path)).expect_err("both flags");
         assert_eq!(err.exit, crate::exit::Exit::USAGE);
@@ -380,8 +426,8 @@ mod tests {
         let db = dir.path().join("secret.pga");
         let key_file = dir.path().join("master.key");
         let wrong_key_file = dir.path().join("wrong.key");
-        std::fs::write(&key_file, format!("{}\n", "ab".repeat(32))).expect("write key");
-        std::fs::write(&wrong_key_file, format!("{}\n", "cd".repeat(32))).expect("write wrong key");
+        write_secret_file(&key_file, format!("{}\n", "ab".repeat(32)));
+        write_secret_file(&wrong_key_file, format!("{}\n", "cd".repeat(32)));
 
         let db_s = db.to_str().expect("utf8");
         let key_s = key_file.to_str().expect("utf8");

@@ -281,6 +281,27 @@ pub fn run_walsender(
     let branch_id = resolve_branch_id(&shared.db, branch_ref)
         .ok_or_else(|| WireError::Pg(PgError::new(SqlState::UNDEFINED_OBJECT, "branch does not exist")))?;
     let db_oid = resolve_database_oid(&shared.db, branch_id, session.database_name());
+    let has_repl_priv = shared
+        .db
+        .engine()
+        .branch_head(&branch_id, POSTGRES_DB_OID)
+        .ok()
+        .and_then(|head| CatalogSnapshot::load(&head).ok())
+        .and_then(|snap| snap.role(session.current_user_oid()).map(|r| r.superuser || r.replication))
+        .unwrap_or(false);
+    if !has_repl_priv {
+        return Err(WireError::Pg(
+            PgError::new(
+                SqlState::INSUFFICIENT_PRIVILEGE,
+                format!(
+                    "permission denied to start WAL sender as role \"{}\"",
+                    session.user_name()
+                ),
+            )
+            .with_detail("Only roles with the REPLICATION attribute may start logical replication.")
+            .with_severity(Severity::Fatal),
+        ));
+    }
     let result = run_walsender_loop(&shared_io, shared, session, branch_ref, branch_id, db_oid, session_id);
     shared.db.engine().logical_slots().drop_temp_slots_for_session(session_id);
     result
@@ -475,7 +496,7 @@ fn create_logical_slot(
         server_port: None,
         tls: None,
         cancel_key_len: 4,
-        internal: true,
+        internal: false,
         autovacuum: false,
     };
     let engine = shared.db.engine();
@@ -935,6 +956,48 @@ mod tests {
         let (tag, body) = read_msg(&mut s);
         assert_eq!(tag, b'E');
         assert!(body.windows(5).any(|w| w == b"0A000"), "expected 0A000 error");
+        srv.shutdown().expect("shutdown");
+    }
+
+    #[test]
+    fn unprivileged_role_cannot_start_logical_walsender() {
+        let db = Database::in_memory().expect("db");
+        {
+            let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("seed");
+            s.simple_query("CREATE ROLE lowpriv LOGIN; CREATE ROLE replpriv LOGIN REPLICATION;")
+                .expect("roles");
+            s.close();
+        }
+        let srv = Server::start(db, ServerConfig::loopback("main")).expect("start");
+        let addr = srv.tcp_addr().expect("addr");
+
+        let mut s = TcpStream::connect(addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+        write_startup(
+            &mut s,
+            &[("user", "lowpriv"), ("database", "postgres"), ("replication", "database")],
+        );
+        let mut saw_denied = false;
+        for _ in 0..32 {
+            let (tag, body) = read_msg(&mut s);
+            if tag == b'E' {
+                assert!(body.windows(5).any(|w| w == b"42501"), "expected 42501, got {body:?}");
+                saw_denied = true;
+                break;
+            }
+        }
+        assert!(saw_denied, "expected lowpriv walsender to be rejected with 42501");
+
+        // Role with REPLICATION attribute succeeds.
+        let mut r = TcpStream::connect(addr).expect("connect replpriv");
+        r.set_read_timeout(Some(Duration::from_secs(10))).expect("timeout");
+        write_startup(
+            &mut r,
+            &[("user", "replpriv"), ("database", "postgres"), ("replication", "database")],
+        );
+        let startup = read_until_ready(&mut r);
+        assert!(!startup.iter().any(|(t, _)| *t == b'E'), "replpriv startup failed: {startup:?}");
+        write_msg(&mut r, b'X', &[]);
         srv.shutdown().expect("shutdown");
     }
 

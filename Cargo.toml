@@ -92,10 +92,10 @@ panic = "deny"
 todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
+result_large_err = "deny"
 
 [profile.dev]
 debug = 0
-incremental = false
 
 [profile.release]
 lto = "thin"

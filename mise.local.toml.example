@@ -1,0 +1,8 @@
+# Copy to mise.local.toml (gitignored) to share compiled Rust dependencies across worktrees.
+# Requires sccache on PATH (e.g. `mise use -g sccache`).
+
+[env]
+RUSTC_WRAPPER = "sccache"
+# Optional: customize cache directory and size limit.
+# SCCACHE_DIR = "{{ env.HOME }}/.cache/sccache"
+# SCCACHE_CACHE_SIZE = "20G"

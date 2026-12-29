@@ -352,7 +352,7 @@ pub(crate) fn accept_with_cleanup(
         let id = shared.next_conn_id();
         let worker_shared = Arc::clone(&shared);
         let _ = thread::Builder::new().name(format!("pgarbor-conn-{id}"))
-            .spawn(move || crate::connection::serve_connection(worker_shared, stream, permit));
+            .spawn(move || crate::connection::serve_connection_with_id(worker_shared, stream, permit, id));
     }
     Ok(())
 }

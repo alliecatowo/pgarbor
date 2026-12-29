@@ -51,11 +51,18 @@ pub fn parse_timezone_setting(value: &str) -> Result<TimeZoneSetting> {
     }
     // PG check_timezone: a bare number is hours with ISO sign (`-8` = 8 hours west).
     if let Some(hours) = strtod_hours(value) {
-        return fixed_setting_checked((hours * 3600.0) as i64, value);
+        if !hours.is_finite() {
+            return Err(tz_range_error(value));
+        }
+        let secs = hours * 3600.0;
+        if !secs.is_finite() || secs.abs() >= f64::from(TZDISP_LIMIT) {
+            return Err(tz_range_error(value));
+        }
+        return fixed_setting_checked(secs as i64, value);
     }
     // POSIX TZ string (`+05:30` = 5h30 west, `UTC+3` = 3h west); SHOW keeps the text as given.
     if let Some(east) = posix_east_seconds(value) {
-        if east.abs() >= i64::from(TZDISP_LIMIT) {
+        if east.unsigned_abs() >= u64::from(TZDISP_LIMIT as u32) {
             return Err(tz_range_error(value));
         }
         // PostgreSQL keeps a POSIX string upper-cased, abbreviation included.
@@ -472,7 +479,7 @@ fn tz_range_error(value: &str) -> PgError {
 }
 
 fn fixed_setting_checked(secs_east: i64, value: &str) -> Result<TimeZoneSetting> {
-    if secs_east.abs() >= i64::from(TZDISP_LIMIT) {
+    if secs_east.unsigned_abs() >= u64::from(TZDISP_LIMIT as u32) {
         return Err(tz_range_error(value));
     }
     let secs = secs_east as i32;
@@ -579,7 +586,7 @@ fn signed_hms(body: &str, neg: bool) -> DtResult<i32> {
 }
 
 /// `hh[:mm[:ss]]` for an absolute offset, as PG's pg_tzset_offset prints it (minutes/seconds only when nonzero).
-fn hms_text(abs: i64) -> String {
+fn hms_text(abs: u64) -> String {
     let mut s = format!("{:02}", abs / 3600);
     let rem = abs % 3600;
     if rem != 0 {
@@ -603,13 +610,13 @@ fn east_sign(secs_east: i64) -> char {
 fn posix_bracket_name(secs_east: i64) -> String {
     let sign = east_sign(secs_east);
     let other = if sign == '-' { '+' } else { '-' };
-    let digits = hms_text(secs_east.abs());
+    let digits = hms_text(secs_east.unsigned_abs());
     format!("<{sign}{digits}>{other}{digits}")
 }
 
 /// Abbreviation PG prints for a numeric zone: the bracket content, e.g. `-08`, `+05:30`.
 fn abbrev_text(secs_east: i64) -> String {
-    format!("{}{}", east_sign(secs_east), hms_text(secs_east.abs()))
+    format!("{}{}", east_sign(secs_east), hms_text(secs_east.unsigned_abs()))
 }
 
 /// PG 18.6 "Default" abbreviation set (`src/timezone/tznames/Default`), sorted case-insensitively.
@@ -898,6 +905,13 @@ mod tests {
         assert_eq!(err.message, "invalid value for parameter \"TimeZone\": \"Mars/Base\"");
         let range = parse_timezone_setting("+16").expect_err("out of range");
         assert_eq!(range.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        for huge in ["-1e30", "1e30", "1e309", "-1e309", "99999999999999999999"] {
+            let err = parse_timezone_setting(huge).expect_err(huge);
+            assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE, "{huge}");
+            assert_eq!(err.detail.as_deref(), Some("UTC timezone offset is out of range."), "{huge}");
+        }
+        assert!(super::fixed_setting_checked(i64::MIN, "min").is_err());
+        assert!(super::fixed_setting_checked(i64::MAX, "max").is_err());
     }
 
     #[test]

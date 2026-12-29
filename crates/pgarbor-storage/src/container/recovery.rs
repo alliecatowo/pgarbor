@@ -280,6 +280,12 @@ pub fn reidentify(
     }
     let choice = choose_slot(path, &read_slots(file.as_ref(), path)?)?;
     let mut sb = choice.superblock;
+    if vfs.is_encrypted() || (sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
+        return Err(PgError::unimplemented(
+            "STORAGE-REIDENTIFY-ENC",
+            "reidentify is unsupported on encrypted databases",
+        ));
+    }
     sb.db_uuid = new_uuid;
     file.write_all_at(slot_offset(choice.slot), &sb.encode()?).map_err(|e| error::write_failed(path, &e))?;
     file.write_all_at(slot_offset(1-choice.slot), &[0; SUPERBLOCK_SLOT_SIZE])
@@ -555,6 +561,24 @@ mod tests {
         assert_eq!(err.sqlstate.code(), "XX001");
         assert!(err.message.contains("is not encrypted"), "unexpected message: {}", err.message);
         assert_eq!(mem.read_bytes(p()).unwrap(), raw_before);
+    }
+
+    #[test]
+    fn reidentify_fails_closed_on_encrypted_file() {
+        use crate::container::handle::Container;
+        use crate::io::{EncryptedVfs, EncryptionKey};
+        use pgarbor_common::DatabaseUuid;
+        use std::sync::Arc;
+
+        let mem = MemVfs::new();
+        let enc_vfs = EncryptedVfs::new(mem.clone(), EncryptionKey::from_raw([0x7Au8; 32]));
+        let c = Container::create_with(Arc::new(enc_vfs.clone()), p(), &copts()).unwrap();
+        c.close().unwrap();
+
+        let err_enc = reidentify(&enc_vfs, p(), DatabaseUuid([1u8; 16]), SyncMode::Off).unwrap_err();
+        assert_eq!(err_enc.sqlstate.code(), "0A000");
+        let err_plain = reidentify(&mem, p(), DatabaseUuid([1u8; 16]), SyncMode::Off).unwrap_err();
+        assert_eq!(err_plain.sqlstate.code(), "0A000");
     }
 }
 
