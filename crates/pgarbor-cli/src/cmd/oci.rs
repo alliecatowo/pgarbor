@@ -195,6 +195,8 @@ fn set_private_mode(path: &Path) -> CliResult<()> {
         Some(libc::ELOOP) => true,
         #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
         Some(libc::EMLINK) => true,
+        #[cfg(target_os = "netbsd")]
+        Some(libc::EFTYPE) => true,
         _ => false,
     };
     let file = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
