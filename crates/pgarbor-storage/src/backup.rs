@@ -301,26 +301,8 @@ pub fn bump_page_generation(container: &Container) -> Result<SourceIdentity> {
         .map_err(|e| PgError::internal(format!("failed to encode backup identity: {e}")))?;
     let new_dir = txn.put(dir, META_BACKUP_IDENTITY, &encoded)?.root;
     txn.set_directory_root(new_dir);
-    let existing_max = {
-        let id_gen = match txn.get(dir, b"Mfile_identity")? {
-            Some(b) if b.len() == 24 => {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&b[16..24]);
-                u64::from_le_bytes(arr)
-            }
-            _ => 0,
-        };
-        let repl_gen = match txn.get(dir, b"Mpage_generation")? {
-            Some(b) if b.len() == 8 => {
-                let mut arr = [0u8; 8];
-                arr.copy_from_slice(&b);
-                u64::from_le_bytes(arr)
-            }
-            _ => 0,
-        };
-        id_gen.max(repl_gen)
-    };
-    txn.set_wal_page_generation(id.page_generation.max(existing_max));
+    let wal_gen = crate::wal::read_page_generation_kv(&txn.tree(new_dir))?;
+    txn.set_wal_page_generation(wal_gen);
     let committed = txn.commit()?;
     id.commit_seq = committed.0;
     if let Some(last) = id.lineage.last_mut() {
@@ -2002,6 +1984,26 @@ pub fn restore_from_backups(
     }
 
     // Re-check file identity isn't clobbered and atomically publish `dest`.
+    if opts.overwrite {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(host_dest) = vfs.host_path(dest)
+            && let Ok(meta) = std::fs::symlink_metadata(&host_dest)
+            && meta.is_dir()
+        {
+            let _ = vfs.remove_file(&tmp);
+            return Err(error::rename_failed(
+                &tmp,
+                dest,
+                &std::io::Error::from(std::io::ErrorKind::IsADirectory),
+            ));
+        }
+        // Unlink stale sidecars and sync the directory before renaming so a crash right after
+        // rename cannot pair the newly published database with an old `.wal`.
+        if let Err(e) = remove_stale_wal_files(vfs.as_ref(), dest, opts.sync) {
+            let _ = vfs.remove_file(&tmp);
+            return Err(e);
+        }
+    }
     let pub_res = if opts.overwrite {
         vfs.rename(&tmp, dest)
     } else {
@@ -2015,22 +2017,8 @@ pub fn restore_from_backups(
             error::rename_failed(&tmp, dest, &e)
         });
     }
-    for stale in [crate::wal::wal_path_for(dest), crate::wal::wal_tmp_path_for(dest)] {
-        match vfs.remove_file(&stale) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(PgError::io(
-                    &format!("could not remove stale WAL file \"{}\"", stale.display()),
-                    &e,
-                ));
-            }
-        }
-    }
-    if opts.sync == SyncMode::Full {
-        let dir = parent_dir(dest);
-        vfs.sync_dir(&dir).map_err(|e| error::fsync_failed(&dir, &e))?;
-    }
+    // Best-effort second sweep in case a sidecar appeared concurrently during the rename window.
+    remove_stale_wal_files(vfs.as_ref(), dest, opts.sync)?;
 
     Ok(RestoreReport {
         path: dest.to_path_buf(),
@@ -2046,6 +2034,26 @@ pub fn restore_from_backups(
         file_len,
         verified: opts.verify,
     })
+}
+
+fn remove_stale_wal_files(vfs: &dyn Vfs, dest: &Path, sync: SyncMode) -> Result<()> {
+    for stale in [crate::wal::wal_path_for(dest), crate::wal::wal_tmp_path_for(dest)] {
+        match vfs.remove_file(&stale) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(PgError::io(
+                    &format!("could not remove stale WAL file \"{}\"", stale.display()),
+                    &e,
+                ));
+            }
+        }
+    }
+    if sync == SyncMode::Full {
+        let dir = parent_dir(dest);
+        vfs.sync_dir(&dir).map_err(|e| error::fsync_failed(&dir, &e))?;
+    }
+    Ok(())
 }
 
 fn apply_backup_file(

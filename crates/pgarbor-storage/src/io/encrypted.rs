@@ -1093,6 +1093,10 @@ impl<V: Vfs> Vfs for EncryptedVfs<V> {
     fn is_encrypted(&self) -> bool {
         true
     }
+
+    fn supports_wal_sidecar(&self) -> bool {
+        self.inner.supports_wal_sidecar()
+    }
 }
 
 #[cfg(test)]

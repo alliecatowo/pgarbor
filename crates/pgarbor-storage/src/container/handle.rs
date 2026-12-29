@@ -282,7 +282,11 @@ impl ContainerInner {
             }
             (meta.durable_sb.commit_seq, cleared)
         };
-        if cleared_pending { crate::wal::reset_wal_locked(self, durable_after, true)?; }
+        if cleared_pending
+            && let Err(e) = crate::wal::reset_wal_locked(self, durable_after, true)
+        {
+            self.poison(format!("WAL reset after durable flush failed: {}", e.message));
+        }
         Ok(durable_after)
     }
     pub(crate) fn flush_durable(&self) -> Result<()> {
@@ -400,7 +404,11 @@ impl Container {
             }),
         };
         let wal_path = crate::wal::wal_path_for(path);
-        let wal_exists = c.vfs().exists(&wal_path).map_err(|e| error::open_failed(&wal_path, &e))?;
+        let wal_exists = if !c.vfs().supports_wal_sidecar() && !opts.micro_wal && opts.read_only {
+            false
+        } else {
+            c.vfs().exists(&wal_path).map_err(|e| error::open_failed(&wal_path, &e))?
+        };
         let is_encrypted = c.vfs().is_encrypted()
             || (sb.feature_flags & crate::format::consts::FEATURE_ENCRYPTED_PAGES) != 0;
         if (wal_exists || opts.micro_wal) && is_encrypted {
@@ -448,6 +456,13 @@ impl Container {
                 }
             } else {
                 c.create_and_attach_wal(page_gen)?;
+            }
+        } else if !opts.read_only && !opts.micro_wal && c.vfs().supports_wal_sidecar() {
+            // Best-effort cleanup of an orphan `<path>.wal.tmp` left by a crash during MicroWal::create.
+            let wal_tmp = crate::wal::wal_tmp_path_for(path);
+            if c.vfs().remove_file(&wal_tmp).is_ok() && opts.sync == SyncMode::Full {
+                let dir = crate::io::parent_dir(&wal_tmp);
+                let _ = c.vfs().sync_dir(&dir);
             }
         }
         Ok(c)
