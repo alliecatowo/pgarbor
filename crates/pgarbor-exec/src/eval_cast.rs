@@ -156,6 +156,14 @@ fn run_cast(cx: &mut ExecContext, plan: &CastPlan, value: Datum, arg_type: TypeI
                 other => return Err(type_mismatch("Array", &other)),
             },
             CastStep::RecordCoerce { to } => {
+                let stamp_oid = if to.oid == oids::RECORD {
+                    match &value {
+                        Datum::Record(values) => record_version::own_type(plan.from.oid, values),
+                        _ => to.oid,
+                    }
+                } else {
+                    to.oid
+                };
                 let fields = with_func_ctx(cx, &[arg_type], result_type, |fc| record_field_casts(plan, *to, value, fc))?;
                 let mut out = Vec::with_capacity(fields.len());
                 for field in fields {
@@ -164,7 +172,7 @@ fn run_cast(cx: &mut ExecContext, plan: &CastPlan, value: Datum, arg_type: TypeI
                         None => Datum::Null,
                     });
                 }
-                crate::record_check::new_row(cx, to.oid, out)
+                crate::record_check::new_row(cx, stamp_oid, out)
             }
             step => {
                 let one = CastPlan { from: plan.from, to: plan.to, context: plan.context, steps: vec![step.clone()] };
@@ -958,5 +966,49 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn record_coerce_to_record_preserves_composite_stamp() {
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
+        let spec = pgarbor_catalog::ddl::spec::CreateCompositeSpec {
+            namespace: 2200,
+            name: "pair_d_p2_4".into(),
+            owner: 10,
+            attributes: vec![
+                pgarbor_catalog::ddl::spec::ColumnSpec::new("a", TypeId::INT4),
+                pgarbor_catalog::ddl::spec::ColumnSpec::new("b", TypeId::TEXT),
+            ],
+        };
+        let mut rel_oid = 0;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            rel_oid = t.create_composite(&spec)?;
+            Ok(())
+        })
+        .unwrap();
+        let oid = env.snapshot().relation(rel_oid).unwrap().rowtype;
+        let guc = crate::context::NoGuc;
+        let svc = crate::context::NoServices;
+        let rng = std::cell::Cell::new(1);
+        let mut txn = crate::memtxn::MemTxn::new();
+        txn.kv = kv;
+        let se = SessionEnv::new(env, pgarbor_types::IoConfig::default(), &guc, &svc, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+
+        let stamped = crate::record_check::new_row(&cx, oid, vec![Datum::Int4(1), Datum::Text("hi".into())]);
+        let plan = CastPlan {
+            from: TypeId::of(oid),
+            to: TypeId::RECORD,
+            context: CastContext::Implicit,
+            steps: vec![CastStep::RecordCoerce { to: TypeId::RECORD }],
+        };
+        let out = run_cast(&mut cx, &plan, stamped, TypeId::of(oid), TypeId::RECORD).unwrap();
+        match out {
+            Datum::Record(rec) => {
+                assert_eq!(rec.stamp().map(|s| s.type_oid()), Some(oid));
+                assert_eq!(rec.as_slice(), &[Datum::Int4(1), Datum::Text("hi".into())]);
+            }
+            other => panic!("expected stamped record, got {other:?}"),
+        }
     }
 }

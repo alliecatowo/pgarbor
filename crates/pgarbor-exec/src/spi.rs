@@ -341,7 +341,7 @@ pub(crate) fn follow_catalog(cx: &mut ExecContext) -> Result<Option<(CatalogSnap
 }
 
 /// Run `f` with `cx.stmt.masking` cleared, restoring it even on error or unwind.
-fn without_masking<T>(cx: &mut ExecContext, f: impl FnOnce(&mut ExecContext) -> T) -> T {
+pub(crate) fn without_masking<T>(cx: &mut ExecContext, f: impl FnOnce(&mut ExecContext) -> T) -> T {
     let saved = cx.stmt.masking.take();
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx)));
     cx.stmt.masking = saved;
@@ -352,27 +352,33 @@ fn without_masking<T>(cx: &mut ExecContext, f: impl FnOnce(&mut ExecContext) -> 
 pub fn execute_bound(cx: &mut ExecContext, stmt: &BoundStatement, plan: Option<&pgarbor_plan::Plan>, types: &[TypeId], values: &[Datum]) -> Result<SpiResult> {
     use BoundStatement as S;
     if !matches!(stmt, S::Set(_) | S::SetRole { .. } | S::Show(_) | S::Transaction(_)) { cx.stmt.snapshot_unused = false; }
-    without_masking(cx, |cx| {
-        if let Some(prepared) = crate::execute_prepared::resolve(cx, stmt)? {
-            let plan = prepared.plan(cx)?;
-            return prepared.run(cx, plan.as_ref());
+    without_masking(cx, |cx| execute_bound_with_masking(cx, stmt, plan, types, values))
+}
+
+/// Like [`execute_bound`], but preserves `cx.stmt.masking` (used by client-facing SQL/XML mapping
+/// functions so dynamic masking policies still apply to returned XML data).
+pub(crate) fn execute_bound_with_masking(cx: &mut ExecContext, stmt: &BoundStatement, plan: Option<&pgarbor_plan::Plan>, types: &[TypeId], values: &[Datum]) -> Result<SpiResult> {
+    use BoundStatement as S;
+    if !matches!(stmt, S::Set(_) | S::SetRole { .. } | S::Show(_) | S::Transaction(_)) { cx.stmt.snapshot_unused = false; }
+    if let Some(prepared) = crate::execute_prepared::resolve(cx, stmt)? {
+        let plan = prepared.plan(cx)?;
+        return prepared.run(cx, plan.as_ref());
+    }
+    if let Some(r) = session_statement(cx, stmt)? { return Ok(r); }
+    let saved_params = std::mem::replace(&mut cx.se.params, values.to_vec());
+    let saved_types = std::mem::replace(&mut cx.se.param_types, types.to_vec());
+    // The calling statement's WITH CHECK OPTIONs do not cover what this one writes.
+    let (outer_wco, outer_written) = (std::mem::take(&mut cx.stmt.wco), std::mem::take(&mut cx.stmt.written));
+    let out = execute(stmt, plan, cx);
+    cx.stmt.wco = outer_wco; cx.stmt.written = outer_written;
+    cx.se.params = saved_params; cx.se.param_types = saved_types;
+    Ok(match out? {
+        ExecResult::Empty => SpiResult::default(),
+        ExecResult::Command { tag } => SpiResult { processed: affected(&tag), tag, ..SpiResult::default() },
+        ExecResult::Rows { desc, rows, tag } => {
+            let processed = if tag.starts_with("SELECT") || tag.is_empty() { rows.len() as u64 } else { affected(&tag) };
+            SpiResult { columns: desc, rows, tag, processed, returns_rows: true }
         }
-        if let Some(r) = session_statement(cx, stmt)? { return Ok(r); }
-        let saved_params = std::mem::replace(&mut cx.se.params, values.to_vec());
-        let saved_types = std::mem::replace(&mut cx.se.param_types, types.to_vec());
-        // The calling statement's WITH CHECK OPTIONs do not cover what this one writes.
-        let (outer_wco, outer_written) = (std::mem::take(&mut cx.stmt.wco), std::mem::take(&mut cx.stmt.written));
-        let out = execute(stmt, plan, cx);
-        cx.stmt.wco = outer_wco; cx.stmt.written = outer_written;
-        cx.se.params = saved_params; cx.se.param_types = saved_types;
-        Ok(match out? {
-            ExecResult::Empty => SpiResult::default(),
-            ExecResult::Command { tag } => SpiResult { processed: affected(&tag), tag, ..SpiResult::default() },
-            ExecResult::Rows { desc, rows, tag } => {
-                let processed = if tag.starts_with("SELECT") || tag.is_empty() { rows.len() as u64 } else { affected(&tag) };
-                SpiResult { columns: desc, rows, tag, processed, returns_rows: true }
-            }
-        })
     })
 }
 

@@ -58,6 +58,7 @@
 //!   no warning in `ImplicitBlock`/`InBlock`. Tag `SET`.
 //! * `SET SESSION CHARACTERISTICS AS TRANSACTION modes`: updates `default_transaction_isolation`,
 //!   `default_transaction_read_only`, `default_transaction_deferrable` (session scope). Tag `SET`.
+//!
 //! `SET LOCAL` warns (25P01) only in state `Started`. `SAVEPOINT` uses `require_transaction_block`, `LOCK` `require_any_block`,
 //! `VACUUM`/`DISCARD ALL`/`CREATE DATABASE` use `prevent_in_transaction_block`.
 //! Statements other than ROLLBACK / ROLLBACK TO / COMMIT / END / ABORT in `Failed` fail with 25P02 BEFORE
@@ -508,11 +509,10 @@ impl Session {
                 self.push_warning(SqlState::ACTIVE_SQL_TRANSACTION, "there is already a transaction in progress");
                 // PG `standard_ProcessUtility` applies the modes of a nested BEGIN/START TRANSACTION
                 // after the warning (errors such as 25001 after the first query still surface).
-                if self.block == BlockState::InBlock {
-                    if let Some(t) = self.txn.as_mut() {
+                if self.block == BlockState::InBlock
+                    && let Some(t) = self.txn.as_mut() {
                         apply_modes(t, modes)?;
                     }
-                }
             }
             _ => self.convert_to_block(modes)?,
         }

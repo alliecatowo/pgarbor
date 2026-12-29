@@ -389,11 +389,10 @@ pub fn normalize_query(text: &str) -> String {
     let mut cursor = 0usize;
     let mut param = 0u32;
     for (span, kind) in lex_spans(text) {
-        if span.start > cursor {
-            if let Some(gap) = text.get(cursor..span.start) {
+        if span.start > cursor
+            && let Some(gap) = text.get(cursor..span.start) {
                 out.push_str(gap);
             }
-        }
         match kind {
             LexKind::String | LexKind::Number => {
                 param += 1;

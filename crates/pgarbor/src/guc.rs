@@ -25,6 +25,7 @@
 //!   after it; `at_release(name)` merges the level into its parent.
 //! * `at_txn_start()` (BEGIN or implicit transaction start) opens level 1; `at_commit()` keeps session
 //!   assignments and drops SET LOCAL ones (restoring the pre-local value); `at_abort()` undoes both.
+//!
 //! Changes to parameters with `report == true` (whenever the visible value changes, including by
 //! rollback) are queued; `take_reported_changes()` drains `(name, value)` pairs in change order,
 //! de-duplicated by name keeping the LAST value (PG sends one ParameterStatus per changed parameter
@@ -404,11 +405,10 @@ impl GucTable {
         if let Some(idx) = lookup_opt(name) {
             return Ok(display_value(&inner.slots, &inner.slots[idx]));
         }
-        if !inner.placeholders.is_empty() {
-            if let Some(slot) = inner.placeholders.get(&name.to_ascii_lowercase()) {
+        if !inner.placeholders.is_empty()
+            && let Some(slot) = inner.placeholders.get(&name.to_ascii_lowercase()) {
                 return Ok(slot.value.clone());
             }
-        }
         if name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
             return Ok("on".to_string());
         }
@@ -432,7 +432,7 @@ impl GucTable {
         let def = inner.slots[idx].def;
         check_settable(inner, def, false)?;
         let text = guc_value::join_set_values(def, values)?;
-        let value = validate_value(&inner, idx, &text)?;
+        let value = validate_value(inner, idx, &text)?;
         check_temp_buffers(inner, idx, &value)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
         Ok(value)
@@ -454,7 +454,7 @@ impl GucTable {
         let idx = lookup(inner, name)?;
         let def = inner.slots[idx].def;
         check_settable(inner, def, false)?;
-        let value = validate_value(&inner, idx, text)?;
+        let value = validate_value(inner, idx, text)?;
         check_temp_buffers(inner, idx, &value)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
         Ok(if def.name == "seed" { inner.slots[idx].value.clone() } else { value })
@@ -889,7 +889,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         let def = inner.slots[idx].def;
         check_settable(inner, def, false)?;
         let text = guc_value::join_set_values(def, values)?;
-        validate_value(&inner, idx, &text)?;
+        validate_value(inner, idx, &text)?;
         Ok(format!("{}={text}", def.name))
     }
 
@@ -996,7 +996,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         let def = inner.slots[idx].def;
         check_settable(inner, def, false)?;
         let text = guc_value::join_set_values(def, &[value.to_string()])?;
-        validate_value(&inner, idx, &text)?;
+        validate_value(inner, idx, &text)?;
         Ok(())
     }
 
@@ -1217,14 +1217,13 @@ fn check_library_value_as(auto_explain_loaded: bool, name: &str, value: Option<&
             _ => Ok(()),
         };
     }
-    if auto_explain_loaded {
-        if let Some(def) = find_auto_explain_def(name) {
+    if auto_explain_loaded
+        && let Some(def) = find_auto_explain_def(name) {
             check_superuser_context(def.name, rights)?;
             if let Some(value) = value {
                 guc_value::normalize(def, value)?;
             }
         }
-    }
     Ok(())
 }
 
@@ -1232,11 +1231,10 @@ fn normalize_library_value(auto_explain_loaded: bool, name: &str, value: &str) -
     if name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
         return Ok(value.to_ascii_lowercase());
     }
-    if auto_explain_loaded {
-        if let Some(def) = find_auto_explain_def(name) {
+    if auto_explain_loaded
+        && let Some(def) = find_auto_explain_def(name) {
             return guc_value::normalize(def, value);
         }
-    }
     Ok(value.to_string())
 }
 
@@ -1306,11 +1304,10 @@ fn refresh_codec_if_encoding(inner: &mut GucInner, idx: usize) {
         if let Some(id) = encoding::encoding_id(&inner.slots[idx].value) {
             inner.cached_codec.client = id;
         }
-    } else if name == "server_encoding" {
-        if let Some(id) = encoding::encoding_id(&inner.slots[idx].value) {
+    } else if name == "server_encoding"
+        && let Some(id) = encoding::encoding_id(&inner.slots[idx].value) {
             inner.cached_codec.server = id;
         }
-    }
 }
 
 fn is_hidden(def: &GucDef) -> bool {
@@ -1382,7 +1379,7 @@ fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, source: GucSo
     let idx = lookup(inner, name)?;
     let def = inner.slots[idx].def;
     check_settable_as(def, true, rights)?;
-    let text = validate_value(&inner, idx, value)?;
+    let text = validate_value(inner, idx, value)?;
     let slot = &mut inner.slots[idx];
     slot.value = text.clone();
     slot.reset_val = text;
@@ -1916,11 +1913,10 @@ fn merge_entries(parent: &GucSaved, child: GucSaved) -> GucSaved {
 
 /// Integer parameters are reported in base units (`pg_settings.setting`), others as stored.
 fn base_text(def: &GucDef, text: &str) -> String {
-    if def.vartype == GucType::Int {
-        if let Ok(v) = guc_value::parse_int(def, text) {
+    if def.vartype == GucType::Int
+        && let Ok(v) = guc_value::parse_int(def, text) {
             return v.to_string();
         }
-    }
     text.to_string()
 }
 
@@ -1972,11 +1968,10 @@ fn display_value(slots: &[GucSlot], slot: &GucSlot) -> String {
 
 /// A value as `pg_settings` reports it: integers in base units, reals with a unit in that unit.
 fn raw_text(def: &GucDef, text: &str) -> String {
-    if def.vartype == GucType::Real && !def.unit.is_empty() {
-        if let Ok(v) = guc_value::parse_real(def, text) {
+    if def.vartype == GucType::Real && !def.unit.is_empty()
+        && let Ok(v) = guc_value::parse_real(def, text) {
             return guc_value::format_g(v);
         }
-    }
     base_text(def, text)
 }
 

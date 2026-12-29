@@ -781,11 +781,10 @@ impl Session {
             }
             // A short read-only look at the branch head (no transaction snapshot is taken).
             let snap = self.committed_catalog()?;
-            if let Some(old) = self.env.clone() {
-                if old.snapshot().ptr_eq(&snap) {
+            if let Some(old) = self.env.clone()
+                && old.snapshot().ptr_eq(&snap) {
                     return self.reuse_env(old);
                 }
-            }
             self.note_catalog_change(&snap);
             let sp = cached_search_path(&self.handle, &self.guc)?;
             let gucs = cached_static_env(&self.handle, &self.guc)?;
@@ -846,7 +845,7 @@ impl Session {
             None => snap,
         };
 
-        let snapshot_xids = then.as_ref().and_then(|_| self.txn.as_ref()).map(|t| {
+        let snapshot_xids = then.as_ref().and(self.txn.as_ref()).map(|t| {
             let xids = t.xid_snapshot();
             (xids.xmax, xids.running)
         });
@@ -877,8 +876,8 @@ impl Session {
         let database = self.database_oid;
 
         // Step 3a: keep the current env when nothing it depends on changed.
-        if let Some(old) = &self.env {
-            if old.snapshot().ptr_eq(&snap)
+        if let Some(old) = &self.env
+            && old.snapshot().ptr_eq(&snap)
                 && old.snapshot().reads_same_partitions(&snap)
                 && old.current_user() == user
                 && old.session_user() == session_user
@@ -903,7 +902,6 @@ impl Session {
                 self.env = Some(env.clone());
                 return Ok(env);
             }
-        }
 
         // Step 3b: rebuild. A changed snapshot marks the prepared statements for revalidation.
         self.note_catalog_change(&snap);
@@ -1086,7 +1084,17 @@ impl Session {
         );
         let top_level = self.block == crate::txn_block::BlockState::Started;
 
-        let masking = self.masking();
+        let masking = self.masking().map(|cfg| {
+            let current_role = env.snapshot().role(self.user_oid).map(|r| r.name.as_str());
+            match current_role {
+                Some(role) if role != cfg.role => {
+                    let mut updated = (*cfg).clone();
+                    updated.role = role.to_owned();
+                    std::rc::Rc::new(updated)
+                }
+                _ => cfg,
+            }
+        });
         let notice_sink = self.notice_sink.clone();
         let client_min = notice_sink.as_ref().map(|_| self.guc.show("client_min_messages").unwrap_or_default());
         let (result, notices, catalog_changed, new_env) = {

@@ -20,7 +20,7 @@
 //!   session_authorization` the session user, `SHOW role` `none` or the role name. Tag `SHOW`.
 //!   Unknown parameter: 42704 `unrecognized configuration parameter "x"`.
 //! * `SET ROLE name | NONE` (`local` scope variant too): role must exist (42704 `role "x" does not exist`
-//!   - oracle text `role "nobody" does not exist`, SQLSTATE 22023) and the session user must be a member
+//!   (oracle text `role "nobody" does not exist`, SQLSTATE 22023)) and the session user must be a member
 //!   (42501 `permission denied to set role "x"`); updates `user_oid`, the `role` GUC and `env`
 //!   (search_path `$user`). `SET SESSION AUTHORIZATION name | DEFAULT`: superuser only; changes
 //!   `session_user_oid` and `user_oid`, reports `session_authorization` (and `is_superuser`) via
@@ -518,13 +518,12 @@ impl Session {
             }
             _ => {
                 self.sync_parameter_rights(name)?;
-                if let Some([value]) = values.as_deref() {
-                    if name.eq_ignore_ascii_case("default_table_access_method")
-                        || name.eq_ignore_ascii_case("default_tablespace")
+                if let Some([value]) = values.as_deref()
+                    && (name.eq_ignore_ascii_case("default_table_access_method")
+                        || name.eq_ignore_ascii_case("default_tablespace"))
                     {
                         self.refresh_env()?.snapshot().check_setting_object(name, value)?;
                     }
-                }
                 match values {
                     None => self.guc.reset(name, scope)?,
                     Some(v) => self.guc.set(name, &v, scope)?,

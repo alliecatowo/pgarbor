@@ -535,14 +535,13 @@ pub fn reload_database_config(
     #[cfg(not(target_arch = "wasm32"))] auto_conf_path: Option<&Path>,
 ) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(path) = auto_conf_path {
-        if path.exists() {
+    if let Some(path) = auto_conf_path
+        && path.exists() {
             let file_entries = read_auto_conf_file(path)?;
             db.engine().branches().alter_auto_conf(|settings| {
                 *settings = file_entries;
             })?;
         }
-    }
     db.inner.server.load(&db.inner.engine)?;
     if let Some(autovacuum) = &db.autovacuum {
         autovacuum.reloaded();

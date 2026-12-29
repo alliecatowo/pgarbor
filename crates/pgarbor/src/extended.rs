@@ -147,7 +147,7 @@ impl Session {
     ) -> Result<()> {
         let (required, exit_stmt) = {
             let ps = self.statement_ref(statement)?;
-            (ps.param_types.len(), ps.bound.as_ref().map_or(false, allowed_in_failed_block))
+            (ps.param_types.len(), ps.bound.as_ref().is_some_and(allowed_in_failed_block))
         };
         // PG `exec_bind_message` order: parameter formats, parameter count, failed-block check, portal.
         check_param_formats(param_formats.len(), params.len())?;
@@ -220,22 +220,19 @@ impl Session {
             result_formats.to_vec(),
             Some(&guc_snap),
         );
-        if res.is_ok() {
-            if let Some((sql, declared)) = cached_sql {
-                if let Some((prev_n, prev_cost)) = custom_cost_before {
-                    if let Some(ps) = self.prepared.get(statement) {
-                        if ps.custom_plans > prev_n {
+        if res.is_ok()
+            && let Some((sql, declared)) = cached_sql {
+                if let Some((prev_n, prev_cost)) = custom_cost_before
+                    && let Some(ps) = self.prepared.get(statement)
+                        && ps.custom_plans > prev_n {
                             self.record_extended_custom_plan(
                                 &sql,
                                 &declared,
                                 ps.total_custom_cost - prev_cost,
                             );
                         }
-                    }
-                }
                 self.maybe_populate_extended_generic_plan(&sql, &declared, &guc_snap);
             }
-        }
         res
     }
 
@@ -308,8 +305,8 @@ impl Session {
                 return;
             }
         }
-        if let Some(env) = self.env.as_ref() {
-            if cacheable_command_name(
+        if let Some(env) = self.env.as_ref()
+            && cacheable_command_name(
                 &entry.statement,
                 env,
                 &built.plan.deps,
@@ -324,7 +321,6 @@ impl Session {
                 meta.plan_role = built.role;
                 self.set_extended_generic_plan(sql, declared, built, g_cost, meta);
             }
-        }
     }
 
     /// Restore the unnamed prepared statement from the per-session LRU plan cache when valid.
@@ -649,7 +645,7 @@ impl Session {
         let commit = if self.error_since_sync { Ok(()) } else { self.finish_command().map(|_| ()) };
         self.error_since_sync = false;
         self.pipelining = false;
-        let unnamed_done = self.portals.get("").map_or(false, |p| matches!(p.state, PortalState::Done { .. }));
+        let unnamed_done = self.portals.get("").is_some_and(|p| matches!(p.state, PortalState::Done { .. }));
         if unnamed_done {
             let _removed = self.portals.remove("");
         }

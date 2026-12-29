@@ -97,6 +97,10 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     // the rows inserted so far; a query that calls one runs beside the inserts (`insert_beside_nested`).
     let before = cx.se.env.snapshot().clone();
     let beside = plan.is_some_and(|p| calls_volatile_function(cx, p));
+    let ctas_mask_desc = cx
+        .masking()
+        .is_some()
+        .then(|| pgarbor_plan::planner::output_columns(&bound.query));
     let spooled = if let Some(p) = plan.filter(|_| bound.with_data && !existed && !beside) {
         // Lock the source relations before creating the target table (preserving the DDL lock order),
         // then create the target table before spooling query rows so concurrent unrelated DDL cannot
@@ -105,7 +109,7 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
         ddl_table::exec_create_table(&mut *cx, spec)?;
         let after = cx.se.env.snapshot().clone();
         cx.se.env = cx.se.env.with_snapshot(before.clone());
-        let spool = spool_query_rows(&mut *cx, p);
+        let spool = spool_query_rows(&mut *cx, p, ctas_mask_desc.as_deref());
         cx.se.env = cx.se.env.with_snapshot(after);
         Some(spool?)
     } else {
@@ -133,7 +137,7 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     let td = tabledesc::table_desc(&*cx, oid)?;
     let n = match spooled {
         Some(mut spool) => insert_batches(&mut *cx, &td, None, &carried::slots(&plan.root.out), |_| spool.next_batch(FETCH_BATCH))?,
-        None => insert_beside_nested(&mut *cx, plan, &td, &before)?.0,
+        None => insert_beside_nested(&mut *cx, plan, &td, &before, ctas_mask_desc.as_deref())?.0,
     };
     if n > 0 && !td.schema.starts_with("pg_temp_") && cx.txn.stats().is_some() {
         let pages = crate::heap_space::relation_pages(&mut *cx, oid)?;
@@ -238,7 +242,11 @@ pub fn analyze_create_table_as(
     };
     let actuals = if bound.with_data {
         let td = tabledesc::table_desc(&*cx, oid)?;
-        insert_beside_nested(&mut *cx, plan, &td, &before)?.1
+        let mask_desc = cx
+            .masking()
+            .is_some()
+            .then(|| pgarbor_plan::planner::output_columns(&bound.query));
+        insert_beside_nested(&mut *cx, plan, &td, &before, mask_desc.as_deref())?.1
     } else {
         open_plan(plan, cx)?.actuals()
     };
@@ -260,13 +268,15 @@ pub fn analyze_create_matview(cx: &mut ExecContext, v: &BoundCreateView, plan: &
             other => crate::ddl_followup::run_followups(cx, std::slice::from_ref(other), None, &[])?,
         }
     }
-    let actuals = match relation {
-        Some(oid) => {
-            let td = tabledesc::table_desc(&*cx, oid)?;
-            insert_beside_nested(&mut *cx, plan, &td, &before)?.1
+    let actuals = crate::spi::without_masking(cx, |cx| -> Result<_> {
+        match relation {
+            Some(oid) => {
+                let td = tabledesc::table_desc(&*cx, oid)?;
+                Ok(insert_beside_nested(&mut *cx, plan, &td, &before, None)?.1)
+            }
+            None => Ok(open_plan(plan, cx)?.actuals()),
         }
-        None => open_plan(plan, cx)?.actuals(),
-    };
+    })?;
     actuals.ok_or_else(|| PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan"))
 }
 
@@ -342,6 +352,10 @@ pub(crate) fn populate_matview_concurrently(cx: &mut ExecContext, relation: Oid)
 }
 
 fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(u64, Vec<BuiltIndex>)> {
+    crate::spi::without_masking(cx, |cx| populate_unmasked(cx, relation, concurrently))
+}
+
+fn populate_unmasked(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(u64, Vec<BuiltIndex>)> {
     let query = {
         let snap = cx.se.env.snapshot();
         let rel = match snap.relation(relation) {
@@ -425,11 +439,11 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
         // They are spooled, to disk past `SPOOL_MEMORY`, so that the refresh runs in bounded memory.
         // A user's function reads the old contents while the query runs, so then the rows are spooled too.
         let pinned_rows = if cx.txn.exchange_pinned_snapshot() {
-            let rows = spool_query_rows(cx, &plan);
+            let rows = spool_query_rows(cx, &plan, None);
             cx.txn.exchange_pinned_snapshot();
             Some(rows?)
         } else if plan.deps.functions.iter().any(|f| cx.se.env.snapshot().function(*f).is_some()) {
-            Some(spool_query_rows(cx, &plan)?)
+            Some(spool_query_rows(cx, &plan, None)?)
         } else {
             None
         };
@@ -625,6 +639,25 @@ fn lock_ctas_query_relations(cx: &mut ExecContext, plan: &Plan) -> Result<()> {
     Ok(())
 }
 
+/// Fetch a batch from `stream`, masking with `mask_desc` (from `bound.query` origin columns) when
+/// present so CTAS masks source columns even though `Plan::output` omits origin metadata.
+fn fetch_for_ctas(
+    cx: &mut ExecContext,
+    stream: &mut crate::runtime::PlanStream,
+    max_rows: Option<usize>,
+    mask_desc: Option<&[pgarbor_plan::plan::ColumnDesc]>,
+) -> Result<Vec<Vec<Datum>>> {
+    let Some(desc) = mask_desc else {
+        return stream.fetch(cx, max_rows);
+    };
+    let Some(mask) = cx.masking().cloned() else {
+        return stream.fetch(cx, max_rows);
+    };
+    let mut rows = crate::spi::without_masking(cx, |cx| stream.fetch(cx, max_rows))?;
+    crate::execute::apply_result_masking(&mask, desc, &mut rows, cx)?;
+    Ok(rows)
+}
+
 /// [`insert_query_rows`] into a relation this command has just made. The query keeps reading the catalog
 /// `before` it. A command run by one of its volatile functions sees the relation and the rows so far, so then
 /// each row is inserted before the next one is computed (PG: the `DestIntoRel` receiver).
@@ -633,6 +666,7 @@ fn insert_beside_nested(
     plan: &Plan,
     td: &TableDesc,
     before: &CatalogSnapshot,
+    mask_desc: Option<&[pgarbor_plan::plan::ColumnDesc]>,
 ) -> Result<(u64, Option<Vec<NodeActual>>)> {
     let after = cx.se.env.snapshot().clone();
     let behind = cx.stmt.catalog_behind;
@@ -646,7 +680,7 @@ fn insert_beside_nested(
     let result = open_plan(plan, &mut *cx).and_then(|mut stream| {
         let inserted = insert_batches(cx, td, None, &carried::slots(&plan.root.out), |cx| {
             cx.se.env = cx.se.env.with_snapshot(before.clone());
-            let rows = stream.fetch(cx, Some(batch));
+            let rows = fetch_for_ctas(cx, &mut stream, Some(batch), mask_desc);
             cx.se.env = cx.se.env.with_snapshot(after.clone());
             rows
         })?;
@@ -658,11 +692,15 @@ fn insert_beside_nested(
 }
 
 /// Every output row of `plan`, spooled.
-fn spool_query_rows(cx: &mut ExecContext, plan: &Plan) -> Result<RowSpool> {
+fn spool_query_rows(
+    cx: &mut ExecContext,
+    plan: &Plan,
+    mask_desc: Option<&[pgarbor_plan::plan::ColumnDesc]>,
+) -> Result<RowSpool> {
     let mut stream = open_plan(plan, &mut *cx)?;
     let mut spool = RowSpool::new(SPOOL_MEMORY);
     loop {
-        let batch = stream.fetch(&mut *cx, Some(FETCH_BATCH))?;
+        let batch = fetch_for_ctas(&mut *cx, &mut stream, Some(FETCH_BATCH), mask_desc)?;
         if batch.is_empty() {
             spool.rewind()?;
             return Ok(spool);
@@ -983,6 +1021,57 @@ mod tests {
             run_sql(cx, "INSERT INTO t_base VALUES (1, 1), (1, 2), (1, 1)")?;
             let err = run_sql(cx, "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_t").err().expect("duplicate rows");
             assert_eq!(err.sqlstate, SqlState::CARDINALITY_VIOLATION);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn matview_stays_unmasked_while_ctas_stays_masked() -> Result<()> {
+        use pgarbor_catalog::masking::{MaskPolicy, MaskRegistry, MaskRule};
+        use std::rc::Rc;
+
+        with_session(|cx| {
+            run_sql(cx, "CREATE TABLE pii (id int, email text)")?;
+            run_sql(cx, "INSERT INTO pii VALUES (1, 'alice@example.com')")?;
+            let mut reg = MaskRegistry::new();
+            reg.register(MaskPolicy::new("public", "pii", "email", MaskRule::Redact));
+            cx.stmt.masking = Some(Rc::new(crate::context::MaskConfig {
+                registry: reg,
+                role: "analyst".into(),
+                branch: "main".into(),
+                salt: b"salt".to_vec(),
+            }));
+
+            // C-P1-2: CREATE MATERIALIZED VIEW and REFRESH MATERIALIZED VIEW persist unmasked data.
+            run_sql(cx, "CREATE MATERIALIZED VIEW mv_pii AS SELECT id, email FROM pii")?;
+            run_sql(cx, "INSERT INTO pii VALUES (2, 'bob@example.com')")?;
+            run_sql(cx, "REFRESH MATERIALIZED VIEW mv_pii")?;
+
+            // CTAS remains masked for the issuing session.
+            run_sql(cx, "CREATE TABLE ctas_pii AS SELECT id, email FROM pii")?;
+
+            // Clear masking to inspect the underlying stored rows of both relations.
+            cx.stmt.masking = None;
+            let ExecResult::Rows { rows: mv_rows, .. } = run_sql(cx, "SELECT id, email FROM mv_pii ORDER BY id")? else {
+                panic!("expected rows");
+            };
+            assert_eq!(
+                mv_rows,
+                vec![
+                    vec![Datum::Int4(1), Datum::Text("alice@example.com".into())],
+                    vec![Datum::Int4(2), Datum::Text("bob@example.com".into())],
+                ]
+            );
+            let ExecResult::Rows { rows: ctas_rows, .. } = run_sql(cx, "SELECT id, email FROM ctas_pii ORDER BY id")? else {
+                panic!("expected rows");
+            };
+            assert_eq!(
+                ctas_rows,
+                vec![
+                    vec![Datum::Int4(1), Datum::Text("[REDACTED]".into())],
+                    vec![Datum::Int4(2), Datum::Text("[REDACTED]".into())],
+                ]
+            );
             Ok(())
         })
     }

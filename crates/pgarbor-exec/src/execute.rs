@@ -70,11 +70,17 @@ fn unwrap_domain_base(snap: &pgarbor_catalog::CatalogSnapshot, mut oid: pgarbor_
 }
 
 fn is_text_base_type(snap: &pgarbor_catalog::CatalogSnapshot, oid: pgarbor_common::Oid) -> bool {
-    // Excludes "char" (OID 18); only variable/blank-padded text and name may hold text mask outputs.
-    matches!(
-        unwrap_domain_base(snap, oid),
+    // Excludes "char" (OID 18); only variable/blank-padded text, name, and citext may hold text mask outputs.
+    let base = unwrap_domain_base(snap, oid);
+    if matches!(
+        base,
         pgarbor_types::oids::TEXT | pgarbor_types::oids::VARCHAR | pgarbor_types::oids::BPCHAR | pgarbor_types::oids::NAME
-    )
+    ) {
+        return true;
+    }
+    snap.type_obj(base).is_some_and(|t| {
+        t.name == "citext" && matches!(&t.def, pgarbor_catalog::model::TypeDef::Base(b) if b.category == b'S')
+    })
 }
 
 /// Apply dynamic masking policies to query output rows using `ColumnDesc::{table_oid, column_attnum}`.
@@ -585,5 +591,52 @@ mod masking_tests {
         reg.register(MaskPolicy::new("public", "typed_mask", "txt", MaskRule::SaltedHash));
         let cfg = MaskConfig { registry: reg, role: "a".into(), branch: "main".into(), salt: Vec::new() };
         assert_eq!(apply_result_masking(&cfg, &desc, &mut [], &cx).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+    }
+
+    #[test]
+    fn masking_allows_citext_base_type() {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let citext_oid = 25000;
+        let mut data = env.snapshot().data().clone();
+        data.types.insert(
+            citext_oid,
+            pgarbor_catalog::model::TypeObj {
+                oid: citext_oid,
+                name: "citext".into(),
+                namespace: 2200,
+                owner: 10,
+                array_type: 0,
+                array_type_name: None,
+                def: pgarbor_catalog::model::TypeDef::Base(Box::new(pgarbor_catalog::model::BaseTypeDef {
+                    input: 0,
+                    output: 0,
+                    receive: 0,
+                    send: 0,
+                    input_symbol: "textin".into(),
+                    output_symbol: "textout".into(),
+                    receive_symbol: "textrecv".into(),
+                    send_symbol: "textsend".into(),
+                    typmod_in: 0,
+                    typmod_out: 0,
+                    analyze: 0,
+                    subscript: 0,
+                    len: -1,
+                    byval: false,
+                    category: b'S',
+                    preferred: false,
+                    delim: b',',
+                    elem: 0,
+                    align: b'i',
+                    storage: b'x',
+                    collation: 100,
+                    default: None,
+                })),
+                acl: None,
+            },
+        );
+        let snap = pgarbor_catalog::CatalogSnapshot::build(env.snapshot().version(), data).expect("build snap");
+        assert!(is_text_base_type(&snap, citext_oid));
+        assert!(!is_text_base_type(&snap, pgarbor_types::oids::CHAR));
+        assert!(!is_text_base_type(&snap, pgarbor_types::oids::INT4));
     }
 }

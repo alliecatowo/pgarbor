@@ -62,6 +62,8 @@ use crate::types::{ColumnInfo, StatementDescription, StatementResult};
 /// A role and its `row_security` setting: what row-level security adds to a statement depends on both.
 pub(crate) type PlanRole = (Oid, bool);
 
+type SelectedPlan = (Rc<Plan>, Option<Rc<PlannedSizes>>);
+
 fn plan_role(env: &CatalogEnv, depends_on_role: bool) -> Option<PlanRole> {
     depends_on_role.then(|| (env.current_user(), env.row_security()))
 }
@@ -600,12 +602,11 @@ impl Session {
             let ctx = self.bind_context(env, declared)?;
             pgarbor_sql::bind(raw, &ctx)?
         };
-        if from_sql {
-            if let BoundStatement::Prepare(p) = out.statement {
+        if from_sql
+            && let BoundStatement::Prepare(p) = out.statement {
                 out.param_types = p.param_types;
                 out.statement = *p.statement;
             }
-        }
         let now = self.describe_columns(env, &out.statement)?;
         // PG: both PREPARE and protocol Parse create plan sources with fixed_result = true.
         if row_type_changed(columns.unwrap_or(&[]), now.as_deref().unwrap_or(&[])) {
@@ -641,7 +642,7 @@ impl Session {
         ps: &PreparedStatement,
         values: &[Datum],
         explain_only: bool,
-    ) -> Result<Option<(Rc<Plan>, Option<Rc<PlannedSizes>>)>> {
+    ) -> Result<Option<SelectedPlan>> {
         let Some(stmt) = ps.bound.as_ref().filter(|s| s.starts_query()) else {
             return Ok(None);
         };
