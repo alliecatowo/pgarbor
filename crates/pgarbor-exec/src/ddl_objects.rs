@@ -47,7 +47,7 @@ use std::ops::Bound;
 use pgarbor_sql::ir::{ConfigChange, TriggerCommand, BoundCreateDatabase, BoundCreateFunction, BoundCreateView, BoundParameterGrant};
 use pgarbor_sql::RawStatement;
 
-use crate::ddl_driver::{lock_new_name, parallel_create_index, with_parallel_ddl};
+use crate::ddl_driver::{lock_new_name, parallel_create_composite, parallel_create_enum, parallel_create_index, with_parallel_create_type, with_parallel_ddl};
 use crate::context::{ExecContext, ParameterRights};
 use crate::ddl_driver::{run_ddl, LatestCatalog};
 use crate::runtime::{Executor, Runtime};
@@ -453,7 +453,7 @@ pub fn exec_create_view(cx: &mut ExecContext, v: &BoundCreateView) -> Result<Exe
 }
 
 pub fn exec_create_enum(cx: &mut ExecContext, spec: &CreateEnumSpec) -> Result<ExecResult> {
-    ddl_command(cx, "CREATE TYPE", |ddl| ddl.create_enum(spec))
+    with_parallel_create_type(cx, parallel_create_enum(cx, spec), spec.namespace, &spec.name, |cx| ddl_command(cx, "CREATE TYPE", |ddl| ddl.create_enum(spec)))
         .map_err(|e| name_lost_wait(cx, NameIndex::Type, spec.namespace, &spec.name, e))
 }
 
@@ -464,7 +464,7 @@ pub fn exec_create_domain(cx: &mut ExecContext, spec: &CreateDomainSpec) -> Resu
 }
 
 pub fn exec_create_composite(cx: &mut ExecContext, spec: &CreateCompositeSpec) -> Result<ExecResult> {
-    ddl_command(cx, "CREATE TYPE", |ddl| ddl.create_composite(spec))
+    with_parallel_create_type(cx, parallel_create_composite(cx, spec), spec.namespace, &spec.name, |cx| ddl_command(cx, "CREATE TYPE", |ddl| ddl.create_composite(spec)))
         .map_err(|e| name_lost_wait(cx, NameIndex::Relation, spec.namespace, &spec.name, e))
 }
 

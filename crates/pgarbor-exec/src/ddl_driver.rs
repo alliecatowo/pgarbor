@@ -17,9 +17,10 @@
 //! On any error nothing is cleaned up here: the surrounding transaction discards the statement's
 //! writes (implicit txn) or becomes failed (explicit txn).
 use pgarbor_catalog::row_versions::RowVersion;
-use pgarbor_catalog::{CatalogSnapshot, CatalogTxn, DdlOutcome, FollowUp, ObjectAddress};
-use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateTableSpec};
+use pgarbor_catalog::{CatalogData, CatalogSnapshot, CatalogTxn, DdlOutcome, FollowUp, ObjectAddress};
+use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateCompositeSpec, CreateEnumSpec, CreateTableSpec};
 use pgarbor_catalog::model::{ObjClass, ObjKind, RelKind};
+use pgarbor_catalog::snapshot::UserTypeRef;
 use std::ops::Bound;
 
 use pgarbor_sql::ir::AlterTableCmd;
@@ -132,6 +133,29 @@ pub(crate) fn parallel_create_table(cx: &ExecContext, spec: &CreateTableSpec) ->
         && spec.constraints.iter().all(|c| free_constraint(&c.kind))
 }
 
+/// Whether `name` clashes with an existing auto-generated array type, which `moveArrayTypeName`
+/// would have to rename on another catalog object.
+fn clashes_with_array_type(cx: &ExecContext, namespace: Oid, name: &str) -> bool {
+    let snapshot = cx.se.env.snapshot();
+    snapshot
+        .user_type_in_namespace(namespace, name)
+        .and_then(|oid| snapshot.user_type(oid))
+        .is_some_and(|t| matches!(t, UserTypeRef::TypeArray(_) | UserTypeRef::RowTypeArray(_)))
+}
+
+/// A plain `CREATE TYPE ... AS ENUM` (no user I/O functions, no event triggers, no array rename).
+pub(crate) fn parallel_create_enum(cx: &ExecContext, spec: &CreateEnumSpec) -> bool {
+    parallel_allowed(cx) && !clashes_with_array_type(cx, spec.namespace, &spec.name)
+}
+
+/// A plain `CREATE TYPE ... AS (...)` whose attributes satisfy `free_column` (no user I/O
+/// functions, no event triggers, no array rename).
+pub(crate) fn parallel_create_composite(cx: &ExecContext, spec: &CreateCompositeSpec) -> bool {
+    parallel_allowed(cx)
+        && !clashes_with_array_type(cx, spec.namespace, &spec.name)
+        && spec.attributes.iter().all(|c| free_column(cx, c))
+}
+
 /// `ALTER TABLE` of a table this transaction created, for the sub-commands that write nothing but
 /// that table and others it created.
 pub(crate) fn parallel_alter_table(cx: &ExecContext, table: Oid, commands: &[AlterTableCmd]) -> Result<bool> {
@@ -203,35 +227,109 @@ pub(crate) fn lock_new_name(cx: &mut ExecContext, namespace: Oid, name: &str) ->
     Ok(())
 }
 
+/// Before a parallel `CREATE TYPE` (enum or composite) writes anything: lock the type name (which
+/// also covers the relation name for composites) and its canonical array type name `_<name>` in
+/// sorted order.
+pub(crate) fn lock_new_type_names(cx: &mut ExecContext, namespace: Oid, name: &str) -> Result<()> {
+    let array = pgarbor_catalog::naming::array_type_name(name);
+    let mut names = [name, array.as_str()];
+    names.sort_unstable();
+    cx.txn.lock_object_name(namespace, names[0])?;
+    if names[1] != names[0] {
+        cx.txn.lock_object_name(namespace, names[1])?;
+    }
+    if cx.txn.catalog_moved_on()? {
+        return Err(crate::error::catalog_retry());
+    }
+    Ok(())
+}
+
+/// Run a `CREATE TYPE` statement under parallel DDL when `parallel`, locking its type/relation
+/// name and canonical array name before any catalog write.
+pub(crate) fn with_parallel_create_type<T>(
+    cx: &mut ExecContext,
+    parallel: bool,
+    namespace: Oid,
+    name: &str,
+    f: impl FnOnce(&mut ExecContext) -> Result<T>,
+) -> Result<T> {
+    with_parallel_ddl(cx, parallel, |cx| {
+        if parallel {
+            lock_new_type_names(cx, namespace, name)?;
+        }
+        f(cx)
+    })
+}
+
+fn type_name_taken(latest: &CatalogData, oid: Oid, namespace: Oid, name: &str) -> bool {
+    let matches_arr = |arr: &Option<String>, base: &str| {
+        arr.as_deref().map_or_else(|| pgarbor_catalog::naming::array_type_name(base) == name, |a| a == name)
+    };
+    latest.types.values().any(|t| {
+        t.oid != oid && t.namespace == namespace && (t.name == name || matches_arr(&t.array_type_name, &t.name))
+    }) || latest.relations.values().any(|r| {
+        r.oid != oid
+            && r.namespace == namespace
+            && (r.name == name || (r.array_type != 0 && matches_arr(&r.array_type_name, &r.name)))
+    })
+}
+
 /// The names a parallel statement chose by itself (indexes, sequences, array types) saw no other
 /// transaction's uncommitted objects. Lock them, and fail as the unique index of the catalog would if
 /// one of them was committed meanwhile.
 fn check_new_names(cx: &mut ExecContext, snapshot: &CatalogSnapshot, created: &[ObjectAddress]) -> Result<()> {
     let data = snapshot.data();
-    let mut names: Vec<(Oid, Oid, &str)> = created
+    let mut class_names: Vec<(Oid, Oid, &str)> = Vec::new();
+    let mut type_names: Vec<(Oid, Oid, &str)> = Vec::new();
+    for a in created {
+        if let Some(r) = data.relations.get(&a.oid) {
+            class_names.push((a.oid, r.namespace, r.name.as_str()));
+            if r.kind == RelKind::CompositeType {
+                type_names.push((a.oid, r.namespace, r.name.as_str()));
+                if let Some(arr) = r.array_type_name.as_deref() {
+                    type_names.push((a.oid, r.namespace, arr));
+                }
+            }
+        } else if let Some(i) = data.indexes.get(&a.oid) {
+            class_names.push((a.oid, i.namespace, i.name.as_str()));
+        } else if let Some(s) = data.sequences.get(&a.oid) {
+            class_names.push((a.oid, s.namespace, s.name.as_str()));
+        } else if let Some(t) = data.types.get(&a.oid) {
+            type_names.push((a.oid, t.namespace, t.name.as_str()));
+            if let Some(arr) = t.array_type_name.as_deref() {
+                type_names.push((a.oid, t.namespace, arr));
+            }
+        }
+    }
+    class_names.sort_unstable();
+    class_names.dedup();
+    type_names.sort_unstable();
+    type_names.dedup();
+    let mut lock_keys: Vec<(Oid, &str)> = class_names
         .iter()
-        .filter_map(|a| {
-            let relation = data.relations.get(&a.oid).map(|r| (r.namespace, r.name.as_str()));
-            let index = data.indexes.get(&a.oid).map(|i| (i.namespace, i.name.as_str()));
-            let sequence = data.sequences.get(&a.oid).map(|s| (s.namespace, s.name.as_str()));
-            relation.or(index).or(sequence).map(|(namespace, name)| (a.oid, namespace, name))
-        })
+        .chain(type_names.iter())
+        .map(|&(_, namespace, name)| (namespace, name))
         .collect();
-    names.sort();
-    names.dedup();
-    for &(_, namespace, name) in &names {
+    lock_keys.sort_unstable();
+    lock_keys.dedup();
+    for &(namespace, name) in &lock_keys {
         cx.txn.lock_object_name(namespace, name)?;
     }
-    if names.is_empty() || !cx.txn.catalog_moved_on()? {
+    if lock_keys.is_empty() || !cx.txn.catalog_moved_on()? {
         return Ok(());
     }
     let latest = pgarbor_catalog::persist::load_data(&LatestCatalog { txn: &*cx.txn })?;
-    for (oid, namespace, name) in names {
+    for (oid, namespace, name) in class_names {
         let taken = latest.relations.values().any(|r| r.oid != oid && r.namespace == namespace && r.name == name)
             || latest.indexes.values().any(|i| i.oid != oid && i.namespace == namespace && i.name == name)
             || latest.sequences.values().any(|s| s.oid != oid && s.namespace == namespace && s.name == name);
         if taken {
             return Err(pgarbor_catalog::errors::object_name_committed_while_waiting("pg_class", "rel", name, namespace));
+        }
+    }
+    for (oid, namespace, name) in type_names {
+        if type_name_taken(&latest, oid, namespace, name) {
+            return Err(pgarbor_catalog::errors::object_name_committed_while_waiting("pg_type", "typ", name, namespace));
         }
     }
     Ok(())
