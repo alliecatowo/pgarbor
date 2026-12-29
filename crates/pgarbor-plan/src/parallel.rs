@@ -21,8 +21,6 @@ use crate::plan::{AggregateNode,
 };
 use crate::relstats::RelEstimate;
 
-mod distinct;
-
 /// The settings that rule parallel plans.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -1769,14 +1767,6 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
         && split_aggregate(cx, node)? {
             return Ok(true);
         }
-    if let NodeKind::Distinct(_) = node.kind
-        && distinct::split_distinct(cx, node)? {
-            return Ok(true);
-        }
-    if let NodeKind::Sort(_) = node.kind
-        && merge_sorted(cx, node)? {
-            return Ok(true);
-        }
     // What the inputs of this step are read for.
     let ordered = match &node.kind {
         NodeKind::Sort(s) => s.presorted > 0,
@@ -1793,21 +1783,9 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
         _ => ordered,
     };
     Ok(match &mut node.kind {
-        // A limit stops early, which a gathered input would not — except a `Limit 1` from constant-keyed
-        // DISTINCT when the scan is expected to produce at most ~1 row (PG `create_partial_distinct_paths`),
-        // or a Limit over Sort/Aggregate/Distinct.
+        // A limit stops early, which a gathered input would not — except a Limit over Sort/Aggregate/Distinct.
         NodeKind::Limit(n) if matches!(n.input.kind, NodeKind::Sort(_) | NodeKind::Aggregate(_) | NodeKind::Distinct(_)) => {
             descend(cx, &mut n.input, ordered)?
-        }
-        NodeKind::Limit(n)
-            if !ordered
-                && !n.with_ties
-                && n.offset.is_none()
-                && n.count.as_ref().and_then(BoundExpr::as_const).is_some_and(|d| matches!(d, pgarbor_types::Datum::Int8(1) | pgarbor_types::Datum::Int4(1)))
-                && n.input.est.rows <= 1.5
-                && !contains_gather(&n.input) =>
-        {
-            split_limit_one(cx, n)?
         }
         NodeKind::Limit(_) => false,
         // The inner side of a nested loop starts over for each outer row.
@@ -1934,64 +1912,6 @@ fn passed_up(value: &mut PropValue) {
             *item = format!("({item})");
         }
     }
-}
-
-/// Legacy fallback: `Limit 1 -> Gather -> Limit 1 -> Parallel Scan` when a single row is wanted
-/// from a scan expected to visit all rows (e.g. `SELECT DISTINCT four FROM tenk1 WHERE four = 10`).
-/// Only runs when no native `Gather` was produced by `optimizer/planner.rs::create_limit_path`.
-fn split_limit_one(cx: Cx<'_, '_>, limit: &mut crate::plan::LimitNode) -> Result<bool> {
-    let p = cx.st.ctx.options.parallel.clone();
-    let Some(shared) = partial(cx, &limit.input)? else { return Ok(false) };
-    let est = limit.input.est;
-    let worker_cost = shared.cost(est.total_cost);
-    let gather_cost = worker_cost + p.setup_cost + p.tuple_cost * 1.0_f64;
-    if gather_cost >= est.total_cost {
-        return Ok(false);
-    }
-    let mut scan = take(&mut limit.input);
-    per_worker(&mut scan, shared.divisor);
-    scan.est.total_cost = worker_cost;
-    let mut inner_limit = scan.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)));
-    inner_limit.props.retain(|prop| prop.key == "Output");
-    inner_limit.est = Estimate { rows: 1.0, total_cost: worker_cost, ..est };
-    inner_limit.kind = NodeKind::Limit(Box::new(crate::plan::LimitNode {
-        input: scan,
-        count: limit.count.clone(),
-        offset: None,
-        with_ties: false,
-        ties_keys: Vec::new(),
-    }));
-    let mut gathered = gather(inner_limit, shared.workers, false, Vec::new(), false, p.append);
-    gathered.est = Estimate { startup_cost: est.startup_cost + p.setup_cost, total_cost: gather_cost, rows: f64::from(shared.workers + 1).min(est.rows.max(1.0)), ..est };
-    limit.input = gathered;
-    Ok(true)
-}
-
-/// `Sort` over a subtree that splits: each participant sorts its rows and `Gather Merge` merges them.
-fn merge_sorted(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
-    let p = cx.st.ctx.options.parallel.clone();
-    let NodeKind::Sort(s) = &node.kind else { return Ok(false) };
-    if !runs_in_worker(cx, node) {
-        return Ok(false);
-    }
-    let Some(shared) = partial(cx, &s.input)? else { return Ok(false) };
-    let (est, input) = (node.est, s.input.est);
-    let worker_cost = shared.cost(input.total_cost) + (est.total_cost - input.total_cost).max(0.0) / shared.divisor;
-    let merge_cost = est.rows * 0.005 * f64::from(shared.workers + 1).log2();
-    let total = worker_cost + merge_cost + p.setup_cost + p.tuple_cost * 1.05 * est.rows;
-    if total >= est.total_cost {
-        return Ok(false);
-    }
-    let keys = s.keys.clone();
-    let mut child = take(node);
-    per_worker(&mut child, shared.divisor);
-    child.est.total_cost = worker_cost;
-    if let NodeKind::Sort(s) = &mut child.kind {
-        per_worker(&mut s.input, shared.divisor);
-    }
-    *node = gather(child, shared.workers, false, keys, false, p.append);
-    node.est = Estimate { startup_cost: worker_cost + p.setup_cost, total_cost: total, ..est };
-    Ok(true)
 }
 
 #[cfg(test)]

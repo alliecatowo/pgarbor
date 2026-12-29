@@ -585,11 +585,12 @@ pub(crate) fn create_ordered_paths(
         let cheapest_partial = &input.partial[0];
         let enable_inc = st.ctx.options.enable_incremental_sort;
         let gathermerge = st.ctx.options.parallel.gathermerge;
+        let input_rows = cheapest.rows.max(1.0);
         for path in &input.partial {
+            let total_rows = clamp_rows((path.rows * get_parallel_divisor(st, path.workers)).min(input_rows));
             let given = input.equal.presorted(&path.order, &keys);
             if given == keys.len() {
                 out.add_partial(Path::clone(path));
-                let total_rows = clamp_rows(path.rows * get_parallel_divisor(st, path.workers));
                 if let Some(gm) = make_gather_merge_path(st, path, total_rows, keys.clone()) {
                     out.add(gm);
                 }
@@ -605,12 +606,11 @@ pub(crate) fn create_ordered_paths(
             }
             let sorted = Rc::new(crate::upper::sort_path(st, lp, path, &keys, presorted, kept)?);
             out.add_partial(Path::clone(&sorted));
-            let total_rows = clamp_rows(sorted.rows * get_parallel_divisor(st, sorted.workers));
             if let Some(gm) = make_gather_merge_path(st, &sorted, total_rows, keys.clone()) {
                 out.add(gm);
             }
             if !gathermerge && Rc::ptr_eq(path, cheapest_partial) {
-                let g = make_gather_path(st, path, clamp_rows(path.rows * get_parallel_divisor(st, path.workers)), false);
+                let g = make_gather_path(st, path, total_rows, false);
                 out.add(crate::upper::sort_path(st, lp, &g, &keys, 0, kept)?);
             }
         }
@@ -1915,10 +1915,12 @@ mod tests {
         let ordered = create_ordered_paths(&st, &source, &input, &[key], None)?;
         let best = ordered.cheapest()?;
         assert_eq!(best.disabled, 0);
+        assert_eq!(best.rows, 10000.0);
         let node = best.build(&mut st)?;
         let NodeKind::Sort(s) = &node.kind else { panic!("expected Sort -> Gather, got {:?}", node.kind) };
         let NodeKind::Gather(g) = &s.input.kind else { panic!("expected unordered Gather under Sort, got {:?}", s.input.kind) };
         assert!(g.merge.is_empty());
+        assert_eq!(s.input.est.rows, 10000.0);
         Ok(())
     }
 
