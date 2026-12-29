@@ -346,6 +346,7 @@ pub enum Command {
     #[command(about = "Show a live terminal monitor of a database file, its active server, and branch tree.", after_help = "Examples:\n  pgarbor top app.pga\n  pgarbor top app.pga --interval-ms 500 --once")] Top(TopArgs),
     #[command(about = "Declaratively apply and validate schema files.", subcommand, after_help = "Examples:\n  pgarbor schema apply app.pga --file schema.sql\n  pgarbor schema apply --db app.pga --file schema.sql --dry-run")] Schema(crate::cmd::schema::SchemaCommand),
     #[command(about = "Inspect or rotate encryption keys on a database file.", subcommand, after_help = "Examples:\n  pgarbor key status app.pga\n  pgarbor key rotate app.pga --key-file old.key --new-key-file new.key")] Key(crate::cmd::key::KeyCommand),
+    #[command(about = "Run the SQL Language Server (LSP) over stdio.", after_help = "Examples:\n  pgarbor lsp\n  pgarbor lsp app.pga\n  pgarbor lsp --db app.pga --branch main")] Lsp(LspArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -1486,20 +1487,15 @@ pub enum BundleCommand {
 #[derive(Args, Debug)]
 pub struct BundlePackArgs {
     /// Source `.pga` database file to pack.
-    #[arg(value_name = "DB")]
-    pub db: PathBuf,
+    #[arg(value_name = "DB")] pub db: PathBuf,
     /// Output `.pgabundle` archive path.
-    #[arg(short = 'o', long = "out", value_name = "OUT")]
-    pub out: PathBuf,
+    #[arg(short = 'o', long = "out", value_name = "OUT")] pub out: PathBuf,
     /// Export and bundle only this branch instead of the full database file.
-    #[arg(short = 'b', long = "branch", value_name = "NAME")]
-    pub branch: Option<String>,
+    #[arg(short = 'b', long = "branch", value_name = "NAME")] pub branch: Option<String>,
     /// Human-readable description recorded in the bundle manifest.
-    #[arg(long = "description", value_name = "TEXT")]
-    pub description: Option<String>,
+    #[arg(long = "description", value_name = "TEXT")] pub description: Option<String>,
     /// Overwrite the output archive if it already exists.
-    #[arg(long)]
-    pub force: bool,
+    #[arg(long)] pub force: bool,
 }
 
 /// Arguments for `pgarbor bundle unpack`.
@@ -1523,33 +1519,34 @@ pub struct BundleUnpackArgs {
 #[derive(Args, Debug)]
 pub struct BundleInspectArgs {
     /// Input `.pgabundle` archive to inspect.
-    #[arg(value_name = "BUNDLE")]
-    pub bundle: PathBuf,
+    #[arg(value_name = "BUNDLE")] pub bundle: PathBuf,
 }
-
 /// Arguments for `pgarbor bundle oci-manifest`.
 #[derive(Args, Debug)]
 pub struct BundleOciManifestArgs {
     /// Input `.pgabundle` archive referenced by the OCI manifest.
-    #[arg(value_name = "BUNDLE")]
-    pub bundle: PathBuf,
+    #[arg(value_name = "BUNDLE")] pub bundle: PathBuf,
     /// Target OCI image reference (`REGISTRY/REPO:TAG`).
-    #[arg(long = "ref", value_name = "REGISTRY/REPO:TAG")]
-    pub reference: String,
+    #[arg(long = "ref", value_name = "REGISTRY/REPO:TAG")] pub reference: String,
 }
-
 /// Arguments for `pgarbor top`.
 #[derive(Args, Debug)]
 pub struct TopArgs {
     /// Database `.pga` file to monitor.
-    #[arg(value_name = "FILE")]
-    pub file: PathBuf,
+    #[arg(value_name = "FILE")] pub file: PathBuf,
     /// Refresh interval in milliseconds.
-    #[arg(long = "interval-ms", default_value_t = 1000, value_name = "MS")]
-    pub interval_ms: u64,
+    #[arg(long = "interval-ms", default_value_t = 1000, value_name = "MS")] pub interval_ms: u64,
     /// Print one frame and exit with status 0.
-    #[arg(long)]
-    pub once: bool,
+    #[arg(long)] pub once: bool,
+}
+/// Arguments for `pgarbor lsp`.
+#[derive(Args, Debug)]
+pub struct LspArgs {
+    /// Optional `.pga` database file for live catalog completions and bind diagnostics.
+    #[arg(value_name = "FILE")] pub file: Option<PathBuf>,
+    #[command(flatten)] pub db: DbFlag,
+    /// Branch to inspect when a database file is attached (default: the database's default branch).
+    #[arg(short = 'b', long, value_name = "NAME")] pub branch: Option<String>,
 }
 
 #[cfg(test)]

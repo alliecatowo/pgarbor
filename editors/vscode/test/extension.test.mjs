@@ -14,6 +14,7 @@ import {
   buildBranchUrlArgs,
   buildDiffSqlArgs,
   buildExecArgs,
+  buildLspArgs,
   buildMcpSetupArgs,
   buildMigrateCheckArgs,
   buildStatusArgs,
@@ -60,7 +61,8 @@ const EXPECTED_COMMANDS = [
   "pgarbor.copyUrl",
   "pgarbor.runSql",
   "pgarbor.migrateCheck",
-  "pgarbor.setupMcp"
+  "pgarbor.setupMcp",
+  "pgarbor.showLspCommand"
 ];
 
 test("package.json manifest is valid with zero runtime dependencies", () => {
@@ -98,6 +100,7 @@ test("package.json manifest is valid with zero runtime dependencies", () => {
   const configProps = pkg.contributes?.configuration?.properties ?? {};
   assert.equal(configProps["pgarbor.binaryPath"]?.default, "pgarbor");
   assert.ok("pgarbor.dbPath" in configProps);
+  assert.equal(configProps["pgarbor.lsp.enabled"]?.default, true);
 
   // Commands and menu integrity.
   const declared = new Set((pkg.contributes?.commands ?? []).map((c) => c.command));
@@ -207,8 +210,10 @@ test("CLI arg builders produce safe argv arrays without shell interpolation", ()
     "--format=json",
     "--branch=main",
     "--read-only",
-    "--command=-- comment\nSELECT 1;"
+    "--command-stdin"
   ]);
+  assert.deepEqual(buildLspArgs(), ["lsp"]);
+  assert.deepEqual(buildLspArgs("app.pga", "main"), ["lsp", "--db=app.pga", "--branch=main"]);
   assert.deepEqual(buildMigrateCheckArgs("app.pga", "mig.sql", { branch: "main", strict: true }), [
     "--json",
     "migrate",
@@ -255,6 +260,30 @@ test("PgarborCli runs via execFile without invoking a shell", async () => {
     const parsed = JSON.parse(res.stdout);
     assert.equal(parsed.argv.at(-1), injection);
     assert.equal(fs.existsSync(marker), false, "shell injection must never execute");
+
+    // execSql pipes SQL over stdin with --command-stdin instead of passing it on argv.
+    const stdinStub = path.join(dir, "fake-pgarbor-stdin.mjs");
+    fs.writeFileSync(
+      stdinStub,
+      [
+        `#!${process.execPath}`,
+        "let body = '';",
+        "process.stdin.setEncoding('utf8');",
+        "process.stdin.on('data', (c) => { body += c; });",
+        "process.stdin.on('end', () => {",
+        "  process.stdout.write(JSON.stringify({ branch: 'main', ok: true, statements: [{ sql: body, tag: 'SELECT 1', columns: [], rows: [], notices: [] }] }));",
+        "  if (process.argv.some((a) => a.startsWith('--command='))) process.exit(2);",
+        "  if (!process.argv.includes('--command-stdin')) process.exit(3);",
+        "});"
+      ].join("\n"),
+      "utf8"
+    );
+    fs.chmodSync(stdinStub, 0o755);
+    const stdinCli = new PgarborCli({ binaryPath: stdinStub });
+    const secretSql = "SELECT 'super-secret-token';";
+    const execReport = await stdinCli.execSql("app.pga", secretSql, { branch: "main" });
+    assert.equal(execReport.ok, true);
+    assert.equal(execReport.statements[0].sql, secretSql);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

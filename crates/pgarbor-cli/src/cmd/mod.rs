@@ -24,6 +24,7 @@ pub mod init;
 pub mod initdb;
 pub mod inspect;
 pub mod key;
+pub mod lsp;
 pub mod man;
 pub mod mcp;
 pub mod migrate;
