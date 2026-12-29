@@ -193,20 +193,27 @@ fn resolve_branch_name(db_path: &Path, explicit: Option<&str>) -> CliResult<Stri
     default.ok_or_else(|| CliError::usage("database has no default branch: pass --branch"))
 }
 
+fn os_opener_for_target(os: &str, uri: &str) -> (&'static str, Vec<String>) {
+    match os {
+        "macos" => ("open", vec![uri.to_string()]),
+        // Use rundll32 instead of `cmd /C start` so `&`, `|`, `^`, and `%` in URIs are never
+        // interpreted by cmd.exe.
+        "windows" => ("rundll32", vec!["url.dll,FileProtocolHandler".to_string(), uri.to_string()]),
+        _ => ("xdg-open", vec![uri.to_string()]),
+    }
+}
+
 fn open_uri_with_os(uri: &str) -> CliResult<Exit> {
-    let mut cmd = if cfg!(target_os = "macos") {
-        let mut c = Command::new("open");
-        c.arg(uri);
-        c
+    let os = if cfg!(target_os = "macos") {
+        "macos"
     } else if cfg!(target_os = "windows") {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", "", uri]);
-        c
+        "windows"
     } else {
-        let mut c = Command::new("xdg-open");
-        c.arg(uri);
-        c
+        "unix"
     };
+    let (program, args) = os_opener_for_target(os, uri);
+    let mut cmd = Command::new(program);
+    cmd.args(&args);
     let status = cmd.status().map_err(|e| {
         CliError::io("could not launch client URI", &e)
             .with_hint("pass --print to see the URI without launching a GUI")
@@ -347,5 +354,21 @@ mod tests {
         assert!(decoded.contains("jdbc:postgresql://[::1]:5433/postgres"), "{decoded}");
         let dash = build_dashboard_target(Path::new("dev.pga"), None);
         assert_eq!(dash.uri, "pgarbor dashboard start --dir .");
+    }
+
+    #[test]
+    fn windows_opener_avoids_cmd_shell_injection() {
+        let malicious = "dbeaver://connect?driver=postgresql&host=127.0.0.1&port=5432&database=app&whoami";
+        let (prog, args) = os_opener_for_target("windows", malicious);
+        assert_eq!(prog, "rundll32");
+        assert_eq!(args, vec!["url.dll,FileProtocolHandler", malicious]);
+
+        let (mac_prog, mac_args) = os_opener_for_target("macos", malicious);
+        assert_eq!(mac_prog, "open");
+        assert_eq!(mac_args, vec![malicious]);
+
+        let (linux_prog, linux_args) = os_opener_for_target("unix", malicious);
+        assert_eq!(linux_prog, "xdg-open");
+        assert_eq!(linux_args, vec![malicious]);
     }
 }
