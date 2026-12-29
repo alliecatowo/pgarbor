@@ -340,45 +340,39 @@ pub(crate) fn follow_catalog(cx: &mut ExecContext) -> Result<Option<(CatalogSnap
     Ok(Some((before, after)))
 }
 
+/// Run `f` with `cx.stmt.masking` cleared, restoring it even on error or unwind.
+fn without_masking<T>(cx: &mut ExecContext, f: impl FnOnce(&mut ExecContext) -> T) -> T {
+    let saved = cx.stmt.masking.take();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(cx)));
+    cx.stmt.masking = saved;
+    match res { Ok(v) => v, Err(p) => std::panic::resume_unwind(p) }
+}
+
 /// Execute a bound (and, when plannable, planned) statement with `$n` = `values` (module docs).
-pub fn execute_bound(
-    cx: &mut ExecContext,
-    stmt: &BoundStatement,
-    plan: Option<&pgarbor_plan::Plan>,
-    types: &[TypeId],
-    values: &[Datum],
-) -> Result<SpiResult> {
+pub fn execute_bound(cx: &mut ExecContext, stmt: &BoundStatement, plan: Option<&pgarbor_plan::Plan>, types: &[TypeId], values: &[Datum]) -> Result<SpiResult> {
     use BoundStatement as S;
-    if !matches!(stmt, S::Set(_) | S::SetRole { .. } | S::Show(_) | S::Transaction(_)) {
-        cx.stmt.snapshot_unused = false;
-    }
-    if let Some(prepared) = crate::execute_prepared::resolve(cx, stmt)? {
-        let plan = prepared.plan(cx)?;
-        return prepared.run(cx, plan.as_ref());
-    }
-    if let Some(r) = session_statement(cx, stmt)? {
-        return Ok(r);
-    }
-    let saved_params = std::mem::replace(&mut cx.se.params, values.to_vec());
-    let saved_types = std::mem::replace(&mut cx.se.param_types, types.to_vec());
-    // The calling statement's WITH CHECK OPTIONs do not cover what this one writes.
-    let outer_wco = std::mem::take(&mut cx.stmt.wco);
-    let outer_written = std::mem::take(&mut cx.stmt.written);
-    let out = execute(stmt, plan, cx);
-    cx.stmt.wco = outer_wco;
-    cx.stmt.written = outer_written;
-    cx.se.params = saved_params;
-    cx.se.param_types = saved_types;
-    Ok(match out? {
-        ExecResult::Empty => SpiResult::default(),
-        ExecResult::Command { tag } => {
-            let processed = affected(&tag);
-            SpiResult { tag, processed, ..SpiResult::default() }
+    if !matches!(stmt, S::Set(_) | S::SetRole { .. } | S::Show(_) | S::Transaction(_)) { cx.stmt.snapshot_unused = false; }
+    without_masking(cx, |cx| {
+        if let Some(prepared) = crate::execute_prepared::resolve(cx, stmt)? {
+            let plan = prepared.plan(cx)?;
+            return prepared.run(cx, plan.as_ref());
         }
-        ExecResult::Rows { desc, rows, tag } => {
-            let processed = if tag.starts_with("SELECT") || tag.is_empty() { rows.len() as u64 } else { affected(&tag) };
-            SpiResult { columns: desc, rows, tag, processed, returns_rows: true }
-        }
+        if let Some(r) = session_statement(cx, stmt)? { return Ok(r); }
+        let saved_params = std::mem::replace(&mut cx.se.params, values.to_vec());
+        let saved_types = std::mem::replace(&mut cx.se.param_types, types.to_vec());
+        // The calling statement's WITH CHECK OPTIONs do not cover what this one writes.
+        let (outer_wco, outer_written) = (std::mem::take(&mut cx.stmt.wco), std::mem::take(&mut cx.stmt.written));
+        let out = execute(stmt, plan, cx);
+        cx.stmt.wco = outer_wco; cx.stmt.written = outer_written;
+        cx.se.params = saved_params; cx.se.param_types = saved_types;
+        Ok(match out? {
+            ExecResult::Empty => SpiResult::default(),
+            ExecResult::Command { tag } => SpiResult { processed: affected(&tag), tag, ..SpiResult::default() },
+            ExecResult::Rows { desc, rows, tag } => {
+                let processed = if tag.starts_with("SELECT") || tag.is_empty() { rows.len() as u64 } else { affected(&tag) };
+                SpiResult { columns: desc, rows, tag, processed, returns_rows: true }
+            }
+        })
     })
 }
 
@@ -440,12 +434,10 @@ impl QueryCursor {
 
     /// The next `max_rows` rows (`None` = all); empty once the query is finished.
     pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Vec<Datum>>> {
-        // The query takes no parameters, whatever the calling statement has.
-        let saved_params = std::mem::take(&mut cx.se.params);
-        let saved_types = std::mem::take(&mut cx.se.param_types);
-        let rows = self.0.fetch(cx, max_rows);
-        cx.se.params = saved_params;
-        cx.se.param_types = saved_types;
+        // The query takes no parameters and sees unmasked data, whatever the calling statement has.
+        let (saved_params, saved_types) = (std::mem::take(&mut cx.se.params), std::mem::take(&mut cx.se.param_types));
+        let rows = without_masking(cx, |cx| self.0.fetch(cx, max_rows));
+        cx.se.params = saved_params; cx.se.param_types = saved_types;
         rows
     }
 }

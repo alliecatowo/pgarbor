@@ -390,6 +390,17 @@ fn check_sync_table_supported(
     Ok(())
 }
 
+fn domain_has_default(snap: &pgarbor_catalog::CatalogSnapshot, mut oid: pgarbor_common::Oid) -> bool {
+    for _ in 0..32 {
+        match snap.type_obj(oid).map(|t| &t.def) {
+            Some(pgarbor_catalog::model::TypeDef::Domain { default: Some(_), .. }) => return true,
+            Some(pgarbor_catalog::model::TypeDef::Domain { base, .. }) => oid = base.oid,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn check_omitted_defaults_supported(
     cx: &ExecContext,
     td: &TableDesc,
@@ -409,8 +420,8 @@ fn check_omitted_defaults_supported(
         let has_default = rel
             .and_then(|r| r.columns.get(slot))
             .is_some_and(|c| c.default.is_some());
-        if has_default && col_desc.missing.is_none() {
-            return Err(unsupported_sync(schema, table, "non-constant column defaults"));
+        if has_default || domain_has_default(snap, col_desc.ty.oid) {
+            return Err(unsupported_sync(schema, table, "column defaults"));
         }
     }
     Ok(())
@@ -552,11 +563,7 @@ fn copy_published_tables(
                         ),
                     ));
                 }
-                let mut row: Vec<Datum> = td
-                    .cols
-                    .iter()
-                    .map(|c| c.missing.clone().unwrap_or(Datum::Null))
-                    .collect();
+                let mut row: Vec<Datum> = vec![Datum::Null; td.cols.len()];
                 for (&slot, cell) in target_slots.iter().zip(raw_row.iter()) {
                     row[slot] = match cell {
                         None => Datum::Null,

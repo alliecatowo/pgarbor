@@ -53,27 +53,46 @@ pub fn execute_plan(plan: &Plan, cx: &mut ExecContext) -> Result<ExecResult> {
     let tag = stream.command_tag();
     let has_result = matches!(plan.kind, PlanKind::Select) || !plan.output.is_empty();
     if has_result {
-        let mut rows = rows;
-        if let Some(mask) = cx.masking().cloned() {
-            apply_result_masking(&mask, &plan.output, &mut rows, cx)?;
-        }
         Ok(ExecResult::Rows { desc: plan.output.clone(), rows, tag })
     } else {
         Ok(ExecResult::Command { tag })
     }
 }
 
+fn unwrap_domain_base(snap: &pgarbor_catalog::CatalogSnapshot, mut oid: pgarbor_common::Oid) -> pgarbor_common::Oid {
+    for _ in 0..32 {
+        match snap.type_obj(oid).map(|t| &t.def) {
+            Some(pgarbor_catalog::model::TypeDef::Domain { base, .. }) => oid = base.oid,
+            _ => break,
+        }
+    }
+    oid
+}
+
+fn is_text_base_type(snap: &pgarbor_catalog::CatalogSnapshot, oid: pgarbor_common::Oid) -> bool {
+    // Excludes "char" (OID 18); only variable/blank-padded text and name may hold text mask outputs.
+    matches!(
+        unwrap_domain_base(snap, oid),
+        pgarbor_types::oids::TEXT | pgarbor_types::oids::VARCHAR | pgarbor_types::oids::BPCHAR | pgarbor_types::oids::NAME
+    )
+}
+
 /// Apply dynamic masking policies to query output rows using `ColumnDesc::{table_oid, column_attnum}`.
-fn apply_result_masking(
+///
+/// Validates active keyed policies (`22023` empty salt) and non-text rules (`42804`) before any
+/// empty-row short-circuit. `Keep` and `Nullify` apply to all types; text-producing rules require a
+/// text base type (`TEXT`, `VARCHAR`, `BPCHAR`, `NAME`, unwrapping domains, excluding `"char"`).
+pub(crate) fn apply_result_masking(
     mask: &crate::context::MaskConfig,
     desc: &[pgarbor_plan::plan::ColumnDesc],
     rows: &mut [Vec<pgarbor_types::Datum>],
     cx: &ExecContext,
 ) -> Result<()> {
     use pgarbor_catalog::masking::{MaskContext, MaskRule};
+    use pgarbor_common::SqlState;
     use pgarbor_types::Datum;
 
-    if mask.registry.policies().is_empty() || rows.is_empty() {
+    if mask.registry.policies().is_empty() {
         return Ok(());
     }
     let snap = cx.se.env.snapshot();
@@ -81,30 +100,50 @@ fn apply_result_masking(
     let mut targets: Vec<Option<(String, String, String, MaskRule)>> = Vec::with_capacity(desc.len());
     let mut any = false;
     for col in desc {
-        let resolved = if col.table_oid != 0 && col.column_attnum > 0 {
-            snap.relation(col.table_oid).and_then(|rel| {
+        let mut resolved = None;
+        if col.table_oid != 0 && col.column_attnum > 0 {
+            if let Some(rel) = snap.relation(col.table_oid) {
                 let schema = snap.namespace(rel.namespace).map(|n| n.name.as_str()).unwrap_or("public");
-                let col_name = rel.column(col.column_attnum).map(|c| c.name.as_str())?;
-                let policy = mask.registry.policy_for(schema, &rel.name, col_name)?;
-                if !policy.should_mask(mctx.role, mctx.branch) {
-                    return None;
+                if let Some(col_name) = rel.column(col.column_attnum).map(|c| c.name.as_str()) {
+                    if let Some(policy) = mask.registry.policy_for(schema, &rel.name, col_name) {
+                        if policy.should_mask(mctx.role, mctx.branch) {
+                            if policy.rule.is_keyed() && mask.salt.is_empty() {
+                                return Err(PgError::new(
+                                    SqlState::INVALID_PARAMETER_VALUE,
+                                    format!("masking rule {:?} requires a non-empty HMAC salt", policy.rule),
+                                ));
+                            }
+                            if !matches!(policy.rule, MaskRule::Keep | MaskRule::Nullify)
+                                && !is_text_base_type(snap, col.type_id.oid)
+                            {
+                                return Err(PgError::new(
+                                    SqlState::DATATYPE_MISMATCH,
+                                    format!(
+                                        "masking rule {:?} cannot be applied to non-text column \"{}.{}.{}\"",
+                                        policy.rule, schema, rel.name, col_name
+                                    ),
+                                ));
+                            }
+                            if policy.rule != MaskRule::Keep {
+                                resolved = Some((schema.to_owned(), rel.name.clone(), col_name.to_owned(), policy.rule));
+                            }
+                        }
+                    }
                 }
-                Some((schema.to_owned(), rel.name.clone(), col_name.to_owned(), policy.rule))
-            })
-        } else {
-            None
-        };
+            }
+        }
         any |= resolved.is_some();
         targets.push(resolved);
     }
-    if !any {
+    if !any || rows.is_empty() {
         return Ok(());
     }
     let io_ctx = cx.se.io_ctx();
     for row in rows {
         for (idx, cell) in row.iter_mut().enumerate() {
             let Some(Some((schema, table, col_name, rule))) = targets.get(idx) else { continue };
-            if *rule == MaskRule::Keep {
+            if *rule == MaskRule::Nullify {
+                *cell = Datum::Null;
                 continue;
             }
             let raw = match cell {
@@ -477,7 +516,74 @@ mod masking_tests {
         }));
         let err = execute_plan(&plan, &mut cx).unwrap_err();
         assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
-        let null_err = execute_plan(&null_plan, &mut cx).unwrap_err();
+        let null_err = execute_plan(&plan, &mut cx).unwrap_err();
         assert_eq!(null_err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+    }
+
+    #[test]
+    fn masking_enforces_type_contract_and_validates_on_zero_rows() {
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let spec = CreateTableSpec {
+            namespace: 2200,
+            name: "typed_mask".to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![
+                ColumnSpec::new("id", TypeId::INT4),
+                ColumnSpec::new("ch", TypeId::new(pgarbor_types::oids::CHAR, -1)),
+                ColumnSpec::new("txt", TypeId::TEXT),
+            ],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| t.create_table(&spec).map(|_| ())).expect("create");
+        let oid = env.snapshot().user_relations().find(|r| r.name == "typed_mask").expect("typed_mask").oid;
+        let desc = vec![
+            ColumnDesc { name: "id".into(), type_id: TypeId::INT4, table_oid: oid, column_attnum: 1 },
+            ColumnDesc { name: "ch".into(), type_id: TypeId::new(pgarbor_types::oids::CHAR, -1), table_oid: oid, column_attnum: 2 },
+            ColumnDesc { name: "txt".into(), type_id: TypeId::TEXT, table_oid: oid, column_attnum: 3 },
+        ];
+        let mut kv = crate::memtxn::MemTxn::new();
+        let (guc, svc, rng) = (NoGuc, NoServices, Cell::new(1));
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &svc, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut kv, se);
+        let row_plan = plan_for(
+            desc.clone(),
+            vec![
+                pgarbor_sql::ir::BoundExpr::constant(Datum::Int4(7), TypeId::INT4),
+                pgarbor_sql::ir::BoundExpr::constant(Datum::Char(b'x'), TypeId::new(pgarbor_types::oids::CHAR, -1)),
+                pgarbor_sql::ir::BoundExpr::constant(Datum::Text("hi".into()), TypeId::TEXT),
+            ],
+        );
+
+        // Nullify works on INT4.
+        let mut reg = MaskRegistry::new();
+        reg.register(MaskPolicy::new("public", "typed_mask", "id", MaskRule::Nullify));
+        cx.stmt.masking = Some(Rc::new(MaskConfig { registry: reg, role: "a".into(), branch: "main".into(), salt: Vec::new() }));
+        let ExecResult::Rows { rows, .. } = execute_plan(&row_plan, &mut cx).expect("nullify int4") else { panic!("rows") };
+        assert_eq!(rows[0][0], Datum::Null);
+        assert_eq!(rows[0][2], Datum::Text("hi".into()));
+
+        // Text-producing rule on INT4 -> 42804 (even on 0 rows).
+        let mut reg = MaskRegistry::new();
+        reg.register(MaskPolicy::new("public", "typed_mask", "id", MaskRule::Redact));
+        let cfg = MaskConfig { registry: reg, role: "a".into(), branch: "main".into(), salt: b"s".to_vec() };
+        assert_eq!(apply_result_masking(&cfg, &desc, &mut [], &cx).unwrap_err().sqlstate, SqlState::DATATYPE_MISMATCH);
+
+        // Text-producing rule on "char" (OID 18) -> 42804.
+        let mut reg = MaskRegistry::new();
+        reg.register(MaskPolicy::new("public", "typed_mask", "ch", MaskRule::Redact));
+        let cfg = MaskConfig { registry: reg, role: "a".into(), branch: "main".into(), salt: b"s".to_vec() };
+        assert_eq!(apply_result_masking(&cfg, &desc, &mut [], &cx).unwrap_err().sqlstate, SqlState::DATATYPE_MISMATCH);
+
+        // Empty salt on keyed TEXT policy fails with 22023 even with 0 rows.
+        let mut reg = MaskRegistry::new();
+        reg.register(MaskPolicy::new("public", "typed_mask", "txt", MaskRule::SaltedHash));
+        let cfg = MaskConfig { registry: reg, role: "a".into(), branch: "main".into(), salt: Vec::new() };
+        assert_eq!(apply_result_masking(&cfg, &desc, &mut [], &cx).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
     }
 }

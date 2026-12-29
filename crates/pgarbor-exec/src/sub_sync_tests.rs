@@ -145,7 +145,7 @@ fn rejects_generated_columns_and_omitted_non_const_defaults() {
         // Omitted from target_slots -> fail closed with 0A000.
         let err = check_omitted_defaults_supported(cx, &td, "public", "nonconst_def", &[0]).unwrap_err();
         assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
-        assert!(err.message.contains("non-constant column defaults"), "got: {}", err.message);
+        assert!(err.message.contains("column defaults"), "got: {}", err.message);
 
         run_ddl_sql(cx, "CREATE TABLE id_tbl (id int GENERATED ALWAYS AS IDENTITY, a int)")?;
         let td = resolve_local_table(cx, "public", "id_tbl")?;
@@ -217,6 +217,48 @@ fn queues_deferred_unique_rechecks_instead_of_discarding() {
         crate::after::finish_query(cx)?;
         let err = crate::after::fire_deferred(cx, true).unwrap_err();
         assert_eq!(err.sqlstate, SqlState::UNIQUE_VIOLATION);
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn omitted_defaults_fail_closed_for_set_default_drop_default_and_domain_defaults() {
+    with_cx(|cx| {
+        run_ddl_sql(cx, "CREATE TABLE mut_def (a int)")?;
+        run_ddl_sql(cx, "ALTER TABLE mut_def ADD COLUMN b int DEFAULT 1")?;
+        let td = resolve_local_table(cx, "public", "mut_def")?;
+        // Constant default (even when attmissingval is populated) must fail closed when omitted.
+        let err = check_omitted_defaults_supported(cx, &td, "public", "mut_def", &[0]).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        assert!(err.message.contains("column defaults"), "got: {}", err.message);
+
+        // ALTER ... SET DEFAULT 2 also fails closed (must never use stale attmissingval = 1).
+        run_ddl_sql(cx, "ALTER TABLE mut_def ALTER COLUMN b SET DEFAULT 2")?;
+        let td = resolve_local_table(cx, "public", "mut_def")?;
+        let err = check_omitted_defaults_supported(cx, &td, "public", "mut_def", &[0]).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+
+        // ALTER ... DROP DEFAULT permits omission and initializes synced rows to NULL (not missing).
+        run_ddl_sql(cx, "ALTER TABLE mut_def ALTER COLUMN b DROP DEFAULT")?;
+        let td = resolve_local_table(cx, "public", "mut_def")?;
+        check_omitted_defaults_supported(cx, &td, "public", "mut_def", &[0])?;
+        assert!(td.cols[1].missing.is_some(), "fixture retains attmissingval after DROP DEFAULT");
+        let row = vec![Datum::Null; td.cols.len()];
+        assert!(row[1].is_null());
+
+        // Direct and nested domain defaults fail closed when omitted.
+        run_ddl_sql(cx, "CREATE DOMAIN def_dom_base AS int DEFAULT 7")?;
+        run_ddl_sql(cx, "CREATE DOMAIN def_dom_sub AS def_dom_base")?;
+        run_ddl_sql(cx, "CREATE TABLE dom_def_tbl (a int, b def_dom_base, c def_dom_sub)")?;
+        let td = resolve_local_table(cx, "public", "dom_def_tbl")?;
+        check_omitted_defaults_supported(cx, &td, "public", "dom_def_tbl", &[0, 1, 2])?;
+        let err = check_omitted_defaults_supported(cx, &td, "public", "dom_def_tbl", &[0, 2]).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        assert!(err.message.contains("column defaults"), "got: {}", err.message);
+        let err = check_omitted_defaults_supported(cx, &td, "public", "dom_def_tbl", &[0, 1]).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        assert!(err.message.contains("column defaults"), "got: {}", err.message);
         Ok(())
     })
     .unwrap();

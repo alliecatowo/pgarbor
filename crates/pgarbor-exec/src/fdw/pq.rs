@@ -432,15 +432,20 @@ impl Conn {
         Ok((self.input.len() > length).then_some(length + 1))
     }
 
-    /// Read what has arrived; false when there was nothing.
+    /// Read what has arrived; false when there was nothing or the buffer is full.
     fn fill(&mut self) -> Result<bool> {
+        let remaining = MAX_BUFFERED_INPUT.saturating_sub(self.input.len());
+        if remaining == 0 {
+            return Ok(false);
+        }
         let mut buf = [0u8; 8192];
-        match self.stream.read(&mut buf) {
+        let want = remaining.min(buf.len());
+        let Some(dst) = buf.get_mut(..want) else {
+            return Ok(false);
+        };
+        match self.stream.read(dst) {
             Ok(0) => Err(broken("server closed the connection unexpectedly")),
             Ok(n) => {
-                if self.input.len().saturating_add(n) > MAX_BUFFERED_INPUT {
-                    return Err(broken("input buffer exceeds maximum size"));
-                }
                 self.input.extend_from_slice(buf.get(..n).unwrap_or_default());
                 Ok(true)
             }
@@ -455,6 +460,9 @@ impl Conn {
                 let mut message: Vec<u8> = self.input.drain(..length).collect();
                 let body = message.split_off(5);
                 return Ok((message.first().copied().unwrap_or(0), body));
+            }
+            if self.input.len() >= MAX_BUFFERED_INPUT {
+                return Err(broken("input buffer exceeds maximum size"));
             }
             if !self.fill()? {
                 check()?;

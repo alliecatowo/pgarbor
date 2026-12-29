@@ -281,3 +281,89 @@ fn consume_applies_parameter_status_and_surfaces_error_response() {
     let _ = done_tx.send(());
     handle.join().unwrap();
 }
+
+#[test]
+fn fill_caps_at_max_buffered_input_so_near_limit_frame_and_trailing_cz_succeed() {
+    // Frame of MAX_BUFFERED_INPUT - 16 bytes followed immediately by CommandComplete + ReadyForQuery.
+    let frame_total = MAX_BUFFERED_INPUT - 16;
+    let body_len = frame_total - 5;
+    let (mut conn, handle) = mock_conn(move |mut sock| {
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).unwrap();
+        sock.write_all(&message(b'R', &0u32.to_be_bytes())).unwrap();
+        sock.write_all(&message(b'Z', b"I")).unwrap();
+        let _ = sock.read(&mut buf).unwrap();
+        // Send a harmless NoticeResponse ('N') frame of size frame_total, followed by 'C' and 'Z'.
+        let mut hdr = [0u8; 5];
+        hdr[0] = b'N';
+        hdr[1..5].copy_from_slice(&((body_len + 4) as u32).to_be_bytes());
+        sock.write_all(&hdr).unwrap();
+        let chunk = [b'x'; 65536];
+        let mut rem = body_len - 1;
+        while rem > 0 {
+            let n = rem.min(chunk.len());
+            sock.write_all(&chunk[..n]).unwrap();
+            rem -= n;
+        }
+        sock.write_all(&[0u8]).unwrap();
+        sock.write_all(&message(b'C', b"SELECT 0\0")).unwrap();
+        sock.write_all(&message(b'Z', b"I")).unwrap();
+    });
+    conn.send_query("SELECT 0", &|| Ok(())).unwrap();
+    let out = conn.result(&|| Ok(())).expect("near-64MiB frame + C/Z must succeed");
+    assert!(matches!(out, Some(Outcome::Command(ref t)) if t == "SELECT 0"));
+    assert!(conn.result(&|| Ok(())).unwrap().is_none());
+    handle.join().unwrap();
+}
+
+#[test]
+fn would_block_and_consume_handle_stream_exceeding_max_buffered_input() {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let (mut conn, handle) = mock_conn(move |mut sock| {
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).unwrap();
+        sock.write_all(&message(b'R', &0u32.to_be_bytes())).unwrap();
+        sock.write_all(&message(b'Z', b"I")).unwrap();
+        let _ = sock.set_write_timeout(Some(Duration::from_millis(200)));
+        // Queue a single complete ParameterStatus message plus extra bytes pushing total > 64 MiB.
+        let p = message(b'S', b"DateStyle\0ISO, YMD\0");
+        let _ = sock.write_all(&p);
+        let pad = [b'z'; 8192];
+        let mut sent = p.len();
+        while sent < MAX_BUFFERED_INPUT + 16384 && done_rx.try_recv().is_err() {
+            if sock.write_all(&pad).is_err() {
+                break;
+            }
+            sent += pad.len();
+        }
+        let _ = done_rx.recv();
+    });
+    // Pre-fill just below MAX_BUFFERED_INPUT with a complete ParameterStatus frame followed by incomplete bytes.
+    let p = message(b'S', b"DateStyle\0ISO, DMY\0");
+    conn.input.clear();
+    conn.input.extend_from_slice(&p);
+    // An incomplete 'D' frame of size MAX_BUFFERED_INPUT - 1 would exceed budget if fill() didn't cap.
+    conn.input.push(b'D');
+    conn.input.extend_from_slice(&((MAX_BUFFERED_INPUT - 1) as u32).to_be_bytes());
+    conn.input.resize(MAX_BUFFERED_INPUT - 4, 0);
+    conn.busy = true;
+    // would_block caps fill() to remaining bytes (4) and returns Ok(true) without error.
+    assert!(conn.would_block(&|| Ok(())).expect("would_block must cap fill()"));
+    assert_eq!(conn.input.len(), MAX_BUFFERED_INPUT);
+
+    // consume() stops cleanly at MAX_BUFFERED_INPUT and drains the complete prefix frame.
+    conn.busy = false;
+    conn.input.clear();
+    conn.input.extend_from_slice(&p);
+    conn.input.push(b'D');
+    conn.input.extend_from_slice(&((MAX_BUFFERED_INPUT - 1) as u32).to_be_bytes());
+    conn.input.resize(MAX_BUFFERED_INPUT, 0);
+    conn.consume(&|| Ok(())).expect("consume must cap fill() and drain complete prefix");
+    assert_eq!(
+        conn.styles.iter().find(|(k, _)| k == "DateStyle").map(|(_, v)| v.as_str()),
+        Some("ISO, DMY")
+    );
+    let _ = done_tx.send(());
+    drop(conn);
+    handle.join().unwrap();
+}
