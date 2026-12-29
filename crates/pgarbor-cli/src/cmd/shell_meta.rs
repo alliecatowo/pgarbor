@@ -277,18 +277,7 @@ pub fn run_meta(
             change_directory(ctx, arg);
             Ok(MetaOutcome::Continue)
         }
-        "branch" if arg.is_empty() => {
-            ctx.out_line(&format!("Branch: {}", session.branch_name()));
-            Ok(MetaOutcome::Continue)
-        }
-        "branch" if arg == "list" => {
-            let branches = session.database().list_branches(false).map_err(CliError::from)?;
-            ctx.out_line("Name | Parent | Head | Default");
-            for item in branches {
-                ctx.out_line(&format!("{} | {} | {} | {}", item.name, item.parent.as_deref().unwrap_or(""), item.head_seq, item.is_default));
-            }
-            Ok(MetaOutcome::Continue)
-        }
+        "branch" => run_branch_meta(ctx, session, settings, arg),
         "l" | "dn" | "dt" | "di" | "dv" | "ds" | "d" => {
             use crate::cmd::shell_describe::{describe_relation, run_listing, Listing};
             if command == "d" && !arg.is_empty() {
@@ -324,6 +313,333 @@ pub fn run_meta(
             Ok(MetaOutcome::Continue)
         }
     }
+}
+
+/// `\branch [list|tree|create|switch|delete|diff|undo ...]` inside `pgarbor shell`.
+fn run_branch_meta(
+    ctx: &mut Ctx,
+    session: &mut Session,
+    settings: &mut ShellSettings,
+    arg: &str,
+) -> Result<MetaOutcome, CliError> {
+    let words = shell_echo::words(&interpolate(arg, &settings.variables));
+    let current = session.branch_name().to_owned();
+    let Some((sub, rest)) = words.split_first() else {
+        ctx.out_line(&format!("Branch: {current}"));
+        return Ok(MetaOutcome::Continue);
+    };
+    match sub.as_str() {
+        "list" => {
+            let branches = session.database().list_branches(true).map_err(CliError::from)?;
+            ctx.out_line("Name | Parent | Head | Default | Current");
+            for item in branches {
+                let name = if item.deleted {
+                    format!("{} [deleted]", item.name)
+                } else {
+                    item.name.clone()
+                };
+                let is_current = !item.deleted && item.name == current;
+                let marker = if is_current { "*" } else { "" };
+                ctx.out_line(&format!(
+                    "{name} | {} | {} | {} | {marker}",
+                    item.parent.as_deref().unwrap_or(""),
+                    item.head_seq,
+                    item.is_default,
+                ));
+            }
+            Ok(MetaOutcome::Continue)
+        }
+        "tree" => {
+            use crate::cmd::branch::tree;
+            let branches = session.database().list_branches(true).map_err(CliError::from)?;
+            let nodes: Vec<tree::Node> = branches
+                .into_iter()
+                .map(|b| {
+                    let mut marks = Vec::new();
+                    if b.is_default { marks.push("*"); }
+                    if !b.deleted && b.name == current { marks.push("[current]"); }
+                    if b.deleted { marks.push("[deleted]"); }
+                    tree::Node {
+                        name: b.name,
+                        parent: b.parent,
+                        marks: marks.join(" "),
+                    }
+                })
+                .collect();
+            let glyphs = tree::glyphs_for(ctx.terminal, tree::locale_from_env().as_deref());
+            let rendered = tree::render_styled(&nodes, glyphs, ctx.color_out);
+            if !rendered.is_empty() {
+                ctx.out_line(&rendered);
+            }
+            Ok(MetaOutcome::Continue)
+        }
+        "create" => {
+            let (name, from) = match rest {
+                [name] => (name.as_str(), current.as_str()),
+                [name, from] => (name.as_str(), from.as_str()),
+                _ => {
+                    write_diagnostic(ctx, "usage: \\branch create NAME [FROM]");
+                    return Ok(MetaOutcome::Continue);
+                }
+            };
+            match session.database().create_branch(name, from) {
+                Ok(info) => {
+                    ctx.out_line(&format!(
+                        "Created branch \"{}\" from \"{from}\" (id {}).",
+                        info.name, info.id
+                    ));
+                }
+                Err(error) => {
+                    CliError::from(error).render(ctx);
+                    ctx.failed = true;
+                }
+            }
+            Ok(MetaOutcome::Continue)
+        }
+        "switch" => {
+            let [name] = rest else {
+                write_diagnostic(ctx, "usage: \\branch switch NAME");
+                return Ok(MetaOutcome::Continue);
+            };
+            switch_branch(ctx, session, settings, name)
+        }
+        "delete" => {
+            let [name] = rest else {
+                write_diagnostic(ctx, "usage: \\branch delete NAME");
+                return Ok(MetaOutcome::Continue);
+            };
+            if name == &current {
+                write_diagnostic(
+                    ctx,
+                    "cannot delete the current branch; switch to another branch first",
+                );
+                return Ok(MetaOutcome::Continue);
+            }
+            let branches = session.database().list_branches(false).map_err(CliError::from)?;
+            let Some(info) = branches.iter().find(|b| b.name == *name) else {
+                write_diagnostic(ctx, &format!("branch \"{name}\" does not exist"));
+                return Ok(MetaOutcome::Continue);
+            };
+            if info.is_default {
+                write_diagnostic(
+                    ctx,
+                    "cannot delete the default branch; change the default branch first",
+                );
+                return Ok(MetaOutcome::Continue);
+            }
+            if let Some(id) = pgarbor_common::BranchId::parse(&info.id) {
+                if session.database().engine().branches().is_protected(&id).unwrap_or(false) {
+                    write_diagnostic(
+                        ctx,
+                        &format!(
+                            "cannot delete protected branch \"{name}\" (run: pgarbor branch unprotect {name})"
+                        ),
+                    );
+                    return Ok(MetaOutcome::Continue);
+                }
+            }
+            match session.database().delete_branch(name, false) {
+                Ok(_) => {
+                    ctx.out_line(&format!(
+                        "Deleted branch \"{name}\" (data retained; restore with: pgarbor branch restore {name})."
+                    ));
+                }
+                Err(error) => {
+                    CliError::from(error).render(ctx);
+                    ctx.failed = true;
+                }
+            }
+            Ok(MetaOutcome::Continue)
+        }
+        "diff" => {
+            let (base, label) = match rest {
+                [] => (pgarbor::DiffBase::ForkPoint, "the fork point".to_string()),
+                [against] => (
+                    pgarbor::DiffBase::Branch(pgarbor_branches::BranchRef::name(against.clone())),
+                    format!("branch \"{against}\""),
+                ),
+                _ => {
+                    write_diagnostic(ctx, "usage: \\branch diff [AGAINST]");
+                    return Ok(MetaOutcome::Continue);
+                }
+            };
+            match session.database().diff_branch(&current, &base) {
+                Ok(diff) => {
+                    ctx.out_line(&format!(
+                        "schema of \"{}\" (commit {}) compared with {label} (commit {})",
+                        diff.branch, diff.head_seq, diff.base_seq
+                    ));
+                    if diff.schema.is_empty() {
+                        ctx.out_line("no schema changes");
+                    } else {
+                        for line in pgarbor::render_diff(&diff.schema).lines() {
+                            ctx.out_line(&crate::style::diff_line(ctx.color_out, line));
+                        }
+                    }
+                }
+                Err(error) => {
+                    let no_fork = base == pgarbor::DiffBase::ForkPoint
+                        && error.sqlstate == pgarbor::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE;
+                    let mut cli = CliError::from(error);
+                    if no_fork {
+                        cli.hint = Some("pass a branch name: \\branch diff AGAINST".to_string());
+                    }
+                    cli.render(ctx);
+                    ctx.failed = true;
+                }
+            }
+            Ok(MetaOutcome::Continue)
+        }
+        "undo" => run_branch_undo(ctx, session, settings, &current, rest),
+        other => {
+            write_diagnostic(
+                ctx,
+                &format!(
+                    "unknown \\branch subcommand \"{other}\"; expected list, tree, create, switch, delete, diff or undo"
+                ),
+            );
+            Ok(MetaOutcome::Continue)
+        }
+    }
+}
+
+fn run_branch_undo(
+    ctx: &mut Ctx,
+    session: &mut Session,
+    settings: &mut ShellSettings,
+    current: &str,
+    rest: &[String],
+) -> Result<MetaOutcome, CliError> {
+    let branches = session.database().list_branches(false).map_err(CliError::from)?;
+    let current_info = branches.iter().find(|b| b.name == current);
+    let undo_prefix = format!("{current}-undo-");
+    let undo_branches: Vec<String> = branches
+        .iter()
+        .filter(|b| b.name.starts_with(&undo_prefix))
+        .map(|b| b.name.clone())
+        .collect();
+    let snapshots = current_info.map(|b| b.snapshots.clone()).unwrap_or_default();
+
+    let Some(target) = rest.first() else {
+        if snapshots.is_empty() && undo_branches.is_empty() {
+            ctx.out_line(&format!("No snapshots or undo branches found for \"{current}\"."));
+            ctx.out_line(&format!(
+                "Hint: save a snapshot with: pgarbor branch snapshot create {current} <label>"
+            ));
+            ctx.out_line(&format!(
+                "Hint: to rewind to the fork point: pgarbor branch reset {current} --to-fork --yes"
+            ));
+            return Ok(MetaOutcome::Continue);
+        }
+        if let Some(latest_snap) = snapshots.last() {
+            ctx.out_line(&format!("Latest snapshot on \"{current}\": \"{latest_snap}\""));
+            ctx.out_line(&format!(
+                "Hint: run \\branch undo {latest_snap} or: pgarbor branch reset {current} --to-snapshot {latest_snap} --yes"
+            ));
+        }
+        if let Some(latest_undo) = undo_branches.last() {
+            ctx.out_line(&format!("Latest undo branch for \"{current}\": \"{latest_undo}\""));
+            ctx.out_line(&format!("Hint: run \\branch undo {latest_undo} (switches without discarding changes)"));
+        }
+        return Ok(MetaOutcome::Continue);
+    };
+    if rest.len() > 1 {
+        write_diagnostic(ctx, "usage: \\branch undo [SNAPSHOT_OR_BRANCH]");
+        return Ok(MetaOutcome::Continue);
+    }
+    // Switching to an existing undo branch (or any other active branch) is non-destructive.
+    if branches.iter().any(|b| b.name == *target) {
+        return switch_branch(ctx, session, settings, target);
+    }
+    if !snapshots.iter().any(|s| s == target) {
+        write_diagnostic(
+            ctx,
+            &format!("no snapshot or undo branch \"{target}\" found for \"{current}\""),
+        );
+        if let Some(latest_snap) = snapshots.last() {
+            ctx.out_line(&format!("Hint: latest snapshot is \"{latest_snap}\""));
+        }
+        if let Some(latest_undo) = undo_branches.last() {
+            ctx.out_line(&format!("Hint: latest undo branch is \"{latest_undo}\""));
+        }
+        return Ok(MetaOutcome::Continue);
+    }
+    if let Some(id) = current_info.and_then(|b| pgarbor_common::BranchId::parse(&b.id)) {
+        if session.database().engine().branches().is_protected(&id).unwrap_or(false) {
+            write_diagnostic(
+                ctx,
+                &format!(
+                    "cannot rewind protected branch \"{current}\" (run: pgarbor branch unprotect {current})"
+                ),
+            );
+            return Ok(MetaOutcome::Continue);
+        }
+    }
+    let Some(parking_branch) = branches
+        .iter()
+        .find(|b| b.name != current)
+        .map(|b| b.name.clone())
+    else {
+        write_diagnostic(
+            ctx,
+            &format!(
+                "cannot rewind the only active branch \"{current}\" while this session holds it open"
+            ),
+        );
+        ctx.out_line(&format!(
+            "Hint: pgarbor branch reset {current} --to-snapshot {target} --yes"
+        ));
+        return Ok(MetaOutcome::Continue);
+    };
+    let db = session.database().clone();
+    let session_opts = pgarbor::SessionOptions {
+        user: session.user_name().to_owned(),
+        database: session.database_name().to_owned(),
+        application_name: "pgarbor shell".to_owned(),
+        ..pgarbor::SessionOptions::default()
+    };
+    let parking = match db.session(&parking_branch, session_opts.clone()) {
+        Ok(s) => s,
+        Err(error) => {
+            CliError::from(error).render(ctx);
+            ctx.failed = true;
+            return Ok(MetaOutcome::Continue);
+        }
+    };
+    let old = std::mem::replace(session, parking);
+    old.close();
+    let recovery = format!("{current}-before-undo-{}", crate::humanize::now_unix_ms());
+    let reset_res = db.reset_branch_with_recovery(
+        current,
+        pgarbor_branches::ResetTarget::Snapshot(target.clone()),
+        Some(&recovery),
+        false,
+    );
+    match db.session(current, session_opts) {
+        Ok(restored) => {
+            let park = std::mem::replace(session, restored);
+            park.close();
+        }
+        Err(error) => {
+            settings.disconnected = true;
+            CliError::from(error).render(ctx);
+            ctx.failed = true;
+            return Ok(MetaOutcome::Continue);
+        }
+    }
+    match reset_res {
+        Ok(info) => {
+            ctx.out_line(&format!(
+                "Rewound branch \"{current}\" to snapshot \"{target}\" (head commit {}, recovery snapshot \"{recovery}\").",
+                info.head_seq
+            ));
+        }
+        Err(error) => {
+            CliError::from(error).render(ctx);
+            ctx.failed = true;
+        }
+    }
+    Ok(MetaOutcome::Continue)
 }
 
 /// Short SQL syntax help for `\h`: (command, one-line description, syntax). Written for this
@@ -1172,5 +1488,114 @@ mod interpolation_tests {
         run_meta(&mut ctx, &mut session, &mut settings, "main", &format!("\\i {}", dc_file.display())).expect("run_meta");
         assert!(settings.disconnected);
         assert!(!text_of(&out).contains("AFTER_C"), "stdout: {}", text_of(&out));
+    }
+
+    #[test]
+    fn branch_meta_supports_full_workflow() {
+        use super::{run_meta, ShellSettings};
+        use crate::ctx::Ctx;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if let Ok(mut b) = self.0.lock() {
+                    b.extend_from_slice(data);
+                }
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let run = |session: &mut pgarbor::Session, settings: &mut ShellSettings, cmd: &str, color: bool| {
+            let (out, err) = (Buf::default(), Buf::default());
+            let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+            ctx.color_out = color;
+            run_meta(&mut ctx, session, settings, "main", cmd).expect("run_meta");
+            let stdout = String::from_utf8_lossy(&out.0.lock().expect("lock").clone()).into_owned();
+            let stderr = String::from_utf8_lossy(&err.0.lock().expect("lock").clone()).into_owned();
+            (ctx.failed, stdout, stderr)
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("branch-meta.pga");
+        let db = pgarbor::Database::create(&db_path, pgarbor::OpenOptions::default()).expect("create db");
+        let mut session = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+        let mut settings = ShellSettings { interactive: true, ..ShellSettings::default() };
+
+        let (failed, out, _) = run(&mut session, &mut settings, "\\branch", false);
+        assert!(!failed);
+        assert_eq!(out, "Branch: main\n");
+
+        let (failed, out, _) = run(&mut session, &mut settings, "\\branch create feat/one", false);
+        assert!(!failed, "{out}");
+        assert!(out.contains("Created branch \"feat/one\" from \"main\""), "{out}");
+
+        let (failed, out, _) = run(&mut session, &mut settings, "\\branch switch feat/one", false);
+        assert!(!failed);
+        assert_eq!(session.branch_name(), "feat/one");
+        assert!(out.contains("feat/one"), "{out}");
+
+        let (failed, out, _) = run(&mut session, &mut settings, "\\branch list", false);
+        assert!(!failed);
+        assert!(out.contains("feat/one | main |") && out.contains("| *"), "{out}");
+
+        let (failed, out, _) = run(&mut session, &mut settings, "\\branch tree", false);
+        assert!(!failed);
+        assert!(out.contains("main *") && out.contains("feat/one [current]"), "{out}");
+
+        // Refuse deleting current and default branches safely.
+        let (failed, _, err) = run(&mut session, &mut settings, "\\branch delete feat/one", false);
+        assert!(failed);
+        assert!(err.contains("cannot delete the current branch"), "{err}");
+        let (failed, _, err) = run(&mut session, &mut settings, "\\branch delete main", false);
+        assert!(failed);
+        assert!(err.contains("cannot delete the default branch"), "{err}");
+
+        // Diff shows schema additions with color when enabled.
+        assert!(session.simple_query_raw("CREATE TABLE notes (id int)").error.is_none());
+        let (failed, plain_diff, _) = run(&mut session, &mut settings, "\\branch diff", false);
+        assert!(!failed);
+        assert!(plain_diff.contains("+ table public.notes"), "{plain_diff}");
+        assert!(!plain_diff.contains("\x1b["), "{plain_diff}");
+        let (failed, color_diff, _) = run(&mut session, &mut settings, "\\branch diff main", true);
+        assert!(!failed);
+        assert!(color_diff.contains("\x1b[32m+ table public.notes\x1b[0m"), "{color_diff:?}");
+
+        // Undo hint without snapshot, then snapshot + rewind.
+        let (failed, out, _) = run(&mut session, &mut settings, "\\branch undo", false);
+        assert!(!failed);
+        assert!(out.contains("No snapshots or undo branches found"), "{out}");
+        db.create_snapshot("feat/one", "before-drop").expect("snapshot");
+        let (failed, out, _) = run(&mut session, &mut settings, "\\branch undo", false);
+        assert!(!failed);
+        assert!(out.contains("before-drop"), "{out}");
+        assert!(session.simple_query_raw("CREATE TABLE extra (id int)").error.is_none());
+        let (failed, out, err) = run(&mut session, &mut settings, "\\branch undo before-drop", false);
+        assert!(!failed, "stderr: {err}");
+        assert!(out.contains("Rewound branch \"feat/one\" to snapshot \"before-drop\""), "{out}");
+        assert_eq!(session.branch_name(), "feat/one");
+        let (failed, diff_after, _) = run(&mut session, &mut settings, "\\branch diff before-drop", false);
+        assert!(failed || !diff_after.contains("extra"));
+        let (failed, diff_now, _) = run(&mut session, &mut settings, "\\branch diff", false);
+        assert!(!failed);
+        assert!(diff_now.contains("notes") && !diff_now.contains("extra"), "{diff_now}");
+
+        // Switch back and delete feat/one.
+        let (failed, _, _) = run(&mut session, &mut settings, "\\branch switch main", false);
+        assert!(!failed);
+        let (failed, out, err) = run(&mut session, &mut settings, "\\branch delete feat/one", false);
+        assert!(!failed, "stderr: {err}");
+        assert!(out.contains("Deleted branch \"feat/one\""), "{out}");
+
+        // Unknown subcommand fails cleanly.
+        let (failed, _, err) = run(&mut session, &mut settings, "\\branch bogus", false);
+        assert!(failed);
+        assert!(err.contains("unknown \\branch subcommand"), "{err}");
+
+        session.close();
+        db.close().expect("close");
     }
 }

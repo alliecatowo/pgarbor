@@ -37,6 +37,12 @@ pub fn locale_from_env() -> Option<String> {
 /// Draw `nodes` as a tree, one line per branch, each line ending without a newline.
 /// Roots and siblings are in name order. A branch in a parent cycle is drawn as a root.
 pub fn render(nodes: &[Node], glyphs: Glyphs) -> String {
+    render_styled(nodes, glyphs, false)
+}
+
+/// Like [`render`], adding semantic ANSI colors when `color` is true (bold cyan default `*`,
+/// dim `[deleted]`, green active markers such as `[served]` or `[current]`).
+pub fn render_styled(nodes: &[Node], glyphs: Glyphs, color: bool) -> String {
     let names: HashSet<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
     let mut children: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut roots: Vec<usize> = Vec::new();
@@ -52,29 +58,55 @@ pub fn render(nodes: &[Node], glyphs: Glyphs) -> String {
     let mut seen = vec![false; nodes.len()];
     let mut lines: Vec<String> = Vec::with_capacity(nodes.len());
     for &root in &roots {
-        if !seen[root] { draw(nodes, &children, glyphs, root, "", None, &mut seen, &mut lines); }
+        if !seen[root] { draw(nodes, &children, glyphs, root, "", None, color, &mut seen, &mut lines); }
     }
     // Anything still unseen is part of a parent cycle: show it as a root rather than drop it.
     for i in 0..nodes.len() {
-        if !seen[i] { draw(nodes, &children, glyphs, i, "", None, &mut seen, &mut lines); }
+        if !seen[i] { draw(nodes, &children, glyphs, i, "", None, color, &mut seen, &mut lines); }
     }
     lines.join("\n")
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw(nodes: &[Node], children: &BTreeMap<&str, Vec<usize>>, glyphs: Glyphs, idx: usize, prefix: &str,
-        last: Option<bool>, seen: &mut [bool], lines: &mut Vec<String>) {
+        last: Option<bool>, color: bool, seen: &mut [bool], lines: &mut Vec<String>) {
     seen[idx] = true;
     let node = &nodes[idx];
     let connector = match last { None => "", Some(true) => glyphs.last, Some(false) => glyphs.branch };
-    let marks = if node.marks.is_empty() { String::new() } else { format!(" {}", node.marks) };
-    lines.push(format!("{prefix}{connector}{}{marks}", node.name));
+    let stem = format!("{prefix}{connector}");
+    let styled_stem = if stem.is_empty() {
+        stem
+    } else {
+        crate::style::paint(color, crate::style::SGR_DIM, &stem)
+    };
+    let is_deleted = node.marks.split_whitespace().any(|m| m == "[deleted]");
+    let is_default = node.marks.split_whitespace().any(|m| m == "*");
+    let styled_name = if is_deleted {
+        crate::style::paint(color, crate::style::SGR_DIM, &node.name)
+    } else if is_default {
+        crate::style::paint(color, crate::style::SGR_BOLD_CYAN, &node.name)
+    } else {
+        node.name.clone()
+    };
+    let marks = if node.marks.is_empty() {
+        String::new()
+    } else if !color {
+        format!(" {}", node.marks)
+    } else {
+        let styled_marks: Vec<String> = node.marks.split_whitespace().map(|mark| match mark {
+            "*" => crate::style::paint(true, crate::style::SGR_BOLD_CYAN, mark),
+            "[deleted]" => crate::style::paint(true, crate::style::SGR_DIM, mark),
+            _ => crate::style::paint(true, crate::style::SGR_OK, mark),
+        }).collect();
+        format!(" {}", styled_marks.join(" "))
+    };
+    lines.push(format!("{styled_stem}{styled_name}{marks}"));
     let child_prefix = match last { None => prefix.to_string(), Some(true) => format!("{prefix}{}", glyphs.gap), Some(false) => format!("{prefix}{}", glyphs.pipe) };
     let kids: Vec<usize> = children.get(node.name.as_str()).map(|v| v.iter().copied().filter(|&k| !seen[k]).collect()).unwrap_or_default();
     let count = kids.len();
     for (n, kid) in kids.into_iter().enumerate() {
         if seen[kid] { continue; }
-        draw(nodes, children, glyphs, kid, &child_prefix, Some(n + 1 == count), seen, lines);
+        draw(nodes, children, glyphs, kid, &child_prefix, Some(n + 1 == count), color, seen, lines);
     }
 }
 
@@ -120,5 +152,20 @@ mod tests {
         assert_eq!(glyphs_for(true, Some("C")), ASCII);
         assert_eq!(glyphs_for(false, Some("en_US.UTF-8")), ASCII);
         assert_eq!(glyphs_for(true, None), ASCII);
+    }
+
+    #[test]
+    fn render_styled_colors_markers_only_when_enabled() {
+        let nodes = vec![
+            node("main", None, "* [served]"),
+            node("old", Some("main"), "[deleted]"),
+        ];
+        assert_eq!(render_styled(&nodes, ASCII, false), render(&nodes, ASCII));
+        let styled = render_styled(&nodes, ASCII, true);
+        assert!(styled.contains("\x1b[01;36mmain\x1b[0m"), "{styled:?}");
+        assert!(styled.contains("\x1b[01;36m*\x1b[0m"), "{styled:?}");
+        assert!(styled.contains("\x1b[32m[served]\x1b[0m"), "{styled:?}");
+        assert!(styled.contains("\x1b[2m[deleted]\x1b[0m"), "{styled:?}");
+        assert!(styled.contains("\x1b[2mold\x1b[0m"), "{styled:?}");
     }
 }

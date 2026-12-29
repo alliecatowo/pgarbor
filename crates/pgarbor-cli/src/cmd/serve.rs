@@ -302,6 +302,8 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
                 on_demand: false,
             }],
             control: None,
+            branch_routing: cfg.branch_routing,
+            auto_branch: cfg.auto_branch,
         };
         if let Err(e) = crate::serve_registry::write_info(&params.target.db_path, &info) {
             ctx.info(&format!("pgarbor: warning: {e}"));

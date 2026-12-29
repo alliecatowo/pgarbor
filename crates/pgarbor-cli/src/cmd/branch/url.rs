@@ -24,7 +24,7 @@ pub struct BranchUrlReport {
     pub live: bool,
 }
 
-fn encode_component(value: &str) -> String {
+pub(crate) fn encode_component(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
@@ -47,6 +47,54 @@ pub fn format_url(user: &str, host: &str, port: u16, database: &str) -> String {
         encode_component(user),
         encode_component(database)
     )
+}
+
+/// Format a wire-routed URL targeting `database@branch` (matching `startup_flow.rs` rsplit on `@`).
+pub fn format_routed_url(user: &str, host: &str, port: u16, database: &str, branch: &str) -> String {
+    format_url(user, host, port, &format!("{database}@{branch}"))
+}
+
+fn normalize_client_host(host: &str) -> String {
+    if host == "0.0.0.0" {
+        "127.0.0.1".to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+fn resolve_from_serve_info(
+    info: &crate::reports::ServeInfo,
+    branch_name: &str,
+    user: &str,
+    database: &str,
+) -> Option<BranchUrlReport> {
+    if let Some(listener) = info.listeners.iter().find(|l| l.branch == branch_name) {
+        let host = normalize_client_host(&listener.host);
+        let url = format_url(user, &host, listener.port, database);
+        return Some(BranchUrlReport {
+            branch: listener.branch.clone(),
+            branch_id: listener.branch_id.clone().unwrap_or_default(),
+            host,
+            port: listener.port,
+            url,
+            live: true,
+        });
+    }
+    if info.branch_routing {
+        if let Some(listener) = info.listeners.first() {
+            let host = normalize_client_host(&listener.host);
+            let url = format_routed_url(user, &host, listener.port, database, branch_name);
+            return Some(BranchUrlReport {
+                branch: branch_name.to_string(),
+                branch_id: String::new(),
+                host,
+                port: listener.port,
+                url,
+                live: true,
+            });
+        }
+    }
+    None
 }
 
 pub fn run(
@@ -75,21 +123,8 @@ pub fn resolve_branch_url(
     default_host: &str,
 ) -> CliResult<BranchUrlReport> {
     if let Some(info) = serve_registry::read_info(db_path)? {
-        if let Some(listener) = info.listeners.iter().find(|l| l.branch == branch_name) {
-            let host = if listener.host == "0.0.0.0" {
-                "127.0.0.1".to_string()
-            } else {
-                listener.host.clone()
-            };
-            let url = format_url(user, &host, listener.port, database);
-            return Ok(BranchUrlReport {
-                branch: listener.branch.clone(),
-                branch_id: listener.branch_id.clone().unwrap_or_default(),
-                host,
-                port: listener.port,
-                url,
-                live: true,
-            });
+        if let Some(report) = resolve_from_serve_info(&info, branch_name, user, database) {
+            return Ok(report);
         }
     }
 
@@ -121,7 +156,29 @@ pub fn resolve_branch_url(
 
 #[cfg(test)]
 mod tests {
-    use super::format_url;
+    use super::{format_routed_url, format_url, resolve_from_serve_info};
+    use crate::reports::{ListenerInfo, ServeInfo};
+
+    fn sample_serve_info(branch_routing: bool, auto_branch: bool) -> ServeInfo {
+        ServeInfo {
+            format: crate::serve_registry::INFO_FORMAT.to_string(),
+            pid: std::process::id(),
+            db_path: "dev.pga".to_string(),
+            db_uuid: "uuid".to_string(),
+            started_unix_ms: 0,
+            listeners: vec![ListenerInfo {
+                branch: "main".to_string(),
+                branch_id: Some("id-main".to_string()),
+                host: "0.0.0.0".to_string(),
+                port: 5432,
+                socket_dir: None,
+                on_demand: false,
+            }],
+            control: None,
+            branch_routing,
+            auto_branch,
+        }
+    }
 
     #[test]
     fn formats_ipv4_and_ipv6_urls() {
@@ -133,5 +190,28 @@ mod tests {
             format_url("alice", "::1", 5434, "app db"),
             "postgres://alice@[::1]:5434/app%20db?sslmode=disable"
         );
+    }
+
+    #[test]
+    fn formats_and_resolves_wire_routed_urls() {
+        assert_eq!(
+            format_routed_url("postgres", "127.0.0.1", 5432, "postgres", "feature/login"),
+            "postgres://postgres@127.0.0.1:5432/postgres%40feature%2Flogin?sslmode=disable"
+        );
+        let routed = resolve_from_serve_info(&sample_serve_info(true, false), "feature/login", "app", "mydb")
+            .expect("wire-routed listener");
+        assert!(routed.live);
+        assert_eq!(routed.host, "127.0.0.1");
+        assert_eq!(routed.port, 5432);
+        assert_eq!(routed.url, "postgres://app@127.0.0.1:5432/mydb%40feature%2Flogin?sslmode=disable");
+
+        // Dedicated listener takes precedence over wire routing.
+        let direct = resolve_from_serve_info(&sample_serve_info(true, true), "main", "postgres", "postgres")
+            .expect("direct listener");
+        assert_eq!(direct.url, "postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable");
+        assert_eq!(direct.branch_id, "id-main");
+
+        // When branch_routing is off, do not route another branch to main's listener.
+        assert!(resolve_from_serve_info(&sample_serve_info(false, false), "feature/login", "postgres", "postgres").is_none());
     }
 }

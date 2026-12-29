@@ -673,6 +673,8 @@ mod tests {
             started_unix_ms: 0,
             listeners: vec![served],
             control: None,
+            branch_routing: false,
+            auto_branch: false,
         };
         crate::serve_registry::write_info(&path, &info).expect("write");
         let control = ControlServer::start(
