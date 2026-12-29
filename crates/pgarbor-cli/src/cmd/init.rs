@@ -31,6 +31,9 @@ pub fn run(ctx: &mut Ctx, args: &InitArgs) -> CliResult<Exit> {
         return Err(CliError::usage("page size must be a power of two in 4096..=65536"));
     }
     pgarbor_branches::name::validate_branch_name(&args.branch).map_err(|e| CliError::usage(e.into_inner().message))?;
+    if args.encrypt && crate::open::active_encryption_key().is_none() {
+        return Err(CliError::usage("--encrypt requires --key-env or --key-file"));
+    }
     let parent = args.file.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
     if !parent.is_dir() { return Err(CliError::not_found(format!("directory \"{}\" does not exist", parent.display()))); }
     let (created, uuid, page_size) = if args.file.exists() {
@@ -38,7 +41,12 @@ pub fn run(ctx: &mut Ctx, args: &InitArgs) -> CliResult<Exit> {
         let db = crate::open::open_container_readonly(&args.file, pgarbor_storage::VerifyLevel::Roots)?;
         (false, db.db_uuid(), db.page_size())
     } else {
-        let opts = pgarbor::OpenOptions { page_size: requested_page_size, initial_branch: args.branch.clone(), ..Default::default() };
+        let opts = pgarbor::OpenOptions {
+            page_size: requested_page_size,
+            initial_branch: args.branch.clone(),
+            encryption_key: crate::open::active_encryption_key(),
+            ..Default::default()
+        };
         // CreateNew in storage prevents clobbering a concurrent creator. Do not unlink on failure:
         // without an ownership token that could remove the concurrent creator's database.
         let db = pgarbor::Database::create(&args.file, opts)?;

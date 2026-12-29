@@ -950,6 +950,21 @@ impl FileIo for EncryptedFile {
     fn unlock(&self) -> io::Result<()> {
         self.inner.unlock()
     }
+
+    fn set_crypto_identity(&self, db_uuid: DatabaseUuid, page_size: u32) -> io::Result<()> {
+        if !is_valid_page_size(page_size) {
+            return Err(EncryptedPageError::InvalidParameters("invalid page size").into());
+        }
+        let mut guard = self.meta.write().map_err(|_| meta_lock_err())?;
+        if let Some(existing) = guard.as_ref() {
+            if existing.db_uuid != db_uuid || existing.page_size != page_size {
+                return Err(EncryptedPageError::IdentityMismatch.into());
+            }
+        } else {
+            *guard = Some(DerivedFileState::derive(&self.key, db_uuid, page_size));
+        }
+        Ok(())
+    }
 }
 
 /// [`Vfs`] wrapper that transparently encrypts and authenticates data pages at rest.
@@ -1011,6 +1026,10 @@ impl<V: Vfs> Vfs for EncryptedVfs<V> {
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         self.inner.sync_dir(dir)
+    }
+
+    fn is_encrypted(&self) -> bool {
+        true
     }
 }
 
@@ -1441,5 +1460,143 @@ mod tests {
             f2.read_at(PAGES_OFFSET + 4096, &mut out).expect_err("swapped p2").kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn set_crypto_identity_validates_and_rejects_mismatch() {
+        let mem = MemVfs::new();
+        let key = EncryptionKey::from_raw([0x33u8; 32]);
+        let vfs = Arc::new(EncryptedVfs::new(mem, key));
+        let path = Path::new("/id.pga");
+        let f = vfs.open(path, OpenMode::CreateNew).expect("create");
+        assert_eq!(
+            f.set_crypto_identity(DatabaseUuid([1u8; 16]), 1000).expect_err("bad ps").kind(),
+            io::ErrorKind::InvalidInput
+        );
+        f.set_crypto_identity(DatabaseUuid([1u8; 16]), 4096).expect("seed");
+        // Idempotent with matching identity.
+        f.set_crypto_identity(DatabaseUuid([1u8; 16]), 4096).expect("same");
+        // Reject mismatched UUID or page size.
+        assert_eq!(
+            f.set_crypto_identity(DatabaseUuid([2u8; 16]), 4096).expect_err("diff uuid").kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            f.set_crypto_identity(DatabaseUuid([1u8; 16]), 8192).expect_err("diff ps").kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn compact_and_export_preserve_encryption_and_leak_zero_plaintext() {
+        use crate::container::CompactOptions;
+        use crate::export::{ExportBuilder, ExportOptions};
+        use crate::roots::NoNestedRoots;
+
+        let mem = MemVfs::new();
+        let good_key = EncryptionKey::from_raw([0x55u8; 32]);
+        let wrong_key = EncryptionKey::from_raw([0x66u8; 32]);
+        let base_dyn: Arc<dyn Vfs> = Arc::new(mem.clone());
+        let enc_vfs: Arc<dyn Vfs> = Arc::new(EncryptedVfs::new(base_dyn.clone(), good_key.clone()));
+        assert!(enc_vfs.is_encrypted());
+        let wrong_vfs: Arc<dyn Vfs> = Arc::new(EncryptedVfs::new(base_dyn.clone(), wrong_key));
+        let src_path = Path::new("/enc_compact.pga");
+        let exp_path = Path::new("/enc_export.pga");
+        let copts = CreateOptions { page_size: 4096, sync: SyncMode::Off, ..CreateOptions::default() };
+        let oopts = OpenOptions { verify: VerifyLevel::Full, sync: SyncMode::Off, ..OpenOptions::default() };
+
+        let secret = b"SUPER_SECRET_COMPACT_EXPORT_PAYLOAD_12345";
+        let old_secret = b"RETIRED_DEAD_PAGE_SECRET_MARKER_99999";
+
+        let c = Container::create_with(enc_vfs.clone(), src_path, &copts).expect("create");
+        {
+            let mut w = c.begin_write().expect("w1");
+            let d = w.put(w.directory_root(), b"dead", old_secret).expect("put dead").root;
+            w.set_directory_root(d);
+            w.commit().expect("c1");
+        }
+        {
+            let mut w = c.begin_write().expect("w2");
+            let d = w.put(w.directory_root(), b"live", secret).expect("put live").root;
+            let d = w.put(d, b"dead", b"overwritten").expect("overwrite").root;
+            w.set_directory_root(d);
+            w.commit().expect("c2");
+        }
+
+        // Compact via Arc<dyn Vfs> wrapping EncryptedVfs.
+        let _rep = c.compact(&NoNestedRoots, &CompactOptions::default()).expect("compact");
+        c.close().expect("close");
+
+        let compacted_raw = mem.read_bytes(src_path).expect("compacted raw");
+        let sb0 = *Superblock::decode(&compacted_raw[..SUPERBLOCK_SLOT_SIZE])
+            .expect("dec0")
+            .valid()
+            .expect("valid0");
+        assert_ne!(sb0.feature_flags & FEATURE_ENCRYPTED_PAGES, 0);
+        for needle in [secret.as_slice(), old_secret.as_slice(), b"overwritten", b"PGAp"] {
+            assert!(
+                !compacted_raw.windows(needle.len()).any(|w| w == needle),
+                "compacted raw file leaked plaintext"
+            );
+        }
+
+        // Wrong key and missing key fail closed on compacted file.
+        let wrong_err = Container::open_with(wrong_vfs.clone(), src_path, &oopts).expect_err("wrong key must fail");
+        assert!(
+            wrong_err.message.contains("authentication")
+                || wrong_err.detail.as_deref().unwrap_or("").contains("authentication"),
+            "unexpected wrong-key error: {wrong_err:?}"
+        );
+        assert_eq!(Container::open_with(base_dyn.clone(), src_path, &oopts).unwrap_err().sqlstate.code(), "XX001");
+        assert_eq!(mem.read_bytes(src_path).expect("after reject"), compacted_raw);
+
+        // Reopen compacted file with the right key and read rows.
+        let reopened = Container::open_with(enc_vfs.clone(), src_path, &oopts).expect("reopen compacted");
+        assert_eq!(reopened.snapshot().directory().get(b"live").expect("get"), Some(secret.to_vec()));
+        assert_eq!(reopened.snapshot().directory().get(b"dead").expect("get"), Some(b"overwritten".to_vec()));
+
+        // Export via ExportBuilder on EncryptedVfs (buffer small enough to trigger flush before finish).
+        let snap = reopened.snapshot();
+        let ex_opts = ExportOptions {
+            page_size: 4096,
+            sync: SyncMode::Off,
+            buffer_bytes: 1024,
+            ..ExportOptions::default()
+        };
+        let mut builder = ExportBuilder::create(enc_vfs.clone(), exp_path, &ex_opts).expect("export create");
+        let new_dir = builder
+            .copy_directory(&snap, snap.directory_root(), &NoNestedRoots)
+            .expect("copy dir");
+        builder.finish(new_dir).expect("export finish");
+        reopened.close().expect("close reopened");
+
+        let exported_raw = mem.read_bytes(exp_path).expect("exported raw");
+        let esb0 = *Superblock::decode(&exported_raw[..SUPERBLOCK_SLOT_SIZE])
+            .expect("edec0")
+            .valid()
+            .expect("evalid0");
+        assert_ne!(esb0.feature_flags & FEATURE_ENCRYPTED_PAGES, 0);
+        for needle in [secret.as_slice(), old_secret.as_slice(), b"overwritten", b"PGAp"] {
+            assert!(
+                !exported_raw.windows(needle.len()).any(|w| w == needle),
+                "exported raw file leaked plaintext"
+            );
+        }
+
+        // Wrong key and missing key fail closed on exported file.
+        let wrong_exp_err = Container::open_with(wrong_vfs, exp_path, &oopts).expect_err("wrong key must fail");
+        assert!(
+            wrong_exp_err.message.contains("authentication")
+                || wrong_exp_err.detail.as_deref().unwrap_or("").contains("authentication"),
+            "unexpected wrong-key export error: {wrong_exp_err:?}"
+        );
+        assert_eq!(Container::open_with(base_dyn, exp_path, &oopts).unwrap_err().sqlstate.code(), "XX001");
+        assert_eq!(mem.read_bytes(exp_path).expect("after exp reject"), exported_raw);
+
+        // Reopen exported file with the right key.
+        let exp_reopened = Container::open_with(enc_vfs, exp_path, &oopts).expect("reopen exported");
+        assert_eq!(exp_reopened.snapshot().directory().get(b"live").expect("get"), Some(secret.to_vec()));
+        assert_eq!(exp_reopened.snapshot().directory().get(b"dead").expect("get"), Some(b"overwritten".to_vec()));
+        exp_reopened.close().expect("close exported");
     }
 }

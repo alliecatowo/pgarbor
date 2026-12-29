@@ -173,6 +173,17 @@ impl ExportBuilder {
             opts.created_unix_ms.unwrap_or_else(now_unix_ms),
         );
         sb.commit_seq = opts.commit_seq;
+        if vfs.is_encrypted() {
+            sb.feature_flags |= crate::format::consts::FEATURE_ENCRYPTED_PAGES;
+            if let Err(e) = file.set_crypto_identity(sb.db_uuid, sb.page_size) {
+                if file.try_lock(LockMode::Exclusive).is_ok()
+                    && vfs.is_current_file(&tmp, file.as_ref()).unwrap_or(false)
+                {
+                    let _ = vfs.remove_file(&tmp);
+                }
+                return Err(error::write_failed(&tmp, &e));
+            }
+        }
         Ok(ExportBuilder {
             vfs,
             final_path: dest.to_path_buf(),
