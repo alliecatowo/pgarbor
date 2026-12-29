@@ -47,6 +47,12 @@ pub struct Cli {
     /// When to use color: `auto` only on a terminal (and not with NO_COLOR or TERM=dumb), `always`, or `never`.
     #[arg(long, global = true, value_enum, default_value = "auto", value_name = "WHEN")]
     pub color: crate::style::ColorWhen,
+    /// Environment variable holding a 256-bit encryption key (`64` hex chars, optional `hex:`, or `passphrase:<text>`).
+    #[arg(long = "key-env", global = true, value_name = "VAR")]
+    pub key_env: Option<String>,
+    /// File holding a 256-bit encryption key (`32` raw bytes, `64` hex chars, optional `hex:`, or `passphrase:<text>`).
+    #[arg(long = "key-file", global = true, value_name = "FILE")]
+    pub key_file: Option<PathBuf>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -404,6 +410,9 @@ pub struct InitArgs {
     /// Succeed (exit 0) if the file already is a valid PGArbor database.
     #[arg(long)]
     pub if_not_exists: bool,
+    /// Create an encrypted database file (requires --key-env or --key-file).
+    #[arg(long)]
+    pub encrypt: bool,
 }
 
 // CONTRACT

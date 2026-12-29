@@ -86,13 +86,34 @@ Feature flag: `FEATURE_ENCRYPTED_PAGES`
   with `io::ErrorKind::InvalidInput`.
 - `FileIo::punch_hole` returns `ErrorKind::Unsupported` (zeroing holes would break ciphertext and
   MAC integrity).
-- `ExportBuilder` writes pages before superblock slots, so encrypted compaction/export is left as
-  future work requiring explicit header metadata propagation before the first page flush.
-- Because `container/recovery.rs` is not yet encryption-aware, opening an encrypted container
-  through a plain writable `Vfs` on a build that knows `FEATURE_ENCRYPTED_PAGES` would truncate
-  trailing MAC bytes before `VerifyLevel` fails; a follow-up integration lane should gate
-  `FEATURE_ENCRYPTED_PAGES` inside `recovery::recover` (or pass a marker on `Vfs`) before tail
-  truncation.
+- `Vfs::is_encrypted(&self) -> bool` (default `false`) identifies encrypting wrappers
+  (`EncryptedVfs` returns `true`, and `impl<V: Vfs + ?Sized> Vfs for Arc<V>` delegates all `Vfs`
+  methods including `is_encrypted`).
+- `FileIo::set_crypto_identity(&self, db_uuid, page_size)` (default no-op) allows
+  `ExportBuilder::create_internal` to pre-seed `EncryptedFile`'s derived keys and set
+  `FEATURE_ENCRYPTED_PAGES` before the first page flush. If an identity is already cached,
+  `EncryptedFile` verifies `(db_uuid, page_size)` match and otherwise fails with
+  `EncryptedPageError::IdentityMismatch`.
+- **Encrypted compaction and export**: `ExportBuilder::create_internal` checks
+  `vfs.is_encrypted()`, sets `FEATURE_ENCRYPTED_PAGES` on the builder superblock, and calls
+  `file.set_crypto_identity(sb.db_uuid, sb.page_size)` before any data page is written. Both
+  `Container::compact()` and standalone `ExportBuilder` exports preserve `FEATURE_ENCRYPTED_PAGES`,
+  encrypt all output pages with zero plaintext leakage, and reject missing or wrong keys on reopen.
+- **Fail-closed recovery gate**: `recovery::recover` checks `FEATURE_ENCRYPTED_PAGES` against
+  `vfs.is_encrypted()` immediately after `choose_slot` and before `file.len()` or `file.set_len()`.
+  Opening an encrypted database without an encryption key fails closed with SQLSTATE `XX001`
+  (leaving raw file bytes, including trailing MAC bytes, completely untouched). Opening an
+  unencrypted database with an encryption key also fails closed with SQLSTATE `XX001`.
+- **Embedded `Database` & CLI integration**:
+  - `pgarbor` re-exports `EncryptionKey` and adds `OpenOptions::encryption_key: Option<EncryptionKey>`
+    (default `None`); `OpenOptions::to_engine_options` wraps the base `Vfs` (`self.vfs` or `OsVfs`
+    on non-wasm targets) in `EncryptedVfs`.
+  - `pgarbor-cli` adds global `--key-env <VAR>` and `--key-file <FILE>` flags (mutually exclusive)
+    supporting 32 raw bytes (file only), 64 hex chars (optional `hex:` prefix), or
+    `passphrase:<text>` (derived via PBKDF2-HMAC-SHA256 with default iterations and salt
+    `pgarbor-at-rest-v1`). `pgarbor init --encrypt` requires one of these flags and creates an
+    encrypted database; all commands opening via `open_database` or `open_container_readonly`
+    automatically apply the active key through a thread-local RAII guard.
 
 ## 5. Security considerations
 
