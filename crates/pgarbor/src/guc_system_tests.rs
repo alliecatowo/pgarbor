@@ -1,0 +1,285 @@
+use super::*;
+
+#[test]
+fn auto_conf_escape_roundtrip() {
+    let entries = vec![
+        ("work_mem".to_string(), "64MB".to_string()),
+        ("application_name".to_string(), "it's a\\test\nline".to_string()),
+    ];
+    let text = format_auto_conf(&entries);
+    assert!(text.starts_with(AUTO_CONF_HEADER));
+    let parsed = parse_auto_conf_entries(&text).expect("parse");
+    assert_eq!(parsed, entries);
+}
+
+#[test]
+fn validate_rejects_internal_and_disallowed() {
+    assert_eq!(validate_alter_system_param("server_version").unwrap_err().sqlstate.code(), "55P02");
+    assert_eq!(validate_alter_system_param("data_directory").unwrap_err().sqlstate.code(), "55P02");
+    assert_eq!(validate_alter_system_param("allow_alter_system").unwrap_err().sqlstate.code(), "55P02");
+    assert_eq!(validate_alter_system_param("work_mem").unwrap(), "work_mem");
+    assert_eq!(validate_alter_system_param("max_connections").unwrap(), "max_connections");
+}
+
+#[test]
+fn reload_tracks_pending_restart_and_precedence() {
+    let state = SystemConfigState::new(
+        vec![("work_mem".into(), "4MB".into()), ("max_connections".into(), "100".into())],
+        vec![],
+        vec![("statement_timeout".into(), "5s".into())],
+    );
+    let report = state
+        .reload(
+            vec![("work_mem".into(), "16MB".into()), ("max_connections".into(), "200".into())],
+            vec![("work_mem".into(), "32MB".into())],
+        )
+        .expect("reload");
+    assert_eq!(report.generation, 2);
+    assert!(report.applied.iter().any(|(k, v)| k == "work_mem" && v == "32MB"));
+    assert!(report.pending_restart.iter().any(|(k, v)| k == "max_connections" && v == "200"));
+    assert!(state.is_restart_pending("max_connections"));
+    let eff = state.effective();
+    assert!(eff.iter().any(|(k, v)| k == "max_connections" && v == "100"));
+    assert!(eff.iter().any(|(k, v)| k == "statement_timeout" && v == "5s"));
+}
+
+#[test]
+fn alter_system_wal_sync_method_reloads_live() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use pgarbor_storage::WalSyncMethod;
+
+    let db = Database::in_memory().expect("in_memory db");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fdatasync);
+
+    let hooks = Arc::new(AtomicUsize::new(0));
+    let hooks_cb = Arc::clone(&hooks);
+    db.on_config_reload(move || {
+        hooks_cb.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    });
+
+    let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");
+    s.simple_query("ALTER SYSTEM SET wal_sync_method = 'fsync_writethrough'").expect("alter system");
+    s.simple_query("SELECT pg_reload_conf()").expect("pg_reload_conf");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::FsyncWritethrough);
+    assert_eq!(hooks.load(Ordering::Relaxed), 1);
+
+    s.simple_query("ALTER SYSTEM SET wal_sync_method = 'fsync'").expect("alter system fsync");
+    #[cfg(not(target_arch = "wasm32"))]
+    reload_database_config(&db, None).expect("reload_database_config");
+    #[cfg(target_arch = "wasm32")]
+    reload_database_config(&db).expect("reload_database_config");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+    assert_eq!(hooks.load(Ordering::Relaxed), 2);
+
+    // ALTER SYSTEM RESET restores the open-time default.
+    s.simple_query("ALTER SYSTEM RESET wal_sync_method").expect("reset wal_sync_method");
+    s.simple_query("SELECT pg_reload_conf()").expect("pg_reload_conf after reset");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fdatasync);
+
+    // ALTER SYSTEM RESET ALL also restores the open-time default.
+    s.simple_query("ALTER SYSTEM SET wal_sync_method = 'fsync'").expect("alter system fsync 2");
+    s.simple_query("SELECT pg_reload_conf()").expect("pg_reload_conf fsync 2");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+    s.simple_query("ALTER SYSTEM RESET ALL").expect("reset all");
+    s.simple_query("SELECT pg_reload_conf()").expect("pg_reload_conf reset all");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fdatasync);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn malformed_auto_conf_wal_sync_method_does_not_poison_live_config() {
+    use pgarbor_storage::WalSyncMethod;
+
+    let db = Database::in_memory().expect("in_memory db");
+    let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");
+    s.simple_query("ALTER SYSTEM SET wal_sync_method = 'fsync'").expect("set fsync");
+    s.simple_query("SELECT pg_reload_conf()").expect("reload fsync");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+
+    let dir = std::env::temp_dir().join(format!("pgarbor-autoconf-test-{}", pgarbor_common::time::process_id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("postgresql.auto.conf");
+    let bad = format_auto_conf(&[("wal_sync_method".to_string(), "bogus_method".to_string())]);
+    std::fs::write(&path, bad).expect("write bad auto.conf");
+
+    let err = reload_database_config(&db, Some(&path)).expect_err("must reject invalid wal_sync_method");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(err.sqlstate.code(), "22023");
+    // Live engine and stored auto_conf remain untouched.
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+    let stored = db.engine().branches().auto_conf().expect("auto_conf");
+    assert!(stored.iter().any(|(k, v)| k == "wal_sync_method" && v == "fsync"));
+}
+
+#[test]
+fn reload_server_settings_atomic_is_single_read_and_clears_reset_wal_sync_method() {
+    use pgarbor_storage::WalSyncMethod;
+
+    let db = Database::in_memory().expect("in_memory db");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fdatasync);
+
+    db.engine()
+        .branches()
+        .alter_auto_conf(|s| {
+            s.push(("work_mem".to_string(), "16MB".to_string()));
+            s.push(("wal_sync_method".to_string(), "fsync".to_string()));
+        })
+        .expect("seed auto_conf");
+    reload_server_settings_atomic(&db).expect("valid reload");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+    let ok_loaded = db.inner.server.current();
+    assert!(ok_loaded.entries.iter().any(|(k, v)| k == "work_mem" && v == "16MB"));
+
+    // Inject an invalid wal_sync_method directly into stored auto_conf: reload must fail
+    // without installing the invalid snapshot or changing the live wal_sync_method.
+    db.engine()
+        .branches()
+        .alter_auto_conf(|s| {
+            s.clear();
+            s.push(("work_mem".to_string(), "32MB".to_string()));
+            s.push(("wal_sync_method".to_string(), "bogus".to_string()));
+        })
+        .expect("poison auto_conf");
+    let err = reload_server_settings_atomic(&db).expect_err("invalid wal_sync_method");
+    assert_eq!(err.sqlstate.code(), "22023");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+    assert!(db.inner.server.current().entries.iter().any(|(k, v)| k == "work_mem" && v == "16MB"));
+    assert!(!db.inner.server.current().entries.iter().any(|(k, v)| k == "work_mem" && v == "32MB"));
+
+    // Removing wal_sync_method (ALTER SYSTEM RESET) clears the stale engine value back to default.
+    db.engine()
+        .branches()
+        .alter_auto_conf(|s| {
+            s.clear();
+            s.push(("work_mem".to_string(), "32MB".to_string()));
+        })
+        .expect("reset wal_sync_method in auto_conf");
+    reload_server_settings_atomic(&db).expect("reset reload");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fdatasync);
+    assert!(db.inner.server.current().entries.iter().any(|(k, v)| k == "work_mem" && v == "32MB"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_reloads_keep_work_mem_and_wal_sync_method_coherent() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use pgarbor_storage::WalSyncMethod;
+
+    fn assert_coherent(db: &Database) {
+        let entries = db.inner.server.current().entries;
+        let work_mem = entries.iter().rev().find(|(k, _)| k == "work_mem").map(|(_, v)| v.as_str());
+        let method = db.engine().wal_sync_method();
+        let stored = db.engine().branches().auto_conf().expect("stored auto_conf");
+        let stored_work_mem =
+            stored.iter().rev().find(|(k, _)| k == "work_mem").map(|(_, v)| v.as_str());
+        let stored_method =
+            stored.iter().rev().find(|(k, _)| k == "wal_sync_method").map(|(_, v)| v.as_str());
+
+        let pair_a = (work_mem == Some("16MB"))
+            && (method == WalSyncMethod::Fsync)
+            && (stored_work_mem == Some("16MB"))
+            && (stored_method == Some("fsync"));
+        let pair_b = (work_mem == Some("64MB"))
+            && (method == WalSyncMethod::Fdatasync)
+            && (stored_work_mem == Some("64MB"))
+            && (stored_method == Some("fdatasync"));
+        assert!(
+            pair_a || pair_b,
+            "incoherent reload state: work_mem={work_mem:?}, method={method:?}, stored={stored:?}"
+        );
+    }
+
+    let db = Arc::new(Database::in_memory().expect("in_memory db"));
+    let dir = std::env::temp_dir().join(format!(
+        "pgarbor-reload-race-{}",
+        pgarbor_common::time::process_id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let path_a = Arc::new(dir.join("a.auto.conf"));
+    let path_b = Arc::new(dir.join("b.auto.conf"));
+    let conf_a = format_auto_conf(&[
+        ("work_mem".to_string(), "16MB".to_string()),
+        ("wal_sync_method".to_string(), "fsync".to_string()),
+    ]);
+    let conf_b = format_auto_conf(&[
+        ("work_mem".to_string(), "64MB".to_string()),
+        ("wal_sync_method".to_string(), "fdatasync".to_string()),
+    ]);
+    std::fs::write(path_a.as_ref(), conf_a).expect("write conf_a");
+    std::fs::write(path_b.as_ref(), conf_b).expect("write conf_b");
+
+    // Seed with pair A so every intermediate and final state must be A or B.
+    reload_database_config(&db, Some(path_a.as_ref())).expect("seed reload");
+
+    const ITERS: usize = 40;
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+
+    // Thread 1: alternates file A and file B through `reload_database_config`.
+    {
+        let db = Arc::clone(&db);
+        let path_a = Arc::clone(&path_a);
+        let path_b = Arc::clone(&path_b);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || -> Result<()> {
+            barrier.wait();
+            for i in 0..ITERS {
+                let path = if i % 2 == 0 { path_a.as_ref() } else { path_b.as_ref() };
+                reload_database_config(&db, Some(path))?;
+            }
+            Ok(())
+        }));
+    }
+
+    // Thread 2: alternates file B and file A through `reload_database_config`.
+    {
+        let db = Arc::clone(&db);
+        let path_a = Arc::clone(&path_a);
+        let path_b = Arc::clone(&path_b);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || -> Result<()> {
+            barrier.wait();
+            for i in 0..ITERS {
+                let path = if i % 2 == 0 { path_b.as_ref() } else { path_a.as_ref() };
+                reload_database_config(&db, Some(path))?;
+            }
+            Ok(())
+        }));
+    }
+
+    // Thread 3: repeatedly calls `reload_server_settings_atomic`.
+    {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || -> Result<()> {
+            barrier.wait();
+            for _ in 0..ITERS {
+                reload_server_settings_atomic(&db)?;
+            }
+            Ok(())
+        }));
+    }
+
+    // Thread 4: observes stored + live state under `reload_lock` mid-race.
+    {
+        let db = Arc::clone(&db);
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || -> Result<()> {
+            barrier.wait();
+            for _ in 0..ITERS {
+                db.inner.server.with_reload_lock(|| assert_coherent(&db));
+            }
+            Ok(())
+        }));
+    }
+
+    let results: Vec<_> = handles.into_iter().map(|h| h.join().expect("thread join")).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    for res in results {
+        res.expect("reload must succeed without error");
+    }
+    assert_coherent(&db);
+}

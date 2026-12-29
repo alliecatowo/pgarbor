@@ -405,12 +405,7 @@ enum WalOpenError {
 pub(crate) fn is_symlink_open_error(err: &std::io::Error) -> bool {
     match err.raw_os_error() {
         Some(libc::ELOOP) => true,
-        #[cfg(any(
-            target_os = "freebsd",
-            target_os = "netbsd",
-            target_os = "openbsd",
-            target_os = "dragonfly"
-        ))]
+        #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
         Some(libc::EMLINK) => true,
         #[cfg(target_os = "netbsd")]
         Some(libc::EFTYPE) => true,
