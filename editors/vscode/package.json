@@ -120,6 +120,12 @@
         "title": "Setup MCP Config",
         "category": "PGArbor",
         "icon": "$(plug)"
+      },
+      {
+        "command": "pgarbor.showLspCommand",
+        "title": "Show SQL LSP Command",
+        "category": "PGArbor",
+        "icon": "$(symbol-event)"
       }
     ],
     "menus": {
@@ -209,6 +215,9 @@
         },
         {
           "command": "pgarbor.setupMcp"
+        },
+        {
+          "command": "pgarbor.showLspCommand"
         }
       ]
     },
@@ -225,6 +234,11 @@
           "type": "string",
           "default": "",
           "description": "Path to the default PGArbor .pga database file (relative to the workspace root or absolute)."
+        },
+        "pgarbor.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable PGArbor SQL Language Server (pgarbor lsp) integration."
         }
       }
     }

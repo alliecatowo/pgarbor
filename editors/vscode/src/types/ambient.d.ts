@@ -7,6 +7,8 @@ declare var process: {
 };
 
 declare var require: (id: string) => unknown;
+declare function setTimeout(callback: () => void, ms: number): unknown;
+declare function clearTimeout(timer: unknown): void;
 
 declare module "node:child_process" {
   export interface ExecFileOptions {
@@ -24,6 +26,39 @@ declare module "node:child_process" {
     signal?: string | null;
     killed?: boolean;
   }
+
+  export interface ChildProcessLike {
+    readonly stdin: {
+      write(data: string): void;
+      end(): void;
+      on(event: "error", listener: (err: Error) => void): void;
+    } | null;
+    readonly stdout: {
+      setEncoding(encoding: "utf8"): void;
+      on(event: "data", listener: (chunk: string) => void): void;
+    } | null;
+    readonly stderr: {
+      setEncoding(encoding: "utf8"): void;
+      on(event: "data", listener: (chunk: string) => void): void;
+    } | null;
+    on(event: "error", listener: (err: ExecFileError) => void): void;
+    on(event: "close", listener: (code: number | null, signal: string | null) => void): void;
+    kill(): boolean;
+  }
+
+  export interface SpawnOptions {
+    cwd?: string;
+    env?: Record<string, string | undefined>;
+    shell?: false;
+    windowsHide?: boolean;
+    stdio?: ["pipe", "pipe", "pipe"];
+  }
+
+  export function spawn(
+    command: string,
+    args: readonly string[],
+    options?: SpawnOptions
+  ): ChildProcessLike;
 
   export function execFile(
     file: string,
@@ -260,6 +295,7 @@ declare module "vscode" {
     readonly webview: Webview;
     title: string;
     reveal(viewColumn?: ViewColumn): void;
+    onDidDispose(listener: () => unknown): Disposable;
   }
 
   export const enum ViewColumn {
@@ -315,6 +351,7 @@ declare module "vscode" {
 
   export namespace workspace {
     export const workspaceFolders: readonly WorkspaceFolder[] | undefined;
+    export const textDocuments: readonly TextDocument[];
     export function getConfiguration(section?: string): WorkspaceConfiguration;
     export function onDidChangeConfiguration(listener: (e: ConfigurationChangeEvent) => unknown): Disposable;
     export function registerTextDocumentContentProvider(

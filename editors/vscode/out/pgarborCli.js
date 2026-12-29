@@ -10,6 +10,7 @@ exports.buildDiffSqlArgs = buildDiffSqlArgs;
 exports.buildBranchUrlArgs = buildBranchUrlArgs;
 exports.buildBranchLinkArgs = buildBranchLinkArgs;
 exports.buildExecArgs = buildExecArgs;
+exports.buildLspArgs = buildLspArgs;
 exports.buildMigrateCheckArgs = buildMigrateCheckArgs;
 exports.buildMcpSetupArgs = buildMcpSetupArgs;
 exports.parseCliError = parseCliError;
@@ -169,7 +170,7 @@ function buildBranchLinkArgs(dbPath, branch, handlePath, options = {}) {
     args.push("--", assertNonEmptySafe(branch, "branch"), assertNonEmptySafe(handlePath, "handlePath"));
     return args;
 }
-function buildExecArgs(dbPath, sql, options = {}) {
+function buildExecArgs(dbPath, _sql, options = {}) {
     const args = [
         "--json",
         "exec",
@@ -186,7 +187,17 @@ function buildExecArgs(dbPath, sql, options = {}) {
         args.push(`--script=${assertNonEmptySafe(options.scriptPath, "scriptPath")}`);
     }
     else {
-        args.push(`--command=${assertSafeString(sql, "sql")}`);
+        args.push("--command-stdin");
+    }
+    return args;
+}
+function buildLspArgs(dbPath = null, branch = null) {
+    const args = ["lsp"];
+    if (dbPath && dbPath.trim().length > 0) {
+        args.push(`--db=${assertNonEmptySafe(dbPath, "dbPath")}`);
+        if (branch && branch.trim().length > 0) {
+            args.push(`--branch=${assertNonEmptySafe(branch, "branch")}`);
+        }
     }
     return args;
 }
@@ -624,9 +635,81 @@ class PgarborCli {
     getBinaryPath() {
         return this.binaryPath;
     }
-    runRaw(args, allowNonZero = false) {
+    runRaw(args, allowNonZero = false, stdinText) {
         for (const arg of args) {
             assertSafeString(arg, "cli arg");
+        }
+        if (stdinText !== undefined) {
+            return new Promise((resolve, reject) => {
+                let settled = false;
+                let stdout = "";
+                let stderr = "";
+                let timedOut = false;
+                let overflowed = false;
+                const child = (0, node_child_process_1.spawn)(this.binaryPath, args, {
+                    cwd: this.cwd,
+                    env: this.env,
+                    shell: false,
+                    windowsHide: true,
+                    stdio: ["pipe", "pipe", "pipe"]
+                });
+                const finishError = (err) => {
+                    if (settled) {
+                        return;
+                    }
+                    settled = true;
+                    clearTimeout(timer);
+                    reject(err);
+                };
+                const timer = setTimeout(() => {
+                    timedOut = true;
+                    child.kill();
+                }, this.timeoutMs);
+                child.stdout?.setEncoding("utf8");
+                child.stderr?.setEncoding("utf8");
+                child.stdout?.on("data", (chunk) => {
+                    stdout += chunk;
+                    if (stdout.length + stderr.length > this.maxBufferBytes) {
+                        overflowed = true;
+                        child.kill();
+                    }
+                });
+                child.stderr?.on("data", (chunk) => {
+                    stderr += chunk;
+                    if (stdout.length + stderr.length > this.maxBufferBytes) {
+                        overflowed = true;
+                        child.kill();
+                    }
+                });
+                child.stdin?.on("error", () => {
+                    // Child may exit before reading all stdin; surface its actual exit status on close.
+                });
+                child.on("error", (error) => {
+                    finishError(parseCliError(stderr, stdout, error.message, null));
+                });
+                child.on("close", (code) => {
+                    if (settled) {
+                        return;
+                    }
+                    settled = true;
+                    clearTimeout(timer);
+                    if (timedOut) {
+                        reject(parseCliError(stderr, stdout, `pgarbor timed out after ${this.timeoutMs}ms`, code));
+                        return;
+                    }
+                    if (overflowed) {
+                        reject(parseCliError(stderr, stdout, "pgarbor output exceeded maxBuffer", code));
+                        return;
+                    }
+                    if (code !== 0 && !allowNonZero) {
+                        reject(parseCliError(stderr, stdout, `pgarbor exited with code ${String(code)}`, code));
+                        return;
+                    }
+                    resolve({ stdout, stderr, exitCode: code });
+                });
+                child.stdin?.write(stdinText);
+                child.stdin?.end();
+            });
         }
         return new Promise((resolve, reject) => {
             (0, node_child_process_1.execFile)(this.binaryPath, args, {
@@ -680,8 +763,9 @@ class PgarborCli {
         return parseBranchLink(res.stdout);
     }
     async execSql(dbPath, sql, options = {}) {
+        const stdinText = options.scriptPath ? undefined : assertSafeString(sql, "sql");
         // `pgarbor exec --json` still prints a structured JSON report when a statement fails.
-        const res = await this.runRaw(buildExecArgs(dbPath, sql, options), true);
+        const res = await this.runRaw(buildExecArgs(dbPath, sql, options), true, stdinText);
         const trimmed = res.stdout.trim();
         if (trimmed.startsWith("{")) {
             const parsed = asJsonObject(trimmed, "exec");

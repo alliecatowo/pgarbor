@@ -381,6 +381,32 @@ function activate(context) {
         await vscode.env.clipboard.writeText(report.url);
         void vscode.window.showInformationMessage(`Copied connection URL for "${branchName}".`);
     });
+    const webviewPanels = new Map();
+    const showWebviewPanel = (viewType, title, html) => {
+        const existing = webviewPanels.get(viewType);
+        if (existing) {
+            existing.title = title;
+            existing.webview.html = html;
+            existing.reveal(2 /* ViewColumn.Two */);
+            return;
+        }
+        const panel = vscode.window.createWebviewPanel(viewType, title, 2 /* ViewColumn.Two */, { enableScripts: false });
+        webviewPanels.set(viewType, panel);
+        panel.onDidDispose(() => {
+            if (webviewPanels.get(viewType) === panel) {
+                webviewPanels.delete(viewType);
+            }
+        });
+        panel.webview.html = html;
+    };
+    context.subscriptions.push({
+        dispose: () => {
+            for (const panel of webviewPanels.values()) {
+                panel.dispose();
+            }
+            webviewPanels.clear();
+        }
+    });
     register("pgarbor.runSql", async (arg) => {
         const dbPath = await requireDbPath();
         if (!dbPath) {
@@ -405,8 +431,7 @@ function activate(context) {
         const report = await cli.execSql(dbPath, sql, { branch, format: "json" });
         channel.clear();
         channel.appendLine((0, sqlRunner_1.formatExecResultsAsText)(report));
-        const panel = vscode.window.createWebviewPanel("pgarbor.sqlResults", `PGArbor SQL (${report.branch})`, 2 /* ViewColumn.Two */, { enableScripts: false });
-        panel.webview.html = (0, sqlRunner_1.formatExecResultsAsHtml)(report);
+        showWebviewPanel("pgarbor.sqlResults", `PGArbor SQL (${report.branch})`, (0, sqlRunner_1.formatExecResultsAsHtml)(report));
         if (!report.ok) {
             channel.show(true);
         }
@@ -418,30 +443,40 @@ function activate(context) {
         }
         let sqlFile = null;
         let tempDir = null;
+        let targetPath = null;
         if (arg && typeof arg === "object" && "fsPath" in arg && typeof arg.fsPath === "string") {
-            sqlFile = arg.fsPath;
+            targetPath = arg.fsPath;
         }
         const activeDoc = vscode.window.activeTextEditor?.document;
-        if (!sqlFile && activeDoc && !activeDoc.isUntitled && !activeDoc.isDirty) {
-            sqlFile = activeDoc.uri.fsPath;
+        const matchingDoc = targetPath
+            ? vscode.workspace.textDocuments.find((doc) => doc.uri.fsPath === targetPath) ??
+                (activeDoc?.uri.fsPath === targetPath ? activeDoc : undefined)
+            : activeDoc;
+        if (matchingDoc && (matchingDoc.isDirty || matchingDoc.isUntitled)) {
+            sqlFile = null;
+        }
+        else if (targetPath) {
+            sqlFile = targetPath;
+        }
+        else if (matchingDoc && !matchingDoc.isUntitled && !matchingDoc.isDirty) {
+            sqlFile = matchingDoc.uri.fsPath;
         }
         try {
             if (!sqlFile) {
-                if (!activeDoc) {
+                if (!matchingDoc) {
                     void vscode.window.showWarningMessage("Open a SQL migration file to check.", { modal: false });
                     return;
                 }
                 tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pgarbor-migrate-"));
                 sqlFile = path.join(tempDir, "migration.sql");
-                fs.writeFileSync(sqlFile, activeDoc.getText(), "utf8");
+                fs.writeFileSync(sqlFile, matchingDoc.getText(), "utf8");
             }
             const report = await cli.migrateCheck(dbPath, sqlFile, {
                 branch: cachedActiveBranch ?? undefined
             });
             channel.clear();
             channel.appendLine((0, sqlRunner_1.formatMigrateCheckAsText)(report));
-            const panel = vscode.window.createWebviewPanel("pgarbor.migrateCheck", `PGArbor Migrate Check (${report.sourceBranch})`, 2 /* ViewColumn.Two */, { enableScripts: false });
-            panel.webview.html = (0, sqlRunner_1.formatMigrateCheckAsHtml)(report);
+            showWebviewPanel("pgarbor.migrateCheck", `PGArbor Migrate Check (${report.sourceBranch})`, (0, sqlRunner_1.formatMigrateCheckAsHtml)(report));
             if (!report.ok) {
                 channel.show(true);
             }
@@ -451,6 +486,20 @@ function activate(context) {
                 fs.rmSync(tempDir, { recursive: true, force: true });
             }
         }
+    });
+    register("pgarbor.showLspCommand", async () => {
+        const cfg = vscode.workspace.getConfiguration("pgarbor");
+        const enabled = cfg.get("lsp.enabled", true);
+        if (!enabled) {
+            void vscode.window.showInformationMessage("PGArbor SQL LSP is disabled (pgarbor.lsp.enabled = false).");
+            return;
+        }
+        const dbPath = await resolveDbPath();
+        const args = (0, pgarborCli_1.buildLspArgs)(dbPath, cachedActiveBranch);
+        const fullCmd = [readBinaryPath(), ...args].join(" ");
+        await vscode.env.clipboard.writeText(fullCmd);
+        channel.appendLine(`[lsp] ${fullCmd}`);
+        void vscode.window.showInformationMessage(`Copied PGArbor LSP command: ${fullCmd}`);
     });
     register("pgarbor.setupMcp", async () => {
         const dbPath = await requireDbPath();

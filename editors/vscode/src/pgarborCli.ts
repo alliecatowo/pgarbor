@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 
 export interface BranchSpace {
   readonly pages: number;
@@ -417,7 +417,7 @@ export function buildBranchLinkArgs(
 
 export function buildExecArgs(
   dbPath: string,
-  sql: string,
+  _sql: string,
   options: ExecSqlOptions = {}
 ): string[] {
   const args = [
@@ -435,7 +435,21 @@ export function buildExecArgs(
   if (options.scriptPath) {
     args.push(`--script=${assertNonEmptySafe(options.scriptPath, "scriptPath")}`);
   } else {
-    args.push(`--command=${assertSafeString(sql, "sql")}`);
+    args.push("--command-stdin");
+  }
+  return args;
+}
+
+export function buildLspArgs(
+  dbPath: string | null = null,
+  branch: string | null = null
+): string[] {
+  const args = ["lsp"];
+  if (dbPath && dbPath.trim().length > 0) {
+    args.push(`--db=${assertNonEmptySafe(dbPath, "dbPath")}`);
+    if (branch && branch.trim().length > 0) {
+      args.push(`--branch=${assertNonEmptySafe(branch, "branch")}`);
+    }
   }
   return args;
 }
@@ -931,9 +945,81 @@ export class PgarborCli {
     return this.binaryPath;
   }
 
-  runRaw(args: readonly string[], allowNonZero = false): Promise<RawExecResult> {
+  runRaw(args: readonly string[], allowNonZero = false, stdinText?: string): Promise<RawExecResult> {
     for (const arg of args) {
       assertSafeString(arg, "cli arg");
+    }
+    if (stdinText !== undefined) {
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        let stdout = "";
+        let stderr = "";
+        let timedOut = false;
+        let overflowed = false;
+        const child = spawn(this.binaryPath, args, {
+          cwd: this.cwd,
+          env: this.env,
+          shell: false,
+          windowsHide: true,
+          stdio: ["pipe", "pipe", "pipe"]
+        });
+        const finishError = (err: PgarborCliError): void => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        };
+        const timer = setTimeout(() => {
+          timedOut = true;
+          child.kill();
+        }, this.timeoutMs);
+        child.stdout?.setEncoding("utf8");
+        child.stderr?.setEncoding("utf8");
+        child.stdout?.on("data", (chunk: string) => {
+          stdout += chunk;
+          if (stdout.length + stderr.length > this.maxBufferBytes) {
+            overflowed = true;
+            child.kill();
+          }
+        });
+        child.stderr?.on("data", (chunk: string) => {
+          stderr += chunk;
+          if (stdout.length + stderr.length > this.maxBufferBytes) {
+            overflowed = true;
+            child.kill();
+          }
+        });
+        child.stdin?.on("error", () => {
+          // Child may exit before reading all stdin; surface its actual exit status on close.
+        });
+        child.on("error", (error) => {
+          finishError(parseCliError(stderr, stdout, error.message, null));
+        });
+        child.on("close", (code) => {
+          if (settled) {
+            return;
+          }
+          settled = true;
+          clearTimeout(timer);
+          if (timedOut) {
+            reject(parseCliError(stderr, stdout, `pgarbor timed out after ${this.timeoutMs}ms`, code));
+            return;
+          }
+          if (overflowed) {
+            reject(parseCliError(stderr, stdout, "pgarbor output exceeded maxBuffer", code));
+            return;
+          }
+          if (code !== 0 && !allowNonZero) {
+            reject(parseCliError(stderr, stdout, `pgarbor exited with code ${String(code)}`, code));
+            return;
+          }
+          resolve({ stdout, stderr, exitCode: code });
+        });
+        child.stdin?.write(stdinText);
+        child.stdin?.end();
+      });
     }
     return new Promise((resolve, reject) => {
       execFile(
@@ -1026,8 +1112,9 @@ export class PgarborCli {
     sql: string,
     options: ExecSqlOptions = {}
   ): Promise<ExecReport> {
+    const stdinText = options.scriptPath ? undefined : assertSafeString(sql, "sql");
     // `pgarbor exec --json` still prints a structured JSON report when a statement fails.
-    const res = await this.runRaw(buildExecArgs(dbPath, sql, options), true);
+    const res = await this.runRaw(buildExecArgs(dbPath, sql, options), true, stdinText);
     const trimmed = res.stdout.trim();
     if (trimmed.startsWith("{")) {
       const parsed = asJsonObject(trimmed, "exec");
