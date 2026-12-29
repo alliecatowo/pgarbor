@@ -260,7 +260,9 @@ export class OpfsCoordinator {
     }
     const operation = options.operation || mode;
     const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : this.lockTimeoutMs;
-    const onTimeout = typeof options.onTimeout === 'function' ? options.onTimeout : this._onLockTimeout;
+    const onTimeout = options.onTimeout !== undefined
+      ? (typeof options.onTimeout === 'function' ? options.onTimeout : null)
+      : this._onLockTimeout;
 
     if (!this._locks || typeof this._locks.request !== 'function') {
       return await this._withFallbackMutex(mode, operation, timeoutMs, onTimeout, fn);

@@ -803,6 +803,54 @@ describe('Wave 44 OPFS & WASM hardening', () => {
     assert.equal(closeCalls, 1, 'ownsCoordinator: true must close coordinator');
   });
 
+  it('honors explicit { onTimeout: null } to disable coordinator onLockTimeout', async () => {
+    for (const mode of ['weblocks', 'fallback']) {
+      let defaultCalls = 0;
+      let overrideCalls = 0;
+      const coord = createOpfsCoordinator({
+        fileName: `timeout-null-${mode}.pga`,
+        locks: mode === 'weblocks' ? createMockWebLocks() : null,
+        storage: createAdvancedMockStorage(),
+        BroadcastChannel: createMockBroadcastChannelClass(),
+        lockTimeoutMs: 15,
+        onLockTimeout: () => {
+          defaultCalls += 1;
+          return 'default-fallback';
+        },
+      });
+      let releaseBlocker;
+      const blocker = coord.withExclusiveLock(() => new Promise((r) => { releaseBlocker = r; }));
+
+      // Omitting onTimeout still invokes coordinator default handler.
+      assert.equal(await coord.withExclusiveLock(() => 'late'), 'default-fallback');
+      assert.equal(defaultCalls, 1);
+
+      // Explicit { onTimeout: null } disables the default handler and rejects with LockTimeoutError.
+      await assert.rejects(
+        () => coord.withExclusiveLock(() => 'late', { onTimeout: null }),
+        (err) => err instanceof LockTimeoutError && err.sqlstate === '55P03',
+      );
+      assert.equal(defaultCalls, 1);
+
+      // Explicit function override runs instead of default handler.
+      assert.equal(
+        await coord.withExclusiveLock(() => 'late', {
+          onTimeout: () => {
+            overrideCalls += 1;
+            return 'override-fallback';
+          },
+        }),
+        'override-fallback',
+      );
+      assert.equal(overrideCalls, 1);
+      assert.equal(defaultCalls, 1);
+
+      releaseBlocker();
+      await blocker;
+      coord.close();
+    }
+  });
+
   it('ships dedicated opfs-worker.d.ts referenced by package.json exports', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
     assert.equal(pkg.exports['./opfs-worker'].types, './opfs-worker.d.ts');

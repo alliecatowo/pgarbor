@@ -85,7 +85,7 @@ In **crates.io -> Crate Settings -> Trusted Publishing** (for each publishable c
 
 Fallback: set `CARGO_REGISTRY_TOKEN` as a secret inside the `crates` GitHub Environment. When present, the `crates` job uses it instead of `rust-lang/crates-io-auth-action`.
 
-Run `mise run crates-package` for a local install check. The task stages the public workspace in a fresh directory under `target`. It retains external lockfile pins, copies dashboard assets and notices, and removes the source-only regression feature from the release copy. It then unpacks Cargo's archives, builds with local overrides for the unpublished crates, installs the CLI, starts the dashboard and tests branch isolation in a Rust application.
+Run `mise run crates-package` for a local install check. The task stages the public workspace in a fresh directory under `target`. It retains external lockfile pins, copies notices and `rust-toolchain.toml`, and removes the source-only regression feature from the release copy. It then unpacks Cargo's archives, builds with local overrides for the unpublished crates, installs the CLI, runs the dashboard launch check and tests branch isolation in a Rust application.
 
 For a registry dry run, dispatch `mise exec -- gh workflow run publish.yml -f publish_crates=true -f dry_run=true`. The read-only job checks all crates together and stores the archives and SHA256SUMS on GitHub. A live run requires explicit registry access. Only the publishing job requests identity credentials. It verifies the source bundle and publishes the workspace with Cargo's dependency ordering.
 

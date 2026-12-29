@@ -495,20 +495,25 @@ def _consume_control_flow_block(clean: str, scan: int, kw: str) -> int:
     n = len(clean)
     idx = scan
     allow_else = kw in ("if", "else")
+    cur_kw = kw
     if kw == "else":
         after_else = _skip_ws(clean, scan + len("else"))
         im = IDENT_RE.match(clean, after_else)
         if im and im.group(0) == "if":
             idx = im.end()
+            cur_kw = "if"
         else:
             idx = after_else
             allow_else = False
-    elif kw == "if":
-        idx = scan + len("if")
+            cur_kw = ""
+    elif kw in ("if", "while", "for"):
+        idx = scan + len(kw)
     while True:
         paren = 0
         bracket = 0
         brace = 0
+        in_let_pat = False
+        in_for_pat = cur_kw == "for"
         end = n
         while idx < n:
             ch = clean[idx]
@@ -520,17 +525,44 @@ def _consume_control_flow_block(clean: str, scan: int, kw: str) -> int:
                 bracket += 1
             elif ch == "]":
                 bracket = max(0, bracket - 1)
-            elif ch == "{":
-                if paren == 0 and bracket == 0 and brace == 0:
+            elif paren == 0 and bracket == 0 and brace == 0:
+                if cur_kw in ("if", "while") and not in_let_pat and ch == "l":
+                    prev = clean[idx - 1] if idx > 0 else ""
+                    if prev != "#" and not (prev.isalnum() or prev == "_"):
+                        lm = IDENT_RE.match(clean, idx)
+                        if lm and lm.group(0) == "let":
+                            in_let_pat = True
+                            idx = lm.end()
+                            continue
+                if in_for_pat and ch == "i":
+                    prev = clean[idx - 1] if idx > 0 else ""
+                    if prev != "#" and not (prev.isalnum() or prev == "_"):
+                        inm = IDENT_RE.match(clean, idx)
+                        if inm and inm.group(0) == "in":
+                            in_for_pat = False
+                            idx = inm.end()
+                            continue
+                if in_let_pat and ch == "=":
+                    prev = clean[idx - 1] if idx > 0 else ""
+                    nxt = clean[idx + 1] if idx + 1 < n else ""
+                    if prev not in ("=", "!", "<", ">") and nxt not in ("=", ">"):
+                        in_let_pat = False
+                        idx += 1
+                        continue
+                if ch == "{":
+                    if in_let_pat or in_for_pat:
+                        idx = _consume_balanced_braces(clean, idx)
+                        continue
                     end = _consume_balanced_braces(clean, idx)
                     break
+                if ch == "}":
+                    return idx
+                if ch == ";":
+                    return idx + 1
+            elif ch == "{":
                 brace += 1
             elif ch == "}":
-                if paren == 0 and bracket == 0 and brace == 0:
-                    return idx
                 brace = max(0, brace - 1)
-            elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
-                return idx + 1
             idx += 1
         if allow_else:
             tail = _skip_ws(clean, end)
@@ -540,9 +572,11 @@ def _consume_control_flow_block(clean: str, scan: int, kw: str) -> int:
                 im = IDENT_RE.match(clean, after_else)
                 if im and im.group(0) == "if":
                     idx = im.end()
+                    cur_kw = "if"
                 else:
                     idx = after_else
                     allow_else = False
+                    cur_kw = ""
                 continue
         return end
 
@@ -754,6 +788,12 @@ def _strip_cfg_test_blocks(
                         after_brace = _consume_balanced_braces(clean, idx)
                         if is_match_arm or is_macro_brace:
                             tail = _skip_ws(clean, after_brace)
+                            if is_macro_brace and tail < n and (
+                                clean[tail:tail + 2] == "=>"
+                                or (clean[tail] == "|" and clean[tail:tail + 2] != "||")
+                            ):
+                                idx = after_brace
+                                continue
                             if is_match_arm:
                                 end = tail + 1 if tail < n and clean[tail] == "," else after_brace
                             else:
@@ -1464,14 +1504,60 @@ def _self_test() -> int:
         "    #[cfg(test)]\n"
         "    other_macro! { let _ = 2; };\n"
         "    after_macro_semi();\n"
+        "    match v {\n"
+        "        #[cfg(test)]\n"
+        "        pat_mac! { x } => { test_pat_arm(x); },\n"
+        "        #[cfg(test)]\n"
+        "        other_pat! { a } | Alt => { test_or_arm(); },\n"
+        "        _ => prod_arm(),\n"
+        "    }\n"
         "}\n"
     )
     macro_stripped = _strip_cfg_test_blocks(macro_rs)
     assert "let _ = 1" not in macro_stripped
     assert "let _ = 2" not in macro_stripped
+    assert "test_pat_arm" not in macro_stripped
+    assert "test_or_arm" not in macro_stripped
     assert "after_macro_no_semi();" in macro_stripped
     assert "after_macro_semi();" in macro_stripped
+    assert "prod_arm()" in macro_stripped
     assert macro_stripped.count("{") == macro_stripped.count("}"), macro_stripped
+
+    # Struct patterns inside `if let`, `else if let`, let-chains, `while let`, and `for`.
+    struct_pat_rs = (
+        "fn patterns(val: Foo, next: impl FnMut() -> Option<Foo>, items: Vec<Foo>) {\n"
+        "    #[cfg(test)]\n"
+        "    if let Foo { x } = val {\n"
+        "        test_if_let(x);\n"
+        "    } else if let Bar { y } = val {\n"
+        "        test_else_if_let(y);\n"
+        "    } else {\n"
+        "        test_else();\n"
+        "    }\n"
+        "    keep_after_if_let();\n"
+        "    #[cfg(test)]\n"
+        "    if let Foo { x } = val && let Bar { y } = val {\n"
+        "        test_let_chain(x, y);\n"
+        "    }\n"
+        "    keep_after_let_chain();\n"
+        "    #[cfg(test)]\n"
+        "    while let Foo { x } = next() {\n"
+        "        test_while_let(x);\n"
+        "    }\n"
+        "    keep_after_while_let();\n"
+        "    #[cfg(test)]\n"
+        "    for Foo { x } in items {\n"
+        "        test_for_pat(x);\n"
+        "    }\n"
+        "    keep_after_for_pat();\n"
+        "}\n"
+    )
+    sp_stripped = _strip_cfg_test_blocks(struct_pat_rs)
+    for gone in ("test_if_let", "test_else_if_let", "test_else", "test_let_chain", "test_while_let", "test_for_pat"):
+        assert gone not in sp_stripped, f"{gone!r} should be stripped"
+    for kept in ("keep_after_if_let()", "keep_after_let_chain()", "keep_after_while_let()", "keep_after_for_pat()"):
+        assert kept in sp_stripped, f"{kept!r} should be preserved"
+    assert sp_stripped.count("{") == sp_stripped.count("}"), sp_stripped
 
     # Const-generic `<{ ... }>` blocks in item signatures must not terminate stripping early.
     const_gen_rs = (
