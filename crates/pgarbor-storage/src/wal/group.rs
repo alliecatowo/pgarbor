@@ -506,6 +506,28 @@ mod tests {
             });
             waiter
         };
+        let w_bad_magic = {
+            let mut bad = frame(6, 5, 0x66);
+            bad[0..4].copy_from_slice(b"NOPE");
+            let waiter = Arc::new(PendingWaiter { done: Mutex::new(None), cv: Condvar::new() });
+            g.lock_mu().queue.push_back(QueuedFrame {
+                commit_seq: CommitSeq(6),
+                frame_bytes: bad,
+                waiter: Arc::clone(&waiter),
+            });
+            waiter
+        };
+        let w_bad_padded = {
+            let mut bad = frame(7, 6, 0x77);
+            bad[64..72].copy_from_slice(&4096u64.to_le_bytes());
+            let waiter = Arc::new(PendingWaiter { done: Mutex::new(None), cv: Condvar::new() });
+            g.lock_mu().queue.push_back(QueuedFrame {
+                commit_seq: CommitSeq(7),
+                frame_bytes: bad,
+                waiter: Arc::clone(&waiter),
+            });
+            waiter
+        };
         let w_valid3 = enqueue(g, 3, 2, 0x33);
         let w_valid5 = enqueue(g, 5, 4, 0x55);
 
@@ -519,6 +541,8 @@ mod tests {
 
         assert!(take_result(&w_unaligned).unwrap_err().message.contains("not a positive multiple"));
         assert!(take_result(&w_bad_hdr).unwrap_err().message.contains("overflow"));
+        assert!(take_result(&w_bad_magic).unwrap_err().message.contains("bad magic"));
+        assert!(take_result(&w_bad_padded).unwrap_err().message.contains("padded_len"));
         for w in [w_valid2, w_valid3, w_valid5] {
             assert_eq!(
                 take_result(&w).unwrap(),

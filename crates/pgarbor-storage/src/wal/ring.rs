@@ -19,8 +19,8 @@ pub use super::ring_codec::{
 };
 pub(crate) use super::ring_codec::read_v2_recovery;
 use super::ring_codec::{
-    restamp_v2_frame_epoch, slot_offset, validate_ring_capacity_internal, write_v2_header_fields,
-    V2FrameFields,
+    restamp_v2_frame_epoch, slot_offset, validate_ring_capacity_internal, validate_v2_frame_len,
+    write_v2_header_fields, V2FrameFields,
 };
 use super::{
     fold_and_apply_checkpoint, reject_encrypted, sync_wal_file_with, validate_frame_meta,
@@ -38,7 +38,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const WAL_SCRATCH_RETAIN_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const WAL_SCRATCH_RETAIN_BYTES: usize = 4 * 1024 * 1024;
+
+fn shrink_retain(buf: &mut Vec<u8>) {
+    if buf.capacity() > WAL_SCRATCH_RETAIN_BYTES {
+        buf.clear();
+        buf.shrink_to(WAL_SCRATCH_RETAIN_BYTES);
+    }
+}
 
 /// Pre-allocated `PGAWAL02` ring-buffer micro-WAL handle.
 pub struct WalRing {
@@ -226,6 +233,10 @@ impl WalRing {
     pub fn sync_method(&self) -> WalSyncMethod { self.sync_method }
     /// Update the live sync method used for subsequent WAL durability barriers.
     pub fn set_sync_method(&mut self, method: WalSyncMethod) { self.sync_method = method; }
+    #[cfg(test)]
+    pub(crate) fn batch_buf_capacities(&self) -> (usize, usize) {
+        (self.batch_buf1.capacity(), self.batch_buf2.capacity())
+    }
     pub fn poison(&mut self, reason: String) {
         if self.poisoned.is_none() {
             self.poisoned = Some(reason);
@@ -387,10 +398,7 @@ impl WalRing {
                 .map_err(|e| ("WAL append write failed", error::write_failed(&self.path, &e)))
                 .map(|()| self.write_cursor + padded_len)
         };
-        if self.scratch.capacity() > WAL_SCRATCH_RETAIN_BYTES {
-            self.scratch.clear();
-            self.scratch.shrink_to(WAL_SCRATCH_RETAIN_BYTES);
-        }
+        shrink_retain(&mut self.scratch);
         let next_cursor = match write_res {
             Ok(c) => c,
             Err((ctx, err)) => {
@@ -451,12 +459,8 @@ impl WalRing {
         self.batch_buf2.clear();
 
         for (seq, frame_buf) in batch.iter_mut() {
+            validate_v2_frame_len(frame_buf)?;
             let flen = frame_buf.len() as u64;
-            if flen < WAL_ALIGN || !flen.is_multiple_of(WAL_ALIGN) {
-                return Err(PgError::internal(format!(
-                    "PGW2 frame length {flen} is not a positive multiple of {WAL_ALIGN}"
-                )));
-            }
             if *seq <= last_seq {
                 return Err(PgError::internal(format!(
                     "WAL commit_seq {} must be strictly greater than {}",
@@ -510,18 +514,24 @@ impl WalRing {
         let file = self.file.as_deref().ok_or_else(|| {
             PgError::internal(format!("micro-WAL \"{}\" handle is closed", self.path.display()))
         })?;
-        if !self.batch_buf1.is_empty()
-            && let Err(e) = file.write_all_at(WAL_V2_RING_OFFSET + start_cursor, &self.batch_buf1)
-        {
-            let err = error::write_failed(&self.path, &e);
-            self.poisoned = Some(format!("WAL batch write failed: {}", err.message));
-            return Err(err);
+        let write_res = if !self.batch_buf1.is_empty() {
+            file.write_all_at(WAL_V2_RING_OFFSET + start_cursor, &self.batch_buf1)
+                .map_err(|e| ("WAL batch write failed", error::write_failed(&self.path, &e)))
+        } else {
+            Ok(())
         }
-        if !self.batch_buf2.is_empty()
-            && let Err(e) = file.write_all_at(WAL_V2_RING_OFFSET, &self.batch_buf2)
-        {
-            let err = error::write_failed(&self.path, &e);
-            self.poisoned = Some(format!("WAL wrapped batch write failed: {}", err.message));
+        .and_then(|()| {
+            if !self.batch_buf2.is_empty() {
+                file.write_all_at(WAL_V2_RING_OFFSET, &self.batch_buf2)
+                    .map_err(|e| ("WAL wrapped batch write failed", error::write_failed(&self.path, &e)))
+            } else {
+                Ok(())
+            }
+        });
+        shrink_retain(&mut self.batch_buf1);
+        shrink_retain(&mut self.batch_buf2);
+        if let Err((ctx, err)) = write_res {
+            self.poisoned = Some(format!("{ctx}: {}", err.message));
             return Err(err);
         }
         if self.sync == SyncMode::Full

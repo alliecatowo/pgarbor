@@ -391,12 +391,27 @@ pub(crate) fn write_v2_header_fields(buf: &mut [u8], f: &V2FrameFields) {
     buf[64..72].copy_from_slice(&f.padded_len.to_le_bytes());
 }
 
-/// Validate 4 KiB frame alignment and payload/CRC bounds, returning the CRC byte offset.
+/// Validate 4 KiB frame alignment, magic, header length, and payload/CRC bounds,
+/// returning the CRC byte offset.
 pub(crate) fn validate_v2_frame_len(buf: &[u8]) -> Result<usize> {
     let flen = buf.len() as u64;
     if flen < WAL_ALIGN || !flen.is_multiple_of(WAL_ALIGN) {
         return Err(PgError::internal(format!(
             "PGW2 frame length {flen} is not a positive multiple of {WAL_ALIGN}"
+        )));
+    }
+    if flen > MAX_WAL_FRAME_BYTES {
+        return Err(PgError::internal(format!(
+            "PGW2 frame length {flen} exceeds MAX_WAL_FRAME_BYTES ({MAX_WAL_FRAME_BYTES})"
+        )));
+    }
+    if buf[0..4] != WAL_V2_FRAME_MAGIC {
+        return Err(PgError::internal("PGW2 frame has bad magic"));
+    }
+    let padded_len = read_u64(buf, 64)?;
+    if padded_len != flen {
+        return Err(PgError::internal(format!(
+            "PGW2 frame padded_len {padded_len} does not match buffer length {flen}"
         )));
     }
     let payload_len = read_u64(buf, 56)?;
