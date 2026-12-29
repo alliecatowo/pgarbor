@@ -473,21 +473,26 @@ pub(crate) fn install_config_reload_hook(
     has_hba: bool,
     has_tls: bool,
 ) {
-    install_config_reload_hook_guarded(db, handle, has_hba, has_tls, None, None, String::new(), String::new());
+    install_config_reload_hook_guarded(db, handle, ReloadHookOpts { has_hba, has_tls, ..Default::default() });
+}
+
+#[derive(Default)]
+pub(crate) struct ReloadHookOpts {
+    pub has_hba: bool,
+    pub has_tls: bool,
+    pub skip_guard: Option<Arc<AtomicBool>>,
+    pub audit_log: Option<Arc<AuditLog>>,
+    pub branch: String,
+    pub listen_label: String,
 }
 
 /// Register `db.on_config_reload` with optional SIGHUP re-entrancy guard and audit logging.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn install_config_reload_hook_guarded(
     db: &Database,
     handle: ServerHandle,
-    has_hba: bool,
-    has_tls: bool,
-    skip_guard: Option<Arc<AtomicBool>>,
-    audit_log: Option<Arc<AuditLog>>,
-    branch: String,
-    listen_label: String,
+    opts: ReloadHookOpts,
 ) {
+    let ReloadHookOpts { has_hba, has_tls, skip_guard, audit_log, branch, listen_label } = opts;
     if !has_hba && !has_tls {
         return;
     }

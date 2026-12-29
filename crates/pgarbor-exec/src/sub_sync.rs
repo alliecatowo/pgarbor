@@ -418,16 +418,11 @@ fn copy_published_tables(
                 format!("cannot copy data into table \"{schema}.{table}\" because row-level security is enabled"),
             ));
         }
-        if has_triggers {
+        if has_triggers || !td.fks_out.is_empty() {
+            let what = if has_triggers { "triggers" } else { "foreign keys" };
             return Err(PgError::unimplemented(
                 "SUB-1",
-                format!("initial sync into table \"{schema}.{table}\" with triggers"),
-            ));
-        }
-        if !td.fks_out.is_empty() {
-            return Err(PgError::unimplemented(
-                "SUB-1",
-                format!("initial sync into table \"{schema}.{table}\" with foreign keys"),
+                format!("initial sync into table \"{schema}.{table}\" with {what}"),
             ));
         }
         // Without `pg_subscription_rel` persistence yet, `REFRESH PUBLICATION` skips already-populated tables.

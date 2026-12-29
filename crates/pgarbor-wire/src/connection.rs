@@ -84,6 +84,71 @@ fn fatal_state(state: SqlState, message: impl Into<String>) -> PgError {
     PgError::new(state, message).with_severity(Severity::Fatal)
 }
 
+fn register_session_branch(
+    shared: &Shared,
+    conn_id: u64,
+    branch: &pgarbor::BranchRef,
+    resolved_branch_id: Option<pgarbor::BranchId>,
+) {
+    let reg_branch_name = match branch {
+        pgarbor::BranchRef::Name(name) => name.clone(),
+        pgarbor::BranchRef::Id(id) => shared
+            .db
+            .engine()
+            .branches()
+            .get(&pgarbor::BranchRef::id(*id))
+            .map(|r| r.name)
+            .unwrap_or_else(|_| shared.config.branch.clone()),
+    };
+    let reg_branch_id = resolved_branch_id.map(|id| id.to_hyphenated());
+    shared.registry.set_session_branch(conn_id, &reg_branch_name, reg_branch_id.as_deref());
+}
+
+fn run_replication_session(
+    shared_io: &std::rc::Rc<std::cell::RefCell<ConnIo>>,
+    shared: &Shared,
+    session: &mut pgarbor::Session,
+    branch: &pgarbor::BranchRef,
+    conn_id: u64,
+    pool_ref: Option<&crate::pool::ConnectionPool<crate::pool::PoolSlot>>,
+    pool_guard: &Option<crate::pool::PoolGuard<crate::pool::PoolSlot>>,
+) {
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        crate::logical_repl::run_walsender(
+            std::rc::Rc::clone(shared_io),
+            shared,
+            session,
+            branch,
+        )
+    }));
+    match outcome {
+        Ok(Ok(())) | Ok(Err(WireError::Closed | WireError::Io(_))) => {}
+        Ok(Err(WireError::Shutdown)) => {
+            let error = fatal_state(SqlState(*b"57P01"), "terminating connection due to administrator command");
+            if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
+        }
+        Ok(Err(WireError::Pg(error))) => {
+            if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
+        }
+        Err(payload) => {
+            let message = payload.downcast_ref::<String>().map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&'static str>().copied()).unwrap_or("non-string panic payload");
+            eprintln!("pgarbor-wire: replication connection {conn_id} panicked: {message}");
+            let error = fatal_state(SqlState(*b"XX000"), "internal error");
+            if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
+        }
+    }
+    session.close();
+    if let Some(pool) = pool_ref
+        && pool_guard.as_ref().is_some_and(|g| !g.is_discarded())
+        && !pool.config().reset_sql.is_empty()
+        && !pool.has_reset_fn()
+    {
+        pool.record_reset();
+    }
+    if let Ok(mut io) = shared_io.try_borrow_mut() { io.shutdown(); }
+}
+
 /// The fallible body of [`serve_connection`] (steps 1-10).
 pub fn run_connection(shared: &Arc<Shared>, stream: Stream) -> WireResult<()> {
     let conn_id = shared.next_conn_id();
@@ -210,18 +275,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
             return Ok(());
         }
     };
-    let reg_branch_name = match &branch {
-        pgarbor::BranchRef::Name(name) => name.clone(),
-        pgarbor::BranchRef::Id(id) => shared
-            .db
-            .engine()
-            .branches()
-            .get(&pgarbor::BranchRef::id(*id))
-            .map(|r| r.name)
-            .unwrap_or_else(|_| shared.config.branch.clone()),
-    };
-    let reg_branch_id = resolved_branch_id.map(|id| id.to_hyphenated());
-    shared.registry.set_session_branch(conn_id, &reg_branch_name, reg_branch_id.as_deref());
+    register_session_branch(shared, conn_id, &branch, resolved_branch_id);
 
     let initial_params = match session.startup_param_status() {
         Ok(params) => params,
@@ -264,40 +318,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
 
     let shared_io = std::rc::Rc::new(std::cell::RefCell::new(io));
     if replication_mode == crate::repl_proto::ReplicationMode::Database {
-        let outcome = catch_unwind(AssertUnwindSafe(|| {
-            crate::logical_repl::run_walsender(
-                std::rc::Rc::clone(&shared_io),
-                shared,
-                &mut session,
-                &branch,
-            )
-        }));
-        match outcome {
-            Ok(Ok(())) | Ok(Err(WireError::Closed | WireError::Io(_))) => {}
-            Ok(Err(WireError::Shutdown)) => {
-                let error = fatal_state(SqlState(*b"57P01"), "terminating connection due to administrator command");
-                if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
-            }
-            Ok(Err(WireError::Pg(error))) => {
-                if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
-            }
-            Err(payload) => {
-                let message = payload.downcast_ref::<String>().map(String::as_str)
-                    .or_else(|| payload.downcast_ref::<&'static str>().copied()).unwrap_or("non-string panic payload");
-                eprintln!("pgarbor-wire: replication connection {conn_id} panicked: {message}");
-                let error = fatal_state(SqlState(*b"XX000"), "internal error");
-                if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
-            }
-        }
-        session.close();
-        if let Some(pool) = pool_ref
-            && _pool_guard.as_ref().is_some_and(|g| !g.is_discarded())
-            && !pool.config().reset_sql.is_empty()
-            && !pool.has_reset_fn()
-        {
-            pool.record_reset();
-        }
-        if let Ok(mut io) = shared_io.try_borrow_mut() { io.shutdown(); }
+        run_replication_session(&shared_io, shared, &mut session, &branch, conn_id, pool_ref, &_pool_guard);
         return Ok(());
     }
     let copy_handle = crate::copy::install(&mut session, &shared_io, shared.config.idle_poll);

@@ -284,11 +284,7 @@ pub fn spawn_metrics_server(
                                 &mut stream,
                                 Instant::now() + Duration::from_millis(50),
                                 &stop_flag,
-                                "503 Service Unavailable",
-                                "text/plain; charset=utf-8",
-                                b"server busy\n",
-                                false,
-                                None,
+                                HttpResponse::text("503 Service Unavailable", b"server busy\n"),
                             );
                             // Drain already-arrived request bytes so closing emits FIN instead of RST.
                             let _ = stream.set_nonblocking(true);
@@ -360,11 +356,7 @@ fn handle_connection(
                 &mut stream,
                 Instant::now() + Duration::from_millis(50),
                 stop_flag,
-                "408 Request Timeout",
-                "text/plain; charset=utf-8",
-                b"request timeout\n",
-                false,
-                None,
+                HttpResponse::text("408 Request Timeout", b"request timeout\n"),
             );
         };
         let _ = stream.set_read_timeout(Some(remaining.min(READ_POLL_SLICE)));
@@ -383,11 +375,7 @@ fn handle_connection(
                 &mut stream,
                 deadline,
                 stop_flag,
-                "431 Request Header Fields Too Large",
-                "text/plain; charset=utf-8",
-                b"request header too large\n",
-                false,
-                None,
+                HttpResponse::text("431 Request Header Fields Too Large", b"request header too large\n"),
             );
         }
         buf.extend_from_slice(&chunk[..n.min(space)]);
@@ -403,11 +391,7 @@ fn handle_connection(
                 &mut stream,
                 deadline,
                 stop_flag,
-                "400 Bad Request",
-                "text/plain; charset=utf-8",
-                b"invalid request encoding\n",
-                false,
-                None,
+                HttpResponse::text("400 Bad Request", b"invalid request encoding\n"),
             );
         }
     };
@@ -416,11 +400,7 @@ fn handle_connection(
             &mut stream,
             deadline,
             stop_flag,
-            "400 Bad Request",
-            "text/plain; charset=utf-8",
-            b"empty request\n",
-            false,
-            None,
+            HttpResponse::text("400 Bad Request", b"empty request\n"),
         );
     };
     let mut parts = first_line.split_whitespace();
@@ -429,11 +409,7 @@ fn handle_connection(
             &mut stream,
             deadline,
             stop_flag,
-            "400 Bad Request",
-            "text/plain; charset=utf-8",
-            b"malformed request line\n",
-            false,
-            None,
+            HttpResponse::text("400 Bad Request", b"malformed request line\n"),
         );
     };
     let is_head = method == "HEAD";
@@ -442,11 +418,13 @@ fn handle_connection(
             &mut stream,
             deadline,
             stop_flag,
-            "405 Method Not Allowed",
-            "text/plain; charset=utf-8",
-            b"method not allowed\n",
-            false,
-            Some("GET, HEAD"),
+            HttpResponse {
+                status: "405 Method Not Allowed",
+                content_type: "text/plain; charset=utf-8",
+                body: b"method not allowed\n",
+                head_only: false,
+                allow: Some("GET, HEAD"),
+            },
         );
     }
     let path = target.split('?').next().unwrap_or(target);
@@ -457,32 +435,38 @@ fn handle_connection(
                 &mut stream,
                 deadline,
                 stop_flag,
-                "200 OK",
-                "text/plain; version=0.0.4; charset=utf-8",
-                body.as_bytes(),
-                is_head,
-                None,
+                HttpResponse {
+                    status: "200 OK",
+                    content_type: "text/plain; version=0.0.4; charset=utf-8",
+                    body: body.as_bytes(),
+                    head_only: is_head,
+                    allow: None,
+                },
             )
         }
         "/healthz" => write_response_deadline(
             &mut stream,
             deadline,
             stop_flag,
-            "200 OK",
-            "application/json",
-            b"{\"status\":\"ok\"}\n",
-            is_head,
-            None,
+            HttpResponse {
+                status: "200 OK",
+                content_type: "application/json",
+                body: b"{\"status\":\"ok\"}\n",
+                head_only: is_head,
+                allow: None,
+            },
         ),
         _ => write_response_deadline(
             &mut stream,
             deadline,
             stop_flag,
-            "404 Not Found",
-            "text/plain; charset=utf-8",
-            b"not found\n",
-            is_head,
-            None,
+            HttpResponse {
+                status: "404 Not Found",
+                content_type: "text/plain; charset=utf-8",
+                body: b"not found\n",
+                head_only: is_head,
+                allow: None,
+            },
         ),
     }
 }
@@ -511,28 +495,37 @@ fn write_all_deadline(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+struct HttpResponse<'a> {
+    status: &'a str,
+    content_type: &'a str,
+    body: &'a [u8],
+    head_only: bool,
+    allow: Option<&'a str>,
+}
+
+impl<'a> HttpResponse<'a> {
+    fn text(status: &'a str, body: &'a [u8]) -> Self {
+        Self { status, content_type: "text/plain; charset=utf-8", body, head_only: false, allow: None }
+    }
+}
+
 fn write_response_deadline(
     stream: &mut TcpStream,
     deadline: Instant,
     stop_flag: &AtomicBool,
-    status: &str,
-    content_type: &str,
-    body: &[u8],
-    head_only: bool,
-    allow: Option<&str>,
+    resp: HttpResponse<'_>,
 ) -> io::Result<()> {
     let mut header = String::with_capacity(192);
-    let _ = write!(header, "HTTP/1.1 {status}\r\n");
-    let _ = write!(header, "Content-Type: {content_type}\r\n");
-    let _ = write!(header, "Content-Length: {}\r\n", body.len());
-    if let Some(methods) = allow {
+    let _ = write!(header, "HTTP/1.1 {}\r\n", resp.status);
+    let _ = write!(header, "Content-Type: {}\r\n", resp.content_type);
+    let _ = write!(header, "Content-Length: {}\r\n", resp.body.len());
+    if let Some(methods) = resp.allow {
         let _ = write!(header, "Allow: {methods}\r\n");
     }
     let _ = write!(header, "Connection: close\r\n\r\n");
     write_all_deadline(stream, deadline, stop_flag, header.as_bytes())?;
-    if !head_only {
-        write_all_deadline(stream, deadline, stop_flag, body)?;
+    if !resp.head_only {
+        write_all_deadline(stream, deadline, stop_flag, resp.body)?;
     }
     if let Some(remaining) = remaining_until(deadline) {
         let _ = stream.set_write_timeout(Some(remaining));

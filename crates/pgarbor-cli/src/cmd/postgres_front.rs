@@ -673,7 +673,14 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     let bound = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
     let listen_label = format!("{host}:{}", bound.port());
     let in_sighup_reload = std::sync::Arc::new(AtomicBool::new(false));
-    crate::serve_runtime::install_config_reload_hook_guarded(&db, server.handle(), cfg.hba.is_some(), cfg.tls_identity.is_some(), Some(std::sync::Arc::clone(&in_sighup_reload)), audit_log.clone(), branch.clone(), listen_label.clone());
+    crate::serve_runtime::install_config_reload_hook_guarded(&db, server.handle(), crate::serve_runtime::ReloadHookOpts {
+        has_hba: cfg.hba.is_some(),
+        has_tls: cfg.tls_identity.is_some(),
+        skip_guard: Some(std::sync::Arc::clone(&in_sighup_reload)),
+        audit_log: audit_log.clone(),
+        branch: branch.clone(),
+        listen_label: listen_label.clone(),
+    });
     pid_file.ready(&listening(bound.port()))?;
     crate::serve_runtime::audit_reload(&audit_log, &branch, &listen_label, "server_start", "ok");
     let (sweep_stop, sweep_thread, reclaim_worker) = crate::serve_runtime::start_runtime_workers_with_log(&mut |m| eprintln!("LOG:  {m}"), &db, false, &branch, server.handle(), &limits, online_gc.as_ref());
@@ -681,10 +688,14 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     eprintln!("LOG:  listening on IPv4 address \"{host}\", port {}", bound.port());
     if let Some(dir) = &socket_dir { eprintln!("LOG:  listening on Unix socket \"{}/.s.PGSQL.{}\"", dir.display(), bound.port()); }
     eprintln!("LOG:  {READY_LOG_LINE}");
+    let reload_ctx = ReloadCtx {
+        data_dir: &data_dir, config_override, cli_overrides: &cli_overrides, hba_path: &hba_path,
+        cfg: &cfg, in_sighup_reload: &in_sighup_reload, audit_log: &audit_log, branch: &branch, listen_label: &listen_label,
+    };
     while !shutdown_requested() {
         if take_reload_request() {
             eprintln!("LOG:  received SIGHUP, reloading configuration files");
-            match reload_all(&db, &data_dir, config_override, &cli_overrides, &hba_path, &cfg, &loaded, &in_sighup_reload, &audit_log, &branch, &listen_label) {
+            match reload_all(&db, &reload_ctx, &loaded) {
                 Ok(next) => loaded = next,
                 Err(e) => eprintln!("LOG:  configuration reload failed (keeping previous configuration): {}", e.message),
             }
@@ -726,13 +737,15 @@ fn apply_branch_routing(cfg: &mut pgarbor_wire::ServerConfig, cli: &PostgresCliO
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[allow(clippy::too_many_arguments)]
-fn reload_all(
-    db: &pgarbor::Database, data_dir: &Path, config_override: Option<&Path>, cli_overrides: &[(String, String)],
-    hba_path: &Path, cfg: &pgarbor_wire::ServerConfig, prev: &crate::config_file::LoadedConfig,
-    in_sighup_reload: &AtomicBool, audit_log: &Option<std::sync::Arc<pgarbor_wire::audit_log::AuditLog>>,
-    branch: &str, listen_label: &str,
-) -> CliResult<crate::config_file::LoadedConfig> {
+struct ReloadCtx<'a> {
+    data_dir: &'a Path, config_override: Option<&'a Path>, cli_overrides: &'a [(String, String)],
+    hba_path: &'a Path, cfg: &'a pgarbor_wire::ServerConfig, in_sighup_reload: &'a AtomicBool,
+    audit_log: &'a Option<std::sync::Arc<pgarbor_wire::audit_log::AuditLog>>, branch: &'a str, listen_label: &'a str,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reload_all(db: &pgarbor::Database, ctx: &ReloadCtx<'_>, prev: &crate::config_file::LoadedConfig) -> CliResult<crate::config_file::LoadedConfig> {
+    let ReloadCtx { data_dir, config_override, cli_overrides, hba_path, cfg, in_sighup_reload, audit_log, branch, listen_label } = *ctx;
     let next = crate::config_file::load_data_dir(data_dir, config_override, cli_overrides)?;
     let diff = prev.diff(&next);
     let ident_path = crate::serve_runtime::resolve_optional_path(data_dir, next.get("ident_file"));

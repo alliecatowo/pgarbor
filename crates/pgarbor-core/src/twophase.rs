@@ -539,15 +539,9 @@ impl Engine {
 struct Out(Vec<u8>);
 
 impl Out {
-    fn u8(&mut self, v: u8) {
-        self.0.push(v);
-    }
-    fn u32(&mut self, v: u32) {
-        self.0.extend_from_slice(&v.to_le_bytes());
-    }
-    fn u64(&mut self, v: u64) {
-        self.0.extend_from_slice(&v.to_le_bytes());
-    }
+    fn u8(&mut self, v: u8) { self.0.push(v); }
+    fn u32(&mut self, v: u32) { self.0.extend_from_slice(&v.to_le_bytes()); }
+    fn u64(&mut self, v: u64) { self.0.extend_from_slice(&v.to_le_bytes()); }
     fn len(&mut self, v: usize) -> Result<()> {
         let v = u32::try_from(v).map_err(|_| {
             PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "two-phase state file maximum length exceeded")
@@ -555,11 +549,7 @@ impl Out {
         self.u32(v);
         Ok(())
     }
-    fn bytes(&mut self, v: &[u8]) -> Result<()> {
-        self.len(v.len())?;
-        self.0.extend_from_slice(v);
-        Ok(())
-    }
+    fn bytes(&mut self, v: &[u8]) -> Result<()> { self.len(v.len())?; self.0.extend_from_slice(v); Ok(()) }
     fn optional(&mut self, v: Option<&[u8]>) -> Result<()> {
         self.u8(u8::from(v.is_some()));
         v.map_or(Ok(()), |v| self.bytes(v))
@@ -663,15 +653,9 @@ impl<'a> In<'a> {
         self.0 = rest;
         Ok(head)
     }
-    fn u8(&mut self) -> Result<u8> {
-        Ok(*self.take(1)?.first().ok_or_else(corrupted)?)
-    }
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| corrupted())?))
-    }
-    fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_| corrupted())?))
-    }
+    fn u8(&mut self) -> Result<u8> { Ok(*self.take(1)?.first().ok_or_else(corrupted)?) }
+    fn u32(&mut self) -> Result<u32> { Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| corrupted())?)) }
+    fn u64(&mut self) -> Result<u64> { Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_| corrupted())?)) }
     fn many<T>(&mut self, mut one: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
         let n = self.u32()?;
         let mut out = Vec::new();
