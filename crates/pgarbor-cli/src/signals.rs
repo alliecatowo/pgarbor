@@ -32,17 +32,22 @@ extern "C" fn on_signal(sig: i32) {
     SHUTDOWN.store(true, Ordering::SeqCst);
 }
 
+#[cfg(unix)]
+pub(crate) fn install_handler(sig: i32, handler: extern "C" fn(i32)) -> std::io::Result<usize> {
+    // SAFETY: `signal` is the C library function; callers pass async-signal-safe atomic-only handlers.
+    let prev = unsafe { signal(sig, handler as usize) };
+    if prev == usize::MAX {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(prev)
+}
+
 /// Install handlers for SIGINT, SIGTERM and SIGHUP that request a clean shutdown. Idempotent.
 pub fn install() -> std::io::Result<()> {
     #[cfg(unix)]
     {
-        let h = on_signal as extern "C" fn(i32) as usize;
         for sig in [SIGINT, SIGTERM, SIGHUP] {
-            // SAFETY: `signal` is the C library function; the handler only touches atomics.
-            let prev = unsafe { signal(sig, h) };
-            if prev == usize::MAX {
-                return Err(std::io::Error::last_os_error());
-            }
+            install_handler(sig, on_signal)?;
         }
     }
     Ok(())
@@ -112,13 +117,8 @@ fn guarded(signals: &[i32]) -> std::io::Result<Guard> {
     let mut held = Guard { previous: Vec::new() };
     #[cfg(unix)]
     {
-        let h = on_signal as extern "C" fn(i32) as usize;
         for &sig in signals {
-            // SAFETY: as in [`install`].
-            let previous = unsafe { signal(sig, h) };
-            if previous == usize::MAX {
-                return Err(std::io::Error::last_os_error());
-            }
+            let previous = install_handler(sig, on_signal)?;
             held.previous.push((sig, previous));
         }
     }

@@ -31,11 +31,6 @@ static FRONT_RELOAD: AtomicBool = AtomicBool::new(false);
 static FRONT_LAST_SIG: AtomicI32 = AtomicI32::new(0);
 
 #[cfg(unix)]
-unsafe extern "C" {
-    fn signal(signum: i32, handler: usize) -> usize;
-}
-
-#[cfg(unix)]
 extern "C" fn on_front_signal(sig: i32) {
     FRONT_LAST_SIG.store(sig, Ordering::SeqCst);
     if sig == crate::signals::SIGHUP {
@@ -52,13 +47,8 @@ pub fn install_front_signals() -> std::io::Result<()> {
     FRONT_LAST_SIG.store(0, Ordering::SeqCst);
     #[cfg(unix)]
     {
-        let h = on_front_signal as extern "C" fn(i32) as usize;
         for sig in [crate::signals::SIGHUP, crate::signals::SIGINT, crate::signals::SIGTERM] {
-            // SAFETY: libc `signal`; handler touches only atomics.
-            let prev = unsafe { signal(sig, h) };
-            if prev == usize::MAX {
-                return Err(std::io::Error::last_os_error());
-            }
+            crate::signals::install_handler(sig, on_front_signal)?;
         }
     }
     Ok(())

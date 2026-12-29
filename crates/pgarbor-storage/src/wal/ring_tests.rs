@@ -354,7 +354,7 @@ fn wal_group_commit_multithread_and_poison_propagation() {
     }
     assert_eq!(c.wal_durable_seq(), n_threads + 1);
     let syncs = vfs.c.sync_withs.load(Ordering::Relaxed);
-    assert!(syncs >= 1 && syncs <= 2, "expected 1..=2 group syncs, got {syncs}");
+    assert!((1..=2).contains(&syncs), "expected 1..=2 group syncs, got {syncs}");
     assert_eq!(&vfs.inner.read_bytes(&wal_path).unwrap()[0..8], &WAL_V2_MAGIC);
 
     // Inject sync failure: must poison both WalRing and Container (58030) and wake all waiters.
