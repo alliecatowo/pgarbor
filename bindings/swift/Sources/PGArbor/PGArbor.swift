@@ -90,10 +90,15 @@ public final class PGArborClient: @unchecked Sendable {
         let seq = Self.nextSeq()
         let name = "\(prefix)-\(ProcessInfo.processInfo.processIdentifier)-\(seq)"
         let scratch = try fork(name)
-        defer {
+        let result: T
+        do {
+            result = try body(scratch)
+        } catch {
             try? deleteBranch(name)
+            throw error
         }
-        return try body(scratch)
+        try deleteBranch(name)
+        return result
     }
 
     /// Rewrites a PostgreSQL URL to route to `branch` using Wave 30 `database%40branch` syntax.
@@ -141,7 +146,7 @@ public final class PGArborClient: @unchecked Sendable {
     }
 
     private func cliPath() -> String {
-        if file.hasPrefix("/") || file.hasPrefix("\\") || file.range(of: #"^[A-Za-z]:[\\/]"#, options: .regularExpression) != nil {
+        if file.hasPrefix("/") || file.hasPrefix("\\") || file.range(of: #"^[A-Za-z]:"#, options: .regularExpression) != nil {
             return file
         }
         return "./\(file)"
@@ -177,12 +182,18 @@ public final class PGArborClient: @unchecked Sendable {
         #else
         let fm = FileManager.default
         let resolvedURL: URL
-        if binary.contains("\\") || binary.contains("/") {
+        if binary.contains("\\") || binary.contains("/") || binary.range(of: #"^[A-Za-z]:"#, options: .regularExpression) != nil {
             resolvedURL = URL(fileURLWithPath: binary)
         } else {
             let pathEntries = (ProcessInfo.processInfo.environment["PATH"] ?? "")
                 .split(separator: ";")
-                .map(String.init)
+                .map { raw -> String in
+                    var entry = String(raw).trimmingCharacters(in: .whitespaces)
+                    if entry.count >= 2 && entry.hasPrefix("\"") && entry.hasSuffix("\"") {
+                        entry = String(entry.dropFirst().dropLast())
+                    }
+                    return entry
+                }
             let exts = (ProcessInfo.processInfo.environment["PATHEXT"] ?? ".EXE;.CMD;.BAT")
                 .split(separator: ";")
                 .map(String.init)
@@ -209,8 +220,15 @@ public final class PGArborClient: @unchecked Sendable {
             }
             resolvedURL = match
         }
-        process.executableURL = resolvedURL
-        process.arguments = ["--json"] + args
+        let ext = resolvedURL.pathExtension.lowercased()
+        if ext == "cmd" || ext == "bat" {
+            let comspec = ProcessInfo.processInfo.environment["COMSPEC"] ?? #"C:\Windows\System32\cmd.exe"#
+            process.executableURL = URL(fileURLWithPath: comspec)
+            process.arguments = ["/d", "/s", "/c", resolvedURL.path, "--json"] + args
+        } else {
+            process.executableURL = resolvedURL
+            process.arguments = ["--json"] + args
+        }
         #endif
 
         let outPipe = Pipe()

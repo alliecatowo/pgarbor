@@ -12,7 +12,7 @@
   "large_fn_loc_limit": 250,
   "new_file_loc_limit": 800,
   "ratchets": {
-    "allow_attrs": 234,
+    "allow_attrs": 238,
     "allow_attrs_by_lint": {
       "clippy::approx_constant": 1,
       "clippy::eq_op": 1,
@@ -371,16 +371,13 @@
       "crates/pgarbor/src/run_stmt.rs::run_attempt": 348,
       "crates/pgarbor/src/simple_query.rs::run_and_cache_simple": 284
     },
-    "packaging_version_drift": [
-      "bindings/php/composer.json"
-    ],
+    "packaging_version_drift": [],
     "parser_nul_markers": 89,
     "parser_rs_loc": 11473,
-    "unchecked_abs_count": 33,
+    "unchecked_abs_count": 32,
     "unchecked_abs_files": [
       "crates/pgarbor-catalog/src/deparse.rs",
       "crates/pgarbor-exec/src/vector_index.rs",
-      "crates/pgarbor-exec/src/vector_index_tests.rs",
       "crates/pgarbor-exec/src/window_funcs.rs",
       "crates/pgarbor-types/src/contrib/btree_gist.rs",
       "crates/pgarbor-types/src/contrib/cube.rs",

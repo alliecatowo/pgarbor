@@ -120,7 +120,7 @@ export class PgarborWasm {
   branchDirectory(): unknown;
   branchDiff(branch: string, against?: string | null): unknown;
   branchReset(branch: string, toBranch: string): { ok: true };
-  branchUndo(branch: string, to?: string | null, undoBackup?: string | null): { ok: true; backup: string };
+  branchUndo(branch: string, to?: string | null, undoBackup?: string | null): { ok: true; backup?: string };
   createSnapshot(branch: string, label: string): { ok: true };
   forkSnapshot(name: string, branch: string, label: string): { ok: true };
   compact(): { ok: true };

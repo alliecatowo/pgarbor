@@ -278,7 +278,8 @@ class PGArborContainer:
             db_part = f"{quote(self.dbname, safe='')}%40{quote(target_branch, safe='')}"
         else:
             db_part = quote(self.dbname, safe="")
-        url = f"{scheme}://{auth}@{self.host}:{port}/{db_part}"
+        host_spec = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+        url = f"{scheme}://{auth}@{host_spec}:{port}/{db_part}"
         if query:
             url = f"{url}?{urlencode(query)}"
         return url

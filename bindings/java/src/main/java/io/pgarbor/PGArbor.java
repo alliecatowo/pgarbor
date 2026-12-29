@@ -120,10 +120,22 @@ public final class PGArbor {
         validateBranchName(safePrefix);
         String name = safePrefix + "-" + ProcessHandle.current().pid() + "-" + EPHEMERAL_SEQ.incrementAndGet();
         PGArbor scratch = fork(name);
+        Throwable primary = null;
         try {
             return action.apply(scratch);
+        } catch (Throwable t) {
+            primary = t;
+            throw t;
         } finally {
-            deleteBranch(name);
+            if (primary != null) {
+                try {
+                    deleteBranch(name);
+                } catch (Throwable cleanupErr) {
+                    primary.addSuppressed(cleanupErr);
+                }
+            } else {
+                deleteBranch(name);
+            }
         }
     }
 
@@ -156,7 +168,7 @@ public final class PGArbor {
         int slashIdx = rest.indexOf('/');
         String authority = slashIdx >= 0 ? withoutQuery.substring(0, schemeIdx + 3 + slashIdx) : withoutQuery;
         String rawDb = slashIdx >= 0 ? rest.substring(slashIdx + 1) : "";
-        String decodedDb = rawDb.isEmpty() ? "postgres" : java.net.URLDecoder.decode(rawDb.replace("+", "%2B"), StandardCharsets.UTF_8);
+        String decodedDb = rawDb.isEmpty() ? "postgres" : decodeSegment(rawDb);
         int atIdx = decodedDb.lastIndexOf('@');
         String baseDb = atIdx >= 0 ? decodedDb.substring(0, atIdx) : decodedDb;
         if (baseDb.isEmpty()) {
@@ -185,9 +197,36 @@ public final class PGArbor {
             withoutHash = jdbcUrl.substring(0, hashIdx);
             hash = jdbcUrl.substring(hashIdx);
         }
-        String sep = withoutHash.contains("?") ? "&" : "?";
-        String opt = encodeSegment("-c pgarbor.branch=" + branch);
-        return withoutHash + sep + "options=" + opt + hash;
+        String branchOpt = "-c pgarbor.branch=" + branch;
+        int queryIdx = withoutHash.indexOf('?');
+        if (queryIdx < 0) {
+            return withoutHash + "?options=" + encodeSegment(branchOpt) + hash;
+        }
+        String base = withoutHash.substring(0, queryIdx);
+        String query = withoutHash.substring(queryIdx + 1);
+        List<String> params = new ArrayList<>();
+        List<String> existingOptions = new ArrayList<>();
+        if (!query.isEmpty()) {
+            for (String part : query.split("&", -1)) {
+                if (part.isEmpty()) {
+                    continue;
+                }
+                int eqIdx = part.indexOf('=');
+                String key = eqIdx >= 0 ? part.substring(0, eqIdx) : part;
+                if ("options".equals(key)) {
+                    String rawVal = eqIdx >= 0 ? part.substring(eqIdx + 1) : "";
+                    String decodedVal = decodeSegment(rawVal.replace('+', ' ')).trim();
+                    if (!decodedVal.isEmpty()) {
+                        existingOptions.add(decodedVal);
+                    }
+                } else {
+                    params.add(part);
+                }
+            }
+        }
+        existingOptions.add(branchOpt);
+        params.add("options=" + encodeSegment(String.join(" ", existingOptions)));
+        return base + "?" + String.join("&", params) + hash;
     }
 
     private String cliPath() {
@@ -210,13 +249,13 @@ public final class PGArbor {
             final Process p = proc;
             final String[] outHolder = new String[]{""};
             final String[] errHolder = new String[]{""};
-            final IOException[] outErr = new IOException[1];
-            final IOException[] errErr = new IOException[1];
+            final Throwable[] outErr = new Throwable[1];
+            final Throwable[] errErr = new Throwable[1];
 
             Thread outThread = new Thread(() -> {
                 try {
                     outHolder[0] = readAll(p.getInputStream());
-                } catch (IOException e) {
+                } catch (Throwable e) {
                     outErr[0] = e;
                 }
             }, "pgarbor-stdout");
@@ -225,7 +264,7 @@ public final class PGArbor {
             Thread errThread = new Thread(() -> {
                 try {
                     errHolder[0] = readAll(p.getErrorStream());
-                } catch (IOException e) {
+                } catch (Throwable e) {
                     errErr[0] = e;
                 }
             }, "pgarbor-stderr");
@@ -256,10 +295,16 @@ public final class PGArbor {
                 throw stdinErr;
             }
             if (outErr[0] != null) {
-                throw outErr[0];
+                if (outErr[0] instanceof IOException ioe) {
+                    throw ioe;
+                }
+                throw new PGArborException("failed reading pgarbor stdout: " + outErr[0].getMessage(), rc, stdout, stderr, outErr[0]);
             }
             if (errErr[0] != null) {
-                throw errErr[0];
+                if (errErr[0] instanceof IOException ioe) {
+                    throw ioe;
+                }
+                throw new PGArborException("failed reading pgarbor stderr: " + errErr[0].getMessage(), rc, stdout, stderr, errErr[0]);
             }
             return stdout;
         } catch (InterruptedException e) {
@@ -286,6 +331,32 @@ public final class PGArbor {
 
     private static String encodeSegment(String s) {
         return URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
+    }
+
+    private static String decodeSegment(String s) {
+        if (s.indexOf('%') < 0) {
+            return s;
+        }
+        ByteArrayOutputStream out = new ByteArrayOutputStream(s.length());
+        int i = 0;
+        int len = s.length();
+        while (i < len) {
+            char c = s.charAt(i);
+            if (c == '%' && i + 2 < len) {
+                int hi = Character.digit(s.charAt(i + 1), 16);
+                int lo = Character.digit(s.charAt(i + 2), 16);
+                if (hi >= 0 && lo >= 0) {
+                    out.write((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            int cp = s.codePointAt(i);
+            byte[] utf8 = new String(Character.toChars(cp)).getBytes(StandardCharsets.UTF_8);
+            out.write(utf8, 0, utf8.length);
+            i += Character.charCount(cp);
+        }
+        return out.toString(StandardCharsets.UTF_8);
     }
 
     private static void validateBranchName(String name) {
