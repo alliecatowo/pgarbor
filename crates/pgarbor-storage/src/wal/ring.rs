@@ -20,6 +20,7 @@ pub use super::ring_codec::{
 pub(crate) use super::ring_codec::read_v2_recovery;
 use super::ring_codec::{
     restamp_v2_frame_epoch, slot_offset, validate_ring_capacity_internal, write_v2_header_fields,
+    V2FrameFields,
 };
 use super::{
     fold_and_apply_checkpoint, reject_encrypted, sync_wal_file_with, validate_frame_meta,
@@ -329,15 +330,17 @@ impl WalRing {
         buf.resize(frame_usize, 0);
         write_v2_header_fields(
             buf,
-            WAL_V2_FRAME_COMMIT,
-            commit_epoch,
-            commit_seq,
-            directory_root,
-            page_count,
-            feature_flags,
-            entry_count,
-            payload_len,
-            padded_len,
+            &V2FrameFields {
+                frame_kind: WAL_V2_FRAME_COMMIT,
+                wal_epoch: commit_epoch,
+                commit_seq,
+                directory_root,
+                page_count,
+                feature_flags,
+                entry_count,
+                payload_len,
+                padded_len,
+            },
         );
         let mut pos = WAL_V2_FRAME_HEADER_LEN;
         for (&id, page) in dirty {

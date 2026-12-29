@@ -342,15 +342,17 @@ pub fn encode_v2_commit_frame(
     let mut buf = vec![0u8; total_usize];
     write_v2_header_fields(
         &mut buf,
-        WAL_V2_FRAME_COMMIT,
-        wal_epoch,
-        frame.commit_seq,
-        frame.directory_root,
-        frame.page_count,
-        frame.feature_flags,
-        entry_count,
-        payload_len,
-        padded_len,
+        &V2FrameFields {
+            frame_kind: WAL_V2_FRAME_COMMIT,
+            wal_epoch,
+            commit_seq: frame.commit_seq,
+            directory_root: frame.directory_root,
+            page_count: frame.page_count,
+            feature_flags: frame.feature_flags,
+            entry_count,
+            payload_len,
+            padded_len,
+        },
     );
     let mut pos = WAL_V2_FRAME_HEADER_LEN;
     for (id, bytes) in &frame.pages {
@@ -363,30 +365,30 @@ pub fn encode_v2_commit_frame(
     Ok(buf)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_v2_header_fields(
-    buf: &mut [u8],
-    frame_kind: u32,
-    wal_epoch: u64,
-    commit_seq: CommitSeq,
-    directory_root: PageId,
-    page_count: u64,
-    feature_flags: u64,
-    entry_count: u32,
-    payload_len: u64,
-    padded_len: u64,
-) {
+pub(crate) struct V2FrameFields {
+    pub(crate) frame_kind: u32,
+    pub(crate) wal_epoch: u64,
+    pub(crate) commit_seq: CommitSeq,
+    pub(crate) directory_root: PageId,
+    pub(crate) page_count: u64,
+    pub(crate) feature_flags: u64,
+    pub(crate) entry_count: u32,
+    pub(crate) payload_len: u64,
+    pub(crate) padded_len: u64,
+}
+
+pub(crate) fn write_v2_header_fields(buf: &mut [u8], f: &V2FrameFields) {
     buf[0..4].copy_from_slice(&WAL_V2_FRAME_MAGIC);
-    buf[4..8].copy_from_slice(&frame_kind.to_le_bytes());
-    buf[8..16].copy_from_slice(&wal_epoch.to_le_bytes());
-    buf[16..24].copy_from_slice(&commit_seq.0.to_le_bytes());
-    buf[24..32].copy_from_slice(&directory_root.0.to_le_bytes());
-    buf[32..40].copy_from_slice(&page_count.to_le_bytes());
-    buf[40..48].copy_from_slice(&feature_flags.to_le_bytes());
-    buf[48..52].copy_from_slice(&entry_count.to_le_bytes());
+    buf[4..8].copy_from_slice(&f.frame_kind.to_le_bytes());
+    buf[8..16].copy_from_slice(&f.wal_epoch.to_le_bytes());
+    buf[16..24].copy_from_slice(&f.commit_seq.0.to_le_bytes());
+    buf[24..32].copy_from_slice(&f.directory_root.0.to_le_bytes());
+    buf[32..40].copy_from_slice(&f.page_count.to_le_bytes());
+    buf[40..48].copy_from_slice(&f.feature_flags.to_le_bytes());
+    buf[48..52].copy_from_slice(&f.entry_count.to_le_bytes());
     // reserved = 0 at 52..56
-    buf[56..64].copy_from_slice(&payload_len.to_le_bytes());
-    buf[64..72].copy_from_slice(&padded_len.to_le_bytes());
+    buf[56..64].copy_from_slice(&f.payload_len.to_le_bytes());
+    buf[64..72].copy_from_slice(&f.padded_len.to_le_bytes());
 }
 
 /// Rewrite `wal_epoch` and recompute `frame_crc32c` on an already-encoded `PGW2` commit frame.
