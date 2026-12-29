@@ -66,7 +66,7 @@ fn path_byte_len(path: &Path) -> usize {
 pub fn is_fallback_socket_path(db: &Path, socket_path: &Path) -> bool {
     let mut s = db.as_os_str().to_os_string();
     s.push(".serve.sock");
-    PathBuf::from(s) != socket_path
+    s != socket_path
 }
 
 fn db_path_hash(db: &Path) -> u64 {
@@ -317,6 +317,11 @@ pub fn remove_info(db: &Path) -> Result<(), CliError> {
     remove_socket_if_socket(&control_socket_path(db))
 }
 
+/// Is `pid` a live process (`kill(pid, 0)`)?
+pub fn process_alive(pid: u32) -> bool {
+    crate::signals::send_signal(pid, 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,9 +434,4 @@ mod tests {
         remove_socket_if_socket(&sock).expect("unlink socket");
         assert!(!sock.exists());
     }
-}
-
-/// Is `pid` a live process (`kill(pid, 0)`)?
-pub fn process_alive(pid: u32) -> bool {
-    crate::signals::send_signal(pid, 0)
 }

@@ -45,7 +45,7 @@ pub struct TextFormat {
 enum Wrap {
     #[default]
     None,
-    Wrap,
+    Wrapped,
     Newline,
 }
 
@@ -424,7 +424,7 @@ pub fn aligned(t: &Table, style: &Style, columns: usize) -> String {
                 let finalspaces = border == 2 || (ncol > 0 && j + 1 < ncol);
                 if border != 0 {
                     match wrap[j] {
-                        Wrap::Wrap => out.push_str(&format.wrap_left),
+                        Wrap::Wrapped => out.push_str(&format.wrap_left),
                         Wrap::Newline => out.push_str(&format.nl_left),
                         Wrap::None => out.push(' '),
                     }
@@ -458,7 +458,7 @@ pub fn aligned(t: &Table, style: &Style, columns: usize) -> String {
                 wrap[j] = Wrap::None;
                 if curr_nl[j] < row[j].len() {
                     if bytes_output[j] != 0 {
-                        wrap[j] = Wrap::Wrap;
+                        wrap[j] = Wrap::Wrapped;
                     } else if curr_nl[j] != 0 {
                         wrap[j] = Wrap::Newline;
                     }
@@ -467,7 +467,7 @@ pub fn aligned(t: &Table, style: &Style, columns: usize) -> String {
                     pad(&mut out, width_wrap[j] - chars_to_output);
                 }
                 match wrap[j] {
-                    Wrap::Wrap => out.push_str(&format.wrap_right),
+                    Wrap::Wrapped => out.push_str(&format.wrap_right),
                     Wrap::Newline => out.push_str(&format.nl_right),
                     Wrap::None => {
                         if border == 2 || (ncol > 0 && j + 1 < ncol) {
@@ -477,7 +477,7 @@ pub fn aligned(t: &Table, style: &Style, columns: usize) -> String {
                 }
                 if border != 0 && ncol > 0 && j + 1 < ncol {
                     match wrap[j + 1] {
-                        Wrap::Wrap => out.push_str(&format.midvrule_wrap),
+                        Wrap::Wrapped => out.push_str(&format.midvrule_wrap),
                         Wrap::Newline => out.push_str(&format.midvrule_nl),
                         Wrap::None => {
                             if row[j + 1].get(curr_nl[j + 1]).is_none() {
@@ -503,12 +503,11 @@ pub fn aligned(t: &Table, style: &Style, columns: usize) -> String {
     if border == 2 {
         horizontal_line(&mut out, &width_wrap, border, BOTTOM, &format);
     }
-    if !tuples_only {
-        if let Some(footer) = footer_line(nrows, style) {
+    if !tuples_only
+        && let Some(footer) = footer_line(nrows, style) {
             out.push_str(&footer);
             out.push('\n');
         }
-    }
     out.push('\n');
     out
 }
@@ -556,7 +555,7 @@ pub fn unaligned(t: &Table, style: &Style) -> String {
                 need_recordsep = false;
             }
             out.push_str(cell_text(row, i, null));
-            if (cell_index + 1) % ncol != 0 {
+            if !(cell_index + 1).is_multiple_of(ncol) {
                 push_separator(&mut out, &style.field_sep);
             } else {
                 need_recordsep = true;
@@ -678,12 +677,11 @@ pub fn aligned_vertical(t: &Table, style: &Style, output_columns: usize) -> Stri
     let null = style.null.as_str();
     let mut out = String::new();
     if t.rows.is_empty() || ncol == 0 {
-        if !tuples_only {
-            if let Some(footer) = footer_line(t.rows.len(), style) {
+        if !tuples_only
+            && let Some(footer) = footer_line(t.rows.len(), style) {
                 out.push_str(&footer);
                 out.push('\n');
             }
-        }
         out.push('\n');
         return out;
     }
@@ -910,7 +908,7 @@ pub fn unaligned_vertical(t: &Table, style: &Style) -> String {
             out.push_str(&t.headers[i]);
             push_separator(&mut out, &style.field_sep);
             out.push_str(cell_text(row, i, null));
-            if (index + 1) % ncol != 0 {
+            if !(index + 1).is_multiple_of(ncol) {
                 push_separator(&mut out, &style.record_sep);
             } else {
                 need_recordsep = true;
@@ -1614,11 +1612,10 @@ fn with_numeric_locale(t: &Table) -> Table {
     let mut localized = t.clone();
     for row in localized.rows.iter_mut() {
         for (i, cell) in row.iter_mut().enumerate() {
-            if right_aligned(t, i) {
-                if let Some(value) = cell {
+            if right_aligned(t, i)
+                && let Some(value) = cell {
                     *value = format_numeric_locale(value);
                 }
-            }
         }
     }
     localized

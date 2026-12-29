@@ -75,7 +75,7 @@ pub fn run(ctx: &mut Ctx, args: &TopArgs) -> CliResult<Exit> {
             ctx.emit_json_line(&snap)?;
         } else {
             let frame = render_frame(&snap, ctx.color_out, clear_screen, is_tty);
-            let _ = write!(ctx.out, "{frame}\n");
+            let _ = writeln!(ctx.out, "{frame}");
             let _ = ctx.out.flush();
         }
         if crate::signals::shutdown_requested() || !crate::signals::pause(interval) {

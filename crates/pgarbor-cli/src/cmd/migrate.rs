@@ -335,11 +335,10 @@ fn extract_dml_tables(sql: &str) -> BTreeSet<String> {
         } else {
             None
         };
-        if let Some(pos) = name_pos {
-            if let Some(qname) = read_qualified_table_name(sql, stmt, pos) {
+        if let Some(pos) = name_pos
+            && let Some(qname) = read_qualified_table_name(sql, stmt, pos) {
                 tables.insert(qname);
             }
-        }
     }
     tables
 }
@@ -435,9 +434,9 @@ fn collect_row_deltas(
 fn query_single_i64(session: &mut Session, sql: &str) -> Option<i64> {
     let out = session.simple_query(sql).ok()?;
     for stmt in out {
-        if let StatementResult::Rows { rows, .. } = stmt.result {
-            if let Some(first) = rows.first() {
-                if let Some(d) = first.first() {
+        if let StatementResult::Rows { rows, .. } = stmt.result
+            && let Some(first) = rows.first()
+                && let Some(d) = first.first() {
                     return match d {
                         pgarbor::Datum::Int8(v) => Some(*v),
                         pgarbor::Datum::Int4(v) => Some(i64::from(*v)),
@@ -445,8 +444,6 @@ fn query_single_i64(session: &mut Session, sql: &str) -> Option<i64> {
                         _ => None,
                     };
                 }
-            }
-        }
     }
     None
 }
@@ -678,8 +675,8 @@ fn lex_sql(sql: &str) -> Vec<Tok> {
             continue;
         }
         // Dollar-quoted string literal: $tag$...$tag$
-        if b == b'$' {
-            if let Some(tag_end) = dollar_tag_at(bytes, i) {
+        if b == b'$'
+            && let Some(tag_end) = dollar_tag_at(bytes, i) {
                 let tag = &bytes[i..tag_end];
                 let start = i;
                 let start_line = line;
@@ -697,7 +694,6 @@ fn lex_sql(sql: &str) -> Vec<Tok> {
                 out.push(Tok { kind: TokKind::StringLit, line: start_line, start, end: i });
                 continue;
             }
-        }
         // Double-quoted identifier
         if b == b'"' {
             let start = i;
@@ -761,7 +757,7 @@ fn summarize_sql(sql: &str) -> String {
     }
 }
 
-fn split_top_level_commas<'a>(tokens: &'a [Tok]) -> Vec<&'a [Tok]> {
+fn split_top_level_commas(tokens: &[Tok]) -> Vec<&[Tok]> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0usize;
@@ -791,11 +787,10 @@ fn has_kw_pair_top_level(tokens: &[Tok], first: &str, second: &str) -> bool {
         match tokens[i].kind {
             TokKind::LParen => depth += 1,
             TokKind::RParen => depth = depth.saturating_sub(1),
-            _ if depth == 0 && tokens[i].is_kw(first) => {
-                if tokens.get(i + 1).is_some_and(|t| t.is_kw(second)) {
+            _ if depth == 0 && tokens[i].is_kw(first)
+                && tokens.get(i + 1).is_some_and(|t| t.is_kw(second)) => {
                     return true;
                 }
-            }
             _ => {}
         }
         i += 1;
@@ -2114,11 +2109,10 @@ fn match_plan_operator(line: &str) -> Option<&'static str> {
         "ModifyTable",
     ];
     for &op in OPS {
-        if let Some(after) = s.strip_prefix(op) {
-            if after.is_empty() || matches!(after.as_bytes()[0], b' ' | b'(') {
+        if let Some(after) = s.strip_prefix(op)
+            && (after.is_empty() || matches!(after.as_bytes()[0], b' ' | b'(')) {
                 return Some(op);
             }
-        }
     }
     None
 }
@@ -2209,8 +2203,8 @@ fn compare_plans(
                 b.scan_operators.join(", ")
             ));
         }
-        if let (Some(ca), Some(cb)) = (a.total_cost, b.total_cost) {
-            if ca > 0.0 {
+        if let (Some(ca), Some(cb)) = (a.total_cost, b.total_cost)
+            && ca > 0.0 {
                 let ratio = cb / ca;
                 cost_ratio = Some(ratio);
                 if ratio > REGRESSION_RATIO {
@@ -2218,10 +2212,9 @@ fn compare_plans(
                     flags.push(format!("estimated cost increased {ratio:.2}x ({ca:.2} -> {cb:.2})"));
                 }
             }
-        }
-        if analyze {
-            if let (Some(ta), Some(tb)) = (a.execution_time_ms, b.execution_time_ms) {
-                if ta > 0.0 {
+        if analyze
+            && let (Some(ta), Some(tb)) = (a.execution_time_ms, b.execution_time_ms)
+                && ta > 0.0 {
                     let ratio = tb / ta;
                     time_ratio = Some(ratio);
                     if ratio > REGRESSION_RATIO {
@@ -2229,8 +2222,6 @@ fn compare_plans(
                         flags.push(format!("actual time increased {ratio:.2}x ({ta:.3} ms -> {tb:.3} ms)"));
                     }
                 }
-            }
-        }
     } else if error_a.is_some() != error_b.is_some() {
         shape_changed = true;
         flags.push("one branch failed to plan or execute".into());

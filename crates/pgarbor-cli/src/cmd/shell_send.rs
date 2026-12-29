@@ -35,7 +35,7 @@ pub(crate) fn run_sent(ctx: &mut Ctx, session: &mut Session, settings: &mut Shel
         "gexec" => gexec(ctx, session, settings, item, &sql),
         "gdesc" => gdesc(ctx, session, settings, item, &sql),
         "watch" => shell_tools::watch_sql(ctx, session, settings, branch, &sql, &arg).map(drop),
-        _ => Err(CliError::from(PgError::unimplemented("CLI-09", &format!("\\{name}")))),
+        _ => Err(CliError::from(PgError::unimplemented("CLI-09", format!("\\{name}")))),
     }
 }
 
@@ -118,14 +118,13 @@ fn run_quiet(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings,
         render::print_error_in(ctx, session, sql, err)?;
         return Ok(None);
     }
-    if let Some(last) = run.statements.last() {
-        if !matches!(last.result, StatementResult::Rows { .. }) {
+    if let Some(last) = run.statements.last()
+        && !matches!(last.result, StatementResult::Rows { .. }) {
             let mut status = last.clone();
             status.notices.clear();
             status.earlier.clear();
             render::print_result_with(ctx, session, &status, FormatArg::Table, &settings.display)?;
         }
-    }
     Ok(Some(run.statements))
 }
 

@@ -125,7 +125,7 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                 }
             },
             ItemKind::Sent { command } if command.as_str() != "\\g" => {
-                return Err(crate::ctx::CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("{command} in exec"))));
+                return Err(crate::ctx::CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", format!("{command} in exec"))));
             }
             ItemKind::CopyFromStdin { .. } | ItemKind::Statement | ItemKind::Sent { .. } => {
                 let copy = crate::copy_io::install(session, item);
@@ -151,11 +151,10 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                     }
                 }
                 // The JSON report carries COPY data on the item's first COPY statement.
-                if ctx.json && !copied.is_empty() {
-                    if let Some(entry) = report.statements[first..].iter_mut().find(|s| s.tag.as_deref().is_some_and(|t| t.starts_with("COPY"))) {
+                if ctx.json && !copied.is_empty()
+                    && let Some(entry) = report.statements[first..].iter_mut().find(|s| s.tag.as_deref().is_some_and(|t| t.starts_with("COPY"))) {
                         entry.copy_data = Some(String::from_utf8_lossy(&copied).into_owned());
                     }
-                }
                 if let Some(error) = output.error {
                     failed = true;
                     // Notices raised by the failing statement before it failed come before its error (PG sends them first).

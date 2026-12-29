@@ -64,71 +64,6 @@ pub fn quote_literal(s: &str) -> Result<String, CliError> {
     Ok(out)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identifier_quoting() {
-        for (input, expected) in [("simple_name", "simple_name"), ("select", "\"select\""),
-            ("Mixed", "\"Mixed\""), ("a\"b", "\"a\"\"b\""),
-            ("join", "\"join\""), ("like", "\"like\""), ("left", "\"left\""), ("between", "\"between\""), ("name", "name")] {
-            assert_eq!(quote_ident(input).expect("quote identifier"), expected);
-        }
-    }
-
-    #[test]
-    fn literal_quoting() {
-        assert_eq!(quote_literal("plain").expect("quote literal"), "'plain'");
-        assert_eq!(quote_literal("it's").expect("quote literal"), "'it''s'");
-        assert_eq!(quote_literal("a\\b").expect("quote literal"), "E'a\\\\b'");
-        assert_eq!(quote_literal("a\nb\rc").expect("quote literal"), r"E'a\nb\rc'");
-    }
-
-    #[test]
-    fn calls_are_found_outside_literals_and_comments() {
-        assert_eq!(called_names(r#"CHECK ((pg_catalog."nextval" /* a /* b */ ' */ ('s''(') > Random ()))"#),
-            ["check", "nextval", "random"]);
-        assert!(called_names("x <> E'\\' random(' -- random(").is_empty());
-    }
-
-    #[test]
-    fn table_statements_name_their_parents_and_clauses() {
-        assert_eq!(create_table_statement("public.t", "a integer", " WITH (fillfactor='70')", None),
-            "CREATE TABLE public.t (a integer) WITH (fillfactor='70')");
-        assert_eq!(create_table_statement("public.z", "", "", None), "CREATE TABLE public.z ()");
-        assert_eq!(create_table_statement("public.c", "x integer", " INHERITS (public.p)", None),
-            "CREATE TABLE public.c (x integer) INHERITS (public.p)");
-        assert_eq!(create_table_statement("public.p1", "", " TABLESPACE fast", Some("PARTITION OF public.p FOR VALUES IN (1)")),
-            "CREATE TABLE public.p1 PARTITION OF public.p FOR VALUES IN (1) TABLESPACE fast");
-    }
-
-    #[test]
-    fn refusal_names_every_blocker_and_keeps_unsupported_exit() {
-        let blockers = vec!["public.items_id_seq (sequence)".to_owned(), "public.item_view (view)".to_owned()];
-        let err = refuse(&blockers);
-        assert_eq!(err.exit, crate::exit::Exit::UNSUPPORTED);
-        assert_eq!(err.exit.code(), 8);
-        assert_eq!(err.sqlstate.as_deref(), Some("0A000"));
-        assert!(err.message.contains("2 unsupported objects"), "{}", err.message);
-        assert!(err.message.contains("public.items_id_seq (sequence)"), "{}", err.message);
-        assert!(err.message.contains("public.item_view (view)"), "{}", err.message);
-        assert!(err.detail.as_deref().is_some_and(|d| d.starts_with("pgarbor-unimplemented: CLI-26")));
-        assert!(err.hint.as_deref().is_some_and(|h| h.contains("rerun dump")));
-        assert_eq!(qualified_name("Odd Schema", "t").expect("qualify"), "\"Odd Schema\".t");
-        assert_eq!(relkind_name("S"), "sequence");
-    }
-
-    #[test]
-    fn table_grant_target_skips_quoted_privileges_and_reads_qualified_name() {
-        assert_eq!(table_grant_target("REVOKE ALL ON TABLE public.t FROM PUBLIC, r;\n"), Some("public.t"));
-        assert_eq!(table_grant_target("GRANT SELECT ON TABLE \"Odd\".\"a TO b\" TO r;\n"), Some("\"Odd\".\"a TO b\""));
-        assert_eq!(table_grant_target("GRANT SELECT(\" ON TABLE \") ON TABLE public.v TO r;\n"), Some("public.v"));
-        assert_eq!(table_grant_target("GRANT SELECT(\"a\"\"b\") ON TABLE \"s.1\".\"v\"\"2\" TO r;\n"), Some("\"s.1\".\"v\"\"2\""));
-        assert_eq!(table_grant_target("REVOKE ALL ON SEQUENCE public.s FROM PUBLIC, r;\n"), None);
-    }
-}
-
 /// For a `GRANT ... ON TABLE <schema.name> ...` or `REVOKE ... ON TABLE <schema.name> ...`
 /// statement emitted by `dump_extras`, return the target `<schema.name>` slice.
 fn table_grant_target(stmt: &str) -> Option<&str> {
@@ -958,13 +893,11 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
             }
             // A reload checks the rows again, before sequences have their positions back, and a
             // volatile function need not answer as it did when the row was accepted.
-            if contype=="c" && !args.schema_only {
-                if let Some(function)=called_names(required(&c,1)?).into_iter().find(|n|volatile.contains(n)) {
-                    if text_rows(s,&format!("SELECT 1 FROM ONLY {qualified} LIMIT 1"))?.len()==1 {
+            if contype=="c" && !args.schema_only
+                && let Some(function)=called_names(required(&c,1)?).into_iter().find(|n|volatile.contains(n))
+                    && text_rows(s,&format!("SELECT 1 FROM ONLY {qualified} LIMIT 1"))?.len()==1 {
                         blockers.push(format!("{qualified} (table): constraint {} calls volatile function {function}, so its rows may not reload",quote_ident(required(&c,0)?)?));continue;
                     }
-                }
-            }
             let ddl=format!("ALTER TABLE {qualified} ADD CONSTRAINT {} {};\n",quote_ident(required(&c,0)?)?,required(&c,1)?);
             match contype {
                 "f"=>foreign_keys.push(ddl),
@@ -1079,4 +1012,69 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     // Event triggers come last: one that fires on DDL would refuse the REFRESH statements above.
     if !args.data_only {text.push_str(&super::dump_extras::event_triggers(s)?.concat());}
     Ok((text,tables.len(),rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifier_quoting() {
+        for (input, expected) in [("simple_name", "simple_name"), ("select", "\"select\""),
+            ("Mixed", "\"Mixed\""), ("a\"b", "\"a\"\"b\""),
+            ("join", "\"join\""), ("like", "\"like\""), ("left", "\"left\""), ("between", "\"between\""), ("name", "name")] {
+            assert_eq!(quote_ident(input).expect("quote identifier"), expected);
+        }
+    }
+
+    #[test]
+    fn literal_quoting() {
+        assert_eq!(quote_literal("plain").expect("quote literal"), "'plain'");
+        assert_eq!(quote_literal("it's").expect("quote literal"), "'it''s'");
+        assert_eq!(quote_literal("a\\b").expect("quote literal"), "E'a\\\\b'");
+        assert_eq!(quote_literal("a\nb\rc").expect("quote literal"), r"E'a\nb\rc'");
+    }
+
+    #[test]
+    fn calls_are_found_outside_literals_and_comments() {
+        assert_eq!(called_names(r#"CHECK ((pg_catalog."nextval" /* a /* b */ ' */ ('s''(') > Random ()))"#),
+            ["check", "nextval", "random"]);
+        assert!(called_names("x <> E'\\' random(' -- random(").is_empty());
+    }
+
+    #[test]
+    fn table_statements_name_their_parents_and_clauses() {
+        assert_eq!(create_table_statement("public.t", "a integer", " WITH (fillfactor='70')", None),
+            "CREATE TABLE public.t (a integer) WITH (fillfactor='70')");
+        assert_eq!(create_table_statement("public.z", "", "", None), "CREATE TABLE public.z ()");
+        assert_eq!(create_table_statement("public.c", "x integer", " INHERITS (public.p)", None),
+            "CREATE TABLE public.c (x integer) INHERITS (public.p)");
+        assert_eq!(create_table_statement("public.p1", "", " TABLESPACE fast", Some("PARTITION OF public.p FOR VALUES IN (1)")),
+            "CREATE TABLE public.p1 PARTITION OF public.p FOR VALUES IN (1) TABLESPACE fast");
+    }
+
+    #[test]
+    fn refusal_names_every_blocker_and_keeps_unsupported_exit() {
+        let blockers = vec!["public.items_id_seq (sequence)".to_owned(), "public.item_view (view)".to_owned()];
+        let err = refuse(&blockers);
+        assert_eq!(err.exit, crate::exit::Exit::UNSUPPORTED);
+        assert_eq!(err.exit.code(), 8);
+        assert_eq!(err.sqlstate.as_deref(), Some("0A000"));
+        assert!(err.message.contains("2 unsupported objects"), "{}", err.message);
+        assert!(err.message.contains("public.items_id_seq (sequence)"), "{}", err.message);
+        assert!(err.message.contains("public.item_view (view)"), "{}", err.message);
+        assert!(err.detail.as_deref().is_some_and(|d| d.starts_with("pgarbor-unimplemented: CLI-26")));
+        assert!(err.hint.as_deref().is_some_and(|h| h.contains("rerun dump")));
+        assert_eq!(qualified_name("Odd Schema", "t").expect("qualify"), "\"Odd Schema\".t");
+        assert_eq!(relkind_name("S"), "sequence");
+    }
+
+    #[test]
+    fn table_grant_target_skips_quoted_privileges_and_reads_qualified_name() {
+        assert_eq!(table_grant_target("REVOKE ALL ON TABLE public.t FROM PUBLIC, r;\n"), Some("public.t"));
+        assert_eq!(table_grant_target("GRANT SELECT ON TABLE \"Odd\".\"a TO b\" TO r;\n"), Some("\"Odd\".\"a TO b\""));
+        assert_eq!(table_grant_target("GRANT SELECT(\" ON TABLE \") ON TABLE public.v TO r;\n"), Some("public.v"));
+        assert_eq!(table_grant_target("GRANT SELECT(\"a\"\"b\") ON TABLE \"s.1\".\"v\"\"2\" TO r;\n"), Some("\"s.1\".\"v\"\"2\""));
+        assert_eq!(table_grant_target("REVOKE ALL ON SEQUENCE public.s FROM PUBLIC, r;\n"), None);
+    }
 }

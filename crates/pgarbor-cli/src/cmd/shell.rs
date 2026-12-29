@@ -349,7 +349,7 @@ fn run_input(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings,
                 number += 1;
                 // psql -a prints the line as it is read, and its own newline follows it.
                 if settings.echo_all {
-                    let _ = write!(ctx.out, "{}\n", line.strip_suffix('\n').unwrap_or(line));
+                    let _ = writeln!(ctx.out, "{}", line.strip_suffix('\n').unwrap_or(line));
                 }
                 (splitter.push_line(line), true)
             }
@@ -421,7 +421,7 @@ fn run_script_in(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetti
         Ok(flow) => flow,
         Err(e) => { e.render(ctx); return e.exit; }
     };
-    script_exit(flow, &settings)
+    script_exit(flow, settings)
 }
 
 /// The status of a script that ended as `flow` says: 3 when `ON_ERROR_STOP` ended it, and 2 when a
@@ -711,11 +711,10 @@ fn edit_turns(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings
             break result;
         }
     };
-    if let Some(path) = &history {
-        if let Err(e) = editor.save_history(path) {
+    if let Some(path) = &history
+        && let Err(e) = editor.save_history(path) {
             writeln!(ctx.err, "could not save history to file \"{}\": {e}", path.display()).map_err(CliError::from)?;
         }
-    }
     result
 }
 

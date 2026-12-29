@@ -91,14 +91,13 @@ impl CatalogIndex {
              WHERE a.attnum > 0 AND NOT a.attisdropped AND c.relkind IN ('r','p','v','m','f') \
                AND n.nspname NOT LIKE 'pg_toast%' ORDER BY 1, 2, a.attnum",
         ) {
-            if row.len() >= 5 {
-                if let Some(rel) = rel_map.get_mut(&(row[0].clone(), row[1].clone())) {
+            if row.len() >= 5
+                && let Some(rel) = rel_map.get_mut(&(row[0].clone(), row[1].clone())) {
                     rel.columns.push(ColumnEntry {
                         name: row[2].clone(), data_type: row[3].clone(),
                         not_null: row[4] == "t" || row[4].eq_ignore_ascii_case("true"),
                     });
                 }
-            }
         }
         let mut functions = Vec::new();
         for row in query_rows(
@@ -202,13 +201,12 @@ pub fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
         if trimmed.is_empty() { break; }
         headers += 1;
         if headers > MAX_HEADERS { return Err(io::Error::new(io::ErrorKind::InvalidData, "too many LSP headers")); }
-        if let Some((name, val)) = trimmed.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
+        if let Some((name, val)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length") {
                 let len = val.trim().parse::<usize>().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid Content-Length"))?;
                 if len > MAX_MESSAGE_BYTES { return Err(io::Error::new(io::ErrorKind::InvalidData, "LSP message exceeds size limit")); }
                 content_length = Some(len);
             }
-        }
     }
     let len = content_length.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length header"))?;
     let mut buf = vec![0u8; len];

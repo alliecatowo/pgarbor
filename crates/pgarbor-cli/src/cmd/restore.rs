@@ -85,7 +85,7 @@ pub fn run(ctx: &mut Ctx, args: &RestoreArgs) -> CliResult<Exit> {
         target,
     };
     let report = restore_from_backups(
-        Arc::new(OsVfs::default()),
+        Arc::new(OsVfs),
         &args.out,
         &args.from,
         &args.incremental,

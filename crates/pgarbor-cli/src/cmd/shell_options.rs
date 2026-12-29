@@ -50,7 +50,7 @@ pub fn settings_for(args: &ShellArgs, quiet: bool) -> CliResult<ShellSettings> {
         (args.record_separator_zero, "-0 (zero record separator)"),
     ];
     if let Some((_, flag)) = refused.iter().find(|(given, _)| *given) {
-        return Err(CliError::from(PgError::unimplemented("CLI-29", format!("{flag}"))));
+        return Err(CliError::from(PgError::unimplemented("CLI-29", flag.to_string())));
     }
     let mut apply = |text: &str| shell_display::pset(&mut settings, text).map(drop).map_err(CliError::usage);
     if args.no_align { apply("format unaligned")?; }

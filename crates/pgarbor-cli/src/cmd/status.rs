@@ -134,7 +134,7 @@ fn run_watch(ctx: &mut Ctx, path: &Path, interval: Duration) -> CliResult<Exit> 
             let ts = crate::humanize::timestamp(crate::humanize::now_unix_ms())
                 .unwrap_or_default();
             let frame = format_watch_frame(&report, ctx.color_out, clear_screen, interval, &ts);
-            let _ = write!(ctx.out, "{frame}\n");
+            let _ = writeln!(ctx.out, "{frame}");
             let _ = ctx.out.flush();
         }
         if crate::signals::shutdown_requested() || !crate::signals::pause(interval) {

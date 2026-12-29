@@ -147,7 +147,7 @@ pub fn run_meta(
         return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", "the S modifier on this command")));
     }
     if plus && !matches!(command.as_str(), "du" | "dg" | "d" | "dt" | "dv" | "di" | "ds" | "dm" | "dn" | "dy") {
-        return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("\\{command}+"))));
+        return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", format!("\\{command}+"))));
     }
     if settings.disconnected && reads_the_database(&command) {
         // psql's words: its definition commands fail inside libpq, the others check first.
@@ -301,11 +301,10 @@ pub fn run_meta(
         }
         _ => {
             write_diagnostic(ctx, &unknown_command_message(&command));
-            if crate::suggest::stderr_extras() {
-                if let Some(near) = closest(&command, &crate::meta::all_names()) {
+            if crate::suggest::stderr_extras()
+                && let Some(near) = closest(&command, &crate::meta::all_names()) {
                     write_diagnostic(ctx, &format!("did you mean \\{near}?"));
                 }
-            }
             // psql adds this only at a prompt.
             if ctx.at.is_empty() && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                 write_diagnostic(ctx, "Try \\? for help.");
@@ -427,8 +426,8 @@ fn run_branch_meta(
                 );
                 return Ok(MetaOutcome::Continue);
             }
-            if let Some(id) = pgarbor_common::BranchId::parse(&info.id) {
-                if session.database().engine().branches().is_protected(&id).unwrap_or(false) {
+            if let Some(id) = pgarbor_common::BranchId::parse(&info.id)
+                && session.database().engine().branches().is_protected(&id).unwrap_or(false) {
                     write_diagnostic(
                         ctx,
                         &format!(
@@ -437,7 +436,6 @@ fn run_branch_meta(
                     );
                     return Ok(MetaOutcome::Continue);
                 }
-            }
             match session.database().delete_branch(name, false) {
                 Ok(_) => {
                     ctx.out_line(&format!(
@@ -564,8 +562,8 @@ fn run_branch_undo(
         }
         return Ok(MetaOutcome::Continue);
     }
-    if let Some(id) = current_info.and_then(|b| pgarbor_common::BranchId::parse(&b.id)) {
-        if session.database().engine().branches().is_protected(&id).unwrap_or(false) {
+    if let Some(id) = current_info.and_then(|b| pgarbor_common::BranchId::parse(&b.id))
+        && session.database().engine().branches().is_protected(&id).unwrap_or(false) {
             write_diagnostic(
                 ctx,
                 &format!(
@@ -574,7 +572,6 @@ fn run_branch_undo(
             );
             return Ok(MetaOutcome::Continue);
         }
-    }
     let Some(parking_branch) = branches
         .iter()
         .find(|b| b.name != current)

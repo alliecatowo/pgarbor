@@ -14,14 +14,14 @@
 //! 3. **Get a listener** for the branch (`GotListener { host, port, owned_server: Option<Server>,
 //!    lease: Option<ListenLease>, db: Option<Database> }`):
 //!    a. `open::open_database(path, writable)`. On success: `paths::bind_listener_branch(&db, &target)`
-//!       (exit 5 when the branch does not exist), start an OWNED `pgarbor_wire::Server` bound to that branch id
-//!       (loopback, port 0 = the OS picks a free port atomically; no reserve-then-rebind race),
-//!       auth `Auto`, `unix_socket` none.
+//!    (exit 5 when the branch does not exist), start an OWNED `pgarbor_wire::Server` bound to that branch id
+//!    (loopback, port 0 = the OS picks a free port atomically; no reserve-then-rebind race),
+//!    auth `Auto`, `unix_socket` none.
 //!    b. If the open fails with exit 4 (locked) and `!args.no_reuse`: `serve_registry::read_info(path)`;
-//!       `Some(info)` -> `control_client::request_listener(&info, name, handle)`. The serving process
-//!       resolves the branch exactly as (a) would: explicit name, handle identity (its database UUID must
-//!       match), `$PGARBOR_BRANCH`, default branch; and answers with the current name. The returned
-//!       lease keeps the on-demand listener alive. A pre-existing listener is NEVER stopped by this command.
+//!    `Some(info)` -> `control_client::request_listener(&info, name, handle)`. The serving process
+//!    resolves the branch exactly as (a) would: explicit name, handle identity (its database UUID must
+//!    match), `$PGARBOR_BRANCH`, default branch; and answers with the current name. The returned
+//!    lease keeps the on-demand listener alive. A pre-existing listener is NEVER stopped by this command.
 //!    c. Locked and no usable serve info (or `--no-reuse`): exit 4 with the open error's hint.
 //! 4. URL: `postgres://{user}@{host}:{port}/{database}?sslmode=disable` (`Server::url` for owned
 //!    listeners; the same format built by hand for leases; `--user`/`--database` percent-encoded). All

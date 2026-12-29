@@ -183,7 +183,7 @@ fn kind_label(kind: SegmentKind) -> &'static str {
 }
 
 fn check_not_encrypted(path: &Path) -> CliResult<()> {
-    let vfs = OsVfs::default();
+    let vfs = OsVfs;
     if let Ok(file) = vfs.open(path, OpenMode::ReadOnly)
         && let Ok(slots) = read_slots(file.as_ref(), path)
         && slots.iter().any(|s| s.valid().is_some_and(|sb| (sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0))

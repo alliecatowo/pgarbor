@@ -9,6 +9,7 @@
 //!   `User` -> `user`, `ResetRecovery` -> `reset_recovery`). Human table `LABEL | KIND | COMMIT |
 //!   CREATED`. `--json`: an array under `{"branch": "...", "snapshots": [...]}`.
 //! * `drop BRANCH LABEL`: `db.drop_snapshot(branch, label)`; not found -> exit 5.
+//!
 //! All open the database like `basic.rs` and call `db.close()` at the end.
 use crate::cli::DbFlag;
 use crate::ctx::{CliError, CliResult, Ctx};

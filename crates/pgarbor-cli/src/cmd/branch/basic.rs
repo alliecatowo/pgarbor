@@ -229,14 +229,12 @@ pub fn delete(ctx: &mut Ctx, args: &BranchDeleteArgs) -> CliResult<Exit> {
 }
 
 pub(crate) fn delete_on(ctx: &mut Ctx, db: &Database, args: &BranchDeleteArgs) -> CliResult<Exit> {
-        if !args.allow_default {
-            if let Ok(rec) = db.engine().branches().get(&pgarbor_branches::BranchRef::name(&args.name)) {
-                if db.engine().branches().is_protected(&rec.id).unwrap_or(false) {
+        if !args.allow_default
+            && let Ok(rec) = db.engine().branches().get(&pgarbor_branches::BranchRef::name(&args.name))
+                && db.engine().branches().is_protected(&rec.id).unwrap_or(false) {
                     return Err(CliError::refused(format!("cannot delete protected branch \"{}\"", args.name))
                         .with_hint(format!("unprotect it first with: pgarbor branch unprotect {}", args.name)));
                 }
-            }
-        }
         let info = db.delete_branch(&args.name, args.force).map_err(|e| {
             let mut ce = CliError::from(e);
             if ce.sqlstate.as_deref() == Some("55006") && !ce.message.ends_with("prepared transactions") { ce.hint = Some("pass --force to end those sessions".into()); }

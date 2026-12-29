@@ -106,7 +106,7 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
                 }
             }
             ItemKind::Sent { command } if command.as_str() != "\\g" => {
-                Err(crate::ctx::CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("{command} in import"))))
+                Err(crate::ctx::CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", format!("{command} in import"))))
             }
             ItemKind::CopyFromStdin { .. } | ItemKind::Statement | ItemKind::Sent { .. } => {
                 let copy = crate::copy_io::install(session, &item);
@@ -129,9 +129,8 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
                 } else {
                     *statements_run += 1;
                     for result in out.statements {
-                        if let StatementResult::Command { tag } = result.result {
-                            if let Some(n) = tag.strip_prefix("COPY ").and_then(|s| s.parse::<u64>().ok()) { *copy_rows += n; }
-                        }
+                        if let StatementResult::Command { tag } = result.result
+                            && let Some(n) = tag.strip_prefix("COPY ").and_then(|s| s.parse::<u64>().ok()) { *copy_rows += n; }
                     }
                     Ok(true)
                 }
@@ -171,13 +170,12 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
                 failed = true;
             }
         }
-        if failed || stop {
-            if let Some(e) = session.simple_query_raw("ROLLBACK").error {
+        if (failed || stop)
+            && let Some(e) = session.simple_query_raw("ROLLBACK").error {
                 rollback_failed = true;
                 errors.push(ScriptErrorJson { statement: statements_run + 1, line: 1,
                     sqlstate: e.sqlstate.code().to_string(), message: e.message.clone(), context: e.context.clone() });
             }
-        }
     } else { committed = !failed; }
     if ctx.json {
         ctx.emit_json(&ImportReport { branch: branch.to_string(), statements_run, copy_rows, errors, committed })?;

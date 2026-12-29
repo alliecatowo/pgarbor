@@ -429,11 +429,10 @@ fn complete_branch_meta(head: &str, names: &Catalog) -> Option<(usize, Vec<Strin
             word_start = idx;
         }
     }
-    if in_word {
-        if let Some(w) = rest.get(word_start..) {
+    if in_word
+        && let Some(w) = rest.get(word_start..) {
             words.push((rest_offset + word_start, w));
         }
-    }
 
     let (replace_start, word, prev_len) = if trailing_ws {
         (head.len(), "", words.len())

@@ -227,12 +227,11 @@ pub fn warn_if_heavy_branch(ctx: &mut Ctx, db: &Database, branch_id: &BranchId) 
     let Ok((spaces, _)) = db.engine().branches().space() else {
         return;
     };
-    if let Some(s) = spaces.iter().find(|s| &s.id == branch_id) {
-        if s.exclusive_bytes >= PINNED_SPACE_WARN_BYTES {
+    if let Some(s) = spaces.iter().find(|s| &s.id == branch_id)
+        && s.exclusive_bytes >= PINNED_SPACE_WARN_BYTES {
             let size = crate::humanize::bytes(s.exclusive_bytes).unwrap_or_else(|_| format!("{} B", s.exclusive_bytes));
             ctx.info(&format!("pgarbor: warning: branch \"{}\" pins {size} exclusively", s.name));
         }
-    }
 }
 
 /// Map the current git branch (or `--git-branch`) to a sanitized PGArbor branch, optionally

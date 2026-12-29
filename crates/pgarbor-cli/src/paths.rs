@@ -8,6 +8,7 @@
 //!    `branches::handle::resolve_db_path(&OsVfs, handle, None)`;
 //! 5. otherwise `CliError::usage("no database specified")` with hint
 //!    `pass FILE, --db FILE, set PGARBOR_DB, or run inside a directory with a .pgabranch handle`.
+//!
 //! FILE and `--db` both given and different: `CliError::usage("both FILE and --db were given and differ")`.
 //! A path that does not exist is NOT an error here (commands decide: `init` creates it, others fail with
 //! exit 5 via `open.rs`).
@@ -69,9 +70,8 @@ pub struct HandleOrigin {
 /// Database path only (module docs order 1-5).
 #[allow(unused_variables)]
 pub fn resolve_db(file: Option<&Path>, db: Option<&Path>) -> CliResult<PathBuf> {
-    if let (Some(a), Some(b)) = (file, db) {
-        if a != b { return Err(CliError::usage("both FILE and --db were given and differ")); }
-    }
+    if let (Some(a), Some(b)) = (file, db)
+        && a != b { return Err(CliError::usage("both FILE and --db were given and differ")); }
     if let Some(path) = file.or(db) { return Ok(path.to_path_buf()); }
     if let Some(path) = std::env::var_os(ENV_DB).filter(|v| !v.is_empty()) { return Ok(path.into()); }
     let cwd = std::env::current_dir().map_err(CliError::from)?;

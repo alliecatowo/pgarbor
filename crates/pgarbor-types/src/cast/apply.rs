@@ -183,13 +183,27 @@ fn apply_array(elem_plan: &CastPlan, value: Datum, ctx: &FuncCtx) -> Result<Datu
 
 /// `RecordCoerce` step: field-wise coercion of a composite (or anonymous record) value.
 fn apply_record(plan: &CastPlan, to: TypeId, value: Datum, ctx: &FuncCtx) -> Result<Datum> {
-    let stamp_oid = if to.oid == oids::RECORD {
-        match &value {
-            Datum::Record(values) => crate::record_version::own_type(plan.from.oid, values),
-            _ => to.oid,
+    let (stamp_oid, out_shape) = if to.oid == oids::RECORD {
+        if to.typmod >= 0 {
+            (oids::RECORD, Some(to.typmod))
+        } else {
+            match &value {
+                Datum::Record(values) => {
+                    let own = crate::record_version::own_type(plan.from.oid, values);
+                    let shape = (own == oids::RECORD)
+                        .then(|| {
+                            values
+                                .shape()
+                                .or_else(|| (plan.from.oid == oids::RECORD && plan.from.typmod >= 0).then_some(plan.from.typmod))
+                        })
+                        .flatten();
+                    (own, shape)
+                }
+                _ => (to.oid, None),
+            }
         }
     } else {
-        to.oid
+        (to.oid, None)
     };
     let mut out = Vec::new();
     for field in record_field_casts(plan, to, value, ctx)? {
@@ -198,7 +212,12 @@ fn apply_record(plan: &CastPlan, to: TypeId, value: Datum, ctx: &FuncCtx) -> Res
             None => Datum::Null,
         });
     }
-    Ok(Datum::Record(crate::record_version::stamped(ctx.env, stamp_oid, out)))
+    let rec = if let Some(typmod) = out_shape {
+        crate::composite::Record::from(out).with_shape(typmod)
+    } else {
+        crate::record_version::stamped(ctx.env, stamp_oid, out)
+    };
+    Ok(Datum::Record(rec))
 }
 
 /// The cast and source value of each attribute a `RecordCoerce { to }` step produces.
@@ -215,6 +234,61 @@ pub fn record_field_casts(
     let from = crate::record_version::own_type(plan.from.oid, &values);
     let values = crate::record_version::readable(ctx.env, ctx.io.composite_mismatch, from, &values)?.into_owned();
     if to.oid == oids::RECORD {
+        let from_anon_types = |values: &crate::composite::Record| {
+            let value_ty = values.shape().map(|typmod| TypeId::new(oids::RECORD, typmod));
+            value_ty
+                .and_then(|ty| crate::anon_record::field_types(ctx.env, ty))
+                .or_else(|| crate::anon_record::field_types(ctx.env, plan.from))
+        };
+        if let Some(to_types) = crate::anon_record::field_types(ctx.env, to) {
+            if let Some(fields) = ctx.env.composite_fields(from) {
+                if values.len() != fields.len() {
+                    return Err(PgError::corruption(format!(
+                        "record value has {} fields but type {} has {} attributes",
+                        values.len(),
+                        from,
+                        fields.len()
+                    )));
+                }
+                let live: Vec<(&CompositeField, Datum)> =
+                    fields.iter().zip(values).filter(|(f, _)| !f.dropped).collect();
+                check_record_column_count(ctx, TypeId::of(from), to, live.len(), to_types.len())?;
+                return live
+                    .into_iter()
+                    .zip(to_types.iter())
+                    .map(|((sf, sv), tf)| {
+                        Ok(Some((plan_cast(ctx.env, sf.type_id, *tf, plan.context)?, sv)))
+                    })
+                    .collect();
+            }
+            if from == oids::RECORD {
+                if let Some(from_types) = from_anon_types(&values) {
+                    if values.len() != from_types.len() {
+                        return Err(PgError::corruption(format!(
+                            "record value has {} fields but type {} has {} attributes",
+                            values.len(),
+                            from,
+                            from_types.len()
+                        )));
+                    }
+                    check_record_column_count(ctx, plan.from, to, from_types.len(), to_types.len())?;
+                    return from_types
+                        .iter()
+                        .zip(to_types.iter())
+                        .zip(values)
+                        .map(|((sf, tf), sv)| {
+                            Ok(Some((plan_cast(ctx.env, *sf, *tf, plan.context)?, sv)))
+                        })
+                        .collect();
+                }
+                check_record_column_count(ctx, plan.from, to, values.len(), to_types.len())?;
+                return Err(PgError::unimplemented(
+                    "TYP-53",
+                    "coercion from an unshaped anonymous record to a typed record",
+                ));
+            }
+            return Err(PgError::internal(format!("composite fields unknown for type {from}")));
+        }
         if let Some(fields) = ctx.env.composite_fields(from) {
             if values.len() != fields.len() {
                 return Err(PgError::corruption(format!(
@@ -241,6 +315,37 @@ pub fn record_field_casts(
                             v,
                         ))
                     }
+                })
+                .collect());
+        }
+        if from == oids::RECORD {
+            let Some(from_types) = from_anon_types(&values) else {
+                return Err(PgError::unimplemented(
+                    "TYP-53",
+                    "coercion from an anonymous record without a tuple descriptor",
+                ));
+            };
+            if values.len() != from_types.len() {
+                return Err(PgError::corruption(format!(
+                    "record value has {} fields but type {} has {} attributes",
+                    values.len(),
+                    from,
+                    from_types.len()
+                )));
+            }
+            return Ok(from_types
+                .iter()
+                .zip(values)
+                .map(|(ft, v)| {
+                    Some((
+                        CastPlan {
+                            from: *ft,
+                            to: *ft,
+                            context: plan.context,
+                            steps: vec![CastStep::Relabel],
+                        },
+                        v,
+                    ))
                 })
                 .collect());
         }
@@ -301,12 +406,7 @@ pub fn record_field_casts(
     // Column-count check first (PG ExecEvalConvertRowtype), so no field is coerced for a bad row.
     let target_live = to_fields.iter().filter(|f| !f.dropped).count();
     let source_live = from_fields.iter().filter(|f| !f.dropped).count();
-    if source_live < target_live {
-        return Err(record_cast_error(ctx, plan.from, to, "Input has too few columns."));
-    }
-    if source_live > target_live {
-        return Err(record_cast_error(ctx, plan.from, to, "Input has too many columns."));
-    }
+    check_record_column_count(ctx, plan.from, to, source_live, target_live)?;
 
     let live_source: Vec<(&CompositeField, Datum)> = from_fields
         .iter()
@@ -329,6 +429,23 @@ pub fn record_field_casts(
         out.push(Some((field_plan, sv)));
     }
     Ok(out)
+}
+
+/// Column-count check returning 42846 with PG's DETAIL when counts differ.
+fn check_record_column_count(
+    ctx: &FuncCtx,
+    from: TypeId,
+    to: TypeId,
+    source_live: usize,
+    target_live: usize,
+) -> Result<()> {
+    if source_live < target_live {
+        return Err(record_cast_error(ctx, from, to, "Input has too few columns."));
+    }
+    if source_live > target_live {
+        return Err(record_cast_error(ctx, from, to, "Input has too many columns."));
+    }
+    Ok(())
 }
 
 /// 42846 `cannot cast type <from> to <to>` with the column-count DETAIL.
@@ -559,5 +676,108 @@ mod tests {
         assert_eq!(stamp.type_oid(), COMP_OID);
         assert_eq!(stamp.version, 7);
         assert_eq!(&rec[..], &[Datum::Int4(42), Datum::Null, Datum::text("hi")]);
+    }
+
+    #[test]
+    fn anonymous_record_to_shapeless_record_preserves_shape_and_validates_len() {
+        with_ctx(|ctx| {
+            let shape = crate::anon_record::record_type(ctx.env, [TypeId::INT4, TypeId::TEXT]).expect("shape");
+            let plan = CastPlan {
+                from: shape,
+                to: TypeId::RECORD,
+                context: CastContext::Explicit,
+                steps: vec![CastStep::RecordCoerce { to: TypeId::RECORD }],
+            };
+            let input = Datum::Record(
+                crate::composite::Record::from(vec![Datum::Int4(7), Datum::text("ok")]).with_shape(shape.typmod),
+            );
+            let out = apply_cast(&plan, input, ctx).expect("anon record -> record");
+            let Datum::Record(rec) = out else { panic!("expected Record") };
+            assert_eq!(rec.shape(), Some(shape.typmod));
+            assert!(rec.stamp().is_none());
+            assert_eq!(&rec[..], &[Datum::Int4(7), Datum::text("ok")]);
+
+            let bad = Datum::Record(
+                crate::composite::Record::from(vec![Datum::Int4(7)]).with_shape(shape.typmod),
+            );
+            let err = apply_cast(&plan, bad, ctx).expect_err("shape length mismatch must fail");
+            assert_eq!(err.sqlstate, SqlState::DATA_CORRUPTED);
+        });
+    }
+
+    #[test]
+    fn anonymous_record_to_shaped_record_coerces_fields_and_checks_counts() {
+        with_ctx(|ctx| {
+            let from_shape = crate::anon_record::record_type(ctx.env, [TypeId::INT4, TypeId::TEXT]).expect("from");
+            let to_shape = crate::anon_record::record_type(ctx.env, [TypeId::INT8, TypeId::INT4]).expect("to");
+            let plan = CastPlan {
+                from: from_shape,
+                to: to_shape,
+                context: CastContext::Explicit,
+                steps: vec![CastStep::RecordCoerce { to: to_shape }],
+            };
+            let input = Datum::Record(
+                crate::composite::Record::from(vec![Datum::Int4(9), Datum::text("12")]).with_shape(from_shape.typmod),
+            );
+            let out = apply_cast(&plan, input, ctx).expect("anon -> shaped anon");
+            let Datum::Record(rec) = out else { panic!("expected Record") };
+            assert_eq!(rec.shape(), Some(to_shape.typmod));
+            assert_eq!(&rec[..], &[Datum::Int8(9), Datum::Int4(12)]);
+
+            // Fewer columns -> 42846 Input has too few columns.
+            let one_col = crate::anon_record::record_type(ctx.env, [TypeId::INT4]).expect("one");
+            let few_plan = CastPlan {
+                from: one_col,
+                to: to_shape,
+                context: CastContext::Explicit,
+                steps: vec![CastStep::RecordCoerce { to: to_shape }],
+            };
+            let few_input = Datum::Record(
+                crate::composite::Record::from(vec![Datum::Int4(1)]).with_shape(one_col.typmod),
+            );
+            let err = apply_cast(&few_plan, few_input, ctx).expect_err("too few columns");
+            assert_eq!(err.sqlstate, SqlState::CANNOT_COERCE);
+            assert_eq!(err.detail.as_deref(), Some("Input has too few columns."));
+
+            // More columns -> 42846 Input has too many columns.
+            let three_col =
+                crate::anon_record::record_type(ctx.env, [TypeId::INT4, TypeId::TEXT, TypeId::BOOL]).expect("three");
+            let many_plan = CastPlan {
+                from: three_col,
+                to: to_shape,
+                context: CastContext::Explicit,
+                steps: vec![CastStep::RecordCoerce { to: to_shape }],
+            };
+            let many_input = Datum::Record(
+                crate::composite::Record::from(vec![Datum::Int4(1), Datum::text("2"), Datum::Bool(true)])
+                    .with_shape(three_col.typmod),
+            );
+            let err = apply_cast(&many_plan, many_input, ctx).expect_err("too many columns");
+            assert_eq!(err.sqlstate, SqlState::CANNOT_COERCE);
+            assert_eq!(err.detail.as_deref(), Some("Input has too many columns."));
+
+            // Unshaped anonymous record -> shapeless record returns 0A000 instead of internal error.
+            let unshaped_plan = CastPlan {
+                from: TypeId::RECORD,
+                to: TypeId::RECORD,
+                context: CastContext::Explicit,
+                steps: vec![CastStep::RecordCoerce { to: TypeId::RECORD }],
+            };
+            let err = apply_cast(&unshaped_plan, Datum::Record(vec![Datum::Int4(1)].into()), ctx)
+                .expect_err("unshaped record");
+            assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+
+            // Unshaped anonymous record with wrong column count -> 42846.
+            let unshaped_to_shaped = CastPlan {
+                from: TypeId::RECORD,
+                to: to_shape,
+                context: CastContext::Explicit,
+                steps: vec![CastStep::RecordCoerce { to: to_shape }],
+            };
+            let err = apply_cast(&unshaped_to_shaped, Datum::Record(vec![Datum::Int4(1)].into()), ctx)
+                .expect_err("unshaped too few");
+            assert_eq!(err.sqlstate, SqlState::CANNOT_COERCE);
+            assert_eq!(err.detail.as_deref(), Some("Input has too few columns."));
+        });
     }
 }

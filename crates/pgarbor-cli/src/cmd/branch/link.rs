@@ -24,6 +24,7 @@
 //! 4. `relocated` = found path differs (after lexical normalization) from the handle's resolved hint
 //!    path. With `--rewrite-hint` and `relocated`, rewrite the handle via `write_handle(.., overwrite:
 //!    true, ..)` so the new relative path is stored (`hint_rewritten = true`).
+//!
 //! Exit: 0 when the branch exists; 5 when the branch is gone. Output [`crate::reports::ResolveReport`].
 use std::path::{Component, Path, PathBuf};
 
@@ -61,7 +62,7 @@ pub fn link(ctx: &mut Ctx, args: &BranchLinkArgs) -> CliResult<Exit> {
 }
 
 pub fn resolve(ctx: &mut Ctx, args: &BranchResolveArgs) -> CliResult<Exit> {
-    let resolved = handle::resolve_db_path(&OsVfs::default(), &args.handle, args.db.db.as_deref())
+    let resolved = handle::resolve_db_path(&OsVfs, &args.handle, args.db.db.as_deref())
         .map_err(|e| {
             if e.sqlstate.code() == "22023" { CliError::data(e.message.clone()) }
             else { CliError::from(e) }
@@ -106,7 +107,7 @@ pub fn resolve(ctx: &mut Ctx, args: &BranchResolveArgs) -> CliResult<Exit> {
     if ctx.json {
         ctx.emit_json(&report)?;
     } else {
-        ctx.out_line(&format!("{}", serde_json::to_string_pretty(&report).map_err(|e| CliError::internal(format!("json serialization failed: {e}")))?));
+        ctx.out_line(&serde_json::to_string_pretty(&report).map_err(|e| CliError::internal(format!("json serialization failed: {e}")))?);
     }
     if exists { Ok(Exit::OK) } else { Ok(Exit::NOT_FOUND) }
 }

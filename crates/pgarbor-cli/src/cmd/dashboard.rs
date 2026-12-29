@@ -36,13 +36,12 @@ pub fn run(ctx: &mut Ctx, args: &DashboardCommand) -> CliResult {
         .stdin(Stdio::piped())
         .spawn()
         .map_err(|e| CliError::io("starting dashboard (requires Node.js 22.12+ and npm)", &e))?;
-    if let Some(input) = child.stdin.take() {
-        if let Err(error) = serde_json::to_writer(input, &files) {
+    if let Some(input) = child.stdin.take()
+        && let Err(error) = serde_json::to_writer(input, &files) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(CliError::failure(format!("sending dashboard assets: {error}")));
         }
-    }
     let mut stopping = false;
     loop {
         if let Some(status) = child.try_wait().map_err(|e| CliError::io("waiting for dashboard", &e))? {

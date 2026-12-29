@@ -100,8 +100,8 @@ pub fn run(ctx: &mut Ctx, args: &AdvisorArgs) -> CliResult<Exit> {
 fn analyze_database(target: &crate::paths::Target, bloat_threshold: f64) -> CliResult<AdvisorReport> {
     let mut findings = Vec::new();
     let bloat = collect_bloat(&target.db_path, bloat_threshold)?;
-    if let Some(b) = &bloat {
-        if b.reclaimable_bytes > 0 && b.ratio >= bloat_threshold {
+    if let Some(b) = &bloat
+        && b.reclaimable_bytes > 0 && b.ratio >= bloat_threshold {
             let pct = b.ratio * 100.0;
             let rec_bytes = humanize::bytes(b.reclaimable_bytes).unwrap_or_else(|_| format!("{} B", b.reclaimable_bytes));
             findings.push(AdvisorFinding {
@@ -112,7 +112,6 @@ fn analyze_database(target: &crate::paths::Target, bloat_threshold: f64) -> CliR
                 recommendation_sql: format!("-- Run shell command: pgarbor compact {}", target.db_path.display()),
             });
         }
-    }
 
     let db = open_database(&target.db_path, &OpenSpec::read_only())?;
     let res = (|| -> CliResult<(String, Vec<AdvisorFinding>, Vec<SlowQueryEntry>)> {
