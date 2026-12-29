@@ -764,7 +764,7 @@ fn appended(estimates: &[Estimate], width: u32, hashed: bool) -> Result<Estimate
     let rows: f64 = estimates.iter().map(|e| e.rows).sum();
     let mut est = cost::cost_node("append", rows, width, estimates)?;
     // Align with PG `cost_append` (`APPEND_CPU_COST_MULTIPLIER = 0.5`, half of `CPU_TUPLE_COST`).
-    est.total_cost -= 0.5 * cost::CPU_TUPLE_COST * est.rows;
+    est.total_cost -= 0.5 * cost::cpu_tuple_cost() * est.rows;
     // Hashed parts are read one after the other, so the first row comes after the first part.
     if hashed {
         est.startup_cost = estimates.first().map_or(0.0, |e| e.startup_cost);
@@ -892,8 +892,8 @@ fn keys_sortable(st: &PlannerState, keys: &[BoundExpr]) -> bool {
 
 fn sort_cost(rows: f64) -> Cost {
     let rows = rows.max(1.0);
-    let cmp = 2.0 * cost::CPU_OPERATOR_COST * rows * rows.max(2.0).log2();
-    Cost { startup: cmp, total: cmp + cost::CPU_OPERATOR_COST * rows }
+    let cmp = 2.0 * cost::cpu_operator_cost() * rows * rows.max(2.0).log2();
+    Cost { startup: cmp, total: cmp + cost::cpu_operator_cost() * rows }
 }
 
 fn part_group_est(groups: f64, keys: usize, rows: f64, total_rows: f64, part_key_grouped: bool) -> f64 {
@@ -1008,10 +1008,10 @@ fn split(st: &mut PlannerState, mut node: PlanNode, merge_ordered: bool, part_ke
     if !merge.is_empty() {
         let n_streams = (parts.len().max(2)) as f64;
         let log_n = n_streams.log2();
-        let heap_startup = 2.0 * cost::CPU_OPERATOR_COST * n_streams * log_n;
+        let heap_startup = 2.0 * cost::cpu_operator_cost() * n_streams * log_n;
         let child_startup: f64 = parts.iter().map(|p| p.startup_cost).sum();
         together.startup_cost = child_startup + heap_startup;
-        together.total_cost += heap_startup + 2.0 * cost::CPU_OPERATOR_COST * together.rows * log_n;
+        together.total_cost += heap_startup + 2.0 * cost::cpu_operator_cost() * together.rows * log_n;
     }
     let finish = step(&together, a.strategy, together.rows, groups, keys, work);
     // As PG `add_path`: totals within a percent of each other leave it to the startup costs, and where those are

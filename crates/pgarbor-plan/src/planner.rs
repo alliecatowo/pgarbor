@@ -107,7 +107,7 @@ pub(crate) fn system_column(attnum: i16) -> (&'static str, TypeId) {
 
 /// Plan one statement (module docs).
 pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> {
-    let mut st = PlannerState::new(ctx);
+    let (_cost_guard, mut st) = (crate::context::install_cost_params(ctx.options.cost), PlannerState::new(ctx));
     let (mut root, kind, output) = match stmt {
         BoundStatement::Query(q) => {
             let root = plan_query_share(&mut st, q, ctx.options.cursor_fraction)?;
@@ -316,7 +316,7 @@ fn project(st: &PlannerState, path: &Path, target: &Rc<Target>) -> Path {
     let (rows, added) = if target.has_srf {
         crate::srf_cost::set_projection(st, &target.costed, path.rows)
     } else {
-        let handed = if target.fresh { cost::CPU_TUPLE_COST * path.rows } else { 0.0 };
+        let handed = if target.fresh { cost::cpu_tuple_cost() * path.rows } else { 0.0 };
         (path.rows, handed + cost::projection_cost(st, &target.costed, path.rows))
     };
     let cost = Cost { total: path.cost.total + added, ..path.cost };
@@ -676,7 +676,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 filter: qual_order::filter(st, quals),
             });
             let called = funcs.iter().map(|f| qual_order::per_row(st.ctx.env, &st.subplans, &f.expr)).sum::<f64>();
-            rows_node(st, scan, lp, kind, rows, cost::CPU_TUPLE_COST, called * cost::CPU_OPERATOR_COST)
+            rows_node(st, scan, lp, kind, rows, cost::cpu_tuple_cost(), called * cost::cpu_operator_cost())
         }
         ScanSource::Values { rows } => {
             let mut all_const = true;
@@ -695,14 +695,14 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let est_rows = scan_rows(st, scan, &quals)?;
             let kind = NodeKind::ValuesScan(ValuesScan::new_const_checked(cells, qual_order::filter(st, quals), all_const));
-            rows_node(st, scan, lp, kind, est_rows, cost::CPU_OPERATOR_COST + cost::CPU_TUPLE_COST, 0.0)
+            rows_node(st, scan, lp, kind, est_rows, cost::cpu_operator_cost() + cost::cpu_tuple_cost(), 0.0)
         }
         ScanSource::Cte { cte_id } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let never = is_const_false(&quals);
             let rows = scan_rows(st, scan, &quals)?;
             let kind = NodeKind::CteScan(CteScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: qual_order::filter(st, quals) });
-            let mut node = rows_node(st, scan, lp, kind, rows, 2.0 * cost::CPU_TUPLE_COST, 0.0)?;
+            let mut node = rows_node(st, scan, lp, kind, rows, 2.0 * cost::cpu_tuple_cost(), 0.0)?;
             if never {
                 return Ok(dummy_result(st, node));
             }
@@ -719,7 +719,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
             let kind = NodeKind::WorkTableScan(WorkTableScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: qual_order::filter(st, quals) });
-            rows_node(st, scan, lp, kind, rows, 2.0 * cost::CPU_TUPLE_COST, 0.0)
+            rows_node(st, scan, lp, kind, rows, 2.0 * cost::cpu_tuple_cost(), 0.0)
         }
         ScanSource::Transition { name, table } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
@@ -762,7 +762,7 @@ pub(crate) fn subquery_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Log
     };
     let child = crate::upper::paths(st, child_lp, below)?;
     let merged = st.merged_levels.contains(&child_lp.level) && !st.barrier_scans.contains(&(lp.level, scan.rt_index));
-    let per_row = cost::CPU_TUPLE_COST + quals.iter().map(|q| qual_order::per_row(st.ctx.env, &st.subplans, q)).sum::<f64>() * cost::CPU_OPERATOR_COST;
+    let per_row = cost::cpu_tuple_cost() + quals.iter().map(|q| qual_order::per_row(st.ctx.env, &st.subplans, q)).sum::<f64>() * cost::cpu_operator_cost();
     let mut share = 1.0;
     for q in &quals {
         share *= cost::selectivity(q)?;
@@ -1223,7 +1223,7 @@ pub(crate) fn filter_paths(st: &mut PlannerState, f: &LogicalFilter, input: Rel)
             && q.any(&mut |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up > 0));
         !lateral && crate::gating::is_gate(q)
     };
-    let per_row = f.quals.iter().filter(|q| !is_gate(q)).map(|q| qual_order::per_row(st.ctx.env, &st.subplans, q)).sum::<f64>() * cost::CPU_OPERATOR_COST;
+    let per_row = f.quals.iter().filter(|q| !is_gate(q)).map(|q| qual_order::per_row(st.ctx.env, &st.subplans, q)).sum::<f64>() * cost::cpu_operator_cost();
     let mut share = 1.0;
     for q in &f.quals {
         if !is_gate(q) {
@@ -1674,7 +1674,7 @@ fn rows_node(st: &PlannerState, scan: &LogicalScan, lp: &LogicalPlan, kind: Node
     let tuples = cost::table_rows(st, scan)?;
     node.est.startup_cost = once;
     // Summed in PostgreSQL's order, so that a cost that ends in a half prints alike.
-    let each = if fetch > cost::CPU_TUPLE_COST * 1.5 { cost::CPU_TUPLE_COST + (cost::CPU_TUPLE_COST + test * cost::CPU_OPERATOR_COST) } else { fetch + test * cost::CPU_OPERATOR_COST };
+    let each = if fetch > cost::cpu_tuple_cost() * 1.5 { cost::cpu_tuple_cost() + (cost::cpu_tuple_cost() + test * cost::cpu_operator_cost()) } else { fetch + test * cost::cpu_operator_cost() };
     node.est.total_cost = once + tuples * each;
     Ok(node)
 }

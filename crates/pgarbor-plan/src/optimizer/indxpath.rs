@@ -732,7 +732,7 @@ impl PlannerInfo {
         let Some(found) = RelEstimate::of(st, table.oid)? else { return Ok(None) };
         let rows = clamp_rows(found.rows(&scan.quals)).min(self.rels[rel].rows);
         // Each more condition is an operator for each row that the scan finds.
-        let per_row = more as f64 * crate::cost::CPU_OPERATOR_COST;
+        let per_row = more as f64 * crate::cost::cpu_operator_cost();
         let read = if matches!(s.pick, Pick::Seq) { found.tuples } else { path.rows };
         let target = self.rels[rel].target_cost;
         let total = path.cost.total - target * path.rows + per_row * read + target * rows;

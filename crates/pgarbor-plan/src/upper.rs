@@ -87,7 +87,7 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Resu
             let input = paths(st, &l.input, Goal { kept: None, ..goal })?;
             input.map(|path| {
                 let l = l.clone();
-                let cost = Cost { total: path.cost.total + cost::CPU_TUPLE_COST * path.rows, ..path.cost };
+                let cost = Cost { total: path.cost.total + cost::cpu_tuple_cost() * path.rows, ..path.cost };
                 let made = path.above(st, cost, move |st, input| planner::lock_rows_node(st, &l.tables, input));
                 // The locks may find newer versions of the rows, with other values.
                 Ok(Path { order: Vec::new(), ..made })

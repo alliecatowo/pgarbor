@@ -18,7 +18,7 @@ use super::costsize::{cost_agg, cost_group, gather_merge_cost, get_parallel_divi
 pub(crate) use super::costsize::cost_windowagg;
 use super::pathnodes::{PlannerInfo, RelId};
 use crate::context::PlannerState;
-use crate::cost::CPU_OPERATOR_COST;
+use crate::cost::cpu_operator_cost;
 use crate::logical::{LogicalAggregate, LogicalDistinct, LogicalLimit, LogicalNode, LogicalPlan, LogicalWindow};
 use crate::parallel::{self, Hazard};
 use crate::paths::{Goal, Path, Rel};
@@ -482,8 +482,8 @@ pub(crate) fn make_sort_input_target(
                 postpone_col[i] = true;
                 have_volatile = true;
             } else {
-                let per_tuple = crate::qual_order::per_row(st.ctx.env, &st.subplans, expr) * CPU_OPERATOR_COST;
-                if per_tuple > 10.0 * CPU_OPERATOR_COST {
+                let per_tuple = crate::qual_order::per_row(st.ctx.env, &st.subplans, expr) * cpu_operator_cost();
+                if per_tuple > 10.0 * cpu_operator_cost() {
                     postpone_col[i] = true;
                     have_expensive = true;
                 }
@@ -775,7 +775,7 @@ pub(crate) fn gather_grouping_paths(
 /// Build an [`AggClauseCosts`] summary from per-row aggregate transition work.
 pub(crate) fn agg_clause_costs(work: f64) -> AggClauseCosts {
     AggClauseCosts {
-        trans_cost: QualCost { startup: 0.0, per_tuple: work * CPU_OPERATOR_COST },
+        trans_cost: QualCost { startup: 0.0, per_tuple: work * cpu_operator_cost() },
         final_cost: QualCost::default(),
         transition_space: 0.0,
     }

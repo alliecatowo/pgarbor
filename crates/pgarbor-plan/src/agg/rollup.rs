@@ -279,7 +279,7 @@ impl Planning<'_> {
             rows += (groups * self.kept).max(1.0);
             groups_in_all += groups;
         }
-        cost.total += self.test * cost::CPU_OPERATOR_COST * groups_in_all;
+        cost.total += self.test * cost::cpu_operator_cost() * groups_in_all;
 
         let mut parts = self.parts.clone();
         let strategy = if way.rollups.iter().any(|(_, hashed)| *hashed) {

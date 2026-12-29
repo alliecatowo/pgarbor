@@ -3,7 +3,7 @@
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 
 use crate::context::PlannerState;
-use crate::cost::{projection_cost, CPU_TUPLE_COST};
+use crate::cost::{projection_cost, cpu_tuple_cost};
 
 /// The rows that `exprs` make of one row: what the largest set-returning call in them returns.
 fn rows_per_input(st: &PlannerState, exprs: &[BoundExpr]) -> f64 {
@@ -26,7 +26,7 @@ fn rows_per_input(st: &PlannerState, exprs: &[BoundExpr]) -> f64 {
 /// Each row of a set after the first costs half a tuple.
 pub(crate) fn set_projection(st: &PlannerState, exprs: &[BoundExpr], input_rows: f64) -> (f64, f64) {
     let rows = input_rows * rows_per_input(st, exprs);
-    let cost = projection_cost(st, exprs, input_rows) + CPU_TUPLE_COST * input_rows + (rows - input_rows) * CPU_TUPLE_COST / 2.0;
+    let cost = projection_cost(st, exprs, input_rows) + cpu_tuple_cost() * input_rows + (rows - input_rows) * cpu_tuple_cost() / 2.0;
     (rows, cost)
 }
 

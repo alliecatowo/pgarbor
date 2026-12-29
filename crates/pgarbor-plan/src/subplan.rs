@@ -960,8 +960,8 @@ fn try_exists_to_any(
     let exists_per_probe = exists_root.est.startup_cost
         + (exists_root.est.total_cost - exists_root.est.startup_cost) / exists_root.est.rows.max(1.0);
     let exists_total = outer_rows * exists_per_probe;
-    let hash_build = any_root.est.total_cost + crate::cost::CPU_OPERATOR_COST * any_root.est.rows;
-    let hash_per_probe = crate::cost::CPU_OPERATOR_COST * any_ops.len() as f64;
+    let hash_build = any_root.est.total_cost + crate::cost::cpu_operator_cost() * any_root.est.rows;
+    let hash_per_probe = crate::cost::cpu_operator_cost() * any_ops.len() as f64;
     let hash_total = hash_build + outer_rows * hash_per_probe;
     if hash_total >= exists_total {
         st.subplans.truncate(saved_subplans_len);
