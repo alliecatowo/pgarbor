@@ -111,6 +111,88 @@ assert.equal(
     .outcome,
   "conflict",
 );
+for (const branch of [
+  null,
+  "",
+  "*",
+  "main ",
+  "test/a",
+  1,
+  {},
+  "a".repeat(65),
+]) {
+  assert.equal(
+    (
+      await manage("POST", {
+        password: "test",
+        access: { branch, writable: true },
+      })
+    ).status,
+    400,
+  );
+}
+const access = { branch: "feature", writable: true };
+for (const extra of [
+  { access },
+  { branch: "feature" },
+  { branch_name: "feature" },
+])
+  assert.equal(
+    (await manage("POST", { password: "test", writable: true, ...extra }))
+      .status,
+    400,
+  );
+const scoped = await (
+  await manage("POST", { password: "test", access })
+).json();
+assert.equal(scoped.keys[0].branch_name, "feature");
+assert.equal(
+  db.prepare("SELECT count(*) n FROM enabled_sql_key WHERE id=?").get(scoped.id)
+    .n,
+  0,
+);
+const used = () =>
+  db.prepare("SELECT used FROM query_budget WHERE owner='eve'").get().used;
+const usageBefore = used();
+for (const body of [
+  read,
+  save,
+  { ...save, branch: "Feature" },
+  { ...read, branch: "main", revision: 9 },
+])
+  assert.equal((await query(scoped.token, body)).status, 403);
+assert.equal(used(), usageBefore);
+assert.equal((await (await manage("GET")).json()).keys[0].last_read, null);
+assert.equal(
+  (
+    await cloudQuery(
+      env,
+      "eve",
+      1,
+      { ...save, branch: "main" },
+      { client: scoped.id },
+    )
+  ).status,
+  409,
+);
+env.COMPUTE.query = async () => {
+  db.prepare("UPDATE sql_key SET branch_name='other' WHERE id=?").run(
+    scoped.id,
+  );
+  return { results: [], image: new Uint8Array([9]) };
+};
+assert.equal(
+  (await query(scoped.token, { ...save, branch: "feature" })).status,
+  401,
+);
+assert.equal(
+  db.prepare("SELECT revision FROM workspace WHERE owner='eve'").get().revision,
+  1,
+);
+await manage("DELETE", { id: scoped.id });
+console.log(
+  "Branch restrictions, older gateway exclusion, quota, case sensitivity and mid-query policy checks passed",
+);
 const third = await (await issue(true)).json();
 db.exec("UPDATE query_budget SET used=120 WHERE owner='eve'");
 assert.equal((await query(third.token)).status, 429);
@@ -241,7 +323,11 @@ console.log(
   };
   try {
     const issueV = (vercel) =>
-      manage("POST", { password: "test", writable: false, vercel });
+      manage("POST", {
+        password: "test",
+        access: { branch: "main", writable: false },
+        vercel,
+      });
     for (const extra of [
       { team: "x/other" },
       { team_id: "abc" },
@@ -285,6 +371,7 @@ console.log(
     assert.equal((await query(await sign(grant.id, "preview"))).status, 401);
     const jwt = await sign(grant.id, "production");
     assert.equal((await query(jwt, save)).status, 403);
+    assert.equal((await query(jwt, { ...read, branch: "review" })).status, 403);
     env.COMPUTE.query = async (bytes) => {
       before = bytes[0];
       return { results: [], image: new Uint8Array([9]) };
@@ -316,7 +403,7 @@ console.log(
     assert.equal((await query(previewJWT)).status, 401);
     const pin = {
       password: "test",
-      writable: true,
+      access: { branch: "main", writable: true },
       vercel: { ...rule, deployment_id },
       reservation,
     };
@@ -361,6 +448,10 @@ console.log(
     assert.equal((await query(previewJWT, save)).status, 401);
     assert.equal((await query(jwt)).status, 401);
     resume();
+    assert.equal(
+      (await query(previewJWT, { ...save, branch: "review" })).status,
+      403,
+    );
     assert.equal((await query(previewJWT, save)).status, 200);
     assert.equal(before, 3);
     assert.equal((await query(previewJWT, save)).status, 409);

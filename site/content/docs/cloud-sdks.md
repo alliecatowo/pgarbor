@@ -29,7 +29,7 @@ For a staging backend, [issue a preview token](/docs/platform/#connect-a-preview
 
 1. Create a disposable project in the [console](/console). An empty database works for every example below.
 2. In **Projects → Connect an app**, leave **Allow saves** unchecked and confirm your password. Copy the token once.
-3. Set `PGARBOR_SQL_TOKEN` in your server's secret store. For a local Bash session, use the hidden prompt below. Keep this token out of client bundles and logs. It covers **every branch and future save** for 24 hours.
+3. Set `PGARBOR_SQL_TOKEN` in your server's secret store. For a local Bash session, use the hidden prompt below. Keep this token out of client bundles and logs. It lasts 24 hours. Keep [Branch access](/docs/platform/#limit-an-app-to-one-branch) on `main` for these examples. If you select another branch, pass that exact name with each request.
 
 ```bash
 read -rs -p 'SQL token: ' PGARBOR_SQL_TOKEN && echo

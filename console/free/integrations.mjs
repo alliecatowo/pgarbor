@@ -47,8 +47,8 @@ export async function integrations(request, env, auth, session) {
   const [state, apps, monitoring, repositories, backups] = await env.DB.batch([
     sql("SELECT id,started FROM integration_pause WHERE owner=?", owner),
     sql(
-      `SELECT k.id,k.writable,k.vercel,k.expires,k.last_read,NULL AS preview,NULL AS name,NULL AS repository FROM sql_key k WHERE owner=? AND expires>unixepoch()
-     UNION ALL SELECT k.id,k.writable,k.vercel,min(k.expires,p.expires),k.last_read,p.id,p.name,p.repository FROM preview_sql_key k JOIN live_preview p ON p.id=k.preview WHERE p.owner=? AND k.expires>unixepoch() ORDER BY expires,id`,
+      `SELECT k.id,k.writable,k.branch_name,k.vercel,k.expires,k.last_read,NULL AS preview,NULL AS name,NULL AS repository FROM sql_key k WHERE owner=? AND expires>unixepoch()
+     UNION ALL SELECT k.id,k.writable,k.branch_name,k.vercel,min(k.expires,p.expires),k.last_read,p.id,p.name,p.repository FROM preview_sql_key k JOIN live_preview p ON p.id=k.preview WHERE p.owner=? AND k.expires>unixepoch() ORDER BY expires,id`,
       owner,
       owner,
     ),

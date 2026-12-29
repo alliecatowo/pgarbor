@@ -13,13 +13,13 @@ export async function manageTokens(request, env, owner, auth, kind) {
   const sql = (text, ...args) => env.DB.prepare(text).bind(...args);
   const list = scoped
     ? sql(
-        `SELECT k.id,k.expires,k.last_read,k.writable,k.vercel FROM preview_sql_key k
+        `SELECT k.id,k.expires,k.last_read,k.writable,k.vercel,k.branch_name FROM preview_sql_key k
     JOIN live_preview p ON p.id=k.preview WHERE p.owner=? AND k.preview=? AND k.expires>unixepoch() ORDER BY k.expires,k.id`,
         owner,
         preview,
       )
     : sql(
-        `SELECT id,expires,last_read${app ? ",writable,vercel" : ""} FROM ${table} WHERE owner=? AND expires>unixepoch() ORDER BY expires,id`,
+        `SELECT id,expires,last_read${app ? ",writable,vercel,branch_name" : ""} FROM ${table} WHERE owner=? AND expires>unixepoch() ORDER BY expires,id`,
         owner,
       );
   const present = (rows) =>
@@ -84,6 +84,21 @@ export async function manageTokens(request, env, owner, auth, kind) {
         )
       : empty(409);
   }
+  // Use a different payload for scoped grants so old gateways reject issuance.
+  if (body?.branch !== undefined || body?.branch_name !== undefined)
+    return empty(400);
+  const access = body?.access;
+  const branch = access === undefined ? null : access?.branch;
+  const writable = access === undefined ? body?.writable : access?.writable;
+  if (
+    access !== undefined &&
+    (!app ||
+      body.writable !== undefined ||
+      typeof branch !== "string" ||
+      !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(branch) ||
+      Object.keys(access).length !== 2)
+  )
+    return empty(400);
   const reservation = body?.reservation;
   if (
     (reservation !== undefined &&
@@ -96,7 +111,7 @@ export async function manageTokens(request, env, owner, auth, kind) {
     body.password.length > 128 ||
     (body.vercel !== undefined &&
       (!app || !validVercel(body.vercel, scoped))) ||
-    (app && typeof body.writable !== "boolean")
+    (app && typeof writable !== "boolean")
   )
     return empty(400);
   if (!(await env.LINKS.limit({ key: owner })).success) return empty(429);
@@ -129,15 +144,16 @@ export async function manageTokens(request, env, owner, auth, kind) {
           preview,
         ),
         sql(
-          `INSERT INTO preview_sql_key(id,preview,digest,writable,vercel,expires)
-      SELECT ?,id,?,?,?,min(expires,unixepoch()+86400) FROM live_preview
+          `INSERT INTO preview_sql_key(id,preview,digest,writable,vercel,branch_name,expires)
+      SELECT ?,id,?,?,?,?,min(expires,unixepoch()+86400) FROM live_preview
       WHERE owner=? AND id=? AND revision=? AND (SELECT count(*) FROM preview_sql_key WHERE preview=?)<2
       AND (? IS NULL OR EXISTS (SELECT 1 FROM preview_audience WHERE preview=? AND id=?))
       RETURNING id`,
           id,
           digest,
-          Number(body.writable),
+          Number(writable),
           rule,
+          branch,
           owner,
           preview,
           revision,
@@ -154,12 +170,14 @@ export async function manageTokens(request, env, owner, auth, kind) {
           owner,
         ),
         sql(
-          `INSERT INTO ${table}(id,owner,digest${app ? ",writable,vercel,expires" : ""})
-      SELECT ?,owner,?${app ? ",?,?,unixepoch()+?" : ""} FROM workspace WHERE owner=? AND revision=?
+          `INSERT INTO ${table}(id,owner,digest${app ? ",writable,vercel,branch_name,expires" : ""})
+      SELECT ?,owner,?${app ? ",?,?,?,unixepoch()+?" : ""} FROM workspace WHERE owner=? AND revision=?
       AND (SELECT count(*) FROM ${table} WHERE owner=?)<2 RETURNING id`,
           id,
           digest,
-          ...(app ? [Number(body.writable), rule, rule ? 2592000 : 86400] : []),
+          ...(app
+            ? [Number(writable), rule, branch, rule ? 2592000 : 86400]
+            : []),
           owner,
           revision,
           owner,
@@ -213,7 +231,7 @@ export async function appQuery(request, env, query, attribute) {
   )
     return empty(400);
   const key = await env.DB.prepare(
-    `SELECT id,owner,writable,revision,preview,vercel FROM enabled_sql_key WHERE digest=?`,
+    `SELECT id,owner,writable,revision,preview,vercel,branch_name FROM authorized_sql_key WHERE digest=?`,
   )
     .bind(digest)
     .first();
@@ -223,11 +241,13 @@ export async function appQuery(request, env, query, attribute) {
       !(await verifyVercel(token, env.ORIGIN, key)))
   )
     return empty(401);
+  const branch = input.branch ?? "main";
+  if (key.branch_name !== null && key.branch_name !== branch) return empty(403);
   if (input.save && !key.writable) return empty(403);
   if (input.revision !== undefined && input.revision !== key.revision)
     return empty(409);
   const used = await env.DB.prepare(
-    `UPDATE ${key.preview ? "preview_sql_key" : "sql_key"} SET last_read=unixepoch() WHERE id=? AND expires>unixepoch() AND EXISTS(SELECT 1 FROM enabled_sql_key WHERE digest=?)`,
+    `UPDATE ${key.preview ? "preview_sql_key" : "sql_key"} SET last_read=unixepoch() WHERE id=? AND expires>unixepoch() AND EXISTS(SELECT 1 FROM authorized_sql_key WHERE digest=?)`,
   )
     .bind(key.id, digest)
     .run();
@@ -240,7 +260,7 @@ export async function appQuery(request, env, query, attribute) {
     {
       sql: input.sql,
       params: input.params,
-      branch: input.branch ?? "main",
+      branch,
       save: input.save ?? false,
     },
     { client: key.id },

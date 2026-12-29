@@ -317,7 +317,11 @@ With the local gateway, SQL Worker and site running on localhost (site port 8149
 
 ### Server-side SQL tokens
 
-Apply migration 0018 before deploying the gateway, then publish the Next app. The owner manages two 24-hour keys through `/api/free/sql/access`. SQL and metrics credentials have separate prefixes, tables and permissions. The app route accepts bearer credentials only, binds requests to the project, shares the owner's daily budget and checks for a valid grant again before returning compute results and in the guarded write. Activity records the nonsecret key ID and branch. Treat every grant as project-wide data access. Revoke keys before restoring sensitive content.
+Apply migration 0018 before deploying the gateway, then publish the Next app. The owner manages two 24-hour keys through `/api/free/sql/access`. SQL and metrics credentials have separate prefixes, tables and permissions. The app route accepts bearer credentials only, binds requests to the project, shares the owner's daily budget and checks for a valid grant again before returning compute results and in the guarded write. Activity records the nonsecret key ID and branch. Revoke keys before restoring sensitive content.
+
+Apply migration 0031 before deploying the gateway and console. A single-branch grant uses `"access": {"branch":"review","writable":false}` in place of the legacy top-level `writable` field. Both project and preview grants support this shape, including Vercel identity. The console reads branch names locally. Issuance checks the project or preview revision and validates name syntax. SQL compute checks that the branch exists on each request. Scopes follow names across restores. The legacy payload and existing grants retain all-branch access.
+
+The gateway uses `authorized_sql_key` to exclude paused and expired grants. The previous gateway uses `enabled_sql_key`, which excludes restricted credentials after migration. Keep the migration in place during a rollback. Revoke scoped credentials before considering a downgrade to a gateway predating integration pauses.
 
 Run `mise run cloud-recovery http://localhost:8149 --app` to exercise both modes with a disposable project. Substitute the public origin only when checking the live deployment. Wait a minute after other signup drills to allow the signup rate limit to reset.
 
