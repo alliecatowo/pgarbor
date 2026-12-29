@@ -476,15 +476,7 @@ fn bind_values_source(
         }
         let srf_row = bound.rows.len() == 1 && bound.rows[0].iter().any(BoundExpr::contains_srf);
         if srf_row {
-            match evaluate_then_fold(b, target, used, &bound.rows, overriding, true)? {
-                Some(source) => return Ok(source),
-                None => {
-                    return Err(PgError::unimplemented(
-                        "SQL-26",
-                        "set-returning function in INSERT ... VALUES for a view without column defaults",
-                    ))
-                }
-            }
+            return evaluate_then_fold(b, target, used, &bound.rows, overriding, true);
         }
         return Ok((InsertSource::Values(bound.rows), attnums));
     }
@@ -502,16 +494,7 @@ fn bind_values_source(
     // columns evaluate their expressions one column at a time (PG plans them as a target list too).
     let srf_row = slots.len() == 1 && slots[0].iter().any(BoundExpr::contains_srf);
     if srf_row || (slots.len() > 1 && parts_interleaved(used)) {
-        match evaluate_then_fold(b, target, used, &slots, overriding, srf_row)? {
-            Some(source) => return Ok(source),
-            None if srf_row => {
-                return Err(PgError::unimplemented(
-                    "SQL-26",
-                    "set-returning function in INSERT ... VALUES for a view without column defaults",
-                ))
-            }
-            None => {}
-        }
+        return evaluate_then_fold(b, target, used, &slots, overriding, srf_row);
     }
     let mut rows: Vec<Vec<BoundExpr>> = Vec::with_capacity(slots.len());
     for cells in &slots {
@@ -529,7 +512,8 @@ fn parts_interleaved(used: &[InsertCol]) -> bool {
 
 /// VALUES lists as a derived table with one output per entry, under the folding projection: every
 /// row's cells are then evaluated in list order before its columns are assembled (PG plans the
-/// lists as a VALUES range table entry). `None` when a DEFAULT cell is left to the view rewriter.
+/// lists as a VALUES range table entry). For auto-updatable views, DEFAULT resolves through the
+/// view chain down to the base table (falling back to coerced NULL).
 fn evaluate_then_fold(
     b: &mut Binder,
     target: &TargetTable,
@@ -537,18 +521,36 @@ fn evaluate_then_fold(
     slots: &[Vec<BoundExpr>],
     overriding: Option<Overriding>,
     as_select: bool,
-) -> Result<Option<(InsertSource, Vec<i16>)>> {
+) -> Result<(InsertSource, Vec<i16>)> {
+    let view_base = if target.kind == RelKind::View && !b.storing_definition {
+        super::view_dml::insert_base(b, target)?
+    } else {
+        None
+    };
+    let resolve_col = |attnum: i16| -> Result<(&TargetColumn, bool, bool)> {
+        let vc = col_of(target, attnum)?;
+        match view_base.as_ref().and_then(|(info, tt, defs)| info.base_attnum(attnum).and_then(|ba| Some((tt.column(ba)?, defs.contains(&ba))))) {
+            Some((bc, vdef)) => Ok((bc, true, vdef)),
+            None => Ok((vc, false, false)),
+        }
+    };
     // Columns the write computes itself (their cells can only mean DEFAULT) stay out of the source.
     let mut kept: Vec<usize> = Vec::with_capacity(used.len());
     for (i, entry) in used.iter().enumerate() {
-        let col = col_of(target, entry.attnum)?;
-        let computed = col.generated.is_some()
-            || match col.identity {
-                Some(IdentityKind::Always) => overriding != Some(Overriding::System),
-                Some(IdentityKind::ByDefault) => overriding == Some(Overriding::User),
-                None => false,
-            };
-        if !computed {
+        let (col, is_base, has_vdef) = resolve_col(entry.attnum)?;
+        let mut computed = true;
+        for cells in slots {
+            let is_def = matches!(cells[i].kind, ExprKind::SetToDefault { .. });
+            if is_base && (!is_def || has_vdef) {
+                computed &= matches!(supplied_fate(col, overriding)?, SuppliedFate::UseDefault);
+            } else {
+                computed &= is_def || matches!(col.identity, Some(IdentityKind::ByDefault)) && overriding == Some(Overriding::User);
+            }
+        }
+        let auto_col = col.generated.is_some()
+            || matches!(col.identity, Some(IdentityKind::Always) if overriding != Some(Overriding::System))
+            || matches!(col.identity, Some(IdentityKind::ByDefault) if overriding == Some(Overriding::User));
+        if !(computed && auto_col) {
             kept.push(i);
         }
     }
@@ -558,10 +560,9 @@ fn evaluate_then_fold(
         for &i in &kept {
             let mut cell = cells[i].clone();
             if matches!(cell.kind, ExprKind::SetToDefault { .. }) {
-                let col = col_of(target, used[i].attnum)?;
+                let (col, _, _) = resolve_col(used[i].attnum)?;
                 cell = match &col.default {
                     Some(default) => default.clone(),
-                    None if target.kind == RelKind::View => return Ok(None),
                     // A domain still checks the NULL.
                     None => {
                         let base = TypeId::of(registry::base_type(b.env, col.ty.oid));
@@ -579,11 +580,8 @@ fn evaluate_then_fold(
     let body = if as_select {
         let mut sel = BoundSelect::empty();
         sel.has_target_srfs = rows.iter().flatten().any(BoundExpr::contains_srf);
-        sel.target_list = rows
-            .into_iter()
-            .flatten()
-            .map(|expr| TargetEntry { expr, name: "column".into(), junk: false, origin: None })
-            .collect();
+        sel.target_list = rows.into_iter().flatten()
+            .map(|expr| TargetEntry { expr, name: "column".into(), junk: false, origin: None }).collect();
         QueryBody::Select(Box::new(sel))
     } else {
         QueryBody::Values(BoundValues { rows, types })
@@ -592,7 +590,7 @@ fn evaluate_then_fold(
     let entries: Vec<InsertCol> = kept.iter().map(|&i| used[i].clone()).collect();
     let attnums = insert_target::distinct_attnums(&entries);
     let q = coercing_projection(b, inner, target, &entries, &attnums, &vec![None; entries.len()])?;
-    Ok(Some((InsertSource::Query(Box::new(q)), attnums)))
+    Ok((InsertSource::Query(Box::new(q)), attnums))
 }
 
 /// One source cell of an entry. A whole column takes the usual identity and generated rules; a part
