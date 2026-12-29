@@ -26,7 +26,9 @@ PGArbor is an embedded relational database. Put your app's data in a `.pga` file
 
 [Open the browser playground](https://pgarbor.vercel.app/demo), choose **Examples → Raise ticket prices** on `preview`, then press **Run SQL**. Choose **Sales by stage** and run it again. Canopy rises from 72,675 to 81,550 while `main` keeps the original prices. [Compare the rows and save both branches](https://pgarbor.vercel.app/docs/playground/).
 
-For a persistent database, clone this repo and build the CLI with [mise](https://mise.jdx.dev/) and the pinned Rust toolchain. Run the example in a fresh checkout.
+For a persistent database, [download the CLI](https://pgarbor.vercel.app/install/), [build it with Cargo](https://pgarbor.vercel.app/install/?package=rust&use=cli) or [embed the Rust engine](https://pgarbor.vercel.app/install/?package=rust). The install page checks your download locally.
+
+To build from a fresh checkout with [mise](https://mise.jdx.dev/) and the pinned Rust toolchain, run the following commands.
 
 ```sh
 mise install

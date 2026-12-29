@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 
 process.umask(0o077);
 const image =
-  "ghcr.io/alliecatowo/pgarbor@sha256:12bde1497b3b9c1a811dab5e86e574b855d52554c79a1cb2729617593fccb64b";
+  "ghcr.io/alliecatowo/pgarbor@sha256:3e336886fbe8616554a3bb37c79e22a6aed0104b1844da5043026bd4677954db";
 const socket = process.env.PGARBOR_COMPUTE_SOCKET;
 if (!socket || Buffer.byteLength(socket) > 100)
   throw Error("Choose a shorter stack directory");

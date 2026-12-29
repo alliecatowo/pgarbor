@@ -18,7 +18,7 @@ import "./install.css";
 export const metadata = {
   title: "Install PGArbor",
   description:
-    "Download the CLI, Python wheel, Node.js package or Docker image. Verify the file in your browser and start a database branch.",
+    "Download the CLI, Python wheel, Node.js package, Rust workspace or Docker image. Verify the file in your browser and start a database branch.",
 };
 const options = [
   ["cli", "CLI", Terminal],
@@ -40,6 +40,7 @@ export default async function Install({
   const [pkg, label] =
     options.find(([id]) => id === query.package) ?? options[0];
   const mac = query.platform === "mac";
+  const buildCli = pkg === "rust" && query.use === "cli";
   const native = pkg === "cli" || pkg === "python" || pkg === "node";
   const asset = {
     cli: mac ? assets.mac : assets.linux,
@@ -47,7 +48,7 @@ export default async function Install({
     python: mac ? assets.macPython : assets.linuxPython,
     docker: assets.docker,
     go: null,
-    rust: null,
+    rust: buildCli ? assets.rust : null,
   }[pkg];
   const file = asset?.name;
   const step = {
@@ -58,7 +59,9 @@ export default async function Install({
     docker:
       "Linux x64 image for a local wire server. Export POSTGRES_PASSWORD first. The named volume keeps data across restarts.",
     go: "Install the matching CLI on your PATH first. Add the adapter to an existing Go 1.22+ module.",
-    rust: "Add the embedded engine to your Cargo project. Use Rust 1.97 or newer and a C toolchain.",
+    rust: buildCli
+      ? "Build the CLI from the verified workspace. It includes all 15 PGArbor crates and the local dashboard. Use Rust 1.97, a C toolchain and CMake."
+      : "Add PGArbor to an existing Cargo project using the release tag. Use Rust 1.97 or newer and a C toolchain.",
   }[pkg];
   const command = {
     cli: `tar -xzf ${file}\nexport PATH="$PWD/pgarbor:$PATH"\npgarbor init dev.pga\npgarbor branch create preview --db dev.pga`,
@@ -66,7 +69,9 @@ export default async function Install({
     node: `npm install ./${file}\nnode -e 'console.log(require("pgarbor").version())'`,
     docker: `docker load -i ${file}\ndocker run --rm -e POSTGRES_PASSWORD \\\n  -p 127.0.0.1:5432:5432 -v pgarbor-data:/data \\\n  ghcr.io/alliecatowo/pgarbor:${tag}`,
     go: `go get github.com/alliecatowo/pgarbor/bindings/go@${tag}`,
-    rust: `cargo add pgarbor --git ${repo} --tag ${tag}`,
+    rust: buildCli
+      ? `tar -xzf ${file}\ncargo install --locked --path pgarbor-${tag.slice(1)}/crates/pgarbor-cli\npgarbor version`
+      : `cargo add pgarbor --git ${repo} --tag ${tag}`,
   }[pkg];
   const url = (id: string, platform = mac ? "mac" : "linux") =>
     "/install/?package=" + id + "&platform=" + platform;
@@ -76,7 +81,7 @@ export default async function Install({
     node: "embedding",
     docker: "cli",
     go: "embedding",
-    rust: "embedding",
+    rust: buildCli ? "quickstart" : "embedding",
   }[pkg];
   return (
     <Frame>
@@ -111,10 +116,34 @@ export default async function Install({
               {label}
               {pkg === "cli"
                 ? " and C library"
-                : pkg === "docker"
-                  ? " image"
-                  : " SDK"}
+                : buildCli
+                  ? " workspace"
+                  : pkg === "docker"
+                    ? " image"
+                    : " SDK"}
             </h2>
+            {pkg === "rust" && (
+              <div
+                className="platforms"
+                role="group"
+                aria-label="Choose a Cargo install"
+              >
+                <Link
+                  href={url("rust")}
+                  scroll={false}
+                  aria-current={buildCli ? undefined : "true"}
+                >
+                  Embed engine
+                </Link>
+                <Link
+                  href={url("rust") + "&use=cli"}
+                  scroll={false}
+                  aria-current={buildCli ? "true" : undefined}
+                >
+                  Build CLI
+                </Link>
+              </div>
+            )}
             {native && (
               <div
                 className="platforms"
@@ -141,7 +170,7 @@ export default async function Install({
             {asset ? (
               <>
                 <a href={release + "/" + file} className="cta">
-                  <Download /> Download {label} ·{" "}
+                  <Download /> Download {buildCli ? "source" : label} ·{" "}
                   {(asset.bytes / 1048576).toFixed(1)} MiB
                 </a>
                 <code>{file}</code>
@@ -171,14 +200,16 @@ export default async function Install({
               key={command}
               text={
                 asset
-                  ? `echo "${asset.sha256}  ${file}" | ${mac && native ? "shasum -a 256" : "sha256sum"} -c - &&\n${command.replace(/(?<!\\)\n/g, " &&\n")}`
+                  ? `echo "${asset.sha256}  ${file}" | ${buildCli || (mac && native) ? "shasum -a 256" : "sha256sum"} -c - &&\n${command.replace(/(?<!\\)\n/g, " &&\n")}`
                   : command
               }
             />
             <p>
               {pkg === "cli"
                 ? "The command creates dev.pga and a preview branch."
-                : "Keep your CLI and language packages on the same release."}
+                : buildCli
+                  ? "Run pgarbor dashboard start in your database directory. The dashboard also needs Node.js 22.12+ and npm."
+                  : "Keep your CLI and language packages on the same release."}
             </p>
             <Link href={"/docs/" + guide + "/"} className="source">
               Continue to the guide <ArrowRight />
@@ -186,6 +217,9 @@ export default async function Install({
             <div className="references">
               <a href={repo + "/releases/tag/" + tag}>Release notes ↗</a>
               <a href={release + "/SHA256SUMS"}>All checksums ↗</a>
+              <a href={repo + "/blob/" + tag + "/THIRD_PARTY_NOTICES.md"}>
+                Third-party notices ↗
+              </a>
               <Link href="/compatibility">SQL compatibility →</Link>
             </div>
           </section>

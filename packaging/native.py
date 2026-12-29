@@ -42,7 +42,7 @@ def update_pyproject_toml(src_text: str, wheel_version: str) -> str:
         if sec_match:
             new_section = sec_match.group(1).strip()
             if section == 'project' and not has_license_files and new_section == 'project.urls':
-                out.append('license-files = ["LICENSE*", "LICENSING.md"]\n\n')
+                out.append('license-files = ["LICENSE*", "LICENSING.md", "THIRD_PARTY_NOTICES.md"]\n\n')
                 has_license_files = True
             section = new_section
             out.append(line)
@@ -73,7 +73,7 @@ def update_pyproject_toml(src_text: str, wheel_version: str) -> str:
         result = result.rstrip('\n') + '\n'
         result = re.sub(
             r'(?m)^(\[project\]\n)',
-            r'\1license-files = ["LICENSE*", "LICENSING.md"]\n',
+            r'\1license-files = ["LICENSE*", "LICENSING.md", "THIRD_PARTY_NOTICES.md"]\n',
             result,
             count=1,
         )
@@ -84,7 +84,7 @@ def update_pyproject_toml(src_text: str, wheel_version: str) -> str:
     assert validated['project']['version'] == wheel_version, (
         f"version mismatch: {validated['project']['version']!r} != {wheel_version!r}"
     )
-    assert validated['project'].get('license-files') == ["LICENSE*", "LICENSING.md"], (
+    assert validated['project'].get('license-files') == ["LICENSE*", "LICENSING.md", "THIRD_PARTY_NOTICES.md"], (
         f"unexpected license-files: {validated['project'].get('license-files')!r}"
     )
     assert validated['build-system']['requires'] == ["setuptools>=77"], (
@@ -130,7 +130,7 @@ def main() -> None:
     arch = {'aarch64':'arm64', 'arm64':'arm64', 'x86_64':'x64'}[platform.machine()]
     native = 'libpgarbor_ffi.' + ('so' if system == 'linux' else 'dylib')
     suffix = f'{system}-{arch}'
-    licenses = ['LICENSE','LICENSE-MIT','LICENSE-APACHE','LICENSING.md']
+    licenses = ['LICENSE','LICENSE-MIT','LICENSE-APACHE','LICENSING.md','THIRD_PARTY_NOTICES.md']
 
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         stage = Path(tmp)

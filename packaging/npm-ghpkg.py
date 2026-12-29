@@ -23,7 +23,7 @@ from pathlib import Path
 DEFAULT_SCOPE = "@alliecatowo"
 DEFAULT_REGISTRY = "https://npm.pkg.github.com"
 DEFAULT_REPO_URL = "https://github.com/alliecatowo/pgarbor.git"
-LICENSE_FILES = ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "LICENSING.md")
+LICENSE_FILES = ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "LICENSING.md", "THIRD_PARTY_NOTICES.md")
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 SCOPE_RE = re.compile(r"^@[a-z0-9][a-z0-9._-]*$")
 
@@ -44,8 +44,7 @@ def validate_version(version: str) -> str:
 def copy_licenses(root: Path, dest: Path) -> None:
     for name in LICENSE_FILES:
         src = root / name
-        if src.is_file():
-            shutil.copy2(src, dest / name)
+        shutil.copy2(src, dest / name)
 
 
 def build_node_manifest(
@@ -92,6 +91,7 @@ def build_node_manifest(
         "*.dylib",
         "LICENSE*",
         "LICENSING.md",
+        "THIRD_PARTY_NOTICES.md",
     ]
     return manifest
 
@@ -141,6 +141,7 @@ def build_wasm_manifest(
             f"{wasm_basename}_bg.wasm.d.ts",
             "LICENSE*",
             "LICENSING.md",
+            "THIRD_PARTY_NOTICES.md",
         ],
     }
 

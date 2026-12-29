@@ -16,5 +16,6 @@
 !include/**
 !LICENSE*
 !LICENSING.md
+!THIRD_PARTY_NOTICES.md
 !packaging/
 !packaging/entrypoint.sh
