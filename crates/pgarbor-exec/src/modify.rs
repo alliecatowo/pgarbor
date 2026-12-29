@@ -76,7 +76,9 @@ struct ModifyTableOp {
     is_full_table_seq_scan: bool,
     op: ModifyOp,
     target: ModifyTarget,
-    input: Box<dyn RowSource>,
+    input: Option<Box<dyn RowSource>>,
+    /// Pre-extracted constant `VALUES` rows for single-pass `INSERT` (avoids cloning through `ValuesScan`).
+    const_values: Option<Vec<Row>>,
     rowid_slot: Option<u32>,
     insert: Option<InsertSpec>,
     /// `(input slot, target attnum)` of the input columns that tell a compression method.
@@ -395,7 +397,21 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         };
         b.cx.txn.check_writable(top)?;
     }
-    let input = b.child(&n.input)?;
+    let (input, const_values) = if n.op == ModifyOp::Insert && b.stats.is_none() {
+        if let NodeKind::ValuesScan(vs) = &n.input.kind {
+            b.number();
+            b.take_rewinds();
+            if let Some(rows) = crate::node_scan::extract_const_values_rows(vs) {
+                (None, Some(rows))
+            } else {
+                (Some(crate::node_scan::build_values_scan_draining(vs)), None)
+            }
+        } else {
+            (Some(b.child(&n.input)?), None)
+        }
+    } else {
+        (Some(b.child(&n.input)?), None)
+    };
     let mut policy = match n.op {
         ModifyOp::Insert => EpqPolicy::default(),
         ModifyOp::Update | ModifyOp::Delete => epq_policy(&n.input)?,
@@ -433,6 +449,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         temp_target,
         is_full_table_seq_scan,
         input,
+        const_values,
         rowid_slot: n.rowid_slot,
         insert: n.insert.clone(),
         carried: crate::carried::slots(&n.input.out),
@@ -627,7 +644,6 @@ impl ModifyTableOp {
         }
 
         // Halloween protection: nothing is written before the whole input has been read.
-        let mut input_rows: Vec<Row> = Vec::new();
         let mut ticks: u32 = 0;
         let queued = ex.cx.stmt.after.len();
         let mut marks = Vec::new();
@@ -635,20 +651,36 @@ impl ModifyTableOp {
         // row comes between the changes of its neighbors. A read view (there is one when functions
         // or subqueries could tell) keeps the scan from seeing those changes; without one the input
         // is read first.
-        let pull = should_pull_input(self.op, self.streaming, ex.cx.stmt.view.is_some(), td.kind);
-        if !pull {
-            while let Some(row) = self.input.next(ex)? {
-                ex.tick(&mut ticks)?;
-                let after_len = ex.cx.stmt.after.len();
-                if !marks.is_empty() || after_len > queued {
-                    if marks.is_empty() {
-                        marks.resize(input_rows.len(), queued);
-                    }
-                    marks.push(after_len);
+        let (mut input_rows, pull) = match self.const_values.take() {
+            Some(rows) => {
+                if rows.len() >= 1024 {
+                    ex.check_interrupts()?;
                 }
-                input_rows.push(row);
+                (rows, false)
             }
-        }
+            None => {
+                let pull = should_pull_input(self.op, self.streaming, ex.cx.stmt.view.is_some(), td.kind);
+                let mut input_rows: Vec<Row> = Vec::new();
+                if !pull {
+                    let input = self
+                        .input
+                        .as_mut()
+                        .ok_or_else(|| PgError::internal("ModifyTable missing input operator"))?;
+                    while let Some(row) = input.next(ex)? {
+                        ex.tick(&mut ticks)?;
+                        let after_len = ex.cx.stmt.after.len();
+                        if !marks.is_empty() || after_len > queued {
+                            if marks.is_empty() {
+                                marks.resize(input_rows.len(), queued);
+                            }
+                            marks.push(after_len);
+                        }
+                        input_rows.push(row);
+                    }
+                }
+                (input_rows, pull)
+            }
+        };
         let order = (ex.cx.stmt.after.len() > queued).then(|| {
             if marks.len() < input_rows.len() {
                 marks.resize(input_rows.len(), queued);
@@ -707,7 +739,11 @@ impl ModifyTableOp {
             let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
             let want_returning = !self.returning.is_empty();
             let mut kept: Vec<Row> = Vec::new();
-            let pull_from = pull.then_some(&mut self.input);
+            let pull_from = if pull {
+                Some(self.input.as_mut().ok_or_else(|| PgError::internal("ModifyTable missing input operator"))?)
+            } else {
+                None
+            };
             let (done, split, input_count) = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, (&self.policy.system, &self.returning_system, self.returning_routed_system, self.returning_routed_old_system), input_rows, pull_from, want_returning, &mut kept, &mut p.ticks)?;
             p.count = done.iter().sum();
             let [inserted, updated, deleted] = done;
@@ -916,7 +952,11 @@ impl ModifyTableOp {
         let Some(mut p) = self.progress.take() else { return Ok(()) };
         while !(self.streaming && !self.queue.is_empty()) {
             let next = match p.pull {
-                true => self.input.next(ex)?,
+                true => self
+                    .input
+                    .as_mut()
+                    .ok_or_else(|| PgError::internal("ModifyTable missing input operator"))?
+                    .next(ex)?,
                 false => p.input_rows.next(),
             };
             let Some(input_row) = next else {

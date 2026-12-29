@@ -2270,6 +2270,9 @@ struct ValuesScanSource {
     filter: Option<BoundExpr>,
     walk: Walk,
     counter: u32,
+    /// When true, `ValuesRows::Const` rows are moved out via `std::mem::take` instead of cloned.
+    /// Only safe for single-pass parents (`ModifyTable` INSERT) that never rewind or rescan.
+    drain: bool,
 }
 
 impl ValuesScanSource {
@@ -2277,7 +2280,10 @@ impl ValuesScanSource {
     #[inline]
     fn output_into(&mut self, ex: &mut Executor, at: usize, out: &mut Row) -> Result<bool> {
         ex.tick(&mut self.counter)?;
-        match &self.rows {
+        match &mut self.rows {
+            ValuesRows::Const(rows) if self.drain => {
+                *out = std::mem::take(&mut rows[at]);
+            }
             ValuesRows::Const(rows) => {
                 out.clone_from(&rows[at]);
             }
@@ -2325,10 +2331,13 @@ impl RowSource for ValuesScanSource {
     }
 
     fn read_both_ways(&mut self) -> bool {
-        true
+        !self.drain
     }
 
     fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        if self.drain {
+            return Err(PgError::internal("drained ValuesScan cannot be read backwards"));
+        }
         let mut row = Row::new();
         while let Some(at) = self.walk.prev() {
             if self.output_into(ex, at, &mut row)? {
@@ -2339,6 +2348,9 @@ impl RowSource for ValuesScanSource {
     }
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
+        if self.drain && !self.walk.is_at_start() {
+            return Err(PgError::internal("drained ValuesScan cannot be rescanned"));
+        }
         self.walk = Walk::default();
         Ok(())
     }
@@ -2374,12 +2386,12 @@ pub fn build_transition_scan(n: &TransitionScan) -> Result<Box<dyn RowSource>> {
     Ok(Box::new(TransitionScanOp { rows: std::sync::Arc::clone(&n.table.rows), filter: n.filter.clone(), pos: 0, skipped: 0 }))
 }
 
-pub fn build_values_scan(_node: &PlanNode, n: &ValuesScan, _b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+fn build_values_rows(n: &ValuesScan) -> ValuesRows {
     let all_const = n
         .rows
         .iter()
         .all(|r| r.iter().all(|c| matches!(c.kind, IrKind::Const(_))));
-    let rows = if all_const {
+    if all_const {
         let mut const_rows = Vec::with_capacity(n.rows.len());
         for r in &n.rows {
             let mut row = Vec::with_capacity(r.len());
@@ -2393,8 +2405,46 @@ pub fn build_values_scan(_node: &PlanNode, n: &ValuesScan, _b: &mut BuildCtx) ->
         ValuesRows::Const(const_rows)
     } else {
         ValuesRows::Exprs(n.rows.clone())
-    };
-    Ok(Box::new(ValuesScanSource { rows, filter: n.filter.clone(), walk: Walk::default(), counter: 0 }))
+    }
+}
+
+/// Extract constant `VALUES` rows directly when there is no filter and every cell is a constant
+/// datum, allowing single-pass `INSERT ... VALUES` to avoid wrapping and re-cloning every row.
+pub(crate) fn extract_const_values_rows(n: &ValuesScan) -> Option<Vec<Row>> {
+    if n.filter.is_some() {
+        return None;
+    }
+    let all_const = n
+        .rows
+        .iter()
+        .all(|r| r.iter().all(|c| matches!(c.kind, IrKind::Const(_))));
+    if !all_const {
+        return None;
+    }
+    let mut const_rows = Vec::with_capacity(n.rows.len());
+    for r in &n.rows {
+        let mut row = Vec::with_capacity(r.len());
+        for c in r {
+            if let IrKind::Const(d) = &c.kind {
+                row.push(d.clone());
+            }
+        }
+        const_rows.push(row);
+    }
+    Some(const_rows)
+}
+
+/// Build a single-pass `ValuesScan` that drains `ValuesRows::Const` rows with `std::mem::take`
+/// instead of cloning each row.
+pub(crate) fn build_values_scan_draining(n: &ValuesScan) -> Box<dyn RowSource> {
+    let rows = build_values_rows(n);
+    let drain = matches!(rows, ValuesRows::Const(_));
+    Box::new(ValuesScanSource { rows, filter: n.filter.clone(), walk: Walk::default(), counter: 0, drain })
+}
+
+pub fn build_values_scan(_node: &PlanNode, n: &ValuesScan, _b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    let rows = build_values_rows(n);
+    Ok(Box::new(ValuesScanSource { rows, filter: n.filter.clone(), walk: Walk::default(), counter: 0, drain: false }))
 }
 
 #[cfg(test)]
@@ -2472,6 +2522,7 @@ mod tests {
                 filter: None,
                 walk: crate::runtime::Walk::default(),
                 counter: 0,
+                drain: false,
             };
             assert_eq!(op.next(ex)?, Some(vec![Datum::Int4(1), Datum::Int4(2)]));
             assert_eq!(op.next(ex)?, Some(vec![Datum::Int4(3), Datum::Int4(4)]));
@@ -2494,6 +2545,7 @@ mod tests {
                 filter: None,
                 walk: crate::runtime::Walk::default(),
                 counter: 0,
+                drain: false,
             };
             let mut buf = Row::new();
             assert!(op.next_into(ex, &mut buf)?);
@@ -2511,6 +2563,49 @@ mod tests {
             op.rescan(ex, &[])?;
             assert!(op.next_into(ex, &mut buf)?);
             assert_eq!(buf, vec![Datum::Int4(10), Datum::text("a")]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn values_scan_draining_moves_rows_without_cloning_and_guards_rescan() -> Result<()> {
+        with_exec(|ex| {
+            let text_row = vec![
+                BoundExpr { kind: ExprKind::Const(Datum::Int4(7)), ty: TypeId::INT4, collation: 0 },
+                BoundExpr { kind: ExprKind::Const(Datum::text("zero-copy-value")), ty: TypeId::TEXT, collation: 0 },
+            ];
+            let vs = ValuesScan::new(vec![text_row.clone()], None);
+            assert_eq!(extract_const_values_rows(&vs).map(|r| r.len()), Some(1));
+
+            let filtered = ValuesScan::new(
+                vec![text_row],
+                Some(BoundExpr { kind: ExprKind::Const(Datum::Bool(true)), ty: TypeId::BOOL, collation: 0 }),
+            );
+            assert!(extract_const_values_rows(&filtered).is_none());
+
+            let orig = Datum::text("owned-payload");
+            let orig_ptr = match &orig {
+                Datum::Text(s) => s.as_ptr(),
+                _ => return Err(PgError::internal("expected text datum")),
+            };
+            let mut op = ValuesScanSource {
+                rows: ValuesRows::Const(vec![vec![Datum::Int4(1), orig]]),
+                filter: None,
+                walk: crate::runtime::Walk::default(),
+                counter: 0,
+                drain: true,
+            };
+            assert!(!op.read_both_ways());
+            op.rescan(ex, &[])?;
+            let out = op.next(ex)?.ok_or_else(|| PgError::internal("expected row"))?;
+            let out_ptr = match &out[1] {
+                Datum::Text(s) => s.as_ptr(),
+                _ => return Err(PgError::internal("expected text datum")),
+            };
+            assert_eq!(out_ptr, orig_ptr);
+            assert_eq!(op.next(ex)?, None);
+            assert!(op.rescan(ex, &[]).is_err());
+            assert!(op.prev(ex).is_err());
             Ok(())
         })
     }

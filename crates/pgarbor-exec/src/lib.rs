@@ -84,6 +84,7 @@ mod event_commands;
 mod event_trigger;
 pub use event_trigger::fire_login;
 pub mod eval;
+pub mod ext_host;
 pub(crate) mod exclusion;
 pub mod eval_call;
 pub mod eval_cast;
