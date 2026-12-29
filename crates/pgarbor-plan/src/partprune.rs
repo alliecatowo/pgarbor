@@ -6,8 +6,9 @@ pub(crate) use merge::Side;
 #[path = "partprune_bounds.rs"]
 mod bounds;
 pub use bounds::PartitionBounds;
+use bounds::Bounds;
 #[cfg(test)]
-use bounds::{Bounds, HashBounds};
+use bounds::HashBounds;
 
 use std::collections::BTreeSet;
 
