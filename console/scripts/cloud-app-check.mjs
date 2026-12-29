@@ -6,7 +6,13 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   await click("Connect an app");
   const issue = async (writable) => {
     for (let attempt = 0; attempt < 2; attempt++) {
-      if (writable) await page.getByLabel(/Allow saves/).check();
+      const picker = page.getByLabel("Branch access");
+      await expect(picker).toHaveValue("main");
+      if (writable) {
+        await click("Load saved branches");
+        await picker.selectOption("review");
+        await page.getByLabel(/Allow saves/).check();
+      } else await picker.selectOption("*");
       await page.getByLabel("SQL token password").fill(password);
       const result = page.waitForResponse(
         (r) =>
@@ -44,6 +50,9 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
     await page.getByLabel("SQL token password").fill(password);
     await click("Authorize Vercel");
     const audience = page.getByLabel("OIDC audience");
+    await expect(
+      page.getByText("Branch · main", { exact: true }),
+    ).toBeVisible();
     await expect(audience).toBeVisible();
     if (preview) await expect(audience).toHaveValue(reserved);
     expect(await audience.inputValue()).toMatch(
@@ -79,6 +88,12 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
     save: true,
     revision,
   };
+  await expect(
+    page.getByText("Branch · review", { exact: true }),
+  ).toBeVisible();
+  expect((await call(write)).status).toBe(403);
+  expect((await call(write, { ...change, branch: "main" })).status).toBe(403);
+  expect((await call(write, { sql, branch: "Review" })).status).toBe(403);
   expect((await call(read, change)).status).toBe(403);
   expect((await call(read, { sql }, { origin: baseURL })).status).toBe(403);
   expect((await call(read, { sql }, { cookie: "x=1" })).status).toBe(403);
@@ -142,6 +157,8 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   const temporary = await issue(false);
   const staging = await issue(true);
   const target = { ...change, revision: 1, params: ["97"] };
+  expect((await call(staging)).status).toBe(403);
+  expect((await call(staging, { ...target, branch: "main" })).status).toBe(403);
   expect((await call(temporary, target)).status).toBe(403);
   await rows(await call(staging, target), 97);
   expect((await call(staging, target)).status).toBe(409);
@@ -168,6 +185,9 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   await expect(page.getByText("0 of 2 active")).toBeVisible();
   expect((await call(temporary)).status).toBe(401);
   expect((await call(staging)).status).toBe(401);
+  console.log(
+    "Branch picker, main default, explicit wildcard, project and preview scope denial before quota passed",
+  );
   console.log(
     "Preview credentials isolated saves, usage, activity, expiry on deletion and project access passed",
   );

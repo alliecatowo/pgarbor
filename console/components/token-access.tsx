@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import { startWorker } from "@/lib/browser-engine";
 import { useState } from "react";
 import Link from "next/link";
 import { KeyRound, Radio, Copy, RefreshCw } from "lucide-react";
@@ -9,6 +10,7 @@ import { Input } from "./ui/input";
 
 type Key = {
   writable?: number;
+  branch_name?: string | null;
   vercel?: {
     team: string;
     team_id: string;
@@ -43,6 +45,7 @@ export default function TokenAccess({
       : "/api/free/metrics/access";
   const [reservation, reserve] = useState<string>();
   const [federated, federate] = useState(false);
+  const [branches, setBranches] = useState(["main"]);
   const [open, toggle] = useState(false);
   const [keys, set] = useState<Key[]>();
   const count = keys?.length ?? initialTokens;
@@ -50,6 +53,63 @@ export default function TokenAccess({
   const [error, fail] = useState("");
   const [busy, lock] = useState(false);
   const [copied, mark] = useState(false);
+  async function loadBranches() {
+    if (busy) return;
+    lock(true);
+    fail("");
+    let worker: Worker | undefined;
+    try {
+      const response = await fetch(
+        preview
+          ? "/api/free/previews?id=" + encodeURIComponent(preview)
+          : "/api/free/workspace",
+        {
+          cache: "no-store",
+          headers: {
+            "x-workspace-owner": owner,
+            "x-revision": String(revision),
+          },
+          signal: AbortSignal.timeout(20000),
+        },
+      );
+      if (
+        !response.ok ||
+        (!preview && Number(response.headers.get("x-revision")) !== revision)
+      )
+        throw Error();
+      const image = await response.arrayBuffer();
+      const reader = new Worker("/runtime/engine.js", { type: "module" });
+      worker = reader;
+      const names = await new Promise<string[]>((resolve, reject) => {
+        const timeout = setTimeout(() => reject(Error()), 30000);
+        reader.onerror = () => {
+          clearTimeout(timeout);
+          reject(Error());
+        };
+        reader.onmessage = ({ data }) => {
+          clearTimeout(timeout);
+          if (
+            data.error ||
+            !Array.isArray(data.branches) ||
+            !data.branches.includes("main")
+          )
+            return reject(Error());
+          resolve(
+            data.branches.filter((value: string) =>
+              /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(value),
+            ),
+          );
+        };
+        startWorker(reader, { image }, [image]);
+      });
+      setBranches(["main", ...names.filter((n) => n !== "main")]);
+    } catch {
+      fail("Could not load saved branches. Refresh Projects and try again.");
+    } finally {
+      worker?.terminate();
+      lock(false);
+    }
+  }
   async function sync(method = "GET", body?: object) {
     if (busy) return;
     lock(true);
@@ -151,16 +211,18 @@ export default function TokenAccess({
         <div className="mt-2 grid min-w-0 gap-3">
           {preview ? (
             <p>
-              Use this connection on a trusted server. It covers all branches
-              and future saves of this copy only. Each query uses your daily
-              allowance. Closing or expiring this preview ends app access.
-              Saving a new revision ends active reviews.
+              Use this connection on a trusted server. Access follows the
+              selected branch names in this preview, including future saves.
+              Each query uses your daily allowance. Closing or expiring this
+              preview ends app access. Saving a new revision ends active
+              reviews.
             </p>
           ) : app ? (
             <p>
               Server-side SQL for trusted apps. Static tokens last 24 hours.
-              Grants cover every branch, including future saves. Each request
-              uses your daily allowance. Keep tokens out of browser code.
+              Access follows the selected branch names, including future saves.
+              Each request uses your daily allowance. Keep tokens out of browser
+              code.
             </p>
           ) : (
             <p>
@@ -249,9 +311,16 @@ export default function TokenAccess({
                   {k.vercel ? "Vercel" : "Token"} {k.id.slice(0, 8)}
                 </b>
                 {app && (
-                  <small>
-                    {k.writable ? "Can save changes" : "Discard changes"}
-                  </small>
+                  <>
+                    <small>
+                      {k.branch_name
+                        ? "Branch · " + k.branch_name
+                        : "All branches"}
+                    </small>
+                    <small>
+                      {k.writable ? "Can save changes" : "Discard changes"}
+                    </small>
+                  </>
                 )}
                 {k.vercel && (
                   <>
@@ -352,6 +421,9 @@ export default function TokenAccess({
                 event.preventDefault();
                 const form = new FormData(event.currentTarget);
                 const password = form.get("password");
+                const branch = form.get("branch");
+                if (app && (!branch || typeof branch !== "string")) return;
+                const writable = form.has("save");
                 const vercel = federated
                   ? {
                       team: form.get("team"),
@@ -370,7 +442,9 @@ export default function TokenAccess({
                     ? {
                         password,
                         vercel,
-                        writable: form.has("save"),
+                        ...(branch === "*"
+                          ? { writable }
+                          : { access: { branch, writable } }),
                         reservation:
                           preview && vercel ? reservation : undefined,
                       }
@@ -481,11 +555,43 @@ export default function TokenAccess({
                 </div>
               )}
               {app && (
-                <label className="w-full">
-                  <input type="checkbox" name="save" /> Allow saves on all
-                  {preview ? "preview branches" : "branches"}, including
-                  destructive changes
-                </label>
+                <div className="grid w-full min-w-0 gap-2">
+                  <label className="grid gap-1">
+                    Branch access
+                    <select
+                      name="branch"
+                      defaultValue="main"
+                      disabled={busy}
+                      className="w-full min-w-0 rounded-md border bg-white p-2 text-sm"
+                    >
+                      {branches.map((name) => (
+                        <option key={name} value={name}>
+                          {name}
+                        </option>
+                      ))}
+                      <option value="*">
+                        All branches, including future branches
+                      </option>
+                    </select>
+                  </label>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || disabled}
+                    onClick={() => void loadBranches()}
+                  >
+                    Load saved branches
+                  </Button>
+                  <small>
+                    Loads the saved file in this browser. A grant follows the
+                    name even if the branch is replaced.
+                  </small>
+                  <label>
+                    <input type="checkbox" name="save" /> Allow saves within
+                    this scope, including destructive changes
+                  </label>
+                </div>
               )}
               <Input
                 type="password"

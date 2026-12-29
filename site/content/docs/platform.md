@@ -198,8 +198,8 @@ In Cloud SQL, choose **Use in app** to [test parameters and generate server code
 
 Run a batch of SQL from a trusted backend against your saved project. Each HTTPS request opens an independent copy of the selected branch. You can try migrations and inspect results without changing the save. For a Vercel deployment, use [Vercel identity](#connect-vercel-without-a-stored-token). For a GitHub Actions job, use [workflow identity](#connect-github-actions) instead of storing a token.
 
-1. In [Projects](/console), open **Connect an app**. Leave **Allow saves** unchecked. Confirm your PGArbor password and choose **Create SQL token**. If you joined through GitHub, first add a password in **Account security**.
-2. Copy the token into your server’s secret store as `PGARBOR_SQL_TOKEN`. Keep it out of browser bundles, logs and repositories. **A token can query every branch and future save** in this project. Choosing a branch selects where SQL runs. It does not restrict access to that branch.
+1. In [Projects](/console), open **Connect an app**. Keep **Branch access** on `main` for these examples. Leave **Allow saves** unchecked. Confirm your PGArbor password and choose **Create SQL token**. If you joined through GitHub, first add a password in **Account security**.
+2. Copy the token into your server’s secret store as `PGARBOR_SQL_TOKEN`. Keep it out of browser bundles, logs and repositories. The token can run SQL against future saves within its branch scope.
 3. Try this in a Node.js module with the token in the environment. Use positional parameters for values. [Download the OpenAPI 3.1 description](/openapi.json) to generate a client.
 
 ```js
@@ -265,13 +265,21 @@ The default branch is `main`. Without `save: true`, changes are discarded even i
 | HTTP status | What to do |
 |---|---|
 | 400, 413, 415 | Check JSON fields, revision, size and content type. |
-| 401, 403 | Check expiry, revocation and save permissions. Send no browser origin, cookies or URL parameters. |
+| 401, 403 | Check expiry, revocation, exact branch name and save permissions. Send no browser origin, cookies or URL parameters. |
 | 409 | Read the latest save and reconcile the change. A competing write or access change can invalidate a request. |
 | 422 | Inspect the SQL error and branch name. |
 | 429 | Check the remaining daily budget or slow down requests. |
 | 5xx or timeout | Verify the latest data and **Activity** before retrying a write. |
 
 Tokens expire after 24 hours. Keep up to two during rotation. **Activity** identifies the token by its short ID and shows the branch and outcome. Choose **Revoke** to stop further access. Restoring a save keeps the tokens active. Deleting the project removes them.
+
+#### Limit an app to one branch
+
+Choose **Load saved branches** under **Connect an app** or **Connect preview app**. The browser downloads the saved file to read its branch list without spending a SQL request. Choose the exact branch under **Branch access** before creating a token or authorizing Vercel. New console grants default to `main`. **All branches** explicitly includes branches added later.
+
+For a grant limited to `review`, include `"branch": "review"` on every request. Omitting the field targets `main`. A different name, including a different case, returns HTTP 403 before SQL runs or uses the daily allowance. **Allow saves** applies only within the same scope. Even a branch-specific save advances the revision of the whole file.
+
+Access follows the branch name across saves, restores and replacements. A branch recreated with the same name is accessible until the grant expires or you revoke it. Use a separate sanitized database for unrelated customers. Review existing grants under **Connect an app** or **Integrations**. Older grants retain access to every branch. To narrow one, issue a replacement, test it in your backend and revoke the original.
 
 ### Connect Vercel without a stored token
 
@@ -302,7 +310,7 @@ export async function query(sql, params = []) {
 }
 ```
 
-**Choose the trust boundary carefully.** Production grants last 30 days and trust all production deployments and builds of that Vercel project, including older deployments. A preview grant trusts only one preview deployment and expires with its database copy or after 24 hours, whichever comes first. Pass the preview audience through runtime configuration that does not require a redeploy. A redeploy creates a new deployment ID and requires a new grant. Development and custom environments are excluded. Do not authorize untrusted PR code. Every grant covers all branches in its target file and occupies one of two app access slots. Use **Revoke** to stop access early.
+**Choose the trust boundary carefully.** Production grants last 30 days and trust all production deployments and builds of that Vercel project, including older deployments. A preview grant trusts only one preview deployment and expires with its database copy or after 24 hours, whichever comes first. Pass the preview audience through runtime configuration that does not require a redeploy. A redeploy creates a new deployment ID and requires a new grant. Development and custom environments are excluded. Do not authorize untrusted PR code. Each grant uses one of two app access slots. [Choose the branch scope](#limit-an-app-to-one-branch) before authorization. Use **Revoke** to stop access early.
 
 ### Database previews
 
@@ -343,7 +351,7 @@ This is a point-in-time check of the last saved migration batch. Earlier changes
 
 ### Connect a preview app
 
-Run a staging backend or an agent against one disposable copy. A preview token covers all branches in that copy, including later changes. It cannot address the source database, sibling previews, account settings or downloads. The copy starts with the source data, so use sanitized fixtures and trusted apps.
+Run a staging backend or an agent against one disposable copy. A preview token covers [one named branch or all branches](#limit-an-app-to-one-branch) in that copy, including later changes. It cannot address the source database, sibling previews, account settings or downloads. The copy starts with the source data, so use sanitized fixtures and trusted apps.
 
 1. Open **Projects → Database previews**. Check the repository and PR number or the manual preview name. Choose **Connect preview app** inside that card.
 2. Leave saves off to discard writes. To test persistent migrations, enable **Allow saves**. Confirm your password and create the token. Up to two tokens can be active per preview.

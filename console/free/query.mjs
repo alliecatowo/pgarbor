@@ -116,9 +116,9 @@ export async function cloudQuery(
   const criteria = source.check
     ? "owner=? AND revision=? AND id=? AND connection=? AND name=? AND EXISTS(SELECT 1 FROM enabled_repository g WHERE g.id=live_preview.connection AND g.preview_checks=1)"
     : client && preview
-      ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM enabled_sql_key k WHERE k.preview=? AND k.id=? AND k.writable>=?)"
+      ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM authorized_sql_key k WHERE k.preview=? AND k.id=? AND k.writable>=? AND (k.branch_name IS NULL OR k.branch_name=?))"
       : client
-        ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM enabled_sql_key k WHERE k.preview IS NULL AND k.owner=workspace.owner AND k.id=? AND k.writable>=?)"
+        ? "owner=? AND revision=? AND EXISTS(SELECT 1 FROM authorized_sql_key k WHERE k.preview IS NULL AND k.owner=workspace.owner AND k.id=? AND k.writable>=? AND (k.branch_name IS NULL OR k.branch_name=?))"
         : review
           ? "owner=? AND revision=? AND id=? AND EXISTS(SELECT 1 FROM active_review r WHERE r.id=? AND r.recipient=? AND r.preview=live_preview.id)"
           : preview
@@ -132,9 +132,17 @@ export async function cloudQuery(
   const keys = source.check
     ? [owner, head, preview, source.check, "pr-" + source.number]
     : client && preview
-      ? [owner, head, preview, preview, client, Number(input.save)]
+      ? [
+          owner,
+          head,
+          preview,
+          preview,
+          client,
+          Number(input.save),
+          input.branch,
+        ]
       : client
-        ? [owner, head, client, Number(input.save)]
+        ? [owner, head, client, Number(input.save), input.branch]
         : review
           ? [owner, head, preview, review.id, review.actor]
           : preview
@@ -299,9 +307,9 @@ export async function cloudQuery(
   if (
     client &&
     !(await env.DB.prepare(
-      "SELECT 1 FROM enabled_sql_key WHERE owner=? AND id=? AND preview IS ?",
+      "SELECT 1 FROM authorized_sql_key WHERE owner=? AND id=? AND preview IS ? AND (branch_name IS NULL OR branch_name=?)",
     )
-      .bind(owner, client, preview ?? null)
+      .bind(owner, client, preview ?? null, input.branch)
       .first())
   ) {
     await finish("conflict").run();

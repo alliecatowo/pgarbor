@@ -16,6 +16,7 @@ import {
 type Token = { id: string; expires: number; last_read: number | null };
 type Grant = Token & {
   writable: number;
+  branch_name: string | null;
   preview: string | null;
   name: string | null;
   repository: string | null;
@@ -305,6 +306,10 @@ export function CloudIntegrations({
                                 .filter(Boolean)
                                 .join(" · ")
                             : "Project"}{" "}
+                          ·{" "}
+                          {app.branch_name
+                            ? "Branch " + app.branch_name
+                            : "All branches"}{" "}
                           · {app.writable ? "Read and save" : "Read only"}
                         </p>
                       )}

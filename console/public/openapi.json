@@ -3,7 +3,7 @@
   "info": {
     "title": "PGArbor Cloud SQL",
     "version": "0.1.0",
-    "description": "Development preview for trusted server apps. The token selects a project or a single preview, including every branch in that file. Preview tokens expire with the preview. Keep credentials out of client-side code."
+    "description": "Development preview for trusted server apps. The token selects a project or a single preview, with access to one exact branch name or all branches. Preview tokens expire with the preview. Keep credentials out of client-side code."
   },
   "externalDocs": {
     "url": "https://pgarbor.vercel.app/docs/platform/#connect-an-app"
@@ -41,7 +41,7 @@
           "400": { "description": "Invalid fields or missing save revision" },
           "401": { "description": "Invalid, expired or revoked credential" },
           "403": {
-            "description": "Disallowed request or insufficient privileges"
+            "description": "Disallowed request, branch outside grant scope or insufficient save privileges"
           },
           "409": {
             "description": "Project or access changed. Reconcile before retrying."
@@ -100,6 +100,7 @@
           "branch": {
             "type": "string",
             "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$",
+            "description": "Case-sensitive branch. A single-branch grant requires this name to match. Omitted requests target main.",
             "default": "main"
           },
           "save": { "type": "boolean", "default": false },
