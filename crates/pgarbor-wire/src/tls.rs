@@ -5,7 +5,6 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
@@ -53,8 +52,6 @@ struct TlsSnapshot {
 pub struct ReloadableTlsConfig {
     active: Arc<RwLock<TlsSnapshot>>,
     paths: TlsPaths,
-    initial_endpoint: Option<Vec<u8>>,
-    endpoint_current: Arc<AtomicBool>,
 }
 
 impl ReloadableTlsConfig {
@@ -78,10 +75,8 @@ impl ReloadableTlsConfig {
         });
         let (config, endpoint) =
             build_server_config(&self.paths.cert, &self.paths.key, &self.paths.minimum, client.as_ref())?;
-        let matches_initial = endpoint == self.initial_endpoint;
         let mut guard = self.active.write().unwrap_or_else(|e| e.into_inner());
         *guard = TlsSnapshot { config: Arc::new(config), endpoint };
-        self.endpoint_current.store(matches_initial, Ordering::Release);
         Ok(())
     }
 }
@@ -95,7 +90,6 @@ impl std::fmt::Debug for ReloadableTlsConfig {
 #[derive(Clone)]
 pub struct Identity {
     reloadable: ReloadableTlsConfig,
-    endpoint: Option<Vec<u8>>,
     cert: String,
     key: String,
     minimum: String,
@@ -147,13 +141,9 @@ impl Identity {
         self.reloadable.reload()
     }
 
-    pub(crate) fn channel_binding(&self, stream: &Stream) -> Option<&[u8]> {
+    pub(crate) fn channel_binding(&self, stream: &Stream) -> Option<Vec<u8>> {
         if !matches!(stream, Stream::Tls { .. }) { return None; }
-        // `auth.rs` expects `Option<&[u8]>` borrowing `self`. Keep SCRAM-SHA-256-PLUS enabled
-        // while the leaf matches the initial cert (including CRL-only reloads); disable it after
-        // a leaf swap to avoid advertising a stale channel-binding digest.
-        if !self.reloadable.endpoint_current.load(Ordering::Acquire) { return None; }
-        self.endpoint.as_deref()
+        self.reloadable.current_endpoint()
     }
 
     pub(crate) fn client_policy(&self) -> Option<ClientCert> {
@@ -353,15 +343,12 @@ impl ServerConfig {
         let reloadable = ReloadableTlsConfig {
             active: Arc::new(RwLock::new(TlsSnapshot {
                 config: Arc::new(config),
-                endpoint: endpoint.clone(),
+                endpoint,
             })),
             paths,
-            initial_endpoint: endpoint.clone(),
-            endpoint_current: Arc::new(AtomicBool::new(true)),
         };
         self.tls_identity = Some(Identity {
             reloadable,
-            endpoint,
             cert: cert.to_string_lossy().into_owned(),
             key: key.to_string_lossy().into_owned(),
             minimum: minimum.to_owned(),
@@ -754,22 +741,36 @@ mod tests {
         let initial_ep = reloadable.current_endpoint();
         assert!(initial_ep.is_some());
 
-        // Successful reload swaps config and updates active endpoint.
+        // Successful reload swaps config and updates active endpoint + channel_binding digest.
+        let (server_sock, _client_sock) = tcp_pair();
+        let tls_stream = Stream::Tls {
+            socket: server_sock,
+            state: Arc::new(Mutex::new(
+                rustls::ServerConnection::new(reloadable.current_config()).expect("initial conn"),
+            )),
+        };
+        assert_eq!(identity.channel_binding(&tls_stream), initial_ep);
+        let (plain_sock, _plain_client) = tcp_pair();
+        assert_eq!(identity.channel_binding(&Stream::Tcp(plain_sock)), None);
+
         write_self_signed(&cert_path, &key_path, "second.local");
         reloadable.reload().expect("reload succeeds");
         let reloaded_cfg = reloadable.current_config();
+        let reloaded_ep = reloadable.current_endpoint();
         assert_ne!(Arc::as_ptr(&reloaded_cfg), initial_ptr);
-        assert_ne!(reloadable.current_endpoint(), initial_ep);
-        assert!(!reloadable.endpoint_current.load(Ordering::Acquire));
+        assert_ne!(reloaded_ep, initial_ep);
+        assert!(reloaded_ep.is_some());
+        assert_eq!(identity.channel_binding(&tls_stream), reloaded_ep);
         rustls::ServerConnection::new(reloaded_cfg.clone()).expect("reloaded config usable");
 
-        // Failed reload (corrupt key) returns Err and preserves previous valid config.
+        // Failed reload (corrupt key) returns Err and preserves previous valid config & digest.
         let before_err_ptr = Arc::as_ptr(&reloaded_cfg);
         let before_err_ep = reloadable.current_endpoint();
         std::fs::write(&key_path, "not a valid pem").expect("corrupt key");
         assert!(reloadable.reload().is_err());
         assert_eq!(Arc::as_ptr(&reloadable.current_config()), before_err_ptr);
         assert_eq!(reloadable.current_endpoint(), before_err_ep);
+        assert_eq!(identity.channel_binding(&tls_stream), before_err_ep);
 
         // Failed reload (missing cert) also preserves previous valid config.
         std::fs::remove_file(&cert_path).expect("remove cert");
