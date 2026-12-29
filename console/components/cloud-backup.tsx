@@ -4,6 +4,7 @@ import { startWorker } from "@/lib/browser-engine";
 import { useState } from "react";
 import { LockKeyhole, Download, HardDrive, Upload } from "lucide-react";
 import dynamic from "next/dynamic";
+import type { Preview } from "./cloud-previews";
 import type { BackupBranch } from "./backup-query";
 import { BackupSchedule } from "./backup-schedule";
 import { digest } from "./review-origin";
@@ -118,6 +119,7 @@ type Props = {
       revision: number;
       read: () => Promise<ArrayBuffer>;
       projectName: string;
+      openPreview: (item: Preview) => Promise<void>;
       replace: (backup: Check) => Promise<void>;
     }
   | { source: null; restore?: (name: string, backup: Check) => Promise<void> }
@@ -358,6 +360,9 @@ export default function CloudBackup(props: Props) {
               </details>
             )}
             <BackupQuery image={checked.image} branches={checked.branches} />
+            {props.source !== null && (
+              <BackupPreview key={checked.hash} backup={checked} {...props} />
+            )}
             {props.source !== null &&
               current &&
               current.hash !== checked.hash && (
@@ -438,6 +443,112 @@ export default function CloudBackup(props: Props) {
   );
 }
 
+function BackupPreview({
+  backup,
+  owner,
+  revision,
+  disabled,
+  perform,
+  openPreview,
+}: Extract<Props, { source: string }> & { backup: Check }) {
+  const [item, setItem] = useState<Preview>();
+  const [error, setError] = useState("");
+  async function upload(name: string) {
+    setError("");
+    try {
+      const response = await fetch("/api/free/previews/backup", {
+        method: "PUT",
+        headers: {
+          "content-type": "application/octet-stream",
+          "x-workspace-owner": owner,
+          "x-revision": String(revision),
+          "x-project-name": name,
+        },
+        body: backup.image,
+      });
+      if (response.status === 409)
+        return setError(
+          "Refresh Projects and check the current save, available preview slots and name.",
+        );
+      if (response.status === 429)
+        return setError("Too many preview requests. Try again in a minute.");
+      if (!response.ok) throw Error();
+      const { preview }: { preview: Preview } = await response.json();
+      const check = await fetch(
+        "/api/free/previews?id=" + encodeURIComponent(preview.id),
+        {
+          cache: "no-store",
+          headers: {
+            "x-workspace-owner": owner,
+            "x-revision": String(preview.revision),
+          },
+        },
+      );
+      if (
+        !check.ok ||
+        (await digest(await check.arrayBuffer())) !== backup.hash
+      )
+        throw Error();
+      setItem(preview);
+    } catch {
+      setError(
+        "Could not verify the upload. Check Database previews before retrying.",
+      );
+    }
+  }
+  return (
+    <details className="rounded-lg border p-3">
+      <summary className="cursor-pointer font-medium">
+        Restore to preview
+      </summary>
+      <p className="my-2 text-xs">
+        Upload all decrypted branches and snapshots to a private copy for 24
+        hours. The key stays here. This uses one of two preview slots and leaves
+        your project unchanged.
+      </p>
+      {item ? (
+        <div className="grid gap-2">
+          <p role="status">Preview verified against your backup.</p>
+          <p className="text-xs">
+            Run a query and choose Recover rows to copy selected results into
+            your project.
+          </p>
+          <Button
+            disabled={disabled}
+            onClick={() => void perform(() => openPreview(item))}
+          >
+            Open restored preview
+          </Button>
+        </div>
+      ) : (
+        <form
+          className="grid gap-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const name = String(new FormData(e.currentTarget).get("name"));
+            void perform(() => upload(name));
+          }}
+        >
+          <label>
+            Backup preview name
+            <Input
+              name="name"
+              required
+              maxLength={40}
+              pattern="(?![Pp][Rr]-)[a-zA-Z0-9][a-zA-Z0-9_\-]{0,39}"
+              defaultValue={"backup-" + backup.hash.slice(0, 8)}
+              disabled={disabled}
+            />
+          </label>
+          <Button disabled={disabled} type="submit">
+            Upload to preview
+          </Button>
+          {error && <p role="alert">{error}</p>}
+        </form>
+      )}
+    </details>
+  );
+}
 function ReplaceBackup({
   backup,
   projectName,

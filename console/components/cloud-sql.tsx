@@ -5,7 +5,7 @@ import { ArrowLeft, Cloud, GitBranch, Plus, Play, Save } from "lucide-react";
 import dynamic from "next/dynamic";
 import { PreviewPlan } from "./preview-plan";
 import { ReviewDecision, type Review } from "./preview-reviews";
-import { previewLabel, type Preview } from "./cloud-previews";
+import { previewOrigin, previewLabel, type Preview } from "./cloud-previews";
 import CloudCatalog, { completions, type Catalog } from "./cloud-catalog";
 import { DownloadSql, SavedQueries } from "./saved-queries";
 import QuerySdk from "./query-sdk";
@@ -430,8 +430,8 @@ export default function CloudSql({
         </header>
         {preview && (
           <div className="rounded-lg border border-emerald-300 bg-emerald-50 p-3 text-sm break-all">
-            <b>Private preview · {previewLabel(preview)}</b> · From save{" "}
-            {preview.source_revision}. SQL saves stay in this copy until{" "}
+            <b>Private preview · {previewLabel(preview)}</b> ·{" "}
+            {previewOrigin(preview)}. SQL saves stay in this copy until{" "}
             {new Date(preview.expires * 1000).toLocaleString()}. Download it
             from Database previews before expiry.
           </div>

@@ -1,5 +1,7 @@
 # Personal cloud preview
 
+`PUT /previews/backup` accepts a decrypted database from the project owner. An external backup uses `cloud_preview.source_revision = 0`. Saved revisions start at one. The gateway checks size and superblock magic only. The console opens each branch locally before upload and compares the downloaded SHA-256 afterward. Backup previews share the existing two slots, expiry and deletion rules.
+
 The Next.js console at /console opens personal projects only on the configured production host. The playground and /console?local=1 use local data. Public PR previews have no gateway credentials. The private workforce directory, organization roles and team SQL runners remain independent.
 
 ## Preview workload identity
