@@ -664,8 +664,8 @@ mod tests {
         let NodeKind::Gather(g) = &gnode.kind else { panic!("expected Gather") };
         assert!(!has_append_rotation(&g.input));
         let NodeKind::Append(app) = &g.input.kind else { panic!("expected Append") };
-        assert_eq!(leaf_aliases(&app.children[0]), vec!["l2"]);
-        assert_eq!(leaf_aliases(&app.children[1]), vec!["l1"]);
+        assert_eq!(leaf_aliases(&app.children[0]), vec!["l1"]);
+        assert_eq!(leaf_aliases(&app.children[1]), vec!["l2"]);
         assert_eq!((st.range_names[1][0].0.as_str(), st.range_names[2][0].0.as_str()), ("l1", "l2"));
 
         let table = TableRef {

@@ -702,6 +702,7 @@ mod tests {
             is_agg: false,
             star: false,
             distinct: false,
+            variadic: false,
             filter: None,
             ignore_nulls: false,
             window,
