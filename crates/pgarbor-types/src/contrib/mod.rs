@@ -65,14 +65,17 @@ const IO_SYMBOLS: &[&str] = &[
     "gtrgm_in", "gtrgm_out",
     "halfvec_in", "halfvec_out", "halfvec_recv", "halfvec_send",
     "hstore_in", "hstore_out", "hstore_recv", "hstore_send",
-    "isbn13_in", "isbn_in", "ismn13_in", "ismn_in", "isn_out", "issn13_in", "issn_in",
+    "isbn13_in", "isbn13_out", "isbn_in", "isbn_out",
+    "ismn13_in", "ismn13_out", "ismn_in", "ismn_out",
+    "isn_out",
+    "issn13_in", "issn13_out", "issn_in", "issn_out",
     "lquery_in", "lquery_out", "lquery_recv", "lquery_send",
     "ltree_gist_in", "ltree_gist_out",
     "ltree_in", "ltree_out", "ltree_recv", "ltree_send",
     "ltxtq_in", "ltxtq_out", "ltxtq_recv", "ltxtq_send",
     "seg_in", "seg_out",
     "sparsevec_in", "sparsevec_out", "sparsevec_recv", "sparsevec_send",
-    "upc_in",
+    "upc_in", "upc_out",
     "vector_in", "vector_out", "vector_recv", "vector_send",
 ];
 
@@ -115,7 +118,7 @@ pub fn output(symbol: &str, value: &str, io: &IoConfig) -> Result<String> {
     if symbol == "seg_in" {
         return Ok(seg::Seg::decode(value)?.show());
     }
-    if matches!(symbol, "ean13_in" | "isbn13_in" | "ismn13_in" | "issn13_in" | "isbn_in" | "ismn_in" | "issn_in" | "upc_in") {
+    if matches!(symbol, "ean13_in" | "isbn13_in" | "ismn13_in" | "issn13_in" | "isbn_in" | "ismn_in" | "issn_in" | "upc_in" | "isn_in") {
         return isn::format_for_input(symbol, value);
     }
     Ok(value.to_string())

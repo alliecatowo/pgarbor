@@ -505,7 +505,7 @@ pub fn format(val: u64, short_type: bool) -> Result<String> {
 
 pub fn format_for_input(input_symbol: &str, stored: &str) -> Result<String> {
     let val = decode(stored)?;
-    let short = matches!(input_symbol, "isbn_in" | "ismn_in" | "issn_in" | "upc_in");
+    let short = matches!(input_symbol, "isbn_in" | "ismn_in" | "issn_in" | "upc_in" | "isn_in");
     format(val, short)
 }
 
@@ -622,5 +622,10 @@ mod tests {
         let upc = parse("upc_in", "012345678905", false).unwrap();
         assert_eq!(format(upc, true).unwrap(), "012345678905");
         assert_eq!(format(upc, false).unwrap(), "001-234567890-5");
+
+        // Legacy `isn_out` symbol synthesizes `isn_in` and must format in short form, not raw hex.
+        assert_eq!(format_for_input("isn_in", &encode(isbn10)).unwrap(), "0-901690-54-6");
+        assert_eq!(format_for_input("isbn_in", &encode(isbn10)).unwrap(), "0-901690-54-6");
+        assert_eq!(format_for_input("isbn13_in", &encode(isbn13)).unwrap(), "978-0-393-04002-9");
     }
 }
