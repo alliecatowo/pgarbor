@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 /// How long one wait lasts before the interrupts are looked at.
 const POLL: Duration = Duration::from_millis(20);
 const MAX_MESSAGE: usize = 1 << 30;
+/// Cap buffered unread bytes during non-blocking polls (`dblink_is_busy` / `consume`).
+const MAX_BUFFERED_INPUT: usize = 64 * 1024 * 1024;
 
 /// Ends a wait with the error of a cancel or a timeout.
 pub(crate) type Interrupted<'a> = &'a dyn Fn() -> Result<()>;
@@ -270,7 +272,7 @@ impl Conn {
                 }
                 b'R' => match u32::from_be_bytes(take::<4>(&mut body)?) {
                     0 => {
-                        if scram.is_some() && server_signature.is_some() {
+                        if scram.is_some() {
                             return Ok(Some("server did not prove it knows the password".into()));
                         }
                     }
@@ -361,6 +363,7 @@ impl Conn {
                         if got.is_none() || got != server_signature.take() {
                             return Ok(Some("incorrect server signature".into()));
                         }
+                        scram = None;
                         self.used_password = true;
                     }
                     other => return Ok(Some(format!("authentication method {other} not supported"))),
@@ -437,11 +440,16 @@ impl Conn {
     }
 
     /// Whether [`Self::result`] would have to wait (PG `PQisBusy`).
-    pub(crate) fn would_block(&mut self) -> Result<bool> {
-        while self.fill()? {}
+    pub(crate) fn would_block(&mut self, check: Interrupted<'_>) -> Result<bool> {
+        while self.input.len() < MAX_BUFFERED_INPUT && self.fill()? {
+            check()?;
+        }
         let mut rest = self.input.as_slice();
         while let Some(([tag, a, b, c, d], _)) = rest.split_first_chunk::<5>().map(|(h, t)| (*h, t)) {
             let length = u32::from_be_bytes([a, b, c, d]) as usize;
+            if !(4..MAX_MESSAGE).contains(&length) {
+                return Err(broken("invalid message length"));
+            }
             if rest.len() <= length {
                 break;
             }
@@ -557,7 +565,9 @@ impl Conn {
 
     /// Take in what the server sent on its own (PG `PQconsumeInput`).
     pub(crate) fn consume(&mut self, check: Interrupted<'_>) -> Result<()> {
-        while self.fill()? {}
+        while self.input.len() < MAX_BUFFERED_INPUT && self.fill()? {
+            check()?;
+        }
         while !self.busy && self.complete()?.is_some() {
             let (tag, body) = self.receive(check)?;
             if tag == b'A' {
@@ -581,5 +591,51 @@ impl Conn {
 impl Drop for Conn {
     fn drop(&mut self) {
         let _ = self.stream.write_all(&message(b'X', &[]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn rejects_scram_auth_skip_before_server_final() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).unwrap();
+            // Send AuthenticationSASL (10) with SCRAM-SHA-256
+            let mut sasl = 10u32.to_be_bytes().to_vec();
+            sasl.extend_from_slice(b"SCRAM-SHA-256\0\0");
+            sock.write_all(&message(b'R', &sasl)).unwrap();
+            // Read client SASLInitialResponse
+            let _ = sock.read(&mut buf).unwrap();
+            // Maliciously skip AuthenticationSASLContinue (11) & Final (12), jump straight to Ok (0)
+            sock.write_all(&message(b'R', &0u32.to_be_bytes())).unwrap();
+            sock.write_all(&message(b'Z', b"I")).unwrap();
+        });
+        let target = Target {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            user: "postgres".into(),
+            password: "secret".into(),
+            dbname: "postgres".into(),
+            sslmode: "disable".into(),
+            connect_timeout: Some(Duration::from_secs(5)),
+            startup: Vec::new(),
+        };
+        let res = Conn::connect(&target, &|| Ok(())).unwrap();
+        let err = match res {
+            Ok(_) => panic!("expected SCRAM auth-skip rejection"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("server did not prove it knows the password"),
+            "unexpected error: {err}"
+        );
+        server.join().unwrap();
     }
 }

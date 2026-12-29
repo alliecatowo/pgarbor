@@ -7,7 +7,7 @@ mod unix {
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
     use std::time::{Duration, Instant};
 
@@ -27,11 +27,46 @@ mod unix {
     pub struct SpawnedHost {
         client: HostClient<UnixStream>,
         child: Option<Child>,
+        host_bin: PathBuf,
+        max_frame_bytes: usize,
+        initial_hooks: HookRegistry,
     }
 
     impl SpawnedHost {
         pub fn client_mut(&mut self) -> &mut HostClient<UnixStream> {
             &mut self.client
+        }
+
+        /// Load an extension library. On any rejection or error, kill the potentially poisoned
+        /// host worker and recycle a fresh clean worker before returning the original error.
+        pub fn load(&mut self, path: &str, libdir: &str) -> Result<HookSnapshot> {
+            match self.client.load(path, libdir) {
+                Ok(hooks) => Ok(hooks),
+                Err(err) => {
+                    self.recycle();
+                    Err(err)
+                }
+            }
+        }
+
+        fn kill_child(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+
+        fn recycle(&mut self) {
+            self.kill_child();
+            match spawn_host_process(&self.host_bin) {
+                Ok((stream, child)) => {
+                    self.client = HostClient::new(stream, self.max_frame_bytes, self.initial_hooks.clone());
+                    self.child = Some(child);
+                }
+                Err(_) => {
+                    self.client.poisoned = true;
+                }
+            }
         }
 
         /// Gracefully send `shutdown`, wait for the ack, and reap the host process.
@@ -48,11 +83,88 @@ mod unix {
 
     impl Drop for SpawnedHost {
         fn drop(&mut self) {
-            if let Some(mut child) = self.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            self.kill_child();
         }
+    }
+
+    fn spawn_host_process(host_bin: &Path) -> Result<(UnixStream, Child)> {
+        let dir = tempfile::Builder::new()
+            .prefix("pgh-")
+            .tempdir()
+            .map_err(|e| {
+                PgError::internal(format!("failed to create extension host temp dir: {e}"))
+            })?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).map_err(
+            |e| PgError::internal(format!("failed to chmod extension host temp dir: {e}")),
+        )?;
+        let sock_path = dir.path().join("s");
+        let listener = UnixListener::bind(&sock_path).map_err(|e| {
+            PgError::internal(format!("failed to bind extension host socket: {e}"))
+        })?;
+        listener.set_nonblocking(true).map_err(|e| {
+            PgError::internal(format!("failed to configure extension host listener: {e}"))
+        })?;
+
+        let mut child = Command::new(host_bin)
+            .arg("--socket")
+            .arg(&sock_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| {
+                PgError::internal(format!(
+                    "failed to spawn extension host \"{}\": {e}",
+                    host_bin.display()
+                ))
+            })?;
+
+        let deadline = Instant::now() + SPAWN_ACCEPT_TIMEOUT;
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _addr)) => break stream,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if let Some(status) = child.try_wait().map_err(|err| {
+                        PgError::internal(format!("failed to poll extension host child: {err}"))
+                    })? {
+                        let _ = std::fs::remove_file(&sock_path);
+                        return Err(PgError::internal(format!(
+                            "extension host exited before connecting (status {status})"
+                        )));
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_file(&sock_path);
+                        return Err(PgError::internal(
+                            "timed out waiting for extension host to connect",
+                        ));
+                    }
+                    std::thread::sleep(SPAWN_POLL_INTERVAL);
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = std::fs::remove_file(&sock_path);
+                    return Err(PgError::internal(format!(
+                        "failed to accept extension host connection: {e}"
+                    )));
+                }
+            }
+        };
+
+        // Unlink the socket path immediately; the connected stream remains valid.
+        let _ = std::fs::remove_file(&sock_path);
+        drop(listener);
+        drop(dir);
+
+        stream.set_nonblocking(false).map_err(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            PgError::internal(format!("failed to set extension host stream blocking: {e}"))
+        })?;
+
+        Ok((stream, child))
     }
 
     /// Pure-sync client driving one out-of-process extension host over a bidirectional stream.
@@ -61,6 +173,7 @@ mod unix {
         max_frame_bytes: usize,
         next_frame_id: u64,
         hooks: HookRegistry,
+        poisoned: bool,
     }
 
     impl HostClient<UnixStream> {
@@ -82,85 +195,14 @@ mod unix {
             max_frame_bytes: usize,
             hooks: HookRegistry,
         ) -> Result<SpawnedHost> {
-            let dir = tempfile::Builder::new()
-                .prefix("pgh-")
-                .tempdir()
-                .map_err(|e| {
-                    PgError::internal(format!("failed to create extension host temp dir: {e}"))
-                })?;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).map_err(
-                |e| PgError::internal(format!("failed to chmod extension host temp dir: {e}")),
-            )?;
-            let sock_path = dir.path().join("s");
-            let listener = UnixListener::bind(&sock_path).map_err(|e| {
-                PgError::internal(format!("failed to bind extension host socket: {e}"))
-            })?;
-            listener.set_nonblocking(true).map_err(|e| {
-                PgError::internal(format!("failed to configure extension host listener: {e}"))
-            })?;
-
-            let mut child = Command::new(host_bin)
-                .arg("--socket")
-                .arg(&sock_path)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::inherit())
-                .spawn()
-                .map_err(|e| {
-                    PgError::internal(format!(
-                        "failed to spawn extension host \"{}\": {e}",
-                        host_bin.display()
-                    ))
-                })?;
-
-            let deadline = Instant::now() + SPAWN_ACCEPT_TIMEOUT;
-            let stream = loop {
-                match listener.accept() {
-                    Ok((stream, _addr)) => break stream,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        if let Some(status) = child.try_wait().map_err(|err| {
-                            PgError::internal(format!("failed to poll extension host child: {err}"))
-                        })? {
-                            let _ = std::fs::remove_file(&sock_path);
-                            return Err(PgError::internal(format!(
-                                "extension host exited before connecting (status {status})"
-                            )));
-                        }
-                        if Instant::now() >= deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            let _ = std::fs::remove_file(&sock_path);
-                            return Err(PgError::internal(
-                                "timed out waiting for extension host to connect",
-                            ));
-                        }
-                        std::thread::sleep(SPAWN_POLL_INTERVAL);
-                    }
-                    Err(e) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        let _ = std::fs::remove_file(&sock_path);
-                        return Err(PgError::internal(format!(
-                            "failed to accept extension host connection: {e}"
-                        )));
-                    }
-                }
-            };
-
-            // Unlink the socket path immediately; the connected stream remains valid.
-            let _ = std::fs::remove_file(&sock_path);
-            drop(listener);
-            drop(dir);
-
-            stream.set_nonblocking(false).map_err(|e| {
-                let _ = child.kill();
-                let _ = child.wait();
-                PgError::internal(format!("failed to set extension host stream blocking: {e}"))
-            })?;
-
+            let initial_hooks = hooks.clone();
+            let (stream, child) = spawn_host_process(host_bin)?;
             Ok(SpawnedHost {
                 client: Self::new(stream, max_frame_bytes, hooks),
                 child: Some(child),
+                host_bin: host_bin.to_path_buf(),
+                max_frame_bytes,
+                initial_hooks,
             })
         }
     }
@@ -172,11 +214,21 @@ mod unix {
                 max_frame_bytes,
                 next_frame_id: 1,
                 hooks,
+                poisoned: false,
             }
         }
 
         pub fn hook_registry(&self) -> &HookRegistry {
             &self.hooks
+        }
+
+        fn ensure_alive(&self) -> Result<()> {
+            if self.poisoned {
+                return Err(PgError::internal(
+                    "extension host worker is poisoned after a rejected load and must be restarted",
+                ));
+            }
+            Ok(())
         }
 
         fn alloc_frame_id(&mut self) -> u64 {
@@ -188,6 +240,7 @@ mod unix {
         /// Send `Load`, verify the returned PG 18.7 magic block and fail-closed hook snapshot diff,
         /// and advance the hook baseline only if every check succeeds.
         pub fn load(&mut self, path: &str, libdir: &str) -> Result<HookSnapshot> {
+            self.ensure_alive()?;
             let frame_id = self.alloc_frame_id();
             let req = HostRequest::Load {
                 frame_id,
@@ -204,9 +257,18 @@ mod unix {
                     hooks,
                 } => {
                     check_frame_id(frame_id, reply_id)?;
-                    let decoded_magic = magic.to_magic()?;
-                    validate_magic(&library, Some(&decoded_magic))?;
-                    self.hooks.check_diff(&library, &hooks)?;
+                    let check = (|| {
+                        let decoded_magic = magic.to_magic()?;
+                        validate_magic(&library, Some(&decoded_magic))?;
+                        self.hooks.check_diff(&library, &hooks)?;
+                        Ok::<(), PgError>(())
+                    })();
+                    if let Err(err) = check {
+                        // The rejected library may already be loaded or have mutated hooks in the
+                        // worker; poison this client so it cannot service subsequent requests.
+                        self.poisoned = true;
+                        return Err(err);
+                    }
                     self.hooks.commit(hooks.clone());
                     Ok(hooks)
                 }
@@ -239,6 +301,7 @@ mod unix {
             F: FnMut(&mut Self, u64, &str, bool, u64) -> Result<Option<String>>,
             N: FnMut(&str, &str, Option<&str>, Option<&str>),
         {
+            self.ensure_alive()?;
             let frame_id = self.alloc_frame_id();
             let req = HostRequest::Call {
                 frame_id,
@@ -311,6 +374,7 @@ mod unix {
         }
 
         pub fn set_guc(&mut self, name: &str, value: &str) -> Result<()> {
+            self.ensure_alive()?;
             let frame_id = self.alloc_frame_id();
             let req = HostRequest::SetGuc {
                 frame_id,
@@ -321,6 +385,7 @@ mod unix {
         }
 
         pub fn invalidate(&mut self, catalog: &str, oids: Vec<u32>) -> Result<()> {
+            self.ensure_alive()?;
             let frame_id = self.alloc_frame_id();
             let req = HostRequest::Invalidate {
                 frame_id,
@@ -579,6 +644,9 @@ mod unix {
             };
             assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
             assert!(err.message.contains("planner_hook"));
+            // Poisoned client must reject subsequent operations without talking to the worker.
+            assert!(client.load("other.so", "/mock/lib").is_err());
+            assert!(client.set_guc("work_mem", "16MB").is_err());
             handle
                 .join()
                 .map_err(|_| PgError::internal("loopback worker panicked"))??;
@@ -662,9 +730,9 @@ mod unix {
             assert_eq!(seen_sql, vec!["SELECT 6 * 7".to_string()]);
             assert_eq!(spi_res.as_deref(), Some("42"));
 
-            // 5. bad_magic_ext fails with PG version mismatch (XX000).
+            // 5. bad_magic_ext fails with PG version mismatch (XX000) before _PG_init.
             let bad_magic_path = bad_magic_ext.to_string_lossy().to_string();
-            let Err(bad_err) = host.client_mut().load(&bad_magic_path, &libdir) else {
+            let Err(bad_err) = host.load(&bad_magic_path, &libdir) else {
                 return Err(PgError::internal("expected PG version mismatch error"));
             };
             assert_eq!(bad_err.sqlstate, SqlState::INTERNAL_ERROR);
@@ -678,9 +746,9 @@ mod unix {
                 Some("Server is version 18, library is version 17.")
             );
 
-            // 6. hook_ext fails closed with 0A000 (EXT-HOOK).
+            // 6. hook_ext fails closed with 0A000 (EXT-HOOK) and recycles the worker cleanly.
             let hook_path = hook_ext.to_string_lossy().to_string();
-            let Err(hook_err) = host.client_mut().load(&hook_path, &libdir) else {
+            let Err(hook_err) = host.load(&hook_path, &libdir) else {
                 return Err(PgError::internal("expected fail-closed EXT-HOOK error"));
             };
             assert_eq!(hook_err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
@@ -690,7 +758,19 @@ mod unix {
                 hook_err.message
             );
 
-            // 7. shutdown() exits cleanly with status 0.
+            // 7. Recycled worker is clean and can load/call sample_ext again without hook poisoning.
+            host.load(&sample_path, &libdir)?;
+            let sum2 = host.client_mut().call_with_spi(
+                &sample_path,
+                "add_ints",
+                vec![Some("10".to_string()), Some("32".to_string())],
+                4,
+                &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+                &mut |_st, _msg, _d, _h| {},
+            )?;
+            assert_eq!(sum2.as_deref(), Some("42"));
+
+            // 8. shutdown() exits cleanly with status 0.
             let status = host.shutdown()?;
             assert!(status.success(), "host exited with non-zero status: {status}");
             assert_eq!(status.code(), Some(0));
@@ -707,7 +787,7 @@ pub use unix::{HostClient, SpawnedHost};
 
 #[cfg(not(unix))]
 mod non_unix {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::ExitStatus;
 
     use pgarbor_common::{PgError, Result};

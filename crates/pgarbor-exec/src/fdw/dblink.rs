@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::context::{DateOrder, IntervalStyle};
+use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::Datum;
 
 use super::pq::{Conn, Outcome, Report};
@@ -158,6 +159,21 @@ fn convert(cx: &mut ExecContext, outcome: Outcome) -> Result<Vec<Datum>> {
     Ok(out)
 }
 
+fn declare_cursor_sql(cursor: &str, sql: &str) -> Result<String> {
+    let quoted = quote_identifier(cursor)?;
+    Ok(format!("DECLARE {quoted} CURSOR FOR {sql}"))
+}
+
+fn fetch_cursor_sql(count: i32, cursor: &str) -> Result<String> {
+    let quoted = quote_identifier(cursor)?;
+    Ok(format!("FETCH {count} FROM {quoted}"))
+}
+
+fn close_cursor_sql(cursor: &str) -> Result<String> {
+    let quoted = quote_identifier(cursor)?;
+    Ok(format!("CLOSE {quoted}"))
+}
+
 fn fetch(cx: &mut ExecContext, links: &mut Links, args: &[Datum]) -> Result<CallOutput> {
     let (name, at) = match args.get(1) {
         Some(Datum::Text(_)) => (Some(text(args, 0)?), 1),
@@ -170,7 +186,8 @@ fn fetch(cx: &mut ExecContext, links: &mut Links, args: &[Datum]) -> Result<Call
     };
     let fail = flag(args, at + 2);
     let link = take_link(links, name)?;
-    match link.conn.execute(&format!("FETCH {count} FROM {cursor}"), &|| cx.check_interrupts())? {
+    let sql = fetch_cursor_sql(count, cursor)?;
+    match link.conn.execute(&sql, &|| cx.check_interrupts())? {
         Outcome::Failed(r) => {
             remote_error(cx, &r, fail, name, &format!("while fetching from cursor \"{cursor}\""))?;
             Ok(CallOutput::Set(Vec::new()))
@@ -290,7 +307,8 @@ fn run(cx: &mut ExecContext, links: &mut Links, symbol: &str, args: &[Datum]) ->
             if link.own_transaction {
                 link.cursors += 1;
             }
-            match link.conn.execute(&format!("DECLARE {cursor} CURSOR FOR {sql}"), &check)? {
+            let stmt = declare_cursor_sql(cursor, sql)?;
+            match link.conn.execute(&stmt, &check)? {
                 Outcome::Failed(r) => {
                     remote_error(cx, &r, fail, name, &format!("while opening cursor \"{cursor}\""))?;
                     say("ERROR")
@@ -306,7 +324,8 @@ fn run(cx: &mut ExecContext, links: &mut Links, symbol: &str, args: &[Datum]) ->
             let (cursor, fail) = (text(args, at)?, flag(args, at + 1));
             let link = take_link(links, name)?;
             let check = || cx.check_interrupts();
-            if let Outcome::Failed(r) = link.conn.execute(&format!("CLOSE {cursor}"), &check)? {
+            let stmt = close_cursor_sql(cursor)?;
+            if let Outcome::Failed(r) = link.conn.execute(&stmt, &check)? {
                 remote_error(cx, &r, fail, name, &format!("while closing cursor \"{cursor}\""))?;
                 return say("ERROR");
             }
@@ -334,7 +353,7 @@ fn run(cx: &mut ExecContext, links: &mut Links, symbol: &str, args: &[Datum]) ->
         }
         "dblink_is_busy" => {
             let link = take_link(links, Some(text(args, 0)?))?;
-            Ok(CallOutput::Scalar(Datum::Int4(i32::from(link.conn.would_block()?))))
+            Ok(CallOutput::Scalar(Datum::Int4(i32::from(link.conn.would_block(&|| cx.check_interrupts())?))))
         }
         "dblink_get_result" => {
             let name = text(args, 0)?;
@@ -410,4 +429,35 @@ pub(crate) fn call(cx: &mut ExecContext, symbol: &str, args: &[Datum]) -> Result
     let out = run(cx, &mut links, symbol, args);
     *lock() = Some(links);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_sql_quotes_identifiers() {
+        assert_eq!(declare_cursor_sql("my_cur", "SELECT 1").unwrap(), "DECLARE my_cur CURSOR FOR SELECT 1");
+        assert_eq!(fetch_cursor_sql(10, "my_cur").unwrap(), "FETCH 10 FROM my_cur");
+        assert_eq!(close_cursor_sql("my_cur").unwrap(), "CLOSE my_cur");
+
+        let hostile = "c; DROP TABLE users; --";
+        assert_eq!(
+            declare_cursor_sql(hostile, "SELECT 1").unwrap(),
+            "DECLARE \"c; DROP TABLE users; --\" CURSOR FOR SELECT 1"
+        );
+        assert_eq!(
+            fetch_cursor_sql(5, hostile).unwrap(),
+            "FETCH 5 FROM \"c; DROP TABLE users; --\""
+        );
+        assert_eq!(
+            close_cursor_sql(hostile).unwrap(),
+            "CLOSE \"c; DROP TABLE users; --\""
+        );
+
+        assert_eq!(
+            close_cursor_sql("a\"b").unwrap(),
+            "CLOSE \"a\"\"b\""
+        );
+    }
 }

@@ -9,7 +9,7 @@
  *   offset 12: int32_t indexmaxkeys = 32
  *   offset 16: int32_t namedatalen  = 64
  *   offset 20: int32_t float8byval  = 1
- *   offset 24: char    abi_extra[32]= "PostgreSQL" (NUL-padded)
+ *   offset 24: char    abi_extra[32]= "PGArbor-18-IPC" (NUL-padded)
  *   total size = 56 bytes
  *
  * Calling / ownership conventions:
@@ -63,7 +63,7 @@ extern "C" {
 #endif
 
 #ifndef PG_ABI_EXTRA
-#define PG_ABI_EXTRA "PostgreSQL"
+#define PG_ABI_EXTRA "PGArbor-18-IPC"
 #endif
 
 #define PG_MAGIC_ABI_EXTRA_LEN 32
