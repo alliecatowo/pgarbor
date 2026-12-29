@@ -344,11 +344,6 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
         if let Some(t) = started {
             m.observe_query_duration(t.elapsed());
         }
-        if transport_error.is_none()
-            && out.error.as_ref().is_some_and(|e| !matches!(e.severity, Severity::Fatal | Severity::Panic))
-        {
-            m.inc_errors();
-        }
     }
     if out.error.is_some() || transport_error.is_some() {
         if let Some(sink) = streamed {
@@ -384,6 +379,9 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
         )?;
         if let Some(copy) = copy {
             copy.check_sync()?;
+        }
+        if let Some(m) = &ctx.shared.config.metrics {
+            m.inc_errors();
         }
     }
 

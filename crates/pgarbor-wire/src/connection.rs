@@ -210,6 +210,18 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
             return Ok(());
         }
     };
+    let reg_branch_name = match &branch {
+        pgarbor::BranchRef::Name(name) => name.clone(),
+        pgarbor::BranchRef::Id(id) => shared
+            .db
+            .engine()
+            .branches()
+            .get(&pgarbor::BranchRef::id(*id))
+            .map(|r| r.name)
+            .unwrap_or_else(|_| shared.config.branch.clone()),
+    };
+    let reg_branch_id = resolved_branch_id.map(|id| id.to_hyphenated());
+    shared.registry.set_session_branch(conn_id, &reg_branch_name, reg_branch_id.as_deref());
 
     let initial_params = match session.startup_param_status() {
         Ok(params) => params,
@@ -244,18 +256,6 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         return Err(error);
     }
     shared.registry.set_session(conn_id, session.cancel_token(), &user);
-    let reg_branch_name = match &branch {
-        pgarbor::BranchRef::Name(name) => name.clone(),
-        pgarbor::BranchRef::Id(id) => shared
-            .db
-            .engine()
-            .branches()
-            .get(&pgarbor::BranchRef::id(*id))
-            .map(|r| r.name)
-            .unwrap_or_else(|_| shared.config.branch.clone()),
-    };
-    let reg_branch_id = resolved_branch_id.map(|id| id.to_hyphenated());
-    shared.registry.set_session_branch(conn_id, &reg_branch_name, reg_branch_id.as_deref());
     if let Err(error) = io.writer.end_on_terminate(session.cancel_token()) {
         session.close();
         io.shutdown();
@@ -290,13 +290,25 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
             }
         }
         session.close();
+        if let Some(pool) = pool_ref
+            && _pool_guard.as_ref().is_some_and(|g| !g.is_discarded())
+            && !pool.config().reset_sql.is_empty()
+            && !pool.has_reset_fn()
+        {
+            pool.record_reset();
+        }
         if let Ok(mut io) = shared_io.try_borrow_mut() { io.shutdown(); }
         return Ok(());
     }
     let copy_handle = crate::copy::install(&mut session, &shared_io, shared.config.idle_poll);
     let row_sink = crate::row_sink::install(&mut session, &shared_io);
     let notice_io = shared_io.clone();
+    let suppress_notices = std::rc::Rc::new(std::cell::Cell::new(false));
+    let suppress_for_sink = std::rc::Rc::clone(&suppress_notices);
     session.set_notice_sink(Some(std::rc::Rc::new(move |notices: Vec<pgarbor::PgError>| {
+        if suppress_for_sink.get() {
+            return;
+        }
         // A broken connection shows up again when the statement's result is sent.
         if let Ok(mut io) = notice_io.try_borrow_mut() {
             let _ = crate::result_encode::send_notices(&mut io, &notices).and_then(|()| io.flush());
@@ -307,6 +319,11 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     );
     ctx.copy = Some(copy_handle);
     ctx.rows = Some(row_sink);
+    ctx.suppress_notices = Some(suppress_notices);
+    ctx.branch_id = resolved_branch_id;
+    if shared.config.branch_session_check.is_some() && resolved_branch_id.is_some() {
+        ctx.last_quota_commit_seq = shared.db.engine().container().commit_seq().0;
+    }
     if tx_pooling && let Some(pool) = pool_ref {
         ctx.pool_state = Some(crate::pool::ClientPoolState::new(pool.clone()));
     }
@@ -331,6 +348,13 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         }
     }
     session.close();
+    if let Some(pool) = pool_ref
+        && _pool_guard.as_ref().is_some_and(|g| !g.is_discarded())
+        && !pool.config().reset_sql.is_empty()
+        && !pool.has_reset_fn()
+    {
+        pool.record_reset();
+    }
     if let Ok(mut io) = shared_io.try_borrow_mut() { io.shutdown(); }
     Ok(())
 }
@@ -648,5 +672,57 @@ mod duplex_e2e {
         assert_eq!(snap.active, 0);
         assert_eq!(snap.idle, 1);
         assert!(snap.resets_total >= 6, "expected reset on each Idle ReadyForQuery, got {snap:?}");
+    }
+
+    #[test]
+    fn transaction_pool_resets_session_state_and_temp_tables_between_txns() {
+        let pool = crate::pool::ConnectionPool::new(
+            crate::pool::PoolConfig {
+                mode: crate::pool::PoolMode::Transaction,
+                max_backends: 1,
+                max_waiters: 4,
+                wait_timeout: std::time::Duration::from_secs(2),
+                reset_sql: crate::pool::DEFAULT_RESET_SQL.into(),
+            },
+            vec![crate::pool::PoolSlot { id: 0 }],
+        )
+        .expect("pool without fake reset hook");
+        let db = pgarbor::Database::in_memory().expect("db");
+        let mut cfg = crate::ServerConfig::loopback("main");
+        cfg.pool = Some(Arc::new(pool.clone()));
+        let shared = crate::shared::Shared::new(db, cfg);
+
+        let mut input = startup();
+        // Txn 1 mutates work_mem and creates a temp table.
+        query(&mut input, "BEGIN; SET work_mem = '128MB'; CREATE TEMP TABLE tmp_pool_leak(x int); COMMIT;");
+        // Txn 2 must observe reset work_mem and no leaked temp table.
+        query(&mut input, "SHOW work_mem");
+        query(&mut input, "SELECT * FROM tmp_pool_leak");
+        frame(&mut input, b'X', &[]);
+
+        let (stream, out) = crate::transport::scripted(input);
+        run_connection(&shared, stream).expect("run wire connection");
+        let bytes = out.lock().expect("out").clone();
+        let mut at = 0;
+        let mut frames = Vec::new();
+        while at < bytes.len() {
+            let tag = bytes[at];
+            let n = u32::from_be_bytes(bytes[at + 1..at + 5].try_into().expect("len")) as usize;
+            frames.push((tag, bytes[at + 5..at + 1 + n].to_vec()));
+            at += 1 + n;
+        }
+        let work_mem_rows = rows(&frames);
+        assert_eq!(work_mem_rows.len(), 1, "expected one SHOW work_mem row, got {frames:?}");
+        assert_ne!(
+            work_mem_rows[0][0].as_deref(),
+            Some("128MB"),
+            "work_mem leaked across transaction pool boundary"
+        );
+        assert!(
+            frames.iter().any(|(t, b)| *t == b'E' && b.windows(6).any(|w| w == b"C42P01")),
+            "expected 42P01 because tmp_pool_leak must be dropped by DISCARD ALL, got {frames:?}"
+        );
+        let snap = pool.stats().snapshot();
+        assert!(snap.resets_total >= 3, "expected real resets counted, got {snap:?}");
     }
 }

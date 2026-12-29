@@ -82,6 +82,37 @@ impl PidFile {
     }
 }
 
+/// RAII wrapper around [`PidFile`] removing the lock file on drop unless removed explicitly.
+pub struct PidFileGuard(Option<PidFile>);
+
+impl PidFileGuard {
+    pub fn create(db: &Path, listening: &Listening<'_>) -> Result<Self, CliError> {
+        Ok(Self(Some(PidFile::create(db, listening)?)))
+    }
+
+    pub fn ready(&self, listening: &Listening<'_>) -> Result<(), CliError> {
+        match self.0.as_ref() {
+            Some(pf) => pf.ready(listening),
+            None => Ok(()),
+        }
+    }
+
+    pub fn remove(mut self) -> Result<(), CliError> {
+        match self.0.take() {
+            Some(pf) => pf.remove(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        if let Some(pf) = self.0.take() {
+            let _ = pf.remove();
+        }
+    }
+}
+
 /// `CreateLockFile` on an existing file: it may be replaced unless it names another live process.
 fn check_stale(path: &Path, old: &str) -> Result<(), CliError> {
     let shown = path.display();

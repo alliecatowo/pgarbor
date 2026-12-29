@@ -2,9 +2,10 @@
 //! Runtime wiring helpers for `pgarbor serve`: pooler, branch disk-delta quotas, idle TTL
 //! sweeping, metrics/audit env parsing, and combined HBA+TLS config reload.
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pgarbor::reclaim_worker::{ReclaimWorker, ReclaimWorkerConfig};
 use pgarbor::Database;
@@ -127,7 +128,7 @@ pub(crate) fn audit_reload(
 /// Build the shared bounded [`ConnectionPool`] enforcing `PGARBOR_POOL_MODE`/`PGARBOR_POOL_SIZE`.
 pub(crate) fn build_connection_pool(cfg: &PoolConfig) -> CliResult<Arc<ConnectionPool<PoolSlot>>> {
     let slots = (0..cfg.max_backends).map(|id| PoolSlot { id }).collect();
-    ConnectionPool::new_with_reset(cfg.clone(), slots, Some(Arc::new(|_, _| Ok(()))))
+    ConnectionPool::new_with_reset(cfg.clone(), slots, None)
         .map(Arc::new)
         .map_err(|e| CliError::refused(e.to_string()))
 }
@@ -141,14 +142,16 @@ pub(crate) fn check_branch_quota(
     tracker: &BranchActivityTracker,
 ) -> Result<()> {
     let now = crate::humanize::now_unix_ms();
-    tracker.touch(&branch_id.to_hyphenated(), now);
+    let id_str = branch_id.to_hyphenated();
     if policy.max_delta_bytes.is_none() {
+        tracker.touch(&id_str, now);
         return Ok(());
     }
     let mgr = db.engine().branches();
     let rec = mgr.get(&BranchRef::Id(*branch_id))?;
     let protected = mgr.is_protected(branch_id)?;
     if protected || policy.is_exempt(&rec.name) {
+        tracker.touch(&id_str, now);
         return Ok(());
     }
     let (spaces, _) = mgr.space()?;
@@ -162,7 +165,9 @@ pub(crate) fn check_branch_quota(
         last_active_unix_ms: now,
         protected,
     };
-    check_quota(policy, &usage).map_err(|e| e.to_pg_error())
+    check_quota(policy, &usage).map_err(|e| e.to_pg_error())?;
+    tracker.touch(&id_str, now);
+    Ok(())
 }
 
 /// Build the session-time hook wired into `ServerConfig::branch_session_check`.
@@ -248,20 +253,23 @@ pub(crate) fn sweep_idle_branches(
 pub(crate) fn spawn_branch_sweep(
     db: &Database,
     handle: ServerHandle,
-    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
     tracker: BranchActivityTracker,
     quota: QuotaPolicy,
 ) -> Option<std::thread::JoinHandle<()>> {
     let sweep_db = db.clone();
+    let sweep_interval = quota
+        .idle_ttl
+        .map(|ttl| ttl.clamp(Duration::from_secs(1), Duration::from_secs(60)))
+        .unwrap_or(Duration::from_secs(60));
     std::thread::Builder::new()
         .name("pgarbor-branch-sweep".into())
         .spawn(move || {
-            let mut waited = 0u32;
-            while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                waited += 1;
-                if waited >= 1200 {
-                    waited = 0;
+            let mut next_sweep = Instant::now() + sweep_interval;
+            while !stop_flag.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(50));
+                if Instant::now() >= next_sweep {
+                    next_sweep = Instant::now() + sweep_interval;
                     let now = crate::humanize::now_unix_ms();
                     let _ = sweep_db.engine().branches().sweep_expired(now, |id| {
                         let active = handle.has_sessions_on_branch(&id.to_hyphenated());
@@ -329,34 +337,34 @@ pub(crate) fn parse_online_gc_env() -> CliResult<Option<ReclaimWorkerConfig>> {
 }
 
 /// Log configured pool/quota/TTL/GC options and start background sweep and optional reclaim worker.
-pub(crate) fn start_runtime_workers(
-    ctx: &mut Ctx,
+pub(crate) fn start_runtime_workers_with_log(
+    log: &mut dyn FnMut(&str),
     db: &Database,
     read_only: bool,
     branch: &str,
     handle: ServerHandle,
     limits: &ServePoolAndQuota,
     online_gc: Option<&ReclaimWorkerConfig>,
-) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, Option<std::thread::JoinHandle<()>>, Option<ReclaimWorker>) {
+) -> (Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>, Option<ReclaimWorker>) {
     if let Some(ref pool) = limits.pool {
-        ctx.info(&format!("pgarbor: pooler configured: mode={}, size={}", pool.mode, pool.max_backends));
+        log(&format!("pgarbor: pooler configured: mode={}, size={}", pool.mode, pool.max_backends));
     }
     if let Some(bytes) = limits.quota.max_delta_bytes {
-        ctx.info(&format!("pgarbor: branch disk-delta quota: {bytes} bytes"));
+        log(&format!("pgarbor: branch disk-delta quota: {bytes} bytes"));
     }
     if let Some(ttl) = limits.quota.idle_ttl {
-        ctx.info(&format!("pgarbor: branch idle TTL: {}s", ttl.as_secs()));
+        log(&format!("pgarbor: branch idle TTL: {}s", ttl.as_secs()));
         limits.activity_tracker.touch(branch, crate::humanize::now_unix_ms());
     }
-    let sweep_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sweep_stop = Arc::new(AtomicBool::new(false));
     let sweep_thread = (!read_only)
-        .then(|| spawn_branch_sweep(db, handle, std::sync::Arc::clone(&sweep_stop), limits.activity_tracker.clone(), limits.quota.clone()))
+        .then(|| spawn_branch_sweep(db, handle, Arc::clone(&sweep_stop), limits.activity_tracker.clone(), limits.quota.clone()))
         .flatten();
     let reclaim_worker = if !read_only {
         online_gc.and_then(|cfg| {
             match ReclaimWorker::start(db.clone(), cfg.clone()) {
                 Ok(w) if w.is_running() => {
-                    ctx.info(&format!(
+                    log(&format!(
                         "pgarbor: online reclaim GC enabled: window={}s, size={}MiB",
                         cfg.history_window_us / 1_000_000,
                         cfg.history_size_bytes / (1024 * 1024),
@@ -365,7 +373,7 @@ pub(crate) fn start_runtime_workers(
                 }
                 Ok(_) => None,
                 Err(e) => {
-                    ctx.info(&format!("pgarbor: warning: online reclaim GC disabled: {}", e.message));
+                    log(&format!("pgarbor: warning: online reclaim GC disabled: {}", e.message));
                     None
                 }
             }
@@ -376,6 +384,88 @@ pub(crate) fn start_runtime_workers(
     (sweep_stop, sweep_thread, reclaim_worker)
 }
 
+/// Log configured pool/quota/TTL/GC options and start background sweep and optional reclaim worker.
+pub(crate) fn start_runtime_workers(
+    ctx: &mut Ctx,
+    db: &Database,
+    read_only: bool,
+    branch: &str,
+    handle: ServerHandle,
+    limits: &ServePoolAndQuota,
+    online_gc: Option<&ReclaimWorkerConfig>,
+) -> (Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>, Option<ReclaimWorker>) {
+    start_runtime_workers_with_log(&mut |m| ctx.info(m), db, read_only, branch, handle, limits, online_gc)
+}
+
+/// Stop background reclaim worker and idle-branch sweep thread cleanly.
+pub(crate) fn stop_runtime_workers(
+    sweep_stop: &AtomicBool,
+    sweep_thread: Option<std::thread::JoinHandle<()>>,
+    reclaim_worker: Option<ReclaimWorker>,
+) {
+    if let Some(w) = reclaim_worker {
+        w.stop();
+    }
+    sweep_stop.store(true, Ordering::Release);
+    if let Some(t) = sweep_thread {
+        let _ = t.join();
+    }
+}
+
+/// Resolve an optional config file path relative to `data_dir`.
+pub(crate) fn resolve_optional_path(data_dir: &Path, raw: Option<&str>) -> Option<PathBuf> {
+    raw.filter(|s| !s.trim().is_empty()).map(|v| {
+        let p = Path::new(v);
+        if p.is_absolute() { p.to_path_buf() } else { data_dir.join(p) }
+    })
+}
+
+/// Load `pg_hba.conf`, attaching `pg_ident.conf` when provided.
+pub(crate) fn load_hba_with_optional_ident(
+    hba_path: &Path,
+    ident_path: Option<&Path>,
+) -> CliResult<pgarbor_wire::hba::Rules> {
+    match ident_path {
+        Some(ident) => pgarbor_wire::hba::Rules::load_with_ident(hba_path, ident),
+        None => pgarbor_wire::hba::Rules::load(hba_path),
+    }
+    .map_err(|e| CliError::refused(e.into_inner().message))
+}
+
+/// Reload HBA (with optional `ident_file`) and TLS config, recording audit events.
+pub(crate) fn reload_front_hba_and_tls(
+    hba_path: &Path,
+    ident_path: Option<&Path>,
+    cfg: &pgarbor_wire::ServerConfig,
+    audit_log: &Option<Arc<AuditLog>>,
+    branch: &str,
+    listen_label: &str,
+) -> CliResult<()> {
+    if cfg.hba.is_some() && hba_path.exists() {
+        match load_hba_with_optional_ident(hba_path, ident_path).and_then(|r| cfg.reload_hba(r).map_err(CliError::from)) {
+            Ok(()) => {
+                audit_reload(audit_log, branch, listen_label, "hba_reload", "ok");
+            }
+            Err(err) => {
+                audit_reload(audit_log, branch, listen_label, "hba_reload_failed", &err.message);
+                return Err(err);
+            }
+        }
+    }
+    if let Some(ref id) = cfg.tls_identity {
+        match id.reload() {
+            Ok(()) => {
+                audit_reload(audit_log, branch, listen_label, "tls_reload", "ok");
+            }
+            Err(err) => {
+                audit_reload(audit_log, branch, listen_label, "tls_reload_failed", &err.message);
+                return Err(CliError::refused(err.into_inner().message));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Register `db.on_config_reload` to reload HBA (with ident maps) and TLS together.
 pub(crate) fn install_config_reload_hook(
     db: &Database,
@@ -383,19 +473,45 @@ pub(crate) fn install_config_reload_hook(
     has_hba: bool,
     has_tls: bool,
 ) {
+    install_config_reload_hook_guarded(db, handle, has_hba, has_tls, None, None, String::new(), String::new());
+}
+
+/// Register `db.on_config_reload` with optional SIGHUP re-entrancy guard and audit logging.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn install_config_reload_hook_guarded(
+    db: &Database,
+    handle: ServerHandle,
+    has_hba: bool,
+    has_tls: bool,
+    skip_guard: Option<Arc<AtomicBool>>,
+    audit_log: Option<Arc<AuditLog>>,
+    branch: String,
+    listen_label: String,
+) {
     if !has_hba && !has_tls {
         return;
     }
     db.on_config_reload(move || {
+        if skip_guard.as_ref().is_some_and(|g| g.load(Ordering::Acquire)) {
+            return Ok(());
+        }
         let mut errors = Vec::new();
         if has_hba {
-            if let Err(err) = handle.reload_hba() {
-                errors.push(format!("hba: {}", err.message));
+            match handle.reload_hba() {
+                Ok(()) => audit_reload(&audit_log, &branch, &listen_label, "hba_reload", "ok"),
+                Err(err) => {
+                    audit_reload(&audit_log, &branch, &listen_label, "hba_reload_failed", &err.message);
+                    errors.push(format!("hba: {}", err.message));
+                }
             }
         }
         if has_tls {
-            if let Err(err) = handle.reload_tls() {
-                errors.push(format!("tls: {}", err.message));
+            match handle.reload_tls() {
+                Ok(()) => audit_reload(&audit_log, &branch, &listen_label, "tls_reload", "ok"),
+                Err(err) => {
+                    audit_reload(&audit_log, &branch, &listen_label, "tls_reload_failed", &err.message);
+                    errors.push(format!("tls: {}", err.message));
+                }
             }
         }
         if errors.is_empty() {
