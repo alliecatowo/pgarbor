@@ -21,9 +21,131 @@ use pgarbor_common::{PgError, SqlState};
 use std::path::Path;
 
 use pgarbor::Database;
-use pgarbor_storage::{Container, VerifyLevel};
+use pgarbor_storage::{Container, EncryptionKey, VerifyLevel, ENCRYPTION_KEY_LEN};
 
 use crate::ctx::{CliError, CliResult};
+
+const AT_REST_PASSPHRASE_SALT: &[u8] = b"pgarbor-at-rest-v1";
+
+std::thread_local! {
+    static ACTIVE_ENCRYPTION_KEY: std::cell::RefCell<Option<EncryptionKey>> = const { std::cell::RefCell::new(None) };
+}
+
+/// RAII guard that restores the previous thread-local encryption key on drop.
+pub struct ActiveKeyGuard {
+    prev: Option<EncryptionKey>,
+}
+
+impl Drop for ActiveKeyGuard {
+    fn drop(&mut self) {
+        ACTIVE_ENCRYPTION_KEY.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+/// Install `key` as the active encryption key for the current thread until the returned guard drops.
+pub fn enter_encryption_key(key: Option<EncryptionKey>) -> ActiveKeyGuard {
+    let prev = ACTIVE_ENCRYPTION_KEY.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), key));
+    ActiveKeyGuard { prev }
+}
+
+/// Clone the currently active thread-local encryption key, if any.
+pub fn active_encryption_key() -> Option<EncryptionKey> {
+    ACTIVE_ENCRYPTION_KEY.with(|cell| cell.borrow().clone())
+}
+
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid, exclusively borrowed, aligned pointer to one `u8`.
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn parse_key_hex(hex: &str, source_desc: &str) -> CliResult<EncryptionKey> {
+    if hex.len() != ENCRYPTION_KEY_LEN * 2 {
+        return Err(CliError::usage(format!(
+            "{source_desc}: hex encryption key must be exactly {} hex characters",
+            ENCRYPTION_KEY_LEN * 2
+        )));
+    }
+    let mut raw = [0u8; ENCRYPTION_KEY_LEN];
+    let bytes = hex.as_bytes();
+    for (i, dst) in raw.iter_mut().enumerate() {
+        let hi = (bytes[i * 2] as char).to_digit(16);
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16);
+        match (hi, lo) {
+            (Some(h), Some(l)) => *dst = ((h << 4) | l) as u8,
+            _ => {
+                zeroize_bytes(&mut raw);
+                return Err(CliError::usage(format!(
+                    "{source_desc}: invalid hexadecimal character in encryption key"
+                )));
+            }
+        }
+    }
+    let key = EncryptionKey::from_raw(raw);
+    zeroize_bytes(&mut raw);
+    Ok(key)
+}
+
+fn parse_key_text(text: &str, source_desc: &str) -> CliResult<EncryptionKey> {
+    let trimmed_nl = text.trim_end_matches(&['\r', '\n'][..]);
+    if let Some(secret) = trimmed_nl.strip_prefix("passphrase:") {
+        if secret.is_empty() {
+            return Err(CliError::usage(format!(
+                "{source_desc}: passphrase after 'passphrase:' must not be empty"
+            )));
+        }
+        return EncryptionKey::from_passphrase_default(secret.as_bytes(), AT_REST_PASSPHRASE_SALT)
+            .map_err(|e| CliError::usage(format!("{source_desc}: {e}")));
+    }
+    let hex = trimmed_nl.trim();
+    let hex = hex.strip_prefix("hex:").unwrap_or(hex);
+    parse_key_hex(hex, source_desc)
+}
+
+/// Load a 256-bit encryption key from `--key-env` or `--key-file`.
+pub fn load_encryption_key(key_env: Option<&str>, key_file: Option<&Path>) -> CliResult<Option<EncryptionKey>> {
+    match (key_env, key_file) {
+        (Some(_), Some(_)) => Err(CliError::usage("cannot specify both --key-env and --key-file")),
+        (None, None) => Ok(None),
+        (Some(var_name), None) => {
+            let value = std::env::var(var_name).map_err(|e| {
+                CliError::usage(format!("could not read encryption key from environment variable \"{var_name}\": {e}"))
+            })?;
+            let desc = format!("environment variable \"{var_name}\"");
+            let result = parse_key_text(&value, &desc);
+            let mut raw_bytes = value.into_bytes();
+            zeroize_bytes(&mut raw_bytes);
+            result.map(Some)
+        }
+        (None, Some(path)) => {
+            let mut bytes = std::fs::read(path)
+                .map_err(|e| CliError::io(&format!("could not read key file \"{}\"", path.display()), &e))?;
+            if bytes.len() == ENCRYPTION_KEY_LEN {
+                let mut raw = [0u8; ENCRYPTION_KEY_LEN];
+                raw.copy_from_slice(&bytes);
+                zeroize_bytes(&mut bytes);
+                let key = EncryptionKey::from_raw(raw);
+                zeroize_bytes(&mut raw);
+                return Ok(Some(key));
+            }
+            let desc = format!("key file \"{}\"", path.display());
+            let result = match std::str::from_utf8(&bytes) {
+                Ok(text) => parse_key_text(text, &desc),
+                Err(_) => Err(CliError::usage(format!(
+                    "{desc}: expected {ENCRYPTION_KEY_LEN} raw bytes, 64 hex chars (optional 'hex:'), or 'passphrase:<text>'"
+                ))),
+            };
+            zeroize_bytes(&mut bytes);
+            result.map(Some)
+        }
+    }
+}
 
 /// How to open.
 // CONTRACT
@@ -63,6 +185,7 @@ pub fn open_database(path: &Path, spec: &OpenSpec) -> CliResult<Database> {
         initial_branch: spec.initial_branch.clone(),
         max_prepared_transactions: spec.max_prepared_transactions,
         settings: spec.settings.clone(),
+        encryption_key: active_encryption_key(),
         ..pgarbor::OpenOptions::default()
     };
     let result = if spec.create {
@@ -80,7 +203,21 @@ pub fn open_container_readonly(path: &Path, verify: VerifyLevel) -> CliResult<Co
         verify,
         ..pgarbor_storage::container::options::OpenOptions::default()
     };
-    Container::open(path, &opts).map_err(|err| cli_open_error(path, err))
+    let res = if let Some(key) = active_encryption_key() {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let vfs = std::sync::Arc::new(pgarbor_storage::EncryptedVfs::new(pgarbor_storage::OsVfs, key));
+            Container::open_with(vfs, path, &opts)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = key;
+            Container::open(path, &opts)
+        }
+    } else {
+        Container::open(path, &opts)
+    };
+    res.map_err(|err| cli_open_error(path, err))
 }
 
 /// Fail with exit 5 when `path` does not exist.
@@ -184,5 +321,123 @@ mod tests {
         let err = open_container_readonly(&path, VerifyLevel::Roots).expect_err("garbage must fail");
         assert_eq!(err.exit, crate::exit::Exit::CORRUPT);
         assert!(err.message.contains("not a PGArbor database") || err.message.contains("corrupt"));
+    }
+
+    #[derive(Clone, Default)]
+    struct TestBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl TestBuf {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().expect("lock")).into_owned()
+        }
+    }
+
+    impl std::io::Write for TestBuf {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run_cli(args: &[&str]) -> (crate::exit::Exit, String, String) {
+        let out = TestBuf::default();
+        let err = TestBuf::default();
+        let out_c = out.clone();
+        let err_c = err.clone();
+        let exit = crate::run_with(args.iter().copied(), |cli| {
+            crate::ctx::Ctx::with_sinks(cli.json, Box::new(out_c), Box::new(err_c))
+        });
+        (exit, out.text(), err.text())
+    }
+
+    #[test]
+    fn key_loading_rejects_both_flags_and_parses_formats() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let raw_path = dir.path().join("raw.key");
+        let hex_path = dir.path().join("hex.key");
+        let pp_path = dir.path().join("pp.key");
+        std::fs::write(&raw_path, [0x42u8; 32]).expect("write raw");
+        std::fs::write(&hex_path, format!("hex:{}\n", "42".repeat(32))).expect("write hex");
+        std::fs::write(&pp_path, "passphrase:correct horse battery staple\n").expect("write pp");
+
+        let k_raw = load_encryption_key(None, Some(&raw_path)).expect("load raw").expect("some");
+        let k_hex = load_encryption_key(None, Some(&hex_path)).expect("load hex").expect("some");
+        assert_eq!(k_raw.as_bytes(), k_hex.as_bytes());
+
+        let k_pp = load_encryption_key(None, Some(&pp_path)).expect("load pp").expect("some");
+        assert_ne!(k_pp.as_bytes(), k_raw.as_bytes());
+
+        let err = load_encryption_key(Some("IGNORED_VAR"), Some(&raw_path)).expect_err("both flags");
+        assert_eq!(err.exit, crate::exit::Exit::USAGE);
+    }
+
+    #[test]
+    fn cli_encrypt_exec_compact_doctor_and_fail_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("secret.pga");
+        let key_file = dir.path().join("master.key");
+        let wrong_key_file = dir.path().join("wrong.key");
+        std::fs::write(&key_file, format!("{}\n", "ab".repeat(32))).expect("write key");
+        std::fs::write(&wrong_key_file, format!("{}\n", "cd".repeat(32))).expect("write wrong key");
+
+        let db_s = db.to_str().expect("utf8");
+        let key_s = key_file.to_str().expect("utf8");
+        let wrong_s = wrong_key_file.to_str().expect("utf8");
+        let secret = "PGARBOR_CLI_SECRET_MARKER_XYZ123";
+
+        // init --encrypt without key fails with usage exit code 64.
+        let (e, _, err) = run_cli(&["pgarbor", "init", "--encrypt", db_s]);
+        assert_eq!(e, crate::exit::Exit::USAGE, "{err}");
+
+        // init --encrypt with --key-file succeeds.
+        let (e, _, err) = run_cli(&["pgarbor", "init", "--encrypt", "--key-file", key_s, db_s]);
+        assert_eq!(e, crate::exit::Exit::OK, "{err}");
+
+        // exec insert & select.
+        let sql = format!("CREATE TABLE notes(id int primary key, body text); INSERT INTO notes VALUES (1, '{secret}');");
+        let (e, _, err) = run_cli(&["pgarbor", "exec", "--key-file", key_s, db_s, "-c", &sql]);
+        assert_eq!(e, crate::exit::Exit::OK, "{err}");
+
+        let (e, out, err) = run_cli(&["pgarbor", "exec", "--key-file", key_s, db_s, "-c", "SELECT body FROM notes"]);
+        assert_eq!(e, crate::exit::Exit::OK, "{err}");
+        assert!(out.contains(secret), "{out}");
+
+        // Raw file leaks zero plaintext.
+        let raw = std::fs::read(&db).expect("read raw");
+        assert!(
+            !raw.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "raw encrypted .pga leaked plaintext"
+        );
+
+        // exec without key fails closed and leaves bytes untouched.
+        let (e, _, err) = run_cli(&["pgarbor", "exec", db_s, "-c", "SELECT 1"]);
+        assert_eq!(e, crate::exit::Exit::CORRUPT, "{err}");
+        assert!(err.contains("encrypted"), "{err}");
+        assert_eq!(std::fs::read(&db).expect("raw after no-key"), raw);
+
+        // exec with wrong key fails closed.
+        let (e, _, err) = run_cli(&["pgarbor", "exec", "--key-file", wrong_s, db_s, "-c", "SELECT body FROM notes"]);
+        assert_ne!(e, crate::exit::Exit::OK, "wrong key must fail: {err}");
+
+        // compact --key-file succeeds and preserves encryption.
+        let (e, _, err) = run_cli(&["pgarbor", "compact", "--key-file", key_s, db_s]);
+        assert_eq!(e, crate::exit::Exit::OK, "{err}");
+        let compacted = std::fs::read(&db).expect("read compacted");
+        assert!(
+            !compacted.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "compacted .pga leaked plaintext"
+        );
+
+        // doctor --key-file succeeds.
+        let (e, out, err) = run_cli(&["pgarbor", "doctor", "--key-file", key_s, db_s]);
+        assert_eq!(e, crate::exit::Exit::OK, "stdout={out} stderr={err}");
+
+        // Verify data still readable after compact.
+        let (e, out, err) = run_cli(&["pgarbor", "exec", "--key-file", key_s, db_s, "-c", "SELECT body FROM notes"]);
+        assert_eq!(e, crate::exit::Exit::OK, "{err}");
+        assert!(out.contains(secret), "{out}");
     }
 }

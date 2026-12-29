@@ -290,22 +290,76 @@ fn ripemd_f(round: usize, x: u32, y: u32, z: u32) -> u32 {
     }
 }
 
-pub(super) fn ripemd160(data: &[u8]) -> Vec<u8> {
-    let mut h: [u32; 5] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0];
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity((data.len() + 9 + 63) & !63);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
+pub(super) struct Ripemd160 {
+    h: [u32; 5],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
 
-    let mut x = [0u32; 16];
-    for block in msg.chunks_exact(64) {
+impl Ripemd160 {
+    pub(super) fn new() -> Self {
+        Self {
+            h: [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476, 0xc3d2_e1f0],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub(super) fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = data.len().min(64 - self.buf_len);
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(64);
+        for chunk in &mut chunks {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(chunk);
+            self.compress(&block);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
+        }
+    }
+
+    pub(super) fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_le_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        let mut out = [0u8; 20];
+        for (i, w) in self.h.iter().enumerate() {
+            out[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut x = [0u32; 16];
         for (i, w) in block.chunks_exact(4).enumerate() {
             x[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
         }
+        let h = &mut self.h;
         let (mut al, mut bl, mut cl, mut dl, mut el) = (h[0], h[1], h[2], h[3], h[4]);
         let (mut ar, mut br, mut cr, mut dr, mut er) = (h[0], h[1], h[2], h[3], h[4]);
         for j in 0..80 {
@@ -341,11 +395,12 @@ pub(super) fn ripemd160(data: &[u8]) -> Vec<u8> {
         h[4] = h[0].wrapping_add(bl).wrapping_add(cr);
         h[0] = t;
     }
-    let mut out = Vec::with_capacity(20);
-    for w in h {
-        out.extend_from_slice(&w.to_le_bytes());
-    }
-    out
+}
+
+pub(super) fn ripemd160(data: &[u8]) -> Vec<u8> {
+    let mut hasher = Ripemd160::new();
+    hasher.update(data);
+    hasher.finalize().to_vec()
 }
 
 // ---------------------------------------------------------------------------
@@ -464,6 +519,26 @@ mod tests {
         for (alg, want) in cases {
             let h = Hash::find(alg).unwrap();
             assert_eq!(hex(&h.hmac(b"key", b"abc").unwrap()), want, "hmac {alg}");
+        }
+    }
+
+    #[test]
+    fn ripemd160_streaming_matches_oneshot() {
+        assert_eq!(hex(&ripemd160(b"")), "9c1185a5c5e9fc54612808977ee8f548b2258d31");
+        assert_eq!(
+            hex(&ripemd160(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "12a053384a9c0c88e405a06c27dcf49ada62eb2b"
+        );
+        for len in [0usize, 1, 54, 55, 56, 57, 63, 64, 65, 119, 120, 127, 128, 129, 300] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 13) as u8).collect();
+            let want = ripemd160(&data);
+            for chunk_size in [1usize, 3, 7, 16, 63, 64, 65] {
+                let mut h = Ripemd160::new();
+                for chunk in data.chunks(chunk_size) {
+                    h.update(chunk);
+                }
+                assert_eq!(h.finalize().as_slice(), want.as_slice(), "len={len} chunk={chunk_size}");
+            }
         }
     }
 }

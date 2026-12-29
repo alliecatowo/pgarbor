@@ -10,6 +10,9 @@ These targets work immediately using the built-in `GITHUB_TOKEN` (`packages: wri
 - **GitHub Packages npm**: `@alliecatowo/pgarbor` and `@alliecatowo/pgarbor-wasm`
 - **GitHub prerelease assets** (CLI tarballs, Node tarballs, Python wheels, Go module tag, Docker archive) via [`.github/workflows/prerelease.yml`](../.github/workflows/prerelease.yml)
 - **Homebrew formula artifact**: rendered `pgarbor.rb` from [`packaging/homebrew/pgarbor.rb.tmpl`](../packaging/homebrew/pgarbor.rb.tmpl)
+- **Verified installers & CI actions (Wave 32)**: [`packaging/install.sh`](../packaging/install.sh) (POSIX) and [`packaging/install.ps1`](../packaging/install.ps1) (Windows) with SHA256SUMS verification, composite actions [`.github/actions/setup-pgarbor`](../.github/actions/setup-pgarbor) and [`.github/actions/migration-review`](../.github/actions/migration-review), and `pgarbor bundle` OCI `.pga` archive manifests (`oras` push/pull helpers).
+
+The current `packaging/VERSION` is `0.1.0-pre-alpha.5`. The zero-dependency VS Code / Cursor / Windsurf extension under [`editors/vscode/`](../editors/vscode/) is tested in-repo (`9/9` live `node --test`) and not yet published to the VS Code Marketplace.
 
 The scoped Node package targets Linux x64. The WASM package ships an ES module with TypeScript declarations and a WebAssembly binary. The workflow installs the packed tarballs in a fresh directory, checks the PostgreSQL notice and runs SQL through both clients before publishing the same archives. Prereleases use the `next` dist-tag. To publish only these packages without replacing an existing container tag, run `mise exec -- gh workflow run publish.yml -f publish_github_npm=true -f dry_run=false`.
 
@@ -124,8 +127,11 @@ Run these local checks before dispatching `publish.yml`:
 python3 scripts/check_publish_readiness.py --self-test
 python3 scripts/check_publish_readiness.py
 python3 scripts/check_publish_readiness.py --print-crate-order
+python3 packaging/native.py --self-test
 python3 packaging/npm-ghpkg.py --self-test
 ```
+
+On the development checkout, `scripts/check_publish_readiness.py` reports `0` errors and `3` expected pre-release warnings (`pgarbor` optional dep on `publish = false` `pgarbor-regress`, Node `"private": true`, and Python `"Private :: Do Not Upload"`).
 
 Use the package task to run strict crate validation on the staged release. Running the checker directly with `--strict-crates` against the development checkout also reports its private regression dependency.
 

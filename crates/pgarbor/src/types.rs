@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 pub use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
-pub use pgarbor_storage::{MemVfs, SyncMode, VerifyLevel, Vfs};
+pub use pgarbor_storage::{EncryptionKey, MemVfs, SyncMode, VerifyLevel, Vfs};
 #[cfg(not(target_arch = "wasm32"))]
 pub use pgarbor_storage::OsVfs;
 pub use pgarbor_types::{Datum, TypeId};
@@ -227,6 +227,8 @@ pub struct OpenOptions {
     /// Server settings given at start, as PostgreSQL's `-c name=value`. They outrank what `ALTER SYSTEM`
     /// stored.
     pub settings: Vec<(String, String)>,
+    /// Optional 256-bit master key for per-page encryption at rest (`EncryptedVfs`).
+    pub encryption_key: Option<pgarbor_storage::EncryptionKey>,
 }
 
 impl Default for OpenOptions {
@@ -242,6 +244,7 @@ impl Default for OpenOptions {
             max_sessions: 100,
             max_prepared_transactions: 0,
             settings: Vec::new(),
+            encryption_key: None,
         }
     }
 }
@@ -263,8 +266,26 @@ impl OpenOptions {
                 _ => {}
             }
         }
+        let vfs: Option<Arc<dyn Vfs>> = if let Some(key) = &self.encryption_key {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let base: Arc<dyn Vfs> = self
+                    .vfs
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(pgarbor_storage::OsVfs));
+                Some(Arc::new(pgarbor_storage::EncryptedVfs::new(base, key.clone())))
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                self.vfs
+                    .clone()
+                    .map(|base| Arc::new(pgarbor_storage::EncryptedVfs::new(base, key.clone())) as Arc<dyn Vfs>)
+            }
+        } else {
+            self.vfs.clone()
+        };
         pgarbor_core::EngineOptions {
-            vfs: self.vfs.clone(),
+            vfs,
             sync,
             cache_pages: self.cache_pages,
             read_only: self.read_only,
@@ -419,5 +440,95 @@ mod tests {
         assert_eq!(o.to_engine_options().sync, SyncMode::Off);
         o.settings.push(("FSYNC".into(), "on".into()));
         assert_eq!(o.to_engine_options().sync, SyncMode::Full);
+    }
+
+    #[test]
+    fn encrypted_database_sql_roundtrip_and_compact() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("enc.pga");
+        let key = EncryptionKey::from_raw([0xABu8; 32]);
+        let secret = "PGARBOR_EMBEDDED_TOP_SECRET_VALUE_778899";
+
+        let opts = OpenOptions {
+            sync: SyncMode::Off,
+            encryption_key: Some(key.clone()),
+            ..OpenOptions::default()
+        };
+        let db = crate::Database::create(&path, opts).expect("create encrypted");
+        let mut s = db.session("main", SessionOptions::default()).expect("session");
+        s.simple_query(&format!(
+            "CREATE TABLE secrets (id int primary key, body text); \
+             INSERT INTO secrets VALUES (1, '{secret}');"
+        ))
+        .expect("insert");
+        drop(s);
+        db.close().expect("close");
+        drop(db);
+
+        let raw = std::fs::read(&path).expect("read raw");
+        assert!(
+            !raw.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "raw .pga leaked plaintext secret"
+        );
+        assert!(
+            !raw.windows(b"secrets".len()).any(|w| w == b"secrets"),
+            "raw .pga leaked table name"
+        );
+
+        // Reopen without key fails closed and preserves raw bytes verbatim.
+        let err = crate::Database::open(&path, OpenOptions { sync: SyncMode::Off, ..OpenOptions::default() })
+            .expect_err("plain open must fail");
+        assert_eq!(err.sqlstate.code(), "XX001");
+        assert_eq!(std::fs::read(&path).expect("raw after reject"), raw);
+
+        // Reopen with key, read rows, compact, and verify encryption is preserved.
+        let reopened = crate::Database::open(
+            &path,
+            OpenOptions {
+                sync: SyncMode::Off,
+                encryption_key: Some(key.clone()),
+                ..OpenOptions::default()
+            },
+        )
+        .expect("reopen encrypted");
+        let mut s2 = reopened.session("main", SessionOptions::default()).expect("session2");
+        let out = s2
+            .simple_query("SELECT id, body FROM secrets")
+            .expect("select");
+        let rows = out[0].result.rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][1], Datum::Text(secret.to_string()));
+        drop(s2);
+
+        reopened.compact().expect("compact encrypted");
+        reopened.close().expect("close after compact");
+        drop(reopened);
+
+        let compacted_raw = std::fs::read(&path).expect("read compacted raw");
+        assert!(
+            !compacted_raw.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "compacted .pga leaked plaintext secret"
+        );
+        assert_eq!(
+            crate::Database::open(&path, OpenOptions { sync: SyncMode::Off, ..OpenOptions::default() })
+                .expect_err("plain open after compact must fail")
+                .sqlstate
+                .code(),
+            "XX001"
+        );
+        let after_compact = crate::Database::open(
+            &path,
+            OpenOptions {
+                sync: SyncMode::Off,
+                encryption_key: Some(key),
+                ..OpenOptions::default()
+            },
+        )
+        .expect("reopen after compact");
+        let mut s3 = after_compact.session("main", SessionOptions::default()).expect("session3");
+        let out3 = s3.simple_query("SELECT body FROM secrets WHERE id = 1").expect("select3");
+        assert_eq!(out3[0].result.rows()[0][0], Datum::Text(secret.to_string()));
+        drop(s3);
+        after_compact.close().expect("final close");
     }
 }

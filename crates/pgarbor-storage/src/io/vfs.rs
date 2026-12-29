@@ -59,6 +59,48 @@ pub trait Vfs: Send + Sync + fmt::Debug {
         None
     }
     fn sync_dir(&self, dir: &Path) -> io::Result<()>;
+    /// Whether this VFS transparently encrypts data pages at rest.
+    fn is_encrypted(&self) -> bool {
+        false
+    }
+}
+
+impl<V: Vfs + ?Sized> Vfs for std::sync::Arc<V> {
+    fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Box<dyn FileIo>> {
+        (**self).open(path, mode)
+    }
+
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        (**self).exists(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        (**self).rename(from, to)
+    }
+
+    fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()> {
+        (**self).rename_noreplace(from, to)
+    }
+
+    fn is_current_file(&self, path: &Path, file: &dyn FileIo) -> io::Result<bool> {
+        (**self).is_current_file(path, file)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        (**self).remove_file(path)
+    }
+
+    fn host_path(&self, path: &Path) -> Option<PathBuf> {
+        (**self).host_path(path)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        (**self).sync_dir(dir)
+    }
+
+    fn is_encrypted(&self) -> bool {
+        (**self).is_encrypted()
+    }
 }
 
 // CONTRACT

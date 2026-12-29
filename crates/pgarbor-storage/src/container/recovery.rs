@@ -170,6 +170,20 @@ pub(crate) fn recover(vfs: &dyn Vfs, path: &Path, opts: &OpenOptions) -> Result<
 
     let slots = read_slots(file.as_ref(), path)?;
     let mut choice = choose_slot(path, &slots)?;
+    let file_encrypted = (choice.superblock.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0;
+    if file_encrypted && !vfs.is_encrypted() {
+        return Err(error::corrupt(format!(
+            "database file \"{}\" is encrypted; supply an encryption key to open it",
+            path.display()
+        ))
+        .with_hint("Pass --key-env or --key-file (or OpenOptions::encryption_key)."));
+    }
+    if !file_encrypted && vfs.is_encrypted() {
+        return Err(error::corrupt(format!(
+            "database file \"{}\" is not encrypted; open it without an encryption key",
+            path.display()
+        )));
+    }
     let file_len = file.len().map_err(|e| error::read_failed(path, &e))?;
 
     let mut fell_back = false;
@@ -502,6 +516,45 @@ mod tests {
         let err = recover(&vfs, p(), &oopts()).unwrap_err();
         assert_eq!(err.sqlstate.code(), "XX001");
         assert!(err.message.contains("could not find a valid superblock"));
+    }
+
+    #[test]
+    fn encrypted_file_opened_without_key_fails_closed_and_preserves_bytes() {
+        use crate::container::handle::Container;
+        use crate::io::{EncryptedVfs, EncryptionKey};
+        use std::sync::Arc;
+
+        let mem = MemVfs::new();
+        let key = EncryptionKey::from_raw([0x9Au8; 32]);
+        let enc_vfs = Arc::new(EncryptedVfs::new(mem.clone(), key));
+        let c = Container::create_with(enc_vfs, p(), &copts()).unwrap();
+        let mut w = c.begin_write().unwrap();
+        let nd = w.put(w.directory_root(), b"k", b"secret-value").unwrap().root;
+        w.set_directory_root(nd);
+        w.commit().unwrap();
+        c.close().unwrap();
+
+        let raw_before = mem.read_bytes(p()).unwrap();
+        // Plain writable open must fail closed with XX001 and must NOT truncate trailing MAC bytes.
+        let err = recover(&mem, p(), &oopts()).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "XX001");
+        assert!(err.message.contains("is encrypted"), "unexpected message: {}", err.message);
+        assert_eq!(mem.read_bytes(p()).unwrap(), raw_before);
+    }
+
+    #[test]
+    fn plain_file_opened_with_key_fails_closed() {
+        use crate::io::{EncryptedVfs, EncryptionKey};
+
+        let mem = MemVfs::new();
+        drop(initialize(&mem, p(), &copts()).unwrap());
+        let raw_before = mem.read_bytes(p()).unwrap();
+        let key = EncryptionKey::from_raw([0x4Du8; 32]);
+        let enc_vfs = EncryptedVfs::new(mem.clone(), key);
+        let err = recover(&enc_vfs, p(), &oopts()).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "XX001");
+        assert!(err.message.contains("is not encrypted"), "unexpected message: {}", err.message);
+        assert_eq!(mem.read_bytes(p()).unwrap(), raw_before);
     }
 }
 

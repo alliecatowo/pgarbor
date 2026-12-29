@@ -98,3 +98,74 @@ hostnossl all all all reject
 
     server.shutdown().expect("shutdown");
 }
+
+#[test]
+fn sql_pg_reload_conf_triggers_live_hba_reload() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hba_path = dir.path().join("pg_hba.conf");
+    std::fs::write(
+        &hba_path,
+        "\
+hostnossl postgres alice 127.0.0.1/32 trust
+hostnossl all all all reject
+",
+    )
+    .expect("write initial hba");
+
+    let db = Database::in_memory().expect("db");
+    {
+        let mut s = db.session("main", Default::default()).expect("seed session");
+        s.simple_query("CREATE ROLE alice SUPERUSER LOGIN; CREATE ROLE bob LOGIN;")
+            .expect("create roles");
+        s.close();
+    }
+
+    let rules_v1 = Rules::load(&hba_path).expect("load hba v1");
+    let cfg = ServerConfig::loopback("main").with_hba(rules_v1);
+    let server = Server::start(db.clone(), cfg).expect("start server");
+    let handle = server.handle();
+    db.on_config_reload(move || handle.reload_hba());
+    let addr = server.tcp_addr().expect("tcp addr");
+
+    let mut alice_existing =
+        WireClient::connect_tcp(addr, "alice", "postgres", None).expect("alice allowed initially");
+    expect_rejected(addr, "bob", "bob rejected initially");
+
+    // Modify HBA file on disk and trigger reload via SQL SELECT pg_reload_conf().
+    std::fs::write(
+        &hba_path,
+        "\
+hostnossl postgres bob 127.0.0.1/32 trust
+hostnossl all all all reject
+",
+    )
+    .expect("write hba v2");
+    let reload = alice_existing
+        .simple_query("SELECT pg_reload_conf()")
+        .expect("pg_reload_conf round-trip");
+    assert!(reload.error.is_none(), "unexpected error: {:?}", reload.error);
+
+    // Updated HBA rules take effect immediately on the next connection.
+    let mut bob = WireClient::connect_tcp(addr, "bob", "postgres", None)
+        .expect("bob allowed after SELECT pg_reload_conf()");
+    assert!(bob.simple_query("SELECT 1").expect("bob query").error.is_none());
+    expect_rejected(addr, "alice", "alice denied after SELECT pg_reload_conf()");
+
+    // Existing session stays connected.
+    assert!(alice_existing.simple_query("SELECT 2").expect("existing session").error.is_none());
+
+    // Malformed HBA file makes pg_reload_conf() fail without clobbering active rules.
+    std::fs::write(&hba_path, "hostnossl postgres all 999.0.0.0/8 trust\n")
+        .expect("write malformed hba");
+    let bad_reload = alice_existing
+        .simple_query("SELECT pg_reload_conf()")
+        .expect("bad pg_reload_conf round-trip");
+    assert!(bad_reload.error.is_some(), "expected error on malformed pg_hba.conf");
+    let mut bob2 = WireClient::connect_tcp(addr, "bob", "postgres", None)
+        .expect("bob still allowed after failed SQL reload");
+    assert!(bob2.simple_query("SELECT 3").expect("bob2 query").error.is_none());
+    expect_rejected(addr, "alice", "alice still denied after failed SQL reload");
+
+    server.shutdown().expect("shutdown");
+    db.close().expect("close db");
+}

@@ -135,6 +135,14 @@ where
         }
     };
     let mut ctx = ctx_factory(&cli);
+    let key = match open::load_encryption_key(cli.key_env.as_deref(), cli.key_file.as_deref()) {
+        Ok(k) => k,
+        Err(err) => {
+            err.render(&mut ctx);
+            return err.exit;
+        }
+    };
+    let _key_guard = open::enter_encryption_key(key);
     match dispatch::dispatch(&mut ctx, &cli) {
         Ok(exit) => exit,
         Err(err) => {

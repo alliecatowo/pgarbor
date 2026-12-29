@@ -62,6 +62,10 @@ pub trait FileIo: Send + Sync + fmt::Debug {
     }
     fn try_lock(&self, mode: LockMode) -> io::Result<()>;
     fn unlock(&self) -> io::Result<()>;
+    /// Pre-seed cryptographic identity before data pages are written prior to the superblock.
+    fn set_crypto_identity(&self, _db_uuid: pgarbor_common::DatabaseUuid, _page_size: u32) -> io::Result<()> {
+        Ok(())
+    }
 
     /// Read exactly `buf.len()` bytes or fail with `ErrorKind::UnexpectedEof`.
     /// Retries `ErrorKind::Interrupted`.
