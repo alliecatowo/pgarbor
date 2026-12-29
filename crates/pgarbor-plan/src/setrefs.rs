@@ -1165,18 +1165,17 @@ fn elide_identity_project(node: &mut PlanNode) {
     if !is_identity_project(node) {
         return;
     }
-    let placeholder = PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new());
-    let old = std::mem::replace(node, placeholder);
-    let PlanNode { kind, out, est, props, vars, ordering, level } = old;
+    let old = std::mem::replace(node, PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new()));
+    let PlanNode { kind, out, est, props, vars, ordering, level, hints } = old;
     match kind {
         NodeKind::Project(p) => {
             let ProjectNode { mut input, .. } = *p;
-            input.out = out;
-            input.est = est;
+            input.out = out; input.est = est;
+            hints.merge_into(&mut input.hints);
             *node = input;
         }
         other => {
-            *node = PlanNode { kind: other, out, est, props, vars, ordering, level };
+            *node = PlanNode { kind: other, out, est, props, vars, ordering, level, hints };
         }
     }
 }

@@ -3871,14 +3871,6 @@ fn ann_shown(
             props.extend(hash_output(st, &h.inner, scope, pend.dml_cols.is_some() || pend.merge_cols.is_some() || inner_is_join)?);
         }
     }
-    // Preserve internal planner-to-parallelize marker props across EXPLAIN annotation.
-    for p in node.props.iter() {
-        if matches!(p.key.as_str(), crate::parallel::DEFERRED_GATHER_PROP | crate::parallel::PLANNER_HANDLED_PROP | crate::parallel::FULL_PART_AGG_PROP)
-            && !props.iter().any(|existing| existing.key == p.key)
-        {
-            props.push(p.clone());
-        }
-    }
     node.props = props;
     ann_owned_subplans(st, node, &under, outer, visited)?;
     let computed = |v: &BoundExpr| match &node.kind {
@@ -5763,13 +5755,12 @@ mod tests {
         let mut st = PlannerState::new(&ctx);
         st.enter_level(vec![("t".to_string(), vec!["a".to_string()])]);
         let mut node = seq("t", "t");
-        for k in [crate::parallel::FULL_PART_AGG_PROP, crate::parallel::DEFERRED_GATHER_PROP, crate::parallel::PLANNER_HANDLED_PROP] {
-            node.props.push(Prop { key: k.to_string(), value: PropValue::Bool(true) });
-        }
+        let spec = crate::parallel::DeferredGatherSpec { workers: 2, single_copy: false, is_merge: false, hidden: false, serial: vec![1], append_aware: true, est: crate::plan::Estimate::default(), split_agg: None };
+        node.hints = crate::parallel::PlanHints { deferred_gather: Some(Box::new(spec.clone())), planner_handled: true, full_part_agg: true };
         annotate_plan(&mut st, &mut node).expect("annotate");
-        for k in [crate::parallel::FULL_PART_AGG_PROP, crate::parallel::DEFERRED_GATHER_PROP, crate::parallel::PLANNER_HANDLED_PROP] {
-            assert!(node.props.iter().any(|p| p.key == k), "missing preserved prop {k}");
-        }
+        assert!(node.hints.full_part_agg && node.hints.planner_handled);
+        assert_eq!(node.hints.deferred_gather.as_deref(), Some(&spec));
+        assert!(!node.props.iter().any(|p| p.key.starts_with("__pgarbor_")));
     }
 
     #[test]

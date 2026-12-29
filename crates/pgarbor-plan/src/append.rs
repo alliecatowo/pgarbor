@@ -614,7 +614,7 @@ mod tests {
         let g = gather_path(&st, &rel.partial[0]);
         assert!(g.is_some());
         let built = g.ok_or_else(|| PgError::internal("expected gather path"))?.build(&mut st)?;
-        assert!(built.props.iter().any(|p| p.key == crate::parallel::DEFERRED_GATHER_PROP));
+        assert!(built.hints.deferred_gather.is_some());
         Ok(())
     }
 

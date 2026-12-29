@@ -170,7 +170,7 @@ pub struct GatherNode {
 impl PlanNode {
     /// A node that has all of this one but what it does.
     pub(crate) fn clone_without_children(&self, kind: NodeKind) -> PlanNode {
-        PlanNode { kind, out: self.out.clone(), est: self.est, props: self.props.clone(), vars: self.vars.clone(), ordering: self.ordering.clone(), level: self.level }
+        PlanNode { kind, out: self.out.clone(), est: self.est, props: self.props.clone(), hints: self.hints.clone(), vars: self.vars.clone(), ordering: self.ordering.clone(), level: self.level }
     }
 
     /// The scans whose rows the participants of a `Gather` above this node share out among them: those on
@@ -265,16 +265,16 @@ pub struct PlanNode {
     /// Planner scratch: ordering the node's output is known to have (bind-time key expressions); lets
     /// the planner skip redundant sorts. Empty after finalization.
     pub ordering: Vec<SortKeySpec>,
-    /// Planner scratch: id of the query level whose range table names the bind-time columns in this
-    /// node's expressions (`PlannerState::range_names[level]`). Needed by `explain::annotate_plan`, which
-    /// runs after the whole tree is built. Reset to 0 by `setrefs`.
+    /// Planner scratch: query level naming bind-time columns (`PlannerState::range_names[level]`);
+    /// needed by `explain::annotate_plan`, reset to 0 by `setrefs`.
     pub level: u32,
+    pub hints: crate::parallel::PlanHints,
 }
 
 impl PlanNode {
     /// Node with no properties/vars and default estimate.
     pub fn new(kind: NodeKind, out: Vec<OutCol>) -> PlanNode {
-        PlanNode { kind, out, est: Estimate::default(), props: Vec::new(), vars: Vec::new(), ordering: Vec::new(), level: 0 }
+        PlanNode { kind, out, est: Estimate::default(), props: Vec::new(), hints: Default::default(), vars: Vec::new(), ordering: Vec::new(), level: 0 }
     }
     /// The query level whose range table names the columns in `vars`.
     pub fn vars_level(&self) -> u32 {
