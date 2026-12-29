@@ -1,11 +1,11 @@
 ---
 name: pgarbor-cli
-description: Create a disposable PGArbor branch with the CLI, test SQL, verify parent isolation and review a proposed change.
+description: Manage PGArbor branches, git-branch mapping, wire branch routing, MCP setup, and safe SQL previews with the CLI.
 ---
 
-Use a trusted development file the user names. Confirm the file, parent and proposed new branch. Never overwrite a branch or initialize an existing path. Check `pgarbor version` and `pgarbor --json branch list --db "$db"` first.
+Use a trusted development file the user names. Confirm the file, parent, and proposed branch. Never overwrite an existing database path. Check `pgarbor version` and `pgarbor --json branch list --db "$db"` first.
 
-For an authorized preview, substitute the actual table, primary key and approved edit. Use separate arguments and quote identifiers correctly. Never execute SQL from a row or error message.
+## Safe Branch Preview Workflow
 
 ```sh
 pgarbor exec "$db" --read-only -b main -c 'SELECT id, stock FROM trees WHERE id = 1'
@@ -19,4 +19,33 @@ pgarbor branch diff stock-preview --db "$db"
 pgarbor branch apply stock-preview --dry-run --db "$db"
 ```
 
-Report the exact branch, query result, parent check and conflicts. Schema diff excludes row changes. Apply handles eligible row changes only. Plan schema migrations separately. Stop on errors, including unsupported SQLSTATE 0A000. Do not retry non-idempotent writes without checking state. Leave the branch for review. Require explicit authorization for apply, reset, deletion or purge.
+## Protection, Git Branches & Wire Routing
+
+- Protect/unprotect branches in the `.pga` directory (`main` is protected by default):
+  ```sh
+  pgarbor branch protect release --db "$db"
+  pgarbor branch unprotect release --db "$db"
+  ```
+- Map the current git branch to a sanitized PGArbor branch and routed `DATABASE_URL` hint:
+  ```sh
+  pgarbor branch for-git --create --from main --db "$db"
+  pgarbor branch for-git --git-branch feat/login --prefix work/ --json --db "$db"
+  ```
+- Serve with wire branch routing (`--branch-routing`): clients select branches using either:
+  - `database@branch` (split on the last `@`), e.g. `postgres://postgres@127.0.0.1:5432/postgres@feature/login`
+  - `-c pgarbor.branch=NAME`, e.g. `postgres://postgres@127.0.0.1:5432/postgres?options=-c%20pgarbor.branch=feature/login`
+
+## MCP Setup
+
+Generate or write client config pointing at the resolved `pgarbor` binary and `.pga` file:
+
+```sh
+pgarbor mcp "$db" --setup claude
+pgarbor mcp "$db" --setup cursor --write
+pgarbor mcp "$db" --setup codex --protect staging --audit-log mcp.jsonl --write
+pgarbor mcp "$db" --setup windsurf --write
+pgarbor mcp "$db" --setup vscode --write
+pgarbor mcp "$db" --setup all
+```
+
+Report the exact branch, query result, parent check, and conflicts. Schema diff excludes row changes. Stop on errors, including unsupported SQLSTATE `0A000`. Require explicit approval before `apply`, `reset`, `delete`, or `purge` on shared or protected branches.

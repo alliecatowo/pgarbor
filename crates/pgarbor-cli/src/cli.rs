@@ -258,8 +258,8 @@ pub enum Command {
     /// Print version and build information.
     #[command(after_help = "Examples:\n  pgarbor version\n  pgarbor --json version")]
     Version,
-    /// Serve a database over MCP (Model Context Protocol) on stdio JSON-RPC.
-    #[command(after_help = "Examples:\n  pgarbor mcp app.pga\n  pgarbor mcp app.pga --branch main --read-only\n  pgarbor mcp app.pga --create")]
+    /// Serve a database over MCP (Model Context Protocol 2025-11-25) on stdio JSON-RPC.
+    #[command(after_help = "Examples:\n  pgarbor mcp app.pga\n  pgarbor mcp app.pga --branch main --read-only\n  pgarbor mcp app.pga --create\n  pgarbor mcp app.pga --protect staging --audit-log mcp.jsonl\n  pgarbor mcp app.pga --setup claude")]
     Mcp(McpArgs),
     /// Write a plain-SQL dump of one branch.
     #[command(after_help = "Examples:\n  pgarbor dump app.pga -o backup.sql\n  pgarbor dump app.pga --branch feature/login --schema-only -o schema.sql\n  pgarbor dump app.pga --copy -o data.sql")]
@@ -570,6 +570,21 @@ pub struct McpArgs {
     /// Create the database file if it does not exist.
     #[arg(long)]
     pub create: bool,
+    /// Additional branch name to treat as protected (repeatable).
+    #[arg(long = "protect", value_name = "BRANCH", action = ArgAction::Append)]
+    pub protect: Vec<String>,
+    /// Allow direct writes on protected branches without per-call confirm_protected.
+    #[arg(long)]
+    pub allow_protected_writes: bool,
+    /// Append JSONL audit records for MCP tool calls to this path.
+    #[arg(long, value_name = "PATH")]
+    pub audit_log: Option<PathBuf>,
+    /// Print (or --write) ready-to-paste MCP client config and exit without starting stdio.
+    #[arg(long, value_name = "CLIENT", value_parser = ["claude", "cursor", "codex", "windsurf", "vscode", "all"])]
+    pub setup: Option<String>,
+    /// With --setup, write the generated config directly to the client's config file.
+    #[arg(long, requires = "setup")]
+    pub write: bool,
 }
 
 // CONTRACT
