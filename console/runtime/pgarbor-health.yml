@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+# Install in a trusted private repository. Restrict pgarbor-monitor to protected main.
+# Set repository variable PGARBOR_HEALTH_ENABLED=true only after a successful manual run.
+name: PGArbor health
+on:
+  workflow_dispatch:
+    inputs:
+      drill:
+        type: boolean
+        description: Fail deliberately to test notifications without reading metrics
+        default: false
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+
+permissions: {}
+concurrency:
+  group: pgarbor-health
+  cancel-in-progress: false
+
+jobs:
+  check:
+    if: >-
+      github.ref == 'refs/heads/main' && github.event.repository.private &&
+      (github.event_name == 'workflow_dispatch' || vars.PGARBOR_HEALTH_ENABLED == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    environment: pgarbor-monitor
+    steps:
+      - name: Test failure notifications
+        if: inputs.drill
+        run: |
+          echo "::error::PGArbor notification drill. No metrics requested."
+          exit 1
+      - name: Check backups, capacity and Cloud SQL
+        if: ${{ !inputs.drill }}
+        env:
+          METRICS_TOKEN: ${{ secrets.PGARBOR_METRICS_TOKEN }}
+          REQUIRE_BACKUP: ${{ vars.PGARBOR_REQUIRE_BACKUP }}
+        run: |
+          node --input-type=module <<'JS'
+          import { appendFileSync } from "node:fs";
+          const { METRICS_TOKEN, REQUIRE_BACKUP, GITHUB_STEP_SUMMARY } = process.env;
+          const alerts = [];
+          const check = (condition, message) => { if (condition) alerts.push(message); };
+          async function inspect() {
+            if (!/^pgam_[a-f0-9]{64}$/.test(METRICS_TOKEN)) {
+              alerts.push("Set PGARBOR_METRICS_TOKEN in the pgarbor-monitor environment.");
+              return;
+            }
+            if (!["", "true", "false"].includes(REQUIRE_BACKUP)) {
+              alerts.push("Set PGARBOR_REQUIRE_BACKUP to true or false.");
+              return;
+            }
+            const response = await fetch("https://pgarbor.vercel.app/api/free/metrics", {
+              headers: { authorization: "Bearer " + METRICS_TOKEN },
+              redirect: "error", signal: AbortSignal.timeout(20000)
+            });
+            if (!response.ok) {
+              alerts.push(response.status === 429
+                ? "Scrape throttled. Use a dedicated token and wait 15 seconds."
+                : "Metrics unavailable. Check network access, token expiry and integration pauses.");
+              return;
+            }
+            const text = await response.text();
+            const values = new Map();
+            for (const line of text.split("\n")) {
+              if (!line || line.startsWith("#")) continue;
+              const match = /^pgarbor_cloud_([a-z0-9_]+) (\d+(?:\.\d+)?)$/.exec(line);
+              if (!match || values.has(match[1])) throw Error();
+              values.set(match[1], Number(match[2]));
+            }
+            function read(key, max = Number.MAX_SAFE_INTEGER) {
+              const n = values.get(key);
+              if (!Number.isSafeInteger(n) || n < 0 || n > max) throw Error();
+              return n;
+            }
+            const soon = Date.now() / 1000 + 3 * 86400;
+            const backup = read("backup_configured", 1);
+            const limit = read("daily_limit"), capacity = read("file_limit_bytes");
+            if (!limit || !capacity) throw Error();
+            check(!backup && REQUIRE_BACKUP === "true", "No backup schedule. Connect daily backups.");
+            check(read("backup_overdue", 1) + read("backup_stalled", 1) > 0,
+              "Backup upload unconfirmed. Check the archive run and verify the artifact.");
+            check(backup && read("backup_expiry_seconds") < soon, "Reconnect daily backups within three days.");
+            check(read("token_expiry_seconds") < soon, "Rotate the monitoring token within three days.");
+            check(read("requests_today") >= limit * 0.9, "At least 90% of the daily SQL allowance is used.");
+            check(read("file_bytes") >= capacity * 0.9, "The project file is at least 90% full.");
+            check(read("unavailable_15m") + read("unconfirmed_15m") > 0,
+              "Cloud SQL interrupted. Check the latest save before retrying writes.");
+            check(read("failed_15m") >= 5, "Five or more failures in 15 minutes. Check Activity.");
+          }
+          try { await inspect(); } catch {
+            alerts.push("Could not verify metrics. Check network access and the workflow version.");
+          }
+          for (const message of alerts) console.error("::error::" + message);
+          const report = alerts.length ? alerts.map(m => "- " + m).join("\n") : "No alert thresholds crossed in this sample.";
+          appendFileSync(GITHUB_STEP_SUMMARY, "## PGArbor health\n\n" + report + "\n\n[Open Projects](https://pgarbor.vercel.app/console)\n");
+          if (alerts.length) process.exitCode = 1;
+          JS

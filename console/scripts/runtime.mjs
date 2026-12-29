@@ -53,6 +53,7 @@ publish("docs.json", (next) => writeFileSync(next, JSON.stringify(docs)));
 // Ship the exact workflow templates reviewed alongside this console build.
 const workflows = {};
 for (const key of [
+  "health",
   "backup",
   "preview-event",
   "preview",
@@ -60,7 +61,10 @@ for (const key of [
   "import",
   "cloud",
 ]) {
-  const file = "../.github/workflows/pgarbor-" + key + ".yml";
+  const file =
+    key === "health"
+      ? "runtime/pgarbor-health.yml"
+      : "../.github/workflows/pgarbor-" + key + ".yml";
   const source = readFileSync(file, "utf8");
   if (
     !source.startsWith("# SPDX-License-Identifier:") ||
