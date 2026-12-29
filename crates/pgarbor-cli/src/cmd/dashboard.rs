@@ -8,7 +8,7 @@ use std::time::Duration;
 
 macro_rules! asset {
     ($name:literal) => {
-        include_str!(concat!("../../../../dashboard/", $name))
+        include_str!(concat!("../../assets/dashboard/", $name))
     };
 }
 
@@ -55,5 +55,39 @@ pub fn run(ctx: &mut Ctx, args: &DashboardCommand) -> CliResult {
             signals::send_signal(child.id(), signals::SIGTERM);
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    const ASSETS: [(&str, &str); 7] = [
+        ("package.json", include_str!("../../assets/dashboard/package.json")),
+        ("package-lock.json", include_str!("../../assets/dashboard/package-lock.json")),
+        ("app.jsx", include_str!("../../assets/dashboard/app.jsx")),
+        ("index.html", include_str!("../../assets/dashboard/index.html")),
+        ("style.css", include_str!("../../assets/dashboard/style.css")),
+        ("server.mjs", include_str!("../../assets/dashboard/server.mjs")),
+        ("launch.mjs", include_str!("../../assets/dashboard/launch.mjs")),
+    ];
+
+    #[test]
+    fn vendored_dashboard_assets_match_workspace_root() {
+        let root_dashboard = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dashboard");
+        if !root_dashboard.is_dir() {
+            return;
+        }
+        for (name, embedded) in ASSETS {
+            let source_path = root_dashboard.join(name);
+            let source = std::fs::read(&source_path)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", source_path.display()));
+            assert_eq!(
+                embedded.as_bytes(),
+                source.as_slice(),
+                "vendored asset {name} drifted from {}",
+                source_path.display()
+            );
+        }
     }
 }

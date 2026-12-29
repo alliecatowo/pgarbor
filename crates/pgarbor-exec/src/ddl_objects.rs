@@ -7,7 +7,7 @@
 //! | function | catalog call | data work |
 //! |---|---|---|
 //! | `exec_create_schema(name, owner, if_not_exists)` | `create_schema` | - |
-//! | `exec_create_index(spec)` | `create_index(&spec)` (`Ok(None)` = IF NOT EXISTS skip) | `FollowUp::BuildIndex` -> `index_maint::build_index`; duplicate keys: 23505 `could not create unique index "i"` DETAIL `Key (a)=(1) is duplicated.`; `concurrently` is a plain build |
+//! | `exec_create_index(spec)` | `create_index(&spec)` (`Ok(None)` = IF NOT EXISTS skip) | `FollowUp::BuildIndex` -> `index_maint::build_index`; duplicate keys: 23505 `could not create unique index "i"` DETAIL `Key (a)=(1) is duplicated.`; `concurrently` delegates to `concurrent_index::create` under `ShareUpdateExclusive` |
 //! | `exec_create_sequence(spec)` | `create_sequence(&spec)` | `CreateSequenceState` -> `seq_create` |
 //! | `exec_create_view(v)` | `create_view(&v.spec)`; materialized + `populated` -> `FollowUp::PopulateMatView` | `ctas::populate_matview` |
 //! | `exec_create_enum/domain/composite` | `create_enum`, `create_domain`, `create_composite` | - |

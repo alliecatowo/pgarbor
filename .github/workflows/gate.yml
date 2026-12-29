@@ -157,8 +157,15 @@ jobs:
           fi
           if [ "$TEST" = failure ]; then
             echo "Rust tests failed:" >> out/failures.txt
-            grep -E '^\s+(TRY [0-9]+ )?(FAIL|SIG[A-Z]*|TIMEOUT|ABORT) ' out/nextest.log | sort -u | head -30 >> out/failures.txt \
-              || tail -20 out/nextest.log >> out/failures.txt
+            matched="$(grep -E '^\s+(TRY [0-9]+ )?(FAIL|SIG[A-Z]*|TIMEOUT|ABORT) ' out/nextest.log 2>/dev/null | sort -u | head -30 || true)"
+            if [ -n "$matched" ]; then
+              printf '%s\n' "$matched" >> out/failures.txt
+            elif [ -s out/nextest.log ]; then
+              echo "(test runner exited non-zero without emitting test failure lines; last 20 lines of out/nextest.log:)" >> out/failures.txt
+              tail -20 out/nextest.log >> out/failures.txt
+            else
+              echo "(test runner exited non-zero before emitting any output)" >> out/failures.txt
+            fi
           fi
           if [ "$CORPUS" = failure ]; then
             { echo "corpus run produced no results:"; tail -15 out/corpus.log; } >> out/failures.txt

@@ -3,7 +3,7 @@
 #   bash scripts/app-fixtures.sh [sqlx] [node-pg] [drizzle] [prisma]     (default: all four)
 # PGARBOR_BIN overrides the server binary; otherwise the release CLI is built first.
 # Needs cargo, and for the Node apps node and pnpm (each app installs its own dependencies).
-set -uo pipefail
+set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # Prefix that puts the tools pinned in mise.toml and rust-toolchain.toml first; run it from $ROOT.
 PINNED=(env)
@@ -18,16 +18,29 @@ done
 BIN="${PGARBOR_BIN:-}"
 if [ -z "$BIN" ]; then
   (cd "$ROOT" && "${PINNED[@]}" cargo build --release --locked --quiet -p pgarbor-cli) || exit 2
-  BIN="${CARGO_TARGET_DIR:-$ROOT/target}/release/pgarbor"
+  target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"
+  case "$target_dir" in
+    /*) ;;
+    *) target_dir="$ROOT/$target_dir" ;;
+  esac
+  BIN="$target_dir/release/pgarbor"
+else
+  case "$BIN" in
+    /*) ;;
+    */*) BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")" ;;
+  esac
 fi
 
-work="$(mktemp -d)"
+work="$(mktemp -d)" || { echo "app-fixtures: failed to create temporary directory" >&2; exit 2; }
 server=""
 stop_server() {
-  [ -n "$server" ] && kill "$server" 2>/dev/null && wait "$server" 2>/dev/null
-  server=""
+  if [ -n "$server" ]; then
+    kill "$server" 2>/dev/null || true
+    wait "$server" 2>/dev/null || true
+    server=""
+  fi
 }
-trap 'stop_server; rm -rf "$work"' EXIT
+trap 'stop_server; [ -n "${work:-}" ] && rm -rf "$work"' EXIT
 
 status=0
 results=()
@@ -54,11 +67,12 @@ for app in "${apps[@]}"; do
     stop_server
     continue
   fi
-  (cd "$ROOT" && DATABASE_URL="postgres://postgres@127.0.0.1:$port/postgres" \
-    "${PINNED[@]}" bash "tests/apps/$app/run.sh") 2>&1 | tee "$work/$app.log"
-  [ "${PIPESTATUS[0]}" -eq 0 ] || status=1
+  if ! (cd "$ROOT" && DATABASE_URL="postgres://postgres@127.0.0.1:$port/postgres" \
+    "${PINNED[@]}" bash "tests/apps/$app/run.sh") 2>&1 | tee "$work/$app.log"; then
+    status=1
+  fi
   # drizzle-kit leaves a spinner on the line, so the marker is not always at its start.
-  line="$(grep -o 'FIXTURE_RESULT {.*' "$work/$app.log" | tail -1)"
+  line="$(grep -o 'FIXTURE_RESULT {.*' "$work/$app.log" | tail -1 || true)"
   if [ -n "$line" ]; then results+=("$line"); else not_run "$app" "no result line"; fi
   if ! kill -0 "$server" 2>/dev/null; then
     echo "app-fixtures: the server died while running $app:" >&2

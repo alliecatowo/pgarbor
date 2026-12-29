@@ -7,7 +7,7 @@
 //! - Synchronous execution compatible with `wasm32-unknown-unknown`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::ops::Bound;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -781,14 +781,14 @@ fn save_hnsw_meta(ex: &mut Executor, idx_oid: Oid, meta: &HnswMeta) -> Result<()
 }
 
 fn load_hnsw_node(ex: &mut Executor, idx_oid: Oid, rowid: u64, is_bit: bool) -> Result<Option<HnswNode>> {
-    match ex.txn().get(&node_key(idx_oid, rowid))? {
+    match ex.txn().get(&node_key_stack(idx_oid, rowid))? {
         Some(bytes) => Ok(Some(HnswNode::decode(&bytes, is_bit)?)),
         None => Ok(None),
     }
 }
 
 fn save_hnsw_node(ex: &mut Executor, idx_oid: Oid, rowid: u64, node: &HnswNode) -> Result<()> {
-    ex.txn().put(&node_key(idx_oid, rowid), &node.encode())
+    ex.txn().put(&node_key_stack(idx_oid, rowid), &node.encode())
 }
 
 fn extract_row_elem(ex: &mut Executor, idx: &IndexDesc, metric: VectorMetric, row: &[Datum]) -> Result<Option<Elem>> {
@@ -897,17 +897,18 @@ fn hnsw_search_layer(
 ) -> Result<(Vec<(f64, u64)>, HashMap<u64, Elem>)> {
     let is_bit = metric.is_bit();
     let ef = ef.max(1);
-    let mut visited: HashSet<u64> = HashSet::new();
-    let mut candidates: BinaryHeap<MinDist> = BinaryHeap::new();
-    let mut results: BinaryHeap<ResultCandidate> = BinaryHeap::new();
+    let mut visited = FastU64Set::with_capacity(ef.saturating_mul(4).max(64));
+    let mut candidates: BinaryHeap<MinDist> = BinaryHeap::with_capacity(ef.saturating_mul(2));
+    let mut results: BinaryHeap<ResultCandidate> = BinaryHeap::with_capacity(ef + 1);
 
     visited.insert(entry_id);
     candidates.push(MinDist { dist: entry_dist, id: entry_id });
     results.push(ResultCandidate { dist: entry_dist, id: entry_id, elem: entry_elem });
+    let mut res_len = 1usize;
+    let mut worst_dist = entry_dist;
 
     while let Some(cur) = candidates.pop() {
-        let worst = results.peek().map_or(f64::INFINITY, |w| w.dist);
-        if cur.dist > worst && results.len() >= ef {
+        if res_len >= ef && cur.dist > worst_dist {
             break;
         }
         let Some(node) = load_hnsw_node(ex, idx_oid, cur.id, is_bit)? else {
@@ -924,24 +925,26 @@ fn hnsw_search_layer(
                 continue;
             };
             let d = elem_distance(metric, query, &nb_node.elem);
-            let worst = results.peek().map_or(f64::INFINITY, |w| w.dist);
-            if results.len() < ef || d < worst {
+            if res_len < ef || d < worst_dist {
                 candidates.push(MinDist { dist: d, id: nb_id });
                 results.push(ResultCandidate { dist: d, id: nb_id, elem: nb_node.elem });
-                if results.len() > ef {
+                res_len += 1;
+                if res_len > ef {
                     results.pop();
+                    res_len = ef;
                 }
+                worst_dist = results.peek().map_or(f64::INFINITY, |w| w.dist);
             }
         }
     }
 
-    let mut out: Vec<(f64, u64)> = Vec::with_capacity(results.len());
-    let mut elems: HashMap<u64, Elem> = HashMap::with_capacity(results.len());
+    let mut out: Vec<(f64, u64)> = Vec::with_capacity(res_len);
+    let mut elems: HashMap<u64, Elem> = HashMap::with_capacity(res_len);
     for r in results {
         out.push((r.dist, r.id));
         elems.insert(r.id, r.elem);
     }
-    out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    out.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     Ok((out, elems))
 }
 
@@ -1030,10 +1033,8 @@ fn hnsw_payload_end(buf: &[u8], len_hdr: u32, is_bit: bool) -> Result<usize> {
     }
 }
 
-/// In-crate SIMD-friendly 8-way unrolled `f32` dot product (no cross-crate call, auto-vectorizes
-/// to NEON/AVX/WASM-SIMD).
-#[inline(always)]
-fn fast_dot_f32(a: &[f32], b: &[f32]) -> f32 {
+#[inline]
+fn fast_dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut s0 = 0.0f32;
     let mut s1 = 0.0f32;
     let mut s2 = 0.0f32;
@@ -1061,9 +1062,8 @@ fn fast_dot_f32(a: &[f32], b: &[f32]) -> f32 {
     ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + rem
 }
 
-/// In-crate SIMD-friendly 4-way unrolled `f32` squared L2 distance.
-#[inline(always)]
-fn fast_l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
+#[inline]
+fn fast_l2_sq_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut s0 = 0.0f32;
     let mut s1 = 0.0f32;
     let mut s2 = 0.0f32;
@@ -1088,9 +1088,8 @@ fn fast_l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
     (s0 + s1) + (s2 + s3) + rem
 }
 
-/// In-crate SIMD-friendly 4-way unrolled `f32` L1 distance.
-#[inline(always)]
-fn fast_l1_f32(a: &[f32], b: &[f32]) -> f32 {
+#[inline]
+fn fast_l1_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut s0 = 0.0f32;
     let mut s1 = 0.0f32;
     let mut s2 = 0.0f32;
@@ -1108,6 +1107,322 @@ fn fast_l1_f32(a: &[f32], b: &[f32]) -> f32 {
         rem += (x - y).abs();
     }
     (s0 + s1) + (s2 + s3) + rem
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn fast_dot_f32_neon(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut s0 = vdupq_n_f32(0.0);
+    let mut s1 = vdupq_n_f32(0.0);
+    let mut s2 = vdupq_n_f32(0.0);
+    let mut s3 = vdupq_n_f32(0.0);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n <= a.len().min(b.len())`; `vld1q_f32` allows unaligned loads.
+        unsafe {
+            s0 = vfmaq_f32(s0, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+            s1 = vfmaq_f32(s1, vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4)));
+            s2 = vfmaq_f32(s2, vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8)));
+            s3 = vfmaq_f32(s3, vld1q_f32(pa.add(i + 12)), vld1q_f32(pb.add(i + 12)));
+        }
+        i += 16;
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n <= a.len().min(b.len())`.
+        unsafe {
+            s0 = vfmaq_f32(s0, vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+        }
+        i += 4;
+    }
+    let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn fast_l2_sq_f32_neon(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut s0 = vdupq_n_f32(0.0);
+    let mut s1 = vdupq_n_f32(0.0);
+    let mut s2 = vdupq_n_f32(0.0);
+    let mut s3 = vdupq_n_f32(0.0);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n <= a.len().min(b.len())`; `vld1q_f32` allows unaligned loads.
+        unsafe {
+            let d0 = vsubq_f32(vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+            let d1 = vsubq_f32(vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4)));
+            let d2 = vsubq_f32(vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8)));
+            let d3 = vsubq_f32(vld1q_f32(pa.add(i + 12)), vld1q_f32(pb.add(i + 12)));
+            s0 = vfmaq_f32(s0, d0, d0);
+            s1 = vfmaq_f32(s1, d1, d1);
+            s2 = vfmaq_f32(s2, d2, d2);
+            s3 = vfmaq_f32(s3, d3, d3);
+        }
+        i += 16;
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n <= a.len().min(b.len())`.
+        unsafe {
+            let d0 = vsubq_f32(vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i)));
+            s0 = vfmaq_f32(s0, d0, d0);
+        }
+        i += 4;
+    }
+    let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+    while i < n {
+        let d = a[i] - b[i];
+        sum += d * d;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn fast_l1_f32_neon(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut s0 = vdupq_n_f32(0.0);
+    let mut s1 = vdupq_n_f32(0.0);
+    let mut s2 = vdupq_n_f32(0.0);
+    let mut s3 = vdupq_n_f32(0.0);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        // SAFETY: `i + 16 <= n <= a.len().min(b.len())`; `vld1q_f32` allows unaligned loads.
+        unsafe {
+            s0 = vaddq_f32(s0, vabdq_f32(vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i))));
+            s1 = vaddq_f32(s1, vabdq_f32(vld1q_f32(pa.add(i + 4)), vld1q_f32(pb.add(i + 4))));
+            s2 = vaddq_f32(s2, vabdq_f32(vld1q_f32(pa.add(i + 8)), vld1q_f32(pb.add(i + 8))));
+            s3 = vaddq_f32(s3, vabdq_f32(vld1q_f32(pa.add(i + 12)), vld1q_f32(pb.add(i + 12))));
+        }
+        i += 16;
+    }
+    while i + 4 <= n {
+        // SAFETY: `i + 4 <= n <= a.len().min(b.len())`.
+        unsafe {
+            s0 = vaddq_f32(s0, vabdq_f32(vld1q_f32(pa.add(i)), vld1q_f32(pb.add(i))));
+        }
+        i += 4;
+    }
+    let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+    while i < n {
+        sum += (a[i] - b[i]).abs();
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn hsum_m256(
+    #[cfg(target_arch = "x86")] v: core::arch::x86::__m256,
+    #[cfg(target_arch = "x86_64")] v: core::arch::x86_64::__m256,
+) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    let hi = _mm256_extractf128_ps(v, 1);
+    let lo = _mm256_castps256_ps128(v);
+    let s4 = _mm_add_ps(lo, hi);
+    let shuf = _mm_movehdup_ps(s4);
+    let s2 = _mm_add_ps(s4, shuf);
+    let hi1 = _mm_movehl_ps(shuf, s2);
+    _mm_cvtss_f32(_mm_add_ss(s2, hi1))
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fast_dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 16 <= n`; `_mm256_loadu_ps` allows unaligned loads.
+        unsafe {
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), s0);
+            s1 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i + 8)), _mm256_loadu_ps(pb.add(i + 8)), s1);
+        }
+        i += 16;
+    }
+    if i + 8 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 8 <= n`.
+        unsafe {
+            s0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), s0);
+        }
+        i += 8;
+    }
+    // SAFETY: Caller verified AVX2.
+    let mut sum = unsafe { hsum_m256(_mm256_add_ps(s0, s1)) };
+    while i < n {
+        sum += a[i] * b[i];
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fast_l2_sq_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 16 <= n`.
+        unsafe {
+            let d0 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)));
+            let d1 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i + 8)), _mm256_loadu_ps(pb.add(i + 8)));
+            s0 = _mm256_fmadd_ps(d0, d0, s0);
+            s1 = _mm256_fmadd_ps(d1, d1, s1);
+        }
+        i += 16;
+    }
+    if i + 8 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 8 <= n`.
+        unsafe {
+            let d0 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)));
+            s0 = _mm256_fmadd_ps(d0, d0, s0);
+        }
+        i += 8;
+    }
+    // SAFETY: Caller verified AVX2.
+    let mut sum = unsafe { hsum_m256(_mm256_add_ps(s0, s1)) };
+    while i < n {
+        let d = a[i] - b[i];
+        sum += d * d;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fast_l1_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let sign_mask = _mm256_set1_ps(-0.0);
+    let mut s0 = _mm256_setzero_ps();
+    let mut s1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 16 <= n`.
+        unsafe {
+            let d0 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)));
+            let d1 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i + 8)), _mm256_loadu_ps(pb.add(i + 8)));
+            s0 = _mm256_add_ps(s0, _mm256_andnot_ps(sign_mask, d0));
+            s1 = _mm256_add_ps(s1, _mm256_andnot_ps(sign_mask, d1));
+        }
+        i += 16;
+    }
+    if i + 8 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 8 <= n`.
+        unsafe {
+            let d0 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)));
+            s0 = _mm256_add_ps(s0, _mm256_andnot_ps(sign_mask, d0));
+        }
+        i += 8;
+    }
+    // SAFETY: Caller verified AVX2.
+    let mut sum = unsafe { hsum_m256(_mm256_add_ps(s0, s1)) };
+    while i < n {
+        sum += (a[i] - b[i]).abs();
+        i += 1;
+    }
+    sum
+}
+
+/// SIMD-accelerated `f32` dot product (NEON / AVX2+FMA with safe scalar fallback for WASM).
+#[inline(always)]
+fn fast_dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
+        return unsafe { fast_dot_f32_neon(a, b) };
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
+            return unsafe { fast_dot_f32_avx2(a, b) };
+        }
+    }
+    #[allow(unreachable_code)]
+    fast_dot_f32_scalar(a, b)
+}
+
+/// SIMD-accelerated `f32` squared L2 distance (NEON / AVX2+FMA with safe scalar fallback for WASM).
+#[inline(always)]
+fn fast_l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
+        return unsafe { fast_l2_sq_f32_neon(a, b) };
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
+            return unsafe { fast_l2_sq_f32_avx2(a, b) };
+        }
+    }
+    #[allow(unreachable_code)]
+    fast_l2_sq_f32_scalar(a, b)
+}
+
+/// SIMD-accelerated `f32` L1 distance (NEON / AVX2+FMA with safe scalar fallback for WASM).
+#[inline(always)]
+fn fast_l1_f32(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
+        return unsafe { fast_l1_f32_neon(a, b) };
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
+            return unsafe { fast_l1_f32_avx2(a, b) };
+        }
+    }
+    #[allow(unreachable_code)]
+    fast_l1_f32_scalar(a, b)
 }
 
 /// Dense-index in-memory distance evaluator for bulk HNSW construction.
@@ -1373,10 +1688,11 @@ fn hnsw_search_layer_idx(
     visited[entry_id] = stamp;
     candidates.push(MinDistIdx { dist: entry_dist, id: entry_id });
     results.push(MaxDistIdx { dist: entry_dist, id: entry_id });
+    let mut res_len = 1usize;
+    let mut worst_dist = entry_dist;
 
     while let Some(cur) = candidates.pop() {
-        let worst = results.peek().map_or(f64::INFINITY, |w| w.dist);
-        if cur.dist > worst && results.len() >= ef {
+        if res_len >= ef && cur.dist > worst_dist {
             break;
         }
         let Some(nbs) = neighbors[cur.id].get(layer) else {
@@ -1388,13 +1704,15 @@ fn hnsw_search_layer_idx(
             }
             visited[nb_id] = stamp;
             let d = store.dist(query_idx, nb_id);
-            let worst = results.peek().map_or(f64::INFINITY, |w| w.dist);
-            if results.len() < ef || d < worst {
+            if res_len < ef || d < worst_dist {
                 candidates.push(MinDistIdx { dist: d, id: nb_id });
                 results.push(MaxDistIdx { dist: d, id: nb_id });
-                if results.len() > ef {
+                res_len += 1;
+                if res_len > ef {
                     results.pop();
+                    res_len = ef;
                 }
+                worst_dist = results.peek().map_or(f64::INFINITY, |w| w.dist);
             }
         }
     }
@@ -1497,11 +1815,12 @@ fn search_layer0_f32<const M: u8>(
     visited[entry_id as usize] = stamp;
     candidates.push(MinDistF32 { key: entry_key, id: entry_id });
     results.push(MaxDistF32 { key: entry_key, id: entry_id });
+    let mut res_len = 1usize;
+    let mut worst_key = entry_key;
 
     let q = row_slice(flat, dim, query_idx);
     while let Some(cur) = candidates.pop() {
-        let worst = results.peek().map_or(u32::MAX, |w| w.key);
-        if cur.key > worst && results.len() >= ef {
+        if res_len >= ef && cur.key > worst_key {
             break;
         }
         let cid = cur.id as usize;
@@ -1515,13 +1834,15 @@ fn search_layer0_f32<const M: u8>(
             visited[ni] = stamp;
             let d = metric_dist_f32::<M>(q, row_slice(flat, dim, nb_id));
             let k = f32_to_ord_key(d);
-            let worst = results.peek().map_or(u32::MAX, |w| w.key);
-            if results.len() < ef || k < worst {
+            if res_len < ef || k < worst_key {
                 candidates.push(MinDistF32 { key: k, id: nb_id });
                 results.push(MaxDistF32 { key: k, id: nb_id });
-                if results.len() > ef {
+                res_len += 1;
+                if res_len > ef {
                     results.pop();
+                    res_len = ef;
                 }
+                worst_key = results.peek().map_or(u32::MAX, |w| w.key);
             }
         }
     }
@@ -1567,11 +1888,12 @@ fn search_upper_layer_f32<const M: u8>(
     visited[entry_id as usize] = stamp;
     candidates.push(MinDistF32 { key: entry_key, id: entry_id });
     results.push(MaxDistF32 { key: entry_key, id: entry_id });
+    let mut res_len = 1usize;
+    let mut worst_key = entry_key;
 
     let q = row_slice(flat, dim, query_idx);
     while let Some(cur) = candidates.pop() {
-        let worst = results.peek().map_or(u32::MAX, |w| w.key);
-        if cur.key > worst && results.len() >= ef {
+        if res_len >= ef && cur.key > worst_key {
             break;
         }
         let slot = upper_slot[cur.id as usize];
@@ -1589,13 +1911,15 @@ fn search_upper_layer_f32<const M: u8>(
             visited[ni] = stamp;
             let d = metric_dist_f32::<M>(q, row_slice(flat, dim, nb_id));
             let k = f32_to_ord_key(d);
-            let worst = results.peek().map_or(u32::MAX, |w| w.key);
-            if results.len() < ef || k < worst {
+            if res_len < ef || k < worst_key {
                 candidates.push(MinDistF32 { key: k, id: nb_id });
                 results.push(MaxDistF32 { key: k, id: nb_id });
-                if results.len() > ef {
+                res_len += 1;
+                if res_len > ef {
                     results.pop();
+                    res_len = ef;
                 }
+                worst_key = results.peek().map_or(u32::MAX, |w| w.key);
             }
         }
     }
@@ -3101,6 +3425,11 @@ impl FastU64Set {
         Self { slots: Vec::new(), has_zero: false, len: 0 }
     }
 
+    fn with_capacity(cap: usize) -> Self {
+        let pow2 = cap.max(64).next_power_of_two();
+        Self { slots: vec![0u64; pow2], has_zero: false, len: 0 }
+    }
+
     #[inline]
     fn mix(mut x: u64) -> usize {
         x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -3358,6 +3687,7 @@ struct HnswSearchScratch {
     results_f32: BinaryHeap<MaxDistF32>,
     cands_f64: BinaryHeap<MinDistIdx>,
     results_f64: BinaryHeap<MaxDistIdx>,
+    out_keys_f32: Vec<(u32, u64)>,
 }
 
 thread_local! {
@@ -3365,42 +3695,103 @@ thread_local! {
         std::cell::RefCell::new(HnswSearchScratch::default());
 }
 
-impl CachedHnswGraph {
-    #[inline]
-    fn dist_f32_key(&self, query: &PreparedQuery, node_idx: usize) -> u32 {
-        let dim = self.flat_dim;
-        let row = &self.flat_f32[node_idx * dim..(node_idx + 1) * dim];
-        let d = match (self.metric, query) {
-            (VectorMetric::Cosine, PreparedQuery::CosineUnit { unit, is_zero, .. }) => {
-                if *is_zero || self.is_zero[node_idx] || unit.len() != dim {
-                    return f32_to_ord_key(f32::INFINITY);
-                }
-                let dot = fast_dot_f32(unit, row);
+/// Hoisted monomorphized flat `f32` search over a cached CSR HNSW graph: validates query
+/// dimension and zero-vector flag once outside the neighbor loop, tracks `worst_key`/`res_len`
+/// without redundant heap peeks, and reuses `out_keys` to return a single output `Vec<u64>`.
+#[allow(clippy::too_many_arguments)]
+fn search_cached_flat_f32<const M: u8>(
+    graph: &CachedHnswGraph,
+    q: &[f32],
+    query_is_zero: bool,
+    ef: usize,
+    vis: &mut [u64],
+    cands_f32: &mut BinaryHeap<MinDistF32>,
+    results_f32: &mut BinaryHeap<MaxDistF32>,
+    out_keys: &mut Vec<(u32, u64)>,
+) -> Vec<u64> {
+    let dim = graph.flat_dim;
+    let dim_ok = q.len() == dim;
+    let has_zero_mask = M == METRIC_COSINE;
+    let inf_key = f32_to_ord_key(f32::INFINITY);
+    let score = |node_idx: usize| -> u32 {
+        if !dim_ok || (has_zero_mask && (query_is_zero || graph.is_zero[node_idx])) {
+            return inf_key;
+        }
+        let start = node_idx * dim;
+        let row = &graph.flat_f32[start..start + dim];
+        let d = match M {
+            METRIC_COSINE => {
+                let dot = fast_dot_f32(q, row);
                 if dot.is_finite() { 1.0 - dot } else { f32::INFINITY }
             }
-            (VectorMetric::L2, PreparedQuery::Dense(q)) => {
-                if q.len() != dim {
-                    return f32_to_ord_key(f32::INFINITY);
-                }
-                fast_l2_sq_f32(q, row)
-            }
-            (VectorMetric::InnerProduct, PreparedQuery::Dense(q)) => {
-                if q.len() != dim {
-                    return f32_to_ord_key(f32::INFINITY);
-                }
-                -fast_dot_f32(q, row)
-            }
-            (VectorMetric::L1, PreparedQuery::Dense(q)) => {
-                if q.len() != dim {
-                    return f32_to_ord_key(f32::INFINITY);
-                }
-                fast_l1_f32(q, row)
-            }
-            _ => f32::INFINITY,
+            METRIC_L2 => fast_l2_sq_f32(q, row),
+            METRIC_IP => -fast_dot_f32(q, row),
+            _ => fast_l1_f32(q, row),
         };
-        f32_to_ord_key(if d.is_nan() { f32::INFINITY } else { d })
+        if d.is_nan() { inf_key } else { f32_to_ord_key(d) }
+    };
+
+    let mut cur_idx = graph.entry_idx;
+    let mut cur_key = score(cur_idx);
+    for lc in (1..=graph.max_level).rev() {
+        let layer = lc as usize;
+        loop {
+            let Some(nbs) = graph.upper_neighbors(cur_idx, layer) else {
+                break;
+            };
+            let mut improved = false;
+            for &nb in nbs {
+                let k = score(nb as usize);
+                if k < cur_key {
+                    cur_key = k;
+                    cur_idx = nb as usize;
+                    improved = true;
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
     }
 
+    cands_f32.clear();
+    results_f32.clear();
+    bitset_test_and_set(vis, cur_idx);
+    cands_f32.push(MinDistF32 { key: cur_key, id: cur_idx as u32 });
+    results_f32.push(MaxDistF32 { key: cur_key, id: cur_idx as u32 });
+    let mut res_len = 1usize;
+    let mut worst_key = cur_key;
+
+    while let Some(cur) = cands_f32.pop() {
+        if res_len >= ef && cur.key > worst_key {
+            break;
+        }
+        for &nb in graph.l0_neighbors(cur.id as usize) {
+            let nb_idx = nb as usize;
+            if !bitset_test_and_set(vis, nb_idx) {
+                continue;
+            }
+            let k = score(nb_idx);
+            if res_len < ef || k < worst_key {
+                cands_f32.push(MinDistF32 { key: k, id: nb });
+                results_f32.push(MaxDistF32 { key: k, id: nb });
+                res_len += 1;
+                if res_len > ef {
+                    results_f32.pop();
+                    res_len = ef;
+                }
+                worst_key = results_f32.peek().map_or(u32::MAX, |w| w.key);
+            }
+        }
+    }
+
+    out_keys.clear();
+    out_keys.extend(results_f32.drain().map(|r| (r.key, graph.rowids[r.id as usize])));
+    out_keys.sort_unstable();
+    out_keys.iter().map(|&(_, id)| id).collect()
+}
+
+impl CachedHnswGraph {
     #[inline]
     fn dist(&self, query: &PreparedQuery, node_idx: usize) -> f64 {
         if self.flat_dim > 0 {
@@ -3995,65 +4386,38 @@ impl HnswSearch {
                     results_f32,
                     cands_f64,
                     results_f64,
+                    out_keys_f32,
                 } = &mut *sc;
                 let vis = &mut visited[..words];
 
                 if graph.flat_dim > 0 {
-                    let mut cur_idx = graph.entry_idx;
-                    let mut cur_key = graph.dist_f32_key(query, cur_idx);
-                    for lc in (1..=graph.max_level).rev() {
-                        let layer = lc as usize;
-                        loop {
-                            let Some(nbs) = graph.upper_neighbors(cur_idx, layer) else {
-                                break;
-                            };
-                            let mut improved = false;
-                            for &nb in nbs {
-                                let nb_idx = nb as usize;
-                                let k = graph.dist_f32_key(query, nb_idx);
-                                if k < cur_key {
-                                    cur_key = k;
-                                    cur_idx = nb_idx;
-                                    improved = true;
-                                }
-                            }
-                            if !improved {
-                                break;
-                            }
+                    match (graph.metric, query) {
+                        (VectorMetric::Cosine, PreparedQuery::CosineUnit { unit, is_zero, .. }) => {
+                            search_cached_flat_f32::<METRIC_COSINE>(
+                                graph, unit, *is_zero, ef, vis, cands_f32, results_f32, out_keys_f32,
+                            )
+                        }
+                        (VectorMetric::L2, PreparedQuery::Dense(q)) => {
+                            search_cached_flat_f32::<METRIC_L2>(
+                                graph, q, false, ef, vis, cands_f32, results_f32, out_keys_f32,
+                            )
+                        }
+                        (VectorMetric::InnerProduct, PreparedQuery::Dense(q)) => {
+                            search_cached_flat_f32::<METRIC_IP>(
+                                graph, q, false, ef, vis, cands_f32, results_f32, out_keys_f32,
+                            )
+                        }
+                        (VectorMetric::L1, PreparedQuery::Dense(q)) => {
+                            search_cached_flat_f32::<METRIC_L1>(
+                                graph, q, false, ef, vis, cands_f32, results_f32, out_keys_f32,
+                            )
+                        }
+                        _ => {
+                            search_cached_flat_f32::<METRIC_L2>(
+                                graph, &[], true, ef, vis, cands_f32, results_f32, out_keys_f32,
+                            )
                         }
                     }
-                    cands_f32.clear();
-                    results_f32.clear();
-                    bitset_test_and_set(vis, cur_idx);
-                    cands_f32.push(MinDistF32 { key: cur_key, id: cur_idx as u32 });
-                    results_f32.push(MaxDistF32 { key: cur_key, id: cur_idx as u32 });
-                    while let Some(cur) = cands_f32.pop() {
-                        let worst = results_f32.peek().map_or(u32::MAX, |w| w.key);
-                        if cur.key > worst && results_f32.len() >= ef {
-                            break;
-                        }
-                        for &nb in graph.l0_neighbors(cur.id as usize) {
-                            let nb_idx = nb as usize;
-                            if !bitset_test_and_set(vis, nb_idx) {
-                                continue;
-                            }
-                            let k = graph.dist_f32_key(query, nb_idx);
-                            let worst = results_f32.peek().map_or(u32::MAX, |w| w.key);
-                            if results_f32.len() < ef || k < worst {
-                                cands_f32.push(MinDistF32 { key: k, id: nb });
-                                results_f32.push(MaxDistF32 { key: k, id: nb });
-                                if results_f32.len() > ef {
-                                    results_f32.pop();
-                                }
-                            }
-                        }
-                    }
-                    let mut out: Vec<(u32, u64)> = results_f32
-                        .drain()
-                        .map(|r| (r.key, graph.rowids[r.id as usize]))
-                        .collect();
-                    out.sort_unstable();
-                    out.into_iter().map(|(_, id)| id).collect::<Vec<u64>>()
                 } else {
                     let mut cur_idx = graph.entry_idx;
                     let mut cur_dist = graph.dist(query, cur_idx);
@@ -4835,5 +5199,392 @@ pub fn eval_query_vector(ex: &mut Executor, order_by: &[BoundExpr]) -> Result<Op
         Datum::Bits(bs) => Ok(Some(pack_bits_to_f32(bs.len(), bs.bytes())?)),
         Datum::Text(s) => Ok(Some(decode_index_vector(&s)?)),
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_rel_eq_f32(actual: f32, expected: f32, label: &str) {
+        if expected.is_nan() {
+            assert!(actual.is_nan(), "{label}: expected NaN, got {actual}");
+            return;
+        }
+        if expected.is_infinite() {
+            assert!(
+                actual.is_infinite() && actual.is_sign_positive() == expected.is_sign_positive(),
+                "{label}: expected {expected}, got {actual}"
+            );
+            return;
+        }
+        let scale = expected.abs().max(1.0);
+        let rel = (actual - expected).abs() / scale;
+        assert!(rel < 1e-5, "{label}: actual={actual} expected={expected} rel={rel}");
+    }
+
+    #[test]
+    fn vector_fast_f32_simd_matches_scalar_0_to_2048() {
+        let mut a = Vec::with_capacity(2048);
+        let mut b = Vec::with_capacity(2048);
+        for i in 0..2048usize {
+            a.push(((i as f32) * 0.371 + 0.25).sin() * 1.7 + ((i % 13) as f32) * 0.125 - 0.75);
+            b.push(((i as f32) * 0.531 + 0.15).cos() * 1.3 - ((i % 11) as f32) * 0.09 + 0.4);
+        }
+        for len in 0..=2048usize {
+            let sa = &a[..len];
+            let sb = &b[..len];
+            assert_rel_eq_f32(fast_dot_f32(sa, sb), fast_dot_f32_scalar(sa, sb), &format!("dot len={len}"));
+            assert_rel_eq_f32(fast_l2_sq_f32(sa, sb), fast_l2_sq_f32_scalar(sa, sb), &format!("l2 len={len}"));
+            assert_rel_eq_f32(fast_l1_f32(sa, sb), fast_l1_f32_scalar(sa, sb), &format!("l1 len={len}"));
+        }
+        // NaN / Inf edge cases
+        let o = vec![1.0f32; 131];
+        let mut nan_v = o.clone();
+        nan_v[130] = f32::NAN;
+        assert!(fast_dot_f32(&nan_v, &o).is_nan());
+        assert!(fast_l2_sq_f32(&nan_v, &o).is_nan());
+        assert!(fast_l1_f32(&nan_v, &o).is_nan());
+
+        let mut inf_v = o.clone();
+        inf_v[130] = f32::INFINITY;
+        assert_rel_eq_f32(fast_dot_f32(&inf_v, &o), fast_dot_f32_scalar(&inf_v, &o), "inf dot");
+        assert_rel_eq_f32(fast_l2_sq_f32(&inf_v, &o), fast_l2_sq_f32_scalar(&inf_v, &o), "inf l2");
+        assert_rel_eq_f32(fast_l1_f32(&inf_v, &o), fast_l1_f32_scalar(&inf_v, &o), "inf l1");
+    }
+
+    fn build_test_hnsw_graph<const M: u8>(
+        metric: VectorMetric,
+        vecs: &[Vec<f32>],
+        m: usize,
+        ef_c: usize,
+    ) -> CachedHnswGraph {
+        let n = vecs.len();
+        let dim = vecs[0].len();
+        let m0 = m * 2;
+        let mut flat = Vec::with_capacity(n * dim);
+        let mut is_zero = if metric == VectorMetric::Cosine { Vec::with_capacity(n) } else { Vec::new() };
+        for v in vecs {
+            if metric == VectorMetric::Cosine {
+                let norm = dense_dot(v, v).sqrt();
+                if norm > 0.0 && norm.is_finite() {
+                    let inv = 1.0 / norm;
+                    for &x in v {
+                        flat.push((f64::from(x) * inv) as f32);
+                    }
+                    is_zero.push(false);
+                } else {
+                    flat.resize(flat.len() + dim, 0.0);
+                    is_zero.push(true);
+                }
+            } else {
+                flat.extend_from_slice(v);
+            }
+        }
+
+        let mut l0_edges: Vec<u32> = vec![0u32; n * m0];
+        let mut l0_dists: Vec<f32> = vec![0.0f32; n * m0];
+        let mut l0_len: Vec<u8> = vec![0u8; n];
+        let mut l0_sel_mask: Vec<u64> = vec![0u64; n];
+        let mut l0_tested_mask: Vec<u64> = vec![0u64; n];
+        let mut upper_slot: Vec<u32> = vec![u32::MAX; n];
+        let mut upper_nodes: Vec<Vec<Vec<u32>>> = Vec::new();
+        let mut visited: Vec<u32> = vec![0u32; n];
+        let mut visit_gen: u32 = 0;
+        let mut candidates: BinaryHeap<MinDistF32> = BinaryHeap::with_capacity(ef_c * 2);
+        let mut results: BinaryHeap<MaxDistF32> = BinaryHeap::with_capacity(ef_c + 1);
+        let mut cands_buf: Vec<(f32, u32)> = Vec::with_capacity(ef_c + 1);
+        let mut chosen_buf: Vec<(f32, u32)> = Vec::with_capacity(m0);
+        let mut upper_scored: Vec<(f32, u32)> = Vec::with_capacity(m + 1);
+        let mut upper_out_tmp: Vec<(f32, u32)> = Vec::with_capacity(m);
+        let mut selected_buf: Vec<u32> = Vec::with_capacity(m0 + 1);
+        let mut discarded_buf: Vec<usize> = Vec::with_capacity(ef_c + 1);
+        let mut keep_flags_buf: Vec<u8> = Vec::with_capacity(ef_c + 1);
+        let mut merged_ids: Vec<u32> = Vec::with_capacity(m0 + 1);
+        let mut merged_dists: Vec<f32> = Vec::with_capacity(m0 + 1);
+        let mut rng_state = 0x517C_C1B7_2722_0A95u64;
+        let mut entry_idx = 0u32;
+        let mut max_level = 0u32;
+
+        for idx_usize in 0..n {
+            let idx = idx_usize as u32;
+            let level = random_level(m, &mut rng_state);
+            if level > 0 {
+                upper_slot[idx_usize] = upper_nodes.len() as u32;
+                upper_nodes.push(vec![Vec::new(); level as usize]);
+            }
+            if idx_usize == 0 {
+                entry_idx = idx;
+                max_level = level;
+                continue;
+            }
+            let mut cur_id = entry_idx;
+            let mut cur_dist = metric_dist_f32::<M>(
+                row_slice(&flat, dim, idx),
+                row_slice(&flat, dim, entry_idx),
+            );
+            if max_level > level {
+                (cur_id, cur_dist) = search_upper_greedy_f32::<M>(
+                    &flat, dim, &upper_slot, &upper_nodes, idx, cur_id, cur_dist,
+                    max_level as usize, (level + 1) as usize,
+                );
+            }
+            let top_connect = level.min(max_level);
+            for lc in (1..=top_connect).rev() {
+                let layer = lc as usize;
+                search_upper_layer_f32::<M>(
+                    &flat, dim, &upper_slot, &upper_nodes, idx, cur_id, cur_dist, ef_c, layer,
+                    &mut visited, &mut visit_gen, &mut candidates, &mut results, &mut cands_buf,
+                );
+                let _ = select_neighbors_forward_f32::<M>(
+                    &flat, dim, &mut cands_buf, m,
+                    &mut selected_buf, &mut discarded_buf, &mut keep_flags_buf, &mut chosen_buf,
+                );
+                if let Some(&(d, id)) = cands_buf.first() {
+                    cur_id = id;
+                    cur_dist = d;
+                }
+                let my_slot = upper_slot[idx_usize] as usize;
+                upper_nodes[my_slot][layer - 1].extend(chosen_buf.iter().map(|&(_, id)| id));
+                for &(d_nb, nb_id) in &chosen_buf {
+                    let nb_slot = upper_slot[nb_id as usize] as usize;
+                    let nb_list = &mut upper_nodes[nb_slot][layer - 1];
+                    nb_list.push(idx);
+                    if nb_list.len() > m {
+                        let nb_row = row_slice(&flat, dim, nb_id);
+                        upper_scored.clear();
+                        for &other_id in nb_list.iter() {
+                            let d = if other_id == idx {
+                                d_nb
+                            } else {
+                                metric_dist_f32::<M>(nb_row, row_slice(&flat, dim, other_id))
+                            };
+                            upper_scored.push((d, other_id));
+                        }
+                        let _ = select_neighbors_forward_f32::<M>(
+                            &flat, dim, &mut upper_scored, m,
+                            &mut selected_buf, &mut discarded_buf, &mut keep_flags_buf, &mut upper_out_tmp,
+                        );
+                        nb_list.clear();
+                        nb_list.extend(upper_out_tmp.iter().map(|&(_, id)| id));
+                    }
+                }
+            }
+            search_layer0_f32::<M>(
+                &flat, dim, &l0_edges, &l0_len, m0, idx, cur_id, cur_dist, ef_c,
+                &mut visited, &mut visit_gen, &mut candidates, &mut results, &mut cands_buf,
+            );
+            let (sel_mask, tested_mask) = select_neighbors_forward_f32::<M>(
+                &flat, dim, &mut cands_buf, m0,
+                &mut selected_buf, &mut discarded_buf, &mut keep_flags_buf, &mut chosen_buf,
+            );
+            let my_base = idx_usize * m0;
+            for (j, &(d, nb_id)) in chosen_buf.iter().enumerate() {
+                l0_edges[my_base + j] = nb_id;
+                l0_dists[my_base + j] = d;
+            }
+            l0_len[idx_usize] = chosen_buf.len() as u8;
+            l0_sel_mask[idx_usize] = sel_mask;
+            l0_tested_mask[idx_usize] = tested_mask;
+            for &(d_nb, nb_id) in &chosen_buf {
+                add_reverse_edge_l0_f32::<M>(
+                    &flat, dim, &mut l0_edges, &mut l0_dists, &mut l0_len,
+                    &mut l0_sel_mask, &mut l0_tested_mask, m0, nb_id, idx, d_nb,
+                    &mut selected_buf, &mut discarded_buf, &mut merged_ids, &mut merged_dists,
+                );
+            }
+            if level > max_level {
+                entry_idx = idx;
+                max_level = level;
+            }
+        }
+
+        let mut l0_offsets = Vec::with_capacity(n + 1);
+        let mut csr_edges = Vec::with_capacity(n * m0);
+        l0_offsets.push(0);
+        for i in 0..n {
+            let base = i * m0;
+            let deg = l0_len[i] as usize;
+            csr_edges.extend_from_slice(&l0_edges[base..base + deg]);
+            l0_offsets.push(csr_edges.len() as u32);
+        }
+        let rowids: Vec<u64> = (1..=n as u64).collect();
+        CachedHnswGraph {
+            metric,
+            entry_idx: entry_idx as usize,
+            max_level,
+            rowids,
+            flat_dim: dim,
+            flat_f32: flat,
+            is_zero,
+            fallback_elems: Vec::new(),
+            l0_offsets,
+            l0_edges: csr_edges,
+            upper_slot,
+            upper_nodes,
+            approx_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn vector_hnsw_cached_search_recall_at_10_is_exact() {
+        let n = 400usize;
+        let dim = 128usize;
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        let vecs: Vec<Vec<f32>> = (0..n)
+            .map(|_| (0..dim).map(|_| (rand_unit_f64(&mut rng) * 2.0 - 1.0) as f32).collect())
+            .collect();
+        let queries: Vec<Vec<f32>> = (0..10)
+            .map(|i| {
+                let mut q = vecs[(i * 37) % n].clone();
+                // Slight perturbation so it's a realistic ANN query while staying near cluster.
+                for (j, x) in q.iter_mut().enumerate() {
+                    *x += (((j as f64 * 0.13).sin()) * 0.01) as f32;
+                }
+                q
+            })
+            .collect();
+
+        let cases: &[(VectorMetric, u8)] = &[
+            (VectorMetric::L2, METRIC_L2),
+            (VectorMetric::Cosine, METRIC_COSINE),
+            (VectorMetric::InnerProduct, METRIC_IP),
+            (VectorMetric::L1, METRIC_L1),
+        ];
+        for &(metric, m_tag) in cases {
+            let graph = match m_tag {
+                METRIC_L2 => build_test_hnsw_graph::<METRIC_L2>(metric, &vecs, 16, 128),
+                METRIC_COSINE => build_test_hnsw_graph::<METRIC_COSINE>(metric, &vecs, 16, 128),
+                METRIC_IP => build_test_hnsw_graph::<METRIC_IP>(metric, &vecs, 16, 128),
+                _ => build_test_hnsw_graph::<METRIC_L1>(metric, &vecs, 16, 128),
+            };
+            let words = n.div_ceil(64);
+            let mut vis = vec![0u64; words];
+            let mut cands = BinaryHeap::new();
+            let mut results = BinaryHeap::new();
+            let mut out_keys = Vec::new();
+            let mut hits = 0usize;
+            let total = queries.len() * 10;
+
+            for q in &queries {
+                vis.fill(0);
+                let mut exact: Vec<(f64, u64)> = vecs
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        let d = match metric {
+                            VectorMetric::L2 => dense_l2_squared(q, v),
+                            VectorMetric::Cosine => dense_cosine_distance(q, v),
+                            VectorMetric::InnerProduct => -dense_dot(q, v),
+                            VectorMetric::L1 => dense_l1(q, v),
+                            _ => unreachable!(),
+                        };
+                        (d, (i + 1) as u64)
+                    })
+                    .collect();
+                exact.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                let truth: Vec<u64> = exact.iter().take(10).map(|&(_, id)| id).collect();
+
+                let approx = match m_tag {
+                    METRIC_L2 => search_cached_flat_f32::<METRIC_L2>(
+                        &graph, q, false, 128, &mut vis, &mut cands, &mut results, &mut out_keys,
+                    ),
+                    METRIC_COSINE => {
+                        let norm = dense_dot(q, q).sqrt();
+                        let unit: Vec<f32> = q.iter().map(|&x| (f64::from(x) / norm) as f32).collect();
+                        search_cached_flat_f32::<METRIC_COSINE>(
+                            &graph, &unit, false, 128, &mut vis, &mut cands, &mut results, &mut out_keys,
+                        )
+                    }
+                    METRIC_IP => search_cached_flat_f32::<METRIC_IP>(
+                        &graph, q, false, 128, &mut vis, &mut cands, &mut results, &mut out_keys,
+                    ),
+                    _ => search_cached_flat_f32::<METRIC_L1>(
+                        &graph, q, false, 128, &mut vis, &mut cands, &mut results, &mut out_keys,
+                    ),
+                };
+                for id in &truth {
+                    if approx[..10].contains(id) {
+                        hits += 1;
+                    }
+                }
+            }
+            let recall = hits as f64 / total as f64;
+            assert!(
+                (recall - 1.0).abs() < 1e-12,
+                "metric={metric:?}: expected recall@10 = 1.0000, got {recall:.4} ({hits}/{total})"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark; run explicitly with --ignored --nocapture"]
+    fn vector_micro_bench_simd_vs_scalar_and_hnsw() {
+        use std::time::Instant;
+        let dim = 384usize;
+        let n_pairs = 20_000usize;
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let a: Vec<f32> = (0..dim).map(|_| (rand_unit_f64(&mut rng) * 2.0 - 1.0) as f32).collect();
+        let b: Vec<f32> = (0..dim).map(|_| (rand_unit_f64(&mut rng) * 2.0 - 1.0) as f32).collect();
+
+        let t0 = Instant::now();
+        let mut acc_s = 0.0f32;
+        for _ in 0..n_pairs {
+            acc_s += fast_l2_sq_f32_scalar(std::hint::black_box(&a), std::hint::black_box(&b));
+        }
+        let scalar_l2_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut acc_v = 0.0f32;
+        for _ in 0..n_pairs {
+            acc_v += fast_l2_sq_f32(std::hint::black_box(&a), std::hint::black_box(&b));
+        }
+        let simd_l2_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        let t2 = Instant::now();
+        let mut acc_ds = 0.0f32;
+        for _ in 0..n_pairs {
+            acc_ds += fast_dot_f32_scalar(std::hint::black_box(&a), std::hint::black_box(&b));
+        }
+        let scalar_dot_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+        let t3 = Instant::now();
+        let mut acc_dv = 0.0f32;
+        for _ in 0..n_pairs {
+            acc_dv += fast_dot_f32(std::hint::black_box(&a), std::hint::black_box(&b));
+        }
+        let simd_dot_ms = t3.elapsed().as_secs_f64() * 1000.0;
+
+        let n_nodes = 1000usize;
+        let vecs: Vec<Vec<f32>> = (0..n_nodes)
+            .map(|_| (0..128).map(|_| (rand_unit_f64(&mut rng) * 2.0 - 1.0) as f32).collect())
+            .collect();
+        let tb = Instant::now();
+        let graph = build_test_hnsw_graph::<METRIC_L2>(VectorMetric::L2, &vecs, 16, 64);
+        let build_ms = tb.elapsed().as_secs_f64() * 1000.0;
+
+        let words = n_nodes.div_ceil(64);
+        let mut vis = vec![0u64; words];
+        let mut cands = BinaryHeap::new();
+        let mut results = BinaryHeap::new();
+        let mut out_keys = Vec::new();
+        let ts = Instant::now();
+        let mut sink = 0u64;
+        for i in 0..100usize {
+            vis.fill(0);
+            let res = search_cached_flat_f32::<METRIC_L2>(
+                &graph, &vecs[i], false, 40, &mut vis, &mut cands, &mut results, &mut out_keys,
+            );
+            sink ^= res.first().copied().unwrap_or(0);
+        }
+        let search_ms = ts.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "l2(384) scalar={scalar_l2_ms:.2}ms simd={simd_l2_ms:.2}ms ({:.2}x) | \
+             dot(384) scalar={scalar_dot_ms:.2}ms simd={simd_dot_ms:.2}ms ({:.2}x) | \
+             hnsw_build(1000x128)={build_ms:.2}ms search_100q={search_ms:.2}ms \
+             (accs={acc_s:.1}/{acc_v:.1}/{acc_ds:.1}/{acc_dv:.1} sink={sink})",
+            scalar_l2_ms / simd_l2_ms.max(1e-9),
+            scalar_dot_ms / simd_dot_ms.max(1e-9),
+        );
     }
 }
