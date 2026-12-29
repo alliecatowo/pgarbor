@@ -42,8 +42,9 @@ use std::sync::Arc;
 
 pub const WAL_SUFFIX: &str = ".wal";
 pub const MAX_WAL_FRAME_BYTES: u64 = 64 * 1024 * 1024;
-/// Wake the background checkpointer once the micro-WAL reaches 16 MiB.
-pub const WAL_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
+/// Wake the background checkpointer once the micro-WAL reaches 32 MiB (matching
+/// `DEFERRED_WAKE_BYTES` / half of the default 64 MiB ring).
+pub const WAL_CHECKPOINT_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum v1 WAL offset eligible for fast-path appends before falling back to CoW + reset.
 pub const WAL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum retry attempts waiting for concurrent deferred writers to quiesce during WAL

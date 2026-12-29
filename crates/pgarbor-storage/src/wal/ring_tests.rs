@@ -392,8 +392,61 @@ fn validate_ring_bytes_and_encrypted_sync_with() {
 
     // EncryptedFile::sync_with delegates cleanly to inner FileIo::sync_with.
     let inner = RingCountVfs::new(MemVfs::new());
-    let enc = EncryptedVfs::new(MemVfs::new(), EncryptionKey::from_raw([0x33; 32]));
+    let enc = EncryptedVfs::new(inner, EncryptionKey::from_raw([0x33; 32]));
     let f = enc.open(Path::new("/e.pga"), OpenMode::CreateNew).unwrap();
     f.sync_with(WalSyncMethod::FsyncWritethrough).unwrap();
-    drop(inner);
+    assert_eq!(enc.inner().c.sync_withs.load(Ordering::Relaxed), 1);
+    assert_eq!(*enc.inner().c.last_method.lock().unwrap(), Some(WalSyncMethod::FsyncWritethrough));
+}
+
+#[test]
+fn ring_clean_zeroed_tail_reopen_performs_zero_advance_syncs() {
+    let mem = MemVfs::new();
+    let vfs = Arc::new(RingCountVfs::new(mem.clone()));
+    let db_path = Path::new("/clean_zero.pga");
+    let wal_path = wal_path_for(db_path);
+    let c = Container::create_with(
+        vfs.clone(),
+        db_path,
+        &CreateOptions {
+            page_size: 4096,
+            sync: SyncMode::Full,
+            micro_wal: true,
+            wal_ring_bytes: WAL_V2_MIN_RING_BYTES,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sb = c.superblock();
+
+    // Fresh ring with all-zero tail must recover cleanly without truncated_tail / stop_reason.
+    vfs.reset_counts();
+    let (mut ring, rep) = WalRing::open(
+        vfs.clone(),
+        &wal_path,
+        &sb,
+        0,
+        SyncMode::Full,
+        WalSyncMethod::FsyncWritethrough,
+    )
+    .unwrap();
+    assert!(!rep.truncated_tail);
+    assert!(rep.stop_reason.is_none());
+    assert!(rep.frames.is_empty());
+
+    // checkpoint_into on a clean zeroed-tail ring must do 0 writes and 0 sync_with (no advance_header).
+    assert_eq!(ring.checkpoint_into(&c, 0).unwrap(), None);
+    assert_eq!(vfs.c.writes.load(Ordering::Relaxed), 0);
+    assert_eq!(vfs.c.sync_withs.load(Ordering::Relaxed), 0);
+    assert_eq!(ring.header().wal_epoch, 1);
+    drop(ring);
+
+    // Non-zero non-magic header must still be flagged as a bad/truncated tail.
+    let mut raw = mem.read_bytes(&wal_path).unwrap();
+    raw[WAL_V2_RING_OFFSET as usize + 4] = 0x01;
+    mem.write_bytes(&wal_path, raw);
+    let f = vfs.open(&wal_path, OpenMode::ReadOnly).unwrap();
+    let bad = read_valid_frames(f.as_ref(), &wal_path, &sb, 0).unwrap();
+    assert!(bad.truncated_tail);
+    assert!(bad.stop_reason.as_deref().unwrap_or("").contains("bad PGW2 frame magic"));
 }
