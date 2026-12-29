@@ -344,8 +344,8 @@ pub enum Command {
     #[command(subcommand, after_help = "Examples:\n  pgarbor bundle pack app.pga -o app.pgabundle\n  pgarbor bundle inspect app.pgabundle\n  pgarbor bundle unpack app.pgabundle -o restored.pga --verify\n  pgarbor bundle oci-manifest app.pgabundle --ref ghcr.io/acme/app:dev")]
     Bundle(BundleCommand),
     /// Show a live terminal monitor of a database file, its active server, and branch tree.
-    #[command(after_help = "Examples:\n  pgarbor top app.pga\n  pgarbor top app.pga --interval-ms 500 --once")]
-    Top(TopArgs),
+    #[command(after_help = "Examples:\n  pgarbor top app.pga\n  pgarbor top app.pga --interval-ms 500 --once")] Top(TopArgs),
+    #[command(about = "Declaratively apply and validate schema files.", subcommand, after_help = "Examples:\n  pgarbor schema apply app.pga --file schema.sql\n  pgarbor schema apply --db app.pga --file schema.sql --dry-run")] Schema(crate::cmd::schema::SchemaCommand),
 }
 
 #[derive(Subcommand, Debug)]
@@ -1017,7 +1017,7 @@ pub enum BranchCommand {
     /// Compare two branches and report what differs.
     #[command(after_help = "Examples:\n  pgarbor branch compare main feature/login")]
     Compare(BranchCompareArgs),
-    #[command(about = "Show the schema changes of a branch since its fork point (table rows are not compared).", after_help = "Examples:\n  pgarbor branch diff feature/login")] Diff(BranchDiffArgs),
+    #[command(about = "Show the schema changes of a branch since its fork point (table rows are not compared).", after_help = "Examples:\n  pgarbor branch diff feature/login\n  pgarbor branch diff feature/login --format agent-trace")] Diff(crate::cmd::branch::diff::BranchDiffCliArgs),
     #[command(about = "Apply a branch's row and sequence changes to its parent; refuses if the two conflict.", after_help = "Examples:\n  pgarbor branch apply feature/login")] Apply(BranchApplyArgs),
     #[command(about = "Three-way merge of schema, row, and sequence changes from one branch into another.", after_help = "Examples:\n  pgarbor branch merge feature/login --into main --dry-run\n  pgarbor branch merge feature/login --into main\n  pgarbor branch merge feature/login --into main --theirs")] Merge(crate::cmd::branch::merge::BranchMergeArgs),
     /// Give up a branch's fork point so that compaction can reclaim the pages it holds.
