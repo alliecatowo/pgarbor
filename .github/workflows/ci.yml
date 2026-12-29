@@ -882,10 +882,32 @@ jobs:
           export PGARBOR_BIN="${GITHUB_WORKSPACE}/target/debug/pgarbor"
           mise run stack check
 
+  code-health:
+    name: Code health & lint ratchet
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run deterministic code-health ratchet and script self-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/check_code_health.py --self-test
+          python3 scripts/check_code_health.py
+          python3 scripts/ci-affected.py --self-test
+          python3 tests/apps/test_all_extensions.py --self-test
+          python3 -m py_compile scripts/check_code_health.py scripts/ci-affected.py tests/apps/test_all_extensions.py
+      - name: Build C11 extension host (-Wall -Wextra -Werror)
+        shell: bash
+        run: make -C tools/pgarbor-pg-host BUILD_DIR=/tmp/pgarbor-pg-host-ci all
+
   tests:
     name: Tests
     needs:
       - changes
+      - code-health
       - build-linux
       - test-rust
       - test-corpus
@@ -906,6 +928,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           CHANGES: ${{ needs.changes.result }}
+          CODE_HEALTH: ${{ needs.code-health.result }}
           BUILD_LINUX: ${{ needs.build-linux.result }}
           TEST_RUST: ${{ needs.test-rust.result }}
           TEST_CORPUS: ${{ needs.test-corpus.result }}
@@ -946,10 +969,11 @@ jobs:
             NEED_TEST_MACOS=true
           fi
 
-          echo "changes=$CHANGES build-linux=$BUILD_LINUX test-rust=$TEST_RUST test-corpus=$TEST_CORPUS bindings-harness=$TEST_BINDINGS_HARNESS lint-and-doc=$LINT_AND_DOC wasm=$WASM build-macos=$BUILD_MACOS test-macos=$TEST_MACOS platform-sdk-wire=$PLATFORM_SDK_WIRE platform-projects=$PLATFORM_PROJECTS platform-smoke=$PLATFORM_SMOKE platform-stack=$PLATFORM_STACK"
+          echo "changes=$CHANGES code-health=$CODE_HEALTH build-linux=$BUILD_LINUX test-rust=$TEST_RUST test-corpus=$TEST_CORPUS bindings-harness=$TEST_BINDINGS_HARNESS lint-and-doc=$LINT_AND_DOC wasm=$WASM build-macos=$BUILD_MACOS test-macos=$TEST_MACOS platform-sdk-wire=$PLATFORM_SDK_WIRE platform-projects=$PLATFORM_PROJECTS platform-smoke=$PLATFORM_SMOKE platform-stack=$PLATFORM_STACK"
           # passed RESULT NEEDED: success, or skipped because the change did not need the job.
           passed() { [[ "$1" == success || ( "$1" == skipped && "$2" == false ) ]]; }
           [[ "$CHANGES" == success ]]
+          [[ "$CODE_HEALTH" == success ]]
           passed "$BUILD_LINUX" "$NEED_BUILD_LINUX"
           passed "$TEST_RUST" "$RUN_ENGINE"
           passed "$TEST_CORPUS" "$RUN_CORPUS"

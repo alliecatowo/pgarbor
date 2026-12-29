@@ -22,6 +22,7 @@ from typing import Any
 ROOT_FULL_WORKSPACE_FILES = frozenset({
     "Cargo.toml",
     "Cargo.lock",
+    "clippy.toml",
     "rust-toolchain.toml",
     "mise.toml",
     ".github/workflows/ci.yml",
@@ -29,6 +30,8 @@ ROOT_FULL_WORKSPACE_FILES = frozenset({
     ".config/nextest.toml",
     "scripts/ci-affected.py",
     "scripts/ci-prune-target.py",
+    "scripts/check_code_health.py",
+    "scripts/code_health_baseline.json",
 })
 
 ROOT_FULL_WORKSPACE_PREFIXES = (
@@ -203,13 +206,17 @@ def compute_affected(
         if path.startswith("demo/"):
             run_wasm = True
             run_platform = True
-        elif path.startswith("bindings/python/"):
+        elif path.startswith("bindings/python/") or path.startswith("bindings/node/"):
             run_ffi = True
         elif (
             path.startswith("bindings/go/")
             or path.startswith("cloud/")
             or path.startswith("console/")
+            or path.startswith("editors/vscode/")
+            or path.startswith("packaging/")
             or path.startswith("plugins/pgarbor/")
+            or path.startswith("scripts/")
+            or path.startswith("tools/pgarbor-pg-host/")
             or path.startswith("site/content/docs/")
             or path in ("site/static/engine.js", "site/static/festival.js")
             or path in (".mise/tasks/platform", ".mise/tasks/stack", ".mise/tasks/wire-tls")
@@ -405,6 +412,7 @@ def _self_test() -> int:
     for trigger in (
         "Cargo.toml",
         "Cargo.lock",
+        "clippy.toml",
         "rust-toolchain.toml",
         "mise.toml",
         ".cargo/config.toml",
@@ -412,6 +420,8 @@ def _self_test() -> int:
         ".github/workflows/ci.yml",
         ".mise/tasks/test",
         "include/pgarbor.h",
+        "scripts/check_code_health.py",
+        "scripts/code_health_baseline.json",
     ):
         res = compute_affected([trigger], dir_to_name, reverse_deps)
         assert res["full_workspace"], f"{trigger} did not trigger full_workspace"
@@ -457,9 +467,21 @@ def _self_test() -> int:
     assert res["affected_corpus_families"] == ["arrays", "jsonb"], res
     assert not any(res[k] for k in ("run_engine", "run_wasm", "run_ffi", "run_dashboard", "run_harness", "run_platform")), res
 
-    # 9. FFI-only, dashboard-only, platform-only, and --all.
+    # 9. FFI-only, dashboard-only, platform-only, newly covered blind spots, and --all.
     res = compute_affected(["bindings/python/tests/test_smoke.py"], dir_to_name, reverse_deps)
     assert res["run_ffi"] and not res["run_engine"] and not res["run_corpus"] and not res["run_wasm"], res
+
+    res = compute_affected(["bindings/node/foo.js"], dir_to_name, reverse_deps)
+    assert res["run_ffi"] and not res["run_engine"] and not res["run_corpus"] and not res["run_wasm"], res
+
+    for plat_path in (
+        "editors/vscode/package.json",
+        "tools/pgarbor-pg-host/pgarbor_pg_host.c",
+        "packaging/install.sh",
+        "scripts/oracle-smoke.py",
+    ):
+        res = compute_affected([plat_path], dir_to_name, reverse_deps)
+        assert res["run_platform"] and not res["run_engine"] and not res["run_dashboard"], (plat_path, res)
 
     res = compute_affected(["dashboard/app.jsx"], dir_to_name, reverse_deps)
     assert res["run_dashboard"] and res["run_platform"] and not res["run_engine"] and not res["run_corpus"], res
