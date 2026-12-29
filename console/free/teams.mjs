@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { confirmPassword, uuid as validId } from "./github.mjs";
 const empty = (status) => new Response(null, { status });
 const joins = `FROM team_member m JOIN cloud_team t ON m.team=t.id
  JOIN cloud_org o ON o.id=t.org JOIN user u ON u.id=o.owner
@@ -9,17 +10,28 @@ const id = (value) =>
   typeof value === "string" && /^[0-9a-f-]{36}$/.test(value);
 const label = (value) =>
   typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,39}$/.test(value);
-export async function teams(request, env, actor, auth, workplace) {
+export async function teams(
+  request,
+  env,
+  actor,
+  auth,
+  workplace,
+  sessionId,
+  providers = new Map(),
+) {
   const sql = (query, ...args) => env.DB.prepare(query).bind(...args);
   if (request.method === "GET") {
     const [org, groups, members, checkpoint, reviews] = await env.DB.batch([
-      sql("SELECT id,name FROM cloud_org WHERE owner=?", actor),
+      sql(
+        "SELECT o.id,o.name,s.id AS ssoRule FROM cloud_org o LEFT JOIN team_sso s ON s.org=o.id WHERE o.owner=?",
+        actor,
+      ),
       sql(
         "SELECT t.id,t.name FROM cloud_team t JOIN cloud_org o ON o.id=t.org WHERE o.owner=? ORDER BY t.name",
         actor,
       ),
       sql(
-        `SELECT m.id,m.accepted,t.id team,t.name teamName,o.name orgName,
+        `SELECT m.id,m.accepted,EXISTS(SELECT 1 FROM workplace WHERE principal=m.recipient AND org=o.id) workProfile,t.id team,t.name teamName,o.name orgName,
      u.name owner,r.name recipient,o.owner=? manager,w.name project,w.revision,
      CASE WHEN o.owner=? THEN min(m.id) OVER (PARTITION BY o.id,m.recipient) END person,
      CASE WHEN w.owner IS NOT NULL THEN m.expires END expires,
@@ -45,7 +57,14 @@ export async function teams(request, env, actor, auth, workplace) {
     ]);
     return Response.json({
       checkpoint: checkpoint.results[0] ?? null,
-      org: org.results[0] ?? null,
+      org: org.results[0]
+        ? {
+            ...org.results[0],
+            ssoConfigured: [...providers.values()].some(
+              (p) => p.org === org.results[0].id,
+            ),
+          }
+        : null,
       teams: groups.results,
       members: members.results,
       reviews: reviews.results.map((row) => ({
@@ -110,6 +129,32 @@ export async function teams(request, env, actor, auth, workplace) {
     );
   }
   if (!id(target)) return empty(400);
+  if (action === "require-sso" || action === "allow-personal") {
+    const enable = action === "require-sso";
+    if (!sessionId || (enable ? body.rule !== undefined : !validId(body.rule)))
+      return empty(400);
+    if (!(await env.LINKS.limit({ key: actor })).success) return empty(429);
+    if (!(await confirmPassword(request, auth, password))) return empty(403);
+    const owned =
+      "SELECT o.id FROM cloud_org o JOIN session s ON s.userId=o.owner WHERE o.id=? AND o.owner=? AND s.id=?";
+    return change(
+      enable
+        ? sql(
+            `INSERT INTO team_sso(id,org) SELECT ?,id FROM (${owned}) WHERE true ON CONFLICT DO NOTHING`,
+            uuid(),
+            target,
+            actor,
+            sessionId,
+          )
+        : sql(
+            `DELETE FROM team_sso WHERE id=? AND org IN (${owned})`,
+            body.rule,
+            target,
+            actor,
+            sessionId,
+          ),
+    );
+  }
   if (action === "team" && label(name))
     return change(
       sql(

@@ -326,7 +326,16 @@ async function handle(request, env, attribute, ctx) {
     return manageTokens(request, env, owner, auth, "sql");
   if (path === "/metrics/access")
     return manageMetrics(request, env, owner, auth);
-  if (path === "/teams") return teams(request, env, owner, auth, workplace);
+  if (path === "/teams")
+    return teams(
+      request,
+      env,
+      owner,
+      auth,
+      workplace,
+      session.session.id,
+      providers,
+    );
   if (path === "/initial-password" && request.method === "POST") {
     if (
       headers.get("content-type") !== "application/json" ||

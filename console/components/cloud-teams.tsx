@@ -40,6 +40,7 @@ type Member = {
   teamName: string;
   orgName: string;
   manager: number;
+  workProfile: number;
   person: string | null;
   accepted: number;
   owner: string;
@@ -51,13 +52,14 @@ type Member = {
 export type Directory = {
   reviews: Review[];
   checkpoint: { id: number; created: number } | null;
-  org: Group | null;
+  org: (Group & { ssoRule: string | null; ssoConfigured: boolean }) | null;
   teams: Group[];
   members: Member[];
 };
 type Action = {
   action: string;
   checkpoint?: number;
+  rule?: string;
   target?: string;
   name?: string;
   code?: string;
@@ -116,9 +118,14 @@ export function CloudTeams({
               ? "Wait a minute before retrying."
               : result.status === 403
                 ? "Confirm your password. If you joined with GitHub, set one in Account security."
-                : body.action === "invite"
-                  ? "Check the code, team capacity and existing members. Ask for a fresh code."
-                  : "This action is unavailable. Refresh Projects and check your access, project and team limits.",
+                : body.action === "require-sso" ||
+                    body.action === "allow-personal"
+                  ? "Refresh teams and check for personal accounts or a policy change."
+                  : body.action === "invite" && directory?.org?.ssoRule
+                    ? "Use a fresh code from this organization’s work profile and check team capacity."
+                    : body.action === "invite"
+                      ? "Check the code, team capacity and existing members. Ask for a fresh code."
+                      : "This action is unavailable. Refresh Projects and check your access, project and team limits.",
           );
         if (body.action === "code") show((await result.json()).code);
         if (body.action === "copy" || body.action === "restore-checkpoint") {
@@ -242,6 +249,7 @@ export function CloudTeams({
     }
   }
   const org = directory?.org;
+  const personal = [...people.values()].filter(([m]) => !m.workProfile).length;
   const inbox = directory?.members.filter((m) => !m.manager) ?? [];
   const waiting = directory
     ? directory.reviews.filter(
@@ -409,10 +417,77 @@ export function CloudTeams({
                       Up to five teams with ten people each. Ask your teammate
                       for a code from Join & review.
                     </p>
-                    <details>
-                      <summary className="cursor-pointer">
+                    <details className="min-w-0 rounded-lg border px-3 py-2">
+                      <summary className="cursor-pointer font-medium">
                         Organization SSO
+                        {org.ssoRule && (
+                          <span className="ml-2 rounded bg-muted px-2 py-1 text-xs">
+                            Required for teams
+                          </span>
+                        )}
                       </summary>
+                      <div className="mt-3 grid gap-2">
+                        <p>
+                          {org.ssoRule
+                            ? "Only work profiles from this organization can join teams."
+                            : "Teams accept personal accounts and this organization’s work profiles."}{" "}
+                          Your owner login stays separate.
+                        </p>
+                        <p className="text-muted-foreground">
+                          {org.ssoConfigured
+                            ? "An identity provider is configured. Test sign-in before requiring SSO."
+                            : "No identity provider configured. Requiring SSO blocks new teammates until setup is complete."}
+                        </p>
+                        {personal > 0 ? (
+                          <p className="rounded bg-amber-50 p-2 text-amber-900">
+                            Personal accounts ({personal}) · Review People &amp;
+                            access. Remove personal memberships and pending
+                            invitations before requiring SSO.
+                          </p>
+                        ) : (
+                          <form
+                            key={org.ssoRule ?? org.id}
+                            className="grid gap-2"
+                            onSubmit={(event) => {
+                              event.preventDefault();
+                              const password = String(
+                                new FormData(event.currentTarget).get(
+                                  "password",
+                                ),
+                              );
+                              event.currentTarget.reset();
+                              void sync({
+                                action: org.ssoRule
+                                  ? "allow-personal"
+                                  : "require-sso",
+                                target: org.id,
+                                rule: org.ssoRule ?? undefined,
+                                password,
+                              });
+                            }}
+                          >
+                            <label>
+                              Owner password for SSO
+                              <Input
+                                type="password"
+                                name="password"
+                                autoComplete="current-password"
+                                required
+                                disabled={busy}
+                              />
+                            </label>
+                            <Button
+                              disabled={busy}
+                              variant="outline"
+                              type="submit"
+                            >
+                              {org.ssoRule
+                                ? "Allow personal invitations"
+                                : "Require SSO for teams"}
+                            </Button>
+                          </form>
+                        )}
+                      </div>
                       <p className="mt-2 text-muted-foreground">
                         Use this organization ID when registering your identity
                         provider with the operator. Only share client secrets
@@ -445,6 +520,11 @@ export function CloudTeams({
                               className="grid min-w-0 gap-2 border-t py-3 break-all"
                             >
                               <strong>{entries[0].recipient}</strong>
+                              <span className="text-xs text-muted-foreground">
+                                {entries[0].workProfile
+                                  ? "Work profile"
+                                  : "Personal account"}
+                              </span>
                               <ul className="grid gap-2 text-xs">
                                 {entries.map((m) => (
                                   <li key={m.id}>

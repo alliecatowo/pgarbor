@@ -71,7 +71,18 @@ The hosted preview supports operator-configured OpenID Connect providers. **Sign
 
 Work sessions last up to an hour. Sign out of your provider separately on shared devices. **Delete work profile** is available within ten minutes of sign-in. It removes team memberships. To return, sign in again and request another invitation.
 
-**For owners.** Find your organization ID in **Manage → Organization SSO**. Have the operator register the provider using the [hosted SSO setup guide](https://github.com/alliecatowo/pgarbor/tree/main/console/free#hosted-organization-sso). You can still invite personal accounts. The preview does not enforce SSO on every member, import directory groups or sync offboarding. Remove a departing member from all teams immediately. Deleting an organization deletes its work profiles.
+**For owners.** Find your organization ID in **Manage → Organization SSO**. Have the operator register the provider using the [hosted SSO setup guide](https://github.com/alliecatowo/pgarbor/tree/main/console/free#hosted-organization-sso). Personal accounts can join by default. You can [require SSO for teams](#require-sso-for-teams). Directory groups and offboarding do not sync automatically. Remove a departing member from all teams immediately. Deleting an organization deletes its work profiles.
+
+### Require SSO for teams
+
+Use this setting when every teammate must sign in through your organization’s identity provider. It covers all current and future teams in one organization. The owner keeps a separate personal login for administration and recovery. App tokens, workflow identities and downloaded copies have separate access controls.
+
+1. Open **Projects → Organizations & teams → Manage → Organization SSO**. Test sign-in with a work profile in a separate browser. If you enable the rule before configuring a provider, new teammates cannot join until setup is complete.
+2. Review **People & access**. Each person is labeled **Personal account** or **Work profile**. Invite their work profile and grant the access it needs. Save review feedback before [removing personal memberships and pending invitations](#remove-someone-from-an-organization). A personal account stays personal even if its email matches the work profile.
+3. Refresh teams. Enter your owner password and select **Require SSO for teams**. If a personal invitation arrived while you were working, review it before trying again.
+4. Invite teammates with codes from their work profiles. Check **Account security → Security history** for the policy change.
+
+Removing the provider leaves the rule in place. To permit personal accounts again, confirm your password and choose **Allow personal invitations**. Previous memberships and grants stay revoked.
 
 ### Share a save with a teammate
 
