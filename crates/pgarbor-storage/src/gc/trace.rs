@@ -21,6 +21,11 @@ use std::ops::Bound;
 /// Maximum b-tree depth a walk descends to (root = depth 0), matching `get` / `RangeIter`.
 const MAX_TREE_DEPTH: u32 = 64;
 
+/// Maximum bitmap words allocated by `ReachSet::try_new` (16M u64s = 128 MiB, 1B+ pages).
+const MAX_REACH_SET_WORDS: usize = 16 * 1024 * 1024;
+/// Maximum page count for the per-root `owner` + `stamp` arrays (16M pages = 128 MiB).
+const MAX_OWNER_TABLE_PAGES: usize = 16 * 1024 * 1024;
+
 /// Bytes of `u32::MAX` used as the "unowned" marker in the owner array.
 const OWNER_NONE: u32 = u32::MAX;
 /// Owner-array marker for a page reachable from more than one root.
@@ -65,7 +70,36 @@ pub struct ReachSet {
 
 impl ReachSet {
     pub fn new(page_count: u64) -> ReachSet {
-        ReachSet { bits: vec![0; (page_count as usize).div_ceil(64) + 1], page_count, count: 0 }
+        let words = page_count / 64 + 1;
+        let len = usize::try_from(words)
+            .ok()
+            .filter(|&n| n <= MAX_REACH_SET_WORDS)
+            .unwrap_or(0);
+        let effective = if len == 0 { 0 } else { page_count };
+        ReachSet { bits: vec![0; len], page_count: effective, count: 0 }
+    }
+    /// Checked constructor rejecting truncated, overflowing, or excessively large `page_count`
+    /// values (e.g. corrupt superblocks on 32-bit/`wasm32` or 64-bit hosts).
+    pub fn try_new(page_count: u64) -> Result<ReachSet> {
+        let words = (page_count / 64)
+            .checked_add(1)
+            .ok_or_else(|| error::corrupt("page_count overflows reachability bitmap size"))?;
+        let len = usize::try_from(words)
+            .map_err(|_| error::corrupt(format!("page_count {page_count} exceeds addressable bitmap size")))?;
+        if len > MAX_REACH_SET_WORDS {
+            return Err(error::corrupt(format!(
+                "page_count {page_count} exceeds maximum supported reachability bitmap size"
+            )));
+        }
+        let mut bits = Vec::new();
+        bits.try_reserve_exact(len).map_err(|_| {
+            PgError::new(
+                pgarbor_common::SqlState::OUT_OF_MEMORY,
+                format!("out of memory allocating reachability bitmap for {page_count} pages"),
+            )
+        })?;
+        bits.resize(len, 0);
+        Ok(ReachSet { bits, page_count, count: 0 })
     }
     pub fn page_count(&self) -> u64 {
         self.page_count
@@ -232,7 +266,7 @@ pub fn visit_tree(
 #[allow(unused_variables)]
 pub fn trace(src: &dyn PageSource, page_count: u64, roots: &[NamedRoot], per_root: bool) -> Result<TraceResult> {
     // Global pass: one walk over all roots, skipping anything already marked.
-    let mut reachable = ReachSet::new(page_count);
+    let mut reachable = ReachSet::try_new(page_count)?;
     let mut kinds = KindCounts::default();
     for r in roots {
         if r.root.is_none() {
@@ -259,9 +293,32 @@ pub fn trace(src: &dyn PageSource, page_count: u64, roots: &[NamedRoot], per_roo
     if roots.len() >= OWNER_SHARED as usize {
         return Err(PgError::internal("too many roots to trace"));
     }
-    let n = page_count as usize;
-    let mut owner = vec![OWNER_NONE; n + 1];
-    let mut stamp = vec![0u32; n + 1];
+    let n = usize::try_from(page_count)
+        .map_err(|_| error::corrupt(format!("page_count {page_count} exceeds addressable trace table size")))?;
+    let len = n
+        .checked_add(1)
+        .ok_or_else(|| error::corrupt("page_count overflows trace owner table size"))?;
+    if len > MAX_OWNER_TABLE_PAGES {
+        return Err(error::corrupt(format!(
+            "page_count {page_count} exceeds maximum supported per-root trace size"
+        )));
+    }
+    let mut owner = Vec::new();
+    owner.try_reserve_exact(len).map_err(|_| {
+        PgError::new(
+            pgarbor_common::SqlState::OUT_OF_MEMORY,
+            format!("out of memory allocating trace owner table for {page_count} pages"),
+        )
+    })?;
+    owner.resize(len, OWNER_NONE);
+    let mut stamp = Vec::new();
+    stamp.try_reserve_exact(len).map_err(|_| {
+        PgError::new(
+            pgarbor_common::SqlState::OUT_OF_MEMORY,
+            format!("out of memory allocating trace stamp table for {page_count} pages"),
+        )
+    })?;
+    stamp.resize(len, 0u32);
     let mut pages_per_root: Vec<u64> = Vec::with_capacity(roots.len());
     for (i, r) in roots.iter().enumerate() {
         let idx = i as u32;
@@ -472,5 +529,18 @@ mod tests {
         assert_eq!(roots[1], NamedRoot { label: "main".into(), root: PageId(9) });
         assert_eq!(roots[2], NamedRoot { label: "snap".into(), root: PageId(5) });
         assert!(collect_roots(&src, PageId::NONE, &resolver).unwrap().is_empty());
+    }
+
+    #[test]
+    fn huge_page_count_rejected_without_oom_or_truncation() {
+        for bad in [u64::MAX, (MAX_REACH_SET_WORDS as u64) * 64 + 64] {
+            let err = ReachSet::try_new(bad).unwrap_err();
+            assert_eq!(err.sqlstate.code(), "XX001");
+        }
+        let src = sample();
+        let err = trace(&src, u64::MAX, &[], false).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "XX001");
+        let err = trace(&src, (MAX_OWNER_TABLE_PAGES as u64) + 1, &[], true).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "XX001");
     }
 }

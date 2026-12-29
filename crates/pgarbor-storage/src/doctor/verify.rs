@@ -255,23 +255,11 @@ fn has_error_since(issues: &[Issue], from: usize) -> bool {
 
 fn unopened_report(path: &Path, level: VerifyLevel, file_len: u64, slots: [SlotStatus; 2]) -> DoctorReport {
     DoctorReport {
-        path: PathBuf::from(path),
-        level,
-        file_len,
-        slots,
-        page_size: None,
-        format_version: None,
-        db_uuid: None,
-        commit_seq: None,
-        directory_root: None,
-        page_count: None,
-        recovery: None,
-        pages_checked: 0,
-        reachable_pages: 0,
-        unreachable_pages: 0,
-        kinds: KindCounts::default(),
-        roots: Vec::new(),
-        issues: Vec::new(),
+        path: PathBuf::from(path), level, file_len, slots,
+        page_size: None, format_version: None, db_uuid: None, commit_seq: None,
+        directory_root: None, page_count: None, recovery: None,
+        pages_checked: 0, reachable_pages: 0, unreachable_pages: 0,
+        kinds: KindCounts::default(), roots: Vec::new(), issues: Vec::new(),
     }
 }
 
@@ -338,7 +326,14 @@ fn verify_roots(snap: &Snapshot, resolver: &dyn RootResolver, dir: PageId, repor
 fn verify_full(snap: &Snapshot, resolver: &dyn RootResolver, report: &mut DoctorReport) -> Result<()> {
     let dir = snap.directory_root();
     let page_count = snap.page_count();
-    let mut seen = ReachSet::new(page_count);
+    let mut seen = match ReachSet::try_new(page_count) {
+        Ok(s) => s,
+        Err(e) if is_corruption(&e) => {
+            report.issues.push(corrupt_issue(&e, None, None));
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     let mut seen_meta: HashMap<PageId, NodeMeta> = HashMap::new();
     let mut checked = 0u64;
 
@@ -433,47 +428,15 @@ impl<'a> TreeCheck<'a> {
         }
     }
 
-    fn validate_cached_node(
-        &self,
-        f: &Frame,
-        meta: &NodeMeta,
-        issues: &mut Vec<Issue>,
-    ) {
-        if let Some(want) = f.expect_level
-            && meta.level != want
-        {
-            issues.push(Issue::error(
-                Some(f.id),
-                Some(self.label),
-                format!(
-                    "shared page {} has level {} where level {want} was expected (non-uniform depth)",
-                    f.id.0, meta.level
-                ),
-            ));
+    fn validate_cached_node(&self, f: &Frame, meta: &NodeMeta, issues: &mut Vec<Issue>) {
+        if let Some(want) = f.expect_level && meta.level != want {
+            issues.push(Issue::error(Some(f.id), Some(self.label), format!("shared page {} has level {} where level {want} was expected (non-uniform depth)", f.id.0, meta.level)));
         }
-        if let Some(min_k) = meta.min_key.as_deref()
-            && !in_bounds(min_k, f.lo.as_deref(), f.hi.as_deref())
-        {
-            issues.push(Issue::error(
-                Some(f.id),
-                Some(self.label),
-                format!(
-                    "shared page {} minimum key lies outside the key range of its parent separators",
-                    f.id.0
-                ),
-            ));
+        if let Some(min_k) = meta.min_key.as_deref() && !in_bounds(min_k, f.lo.as_deref(), f.hi.as_deref()) {
+            issues.push(Issue::error(Some(f.id), Some(self.label), format!("shared page {} minimum key lies outside the key range of its parent separators", f.id.0)));
         }
-        if let Some(max_k) = meta.max_key.as_deref()
-            && !in_bounds(max_k, f.lo.as_deref(), f.hi.as_deref())
-        {
-            issues.push(Issue::error(
-                Some(f.id),
-                Some(self.label),
-                format!(
-                    "shared page {} maximum key lies outside the key range of its parent separators",
-                    f.id.0
-                ),
-            ));
+        if let Some(max_k) = meta.max_key.as_deref() && !in_bounds(max_k, f.lo.as_deref(), f.hi.as_deref()) {
+            issues.push(Issue::error(Some(f.id), Some(self.label), format!("shared page {} maximum key lies outside the key range of its parent separators", f.id.0)));
         }
     }
 
@@ -487,19 +450,19 @@ impl<'a> TreeCheck<'a> {
     ) -> Result<Vec<Frame>> {
         let id = f.id;
         if !self.seen_in_tree.insert(id) {
-            issues.push(Issue::error(
-                Some(id),
-                Some(self.label),
-                format!("page {} referenced twice (cycle or shared subtree inside one tree)", id.0),
-            ));
+            issues.push(Issue::error(Some(id), Some(self.label), format!("page {} referenced twice (cycle or shared subtree inside one tree)", id.0)));
             return Ok(Vec::new());
         }
         if seen_global.contains(id) {
-            // Already verified through another tree of this snapshot: still validate level and
-            // key bounds against this parent frame.
+            // Already verified through another tree of this snapshot: still validate kind, level,
+            // and key bounds against this parent frame.
             if let Some(meta) = seen_meta.get(&id) {
                 self.validate_cached_node(f, meta, issues);
-            } else if let Ok(page) = self.src.read_page(id) {
+            } else {
+                let page = match self.src.read_page(id) {
+                    Ok(p) => p,
+                    Err(e) => return self.fail(e, id, issues),
+                };
                 let meta = match page.kind {
                     PageKind::Leaf => leaf_spans(id, &page.payload).ok().map(|spans| NodeMeta {
                         level: 0,
@@ -511,7 +474,10 @@ impl<'a> TreeCheck<'a> {
                         min_key: spans.first().map(|s| internal_span_key(&page.payload, s).to_vec()),
                         max_key: spans.last().map(|s| internal_span_key(&page.payload, s).to_vec()),
                     }),
-                    _ => None,
+                    other => {
+                        issues.push(Issue::error(Some(id), Some(self.label), format!("expected a leaf or internal node page, found {} page", other.name())));
+                        None
+                    }
                 };
                 if let Some(m) = meta {
                     self.validate_cached_node(f, &m, issues);
@@ -530,11 +496,7 @@ impl<'a> TreeCheck<'a> {
             PageKind::Leaf => self.check_leaf(f, &page, seen_global, seen_meta, issues),
             PageKind::Internal => self.check_internal(f, &page, seen_meta, issues),
             other => {
-                issues.push(Issue::error(
-                    Some(id),
-                    Some(self.label),
-                    format!("expected a leaf or internal node page, found {} page", other.name()),
-                ));
+                issues.push(Issue::error(Some(id), Some(self.label), format!("expected a leaf or internal node page, found {} page", other.name())));
                 Ok(Vec::new())
             }
         }
@@ -549,30 +511,19 @@ impl<'a> TreeCheck<'a> {
         issues: &mut Vec<Issue>,
     ) -> Result<Vec<Frame>> {
         let id = f.id;
-        if let Some(want) = f.expect_level
-            && want != 0 {
-                issues.push(Issue::error(
-                    Some(id),
-                    Some(self.label),
-                    format!("leaf page found where a level {want} node was expected (non-uniform depth)"),
-                ));
-                return Ok(Vec::new());
-            }
+        if let Some(want) = f.expect_level && want != 0 {
+            issues.push(Issue::error(Some(id), Some(self.label), format!("leaf page found where a level {want} node was expected (non-uniform depth)")));
+            return Ok(Vec::new());
+        }
         let spans = match leaf_spans(id, &page.payload) {
             Ok(s) => s,
             Err(e) => return self.fail(e, id, issues),
         };
         self.stats.leaves += 1;
         self.stats.entries += spans.len() as u64;
-        if f.is_root {
-            self.stats.height = 1;
-        }
+        if f.is_root { self.stats.height = 1; }
         if page.payload.len() > self.cap {
-            issues.push(Issue::error(
-                Some(id),
-                Some(self.label),
-                format!("leaf of {} bytes exceeds node capacity {}", page.payload.len(), self.cap),
-            ));
+            issues.push(Issue::error(Some(id), Some(self.label), format!("leaf of {} bytes exceeds node capacity {}", page.payload.len(), self.cap)));
         }
         if spans.is_empty() {
             let msg = if f.is_root {
@@ -594,39 +545,20 @@ impl<'a> TreeCheck<'a> {
         for (i, s) in spans.iter().enumerate() {
             let key = span_key(payload, s);
             if key.len() > self.max_key {
-                issues.push(Issue::error(
-                    Some(id),
-                    Some(self.label),
-                    format!("key {i} of {} bytes exceeds maximum key length {}", key.len(), self.max_key),
-                ));
+                issues.push(Issue::error(Some(id), Some(self.label), format!("key {i} of {} bytes exceeds maximum key length {}", key.len(), self.max_key)));
             }
             if !in_bounds(key, f.lo.as_deref(), f.hi.as_deref()) {
-                issues.push(Issue::error(
-                    Some(id),
-                    Some(self.label),
-                    format!("key {i} lies outside the key range of its parent separators"),
-                ));
+                issues.push(Issue::error(Some(id), Some(self.label), format!("key {i} lies outside the key range of its parent separators")));
             }
             if let LeafValueRef::Overflow { first, len } = span_value(payload, s) {
                 if (len as usize) <= self.max_inline {
-                    issues.push(Issue::warning(
-                        Some(id),
-                        Some(self.label),
-                        format!("overflow value of {len} bytes could be inline"),
-                    ));
+                    issues.push(Issue::warning(Some(id), Some(self.label), format!("overflow value of {len} bytes could be inline")));
                 }
                 match chain_pages(self.src, first, len) {
                     Ok(chain) => {
                         for p in chain {
                             if !self.seen_in_tree.insert(p) {
-                                issues.push(Issue::error(
-                                    Some(p),
-                                    Some(self.label),
-                                    format!(
-                                        "page {} referenced twice (cycle or shared subtree inside one tree)",
-                                        p.0
-                                    ),
-                                ));
+                                issues.push(Issue::error(Some(p), Some(self.label), format!("page {} referenced twice (cycle or shared subtree inside one tree)", p.0)));
                                 continue;
                             }
                             if seen_global.contains(p) {
@@ -862,5 +794,52 @@ mod tests {
             .expect("verify_file must return a report instead of aborting");
         assert!(!report.is_ok());
         assert!(report.errors().next().is_some());
+    }
+
+    #[test]
+    fn shared_page_validates_level_bounds_and_kind() {
+        use crate::btree::node::{InternalEntry, InternalNode, LeafEntry, LeafNode, LeafValue};
+        use crate::format::page::Page;
+        use pgarbor_common::CommitSeq;
+
+        struct MapSrc { ps: u32, pages: HashMap<u64, PageRef> }
+        impl PageSource for MapSrc {
+            fn page_size(&self) -> u32 { self.ps }
+            fn read_page(&self, id: PageId) -> Result<PageRef> {
+                self.pages.get(&id.0).cloned().ok_or_else(|| error::page_out_of_range(id, 10))
+            }
+        }
+        let ps = 4096;
+        let leaf = LeafNode { entries: vec![LeafEntry { key: b"m".to_vec(), value: LeafValue::Inline(b"1".to_vec()) }] }.encode(ps).unwrap();
+        let right = LeafNode { entries: vec![LeafEntry { key: b"z".to_vec(), value: LeafValue::Inline(b"2".to_vec()) }] }.encode(ps).unwrap();
+        let bad_lvl = InternalNode { level: 2, first_child: PageId(1), entries: vec![InternalEntry { key: b"q".to_vec(), child: PageId(2) }] }.encode(ps).unwrap();
+        let bad_bnd = InternalNode { level: 1, first_child: PageId(2), entries: vec![InternalEntry { key: b"n".to_vec(), child: PageId(1) }] }.encode(ps).unwrap();
+        let mut src = MapSrc { ps, pages: HashMap::new() };
+        for (id, kind, payload) in [(1, PageKind::Leaf, leaf), (2, PageKind::Leaf, right), (3, PageKind::Internal, bad_lvl), (4, PageKind::Internal, bad_bnd), (5, PageKind::Overflow, vec![0; 16])] {
+            src.pages.insert(id, Arc::new(Page { id: PageId(id), kind, commit_seq: CommitSeq(1), payload }));
+        }
+        let (mut seen, mut meta, mut issues) = (ReachSet::new(10), HashMap::new(), Vec::new());
+        verify_tree_inner(&src, PageId(1), "t1", &mut seen, &mut meta, &mut issues).unwrap();
+        assert!(issues.is_empty());
+        verify_tree_inner(&src, PageId(3), "t2", &mut seen, &mut meta, &mut issues).unwrap();
+        assert!(issues.iter().any(|i| i.message.contains("level 1 was expected")));
+        issues.clear();
+        verify_tree_inner(&src, PageId(4), "t3", &mut seen, &mut meta, &mut issues).unwrap();
+        assert!(issues.iter().any(|i| i.message.contains("minimum key lies outside")));
+        issues.clear();
+        seen.insert(PageId(5));
+        verify_tree_inner(&src, PageId(5), "t4", &mut seen, &mut meta, &mut issues).unwrap();
+        assert!(issues.iter().any(|i| i.message.contains("expected a leaf or internal node page")));
+    }
+
+    #[test]
+    fn verify_container_reads_current_slots_after_commit() {
+        let vfs = MemVfs::new();
+        let path = Path::new("slots.pga");
+        let c = Container::create_with(Arc::new(vfs), path, &CreateOptions::default()).unwrap();
+        assert!(matches!(c.recovery_report().slots[1], SlotStatus::Empty));
+        put_keys(&c, 0..5).unwrap();
+        let report = verify_container(&c, &NoNestedRoots, VerifyLevel::None).unwrap();
+        assert!(report.slots[1].valid().is_some(), "expected updated slot 1, got {:?}", report.slots);
     }
 }

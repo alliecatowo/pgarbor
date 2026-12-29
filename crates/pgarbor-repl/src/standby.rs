@@ -530,12 +530,11 @@ impl StandbyNode {
             if now >= deadline {
                 return Err(PgError::new(SqlState::QUERY_CANCELED, "timed out waiting for standby initial snapshot"));
             }
-            let (next, _) = self
-                .shared
-                .ready_cv
-                .wait_timeout(ready, deadline - now)
-                .unwrap_or_else(|e| e.into_inner());
+            let (next, _) = self.shared.ready_cv.wait_timeout(ready, deadline - now).unwrap_or_else(|e| e.into_inner());
             ready = next;
+        }
+        if let Some(err) = self.shared.fatal_error.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Err(err);
         }
         Ok(())
     }
