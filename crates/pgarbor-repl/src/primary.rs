@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use pgarbor::Database;
 use pgarbor_common::{PageId, PgError, Result, SqlState};
+use pgarbor_storage::container::recovery::read_slots;
+use pgarbor_storage::format::consts::FEATURE_ENCRYPTED_PAGES;
 use pgarbor_wire::{Server, ServerConfig};
 
 use crate::meta::{
@@ -154,14 +156,65 @@ pub struct ReplicationServer {
     workers: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn ensure_primary_unencrypted(db: &Database) -> Result<()> {
+    let c = db.engine().container();
+    if c.vfs().is_encrypted()
+        || (c.superblock().feature_flags & FEATURE_ENCRYPTED_PAGES) != 0
+    {
+        return Err(PgError::unimplemented(
+            "REPL-ENC",
+            "streaming replication is unsupported on encrypted databases",
+        ));
+    }
+    let snap = c.snapshot();
+    if let Ok(slots) = read_slots(snap.pager().file(), c.path())
+        && slots.iter().any(|s| s.valid().is_some_and(|sb| (sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0))
+    {
+        return Err(PgError::unimplemented(
+            "REPL-ENC",
+            "streaming replication is unsupported on encrypted databases",
+        ));
+    }
+    Ok(())
+}
+
 impl ReplicationServer {
     pub fn start(db: Database, cfg: ReplicationServerConfig) -> Result<Self> {
-        let identity = init_primary_identity(&db)?;
+        ensure_primary_unencrypted(&db)?;
         let bind_host = if cfg.host.eq_ignore_ascii_case("localhost") {
             "127.0.0.1"
         } else {
             cfg.host.trim_start_matches('[').trim_end_matches(']')
         };
+        if !is_loopback_host(bind_host) && cfg.auth_token.is_none() && !cfg.allow_nonloopback {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!(
+                    "refusing to bind unauthenticated replication listener on non-loopback host \"{bind_host}\""
+                ),
+            )
+            .with_hint("Set ReplicationServerConfig::auth_token or explicitly opt in with allow_nonloopback."));
+        }
+        let identity = init_primary_identity(&db)?;
         let listener = TcpListener::bind((bind_host, cfg.port)).map_err(|e| {
             let msg = if e.kind() == io::ErrorKind::AddrInUse {
                 format!("could not bind replication listener {}:{}: address in use", cfg.host, cfg.port)
@@ -194,8 +247,12 @@ impl ReplicationServer {
                             if stream.set_nonblocking(false).is_err() || stream.set_nodelay(true).is_err() {
                                 continue;
                             }
-                            if t_workers.lock().unwrap_or_else(|e| e.into_inner()).len() >= t_cfg.max_standbys {
-                                continue;
+                            {
+                                let mut workers = t_workers.lock().unwrap_or_else(|e| e.into_inner());
+                                workers.retain(|h| !h.is_finished());
+                                if workers.len() >= t_cfg.max_standbys {
+                                    continue;
+                                }
                             }
                             let w_db = t_db.clone();
                             let w_cfg = t_cfg.clone();
@@ -296,8 +353,7 @@ impl ReplicationServer {
 
 impl Drop for ReplicationServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        self.hub.request_stop();
+        let _ = self.shutdown();
     }
 }
 
@@ -310,11 +366,17 @@ pub struct ReplicatedServer {
 
 impl ReplicatedServer {
     pub fn start(db: Database, mut cfg: ServerConfig, repl_cfg: ReplicationServerConfig) -> Result<Self> {
+        let sync_mode = repl_cfg.sync_mode.clone();
         let repl = ReplicationServer::start(db.clone(), repl_cfg)?;
         let hub = repl.hub();
         let prev = cfg.on_commit.take();
         cfg.on_commit = Some(Arc::new(move |seq| {
             hub.notify_primary_commit(seq);
+            if matches!(sync_mode, SyncReplMode::Sync { .. })
+                && let Err(err) = hub.wait_for_sync_ack(seq, &sync_mode)
+            {
+                eprintln!("pgarbor-repl: synchronous ack failed for commit {seq}: {}", err.message);
+            }
             if let Some(cb) = &prev {
                 cb(seq);
             }
@@ -397,14 +459,44 @@ fn serve_standby_stream(
     stream.write_all(&REPL_MAGIC).map_err(|e| PgError::io("replication greeting write", &e))?;
     stream.flush().map_err(|e| PgError::io("replication greeting flush", &e))?;
 
-    let hello = match recv_repl_frame(&mut stream)? {
-        Some(ReplFrame::Hello(h)) => h,
-        Some(_) => {
-            let err = protocol_err("expected Hello frame");
-            send_error_and_flush(&mut stream, &err);
-            return Err(err);
+    let first_frame = recv_repl_frame(&mut stream)?;
+    let hello = if let Some(expected_token) = cfg.auth_token.as_deref() {
+        match first_frame {
+            Some(ReplFrame::Auth { token }) if ct_eq_bytes(&token, expected_token.as_bytes()) => {}
+            Some(_) => {
+                let err = PgError::new(
+                    SqlState::INVALID_PASSWORD,
+                    "replication authentication failed",
+                );
+                send_error_and_flush(&mut stream, &err);
+                return Err(err);
+            }
+            None => return Ok(()),
         }
-        None => return Ok(()),
+        match recv_repl_frame(&mut stream)? {
+            Some(ReplFrame::Hello(h)) => h,
+            Some(_) => {
+                let err = protocol_err("expected Hello frame");
+                send_error_and_flush(&mut stream, &err);
+                return Err(err);
+            }
+            None => return Ok(()),
+        }
+    } else {
+        match first_frame {
+            Some(ReplFrame::Hello(h)) => h,
+            Some(ReplFrame::Auth { .. }) => {
+                let err = protocol_err("unexpected Auth frame when server requires no token");
+                send_error_and_flush(&mut stream, &err);
+                return Err(err);
+            }
+            Some(_) => {
+                let err = protocol_err("expected Hello frame");
+                send_error_and_flush(&mut stream, &err);
+                return Err(err);
+            }
+            None => return Ok(()),
+        }
     };
     if hello.protocol_version != REPL_PROTOCOL_VERSION {
         let err = PgError::new(
@@ -454,13 +546,21 @@ fn serve_standby_stream(
     let r_stop = Arc::clone(&stop);
     let conn_closed = Arc::new(AtomicBool::new(false));
     let r_closed = Arc::clone(&conn_closed);
+    let bound_standby_id = hello.standby_id;
     let reader_handle = std::thread::Builder::new()
         .name("pgarbor-repl-ack-reader".to_string())
         .spawn(move || {
             while !r_stop.load(Ordering::Acquire) && !r_closed.load(Ordering::Acquire) {
                 match recv_repl_frame_poll(&mut ack_stream) {
                     Ok(Some(Some(ReplFrame::Ack(ack)))) => {
-                        r_hub.record_ack(ack.standby_id, ack.writer_epoch, expected_epoch, ack.commit_seq);
+                        if ack.standby_id == bound_standby_id {
+                            r_hub.record_ack(
+                                bound_standby_id,
+                                ack.writer_epoch,
+                                expected_epoch,
+                                ack.commit_seq,
+                            );
+                        }
                     }
                     Ok(Some(Some(ReplFrame::Ping))) | Ok(Some(None)) => {}
                     Ok(Some(Some(ReplFrame::Bye))) | Ok(None) => {
@@ -487,8 +587,26 @@ fn serve_standby_stream(
 
     let result = (|| -> Result<()> {
         while !stop.load(Ordering::Acquire) && !conn_closed.load(Ordering::Acquire) {
-            let snap = db.engine().container().snapshot();
+            let container = db.engine().container();
+            let snap = loop {
+                if container.has_pending_durable() {
+                    container.flush_durable()?;
+                }
+                let s = container.snapshot();
+                if s.pager().deferred_page_count() == 0 {
+                    break s;
+                }
+                container.flush_durable()?;
+            };
             let sb = *snap.superblock();
+            if (sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
+                let err = PgError::unimplemented(
+                    "REPL-ENC",
+                    "streaming replication is unsupported on encrypted databases",
+                );
+                send_error_and_flush(&mut stream, &err);
+                return Err(err);
+            }
             let cur_seq = sb.commit_seq.0;
             if force_full || cur_seq > last_seq {
                 let cur_dir = snap.directory();

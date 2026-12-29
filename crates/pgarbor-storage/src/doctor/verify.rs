@@ -23,7 +23,7 @@ use crate::io::{LockMode, OpenMode, Vfs};
 use crate::pager::PageSource;
 use crate::roots::RootResolver;
 use pgarbor_common::{PageId, PgError, Result, SqlState};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -62,6 +62,25 @@ pub fn verify_tree(
     seen_global: &mut ReachSet,
     issues: &mut Vec<Issue>,
 ) -> Result<TreeStats> {
+    let mut seen_meta: HashMap<PageId, NodeMeta> = HashMap::new();
+    verify_tree_inner(src, root, label, seen_global, &mut seen_meta, issues)
+}
+
+#[derive(Clone, Debug)]
+struct NodeMeta {
+    level: u16,
+    min_key: Option<Vec<u8>>,
+    max_key: Option<Vec<u8>>,
+}
+
+fn verify_tree_inner(
+    src: &dyn PageSource,
+    root: PageId,
+    label: &str,
+    seen_global: &mut ReachSet,
+    seen_meta: &mut HashMap<PageId, NodeMeta>,
+    issues: &mut Vec<Issue>,
+) -> Result<TreeStats> {
     if root.is_none() {
         return Ok(TreeStats::default());
     }
@@ -77,7 +96,7 @@ pub fn verify_tree(
     };
     let mut stack = vec![Frame { id: root, expect_level: None, lo: None, hi: None, is_root: true }];
     while let Some(frame) = stack.pop() {
-        let children = tc.check_frame(&frame, seen_global, issues)?;
+        let children = tc.check_frame(&frame, seen_global, seen_meta, issues)?;
         stack.extend(children.into_iter().rev());
     }
     Ok(tc.stats)
@@ -138,7 +157,7 @@ pub fn verify_container(c: &Container, resolver: &dyn RootResolver, level: Verif
     let snap = c.snapshot();
     let mut report = verify_snapshot(&snap, resolver, level)?;
     let rec = c.recovery_report();
-    report.slots = rec.slots.clone();
+    report.slots = read_slots(snap.pager().file(), c.path()).unwrap_or_else(|_| rec.slots.clone());
     report.recovery = Some(rec.clone());
     Ok(report)
 }
@@ -160,7 +179,15 @@ pub fn verify_file(vfs: Arc<dyn Vfs>, path: &Path, resolver: &dyn RootResolver, 
         }
     })?;
     let slots = read_slots(&*file, path)?;
-    let file_len = file.len().map_err(|e| error::read_failed(path, &e))?;
+    let file_len = match file.len() {
+        Ok(n) => n,
+        Err(e) => {
+            drop(file);
+            let mut report = unopened_report(path, level, 0, slots);
+            report.issues.push(Issue::error(None, None, format!("could not determine file length: {e}")));
+            return Ok(report);
+        }
+    };
     let chosen = choose_slot(path, &slots);
     // Release the handle (and its shared lock) before the container opens the same file.
     drop(file);
@@ -254,9 +281,10 @@ fn tree_checked(
     root: PageId,
     label: &str,
     seen: &mut ReachSet,
+    seen_meta: &mut HashMap<PageId, NodeMeta>,
     issues: &mut Vec<Issue>,
 ) -> Result<TreeStats> {
-    match verify_tree(snap, root, label, seen, issues) {
+    match verify_tree_inner(snap, root, label, seen, seen_meta, issues) {
         Ok(stats) => Ok(stats),
         Err(e) if is_corruption(&e) => {
             issues.push(corrupt_issue(&e, Some(root), Some(label)));
@@ -311,13 +339,14 @@ fn verify_full(snap: &Snapshot, resolver: &dyn RootResolver, report: &mut Doctor
     let dir = snap.directory_root();
     let page_count = snap.page_count();
     let mut seen = ReachSet::new(page_count);
+    let mut seen_meta: HashMap<PageId, NodeMeta> = HashMap::new();
     let mut checked = 0u64;
 
     let before_dir = report.issues.len();
     let roots = if dir.is_none() {
         Vec::new()
     } else {
-        let stats = tree_checked(snap, dir, "directory", &mut seen, &mut report.issues)?;
+        let stats = tree_checked(snap, dir, "directory", &mut seen, &mut seen_meta, &mut report.issues)?;
         checked += stats.pages;
         match collect_roots(snap, dir, resolver) {
             Ok(r) => r,
@@ -333,7 +362,7 @@ fn verify_full(snap: &Snapshot, resolver: &dyn RootResolver, report: &mut Doctor
     // collect_roots lists the directory first; it was verified above.
     let skip = if dir.is_none() { 0 } else { 1 };
     for r in roots.iter().skip(skip) {
-        let stats = tree_checked(snap, r.root, &r.label, &mut seen, &mut report.issues)?;
+        let stats = tree_checked(snap, r.root, &r.label, &mut seen, &mut seen_meta, &mut report.issues)?;
         checked += stats.pages;
     }
 
@@ -404,8 +433,58 @@ impl<'a> TreeCheck<'a> {
         }
     }
 
+    fn validate_cached_node(
+        &self,
+        f: &Frame,
+        meta: &NodeMeta,
+        issues: &mut Vec<Issue>,
+    ) {
+        if let Some(want) = f.expect_level
+            && meta.level != want
+        {
+            issues.push(Issue::error(
+                Some(f.id),
+                Some(self.label),
+                format!(
+                    "shared page {} has level {} where level {want} was expected (non-uniform depth)",
+                    f.id.0, meta.level
+                ),
+            ));
+        }
+        if let Some(min_k) = meta.min_key.as_deref()
+            && !in_bounds(min_k, f.lo.as_deref(), f.hi.as_deref())
+        {
+            issues.push(Issue::error(
+                Some(f.id),
+                Some(self.label),
+                format!(
+                    "shared page {} minimum key lies outside the key range of its parent separators",
+                    f.id.0
+                ),
+            ));
+        }
+        if let Some(max_k) = meta.max_key.as_deref()
+            && !in_bounds(max_k, f.lo.as_deref(), f.hi.as_deref())
+        {
+            issues.push(Issue::error(
+                Some(f.id),
+                Some(self.label),
+                format!(
+                    "shared page {} maximum key lies outside the key range of its parent separators",
+                    f.id.0
+                ),
+            ));
+        }
+    }
+
     /// Check one page; returns the children to visit, in ascending key order.
-    fn check_frame(&mut self, f: &Frame, seen_global: &mut ReachSet, issues: &mut Vec<Issue>) -> Result<Vec<Frame>> {
+    fn check_frame(
+        &mut self,
+        f: &Frame,
+        seen_global: &mut ReachSet,
+        seen_meta: &mut HashMap<PageId, NodeMeta>,
+        issues: &mut Vec<Issue>,
+    ) -> Result<Vec<Frame>> {
         let id = f.id;
         if !self.seen_in_tree.insert(id) {
             issues.push(Issue::error(
@@ -416,7 +495,29 @@ impl<'a> TreeCheck<'a> {
             return Ok(Vec::new());
         }
         if seen_global.contains(id) {
-            // Already verified through another tree of this snapshot: checked once.
+            // Already verified through another tree of this snapshot: still validate level and
+            // key bounds against this parent frame.
+            if let Some(meta) = seen_meta.get(&id) {
+                self.validate_cached_node(f, meta, issues);
+            } else if let Ok(page) = self.src.read_page(id) {
+                let meta = match page.kind {
+                    PageKind::Leaf => leaf_spans(id, &page.payload).ok().map(|spans| NodeMeta {
+                        level: 0,
+                        min_key: spans.first().map(|s| span_key(&page.payload, s).to_vec()),
+                        max_key: spans.last().map(|s| span_key(&page.payload, s).to_vec()),
+                    }),
+                    PageKind::Internal => internal_spans(id, &page.payload).ok().map(|(lvl, _, spans)| NodeMeta {
+                        level: lvl,
+                        min_key: spans.first().map(|s| internal_span_key(&page.payload, s).to_vec()),
+                        max_key: spans.last().map(|s| internal_span_key(&page.payload, s).to_vec()),
+                    }),
+                    _ => None,
+                };
+                if let Some(m) = meta {
+                    self.validate_cached_node(f, &m, issues);
+                    seen_meta.insert(id, m);
+                }
+            }
             return Ok(Vec::new());
         }
         seen_global.insert(id);
@@ -426,8 +527,8 @@ impl<'a> TreeCheck<'a> {
         };
         self.stats.pages += 1;
         match page.kind {
-            PageKind::Leaf => self.check_leaf(f, &page, seen_global, issues),
-            PageKind::Internal => self.check_internal(f, &page, issues),
+            PageKind::Leaf => self.check_leaf(f, &page, seen_global, seen_meta, issues),
+            PageKind::Internal => self.check_internal(f, &page, seen_meta, issues),
             other => {
                 issues.push(Issue::error(
                     Some(id),
@@ -444,6 +545,7 @@ impl<'a> TreeCheck<'a> {
         f: &Frame,
         page: &PageRef,
         seen_global: &mut ReachSet,
+        seen_meta: &mut HashMap<PageId, NodeMeta>,
         issues: &mut Vec<Issue>,
     ) -> Result<Vec<Frame>> {
         let id = f.id;
@@ -481,6 +583,14 @@ impl<'a> TreeCheck<'a> {
             issues.push(Issue::warning(Some(id), Some(self.label), msg));
         }
         let payload: &[u8] = &page.payload;
+        seen_meta.insert(
+            id,
+            NodeMeta {
+                level: 0,
+                min_key: spans.first().map(|s| span_key(payload, s).to_vec()),
+                max_key: spans.last().map(|s| span_key(payload, s).to_vec()),
+            },
+        );
         for (i, s) in spans.iter().enumerate() {
             let key = span_key(payload, s);
             if key.len() > self.max_key {
@@ -537,7 +647,13 @@ impl<'a> TreeCheck<'a> {
         Ok(Vec::new())
     }
 
-    fn check_internal(&mut self, f: &Frame, page: &PageRef, issues: &mut Vec<Issue>) -> Result<Vec<Frame>> {
+    fn check_internal(
+        &mut self,
+        f: &Frame,
+        page: &PageRef,
+        seen_meta: &mut HashMap<PageId, NodeMeta>,
+        issues: &mut Vec<Issue>,
+    ) -> Result<Vec<Frame>> {
         let id = f.id;
         let (level, first_child, spans) = match internal_spans(id, &page.payload) {
             Ok(v) => v,
@@ -564,6 +680,14 @@ impl<'a> TreeCheck<'a> {
             ));
         }
         let payload: &[u8] = &page.payload;
+        seen_meta.insert(
+            id,
+            NodeMeta {
+                level,
+                min_key: spans.first().map(|s| internal_span_key(payload, s).to_vec()),
+                max_key: spans.last().map(|s| internal_span_key(payload, s).to_vec()),
+            },
+        );
         let mut prev: Option<&[u8]> = None;
         for (i, s) in spans.iter().enumerate() {
             let key = internal_span_key(payload, s);
@@ -714,5 +838,29 @@ mod tests {
         assert!(in_bounds(b"b", Some(&b"a"[..]), Some(&b"c"[..])));
         assert!(!in_bounds(b"c", None, Some(&b"c"[..])));
         assert!(in_bounds(b"a", Some(&b"a"[..]), None));
+    }
+
+    #[test]
+    fn verify_file_reports_corrupt_encrypted_superblock_instead_of_aborting() {
+        use crate::io::{EncryptedVfs, EncryptionKey};
+
+        let mem = MemVfs::new();
+        let path = Path::new("enc_corrupt.pga");
+        let enc_vfs = Arc::new(EncryptedVfs::new(
+            mem.clone(),
+            EncryptionKey::from_raw([0x55u8; 32]),
+        ));
+        {
+            let c = Container::create_with(enc_vfs.clone(), path, &CreateOptions::default()).unwrap();
+            put_keys(&c, 0..10).unwrap();
+        }
+        // Corrupt both superblock slots so `EncryptedFile::len()` fails inside `verify_file`.
+        let mut raw = mem.read_bytes(path).unwrap();
+        raw[..8192].fill(0xAA);
+        mem.write_bytes(path, raw);
+        let report = verify_file(enc_vfs, path, &NoNestedRoots, VerifyLevel::Full)
+            .expect("verify_file must return a report instead of aborting");
+        assert!(!report.is_ok());
+        assert!(report.errors().next().is_some());
     }
 }

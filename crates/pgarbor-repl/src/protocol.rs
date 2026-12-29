@@ -12,6 +12,7 @@ pub(crate) const TAG_HELLO: u8 = 0x01;
 pub(crate) const TAG_ACK: u8 = 0x02;
 pub(crate) const TAG_PING: u8 = 0x03;
 pub(crate) const TAG_BYE: u8 = 0x04;
+pub(crate) const TAG_AUTH: u8 = 0x05;
 pub(crate) const TAG_WELCOME: u8 = 0x10;
 pub(crate) const TAG_PAGE_DATA: u8 = 0x11;
 pub(crate) const TAG_COMMIT_BATCH: u8 = 0x12;
@@ -113,6 +114,7 @@ pub(crate) struct CommitBatchMsg {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ReplFrame {
+    Auth { token: Vec<u8> },
     Hello(HelloMsg),
     Ack(AckMsg),
     Ping,
@@ -200,6 +202,12 @@ fn read_frame_raw(stream: &mut impl Read) -> Result<Option<(u8, Vec<u8>)>> {
 
 pub(crate) fn send_repl_frame(stream: &mut impl Write, frame: &ReplFrame) -> Result<()> {
     match frame {
+        ReplFrame::Auth { token } => {
+            if token.len() > 4096 {
+                return Err(protocol_err("replication auth token exceeds 4096 bytes"));
+            }
+            write_frame(stream, TAG_AUTH, token)
+        }
         ReplFrame::Hello(h) => {
             let mut p = Vec::with_capacity(82);
             p.extend_from_slice(&h.protocol_version.to_be_bytes());
@@ -295,6 +303,12 @@ pub(crate) fn recv_repl_frame(stream: &mut impl Read) -> Result<Option<ReplFrame
 fn decode_repl_frame(tag: u8, payload: &[u8]) -> Result<ReplFrame> {
     let mut pos = 0;
     let frame = match tag {
+        TAG_AUTH => {
+            if payload.len() > 4096 {
+                return Err(protocol_err("replication auth token exceeds 4096 bytes"));
+            }
+            ReplFrame::Auth { token: payload.to_vec() }
+        }
         TAG_HELLO => {
             let protocol_version = read_u32_be(payload, &mut pos)?;
             let standby_id = read_arr::<16>(payload, &mut pos)?;

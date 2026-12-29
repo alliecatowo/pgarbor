@@ -101,6 +101,10 @@ pub struct ReplicationServerConfig {
     pub io_timeout: std::time::Duration,
     pub max_standbys: usize,
     pub allow_full_copy_fallback: bool,
+    /// Optional shared authentication token required from connecting standbys before `Hello`.
+    pub auth_token: Option<String>,
+    /// Allow binding to non-loopback addresses without an `auth_token` (discouraged).
+    pub allow_nonloopback: bool,
 }
 
 impl Default for ReplicationServerConfig {
@@ -113,6 +117,8 @@ impl Default for ReplicationServerConfig {
             io_timeout: std::time::Duration::from_secs(30),
             max_standbys: 32,
             allow_full_copy_fallback: false,
+            auth_token: None,
+            allow_nonloopback: false,
         }
     }
 }
@@ -136,6 +142,8 @@ pub struct StandbyConfig {
     pub allow_full_copy: bool,
     /// Optional fixed standby id (generated randomly and persisted otherwise).
     pub standby_id: Option<[u8; 16]>,
+    /// Optional shared authentication token sent to the primary before `Hello`.
+    pub auth_token: Option<String>,
     /// Optional hook called immediately before sending each durable flush `Ack`.
     #[cfg(not(target_arch = "wasm32"))]
     pub before_ack: Option<std::sync::Arc<dyn Fn(u64) + Send + Sync>>,
@@ -158,6 +166,7 @@ impl std::fmt::Debug for StandbyConfig {
             .field("io_timeout", &self.io_timeout)
             .field("allow_full_copy", &self.allow_full_copy)
             .field("standby_id", &self.standby_id)
+            .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
 }
@@ -179,6 +188,7 @@ impl StandbyConfig {
             io_timeout: std::time::Duration::from_secs(30),
             allow_full_copy: false,
             standby_id: None,
+            auth_token: None,
             #[cfg(not(target_arch = "wasm32"))]
             before_ack: None,
         }

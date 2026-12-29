@@ -25,6 +25,7 @@ use crate::error;
 use crate::format::consts::*;
 use pgarbor_common::{CommitSeq, DatabaseUuid, PageId, PgError, Result};
 use serde::Serialize;
+use std::io;
 use std::path::Path;
 
 // CONTRACT
@@ -339,21 +340,106 @@ pub fn choose_slot(path: &Path, slots: &[SlotStatus; 2]) -> Result<SlotChoice> {
     }
 }
 
+/// Fill `out` with cryptographically secure OS random bytes, retrying on `EINTR` and short reads.
+pub(crate) fn fill_os_random(out: &mut [u8]) -> io::Result<()> {
+    if out.is_empty() {
+        return Ok(());
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut done = 0usize;
+        while done < out.len() {
+            // SAFETY: `out[done..]` is valid for `out.len() - done` writable bytes; flags 0 uses
+            // the blocking CSPRNG pool (returns immediately once seeded).
+            let rc = unsafe {
+                libc::getrandom(
+                    out[done..].as_mut_ptr() as *mut libc::c_void,
+                    out.len() - done,
+                    0,
+                )
+            };
+            if rc > 0 {
+                done += rc as usize;
+            } else if rc == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "getrandom returned 0 bytes",
+                ));
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        for chunk in out.chunks_mut(256) {
+            // SAFETY: `chunk` is valid for `chunk.len() <= 256` writable bytes as required by
+            // `getentropy(2)`.
+            let rc = unsafe { libc::getentropy(chunk.as_mut_ptr() as *mut libc::c_void, chunk.len()) };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        return Ok(());
+    }
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))
+    ))]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")?;
+        f.read_exact(out)?;
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "OS CSPRNG is unavailable on this platform",
+        ))
+    }
+}
+
 // CONTRACT
-/// A fresh random RFC 4122 version-4 database UUID. Uses OS randomness (`getrandom(2)` via libc
-/// on Linux/Android), mixed with std's randomly seeded `RandomState`, the time and the pid, so it
-/// also works on targets without libc randomness. Uniqueness, not secrecy, is the requirement.
+/// A fresh random RFC 4122 version-4 database UUID. Uses OS randomness (`getrandom(2)` /
+/// `getentropy(2)` / `/dev/urandom`), mixed with std's randomly seeded `RandomState`, the time
+/// and the pid, so it also works on targets without OS randomness. Uniqueness, not secrecy, is
+/// the requirement.
 pub fn random_db_uuid() -> DatabaseUuid {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut out = [0u8; 16];
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        // SAFETY: buffer is valid for 16 writable bytes; flags 0 = blocking urandom pool.
-        let _ = unsafe { libc::getrandom(out.as_mut_ptr() as *mut libc::c_void, out.len(), 0) };
-    }
+    let _ = fill_os_random(&mut out);
     let now = pgarbor_common::time::SystemTime::now()
         .duration_since(pgarbor_common::time::UNIX_EPOCH)
         .map(|d| d.as_nanos() as u64)

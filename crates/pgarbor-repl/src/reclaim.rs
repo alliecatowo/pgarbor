@@ -9,10 +9,12 @@ use std::time::{Duration, Instant};
 
 use pgarbor_branches::BranchRootResolver;
 use pgarbor_common::{PageId, PgError, Result};
-use pgarbor_storage::format::{decode_page, page_offset, PageRef, SlotStatus, Superblock, SUPERBLOCK_SLOT_SIZE};
+use pgarbor_storage::container::recovery::read_slots;
+use pgarbor_storage::format::consts::{FEATURE_ENCRYPTED_PAGES, FEATURE_HISTORY_RECLAIM};
+use pgarbor_storage::format::{choose_slot, decode_page, page_offset, PageRef, SlotStatus, Superblock};
 use pgarbor_storage::gc::reclaim::coalesce_page_ranges;
 use pgarbor_storage::gc::trace::{collect_roots, trace};
-use pgarbor_storage::io::{FileIo, OpenMode, OsVfs, Vfs};
+use pgarbor_storage::io::{OpenMode, OsVfs, Vfs};
 use pgarbor_storage::pager::PageSource;
 
 use crate::ReclaimReport;
@@ -36,40 +38,21 @@ pub(crate) fn decode_superblock_slot(bytes: &[u8]) -> Result<Option<Superblock>>
     }
 }
 
-/// Read both superblock slots from a `FileIo` handle (zero-filled where the file is shorter).
-fn read_superblock_slots(file: &dyn FileIo) -> Result<(Option<Superblock>, Option<Superblock>)> {
-    let file_len = file.len().map_err(|e| PgError::io("read superblock len", &e))?;
-    let read_slot = |offset: u64| -> Result<Option<Superblock>> {
-        let mut buf = [0u8; SUPERBLOCK_SLOT_SIZE];
-        let avail = file_len.saturating_sub(offset).min(SUPERBLOCK_SLOT_SIZE as u64) as usize;
-        if avail > 0 {
-            file.read_exact_at(offset, &mut buf[..avail])
-                .map_err(|e| PgError::io("read superblock slot", &e))?;
-        }
-        decode_superblock_slot(&buf)
-    };
-    let s0 = read_slot(0)?;
-    let s1 = read_slot(SUPERBLOCK_SLOT_SIZE as u64)?;
-    Ok((s0, s1))
-}
-
-/// Return the active superblock slot index (0 or 1) and decoded `Superblock`.
+/// Return the active superblock slot index (0 or 1) and decoded `Superblock`, delegating
+/// dual-slot tie/corruption/feature rules to `pgarbor_storage::format::choose_slot`.
 pub(crate) fn read_active_slot_from_file(path: &Path) -> Result<(usize, Superblock)> {
     let file = OsVfs
         .open(path, OpenMode::ReadOnly)
         .map_err(|e| PgError::io(&format!("could not open \"{}\"", path.display()), &e))?;
-    let (r0, r1) = read_superblock_slots(&*file)?;
-    match (r0, r1) {
-        (Some(a), Some(b)) => {
-            if a.db_uuid != b.db_uuid || a.page_size != b.page_size {
-                return Err(PgError::corruption("standby superblock slots disagree on identity"));
-            }
-            if b.commit_seq > a.commit_seq { Ok((1, b)) } else { Ok((0, a)) }
-        }
-        (Some(a), None) => Ok((0, a)),
-        (None, Some(b)) => Ok((1, b)),
-        (None, None) => Err(PgError::corruption("standby file has no valid superblock")),
+    let slots = read_slots(&*file, path)?;
+    let choice = choose_slot(path, &slots)?;
+    if (choice.superblock.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
+        return Err(PgError::unimplemented(
+            "REPL-ENC",
+            "streaming replication is unsupported on encrypted databases",
+        ));
     }
+    Ok((choice.slot, choice.superblock))
 }
 
 /// Adapter exposing raw page reads as a `pgarbor_storage::PageSource` verified by `decode_page`.
@@ -137,6 +120,7 @@ impl StandbyReclaimer {
         &mut self,
         data_path: &Path,
         pinned_dir_roots: &[u64],
+        skip_punch: bool,
         now: Instant,
         grace: Duration,
         report_only: bool,
@@ -145,19 +129,19 @@ impl StandbyReclaimer {
         let file = OsVfs
             .open(data_path, mode)
             .map_err(|e| PgError::io("standby reclaim open", &e))?;
-        let (sb0, sb1) = read_superblock_slots(&*file)?;
-        let active = match (sb0, sb1) {
-            (Some(a), Some(b)) => if b.commit_seq > a.commit_seq { b } else { a },
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => return Err(PgError::corruption("no valid superblock for reclaim")),
-        };
-        let mut dir_roots = Vec::with_capacity(2 + pinned_dir_roots.len());
-        if let Some(a) = sb0 {
-            dir_roots.push(a.directory_root.0);
+        let slots = read_slots(&*file, data_path)?;
+        let active = choose_slot(data_path, &slots)?.superblock;
+        if (active.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
+            return Err(PgError::unimplemented(
+                "REPL-ENC",
+                "standby reclaim is unsupported on encrypted databases",
+            ));
         }
-        if let Some(b) = sb1 {
-            dir_roots.push(b.directory_root.0);
+        let mut dir_roots = Vec::with_capacity(2 + pinned_dir_roots.len());
+        for s in &slots {
+            if let SlotStatus::Valid(sb) = s {
+                dir_roots.push(sb.directory_root.0);
+            }
         }
         dir_roots.extend_from_slice(pinned_dir_roots);
         dir_roots.sort_unstable();
@@ -193,7 +177,14 @@ impl StandbyReclaimer {
         let mut punched_pages = 0u64;
         let mut punched_bytes = 0u64;
         let mut punch_supported = true;
-        if !report_only && !ready.is_empty() {
+        // Enforce FEATURE_HISTORY_RECLAIM and avoid punching while pre-swap readers are active.
+        let can_punch = !report_only
+            && !skip_punch
+            && (active.feature_flags & FEATURE_HISTORY_RECLAIM) != 0;
+        if !can_punch && !report_only {
+            punch_supported = (active.feature_flags & FEATURE_HISTORY_RECLAIM) != 0;
+        }
+        if can_punch && !ready.is_empty() {
             for (off, len) in coalesce_page_ranges(ps, &ready) {
                 match file.punch_hole(off, len) {
                     Ok(()) => {

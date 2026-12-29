@@ -292,3 +292,89 @@ fn page_generation_mismatch_is_rejected_loudly() {
     repl_srv.shutdown().expect("stop repl");
     primary_db.close().expect("close primary");
 }
+
+#[test]
+fn worker_handles_are_pruned_across_reconnects_and_auth_token_enforced() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let primary_path = dir.path().join("auth_primary.pga");
+    let primary_db = Database::create(&primary_path, OpenOptions::default()).expect("create");
+    {
+        let mut s = primary_db.session("main", SessionOptions::default()).expect("s");
+        s.simple_query("CREATE TABLE t (id int primary key)").expect("create t");
+    }
+
+    // Non-loopback bind without auth_token or allow_nonloopback is refused.
+    let bad_cfg = ReplicationServerConfig {
+        host: "0.0.0.0".to_string(),
+        ..ReplicationServerConfig::default()
+    };
+    let err = ReplicationServer::start(primary_db.clone(), bad_cfg)
+        .err()
+        .expect("unauth non-loopback must fail");
+    assert_eq!(err.sqlstate.code(), "22023");
+
+    let rcfg = ReplicationServerConfig {
+        max_standbys: 2,
+        auth_token: Some("s3cr3t-token".to_string()),
+        ..ReplicationServerConfig::default()
+    };
+    let repl_srv = ReplicationServer::start(primary_db.clone(), rcfg).expect("start repl");
+
+    // Wrong token is rejected loudly with 28P01.
+    let bad_standby_path = dir.path().join("bad_token.pga");
+    let mut bad_scfg = StandbyConfig::new(repl_srv.url(), &bad_standby_path);
+    bad_scfg.auth_token = Some("wrong".to_string());
+    bad_scfg.reconnect_interval = Duration::from_millis(50);
+    // Use direct raw handshake to assert exact 28P01 error frame.
+    {
+        let mut stream = std::net::TcpStream::connect(repl_srv.local_addr()).expect("connect");
+        use std::io::{Read, Write};
+        stream.write_all(&crate::REPL_MAGIC).expect("magic");
+        let mut reply = [0u8; 8];
+        stream.read_exact(&mut reply).expect("reply magic");
+        crate::protocol::send_repl_frame(
+            &mut stream,
+            &crate::protocol::ReplFrame::Auth { token: b"wrong".to_vec() },
+        )
+        .expect("send bad auth");
+        stream.flush().expect("flush");
+        match crate::protocol::recv_repl_frame(&mut stream).expect("recv").expect("frame") {
+            crate::protocol::ReplFrame::Error { sqlstate, .. } => {
+                assert_eq!(sqlstate, "28P01");
+            }
+            other => panic!("expected auth error frame, got {other:?}"),
+        }
+    }
+    let _ = bad_scfg;
+
+    // 4 cumulative standby connect/disconnect cycles succeed even with max_standbys = 2.
+    for i in 0..4 {
+        let s_path = dir.path().join(format!("standby_{i}.pga"));
+        let mut scfg = StandbyConfig::new(repl_srv.url(), &s_path);
+        scfg.auth_token = Some("s3cr3t-token".to_string());
+        let standby = StandbyNode::start(scfg).expect("start standby");
+        standby.wait_ready(Duration::from_secs(10)).expect("standby ready");
+        standby.shutdown();
+        drop(standby);
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    repl_srv.shutdown().expect("stop repl");
+    primary_db.close().expect("close primary");
+}
+
+#[test]
+fn encrypted_primary_refuses_replication_with_0a000() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let primary_path = dir.path().join("enc_primary.pga");
+    let opts = OpenOptions {
+        encryption_key: Some(pgarbor::EncryptionKey::from_raw([0x44u8; 32])),
+        ..OpenOptions::default()
+    };
+    let primary_db = Database::create(&primary_path, opts).expect("create enc primary");
+    let err = ReplicationServer::start(primary_db.clone(), ReplicationServerConfig::default())
+        .err()
+        .expect("encrypted replication must fail closed");
+    assert_eq!(err.sqlstate.code(), "0A000");
+    primary_db.close().expect("close");
+}
