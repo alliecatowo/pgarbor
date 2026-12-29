@@ -14,9 +14,13 @@ pub mod magic;
 pub mod protocol;
 pub mod worker;
 
+#[cfg(all(test, unix))]
+mod abi_v18_tests;
+
 pub use loader::{
-    check_load_privilege, platform_dlsuffix, require_host_configured, resolve_library_path,
-    LoaderConfig,
+    check_load_privilege, ext_host_enabled, ext_host_enabled_from, platform_dlsuffix,
+    require_host_configured, resolve_library_path, LoaderConfig, ENV_ALLOW_UNSAFE_C_EXTENSIONS,
+    ENV_PG_HOST_BIN,
 };
 pub use magic::{
     validate_magic, validate_magic_bytes, PgMagicStruct, PG_MAGIC_ABI_EXTRA, PG_MAGIC_FLOAT8BYVAL,

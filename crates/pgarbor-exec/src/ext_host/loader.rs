@@ -59,6 +59,39 @@ const fn path_list_separator() -> char {
     }
 }
 
+/// Environment variable that must equal `"1"` to opt in to out-of-process C extensions.
+pub const ENV_ALLOW_UNSAFE_C_EXTENSIONS: &str = "PGARBOR_ALLOW_UNSAFE_C_EXTENSIONS";
+/// Environment variable pointing to the `pgarbor-pg-host` executable.
+pub const ENV_PG_HOST_BIN: &str = "PGARBOR_PG_HOST_BIN";
+
+/// Return `Some(host_bin)` only when `PGARBOR_ALLOW_UNSAFE_C_EXTENSIONS=1` AND
+/// `PGARBOR_PG_HOST_BIN` points to an existing regular file.
+///
+/// Strictly OFF (fail-closed) by default.
+pub fn ext_host_enabled() -> Option<PathBuf> {
+    let allow = std::env::var(ENV_ALLOW_UNSAFE_C_EXTENSIONS).ok();
+    let host_bin = std::env::var(ENV_PG_HOST_BIN).ok();
+    ext_host_enabled_from(allow.as_deref(), host_bin.as_deref())
+}
+
+/// Pure predicate behind [`ext_host_enabled`] (strictly requires `allow == Some("1")` and a
+/// non-empty path to an existing regular file).
+pub fn ext_host_enabled_from(allow: Option<&str>, host_bin: Option<&str>) -> Option<PathBuf> {
+    if allow != Some("1") {
+        return None;
+    }
+    let bin = host_bin?.trim();
+    if bin.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(bin);
+    if path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
 /// Fail closed with `0A000` when no external C-extension host binary is configured.
 pub fn require_host_configured(config: &LoaderConfig) -> Result<()> {
     if config.host_configured {
@@ -355,6 +388,36 @@ mod tests {
             return Err(PgError::internal("expected 0A000 when host is unconfigured"));
         };
         assert_eq!(unimpl.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        Ok(())
+    }
+
+    #[test]
+    fn ext_host_opt_in_gate_is_strictly_off_by_default() -> Result<()> {
+        let tmp = tempfile::tempdir().map_err(|e| PgError::internal(e.to_string()))?;
+        let fake_bin = tmp.path().join("pgarbor-pg-host");
+        touch(&fake_bin)?;
+        let bin_str = fake_bin.to_string_lossy().to_string();
+        let missing_bin = tmp.path().join("does-not-exist").to_string_lossy().to_string();
+
+        // Missing or non-"1" opt-in flag must always refuse.
+        assert_eq!(ext_host_enabled_from(None, None), None);
+        assert_eq!(ext_host_enabled_from(None, Some(&bin_str)), None);
+        assert_eq!(ext_host_enabled_from(Some("0"), Some(&bin_str)), None);
+        assert_eq!(ext_host_enabled_from(Some("true"), Some(&bin_str)), None);
+        assert_eq!(ext_host_enabled_from(Some("yes"), Some(&bin_str)), None);
+
+        // Opt-in flag without a valid existing binary must also refuse.
+        assert_eq!(ext_host_enabled_from(Some("1"), None), None);
+        assert_eq!(ext_host_enabled_from(Some("1"), Some("")), None);
+        assert_eq!(ext_host_enabled_from(Some("1"), Some("   ")), None);
+        assert_eq!(ext_host_enabled_from(Some("1"), Some(&missing_bin)), None);
+
+        // Directory instead of regular file must refuse.
+        let dir_str = tmp.path().to_string_lossy().to_string();
+        assert_eq!(ext_host_enabled_from(Some("1"), Some(&dir_str)), None);
+
+        // Explicit "1" + existing regular file enables the host.
+        assert_eq!(ext_host_enabled_from(Some("1"), Some(&bin_str)), Some(fake_bin));
         Ok(())
     }
 }

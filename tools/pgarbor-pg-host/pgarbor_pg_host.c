@@ -69,6 +69,487 @@ static char *xstrdup(const char *s) {
     return copy;
 }
 
+/* -------------------------------------------------------------------------- */
+/* Error reporting & PG_TRY / PG_CATCH runtime                                */
+/* -------------------------------------------------------------------------- */
+
+PG_EXPORT sigjmp_buf *PG_exception_stack = NULL;
+static ErrorData g_err_data;
+
+static bool send_notice(
+    uint64_t frame_id,
+    const char *sqlstate,
+    const char *message,
+    const char *detail,
+    const char *hint
+);
+
+static void decode_sqlstate(int code, char out[6]) {
+    if (code == 0) {
+        memcpy(out, "XX000", 6);
+        return;
+    }
+    out[0] = (char)PGUNSIXBIT(code);
+    out[1] = (char)PGUNSIXBIT(code >> 6);
+    out[2] = (char)PGUNSIXBIT(code >> 12);
+    out[3] = (char)PGUNSIXBIT(code >> 18);
+    out[4] = (char)PGUNSIXBIT(code >> 24);
+    out[5] = '\0';
+}
+
+PG_EXPORT void pgarbor_err_start(int elevel, const char *filename, int lineno, const char *funcname) {
+    (void)filename;
+    (void)lineno;
+    (void)funcname;
+    memset(&g_err_data, 0, sizeof(g_err_data));
+    g_err_data.elevel = elevel;
+    g_err_data.sqlerrcode = 0;
+}
+
+PG_EXPORT int errcode(int sqlerrcode) {
+    g_err_data.sqlerrcode = sqlerrcode;
+    return 0;
+}
+
+PG_EXPORT int errmsg(const char *fmt, ...) {
+    if (fmt == NULL) {
+        g_err_data.message[0] = '\0';
+        return 0;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_err_data.message, sizeof(g_err_data.message), fmt, ap);
+    va_end(ap);
+    return 0;
+}
+
+PG_EXPORT int errdetail(const char *fmt, ...) {
+    if (fmt == NULL) {
+        g_err_data.detail[0] = '\0';
+        g_err_data.has_detail = false;
+        return 0;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_err_data.detail, sizeof(g_err_data.detail), fmt, ap);
+    va_end(ap);
+    g_err_data.has_detail = true;
+    return 0;
+}
+
+PG_EXPORT int errhint(const char *fmt, ...) {
+    if (fmt == NULL) {
+        g_err_data.hint[0] = '\0';
+        g_err_data.has_hint = false;
+        return 0;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_err_data.hint, sizeof(g_err_data.hint), fmt, ap);
+    va_end(ap);
+    g_err_data.has_hint = true;
+    return 0;
+}
+
+PG_EXPORT const ErrorData *pgarbor_current_error_data(void) {
+    return &g_err_data;
+}
+
+PG_EXPORT ErrorData *CopyErrorData(void) {
+    ErrorData *copy = (ErrorData *)palloc(sizeof(ErrorData));
+    memcpy(copy, &g_err_data, sizeof(ErrorData));
+    return copy;
+}
+
+PG_EXPORT void FlushErrorState(void) {
+    memset(&g_err_data, 0, sizeof(g_err_data));
+}
+
+PG_EXPORT void pgarbor_re_throw(void) {
+    if (PG_exception_stack != NULL) {
+        siglongjmp(*PG_exception_stack, 1);
+    }
+    fprintf(stderr, "pgarbor-pg-host: PG_RE_THROW without active PG_TRY: %s\n", g_err_data.message);
+    abort();
+}
+
+PG_EXPORT void pgarbor_err_finish(void) {
+    int elevel = g_err_data.elevel;
+    if (elevel < ERROR) {
+        if (g_in_call && g_sock_fd >= 0 && elevel >= INFO) {
+            char sqlstate[6];
+            decode_sqlstate(g_err_data.sqlerrcode, sqlstate);
+            if (g_err_data.sqlerrcode == 0) {
+                memcpy(sqlstate, elevel == WARNING ? "01000" : "00000", 6);
+            }
+            (void)send_notice(
+                g_active_frame_id,
+                sqlstate,
+                g_err_data.message,
+                g_err_data.has_detail ? g_err_data.detail : NULL,
+                g_err_data.has_hint ? g_err_data.hint : NULL
+            );
+        }
+        FlushErrorState();
+        return;
+    }
+    if (g_err_data.sqlerrcode == 0) {
+        g_err_data.sqlerrcode = ERRCODE_INTERNAL_ERROR;
+    }
+    if (g_err_data.message[0] == '\0') {
+        snprintf(g_err_data.message, sizeof(g_err_data.message), "extension raised error");
+    }
+    if (PG_exception_stack != NULL) {
+        siglongjmp(*PG_exception_stack, 1);
+    }
+    fprintf(stderr, "pgarbor-pg-host: uncaught error (elevel=%d): %s\n", elevel, g_err_data.message);
+    abort();
+}
+
+/* -------------------------------------------------------------------------- */
+/* Per-call tracked MemoryContext arena                                       */
+/* -------------------------------------------------------------------------- */
+
+typedef struct PgarborAllocHeader {
+    struct PgarborAllocHeader *prev;
+    struct PgarborAllocHeader *next;
+    MemoryContext ctx;
+    size_t size;
+} PgarborAllocHeader;
+
+struct MemoryContextData {
+    PgarborAllocHeader *head;
+    const char *name;
+};
+
+#define PGARBOR_ALIGN_MAX (_Alignof(max_align_t))
+#define PGARBOR_ALLOC_HDR_SIZE \
+    (((sizeof(PgarborAllocHeader) + PGARBOR_ALIGN_MAX - 1) / PGARBOR_ALIGN_MAX) * PGARBOR_ALIGN_MAX)
+
+static struct MemoryContextData g_top_memory_context = { NULL, "TopMemoryContext" };
+PG_EXPORT MemoryContext TopMemoryContext = &g_top_memory_context;
+PG_EXPORT MemoryContext CurrentMemoryContext = &g_top_memory_context;
+
+static void mcxt_link(MemoryContext ctx, PgarborAllocHeader *hdr) {
+    hdr->ctx = ctx;
+    hdr->prev = NULL;
+    hdr->next = ctx->head;
+    if (ctx->head != NULL) {
+        ctx->head->prev = hdr;
+    }
+    ctx->head = hdr;
+}
+
+static void mcxt_unlink(PgarborAllocHeader *hdr) {
+    if (hdr->prev != NULL) {
+        hdr->prev->next = hdr->next;
+    } else if (hdr->ctx != NULL && hdr->ctx->head == hdr) {
+        hdr->ctx->head = hdr->next;
+    }
+    if (hdr->next != NULL) {
+        hdr->next->prev = hdr->prev;
+    }
+    hdr->prev = NULL;
+    hdr->next = NULL;
+}
+
+static void pgarbor_mcxt_reset(MemoryContext ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    PgarborAllocHeader *cur = ctx->head;
+    ctx->head = NULL;
+    while (cur != NULL) {
+        PgarborAllocHeader *next = cur->next;
+        free(cur);
+        cur = next;
+    }
+}
+
+static void *mcxt_alloc_impl(MemoryContext ctx, size_t size, bool zero) {
+    if (ctx == NULL) {
+        ctx = TopMemoryContext;
+    }
+    if (size > MaxAllocSize || size > SIZE_MAX - PGARBOR_ALLOC_HDR_SIZE) {
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_OUT_OF_MEMORY),
+             errmsg("invalid memory alloc request size %zu", size))
+        );
+    }
+    size_t total = PGARBOR_ALLOC_HDR_SIZE + size;
+    PgarborAllocHeader *hdr = zero
+        ? (PgarborAllocHeader *)calloc(1, total)
+        : (PgarborAllocHeader *)malloc(total);
+    if (hdr == NULL) {
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_OUT_OF_MEMORY), errmsg("out of memory"))
+        );
+    }
+    hdr->size = size;
+    mcxt_link(ctx, hdr);
+    return (unsigned char *)hdr + PGARBOR_ALLOC_HDR_SIZE;
+}
+
+PG_EXPORT void *MemoryContextAlloc(MemoryContext ctx, size_t size) {
+    return mcxt_alloc_impl(ctx, size, false);
+}
+
+PG_EXPORT void *MemoryContextAllocZero(MemoryContext ctx, size_t size) {
+    return mcxt_alloc_impl(ctx, size, true);
+}
+
+PG_EXPORT void *palloc(size_t size) {
+    return MemoryContextAlloc(CurrentMemoryContext, size);
+}
+
+PG_EXPORT void *palloc0(size_t size) {
+    return MemoryContextAllocZero(CurrentMemoryContext, size);
+}
+
+PG_EXPORT void *pgarbor_palloc_array(size_t count, size_t elem_size) {
+    size_t total = 0;
+    if (!pgarbor_checked_mul(count, elem_size, &total)) {
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_OUT_OF_MEMORY),
+             errmsg("memory allocation size overflow (%zu * %zu)", count, elem_size))
+        );
+    }
+    return palloc(total);
+}
+
+PG_EXPORT void *pgarbor_palloc0_array(size_t count, size_t elem_size) {
+    size_t total = 0;
+    if (!pgarbor_checked_mul(count, elem_size, &total)) {
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_OUT_OF_MEMORY),
+             errmsg("memory allocation size overflow (%zu * %zu)", count, elem_size))
+        );
+    }
+    return palloc0(total);
+}
+
+PG_EXPORT void *repalloc(void *pointer, size_t size) {
+    if (pointer == NULL) {
+        return palloc(size);
+    }
+    if (size > MaxAllocSize || size > SIZE_MAX - PGARBOR_ALLOC_HDR_SIZE) {
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_OUT_OF_MEMORY),
+             errmsg("invalid memory alloc request size %zu", size))
+        );
+    }
+    PgarborAllocHeader *old_hdr =
+        (PgarborAllocHeader *)((unsigned char *)pointer - PGARBOR_ALLOC_HDR_SIZE);
+    MemoryContext ctx = old_hdr->ctx;
+    mcxt_unlink(old_hdr);
+    size_t total = PGARBOR_ALLOC_HDR_SIZE + size;
+    PgarborAllocHeader *new_hdr = (PgarborAllocHeader *)realloc(old_hdr, total);
+    if (new_hdr == NULL) {
+        /* Re-link old block so the arena reset still frees it without leaking. */
+        mcxt_link(ctx, old_hdr);
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_OUT_OF_MEMORY), errmsg("out of memory"))
+        );
+    }
+    new_hdr->size = size;
+    mcxt_link(ctx, new_hdr);
+    return (unsigned char *)new_hdr + PGARBOR_ALLOC_HDR_SIZE;
+}
+
+PG_EXPORT void pfree(void *pointer) {
+    if (pointer == NULL) {
+        return;
+    }
+    PgarborAllocHeader *hdr =
+        (PgarborAllocHeader *)((unsigned char *)pointer - PGARBOR_ALLOC_HDR_SIZE);
+    mcxt_unlink(hdr);
+    free(hdr);
+}
+
+PG_EXPORT char *pstrdup(const char *in) {
+    if (in == NULL) {
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("pstrdup called with NULL")));
+    }
+    size_t len = strlen(in);
+    if (len >= MaxAllocSize) {
+        ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY), errmsg("string too long for pstrdup")));
+    }
+    char *copy = (char *)palloc(len + 1);
+    memcpy(copy, in, len + 1);
+    return copy;
+}
+
+PG_EXPORT char *pnstrdup(const char *in, size_t len) {
+    if (in == NULL) {
+        ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE), errmsg("pnstrdup called with NULL")));
+    }
+    size_t actual = 0;
+    while (actual < len && in[actual] != '\0') {
+        actual++;
+    }
+    if (actual >= MaxAllocSize) {
+        ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY), errmsg("string too long for pnstrdup")));
+    }
+    char *copy = (char *)palloc(actual + 1);
+    if (actual > 0) {
+        memcpy(copy, in, actual);
+    }
+    copy[actual] = '\0';
+    return copy;
+}
+
+/* -------------------------------------------------------------------------- */
+/* varlena / text helpers                                                     */
+/* -------------------------------------------------------------------------- */
+
+PG_EXPORT text *cstring_to_text_with_len(const char *s, int len) {
+    if (len < 0) {
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+             errmsg("negative length %d in cstring_to_text_with_len", len))
+        );
+    }
+    size_t ulen = (size_t)len;
+    if (ulen > MaxAllocSize - (size_t)VARHDRSZ) {
+        ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY), errmsg("text value too large")));
+    }
+    size_t total = (size_t)VARHDRSZ + ulen;
+    text *result = (text *)palloc(total);
+    SET_VARSIZE(result, total);
+    if (ulen > 0 && s != NULL) {
+        memcpy(VARDATA(result), s, ulen);
+    }
+    return result;
+}
+
+PG_EXPORT text *cstring_to_text(const char *s) {
+    if (s == NULL) {
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+             errmsg("cstring_to_text called with NULL"))
+        );
+    }
+    size_t len = strlen(s);
+    if (len > (size_t)INT_MAX) {
+        ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY), errmsg("text value too large")));
+    }
+    return cstring_to_text_with_len(s, (int)len);
+}
+
+PG_EXPORT char *text_to_cstring(const text *t) {
+    if (t == NULL) {
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+             errmsg("text_to_cstring called with NULL"))
+        );
+    }
+    size_t len = VARSIZE_ANY_EXHDR(t);
+    if (len >= MaxAllocSize) {
+        ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY), errmsg("text value too large")));
+    }
+    char *out = (char *)palloc(len + 1);
+    if (len > 0) {
+        memcpy(out, VARDATA_ANY(t), len);
+    }
+    out[len] = '\0';
+    return out;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Custom GUC registry stub                                                   */
+/* -------------------------------------------------------------------------- */
+
+typedef struct GucStringEntry {
+    char *name;
+    char *short_desc;
+    char *long_desc;
+    char **value_addr;
+    char *current_val;
+    GucContext context;
+    int flags;
+    GucStringCheckHook check_hook;
+    GucStringAssignHook assign_hook;
+    GucShowHook show_hook;
+} GucStringEntry;
+
+static GucStringEntry *g_gucs = NULL;
+static size_t g_gucs_len = 0;
+static size_t g_gucs_cap = 0;
+
+static GucStringEntry *find_guc(const char *name) {
+    for (size_t i = 0; i < g_gucs_len; i++) {
+        if (strcmp(g_gucs[i].name, name) == 0) {
+            return &g_gucs[i];
+        }
+    }
+    return NULL;
+}
+
+PG_EXPORT void DefineCustomStringVariable(
+    const char *name,
+    const char *short_desc,
+    const char *long_desc,
+    char **valueAddr,
+    const char *bootValue,
+    GucContext context,
+    int flags,
+    GucStringCheckHook check_hook,
+    GucStringAssignHook assign_hook,
+    GucShowHook show_hook
+) {
+    if (name == NULL || name[0] == '\0') {
+        return;
+    }
+    GucStringEntry *entry = find_guc(name);
+    if (entry == NULL) {
+        if (g_gucs_len == g_gucs_cap) {
+            size_t next = g_gucs_cap == 0 ? 8 : g_gucs_cap * 2;
+            if (next > SIZE_MAX / sizeof(GucStringEntry)) {
+                return;
+            }
+            GucStringEntry *grown =
+                (GucStringEntry *)realloc(g_gucs, next * sizeof(GucStringEntry));
+            if (grown == NULL) {
+                return;
+            }
+            g_gucs = grown;
+            g_gucs_cap = next;
+        }
+        entry = &g_gucs[g_gucs_len++];
+        memset(entry, 0, sizeof(*entry));
+        entry->name = xstrdup(name);
+        if (entry->name == NULL) {
+            g_gucs_len--;
+            return;
+        }
+    } else {
+        free(entry->short_desc);
+        free(entry->long_desc);
+        free(entry->current_val);
+    }
+    entry->short_desc = xstrdup(short_desc);
+    entry->long_desc = xstrdup(long_desc);
+    entry->value_addr = valueAddr;
+    entry->current_val = xstrdup(bootValue);
+    entry->context = context;
+    entry->flags = flags;
+    entry->check_hook = check_hook;
+    entry->assign_hook = assign_hook;
+    entry->show_hook = show_hook;
+    if (valueAddr != NULL) {
+        *valueAddr = entry->current_val;
+    }
+}
+
 PG_EXPORT void RegisterBackgroundWorker(const char *name) {
     if (name == NULL || name[0] == '\0') {
         return;
@@ -885,6 +1366,29 @@ static bool send_error(
     return ok;
 }
 
+static bool send_notice(
+    uint64_t frame_id,
+    const char *sqlstate,
+    const char *message,
+    const char *detail,
+    const char *hint
+) {
+    StrBuf sb;
+    sb_init(&sb);
+    sb_push_fmt(&sb, "{\"op\":\"notice\",\"frame_id\":%" PRIu64 ",\"sqlstate\":", frame_id);
+    sb_push_json_str(&sb, sqlstate);
+    sb_push_str(&sb, ",\"message\":");
+    sb_push_json_str(&sb, message);
+    sb_push_str(&sb, ",\"detail\":");
+    sb_push_json_opt_str(&sb, detail);
+    sb_push_str(&sb, ",\"hint\":");
+    sb_push_json_opt_str(&sb, hint);
+    sb_push_char(&sb, '}');
+    bool ok = send_sb(&sb);
+    sb_free(&sb);
+    return ok;
+}
+
 static bool send_value(uint64_t frame_id, const char *value) {
     StrBuf sb;
     sb_init(&sb);
@@ -1339,14 +1843,39 @@ static bool handle_load(uint64_t frame_id, const JsonVal *req) {
         return sent_ok;
     }
 
-    /* Run _PG_init once if exported. */
+    /* Run _PG_init once if exported, guarded by PG_TRY / PG_CATCH. */
     dlerror();
     void *init_sym = dlsym(handle, "_PG_init");
     if (init_sym != NULL) {
         typedef void (*PgInitFunc)(void);
         PgInitFunc init_fn;
         memcpy(&init_fn, &init_sym, sizeof(init_fn));
-        init_fn();
+        bool volatile init_failed = false;
+        ErrorData init_err;
+        memset(&init_err, 0, sizeof(init_err));
+        PG_TRY();
+        {
+            init_fn();
+        }
+        PG_CATCH();
+        {
+            init_failed = true;
+            init_err = g_err_data;
+            FlushErrorState();
+        }
+        PG_END_TRY();
+        if (init_failed) {
+            char sqlstate[6];
+            decode_sqlstate(init_err.sqlerrcode, sqlstate);
+            free(resolved);
+            return send_error(
+                frame_id,
+                sqlstate,
+                init_err.message,
+                init_err.has_detail ? init_err.detail : NULL,
+                init_err.has_hint ? init_err.hint : NULL
+            );
+        }
     }
 
     /* Record library entry. */
@@ -1464,47 +1993,145 @@ static bool handle_call(uint64_t frame_id, const JsonVal *req) {
         }
     }
 
-    bool prev_in_call = g_in_call;
-    uint64_t prev_frame_id = g_active_frame_id;
-    uint64_t prev_call_id = g_next_call_id;
+    struct MemoryContextData *volatile call_ctx =
+        (struct MemoryContextData *)calloc(1, sizeof(struct MemoryContextData));
+    if (call_ctx == NULL) {
+        return send_error(frame_id, "53200", "out of memory", NULL, NULL);
+    }
+    call_ctx->name = "CallMemoryContext";
+
+    MemoryContext volatile prev_ctx = CurrentMemoryContext;
+    bool volatile prev_in_call = g_in_call;
+    uint64_t volatile prev_frame_id = g_active_frame_id;
+    uint64_t volatile prev_call_id = g_next_call_id;
+    CurrentMemoryContext = call_ctx;
     g_in_call = true;
     g_active_frame_id = frame_id;
     g_next_call_id = 1;
 
-    Datum ret = fn(&fcinfo);
+    bool volatile call_failed = false;
+    Datum volatile ret = 0;
+    ErrorData err_copy;
+    memset(&err_copy, 0, sizeof(err_copy));
+
+    PG_TRY();
+    {
+        ret = fn(&fcinfo);
+    }
+    PG_CATCH();
+    {
+        call_failed = true;
+        err_copy = g_err_data;
+        FlushErrorState();
+    }
+    PG_END_TRY();
 
     g_in_call = prev_in_call;
     g_active_frame_id = prev_frame_id;
     g_next_call_id = prev_call_id;
 
-    if (fcinfo.isnull || fcinfo.pgarbor_ret_kind == PGARBOR_RET_NULL) {
-        return send_value(frame_id, NULL);
+    if (call_failed) {
+        pgarbor_mcxt_reset(call_ctx);
+        free(call_ctx);
+        CurrentMemoryContext = prev_ctx;
+        char sqlstate[6];
+        decode_sqlstate(err_copy.sqlerrcode, sqlstate);
+        return send_error(
+            frame_id,
+            sqlstate,
+            err_copy.message,
+            err_copy.has_detail ? err_copy.detail : NULL,
+            err_copy.has_hint ? err_copy.hint : NULL
+        );
     }
 
-    switch (fcinfo.pgarbor_ret_kind) {
-        case PGARBOR_RET_INT32: {
-            char buf[32];
-            snprintf(buf, sizeof(buf), "%" PRId32, (int32_t)(uint32_t)ret);
-            return send_value(frame_id, buf);
+    bool ok = false;
+    if (fcinfo.isnull || fcinfo.pgarbor_ret_kind == PGARBOR_RET_NULL) {
+        ok = send_value(frame_id, NULL);
+    } else {
+        switch (fcinfo.pgarbor_ret_kind) {
+            case PGARBOR_RET_INT32: {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%" PRId32, (int32_t)(uint32_t)ret);
+                ok = send_value(frame_id, buf);
+                break;
+            }
+            case PGARBOR_RET_INT64: {
+                char buf[32];
+                snprintf(buf, sizeof(buf), "%" PRId64, (int64_t)(uint64_t)ret);
+                ok = send_value(frame_id, buf);
+                break;
+            }
+            case PGARBOR_RET_CSTRING: {
+                const char *s = (const char *)(uintptr_t)ret;
+                ok = send_value(frame_id, s);
+                break;
+            }
+            case PGARBOR_RET_TEXT: {
+                const text *t = (const text *)(uintptr_t)ret;
+                if (t == NULL) {
+                    ok = send_value(frame_id, NULL);
+                } else {
+                    size_t tlen = VARSIZE_ANY_EXHDR(t);
+                    char *tmp = (char *)malloc(tlen + 1);
+                    if (tmp == NULL) {
+                        ok = send_error(frame_id, "53200", "out of memory", NULL, NULL);
+                    } else {
+                        if (tlen > 0) {
+                            memcpy(tmp, VARDATA_ANY(t), tlen);
+                        }
+                        tmp[tlen] = '\0';
+                        ok = send_value(frame_id, tmp);
+                        free(tmp);
+                    }
+                }
+                break;
+            }
+            default:
+                ok = send_error(
+                    frame_id,
+                    "XX000",
+                    "extension function returned without setting PG_RETURN_* metadata",
+                    NULL,
+                    NULL
+                );
+                break;
         }
-        case PGARBOR_RET_INT64: {
-            char buf[32];
-            snprintf(buf, sizeof(buf), "%" PRId64, (int64_t)(uint64_t)ret);
-            return send_value(frame_id, buf);
-        }
-        case PGARBOR_RET_CSTRING: {
-            const char *s = (const char *)(uintptr_t)ret;
-            return send_value(frame_id, s);
-        }
-        default:
-            return send_error(
-                frame_id,
-                "XX000",
-                "extension function returned without setting PG_RETURN_* metadata",
-                NULL,
-                NULL
-            );
     }
+
+    /* Reset the per-call arena AFTER reply serialization so returned pointers stay valid. */
+    pgarbor_mcxt_reset(call_ctx);
+    free(call_ctx);
+    CurrentMemoryContext = prev_ctx;
+    return ok;
+}
+
+static bool handle_set_guc(uint64_t frame_id, const JsonVal *req) {
+    const char *name = json_get_str(req, "name");
+    const char *value = json_get_str(req, "value");
+    if (name != NULL && value != NULL) {
+        GucStringEntry *entry = find_guc(name);
+        if (entry != NULL) {
+            char *candidate = xstrdup(value);
+            if (candidate == NULL) {
+                return send_error(frame_id, "53200", "out of memory", NULL, NULL);
+            }
+            void *extra = NULL;
+            if (entry->check_hook != NULL && !entry->check_hook(&candidate, &extra, 0)) {
+                free(candidate);
+                return send_error(frame_id, "22023", "invalid value for parameter", name, NULL);
+            }
+            free(entry->current_val);
+            entry->current_val = candidate;
+            if (entry->value_addr != NULL) {
+                *entry->value_addr = entry->current_val;
+            }
+            if (entry->assign_hook != NULL) {
+                entry->assign_hook(entry->current_val, extra);
+            }
+        }
+    }
+    return send_value(frame_id, NULL);
 }
 
 static void cleanup_state(void) {
@@ -1525,6 +2152,19 @@ static void cleanup_state(void) {
     g_bgworkers = NULL;
     g_bgworkers_len = 0;
     g_bgworkers_cap = 0;
+
+    for (size_t i = 0; i < g_gucs_len; i++) {
+        free(g_gucs[i].name);
+        free(g_gucs[i].short_desc);
+        free(g_gucs[i].long_desc);
+        free(g_gucs[i].current_val);
+    }
+    free(g_gucs);
+    g_gucs = NULL;
+    g_gucs_len = 0;
+    g_gucs_cap = 0;
+
+    pgarbor_mcxt_reset(&g_top_memory_context);
 }
 
 static int connect_unix_socket(const char *path) {
@@ -1607,7 +2247,7 @@ int main(int argc, char **argv) {
         } else if (strcmp(op, "call") == 0) {
             ok = handle_call(frame_id, req);
         } else if (strcmp(op, "set_guc") == 0) {
-            ok = send_value(frame_id, NULL);
+            ok = handle_set_guc(frame_id, req);
         } else if (strcmp(op, "invalidate") == 0) {
             ok = send_value(frame_id, NULL);
         } else if (strcmp(op, "shutdown") == 0) {
