@@ -11,6 +11,7 @@ pub mod cube;
 mod daitch_mokotoff_table;
 mod dmetaphone;
 pub mod earthdistance;
+pub mod file_scan;
 pub mod fuzzystrmatch;
 pub mod hstore;
 pub mod hybrid_search;

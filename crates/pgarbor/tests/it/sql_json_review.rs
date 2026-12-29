@@ -70,3 +70,129 @@ fn object_key_and_value_are_separate_comparison_operands() {
         Datum::text(r#"{"true" : true}"#), Datum::text(r#"{ "true" : true }"#),
     ]]);
 }
+
+#[test]
+fn zero_etl_file_scan_reads_csv_jsonl_and_parquet_schema() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let csv_path = dir.path().join("people.csv");
+    std::fs::write(
+        &csv_path,
+        "id,name,note\r\n1,\"Alice, A.\",\"line1\r\nline2\"\r\n2,\"Bob \"\"B\"\"\",ok\n",
+    )
+    .expect("write csv");
+
+    let jsonl_path = dir.path().join("events.jsonl");
+    std::fs::write(
+        &jsonl_path,
+        "\n{\"id\": 1, \"kind\": \"click\"}\n  \n{\"id\": 2, \"kind\": \"buy\", \"amount\": 42}\n",
+    )
+    .expect("write jsonl");
+
+    let bad_jsonl_path = dir.path().join("bad.jsonl");
+    std::fs::write(&bad_jsonl_path, "{\"ok\": true}\n{bad}\n").expect("write bad jsonl");
+
+    let parquet_path = dir.path().join("sample.parquet");
+    let footer = b"meta-bytes";
+    let mut pq = Vec::new();
+    pq.extend_from_slice(b"PAR1");
+    pq.extend_from_slice(b"payload");
+    pq.extend_from_slice(footer);
+    pq.extend_from_slice(&(footer.len() as u32).to_le_bytes());
+    pq.extend_from_slice(b"PAR1");
+    std::fs::write(&parquet_path, &pq).expect("write parquet");
+
+    let bad_parquet_path = dir.path().join("bad.parquet");
+    std::fs::write(&bad_parquet_path, b"NOPE1234NOPE").expect("write bad parquet");
+
+    let esc = |p: &std::path::Path| p.to_string_lossy().replace('\'', "''");
+    let (_db, mut s) = crate::support::open_main();
+
+    let csv_rows = rows(
+        &mut s,
+        &format!(
+            "SELECT r->>'id', r->>'name', r->>'note' FROM pgarbor_read_csv('{}') AS r",
+            esc(&csv_path)
+        ),
+    );
+    assert_eq!(
+        csv_rows,
+        vec![
+            vec![Datum::text("1"), Datum::text("Alice, A."), Datum::text("line1\r\nline2")],
+            vec![Datum::text("2"), Datum::text("Bob \"B\""), Datum::text("ok")],
+        ]
+    );
+
+    let jsonl_rows = rows(
+        &mut s,
+        &format!(
+            "SELECT (r->>'id')::int, r->>'kind', (r->>'amount')::int FROM pgarbor_read_jsonl('{}') AS r",
+            esc(&jsonl_path)
+        ),
+    );
+    assert_eq!(
+        jsonl_rows,
+        vec![
+            vec![Datum::Int4(1), Datum::text("click"), Datum::Null],
+            vec![Datum::Int4(2), Datum::text("buy"), Datum::Int4(42)],
+        ]
+    );
+
+    let pq_schema = rows(
+        &mut s,
+        &format!(
+            "SELECT s->>'format', (s->>'valid_magic')::bool, (s->>'footer_bytes')::int, (s->>'bytes')::int \
+             FROM (SELECT pgarbor_file_schema('{}') AS s) t",
+            esc(&parquet_path)
+        ),
+    );
+    assert_eq!(
+        pq_schema,
+        vec![vec![
+            Datum::text("parquet"),
+            Datum::Bool(true),
+            Datum::Int4(footer.len() as i32),
+            Datum::Int4(pq.len() as i32),
+        ]]
+    );
+
+    let csv_schema = rows(
+        &mut s,
+        &format!(
+            "SELECT s->>'format', (s->>'row_count')::int, jsonb_array_length(s->'columns') \
+             FROM (SELECT pgarbor_file_schema('{}') AS s) t",
+            esc(&csv_path)
+        ),
+    );
+    assert_eq!(csv_schema, vec![vec![Datum::text("csv"), Datum::Int4(2), Datum::Int4(3)]]);
+
+    let jsonl_schema = rows(
+        &mut s,
+        &format!(
+            "SELECT s->>'format', (s->>'row_count')::int, jsonb_array_length(s->'columns') \
+             FROM (SELECT pgarbor_file_schema('{}') AS s) t",
+            esc(&jsonl_path)
+        ),
+    );
+    assert_eq!(jsonl_schema, vec![vec![Datum::text("jsonl"), Datum::Int4(2), Datum::Int4(3)]]);
+
+    // Strict NULL handling.
+    assert_eq!(rows(&mut s, "SELECT pgarbor_file_schema(NULL)"), vec![vec![Datum::Null]]);
+    assert!(rows(&mut s, "SELECT * FROM pgarbor_read_csv(NULL)").is_empty());
+    assert!(rows(&mut s, "SELECT * FROM pgarbor_read_jsonl(NULL)").is_empty());
+
+    // Error handling: malformed JSONL reports line number; bad Parquet returns 22023.
+    let err = s.simple_query(&format!("SELECT * FROM pgarbor_read_jsonl('{}')", esc(&bad_jsonl_path))).unwrap_err();
+    assert_eq!(err.sqlstate.code(), "22P02");
+    assert!(err.message.contains("line 2"), "got: {}", err.message);
+
+    let err = s.simple_query(&format!("SELECT pgarbor_file_schema('{}')", esc(&bad_parquet_path))).unwrap_err();
+    assert_eq!(err.sqlstate.code(), "22023");
+
+    // Non-superuser without pg_read_server_files is rejected with 42501.
+    execute(&mut s, "CREATE ROLE reader_plain");
+    execute(&mut s, "SET ROLE reader_plain");
+    let err = s.simple_query(&format!("SELECT * FROM pgarbor_read_csv('{}')", esc(&csv_path))).unwrap_err();
+    assert_eq!(err.sqlstate.code(), "42501");
+    let err = s.simple_query(&format!("SELECT pgarbor_file_schema('{}')", esc(&parquet_path))).unwrap_err();
+    assert_eq!(err.sqlstate.code(), "42501");
+}
