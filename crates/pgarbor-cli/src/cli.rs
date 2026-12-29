@@ -337,16 +337,15 @@ pub enum Command {
     /// Compare EXPLAIN plans for SQL statements across two branches.
     #[command(name = "plan-diff", after_help = "Examples:\n  pgarbor plan-diff main feature/idx --sql 'SELECT 1' --db app.pga\n  pgarbor plan-diff main feature/idx --sql queries.sql --db app.pga --analyze")]
     PlanDiff(PlanDiffArgs),
-    /// Pull schema and rows from a PostgreSQL server into a fresh `.pga` file with optional PII masking.
-    #[command(after_help = "Examples:\n  pgarbor pull --from postgres://postgres@127.0.0.1:5432/postgres --out dev.pga\n  pgarbor pull --from postgres://postgres@127.0.0.1:5432/postgres --out dev.pga --mask mask.toml --sample-rows 100")]
-    Pull(PullArgs),
-    /// Pack, unpack, inspect, and emit OCI manifests for portable `.pgabundle` archives.
-    #[command(subcommand, after_help = "Examples:\n  pgarbor bundle pack app.pga -o app.pgabundle\n  pgarbor bundle inspect app.pgabundle\n  pgarbor bundle unpack app.pgabundle -o restored.pga --verify\n  pgarbor bundle oci-manifest app.pgabundle --ref ghcr.io/acme/app:dev")]
-    Bundle(BundleCommand),
+    #[command(about = "Pull schema and rows from a PostgreSQL server into a fresh `.pga` file with optional PII masking.", after_help = "Examples:\n  pgarbor pull --from postgres://postgres@127.0.0.1:5432/postgres --out dev.pga\n  pgarbor pull --from postgres://postgres@127.0.0.1:5432/postgres --out dev.pga --mask mask.toml --sample-rows 100")] Pull(PullArgs),
+    #[command(about = "Pack, unpack, inspect, and emit OCI manifests for portable `.pgabundle` archives.", subcommand, after_help = "Examples:\n  pgarbor bundle pack app.pga -o app.pgabundle\n  pgarbor bundle inspect app.pgabundle\n  pgarbor bundle unpack app.pgabundle -o restored.pga --verify\n  pgarbor bundle oci-manifest app.pgabundle --ref ghcr.io/acme/app:dev")] Bundle(BundleCommand),
     #[command(about = "Show a live terminal monitor of a database file, its active server, and branch tree.", after_help = "Examples:\n  pgarbor top app.pga\n  pgarbor top app.pga --interval-ms 500 --once")] Top(TopArgs),
     #[command(about = "Declaratively apply and validate schema files.", subcommand, after_help = "Examples:\n  pgarbor schema apply app.pga --file schema.sql\n  pgarbor schema apply --db app.pga --file schema.sql --dry-run")] Schema(crate::cmd::schema::SchemaCommand),
     #[command(about = "Inspect or rotate encryption keys on a database file.", subcommand, after_help = "Examples:\n  pgarbor key status app.pga\n  pgarbor key rotate app.pga --key-file old.key --new-key-file new.key")] Key(crate::cmd::key::KeyCommand),
     #[command(about = "Run the SQL Language Server (LSP) over stdio.", after_help = "Examples:\n  pgarbor lsp\n  pgarbor lsp app.pga\n  pgarbor lsp --db app.pga --branch main")] Lsp(LspArgs),
+    #[command(name = "pg-tar", about = "Export or verify pg_basebackup-compatible tar archives with backup_manifest v2.", subcommand, after_help = "Examples:\n  pgarbor pg-tar export app.pga backup.tar\n  pgarbor pg-tar verify backup.tar")] PgTar(crate::cmd::backup_bridge::PgTarCommand),
+    #[command(about = "Record or replay portable JSONL Time-Capsule SQL workloads.", subcommand, after_help = "Examples:\n  pgarbor capsule record app.pga -c 'SELECT 1' -o cap.jsonl\n  pgarbor capsule replay cap.jsonl --db app.pga")] Capsule(crate::cmd::capsule::CapsuleCommand),
+    #[command(about = "Run a SQL script against a disposable CoW branch and compare outcomes.", after_help = "Examples:\n  pgarbor shadow app.pga -c 'SELECT 1'\n  pgarbor shadow app.pga -f queries.sql --json")] Shadow(crate::cmd::shadow::ShadowArgs),
 }
 
 #[derive(Subcommand, Debug)]

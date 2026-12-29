@@ -60,6 +60,9 @@ pub fn dispatch(ctx: &mut Ctx, cli: &Cli) -> CliResult<Exit> {
         Command::Key(a) => cmd::key::run(ctx, a),
         Command::Lsp(a) => cmd::lsp::run(ctx, a),
         Command::Top(a) => cmd::top::run(ctx, a),
+        Command::PgTar(a) => cmd::backup_bridge::run(ctx, a),
+        Command::Capsule(a) => cmd::capsule::run(ctx, a),
+        Command::Shadow(a) => cmd::shadow::run(ctx, a),
     }
 }
 
