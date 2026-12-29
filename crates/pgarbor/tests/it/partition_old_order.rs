@@ -2,7 +2,7 @@
 //! (amendment `catalog-partition-collation-order`). Expected rows of a new table were taken from PostgreSQL 18.6.
 use crate::support::{execute, rows, session};
 use pgarbor::{Database, OpenOptions, Session};
-use pgarbor_common::{KvRead, KvWrite};
+use pgarbor_common::KvRead;
 use pgarbor_core::{SessionRequest, TxnOptions};
 use pgarbor_types::Datum;
 use std::ops::Bound;
@@ -19,18 +19,27 @@ fn texts(s: &mut Session, sql: &str) -> Vec<String> {
 
 /// Remove the mark of every partition key, as a file of an older build has it.
 pub(crate) fn forget_the_mark(db: &Database) -> usize {
+    use pgarbor_catalog::model::{CatalogObject, ObjKind};
+    use pgarbor_catalog::persist::codec::{decode_object, put_object};
+    use pgarbor_catalog::persist::keys::{decode_key, CatalogKey};
     let engine = db.engine();
     let raw = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
     let mut txn = engine.begin(&raw, &TxnOptions::default()).unwrap();
     txn.begin_statement().unwrap();
     let mut kv = txn.kv("UPDATE");
     let all: Vec<_> = kv.scan(Bound::Unbounded, Bound::Unbounded).unwrap().map(|e| e.unwrap()).collect();
-    let mark: &[u8] = b",\"placed_by_collation\":true";
     let mut marks = 0;
     for (key, value) in all {
-        if let Some(at) = value.windows(mark.len()).position(|w| w == mark) {
-            kv.put(&key, &[&value[..at], &value[at + mark.len()..]].concat()).unwrap();
-            marks += 1;
+        if let Ok(CatalogKey::Object(ObjKind::Relation, _)) = decode_key(&key) {
+            if let Ok(CatalogObject::Relation(mut rel)) = decode_object(ObjKind::Relation, &key, &value) {
+                if let Some(pk) = rel.partition_key.as_mut() {
+                    if pk.placed_by_collation {
+                        pk.placed_by_collation = false;
+                        put_object(&mut kv, &CatalogObject::Relation(rel)).unwrap();
+                        marks += 1;
+                    }
+                }
+            }
         }
     }
     txn.commit().unwrap();

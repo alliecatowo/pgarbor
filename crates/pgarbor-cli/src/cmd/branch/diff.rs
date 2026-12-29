@@ -19,9 +19,12 @@ use crate::reports::BranchDiffReport;
 
 #[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BranchDiffFormat {
+    /// Human-readable schema diff text.
     #[default]
     Text,
+    /// Machine-readable schema diff JSON.
     Json,
+    /// Structured schema and row diff trace with hazard and rollback hints for agents.
     AgentTrace,
 }
 

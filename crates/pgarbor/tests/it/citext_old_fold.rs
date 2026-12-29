@@ -53,9 +53,17 @@ fn an_index_folded_the_old_way_is_refused_until_it_is_rebuilt() {
         let all: Vec<_> = kv.scan(Bound::Unbounded, Bound::Unbounded).unwrap().map(|e| e.unwrap()).collect();
         let (mut marks, mut heap) = (0, 0);
         for (key, value) in all {
-            if let Some(old) = replaced(&value, b",\"citext_by_ctype\":true", b"") {
-                kv.put(&key, &old).unwrap();
-                marks += 1;
+            use pgarbor_catalog::model::{CatalogObject, ObjKind};
+            use pgarbor_catalog::persist::codec::{decode_object, put_object};
+            use pgarbor_catalog::persist::keys::{decode_key, CatalogKey};
+            if let Ok(CatalogKey::Object(ObjKind::Index, _)) = decode_key(&key) {
+                if let Ok(CatalogObject::Index(mut idx)) = decode_object(ObjKind::Index, &key, &value) {
+                    if idx.citext_by_ctype {
+                        idx.citext_by_ctype = false;
+                        put_object(&mut kv, &CatalogObject::Index(idx)).unwrap();
+                        marks += 1;
+                    }
+                }
             } else if key.len() == 12 && value.ends_with("\u{e9}".as_bytes()) {
                 kv.put(&key, &replaced(&value, "\u{e9}".as_bytes(), "\u{c9}".as_bytes()).unwrap()).unwrap();
                 heap += 1;

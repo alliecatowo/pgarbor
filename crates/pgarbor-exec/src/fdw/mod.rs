@@ -2,7 +2,7 @@
 //!
 //! The planner asks [`pgarbor_catalog::ddl::foreign::handler`] which handler a wrapper has and records
 //! what the wrapper decided in the [`ForeignScan`] node; [`ForeignRows`] is what runs it.
-mod connect;
+pub(crate) mod connect;
 pub(crate) mod dblink;
 mod dblink_sql;
 mod file;
