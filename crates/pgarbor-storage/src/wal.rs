@@ -641,13 +641,19 @@ impl Container {
     }
     pub fn has_wal(&self) -> bool { self.inner.wal.lock().unwrap_or_else(|e| e.into_inner()).is_some() }
     pub fn wal_page_generation(&self) -> u64 { self.inner.wal_page_generation.load(Ordering::Acquire) }
+    /// Update the attached micro-WAL's `page_generation` cleanly (full flush+reset in Lane A).
+    pub fn update_wal_page_generation(&self, page_generation: u64) -> Result<()> {
+        let _dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.wal_page_generation.store(page_generation, Ordering::Release);
+        Ok(())
+    }
     /// Remove the attached WAL handle (dropping the file handle first) and unlink `<path>.wal`.
     pub fn unlink_wal_clean(&self) -> Result<()> {
         let _dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
         unlink_wal_under_slot_sync(&self.inner)
     }
     /// Flush any pending durable commits under `writer -> slot_sync` and unlink `<path>.wal`.
-    pub(crate) fn detach_and_unlink_wal(&self) -> Result<()> {
+    pub fn detach_and_unlink_wal(&self) -> Result<()> {
         loop {
             self.flush_durable()?;
             let _writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());

@@ -481,6 +481,11 @@ impl Container {
         self.inner.has_pending.load(Ordering::Acquire)
     }
 
+    /// Whether unlogged deferred commits (`synchronous_commit=off`) are awaiting flush.
+    pub fn has_unlogged_deferred(&self) -> bool {
+        self.inner.unlogged_deferred.load(Ordering::Acquire)
+    }
+
     /// Register a non-blocking callback invoked when buffered deferred pages pass
     /// `DEFERRED_WAKE_BYTES`. Only the first call takes effect.
     pub fn set_flush_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {

@@ -1116,6 +1116,10 @@ pub struct DiffRoots {
     pub base_root: PageId,
     /// Commit the base state belongs to.
     pub base_seq: CommitSeq,
+    /// Additional logical database roots on the head side (excluding `postgres`).
+    pub head_extra_databases: Vec<DatabaseRoot>,
+    /// Additional logical database roots on the base side (excluding `postgres`).
+    pub base_extra_databases: Vec<DatabaseRoot>,
 }
 
 /// Resolve both sides of a diff of `branch` in one snapshot, so that concurrent commits and branch
@@ -1150,6 +1154,8 @@ pub(crate) fn diff_roots(snapshot: Snapshot, branch: &BranchRef, base: &DiffBase
         branch: rec.name,
         base_root,
         base_seq,
+        head_extra_databases: Vec::new(),
+        base_extra_databases: Vec::new(),
         snapshot,
     })
 }

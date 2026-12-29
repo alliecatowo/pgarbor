@@ -147,6 +147,15 @@ pub struct ServerConfig {
     pub branch_session_check: Option<BranchSessionCheck>,
     /// Optional OIDC/JWT token authenticator used by `AuthPolicy::Oidc` and `oidc` HBA rules.
     pub oidc: Option<crate::auth::oidc::OidcAuth>,
+    /// Optional server-wide dynamic PII masking registry installed on every wire session.
+    pub masking: Option<ServerMasking>,
+}
+
+/// Server-wide dynamic PII masking registry installed on every wire session.
+#[derive(Clone, Debug)]
+pub struct ServerMasking {
+    pub registry: Arc<pgarbor::MaskRegistry>,
+    pub salt: Vec<u8>,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -178,6 +187,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("pool", &self.pool.is_some())
             .field("branch_session_check", &self.branch_session_check.is_some())
             .field("oidc", &self.oidc.is_some())
+            .field("masking", &self.masking.is_some())
             .finish()
     }
 }
@@ -212,7 +222,14 @@ impl ServerConfig {
             pool: None,
             branch_session_check: None,
             oidc: None,
+            masking: None,
         }
+    }
+
+    /// Install a server-wide dynamic PII masking configuration on every wire session.
+    pub fn with_masking(mut self, masking: ServerMasking) -> ServerConfig {
+        self.masking = Some(masking);
+        self
     }
 
     /// Bind connections to a branch identity (see `branch_id`).

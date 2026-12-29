@@ -120,6 +120,34 @@ impl SignatureVerifier for Hs256Verifier {
     }
 }
 
+/// Asymmetric RS256/ES256 JWT signature verifier loaded from PEM (SPKI/cert) or JWKS JSON.
+#[derive(Clone, Debug)]
+pub struct AsymmetricVerifier {
+    _private: (),
+}
+
+impl AsymmetricVerifier {
+    /// Load an RSA or P-256 ECDSA public key from a PEM SPKI or X.509 certificate.
+    pub fn from_pem(_pem_bytes: &[u8], _expected_kid: Option<String>) -> Result<Self> {
+        Err(config_error("pending Lane C RS256/ES256 PEM loader"))
+    }
+
+    /// Load RSA/P-256 ECDSA signing keys from a RFC 7517 JWKS JSON document.
+    pub fn from_jwks_json(_jwks_json: &[u8], _expected_kid: Option<String>) -> Result<Self> {
+        Err(config_error("pending Lane C RS256/ES256 JWKS loader"))
+    }
+}
+
+impl SignatureVerifier for AsymmetricVerifier {
+    fn supports_alg(&self, alg: &str) -> bool {
+        matches!(alg, "RS256" | "ES256")
+    }
+
+    fn verify(&self, _alg: &str, _kid: Option<&str>, _signing_input: &[u8], _signature: &[u8]) -> Result<()> {
+        Err(auth_error("pending Lane C RS256/ES256 verification"))
+    }
+}
+
 /// Ready-to-use OIDC token authenticator pairing validation policy with a signature verifier.
 #[derive(Clone)]
 pub struct OidcAuth {

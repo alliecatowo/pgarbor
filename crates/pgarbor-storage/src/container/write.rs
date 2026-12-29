@@ -92,6 +92,8 @@ pub struct WriteTxn<'c> {
     pub(crate) spill_threshold: usize,
     /// [`WriteTxn::require_feature`] bits.
     required_features: u64,
+    /// Optional new `page_generation` to apply to the attached micro-WAL on CoW commit.
+    pub(crate) new_wal_page_generation: Option<u64>,
 }
 
 impl std::fmt::Debug for WriteTxn<'_> {
@@ -135,7 +137,13 @@ impl<'c> WriteTxn<'c> {
             released_shared: 0,
             spill_threshold: inner.spill_threshold,
             required_features: 0,
+            new_wal_page_generation: None,
         })
+    }
+
+    /// Record a new micro-WAL `page_generation` to publish atomically on CoW commit.
+    pub fn set_wal_page_generation(&mut self, page_generation: u64) {
+        self.new_wal_page_generation = Some(page_generation);
     }
 
     /// Commit this txn will publish.
