@@ -3,119 +3,428 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PGArbor in the browser</title>
+<title>PGArbor — Browser OPFS Branch &amp; pgvector Playground</title>
 <style>
-  :root { color-scheme: light dark; }
-  body { font: 16px/1.5 system-ui, sans-serif; max-width: 90rem; margin: 2rem auto; padding: 0 1rem; }
-  h1 { margin-bottom: .25rem; }
-  .hint { color: color-mix(in srgb, CanvasText 75%, Canvas); }
-  .warning { border-left: .25rem solid #b66b00; padding: .5rem .75rem; background: color-mix(in srgb, #b66b00 10%, transparent); }
-  .controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; margin: 1rem 0 .5rem; }
-  .preset-control { display: flex; flex-wrap: wrap; align-items: end; gap: .5rem; }
-  label { display: block; font-weight: 600; margin-bottom: .25rem; }
-  select, button { min-height: 2.75rem; padding: .55rem .8rem; font: inherit; }
-  select { max-width: 100%; }
-  button { cursor: pointer; }
-  button:disabled, select:disabled { cursor: not-allowed; opacity: .65; }
-  textarea { display: block; width: 100%; min-height: 14rem; font: 14px/1.5 ui-monospace, monospace; box-sizing: border-box; padding: .75rem; }
-  :focus-visible { outline: 3px solid #2684ff; outline-offset: 2px; }
+  :root {
+    color-scheme: light dark;
+    --border: color-mix(in srgb, CanvasText 18%, Canvas);
+    --surface: color-mix(in srgb, CanvasText 4%, Canvas);
+    --muted: color-mix(in srgb, CanvasText 68%, Canvas);
+    --accent: light-dark(#1d5fd6, #74a7ff);
+    --ok: light-dark(#076627, #8beaab);
+    --err: light-dark(#b00020, #ff9aa2);
+    --warn: light-dark(#8a5300, #ffd280);
+  }
+  * { box-sizing: border-box; }
+  body {
+    font: 15px/1.5 system-ui, -apple-system, sans-serif;
+    max-width: 92rem;
+    margin: 1.5rem auto 3rem;
+    padding: 0 1rem;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: .75rem;
+    margin-bottom: .75rem;
+  }
+  h1 { margin: 0; font-size: 1.65rem; display: flex; align-items: baseline; gap: .5rem; flex-wrap: wrap; }
+  .badges { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+  .badge {
+    font: 12px/1.2 ui-monospace, monospace;
+    padding: .3rem .55rem;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .badge.branch { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .hint { color: var(--muted); font-size: .9rem; margin: .35rem 0 0; }
+  .warning {
+    border-left: .25rem solid #b66b00;
+    padding: .45rem .75rem;
+    background: color-mix(in srgb, #b66b00 10%, transparent);
+    margin: .5rem 0 .75rem;
+    font-size: .92rem;
+  }
+  .status { min-height: 1.4em; margin: .4rem 0 .75rem; color: var(--muted); font-size: .92rem; }
+  .toolbar, .panel-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: .5rem;
+  }
+  .toolbar { justify-content: space-between; margin: .75rem 0; }
+  .group { display: flex; flex-wrap: wrap; align-items: end; gap: .45rem; }
+  .field { display: flex; flex-direction: column; gap: .2rem; }
+  label { font-weight: 600; font-size: .85rem; }
+  input[type="text"], select, button {
+    min-height: 2.3rem;
+    padding: .35rem .65rem;
+    font: inherit;
+    font-size: .9rem;
+    border: 1px solid var(--border);
+    border-radius: .35rem;
+    background: Canvas;
+    color: CanvasText;
+  }
+  input[type="text"] { min-width: 9rem; }
+  button { cursor: pointer; background: var(--surface); }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: light-dark(#fff, #081226);
+    font-weight: 600;
+  }
+  button.chip { min-height: 2rem; font-size: .85rem; padding: .25rem .6rem; }
+  button.danger { border-color: color-mix(in srgb, var(--err) 45%, var(--border)); color: var(--err); }
+  button:disabled, select:disabled, input:disabled { cursor: not-allowed; opacity: .6; }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .examples { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; margin: .5rem 0 .85rem; }
+  .examples-label { font-weight: 600; font-size: .85rem; margin-right: .25rem; }
+  .panel {
+    border: 1px solid var(--border);
+    border-radius: .5rem;
+    padding: .85rem 1rem;
+    margin-bottom: .9rem;
+    background: var(--surface);
+  }
+  .panel h2 { margin: 0 0 .6rem; font-size: 1rem; display: flex; justify-content: space-between; align-items: center; gap: .5rem; flex-wrap: wrap; }
+  .branch-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr));
+    gap: .85rem;
+    align-items: start;
+  }
+  .subbox {
+    border: 1px solid var(--border);
+    border-radius: .4rem;
+    padding: .65rem .75rem;
+    background: Canvas;
+  }
+  .subbox h3 { margin: 0 0 .45rem; font-size: .88rem; color: var(--muted); text-transform: uppercase; letter-spacing: .03em; }
+  #snapshot-list { list-style: none; padding: 0; margin: .45rem 0 0; display: flex; flex-direction: column; gap: .3rem; }
+  #snapshot-list li {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: .5rem;
+    font: 13px/1.3 ui-monospace, monospace;
+    padding: .25rem .4rem;
+    border: 1px solid var(--border);
+    border-radius: .3rem;
+  }
+  #diff-out {
+    margin-top: .65rem;
+    border: 1px solid var(--border);
+    border-radius: .35rem;
+    background: Canvas;
+    padding: .5rem .75rem;
+    font: 13px/1.45 ui-monospace, monospace;
+    white-space: pre-wrap;
+    max-height: 14rem;
+    overflow: auto;
+  }
+  .diff-add { color: var(--ok); }
+  .diff-rem { color: var(--err); }
+  .diff-mod { color: var(--warn); }
+  .workspace {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: .9rem;
+    align-items: start;
+  }
+  .pane { min-width: 0; border: 1px solid var(--border); border-radius: .5rem; padding: .9rem 1rem; }
+  .pane h2 { margin: 0 0 .5rem; font-size: 1.05rem; }
+  .output-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .5rem; }
+  textarea {
+    display: block;
+    width: 100%;
+    min-height: 16rem;
+    font: 13.5px/1.5 ui-monospace, monospace;
+    padding: .7rem;
+    border: 1px solid var(--border);
+    border-radius: .35rem;
+    background: Canvas;
+    color: CanvasText;
+    resize: vertical;
+  }
   #out { overflow-x: auto; }
-  .workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 1rem; align-items: start; }
-  .pane { min-width: 0; border: 1px solid #8886; border-radius: .5rem; padding: 1rem; }
-  .pane h2 { margin: 0 0 .5rem; font-size: 1.1rem; }
-  .output-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: .75rem; }
-  #result-state { min-height: 1.5em; margin: 0; }
-  #clear-output { min-height: 2.4rem; }
-  table { border-collapse: collapse; margin: .75rem 0 .25rem; }
-  th, td { border: 1px solid #8886; padding: .35rem .65rem; text-align: left; }
-  th { background: #8882; }
-  .null { color: #888; font-style: italic; }
-  .tag { color: light-dark(#076627, #8beaab); }
-  .err { color: light-dark(#b00, #ff9999); white-space: pre-wrap; }
-  .status { min-height: 1.5em; }
+  #result-state { min-height: 1.4em; margin: .25rem 0 .4rem; font-size: .9rem; color: var(--muted); }
+  table { border-collapse: collapse; margin: .65rem 0 .25rem; width: auto; }
+  th, td { border: 1px solid var(--border); padding: .35rem .6rem; text-align: left; font-size: .9rem; }
+  th { background: var(--surface); }
+  .null { color: var(--muted); font-style: italic; }
+  .tag { color: var(--ok); font-size: .9rem; font-family: ui-monospace, monospace; }
+  .err { color: var(--err); white-space: pre-wrap; }
+  .persistence-meta { font-size: .85rem; color: var(--muted); margin: .4rem 0 0; }
   [hidden] { display: none !important; }
-  @media (max-width: 48rem) {
-    body { margin: 1rem auto; }
+  @media (max-width: 52rem) {
     .workspace { grid-template-columns: 1fr; }
-    .controls, .preset-control { align-items: stretch; }
-    .preset-control, .preset-control > div { width: 100%; }
-    .preset-control label, .preset-control select, .preset-control button { width: 100%; }
-    #run { width: 100%; min-height: 3rem; }
-    textarea { min-height: 12rem; font-size: 16px; }
+    textarea { min-height: 13rem; font-size: 16px; }
+    input[type="text"], select { width: 100%; }
+    .group { width: 100%; }
   }
 </style>
 </head>
 <body>
-<h1>PGArbor <small id="ver"></small></h1>
-<p class="warning"><strong>Pre-alpha:</strong> Use sample data only. Reloading clears this in-memory database. PostgreSQL compatibility is incomplete.</p>
+<header>
+  <h1>PGArbor <small id="ver"></small></h1>
+  <div class="badges">
+    <span id="branch-badge" class="badge branch">branch: main</span>
+    <span id="storage-badge" class="badge">storage: checking…</span>
+    <span id="txn-badge" class="badge">txn: I</span>
+  </div>
+</header>
+
+<p class="warning"><strong>Pre-alpha playground:</strong> Use sample data only. Everything runs locally in WebAssembly. PostgreSQL compatibility is still evolving.</p>
 
 <div id="load-error" class="err" role="alert" hidden>
-  <p><strong>The WebAssembly demo could not start.</strong> Check that this page is served from localhost or HTTPS and that the <code>demo/web/pkg</code> files are available, then retry.</p>
+  <p><strong>The WebAssembly demo could not start.</strong> Check that this page is served from localhost or HTTPS and that <code>demo/web/pkg</code> files are available, then retry.</p>
   <button id="retry" type="button">Retry loading</button>
 </div>
 <p id="status" class="status" role="status" aria-live="polite">Loading the database engine…</p>
 
-<div class="controls">
-  <div class="preset-control">
-    <div>
-      <label for="preset">SQL preset</label>
-      <select id="preset" disabled>
-        <option value="">Choose a preset…</option>
-        <option value="starter">Create and query a sample table</option>
-        <option value="error">Trigger a duplicate-key error</option>
-        <option value="transaction">Try an explicit transaction</option>
+<div class="examples" role="group" aria-label="Starter examples">
+  <span class="examples-label">Starter examples:</span>
+  <button type="button" class="chip" data-example="jsonb" disabled>SQL + JSONB</button>
+  <button type="button" class="chip" data-example="branching" disabled>Instant Branching &amp; Diff</button>
+  <button type="button" class="chip" data-example="pgvector" disabled>pgvector Cosine Similarity</button>
+  <button type="button" class="chip" data-example="snapshot" disabled>Time-Travel Snapshot</button>
+</div>
+
+<section class="panel" aria-labelledby="branch-panel-title">
+  <h2>
+    <span id="branch-panel-title">Branches, Snapshots &amp; Diff</span>
+    <span class="group">
+      <button id="undo-branch" type="button" disabled>Undo</button>
+      <button id="refresh-branches" type="button" disabled>Refresh</button>
+    </span>
+  </h2>
+  <div class="branch-grid">
+    <div class="subbox">
+      <h3>Switch / Fork</h3>
+      <div class="panel-row">
+        <div class="field">
+          <label for="branch-select">Active branch</label>
+          <select id="branch-select" disabled></select>
+        </div>
+        <button id="switch-branch" type="button" disabled>Switch</button>
+      </div>
+      <div class="panel-row" style="margin-top:.5rem;">
+        <div class="field">
+          <label for="fork-name">Fork name</label>
+          <input id="fork-name" type="text" placeholder="feature" autocomplete="off" disabled>
+        </div>
+        <button id="fork-branch" type="button" disabled>Fork</button>
+      </div>
+    </div>
+
+    <div class="subbox">
+      <h3>Diff / Reset</h3>
+      <div class="panel-row">
+        <div class="field">
+          <label for="diff-against">Diff against</label>
+          <select id="diff-against" disabled>
+            <option value="">Fork point</option>
+          </select>
+        </div>
+        <button id="diff-branch" type="button" disabled>Diff</button>
+      </div>
+      <div class="panel-row" style="margin-top:.5rem;">
+        <div class="field">
+          <label for="reset-target">Reset current to</label>
+          <select id="reset-target" disabled></select>
+        </div>
+        <button id="reset-branch" type="button" class="danger" disabled>Reset</button>
+      </div>
+    </div>
+
+    <div class="subbox">
+      <h3>Snapshots</h3>
+      <div class="panel-row">
+        <div class="field">
+          <label for="snap-label">Snapshot label</label>
+          <input id="snap-label" type="text" placeholder="v1" autocomplete="off" disabled>
+        </div>
+        <button id="create-snapshot" type="button" disabled>Snapshot</button>
+      </div>
+      <ul id="snapshot-list" aria-live="polite"></ul>
+    </div>
+  </div>
+  <div id="diff-out" hidden aria-live="polite"></div>
+</section>
+
+<section class="panel" aria-labelledby="persist-panel-title">
+  <h2 id="persist-panel-title">Persistence (OPFS &amp; .pga Image)</h2>
+  <div class="panel-row">
+    <button id="opfs-save" type="button" disabled>Save to OPFS</button>
+    <button id="opfs-load" type="button" disabled>Load from OPFS</button>
+    <button id="opfs-clear" type="button" disabled>Clear OPFS</button>
+    <button id="pga-download" type="button" disabled>Download .pga</button>
+    <button id="pga-upload-btn" type="button" disabled>Upload .pga</button>
+    <input id="pga-upload" type="file" accept=".pga,application/octet-stream" hidden>
+  </div>
+  <p id="persist-meta" class="persistence-meta">No database image persisted yet.</p>
+</section>
+
+<div class="toolbar">
+  <div class="group">
+    <button id="run" type="button" class="primary" disabled>Run SQL</button>
+    <button id="share-link" type="button" disabled>Share #sql link</button>
+  </div>
+  <div class="group">
+    <div class="field">
+      <label for="query-history">Recent queries (this tab)</label>
+      <select id="query-history" aria-label="Recent executed SQL queries" disabled>
+        <option value="">No query history</option>
       </select>
     </div>
-    <button id="load-preset" type="button" disabled>Load preset</button>
   </div>
-  <button id="run" type="button" disabled>Run SQL</button>
 </div>
-<p class="hint" id="preset-hint">Loading a preset replaces the SQL without running it.</p>
+
 <div class="workspace">
-<section class="pane" aria-labelledby="editor-title">
-<h2 id="editor-title">SQL editor</h2>
-<label for="sql">SQL query</label>
-<textarea id="sql" spellcheck="false" autocapitalize="off" autocomplete="off" disabled>CREATE TABLE t(id int PRIMARY KEY, name text);
-INSERT INTO t VALUES (1, 'alpha'), (2, NULL);
-SELECT * FROM t ORDER BY id;</textarea>
-<p class="hint" id="keyboard-hint">Keyboard: press Ctrl+Enter (or ⌘+Enter on Mac) to run.</p>
-<label for="query-history">Recent queries (this tab)</label>
-<select id="query-history" aria-label="Recent executed SQL queries" disabled><option value="">No query history</option></select>
-</section>
-<section class="pane" aria-labelledby="results-title">
-<div class="output-head"><h2 id="results-title">Results</h2><div><button id="copy-results" type="button" disabled>Copy results</button> <button id="clear-output" type="button" disabled aria-label="Clear displayed SQL results; database state will be kept">Clear output</button></div></div>
-<p id="result-state" class="status" aria-live="polite">No results yet.</p>
-<div id="out" aria-live="polite"></div>
-</section>
+  <section class="pane" aria-labelledby="editor-title">
+    <h2 id="editor-title">SQL editor</h2>
+    <label for="sql">SQL query</label>
+    <textarea id="sql" spellcheck="false" autocapitalize="off" autocomplete="off" disabled></textarea>
+    <p class="hint" id="keyboard-hint">Keyboard: press Ctrl+Enter (or ⌘+Enter on Mac) to run.</p>
+  </section>
+  <section class="pane" aria-labelledby="results-title">
+    <div class="output-head">
+      <h2 id="results-title">Results</h2>
+      <div class="group">
+        <button id="copy-results" type="button" disabled>Copy results</button>
+        <button id="clear-output" type="button" disabled aria-label="Clear displayed SQL results; database state will be kept">Clear output</button>
+      </div>
+    </div>
+    <p id="result-state" aria-live="polite">No results yet.</p>
+    <div id="out" aria-live="polite"></div>
+  </section>
 </div>
 
 <script type="module">
+import {
+  DEFAULT_OPFS_FILENAME,
+  isOpfsSupported,
+  saveToOpfs,
+  loadFromOpfs,
+  clearOpfs,
+  downloadPga,
+  readPgaFile,
+} from './opfs.js';
+
+const examples = {
+  jsonb: `CREATE TABLE events (
+  id int PRIMARY KEY,
+  kind text NOT NULL,
+  payload jsonb NOT NULL
+);
+INSERT INTO events VALUES
+  (1, 'deploy', '{"service":"api","region":"us-west","ok":true,"tags":["wasm","v1"]}'),
+  (2, 'query',  '{"service":"db","region":"eu-central","ms":12,"tags":["branch","diff"]}'),
+  (3, 'deploy', '{"service":"web","region":"us-west","ok":true,"tags":["opfs","demo"]}');
+SELECT id, kind,
+  payload->>'service' AS service,
+  payload->>'region' AS region,
+  payload->'tags' AS tags
+FROM events
+WHERE payload @> '{"region":"us-west"}'
+ORDER BY id;`,
+  branching: `-- Step 1: create baseline schema on main.
+CREATE TABLE accounts (
+  id int PRIMARY KEY,
+  owner text NOT NULL,
+  balance numeric(12, 2) NOT NULL DEFAULT 0
+);
+INSERT INTO accounts VALUES (1, 'alice', 250.00), (2, 'bob', 100.00);
+SELECT * FROM accounts ORDER BY id;
+-- Step 2: in the Branches panel, fork "feature", switch to it, and try:
+--   ALTER TABLE accounts ADD COLUMN tier text DEFAULT 'free';
+--   CREATE TABLE audit_log (id int PRIMARY KEY, note text);
+-- Step 3: click "Diff" against main, or "Undo" to rewind cleanly.`,
+  pgvector: `CREATE EXTENSION IF NOT EXISTS vector;
+CREATE TABLE docs (
+  id int PRIMARY KEY,
+  title text NOT NULL,
+  embedding vector(3) NOT NULL
+);
+INSERT INTO docs VALUES
+  (1, 'Copy-on-write branching', '[0.95, 0.20, 0.10]'),
+  (2, 'Browser OPFS storage',    '[0.85, 0.45, 0.15]'),
+  (3, 'Sourdough hydration',     '[0.05, 0.15, 0.98]'),
+  (4, 'PostgreSQL parity tests', '[0.78, 0.12, 0.25]');
+SELECT id, title,
+  round((embedding <=> '[1.0, 0.1, 0.1]')::numeric, 4) AS cosine_distance
+FROM docs
+ORDER BY embedding <=> '[1.0, 0.1, 0.1]'
+LIMIT 3;`,
+  snapshot: `-- Step 1: seed initial rows.
+CREATE TABLE config (
+  key text PRIMARY KEY,
+  val text NOT NULL
+);
+INSERT INTO config VALUES ('theme', 'light'), ('mode', 'safe');
+SELECT * FROM config ORDER BY key;
+-- Step 2: click "Snapshot" (label e.g. "v1") in the Branches panel.
+-- Step 3: mutate rows:
+--   UPDATE config SET val = 'dark' WHERE key = 'theme';
+--   DELETE FROM config WHERE key = 'mode';
+-- Step 4: fork from snapshot "v1" or click "Undo" to restore without data loss.`,
+};
+
 const out = document.getElementById('out');
 const sql = document.getElementById('sql');
 const run = document.getElementById('run');
+const shareLink = document.getElementById('share-link');
 const clearOutput = document.getElementById('clear-output');
 const copyResults = document.getElementById('copy-results');
 const resultState = document.getElementById('result-state');
-const preset = document.getElementById('preset');
-const loadPreset = document.getElementById('load-preset');
 const queryHistory = document.getElementById('query-history');
-const history = [];
 const status = document.getElementById('status');
 const loadError = document.getElementById('load-error');
 const retry = document.getElementById('retry');
 const version = document.getElementById('ver');
+const branchBadge = document.getElementById('branch-badge');
+const storageBadge = document.getElementById('storage-badge');
+const txnBadge = document.getElementById('txn-badge');
 const keyboardHint = document.getElementById('keyboard-hint');
-const initialSql = sql.value;
-const presets = {
-  starter: initialSql,
-  error: "INSERT INTO t VALUES (1, 'duplicate');",
-  transaction: "BEGIN;\nINSERT INTO t VALUES (3, 'inside transaction');\nSELECT * FROM t ORDER BY id;\nCOMMIT;",
-};
-let loadedSql = initialSql;
+
+const branchSelect = document.getElementById('branch-select');
+const switchBranchBtn = document.getElementById('switch-branch');
+const forkName = document.getElementById('fork-name');
+const forkBranchBtn = document.getElementById('fork-branch');
+const diffAgainst = document.getElementById('diff-against');
+const diffBranchBtn = document.getElementById('diff-branch');
+const resetTarget = document.getElementById('reset-target');
+const resetBranchBtn = document.getElementById('reset-branch');
+const snapLabel = document.getElementById('snap-label');
+const createSnapshotBtn = document.getElementById('create-snapshot');
+const snapshotList = document.getElementById('snapshot-list');
+const undoBranchBtn = document.getElementById('undo-branch');
+const refreshBranchesBtn = document.getElementById('refresh-branches');
+const diffOut = document.getElementById('diff-out');
+
+const opfsSaveBtn = document.getElementById('opfs-save');
+const opfsLoadBtn = document.getElementById('opfs-load');
+const opfsClearBtn = document.getElementById('opfs-clear');
+const pgaDownloadBtn = document.getElementById('pga-download');
+const pgaUploadBtn = document.getElementById('pga-upload-btn');
+const pgaUploadInput = document.getElementById('pga-upload');
+const persistMeta = document.getElementById('persist-meta');
+
+const exampleButtons = [...document.querySelectorAll('[data-example]')];
+const history = [];
+const autoRun = new URLSearchParams(location.search).has('run');
+
 let wasm = null;
 let loading = false;
-const autoRun = new URLSearchParams(location.search).has('run');
 let autoRunDone = false;
+let moduleSeq = 0;
+let loadedSql = '';
+
+storageBadge.textContent = isOpfsSupported() ? 'storage: OPFS ready' : 'storage: in-memory fallback';
 
 if (navigator.maxTouchPoints > 0 || matchMedia('(pointer: coarse)').matches) {
   keyboardHint.textContent = 'Touch tip: tap the editor to write SQL, then tap Run SQL.';
@@ -128,28 +437,162 @@ function element(tag, text, className) {
   return node;
 }
 
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / 1048576).toFixed(2)} MiB`;
+}
+
+function decodeHashSql() {
+  const raw = location.hash.startsWith('#') ? location.hash.slice(1) : location.hash;
+  if (!raw) return null;
+  for (const part of raw.split('&')) {
+    if (part.startsWith('sql=')) {
+      try {
+        return decodeURIComponent(part.slice(4));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function encodeHashSql(text) {
+  return `#sql=${encodeURIComponent(text)}`;
+}
+
+function formatPgError(error) {
+  const err = error ?? {};
+  return `ERROR ${err.sqlstate ?? 'unknown'}: ${err.message ?? 'The operation failed.'}`
+    + (err.detail ? `\nDETAIL: ${err.detail}` : '')
+    + (err.hint ? `\nHINT: ${err.hint}` : '');
+}
+
 function setControlsEnabled(enabled) {
-  sql.disabled = !enabled;
-  run.disabled = !enabled;
-  preset.disabled = !enabled;
-  loadPreset.disabled = !enabled;
+  const controls = [
+    sql, run, shareLink,
+    branchSelect, switchBranchBtn, forkName, forkBranchBtn,
+    diffAgainst, diffBranchBtn, resetTarget, resetBranchBtn,
+    snapLabel, createSnapshotBtn, undoBranchBtn, refreshBranchesBtn,
+    opfsSaveBtn, opfsLoadBtn, opfsClearBtn, pgaDownloadBtn, pgaUploadBtn,
+    ...exampleButtons,
+  ];
+  for (const node of controls) node.disabled = !enabled;
   queryHistory.disabled = !enabled || history.length === 0;
+}
+
+function activeBranchName() {
+  if (!wasm) return 'main';
+  return typeof wasm.current_branch === 'function' ? wasm.current_branch() : 'main';
+}
+
+function updateTxnBadge() {
+  if (!wasm) return '?';
+  const tx = wasm.transaction_status();
+  txnBadge.textContent = `txn: ${tx}`;
+  return tx;
+}
+
+function refreshBranchDirectory() {
+  if (!wasm) return;
+  try {
+    const active = activeBranchName();
+    branchBadge.textContent = `branch: ${active}`;
+    updateTxnBadge();
+    const branches = JSON.parse(wasm.branch_directory());
+    const prevSwitch = branchSelect.value;
+    const prevDiff = diffAgainst.value;
+    const prevReset = resetTarget.value;
+
+    branchSelect.replaceChildren();
+    diffAgainst.replaceChildren(element('option', 'Fork point'));
+    diffAgainst.firstElementChild.value = '';
+    resetTarget.replaceChildren();
+
+    for (const b of branches) {
+      const label = b.from ? `${b.name} (from ${b.from})` : b.name;
+      const opt = element('option', label);
+      opt.value = b.name;
+      branchSelect.append(opt);
+
+      if (b.name !== active) {
+        const dOpt = element('option', b.name);
+        dOpt.value = b.name;
+        diffAgainst.append(dOpt);
+
+        const rOpt = element('option', b.name);
+        rOpt.value = b.name;
+        resetTarget.append(rOpt);
+      }
+    }
+
+    if (branches.some((b) => b.name === active)) {
+      branchSelect.value = prevSwitch && branches.some((b) => b.name === prevSwitch) ? prevSwitch : active;
+    }
+    if ([...diffAgainst.options].some((o) => o.value === prevDiff)) diffAgainst.value = prevDiff;
+    if ([...resetTarget.options].some((o) => o.value === prevReset)) resetTarget.value = prevReset;
+    resetBranchBtn.disabled = !wasm || resetTarget.options.length === 0;
+
+    const currentEntry = branches.find((b) => b.name === active);
+    const snaps = currentEntry?.snapshots ?? [];
+    snapshotList.replaceChildren();
+    if (snaps.length === 0) {
+      const empty = element('li', 'No snapshots on this branch.');
+      empty.className = 'hint';
+      snapshotList.append(empty);
+    } else {
+      for (const snap of snaps) {
+        const li = element('li');
+        li.append(element('span', `${snap.label} (#${snap.sequence})`));
+        const btn = element('button', 'Fork', 'chip');
+        btn.type = 'button';
+        btn.title = `Create a new branch from snapshot "${snap.label}"`;
+        btn.addEventListener('click', () => handleForkSnapshot(snap.label));
+        li.append(btn);
+        snapshotList.append(li);
+      }
+    }
+  } catch (error) {
+    status.textContent = `Could not refresh branches: ${error.message}`;
+  }
+}
+
+function renderDiff(diff) {
+  diffOut.hidden = false;
+  diffOut.replaceChildren();
+  const base = diff.against ? diff.against : 'fork point';
+  const header = element(
+    'div',
+    `Diff ${diff.branch} vs ${base} (seq ${diff.base_seq} → ${diff.head_seq})`,
+    'hint',
+  );
+  diffOut.append(header);
+  const rendered = (diff.rendered ?? '').trim();
+  if (!rendered) {
+    diffOut.append(element('div', 'No schema differences.'));
+    return;
+  }
+  for (const line of rendered.split('\n')) {
+    const cls = line.startsWith('+') ? 'diff-add'
+      : line.startsWith('-') ? 'diff-rem'
+      : line.startsWith('~') ? 'diff-mod'
+      : '';
+    diffOut.append(element('div', line, cls));
+  }
 }
 
 function render(doc, transactionStatus, elapsedMs) {
   out.replaceChildren();
   clearOutput.disabled = false;
   copyResults.disabled = true;
+  txnBadge.textContent = `txn: ${transactionStatus}`;
   const failedExplicitTransaction = transactionStatus === 'E';
   if (!['I', 'T', 'E'].includes(transactionStatus)) {
     throw new Error('Transaction status unavailable. Check your changes before retrying.');
   }
   if (!doc.ok) {
-    const error = doc.error ?? {};
-    const message = `ERROR ${error.sqlstate ?? 'unknown'}: ${error.message ?? 'The SQL request failed.'}`
-      + (error.detail ? `\nDETAIL: ${error.detail}` : '')
-      + (error.hint ? `\nHINT: ${error.hint}` : '');
-    out.append(element('div', message, 'err'));
+    out.append(element('div', formatPgError(doc.error), 'err'));
     const guidance = failedExplicitTransaction
       ? 'This explicit transaction is aborted. Run ROLLBACK before retrying; you do not need to reload the page.'
       : 'This failed run did not leave the session in an aborted transaction. Correct the SQL and run it again; no reset is needed.';
@@ -181,6 +624,38 @@ function render(doc, transactionStatus, elapsedMs) {
   resultState.textContent = `Completed · ${rows} row${rows === 1 ? '' : 's'} · ${elapsedMs} ms`;
 }
 
+async function importFreshModule() {
+  moduleSeq += 1;
+  const specifier = moduleSeq === 1 ? './pkg/pgarbor_wasm.js' : `./pkg/pgarbor_wasm.js?instance=${moduleSeq}`;
+  const mod = await import(specifier);
+  await mod.default();
+  return mod;
+}
+
+async function reopenFromBytes(bytes, label) {
+  if (loading) return;
+  loading = true;
+  setControlsEnabled(false);
+  status.textContent = `Opening ${label}…`;
+  try {
+    const fresh = await importFreshModule();
+    const branches = fresh.open_image(bytes);
+    wasm = fresh;
+    version.textContent = 'PG ' + fresh.version();
+    diffOut.hidden = true;
+    setControlsEnabled(true);
+    refreshBranchDirectory();
+    status.textContent = `Opened ${label} (${formatBytes(bytes.byteLength)}, branches: ${branches.join(', ')}).`;
+    persistMeta.textContent = `Loaded ${label} · ${formatBytes(bytes.byteLength)} · ${branches.length} branch${branches.length === 1 ? '' : 'es'}.`;
+  } catch (error) {
+    setControlsEnabled(Boolean(wasm));
+    refreshBranchDirectory();
+    status.textContent = `Could not open ${label}: ${error?.message ?? error}`;
+  } finally {
+    loading = false;
+  }
+}
+
 async function loadEngine() {
   if (loading) return;
   loading = true;
@@ -188,12 +663,20 @@ async function loadEngine() {
   loadError.hidden = true;
   status.textContent = 'Loading the database engine…';
   try {
-    const module = await import('./pkg/pgarbor_wasm.js');
-    await module.default();
-    wasm = module;
-    version.textContent = 'PG ' + module.version();
-    status.textContent = 'Ready. SQL runs in this tab only.';
+    const mod = await importFreshModule();
+    wasm = mod;
+    version.textContent = 'PG ' + mod.version();
     setControlsEnabled(true);
+    refreshBranchDirectory();
+    try {
+      const saved = await loadFromOpfs();
+      if (saved) {
+        persistMeta.textContent = `Saved image available in ${saved.storage.toUpperCase()} (${formatBytes(saved.bytes.byteLength)}). Click "Load from OPFS" to restore.`;
+      }
+    } catch {
+      // Ignore probe errors on startup; explicit Save/Load reports details.
+    }
+    status.textContent = 'Ready. SQL runs locally in this browser tab.';
     if (autoRun && !autoRunDone) {
       autoRunDone = true;
       runSql();
@@ -215,7 +698,7 @@ function runSql() {
     const previous = history.indexOf(executedSql);
     if (previous !== -1) history.splice(previous, 1);
     history.unshift(executedSql);
-    history.length = Math.min(history.length, 5);
+    history.length = Math.min(history.length, 8);
     queryHistory.replaceChildren(element('option', 'Choose a recent query…'));
     queryHistory.firstElementChild.value = '';
     history.forEach((query, index) => {
@@ -230,6 +713,7 @@ function runSql() {
     const response = wasm.exec(executedSql);
     const transactionStatus = wasm.transaction_status();
     render(JSON.parse(response), transactionStatus, Math.round(performance.now() - started));
+    refreshBranchDirectory();
   } catch (error) {
     out.replaceChildren(element('div', `The demo could not process this response: ${error.message}`, 'err'));
     clearOutput.disabled = false;
@@ -239,18 +723,206 @@ function runSql() {
   }
 }
 
-queryHistory.addEventListener('change', () => {
-  const query = history[Number(queryHistory.value)];
-  if (query === undefined) return;
-  if (sql.value !== loadedSql && !window.confirm('Replace your edited SQL with this recent query? It will only be loaded; it will not run.')) {
-    queryHistory.value = '';
+function handleFork() {
+  if (!wasm) return;
+  const target = forkName.value.trim();
+  if (!target) {
+    status.textContent = 'Enter a branch name to fork.';
+    forkName.focus();
     return;
   }
-  sql.value = query;
-  loadedSql = query;
-  queryHistory.value = '';
+  const from = activeBranchName();
+  const res = JSON.parse(wasm.fork_branch(target, from));
+  if (!res.ok) {
+    status.textContent = formatPgError(res.error);
+    return;
+  }
+  forkName.value = '';
+  refreshBranchDirectory();
+  branchSelect.value = target;
+  status.textContent = `Forked "${target}" from "${from}". Click Switch to activate it.`;
+}
+
+function handleSwitch() {
+  if (!wasm) return;
+  const target = branchSelect.value;
+  if (!target) return;
+  const res = JSON.parse(wasm.switch_branch(target));
+  if (!res.ok) {
+    status.textContent = formatPgError(res.error);
+    return;
+  }
+  diffOut.hidden = true;
+  refreshBranchDirectory();
+  status.textContent = `Switched active session to branch "${target}".`;
+}
+
+function handleDiff() {
+  if (!wasm) return;
+  const active = activeBranchName();
+  const against = diffAgainst.value || undefined;
+  const res = JSON.parse(wasm.branch_diff(active, against));
+  if (!res.ok) {
+    status.textContent = formatPgError(res.error);
+    return;
+  }
+  renderDiff(res.diff);
+  status.textContent = `Computed diff for "${active}" against ${against ?? 'fork point'}.`;
+}
+
+function handleCreateSnapshot() {
+  if (!wasm) return;
+  const label = snapLabel.value.trim();
+  if (!label) {
+    status.textContent = 'Enter a snapshot label (e.g. v1).';
+    snapLabel.focus();
+    return;
+  }
+  const active = activeBranchName();
+  const res = JSON.parse(wasm.snapshot_create(active, label));
+  if (!res.ok) {
+    status.textContent = formatPgError(res.error);
+    return;
+  }
+  snapLabel.value = '';
+  refreshBranchDirectory();
+  status.textContent = `Created snapshot "${label}" on "${active}".`;
+}
+
+function handleForkSnapshot(label) {
+  if (!wasm) return;
+  const active = activeBranchName();
+  const suggested = forkName.value.trim() || `${active}-${label}`;
+  const target = window.prompt(`New branch name to fork from snapshot "${label}" on "${active}":`, suggested);
+  if (!target || !target.trim()) return;
+  const res = JSON.parse(wasm.branch_from_snapshot(target.trim(), active, label));
+  if (!res.ok) {
+    status.textContent = formatPgError(res.error);
+    return;
+  }
+  refreshBranchDirectory();
+  branchSelect.value = target.trim();
+  status.textContent = `Created branch "${target.trim()}" from snapshot "${label}".`;
+}
+
+function handleReset() {
+  if (!wasm) return;
+  const active = activeBranchName();
+  const target = resetTarget.value;
+  if (!target) return;
+  if (!window.confirm(`Reset branch "${active}" to match "${target}"?`)) return;
+  const res = JSON.parse(wasm.branch_reset(active, target));
+  if (!res.ok) {
+    status.textContent = formatPgError(res.error);
+    return;
+  }
+  diffOut.hidden = true;
+  refreshBranchDirectory();
+  status.textContent = `Reset branch "${active}" to "${target}".`;
+}
+
+function handleUndo() {
+  if (!wasm) return;
+  const active = activeBranchName();
+  const res = JSON.parse(wasm.branch_undo(active, undefined, undefined));
+  if (!res.ok) {
+    status.textContent = formatPgError(res.error);
+    return;
+  }
+  diffOut.hidden = true;
+  refreshBranchDirectory();
+  status.textContent = `Undid "${active}". Previous head preserved in backup branch "${res.backup}".`;
+}
+
+async function handleOpfsSave() {
+  if (!wasm) return;
+  try {
+    const bytes = wasm.save_image();
+    const saved = await saveToOpfs(bytes);
+    const where = saved.storage === 'opfs' ? 'OPFS' : 'in-memory fallback';
+    persistMeta.textContent = `Saved ${saved.filename} (${formatBytes(saved.bytes)}) to ${where}.`
+      + (saved.fallbackReason ? ` (${saved.fallbackReason})` : '');
+    storageBadge.textContent = saved.storage === 'opfs' ? 'storage: OPFS saved' : 'storage: in-memory fallback';
+    status.textContent = `Database saved to ${where} (${formatBytes(saved.bytes)}).`;
+  } catch (error) {
+    status.textContent = `Could not save database: ${error?.message ?? error}`;
+  }
+}
+
+async function handleOpfsLoad() {
+  try {
+    const saved = await loadFromOpfs();
+    if (!saved) {
+      status.textContent = 'No saved image found in OPFS yet.';
+      return;
+    }
+    await reopenFromBytes(saved.bytes, `${saved.storage.toUpperCase()} (${saved.filename})`);
+  } catch (error) {
+    status.textContent = `Could not load from OPFS: ${error?.message ?? error}`;
+  }
+}
+
+async function handleOpfsClear() {
+  try {
+    const cleared = await clearOpfs();
+    persistMeta.textContent = `Cleared saved image (${cleared.filename}).`;
+    status.textContent = 'Cleared persisted OPFS image. Current in-memory session is unchanged.';
+  } catch (error) {
+    status.textContent = `Could not clear OPFS: ${error?.message ?? error}`;
+  }
+}
+
+function handlePgaDownload() {
+  if (!wasm) return;
+  try {
+    const bytes = wasm.save_image();
+    downloadPga(bytes, DEFAULT_OPFS_FILENAME);
+    status.textContent = `Downloaded ${DEFAULT_OPFS_FILENAME} (${formatBytes(bytes.byteLength)}).`;
+  } catch (error) {
+    status.textContent = `Could not export .pga image: ${error?.message ?? error}`;
+  }
+}
+
+async function handlePgaUpload(event) {
+  const file = event.target.files?.[0];
+  event.target.value = '';
+  if (!file) return;
+  try {
+    const bytes = await readPgaFile(file);
+    await reopenFromBytes(bytes, file.name);
+  } catch (error) {
+    status.textContent = `Could not read uploaded file: ${error?.message ?? error}`;
+  }
+}
+
+async function handleShareLink() {
+  const hash = encodeHashSql(sql.value);
+  history.replaceState(null, '', hash);
+  const url = location.href;
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+    await navigator.clipboard.writeText(url);
+    status.textContent = 'Shareable #sql=... URL updated and copied to clipboard.';
+  } catch {
+    status.textContent = 'Shareable #sql=... URL updated in the address bar.';
+  }
+}
+
+function loadExample(key) {
+  const text = examples[key];
+  if (text === undefined) return;
+  if (sql.value !== loadedSql && sql.value.trim() && !window.confirm('Replace your edited SQL with this starter example? It will only be loaded; it will not run.')) {
+    return;
+  }
+  sql.value = text;
+  loadedSql = text;
+  out.replaceChildren();
+  clearOutput.disabled = true;
+  copyResults.disabled = true;
+  resultState.textContent = 'Example loaded. Choose Run SQL when ready.';
+  status.textContent = `Loaded "${key}" example.`;
   sql.focus();
-});
+}
 
 async function copyVisibleResults() {
   const tables = [...out.querySelectorAll('table')];
@@ -266,24 +938,38 @@ async function copyVisibleResults() {
   }
 }
 
-function loadSelectedPreset() {
-  const text = presets[preset.value];
-  if (text === undefined) return;
-  if (sql.value !== loadedSql && !window.confirm('Replace your edited SQL with this preset? The preset will only be loaded; it will not run.')) {
-    preset.value = '';
-    return;
-  }
-  sql.value = text;
-  loadedSql = text;
-  preset.value = '';
-  out.replaceChildren();
-  clearOutput.disabled = true;
-  copyResults.disabled = true;
-  resultState.textContent = 'No results for the loaded preset.';
-  status.textContent = 'Preset loaded. Choose Run SQL when ready.';
-  sql.focus();
+const hashSql = decodeHashSql();
+sql.value = hashSql ?? examples.jsonb;
+loadedSql = sql.value;
+
+for (const btn of exampleButtons) {
+  btn.addEventListener('click', () => loadExample(btn.dataset.example));
 }
 
+queryHistory.addEventListener('change', () => {
+  const query = history[Number(queryHistory.value)];
+  if (query === undefined) return;
+  if (sql.value !== loadedSql && !window.confirm('Replace your edited SQL with this recent query? It will only be loaded; it will not run.')) {
+    queryHistory.value = '';
+    return;
+  }
+  sql.value = query;
+  loadedSql = query;
+  queryHistory.value = '';
+  sql.focus();
+});
+
+window.addEventListener('hashchange', () => {
+  const updated = decodeHashSql();
+  if (updated !== null && updated !== sql.value) {
+    sql.value = updated;
+    loadedSql = updated;
+    status.textContent = 'Loaded SQL snippet from URL hash.';
+  }
+});
+
+run.addEventListener('click', runSql);
+shareLink.addEventListener('click', handleShareLink);
 copyResults.addEventListener('click', copyVisibleResults);
 clearOutput.addEventListener('click', () => {
   out.replaceChildren();
@@ -291,8 +977,6 @@ clearOutput.addEventListener('click', () => {
   copyResults.disabled = true;
   resultState.textContent = 'Output cleared. Database state is unchanged.';
 });
-run.addEventListener('click', runSql);
-loadPreset.addEventListener('click', loadSelectedPreset);
 retry.addEventListener('click', loadEngine);
 sql.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
@@ -300,6 +984,21 @@ sql.addEventListener('keydown', (event) => {
     runSql();
   }
 });
+
+forkBranchBtn.addEventListener('click', handleFork);
+switchBranchBtn.addEventListener('click', handleSwitch);
+diffBranchBtn.addEventListener('click', handleDiff);
+createSnapshotBtn.addEventListener('click', handleCreateSnapshot);
+resetBranchBtn.addEventListener('click', handleReset);
+undoBranchBtn.addEventListener('click', handleUndo);
+refreshBranchesBtn.addEventListener('click', refreshBranchDirectory);
+
+opfsSaveBtn.addEventListener('click', handleOpfsSave);
+opfsLoadBtn.addEventListener('click', handleOpfsLoad);
+opfsClearBtn.addEventListener('click', handleOpfsClear);
+pgaDownloadBtn.addEventListener('click', handlePgaDownload);
+pgaUploadBtn.addEventListener('click', () => pgaUploadInput.click());
+pgaUploadInput.addEventListener('change', handlePgaUpload);
 
 await loadEngine();
 </script>

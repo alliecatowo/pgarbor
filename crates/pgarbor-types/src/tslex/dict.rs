@@ -212,6 +212,7 @@ fn stop_words(name: &str) -> Result<BTreeSet<String>> {
 #[derive(Clone, Copy)]
 pub enum Algorithm {
     Old(rust_stemmers::Algorithm),
+    #[cfg(feature = "full-stemmers")]
     New(frostem::Algorithm),
 }
 
@@ -222,40 +223,67 @@ impl std::fmt::Debug for Algorithm {
 }
 
 fn algorithm(language: &str) -> Option<Algorithm> {
+    #[cfg(feature = "full-stemmers")]
     use frostem::Algorithm as N;
     use rust_stemmers::Algorithm as O;
-    use Algorithm::{New, Old};
+    #[cfg(feature = "full-stemmers")]
+    use Algorithm::New;
+    use Algorithm::Old;
     const LANGUAGES: &[(&str, Algorithm)] = &[
         ("arabic", Old(O::Arabic)),
+        #[cfg(feature = "full-stemmers")]
         ("armenian", New(N::Armenian)),
+        #[cfg(feature = "full-stemmers")]
         ("basque", New(N::Basque)),
+        #[cfg(feature = "full-stemmers")]
         ("catalan", New(N::Catalan)),
         ("danish", Old(O::Danish)),
         // PostgreSQL 18's "dutch" is the Porter-style stemmer upstream has since renamed.
+        #[cfg(feature = "full-stemmers")]
         ("dutch", New(N::DutchPorter)),
         ("english", Old(O::English)),
+        #[cfg(feature = "full-stemmers")]
         ("estonian", New(N::Estonian)),
         ("finnish", Old(O::Finnish)),
+        #[cfg(feature = "full-stemmers")]
         ("french", New(N::French)),
+        #[cfg(feature = "full-stemmers")]
         ("german", New(N::German)),
         ("greek", Old(O::Greek)),
+        #[cfg(feature = "full-stemmers")]
         ("hindi", New(N::Hindi)),
+        #[cfg(feature = "full-stemmers")]
         ("hungarian", New(N::Hungarian)),
+        #[cfg(feature = "full-stemmers")]
         ("indonesian", New(N::Indonesian)),
+        #[cfg(feature = "full-stemmers")]
         ("irish", New(N::Irish)),
+        #[cfg(feature = "full-stemmers")]
         ("italian", New(N::Italian)),
+        #[cfg(feature = "full-stemmers")]
         ("lithuanian", New(N::Lithuanian)),
+        #[cfg(feature = "full-stemmers")]
         ("nepali", New(N::Nepali)),
         ("norwegian", Old(O::Norwegian)),
+        #[cfg(feature = "full-stemmers")]
         ("porter", New(N::Porter)),
+        #[cfg(not(feature = "full-stemmers"))]
+        ("porter", Old(O::English)),
+        #[cfg(feature = "full-stemmers")]
         ("portuguese", New(N::Portuguese)),
+        #[cfg(feature = "full-stemmers")]
         ("romanian", New(N::Romanian)),
+        #[cfg(feature = "full-stemmers")]
         ("russian", New(N::Russian)),
+        #[cfg(feature = "full-stemmers")]
         ("serbian", New(N::Serbian)),
+        #[cfg(feature = "full-stemmers")]
         ("spanish", New(N::Spanish)),
         ("swedish", Old(O::Swedish)),
         ("tamil", Old(O::Tamil)),
+        #[cfg(feature = "full-stemmers")]
         ("turkish", New(N::Turkish)),
+        #[cfg(feature = "full-stemmers")]
         ("yiddish", New(N::Yiddish)),
     ];
     LANGUAGES.iter().find(|(name, _)| name.eq_ignore_ascii_case(language)).map(|(_, a)| *a)
@@ -285,6 +313,7 @@ fn stem(algorithm: Algorithm, word: &str) -> String {
             }
             stem
         }
+        #[cfg(feature = "full-stemmers")]
         Algorithm::New(new) => {
             let stemmer = frostem::Stemmer::new(new);
             match new {
