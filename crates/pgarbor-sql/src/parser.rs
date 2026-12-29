@@ -4924,8 +4924,7 @@ fn mark_between_symmetric(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             i += 1;
             continue;
         };
-        let mut depth = 0usize;
-        let mut and_at = None;
+        let (mut depth, mut case_depth, mut and_at) = (0usize, 0usize, None);
         for (k, t) in toks.iter().enumerate().skip(sym + 1) {
             match &t.token {
                 Token::LParen | Token::LBracket => depth += 1,
@@ -4935,10 +4934,12 @@ fn mark_between_symmetric(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                     }
                     depth -= 1;
                 }
-                _ if depth == 0 && bare_word(&t.token).as_deref() == Some("AND") => {
-                    and_at = Some(k);
-                    break;
-                }
+                _ if depth == 0 => match bare_word(&t.token).as_deref() {
+                    Some("CASE") => case_depth += 1,
+                    Some("END") => case_depth = case_depth.saturating_sub(1),
+                    Some("AND") if case_depth == 0 => { and_at = Some(k); break; }
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -7437,7 +7438,7 @@ fn quantified_qualified_operator(toks: &[TokenWithSpan], src: &SourceMap, i: usi
 fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len());
     let mut open = Vec::new();
-    let mut marked_paren: Option<(usize, Span, String, bool)> = None;
+    let mut marked_parens: Vec<(usize, Span, String, bool)> = Vec::new();
     let mut skip_through = None;
     for (i, t) in toks.iter().enumerate() {
         if skip_through.is_some_and(|end| i <= end) {
@@ -7462,7 +7463,7 @@ fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<Toke
                 if let Some(j) = rhs.filter(|&j| !matches!(toks[j].token, Token::RParen | Token::EOF)) {
                     // A sub-query takes parentheses of its own to be an element of the tuple.
                     let query = matches!(bare_word(&toks[j].token).as_deref(), Some("SELECT" | "WITH" | "VALUES" | "TABLE"));
-                    marked_paren = Some((paren, t.span, name, query));
+                    marked_parens.push((paren, t.span, name, query));
                     skip_through = Some(end);
                     out.push(TokenWithSpan::new(Token::Tilde, t.span));
                     continue;
@@ -7471,7 +7472,7 @@ fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<Toke
         }
         match t.token {
             Token::LParen => {
-                let marker = marked_paren.take_if(|(paren, ..)| *paren == i);
+                let marker = marked_parens.iter().position(|(p, ..)| *p == i).map(|idx| marked_parens.remove(idx));
                 open.push(marker.as_ref().map_or(0, |(.., query)| 1 + usize::from(*query)));
                 if let Some((_, span, name, query)) = marker {
                     out.push(t.clone());
@@ -10287,14 +10288,13 @@ mod tests {
             "TRIM(TRAILING x, 'a')",
             "TRIM(BOTH ' ' FROM TRIM(LEADING FROM x))",
             "(x AT LOCAL)",
-            "now() AT LOCAL",
-            "COLLATION FOR (x)",
-            "COLLATION FOR (a || b)",
+            "now() AT LOCAL", "COLLATION FOR (x)", "COLLATION FOR (a || b)",
             "SUBSTRING(x SIMILAR '%#\"o_b#\"%' ESCAPE '#')",
             "SUBSTRING(TRIM(BOTH FROM x) SIMILAR 'a%' ESCAPE '#')",
-            "x BETWEEN SYMMETRIC 3 AND 1",
-            "x NOT BETWEEN SYMMETRIC (1 + 2) AND 1",
+            "x BETWEEN SYMMETRIC 3 AND 1", "x NOT BETWEEN SYMMETRIC (1 + 2) AND 1",
             "x BETWEEN SYMMETRIC TRIM(BOTH FROM a) AND TRIM(BOTH FROM b)",
+            "2 BETWEEN SYMMETRIC CASE WHEN true AND true THEN 1 ELSE 0 END AND 3",
+            "x + ANY (ARRAY[y * ANY (ARRAY[1])])",
             "EXISTS (SELECT 1 FROM CAST(x AS text))",
             "EXISTS (SELECT 1 FROM SUBSTRING(x FROM 1 FOR 2))",
             "EXISTS (SELECT 1 FROM COLLATION FOR (x))",
