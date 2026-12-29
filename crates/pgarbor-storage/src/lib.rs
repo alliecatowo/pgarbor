@@ -46,6 +46,7 @@ pub mod io;
 pub mod pager;
 pub mod pg_bridge;
 pub mod roots;
+pub mod wal;
 
 pub use batch::WriteBatch;
 pub use btree::{DeleteResult, PutResult, RangeIter};

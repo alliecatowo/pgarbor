@@ -21,7 +21,7 @@ use crate::error;
 use crate::format::consts::{FEATURE_ENCRYPTED_PAGES, PAGES_OFFSET, SUPERBLOCK_SLOT_SIZE};
 use crate::format::superblock::{choose_slot, SlotStatus, Superblock};
 use crate::io::encrypted::{
-    decrypt_page_block, derive_file_keys, encrypt_page_block, logical_to_physical_len,
+    decrypt_page_block, derive_file_keys_zeroizing, encrypt_page_block, logical_to_physical_len,
     EncryptedPageError, EncryptionKey, PAGE_BLOCK_OVERHEAD,
 };
 use crate::io::{parent_dir, sibling_path, FileIo, LockMode, OpenMode, Vfs};
@@ -150,20 +150,6 @@ fn encrypted_page_err(path: &Path, err: EncryptedPageError) -> PgError {
         .with_hint("Verify that the supplied encryption key matches this database file."),
         other => error::corrupt(format!("database file \"{}\": {other}", path.display())),
     }
-}
-
-fn derive_zeroizing(
-    master_key: &EncryptionKey,
-    db_uuid: pgarbor_common::DatabaseUuid,
-) -> (EncryptionKey, EncryptionKey) {
-    let (mut enc, mut mac) = derive_file_keys(master_key, db_uuid);
-    let out = (EncryptionKey::from_raw(enc), EncryptionKey::from_raw(mac));
-    enc.fill(0);
-    mac.fill(0);
-    std::hint::black_box(&mut enc);
-    std::hint::black_box(&mut mac);
-    compiler_fence(Ordering::SeqCst);
-    out
 }
 
 fn reject_symlink(vfs: &dyn Vfs, path: &Path) -> Result<()> {
@@ -300,8 +286,8 @@ pub fn rekey_container_with(
         )));
     }
 
-    let (old_enc, old_mac) = derive_zeroizing(old_key, sb.db_uuid);
-    let (new_enc, new_mac) = derive_zeroizing(new_key, sb.db_uuid);
+    let (old_enc, old_mac) = derive_file_keys_zeroizing(old_key, sb.db_uuid);
+    let (new_enc, new_mac) = derive_file_keys_zeroizing(new_key, sb.db_uuid);
     let ps = sb.page_size as usize;
     let phys_ps = physical_page_len(sb.page_size)?;
 
@@ -430,7 +416,7 @@ pub fn key_status_with(
         match probe_key {
             None => None,
             Some(key) => {
-                let (enc, mac) = derive_zeroizing(key, sb.db_uuid);
+                let (enc, mac) = derive_file_keys_zeroizing(key, sb.db_uuid);
                 match verify_all_pages(file.as_ref(), path, &sb, &enc, &mac) {
                     Ok(()) => Some(true),
                     Err(EncryptedPageError::AuthenticationFailed { .. }) => Some(false),

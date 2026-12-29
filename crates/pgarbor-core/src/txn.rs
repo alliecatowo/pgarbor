@@ -1077,7 +1077,7 @@ impl Txn {
     /// Records the top-level id of a transaction that ends without a commit (PG `TransactionIdAbort`).
     fn record_rolled_back(&self) {
         if let Some(xid) = self.xid {
-            self.engine.aborted.record(xid.0);
+            self.engine.aborted.record(xid.0); self.engine.discard_logical_txn(xid.0);
         }
     }
     /// PG `GetTopTransactionId()`: assign the top-level transaction id now, without a write.
