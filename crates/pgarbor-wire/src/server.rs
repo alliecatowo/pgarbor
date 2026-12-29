@@ -74,6 +74,10 @@ impl ServerHandle {
     pub fn connection_count(&self) -> usize {
         self.shared.registry.len()
     }
+    /// Atomically reload the attached `pg_hba.conf` snapshot without disrupting active sessions.
+    pub fn reload_hba(&self) -> Result<()> {
+        self.shared.config.reload_hba_file()
+    }
 }
 
 impl Server {
@@ -145,6 +149,10 @@ impl Server {
     }
     pub fn connection_count(&self) -> usize {
         self.shared.registry.len()
+    }
+    /// Atomically reload the attached `pg_hba.conf` snapshot without disrupting active sessions.
+    pub fn reload_hba(&self) -> Result<()> {
+        self.shared.config.reload_hba_file()
     }
 
     /// Connection URL (module docs).
