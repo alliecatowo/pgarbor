@@ -524,6 +524,11 @@ impl Container {
         self.inner.flush_durable()
     }
 
+    /// Flush deferred commits durably and return the resulting durable `CommitSeq`.
+    pub fn flush_durable_seq(&self) -> Result<CommitSeq> {
+        self.inner.flush_durable_seq()
+    }
+
     /// Whether in-memory deferred commits are awaiting [`Container::flush_durable`].
     pub fn has_pending_durable(&self) -> bool {
         self.inner.has_pending.load(Ordering::Acquire)

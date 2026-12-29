@@ -63,6 +63,10 @@ pub trait Vfs: Send + Sync + fmt::Debug {
     fn is_encrypted(&self) -> bool {
         false
     }
+    /// Whether this VFS can carry mutable `<path>.wal` micro-WAL sidecars.
+    fn supports_wal_sidecar(&self) -> bool {
+        true
+    }
 }
 
 impl<V: Vfs + ?Sized> Vfs for std::sync::Arc<V> {
@@ -100,6 +104,10 @@ impl<V: Vfs + ?Sized> Vfs for std::sync::Arc<V> {
 
     fn is_encrypted(&self) -> bool {
         (**self).is_encrypted()
+    }
+
+    fn supports_wal_sidecar(&self) -> bool {
+        (**self).supports_wal_sidecar()
     }
 }
 

@@ -661,9 +661,7 @@ pub fn wal_enc_error() -> PgError {
 /// Read the highest recorded `page_generation` across `Mfile_identity` (24-byte LE binary record:
 /// `dev`, `ino`, `page_generation`), `Mbackup_identity` (JSON `SourceIdentity`), and
 /// `Mpage_generation` (8-byte LE `u64`).
-pub fn read_directory_page_generation(snap: &crate::container::Snapshot) -> Result<u64> {
-    use pgarbor_common::KvRead;
-    let dir = snap.directory();
+pub fn read_page_generation_kv(dir: &dyn pgarbor_common::KvRead) -> Result<u64> {
     let id_gen = match dir.get(b"Mfile_identity")? {
         Some(bytes) => {
             if bytes.len() != 24 {
@@ -689,6 +687,11 @@ pub fn read_directory_page_generation(snap: &crate::container::Snapshot) -> Resu
         None => 0,
     };
     Ok(id_gen.max(bkp_gen).max(repl_gen))
+}
+
+/// Read the highest recorded `page_generation` from a container snapshot's directory tree.
+pub fn read_directory_page_generation(snap: &crate::container::Snapshot) -> Result<u64> {
+    read_page_generation_kv(&snap.directory())
 }
 
 impl Container {
