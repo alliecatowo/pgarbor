@@ -88,7 +88,7 @@ function execute(command, input, deadline) {
 }
 
 function buildNativeArgs() {
-  const args = ['mcp', db];
+  const args = ['mcp'];
   if (readOnly) args.push('--read-only');
   if (process.env.PGARBOR_MCP_ALLOW_PROTECTED_WRITES === '1') args.push('--allow-protected-writes');
   const protectList = (process.env.PGARBOR_MCP_PROTECT || '')
@@ -97,8 +97,11 @@ function buildNativeArgs() {
     .filter(Boolean);
   for (const name of protectList) args.push('--protect', name);
   if (process.env.PGARBOR_MCP_AUDIT_LOG) args.push('--audit-log', process.env.PGARBOR_MCP_AUDIT_LOG);
+  args.push('--', db);
   return args;
 }
+
+const MAX_STDERR_TAIL = 16384;
 
 class NativeBridge {
   constructor() {
@@ -106,6 +109,7 @@ class NativeBridge {
     this.nextId = 1;
     this.pending = new Map();
     this.closed = false;
+    this.stderrTail = '';
   }
 
   ensureStarted() {
@@ -114,7 +118,32 @@ class NativeBridge {
     const child = spawn(bin, buildNativeArgs(), {stdio:['pipe','pipe','pipe']});
     this.child = child;
     this.closed = false;
+    this.stderrTail = '';
+    const failAll = err => {
+      if (this.closed && this.pending.size === 0) return;
+      this.closed = true;
+      for (const entry of this.pending.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(err);
+      }
+      this.pending.clear();
+    };
+    if (child.stderr) {
+      // Continuously drain stderr so the child cannot deadlock when output exceeds the OS pipe buffer.
+      child.stderr.on('data', chunk => {
+        const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        this.stderrTail = (this.stderrTail + text).slice(-MAX_STDERR_TAIL);
+      });
+      child.stderr.on('error', () => {});
+    }
+    if (child.stdin) {
+      child.stdin.on('error', err => failAll(err));
+    }
+    if (child.stdout) {
+      child.stdout.on('error', err => failAll(err));
+    }
     const rl = createInterface({input:child.stdout});
+    rl.on('error', err => failAll(err));
     rl.on('line', line => {
       if (!line.trim()) return;
       let msg;
@@ -125,16 +154,29 @@ class NativeBridge {
       clearTimeout(entry.timer);
       entry.resolve(msg);
     });
-    const failAll = err => {
-      this.closed = true;
-      for (const entry of this.pending.values()) {
-        clearTimeout(entry.timer);
-        entry.reject(err);
-      }
-      this.pending.clear();
-    };
     child.on('error', err => failAll(err));
-    child.on('exit', code => failAll(new Error(`pgarbor mcp exited (${code ?? 'signal'})`)));
+    child.on('exit', (code, signal) => {
+      const detail = this.stderrTail.trim();
+      const suffix = detail ? `: ${detail.split('\n').slice(-3).join(' | ')}` : '';
+      failAll(new Error(`pgarbor mcp exited (${code ?? signal ?? 'signal'})${suffix}`));
+    });
+  }
+
+  writeLine(payload, onError) {
+    const stdin = this.child?.stdin;
+    if (!stdin || this.closed || stdin.destroyed || stdin.writableEnded) {
+      if (onError) onError(new Error('pgarbor mcp stdin is closed'));
+      return false;
+    }
+    try {
+      stdin.write(JSON.stringify(payload) + '\n', err => {
+        if (err && onError) onError(err);
+      });
+      return true;
+    } catch (err) {
+      if (onError) onError(err);
+      return false;
+    }
   }
 
   request(method, params, timeoutMs = 15000) {
@@ -149,7 +191,13 @@ class NativeBridge {
         reject(new Error(`pgarbor mcp timed out on ${method}`));
       }, timeoutMs);
       this.pending.set(id, {resolve, reject, timer});
-      this.child.stdin.write(JSON.stringify(payload) + '\n');
+      this.writeLine(payload, err => {
+        const entry = this.pending.get(id);
+        if (!entry) return;
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        entry.reject(err);
+      });
     });
   }
 
@@ -158,7 +206,7 @@ class NativeBridge {
     const payload = params === undefined
       ? {jsonrpc:'2.0', method}
       : {jsonrpc:'2.0', method, params};
-    this.child.stdin.write(JSON.stringify(payload) + '\n');
+    this.writeLine(payload);
   }
 
   async close() {
@@ -166,12 +214,24 @@ class NativeBridge {
     const child = this.child;
     this.closed = true;
     await new Promise(resolve => {
-      child.once('exit', () => resolve());
-      child.stdin.end();
-      setTimeout(() => {
-        try { child.kill('SIGTERM'); } catch {}
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(killTimer);
         resolve();
-      }, 1000).unref();
+      };
+      const killTimer = setTimeout(() => {
+        try { child.kill('SIGTERM'); } catch {}
+        done();
+      }, 1000);
+      killTimer.unref?.();
+      child.once('exit', done);
+      try {
+        if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {
+          child.stdin.end();
+        }
+      } catch {}
     });
   }
 }
@@ -277,7 +337,28 @@ function fallbackInvoke({name, arguments:args={}}) {
   return run(command, input);
 }
 
-const send = value => process.stdout.write(JSON.stringify(value) + '\n');
+let stdoutClosed = false;
+process.stdout.on('error', err => {
+  if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED') {
+    stdoutClosed = true;
+    return;
+  }
+  throw err;
+});
+const send = value => {
+  if (stdoutClosed || process.stdout.destroyed || process.stdout.writableEnded) return;
+  try {
+    process.stdout.write(JSON.stringify(value) + '\n', err => {
+      if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED') stdoutClosed = true;
+    });
+  } catch (err) {
+    if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED') {
+      stdoutClosed = true;
+      return;
+    }
+    throw err;
+  }
+};
 const response = value => ({jsonrpc:'2.0', ...value});
 
 async function dispatch(req) {

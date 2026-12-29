@@ -4,6 +4,11 @@
 //! Failure: `{"ok":false,"error":{"sqlstate":"23505","message":"..","detail":..,"hint":..}}`.
 //! The database lives for the lifetime of the module instance (wasm is single threaded, so the
 //! engine's thread-local handle tables are process-wide here).
+//!
+//! OPFS persistence note for browser hosts: Safari does not implement `FileSystemFileHandle.createWritable()`
+//! in Window contexts; persist `save_image()` bytes via `createSyncAccessHandle()` inside a Dedicated
+//! Worker, and catch `SecurityError` / `NotAllowedError` (e.g. private browsing) to fall back to
+//! volatile in-memory storage instead of failing initial load or reporting cleared storage falsely.
 use pgarbor::ffi::{self, FLAG_IN_MEMORY, FfiError, Handle};
 use std::cell::{Cell, RefCell};
 use wasm_bindgen::prelude::*;
@@ -62,6 +67,34 @@ fn error_json(e: &FfiError) -> String {
     o
 }
 
+fn simple_error_json(sqlstate: &str, message: &str) -> String {
+    error_json(&FfiError {
+        code: 1,
+        sqlstate: sqlstate.into(),
+        message: message.into(),
+        detail: None,
+        hint: None,
+        position: None,
+    })
+}
+
+fn require_idle(action_msg: &str) -> Result<Handle, String> {
+    let s = session().map_err(|e| error_json(&e))?;
+    match ffi::txn_status(s) {
+        Ok(b'I') => Ok(s),
+        Ok(_) => Err(simple_error_json("25001", action_msg)),
+        Err(e) => Err(error_json(&e)),
+    }
+}
+
+fn select_default_branch(names: &[String]) -> Option<String> {
+    if names.iter().any(|n| n == "main") {
+        Some(String::from("main"))
+    } else {
+        names.first().cloned()
+    }
+}
+
 fn session() -> Result<Handle, FfiError> {
     let h = SESSION.with(Cell::get);
     if h != 0 {
@@ -89,12 +122,21 @@ pub fn open_image(bytes: Vec<u8>) -> Result<Vec<String>, String> {
     }
     let db = ffi::db_open_image(bytes).map_err(|e| e.message)?;
     match ffi::branch_list(db).and_then(|names| {
-        ffi::session_open(db, "main", "postgres", "postgres").map(|s| (names, s))
+        let default_branch = select_default_branch(&names).ok_or_else(|| FfiError {
+            code: 1,
+            sqlstate: "3D000".into(),
+            message: "Database image contains no live branches".into(),
+            detail: None,
+            hint: None,
+            position: None,
+        })?;
+        ffi::session_open(db, &default_branch, "postgres", "postgres")
+            .map(|s| (names, default_branch, s))
     }) {
-        Ok((names, s)) => {
+        Ok((names, default_branch, s)) => {
             DATABASE.set(db);
             SESSION.set(s);
-            CURRENT_BRANCH.with(|b| *b.borrow_mut() = String::from("main"));
+            CURRENT_BRANCH.with(|b| *b.borrow_mut() = default_branch);
             Ok(names)
         }
         Err(e) => {
@@ -107,8 +149,11 @@ pub fn open_image(bytes: Vec<u8>) -> Result<Vec<String>, String> {
 /// Save all branches. The copy preserves the original database identity.
 #[wasm_bindgen]
 pub fn save_image() -> Result<Vec<u8>, String> {
-    if transaction_status() != "I" {
-        return Err("Commit or roll back before saving".into());
+    let s = session().map_err(|e| e.message)?;
+    match ffi::txn_status(s) {
+        Ok(b'I') => {}
+        Ok(_) => return Err("Commit or roll back before saving".into()),
+        Err(e) => return Err(e.message),
     }
     ffi::db_image(DATABASE.get()).map_err(|e| e.message)
 }
@@ -169,8 +214,8 @@ pub fn branch_diff(branch: &str, against: Option<String>) -> String {
 /// If `branch` is the active session's branch, the session is re-attached after reset.
 #[wasm_bindgen]
 pub fn branch_reset(branch: &str, to_branch: &str) -> String {
-    if transaction_status() != "I" {
-        return r#"{"ok":false,"error":{"sqlstate":"25001","message":"Commit or roll back before resetting branches","detail":null,"hint":null}}"#.into();
+    if let Err(err) = require_idle("Commit or roll back before resetting branches") {
+        return err;
     }
     match with_branch_detached(branch, |db| ffi::branch_reset(db, branch, to_branch)) {
         Ok(()) => r#"{"ok":true}"#.into(),
@@ -183,8 +228,8 @@ pub fn branch_reset(branch: &str, to_branch: &str) -> String {
 /// Returns `{"ok":true,"backup":"..."}` or the standard error JSON envelope.
 #[wasm_bindgen]
 pub fn branch_undo(branch: &str, to: Option<String>, undo_backup: Option<String>) -> String {
-    if transaction_status() != "I" {
-        return r#"{"ok":false,"error":{"sqlstate":"25001","message":"Commit or roll back before undoing branch changes","detail":null,"hint":null}}"#.into();
+    if let Err(err) = require_idle("Commit or roll back before undoing branch changes") {
+        return err;
     }
     match with_branch_detached(branch, |db| {
         ffi::branch_undo(db, branch, to.as_deref(), undo_backup.as_deref())
@@ -200,8 +245,8 @@ pub fn branch_undo(branch: &str, to: Option<String>, undo_backup: Option<String>
 }
 
 fn change_snapshot(change: impl FnOnce(Handle) -> Result<(), FfiError>) -> String {
-    if transaction_status() != "I" {
-        return r#"{"ok":false,"error":{"sqlstate":"25001","message":"Commit or roll back before using snapshots"}}"#.into();
+    if let Err(err) = require_idle("Commit or roll back before using snapshots") {
+        return err;
     }
     match change(DATABASE.get()) {
         Ok(()) => r#"{"ok":true}"#.into(),
@@ -240,11 +285,39 @@ pub fn fork_branch(name: &str, from: &str) -> String {
     }
 }
 
+/// Delete branch `name`. Refuses to delete the currently active branch or while in a transaction.
+#[wasm_bindgen]
+pub fn delete_branch(name: &str) -> String {
+    if let Err(err) = require_idle("Commit or roll back before deleting branches") {
+        return err;
+    }
+    let active = CURRENT_BRANCH.with(|b| b.borrow().clone());
+    if active == name {
+        return simple_error_json("55006", "Switch away from the active branch before deleting it");
+    }
+    match ffi::branch_delete(DATABASE.get(), name) {
+        Ok(()) => r#"{"ok":true}"#.into(),
+        Err(e) => error_json(&e),
+    }
+}
+
+/// Compact the in-memory database container. Requires an idle transaction.
+#[wasm_bindgen]
+pub fn compact() -> String {
+    if let Err(err) = require_idle("Commit or roll back before compacting") {
+        return err;
+    }
+    match ffi::compact(DATABASE.get()) {
+        Ok(()) => r#"{"ok":true}"#.into(),
+        Err(e) => error_json(&e),
+    }
+}
+
 /// A fresh connection discards session settings, so require an idle transaction.
 #[wasm_bindgen]
 pub fn switch_branch(name: &str) -> String {
-    if transaction_status() != "I" {
-        return r#"{"ok":false,"error":{"sqlstate":"25001","message":"Commit or roll back before switching branches"}}"#.into();
+    if let Err(err) = require_idle("Commit or roll back before switching branches") {
+        return err;
     }
     match ffi::session_open(DATABASE.get(), name, "postgres", "postgres") {
         Ok(next) => {
@@ -355,5 +428,25 @@ mod tests {
         assert!(switch_branch("wasm_from_snap").contains("\"ok\":true"));
         assert_eq!(current_branch(), "wasm_from_snap");
         assert!(exec_to_json("SELECT * FROM wasm_diff_t").contains("\"ok\":false"));
+
+        let del_active = delete_branch("wasm_from_snap");
+        assert!(del_active.contains("\"detail\":null") && del_active.contains("\"hint\":null"), "del_active = {del_active}");
+        assert!(switch_branch("main").contains("\"ok\":true"));
+        assert!(delete_branch("wasm_from_snap").contains("\"ok\":true"));
+        assert!(compact().contains("\"ok\":true"));
+
+        exec_to_json("BEGIN");
+        let snap_err = create_snapshot("main", "blocked");
+        assert!(snap_err.contains("\"detail\":null") && snap_err.contains("\"hint\":null"), "snap_err = {snap_err}");
+        let sw_err = switch_branch("wasm_feat");
+        assert!(sw_err.contains("\"detail\":null") && sw_err.contains("\"hint\":null"), "sw_err = {sw_err}");
+        exec_to_json("ROLLBACK");
+    }
+
+    #[test]
+    fn select_default_branch_prefers_main_or_first() {
+        assert_eq!(select_default_branch(&[]), None);
+        assert_eq!(select_default_branch(&["trunk".into(), "dev".into()]), Some("trunk".into()));
+        assert_eq!(select_default_branch(&["trunk".into(), "main".into()]), Some("main".into()));
     }
 }

@@ -6,6 +6,7 @@ Registered automatically via the ``pytest11`` entry point when installed, or loa
 from __future__ import annotations
 
 import os
+import warnings
 from pathlib import Path
 from typing import Iterator
 
@@ -65,6 +66,20 @@ pgarbor_branch = make_ephemeral_branch_fixture("pgarbor_db", from_branch="main",
 
 @pytest.fixture(scope="function")
 def pgarbor_dsn(pgarbor_branch: pgarbor.EphemeralBranch) -> str:
-    """Routed PostgreSQL DSN targeting the current test's ``pgarbor_branch``."""
-    base_dsn = os.environ.get("PGARBOR_TEST_DSN") or os.environ.get("PGARBOR_DSN") or DEFAULT_DSN
+    """Routed PostgreSQL DSN targeting the current test's ``pgarbor_branch``.
+
+    Note: ``pgarbor_branch`` holds an exclusive in-process FFI lock on the local ``.pga`` file.
+    Set ``PGARBOR_TEST_DSN`` (or ``PGARBOR_DSN``) to a running ``pgarbor serve`` endpoint when
+    connecting over the wire protocol; otherwise ``DEFAULT_DSN`` cannot open the same locked file.
+    """
+    base_dsn = os.environ.get("PGARBOR_TEST_DSN") or os.environ.get("PGARBOR_DSN")
+    if not base_dsn:
+        warnings.warn(
+            "PGARBOR_TEST_DSN/PGARBOR_DSN is not set; pgarbor_branch holds an exclusive in-process "
+            "FFI lock on the local .pga file, so DEFAULT_DSN (127.0.0.1:5432) cannot open the same file. "
+            "Use pgarbor_branch directly or point PGARBOR_TEST_DSN at a running `pgarbor serve` instance.",
+            UserWarning,
+            stacklevel=2,
+        )
+        base_dsn = DEFAULT_DSN
     return pgarbor.branch_url(base_dsn, pgarbor_branch.branch)

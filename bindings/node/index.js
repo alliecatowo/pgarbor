@@ -4,9 +4,17 @@
 // (do not use from worker_threads other than the one that opened the database).
 const path = require('node:path');
 const fs = require('node:fs');
-const koffi = require('koffi');
 
 const OPEN_CREATE = 1, OPEN_READONLY = 2, OPEN_MEMORY = 4;
+const TRANSACTION_STATUS_IDLE = 'idle';
+const TRANSACTION_STATUS_INTRANS = 'intrans';
+const TRANSACTION_STATUS_INERROR = 'inerror';
+const TXN_STATUS_MAP = {
+  73: TRANSACTION_STATUS_IDLE,    // 'I'
+  84: TRANSACTION_STATUS_INTRANS, // 'T'
+  69: TRANSACTION_STATUS_INERROR, // 'E'
+};
+const BRANCH_OPT_RE = /(?:^|\s)-c(?:\s+|)pgarbor\.branch=\S+/g;
 let ephemeralSeq = 0;
 
 function findLib() {
@@ -35,9 +43,16 @@ class PgarborError extends Error {
   }
 }
 
+let koffiMod;
+function getKoffi() {
+  if (!koffiMod) koffiMod = require('koffi');
+  return koffiMod;
+}
+
 let lib;
 function load() {
   if (lib) return lib;
+  const koffi = getKoffi();
   const l = koffi.load(findLib());
   lib = {
     errcode: l.func('const char *pga_errcode()'),
@@ -52,6 +67,8 @@ function load() {
     execJson: l.func('void *pga_exec_json(uint64_t s, const char *sql)'),
     execParamsJson: l.func('void *pga_exec_params_json(uint64_t s, const char *sql, uint32_t nparams, const char **params)'),
     stringFree: l.func('void pga_string_free(void *p)'),
+    txnStatus: l.func('int pga_txn_status(uint64_t s)'),
+    cancel: l.func('int pga_cancel(uint64_t s)'),
     branchCreate: l.func('int pga_branch_create(uint64_t db, const char *name, const char *from)'),
     branchDelete: l.func('int pga_branch_delete(uint64_t db, const char *name)'),
     branchList: l.func('const char *pga_branch_list(uint64_t db)'),
@@ -75,7 +92,7 @@ function decodeOwnedJson(ptr) {
   const l = load();
   if (!ptr) throw lastError();
   try {
-    return JSON.parse(koffi.decode(ptr, 'char', -1));
+    return JSON.parse(getKoffi().decode(ptr, 'char', -1));
   } finally {
     l.stringFree(ptr);
   }
@@ -96,6 +113,11 @@ function formatExecResult(doc) {
 function encodeParam(value) {
   if (value === null || value === undefined) return null;
   if (typeof value === 'boolean') return value ? 'true' : 'false';
+  if (Buffer.isBuffer(value)) return `\\x${value.toString('hex')}`;
+  if (value instanceof Uint8Array || ArrayBuffer.isView(value)) {
+    const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+    return `\\x${buf.toString('hex')}`;
+  }
   return String(value);
 }
 
@@ -137,9 +159,23 @@ function branchUrl(baseUrl, branch, { mode = 'dbname' } = {}) {
   const baseDb = (at >= 0 ? decodedDb.slice(0, at) : decodedDb) || 'postgres';
   const encodedBranch = encodeURIComponent(branch);
   if (mode === 'options') {
-    const existing = query ? query.split('&').filter((p) => p && !p.startsWith('options=')) : [];
-    existing.push(`options=-c%20pgarbor.branch%3D${encodedBranch}`);
-    return `${authority}/${encodeURIComponent(baseDb)}?${existing.join('&')}${hash}`;
+    const otherParams = [];
+    const optionParts = [];
+    if (query) {
+      for (const part of query.split('&')) {
+        if (!part) continue;
+        if (part.startsWith('options=')) {
+          const decodedOpt = decodeURIComponent(part.slice('options='.length)).trim();
+          const cleaned = decodedOpt.replace(BRANCH_OPT_RE, '').trim();
+          if (cleaned) optionParts.push(cleaned);
+        } else {
+          otherParams.push(part);
+        }
+      }
+    }
+    optionParts.push(`-c pgarbor.branch=${branch}`);
+    otherParams.push(`options=${encodeURIComponent(optionParts.join(' '))}`);
+    return `${authority}/${encodeURIComponent(baseDb)}?${otherParams.join('&')}${hash}`;
   }
   const qs = query ? `?${query}` : '';
   return `${authority}/${encodeURIComponent(baseDb)}%40${encodedBranch}${qs}${hash}`;
@@ -167,6 +203,22 @@ class Connection {
     const encoded = params.map(encodeParam);
     const ptr = l.execParamsJson(this._session, sql, encoded.length, encoded.length ? encoded : null);
     return formatExecResult(decodeOwnedJson(ptr));
+  }
+
+  /** Return the ReadyForQuery transaction status ('idle', 'intrans', or 'inerror'). */
+  transactionStatus() {
+    if (!this._session) throw new PgarborError('08003', 'connection is closed');
+    const code = load().txnStatus(this._session);
+    if (code === 0) throw lastError();
+    const status = TXN_STATUS_MAP[code];
+    if (!status) throw new PgarborError('XX000', `unexpected transaction status code ${code} from pga_txn_status`);
+    return status;
+  }
+
+  /** Request cancellation of the active query on this session. */
+  cancel() {
+    if (!this._session) throw new PgarborError('08003', 'connection is closed');
+    if (load().cancel(this._session) !== 0) throw lastError();
   }
 
   createBranch(name, from = 'main') {
@@ -299,4 +351,13 @@ function connect(file, { create = true, readOnly = false, memory = false, branch
   return new Connection(db[0], sess[0], { ownsDb: true, branch });
 }
 
-module.exports = { connect, branchUrl, PgarborError, version: () => load().version() };
+module.exports = {
+  connect,
+  branchUrl,
+  encodeParam,
+  PgarborError,
+  TRANSACTION_STATUS_IDLE,
+  TRANSACTION_STATUS_INTRANS,
+  TRANSACTION_STATUS_INERROR,
+  version: () => load().version(),
+};

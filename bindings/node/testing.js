@@ -42,26 +42,30 @@ function withBranchTest(dbOrPath, fn, opts = {}) {
  *   afterEach(h.teardown);
  */
 function createBranchHarness(fileOrConn, opts = {}) {
-  const { from = 'main', prefix = 'ephemeral', keep = false } = opts;
+  const { from = 'main', prefix = 'ephemeral', keep = false, memory = false } = opts;
   let parent = null;
   let ownsParent = false;
   let active = null;
   let activeName = null;
+  let keepParentOpen = false;
   let seq = 0;
 
   const setup = () => {
     if (isConnection(fileOrConn)) {
       parent = fileOrConn;
       ownsParent = false;
+      keepParentOpen = true;
     } else {
       parent = pgarbor.connect(fileOrConn, opts);
       ownsParent = true;
+      // Keep parent open for in-memory databases; closing parent destroys the database.
+      keepParentOpen = Boolean(memory);
     }
     seq += 1;
     const name = `${prefix}-${process.pid}-${Date.now()}-${seq}`;
     try {
       parent.createBranch(name, from);
-      if (ownsParent) {
+      if (ownsParent && !keepParentOpen) {
         parent.close();
         active = pgarbor.connect(fileOrConn, { ...opts, create: false, branch: name });
         parent = null;
@@ -92,7 +96,8 @@ function createBranchHarness(fileOrConn, opts = {}) {
   const teardown = () => {
     const name = activeName;
     const conn = active;
-    const shared = !ownsParent ? parent : null;
+    const heldParent = parent;
+    const shouldCloseParent = ownsParent && heldParent !== null;
     active = null;
     activeName = null;
     parent = null;
@@ -100,9 +105,9 @@ function createBranchHarness(fileOrConn, opts = {}) {
       try { conn.close(); } catch (_) { /* best-effort */ }
     }
     if (name && !keep) {
-      if (shared) {
-        try { shared.deleteBranch(name); } catch (_) { /* best-effort */ }
-      } else if (typeof fileOrConn === 'string') {
+      if (heldParent) {
+        try { heldParent.deleteBranch(name); } catch (_) { /* best-effort */ }
+      } else if (typeof fileOrConn === 'string' && !memory) {
         let cleaner = null;
         try {
           cleaner = pgarbor.connect(fileOrConn, { ...opts, create: false, branch: from });
@@ -115,6 +120,9 @@ function createBranchHarness(fileOrConn, opts = {}) {
           }
         }
       }
+    }
+    if (shouldCloseParent) {
+      try { heldParent.close(); } catch (_) { /* best-effort */ }
     }
   };
 
