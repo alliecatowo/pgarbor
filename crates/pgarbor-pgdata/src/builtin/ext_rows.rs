@@ -3,8 +3,10 @@
 //! Builtin `pg_amop`, `pg_amproc` and `pg_conversion` rows (amendment pgarbor-catalog-09).
 use pgarbor_common::Oid;
 
+type AmopRow = (Oid, Oid, Oid, Oid, i16, u8, Oid, Oid, Oid);
+
 /// `pg_amop`: (oid, family, lefttype, righttype, strategy, purpose, operator, method, sortfamily).
-pub static AMOPS: &[(Oid, Oid, Oid, Oid, i16, u8, Oid, Oid, Oid)] = &[
+pub static AMOPS: &[AmopRow] = &[
     (10000, 1976, 21, 21, 1, b's', 95, 403, 0),
     (10001, 1976, 21, 21, 2, b's', 522, 403, 0),
     (10002, 1976, 21, 21, 3, b's', 94, 403, 0),

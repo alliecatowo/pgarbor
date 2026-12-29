@@ -335,19 +335,18 @@ impl BranchManager {
             .collect();
         let mut seen: BTreeSet<u64> = points.iter().map(|p| p.commit_seq.0).collect();
 
-        if let Some(fork) = rec.known_fork() {
-            if let ForkBase::Retained { root, databases } = fork.base {
-                if seen.insert(fork.seq.0) {
-                    points.push(HistoryPoint {
-                        commit_seq: fork.seq,
-                        lsn: history::commit_seq_to_lsn(fork.seq),
-                        time_unix_us: i64::try_from(fork.unix_ms).unwrap_or(i64::MAX).saturating_mul(1000),
-                        data_root: root,
-                        extra_databases: databases.into_iter().map(|d| (d.db_oid, d.root)).collect(),
-                        kind: "fork_point".to_string(),
-                    });
-                }
-            }
+        if let Some(fork) = rec.known_fork()
+            && let ForkBase::Retained { root, databases } = fork.base
+            && seen.insert(fork.seq.0)
+        {
+            points.push(HistoryPoint {
+                commit_seq: fork.seq,
+                lsn: history::commit_seq_to_lsn(fork.seq),
+                time_unix_us: i64::try_from(fork.unix_ms).unwrap_or(i64::MAX).saturating_mul(1000),
+                data_root: root,
+                extra_databases: databases.into_iter().map(|d| (d.db_oid, d.root)).collect(),
+                kind: "fork_point".to_string(),
+            });
         }
         for s in &rec.snapshots {
             if seen.insert(s.created_seq.0) {
@@ -546,10 +545,10 @@ impl BranchManager {
             let _ = directory::resolve(&*dir, &BranchRef::Id(*id))?;
             let mut ports = Self::load_ports_kv(&*dir)?;
             let key = id.to_hyphenated();
-            if let Some(&existing) = ports.get(&key) {
-                if range.contains(existing) {
-                    return Ok(existing);
-                }
+            if let Some(&existing) = ports.get(&key)
+                && range.contains(existing)
+            {
+                return Ok(existing);
             }
             let used: BTreeSet<u16> = ports
                 .iter()
@@ -651,10 +650,10 @@ impl BranchManager {
         if directory::default_branch(&dir)? == Some(*branch) {
             return Ok(BranchRoleSource::BranchLocal);
         }
-        if let Some(oid) = role_oid {
-            if meta.inherited_role_oids.binary_search(&oid).is_ok() {
-                return Ok(BranchRoleSource::DefaultBranch);
-            }
+        if let Some(oid) = role_oid
+            && meta.inherited_role_oids.binary_search(&oid).is_ok()
+        {
+            return Ok(BranchRoleSource::DefaultBranch);
         }
         Ok(BranchRoleSource::BranchLocal)
     }

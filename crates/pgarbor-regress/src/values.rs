@@ -220,16 +220,6 @@ pub(crate) fn pair(first: Datum, second: Datum) -> Datum {
     Datum::Record(Record::from(vec![first, second]))
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn paths_are_canonical_as_the_reference_writes_them() {
-        for (path, out) in [("/", "/"), ("/./../abc/def", "/abc/def"), ("/abc/def/../../../..", "/"), ("./abc/..", "."), ("abc/../..", "..")] {
-            assert_eq!(super::canonical(path), out, "{path}");
-        }
-    }
-}
-
 /// PG `test_pg_locale_apis`: the comparisons and case mappings of one collation agree with each other.
 pub(crate) fn test_pg_locale_apis(call: &mut NativeCall) -> Result<Datum> {
     let Datum::Oid(oid) = *arg(call, 0)? else {
@@ -259,4 +249,14 @@ pub(crate) fn test_pg_locale_apis(call: &mut NativeCall) -> Result<Datum> {
         }
         Ok(Datum::Null)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn paths_are_canonical_as_the_reference_writes_them() {
+        for (path, out) in [("/", "/"), ("/./../abc/def", "/abc/def"), ("/abc/def/../../../..", "/"), ("./abc/..", "."), ("abc/../..", "..")] {
+            assert_eq!(super::canonical(path), out, "{path}");
+        }
+    }
 }

@@ -89,14 +89,14 @@ pub fn check_quota(policy: &QuotaPolicy, usage: &BranchUsage) -> Result<(), Quot
     if policy.is_exempt(&usage.name) {
         return Ok(());
     }
-    if let Some(limit) = policy.max_delta_bytes {
-        if usage.exclusive_bytes > limit {
-            return Err(QuotaError {
-                branch: usage.name.clone(),
-                exclusive_bytes: usage.exclusive_bytes,
-                max_delta_bytes: limit,
-            });
-        }
+    if let Some(limit) = policy.max_delta_bytes
+        && usage.exclusive_bytes > limit
+    {
+        return Err(QuotaError {
+            branch: usage.name.clone(),
+            exclusive_bytes: usage.exclusive_bytes,
+            max_delta_bytes: limit,
+        });
     }
     Ok(())
 }
