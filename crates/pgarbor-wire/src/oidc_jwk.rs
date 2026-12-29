@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 //! Asymmetric RS256/ES256 verifier, SPKI/X.509/JWKS loading, and DER/ES256 helpers.
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -12,6 +13,7 @@ use super::{JsonValue, SignatureVerifier, auth_error, config_error, parse_json_o
 #[derive(Clone, Debug)]
 pub struct AsymmetricVerifier {
     keys: Vec<JwkEntry>,
+    kid_index: HashMap<String, usize>,
     expected_kid: Option<String>,
 }
 
@@ -42,6 +44,22 @@ const OID_EC_PUBLIC_KEY: &str = "1.2.840.10045.2.1";
 const OID_PRIME256V1: &str = "1.2.840.10045.3.1.7";
 const RSA_MIN_MODULUS_BYTES: usize = 256;
 const RSA_MAX_MODULUS_BYTES: usize = 1024;
+const RSA_MAX_EXPONENT_BYTES: usize = 8;
+const PRIVATE_JWK_FIELDS: &[&str] = &["d", "p", "q", "dp", "dq", "qi", "oth"];
+// NIST P-256 prime p = 2^256 - 2^224 + 2^192 + 2^96 - 1 (little-endian u64 limbs).
+const P256_P: [u64; 4] = [
+    0xFFFF_FFFF_FFFF_FFFF,
+    0x0000_0000_FFFF_FFFF,
+    0x0000_0000_0000_0000,
+    0xFFFF_FFFF_0000_0001,
+];
+// NIST P-256 curve constant b (little-endian u64 limbs).
+const P256_B: [u64; 4] = [
+    0x3BCE_3C3E_27D2_604B,
+    0x651D_06B0_CC53_B0F6,
+    0xB3EB_BD55_7698_86BC,
+    0x5AC6_35D8_AA3A_93E7,
+];
 
 impl AsymmetricVerifier {
     /// Load an RSA (>= 2048-bit) or P-256 ECDSA public key from a PEM SPKI or X.509 certificate.
@@ -84,8 +102,13 @@ impl AsymmetricVerifier {
             parsed_key = Some(key);
         }
         let key = parsed_key.ok_or_else(|| config_error("OIDC PEM input contained no public key or certificate"))?;
+        let mut kid_index = HashMap::new();
+        if let Some(ref k) = expected_kid {
+            kid_index.insert(k.clone(), 0);
+        }
         Ok(Self {
             keys: vec![JwkEntry { kid: expected_kid.clone(), key }],
+            kid_index,
             expected_kid,
         })
     }
@@ -105,14 +128,16 @@ impl AsymmetricVerifier {
         };
 
         let mut keys = Vec::new();
-        let mut seen_kids = BTreeSet::new();
+        let mut kid_index = HashMap::new();
         let mut seen_keyless = false;
         for item in items {
             let JsonValue::Object(mut obj) = item else {
                 return Err(config_error("OIDC JWKS 'keys' entries must be JSON objects"));
             };
-            if obj.contains_key("d") {
-                return Err(config_error("OIDC JWK must not contain private key field 'd'"));
+            for &field in PRIVATE_JWK_FIELDS {
+                if obj.contains_key(field) {
+                    return Err(config_error("OIDC JWK must not contain private key parameter"));
+                }
             }
             if !is_signing_jwk(&mut obj)? {
                 continue;
@@ -124,9 +149,10 @@ impl AsymmetricVerifier {
             };
             match &kid {
                 Some(k) => {
-                    if !seen_kids.insert(k.clone()) {
+                    if kid_index.contains_key(k.as_str()) {
                         return Err(config_error("OIDC JWKS contains duplicate signing key 'kid'"));
                     }
+                    kid_index.insert(k.clone(), keys.len());
                 }
                 None => {
                     if seen_keyless {
@@ -140,16 +166,18 @@ impl AsymmetricVerifier {
         }
 
         if let Some(ref req_kid) = expected_kid {
-            let matched = keys.into_iter().find(|entry| entry.kid.as_deref() == Some(req_kid.as_str()));
-            let Some(entry) = matched else {
+            let Some(&idx) = kid_index.get(req_kid.as_str()) else {
                 return Err(config_error("OIDC JWKS does not contain a signing key matching expected kid"));
             };
-            return Ok(Self { keys: vec![entry], expected_kid });
+            let entry = keys.swap_remove(idx);
+            let mut single_index = HashMap::with_capacity(1);
+            single_index.insert(req_kid.clone(), 0);
+            return Ok(Self { keys: vec![entry], kid_index: single_index, expected_kid });
         }
         if keys.is_empty() {
             return Err(config_error("OIDC JWKS contains no usable RS256/ES256 signing keys"));
         }
-        Ok(Self { keys, expected_kid: None })
+        Ok(Self { keys, kid_index, expected_kid: None })
     }
 
     fn select_key(&self, kid: Option<&str>) -> Result<&AsymmetricKey> {
@@ -158,18 +186,18 @@ impl AsymmetricVerifier {
                 return Err(auth_error("JWT key identifier (kid) mismatch"));
             }
             return self
-                .keys
-                .iter()
-                .find(|entry| entry.kid.as_deref() == Some(expected_kid))
+                .kid_index
+                .get(expected_kid)
+                .and_then(|&idx| self.keys.get(idx))
                 .map(|entry| &entry.key)
                 .ok_or_else(|| auth_error("JWT key identifier (kid) not found"));
         }
         if self.keys.len() > 1 {
             let req_kid = kid.ok_or_else(|| auth_error("JWT missing required 'kid' header for multi-key JWKS"))?;
             return self
-                .keys
-                .iter()
-                .find(|entry| entry.kid.as_deref() == Some(req_kid))
+                .kid_index
+                .get(req_kid)
+                .and_then(|&idx| self.keys.get(idx))
                 .map(|entry| &entry.key)
                 .ok_or_else(|| auth_error("JWT key identifier (kid) not found in JWKS"));
         }
@@ -281,6 +309,7 @@ fn parse_spki(spki: &x509_parser::x509::SubjectPublicKeyInfo<'_>) -> Result<Asym
             if point[0] != 0x04 {
                 return Err(config_error("OIDC P-256 public key must use uncompressed SEC1 format (0x04)"));
             }
+            validate_p256_point(&point)?;
             Ok(AsymmetricKey::EcP256(point))
         }
         _ => Err(config_error("unsupported OIDC public key algorithm (only RSA and EC P-256 are supported)")),
@@ -311,6 +340,117 @@ fn validate_rsa_params(modulus: &[u8], exponent: &[u8]) -> Result<()> {
     let e = strip_leading_zeros(exponent);
     if e.is_empty() || (e.len() == 1 && e[0] < 3) || (e[e.len() - 1] & 1 == 0) {
         return Err(config_error("OIDC RSA public exponent must be an odd integer >= 3"));
+    }
+    if e.len() > RSA_MAX_EXPONENT_BYTES {
+        return Err(config_error("OIDC RSA public exponent exceeds 64 bits"));
+    }
+    Ok(())
+}
+
+fn u256_from_be_bytes(bytes: &[u8]) -> Option<[u64; 4]> {
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u64; 4];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let start = (3 - i) * 8;
+        let mut limb = [0u8; 8];
+        limb.copy_from_slice(&bytes[start..start + 8]);
+        *slot = u64::from_be_bytes(limb);
+    }
+    Some(out)
+}
+
+fn u256_cmp(a: &[u64; 4], b: &[u64; 4]) -> Ordering {
+    for i in (0..4).rev() {
+        match a[i].cmp(&b[i]) {
+            Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    Ordering::Equal
+}
+
+fn u256_add_raw(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let mut out = [0u64; 4];
+    let mut carry = 0u128;
+    for i in 0..4 {
+        let sum = u128::from(a[i]) + u128::from(b[i]) + carry;
+        out[i] = sum as u64;
+        carry = sum >> 64;
+    }
+    (out, carry != 0)
+}
+
+fn u256_sub_raw(a: [u64; 4], b: [u64; 4]) -> ([u64; 4], bool) {
+    let mut out = [0u64; 4];
+    let mut borrow = 0i128;
+    for i in 0..4 {
+        let diff = i128::from(a[i]) - i128::from(b[i]) - borrow;
+        if diff < 0 {
+            out[i] = (diff + (1i128 << 64)) as u64;
+            borrow = 1;
+        } else {
+            out[i] = diff as u64;
+            borrow = 0;
+        }
+    }
+    (out, borrow != 0)
+}
+
+fn p256_add_mod(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (sum, carry) = u256_add_raw(a, b);
+    if carry || u256_cmp(&sum, &P256_P) != Ordering::Less {
+        u256_sub_raw(sum, P256_P).0
+    } else {
+        sum
+    }
+}
+
+fn p256_sub_mod(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let (diff, borrow) = u256_sub_raw(a, b);
+    if borrow {
+        u256_add_raw(diff, P256_P).0
+    } else {
+        diff
+    }
+}
+
+fn p256_mul_mod(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let mut acc = [0u64; 4];
+    let mut addend = a;
+    for limb in b {
+        for bit in 0..64 {
+            if (limb >> bit) & 1 == 1 {
+                acc = p256_add_mod(acc, addend);
+            }
+            addend = p256_add_mod(addend, addend);
+        }
+    }
+    acc
+}
+
+fn validate_p256_point(point: &[u8; 65]) -> Result<()> {
+    if point[0] != 0x04 {
+        return Err(config_error("OIDC P-256 public key must use uncompressed SEC1 format (0x04)"));
+    }
+    let Some(x) = u256_from_be_bytes(&point[1..33]) else {
+        return Err(config_error("OIDC P-256 coordinate 'x' must be 32 bytes"));
+    };
+    let Some(y) = u256_from_be_bytes(&point[33..65]) else {
+        return Err(config_error("OIDC P-256 coordinate 'y' must be 32 bytes"));
+    };
+    if u256_cmp(&x, &P256_P) != Ordering::Less || u256_cmp(&y, &P256_P) != Ordering::Less {
+        return Err(config_error("OIDC P-256 public key coordinates out of field range"));
+    }
+    // Check y^2 ≡ x^3 - 3x + b (mod p).
+    let lhs = p256_mul_mod(y, y);
+    let x2 = p256_mul_mod(x, x);
+    let x3 = p256_mul_mod(x2, x);
+    let three_x = p256_add_mod(p256_add_mod(x, x), x);
+    let rhs = p256_add_mod(p256_sub_mod(x3, three_x), P256_B);
+    if lhs != rhs {
+        return Err(config_error("OIDC P-256 public key point is not on curve"));
     }
     Ok(())
 }
@@ -385,6 +525,7 @@ fn parse_jwk_key(obj: &mut BTreeMap<String, JsonValue>) -> Result<AsymmetricKey>
             point[0] = 0x04;
             point[1..33].copy_from_slice(&x);
             point[33..65].copy_from_slice(&y);
+            validate_p256_point(&point)?;
             Ok(AsymmetricKey::EcP256(point))
         }
         _ => Err(config_error("unsupported OIDC JWK 'kty' (only 'RSA' and 'EC' are supported)")),

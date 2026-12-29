@@ -268,19 +268,32 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     };
     register_session_branch(shared, conn_id, &branch, resolved_branch_id);
     if let Some(masking) = &shared.config.masking {
-        let fallback = startup.requested_branch.clone().unwrap_or_else(|| shared.config.branch.clone());
-        let branch_name = resolved_branch_id
-            .and_then(|id| {
-                let target = id.to_hyphenated();
-                shared
-                    .db
-                    .list_branches(false)
-                    .ok()?
-                    .into_iter()
-                    .find(|info| info.id == target)
-                    .map(|info| info.name)
-            })
-            .unwrap_or(fallback);
+        let branch_name = match resolved_branch_id {
+            Some(id) => match shared.db.branch_name_by_id(id) {
+                Ok(Some(name)) => name,
+                Ok(None) => {
+                    inc_error(shared);
+                    send_fatal(
+                        &mut io,
+                        fatal_state(
+                            SqlState::UNDEFINED_OBJECT,
+                            format!("cannot resolve branch name for masking (branch id {})", id.to_hyphenated()),
+                        ),
+                    );
+                    session.close();
+                    io.shutdown();
+                    return Ok(());
+                }
+                Err(error) => {
+                    inc_error(shared);
+                    send_fatal(&mut io, error);
+                    session.close();
+                    io.shutdown();
+                    return Ok(());
+                }
+            },
+            None => startup.requested_branch.clone().unwrap_or_else(|| shared.config.branch.clone()),
+        };
         session.set_masking(Some(pgarbor::MaskConfig {
             registry: (*masking.registry).clone(),
             role: options.user.clone(),

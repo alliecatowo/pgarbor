@@ -1055,13 +1055,164 @@ fn spki_rejects_negative_and_non_minimal_der_rsa_integers() {
 
 #[test]
 fn jwks_accepts_documents_up_to_one_mib() {
-    let padding = " ".repeat(300 * 1024);
-    let large_jwks = format!(
-        r#"{{"keys":[{{"kty":"RSA","use":"sig","kid":"rsa-big","n":"{TEST_RSA_A_N}","e":"{TEST_RSA_A_E}"}}]{padding}}}"#
+    let prefix = format!(
+        r#"{{"keys":[{{"kty":"RSA","use":"sig","kid":"rsa-big","n":"{TEST_RSA_A_N}","e":"{TEST_RSA_A_E}"}}]"#
     );
-    assert!(large_jwks.len() > 256 * 1024 && large_jwks.len() < 1024 * 1024);
-    assert!(AsymmetricVerifier::from_jwks_json(large_jwks.as_bytes(), None).is_ok());
+    let exact_len = 1024 * 1024;
+    let exact_padding = " ".repeat(exact_len - prefix.len() - 1);
+    let exact_jwks = format!("{prefix}{exact_padding}}}");
+    assert_eq!(exact_jwks.len(), exact_len);
+    assert!(AsymmetricVerifier::from_jwks_json(exact_jwks.as_bytes(), None).is_ok());
 
-    let too_large = " ".repeat(1024 * 1024 + 1);
+    let one_over = format!("{prefix}{} }}", " ".repeat(exact_len - prefix.len() - 1));
+    assert_eq!(one_over.len(), exact_len + 1);
+    assert!(AsymmetricVerifier::from_jwks_json(one_over.as_bytes(), None).is_err());
+
+    let too_large = " ".repeat(exact_len + 1);
     assert!(AsymmetricVerifier::from_jwks_json(too_large.as_bytes(), None).is_err());
+}
+
+#[test]
+fn jwks_high_key_count_indexed_lookup_and_empty_kid() {
+    let mut entries = Vec::with_capacity(256);
+    for i in 0..255 {
+        entries.push(format!(
+            r#"{{"kty":"RSA","use":"sig","alg":"RS256","kid":"k-{i}","n":"{TEST_RSA_B_N}","e":"{TEST_RSA_B_E}"}}"#
+        ));
+    }
+    entries.push(format!(
+        r#"{{"kty":"RSA","use":"sig","alg":"RS256","kid":"k-target","n":"{TEST_RSA_A_N}","e":"{TEST_RSA_A_E}"}}"#
+    ));
+    let jwks = format!(r#"{{"keys":[{}]}}"#, entries.join(","));
+    let verifier = AsymmetricVerifier::from_jwks_json(jwks.as_bytes(), None).expect("high-key-count jwks");
+    let cfg = OidcConfig::new(ISSUER, AUDIENCE);
+    let now = now_secs();
+    let payload = format!(r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","sub":"alice","exp":{}}}"#, now + 300);
+
+    let tok_target = sign_rs256(TEST_RSA_A_PRIV_PKCS8_B64, r#"{"alg":"RS256","kid":"k-target"}"#, &payload);
+    assert_eq!(cfg.verify_token(&tok_target, &verifier, now).expect("target").sub.as_deref(), Some("alice"));
+
+    let tok_first = sign_rs256(TEST_RSA_B_PRIV_PKCS8_B64, r#"{"alg":"RS256","kid":"k-0"}"#, &payload);
+    assert_eq!(cfg.verify_token(&tok_first, &verifier, now).expect("first").sub.as_deref(), Some("alice"));
+
+    let tok_empty = sign_rs256(TEST_RSA_A_PRIV_PKCS8_B64, r#"{"alg":"RS256","kid":""}"#, &payload);
+    assert!(cfg.verify_token(&tok_empty, &verifier, now).is_err(), "empty kid must not match");
+    let tok_missing = sign_rs256(TEST_RSA_A_PRIV_PKCS8_B64, r#"{"alg":"RS256"}"#, &payload);
+    assert!(cfg.verify_token(&tok_missing, &verifier, now).is_err(), "missing kid must not match");
+
+    // Empty kid rejected at JWKS load time (as JWK field and as expected_kid).
+    let empty_kid_jwks = format!(
+        r#"{{"keys":[{{"kty":"RSA","use":"sig","kid":"","n":"{TEST_RSA_A_N}","e":"{TEST_RSA_A_E}"}}]}}"#
+    );
+    assert!(AsymmetricVerifier::from_jwks_json(empty_kid_jwks.as_bytes(), None).is_err());
+    assert!(AsymmetricVerifier::from_jwks_json(jwks.as_bytes(), Some(String::new())).is_err());
+}
+
+#[test]
+fn jwks_rejects_rsa_private_crt_parameters_even_null_or_non_signing() {
+    for param in ["p", "q", "dp", "dq", "qi", "oth"] {
+        let val = if param == "oth" { "[]" } else { r#""AQAB""# };
+        // Present with value on signing JWK.
+        let sig_val = format!(
+            r#"{{"keys":[{{"kty":"RSA","use":"sig","kid":"k1","n":"{TEST_RSA_A_N}","e":"{TEST_RSA_A_E}","{param}":{val}}}]}}"#
+        );
+        assert!(AsymmetricVerifier::from_jwks_json(sig_val.as_bytes(), None).is_err(), "signing {param}={val}");
+
+        // Present as null on signing JWK.
+        let sig_null = format!(
+            r#"{{"keys":[{{"kty":"RSA","use":"sig","kid":"k1","n":"{TEST_RSA_A_N}","e":"{TEST_RSA_A_E}","{param}":null}}]}}"#
+        );
+        assert!(AsymmetricVerifier::from_jwks_json(sig_null.as_bytes(), None).is_err(), "signing {param}=null");
+
+        // Present (even null) on non-signing JWK alongside a valid signing JWK.
+        let enc_null = format!(
+            r#"{{"keys":[{{"kty":"RSA","use":"enc","kid":"enc1","n":"{TEST_RSA_A_N}","e":"{TEST_RSA_A_E}","{param}":null}},{{"kty":"RSA","use":"sig","kid":"ok","n":"{TEST_RSA_B_N}","e":"{TEST_RSA_B_E}"}}]}}"#
+        );
+        assert!(AsymmetricVerifier::from_jwks_json(enc_null.as_bytes(), None).is_err(), "non-signing {param}=null");
+    }
+}
+
+#[test]
+fn ec_p256_validates_coordinates_and_curve_equation_at_load_time() {
+    // Standard NIST P-256 generator G must be accepted.
+    let gx = URL_SAFE_NO_PAD.encode([
+        0x6B, 0x17, 0xD1, 0xF2, 0xE1, 0x2C, 0x42, 0x47,
+        0xF8, 0xBC, 0xE6, 0xE5, 0x63, 0xA4, 0x40, 0xF2,
+        0x77, 0x03, 0x7D, 0x81, 0x2D, 0xEB, 0x33, 0xA0,
+        0xF4, 0xA1, 0x39, 0x45, 0xD8, 0x98, 0xC2, 0x96,
+    ]);
+    let gy = URL_SAFE_NO_PAD.encode([
+        0x4F, 0xE3, 0x42, 0xE2, 0xFE, 0x1A, 0x7F, 0x9B,
+        0x8E, 0xE7, 0xEB, 0x4A, 0x7C, 0x0F, 0x9E, 0x16,
+        0x2B, 0xCE, 0x33, 0x57, 0x6B, 0x31, 0x5E, 0xCE,
+        0xCB, 0xB6, 0x40, 0x68, 0x37, 0xBF, 0x51, 0xF5,
+    ]);
+    let g_jwks = format!(r#"{{"keys":[{{"kty":"EC","crv":"P-256","use":"sig","kid":"g","x":"{gx}","y":"{gy}"}}]}}"#);
+    assert!(AsymmetricVerifier::from_jwks_json(g_jwks.as_bytes(), None).is_ok());
+
+    // Real generated P-256 point perturbed off-curve (y ^ 1) must be rejected.
+    let (_kp, _pem, _cert, x_a, y_a) = gen_p256_pair();
+    let mut bad_y = URL_SAFE_NO_PAD.decode(&y_a).expect("decode y");
+    bad_y[31] ^= 0x01;
+    let bad_y_b64 = URL_SAFE_NO_PAD.encode(&bad_y);
+    let off_curve = format!(
+        r#"{{"keys":[{{"kty":"EC","crv":"P-256","use":"sig","kid":"off","x":"{x_a}","y":"{bad_y_b64}"}}]}}"#
+    );
+    assert!(AsymmetricVerifier::from_jwks_json(off_curve.as_bytes(), None).is_err());
+
+    // Origin (0, 0) is not on curve.
+    let zero_32 = URL_SAFE_NO_PAD.encode([0u8; 32]);
+    let origin = format!(
+        r#"{{"keys":[{{"kty":"EC","crv":"P-256","use":"sig","kid":"zero","x":"{zero_32}","y":"{zero_32}"}}]}}"#
+    );
+    assert!(AsymmetricVerifier::from_jwks_json(origin.as_bytes(), None).is_err());
+
+    // Out-of-range coordinate x == p or y == p must be rejected.
+    let p_bytes: [u8; 32] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x01,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    ];
+    let p_b64 = URL_SAFE_NO_PAD.encode(p_bytes);
+    for (x, y) in [(&p_b64, &y_a), (&x_a, &p_b64)] {
+        let oor = format!(
+            r#"{{"keys":[{{"kty":"EC","crv":"P-256","use":"sig","kid":"oor","x":"{x}","y":"{y}"}}]}}"#
+        );
+        assert!(AsymmetricVerifier::from_jwks_json(oor.as_bytes(), None).is_err());
+    }
+}
+
+#[test]
+fn rsa_exponent_validation_rejects_invalid_and_oversized_exponents() {
+    let valid_n = URL_SAFE_NO_PAD.decode(TEST_RSA_A_N).expect("decode modulus");
+    let mut minimal_n = vec![0x00];
+    minimal_n.extend_from_slice(&valid_n);
+
+    // Valid small odd exponents accepted: 3, 65537, and 64-bit odd exponent.
+    for ok_e in [vec![3u8], vec![1, 0, 1], vec![0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]] {
+        let e_b64 = URL_SAFE_NO_PAD.encode(&ok_e);
+        let jwks = format!(
+            r#"{{"keys":[{{"kty":"RSA","use":"sig","kid":"ok","n":"{TEST_RSA_A_N}","e":"{e_b64}"}}]}}"#
+        );
+        assert!(AsymmetricVerifier::from_jwks_json(jwks.as_bytes(), None).is_ok(), "e={ok_e:?}");
+        assert!(AsymmetricVerifier::from_pem(build_rsa_spki_pem(&minimal_n, &ok_e).as_bytes(), None).is_ok(), "pem e={ok_e:?}");
+    }
+
+    // Rejected: 0, 1, 2, 4, 65536 (even), and 65-bit odd (9 bytes).
+    for bad_e in [
+        vec![0u8],
+        vec![1u8],
+        vec![2u8],
+        vec![4u8],
+        vec![1, 0, 0],
+        vec![1, 0, 0, 0, 0, 0, 0, 0, 1],
+    ] {
+        let e_b64 = URL_SAFE_NO_PAD.encode(&bad_e);
+        let jwks = format!(
+            r#"{{"keys":[{{"kty":"RSA","use":"sig","kid":"bad","n":"{TEST_RSA_A_N}","e":"{e_b64}"}}]}}"#
+        );
+        assert!(AsymmetricVerifier::from_jwks_json(jwks.as_bytes(), None).is_err(), "jwks e={bad_e:?}");
+        assert!(AsymmetricVerifier::from_pem(build_rsa_spki_pem(&minimal_n, &bad_e).as_bytes(), None).is_err(), "pem e={bad_e:?}");
+    }
 }
