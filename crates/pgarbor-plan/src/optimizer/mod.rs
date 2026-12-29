@@ -25,6 +25,7 @@ mod joinpath;
 mod joinrels;
 pub(crate) mod parallel_append_agg;
 pub(crate) mod parallel_fallback;
+pub(crate) mod parallel_safety;
 mod pathkeys;
 mod pathnode;
 mod pathnodes;
