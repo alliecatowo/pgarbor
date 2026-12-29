@@ -53,6 +53,8 @@ pub(crate) struct DbInner {
     pub(crate) start_time_us: i64,
     /// See [`Database::on_branch_renamed`].
     pub(crate) rename_hooks: Mutex<Vec<BranchRenameHook>>,
+    /// See [`Database::on_config_reload`].
+    pub(crate) reload_hooks: Mutex<Vec<ConfigReloadHook>>,
     /// The (branch, database) pairs whose indexes of an older build this process has seen to.
     pub(crate) rebuilt_keys: Mutex<crate::rebuild_keys::Seen>,
     /// When the configuration was last loaded, same unit (`pg_conf_load_time()`).
@@ -73,6 +75,9 @@ type ServerLog = Box<dyn Fn(&str) + Send + Sync>;
 
 /// Called after a branch was renamed; returns whether to stay registered.
 pub(crate) type BranchRenameHook = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// Called when `pg_reload_conf()` reloads server configuration.
+type ConfigReloadHook = Box<dyn Fn() -> Result<()> + Send + Sync>;
 
 /// An open database (module docs).
 #[derive(Clone)]
@@ -167,6 +172,7 @@ impl Database {
                 path,
                 start_time_us: now_us - PG_EPOCH_OFFSET_US,
                 rename_hooks: Mutex::new(Vec::new()),
+                reload_hooks: Mutex::new(Vec::new()),
                 rebuilt_keys: Mutex::default(),
                 conf_load_time_us: AtomicI64::new(now_us - PG_EPOCH_OFFSET_US),
                 server: ServerSettings::default(),
@@ -260,6 +266,20 @@ impl Database {
 
     pub(crate) fn branch_renamed(&self) {
         self.inner.rename_hooks.lock().unwrap_or_else(|e| e.into_inner()).retain(|hook| hook());
+    }
+
+    /// Register a callback invoked by `pg_reload_conf()` to reload external server state (such as
+    /// `pg_hba.conf`). If the callback returns an error, the reload fails with that error.
+    pub fn on_config_reload(&self, hook: impl Fn() -> Result<()> + Send + Sync + 'static) {
+        self.inner.reload_hooks.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(hook));
+    }
+
+    pub(crate) fn run_reload_hooks(&self) -> Result<()> {
+        let hooks = self.inner.reload_hooks.lock().unwrap_or_else(|e| e.into_inner());
+        for hook in hooks.iter() {
+            hook()?;
+        }
+        Ok(())
     }
 
     /// The notification hub (the wire layer registers wake-up callbacks per session pid).
@@ -380,6 +400,7 @@ impl Database {
 
     /// Clean shutdown (module docs). Idempotent in the engine.
     pub fn close(&self) -> Result<()> {
+        self.inner.reload_hooks.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(autovacuum) = &self.autovacuum {
             autovacuum.stop();
         }

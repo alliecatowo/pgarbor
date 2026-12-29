@@ -715,6 +715,7 @@ impl EngineServices for SessionServices<'_> {
         if let Some(autovacuum) = &self.db.autovacuum {
             autovacuum.reloaded();
         }
+        self.db.run_reload_hooks()?;
         self.db.inner.conf_load_time_us.store(crate::ctx_build::now_pg_us()?, Ordering::Relaxed);
         Ok(())
     }
