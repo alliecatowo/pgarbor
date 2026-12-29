@@ -32,6 +32,7 @@ pub(crate) fn serve_connection_with_id(
 ) {
     let result = catch_unwind(AssertUnwindSafe(|| run_connection_inner(&shared, stream, conn_id)));
     if let Err(payload) = result {
+        if let Some(m) = &shared.config.metrics { m.inc_errors(); }
         let message = payload
             .downcast_ref::<String>()
             .map(String::as_str)
@@ -39,6 +40,38 @@ pub(crate) fn serve_connection_with_id(
             .unwrap_or("non-string panic payload");
         eprintln!("pgarbor-wire: connection {conn_id} panicked: {message}");
     }
+}
+
+struct ActiveConnGuard<'a>(Option<&'a crate::metrics::MetricsRegistry>);
+
+impl<'a> ActiveConnGuard<'a> {
+    fn new(metrics: Option<&'a crate::metrics::MetricsRegistry>) -> Self {
+        if let Some(m) = metrics { m.inc_active_connections(); }
+        Self(metrics)
+    }
+}
+
+impl Drop for ActiveConnGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(m) = self.0 { m.dec_active_connections(); }
+    }
+}
+
+fn inc_error(shared: &Shared) {
+    if let Some(m) = &shared.config.metrics { m.inc_errors(); }
+}
+
+fn audit_auth(shared: &Shared, event: &str, user: &str, database: &str, branch: &str, peer: &crate::transport::PeerInfo, detail: &str) {
+    let Some(audit) = &shared.config.audit_log else { return };
+    let client = peer.addr.map_or_else(|| "local".to_owned(), |a| a.to_string());
+    let _ = audit.append(crate::audit_log::AuditEvent {
+        event: event.to_owned(),
+        user: user.to_owned(),
+        database: database.to_owned(),
+        branch: branch.to_owned(),
+        client,
+        detail: detail.to_owned(),
+    });
 }
 
 fn send_fatal(io: &mut ConnIo, error: PgError) {
@@ -75,6 +108,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         }
         Err(error) => {
             // Startup negotiation has already reported any protocol error.
+            inc_error(shared);
             io.shutdown();
             return Err(error);
         }
@@ -89,19 +123,28 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     let _session_permit = match shared.sessions.try_acquire() {
         Some(permit) => permit,
         None => {
+            inc_error(shared);
             send_fatal(&mut io, fatal_state(SqlState(*b"53300"), "sorry, too many clients already"));
             io.shutdown();
             return Ok(());
         }
     };
+    let _active_metric = ActiveConnGuard::new(shared.config.metrics.as_deref());
 
+    let peer = io.peer().clone();
+    let audit_branch = startup.requested_branch.as_deref().unwrap_or(&shared.config.branch);
     if let Err(error) = crate::auth::authenticate(&mut io, shared, &startup, deadline) {
         // Authentication reports its own errors before returning.
+        if let Some(m) = &shared.config.metrics {
+            m.inc_auth_failures();
+            m.inc_errors();
+        }
+        audit_auth(shared, "auth_failed", &startup.user, &startup.database, audit_branch, &peer, &error.to_string());
         io.shutdown();
         return Err(error);
     }
+    audit_auth(shared, "auth_ok", &startup.user, &startup.database, audit_branch, &peer, "ok");
 
-    let peer = io.peer().clone();
     let local = io.local_addr();
     let user = startup.user.clone();
     let replication_mode = startup.replication;
@@ -122,12 +165,33 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         Some(branch_name) => match crate::startup_flow::resolve_routed_branch(shared, branch_name) {
             Ok(id) => (pgarbor::BranchRef::id(id), Some(id)),
             Err(error) => {
+                inc_error(shared);
                 send_fatal(&mut io, error);
                 io.shutdown();
                 return Ok(());
             }
         },
         None => (shared.config.branch_ref(), shared.config.branch_id),
+    };
+    if let (Some(check), Some(id)) = (&shared.config.branch_session_check, resolved_branch_id.as_ref())
+        && let Err(error) = check(id)
+    {
+        inc_error(shared);
+        send_fatal(&mut io, error);
+        io.shutdown();
+        return Ok(());
+    }
+    let _pool_guard = match &shared.config.pool {
+        Some(pool) => match pool.acquire() {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                inc_error(shared);
+                send_fatal(&mut io, err.to_pg_error());
+                io.shutdown();
+                return Ok(());
+            }
+        },
+        None => None,
     };
     let opened = crate::tls::session_stats(io.reader.stream()).and_then(|tls| match tls {
         Some(stats) => shared.db.session_on_tls(&branch, options.clone(), stats),
@@ -136,6 +200,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     let mut session = match opened {
         Ok(session) => session,
         Err(error) => {
+            inc_error(shared);
             send_fatal(&mut io, error);
             io.shutdown();
             return Ok(());
@@ -246,9 +311,11 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
             if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
         }
         Ok(Err(WireError::Pg(error))) => {
+            inc_error(shared);
             if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
         }
         Err(payload) => {
+            inc_error(shared);
             let message = payload.downcast_ref::<String>().map(String::as_str)
                 .or_else(|| payload.downcast_ref::<&'static str>().copied()).unwrap_or("non-string panic payload");
             eprintln!("pgarbor-wire: connection {conn_id} panicked: {message}");
@@ -373,5 +440,62 @@ mod duplex_e2e {
         );
         assert_eq!(rows(&out), vec![vec![Some("11".into())]]);
         assert_eq!(out.iter().filter(|(t, _)| *t == b'E').count(), 1, "only 1/0 should error");
+    }
+
+    #[test]
+    fn metrics_audit_pool_and_quota_hook_enforced_in_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audit_path = dir.path().join("audit.jsonl");
+        let audit = Arc::new(crate::audit_log::AuditLog::open(&audit_path).expect("audit"));
+        let metrics = Arc::new(crate::metrics::MetricsRegistry::new());
+        let pool = crate::pool::ConnectionPool::new_with_reset(
+            crate::pool::PoolConfig {
+                mode: crate::pool::PoolMode::Session,
+                max_backends: 1,
+                max_waiters: 1,
+                wait_timeout: std::time::Duration::from_millis(50),
+                reset_sql: crate::pool::DEFAULT_RESET_SQL.into(),
+            },
+            vec![crate::pool::PoolSlot { id: 0 }],
+            Some(Arc::new(|_, _| Ok(()))),
+        ).expect("pool");
+        let db = pgarbor::Database::in_memory().expect("db");
+        let mut cfg = crate::ServerConfig::loopback("main");
+        cfg.branch_id = Some(db.engine().branches().get(&pgarbor::BranchRef::name("main")).expect("main").id);
+        cfg.auth = crate::config::AuthPolicy::Password;
+        cfg.metrics = Some(Arc::clone(&metrics));
+        cfg.audit_log = Some(Arc::clone(&audit));
+        cfg.pool = Some(Arc::new(pool.clone()));
+        let shared = crate::shared::Shared::new(db.clone(), cfg.clone());
+        // Failed auth increments metrics and writes auth_failed audit event.
+        let mut bad_input = startup();
+        frame(&mut bad_input, b'p', b"wrong\0");
+        let (stream, _out) = crate::transport::scripted(bad_input);
+        assert!(run_connection(&shared, stream).is_err());
+        assert_eq!(metrics.auth_failures_total(), 1);
+        assert_eq!(metrics.errors_total(), 1);
+        // Trust connection succeeds, audits auth_ok, and exhausts pool while held.
+        let _held = pool.acquire().expect("hold only slot");
+        let mut trust_cfg = cfg.clone();
+        trust_cfg.auth = crate::config::AuthPolicy::Trust;
+        let trust_shared = crate::shared::Shared::new(db.clone(), trust_cfg.clone());
+        let mut ok_input = startup();
+        frame(&mut ok_input, b'X', &[]);
+        let (s2, out2) = crate::transport::scripted(ok_input);
+        run_connection(&trust_shared, s2).expect("pool timeout returns fatal");
+        assert!(out2.lock().expect("out").windows(6).any(|w| w == b"C53300"), "expected 53300 pool timeout");
+        drop(_held);
+        assert_eq!(pool.stats().snapshot().resets_total, 1);
+        // Branch session check enforces 53100 DISK_FULL.
+        let mut q_cfg = trust_cfg;
+        q_cfg.branch_session_check = Some(Arc::new(|_| Err(PgError::new(SqlState::DISK_FULL, "quota exceeded"))));
+        let q_shared = crate::shared::Shared::new(db, q_cfg);
+        let mut q_input = startup();
+        frame(&mut q_input, b'X', &[]);
+        let (s3, out3) = crate::transport::scripted(q_input);
+        run_connection(&q_shared, s3).expect("quota check returns fatal");
+        assert!(out3.lock().expect("out").windows(6).any(|w| w == b"C53100"), "expected 53100 disk_full");
+        let report = crate::audit_log::verify_chain(&audit_path).expect("verify");
+        assert!(report.valid && report.records >= 2, "{report:?}");
     }
 }

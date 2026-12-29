@@ -44,6 +44,7 @@ pub mod render;
 pub mod reports;
 pub mod pid_file;
 pub mod serve_registry;
+mod serve_runtime;
 pub mod signals;
 pub mod style;
 pub mod sql_script;

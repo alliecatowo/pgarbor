@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 //! Mandatory TCP encryption. The registry holds a raw shutdown handle, but the frame
 //! reader and writer share one TLS session. Never feed pre-handshake bytes to framing.
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 
 use pgarbor_common::{PgError, Result, SqlState};
@@ -60,6 +61,12 @@ impl ReloadableTlsConfig {
         self.active.read().unwrap_or_else(|e| e.into_inner()).config.clone()
     }
 
+    /// Snapshot both the active `rustls::ServerConfig` and its matching RFC 5929 digest atomically.
+    pub(crate) fn current_snapshot(&self) -> (Arc<rustls::ServerConfig>, Option<Vec<u8>>) {
+        let guard = self.active.read().unwrap_or_else(|e| e.into_inner());
+        (guard.config.clone(), guard.endpoint.clone())
+    }
+
     /// Snapshot the RFC 5929 `tls-server-end-point` digest of the active leaf certificate.
     pub fn current_endpoint(&self) -> Option<Vec<u8>> {
         self.active.read().unwrap_or_else(|e| e.into_inner()).endpoint.clone()
@@ -87,9 +94,12 @@ impl std::fmt::Debug for ReloadableTlsConfig {
     }
 }
 
+type EndpointMap = Arc<Mutex<HashMap<usize, (Weak<Mutex<rustls::ServerConnection>>, Option<Vec<u8>>)>>>;
+
 #[derive(Clone)]
 pub struct Identity {
     reloadable: ReloadableTlsConfig,
+    endpoints: EndpointMap,
     cert: String,
     key: String,
     minimum: String,
@@ -141,9 +151,19 @@ impl Identity {
         self.reloadable.reload()
     }
 
+    pub(crate) fn record_endpoint(&self, state: &Arc<Mutex<rustls::ServerConnection>>, endpoint: Option<Vec<u8>>) {
+        let mut map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (weak, _)| weak.strong_count() > 0);
+        map.insert(Arc::as_ptr(state) as usize, (Arc::downgrade(state), endpoint));
+    }
+
     pub(crate) fn channel_binding(&self, stream: &Stream) -> Option<Vec<u8>> {
-        if !matches!(stream, Stream::Tls { .. }) { return None; }
-        self.reloadable.current_endpoint()
+        let Stream::Tls { state, .. } = stream else { return None };
+        let map = self.endpoints.lock().unwrap_or_else(|e| e.into_inner());
+        let (weak, endpoint) = map.get(&(Arc::as_ptr(state) as usize))?;
+        (weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(state)))
+            .then(|| endpoint.clone())
+            .flatten()
     }
 
     pub(crate) fn client_policy(&self) -> Option<ClientCert> {
@@ -329,8 +349,6 @@ impl ServerConfig {
     fn configure_tls_with_policy(
         &mut self, policy: TlsPolicy, cert: &Path, key: &Path, minimum: &str, client: Option<ClientTrust<'_>>,
     ) -> Result<()> {
-        self.tls = policy;
-        self.tls_identity = None;
         let (config, endpoint) = build_server_config(cert, key, minimum, client.as_ref())?;
         let crl = client.as_ref().and_then(|trust| trust.crl);
         let paths = TlsPaths {
@@ -341,20 +359,20 @@ impl ServerConfig {
             crl: crl.map(Path::to_path_buf),
         };
         let reloadable = ReloadableTlsConfig {
-            active: Arc::new(RwLock::new(TlsSnapshot {
-                config: Arc::new(config),
-                endpoint,
-            })),
+            active: Arc::new(RwLock::new(TlsSnapshot { config: Arc::new(config), endpoint })),
             paths,
         };
-        self.tls_identity = Some(Identity {
+        let identity = Identity {
             reloadable,
+            endpoints: Arc::new(Mutex::new(HashMap::new())),
             cert: cert.to_string_lossy().into_owned(),
             key: key.to_string_lossy().into_owned(),
             minimum: minimum.to_owned(),
             client: client.map(|trust| (trust.policy, trust.ca.to_string_lossy().into_owned())),
             crl: crl.map(|path| path.to_string_lossy().into_owned()),
-        });
+        };
+        self.tls = policy;
+        self.tls_identity = Some(identity);
         Ok(())
     }
 }
@@ -585,17 +603,16 @@ pub(crate) fn accept(stream: Stream, config: &ServerConfig, deadline: Instant) -
                 prefetched,
             });
         }
-        let mut session = rustls::ServerConnection::new(identity.reloadable.current_config()).map_err(io::Error::other)?;
+        let (tls_cfg, endpoint) = identity.reloadable.current_snapshot();
+        let mut session = rustls::ServerConnection::new(tls_cfg).map_err(io::Error::other)?;
         session.complete_io(&mut transport)?;
         if session.is_handshaking() || (direct && session.alpn_protocol() != Some(b"postgresql")) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         clear_timeouts(&transport.socket);
-        return Ok(AcceptedTls {
-            stream: Stream::Tls { socket: transport.socket, state: Arc::new(Mutex::new(session)) },
-            saw_gss,
-            prefetched: Vec::new(),
-        });
+        let state = Arc::new(Mutex::new(session));
+        identity.record_endpoint(&state, endpoint);
+        return Ok(AcceptedTls { stream: Stream::Tls { socket: transport.socket, state }, saw_gss, prefetched: Vec::new() });
     }
     let mut first = [0];
     if transport.socket.peek(&mut first)? == 0 { return Err(io::ErrorKind::UnexpectedEof.into()); }
@@ -611,17 +628,16 @@ pub(crate) fn accept(stream: Stream, config: &ServerConfig, deadline: Instant) -
         if request != SSL_REQUEST_CODE { return Err(io::ErrorKind::InvalidData.into()); }
         transport.write_all(b"S")?;
     }
-    let mut session = rustls::ServerConnection::new(identity.reloadable.current_config()).map_err(io::Error::other)?;
+    let (tls_cfg, endpoint) = identity.reloadable.current_snapshot();
+    let mut session = rustls::ServerConnection::new(tls_cfg).map_err(io::Error::other)?;
     session.complete_io(&mut transport)?;
     if session.is_handshaking() || (direct && session.alpn_protocol() != Some(b"postgresql")) {
         return Err(io::ErrorKind::InvalidData.into());
     }
     clear_timeouts(&transport.socket);
-    Ok(AcceptedTls {
-        stream: Stream::Tls { socket: transport.socket, state: Arc::new(Mutex::new(session)) },
-        saw_gss,
-        prefetched: Vec::new(),
-    })
+    let state = Arc::new(Mutex::new(session));
+    identity.record_endpoint(&state, endpoint);
+    Ok(AcceptedTls { stream: Stream::Tls { socket: transport.socket, state }, saw_gss, prefetched: Vec::new() })
 }
 
 #[cfg(test)]
@@ -735,44 +751,37 @@ mod tests {
 
         let mut cfg = ServerConfig::loopback("main");
         cfg.require_tls(&cert_path, &key_path, "TLSv1.2").expect("require tls");
-        let identity = cfg.tls_identity.as_ref().expect("identity");
+        // Failed configure must not clear the active policy or identity.
+        assert!(cfg.require_tls(&dir.path().join("missing.crt"), &key_path, "TLSv1.2").is_err());
+        assert_eq!(cfg.tls, TlsPolicy::Required);
+        let identity = cfg.tls_identity.as_ref().expect("identity preserved");
         let reloadable = identity.reloadable();
-        let initial_ptr = Arc::as_ptr(&reloadable.current_config());
-        let initial_ep = reloadable.current_endpoint();
+        let (initial_cfg, initial_ep) = reloadable.current_snapshot();
+        let initial_ptr = Arc::as_ptr(&initial_cfg);
         assert!(initial_ep.is_some());
-
-        // Successful reload swaps config and updates active endpoint + channel_binding digest.
-        let (server_sock, _client_sock) = tcp_pair();
-        let tls_stream = Stream::Tls {
-            socket: server_sock,
-            state: Arc::new(Mutex::new(
-                rustls::ServerConnection::new(reloadable.current_config()).expect("initial conn"),
-            )),
-        };
-        assert_eq!(identity.channel_binding(&tls_stream), initial_ep);
-        let (plain_sock, _plain_client) = tcp_pair();
-        assert_eq!(identity.channel_binding(&Stream::Tcp(plain_sock)), None);
-
+        let (s1, _c1) = tcp_pair();
+        let st1 = Arc::new(Mutex::new(rustls::ServerConnection::new(initial_cfg).expect("conn1")));
+        identity.record_endpoint(&st1, initial_ep.clone());
+        let tls1 = Stream::Tls { socket: s1, state: st1 };
+        assert_eq!(identity.channel_binding(&tls1), initial_ep);
+        assert_eq!(identity.channel_binding(&Stream::Tcp(tcp_pair().0)), None);
+        // Reload swaps snapshot, while pre-reload connection keeps its handshake-time digest.
         write_self_signed(&cert_path, &key_path, "second.local");
         reloadable.reload().expect("reload succeeds");
-        let reloaded_cfg = reloadable.current_config();
-        let reloaded_ep = reloadable.current_endpoint();
+        let (reloaded_cfg, reloaded_ep) = reloadable.current_snapshot();
         assert_ne!(Arc::as_ptr(&reloaded_cfg), initial_ptr);
         assert_ne!(reloaded_ep, initial_ep);
-        assert!(reloaded_ep.is_some());
-        assert_eq!(identity.channel_binding(&tls_stream), reloaded_ep);
-        rustls::ServerConnection::new(reloaded_cfg.clone()).expect("reloaded config usable");
-
-        // Failed reload (corrupt key) returns Err and preserves previous valid config & digest.
+        assert_eq!(identity.channel_binding(&tls1), initial_ep);
+        let (s2, _c2) = tcp_pair();
+        let st2 = Arc::new(Mutex::new(rustls::ServerConnection::new(reloaded_cfg.clone()).expect("conn2")));
+        identity.record_endpoint(&st2, reloaded_ep.clone());
+        assert_eq!(identity.channel_binding(&Stream::Tls { socket: s2, state: st2 }), reloaded_ep);
+        // Failed reloads preserve the previous valid config and digest.
         let before_err_ptr = Arc::as_ptr(&reloaded_cfg);
-        let before_err_ep = reloadable.current_endpoint();
         std::fs::write(&key_path, "not a valid pem").expect("corrupt key");
         assert!(reloadable.reload().is_err());
         assert_eq!(Arc::as_ptr(&reloadable.current_config()), before_err_ptr);
-        assert_eq!(reloadable.current_endpoint(), before_err_ep);
-        assert_eq!(identity.channel_binding(&tls_stream), before_err_ep);
-
-        // Failed reload (missing cert) also preserves previous valid config.
+        assert_eq!(reloadable.current_endpoint(), reloaded_ep);
         std::fs::remove_file(&cert_path).expect("remove cert");
         assert!(reloadable.reload().is_err());
         assert_eq!(Arc::as_ptr(&reloadable.current_config()), before_err_ptr);

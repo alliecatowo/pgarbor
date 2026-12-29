@@ -23,6 +23,12 @@ use crate::error::WireError;
 /// Default SQL statement executed when a backend is returned to the pool.
 pub const DEFAULT_RESET_SQL: &str = "DISCARD ALL";
 
+/// Lightweight slot handle used when pooling embedded PGArbor server connections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolSlot {
+    pub id: usize,
+}
+
 /// Default maximum number of idle/active backends in a pool.
 pub const DEFAULT_MAX_BACKENDS: usize = 16;
 
@@ -220,6 +226,7 @@ struct PoolInner<T> {
     config: PoolConfig,
     state: Mutex<PoolState<T>>,
     cv: Condvar,
+    waiters_cv: Condvar,
     stats: PoolStats,
     reset_fn: Option<ResetCallback<T>>,
 }
@@ -279,6 +286,7 @@ impl<T> ConnectionPool<T> {
                     closed: false,
                 }),
                 cv: Condvar::new(),
+                waiters_cv: Condvar::new(),
                 stats,
                 reset_fn,
             }),
@@ -308,7 +316,7 @@ impl<T> ConnectionPool<T> {
     /// Acquire a backend, waiting up to `timeout` if none is currently idle.
     pub fn acquire_timeout(&self, timeout: Duration) -> Result<PoolGuard<T>, PoolError> {
         let start = Instant::now();
-        let deadline = start + timeout;
+        let deadline = start.checked_add(timeout);
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.closed {
             return Err(PoolError::Closed);
@@ -317,28 +325,24 @@ impl<T> ConnectionPool<T> {
             state.active += 1;
             self.sync_gauges(&state);
             self.inner.stats.acquires_total.fetch_add(1, Ordering::Relaxed);
-            return Ok(PoolGuard {
-                pool: self.clone(),
-                backend: Some(backend),
-                discard: false,
-            });
+            return Ok(PoolGuard { pool: self.clone(), backend: Some(backend), discard: false });
         }
         if timeout.is_zero() {
             self.inner.stats.timeouts_total.fetch_add(1, Ordering::Relaxed);
             return Err(PoolError::Timeout { waited: start.elapsed() });
         }
         if state.waiters >= self.inner.config.max_waiters {
-            return Err(PoolError::TooManyWaiters {
-                max_waiters: self.inner.config.max_waiters,
-            });
+            return Err(PoolError::TooManyWaiters { max_waiters: self.inner.config.max_waiters });
         }
         state.waiters += 1;
         self.inner.stats.waiters.store(state.waiters, Ordering::Release);
         self.inner.stats.waits_total.fetch_add(1, Ordering::Relaxed);
+        self.inner.waiters_cv.notify_all();
         loop {
             if state.closed {
                 state.waiters = state.waiters.saturating_sub(1);
                 self.inner.stats.waiters.store(state.waiters, Ordering::Release);
+                self.inner.waiters_cv.notify_all();
                 return Err(PoolError::Closed);
             }
             if let Some(backend) = state.idle.pop_front() {
@@ -346,26 +350,43 @@ impl<T> ConnectionPool<T> {
                 state.active += 1;
                 self.sync_gauges(&state);
                 self.inner.stats.acquires_total.fetch_add(1, Ordering::Relaxed);
-                return Ok(PoolGuard {
-                    pool: self.clone(),
-                    backend: Some(backend),
-                    discard: false,
-                });
+                self.inner.waiters_cv.notify_all();
+                return Ok(PoolGuard { pool: self.clone(), backend: Some(backend), discard: false });
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                state.waiters = state.waiters.saturating_sub(1);
-                self.inner.stats.waiters.store(state.waiters, Ordering::Release);
-                self.inner.stats.timeouts_total.fetch_add(1, Ordering::Relaxed);
-                return Err(PoolError::Timeout { waited: start.elapsed() });
-            }
-            let (next_state, _) = self
-                .inner
-                .cv
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            state = next_state;
+            state = match deadline {
+                Some(limit) => {
+                    let remaining = limit.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        state.waiters = state.waiters.saturating_sub(1);
+                        self.inner.stats.waiters.store(state.waiters, Ordering::Release);
+                        self.inner.stats.timeouts_total.fetch_add(1, Ordering::Relaxed);
+                        self.inner.waiters_cv.notify_all();
+                        return Err(PoolError::Timeout { waited: start.elapsed() });
+                    }
+                    self.inner.cv.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner()).0
+                }
+                None => self.inner.cv.wait(state).unwrap_or_else(|e| e.into_inner()),
+            };
         }
+    }
+
+    /// Block deterministically until at least `target` callers are waiting or `timeout` elapses.
+    pub fn wait_for_waiters(&self, target: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.waiters < target && !state.closed {
+            state = match deadline {
+                Some(limit) => {
+                    let remaining = limit.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return false;
+                    }
+                    self.inner.waiters_cv.wait_timeout(state, remaining).unwrap_or_else(|e| e.into_inner()).0
+                }
+                None => self.inner.waiters_cv.wait(state).unwrap_or_else(|e| e.into_inner()),
+            };
+        }
+        state.waiters >= target
     }
 
     /// Close the pool, rejecting future acquires and waking all waiters.
@@ -389,22 +410,34 @@ impl<T> ConnectionPool<T> {
     }
 
     fn release_backend(&self, mut backend: T, discard: bool) {
-        let mut keep = !discard;
-        if keep && !self.inner.config.reset_sql.is_empty() {
+        struct ReleaseGuard<'a, U> {
+            pool: &'a ConnectionPool<U>,
+            returned: Option<U>,
+            keep: bool,
+        }
+        impl<U> Drop for ReleaseGuard<'_, U> {
+            fn drop(&mut self) {
+                let mut state = self.pool.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.active = state.active.saturating_sub(1);
+                if self.keep && !state.closed && let Some(b) = self.returned.take() {
+                    state.idle.push_back(b);
+                }
+                self.pool.sync_gauges(&state);
+                self.pool.inner.cv.notify_one();
+            }
+        }
+        let mut guard = ReleaseGuard { pool: self, returned: None, keep: !discard };
+        if guard.keep && !self.inner.config.reset_sql.is_empty() {
             if let Some(ref reset_fn) = self.inner.reset_fn {
                 self.inner.stats.resets_total.fetch_add(1, Ordering::Relaxed);
                 if reset_fn(&mut backend, &self.inner.config.reset_sql).is_err() {
-                    keep = false;
+                    guard.keep = false;
                 }
             }
         }
-        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.active = state.active.saturating_sub(1);
-        if keep && !state.closed {
-            state.idle.push_back(backend);
+        if guard.keep {
+            guard.returned = Some(backend);
         }
-        self.sync_gauges(&state);
-        self.inner.cv.notify_one();
     }
 }
 
@@ -515,27 +548,6 @@ impl<T> ClientPoolState<T> {
         }
     }
 
-    /// Update transaction state after executing a SQL statement or command tag.
-    ///
-    /// Recognizes `BEGIN`/`START TRANSACTION` and `COMMIT`/`END`/`ROLLBACK`/`ABORT`/
-    /// `PREPARE TRANSACTION` while leaving `ROLLBACK TO [SAVEPOINT]` inside the transaction.
-    pub fn on_sql_finished(&mut self, sql: &str) {
-        match classify_txn_sql(sql) {
-            TxnSqlKind::Begin => self.is_in_txn = true,
-            TxnSqlKind::End => {
-                self.is_in_txn = false;
-                if self.pool.config().mode == PoolMode::Transaction {
-                    self.guard = None;
-                }
-            }
-            TxnSqlKind::Other => {
-                if !self.is_in_txn && self.pool.config().mode == PoolMode::Transaction {
-                    self.guard = None;
-                }
-            }
-        }
-    }
-
     /// Explicitly release any checked-out backend (e.g., on client disconnect).
     pub fn release(&mut self) {
         self.is_in_txn = false;
@@ -543,46 +555,9 @@ impl<T> ClientPoolState<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TxnSqlKind {
-    Begin,
-    End,
-    Other,
-}
-
-fn classify_txn_sql(sql: &str) -> TxnSqlKind {
-    let mut words = sql
-        .trim_start()
-        .trim_end_matches(|c: char| c.is_ascii_whitespace() || c == ';')
-        .split_ascii_whitespace();
-    let Some(first) = words.next() else {
-        return TxnSqlKind::Other;
-    };
-    let f = first.to_ascii_uppercase();
-    match f.as_str() {
-        "BEGIN" => TxnSqlKind::Begin,
-        "START" => match words.next().map(|w| w.to_ascii_uppercase()).as_deref() {
-            Some("TRANSACTION") => TxnSqlKind::Begin,
-            _ => TxnSqlKind::Other,
-        },
-        "COMMIT" | "END" | "ABORT" => TxnSqlKind::End,
-        "ROLLBACK" => match words.next().map(|w| w.to_ascii_uppercase()).as_deref() {
-            Some("TO") => TxnSqlKind::Other,
-            Some("PREPARED") => TxnSqlKind::Other,
-            _ => TxnSqlKind::End,
-        },
-        "PREPARE" => match words.next().map(|w| w.to_ascii_uppercase()).as_deref() {
-            Some("TRANSACTION") => TxnSqlKind::End,
-            _ => TxnSqlKind::Other,
-        },
-        _ => TxnSqlKind::Other,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
     use std::thread;
 
     #[derive(Debug)]
@@ -652,38 +627,29 @@ mod tests {
     }
 
     #[test]
-    fn transaction_mode_returns_backend_on_commit_rollback_and_idle() {
+    fn transaction_mode_returns_backend_on_ready_for_query_idle() {
         let pool = make_pool(PoolMode::Transaction, 1, 4, Duration::from_millis(200));
         let mut client = ClientPoolState::new(pool.clone());
 
-        let _ = client.begin_statement().expect("stmt");
-        client.on_sql_finished("BEGIN");
+        let _ = client.begin_statement().expect("txn1");
+        client.on_ready_for_query(TxnStatus::InTransaction);
         assert!(client.is_in_txn());
         assert!(client.has_backend());
 
-        // Savepoint rollback must not release the backend.
-        client.on_sql_finished("ROLLBACK TO SAVEPOINT sp1");
+        client.on_ready_for_query(TxnStatus::Failed);
         assert!(client.is_in_txn());
         assert!(client.has_backend());
 
-        client.on_sql_finished("COMMIT;");
+        client.on_ready_for_query(TxnStatus::Idle);
         assert!(!client.is_in_txn());
         assert!(!client.has_backend());
         assert_eq!(pool.stats().snapshot().resets_total, 1);
 
-        let _ = client.begin_statement().expect("txn2");
-        client.on_ready_for_query(TxnStatus::InTransaction);
-        assert!(client.is_in_txn());
-        assert!(client.has_backend());
-        client.on_ready_for_query(TxnStatus::Idle);
-        assert!(!client.is_in_txn());
-        assert!(!client.has_backend());
-        assert_eq!(pool.stats().snapshot().resets_total, 2);
-
         let b = client.begin_statement().expect("verify reset");
         assert_eq!(b.last_reset_sql, "DISCARD ALL");
-        assert_eq!(b.resets, 2);
+        assert_eq!(b.resets, 1);
         client.release();
+        assert_eq!(pool.stats().snapshot().resets_total, 2);
     }
 
     #[test]
@@ -695,16 +661,8 @@ mod tests {
         assert_eq!(pool.stats().snapshot().idle, 0);
 
         let p_wait = pool.clone();
-        let waiting = Arc::new(AtomicBool::new(false));
-        let waiting_flag = Arc::clone(&waiting);
-        let waiter = thread::spawn(move || {
-            waiting_flag.store(true, Ordering::Release);
-            p_wait.acquire_timeout(Duration::from_millis(250))
-        });
-
-        while !waiting.load(Ordering::Acquire) || pool.stats().snapshot().waiters == 0 {
-            thread::sleep(Duration::from_millis(2));
-        }
+        let waiter = thread::spawn(move || p_wait.acquire_timeout(Duration::from_secs(2)));
+        assert!(pool.wait_for_waiters(1, Duration::from_secs(2)), "waiter registered");
 
         // Waiter queue limit is 1, so another waiter is rejected immediately.
         assert_eq!(
@@ -757,14 +715,29 @@ mod tests {
     }
 
     #[test]
+    fn panic_in_reset_fn_decrements_active_and_discards_backend() {
+        let reset: ResetCallback<FakeBackend> = Arc::new(|_, _| panic!("reset boom"));
+        let pool = ConnectionPool::new_with_reset(
+            PoolConfig { mode: PoolMode::Session, max_backends: 1, max_waiters: 1, wait_timeout: Duration::from_millis(200), reset_sql: DEFAULT_RESET_SQL.into() },
+            vec![FakeBackend { id: 0, resets: 0, last_reset_sql: String::new() }],
+            Some(reset),
+        ).expect("pool");
+        let p = pool.clone();
+        let res = thread::spawn(move || { let _g = p.acquire().expect("acq"); }).join();
+        assert!(res.is_err());
+        let snap = pool.stats().snapshot();
+        assert_eq!(snap.active, 0);
+        assert_eq!(snap.idle, 0);
+        assert_eq!(snap.resets_total, 1);
+    }
+
+    #[test]
     fn close_wakes_waiters_and_rejects_future_acquires() {
         let pool = make_pool(PoolMode::Session, 1, 2, Duration::from_millis(500));
         let guard = pool.acquire().expect("g");
         let p = pool.clone();
         let h = thread::spawn(move || p.acquire_timeout(Duration::from_secs(2)));
-        while pool.stats().snapshot().waiters == 0 {
-            thread::sleep(Duration::from_millis(2));
-        }
+        assert!(pool.wait_for_waiters(1, Duration::from_secs(2)), "waiter registered");
         pool.close();
         assert_eq!(h.join().expect("join").unwrap_err(), PoolError::Closed);
         drop(guard);
