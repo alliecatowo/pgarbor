@@ -647,7 +647,14 @@ pub struct McpArgs {
     #[arg(long, value_name = "PATH")]
     pub audit_log: Option<PathBuf>,
     /// Print (or --write) ready-to-paste MCP client config and exit without starting stdio.
-    #[arg(long, value_name = "CLIENT", value_parser = ["claude", "cursor", "codex", "windsurf", "vscode", "all"])]
+    #[arg(long, value_name = "CLIENT", value_parser = [
+        clap::builder::PossibleValue::new("claude").help("Claude Code / Claude Desktop MCP config"),
+        clap::builder::PossibleValue::new("cursor").help("Cursor MCP config"),
+        clap::builder::PossibleValue::new("codex").help("OpenAI Codex MCP config"),
+        clap::builder::PossibleValue::new("windsurf").help("Windsurf MCP config"),
+        clap::builder::PossibleValue::new("vscode").help("VS Code MCP config"),
+        clap::builder::PossibleValue::new("all").help("All supported MCP clients"),
+    ])]
     pub setup: Option<String>,
     /// With --setup, write the generated config directly to the client's config file.
     #[arg(long, requires = "setup")]
