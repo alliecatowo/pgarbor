@@ -365,6 +365,73 @@ fn with_remote_styles<T>(
     out
 }
 
+fn unsupported_sync(schema: &str, table: &str, what: &str) -> PgError {
+    PgError::unimplemented(
+        "SUB-1",
+        format!("initial sync into table \"{schema}.{table}\" with {what}"),
+    )
+}
+
+fn check_sync_table_supported(
+    td: &TableDesc,
+    schema: &str,
+    table: &str,
+    has_triggers: bool,
+) -> Result<()> {
+    if has_triggers {
+        return Err(unsupported_sync(schema, table, "triggers"));
+    }
+    if !td.fks_out.is_empty() {
+        return Err(unsupported_sync(schema, table, "foreign keys"));
+    }
+    if td.cols.iter().any(|c| !c.dropped && c.generated.is_some()) {
+        return Err(unsupported_sync(schema, table, "generated columns"));
+    }
+    Ok(())
+}
+
+fn check_omitted_defaults_supported(
+    cx: &ExecContext,
+    td: &TableDesc,
+    schema: &str,
+    table: &str,
+    target_slots: &[usize],
+) -> Result<()> {
+    let snap = cx.se.env.snapshot();
+    let rel = snap.relation(td.oid);
+    for (slot, col_desc) in td.cols.iter().enumerate() {
+        if col_desc.dropped || target_slots.contains(&slot) {
+            continue;
+        }
+        if col_desc.identity.is_some() {
+            return Err(unsupported_sync(schema, table, "identity defaults"));
+        }
+        let has_default = rel
+            .and_then(|r| r.columns.get(slot))
+            .is_some_and(|c| c.default.is_some());
+        if has_default && col_desc.missing.is_none() {
+            return Err(unsupported_sync(schema, table, "non-constant column defaults"));
+        }
+    }
+    Ok(())
+}
+
+fn insert_synced_row(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<()> {
+    for (col, val) in td.cols.iter().zip(row.iter()) {
+        if !col.dropped {
+            crate::eval_cast::check_domain_input(ex, col.ty, val)?;
+        }
+    }
+    crate::constraints::check_not_null(ex, td, row)?;
+    crate::constraints::check_constraints(ex, td, row)?;
+    let rowid = rowstore::insert_heap(ex, td, row)?;
+    let rechecks = index_maint::insert_entries(ex, td, rowid, row)?;
+    if !rechecks.is_empty() {
+        crate::after::queue_row_events(ex, td, rowid, None, Some(row), &rechecks, &[])?;
+    }
+    Ok(())
+}
+
 fn copy_published_tables(
     cx: &mut ExecContext,
     conn: &mut Conn,
@@ -418,13 +485,7 @@ fn copy_published_tables(
                 format!("cannot copy data into table \"{schema}.{table}\" because row-level security is enabled"),
             ));
         }
-        if has_triggers || !td.fks_out.is_empty() {
-            let what = if has_triggers { "triggers" } else { "foreign keys" };
-            return Err(PgError::unimplemented(
-                "SUB-1",
-                format!("initial sync into table \"{schema}.{table}\" with {what}"),
-            ));
-        }
+        check_sync_table_supported(&td, schema, table, has_triggers)?;
         // Without `pg_subscription_rel` persistence yet, `REFRESH PUBLICATION` skips already-populated tables.
         if skip_nonempty && table_has_rows(cx, &td)? {
             continue;
@@ -458,6 +519,7 @@ fn copy_published_tables(
             target_slots.push(slot);
             qcols.push(quote_identifier(col_name)?);
         }
+        check_omitted_defaults_supported(cx, &td, schema, table, &target_slots)?;
         let select_sql = format!(
             "SELECT {} FROM {}.{}",
             qcols.join(", "),
@@ -501,13 +563,11 @@ fn copy_published_tables(
                         Some(text) => type_io::input(&ex.se().io_ctx(), td.cols[slot].ty, text)?,
                     };
                 }
-                crate::constraints::check_not_null(&mut ex, &td, &row)?;
-                crate::constraints::check_constraints(&mut ex, &td, &row)?;
-                let rowid = rowstore::insert_heap(&mut ex, &td, &row)?;
-                index_maint::insert_entries(&mut ex, &td, rowid, &row)?;
+                insert_synced_row(&mut ex, &td, &row)?;
             }
             Ok(())
         })?;
+        crate::after::finish_query(cx)?;
     }
     Ok(())
 }
@@ -597,103 +657,5 @@ pub(crate) fn exec_subscription(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<E
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parse_pg_name_array_handles_plain_and_quoted() {
-        assert_eq!(parse_pg_name_array("{}"), Vec::<String>::new());
-        assert_eq!(parse_pg_name_array(""), Vec::<String>::new());
-        assert_eq!(parse_pg_name_array("{id,name}"), vec!["id", "name"]);
-        assert_eq!(
-            parse_pg_name_array("{\"col name\",\"a\\\"b\",c\\\\d}"),
-            vec!["col name", "a\"b", "c\\\\d"]
-        );
-    }
-
-    #[test]
-    fn parse_targets_and_errors_validate_conninfo() {
-        assert!(!VALID_SSLMODES.contains(&"bogus"));
-        let err = connect_err("sub1", "connection refused");
-        assert_eq!(err.sqlstate, SqlState::CONNECTION_FAILURE);
-        assert_eq!(err.message, "subscription \"sub1\" could not connect to the publisher: connection refused");
-        assert_eq!(parse_pg_name_array("{a,b,c}"), vec!["a", "b", "c"]);
-    }
-
-    #[test]
-    fn slot_commands_validate_and_quote_and_default_slot_checked() {
-        assert_eq!(
-            format_create_slot_cmd("my_slot", true, false).unwrap(),
-            "CREATE_REPLICATION_SLOT my_slot LOGICAL pgoutput (SNAPSHOT 'nothing', TWO_PHASE)"
-        );
-        assert_eq!(
-            format_create_slot_cmd("1slot", false, false).unwrap(),
-            "CREATE_REPLICATION_SLOT \"1slot\" LOGICAL pgoutput (SNAPSHOT 'nothing')"
-        );
-        assert_eq!(format_drop_slot_cmd("my_slot").unwrap(), "DROP_REPLICATION_SLOT my_slot WAIT");
-        for bad in ["s; DROP TABLE x; --", "Upper", "", "a-b"] {
-            assert_eq!(format_create_slot_cmd(bad, false, false).unwrap_err().sqlstate, SqlState(*b"42602"));
-            assert_eq!(format_drop_slot_cmd(bad).unwrap_err().sqlstate, SqlState(*b"42602"));
-        }
-
-        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
-        let err = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
-            t.prepare_create_subscription("s; DROP TABLE x; --", "dbname=x", &["p".into()], &[]).map(|_| ())
-        })
-        .unwrap_err();
-        assert_eq!(err.sqlstate, SqlState(*b"42602"));
-    }
-
-    #[test]
-    fn parse_targets_rejects_mismatched_host_and_port_lists() {
-        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
-        let rng = std::cell::Cell::new(1u128);
-        let mut txn = crate::memtxn::MemTxn::new();
-        let se = crate::context::SessionEnv::new(
-            env,
-            pgarbor_types::context::IoConfig::default(),
-            &crate::context::NoGuc,
-            &crate::context::NoServices,
-            &rng,
-            0,
-            0,
-        );
-        let cx = ExecContext::new(&mut txn, se);
-        let err = parse_targets(&cx, "s1", "host=h1,h2,h3 port=5432,5433").err().expect("mismatch error");
-        assert_eq!(err.sqlstate, SqlState::CONNECTION_FAILURE);
-        assert!(err.message.contains("could not match 2 port numbers to 3 hosts"), "got: {}", err.message);
-        assert_eq!(parse_targets(&cx, "s1", "host=h1,h2 port=5432").unwrap().len(), 2);
-        assert_eq!(parse_targets(&cx, "s1", "host=h1 port=5432,5433").unwrap().len(), 2);
-        assert_eq!(parse_targets(&cx, "s1", "host=h1,h2 port=5432,5433").unwrap().len(), 2);
-    }
-
-    #[test]
-    fn subscription_race_proxy_and_uri_at_in_query() {
-        let opts = conninfo_options("postgresql://example.com/db?application_name=a@b").unwrap();
-        assert_eq!(opts.iter().find(|(k, _)| k == "host").map(|(_, v)| v.as_str()), Some("example.com"));
-        assert_eq!(opts.iter().find(|(k, _)| k == "dbname").map(|(_, v)| v.as_str()), Some("db"));
-        assert_eq!(opts.iter().find(|(k, _)| k == "application_name").map(|(_, v)| v.as_str()), Some("a@b"));
-        assert!(opts.iter().all(|(k, _)| k != "user"));
-
-        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
-        let defs = [pgarbor_catalog::ddl::ext_spec::DefItem {
-            name: "connect".into(),
-            value: Some(pgarbor_catalog::ddl::ext_spec::DefVal::Str("false".into())),
-            pos: None,
-            arg_pos: None,
-        }];
-        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
-            let plan = t.prepare_create_subscription("sub_a", "dbname=x", &["p".into()], &defs)?;
-            let dup = plan.sub.clone();
-            t.store_subscription(plan.sub.clone(), false, false).unwrap_err();
-            t.store_subscription(plan.sub, true, false)?;
-            assert_eq!(t.store_subscription(dup, true, false).unwrap_err().sqlstate, SqlState::DUPLICATE_OBJECT);
-            // PG 18.7 `ALTER_SUBSCRIPTION_CONNECTION` runs `walrcv_check_conninfo` (proxy check runs on connect/DROP).
-            let unsafe_opt = pgarbor_catalog::ddl::ext_spec::AlterSubscription::Connection("dbname=x sslkeylogfile=./log".into());
-            t.prepare_alter_subscription("sub_a", &unsafe_opt)?;
-            Ok(())
-        })
-        .unwrap();
-        let _ = env;
-    }
-}
+#[path = "sub_sync_tests.rs"]
+mod tests;

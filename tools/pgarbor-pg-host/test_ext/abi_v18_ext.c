@@ -17,8 +17,50 @@ static char *g_greeting = NULL;
 static char *g_suset_var = NULL;
 static char *g_postmaster_var = NULL;
 static char *g_checked_var = NULL;
+static char *g_realloc_trigger = NULL;
+static char *g_dyn_check_vars[32];
+static char g_dyn_check_names[32][32];
+static char *g_dyn_assign_vars[32];
+static char g_dyn_assign_names[32][32];
 static const char *g_last_assigned = NULL;
 static const char *g_cached_greeting_ptr = NULL;
+
+static void register_dyn_gucs(const char *prefix, char names[32][32], char *vars[32]) {
+    for (int i = 0; i < 32; i++) {
+        snprintf(names[i], 32, "abi_v18.%s_%02d", prefix, i);
+        DefineCustomStringVariable(
+            names[i],
+            "Dynamic GUC forcing g_gucs reallocation.",
+            NULL,
+            &vars[i],
+            "dyn_init",
+            PGC_USERSET,
+            0,
+            NULL,
+            NULL,
+            NULL
+        );
+    }
+}
+
+static bool check_realloc_trigger(char **newval, void **extra, int source) {
+    (void)extra;
+    (void)source;
+    if (newval == NULL || *newval == NULL) {
+        return false;
+    }
+    if (strcmp(*newval, "trigger_check") == 0) {
+        register_dyn_gucs("dyn_c", g_dyn_check_names, g_dyn_check_vars);
+    }
+    return true;
+}
+
+static void assign_realloc_trigger(const char *newval, void *extra) {
+    (void)extra;
+    if (newval != NULL && strcmp(newval, "trigger_assign") == 0) {
+        register_dyn_gucs("dyn_a", g_dyn_assign_names, g_dyn_assign_vars);
+    }
+}
 
 static bool check_abi_guc(char **newval, void **extra, int source) {
     (void)extra;
@@ -97,6 +139,18 @@ PG_EXPORT void _PG_init(void) {
         assign_abi_guc,
         NULL
     );
+    DefineCustomStringVariable(
+        "abi_v18.realloc_trigger",
+        "Realloc-triggering test GUC.",
+        NULL,
+        &g_realloc_trigger,
+        "init",
+        PGC_USERSET,
+        0,
+        check_realloc_trigger,
+        assign_realloc_trigger,
+        NULL
+    );
 }
 
 PG_FUNCTION_INFO_V1(read_guc);
@@ -134,6 +188,12 @@ PG_FUNCTION_INFO_V1(read_checked_guc);
 PG_EXPORT Datum read_checked_guc(PG_FUNCTION_ARGS) {
     (void)fcinfo;
     PG_RETURN_CSTRING(g_checked_var != NULL ? g_checked_var : "");
+}
+
+PG_FUNCTION_INFO_V1(read_realloc_trigger);
+PG_EXPORT Datum read_realloc_trigger(PG_FUNCTION_ARGS) {
+    (void)fcinfo;
+    PG_RETURN_CSTRING(g_realloc_trigger != NULL ? g_realloc_trigger : "");
 }
 
 PG_FUNCTION_INFO_V1(arena_text_roundtrip);

@@ -589,10 +589,14 @@ static void retire_guc_str(char *s) {
     if (g_retired_guc_strs_len == g_retired_guc_strs_cap) {
         size_t next = g_retired_guc_strs_cap == 0 ? 8 : g_retired_guc_strs_cap * 2;
         if (next > SIZE_MAX / sizeof(char *)) {
+            /* Intentionally do not free(s): extensions may hold cached pointers. */
+            fprintf(stderr, "pgarbor-pg-host: retired GUC string table overflow; leaking pointer to avoid UAF\n");
             return;
         }
         char **grown = (char **)realloc(g_retired_guc_strs, next * sizeof(char *));
         if (grown == NULL) {
+            /* Intentionally do not free(s): extensions may hold cached pointers. */
+            fprintf(stderr, "pgarbor-pg-host: out of memory growing retired GUC string table; leaking pointer to avoid UAF\n");
             return;
         }
         g_retired_guc_strs = grown;
@@ -616,6 +620,9 @@ static void unretire_guc_str(char *s, size_t since) {
 static void rollback_gucs_to(size_t prev_len) {
     while (g_gucs_len > prev_len) {
         g_gucs_len--;
+        if (g_gucs[g_gucs_len].value_addr != NULL) {
+            *g_gucs[g_gucs_len].value_addr = NULL;
+        }
         free(g_gucs[g_gucs_len].name);
         free(g_gucs[g_gucs_len].short_desc);
         free(g_gucs[g_gucs_len].long_desc);
@@ -2222,6 +2229,8 @@ static bool handle_load(uint64_t frame_id, const JsonVal *req) {
         return send_loaded(frame_id, path, &existing->magic);
     }
 
+    /* RTLD_LOCAL isolates each extension's symbols from other extensions while
+     * still resolving host ABI symbols exported with -rdynamic / -export_dynamic. */
     dlerror();
     void *handle = dlopen(resolved, RTLD_NOW | RTLD_LOCAL);
     if (handle == NULL) {
@@ -2652,7 +2661,18 @@ static bool handle_set_guc(uint64_t frame_id, const JsonVal *req) {
     }
     GucStringEntry *entry = find_guc(name);
     if (entry == NULL) {
-        return send_value(frame_id, NULL);
+        StrBuf msg;
+        sb_init(&msg);
+        sb_push_fmt(&msg, "unrecognized configuration parameter \"%s\"", name);
+        bool ok = send_error(
+            frame_id,
+            "42704",
+            msg.data != NULL ? msg.data : "unrecognized configuration parameter",
+            NULL,
+            NULL
+        );
+        sb_free(&msg);
+        return ok;
     }
 
     /* Enforce GucContext fail-closed before touching hooks or value storage. */
@@ -2761,6 +2781,27 @@ static bool handle_set_guc(uint64_t frame_id, const JsonVal *req) {
         }
     }
 
+    /* Re-lookup in case check_hook called DefineCustomStringVariable and reallocated g_gucs. */
+    entry = find_guc(name);
+    if (entry == NULL) {
+        pgarbor_mcxt_reset(&guc_ctx);
+        CurrentMemoryContext = prev_ctx;
+        free(orig_candidate);
+        free(accepted);
+        StrBuf msg;
+        sb_init(&msg);
+        sb_push_fmt(&msg, "unrecognized configuration parameter \"%s\"", name);
+        bool ok = send_error(
+            frame_id,
+            "42704",
+            msg.data != NULL ? msg.data : "unrecognized configuration parameter",
+            NULL,
+            NULL
+        );
+        sb_free(&msg);
+        return ok;
+    }
+
     bool volatile assign_threw = false;
     memset(&err_copy, 0, sizeof(err_copy));
     if (entry->assign_hook != NULL) {
@@ -2796,6 +2837,24 @@ static bool handle_set_guc(uint64_t frame_id, const JsonVal *req) {
             err_copy.has_detail ? err_copy.detail : NULL,
             err_copy.has_hint ? err_copy.hint : NULL
         );
+    }
+
+    /* Re-lookup in case assign_hook called DefineCustomStringVariable and reallocated g_gucs. */
+    entry = find_guc(name);
+    if (entry == NULL) {
+        retire_guc_str(accepted);
+        StrBuf msg;
+        sb_init(&msg);
+        sb_push_fmt(&msg, "unrecognized configuration parameter \"%s\"", name);
+        bool ok = send_error(
+            frame_id,
+            "42704",
+            msg.data != NULL ? msg.data : "unrecognized configuration parameter",
+            NULL,
+            NULL
+        );
+        sb_free(&msg);
+        return ok;
     }
 
     char *old_val = entry->current_val;

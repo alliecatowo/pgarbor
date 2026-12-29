@@ -169,6 +169,16 @@ fn hmac(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     Ok(mac.finalize().into_bytes().to_vec())
 }
 
+fn validate_message_length(length: usize) -> Result<()> {
+    if !(4..MAX_MESSAGE).contains(&length) {
+        return Err(broken("invalid message length"));
+    }
+    if length >= MAX_BUFFERED_INPUT {
+        return Err(broken("message exceeds maximum buffered input size"));
+    }
+    Ok(())
+}
+
 impl Conn {
     /// The error is libpq's message, without the trailing newline.
     pub(crate) fn connect(to: &Target, check: Interrupted<'_>) -> Result<std::result::Result<Conn, String>> {
@@ -418,12 +428,7 @@ impl Conn {
         let Some(header) = self.input.first_chunk::<5>() else { return Ok(None) };
         let [_, a, b, c, d] = *header;
         let length = u32::from_be_bytes([a, b, c, d]) as usize;
-        if !(4..MAX_MESSAGE).contains(&length) {
-            return Err(broken("invalid message length"));
-        }
-        if length > MAX_BUFFERED_INPUT {
-            return Err(broken("message exceeds maximum buffered input size"));
-        }
+        validate_message_length(length)?;
         Ok((self.input.len() > length).then_some(length + 1))
     }
 
@@ -472,9 +477,7 @@ impl Conn {
         let mut rest = self.input.as_slice();
         while let Some(([tag, a, b, c, d], _)) = rest.split_first_chunk::<5>().map(|(h, t)| (*h, t)) {
             let length = u32::from_be_bytes([a, b, c, d]) as usize;
-            if !(4..MAX_MESSAGE).contains(&length) {
-                return Err(broken("invalid message length"));
-            }
+            validate_message_length(length)?;
             if rest.len() <= length {
                 break;
             }
@@ -624,8 +627,26 @@ impl Conn {
         }
         while !self.busy && self.complete()?.is_some() {
             let (tag, body) = self.receive(check)?;
-            if tag == b'A' {
-                self.notification(&body)?;
+            match tag {
+                b'A' => self.notification(&body)?,
+                b'S' => self.parameter(&body)?,
+                b'E' => {
+                    let r = report(&body)?;
+                    let sev = r.field(b'S').unwrap_or("ERROR");
+                    let msg = r.field(b'M').unwrap_or_default();
+                    self.last_error = format!("{sev}:  {msg}\n");
+                    let code: Option<[u8; 5]> = r.field(b'C').and_then(|c| c.as_bytes().try_into().ok());
+                    let sqlstate = SqlState(code.unwrap_or(*b"08006"));
+                    let mut err = PgError::new(sqlstate, msg);
+                    if let Some(detail) = r.field(b'D') {
+                        err = err.with_detail(detail);
+                    }
+                    if let Some(hint) = r.field(b'H') {
+                        err = err.with_hint(hint);
+                    }
+                    return Err(err);
+                }
+                _ => {}
             }
         }
         Ok(())
