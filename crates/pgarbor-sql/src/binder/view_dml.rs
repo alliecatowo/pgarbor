@@ -743,15 +743,9 @@ fn and_all(mut parts: Vec<BoundExpr>) -> Option<BoundExpr> {
     }
 }
 
-/// Move the column defaults of the view at `level` onto the base columns.
-fn overlay_defaults(tt: &mut TargetTable, info: &ViewInfo, level: usize, view_tt: &TargetTable) {
-    for vc in view_tt.columns.iter().filter(|c| !c.dropped) {
-        if let (Some(d), Some(ba)) = (&vc.default, info.base_attnum_from(level, vc.attnum))
-            && let Some(bc) = tt.columns.get_mut((ba as usize).saturating_sub(1)) {
-                bc.default = Some(d.clone());
-            }
-    }
-}
+#[path = "view_dml_insert_base.rs"]
+mod insert_base_mod;
+pub(super) use insert_base_mod::insert_base;
 
 /// Base `TargetTable` with the column defaults of every view on the way moved onto the base columns.
 fn base_target(b: &mut Binder, info: &ViewInfo, view_tt: &TargetTable, bind_defaults: bool) -> Result<TargetTable> {
@@ -772,11 +766,11 @@ fn base_target(b: &mut Binder, info: &ViewInfo, view_tt: &TargetTable, bind_defa
             if !level.default_cols.is_empty() {
                 let view = view_relation(b, level.view_oid)?;
                 let inner = build_target_table(b, view, true)?;
-                overlay_defaults(&mut tt, info, depth, &inner);
+                insert_base_mod::overlay_defaults(&mut tt, info, depth, &inner);
             }
         }
     }
-    overlay_defaults(&mut tt, info, 0, view_tt);
+    insert_base_mod::overlay_defaults(&mut tt, info, 0, view_tt);
     Ok(tt)
 }
 
@@ -956,44 +950,6 @@ fn rewrite_on_conflict(
     let slot = (excluded_rt as usize).checked_sub(1).and_then(|i| ins.range_table.get_mut(i));
     *slot.ok_or_else(|| PgError::internal("binder: excluded range entry missing"))? = entry;
     Ok(())
-}
-
-/// For `evaluate_then_fold` on a view target: the view chain, its effective base `TargetTable`
-/// (with defaults overlaid from innermost to outermost), and which base attnums have a non-NULL
-/// default on any view level; `None` when the view takes the statement as written or is not auto-updatable.
-pub(super) fn insert_base(b: &mut Binder, view_tt: &TargetTable) -> Result<Option<(ViewInfo, TargetTable, Vec<i16>)>> {
-    let view = view_relation(b, view_tt.oid)?.clone();
-    if super::rule_rewrite::takes_view_as_written(b, &view, DmlKind::Insert) {
-        return Ok(None);
-    }
-    let info = analyze_view(b, &view, Some(DmlKind::Insert))?;
-    if info.base.is_none() {
-        return Ok(None);
-    }
-    let base_oid = info.base.ok_or_else(|| PgError::internal("view base vanished"))?;
-    let base = b.env.snapshot().relation(base_oid).ok_or_else(|| PgError::internal("view base table vanished"))?;
-    let mut tt = build_target_table(b, base, true)?;
-    let mut view_defs = Vec::new();
-    let mark = |defs: &mut Vec<i16>, tt: &mut TargetTable, level: usize, vtt: &TargetTable| {
-        for vc in vtt.columns.iter().filter(|c| !c.dropped) {
-            if let (Some(d), Some(ba)) = (&vc.default, info.base_attnum_from(level, vc.attnum))
-                && let Some(bc) = tt.columns.get_mut((ba as usize).saturating_sub(1))
-            {
-                bc.default = Some(d.clone());
-                if !defs.contains(&ba) { defs.push(ba); }
-            }
-        }
-    };
-    if base.kind == RelKind::View { tt.check_as = info.levels.last().and_then(|l| l.runs_as); }
-    for (depth, level) in info.levels.iter().enumerate().skip(1).rev() {
-        if !level.default_cols.is_empty() {
-            let v = view_relation(b, level.view_oid)?;
-            let inner = build_target_table(b, v, true)?;
-            mark(&mut view_defs, &mut tt, depth, &inner);
-        }
-    }
-    mark(&mut view_defs, &mut tt, 0, view_tt);
-    Ok(Some((info, tt, view_defs)))
 }
 
 /// INSERT into a view (module docs).

@@ -2,6 +2,9 @@ use super::*;
 use crate::database::Database;
 use crate::types::SessionOptions;
 
+#[path = "session_utility_wave63_tests.rs"]
+mod wave63_tests;
+
 #[test]
 fn bool_literals_follow_pg_parse_bool() {
     assert_eq!(parse_bool_literal("on"), Some(true));
