@@ -122,6 +122,9 @@ fn bundle_header_round_trip_and_corruption_detection() {
     let bad_ver_path = dir.path().join("v2.pgabundle");
     std::fs::write(&bad_ver_path, bad_ver).expect("write v2");
     assert_eq!(open_and_read_manifest(&bad_ver_path).unwrap_err().exit, Exit::CORRUPT);
+    let mut hasher = Sha256::new();
+    assert_eq!(open_and_read_manifest_hashed(&bad_ver_path, Some(&mut hasher)).unwrap_err().exit, Exit::CORRUPT);
+    assert_eq!(hasher.finalize(), Sha256::new().finalize());
 }
 
 #[test]

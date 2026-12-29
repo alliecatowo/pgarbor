@@ -648,10 +648,31 @@ fn wave62_closures_and_file_fdw_plan_defaults() -> Result<()> {
     let db = Database::in_memory()?;
     let mut s = db.session("main", SessionOptions::default())?;
 
-    // TYP-42: currtid2 on a deleted row and unused slot returns the input tid.
-    s.simple_query("CREATE TABLE w62_ct(id int); INSERT INTO w62_ct VALUES (1); DELETE FROM w62_ct;")?;
-    assert_eq!(scalar_text(&mut s, "SELECT currtid2('w62_ct', '(0,1)')::text")?, "(0,1)");
-    assert_eq!(scalar_text(&mut s, "SELECT currtid2('w62_ct', '(0,99)')::text")?, "(0,99)");
+    // TYP-42: currtid2 returns live tid, and honestly rejects moved/non-live tids (no successor chain).
+    s.simple_query("CREATE TABLE w62_ct(id int); INSERT INTO w62_ct VALUES (1); UPDATE w62_ct SET id = 2;")?;
+    assert_eq!(scalar_text(&mut s, "SELECT currtid2('w62_ct', '(0,2)')::text")?, "(0,2)");
+    let err = s
+        .simple_query("SELECT currtid2('w62_ct', '(0,1)')")
+        .expect_err("non-live updated tid must fail 0A000");
+    assert_eq!(err.sqlstate.code(), "0A000");
+
+    // SQL-10: FORMAT JSON ENCODING UTF16/UTF32 binds, deparses, returns NULL for NULL bytea, and raises 22023 on non-NULL.
+    assert_eq!(
+        scalar_text(&mut s, "SELECT coalesce(JSON(NULL::bytea FORMAT JSON ENCODING UTF16)::text, 'NULL')")?,
+        "NULL"
+    );
+    s.simple_query("CREATE VIEW w62_u16 AS SELECT JSON(NULL::bytea FORMAT JSON ENCODING UTF16) AS a;")?;
+    assert!(
+        scalar_text(&mut s, "SELECT pg_get_viewdef('w62_u16')")?.contains("FORMAT JSON ENCODING UTF16"),
+        "viewdef must preserve UTF16 encoding"
+    );
+    for (enc, name) in [("UTF16", "UTF16"), ("UTF32", "UTF32")] {
+        let err = s
+            .simple_query(&format!("SELECT JSON(E'\\\\x31'::bytea FORMAT JSON ENCODING {enc})"))
+            .expect_err("unsupported JSON source encoding must fail 22023");
+        assert_eq!(err.sqlstate.code(), "22023");
+        assert_eq!(err.message, format!("invalid source encoding name \"{name}\""));
+    }
 
     // SQL-04: ON CONFLICT DO NOTHING on view invokes INSTEAD OF INSERT; arbiter raises 42P10.
     s.simple_query(
@@ -668,13 +689,19 @@ fn wave62_closures_and_file_fdw_plan_defaults() -> Result<()> {
         .expect_err("view arbiter must fail 42P10");
     assert_eq!(err.sqlstate.code(), "42P10");
 
-    // SQL-01: modifying CTE in DECLARE CURSOR emits exact PG 18.7 0A000 message.
-    let err = s
-        .simple_query("BEGIN; DECLARE c_w62 CURSOR FOR WITH d AS (DELETE FROM w62_bt RETURNING *) SELECT * FROM d;")
-        .expect_err("modifying cursor must fail 0A000");
-    assert_eq!(err.sqlstate.code(), "0A000");
-    assert_eq!(err.message, "DECLARE CURSOR must not contain data-modifying statements in WITH");
-    s.simple_query("ROLLBACK;")?;
+    // SQL-01: modifying CTE (DELETE, INSERT, UPDATE) in DECLARE CURSOR emits exact PG 18.7 0A000 message.
+    for dml in [
+        "DELETE FROM w62_bt RETURNING *",
+        "INSERT INTO w62_bt VALUES (9) RETURNING *",
+        "UPDATE w62_bt SET a = 10 RETURNING *",
+    ] {
+        let err = s
+            .simple_query(&format!("BEGIN; DECLARE c_w62 CURSOR FOR WITH d AS ({dml}) SELECT * FROM d;"))
+            .expect_err("modifying cursor must fail 0A000");
+        assert_eq!(err.sqlstate.code(), "0A000");
+        assert_eq!(err.message, "DECLARE CURSOR must not contain data-modifying statements in WITH");
+        s.simple_query("ROLLBACK;")?;
+    }
 
     // CAT-48: pg_get_wal_summarizer_state() with summarize_wal = off.
     assert_eq!(
@@ -685,27 +712,33 @@ fn wave62_closures_and_file_fdw_plan_defaults() -> Result<()> {
         "0|0/0|0/0|NULL"
     );
 
-    // file_fdw DEFAULT + C-P2-1 constant-folding error on empty CSV file.
+    // file_fdw DEFAULT + C-P2-1 constant-folding error on empty CSV and missing file (B-P2-1).
     let dir = tempfile::tempdir().expect("tempdir");
     let csv = dir.path().join("def.csv");
     let empty = dir.path().join("empty.csv");
+    let missing = dir.path().join("missing.csv");
+    let csv_sql = csv.display().to_string().replace('\'', "''");
+    let empty_sql = empty.display().to_string().replace('\'', "''");
+    let missing_sql = missing.display().to_string().replace('\'', "''");
     std::fs::write(&csv, "1,\\D\n2,custom\n").expect("write csv");
     std::fs::write(&empty, "").expect("write empty");
     s.simple_query(&format!(
         "CREATE EXTENSION file_fdw; \
          CREATE SERVER w62_fs FOREIGN DATA WRAPPER file_fdw; \
          CREATE FOREIGN TABLE w62_ft(id int, label text DEFAULT 'fallback') SERVER w62_fs \
-             OPTIONS (format 'csv', filename '{}', default '\\D'); \
+             OPTIONS (format 'csv', filename '{csv_sql}', default '\\D'); \
          CREATE FOREIGN TABLE w62_ft_bad(id int, bad int DEFAULT (1/0)) SERVER w62_fs \
-             OPTIONS (format 'csv', filename '{}', default '\\D');",
-        csv.display(),
-        empty.display()
+             OPTIONS (format 'csv', filename '{empty_sql}', default '\\D'); \
+         CREATE FOREIGN TABLE w62_ft_missing(id int, bad int DEFAULT (1/0)) SERVER w62_fs \
+             OPTIONS (format 'csv', filename '{missing_sql}', default '\\D');"
     ))?;
     assert_eq!(
         scalar_text(&mut s, "SELECT string_agg(id::text || ':' || label, ',' ORDER BY id) FROM w62_ft")?,
         "1:fallback,2:custom"
     );
     let err = s.simple_query("SELECT * FROM w62_ft_bad").expect_err("empty CSV must still fold DEFAULT (1/0)");
+    assert_eq!(err.sqlstate.code(), "22012");
+    let err = s.simple_query("SELECT * FROM w62_ft_missing").expect_err("missing CSV must still fold DEFAULT (1/0) before open");
     assert_eq!(err.sqlstate.code(), "22012");
     Ok(())
 }

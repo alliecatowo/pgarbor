@@ -1,4 +1,5 @@
 //! Distribution of join tree qualifications into [`Problem`] clauses.
+
 use super::*;
 
 impl Problem {

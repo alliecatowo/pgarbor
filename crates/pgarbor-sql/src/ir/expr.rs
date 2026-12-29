@@ -511,9 +511,9 @@ pub enum JsonCtorKind {
     Scalar,
     /// `JSON_SERIALIZE(x)`, returning `text` or `bytea`.
     Serialize,
-    /// A value read as json text (`value [FORMAT JSON [ENCODING UTF8]]`, or the conversion that
+    /// A value read as json text (`value [FORMAT JSON [ENCODING UTFn]]`, or the conversion that
     /// `JSON()` and `JSON_SERIALIZE` imply); `explicit` says that the clause was written.
-    Format { explicit: bool, encoding: bool },
+    Format { explicit: bool, encoding: Option<u8> },
     /// The UTF-8 bytes of a constructor's json, for its `RETURNING bytea`.
     Encode,
     /// A constructor converted to its `RETURNING` type: the one argument holds the conversion.

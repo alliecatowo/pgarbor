@@ -21,7 +21,7 @@ const ELGAMAL: u8 = 16;
 const DSA: u8 = 17;
 
 /// OpenSSL's limit on the size of a modulus.
-pub(super) const MAX_BITS: u64 = 16384;
+const MAX_BITS: u64 = 16384;
 
 /// Overwrite secret bytes using volatile writes so clearing cannot be optimized away.
 #[inline(never)]

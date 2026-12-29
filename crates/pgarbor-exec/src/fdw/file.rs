@@ -151,13 +151,6 @@ pub(super) fn scan(cx: &ExecContext, table: Oid) -> Result<FileRows> {
 impl ForeignRows for FileRows {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if self.open.is_none() {
-            let input: Box<dyn CopyChannel> = match &self.source {
-                Source::File(path) => Box::new(open(path)?),
-                Source::Program(command) => {
-                    let session = ex.cx.txn.parallel_reader().map(|t| Arc::clone(t.session()));
-                    Box::new(super::program::Program::start(command, session)?)
-                }
-            };
             let td = std::rc::Rc::new(crate::tabledesc::foreign_table_desc(&ex.cx.se, self.table)?);
             let marker_defaults = if self.options.default_string.is_some() {
                 bind_marker_defaults(ex.cx, self.table, &self.attnums)?
@@ -165,6 +158,13 @@ impl ForeignRows for FileRows {
                 Vec::new()
             };
             crate::copy::plan_defaults(ex.cx, marker_defaults.iter().flatten())?;
+            let input: Box<dyn CopyChannel> = match &self.source {
+                Source::File(path) => Box::new(open(path)?),
+                Source::Program(command) => {
+                    let session = ex.cx.txn.parallel_reader().map(|t| Arc::clone(t.session()));
+                    Box::new(super::program::Program::start(command, session)?)
+                }
+            };
             self.open = Some((input, CopyRows::new(td, self.attnums.clone(), marker_defaults, self.options.clone())));
         }
         let Some((input, rows)) = self.open.as_mut() else { return Ok(None) };

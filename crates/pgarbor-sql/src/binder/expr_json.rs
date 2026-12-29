@@ -222,12 +222,9 @@ fn value_expr(b: &mut Binder, arg: BoundExpr, format: Option<FormatNote>, implie
             None => mismatch("cannot use non-string types with implicit FORMAT JSON clause", pos),
         });
     }
-    if let Some(e) = format.and_then(|n| n.encoding).filter(|&e| e != 8) {
-        return Err(PgError::unimplemented("SQL-10", format!("JSON input in UTF{e}")));
-    }
     let kind = JsonCtorKind::Format {
         explicit: format.is_some(),
-        encoding: format.is_some_and(|n| n.encoding.is_some()),
+        encoding: format.and_then(|n| n.encoding).and_then(|e| u8::try_from(e).ok()),
     };
     let ctor = JsonCtorExpr { kind, args: vec![arg], absent_on_null: false, unique_keys: false };
     Ok(BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), TypeId::of(oids::JSON)))

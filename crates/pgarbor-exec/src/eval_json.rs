@@ -659,9 +659,14 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
     match e.kind {
         JsonCtorKind::Object | JsonCtorKind::Array => {}
         JsonCtorKind::Output | JsonCtorKind::Agg(_) => return Ok(args.pop().unwrap_or(Datum::Null)),
-        JsonCtorKind::Format { .. } => {
+        JsonCtorKind::Format { encoding, .. } => {
             let text = match args.pop() {
-                Some(Datum::Bytea(bytes)) => utf8(ex, &bytes)?,
+                Some(Datum::Bytea(bytes)) => match encoding {
+                    Some(e) if e != 8 => {
+                        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid source encoding name \"UTF{e}\"")));
+                    }
+                    _ => utf8(ex, &bytes)?,
+                },
                 Some(Datum::Text(text)) => text,
                 None | Some(Datum::Null) => return Ok(Datum::Null),
                 Some(json @ (Datum::Json(_) | Datum::Jsonb(_))) => return Ok(json),

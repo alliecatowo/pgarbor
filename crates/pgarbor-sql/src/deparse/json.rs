@@ -165,7 +165,13 @@ pub(super) fn constructor(ctx: &DeparseCtx, e: &JsonCtorExpr, ty: TypeId, out: &
                 expr(ctx, a, out)?;
             }
             if explicit {
-                out.push_str(if encoding { " FORMAT JSON ENCODING UTF8" } else { " FORMAT JSON" });
+                match encoding {
+                    Some(e) => {
+                        out.push_str(" FORMAT JSON ENCODING UTF");
+                        out.push_str(&e.to_string());
+                    }
+                    None => out.push_str(" FORMAT JSON"),
+                }
             }
             return Ok(());
         }

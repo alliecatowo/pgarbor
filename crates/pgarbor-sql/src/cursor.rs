@@ -1119,7 +1119,6 @@ fn has_dml_body(body: &sqlparser::ast::SetExpr) -> bool {
 fn modifying_body(body: &sqlparser::ast::SetExpr) -> bool {
     use sqlparser::ast::SetExpr;
     match body {
-        SetExpr::Insert(_) | SetExpr::Delete(_) | SetExpr::Merge(_) | SetExpr::Update(_) => true,
         SetExpr::Select(select) => select.into.is_some(),
         SetExpr::Query(query) => modifying_query(query),
         SetExpr::SetOperation { left, right, .. } => modifying_body(left) || modifying_body(right),
