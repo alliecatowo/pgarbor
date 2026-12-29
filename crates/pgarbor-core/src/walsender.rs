@@ -1,6 +1,7 @@
 //! Live replication walsender registry (`pg_stat_replication` / `pg_stat_get_wal_senders()`).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::SessionId;
@@ -34,10 +35,26 @@ pub struct WalsenderState {
     pub reply_time: Option<i64>,
 }
 
+#[derive(Clone, Debug)]
+struct WalsenderEntry {
+    token: u64,
+    state: WalsenderState,
+}
+
 /// Thread-safe registry of active walsenders owned by an `Engine`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct WalsenderRegistry {
-    inner: Arc<Mutex<BTreeMap<SessionId, WalsenderState>>>,
+    inner: Arc<Mutex<BTreeMap<SessionId, WalsenderEntry>>>,
+    next_token: Arc<AtomicU64>,
+}
+
+impl Default for WalsenderRegistry {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BTreeMap::new())),
+            next_token: Arc::new(AtomicU64::new(1)),
+        }
+    }
 }
 
 /// RAII handle that unregisters a walsender when dropped.
@@ -45,11 +62,12 @@ pub struct WalsenderRegistry {
 pub struct WalsenderGuard {
     registry: WalsenderRegistry,
     pid: SessionId,
+    token: u64,
 }
 
 impl Drop for WalsenderGuard {
     fn drop(&mut self) {
-        self.registry.unregister(self.pid);
+        self.registry.unregister_token(self.pid, self.token);
     }
 }
 
@@ -57,11 +75,14 @@ impl WalsenderGuard {
     pub fn pid(&self) -> SessionId {
         self.pid
     }
+    pub fn token(&self) -> u64 {
+        self.token
+    }
     pub fn update_state(&self, state: impl Into<String>) {
-        self.registry.update_state(self.pid, state);
+        self.registry.update_state_token(self.pid, self.token, state);
     }
     pub fn update_sent_lsn(&self, sent_lsn: u64) {
-        self.registry.update_sent_lsn(self.pid, sent_lsn);
+        self.registry.update_sent_lsn_token(self.pid, self.token, sent_lsn);
     }
     pub fn update_lsns(
         &self,
@@ -70,9 +91,29 @@ impl WalsenderGuard {
         replay_lsn: u64,
         reply_time: Option<i64>,
     ) {
-        self.registry
-            .update_lsns(self.pid, write_lsn, flush_lsn, replay_lsn, reply_time);
+        self.registry.update_lsns_token(
+            self.pid,
+            self.token,
+            write_lsn,
+            flush_lsn,
+            replay_lsn,
+            reply_time,
+        );
     }
+}
+
+fn update_monotonic_lsn(slot: &mut Option<u64>, lsn: u64) {
+    if lsn == 0 {
+        return;
+    }
+    *slot = Some(slot.map_or(lsn, |cur| cur.max(lsn)));
+}
+
+fn update_monotonic_time(slot: &mut Option<i64>, ts: Option<i64>) {
+    let Some(val) = ts else {
+        return;
+    };
+    *slot = Some(slot.map_or(val, |cur| cur.max(val)));
 }
 
 impl WalsenderRegistry {
@@ -81,13 +122,17 @@ impl WalsenderRegistry {
     }
 
     /// Register a walsender and return an RAII guard that removes it on drop.
-    pub fn register(&self, state: WalsenderState) -> WalsenderGuard {
+    pub fn register(&self, mut state: WalsenderState) -> WalsenderGuard {
         let pid = state.pid;
+        if state.state.is_empty() {
+            state.state = "startup".to_string();
+        }
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         self.inner
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(pid, state);
-        WalsenderGuard { registry: self.clone(), pid }
+            .insert(pid, WalsenderEntry { token, state });
+        WalsenderGuard { registry: self.clone(), pid, token }
     }
 
     pub fn unregister(&self, pid: SessionId) {
@@ -97,17 +142,38 @@ impl WalsenderRegistry {
             .remove(&pid);
     }
 
+    fn unregister_token(&self, pid: SessionId, token: u64) {
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.get(&pid).is_some_and(|e| e.token == token) {
+            map.remove(&pid);
+        }
+    }
+
     pub fn update_state(&self, pid: SessionId, state: impl Into<String>) {
         let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&pid) {
-            entry.state = state.into();
+            entry.state.state = state.into();
+        }
+    }
+
+    fn update_state_token(&self, pid: SessionId, token: u64, state: impl Into<String>) {
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&pid).filter(|e| e.token == token) {
+            entry.state.state = state.into();
         }
     }
 
     pub fn update_sent_lsn(&self, pid: SessionId, sent_lsn: u64) {
         let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&pid) {
-            entry.sent_lsn = Some(sent_lsn);
+            update_monotonic_lsn(&mut entry.state.sent_lsn, sent_lsn);
+        }
+    }
+
+    fn update_sent_lsn_token(&self, pid: SessionId, token: u64, sent_lsn: u64) {
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&pid).filter(|e| e.token == token) {
+            update_monotonic_lsn(&mut entry.state.sent_lsn, sent_lsn);
         }
     }
 
@@ -121,10 +187,28 @@ impl WalsenderRegistry {
     ) {
         let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = map.get_mut(&pid) {
-            entry.write_lsn = Some(write_lsn);
-            entry.flush_lsn = Some(flush_lsn);
-            entry.replay_lsn = Some(replay_lsn);
-            entry.reply_time = reply_time;
+            update_monotonic_lsn(&mut entry.state.write_lsn, write_lsn);
+            update_monotonic_lsn(&mut entry.state.flush_lsn, flush_lsn);
+            update_monotonic_lsn(&mut entry.state.replay_lsn, replay_lsn);
+            update_monotonic_time(&mut entry.state.reply_time, reply_time);
+        }
+    }
+
+    fn update_lsns_token(
+        &self,
+        pid: SessionId,
+        token: u64,
+        write_lsn: u64,
+        flush_lsn: u64,
+        replay_lsn: u64,
+        reply_time: Option<i64>,
+    ) {
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = map.get_mut(&pid).filter(|e| e.token == token) {
+            update_monotonic_lsn(&mut entry.state.write_lsn, write_lsn);
+            update_monotonic_lsn(&mut entry.state.flush_lsn, flush_lsn);
+            update_monotonic_lsn(&mut entry.state.replay_lsn, replay_lsn);
+            update_monotonic_time(&mut entry.state.reply_time, reply_time);
         }
     }
 
@@ -133,8 +217,8 @@ impl WalsenderRegistry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .filter(|w| w.branch == branch)
-            .cloned()
+            .filter(|e| e.state.branch == branch)
+            .map(|e| e.state.clone())
             .collect()
     }
 }

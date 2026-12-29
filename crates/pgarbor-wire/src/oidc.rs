@@ -411,7 +411,7 @@ fn config_error(msg: &'static str) -> PgError {
     PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg)
 }
 
-pub(crate) fn is_forbidden_kid_char(c: char) -> bool {
+pub fn is_forbidden_kid_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
