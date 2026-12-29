@@ -582,7 +582,7 @@ mod tests {
             if rest.contains("/blobs/uploads/") && method == "PUT" {
                 let d = query.split('&').find_map(|p| p.strip_prefix("digest=")).unwrap_or("");
                 st.blobs.insert(d.to_string(), body.to_vec());
-                return resp(s, "201 Created", &[], b"");
+                return resp(s, "201 Created", &[("Docker-Content-Digest", d)], b"");
             }
             if let Some((_, digest)) = rest.split_once("/blobs/") {
                 return match st.blobs.get(digest) {
@@ -592,7 +592,11 @@ mod tests {
                 };
             }
             if let Some((_, tag)) = rest.split_once("/manifests/") {
-                if method == "PUT" { st.manifests.insert(tag.to_string(), body.to_vec()); return resp(s, "201 Created", &[], b""); }
+                if method == "PUT" {
+                    let digest = format!("sha256:{}", pgarbor_repl::capsule::sha256_hex(body));
+                    st.manifests.insert(tag.to_string(), body.to_vec());
+                    return resp(s, "201 Created", &[("Docker-Content-Digest", &digest)], b"");
+                }
                 return match st.manifests.get(tag) {
                     Some(m) => resp(s, "200 OK", &[], if method == "HEAD" { &[] } else { m }),
                     None => resp(s, "404 Not Found", &[], b""),
