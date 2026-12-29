@@ -15,6 +15,11 @@ use crate::session::Session;
 /// The `ALTER SYSTEM` settings in force, shared by all sessions of a database.
 #[derive(Default)]
 pub(crate) struct ServerSettings {
+    /// Serializes full reload cycles (read `auto_conf`, validate, install) so concurrent reloads
+    /// cannot finish out of order and overwrite newer state with older state.
+    /// Lock order: `reload_lock` -> `loaded` -> `container.inner.wal` (`branches().auto_conf()`
+    /// runs before `loaded` is acquired). `reload_lock` is never acquired while holding `loaded`.
+    reload_lock: Mutex<()>,
     loaded: Mutex<Loaded>,
 }
 
@@ -26,6 +31,15 @@ pub(crate) struct Loaded {
 }
 
 impl ServerSettings {
+    /// Serialize a reload sequence across concurrent callers (with poison recovery).
+    pub(crate) fn with_reload_lock<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let _guard = self.reload_lock.lock().unwrap_or_else(|e| e.into_inner());
+        f()
+    }
+
     /// Install already-read settings atomically while holding the mutex across `f`.
     pub(crate) fn install_with<F, R>(&self, entries: Vec<(String, String)>, f: F) -> R
     where
@@ -158,5 +172,68 @@ mod tests {
         let loaded = settings.current();
         assert_eq!(loaded.generation, 1);
         assert_eq!(loaded.entries.as_slice(), &[("work_mem".into(), "8MB".into())]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn with_reload_lock_serializes_concurrent_callers_and_recovers_from_poison() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Barrier;
+        use std::thread;
+        use std::time::Duration;
+
+        let settings = Arc::new(ServerSettings::default());
+        let barrier = Arc::new(Barrier::new(2));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+        let saw_loaded_unlocked = Arc::new(AtomicBool::new(true));
+
+        let mut handles = Vec::new();
+        for mb in 1..=2u64 {
+            let settings = Arc::clone(&settings);
+            let barrier = Arc::clone(&barrier);
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let completed = Arc::clone(&completed);
+            let saw_loaded_unlocked = Arc::clone(&saw_loaded_unlocked);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                settings.with_reload_lock(|| {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    // `loaded` is not held on entry to `with_reload_lock`, so `install_with`
+                    // nests cleanly without deadlocking.
+                    if settings.loaded.try_lock().is_err() {
+                        saw_loaded_unlocked.store(false, Ordering::SeqCst);
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                    settings.install_with(vec![("work_mem".into(), format!("{mb}MB"))], || {});
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                });
+            }));
+        }
+        for h in handles {
+            h.join().expect("reload thread");
+        }
+        assert_eq!(completed.load(Ordering::SeqCst), 2);
+        assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+        assert!(saw_loaded_unlocked.load(Ordering::SeqCst));
+        assert_eq!(settings.current().generation, 2);
+
+        // Poison `reload_lock` and verify subsequent reloads still run cleanly.
+        let poisoned = Arc::clone(&settings);
+        let j = thread::spawn(move || {
+            poisoned.with_reload_lock(|| std::panic::resume_unwind(Box::new(())));
+        });
+        assert!(j.join().is_err());
+        assert!(settings.reload_lock.is_poisoned());
+        let val = settings.with_reload_lock(|| {
+            settings.install_with(vec![("work_mem".into(), "64MB".into())], || 42)
+        });
+        assert_eq!(val, 42);
+        assert_eq!(settings.current().generation, 3);
+        assert_eq!(settings.current().entries.as_slice(), &[("work_mem".into(), "64MB".into())]);
     }
 }
