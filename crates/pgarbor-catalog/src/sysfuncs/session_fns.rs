@@ -93,10 +93,12 @@ pub const NAMES: &[&str] = &[
     "pgarbor_current_branch",
     "pgarbor_branches",
     "pgarbor_create_branch",
+    "pgarbor_create_branch_at",
     "pgarbor_rename_branch",
     "pgarbor_delete_branch",
     "pgarbor_reset_branch",
     "pgarbor_reset_branch_to_snapshot",
+    "pgarbor_rewind_branch",
     "pgarbor_create_snapshot",
     "pgarbor_table_at",
 ];
@@ -152,8 +154,9 @@ fn host_inet(address: Option<&str>) -> Datum {
 pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {
     match proc.name {
         "pgarbor_current_branch" => Ok(ctx.session.current_branch()?.map_or(Datum::Null, Datum::text)),
-        "pgarbor_create_branch" | "pgarbor_rename_branch" | "pgarbor_delete_branch" | "pgarbor_reset_branch"
-        | "pgarbor_reset_branch_to_snapshot" | "pgarbor_create_snapshot" => branch_admin(ctx, proc.name, args),
+        "pgarbor_create_branch" | "pgarbor_create_branch_at" | "pgarbor_rename_branch" | "pgarbor_delete_branch"
+        | "pgarbor_reset_branch" | "pgarbor_reset_branch_to_snapshot" | "pgarbor_rewind_branch"
+        | "pgarbor_create_snapshot" => branch_admin(ctx, proc.name, args),
         "current_user" | "getpgusername" => role_name(ctx, ctx.env.current_user()),
         "session_user" => role_name(ctx, ctx.env.session_user()),
         // No authentication-method name is tracked (PG prints `scram-sha-256:alice`): NULL in v1.
@@ -248,8 +251,20 @@ fn branch_admin(ctx: &CatalogCallCtx, function: &str, args: &[Datum]) -> Result<
     let second = next();
     let (op, result) = match function {
         "pgarbor_create_branch" => (BranchOp::Create { name: name.clone(), from: second, snapshot: next() }, name),
+        "pgarbor_create_branch_at" => {
+            let second = second.ok_or_else(missing)?;
+            let (from, at) = match next() {
+                Some(at) => (Some(second), at),
+                None => (None, second),
+            };
+            (BranchOp::CreateAt { name: name.clone(), from, at }, name)
+        }
         "pgarbor_delete_branch" => (BranchOp::Delete { name: name.clone() }, name),
         "pgarbor_reset_branch" => (BranchOp::Reset { name: name.clone(), from: second, snapshot: None }, name),
+        "pgarbor_rewind_branch" => {
+            let at = second.ok_or_else(missing)?;
+            (BranchOp::Rewind { name: name.clone(), at, undo_name: next() }, name)
+        }
         other => {
             let second = second.ok_or_else(missing)?;
             match other {

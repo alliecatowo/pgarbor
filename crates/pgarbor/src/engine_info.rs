@@ -26,15 +26,13 @@ use pgarbor_types::array::Array;
 use pgarbor_types::numeric::Numeric;
 use pgarbor_types::{oids, Datum};
 use pgarbor_catalog::session::{ActivityRow, BranchOp, CopyProgressRow, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, PreparedXactRow};
-use pgarbor_common::{Oid, PgError, Result, SqlState};
-use pgarbor_branches::{BranchRef, ResetTarget};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
 use pgarbor_exec::context::{PlAnalysis, PlSearchPath, PlSqlCachedPlan, PlStatementKey, SessionPrepared};
 use pgarbor_exec::EngineServices;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use crate::bootstrap::read_catalog;
 use crate::database::Database;
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::invalidation;
@@ -225,28 +223,10 @@ impl SessionServices<'_> {
     }
 
 
-    /// The parent of branch `name`, while that parent still exists.
-    fn parent_branch(&self, name: &str) -> Result<Option<String>> {
-        let branches = self.db.list_branches(false)?;
-        let parent = branches.iter().find(|b| b.name == name).and_then(|b| b.parent.clone());
-        Ok(parent.filter(|parent| branches.iter().any(|b| b.name == *parent)))
-    }
-
     /// `role` must be superuser, or own this database, in the catalog of `branch`.
+    #[cfg(test)]
     fn require_branch_admin(&self, branch: &str, role: &str) -> Result<()> {
-        let (_, catalog) = read_catalog(self.db, branch)?;
-        let allowed = match (catalog.role_by_name(role), catalog.database_by_name(&self.database_name)) {
-            (Some(role), _) if role.superuser => true,
-            (Some(role), Some(database)) => {
-                RoleGraph::build(&catalog, database.oid)?.has_privs_of_role(role.oid, database.owner)?
-            }
-            _ => false,
-        };
-        if allowed {
-            return Ok(());
-        }
-        Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied for branch \"{branch}\""))
-            .with_detail("Only superusers and the database owner of a branch may change or copy it."))
+        crate::branches::require_branch_admin(self.db, &self.database_name, branch, role)
     }
 }
 
@@ -544,83 +524,7 @@ impl EngineServices for SessionServices<'_> {
         crate::table_at::read(self.db, settings, &current, self.shared, read)
     }
     fn branch_admin(&self, op: BranchOp, role: &str) -> Result<()> {
-        let what = match &op {
-            BranchOp::Create { .. } => "CREATE BRANCH",
-            BranchOp::Rename { .. } => "RENAME BRANCH",
-            BranchOp::Delete { .. } => "DELETE BRANCH",
-            BranchOp::Reset { .. } => "RESET BRANCH",
-            BranchOp::Snapshot { .. } => "CREATE SNAPSHOT",
-        };
-        // None of these can be rolled back.
-        if self.in_block {
-            return Err(PgError::new(
-                SqlState::ACTIVE_SQL_TRANSACTION,
-                format!("{what} cannot run inside a transaction block"),
-            ));
-        }
-        if self.read_only {
-            return Err(PgError::new(
-                SqlState::READ_ONLY_SQL_TRANSACTION,
-                format!("cannot execute {what} in a read-only transaction"),
-            ));
-        }
-        let current = || self.current_branch()?.ok_or_else(|| PgError::internal("the session's branch is gone"));
-        // Deleting or resetting the branch underneath this session would take its data away.
-        let not_own = |name: &str, verb: &str| -> Result<()> {
-            if current()? == name {
-                return Err(PgError::new(SqlState::OBJECT_IN_USE, format!("cannot {verb} the current branch \"{name}\""))
-                    .with_hint("Connect to another branch first."));
-            }
-            Ok(())
-        };
-        // Roles are per branch: rights in this one say nothing about another.
-        let touched = match &op {
-            BranchOp::Create { from: Some(from), .. } => vec![from.clone()],
-            BranchOp::Create { from: None, .. } => Vec::new(),
-            BranchOp::Rename { name, .. } | BranchOp::Delete { name } => vec![name.clone()],
-            BranchOp::Snapshot { branch, .. } => vec![branch.clone()],
-            BranchOp::Reset { name, from, snapshot } => {
-                let source = match (from, snapshot) {
-                    (_, Some(_)) => None,
-                    (Some(from), None) => Some(from.clone()),
-                    (None, None) => self.parent_branch(name)?,
-                };
-                std::iter::once(name.clone()).chain(source).collect()
-            }
-        };
-        for branch in touched {
-            self.require_branch_admin(&branch, role)?;
-        }
-        match op {
-            BranchOp::Create { name, from, snapshot } => {
-                let from = match from {
-                    Some(from) => from,
-                    None => current()?,
-                };
-                match snapshot {
-                    Some(label) => self.db.create_branch_from_snapshot(&name, &from, &label)?,
-                    None => self.db.create_branch(&name, &from)?,
-                };
-            }
-            BranchOp::Rename { name, new_name } => {
-                self.db.rename_branch(&name, &new_name)?;
-            }
-            BranchOp::Delete { name } => {
-                not_own(&name, "delete")?;
-                self.db.delete_branch(&name, false)?;
-            }
-            BranchOp::Reset { name, from, snapshot } => {
-                not_own(&name, "reset")?;
-                let target = match (from, snapshot) {
-                    (_, Some(label)) => ResetTarget::Snapshot(label),
-                    (Some(from), None) => ResetTarget::Branch(BranchRef::name(&from)),
-                    (None, None) => ResetTarget::Parent,
-                };
-                self.db.reset_branch(&name, target, false)?;
-            }
-            BranchOp::Snapshot { branch, label } => self.db.create_snapshot(&branch, &label)?,
-        }
-        Ok(())
+        self.db.exec_branch_op(op, role, &self.database_name, self.shared.branch, self.in_block, self.read_only)
     }
     fn cursors(&self) -> Result<Vec<CursorRow>> {
         let mut rows = pgarbor_exec::cursors::listed(self.session_key());
@@ -763,6 +667,7 @@ impl EngineServices for SessionServices<'_> {
 mod tests {
     use super::*;
     use crate::types::SessionOptions;
+    use pgarbor_common::SqlState;
 
     #[test]
     fn unix_ms_maps_to_pg_epoch() {
