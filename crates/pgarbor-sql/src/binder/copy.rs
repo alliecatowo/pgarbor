@@ -286,7 +286,7 @@ fn bind_where(b: &mut Binder, e: &Expr, table: &TargetTable) -> Result<BoundExpr
         )
         .with_detail(format!("Column \"{}\" is a generated column.", c.name)));
     }
-    if used.iter().any(|a| *a < 0) {
+    if used.iter().any(|a| *a < 0 && *a != super::scope::TABLEOID_ATTNUM) {
         return Err(PgError::unimplemented("SQL-42", "system columns in COPY FROM WHERE conditions"));
     }
     Ok(bound)
@@ -1067,5 +1067,46 @@ mod tests {
         let e = resolve_forces(&specs, Some("t"), &[1], &r).expect_err("b is not copied");
         assert_eq!(e.message, "FORCE_QUOTE column \"b\" not referenced by COPY");
         assert_eq!(resolve_forces(&specs, Some("t"), &[1, 2], &r).expect("copied").quote, vec![2]);
+    }
+
+    #[test]
+    fn copy_where_allows_tableoid_but_rejects_other_system_columns() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use pgarbor_catalog::model::{Persistence, RelKind};
+        use pgarbor_catalog::testing;
+        use pgarbor_types::context::IoConfig;
+        use pgarbor_types::TypeId;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (_oid, env) = testing::run(&mut kv, &env, |txn| {
+            let spec = CreateTableSpec {
+                namespace: pgarbor_catalog::builtin::PUBLIC_NAMESPACE,
+                name: "copy_sys_t".to_string(),
+                owner: 10,
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+                constraints: Vec::new(),
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: Default::default(),
+            };
+            txn.create_table(&spec).map(|_| ())
+        })?;
+        let ctx = crate::binder::BindContext {
+            env: &env,
+            session: crate::binder::BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let bound = crate::bind(&crate::parse_one("COPY copy_sys_t FROM STDIN WHERE tableoid = 1234")?, &ctx)?;
+        assert!(matches!(bound.statement, crate::ir::BoundStatement::Copy(_)));
+        let err = crate::bind(&crate::parse_one("COPY copy_sys_t FROM STDIN WHERE ctid = '(0,1)'")?, &ctx)
+            .expect_err("ctid still unimplemented");
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        Ok(())
     }
 }

@@ -371,29 +371,12 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
     }
 
     // PG `ParseFuncOrColumn`: pack trailing VARIADIC arguments into one ArrayExpr (except VARIADIC "any").
-    let mut packed = false;
-    if resolved.nvariadic > 0 && !ordered_set {
-        let fixed = agg_out
-            .len()
-            .checked_sub(resolved.nvariadic)
-            .ok_or_else(|| PgError::internal("aggregate call: variadic argument count mismatch"))?;
-        let elements = agg_out.split_off(fixed);
-        let elem = resolved.coerce_to[fixed];
-        let arr = pgarbor_types::registry::array_type_of(b.env, elem).ok_or_else(|| {
-            at(
-                PgError::new(
-                    SqlState::UNDEFINED_OBJECT,
-                    format!("could not find array type for data type {}", b.type_name(TypeId::of(elem))),
-                ),
-                pos,
-            )
-        })?;
-        agg_out.push(BoundExpr::new(
-            ExprKind::Array(Box::new(crate::ir::ArrayExpr { elements, elem_type: elem, multidims: false })),
-            TypeId::of(arr),
-        ));
-        packed = true;
-    }
+    let packed = if resolved.nvariadic > 0 && !ordered_set {
+        pack_variadic_agg_args(b, &mut agg_out, resolved, pos, "aggregate call")?;
+        true
+    } else {
+        false
+    };
 
     // Level and nesting (PG `check_agg_arguments`).
     let mut scan = LevelScan::default();
@@ -605,21 +588,28 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
         ));
     }
 
+    let variadic_kw = super::expr_func::variadic_call(f, pos)?;
     // Grouped aggregates in these arguments are evaluated before the window call.
     let mut arg_exprs = Vec::with_capacity(args.len());
     let mut ret = resolved.ret;
+    let mut packed = false;
     if !is_agg && resolved.oid >= FIRST_NORMAL_OID {
         // A declared window function takes named arguments and defaults as any function does.
         let name = bare_name(&f.name);
-        let call = super::expr_func::build_call(b, resolved, &name, args.to_vec(), false, false, pos, ec)?;
+        let call = super::expr_func::build_call(b, resolved, &name, args.to_vec(), variadic_kw, false, pos, ec)?;
         ret = call.ty;
         let ExprKind::FuncCall(call) = call.kind else {
             return Err(PgError::internal("a declared window function did not bind as a call"));
         };
+        packed = call.variadic;
         arg_exprs = call.args;
     } else {
         for (i, a) in args.iter().enumerate() {
             arg_exprs.push(coerce_arg(b, resolved, i, a)?);
+        }
+        if is_agg && resolved.nvariadic > 0 {
+            pack_variadic_agg_args(b, &mut arg_exprs, resolved, pos, "window aggregate call")?;
+            packed = true;
         }
     }
     let filter = if is_agg {
@@ -644,12 +634,42 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
         is_agg,
         star: is_agg && is_star_call(f),
         distinct: false,
-        variadic: false,
+        variadic: variadic_kw || packed,
         filter: filter.map(Box::new),
         ignore_nulls: ignores,
         window,
     };
     Ok(BoundExpr::new(ExprKind::WindowFunc(Box::new(wf)), ret))
+}
+
+/// Pack trailing VARIADIC arguments of an aggregate or window-aggregate call into one `ArrayExpr`.
+fn pack_variadic_agg_args(
+    b: &Binder,
+    args: &mut Vec<BoundExpr>,
+    resolved: &ResolvedFunc,
+    pos: Option<u32>,
+    label: &str,
+) -> Result<()> {
+    let fixed = args
+        .len()
+        .checked_sub(resolved.nvariadic)
+        .ok_or_else(|| PgError::internal(format!("{label}: variadic argument count mismatch")))?;
+    let elements = args.split_off(fixed);
+    let elem = resolved.coerce_to[fixed];
+    let arr = pgarbor_types::registry::array_type_of(b.env, elem).ok_or_else(|| {
+        at(
+            PgError::new(
+                SqlState::UNDEFINED_OBJECT,
+                format!("could not find array type for data type {}", b.type_name(TypeId::of(elem))),
+            ),
+            pos,
+        )
+    })?;
+    args.push(BoundExpr::new(
+        ExprKind::Array(Box::new(crate::ir::ArrayExpr { elements, elem_type: elem, multidims: false })),
+        TypeId::of(arr),
+    ));
+    Ok(())
 }
 
 /// `GROUPING(args)` (module docs).
@@ -1414,6 +1434,33 @@ mod tests {
         .err()
         .expect("mismatched hypothetical args must fail");
         assert_eq!(err.sqlstate, SqlState::UNDEFINED_FUNCTION);
+
+        // Variadic aggregate called as a window function (packed and explicit VARIADIC) + deparse round-trip.
+        for (sql, expected_expr) in [
+            ("SELECT least_agg(1::int8, 2::int8) OVER ()", "least_agg(VARIADIC ARRAY[(1)::bigint, (2)::bigint]) OVER ()"),
+            ("SELECT least_agg(VARIADIC ARRAY[1::int8, 2::int8]) OVER ()", "least_agg(VARIADIC ARRAY[(1)::bigint, (2)::bigint]) OVER ()"),
+        ] {
+            let BoundStatement::Query(q) = crate::bind(&crate::parse_one(sql)?, &ctx)?.statement else {
+                panic!("expected query for {sql}");
+            };
+            let QueryBody::Select(sel) = &q.body else { panic!("expected select for {sql}") };
+            let ExprKind::WindowFunc(wf) = &sel.target_list[0].expr.kind else {
+                panic!("expected window func for {sql}");
+            };
+            assert!(wf.is_agg, "{sql}");
+            assert!(wf.variadic, "{sql}");
+            assert_eq!(wf.args.len(), 1, "{sql}");
+            assert!(matches!(wf.args[0].kind, ExprKind::Array(_)), "{sql}");
+            assert_eq!(sel.target_list[0].expr.ty.oid, oids::INT8, "{sql}");
+            let deparsed = crate::deparse::query::deparse_viewdef(
+                &env,
+                &q,
+                &[],
+                crate::deparse::DeparseOptions::default(),
+                &pgarbor_types::context::IoConfig::default(),
+            )?;
+            assert!(deparsed.contains(expected_expr), "expected {expected_expr:?} in {deparsed:?}");
+        }
         Ok(())
     }
 }

@@ -1426,7 +1426,7 @@ fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, json: Option<(JsonAgg, &BoundEx
     let json = json.map(|(json, _)| json);
     match json {
         Some(json) => out.push_str(if json.object { "JSON_OBJECTAGG" } else { "JSON_ARRAYAGG" }),
-        None => out.push_str(&function_display_name(ctx, w.func, &w.name, &w.args, false)?),
+        None => out.push_str(&function_display_name(ctx, w.func, &w.name, &w.args, w.variadic)?),
     }
     out.push('(');
     if w.star {
@@ -1441,7 +1441,7 @@ fn window_expr(ctx: &DeparseCtx, w: &WindowFunc, json: Option<(JsonAgg, &BoundEx
                 out.push_str(" : ");
                 expr(ctx, value, out)?;
             }
-            _ => push_args(ctx, &w.args, false, out)?,
+            _ => push_args(ctx, &w.args, w.variadic, out)?,
         }
     }
     if let Some(json) = json {
@@ -2000,5 +2000,42 @@ mod tests {
         let non_explain_ctx = DeparseCtx { env: &env, catalog: &env, namer: &namer_flip, opts: DeparseOptions::default(), io: &io };
         assert_eq!(deparse_expr(&non_explain_ctx, &coerce)?, "q1");
         Ok(())
+    }
+
+    #[test]
+    fn window_func_deparses_variadic_keyword() -> Result<()> {
+        with_ctx(&["arr"], |ctx| {
+            let wf = |variadic: bool| {
+                BoundExpr::new(
+                    ExprKind::WindowFunc(Box::new(WindowFunc {
+                        func: 2147,
+                        name: "my_var_win".to_string(),
+                        args: vec![BoundExpr::column(0, 1, 1, TypeId::new(1007, -1))],
+                        is_agg: false,
+                        star: false,
+                        distinct: false,
+                        variadic,
+                        filter: None,
+                        ignore_nulls: false,
+                        window: 0,
+                    })),
+                    TypeId::INT4,
+                )
+            };
+            // Provide a namer entry for window 0 via query deparse fallback: `window_call` returns the full text,
+            // so exercise `push_args` directly via `window_expr` only when a window slot exists; here verify
+            // `push_args` with `variadic = true` and `false` plus the flag wiring on `WindowFunc`.
+            let mut out_var = String::new();
+            let mut out_plain = String::new();
+            push_args(ctx, &[BoundExpr::column(0, 1, 1, TypeId::new(1007, -1))], true, &mut out_var)?;
+            push_args(ctx, &[BoundExpr::column(0, 1, 1, TypeId::new(1007, -1))], false, &mut out_plain)?;
+            assert_eq!(out_var, "VARIADIC arr");
+            assert_eq!(out_plain, "arr");
+            let w_var = wf(true);
+            let w_plain = wf(false);
+            assert!(matches!(&w_var.kind, ExprKind::WindowFunc(w) if w.variadic));
+            assert!(matches!(&w_plain.kind, ExprKind::WindowFunc(w) if !w.variadic));
+            Ok(())
+        })
     }
 }
