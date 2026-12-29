@@ -7,14 +7,16 @@
 //! | `b"B"` + branch_id (16 raw bytes) | `BranchRecord` (record.rs binary format) | this crate |
 //! | `b"N"` + name (UTF-8 bytes, no terminator) | branch_id (16 raw bytes) | this crate |
 //! | `b"M"` + meta name (ASCII) | metadata value (meta.rs) | this crate |
+//! | `b"H"` + branch_id (16 raw bytes) + commit_seq (8 BE bytes) | `HistoryEntry` (history.rs binary format) | this crate |
 //!
 //! Only ACTIVE branches have an `N` entry; deleted (tombstoned) branches keep their `B` record.
 //! Any other first byte is reserved: readers ignore it, `doctor` reports it as a warning.
-use pgarbor_common::BranchId;
+use pgarbor_common::{BranchId, CommitSeq};
 
 pub const BRANCH_PREFIX: u8 = b'B';
 pub const NAME_PREFIX: u8 = b'N';
 pub const META_PREFIX: u8 = b'M';
+pub const HISTORY_PREFIX: u8 = b'H';
 
 /// `B` + id.
 pub fn branch_key(id: &BranchId) -> Vec<u8> {
@@ -46,7 +48,8 @@ pub enum DirKey {
     Branch(BranchId),
     Name(String),
     Meta(String),
-    /// Malformed `B` key (wrong length) or non-UTF-8 `N`/`M` key, or an unknown prefix.
+    History(BranchId, CommitSeq),
+    /// Malformed `B`/`H` key (wrong length) or non-UTF-8 `N`/`M` key, or an unknown prefix.
     Unknown,
 }
 
@@ -65,6 +68,12 @@ pub fn classify(key: &[u8]) -> DirKey {
             Ok(s) => DirKey::Meta(s.to_string()),
             Err(_) => DirKey::Unknown,
         },
+        Some((&HISTORY_PREFIX, rest)) if rest.len() == 24 => {
+            match (<[u8; 16]>::try_from(&rest[..16]), <[u8; 8]>::try_from(&rest[16..24])) {
+                (Ok(b), Ok(s)) => DirKey::History(BranchId(b), CommitSeq(u64::from_be_bytes(s))),
+                _ => DirKey::Unknown,
+            }
+        }
         _ => DirKey::Unknown,
     }
 }
@@ -83,6 +92,11 @@ mod tests {
         assert_eq!(classify(&branch_key(&id)), DirKey::Branch(id));
         assert_eq!(classify(&name_key("main")), DirKey::Name("main".into()));
         assert_eq!(classify(&meta_key("format")), DirKey::Meta("format".into()));
+        let mut hkey = vec![HISTORY_PREFIX];
+        hkey.extend_from_slice(&id.0);
+        hkey.extend_from_slice(&42u64.to_be_bytes());
+        assert_eq!(classify(&hkey), DirKey::History(id, CommitSeq(42)));
+        assert_eq!(classify(b"Hshort"), DirKey::Unknown);
         assert_eq!(classify(b"Bshort"), DirKey::Unknown);
         assert_eq!(classify(b"Zx"), DirKey::Unknown);
         assert!(branch_key(&id) < meta_key("a") && meta_key("z") < name_key("a"));

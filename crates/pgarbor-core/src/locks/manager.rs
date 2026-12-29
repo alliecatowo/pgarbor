@@ -1364,6 +1364,14 @@ impl LockManager {
             if !held {
                 let own = LockScope::Transaction { txn, subxact: SubXactId::TOP };
                 self.add_grant_in(s, &mut st, &tag, holder.id, own, LockMode::Exclusive);
+                // Re-check after `add_grant_in` (which calls `mark_held_shard`) while still holding
+                // `shards[s]`: if the holder ended concurrently, `release_txn` may already have
+                // scanned `held_shards` without seeing `s`. Release our synthesized grant so the
+                // waiter cannot hang forever and the grant cannot leak.
+                if holder.running_transaction() != Some(txn) {
+                    self.release_one_in(s, &mut st, holder.id, own, &tag, LockMode::Exclusive);
+                    return Ok(());
+                }
             }
         }
         self.acquire(session, scope, &tag, LockMode::Share, WaitPolicy::Block, limits)?;
@@ -2420,5 +2428,31 @@ mod tests {
         assert!(!mgr.has_other_key_locks_with_prefixes(SessionId(2), br, 5, &[&other_pfx]));
         assert!(!mgr.has_other_key_locks_with_prefixes(SessionId(2), br, 6, &[&pfx]));
         assert!(!mgr.has_other_key_locks_with_prefixes(SessionId(2), BranchId([2; 16]), 5, &[&pfx]));
+    }
+
+    #[test]
+    fn wait_for_transaction_race_leaves_no_leaked_grant() {
+        let mgr = Arc::new(LockManager::default());
+        let br = BranchId([9; 16]);
+        let holder = SessionShared::detached(SessionId(1), br, "main", 5);
+        let waiter = SessionShared::detached(SessionId(2), br, "main", 5);
+        let limits = WaitLimits {
+            lock_timeout_ms: 2000,
+            ..WaitLimits::default()
+        };
+        for i in 1..=200u64 {
+            let txn = TxnId(i);
+            *holder.running() = Some(crate::session::Running { txn, snapshot: None, cursors: Default::default() });
+            let m = Arc::clone(&mgr);
+            let h = Arc::clone(&holder);
+            let t = std::thread::spawn(move || {
+                std::thread::yield_now();
+                *h.running() = None;
+                m.release_txn(h.id, txn).unwrap();
+            });
+            mgr.wait_for_transaction(&waiter, txn_scope(1000 + i, 0), &holder, txn, &limits).unwrap();
+            t.join().unwrap();
+            assert!(mgr.snapshot().unwrap().is_empty(), "leaked lock on iteration {i}");
+        }
     }
 }

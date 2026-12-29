@@ -276,7 +276,7 @@ impl Txn {
         //    releasing locks.
         if let Some(mut guard) = entries.take() {
             if !pending.is_empty() {
-                SequenceStore::clear_pending(&mut guard, &self.branch, self.database, &pending);
+                engine.sequences().clear_pending(&mut guard, &self.branch, self.database, &pending);
             }
             if copies {
                 SequenceStore::forget_entries(&mut guard, &self.branch);

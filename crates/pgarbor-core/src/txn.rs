@@ -1841,12 +1841,29 @@ impl Txn {
         Ok(())
     }
 
+    /// Clear unused session CACHE entries for any sequence modified in this transaction (so an
+    /// aborted `ALTER SEQUENCE ... RESTART` cannot leave its uncommitted cached values behind).
+    fn clear_modified_sequence_cache(&self) {
+        let relids = crate::commit::sequence_relids(self.overlay.as_map().keys());
+        if relids.is_empty() {
+            return;
+        }
+        let mut seqs = self.session.sequences.lock().unwrap_or_else(|e| e.into_inner());
+        for relid in relids {
+            let skey = (self.database, relid);
+            seqs.cached.remove(&skey);
+            seqs.cached_at.remove(&skey);
+        }
+    }
+
     /// ROLLBACK (also of a Failed txn, and the implicit rollback of a failed implicit txn):
     /// `release_all()`, mark finished, session activity `xact_start_us = None`, `txn = None`,
-    /// `backend_xid = None`. Sequence state is not touched (non-transactional).
+    /// `backend_xid = None`. Sequence state is not touched (non-transactional), except clearing
+    /// cached values populated from sequences modified inside this aborted transaction.
     pub fn rollback(mut self) -> Result<()> {
         crate::ssi::finish_txn(&self, false);
         self.record_rolled_back();
+        self.clear_modified_sequence_cache();
         let res = self.release_all();
         self.session.update_activity(|a| {
             a.xact_start_us = None;
@@ -1941,7 +1958,15 @@ impl Drop for Txn {
         if !self.finished && self.prepared_gid.is_none() {
             crate::ssi::finish_txn(&*self, false);
             self.record_rolled_back();
+            self.clear_modified_sequence_cache();
             let _ = self.release_all();
+            self.session.update_activity(|a| {
+                a.xact_start_us = None;
+                a.txn = None;
+                a.backend_xid = None;
+                a.xid_commit_seq = None;
+                a.wait = None;
+            });
         }
     }
 }

@@ -210,6 +210,7 @@ pub fn delete(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef, opts: &Del
         rec.snapshots.clear();
         rec.extra_databases.clear();
         rec.fork = None;
+        directory::delete_branch_history(dir, &rec.id)?;
     }
     precheck(&rec)?;
     directory::remove_name(dir, &name)?;
@@ -283,6 +284,7 @@ pub fn purge_deleted(dir: &mut dyn KvWrite, ctx: &OpCtx, filter: &PurgeFilter) -
     ids.dedup();
     for id in &ids {
         dir.delete(&keys::branch_key(id))?;
+        directory::delete_branch_history(dir, id)?;
     }
     Ok(ids)
 }

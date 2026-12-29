@@ -208,19 +208,19 @@ pub fn validate_slot_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Return the PIDs of other sessions on `(branch, database)` that hold an active write XID.
+/// Return the PIDs of other sessions (including prepared-transaction stand-ins) on
+/// `(branch, database)` that hold an active write XID.
 fn inflight_writers(engine: &Engine, branch: BranchId, database: Oid, caller: SessionId) -> Vec<SessionId> {
-    let sessions = engine.sessions().sessions.read().unwrap_or_else(PoisonError::into_inner);
     let mut active = Vec::new();
-    for session in sessions.values() {
+    engine.for_each_transaction_session(|session| {
         if session.id == caller || session.branch != branch || session.database_oid != database {
-            continue;
+            return;
         }
         let activity = session.activity.lock().unwrap_or_else(PoisonError::into_inner);
         if activity.backend_xid.is_some() {
             active.push(session.id);
         }
-    }
+    });
     active
 }
 
@@ -403,9 +403,14 @@ impl LogicalSlotManager {
             )?;
             txn.begin_statement()?;
             let exported_id = txn.export_snapshot()?;
-            let head = engine.branch_head(&branch, database)?;
-            let seq = head.snapshot.commit_seq();
-            let generation = head.record.generation;
+            // Derive consistent_point_lsn from the exact exported snapshot S1 so commits in
+            // (S1, S2] are never skipped between snapshot export and slot creation.
+            let seq = txn
+                .snapshot
+                .as_ref()
+                .map(|s| s.commit_seq)
+                .ok_or_else(|| PgError::internal("exported snapshot missing commit_seq"))?;
+            let generation = txn.generation;
             snapshot_name = Some(exported_id);
             snapshot_owner = Some(txn);
             (seq, generation)
