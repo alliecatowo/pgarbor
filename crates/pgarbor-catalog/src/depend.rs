@@ -1232,6 +1232,7 @@ mod derive_tests {
                 owned_by: Some((T, 1)),
                 identity: false,
                 acl: None,
+                column_acls: Default::default(),
             },
         );
         let mut pk = constraint(CON, "t_pkey", ConstraintKind::PrimaryKey, vec![1]);

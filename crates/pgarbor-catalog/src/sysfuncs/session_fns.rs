@@ -29,10 +29,10 @@ use std::net::IpAddr;
 use super::CatalogCallCtx;
 use crate::ddl::contrib::CONTROLS;
 use crate::acl::RoleGraph;
-use crate::vrel::runtime::{may_read_stats, HIDDEN_QUERY, PRIVATE_ACTIVITY};
+use crate::vrel::runtime::{has_read_all_stats, may_read_stats, HIDDEN_QUERY, PRIVATE_ACTIVITY};
 use crate::session::{
     ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow,
-    ReplicationSlotRow, SessionInfo, SettingRow,
+    ReplicationSlotRow, SessionInfo, SettingRow, StatReplicationRow,
 };
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
@@ -71,6 +71,7 @@ pub const NAMES: &[&str] = &[
     "pg_conf_load_time",
     "pg_show_all_settings",
     "pg_stat_get_activity",
+    "pg_stat_get_wal_senders",
     "pg_lock_status",
     "pg_cursor",
     "pg_prepared_statement",
@@ -109,6 +110,7 @@ pub const NAMES: &[&str] = &[
 pub const SET_NAMES: &[&str] = &[
     "pg_show_all_settings",
     "pg_stat_get_activity",
+    "pg_stat_get_wal_senders",
     "pg_lock_status",
     "pg_cursor",
     "pg_prepared_statement",
@@ -134,7 +136,7 @@ pub const SET_NAMES: &[&str] = &[
 /// Scalar dispatch on `proc.name`.
 // CONTRACT
 /// A session address as the `inet` PG returns for it: one host, all address bits.
-fn host_inet(address: Option<&str>) -> Datum {
+pub(crate) fn host_inet(address: Option<&str>) -> Datum {
     let Some(ip) = address.and_then(|a| a.parse::<IpAddr>().ok()) else {
         return Datum::Null;
     };
@@ -290,6 +292,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
     match proc.name {
         "pg_show_all_settings" => Ok(ctx.session.settings()?.into_iter().map(setting_record).collect()),
         "pg_stat_get_activity" => activity_records(ctx, proc, arg_int4(args, 0)?),
+        "pg_stat_get_wal_senders" => wal_sender_records(ctx),
         "pg_lock_status" => Ok(ctx.session.locks()?.iter().map(lock_record).collect()),
         "pg_cursor" => Ok(ctx.session.cursors()?.into_iter().map(cursor_record).collect()),
         "pgarbor_table_at" => open_table_at(ctx, args)?.collect(),
@@ -410,6 +413,41 @@ fn setting_record(s: SettingRow) -> Datum {
         opt_text(s.sourcefile),
         opt_i32(s.sourceline),
         Datum::Bool(s.pending_restart),
+    ])
+}
+
+fn opt_interval(v: Option<i64>) -> Datum {
+    v.map_or(Datum::Null, |micros| Datum::Interval(Interval { months: 0, days: 0, micros }))
+}
+
+fn wal_sender_records(ctx: &CatalogCallCtx) -> Result<Vec<Datum>> {
+    let senders = ctx.session.stat_replication()?;
+    if senders.is_empty() {
+        return Ok(Vec::new());
+    }
+    let read_all = has_read_all_stats(ctx.env.snapshot(), ctx.env.database(), ctx.env.current_user())?;
+    Ok(senders.into_iter().map(|s| wal_sender_record(s, read_all)).collect())
+}
+
+fn wal_sender_record(s: StatReplicationRow, read_all: bool) -> Datum {
+    if !read_all {
+        let mut fields = vec![Datum::Int4(s.pid)];
+        fields.resize(12, Datum::Null);
+        return Datum::record(fields);
+    }
+    Datum::record(vec![
+        Datum::Int4(s.pid),
+        Datum::Text(s.state),
+        opt_i64(s.sent_lsn.map(|v| v as i64)),
+        opt_i64(s.write_lsn.map(|v| v as i64)),
+        opt_i64(s.flush_lsn.map(|v| v as i64)),
+        opt_i64(s.replay_lsn.map(|v| v as i64)),
+        opt_interval(s.write_lag),
+        opt_interval(s.flush_lag),
+        opt_interval(s.replay_lag),
+        Datum::Int4(s.sync_priority),
+        Datum::Text(s.sync_state),
+        opt_ts(s.reply_time),
     ])
 }
 
@@ -636,9 +674,13 @@ mod tests {
         pid: i32,
         settings: Vec<SettingRow>,
         activity: Vec<ActivityRow>,
+        stat_replication: Vec<StatReplicationRow>,
     }
 
     impl SessionInfo for TestSession {
+        fn stat_replication(&self) -> Result<Vec<StatReplicationRow>> {
+            Ok(self.stat_replication.clone())
+        }
         fn settings(&self) -> Result<Vec<SettingRow>> {
             Ok(self.settings.clone())
         }
@@ -795,6 +837,64 @@ mod tests {
         let we = call_set(&c, proc_named("pg_get_wait_events"), &[])?;
         assert!(!we.is_empty());
         assert!(we.iter().all(|r| matches!(r, Datum::Record(f) if f.len() == 3 && f.iter().all(|d| d.as_str().is_some()))));
+        Ok(())
+    }
+
+    #[test]
+    fn stat_get_wal_senders_empty_and_populated_12_columns() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let io = IoConfig::default();
+        let p = proc_named("pg_stat_get_wal_senders");
+        assert_eq!(p.out_columns().len(), 12);
+
+        let empty = TestSession::default();
+        assert!(call_set(&ctx(&env, &empty, &io), p, &[])?.is_empty());
+
+        let populated = TestSession {
+            stat_replication: vec![StatReplicationRow {
+                pid: 77,
+                usesysid: Some(10),
+                usename: Some("postgres".into()),
+                application_name: "r1".into(),
+                client_addr: None,
+                client_hostname: None,
+                client_port: None,
+                backend_start: 10,
+                backend_xmin: None,
+                state: "streaming".into(),
+                sent_lsn: Some(64),
+                write_lsn: Some(48),
+                flush_lsn: Some(32),
+                replay_lsn: Some(16),
+                write_lag: Some(100),
+                flush_lag: Some(200),
+                replay_lag: None,
+                sync_priority: 2,
+                sync_state: "potential".into(),
+                reply_time: Some(500),
+            }],
+            ..Default::default()
+        };
+        let rows = call_set(&ctx(&env, &populated, &io), p, &[])?;
+        assert_eq!(rows.len(), 1);
+        match &rows[0] {
+            Datum::Record(f) => {
+                assert_eq!(f.len(), 12);
+                assert!(matches!(f[0], Datum::Int4(77)));
+                assert!(matches!(f[1].as_str(), Some("streaming")));
+                assert!(matches!(f[2], Datum::Int8(64)));
+                assert!(matches!(f[3], Datum::Int8(48)));
+                assert!(matches!(f[4], Datum::Int8(32)));
+                assert!(matches!(f[5], Datum::Int8(16)));
+                assert!(matches!(f[6], Datum::Interval(iv) if iv.micros == 100));
+                assert!(matches!(f[7], Datum::Interval(iv) if iv.micros == 200));
+                assert!(matches!(f[8], Datum::Null));
+                assert!(matches!(f[9], Datum::Int4(2)));
+                assert!(matches!(f[10].as_str(), Some("potential")));
+                assert!(matches!(f[11], Datum::TimestampTz(500)));
+            }
+            _ => panic!("pg_stat_get_wal_senders must emit records"),
+        }
         Ok(())
     }
 }

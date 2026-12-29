@@ -6,7 +6,7 @@ use crate::ddl_driver::{parallel_allowed, run_ddl, with_parallel_ddl};
 use crate::ddl_followup::run_followups;
 use crate::ddl_drop::truncate_storage;
 use pgarbor_catalog::ddl::spec::OnCommitAction;
-use pgarbor_catalog::model::{ObjClass, ObjectAddress, Persistence, TypeDef};
+use pgarbor_catalog::model::{ObjClass, ObjectAddress, Persistence, RelKind, TypeDef};
 use pgarbor_catalog::snapshot::CatalogSnapshot;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -131,9 +131,12 @@ pub fn on_commit(cx: &mut ExecContext) -> Result<()> {
         // does not upgrade `cat:version` from ForShare to ForUpdate and deadlock concurrent tests.
         let parallel = parallel_allowed(cx)
             && dropped.iter().all(|a| {
-                snap.foreign_keys_referencing(a.oid)
-                    .into_iter()
-                    .all(|fk| snap.relation(fk.table).is_some_and(|r| r.namespace == temp))
+                snap.relation(a.oid).is_some_and(|r| r.kind == RelKind::Table)
+                    && !snap.data().triggers.values().any(|t| t.relation == a.oid)
+                    && snap
+                        .foreign_keys_referencing(a.oid)
+                        .into_iter()
+                        .all(|fk| snap.relation(fk.table).is_some_and(|r| r.namespace == temp))
                     && snap
                         .inheritance_tree(a.oid)
                         .into_iter()

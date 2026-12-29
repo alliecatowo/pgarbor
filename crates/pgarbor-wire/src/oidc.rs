@@ -411,20 +411,31 @@ fn config_error(msg: &'static str) -> PgError {
     PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg)
 }
 
-fn is_forbidden_kid_char(c: char) -> bool {
+pub(crate) fn is_forbidden_kid_char(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
             '\u{00AD}'
+                | '\u{034F}'
                 | '\u{061C}'
+                | '\u{180E}'
                 | '\u{200B}'..='\u{200F}'
                 | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'
                 | '\u{2066}'..='\u{2069}'
                 | '\u{FEFF}'
         )
 }
 
+const MAX_KID_BYTES: usize = 256;
+
 pub(super) fn validate_kid_str(kid: &str, label: &str) -> Result<()> {
+    if kid.len() > MAX_KID_BYTES {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("{label} must not exceed {MAX_KID_BYTES} bytes"),
+        ));
+    }
     let trimmed = kid.trim();
     if trimmed.is_empty() {
         return Err(PgError::new(

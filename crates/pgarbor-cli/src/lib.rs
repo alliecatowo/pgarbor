@@ -300,4 +300,50 @@ mod wave5_tests {
             _ => panic!("expected branch reset"),
         }
     }
+
+    #[test]
+    fn cli_parses_push_and_pull_oci_flags() {
+        let c = Cli::try_parse_from([
+            "pgarbor", "push", "app.pga", "--to", "oci://127.0.0.1:5000/org/app:v1",
+            "--endpoint", "http://127.0.0.1:5000/pref", "--mask", "mask.toml",
+            "--verify", "--timeout-secs", "15", "--max-retries", "2",
+        ])
+        .expect("parse push");
+        match c.command {
+            cli::Command::Push(a) => {
+                assert_eq!(a.file.as_deref(), Some(std::path::Path::new("app.pga")));
+                assert_eq!(a.to, "oci://127.0.0.1:5000/org/app:v1");
+                assert_eq!(a.endpoint.as_deref(), Some("http://127.0.0.1:5000/pref"));
+                assert_eq!(a.mask.as_deref(), Some(std::path::Path::new("mask.toml")));
+                assert!(a.verify);
+                assert_eq!(a.timeout_secs, Some(15));
+                assert_eq!(a.max_retries, Some(2));
+            }
+            _ => panic!("expected push"),
+        }
+
+        let c = Cli::try_parse_from([
+            "pgarbor", "pull", "--from", "oci://127.0.0.1:5000/org/app:v1",
+            "--out", "local.pga", "--endpoint", "http://127.0.0.1:5000",
+            "--mask", "mask.toml", "--verify", "--timeout-secs", "10", "--max-retries", "1", "--force",
+        ])
+        .expect("parse pull oci");
+        match c.command {
+            cli::Command::Pull(a) => {
+                assert_eq!(a.from, "oci://127.0.0.1:5000/org/app:v1");
+                assert_eq!(a.out, std::path::PathBuf::from("local.pga"));
+                assert_eq!(a.endpoint.as_deref(), Some("http://127.0.0.1:5000"));
+                assert_eq!(a.mask.as_deref(), Some(std::path::Path::new("mask.toml")));
+                assert!(a.verify);
+                assert_eq!(a.timeout_secs, Some(10));
+                assert_eq!(a.max_retries, Some(1));
+                assert!(a.force);
+            }
+            _ => panic!("expected pull"),
+        }
+
+        // No secret auth flags exist on push.
+        assert!(Cli::try_parse_from(["pgarbor", "push", "app.pga", "--to", "oci://h/r", "--token", "x"]).is_err());
+        assert!(Cli::try_parse_from(["pgarbor", "push", "app.pga", "--to", "oci://h/r", "--password", "x"]).is_err());
+    }
 }

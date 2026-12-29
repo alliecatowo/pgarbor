@@ -1141,25 +1141,10 @@ fn from_pem_and_jwks_reject_invalid_expected_kid_before_parsing() {
         "k\u{0001}1",
         "k\u{007f}1",
         "k\u{0085}1",
-        "k\u{00AD}1",
-        "k\u{061C}1",
-        "k\u{200B}1",
-        "k\u{200C}1",
-        "k\u{200D}1",
-        "k\u{200E}1",
-        "k\u{200F}1",
-        "k\u{2028}1",
-        "k\u{2029}1",
-        "k\u{202A}1",
-        "k\u{202B}1",
-        "k\u{202C}1",
-        "k\u{202D}1",
-        "k\u{202E}1",
-        "k\u{2066}1",
-        "k\u{2067}1",
-        "k\u{2068}1",
-        "k\u{2069}1",
-        "k\u{FEFF}1",
+        "k\u{00AD}1", "k\u{034F}1", "k\u{061C}1", "k\u{180E}1",
+        "k\u{200B}1", "k\u{200C}1", "k\u{200D}1", "k\u{200E}1", "k\u{200F}1",
+        "k\u{2028}1", "k\u{2029}1", "k\u{202A}1", "k\u{202B}1", "k\u{202C}1", "k\u{202D}1", "k\u{202E}1",
+        "k\u{2060}1", "k\u{2066}1", "k\u{2067}1", "k\u{2068}1", "k\u{2069}1", "k\u{FEFF}1",
     ];
     for bad in bad_kids {
         // Must reject before PEM parsing (even on malformed/empty input).
@@ -1337,5 +1322,18 @@ fn rsa_exponent_validation_rejects_invalid_and_oversized_exponents() {
         );
         assert!(AsymmetricVerifier::from_jwks_json(jwks.as_bytes(), None).is_err(), "jwks e={bad_e:?}");
         assert!(AsymmetricVerifier::from_pem(build_rsa_spki_pem(&minimal_n, &bad_e).as_bytes(), None).is_err(), "pem e={bad_e:?}");
+    }
+}
+
+#[test]
+fn validate_kid_str_enforces_max_length_and_invisible_chars() {
+    assert!(validate_kid_str(&"k".repeat(256), "kid").is_ok());
+    let err = validate_kid_str(&"k".repeat(257), "OIDC expected kid").expect_err("257B kid");
+    assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+    assert!(err.message.contains("256"), "unexpected error: {}", err.message);
+    let mb = "é".repeat(129); // 129 chars, 258 UTF-8 bytes
+    assert_eq!(validate_kid_str(&mb, "kid").expect_err("mb >256B").sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+    for ch in ['\u{034F}', '\u{180E}', '\u{2060}'] {
+        assert_eq!(validate_kid_str(&format!("k{ch}1"), "kid").expect_err("invis").sqlstate, SqlState::INVALID_PARAMETER_VALUE);
     }
 }

@@ -427,11 +427,16 @@ pub(crate) fn parse_oidc_from(
                     "PGARBOR_OIDC_KID must not contain control or invisible formatting characters",
                 ));
             }
-            let trimmed = raw.trim().to_string();
+            let trimmed = raw.trim();
             if trimmed.is_empty() {
                 return Err(CliError::refused("PGARBOR_OIDC_KID must not be blank"));
             }
-            Some(trimmed)
+            if raw != trimmed {
+                return Err(CliError::refused(
+                    "PGARBOR_OIDC_KID must not have leading or trailing whitespace",
+                ));
+            }
+            Some(raw)
         }
         _ => None,
     };
@@ -1096,12 +1101,14 @@ mod tests {
             ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
             ("PGARBOR_OIDC_HS256_SECRET", good_secret), ("PGARBOR_OIDC_ALLOWED_ROLES", " , "),
         ])).is_err());
-        // Blank KID must be rejected (B-P2-3).
-        let blank_kid = parse_oidc_from(map_lookup(&[
-            ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
-            ("PGARBOR_OIDC_HS256_SECRET", good_secret), ("PGARBOR_OIDC_KID", "   "),
-        ])).expect_err("blank kid");
-        assert!(blank_kid.message.contains("PGARBOR_OIDC_KID"), "{}", blank_kid.message);
+        // Blank and leading/trailing-whitespace KID must be rejected (B-P2-3, B-P2-5).
+        for padded_kid in ["   ", " k1", "k1 ", "\tk1", "k1\t"] {
+            let err = parse_oidc_from(map_lookup(&[
+                ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
+                ("PGARBOR_OIDC_HS256_SECRET", good_secret), ("PGARBOR_OIDC_KID", padded_kid),
+            ])).expect_err("blank or padded kid");
+            assert!(err.message.contains("PGARBOR_OIDC_KID"), "kid={padded_kid:?} -> {}", err.message);
+        }
         // Control and invisible formatting characters in PGARBOR_OIDC_KID must be rejected (B-P2-W51-4).
         for bad_kid in [
             "k1\u{0000}", "k1\n", "k\u{00AD}1", "\u{061C}k1", "k\u{200B}1", "k\u{200C}1", "k\u{200D}1", "\u{FEFF}k1", "k\u{202E}1",

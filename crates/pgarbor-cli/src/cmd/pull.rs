@@ -474,50 +474,54 @@ fn digest_cell(table: &str, column: &str, value: &str, salt: &[u8]) -> [u8; 32] 
 }
 
 /// Load `PGARBOR_MASK_SALT` if set and non-empty, otherwise generate a fresh 32-byte per-run salt.
-fn resolve_mask_salt() -> CliResult<Vec<u8>> {
+pub(crate) fn resolve_mask_salt() -> CliResult<Vec<u8>> {
     if let Some(s) = std::env::var_os("PGARBOR_MASK_SALT").filter(|v| !v.is_empty()) {
         return Ok(s.to_string_lossy().into_owned().into_bytes());
     }
-    let mut salt = vec![0u8; 32];
     #[cfg(unix)]
     {
         use std::io::Read as _;
+        let mut salt = vec![0u8; 32];
         let mut f = std::fs::File::open("/dev/urandom")
             .map_err(|e| CliError::io("could not open /dev/urandom for mask salt", &e))?;
         f.read_exact(&mut salt)
             .map_err(|e| CliError::io("could not read random bytes for mask salt", &e))?;
+        Ok(salt)
     }
     #[cfg(not(unix))]
     {
-        use std::hash::{BuildHasher as _, Hasher as _};
-        let mut off = 0;
-        while off < salt.len() {
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_usize(off);
-            h.write_u32(std::process::id());
-            let bytes = h.finish().to_le_bytes();
-            let take = bytes.len().min(salt.len() - off);
-            salt[off..off + take].copy_from_slice(&bytes[..take]);
-            off += take;
+        // Obtain OS CSPRNG bytes via `pgarbor_core::session::random_bytes(32)` (exposed through
+        // `Session::backend_key` without adding a direct `pgarbor-core` dependency).
+        let db = Database::in_memory().map_err(CliError::from)?;
+        let opts = SessionOptions { cancel_key_len: 32, ..SessionOptions::default() };
+        let session = db.session("main", opts).map_err(|e| {
+            let _ = db.close();
+            CliError::from(e)
+        })?;
+        let (_, salt) = session.backend_key();
+        session.close();
+        let _ = db.close();
+        if salt.len() != 32 {
+            return Err(CliError::failure("unexpected mask salt length from CSPRNG"));
         }
+        Ok(salt)
     }
-    Ok(salt)
 }
 
 // ----------------------------------------------------------------------------- introspection
 
-struct TableColumn {
-    name: String,
-    data_type: String,
-    not_null: bool,
+pub(crate) struct TableColumn {
+    pub(crate) name: String,
+    pub(crate) data_type: String,
+    pub(crate) not_null: bool,
 }
 
-struct TableMeta {
-    oid: String,
-    name: String,
-    columns: Vec<TableColumn>,
-    pk_def: Option<String>,
-    pk_columns: Vec<String>,
+pub(crate) struct TableMeta {
+    pub(crate) oid: String,
+    pub(crate) name: String,
+    pub(crate) columns: Vec<TableColumn>,
+    pub(crate) pk_def: Option<String>,
+    pub(crate) pk_columns: Vec<String>,
 }
 
 fn query_text_rows(client: &mut WireClient, sql: &str) -> CliResult<Vec<Vec<Option<String>>>> {
@@ -649,7 +653,7 @@ fn introspect_tables(
     Ok(tables)
 }
 
-fn parse_pk_columns(constraint_def: &str) -> Vec<String> {
+pub(crate) fn parse_pk_columns(constraint_def: &str) -> Vec<String> {
     let trimmed_def = constraint_def.trim();
     if trimmed_def.len() < "PRIMARY KEY".len()
         || !trimmed_def[.."PRIMARY KEY".len()].eq_ignore_ascii_case("PRIMARY KEY")
@@ -720,7 +724,7 @@ fn validate_data_type(data_type: &str, table: &str, col: &str) -> CliResult<()> 
     Ok(())
 }
 
-fn build_create_table_sql(meta: &TableMeta, rules: &MaskRules) -> CliResult<String> {
+pub(crate) fn build_create_table_sql(meta: &TableMeta, rules: &MaskRules) -> CliResult<String> {
     let _ = &meta.oid;
     let tbl = quote_ident(&meta.name)?;
     let pk_set: BTreeSet<&str> = meta.pk_columns.iter().map(String::as_str).collect();
@@ -755,6 +759,14 @@ fn build_create_table_sql(meta: &TableMeta, rules: &MaskRules) -> CliResult<Stri
 // ----------------------------------------------------------------------------- entry point
 
 pub fn run(ctx: &mut Ctx, args: &PullArgs) -> CliResult<Exit> {
+    if crate::cmd::oci::is_oci_uri(&args.from) {
+        return crate::cmd::oci::run_pull_oci(ctx, args);
+    }
+    if args.endpoint.is_some() || args.verify || args.timeout_secs.is_some() || args.max_retries.is_some() {
+        return Err(CliError::usage(
+            "--endpoint, --verify, --timeout-secs, and --max-retries are only supported with oci:// sources",
+        ));
+    }
     let source = SourceUrl::parse(&args.from)?;
     let rules = match &args.mask {
         Some(path) => {

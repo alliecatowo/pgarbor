@@ -87,7 +87,7 @@ fn fatal_state(state: SqlState, message: impl Into<String>) -> PgError {
 fn escape_log_controls(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
-        if ch.is_control() {
+        if crate::auth::oidc::is_forbidden_kid_char(ch) {
             out.extend(ch.escape_default());
         } else {
             out.push(ch);
@@ -473,5 +473,18 @@ mod masking_error_tests {
         );
         assert!(line.contains(r"\r\nforged: log\tline\u{1b}[31mred\u{0}end\u{85}next"));
         assert!(line.starts_with("pgarbor-wire: connection 7 failed to resolve branch "));
+    }
+
+    #[test]
+    fn escape_log_controls_escapes_unicode_separators_bidi_and_invisibles() {
+        let sample = "a\u{2028}b\u{2029}c\u{202E}d\u{2066}e\u{2069}f\u{061C}g\u{FEFF}h\u{034F}i\u{180E}j\u{2060}k";
+        let escaped = escape_log_controls(sample);
+        for ch in [
+            '\u{2028}', '\u{2029}', '\u{202E}', '\u{2066}', '\u{2069}',
+            '\u{061C}', '\u{FEFF}', '\u{034F}', '\u{180E}', '\u{2060}',
+        ] {
+            assert!(!escaped.contains(ch), "raw forbidden char {ch:?} leaked into {escaped:?}");
+            assert!(escaped.contains(&ch.escape_default().to_string()), "missing escape for {ch:?} in {escaped:?}");
+        }
     }
 }

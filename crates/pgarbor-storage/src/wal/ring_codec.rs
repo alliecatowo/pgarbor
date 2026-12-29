@@ -424,13 +424,38 @@ pub(crate) fn validate_v2_frame_len(buf: &[u8]) -> Result<usize> {
     Ok(crc_off)
 }
 
-/// Rewrite `wal_epoch` and recompute `frame_crc32c` on an already-encoded `PGW2` commit frame.
-pub(crate) fn restamp_v2_frame_epoch(buf: &mut [u8], wal_epoch: u64) -> Result<()> {
+/// Validate a 4 KiB-aligned `PGW2` commit frame buffer in a single pass, verifying
+/// alignment, `MAX_WAL_FRAME_BYTES`, magic, `frame_kind`, `reserved == 0`, header `commit_seq`,
+/// `padded_len`, and `payload_len + CRC` bounds. Returns the CRC byte offset.
+pub(crate) fn validate_v2_commit_frame_buf(buf: &[u8], expected_seq: CommitSeq) -> Result<usize> {
     let crc_off = validate_v2_frame_len(buf)?;
+    let frame_kind = read_u32(buf, 4)?;
+    if frame_kind != WAL_V2_FRAME_COMMIT {
+        return Err(PgError::internal(format!(
+            "PGW2 frame has invalid frame_kind {frame_kind}, expected {WAL_V2_FRAME_COMMIT}"
+        )));
+    }
+    let reserved = read_u32(buf, 52)?;
+    if reserved != 0 {
+        return Err(PgError::internal(format!(
+            "PGW2 frame has nonzero reserved field {reserved}"
+        )));
+    }
+    let hdr_seq = CommitSeq(read_u64(buf, 16)?);
+    if hdr_seq != expected_seq {
+        return Err(PgError::internal(format!(
+            "PGW2 frame header commit_seq {} does not match expected {}",
+            hdr_seq.0, expected_seq.0
+        )));
+    }
+    Ok(crc_off)
+}
+
+/// Rewrite `wal_epoch` and recompute `frame_crc32c` on a pre-validated `PGW2` commit frame.
+pub(crate) fn restamp_v2_frame_epoch(buf: &mut [u8], crc_off: usize, wal_epoch: u64) {
     buf[8..16].copy_from_slice(&wal_epoch.to_le_bytes());
     let crc = crc32c::crc32c(&buf[..crc_off]);
     buf[crc_off..crc_off + WAL_V2_FRAME_CRC_LEN].copy_from_slice(&crc.to_le_bytes());
-    Ok(())
 }
 
 /// Result of probing an open micro-WAL file once (`file.len()` + header read(s)).
@@ -599,6 +624,13 @@ pub(crate) fn read_v2_recovery_with_slots(
             break;
         }
         if frame_epoch != expected_epoch {
+            // A stale prior-epoch frame sitting right at head_offset is a normal clean end
+            // after a zero-rename checkpoint header advance (which bumps wal_epoch without
+            // zeroing prior ring slots). Corrupt (0) or future-epoch frames, or mismatches
+            // after valid frames / wrapping, remain corruption.
+            if !wrapped && cursor == header.head_offset && frame_epoch > 0 && frame_epoch < expected_epoch {
+                break;
+            }
             stop_reason = Some(format!(
                 "PGW2 epoch mismatch at cursor {cursor}: got {frame_epoch}, expected {expected_epoch}"
             ));

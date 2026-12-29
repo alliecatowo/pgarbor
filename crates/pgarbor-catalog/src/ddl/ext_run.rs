@@ -288,6 +288,7 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
         ExtObjRef::Subscription(name) => {
             match env.snapshot().subscriptions().into_iter().find(|s| s.database == env.database() && &s.name == name) {
                 Some(s) => Ok(Some(ObjectAddress::new(ObjClass::Subscription, s.oid))),
+                None if missing_ok => Ok(None),
                 None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("subscription \"{name}\" does not exist"))),
             }
         }
@@ -602,6 +603,7 @@ mod tests {
                 owned_by: None,
                 identity: false,
                 acl: None,
+                column_acls: Default::default(),
             }))?;
             ix = t.new_oid()?;
             t.put(CatalogObject::Index(Index {
@@ -651,6 +653,73 @@ mod tests {
         assert_eq!(wrong.message, "\"m_tbl\" is not a view");
         let bad = resolve_relation_member(&env, "bogus", &q("m_tbl")).unwrap_err();
         assert_eq!(bad.sqlstate, SqlState::INTERNAL_ERROR);
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_ext_object_handles_language_event_trigger_publication_subscription() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (mut et_oid, mut pub_oid, mut sub_oid) = (0, 0, 0);
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            et_oid = t.new_oid()?;
+            t.put_ext(ExtObject::EventTrigger(crate::model::ext::EventTrigger {
+                oid: et_oid,
+                name: "et_lbl".into(),
+                owner: 10,
+                event: "ddl_command_start".into(),
+                func: 0,
+                enabled: b'O',
+                tags: Vec::new(),
+            }))?;
+            pub_oid = t.new_oid()?;
+            t.put_ext(ExtObject::Publication(crate::model::ext::Publication {
+                oid: pub_oid,
+                name: "pub_lbl".into(),
+                owner: 10,
+                all_tables: true,
+                insert: true,
+                update: true,
+                delete: true,
+                truncate: true,
+                via_partition_root: false,
+                generated_stored: false,
+            }))?;
+            sub_oid = t.new_oid()?;
+            t.put_ext(ExtObject::Subscription(crate::model::ext::Subscription {
+                oid: sub_oid,
+                database: env.database(),
+                name: "sub_lbl".into(),
+                owner: 10,
+                conninfo: "dbname=test".into(),
+                publications: vec!["pub_lbl".into()],
+                enabled: false,
+                slot_name: None,
+                binary: false,
+                streaming: b'f',
+                two_phase: false,
+                disable_on_error: false,
+                password_required: true,
+                run_as_owner: false,
+                failover: false,
+                origin: "any".into(),
+                skip_lsn: 0,
+                synchronous_commit: "off".into(),
+            }))
+        })?;
+        let lang_addr = resolve_ext_object(&env, &ExtObjRef::Language("sql".into()), false)?.expect("sql lang");
+        assert_eq!(lang_addr.class, ObjClass::Language);
+        assert_eq!(resolve_ext_object(&env, &ExtObjRef::EventTrigger("et_lbl".into()), false)?, Some(ObjectAddress::new(ObjClass::EventTrigger, et_oid)));
+        assert_eq!(resolve_ext_object(&env, &ExtObjRef::Publication("pub_lbl".into()), false)?, Some(ObjectAddress::new(ObjClass::Publication, pub_oid)));
+        assert_eq!(resolve_ext_object(&env, &ExtObjRef::Subscription("sub_lbl".into()), false)?, Some(ObjectAddress::new(ObjClass::Subscription, sub_oid)));
+        for missing in [
+            ExtObjRef::Language("no_such_lang".into()),
+            ExtObjRef::EventTrigger("no_such_et".into()),
+            ExtObjRef::Publication("no_such_pub".into()),
+            ExtObjRef::Subscription("no_such_sub".into()),
+        ] {
+            assert_eq!(resolve_ext_object(&env, &missing, true)?, None);
+            assert_eq!(resolve_ext_object(&env, &missing, false).unwrap_err().sqlstate, SqlState::UNDEFINED_OBJECT);
+        }
         Ok(())
     }
 }

@@ -222,9 +222,9 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             })
         }
         "pg_get_object_address" => {
-            // The executor answers for large objects using KV storage; without a store here,
-            // treat any parsed OID as absent (42704, matching PG 18.7 `objectaddress.c`).
-            super::object_address::object_address(env, args, &|_| Ok(false))
+            super::object_address::object_address(env, args, &|_| {
+                Err(PgError::unimplemented("CAT-46", "pg_get_object_address for a large object here"))
+            })
         }
         "obj_description" => {
             if args.len() < 2 {
@@ -1281,9 +1281,9 @@ mod tests {
         let proc = catalog_data::procs_named("pg_get_object_address").next().expect("pg_get_object_address");
         let empty = text_array(Vec::new());
         let err = call(&ctx, proc, &[Datum::text("large object"), text_array(vec!["12345".into()]), empty.clone()])
-            .expect_err("absent large object");
-        assert_eq!(err.sqlstate.code(), "42704");
-        assert_eq!(err.message, "large object 12345 does not exist");
+            .expect_err("large object requires store");
+        assert!(err.is_unimplemented());
+        assert!(err.message.contains("pg_get_object_address for a large object here"));
         let bad = call(&ctx, proc, &[Datum::text("large object"), text_array(vec!["nope".into()]), empty])
             .expect_err("invalid large object oid");
         assert_eq!(bad.sqlstate.code(), "22P02");

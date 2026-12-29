@@ -2099,19 +2099,28 @@ fn security_label_object(cx: &mut Cx<'_>) -> Result<ObjectRef> {
             return Ok(ObjectRef::Named { keyword: kw.into(), name: ObjectName::from(vec![cx.ident()?]) });
         }
     }
+    if cx.word("EVENT") {
+        cx.expect_word("TRIGGER")?;
+        return Ok(ObjectRef::EventTrigger(cx.ident()?));
+    }
+    if cx.word("PROCEDURAL") {
+        cx.expect_word("LANGUAGE")?;
+        return Ok(ObjectRef::Named { keyword: "LANGUAGE".into(), name: ObjectName::from(vec![cx.ident()?]) });
+    }
+    if cx.word("LANGUAGE") {
+        return Ok(ObjectRef::Named { keyword: "LANGUAGE".into(), name: ObjectName::from(vec![cx.ident()?]) });
+    }
+    if cx.word("PUBLICATION") {
+        return Ok(ObjectRef::Publication(cx.ident()?));
+    }
+    if cx.word("SUBSCRIPTION") {
+        return Ok(ObjectRef::Subscription(cx.ident()?));
+    }
     let named = if cx.word("ACCESS") {
         cx.expect_word("METHOD")?;
         Some("ACCESS METHOD")
-    } else if cx.word("EVENT") {
-        cx.expect_word("TRIGGER")?;
-        Some("NAMED")
-    } else if cx.word("PROCEDURAL") {
-        cx.expect_word("LANGUAGE")?;
-        Some("NAMED")
     } else if cx.word("SERVER") {
         Some("SERVER")
-    } else if ["LANGUAGE", "PUBLICATION", "SUBSCRIPTION"].iter().any(|w| cx.word(w)) {
-        Some("NAMED")
     } else {
         None
     };
@@ -2364,4 +2373,41 @@ fn parse_ts_config(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt>
         return Ok(ExtStmt::AlterTsConfig { name, action: alter_act(cx, true, true, true)? });
     };
     Ok(ExtStmt::MapTsConfig { name, tokens, action })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser_extra::ExtraStatement;
+
+    fn seclabel_object(sql: &str) -> ObjectRef {
+        match crate::parse_one(sql).expect("parses").parsed {
+            crate::Parsed::Extra(ExtraStatement::Ext(ExtStmt::SecurityLabel { object, .. })) => object,
+            other => panic!("unexpected statement for {sql}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn security_label_preserves_typed_object_refs() {
+        assert!(matches!(
+            seclabel_object("SECURITY LABEL FOR p ON LANGUAGE plpgsql IS 'x'"),
+            ObjectRef::Named { keyword, name } if keyword == "LANGUAGE" && name.to_string() == "plpgsql"
+        ));
+        assert!(matches!(
+            seclabel_object("SECURITY LABEL FOR p ON PROCEDURAL LANGUAGE plpgsql IS 'x'"),
+            ObjectRef::Named { keyword, name } if keyword == "LANGUAGE" && name.to_string() == "plpgsql"
+        ));
+        assert!(matches!(
+            seclabel_object("SECURITY LABEL FOR p ON PUBLICATION pub1 IS 'x'"),
+            ObjectRef::Publication(id) if id.value == "pub1"
+        ));
+        assert!(matches!(
+            seclabel_object("SECURITY LABEL FOR p ON SUBSCRIPTION sub1 IS 'x'"),
+            ObjectRef::Subscription(id) if id.value == "sub1"
+        ));
+        assert!(matches!(
+            seclabel_object("SECURITY LABEL FOR p ON EVENT TRIGGER et1 IS 'x'"),
+            ObjectRef::EventTrigger(id) if id.value == "et1"
+        ));
+    }
 }

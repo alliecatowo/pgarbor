@@ -205,8 +205,30 @@ fn ring_torn_4k_frame_and_stale_epoch_rejection() {
     let f = vfs.open(path, OpenMode::ReadOnly).unwrap();
     let after = read_valid_frames(f.as_ref(), path, &sb_after_adv, 0).unwrap();
     assert!(after.frames.is_empty(), "stale epoch=1 frame at offset 0 must not replay under epoch=2");
-    assert!(after.truncated_tail);
-    assert!(after.stop_reason.as_deref().unwrap_or("").contains("epoch mismatch"));
+    assert!(!after.truncated_tail, "stale prior-epoch frame at head_offset is a clean ring end");
+    assert!(after.stop_reason.is_none());
+    drop(f);
+
+    // Future-epoch frame (epoch=99 > 2) or zero-epoch frame (0) at head_offset must still report corruption.
+    let mut raw = mem.read_bytes(path).unwrap();
+    let future = encode_v2_commit_frame(&commit_frame(3, 1, 0x77), 4096, 99).unwrap();
+    raw[WAL_V2_RING_OFFSET as usize..WAL_V2_RING_OFFSET as usize + future.len()].copy_from_slice(&future);
+    mem.write_bytes(path, raw.clone());
+    let f_fut = vfs.open(path, OpenMode::ReadOnly).unwrap();
+    let rep_fut = read_valid_frames(f_fut.as_ref(), path, &sb_after_adv, 0).unwrap();
+    assert!(rep_fut.frames.is_empty());
+    assert!(rep_fut.truncated_tail);
+    assert!(rep_fut.stop_reason.as_deref().unwrap_or("").contains("epoch mismatch"));
+    drop(f_fut);
+
+    let zero_ep = encode_v2_commit_frame(&commit_frame(3, 1, 0x88), 4096, 0).unwrap();
+    raw[WAL_V2_RING_OFFSET as usize..WAL_V2_RING_OFFSET as usize + zero_ep.len()].copy_from_slice(&zero_ep);
+    mem.write_bytes(path, raw);
+    let f_zero = vfs.open(path, OpenMode::ReadOnly).unwrap();
+    let rep_zero = read_valid_frames(f_zero.as_ref(), path, &sb_after_adv, 0).unwrap();
+    assert!(rep_zero.frames.is_empty());
+    assert!(rep_zero.truncated_tail);
+    assert!(rep_zero.stop_reason.as_deref().unwrap_or("").contains("epoch mismatch"));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -620,4 +642,109 @@ fn ring_batch_bufs_shrink_after_oversized_batches() {
     let (c1, c2) = ring.batch_buf_capacities();
     assert!(c1 <= ring::WAL_SCRATCH_RETAIN_BYTES, "batch_buf1 cap {c1} exceeded retain limit");
     assert!(c2 <= ring::WAL_SCRATCH_RETAIN_BYTES, "batch_buf2 cap {c2} exceeded retain limit");
+
+    // Oversized frame followed by an invalid frame must still shrink batch_buf1 on early `?` error exit.
+    ring.advance_header(CommitSeq(6), 0, 0).unwrap();
+    let mut bad_seq = raw_pgw2_frame(7, 4096);
+    bad_seq[16..24].copy_from_slice(&999u64.to_le_bytes());
+    let err = ring
+        .append_encoded_batch(&mut [
+            (CommitSeq(7), raw_pgw2_frame(7, five_mib)),
+            (CommitSeq(8), bad_seq),
+        ])
+        .unwrap_err();
+    assert!(err.message.contains("commit_seq"));
+    let (c1, c2) = ring.batch_buf_capacities();
+    assert!(c1 <= ring::WAL_SCRATCH_RETAIN_BYTES, "batch_buf1 cap {c1} exceeded retain limit after error");
+    assert!(c2 <= ring::WAL_SCRATCH_RETAIN_BYTES, "batch_buf2 cap {c2} exceeded retain limit after error");
+}
+
+#[test]
+fn validate_v2_commit_frame_buf_rejects_bad_kind_reserved_and_seq() {
+    let valid = encode_v2_commit_frame(&commit_frame(2, 1, 0x22), 4096, 1).unwrap();
+    let crc_off = ring_codec::validate_v2_commit_frame_buf(&valid, CommitSeq(2)).unwrap();
+    assert_eq!(crc_off, WAL_V2_FRAME_HEADER_LEN + ENTRY_ID_LEN + 4096);
+
+    let mut bad_kind = valid.clone();
+    bad_kind[4..8].copy_from_slice(&WAL_V2_FRAME_WRAP_PAD.to_le_bytes());
+    assert!(
+        ring_codec::validate_v2_commit_frame_buf(&bad_kind, CommitSeq(2))
+            .unwrap_err()
+            .message
+            .contains("frame_kind")
+    );
+
+    let mut bad_reserved = valid.clone();
+    bad_reserved[52..56].copy_from_slice(&1u32.to_le_bytes());
+    assert!(
+        ring_codec::validate_v2_commit_frame_buf(&bad_reserved, CommitSeq(2))
+            .unwrap_err()
+            .message
+            .contains("reserved")
+    );
+
+    assert!(
+        ring_codec::validate_v2_commit_frame_buf(&valid, CommitSeq(9))
+            .unwrap_err()
+            .message
+            .contains("commit_seq")
+    );
+
+    let mem = MemVfs::new();
+    let vfs = Arc::new(RingCountVfs::new(mem));
+    let sb = sample_sb();
+    let path = Path::new("/commit_buf_validate.wal");
+    let mut ring = WalRing::create_unchecked_min(
+        vfs,
+        path,
+        sample_hdr(&sb, 0),
+        64 * 1024,
+        SyncMode::Off,
+        WalSyncMethod::Fdatasync,
+    )
+    .unwrap();
+    assert!(ring.append_encoded_batch(&mut [(CommitSeq(2), bad_kind)]).unwrap_err().message.contains("frame_kind"));
+    assert!(ring.append_encoded_batch(&mut [(CommitSeq(2), bad_reserved)]).unwrap_err().message.contains("reserved"));
+    assert!(ring.append_encoded_batch(&mut [(CommitSeq(3), valid)]).unwrap_err().message.contains("commit_seq"));
+}
+
+#[test]
+fn ring_checkpoint_into_skips_redundant_reset_on_stale_prior_epoch_at_head() {
+    let mem = MemVfs::new();
+    let vfs = Arc::new(RingCountVfs::new(mem));
+    let db_path = Path::new("/stale_head_ckpt.pga");
+    let wal_path = wal_path_for(db_path);
+    let c = Container::create_with(
+        vfs.clone(),
+        db_path,
+        &CreateOptions {
+            page_size: 4096,
+            sync: SyncMode::Full,
+            micro_wal: true,
+            wal_ring_bytes: WAL_V2_MIN_RING_BYTES,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sb = c.superblock();
+    let (mut ring, _) = WalRing::open(
+        vfs.clone(),
+        &wal_path,
+        &sb,
+        0,
+        SyncMode::Full,
+        WalSyncMethod::FsyncWritethrough,
+    )
+    .unwrap();
+    // Write an epoch=1 frame at offset 0, then advance header at head_offset=0 to epoch=2
+    // leaving the stale prior-epoch frame directly at head_offset.
+    ring.append_commit(&commit_frame(2, 1, 0x22)).unwrap();
+    ring.advance_header(sb.commit_seq, 0, 0).unwrap();
+    assert_eq!(ring.header().wal_epoch, 2);
+
+    vfs.reset_counts();
+    assert_eq!(ring.checkpoint_into(&c, 0).unwrap(), None);
+    assert_eq!(vfs.c.writes.load(Ordering::Relaxed), 0, "must not perform redundant reset write");
+    assert_eq!(vfs.c.sync_withs.load(Ordering::Relaxed), 0, "must not perform redundant reset sync");
+    assert_eq!(ring.header().wal_epoch, 2);
 }

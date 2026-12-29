@@ -418,7 +418,7 @@ fn is_symlink_open_error(err: &std::io::Error) -> bool {
 
 /// Safely open `wal_path` read-only without following symlinks or accepting non-regular files.
 fn open_wal_readonly(wal_path: &Path) -> Result<Option<std::fs::File>, WalOpenError> {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let meta = match std::fs::symlink_metadata(wal_path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -436,6 +436,13 @@ fn open_wal_readonly(wal_path: &Path) -> Result<Option<std::fs::File>, WalOpenEr
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        // FILE_FLAG_OPEN_REPARSE_POINT prevents CreateFile from following symlinks/junctions.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = match opts.open(wal_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         #[cfg(unix)]
@@ -445,8 +452,21 @@ fn open_wal_readonly(wal_path: &Path) -> Result<Option<std::fs::File>, WalOpenEr
     };
     match file.metadata() {
         Err(e) => Err(WalOpenError::Inspect(e)),
-        Ok(m) if !m.is_file() => Err(WalOpenError::NotRegular),
-        Ok(_) => Ok(Some(file)),
+        Ok(m) => {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt as _;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+                if (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !m.is_file() {
+                    return Err(WalOpenError::NotRegular);
+                }
+            }
+            #[cfg(not(windows))]
+            if !m.is_file() {
+                return Err(WalOpenError::NotRegular);
+            }
+            Ok(Some(file))
+        }
     }
 }
 

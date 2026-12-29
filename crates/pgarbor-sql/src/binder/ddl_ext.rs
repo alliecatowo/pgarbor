@@ -1061,8 +1061,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                         "security labels are not supported for this type of object",
                     )))
                 }
-                // Remaining parsed kinds whose name/OID is dropped by `parser_ext::security_label_object`
-                // (`LARGE OBJECT`, `EVENT TRIGGER`, `LANGUAGE`, `PUBLICATION`, `SUBSCRIPTION`).
+                // Remaining parsed kind whose OID is dropped by `parser_ext::security_label_object` (`LARGE OBJECT`).
                 _ => ExtObjRef::Unresolved(Box::new(PgError::unimplemented(
                     "SEC-LABEL-KIND",
                     "SECURITY LABEL on this kind of object",
@@ -1253,13 +1252,55 @@ mod tests {
     }
 
     #[test]
+    fn security_label_resolves_language_pub_sub_event_trigger() {
+        let bind_obj = |sql: &str| {
+            let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+            let ctx = crate::binder::BindContext {
+                env: &env,
+                session: crate::binder::BindSession { database: "postgres".to_string() },
+                io_config: pgarbor_types::context::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let stmt = crate::parse_one(sql).expect("parses");
+            let BoundStatement::Ext(ext) = crate::bind(&stmt, &ctx).expect("binds").statement else {
+                panic!("expected Ext SecurityLabel for: {sql}");
+            };
+            let ExtDdl::SecurityLabel { object, .. } = *ext else {
+                panic!("expected SecurityLabel for: {sql}");
+            };
+            object
+        };
+
+        assert!(matches!(
+            bind_obj("SECURITY LABEL FOR dummy ON LANGUAGE plpgsql IS 'x'"),
+            ExtObjRef::Address(addr) if addr.class == ObjClass::Language
+        ));
+        assert!(matches!(
+            bind_obj("SECURITY LABEL FOR dummy ON PROCEDURAL LANGUAGE plpgsql IS 'x'"),
+            ExtObjRef::Address(addr) if addr.class == ObjClass::Language
+        ));
+        assert!(matches!(
+            bind_obj("SECURITY LABEL FOR dummy ON PUBLICATION pub1 IS 'x'"),
+            ExtObjRef::Publication(name) if name == "pub1"
+        ));
+        assert!(matches!(
+            bind_obj("SECURITY LABEL FOR dummy ON SUBSCRIPTION sub1 IS 'x'"),
+            ExtObjRef::Subscription(name) if name == "sub1"
+        ));
+        assert!(matches!(
+            bind_obj("SECURITY LABEL FOR dummy ON EVENT TRIGGER et1 IS 'x'"),
+            ExtObjRef::EventTrigger(name) if name == "et1"
+        ));
+        let err = bind_seclabel_err("SECURITY LABEL FOR dummy ON LANGUAGE no_such_lang IS 'x'");
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_OBJECT);
+        assert_eq!(err.message, "language \"no_such_lang\" does not exist");
+    }
+
+    #[test]
     fn security_label_keeps_0a000_for_pg_supported_unimplemented_kinds() {
-        for sql in [
-            "SECURITY LABEL FOR dummy ON LARGE OBJECT 1234 IS 'lbl'",
-            "SECURITY LABEL FOR dummy ON EVENT TRIGGER et IS 'lbl'",
-        ] {
-            let err = bind_seclabel_err(sql);
-            assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED, "{sql}");
-        }
+        let err = bind_seclabel_err("SECURITY LABEL FOR dummy ON LARGE OBJECT 1234 IS 'lbl'");
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
     }
 }

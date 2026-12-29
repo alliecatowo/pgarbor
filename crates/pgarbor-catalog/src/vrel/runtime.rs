@@ -30,10 +30,11 @@
 use super::rowbuild::{d, RowBuilder};
 use super::{define_vrel, VirtualRelation};
 use crate::builtin::relid;
-use crate::sysfuncs::session_fns::{timezone_clock, utc_offset};
+use crate::sysfuncs::session_fns::{host_inet, timezone_clock, utc_offset};
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::array::Array;
 use pgarbor_types::datetime::tz;
+use pgarbor_types::datum::Interval;
 use pgarbor_types::{oids, Datum};
 
 /// `regtype[]` (element OID 2206). Empty input gives the empty array, not NULL.
@@ -58,6 +59,11 @@ fn opt_int2(v: Option<i16>) -> Datum {
 /// xid as the 32-bit `Oid` column (truncating like PG's `TransactionIdGetDatum` view).
 fn opt_xid(v: Option<u64>) -> Datum {
     d::opt_oid(v.map(|x| x as Oid))
+}
+
+/// Optional microsecond lag as an `interval` Datum.
+fn opt_interval(v: Option<i64>) -> Datum {
+    v.map_or(Datum::Null, |micros| Datum::Interval(Interval { months: 0, days: 0, micros }))
 }
 
 define_vrel!(
@@ -116,6 +122,11 @@ pub(crate) fn may_read_stats(snap: &crate::snapshot::CatalogSnapshot, database: 
     let graph = crate::acl::RoleGraph::build(snap, database)?;
     let all = graph.has_privs_of_role(me, PG_READ_ALL_STATS)?;
     owners.map(|owner| Ok(all || graph.has_privs_of_role(me, owner)?)).collect()
+}
+
+/// Whether `me` has privileges of `pg_read_all_stats` (PG `has_privs_of_role(GetUserId(), ROLE_PG_READ_ALL_STATS)`).
+pub(crate) fn has_read_all_stats(snap: &crate::snapshot::CatalogSnapshot, database: Oid, me: Oid) -> Result<bool> {
+    crate::acl::RoleGraph::build(snap, database)?.has_privs_of_role(me, PG_READ_ALL_STATS)
 }
 
 define_vrel!(
@@ -494,10 +505,53 @@ define_vrel!(
         }).collect()
 });
 
+define_vrel!(
+    /// Producer for `pg_stat_replication` (PG 18.7 20-column set).
+    pub PgStatReplication => relid::PG_STAT_REPLICATION; scan(self, ctx, _req) {
+        let schema = self.schema()?;
+        let snap = ctx.env.snapshot();
+        let senders = ctx.session.stat_replication()?;
+        if senders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let database = ctx.env.database();
+        let me = ctx.env.current_user();
+        let read_all = has_read_all_stats(snap, database, me)?;
+        let act_visible = may_read_stats(snap, database, me, senders.iter().map(|r| r.usesysid.unwrap_or(0)))?;
+        let mut rows = Vec::with_capacity(senders.len());
+        for (r, show_act) in senders.iter().zip(act_visible) {
+            let usename = r.usesysid.and_then(|o| snap.role_name(o)).or(r.usename.as_deref());
+            let mut b = RowBuilder::new(schema);
+            b.set("pid", d::int4(r.pid))
+                .set("usesysid", d::opt_oid(r.usesysid))
+                .set("usename", d::opt_text(usename))
+                .set("application_name", d::text(&r.application_name))
+                .set("client_addr", if show_act { host_inet(r.client_addr.as_deref()) } else { Datum::Null })
+                .set("client_hostname", if show_act { d::opt_text(r.client_hostname.as_deref()) } else { Datum::Null })
+                .set("client_port", if show_act { d::opt_int4(r.client_port) } else { Datum::Null })
+                .set("backend_start", if show_act { d::opt_tstz(Some(r.backend_start)) } else { Datum::Null })
+                .set("backend_xmin", opt_xid(r.backend_xmin))
+                .set("state", if read_all { d::text(&r.state) } else { Datum::Null })
+                .set("sent_lsn", if read_all { d::opt_int8(r.sent_lsn.map(|v| v as i64)) } else { Datum::Null })
+                .set("write_lsn", if read_all { d::opt_int8(r.write_lsn.map(|v| v as i64)) } else { Datum::Null })
+                .set("flush_lsn", if read_all { d::opt_int8(r.flush_lsn.map(|v| v as i64)) } else { Datum::Null })
+                .set("replay_lsn", if read_all { d::opt_int8(r.replay_lsn.map(|v| v as i64)) } else { Datum::Null })
+                .set("write_lag", if read_all { opt_interval(r.write_lag) } else { Datum::Null })
+                .set("flush_lag", if read_all { opt_interval(r.flush_lag) } else { Datum::Null })
+                .set("replay_lag", if read_all { opt_interval(r.replay_lag) } else { Datum::Null })
+                .set("sync_priority", if read_all { d::int4(r.sync_priority) } else { Datum::Null })
+                .set("sync_state", if read_all { d::text(&r.sync_state) } else { Datum::Null })
+                .set("reply_time", if read_all { d::opt_tstz(r.reply_time) } else { Datum::Null });
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+});
+
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &PgSettings,
     &PgStatActivity,
+    &PgStatReplication,
     &PgStatProgressCopy,
     &PgLocks,
     &PgPreparedStatements,
@@ -570,10 +624,12 @@ mod tests {
         prepared: Vec<PreparedStatementRow>,
         cursors: Vec<CursorRow>,
         slots: Vec<crate::session::ReplicationSlotRow>,
+        stat_replication: Vec<crate::session::StatReplicationRow>,
     }
 
     impl SessionInfo for FixedSession {
         fn replication_slots(&self) -> Result<Vec<crate::session::ReplicationSlotRow>> { Ok(self.slots.clone()) }
+        fn stat_replication(&self) -> Result<Vec<crate::session::StatReplicationRow>> { Ok(self.stat_replication.clone()) }
         fn settings(&self) -> Result<Vec<SettingRow>> {
             Ok(self.settings.clone())
         }
@@ -788,6 +844,64 @@ mod tests {
         assert!(matches!(&rows[0][0], Datum::Text(n) if n == "s1"));
         assert!(matches!(&rows[0][4], Datum::Text(n) if n == "postgres"));
         assert!(matches!(&rows[0][10], Datum::Int8(16)));
+        Ok(())
+    }
+
+    #[test]
+    fn stat_replication_empty_and_populated_20_columns() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let io = pgarbor_types::IoConfig::default();
+        let empty = NullSessionInfo;
+        assert!(PgStatReplication.scan(&ctx(&env, &empty, &io), &ScanRequest::all())?.is_empty());
+
+        let session = FixedSession {
+            stat_replication: vec![crate::session::StatReplicationRow {
+                pid: 101,
+                usesysid: Some(10),
+                usename: Some("fallback".into()),
+                application_name: "standby1".into(),
+                client_addr: Some("127.0.0.1".into()),
+                client_hostname: Some("replica.local".into()),
+                client_port: Some(54330),
+                backend_start: 1_000_000,
+                backend_xmin: Some((1u64 << 32) | 7),
+                state: "streaming".into(),
+                sent_lsn: Some(100),
+                write_lsn: Some(90),
+                flush_lsn: Some(80),
+                replay_lsn: None,
+                write_lag: Some(500),
+                flush_lag: None,
+                replay_lag: Some(1500),
+                sync_priority: 1,
+                sync_state: "sync".into(),
+                reply_time: Some(2_000_000),
+            }],
+            ..FixedSession::default()
+        };
+        let rows = PgStatReplication.scan(&ctx(&env, &session, &io), &ScanRequest::all())?;
+        assert_eq!((rows.len(), rows[0].len()), (1, 20));
+        let r = &rows[0];
+        assert!(matches!(&r[0], Datum::Int4(101)));
+        assert!(matches!(&r[1], Datum::Oid(10)));
+        assert!(matches!(&r[2], Datum::Text(n) if n == "postgres"));
+        assert!(matches!(&r[3], Datum::Text(n) if n == "standby1"));
+        assert!(matches!(&r[4], Datum::Inet(ip) if !ip.v6 && ip.bits == 32 && &ip.addr[..4] == &[127, 0, 0, 1]));
+        assert!(matches!(&r[5], Datum::Text(h) if h == "replica.local"));
+        assert!(matches!(&r[6], Datum::Int4(54330)));
+        assert!(matches!(&r[7], Datum::TimestampTz(1_000_000)));
+        assert!(matches!(&r[8], Datum::Oid(7)));
+        assert!(matches!(&r[9], Datum::Text(s) if s == "streaming"));
+        assert!(matches!(&r[10], Datum::Int8(100)));
+        assert!(matches!(&r[11], Datum::Int8(90)));
+        assert!(matches!(&r[12], Datum::Int8(80)));
+        assert!(matches!(&r[13], Datum::Null));
+        assert!(matches!(&r[14], Datum::Interval(iv) if iv.micros == 500));
+        assert!(matches!(&r[15], Datum::Null));
+        assert!(matches!(&r[16], Datum::Interval(iv) if iv.micros == 1500));
+        assert!(matches!(&r[17], Datum::Int4(1)));
+        assert!(matches!(&r[18], Datum::Text(s) if s == "sync"));
+        assert!(matches!(&r[19], Datum::TimestampTz(2_000_000)));
         Ok(())
     }
 }

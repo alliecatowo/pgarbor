@@ -114,25 +114,65 @@ fn uses_relation(a: &ObjectAddress) -> bool {
     a.class == ObjClass::Relation && a.oid >= pgarbor_common::FIRST_NORMAL_OID
 }
 
+fn is_row_type(cx: &ExecContext, oid: Oid) -> bool {
+    let data = cx.se.env.snapshot().data();
+    // Row types of relations and their array types are not among the stored types.
+    oid >= pgarbor_common::FIRST_NORMAL_OID
+        && !data.types.contains_key(&oid)
+        && !data.types.values().any(|t| t.array_type == oid)
+}
+
+fn free_expr(expr: &pgarbor_catalog::model::StoredExpr) -> bool {
+    !expr.depends_on.iter().any(uses_relation)
+}
+
 /// A column that does not make its table depend on a relation or a relation's row type, which a
 /// parallel `DROP TABLE` could remove.
 fn free_column(cx: &ExecContext, c: &ColumnSpec) -> bool {
-    let data = cx.se.env.snapshot().data();
-    let oid = c.type_id.oid;
-    // Row types of relations and their array types are not among the stored types.
-    let row_type = oid >= pgarbor_common::FIRST_NORMAL_OID
-        && !data.types.contains_key(&oid)
-        && !data.types.values().any(|t| t.array_type == oid);
     let exprs = c.default.iter().chain(c.generated.iter().map(|g| &g.expr));
-    !row_type && !exprs.flat_map(|e| &e.depends_on).any(uses_relation)
+    !is_row_type(cx, c.type_id.oid) && exprs.flat_map(|e| &e.depends_on).all(|a| !uses_relation(a))
 }
 
 fn free_constraint(c: &ConstraintSpecKind) -> bool {
     match c {
         ConstraintSpecKind::ForeignKey { .. } => false,
-        ConstraintSpecKind::Check { expr, .. } => !expr.depends_on.iter().any(uses_relation),
+        ConstraintSpecKind::Check { expr, .. } => free_expr(expr),
+        ConstraintSpecKind::Exclusion { keys, predicate, .. } => {
+            keys.iter().filter_map(|k| k.expr.as_ref()).all(free_expr)
+                && predicate.as_ref().is_none_or(free_expr)
+        }
         _ => true,
     }
+}
+
+fn free_like_object(obj: &pgarbor_catalog::ddl::spec::LikeObject) -> bool {
+    use pgarbor_catalog::ddl::spec::LikeObjectSource;
+    match &obj.source {
+        LikeObjectSource::Index(ix) => {
+            ix.keys.iter().filter_map(|k| k.expr.as_ref()).all(free_expr)
+                && ix.predicate.as_ref().is_none_or(free_expr)
+        }
+        LikeObjectSource::Constraint(c) => free_constraint(&c.kind),
+        LikeObjectSource::Statistics { exprs, .. } => exprs.iter().all(free_expr),
+    }
+}
+
+fn free_parent(cx: &ExecContext, parent: Oid) -> bool {
+    let snap = cx.se.env.snapshot();
+    let Some(rel) = snap.relation(parent) else { return false };
+    if !rel
+        .columns
+        .iter()
+        .filter(|c| !c.dropped)
+        .all(|c| !is_row_type(cx, c.type_id.oid) && c.default.iter().all(|d| free_expr(&d.expr)))
+    {
+        return false;
+    }
+    snap.constraints_of(parent).iter().all(|c| {
+        c.kind != pgarbor_catalog::model::ConstraintKind::Check
+            || c.no_inherit
+            || c.check.as_ref().is_none_or(free_expr)
+    })
 }
 
 /// A plain `CREATE TABLE` writes only objects it creates (or FKs/INHERITS tied solely to
@@ -142,11 +182,15 @@ pub(crate) fn parallel_create_table(cx: &ExecContext, spec: &CreateTableSpec) ->
         || spec.kind != RelKind::Table
         || spec.extra.partition_of.is_some()
         || !spec.columns.iter().all(|c| free_column(cx, c))
+        || !spec.extra.like_objects.iter().all(free_like_object)
     {
         return Ok(false);
     }
     for &parent in &spec.inherits {
         if !own_or_own_temp_relation(cx, parent)? {
+            return Ok(false);
+        }
+        if !own_relation(cx, parent)? && !free_parent(cx, parent) {
             return Ok(false);
         }
     }

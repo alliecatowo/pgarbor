@@ -5,7 +5,7 @@ use super::rowbuild::d;
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::relid;
 
-/// PostgreSQL 18.6's wait events: type, name and description, tab-separated, as its view lists them.
+/// PostgreSQL 18.7's wait events: type, name and description, tab-separated, as its view lists them.
 const WAIT_EVENTS: &str = include_str!("wait_events.tsv");
 
 /// The build settings `pg_config` lists.
@@ -66,3 +66,37 @@ impl VirtualRelation for ServerInfo {
 
 /// Registry slice.
 pub static RELATIONS: &[&dyn VirtualRelation] = &[&ServerInfo(relid::PG_CONFIG), &ServerInfo(relid::PG_WAIT_EVENTS)];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::NullSessionInfo;
+    use crate::testing;
+    use pgarbor_types::catalog_data::procs_named;
+    use pgarbor_types::{Datum, IoConfig};
+
+    #[test]
+    fn wait_events_tsv_has_no_malformed_or_dropped_lines() -> Result<()> {
+        let lines: Vec<&str> = WAIT_EVENTS.lines().collect();
+        assert!(!lines.is_empty());
+        for (idx, line) in lines.iter().enumerate() {
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 3, "wait_events.tsv line {} is malformed: {line:?}", idx + 1);
+            assert!(cols.iter().all(|c| !c.is_empty()), "wait_events.tsv line {} has empty field: {line:?}", idx + 1);
+        }
+        let (_kv, env) = testing::bootstrapped()?;
+        let session = NullSessionInfo;
+        let io = IoConfig::default();
+        let scan_ctx = ScanContext { env: &env, session: &session, io_config: &io };
+        let view_rows = ServerInfo(relid::PG_WAIT_EVENTS).scan(&scan_ctx, &ScanRequest::all())?;
+        assert_eq!(view_rows.len(), lines.len());
+        assert!(view_rows.iter().all(|r| r.len() == 3));
+
+        let call_ctx = crate::sysfuncs::CatalogCallCtx { env: &env, session: &session, io_config: &io };
+        let proc = procs_named("pg_get_wait_events").next().expect("pg_get_wait_events");
+        let fn_rows = crate::sysfuncs::session_fns::call_set(&call_ctx, proc, &[])?;
+        assert_eq!(fn_rows.len(), lines.len());
+        assert!(fn_rows.iter().all(|r| matches!(r, Datum::Record(f) if f.len() == 3)));
+        Ok(())
+    }
+}

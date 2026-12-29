@@ -9,9 +9,10 @@
 
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 
 use pgarbor_catalog::index_am::{self, VectorMetric};
-use pgarbor_common::{KvRead, Oid, PgError, Result};
+use pgarbor_common::{BranchId, KvRead, Oid, PgError, Result};
 use pgarbor_types::contrib::hybrid_search::{sq8_cosine, sq8_ip, sq8_l2_sq, sq8_quantize};
 
 use crate::index_key;
@@ -214,17 +215,40 @@ impl Quantizer for Sq8Quantizer {
             VectorMetric::L2 => sq8_l2_sq(a, b),
             VectorMetric::Cosine => sq8_cosine(a, b),
             VectorMetric::InnerProduct => sq8_ip(a, b),
-            _ => sq8_l2_sq(a, b),
+            _ => Err(PgError::unimplemented(
+                "VECTOR-SQ8-METRIC",
+                format!("SQ8 quantization does not support distance metric {metric:?}"),
+            )),
         }
     }
 }
 
-/// Quantize a dense `f32` vector to SQ8 bytes when `metric` supports SQ8 scoring.
+/// Quantize a dense `f32` vector to SQ8 bytes when `metric` supports SQ8 scoring and all elements
+/// are finite.
 pub fn encode_sq8_if_supported(metric: VectorMetric, vec: &[f32]) -> Option<Vec<u8>> {
-    if vec.is_empty() || !matches!(metric, VectorMetric::L2 | VectorMetric::Cosine | VectorMetric::InnerProduct) {
+    if vec.is_empty()
+        || !matches!(metric, VectorMetric::L2 | VectorMetric::Cosine | VectorMetric::InnerProduct)
+        || !vec.iter().all(|v| v.is_finite())
+    {
         return None;
     }
     Some(Sq8Quantizer.encode(vec))
+}
+
+/// Cache key scoping a disk-backed HNSW node payload to an exact branch and MVCC snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DiskNodeCacheKey {
+    pub branch: BranchId,
+    pub idx_oid: Oid,
+    pub snap_seq: u64,
+    pub rowid: u64,
+}
+
+impl DiskNodeCacheKey {
+    #[inline]
+    pub const fn new(branch: BranchId, idx_oid: Oid, snap_seq: u64, rowid: u64) -> Self {
+        Self { branch, idx_oid, snap_seq, rowid }
+    }
 }
 
 /// Cached node payload for disk-backed HNSW beam search.
@@ -232,8 +256,8 @@ pub fn encode_sq8_if_supported(metric: VectorMetric, vec: &[f32]) -> Option<Vec<
 pub struct CachedDiskNode {
     pub qbytes: Vec<u8>,
     pub neighbors: Vec<Vec<u64>>,
+    neighbors_loaded: bool,
     bytes: usize,
-    last_used: u64,
 }
 
 impl CachedDiskNode {
@@ -243,28 +267,76 @@ impl CachedDiskNode {
             .map(|l| l.len().saturating_mul(std::mem::size_of::<u64>()))
             .sum();
         let bytes = qbytes.len().saturating_add(nb_bytes).saturating_add(64);
-        Self { qbytes, neighbors, bytes, last_used: 0 }
+        Self { qbytes, neighbors, neighbors_loaded: true, bytes }
+    }
+
+    /// Construct a cache entry holding only quantized vector bytes (neighbors fetched lazily).
+    pub fn from_qbytes(qbytes: Vec<u8>) -> Self {
+        let bytes = qbytes.len().saturating_add(64);
+        Self { qbytes, neighbors: Vec::new(), neighbors_loaded: false, bytes }
     }
 
     #[inline]
     pub fn layer_neighbors(&self, layer: usize) -> Option<&[u64]> {
+        if !self.neighbors_loaded {
+            return None;
+        }
         self.neighbors.get(layer).map(Vec::as_slice)
+    }
+
+    #[inline]
+    pub fn has_neighbors(&self) -> bool {
+        self.neighbors_loaded
     }
 }
 
-/// Bounded LRU cache for disk-backed HNSW node quantization payloads and adjacency lists.
+#[derive(Debug)]
+struct LruEntry {
+    key: DiskNodeCacheKey,
+    node: CachedDiskNode,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// Bounded O(1) LRU cache for disk-backed HNSW node quantization payloads and adjacency lists,
+/// keyed by `(BranchId, idx_oid, snap_seq, rowid)`.
 #[derive(Debug)]
 pub struct DiskHnswNodeCache {
     max_bytes: usize,
     used_bytes: usize,
-    clock: u64,
     evictions: u64,
-    entries: HashMap<(Oid, u64), CachedDiskNode>,
+    entries: HashMap<DiskNodeCacheKey, usize>,
+    slots: Vec<Option<LruEntry>>,
+    free: Vec<usize>,
+    head: Option<usize>, // most recently used
+    tail: Option<usize>, // least recently used
+}
+
+/// Return the bounded shared process-wide disk-backed HNSW node cache.
+pub fn global_disk_node_cache() -> &'static Mutex<DiskHnswNodeCache> {
+    static CACHE: OnceLock<Mutex<DiskHnswNodeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(DiskHnswNodeCache::with_mb(DEFAULT_NODE_CACHE_MB)))
+}
+
+/// Remove all entries for `idx_oid` from the shared process-wide node cache.
+pub fn invalidate_global_node_cache(idx_oid: Oid) {
+    if let Ok(mut guard) = global_disk_node_cache().lock() {
+        guard.invalidate_index(idx_oid);
+    }
 }
 
 impl DiskHnswNodeCache {
     pub fn with_max_bytes(max_bytes: usize) -> Self {
-        Self { max_bytes, used_bytes: 0, clock: 0, evictions: 0, entries: HashMap::new() }
+        Self {
+            max_bytes,
+            used_bytes: 0,
+            evictions: 0,
+            entries: HashMap::new(),
+            slots: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+        }
     }
     pub fn with_mb(node_cache_mb: usize) -> Self { Self::with_max_bytes(node_cache_mb.saturating_mul(1024 * 1024)) }
     #[inline] pub fn len(&self) -> usize { self.entries.len() }
@@ -273,52 +345,176 @@ impl DiskHnswNodeCache {
     #[inline] pub fn max_bytes(&self) -> usize { self.max_bytes }
     #[inline] pub fn evictions(&self) -> u64 { self.evictions }
 
-    /// Look up a cached node and refresh its LRU recency stamp.
-    pub fn get(&mut self, idx_oid: Oid, rowid: u64) -> Option<&CachedDiskNode> {
-        self.clock = self.clock.wrapping_add(1);
-        let stamp = self.clock;
-        let entry = self.entries.get_mut(&(idx_oid, rowid))?;
-        entry.last_used = stamp;
-        Some(entry)
+    #[inline]
+    fn default_key(idx_oid: Oid, rowid: u64) -> DiskNodeCacheKey {
+        DiskNodeCacheKey::new(BranchId([0u8; 16]), idx_oid, 0, rowid)
     }
 
-    /// Insert a node, evicting least-recently-used entries until within `max_bytes`.
-    pub fn insert(&mut self, idx_oid: Oid, rowid: u64, mut node: CachedDiskNode) {
+    fn unlink(&mut self, idx: usize) {
+        let (prev, next) = match self.slots[idx].as_ref() {
+            Some(e) => (e.prev, e.next),
+            None => return,
+        };
+        if let Some(p) = prev {
+            if let Some(pe) = self.slots[p].as_mut() {
+                pe.next = next;
+            }
+        } else {
+            self.head = next;
+        }
+        if let Some(n) = next {
+            if let Some(ne) = self.slots[n].as_mut() {
+                ne.prev = prev;
+            }
+        } else {
+            self.tail = prev;
+        }
+        if let Some(e) = self.slots[idx].as_mut() {
+            e.prev = None;
+            e.next = None;
+        }
+    }
+
+    fn push_front(&mut self, idx: usize) {
+        let old_head = self.head;
+        if let Some(e) = self.slots[idx].as_mut() {
+            e.prev = None;
+            e.next = old_head;
+        }
+        if let Some(h) = old_head {
+            if let Some(he) = self.slots[h].as_mut() {
+                he.prev = Some(idx);
+            }
+        } else {
+            self.tail = Some(idx);
+        }
+        self.head = Some(idx);
+    }
+
+    fn remove_slot(&mut self, idx: usize) {
+        self.unlink(idx);
+        if let Some(entry) = self.slots[idx].take() {
+            self.used_bytes = self.used_bytes.saturating_sub(entry.node.bytes);
+            self.free.push(idx);
+        }
+    }
+
+    /// Look up a cached node by full snapshot key and promote it to MRU in O(1).
+    pub fn get_keyed(&mut self, key: DiskNodeCacheKey) -> Option<&CachedDiskNode> {
+        let idx = *self.entries.get(&key)?;
+        self.unlink(idx);
+        self.push_front(idx);
+        self.slots[idx].as_ref().map(|e| &e.node)
+    }
+
+    /// Look up quantized bytes only (non-empty) and promote to MRU in O(1).
+    pub fn get_qbytes(&mut self, key: DiskNodeCacheKey) -> Option<Vec<u8>> {
+        let node = self.get_keyed(key)?;
+        if node.qbytes.is_empty() { None } else { Some(node.qbytes.clone()) }
+    }
+
+    /// Look up layer-0 neighbors only when previously loaded, promoting to MRU in O(1).
+    pub fn get_l0(&mut self, key: DiskNodeCacheKey) -> Option<Vec<u64>> {
+        let node = self.get_keyed(key)?;
+        node.layer_neighbors(0).map(|s| s.to_vec())
+    }
+
+    /// Look up a cached node in the unkeyed/local namespace and refresh its LRU position in O(1).
+    pub fn get(&mut self, idx_oid: Oid, rowid: u64) -> Option<&CachedDiskNode> {
+        self.get_keyed(Self::default_key(idx_oid, rowid))
+    }
+
+    /// Insert a node by full snapshot key, evicting LRU entries in O(1) until within `max_bytes`.
+    pub fn insert_keyed(&mut self, key: DiskNodeCacheKey, node: CachedDiskNode) {
         if self.max_bytes == 0 || node.bytes > self.max_bytes {
             return;
         }
-        if let Some(prev) = self.entries.remove(&(idx_oid, rowid)) {
-            self.used_bytes = self.used_bytes.saturating_sub(prev.bytes);
+        if let Some(prev_idx) = self.entries.remove(&key) {
+            self.remove_slot(prev_idx);
         }
         while self.used_bytes.saturating_add(node.bytes) > self.max_bytes {
             if !self.evict_lru() {
                 break;
             }
         }
-        self.clock = self.clock.wrapping_add(1);
-        node.last_used = self.clock;
         self.used_bytes = self.used_bytes.saturating_add(node.bytes);
-        self.entries.insert((idx_oid, rowid), node);
+        let entry = LruEntry { key, node, prev: None, next: None };
+        let idx = if let Some(slot_idx) = self.free.pop() {
+            self.slots[slot_idx] = Some(entry);
+            slot_idx
+        } else {
+            let slot_idx = self.slots.len();
+            self.slots.push(Some(entry));
+            slot_idx
+        };
+        self.entries.insert(key, idx);
+        self.push_front(idx);
     }
 
-    /// Remove all cached entries belonging to `idx_oid`.
+    /// Cache quantized bytes for `key`, preserving any already-loaded neighbors.
+    pub fn upsert_qbytes(&mut self, key: DiskNodeCacheKey, qbytes: Vec<u8>) {
+        if let Some(&idx) = self.entries.get(&key)
+            && let Some(existing) = self.slots[idx].as_ref()
+            && existing.node.has_neighbors()
+        {
+            let neighbors = existing.node.neighbors.clone();
+            self.insert_keyed(key, CachedDiskNode::new(qbytes, neighbors));
+            return;
+        }
+        self.insert_keyed(key, CachedDiskNode::from_qbytes(qbytes));
+    }
+
+    /// Cache layer-0 neighbors for `key`, preserving any already-cached quantized bytes.
+    pub fn upsert_l0(&mut self, key: DiskNodeCacheKey, l0: Vec<u64>) {
+        let qbytes = self
+            .entries
+            .get(&key)
+            .and_then(|&idx| self.slots[idx].as_ref())
+            .map(|e| e.node.qbytes.clone())
+            .unwrap_or_default();
+        self.insert_keyed(key, CachedDiskNode::new(qbytes, vec![l0]));
+    }
+
+    /// Insert a node in the unkeyed/local namespace, evicting LRU entries until within `max_bytes`.
+    pub fn insert(&mut self, idx_oid: Oid, rowid: u64, node: CachedDiskNode) {
+        self.insert_keyed(Self::default_key(idx_oid, rowid), node);
+    }
+
+    /// Remove all cached entries belonging to `idx_oid` across all branches and snapshots.
     pub fn invalidate_index(&mut self, idx_oid: Oid) {
-        let mut freed = 0usize;
-        self.entries.retain(|&(oid, _), v| {
-            if oid == idx_oid {
-                freed = freed.saturating_add(v.bytes);
-                false
-            } else {
-                true
+        let keys: Vec<DiskNodeCacheKey> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|k| k.idx_oid == idx_oid)
+            .collect();
+        for k in keys {
+            if let Some(idx) = self.entries.remove(&k) {
+                self.remove_slot(idx);
             }
-        });
-        self.used_bytes = self.used_bytes.saturating_sub(freed);
+        }
+    }
+
+    /// Remove all cached entries belonging to `(branch, idx_oid)`.
+    pub fn invalidate_branch_index(&mut self, branch: BranchId, idx_oid: Oid) {
+        let keys: Vec<DiskNodeCacheKey> = self
+            .entries
+            .keys()
+            .copied()
+            .filter(|k| k.branch == branch && k.idx_oid == idx_oid)
+            .collect();
+        for k in keys {
+            if let Some(idx) = self.entries.remove(&k) {
+                self.remove_slot(idx);
+            }
+        }
     }
 
     fn evict_lru(&mut self) -> bool {
-        let Some(key) = self.entries.iter().min_by_key(|(_, v)| v.last_used).map(|(k, _)| *k) else { return false };
-        let Some(removed) = self.entries.remove(&key) else { return false };
-        self.used_bytes = self.used_bytes.saturating_sub(removed.bytes);
+        let Some(idx) = self.tail else { return false };
+        let Some(key) = self.slots[idx].as_ref().map(|e| e.key) else { return false };
+        self.entries.remove(&key);
+        self.remove_slot(idx);
         self.evictions = self.evictions.saturating_add(1);
         true
     }
@@ -608,5 +804,53 @@ mod tests {
         txn.subxact_rollback(sp).expect("subxact_rollback");
         assert_eq!(load_sq8_bytes(&txn, idx_oid, 1).expect("load q1"), Some(q1));
         assert_eq!(load_sq8_bytes(&txn, idx_oid, 2).expect("q2 absent"), None);
+    }
+
+    #[test]
+    fn sq8_rejects_unsupported_metrics_and_non_finite() {
+        let q = Sq8Quantizer.encode(&[1.0, 2.0, 3.0]);
+        for metric in [VectorMetric::L1, VectorMetric::Hamming, VectorMetric::Jaccard] {
+            let err = Sq8Quantizer.distance(metric, &q, &q).unwrap_err();
+            assert_eq!(err.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
+            assert!(err.detail.as_deref().unwrap_or("").contains("VECTOR-SQ8-METRIC"));
+            assert!(encode_sq8_if_supported(metric, &[1.0, 2.0]).is_none());
+        }
+        assert!(encode_sq8_if_supported(VectorMetric::L2, &[1.0, f32::NAN]).is_none());
+        assert!(encode_sq8_if_supported(VectorMetric::L2, &[1.0, f32::INFINITY]).is_none());
+        assert!(encode_sq8_if_supported(VectorMetric::L2, &[1.0, f32::NEG_INFINITY]).is_none());
+    }
+
+    #[test]
+    fn shared_lru_cache_snapshot_branch_isolation_and_invalidation() {
+        let b1 = BranchId([1u8; 16]);
+        let b2 = BranchId([2u8; 16]);
+        let idx = 99001u32;
+        let k1 = DiskNodeCacheKey::new(b1, idx, 10, 1);
+        let k2 = DiskNodeCacheKey::new(b1, idx, 11, 1);
+        let k3 = DiskNodeCacheKey::new(b2, idx, 10, 1);
+        let mut cache = DiskHnswNodeCache::with_max_bytes(4096);
+        cache.upsert_qbytes(k1, vec![1, 2, 3]);
+        cache.insert_keyed(k2, CachedDiskNode::new(vec![4, 5, 6], vec![vec![7]]));
+        cache.upsert_qbytes(k3, vec![8, 9]);
+        // Snapshot & branch isolation.
+        assert_eq!(cache.get_qbytes(k1), Some(vec![1, 2, 3]));
+        assert_eq!(cache.get_l0(k1), None); // neighbors not yet loaded
+        cache.upsert_l0(k1, vec![42]);
+        assert_eq!(cache.get_qbytes(k1), Some(vec![1, 2, 3]));
+        assert_eq!(cache.get_l0(k1), Some(vec![42]));
+        assert_eq!(cache.get_qbytes(k2), Some(vec![4, 5, 6]));
+        assert_eq!(cache.get_qbytes(k3), Some(vec![8, 9]));
+        // Branch-scoped invalidation keeps other branch alive.
+        cache.invalidate_branch_index(b1, idx);
+        assert!(cache.get_keyed(k1).is_none() && cache.get_keyed(k2).is_none());
+        assert!(cache.get_keyed(k3).is_some());
+        // Full index invalidation clears remaining branch.
+        cache.invalidate_index(idx);
+        assert!(cache.is_empty() && cache.used_bytes() == 0);
+        // Global singleton invalidation smoke test.
+        let gk = DiskNodeCacheKey::new(b1, 99002, 5, 1);
+        global_disk_node_cache().lock().expect("lock").upsert_qbytes(gk, vec![10, 20]);
+        invalidate_global_node_cache(99002);
+        assert!(global_disk_node_cache().lock().expect("lock").get_keyed(gk).is_none());
     }
 }
