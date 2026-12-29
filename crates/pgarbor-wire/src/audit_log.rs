@@ -126,10 +126,8 @@ fn open_regular_file(path: &Path, create_append: bool) -> Result<(File, std::fs:
         use std::os::unix::fs::OpenOptionsExt;
         if create_append {
             opts.mode(0o600);
-            opts.custom_flags(libc::O_NOFOLLOW);
-        } else {
-            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path).map_err(|err| {
         let verb = if create_append { "open" } else { "read" };

@@ -152,10 +152,30 @@ pub struct ServerConfig {
 }
 
 /// Server-wide dynamic PII masking registry installed on every wire session.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ServerMasking {
     pub registry: Arc<pgarbor::MaskRegistry>,
     pub salt: Vec<u8>,
+}
+
+impl std::fmt::Debug for ServerMasking {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerMasking")
+            .field("registry", &self.registry)
+            .field("salt", &"<redacted>")
+            .field("salt_len", &self.salt.len())
+            .finish()
+    }
+}
+
+impl Drop for ServerMasking {
+    fn drop(&mut self) {
+        for byte in &mut self.salt {
+            // Volatile write + fence prevents the optimizer from eliding zeroization on drop.
+            unsafe { std::ptr::write_volatile(byte, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -446,5 +466,18 @@ mod tests {
     fn auth_policy_parse() {
         assert_eq!(AuthPolicy::parse("SCRAM-SHA-256"), Some(AuthPolicy::ScramSha256));
         assert_eq!(AuthPolicy::parse("nope"), None);
+    }
+
+    #[test]
+    fn server_masking_debug_redacts_salt() {
+        let secret = b"super-secret-masking-salt".to_vec();
+        let masking = ServerMasking {
+            registry: Arc::new(pgarbor::MaskRegistry::new()),
+            salt: secret,
+        };
+        let dbg = format!("{masking:?}");
+        assert!(!dbg.contains("super-secret-masking-salt"), "salt leaked in Debug: {dbg}");
+        assert!(dbg.contains("<redacted>"), "missing redaction marker: {dbg}");
+        assert!(dbg.contains("salt_len: 25"), "missing salt_len: {dbg}");
     }
 }
