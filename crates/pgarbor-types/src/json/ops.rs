@@ -912,7 +912,7 @@ fn json_get(s: &str, steps: &[JStep], as_text: bool) -> Result<Option<String>> {
     if !as_text {
         return Ok(Some(raw.to_string()));
     }
-    let trimmed = raw.trim_start_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r'));
+    let trimmed = raw.trim_start_matches([' ', '\t', '\n', '\r']);
     match trimmed.as_bytes().first() {
         Some(b'"') => Ok(Some(decode_json_string(trimmed)?)),
         Some(b'n') => Ok(None),

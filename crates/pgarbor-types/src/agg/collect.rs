@@ -19,6 +19,7 @@
 //!   joined by `, ` + ` }`), duplicates KEPT (`{ "a" : 1, "a" : 2 }`); NULL key → 22023
 //!   `field name must not be null`; `_strict` skips NULL values; `_unique` errors on duplicate keys with
 //!   22030 `duplicate JSON object key value: "a"`. `jsonb_object_agg` → normalized jsonb object (last wins).
+//!
 //! Zero rows → NULL for all of these.
 //!
 //! Implementation notes (from the PG 18 C sources):
@@ -223,12 +224,11 @@ impl StringAggBuf {
             }
             StringAggBuf::Runs { len, parts } => {
                 *len += delim.len() + value.len();
-                if let Some((last_d, last_v, count)) = parts.last_mut() {
-                    if last_d == delim && last_v == value {
+                if let Some((last_d, last_v, count)) = parts.last_mut()
+                    && last_d == delim && last_v == value {
                         *count += 1;
                         return;
                     }
-                }
                 parts.push((delim.to_string(), value.to_string(), 1));
             }
         }

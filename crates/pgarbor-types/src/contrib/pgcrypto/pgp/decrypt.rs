@@ -309,7 +309,7 @@ pub(super) fn decrypt(
 ) -> Result<Vec<u8>, Error> {
     let public = match secret {
         Secret::Public { key, password } => Some(key::read(key, *password, true)?),
-        Secret::Symmetric(password) if password.is_empty() => return Err(Fault::Argument.into()),
+        Secret::Symmetric(b"") => return Err(Fault::Argument.into()),
         Secret::Symmetric(_) => None,
     };
     let mut message = Message {

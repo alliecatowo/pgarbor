@@ -144,11 +144,10 @@ pub fn lookup_zone_in(setting: &TimeZoneSetting, name: &str) -> Result<std::resu
             return Ok(Ok(ZoneSpec::Region(format!("{zone_name}{ABBREV_SEPARATOR}{name}"))));
         }
     }
-    if let TimeZoneSetting::Fixed { name: zone_name, secs_east } = setting {
-        if !name.is_empty() && fixed_abbrev(zone_name, *secs_east).eq_ignore_ascii_case(name) {
+    if let TimeZoneSetting::Fixed { name: zone_name, secs_east } = setting
+        && !name.is_empty() && fixed_abbrev(zone_name, *secs_east).eq_ignore_ascii_case(name) {
             return Ok(Ok(ZoneSpec::Fixed { secs_east: *secs_east, abbrev: Some(name.to_ascii_uppercase()) }));
         }
-    }
     lookup_zone(name)
 }
 
@@ -198,11 +197,10 @@ fn region(word: &str) -> Result<(&'static Zone, Option<&str>)> {
     if let Some((zone_name, abbrev)) = word.split_once(ABBREV_SEPARATOR) {
         return Ok((session_zone(zone_name)?, Some(abbrev)));
     }
-    if let Some((_, _, _, reference)) = find_abbrev(word) {
-        if !reference.is_empty() {
+    if let Some((_, _, _, reference)) = find_abbrev(word)
+        && !reference.is_empty() {
             return Ok((session_zone(reference)?, Some(word)));
         }
-    }
     Ok((session_zone(word)?, None))
 }
 
@@ -405,11 +403,10 @@ pub fn abbrev_at_utc(setting: &TimeZoneSetting, utc_ts: i64) -> Result<String> {
 /// The abbreviation of a fixed setting is the name its POSIX string gives: `<+0530>-5:30` prints
 /// `+0530`, `UTC+3` prints `UTC`, and a bare `+05:30` has none.
 fn fixed_abbrev(name: &str, secs_east: i32) -> String {
-    if etc_gmt_offset(name).is_none() {
-        if let Some(rules) = Zone::posix(name) {
+    if etc_gmt_offset(name).is_none()
+        && let Some(rules) = Zone::posix(name) {
             return rules.at(0).abbrev.clone();
         }
-    }
     abbrev_text(i64::from(secs_east))
 }
 
@@ -591,7 +588,7 @@ fn hms_text(abs: u64) -> String {
     let rem = abs % 3600;
     if rem != 0 {
         s.push_str(&format!(":{:02}", rem / 60));
-        if rem % 60 != 0 {
+        if !rem.is_multiple_of(60) {
             s.push_str(&format!(":{:02}", rem % 60));
         }
     }

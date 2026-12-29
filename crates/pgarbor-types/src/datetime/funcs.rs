@@ -1187,7 +1187,7 @@ fn make_interval(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
         return Err(PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "value out of range: overflow"));
     }
     let scaled = scaled.round_ties_even();
-    if !(scaled >= -9_223_372_036_854_775_808.0 && scaled < 9_223_372_036_854_775_808.0) {
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&scaled) {
         return Err(interval_out_of_range());
     }
     let micros = base.checked_add(scaled as i64).ok_or_else(interval_out_of_range)?;

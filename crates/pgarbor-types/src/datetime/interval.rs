@@ -231,11 +231,11 @@ fn interval_oor() -> PgError {
 }
 
 fn fits_i32(x: f64) -> bool {
-    x >= -2147483648.0 && x < 2147483648.0
+    (-2147483648.0..2147483648.0).contains(&x)
 }
 
 fn fits_i64(x: f64) -> bool {
-    x >= -9223372036854775808.0 && x < 9223372036854775808.0
+    (-9223372036854775808.0..9223372036854775808.0).contains(&x)
 }
 
 fn finite_result(months: Option<i32>, days: Option<i32>, micros: Option<i64>) -> Result<Interval> {
@@ -399,7 +399,7 @@ fn adjust_for_typmod(mut iv: Interval, typmod: i32) -> Result<Interval> {
     }
 
     if precision != fld::FULL_PRECISION {
-        if precision < 0 || precision > MAX_INTERVAL_PRECISION {
+        if !(0..=MAX_INTERVAL_PRECISION).contains(&precision) {
             return Err(PgError::new(
                 SqlState::INVALID_PARAMETER_VALUE,
                 format!("interval({precision}) precision must be between 0 and {MAX_INTERVAL_PRECISION}"),
@@ -814,7 +814,7 @@ fn decode_time_common(s: &[u8], range: i32) -> DtResult<(i64, i32, i32, i32)> {
         return Err(DtErr::BadFormat);
     }
 
-    if hour < 0 || min < 0 || min > 59 || sec < 0 || sec > 60 || fsec < 0 || fsec > USECS_PER_SEC as i32 {
+    if hour < 0 || !(0..=59).contains(&min) || !(0..=60).contains(&sec) || fsec < 0 || fsec > USECS_PER_SEC as i32 {
         return Err(DtErr::FieldOverflow);
     }
     Ok((hour, min, sec, fsec))
@@ -925,7 +925,7 @@ fn decode_interval(fields: &[Field], range: i32, style: IntervalStyle) -> DtResu
                     if rest.first() == Some(&b'-') {
                         // SQL "years-months" syntax
                         let (mut val2, n2, ovf2) = strtoint(&rest[1..]);
-                        if ovf2 || val2 < 0 || val2 >= MONTHS_PER_YEAR {
+                        if ovf2 || !(0..MONTHS_PER_YEAR).contains(&val2) {
                             return Err(DtErr::FieldOverflow);
                         }
                         if !rest[1 + n2..].is_empty() {
@@ -1152,7 +1152,7 @@ fn strtod_prefix(s: &[u8], start: usize) -> Option<(f64, usize)> {
     }
     if v == 0.0 {
         // underflow (ERANGE) if any mantissa digit is nonzero
-        let mantissa_end = text.find(|c| c == 'e' || c == 'E').unwrap_or(text.len());
+        let mantissa_end = text.find(['e', 'E']).unwrap_or(text.len());
         if text[..mantissa_end].bytes().any(|c| (b'1'..=b'9').contains(&c)) {
             return None;
         }
@@ -1173,7 +1173,7 @@ fn parse_iso_number(s: &[u8], p: usize) -> DtResult<(i64, f64, usize)> {
         }
     }
     let (val, end) = strtod_prefix(s, p).ok_or(DtErr::BadFormat)?;
-    if val.is_nan() || val < -1.0e15 || val > 1.0e15 {
+    if val.is_nan() || !(-1.0e15..=1.0e15).contains(&val) {
         return Err(DtErr::FieldOverflow);
     }
     let ipart = if val >= 0.0 { val.floor() as i64 } else { -((-val).floor() as i64) };

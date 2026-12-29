@@ -288,13 +288,21 @@ impl Cube {
     fn contains(&self, other: &Cube) -> bool {
         let shared = self.dim().min(other.dim());
         (shared..other.dim()).all(|i| other.a[i] == 0.0 && other.b[i] == 0.0)
-            && (0..shared).all(|i| !(self.low(i) > other.low(i)) && !(self.high(i) < other.high(i)))
+            && (0..shared).all(|i| {
+                self.low(i).partial_cmp(&other.low(i)) != Some(Ordering::Greater)
+                    && self.high(i).partial_cmp(&other.high(i)) != Some(Ordering::Less)
+            })
     }
 
     fn overlaps(&self, other: &Cube) -> bool {
         let (a, b) = if self.dim() < other.dim() { (other, self) } else { (self, other) };
-        (0..b.dim()).all(|i| !(a.low(i) > b.high(i)) && !(a.high(i) < b.low(i)))
-            && (b.dim()..a.dim()).all(|i| !(a.low(i) > 0.0) && !(a.high(i) < 0.0))
+        (0..b.dim()).all(|i| {
+            a.low(i).partial_cmp(&b.high(i)) != Some(Ordering::Greater)
+                && a.high(i).partial_cmp(&b.low(i)) != Some(Ordering::Less)
+        }) && (b.dim()..a.dim()).all(|i| {
+            a.low(i).partial_cmp(&0.0) != Some(Ordering::Greater)
+                && a.high(i).partial_cmp(&0.0) != Some(Ordering::Less)
+        })
     }
 
     /// Combine the lower and upper bounds of each dimension; a missing dimension is zero.

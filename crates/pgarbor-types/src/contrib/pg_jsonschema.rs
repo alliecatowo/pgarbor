@@ -357,13 +357,12 @@ fn percent_decode(input: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
                 out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
-        }
         out.push(bytes[i]);
         i += 1;
     }
@@ -455,18 +454,16 @@ fn validate(
     }
 
     // const
-    if let Some(expected) = obj_get(pairs, "const") {
-        if !json_eq(instance, expected) {
+    if let Some(expected) = obj_get(pairs, "const")
+        && !json_eq(instance, expected) {
             return Ok(false);
         }
-    }
 
     // enum
-    if let Some(Jsonb::Array(variants)) = obj_get(pairs, "enum") {
-        if !variants.iter().any(|v| json_eq(instance, v)) {
+    if let Some(Jsonb::Array(variants)) = obj_get(pairs, "enum")
+        && !variants.iter().any(|v| json_eq(instance, v)) {
             return Ok(false);
         }
-    }
 
     // Numeric keywords (Draft 4 boolean exclusiveMinimum/Maximum + Draft 6/7/2020-12 numeric form).
     if let Jsonb::Number(n) = instance {
@@ -483,11 +480,10 @@ fn validate(
                 return Ok(false);
             }
         }
-        if let Some(Jsonb::Number(min)) = obj_get(pairs, "exclusiveMinimum") {
-            if n.pg_cmp(min) != Ordering::Greater {
+        if let Some(Jsonb::Number(min)) = obj_get(pairs, "exclusiveMinimum")
+            && n.pg_cmp(min) != Ordering::Greater {
                 return Ok(false);
             }
-        }
         if let Some(Jsonb::Number(max)) = obj_get(pairs, "maximum") {
             let ord = n.pg_cmp(max);
             if excl_max_bool {
@@ -498,11 +494,10 @@ fn validate(
                 return Ok(false);
             }
         }
-        if let Some(Jsonb::Number(max)) = obj_get(pairs, "exclusiveMaximum") {
-            if n.pg_cmp(max) != Ordering::Less {
+        if let Some(Jsonb::Number(max)) = obj_get(pairs, "exclusiveMaximum")
+            && n.pg_cmp(max) != Ordering::Less {
                 return Ok(false);
             }
-        }
         if let Some(Jsonb::Number(factor)) = obj_get(pairs, "multipleOf") {
             if factor.pg_cmp(&Numeric::zero()) != Ordering::Greater {
                 return Err(invalid_schema("JSON Schema \"multipleOf\" must be strictly greater than 0"));
@@ -602,15 +597,14 @@ fn validate(
                             return Ok(false);
                         }
                     }
-                    if items.len() > tuple_schemas.len() {
-                        if let Some(addl) = obj_get(pairs, "additionalItems") {
+                    if items.len() > tuple_schemas.len()
+                        && let Some(addl) = obj_get(pairs, "additionalItems") {
                             for elem in &items[tuple_schemas.len()..] {
                                 if !validate(root, addl, elem, depth + 1, check_interrupts)? {
                                     return Ok(false);
                                 }
                             }
                         }
-                    }
                 }
                 // Single schema: applies to remaining elements after prefixItems (or all elements).
                 sub_schema @ (Jsonb::Object(_) | Jsonb::Bool(_)) => {
@@ -668,11 +662,10 @@ fn validate(
 
         if let Some(ps) = prop_schemas {
             for (k, sub_schema) in ps {
-                if let Some(val) = obj_get(inst_pairs, k) {
-                    if !validate(root, sub_schema, val, depth + 1, check_interrupts)? {
+                if let Some(val) = obj_get(inst_pairs, k)
+                    && !validate(root, sub_schema, val, depth + 1, check_interrupts)? {
                         return Ok(false);
                     }
-                }
             }
         }
 
@@ -720,11 +713,10 @@ fn validate(
             return Ok(false);
         }
     }
-    if let Some(not_schema) = obj_get(pairs, "not") {
-        if validate(root, not_schema, instance, depth + 1, check_interrupts)? {
+    if let Some(not_schema) = obj_get(pairs, "not")
+        && validate(root, not_schema, instance, depth + 1, check_interrupts)? {
             return Ok(false);
         }
-    }
 
     Ok(true)
 }

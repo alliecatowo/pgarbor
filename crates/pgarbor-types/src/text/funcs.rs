@@ -1231,26 +1231,22 @@ fn hex_run(b: &[u8]) -> Option<u32> {
 
 /// Escape at the start of `rest` (which begins with a backslash): (code point, byte width).
 fn unicode_escape(rest: &[u8]) -> Option<(u32, usize)> {
-    if rest.len() >= 5 {
-        if let Some(v) = hex_run(&rest[1..5]) {
+    if rest.len() >= 5
+        && let Some(v) = hex_run(&rest[1..5]) {
             return Some((v, 5));
         }
-    }
-    if rest.len() >= 6 && rest[1] == b'u' {
-        if let Some(v) = hex_run(&rest[2..6]) {
+    if rest.len() >= 6 && rest[1] == b'u'
+        && let Some(v) = hex_run(&rest[2..6]) {
             return Some((v, 6));
         }
-    }
-    if rest.len() >= 8 && rest[1] == b'+' {
-        if let Some(v) = hex_run(&rest[2..8]) {
+    if rest.len() >= 8 && rest[1] == b'+'
+        && let Some(v) = hex_run(&rest[2..8]) {
             return Some((v, 8));
         }
-    }
-    if rest.len() >= 10 && rest[1] == b'U' {
-        if let Some(v) = hex_run(&rest[2..10]) {
+    if rest.len() >= 10 && rest[1] == b'U'
+        && let Some(v) = hex_run(&rest[2..10]) {
             return Some((v, 10));
         }
-    }
     None
 }
 
@@ -1540,13 +1536,13 @@ mod tests {
         assert_eq!(call(1258, &[t("caf"), Datum::Text(enc(b"\xc3"))], &[]).unwrap(), trunc);
         assert_eq!(call(1258, &[Datum::Text(enc(b"\xc3")), Datum::Text(enc(b"\xa9"))], &[]).unwrap(), t("é"));
         // length (oid 1317 = textlen), octet_length (oid 1374 = textoctetlen)
-        assert_eq!(call(1317, &[good.clone()], &[]).unwrap(), i(4));
-        assert_eq!(call(1317, &[trunc.clone()], &[]).unwrap_err().message, "invalid byte sequence for encoding \"UTF8\": 0xc3");
-        assert_eq!(call(1317, &[with_nul.clone()], &[]).unwrap(), i(4));
-        assert_eq!(call(1317, &[trunc_nul.clone()], &[]).unwrap(), i(8));
-        assert_eq!(call(1374, &[trunc.clone()], &[]).unwrap(), i(4));
-        assert_eq!(call(1374, &[with_nul.clone()], &[]).unwrap(), i(10));
-        assert_eq!(call(1374, &[trunc_nul.clone()], &[]).unwrap(), i(9));
+        assert_eq!(call(1317, std::slice::from_ref(&good), &[]).unwrap(), i(4));
+        assert_eq!(call(1317, std::slice::from_ref(&trunc), &[]).unwrap_err().message, "invalid byte sequence for encoding \"UTF8\": 0xc3");
+        assert_eq!(call(1317, std::slice::from_ref(&with_nul), &[]).unwrap(), i(4));
+        assert_eq!(call(1317, std::slice::from_ref(&trunc_nul), &[]).unwrap(), i(8));
+        assert_eq!(call(1374, std::slice::from_ref(&trunc), &[]).unwrap(), i(4));
+        assert_eq!(call(1374, std::slice::from_ref(&with_nul), &[]).unwrap(), i(10));
+        assert_eq!(call(1374, std::slice::from_ref(&trunc_nul), &[]).unwrap(), i(9));
         // substr (oid 877)
         assert_eq!(call(877, &[trunc.clone(), i(1), i(3)], &[]).unwrap(), t("caf"));
         assert_eq!(call(877, &[trunc.clone(), i(1), i(4)], &[]).unwrap_err().message, "invalid byte sequence for encoding \"UTF8\": 0xc3");
@@ -1556,8 +1552,8 @@ mod tests {
         // reverse (oid 3062)
         assert_eq!(call(3062, &[good], &[]).unwrap(), t("éfac"));
         assert_eq!(call(3062, &[trunc], &[]).unwrap_err().message, "invalid byte sequence for encoding \"UTF8\": 0xc3");
-        assert_eq!(call(3062, &[with_nul.clone()], &[]).unwrap(), Datum::Text(enc(b"abcd\x00\xc3\xa9fac")));
-        let rev2 = call(3062, &[call(3062, &[with_nul.clone()], &[]).unwrap()], &[]).unwrap();
+        assert_eq!(call(3062, std::slice::from_ref(&with_nul), &[]).unwrap(), Datum::Text(enc(b"abcd\x00\xc3\xa9fac")));
+        let rev2 = call(3062, &[call(3062, std::slice::from_ref(&with_nul), &[]).unwrap()], &[]).unwrap();
         assert_eq!(rev2, with_nul);
         assert_eq!(call(3062, &[trunc_nul], &[]).unwrap(), Datum::Text(enc(b"abcd\xc3\x00fac")));
         // ascii (oid 1620)

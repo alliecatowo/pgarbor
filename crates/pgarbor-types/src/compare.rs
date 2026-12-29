@@ -21,6 +21,7 @@
 //!   `env.composite_fields` (NULL fields last).
 //! - ranges/multiranges: see `crate::range`.
 //! - unsupported types → 0A000 via `PgError::unimplemented("TYP-49", ...)`.
+//!
 //! NULL handling: `cmp_datums` orders NULL after every non-NULL value (NULLS LAST) and NULL = NULL;
 //! `sql_eq` implements three-valued `=` (NULL operand → None); `not_distinct` implements
 //! `IS NOT DISTINCT FROM` (NULLs equal).
@@ -157,23 +158,21 @@ fn kind_of(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
 /// Two values of a polymorphic `anyarray` are compared only when their element types agree (PG `array_cmp`
 /// and `array_eq`: 42804 `cannot compare arrays of different element types`).
 fn check_anyarray_pair(ty: TypeId, a: &Datum, b: &Datum) -> Result<()> {
-    if let (ty_oid, Datum::Array(x), Datum::Array(y)) = (ty.oid, a, b) {
-        if ty_oid == oids::ANYARRAY && x.elem != y.elem {
+    if let (ty_oid, Datum::Array(x), Datum::Array(y)) = (ty.oid, a, b)
+        && ty_oid == oids::ANYARRAY && x.elem != y.elem {
             return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot compare arrays of different element types"));
         }
-    }
     Ok(())
 }
 
 /// Kind of a non-NULL value of declared type `ty`. A polymorphic `anyarray` (a column of
 /// `pg_stats.histogram_bounds`, say) has no element type of its own: the value's array carries it.
 fn kind_for_value(env: &dyn TypeEnv, ty: TypeId, value: &Datum) -> Result<Kind> {
-    if ty.oid == oids::ANYARRAY {
-        if let Datum::Array(a) = value {
+    if ty.oid == oids::ANYARRAY
+        && let Datum::Array(a) = value {
             let elem = if a.elem == 0 { Kind::Text } else { classify(env, a.elem)? };
             return Ok(Kind::Array(Box::new(elem)));
         }
-    }
     kind_of(env, ty)
 }
 

@@ -220,8 +220,8 @@ pub fn enforce_typmod(ctx: &FuncCtx, ty: TypeId, value: Datum, explicit: bool) -
             other => Err(type_mismatch("interval", &other)),
         },
         _ => {
-            if let Some(info) = ctx.env.type_info(ty.oid) {
-                if crate::contrib::vector::is_vector_input(info.input) {
+            if let Some(info) = ctx.env.type_info(ty.oid)
+                && crate::contrib::vector::is_vector_input(info.input) {
                     return match value {
                         Datum::Text(s) => {
                             crate::contrib::vector::check_vector_typmod_text(info.input, &s, typmod)?;
@@ -230,7 +230,6 @@ pub fn enforce_typmod(ctx: &FuncCtx, ty: TypeId, value: Datum, explicit: bool) -
                         other => Err(type_mismatch(&info.name, &other)),
                     };
                 }
-            }
             Ok(value)
         }
     }
@@ -372,11 +371,10 @@ fn interval_typmod_encode(range: i32, precision: i32) -> i32 {
 
 /// `intervaltypmodin`: `[range]` or `[range, precision]`.
 fn interval_typmod_in(mods: &[i32], warnings: &mut Vec<PgError>) -> Result<i32> {
-    if let Some(&range) = mods.first() {
-        if !VALID_INTERVAL_RANGES.contains(&range) {
+    if let Some(&range) = mods.first()
+        && !VALID_INTERVAL_RANGES.contains(&range) {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "invalid INTERVAL type modifier"));
         }
-    }
     match mods {
         [range] => {
             if *range != iv::FULL_RANGE {

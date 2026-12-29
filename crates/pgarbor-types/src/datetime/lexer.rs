@@ -17,6 +17,7 @@
 //!   → SPECIAL (`-infinity`, `+infinity`); otherwise error.
 //! - Other punctuation is skipped as a separator (PG `ispunct` handling) where allowed, else BadFormat.
 //! - Max 25 fields (MAXDATEFIELDS); exceeding → `DtErr::BadFormat`.
+//!
 //! Example: `"2024-02-29 13:01:02.5+02"` → [Date("2024-02-29"), Time("13:01:02.5"), Tz("+02")];
 //! `"1999-01-08 04:05:06 -8:00"` → [Date, Time("04:05:06"), Tz("-8:00")];
 //! `"January 8, 1999"` → [String("january"), Number("8"), Number("1999")].

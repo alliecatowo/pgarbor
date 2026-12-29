@@ -715,7 +715,7 @@ fn read_numeric(r: &mut Reader<'_>, allow_special: bool) -> Result<Numeric> {
             }
             Ok(Numeric::Finite(BigDecimal::new(int, scale as i64)))
         }
-        1 | 2 | 3 if allow_special => Ok(match kind {
+        1..=3 if allow_special => Ok(match kind {
             1 => Numeric::NaN,
             2 => Numeric::PosInf,
             _ => Numeric::NegInf,
@@ -822,7 +822,8 @@ fn skip_jsonb_object(r: &mut Reader<'_>, depth: usize) -> Result<()> {
 }
 
 /// Read the array header; returns (elem oid, dims, nitems).
-fn read_array_header(r: &mut Reader<'_>) -> Result<(u32, Vec<(i32, i32)>, usize)> {
+type ArrayHeader = (u32, Vec<(i32, i32)>, usize);
+fn read_array_header(r: &mut Reader<'_>) -> Result<ArrayHeader> {
     let elem = u32::try_from(r.varint()?).map_err(|_| bad("array element oid out of range"))?;
     let ndims = r.u8()? as usize;
     if ndims > MAXDIM {
@@ -831,8 +832,7 @@ fn read_array_header(r: &mut Reader<'_>) -> Result<(u32, Vec<(i32, i32)>, usize)
     let mut dims = Vec::with_capacity(ndims);
     let mut product: u64 = if ndims == 0 { 0 } else { 1 };
     for _ in 0..ndims {
-        let len = r.i32()?;
-        let lb = r.i32()?;
+        let (len, lb) = (r.i32()?, r.i32()?);
         if len < 0 {
             return Err(bad("negative array dimension"));
         }
@@ -1152,12 +1152,12 @@ pub fn decode_columns(bytes: &[u8], wanted: &[usize], ncols_hint: usize) -> Resu
     let (mut r, n) = read_header(bytes)?;
     let mut out = vec![Datum::Null; ncols_hint.max(n)];
     let mut wi = 0usize;
-    for i in 0..n {
+    for (i, slot) in out.iter_mut().enumerate().take(n) {
         while wi < wanted.len() && wanted[wi] < i {
             wi += 1;
         }
         if wi < wanted.len() && wanted[wi] == i {
-            out[i] = read_value(&mut r, 0)?;
+            *slot = read_value(&mut r, 0)?;
         } else {
             skip_value(&mut r, 0)?;
         }

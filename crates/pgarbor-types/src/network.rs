@@ -300,11 +300,10 @@ fn parse_v6(s: &str) -> Option<Inet> {
     {
         text.pop();
     }
-    if let Some(dots) = text.rsplit(':').next().map(|tail| tail.matches('.').count()) {
-        if (1..3).contains(&dots) {
+    if let Some(dots) = text.rsplit(':').next().map(|tail| tail.matches('.').count())
+        && (1..3).contains(&dots) {
             text.push_str(&".0".repeat(3 - dots));
         }
-    }
     Some(Inet::new(true, bits, text.parse::<Ipv6Addr>().ok()?.octets()))
 }
 

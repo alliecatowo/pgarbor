@@ -70,15 +70,15 @@ enum S {
     AsciiWord,
     Word,
     UInt,
-    SIntFirst,
-    SInt,
+    SignedIntFirst,
+    SignedInt,
     Space,
     UDecimalFirst,
     UDecimal,
     DecimalFirst,
     Decimal,
     VerVersion,
-    SVerVersion,
+    SemVerVersion,
     VersionFirst,
     Version,
     MantissaFirst,
@@ -236,8 +236,8 @@ fn rules(state: S) -> &'static [Rule] {
             r(Ascii, Next, S::AsciiWord),
             r(Alpha, Next, S::Word),
             r(Digit, Next, S::UInt),
-            r(C(b'-'), Push, S::SIntFirst),
-            r(C(b'+'), Push, S::SIntFirst),
+            r(C(b'-'), Push, S::SignedIntFirst),
+            r(C(b'+'), Push, S::SignedIntFirst),
             r(C(b'&'), Push, S::EntityFirst),
             r(C(b'~'), Push, S::FileTwiddle),
             r(C(b'/'), Push, S::FileFirst),
@@ -295,8 +295,8 @@ fn rules(state: S) -> &'static [Rule] {
             r(C(b'/'), Push, S::FileFirst),
             emit(Any, UNSIGNEDINT),
         ],
-        S::SIntFirst => table![POP_EOF, r(Digit, Commit, S::SInt), POP],
-        S::SInt => table![
+        S::SignedIntFirst => table![POP_EOF, r(Digit, Commit, S::SignedInt), POP],
+        S::SignedInt => table![
             emit(Eof, SIGNEDINT),
             stay(Digit, Next),
             r(C(b'.'), Push, S::DecimalFirst),
@@ -333,8 +333,8 @@ fn rules(state: S) -> &'static [Rule] {
             r(C(b'E'), Push, S::MantissaFirst),
             emit(Any, DECIMAL),
         ],
-        S::VerVersion => table![POP_EOF, r(Digit, RerunClear, S::SVerVersion), POP],
-        S::SVerVersion => table![
+        S::VerVersion => table![POP_EOF, r(Digit, RerunClear, S::SemVerVersion), POP],
+        S::SemVerVersion => table![
             Rule(Digit, EmitClear(SPACE), Some(S::Base), Special::Rewind),
             stay(Any, Next),
         ],
@@ -868,12 +868,11 @@ impl<'a> Machine<'a> {
                     }
                     match self.saved.pop() {
                         Some(saved) => {
-                            if let Some(probe) = self.host_probe {
-                                if is_host_entry_source(saved.state) {
+                            if let Some(probe) = self.host_probe
+                                && is_host_entry_source(saved.state) {
                                     self.dead_host = Some(probe);
                                     self.host_probe = None;
                                 }
-                            }
                             self.current = saved;
                             from = saved.resume;
                         }

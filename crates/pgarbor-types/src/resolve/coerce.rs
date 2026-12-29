@@ -23,6 +23,7 @@
 //!    implicitly cast to candidate → candidate = T (also prefer T if it is the preferred type of the category).
 //! 3. Return the candidate. `context` strings: "UNION", "INTERSECT", "EXCEPT", "CASE", "COALESCE",
 //!    "GREATEST", "LEAST", "VALUES", "ARRAY", "IN".
+//!
 //! Oracle: `select 1 union select 2.5` → numeric; `coalesce(1, 2.5::float4)` → real;
 //! `case when true then 1 else 2::int8 end` → bigint; `array[1, 2.5]` → numeric[].
 //! `verify_common_type`: every input must be implicitly coercible to the result, else 42846

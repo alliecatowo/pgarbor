@@ -1126,7 +1126,7 @@ fn array_replace_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 /// Shared body of `array_fill` and `array_fill_with_lower_bounds` (PG `array_fill_internal`).
 fn array_fill_common(ctx: &FuncCtx, value: &Datum, dims_d: &Datum, lbs_d: Option<&Datum>) -> Result<Datum> {
     let elmtype = ctx.arg_type(0).oid;
-    if dims_d.is_null() || lbs_d.map_or(false, |d| d.is_null()) {
+    if dims_d.is_null() || lbs_d.is_some_and(|d| d.is_null()) {
         return Err(PgError::new(
             SqlState::NULL_VALUE_NOT_ALLOWED,
             "dimension array or low bound array cannot be null",

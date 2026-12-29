@@ -10,9 +10,9 @@
 //! - Otherwise escape format: bytes as-is, `\\` → backslash, `\ooo` (3 octal digits, first 0-3) → byte;
 //!   any other backslash use → 22P02 `invalid input syntax for type bytea` (no value in the message).
 //!   Non-ASCII characters are taken as their UTF-8 bytes (`'café'::bytea` = `\x636166c3a9`).
-//! Text output: `bytea_output = hex` → `\x` + lowercase hex (`\x0102`; empty → `\x`);
-//! `escape` → printable ASCII 0x20..=0x7E as-is except `\` → `\\`, others as `\ooo`.
-//! Binary: raw bytes.
+//!   Text output: `bytea_output = hex` → `\x` + lowercase hex (`\x0102`; empty → `\x`);
+//!   `escape` → printable ASCII 0x20..=0x7E as-is except `\` → `\\`, others as `\ooo`.
+//!   Binary: raw bytes.
 //!
 //! Owned procs (ImplModule::Bytea): `byteaeq byteane bytealt byteale byteagt byteage byteacmp
 //! bytea_larger bytea_smaller hashbytea(+extended)` (memcmp order, shorter prefix first), `byteacat` (`||`),
@@ -773,7 +773,7 @@ fn f_ge(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 fn f_cmp(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let a = arg_bytes(arg(args, 0)?)?;
     let b = arg_bytes(arg(args, 1)?)?;
-    let common = crate::compare::pg_memcmp(a.as_ref(), b.as_ref());
+    let common = crate::compare::pg_memcmp(a, b);
     if common != 0 {
         return Ok(Datum::Int4(common));
     }

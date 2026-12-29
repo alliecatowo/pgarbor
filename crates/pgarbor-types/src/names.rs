@@ -793,11 +793,10 @@ fn print_typmod(base: &str, oid: Oid, typmod_v: i32) -> Result<String> {
         oids::TIMETZ | oids::TIMESTAMPTZ => Some(" with time zone"),
         _ => None,
     };
-    if let Some(tz) = tz {
-        if !suffix.contains("time zone") {
+    if let Some(tz) = tz
+        && !suffix.contains("time zone") {
             suffix.push_str(tz);
         }
-    }
     Ok(format!("{base}{suffix}"))
 }
 

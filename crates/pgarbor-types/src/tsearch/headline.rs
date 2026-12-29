@@ -155,7 +155,7 @@ fn document<'a>(
     let analyzer = analyzer(ctx, config)?;
     if !config.headline {
         let message = "text search parser does not support headline creation";
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, message).into());
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, message));
     }
     let (mut mapped, mut places) = (Vec::new(), Vec::new());
     for token in p::parse(text)? {

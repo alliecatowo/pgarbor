@@ -1,8 +1,8 @@
 //! numeric sqrt / exp / ln / log / power (TYPE-05). Lease TYP-11 (sonnet).
 //!
-//! PG18 reference: `src/backend/utils/adt/numeric.c` — `numeric_sqrt` + `sqrt_var`, `numeric_exp`
-//! + `exp_var`, `numeric_ln` + `ln_var` + `estimate_ln_dweight`, `numeric_log` + `log_var`,
-//! `numeric_power` + `power_var` + `power_var_int` + `power_ten_int`.
+//! PG18 reference: `src/backend/utils/adt/numeric.c` — `numeric_sqrt` + `sqrt_var`,
+//! `numeric_exp` + `exp_var`, `numeric_ln` + `ln_var` + `estimate_ln_dweight`,
+//! `numeric_log` + `log_var`, `numeric_power` + `power_var` + `power_var_int` + `power_ten_int`.
 //!
 //! Results must be digit-exact with PG at PG's chosen result scale. Strategy: compute with
 //! BigDecimal using several guard digits beyond `rscale` (Newton iteration for sqrt; argument
@@ -247,7 +247,7 @@ fn exp_dec(arg: &BigDecimal, rscale: i64) -> Result<BigDecimal> {
     let (u, s) = arg.as_bigint_and_exponent();
     let mut x = if s <= w { u * pow10(w - s) } else { u / pow10(s - w) };
     if ndiv2 > 0 {
-        x = x / (BigInt::from(1u32) << (ndiv2 as usize));
+        x /= BigInt::from(1u32) << (ndiv2 as usize);
     }
     let one = pow10(w);
     // Taylor series: sum x^i / i!
@@ -339,7 +339,7 @@ fn ln2_fixed(w: i64) -> BigInt {
     let mut i: u32 = 0;
     loop {
         sum += &t / (2 * i + 1);
-        t = t / 9u32;
+        t /= 9u32;
         if t.sign() == Sign::NoSign {
             break;
         }
@@ -370,9 +370,9 @@ fn ln_dec(x: &BigDecimal, rscale: i64) -> Result<BigDecimal> {
     let mut n = u * &one;
     let mut dd = pow10(s);
     if k >= 0 {
-        dd = dd << (k as usize);
+        dd <<= k as usize;
     } else {
-        n = n << ((-k) as usize);
+        n <<= (-k) as usize;
     }
     let y = n / dd;
     // ln(y) = 2 atanh(z), z = (y-1)/(y+1)
@@ -554,11 +554,10 @@ fn power_var_int(base: &BigDecimal, exp: i32, exp_dscale: i64) -> Result<BigDeci
 fn power_var(base: &BigDecimal, exp: &BigDecimal) -> Result<BigDecimal> {
     if is_integral(exp) {
         let i = exp.with_scale_round(0, RoundingMode::Down).as_bigint_and_exponent().0;
-        if let Ok(v) = i64::try_from(&i) {
-            if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
+        if let Ok(v) = i64::try_from(&i)
+            && v >= i32::MIN as i64 && v <= i32::MAX as i64 {
                 return power_var_int(base, v as i32, dec_scale(exp));
             }
-        }
     }
     if dec_sign(base) == 0 {
         return Ok(zero_at(NUMERIC_MIN_SIG_DIGITS));
@@ -601,19 +600,17 @@ pub fn power(a: &Numeric, b: &Numeric) -> Result<Numeric> {
     if !a.is_finite() || !b.is_finite() {
         let one = BigDecimal::from(1i32);
         if a.is_nan() {
-            if let Numeric::Finite(d) = b {
-                if dec_sign(d) == 0 {
+            if let Numeric::Finite(d) = b
+                && dec_sign(d) == 0 {
                     return Ok(Numeric::from_i64(1));
                 }
-            }
             return Ok(Numeric::NaN);
         }
         if b.is_nan() {
-            if let Numeric::Finite(d) = a {
-                if *d == one {
+            if let Numeric::Finite(d) = a
+                && *d == one {
                     return Ok(Numeric::from_i64(1));
                 }
-            }
             return Ok(Numeric::NaN);
         }
         let sign1 = numeric_sign(a);
@@ -628,11 +625,10 @@ pub fn power(a: &Numeric, b: &Numeric) -> Result<Numeric> {
         if sign1 < 0 && !b_integral {
             return Err(err_complex());
         }
-        if let Numeric::Finite(d) = a {
-            if *d == one {
+        if let Numeric::Finite(d) = a
+            && *d == one {
                 return Ok(Numeric::from_i64(1));
             }
-        }
         if sign2 == 0 {
             return Ok(Numeric::from_i64(1));
         }
@@ -658,11 +654,10 @@ pub fn power(a: &Numeric, b: &Numeric) -> Result<Numeric> {
         if sign2 < 0 {
             return Ok(Numeric::zero());
         }
-        if let Numeric::Finite(d) = b {
-            if is_integral(d) && is_odd(d) {
+        if let Numeric::Finite(d) = b
+            && is_integral(d) && is_odd(d) {
                 return Ok(Numeric::NegInf);
             }
-        }
         return Ok(Numeric::PosInf);
     }
     match (a, b) {

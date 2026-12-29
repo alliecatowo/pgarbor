@@ -427,11 +427,10 @@ enum Jis {
 /// PG's mapping of a two-byte SJIS character, with NEC's and IBM's extensions.
 fn jis_of_sjis(c1: u8, c2: u8) -> Jis {
     let mut code = u32::from(u16::from_be_bytes([c1, c2]));
-    if (0xed40..0xf040).contains(&code) {
-        if let Some(&(_, sjis, _)) = cjk::IBM_KANJI.iter().find(|(nec, _, _)| *nec == code) {
+    if (0xed40..0xf040).contains(&code)
+        && let Some(&(_, sjis, _)) = cjk::IBM_KANJI.iter().find(|(nec, _, _)| *nec == code) {
             code = sjis;
         }
-    }
     let [_, _, c1, c2] = code.to_be_bytes();
     let alternate = |code: u16| {
         let [a, b] = code.to_be_bytes();

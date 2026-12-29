@@ -78,7 +78,7 @@ pub(crate) fn make(agg: &BuiltinAggregate, spec: &AggSpec, ctx: &FuncCtx) -> Res
                 return Err(arity_error(agg, "sort-column count", 0));
             }
             if spec.direct_args.len() != spec.arg_types.len() {
-                return Err(PgError::unimplemented("TYP-48", "multi-column hypothetical-set aggregate"));
+                return Err(arity_error(agg, "direct-argument count", spec.direct_args.len()));
             }
             let orders: Vec<ColOrder> = spec
                 .sort_orders
@@ -234,7 +234,7 @@ fn fraction_of(d: &Datum) -> Result<Option<f64>> {
 }
 
 fn check_fraction(p: f64) -> Result<()> {
-    if p < 0.0 || p > 1.0 || p.is_nan() {
+    if !(0.0..=1.0).contains(&p) || p.is_nan() {
         return Err(PgError::new(
             SqlState::NUMERIC_VALUE_OUT_OF_RANGE,
             format!("percentile value {} is not between 0 and 1", fmt_g(p)),
@@ -309,7 +309,7 @@ fn fmt_g(v: f64) -> String {
     let sci = format!("{:.*e}", (P - 1) as usize, v);
     let (mant, exp_str) = sci.split_once('e').unwrap_or((sci.as_str(), "0"));
     let x: i32 = exp_str.parse().unwrap_or(0);
-    if x < -4 || x >= P {
+    if !(-4..P).contains(&x) {
         let sign = if x < 0 { '-' } else { '+' };
         format!("{}e{}{:02}", strip_zeros(mant), sign, x.unsigned_abs())
     } else {
@@ -493,7 +493,7 @@ impl AggState for HypoState {
         let mut le: usize = 0;
         let mut distinct: usize = 0;
         for (i, row) in self.rows.iter().enumerate() {
-            let c = cmp_to_hypo(env, &self.types, &orders, row, &self.hypo)?;
+            let c = cmp_to_hypo(env, &self.types, orders, row, &self.hypo)?;
             if c != Ordering::Greater {
                 le += 1;
             }
@@ -686,5 +686,53 @@ mod tests {
         assert_eq!(fmt_g(0.0001), "0.0001");
         assert_eq!(fmt_g(1e20), "1e+20");
         assert_eq!(fmt_g(f64::NAN), "NaN");
+    }
+
+    #[test]
+    fn hypothetical_multi_column_rank_and_peers() {
+        let sort = [TypeId::INT4, TypeId::TEXT];
+        let orders = vec![
+            SortOrder { descending: false, nulls_first: false, collation: 0 },
+            SortOrder { descending: true, nulls_first: true, collation: 0 },
+        ];
+        // Sorted by (col1 ASC NULLS LAST, col2 DESC NULLS FIRST):
+        // (1, NULL), (1, 'b'), (1, 'a'), (2, 'b'), (2, 'b')
+        let rows = vec![
+            vec![Datum::Int4(1), Datum::Null],
+            vec![Datum::Int4(1), Datum::text("b")],
+            vec![Datum::Int4(1), Datum::text("a")],
+            vec![Datum::Int4(2), Datum::text("b")],
+            vec![Datum::Int4(2), Datum::text("b")],
+        ];
+        let hypo = vec![Datum::Int4(2), Datum::text("b")];
+        assert_eq!(
+            run_ordered(3986, &sort, TypeId::INT8, hypo.clone(), rows.clone(), orders.clone()).ok(),
+            Some(Datum::Int8(4))
+        );
+        assert_eq!(
+            run_ordered(3992, &sort, TypeId::INT8, hypo.clone(), rows.clone(), orders.clone()).ok(),
+            Some(Datum::Int8(4))
+        );
+        assert_eq!(
+            run_ordered(3988, &sort, TypeId::FLOAT8, hypo.clone(), rows.clone(), orders.clone()).ok(),
+            Some(Datum::Float8(3.0 / 5.0))
+        );
+        assert_eq!(
+            run_ordered(3990, &sort, TypeId::FLOAT8, hypo, rows, orders).ok(),
+            Some(Datum::Float8(6.0 / 6.0))
+        );
+    }
+
+    #[test]
+    fn hypothetical_mismatched_arity_is_internal_error() {
+        let err = run(
+            3986,
+            &[TypeId::INT4, TypeId::TEXT],
+            TypeId::INT8,
+            vec![Datum::Int4(1)],
+            Vec::new(),
+        )
+        .expect_err("mismatched arity must fail");
+        assert_eq!(err.sqlstate, SqlState::INTERNAL_ERROR);
     }
 }

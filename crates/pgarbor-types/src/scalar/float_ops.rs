@@ -52,7 +52,7 @@ use std::ops::{Add, Div, Mul, Neg, Sub};
 use std::sync::OnceLock;
 
 /// Radians per degree, PG `RADIANS_PER_DEGREE` (`float.h`).
-const RADIANS_PER_DEGREE: f64 = 0.0174532925199432957692;
+const RADIANS_PER_DEGREE: f64 = 0.017_453_292_519_943_295;
 /// PG `M_PI`.
 const M_PI: f64 = std::f64::consts::PI;
 
@@ -597,7 +597,7 @@ fn i8tof(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 /// PG `FLOAT8_FITS_IN_INT16` after `rint`: `[-32768, 32768)`, NaN never fits.
 fn to_i16(x: f64) -> Result<i16> {
     let r = x.round_ties_even();
-    if !(r >= -32768.0 && r < 32768.0) {
+    if !(-32768.0..32768.0).contains(&r) {
         return Err(err(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "smallint out of range"));
     }
     Ok(r as i16)
@@ -606,7 +606,7 @@ fn to_i16(x: f64) -> Result<i16> {
 /// PG `FLOAT8_FITS_IN_INT32` after `rint`.
 fn to_i32(x: f64) -> Result<i32> {
     let r = x.round_ties_even();
-    if !(r >= -2147483648.0 && r < 2147483648.0) {
+    if !(-2147483648.0..2147483648.0).contains(&r) {
         return Err(err(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range"));
     }
     Ok(r as i32)
@@ -615,7 +615,7 @@ fn to_i32(x: f64) -> Result<i32> {
 /// PG `FLOAT8_FITS_IN_INT64` after `rint`.
 fn to_i64(x: f64) -> Result<i64> {
     let r = x.round_ties_even();
-    if !(r >= -9223372036854775808.0 && r < 9223372036854775808.0) {
+    if !(-9223372036854775808.0..9223372036854775808.0).contains(&r) {
         return Err(err(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"));
     }
     Ok(r as i64)
@@ -1210,7 +1210,7 @@ fn c_dacosh(x: f64) -> Result<f64> {
 
 fn c_datanh(x: f64) -> Result<f64> {
     // NaN passes PG's `< -1 || > 1` test and yields NaN.
-    if x < -1.0 || x > 1.0 {
+    if !(-1.0..=1.0).contains(&x) {
         return Err(input_out_of_range());
     }
     if x == -1.0 {
@@ -1339,7 +1339,7 @@ fn drandom_normal(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 
 fn setseed(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let seed = arg_f8(a, 0)?;
-    if seed < -1.0 || seed > 1.0 || seed.is_nan() {
+    if !(-1.0..=1.0).contains(&seed) || seed.is_nan() {
         return Err(PgError::new(
             SqlState::INVALID_PARAMETER_VALUE,
             format!("setseed parameter {} is out of allowed range [-1,1]", fmt_g(seed)),

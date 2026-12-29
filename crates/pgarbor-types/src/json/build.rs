@@ -580,7 +580,7 @@ fn key_text(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<String> {
 }
 
 fn check_even(n: usize, func: &str) -> Result<()> {
-    if n % 2 != 0 {
+    if !n.is_multiple_of(2) {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "argument list must have even number of elements")
             .with_hint(format!("The arguments of {func} must consist of alternating keys and values.")));
     }
@@ -1525,7 +1525,7 @@ mod tests {
     fn json_build_object_odd_args_is_22023() {
         let args = [text("a")];
         let tys = [TypeId::TEXT];
-        let err = with_ctx(&tys, |ctx| json_build_object_fn(&args, ctx)).err().expect("error");
+        let err = with_ctx(&tys, |ctx| json_build_object_fn(&args, ctx)).expect_err("error");
         assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
     }
 
@@ -1579,7 +1579,7 @@ mod tests {
     #[test]
     fn jsonb_string_to_int_is_22023() {
         let j = Datum::Jsonb(Jsonb::String("x".to_string()));
-        let err = with_ctx(&[TypeId::JSONB], |ctx| jsonb_int4_fn(&[j.clone()], ctx)).err().expect("error");
+        let err = with_ctx(&[TypeId::JSONB], |ctx| jsonb_int4_fn(std::slice::from_ref(&j), ctx)).expect_err("error");
         assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
         assert_eq!(err.message, "cannot cast jsonb string to type integer");
     }

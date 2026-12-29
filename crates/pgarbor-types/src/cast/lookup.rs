@@ -18,6 +18,7 @@
 //!    `INSERT INTO t(textcol) VALUES (1)` works, `'1'::text + 1` does not coerce.)
 //! 6. Composite → record is binary-coercible (`Relabel`); record → composite by field-wise coercion: `RecordCoerce`.
 //! 7. Otherwise `None`.
+//!
 //! Unknown-type literals (`unknown`, OID 705) are NOT handled here: see `resolve::coerce`.
 //!
 //! `plan_cast(env, from, to, ctx)` produces the executable `CastPlan`: pathway steps, then a
@@ -102,11 +103,10 @@ impl CastPlan {
     pub fn user_functions(&self) -> Vec<Oid> {
         let mut out = Vec::new();
         self.for_each_step(&mut |_, step| {
-            if let CastStep::Func { proc, .. } = step {
-                if *proc >= FIRST_NORMAL_OID && !out.contains(proc) {
+            if let CastStep::Func { proc, .. } = step
+                && *proc >= FIRST_NORMAL_OID && !out.contains(proc) {
                     out.push(*proc);
                 }
-            }
         });
         out
     }
@@ -115,11 +115,10 @@ impl CastPlan {
     pub fn user_volatility(&self) -> Volatility {
         let mut worst = Volatility::Immutable;
         self.for_each_step(&mut |_, step| {
-            if let CastStep::Func { proc, volatility, .. } = step {
-                if *proc >= FIRST_NORMAL_OID && *volatility > worst {
+            if let CastStep::Func { proc, volatility, .. } = step
+                && *proc >= FIRST_NORMAL_OID && *volatility > worst {
                     worst = *volatility;
                 }
-            }
         });
         worst
     }
@@ -174,8 +173,8 @@ fn find_cast_depth(env: &dyn TypeEnv, source: Oid, target: Oid, ctx: CastContext
     }
 
     // Array pair: element-wise coercion (int2vector / oidvector targets excluded, as in PG).
-    if depth < MAX_DEPTH && target != oids::OIDVECTOR && target != oids::INT2VECTOR {
-        if let (Some(se), Some(te)) = (element_type_of(env, source), element_type_of(env, target)) {
+    if depth < MAX_DEPTH && target != oids::OIDVECTOR && target != oids::INT2VECTOR
+        && let (Some(se), Some(te)) = (element_type_of(env, source), element_type_of(env, target)) {
             // An anonymous record is taken apart only where it is written: PG `find_coercion_pathway`
             // has no way from `record[]` to an array of a composite type.
             match find_cast_depth(env, se, te, ctx, depth + 1) {
@@ -184,7 +183,6 @@ fn find_cast_depth(env: &dyn TypeEnv, source: Oid, target: Oid, ctx: CastContext
                 None => {}
             }
         }
-    }
 
     // Automatic I/O conversion.
     if ctx >= CastContext::Assignment && type_category(env, target) == b'S' {
@@ -217,11 +215,10 @@ fn has_typmod_coercion(env: &dyn TypeEnv, oid: Oid, depth: u8) -> bool {
     if env.type_info(oid).is_some_and(|t| crate::contrib::vector::is_vector_input(t.input)) {
         return true;
     }
-    if depth < MAX_DEPTH {
-        if let Some(e) = element_type_of(env, oid) {
+    if depth < MAX_DEPTH
+        && let Some(e) = element_type_of(env, oid) {
             return has_typmod_coercion(env, e, depth + 1);
         }
-    }
     false
 }
 
@@ -330,8 +327,8 @@ pub fn plan_cast(env: &dyn TypeEnv, from: TypeId, to: TypeId, ctx: CastContext) 
     // `ArrayCoerce` whose element expression is a `CoerceToDomain`). The check runs in pgarbor-exec.
     // The element domain's base typmod (`varchar(4)` for `vc4[]`) is applied to each element first,
     // as PG's element coercion to the base type does: assignment errors (22001), explicit truncates.
-    if from_base != to_base {
-        if let Some(de) = array_domain_element(env, to_base) {
+    if from_base != to_base
+        && let Some(de) = array_domain_element(env, to_base) {
             let elem = TypeId::of(de);
             let (de_base, de_typmod) = base_type_and_typmod(env, de, -1);
             let mut elem_steps = Vec::new();
@@ -346,7 +343,6 @@ pub fn plan_cast(env: &dyn TypeEnv, from: TypeId, to: TypeId, ctx: CastContext) 
                 elem_plan: Box::new(CastPlan { from: elem, to: elem, context: ctx, steps: elem_steps }),
             });
         }
-    }
     if to_is_domain {
         steps.push(CastStep::DomainCheck { domain: to.oid });
     }
@@ -397,13 +393,11 @@ pub fn is_binary_coercible(env: &dyn TypeEnv, source: Oid, target: Oid) -> Resul
     if target == oids::RECORD && st == b'c' {
         return Ok(true);
     }
-    if target == oids::RECORD_ARRAY {
-        if let Some(e) = src_elem {
-            if typtype_of(env, e) == b'c' {
+    if target == oids::RECORD_ARRAY
+        && let Some(e) = src_elem
+            && typtype_of(env, e) == b'c' {
                 return Ok(true);
             }
-        }
-    }
     Ok(match cast_row(env, source, target) {
         Some(row) => row.method == CastMethod::Binary && row.context == CastContext::Implicit,
         None => false,

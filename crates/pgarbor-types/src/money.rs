@@ -56,7 +56,7 @@ fn round_cents(result: f64, inputs_infinite: bool, zero_is_underflow: bool) -> R
     }
     let rounded = result.round_ties_even();
     // [-2^63, 2^63): NaN fails both comparisons.
-    if !(rounded >= -9_223_372_036_854_775_808.0 && rounded < 9_223_372_036_854_775_808.0) {
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&rounded) {
         return Err(out_of_range());
     }
     Ok(Datum::Int8(rounded as i64))
@@ -104,7 +104,7 @@ fn number_words(value: u64) -> String {
         return format!("{} hundred", SMALL[value / 100]);
     }
     let prefix = if value > 99 { format!("{} hundred ", SMALL[value / 100]) } else { String::new() };
-    if value % 10 == 0 && rest > 10 {
+    if value.is_multiple_of(10) && rest > 10 {
         format!("{prefix}{}", tens(rest))
     } else if rest < 20 {
         let and = if value > 99 { "and " } else { "" };
@@ -133,7 +133,7 @@ fn words(value: i64) -> String {
             out.push(' ');
         }
     }
-    if dollars % 1000 != 0 {
+    if !dollars.is_multiple_of(1000) {
         out.push_str(&number_words(dollars % 1000));
     }
     if out.is_empty() {

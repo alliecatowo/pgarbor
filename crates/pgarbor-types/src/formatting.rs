@@ -228,8 +228,8 @@ enum Dch {
     B_C,
     BC,
     CC,
-    DAY,
-    DDD,
+    DayUpper,
+    DddUpper,
     DD,
     DY,
     Day,
@@ -245,18 +245,18 @@ enum Dch {
     HH24,
     HH12,
     HH,
-    IDDD,
+    IdddUpper,
     ID,
     IW,
-    IYYY,
-    IYY,
+    IyyyUpper,
+    IyyUpper,
     IY,
     I,
     J,
     MI,
     MM,
-    MONTH,
-    MON,
+    MonthUpper,
+    MonUpper,
     MS,
     Month,
     Mon,
@@ -265,17 +265,17 @@ enum Dch {
     PM,
     Q,
     RM,
-    SSSS,
+    SsssUpper,
     SS,
-    TZH,
-    TZM,
+    TzhUpper,
+    TzmUpper,
     TZ,
     US,
     WW,
     W,
     Y_YYY,
-    YYYY,
-    YYY,
+    YyyyUpper,
+    YyyUpper,
     YY,
     Y,
     a_d,
@@ -330,8 +330,8 @@ static DCH_KEYWORDS: &[DchKw] = &[
     kw("B.C.", Dch::B_C, false, M0),
     kw("BC", Dch::BC, false, M0),
     kw("CC", Dch::CC, true, M0),
-    kw("DAY", Dch::DAY, false, M0),
-    kw("DDD", Dch::DDD, true, MG),
+    kw("DAY", Dch::DayUpper, false, M0),
+    kw("DDD", Dch::DddUpper, true, MG),
     kw("DD", Dch::DD, true, MG),
     kw("DY", Dch::DY, false, M0),
     kw("Day", Dch::Day, false, M0),
@@ -347,18 +347,18 @@ static DCH_KEYWORDS: &[DchKw] = &[
     kw("HH24", Dch::HH24, true, M0),
     kw("HH12", Dch::HH12, true, M0),
     kw("HH", Dch::HH, true, M0),
-    kw("IDDD", Dch::IDDD, true, MI_),
+    kw("IDDD", Dch::IdddUpper, true, MI_),
     kw("ID", Dch::ID, true, MI_),
     kw("IW", Dch::IW, true, MI_),
-    kw("IYYY", Dch::IYYY, true, MI_),
-    kw("IYY", Dch::IYY, true, MI_),
+    kw("IYYY", Dch::IyyyUpper, true, MI_),
+    kw("IYY", Dch::IyyUpper, true, MI_),
     kw("IY", Dch::IY, true, MI_),
     kw("I", Dch::I, true, MI_),
     kw("J", Dch::J, true, M0),
     kw("MI", Dch::MI, true, M0),
     kw("MM", Dch::MM, true, MG),
-    kw("MONTH", Dch::MONTH, false, MG),
-    kw("MON", Dch::MON, false, MG),
+    kw("MONTH", Dch::MonthUpper, false, MG),
+    kw("MON", Dch::MonUpper, false, MG),
     kw("MS", Dch::MS, true, M0),
     kw("Month", Dch::Month, false, MG),
     kw("Mon", Dch::Mon, false, MG),
@@ -367,18 +367,18 @@ static DCH_KEYWORDS: &[DchKw] = &[
     kw("PM", Dch::PM, false, M0),
     kw("Q", Dch::Q, true, M0),
     kw("RM", Dch::RM, false, MG),
-    kw("SSSSS", Dch::SSSS, true, M0),
-    kw("SSSS", Dch::SSSS, true, M0),
+    kw("SSSSS", Dch::SsssUpper, true, M0),
+    kw("SSSS", Dch::SsssUpper, true, M0),
     kw("SS", Dch::SS, true, M0),
-    kw("TZH", Dch::TZH, false, M0),
-    kw("TZM", Dch::TZM, true, M0),
+    kw("TZH", Dch::TzhUpper, false, M0),
+    kw("TZM", Dch::TzmUpper, true, M0),
     kw("TZ", Dch::TZ, false, M0),
     kw("US", Dch::US, true, M0),
     kw("WW", Dch::WW, true, MG),
     kw("W", Dch::W, true, MG),
     kw("Y,YYY", Dch::Y_YYY, true, MG),
-    kw("YYYY", Dch::YYYY, true, MG),
-    kw("YYY", Dch::YYY, true, MG),
+    kw("YYYY", Dch::YyyyUpper, true, MG),
+    kw("YYY", Dch::YyyUpper, true, MG),
     kw("YY", Dch::YY, true, MG),
     kw("Y", Dch::Y, true, MG),
     kw("a.d.", Dch::a_d, false, M0),
@@ -389,7 +389,7 @@ static DCH_KEYWORDS: &[DchKw] = &[
     kw("bc", Dch::bc, false, M0),
     kw("cc", Dch::CC, true, M0),
     kw("day", Dch::day, false, M0),
-    kw("ddd", Dch::DDD, true, MG),
+    kw("ddd", Dch::DddUpper, true, MG),
     kw("dd", Dch::DD, true, MG),
     kw("dy", Dch::dy, false, M0),
     kw("d", Dch::D, true, MG),
@@ -403,11 +403,11 @@ static DCH_KEYWORDS: &[DchKw] = &[
     kw("hh24", Dch::HH24, true, M0),
     kw("hh12", Dch::HH12, true, M0),
     kw("hh", Dch::HH, true, M0),
-    kw("iddd", Dch::IDDD, true, MI_),
+    kw("iddd", Dch::IdddUpper, true, MI_),
     kw("id", Dch::ID, true, MI_),
     kw("iw", Dch::IW, true, MI_),
-    kw("iyyy", Dch::IYYY, true, MI_),
-    kw("iyy", Dch::IYY, true, MI_),
+    kw("iyyy", Dch::IyyyUpper, true, MI_),
+    kw("iyy", Dch::IyyUpper, true, MI_),
     kw("iy", Dch::IY, true, MI_),
     kw("i", Dch::I, true, MI_),
     kw("j", Dch::J, true, M0),
@@ -421,18 +421,18 @@ static DCH_KEYWORDS: &[DchKw] = &[
     kw("pm", Dch::pm, false, M0),
     kw("q", Dch::Q, true, M0),
     kw("rm", Dch::rm, false, MG),
-    kw("sssss", Dch::SSSS, true, M0),
-    kw("ssss", Dch::SSSS, true, M0),
+    kw("sssss", Dch::SsssUpper, true, M0),
+    kw("ssss", Dch::SsssUpper, true, M0),
     kw("ss", Dch::SS, true, M0),
-    kw("tzh", Dch::TZH, false, M0),
-    kw("tzm", Dch::TZM, true, M0),
+    kw("tzh", Dch::TzhUpper, false, M0),
+    kw("tzm", Dch::TzmUpper, true, M0),
     kw("tz", Dch::tz, false, M0),
     kw("us", Dch::US, true, M0),
     kw("ww", Dch::WW, true, MG),
     kw("w", Dch::W, true, MG),
     kw("y,yyy", Dch::Y_YYY, true, MG),
-    kw("yyyy", Dch::YYYY, true, MG),
-    kw("yyy", Dch::YYY, true, MG),
+    kw("yyyy", Dch::YyyyUpper, true, MG),
+    kw("yyy", Dch::YyyUpper, true, MG),
     kw("yy", Dch::YY, true, MG),
     kw("y", Dch::Y, true, MG),
 ];
@@ -680,12 +680,11 @@ fn parse_format(
     let mut nodes: Vec<Node> = Vec::with_capacity(b.len());
     while i < b.len() {
         let mut suffix = 0u8;
-        if dch {
-            if let Some((bit, len)) = suff_search(&b[i..], true) {
+        if dch
+            && let Some((bit, len)) = suff_search(&b[i..], true) {
                 suffix |= bit;
                 i += len;
             }
-        }
         let key = if i < b.len() {
             if dch {
                 find_dch_keyword(&b[i..])
@@ -705,12 +704,11 @@ fn parse_format(
             if !dch {
                 prep(k)?;
             }
-            if dch && i < b.len() {
-                if let Some((bit, len)) = suff_search(&b[i..], false) {
+            if dch && i < b.len()
+                && let Some((bit, len)) = suff_search(&b[i..], false) {
                     suffix |= bit;
                     i += len;
                 }
-            }
             nodes.push(Node::Action { key: k, suffix });
         } else if i < b.len() {
             if b[i] == b'"' {
@@ -768,12 +766,12 @@ fn parse_dch_format(fmt: &str) -> Result<Vec<Node>> {
 // Argument helpers
 // ---------------------------------------------------------------------------------------------
 
-fn arg<'a>(args: &'a [Datum], i: usize) -> Result<&'a Datum> {
+fn arg(args: &[Datum], i: usize) -> Result<&Datum> {
     args.get(i)
         .ok_or_else(|| PgError::internal(format!("formatting function: missing argument {i}")))
 }
 
-fn arg_text<'a>(args: &'a [Datum], i: usize) -> Result<&'a str> {
+fn arg_text(args: &[Datum], i: usize) -> Result<&str> {
     match arg(args, i)? {
         Datum::Text(s) => Ok(s.as_str()),
         other => Err(type_mismatch("text", other)),
@@ -921,7 +919,7 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
             Dch::FF4 => out.push_str(&apply_th(sfx, format!("{:04}", tm.fsec / 100))?),
             Dch::FF5 => out.push_str(&apply_th(sfx, format!("{:05}", tm.fsec / 10))?),
             Dch::FF6 | Dch::US => out.push_str(&apply_th(sfx, format!("{:06}", tm.fsec))?),
-            Dch::SSSS => {
+            Dch::SsssUpper => {
                 let v = tm.hour * 3600 + i64::from(tm.min) * 60 + i64::from(tm.sec);
                 out.push_str(&apply_th(sfx, v.to_string())?);
             }
@@ -937,12 +935,12 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                     out.push_str(z);
                 }
             }
-            Dch::TZH => {
+            Dch::TzhUpper => {
                 no_interval!();
                 let sign = if tm.gmtoff >= 0 { '+' } else { '-' };
                 out.push_str(&format!("{}{:02}", sign, tm.gmtoff.unsigned_abs() / 3600));
             }
-            Dch::TZM => {
+            Dch::TzmUpper => {
                 no_interval!();
                 out.push_str(&format!("{:02}", (tm.gmtoff.unsigned_abs() % 3600) / 60));
             }
@@ -953,7 +951,7 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                 let a = tm.gmtoff.unsigned_abs();
                 out.push(sign);
                 out.push_str(&format!("{:0width$}", a / 3600, width = width));
-                if a % 3600 != 0 {
+                if !a.is_multiple_of(3600) {
                     out.push_str(&format!(":{:02}", (a % 3600) / 60));
                 }
             }
@@ -973,7 +971,7 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                 no_interval!();
                 out.push_str(if tm.year <= 0 { "bc" } else { "ad" });
             }
-            Dch::MONTH | Dch::Month | Dch::month => {
+            Dch::MonthUpper | Dch::Month | Dch::month => {
                 no_interval!();
                 if tm.mon == 0 {
                     continue;
@@ -982,7 +980,7 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                     continue;
                 };
                 let mode = match id {
-                    Dch::MONTH => 0,
+                    Dch::MonthUpper => 0,
                     Dch::Month => 1,
                     _ => 2,
                 };
@@ -993,7 +991,7 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                     out.push_str(&format!("{t:<9}"));
                 }
             }
-            Dch::MON | Dch::Mon | Dch::mon => {
+            Dch::MonUpper | Dch::Mon | Dch::mon => {
                 no_interval!();
                 if tm.mon == 0 {
                     continue;
@@ -1002,7 +1000,7 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                     continue;
                 };
                 let mode = match id {
-                    Dch::MON => 0,
+                    Dch::MonUpper => 0,
                     Dch::Mon => 1,
                     _ => 2,
                 };
@@ -1012,13 +1010,13 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                 let t = zpad(i64::from(tm.mon), w(fm, tm.mon >= 0, 2, 3));
                 out.push_str(&apply_th(sfx, t)?);
             }
-            Dch::DAY | Dch::Day | Dch::day => {
+            Dch::DayUpper | Dch::Day | Dch::day => {
                 no_interval!();
                 let Some(name) = DAYS_FULL.get(tm.wday as usize) else {
                     continue;
                 };
                 let mode = match id {
-                    Dch::DAY => 0,
+                    Dch::DayUpper => 0,
                     Dch::Day => 1,
                     _ => 2,
                 };
@@ -1041,8 +1039,8 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                 };
                 out.push_str(&asc_initcap_like(name, mode));
             }
-            Dch::DDD | Dch::IDDD => {
-                let v = if id == Dch::DDD {
+            Dch::DddUpper | Dch::IdddUpper => {
+                let v = if id == Dch::DddUpper {
                     tm.yday
                 } else if is_interval {
                     interval_iso_date(tm.year, tm.mon, tm.mday).2
@@ -1108,8 +1106,8 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                 let t = format!("{},{:03}", i, y - i * 1000);
                 out.push_str(&apply_th(sfx, t)?);
             }
-            Dch::YYYY | Dch::IYYY | Dch::YYY | Dch::IYY | Dch::YY | Dch::IY | Dch::Y | Dch::I => {
-                let iso = matches!(id, Dch::IYYY | Dch::IYY | Dch::IY | Dch::I);
+            Dch::YyyyUpper | Dch::IyyyUpper | Dch::YyyUpper | Dch::IyyUpper | Dch::YY | Dch::IY | Dch::Y | Dch::I => {
+                let iso = matches!(id, Dch::IyyyUpper | Dch::IyyUpper | Dch::IY | Dch::I);
                 let y = if iso && is_interval {
                     interval_iso_date(tm.year, tm.mon, tm.mday).0
                 } else if iso {
@@ -1122,8 +1120,8 @@ fn dch_to_char(nodes: &[Node], is_interval: bool, tm: &TmToChar) -> Result<Strin
                 };
                 let adj_pos = adjust_year(tm.year, is_interval) >= 0;
                 let t = match id {
-                    Dch::YYYY | Dch::IYYY => zpad(i64::from(y), w(fm, adj_pos, 4, 5)),
-                    Dch::YYY | Dch::IYY => zpad(i64::from(y % 1000), w(fm, adj_pos, 3, 4)),
+                    Dch::YyyyUpper | Dch::IyyyUpper => zpad(i64::from(y), w(fm, adj_pos, 4, 5)),
+                    Dch::YyyUpper | Dch::IyyUpper => zpad(i64::from(y % 1000), w(fm, adj_pos, 3, 4)),
                     Dch::YY | Dch::IY => zpad(i64::from(y % 100), w(fm, adj_pos, 2, 3)),
                     _ => format!("{}", y % 10),
                 };
@@ -1430,7 +1428,7 @@ fn seq_search_ascii(name: &[u8], array: &[&str]) -> Option<(usize, usize)> {
             if n >= name.len() {
                 break;
             }
-            if ab[p].to_ascii_lowercase() != name[n].to_ascii_lowercase() {
+            if !ab[p].eq_ignore_ascii_case(&name[n]) {
                 break;
             }
             p += 1;
@@ -1476,11 +1474,10 @@ fn is_next_separator(nodes: &[Node], i: usize) -> bool {
     let Some(cur) = nodes.get(i) else {
         return false;
     };
-    if let Node::Action { suffix, .. } = cur {
-        if s_th(*suffix) {
+    if let Node::Action { suffix, .. } = cur
+        && s_th(*suffix) {
             return true;
         }
-    }
     match nodes.get(i + 1) {
         None => true,
         Some(Node::Action { key, .. }) => !DCH_KEYWORDS[*key].is_digit,
@@ -1720,7 +1717,7 @@ fn dch_from_char(nodes: &[Node], input: &[u8], std: bool, setting: &TimeZoneSett
                 });
                 skip_thth(input, &mut s, sfx);
             }
-            Dch::SSSS => {
+            Dch::SsssUpper => {
                 parse_int_len(Some(&mut out.ssss), input, &mut s, klen, name, slurp)?;
                 skip_thth(input, &mut s, sfx);
             }
@@ -1770,7 +1767,7 @@ fn dch_from_char(nodes: &[Node], input: &[u8], std: bool, setting: &TimeZoneSett
                     }
                 }
             }
-            Dch::TZH => {
+            Dch::TzhUpper => {
                 let c = bytes_at(input, s);
                 if c == b'+' || c == b'-' || c == b' ' {
                     out.tzsign = if c == b'-' { -1 } else { 1 };
@@ -1782,7 +1779,7 @@ fn dch_from_char(nodes: &[Node], input: &[u8], std: bool, setting: &TimeZoneSett
                 }
                 parse_int_len(Some(&mut out.tzh), input, &mut s, 2, name, slurp)?;
             }
-            Dch::TZM => {
+            Dch::TzmUpper => {
                 if out.tzsign == 0 {
                     out.tzsign = 1;
                 }
@@ -1796,11 +1793,11 @@ fn dch_from_char(nodes: &[Node], input: &[u8], std: bool, setting: &TimeZoneSett
                 let v = from_char_seq_search(input, &mut s, &ADBC_STRINGS, name)?;
                 from_char_set_int(&mut out.bc, (v % 2) as i32, name)?;
             }
-            Dch::MONTH | Dch::Month | Dch::month => {
+            Dch::MonthUpper | Dch::Month | Dch::month => {
                 let v = from_char_seq_search(input, &mut s, &MONTHS_FULL, name)?;
                 from_char_set_int(&mut out.mm, v as i32 + 1, name)?;
             }
-            Dch::MON | Dch::Mon | Dch::mon => {
+            Dch::MonUpper | Dch::Mon | Dch::mon => {
                 let v = from_char_seq_search(input, &mut s, &MONTHS_ABBR, name)?;
                 from_char_set_int(&mut out.mm, v as i32 + 1, name)?;
             }
@@ -1808,7 +1805,7 @@ fn dch_from_char(nodes: &[Node], input: &[u8], std: bool, setting: &TimeZoneSett
                 parse_int_len(Some(&mut out.mm), input, &mut s, klen, name, slurp)?;
                 skip_thth(input, &mut s, sfx);
             }
-            Dch::DAY | Dch::Day | Dch::day => {
+            Dch::DayUpper | Dch::Day | Dch::day => {
                 let v = from_char_seq_search(input, &mut s, &DAYS_FULL, name)?;
                 from_char_set_int(&mut out.d, v as i32, name)?;
                 out.d = out.d.wrapping_add(1);
@@ -1818,11 +1815,11 @@ fn dch_from_char(nodes: &[Node], input: &[u8], std: bool, setting: &TimeZoneSett
                 from_char_set_int(&mut out.d, v as i32, name)?;
                 out.d = out.d.wrapping_add(1);
             }
-            Dch::DDD => {
+            Dch::DddUpper => {
                 parse_int_len(Some(&mut out.ddd), input, &mut s, klen, name, slurp)?;
                 skip_thth(input, &mut s, sfx);
             }
-            Dch::IDDD => {
+            Dch::IdddUpper => {
                 parse_int_len(Some(&mut out.ddd), input, &mut s, 3, name, slurp)?;
                 skip_thth(input, &mut s, sfx);
             }
@@ -1880,18 +1877,18 @@ fn dch_from_char(nodes: &[Node], input: &[u8], std: bool, setting: &TimeZoneSett
                 s += nch;
                 skip_thth(input, &mut s, sfx);
             }
-            Dch::YYYY | Dch::IYYY => {
+            Dch::YyyyUpper | Dch::IyyyUpper => {
                 parse_int_len(Some(&mut out.year), input, &mut s, klen, name, slurp)?;
                 out.yysz = 4;
                 skip_thth(input, &mut s, sfx);
             }
-            Dch::YYY | Dch::IYY | Dch::YY | Dch::IY | Dch::Y | Dch::I => {
+            Dch::YyyUpper | Dch::IyyUpper | Dch::YY | Dch::IY | Dch::Y | Dch::I => {
                 let len = parse_int_len(Some(&mut out.year), input, &mut s, klen, name, slurp)?;
                 if len < 4 {
                     out.year = adjust_partial_year_to_2020(out.year);
                 }
                 out.yysz = match kwd.id {
-                    Dch::YYY | Dch::IYY => 3,
+                    Dch::YyyUpper | Dch::IyyUpper => 3,
                     Dch::YY | Dch::IY => 2,
                     _ => 1,
                 };
@@ -1999,9 +1996,9 @@ pub(crate) fn parse_templated(input: &str, fmt: &str, setting: &TimeZoneSetting)
         match DCH_KEYWORDS[*key].id {
             Dch::FX | Dch::Q => {}
             Dch::A_M | Dch::P_M | Dch::a_m | Dch::p_m | Dch::AM | Dch::PM | Dch::am | Dch::pm => timed = true,
-            Dch::HH | Dch::HH12 | Dch::HH24 | Dch::MI | Dch::SS | Dch::SSSS | Dch::MS | Dch::US => timed = true,
+            Dch::HH | Dch::HH12 | Dch::HH24 | Dch::MI | Dch::SS | Dch::SsssUpper | Dch::MS | Dch::US => timed = true,
             Dch::FF1 | Dch::FF2 | Dch::FF3 | Dch::FF4 | Dch::FF5 | Dch::FF6 => timed = true,
-            Dch::TZ | Dch::OF | Dch::TZH | Dch::TZM => zoned = true,
+            Dch::TZ | Dch::OF | Dch::TzhUpper | Dch::TzmUpper => zoned = true,
             _ => dated = true,
         }
     }
@@ -2058,7 +2055,7 @@ fn timestamp_from_nodes(date_str: &str, nodes: &[Node], std: bool, setting: &Tim
     }
 
     if tmfc.clock12 {
-        if tm_hour < 1 || tm_hour > 12 {
+        if !(1..=12).contains(&tm_hour) {
             return Err(fmt_err(format!(
                 "hour \"{tm_hour}\" is invalid for the 12-hour clock"
             ))
@@ -2331,8 +2328,7 @@ fn to_date(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     }
     let result = calendar::date2j(p.year, p.mon, p.mday) - POSTGRES_EPOCH_JDATE;
     // IS_VALID_DATE
-    if !((DATETIME_MIN_JULIAN - POSTGRES_EPOCH_JDATE) <= result
-        && result < (DATE_END_JULIAN - POSTGRES_EPOCH_JDATE))
+    if !((DATETIME_MIN_JULIAN - POSTGRES_EPOCH_JDATE)..(DATE_END_JULIAN - POSTGRES_EPOCH_JDATE)).contains(&result)
     {
         return Err(out_of_range_date());
     }
@@ -3503,7 +3499,7 @@ fn int8_to_char(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
             let p = 10f64.powi(num.multi);
             let range_err =
                 || PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range");
-            if p >= 9.223_372_036_854_775_807e18 {
+            if p >= 9.223_372_036_854_776e18 {
                 return Err(range_err());
             }
             v = v.checked_mul(p as i64).ok_or_else(range_err)?;
@@ -3522,7 +3518,7 @@ fn float_to_char_impl(value: f64, is_f4: bool, fmt: &str) -> Result<Datum> {
     let dig: i32 = if is_f4 { 6 } else { 15 };
     let (numstr, sign, pre): (String, u8, i32) = if num.is_roman() {
         let r = value.round_ties_even();
-        let iv = if !r.is_nan() && r >= -2_147_483_648.0 && r < 2_147_483_648.0 {
+        let iv = if !r.is_nan() && (-2_147_483_648.0..2_147_483_648.0).contains(&r) {
             r as i32
         } else {
             i32::MAX

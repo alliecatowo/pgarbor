@@ -94,7 +94,7 @@ pub fn mblen(encoding: i32, s: &[u8]) -> usize {
         }
         MULE_INTERNAL => match c {
             0x81..=0x8d => 2,
-            0x9a | 0x9b | 0x90..=0x99 => 3,
+            0x90..=0x9b => 3,
             0x9c | 0x9d => 4,
             _ => 1,
         },

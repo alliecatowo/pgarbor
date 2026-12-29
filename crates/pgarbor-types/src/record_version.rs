@@ -366,7 +366,7 @@ fn fetch(data: &[u8], at: &mut usize, repr: Repr) -> Option<Datum> {
         Repr::Int8 => Datum::Int8(i64::from_le_bytes(fixed(data, at)?)),
         Repr::Float4 => Datum::Float4(f32::from_le_bytes(fixed(data, at)?)),
         Repr::Float8 => Datum::Float8(f64::from_le_bytes(fixed(data, at)?)),
-        Repr::Bytea => Datum::Bytea(fetch_varlena(data, at)?.to_vec().into()),
+        Repr::Bytea => Datum::Bytea(fetch_varlena(data, at)?.to_vec()),
         Repr::Text => {
             // Text goes out as a C string, so it ends at its first zero byte.
             let bytes = fetch_varlena(data, at)?.split(|b| *b == 0).next()?;

@@ -317,12 +317,11 @@ impl<'a> Parser<'a> {
             return;
         }
         let parent = self.current();
-        if let Some(&last) = self.doc.nodes[parent].children.last() {
-            if self.doc.nodes[last].kind == Kind::Text {
+        if let Some(&last) = self.doc.nodes[parent].children.last()
+            && self.doc.nodes[last].kind == Kind::Text {
                 self.doc.nodes[last].value.push_str(text);
                 return;
             }
-        }
         self.leaf(Kind::Text, "", text);
     }
 
@@ -830,7 +829,7 @@ impl<'a> Parser<'a> {
         self.pos += 5;
         self.skip_blanks();
         match self.pseudo_attribute("version") {
-            Some(v) if v == "1.0" => {}
+            Some("1.0") => {}
             Some(v) if v.starts_with("1.") => {
                 let message = format!("Unsupported version '{v}'");
                 let line = self.line_at(self.pos);
@@ -849,12 +848,11 @@ impl<'a> Parser<'a> {
             if !blank {
                 self.error("Blank needed here");
             }
-            if let Some(enc) = self.pseudo_attribute("encoding") {
-                if !known_encoding(enc) {
+            if let Some(enc) = self.pseudo_attribute("encoding")
+                && !known_encoding(enc) {
                     self.error(format!("Unsupported encoding {enc}"));
                     return false;
                 }
-            }
             blank = self.skip_blanks();
         }
         if self.rest().starts_with("standalone") {
@@ -1001,11 +999,10 @@ impl<'a> Parser<'a> {
                 None => {}
             }
         }
-        if let Some(name) = name {
-            if !parameter && !self.entities.iter().any(|(n, _)| *n == name) {
+        if let Some(name) = name
+            && !parameter && !self.entities.iter().any(|(n, _)| *n == name) {
                 self.entities.push((name, value));
             }
-        }
     }
 
     fn document(&mut self) {

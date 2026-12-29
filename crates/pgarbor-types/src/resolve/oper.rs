@@ -11,12 +11,13 @@
 //!    Domains: also try with domain inputs reduced to base types.
 //! 2. Otherwise filter candidates by implicit coercibility (`coerce::can_coerce_type`) and run
 //!    `func::select_candidate` (same heuristic as functions).
-//! 3. Errors: none → 42883 `operator does not exist: integer + text` (prefix: `operator does not exist:
-//!    - text`) + HINT `No operator matches the given name and argument types. You might need to add explicit
-//!    type casts.`; ambiguous → 42725 `operator is not unique: unknown + unknown` (prefix: `- unknown`)
-//!    + HINT `Could not choose a best candidate operator. You might need to add explicit type casts.`
+//! 3. Errors: none → 42883 `operator does not exist: integer + text` (prefix:
+//!    `operator does not exist: - text`) + HINT `No operator matches the given name and argument types. You might need to add explicit type casts.`;
+//!    ambiguous → 42725 `operator is not unique: unknown + unknown` (prefix: `- unknown`) + HINT
+//!    `Could not choose a best candidate operator. You might need to add explicit type casts.`
 //!    (oracle: `'a' + 'b'` → not unique; `-'1'` → `operator is not unique: - unknown`).
 //!    If the selected operator's proc is missing (oprcode = 0) → 42883 `operator is only a shell: ...`.
+//!
 //! The result carries the operator's proc OID (`BuiltinOperator::proc`) which the executor calls via
 //! `func::implementation`, and the (possibly polymorphic-resolved) result type.
 //! Also provides `IS DISTINCT FROM`/`= ANY(array)` support helpers: `resolve_operator` with `right` =
@@ -242,11 +243,10 @@ fn resolve_operator_shown(
             }
             if was_unknown {
                 let base = registry::base_type(env, a);
-                if base != a {
-                    if let Some(c) = exact(&cands, Some(base), base) {
+                if base != a
+                    && let Some(c) = exact(&cands, Some(base), base) {
                         return finish(env, shown, left, right, c);
                     }
-                }
             }
         }
         None => {

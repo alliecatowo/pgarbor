@@ -381,11 +381,10 @@ fn compress_attrs(env: &dyn TypeEnv, attrs: &mut [Option<MeasuredAttr>], row: &[
         attempted[i] = true;
         let moved = moved_out(attrs);
         let Some(attr) = attrs[i].as_mut() else { continue };
-        if attr.shape.storage != b'e' && attr.compressed.is_none() {
-            if let Some(d) = row.get(i) {
+        if attr.shape.storage != b'e' && attr.compressed.is_none()
+            && let Some(d) = row.get(i) {
                 attr.compress(env, d)?;
             }
-        }
         if !main && attr.size > target.saturating_sub(header) {
             attr.move_out(moved);
         }
@@ -488,11 +487,10 @@ const TOAST_INDEX_TARGET: usize = (PAGE_SIZE - max_align(PAGE_HEADER + LINE_POIN
 pub fn index_tuple_size(env: &dyn TypeEnv, columns: &[StoredColumn], values: &[Datum]) -> Result<usize> {
     let mut attrs = measure(env, columns, values)?;
     for (attr, value) in attrs.iter_mut().zip(values) {
-        if let Some(attr) = attr {
-            if attr.shape.len == -1 && attr.size > TOAST_INDEX_TARGET && matches!(attr.shape.storage, b'x' | b'm') {
+        if let Some(attr) = attr
+            && attr.shape.len == -1 && attr.size > TOAST_INDEX_TARGET && matches!(attr.shape.storage, b'x' | b'm') {
                 attr.compress(env, value)?;
             }
-        }
     }
     // The bitmap has room for INDEX_MAX_KEYS columns whatever the index has.
     const INDEX_TUPLE_HEADER: usize = 8;
@@ -796,7 +794,7 @@ mod tests {
         assert!(inline > TOAST_THRESHOLD);
         assert!(inline < TOAST_TARGET_MAIN);
         // PostgreSQL 18.6: `pg_column_size` of the stored value is 52, of its row 76.
-        assert_eq!(tuple_size(env, &[ty], &[numeric.clone()]).expect("tuple"), 76);
+        assert_eq!(tuple_size(env, &[ty], std::slice::from_ref(&numeric)).expect("tuple"), 76);
         // A long text beside it moves out of line and leaves a pointer.
         let text = Datum::Text(incompressible_text(5000));
         assert_eq!(tuple_size(env, &[ty, TypeId::TEXT], &[numeric, text]).expect("tuple"), 76 + TOAST_POINTER);
