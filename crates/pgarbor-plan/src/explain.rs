@@ -12,7 +12,7 @@
 //! |---|---|
 //! | `SeqScan` | `Seq Scan on t` / `Seq Scan on t x` when alias != name; schema-qualified as `s.t` only in VERBOSE (`Seq Scan on scr_tmp.u`) |
 //! | `IndexScan` | `Index Scan using t_pkey on t`; `Index Scan Backward using t_pkey on t` |
-//! | `VirtualScan` | `Seq Scan on pg_class` (PG shows catalogs as seq scans) |
+//! | `VirtualScan` | `Seq Scan on pg_class` (PG shows catalogs as seq scans; `Sample Scan` with `TABLESAMPLE`) |
 //! | `ValuesScan` | `Values Scan on "*VALUES*"` (alias as given: `v`) |
 //! | `FunctionScan` | `Function Scan on generate_series g` (function name then alias; alias omitted when equal) |
 //! | `CteScan` | `CTE Scan on r` / `CTE Scan on x y` ; `WorkTableScan` `WorkTable Scan on r` |
@@ -1367,10 +1367,7 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
             exprs.extend(r.one_time_filter.iter());
         }
         NodeKind::SeqScan(s) => {
-            if let Some(sample) = &s.sample {
-                exprs.push(&sample.percent);
-                exprs.extend(sample.repeatable.iter());
-            }
+            exprs.extend(s.sample.iter().flat_map(|s| s.exprs()));
             exprs.extend(s.tid.iter().flat_map(|t| &t.conds));
             exprs.extend(s.filter.iter());
         }
@@ -1387,10 +1384,7 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::ForeignScan(s) => exprs.extend(s.filter.iter()),
         NodeKind::VirtualScan(v) => {
-            if let Some(sample) = &v.sample {
-                exprs.push(&sample.percent);
-                exprs.extend(sample.repeatable.iter());
-            }
+            exprs.extend(v.sample.iter().flat_map(|s| s.exprs()));
             exprs.extend(v.eq_filters.iter().map(|(_, e)| e));
             exprs.extend(v.filter.iter());
         }
