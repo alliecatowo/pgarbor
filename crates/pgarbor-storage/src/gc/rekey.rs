@@ -156,8 +156,50 @@ fn derive_zeroizing(
     master_key: &EncryptionKey,
     db_uuid: pgarbor_common::DatabaseUuid,
 ) -> (EncryptionKey, EncryptionKey) {
-    let (enc, mac) = derive_file_keys(master_key, db_uuid);
-    (EncryptionKey::from_raw(enc), EncryptionKey::from_raw(mac))
+    let (mut enc, mut mac) = derive_file_keys(master_key, db_uuid);
+    let out = (EncryptionKey::from_raw(enc), EncryptionKey::from_raw(mac));
+    enc.fill(0);
+    mac.fill(0);
+    std::hint::black_box(&mut enc);
+    std::hint::black_box(&mut mac);
+    compiler_fence(Ordering::SeqCst);
+    out
+}
+
+fn reject_symlink(vfs: &dyn Vfs, path: &Path) -> Result<()> {
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    if let Some(host_path) = vfs.host_path(path) {
+        match std::fs::symlink_metadata(&host_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(PgError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    format!("refusing to follow symlink \"{}\"", path.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(error::open_failed(path, &e)),
+        }
+    }
+    #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+    let _ = (vfs, path);
+    Ok(())
+}
+
+fn open_nofollow(vfs: &dyn Vfs, path: &Path, mode: OpenMode) -> io::Result<Box<dyn FileIo>> {
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    if let Some(host_path) = vfs.host_path(path) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let writable = mode != OpenMode::ReadOnly;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(writable).custom_flags(libc::O_NOFOLLOW);
+        if mode == OpenMode::CreateNew {
+            opts.create_new(true).mode(0o600);
+        }
+        let file = opts.open(&host_path)?;
+        return Ok(Box::new(crate::io::OsFile::from_std(file, host_path, writable)));
+    }
+    vfs.open(path, mode)
 }
 
 fn physical_page_len(page_size: u32) -> Result<usize> {
@@ -208,18 +250,7 @@ fn verify_all_pages(
 }
 
 fn create_temp_file(vfs: &dyn Vfs, tmp: &Path) -> io::Result<Box<dyn FileIo>> {
-    #[cfg(all(unix, not(target_arch = "wasm32")))]
-    if let Some(host_path) = vfs.host_path(tmp) {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&host_path)?;
-        return Ok(Box::new(crate::io::OsFile::from_std(file, host_path, true)));
-    }
-    vfs.open(tmp, OpenMode::CreateNew)
+    open_nofollow(vfs, tmp, OpenMode::CreateNew)
 }
 
 /// Rotate the master encryption key of an encrypted container through an explicit raw [`Vfs`].
@@ -236,8 +267,8 @@ pub fn rekey_container_with(
         ));
     }
 
-    let src_file = vfs
-        .open(path, OpenMode::ReadWrite)
+    reject_symlink(vfs, path)?;
+    let src_file = open_nofollow(vfs, path, OpenMode::ReadWrite)
         .map_err(|e| error::open_failed(path, &e))?;
     lock_file(src_file.as_ref(), path, LockMode::Exclusive)?;
 
@@ -275,6 +306,7 @@ pub fn rekey_container_with(
     let phys_ps = physical_page_len(sb.page_size)?;
 
     let tmp_path = sibling_path(path, REKEY_TEMP_SUFFIX);
+    reject_symlink(vfs, &tmp_path)?;
     let tmp_file = create_temp_file(vfs, &tmp_path).map_err(|e| error::open_failed(&tmp_path, &e))?;
     let mut cleanup = TempCleanup::new(vfs, tmp_path.clone());
     lock_file(tmp_file.as_ref(), &tmp_path, LockMode::Exclusive)?;
@@ -376,8 +408,8 @@ pub fn key_status_with(
         ));
     }
 
-    let file = vfs
-        .open(path, OpenMode::ReadOnly)
+    reject_symlink(vfs, path)?;
+    let file = open_nofollow(vfs, path, OpenMode::ReadOnly)
         .map_err(|e| error::open_failed(path, &e))?;
     lock_file(file.as_ref(), path, LockMode::Shared)?;
 
@@ -388,16 +420,16 @@ pub fn key_status_with(
     let encrypted = (sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0;
 
     let key_valid = if encrypted {
+        let expected_len = expected_physical_len(&sb)?;
+        if file_bytes < expected_len {
+            return Err(error::corrupt(format!(
+                "database file \"{}\" is truncated: expected at least {expected_len} bytes, got {file_bytes}",
+                path.display()
+            )));
+        }
         match probe_key {
             None => None,
             Some(key) => {
-                let expected_len = expected_physical_len(&sb)?;
-                if file_bytes < expected_len {
-                    return Err(error::corrupt(format!(
-                        "database file \"{}\" is truncated: expected at least {expected_len} bytes, got {file_bytes}",
-                        path.display()
-                    )));
-                }
                 let (enc, mac) = derive_zeroizing(key, sb.db_uuid);
                 match verify_all_pages(file.as_ref(), path, &sb, &enc, &mac) {
                     Ok(()) => Some(true),
@@ -649,5 +681,39 @@ mod tests {
         assert_eq!(st_new.key_valid, Some(true));
         let st_old = key_status_with_key(&path, Some(&old_key)).expect("status old");
         assert_eq!(st_old.key_valid, Some(false));
+    }
+
+    #[test]
+    fn key_status_none_detects_truncated_encrypted_file() {
+        let mem = MemVfs::new();
+        let path = Path::new("/trunc.pga");
+        let key = EncryptionKey::from_raw([0x7Au8; 32]);
+        create_encrypted(&mem, path, &key, 4);
+        let raw = mem.read_bytes(path).unwrap();
+        let truncated = raw[..raw.len() - 10].to_vec();
+        let f = mem.open(path, OpenMode::ReadWrite).unwrap();
+        f.set_len(truncated.len() as u64).unwrap();
+        f.write_all_at(0, &truncated).unwrap();
+        drop(f);
+        let err = key_status_with(&mem, path, None).unwrap_err();
+        assert!(err.message.contains("truncated"), "{err:?}");
+    }
+
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    #[test]
+    fn rekey_and_status_reject_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.pga");
+        let link = dir.path().join("link.pga");
+        let key = EncryptionKey::from_raw([0x19u8; 32]);
+        let enc_vfs = Arc::new(EncryptedVfs::new(crate::io::OsVfs, key.clone()));
+        let copts = CreateOptions { page_size: 4096, sync: SyncMode::Off, ..CreateOptions::default() };
+        Container::create_with(enc_vfs, &real, &copts).unwrap().close().unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(key_status(&link).unwrap_err().message.contains("symlink"));
+        assert!(rekey_container(&link, &key, &key).unwrap_err().message.contains("symlink"));
+        let tmp = sibling_path(&real, REKEY_TEMP_SUFFIX);
+        std::os::unix::fs::symlink(&real, &tmp).unwrap();
+        assert!(rekey_container(&real, &key, &key).unwrap_err().message.contains("symlink"));
     }
 }

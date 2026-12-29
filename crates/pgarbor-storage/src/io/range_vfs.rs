@@ -24,6 +24,9 @@ pub const DEFAULT_RANGE_BLOCK_SIZE: usize = 8192;
 /// Default maximum number of cached blocks per open file handle (8 MiB at 8 KiB blocks).
 pub const DEFAULT_RANGE_MAX_CACHED_BLOCKS: usize = 1024;
 
+/// Hard upper bound on a single coalesced `RangeFile::fetch_run` allocation (16 MiB).
+pub const MAX_RANGE_FETCH_BYTES: usize = 16 * 1024 * 1024;
+
 /// Backend trait supplying random-access byte ranges for immutable or read-only resources.
 ///
 /// Implementations may wrap HTTP `Range` clients, S3/R2 SDKs, mmap/archive readers, or in-memory
@@ -220,10 +223,10 @@ impl<R: RangeReader> RangeVfs<R> {
 
     /// Create a [`RangeVfs`] with explicit block size and cache capacity.
     pub fn with_config(reader: Arc<R>, cfg: RangeVfsConfig) -> io::Result<Self> {
-        if cfg.block_size == 0 || !cfg.block_size.is_power_of_two() {
+        if cfg.block_size == 0 || !cfg.block_size.is_power_of_two() || cfg.block_size > MAX_RANGE_FETCH_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("RangeVfs block_size ({}) must be a non-zero power of two", cfg.block_size),
+                format!("RangeVfs block_size ({}) must be a non-zero power of two <= {MAX_RANGE_FETCH_BYTES}", cfg.block_size),
             ));
         }
         Ok(Self {
@@ -299,6 +302,12 @@ impl<R: RangeReader> RangeFile<R> {
         let end_off = raw_end.min(self.total_len);
         let expected = usize::try_from(end_off.saturating_sub(start_off))
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "range length overflow"))?;
+        if expected > MAX_RANGE_FETCH_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("range fetch ({expected} bytes) exceeds cap ({MAX_RANGE_FETCH_BYTES} bytes)"),
+            ));
+        }
         let mut collected = Vec::with_capacity(expected);
         while collected.len() < expected {
             let cur_off = start_off + collected.len() as u64;
@@ -396,31 +405,34 @@ impl<R: RangeReader> FileIo for RangeFile<R> {
             self.stats.cache_misses.fetch_add(miss_count, Ordering::Relaxed);
         }
 
-        // Phase 2: fetch each contiguous missing run WITHOUT holding the cache lock.
-        let mut fetched_runs: Vec<(u64, u64, Vec<u8>)> = Vec::with_capacity(misses.len());
+        // Phase 2: fetch each contiguous missing run in bounded chunks WITHOUT holding the cache lock.
+        let max_run_blocks = (MAX_RANGE_FETCH_BYTES / self.block_size).max(1) as u64;
+        let mut chunks: Vec<(u64, u64)> = Vec::new();
         for (start_blk, count) in misses {
-            let data = self.fetch_run(start_blk, count)?;
-            fetched_runs.push((start_blk, count, data));
+            let mut rem = count;
+            let mut cur = start_blk;
+            while rem > 0 {
+                let take = rem.min(max_run_blocks);
+                chunks.push((cur, take));
+                cur += take;
+                rem -= take;
+            }
         }
-
-        // Phase 3: copy fetched slices into caller buffer and populate the LRU cache.
-        if !fetched_runs.is_empty() {
+        for (start_blk, count) in chunks {
+            let data = self.fetch_run(start_blk, count)?;
             let mut evicted = 0u64;
             let mut cache = self.cache.lock().map_err(|_| poisoned())?;
-            for (start_blk, count, data) in fetched_runs {
-                for j in 0..count {
-                    let blk = start_blk + j;
-                    let off_in_run = (j as usize) * self.block_size;
-                    let end_in_run = (off_in_run + self.block_size).min(data.len());
-                    if off_in_run >= end_in_run {
-                        break;
-                    }
-                    let slice = &data[off_in_run..end_in_run];
-                    self.copy_block_slice(blk, slice, offset, req_end, &mut buf[..total_to_read]);
-                    if cache.capacity > 0 {
-                        let block_arc: Arc<[u8]> = Arc::from(slice);
-                        evicted += cache.insert(blk, block_arc);
-                    }
+            for j in 0..count {
+                let blk = start_blk + j;
+                let off_in_run = (j as usize) * self.block_size;
+                let end_in_run = (off_in_run + self.block_size).min(data.len());
+                if off_in_run >= end_in_run {
+                    break;
+                }
+                let slice = &data[off_in_run..end_in_run];
+                self.copy_block_slice(blk, slice, offset, req_end, &mut buf[..total_to_read]);
+                if cache.capacity > 0 {
+                    evicted += cache.insert(blk, Arc::from(slice));
                 }
             }
             if evicted > 0 {
@@ -693,5 +705,23 @@ mod tests {
         assert!(f.try_lock(LockMode::Shared).is_ok());
         assert!(vfs.exists(path).unwrap());
         assert!(!vfs.exists(Path::new("missing.pga")).unwrap());
+    }
+
+    #[test]
+    fn fetch_run_enforces_max_range_fetch_bytes() {
+        let path = Path::new("huge.pga");
+        let len = (MAX_RANGE_FETCH_BYTES as u64) + 8192;
+        #[derive(Debug)]
+        struct ZeroReader(u64);
+        impl RangeReader for ZeroReader {
+            fn content_length(&self, _: &Path) -> io::Result<u64> { Ok(self.0) }
+            fn read_range(&self, _: &Path, _: u64, n: usize) -> io::Result<Vec<u8>> { Ok(vec![0u8; n]) }
+        }
+        let vfs = RangeVfs::new(Arc::new(ZeroReader(len)));
+        let rf = vfs.open_range_file(path).unwrap();
+        let blocks = ((MAX_RANGE_FETCH_BYTES / DEFAULT_RANGE_BLOCK_SIZE) + 1) as u64;
+        assert_eq!(rf.fetch_run(0, blocks).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        // Oversized config block_size is rejected as well.
+        assert!(RangeVfs::with_config(Arc::new(ZeroReader(len)), RangeVfsConfig { block_size: MAX_RANGE_FETCH_BYTES * 2, max_cached_blocks: 1 }).is_err());
     }
 }

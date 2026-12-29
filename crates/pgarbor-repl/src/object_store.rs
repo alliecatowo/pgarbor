@@ -8,13 +8,13 @@
 //!
 //! Encrypted containers fail closed with SQLSTATE `0A000` (`REPL-OBJSTORE-ENC`).
 //! Zero external JSON dependencies: manifest codec uses pure stdlib.
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use pgarbor::Database;
-use pgarbor_common::{PageId, PgError, Result};
+use pgarbor_common::{PageId, PgError, Result, SqlState};
 use pgarbor_storage::container::recovery::read_slots;
 use pgarbor_storage::container::snapshot::Snapshot;
 use pgarbor_storage::format::consts::{
@@ -64,10 +64,13 @@ impl LocalObjectStore {
     }
     fn resolve(&self, key: &str) -> Result<PathBuf> {
         validate_key(key)?;
-        Ok(key.split('/').fold(self.root.clone(), |mut p, part| {
-            p.push(part);
-            p
-        }))
+        check_not_symlink(&self.root)?;
+        let mut cur = self.root.clone();
+        for part in key.split('/') {
+            cur.push(part);
+            check_not_symlink(&cur)?;
+        }
+        Ok(cur)
     }
     fn write_atomic_file(&self, dest: &Path, data: &[u8]) -> Result<()> {
         let dir = parent_dir(dest);
@@ -77,7 +80,7 @@ impl LocalObjectStore {
             &format!(".tmp-{}-{}", std::process::id(), TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)),
         );
         let res = (|| -> io::Result<()> {
-            let mut f = File::create(&tmp)?;
+            let mut f = create_temp_file(&tmp)?;
             f.write_all(data)?;
             f.sync_all()?;
             drop(f);
@@ -360,56 +363,91 @@ pub fn sync_snapshot<S: ObjectStore>(
 }
 
 /// Restore a `.pga` file at `target_path` from `store` up to `up_to_seq` (or latest if `None`).
-/// Verifies every segment SHA-256, trailer SHA-256, page SHA-256, and superblock CRC32C.
+/// Refuses to overwrite an existing `target_path`. Streams page-by-page without buffering the DB.
 pub fn restore_to<S: ObjectStore>(
     store: &S,
     target_path: &Path,
     up_to_seq: Option<u64>,
 ) -> Result<ObjStoreRestoreReport> {
+    restore_to_with_overwrite(store, target_path, up_to_seq, false)
+}
+
+/// Restore a `.pga` file at `target_path` from `store`, optionally allowing overwrite of an existing file.
+pub fn restore_to_with_overwrite<S: ObjectStore>(
+    store: &S,
+    target_path: &Path,
+    up_to_seq: Option<u64>,
+    overwrite: bool,
+) -> Result<ObjStoreRestoreReport> {
+    if !overwrite && fs::symlink_metadata(target_path).is_ok() {
+        return Err(PgError::new(
+            SqlState(*b"58P02"),
+            format!("restore target \"{}\" already exists", target_path.display()),
+        ));
+    }
     let manifest = read_manifest(store)?
         .ok_or_else(|| diverged_err("object store manifest.json not found"))?;
     let chain = select_segment_chain(&manifest, up_to_seq)?;
-    let mut final_sb: Option<Superblock> = None;
-    let mut pages = Vec::new();
-    let mut prev: Option<&SegmentMeta> = None;
-    for meta in &chain {
-        validate_chain_step(prev, meta, manifest.page_generation)?;
-        let seg = fetch_and_verify_segment(store, meta, &manifest)?;
-        for (page_id, digest) in &seg.entries {
-            pages.push((*page_id, read_and_verify_object(store, *page_id, digest, manifest.page_size)?));
-        }
-        final_sb = Some(seg.superblock);
-        prev = Some(meta);
-    }
-    let sb = final_sb.ok_or_else(|| PgError::corruption("empty segment chain during restore"))?;
-    if (sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
-        return Err(encrypted_err());
-    }
-    let final_len = file_len_for(sb.page_size, sb.page_count);
+    let last_meta = *chain.last().ok_or_else(|| PgError::corruption("empty segment chain during restore"))?;
+    let final_len = file_len_for(manifest.page_size, last_meta.to_page_count);
     let dir = parent_dir(target_path);
     fs::create_dir_all(&dir).map_err(|e| PgError::io(&format!("create dir \"{}\"", dir.display()), &e))?;
     let tmp = sibling_path(
         target_path,
         &format!(".objrestore-tmp-{}-{}", std::process::id(), TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)),
     );
-    let (sb_slot, zero_slot) = (sb.encode()?, [0u8; SUPERBLOCK_SLOT_SIZE]);
-    let write_res = (|| -> io::Result<()> {
-        let f = File::create(&tmp)?;
-        f.set_len(final_len)?;
-        write_all_at(&f, slot_offset(0), &sb_slot)?;
-        write_all_at(&f, slot_offset(1), &zero_slot)?;
-        for (page_id, bytes) in &pages {
-            write_all_at(&f, page_offset(sb.page_size, PageId(*page_id)), bytes)?;
+    let stream_res = (|| -> Result<(Superblock, u64)> {
+        let f = create_temp_file(&tmp)
+            .map_err(|e| PgError::io(&format!("create restore temp \"{}\"", tmp.display()), &e))?;
+        f.set_len(final_len)
+            .map_err(|e| PgError::io(&format!("size restore temp \"{}\"", tmp.display()), &e))?;
+        write_all_at(&f, slot_offset(1), &[0u8; SUPERBLOCK_SLOT_SIZE])
+            .map_err(|e| PgError::io(&format!("init restore temp \"{}\"", tmp.display()), &e))?;
+        let (mut prev, mut final_sb, mut pages_restored) = (None, None, 0u64);
+        for meta in &chain {
+            validate_chain_step(prev, meta, manifest.page_generation)?;
+            let seg = fetch_and_verify_segment(store, meta, &manifest)?;
+            if (seg.superblock.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
+                return Err(encrypted_err());
+            }
+            for (page_id, digest) in &seg.entries {
+                let bytes = read_and_verify_object(store, *page_id, digest, manifest.page_size)?;
+                write_all_at(&f, page_offset(manifest.page_size, PageId(*page_id)), &bytes)
+                    .map_err(|e| PgError::io(&format!("write restore page {page_id}"), &e))?;
+                pages_restored += 1;
+            }
+            final_sb = Some(seg.superblock);
+            prev = Some(*meta);
         }
-        f.sync_all()?;
+        let sb = final_sb.ok_or_else(|| PgError::corruption("empty segment chain during restore"))?;
+        let sb_slot = sb.encode()?;
+        write_all_at(&f, slot_offset(0), &sb_slot)
+            .map_err(|e| PgError::io("write restore superblock", &e))?;
+        f.sync_all().map_err(|e| PgError::io("sync restore temp", &e))?;
         drop(f);
-        fs::rename(&tmp, target_path)?;
-        sync_directory(&dir)
+        if overwrite {
+            fs::rename(&tmp, target_path)
+                .map_err(|e| PgError::io(&format!("restore to \"{}\"", target_path.display()), &e))?;
+        } else {
+            fs::hard_link(&tmp, target_path).map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    PgError::new(SqlState(*b"58P02"), format!("restore target \"{}\" already exists", target_path.display()))
+                } else {
+                    PgError::io(&format!("restore to \"{}\"", target_path.display()), &e)
+                }
+            })?;
+            let _ = fs::remove_file(&tmp);
+        }
+        sync_directory(&dir).map_err(|e| PgError::io(&format!("sync dir \"{}\"", dir.display()), &e))?;
+        Ok((sb, pages_restored))
     })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(PgError::io(&format!("restore to \"{}\"", target_path.display()), &e));
-    }
+    let (sb, pages_restored) = match stream_res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
     Ok(ObjStoreRestoreReport {
         path: target_path.to_path_buf(),
         db_uuid: sb.db_uuid.0,
@@ -418,7 +456,7 @@ pub fn restore_to<S: ObjectStore>(
         page_size: sb.page_size,
         page_generation: manifest.page_generation,
         segments_applied: chain.len(),
-        pages_restored: pages.len() as u64,
+        pages_restored,
         bytes_written: final_len,
     })
 }
@@ -427,10 +465,20 @@ pub fn restore_to<S: ObjectStore>(
 pub fn verify_store<S: ObjectStore>(store: &S) -> Result<ObjStoreVerifyReport> {
     let manifest = read_manifest(store)?
         .ok_or_else(|| diverged_err("object store manifest.json not found"))?;
-    let mut objects_verified = 0u64;
-    let mut prev: Option<&SegmentMeta> = None;
+    let last = manifest.segments.last()
+        .ok_or_else(|| PgError::corruption("object store manifest has no segments"))?;
+    if manifest.latest_commit_seq != last.commit_seq {
+        return Err(PgError::corruption(format!(
+            "manifest latest_commit_seq {} disagrees with last segment {}",
+            manifest.latest_commit_seq, last.commit_seq
+        )));
+    }
+    let (mut objects_verified, mut prev, mut prev_any_seq) = (0u64, None::<&SegmentMeta>, None::<u64>);
     for meta in &manifest.segments {
         if meta.kind == SegmentKind::Base {
+            if prev_any_seq.is_some_and(|p| meta.commit_seq <= p) {
+                return Err(PgError::corruption(format!("base segment \"{}\" commit_seq is not monotonic", meta.key)));
+            }
             prev = None;
         }
         validate_chain_step(prev, meta, manifest.page_generation)?;
@@ -440,6 +488,7 @@ pub fn verify_store<S: ObjectStore>(store: &S) -> Result<ObjStoreVerifyReport> {
             objects_verified += 1;
         }
         prev = Some(meta);
+        prev_any_seq = Some(meta.commit_seq);
     }
     Ok(ObjStoreVerifyReport {
         segments_verified: manifest.segments.len(),
@@ -549,6 +598,29 @@ fn write_all_at(mut file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
     use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(buf)
+}
+
+fn create_temp_file(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn check_not_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("object store path \"{}\" must not be a symlink", path.display()),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(PgError::io(&format!("stat object \"{}\"", path.display()), &e)),
+    }
 }
 
 #[cfg(unix)]
@@ -688,5 +760,39 @@ mod tests {
         let err = sync_snapshot(&store, &c.snapshot(), true).unwrap_err();
         assert_eq!(err.sqlstate.code(), "0A000");
         assert!(err.detail.as_deref().unwrap_or("").contains("REPL-OBJSTORE-ENC"));
+    }
+
+    #[test]
+    fn restore_refuses_overwrite_and_resolve_rejects_symlinks_and_bad_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalObjectStore::new(dir.path().join("objstore"));
+        let db = Database::create(dir.path().join("live.pga"), OpenOptions::default()).unwrap();
+        sync_database(&store, &db).unwrap();
+        let target = dir.path().join("out.pga");
+        restore_to(&store, &target, None).unwrap();
+        assert_eq!(restore_to(&store, &target, None).unwrap_err().sqlstate, SqlState(*b"58P02"));
+        assert!(restore_to_with_overwrite(&store, &target, None, true).is_ok());
+
+        // Control chars and quotes rejected in validate_key.
+        assert!(validate_key("a\nb").is_err() && validate_key("a\"b").is_err());
+
+        // Reject symlink inside store root.
+        #[cfg(unix)]
+        {
+            let link_target = dir.path().join("outside.txt");
+            fs::write(&link_target, b"x").unwrap();
+            std::os::unix::fs::symlink(&link_target, store.root().join("evil")).unwrap();
+            assert!(store.get("evil").unwrap_err().message.contains("symlink"));
+        }
+
+        // Reject empty segments and mismatched latest_commit_seq.
+        let mut m = read_manifest(&store).unwrap().unwrap();
+        m.latest_commit_seq += 1;
+        store.put_atomic(MANIFEST_KEY, encode_manifest_json(&m).as_bytes()).unwrap();
+        assert!(verify_store(&store).is_err());
+        m.segments.clear();
+        store.put_atomic(MANIFEST_KEY, encode_manifest_json(&m).as_bytes()).unwrap();
+        assert!(verify_store(&store).is_err());
+        db.close().unwrap();
     }
 }

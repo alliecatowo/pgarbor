@@ -600,17 +600,13 @@ enum ChangedCols {
 
 impl ChangedCols {
     fn of(old: &[Datum], new: &[Datum]) -> Self {
-        let len = old.len().min(new.len());
+        let len = old.len().max(new.len());
         if len <= 64 {
             let mut mask = 0u64;
-            for (i, (a, b)) in old.iter().zip(new).enumerate() {
-                if a != b {
-                    mask |= 1u64 << i;
-                }
-            }
+            for i in 0..len { if old.get(i) != new.get(i) { mask |= 1u64 << i; } }
             ChangedCols::Mask { mask, len: len as u8 }
         } else {
-            ChangedCols::Vec(old.iter().zip(new).map(|(a, b)| a != b).collect())
+            ChangedCols::Vec((0..len).map(|i| old.get(i) != new.get(i)).collect())
         }
     }
 
@@ -1844,10 +1840,12 @@ pub(crate) fn relation_pages(cx: &mut ExecContext, table: Oid) -> Result<u64> {
     Ok(u64::from(layout.pages()))
 }
 
-fn fillfactor(options: &[String]) -> u32 {
-    options.iter().find_map(|o| o.strip_prefix("fillfactor=")).and_then(|v| v.parse().ok()).unwrap_or(100)
+fn fillfactor(options: &[String]) -> u32 { options.iter().find_map(|o| o.strip_prefix("fillfactor=")).and_then(|v| v.parse().ok()).unwrap_or(100) }
+#[cfg(test)] #[test]
+fn changed_cols_tracks_mismatched_lengths() {
+    let cc = ChangedCols::of(&[Datum::Int4(1)], &[Datum::Int4(1), Datum::Int4(2)]);
+    assert_eq!((cc.get(0), cc.get(1), cc.get(2)), (Some(false), Some(true), None));
+    let wide = ChangedCols::of(&vec![Datum::Int4(0); 65], &vec![Datum::Int4(0); 66]);
+    assert_eq!((wide.get(64), wide.get(65), wide.get(66)), (Some(false), Some(true), None));
 }
-
-#[cfg(test)]
-#[path = "heap_space_tests.rs"]
-mod pages_tests;
+#[cfg(test)] #[path = "heap_space_tests.rs"] mod pages_tests;
