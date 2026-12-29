@@ -145,7 +145,22 @@ pub fn open_target_table(
         RelKind::View if b.storing_definition => {}
         RelKind::View => {
             if kind == DmlKind::Copy {
-                return Err(with_position(PgError::unimplemented("SQL-25", "COPY into a view"), pos));
+                let has_instead_of = b.env.snapshot().triggers_of(rel.oid).any(|t| {
+                    t.row
+                        && t.enabled != pgarbor_catalog::model::TriggerEnabled::Disabled
+                        && t.timing == pgarbor_catalog::model::TriggerTiming::InsteadOf
+                        && t.events.contains(&pgarbor_catalog::model::TriggerEvent::Insert)
+                });
+                if has_instead_of {
+                    return Err(with_position(
+                        PgError::unimplemented("SQL-25", "COPY into a view with an INSTEAD OF INSERT trigger"),
+                        pos,
+                    ));
+                }
+                return Err(
+                    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot copy to view \"{}\"", rel.name))
+                        .with_hint("To enable copying to a view, provide an INSTEAD OF INSERT trigger."),
+                );
             }
             // A view with an unconditional INSTEAD rule is a plain target: `rule_rewrite` replaces the
             // statement.

@@ -154,10 +154,25 @@ fn render_arg(b: &mut Binder, expr: &Expr, zone: bool) -> Result<Arg> {
         Expr::Interval(_) if zone => {
             let bound = crate::binder::expr_misc::bind_interval(b, expr, ExprCtx::values())?;
             let ExprKind::Const(Datum::Interval(iv)) = bound.kind else {
-                return Err(PgError::unimplemented("SQL-40", "SET TIME ZONE with a computed INTERVAL value"));
+                return Err(diag::syntax("syntax error", b.pos(expr)));
             };
             if iv.months != 0 || iv.days != 0 || iv.is_infinite() {
-                return Err(PgError::unimplemented("SQL-40", "SET TIME ZONE with months or days in the INTERVAL"));
+                let shown = pgarbor_types::io::output(
+                    &pgarbor_types::context::IoCtx::new(b.env, &b.ctx.io_config),
+                    pgarbor_types::TypeId::INTERVAL,
+                    &Datum::Interval(iv),
+                )?;
+                let err = PgError::new(
+                    pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
+                    format!("invalid value for parameter \"TimeZone\": \"{shown}\""),
+                );
+                return Err(if iv.months != 0 {
+                    err.with_detail("Cannot specify months in time zone interval.")
+                } else if iv.days != 0 {
+                    err.with_detail("Cannot specify days in time zone interval.")
+                } else {
+                    err
+                });
             }
             let secs = iv.micros.unsigned_abs() / 1_000_000;
             let sign = if iv.micros < 0 { "-" } else { "+" };

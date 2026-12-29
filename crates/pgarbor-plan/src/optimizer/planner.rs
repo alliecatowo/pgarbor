@@ -10,22 +10,24 @@
 //! `standard_planner`'s `parallelModeOK` preconditions.
 use std::rc::Rc;
 
-use pgarbor_common::Result;
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
-use pgarbor_types::Datum;
+use pgarbor_types::cast::CastStep;
+use pgarbor_types::catalog_data::Volatility;
+use pgarbor_types::{Datum, TypeId};
 
 use super::costsize::{cost_agg, cost_group, gather_merge_cost, get_parallel_divisor, AggClauseCosts, QualCost};
 pub(crate) use super::costsize::cost_windowagg;
 use super::pathnodes::{PlannerInfo, RelId};
 use crate::context::PlannerState;
 use crate::cost::cpu_operator_cost;
-use crate::logical::{LogicalAggregate, LogicalDistinct, LogicalLimit, LogicalNode, LogicalPlan, LogicalWindow};
+use crate::logical::{LogicalAggregate, LogicalDistinct, LogicalLimit, LogicalNode, LogicalPlan, LogicalSetKind, LogicalWindow};
 use crate::parallel::{self, Hazard};
 use crate::paths::{Goal, Path, Rel};
-use crate::plan::{AggStrategy, Estimate, GatherNode, NodeKind, Prop, PropValue, SortKeySpec};
+use crate::plan::{AggStrategy, DistinctNode, DistinctStrategy, Estimate, GatherNode, LimitNode, NodeKind, PlanNode, Prop, PropValue, SortKeySpec};
 use crate::relstats::clamp_rows;
 use crate::scan_cost::Cost;
-use crate::wanted::{RowCount, Share};
+use crate::wanted::{Equal, RowCount, Share};
 
 /// Scratch flag key ensuring `parallelModeOK` is evaluated once at the statement root.
 const PARALLEL_MODE_CHECKED: &str = "optimizer.parallel_mode_checked";
@@ -1031,36 +1033,246 @@ pub(crate) fn cost_serial_grouping(
 // Distinct (PG planner.c:5016, 5086, 5269)
 // ---------------------------------------------------------------------------------------------
 
-/// PG `create_partial_distinct_paths` (src/backend/optimizer/plan/planner.c:5086).
-///
-/// Executor safety gate: `PlanNode::driving_scans` in `plan.rs` and `parallel_hash_joins` in
-/// `node_gather.rs` do not descend into `NodeKind::Distinct` or `NodeKind::Limit`, so emitting
-/// partial `Distinct` paths here would cause every worker to scan the entire input. Keep this
-/// gated off until `driving_scans` traverses `Distinct`; `parallel::distinct::split_distinct`
-/// remains active as the fallback.
-pub(crate) fn create_partial_distinct_paths(
-    _st: &PlannerState,
-    _input: &Rel,
-    _on: bool,
-) -> Option<Rel> {
-    None
+/// Column slots and collations carried by a `Distinct` node.
+#[derive(Clone)]
+struct DistinctMade {
+    slots: Vec<u32>,
+    collations: Vec<Oid>,
 }
 
-fn logical_contains_join(lp: &LogicalPlan) -> bool {
-    match &lp.node {
-        LogicalNode::Join(_) => true,
-        LogicalNode::Scan(s) => matches!(&s.source, crate::logical::ScanSource::Subquery(sub) if logical_contains_join(sub)),
-        LogicalNode::Filter(f) => logical_contains_join(&f.input),
-        LogicalNode::Project(p) => logical_contains_join(&p.input),
-        LogicalNode::Aggregate(a) => logical_contains_join(&a.input),
-        LogicalNode::Window(w) => logical_contains_join(&w.input),
-        LogicalNode::Sort(s) => logical_contains_join(&s.input),
-        LogicalNode::Limit(l) => logical_contains_join(&l.input),
-        LogicalNode::Distinct(d) => logical_contains_join(&d.input),
-        LogicalNode::SetOp(s) => logical_contains_join(&s.left) || logical_contains_join(&s.right),
-        LogicalNode::LockRows(l) => logical_contains_join(&l.input),
-        LogicalNode::BindCtes(b) => logical_contains_join(&b.input),
+fn asc_distinct_key(expr: BoundExpr) -> SortKeySpec {
+    SortKeySpec { expr, descending: false, nulls_first: false, collation: 0, using_op: None }
+}
+
+fn distinct_node(st: &mut PlannerState, input: PlanNode, strategy: DistinctStrategy, made: &DistinctMade) -> PlanNode {
+    let (out, vars) = (input.out.clone(), input.vars.clone());
+    let kind = DistinctNode { strategy, input, key_slots: made.slots.clone(), collations: made.collations.clone() };
+    let mut node = st.new_node(NodeKind::Distinct(Box::new(kind)), out);
+    node.vars = vars;
+    node
+}
+
+fn distinct_unique_path(st: &PlannerState, input: &Path, num_keys: usize, groups: f64, made: DistinctMade) -> Path {
+    let cost = Cost { total: input.cost.total + cpu_operator_cost() * input.rows * num_keys as f64, ..input.cost };
+    let path = input.above(st, cost, move |st, input| Ok(distinct_node(st, input, DistinctStrategy::Sorted, &made)));
+    Path { rows: groups, ..path }
+}
+
+fn distinct_hashed_path(st: &PlannerState, input: &Path, exprs: &[BoundExpr], num_keys: usize, groups: f64, made: DistinctMade) -> Path {
+    let cost = input.cost.hashed(input.rows, groups, num_keys, 0.0).spilled(input.rows, input.width, groups, 0, st.ctx.options.hash_mem);
+    let tlist_per_row: f64 = exprs
+        .iter()
+        .map(|e| crate::qual_order::per_row(st.ctx.env, &st.subplans, e) * cpu_operator_cost())
+        .sum();
+    let cost = Cost { total: cost.total + tlist_per_row * groups, ..cost };
+    let path = input.above(st, cost, move |st, input| Ok(distinct_node(st, input, DistinctStrategy::Hashed, &made)));
+    let disabled = input.disabled + u32::from(!st.ctx.options.enable_hashagg);
+    Path { rows: groups, disabled, order: Vec::new(), ..path }
+}
+
+fn distinct_first_row(st: &PlannerState, input: &Path) -> Path {
+    let one = Share { limit: Some(RowCount::Known(1.0)), ..Share::default() };
+    let (cost, rows) = one.limited(input.cost, input.rows);
+    let path = input.above(st, cost, move |st, input| {
+        let (out, vars) = (input.out.clone(), input.vars.clone());
+        let count = Some(BoundExpr::constant(Datum::Int8(1), TypeId::INT8));
+        let limit = LimitNode { input, count, offset: None, with_ties: false, ties_keys: Vec::new() };
+        let mut node = st.new_node(NodeKind::Limit(Box::new(limit)), out);
+        node.vars = vars;
+        Ok(node)
+    });
+    Path { rows, ..path }
+}
+
+fn distinct_hashable(st: &PlannerState, keys: &[BoundExpr]) -> Result<bool> {
+    let mut hashable = true;
+    for key in keys {
+        hashable &= pgarbor_types::compare::is_hashable(st.ctx.env, key.ty)?;
     }
+    Ok(hashable)
+}
+
+fn func_is_volatile(st: &PlannerState, proc: Oid) -> bool {
+    st.ctx.env.snapshot().function(proc).is_some_and(|f| f.volatility == pgarbor_catalog::model::FuncVolatility::Volatile)
+}
+
+fn cast_is_volatile(st: &PlannerState, steps: &[CastStep]) -> bool {
+    steps.iter().any(|step| match step {
+        CastStep::Func { proc, .. } => func_is_volatile(st, *proc),
+        CastStep::ArrayCoerce { elem_plan } => cast_is_volatile(st, &elem_plan.steps),
+        _ => false,
+    })
+}
+
+/// Reject volatile expressions from partial DISTINCT workers even if marked parallel-safe.
+fn expr_contains_volatile(st: &PlannerState, e: &BoundExpr) -> bool {
+    e.any(&mut |x| match &x.kind {
+        ExprKind::FuncCall(f) => f.volatility == Volatility::Volatile || func_is_volatile(st, f.func),
+        ExprKind::Op(o) => func_is_volatile(st, o.op.proc),
+        ExprKind::DistinctFrom(d) => func_is_volatile(st, d.eq.proc),
+        ExprKind::NullIf(n) => func_is_volatile(st, n.eq.proc),
+        ExprKind::ScalarArrayOp(a) => func_is_volatile(st, a.op.proc),
+        ExprKind::RowCompare(r) => r.ops.iter().any(|o| func_is_volatile(st, o.proc)),
+        ExprKind::Cast(c) => cast_is_volatile(st, &c.plan.steps),
+        _ => false,
+    })
+}
+
+fn exprs_ok_for_partial_distinct(st: &PlannerState, exprs: &[BoundExpr]) -> bool {
+    exprs.iter().all(|e| parallel::is_parallel_safe(st, e) && !expr_contains_volatile(st, e))
+}
+
+/// PG `create_partial_distinct_paths` (src/backend/optimizer/plan/planner.c:5086).
+///
+/// Builds partial `Distinct` paths over `input.partial` (keeping `DISTINCT ON`, volatile, and
+/// non-parallel-safe expressions out of partial workers), wraps them in `Gather` / `Gather Merge`,
+/// and adds final `Distinct` (or `Limit 1` for constant-keyed distinct) paths above the gather.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_partial_distinct_paths(
+    st: &PlannerState,
+    source: &LogicalPlan,
+    input: &Rel,
+    exprs: &[BoundExpr],
+    keys: &[SortKeySpec],
+    groups: f64,
+    key_slots: &[u32],
+    collations: &[Oid],
+    on: bool,
+    hashes: bool,
+    sorts: bool,
+) -> Result<Option<Rel>> {
+    let p = &st.ctx.options.parallel;
+    if !st.parallel_mode_ok
+        || !input.consider_parallel
+        || input.partial.is_empty()
+        || p.workers_per_gather == 0
+        || on
+        || key_slots.is_empty()
+        || key_slots.len() != source.out.len()
+        || !exprs_ok_for_partial_distinct(st, exprs)
+    {
+        return Ok(None);
+    }
+    let cheapest_partial = &input.partial[0];
+    if cheapest_partial.workers == 0 {
+        return Ok(None);
+    }
+    let divisor = get_parallel_divisor(st, cheapest_partial.workers);
+    let partial_rows = if keys.is_empty() {
+        1.0
+    } else {
+        (groups / divisor).max(1.0).min(cheapest_partial.rows.max(1.0))
+    };
+    let made = DistinctMade { slots: key_slots.to_vec(), collations: collations.to_vec() };
+    let mut partial_rel = input.next();
+    partial_rel.consider_parallel = true;
+
+    if sorts {
+        for path in &input.partial {
+            if path.workers == 0 {
+                continue;
+            }
+            if keys.is_empty() {
+                if !exprs.is_empty() {
+                    partial_rel.add_partial(distinct_first_row(st, path));
+                }
+                continue;
+            }
+            let mut sequences = vec![keys.to_vec()];
+            if st.ctx.options.enable_distinct_reordering {
+                if let Some((other, matched)) = crate::upper::resequenced(&input.equal, &path.order, keys) {
+                    if matched == keys.len() || st.ctx.options.enable_incremental_sort {
+                        sequences.push(other);
+                    }
+                }
+            }
+            for ord in sequences {
+                if let Some(sorted) = make_ordered_path(st, source, input, path, cheapest_partial, &ord, None)? {
+                    partial_rel.add_partial(distinct_unique_path(st, &sorted, ord.len(), partial_rows, made.clone()));
+                }
+            }
+        }
+    }
+
+    // PG planner.c:5219: enable_hashagg is a hard off-switch for partial hashed distinct paths.
+    if hashes && !keys.is_empty() && st.ctx.options.enable_hashagg {
+        partial_rel.add_partial(distinct_hashed_path(st, cheapest_partial, exprs, keys.len(), partial_rows, made.clone()));
+    }
+
+    if partial_rel.partial.is_empty() {
+        return Ok(None);
+    }
+
+    let gathered_rows = if keys.is_empty() {
+        clamp_rows(get_parallel_divisor(st, partial_rel.partial[0].workers))
+    } else {
+        clamp_rows((partial_rel.partial[0].rows * get_parallel_divisor(st, partial_rel.partial[0].workers)).min(input.cheapest().map_or(f64::INFINITY, |c| c.rows.max(1.0))))
+    };
+
+    let mut gathered: Vec<Path> = Vec::new();
+    for path in &partial_rel.partial {
+        if path.workers == 0 {
+            continue;
+        }
+        if keys.is_empty() {
+            gathered.push(make_gather_path(st, path, gathered_rows, false));
+        } else if !path.order.is_empty() {
+            if let Some(gm) = make_gather_merge_path(st, path, gathered_rows, path.order.clone()) {
+                gathered.push(gm);
+            }
+        } else {
+            // Unordered Gather over Partial Distinct(Hashed).
+            gathered.push(make_gather_path(st, path, gathered_rows, false));
+            // Also consider Gather Merge -> Sort -> Partial Distinct(Hashed) so final Unique skips sorting.
+            if sorts && st.ctx.options.enable_sort {
+                let sort_size = crate::scan_cost::SortSize {
+                    rows: path.rows.max(1.0),
+                    width: path.width,
+                    kept: None,
+                    memory: st.ctx.options.work_mem,
+                };
+                let sort_cost = path.cost.sorted(sort_size);
+                let sort_disabled = path.disabled + u32::from(!st.ctx.options.enable_sort);
+                let sort_keys = keys.to_vec();
+                let sorted_partial = {
+                    let p = path.above(st, sort_cost, move |st, child| {
+                        crate::sort_limit::sort_node(st, child, sort_keys.clone(), None, 0)
+                    });
+                    Path { order: keys.to_vec(), disabled: sort_disabled, ..p }
+                };
+                if let Some(gm) = make_gather_merge_path(st, &Rc::new(sorted_partial), gathered_rows, keys.to_vec()) {
+                    gathered.push(gm);
+                }
+            }
+        }
+    }
+
+    if gathered.is_empty() {
+        return Ok(None);
+    }
+
+    let mut final_rel = input.next();
+    for g in &gathered {
+        if keys.is_empty() {
+            final_rel.add(distinct_first_row(st, g));
+            continue;
+        }
+        if !g.order.is_empty() {
+            if sorts {
+                final_rel.add(distinct_unique_path(st, g, g.order.len(), groups, made.clone()));
+            }
+            continue;
+        }
+        if hashes && st.ctx.options.enable_hashagg {
+            final_rel.add(distinct_hashed_path(st, g, exprs, keys.len(), groups, made.clone()));
+        }
+        if sorts && st.ctx.options.enable_sort {
+            let sorted = crate::upper::sort_path(st, source, g, keys, 0, None)?;
+            final_rel.add(distinct_unique_path(st, &sorted, keys.len(), groups, made.clone()));
+        }
+    }
+
+    Ok((!final_rel.paths.is_empty()).then_some(final_rel))
 }
 
 /// PG `create_distinct_paths` (src/backend/optimizer/plan/planner.c:5016).
@@ -1069,22 +1281,84 @@ pub(crate) fn create_distinct_paths(
     d: &LogicalDistinct,
     goal: Goal,
 ) -> Result<Rel> {
-    // Delegate final distinct path generation to `sort_limit::distinct_paths`, keeping
-    // `create_partial_distinct_paths` gated off until `driving_scans` descends into `Distinct`.
-    // Preserve `parallel_mode_ok` when a join sits beneath `DISTINCT` so parallel paths remain
-    // available below joins (PG `incremental_sort`: `Unique -> Nested Loop -> Gather Merge -> Sort`),
-    // while disabling it for single-relation `DISTINCT` so `parallel::distinct::split_distinct` runs.
-    let input_check = create_partial_distinct_paths(st, &Rel::new(goal.first_rows(), Rc::default()), d.on);
-    debug_assert!(input_check.is_none());
-    if logical_contains_join(&d.input) {
-        crate::sort_limit::distinct_paths(st, d, goal)
-    } else {
-        let saved = st.parallel_mode_ok;
-        st.parallel_mode_ok = false;
-        let res = crate::sort_limit::distinct_paths(st, d, goal);
-        st.parallel_mode_ok = saved;
-        res
+    let is_union = matches!(&d.input.node, LogicalNode::SetOp(u) if u.kind == LogicalSetKind::UnionAll);
+    if is_union || d.on || !st.parallel_mode_ok || st.ctx.options.parallel.workers_per_gather == 0 {
+        return crate::sort_limit::distinct_paths(st, d, goal);
     }
+
+    let collation = |slot: u32| d.input.vars.get(slot as usize).map_or(0, |v| v.collation);
+    let collations: Vec<Oid> = d.key_slots.iter().map(|&slot| collation(slot)).collect();
+    let mut exprs = Vec::with_capacity(d.key_slots.len());
+    for &slot in &d.key_slots {
+        let var = d.input.vars.get(slot as usize).map(|e| e.clone().collated(collation(slot)));
+        exprs.push(var.ok_or_else(|| PgError::internal(format!("DISTINCT key slot {slot} does not exist")))?);
+    }
+    let hashes = distinct_hashable(st, &exprs)?;
+    let sorts = crate::sort_limit::sortable(st, &exprs)?;
+    let source = &d.input;
+    let equal = Equal::in_rows_of(source);
+    let needed = equal.distinct(&exprs);
+    let first_by = equal.needed(&goal.order_by);
+    let mut keys: Vec<SortKeySpec> = first_by.iter().take_while(|k| needed.contains(&&k.expr)).cloned().collect();
+    for e in needed {
+        if !keys.iter().any(|k| k.expr == *e) {
+            keys.push(asc_distinct_key(e.clone()));
+        }
+    }
+    let keys = equal.needed(&keys);
+    let columns = keys.len();
+    let input = crate::upper::paths(st, source, goal.ordered(keys.clone(), true))?;
+    let rows = input.cheapest()?.rows;
+    let groups = if crate::sort_limit::has_groups(source) { rows } else { crate::join_size::groups(st, source, &exprs, rows)?.0 };
+    let made = DistinctMade { slots: d.key_slots.clone(), collations: collations.clone() };
+
+    let mut out = input.next();
+    if keys.is_empty() && !exprs.is_empty() {
+        for path in &input.paths {
+            out.add(distinct_first_row(st, path));
+        }
+    } else {
+        if sorts {
+            for path in &input.paths {
+                let mut sequences = vec![keys.clone()];
+                if st.ctx.options.enable_distinct_reordering {
+                    if let Some((other, matched)) = crate::upper::resequenced(&input.equal, &path.order, &keys) {
+                        if matched == keys.len() || st.ctx.options.enable_incremental_sort {
+                            sequences.push(other);
+                        }
+                    }
+                }
+                for ord in sequences {
+                    if let Some(sorted) = crate::upper::in_order(st, source, &input, path, &ord, None)? {
+                        out.add(distinct_unique_path(st, &sorted, columns, groups, made.clone()));
+                    }
+                }
+            }
+        }
+        if hashes && (st.ctx.options.enable_hashagg || out.paths.is_empty()) {
+            out.add(distinct_hashed_path(st, input.cheapest()?, &exprs, keys.len(), groups, made));
+        }
+    }
+
+    if let Some(parallel_rel) = create_partial_distinct_paths(
+        st,
+        source,
+        &input,
+        &exprs,
+        &keys,
+        groups,
+        &d.key_slots,
+        &collations,
+        d.on,
+        hashes,
+        sorts,
+    )? {
+        for path in parallel_rel.paths {
+            out.add(Path::clone(&path));
+        }
+    }
+
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1440,6 +1714,96 @@ mod tests {
         assert_eq!(choices[1].partial_strategy, AggStrategy::Hashed);
         assert_eq!(choices[1].merge_order.len(), 1);
         assert!(choices[1].gather_est.total_cost > choices[0].gather_est.total_cost);
+        Ok(())
+    }
+
+    #[test]
+    fn create_partial_distinct_paths_builds_parallel_and_respects_gates() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let mut opts = PlanOptions::default();
+        opts.parallel.workers_per_gather = 2;
+        opts.parallel.setup_cost = 10.0;
+        opts.parallel.tuple_cost = 0.01;
+        let c = ctx(&env, opts);
+        let mut st = PlannerState::new(&c);
+        st.parallel_mode_ok = true;
+
+        let source = dummy_scan();
+        let col1 = col(1);
+        let key = asc_distinct_key(col1.clone());
+        let partial = Path {
+            safe: true,
+            workers: 2,
+            ..Path::new(&st, Cost { startup: 0.0, total: 100.0 }, 5000.0, 8.0, |st| {
+                let mut n = st.new_node(
+                    NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)),
+                    vec![crate::plan::OutCol { name: "a".into(), ty: TypeId::INT4 }],
+                );
+                n.vars = vec![col(1)];
+                Ok(n)
+            })
+        };
+        let mut input = Rel::new(false, Rc::default());
+        input.consider_parallel = true;
+        input.add(Path { safe: false, workers: 0, cost: Cost { startup: 0.0, total: 500.0 }, rows: 10000.0, ..partial.clone() });
+        input.add_partial(partial);
+
+        // Plain DISTINCT produces parallel plans with Gather / Gather Merge -> Distinct.
+        let built_rel = create_partial_distinct_paths(&st, &source, &input, &[col1.clone()], &[key.clone()], 50.0, &[0], &[0], false, true, true)?
+            .expect("expected parallel distinct rel");
+        assert!(!built_rel.paths.is_empty());
+        let best = built_rel.cheapest()?;
+        let node = best.build(&mut st)?;
+        let NodeKind::Distinct(top) = &node.kind else { panic!("expected final Distinct, got {:?}", node.kind) };
+        let NodeKind::Gather(g) = &top.input.kind else { panic!("expected Gather below final Distinct, got {:?}", top.input.kind) };
+        assert_eq!(g.workers, 2);
+        let has_partial_distinct = match &g.input.kind {
+            NodeKind::Distinct(_) => true,
+            NodeKind::Sort(s) => matches!(s.input.kind, NodeKind::Distinct(_)),
+            _ => false,
+        };
+        assert!(has_partial_distinct, "expected partial Distinct inside Gather, got {:?}", g.input.kind);
+
+        // DISTINCT ON is rejected.
+        assert!(create_partial_distinct_paths(&st, &source, &input, &[col1.clone()], &[key.clone()], 50.0, &[0], &[0], true, true, true)?.is_none());
+
+        // Non-parallel-safe / volatile function (random(), OID 1598) is rejected.
+        let volatile_expr = BoundExpr::new(
+            ExprKind::FuncCall(Box::new(pgarbor_sql::ir::FuncCallExpr {
+                func: 1598,
+                name: "random".into(),
+                args: Vec::new(),
+                variadic: false,
+                retset: false,
+                volatility: Volatility::Volatile,
+                strict: false,
+                is_cast_call: false,
+                sql_extract: false,
+                sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                input_collation: 0,
+                packed_arg: false,
+                identity_next: false,
+                written_args: None,
+            })),
+            TypeId::FLOAT8,
+        );
+        assert!(create_partial_distinct_paths(&st, &source, &input, &[volatile_expr], &[key.clone()], 50.0, &[0], &[0], false, true, true)?.is_none());
+
+        // enable_hashagg = false disables hashed partial distinct (only sorted remains).
+        let mut opts_no_hash = c.options.clone();
+        opts_no_hash.enable_hashagg = false;
+        let c_no_hash = ctx(&env, opts_no_hash);
+        let mut st_no_hash = PlannerState::new(&c_no_hash);
+        st_no_hash.parallel_mode_ok = true;
+        let sorted_only = create_partial_distinct_paths(&st_no_hash, &source, &input, &[col1], &[key], 50.0, &[0], &[0], false, true, true)?
+            .expect("expected sorted parallel distinct rel");
+        let node = sorted_only.cheapest()?.build(&mut st_no_hash)?;
+        let NodeKind::Distinct(top) = &node.kind else { panic!("expected final Distinct") };
+        assert_eq!(top.strategy, DistinctStrategy::Sorted);
+        let NodeKind::Gather(g) = &top.input.kind else { panic!("expected Gather Merge") };
+        assert!(!g.merge.is_empty());
         Ok(())
     }
 }

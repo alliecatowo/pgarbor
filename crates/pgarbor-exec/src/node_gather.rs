@@ -712,7 +712,8 @@ fn parallel_hash_joins<'a>(node: &'a PlanNode, found: &mut Vec<&'a PlanNode>) {
         | NodeKind::Project(_)
         | NodeKind::Filter(_)
         | NodeKind::Sort(_)
-        | NodeKind::Aggregate(_) => {
+        | NodeKind::Aggregate(_)
+        | NodeKind::Distinct(_) => {
             node.children().into_iter().for_each(|c| parallel_hash_joins(c, found));
         }
         _ => {}
@@ -1164,5 +1165,44 @@ mod tests {
                 (2, report(SortMethod::Quicksort, 50)),
             ]
         );
+    }
+
+    #[test]
+    fn driving_scans_and_parallel_hash_joins_traverse_distinct() {
+        use pgarbor_plan::plan::{DistinctNode, DistinctStrategy, HashJoinNode, JoinType};
+
+        let outer = seq_scan_node(1, "t1");
+        let inner = seq_scan_node(2, "t2");
+        let hj = PlanNode::new(
+            NodeKind::HashJoin(Box::new(HashJoinNode {
+                inner_unique: false,
+                join_type: JoinType::Inner,
+                outer,
+                inner,
+                outer_keys: Vec::new(),
+                inner_keys: Vec::new(),
+                eq_ops: Vec::new(),
+                qual: None,
+                parallel: true,
+            })),
+            Vec::new(),
+        );
+        let distinct = PlanNode::new(
+            NodeKind::Distinct(Box::new(DistinctNode {
+                strategy: DistinctStrategy::Hashed,
+                input: hj,
+                key_slots: vec![0],
+                collations: vec![0],
+            })),
+            Vec::new(),
+        );
+
+        let mut driving = Vec::new();
+        distinct.driving_scans(&mut driving);
+        assert_eq!(driving.len(), 2);
+
+        let mut hashes = Vec::new();
+        parallel_hash_joins(&distinct, &mut hashes);
+        assert_eq!(hashes.len(), 1);
     }
 }
