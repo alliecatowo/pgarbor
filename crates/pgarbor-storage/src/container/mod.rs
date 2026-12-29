@@ -14,7 +14,7 @@ pub use options::{
     VerifyLevel,
 };
 pub use pins::{PinGuard, PinTable};
-pub use recovery::{read_slots, COMPACT_TEMP_SUFFIX, EXPORT_TEMP_SUFFIX};
+pub use recovery::{read_slots, reidentify_encrypted, COMPACT_TEMP_SUFFIX, EXPORT_TEMP_SUFFIX};
 pub use snapshot::{Snapshot, TreeSnapshot};
 pub use tree_writer::TreeWriter;
 pub use write::{WriteCheckpoint, WriteTxn};

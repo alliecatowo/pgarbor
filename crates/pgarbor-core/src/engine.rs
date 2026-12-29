@@ -238,7 +238,7 @@ impl LogicalWake {
 
 /// Uncommitted logical row changes buffered for an in-flight transaction.
 #[derive(Debug)]
-struct PendingLogicalTxn {
+pub(crate) struct PendingLogicalTxn {
     xid: u64,
     recorder: crate::logical_changes::LogicalChangeRecorder,
 }
@@ -332,11 +332,11 @@ pub struct Engine {
     database_users_wait_ms: AtomicU64,
     logical_change_log: crate::logical_changes::LogicalChangeLog,
     logical_slots: crate::logical_slots::LogicalSlotManager,
-    logical_pending: std::sync::Mutex<std::collections::HashMap<u64, PendingLogicalTxn>>,
-    logical_committed: std::sync::Mutex<std::collections::HashMap<u64, pgarbor_common::CommitSeq>>,
+    pub(crate) logical_pending: std::sync::Mutex<std::collections::HashMap<u64, PendingLogicalTxn>>,
+    pub(crate) logical_committed: std::sync::Mutex<std::collections::HashMap<u64, (pgarbor_common::CommitSeq, bool)>>,
     /// Serializes `flush_logical_committed` so `commit_seq` assignment and `LogicalChangeLog::append`
     /// always occur in strictly non-decreasing commit order across concurrent callers.
-    logical_flush_mu: std::sync::Mutex<()>,
+    pub(crate) logical_flush_mu: std::sync::Mutex<()>,
     logical_wake: LogicalWake,
     checkpointer: Checkpointer,
     pub(crate) closed: AtomicBool,
@@ -659,13 +659,13 @@ impl Engine {
     pub fn record_logical_committed(&self, xid: u64, commit_seq: pgarbor_common::CommitSeq) {
         if !self.has_logical_slots() { self.logical_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid); return; }
         let pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
-        if pending.contains_key(&xid) { self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).insert(xid, commit_seq); }
+        if !pending.contains_key(&xid) { return; }
+        let mut c = self.logical_committed.lock().unwrap_or_else(|e| e.into_inner());
+        let eff = c.get(&xid).map_or(commit_seq, |&(r, _)| r); c.insert(xid, (eff, true));
     }
-
     /// Seal and append all buffered logical transactions that have durably committed,
     /// and discard any that rolled back. Safe to call repeatedly (idempotent).
     pub fn flush_logical_committed(&self) { let _ = self.flush_logical_committed_checked(); }
-
     pub(crate) fn flush_logical_committed_checked(&self) -> Result<()> {
         let _flush_guard = self.logical_flush_mu.lock().unwrap_or_else(|e| e.into_inner());
         let mut ready: Vec<(PendingLogicalTxn, pgarbor_common::CommitSeq)> = Vec::new();
@@ -673,14 +673,13 @@ impl Engine {
             let mut pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
             if pending.is_empty() { return Ok(()); }
             let mut explicit = self.logical_committed.lock().unwrap_or_else(|e| e.into_inner());
-            let (mut aborted_xids, mut committed_xids) = (Vec::new(), Vec::new());
-            for &xid in pending.keys() {
-                if self.aborted.contains(xid) { aborted_xids.push(xid); }
-                else if let Some(&seq) = explicit.get(&xid) { committed_xids.push((seq, xid)); }
-            }
+            let aborted_xids: Vec<u64> = pending.keys().copied().filter(|&x| self.aborted.contains(x)).collect();
             for xid in aborted_xids { pending.remove(&xid); explicit.remove(&xid); }
-            drop(explicit);
-            committed_xids.sort_unstable();
+            let min_inflight = explicit.values().filter(|&&(_, done)| !done).map(|&(s, _)| s).min();
+            let mut committed_xids: Vec<_> = pending.keys().copied().filter_map(|x| {
+                let &(seq, true) = explicit.get(&x)? else { return None; }; min_inflight.is_none_or(|m| seq < m).then_some((seq, x))
+            }).collect();
+            drop(explicit); committed_xids.sort_unstable();
             for (seq, xid) in committed_xids { if let Some(entry) = pending.remove(&xid) { ready.push((entry, seq)); } }
         }
         if ready.is_empty() { return Ok(()); }
@@ -689,8 +688,7 @@ impl Engine {
         for (entry, seq) in ready {
             let xid = entry.xid;
             let Some(record) = entry.recorder.clone().finish_commit(seq, commit_time_us) else {
-                self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid);
-                continue;
+                self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid); continue;
             };
             match self.logical_change_log.append(record) {
                 Ok(_) => { appended = true; self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid); }

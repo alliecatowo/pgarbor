@@ -9,12 +9,12 @@
 use crate::container::handle::ContainerState;
 use crate::container::{Container, SyncMode};
 use crate::error;
-use crate::format::consts::{is_valid_page_size, FEATURE_REQUIRED_MASK, KNOWN_FEATURES};
+use crate::format::consts::{is_valid_page_size, FEATURE_ENCRYPTED_PAGES, FEATURE_REQUIRED_MASK, KNOWN_FEATURES};
 use crate::format::page::decode_page;
 use crate::format::superblock::Superblock;
-use crate::io::{parent_dir, FileIo, OpenMode, Vfs};
+use crate::io::{parent_dir, sibling_path, FileIo, OpenMode, Vfs};
 use pgarbor_common::{CommitSeq, DatabaseUuid, PageId, PgError, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -110,13 +110,23 @@ impl WalCommitFrame {
         let payload_len = (entry_count as u64)
             .checked_mul(entry_size as u64)
             .ok_or_else(|| PgError::internal("WAL frame payload length overflow"))?;
-        let total_len = WAL_FRAME_HEADER_LEN
-            .checked_add(usize::try_from(payload_len).map_err(|_| PgError::internal("WAL frame too large"))?)
-            .and_then(|n| n.checked_add(WAL_FRAME_CRC_LEN))
+        let total_u64 = (WAL_FRAME_HEADER_LEN as u64)
+            .checked_add(payload_len)
+            .and_then(|n| n.checked_add(WAL_FRAME_CRC_LEN as u64))
             .ok_or_else(|| PgError::internal("WAL frame size overflow"))?;
+        if total_u64 > MAX_WAL_FRAME_BYTES {
+            return Err(PgError::internal(format!(
+                "WAL frame size {total_u64} exceeds MAX_WAL_FRAME_BYTES ({MAX_WAL_FRAME_BYTES})"
+            )));
+        }
+        let total_len = usize::try_from(total_u64).map_err(|_| PgError::internal("WAL frame too large"))?;
+        let mut seen = BTreeSet::new();
         for (id, bytes) in &self.pages {
             if id.is_none() || id.0 > self.page_count {
                 return Err(PgError::internal(format!("WAL page id {} out of 1..={}", id.0, self.page_count)));
+            }
+            if !seen.insert(*id) {
+                return Err(PgError::internal(format!("WAL frame contains duplicate page id {}", id.0)));
             }
             if bytes.len() != ps {
                 return Err(PgError::internal(format!("WAL page {} is {} bytes, expected {ps}", id.0, bytes.len())));
@@ -151,6 +161,7 @@ pub struct WalRecoveryReport {
 
 /// Append-only sequential micro-WAL handle.
 pub struct MicroWal {
+    vfs: Arc<dyn Vfs>,
     file: Box<dyn FileIo>,
     path: PathBuf,
     header: WalHeader,
@@ -158,11 +169,30 @@ pub struct MicroWal {
     last_commit_seq: CommitSeq,
     sync: SyncMode,
     frames_written: u64,
+    poisoned: Option<String>,
 }
 
 impl MicroWal {
+    fn check_healthy(&self) -> Result<()> {
+        if let Some(reason) = &self.poisoned {
+            return Err(PgError::internal(format!("micro-WAL \"{}\" is poisoned: {reason}", self.path.display())));
+        }
+        Ok(())
+    }
+
+    fn reject_encrypted(vfs: &dyn Vfs, feature_flags: u64) -> Result<()> {
+        if vfs.is_encrypted() || (feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
+            return Err(PgError::unimplemented(
+                "STORAGE-WAL-ENC",
+                "micro-WAL does not support encrypted containers",
+            ));
+        }
+        Ok(())
+    }
+
     /// Create or truncate a micro-WAL file, write its CRC32C header, and sync according to `sync`.
-    pub fn create(vfs: &dyn Vfs, path: &Path, header: WalHeader, sync: SyncMode) -> Result<MicroWal> {
+    pub fn create(vfs: Arc<dyn Vfs>, path: &Path, header: WalHeader, sync: SyncMode) -> Result<MicroWal> {
+        Self::reject_encrypted(vfs.as_ref(), 0)?;
         let encoded = header.encode()?;
         let file = vfs.open(path, OpenMode::CreateTruncate).map_err(|e| error::open_failed(path, &e))?;
         file.write_all_at(0, &encoded).map_err(|e| error::write_failed(path, &e))?;
@@ -172,17 +202,18 @@ impl MicroWal {
             vfs.sync_dir(&dir).map_err(|e| error::fsync_failed(&dir, &e))?;
         }
         Ok(MicroWal {
-            file, path: path.to_path_buf(), header,
+            vfs, file, path: path.to_path_buf(), header,
             write_offset: WAL_HEADER_LEN as u64, last_commit_seq: header.base_commit_seq,
-            sync, frames_written: 0,
+            sync, frames_written: 0, poisoned: None,
         })
     }
 
     /// Open an existing micro-WAL file, validate against `(expected_sb, expected_page_generation)`,
     /// recover valid monotonic frames, and truncate any torn/corrupt tail.
     pub fn open(
-        vfs: &dyn Vfs, path: &Path, expected_sb: &Superblock, expected_page_generation: u64, sync: SyncMode,
+        vfs: Arc<dyn Vfs>, path: &Path, expected_sb: &Superblock, expected_page_generation: u64, sync: SyncMode,
     ) -> Result<(MicroWal, WalRecoveryReport)> {
+        Self::reject_encrypted(vfs.as_ref(), expected_sb.feature_flags)?;
         let file = vfs.open(path, OpenMode::ReadWrite).map_err(|e| error::open_failed(path, &e))?;
         let report = read_valid_frames(file.as_ref(), path, expected_sb, expected_page_generation)?;
         if report.truncated_tail && report.valid_bytes < report.file_bytes {
@@ -191,9 +222,9 @@ impl MicroWal {
         }
         let last_commit_seq = report.frames.last().map_or(expected_sb.commit_seq, |f| f.commit_seq);
         let wal = MicroWal {
-            file, path: path.to_path_buf(), header: report.header,
+            vfs, file, path: path.to_path_buf(), header: report.header,
             write_offset: report.valid_bytes, last_commit_seq, sync,
-            frames_written: report.frames.len() as u64,
+            frames_written: report.frames.len() as u64, poisoned: None,
         };
         Ok((wal, report))
     }
@@ -203,9 +234,11 @@ impl MicroWal {
     pub fn write_offset(&self) -> u64 { self.write_offset }
     pub fn frames_written(&self) -> u64 { self.frames_written }
     pub fn path(&self) -> &Path { &self.path }
+    pub fn is_poisoned(&self) -> bool { self.poisoned.is_some() }
 
     /// Append one commit frame in **1 sequential `write_all_at` + 1 `sync_data()`** (`SyncMode::Full`).
     pub fn append_commit(&mut self, frame: &WalCommitFrame) -> Result<u64> {
+        self.check_healthy()?;
         if frame.commit_seq <= self.last_commit_seq {
             return Err(PgError::internal(format!(
                 "WAL commit_seq {} must be strictly greater than {}", frame.commit_seq.0, self.last_commit_seq.0
@@ -222,26 +255,53 @@ impl MicroWal {
         Ok(next_offset)
     }
 
-    /// Rewrite the WAL header with updated base metadata and truncate back to `WAL_HEADER_LEN`.
+    /// Atomically rewrite the WAL header via `<path>.tmp`, `sync_data`, `rename`, and `sync_dir`
+    /// so a crash between truncate and write cannot brick reopen.
     pub fn reset(&mut self, base_commit_seq: CommitSeq, base_page_generation: u64) -> Result<()> {
+        self.check_healthy()?;
         let new_header = WalHeader {
             db_uuid: self.header.db_uuid, page_size: self.header.page_size,
             base_commit_seq, base_page_generation,
         };
         let encoded = new_header.encode()?;
-        self.file.set_len(WAL_HEADER_LEN as u64).map_err(|e| error::write_failed(&self.path, &e))?;
-        self.file.write_all_at(0, &encoded).map_err(|e| error::write_failed(&self.path, &e))?;
-        if self.sync == SyncMode::Full { sync_wal_file(self.file.as_ref(), &self.path)?; }
+        let tmp_path = sibling_path(&self.path, ".tmp");
+        let tmp = self.vfs.open(&tmp_path, OpenMode::CreateTruncate)
+            .map_err(|e| error::open_failed(&tmp_path, &e))?;
+        let prep = (|| -> Result<()> {
+            tmp.write_all_at(0, &encoded).map_err(|e| error::write_failed(&tmp_path, &e))?;
+            if self.sync == SyncMode::Full { sync_wal_file(tmp.as_ref(), &tmp_path)?; }
+            Ok(())
+        })();
+        if let Err(e) = prep {
+            drop(tmp);
+            let _ = self.vfs.remove_file(&tmp_path);
+            return Err(e);
+        }
+        if let Err(e) = self.vfs.rename(&tmp_path, &self.path) {
+            drop(tmp);
+            let _ = self.vfs.remove_file(&tmp_path);
+            return Err(error::rename_failed(&tmp_path, &self.path, &e));
+        }
+        self.file = tmp;
         self.header = new_header;
         self.write_offset = WAL_HEADER_LEN as u64;
         self.last_commit_seq = base_commit_seq;
         self.frames_written = 0;
+        if self.sync == SyncMode::Full {
+            let dir = parent_dir(&self.path);
+            if let Err(e) = self.vfs.sync_dir(&dir) {
+                let err = error::fsync_failed(&dir, &e);
+                self.poisoned = Some(format!("sync_dir after WAL reset failed: {}", err.message));
+                return Err(err);
+            }
+        }
         Ok(())
     }
 
     /// Fold all valid un-checkpointed frames into `container` as one CoW superblock transition,
     /// then reset/truncate the WAL. Returns `Ok(Some(new_seq))` if any frame was applied.
     pub fn checkpoint_into(&mut self, container: &Container, page_generation: u64) -> Result<Option<CommitSeq>> {
+        self.check_healthy()?;
         container.inner.check_writable()?;
         let _writer = container.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         let _slot_sync = container.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
@@ -249,6 +309,7 @@ impl MicroWal {
 
         let st = container.inner.current();
         let sb = st.sb;
+        Self::reject_encrypted(container.vfs().as_ref(), sb.feature_flags)?;
         let report = read_valid_frames(self.file.as_ref(), &self.path, &sb, page_generation)?;
         let Some(last) = report.frames.last() else {
             if report.truncated_tail || report.header.base_commit_seq != sb.commit_seq
@@ -277,12 +338,27 @@ impl MicroWal {
                         frame.commit_seq.0, id.0, sb.page_count
                     )));
                 }
+                if folded.contains_key(id) {
+                    return Err(error::corrupt(format!(
+                        "WAL frame commit_seq {} duplicates page id {} from an earlier WAL frame",
+                        frame.commit_seq.0, id.0
+                    )));
+                }
                 folded.insert(*id, bytes.clone());
             }
         }
         if last.page_count < sb.page_count {
             return Err(error::corrupt(format!(
                 "WAL checkpoint shrinks page_count from {} to {}", sb.page_count, last.page_count
+            )));
+        }
+        if last.directory_root.is_none()
+            || last.directory_root.0 > last.page_count
+            || (last.directory_root.0 > sb.page_count && !folded.contains_key(&last.directory_root))
+        {
+            return Err(error::corrupt(format!(
+                "WAL checkpoint directory_root {} is missing or out of range (base page_count {}, target page_count {})",
+                last.directory_root.0, sb.page_count, last.page_count
             )));
         }
         for (&id, bytes) in &folded { decode_page(sb.page_size, id, bytes)?; }
@@ -421,11 +497,14 @@ fn decode_entries(
     payload: &[u8], entry_count: u32, ps: usize, page_count: u64,
 ) -> std::result::Result<Vec<(PageId, Vec<u8>)>, String> {
     let entry_len = ENTRY_ID_LEN + ps;
-    let (mut out, mut pos) = (Vec::with_capacity(entry_count as usize), 0usize);
+    let (mut out, mut seen, mut pos) = (Vec::with_capacity(entry_count as usize), BTreeSet::new(), 0usize);
     for _ in 0..entry_count {
         let id = PageId(read_u64(payload, pos).map_err(|e| e.message.clone())?);
         if id.is_none() || id.0 > page_count {
             return Err(format!("page id {} out of range 1..={page_count}", id.0));
+        }
+        if !seen.insert(id) {
+            return Err(format!("duplicate page id {} in frame", id.0));
         }
         let img = payload.get(pos + ENTRY_ID_LEN..pos + entry_len)
             .ok_or_else(|| "truncated page entry".to_string())?;
@@ -441,6 +520,12 @@ fn validate_frame_meta(commit_seq: CommitSeq, directory_root: PageId, page_count
     }
     if directory_root.0 > page_count {
         return Err(PgError::internal(format!("WAL directory_root {} beyond page_count {page_count}", directory_root.0)));
+    }
+    if (feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
+        return Err(PgError::unimplemented(
+            "STORAGE-WAL-ENC",
+            "micro-WAL does not support encrypted containers",
+        ));
     }
     let unknown = feature_flags & FEATURE_REQUIRED_MASK & !KNOWN_FEATURES;
     if unknown != 0 {
@@ -466,239 +551,5 @@ fn read_u64(bytes: &[u8], off: usize) -> Result<u64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::container::{CreateOptions, OpenOptions};
-    use crate::format::consts::{PageKind, FEATURE_ROW_PLACEMENT};
-    use crate::format::page::{encode_page, Page};
-    use crate::io::{LockMode, MemVfs};
-    use pgarbor_common::KvRead;
-    use std::io;
-    use std::sync::atomic::AtomicU64;
-
-    #[derive(Debug)]
-    struct CountingVfs { inner: MemVfs, writes: Arc<AtomicU64>, syncs: Arc<AtomicU64> }
-    #[derive(Debug)]
-    struct CountingFile { inner: Box<dyn FileIo>, writes: Arc<AtomicU64>, syncs: Arc<AtomicU64> }
-
-    impl FileIo for CountingFile {
-        fn identity(&self) -> io::Result<(u64, u64)> { self.inner.identity() }
-        fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> { self.inner.read_at(off, buf) }
-        fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<usize> { self.writes.fetch_add(1, Ordering::Relaxed); self.inner.write_at(off, buf) }
-        fn sync_data(&self) -> io::Result<()> { self.syncs.fetch_add(1, Ordering::Relaxed); self.inner.sync_data() }
-        fn sync_barrier(&self) -> io::Result<()> { self.syncs.fetch_add(1, Ordering::Relaxed); self.inner.sync_barrier() }
-        fn sync_all(&self) -> io::Result<()> { self.inner.sync_all() }
-        fn len(&self) -> io::Result<u64> { self.inner.len() }
-        fn set_len(&self, len: u64) -> io::Result<()> { self.inner.set_len(len) }
-        fn try_lock(&self, mode: LockMode) -> io::Result<()> { self.inner.try_lock(mode) }
-        fn unlock(&self) -> io::Result<()> { self.inner.unlock() }
-    }
-    impl Vfs for CountingVfs {
-        fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Box<dyn FileIo>> {
-            Ok(Box::new(CountingFile { inner: self.inner.open(path, mode)?, writes: Arc::clone(&self.writes), syncs: Arc::clone(&self.syncs) }))
-        }
-        fn exists(&self, path: &Path) -> io::Result<bool> { self.inner.exists(path) }
-        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> { self.inner.rename(from, to) }
-        fn remove_file(&self, path: &Path) -> io::Result<()> { self.inner.remove_file(path) }
-        fn sync_dir(&self, dir: &Path) -> io::Result<()> { self.inner.sync_dir(dir) }
-    }
-
-    fn sample_sb() -> Superblock { Superblock::new_empty(4096, DatabaseUuid([0x42; 16]), 1_700_000_000_000) }
-    fn sample_hdr(sb: &Superblock, page_gen: u64) -> WalHeader {
-        WalHeader { db_uuid: sb.db_uuid, page_size: sb.page_size, base_commit_seq: sb.commit_seq, base_page_generation: page_gen }
-    }
-    fn frame(seq: u64, pid: u64, fill: u8) -> WalCommitFrame {
-        let p = Page { id: PageId(pid), kind: PageKind::Leaf, commit_seq: CommitSeq(seq), payload: vec![fill; 16] };
-        WalCommitFrame {
-            commit_seq: CommitSeq(seq), directory_root: PageId(pid), page_count: pid,
-            feature_flags: FEATURE_ROW_PLACEMENT, pages: vec![(PageId(pid), encode_page(4096, &p).unwrap())],
-        }
-    }
-
-    #[test]
-    fn header_and_multi_commit_replay() {
-        let (vfs, sb, path) = (MemVfs::new(), sample_sb(), Path::new("/multi.wal"));
-        let mut wal = MicroWal::create(&vfs, path, sample_hdr(&sb, 3), SyncMode::Full).unwrap();
-        for s in 2..=4u64 { wal.append_commit(&frame(s, s - 1, s as u8)).unwrap(); }
-        assert_eq!((wal.frames_written(), wal.last_commit_seq()), (3, CommitSeq(4)));
-        drop(wal);
-        let (wal2, report) = MicroWal::open(&vfs, path, &sb, 3, SyncMode::Full).unwrap();
-        assert!(!report.truncated_tail);
-        assert_eq!(report.frames.iter().map(|f| f.commit_seq.0).collect::<Vec<_>>(), vec![2, 3, 4]);
-        assert_eq!(wal2.write_offset(), report.file_bytes);
-    }
-
-    #[test]
-    fn torn_mid_frame_tail_recovery_and_truncate() {
-        let (vfs, sb, path) = (MemVfs::new(), sample_sb(), Path::new("/torn.wal"));
-        let mut wal = MicroWal::create(&vfs, path, sample_hdr(&sb, 0), SyncMode::Off).unwrap();
-        let end1 = wal.append_commit(&frame(2, 1, 0xAA)).unwrap();
-        let end2 = wal.append_commit(&frame(3, 2, 0xBB)).unwrap();
-        drop(wal);
-        vfs.open(path, OpenMode::ReadWrite).unwrap().set_len(end1 + (end2 - end1) / 2).unwrap();
-        let (wal2, report) = MicroWal::open(&vfs, path, &sb, 0, SyncMode::Off).unwrap();
-        assert!(report.truncated_tail && report.frames.len() == 1 && report.frames[0].commit_seq == CommitSeq(2));
-        assert_eq!((report.valid_bytes, wal2.write_offset(), vfs.read_bytes(path).unwrap().len() as u64), (end1, end1, end1));
-    }
-
-    #[test]
-    fn bit_flip_crc32c_rejected() {
-        let (vfs, sb, path) = (MemVfs::new(), sample_sb(), Path::new("/flip.wal"));
-        let mut wal = MicroWal::create(&vfs, path, sample_hdr(&sb, 0), SyncMode::Off).unwrap();
-        let end1 = wal.append_commit(&frame(2, 1, 0x11)).unwrap();
-        wal.append_commit(&frame(3, 2, 0x22)).unwrap();
-        drop(wal);
-        let mut bytes = vfs.read_bytes(path).unwrap();
-        bytes[end1 as usize + 60] ^= 0x01;
-        vfs.open(path, OpenMode::ReadWrite).unwrap().write_all_at(0, &bytes).unwrap();
-        let (_, report) = MicroWal::open(&vfs, path, &sb, 0, SyncMode::Off).unwrap();
-        assert!(report.truncated_tail && report.frames.len() == 1);
-        assert!(report.stop_reason.unwrap().contains("CRC32C mismatch"));
-    }
-
-    #[test]
-    fn wrong_uuid_and_stale_generation_rejected() {
-        let (vfs, sb, path) = (MemVfs::new(), sample_sb(), Path::new("/id.wal"));
-        MicroWal::create(&vfs, path, sample_hdr(&sb, 5), SyncMode::Off).unwrap();
-        let mut wrong_uuid = sb; wrong_uuid.db_uuid = DatabaseUuid([0x99; 16]);
-        assert!(MicroWal::open(&vfs, path, &wrong_uuid, 5, SyncMode::Off).err().unwrap().message.contains("db_uuid"));
-        assert!(MicroWal::open(&vfs, path, &sb, 6, SyncMode::Off).err().unwrap().message.contains("page_generation"));
-    }
-
-    #[test]
-    fn non_monotonic_commit_seq_rejected() {
-        let (vfs, sb, path) = (MemVfs::new(), sample_sb(), Path::new("/mono.wal"));
-        let mut wal = MicroWal::create(&vfs, path, sample_hdr(&sb, 0), SyncMode::Off).unwrap();
-        wal.append_commit(&frame(5, 1, 1)).unwrap();
-        assert!(wal.append_commit(&frame(5, 1, 1)).is_err());
-        let bad = frame(4, 1, 2).encode(4096).unwrap();
-        wal.file.write_all_at(wal.write_offset, &bad).unwrap();
-        drop(wal);
-        let (_, report) = MicroWal::open(&vfs, path, &sb, 0, SyncMode::Off).unwrap();
-        assert!(report.truncated_tail && report.frames.len() == 1);
-        assert!(report.stop_reason.unwrap().contains("non-monotonic"));
-    }
-
-    #[test]
-    fn checkpoint_folds_frames_into_container_and_resets_wal() {
-        let (mem, db_path, wal_path) = (Arc::new(MemVfs::new()), Path::new("/ckpt.pga"), Path::new("/ckpt.pga.wal"));
-        let c = Container::create_with(mem.clone(), db_path, &CreateOptions { page_size: 4096, sync: SyncMode::Full, ..Default::default() }).unwrap();
-        let (base_sb, scratch) = (c.superblock(), Arc::new(MemVfs::new()));
-        let sc = Container::create_with(scratch, Path::new("/s.pga"), &CreateOptions { page_size: 4096, sync: SyncMode::Off, ..Default::default() }).unwrap();
-        let mut w = sc.begin_write().unwrap();
-        let dir = w.put(w.directory_root(), b"wal_key", b"wal_val").unwrap().root;
-        w.set_directory_root(dir);
-        let next_seq = w.commit().unwrap();
-        let sc_sb = sc.superblock();
-        let pages = (1..=sc_sb.page_count).map(|pid| (PageId(pid), sc.inner.current().pager.read_raw(PageId(pid)).unwrap())).collect();
-        let mut wal = MicroWal::create(mem.as_ref(), wal_path, sample_hdr(&base_sb, 1), SyncMode::Full).unwrap();
-        wal.append_commit(&WalCommitFrame {
-            commit_seq: next_seq, directory_root: sc_sb.directory_root,
-            page_count: sc_sb.page_count, feature_flags: sc_sb.feature_flags, pages,
-        }).unwrap();
-        assert_eq!(wal.checkpoint_into(&c, 1).unwrap(), Some(next_seq));
-        assert_eq!((c.commit_seq(), wal.write_offset(), wal.header().base_commit_seq), (next_seq, WAL_HEADER_LEN as u64, next_seq));
-        assert_eq!(c.snapshot().directory().get(b"wal_key").unwrap(), Some(b"wal_val".to_vec()));
-        c.close().unwrap();
-        let reopened = Container::open_with(mem, db_path, &OpenOptions { read_only: true, ..Default::default() }).unwrap();
-        assert_eq!(reopened.snapshot().directory().get(b"wal_key").unwrap(), Some(b"wal_val".to_vec()));
-    }
-
-    #[test]
-    fn durable_commit_sync_count_one_flush_wal_vs_two_flush_cow() {
-        let (ww, ws) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-        let wal_vfs = CountingVfs { inner: MemVfs::new(), writes: Arc::clone(&ww), syncs: Arc::clone(&ws) };
-        let sb = sample_sb();
-        let mut wal = MicroWal::create(&wal_vfs, Path::new("/bench.wal"), sample_hdr(&sb, 0), SyncMode::Full).unwrap();
-        (ww.store(0, Ordering::Relaxed), ws.store(0, Ordering::Relaxed));
-        for s in 2..=11u64 { wal.append_commit(&frame(s, 1, s as u8)).unwrap(); }
-        assert_eq!((ww.load(Ordering::Relaxed), ws.load(Ordering::Relaxed)), (10, 10));
-        let (cw, cs) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-        let cow_vfs = Arc::new(CountingVfs { inner: MemVfs::new(), writes: Arc::clone(&cw), syncs: Arc::clone(&cs) });
-        let c = Container::create_with(cow_vfs, Path::new("/bench.pga"), &CreateOptions { page_size: 4096, sync: SyncMode::Full, ..Default::default() }).unwrap();
-        (cw.store(0, Ordering::Relaxed), cs.store(0, Ordering::Relaxed));
-        for i in 0..10u32 {
-            let mut w = c.begin_write().unwrap();
-            let d = w.put(w.directory_root(), format!("k{i}").as_bytes(), b"v").unwrap().root;
-            w.set_directory_root(d); w.commit().unwrap();
-        }
-        assert_eq!(cs.load(Ordering::Relaxed), 20, "2 flushes (sync_barrier + sync_data) per CoW commit");
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn os_single_client_durable_commit_timing_note() {
-        let dir = tempfile::tempdir().unwrap();
-        let (db_path, wal_path) = (dir.path().join("timing.pga"), dir.path().join("timing.pga.wal"));
-        let c = Container::create(&db_path, &CreateOptions { page_size: 4096, sync: SyncMode::Full, ..Default::default() }).unwrap();
-        let mut wal = MicroWal::create(&crate::io::OsVfs, &wal_path, sample_hdr(&c.superblock(), 0), SyncMode::Full).unwrap();
-        let n = 10u64;
-        let t_wal = std::time::Instant::now();
-        for s in 2..=1 + n { wal.append_commit(&frame(s, 1, s as u8)).unwrap(); }
-        let wal_ms = t_wal.elapsed().as_secs_f64() * 1000.0;
-        let t_cow = std::time::Instant::now();
-        for i in 0..n {
-            let mut w = c.begin_write().unwrap();
-            let d = w.put(w.directory_root(), format!("k{i}").as_bytes(), b"v").unwrap().root;
-            w.set_directory_root(d); w.commit().unwrap();
-        }
-        let cow_ms = t_cow.elapsed().as_secs_f64() * 1000.0;
-        // Disclosure: both runs used SyncMode::Full (OsFile::sync_data -> fdatasync/F_FULLFSYNC).
-        eprintln!("micro-WAL timing (SyncMode::Full, n={n}): WAL 1-flush={wal_ms:.2}ms, CoW 2-flush={cow_ms:.2}ms");
-        assert_eq!(wal.frames_written(), n);
-    }
-
-    #[test]
-    fn checkpoint_rejects_in_place_overwrite_and_shrinking_page_count() {
-        let (mem, db_path, wal_path) = (Arc::new(MemVfs::new()), Path::new("/cow.pga"), Path::new("/cow.pga.wal"));
-        let c = Container::create_with(mem.clone(), db_path, &CreateOptions { page_size: 4096, sync: SyncMode::Off, ..Default::default() }).unwrap();
-        let mut w = c.begin_write().unwrap();
-        let dir = w.put(w.directory_root(), b"k", b"v").unwrap().root;
-        w.set_directory_root(dir);
-        let seq1 = w.commit().unwrap();
-        let base_sb = c.superblock();
-        assert!(base_sb.page_count >= 1);
-
-        // Overwriting an existing page id (<= sb.page_count) must be rejected before write_pages.
-        let mut wal = MicroWal::create(mem.as_ref(), wal_path, sample_hdr(&base_sb, 1), SyncMode::Off).unwrap();
-        let p = Page { id: PageId(1), kind: PageKind::Leaf, commit_seq: CommitSeq(seq1.0 + 1), payload: vec![0xAA; 16] };
-        wal.append_commit(&WalCommitFrame {
-            commit_seq: CommitSeq(seq1.0 + 1), directory_root: PageId(1), page_count: base_sb.page_count + 1,
-            feature_flags: base_sb.feature_flags, pages: vec![(PageId(1), encode_page(4096, &p).unwrap())],
-        }).unwrap();
-        let err = wal.checkpoint_into(&c, 1).unwrap_err();
-        assert!(err.message.contains("overwrites existing page id 1"), "err={}", err.message);
-        assert_eq!(c.commit_seq(), seq1);
-
-        // Shrinking page_count must also be rejected.
-        wal.reset(seq1, 1).unwrap();
-        let shrink_pc = base_sb.page_count - 1;
-        wal.append_commit(&WalCommitFrame {
-            commit_seq: CommitSeq(seq1.0 + 1), directory_root: PageId(shrink_pc), page_count: shrink_pc,
-            feature_flags: base_sb.feature_flags, pages: vec![],
-        }).unwrap();
-        let err = wal.checkpoint_into(&c, 1).unwrap_err();
-        assert!(err.message.contains("shrinks page_count"), "err={}", err.message);
-        assert_eq!(c.commit_seq(), seq1);
-    }
-
-    #[test]
-    fn oversized_frame_header_rejected_without_allocation() {
-        let (vfs, sb, path) = (MemVfs::new(), sample_sb(), Path::new("/huge.wal"));
-        let wal = MicroWal::create(&vfs, path, sample_hdr(&sb, 0), SyncMode::Off).unwrap();
-        let entry_count = (MAX_WAL_FRAME_BYTES / (ENTRY_ID_LEN as u64 + 4096)) as u32 + 1;
-        let payload_len = entry_count as u64 * (ENTRY_ID_LEN as u64 + 4096);
-        let mut fhdr = [0u8; WAL_FRAME_HEADER_LEN];
-        fhdr[0..4].copy_from_slice(&WAL_FRAME_MAGIC);
-        fhdr[4..8].copy_from_slice(&entry_count.to_le_bytes());
-        fhdr[8..16].copy_from_slice(&2u64.to_le_bytes());
-        fhdr[16..24].copy_from_slice(&1u64.to_le_bytes());
-        fhdr[24..32].copy_from_slice(&1u64.to_le_bytes());
-        fhdr[40..48].copy_from_slice(&payload_len.to_le_bytes());
-        wal.file.write_all_at(WAL_HEADER_LEN as u64, &fhdr).unwrap();
-        drop(wal);
-        let (_, report) = MicroWal::open(&vfs, path, &sb, 0, SyncMode::Off).unwrap();
-        assert!(report.truncated_tail && report.frames.is_empty());
-        assert!(report.stop_reason.unwrap().contains("MAX_WAL_FRAME_BYTES"));
-    }
-}
+#[path = "wal_tests.rs"]
+mod tests;

@@ -11,6 +11,7 @@ use super::{ActiveBackup, LSN_STEP, now_unix_ms};
 struct BackupState {
     backups: Vec<(DatabaseUuid, ActiveBackup)>,
     active_punches: BTreeMap<[u8; 16], usize>,
+    waiting_backups: BTreeMap<[u8; 16], usize>,
 }
 
 fn backup_state() -> &'static (Mutex<BackupState>, Condvar) {
@@ -35,12 +36,12 @@ impl Drop for PunchGuard {
     }
 }
 
-/// Reserve hole punching for `db_uuid`, refusing immediately if a backup is active for it.
-/// Held across the `punch_hole` loop so `start_backup` cannot overlap with active punching.
+/// Reserve hole punching for `db_uuid`, refusing immediately if a backup is active or waiting for it.
+/// Held across the `punch_hole` loop so `start_backup` cannot overlap with active punching or starve.
 pub(crate) fn try_begin_punch(db_uuid: DatabaseUuid) -> Option<PunchGuard> {
     let (mu, _cv) = backup_state();
     let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
-    if st.backups.iter().any(|(id, _)| *id == db_uuid) {
+    if st.backups.iter().any(|(id, _)| *id == db_uuid) || st.waiting_backups.contains_key(&db_uuid.0) {
         return None;
     }
     *st.active_punches.entry(db_uuid.0).or_insert(0) += 1;
@@ -48,7 +49,8 @@ pub(crate) fn try_begin_punch(db_uuid: DatabaseUuid) -> Option<PunchGuard> {
 }
 
 /// Begin tracking a live backup (pauses reclaim until [`stop_backup`] is called).
-/// Waits for any in-flight hole-punch loop on the same database UUID to finish.
+/// Registers intent in `waiting_backups` while draining any in-flight hole-punch loop so repeated
+/// `try_begin_punch` calls cannot starve `start_backup`.
 pub fn start_backup(label: &str, snap: &Snapshot) -> ActiveBackup {
     let entry = ActiveBackup {
         label: label.to_string(),
@@ -59,11 +61,34 @@ pub fn start_backup(label: &str, snap: &Snapshot) -> ActiveBackup {
     let db_uuid = snap.db_uuid();
     let (mu, cv) = backup_state();
     let mut st = mu.lock().unwrap_or_else(|e| e.into_inner());
-    while st.active_punches.contains_key(&db_uuid.0) {
-        st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+    if st.active_punches.contains_key(&db_uuid.0) {
+        *st.waiting_backups.entry(db_uuid.0).or_insert(0) += 1;
+        while st.active_punches.contains_key(&db_uuid.0) {
+            st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(n) = st.waiting_backups.get_mut(&db_uuid.0) {
+            if *n <= 1 {
+                st.waiting_backups.remove(&db_uuid.0);
+            } else {
+                *n -= 1;
+            }
+        }
     }
     st.backups.push((db_uuid, entry.clone()));
     entry
+}
+
+/// Number of `start_backup` callers currently waiting for `db_uuid`'s punches to drain.
+#[cfg(test)]
+pub(crate) fn waiting_backups_for(db_uuid: DatabaseUuid) -> usize {
+    backup_state()
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .waiting_backups
+        .get(&db_uuid.0)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// End a live backup previously started with [`start_backup`].
