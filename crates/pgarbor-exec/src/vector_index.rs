@@ -4846,13 +4846,17 @@ impl HnswSearch {
         ex: &mut Executor,
         q_sq8: &[u8],
         beam_ef: usize,
-    ) -> Result<Vec<(f64, u64)>> {
+        expand_budget: usize,
+    ) -> Result<(Vec<(f64, u64)>, usize)> {
         use crate::vector_sq8::Quantizer as _;
         let is_bit = self.metric.is_bit();
         let quantizer = crate::vector_sq8::Sq8Quantizer;
         let mut raw_batch: Vec<(f64, u64)> = Vec::with_capacity(beam_ef);
         let mut l0_scratch: Vec<u64> = Vec::with_capacity(64);
-        while raw_batch.len() < beam_ef {
+        let mut vanished_pops: usize = 0;
+        while raw_batch.len() < beam_ef
+            && raw_batch.len().saturating_add(vanished_pops) < expand_budget
+        {
             let Some(cur) = self.candidates.pop() else {
                 break;
             };
@@ -4864,6 +4868,10 @@ impl HnswSearch {
                 l0_scratch.as_slice()
             } else {
                 let Some(bytes) = ex.txn().get(&node_key_stack(self.idx_oid, cur.id))? else {
+                    vanished_pops += 1;
+                    if vanished_pops >= expand_budget {
+                        break;
+                    }
                     continue;
                 };
                 let (_, layers_buf) = split_hnsw_node_raw(&bytes, is_bit)?;
@@ -4892,7 +4900,7 @@ impl HnswSearch {
                 self.candidates.push(MinDist { dist: d, id: nb_id });
             }
         }
-        Ok(raw_batch)
+        Ok((raw_batch, vanished_pops))
     }
 
     fn drain_pending_sq8(&mut self, emitted_batch: &mut Vec<u64>, target: usize) {
@@ -4971,9 +4979,13 @@ impl HnswSearch {
                 } else {
                     base_need.min(step_budget)
                 };
-                let raw_batch = self.expand_sq8_beam(ex, &q_sq8, beam_ef)?;
-                // Always count at least 1 so vanished nodes cannot spin indefinitely.
-                self.sq8_expanded = self.sq8_expanded.saturating_add(raw_batch.len().max(1));
+                let (raw_batch, vanished_pops) =
+                    self.expand_sq8_beam(ex, &q_sq8, beam_ef, expand_budget)?;
+                // Account for vanished pops as well as expanded nodes so pathological vanished
+                // runs consume the `sq8_expanded` budget and terminate within MAX_SCAN_TUPLES.
+                let consumed = raw_batch.len().saturating_add(vanished_pops).max(1);
+                self.sq8_expanded =
+                    self.sq8_expanded.saturating_add(consumed).min(MAX_SCAN_TUPLES);
                 if self.quant.rerank {
                     let query = self.query.as_ref().map_err(Clone::clone)?;
                     for (_, rowid) in raw_batch {
@@ -6341,6 +6353,46 @@ mod wave53_tests {
             assert_eq!(capped.sq8_expanded, MAX_SCAN_TUPLES);
             assert_eq!(capped.candidates.len(), 1);
             assert!(capped.exhausted);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn sq8_vanished_nodes_bounded_by_expand_budget() {
+        with_test_ex(|ex| {
+            let idx_oid = 77711u32;
+            let vecs = vec![(1u64, vec![0.0f32, 0.0])];
+            let info = seed_sq8_graph(ex, idx_oid, &vecs, false, 1)?;
+
+            // Full budget: MAX_SCAN_TUPLES + 50 vanished candidates must stop at MAX_SCAN_TUPLES.
+            let mut search = HnswSearch::new(ex, idx_oid, info, vec![0.0f32, 0.0]);
+            search.mode = IterativeScan::RelaxedOrder;
+            search.ef = 10;
+            search.initialized = true;
+            let extra = 50usize;
+            for id in 100u64..(100 + MAX_SCAN_TUPLES as u64 + extra as u64) {
+                search.candidates.push(MinDist { dist: id as f64, id });
+            }
+            let batch = search.next_batch(ex)?;
+            assert!(batch.is_empty());
+            assert_eq!(search.sq8_expanded, MAX_SCAN_TUPLES);
+            assert_eq!(search.candidates.len(), extra);
+            assert!(search.exhausted);
+
+            // Partial remaining budget: total pops must never exceed expand_budget across calls.
+            let mut partial = HnswSearch::new(ex, idx_oid, info, vec![0.0f32, 0.0]);
+            partial.mode = IterativeScan::RelaxedOrder;
+            partial.ef = 10;
+            partial.initialized = true;
+            partial.sq8_expanded = MAX_SCAN_TUPLES - 3;
+            for id in 100u64..110 {
+                partial.candidates.push(MinDist { dist: id as f64, id });
+            }
+            let batch = partial.next_batch(ex)?;
+            assert!(batch.is_empty());
+            assert_eq!(partial.sq8_expanded, MAX_SCAN_TUPLES);
+            assert_eq!(partial.candidates.len(), 7);
+            assert!(partial.exhausted);
             Ok(())
         });
     }
