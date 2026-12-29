@@ -113,11 +113,13 @@ fn read_sql_file(path: &Path) -> CliResult<String> {
 }
 
 fn unique_scratch_name() -> String {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("__pgarbor_migrate_check_{}_{nanos}", std::process::id())
+    format!("__pgarbor_migrate_check_{}_{nanos}_{seq}", std::process::id())
 }
 
 fn run_migrate_check(ctx: &mut Ctx, args: &MigrateCheckArgs) -> CliResult<Exit> {
@@ -125,6 +127,8 @@ fn run_migrate_check(ctx: &mut Ctx, args: &MigrateCheckArgs) -> CliResult<Exit> 
     let hazards = analyze_migration_hazards(&sql);
     let high_hazards = hazards.iter().filter(|h| h.severity == "high").count();
     let medium_hazards = hazards.iter().filter(|h| h.severity == "medium").count();
+
+    let _sig_guard = crate::signals::guard().ok();
 
     let target = resolve_target(
         None,
@@ -227,6 +231,13 @@ fn execute_and_diff_scratch(
         Ok(items) => {
             let mut stmt_idx = 0usize;
             for item in items {
+                if crate::signals::shutdown_requested() {
+                    sql_error = Some(ErrorJson::from(&pgarbor_common::PgError::new(
+                        pgarbor_common::SqlState::QUERY_CANCELED,
+                        "migration check interrupted by signal",
+                    )));
+                    break;
+                }
                 if !matches!(item.kind, ItemKind::Statement) {
                     continue;
                 }
@@ -262,7 +273,7 @@ fn execute_and_diff_scratch(
         Err(_) => (None, None, Vec::new()),
     };
 
-    let row_deltas = collect_row_deltas(db, source_branch, scratch_branch, &schema);
+    let row_deltas = collect_row_deltas(db, source_branch, scratch_branch, &schema, sql);
 
     Ok(ScratchOutcome {
         failed_statement_index,
@@ -275,28 +286,107 @@ fn execute_and_diff_scratch(
     })
 }
 
+fn extract_dml_tables(sql: &str) -> BTreeSet<String> {
+    let tokens = lex_sql(sql);
+    let mut tables = BTreeSet::new();
+    let mut stmt_start = 0usize;
+    let mut depth = 0usize;
+    for i in 0..=tokens.len() {
+        let at_end = i == tokens.len();
+        let is_semi = !at_end && depth == 0 && matches!(tokens[i].kind, TokKind::Semi);
+        if !at_end {
+            match tokens[i].kind {
+                TokKind::LParen => depth += 1,
+                TokKind::RParen => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        if !at_end && !is_semi {
+            continue;
+        }
+        let stmt = &tokens[stmt_start..i];
+        stmt_start = i + 1;
+        if stmt.len() < 2 {
+            continue;
+        }
+        let name_pos = if stmt[0].is_kw("INSERT") && stmt[1].is_kw("INTO") {
+            Some(2)
+        } else if stmt[0].is_kw("DELETE") && stmt[1].is_kw("FROM") {
+            let mut p = 2;
+            if stmt.get(p).is_some_and(|t| t.is_kw("ONLY")) {
+                p += 1;
+            }
+            Some(p)
+        } else if stmt[0].is_kw("UPDATE") {
+            let mut p = 1;
+            if stmt.get(p).is_some_and(|t| t.is_kw("ONLY")) {
+                p += 1;
+            }
+            Some(p)
+        } else if stmt[0].is_kw("TRUNCATE") {
+            let mut p = 1;
+            if stmt.get(p).is_some_and(|t| t.is_kw("TABLE")) {
+                p += 1;
+            }
+            if stmt.get(p).is_some_and(|t| t.is_kw("ONLY")) {
+                p += 1;
+            }
+            Some(p)
+        } else {
+            None
+        };
+        if let Some(pos) = name_pos {
+            if let Some(qname) = read_qualified_table_name(sql, stmt, pos) {
+                tables.insert(qname);
+            }
+        }
+    }
+    tables
+}
+
+fn read_qualified_table_name(sql: &str, stmt: &[Tok], pos: usize) -> Option<String> {
+    let tok_name = |t: &Tok| -> Option<String> {
+        match &t.kind {
+            TokKind::Ident(v) => Some(v.clone()),
+            TokKind::Word(_) => Some(sql[t.start..t.end].to_ascii_lowercase()),
+            _ => None,
+        }
+    };
+    let first = tok_name(stmt.get(pos)?)?;
+    if stmt.get(pos + 1).is_some_and(|t| matches!(t.kind, TokKind::Other) && &sql[t.start..t.end] == ".") {
+        let second = tok_name(stmt.get(pos + 2)?)?;
+        Some(format!("{first}.{second}"))
+    } else {
+        Some(format!("public.{first}"))
+    }
+}
+
 fn collect_row_deltas(
     db: &Database,
     source_branch: &str,
     scratch_branch: &str,
     schema: &[SchemaChange],
+    sql: &str,
 ) -> Vec<TableRowDelta> {
-    let mut tables = BTreeSet::new();
+    let mut schema_tables = BTreeSet::new();
     for ch in schema {
         match ch.object_type {
             "table" => {
                 if split_qualified2(&ch.name).is_some() {
-                    tables.insert(ch.name.clone());
+                    schema_tables.insert(ch.name.clone());
                 }
             }
             "column" => {
                 if let Some((s, t, _)) = split_qualified3(&ch.name) {
-                    tables.insert(format!("{s}.{t}"));
+                    schema_tables.insert(format!("{s}.{t}"));
                 }
             }
             _ => {}
         }
     }
+    let dml_tables = extract_dml_tables(sql);
+    let mut tables = schema_tables.clone();
+    tables.extend(dml_tables);
     if tables.is_empty() {
         return Vec::new();
     }
@@ -327,6 +417,9 @@ fn collect_row_deltas(
             (Some(b), None) => Some(-b),
             (None, None) => None,
         };
+        if !schema_tables.contains(&tbl) && matches!(delta, None | Some(0)) {
+            continue;
+        }
         deltas.push(TableRowDelta { table: tbl, before, after, delta });
     }
 
@@ -780,6 +873,32 @@ pub fn analyze_migration_hazards(sql: &str) -> Vec<MigrationHazard> {
             });
             continue;
         }
+        if stmt[0].is_kw("DROP")
+            && stmt.get(1).is_some_and(|t| t.is_kw("SCHEMA"))
+            && has_kw_top_level(stmt, "CASCADE")
+        {
+            hazards.push(MigrationHazard {
+                severity: "high",
+                rule: "drop_schema_cascade",
+                line: stmt_line,
+                message: "DROP SCHEMA ... CASCADE destroys the schema and all dependent objects".into(),
+                statement: snippet,
+            });
+            continue;
+        }
+        if stmt[0].is_kw("DROP")
+            && stmt.get(1).is_some_and(|t| t.is_kw("INDEX"))
+            && !stmt.get(2).is_some_and(|t| t.is_kw("CONCURRENTLY"))
+        {
+            hazards.push(MigrationHazard {
+                severity: "medium",
+                rule: "drop_index_non_concurrent",
+                line: stmt_line,
+                message: "DROP INDEX without CONCURRENTLY acquires ACCESS EXCLUSIVE and blocks queries".into(),
+                statement: snippet,
+            });
+            continue;
+        }
         if stmt[0].is_kw("TRUNCATE") {
             hazards.push(MigrationHazard {
                 severity: "high",
@@ -815,7 +934,11 @@ pub fn analyze_migration_hazards(sql: &str) -> Vec<MigrationHazard> {
                         }
                         _ if pdepth == 1 && t.is_kw("FULL") => {
                             let disabled = stmt.get(idx + 1).is_some_and(|next| {
-                                next.is_kw("FALSE") || next.is_kw("OFF")
+                                let raw = sql[next.start..next.end]
+                                    .trim()
+                                    .trim_matches('\'')
+                                    .to_ascii_lowercase();
+                                matches!(raw.as_str(), "false" | "off" | "no" | "0" | "f" | "n")
                             });
                             if !disabled {
                                 is_full = true;
@@ -960,16 +1083,38 @@ pub fn analyze_migration_hazards(sql: &str) -> Vec<MigrationHazard> {
                                 statement: action_snippet,
                             });
                         }
-                    } else if has_kw_pair_top_level(action, "NOT", "NULL")
-                        && !has_kw_top_level(action, "DEFAULT")
-                    {
-                        hazards.push(MigrationHazard {
-                            severity: "high",
-                            rule: "add_column_not_null_no_default",
-                            line: action_line,
-                            message: "ADD COLUMN ... NOT NULL without DEFAULT fails on populated tables or takes a full-table lock".into(),
-                            statement: action_snippet,
-                        });
+                    } else {
+                        if has_kw_pair_top_level(action, "NOT", "NULL")
+                            && !has_kw_top_level(action, "DEFAULT")
+                        {
+                            hazards.push(MigrationHazard {
+                                severity: "high",
+                                rule: "add_column_not_null_no_default",
+                                line: action_line,
+                                message: "ADD COLUMN ... NOT NULL without DEFAULT fails on populated tables or takes a full-table lock".into(),
+                                statement: action_snippet.clone(),
+                            });
+                        }
+                        if has_kw_top_level(action, "REFERENCES") {
+                            hazards.push(MigrationHazard {
+                                severity: "medium",
+                                rule: "add_column_references",
+                                line: action_line,
+                                message: "ADD COLUMN ... REFERENCES validates existing rows under lock (add a NOT VALID foreign key constraint separately)".into(),
+                                statement: action_snippet.clone(),
+                            });
+                        }
+                        if has_kw_pair_top_level(action, "GENERATED", "ALWAYS")
+                            && has_kw_top_level(action, "STORED")
+                        {
+                            hazards.push(MigrationHazard {
+                                severity: "high",
+                                rule: "add_column_generated_stored",
+                                line: action_line,
+                                message: "ADD COLUMN ... GENERATED ALWAYS AS (...) STORED rewrites the table and acquires ACCESS EXCLUSIVE".into(),
+                                statement: action_snippet,
+                            });
+                        }
                     }
                 }
             }
@@ -2215,6 +2360,49 @@ mod tests {
         let sql = "alter table items add column a int not null, alter column b set data type text, drop column c;";
         let rules: Vec<&str> = analyze_migration_hazards(sql).into_iter().map(|h| h.rule).collect();
         assert_eq!(rules, vec!["add_column_not_null_no_default", "alter_column_type", "drop_column"]);
+    }
+
+    #[test]
+    fn hazard_scanner_catches_extra_ddl_and_vacuum_bool_variants() {
+        let sql = "
+            DROP SCHEMA legacy CASCADE;
+            DROP SCHEMA empty_only;
+            DROP INDEX idx_old;
+            DROP INDEX CONCURRENTLY idx_safe;
+            ALTER TABLE orders ADD COLUMN buyer_id int REFERENCES users(id);
+            ALTER TABLE orders ADD COLUMN total_cents int GENERATED ALWAYS AS (qty * price) STORED;
+            VACUUM (FULL 0) users;
+            VACUUM (FULL 'false') users;
+            VACUUM (FULL 'on') users;
+        ";
+        let rules: Vec<(&str, &str)> = analyze_migration_hazards(sql)
+            .into_iter()
+            .map(|h| (h.rule, h.severity))
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                ("drop_schema_cascade", "high"),
+                ("drop_index_non_concurrent", "medium"),
+                ("add_column_references", "medium"),
+                ("add_column_generated_stored", "high"),
+                ("vacuum_full", "high"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unique_scratch_names_never_collide() {
+        let a = unique_scratch_name();
+        let b = unique_scratch_name();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn extract_dml_tables_finds_data_only_targets() {
+        let sql = "DELETE FROM users WHERE id = 1; UPDATE app.orders SET x = 1; INSERT INTO events VALUES (1); TRUNCATE TABLE sessions;";
+        let found: Vec<String> = extract_dml_tables(sql).into_iter().collect();
+        assert_eq!(found, vec!["app.orders", "public.events", "public.sessions", "public.users"]);
     }
 
     #[test]

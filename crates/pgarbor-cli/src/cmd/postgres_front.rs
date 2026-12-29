@@ -371,6 +371,78 @@ pub fn run_initdb_d_scripts(
     Ok(count)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn has_shell_init_scripts(initdb_d: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(initdb_d) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".sh"))
+    })
+}
+
+/// Run `/docker-entrypoint-initdb.d/*` scripts, starting a temporary loopback listener first when
+/// any `*.sh` script is present (matching the official `postgres:18` docker-entrypoint behavior).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_first_start_initdb_d(
+    db: &pgarbor::Database,
+    initdb_d: &Path,
+    user: &str,
+    database: &str,
+    password: Option<&str>,
+    data_dir: &Path,
+    default_branch: &str,
+    default_branch_id: pgarbor_common::BranchId,
+    log: &mut dyn FnMut(&str),
+) -> CliResult<usize> {
+    if !has_shell_init_scripts(initdb_d) {
+        return run_initdb_d_scripts(db, initdb_d, user, database, "127.0.0.1", 0, password, data_dir, log);
+    }
+    let mut temp_cfg = pgarbor_wire::ServerConfig::loopback(default_branch).with_branch_id(default_branch_id);
+    temp_cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: "127.0.0.1".to_string(), port: 0 }];
+    temp_cfg.allow_nonloopback = false;
+    temp_cfg.auth = if password.is_some() {
+        pgarbor_wire::AuthPolicy::ScramSha256
+    } else {
+        pgarbor_wire::AuthPolicy::Trust
+    };
+    let temp_server = pgarbor_wire::Server::start(db.clone(), temp_cfg)?;
+    let bound_port = match temp_server.tcp_addr() {
+        Some(addr) => addr.port(),
+        None => {
+            let _ = temp_server.shutdown();
+            return Err(CliError::internal("temporary initdb listener has no TCP address"));
+        }
+    };
+    let run_res = run_initdb_d_scripts(
+        db,
+        initdb_d,
+        user,
+        database,
+        "127.0.0.1",
+        bound_port,
+        password,
+        data_dir,
+        log,
+    );
+    let stop_res = temp_server.shutdown().map_err(CliError::from);
+    let count = run_res?;
+    stop_res?;
+    Ok(count)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn validate_ssl_crl_file(loaded: &crate::config_file::LoadedConfig) -> CliResult<()> {
+    if loaded.get("ssl_crl_file").is_some_and(|v| !v.trim().is_empty()) {
+        return Err(CliError::from(pgarbor_common::PgError::unimplemented(
+            "POSTGRES-SSL-CRL",
+            "ssl_crl_file is not supported by the drop-in postgres TLS listener",
+        )));
+    }
+    Ok(())
+}
+
 /// Entry point for the drop-in `postgres` front-end.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_postgres(args: &[String]) -> CliResult<Exit> {
@@ -569,21 +641,6 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
         },
     )?;
 
-    if first_start {
-        let mut log = |msg: &str| eprintln!("{msg}");
-        run_initdb_d_scripts(
-            &db,
-            Path::new(DEFAULT_INITDB_D),
-            &pg_user,
-            &pg_db,
-            &host,
-            port,
-            pg_password.as_deref(),
-            &data_dir,
-            &mut log,
-        )?;
-    }
-
     let branch = db
         .engine()
         .branches()
@@ -591,6 +648,21 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
         .map(|b| b.name)
         .unwrap_or_else(|| "main".to_string());
     let branch_id = db.engine().branches().get(&pgarbor::BranchRef::name(branch.as_str()))?.id;
+
+    if first_start {
+        let mut log = |msg: &str| eprintln!("{msg}");
+        run_first_start_initdb_d(
+            &db,
+            Path::new(DEFAULT_INITDB_D),
+            &pg_user,
+            &pg_db,
+            pg_password.as_deref(),
+            &data_dir,
+            &branch,
+            branch_id,
+            &mut log,
+        )?;
+    }
 
     let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch).with_branch_id(branch_id);
     cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: host.clone(), port }];
@@ -603,6 +675,7 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     if let Some(ssl_raw) = loaded.get("ssl") {
         match parse_pg_bool(ssl_raw) {
             Some(true) => {
+                validate_ssl_crl_file(&loaded)?;
                 let resolve_ssl_path = |raw: &str| {
                     let p = Path::new(raw);
                     if p.is_absolute() { p.to_path_buf() } else { data_dir.join(p) }
@@ -844,5 +917,62 @@ mod tests {
             .count();
         assert_eq!(rules_count, 4);
         assert!(pgarbor_wire::hba::Rules::load(&hba).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sh_initdb_d_script_runs_while_temp_loopback_listener_is_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scripts = dir.path().join("initdb.d");
+        std::fs::create_dir(&scripts).expect("mkdir");
+        let marker = dir.path().join("connected.txt");
+        let script = scripts.join("01-check-listen.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nset -eu\nprintf '%s:%s' \"$PGHOST\" \"$PGPORT\" > '{}'\n",
+                marker.display()
+            ),
+        )
+        .expect("write script");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let db = pgarbor::Database::in_memory().expect("db");
+        let branch_id = db.engine().branches().get(&pgarbor::BranchRef::name("main")).expect("branch").id;
+        let mut logs = Vec::new();
+        let ran = run_first_start_initdb_d(
+            &db,
+            &scripts,
+            "postgres",
+            "postgres",
+            None,
+            dir.path(),
+            "main",
+            branch_id,
+            &mut |m| logs.push(m.to_string()),
+        )
+        .expect("run");
+        assert_eq!(ran, 1);
+        let content = std::fs::read_to_string(&marker).expect("marker");
+        let (host, port_s) = content.split_once(':').expect("host:port");
+        let port: u16 = port_s.parse().expect("port");
+        assert_eq!(host, "127.0.0.1");
+        assert!(port > 0);
+        // Temporary listener must be shut down after init scripts complete.
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_err());
+    }
+
+    #[test]
+    fn rejects_non_empty_ssl_crl_file_explicitly() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("postgresql.conf"), "ssl_crl_file = 'root.crl'\n").expect("write");
+        let loaded = crate::config_file::load_data_dir(dir.path(), None, &[]).expect("load");
+        let err = validate_ssl_crl_file(&loaded).expect_err("must reject ssl_crl_file");
+        assert_eq!(err.sqlstate.as_deref(), Some("0A000"));
+
+        std::fs::write(dir.path().join("postgresql.conf"), "ssl_crl_file = ''\n").expect("write empty");
+        let empty = crate::config_file::load_data_dir(dir.path(), None, &[]).expect("load empty");
+        validate_ssl_crl_file(&empty).expect("empty ssl_crl_file ok");
     }
 }

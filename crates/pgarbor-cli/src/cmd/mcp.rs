@@ -3423,6 +3423,169 @@ fn render_codex_mcp_section(bin: &str, mcp_args: &[String]) -> String {
     )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TomlMlState {
+    None,
+    Basic,
+    Literal,
+}
+
+/// Advance TOML multi-line string state across one line (outside comments and single-line strings).
+fn advance_toml_ml_state(mut state: TomlMlState, line: &str) -> TomlMlState {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match state {
+            TomlMlState::None => match bytes[i] {
+                b'#' => return TomlMlState::None,
+                b'"' if bytes.get(i + 1) == Some(&b'"') && bytes.get(i + 2) == Some(&b'"') => {
+                    state = TomlMlState::Basic;
+                    i += 3;
+                }
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\\' {
+                            i = (i + 2).min(bytes.len());
+                        } else if bytes[i] == b'"' {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'\'' if bytes.get(i + 1) == Some(&b'\'') && bytes.get(i + 2) == Some(&b'\'') => {
+                    state = TomlMlState::Literal;
+                    i += 3;
+                }
+                b'\'' => {
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == b'\'' {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            },
+            TomlMlState::Basic => {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"'
+                    && bytes.get(i + 1) == Some(&b'"')
+                    && bytes.get(i + 2) == Some(&b'"')
+                {
+                    let mut run = 3;
+                    while i + run < bytes.len() && bytes[i + run] == b'"' {
+                        run += 1;
+                    }
+                    // TOML allows 0..=2 extra quote chars immediately before the closing `"""`.
+                    i += run;
+                    state = TomlMlState::None;
+                } else {
+                    i += 1;
+                }
+            }
+            TomlMlState::Literal => {
+                if bytes[i] == b'\''
+                    && bytes.get(i + 1) == Some(&b'\'')
+                    && bytes.get(i + 2) == Some(&b'\'')
+                {
+                    let mut run = 3;
+                    while i + run < bytes.len() && bytes[i + run] == b'\'' {
+                        run += 1;
+                    }
+                    i += run;
+                    state = TomlMlState::None;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    state
+}
+
+/// Parse a TOML table header (`[a.b]` or `[[a.b]]`, allowing trailing `# comment`) into key parts.
+fn parse_toml_header_path(line: &str) -> Option<Vec<String>> {
+    let s = line.trim_start();
+    let (double, mut rest) = if let Some(r) = s.strip_prefix("[[") {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('[') {
+        (false, r)
+    } else {
+        return None;
+    };
+    let mut keys = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        let key = if let Some(after) = rest.strip_prefix('"') {
+            let mut val = String::new();
+            let mut chars = after.char_indices();
+            let mut end = None;
+            while let Some((idx, ch)) = chars.next() {
+                if ch == '\\' {
+                    let (_, esc) = chars.next()?;
+                    val.push(match esc {
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        '\\' => '\\',
+                        '"' => '"',
+                        other => other,
+                    });
+                } else if ch == '"' {
+                    end = Some(idx + 1);
+                    break;
+                } else {
+                    val.push(ch);
+                }
+            }
+            rest = &after[end?..];
+            val
+        } else if let Some(after) = rest.strip_prefix('\'') {
+            let close = after.find('\'')?;
+            let val = after[..close].to_string();
+            rest = &after[close + 1..];
+            val
+        } else {
+            let len = rest
+                .bytes()
+                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                .count();
+            if len == 0 {
+                return None;
+            }
+            let val = rest[..len].to_string();
+            rest = &rest[len..];
+            val
+        };
+        keys.push(key);
+        rest = rest.trim_start();
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            rest = after_dot;
+            continue;
+        }
+        let after_close = if double {
+            rest.strip_prefix("]]")?
+        } else {
+            rest.strip_prefix(']')?
+        };
+        let tail = after_close.trim_start();
+        if tail.is_empty() || tail.starts_with('#') {
+            return Some(keys);
+        }
+        return None;
+    }
+}
+
+fn is_pgarbor_mcp_section(path: &[String]) -> bool {
+    path.len() >= 2 && path[0] == "mcp_servers" && path[1] == "pgarbor"
+}
+
 fn merge_codex_toml(existing: &str, bin: &str, mcp_args: &[String], path: &Path) -> CliResult<String> {
     if !existing.trim().is_empty() {
         existing.parse::<toml_edit::DocumentMut>().map_err(|e| {
@@ -3432,15 +3595,19 @@ fn merge_codex_toml(existing: &str, bin: &str, mcp_args: &[String], path: &Path)
     let section = render_codex_mcp_section(bin, mcp_args);
     let mut kept = Vec::new();
     let mut skipping = false;
+    let mut ml_state = TomlMlState::None;
     for line in existing.lines() {
-        let trimmed = line.trim();
-        if trimmed == "[mcp_servers.pgarbor]" {
-            skipping = true;
-            continue;
+        if ml_state == TomlMlState::None {
+            if let Some(header_path) = parse_toml_header_path(line) {
+                skipping = is_pgarbor_mcp_section(&header_path);
+                if !skipping {
+                    kept.push(line);
+                }
+                ml_state = advance_toml_ml_state(ml_state, line);
+                continue;
+            }
         }
-        if skipping && trimmed.starts_with('[') && trimmed.ends_with(']') {
-            skipping = false;
-        }
+        ml_state = advance_toml_ml_state(ml_state, line);
         if !skipping {
             kept.push(line);
         }
@@ -3733,5 +3900,64 @@ mod tests {
         assert_eq!(decode_uri_segment("main").unwrap(), "main");
         assert!(decode_uri_segment("bad%2").is_err());
         assert!(decode_uri_segment("bad%ZZ").is_err());
+    }
+
+    #[test]
+    fn merge_codex_toml_handles_inline_comments_multiline_strings_and_subtables() {
+        let existing = r#"model = "gpt-5"
+banner = """
+[mcp_servers.pgarbor]
+command = "decoy"
+"""
+notes = '''
+[other]
+stay = true
+'''
+
+[mcp_servers.pgarbor] # managed comment
+command = "old-pgarbor"
+args = ["old"]
+
+[mcp_servers.pgarbor.env] # subtable comment
+PGARBOR_DEBUG = "1"
+
+[mcp_servers.pgarbor_extra]
+command = "keep-me"
+"#;
+        let path = Path::new("/tmp/codex.toml");
+        let merged = merge_codex_toml(
+            existing,
+            "/usr/local/bin/pgarbor",
+            &["mcp".to_string()],
+            path,
+        )
+        .expect("merge");
+
+        // Decoy inside multiline string must stay intact.
+        assert!(merged.contains("command = \"decoy\""));
+        assert!(merged.contains("notes = '''\n[other]\nstay = true\n'''"));
+        // Sibling table with shared prefix must stay intact.
+        assert!(merged.contains("[mcp_servers.pgarbor_extra]\ncommand = \"keep-me\""));
+        // Old section and subtable must be gone.
+        assert!(!merged.contains("old-pgarbor"));
+        assert!(!merged.contains("PGARBOR_DEBUG"));
+        // Exactly one [mcp_servers.pgarbor] table header in the parsed document.
+        let doc: toml_edit::DocumentMut = merged.parse().expect("valid merged toml");
+        let server = doc["mcp_servers"]["pgarbor"].as_table().expect("table");
+        assert_eq!(server["command"].as_str(), Some("/usr/local/bin/pgarbor"));
+        assert!(server.get("env").is_none());
+
+        // Quoted header key is also replaced cleanly.
+        let quoted_existing = "[mcp_servers.\"pgarbor\"]\ncommand = \"dup-quoted\"\n";
+        let quoted_merged = merge_codex_toml(
+            quoted_existing,
+            "/usr/local/bin/pgarbor",
+            &["mcp".to_string()],
+            path,
+        )
+        .expect("merge quoted");
+        assert!(!quoted_merged.contains("dup-quoted"));
+        let qdoc: toml_edit::DocumentMut = quoted_merged.parse().expect("valid quoted toml");
+        assert_eq!(qdoc["mcp_servers"]["pgarbor"]["command"].as_str(), Some("/usr/local/bin/pgarbor"));
     }
 }
