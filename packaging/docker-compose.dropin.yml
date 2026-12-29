@@ -1,0 +1,42 @@
+# Drop-in Docker Compose replacement for `postgres:18`.
+#
+# To migrate an existing Compose stack from stock PostgreSQL 18:
+#   - image: postgres:18
+#   + image: ghcr.io/alliecatowo/pgarbor-postgres-dropin:${PGARBOR_TAG:-latest}
+#
+# Usage:
+#   POSTGRES_PASSWORD=change-me docker compose -f packaging/docker-compose.dropin.yml up -d
+
+services:
+  postgres:
+    image: ghcr.io/alliecatowo/pgarbor-postgres-dropin:${PGARBOR_TAG:-latest}
+    # Uncomment to build locally from Dockerfile.postgres-dropin instead of pulling:
+    # build:
+    #   context: ..
+    #   dockerfile: Dockerfile.postgres-dropin
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting}
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+      PGDATA: /var/lib/postgresql/data
+      PGPORT: "5432"
+    ports:
+      - "127.0.0.1:${PGPORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Optional init SQL scripts (executed on first initialization of an empty PGDATA):
+      # - ./initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -h 127.0.0.1 -p \"${PGPORT:-5432}\" -U \"${POSTGRES_USER:-postgres}\" -d \"${POSTGRES_DB:-postgres}\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 6
+
+volumes:
+  pgdata:
