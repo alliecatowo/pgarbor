@@ -295,6 +295,11 @@ fn column_name(env: &CatalogEnv, rel: Oid, attnum: i16) -> Option<String> {
         }
         return index.keys.get(attnum as usize - 1).map(|k| k.name.clone());
     }
+    if snap.sequence(rel).is_some() && attnum >= 1 {
+        return crate::ddl::seclabel::SEQUENCE_COLUMNS
+            .get((attnum - 1) as usize)
+            .map(|name| (*name).to_string());
+    }
     None
 }
 

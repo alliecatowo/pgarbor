@@ -54,7 +54,6 @@ use std::ops::Bound;
 use std::rc::Rc;
 
 use pgarbor_catalog::builtin::relid;
-use pgarbor_catalog::model::common::acl_mode;
 use pgarbor_catalog::row_versions::{RowVersions, FROZEN};
 use pgarbor_catalog::vrel::{scan_limit as vrel_scan_limit, scan_stream as vrel_scan_stream, ScanContext, ScanRequest};
 use pgarbor_common::{KvRead, Oid, PgError, Result, RowHeader, SqlState};
@@ -2205,7 +2204,7 @@ fn build_catalog_index_scan(node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) ->
 fn require_virtual_select(b: &BuildCtx, table: &TableRef) -> Result<()> {
     // `SELECT ... FROM seq` needs SELECT on the sequence (USAGE alone is not enough).
     if b.cx.se.env.snapshot().sequence(table.oid).is_some() {
-        perm::require_relation_privilege_as(&b.cx.se, table.oid, acl_mode::SELECT, &[], table.check_as)?;
+        perm::require_select(&b.cx.se, table.oid, &table.select_cols, table.check_as)?;
     }
     perm::require_catalog_select(&b.cx.se, table.oid, &table.name, &table.select_cols, table.check_as)
 }
