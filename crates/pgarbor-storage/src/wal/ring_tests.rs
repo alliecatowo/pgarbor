@@ -197,7 +197,8 @@ fn ring_torn_4k_frame_and_stale_epoch_rejection() {
     ring.advance_header(CommitSeq(2), 0, 0).unwrap();
     assert_eq!(vfs.c.renames.load(Ordering::Relaxed), 0);
     assert_eq!(vfs.c.dir_syncs.load(Ordering::Relaxed), 0);
-    assert_eq!(vfs.c.sync_withs.load(Ordering::Relaxed), 1);
+    assert_eq!(vfs.c.writes.load(Ordering::Relaxed), 2);
+    assert_eq!(vfs.c.sync_withs.load(Ordering::Relaxed), 2);
     drop(ring);
 
     let mut sb_after_adv = sb;
@@ -847,8 +848,12 @@ fn ring_advance_header_zeroes_new_head_slot_and_poisons_on_write_failure() {
     ring.append_commit(&commit_frame(2, 1, 0x22)).unwrap();
     ring.append_commit(&commit_frame(3, 2, 0x33)).unwrap();
 
-    // Advance to new_head = 0: the 4 KiB header slot at ring offset 0 must be completely zeroed.
+    // Advance to new_head = 0: the 4 KiB header slot at ring offset 0 must be completely zeroed
+    // and synced before flipping the ping-pong header slot (2 writes, 2 sync_with barriers).
+    vfs.reset_counts();
     ring.advance_header(CommitSeq(3), 0, 0).unwrap();
+    assert_eq!(vfs.c.writes.load(Ordering::Relaxed), 2);
+    assert_eq!(vfs.c.sync_withs.load(Ordering::Relaxed), 2);
     let raw = mem.read_bytes(path).unwrap();
     let head0 = &raw[WAL_V2_RING_OFFSET as usize..(WAL_V2_RING_OFFSET + WAL_ALIGN) as usize];
     assert!(head0.iter().all(|&b| b == 0), "new_head=0 4 KiB slot must be zeroed");
@@ -876,4 +881,25 @@ fn ring_advance_header_zeroes_new_head_slot_and_poisons_on_write_failure() {
     assert!(ring.is_poisoned());
     assert_eq!(ring.header().wal_epoch, 3, "header must not advance when zeroing fails");
     assert_eq!(ring.header().head_offset, 8192);
+
+    // Inject sync failure on the intermediate barrier after zeroing `new_head`:
+    // the flipped header slot write must not execute.
+    let vfs2 = Arc::new(RingCountVfs::new(MemVfs::new()));
+    let mut ring2 = WalRing::create_unchecked_min(
+        vfs2.clone(),
+        Path::new("/zero_head_sync_fail.wal"),
+        sample_hdr(&sb, 0),
+        ring_bytes,
+        SyncMode::Full,
+        WalSyncMethod::Fdatasync,
+    )
+    .unwrap();
+    vfs2.reset_counts();
+    vfs2.c.fail_sync_with.store(true, Ordering::Release);
+    assert!(ring2.advance_header(CommitSeq(2), 0, 8192).is_err());
+    assert!(ring2.is_poisoned());
+    assert_eq!(vfs2.c.writes.load(Ordering::Relaxed), 1, "header slot must not be written before zeroing sync completes");
+    assert_eq!(vfs2.c.sync_withs.load(Ordering::Relaxed), 1);
+    assert_eq!(ring2.header().wal_epoch, 1);
+    assert_eq!(ring2.header().head_offset, 0);
 }

@@ -5,9 +5,11 @@
 //! - `0x1000..0x1FFF`: Header Slot B (`WAL_V2_HEADER_LEN = 96`, zero-padded to 4 KiB).
 //! - `0x2000..8192 + ring_capacity`: Pre-allocated ring region (`ring_capacity % 4096 == 0`).
 //!
-//! Checkpoint header advancement writes ONLY the inactive 4 KiB header slot with a strictly
-//! bumped `wal_epoch`, updated `base_commit_seq`, and `head_offset`, followed by one
-//! `sync_with(method)`. No `.tmp` file creation, `rename`, `reopen`, or `sync_dir` occurs.
+//! Checkpoint header advancement zeroes the 4 KiB frame slot at `new_head` (followed by a
+//! `sync_with(method)` barrier under `SyncMode::Full`) and then writes ONLY the inactive 4 KiB
+//! header slot with a strictly bumped `wal_epoch`, updated `base_commit_seq`, and `head_offset`,
+//! followed by a trailing `sync_with(method)`. No `.tmp` file creation, `rename`, `reopen`, or
+//! `sync_dir` occurs.
 
 pub use super::ring_codec::{
     align_up_4k, encode_v2_commit_frame, encode_wrap_pad_frame,
@@ -562,9 +564,11 @@ impl WalRing {
         res
     }
 
-    /// Zero-rename checkpoint header advance: writes the inactive 4 KiB header slot with
-    /// `new_epoch = max(header.wal_epoch, active_epoch) + 1`, `base_commit_seq`, and `head_offset`,
-    /// followed by one `sync_with(method)`. No `.tmp`, `rename`, `reopen`, or `sync_dir`.
+    /// Zero-rename checkpoint header advance: zeroes the 4 KiB frame slot at `new_head` (with a
+    /// `sync_with(method)` barrier under `SyncMode::Full`) and then writes the inactive 4 KiB
+    /// header slot with `new_epoch = max(header.wal_epoch, active_epoch) + 1`, `base_commit_seq`,
+    /// and `head_offset`, followed by a trailing `sync_with(method)`. No `.tmp`, `rename`,
+    /// `reopen`, or `sync_dir`.
     pub fn advance_header(
         &mut self,
         base_commit_seq: CommitSeq,
@@ -606,6 +610,14 @@ impl WalRing {
             let err = error::write_failed(&self.path, &e);
             self.poisoned = Some(format!("WAL new_head zeroing write failed: {}", err.message));
             return Err(err);
+        }
+        // Barrier under SyncMode::Full so power-loss reordering cannot persist the flipped
+        // header slot before the zeroed frame slot at `new_head`.
+        if self.sync == SyncMode::Full
+            && let Err(e) = sync_wal_file_with(file, &self.path, self.sync_method)
+        {
+            self.poisoned = Some(format!("WAL new_head zeroing sync failed: {}", e.message));
+            return Err(e);
         }
         if let Err(e) = file.write_all_at(slot_offset(next_slot), &slot_bytes) {
             let err = error::write_failed(&self.path, &e);

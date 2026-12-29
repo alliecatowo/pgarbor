@@ -754,9 +754,12 @@ impl SessionHandle {
 
 impl Drop for SessionHandle {
     fn drop(&mut self) {
-        let _ = self.engine.logical_slots().drop_temp_slots_for_session(self.shared.id);
         let _ = self.engine.locks().release_session(self.shared.id);
+        // Unregister before reaping temporary slots so a concurrent
+        // `create_slot_for_session(..., temporary: true)` cannot pass
+        // `ensure_temp_session_active` after `drop_temp_slots_for_session` runs.
         let _ = self.engine.sessions().unregister(self.shared.id);
+        let _ = self.engine.logical_slots().drop_temp_slots_for_session(self.shared.id);
         self.engine.stats.server().session_ended(self.shared.id.0);
     }
 }
