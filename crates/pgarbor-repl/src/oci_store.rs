@@ -173,7 +173,7 @@ impl OciObjectStore {
         match resp.status {
             404 => Ok(false),
             200 => {
-                verify_response_digest(&resp.headers, hex, "HEAD blob")?;
+                verify_response_digest(&resp.headers, hex, "HEAD blob", false)?;
                 Ok(true)
             }
             code => Err(io_status(format!("OCI HEAD blob sha256:{hex} HTTP {code}"))),
@@ -214,7 +214,7 @@ impl OciObjectStore {
             let put_target = resolve_upload_location(loc, &self.ep, &uploads, hex)?;
             match send_http_once_deadline_for(&self.ep, "OCI", "PUT", &put_target, &put_hdrs, data, deadline, self.cfg.max_response_bytes) {
                 Ok(r) if matches!(r.status, 200 | 201) => {
-                    return verify_response_digest(&r.headers, hex, "PUT blob");
+                    return verify_response_digest(&r.headers, hex, "PUT blob", true);
                 }
                 Ok(r) if (500..=599).contains(&r.status) && can_retry => {
                     let err = io_status(format!("OCI PUT blob sha256:{hex} HTTP {}", r.status));
@@ -260,7 +260,7 @@ impl OciObjectStore {
         let body_hex = hex32(&sha256_bytes(body.as_bytes()));
         let resp = self.send_with_retry("PUT", &self.manifest_path(), Some(OCI_MANIFEST_MEDIA_TYPE), None, body.as_bytes())?;
         if matches!(resp.status, 200 | 201) {
-            verify_response_digest(&resp.headers, &body_hex, "PUT manifest")
+            verify_response_digest(&resp.headers, &body_hex, "PUT manifest", true)
         } else {
             Err(io_status(format!("OCI PUT manifest {} HTTP {}", self.cfg.tag, resp.status)))
         }
@@ -425,19 +425,77 @@ fn has_encoded_traversal_or_sep(s: &str) -> bool {
         w[0] == b'%'
             && matches!(
                 (w[1].to_ascii_lowercase(), w[2].to_ascii_lowercase()),
-                (b'2', b'e') | (b'2', b'f') | (b'5', b'c') | (b'3', b'b') | (b'2', b'5')
+                (b'2', b'e')
+                    | (b'2', b'f')
+                    | (b'5', b'c')
+                    | (b'3', b'b')
+                    | (b'2', b'5')
+                    | (b'3', b'f')
+                    | (b'2', b'3')
+                    | (b'0', b'0')
+                    | (b'0', b'a')
+                    | (b'0', b'd')
             )
     })
 }
 
-fn verify_response_digest(headers: &[(String, String)], expected_hex: &str, op: &str) -> Result<()> {
-    let expected = format!("sha256:{expected_hex}");
-    for (k, v) in headers {
-        if k.eq_ignore_ascii_case("docker-content-digest") && v != &expected {
-            return Err(PgError::corruption(format!(
-                "OCI {op} digest mismatch: expected {expected}, got {v}"
-            )));
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_query_key(raw: &str) -> Result<Vec<u8>> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let (Some(hi), Some(lo)) = (
+                bytes.get(i + 1).copied().and_then(hex_nibble),
+                bytes.get(i + 2).copied().and_then(hex_nibble),
+            ) else {
+                return Err(io_status("invalid percent-encoding in OCI upload Location query key"));
+            };
+            let decoded = (hi << 4) | lo;
+            if decoded == b'=' {
+                return Err(io_status("OCI upload Location query key must not contain encoded '='"));
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
         }
+    }
+    Ok(out)
+}
+
+fn verify_response_digest(
+    headers: &[(String, String)],
+    expected_hex: &str,
+    op: &str,
+    require_present: bool,
+) -> Result<()> {
+    let expected = format!("sha256:{expected_hex}");
+    let mut seen = false;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("docker-content-digest") {
+            if v != &expected {
+                return Err(PgError::corruption(format!(
+                    "OCI {op} digest mismatch: expected {expected}, got {v}"
+                )));
+            }
+            seen = true;
+        }
+    }
+    if require_present && !seen {
+        return Err(PgError::corruption(format!(
+            "OCI {op} response missing Docker-Content-Digest header"
+        )));
     }
     Ok(())
 }
@@ -473,10 +531,14 @@ fn resolve_upload_location(location: &str, ep: &ParsedEndpoint, uploads_prefix: 
     {
         return Err(io_status("OCI upload Location path escapes repository uploads prefix"));
     }
-    if !query.is_empty()
-        && query.split('&').any(|kv| kv.split_once('=').map_or(kv, |(k, _)| k).eq_ignore_ascii_case("digest"))
-    {
-        return Err(io_status("OCI upload Location must not contain digest query parameter"));
+    if !query.is_empty() {
+        for kv in query.split('&') {
+            let raw_key = kv.split_once('=').map_or(kv, |(k, _)| k);
+            let key = decode_query_key(raw_key)?;
+            if key.eq_ignore_ascii_case(b"digest") {
+                return Err(io_status("OCI upload Location must not contain digest query parameter"));
+            }
+        }
     }
     let sep = if pq.contains('?') { '&' } else { '?' };
     Ok(format!("{pq}{sep}digest=sha256:{hex}"))
