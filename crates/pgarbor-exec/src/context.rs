@@ -77,6 +77,14 @@ pub trait GucAccess {
     fn reset_to_default(&self, _name: &str, _is_local: bool) -> Result<()> {
         Err(PgError::internal("settings can only be reset in a session"))
     }
+    /// `RESET ALL`.
+    fn reset_all(&self) -> Result<()> {
+        Err(PgError::internal("settings can only be reset in a session"))
+    }
+    /// `SHOW ALL` rows `(name, setting, description)` sorted by name (hidden excluded).
+    fn show_all(&self) -> Result<Vec<(String, String, String)>> {
+        Err(PgError::internal("settings can only be shown in a session"))
+    }
     /// The value `RESET name` brings back, when the adapter keeps one.
     fn reset_value(&self, _name: &str) -> Option<String> {
         None
