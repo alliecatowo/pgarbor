@@ -67,7 +67,7 @@ fn require_bool(d: &DefItem) -> Result<bool> {
 }
 
 /// `ReplicationSlotValidateName`.
-fn check_slot_name(name: &str) -> Result<()> {
+pub fn check_slot_name(name: &str) -> Result<()> {
     if name.is_empty() {
         return Err(PgError::new(SqlState(*b"42602"), format!("replication slot name \"{name}\" is too short")));
     }
@@ -589,14 +589,14 @@ impl CatalogTxn<'_> {
                 return Err(PgError::new(SqlState::CONNECTION_FAILURE, format!("subscription \"{name}\" could not connect to the publisher: {reason}")));
             }
         }
+        let slot_name = match o.slot_name { Some(s) => s, None => { check_slot_name(name)?; Some(name.into()) } };
         let sub = Subscription {
             oid: self.new_oid()?, name: name.into(), database, owner,
             enabled: connect && o.enabled.unwrap_or(true), binary: o.binary.unwrap_or(false),
             streaming: o.streaming.unwrap_or(b'p'), two_phase: o.two_phase.unwrap_or(false),
             disable_on_error: o.disable_on_error.unwrap_or(false), password_required,
             run_as_owner: o.run_as_owner.unwrap_or(false), failover: o.failover.unwrap_or(false),
-            conninfo: conninfo.into(), slot_name: o.slot_name.unwrap_or_else(|| Some(name.into())),
-            synchronous_commit: o.synchronous_commit.unwrap_or_else(|| "off".into()),
+            conninfo: conninfo.into(), slot_name, synchronous_commit: o.synchronous_commit.unwrap_or_else(|| "off".into()),
             publications: publications.to_vec(), origin: o.origin.unwrap_or_else(|| "any".into()), skip_lsn: 0,
         };
         Ok(CreateSubscriptionPlan { sub, connect, create_slot: connect && o.create_slot.unwrap_or(true), copy_data: connect && o.copy_data.unwrap_or(true) })
@@ -877,5 +877,5 @@ mod tests {
     fn a_missing_slot_needs_the_subscription_disabled() {
         let e = create_options(&[option("slot_name", "none")]).unwrap_err();
         assert_eq!(e.message, "subscription with slot_name = NONE must also set enabled = false");
-    }
+        assert!(check_slot_name("s; DROP TABLE x; --").is_err()); }
 }

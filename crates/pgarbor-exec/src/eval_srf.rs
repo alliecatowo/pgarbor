@@ -115,6 +115,9 @@ pub fn open_srf_desc(
             Ok(it)
         }
         FuncImpl::External => {
+            if matches!(proc.name, "pgarbor_read_csv" | "pgarbor_read_jsonl") {
+                require_file_read_role(&*ex.cx, proc.name)?;
+            }
             // Strict procs with a NULL argument return an empty set (FuncHandle::call_set does this
             // for the builtin modules; the exec-owned and catalog dispatch below do not).
             if proc.strict && args.iter().any(|a| a.is_null()) {
@@ -138,7 +141,6 @@ pub fn open_srf_desc(
                 return sysfuncs::session_fns::open_table_at(&cctx, &args);
             }
             if matches!(proc.name, "pgarbor_read_csv" | "pgarbor_read_jsonl") {
-                require_file_read_role(&*ex.cx, proc.name)?;
                 let path = eval_call::text_arg(&args, 0)?;
                 let rows = if proc.name == "pgarbor_read_csv" {
                     pgarbor_types::contrib::file_scan::read_csv_file(path)?
@@ -182,7 +184,7 @@ pub(crate) fn call_file_schema(cx: &ExecContext, args: &[Datum]) -> Result<Datum
 }
 
 /// Host file-scan functions require superuser or membership in `pg_read_server_files`.
-fn require_file_read_role(cx: &ExecContext, fn_name: &str) -> Result<()> {
+pub(crate) fn require_file_read_role(cx: &ExecContext, fn_name: &str) -> Result<()> {
     let env = &cx.se.env;
     let snap = env.snapshot();
     let me = env.current_user();
@@ -403,5 +405,33 @@ mod tests {
         );
         let outer = BoundExpr::new(ExprKind::FuncCall(Box::new(func_call(1, "abs", vec![srf], false))), TypeId::INT4);
         assert!(contains_srf(&outer).unwrap());
+    }
+
+    #[test]
+    fn file_scan_checks_role_before_null_short_circuit() {
+        let (mut kv, env) = testing::bootstrapped().unwrap();
+        let mut role_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            role_oid = t.create_role(&pgarbor_catalog::ddl::spec::CreateRoleSpec::new("plain_reader"))?;
+            Ok(())
+        })
+        .unwrap();
+        let env = env.with_current_user(role_oid, &Default::default()).unwrap();
+        let rng = Cell::new(1u128);
+        let mut txn = MemTxn::new();
+        let se = SessionEnv::new(env, IoConfig::default(), &NoGuc, &NoServices, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut cx);
+        let null_text = BoundExpr::null(TypeId::TEXT);
+
+        for (oid, name) in [(9924, "pgarbor_read_csv"), (9925, "pgarbor_read_jsonl")] {
+            let call = func_call(oid, name, vec![null_text.clone()], true);
+            let err = open_srf(&mut ex, &call, TypeId::JSONB, &[]).err().expect("expected 42501");
+            assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+        }
+        let schema_call = func_call(9926, "pgarbor_file_schema", vec![null_text], false);
+        let err = eval_call::eval_func_call(&mut ex, &schema_call, TypeId::JSONB, &[]).err().expect("expected 42501");
+        assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
     }
 }

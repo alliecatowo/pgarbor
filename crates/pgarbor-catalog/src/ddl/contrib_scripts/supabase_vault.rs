@@ -107,8 +107,9 @@ pub(crate) static SQL: &[&str] = &[
     ) RETURNS uuid
     LANGUAGE sql
     SECURITY DEFINER
+    SET search_path = pg_catalog, vault, pg_temp
     AS $$
-        WITH kid AS (SELECT gen_random_uuid() AS id)
+        WITH kid AS (SELECT pg_catalog.gen_random_uuid() AS id)
         INSERT INTO vault.secrets (name, description, secret, key_id)
         SELECT
             new_name,
@@ -122,6 +123,7 @@ pub(crate) static SQL: &[&str] = &[
         FROM kid
         RETURNING id
     $$",
+    "REVOKE ALL ON FUNCTION vault.create_secret(text, text, text) FROM PUBLIC",
     "CREATE OR REPLACE FUNCTION vault.update_secret(
         secret_id uuid,
         new_secret text DEFAULT NULL,
@@ -130,6 +132,7 @@ pub(crate) static SQL: &[&str] = &[
     ) RETURNS void
     LANGUAGE sql
     SECURITY DEFINER
+    SET search_path = pg_catalog, vault, pg_temp
     AS $$
         UPDATE vault.secrets s
         SET
@@ -143,7 +146,27 @@ pub(crate) static SQL: &[&str] = &[
             END,
             name = COALESCE(new_name, s.name),
             description = COALESCE(new_description, s.description),
-            updated_at = now()
+            updated_at = pg_catalog.now()
         WHERE s.id = secret_id
     $$",
+    "REVOKE ALL ON FUNCTION vault.update_secret(uuid, text, text, text) FROM PUBLIC",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::SQL;
+
+    #[test]
+    fn vault_security_definer_functions_pin_search_path_and_revoke_public() {
+        let create_fn = SQL.iter().find(|s| s.contains("FUNCTION vault.create_secret")).unwrap();
+        let update_fn = SQL.iter().find(|s| s.contains("FUNCTION vault.update_secret")).unwrap();
+        for sql in [create_fn, update_fn] {
+            assert!(sql.contains("SECURITY DEFINER"));
+            assert!(sql.contains("SET search_path = pg_catalog, vault, pg_temp"));
+        }
+        assert!(create_fn.contains("pg_catalog.gen_random_uuid()"));
+        assert!(update_fn.contains("pg_catalog.now()"));
+        assert!(SQL.contains(&"REVOKE ALL ON FUNCTION vault.create_secret(text, text, text) FROM PUBLIC"));
+        assert!(SQL.contains(&"REVOKE ALL ON FUNCTION vault.update_secret(uuid, text, text, text) FROM PUBLIC"));
+    }
+}

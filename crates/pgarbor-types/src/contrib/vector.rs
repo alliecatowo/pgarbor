@@ -1459,30 +1459,10 @@ pub fn bm25_score(
     k1: f64,
     b: f64,
 ) -> Result<f64> {
-    if k1.is_nan() || k1.is_infinite() || k1 < 0.0 {
-        return Err(PgError::new(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "bm25_score parameter k1 must be finite and non-negative",
-        ));
-    }
-    if b.is_nan() || b.is_infinite() || !(0.0..=1.0).contains(&b) {
-        return Err(PgError::new(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "bm25_score parameter b must be finite and between 0 and 1",
-        ));
-    }
-    if avg_doc_len.is_nan() || avg_doc_len.is_infinite() || avg_doc_len < 0.0 {
-        return Err(PgError::new(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "bm25_score parameter avg_doc_len must be finite and non-negative",
-        ));
-    }
-    if doc_len < 0 {
-        return Err(PgError::new(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "bm25_score parameter doc_len must be non-negative",
-        ));
-    }
+    if k1.is_nan() || k1.is_infinite() || k1 < 0.0 { return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "bm25_score parameter k1 must be finite and non-negative")); }
+    if b.is_nan() || b.is_infinite() || !(0.0..=1.0).contains(&b) { return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "bm25_score parameter b must be finite and between 0 and 1")); }
+    if avg_doc_len.is_nan() || avg_doc_len.is_infinite() || avg_doc_len < 0.0 { return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "bm25_score parameter avg_doc_len must be finite and non-negative")); }
+    if doc_len < 0 { return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "bm25_score parameter doc_len must be non-negative")); }
     if doc_len == 0 || avg_doc_len == 0.0 || doc.is_empty() || query.root.is_none() {
         return Ok(0.0);
     }
@@ -1492,7 +1472,8 @@ pub fn bm25_score(
         return Ok(0.0);
     }
 
-    let len_norm = k1 * (1.0 - b + b * (f64::from(doc_len) / avg_doc_len));
+    let len_norm = if k1 == 0.0 { 0.0 } else { k1 * (1.0 - b + b * (f64::from(doc_len) / avg_doc_len)) };
+    if !len_norm.is_finite() { return Ok(0.0); }
     let mut score = 0.0f64;
     for op in ops {
         let mut tf = 0.0f64;
@@ -1512,10 +1493,12 @@ pub fn bm25_score(
             }
         }
         if tf > 0.0 {
-            score += (tf * (k1 + 1.0)) / (tf + len_norm);
+            let (denom, num) = (tf + len_norm, tf * (k1 + 1.0));
+            let term = if num.is_finite() { num / denom } else { tf * (k1 / denom) };
+            if term.is_finite() { score += term; }
         }
     }
-    Ok(score)
+    Ok(if score.is_finite() { score } else { 0.0 })
 }
 
 fn tsvector_arg(args: &[Datum], i: usize) -> Result<&TsVector> {
@@ -2585,6 +2568,8 @@ mod tests {
         // Zero-length or empty document/query returns 0.0.
         assert_eq!(bm25_score(&doc, &q_single, 0, 10.0, 1.2, 0.75).unwrap(), 0.0);
         assert_eq!(bm25_score(&doc, &q_single, 10, 0.0, 1.2, 0.75).unwrap(), 0.0);
+        for res in [bm25_score(&doc, &q_single, 1, f64::MIN_POSITIVE / 1e10, 1.2, 0.75), bm25_score(&doc, &q_single, 1, f64::MIN_POSITIVE / 1e10, 0.0, 0.75), bm25_score(&doc_rep, &q_single, 10, 100.0, f64::MAX, 0.75), bm25_score(&doc_rep, &q_single, 10, 10.0, f64::MAX, 0.75)] {
+            let v = res.unwrap(); assert!(v.is_finite() && v >= 0.0, "got {v}"); }
 
         // Invalid parameters rejected with 22023.
         for res in [

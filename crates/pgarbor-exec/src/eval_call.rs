@@ -169,6 +169,9 @@ fn invoke_collated(
     if proc.retset {
         return Err(set_in_scalar_context());
     }
+    if proc.name == "pgarbor_file_schema" {
+        crate::eval_srf::require_file_read_role(&*ex.cx, proc.name)?;
+    }
     if (strict || proc.strict) && args.iter().any(|a| a.is_null()) {
         return Ok(Datum::Null);
     }
