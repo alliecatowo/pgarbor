@@ -44,6 +44,7 @@ pub mod format;
 pub mod gc;
 pub mod io;
 pub mod pager;
+pub mod pg_bridge;
 pub mod roots;
 
 pub use batch::WriteBatch;
