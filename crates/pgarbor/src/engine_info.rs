@@ -531,6 +531,40 @@ impl EngineServices for SessionServices<'_> {
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(rows)
     }
+    fn replication_slots(&self) -> Result<Vec<pgarbor_catalog::session::ReplicationSlotRow>> {
+        let engine: &Engine = self.db.engine();
+        let rows = pgarbor_exec::ddl_repl::list_replication_slots(
+            engine.logical_slots(),
+            engine.logical_change_log(),
+            -1,
+            Some(self.shared.branch),
+        );
+        Ok(rows
+            .into_iter()
+            .map(|r| pgarbor_catalog::session::ReplicationSlotRow {
+                slot_name: r.slot_name,
+                plugin: r.plugin,
+                slot_type: r.slot_type,
+                datoid: r.datoid,
+                temporary: r.temporary,
+                active: r.active,
+                active_pid: r.active_pid,
+                xmin: r.xmin,
+                catalog_xmin: r.catalog_xmin,
+                restart_lsn: r.restart_lsn,
+                confirmed_flush_lsn: r.confirmed_flush_lsn,
+                wal_status: r.wal_status,
+                safe_wal_size: r.safe_wal_size,
+                two_phase: r.two_phase,
+                two_phase_at: None,
+                inactive_since: None,
+                conflicting: r.conflicting,
+                invalidation_reason: r.invalidation_reason,
+                failover: r.failover,
+                synced: r.synced,
+            })
+            .collect())
+    }
     fn blocking_pids(&self, pid: i32) -> Result<Vec<i32>> {
         let engine: &Engine = self.db.engine();
         diag::blocking_pids(engine, SessionId(pid))
@@ -615,6 +649,7 @@ impl EngineServices for SessionServices<'_> {
         self.db.inner.conf_load_time_us.load(Ordering::Relaxed)
     }
     fn reload_config(&self) -> Result<()> {
+        crate::guc_system::validate_auto_conf(self.db)?;
         self.db.inner.server.load(&self.db.inner.engine)?;
         crate::guc_system::apply_wal_sync_method_from_conf(self.db)?;
         if let Some(autovacuum) = &self.db.autovacuum {

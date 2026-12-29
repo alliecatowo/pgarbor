@@ -388,14 +388,7 @@ fn adopt_session_role(cx: &mut ExecContext) -> Result<()> {
     let path = pgarbor_catalog::search_path::SearchPath::parse(&path)?;
     cx.se.env = cx.se.env.with_current_user(user, &path)?;
     // Refresh statement masking if `SET LOCAL ROLE` reverted at the transaction boundary.
-    if let Some(cfg) = cx.stmt.masking.as_ref()
-        && let Some(role_name) = cx.se.env.snapshot().role(user).map(|r| r.name.as_str())
-        && role_name != cfg.role
-    {
-        let mut updated = (**cfg).clone();
-        updated.role = role_name.to_owned();
-        cx.stmt.masking = Some(std::rc::Rc::new(updated));
-    }
+    crate::spi::sync_masking_role(cx);
     Ok(())
 }
 
@@ -480,15 +473,29 @@ fn require_maintenance_rights(cx: &ExecContext, kind: MaintenanceKind, targets: 
         return if allowed { Ok(()) } else { Err(pgarbor_catalog::errors::must_be_owner("database", &name)) };
     }
     let Some(&target) = targets.first() else { return Ok(()) };
-    match snap.index(target) {
-        Some(index) => perm::require_relation_privilege(&cx.se, index.table, acl_mode::MAINTAIN, &[]).map_err(|e| {
-            if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
-                pgarbor_catalog::errors::permission_denied_for("index", &index.name)
-            } else {
-                e
-            }
-        }),
-        None => perm::require_relation_privilege(&cx.se, target, acl_mode::MAINTAIN, &[]),
+    match snap.class(target) {
+        Some(ClassRef::Index(idx_oid)) => match snap.index(idx_oid) {
+            Some(index) => perm::require_relation_privilege(&cx.se, index.table, acl_mode::MAINTAIN, &[]).map_err(|e| {
+                if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
+                    pgarbor_catalog::errors::permission_denied_for("index", &index.name)
+                } else {
+                    e
+                }
+            }),
+            None => perm::require_relation_privilege(&cx.se, target, acl_mode::MAINTAIN, &[]),
+        },
+        Some(ClassRef::SystemIndex(_)) => {
+            let table = builtin::system_rel(target).and_then(builtin::table_of_index).unwrap_or(target);
+            let name = snap.class_identity(target).map(|c| c.1.to_string()).unwrap_or_default();
+            perm::require_relation_privilege(&cx.se, table, acl_mode::MAINTAIN, &[]).map_err(|e| {
+                if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE {
+                    pgarbor_catalog::errors::permission_denied_for("index", &name)
+                } else {
+                    e
+                }
+            })
+        }
+        _ => perm::require_relation_privilege(&cx.se, target, acl_mode::MAINTAIN, &[]),
     }
 }
 
@@ -1060,12 +1067,9 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
                     format!("\"{name}\" is not a table or materialized view"),
                 ));
             }
-            Some(ClassRef::SystemIndex(sys_oid)) => {
-                let name = snap.class_identity(sys_oid).map(|c| c.1.to_string()).unwrap_or_default();
-                return Err(PgError::unimplemented(
-                    "EXE-39",
-                    format!("REINDEX of system catalog index \"{name}\""),
-                ));
+            Some(ClassRef::SystemIndex(_)) => {
+                // System catalog indexes are virtual/in-memory in PGArbor; REINDEX is a safe no-op
+                // after `require_maintenance_rights` and `check_system_targets` have validated it.
             }
         }
     }

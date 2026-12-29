@@ -19,10 +19,10 @@ pub(super) fn session(cx: &ExecContext) -> crate::context::SessionKey {
     cx.se.services.session_key()
 }
 
-/// Fetch or move a PL/pgSQL cursor. Unmasked cursors stay unmasked inside PL/pgSQL (C-P1-1);
-/// a held cursor materialized under an active masking role keeps `cx.masking()` intact so the
-/// owning masked role can continue reading after a mid-loop `COMMIT` while cross-role reads
-/// remain refused with 42501.
+/// Fetch or move a PL/pgSQL cursor. Unheld, unmasked cursors stay unmasked inside PL/pgSQL
+/// (C-P1-1); held cursors (`WITH HOLD` / pinned across `COMMIT`) and cursors materialized under
+/// an active masking role keep `cx.masking()` intact so `apply_result_masking` runs for the
+/// fetching role and cross-role reads of masked rows remain refused with 42501.
 fn fetch_plpgsql(
     cx: &mut ExecContext,
     name: &str,
@@ -30,7 +30,7 @@ fn fetch_plpgsql(
     count: i64,
     wanted: bool,
 ) -> Result<(Vec<Row>, u64)> {
-    if cursors::is_kept_masked(session(cx), cx.txn.txn_id(), name)? {
+    if cursors::is_held_or_masked(session(cx), cx.txn.txn_id(), name)? {
         cursors::fetch(cx, name, dir, count, wanted)
     } else {
         crate::spi::without_masking(cx, |cx| cursors::fetch(cx, name, dir, count, wanted))
@@ -453,4 +453,81 @@ pub fn split_args(text: &str) -> Vec<String> {
         out.push(cur.trim().to_string());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{MaskConfig, NoGuc, NoServices, SessionEnv};
+    use crate::memtxn::MemTxn;
+    use pgarbor_catalog::masking::{MaskPolicy, MaskRegistry, MaskRule};
+    use pgarbor_types::IoConfig;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    #[test]
+    fn fetch_plpgsql_masks_held_unmasked_cursor_and_keeps_unheld_rows_unmasked() -> Result<()> {
+        let guc = NoGuc;
+        let services = NoServices;
+        let rng = Cell::new(99u128);
+        let (kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mut txn = MemTxn::new();
+        txn.kv = kv;
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+        let key = session(&cx);
+        let txn_id = cx.txn.txn_id();
+
+        crate::spi::run_text(&mut cx, "CREATE TABLE pl_pii (email text); INSERT INTO pl_pii VALUES ('secret@x.com');", &[], &[])?;
+        let stmts = crate::spi::parse("SELECT email FROM pl_pii")?;
+        let bound = crate::spi::bind(&mut cx, &stmts[0], &[], None)?;
+        let plan = crate::spi::plan(&mut cx, &bound.statement, &[])?.expect("plan");
+
+        let mut reg = MaskRegistry::new();
+        reg.register(
+            MaskPolicy::new("public", "pl_pii", "email", MaskRule::Redact)
+                .with_exempt_role("auditor"),
+        );
+        cx.stmt.masking = Some(Rc::new(MaskConfig {
+            registry: reg,
+            role: "viewer".into(),
+            branch: "main".into(),
+            salt: b"salt".to_vec(),
+        }));
+
+        // Unheld cursor backed by Source::rows (e.g., fallback in open_portal / exec_for_query)
+        // must remain unmasked inside PL/pgSQL.
+        let unheld = "c_pl_unheld";
+        cursors::end_loop(key, unheld);
+        let portal_u = Portal::new(
+            unheld,
+            plan.output.clone(),
+            cursors::Source::rows(vec![vec![Datum::Text("secret@x.com".into())]]),
+            true,
+            txn_id,
+        );
+        cursors::open(key, portal_u)?;
+        let (rows_u, _) = fetch_plpgsql(&mut cx, unheld, Direction::Forward, 1, true)?;
+        assert_eq!(rows_u, vec![vec![Datum::Text("secret@x.com".into())]]);
+        cursors::close(key, txn_id, unheld)?;
+
+        // Held cursor materialized with masked_for = None (e.g., opened by auditor and committed)
+        // must run apply_result_masking when fetched by viewer in PL/pgSQL.
+        let held = "c_pl_held";
+        cursors::end_loop(key, held);
+        let mut portal_h = Portal::new(
+            held,
+            plan.output.clone(),
+            cursors::Source::rows(vec![vec![Datum::Text("secret@x.com".into())]]),
+            true,
+            txn_id,
+        );
+        portal_h.holdable = true;
+        cursors::open(key, portal_h)?;
+        cursors::hold_declared(&mut cx)?;
+        let (rows_h, _) = fetch_plpgsql(&mut cx, held, Direction::Forward, 1, true)?;
+        assert_eq!(rows_h, vec![vec![Datum::Text("[REDACTED]".into())]]);
+        cursors::close(key, txn_id, held)?;
+        Ok(())
+    }
 }
