@@ -1368,4 +1368,55 @@ mod tests {
             Ok(())
         })
     }
+
+    #[test]
+    fn deferred_unique_recheck_after_same_txn_owner_delete() -> Result<()> {
+        let mut td = test_table();
+        td.indexes[0].deferrable = true;
+        let mut txn = MemTxn::new();
+        run_with_ex(&mut txn, &mut |ex: &mut Executor<'_, '_, '_>| {
+            // Row 1 owns key 1 (unsuffixed entry).
+            assert!(insert_entries(ex, &td, 1, &[Datum::Int4(1)])?.is_empty());
+            // Row 2 conflicts with row 1 and is stored under a suffixed entry awaiting recheck.
+            assert_eq!(insert_entries(ex, &td, 2, &[Datum::Int4(1)])?, vec![16401]);
+            // Deleting the previous owner frees the unsuffixed key in the same transaction.
+            delete_entries(ex, &td, 1, &[Datum::Int4(1)])?;
+            // Recheck promotes row 2 from its suffixed entry to the unsuffixed owner.
+            recheck(ex, &td, &td.indexes[0], 2, &[Datum::Int4(1)])?;
+            let entries = all_keys(ex)?;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(index_key::rowid_of_entry_value(&entries[0].1)?, 2);
+            // A third row inserted with the same key sees row 2 as owner and fails recheck with 23505.
+            assert_eq!(insert_entries(ex, &td, 3, &[Datum::Int4(1)])?, vec![16401]);
+            let err = recheck(ex, &td, &td.indexes[0], 3, &[Datum::Int4(1)]).expect_err("row 2 still owns key 1");
+            assert_eq!(err.sqlstate, SqlState::UNIQUE_VIOLATION);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn deferred_unique_recheck_suffixed_holder_ignores_own_and_detects_other() -> Result<()> {
+        let mut td = test_table();
+        td.indexes[0].deferrable = true;
+        let mut txn = MemTxn::new();
+        run_with_ex(&mut txn, &mut |ex: &mut Executor<'_, '_, '_>| {
+            let e1 = index_key::make_entry(ex, &td.indexes[0], 1, &[Datum::Int4(7)])?
+                .ok_or_else(|| PgError::internal("expected entry"))?;
+            let probe = e1.probe.clone().ok_or_else(|| PgError::internal("expected probe"))?;
+            let v2 = index_key::entry_value(2);
+            let v3 = index_key::entry_value(3);
+            // Simulate row 1 (previous owner) already deleted while rows 2 and 3 hold suffixed entries.
+            ex.txn().put(&index_key::with_rowid(&probe, 2), &v2)?;
+            ex.txn().put(&index_key::with_rowid(&probe, 3), &v3)?;
+            // Mark the key column with a user-defined OID so `can_hold_equal_keys` / `suffixed_holder` run.
+            td.indexes[0].key_cols[0].ty = TypeId { oid: FIRST_NORMAL_OID, typmod: -1 };
+            assert_eq!(suffixed_holder(ex, &td.indexes[0], &probe, Some(2))?, Some(3));
+            assert_eq!(suffixed_holder(ex, &td.indexes[0], &probe, Some(3))?, Some(2));
+            // Once row 3 is deleted, `suffixed_holder` ignores row 2's own entry and reports free.
+            ex.txn().delete(&index_key::with_rowid(&probe, 3))?;
+            assert_eq!(suffixed_holder(ex, &td.indexes[0], &probe, Some(2))?, None);
+            assert!(matches!(lock_key_for(ex, &td, &td.indexes[0], &probe, 2)?, KeyState::Free));
+            Ok(())
+        })
+    }
 }
