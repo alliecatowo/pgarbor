@@ -279,18 +279,46 @@ pub fn validate_vector_option_values(am: VectorAm, opts: &[String]) -> Result<Ve
     }
     for raw in opts {
         let (name, value) = split_option(raw);
-        let (min, max) = match (am, name) {
-            (VectorAm::Hnsw, "m") => (2i64, 100i64),
-            (VectorAm::Hnsw, "ef_construction") => (4i64, 1000i64),
-            (VectorAm::Ivfflat, "lists") => (1i64, 32_768i64),
-            _ => return Err(errors::unrecognized_parameter(name)),
-        };
         if seen.contains(&name) {
             return Err(PgError::new(
                 SqlState::INVALID_PARAMETER_VALUE,
                 format!("parameter \"{name}\" specified more than once"),
             ));
         }
+        match (am, name) {
+            (VectorAm::Hnsw, "quantization") => {
+                let v = value.unwrap_or("").trim().to_ascii_lowercase();
+                if !matches!(v.as_str(), "none" | "sq8") {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        format!("invalid value for enum option \"quantization\": \"{v}\" (expected \"none\" or \"sq8\")"),
+                    ));
+                }
+                seen.push(name);
+                out.push(format!("{name}={v}"));
+                continue;
+            }
+            (VectorAm::Hnsw, "rerank") => {
+                let v = value.unwrap_or("true").trim().to_ascii_lowercase();
+                let norm = match v.as_str() {
+                    "on" | "true" | "t" | "yes" | "y" | "1" => "on",
+                    "off" | "false" | "f" | "no" | "n" | "0" => "off",
+                    _ => return Err(bad_value("boolean", name, &v)),
+                };
+                seen.push(name);
+                out.push(format!("{name}={norm}"));
+                continue;
+            }
+            _ => {}
+        }
+        let (min, max) = match (am, name) {
+            (VectorAm::Hnsw, "m") => (2i64, 100i64),
+            (VectorAm::Hnsw, "ef_construction") => (4i64, 1000i64),
+            (VectorAm::Hnsw, "rerank_k_mult") => (1i64, 64i64),
+            (VectorAm::Hnsw, "node_cache_mb") => (1i64, 4096i64),
+            (VectorAm::Ivfflat, "lists") => (1i64, 32_768i64),
+            _ => return Err(errors::unrecognized_parameter(name)),
+        };
         seen.push(name);
         let v = value.unwrap_or("true");
         let n = i64::from(parse_reloption_int(v).ok_or_else(|| bad_value("integer", name, v))?);

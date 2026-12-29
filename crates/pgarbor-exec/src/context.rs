@@ -358,6 +358,22 @@ pub trait EngineServices {
     fn replication_slots(&self) -> Result<Vec<pgarbor_catalog::session::ReplicationSlotRow>> {
         Ok(Vec::new())
     }
+    /// Create a logical replication slot (`pg_create_logical_replication_slot`).
+    fn create_logical_replication_slot(
+        &self,
+        _req: &CreateLogicalSlotRequest<'_>,
+    ) -> Result<(String, u64)> {
+        Err(PgError::unimplemented("TYP-42", "pg_create_logical_replication_slot without a server"))
+    }
+    /// Drop a logical replication slot (`pg_drop_replication_slot`).
+    fn drop_replication_slot(
+        &self,
+        _name: &str,
+        _role_oid: Oid,
+        _is_superuser: bool,
+    ) -> Result<()> {
+        Err(PgError::unimplemented("TYP-42", "pg_drop_replication_slot without a server"))
+    }
     fn current_branch(&self) -> Result<Option<String>> {
         Ok(None)
     }
@@ -435,6 +451,19 @@ pub trait EngineServices {
     fn database_name(&self) -> String {
         "postgres".to_string()
     }
+}
+
+/// Arguments for [`EngineServices::create_logical_replication_slot`].
+#[derive(Clone, Copy, Debug)]
+pub struct CreateLogicalSlotRequest<'a> {
+    pub name: &'a str,
+    pub plugin: &'a str,
+    pub temporary: bool,
+    pub two_phase: bool,
+    pub failover: bool,
+    pub role_oid: Oid,
+    pub is_superuser: bool,
+    pub wal_level: &'a str,
 }
 
 /// An [`EngineServices`] with every default (unit tests).

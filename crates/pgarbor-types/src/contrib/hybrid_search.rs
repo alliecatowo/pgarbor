@@ -270,6 +270,58 @@ pub fn sq8_l2(a: &[u8], b: &[u8]) -> Result<f64> {
     if dist.is_finite() { Ok(dist) } else { Ok(0.0) }
 }
 
+/// Compute squared Euclidean (L2²) distance between two SQ8 vectors without heap allocation or `sqrt`.
+pub fn sq8_l2_sq(a: &[u8], b: &[u8]) -> Result<f64> {
+    let va = parse_sq8(a)?;
+    let vb = parse_sq8(b)?;
+    if va.dim != vb.dim {
+        return Err(PgError::new(
+            SqlState::DATA_EXCEPTION,
+            format!("different SQ8 vector dimensions {} and {}", va.dim, vb.dim),
+        ));
+    }
+    if va.dim == 0 {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "SQ8 vector must have at least 1 dimension",
+        ));
+    }
+    let mut sum = 0.0f64;
+    for (&qa, &qb) in va.data.iter().zip(vb.data.iter()) {
+        let xa = va.min + f64::from(qa) * va.scale;
+        let xb = vb.min + f64::from(qb) * vb.scale;
+        let d = xa - xb;
+        sum += d * d;
+    }
+    if sum.is_finite() { Ok(sum) } else { Ok(0.0) }
+}
+
+/// Compute negative inner product (`-dot(a, b)`, matching pgvector `<#>`) between two SQ8 vectors
+/// without heap allocation.
+pub fn sq8_ip(a: &[u8], b: &[u8]) -> Result<f64> {
+    let va = parse_sq8(a)?;
+    let vb = parse_sq8(b)?;
+    if va.dim != vb.dim {
+        return Err(PgError::new(
+            SqlState::DATA_EXCEPTION,
+            format!("different SQ8 vector dimensions {} and {}", va.dim, vb.dim),
+        ));
+    }
+    if va.dim == 0 {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "SQ8 vector must have at least 1 dimension",
+        ));
+    }
+    let mut dot = 0.0f64;
+    for (&qa, &qb) in va.data.iter().zip(vb.data.iter()) {
+        let xa = va.min + f64::from(qa) * va.scale;
+        let xb = vb.min + f64::from(qb) * vb.scale;
+        dot += xa * xb;
+    }
+    if dot.is_finite() { Ok(-dot) } else { Ok(0.0) }
+}
+
 /// Compute cosine distance (`1.0 - cosine_similarity`, clamped to `[0.0, 2.0]`) between two SQ8
 /// vectors without heap allocation. Returns `1.0` when either vector has zero norm.
 pub fn sq8_cosine(a: &[u8], b: &[u8]) -> Result<f64> {
