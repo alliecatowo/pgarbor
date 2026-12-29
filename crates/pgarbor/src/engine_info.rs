@@ -677,6 +677,9 @@ impl EngineServices for SessionServices<'_> {
         listen.queue_op(crate::notify::ListenOp::Listen(channel.to_string()));
         Ok(())
     }
+    fn load_library(&self, guc: &dyn pgarbor_exec::GucAccess, file: &str, is_superuser: bool) -> Result<Vec<PgError>> {
+        crate::session_load::load_library(guc, is_superuser, file)
+    }
     fn unlisten(&self, channel: Option<&str>) -> Result<()> {
         let op = match channel {
             Some(c) => crate::notify::ListenOp::Unlisten(c.to_string()),

@@ -553,9 +553,14 @@ fn class_row(snap: &CatalogSnapshot, ctx: &ScanContext, entry: &ClassEntry<'_>, 
     let cols = match *entry {
         ClassEntry::System(r) => {
             let mut c = system_class_cols(r);
-            // A superuser's UPDATE of the size.
+            // A superuser's UPDATE of the size, or pg_restore_relation_stats on a system index.
             if let Some(stats) = snap.relation_stats(r.oid) {
                 (c.relpages, c.reltuples, c.relallvisible) = (stats.pages, stats.tuples, stats.all_visible);
+            } else if r.kind == b'i'
+                && let Some(ix) = crate::system_objects::index(r.oid)
+                && let Some(stats) = snap.relation_stats(ix.table).and_then(|t| t.index(r.oid))
+            {
+                (c.relpages, c.reltuples) = (stats.pages, stats.tuples);
             }
             if c.relfrozenxid != 0 {
                 c.relfrozenxid = oid_of(snap.catalog_relfrozenxid(ctx.env.database(), ctx.session.oldest_xid()));

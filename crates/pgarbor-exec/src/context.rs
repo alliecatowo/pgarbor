@@ -468,6 +468,10 @@ pub trait EngineServices {
     fn listen(&self, _channel: &str) -> Result<()> {
         Ok(())
     }
+    /// Load a built-in library inside SPI (`LOAD 'name'`), returning any warnings raised.
+    fn load_library(&self, _guc: &dyn GucAccess, _file: &str, _is_superuser: bool) -> Result<Vec<PgError>> {
+        Err(PgError::internal("LOAD requires a session"))
+    }
     /// `UNLISTEN channel` / `UNLISTEN *` (`None`) inside SPI: queue until the transaction commits.
     fn unlisten(&self, _channel: Option<&str>) -> Result<()> {
         Ok(())
