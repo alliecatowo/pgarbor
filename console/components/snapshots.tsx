@@ -25,6 +25,7 @@ export default function Snapshots({
   disabled,
   inTransaction,
   cloud = false,
+  preventSnapshot = false,
   save,
   restore,
 }: {
@@ -33,6 +34,7 @@ export default function Snapshots({
   disabled: boolean;
   inTransaction: boolean;
   cloud?: boolean;
+  preventSnapshot?: boolean;
   save: (label: string) => void;
   restore: (point: Point, name: string) => void;
 }) {
@@ -69,7 +71,7 @@ export default function Snapshots({
           </p>
         </div>
         <Button
-          disabled={disabled}
+          disabled={disabled || preventSnapshot}
           onClick={() => {
             rename("");
             open("save");

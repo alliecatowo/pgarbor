@@ -344,3 +344,13 @@ Prometheus reports `pgarbor_cloud_backup_configured`, `pgarbor_cloud_backup_stal
 ### Vercel SQL workload identity
 
 Apply migration 0024 before the gateway rollout. Vercel grants share the existing app authorization, revision, expiry and quota checks. A non-hash digest prevents static tokens from matching a federated row. The unverified JWT audience is only a database lookup hint. The verifier chooses the team JWKS using the stored slug, then requires an exact issuer, audience, subject, stable team and project IDs, environment and deployment policy. No JWT is stored. Run `mise exec -- node console/scripts/sql-token-check.mjs` and `mise run cloud-recovery http://localhost:8149 --app` against the local site. The latter may wait one minute for the credential creation limit. See [deployment setup](https://pgarbor.vercel.app/docs/platform/#connect-vercel-without-a-stored-token).
+
+### Owner-only branch saves
+
+Apply migration 0032 before deploying the gateway, then deploy the console. The
+gateway checks the destination branch at admission and again at commit. The
+policy follows names across image replacements and disappears on project deletion.
+The security log records each rule change by short ID. Readers can still copy data.
+Before rolling back to a gateway without enforcement, revoke team editors and
+pause integrations for protected projects. Keep the migration and leave writes
+disabled until a gateway enforcing the rules is serving all requests.

@@ -3,6 +3,7 @@
 import { useState, useMemo } from "react";
 import { ArrowLeft, Cloud, GitBranch, Plus, Play, Save } from "lucide-react";
 import dynamic from "next/dynamic";
+import { BranchProtection, type Protection } from "./branch-protection";
 import { PreviewPlan } from "./preview-plan";
 import { ReviewDecision, type Review } from "./preview-reviews";
 import { previewOrigin, previewLabel, type Preview } from "./cloud-previews";
@@ -28,6 +29,7 @@ const RecoverRows = dynamic(() => import("./recover-rows"));
 const noSchema: Record<string, string[]> = {};
 const Editor = dynamic(() => import("./editor"), { ssr: false });
 type State = {
+  protections?: Protection[];
   catalog?: Catalog;
   revision: number;
   remaining: number;
@@ -84,6 +86,10 @@ export async function execute(
     throw Error(
       "Preview changed or expired. Copy your SQL and reopen Database previews.",
     );
+  if (editor && response.status === 423)
+    throw Error(
+      "Only the owner can save to this branch. Load schema to refresh protection or create a new branch.",
+    );
   if (editor && response.status === 403)
     throw Error("Editing access ended. Copy your SQL before leaving.");
   if (editor && response.status === 409)
@@ -139,6 +145,9 @@ export default function CloudSql({
   const workspace = useQueryTabs(initialBranch);
   const { current, update, invalidateOthers } = workspace;
   const { branch, text, sample, status, results, index, error } = current;
+  const protectedBranch =
+    state.protections?.some((r) => r.branch === branch) ?? false;
+  const locked = !!shared && protectedBranch;
   const catalog = state.catalog?.branch === branch ? state.catalog : undefined;
   const schema = useMemo(() => completions(catalog), [catalog]);
   const [creating, open] = useState(false);
@@ -203,6 +212,7 @@ export default function CloudSql({
       setState({
         ...state,
         remaining: data.remaining,
+        protections: data.protections ?? state.protections,
         catalog:
           data.catalog ??
           (data.revision !== undefined && data.revision !== state.revision
@@ -296,11 +306,27 @@ export default function CloudSql({
               {state.directory.map((b) => (
                 <option key={b.name} value={b.name}>
                   {b.name}
+                  {state.protections?.some((rule) => rule.branch === b.name)
+                    ? " · Protected"
+                    : ""}
                   {b.from ? " · from " + b.from : ""}
                 </option>
               ))}
             </select>
           </label>
+          {!preview && !shared && state.protections && (
+            <BranchProtection
+              owner={owner}
+              branch={branch}
+              revision={state.revision}
+              branches={state.branches}
+              rules={state.protections}
+              busy={busy}
+              update={(protections) =>
+                setState((current) => ({ ...current, protections }))
+              }
+            />
+          )}
           {state.directory.length > 1 && (
             <CloudCompare
               key={branch + ":" + state.revision}
@@ -444,6 +470,14 @@ export default function CloudSql({
             discarded.
           </div>
         )}
+        {protectedBranch && (
+          <div className="rounded-lg border border-sky-200 bg-sky-50 p-3 text-sm break-all">
+            <strong>Owner-only saves · {branch}</strong>{" "}
+            {locked
+              ? "Run discards writes. Create a new branch to save changes."
+              : "You can save here. Apps and team editors cannot."}
+          </div>
+        )}
         {shared && !review && (
           <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm break-all">
             <b>Team editor · {shared.team}</b> · {shared.owner} owns this
@@ -563,7 +597,7 @@ export default function CloudSql({
                 </Button>
                 {!review && (
                   <Button
-                    disabled={busy || !text.trim()}
+                    disabled={busy || locked || !text.trim()}
                     onClick={() => void run(text, true)}
                   >
                     <Save />
@@ -633,6 +667,7 @@ export default function CloudSql({
         ) : (
           <div className="min-w-0">
             <Snapshots
+              preventSnapshot={locked}
               cloud
               branches={state.directory}
               active={branch}

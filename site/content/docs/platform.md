@@ -96,9 +96,23 @@ An account can belong to several teams. Removing someone inside one team leaves 
 
 This action leaves the account, other organizations, downloaded copies and completed changes intact. A new invitation can grant membership again.
 
+### Protect a branch from app and team saves
+
+Keep `main` in the owner’s hands while teammates and services develop on their own branches.
+
+1. In **Projects → Cloud SQL**, open **Branch protection** and select the branch.
+2. Confirm your owner password and choose **Protect branch**. You can protect up to 32 names per project.
+3. Editors can use **Run** to try a query, or **New branch** to fork the data and save changes there. **Load schema** refreshes the rules in an open tab.
+
+Protection blocks saved SQL and new snapshots by team editors, project app tokens and Vercel workloads, including existing grants. A denied save returns HTTP 423 for editors or 403 for apps before consuming a query. A rule added during execution can cause a 409 conflict. Check the rules before retrying.
+
+Everyone with read access can still read and copy data. Owners can save, replace or restore the entire file. The rules follow branch names through these operations. Independent database previews have separate access controls.
+
+To allow saves again, choose **Remove protection** and confirm your password. Check existing grants first. They regain their previous write access immediately.
+
 ### Edit a shared project in Cloud SQL
 
-For a working session, the owner can grant an accepted teammate **editor** access. Use disposable data. Editors can read and change every branch and snapshot, including future saves and changes that feed connected GitHub Actions checks. They can copy query results. Only the owner can manage access, connect workflows, restore whole files or delete the project.
+For a working session, the owner can grant an accepted teammate **editor** access. Use disposable data. Editors can read all branches and snapshots and save to unprotected branches, including future saves and changes that feed connected GitHub Actions checks. They can copy query results. Only the owner can manage access, connect workflows, restore whole files or delete the project.
 
 1. The owner opens **Organizations & teams → Manage**. Under the teammate, choose **Share**, enter your password, select **Grant editor access** and confirm. Stop any existing review for that person first, even if it belongs to another team.
 2. The editor opens **Join & review**, refreshes teams and selects **Open shared Cloud SQL**. Check the owner label, then create a branch before testing changes. An editor can work without a personal project.

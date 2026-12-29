@@ -19,6 +19,7 @@ import { plan } from "./plans.mjs";
 import { backupPreview, previews, sweep } from "./previews.mjs";
 import { manageMetrics, scrape } from "./metrics.mjs";
 import { savedQueries } from "./saved-queries.mjs";
+import { protection } from "./protection.mjs";
 import { teams } from "./teams.mjs";
 import { configured, loginOptions, login } from "./login.mjs";
 import { appQuery, manageTokens } from "./tokens.mjs";
@@ -276,6 +277,8 @@ async function handle(request, env, attribute, ctx) {
     });
   }
   if (headers.get("x-workspace-owner") !== owner) return reject(409);
+  if (path === "/branch-protection")
+    return protection(request, env, auth, session);
   if (path === "/saved-queries") return savedQueries(request, env.DB, owner);
   if (path === "/integrations")
     return integrations(request, env, auth, session);
