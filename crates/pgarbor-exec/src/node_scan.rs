@@ -1300,21 +1300,18 @@ impl IndexScanSource {
                 continue;
             }
             if self.backward && ex.cx.stmt.view.is_some() {
-                // Read-view scans lack `ExecTxn::view_scan_rev_vec`: collect forward, keep posting
-                // runs in ascending row order, then reverse into emission order.
+                // Collect forward once (`view_scan_rev_vec` re-scans full range per call), then reverse.
                 loop {
+                    ex.check_interrupts()?;
                     let pages = crate::stat_counts::mark_pages();
                     let batch = self.fetch_batch(ex, SCAN_BATCH)?;
                     pages.count(&self.reads, Some(&self.td));
                     let short = batch.len() < SCAN_BATCH;
-                    if let Some(last) = batch.last() {
-                        self.after = Some(last.0.clone());
-                    }
+                    if let Some(last) = batch.last() { self.after = Some(last.0.clone()); }
                     self.buf.extend(batch);
-                    if short {
-                        break;
-                    }
+                    if short { break; }
                 }
+                ex.check_interrupts()?;
                 self.cur_done = true;
                 let entries = self.buf.make_contiguous();
                 ascending_postings(entries);

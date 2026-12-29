@@ -87,10 +87,25 @@ fn say(text: impl Into<String>) -> Result<CallOutput> {
     Ok(CallOutput::Scalar(Datum::Text(text.into().into())))
 }
 
-/// The rows of the other server as the column definition list of the call types them.
-/// [`typed_rows`] with the styles of the server the values come from (PG `applyRemoteGucs`).
-fn typed_rows(cx: &mut ExecContext, outcome: Outcome, styles: &[(String, String)]) -> Result<Vec<Datum>> {
-    let mine = (cx.se.io.date_order, cx.se.io.interval_style);
+/// Restore `DateOrder` / `IntervalStyle` even if decoding errors or panics.
+struct RestoreIoStyles<'a, 'c> {
+    cx: &'a mut ExecContext<'c>,
+    saved: (DateOrder, IntervalStyle),
+}
+
+impl Drop for RestoreIoStyles<'_, '_> {
+    fn drop(&mut self) {
+        (self.cx.se.io.date_order, self.cx.se.io.interval_style) = self.saved;
+    }
+}
+
+/// Apply remote `DateStyle` / `IntervalStyle` for the duration of `f` (PG `applyRemoteGucs`).
+pub(super) fn with_remote_styles<'c, T>(
+    cx: &mut ExecContext<'c>,
+    styles: &[(String, String)],
+    f: impl FnOnce(&mut ExecContext<'c>) -> Result<T>,
+) -> Result<T> {
+    let saved = (cx.se.io.date_order, cx.se.io.interval_style);
     for (name, value) in styles {
         if name == "DateStyle" {
             cx.se.io.date_order = match value.rsplit(", ").next() {
@@ -98,7 +113,7 @@ fn typed_rows(cx: &mut ExecContext, outcome: Outcome, styles: &[(String, String)
                 Some("YMD") => DateOrder::Ymd,
                 _ => DateOrder::Mdy,
             };
-        } else {
+        } else if name == "IntervalStyle" {
             cx.se.io.interval_style = match value.as_str() {
                 "sql_standard" => IntervalStyle::SqlStandard,
                 "iso_8601" => IntervalStyle::Iso8601,
@@ -107,9 +122,14 @@ fn typed_rows(cx: &mut ExecContext, outcome: Outcome, styles: &[(String, String)
             };
         }
     }
-    let rows = convert(cx, outcome);
-    (cx.se.io.date_order, cx.se.io.interval_style) = mine;
-    rows
+    let guard = RestoreIoStyles { cx, saved };
+    f(guard.cx)
+}
+
+/// The rows of the other server as the column definition list of the call types them.
+/// [`typed_rows`] with the styles of the server the values come from (PG `applyRemoteGucs`).
+fn typed_rows(cx: &mut ExecContext, outcome: Outcome, styles: &[(String, String)]) -> Result<Vec<Datum>> {
+    with_remote_styles(cx, styles, |cx| convert(cx, outcome))
 }
 
 fn convert(cx: &mut ExecContext, outcome: Outcome) -> Result<Vec<Datum>> {
@@ -295,25 +315,34 @@ fn run(cx: &mut ExecContext, links: &mut Links, symbol: &str, args: &[Datum]) ->
                 _ => (None, 0),
             };
             let (cursor, sql, fail) = (text(args, at)?, text(args, at + 1)?, flag(args, at + 2));
+            let stmt = declare_cursor_sql(cursor, sql)?;
             let link = take_link(links, name)?;
             let check = || cx.check_interrupts();
-            if link.conn.txn_status == b'I' {
+            let started_txn = if link.conn.txn_status == b'I' {
                 if let Outcome::Failed(_) = link.conn.execute("BEGIN", &check)? {
                     return Err(PgError::internal("begin error"));
                 }
                 link.own_transaction = true;
                 link.cursors = 0;
-            }
-            if link.own_transaction {
-                link.cursors += 1;
-            }
-            let stmt = declare_cursor_sql(cursor, sql)?;
+                true
+            } else {
+                false
+            };
             match link.conn.execute(&stmt, &check)? {
                 Outcome::Failed(r) => {
+                    if started_txn && link.cursors == 0 {
+                        link.own_transaction = false;
+                        let _ = link.conn.execute("ROLLBACK", &|| Ok(()));
+                    }
                     remote_error(cx, &r, fail, name, &format!("while opening cursor \"{cursor}\""))?;
                     say("ERROR")
                 }
-                _ => say("OK"),
+                _ => {
+                    if link.own_transaction {
+                        link.cursors = link.cursors.saturating_add(1);
+                    }
+                    say("OK")
+                }
             }
         }
         "dblink_close" => {
@@ -401,6 +430,55 @@ fn run(cx: &mut ExecContext, links: &mut Links, symbol: &str, args: &[Datum]) ->
     }
 }
 
+type ClientSlot = std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>>;
+
+/// Restores session connection state on normal exit, or clears poisoned state on unwind/panic.
+struct LinksGuard<'a> {
+    slot: &'a ClientSlot,
+    links: Option<Box<Links>>,
+}
+
+impl Drop for LinksGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let taken = self.links.take();
+        if std::thread::panicking() {
+            // Never leave `InUse` or a mid-protocol connection behind after a panic.
+            *state = None;
+            drop(taken);
+        } else {
+            *state = taken.map(|l| l as Box<dyn std::any::Any + Send>);
+        }
+    }
+}
+
+fn with_session_links<T>(
+    slot: &ClientSlot,
+    in_use_label: impl FnOnce() -> String,
+    f: impl FnOnce(&mut Links) -> Result<T>,
+) -> Result<T> {
+    // The connections are taken out while one is used, so that waiting holds no lock. What runs inside a
+    // call (the input function of a column's domain) finds a mark in their place (PG `remoteConn->busy`).
+    let held = {
+        let mut state = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.replace(Box::new(InUse))
+    };
+    let links = match held.map(|h| h.downcast::<Links>()) {
+        None => Box::default(),
+        Some(Ok(links)) => links,
+        Some(Err(other)) => {
+            let mut state = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            *state = Some(other);
+            return Err(PgError::new(SqlState(*b"55006"), format!("{} is already in use", in_use_label())));
+        }
+    };
+    let mut guard = LinksGuard { slot, links: Some(links) };
+    let Some(links_ref) = guard.links.as_deref_mut() else {
+        return Err(PgError::internal("dblink links guard lost state"));
+    };
+    f(links_ref)
+}
+
 /// Run the function `symbol` of dblink.
 pub(crate) fn call(cx: &mut ExecContext, symbol: &str, args: &[Datum]) -> Result<CallOutput> {
     super::require_host()?;
@@ -409,26 +487,18 @@ pub(crate) fn call(cx: &mut ExecContext, symbol: &str, args: &[Datum]) -> Result
     }
     let session = cx.txn.parallel_reader().map(|t| std::sync::Arc::clone(t.session()));
     let session = session.ok_or_else(|| PgError::unimplemented(super::LEASE, "dblink without a session"))?;
-    // The connections are taken out while one is used, so that waiting holds no lock. What runs inside a
-    // call (the input function of a column's domain) finds a mark in their place (PG `remoteConn->busy`).
-    let lock = || session.client_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let held = lock().replace(Box::new(InUse));
-    let mut links = match held.map(|h| h.downcast::<Links>()) {
-        None => Box::default(),
-        Some(Ok(links)) => links,
-        Some(Err(_)) => {
+    with_session_links(
+        &session.client_state,
+        || {
             let name = match (symbol, args) {
                 ("dblink_connect", [_]) => None,
                 (_, [first, ..]) => first.as_str(),
                 _ => None,
             };
-            let what = name.map_or_else(|| "connection".to_string(), |n| format!("connection \"{n}\""));
-            return Err(PgError::new(SqlState(*b"55006"), format!("{what} is already in use")));
-        }
-    };
-    let out = run(cx, &mut links, symbol, args);
-    *lock() = Some(links);
-    out
+            name.map_or_else(|| "connection".to_string(), |n| format!("connection \"{n}\""))
+        },
+        |links| run(cx, links, symbol, args),
+    )
 }
 
 #[cfg(test)]
@@ -459,5 +529,32 @@ mod tests {
             close_cursor_sql("a\"b").unwrap(),
             "CLOSE \"a\"\"b\""
         );
+    }
+
+    #[test]
+    fn links_guard_clears_poisoned_state_on_panic_and_preserves_reentrancy_error() {
+        let slot: ClientSlot = std::sync::Mutex::new(None);
+
+        // Normal return restores Links so subsequent calls see it.
+        with_session_links(&slot, || "connection".into(), |_links| Ok(())).unwrap();
+        assert!(slot.lock().unwrap().as_ref().is_some_and(|s| s.is::<Links>()));
+
+        // Re-entrant call sees `InUse` and returns 55006 without clearing the outer marker.
+        let err = with_session_links(&slot, || "connection \"c\"".into(), |_links| {
+            with_session_links(&slot, || "connection \"c\"".into(), |_| Ok(()))
+        })
+        .unwrap_err();
+        assert_eq!(err.sqlstate, SqlState(*b"55006"));
+        assert!(slot.lock().unwrap().as_ref().is_some_and(|s| s.is::<Links>()));
+
+        // Panic mid-command clears `InUse` / poisoned Links so future calls recover cleanly.
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = with_session_links(&slot, || "connection".into(), |_links| -> Result<()> {
+                panic!("boom mid-command");
+            });
+        }));
+        assert!(caught.is_err());
+        assert!(slot.lock().unwrap().is_none());
+        with_session_links(&slot, || "connection".into(), |_links| Ok(())).unwrap();
     }
 }

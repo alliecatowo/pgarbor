@@ -16,7 +16,8 @@ use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
 use pgarbor_types::text::format::{quote_identifier, quote_literal};
 use pgarbor_types::{oids, Datum, TypeId};
 
-use super::pq::{Outcome, Report};
+use super::dblink::with_remote_styles;
+use super::pq::{Conn, Outcome, Report};
 use super::{invalid_option, split_options, ForeignRows};
 use crate::context::ExecContext;
 use crate::eval_cast;
@@ -98,22 +99,13 @@ pub fn validate(cx: &mut ExecContext, options: &[String], catalog: Oid) -> Resul
             return Err(invalid_option(name, &valid));
         }
         match name {
-            "use_remote_estimate"
-            | "updatable"
-            | "truncatable"
-            | "async_capable"
-            | "parallel_commit"
-            | "parallel_abort"
-            | "keep_connections"
-            | "use_scram_passthrough" => {
+            "use_remote_estimate" | "updatable" | "truncatable" | "async_capable" | "parallel_commit"
+            | "parallel_abort" | "keep_connections" | "use_scram_passthrough" => {
                 parse_bool_option(name, value)?;
             }
             "fdw_startup_cost" | "fdw_tuple_cost" => {
                 let real_val = value.trim().parse::<f64>().map_err(|_| {
-                    PgError::new(
-                        SqlState::INVALID_PARAMETER_VALUE,
-                        format!("invalid value for floating point option \"{name}\": {value}"),
-                    )
+                    PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid value for floating point option \"{name}\": {value}"))
                 })?;
                 if real_val.is_nan() || real_val < 0.0 {
                     return Err(PgError::new(
@@ -122,53 +114,31 @@ pub fn validate(cx: &mut ExecContext, options: &[String], catalog: Oid) -> Resul
                     ));
                 }
             }
-            "extensions" => {
-                extract_extension_list(cx, value, true)?;
-            }
+            "extensions" => { extract_extension_list(cx, value, true)?; }
             "fetch_size" | "batch_size" => {
                 let int_val = value.trim().parse::<i32>().map_err(|_| {
-                    PgError::new(
-                        SqlState::INVALID_PARAMETER_VALUE,
-                        format!("invalid value for integer option \"{name}\": {value}"),
-                    )
+                    PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid value for integer option \"{name}\": {value}"))
                 })?;
                 if int_val <= 0 {
-                    return Err(PgError::new(
-                        SqlState::INVALID_PARAMETER_VALUE,
-                        format!("\"{name}\" must be an integer value greater than zero"),
-                    ));
+                    return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("\"{name}\" must be an integer value greater than zero")));
                 }
             }
             "password_required" => {
-                let pw_required = parse_bool_option(name, value)?;
-                if !pw_required && !is_superuser(cx)? {
-                    return Err(PgError::new(
-                        SqlState::INSUFFICIENT_PRIVILEGE,
-                        "password_required=false is superuser-only",
-                    )
-                    .with_hint(
+                if !parse_bool_option(name, value)? && !is_superuser(cx)? {
+                    return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "password_required=false is superuser-only").with_hint(
                         "User mappings with the password_required option set to false may only be created or modified by the superuser.",
                     ));
                 }
             }
             "sslcert" | "sslkey" => {
                 if catalog == USER_MAPPING && !is_superuser(cx)? {
-                    return Err(PgError::new(
-                        SqlState::INSUFFICIENT_PRIVILEGE,
-                        "sslcert and sslkey are superuser-only",
-                    )
-                    .with_hint(
+                    return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "sslcert and sslkey are superuser-only").with_hint(
                         "User mappings with the sslcert or sslkey options set may only be created or modified by the superuser.",
                     ));
                 }
             }
-            "analyze_sampling" => {
-                if !ANALYZE_SAMPLING_VALUES.contains(&value) {
-                    return Err(PgError::new(
-                        SqlState::INVALID_PARAMETER_VALUE,
-                        format!("invalid value for string option \"{name}\": {value}"),
-                    ));
-                }
+            "analyze_sampling" if !ANALYZE_SAMPLING_VALUES.contains(&value) => {
+                return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid value for string option \"{name}\": {value}")));
             }
             _ => {}
         }
@@ -278,9 +248,24 @@ pub fn table_info(cx: &ExecContext, table: Oid) -> Result<RemoteTableInfo> {
     })
 }
 
+/// Default cursor batch size when `fetch_size` is unset (PG `postgres_fdw.h`).
+const DEFAULT_FETCH_SIZE: usize = 100;
+
 /// Operators safe to push down to a remote PostgreSQL server (`shippable.c` basics).
-fn is_shippable_op(name: &str) -> bool {
-    matches!(name, "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=")
+///
+/// Only built-in `pg_catalog` comparison operators with default (or unset) collation are shipped:
+/// custom operators or non-default collations could produce different results on the remote server.
+fn is_shippable_op_ref(op: &pgarbor_sql::ir::OpRef) -> bool {
+    if op.op >= pgarbor_common::FIRST_NORMAL_OID {
+        return false;
+    }
+    if op.collation != 0 && op.collation != oids::DEFAULT_COLLATION {
+        return false;
+    }
+    let Some(b) = pgarbor_types::catalog_data::builtin_operator(op.op) else {
+        return false;
+    };
+    b.name == op.name && b.proc == op.proc && matches!(b.name, "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=")
 }
 
 /// PG `is_foreign_expr` (`deparse.c` basics): true when `expr` can be deparsed and pushed down.
@@ -294,9 +279,7 @@ pub fn is_foreign_expr(info: &RemoteTableInfo, expr: &BoundExpr) -> bool {
         ExprKind::NullTest(nt) => is_foreign_expr(info, &nt.arg),
         ExprKind::Bool(be) => be.args.iter().all(|a| is_foreign_expr(info, a)),
         ExprKind::Op(op) => {
-            op.args.len() == 2
-                && is_shippable_op(&op.op.name)
-                && op.args.iter().all(|a| is_foreign_expr(info, a))
+            op.args.len() == 2 && is_shippable_op_ref(&op.op) && op.args.iter().all(|a| is_foreign_expr(info, a))
         }
         _ => false,
     }
@@ -366,7 +349,7 @@ pub fn deparse_expr(info: &RemoteTableInfo, expr: &BoundExpr) -> Result<Option<S
                 format!("({})", parts.join(sep))
             }
         },
-        ExprKind::Op(op) if op.args.len() == 2 && is_shippable_op(&op.op.name) => {
+        ExprKind::Op(op) if op.args.len() == 2 && is_shippable_op_ref(&op.op) => {
             let Some(lhs) = deparse_expr(info, &op.args[0])? else {
                 return Ok(None);
             };
@@ -494,11 +477,76 @@ fn remote_error(report: &Report, server_name: &str) -> PgError {
     error.with_context_line(format!("remote SQL command on foreign server \"{server_name}\""))
 }
 
+fn resolve_fetch_size(cx: &ExecContext, table: Oid) -> usize {
+    let snap = cx.se.env.snapshot();
+    let parse = |opts: &[(String, String)]| {
+        opts.iter().rfind(|(k, _)| k == "fetch_size").and_then(|(_, v)| v.trim().parse().ok()).filter(|&n| n > 0)
+    };
+    snap.relation(table)
+        .and_then(|r| r.foreign.as_ref())
+        .and_then(|f| parse(&f.options).or_else(|| snap.foreign_server(f.server).and_then(|s| parse(&s.options))))
+        .unwrap_or(DEFAULT_FETCH_SIZE)
+}
+
+fn rowtype_mismatch() -> PgError {
+    PgError::new(SqlState::DATATYPE_MISMATCH, "remote query result rowtype does not match the foreign table definition")
+}
+
+fn decode_remote_rows(
+    cx: &mut ExecContext,
+    width: usize,
+    live_cols: &[(usize, TypeId)],
+    remote_cols: usize,
+    remote_rows: Vec<Vec<Option<String>>>,
+    styles: &[(String, String)],
+) -> Result<Vec<Row>> {
+    if remote_cols != live_cols.len() {
+        return Err(rowtype_mismatch());
+    }
+    with_remote_styles(cx, styles, |cx| {
+        let (mut rt, mut out) = (Runtime::default(), Vec::with_capacity(remote_rows.len()));
+        let mut sub_ex = Executor::new(&mut rt, cx);
+        for rrow in remote_rows {
+            sub_ex.check_interrupts()?;
+            if rrow.len() != live_cols.len() {
+                return Err(rowtype_mismatch());
+            }
+            let mut row = vec![Datum::Null; width];
+            for (raw, &(idx, ty)) in rrow.iter().zip(live_cols) {
+                let val = match raw.as_deref() {
+                    Some(s) => pgarbor_types::io::input(&sub_ex.se().io_ctx(), ty, s)?,
+                    None => Datum::Null,
+                };
+                eval_cast::check_domain_input(&mut sub_ex, ty, &val).map_err(PgError::from)?;
+                if let Some(slot) = row.get_mut(idx) { *slot = val; }
+            }
+            out.push(row);
+        }
+        Ok(out)
+    })
+}
+
+fn finish_cursor(conn: &mut Conn, cursor: &str, own_txn: bool, rollback: bool) {
+    if rollback {
+        if own_txn { let _ = conn.execute("ROLLBACK", &|| Ok(())); }
+        return;
+    }
+    if let Ok(q) = quote_identifier(cursor) { let _ = conn.execute(&format!("CLOSE {q}"), &|| Ok(())); }
+    if own_txn { let _ = conn.execute("COMMIT", &|| Ok(())); }
+}
+
+enum ScanState {
+    Idle,
+    Open { conn: Conn, cursor: String, own_txn: bool, rows: std::vec::IntoIter<Row>, eof: bool },
+    Done,
+}
+
 /// Running scan state for a `postgres_fdw` foreign table (`postgres_fdw.c` `PgFdwScanState`).
 pub struct PgFdwRows {
     info: RemoteTableInfo,
     sql: String,
-    buffered: Option<std::vec::IntoIter<Row>>,
+    fetch_size: usize,
+    state: ScanState,
 }
 
 /// Begin a `postgres_fdw` scan with optional pushed-down WHERE SQL (`postgresBeginForeignScan`).
@@ -506,53 +554,90 @@ pub fn scan(cx: &ExecContext, table: Oid, pushed_where: Option<&str>) -> Result<
     super::require_host()?;
     let info = table_info(cx, table)?;
     let sql = deparse_select_stmt_for_rel(&info, pushed_where)?;
-    Ok(PgFdwRows { info, sql, buffered: None })
+    Ok(PgFdwRows { info, sql, fetch_size: resolve_fetch_size(cx, table), state: ScanState::Idle })
+}
+
+impl PgFdwRows {
+    fn finish_state(&mut self, next: ScanState, rollback: bool) {
+        if let ScanState::Open { mut conn, cursor, own_txn, .. } = std::mem::replace(&mut self.state, next) {
+            finish_cursor(&mut conn, &cursor, own_txn, rollback);
+        }
+    }
+
+    fn open_cursor(&mut self, cx: &mut ExecContext) -> Result<()> {
+        let mut conn = super::connect::open(cx, &self.info.server_name)?;
+        let own_txn = conn.txn_status == b'I';
+        if own_txn {
+            if let Outcome::Failed(r) = conn.execute("BEGIN", &|| cx.check_interrupts())? {
+                return Err(remote_error(&r, &self.info.server_name));
+            }
+        }
+        let cursor = "pgarbor_fdw_c1".to_string();
+        let declare = format!("DECLARE {} CURSOR FOR {}", quote_identifier(&cursor)?, self.sql);
+        if let Outcome::Failed(r) = conn.execute(&declare, &|| cx.check_interrupts())? {
+            finish_cursor(&mut conn, &cursor, own_txn, true);
+            return Err(remote_error(&r, &self.info.server_name));
+        }
+        self.state = ScanState::Open { conn, cursor, own_txn, rows: Vec::new().into_iter(), eof: false };
+        Ok(())
+    }
+
+    fn live_cols(&self) -> Vec<(usize, TypeId)> {
+        self.info.columns.iter().filter(|c| !c.4).map(|c| (c.1, c.3)).collect()
+    }
 }
 
 impl ForeignRows for PgFdwRows {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
-        if self.buffered.is_none() {
-            let mut conn = super::connect::open(ex.cx, &self.info.server_name)?;
-            let outcome = conn.execute(&self.sql, &|| ex.cx.check_interrupts())?;
-            let remote_rows = match outcome {
-                Outcome::Failed(r) => return Err(remote_error(&r, &self.info.server_name)),
-                Outcome::Command(_) => Vec::new(),
-                Outcome::Rows { rows, .. } => rows,
+        if matches!(self.state, ScanState::Done) { return Ok(None); }
+        if matches!(self.state, ScanState::Idle) { self.open_cursor(ex.cx)?; }
+        loop {
+            match &mut self.state {
+                ScanState::Open { rows, eof, .. } => {
+                    if let Some(row) = rows.next() { return Ok(Some(row)); }
+                    if *eof { break; }
+                }
+                _ => return Ok(None),
+            }
+            let (outcome, styles) = match &mut self.state {
+                ScanState::Open { conn, cursor, .. } => {
+                    let sql = format!("FETCH {} FROM {}", self.fetch_size, quote_identifier(cursor)?);
+                    (conn.execute(&sql, &|| ex.cx.check_interrupts()), conn.styles.clone())
+                }
+                _ => return Ok(None),
             };
-            let live_cols: Vec<(usize, TypeId)> = self
-                .info
-                .columns
-                .iter()
-                .filter(|(_, _, _, _, dropped)| !dropped)
-                .map(|(_, idx, _, ty, _)| (*idx, *ty))
-                .collect();
-            let width = self.info.columns.len();
-            let mut runtime = Runtime::default();
-            let mut sub_ex = Executor::new(&mut runtime, ex.cx);
-            let mut out = Vec::with_capacity(remote_rows.len());
-            for rrow in remote_rows {
-                sub_ex.check_interrupts()?;
-                let mut row = vec![Datum::Null; width];
-                for (pos, &(idx, ty)) in live_cols.iter().enumerate() {
-                    let val = match rrow.get(pos).and_then(Option::as_deref) {
-                        Some(s) => pgarbor_types::io::input(&sub_ex.se().io_ctx(), ty, s)?,
-                        None => Datum::Null,
-                    };
-                    eval_cast::check_domain_input(&mut sub_ex, ty, &val).map_err(PgError::from)?;
-                    if let Some(slot) = row.get_mut(idx) {
-                        *slot = val;
+            let outcome = outcome.inspect_err(|_| self.finish_state(ScanState::Done, true))?;
+            match outcome {
+                Outcome::Failed(r) => {
+                    self.finish_state(ScanState::Done, true);
+                    return Err(remote_error(&r, &self.info.server_name));
+                }
+                Outcome::Command(_) => break,
+                Outcome::Rows { columns, rows: rrows } => {
+                    let live = self.live_cols();
+                    let decoded = decode_remote_rows(ex.cx, self.info.columns.len(), &live, columns.len(), rrows, &styles)
+                        .inspect_err(|_| self.finish_state(ScanState::Done, true))?;
+                    let hit_eof = decoded.len() < self.fetch_size;
+                    if let ScanState::Open { rows, eof, .. } = &mut self.state {
+                        *rows = decoded.into_iter();
+                        *eof = hit_eof;
                     }
                 }
-                out.push(row);
             }
-            self.buffered = Some(out.into_iter());
         }
-        Ok(self.buffered.as_mut().and_then(Iterator::next))
+        self.finish_state(ScanState::Done, false);
+        Ok(None)
     }
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
-        self.buffered = None;
+        self.finish_state(ScanState::Idle, false);
         Ok(())
+    }
+}
+
+impl Drop for PgFdwRows {
+    fn drop(&mut self) {
+        self.finish_state(ScanState::Done, false);
     }
 }
 
@@ -629,24 +714,12 @@ mod tests {
     fn deparse_select_and_pushdown() {
         let info = sample_info();
         let col_id = BoundExpr::new(
-            ExprKind::Column(ColumnRef {
-                rt_index: 1,
-                attnum: 1,
-                levels_up: 0,
-                pos: 0,
-            }),
+            ExprKind::Column(ColumnRef { rt_index: 1, attnum: 1, levels_up: 0, pos: 0 }),
             TypeId::of(oids::INT4),
         );
         let eq = BoundExpr::new(
             ExprKind::Op(Box::new(OpExpr {
-                op: OpRef {
-                    op: 96,
-                    proc: 65,
-                    name: "=".into(),
-                    volatility: Volatility::Immutable,
-                    strict: true,
-                    collation: 0,
-                },
+                op: OpRef { op: 96, proc: 65, name: "=".into(), volatility: Volatility::Immutable, strict: true, collation: 0 },
                 args: vec![col_id.clone(), BoundExpr::constant(Datum::Int4(42), TypeId::of(oids::INT4))],
             })),
             TypeId::of(oids::BOOL),
@@ -662,9 +735,52 @@ mod tests {
         let (pushed, residual) = split_filter(&info, Some(&both)).expect("split");
         assert!(residual.is_none());
         let select = deparse_select_stmt_for_rel(&info, pushed.as_deref()).expect("select");
-        assert_eq!(
-            select,
-            "SELECT id, name FROM public.remote_t WHERE (id = 42) AND (id IS NOT NULL)"
+        assert_eq!(select, "SELECT id, name FROM public.remote_t WHERE (id = 42) AND (id IS NOT NULL)");
+    }
+
+    #[test]
+    fn shippable_op_rejects_custom_and_non_default_collation() {
+        let info = sample_info();
+        let col = BoundExpr::new(
+            ExprKind::Column(ColumnRef { rt_index: 1, attnum: 1, levels_up: 0, pos: 0 }),
+            TypeId::of(oids::INT4),
         );
+        let mk_op = |op: Oid, proc: Oid, name: &str, collation: Oid| {
+            BoundExpr::new(
+                ExprKind::Op(Box::new(OpExpr {
+                    op: OpRef { op, proc, name: name.into(), volatility: Volatility::Immutable, strict: true, collation },
+                    args: vec![col.clone(), BoundExpr::constant(Datum::Int4(1), TypeId::of(oids::INT4))],
+                })),
+                TypeId::of(oids::BOOL),
+            )
+        };
+        assert!(is_foreign_expr(&info, &mk_op(96, 65, "=", 0)));
+        assert!(is_foreign_expr(&info, &mk_op(96, 65, "=", oids::DEFAULT_COLLATION)));
+        assert!(!is_foreign_expr(&info, &mk_op(pgarbor_common::FIRST_NORMAL_OID, 65, "=", 0)));
+        assert!(!is_foreign_expr(&info, &mk_op(96, 99999, "=", 0)));
+        assert!(!is_foreign_expr(&info, &mk_op(96, 65, "=", 950)));
+    }
+
+    #[test]
+    fn decode_remote_rows_checks_width_and_applies_remote_styles() {
+        use crate::context::{NoGuc, NoServices, SessionEnv};
+        use crate::memtxn::MemTxn;
+        use pgarbor_types::context::{DateOrder, IoConfig};
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
+        let rng = std::cell::Cell::new(1u128);
+        let mut io = IoConfig::default();
+        io.date_order = DateOrder::Mdy;
+        let se = SessionEnv::new(env, io, &NoGuc, &NoServices, &rng, 0, 0);
+        let mut txn = MemTxn::new();
+        let mut cx = ExecContext::new(&mut txn, se);
+        let live = [(0usize, TypeId::of(oids::DATE))];
+        let dmy = vec![("DateStyle".to_string(), "ISO, DMY".to_string())];
+        let rows = decode_remote_rows(&mut cx, 1, &live, 1, vec![vec![Some("15/03/2026".into())]], &dmy).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(cx.se.io.date_order, DateOrder::Mdy, "DateStyle must be restored after decoding");
+        let err = decode_remote_rows(&mut cx, 1, &live, 0, vec![], &dmy).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::DATATYPE_MISMATCH);
+        let err = decode_remote_rows(&mut cx, 1, &live, 1, vec![vec![]], &dmy).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::DATATYPE_MISMATCH);
     }
 }

@@ -15,6 +15,7 @@
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -266,6 +267,7 @@ typedef enum JsonKind {
     JSON_STRING = 3,
     JSON_ARRAY = 4,
     JSON_OBJECT = 5,
+    JSON_UINT = 6,
 } JsonKind;
 
 typedef struct JsonVal JsonVal;
@@ -279,6 +281,7 @@ struct JsonVal {
     JsonKind kind;
     bool bool_val;
     int64_t int_val;
+    uint64_t uint_val;
     char *str_val;
     JsonVal **items;
     size_t items_len;
@@ -484,24 +487,43 @@ static JsonVal *jp_parse_number(JsonParser *p) {
         }
     }
     size_t nlen = p->pos - start;
-    if (nlen == 0 || nlen > 32) {
+    /* INT64_MIN (-9223372036854775808) and UINT64_MAX (18446744073709551615) are both 20 bytes. */
+    if (nlen == 0 || nlen > 20) {
         return NULL;
     }
-    char buf[40];
+    char buf[24];
     memcpy(buf, p->src + start, nlen);
     buf[nlen] = '\0';
+    if (buf[0] == '-') {
+        errno = 0;
+        char *endptr = NULL;
+        long long parsed = strtoll(buf, &endptr, 10);
+        if (errno != 0 || endptr == buf || endptr != buf + nlen) {
+            return NULL;
+        }
+        JsonVal *v = (JsonVal *)calloc(1, sizeof(JsonVal));
+        if (v == NULL) {
+            return NULL;
+        }
+        v->kind = JSON_INT;
+        v->int_val = (int64_t)parsed;
+        return v;
+    }
+    if (buf[0] < '0' || buf[0] > '9') {
+        return NULL;
+    }
     errno = 0;
     char *endptr = NULL;
-    long long parsed = strtoll(buf, &endptr, 10);
-    if (errno != 0 || endptr != buf + nlen) {
+    unsigned long long parsed = strtoull(buf, &endptr, 10);
+    if (errno != 0 || endptr == buf || endptr != buf + nlen) {
         return NULL;
     }
     JsonVal *v = (JsonVal *)calloc(1, sizeof(JsonVal));
     if (v == NULL) {
         return NULL;
     }
-    v->kind = JSON_INT;
-    v->int_val = (int64_t)parsed;
+    v->kind = JSON_UINT;
+    v->uint_val = (uint64_t)parsed;
     return v;
 }
 
@@ -734,11 +756,18 @@ static const char *json_get_str(const JsonVal *obj, const char *key) {
 
 static bool json_get_u64(const JsonVal *obj, const char *key, uint64_t *out) {
     const JsonVal *v = json_get(obj, key);
-    if (v == NULL || v->kind != JSON_INT || v->int_val < 0) {
+    if (v == NULL) {
         return false;
     }
-    *out = (uint64_t)v->int_val;
-    return true;
+    if (v->kind == JSON_UINT) {
+        *out = v->uint_val;
+        return true;
+    }
+    if (v->kind == JSON_INT && v->int_val >= 0) {
+        *out = (uint64_t)v->int_val;
+        return true;
+    }
+    return false;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -773,6 +802,9 @@ static bool write_all(int fd, const void *buf, size_t n) {
             if (errno == EINTR) {
                 continue;
             }
+            return false;
+        }
+        if (w == 0) {
             return false;
         }
         sent += (size_t)w;
@@ -1530,6 +1562,14 @@ int main(int argc, char **argv) {
     if (sock_path == NULL || sock_path[0] == '\0') {
         fprintf(stderr, "usage: %s --socket <unix_path>\n", argv[0]);
         return 2;
+    }
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    if (sigaction(SIGPIPE, &sa, NULL) != 0) {
+        fprintf(stderr, "pgarbor-pg-host: sigaction(SIGPIPE) failed: %s\n", strerror(errno));
+        return 1;
     }
 
     g_sock_fd = connect_unix_socket(sock_path);
