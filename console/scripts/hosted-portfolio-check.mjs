@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { readFile, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -92,6 +92,164 @@ export async function checkHostedPortfolio(sample, files) {
     );
     await assert.rejects(run("verify"), /Baseline differs/);
     await writeFile(join(dir, "a1.csv"), files[0]);
+    const automatic = {
+      allocation_policy: "usage-v1",
+      accounts: await Promise.all(
+        accounts.map(async ({ evidence, usage }) => {
+          const { reference, report_id, plan, term, observed, cost_cents } =
+            JSON.parse(await readFile(join(dir, evidence), "utf8"));
+          return {
+            reference,
+            report_id,
+            plan,
+            term,
+            observed,
+            support_cents: cost_cents.support,
+            usage,
+          };
+        }),
+      ),
+    };
+    await put(automatic);
+    const equal = await run();
+    assert.equal(equal.sensitivity.additional_free_at_mean_cost, "0");
+    assert.equal(equal.sensitivity.conversions_at_fixed_cost.builder.month, 0);
+    const allFree = automatic.accounts.map((row) => ({
+      ...row,
+      plan: "free",
+      term: null,
+    }));
+    await put({ ...automatic, accounts: allFree });
+    const noRevenue = await run();
+    assert.equal(noRevenue.sensitivity.additional_free_at_mean_cost, null);
+    assert.deepEqual(noRevenue.sensitivity.conversions_at_fixed_cost, {
+      builder: { month: 3, year: 3 },
+      team: { month: 1, year: 2 },
+    });
+    assert.equal(noRevenue.meets_margin_targets, false);
+    await put({
+      ...automatic,
+      accounts: allFree,
+      cost_cents: { ...statement.cost_cents, shared: "5000" },
+    });
+    assert.equal(
+      (await run()).sensitivity.conversions_at_fixed_cost.team.month,
+      null,
+    );
+    await put(automatic);
+    assert.deepEqual(equal.base, result.base);
+    assert.deepEqual(equal.double_cost, result.double_cost);
+    assert.deepEqual(equal.cash, result.cash);
+    assert.deepEqual(equal.mix.free.cost_cents, sample.cost_cents);
+    assert.doesNotMatch(JSON.stringify(equal), /meter_|private-|\.csv/);
+    await assert.rejects(run("verify"), /Baseline differs/);
+    await put({ ...automatic, allocation_policy: "usage-v2" });
+    await assert.rejects(run(), /Unexpected/);
+    await put({
+      ...automatic,
+      accounts: [
+        {
+          ...automatic.accounts[0],
+          observed: { ...sample.observed, requests: "61" },
+        },
+      ],
+    });
+    await assert.rejects(run(), /request_variance/);
+    await put({
+      ...automatic,
+      cost_cents: { ...statement.cost_cents, support: "151" },
+    });
+    await assert.rejects(run(), /support/);
+    await put({
+      ...automatic,
+      cloudflare: { ...statement.cloudflare, applied_credit_cents: "334" },
+    });
+    await assert.rejects(run(), /Credit exceeds/);
+    await put({
+      ...automatic,
+      cost_cents: { ...statement.cost_cents, compute: "224" },
+    });
+    await assert.rejects(run(), /Cloudflare exceeds/);
+
+    // C uses twice the CPU, half the storage and no transfer. A and B tie.
+    const c = automatic.accounts[2];
+    c.observed = { ...c.observed, sql_cpu_ms: "620", response_bytes: "0" };
+    for (const file of c.usage) {
+      const path = join(dir, file);
+      await writeFile(
+        path,
+        (await readFile(path, "utf8"))
+          .replaceAll("24,1234,2000,2,10,12", "24,617,2000,2,20,22")
+          .replaceAll(",1,1,2,3,4,5", ",1,0,0,0,0,0"),
+      );
+    }
+    const uneven = {
+      ...automatic,
+      cost_cents: {
+        compute: "8",
+        storage: "5",
+        transfer: "3",
+        shared: "2",
+        support: "150",
+      },
+      cloudflare: {
+        cost_cents: { compute: "4", storage: "5", transfer: "1", shared: "0" },
+        applied_credit_cents: "10",
+      },
+    };
+    await put(uneven);
+    const output = join(dir, "weighted.json");
+    const weighted = await hostedPortfolio(manifest, "close", output, now);
+    assert.deepEqual(weighted.mix.free.cost_cents, {
+      compute: "4",
+      storage: "1",
+      transfer: "0",
+      shared: "0",
+      support: "50",
+    });
+    assert.equal(weighted.sensitivity.additional_free_at_mean_cost, "11");
+    assert.equal(weighted.mix.builder.cost_cents.transfer, "2");
+    assert.equal(weighted.mix.team.cost_cents.transfer, "1");
+    assert.equal(weighted.cash.cloudflare_net_cents, "0");
+    const snapshot = JSON.parse(await readFile(output, "utf8"));
+    assert.equal(snapshot.records[2].weights.storage, String(617 * 24 * 31));
+    assert.equal(snapshot.records[2].report.allocated_monthly_cost_cents, "55");
+    for (const row of snapshot.records) {
+      assert.equal(row.report.cash.cloudflare_net_cents, "0");
+      assert.equal(row.report.billable, false);
+      assert.ok(!("csv" in row));
+    }
+    await put({ ...uneven, accounts: [...automatic.accounts].reverse() });
+    await hostedPortfolio(manifest, "verify", output, now);
+    await put({ ...uneven, accounts: [c] });
+    await assert.rejects(run(), /No measured basis for transfer/);
+    await put({
+      ...uneven,
+      cloudflare: { ...uneven.cloudflare, applied_credit_cents: "0" },
+    });
+    const noCredit = await run();
+    assert.deepEqual(noCredit.base, weighted.base);
+    assert.deepEqual(noCredit.double_cost, weighted.double_cost);
+    assert.equal(
+      noCredit.cash.allocated_monthly_cost_after_credit_cents,
+      "168",
+    );
+    await put({
+      ...uneven,
+      cost_cents: { ...uneven.cost_cents, shared: "9007199254740994" },
+    });
+    assert.equal(
+      (await run()).allocated_monthly_cost_cents,
+      "9007199254741160",
+    );
+    for (const [index, file] of c.usage.entries())
+      await writeFile(
+        join(dir, file),
+        files[index].replaceAll(sample.report_id, c.report_id),
+      );
+    console.log(
+      "Measured allocations, exact cent ties, zero basis, independent support, free costs and credit separation passed",
+    );
     await put({ accounts: [accounts[0], accounts[0]] });
     await assert.rejects(run(), /Duplicate/);
     await put({

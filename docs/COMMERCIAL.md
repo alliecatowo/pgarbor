@@ -85,6 +85,12 @@ This sensitivity test assumes one monthly Builder, one annual Team, and $2.12 mo
 
 With two free accounts the base case passes, but the stress test fails. At this paid mix and paid-account cost, the free pair can consume at most $3.98 total per month. Measure the actual cost of inactive saves, preview churn and support before widening enrollment. Repeat with observed conversion and annual-plan uptake. No forecast here establishes realized profit.
 
+### Test the upgrade mix before expanding enrollment
+
+Run [usage-based allocation](../console/free/README.md#allocate-a-settled-statement-by-usage) on the settled study. Inspect gross costs by plan and the conversion counts for each subscription term. A portfolio can meet its targets while a high-usage segment loses money. Check that segment separately, including the cost of longer retention and support after upgrade.
+
+For an initial comparison, take three free accounts costing $2.12 each per month, with no other subscribers. At a fixed $6.36 monthly cost the two margin tests require three Builder upgrades on either term, one monthly Team upgrade or two annual Team upgrades. Each option is a separate scenario. The difference comes from the annual discount and payment frequency. The [operator test](../console/scripts/hosted-portfolio-check.mjs) checks these counts against the catalog. Replace the example with a closed study before deciding whether to widen enrollment.
+
 ## Launch gates in order
 
 1. **Internal rehearsal.** Run [the prototype](../cloud/README.md) with generated data. Record provisioning time, cancellation, expiry, export and actual allocated bytes. The local SQLite ledger is for experiments.

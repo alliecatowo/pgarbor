@@ -273,6 +273,44 @@ mise run hosted-portfolio "$month/statement.json" verify "$month/closed.json"
 
 All modes exit 1 on missing coverage, unexplained variance or settlement mismatch, and 2 on malformed input or file errors. Verification drift exits 1. The checks cannot establish whether the operator supplied every account or an authentic provider statement. Even a passing gate leaves zero due.
 
+#### Allocate a settled statement by usage
+
+Choose this method when you have one gross monthly statement for a cohort and independent account measurements. Keep the manual method for negotiated prices, provider line items tied to specific accounts or costs that do not follow these weights.
+
+Add `"allocation_policy": "usage-v1"` to the top level of the [monthly manifest](#reconcile-a-hosted-month). Keep its `reference`, `month`, `cost_cents` and `cloudflare` totals. Replace each account entry with an inline record like this synthetic Builder example. Include every free account in the same cost pool. The independent counters must come from a separate source. Copying the CSV totals into `observed` defeats the comparison.
+
+```json
+{
+  "reference": "pilot-a",
+  "report_id": "meter_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "plan": "builder",
+  "term": "month",
+  "usage": ["a1.csv", "a2.csv"],
+  "observed": { "requests": "62", "sql_cpu_ms": "310", "response_bytes": "465" },
+  "support_cents": "50"
+}
+```
+
+Use the same `mise run hosted-portfolio` commands for report, gate, close and verify. Review the weights in the private baseline before relying on the per-plan category totals.
+
+| Cost pool | How each account is weighted |
+| --- | --- |
+| Compute | Recorded Cloud SQL CPU milliseconds |
+| Storage | Sum of daily mean retained image bytes multiplied by hourly sample count |
+| Transfer | Prepared response bytes before compression |
+| Shared | Equal weight per account |
+| Support | Directly assigned whole cents, checked against total support cost |
+
+Enter gross costs before credits. Cloudflare is a subset of the statement. The command splits Cloudflare and remaining costs separately, then divides applied credits in proportion to allocated Cloudflare costs. It assigns leftover cents to the largest fractional shares, breaking ties by reporting ID. A positive charge with no measured basis stops the report. Investigate missing measurements or classify a documented fixed fee as shared. Logical image bytes and prepared responses approximate usage. They cannot establish physical storage or provider egress.
+
+The `sensitivity` section estimates two limits using the proposed prices, processing assumptions and both margin tests.
+
+- `additional_free_at_mean_cost` counts whole additional free accounts at the observed mean free cost. It is null without revenue or a positive measured free cost. Use this as a sensitivity test. Fixed costs, per-account rounding, support load and provider price tiers can change the actual limit.
+- `conversions_at_fixed_cost` gives the smallest number of existing free accounts that would have to switch to each plan and term independently. Zero means both tests already pass. Null means even converting every free account to that option would fall short. The calculation holds all measured costs fixed, including support. Reprice increased usage and support separately before offering a plan.
+
+These estimates do not change subscriptions, relax the margin gate or authorize charges.
+
+
 ### Drill recovery after project deletion
 
 With the local gateway, SQL Worker and site running on localhost (site port 8149), run `mise run cloud-recovery`. The test uses the built browser WASM package, Chrome and mise-managed age 1.4.0. It compares CLI-decrypted bytes with the raw export and checks that a wrong key and a truncated file fail before restoring the encrypted download. Pass `https://pgarbor.vercel.app` explicitly to test the live pilot. Each run creates a temporary account, exports a two-branch database, checks its snapshot count, deletes the project and tests a competing creation before restoring from the download. It queries distinct values on both branches and requests account deletion in cleanup. Verify deletion returned 200. The elapsed time includes negative tests and two Cloud SQL requests. This measures one user-driven recovery exercise. It provides no guarantee of automatic recovery or provider continuity.

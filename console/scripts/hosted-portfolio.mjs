@@ -5,7 +5,18 @@ import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { closedUsage, hostedShadow } from "./hosted-shadow.mjs";
 import { settlement, StatementMismatch } from "./portfolio.mjs";
-import { amount, costHeadroom, fields, project } from "./shadow.mjs";
+import {
+  unallocated,
+  allocateUsage,
+  sensitivity,
+} from "./hosted-allocation.mjs";
+import {
+  allocatedCash,
+  amount,
+  costHeadroom,
+  fields,
+  project,
+} from "./shadow.mjs";
 
 const json = async (path) => JSON.parse(await readFile(path, "utf8"));
 const label = (value) =>
@@ -29,7 +40,9 @@ export async function hostedPortfolio(
       "Usage: mise run hosted-portfolio manifest.json [report|gate|close FILE|verify FILE]",
     );
   const manifest = await json(path);
+  const automatic = manifest?.allocation_policy === "usage-v1";
   fields(manifest, [
+    ...(automatic ? ["allocation_policy"] : []),
     "reference",
     "month",
     "accounts",
@@ -48,14 +61,16 @@ export async function hostedPortfolio(
     refs = new Set(),
     records = [];
   for (const [i, account] of accounts.entries()) {
-    fields(account, ["evidence", "usage"]);
+    if (!automatic) fields(account, ["evidence", "usage"]);
     if (
       !Array.isArray(account.usage) ||
       account.usage.length < 1 ||
       account.usage.length > 31
     )
       throw Error("Supply 1 to 31 usage files per account");
-    const evidence = await json(load(account.evidence));
+    const evidence = automatic
+      ? unallocated(account, month)
+      : await json(load(account.evidence));
     if (evidence?.month !== month)
       throw Error("Allocation month differs from statement");
     if (ids.has(evidence.report_id) || refs.has(evidence.reference))
@@ -79,14 +94,36 @@ export async function hostedPortfolio(
   records.sort((a, b) =>
     a.evidence.report_id < b.evidence.report_id ? -1 : 1,
   );
+  if (automatic) {
+    allocateUsage(records, manifest);
+    for (const row of records) {
+      // Only the cash and margin projections depend on the allocation.
+      row.report = {
+        ...row.report,
+        ...project([row.evidence]),
+        cash: allocatedCash(row.evidence),
+      };
+    }
+  }
   const inputs = records.map((r) => r.evidence);
   const totals = settlement(inputs, cloudflare);
   const categories = ["compute", "storage", "transfer", "shared", "support"];
   fields(manifest.cost_cents, categories);
+  const byCategory = (members) =>
+    Object.fromEntries(
+      categories.map((key) => [
+        key,
+        String(
+          members.reduce(
+            (sum, input) => sum + amount(input.cost_cents[key]),
+            0n,
+          ),
+        ),
+      ]),
+    );
+  const allocated = byCategory(inputs);
   const mismatch = categories.filter(
-    (key) =>
-      amount(manifest.cost_cents[key]) !==
-      inputs.reduce((sum, input) => sum + amount(input.cost_cents[key]), 0n),
+    (key) => amount(manifest.cost_cents[key]) !== BigInt(allocated[key]),
   );
   if (mismatch.length)
     throw new StatementMismatch(
@@ -100,11 +137,18 @@ export async function hostedPortfolio(
         accounts: members.length,
         annual_subscriptions: members.filter((input) => input.term === "year")
           .length,
+        ...(automatic ? { cost_cents: byCategory(members) } : {}),
         ...project(members),
       };
   }
   const summary = {
     format: "pgarbor-hosted-portfolio-v1",
+    ...(automatic
+      ? {
+          allocation_policy: manifest.allocation_policy,
+          sensitivity: sensitivity(inputs, mix.free),
+        }
+      : {}),
     reference,
     month,
     accounts: inputs.length,
