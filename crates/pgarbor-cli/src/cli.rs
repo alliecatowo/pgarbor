@@ -341,7 +341,8 @@ pub enum Command {
     /// Compare EXPLAIN plans for SQL statements across two branches.
     #[command(name = "plan-diff", after_help = "Examples:\n  pgarbor plan-diff main feature/idx --sql 'SELECT 1' --db app.pga\n  pgarbor plan-diff main feature/idx --sql queries.sql --db app.pga --analyze")]
     PlanDiff(PlanDiffArgs),
-    #[command(about = "Pull schema and rows from a PostgreSQL server into a fresh `.pga` file with optional PII masking.", after_help = "Examples:\n  pgarbor pull --from postgres://postgres@127.0.0.1:5432/postgres --out dev.pga\n  pgarbor pull --from postgres://postgres@127.0.0.1:5432/postgres --out dev.pga --mask mask.toml --sample-rows 100")] Pull(PullArgs),
+    #[command(about = "Pull schema and rows from a PostgreSQL server or restore from an OCI registry into a `.pga` file with optional PII masking.", after_help = "Examples:\n  pgarbor pull --from postgres://postgres@127.0.0.1:5432/postgres --out dev.pga\n  pgarbor pull --from oci://127.0.0.1:5000/pgarbor/app:dev --out dev.pga --verify")] Pull(PullArgs),
+    #[command(about = "Push a database snapshot to an OCI Distribution registry (`oci://...`).", after_help = "Examples:\n  pgarbor push app.pga --to oci://127.0.0.1:5000/pgarbor/app:dev\n  pgarbor push app.pga --to oci://127.0.0.1:5000/pgarbor/app:dev --mask mask.toml --verify")] Push(PushArgs),
     #[command(about = "Pack, unpack, inspect, and emit OCI manifests for portable `.pgabundle` archives.", subcommand, after_help = "Examples:\n  pgarbor bundle pack app.pga -o app.pgabundle\n  pgarbor bundle inspect app.pgabundle\n  pgarbor bundle unpack app.pgabundle -o restored.pga --verify\n  pgarbor bundle oci-manifest app.pgabundle --ref ghcr.io/acme/app:dev")] Bundle(BundleCommand),
     #[command(about = "Show a live terminal monitor of a database file, its active server, and branch tree.", after_help = "Examples:\n  pgarbor top app.pga\n  pgarbor top app.pga --interval-ms 500 --once")] Top(TopArgs),
     #[command(about = "Declaratively apply and validate schema files.", subcommand, after_help = "Examples:\n  pgarbor schema apply app.pga --file schema.sql\n  pgarbor schema apply --db app.pga --file schema.sql --dry-run")] Schema(crate::cmd::schema::SchemaCommand),
@@ -1443,11 +1444,39 @@ pub struct BranchSetDefaultArgs {
     pub db: DbFlag,
 }
 
+/// Arguments for `pgarbor push`.
+#[derive(Args, Debug)]
+pub struct PushArgs {
+    /// Database file to push (may be given with --db or $PGARBOR_DB instead).
+    #[arg(value_name = "DB")]
+    pub file: Option<PathBuf>,
+    #[command(flatten)]
+    pub db: DbFlag,
+    /// Destination OCI reference (`oci://<host>[:<port>]/<repo>[:<tag>]`).
+    #[arg(long = "to", value_name = "OCI_URI")]
+    pub to: String,
+    /// Custom OCI registry endpoint URL (fallback: PGARBOR_OCI_ENDPOINT).
+    #[arg(long = "endpoint", value_name = "URL")]
+    pub endpoint: Option<String>,
+    /// TOML file containing deterministic PII masking rules under `[mask]`.
+    #[arg(long = "mask", value_name = "RULES.toml")]
+    pub mask: Option<PathBuf>,
+    /// Verify all segments and page blobs in the registry after pushing.
+    #[arg(long)]
+    pub verify: bool,
+    /// Per-operation HTTP timeout in seconds.
+    #[arg(long = "timeout-secs", value_name = "N")]
+    pub timeout_secs: Option<u64>,
+    /// Maximum retries for HTTP 5xx and retryable transport errors.
+    #[arg(long = "max-retries", value_name = "N")]
+    pub max_retries: Option<usize>,
+}
+
 /// Arguments for `pgarbor pull`.
 #[derive(Args, Debug)]
 pub struct PullArgs {
-    /// Source PostgreSQL or PGArbor connection URL (`postgres://...`).
-    #[arg(long = "from", value_name = "POSTGRES_URL")]
+    /// Source PostgreSQL URL (`postgres://...`) or OCI reference (`oci://...`).
+    #[arg(long = "from", value_name = "URL")]
     pub from: String,
     /// Destination `.pga` database file to create.
     #[arg(short = 'o', long = "out", value_name = "FILE")]
@@ -1455,15 +1484,27 @@ pub struct PullArgs {
     /// TOML file containing deterministic PII masking rules under `[mask]`.
     #[arg(long = "mask", value_name = "RULES.toml")]
     pub mask: Option<PathBuf>,
-    /// Maximum number of rows to copy from each table.
+    /// Maximum number of rows to copy from each table (`postgres://` only).
     #[arg(long = "sample-rows", value_name = "N")]
     pub sample_rows: Option<u64>,
-    /// Only pull the named `public` table (repeatable).
+    /// Only pull the named `public` table (repeatable; `postgres://` only).
     #[arg(long = "table", value_name = "TABLE", action = ArgAction::Append)]
     pub tables: Vec<String>,
-    /// Branch name to create inside the output database file.
+    /// Branch name to create inside the output database file (`postgres://` only).
     #[arg(short = 'b', long = "branch", default_value = "main", value_name = "NAME")]
     pub branch: String,
+    /// Custom OCI registry endpoint URL (`oci://` only; fallback: PGARBOR_OCI_ENDPOINT).
+    #[arg(long = "endpoint", value_name = "URL")]
+    pub endpoint: Option<String>,
+    /// Verify all segments and page blobs in the registry before restoring (`oci://` only).
+    #[arg(long)]
+    pub verify: bool,
+    /// Per-operation HTTP timeout in seconds (`oci://` only).
+    #[arg(long = "timeout-secs", value_name = "N")]
+    pub timeout_secs: Option<u64>,
+    /// Maximum retries for HTTP 5xx and retryable transport errors (`oci://` only).
+    #[arg(long = "max-retries", value_name = "N")]
+    pub max_retries: Option<usize>,
     /// Overwrite the output file if it already exists.
     #[arg(long)]
     pub force: bool,

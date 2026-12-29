@@ -31,6 +31,7 @@ pub mod man;
 pub mod mcp;
 mod mcp_sql;
 pub mod migrate;
+pub mod oci;
 pub mod open;
 pub mod postgres_front;
 pub mod promote;

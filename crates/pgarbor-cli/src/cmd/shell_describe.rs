@@ -15,32 +15,15 @@ use crate::table::Table;
 /// One of the `\d` listings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Listing {
-    EventTriggers,
-    Privileges,
-    DefaultPrivileges,
-    Roles,
-    Extensions,
-    Types,
-    Domains,
-    MaterializedViews,
-    ForeignTables,
-    Functions,
-    Tables,
-    Indexes,
-    Views,
-    Sequences,
+    EventTriggers, Privileges, DefaultPrivileges, Roles, Extensions, Types, Domains,
+    MaterializedViews, ForeignTables, Functions, Tables, Indexes, Views, Sequences,
     /// `\d` without a name.
-    Relations,
-    Schemas,
-    Databases,
+    Relations, Schemas, Databases,
 }
 
 /// The object a definition command prints.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Definition {
-    Function,
-    View,
-}
+pub enum Definition { Function, View }
 
 /// Builds the SQL of a listing. `plus` is the `+` modifier (roles also show system roles).
 pub fn listing_sql(listing: Listing, plus: bool, pattern: &str) -> String {
@@ -377,13 +360,8 @@ pub fn describe_relation(ctx: &mut Ctx, session: &mut Session, name: &str, plus:
 
 /// What the footers of `\d` depend on.
 pub(crate) struct Relation {
-    pub(crate) oid: String,
-    pub(crate) schema: String,
-    pub(crate) replident: String,
-    pub(crate) kind: String,
-    partition: bool,
-    row_security: bool,
-    forced: bool,
+    pub(crate) oid: String, pub(crate) schema: String, pub(crate) replident: String, pub(crate) kind: String,
+    partition: bool, row_security: bool, forced: bool,
 }
 
 /// Runs a footer query and gives its rows; a failed query has printed its error and gives none.
@@ -663,9 +641,7 @@ pub fn function_definition_sql(name: &str) -> String {
 pub fn show_definition(ctx: &mut Ctx, session: &mut Session, definition: Definition, target: &str) -> Result<(), CliError> {
     let literal = sql_literal(target);
     let sql = match definition {
-        Definition::Function => {
-            function_definition_sql(target)
-        }
+        Definition::Function => function_definition_sql(target),
         Definition::View => format!(
             "SELECT n.nspname AS \"schema\", c.relname AS \"name\", c.relkind::text AS \"kind\", pg_catalog.pg_get_viewdef(c.oid) AS \"definition\" \
              FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = ({literal}::regclass)::oid"
@@ -795,36 +771,9 @@ fn name_clause(pattern: &str, schema_column: &str, name_column: &str, visible: &
 pub fn quote_identifier(name: &str) -> String {
     let plain = name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if plain {
-        name.to_owned()
-    } else {
-        format!("\"{}\"", name.replace('"', "\"\""))
-    }
+    if plain { name.to_owned() } else { format!("\"{}\"", name.replace('"', "\"\"")) }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{listing_sql, name_clause, quote_identifier, Listing};
-
-    #[test]
-    fn name_clause_checks_visibility_only_without_a_schema() {
-        let visible = "pg_catalog.pg_type_is_visible(t.oid)";
-        assert_eq!(name_clause("", "n.nspname", "t.typname", visible), format!("AND n.nspname <> 'pg_catalog' AND n.nspname <> 'information_schema' AND {visible}"));
-        assert_eq!(name_clause("a*", "n.nspname", "t.typname", visible), format!("AND t.typname ~ '^a.*$' AND {visible}"));
-        assert_eq!(name_clause("s.a*", "n.nspname", "t.typname", visible), "AND n.nspname ~ '^s$' AND t.typname ~ '^a.*$'");
-    }
-
-    #[test]
-    fn roles_hide_system_roles_unless_asked() {
-        assert!(listing_sql(Listing::Roles, false, "").contains("rolname !~ '^pg_'"));
-        assert!(!listing_sql(Listing::Roles, true, "").contains("rolname !~ '^pg_'"));
-        assert!(listing_sql(Listing::Roles, false, "pg_x").contains("rolname ~ '^pg_x$'"));
-    }
-
-    #[test]
-    fn identifiers_are_quoted_only_when_needed() {
-        assert_eq!(quote_identifier("users_1"), "users_1");
-        assert_eq!(quote_identifier("Users"), "\"Users\"");
-        assert_eq!(quote_identifier("a\"b"), "\"a\"\"b\"");
-    }
-}
+#[path = "shell_describe_tests.rs"]
+mod tests;

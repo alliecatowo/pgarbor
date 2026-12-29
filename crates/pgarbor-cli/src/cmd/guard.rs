@@ -942,6 +942,63 @@ fn explain_analyzed_body(tokens: &[Tok]) -> Option<&[Tok]> {
     Some(body)
 }
 
+enum CteEvent<'a> {
+    Body(&'a [Tok]),
+    Opaque(&'a Tok, &'static str),
+}
+
+fn scan_with_ctes<'a>(tokens: &'a [Tok], on_event: &mut impl FnMut(CteEvent<'a>)) {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].is_kw("WITH") {
+            let mut j = i + 1 + usize::from(tokens.get(i + 1).is_some_and(|t| t.is_kw("RECURSIVE")));
+            while j < tokens.len() {
+                if tokens.get(j).and_then(Tok::ident_lower).is_none() { break; }
+                j += 1;
+                if tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) { j = skip_parens(tokens, j); }
+                if !tokens.get(j).is_some_and(|t| t.is_kw("AS")) { break; }
+                j += 1;
+                while tokens.get(j).is_some_and(|t| t.is_kw("NOT") || t.is_kw("MATERIALIZED")) { j += 1; }
+                if !tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) { break; }
+                let (open, end) = (j, skip_parens(tokens, j));
+                if end > open + 1 { on_event(CteEvent::Body(&tokens[open + 1..end - 1])); }
+                j = skip_cte_search_and_cycle(tokens, end);
+                if let Some(tok) = tokens.get(j)
+                    && (tok.is_kw("SEARCH") || tok.is_kw("CYCLE"))
+                {
+                    let label = if tok.is_kw("SEARCH") { "SEARCH" } else { "CYCLE" };
+                    on_event(CteEvent::Opaque(tok, label));
+                    break;
+                }
+                if tokens.get(j).is_some_and(|t| t.kind == TokKind::Comma) { j += 1; continue; }
+                break;
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn has_opaque_cte_clause(tokens: &[Tok]) -> Option<&'static str> {
+    if tokens.first().is_some_and(|t| t.is_kw("EXPLAIN")) {
+        return explain_analyzed_body(tokens).and_then(has_opaque_cte_clause);
+    }
+    if tokens.first().is_some_and(|t| t.is_kw("COPY")) && tokens.get(1).is_some_and(|t| t.kind == TokKind::LParen) {
+        let end = skip_parens(tokens, 1);
+        return (end > 2).then(|| has_opaque_cte_clause(&tokens[2..end - 1])).flatten();
+    }
+    let mut found = None;
+    scan_with_ctes(tokens, &mut |ev| {
+        if found.is_some() { return; }
+        match ev {
+            CteEvent::Body(body) => found = has_opaque_cte_clause(body),
+            CteEvent::Opaque(_tok, label) => found = Some(label),
+        }
+    });
+    found
+}
+
 fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) {
     if tokens.first().is_some_and(|t| t.is_kw("EXPLAIN")) {
         if let Some(body) = explain_analyzed_body(tokens) { check_unbounded_dml_in(body, out); }
@@ -960,36 +1017,10 @@ fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) 
         let label = match w.as_str() { "UPDATE" => "UPDATE", "DELETE" => "DELETE", _ => "MERGE" };
         out.push((tokens.get(verb_idx).map_or(1, |t| t.line), label));
     }
-    let mut i = 0usize;
-    while i < tokens.len() {
-        if tokens[i].is_kw("WITH") {
-            let mut j = i + 1 + usize::from(tokens.get(i + 1).is_some_and(|t| t.is_kw("RECURSIVE")));
-            while j < tokens.len() {
-                if tokens.get(j).and_then(Tok::ident_lower).is_none() { break; }
-                j += 1;
-                if tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) { j = skip_parens(tokens, j); }
-                if !tokens.get(j).is_some_and(|t| t.is_kw("AS")) { break; }
-                j += 1;
-                while tokens.get(j).is_some_and(|t| t.is_kw("NOT") || t.is_kw("MATERIALIZED")) { j += 1; }
-                if !tokens.get(j).is_some_and(|t| t.kind == TokKind::LParen) { break; }
-                let (open, end) = (j, skip_parens(tokens, j));
-                if end > open + 1 { check_unbounded_dml_in(&tokens[open + 1..end - 1], out); }
-                j = skip_cte_search_and_cycle(tokens, end);
-                if let Some(tok) = tokens.get(j)
-                    && (tok.is_kw("SEARCH") || tok.is_kw("CYCLE"))
-                {
-                    let label = if tok.is_kw("SEARCH") { "SEARCH" } else { "CYCLE" };
-                    out.push((tok.line, label));
-                    break;
-                }
-                if tokens.get(j).is_some_and(|t| t.kind == TokKind::Comma) { j += 1; continue; }
-                break;
-            }
-            i = j;
-            continue;
-        }
-        i += 1;
-    }
+    scan_with_ctes(tokens, &mut |ev| match ev {
+        CteEvent::Body(body) => check_unbounded_dml_in(body, out),
+        CteEvent::Opaque(tok, label) => out.push((tok.line, label)),
+    });
 }
 
 fn is_non_table_on_target(tok: &Tok) -> bool {
@@ -1227,7 +1258,8 @@ fn check_sql(
         let explain_verb = explain_body.and_then(|b| match &b.get(main_verb_index(b).unwrap_or(0))?.kind { TokKind::Word(w) => Some(w.as_str()), _ => None });
         let is_opaque_verb = |v: &str| matches!(v, "DO" | "CALL" | "PREPARE" | "EXECUTE" | "SEARCH" | "CYCLE");
         let opaque_verb = is_opaque_verb(verb).then_some(verb)
-            .or_else(|| explain_verb.filter(|v| is_opaque_verb(v)));
+            .or_else(|| explain_verb.filter(|v| is_opaque_verb(v)))
+            .or_else(|| has_opaque_cte_clause(stmt_tokens));
         let is_opaque = opaque_verb.is_some();
         let opaque_label = opaque_verb.unwrap_or(verb);
         if policy.block_truncate && (verb == "TRUNCATE" || explain_verb == Some("TRUNCATE") || is_opaque) {
@@ -1658,6 +1690,15 @@ mod tests {
                 "expected {label} violation: {sql} -> {:?}",
                 res.violations
             );
+            // Wave 53: B-P2-3 — block_ddl, block_drop, and block_truncate also fail closed.
+            let res_all = check_sql(sql, &all_policies, None, None).unwrap();
+            for rule in ["block_ddl", "block_drop", "block_truncate", "block_unbounded_dml"] {
+                assert!(
+                    res_all.violations.iter().any(|v| v.rule == rule && v.message.contains(label)),
+                    "expected {rule} to surface {label}: {sql} -> {:?}",
+                    res_all.violations
+                );
+            }
         }
         // Wave 52: B-P2-W51-3 — valid PG 18.7 AexprConst forms do not false-positive.
         for valid in [
