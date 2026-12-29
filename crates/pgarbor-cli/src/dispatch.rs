@@ -57,6 +57,7 @@ pub fn dispatch(ctx: &mut Ctx, cli: &Cli) -> CliResult<Exit> {
         Command::Pull(a) => cmd::pull::run(ctx, a),
         Command::Bundle(a) => cmd::bundle::run(ctx, a),
         Command::Schema(a) => cmd::schema::run(ctx, a),
+        Command::Key(a) => cmd::key::run(ctx, a),
         Command::Top(a) => cmd::top::run(ctx, a),
     }
 }
