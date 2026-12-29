@@ -1128,6 +1128,12 @@ fn from_pem_and_jwks_reject_invalid_expected_kid_before_parsing() {
         "   \t\n  ",
         "\t",
         "\n",
+        " k1",
+        "k1 ",
+        "\tk1",
+        "k1\n",
+        "\u{00A0}k1",
+        "k1\u{00A0}",
         "k\n1",
         "k\r1",
         "k\01",
@@ -1135,6 +1141,25 @@ fn from_pem_and_jwks_reject_invalid_expected_kid_before_parsing() {
         "k\u{0001}1",
         "k\u{007f}1",
         "k\u{0085}1",
+        "k\u{00AD}1",
+        "k\u{061C}1",
+        "k\u{200B}1",
+        "k\u{200C}1",
+        "k\u{200D}1",
+        "k\u{200E}1",
+        "k\u{200F}1",
+        "k\u{2028}1",
+        "k\u{2029}1",
+        "k\u{202A}1",
+        "k\u{202B}1",
+        "k\u{202C}1",
+        "k\u{202D}1",
+        "k\u{202E}1",
+        "k\u{2066}1",
+        "k\u{2067}1",
+        "k\u{2068}1",
+        "k\u{2069}1",
+        "k\u{FEFF}1",
     ];
     for bad in bad_kids {
         // Must reject before PEM parsing (even on malformed/empty input).
@@ -1159,7 +1184,51 @@ fn from_pem_and_jwks_reject_invalid_expected_kid_before_parsing() {
                 err.message
             );
         }
+        // Must reject invalid JWK "kid" field values inside JWKS JSON.
+        let escaped_bad: String = bad.chars().flat_map(|c| {
+            let code = c as u32;
+            if code < 0x20 || code == 0x7f || code > 0x7e {
+                format!("\\u{code:04x}").chars().collect::<Vec<_>>()
+            } else {
+                vec![c]
+            }
+        }).collect();
+        let bad_jwk = format!(
+            r#"{{"keys":[{{"kty":"RSA","use":"sig","kid":"{escaped_bad}","n":"{TEST_RSA_A_N}","e":"{TEST_RSA_A_E}"}}]}}"#
+        );
+        if bad.chars().all(|c| (c as u32) >= 0x20) {
+            let err = AsymmetricVerifier::from_jwks_json(bad_jwk.as_bytes(), None)
+                .expect_err("invalid JWK kid must be rejected in from_jwks_json");
+            assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE, "jwk bad={bad:?}");
+            assert!(
+                err.message.contains("OIDC JWK 'kid'"),
+                "unexpected JWK kid error for bad={bad:?}: {}",
+                err.message
+            );
+        }
+        // Must reject invalid HS256 kid via try_with_kid, OidcAuth::new, and verify.
+        let err = Hs256Verifier::new(SECRET).expect("hs256").try_with_kid(bad)
+            .expect_err("invalid kid must be rejected in try_with_kid");
+        assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE, "try_with_kid bad={bad:?}");
+        assert!(err.message.contains("OIDC expected kid"), "bad={bad:?}: {}", err.message);
+
+        let hs = Hs256Verifier::new(SECRET).expect("hs256").with_kid(bad);
+        let auth_err = OidcAuth::new(OidcConfig::new(ISSUER, AUDIENCE), Arc::new(hs.clone()))
+            .expect_err("invalid kid must be rejected in OidcAuth::new");
+        assert_eq!(auth_err.sqlstate, SqlState::INVALID_PARAMETER_VALUE, "OidcAuth::new bad={bad:?}");
+        assert!(auth_err.message.contains("OIDC expected kid"), "bad={bad:?}: {}", auth_err.message);
+
+        let verify_err = hs.verify("HS256", Some(bad), b"a.b", b"sig")
+            .expect_err("invalid kid must be rejected in Hs256Verifier::verify");
+        assert_eq!(verify_err.sqlstate, SqlState::INVALID_PARAMETER_VALUE, "verify bad={bad:?}");
+        assert!(verify_err.message.contains("OIDC expected kid"), "bad={bad:?}: {}", verify_err.message);
     }
+
+    // Valid HS256 kid continues to work with both with_kid and try_with_kid.
+    let valid_hs = Hs256Verifier::new(SECRET).expect("hs256").try_with_kid("k1").expect("valid kid");
+    assert!(OidcAuth::new(OidcConfig::new(ISSUER, AUDIENCE), Arc::new(valid_hs)).is_ok());
+    let valid_compat = Hs256Verifier::new(SECRET).expect("hs256").with_kid("k1");
+    assert!(OidcAuth::new(OidcConfig::new(ISSUER, AUDIENCE), Arc::new(valid_compat)).is_ok());
 }
 
 #[test]

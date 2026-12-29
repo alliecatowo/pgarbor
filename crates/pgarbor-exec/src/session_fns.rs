@@ -88,6 +88,8 @@ pub const EXEC_OWNED: &[&str] = &[
     "pg_terminate_backend",
     "pg_trigger_depth",
     "pg_export_snapshot",
+    "pg_create_logical_replication_slot",
+    "pg_drop_replication_slot",
 ];
 
 const FIRST_NORMAL_XID: u32 = 3;
@@ -670,6 +672,42 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
         }
         "pg_trigger_depth" => Ok(Datum::Int4(crate::plpgsql::trigger_depth())),
         "pg_export_snapshot" => Ok(Datum::Text(ex.txn().export_snapshot()?)),
+        "pg_create_logical_replication_slot" => {
+            let slot_name = text_arg(args, 0)?;
+            let plugin = text_arg(args, 1)?;
+            let temporary = bool_or(args, 2, false);
+            let two_phase = bool_or(args, 3, false);
+            let failover = bool_or(args, 4, false);
+            let wal_level = ex
+                .cx
+                .se
+                .guc
+                .get("wal_level")
+                .unwrap_or_else(|| "replica".to_string());
+            let env = &ex.cx.se.env;
+            let role_oid = env.current_user();
+            let is_superuser = RoleGraph::build(env.snapshot(), env.database())?.is_superuser(role_oid);
+            let req = crate::context::CreateLogicalSlotRequest {
+                name: slot_name,
+                plugin,
+                temporary,
+                two_phase,
+                failover,
+                role_oid,
+                is_superuser,
+                wal_level: &wal_level,
+            };
+            let (slot, lsn) = ex.cx.se.services.create_logical_replication_slot(&req)?;
+            Ok(Datum::Record(vec![Datum::Text(slot), Datum::Int8(lsn as i64)].into()))
+        }
+        "pg_drop_replication_slot" => {
+            let slot_name = text_arg(args, 0)?;
+            let env = &ex.cx.se.env;
+            let role_oid = env.current_user();
+            let is_superuser = RoleGraph::build(env.snapshot(), env.database())?.is_superuser(role_oid);
+            ex.cx.se.services.drop_replication_slot(slot_name, role_oid, is_superuser)?;
+            Ok(void_result())
+        }
         other => Err(PgError::internal(format!("function {other} is not executor-owned"))),
     }
 }

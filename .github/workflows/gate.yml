@@ -58,6 +58,16 @@ jobs:
             { echo "the browser build failed (cargo build -p pgarbor-wasm --target wasm32-unknown-unknown):"; grep -A9 '^error' out/build.log | head -35; } > out/browser.txt
             exit 1
           fi
+      - name: Clippy (wasm32-unknown-unknown)
+        env:
+          RUSTFLAGS: "-D warnings"
+        run: |
+          set -o pipefail
+          mkdir -p out
+          if ! cargo clippy --locked -p pgarbor-wasm --target wasm32-unknown-unknown --lib -- -D warnings 2>&1 | tee out/clippy.log; then
+            { echo "the browser clippy failed (cargo clippy -p pgarbor-wasm --target wasm32-unknown-unknown --lib -- -D warnings):"; grep -A9 '^error' out/clippy.log | head -35; } > out/browser.txt
+            exit 1
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: failure()
         with:

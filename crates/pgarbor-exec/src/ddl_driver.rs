@@ -18,7 +18,7 @@
 //!    writes (implicit txn) or becomes failed (explicit txn).
 use pgarbor_catalog::row_versions::RowVersion;
 use pgarbor_catalog::{CatalogData, CatalogSnapshot, CatalogTxn, DdlOutcome, FollowUp, ObjectAddress};
-use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateCompositeSpec, CreateEnumSpec, CreateTableSpec};
+use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateCompositeSpec, CreateEnumSpec, CreateTableSpec, OnCommitAction};
 use pgarbor_catalog::model::{ObjClass, ObjKind, RelKind};
 use pgarbor_catalog::snapshot::UserTypeRef;
 use std::ops::Bound;
@@ -129,6 +129,7 @@ pub(crate) fn parallel_create_table(cx: &ExecContext, spec: &CreateTableSpec) ->
         && spec.kind == RelKind::Table
         && spec.inherits.is_empty()
         && spec.extra.partition_of.is_none()
+        && spec.extra.on_commit != OnCommitAction::Drop
         && spec.columns.iter().all(|c| free_column(cx, c))
         && spec.constraints.iter().all(|c| free_constraint(&c.kind))
 }
@@ -397,4 +398,55 @@ pub fn run_ddl<T>(
         }
     }
     Ok((value, res.outcome))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use pgarbor_catalog::ddl::spec::{CreateTableSpec, OnCommitAction};
+    use pgarbor_catalog::model::Persistence;
+    use pgarbor_catalog::testing;
+    use pgarbor_types::context::IoConfig;
+
+    use super::*;
+    use crate::context::{NoGuc, NoServices, SessionEnv};
+    use crate::memtxn::MemTxn;
+
+    #[test]
+    fn parallel_create_table_excludes_on_commit_drop() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut txn = MemTxn::new();
+        let cx = ExecContext::new(&mut txn, se);
+
+        let plain = CreateTableSpec {
+            namespace: pgarbor_catalog::builtin::PUBLIC_NAMESPACE,
+            name: "t_plain".to_string(),
+            owner: cx.se.env.current_user(),
+            kind: RelKind::Table,
+            persistence: Persistence::Temp,
+            columns: Vec::new(),
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        assert!(parallel_create_table(&cx, &plain));
+
+        let mut preserve = plain.clone();
+        preserve.extra.on_commit = OnCommitAction::PreserveRows;
+        assert!(parallel_create_table(&cx, &preserve));
+
+        let mut delete = plain.clone();
+        delete.extra.on_commit = OnCommitAction::DeleteRows;
+        assert!(parallel_create_table(&cx, &delete));
+
+        let mut drop_on_commit = plain;
+        drop_on_commit.extra.on_commit = OnCommitAction::Drop;
+        assert!(!parallel_create_table(&cx, &drop_on_commit));
+        Ok(())
+    }
 }

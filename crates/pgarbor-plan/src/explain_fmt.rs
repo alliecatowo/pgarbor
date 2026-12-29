@@ -1039,6 +1039,14 @@ impl<'a> Builder<'a> {
                 if matches!(parent.kind, NodeKind::Append(_)) && matches!(below.kind, NodeKind::Gather(_)) {
                     continue;
                 }
+                // PG `partition_prune:4371`: keep distinct uncorrelated `InitPlan`s attached to
+                // their own inner `Append` inside a nested `Parallel Append` rather than hoisting
+                // both onto `Gather` (since `setrefs::finalize` clears `PlanNode::level` to 0).
+                if let NodeKind::Append(outer) = &parent.kind
+                    && crate::optimizer::parallel_append_agg::nested_append_has_distinct_initplans(&self.plan.subplans, outer)
+                {
+                    continue;
+                }
                 self.below_top.insert(std::ptr::from_ref(below));
                 extra_inits.extend(owned_subplan_ids(below).into_iter().filter(is_init));
                 level.extend(under(below));
@@ -1993,22 +2001,24 @@ fn with_removed_by_filter(props: &[Prop], actual: Option<&NodeActual>, text: boo
 fn expand_sampling_prop(s: &str) -> Option<Vec<Prop>> {
     let (method, rest) = s.split_once(" (")?;
     let mut depth = 1usize;
-    let mut in_quote = false;
+    let mut quote: Option<char> = None;
+    let mut params = Vec::new();
+    let mut start = 0usize;
     let mut chars = rest.char_indices().peekable();
     let mut close_idx = None;
     while let Some((i, ch)) = chars.next() {
-        if in_quote {
-            if ch == '\'' {
-                if matches!(chars.peek(), Some((_, '\''))) {
+        if let Some(q) = quote {
+            if ch == q {
+                if matches!(chars.peek(), Some(&(_, next)) if next == q) {
                     chars.next();
                 } else {
-                    in_quote = false;
+                    quote = None;
                 }
             }
             continue;
         }
         match ch {
-            '\'' => in_quote = true,
+            '\'' | '"' => quote = Some(ch),
             '(' => depth += 1,
             ')' => {
                 depth -= 1;
@@ -2017,15 +2027,22 @@ fn expand_sampling_prop(s: &str) -> Option<Vec<Prop>> {
                     break;
                 }
             }
+            ',' if depth == 1 => {
+                params.push(rest[start..i].trim().to_string());
+                start = i + 1;
+            }
             _ => {}
         }
     }
     let close = close_idx?;
-    let param = &rest[..close];
+    let last = rest[start..close].trim();
+    if !last.is_empty() || !params.is_empty() {
+        params.push(last.to_string());
+    }
     let tail = rest[close + 1..].trim_start();
     let mut out = vec![
         Prop { key: "Sampling Method".to_string(), value: PropValue::Text(method.to_string()) },
-        Prop { key: "Sampling Parameters".to_string(), value: PropValue::List(vec![param.to_string()]) },
+        Prop { key: "Sampling Parameters".to_string(), value: PropValue::List(params) },
     ];
     if let Some(seed_rest) = tail.strip_prefix("REPEATABLE (")
         && let Some(seed) = seed_rest.strip_suffix(')')
@@ -3532,5 +3549,38 @@ mod string_list_tests {
         assert!(xml.contains("<Sampling-Parameters>"), "{xml}");
         assert!(xml.contains("<Item>(1 + 1)</Item>"), "{xml}");
         assert!(!xml.contains("Repeatable-Seed"), "{xml}");
+    }
+
+    #[test]
+    fn expand_sampling_prop_splits_top_level_commas_and_respects_quotes() {
+        use crate::plan::PropValue;
+
+        let props = super::expand_sampling_prop(
+            r#"custom ('a, b', "c, ) d", "e""f", fn(1, 2), 'it''s, fine') REPEATABLE (42)"#,
+        )
+        .expect("expand");
+        assert_eq!(props.len(), 3);
+        assert_eq!(props[0].key, "Sampling Method");
+        assert_eq!(props[0].value, PropValue::Text("custom".into()));
+        assert_eq!(props[1].key, "Sampling Parameters");
+        assert_eq!(
+            props[1].value,
+            PropValue::List(vec![
+                "'a, b'".into(),
+                r#""c, ) d""#.into(),
+                r#""e""f""#.into(),
+                "fn(1, 2)".into(),
+                "'it''s, fine'".into(),
+            ])
+        );
+        assert_eq!(props[2].key, "Repeatable Seed");
+        assert_eq!(props[2].value, PropValue::Text("42".into()));
+
+        let single = super::expand_sampling_prop("system (10)").expect("single");
+        assert_eq!(single.len(), 2);
+        assert_eq!(single[1].value, PropValue::List(vec!["10".into()]));
+
+        let empty = super::expand_sampling_prop("custom ()").expect("empty");
+        assert_eq!(empty[1].value, PropValue::List(vec![]));
     }
 }

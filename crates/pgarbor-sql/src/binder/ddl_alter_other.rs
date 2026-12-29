@@ -562,6 +562,7 @@ pub fn bind_alter_database(b: &mut Binder, name: &Ident, action: &AlterDatabaseA
         }
         AlterDatabaseAction::RefreshCollationVersion => Ok(alter(AlterAction::DatabaseRefreshCollation { name: db })),
         AlterDatabaseAction::Setting(change) => {
+            super::routine::emit_setting_warnings(b, change);
             Ok(alter(AlterAction::DatabaseConfig { name: db, change: super::routine::stored_change(change) }))
         }
         AlterDatabaseAction::RenameTo(id) => {
@@ -1054,6 +1055,7 @@ pub fn bind_alter_role_setting(
         super::ddl_drop::owned_role_oid(b, name)?
     };
     let database = database.map(|d| b.ident(d));
+    super::routine::emit_setting_warnings(b, change);
     Ok(alter(AlterAction::RoleConfig { role, database, change: super::routine::stored_change(change) }))
 }
 
@@ -1548,5 +1550,33 @@ mod tests {
     fn restart_value_out_of_bigint_range_is_rejected() {
         assert_eq!(parse_bigint("-7").ok(), Some(-7));
         assert!(parse_bigint("99999999999999999999").is_err());
+    }
+
+    #[test]
+    fn alter_database_and_role_set_time_zone_interval_warns_and_clamps() {
+        use crate::binder::context::{BindContext, BindSession};
+        use pgarbor_common::Severity;
+        use pgarbor_types::context::IoConfig;
+
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        for sql in [
+            "ALTER DATABASE postgres SET TIME ZONE INTERVAL(40000) '01:00'",
+            "ALTER ROLE postgres SET TIME ZONE INTERVAL(40000) '01:00'",
+        ] {
+            let raw = crate::parse_one(sql).expect("parses");
+            let out = crate::bind(&raw, &ctx).expect("binds");
+            assert_eq!(out.notices.len(), 1, "{sql}");
+            assert_eq!(out.notices[0].severity, Severity::Warning, "{sql}");
+            assert_eq!(out.notices[0].sqlstate, SqlState::INVALID_PARAMETER_VALUE, "{sql}");
+            assert_eq!(out.notices[0].message, "INTERVAL(40000) precision reduced to maximum allowed, 6", "{sql}");
+        }
     }
 }

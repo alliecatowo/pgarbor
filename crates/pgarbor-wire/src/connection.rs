@@ -84,12 +84,33 @@ fn fatal_state(state: SqlState, message: impl Into<String>) -> PgError {
     PgError::new(state, message).with_severity(Severity::Fatal)
 }
 
+fn escape_log_controls(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn format_masking_branch_error_log(
+    conn_id: u64,
+    id: pgarbor_common::BranchId,
+    error: &PgError,
+) -> String {
+    let escaped = escape_log_controls(&error.to_string());
+    format!("pgarbor-wire: connection {conn_id} failed to resolve branch {id} for masking: {escaped}")
+}
+
 fn sanitize_masking_branch_error(
     conn_id: u64,
     id: pgarbor_common::BranchId,
     error: &PgError,
 ) -> PgError {
-    eprintln!("pgarbor-wire: connection {conn_id} failed to resolve branch {id} for masking: {error}");
+    eprintln!("{}", format_masking_branch_error_log(conn_id, id, error));
     fatal_state(SqlState::INTERNAL_ERROR, "cannot resolve branch name for masking")
 }
 
@@ -435,5 +456,22 @@ mod masking_error_tests {
         assert!(sanitized.detail.is_none());
         assert!(sanitized.hint.is_none());
         assert!(sanitized.context.is_none());
+    }
+
+    #[test]
+    fn masking_branch_error_log_escapes_control_characters() {
+        let id = pgarbor_common::BranchId([0xab; 16]);
+        let raw = PgError::new(
+            SqlState(*b"58030"),
+            "branch lookup failed\r\nforged: log\tline\x1b[31mred\0end\u{0085}next",
+        );
+
+        let line = format_masking_branch_error_log(7, id, &raw);
+        assert!(
+            !line.chars().any(char::is_control),
+            "log line must not contain raw control chars: {line:?}"
+        );
+        assert!(line.contains(r"\r\nforged: log\tline\u{1b}[31mred\u{0}end\u{85}next"));
+        assert!(line.starts_with("pgarbor-wire: connection 7 failed to resolve branch "));
     }
 }

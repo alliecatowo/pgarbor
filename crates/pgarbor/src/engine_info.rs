@@ -228,6 +228,56 @@ impl SessionServices<'_> {
     fn require_branch_admin(&self, branch: &str, role: &str) -> Result<()> {
         crate::branches::require_branch_admin(self.db, &self.database_name, branch, role)
     }
+
+    fn check_replication_privilege(&self, role_oid: Oid, is_superuser: bool, action: &str) -> Result<()> {
+        if is_superuser {
+            return Ok(());
+        }
+        let branch = self.current_branch()?.unwrap_or_default();
+        let (_, catalog) = crate::bootstrap::read_catalog(self.db, &branch)?;
+        if catalog.role(role_oid).is_some_and(|r| r.superuser || r.replication) {
+            return Ok(());
+        }
+        Err(PgError::new(
+            pgarbor_common::SqlState::INSUFFICIENT_PRIVILEGE,
+            format!("permission denied to {action} replication slot"),
+        )
+        .with_hint("Must be superuser or have REPLICATION attribute."))
+    }
+
+    fn max_slot_wal_keep_size_bytes(&self) -> i64 {
+        let entries = self.db.inner.server.current().entries;
+        let Some((_, raw)) = entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("max_slot_wal_keep_size")) else {
+            return -1;
+        };
+        let Some(def) = crate::guc_def::find_def("max_slot_wal_keep_size") else {
+            return -1;
+        };
+        let Ok(mb) = crate::guc_value::parse_int(def, raw) else {
+            return -1;
+        };
+        if mb < 0 { -1 } else { mb.saturating_mul(1024 * 1024) }
+    }
+
+    fn attach_internal_session(&self, role_oid: Oid) -> Result<pgarbor_core::SessionHandle> {
+        let req = pgarbor_core::SessionRequest {
+            branch: pgarbor_branches::BranchRef::id(self.shared.branch),
+            database_oid: self.shared.database_oid,
+            database_name: self.database_name.clone(),
+            user: self.shared.user.clone(),
+            authenticated_role: role_oid,
+            application_name: "pgarbor-repl-slot".to_string(),
+            client_addr: None,
+            client_port: None,
+            server_addr: None,
+            server_port: None,
+            tls: None,
+            cancel_key_len: 4,
+            internal: true,
+            autovacuum: false,
+        };
+        self.db.inner.engine.attach_session(&req)
+    }
 }
 
 /// PostgreSQL epoch (2000-01-01 00:00:00 UTC) in unix microseconds.
@@ -536,7 +586,7 @@ impl EngineServices for SessionServices<'_> {
         let rows = pgarbor_exec::ddl_repl::list_replication_slots(
             engine.logical_slots(),
             engine.logical_change_log(),
-            -1,
+            self.max_slot_wal_keep_size_bytes(),
             Some(self.shared.branch),
         );
         Ok(rows
@@ -564,6 +614,77 @@ impl EngineServices for SessionServices<'_> {
                 synced: r.synced,
             })
             .collect())
+    }
+    fn create_logical_replication_slot(
+        &self,
+        req: &pgarbor_exec::context::CreateLogicalSlotRequest<'_>,
+    ) -> Result<(String, u64)> {
+        self.check_replication_privilege(req.role_oid, req.is_superuser, "create")?;
+        if req.failover {
+            return Err(PgError::unimplemented(
+                "REPL-FAILOVER",
+                "failover logical replication slots are not supported",
+            ));
+        }
+        if req.wal_level != "logical" {
+            return Err(PgError::new(
+                pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "logical decoding requires \"wal_level\" >= \"logical\"",
+            )
+            .with_hint("Set \"wal_level\" to \"logical\" and try again."));
+        }
+        let wal_level = pgarbor_core::logical_changes::WalLevel::parse(req.wal_level)?;
+        let allowed_plugins = self
+            .db
+            .inner
+            .server
+            .current()
+            .entries
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("output_plugin_libraries"))
+            .filter(|(_, v)| !v.trim().is_empty())
+            .map(|(_, v)| {
+                v.split(',')
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| {
+                pgarbor_core::logical_slots::DEFAULT_OUTPUT_PLUGINS
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect()
+            });
+        let opts = pgarbor_core::logical_slots::CreateSlotOptions {
+            name: req.name.to_owned(),
+            plugin: req.plugin.to_owned(),
+            temporary: req.temporary,
+            two_phase: req.two_phase,
+            failover: req.failover,
+            export_snapshot: false,
+            wal_level,
+            allowed_plugins,
+        };
+        let tmp_handle = self.attach_internal_session(req.role_oid)?;
+        let engine = &self.db.inner.engine;
+        let created = engine.logical_slots().create_slot(
+            engine,
+            &tmp_handle,
+            &opts,
+            engine.logical_change_log(),
+            Some(std::time::Duration::from_secs(5)),
+        )?;
+        Ok((created.slot.name, created.consistent_point_lsn))
+    }
+    fn drop_replication_slot(&self, name: &str, role_oid: Oid, is_superuser: bool) -> Result<()> {
+        self.check_replication_privilege(role_oid, is_superuser, "drop")?;
+        let tmp_handle = self.attach_internal_session(role_oid)?;
+        pgarbor_exec::ddl_repl::drop_replication_slot(
+            self.db.engine().logical_slots(),
+            name,
+            &tmp_handle,
+        )
     }
     fn blocking_pids(&self, pid: i32) -> Result<Vec<i32>> {
         let engine: &Engine = self.db.engine();
@@ -649,9 +770,7 @@ impl EngineServices for SessionServices<'_> {
         self.db.inner.conf_load_time_us.load(Ordering::Relaxed)
     }
     fn reload_config(&self) -> Result<()> {
-        crate::guc_system::validate_auto_conf(self.db)?;
-        self.db.inner.server.load(&self.db.inner.engine)?;
-        crate::guc_system::apply_wal_sync_method_from_conf(self.db)?;
+        crate::guc_system::reload_server_settings_atomic(self.db)?;
         if let Some(autovacuum) = &self.db.autovacuum {
             autovacuum.reloaded();
         }
@@ -760,5 +879,76 @@ mod tests {
         assert_eq!(rows.iter().filter(|r| r.pid == svc.backend_pid()).count(), 1);
         svc.notify("ch", "hi").expect("notify");
         assert_eq!(s.listen.borrow().notifies, vec![("ch".to_string(), "hi".to_string())]);
+    }
+
+    #[test]
+    fn logical_slot_create_list_drop_and_guards() {
+        let db = Database::in_memory().expect("in-memory database");
+        let mut s = db.session("main", SessionOptions::default()).expect("session");
+        s.simple_query("CREATE ROLE plain_user LOGIN; CREATE ROLE repl_user LOGIN REPLICATION;")
+            .expect("roles");
+        let shared = s.handle.shared().clone();
+        let svc = SessionServices {
+            db: &db,
+            shared: &shared,
+            prepared: &s.prepared,
+            listen: &s.listen,
+            signatures: &s.signatures,
+            database_name: "postgres".to_string(),
+            in_block: false,
+            read_only: false,
+        };
+        let req = pgarbor_exec::context::CreateLogicalSlotRequest {
+            name: "s1",
+            plugin: "pgoutput",
+            temporary: false,
+            two_phase: false,
+            failover: false,
+            role_oid: 10,
+            is_superuser: true,
+            wal_level: "replica",
+        };
+        assert_eq!(svc.create_logical_replication_slot(&req).unwrap_err().sqlstate.code(), "55000");
+
+        let mut failover_req = req;
+        failover_req.wal_level = "logical";
+        failover_req.failover = true;
+        let err = svc.create_logical_replication_slot(&failover_req).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "0A000");
+
+        let mut ok_req = req;
+        ok_req.wal_level = "logical";
+        let (slot_name, _lsn) = svc.create_logical_replication_slot(&ok_req).expect("create slot");
+        assert_eq!(slot_name, "s1");
+
+        let slots = svc.replication_slots().expect("list slots");
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].slot_name, "s1");
+        assert_eq!(slots[0].safe_wal_size, None);
+
+        // Non-superuser without REPLICATION is rejected.
+        let plain_oid = db
+            .inner
+            .engine
+            .branches()
+            .list(true)
+            .ok()
+            .and_then(|_| crate::bootstrap::read_catalog(&db, "main").ok())
+            .and_then(|(_, c)| c.role_by_name("plain_user").map(|r| r.oid))
+            .expect("plain_user oid");
+        assert_eq!(
+            svc.drop_replication_slot("s1", plain_oid, false).unwrap_err().sqlstate.code(),
+            "42501"
+        );
+
+        // REPLICATION role can drop.
+        let repl_oid = crate::bootstrap::read_catalog(&db, "main")
+            .expect("catalog")
+            .1
+            .role_by_name("repl_user")
+            .expect("repl_user")
+            .oid;
+        svc.drop_replication_slot("s1", repl_oid, false).expect("drop slot");
+        assert!(svc.replication_slots().expect("list slots").is_empty());
     }
 }

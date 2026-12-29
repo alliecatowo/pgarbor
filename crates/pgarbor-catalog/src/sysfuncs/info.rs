@@ -222,10 +222,9 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             })
         }
         "pg_get_object_address" => {
-            // The executor answers for large objects, which it can read.
-            super::object_address::object_address(env, args, &|_| {
-                Err(PgError::unimplemented("CAT-46", "pg_get_object_address for a large object here"))
-            })
+            // The executor answers for large objects using KV storage; without a store here,
+            // treat any parsed OID as absent (42704, matching PG 18.7 `objectaddress.c`).
+            super::object_address::object_address(env, args, &|_| Ok(false))
         }
         "obj_description" => {
             if args.len() < 2 {
@@ -1266,6 +1265,29 @@ mod tests {
     fn missing_type_words() {
         assert_eq!(missing_type_word(ObjClass::Relation), "relation");
         assert_eq!(missing_type_word(ObjClass::Namespace), "schema");
+    }
+
+    #[test]
+    fn object_address_large_object_without_store() -> Result<()> {
+        struct DummySession;
+        impl crate::session::SessionInfo for DummySession {
+            fn settings(&self) -> Result<Vec<crate::session::SettingRow>> { Ok(Vec::new()) }
+            fn sequence_state(&self, _: Oid) -> Result<Option<crate::session::SequenceStateRow>> { Ok(None) }
+        }
+        let (_kv, env) = testing::bootstrapped()?;
+        let session = DummySession;
+        let io = pgarbor_types::IoConfig::default();
+        let ctx = CatalogCallCtx { env: &env, session: &session, io_config: &io };
+        let proc = catalog_data::procs_named("pg_get_object_address").next().expect("pg_get_object_address");
+        let empty = text_array(Vec::new());
+        let err = call(&ctx, proc, &[Datum::text("large object"), text_array(vec!["12345".into()]), empty.clone()])
+            .expect_err("absent large object");
+        assert_eq!(err.sqlstate.code(), "42704");
+        assert_eq!(err.message, "large object 12345 does not exist");
+        let bad = call(&ctx, proc, &[Datum::text("large object"), text_array(vec!["nope".into()]), empty])
+            .expect_err("invalid large object oid");
+        assert_eq!(bad.sqlstate.code(), "22P02");
+        Ok(())
     }
 
     #[test]

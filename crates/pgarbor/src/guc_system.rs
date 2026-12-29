@@ -545,11 +545,13 @@ pub(crate) fn validate_auto_conf(db: &Database) -> Result<()> {
     validate_wal_sync_method_entries(&entries).map(|_| ())
 }
 
-/// Apply `wal_sync_method` from the currently loaded `auto_conf` entries to the live engine,
-/// resetting to `db.inner.default_wal_sync_method` when absent.
-pub(crate) fn apply_wal_sync_method_from_conf(db: &Database) -> Result<()> {
-    let entries = db.inner.server.current().entries;
-    let method = validate_wal_sync_method_entries(&entries)?
+/// Load `ServerSettings` and validate/apply `wal_sync_method` against that exact loaded snapshot
+/// before mutating live engine state.
+pub(crate) fn reload_server_settings_atomic(db: &Database) -> Result<()> {
+    validate_auto_conf(db)?;
+    db.inner.server.load(&db.inner.engine)?;
+    let loaded = db.inner.server.current();
+    let method = validate_wal_sync_method_entries(&loaded.entries)?
         .unwrap_or(db.inner.default_wal_sync_method);
     db.inner.engine.set_wal_sync_method(method);
     Ok(())
@@ -581,8 +583,7 @@ pub fn reload_database_config(
             *settings = file_entries;
         })?;
     }
-    db.inner.server.load(&db.inner.engine)?;
-    apply_wal_sync_method_from_conf(db)?;
+    reload_server_settings_atomic(db)?;
     if let Some(autovacuum) = &db.autovacuum {
         autovacuum.reloaded();
     }

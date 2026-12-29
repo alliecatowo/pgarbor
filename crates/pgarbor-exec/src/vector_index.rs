@@ -71,6 +71,7 @@ pub struct VectorIndexInfo {
     pub m: usize,
     pub ef_construction: usize,
     pub lists: usize,
+    pub quant: crate::vector_sq8::HnswQuantOptions,
 }
 
 /// Return `Some(VectorIndexInfo)` if `idx` is an `hnsw` or `ivfflat` vector index.
@@ -87,7 +88,8 @@ pub fn info(ex: &Executor, idx: &IndexDesc) -> Option<VectorIndexInfo> {
     let ef_construction =
         usize::try_from(ef_raw.clamp(4, 1000)).unwrap_or(DEFAULT_HNSW_EF_CONSTRUCTION).max(2 * m);
     let lists = usize::try_from(lists_raw.clamp(1, 32_768)).unwrap_or(DEFAULT_IVFFLAT_LISTS);
-    Some(VectorIndexInfo { am, metric, m, ef_construction, lists })
+    let quant = crate::vector_sq8::HnswQuantOptions::from_options(&cat_idx.options);
+    Some(VectorIndexInfo { am, metric, m, ef_construction, lists, quant })
 }
 
 fn validate_build_options(ex: &Executor, idx: &IndexDesc, am: VectorAm) -> Result<()> {
@@ -557,6 +559,8 @@ struct HnswMeta {
     max_level: u32,
     count: u64,
     rng_state: u64,
+    quant_mode: u8,
+    dim: u32,
 }
 
 impl HnswMeta {
@@ -569,52 +573,55 @@ impl HnswMeta {
             max_level: 0,
             count: 0,
             rng_state: 0x517C_C1B7_2722_0A95,
+            quant_mode: info.quant.quant_mode,
+            dim: 0,
         }
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(39);
-        buf.push(1); // version
-        buf.extend_from_slice(&self.m.to_le_bytes());
-        buf.extend_from_slice(&self.ef_construction.to_le_bytes());
-        buf.push(self.metric);
-        match self.entry_point {
-            Some(ep) => {
-                buf.push(1);
-                buf.extend_from_slice(&ep.to_le_bytes());
-            }
-            None => {
-                buf.push(0);
-                buf.extend_from_slice(&0u64.to_le_bytes());
-            }
+        crate::vector_sq8::DecodedHnswMeta {
+            version: if self.quant_mode != crate::vector_sq8::QUANT_NONE {
+                crate::vector_sq8::META_VERSION_V2
+            } else {
+                crate::vector_sq8::META_VERSION_V1
+            },
+            m: self.m,
+            ef_construction: self.ef_construction,
+            metric: self.metric,
+            entry_point: self.entry_point,
+            max_level: self.max_level,
+            count: self.count,
+            rng_state: self.rng_state,
+            quant_mode: self.quant_mode,
+            dim: self.dim,
         }
-        buf.extend_from_slice(&self.max_level.to_le_bytes());
-        buf.extend_from_slice(&self.count.to_le_bytes());
-        buf.extend_from_slice(&self.rng_state.to_le_bytes());
-        buf
+        .encode()
     }
 
     fn decode(buf: &[u8]) -> Result<Self> {
-        if buf.len() != 39 || buf[0] != 1 {
-            return Err(PgError::internal("corrupt HNSW metadata"));
-        }
-        let m = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
-        let ef_construction = u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]);
-        let metric = buf[9];
-        let has_ep = buf[10] != 0;
-        let ep = u64::from_le_bytes([buf[11], buf[12], buf[13], buf[14], buf[15], buf[16], buf[17], buf[18]]);
-        let max_level = u32::from_le_bytes([buf[19], buf[20], buf[21], buf[22]]);
-        let count = u64::from_le_bytes([buf[23], buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30]]);
-        let rng_state = u64::from_le_bytes([buf[31], buf[32], buf[33], buf[34], buf[35], buf[36], buf[37], buf[38]]);
+        let d = crate::vector_sq8::DecodedHnswMeta::decode(buf)?;
         Ok(Self {
-            m,
-            ef_construction,
-            metric,
-            entry_point: has_ep.then_some(ep),
-            max_level,
-            count,
-            rng_state,
+            m: d.m,
+            ef_construction: d.ef_construction,
+            metric: d.metric,
+            entry_point: d.entry_point,
+            max_level: d.max_level,
+            count: d.count,
+            rng_state: d.rng_state,
+            quant_mode: d.quant_mode,
+            dim: d.dim,
         })
+    }
+}
+
+fn metric_from_u8(code: u8) -> VectorMetric {
+    match code {
+        1 => VectorMetric::Cosine,
+        2 => VectorMetric::InnerProduct,
+        3 => VectorMetric::L1,
+        4 => VectorMetric::Hamming,
+        5 => VectorMetric::Jaccard,
+        _ => VectorMetric::L2,
     }
 }
 
@@ -1402,27 +1409,6 @@ fn l1_f32_neon_safe(a: &[f32], b: &[f32]) -> f32 {
     unsafe { fast_l1_f32_neon(a, b) }
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[inline(always)]
-fn dot_f32_avx2_safe(a: &[f32], b: &[f32]) -> f32 {
-    // SAFETY: Caller verified AVX2+FMA before calling or storing this function pointer.
-    unsafe { fast_dot_f32_avx2(a, b) }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[inline(always)]
-fn l2_sq_f32_avx2_safe(a: &[f32], b: &[f32]) -> f32 {
-    // SAFETY: Caller verified AVX2+FMA before calling or storing this function pointer.
-    unsafe { fast_l2_sq_f32_avx2(a, b) }
-}
-
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[inline(always)]
-fn l1_f32_avx2_safe(a: &[f32], b: &[f32]) -> f32 {
-    // SAFETY: Caller verified AVX2+FMA before calling or storing this function pointer.
-    unsafe { fast_l1_f32_avx2(a, b) }
-}
-
 fn cosine_from_dot(dot: f32) -> f32 {
     if dot.is_finite() { 1.0 - dot.clamp(-1.0, 1.0) } else { f32::NAN }
 }
@@ -1437,7 +1423,10 @@ fn resolve_dot_fn() -> F32DistFn {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            return dot_f32_avx2_safe;
+            return |a, b| {
+                // SAFETY: Feature check above verified AVX2+FMA before returning this closure.
+                unsafe { fast_dot_f32_avx2(a, b) }
+            };
         }
     }
     #[allow(unreachable_code)]
@@ -1452,7 +1441,10 @@ fn resolve_l2_sq_fn() -> F32DistFn {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            return l2_sq_f32_avx2_safe;
+            return |a, b| {
+                // SAFETY: Feature check above verified AVX2+FMA before returning this closure.
+                unsafe { fast_l2_sq_f32_avx2(a, b) }
+            };
         }
     }
     #[allow(unreachable_code)]
@@ -1467,7 +1459,10 @@ fn resolve_l1_fn() -> F32DistFn {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            return l1_f32_avx2_safe;
+            return |a, b| {
+                // SAFETY: Feature check above verified AVX2+FMA before returning this closure.
+                unsafe { fast_l1_f32_avx2(a, b) }
+            };
         }
     }
     #[allow(unreachable_code)]
@@ -1487,7 +1482,10 @@ fn resolve_dist_fn(metric: VectorMetric) -> Option<F32DistFn> {
             {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-                    return Some(|a, b| cosine_from_dot(dot_f32_avx2_safe(a, b)));
+                    return Some(|a, b| {
+                        // SAFETY: Feature check above verified AVX2+FMA before returning this closure.
+                        cosine_from_dot(unsafe { fast_dot_f32_avx2(a, b) })
+                    });
                 }
                 Some(|a, b| cosine_from_dot(fast_dot_f32_scalar(a, b)))
             }
@@ -1501,7 +1499,10 @@ fn resolve_dist_fn(metric: VectorMetric) -> Option<F32DistFn> {
             {
                 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
                 if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-                    return Some(|a, b| -dot_f32_avx2_safe(a, b));
+                    return Some(|a, b| {
+                        // SAFETY: Feature check above verified AVX2+FMA before returning this closure.
+                        -unsafe { fast_dot_f32_avx2(a, b) }
+                    });
                 }
                 Some(|a, b| -fast_dot_f32_scalar(a, b))
             }
@@ -2605,11 +2606,25 @@ fn flush_hnsw_flat(
             key_offsets.push(keys.len() as u32);
             val_offsets.push(vals.len() as u32);
         }
+        if meta.quant_mode == crate::vector_sq8::QUANT_SQ8 {
+            let metric = metric_from_u8(meta.metric);
+            for i in 0..n {
+                if let Elem::Dense(v) = &elems[i]
+                    && let Some(qb) = crate::vector_sq8::encode_sq8_if_supported(metric, v)
+                {
+                    keys.extend_from_slice(&crate::vector_sq8::sq8_key(idx_oid, rowids[i]));
+                    vals.extend_from_slice(&qb);
+                    key_offsets.push(keys.len() as u32);
+                    val_offsets.push(vals.len() as u32);
+                }
+            }
+        }
         ex.txn().put_sorted_packed(key_offsets, val_offsets, keys, vals)?;
         return Ok(n as u64);
     }
 
     let mut encode_buf: Vec<u8> = Vec::with_capacity(avg_node_bytes);
+    let sq8_metric = (meta.quant_mode == crate::vector_sq8::QUANT_SQ8).then(|| metric_from_u8(meta.metric));
     for i in 0..n {
         ex.tick(&mut ticks)?;
         encode_buf.clear();
@@ -2629,6 +2644,11 @@ fn flush_hnsw_flat(
             rowids,
         );
         ex.txn().put(&node_key_stack(idx_oid, rowids[i]), &encode_buf)?;
+        if let (Some(metric), Elem::Dense(v)) = (sq8_metric, &elems[i])
+            && let Some(qb) = crate::vector_sq8::encode_sq8_if_supported(metric, v)
+        {
+            ex.txn().put(&crate::vector_sq8::sq8_key(idx_oid, rowids[i]), &qb)?;
+        }
     }
     save_hnsw_meta(ex, idx_oid, meta)?;
     Ok(n as u64)
@@ -2685,6 +2705,20 @@ fn hnsw_build_from_rows(
 
     let n = rowids.len();
     let store = MemVecStore::new(info.metric, elems);
+    if meta.quant_mode == crate::vector_sq8::QUANT_SQ8 {
+        meta.dim = if store.flat_dim > 0 {
+            store.flat_dim as u32
+        } else {
+            store
+                .elems
+                .iter()
+                .find_map(|e| match e {
+                    Elem::Dense(v) if !v.is_empty() => Some(v.len() as u32),
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
+    }
     if store.safe_f32 && n <= u32::MAX as usize {
         match info.metric {
             VectorMetric::L2 => {
@@ -2845,6 +2879,18 @@ fn hnsw_build_from_rows(
             key_offsets.push(keys.len() as u32);
             val_offsets.push(vals.len() as u32);
         }
+        if meta.quant_mode == crate::vector_sq8::QUANT_SQ8 {
+            for (&rowid, elem) in rowids.iter().zip(store.elems.iter()).take(n) {
+                if let Elem::Dense(v) = elem
+                    && let Some(qb) = crate::vector_sq8::encode_sq8_if_supported(info.metric, v)
+                {
+                    keys.extend_from_slice(&crate::vector_sq8::sq8_key(idx_oid, rowid));
+                    vals.extend_from_slice(&qb);
+                    key_offsets.push(keys.len() as u32);
+                    val_offsets.push(vals.len() as u32);
+                }
+            }
+        }
         ex.txn().put_sorted_packed(key_offsets, val_offsets, keys, vals)?;
         return Ok(n as u64);
     }
@@ -2861,6 +2907,12 @@ fn hnsw_build_from_rows(
             &rowids,
         );
         ex.txn().put(&node_key_stack(idx_oid, rowids[i]), &encode_buf)?;
+        if meta.quant_mode == crate::vector_sq8::QUANT_SQ8
+            && let Elem::Dense(v) = &store.elems[i]
+            && let Some(qb) = crate::vector_sq8::encode_sq8_if_supported(info.metric, v)
+        {
+            ex.txn().put(&crate::vector_sq8::sq8_key(idx_oid, rowids[i]), &qb)?;
+        }
     }
     save_hnsw_meta(ex, idx_oid, &meta)?;
     Ok(n as u64)
@@ -2898,6 +2950,16 @@ fn hnsw_insert_elem(
         hnsw_delete_id(ex, idx_oid, info, rowid)?;
     }
     let mut meta = load_hnsw_meta(ex, idx_oid, info)?;
+    if info.quant.is_sq8()
+        && let Elem::Dense(v) = &elem
+        && let Some(qb) = crate::vector_sq8::encode_sq8_if_supported(info.metric, v)
+    {
+        meta.quant_mode = crate::vector_sq8::QUANT_SQ8;
+        if meta.dim == 0 {
+            meta.dim = v.len() as u32;
+        }
+        ex.txn().put(&crate::vector_sq8::sq8_key(idx_oid, rowid), &qb)?;
+    }
     let level = random_level(meta.m as usize, &mut meta.rng_state);
     let m = meta.m as usize;
     let m0 = m.saturating_mul(2);
@@ -3038,6 +3100,9 @@ fn hnsw_delete_id(ex: &mut Executor, idx_oid: Oid, info: VectorIndexInfo, rowid:
         }
     }
     ex.txn().delete(&node_key(idx_oid, rowid))?;
+    if info.quant.is_sq8() {
+        ex.txn().delete(&crate::vector_sq8::sq8_key(idx_oid, rowid))?;
+    }
 
     let mut meta = load_hnsw_meta(ex, idx_oid, info)?;
     meta.count = meta.count.saturating_sub(1);
@@ -3094,6 +3159,9 @@ pub struct HnswSearch {
     query: Result<PreparedQuery>,
     mode: IterativeScan,
     ef: usize,
+    quant: crate::vector_sq8::HnswQuantOptions,
+    sq8_query: Option<Vec<u8>>,
+    sq8_cache: Option<crate::vector_sq8::DiskHnswNodeCache>,
     /// Immutable snapshot graph when served from `HNSW_CACHE`.
     cached_graph: Option<Arc<CachedHnswGraph>>,
     cached_visited: Vec<u64>,
@@ -4286,6 +4354,17 @@ impl HnswSearch {
             .unwrap_or(DEFAULT_HNSW_EF_SEARCH)
             .clamp(1, 1000);
         let mode = IterativeScan::from_guc(ex.se().guc.get("hnsw.iterative_scan").as_deref());
+        let sq8_query = if info.quant.is_sq8()
+            && let Elem::Dense(ref v) = query
+        {
+            crate::vector_sq8::encode_sq8_if_supported(info.metric, v)
+        } else {
+            None
+        };
+        let sq8_cache = info
+            .quant
+            .is_sq8()
+            .then(|| crate::vector_sq8::DiskHnswNodeCache::with_mb(info.quant.node_cache_mb));
         let query = Ok(PreparedQuery::from_elem(info.metric, query));
         Self {
             idx_oid,
@@ -4293,6 +4372,9 @@ impl HnswSearch {
             query,
             mode,
             ef,
+            quant: info.quant,
+            sq8_query,
+            sq8_cache,
             cached_graph: None,
             cached_visited: Vec::new(),
             cached_emitted: Vec::new(),
@@ -4316,6 +4398,15 @@ impl HnswSearch {
             .unwrap_or(DEFAULT_HNSW_EF_SEARCH)
             .clamp(1, 1000);
         let mode = IterativeScan::from_guc(ex.se().guc.get("hnsw.iterative_scan").as_deref());
+        let sq8_query = if info.quant.is_sq8() {
+            crate::vector_sq8::encode_sq8_if_supported(info.metric, &query)
+        } else {
+            None
+        };
+        let sq8_cache = info
+            .quant
+            .is_sq8()
+            .then(|| crate::vector_sq8::DiskHnswNodeCache::with_mb(info.quant.node_cache_mb));
         let query = elem_from_query_f32(info.metric, &query)
             .map(|elem| PreparedQuery::from_elem(info.metric, elem));
         Self {
@@ -4324,6 +4415,9 @@ impl HnswSearch {
             query,
             mode,
             ef,
+            quant: info.quant,
+            sq8_query,
+            sq8_cache,
             cached_graph: None,
             cached_visited: Vec::new(),
             cached_emitted: Vec::new(),
@@ -4344,7 +4438,10 @@ impl HnswSearch {
         let _ = self.query.as_ref().map_err(Clone::clone)?;
 
         // Fast path: immutable snapshot-keyed CSR graph cache (zero KV lookups after cold build).
-        if let Some(graph) = acquire_cached_hnsw_graph(ex, self.idx_oid, self.metric)? {
+        // SQ8 indexes use the bounded disk-backed node cache instead of pinning full f32 graphs.
+        if !self.quant.is_sq8()
+            && let Some(graph) = acquire_cached_hnsw_graph(ex, self.idx_oid, self.metric)?
+        {
             let query = self.query.as_ref().map_err(Clone::clone)?;
             if self.mode == IterativeScan::Off {
                 // Defer full search to next_batch_cached using thread-local scratch (zero allocs).
@@ -4604,6 +4701,124 @@ impl HnswSearch {
         }
         if self.cached_graph.is_some() {
             return self.next_batch_cached();
+        }
+        if self.quant.is_sq8()
+            && let (Some(q_sq8), Some(cache)) = (self.sq8_query.as_ref(), self.sq8_cache.as_mut())
+        {
+            use crate::vector_sq8::Quantizer as _;
+            let target = if self.mode == IterativeScan::Off {
+                self.ef
+            } else {
+                self.ef.min(MAX_SCAN_TUPLES.saturating_sub(self.scanned))
+            };
+            if target == 0 {
+                self.exhausted = true;
+                return Ok(Vec::new());
+            }
+            let beam_ef = if self.quant.rerank {
+                target.saturating_mul(self.quant.rerank_k_mult).max(target).min(MAX_SCAN_TUPLES)
+            } else {
+                target
+            };
+            let query = self.query.as_ref().map_err(Clone::clone)?;
+            let is_bit = self.metric.is_bit();
+            let quantizer = crate::vector_sq8::Sq8Quantizer;
+            let mut batch: Vec<(f64, u64)> = Vec::with_capacity(beam_ef);
+            let mut l0_scratch: Vec<u64> = Vec::with_capacity(64);
+            while batch.len() < beam_ef {
+                let Some(cur) = self.candidates.pop() else {
+                    self.exhausted = true;
+                    break;
+                };
+                if self.emitted.insert(cur.id) {
+                    batch.push((cur.dist, cur.id));
+                    self.scanned += 1;
+                }
+                let neighbors = if let Some(hit) = cache.get(self.idx_oid, cur.id)
+                    && let Some(l0) = hit.layer_neighbors(0)
+                {
+                    l0_scratch.clear();
+                    l0_scratch.extend_from_slice(l0);
+                    l0_scratch.as_slice()
+                } else {
+                    let Some(bytes) = ex.txn().get(&node_key_stack(self.idx_oid, cur.id))? else {
+                        continue;
+                    };
+                    let (_, layers_buf) = split_hnsw_node_raw(&bytes, is_bit)?;
+                    let Some(raw_l0) = raw_layer_neighbors(layers_buf, 0)? else {
+                        continue;
+                    };
+                    decode_neighbor_ids(raw_l0, &mut l0_scratch);
+                    let qb = crate::vector_sq8::load_sq8_bytes(&*ex.txn(), self.idx_oid, cur.id)?
+                        .unwrap_or_default();
+                    cache.insert(
+                        self.idx_oid,
+                        cur.id,
+                        crate::vector_sq8::CachedDiskNode::new(qb, vec![l0_scratch.clone()]),
+                    );
+                    l0_scratch.as_slice()
+                };
+                for &nb_id in neighbors {
+                    if !self.visited.insert(nb_id) {
+                        continue;
+                    }
+                    let d = if let Some(hit) = cache.get(self.idx_oid, nb_id)
+                        && !hit.qbytes.is_empty()
+                    {
+                        quantizer.distance(self.metric, q_sq8, &hit.qbytes)?
+                    } else if let Some(nb_q) =
+                        crate::vector_sq8::load_sq8_bytes(&*ex.txn(), self.idx_oid, nb_id)?
+                    {
+                        let d = quantizer.distance(self.metric, q_sq8, &nb_q)?;
+                        let nb_l0 = if let Some(nb_bytes) =
+                            ex.txn().get(&node_key_stack(self.idx_oid, nb_id))?
+                        {
+                            let (_, nb_layers) = split_hnsw_node_raw(&nb_bytes, is_bit)?;
+                            if let Some(raw_l0) = raw_layer_neighbors(nb_layers, 0)? {
+                                let mut l0 = Vec::with_capacity(raw_l0.len() / 8);
+                                decode_neighbor_ids(raw_l0, &mut l0);
+                                vec![l0]
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        cache.insert(
+                            self.idx_oid,
+                            nb_id,
+                            crate::vector_sq8::CachedDiskNode::new(nb_q, nb_l0),
+                        );
+                        d
+                    } else {
+                        let Some(nb_bytes) = ex.txn().get(&node_key_stack(self.idx_oid, nb_id))? else {
+                            continue;
+                        };
+                        let (nb_payload, _) = split_hnsw_node_raw(&nb_bytes, is_bit)?;
+                        query.dist_to_raw(self.metric, nb_payload)
+                    };
+                    self.candidates.push(MinDist { dist: d, id: nb_id });
+                }
+                if self.scanned >= MAX_SCAN_TUPLES {
+                    self.exhausted = true;
+                    break;
+                }
+            }
+            if self.mode == IterativeScan::Off || self.candidates.is_empty() {
+                self.exhausted = true;
+            }
+            batch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            if self.quant.rerank {
+                for slot in &mut batch {
+                    if let Some(nb_bytes) = ex.txn().get(&node_key_stack(self.idx_oid, slot.1))? {
+                        let (nb_payload, _) = split_hnsw_node_raw(&nb_bytes, is_bit)?;
+                        slot.0 = query.dist_to_raw(self.metric, nb_payload);
+                    }
+                }
+                batch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            }
+            batch.truncate(target);
+            return Ok(batch.into_iter().map(|(_, id)| id).collect());
         }
         let query = self.query.as_ref().map_err(Clone::clone)?;
         let is_bit = self.metric.is_bit();

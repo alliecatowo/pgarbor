@@ -221,9 +221,7 @@ fn lookup_target(ex: &mut Executor, schema: &str, name: &str) -> Result<Target> 
         ClassRef::Relation(oid) => (oid, oid, false),
         ClassRef::Index(oid) => (oid, snap.index(oid).map_or(oid, |i| i.table), true),
         ClassRef::Sequence(_) => return Err(refused(name, RelKind::Sequence)),
-        ClassRef::SystemIndex(_) => {
-            return Err(PgError::unimplemented("CAT-39", "statistics of a system catalog index"))
-        }
+        ClassRef::SystemIndex(_) => return Err(refused(name, RelKind::Index)),
     };
     // Held to the end of the transaction, as ANALYZE holds it.
     ex.cx.txn.lock_relation(table, LockMode::ShareUpdateExclusive, WaitPolicy::Block)?;

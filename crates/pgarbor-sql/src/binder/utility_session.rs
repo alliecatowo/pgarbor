@@ -208,7 +208,7 @@ fn render_arg(b: &mut Binder, expr: &Expr, zone: bool) -> Result<Arg> {
     }
 }
 
-/// Normalize a `SET TIME ZONE INTERVAL ...` value into PG's `interval '±HH:MM:SS'` text, or
+/// Normalize a `SET TIME ZONE INTERVAL ...` value into PG's `INTERVAL '[-]HH:MM:SS'` text, or
 /// reject months, days, or infinities with 22023.
 pub(crate) fn format_timezone_interval(
     env: &dyn pgarbor_types::context::TypeEnv,
@@ -234,9 +234,9 @@ pub(crate) fn format_timezone_interval(
         });
     }
     let secs = iv.micros.unsigned_abs() / 1_000_000;
-    let sign = if iv.micros < 0 { "-" } else { "+" };
+    let sign = if iv.micros < 0 { "-" } else { "" };
     let text = format!("{sign}{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
-    Ok(format!("interval '{text}'"))
+    Ok(format!("INTERVAL '{text}'"))
 }
 
 /// The value of a `SET` (one or several arguments). A single `DEFAULT` is [`SetValue::Default`];
@@ -724,7 +724,7 @@ mod tests {
             BoundStatement::Set(SetStmt {
                 scope: SetScope::Session,
                 name: "timezone".to_string(),
-                value: SetValue::Values(vec!["interval '+01:00:00'".to_string()]),
+                value: SetValue::Values(vec!["INTERVAL '01:00:00'".to_string()]),
             })
         );
         assert_eq!(out.notices.len(), 1);

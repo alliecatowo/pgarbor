@@ -422,6 +422,11 @@ pub(crate) fn parse_oidc_from(
     );
     let kid = match lookup("PGARBOR_OIDC_KID")? {
         Some(raw) if !raw.is_empty() => {
+            if has_disallowed_control_char(&raw) {
+                return Err(CliError::refused(
+                    "PGARBOR_OIDC_KID must not contain control or invisible formatting characters",
+                ));
+            }
             let trimmed = raw.trim().to_string();
             if trimmed.is_empty() {
                 return Err(CliError::refused("PGARBOR_OIDC_KID must not be blank"));
@@ -537,12 +542,14 @@ fn has_disallowed_control_char(s: &str) -> bool {
         c.is_control()
             || matches!(
                 c,
-                '\u{200E}'
-                    | '\u{200F}'
+                '\u{00AD}'
+                    | '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
                     | '\u{2028}'
                     | '\u{2029}'
                     | '\u{202A}'..='\u{202E}'
                     | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
             )
     })
 }
@@ -563,7 +570,7 @@ fn parse_mask_string_array(item: &toml_edit::Item, key: &str, idx: usize) -> Cli
             return Err(CliError::refused(format!("masking rule #{idx} key '{key}' entries must not have leading or trailing whitespace")));
         }
         if has_disallowed_control_char(s) {
-            return Err(CliError::refused(format!("masking rule #{idx} key '{key}' entries must not contain NUL or control characters")));
+            return Err(CliError::refused(format!("masking rule #{idx} key '{key}' entries must not contain control or invisible formatting characters")));
         }
         out.push(s.to_string());
     }
@@ -611,7 +618,7 @@ pub(crate) fn parse_masking_config_toml(text: &str) -> CliResult<pgarbor_wire::c
                         return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not have leading or trailing whitespace")));
                     }
                     if has_disallowed_control_char(s) {
-                        return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not contain NUL or control characters")));
+                        return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not contain control or invisible formatting characters")));
                     }
                     Ok(s.to_string())
                 };
@@ -1095,6 +1102,20 @@ mod tests {
             ("PGARBOR_OIDC_HS256_SECRET", good_secret), ("PGARBOR_OIDC_KID", "   "),
         ])).expect_err("blank kid");
         assert!(blank_kid.message.contains("PGARBOR_OIDC_KID"), "{}", blank_kid.message);
+        // Control and invisible formatting characters in PGARBOR_OIDC_KID must be rejected (B-P2-W51-4).
+        for bad_kid in [
+            "k1\u{0000}", "k1\n", "k\u{00AD}1", "\u{061C}k1", "k\u{200B}1", "k\u{200C}1", "k\u{200D}1", "\u{FEFF}k1", "k\u{202E}1",
+        ] {
+            let err = parse_oidc_from(map_lookup(&[
+                ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
+                ("PGARBOR_OIDC_HS256_SECRET", good_secret), ("PGARBOR_OIDC_KID", bad_kid),
+            ])).expect_err("bad kid");
+            assert!(
+                err.message.contains("control or invisible formatting characters"),
+                "kid={bad_kid:?} -> {}",
+                err.message
+            );
+        }
         // Asymmetric files mutually exclusive with HS256 and each other.
         let jwks_path = dir.path().join("jwks.json");
         let pem_path = dir.path().join("pub.pem");
@@ -1203,8 +1224,23 @@ mod tests {
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_roles = [\"adm\\u202ein\"]\n",
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_branches = [\"st\\u2066aging\"]\n",
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_branches = [\"st\\u2069aging\"]\n",
+            // Wave 52: B-P2-W51-4 — soft hyphen, ALM, ZWSP/ZWNJ/ZWJ, and BOM rejected too.
+            "[[rules]]\nschema = \"pub\\u00adlic\"\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\\u061cb\"\ncolumn = \"c\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\\u200bd\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\\u200cd\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\\u200dd\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_roles = [\"\\ufeffadmin\"]\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_branches = [\"st\\u200baging\"]\n",
         ] {
-            assert!(parse_masking_config_toml(bad).is_err(), "expected rejected: {bad}");
+            let err = parse_masking_config_toml(bad).expect_err(&format!("expected rejected: {bad}"));
+            if bad.contains("\\u") {
+                assert!(
+                    err.message.contains("control or invisible formatting characters"),
+                    "bad={bad} -> {}",
+                    err.message
+                );
+            }
         }
 
         // File + env fallback + symlink check.

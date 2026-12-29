@@ -495,3 +495,122 @@ fn ring_recovers_from_slot_b_when_slot_a_magic_is_corrupt() {
     assert!(peek_wal_ring_meta(f2.as_ref(), path).is_err());
     assert!(read_valid_frames(f2.as_ref(), path, &sb_after_adv, 0).is_err());
 }
+
+#[test]
+fn validate_v2_frame_len_and_append_encoded_batch_checks() {
+    let valid = encode_v2_commit_frame(&commit_frame(2, 1, 0x22), 4096, 1).unwrap();
+    assert!(ring_codec::validate_v2_frame_len(&valid).is_ok());
+
+    let mut bad_magic = valid.clone();
+    bad_magic[0..4].copy_from_slice(b"BAD!");
+    assert!(ring_codec::validate_v2_frame_len(&bad_magic).unwrap_err().message.contains("bad magic"));
+
+    let mut bad_padded = valid.clone();
+    bad_padded[64..72].copy_from_slice(&4096u64.to_le_bytes());
+    assert!(ring_codec::validate_v2_frame_len(&bad_padded).unwrap_err().message.contains("padded_len"));
+
+    let oversized = vec![0u8; (MAX_WAL_FRAME_BYTES + WAL_ALIGN) as usize];
+    assert!(
+        ring_codec::validate_v2_frame_len(&oversized)
+            .unwrap_err()
+            .message
+            .contains("MAX_WAL_FRAME_BYTES")
+    );
+
+    let mem = MemVfs::new();
+    let vfs = Arc::new(RingCountVfs::new(mem));
+    let sb = sample_sb();
+    let path = Path::new("/batch_validate.wal");
+    let mut ring = WalRing::create_unchecked_min(
+        vfs,
+        path,
+        sample_hdr(&sb, 0),
+        64 * 1024,
+        SyncMode::Full,
+        WalSyncMethod::Fdatasync,
+    )
+    .unwrap();
+    assert!(
+        ring.append_encoded_batch(&mut [(CommitSeq(2), bad_magic)])
+            .unwrap_err()
+            .message
+            .contains("bad magic")
+    );
+    assert!(
+        ring.append_encoded_batch(&mut [(CommitSeq(2), bad_padded)])
+            .unwrap_err()
+            .message
+            .contains("padded_len")
+    );
+    assert!(
+        ring.append_encoded_batch(&mut [(CommitSeq(2), oversized)])
+            .unwrap_err()
+            .message
+            .contains("MAX_WAL_FRAME_BYTES")
+    );
+}
+
+#[test]
+fn ring_batch_bufs_shrink_after_oversized_batches() {
+    fn raw_pgw2_frame(seq: u64, total_len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; total_len];
+        let payload_len = (total_len - WAL_V2_FRAME_HEADER_LEN - WAL_V2_FRAME_CRC_LEN) as u64;
+        ring_codec::write_v2_header_fields(
+            &mut buf,
+            &ring_codec::V2FrameFields {
+                frame_kind: WAL_V2_FRAME_COMMIT,
+                wal_epoch: 1,
+                commit_seq: CommitSeq(seq),
+                directory_root: PageId(1),
+                page_count: 1,
+                feature_flags: FEATURE_ROW_PLACEMENT,
+                entry_count: 0,
+                payload_len,
+                padded_len: total_len as u64,
+            },
+        );
+        buf
+    }
+
+    let mem = MemVfs::new();
+    let vfs = Arc::new(RingCountVfs::new(mem));
+    let sb = sample_sb();
+    let path = Path::new("/batch_shrink.wal");
+    let five_mib = 5 * 1024 * 1024;
+    let mut ring = WalRing::create_unchecked_min(
+        vfs,
+        path,
+        sample_hdr(&sb, 0),
+        WAL_V2_MIN_RING_BYTES,
+        SyncMode::Off,
+        WalSyncMethod::Fdatasync,
+    )
+    .unwrap();
+
+    // Unwrapped oversized batch grows batch_buf1 > 4 MiB, then shrinks back <= 4 MiB.
+    let (accepted, res) = ring
+        .append_encoded_batch(&mut [(CommitSeq(2), raw_pgw2_frame(2, five_mib))])
+        .unwrap();
+    assert_eq!(accepted, 1);
+    assert!(matches!(res, ring::RingAppendResult::Appended { last_seq: CommitSeq(2), .. }));
+    let (c1, c2) = ring.batch_buf_capacities();
+    assert!(c1 <= ring::WAL_SCRATCH_RETAIN_BYTES, "batch_buf1 cap {c1} exceeded retain limit");
+    assert!(c2 <= ring::WAL_SCRATCH_RETAIN_BYTES, "batch_buf2 cap {c2} exceeded retain limit");
+
+    // Wrapped oversized batch grows batch_buf2 > 4 MiB, then shrinks back <= 4 MiB.
+    ring.advance_header(CommitSeq(3), 0, 6 * 1024 * 1024).unwrap();
+    let (accepted_fill, _) = ring
+        .append_encoded_batch(&mut [(CommitSeq(4), raw_pgw2_frame(4, 8 * 1024 * 1024))])
+        .unwrap();
+    assert_eq!(accepted_fill, 1);
+    assert_eq!(ring.write_cursor(), 14 * 1024 * 1024);
+
+    let (accepted_wrap, res_wrap) = ring
+        .append_encoded_batch(&mut [(CommitSeq(5), raw_pgw2_frame(5, five_mib))])
+        .unwrap();
+    assert_eq!(accepted_wrap, 1);
+    assert!(matches!(res_wrap, ring::RingAppendResult::Appended { last_seq: CommitSeq(5), .. }));
+    let (c1, c2) = ring.batch_buf_capacities();
+    assert!(c1 <= ring::WAL_SCRATCH_RETAIN_BYTES, "batch_buf1 cap {c1} exceeded retain limit");
+    assert!(c2 <= ring::WAL_SCRATCH_RETAIN_BYTES, "batch_buf2 cap {c2} exceeded retain limit");
+}

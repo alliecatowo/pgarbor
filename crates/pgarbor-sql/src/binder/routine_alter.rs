@@ -245,5 +245,66 @@ fn attributes(b: &mut Binder<'_>, func: Oid, name: &QualName, options: &[Routine
         support,
         ..FunctionChanges::default()
     };
-    Ok(AlterAction::FunctionAttrs { func, changes, config: attrs.config()? })
+    let config = attrs.config()?;
+    for s in &attrs.settings {
+        super::routine::emit_setting_warnings(b, s);
+    }
+    Ok(AlterAction::FunctionAttrs { func, changes, config })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binder::context::{BindContext, BindSession};
+    use crate::ir::ConfigChange;
+    use pgarbor_common::Severity;
+    use pgarbor_types::context::IoConfig;
+
+    #[test]
+    fn alter_function_set_time_zone_interval_warns_and_clamps() {
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let create = crate::parse_one("CREATE FUNCTION public.f_alt_tz() RETURNS int LANGUAGE sql AS 'SELECT 1'")
+            .expect("parses");
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let BoundStatement::CreateFunction(cf) = crate::bind(&create, &ctx).expect("binds").statement else {
+            panic!("expected CreateFunction");
+        };
+        let (_, env2) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            t.create_function(&cf.function, cf.or_replace)?;
+            Ok(())
+        })
+        .expect("creates function");
+        let ctx2 = BindContext {
+            env: &env2,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let raw = crate::parse_one("ALTER FUNCTION public.f_alt_tz() SET TIME ZONE INTERVAL(40000) '01:00'")
+            .expect("parses");
+        let out = crate::bind(&raw, &ctx2).expect("binds");
+        assert_eq!(out.notices.len(), 1);
+        assert_eq!(out.notices[0].severity, Severity::Warning);
+        assert_eq!(out.notices[0].sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(out.notices[0].message, "INTERVAL(40000) precision reduced to maximum allowed, 6");
+        let BoundStatement::Alter(act) = out.statement else {
+            panic!("expected Alter");
+        };
+        let AlterAction::FunctionAttrs { config, .. } = *act else {
+            panic!("expected FunctionAttrs");
+        };
+        assert_eq!(
+            config,
+            vec![ConfigChange::Set { name: "timezone".into(), values: vec!["INTERVAL '01:00:00'".into()] }]
+        );
+    }
 }

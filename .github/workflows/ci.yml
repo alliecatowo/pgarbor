@@ -560,6 +560,18 @@ jobs:
             cargo-wasm-v2-${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || 'full' }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
             cargo-wasm-v2-${{ runner.os }}-${{ github.event_name == 'pull_request' && 'pr' || 'full' }}-
             cargo-wasm-v2-${{ runner.os }}-
+      - name: Clippy -D warnings (pgarbor-wasm, wasm32-unknown-unknown)
+        env:
+          MISE_AUTO_INSTALL: "false"
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            export CARGO_PROFILE_RELEASE_LTO=off
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
+          rustup target add wasm32-unknown-unknown
+          cargo clippy --locked -p pgarbor-wasm --target wasm32-unknown-unknown --release --lib -- -D warnings
       - name: Build WASM and run Node smoke
         env:
           MISE_AUTO_INSTALL: "false"

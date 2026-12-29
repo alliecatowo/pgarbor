@@ -349,9 +349,6 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     }
 
     // Step 5: kind dispatch.
-    if variadic_kw && (matches!(resolved.kind, ProcKind::Window) || f.over.is_some()) {
-        return Err(PgError::unimplemented("SQL-12", format!("VARIADIC call of window function {qdisp}")));
-    }
     match resolved.kind {
         ProcKind::Procedure => {
             let sig = func::signature_string(b.env, &shown, &arg_oids)?;
@@ -1736,5 +1733,74 @@ mod tests {
         let err = crate::bind(&stmt, &ctx).expect_err("must reject cross-database reference");
         assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
         assert_eq!(err.message, "cross-database references are not implemented: otherdb.s.t.*");
+    }
+
+    #[test]
+    fn variadic_window_function_call_binds() -> Result<()> {
+        use crate::binder::context::{BindContext, BindSession};
+        use crate::ir::{BoundStatement, ExprKind, QueryBody};
+        use pgarbor_catalog::builtin::{BOOTSTRAP_SUPERUSER, PUBLIC_NAMESPACE};
+        use pgarbor_catalog::model::{ArgMode, CatalogObject, FuncArg, FuncKind, FuncVolatility, Function};
+        use pgarbor_catalog::testing;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut func_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            func_oid = t.new_oid()?;
+            t.put(CatalogObject::Function(Function {
+                oid: func_oid,
+                name: "win_var".to_string(),
+                namespace: PUBLIC_NAMESPACE,
+                owner: BOOTSTRAP_SUPERUSER,
+                kind: FuncKind::Window,
+                language: 12,
+                args: vec![FuncArg {
+                    name: "xs".to_string(),
+                    type_oid: oids::INT4_ARRAY,
+                    mode: ArgMode::Variadic,
+                    default: None,
+                }],
+                ret: oids::INT4,
+                retset: false,
+                volatility: FuncVolatility::Immutable,
+                strict: false,
+                security_definer: false,
+                leakproof: false,
+                parallel: b'u',
+                cost: 100.0,
+                rows: 0.0,
+                support: 0,
+                body: String::new(),
+                probin: None,
+                sql_body: None,
+                extensions: Vec::new(),
+                config: Vec::new(),
+                acl: None,
+                depends_on: Vec::new(),
+            }))?;
+            Ok(())
+        })?;
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: Default::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let stmt = crate::parse_one("SELECT public.win_var(VARIADIC ARRAY[1, 2]) OVER ()")?;
+        let BoundStatement::Query(q) = crate::bind(&stmt, &ctx)?.statement else {
+            panic!("expected Query");
+        };
+        let QueryBody::Select(sel) = q.body else {
+            panic!("expected Select");
+        };
+        let ExprKind::WindowFunc(wf) = &sel.target_list[0].expr.kind else {
+            panic!("expected WindowFunc");
+        };
+        assert_eq!(wf.func, func_oid);
+        assert_eq!(wf.args.len(), 1);
+        assert_eq!(wf.args[0].ty.oid, oids::INT4_ARRAY);
+        Ok(())
     }
 }

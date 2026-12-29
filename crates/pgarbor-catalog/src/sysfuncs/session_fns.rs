@@ -22,7 +22,7 @@
 //! | `pg_lock_status()` (SRF) | `LockRow` records |
 //! | `pg_cursor()` (SRF), `pg_prepared_statement()` (SRF) | `CursorRow` / `PreparedStatementRow` records |
 //! | `pg_available_extensions()`, `pg_available_extension_versions()` (SRF) | the bundled extensions, as in `vrel::pg_builtin` |
-//! | `pg_get_wal_replay_pause_state()`, `pg_get_loaded_modules()`, `pg_get_aios()`, `pg_get_backend_memory_contexts()`, `pg_get_shmem_allocations*()`, `pg_get_wait_events()`, `pg_timezone_abbrevs_*`, `pg_timezone_names()`, `pg_get_replication_slots()`, `pg_get_multixact_members()`, `pg_get_wal_resource_managers()`, `pg_get_wal_summarizer_state()`, `pg_prepared_xact`-family | `Err(PgError::unimplemented("CAT-48", "<function name>"))` for functions backing UNSUPPORTED relations; functions whose relations are correctly empty return an empty set |
+//! | `pg_get_wal_replay_pause_state()`, `pg_get_aios()`, `pg_get_backend_memory_contexts()`, `pg_get_shmem_allocations*()`, `pg_timezone_abbrevs_*`, `pg_timezone_names()`, `pg_get_replication_slots()`, `pg_get_multixact_members()`, `pg_get_wal_resource_managers()`, `pg_get_wal_summarizer_state()`, `pg_prepared_xact`-family | `Err(PgError::unimplemented("CAT-48", "<function name>"))` for functions backing UNSUPPORTED relations; functions whose relations are correctly empty return an empty set |
 //! Records are `Datum::Record(Vec<Datum>)` in the proc's OUT column order (`BuiltinProc::out_columns`).
 use std::net::IpAddr;
 
@@ -311,11 +311,11 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         }
         "pg_get_replication_slots" => Ok(ctx.session.replication_slots()?.into_iter().map(replication_slot_record).collect()),
         "pg_get_wal_resource_managers" => Ok(wal_resource_manager_records()),
-        "pg_get_loaded_modules"
-        | "pg_get_aios"
+        "pg_get_loaded_modules" => Ok(Vec::new()),
+        "pg_get_wait_events" => Ok(wait_event_records()),
+        "pg_get_aios"
         | "pg_get_backend_memory_contexts"
         | "pg_get_shmem_allocations"
-        | "pg_get_wait_events"
         | "pg_get_multixact_members" => Err(PgError::unimplemented("CAT-48", proc.name)),
         // PG: pg_numa_init() fails without libnuma, and the function raises elog(ERROR) before any row.
         "pg_get_shmem_allocations_numa" => Err(PgError::internal(crate::vrel::shmem::NUMA_UNAVAILABLE)),
@@ -435,6 +435,16 @@ fn wal_resource_manager_records() -> Vec<Datum> {
     WAL_RESOURCE_MANAGERS.iter().enumerate()
         .map(|(id, name)| Datum::record(vec![Datum::Int4(id as i32), Datum::text(*name), Datum::Bool(true)]))
         .collect()
+}
+
+/// Wait events backing `pg_wait_events`: `(type text, name text, description text)`.
+const WAIT_EVENTS: &str = include_str!("../vrel/wait_events.tsv");
+
+fn wait_event_records() -> Vec<Datum> {
+    WAIT_EVENTS.lines().filter_map(|l| {
+        let mut p = l.splitn(3, '\t');
+        Some(Datum::record(vec![Datum::text(p.next()?), Datum::text(p.next()?), Datum::text(p.next()?)]))
+    }).collect()
 }
 
 fn lock_record(l: &LockRow) -> Datum {
@@ -781,6 +791,10 @@ mod tests {
         assert_eq!(rm.len(), 22);
         assert!(matches!(&rm[0], Datum::Record(f) if f.len() == 3 && matches!(&f[0], Datum::Int4(0)) && f[1].as_str() == Some("XLOG") && matches!(&f[2], Datum::Bool(true))));
         assert!(matches!(&rm[21], Datum::Record(f) if matches!(&f[0], Datum::Int4(21)) && f[1].as_str() == Some("LogicalMessage")));
+        assert!(call_set(&c, proc_named("pg_get_loaded_modules"), &[])?.is_empty());
+        let we = call_set(&c, proc_named("pg_get_wait_events"), &[])?;
+        assert!(!we.is_empty());
+        assert!(we.iter().all(|r| matches!(r, Datum::Record(f) if f.len() == 3 && f.iter().all(|d| d.as_str().is_some()))));
         Ok(())
     }
 }

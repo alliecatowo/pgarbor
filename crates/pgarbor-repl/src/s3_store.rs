@@ -117,23 +117,29 @@ impl S3Config {
 fn non_empty_env(name: &str) -> Option<String> { std::env::var(name).ok().filter(|v| !v.is_empty()) }
 
 #[derive(Clone, Debug)]
-struct ParsedEndpoint { host: String, port: u16, host_header: String, base_path: String }
-struct HttpResponse { status: u16, body: Vec<u8> }
+pub(crate) struct ParsedEndpoint { pub(crate) host: String, pub(crate) port: u16, pub(crate) host_header: String, pub(crate) base_path: String }
+pub(crate) struct HttpResponse { pub(crate) status: u16, pub(crate) headers: Vec<(String, String)>, pub(crate) body: Vec<u8> }
+
+impl HttpResponse {
+    pub(crate) fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+}
 
 /// Pure-Rust HTTP/1.1 path-style S3 client implementing [`ObjectStore`].
 #[derive(Debug)]
 pub struct S3ObjectStore { cfg: S3Config, ep: ParsedEndpoint }
 
-fn reject_ctrl(val: &str, field: &str) -> Result<()> {
+pub(crate) fn reject_ctrl(val: &str, field: &str) -> Result<()> {
     if val.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid control character in S3 {field}")));
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid control character in {field}")));
     }
     Ok(())
 }
 
-fn reject_ctrl_or_space(val: &str, field: &str) -> Result<()> {
+pub(crate) fn reject_ctrl_or_space(val: &str, field: &str) -> Result<()> {
     if val.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid whitespace or control character in S3 {field}")));
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid whitespace or control character in {field}")));
     }
     Ok(())
 }
@@ -435,15 +441,19 @@ fn unescape_xml(s: &str) -> Result<String> {
 }
 
 fn parse_endpoint(raw: &str) -> Result<ParsedEndpoint> {
+    parse_http_endpoint(raw, "S3", "REPL-S3-TLS")
+}
+
+pub(crate) fn parse_http_endpoint(raw: &str, service: &str, tls_feature_id: &str) -> Result<ParsedEndpoint> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
-        return Err(PgError::new(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "S3 HTTPS endpoints require a TLS client stream, which is not available in this build; use an http:// endpoint (e.g. MinIO/LocalStack) or a local TLS proxy",
-        ).with_detail("pgarbor-unimplemented: REPL-S3-TLS"));
+        return Err(PgError::unimplemented(
+            tls_feature_id,
+            format!("{service} HTTPS endpoints require a TLS client stream, which is not available in this build; use an http:// endpoint or a local TLS proxy"),
+        ));
     }
     if !trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("expected http:// S3 endpoint, got {raw:?}")));
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("expected http:// {service} endpoint, got {raw:?}")));
     }
     let rest = &trimmed[7..];
     let (authority, base_path) = rest.find('/').map_or((rest, String::new()), |i| (&rest[..i], rest[i..].to_string()));
@@ -467,7 +477,7 @@ fn parse_endpoint(raw: &str) -> Result<ParsedEndpoint> {
     Ok(ParsedEndpoint { host, port, host_header, base_path })
 }
 
-fn parse_port(s: &str, raw: &str) -> Result<u16> {
+pub(crate) fn parse_port(s: &str, raw: &str) -> Result<u16> {
     let p = s.parse::<u16>().map_err(|_| PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid port in {raw:?}")))?;
     if p == 0 { return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("port must be nonzero in {raw:?}"))); }
     Ok(p)
@@ -482,19 +492,19 @@ fn is_retryable_io(e: &std::io::Error) -> bool {
     )
 }
 
-fn compute_deadline(timeout: Duration) -> Result<Instant> {
+pub(crate) fn compute_deadline(timeout: Duration) -> Result<Instant> {
     Instant::now().checked_add(timeout)
-        .ok_or_else(|| PgError::new(SqlState::INVALID_PARAMETER_VALUE, "S3 timeout overflows Instant"))
+        .ok_or_else(|| PgError::new(SqlState::INVALID_PARAMETER_VALUE, "HTTP timeout overflows Instant"))
 }
 
-fn sleep_backoff(deadline: Instant, attempt: usize) -> bool {
+pub(crate) fn sleep_backoff(deadline: Instant, attempt: usize) -> bool {
     let Some(rem) = deadline.checked_duration_since(Instant::now()) else { return false };
     if rem.is_zero() { return false; }
     std::thread::sleep(Duration::from_millis(20u64 << attempt.min(6)).min(rem));
     Instant::now() < deadline
 }
 
-fn resolve_with_deadline(host: &str, port: u16, deadline: Instant) -> std::io::Result<Vec<std::net::SocketAddr>> {
+pub(crate) fn resolve_with_deadline(host: &str, port: u16, deadline: Instant) -> std::io::Result<Vec<std::net::SocketAddr>> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(vec![std::net::SocketAddr::new(ip, port)]);
     }
@@ -518,10 +528,10 @@ fn io_err(ctx: &str, e: &std::io::Error) -> (PgError, bool) {
     (PgError::io(ctx, e), is_retryable_io(e))
 }
 
-struct DeadlineStream { inner: TcpStream, deadline: Instant }
+pub(crate) struct DeadlineStream { pub(crate) inner: TcpStream, pub(crate) deadline: Instant }
 
 impl DeadlineStream {
-    fn remaining(&self) -> std::io::Result<Duration> {
+    pub(crate) fn remaining(&self) -> std::io::Result<Duration> {
         let now = Instant::now();
         if now >= self.deadline {
             return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "S3 request deadline exceeded"));
@@ -563,7 +573,7 @@ impl Write for DeadlineStream {
     }
 }
 
-fn send_http_once_deadline(
+pub(crate) fn send_http_once_deadline(
     ep: &ParsedEndpoint, method: &str, target: &str, headers: &[(String, String)], body: &[u8], deadline: Instant, max_body: usize,
 ) -> std::result::Result<HttpResponse, (PgError, bool)> {
     let addrs = resolve_with_deadline(&ep.host, ep.port, deadline)
@@ -604,7 +614,7 @@ fn read_http_response(stream: DeadlineStream, is_head: bool, max_body: usize) ->
 }
 
 fn read_http_response_from(reader: &mut impl BufRead, is_head: bool, max_body: usize) -> std::result::Result<HttpResponse, (PgError, bool)> {
-    let (status, chunked, content_len) = {
+    let (status, chunked, content_len, headers) = {
         let mut interim = 0usize;
         loop {
             let mut line = String::new();
@@ -615,7 +625,7 @@ fn read_http_response_from(reader: &mut impl BufRead, is_head: bool, max_body: u
             let status = (matches!(ver, "HTTP/1.0" | "HTTP/1.1") && code_s.len() == 3 && code_s.bytes().all(|b| b.is_ascii_digit()))
                 .then(|| code_s.parse::<u16>().ok()).flatten()
                 .ok_or_else(|| (PgError::new(SqlState::IO_ERROR, format!("bad S3 status line: {line:?}")), false))?;
-            let (mut chunked, mut content_len) = (false, None::<usize>);
+            let (mut chunked, mut content_len, mut headers) = (false, None::<usize>, Vec::new());
             loop {
                 let mut h = String::new();
                 let hlen = read_bounded(reader, &mut h, MAX_HEADER_BYTES - used)?;
@@ -625,18 +635,19 @@ fn read_http_response_from(reader: &mut impl BufRead, is_head: bool, max_body: u
                 if t.is_empty() { break; }
                 let (k, v) = t.split_once(':').ok_or_else(|| (PgError::new(SqlState::IO_ERROR, "malformed S3 header"), false))?;
                 let kn = k.trim();
+                let val = v.trim();
                 if kn.eq_ignore_ascii_case("transfer-encoding") {
-                    if chunked || !v.trim().eq_ignore_ascii_case("chunked") {
+                    if chunked || !val.eq_ignore_ascii_case("chunked") {
                         return Err((PgError::new(SqlState::IO_ERROR, "unsupported or duplicate Transfer-Encoding"), false));
                     }
                     chunked = true;
                 } else if kn.eq_ignore_ascii_case("content-length") {
-                    let raw = v.trim();
-                    if content_len.is_some() || raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                    if content_len.is_some() || val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
                         return Err((PgError::new(SqlState::IO_ERROR, "duplicate or bad Content-Length"), false));
                     }
-                    content_len = Some(raw.parse::<usize>().map_err(|_| (PgError::new(SqlState::IO_ERROR, "bad Content-Length"), false))?);
+                    content_len = Some(val.parse::<usize>().map_err(|_| (PgError::new(SqlState::IO_ERROR, "bad Content-Length"), false))?);
                 }
+                headers.push((kn.to_ascii_lowercase(), val.to_string()));
             }
             if chunked && content_len.is_some() {
                 return Err((PgError::new(SqlState::IO_ERROR, "conflicting Transfer-Encoding and Content-Length"), false));
@@ -651,7 +662,7 @@ fn read_http_response_from(reader: &mut impl BufRead, is_head: bool, max_body: u
             if status == 101 {
                 return Err((PgError::new(SqlState::IO_ERROR, "unexpected HTTP 101 Switching Protocols"), false));
             }
-            break (status, chunked, content_len);
+            break (status, chunked, content_len, headers);
         }
     };
     let body = if is_head || matches!(status, 204 | 304) { Vec::new() }
@@ -674,7 +685,7 @@ fn read_http_response_from(reader: &mut impl BufRead, is_head: bool, max_body: u
         if buf.len() > max_body { return Err((PgError::new(SqlState::IO_ERROR, "S3 body exceeds cap"), false)); }
         buf
     };
-    Ok(HttpResponse { status, body })
+    Ok(HttpResponse { status, headers, body })
 }
 
 fn read_bounded(r: &mut impl BufRead, out: &mut String, cap: usize) -> std::result::Result<usize, (PgError, bool)> {

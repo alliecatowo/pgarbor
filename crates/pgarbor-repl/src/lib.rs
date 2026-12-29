@@ -369,6 +369,7 @@ pub mod primary;
 pub mod protocol;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod reclaim;
+#[cfg(not(target_arch = "wasm32"))] pub mod oci_store;
 #[cfg(not(target_arch = "wasm32"))] pub mod s3_store;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod standby;
