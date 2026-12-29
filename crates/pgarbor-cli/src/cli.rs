@@ -256,8 +256,17 @@ pub enum Command {
     #[command(after_help = "Examples:\n  pgarbor compact app.pga")]
     Compact(CompactArgs),
     /// Find and explain problems with a database file or its environment.
-    #[command(after_help = "Examples:\n  pgarbor doctor app.pga")]
-    Doctor(FileArgs),
+    #[command(after_help = "Examples:\n  pgarbor doctor app.pga\n  pgarbor doctor app.pga --fix\n  pgarbor doctor app.pga --fix --compact")]
+    Doctor(DoctorArgs),
+    /// Manage the local git post-checkout hook for automatic branch switching.
+    #[command(name = "git-hook", subcommand, after_help = "Examples:\n  pgarbor git-hook install\n  pgarbor git-hook install --db app.pga --dry-run\n  pgarbor git-hook status\n  pgarbor git-hook uninstall")]
+    GitHook(GitHookCommand),
+    /// Check SQL statements against safety, access, and estimated-row policies.
+    #[command(subcommand, after_help = "Examples:\n  pgarbor guard check 'DELETE FROM users' --block-unbounded-dml\n  pgarbor guard check query.sql --policy guard.toml --db app.pga")]
+    Guard(GuardCommand),
+    /// Analyze a database read-only and emit SQL recommendations for schema, indexes, and bloat.
+    #[command(after_help = "Examples:\n  pgarbor advisor app.pga\n  pgarbor advisor app.pga --branch main --json")]
+    Advisor(AdvisorArgs),
     /// Manage the local web console.
     #[command(subcommand, after_help = "Examples:\n  pgarbor dashboard start")]
     Dashboard(DashboardCommand),
@@ -573,6 +582,109 @@ pub struct ExecArgs {
     /// Run again every SECONDS until Ctrl-C (like psql's \watch). Failed runs do not stop it.
     #[arg(long, value_name = "SECONDS")]
     pub watch: Option<f64>,
+}
+
+/// Arguments for `pgarbor doctor`.
+#[derive(Args, Debug)]
+pub struct DoctorArgs {
+    /// Database file (may be given with --db instead).
+    #[arg(value_name = "FILE")]
+    pub file: Option<PathBuf>,
+    #[command(flatten)]
+    pub db: DbFlag,
+    /// Safely remove unlocked temporary files and dead-PID lock or registry metadata.
+    #[arg(long)]
+    pub fix: bool,
+    /// With --fix, compact the database file when reclaimable space exceeds 25% of file size.
+    #[arg(long, requires = "fix")]
+    pub compact: bool,
+}
+
+/// Subcommands for `pgarbor git-hook`.
+#[derive(Subcommand, Debug)]
+pub enum GitHookCommand {
+    /// Install an idempotent post-checkout hook that switches PGArbor branches on git checkout.
+    #[command(after_help = "Examples:\n  pgarbor git-hook install\n  pgarbor git-hook install --db app.pga --dry-run")]
+    Install {
+        /// Optional database file passed as `--db` to `pgarbor branch for-git`.
+        #[arg(long = "db", value_name = "FILE")]
+        db: Option<PathBuf>,
+        /// Show what would change without modifying the hook file.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove the PGArbor block from the post-checkout hook while preserving user commands.
+    #[command(after_help = "Examples:\n  pgarbor git-hook uninstall\n  pgarbor git-hook uninstall --dry-run")]
+    Uninstall {
+        /// Show what would change without modifying the hook file.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Report whether the PGArbor post-checkout hook is installed.
+    #[command(after_help = "Examples:\n  pgarbor git-hook status\n  pgarbor --json git-hook status")]
+    Status,
+}
+
+/// Subcommands for `pgarbor guard`.
+#[derive(Subcommand, Debug)]
+pub enum GuardCommand {
+    /// Check an inline SQL string, SQL file, or stdin (`-`) against policy rules.
+    #[command(after_help = "Examples:\n  pgarbor guard check 'DELETE FROM users' --block-unbounded-dml\n  pgarbor guard check query.sql --deny-tables secrets --mask-columns email")]
+    Check(GuardCheckArgs),
+}
+
+/// Arguments for `pgarbor guard check`.
+#[derive(Args, Debug)]
+pub struct GuardCheckArgs {
+    /// Inline SQL string, path to a SQL file, or `-` for stdin.
+    #[arg(value_name = "SQL_OR_FILE")]
+    pub target: String,
+    /// Optional database file used for live `EXPLAIN (FORMAT JSON)` row-limit checks.
+    #[arg(long = "db", value_name = "FILE")]
+    pub db: Option<PathBuf>,
+    /// Branch to run live `EXPLAIN` checks against (default: the database's default branch).
+    #[arg(short = 'b', long, value_name = "NAME")]
+    pub branch: Option<String>,
+    /// Optional TOML policy file configuring guard rules.
+    #[arg(long, value_name = "FILE")]
+    pub policy: Option<PathBuf>,
+    /// Block `UPDATE` and `DELETE` statements without a top-level `WHERE` clause.
+    #[arg(long)]
+    pub block_unbounded_dml: bool,
+    /// Block DDL statements such as `CREATE`, `ALTER`, `DROP`, and `TRUNCATE`.
+    #[arg(long)]
+    pub block_ddl: bool,
+    /// Block `TRUNCATE` statements.
+    #[arg(long)]
+    pub block_truncate: bool,
+    /// Block `DROP` statements.
+    #[arg(long)]
+    pub block_drop: bool,
+    /// Reject explainable statements whose estimated `Plan Rows` exceeds this limit.
+    #[arg(long, value_name = "N")]
+    pub max_estimated_rows: Option<u64>,
+    /// Comma-separated list of denied table names (repeatable).
+    #[arg(long = "deny-tables", value_name = "TABLES", value_delimiter = ',', action = ArgAction::Append)]
+    pub deny_tables: Vec<String>,
+    /// Comma-separated list of column names that must be masked or omitted (repeatable).
+    #[arg(long = "mask-columns", value_name = "COLUMNS", value_delimiter = ',', action = ArgAction::Append)]
+    pub mask_columns: Vec<String>,
+}
+
+/// Arguments for `pgarbor advisor`.
+#[derive(Args, Debug)]
+pub struct AdvisorArgs {
+    /// Database file (may be given with --db instead).
+    #[arg(value_name = "FILE")]
+    pub file: Option<PathBuf>,
+    #[command(flatten)]
+    pub db: DbFlag,
+    /// Branch to analyze (default: the database's default branch).
+    #[arg(short = 'b', long, value_name = "NAME")]
+    pub branch: Option<String>,
+    /// Reclaimable-space ratio (0.0..=1.0) above which compaction is recommended.
+    #[arg(long, default_value_t = 0.25, value_name = "RATIO")]
+    pub bloat_threshold: f64,
 }
 
 // CONTRACT
