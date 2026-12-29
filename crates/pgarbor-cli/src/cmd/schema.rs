@@ -454,12 +454,10 @@ fn format_col_def(name: &str, col: &ColumnModel) -> CliResult<String> {
 }
 
 fn is_destructive_stmt(stmt: &str) -> bool {
-    let u = stmt.trim().to_ascii_uppercase();
-    if ["DROP TABLE ", "DROP SEQUENCE ", "DROP TYPE ", "DROP DOMAIN ", "DROP SCHEMA ", "TRUNCATE "].iter().any(|p| u.starts_with(p))
+    let u = stmt.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    if ["DROP TABLE ", "DROP MATERIALIZED VIEW ", "DROP SEQUENCE ", "DROP TYPE ", "DROP DOMAIN ", "DROP SCHEMA ", "TRUNCATE "].iter().any(|p| u.starts_with(p))
         || (u.starts_with("ALTER TABLE ") && u.contains(" DROP COLUMN "))
-    {
-        return true;
-    }
+    { return true; }
     analyze_migration_hazards(stmt).iter().any(|h| matches!(h.rule, "drop_table" | "drop_column" | "drop_schema_cascade" | "truncate"))
 }
 
@@ -653,7 +651,7 @@ fn diff_models(cur: &SchemaModel, des: &SchemaModel) -> CliResult<SchemaPlan> {
     for stmt in &stmts {
         if is_destructive_stmt(stmt) {
             destructive_statements.push(stmt.clone());
-            let u = stmt.trim().to_ascii_uppercase();
+            let u = stmt.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
             if u.starts_with("DROP TYPE ") || u.starts_with("DROP DOMAIN ") {
                 hazards.push(MigrationHazard { severity: "high", rule: "drop_type", line: 0, message: "DROP TYPE/DOMAIN removes a type definition destructively".into(), statement: stmt.clone() });
             } else if u.starts_with("DROP SCHEMA ") && !u.contains("CASCADE") {
@@ -791,7 +789,8 @@ mod tests {
 
     #[test]
     fn drop_sequence_is_destructive_and_drop_function_quotes_idents() {
-        assert!(is_destructive_stmt("DROP SEQUENCE public.my_seq;"));
+        assert!(is_destructive_stmt("DROP SEQUENCE public.my_seq;") && is_destructive_stmt("DROP  MATERIALIZED\n  VIEW public.mv;"));
+        assert!(is_destructive_stmt("DROP\n\tTABLE public.t;") && is_destructive_stmt("ALTER TABLE t DROP\nCOLUMN c;"));
         let mut cur = SchemaModel::default();
         cur.functions.insert("MySchema.my fn(integer)".into(), FunctionModel { is_proc: false, drop_sig: "\"MySchema\".\"my fn\"(integer)".into(), def_sql: String::new() });
         let plan = diff_models(&cur, &SchemaModel::default()).unwrap();

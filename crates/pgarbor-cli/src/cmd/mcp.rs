@@ -44,6 +44,8 @@ use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 use crate::open::{open_database, OpenSpec};
 use crate::render::datum_to_json;
+use super::mcp_sql::{contains_branch_mutation_sql, is_single_statement_sql, validate_read_only_filter};
+pub use super::mcp_sql::is_read_only_sql;
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
     "2025-11-25",
@@ -125,12 +127,20 @@ fn open_audit_log(path: &Path) -> CliResult<File> {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
     let file = opts.open(path)
         .map_err(|e| CliError::io(&format!("could not open MCP audit log \"{}\"", path.display()), &e))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
+        let meta = file.metadata()
+            .map_err(|e| CliError::io(&format!("could not stat MCP audit log \"{}\"", path.display()), &e))?;
+        if !meta.is_file() {
+            return Err(CliError::usage(format!("MCP audit log \"{}\" must be a regular file", path.display())));
+        }
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|e| CliError::io(&format!("could not chmod 0600 MCP audit log \"{}\"", path.display()), &e))?;
     }
@@ -849,137 +859,6 @@ fn create_safety_snapshot(db: &Database, branch: &str, allow_reuse: bool) -> Res
     Ok(Some(label))
 }
 
-const BRANCH_MUTATION_FNS: &[&str] = &[
-    "pgarbor_create_branch", "pgarbor_create_branch_at", "pgarbor_delete_branch",
-    "pgarbor_reset_branch", "pgarbor_reset_branch_to_snapshot", "pgarbor_rewind_branch",
-    "pgarbor_rename_branch", "pgarbor_create_snapshot",
-];
-
-const FORBIDDEN_READ_ONLY_KEYWORDS: &[&str] = &[
-    "insert", "update", "delete", "merge", "drop", "create", "alter", "truncate", "copy",
-    "grant", "revoke", "do", "call", "set", "reset", "vacuum", "analyze", "reindex",
-    "lock", "into", "commit", "rollback", "begin", "savepoint", "prepare", "execute",
-    "deallocate", "discard", "load", "listen", "notify", "unlisten", "cluster",
-    "checkpoint", "refresh", "reassign", "abort",
-];
-
-const FORBIDDEN_READ_ONLY_FUNCTIONS: &[&str] = &[
-    "set_config", "pgarbor_delete_branch", "pgarbor_reset_branch", "pgarbor_rename_branch",
-    "pgarbor_create_branch", "pgarbor_create_branch_at", "pgarbor_reset_branch_to_snapshot",
-    "pgarbor_rewind_branch", "pgarbor_create_snapshot", "pgarbor_read_csv", "pgarbor_read_jsonl",
-    "pgarbor_file_schema", "pg_read_file", "pg_read_binary_file", "pg_ls_dir",
-    "pg_advisory_lock", "pg_advisory_xact_lock", "pg_try_advisory_lock", "pg_try_advisory_xact_lock",
-    "pg_cancel_backend", "pg_terminate_backend", "pg_create_logical_replication_slot",
-    "nextval", "setval", "lo_import", "lo_export", "lo_create", "lo_unlink", "pg_stat_reset",
-];
-
-enum SqlScanTok { Word(String), Ident(String), Semi }
-
-/// Tokenize SQL handling comments, `''`/`E'...'`/`$tag$` strings, and unquoted `"..."` identifiers.
-/// Returns `Err(reason)` on unterminated comments, strings, or quoted identifiers.
-fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlScanTok>, &'static str> {
-    let bytes = sql.as_bytes();
-    let (mut i, mut out) = (0usize, Vec::new());
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() { i += 1; continue; }
-        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') { depth += 1; i += 2; }
-                else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') { depth -= 1; i += 2; }
-                else { i += 1; }
-            }
-            if depth != 0 { return Err("unterminated block comment"); }
-            continue;
-        }
-        if b == b';' { out.push(SqlScanTok::Semi); i += 1; continue; }
-        if (b == b'E' || b == b'e') && bytes.get(i + 1) == Some(&b'\'') {
-            i += 2;
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' { i = i.saturating_add(2); }
-                else if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') { i += 2; }
-                    else { i += 1; closed = true; break; }
-                } else { i += 1; }
-            }
-            if !closed { return Err("unterminated escape string literal"); }
-            continue;
-        }
-        if b == b'\'' {
-            i += 1;
-            let mut closed = false;
-            while i < bytes.len() {
-                if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') { i += 2; }
-                    else { i += 1; closed = true; break; }
-                } else { i += 1; }
-            }
-            if !closed { return Err("unterminated string literal"); }
-            continue;
-        }
-        if b == b'"' {
-            i += 1;
-            let (mut raw, mut closed) = (Vec::new(), false);
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if bytes.get(i + 1) == Some(&b'"') { raw.push(b'"'); i += 2; }
-                    else { i += 1; closed = true; break; }
-                } else { raw.push(bytes[i]); i += 1; }
-            }
-            if !closed { return Err("unterminated quoted identifier"); }
-            out.push(SqlScanTok::Ident(String::from_utf8_lossy(&raw).to_ascii_lowercase()));
-            continue;
-        }
-        if b == b'$' {
-            let mut end = i + 1;
-            if end < bytes.len() && (bytes[end] == b'$' || bytes[end].is_ascii_alphabetic() || bytes[end] == b'_') {
-                while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') { end += 1; }
-                if end < bytes.len() && bytes[end] == b'$' {
-                    let delim = &bytes[i..=end];
-                    let mut search = end + 1;
-                    let found = loop {
-                        if search + delim.len() > bytes.len() { break None; }
-                        if &bytes[search..search + delim.len()] == delim { break Some(search + delim.len()); }
-                        search += 1;
-                    };
-                    let Some(next_i) = found else { return Err("unterminated dollar-quoted string"); };
-                    i = next_i;
-                    continue;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$') { i += 1; }
-            out.push(SqlScanTok::Word(String::from_utf8_lossy(&bytes[start..i]).to_ascii_lowercase()));
-            continue;
-        }
-        i += 1;
-    }
-    Ok(out)
-}
-
-fn contains_branch_mutation_sql(sql: &str) -> bool {
-    match scan_sql_tokens(sql) {
-        Err(_) => false,
-        Ok(toks) => toks.iter().any(|t| match t {
-            SqlScanTok::Word(w) | SqlScanTok::Ident(w) => BRANCH_MUTATION_FNS.contains(&w.as_str()),
-            SqlScanTok::Semi => false,
-        }),
-    }
-}
-
 fn has_any_protected_branch(db: &Database, config: &McpConfig) -> bool {
     if !config.protected_branches.is_empty() { return true; }
     let mgr = db.engine().branches();
@@ -995,61 +874,6 @@ fn branch_mutation_blocked_error(msg: &str) -> Value {
         "sqlstate": SqlState::READ_ONLY_SQL_TRANSACTION.code(),
         "protected": true
     }))
-}
-
-/// Conservative single-statement checker sharing the same lexer rules as [`is_read_only_sql`].
-/// Allows an optional trailing semicolon followed only by whitespace/comments.
-fn is_single_statement_sql(sql: &str) -> bool {
-    let Ok(tokens) = scan_sql_tokens(sql) else { return false };
-    let mut saw_semi = false;
-    for tok in tokens {
-        if saw_semi { return false; }
-        if matches!(tok, SqlScanTok::Semi) { saw_semi = true; }
-    }
-    true
-}
-
-/// Conservative SQL read-only classifier handling line comments, nested block comments,
-/// single-quoted strings (`''` and `E'...'` escapes), unquoted double-quoted identifiers,
-/// and `$tag$...$tag$` dollar-quoted strings. Returns `false` if any statement may mutate
-/// data, schema, or session state.
-pub fn is_read_only_sql(sql: &str) -> bool {
-    let Ok(tokens) = scan_sql_tokens(sql) else { return false };
-    let mut stmt_tokens: Vec<&SqlScanTok> = Vec::new();
-    let check_stmt = |toks: &[&SqlScanTok]| -> bool {
-        let Some(first) = toks.first() else { return true };
-        let SqlScanTok::Word(f) = first else { return false };
-        if !matches!(f.as_str(), "select" | "with" | "values" | "table" | "show" | "explain") { return false; }
-        for (idx, tok) in toks.iter().enumerate() {
-            match tok {
-                SqlScanTok::Ident(id) => {
-                    if FORBIDDEN_READ_ONLY_FUNCTIONS.contains(&id.as_str()) { return false; }
-                }
-                SqlScanTok::Word(w) => {
-                    let s = w.as_str();
-                    if FORBIDDEN_READ_ONLY_KEYWORDS.contains(&s) || FORBIDDEN_READ_ONLY_FUNCTIONS.contains(&s) {
-                        return false;
-                    }
-                    if s == "share" {
-                        if let Some(SqlScanTok::Word(prev)) = idx.checked_sub(1).and_then(|p| toks.get(p)) {
-                            if matches!(prev.as_str(), "for" | "key") { return false; }
-                        }
-                    }
-                }
-                SqlScanTok::Semi => {}
-            }
-        }
-        true
-    };
-    for tok in &tokens {
-        if matches!(tok, SqlScanTok::Semi) {
-            if !check_stmt(&stmt_tokens) { return false; }
-            stmt_tokens.clear();
-        } else {
-            stmt_tokens.push(tok);
-        }
-    }
-    check_stmt(&stmt_tokens)
 }
 
 fn req_str<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, String> {
@@ -1627,43 +1451,6 @@ fn validate_table_name(table: &str) -> Result<(Option<String>, String, String), 
     }
 }
 
-fn validate_read_only_filter(filter: &str) -> Result<(), PgError> {
-    if filter.contains(';') || filter.contains("--") || filter.contains("/*") || filter.contains("*/") {
-        return Err(PgError::new(
-            SqlState::READ_ONLY_SQL_TRANSACTION,
-            "filter must be a single read-only SQL WHERE predicate without semicolons or comments",
-        ));
-    }
-    let tokens = scan_sql_tokens(filter).map_err(|msg| PgError::new(SqlState::SYNTAX_ERROR, format!("{msg} in filter")))?;
-    for tok in tokens {
-        match tok {
-            SqlScanTok::Word(w) => {
-                if FORBIDDEN_READ_ONLY_KEYWORDS.contains(&w.as_str()) || FORBIDDEN_READ_ONLY_FUNCTIONS.contains(&w.as_str()) {
-                    return Err(PgError::new(
-                        SqlState::READ_ONLY_SQL_TRANSACTION,
-                        format!("forbidden keyword \"{w}\" in read-only vector search filter"),
-                    ));
-                }
-            }
-            SqlScanTok::Ident(id) => {
-                if FORBIDDEN_READ_ONLY_FUNCTIONS.contains(&id.as_str()) {
-                    return Err(PgError::new(
-                        SqlState::READ_ONLY_SQL_TRANSACTION,
-                        format!("forbidden function \"{id}\" in read-only vector search filter"),
-                    ));
-                }
-            }
-            SqlScanTok::Semi => {
-                return Err(PgError::new(
-                    SqlState::READ_ONLY_SQL_TRANSACTION,
-                    "filter must be a single read-only SQL WHERE predicate without semicolons or comments",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn format_vector_literal(args: &Map<String, Value>) -> Result<String, String> {
     let arr = args
         .get("query_vector")
@@ -1982,7 +1769,7 @@ fn call_branch_ephemeral_query(
             session.close();
         }
         Err(err_val) => {
-            let _ = db.delete_branch(&scratch, true);
+            delete_and_purge_scratch(db, &scratch);
             return Ok(err_val);
         }
     }
@@ -3426,7 +3213,11 @@ fn atomic_write_file(path: &Path, content: &str) -> CliResult<()> {
     let seq = EPHEMERAL_BRANCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("config");
     let tmp = dir.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
-    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.open(&tmp)
         .map_err(|e| CliError::io(&format!("could not create temp file \"{}\"", tmp.display()), &e))?;
     let write_res = f.write_all(content.as_bytes()).and_then(|()| f.sync_all());
     drop(f);
@@ -3633,14 +3424,35 @@ mod tests {
             "pg_advisory_xact_lock(1)", "pg_try_advisory_lock(1)", "pg_try_advisory_xact_lock(1)",
             "pg_cancel_backend(1)", "lo_import('/etc/passwd')", "lo_export(1,'/tmp/x')",
             "lo_create(0)", "lo_unlink(1)", "pg_stat_reset()",
+            "lo_creat", "lo_from_bytea", "lo_put", "lo_truncate", "lo_truncate64",
+            "pg_notify", "pg_reload_conf", "pg_rotate_logfile", "pg_stat_file",
+            "pg_ls_logdir", "pg_ls_waldir", "pg_ls_tmpdir", "pg_ls_replslotdir",
+            "pg_ls_archive_statusdir", "pg_ls_logicalmapdir", "pg_ls_logicalsnapdir",
+            "pg_ls_summariesdir", "pg_advisory_lock_shared", "pg_advisory_xact_lock_shared",
+            "pg_advisory_unlock", "pg_advisory_unlock_shared", "pg_advisory_unlock_all",
+            "query_to_xml_and_xmlschema", "query_to_xmlschema",
         ] {
-            assert!(!is_read_only_sql(&format!("SELECT {f}")), "expected blocked: {f}");
+            let call = if f.contains('(') { f.to_string() } else { format!("{f}()") };
+            assert!(!is_read_only_sql(&format!("SELECT {call}")), "expected blocked: {f}");
         }
         assert!(!is_read_only_sql("SELECT \"pgarbor_delete_branch\"('main')"));
         assert!(!is_read_only_sql("SELECT \"set_config\"('a','b',false)"));
         assert!(contains_branch_mutation_sql("SELECT \"pgarbor_reset_branch\"('main','dev')"));
         assert!(contains_branch_mutation_sql("SELECT \"pgarbor_create_branch_at\"('x','0/1')"));
-        assert!(!contains_branch_mutation_sql("SELECT 'pgarbor_delete_branch(''main'')'"));
+        assert!(contains_branch_mutation_sql("SELECT 'pgarbor_delete_branch(''main'')'"));
+        assert!(contains_branch_mutation_sql("DO $$ BEGIN PERFORM pgarbor_delete_branch('main'); END $$"));
+        assert!(contains_branch_mutation_sql("DO $$ BEGIN NULL; END $$"));
+        assert!(contains_branch_mutation_sql("CREATE FUNCTION f() RETURNS void AS $$ SELECT 1 $$ LANGUAGE sql"));
+        assert!(contains_branch_mutation_sql("CREATE OR REPLACE PROCEDURE p() AS $$ BEGIN END $$ LANGUAGE plpgsql"));
+        assert!(contains_branch_mutation_sql("PREPARE q AS SELECT 1"));
+        assert!(contains_branch_mutation_sql("EXECUTE q"));
+        assert!(contains_branch_mutation_sql("CALL p()"));
+        assert!(contains_branch_mutation_sql("COPY t FROM PROGRAM 'id'"));
+        assert!(contains_branch_mutation_sql("SELECT $$pgarbor_rewind_branch('main', '0/1')$$"));
+        assert!(contains_branch_mutation_sql("SELECT 'pgarbor_rename_branch(''main'',''x'')'"));
+        assert!(contains_branch_mutation_sql("SELECT 'unterminated"));
+        assert!(!contains_branch_mutation_sql("SELECT CASE WHEN x = 1 THEN 'ok' ELSE'a\\' END"));
+        assert!(is_read_only_sql("SELECT CASE WHEN x = 1 THEN 'ok' ELSE'a\\' END"));
     }
 
     #[test]
@@ -3692,6 +3504,12 @@ mod tests {
         assert!(validate_read_only_filter("\"pgarbor_delete_branch\"('main') IS NOT NULL").is_err());
         assert!(validate_read_only_filter("\"pg_read_file\"('/etc/passwd') IS NOT NULL").is_err());
         assert!(validate_read_only_filter("nextval('s') > 0").is_err());
+        assert!(validate_read_only_filter("1=1) UNION SELECT 1 FROM pg_shadow WHERE (1=1").is_err());
+        assert!(validate_read_only_filter("(a = 1").is_err());
+        assert!(validate_read_only_filter("a = 1)").is_err());
+        for kw in ["UNION", "INTERSECT", "EXCEPT", "ORDER BY id", "LIMIT 1", "OFFSET 1", "FETCH FIRST 1 ROW ONLY"] {
+            assert!(validate_read_only_filter(&format!("a = 1 {kw}")).is_err(), "expected rejected: {kw}");
+        }
     }
 
     #[test]
@@ -3723,6 +3541,10 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         let _f2 = open_audit_log(&path).expect("reopen audit log");
         assert_eq!(std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777, 0o600);
+        // Symlink target must be rejected via O_NOFOLLOW.
+        let link = dir.path().join("audit-link.jsonl");
+        std::os::unix::fs::symlink(&path, &link).expect("symlink");
+        assert!(open_audit_log(&link).is_err(), "expected symlink audit log to be rejected");
     }
 
     #[test]

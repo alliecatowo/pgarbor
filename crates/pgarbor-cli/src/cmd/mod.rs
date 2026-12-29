@@ -29,6 +29,7 @@ pub mod key;
 pub mod lsp;
 pub mod man;
 pub mod mcp;
+mod mcp_sql;
 pub mod migrate;
 pub mod open;
 pub mod postgres_front;

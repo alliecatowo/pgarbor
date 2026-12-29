@@ -41,7 +41,7 @@ function matchDollarQuoteTag(text: string, index: number): string | null {
     return null;
   }
   const rest = text.slice(index);
-  const match = /^\$[A-Za-z0-9_]*\$/.exec(rest);
+  const match = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(rest);
   return match ? match[0] : null;
 }
 
@@ -177,7 +177,7 @@ export function splitSqlStatements(sql: string): SqlStatementSpan[] {
       continue;
     }
 
-    if ((ch === "E" || ch === "e") && next === "'") {
+    if ((ch === "E" || ch === "e") && next === "'" && !(i > 0 && /[A-Za-z0-9_$]/.test(sql[i - 1]))) {
       inSingleStart = true;
       escapeSingle = true;
       markToken(i, line, col);
@@ -343,7 +343,7 @@ function stripStringsAndComments(sql: string): string {
       i += 2;
       continue;
     }
-    if ((ch === "E" || ch === "e") && next === "'") {
+    if ((ch === "E" || ch === "e") && next === "'" && !(i > 0 && /[A-Za-z0-9_$]/.test(sql[i - 1]))) {
       inSingle = true;
       escapeSingle = true;
       out += "  ";

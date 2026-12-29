@@ -82,6 +82,106 @@ process.exit(42);
       child.on('exit',code=>{ clearTimeout(timer); resolve({code, errText}); });
     });
     assert.equal(epipeExit.code,0,`expected clean exit on stdout EPIPE, stderr=${epipeExit.errText}`);
+
+    // 4. Verify --protect= and --audit-log= flags, and SIGKILL escalation when child ignores SIGTERM.
+    const termArgsFile=join(mockDir,'term-args.json');
+    const termPidFile=join(mockDir,'term.pid');
+    const termJs=join(mockDir,'ignore-term.mjs');
+    const termBin=join(mockDir,'ignore-term.sh');
+    writeFileSync(termJs,`import {appendFileSync,writeFileSync} from 'node:fs';
+import {createInterface} from 'node:readline';
+const args = process.argv.slice(2);
+writeFileSync(${JSON.stringify(termArgsFile)}, JSON.stringify(args));
+writeFileSync(${JSON.stringify(termPidFile)}, String(process.pid));
+process.on('SIGTERM', () => { appendFileSync(${JSON.stringify(join(mockDir,'sig.log'))}, 'SIGTERM\\n'); });
+process.stdin.resume();
+for await (const line of createInterface({input: process.stdin})) {
+  const msg = JSON.parse(line);
+  process.stdout.write(JSON.stringify({jsonrpc:'2.0', id: msg.id, result: {ok: true}}) + '\\n');
+}
+// Keep alive after stdin closes so server.mjs must escalate SIGTERM -> SIGKILL.
+setInterval(() => {}, 1000);
+`);
+    writeFileSync(termBin,`#!/bin/sh\nif [ "$1" = "mcp" ] && [ "$2" = "--help" ]; then exit 0; fi\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(termJs)} "$@"\n`);
+    chmodSync(termBin,0o755);
+
+    const auditPath=join(mockDir,'audit.jsonl');
+    const sigkillResult=await new Promise((resolve,reject)=>{
+      const child=spawn(process.execPath,[serverPath],{
+        stdio:['pipe','pipe','pipe'],
+        env:{...process.env, PGARBOR_BIN:termBin, PGARBOR_AGENT_DB:mockDb, PGARBOR_MCP_PROTECT:'main,prod', PGARBOR_MCP_AUDIT_LOG:auditPath},
+      });
+      let out='', err='';
+      child.stdout.on('data',d=>{
+        out+=d.toString('utf8');
+        if (out.includes('\n')) child.stdin.end();
+      });
+      child.stderr.on('data',d=>{ err+=d.toString('utf8'); });
+      child.stdin.write(JSON.stringify({jsonrpc:'2.0', id:1, method:'initialize', params:{protocolVersion:'2025-11-25'}})+'\n');
+      const timer=setTimeout(()=>{ child.kill('SIGKILL'); reject(new Error('server.mjs did not escalate to SIGKILL')); },15000);
+      child.on('exit',code=>{ clearTimeout(timer); resolve({code, out, err}); });
+    });
+    assert.equal(sigkillResult.code,0,`expected clean exit after SIGKILL escalation, stderr=${sigkillResult.err}`);
+    assert.deepEqual(JSON.parse(sigkillResult.out.trim()).result,{ok:true});
+    const tArgs=JSON.parse(readFileSync(termArgsFile,'utf8'));
+    assert.ok(tArgs.includes('--protect=main') && tArgs.includes('--protect=prod'),`expected --protect= args, got ${tArgs}`);
+    assert.ok(tArgs.includes(`--audit-log=${auditPath}`),`expected --audit-log= arg, got ${tArgs}`);
+    const sigLog=readFileSync(join(mockDir,'sig.log'),'utf8');
+    assert.match(sigLog,/SIGTERM/);
+    const stuckPid=Number(readFileSync(termPidFile,'utf8'));
+    await new Promise(r=>setTimeout(r,100));
+    let stillAlive=true;
+    try { process.kill(stuckPid,0); } catch { stillAlive=false; }
+    assert.equal(stillAlive,false,`expected SIGKILL to terminate stuck child pid ${stuckPid}`);
+
+    // 5. Respawn isolation: oversized stdout line (>16 MiB) kills child #1; child #2 serves next request cleanly.
+    const countFile=join(mockDir,'spawn-count.txt');
+    const respawnJs=join(mockDir,'respawn-mcp.mjs');
+    const respawnBin=join(mockDir,'respawn-mcp.sh');
+    writeFileSync(respawnJs,`import {existsSync,readFileSync,writeFileSync} from 'node:fs';
+import {createInterface} from 'node:readline';
+const n = existsSync(${JSON.stringify(countFile)}) ? Number(readFileSync(${JSON.stringify(countFile)},'utf8')) + 1 : 1;
+writeFileSync(${JSON.stringify(countFile)}, String(n));
+for await (const line of createInterface({input: process.stdin})) {
+  const msg = JSON.parse(line);
+  if (n === 1) {
+    process.stderr.write('child1-noise\\n');
+    const huge = 'X'.repeat(16 * 1024 * 1024 + 64);
+    process.stdout.write(huge + '\\n');
+    await new Promise(r => setTimeout(r, 200));
+    process.stderr.write('child1-late-exit\\n');
+    process.exit(99);
+  }
+  process.stdout.write(JSON.stringify({jsonrpc:'2.0', id: msg.id, result: {spawn: n}}) + '\\n');
+}
+`);
+    writeFileSync(respawnBin,`#!/bin/sh\nif [ "$1" = "mcp" ] && [ "$2" = "--help" ]; then exit 0; fi\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(respawnJs)} "$@"\n`);
+    chmodSync(respawnBin,0o755);
+
+    const respawnOut=execFileSync(process.execPath,[serverPath],{
+      input:[
+        {jsonrpc:'2.0', id:1, method:'initialize', params:{protocolVersion:'2025-11-25'}},
+        {jsonrpc:'2.0', id:2, method:'initialize', params:{protocolVersion:'2025-11-25'}},
+      ].map(x=>JSON.stringify(x)).join('\n')+'\n',
+      encoding:'utf8',
+      timeout:20000,
+      env:{...process.env, PGARBOR_BIN:respawnBin, PGARBOR_AGENT_DB:mockDb},
+    }).trim().split('\n').map(x=>JSON.parse(x));
+    assert.equal(respawnOut.length,2);
+    assert.ok(respawnOut[0].error?.message?.includes('exceeded'),`expected oversized error, got ${JSON.stringify(respawnOut[0])}`);
+    assert.deepEqual(respawnOut[1].result,{spawn:2});
+
+    // 6. Oversized ~/.pgarbor/agent-db config (>64 KiB) is ignored safely.
+    const bigHome=join(mockDir,'bighome');
+    mkdirSync(join(bigHome,'.pgarbor'),{recursive:true});
+    writeFileSync(join(bigHome,'.pgarbor','agent-db'),mockDb + '\n' + 'A'.repeat(70000));
+    const bigCfgOut=execFileSync(process.execPath,[serverPath],{
+      input:JSON.stringify({jsonrpc:'2.0', id:1, method:'tools/call', params:{name:'branches', arguments:{}}})+'\n',
+      encoding:'utf8',
+      timeout:10000,
+      env:{...process.env, HOME:bigHome, USERPROFILE:bigHome, PGARBOR_AGENT_DB:'', PGARBOR_BIN:noisyBin},
+    }).trim();
+    assert.equal(JSON.parse(bigCfgOut).result?.isError,true);
   } finally {
     rmSync(mockDir,{recursive:true,force:true});
   }
