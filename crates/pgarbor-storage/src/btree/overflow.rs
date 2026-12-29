@@ -15,6 +15,7 @@ use crate::error;
 use crate::format::consts::{payload_capacity, PageKind};
 use crate::pager::{PageSink, PageSource};
 use pgarbor_common::{PageId, PgError, Result};
+use std::collections::HashSet;
 
 // CONTRACT
 pub const OVERFLOW_HEADER_LEN: usize = 8;
@@ -159,9 +160,13 @@ fn walk<S: PageSource + ?Sized>(
     let n = pages_for(ps, len as u64) as usize;
     let mut cur = first;
     let mut prev = PageId::NONE;
+    let mut seen: HashSet<PageId> = HashSet::new();
     for k in 0..n {
         if cur.is_none() {
             return Err(error::invalid_page(prev, "overflow chain ends early"));
+        }
+        if n > 1 && !seen.insert(cur) {
+            return Err(error::invalid_page(cur, "overflow chain contains a cycle"));
         }
         let page = src.read_page(cur)?;
         if page.kind != PageKind::Overflow {
@@ -210,7 +215,7 @@ fn walk<S: PageSource + ?Sized>(
 /// Page ids of a validated chain, generic over the page source so sinks can use it too.
 fn chain_ids<S: PageSource + ?Sized>(src: &S, first: PageId, len: u32) -> Result<Vec<PageId>> {
     let n = pages_for(src.page_size(), len as u64) as usize;
-    let mut ids = Vec::with_capacity(n);
+    let mut ids = Vec::with_capacity(n.min(64));
     walk(src, first, len, |_, id, _| {
         ids.push(id);
         Ok(())
@@ -492,5 +497,21 @@ mod tests {
         let mut dst = MemSink::new(PS);
         let e = copy_overflow(&src, &mut dst, first, len as u32).unwrap_err();
         assert_eq!(e.sqlstate.code(), "XX001");
+    }
+
+    #[test]
+    fn cyclic_chain_with_max_len_fails_fast_without_oom() {
+        let cap = chunk_capacity(PS);
+        let mut sink = MemSink::new(PS);
+        let first = sink.alloc_page().unwrap();
+        let mut payload = vec![0u8; OVERFLOW_HEADER_LEN + cap];
+        payload[..8].copy_from_slice(&first.0.to_le_bytes());
+        sink.write_page(first, PageKind::Overflow, payload).unwrap();
+        let e = read_overflow(&sink, first, u32::MAX).unwrap_err();
+        assert_eq!(e.sqlstate.code(), "XX001");
+        assert!(detail_of(&e).contains("cycle"), "unexpected detail: {}", detail_of(&e));
+        let e = chain_pages(&sink, first, u32::MAX).unwrap_err();
+        assert_eq!(e.sqlstate.code(), "XX001");
+        assert!(detail_of(&e).contains("cycle"), "unexpected detail: {}", detail_of(&e));
     }
 }

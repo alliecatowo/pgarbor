@@ -561,3 +561,128 @@ fn canonical_history_replaces_mrepl_h_and_survives_compact() {
 
     db.close().expect("close");
 }
+
+#[test]
+fn replicated_server_sync_mode_blocks_sql_commit_until_standby_ack() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let primary_path = dir.path().join("replicated_sync_primary.pga");
+    let standby_path = dir.path().join("replicated_sync_standby.pga");
+
+    let primary_db = Database::create(&primary_path, OpenOptions::default()).expect("create");
+    {
+        let mut s = primary_db.session("main", SessionOptions::default()).expect("s");
+        s.simple_query("CREATE TABLE sync_srv_t (id int primary key, v text)").expect("create t");
+    }
+    let initial_seq = primary_db.engine().container().commit_seq().0;
+
+    let rcfg = ReplicationServerConfig {
+        sync_mode: SyncReplMode::Sync { min_standbys: 1, timeout: Duration::from_secs(5) },
+        ..ReplicationServerConfig::default()
+    };
+    let srv = ReplicatedServer::start(primary_db.clone(), ServerConfig::loopback("main"), rcfg)
+        .expect("start replicated server");
+    let sql_addr = srv.tcp_addr().expect("sql addr");
+
+    let paused = Arc::new(AtomicBool::new(true));
+    let reached_hook = Arc::new(AtomicBool::new(false));
+    let p_flag = Arc::clone(&paused);
+    let r_flag = Arc::clone(&reached_hook);
+    let mut scfg = StandbyConfig::new(srv.replication_url(), &standby_path);
+    scfg.before_ack = Some(Arc::new(move |seq| {
+        if seq > initial_seq && p_flag.load(Ordering::Acquire) {
+            r_flag.store(true, Ordering::Release);
+            while p_flag.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }));
+    let standby = StandbyNode::start(scfg).expect("start standby");
+    standby.wait_ready(Duration::from_secs(10)).expect("standby ready");
+
+    let writer = std::thread::spawn(move || {
+        query_rows(sql_addr, "INSERT INTO sync_srv_t VALUES (1, 'synced')")
+    });
+
+    for _ in 0..200 {
+        if reached_hook.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(reached_hook.load(Ordering::Acquire), "standby did not receive commit before ack gate");
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!writer.is_finished(), "ReplicatedServer SQL commit must block on SyncReplMode::Sync");
+
+    paused.store(false, Ordering::Release);
+    let _ = writer.join().expect("join writer").expect("insert ok");
+
+    standby.shutdown();
+    srv.shutdown().expect("shutdown replicated server");
+    primary_db.close().expect("close primary");
+}
+
+#[test]
+fn standby_rejects_commit_batch_pages_sent_mismatch() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let primary_path = dir.path().join("mock_src.pga");
+    let standby_path = dir.path().join("mismatch_standby.pga");
+    let db = Database::create(&primary_path, OpenOptions::default()).expect("create");
+    let id = init_primary_identity(&db).expect("init");
+    let sb = db.engine().container().superblock();
+    let sb_image = sb.encode().expect("encode sb");
+    db.close().expect("close");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let addr = listener.local_addr().expect("addr");
+    let mock = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        let mut magic = [0u8; 8];
+        stream.read_exact(&mut magic).expect("read magic");
+        stream.write_all(&crate::REPL_MAGIC).expect("write magic");
+        let _ = crate::protocol::recv_repl_frame(&mut stream).expect("recv hello");
+        crate::protocol::send_repl_frame(
+            &mut stream,
+            &crate::protocol::ReplFrame::Welcome(crate::protocol::WelcomeMsg {
+                protocol_version: crate::REPL_PROTOCOL_VERSION,
+                page_size: sb.page_size,
+                db_uuid: id.db_uuid,
+                writer_id: id.writer_id,
+                writer_epoch: id.writer_epoch,
+                page_generation: id.page_generation,
+                commit_seq: sb.commit_seq.0,
+                page_count: sb.page_count,
+                mode: crate::protocol::MODE_FULL,
+                writer_history: id.writer_history,
+            }),
+        )
+        .expect("send welcome");
+        // Claim 2 pages were sent while sending 0 PageData frames.
+        crate::protocol::send_repl_frame(
+            &mut stream,
+            &crate::protocol::ReplFrame::CommitBatch(crate::protocol::CommitBatchMsg {
+                commit_seq: sb.commit_seq.0,
+                page_count: sb.page_count,
+                directory_root: sb.directory_root.0,
+                superblock_image: sb_image,
+                writer_id: id.writer_id,
+                writer_epoch: id.writer_epoch,
+                page_generation: id.page_generation,
+                pages_sent: 2,
+                history_entries: Vec::new(),
+            }),
+        )
+        .expect("send batch");
+        stream.flush().expect("flush");
+    });
+
+    let standby = StandbyNode::start(StandbyConfig::new(format!("pgarbor-repl://{addr}"), &standby_path))
+        .expect("start standby");
+    let err = standby.wait_ready(Duration::from_secs(5)).expect_err("pages_sent mismatch must fail");
+    assert_eq!(err.sqlstate.code(), "08P01");
+    assert!(err.message.contains("pages_sent"), "unexpected error: {}", err.message);
+    standby.shutdown();
+    mock.join().expect("join mock");
+}
