@@ -19,6 +19,10 @@
     "./testing": {
       "types": "./testing.d.ts",
       "default": "./testing.js"
+    },
+    "./adapter": {
+      "types": "./adapter.d.ts",
+      "default": "./adapter.js"
     }
   },
   "scripts": {

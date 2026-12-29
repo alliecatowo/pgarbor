@@ -3,7 +3,11 @@ export class PgarborError extends Error {
   detail: string | null
   hint: string | null
 }
-export type ParamValue = string | number | bigint | boolean | null | undefined
+export type TransactionStatus = 'idle' | 'intrans' | 'inerror'
+export const TRANSACTION_STATUS_IDLE: 'idle'
+export const TRANSACTION_STATUS_INTRANS: 'intrans'
+export const TRANSACTION_STATUS_INERROR: 'inerror'
+export type ParamValue = string | number | bigint | boolean | Buffer | Uint8Array | null | undefined
 export interface Statement {
   columns: { name: string, type_oid: number }[]
   rows: (string | null)[][]
@@ -61,6 +65,8 @@ export interface Connection {
   readonly branch: string
   exec(sql: string): QueryResult
   execParams(sql: string, params?: ParamValue[]): QueryResult
+  transactionStatus(): TransactionStatus
+  cancel(): void
   createBranch(name: string, from?: string): void
   deleteBranch(name: string): void
   branches(): string[]
@@ -76,4 +82,5 @@ export interface Connection {
 }
 export function connect(file: string, options?: ConnectOptions): Connection
 export function branchUrl(baseUrl: string, branch: string, options?: BranchUrlOptions): string
+export function encodeParam(value: ParamValue): string | null
 export function version(): string

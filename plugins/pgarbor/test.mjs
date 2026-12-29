@@ -1,14 +1,96 @@
 import {checkComparisons} from './compare-test.mjs';
-import {execFileSync} from 'node:child_process';
-import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {execFileSync,spawn} from 'node:child_process';
+import {chmodSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
 
+const serverPath=fileURLToPath(new URL('server.mjs',import.meta.url));
+
+async function checkBridgeResilience() {
+  const mockDir=mkdtempSync(join(tmpdir(),'pgarbor-bridge-'));
+  try {
+    const mockDb=join(mockDir,'mock.pga');
+    const argsFile=join(mockDir,'args.json');
+    writeFileSync(mockDb,'');
+
+    // 1. Mock binary emitting >256 KiB on stderr (exceeds 64 KiB OS pipe buffer) while answering JSON-RPC.
+    const noisyBin=join(mockDir,'noisy-mcp.mjs');
+    writeFileSync(noisyBin,`#!/usr/bin/env node
+import {writeFileSync} from 'node:fs';
+import {createInterface} from 'node:readline';
+const args = process.argv.slice(2);
+if (args[0] === 'mcp' && args[1] === '--help') { process.exit(0); }
+writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(args));
+const big = 'E'.repeat(1024);
+for await (const line of createInterface({input: process.stdin})) {
+  const msg = JSON.parse(line);
+  for (let i = 0; i < 300; i++) process.stderr.write(big + '\\n');
+  process.stdout.write(JSON.stringify({jsonrpc:'2.0', id: msg.id, result: {ok: true}}) + '\\n');
+}
+`);
+    chmodSync(noisyBin,0o755);
+
+    const noisyOut=execFileSync(process.execPath,[serverPath],{
+      input:JSON.stringify({jsonrpc:'2.0', id:1, method:'initialize', params:{protocolVersion:'2025-11-25'}})+'\n',
+      encoding:'utf8',
+      timeout:10000,
+      env:{...process.env, PGARBOR_BIN:noisyBin, PGARBOR_AGENT_DB:mockDb},
+    }).trim();
+    assert.deepEqual(JSON.parse(noisyOut).result,{ok:true});
+    const spawnedArgs=JSON.parse(readFileSync(argsFile,'utf8'));
+    const sepIdx=spawnedArgs.indexOf('--');
+    assert.ok(sepIdx>0,'expected -- separator before db path');
+    assert.equal(spawnedArgs[sepIdx+1],mockDb);
+
+    // 2. Mock binary that immediately closes/exits with stderr noise to trigger EPIPE on stdin write.
+    const crashBin=join(mockDir,'crash-mcp.mjs');
+    writeFileSync(crashBin,`#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === 'mcp' && args[1] === '--help') { process.exit(0); }
+process.stderr.write('boom on startup\\n');
+process.exit(42);
+`);
+    chmodSync(crashBin,0o755);
+
+    const crashOut=execFileSync(process.execPath,[serverPath],{
+      input:[
+        {jsonrpc:'2.0', id:1, method:'initialize', params:{protocolVersion:'2025-11-25'}},
+        {jsonrpc:'2.0', id:2, method:'tools/call', params:{name:'pgarbor_query', arguments:{branch:'main', sql:'SELECT 1'}}},
+      ].map(x=>JSON.stringify(x)).join('\n')+'\n',
+      encoding:'utf8',
+      timeout:10000,
+      env:{...process.env, PGARBOR_BIN:crashBin, PGARBOR_AGENT_DB:mockDb},
+    }).trim().split('\n').map(x=>JSON.parse(x));
+    assert.equal(crashOut.length,2);
+    assert.ok(crashOut[0].error || crashOut[0].result?.isError);
+    assert.ok(crashOut[1].result?.isError);
+
+    // 3. Parent closing stdout early must not crash server.mjs with unhandled EPIPE.
+    const epipeExit=await new Promise((resolve,reject)=>{
+      const child=spawn(process.execPath,[serverPath],{
+        stdio:['pipe','pipe','pipe'],
+        env:{...process.env, PGARBOR_BIN:noisyBin, PGARBOR_AGENT_DB:mockDb},
+      });
+      let errText='';
+      child.stderr.on('data',d=>{ errText+=d.toString('utf8'); });
+      child.stdout.destroy();
+      child.stdin.write(JSON.stringify({jsonrpc:'2.0', id:1, method:'ping'})+'\n');
+      child.stdin.end();
+      const timer=setTimeout(()=>{ child.kill('SIGKILL'); reject(new Error('timeout')); },5000);
+      child.on('exit',code=>{ clearTimeout(timer); resolve({code, errText}); });
+    });
+    assert.equal(epipeExit.code,0,`expected clean exit on stdout EPIPE, stderr=${epipeExit.errText}`);
+  } finally {
+    rmSync(mockDir,{recursive:true,force:true});
+  }
+}
+
+await checkBridgeResilience();
+
 const dir=mkdtempSync(join(tmpdir(),'pgarbor-agent-'));
 const db=join(dir,'test.pga');
-const serverPath=fileURLToPath(new URL('server.mjs',import.meta.url));
 const cli=(...args)=>execFileSync(process.env.PGARBOR_BIN||'pgarbor',args);
 try {
   cli('init',db);

@@ -12,19 +12,43 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import sys
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 from urllib.parse import quote, unquote
 
+# PEP 249 (DB-API 2.0) module globals.
+apilevel = "2.0"
+threadsafety = 1  # Threads may share the module, not connections.
+paramstyle = "numeric"  # Positional $1, $2, ... parameters.
+
 __all__ = [
+    "apilevel",
+    "threadsafety",
+    "paramstyle",
     "connect",
+    "aconnect",
     "branch_url",
+    "parse_pgarbor_url",
+    "PgarborURL",
+    "sqlalchemy_url",
     "Connection",
+    "AsyncConnection",
     "EphemeralBranch",
     "Cursor",
+    "Warning",
     "Error",
+    "InterfaceError",
+    "DatabaseError",
+    "DataError",
+    "OperationalError",
+    "IntegrityError",
+    "InternalError",
+    "ProgrammingError",
+    "NotSupportedError",
     "version",
     "TRANSACTION_STATUS_IDLE",
     "TRANSACTION_STATUS_INTRANS",
@@ -46,7 +70,13 @@ _TXN_STATUS = {
     ord("E"): TRANSACTION_STATUS_INERROR,
 }
 
+_ephemeral_lock = threading.Lock()
 _ephemeral_seq = 0
+_BRANCH_OPT_RE = re.compile(r"(?:^|\s)-c(?:\s+|)pgarbor\.branch=\S+")
+
+
+class Warning(Exception):  # noqa: A001 - PEP 249 standard name
+    """PEP 249 warning exception."""
 
 
 class Error(Exception):
@@ -59,6 +89,62 @@ class Error(Exception):
         self.message = message
         self.detail = detail
         self.hint = hint
+
+
+class InterfaceError(Error):
+    """Error related to the database interface rather than the database itself."""
+
+
+class DatabaseError(Error):
+    """Error related to the database."""
+
+
+class DataError(DatabaseError):
+    """Error due to problems with processed data (class 22)."""
+
+
+class OperationalError(DatabaseError):
+    """Error related to database operation or connectivity (classes 08/53/57)."""
+
+
+class IntegrityError(DatabaseError):
+    """Relational integrity violation (class 23)."""
+
+
+class InternalError(DatabaseError):
+    """Internal database error (class XX)."""
+
+
+class ProgrammingError(DatabaseError):
+    """SQL/programming error (classes 42/25/26/3D)."""
+
+
+class NotSupportedError(DatabaseError):
+    """Unsupported method or database feature (class 0A)."""
+
+
+def _error_for_sqlstate(
+    sqlstate: str,
+    message: str,
+    detail: str | None = None,
+    hint: str | None = None,
+) -> Error:
+    cls = sqlstate[:2].upper() if sqlstate else "XX"
+    if cls == "23":
+        exc_type: type[Error] = IntegrityError
+    elif cls == "22":
+        exc_type = DataError
+    elif cls in ("08", "53", "57"):
+        exc_type = OperationalError
+    elif cls == "0A":
+        exc_type = NotSupportedError
+    elif cls in ("42", "25", "26", "3D"):
+        exc_type = ProgrammingError
+    elif cls == "XX":
+        exc_type = InternalError
+    else:
+        exc_type = DatabaseError
+    return exc_type(sqlstate, message, detail, hint)
 
 
 def _lib_name() -> str:
@@ -110,8 +196,11 @@ def _load():
     lib.pga_exec_params_json.argtypes = [u64, c_str, u32, ctypes.POINTER(c_str)]
     lib.pga_exec_params_json.restype = c_void
     lib.pga_string_free.argtypes = [c_void]
+    lib.pga_string_free.restype = None
     lib.pga_txn_status.argtypes = [u64]
     lib.pga_txn_status.restype = ctypes.c_int  # 'I', 'T' or 'E'; 0 on error
+    lib.pga_cancel.argtypes = [u64]
+    lib.pga_cancel.restype = ctypes.c_int
     lib.pga_branch_create.argtypes = [u64, c_str, c_str]
     lib.pga_branch_delete.argtypes = [u64, c_str]
     lib.pga_branch_list.argtypes = [u64]
@@ -132,8 +221,12 @@ def _load():
 def _last_error() -> Error:
     lib = _load()
     dec = lambda b: b.decode("utf-8", "replace") if b else None  # noqa: E731
-    return Error(dec(lib.pga_errcode()) or "XX000", dec(lib.pga_errmsg()) or "unknown error",
-                 dec(lib.pga_errdetail()), dec(lib.pga_errhint()))
+    return _error_for_sqlstate(
+        dec(lib.pga_errcode()) or "XX000",
+        dec(lib.pga_errmsg()) or "unknown error",
+        dec(lib.pga_errdetail()),
+        dec(lib.pga_errhint()),
+    )
 
 
 def _decode_owned_json(ptr: int | None) -> Any:
@@ -151,15 +244,18 @@ def _encode_param(value: Any) -> bytes | None:
         return None
     if isinstance(value, bool):
         return b"true" if value else b"false"
-    if isinstance(value, bytes):
-        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        # PostgreSQL text-format bytea hex literal avoids NUL truncation and UTF-8 failures in c_char_p.
+        return b"\\x" + bytes(value).hex().encode("ascii")
     return str(value).encode("utf-8")
 
 
 def _next_ephemeral_name(prefix: str = "ephemeral") -> str:
     global _ephemeral_seq
-    _ephemeral_seq += 1
-    return f"{prefix}-{os.getpid()}-{_ephemeral_seq}"
+    with _ephemeral_lock:
+        _ephemeral_seq += 1
+        seq = _ephemeral_seq
+    return f"{prefix}-{os.getpid()}-{seq}"
 
 
 def branch_url(base_url: str, branch: str, *, mode: str = "dbname") -> str:
@@ -196,9 +292,23 @@ def branch_url(base_url: str, branch: str, *, mode: str = "dbname") -> str:
     encoded_db = quote(base_db, safe="")
     encoded_branch = quote(branch, safe="")
     if mode == "options":
-        existing = [p for p in query.split("&") if p and not p.startswith("options=")] if query else []
-        existing.append(f"options=-c%20pgarbor.branch%3D{encoded_branch}")
-        return f"{authority}/{encoded_db}?{'&'.join(existing)}{hash_part}"
+        other_params: list[str] = []
+        option_parts: list[str] = []
+        if query:
+            for part in query.split("&"):
+                if not part:
+                    continue
+                if part.startswith("options="):
+                    decoded_opt = unquote(part[len("options="):]).strip()
+                    cleaned = _BRANCH_OPT_RE.sub("", decoded_opt).strip()
+                    if cleaned:
+                        option_parts.append(cleaned)
+                else:
+                    other_params.append(part)
+        option_parts.append(f"-c pgarbor.branch={branch}")
+        encoded_options = quote(" ".join(option_parts), safe="")
+        other_params.append(f"options={encoded_options}")
+        return f"{authority}/{encoded_db}?{'&'.join(other_params)}{hash_part}"
     qs = f"?{query}" if query else ""
     return f"{authority}/{encoded_db}%40{encoded_branch}{qs}{hash_part}"
 
@@ -213,6 +323,7 @@ class Cursor:
         self.description = None
         self.rowcount = -1
         self.statusmessage = None
+        self.arraysize = 1
         self._rows: list[tuple] = []
         self._pos = 0
 
@@ -220,7 +331,7 @@ class Cursor:
         lib = _load()
         conn = self._conn
         if conn._session == 0:
-            raise Error("08003", "connection is closed")
+            raise OperationalError("08003", "connection is closed")
         if params is None:
             ptr = lib.pga_exec_json(conn._session, sql.encode("utf-8"))
         else:
@@ -243,6 +354,17 @@ class Cursor:
         self.rowcount = int(tag[-1]) if tag and tag[-1].isdigit() else -1
         return self
 
+    def executemany(self, sql: str, seq_of_params: Sequence[Sequence[Any]]) -> "Cursor":
+        total = 0
+        saw_count = False
+        for params in seq_of_params:
+            self.execute(sql, params)
+            if self.rowcount >= 0:
+                total += self.rowcount
+                saw_count = True
+        self.rowcount = total if saw_count else -1
+        return self
+
     def fetchone(self):
         if self._pos >= len(self._rows):
             return None
@@ -250,16 +372,40 @@ class Cursor:
         self._pos += 1
         return row
 
+    def fetchmany(self, size: int | None = None):
+        limit = self.arraysize if size is None else size
+        if limit <= 0:
+            return []
+        rows = self._rows[self._pos:self._pos + limit]
+        self._pos += len(rows)
+        return rows
+
     def fetchall(self):
         rows = self._rows[self._pos:]
         self._pos = len(self._rows)
         return rows
 
+    def nextset(self) -> None:
+        return None
+
+    def setinputsizes(self, sizes: Any) -> None:
+        pass
+
+    def setoutputsize(self, size: Any, column: int | None = None) -> None:
+        pass
+
     def __iter__(self):
         return iter(self.fetchall())
 
+    def __enter__(self) -> "Cursor":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
     def close(self):
         self._rows = []
+        self._pos = 0
 
 
 class Connection:
@@ -278,6 +424,23 @@ class Connection:
 
     def execute(self, sql: str, params: Sequence[Any] | None = None) -> Cursor:
         return self.cursor().execute(sql, params)
+
+    def commit(self) -> None:
+        """Commit the current transaction block if one is active (PEP 249)."""
+        if self.transaction_status != TRANSACTION_STATUS_IDLE:
+            self.execute("COMMIT")
+
+    def rollback(self) -> None:
+        """Roll back the current transaction block if one is active (PEP 249)."""
+        if self.transaction_status != TRANSACTION_STATUS_IDLE:
+            self.execute("ROLLBACK")
+
+    def cancel(self) -> None:
+        """Request cancellation of the active query on this session."""
+        if self._session == 0:
+            raise OperationalError("08003", "connection is closed")
+        if _load().pga_cancel(self._session) != 0:
+            raise _last_error()
 
     @property
     def transaction_status(self) -> str:
@@ -449,3 +612,7 @@ def connect(path: str, *, create: bool = True, read_only: bool = False, memory: 
         lib.pga_close(db.value)
         raise err
     return Connection(db.value, sess.value, owns_db=True, branch=branch)
+
+
+from .async_conn import AsyncConnection, aconnect  # noqa: E402
+from .sqlalchemy import PgarborURL, parse_pgarbor_url, sqlalchemy_url  # noqa: E402
