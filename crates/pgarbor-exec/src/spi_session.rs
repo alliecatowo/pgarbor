@@ -182,7 +182,12 @@ fn reset_session_authorization(cx: &mut ExecContext, local: bool) -> Result<()> 
     let role_oid = if role_name == "none" {
         0
     } else {
-        cx.se.guc.connection_value("role_oid").and_then(|v| v.parse::<Oid>().ok()).unwrap_or(0)
+        cx.se
+            .guc
+            .connection_value("role_oid")
+            .and_then(|v| v.parse::<Oid>().ok())
+            .filter(|&oid| oid != 0)
+            .ok_or_else(|| PgError::internal("session settings have no valid role_oid"))?
     };
     switch_session_authorization(cx, &auth_name, authenticated, &role_name, role_oid, local)
 }
@@ -197,11 +202,11 @@ fn switch_session_authorization(
 ) -> Result<()> {
     let current = if role_oid == 0 { session_oid } else { role_oid };
     let is_superuser = RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?.is_superuser(current);
-    cx.se.guc.set_session_authorization(session_name, session_oid, role_name, role_oid, is_superuser, local)?;
     let path = match cx.se.guc.get("search_path") {
         Some(p) => pgarbor_catalog::search_path::SearchPath::parse(&p)?,
         None => return Err(PgError::internal("session settings have no search_path")),
     };
+    cx.se.guc.set_session_authorization(session_name, session_oid, role_name, role_oid, is_superuser, local)?;
     cx.se.env = cx.se.env.clone().with_session(session_oid, cx.se.env.database()).with_current_user(current, &path)?;
     sync_masking_role(cx);
     cx.stmt.tables.borrow_mut().clear();
@@ -226,7 +231,11 @@ pub(super) fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> 
                 SetValue::Default => {
                     reset_setting(cx, &s.name, local)?;
                 }
-                SetValue::FromCurrent => {}
+                SetValue::FromCurrent => {
+                    if s.name.eq_ignore_ascii_case("role") || s.name.eq_ignore_ascii_case("session_authorization") {
+                        reject_restricted_identity_change(cx, &s.name)?;
+                    }
+                }
             }
             Ok(Some(SpiResult { tag: "SET".into(), ..SpiResult::default() }))
         }
@@ -340,8 +349,16 @@ pub(super) fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> 
                 returns_rows: true,
             }))
         }
-        // Dynamic shared-library loading is not supported inside SPI.
-        S::Load(_) => Err(PgError::unimplemented("SQL-14", "LOAD inside a function")),
+        S::Load(file) => {
+            restricted_operation(cx, "LOAD")?;
+            let is_su = RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?
+                .is_superuser(cx.se.env.current_user());
+            let warnings = cx.se.services.load_library(cx.se.guc, file, is_su)?;
+            for warning in warnings {
+                cx.notice(warning);
+            }
+            Ok(Some(SpiResult { tag: "LOAD".into(), ..SpiResult::default() }))
+        }
         S::Discard(kind) => {
             restricted_operation(cx, "DISCARD")?;
             match kind {

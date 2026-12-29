@@ -221,8 +221,10 @@ fn lookup_target(ex: &mut Executor, schema: &str, name: &str) -> Result<Target> 
         ClassRef::Relation(oid) => (oid, oid, false),
         ClassRef::Index(oid) => (oid, snap.index(oid).map_or(oid, |i| i.table), true),
         ClassRef::Sequence(_) => return Err(refused(name, RelKind::Sequence)),
-        ClassRef::SystemIndex(_) => {
-            return Err(PgError::unimplemented("CAT-39", "statistics of a system catalog index"));
+        ClassRef::SystemIndex(oid) => {
+            let ix = pgarbor_catalog::system_objects::index(oid)
+                .ok_or_else(|| PgError::internal(format!("cache lookup failed for system index OID {oid}")))?;
+            (oid, ix.table, true)
         }
     };
     // Held to the end of the transaction, as ANALYZE holds it.
@@ -311,7 +313,11 @@ fn no_column(column: &str, relation: &str) -> PgError {
 fn attribute(ex: &mut Executor, target: &Target, name: Option<&str>, attnum: Option<i16>) -> Result<Attribute> {
     let snap = ex.cx.se.env.snapshot();
     let columns: Vec<Attribute> = if target.is_index {
-        let keys = snap.index(target.target).map(|i| i.keys.as_slice()).unwrap_or_default();
+        let keys = snap
+            .index(target.target)
+            .or_else(|| pgarbor_catalog::system_objects::index(target.target))
+            .map(|i| i.keys.as_slice())
+            .unwrap_or_default();
         keys.iter()
             .zip(1i16..)
             .map(|(k, attnum)| Attribute { attnum, name: k.name.clone(), ty: k.type_id, collation: k.collation })
