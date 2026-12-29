@@ -121,3 +121,59 @@ fn redact_extended_patterns_surrogates_and_line_cap() {
     let big = vec![b'x'; MAX_CAPSULE_LINE_LEN + 100];
     assert_eq!(read_capsule(big.as_slice()).unwrap_err().sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
 }
+
+#[test]
+fn redact_insert_select_kv_builders_and_wrap_funcs() {
+    let r = redact_sql_literals("INSERT INTO u (id, password) SELECT 1, 'hunter2' FROM src WHERE note = 'keep'");
+    assert!(r.contains("SELECT 1, '[REDACTED_SECRET]'") && r.contains("note = 'keep'"), "r={r}");
+    let r2 = redact_sql_literals("INSERT INTO u (id, password) SELECT 1, 'pw1' UNION ALL SELECT 2, 'pw2'");
+    assert!(!r2.contains("pw1") && !r2.contains("pw2"), "r2={r2}");
+    let r3 = redact_sql_literals("INSERT INTO u (id, password) SELECT 1, 'pw1' FROM (SELECT 'keep_inner') s");
+    assert!(!r3.contains("pw1") && r3.contains("'keep_inner'"), "r3={r3}");
+
+    let jb = redact_sql_literals("SELECT json_build_object('password', 's1', 'name', 'alice'), jsonb_build_object('api_key', 'sk-99', 'ok', 'yes')");
+    assert!(jb.contains("'password', '[REDACTED_SECRET]'") && jb.contains("'name', 'alice'"), "jb={jb}");
+    assert!(jb.contains("'api_key', '[REDACTED_SECRET]'") && jb.contains("'ok', 'yes'"), "jb={jb}");
+    let nested = redact_sql_literals("SELECT json_build_object('user', jsonb_build_object('token', 'tok_x', 'role', 'viewer'))");
+    assert!(!nested.contains("tok_x") && nested.contains("'role', 'viewer'"), "nested={nested}");
+    let hs = redact_sql_literals("SELECT hstore('password', 'hs_pw'), hstore('color', 'blue')");
+    assert!(!hs.contains("hs_pw") && hs.contains("'color', 'blue'"), "hs={hs}");
+    let arrow = redact_sql_literals("SELECT 'password' => 'arr_pw', 'label' => 'ok'");
+    assert!(!arrow.contains("arr_pw") && arrow.contains("'label' => 'ok'"), "arrow={arrow}");
+
+    for sql in [
+        "SELECT * FROM u WHERE password = crypt('hunter2', gen_salt('bf'))",
+        "SELECT * FROM u WHERE password = concat('sk_', 'secret99')",
+        "SELECT * FROM u WHERE token = encode('tok_raw', 'base64')",
+        "SELECT * FROM u WHERE token = decode('dG9r', 'base64')",
+    ] {
+        let out = redact_sql_literals(sql);
+        assert!(!out.contains("hunter2") && !out.contains("secret99") && !out.contains("tok_raw") && !out.contains("dG9r"), "sql={sql} out={out}");
+    }
+}
+
+#[test]
+fn redact_set_config_parens_connection_do_update_subquery_and_unicode() {
+    let sc = redact_sql_literals("SELECT set_config(('app.api_key'), 'k999', true)");
+    assert!(!sc.contains("k999") && sc.contains("[REDACTED_SECRET]"), "sc={sc}");
+    let sc2 = redact_sql_literals("SELECT set_config((('app.token')), ('t888'), 'keep_flag')");
+    assert!(!sc2.contains("t888") && sc2.contains("'keep_flag'"), "sc2={sc2}");
+
+    let conn = redact_sql_literals("CREATE SUBSCRIPTION s CONNECTION 'postgres://user:pass@db/app' PUBLICATION p");
+    assert!(!conn.contains("user:pass") && conn.contains("CONNECTION '[REDACTED_SECRET]'"), "conn={conn}");
+
+    let do_blk = redact_sql_literals("DO $$ BEGIN EXECUTE 'ALTER ROLE app WITH PASSWORD ''dyn_pw'''; END $$;");
+    assert!(!do_blk.contains("dyn_pw") && do_blk.contains("[REDACTED_SECRET]"), "do_blk={do_blk}");
+    let do_sc = redact_sql_literals("DO $b$ BEGIN PERFORM set_config('app.secret', 'do_sec', true); END $b$;");
+    assert!(!do_sc.contains("do_sec") && do_sc.contains("[REDACTED_SECRET]"), "do_sc={do_sc}");
+
+    let upd = redact_sql_literals("UPDATE u SET password = (SELECT 'sub_pw' FROM t WHERE note = 'keep_note'), email = 'a@b.com'");
+    assert!(!upd.contains("sub_pw") && upd.contains("keep_note") && upd.contains("[REDACTED_EMAIL]"), "upd={upd}");
+    let upd2 = redact_sql_literals("UPDATE u SET a = (SELECT 'keep_a'), password = 'pw_after'");
+    assert!(upd2.contains("'keep_a'") && !upd2.contains("pw_after"), "upd2={upd2}");
+
+    let uni = redact_sql_literals("SELECT U&'alice\\0040example.com', U&'bob!0040corp.org' UESCAPE '!'");
+    assert!(!uni.contains("alice") && !uni.contains("bob") && uni.contains("[REDACTED_EMAIL]"), "uni={uni}");
+    let uni_key = redact_sql_literals("SELECT set_config(U&'app.api_\\006bey', 'ukey_secret', true)");
+    assert!(!uni_key.contains("ukey_secret") && uni_key.contains("[REDACTED_SECRET]"), "uni_key={uni_key}");
+}

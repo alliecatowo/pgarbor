@@ -14,6 +14,10 @@ use crate::protocol::{read_arr, read_u32_le, read_u64_le};
 pub const SEGMENT_MAGIC: [u8; 8] = *b"PGAOSEG\x01";
 /// Supported segment binary format version.
 pub const SEGMENT_VERSION: u32 = 1;
+/// Hard upper bound on `manifest.json` byte size (16 MiB).
+pub const MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+/// Hard upper bound on segment count recorded in a single manifest.
+pub const MAX_MANIFEST_SEGMENTS: usize = 65_536;
 const SEG_HEADER_LEN: usize = 84;
 const SEG_TRAILER_LEN: usize = 32;
 
@@ -82,7 +86,12 @@ pub(crate) fn encode_segment(hdr: &SegmentHeader, sb_slot: &[u8], entries: &[(u6
     if sb_slot.len() != SUPERBLOCK_SLOT_SIZE {
         return Err(PgError::internal("superblock slot must be 4096 bytes"));
     }
-    let mut out = Vec::with_capacity(SEG_HEADER_LEN + SUPERBLOCK_SLOT_SIZE + entries.len() * 40 + SEG_TRAILER_LEN);
+    let cap = entries
+        .len()
+        .checked_mul(40)
+        .and_then(|n| n.checked_add(SEG_HEADER_LEN + SUPERBLOCK_SLOT_SIZE + SEG_TRAILER_LEN))
+        .ok_or_else(|| PgError::corruption("segment size overflow"))?;
+    let mut out = Vec::with_capacity(cap);
     out.extend_from_slice(&SEGMENT_MAGIC);
     out.extend_from_slice(&SEGMENT_VERSION.to_le_bytes());
     out.extend_from_slice(&[hdr.kind as u8, 0, 0, 0]);
@@ -144,7 +153,10 @@ pub(crate) fn decode_segment(bytes: &[u8], meta: &SegmentMeta, manifest: &ObjSto
         .ok()
         .and_then(|n| n.checked_mul(40))
         .ok_or_else(|| PgError::corruption("segment entry overflow"))?;
-    if body.len() != entries_off + entry_bytes {
+    let expected_body_len = entries_off
+        .checked_add(entry_bytes)
+        .ok_or_else(|| PgError::corruption("segment entry overflow"))?;
+    if body.len() != expected_body_len {
         return Err(PgError::corruption("segment entry table length mismatch"));
     }
     let SlotStatus::Valid(superblock) = Superblock::decode(&body[SEG_HEADER_LEN..entries_off])? else {
@@ -203,10 +215,22 @@ pub(crate) fn encode_manifest_json(m: &ObjStoreManifest) -> String {
     )
 }
 
+#[derive(Debug)]
+enum JsonVal {
+    U64(u64),
+    Str(String),
+}
+
 struct JsonCur<'a> {
     src: &'a [u8],
     pos: usize,
 }
+
+const ROOT_KEYS: &[&str] = &["version", "db_uuid", "page_size", "page_generation", "latest_commit_seq", "segments"];
+const SEG_KEYS: &[&str] = &[
+    "commit_seq", "base_commit_seq", "kind", "from_page_count", "to_page_count",
+    "page_generation", "page_count_stored", "key", "sha256",
+];
 
 impl<'a> JsonCur<'a> {
     fn ws(&mut self) {
@@ -254,9 +278,9 @@ impl<'a> JsonCur<'a> {
         }
         Err(PgError::corruption("unterminated manifest JSON string"))
     }
-    fn parse_scalar(&mut self) -> Result<String> {
+    fn parse_scalar(&mut self) -> Result<JsonVal> {
         if self.peek() == Some(b'"') {
-            return self.parse_str();
+            return Ok(JsonVal::Str(self.parse_str()?));
         }
         let start = self.pos;
         while self.pos < self.src.len() && self.src[self.pos].is_ascii_digit() {
@@ -265,14 +289,23 @@ impl<'a> JsonCur<'a> {
         if self.pos == start {
             return Err(PgError::corruption("expected manifest JSON value"));
         }
-        Ok(std::str::from_utf8(&self.src[start..self.pos]).map_err(|_| PgError::corruption("bad number"))?.into())
+        let raw = &self.src[start..self.pos];
+        if raw.len() > 1 && raw[0] == b'0' {
+            return Err(PgError::corruption("leading zero in manifest JSON integer"));
+        }
+        let text = std::str::from_utf8(raw).map_err(|_| PgError::corruption("bad number"))?;
+        Ok(JsonVal::U64(text.parse::<u64>().map_err(|_| PgError::corruption("manifest integer out of u64 range"))?))
     }
-    fn parse_obj(&mut self, depth: usize) -> Result<(BTreeMap<String, String>, Option<Vec<BTreeMap<String, String>>>)> {
+    fn parse_obj(&mut self, depth: usize) -> Result<(BTreeMap<String, JsonVal>, Option<Vec<BTreeMap<String, JsonVal>>>)> {
         self.eat(b'{')?;
+        let allowed = if depth == 0 { ROOT_KEYS } else { SEG_KEYS };
         let (mut scalars, mut segs) = (BTreeMap::new(), None);
         if self.peek() != Some(b'}') {
             loop {
                 let k = self.parse_str()?;
+                if !allowed.contains(&k.as_str()) {
+                    return Err(PgError::corruption(format!("unknown manifest JSON field \"{k}\"")));
+                }
                 self.eat(b':')?;
                 if k == "segments" {
                     if depth > 0 {
@@ -285,8 +318,16 @@ impl<'a> JsonCur<'a> {
                     let mut list = Vec::new();
                     if self.peek() != Some(b']') {
                         loop {
+                            if list.len() >= MAX_MANIFEST_SEGMENTS {
+                                return Err(PgError::corruption(format!("manifest exceeds {MAX_MANIFEST_SEGMENTS} segments")));
+                            }
                             list.push(self.parse_obj(depth + 1)?.0);
-                            if self.peek() == Some(b',') { self.pos += 1; } else { break; }
+                            if self.peek() == Some(b',') {
+                                self.pos += 1;
+                                if self.peek() == Some(b']') {
+                                    return Err(PgError::corruption("trailing comma in manifest JSON array"));
+                                }
+                            } else { break; }
                         }
                     }
                     self.eat(b']')?;
@@ -294,7 +335,12 @@ impl<'a> JsonCur<'a> {
                 } else if scalars.insert(k, self.parse_scalar()?).is_some() {
                     return Err(PgError::corruption("duplicate manifest JSON field"));
                 }
-                if self.peek() == Some(b',') { self.pos += 1; } else { break; }
+                if self.peek() == Some(b',') {
+                    self.pos += 1;
+                    if self.peek() == Some(b'}') {
+                        return Err(PgError::corruption("trailing comma in manifest JSON object"));
+                    }
+                } else { break; }
             }
         }
         self.eat(b'}')?;
@@ -302,18 +348,26 @@ impl<'a> JsonCur<'a> {
     }
 }
 
-fn req_u64(m: &BTreeMap<String, String>, k: &str) -> Result<u64> {
-    m.get(k)
-        .ok_or_else(|| PgError::corruption(format!("manifest missing \"{k}\"")))?
-        .parse::<u64>()
-        .map_err(|_| PgError::corruption(format!("manifest bad integer \"{k}\"")))
+fn req_u64(m: &BTreeMap<String, JsonVal>, k: &str) -> Result<u64> {
+    match m.get(k) {
+        Some(JsonVal::U64(v)) => Ok(*v),
+        Some(_) => Err(PgError::corruption(format!("manifest field \"{k}\" must be integer"))),
+        None => Err(PgError::corruption(format!("manifest missing \"{k}\""))),
+    }
 }
 
-fn req_str<'a>(m: &'a BTreeMap<String, String>, k: &str) -> Result<&'a str> {
-    m.get(k).map(String::as_str).ok_or_else(|| PgError::corruption(format!("manifest missing \"{k}\"")))
+fn req_str<'a>(m: &'a BTreeMap<String, JsonVal>, k: &str) -> Result<&'a str> {
+    match m.get(k) {
+        Some(JsonVal::Str(s)) => Ok(s.as_str()),
+        Some(_) => Err(PgError::corruption(format!("manifest field \"{k}\" must be string"))),
+        None => Err(PgError::corruption(format!("manifest missing \"{k}\""))),
+    }
 }
 
 pub(crate) fn decode_manifest_json(text: &str) -> Result<ObjStoreManifest> {
+    if text.len() > MAX_MANIFEST_BYTES {
+        return Err(PgError::corruption(format!("manifest.json exceeds {MAX_MANIFEST_BYTES} bytes")));
+    }
     let mut cur = JsonCur { src: text.as_bytes(), pos: 0 };
     let (root, raw_segs) = cur.parse_obj(0)?;
     if cur.peek().is_some() {
@@ -327,20 +381,40 @@ pub(crate) fn decode_manifest_json(text: &str) -> Result<ObjStoreManifest> {
         return Err(PgError::corruption("unsupported manifest version or page_size"));
     }
     let mut segments = Vec::new();
+    let mut prev_seq: Option<u64> = None;
     for s in raw_segs.ok_or_else(|| PgError::corruption("manifest missing \"segments\""))? {
         let key = req_str(&s, "key")?.to_string();
         validate_key(&key)?;
         let sha256 = req_str(&s, "sha256")?.to_string();
         let _ = decode_hex_arr::<32>(&sha256, "segment sha256")?;
+        let commit_seq = req_u64(&s, "commit_seq")?;
+        let base_commit_seq = req_u64(&s, "base_commit_seq")?;
+        let kind = SegmentKind::from_str(req_str(&s, "kind")?)
+            .ok_or_else(|| PgError::corruption("unknown segment kind"))?;
+        let from_page_count = req_u64(&s, "from_page_count")?;
+        let to_page_count = req_u64(&s, "to_page_count")?;
+        let page_count_stored = req_u64(&s, "page_count_stored")?;
+        if from_page_count > to_page_count {
+            return Err(PgError::corruption("segment from_page_count exceeds to_page_count"));
+        }
+        if page_count_stored > to_page_count - from_page_count {
+            return Err(PgError::corruption("segment page_count_stored exceeds page range"));
+        }
+        if kind == SegmentKind::Base && (from_page_count != 0 || base_commit_seq != 0) {
+            return Err(PgError::corruption("base segment must have from_page_count=0 and base_commit_seq=0"));
+        }
+        if prev_seq.is_some_and(|p| commit_seq <= p) {
+            return Err(PgError::corruption("manifest segment commit_seq is not strictly monotonic"));
+        }
+        prev_seq = Some(commit_seq);
         segments.push(SegmentMeta {
-            commit_seq: req_u64(&s, "commit_seq")?,
-            base_commit_seq: req_u64(&s, "base_commit_seq")?,
-            kind: SegmentKind::from_str(req_str(&s, "kind")?)
-                .ok_or_else(|| PgError::corruption("unknown segment kind"))?,
-            from_page_count: req_u64(&s, "from_page_count")?,
-            to_page_count: req_u64(&s, "to_page_count")?,
+            commit_seq,
+            base_commit_seq,
+            kind,
+            from_page_count,
+            to_page_count,
             page_generation: req_u64(&s, "page_generation")?,
-            page_count_stored: req_u64(&s, "page_count_stored")?,
+            page_count_stored,
             key,
             sha256,
         });
@@ -353,4 +427,58 @@ pub(crate) fn decode_manifest_json(text: &str) -> Result<ObjStoreManifest> {
         latest_commit_seq: req_u64(&root, "latest_commit_seq")?,
         segments,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_manifest(segs: &str) -> String {
+        format!(
+            "{{\"version\":1,\"db_uuid\":\"{}\",\"page_size\":8192,\"page_generation\":1,\"latest_commit_seq\":2,\"segments\":[{segs}]}}",
+            "00".repeat(16)
+        )
+    }
+
+    fn seg_json(seq: u64, base: u64, kind: &str, from_p: u64, to_p: u64, stored: u64) -> String {
+        format!(
+            "{{\"commit_seq\":{seq},\"base_commit_seq\":{base},\"kind\":\"{kind}\",\"from_page_count\":{from_p},\"to_page_count\":{to_p},\"page_generation\":1,\"page_count_stored\":{stored},\"key\":\"segments/{seq}.seg\",\"sha256\":\"{}\"}}",
+            "ab".repeat(32)
+        )
+    }
+
+    #[test]
+    fn manifest_codec_rejects_malformed_and_adversarial_inputs() {
+        let base = seg_json(1, 0, "base", 0, 10, 5);
+        let inc = seg_json(2, 1, "incremental", 10, 12, 2);
+        assert!(decode_manifest_json(&valid_manifest(&format!("{base},{inc}"))).is_ok());
+        // Unknown keys at root and segment level.
+        assert!(decode_manifest_json(&valid_manifest(&base).replace("\"version\":1", "\"version\":1,\"extra\":1")).is_err());
+        assert!(decode_manifest_json(&valid_manifest(&base.replace("\"key\":", "\"bogus\":1,\"key\":"))).is_err());
+        // Typed scalars: quoted integer and unquoted string rejected.
+        assert!(decode_manifest_json(&valid_manifest(&base).replace("\"version\":1", "\"version\":\"1\"")).is_err());
+        assert!(decode_manifest_json(&valid_manifest(&base).replace("\"page_size\":8192", "\"page_size\":\"8192\"")).is_err());
+        assert!(decode_manifest_json(&valid_manifest(&base).replace("\"kind\":\"base\"", "\"kind\":1")).is_err());
+        assert!(decode_manifest_json(&valid_manifest(&base).replace("\"version\":1", "\"version\":01")).is_err());
+        // Trailing commas in array and object.
+        assert!(decode_manifest_json(&valid_manifest(&format!("{base},"))).is_err());
+        assert!(decode_manifest_json(&valid_manifest(&base).replace("}]", "},]")).is_err());
+        assert!(decode_manifest_json(&valid_manifest(&base).replace("]}", "],}")).is_err());
+        assert!(decode_manifest_json(&valid_manifest(&base).replace("\"}", "\",}")).is_err());
+        // Range, stored count, base invariants, and monotonic commit_seq.
+        assert!(decode_manifest_json(&valid_manifest(&seg_json(1, 0, "base", 5, 4, 0))).is_err());
+        assert!(decode_manifest_json(&valid_manifest(&seg_json(1, 0, "base", 0, 4, 5))).is_err());
+        assert!(decode_manifest_json(&valid_manifest(&seg_json(1, 0, "base", 1, 4, 2))).is_err());
+        assert!(decode_manifest_json(&valid_manifest(&seg_json(1, 1, "base", 0, 4, 2))).is_err());
+        let dup_seq = format!("{base},{}", seg_json(1, 1, "incremental", 10, 12, 1));
+        assert!(decode_manifest_json(&valid_manifest(&dup_seq)).is_err());
+        let rev_seq = format!("{},{}", seg_json(5, 0, "base", 0, 10, 5), seg_json(4, 5, "incremental", 10, 12, 1));
+        assert!(decode_manifest_json(&valid_manifest(&rev_seq)).is_err());
+        // Size cap enforced.
+        let huge = " ".repeat(MAX_MANIFEST_BYTES + 1);
+        assert!(decode_manifest_json(&huge).is_err());
+        // Segment count cap enforced.
+        let too_many = std::iter::repeat_n("{}", MAX_MANIFEST_SEGMENTS + 1).collect::<Vec<_>>().join(",");
+        assert!(decode_manifest_json(&valid_manifest(&too_many)).is_err());
+    }
 }

@@ -27,7 +27,7 @@ use pgarbor_storage::io::{parent_dir, sibling_path};
 use crate::meta::{diverged_err, read_identity_from_kv};
 use crate::object_store_codec::{
     decode_manifest_json, decode_segment, encode_manifest_json, encode_segment, hex32, object_key,
-    sha256_bytes, validate_key, DecodedSegment, SegmentHeader,
+    sha256_bytes, validate_key, DecodedSegment, SegmentHeader, MAX_MANIFEST_BYTES,
 };
 pub use crate::object_store_codec::{SEGMENT_MAGIC, SEGMENT_VERSION};
 
@@ -221,8 +221,10 @@ pub(crate) fn encrypted_err() -> PgError {
 /// Read and parse `manifest.json` from `store` (`Ok(None)` if empty).
 pub fn read_manifest<S: ObjectStore>(store: &S) -> Result<Option<ObjStoreManifest>> {
     let Some(bytes) = store.get(MANIFEST_KEY)? else { return Ok(None) };
-    let text = std::str::from_utf8(&bytes)
-        .map_err(|e| PgError::corruption(format!("manifest.json bad UTF-8: {e}")))?;
+    if bytes.len() > MAX_MANIFEST_BYTES {
+        return Err(PgError::corruption(format!("manifest.json exceeds {MAX_MANIFEST_BYTES} bytes")));
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|e| PgError::corruption(format!("manifest.json bad UTF-8: {e}")))?;
     Ok(Some(decode_manifest_json(text)?))
 }
 
@@ -773,19 +775,14 @@ mod tests {
         assert_eq!(restore_to(&store, &target, None).unwrap_err().sqlstate, SqlState(*b"58P02"));
         assert!(restore_to_with_overwrite(&store, &target, None, true).is_ok());
 
-        // Control chars and quotes rejected in validate_key.
+        // Reject control chars, quotes, symlinks, empty segments, and mismatched latest_commit_seq.
         assert!(validate_key("a\nb").is_err() && validate_key("a\"b").is_err());
-
-        // Reject symlink inside store root.
-        #[cfg(unix)]
-        {
+        #[cfg(unix)] {
             let link_target = dir.path().join("outside.txt");
             fs::write(&link_target, b"x").unwrap();
             std::os::unix::fs::symlink(&link_target, store.root().join("evil")).unwrap();
             assert!(store.get("evil").unwrap_err().message.contains("symlink"));
         }
-
-        // Reject empty segments and mismatched latest_commit_seq.
         let mut m = read_manifest(&store).unwrap().unwrap();
         m.latest_commit_seq += 1;
         store.put_atomic(MANIFEST_KEY, encode_manifest_json(&m).as_bytes()).unwrap();
