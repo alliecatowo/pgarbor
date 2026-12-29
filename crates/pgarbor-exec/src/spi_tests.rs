@@ -17,6 +17,7 @@ struct RoleGuc {
     conn_session_auth: RefCell<String>,
     conn_session_auth_oid: Cell<Oid>,
     conn_role_oid: Cell<Oid>,
+    reset_role: RefCell<String>,
     is_superuser: Cell<bool>,
     last_local: Cell<bool>,
     search_path: RefCell<String>,
@@ -36,6 +37,7 @@ impl RoleGuc {
             conn_session_auth: RefCell::new(String::new()),
             conn_session_auth_oid: Cell::new(0),
             conn_role_oid: Cell::new(0),
+            reset_role: RefCell::new("none".into()),
             is_superuser: Cell::new(true),
             last_local: Cell::new(false),
             search_path: RefCell::new("\"$user\", public".into()),
@@ -79,8 +81,18 @@ impl GucAccess for RoleGuc {
                 let oid = self.conn_session_auth_oid.get();
                 (oid != 0).then(|| oid.to_string())
             }
-            "role_oid" => Some(self.conn_role_oid.get().to_string()),
+            "role_oid" => {
+                let oid = self.conn_role_oid.get();
+                (oid != 0).then(|| oid.to_string())
+            }
             _ => self.get(name),
+        }
+    }
+    fn reset_value(&self, name: &str) -> Option<String> {
+        if name.eq_ignore_ascii_case("role") {
+            Some(self.reset_role.borrow().clone())
+        } else {
+            None
         }
     }
     fn set(&self, name: &str, value: &str, _is_local: bool) -> Result<String> {
@@ -492,5 +504,61 @@ fn session_authorization_inside_spi() -> Result<()> {
     let err = run_text(&mut cx, "SELECT set_config('session_authorization', 'bob', false)", &[], &[])
         .expect_err("non-superuser set_config denied");
     assert_eq!(err.sqlstate.code(), "42501");
+    Ok(())
+}
+
+#[test]
+fn b_p2_3_identity_change_hardening() -> Result<()> {
+    let (kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+    let guc = RoleGuc::new();
+    let services = NoServices;
+    let rng = Cell::new(1u128);
+    let mut txn = MemTxn::new();
+    txn.kv = kv;
+    let mut cx = setup_mask_ctx(&mut txn, env, &guc, &services, &rng);
+
+    let login_oid = cx.se.env.session_user();
+    let login_name = cx.se.env.snapshot().role(login_oid).expect("login role").name.clone();
+    guc.set_connection_auth(&login_name, login_oid);
+    run_text(&mut cx, "CREATE ROLE alice LOGIN;", &[], &[])?;
+
+    // (a) RESET SESSION AUTHORIZATION with non-"none" startup role and missing/zero role_oid fails closed.
+    *guc.reset_role.borrow_mut() = "alice".into();
+    guc.conn_role_oid.set(0);
+    let err = run_text(&mut cx, "RESET SESSION AUTHORIZATION", &[], &[])
+        .expect_err("missing/zero role_oid must fail closed");
+    assert_eq!(err.sqlstate.code(), "XX000");
+    assert_eq!(guc.get("role").as_deref(), Some("none"));
+    *guc.reset_role.borrow_mut() = "none".into();
+
+    // (b) Invalid search_path causes switch_session_authorization to fail without mutating guc.
+    *guc.search_path.borrow_mut() = "bad \"unterminated".into();
+    let err = run_text(&mut cx, "SET SESSION AUTHORIZATION alice", &[], &[])
+        .expect_err("invalid search_path must fail");
+    assert_eq!(err.sqlstate.code(), "22023");
+    assert_eq!(guc.get("session_authorization").as_deref(), Some(login_name.as_str()));
+    assert_eq!(guc.get("session_authorization_oid").as_deref(), Some(login_oid.to_string().as_str()));
+    assert_eq!(guc.get("role").as_deref(), Some("none"));
+    assert_eq!(guc.get("is_superuser").as_deref(), Some("on"));
+    *guc.search_path.borrow_mut() = "\"$user\", public".into();
+
+    // (c) SET role/session_authorization FROM CURRENT is rejected in restricted contexts.
+    let from_current = |name: &str| {
+        BoundStatement::Set(pgarbor_sql::ir::SetStmt {
+            scope: pgarbor_sql::ir::SetScope::Session,
+            name: name.to_string(),
+            value: pgarbor_sql::ir::SetValue::FromCurrent,
+        })
+    };
+    assert!(spi_session::session_statement(&mut cx, &from_current("role"))?.is_some());
+    assert!(spi_session::session_statement(&mut cx, &from_current("session_authorization"))?.is_some());
+    for (secdef, restricted) in [(1, false), (0, true)] {
+        cx.stmt.security_definer_depth = secdef;
+        cx.stmt.security_restricted = restricted;
+        for name in ["role", "Session_Authorization"] {
+            let err = spi_session::session_statement(&mut cx, &from_current(name)).expect_err("FROM CURRENT must fail");
+            assert_eq!(err.sqlstate.code(), "42501", "{name}");
+        }
+    }
     Ok(())
 }

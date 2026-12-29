@@ -529,3 +529,92 @@ fn parallel_worker_pg_settings_preserves_raw_units() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn do_block_load_library_checks_superuser_and_security_definer() -> Result<()> {
+    let db = Database::in_memory()?;
+    let mut s = db.session("main", SessionOptions::default())?;
+    s.simple_query(
+        "CREATE ROLE u_loader LOGIN; \
+         CREATE FUNCTION f_load_auto_explain() RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ \
+         BEGIN LOAD 'auto_explain'; END $$;",
+    )?;
+    // Superuser succeeds.
+    s.simple_query("DO $$ BEGIN LOAD 'auto_explain'; END $$;")?;
+
+    // Non-superuser fails 42501 directly, succeeds via SECURITY DEFINER owned by superuser.
+    let mut u = db.session("main", SessionOptions { user: "u_loader".into(), ..SessionOptions::default() })?;
+    let err = u.simple_query("DO $$ BEGIN LOAD 'auto_explain'; END $$;").expect_err("non-superuser LOAD must fail");
+    assert_eq!(err.sqlstate.code(), "42501");
+    u.simple_query("SELECT f_load_auto_explain()")?;
+    Ok(())
+}
+
+#[test]
+fn do_block_explain_create_table_as_execute() -> Result<()> {
+    let db = Database::in_memory()?;
+    let mut s = db.session("main", SessionOptions::default())?;
+    s.simple_query(
+        "PREPARE p_ctas(int) AS SELECT $1 + 1 AS v; \
+         CREATE TABLE exp_log (kind text, line text);",
+    )?;
+    s.simple_query(
+        "DO $$ \
+         DECLARE r record; \
+         BEGIN \
+             FOR r IN EXECUTE 'EXPLAIN (COSTS OFF) CREATE TEMP TABLE t_exp AS EXECUTE p_ctas(41)' LOOP \
+                 INSERT INTO exp_log VALUES ('plain', r.\"QUERY PLAN\"); \
+             END LOOP; \
+             FOR r IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) CREATE TEMP TABLE t_exp AS EXECUTE p_ctas(41)' LOOP \
+                 INSERT INTO exp_log VALUES ('analyze', r.\"QUERY PLAN\"); \
+             END LOOP; \
+             FOR r IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) CREATE TEMP TABLE t_exp_nd AS EXECUTE p_ctas(41) WITH NO DATA' LOOP \
+                 INSERT INTO exp_log VALUES ('nodata', r.\"QUERY PLAN\"); \
+             END LOOP; \
+             FOR r IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) CREATE TEMP TABLE IF NOT EXISTS t_exp AS EXECUTE p_ctas(99)' LOOP \
+                 INSERT INTO exp_log VALUES ('skip', r.\"QUERY PLAN\"); \
+             END LOOP; \
+         END $$;",
+    )?;
+    assert!(scalar_text(&mut s, "SELECT string_agg(line, E'\\n') FROM exp_log WHERE kind = 'plain'")?.contains("Result"));
+    assert!(scalar_text(&mut s, "SELECT string_agg(line, E'\\n') FROM exp_log WHERE kind = 'analyze'")?.contains("Result"));
+    assert!(scalar_text(&mut s, "SELECT string_agg(line, E'\\n') FROM exp_log WHERE kind = 'nodata'")?.contains("never executed"));
+    assert_eq!(scalar_text(&mut s, "SELECT count(*)::text FROM exp_log WHERE kind = 'skip'")?, "0");
+    assert_eq!(scalar_text(&mut s, "SELECT v::text FROM t_exp")?, "42");
+    assert_eq!(scalar_text(&mut s, "SELECT count(*)::text FROM t_exp_nd")?, "0");
+    Ok(())
+}
+
+#[test]
+fn system_catalog_index_stats_import() -> Result<()> {
+    let db = Database::in_memory()?;
+    let mut s = db.session("main", SessionOptions::default())?;
+    assert_eq!(
+        scalar_text(
+            &mut s,
+            "SELECT pg_restore_relation_stats('version', 180000, 'schemaname', 'pg_catalog', 'relname', 'pg_class_oid_index', 'relpages', 77, 'reltuples', 123.0::float4)::text",
+        )?,
+        "true"
+    );
+    assert_eq!(
+        scalar_text(&mut s, "SELECT relpages::text FROM pg_class WHERE relname = 'pg_class_oid_index'")?,
+        "77"
+    );
+    assert_eq!(
+        scalar_text(&mut s, "SELECT reltuples::int4::text FROM pg_class WHERE relname = 'pg_class_oid_index'")?,
+        "123"
+    );
+    assert_eq!(
+        scalar_text(
+            &mut s,
+            "SELECT pg_restore_attribute_stats('version', 180000, 'schemaname', 'pg_catalog', 'relname', 'pg_class_oid_index', 'attnum', 1::int2, 'inherited', false, 'null_frac', 0.0::float4, 'avg_width', 4, 'n_distinct', (-1.0)::float4)::text",
+        )?,
+        "true"
+    );
+    let err = s
+        .simple_query("SELECT pg_restore_relation_stats('version', 180000, 'schemaname', 'pg_catalog', 'relname', 'pg_database_oid_index', 'relpages', 5)")
+        .expect_err("shared catalog index must be rejected");
+    assert_eq!(err.sqlstate.code(), "0A000");
+    assert_eq!(err.message, "cannot modify statistics for shared relation");
+    Ok(())
+}

@@ -86,7 +86,16 @@ pub(crate) fn attempt<T>(
     let mark = cx.txn.mark_attempt()?;
     let deferred = cx.stmt.deferred.begin_level();
     let level = begin(cx)?;
-    let out = run(cx);
+    let out = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(cx))) {
+        Ok(out) => out,
+        Err(payload) => {
+            cx.stmt.deferred.rollback_level(deferred);
+            let _ = end(cx, level, true);
+            let _ = cx.txn.end_attempt(mark, true);
+            notices.unraise(cx);
+            std::panic::resume_unwind(payload);
+        }
+    };
     let restart = matches!(&out, Err(e) if crate::error::is_catalog_retry(e));
     let abandoned = restart && cx.stmt.boundaries == boundaries && again(cx);
     match abandoned {
