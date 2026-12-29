@@ -2,7 +2,9 @@ use std::io::{Read, Seek, SeekFrom, Write};
 
 use pgarbor_common::Result;
 
-use super::{SpillDiskUsage, ARENA_BLOCK_SIZE};
+#[cfg(not(target_arch = "wasm32"))]
+use super::ARENA_BLOCK_SIZE;
+use super::SpillDiskUsage;
 
 /// Platform-gated backing store: block-mapped slice inside the operator's single unnamed OS temp
 /// file on native targets (1 FD per operator), in-memory cursor on wasm32.
@@ -167,4 +169,3 @@ impl Seek for SpillStore {
         }
     }
 }
-

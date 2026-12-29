@@ -57,22 +57,27 @@ fn pull_from_live_server_copies_schema_samples_and_scrubs_pii() {
     .expect("write mask.toml");
 
     let out_pga = c.dir.path().join("pulled.pga");
-    let run1 = c.run(&[
-        "--json",
-        "pull",
-        "--from",
-        &url,
-        "--out",
-        path(&out_pga),
-        "--mask",
-        path(&mask_file),
-        "--sample-rows",
-        "2",
-        "--table",
-        "users",
-        "--branch",
-        "dev",
-    ]);
+    let run1 = c
+        .command()
+        .env("PGARBOR_MASK_SALT", "wave36-fixed-test-salt")
+        .args([
+            "--json",
+            "pull",
+            "--from",
+            &url,
+            "--out",
+            path(&out_pga),
+            "--mask",
+            path(&mask_file),
+            "--sample-rows",
+            "2",
+            "--table",
+            "users",
+            "--branch",
+            "dev",
+        ])
+        .output()
+        .expect("run pull 1");
     let rep1 = json_ok(run1);
     assert_eq!(rep1["branch"], "dev");
     assert_eq!(rep1["total_rows"], 2);
@@ -139,24 +144,29 @@ fn pull_from_live_server_copies_schema_samples_and_scrubs_pii() {
     ]);
     sqlstate(orders_check, "42P01");
 
-    // Re-pulling with --force produces identical deterministic masked output.
-    let run2 = c.run(&[
-        "--json",
-        "pull",
-        "--from",
-        &url,
-        "--out",
-        path(&out_pga),
-        "--mask",
-        path(&mask_file),
-        "--sample-rows",
-        "2",
-        "--table",
-        "users",
-        "--branch",
-        "dev",
-        "--force",
-    ]);
+    // Re-pulling with --force and the same PGARBOR_MASK_SALT produces identical deterministic masked output.
+    let run2 = c
+        .command()
+        .env("PGARBOR_MASK_SALT", "wave36-fixed-test-salt")
+        .args([
+            "--json",
+            "pull",
+            "--from",
+            &url,
+            "--out",
+            path(&out_pga),
+            "--mask",
+            path(&mask_file),
+            "--sample-rows",
+            "2",
+            "--table",
+            "users",
+            "--branch",
+            "dev",
+            "--force",
+        ])
+        .output()
+        .expect("run pull 2");
     let _rep2 = json_ok(run2);
     let rows2 = pull_rows(
         "dev",
