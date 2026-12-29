@@ -146,12 +146,30 @@ pub fn pause(total: std::time::Duration) -> bool {
 pub fn send_signal(pid: u32, sig: i32) -> bool {
     #[cfg(unix)]
     {
-        // SAFETY: plain libc call with integer arguments.
-        unsafe { kill(pid as i32, sig) == 0 }
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        if pid <= 0 {
+            return false;
+        }
+        // SAFETY: plain libc call with positive pid.
+        unsafe { kill(pid, sig) == 0 }
     }
     #[cfg(not(unix))]
     {
         let _ = (pid, sig);
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn send_signal_rejects_zero_and_overflowing_pids() {
+        assert!(!send_signal(0, 0));
+        assert!(!send_signal((i32::MAX as u32) + 1, 0));
+        assert!(!send_signal(u32::MAX, 0));
     }
 }

@@ -74,6 +74,10 @@ impl ServerHandle {
     pub fn connection_count(&self) -> usize {
         self.shared.registry.len()
     }
+    /// True if any active session is bound to `branch_id`.
+    pub fn has_sessions_on_branch(&self, branch_id: &str) -> bool {
+        self.shared.registry.has_sessions_on_branch(branch_id)
+    }
     /// Atomically reload the attached `pg_hba.conf` snapshot without disrupting active sessions.
     pub fn reload_hba(&self) -> Result<()> {
         self.shared.config.reload_hba_file()
@@ -163,7 +167,11 @@ impl Server {
             Some(a) => {
                 let host = if a.ip().is_unspecified() { "127.0.0.1".to_string() } else { a.ip().to_string() };
                 let host = if host.contains(':') { format!("[{host}]") } else { host };
-                let mode = if self.shared.config.tls == crate::TlsPolicy::Required { "verify-full" } else { "disable" };
+                let mode = match self.shared.config.tls {
+                    crate::TlsPolicy::Required => "verify-full",
+                    crate::TlsPolicy::Optional => "prefer",
+                    crate::TlsPolicy::Disabled => "disable",
+                };
                 format!("postgres://{user}@{host}:{}/{database}?sslmode={mode}", a.port())
             }
             None => {

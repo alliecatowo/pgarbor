@@ -306,9 +306,13 @@ impl ServerConfig {
         if client.is_some() && matches!(self.auth, AuthPolicy::Trust | AuthPolicy::Auto) {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "client TLS requires cert or an explicit password method"));
         }
-        if self.tls == TlsPolicy::Required && (self.transcript.is_some()
-            || self.listen.iter().any(|l| matches!(l, ListenAddr::Unix { .. }))) {
-            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "TLS requires TCP only and no wire transcript"));
+        if self.tls != TlsPolicy::Disabled && self.transcript.is_some() {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "TLS does not allow wire transcripts"));
+        }
+        if self.tls == TlsPolicy::Required
+            && self.listen.iter().any(|l| matches!(l, ListenAddr::Unix { .. }))
+        {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "TLS requires TCP only"));
         }
         for l in &self.listen {
             if let ListenAddr::Tcp { host, .. } = l

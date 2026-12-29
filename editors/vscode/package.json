@@ -4,7 +4,12 @@
   "description": "Branch-native PostgreSQL database explorer, inline SQL runner, schema diffs, migration hazard checks, and MCP setup for PGArbor.",
   "version": "0.1.0",
   "publisher": "pgarbor",
-  "license": "MIT OR Apache-2.0",
+  "license": "PolyForm-Small-Business-1.0.0",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
   "engines": {
     "vscode": ">=1.85.0"
   },
@@ -213,6 +218,7 @@
         "pgarbor.binaryPath": {
           "type": "string",
           "default": "pgarbor",
+          "scope": "machine",
           "description": "Path to the pgarbor CLI executable."
         },
         "pgarbor.dbPath": {

@@ -72,8 +72,9 @@ pub struct StartupInfo {
     pub cancel_key_len: usize,
     /// Whether this connection requested logical replication mode (`replication=database`).
     pub replication: crate::repl_proto::ReplicationMode,
-    /// Routed branch id when connection-time branch routing selected a branch; `None` uses `ServerConfig::branch_ref()`.
-    pub branch_id: Option<BranchId>,
+    /// Validated routed branch name requested by the client (`database@branch` or
+    /// `-c pgarbor.branch=...`). Resolved and auto-created only after authentication.
+    pub requested_branch: Option<String>,
 }
 
 /// What `negotiate` decided.
@@ -207,11 +208,13 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                 } else {
                     (None, raw_gucs)
                 };
-                let branch_id = match option_branch.or(db_branch) {
-                    Some(branch_name) => match resolve_routed_branch(shared, &branch_name) {
-                        Ok(id) => Some(id),
-                        Err(err) => return send_fatal(io, err),
-                    },
+                let requested_branch = match option_branch.or(db_branch) {
+                    Some(branch_name) => {
+                        if let Err(err) = validate_branch_name(&branch_name) {
+                            return send_fatal(io, err);
+                        }
+                        Some(branch_name)
+                    }
                     None => None,
                 };
                 return Ok(Outcome::Proceed(StartupInfo {
@@ -235,7 +238,7 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                     },
                     cancel_key_len: if effective_minor == 0 { CANCEL_KEY_LEN_3_0 } else { CANCEL_KEY_LEN_3_2 },
                     replication,
-                    branch_id,
+                    requested_branch,
                 }));
             }
         }
@@ -285,7 +288,7 @@ fn validate_branch_name(name: &str) -> Result<(), PgError> {
     }
 }
 
-fn resolve_routed_branch(shared: &Shared, name: &str) -> Result<BranchId, PgError> {
+pub(crate) fn resolve_routed_branch(shared: &Shared, name: &str) -> Result<BranchId, PgError> {
     validate_branch_name(name)?;
     let branch_ref = BranchRef::name(name);
     match shared.db.engine().branches().get(&branch_ref) {
@@ -488,6 +491,67 @@ mod tests {
         assert_eq!(lit_err.sqlstate.code(), "3D000");
         assert_eq!(lit_err.message, "database \"postgres@opt-agent\" does not exist");
         default_srv.shutdown().expect("shutdown default");
+
+        db.close().expect("close");
+    }
+
+    #[test]
+    fn unauthenticated_peer_cannot_create_or_enumerate_branches_and_auth_uses_target_branch() {
+        use crate::client::WireClient;
+        use crate::config::{AuthPolicy, ServerConfig};
+        use crate::server::Server;
+
+        let db = pgarbor::Database::in_memory().expect("in_memory db");
+        {
+            let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("seed");
+            s.simple_query("ALTER ROLE postgres WITH PASSWORD 'main-pw';").expect("set main pw");
+            s.close();
+        }
+        db.create_branch("feature", "main").expect("create feature branch");
+        {
+            let mut s = db.session("feature", pgarbor::SessionOptions::default()).expect("feat session");
+            s.simple_query("ALTER ROLE postgres WITH PASSWORD 'feat-pw';").expect("set feat pw");
+            s.close();
+        }
+
+        // 1. Auto-branch must NOT create branches when auth fails.
+        let mut auto_cfg = ServerConfig::loopback("main");
+        auto_cfg.branch_routing = true;
+        auto_cfg.auto_branch = true;
+        auto_cfg.auth = AuthPolicy::Password;
+        let auto_srv = Server::start(db.clone(), auto_cfg).expect("start auto");
+        let aaddr = auto_srv.tcp_addr().expect("auto addr");
+        let err = WireClient::connect_tcp(aaddr, "postgres", "postgres@attacker-branch", Some("wrong"))
+            .err()
+            .expect("wrong password must fail");
+        assert_eq!(err.sqlstate.code(), "28P01");
+        assert!(
+            !db.list_branches(true).expect("list").iter().any(|b| b.name == "attacker-branch"),
+            "failed auth must never auto-create a branch"
+        );
+
+        // 2. Existing routed branch authenticates against target branch password (not main password).
+        let old_pw_err = WireClient::connect_tcp(aaddr, "postgres", "postgres@feature", Some("main-pw"))
+            .err()
+            .expect("main password must be rejected on feature branch");
+        assert_eq!(old_pw_err.sqlstate.code(), "28P01");
+        let ok_feat = WireClient::connect_tcp(aaddr, "postgres", "postgres@feature", Some("feat-pw"))
+            .expect("feature password must succeed on feature branch");
+        ok_feat.terminate().expect("terminate");
+        auto_srv.shutdown().expect("shutdown auto");
+
+        // 3. Without auto-branch, failed auth on nonexistent branch returns 28P01 (not 3D000).
+        let mut strict_cfg = ServerConfig::loopback("main");
+        strict_cfg.branch_routing = true;
+        strict_cfg.auto_branch = false;
+        strict_cfg.auth = AuthPolicy::Password;
+        let strict_srv = Server::start(db.clone(), strict_cfg).expect("start strict");
+        let saddr = strict_srv.tcp_addr().expect("strict addr");
+        let enum_err = WireClient::connect_tcp(saddr, "postgres", "postgres@secret-branch", Some("wrong"))
+            .err()
+            .expect("wrong password must fail");
+        assert_eq!(enum_err.sqlstate.code(), "28P01", "must not leak branch existence pre-auth");
+        strict_srv.shutdown().expect("shutdown strict");
 
         db.close().expect("close");
     }
