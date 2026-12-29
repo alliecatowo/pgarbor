@@ -247,17 +247,14 @@ fn append_detects_rotation_truncation_and_same_length_overwrites() {
 #[cfg(unix)]
 #[test]
 fn verify_chain_and_open_reject_fifo_without_blocking() {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+    use std::process::Command;
     use std::sync::mpsc;
     use std::time::Duration;
 
     let dir = tempfile::tempdir().expect("tempdir");
     let fifo = dir.path().join("audit.fifo");
-    let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("cstr");
-    // Safety: valid NUL-terminated path created in test tempdir.
-    let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
-    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+    let status = Command::new("mkfifo").arg(&fifo).status().expect("spawn mkfifo");
+    assert!(status.success(), "mkfifo failed: {status}");
 
     let (tx, rx) = mpsc::channel();
     let fifo_verify = fifo.clone();

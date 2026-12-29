@@ -611,7 +611,7 @@ mod tests {
                 }
                 seen_bg.lock().unwrap().push((method.clone(), target.clone(), range_hdr.clone(), if_match.clone()));
                 let mut w = conn;
-                if target.ends_with("/missing.pga") {
+                if target.ends_with("/missing.pga") || target.ends_with(".wal") {
                     let _ = w.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
                     continue;
                 }

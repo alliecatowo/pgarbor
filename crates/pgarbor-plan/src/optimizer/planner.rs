@@ -1122,25 +1122,30 @@ fn exprs_ok_for_partial_distinct(st: &PlannerState, exprs: &[BoundExpr]) -> bool
     exprs.iter().all(|e| parallel::is_parallel_safe(st, e) && !expr_contains_volatile(st, e))
 }
 
+/// Bundled parameters for [`create_partial_distinct_paths`].
+pub(crate) struct PartialDistinctArgs<'a> {
+    pub exprs: &'a [BoundExpr],
+    pub keys: &'a [SortKeySpec],
+    pub groups: f64,
+    pub key_slots: &'a [u32],
+    pub collations: &'a [Oid],
+    pub on: bool,
+    pub hashes: bool,
+    pub sorts: bool,
+}
+
 /// PG `create_partial_distinct_paths` (src/backend/optimizer/plan/planner.c:5086).
 ///
 /// Builds partial `Distinct` paths over `input.partial` (keeping `DISTINCT ON`, volatile, and
 /// non-parallel-safe expressions out of partial workers), wraps them in `Gather` / `Gather Merge`,
 /// and adds final `Distinct` (or `Limit 1` for constant-keyed distinct) paths above the gather.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_partial_distinct_paths(
     st: &PlannerState,
     source: &LogicalPlan,
     input: &Rel,
-    exprs: &[BoundExpr],
-    keys: &[SortKeySpec],
-    groups: f64,
-    key_slots: &[u32],
-    collations: &[Oid],
-    on: bool,
-    hashes: bool,
-    sorts: bool,
+    args: PartialDistinctArgs<'_>,
 ) -> Result<Option<Rel>> {
+    let PartialDistinctArgs { exprs, keys, groups, key_slots, collations, on, hashes, sorts } = args;
     let p = &st.ctx.options.parallel;
     if !st.parallel_mode_ok
         || !input.consider_parallel
@@ -1344,14 +1349,16 @@ pub(crate) fn create_distinct_paths(
         st,
         source,
         &input,
-        &exprs,
-        &keys,
-        groups,
-        &d.key_slots,
-        &collations,
-        d.on,
-        hashes,
-        sorts,
+        PartialDistinctArgs {
+            exprs: &exprs,
+            keys: &keys,
+            groups,
+            key_slots: &d.key_slots,
+            collations: &collations,
+            on: d.on,
+            hashes,
+            sorts,
+        },
     )? {
         for path in parallel_rel.paths {
             out.add(Path::clone(&path));
@@ -1749,7 +1756,12 @@ mod tests {
         input.add_partial(partial);
 
         // Plain DISTINCT produces parallel plans with Gather / Gather Merge -> Distinct.
-        let built_rel = create_partial_distinct_paths(&st, &source, &input, &[col1.clone()], &[key.clone()], 50.0, &[0], &[0], false, true, true)?
+        let built_rel = create_partial_distinct_paths(
+            &st,
+            &source,
+            &input,
+            PartialDistinctArgs { exprs: &[col1.clone()], keys: &[key.clone()], groups: 50.0, key_slots: &[0], collations: &[0], on: false, hashes: true, sorts: true },
+        )?
             .expect("expected parallel distinct rel");
         assert!(!built_rel.paths.is_empty());
         let best = built_rel.cheapest()?;
@@ -1765,7 +1777,12 @@ mod tests {
         assert!(has_partial_distinct, "expected partial Distinct inside Gather, got {:?}", g.input.kind);
 
         // DISTINCT ON is rejected.
-        assert!(create_partial_distinct_paths(&st, &source, &input, &[col1.clone()], &[key.clone()], 50.0, &[0], &[0], true, true, true)?.is_none());
+        assert!(create_partial_distinct_paths(
+            &st,
+            &source,
+            &input,
+            PartialDistinctArgs { exprs: &[col1.clone()], keys: &[key.clone()], groups: 50.0, key_slots: &[0], collations: &[0], on: true, hashes: true, sorts: true },
+        )?.is_none());
 
         // Non-parallel-safe / volatile function (random(), OID 1598) is rejected.
         let volatile_expr = BoundExpr::new(
@@ -1789,7 +1806,12 @@ mod tests {
             })),
             TypeId::FLOAT8,
         );
-        assert!(create_partial_distinct_paths(&st, &source, &input, &[volatile_expr], &[key.clone()], 50.0, &[0], &[0], false, true, true)?.is_none());
+        assert!(create_partial_distinct_paths(
+            &st,
+            &source,
+            &input,
+            PartialDistinctArgs { exprs: &[volatile_expr], keys: &[key.clone()], groups: 50.0, key_slots: &[0], collations: &[0], on: false, hashes: true, sorts: true },
+        )?.is_none());
 
         // enable_hashagg = false disables hashed partial distinct (only sorted remains).
         let mut opts_no_hash = c.options.clone();
@@ -1797,7 +1819,12 @@ mod tests {
         let c_no_hash = ctx(&env, opts_no_hash);
         let mut st_no_hash = PlannerState::new(&c_no_hash);
         st_no_hash.parallel_mode_ok = true;
-        let sorted_only = create_partial_distinct_paths(&st_no_hash, &source, &input, &[col1], &[key], 50.0, &[0], &[0], false, true, true)?
+        let sorted_only = create_partial_distinct_paths(
+            &st_no_hash,
+            &source,
+            &input,
+            PartialDistinctArgs { exprs: &[col1], keys: &[key], groups: 50.0, key_slots: &[0], collations: &[0], on: false, hashes: true, sorts: true },
+        )?
             .expect("expected sorted parallel distinct rel");
         let node = sorted_only.cheapest()?.build(&mut st_no_hash)?;
         let NodeKind::Distinct(top) = &node.kind else { panic!("expected final Distinct") };
