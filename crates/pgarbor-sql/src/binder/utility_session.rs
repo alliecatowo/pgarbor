@@ -163,6 +163,47 @@ fn render_arg(b: &mut Binder, expr: &Expr, zone: bool) -> Result<Arg> {
             };
             Ok(Arg::Text(format_timezone_interval(b.env, &b.ctx.io_config, iv)?))
         }
+        // `parser.rs::interval_precision_literals` rewrites `INTERVAL(p) 'str'` to `CAST('str' AS INTERVAL(p))`.
+        // sqlparser spans `CAST` from its inner literal, so check the tokens immediately before it.
+        Expr::Cast { expr: inner, data_type: sqlparser::ast::DataType::Interval { fields, precision }, .. }
+            if zone && matches!(**inner, Expr::Value(_)) =>
+        {
+            let pos = b.pos(expr);
+            let from_interval_literal = pos
+                .and_then(|p| b.src.text().char_indices().nth(p.saturating_sub(1) as usize))
+                .and_then(|(byte, _)| b.src.text().get(..byte))
+                .and_then(|head| {
+                    sqlparser::tokenizer::Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, head)
+                        .tokenize()
+                        .ok()
+                })
+                .is_some_and(|toks| {
+                    use sqlparser::tokenizer::Token;
+                    let sig: Vec<_> = toks.into_iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect();
+                    matches!(
+                        sig.len().checked_sub(4).and_then(|i| sig.get(i..)),
+                        Some([
+                            Token::Word(w),
+                            Token::LParen,
+                            Token::Number(..),
+                            Token::RParen,
+                        ]) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("interval")
+                    )
+                });
+            if !from_interval_literal {
+                return Err(diag::syntax_error_near(&expr.to_string(), pos));
+            }
+            let Expr::Value(value) = &**inner else {
+                return Err(diag::syntax_error_near(&expr.to_string(), pos));
+            };
+            let clamped = crate::binder::expr_misc::clamp_interval_precision(b, *precision);
+            let data_type = sqlparser::ast::DataType::Interval { fields: *fields, precision: clamped };
+            let bound = crate::binder::literal::bind_typed_string(b, &data_type, value)?;
+            let ExprKind::Const(Datum::Interval(iv)) = bound.kind else {
+                return Err(diag::syntax_error_near("INTERVAL", pos));
+            };
+            Ok(Arg::Text(format_timezone_interval(b.env, &b.ctx.io_config, iv)?))
+        }
         _ => Err(diag::syntax_error_near(&expr.to_string(), b.pos(expr))),
     }
 }
@@ -663,6 +704,40 @@ mod tests {
             panic!("unexpected statement");
         };
         assert_eq!(names.iter().map(|n| n.display()).collect::<Vec<_>>(), ["s.c"]);
+    }
+
+    #[test]
+    fn set_time_zone_interval_precision_warns_and_clamps() {
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let raw = crate::parse_one("SET TIME ZONE INTERVAL(40000) '01:00'").expect("parses");
+        let out = crate::bind(&raw, &ctx).expect("binds");
+        assert_eq!(
+            out.statement,
+            BoundStatement::Set(SetStmt {
+                scope: SetScope::Session,
+                name: "timezone".to_string(),
+                value: SetValue::Values(vec!["interval '+01:00:00'".to_string()]),
+            })
+        );
+        assert_eq!(out.notices.len(), 1);
+        assert_eq!(out.notices[0].severity, pgarbor_common::Severity::Warning);
+        assert_eq!(out.notices[0].sqlstate, pgarbor_common::SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(out.notices[0].message, "INTERVAL(40000) precision reduced to maximum allowed, 6");
+
+        let err = crate::parse_one("SET TIME ZONE INTERVAL(-1) '01:00'").unwrap_err();
+        assert_eq!(err.sqlstate, pgarbor_common::SqlState::SYNTAX_ERROR);
+
+        let raw_cast = crate::parse_one("SET TIME ZONE CAST('01:00' AS INTERVAL(0))").expect("parses");
+        let err = crate::bind(&raw_cast, &ctx).unwrap_err();
+        assert_eq!(err.sqlstate, pgarbor_common::SqlState::SYNTAX_ERROR);
     }
 
     #[test]

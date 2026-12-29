@@ -349,6 +349,16 @@ fn comment_address(b: &mut Binder, o: &ObjectRef) -> Result<ObjectAddress> {
                     .tablespace_by_name(&q.name)
                     .map(|t| ObjectAddress::new(ObjClass::Tablespace, t.oid))
                     .ok_or_else(|| pgarbor_catalog::errors::tablespace_does_not_exist(&q.name)),
+                "DATABASE" => env
+                    .snapshot()
+                    .database_by_name(&q.name)
+                    .map(|d| ObjectAddress::new(ObjClass::Database, d.oid))
+                    .ok_or_else(|| pgarbor_catalog::errors::database_does_not_exist(&q.name)),
+                "ROLE" => env
+                    .snapshot()
+                    .role_by_name(&q.name)
+                    .map(|r| ObjectAddress::new(ObjClass::Role, r.oid))
+                    .ok_or_else(|| pgarbor_catalog::errors::role_does_not_exist(&q.name)),
                 "SERVER" => env
                     .snapshot()
                     .foreign_server_by_name(&q.name)
@@ -990,9 +1000,8 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                     }
                 }
                 ObjectRef::Schema(name) => ExtObjRef::Schema(b.ident(name)),
-                // A tablespace resolves like COMMENT ON; a failed lookup waits for the provider check.
-                // Roles and databases resolve through COMMENT ON's own binder, which is not shared yet.
-                ObjectRef::Named { keyword, .. } if keyword == "TABLESPACE" => {
+                // Tablespaces, databases and roles resolve through `comment_address`; a failed lookup waits for the provider check.
+                ObjectRef::Named { keyword, .. } if matches!(keyword.as_str(), "TABLESPACE" | "DATABASE" | "ROLE") => {
                     match comment_address(b, object) {
                         Ok(addr) => ExtObjRef::Address(addr),
                         Err(e) => ExtObjRef::Unresolved(Box::new(e)),
@@ -1026,9 +1035,6 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                     ObjectRef::Collation(_)
                         | ObjectRef::Conversion(_)
                         | ObjectRef::Extension(_)
-                        | ObjectRef::OpClass { .. }
-                        | ObjectRef::OpFamily { .. }
-                        | ObjectRef::Policy { .. }
                 ) || matches!(o, ObjectRef::Relation { keyword, .. } if keyword == "INDEX")
                     || matches!(o, ObjectRef::Named { keyword, .. } if keyword == "FOREIGN DATA WRAPPER")
                     || matches!(
@@ -1042,7 +1048,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                         "security labels are not supported for this type of object",
                     )))
                 }
-                // Remaining parsed kinds (FUNCTION/PROCEDURE/ROUTINE/AGGREGATE/DATABASE/ROLE/
+                // Remaining parsed kinds (FUNCTION/PROCEDURE/ROUTINE/AGGREGATE/
                 // LARGE OBJECT/EVENT TRIGGER/LANGUAGE/PUBLICATION/SUBSCRIPTION) are supported by PG
                 // `SecLabelSupportsObjectType` and await binder/catalog wiring.
                 _ => ExtObjRef::Unresolved(Box::new(PgError::unimplemented(
@@ -1135,11 +1141,61 @@ mod tests {
     }
 
     #[test]
+    fn security_label_resolves_database_and_role() {
+        let bind_obj = |sql: &str| {
+            let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+            let ctx = crate::binder::BindContext {
+                env: &env,
+                session: crate::binder::BindSession { database: "postgres".to_string() },
+                io_config: pgarbor_types::context::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let stmt = crate::parse_one(sql).expect("parses");
+            let BoundStatement::Ext(ext) = crate::bind(&stmt, &ctx).expect("binds").statement else {
+                panic!("expected Ext SecurityLabel for: {sql}");
+            };
+            let ExtDdl::SecurityLabel { object, .. } = *ext else {
+                panic!("expected SecurityLabel for: {sql}");
+            };
+            object
+        };
+
+        assert!(matches!(
+            bind_obj("SECURITY LABEL FOR dummy ON DATABASE postgres IS 'lbl'"),
+            ExtObjRef::Address(addr) if addr.class == ObjClass::Database
+        ));
+        assert!(matches!(
+            bind_obj("SECURITY LABEL FOR dummy ON ROLE postgres IS 'lbl'"),
+            ExtObjRef::Address(addr) if addr.class == ObjClass::Role
+        ));
+
+        let err = bind_seclabel_err("SECURITY LABEL FOR dummy ON DATABASE no_such_db IS 'lbl'");
+        assert_eq!(err.sqlstate, SqlState::INVALID_CATALOG_NAME);
+        assert_eq!(err.message, "database \"no_such_db\" does not exist");
+
+        let err = bind_seclabel_err("SECURITY LABEL FOR dummy ON ROLE no_such_role IS 'lbl'");
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_OBJECT);
+        assert_eq!(err.message, "role \"no_such_role\" does not exist");
+    }
+
+    #[test]
+    fn security_label_rejects_policy_and_operator_kinds_at_parse_time() {
+        for sql in [
+            "SECURITY LABEL FOR dummy ON POLICY p ON t IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON OPERATOR CLASS oc USING btree IS 'lbl'",
+            "SECURITY LABEL FOR dummy ON OPERATOR FAMILY ofam USING btree IS 'lbl'",
+        ] {
+            let err = crate::parse_one(sql).unwrap_err();
+            assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR, "{sql}");
+        }
+    }
+
+    #[test]
     fn security_label_keeps_0a000_for_pg_supported_unimplemented_kinds() {
         for sql in [
             "SECURITY LABEL FOR dummy ON FUNCTION f() IS 'lbl'",
-            "SECURITY LABEL FOR dummy ON DATABASE d IS 'lbl'",
-            "SECURITY LABEL FOR dummy ON ROLE r IS 'lbl'",
             "SECURITY LABEL FOR dummy ON LARGE OBJECT 1234 IS 'lbl'",
             "SECURITY LABEL FOR dummy ON EVENT TRIGGER et IS 'lbl'",
         ] {

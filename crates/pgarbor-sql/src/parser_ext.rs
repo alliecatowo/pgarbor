@@ -2070,7 +2070,8 @@ fn non_reserved_word_or_sconst(cx: &mut Cx<'_>) -> Result<Ident> {
     }
 }
 
-/// The object designator of SECURITY LABEL, which has its own list of kinds (no OPERATOR, CAST or TRANSFORM).
+/// The object designator of SECURITY LABEL, which has its own list of kinds
+/// (PG 18.7 `gram.y:7051-7090, 7335-7430`: no OPERATOR, CAST, TRANSFORM or POLICY).
 fn security_label_object(cx: &mut Cx<'_>) -> Result<ObjectRef> {
     let t = cx.peek();
     if cx.word("COLUMN") {
@@ -2109,7 +2110,7 @@ fn security_label_object(cx: &mut Cx<'_>) -> Result<ObjectRef> {
         Some("NAMED")
     } else if cx.word("SERVER") {
         Some("SERVER")
-    } else if ["LANGUAGE", "PUBLICATION", "DATABASE", "ROLE", "SUBSCRIPTION", "TABLESPACE"].iter().any(|w| cx.word(w)) {
+    } else if ["LANGUAGE", "PUBLICATION", "SUBSCRIPTION"].iter().any(|w| cx.word(w)) {
         Some("NAMED")
     } else {
         None
@@ -2118,8 +2119,9 @@ fn security_label_object(cx: &mut Cx<'_>) -> Result<ObjectRef> {
         cx.ident()?;
         return Ok(ObjectRef::Other { keyword: keyword.into() });
     }
-    // `OPERATOR` and `CAST` have comments but no security labels.
-    if is_word(&t, "OPERATOR") || is_word(&t, "CAST") || is_word(&t, "TRANSFORM") {
+    // `OPERATOR` (incl. `OPERATOR CLASS` / `OPERATOR FAMILY`), `CAST`, `TRANSFORM` and `POLICY`
+    // are not in PG 18.7's `SecLabelStmt` grammar.
+    if is_word(&t, "OPERATOR") || is_word(&t, "CAST") || is_word(&t, "TRANSFORM") || is_word(&t, "POLICY") {
         return Err(cx.fail_at(&t));
     }
     object_ref(cx)

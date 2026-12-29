@@ -390,7 +390,8 @@ fn bind_when(b: &mut Binder, rel: &Relation, t: &CreateTrigger, condition: &Expr
     store_condition(b, rel, &bound, &column_names(rel))
 }
 
-/// PG lets the condition read the system columns of a stored row; only `tableoid` is known here.
+/// PG 18.7 `trigger.c:626` allows system columns on `OLD` and non-`BEFORE` `NEW` rows;
+/// `bind_trigger_condition` only exposes `tableoid`, so the other heap system columns return SQL-28.
 fn check_system_column(c: &ColumnRef) -> Result<()> {
     match ["ctid", "xmin", "cmin", "xmax", "cmax"].iter().find(|n| system_attnum(n) == Some(c.attnum)) {
         Some(name) => Err(PgError::unimplemented("SQL-28", format!("system column \"{name}\" in a trigger's WHEN condition"))),
@@ -398,6 +399,7 @@ fn check_system_column(c: &ColumnRef) -> Result<()> {
     }
 }
 
+/// Checks a `WHEN` variable against PG 18.7 `commands/trigger.c:616-663`.
 fn check_when_variable(rel: &Relation, t: &CreateTrigger, c: &ColumnRef) -> Result<()> {
     let invalid = |m: &str| Err(PgError::new(INVALID_DEFINITION, m));
     if !t.row {
@@ -415,6 +417,7 @@ fn check_when_variable(rel: &Relation, t: &CreateTrigger, c: &ColumnRef) -> Resu
     if t.timing != TriggerTiming::Before {
         return check_system_column(c);
     }
+    // PG 18.7 `trigger.c:639-643` raises 0A000 here.
     if c.attnum < 0 {
         return Err(PgError::new(NOT_SUPPORTED, "BEFORE trigger's WHEN condition cannot reference NEW system columns"));
     }
@@ -530,4 +533,105 @@ pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid)
             _ => Ok(BoundExpr::constant(Datum::Oid(rel_oid), e.ty)),
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_catalog::ddl::spec::OnCommitAction;
+    use pgarbor_catalog::model::{Persistence, ReplicaIdentity};
+
+    fn dummy_rel() -> Relation {
+        Relation {
+            oid: 16384,
+            name: "t".into(),
+            namespace: 2200,
+            kind: RelKind::Table,
+            owner: 10,
+            persistence: Persistence::Permanent,
+            on_commit: OnCommitAction::PreserveRows,
+            columns: Vec::new(),
+            filenode: 0,
+            rowtype: 0,
+            array_type: 0,
+            array_type_name: None,
+            options: Vec::new(),
+            acl: None,
+            replica_identity: ReplicaIdentity::Default,
+            row_security: false,
+            force_row_security: false,
+            view: None,
+            partition_key: None,
+            partition_of: None,
+            detach_pending: false,
+            inherits: Vec::new(),
+            of_type: None,
+            access_method: 0,
+            policies: Vec::new(),
+            rules: Vec::new(),
+            foreign: None,
+            toast: None,
+            had_subclass: false,
+            had_index: false,
+            tablespace: 0,
+            system_acls: Vec::new(),
+            had_trigger: false,
+        }
+    }
+
+    fn trigger(timing: TriggerTiming, events: Vec<TriggerEvent>, row: bool) -> CreateTrigger {
+        CreateTrigger {
+            or_replace: false,
+            name: Ident::new("tr"),
+            timing,
+            events,
+            columns: Vec::new(),
+            table: ObjectName::from(vec![Ident::new("t")]),
+            constraint: None,
+            transitions: Vec::new(),
+            row,
+            when: None,
+            function: ObjectName::from(vec![Ident::new("f")]),
+            args: Vec::new(),
+        }
+    }
+
+    fn col(rt_index: u32, attnum: i16) -> ColumnRef {
+        ColumnRef { levels_up: 0, rt_index, attnum, pos: 0 }
+    }
+
+    #[test]
+    fn check_when_variable_matches_pg18_system_column_rules() {
+        let rel = dummy_rel();
+        let ctid = system_attnum("ctid").unwrap();
+        let tableoid = system_attnum("tableoid").unwrap();
+
+        let err = check_when_variable(&rel, &trigger(TriggerTiming::Before, vec![TriggerEvent::Insert], true), &col(NEW_ROW, ctid)).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        assert_eq!(err.message, "BEFORE trigger's WHEN condition cannot reference NEW system columns");
+
+        let err = check_when_variable(&rel, &trigger(TriggerTiming::Before, vec![TriggerEvent::Insert], true), &col(NEW_ROW, tableoid)).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        assert_eq!(err.message, "BEFORE trigger's WHEN condition cannot reference NEW system columns");
+
+        let err = check_when_variable(&rel, &trigger(TriggerTiming::Before, vec![TriggerEvent::Insert], true), &col(OLD_ROW, ctid)).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::INVALID_OBJECT_DEFINITION);
+        assert_eq!(err.message, "INSERT trigger's WHEN condition cannot reference OLD values");
+
+        let err = check_when_variable(&rel, &trigger(TriggerTiming::After, vec![TriggerEvent::Delete], true), &col(NEW_ROW, ctid)).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::INVALID_OBJECT_DEFINITION);
+        assert_eq!(err.message, "DELETE trigger's WHEN condition cannot reference NEW values");
+
+        // PG 18.7 trigger.c:626 allows system columns on OLD and non-BEFORE NEW rows.
+        assert!(check_when_variable(&rel, &trigger(TriggerTiming::Before, vec![TriggerEvent::Update], true), &col(OLD_ROW, tableoid)).is_ok());
+        assert!(check_when_variable(&rel, &trigger(TriggerTiming::After, vec![TriggerEvent::Insert], true), &col(NEW_ROW, tableoid)).is_ok());
+
+        let err = check_when_variable(&rel, &trigger(TriggerTiming::Before, vec![TriggerEvent::Update], true), &col(OLD_ROW, ctid)).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        assert!(err.message.contains("system column \"ctid\""));
+
+        let err = check_when_variable(&rel, &trigger(TriggerTiming::After, vec![TriggerEvent::Insert], true), &col(NEW_ROW, ctid)).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        assert!(err.message.contains("system column \"ctid\""));
+    }
 }
