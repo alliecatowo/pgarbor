@@ -1,0 +1,42 @@
+{
+  "name": "@alliecatowo/pgarbor-wasm",
+  "version": "0.1.0-pre-alpha.5",
+  "description": "Zero-dependency browser and Node wrapper for pgarbor-wasm with multi-tab OPFS + WebLocks coordination",
+  "license": "PolyForm-Small-Business-1.0.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alliecatowo/pgarbor.git",
+    "directory": "bindings/wasm"
+  },
+  "type": "module",
+  "main": "./index.js",
+  "module": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    },
+    "./opfs-worker": {
+      "types": "./index.d.ts",
+      "default": "./opfs-worker.js"
+    }
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "opfs-worker.js",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "keywords": [
+    "pgarbor",
+    "postgres",
+    "postgresql",
+    "wasm",
+    "opfs",
+    "weblocks"
+  ]
+}

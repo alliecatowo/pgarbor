@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 //! Dynamic per-role and per-branch PII masking engine.
 //!
-//! Zero extra dependencies: includes a pure-Rust FIPS 180-4 SHA-256 implementation
-//! for [`MaskRule::Sha256Hash`].
+//! Zero extra dependencies: includes pure-Rust FIPS 180-4 SHA-256 and
+//! RFC 2104 HMAC-SHA256 implementations for [`MaskRule::Sha256Hash`] and the
+//! keyed/salted rules ([`MaskRule::SaltedEmail`], [`MaskRule::SaltedPhone`],
+//! [`MaskRule::SaltedHash`], [`MaskRule::FakeName`]).
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -10,6 +12,8 @@ use serde::{Deserialize, Serialize};
 /// Transformation applied to a column value when masking is active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MaskRule {
+    /// Leave non-NULL values unchanged.
+    Keep,
     /// Replace non-NULL values with `"[REDACTED]"`.
     Redact,
     /// Replace values with SQL `NULL` (`None`).
@@ -22,6 +26,29 @@ pub enum MaskRule {
     Last4,
     /// Replace non-NULL values with their lowercase hex SHA-256 digest.
     Sha256Hash,
+    /// Deterministically replace non-NULL values with `user_<8 hex>@example.invalid` via HMAC-SHA256.
+    SaltedEmail,
+    /// Deterministically replace non-NULL values with `+1-555-010-XXXX` via HMAC-SHA256.
+    SaltedPhone,
+    /// Deterministically replace non-NULL values with a 16-hex-char HMAC-SHA256 digest prefix.
+    SaltedHash,
+    /// Deterministically replace non-NULL values with `User <6 hex>` via HMAC-SHA256.
+    FakeName,
+}
+
+/// Role, branch, and HMAC salt context for evaluating dynamic masking policies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaskContext<'a> {
+    pub role: &'a str,
+    pub branch: &'a str,
+    pub salt: &'a [u8],
+}
+
+impl<'a> MaskContext<'a> {
+    /// Construct a masking context for `(role, branch)` with an HMAC `salt`.
+    pub const fn new(role: &'a str, branch: &'a str, salt: &'a [u8]) -> Self {
+        Self { role, branch, salt }
+    }
 }
 
 /// Masking policy scoped to a `(schema, table, column)` with role and branch exemptions.
@@ -97,8 +124,19 @@ impl MaskPolicy {
 
     /// Evaluate the policy for `(role, branch)` and mask `value` when not exempt.
     pub fn apply(&self, role: &str, branch: &str, value: Option<&str>) -> Option<String> {
+        self.apply_salted(role, branch, value, &[])
+    }
+
+    /// Evaluate the policy for `(role, branch)` with an HMAC salt for keyed rules.
+    pub fn apply_salted(
+        &self,
+        role: &str,
+        branch: &str,
+        value: Option<&str>,
+        salt: &[u8],
+    ) -> Option<String> {
         if self.should_mask(role, branch) {
-            apply_mask(self.rule, value)
+            apply_mask_salted(self.rule, &self.table, &self.column, value, salt)
         } else {
             value.map(str::to_owned)
         }
@@ -147,10 +185,35 @@ impl MaskRegistry {
         branch: &str,
         value: Option<&str>,
     ) -> Option<String> {
+        self.apply_column_salted(schema, table, column, MaskContext::new(role, branch, &[]), value)
+    }
+
+    /// Apply any matching policy for `(schema, table, column)` using `ctx`.
+    pub fn apply_column_salted(
+        &self,
+        schema: &str,
+        table: &str,
+        column: &str,
+        ctx: MaskContext<'_>,
+        value: Option<&str>,
+    ) -> Option<String> {
         match self.policy_for(schema, table, column) {
-            Some(policy) => policy.apply(role, branch, value),
+            Some(policy) => policy.apply_salted(ctx.role, ctx.branch, value, ctx.salt),
             None => value.map(str::to_owned),
         }
+    }
+
+    /// Apply masking policies across a full projected row, preserving SQL `NULL`s and
+    /// unmasked columns (ready for executor projection integration).
+    pub fn mask_row_values(
+        &self,
+        schema: &str,
+        table: &str,
+        columns: &[&str],
+        ctx: MaskContext<'_>,
+        row: &[Option<&str>],
+    ) -> Vec<Option<String>> {
+        mask_row_values(self, schema, table, columns, ctx, row)
     }
 
     /// Return all registered policies.
@@ -159,17 +222,79 @@ impl MaskRegistry {
     }
 }
 
+/// Apply masking policies from `registry` across a projected row.
+pub fn mask_row_values(
+    registry: &MaskRegistry,
+    schema: &str,
+    table: &str,
+    columns: &[&str],
+    ctx: MaskContext<'_>,
+    row: &[Option<&str>],
+) -> Vec<Option<String>> {
+    row.iter()
+        .enumerate()
+        .map(|(idx, val)| match columns.get(idx) {
+            Some(&col) => registry.apply_column_salted(schema, table, col, ctx, *val),
+            None => val.map(str::to_owned),
+        })
+        .collect()
+}
+
 /// Apply `rule` to `value`, always preserving SQL `NULL` (`None`).
 pub fn apply_mask(rule: MaskRule, value: Option<&str>) -> Option<String> {
+    apply_mask_salted(rule, "", "", value, &[])
+}
+
+/// Apply `rule` to `value` with table/column domain separation and an HMAC-SHA256 `salt`.
+/// Always preserves SQL `NULL` (`None`).
+pub fn apply_mask_salted(
+    rule: MaskRule,
+    table: &str,
+    column: &str,
+    value: Option<&str>,
+    salt: &[u8],
+) -> Option<String> {
     let val = value?;
     match rule {
+        MaskRule::Keep => Some(val.to_owned()),
         MaskRule::Redact => Some("[REDACTED]".to_owned()),
         MaskRule::Nullify => None,
         MaskRule::Email => Some(mask_email(val)),
         MaskRule::Phone => Some(mask_phone(val)),
         MaskRule::Last4 => Some(mask_last4(val)),
         MaskRule::Sha256Hash => Some(sha256_hex(val.as_bytes())),
+        MaskRule::SaltedEmail => {
+            let d = digest_cell(table, column, val, salt);
+            Some(format!(
+                "user_{:02x}{:02x}{:02x}{:02x}@example.invalid",
+                d[0], d[1], d[2], d[3]
+            ))
+        }
+        MaskRule::SaltedPhone => {
+            let d = digest_cell(table, column, val, salt);
+            let n = u32::from_be_bytes([d[0], d[1], d[2], d[3]]) % 10_000;
+            Some(format!("+1-555-010-{n:04}"))
+        }
+        MaskRule::SaltedHash => {
+            let d = digest_cell(table, column, val, salt);
+            Some(hex_encode(&d[..8]))
+        }
+        MaskRule::FakeName => {
+            let d = digest_cell(table, column, val, salt);
+            Some(format!("User {:02x}{:02x}{:02x}", d[0], d[1], d[2]))
+        }
     }
+}
+
+/// Compute domain-separated `HMAC-SHA256(salt, lower(table) "." lower(column) "\0" value)`.
+pub fn digest_cell(table: &str, column: &str, value: &str, salt: &[u8]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(table.len() + column.len() + value.len() + 2);
+    buf.extend_from_slice(table.to_ascii_lowercase().as_bytes());
+    buf.push(b'.');
+    buf.extend_from_slice(column.to_ascii_lowercase().as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(value.as_bytes());
+    hmac_sha256(salt, &buf)
 }
 
 fn mask_email(val: &str) -> String {
@@ -221,8 +346,8 @@ fn mask_last4(val: &str) -> String {
     out
 }
 
-// Pure-Rust FIPS 180-4 SHA-256 (lowercase hex output).
-fn sha256_hex(data: &[u8]) -> String {
+// Pure-Rust FIPS 180-4 SHA-256 returning the raw 32-byte digest.
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
         0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -286,15 +411,54 @@ fn sha256_hex(data: &[u8]) -> String {
         state[7] = state[7].wrapping_add(h);
     }
 
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for word in state {
-        for byte in word.to_be_bytes() {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
+    let mut out = [0u8; 32];
+    for (i, word) in state.into_iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    hex_encode(&sha256_bytes(data))
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 returning the raw 32-byte MAC.
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256_bytes(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + message.len());
+    for byte in k_block {
+        inner.push(byte ^ 0x36);
+    }
+    inner.extend_from_slice(message);
+    let inner_digest = sha256_bytes(&inner);
+
+    let mut outer = [0u8; 64 + 32];
+    for (i, byte) in k_block.into_iter().enumerate() {
+        outer[i] = byte ^ 0x5c;
+    }
+    outer[64..].copy_from_slice(&inner_digest);
+    sha256_bytes(&outer)
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 returning lowercase hex.
+pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    hex_encode(&hmac_sha256(key, message))
 }
 
 #[cfg(test)]
@@ -304,14 +468,20 @@ mod tests {
     #[test]
     fn null_values_are_preserved_for_every_rule() {
         for rule in [
+            MaskRule::Keep,
             MaskRule::Redact,
             MaskRule::Nullify,
             MaskRule::Email,
             MaskRule::Phone,
             MaskRule::Last4,
             MaskRule::Sha256Hash,
+            MaskRule::SaltedEmail,
+            MaskRule::SaltedPhone,
+            MaskRule::SaltedHash,
+            MaskRule::FakeName,
         ] {
             assert_eq!(apply_mask(rule, None), None, "rule={rule:?}");
+            assert_eq!(apply_mask_salted(rule, "users", "email", None, b"salt"), None, "rule={rule:?}");
         }
     }
 
@@ -417,6 +587,106 @@ mod tests {
         assert_eq!(
             reg.apply_column("public", "customers", "ssn", "reader", "qa", Some("123-45-6789")).as_deref(),
             Some("123-45-6789")
+        );
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_test_vectors() {
+        // RFC 4231 Test Case 1
+        assert_eq!(
+            hmac_sha256_hex(&[0x0b; 20], b"Hi There"),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // RFC 4231 Test Case 2 ("Jefe")
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // RFC 4231 Test Case 6 (key > 64-byte block size)
+        assert_eq!(
+            hmac_sha256_hex(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            ),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn salted_rules_are_deterministic_domain_separated_and_salt_sensitive() {
+        let salt_a = b"tenant-alpha";
+        let salt_b = b"tenant-beta";
+
+        let e1 = apply_mask_salted(MaskRule::SaltedEmail, "users", "email", Some("alice@corp.com"), salt_a).unwrap();
+        let e2 = apply_mask_salted(MaskRule::SaltedEmail, "USERS", "EMAIL", Some("alice@corp.com"), salt_a).unwrap();
+        let e_other_salt = apply_mask_salted(MaskRule::SaltedEmail, "users", "email", Some("alice@corp.com"), salt_b).unwrap();
+        let e_other_col = apply_mask_salted(MaskRule::SaltedEmail, "users", "backup_email", Some("alice@corp.com"), salt_a).unwrap();
+        assert_eq!(e1, e2);
+        assert!(e1.starts_with("user_") && e1.ends_with("@example.invalid"));
+        assert_ne!(e1, e_other_salt);
+        assert_ne!(e1, e_other_col);
+
+        let p = apply_mask_salted(MaskRule::SaltedPhone, "users", "phone", Some("555-1234"), salt_a).unwrap();
+        assert!(p.starts_with("+1-555-010-") && p.len() == 15);
+        assert_eq!(p, apply_mask_salted(MaskRule::SaltedPhone, "users", "phone", Some("555-1234"), salt_a).unwrap());
+
+        let h = apply_mask_salted(MaskRule::SaltedHash, "users", "ssn", Some("123-45-6789"), salt_a).unwrap();
+        assert_eq!(h.len(), 16);
+        assert_ne!(h, apply_mask_salted(MaskRule::SaltedHash, "users", "ssn", Some("123-45-6789"), salt_b).unwrap());
+
+        let n = apply_mask_salted(MaskRule::FakeName, "users", "full_name", Some("Alice"), salt_a).unwrap();
+        assert!(n.starts_with("User ") && n.len() == 11);
+
+        assert_eq!(
+            apply_mask_salted(MaskRule::Keep, "users", "role", Some("admin"), salt_a).as_deref(),
+            Some("admin")
+        );
+    }
+
+    #[test]
+    fn mask_row_values_projects_full_row_with_exemptions_and_nulls() {
+        let mut reg = MaskRegistry::new();
+        reg.register(
+            MaskPolicy::new("public", "users", "email", MaskRule::SaltedEmail)
+                .with_exempt_role("admin"),
+        );
+        reg.register(
+            MaskPolicy::new("public", "users", "full_name", MaskRule::FakeName)
+                .with_exempt_branch("dev"),
+        );
+        reg.register(MaskPolicy::new("public", "users", "role", MaskRule::Keep));
+
+        let cols = ["id", "full_name", "email", "role"];
+        let row = [Some("1"), Some("Alice"), Some("alice@example.com"), None];
+
+        let masked = mask_row_values(
+            &reg,
+            "public",
+            "users",
+            &cols,
+            MaskContext::new("analyst", "main", b"secret-salt"),
+            &row,
+        );
+        assert_eq!(masked[0].as_deref(), Some("1"));
+        assert!(masked[1].as_deref().unwrap().starts_with("User "));
+        assert!(masked[2].as_deref().unwrap().starts_with("user_"));
+        assert_eq!(masked[3], None);
+
+        let method_out = reg.mask_row_values(
+            "public",
+            "users",
+            &cols,
+            MaskContext::new("admin", "dev", b"secret-salt"),
+            &row,
+        );
+        assert_eq!(
+            method_out,
+            vec![
+                Some("1".to_owned()),
+                Some("Alice".to_owned()),
+                Some("alice@example.com".to_owned()),
+                None,
+            ]
         );
     }
 }
