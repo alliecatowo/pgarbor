@@ -1074,7 +1074,7 @@ pub(super) fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundAr
     }
     if let Some(cat) = &q.catalog
         && cat != &b.ctx.session.database {
-            return Err(diag::cross_database(&format!("{cat}.{}", q.display()), q.pos));
+            return Err(diag::cross_database(&format!("{cat}.{}.*", q.display()), q.pos));
         }
     // `f.p.*` names the parameter `p` of the routine `f` (PG `sql_fn_post_column_ref`): its whole value.
     // That hook runs only when the FROM lookup of `schema.name.*` finds nothing, so the FROM whole row is
@@ -1719,5 +1719,22 @@ mod tests {
         assert!(take_arg(&mut v, 0).is_ok());
         assert!(take_arg(&mut v, 0).is_err());
         assert!(take_arg(&mut v, 5).is_err());
+    }
+
+    #[test]
+    fn whole_row_arg_cross_database_includes_star() {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let ctx = crate::binder::BindContext {
+            env: &env,
+            session: crate::binder::BindSession { database: "postgres".to_string() },
+            io_config: pgarbor_types::context::IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let stmt = crate::parse_one("SELECT pg_typeof(otherdb.s.t.*)").expect("parses");
+        let err = crate::bind(&stmt, &ctx).expect_err("must reject cross-database reference");
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        assert_eq!(err.message, "cross-database references are not implemented: otherdb.s.t.*");
     }
 }

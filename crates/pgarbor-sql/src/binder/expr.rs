@@ -23,7 +23,9 @@
 //! | `Exists`, `Subquery`, `InSubquery`, `InUnnest` | `expr_sublink::*` |
 //! | `Wildcard`/`QualifiedWildcard` | only legal as `count(*)`/target list: 42601 `syntax error` here |
 //! | `GroupingSets`/`Cube`/`Rollup` | only legal in GROUP BY: 42601 |
-//! | all other variants (JSON access `->` shorthand variants, `Lambda`, `Struct`, `Map`, `Dictionary`, `MatchAgainst`, `OuterJoin`, `Prior`, `MemberOf`, `IsNormalized`, ...) | 0A000 via `PgError::unimplemented("SQL-10", "<construct>")` naming the construct (or 42601 for non-PostgreSQL syntax such as `Prior`/`OuterJoin`/`MatchAgainst`/`Lambda`/`Struct`/`Map`/`Dictionary`) |
+//! | `IsNormalized` | `expr_func::bind_special_syntax` |
+//! | `IsJson` | internal error (rewritten by the parser) |
+//! | all other variants (`JsonAccess`, `Prefixed`, `InUnnest`, `Struct`, `Named`, `Dictionary`, `Map`, `MatchAgainst`, `OuterJoin`, `Prior`, `Lambda`, `MemberOf`) | 42601 `syntax error at or near ...` via `diag::syntax_error_near` |
 //!
 //! ## Cross-cutting duties of `bind_expr`
 //! * `b.enter(bytes)` / `b.leave(bytes)` around recursion (54001).
@@ -327,7 +329,7 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         Expr::Prefixed { value, .. } => {
             let near = match &**value {
                 Expr::Value(v) => match &v.value {
-                    sqlparser::ast::Value::SingleQuotedString(s) => format!("'{s}'"),
+                    sqlparser::ast::Value::SingleQuotedString(s) => format!("'{}'", s.replace('\'', "''")),
                     other => other.to_string(),
                 },
                 other => other.to_string(),
@@ -1515,5 +1517,27 @@ mod tests {
         let err = crate::binder::dispatch::bind_statement(&nested_non_lat, &ctx).expect_err("must fail");
         assert_eq!(err.sqlstate, SqlState::UNDEFINED_COLUMN);
         assert_eq!(err.message, "column \"x1\" does not exist");
+    }
+
+    #[test]
+    fn prefixed_string_escapes_embedded_single_quotes() {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let ctx = crate::binder::BindContext {
+            env: &env,
+            session: crate::binder::BindSession { database: "postgres".to_string() },
+            io_config: pgarbor_types::context::IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let src = crate::source::SourceMap::new("");
+        let mut b = Binder::new(&ctx, &src);
+        let prefixed = Expr::Prefixed {
+            prefix: Ident::new("z"),
+            value: Box::new(Expr::Value(sqlparser::ast::Value::SingleQuotedString("it's".to_string()).into())),
+        };
+        let err = bind_expr(&mut b, &prefixed, ExprCtx::select_list()).expect_err("must reject prefixed string");
+        assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(err.message, "syntax error at or near \"'it''s'\"");
     }
 }
