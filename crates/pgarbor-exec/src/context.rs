@@ -94,6 +94,19 @@ pub trait GucAccess {
     fn set_role(&self, _name: &str, _role_oid: Oid, _is_superuser: bool, _is_local: bool) -> Result<()> {
         Err(PgError::internal("the role can only be set in a session"))
     }
+    /// Record an already authorized change of `session_authorization` (and matching `role` / `role_oid`
+    /// / `is_superuser` on the transactional GUC stack).
+    fn set_session_authorization(
+        &self,
+        _name: &str,
+        _session_oid: Oid,
+        _role: &str,
+        _role_oid: Oid,
+        _is_superuser: bool,
+        _is_local: bool,
+    ) -> Result<()> {
+        Err(PgError::internal("session_authorization can only be set in a session"))
+    }
     /// The session's transaction ended mid-statement (procedure `COMMIT` / `ROLLBACK`): unwind the
     /// transaction's settings, open the next level and return the default characteristics.
     fn transaction_boundary(&self, _committed: bool) -> Result<pgarbor_core::types::TxnOptions> {

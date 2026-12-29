@@ -291,9 +291,10 @@ impl Session {
     pub(crate) fn adopt_role_change(&mut self) -> Result<()> {
         let (session_oid, role_oid) = identity_slots(&self.guc)?;
         let current = if role_oid == 0 { session_oid } else { role_oid };
-        if current == self.user_oid {
+        if current == self.user_oid && session_oid == self.session_user_oid {
             return Ok(());
         }
+        self.session_user_oid = session_oid;
         self.user_oid = current;
         let env = self.refresh_env()?;
         self.rebuild_env(&env, current, session_oid)

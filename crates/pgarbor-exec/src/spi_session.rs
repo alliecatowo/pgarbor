@@ -16,8 +16,8 @@ use super::{sync_masking_role, unsupported_transaction_command, SpiResult};
 /// never goes to the setting store unchecked.
 pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -> Result<String> {
     if name.eq_ignore_ascii_case("session_authorization") {
-        reject_restricted_identity_change(cx, "session_authorization")?;
-        return Err(PgError::unimplemented("EXE-06", "set_config('session_authorization') or SET inside a function"));
+        set_session_authorization(cx, value, local)?;
+        return Ok(value.to_string());
     }
     if name.eq_ignore_ascii_case("default_text_search_config") {
         let value = cx.se.env.ts_config_setting(value)?;
@@ -61,8 +61,7 @@ pub(crate) fn reset_setting(cx: &mut ExecContext, name: &str, local: bool) -> Re
     if name.eq_ignore_ascii_case("role") {
         reset_role(cx, local)?;
     } else if name.eq_ignore_ascii_case("session_authorization") {
-        reject_restricted_identity_change(cx, "session_authorization")?;
-        return Err(PgError::unimplemented("EXE-06", "RESET SESSION AUTHORIZATION inside a function"));
+        reset_session_authorization(cx, local)?;
     } else {
         let rights = ParameterRights::of(&cx.se.env)?;
         cx.se.guc.set_parameter_rights(rights);
@@ -137,6 +136,75 @@ pub(crate) fn switch_role(cx: &mut ExecContext, value: &str, user: Oid, local: b
     };
     cx.se.env = cx.se.env.with_current_user(user, &path)?;
     sync_masking_role(cx);
+    Ok(())
+}
+
+/// `SET [LOCAL] SESSION AUTHORIZATION name` / `set_config('session_authorization', ...)`: the
+/// authenticated login user must be a superuser or match `name`.
+fn set_session_authorization(cx: &mut ExecContext, name: &str, local: bool) -> Result<()> {
+    reject_restricted_identity_change(cx, "session_authorization")?;
+    let authenticated = cx
+        .se
+        .guc
+        .connection_value("session_authorization_oid")
+        .and_then(|v| v.parse::<Oid>().ok())
+        .unwrap_or_else(|| cx.se.env.session_user());
+    let Some(role) = cx.se.env.snapshot().role_by_name(name) else {
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("role \"{name}\" does not exist")));
+    };
+    let oid = role.oid;
+    let graph = RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?;
+    if oid != authenticated && !graph.is_superuser(authenticated) {
+        return Err(PgError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            format!("permission denied to set session authorization \"{name}\""),
+        ));
+    }
+    switch_session_authorization(cx, name, oid, "none", 0, local)
+}
+
+/// `RESET SESSION AUTHORIZATION`: back to the authenticated login user and startup `role`.
+fn reset_session_authorization(cx: &mut ExecContext, local: bool) -> Result<()> {
+    reject_restricted_identity_change(cx, "session_authorization")?;
+    let authenticated = cx
+        .se
+        .guc
+        .connection_value("session_authorization_oid")
+        .and_then(|v| v.parse::<Oid>().ok())
+        .unwrap_or_else(|| cx.se.env.session_user());
+    let auth_name = cx
+        .se
+        .guc
+        .connection_value("session_authorization")
+        .or_else(|| cx.se.env.snapshot().role(authenticated).map(|r| r.name.clone()))
+        .unwrap_or_else(|| "postgres".to_string());
+    let role_name = cx.se.guc.reset_value("role").unwrap_or_else(|| "none".to_string());
+    let role_oid = if role_name == "none" {
+        0
+    } else {
+        cx.se.guc.connection_value("role_oid").and_then(|v| v.parse::<Oid>().ok()).unwrap_or(0)
+    };
+    switch_session_authorization(cx, &auth_name, authenticated, &role_name, role_oid, local)
+}
+
+fn switch_session_authorization(
+    cx: &mut ExecContext,
+    session_name: &str,
+    session_oid: Oid,
+    role_name: &str,
+    role_oid: Oid,
+    local: bool,
+) -> Result<()> {
+    let current = if role_oid == 0 { session_oid } else { role_oid };
+    let is_superuser = RoleGraph::build(cx.se.env.snapshot(), cx.se.env.database())?.is_superuser(current);
+    cx.se.guc.set_session_authorization(session_name, session_oid, role_name, role_oid, is_superuser, local)?;
+    let path = match cx.se.guc.get("search_path") {
+        Some(p) => pgarbor_catalog::search_path::SearchPath::parse(&p)?,
+        None => return Err(PgError::internal("session settings have no search_path")),
+    };
+    cx.se.env = cx.se.env.clone().with_session(session_oid, cx.se.env.database()).with_current_user(current, &path)?;
+    sync_masking_role(cx);
+    cx.stmt.tables.borrow_mut().clear();
     Ok(())
 }
 
@@ -216,10 +284,12 @@ pub(super) fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> 
         S::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::ReindexConcurrently { .. }, .. } => {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "REINDEX CONCURRENTLY cannot be executed from a function"))
         }
-        // Needs SessionServices/GucAccess mutation of `session_user` (PG 18 allows inside functions).
-        S::SetSessionAuthorization { .. } => {
-            reject_restricted_identity_change(cx, "session_authorization")?;
-            Err(PgError::unimplemented("EXE-06", "SET SESSION AUTHORIZATION inside a function"))
+        S::SetSessionAuthorization { user, local } => {
+            match user.as_deref() {
+                Some(name) => set_session_authorization(cx, name, *local)?,
+                None => reset_session_authorization(cx, *local)?,
+            }
+            Ok(Some(SpiResult { tag: "SET".into(), ..SpiResult::default() }))
         }
         S::Reset(Some(name)) => {
             reset_setting(cx, name, false)?;

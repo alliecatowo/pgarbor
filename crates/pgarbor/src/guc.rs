@@ -823,6 +823,22 @@ impl pgarbor_exec::GucAccess for GucTable {
         // On the stack too, so an unwind inside the statement restores it with the role.
         self.set_internal("is_superuser", if is_superuser { "on" } else { "off" }, scope)
     }
+    fn set_session_authorization(
+        &self,
+        name: &str,
+        session_oid: Oid,
+        role: &str,
+        role_oid: Oid,
+        is_superuser: bool,
+        is_local: bool,
+    ) -> Result<()> {
+        let scope = if is_local { GucScope::Local } else { GucScope::Session };
+        self.set_text("session_authorization", name, scope)?;
+        self.set_internal("session_authorization_oid", &session_oid.to_string(), scope)?;
+        self.set_text("role", role, scope)?;
+        self.set_internal("role_oid", &role_oid.to_string(), scope)?;
+        self.set_internal("is_superuser", if is_superuser { "on" } else { "off" }, scope)
+    }
     fn set_resolved(&self, name: &str, value: &str, is_local: bool) -> Result<()> {
         self.set_internal(name, value, if is_local { GucScope::Local } else { GucScope::Session })
     }

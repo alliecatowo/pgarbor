@@ -364,7 +364,7 @@ pub(crate) fn without_masking<T>(cx: &mut ExecContext, f: impl FnOnce(&mut ExecC
 /// Execute a bound (and, when plannable, planned) statement with `$n` = `values` (module docs).
 pub fn execute_bound(cx: &mut ExecContext, stmt: &BoundStatement, plan: Option<&pgarbor_plan::Plan>, types: &[TypeId], values: &[Datum]) -> Result<SpiResult> {
     use BoundStatement as S;
-    if !matches!(stmt, S::Set(_) | S::SetRole { .. } | S::Show(_) | S::Reset(_) | S::Transaction(_)) { cx.stmt.snapshot_unused = false; }
+    if !matches!(stmt, S::Set(_) | S::SetRole { .. } | S::SetSessionAuthorization { .. } | S::Show(_) | S::Reset(_) | S::Transaction(_)) { cx.stmt.snapshot_unused = false; }
     without_masking(cx, |cx| execute_bound_with_masking(cx, stmt, plan, types, values))
 }
 
@@ -372,7 +372,7 @@ pub fn execute_bound(cx: &mut ExecContext, stmt: &BoundStatement, plan: Option<&
 /// functions so dynamic masking policies still apply to returned XML data).
 pub(crate) fn execute_bound_with_masking(cx: &mut ExecContext, stmt: &BoundStatement, plan: Option<&pgarbor_plan::Plan>, types: &[TypeId], values: &[Datum]) -> Result<SpiResult> {
     use BoundStatement as S;
-    if !matches!(stmt, S::Set(_) | S::SetRole { .. } | S::Show(_) | S::Reset(_) | S::Transaction(_)) { cx.stmt.snapshot_unused = false; }
+    if !matches!(stmt, S::Set(_) | S::SetRole { .. } | S::SetSessionAuthorization { .. } | S::Show(_) | S::Reset(_) | S::Transaction(_)) { cx.stmt.snapshot_unused = false; }
     if let Some(prepared) = crate::execute_prepared::resolve(cx, stmt)? {
         let plan = prepared.plan(cx)?;
         return prepared.run(cx, plan.as_ref());
