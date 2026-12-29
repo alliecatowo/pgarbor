@@ -88,9 +88,15 @@ fn base64(out: &mut Vec<u8>, data: &[u8]) {
 fn unbase64(data: &[u8]) -> Result<Vec<u8>> {
     let (mut word, mut count, mut end) = (0u32, 0, 0);
     let mut out = Vec::with_capacity(data.len() / 4 * 3);
+    let mut finished = false;
     for &c in data {
+        if matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
+            continue;
+        }
+        if finished {
+            return Err(corrupt());
+        }
         let digit = match c {
-            b' ' | b'\t' | b'\n' | b'\r' => continue,
             b'=' => {
                 if end == 0 {
                     end = match count {
@@ -98,10 +104,17 @@ fn unbase64(data: &[u8]) -> Result<Vec<u8>> {
                         3 => 2,
                         _ => return Err(corrupt()),
                     };
+                } else if end != 1 || count != 3 {
+                    return Err(corrupt());
                 }
                 0
             }
-            c => BASE64.iter().position(|&d| d == c).ok_or_else(corrupt)? as u32,
+            c => {
+                if end != 0 {
+                    return Err(corrupt());
+                }
+                BASE64.iter().position(|&d| d == c).ok_or_else(corrupt)? as u32
+            }
         };
         word = (word << 6) | digit;
         count += 1;
@@ -112,6 +125,9 @@ fn unbase64(data: &[u8]) -> Result<Vec<u8>> {
             }
             if end == 0 || end > 2 {
                 out.push(word as u8);
+            }
+            if end != 0 {
+                finished = true;
             }
             (word, count) = (0, 0);
         }
@@ -197,4 +213,21 @@ pub(super) fn header_rows(data: &[u8]) -> Result<Output> {
         rows.push((value(&line[..colon])?, value(&line[colon + 2..])?));
     }
     Ok(Output::Set(rows.into_iter().map(|(k, v)| Datum::record(vec![k, v])).collect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unbase64_rejects_data_after_padding() {
+        assert_eq!(unbase64(b"Zg==").unwrap(), b"f");
+        assert_eq!(unbase64(b"Zm8=").unwrap(), b"fo");
+        assert_eq!(unbase64(b"Zg== \n").unwrap(), b"f");
+        assert!(unbase64(b"Zg=A").is_err());
+        assert!(unbase64(b"Zg==Zm9v").is_err());
+        assert!(unbase64(b"Zg===").is_err());
+        assert!(unbase64(b"=AAA").is_err());
+        assert!(unbase64(b"A=AA").is_err());
+    }
 }

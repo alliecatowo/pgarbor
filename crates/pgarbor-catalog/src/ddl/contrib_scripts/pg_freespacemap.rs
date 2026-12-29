@@ -190,7 +190,7 @@ pub(crate) static SQL: &[&str] = &[
         END IF;
 
         RETURN QUERY
-        SELECT gs.blkno::bigint, pg_freespace(rel, gs.blkno::bigint)
+        SELECT gs.blkno::bigint, @extschema@.pg_freespace(rel, gs.blkno::bigint)
           FROM pg_catalog.generate_series(0::bigint, v_nblocks - 1) AS gs(blkno);
     END;
     $$"#,
