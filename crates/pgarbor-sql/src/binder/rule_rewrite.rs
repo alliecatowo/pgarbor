@@ -28,9 +28,8 @@ const NEW_MARK: u32 = u32::MAX;
 /// Range alias of the rows of a multi-row VALUES action.
 const ACTION_VALUES: &str = "*rule_action_values*";
 
-fn unsupported(what: &str) -> PgError {
-    PgError::unimplemented("SQL-28", what)
-}
+fn unsupported(what: &str) -> PgError { PgError::unimplemented("SQL-28", what) }
+fn limit_exceeded(what: &str) -> PgError { PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, what) }
 
 fn feature(message: impl Into<String>) -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message)
@@ -892,7 +891,7 @@ impl Source {
     }
 
     fn of(b: &mut Binder, stmt: &BoundStatement, rel: &Relation) -> Result<Source> {
-        let width = i16::try_from(rel.columns.len()).map_err(|_| unsupported("this many columns"))?;
+        let width = i16::try_from(rel.columns.len()).map_err(|_| limit_exceeded("too many columns"))?;
         let nulls = |prefix: &str| -> Vec<TargetEntry> {
             rel.columns.iter().map(|c| output(BoundExpr::null(c.type_id), format!("{prefix}.{}", c.name))).collect()
         };
@@ -1202,7 +1201,7 @@ fn insert_rows(ins: &BoundInsert, sel: &mut BoundSelect) -> Result<()> {
     for c in &target.columns {
         let expr = match position(c.attnum) {
             Some(i) if derived => {
-                let n = i16::try_from(i + 1).map_err(|_| unsupported("this many columns"))?;
+                let n = i16::try_from(i + 1).map_err(|_| limit_exceeded("too many columns"))?;
                 BoundExpr::column(0, 1, n, c.ty)
             }
             Some(i) => match &ins.source {
@@ -1383,7 +1382,7 @@ fn shift_update_rt(u: &mut crate::ir::BoundUpdate) -> Result<()> {
     fn shift_from(item: &mut FromItem) -> Result<()> {
         match item {
             FromItem::Range(rt) => {
-                *rt = rt.checked_add(1).ok_or_else(|| unsupported("this many range entries"))?;
+                *rt = rt.checked_add(1).ok_or_else(|| limit_exceeded("too many range entries"))?;
             }
             FromItem::Join(j) => {
                 shift_from(&mut j.left)?;
@@ -1392,12 +1391,12 @@ fn shift_update_rt(u: &mut crate::ir::BoundUpdate) -> Result<()> {
         }
         Ok(())
     }
-    u.target_rt = u.target_rt.checked_add(1).ok_or_else(|| unsupported("this many range entries"))?;
+    u.target_rt = u.target_rt.checked_add(1).ok_or_else(|| limit_exceeded("too many range entries"))?;
     if u.old_rt != 0 {
-        u.old_rt = u.old_rt.checked_add(1).ok_or_else(|| unsupported("this many range entries"))?;
+        u.old_rt = u.old_rt.checked_add(1).ok_or_else(|| limit_exceeded("too many range entries"))?;
     }
     if u.new_rt != 0 {
-        u.new_rt = u.new_rt.checked_add(1).ok_or_else(|| unsupported("this many range entries"))?;
+        u.new_rt = u.new_rt.checked_add(1).ok_or_else(|| limit_exceeded("too many range entries"))?;
     }
     for item in &mut u.from {
         shift_from(item)?;
@@ -1405,7 +1404,7 @@ fn shift_update_rt(u: &mut crate::ir::BoundUpdate) -> Result<()> {
     super::rule_walk::walk_update(u, 0, &mut |e, depth| {
         if let ExprKind::Column(c) = &mut e.kind {
             if c.levels_up == depth && c.rt_index >= 1 {
-                c.rt_index = c.rt_index.checked_add(1).ok_or_else(|| unsupported("this many range entries"))?;
+                c.rt_index = c.rt_index.checked_add(1).ok_or_else(|| limit_exceeded("too many range entries"))?;
             }
         }
         Ok(false)
@@ -1422,7 +1421,7 @@ fn attach(action: &mut BoundStatement, source: Option<&Source>, quals: [Option<&
     let join = |range_table: &mut Vec<RangeEntry>, from: &mut Vec<FromItem>| -> Result<u32> {
         let Some(source) = source else { return Ok(0) };
         range_table.push(source.entry.clone());
-        let rt = u32::try_from(range_table.len()).map_err(|_| unsupported("this many range entries"))?;
+        let rt = u32::try_from(range_table.len()).map_err(|_| limit_exceeded("too many range entries"))?;
         from.push(FromItem::Range(rt));
         Ok(rt)
     };

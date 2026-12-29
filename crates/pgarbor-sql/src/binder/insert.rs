@@ -606,7 +606,7 @@ pub(super) fn bind_entry_cell(target: &TargetTable, entry: &InsertCol, cell: Bou
     }
     let bound = bind_value_cell(target, entry.attnum, cell, overriding)?;
     if matches!(bound.kind, ExprKind::SetToDefault { .. }) {
-        return Err(PgError::unimplemented("SQL-28", "subscript or field assignment with OVERRIDING USER VALUE"));
+        return Err(PgError::internal("identity column cannot have subscript or field assignment"));
     }
     Ok(bound)
 }
@@ -675,7 +675,7 @@ fn bind_query_source(
         let col = col_of(target, entry.attnum)?;
         let fate = supplied_fate(col, overriding)?;
         if matches!(fate, SuppliedFate::UseDefault) && !entry.path.is_empty() {
-            return Err(PgError::unimplemented("SQL-28", "subscript or field assignment with OVERRIDING USER VALUE"));
+            return Err(PgError::internal("identity column cannot have subscript or field assignment"));
         }
     }
 

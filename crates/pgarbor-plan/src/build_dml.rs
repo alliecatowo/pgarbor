@@ -1085,7 +1085,6 @@ fn dml_input(
     }
     let (mut from_lp, join_quals) = join::order_join_tree(st, items, Vec::new())?;
     build::add_table_identity(&mut from_lp, &extras.identity, false);
-    if let Some(with_phv) = crate::placeholder::in_projections(st, &from_lp)? { from_lp = with_phv; }
     let mut from_vars = target_lp.vars[ncols..].to_vec();
     from_vars.extend(from_lp.vars.iter().cloned());
     let target_vars = target_lp.vars[..ncols].to_vec();
@@ -1935,11 +1934,12 @@ mod tests {
             crate::plan(&bound.statement, &pctx)
         };
         let u = plan_sql("UPDATE t SET v = s.c FROM a LEFT JOIN (SELECT k, 1 AS c FROM b) s ON a.k = s.k WHERE t.k = a.k RETURNING s.c")?;
-        assert_eq!(u.kind, PlanKind::Update);
-        assert_eq!(u.output.len(), 1);
+        assert!(u.kind == PlanKind::Update && u.output.len() == 1);
         let d = plan_sql("DELETE FROM t USING a LEFT JOIN (SELECT k, coalesce(v, 0) AS c FROM b) s ON a.k = s.k WHERE t.k = a.k AND s.c IS NULL RETURNING s.c")?;
-        assert_eq!(d.kind, PlanKind::Delete);
-        assert_eq!(d.output.len(), 1);
+        assert!(d.kind == PlanKind::Delete && d.output.len() == 1);
+        let (eo, es) = (pgarbor_sql::ir::ExplainOptions::default(), crate::explain_fmt::ExplainSession::default());
+        let (u_exp, d_exp) = (crate::explain::explain_plan(&u, &eo, &es)?.join("\n"), crate::explain::explain_plan(&d, &eo, &es)?.join("\n"));
+        assert!((u_exp.contains("Left Join") || u_exp.contains("Right Join")) && (d_exp.contains("Left Join") || d_exp.contains("Right Join")), "{u_exp}\n---\n{d_exp}");
         Ok(())
     }
 }
