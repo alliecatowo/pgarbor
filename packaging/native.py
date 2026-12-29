@@ -29,38 +29,87 @@ def update_pyproject_toml(src_text: str, wheel_version: str) -> str:
         raise ValueError("pyproject.toml is missing [build-system].requires")
 
     lines = src_text.splitlines(keepends=True)
+    newline = '\r\n' if any(line.endswith('\r\n') for line in lines) else '\n'
     section = None
     replaced_version = False
     replaced_description = False
     replaced_requires = False
+    skipping_requires = False
+    requires_depth = 0
     has_license_files = 'license-files' in parsed['project']
-    has_package_data = 'package-data' in parsed.get('tool', {}).get('setuptools', {})
+    pkg_data_table = parsed.get('tool', {}).get('setuptools', {}).get('package-data')
+    has_package_data = isinstance(pkg_data_table, dict)
+    has_pgarbor_package_data = isinstance(pkg_data_table, dict) and 'pgarbor' in pkg_data_table
+
+    def _bracket_delta(text: str) -> int:
+        depth = 0
+        in_basic = False
+        in_literal = False
+        escaped = False
+        for ch in text:
+            if in_basic:
+                if escaped:
+                    escaped = False
+                elif ch == '\\':
+                    escaped = True
+                elif ch == '"':
+                    in_basic = False
+            elif in_literal:
+                if ch == "'":
+                    in_literal = False
+            elif ch == '#':
+                break
+            elif ch == '"':
+                in_basic = True
+            elif ch == "'":
+                in_literal = True
+            elif ch == '[':
+                depth += 1
+            elif ch == ']':
+                depth -= 1
+        return depth
 
     out: list[str] = []
     for line in lines:
-        sec_match = re.match(r'^\s*\[([^\]]+)\]\s*$', line)
+        if skipping_requires:
+            requires_depth += _bracket_delta(line)
+            if requires_depth <= 0:
+                skipping_requires = False
+                requires_depth = 0
+            continue
+
+        sec_match = re.match(r'^\s*\[([^\]]+)\]\s*(?:#.*)?$', line)
         if sec_match:
             new_section = sec_match.group(1).strip()
             if section == 'project' and not has_license_files and new_section == 'project.urls':
-                out.append('license-files = ["LICENSE*", "LICENSING.md", "THIRD_PARTY_NOTICES.md"]\n\n')
+                out.append(f'license-files = ["LICENSE*", "LICENSING.md", "THIRD_PARTY_NOTICES.md"]{newline}{newline}')
                 has_license_files = True
+            if section == 'tool.setuptools.package-data' and has_package_data and not has_pgarbor_package_data:
+                out.append(f'pgarbor = ["*.so", "*.dylib"]{newline}')
+                has_pgarbor_package_data = True
             section = new_section
             out.append(line)
             continue
 
         if section == 'project' and re.match(r'^\s*version\s*=', line):
-            out.append(f'version = "{wheel_version}"\n')
+            out.append(f'version = "{wheel_version}"{newline}')
             replaced_version = True
         elif section == 'project' and re.match(r'^\s*description\s*=', line):
             cleaned = line.replace(' (requires local libpgarbor_ffi build)', '')
             out.append(cleaned)
             replaced_description = True
         elif section == 'build-system' and re.match(r'^\s*requires\s*=', line):
-            out.append('requires = ["setuptools>=77"]\n')
+            rhs = line.split('=', 1)[1]
+            requires_depth = _bracket_delta(rhs)
+            if requires_depth > 0:
+                skipping_requires = True
+            out.append(f'requires = ["setuptools>=77"]{newline}')
             replaced_requires = True
         else:
             out.append(line)
 
+    if skipping_requires:
+        raise ValueError("Unterminated [build-system].requires array in pyproject.toml")
     if not replaced_version:
         raise ValueError("Failed to replace [project].version in pyproject.toml")
     if not replaced_description:
@@ -68,17 +117,21 @@ def update_pyproject_toml(src_text: str, wheel_version: str) -> str:
     if not replaced_requires:
         raise ValueError("Failed to replace [build-system].requires in pyproject.toml")
 
+    if section == 'tool.setuptools.package-data' and has_package_data and not has_pgarbor_package_data:
+        out.append(f'pgarbor = ["*.so", "*.dylib"]{newline}')
+        has_pgarbor_package_data = True
+
     result = ''.join(out)
     if not has_license_files:
-        result = result.rstrip('\n') + '\n'
+        result = result.rstrip('\r\n') + newline
         result = re.sub(
-            r'(?m)^(\[project\]\n)',
-            r'\1license-files = ["LICENSE*", "LICENSING.md", "THIRD_PARTY_NOTICES.md"]\n',
+            r'(?m)^(\s*\[project\][^\r\n]*\r?\n)',
+            rf'\1license-files = ["LICENSE*", "LICENSING.md", "THIRD_PARTY_NOTICES.md"]{newline}',
             result,
             count=1,
         )
     if not has_package_data:
-        result = result.rstrip('\n') + '\n\n[tool.setuptools.package-data]\npgarbor = ["*.so", "*.dylib"]\n'
+        result = result.rstrip('\r\n') + f'{newline}{newline}[tool.setuptools.package-data]{newline}pgarbor = ["*.so", "*.dylib"]{newline}'
 
     validated = tomllib.loads(result)
     assert validated['project']['version'] == wheel_version, (
@@ -104,6 +157,29 @@ def self_test() -> None:
     bumped = re.sub(r'(?m)^version = "[^"]+"$', 'version = "9.8.7"', sample, count=1)
     updated2 = update_pyproject_toml(bumped, '9.8.7a3')
     assert tomllib.loads(updated2)['project']['version'] == '9.8.7a3'
+    # Verify multiline [build-system].requires, header comments, and CRLF endings.
+    multiline = (
+        '[project] # pkg\r\n'
+        'name = "pgarbor"\r\n'
+        'version = "2.3.4"\r\n'
+        'description = "Demo (requires local libpgarbor_ffi build)"\r\n'
+        '\r\n'
+        '[build-system] # build\r\n'
+        'requires = [\r\n'
+        '    "setuptools>=61", # comment with ]\r\n'
+        '    "wheel",\r\n'
+        ']\r\n'
+        'build-backend = "setuptools.build_meta"\r\n'
+        '\r\n'
+        '[tool.setuptools.package-data]\r\n'
+        'other = ["*.txt"]\r\n'
+    )
+    updated3 = update_pyproject_toml(multiline, '2.3.4a5')
+    parsed3 = tomllib.loads(updated3)
+    assert parsed3['project']['version'] == '2.3.4a5'
+    assert parsed3['build-system']['requires'] == ['setuptools>=77']
+    assert parsed3['tool']['setuptools']['package-data']['other'] == ['*.txt']
+    assert parsed3['tool']['setuptools']['package-data']['pgarbor'] == ['*.so', '*.dylib']
     # Verify malformed TOML or missing version raises.
     for bad in ['[project]\nname = "x"\n', 'not valid toml = =']:
         try:
