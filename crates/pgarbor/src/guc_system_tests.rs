@@ -98,14 +98,12 @@ fn malformed_auto_conf_wal_sync_method_does_not_poison_live_config() {
     s.simple_query("SELECT pg_reload_conf()").expect("reload fsync");
     assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
 
-    let dir = std::env::temp_dir().join(format!("pgarbor-autoconf-test-{}", pgarbor_common::time::process_id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("postgresql.auto.conf");
+    let guard = TempDirGuard::new("pgarbor-autoconf-malformed");
+    let path = guard.path().join("postgresql.auto.conf");
     let bad = format_auto_conf(&[("wal_sync_method".to_string(), "bogus_method".to_string())]);
     std::fs::write(&path, bad).expect("write bad auto.conf");
 
     let err = reload_database_config(&db, Some(&path)).expect_err("must reject invalid wal_sync_method");
-    let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(err.sqlstate.code(), "22023");
     // Live engine and stored auto_conf remain untouched.
     assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
@@ -168,14 +166,22 @@ struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "{prefix}-{}-{id}",
-            pgarbor_common::time::process_id()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        let pid = pgarbor_common::time::process_id();
+        loop {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("{prefix}-{pid}-{nanos}-{id}"));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Self(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("create temp dir {}: {e}", dir.display()),
+            }
+        }
     }
 
     fn path(&self) -> &Path {
@@ -226,6 +232,36 @@ fn missing_or_unlinked_auto_conf_preserves_stored_settings() {
     let stored_after = db.engine().branches().auto_conf().expect("stored auto_conf after");
     assert!(stored_after.iter().any(|(k, v)| k == "work_mem" && v == "32MB"));
     assert!(stored_after.iter().any(|(k, v)| k == "wal_sync_method" && v == "fsync"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn non_not_found_auto_conf_io_error_propagates_without_poisoning_state() {
+    use pgarbor_storage::WalSyncMethod;
+
+    let db = Database::in_memory().expect("in_memory db");
+    let guard = TempDirGuard::new("pgarbor-autoconf-ioerr");
+    let path = guard.path().join("postgresql.auto.conf");
+    let conf = format_auto_conf(&[
+        ("work_mem".to_string(), "32MB".to_string()),
+        ("wal_sync_method".to_string(), "fsync".to_string()),
+    ]);
+    std::fs::write(&path, conf).expect("write auto.conf");
+    reload_database_config(&db, Some(&path)).expect("initial reload");
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+
+    // Passing a directory produces a non-NotFound I/O error that must propagate.
+    let read_err = read_auto_conf_file_if_present(guard.path()).expect_err("directory read must fail");
+    assert!(read_err.message.contains("read postgresql.auto.conf"), "unexpected error: {}", read_err.message);
+    let reload_err = reload_database_config(&db, Some(guard.path())).expect_err("reload from directory must fail");
+    assert!(reload_err.message.contains("read postgresql.auto.conf"), "unexpected error: {}", reload_err.message);
+
+    // Stored auto_conf and live settings must remain untouched.
+    assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+    assert!(db.inner.server.current().entries.iter().any(|(k, v)| k == "work_mem" && v == "32MB"));
+    let stored = db.engine().branches().auto_conf().expect("stored auto_conf");
+    assert!(stored.iter().any(|(k, v)| k == "work_mem" && v == "32MB"));
+    assert!(stored.iter().any(|(k, v)| k == "wal_sync_method" && v == "fsync"));
 }
 
 #[cfg(not(target_arch = "wasm32"))]

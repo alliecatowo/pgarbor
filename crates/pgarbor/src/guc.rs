@@ -527,8 +527,10 @@ impl GucTable {
         }
         for idx in 0..inner.slots.len() {
             let def = inner.slots[idx].def;
-            // PG ResetAllOptions: only SET-able contexts, only values set in this session, and not
-            // the GUC_NO_RESET_ALL exclusions.
+            // PG 18.7 `src/backend/utils/misc/guc.c::ResetAllOptions`: reset session-modified
+            // PGC_USERSET and PGC_SUSET parameters back to `reset_val` without checking
+            // superuser rights, while skipping `GUC_NO_RESET_ALL` exclusions (e.g. `role`,
+            // `session_authorization`).
             if inner.slots[idx].source != GucSource::Session {
                 continue;
             }
@@ -2416,5 +2418,19 @@ mod tests {
         assert_eq!(updated.server, initial.server);
         assert_eq!(table.show("DateStyle").expect("DateStyle"), table.show("datestyle").expect("datestyle"));
         assert_eq!(table.show("CLIENT_ENCODING").expect("CLIENT_ENCODING"), "LATIN1");
+    }
+
+    #[test]
+    fn reset_all_resets_suset_for_non_superuser_and_preserves_no_reset_all() {
+        let table = GucTable::new(true);
+        table.set("log_min_messages", &["debug1".to_string()], GucScope::Session).expect("set suset");
+        table.set_internal("session_authorization", "app_auth", GucScope::Session).expect("set session_auth");
+        table.set_internal("role", "app_role", GucScope::Session).expect("set role");
+        table.set_internal("is_superuser", "off", GucScope::Session).expect("drop superuser");
+        table.reset_all().expect("reset all");
+        assert_eq!(table.show("log_min_messages").expect("log_min_messages"), "warning");
+        assert_eq!(table.show("role").expect("role"), "app_role");
+        assert_eq!(table.show("session_authorization").expect("session_authorization"), "app_auth");
+        assert_eq!(table.show("is_superuser").expect("is_superuser"), "off");
     }
 }
