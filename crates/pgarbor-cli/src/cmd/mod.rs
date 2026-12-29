@@ -33,6 +33,7 @@ pub mod pull;
 pub mod replicate;
 pub mod restore;
 pub mod run;
+pub mod schema;
 pub mod serve;
 pub mod shell;
 pub mod shell_describe;

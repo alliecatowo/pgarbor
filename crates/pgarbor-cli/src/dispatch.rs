@@ -56,6 +56,7 @@ pub fn dispatch(ctx: &mut Ctx, cli: &Cli) -> CliResult<Exit> {
         Command::PlanDiff(a) => cmd::migrate::run_plan_diff(ctx, a),
         Command::Pull(a) => cmd::pull::run(ctx, a),
         Command::Bundle(a) => cmd::bundle::run(ctx, a),
+        Command::Schema(a) => cmd::schema::run(ctx, a),
         Command::Top(a) => cmd::top::run(ctx, a),
     }
 }
