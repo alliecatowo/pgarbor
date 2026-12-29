@@ -1,7 +1,7 @@
 //! Process-global registry coordinating live backups with online hole-punch reclaim.
 
 use crate::container::snapshot::Snapshot;
-use crate::format::DatabaseUuid;
+use pgarbor_common::DatabaseUuid;
 use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, OnceLock};
 

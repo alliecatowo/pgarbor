@@ -88,7 +88,7 @@ fn register_session_branch(
     shared: &Shared,
     conn_id: u64,
     branch: &pgarbor::BranchRef,
-    resolved_branch_id: Option<pgarbor::BranchId>,
+    resolved_branch_id: Option<pgarbor_common::BranchId>,
 ) {
     let reg_branch_name = match branch {
         pgarbor::BranchRef::Name(name) => name.clone(),
@@ -107,7 +107,7 @@ fn register_session_branch(
 fn run_replication_session(
     shared_io: &std::rc::Rc<std::cell::RefCell<ConnIo>>,
     shared: &Shared,
-    session: &mut pgarbor::Session,
+    mut session: pgarbor::Session,
     branch: &pgarbor::BranchRef,
     conn_id: u64,
     pool_ref: Option<&crate::pool::ConnectionPool<crate::pool::PoolSlot>>,
@@ -117,7 +117,7 @@ fn run_replication_session(
         crate::logical_repl::run_walsender(
             std::rc::Rc::clone(shared_io),
             shared,
-            session,
+            &mut session,
             branch,
         )
     }));
@@ -318,7 +318,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
 
     let shared_io = std::rc::Rc::new(std::cell::RefCell::new(io));
     if replication_mode == crate::repl_proto::ReplicationMode::Database {
-        run_replication_session(&shared_io, shared, &mut session, &branch, conn_id, pool_ref, &_pool_guard);
+        run_replication_session(&shared_io, shared, session, &branch, conn_id, pool_ref, &_pool_guard);
         return Ok(());
     }
     let copy_handle = crate::copy::install(&mut session, &shared_io, shared.config.idle_poll);

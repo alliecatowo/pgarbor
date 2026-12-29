@@ -348,7 +348,7 @@ fn parse_uri(uri: &str, prefix: usize) -> std::result::Result<ConnInfo, String> 
     };
     let mut info = ConnInfo::default();
     let mut p = prefix;
-    let at = find(p, b"@/?");
+    let at = find(p, b"@/");
     if bytes.get(at) == Some(&b'@') {
         let colon = find(p, b":@");
         put(&mut info, "user", &part(p, colon))?;

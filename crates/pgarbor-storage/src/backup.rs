@@ -45,7 +45,7 @@ use pgarbor_common::{CommitSeq, DatabaseUuid, KvRead, PageId, PgError, Result, S
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 
 /// Magic bytes for a backup stream header (`.pgbak`).
 pub const BACKUP_MAGIC: [u8; 8] = *b"PGABAK\0\0";

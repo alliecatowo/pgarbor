@@ -5,7 +5,7 @@ use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 
 use pgarbor::{Database, SessionOptions};
-use pgarbor_common::crypto::{hmac_sha256_hex, hmac_sha256_parts};
+use pgarbor_common::crypto::hmac_sha256_parts;
 use pgarbor_common::SqlState;
 use pgarbor_wire::client::WireClient;
 use serde::Serialize;
@@ -1100,7 +1100,7 @@ mod tests {
     #[test]
     fn hmac_sha256_matches_rfc4231_case2() {
         assert_eq!(
-            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            pgarbor_common::crypto::hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
     }
