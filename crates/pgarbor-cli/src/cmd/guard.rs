@@ -853,24 +853,30 @@ fn skip_cte_search_and_cycle(tokens: &[Tok], mut i: usize) -> usize {
     i
 }
 
-fn main_verb_index(tokens: &[Tok]) -> Option<usize> {
+fn main_verb_index(tokens: &[Tok], base: usize, paren_ends: &[Option<usize>]) -> Option<usize> {
     if !tokens.first()?.is_kw("WITH") { return Some(0); }
     // Skip `WITH [RECURSIVE] name [(cols)] AS [NOT] [MATERIALIZED] ( ... ) [SEARCH ...] [CYCLE ...] [, ...]`
     let mut i = 1 + usize::from(tokens.get(1).is_some_and(|t| t.is_kw("RECURSIVE")));
     while i < tokens.len() {
         if tokens.get(i).and_then(Tok::ident_lower).is_none() { return Some(0); }
         i += 1;
-        if tokens.get(i).is_some_and(|t| t.kind == TokKind::LParen) { i = skip_parens(tokens, i); }
+        if tokens.get(i).is_some_and(|t| t.kind == TokKind::LParen) {
+            i = paren_ends.get(base + i).copied().flatten()?.checked_sub(base)?;
+        }
         if !tokens.get(i).is_some_and(|t| t.is_kw("AS")) { return Some(0); }
         i += 1;
         while tokens.get(i).is_some_and(|t| t.is_kw("NOT") || t.is_kw("MATERIALIZED")) { i += 1; }
         if !tokens.get(i).is_some_and(|t| t.kind == TokKind::LParen) { return Some(0); }
-        i = skip_parens(tokens, i);
+        i = paren_ends.get(base + i).copied().flatten()?.checked_sub(base)?;
         i = skip_cte_search_and_cycle(tokens, i);
         if tokens.get(i).is_some_and(|t| t.kind == TokKind::Comma) { i += 1; continue; }
         return Some(i.min(tokens.len().saturating_sub(1)));
     }
     Some(0)
+}
+
+fn slice_offset(outer: &[Tok], inner: &[Tok]) -> usize {
+    (inner.as_ptr() as usize - outer.as_ptr() as usize) / std::mem::size_of::<Tok>()
 }
 
 fn has_top_level_kw(tokens: &[Tok], start: usize, kw: &str) -> bool {
@@ -1024,8 +1030,7 @@ fn has_opaque_cte_clause_at(tokens: &[Tok], base: usize, depth: usize, paren_end
     }
     if tokens.first().is_some_and(|t| t.is_kw("EXPLAIN")) {
         let body = explain_analyzed_body(tokens)?;
-        let offset = (body.as_ptr() as usize - tokens.as_ptr() as usize) / std::mem::size_of::<Tok>();
-        return has_opaque_cte_clause_at(body, base + offset, depth + 1, paren_ends);
+        return has_opaque_cte_clause_at(body, base + slice_offset(tokens, body), depth + 1, paren_ends);
     }
     if tokens.first().is_some_and(|t| t.is_kw("COPY")) && tokens.get(1).is_some_and(|t| t.kind == TokKind::LParen) {
         let Some(abs_end) = paren_ends[base + 1] else {
@@ -1047,11 +1052,6 @@ fn has_opaque_cte_clause_at(tokens: &[Tok], base: usize, depth: usize, paren_end
     found
 }
 
-fn has_opaque_cte_clause(tokens: &[Tok]) -> Option<&'static str> {
-    let paren_ends = compute_paren_ends(tokens);
-    has_opaque_cte_clause_at(tokens, 0, 0, &paren_ends)
-}
-
 fn check_unbounded_dml_in_at(
     tokens: &[Tok],
     base: usize,
@@ -1065,8 +1065,7 @@ fn check_unbounded_dml_in_at(
     }
     if tokens.first().is_some_and(|t| t.is_kw("EXPLAIN")) {
         if let Some(body) = explain_analyzed_body(tokens) {
-            let offset = (body.as_ptr() as usize - tokens.as_ptr() as usize) / std::mem::size_of::<Tok>();
-            check_unbounded_dml_in_at(body, base + offset, depth + 1, paren_ends, out);
+            check_unbounded_dml_in_at(body, base + slice_offset(tokens, body), depth + 1, paren_ends, out);
         }
         return;
     }
@@ -1081,7 +1080,7 @@ fn check_unbounded_dml_in_at(
         }
         return;
     }
-    let verb_idx = main_verb_index(tokens).unwrap_or(0);
+    let verb_idx = main_verb_index(tokens, base, paren_ends).unwrap_or(0);
     if let Some(TokKind::Word(w)) = tokens.get(verb_idx).map(|t| &t.kind)
         && matches!(w.as_str(), "UPDATE" | "DELETE" | "MERGE")
         && !has_top_level_kw(tokens, verb_idx + 1, "WHERE")
@@ -1097,21 +1096,17 @@ fn check_unbounded_dml_in_at(
     });
 }
 
-fn check_unbounded_dml_in(tokens: &[Tok], out: &mut Vec<(usize, &'static str)>) {
-    let paren_ends = compute_paren_ends(tokens);
-    check_unbounded_dml_in_at(tokens, 0, 0, &paren_ends, out);
-}
-
-fn opaque_dml_message(label: &str) -> String {
+fn opaque_dml_message(label: &str, policy: &str) -> String {
     match label {
-        "SEARCH" | "CYCLE" => format!("{label} clause is blocked by block_unbounded_dml policy"),
+        "SEARCH" | "CYCLE" => format!("{label} clause is blocked by {policy} policy"),
         "CTE_DEPTH_LIMIT" => format!(
-            "CTE nesting exceeds maximum depth ({MAX_CTE_DEPTH}) and is blocked by block_unbounded_dml policy"
+            "CTE nesting exceeds maximum depth ({MAX_CTE_DEPTH}) and is blocked by {policy} policy"
         ),
         "UNCLOSED_PAREN" => {
-            "unclosed parenthesis in CTE or COPY query is blocked by block_unbounded_dml policy".to_string()
+            format!("unclosed parenthesis in CTE or COPY query is blocked by {policy} policy")
         }
-        _ => format!("{label} statement is blocked by block_unbounded_dml policy"),
+        _ if policy == "block_ddl" => format!("DDL/opaque statement ({label}) is blocked by policy"),
+        _ => format!("{label} statement is blocked by {policy} policy"),
     }
 }
 
@@ -1334,7 +1329,8 @@ fn check_sql(
         let stmt_idx = idx + 1;
         let line = stmt_tokens.first().map(|t| t.line).unwrap_or(1);
         let snippet = snippet_of(sql, stmt_tokens);
-        let verb_idx = main_verb_index(stmt_tokens).unwrap_or(0);
+        let paren_ends = compute_paren_ends(stmt_tokens);
+        let verb_idx = main_verb_index(stmt_tokens, 0, &paren_ends).unwrap_or(0);
         let verb = match &stmt_tokens[verb_idx].kind { TokKind::Word(w) => w.as_str(), _ => "" };
         let push_v = |vs: &mut Vec<GuardViolation>, rule: &'static str, msg: String| {
             vs.push(GuardViolation { statement_index: stmt_idx, line, rule, severity: "high", message: msg, statement: snippet.clone() });
@@ -1347,18 +1343,19 @@ fn check_sql(
             push_v(&mut violations, "lexer_safety", msg.into());
         }
         let explain_body = explain_analyzed_body(stmt_tokens);
-        let explain_verb = explain_body.and_then(|b| match &b.get(main_verb_index(b).unwrap_or(0))?.kind { TokKind::Word(w) => Some(w.as_str()), _ => None });
+        let explain_verb_idx = explain_body.and_then(|b| main_verb_index(b, slice_offset(stmt_tokens, b), &paren_ends));
+        let explain_verb = explain_body.and_then(|b| match &b.get(explain_verb_idx.unwrap_or(0))?.kind { TokKind::Word(w) => Some(w.as_str()), _ => None });
         let is_opaque_verb = |v: &str| matches!(v, "DO" | "CALL" | "PREPARE" | "EXECUTE" | "SEARCH" | "CYCLE");
         let opaque_verb = is_opaque_verb(verb).then_some(verb)
             .or_else(|| explain_verb.filter(|v| is_opaque_verb(v)))
-            .or_else(|| has_opaque_cte_clause(stmt_tokens));
+            .or_else(|| has_opaque_cte_clause_at(stmt_tokens, 0, 0, &paren_ends));
         let is_opaque = opaque_verb.is_some();
         let opaque_label = opaque_verb.unwrap_or(verb);
         if policy.block_truncate && (verb == "TRUNCATE" || explain_verb == Some("TRUNCATE") || is_opaque) {
-            push_v(&mut violations, "block_truncate", format!("{opaque_label} statement is blocked by block_truncate policy"));
+            push_v(&mut violations, "block_truncate", opaque_dml_message(opaque_label, "block_truncate"));
         }
         if policy.block_drop && (verb == "DROP" || explain_verb == Some("DROP") || is_opaque) {
-            push_v(&mut violations, "block_drop", format!("{opaque_label} statement is blocked by block_drop policy"));
+            push_v(&mut violations, "block_drop", opaque_dml_message(opaque_label, "block_drop"));
         }
         let is_ddl_verb = |v: &str| matches!(v,
             "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" | "COMMENT" | "RENAME"
@@ -1366,28 +1363,28 @@ fn check_sql(
             | "REASSIGN" | "IMPORT" | "RESET" | "DISCARD" | "LOCK" | "LOAD" | "CHECKPOINT"
             | "DO" | "CALL" | "PREPARE" | "EXECUTE");
         let select_into = (verb == "SELECT" && has_top_level_kw(stmt_tokens, verb_idx + 1, "INTO"))
-            || (explain_verb == Some("SELECT") && explain_body.is_some_and(|b| has_top_level_kw(b, main_verb_index(b).unwrap_or(0) + 1, "INTO")));
+            || (explain_verb == Some("SELECT") && explain_body.is_some_and(|b| has_top_level_kw(b, explain_verb_idx.unwrap_or(0) + 1, "INTO")));
         let explain_ddl = explain_verb.filter(|v| is_ddl_verb(v));
         if policy.block_ddl && (is_opaque || is_ddl_verb(verb) || explain_ddl.is_some() || select_into) {
             let label = if select_into { "SELECT INTO" } else { opaque_verb.or(explain_ddl).unwrap_or(verb) };
-            push_v(&mut violations, "block_ddl", format!("DDL/opaque statement ({label}) is blocked by policy"));
+            push_v(&mut violations, "block_ddl", opaque_dml_message(label, "block_ddl"));
         }
         if policy.block_unbounded_dml {
             let mut hits = Vec::new();
-            check_unbounded_dml_in(stmt_tokens, &mut hits);
+            check_unbounded_dml_in_at(stmt_tokens, 0, 0, &paren_ends, &mut hits);
             let mut emitted = BTreeSet::new();
             if let Some(label) = opaque_verb
                 && !hits.iter().any(|(_, v)| *v == label)
             {
                 emitted.insert((line, label));
-                push_v(&mut violations, "block_unbounded_dml", opaque_dml_message(label));
+                push_v(&mut violations, "block_unbounded_dml", opaque_dml_message(label, "block_unbounded_dml"));
             }
             for (dline, dverb) in hits {
                 if !emitted.insert((dline, dverb)) {
                     continue;
                 }
                 let message = if matches!(dverb, "SEARCH" | "CYCLE" | "CTE_DEPTH_LIMIT" | "UNCLOSED_PAREN") {
-                    opaque_dml_message(dverb)
+                    opaque_dml_message(dverb, "block_unbounded_dml")
                 } else {
                     format!("{dverb} without a top-level WHERE clause is blocked by policy")
                 };
@@ -1459,7 +1456,8 @@ fn check_sql(
                 )
                 .map_err(CliError::from)?;
             for (idx, stmt_tokens) in stmts.iter().enumerate() {
-                let verb_idx = main_verb_index(stmt_tokens).unwrap_or(0);
+                let paren_ends = compute_paren_ends(stmt_tokens);
+                let verb_idx = main_verb_index(stmt_tokens, 0, &paren_ends).unwrap_or(0);
                 let verb = match &stmt_tokens[verb_idx].kind {
                     TokKind::Word(w) => w.as_str(),
                     _ => "",
@@ -1850,6 +1848,33 @@ mod tests {
             let dml_vs: Vec<_> = res.violations.iter().filter(|v| v.rule == "block_unbounded_dml").collect();
             assert_eq!(dml_vs.len(), 1, "expected single deduped violation: {unclosed} -> {:?}", dml_vs);
             assert!(dml_vs[0].message.contains("unclosed parenthesis"), "{:?}", dml_vs[0]);
+        }
+
+        // Wave 55: B-P2-4 — block_drop / block_truncate / block_ddl emit readable messages (no raw labels).
+        let mut deep_70 = String::from("SELECT 1");
+        for i in 0..70 {
+            deep_70 = format!("WITH c{i} AS ({deep_70}) SELECT * FROM c{i}");
+        }
+        let drop_only = GuardPolicy { block_drop: true, ..GuardPolicy::default() };
+        let drop_res = check_sql(&deep_70, &drop_only, None, None).unwrap();
+        assert!(!drop_res.ok, "expected 70-deep nested CTE to be blocked by block_drop");
+        assert_eq!(drop_res.violations.len(), 1);
+        assert_eq!(drop_res.violations[0].rule, "block_drop");
+        assert!(drop_res.violations[0].message.contains("maximum depth"), "{:?}", drop_res.violations[0]);
+        assert!(!drop_res.violations[0].message.contains("CTE_DEPTH_LIMIT"), "{:?}", drop_res.violations[0]);
+
+        for rule in ["block_drop", "block_truncate", "block_ddl"] {
+            let p = GuardPolicy {
+                block_drop: rule == "block_drop",
+                block_truncate: rule == "block_truncate",
+                block_ddl: rule == "block_ddl",
+                ..GuardPolicy::default()
+            };
+            let res = check_sql("WITH x AS (DELETE FROM users", &p, None, None).unwrap();
+            assert!(!res.ok, "expected unclosed paren blocked by {rule}");
+            let v = res.violations.iter().find(|v| v.rule == rule).expect("violation");
+            assert!(v.message.contains("unclosed parenthesis"), "{rule}: {v:?}");
+            assert!(!v.message.contains("UNCLOSED_PAREN"), "{rule}: {v:?}");
         }
 
         // Malformed CYCLE emits only one block_unbounded_dml violation (deduped).

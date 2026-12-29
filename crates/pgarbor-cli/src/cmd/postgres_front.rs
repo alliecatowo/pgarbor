@@ -13,7 +13,7 @@
 //!   reload while `SIGTERM` / `SIGINT` perform graceful shutdown.
 //! * Emits PostgreSQL-compatible startup log lines including
 //!   `database system is ready to accept connections`.
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
@@ -26,52 +26,29 @@ pub const READY_LOG_LINE: &str = "database system is ready to accept connections
 /// Default Docker init-scripts directory.
 pub const DEFAULT_INITDB_D: &str = "/docker-entrypoint-initdb.d";
 
-static FRONT_SHUTDOWN: AtomicBool = AtomicBool::new(false);
-static FRONT_RELOAD: AtomicBool = AtomicBool::new(false);
-static FRONT_LAST_SIG: AtomicI32 = AtomicI32::new(0);
-
-#[cfg(unix)]
-extern "C" fn on_front_signal(sig: i32) {
-    FRONT_LAST_SIG.store(sig, Ordering::SeqCst);
-    if sig == crate::signals::SIGHUP {
-        FRONT_RELOAD.store(true, Ordering::SeqCst);
-    } else {
-        FRONT_SHUTDOWN.store(true, Ordering::SeqCst);
-    }
-}
-
 /// Install `SIGHUP` (live reload) and `SIGINT`/`SIGTERM` (graceful shutdown) handlers.
 pub fn install_front_signals() -> std::io::Result<()> {
-    FRONT_SHUTDOWN.store(false, Ordering::SeqCst);
-    FRONT_RELOAD.store(false, Ordering::SeqCst);
-    FRONT_LAST_SIG.store(0, Ordering::SeqCst);
-    #[cfg(unix)]
-    {
-        for sig in [crate::signals::SIGHUP, crate::signals::SIGINT, crate::signals::SIGTERM] {
-            crate::signals::install_handler(sig, on_front_signal)?;
-        }
-    }
-    Ok(())
+    crate::signals::install_front_handlers()
 }
 
 /// True when `SIGTERM` or `SIGINT` was received.
 pub fn shutdown_requested() -> bool {
-    FRONT_SHUTDOWN.load(Ordering::SeqCst)
+    crate::signals::front_shutdown_requested()
 }
 
 /// Atomically consume a pending `SIGHUP` reload request.
 pub fn take_reload_request() -> bool {
-    FRONT_RELOAD.swap(false, Ordering::SeqCst)
+    crate::signals::take_front_reload_request()
 }
 
 /// Trigger a live reload request (for tests / programmatic callers).
 pub fn request_reload() {
-    FRONT_RELOAD.store(true, Ordering::SeqCst);
+    crate::signals::request_front_reload();
 }
 
 /// Trigger a shutdown request (for tests / programmatic callers).
 pub fn request_shutdown() {
-    FRONT_SHUTDOWN.store(true, Ordering::SeqCst);
+    crate::signals::request_front_shutdown();
 }
 
 /// Parsed `postgres` front-end action.

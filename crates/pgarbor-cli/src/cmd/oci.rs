@@ -189,12 +189,23 @@ impl Drop for PrivateTempDir { fn drop(&mut self) { let _ = fs::remove_dir_all(&
 
 #[cfg(unix)]
 fn set_private_mode(path: &Path) -> CliResult<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    let meta = fs::symlink_metadata(path).map_err(|e| CliError::io("inspect temp database permissions", &e))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(CliError::refused(format!("temporary database path \"{}\" is not a regular file", path.display())));
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+    let not_regular = || CliError::refused(format!("temporary database path \"{}\" is not a regular file", path.display()));
+    let is_symlink_err = |e: &std::io::Error| match e.raw_os_error() {
+        Some(libc::ELOOP) => true,
+        #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
+        Some(libc::EMLINK) => true,
+        _ => false,
+    };
+    let file = match fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+        Ok(f) => f,
+        Err(e) if is_symlink_err(&e) => return Err(not_regular()),
+        Err(e) => return Err(CliError::io("open temp database to set permissions", &e)),
+    };
+    if !file.metadata().map_err(|e| CliError::io("inspect temp database permissions", &e))?.is_file() {
+        return Err(not_regular());
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| CliError::io("set private permissions on temp database", &e))
+    file.set_permissions(fs::Permissions::from_mode(0o600)).map_err(|e| CliError::io("set private permissions on temp database", &e))
 }
 #[cfg(windows)]
 fn set_private_mode(path: &Path) -> CliResult<()> {
@@ -628,6 +639,23 @@ mod tests {
         assert!(resolve_oci_auth_from(lk(&[("PGARBOR_OCI_PASSWORD", "p")])).is_err());
         assert!(resolve_oci_auth_from(lk(&[("PGARBOR_OCI_TOKEN", "t"), ("PGARBOR_OCI_USERNAME", "u"), ("PGARBOR_OCI_PASSWORD", "p")])).is_err());
         assert!(resolve_oci_auth_from(|_| Err(CliError::refused("non-utf8"))).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_private_mode_sets_0600_and_refuses_symlink() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("td");
+        let file = dir.path().join("tmp.pga");
+        fs::write(&file, b"data").expect("write");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+        set_private_mode(&file).expect("set_private_mode");
+        let mode = fs::symlink_metadata(&file).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let link = dir.path().join("link.pga");
+        std::os::unix::fs::symlink(&file, &link).expect("symlink");
+        assert!(set_private_mode(&link).is_err(), "symlink must be refused via O_NOFOLLOW");
+        assert!(set_private_mode(dir.path()).is_err(), "directory must be refused");
     }
 
     #[test]
