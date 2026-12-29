@@ -62,7 +62,7 @@ use crate::runtime::{Executor, Runtime};
 /// CREATE TABLE (module docs). The catalog queues `CreateSequenceState` for serial/identity
 /// sequences; any created sequence without one gets it added here so its state always exists.
 pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResult> {
-    let parallel = parallel_create_table(cx, spec);
+    let parallel = parallel_create_table(cx, spec)?;
     with_parallel_ddl(cx, parallel, |cx| create_table(cx, spec))
 }
 

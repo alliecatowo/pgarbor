@@ -134,6 +134,10 @@ pub fn on_commit(cx: &mut ExecContext) -> Result<()> {
                 snap.foreign_keys_referencing(a.oid)
                     .into_iter()
                     .all(|fk| snap.relation(fk.table).is_some_and(|r| r.namespace == temp))
+                    && snap
+                        .inheritance_tree(a.oid)
+                        .into_iter()
+                        .all(|child| snap.relation(child).is_some_and(|r| r.namespace == temp))
             });
         let (_, outcome) = with_parallel_ddl(cx, parallel, |cx| run_ddl(cx, |ddl| ddl.drop_quietly(&dropped)))?;
         run_followups(cx, &outcome.follow_ups, None, &[])?;

@@ -18,7 +18,9 @@
 //!    writes (implicit txn) or becomes failed (explicit txn).
 use pgarbor_catalog::row_versions::RowVersion;
 use pgarbor_catalog::{CatalogData, CatalogSnapshot, CatalogTxn, DdlOutcome, FollowUp, ObjectAddress};
-use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateCompositeSpec, CreateEnumSpec, CreateTableSpec};
+use pgarbor_catalog::ddl::spec::{
+    ColumnSpec, ConstraintSpecKind, CreateCompositeSpec, CreateEnumSpec, CreateTableSpec, SELF_REL,
+};
 use pgarbor_catalog::model::{ObjClass, ObjKind, RelKind};
 use pgarbor_catalog::snapshot::UserTypeRef;
 use std::ops::Bound;
@@ -92,6 +94,16 @@ pub(crate) fn own_relation(cx: &ExecContext, relation: Oid) -> Result<bool> {
     Ok(cx.txn.committed_get(&key)?.is_none() && cx.txn.get(&key)?.is_some())
 }
 
+/// Whether the relation was created by this transaction or lives in this session's temp schema.
+fn own_or_own_temp_relation(cx: &ExecContext, relation: Oid) -> Result<bool> {
+    if own_relation(cx, relation)? {
+        return Ok(true);
+    }
+    Ok(cx.se.env.existing_temp_namespace().is_some_and(|temp| {
+        cx.se.env.snapshot().relation(relation).is_some_and(|r| r.namespace == temp)
+    }))
+}
+
 /// Which statements run as parallel DDL. An event trigger runs user commands within the statement,
 /// which would run as parallel DDL too.
 pub(crate) fn parallel_allowed(cx: &ExecContext) -> bool {
@@ -123,14 +135,36 @@ fn free_constraint(c: &ConstraintSpecKind) -> bool {
     }
 }
 
-/// A plain `CREATE TABLE` writes only objects it creates.
-pub(crate) fn parallel_create_table(cx: &ExecContext, spec: &CreateTableSpec) -> bool {
-    parallel_allowed(cx)
-        && spec.kind == RelKind::Table
-        && spec.inherits.is_empty()
-        && spec.extra.partition_of.is_none()
-        && spec.columns.iter().all(|c| free_column(cx, c))
-        && spec.constraints.iter().all(|c| free_constraint(&c.kind))
+/// A plain `CREATE TABLE` writes only objects it creates (or FKs/INHERITS tied solely to
+/// this transaction's own or this session's temporary relations).
+pub(crate) fn parallel_create_table(cx: &ExecContext, spec: &CreateTableSpec) -> Result<bool> {
+    if !parallel_allowed(cx)
+        || spec.kind != RelKind::Table
+        || spec.extra.partition_of.is_some()
+        || !spec.columns.iter().all(|c| free_column(cx, c))
+    {
+        return Ok(false);
+    }
+    for &parent in &spec.inherits {
+        if !own_or_own_temp_relation(cx, parent)? {
+            return Ok(false);
+        }
+    }
+    for c in &spec.constraints {
+        match &c.kind {
+            ConstraintSpecKind::ForeignKey { ref_table, .. } => {
+                if *ref_table != SELF_REL && !own_or_own_temp_relation(cx, *ref_table)? {
+                    return Ok(false);
+                }
+            }
+            other => {
+                if !free_constraint(other) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Whether `name` clashes with an existing auto-generated array type, which `moveArrayTypeName`
@@ -433,10 +467,33 @@ mod tests {
             inherits: Vec::new(),
             extra: Default::default(),
         };
-        assert!(parallel_create_table(&cx, &plain));
-        let mut drop_on_commit = plain;
+        assert!(parallel_create_table(&cx, &plain)?);
+        let mut drop_on_commit = plain.clone();
         drop_on_commit.extra.on_commit = pgarbor_catalog::ddl::spec::OnCommitAction::Drop;
-        assert!(parallel_create_table(&cx, &drop_on_commit));
+        assert!(parallel_create_table(&cx, &drop_on_commit)?);
+
+        let fk = |ref_table: Oid| {
+            pgarbor_catalog::ddl::spec::ConstraintSpec::new(ConstraintSpecKind::ForeignKey {
+                columns: vec!["a".to_string()],
+                ref_table,
+                ref_columns: vec!["a".to_string()],
+                on_update: pgarbor_catalog::model::FkAction::NoAction,
+                on_delete: pgarbor_catalog::model::FkAction::NoAction,
+                match_type: pgarbor_catalog::model::FkMatch::Simple,
+                delete_set_columns: Vec::new(),
+            })
+        };
+        let mut self_fk = plain.clone();
+        self_fk.constraints.push(fk(SELF_REL));
+        assert!(parallel_create_table(&cx, &self_fk)?);
+
+        let mut ext_fk = plain.clone();
+        ext_fk.constraints.push(fk(pgarbor_common::FIRST_NORMAL_OID + 99));
+        assert!(!parallel_create_table(&cx, &ext_fk)?);
+
+        let mut ext_inherit = plain;
+        ext_inherit.inherits.push(pgarbor_common::FIRST_NORMAL_OID + 99);
+        assert!(!parallel_create_table(&cx, &ext_inherit)?);
         Ok(())
     }
 }
