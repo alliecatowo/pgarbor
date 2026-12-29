@@ -13,6 +13,10 @@ These targets work immediately using the built-in `GITHUB_TOKEN` (`packages: wri
 
 The scoped Node package targets Linux x64. The WASM package ships an ES module with TypeScript declarations and a WebAssembly binary. The workflow installs the packed tarballs in a fresh directory, checks the PostgreSQL notice and runs SQL through both clients before publishing the same archives. Prereleases use the `next` dist-tag. To publish only these packages without replacing an existing container tag, run `mise exec -- gh workflow run publish.yml -f publish_github_npm=true -f dry_run=false`.
 
+### Verify the published GitHub packages
+
+Run `mise exec -- gh workflow run publish.yml --ref main -f verify_github_npm=true` to check the exact version in `packaging/VERSION` without publishing. This job also runs after a live GitHub npm publish. It downloads both archives with a fresh cache and read-only package access, removes the token from the environment, compares the notices and runs both clients in a temporary project. A pass confirms access from this repository. Other repositories may need separate package access.
+
 ### Dry-run GHCR + GitHub Packages npm (no pushes)
 
 ```sh

@@ -14,6 +14,10 @@ on:
         description: Stage and publish @alliecatowo/pgarbor and @alliecatowo/pgarbor-wasm to GitHub Packages npm
         type: boolean
         default: false
+      verify_github_npm:
+        description: Download and test the existing GitHub npm release without publishing
+        type: boolean
+        default: false
       publish_pypi:
         description: Build wheel and publish to PyPI via OIDC Trusted Publishing
         type: boolean
@@ -253,6 +257,32 @@ jobs:
             if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
             npm --userconfig "$npmrc" publish "$pkg" "${args[@]}"
           done
+
+  verify-github-npm:
+    needs: [validate, github-npm]
+    if: >-
+      !cancelled() && needs.validate.result == 'success' &&
+      ((needs.github-npm.result == 'success' && needs.validate.outputs.dry_run == 'false') ||
+       (needs.github-npm.result == 'skipped' && inputs.verify_github_npm))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: node
+          cache: false
+      - name: Fetch both published packages and run SQL outside the checkout
+        env:
+          NODE_AUTH_TOKEN: ${{ github.token }}
+          MISE_AUTO_INSTALL: "false"
+        run: packaging/verify-github-npm.sh --registry
 
   pypi:
     needs: validate
