@@ -7,7 +7,7 @@
 //! - `indexmaxkeys`: `32`
 //! - `namedatalen`: `64`
 //! - `float8byval`: `1`
-//! - `abi_extra`: `"PostgreSQL"` (NUL-padded to 32 bytes)
+//! - `abi_extra`: `"PGArbor-18-IPC"` (NUL-padded to 32 bytes)
 
 use pgarbor_common::{PgError, Result, SqlState};
 
@@ -17,7 +17,7 @@ pub const PG_MAGIC_FUNCMAXARGS: i32 = 100;
 pub const PG_MAGIC_INDEXMAXKEYS: i32 = 32;
 pub const PG_MAGIC_NAMEDATALEN: i32 = 64;
 pub const PG_MAGIC_FLOAT8BYVAL: i32 = 1;
-pub const PG_MAGIC_ABI_EXTRA: &str = "PostgreSQL";
+pub const PG_MAGIC_ABI_EXTRA: &str = "PGArbor-18-IPC";
 pub const PG_MAGIC_ABI_EXTRA_LEN: usize = 32;
 
 const MISSING_MAGIC_HINT: &str = "Extension libraries are required to use the PG_MODULE_MAGIC macro.";
@@ -291,7 +291,7 @@ mod tests {
         assert_eq!(encoded.len(), PG_MAGIC_STRUCT_LEN);
         let decoded = validate_magic_bytes("$libdir/demo.so", Some(&encoded))?;
         assert_eq!(decoded, expected);
-        assert_eq!(decoded.abi_extra_str(), Some("PostgreSQL"));
+        assert_eq!(decoded.abi_extra_str(), Some("PGArbor-18-IPC"));
         Ok(())
     }
 
@@ -378,7 +378,7 @@ mod tests {
         assert_eq!(err.message, "incompatible library \"abi.so\": ABI mismatch");
         assert_eq!(
             err.detail.as_deref(),
-            Some("Server expects ABI \"PostgreSQL\", library has \"ForkedPG\".")
+            Some("Server expects ABI \"PGArbor-18-IPC\", library has \"ForkedPG\".")
         );
     }
 

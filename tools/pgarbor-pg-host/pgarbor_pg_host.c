@@ -151,6 +151,7 @@ static bool sb_reserve(StrBuf *sb, size_t extra) {
         }
         next *= 2;
     }
+    bool first_alloc = (sb->data == NULL);
     char *grown = (char *)realloc(sb->data, next);
     if (grown == NULL) {
         sb->oom = true;
@@ -158,6 +159,9 @@ static bool sb_reserve(StrBuf *sb, size_t extra) {
     }
     sb->data = grown;
     sb->cap = next;
+    if (first_alloc) {
+        sb->data[sb->len] = '\0';
+    }
     return true;
 }
 
@@ -386,6 +390,7 @@ static char *jp_parse_raw_string(JsonParser *p) {
                 sb_free(&sb);
                 return NULL;
             }
+            sb.data[sb.len] = '\0';
             return sb.data;
         }
         if (c < 0x20) {
@@ -439,6 +444,10 @@ static char *jp_parse_raw_string(JsonParser *p) {
                         }
                         cp = 0x10000u + (((hi - 0xD800u) << 10) | (lo - 0xDC00u));
                     } else if (hi >= 0xDC00u && hi <= 0xDFFFu) {
+                        sb_free(&sb);
+                        return NULL;
+                    }
+                    if (cp == 0) {
                         sb_free(&sb);
                         return NULL;
                     }
@@ -1065,6 +1074,160 @@ static char *expand_libdir(const char *path, const char *libdir) {
     return xstrdup(path);
 }
 
+static void format_pg_version(int32_t version, char *buf, size_t buf_size) {
+    if (version >= 100000) {
+        int32_t major = version / 10000;
+        int32_t minor = version % 10000;
+        if (minor == 0) {
+            snprintf(buf, buf_size, "%" PRId32, major);
+        } else {
+            snprintf(buf, buf_size, "%" PRId32 ".%" PRId32, major, minor);
+        }
+    } else if (version >= 100) {
+        int32_t major = version / 100;
+        int32_t minor = version % 100;
+        if (minor == 0) {
+            snprintf(buf, buf_size, "%" PRId32, major);
+        } else {
+            snprintf(buf, buf_size, "%" PRId32 ".%" PRId32, major, minor);
+        }
+    } else {
+        snprintf(buf, buf_size, "%" PRId32, version);
+    }
+}
+
+static bool send_magic_error(
+    uint64_t frame_id,
+    const char *path,
+    const char *reason,
+    const char *detail_fmt,
+    ...
+) {
+    StrBuf msg;
+    sb_init(&msg);
+    sb_push_fmt(&msg, "incompatible library \"%s\": %s", path, reason);
+    StrBuf detail;
+    sb_init(&detail);
+    va_list ap;
+    va_start(ap, detail_fmt);
+    int needed = vsnprintf(NULL, 0, detail_fmt, ap);
+    va_end(ap);
+    if (needed >= 0 && sb_reserve(&detail, (size_t)needed)) {
+        va_start(ap, detail_fmt);
+        vsnprintf(detail.data + detail.len, (size_t)needed + 1, detail_fmt, ap);
+        va_end(ap);
+        detail.len += (size_t)needed;
+    }
+    bool ok = send_error(
+        frame_id,
+        "XX000",
+        msg.data != NULL ? msg.data : reason,
+        detail.data,
+        NULL
+    );
+    sb_free(&msg);
+    sb_free(&detail);
+    return ok;
+}
+
+static bool validate_magic_before_init(
+    uint64_t frame_id,
+    const char *path,
+    const Pg_magic_struct *magic,
+    Pg_magic_struct *out_saved,
+    bool *out_sent_ok
+) {
+    int32_t magic_len = 0;
+    memcpy(&magic_len, magic, sizeof(magic_len));
+    if (magic_len != (int32_t)sizeof(Pg_magic_struct)) {
+        *out_sent_ok = send_magic_error(
+            frame_id,
+            path,
+            "magic block mismatch",
+            "Magic block has length %" PRId32 ", expected %zu.",
+            magic_len,
+            sizeof(Pg_magic_struct)
+        );
+        return false;
+    }
+    Pg_magic_struct saved;
+    memcpy(&saved, magic, sizeof(saved));
+    if (saved.version != PG_VERSION_NUM) {
+        char server_ver[32];
+        char lib_ver[32];
+        format_pg_version(PG_VERSION_NUM, server_ver, sizeof(server_ver));
+        format_pg_version(saved.version, lib_ver, sizeof(lib_ver));
+        *out_sent_ok = send_magic_error(
+            frame_id,
+            path,
+            "version mismatch",
+            "Server is version %s, library is version %s.",
+            server_ver,
+            lib_ver
+        );
+        return false;
+    }
+    if (saved.funcmaxargs != FUNC_MAX_ARGS) {
+        *out_sent_ok = send_magic_error(
+            frame_id,
+            path,
+            "magic block mismatch",
+            "Server has FUNC_MAX_ARGS = %d, library has %" PRId32 ".",
+            FUNC_MAX_ARGS,
+            saved.funcmaxargs
+        );
+        return false;
+    }
+    if (saved.indexmaxkeys != INDEX_MAX_KEYS) {
+        *out_sent_ok = send_magic_error(
+            frame_id,
+            path,
+            "magic block mismatch",
+            "Server has INDEX_MAX_KEYS = %d, library has %" PRId32 ".",
+            INDEX_MAX_KEYS,
+            saved.indexmaxkeys
+        );
+        return false;
+    }
+    if (saved.namedatalen != NAMEDATALEN) {
+        *out_sent_ok = send_magic_error(
+            frame_id,
+            path,
+            "magic block mismatch",
+            "Server has NAMEDATALEN = %d, library has %" PRId32 ".",
+            NAMEDATALEN,
+            saved.namedatalen
+        );
+        return false;
+    }
+    if (saved.float8byval != FLOAT8PASSBYVAL) {
+        *out_sent_ok = send_magic_error(
+            frame_id,
+            path,
+            "magic block mismatch",
+            "Server has FLOAT8PASSBYVAL = true, library has %s.",
+            saved.float8byval != 0 ? "true" : "false"
+        );
+        return false;
+    }
+    char abi[PG_MAGIC_ABI_EXTRA_LEN + 1];
+    memcpy(abi, saved.abi_extra, PG_MAGIC_ABI_EXTRA_LEN);
+    abi[PG_MAGIC_ABI_EXTRA_LEN] = '\0';
+    if (strcmp(abi, PG_ABI_EXTRA) != 0) {
+        *out_sent_ok = send_magic_error(
+            frame_id,
+            path,
+            "ABI mismatch",
+            "Server expects ABI \"%s\", library has \"%s\".",
+            PG_ABI_EXTRA,
+            abi
+        );
+        return false;
+    }
+    *out_saved = saved;
+    return true;
+}
+
 static bool handle_load(uint64_t frame_id, const JsonVal *req) {
     const char *path = json_get_str(req, "path");
     const char *libdir = json_get_str(req, "libdir");
@@ -1072,14 +1235,20 @@ static bool handle_load(uint64_t frame_id, const JsonVal *req) {
         return send_error(frame_id, "22023", "missing library path in load request", NULL, NULL);
     }
 
-    LoadedLib *existing = find_lib(path);
-    if (existing != NULL) {
-        return send_loaded(frame_id, path, &existing->magic);
+    char *expanded = expand_libdir(path, libdir);
+    if (expanded == NULL) {
+        return send_error(frame_id, "53200", "out of memory", NULL, NULL);
+    }
+    char *canonical = realpath(expanded, NULL);
+    char *resolved = canonical != NULL ? canonical : expanded;
+    if (canonical != NULL) {
+        free(expanded);
     }
 
-    char *resolved = expand_libdir(path, libdir);
-    if (resolved == NULL) {
-        return send_error(frame_id, "53200", "out of memory", NULL, NULL);
+    LoadedLib *existing = find_lib(resolved);
+    if (existing != NULL) {
+        free(resolved);
+        return send_loaded(frame_id, path, &existing->magic);
     }
 
     dlerror();
@@ -1129,8 +1298,14 @@ static bool handle_load(uint64_t frame_id, const JsonVal *req) {
         return send_error(frame_id, "XX000", "Pg_magic_func returned NULL", NULL, NULL);
     }
 
-    /* Snapshot the magic struct before invoking _PG_init. */
-    Pg_magic_struct saved_magic = *magic;
+    /* Validate magic length and every ABI field BEFORE invoking _PG_init. */
+    Pg_magic_struct saved_magic;
+    bool sent_ok = false;
+    if (!validate_magic_before_init(frame_id, path, magic, &saved_magic, &sent_ok)) {
+        dlclose(handle);
+        free(resolved);
+        return sent_ok;
+    }
 
     /* Run _PG_init once if exported. */
     dlerror();
