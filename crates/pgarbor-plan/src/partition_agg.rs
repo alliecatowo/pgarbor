@@ -278,10 +278,10 @@ pub(crate) fn estimate_full_parallel_append(
 }
 
 /// Rewrite a native `Partial HashAggregate` over a partitioned `Append` (inside `Gather Merge`)
-/// into per-partition `Finalize GroupAggregate -> Gather Merge -> Partial HashAggregate -> [Append]`
+/// into per-partition `Finalize GroupAggregate -> Gather Merge -> Sort -> Partial HashAggregate -> [Append]`
 /// wrapped in `Append` when `group_keys` matches level 1 (but not all sub-partition levels) and
 /// `parallel_setup_cost == 0` (PG 18.7 `partition_aggregate:1207`). Keeping `Partial HashAggregate`
-/// directly below `Gather Merge` lets `setrefs.rs` restore `Finalize`'s keys/aggs and `gather.merge`;
+/// directly below `Sort` / `Gather Merge` lets `setrefs.rs` restore `Finalize`'s keys/aggs and `gather.merge`;
 /// `parallel::push_partial_agg_into_append` then pushes `Partial HashAggregate` below `Append`
 /// (covering `1207` sub-partitions as well as `1281`, `1387`, and `1424`).
 pub(crate) fn split_partial(
@@ -425,9 +425,32 @@ pub(crate) fn split_partial(
             memory: st.ctx.options.work_mem,
         });
         let gm_total = gm_cost.total + p.setup_cost + p.tuple_cost * total_groups;
+        let gather_input = if !merge.is_empty() {
+            let mut sort_node = st.new_node(
+                NodeKind::Sort(Box::new(SortNode {
+                    input: branch_partial,
+                    keys: merge.to_vec(),
+                    limit: None,
+                    presorted: 0,
+                })),
+                partial.out.clone(),
+            );
+            sort_node.vars = partial.vars.clone();
+            sort_node.ordering = merge.to_vec();
+            sort_node.level = partial.level;
+            sort_node.est = Estimate {
+                startup_cost: gm_cost.startup,
+                total_cost: gm_cost.total,
+                rows: p_est.rows,
+                width,
+            };
+            sort_node
+        } else {
+            branch_partial
+        };
         let mut gathered = st.new_node(
             NodeKind::Gather(Box::new(crate::plan::GatherNode {
-                input: branch_partial,
+                input: gather_input,
                 workers,
                 single_copy: false,
                 merge: merge.to_vec(),

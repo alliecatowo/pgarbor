@@ -985,8 +985,12 @@ fn aclitem_in(ctx: &IoCtx, s: &str) -> Result<Datum> {
 
     acl_require_role(ctx, &grantee)?;
 
-    // Grantor. PG defaults a missing grantor to the bootstrap superuser with a WARNING; that name is
-    // not known to this crate, so the input stays unimplemented rather than guessing it.
+    // Grantor. PG 18.7 (`src/backend/utils/adt/acl.c:404-412`) defaults a missing grantor to
+    // `BOOTSTRAP_SUPERUSERID` (10) AND emits `WARNING` `01007` (`ERRCODE_INVALID_GRANTOR`,
+    // "defaulting grantor to user ID 10"). `IoCtx` / `pg_io::input` returns `Result<Datum>` with
+    // no `SessionContext::notice` warning channel (per `contracts/crates/pgarbor-types.md`), so
+    // this stays 0A000 rather than silently dropping PG's warning pending an `IoCtx` contract
+    // amendment.
     let after_privs = skip_space(b, i);
     if after_privs >= b.len() {
         return Err(PgError::unimplemented(

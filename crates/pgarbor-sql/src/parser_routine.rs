@@ -439,11 +439,11 @@ pub(super) fn set_clause(cx: &mut Cx<'_>) -> Result<RoutineSetting> {
 /// gram.y `zone_value` `ConstInterval` forms: `INTERVAL (p) 's'` or `INTERVAL 's' [HOUR [TO MINUTE]]`.
 fn timezone_interval(cx: &mut Cx<'_>) -> Result<String> {
     use pgarbor_types::context::{IoConfig, IoCtx};
-    use pgarbor_types::datetime::interval_fields as ivf;
+    use pgarbor_types::datetime::{interval_fields as ivf, MAX_INTERVAL_PRECISION};
     use pgarbor_types::registry::BuiltinTypeEnv;
     use pgarbor_types::{Datum, TypeId};
 
-    let precision_typmod = if cx.token(&Token::LParen) {
+    let precision = if cx.token(&Token::LParen) {
         let num = cx.peek();
         let Token::Number(digits, _) = &num.token else {
             return Err(cx.fail_at(&num));
@@ -451,13 +451,19 @@ fn timezone_interval(cx: &mut Cx<'_>) -> Result<String> {
         let p: i32 = digits.parse().map_err(|_| cx.fail_at(&num))?;
         cx.p.next_token();
         cx.expect_token(&Token::RParen)?;
-        Some((ivf::FULL_RANGE << 16) | p.clamp(0, i16::MAX as i32))
+        Some(p)
     } else {
         None
     };
     let text = cx.string_const().ok_or_else(|| cx.fail_here())?;
-    let typmod = if let Some(tm) = precision_typmod {
-        tm
+    let typmod = if let Some(p) = precision {
+        if !(0..=MAX_INTERVAL_PRECISION).contains(&p) {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("interval({p}) precision must be between 0 and {MAX_INTERVAL_PRECISION}"),
+            ));
+        }
+        (ivf::FULL_RANGE << 16) | p
     } else {
         let opt_span = cx.peek().span;
         if cx.word("HOUR") {
@@ -760,5 +766,8 @@ mod tests {
         let err = parse_set("SET TIME ZONE INTERVAL '1:00' HOUR TO SECOND").unwrap_err();
         assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
         assert_eq!(err.message, "time zone interval must be HOUR or HOUR TO MINUTE");
+        let err = parse_set("SET TIME ZONE INTERVAL(40000) '01:00'").unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(err.message, "interval(40000) precision must be between 0 and 6");
     }
 }

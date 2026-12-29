@@ -527,6 +527,16 @@ pub fn alter_system_in_db(db: &Database, auto_conf_path: Option<&Path>, op: Alte
     Ok(())
 }
 
+/// Apply `wal_sync_method` from the currently loaded `auto_conf` entries to the live engine.
+pub(crate) fn apply_wal_sync_method_from_conf(db: &Database) -> Result<()> {
+    let entries = db.inner.server.current().entries;
+    if let Some((_, value)) = entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("wal_sync_method")) {
+        let decision = pgarbor_core::durability::validate_wal_sync_method(value)?;
+        db.inner.engine.set_wal_sync_method(decision.method);
+    }
+    Ok(())
+}
+
 /// Trigger a live configuration reload on `db` (equivalent to `SELECT pg_reload_conf()` / `SIGHUP`).
 /// When `auto_conf_path` is supplied and exists, its entries are synced into the database's stored
 /// `auto_conf` before reloading sessions.
@@ -543,9 +553,11 @@ pub fn reload_database_config(
             })?;
         }
     db.inner.server.load(&db.inner.engine)?;
+    apply_wal_sync_method_from_conf(db)?;
     if let Some(autovacuum) = &db.autovacuum {
         autovacuum.reloaded();
     }
+    db.run_reload_hooks()?;
     db.inner.conf_load_time_us.store(crate::ctx_build::now_pg_us()?, Ordering::Relaxed);
     Ok(())
 }
@@ -595,5 +607,36 @@ mod tests {
         let eff = state.effective();
         assert!(eff.iter().any(|(k, v)| k == "max_connections" && v == "100"));
         assert!(eff.iter().any(|(k, v)| k == "statement_timeout" && v == "5s"));
+    }
+
+    #[test]
+    fn alter_system_wal_sync_method_reloads_live() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use pgarbor_storage::WalSyncMethod;
+
+        let db = Database::in_memory().expect("in_memory db");
+        assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fdatasync);
+
+        let hooks = Arc::new(AtomicUsize::new(0));
+        let hooks_cb = Arc::clone(&hooks);
+        db.on_config_reload(move || {
+            hooks_cb.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+
+        let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");
+        s.simple_query("ALTER SYSTEM SET wal_sync_method = 'fsync_writethrough'").expect("alter system");
+        s.simple_query("SELECT pg_reload_conf()").expect("pg_reload_conf");
+        assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::FsyncWritethrough);
+        assert_eq!(hooks.load(Ordering::Relaxed), 1);
+
+        s.simple_query("ALTER SYSTEM SET wal_sync_method = 'fsync'").expect("alter system fsync");
+        #[cfg(not(target_arch = "wasm32"))]
+        reload_database_config(&db, None).expect("reload_database_config");
+        #[cfg(target_arch = "wasm32")]
+        reload_database_config(&db).expect("reload_database_config");
+        assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+        assert_eq!(hooks.load(Ordering::Relaxed), 2);
     }
 }

@@ -316,8 +316,7 @@ pub(super) fn bind_qualified_star(
             let q = b.qual(name)?;
             if let Some(cat) = q.catalog.as_deref()
                 && cat != b.ctx.session.database.as_str() {
-                    let full = format!("{}.{}.{}", cat, q.schema.as_deref().unwrap_or(""), q.name);
-                    return Err(diag::cross_database(&full, pos));
+                    return Err(diag::cross_database(&format!("{cat}.{}.*", q.display()), pos));
                 }
             match q.schema.clone() {
                 None => {
@@ -663,5 +662,38 @@ mod tests {
         let col = BoundExpr::column(0, 1, 1, TypeId::INT4);
         assert_eq!(origin_of(&b, &col).unwrap(), Some(ColumnOrigin { table: 16400, attnum: 2 }));
         assert_eq!(origin_of(&b, &BoundExpr::bool_const(true)).unwrap(), None);
+    }
+
+    #[test]
+    fn row_qualified_star_cross_database_includes_star() {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let ctx = crate::binder::BindContext {
+            env: &env,
+            session: crate::binder::BindSession { database: "postgres".to_string() },
+            io_config: pgarbor_types::context::IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let stmt = crate::parse_one("SELECT row(otherdb.s.t.*)").expect("parses");
+        let err = crate::bind(&stmt, &ctx).expect_err("must reject cross-database reference");
+        assert_eq!(err.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
+        assert_eq!(err.message, "cross-database references are not implemented: otherdb.s.t.*");
+    }
+
+    #[test]
+    fn qualified_star_allows_same_database_three_part_name() {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let ctx = crate::binder::BindContext {
+            env: &env,
+            session: crate::binder::BindSession { database: "postgres".to_string() },
+            io_config: pgarbor_types::context::IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let stmt = crate::parse_one("SELECT postgres.pg_catalog.pg_class.* FROM pg_catalog.pg_class")
+            .expect("parses");
+        assert!(crate::bind(&stmt, &ctx).is_ok(), "same-database 3-part star must succeed");
     }
 }

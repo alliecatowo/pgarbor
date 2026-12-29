@@ -29,16 +29,20 @@ pub enum GroupCommitOutcome {
     NeedsCheckpoint,
 }
 
-struct PendingFrame {
-    commit_seq: CommitSeq,
-    frame_bytes: Vec<u8>,
+struct PendingWaiter {
     done: Mutex<Option<Result<GroupCommitOutcome>>>,
     cv: Condvar,
 }
 
+struct QueuedFrame {
+    commit_seq: CommitSeq,
+    frame_bytes: Vec<u8>,
+    waiter: Arc<PendingWaiter>,
+}
+
 pub(crate) struct GroupState {
     leader_active: bool,
-    queue: VecDeque<Arc<PendingFrame>>,
+    queue: VecDeque<QueuedFrame>,
 }
 
 /// Leader/follower WAL group commit coordinator attached to `ContainerInner` when `PGAWAL02` is active.
@@ -106,15 +110,18 @@ impl WalGroupCommit {
         on_poison: &dyn Fn(String),
         poison_err: &dyn Fn(&str) -> PgError,
     ) -> Result<GroupCommitOutcome> {
-        let entry = Arc::new(PendingFrame {
-            commit_seq,
-            frame_bytes,
+        let waiter = Arc::new(PendingWaiter {
             done: Mutex::new(None),
             cv: Condvar::new(),
         });
+        let entry = Arc::clone(&waiter);
         let is_leader = {
             let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
-            st.queue.push_back(Arc::clone(&entry));
+            st.queue.push_back(QueuedFrame {
+                commit_seq,
+                frame_bytes,
+                waiter,
+            });
             if st.leader_active {
                 false
             } else {
@@ -133,9 +140,23 @@ impl WalGroupCommit {
             });
         }
 
-        // Leader loop: drain up to 64 frames / 16 MiB per I/O cycle.
+        self.run_leader_loop(wal_mu, on_poison, poison_err);
+
+        let mut done = entry.done.lock().unwrap_or_else(|e| e.into_inner());
+        done.take().unwrap_or_else(|| {
+            Err(PgError::internal("WAL group commit leader exited without result"))
+        })
+    }
+
+    /// Leader loop: drain up to 64 frames / 16 MiB per I/O cycle until queue is empty.
+    fn run_leader_loop(
+        &self,
+        wal_mu: &Mutex<Option<WalBackend>>,
+        on_poison: &dyn Fn(String),
+        poison_err: &dyn Fn(&str) -> PgError,
+    ) {
         loop {
-            let drained: Vec<Arc<PendingFrame>> = {
+            let mut sorted: Vec<QueuedFrame> = {
                 let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
                 if st.queue.is_empty() {
                     st.leader_active = false;
@@ -159,15 +180,10 @@ impl WalGroupCommit {
                 batch
             };
 
-            let mut sorted = drained;
             sorted.sort_by_key(|p| p.commit_seq);
 
             // Hold `wal` only during the batch write + sync (never holding `wal_group_mu`).
             let mut wal_guard = wal_mu.lock().unwrap_or_else(|e| e.into_inner());
-            let mut encoded: Vec<(CommitSeq, Vec<u8>)> = sorted
-                .iter()
-                .map(|p| (p.commit_seq, p.frame_bytes.clone()))
-                .collect();
 
             match wal_guard.as_mut() {
                 Some(WalBackend::V2(ring)) => {
@@ -175,33 +191,65 @@ impl WalGroupCommit {
                         drop(wal_guard);
                         let err = poison_err(&reason);
                         for p in sorted {
-                            finish_entry(&p, Err(err.clone()));
+                            finish_entry(&p.waiter, Err(err.clone()));
                         }
                         self.drain_poisoned(&err);
                         break;
+                    }
+                    // Isolate stale/duplicate commit_seq frames cleanly so valid siblings proceed,
+                    // moving frame_bytes by ownership without cloning.
+                    let mut expected_seq = ring.last_commit_seq();
+                    let mut encoded: Vec<(CommitSeq, Vec<u8>)> = Vec::with_capacity(sorted.len());
+                    let mut valid_waiters: Vec<Arc<PendingWaiter>> = Vec::with_capacity(sorted.len());
+                    let mut rejected: Vec<(Arc<PendingWaiter>, PgError)> = Vec::new();
+                    for item in sorted {
+                        if item.commit_seq <= expected_seq {
+                            let err = PgError::internal(format!(
+                                "WAL commit_seq {} must be strictly greater than {}",
+                                item.commit_seq.0, expected_seq.0
+                            ));
+                            rejected.push((item.waiter, err));
+                        } else {
+                            expected_seq = item.commit_seq;
+                            encoded.push((item.commit_seq, item.frame_bytes));
+                            valid_waiters.push(item.waiter);
+                        }
+                    }
+                    if encoded.is_empty() {
+                        drop(wal_guard);
+                        for (waiter, err) in rejected {
+                            finish_entry(&waiter, Err(err));
+                        }
+                        continue;
                     }
                     match ring.append_encoded_batch(&mut encoded) {
                         Ok((accepted, RingAppendResult::Appended { last_seq, wake_checkpoint })) => {
                             self.publish_durable(last_seq);
                             drop(wal_guard);
-                            for (i, p) in sorted.into_iter().enumerate() {
+                            for (waiter, err) in rejected {
+                                finish_entry(&waiter, Err(err));
+                            }
+                            for (i, waiter) in valid_waiters.into_iter().enumerate() {
                                 if i < accepted {
                                     finish_entry(
-                                        &p,
+                                        &waiter,
                                         Ok(GroupCommitOutcome::Appended {
                                             durable_seq: last_seq,
                                             wake_checkpoint,
                                         }),
                                     );
                                 } else {
-                                    finish_entry(&p, Ok(GroupCommitOutcome::NeedsCheckpoint));
+                                    finish_entry(&waiter, Ok(GroupCommitOutcome::NeedsCheckpoint));
                                 }
                             }
                         }
                         Ok((_, RingAppendResult::NeedsCheckpoint)) => {
                             drop(wal_guard);
-                            for p in sorted {
-                                finish_entry(&p, Ok(GroupCommitOutcome::NeedsCheckpoint));
+                            for (waiter, err) in rejected {
+                                finish_entry(&waiter, Err(err));
+                            }
+                            for waiter in valid_waiters {
+                                finish_entry(&waiter, Ok(GroupCommitOutcome::NeedsCheckpoint));
                             }
                         }
                         Err(e) => {
@@ -214,14 +262,20 @@ impl WalGroupCommit {
                             if poisoned {
                                 on_poison(format!("WAL group commit failed: {reason}"));
                                 let err = poison_err(&reason);
-                                for p in sorted {
-                                    finish_entry(&p, Err(err.clone()));
+                                for (waiter, _) in rejected {
+                                    finish_entry(&waiter, Err(err.clone()));
+                                }
+                                for waiter in valid_waiters {
+                                    finish_entry(&waiter, Err(err.clone()));
                                 }
                                 self.drain_poisoned(&err);
                                 break;
                             }
-                            for p in sorted {
-                                finish_entry(&p, Err(e.clone()));
+                            for (waiter, err) in rejected {
+                                finish_entry(&waiter, Err(err));
+                            }
+                            for waiter in valid_waiters {
+                                finish_entry(&waiter, Err(e.clone()));
                             }
                         }
                     }
@@ -229,16 +283,11 @@ impl WalGroupCommit {
                 _ => {
                     drop(wal_guard);
                     for p in sorted {
-                        finish_entry(&p, Ok(GroupCommitOutcome::NeedsCheckpoint));
+                        finish_entry(&p.waiter, Ok(GroupCommitOutcome::NeedsCheckpoint));
                     }
                 }
             }
         }
-
-        let mut done = entry.done.lock().unwrap_or_else(|e| e.into_inner());
-        done.take().unwrap_or_else(|| {
-            Err(PgError::internal("WAL group commit leader exited without result"))
-        })
     }
 
     /// Submit one encoded frame through a container's `wal_group` + `wal`, poisoning both on I/O failure.
@@ -269,14 +318,148 @@ impl WalGroupCommit {
     fn drain_poisoned(&self, err: &PgError) {
         let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         while let Some(p) = st.queue.pop_front() {
-            finish_entry(&p, Err(err.clone()));
+            finish_entry(&p.waiter, Err(err.clone()));
         }
         st.leader_active = false;
     }
 }
 
-fn finish_entry(entry: &PendingFrame, res: Result<GroupCommitOutcome>) {
+fn finish_entry(entry: &PendingWaiter, res: Result<GroupCommitOutcome>) {
     let mut done = entry.done.lock().unwrap_or_else(|e| e.into_inner());
     *done = Some(res);
     entry.cv.notify_one();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::container::{Container, CreateOptions, SyncMode};
+    use crate::format::consts::{FEATURE_ROW_PLACEMENT, PageKind};
+    use crate::format::page::{Page, encode_page};
+    use crate::io::{MemVfs, OpenMode, Vfs};
+    use crate::wal::{encode_v2_commit_frame, read_valid_frames, wal_path_for, WalCommitFrame, WAL_V2_MIN_RING_BYTES};
+    use pgarbor_common::PageId;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn frame(seq: u64, pid: u64, fill: u8) -> Vec<u8> {
+        let page = encode_page(
+            4096,
+            &Page {
+                kind: PageKind::Leaf,
+                id: PageId(pid),
+                commit_seq: CommitSeq(seq),
+                payload: vec![fill; 128],
+            },
+        )
+        .unwrap();
+        let cf = WalCommitFrame {
+            commit_seq: CommitSeq(seq),
+            directory_root: PageId(pid),
+            page_count: pid,
+            feature_flags: FEATURE_ROW_PLACEMENT,
+            pages: vec![(PageId(pid), page)],
+        };
+        encode_v2_commit_frame(&cf, 4096, 1).unwrap()
+    }
+
+    fn enqueue(group: &WalGroupCommit, seq: u64, pid: u64, fill: u8) -> Arc<PendingWaiter> {
+        let waiter = Arc::new(PendingWaiter {
+            done: Mutex::new(None),
+            cv: Condvar::new(),
+        });
+        let mut st = group.lock_mu();
+        st.queue.push_back(QueuedFrame {
+            commit_seq: CommitSeq(seq),
+            frame_bytes: frame(seq, pid, fill),
+            waiter: Arc::clone(&waiter),
+        });
+        waiter
+    }
+
+    fn take_result(w: &PendingWaiter) -> Result<GroupCommitOutcome> {
+        w.done.lock().unwrap().take().expect("waiter must have result")
+    }
+
+    #[test]
+    fn group_commit_isolates_duplicate_and_stale_frames() {
+        let mem = Arc::new(MemVfs::new());
+        let db_path = Path::new("/grp_iso.pga");
+        let wal_path = wal_path_for(db_path);
+        let c = Container::create_with(
+            mem.clone(),
+            db_path,
+            &CreateOptions {
+                page_size: 4096,
+                sync: SyncMode::Full,
+                micro_wal: true,
+                wal_ring_bytes: WAL_V2_MIN_RING_BYTES,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sb = c.superblock();
+
+        // Advance ring to commit_seq 2 first.
+        let r0 = WalGroupCommit::submit_for_container(&c.inner, CommitSeq(2), frame(2, 1, 0x22)).unwrap();
+        assert_eq!(
+            r0,
+            GroupCommitOutcome::Appended {
+                durable_seq: CommitSeq(2),
+                wake_checkpoint: false,
+            }
+        );
+
+        // Enqueue out-of-order, stale (seq 2), duplicate (seq 3), and valid siblings (seq 3, 4)
+        // in one batch and drive the production leader loop deterministically.
+        let g = &c.inner.wal_group;
+        let w_valid4 = enqueue(g, 4, 3, 0x44);
+        let w_valid3 = enqueue(g, 3, 2, 0x33);
+        let w_stale2 = enqueue(g, 2, 1, 0xAA);
+        let w_dup3 = enqueue(g, 3, 2, 0xBB);
+        g.lock_mu().leader_active = true;
+        let path = c.inner.path.clone();
+        g.run_leader_loop(
+            &c.inner.wal,
+            &|reason| c.inner.poison(reason),
+            &|reason| error::poisoned(&path, reason),
+        );
+
+        let err_stale = take_result(&w_stale2).unwrap_err();
+        assert!(err_stale.message.contains("must be strictly greater"), "{}", err_stale.message);
+        let err_dup = take_result(&w_dup3).unwrap_err();
+        assert!(err_dup.message.contains("must be strictly greater"), "{}", err_dup.message);
+        assert_eq!(
+            take_result(&w_valid3).unwrap(),
+            GroupCommitOutcome::Appended {
+                durable_seq: CommitSeq(4),
+                wake_checkpoint: false,
+            }
+        );
+        assert_eq!(
+            take_result(&w_valid4).unwrap(),
+            GroupCommitOutcome::Appended {
+                durable_seq: CommitSeq(4),
+                wake_checkpoint: false,
+            }
+        );
+        assert!(!c.is_poisoned());
+        assert_eq!(c.wal_durable_seq(), 4);
+
+        // Only-stale batch must fail cleanly without poisoning.
+        let w_only_stale = enqueue(g, 4, 3, 0xCC);
+        g.lock_mu().leader_active = true;
+        g.run_leader_loop(
+            &c.inner.wal,
+            &|reason| c.inner.poison(reason),
+            &|reason| error::poisoned(&path, reason),
+        );
+        assert!(take_result(&w_only_stale).unwrap_err().message.contains("must be strictly greater"));
+        assert!(!c.is_poisoned());
+
+        let f = mem.open(&wal_path, OpenMode::ReadOnly).unwrap();
+        let rep = read_valid_frames(f.as_ref(), &wal_path, &sb, 0).unwrap();
+        assert!(!rep.truncated_tail);
+        assert_eq!(rep.frames.iter().map(|fr| fr.commit_seq.0).collect::<Vec<_>>(), vec![2, 3, 4]);
+    }
 }

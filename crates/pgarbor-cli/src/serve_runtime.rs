@@ -533,7 +533,7 @@ fn parse_mask_rule(raw: &str) -> CliResult<pgarbor::MaskRule> {
 }
 
 fn has_control_byte(s: &str) -> bool {
-    s.bytes().any(|b| b <= 0x1F || b == 0x7F)
+    s.chars().any(char::is_control)
 }
 
 fn parse_mask_string_array(item: &toml_edit::Item, key: &str, idx: usize) -> CliResult<Vec<String>> {
@@ -1179,6 +1179,10 @@ mod tests {
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\\u007fd\"\nrule = \"keep\"\n",
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_roles = [\"adm\\tin\"]\n",
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_branches = [\"st\\u001faging\"]\n",
+            // Wave 50: Unicode C1 control characters (U+0080..=U+009F) rejected as well.
+            "[[rules]]\nschema = \"pub\\u0085lic\"\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\\u009bd\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_roles = [\"adm\\u0080in\"]\n",
         ] {
             assert!(parse_masking_config_toml(bad).is_err(), "expected rejected: {bad}");
         }

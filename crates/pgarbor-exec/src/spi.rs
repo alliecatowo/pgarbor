@@ -703,6 +703,7 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         S::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::ReindexConcurrently { .. }, .. } => {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "REINDEX CONCURRENTLY cannot be executed from a function"))
         }
+        // Needs SessionServices/GucAccess mutation of `session_user` (PG 18 allows inside functions).
         S::SetSessionAuthorization { .. } => {
             reject_restricted_identity_change(cx, "session_authorization")?;
             Err(PgError::unimplemented("EXE-06", "SET SESSION AUTHORIZATION inside a function"))
@@ -711,7 +712,9 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             reset_setting(cx, name, false)?;
             Ok(Some(SpiResult { tag: "RESET".into(), ..SpiResult::default() }))
         }
+        // Dynamic shared-library loading is not supported inside SPI.
         S::Load(_) => Err(PgError::unimplemented("SQL-14", "LOAD inside a function")),
+        // Needs SessionServices hooks for DISCARD / LISTEN / UNLISTEN (PG 18 allows them in utility.c).
         S::Discard(_) => {
             restricted_operation(cx, "DISCARD")?;
             Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag())))
@@ -724,6 +727,8 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             restricted_operation(cx, "UNLISTEN")?;
             Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag())))
         }
+        // RESET ALL needs GucAccess::reset_all; SHOW ALL needs GucTable::show_all (unit-formatted
+        // display values + live/auto_explain entries), not raw `GucAccess::settings()` rows.
         S::Reset(_)
         | S::Show(None) => Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag()))),
         S::Deallocate(name) => {

@@ -328,8 +328,9 @@ impl WalRing {
         };
 
         let buf = &mut self.scratch;
-        buf.clear();
-        buf.resize(frame_usize, 0);
+        if buf.len() < frame_usize {
+            buf.resize(frame_usize, 0);
+        }
         write_v2_header_fields(
             buf,
             &V2FrameFields {
@@ -344,6 +345,7 @@ impl WalRing {
                 padded_len,
             },
         );
+        buf[52..56].fill(0);
         let mut pos = WAL_V2_FRAME_HEADER_LEN;
         for (&id, page) in dirty {
             buf[pos..pos + ENTRY_ID_LEN].copy_from_slice(&id.to_le_bytes());
@@ -357,12 +359,14 @@ impl WalRing {
             let p_crc = page_checksum(&hdr, &page.payload);
             hdr[24..28].copy_from_slice(&p_crc.to_le_bytes());
             slot[..PAGE_HEADER_LEN].copy_from_slice(&hdr);
-            slot[PAGE_HEADER_LEN..PAGE_HEADER_LEN + page.payload.len()]
-                .copy_from_slice(&page.payload);
+            let pay_end = PAGE_HEADER_LEN + page.payload.len();
+            slot[PAGE_HEADER_LEN..pay_end].copy_from_slice(&page.payload);
+            slot[pay_end..].fill(0);
             pos += ENTRY_ID_LEN + ps;
         }
         let f_crc = crc32c::crc32c(&buf[..pos]);
         buf[pos..pos + WAL_V2_FRAME_CRC_LEN].copy_from_slice(&f_crc.to_le_bytes());
+        buf[pos + WAL_V2_FRAME_CRC_LEN..frame_usize].fill(0);
 
         let file = self.file.as_deref().ok_or_else(|| {
             PgError::internal(format!("micro-WAL \"{}\" handle is closed", self.path.display()))

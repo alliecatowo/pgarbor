@@ -381,7 +381,8 @@ fn resolve_relation_member(env: &CatalogEnv, keyword: &str, name: &QName) -> Res
         "sequence" => &[Sequence],
         "index" => &[Index, PartitionedIndex],
         "foreign table" => &[ForeignTable],
-        _ => return Err(PgError::unimplemented("CAT-EXT-08", format!("ALTER EXTENSION with a {keyword}"))),
+        // PG 18.7 `gram.y` `object_type_any_name`: all relation-like kinds are listed above.
+        _ => return Err(PgError::internal(format!("unexpected relation object kind {keyword:?} in ALTER EXTENSION"))),
     };
     let class = env.resolve_class(name.schema.as_deref(), &name.name)?;
     let (oid, kind) = match class {
@@ -533,6 +534,123 @@ mod tests {
         assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
         assert_eq!(err.message, format!("cannot set security label on relation \"{}\"", sys_idx.name));
         assert_eq!(err.detail.as_deref(), Some("This operation is not supported for indexes."));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_relation_member_covers_pg187_object_type_any_name() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let rel = |oid: Oid, name: &str, kind: RelKind| Relation {
+            filenode: 0,
+            tablespace: 0,
+            detach_pending: false,
+            had_subclass: false,
+            had_index: false,
+            had_trigger: false,
+            system_acls: Vec::new(),
+            oid,
+            name: name.into(),
+            namespace: 2200,
+            kind,
+            owner: 10,
+            persistence: Persistence::Permanent,
+            on_commit: Default::default(),
+            columns: vec![Column::new(1, "a", TypeId::INT4, 0)],
+            rowtype: 0,
+            array_type: 0,
+            array_type_name: None,
+            options: Vec::new(),
+            acl: None,
+            replica_identity: ReplicaIdentity::Default,
+            row_security: false,
+            force_row_security: false,
+            toast: None,
+            policies: Vec::new(),
+            rules: Vec::new(),
+            foreign: None,
+            view: None,
+            partition_key: None,
+            partition_of: None,
+            of_type: None,
+            access_method: 0,
+            inherits: Vec::new(),
+        };
+        let (mut tbl, mut vw, mut mv, mut ft, mut seq, mut ix) = (0, 0, 0, 0, 0, 0);
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            tbl = t.new_oid()?;
+            t.put(CatalogObject::Relation(rel(tbl, "m_tbl", RelKind::Table)))?;
+            vw = t.new_oid()?;
+            t.put(CatalogObject::Relation(rel(vw, "m_vw", RelKind::View)))?;
+            mv = t.new_oid()?;
+            t.put(CatalogObject::Relation(rel(mv, "m_mv", RelKind::MatView)))?;
+            ft = t.new_oid()?;
+            t.put(CatalogObject::Relation(rel(ft, "m_ft", RelKind::ForeignTable)))?;
+            seq = t.new_oid()?;
+            t.put(CatalogObject::Sequence(Sequence {
+                oid: seq,
+                name: "m_seq".into(),
+                namespace: 2200,
+                owner: 10,
+                persistence: Persistence::Permanent,
+                type_oid: 20,
+                start: 1,
+                increment: 1,
+                min: 1,
+                max: i64::MAX,
+                cache: 1,
+                cycle: false,
+                owned_by: None,
+                identity: false,
+                acl: None,
+            }))?;
+            ix = t.new_oid()?;
+            t.put(CatalogObject::Index(Index {
+                checked_with: 0,
+                filenode: 0,
+                tablespace: 0,
+                oid: ix,
+                name: "m_ix".into(),
+                namespace: 2200,
+                table: tbl,
+                owner: 10,
+                method: IndexMethod::Btree,
+                user_am: 0,
+                keys: Vec::new(),
+                n_key_columns: 0,
+                unique: false,
+                nulls_not_distinct: false,
+                primary: false,
+                exclusion: false,
+                immediate: true,
+                clustered: false,
+                valid: true,
+                state: Default::default(),
+                replident: false,
+                predicate: None,
+                constraint: None,
+                options: Vec::new(),
+                persistence: Persistence::Permanent,
+                parent: 0,
+                citext_by_ctype: true,
+                keys_by_opclass: true,
+            }))
+        })?;
+        let q = |n: &str| QName { schema: Some("public".into()), name: n.into() };
+        for (kw, name, oid) in [
+            ("table", "m_tbl", tbl),
+            ("view", "m_vw", vw),
+            ("materialized view", "m_mv", mv),
+            ("sequence", "m_seq", seq),
+            ("index", "m_ix", ix),
+            ("foreign table", "m_ft", ft),
+        ] {
+            assert_eq!(resolve_relation_member(&env, kw, &q(name))?, ObjectAddress::relation(oid));
+        }
+        let wrong = resolve_relation_member(&env, "view", &q("m_tbl")).unwrap_err();
+        assert_eq!(wrong.sqlstate, SqlState::WRONG_OBJECT_TYPE);
+        assert_eq!(wrong.message, "\"m_tbl\" is not a view");
+        let bad = resolve_relation_member(&env, "bogus", &q("m_tbl")).unwrap_err();
+        assert_eq!(bad.sqlstate, SqlState::INTERNAL_ERROR);
         Ok(())
     }
 }

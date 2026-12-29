@@ -66,7 +66,7 @@ impl Read for LockedFileReader {
 
 fn open_shared_pga(pga_path: &Path) -> Result<(Box<dyn FileIo>, u64)> {
     #[cfg(target_arch = "wasm32")]
-    { return Err(error::open_failed(pga_path, &io::Error::new(io::ErrorKind::Unsupported, "filesystem unavailable on wasm32"))); }
+    { Err(error::open_failed(pga_path, &io::Error::new(io::ErrorKind::Unsupported, "filesystem unavailable on wasm32"))) }
     #[cfg(not(target_arch = "wasm32"))]
     {
         use crate::io::{LockMode, OpenMode, Vfs};
@@ -193,6 +193,7 @@ pub fn export_pg_backup_tar(pga_path: &Path, out_tar_path: &Path, lsn: u64, time
     tar.write_bytes(MEMBER_BACKUP_MANIFEST, &manifest_bytes, &tmp_path)?;
     let out_file = tar.finish(&tmp_path)?.into_inner().map_err(|e| error::write_failed(&tmp_path, e.error()))?;
     out_file.sync_all().map_err(|e| error::fsync_failed(&tmp_path, &e))?;
+    #[cfg(not(target_arch = "wasm32"))]
     drop(out_file);
     fs::rename(&tmp_path, out_tar_path).map_err(|e| error::rename_failed(&tmp_path, out_tar_path, &e))?;
     cleanup.armed = false;

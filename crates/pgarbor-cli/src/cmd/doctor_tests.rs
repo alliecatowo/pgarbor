@@ -196,3 +196,71 @@ fn doctor_check_serializes_wal_ring_meta_only_when_present() {
     assert_eq!(val["head_offset"], 8192);
     assert!(with_meta.message.contains("PGAWAL02"), "{}", with_meta.message);
 }
+
+#[test]
+fn wal_check_surfaces_pgawal02_ring_meta_when_pending_frames_block_ro_open() {
+    use pgarbor_storage::wal::{
+        wal_path_for, WalCommitFrame, WalHeader, WalRing, WAL_V2_MIN_RING_BYTES,
+    };
+    use pgarbor_storage::{OsVfs, SyncMode, WalSyncMethod};
+    use std::sync::Arc;
+
+    let dir = temp_dir();
+    let db_path = dir.join("wal_v2.pga");
+    let db = pgarbor::Database::open_or_create(&db_path, pgarbor::OpenOptions::default())
+        .expect("create db");
+    db.close().expect("close db");
+    drop(db);
+
+    let container = open_container_readonly(&db_path, VerifyLevel::Roots).expect("open ro");
+    let sb = container.superblock();
+    drop(container);
+    let wal_path = wal_path_for(&db_path);
+
+    let hdr = WalHeader {
+        db_uuid: sb.db_uuid,
+        page_size: sb.page_size,
+        base_commit_seq: sb.commit_seq,
+        base_page_generation: 0,
+    };
+    let mut ring = WalRing::create(
+        Arc::new(OsVfs),
+        &wal_path,
+        hdr,
+        WAL_V2_MIN_RING_BYTES,
+        SyncMode::Off,
+        WalSyncMethod::Fdatasync,
+    )
+    .expect("create PGAWAL02 ring");
+    let frame = WalCommitFrame {
+        commit_seq: pgarbor_common::CommitSeq(sb.commit_seq.0 + 1),
+        directory_root: sb.directory_root,
+        page_count: sb.page_count,
+        feature_flags: sb.feature_flags,
+        pages: Vec::new(),
+    };
+    ring.append_commit(&frame).expect("append PGAWAL02 frame");
+    let expected_meta = ring.ring_meta();
+    drop(ring);
+
+    let result = wal_check(&db_path);
+    assert_eq!(result.status, "warn", "{result:?}");
+    let val = serde_json::to_value(&result).expect("serialize");
+    assert_eq!(val["wal_format"], "PGAWAL02", "{val}");
+    assert_eq!(val["wal_epoch"], expected_meta.wal_epoch, "{val}");
+    assert_eq!(val["ring_capacity"], expected_meta.ring_capacity, "{val}");
+    assert_eq!(val["head_offset"], expected_meta.head_offset, "{val}");
+    assert!(result.message.contains("PGAWAL02"), "{}", result.message);
+
+    #[cfg(unix)]
+    {
+        let link_path = dir.join("wal_link.wal");
+        std::os::unix::fs::symlink(&wal_path, &link_path).expect("symlink");
+        assert!(
+            crate::open::inspect_wal_ring_meta_readonly(&link_path).is_none(),
+            "inspect_wal_ring_meta_readonly must refuse symlinks via O_NOFOLLOW"
+        );
+    }
+
+    let _ = fs::remove_dir_all(dir);
+}

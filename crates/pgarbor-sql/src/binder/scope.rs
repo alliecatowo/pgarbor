@@ -384,9 +384,10 @@ pub fn expand_star(b: &mut Binder, qualifier: Option<&QualName>, pos: Option<u32
     let Some(q) = qualifier else {
         return star_all(b, pos);
     };
-    if let Some(catalog) = &q.catalog {
-        return Err(diag::cross_database(&format!("{catalog}.{}", q.display()), pos));
-    }
+    if let Some(catalog) = &q.catalog
+        && catalog != &b.ctx.session.database {
+            return Err(diag::cross_database(&format!("{catalog}.{}.*", q.display()), pos));
+        }
     let table = q.name.as_str();
     let Some((level, ii)) = find_rel_item(b, q.schema_str(), table, pos)? else {
         return Err(error_missing_rte(b, q.schema_str(), table, pos));
@@ -1458,5 +1459,31 @@ mod tests {
         assert_eq!(levenshtein("kitten", "sitting"), 3);
         assert_eq!(levenshtein("", "abc"), 3);
         assert_eq!(levenshtein("abc", "abc"), 0);
+    }
+
+    #[test]
+    fn expand_star_allows_same_db_and_formats_cross_db_with_star() {
+        with_binder(|b| {
+            add_table(b, "t", &[("a", false)]);
+            let same = QualName {
+                catalog: Some(b.ctx.session.database.clone()),
+                schema: None,
+                name: "t".to_string(),
+                pos: None,
+            };
+            let cols = expand_star(b, Some(&same), None).expect("same-db 3-part star must succeed");
+            assert_eq!(cols.len(), 1);
+            assert_eq!(cols[0].0, "a");
+
+            let other = QualName {
+                catalog: Some("otherdb".to_string()),
+                schema: Some("s".to_string()),
+                name: "t".to_string(),
+                pos: None,
+            };
+            let err = expand_star(b, Some(&other), None).expect_err("cross-db star must fail");
+            assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+            assert_eq!(err.message, "cross-database references are not implemented: otherdb.s.t.*");
+        });
     }
 }

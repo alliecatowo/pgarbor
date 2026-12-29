@@ -104,6 +104,9 @@ impl AsymmetricVerifier {
         let key = parsed_key.ok_or_else(|| config_error("OIDC PEM input contained no public key or certificate"))?;
         let mut kid_index = HashMap::new();
         if let Some(ref k) = expected_kid {
+            if k.is_empty() {
+                return Err(config_error("OIDC expected kid must not be empty"));
+            }
             kid_index.insert(k.clone(), 0);
         }
         Ok(Self {

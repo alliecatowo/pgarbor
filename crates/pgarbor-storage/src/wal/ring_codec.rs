@@ -475,7 +475,9 @@ pub(crate) fn read_v2_recovery(
             .map_err(|e| error::read_failed(path, &e))?;
         if fhdr[0..4] != WAL_V2_FRAME_MAGIC {
             // Zeroed/unwritten tail is normal when no more frames follow; report non-zero magic.
-            stop_reason = Some(format!("bad PGW2 frame magic at cursor {cursor}"));
+            if !fhdr.iter().all(|&b| b == 0) {
+                stop_reason = Some(format!("bad PGW2 frame magic at cursor {cursor}"));
+            }
             break;
         }
         let frame_kind = read_u32(&fhdr, 4)?;

@@ -404,3 +404,60 @@ fn redact_wave49_split_keyword_and_schema_qualified_execute() {
     let dbl = redact_sql_literals("EXECUTE pg_catalog.pg_catalog.format('ALTER ROLE %I WITH PASSWORD %L', 'app', 'not_exec_dyn');");
     assert!(dbl.contains("'not_exec_dyn'"), "dbl={dbl}");
 }
+
+#[test]
+fn redact_wave50_exec_dyn_fns_and_cast_using_concat() {
+    // A-P1-3: expanded is_exec_dyn_fn coverage (unqualified and schema-qualified)
+    for (sql, leak) in [
+        ("EXECUTE replace('INSERT INTO u(password) VALUES (''X'')', 'X', 'rep_secret');", "rep_secret"),
+        ("EXECUTE translate('INSERT INTO u(password) VALUES (''X'')', 'X', 'trn_secret');", "trn_secret"),
+        ("EXECUTE overlay('INSERT INTO u(password) VALUES (''X'')' PLACING 'ovl_secret' FROM 35 FOR 1);", "ovl_secret"),
+        ("EXECUTE regexp_replace('INSERT INTO u(password) VALUES (''X'')', 'X', 'rgx_secret');", "rgx_secret"),
+        ("EXECUTE chr(65) || 'LTER ROLE app WITH PASSWORD ' || quote_literal('chr_secret');", "chr_secret"),
+        ("EXECUTE convert_from(decode('QkxPQg==', 'base64'), 'UTF8') || ' password ' || quote_literal('cvt_secret');", "cvt_secret"),
+        ("EXECUTE decode('QkxPQg==', 'base64') || ' password ' || quote_literal('dec_secret');", "dec_secret"),
+        ("EXECUTE lpad('ALTER ROLE app WITH PASSWORD ', 40, ' ') || quote_literal('lpad_secret');", "lpad_secret"),
+        ("EXECUTE rpad('ALTER ROLE app WITH PASSWORD ', 40, ' ') || quote_literal('rpad_secret');", "rpad_secret"),
+        ("EXECUTE repeat(' ', 2) || 'ALTER ROLE app WITH PASSWORD ' || quote_literal('rpt_secret');", "rpt_secret"),
+        ("EXECUTE substr('XXALTER ROLE app WITH PASSWORD ', 3) || quote_literal('sub_secret');", "sub_secret"),
+        ("EXECUTE substring('XXALTER ROLE app WITH PASSWORD ' FROM 3) || quote_literal('subs_secret');", "subs_secret"),
+        ("EXECUTE left('ALTER ROLE app WITH PASSWORD XXX', 29) || quote_literal('left_secret');", "left_secret"),
+        ("EXECUTE right('XXXALTER ROLE app WITH PASSWORD ', 29) || quote_literal('right_secret');", "right_secret"),
+        ("EXECUTE btrim(' ALTER ROLE app WITH PASSWORD ') || quote_literal('btrim_secret');", "btrim_secret"),
+        ("EXECUTE trim(' ALTER ROLE app WITH PASSWORD ') || quote_literal('trim_secret');", "trim_secret"),
+        ("EXECUTE lower('ALTER ROLE app WITH PASSWORD ') || quote_literal('lower_secret');", "lower_secret"),
+        ("EXECUTE upper('alter role app with password ') || quote_literal('upper_secret');", "upper_secret"),
+        ("EXECUTE array_to_string(ARRAY['ALTER ROLE app WITH PASSWORD', quote_literal('arr_secret')], ' ');", "arr_secret"),
+        ("EXECUTE string_agg(p, ' ') FROM (VALUES ('ALTER ROLE app WITH PASSWORD'), (quote_literal('agg_secret'))) t(p);", "agg_secret"),
+        ("EXECUTE pg_catalog.replace('INSERT INTO u(password) VALUES (''X'')', 'X', 'qrep_secret');", "qrep_secret"),
+    ] {
+        let out = redact_sql_literals(sql);
+        assert!(!out.contains(leak), "leaked {leak} in sql={sql} out={out}");
+        assert!(out.contains("[REDACTED_SECRET]"), "sql={sql} out={out}");
+    }
+
+    // A-P1-4: preserve just_saw_exec_lit across ::type casts before USING / ||
+    for (sql, leak) in [
+        ("EXECUTE 'INSERT INTO u(password) VALUES ($1)'::text USING 'hunter2';", "hunter2"),
+        ("EXECUTE 'INSERT INTO u(password) VALUES ($1)'::text || quote_literal('hunter2_cat');", "hunter2_cat"),
+        ("EXECUTE 'INSERT INTO u(password) VALUES ($1)'::pg_catalog.text USING 'hunter2_pgc';", "hunter2_pgc"),
+        ("EXECUTE 'INSERT INTO u(password) VALUES ($1)'::pg_catalog.text || quote_literal('hunter2_pgccat');", "hunter2_pgccat"),
+        (r#"EXECUTE 'INSERT INTO u(password) VALUES ($1)'::"pg_catalog"."text" || quote_literal('hunter2_qpgc');"#, "hunter2_qpgc"),
+        ("EXECUTE 'INSERT INTO u(password) VALUES ($1)'::varchar(100) USING 'hunter2_vc';", "hunter2_vc"),
+        ("EXECUTE 'INSERT INTO u(password) VALUES ($1)'::character varying USING 'hunter2_cv';", "hunter2_cv"),
+        ("EXECUTE 'INSERT INTO u(password) VALUES ($1)'::text::pg_catalog.text USING 'hunter2_chain';", "hunter2_chain"),
+        ("EXECUTE ('INSERT INTO u(password) VALUES ($1)')::text USING 'hunter2_par';", "hunter2_par"),
+        ("EXECUTE 'SELECT '::text || 'password = ' || quote_literal('hunter2_late');", "hunter2_late"),
+        ("EXECUTE $$INSERT INTO u(password) VALUES ($1)$$::pg_catalog.text USING 'hunter2_dq';", "hunter2_dq"),
+    ] {
+        let out = redact_sql_literals(sql);
+        assert!(!out.contains(leak), "leaked {leak} in sql={sql} out={out}");
+        assert!(out.contains("[REDACTED_SECRET]"), "sql={sql} out={out}");
+    }
+
+    // Statement boundary still clears exec cast state, and invalid double-qualified type does not trigger.
+    let after = redact_sql_literals("EXECUTE 'INSERT INTO u(password) VALUES ($1)'::text USING 'pw_cast'; SELECT 'keep_after';");
+    assert!(!after.contains("pw_cast") && after.contains("'keep_after'"), "after={after}");
+    let dbl_ty = redact_sql_literals("EXECUTE 'INSERT INTO u(password) VALUES ($1)'::pg_catalog.pg_catalog.text USING 'not_cast';");
+    assert!(dbl_ty.contains("'not_cast'"), "dbl_ty={dbl_ty}");
+}

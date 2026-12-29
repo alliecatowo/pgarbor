@@ -387,6 +387,15 @@ fn adopt_session_role(cx: &mut ExecContext) -> Result<()> {
     };
     let path = pgarbor_catalog::search_path::SearchPath::parse(&path)?;
     cx.se.env = cx.se.env.with_current_user(user, &path)?;
+    // Refresh statement masking if `SET LOCAL ROLE` reverted at the transaction boundary.
+    if let Some(cfg) = cx.stmt.masking.as_ref()
+        && let Some(role_name) = cx.se.env.snapshot().role(user).map(|r| r.name.as_str())
+        && role_name != cfg.role
+    {
+        let mut updated = (**cfg).clone();
+        updated.role = role_name.to_owned();
+        cx.stmt.masking = Some(std::rc::Rc::new(updated));
+    }
     Ok(())
 }
 

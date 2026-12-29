@@ -1109,6 +1109,19 @@ fn jwks_high_key_count_indexed_lookup_and_empty_kid() {
 }
 
 #[test]
+fn from_pem_rejects_empty_expected_kid() {
+    let valid_n = URL_SAFE_NO_PAD.decode(TEST_RSA_A_N).expect("decode modulus");
+    let mut minimal_n = vec![0x00];
+    minimal_n.extend_from_slice(&valid_n);
+    let rsa_pem = build_rsa_spki_pem(&minimal_n, &[1, 0, 1]);
+    assert!(AsymmetricVerifier::from_pem(rsa_pem.as_bytes(), None).is_ok());
+    assert!(AsymmetricVerifier::from_pem(rsa_pem.as_bytes(), Some("k1".into())).is_ok());
+    let err = AsymmetricVerifier::from_pem(rsa_pem.as_bytes(), Some(String::new()))
+        .expect_err("empty expected_kid must be rejected");
+    assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+}
+
+#[test]
 fn jwks_rejects_rsa_private_crt_parameters_even_null_or_non_signing() {
     for param in ["p", "q", "dp", "dq", "qi", "oth"] {
         let val = if param == "oth" { "[]" } else { r#""AQAB""# };

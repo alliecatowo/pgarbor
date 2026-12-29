@@ -519,14 +519,15 @@ fn run_motion(
         with_portal(session, txn_id, name, |p| Ok((Rc::clone(&p.source), p.scroll, p.place, p.columns.clone())))?;
     let taken = take_ready(&source, name)?;
     let was_kept_rows = matches!(&taken, Source::Rows { .. });
-    if wanted && was_kept_rows
+    if was_kept_rows
         && let Source::Rows { masked_for: Some((mat_role, mat_branch)), .. } = &taken {
             let matches = cx.as_deref().and_then(ExecContext::masking).is_some_and(|m| {
                 &m.role == mat_role && &m.branch == mat_branch
             });
             if !matches {
+                let op = if wanted { "fetch" } else { "move" };
                 let message = format!(
-                    "permission denied: cannot fetch cursor \"{name}\" materialized under masking role \"{mat_role}\""
+                    "permission denied: cannot {op} cursor \"{name}\" materialized under masking role \"{mat_role}\""
                 );
                 source.replace(taken);
                 return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, message));
