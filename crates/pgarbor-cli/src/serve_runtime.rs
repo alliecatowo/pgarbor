@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use pgarbor::reclaim_worker::{ReclaimWorker, ReclaimWorkerConfig};
 use pgarbor::Database;
 use pgarbor_branches::options::{BranchRef, DeleteOptions};
 use pgarbor_branches::quota::{
@@ -16,7 +17,7 @@ use pgarbor_wire::audit_log::{AuditEvent, AuditLog};
 use pgarbor_wire::pool::{ConnectionPool, PoolConfig, PoolMode, PoolSlot};
 use pgarbor_wire::ServerHandle;
 
-use crate::ctx::{CliError, CliResult};
+use crate::ctx::{CliError, CliResult, Ctx};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ServePoolAndQuota {
@@ -276,6 +277,105 @@ pub(crate) fn spawn_branch_sweep(
         .ok()
 }
 
+pub(crate) fn parse_online_gc_bool_str(raw: &str) -> CliResult<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "no" | "off" => Ok(false),
+        "1" | "true" | "yes" | "on" => Ok(true),
+        _ => Err(CliError::refused(format!(
+            "invalid PGARBOR_ONLINE_GC \"{raw}\": expected 1/0, true/false, yes/no, or on/off"
+        ))),
+    }
+}
+
+pub(crate) fn parse_history_window_secs_str(raw: &str) -> CliResult<Option<u64>> {
+    let Some(secs) = parse_positive_u64_str("PGARBOR_HISTORY_WINDOW_SECS", raw)? else {
+        return Ok(None);
+    };
+    secs.checked_mul(1_000_000).map(Some).ok_or_else(|| {
+        CliError::refused(format!("invalid PGARBOR_HISTORY_WINDOW_SECS \"{raw}\": duration overflow"))
+    })
+}
+
+pub(crate) fn parse_history_size_mb_str(raw: &str) -> CliResult<Option<u64>> {
+    let Some(mb) = parse_positive_u64_str("PGARBOR_HISTORY_SIZE_MB", raw)? else {
+        return Ok(None);
+    };
+    mb.checked_mul(1024 * 1024).map(Some).ok_or_else(|| {
+        CliError::refused(format!("invalid PGARBOR_HISTORY_SIZE_MB \"{raw}\": byte size overflow"))
+    })
+}
+
+/// Parse optional online GC env configuration; returns `Ok(None)` when unset or disabled.
+pub(crate) fn parse_online_gc_env() -> CliResult<Option<ReclaimWorkerConfig>> {
+    let enabled = read_optional_env_utf8("PGARBOR_ONLINE_GC")?
+        .map(|s| parse_online_gc_bool_str(&s))
+        .transpose()?
+        .unwrap_or(false);
+    let window_us = read_optional_env_utf8("PGARBOR_HISTORY_WINDOW_SECS")?
+        .map(|s| parse_history_window_secs_str(&s))
+        .transpose()?
+        .flatten();
+    let size_bytes = read_optional_env_utf8("PGARBOR_HISTORY_SIZE_MB")?
+        .map(|s| parse_history_size_mb_str(&s))
+        .transpose()?
+        .flatten();
+    if !enabled {
+        return Ok(None);
+    }
+    let mut cfg = ReclaimWorkerConfig::default();
+    if let Some(w) = window_us { cfg.history_window_us = w; }
+    if let Some(s) = size_bytes { cfg.history_size_bytes = s; }
+    Ok(Some(cfg))
+}
+
+/// Log configured pool/quota/TTL/GC options and start background sweep and optional reclaim worker.
+pub(crate) fn start_runtime_workers(
+    ctx: &mut Ctx,
+    db: &Database,
+    read_only: bool,
+    branch: &str,
+    handle: ServerHandle,
+    limits: &ServePoolAndQuota,
+    online_gc: Option<&ReclaimWorkerConfig>,
+) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, Option<std::thread::JoinHandle<()>>, Option<ReclaimWorker>) {
+    if let Some(ref pool) = limits.pool {
+        ctx.info(&format!("pgarbor: pooler configured: mode={}, size={}", pool.mode, pool.max_backends));
+    }
+    if let Some(bytes) = limits.quota.max_delta_bytes {
+        ctx.info(&format!("pgarbor: branch disk-delta quota: {bytes} bytes"));
+    }
+    if let Some(ttl) = limits.quota.idle_ttl {
+        ctx.info(&format!("pgarbor: branch idle TTL: {}s", ttl.as_secs()));
+        limits.activity_tracker.touch(branch, crate::humanize::now_unix_ms());
+    }
+    let sweep_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sweep_thread = (!read_only)
+        .then(|| spawn_branch_sweep(db, handle, std::sync::Arc::clone(&sweep_stop), limits.activity_tracker.clone(), limits.quota.clone()))
+        .flatten();
+    let reclaim_worker = if !read_only {
+        online_gc.and_then(|cfg| {
+            match ReclaimWorker::start(db.clone(), cfg.clone()) {
+                Ok(w) if w.is_running() => {
+                    ctx.info(&format!(
+                        "pgarbor: online reclaim GC enabled: window={}s, size={}MiB",
+                        cfg.history_window_us / 1_000_000,
+                        cfg.history_size_bytes / (1024 * 1024),
+                    ));
+                    Some(w)
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    ctx.info(&format!("pgarbor: warning: online reclaim GC disabled: {}", e.message));
+                    None
+                }
+            }
+        })
+    } else {
+        None
+    };
+    (sweep_stop, sweep_thread, reclaim_worker)
+}
+
 /// Register `db.on_config_reload` to reload HBA (with ident maps) and TLS together.
 pub(crate) fn install_config_reload_hook(
     db: &Database,
@@ -364,6 +464,30 @@ mod tests {
         let err = check_branch_quota(&db, &policy, &feat_id, &tracker).expect_err("feat over quota");
         assert_eq!(err.sqlstate.code(), "53100");
         assert!(err.message.contains("feat"), "got: {}", err.message);
+    }
+
+    #[test]
+    fn parse_online_gc_env_helpers_validate_inputs() {
+        assert!(!parse_online_gc_bool_str("").expect("empty"));
+        assert!(!parse_online_gc_bool_str("0").expect("zero"));
+        assert!(!parse_online_gc_bool_str("false").expect("false"));
+        assert!(parse_online_gc_bool_str("1").expect("one"));
+        assert!(parse_online_gc_bool_str(" true ").expect("true"));
+        assert!(parse_online_gc_bool_str("yes").expect("yes"));
+        assert!(parse_online_gc_bool_str("on").expect("on"));
+        assert!(parse_online_gc_bool_str("maybe").is_err());
+
+        assert_eq!(parse_history_window_secs_str("").expect("empty"), None);
+        assert_eq!(parse_history_window_secs_str("3600").expect("hour"), Some(3_600_000_000));
+        assert!(parse_history_window_secs_str("0").is_err());
+        assert!(parse_history_window_secs_str("9999999999999999").is_err());
+        assert!(parse_history_window_secs_str("abc").is_err());
+
+        assert_eq!(parse_history_size_mb_str("").expect("empty"), None);
+        assert_eq!(parse_history_size_mb_str("512").expect("512m"), Some(512 * 1024 * 1024));
+        assert!(parse_history_size_mb_str("0").is_err());
+        assert!(parse_history_size_mb_str("9999999999999999").is_err());
+        assert!(parse_history_size_mb_str("nope").is_err());
     }
 
     #[test]

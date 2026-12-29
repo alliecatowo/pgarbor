@@ -49,6 +49,7 @@ pub mod plancache;
 pub mod portal;
 pub mod prepared;
 mod query_id;
+pub mod reclaim_worker;
 pub mod row_stream;
 pub mod run_stmt;
 mod server_config;
