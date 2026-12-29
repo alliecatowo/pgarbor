@@ -348,7 +348,7 @@ fn parse_uri(uri: &str, prefix: usize) -> std::result::Result<ConnInfo, String> 
     };
     let mut info = ConnInfo::default();
     let mut p = prefix;
-    let at = find(p, b"@/");
+    let at = find(p, b"@/?");
     if bytes.get(at) == Some(&b'@') {
         let colon = find(p, b":@");
         put(&mut info, "user", &part(p, colon))?;
@@ -603,14 +603,18 @@ impl CatalogTxn<'_> {
     }
 
     /// Persist a validated subscription row (and optionally emit the unconnected warning).
-    pub fn store_subscription(&mut self, sub: Subscription, warn_unconnected: bool) -> Result<()> {
+    pub fn store_subscription(&mut self, sub: Subscription, creating: bool, warn_unconnected: bool) -> Result<()> {
+        if creating && self.subscription_by_name(&sub.name)?.is_some() {
+            return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!("subscription \"{}\" already exists", sub.name)));
+        }
+        if !creating && !self.snapshot()?.subscriptions().iter().any(|s| s.oid == sub.oid) {
+            return Err(does_not_exist(&sub.name));
+        }
         self.put_ext(ExtObject::Subscription(sub))?;
         if warn_unconnected {
-            self.notice(
-                PgError::new(SqlState::WARNING, "subscription was created, but is not connected")
-                    .with_hint("To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription.")
-                    .with_severity(Severity::Warning),
-            );
+            self.notice(PgError::new(SqlState::WARNING, "subscription was created, but is not connected")
+                .with_hint("To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription.")
+                .with_severity(Severity::Warning));
         }
         Ok(())
     }
@@ -618,10 +622,8 @@ impl CatalogTxn<'_> {
     /// CREATE SUBSCRIPTION (`CreateSubscription`).
     pub fn create_subscription(&mut self, name: &str, conninfo: &str, publications: &[String], defs: &[DefItem]) -> Result<()> {
         let plan = self.prepare_create_subscription(name, conninfo, publications, defs)?;
-        if plan.connect {
-            return Err(no_publisher_connection(name));
-        }
-        self.store_subscription(plan.sub, true)
+        if plan.connect { return Err(no_publisher_connection(name)); }
+        self.store_subscription(plan.sub, true, true)
     }
 
     /// ALTER SUBSCRIPTION (`AlterSubscription`), validated for executor-side refresh.
@@ -687,10 +689,7 @@ impl CatalogTxn<'_> {
                         format!("cannot set option \"{option}\" for {why}"),
                     ));
                 }
-                if o.two_phase.is_some() || o.failover.is_some() {
-                    check_proxy_conninfo(&sub.conninfo)?;
-                    return Err(alter_slot_unimplemented());
-                }
+                if o.two_phase.is_some() || o.failover.is_some() { check_proxy_conninfo(&sub.conninfo)?; return Err(alter_slot_unimplemented()); }
                 sub.binary = o.binary.unwrap_or(sub.binary);
                 sub.streaming = o.streaming.unwrap_or(sub.streaming);
                 sub.two_phase = o.two_phase.unwrap_or(sub.two_phase);
@@ -711,8 +710,8 @@ impl CatalogTxn<'_> {
             }
             AlterSubscription::Connection(conninfo) => {
                 let (_, password) = check_conninfo(conninfo)?;
-                let owner_is_superuser = self.is_superuser(sub.owner)?;
-                require_password(sub.password_required && !owner_is_superuser, password)?;
+                check_proxy_conninfo(conninfo)?;
+                require_password(sub.password_required && !self.is_superuser(sub.owner)?, password)?;
                 sub.conninfo = conninfo.clone();
             }
             AlterSubscription::Publications { add, publications, options } => {

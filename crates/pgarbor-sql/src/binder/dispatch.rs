@@ -213,10 +213,13 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
         Statement::Comment { .. } => ddl_drop::bind_comment(b, stmt),
 
         // --- privileges ---
-        // Without `ON <objects>` the statement is role membership (`GRANT r TO m`, `REVOKE r FROM m`):
-        // PostgreSQL's grammar requires `ON` for privilege grants, so `objects: None` is unambiguous.
-        Statement::Grant(g) if g.objects.is_none() => ddl_grant::bind_grant_role(b, stmt),
-        Statement::Revoke(r) if r.objects.is_none() => ddl_grant::bind_grant_role(b, stmt),
+        // Role membership (`GRANT r TO m`, `REVOKE r FROM m`) arrives via `ExtraStatement::{GrantRole, RevokeRole}`.
+        Statement::Grant(g) if g.objects.is_none() => {
+            Err(PgError::internal("role membership GRANT must be routed through ExtraStatement::GrantRole"))
+        }
+        Statement::Revoke(r) if r.objects.is_none() => {
+            Err(PgError::internal("role membership REVOKE must be routed through ExtraStatement::RevokeRole"))
+        }
         Statement::Grant(_) | Statement::Revoke(_) => ddl_grant::bind_grant(b, stmt),
 
         // --- transactions, session, SHOW / SET / DISCARD ---

@@ -14,6 +14,8 @@ use pgarbor_catalog::ddl::ext_spec::ExtDdl;
 use pgarbor_catalog::ddl::subscription::{
     check_proxy_options, check_slot_name, conninfo_options, AlterSubscriptionPlan,
 };
+use pgarbor_catalog::model::common::acl_mode;
+use pgarbor_catalog::model::RelKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::context::{DateOrder, IntervalStyle};
 use pgarbor_types::io as type_io;
@@ -309,15 +311,22 @@ fn resolve_local_table(cx: &ExecContext, schema: &str, table: &str) -> Result<Rc
                 format!("relation \"{schema}.{table}\" does not exist"),
             )
         })?;
-        snap.user_relations()
+        let rel = snap
+            .user_relations()
             .find(|r| r.namespace == ns.oid && r.name == table)
-            .map(|r| r.oid)
             .ok_or_else(|| {
                 PgError::new(
                     SqlState::UNDEFINED_TABLE,
                     format!("relation \"{schema}.{table}\" does not exist"),
                 )
-            })?
+            })?;
+        if rel.kind != RelKind::Table {
+            return Err(PgError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("\"{schema}.{table}\" is not a table"),
+            ));
+        }
+        rel.oid
     };
     tabledesc::table_desc(cx, rel_oid)
 }
@@ -389,6 +398,38 @@ fn copy_published_tables(
             continue;
         }
         let td = resolve_local_table(cx, schema, table)?;
+        crate::perm::require_relation_privilege(&cx.se, td.oid, acl_mode::INSERT, &[])?;
+        let (rls_blocked, has_triggers) = {
+            let snap = cx.se.env.snapshot();
+            let Some(rel) = snap.relation(td.oid) else {
+                return Err(PgError::new(
+                    SqlState::UNDEFINED_TABLE,
+                    format!("relation \"{schema}.{table}\" does not exist"),
+                ));
+            };
+            let graph = RoleGraph::build(snap, cx.se.env.database())?;
+            let rls = pgarbor_catalog::acl::row_security_applies(snap, &graph, rel, cx.se.env.current_user())?;
+            let trig = snap.data().triggers.values().any(|t| t.relation == td.oid);
+            (rls, trig)
+        };
+        if rls_blocked {
+            return Err(PgError::new(
+                SqlState::INSUFFICIENT_PRIVILEGE,
+                format!("cannot copy data into table \"{schema}.{table}\" because row-level security is enabled"),
+            ));
+        }
+        if has_triggers {
+            return Err(PgError::unimplemented(
+                "SUB-1",
+                format!("initial sync into table \"{schema}.{table}\" with triggers"),
+            ));
+        }
+        if !td.fks_out.is_empty() {
+            return Err(PgError::unimplemented(
+                "SUB-1",
+                format!("initial sync into table \"{schema}.{table}\" with foreign keys"),
+            ));
+        }
         // Without `pg_subscription_rel` persistence yet, `REFRESH PUBLICATION` skips already-populated tables.
         if skip_nonempty && table_has_rows(cx, &td)? {
             continue;
@@ -465,6 +506,8 @@ fn copy_published_tables(
                         Some(text) => type_io::input(&ex.se().io_ctx(), td.cols[slot].ty, text)?,
                     };
                 }
+                crate::constraints::check_not_null(&mut ex, &td, &row)?;
+                crate::constraints::check_constraints(&mut ex, &td, &row)?;
                 let rowid = rowstore::insert_heap(&mut ex, &td, &row)?;
                 index_maint::insert_entries(&mut ex, &td, rowid, &row)?;
             }
@@ -483,7 +526,7 @@ pub(crate) fn exec_subscription(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<E
                 ddl.prepare_create_subscription(name, conninfo, publications, defs)
             })?;
             if !plan.connect {
-                let (_, outcome) = run_ddl(cx, |ddl| ddl.store_subscription(plan.sub, true))?;
+                let (_, outcome) = run_ddl(cx, |ddl| ddl.store_subscription(plan.sub, true, true))?;
                 run_followups(cx, &outcome.follow_ups, None, &[])?;
                 return Ok(ExecResult::command(tag));
             }
@@ -503,7 +546,7 @@ pub(crate) fn exec_subscription(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<E
                 if plan.copy_data {
                     copy_published_tables(cx, &mut conn, &plan.sub.publications, false)?;
                 }
-                let (_, outcome) = run_ddl(cx, |ddl| ddl.store_subscription(plan.sub, false))?;
+                let (_, outcome) = run_ddl(cx, |ddl| ddl.store_subscription(plan.sub, true, false))?;
                 run_followups(cx, &outcome.follow_ups, None, &[])?;
                 Ok(())
             })();
@@ -522,7 +565,7 @@ pub(crate) fn exec_subscription(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<E
             let (plan, _) = run_ddl(cx, |ddl| ddl.prepare_alter_subscription(name, change))?;
             match plan {
                 AlterSubscriptionPlan::Store(sub) => {
-                    let (_, outcome) = run_ddl(cx, |ddl| ddl.store_subscription(sub, false))?;
+                    let (_, outcome) = run_ddl(cx, |ddl| ddl.store_subscription(sub, false, false))?;
                     run_followups(cx, &outcome.follow_ups, None, &[])?;
                 }
                 AlterSubscriptionPlan::Refresh { sub, copy_data } => {
@@ -531,7 +574,7 @@ pub(crate) fn exec_subscription(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<E
                     if copy_data {
                         copy_published_tables(cx, &mut conn, &sub.publications, true)?;
                     }
-                    let (_, outcome) = run_ddl(cx, |ddl| ddl.store_subscription(sub, false))?;
+                    let (_, outcome) = run_ddl(cx, |ddl| ddl.store_subscription(sub, false, false))?;
                     run_followups(cx, &outcome.follow_ups, None, &[])?;
                 }
             }
@@ -627,5 +670,34 @@ mod tests {
         assert_eq!(parse_targets(&cx, "s1", "host=h1,h2 port=5432").unwrap().len(), 2);
         assert_eq!(parse_targets(&cx, "s1", "host=h1 port=5432,5433").unwrap().len(), 2);
         assert_eq!(parse_targets(&cx, "s1", "host=h1,h2 port=5432,5433").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn subscription_race_proxy_and_uri_at_in_query() {
+        let opts = conninfo_options("postgresql://example.com/db?application_name=a@b").unwrap();
+        assert_eq!(opts.iter().find(|(k, _)| k == "host").map(|(_, v)| v.as_str()), Some("example.com"));
+        assert_eq!(opts.iter().find(|(k, _)| k == "dbname").map(|(_, v)| v.as_str()), Some("db"));
+        assert_eq!(opts.iter().find(|(k, _)| k == "application_name").map(|(_, v)| v.as_str()), Some("a@b"));
+        assert!(opts.iter().all(|(k, _)| k != "user"));
+
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
+        let defs = [pgarbor_catalog::ddl::ext_spec::DefItem {
+            name: "connect".into(),
+            value: Some(pgarbor_catalog::ddl::ext_spec::DefVal::Str("false".into())),
+            pos: None,
+            arg_pos: None,
+        }];
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            let plan = t.prepare_create_subscription("sub_a", "dbname=x", &["p".into()], &defs)?;
+            let dup = plan.sub.clone();
+            t.store_subscription(plan.sub.clone(), false, false).unwrap_err();
+            t.store_subscription(plan.sub, true, false)?;
+            assert_eq!(t.store_subscription(dup, true, false).unwrap_err().sqlstate, SqlState::DUPLICATE_OBJECT);
+            let bad = pgarbor_catalog::ddl::ext_spec::AlterSubscription::Connection("dbname=x sslkeylogfile=./log".into());
+            assert_eq!(t.prepare_alter_subscription("sub_a", &bad).err().expect("proxy denied").sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+            Ok(())
+        })
+        .unwrap();
+        let _ = env;
     }
 }

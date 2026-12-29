@@ -65,15 +65,16 @@ pub fn bm25_score(
 
     let eff_avgdl = if avgdl.is_finite() && avgdl > 0.0 { avgdl } else { dl };
     let b_clamped = b.clamp(0.0, 1.0);
-    let len_norm = if k1 == 0.0 {
+    let len_coeff = if k1 == 0.0 {
         0.0
     } else {
         let ratio = dl / eff_avgdl;
-        if ratio.is_finite() { k1 * (1.0 - b_clamped + b_clamped * ratio) } else { f64::INFINITY }
+        if ratio.is_finite() { 1.0 - b_clamped + b_clamped * ratio } else { f64::INFINITY }
     };
-    if !len_norm.is_finite() {
+    if !len_coeff.is_finite() {
         return 0.0;
     }
+    let len_norm = k1 * len_coeff;
 
     let idf = if doc_count > 0 {
         let n = doc_count as f64;
@@ -100,13 +101,19 @@ pub fn bm25_score(
         }
         if let Some(&count) = term_freqs.get(q.as_str()) {
             let tf = count as f64;
+            let num = tf * (k1 + 1.0);
             let denom = tf + len_norm;
-            if denom > 0.0 && denom.is_finite() {
-                let num = tf * (k1 + 1.0);
-                let term = if num.is_finite() { idf * num / denom } else { idf * tf * (k1 / denom) };
-                if term.is_finite() && term >= 0.0 {
-                    score += term;
-                }
+            let term = if num.is_finite() && denom.is_finite() && denom > 0.0 {
+                idf * (num / denom)
+            } else if k1 > 0.0 {
+                let inv_k1 = 1.0 / k1;
+                let denom_s = tf * inv_k1 + len_coeff;
+                if denom_s > 0.0 && denom_s.is_finite() { idf * (tf * (1.0 + inv_k1) / denom_s) } else { 0.0 }
+            } else {
+                0.0
+            };
+            if term.is_finite() && term >= 0.0 {
+                score += term;
             }
         }
     }
@@ -358,6 +365,18 @@ pub fn dispatch(name: &str, args: &[Datum]) -> Result<Datum> {
                 let doc_freq = int8_arg(args, 4, name)?;
                 let k1 = float8_arg(args, 5, name)?;
                 let b = float8_arg(args, 6, name)?;
+                if !avgdl.is_finite() || avgdl < 0.0 {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        "pgarbor_bm25 parameter avgdl must be finite and non-negative",
+                    ));
+                }
+                if doc_count < 0 {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        "pgarbor_bm25 parameter doc_count must be non-negative",
+                    ));
+                }
                 if doc_freq < 0 {
                     return Err(PgError::new(
                         SqlState::INVALID_PARAMETER_VALUE,
@@ -368,6 +387,12 @@ pub fn dispatch(name: &str, args: &[Datum]) -> Result<Datum> {
                     return Err(PgError::new(
                         SqlState::INVALID_PARAMETER_VALUE,
                         "pgarbor_bm25 parameter k1 must be finite and non-negative",
+                    ));
+                }
+                if !b.is_finite() {
+                    return Err(PgError::new(
+                        SqlState::INVALID_PARAMETER_VALUE,
+                        "pgarbor_bm25 parameter b must be finite",
                     ));
                 }
                 return Ok(Datum::Float8(bm25_score(query, doc, avgdl, doc_count, doc_freq, k1, b)));
@@ -534,6 +559,25 @@ mod tests {
             Datum::Int8(10), Datum::Int8(1), Datum::Float8(-0.5), Datum::Float8(0.75),
         ]);
         assert_eq!(neg_k1.unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        for (avgdl, n, b_val) in [
+            (-1.0, 10, 0.75),
+            (f64::NAN, 10, 0.75),
+            (f64::INFINITY, 10, 0.75),
+            (1.0, -1, 0.75),
+            (1.0, 10, f64::NAN),
+            (1.0, 10, f64::INFINITY),
+        ] {
+            let res = dispatch("pgarbor_bm25", &[
+                Datum::Text("q".into()), Datum::Text("q".into()), Datum::Float8(avgdl),
+                Datum::Int8(n), Datum::Int8(1), Datum::Float8(1.2), Datum::Float8(b_val),
+            ]);
+            assert_eq!(res.unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        }
+        let max_k1_tf1 = bm25_score("q", "q", 10.0, 100, 10, f64::MAX, 0.75);
+        let max_k1_tf2 = bm25_score("q", "q q", 10.0, 100, 10, f64::MAX, 0.75);
+        let max_k1_long = bm25_score("q", "q q", 1.0, 100, 10, f64::MAX, 0.75);
+        assert!(max_k1_tf2 > max_k1_tf1 && max_k1_tf1 > 0.0 && max_k1_long > 0.0);
+        assert!((max_k1_tf2 / max_k1_tf1 - (2.0 * (1.0 - 0.75 + 0.75 * 0.1)) / (1.0 - 0.75 + 0.75 * 0.2)).abs() < 1e-9);
         let neg_k = dispatch("pgarbor_rrf", &[Datum::Int4(1), Datum::Int4(2), Datum::Int4(-1)]);
         assert_eq!(neg_k.unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
     }
