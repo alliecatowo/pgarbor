@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { chromium, expect } from "@playwright/test";
+import { checkHealth } from "./health-workflow-check.mjs";
+import { checkPatch } from "./repository-setup-check.mjs";
 import { cleanup } from "./cloud-test-cleanup.mjs";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -67,6 +69,11 @@ try {
   await click("Activity");
   await click("Connect monitoring");
   for (const [link, slug, title] of [
+    [
+      /Monitor with GitHub Actions/,
+      "monitor-with-github-actions",
+      "Monitor with GitHub Actions",
+    ],
     [/Datadog US1 relay/, "send-metrics-to-datadog", "Send metrics to Datadog"],
     [/Send alerts to Sentry/, "send-alerts-to-sentry", "Send alerts to Sentry"],
   ]) {
@@ -81,6 +88,8 @@ try {
     expect(destination.hash).toBe("#" + slug);
     await guide.close();
   }
+  await page.getByText("Install GitHub health checks").click();
+  await checkPatch(page, page.getByRole("dialog"), ["health"]);
   await page.getByLabel("Monitoring password").fill(password);
   await click("Create metrics token");
   const token = await page.getByLabel("New metrics token").inputValue();
@@ -110,6 +119,10 @@ try {
     expect(output.includes(secret)).toBe(false);
   expect(output).toContain(
     "pgarbor_cloud_file_bytes " + save_image().length + "\n",
+  );
+  checkHealth(output);
+  console.log(
+    "Downloaded health patch applied and the workflow accepted the live metrics sample",
   );
   expect((await read(token)).status).toBe(429);
   const { keys } = await (await api.get(access, { headers })).json();

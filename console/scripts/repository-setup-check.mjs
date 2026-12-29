@@ -19,6 +19,17 @@ export async function pasteRepository(field, text) {
   }, text);
 }
 
+function source(path) {
+  return readFileSync(
+    new URL(
+      path.endsWith("/pgarbor-health.yml")
+        ? "../runtime/pgarbor-health.yml"
+        : "../../" + path,
+      import.meta.url,
+    ),
+    "utf8",
+  );
+}
 export async function checkPatch(page, region, files) {
   const [file] = await Promise.all([
     page.waitForEvent("download"),
@@ -43,9 +54,7 @@ export async function checkPatch(page, region, files) {
     expect(hunk).toBe("@@ -0,0 +1," + lines.length + " @@");
     expect(lines.every((line) => line.startsWith("+"))).toBe(true);
     const installed = lines.map((line) => line.slice(1) + "\n").join("");
-    expect(installed).toBe(
-      readFileSync(new URL("../../" + path, import.meta.url), "utf8"),
-    );
+    expect(installed).toBe(source(path));
   }
 
   const cwd = mkdtempSync(join(tmpdir(), "pgarbor-patch-"));
@@ -60,9 +69,7 @@ export async function checkPatch(page, region, files) {
     git();
     for (const key of files) {
       const path = ".github/workflows/pgarbor-" + key + ".yml";
-      expect(readFileSync(join(cwd, path), "utf8")).toBe(
-        readFileSync(new URL("../../" + path, import.meta.url), "utf8"),
-      );
+      expect(readFileSync(join(cwd, path), "utf8")).toBe(source(path));
     }
     expect(() => git("--check")).toThrow();
   } finally {

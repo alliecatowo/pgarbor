@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { checkHealth } from "./health-workflow-check.mjs";
 import { db, env } from "./cloud-test-db.mjs";
 import assert from "node:assert/strict";
 import { manageMetrics, scrape } from "../free/metrics.mjs";
@@ -91,7 +92,18 @@ db.exec(
 );
 await checkBackup(0, 0);
 db.exec("UPDATE github_backup SET expires=expires-130000");
-await checkBackup(1, 0);
+const overdue = await checkBackup(1, 0);
+assert.match(
+  checkHealth(overdue, { alarm: true }),
+  /Backup upload unconfirmed/,
+);
+assert.match(
+  checkHealth(
+    overdue.replace(/backup_expiry_seconds \d+/, "backup_expiry_seconds 1"),
+    { alarm: true },
+  ),
+  /Reconnect daily backups/,
+);
 db.exec(
   "UPDATE github_backup SET attempted=unixepoch()-1200,confirmed=unixepoch()-86400",
 );
@@ -109,3 +121,38 @@ assert.equal((await issue("test")).status, 409);
 db.exec("DELETE FROM workspace");
 assert.equal(db.prepare("SELECT count(*) n FROM metrics_key").get().n, 0);
 console.log("Metrics expiry, retention, p95, isolation and key policy passed");
+
+const healthy = body.replace("unconfirmed_15m 1", "unconfirmed_15m 0");
+const alarm = (sample, options) =>
+  checkHealth(sample, { ...options, alarm: true });
+checkHealth(healthy);
+assert.match(alarm(body), /interrupted/);
+assert.match(alarm(full), /Five or more/);
+assert.match(alarm(healthy, { required: "true" }), /No backup schedule/);
+assert.match(
+  alarm(healthy.replace("requests_today 42", "requests_today 108")),
+  /daily SQL/,
+);
+assert.match(
+  alarm(healthy.replace("file_bytes 2", "file_bytes 950000")),
+  /project file/,
+);
+assert.match(
+  alarm(healthy.replace(/token_expiry_seconds \d+/, "token_expiry_seconds 1")),
+  /Rotate/,
+);
+for (const sample of [
+  "",
+  healthy + healthy,
+  healthy + "::warning::sensitive",
+  healthy.replace("failed_15m 0", "failed_15m NaN"),
+])
+  assert.match(alarm(sample), /Could not verify/);
+for (const status of [0, 401, 429, 502])
+  assert.match(
+    alarm("sensitive", { status }),
+    /Could not verify|unavailable|throttled/,
+  );
+console.log(
+  "GitHub health workflow, threshold alerts, scrape failures and redaction passed",
+);

@@ -4,6 +4,7 @@ import { useState } from "react";
 import Link from "next/link";
 import { KeyRound, Radio, Copy, RefreshCw } from "lucide-react";
 import { Button } from "./ui/button";
+import { WorkflowSetup } from "./repository-setup";
 import { Input } from "./ui/input";
 
 type Key = {
@@ -189,6 +190,19 @@ export default function TokenAccess({
               ? "SQL API examples and limits ↗"
               : "Scrape configuration, dashboard and alerts ↗"}
           </Link>
+          {!app && (
+            <>
+              <Link
+                className="underline"
+                target="_blank"
+                rel="noopener noreferrer"
+                href="/docs/platform/#monitor-with-github-actions"
+              >
+                Monitor with GitHub Actions ↗
+              </Link>
+              <WorkflowSetup health />
+            </>
+          )}
           {!app && (
             <Link
               className="underline"

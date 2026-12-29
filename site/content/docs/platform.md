@@ -608,6 +608,20 @@ Check the token’s last read in the console, then find `pgarbor_cloud_requests_
 
 **Stop or rotate.** Keep the same alias and run `mise run cloud-monitor datadog-stop`. The Grafana stack’s `down` command leaves this independent relay running. Replace the files and restart before the 30-day metrics token expires. Revoke old credentials at both services. The two-token limit includes other collectors, so you may need to stop one during rotation.
 
+### Monitor with GitHub Actions
+
+Check PGArbor without running a collector. The workflow fails when it cannot verify the sample or a threshold is reached. Its summary shows what to check next. Anyone with access to Actions logs can see the alert categories. It omits the token, raw samples, SQL and project names.
+
+1. Open **Projects → Activity → Connect monitoring**. Create a dedicated monitoring token. In a trusted private GitHub repository with a protected default branch named `main`, restrict a `pgarbor-monitor` environment to that branch. Store the token there as the Actions secret `PGARBOR_METRICS_TOKEN`. Protect workflow edits and avoid required manual approvals for unattended runs.
+2. Choose **Install GitHub health checks → Download Git patch**. Inspect and apply the patch on a new branch. Merge the workflow after review. No checkout or repository permissions are required. The schedule stays disabled until you opt in.
+3. Under **Actions → PGArbor health**, run the workflow on `main`. Check the summary and the token’s last read. Set the repository variable `PGARBOR_REQUIRE_BACKUP` to `true` to alert if the backup connection is missing, including after a disconnection. By default only configured schedules are checked.
+4. Enable [GitHub Actions failure notifications](https://docs.github.com/en/actions/concepts/workflows-and-actions/notifications-for-workflow-runs). Run again with **Fail deliberately** selected. The drill fails without requesting metrics. Confirm you receive the notification. Scheduled notifications go to the workflow creator or the last person who changed the cron schedule. The manual drill tests your own notification settings.
+5. Set repository variable `PGARBOR_HEALTH_ENABLED` to `true` to request a run every ten minutes, up to 144 runs per day. Check your Actions allowance first. Verify a scheduled run actually finishes. GitHub can delay or skip runs, and a missing run cannot report its own failure.
+
+The check flags unconfirmed or overdue backups, credentials with less than three days left, file or daily SQL usage at 90%, interrupted compute and five or more failed requests in the last 15 minutes. One sample is enough to fail a run. Short incidents can fall between samples. Repeated failures can generate repeated notifications. For sustained alerts and recovery notices use [Alertmanager](#send-alerts-to-slack-or-a-webhook).
+
+To rotate, replace the secret with a new token and verify a successful read before revoking the old token. To stop, disable the workflow in Actions, revoke the token in PGArbor and delete the secret.
+
 ### Send alerts to Slack or a webhook
 
 The local monitor evaluates seven rules. Delivery is off by default. Run the monitor on a machine that stays online. For a production on-call rotation, monitor that machine independently.

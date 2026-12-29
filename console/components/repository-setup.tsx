@@ -117,12 +117,19 @@ export function RepositoryFields({ backup = false }: { backup?: boolean }) {
 }
 
 type Access = { previews: number; preview_checks: number; queries: number };
-export function WorkflowSetup({ access }: { access?: Access }) {
+export function WorkflowSetup({
+  access,
+  health = false,
+}: {
+  access?: Access;
+  health?: boolean;
+}) {
   const [imports, include] = useState(false);
   const [busy, lock] = useState(false);
   const [error, fail] = useState("");
   const files: string[] = [];
-  if (!access) files.push("backup");
+  if (health) files.push("health");
+  else if (!access) files.push("backup");
   else {
     if (access.previews) {
       files.push("preview-event", "preview");
@@ -180,13 +187,24 @@ export function WorkflowSetup({ access }: { access?: Access }) {
   return (
     <details className="min-w-0 rounded-lg bg-muted p-3 text-sm">
       <summary className="cursor-pointer font-medium">
-        Install workflows
+        {health ? "Install GitHub health checks" : "Install workflows"}
       </summary>
       <div className="grid min-w-0 gap-3 mt-2">
-        <p>
-          Protect main and restrict the pgarbor-cloud environment to main before
-          enabling Actions. Review these new files in a pull request.
-        </p>
+        {health ? (
+          <p>
+            Use a private repository. Protect main and restrict the
+            pgarbor-monitor environment to main. Store a dedicated monitoring
+            token as the environment secret{" "}
+            <code className="break-all">PGARBOR_METRICS_TOKEN</code>. Test
+            manually before enabling the ten-minute schedule. Actions charges
+            may apply.
+          </p>
+        ) : (
+          <p>
+            Protect main and restrict the pgarbor-cloud environment to main
+            before enabling Actions. Review these new files in a pull request.
+          </p>
+        )}
         {!!access?.previews && (
           <label className="flex gap-2 items-start">
             <input
