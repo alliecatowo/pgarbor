@@ -403,12 +403,14 @@ fn flatten_or_args(args: &[BoundExpr], out: &mut Vec<BoundExpr>) {
 
 /// The arms of an OR, with those that compare one key column of a btree with a value by the same operator put together, where the first of
 /// them is (PG `group_similar_or_args`): one search finds the rows of all of them.
+type ArmGroup = (Option<(i16, OpRef, Oid)>, Vec<BoundExpr>);
+
 fn grouped_arms(env: &CatalogEnv, table: Oid, rt: u32, arms: &[BoundExpr]) -> Vec<BoundExpr> {
     let is_key = |attnum: i16| {
         let has_key = |i: &Index| i.key_columns().iter().any(|k| k.column == Some(attnum));
         crate::system_index::indexes_of(env, table).iter().any(|i| i.valid && i.stale_keys(env).is_none() && i.method == IndexMethod::Btree && has_key(i))
     };
-    let mut groups: Vec<(Option<(i16, OpRef, Oid)>, Vec<BoundExpr>)> = Vec::new();
+    let mut groups: Vec<ArmGroup> = Vec::new();
     for arm in arms {
         let key = index::comparison(env, arm, rt).filter(|(attnum, ..)| is_key(*attnum));
         match groups.iter_mut().find(|(k, _)| key.is_some() && *k == key) {

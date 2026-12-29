@@ -151,7 +151,7 @@ fn collect(item: &FromItem, nullable: bool, found: &mut dyn FnMut(u32, bool)) {
 /// The conditions of other queries must not be mixed with those of a `security_barrier` view.
 pub(crate) fn is_barrier(st: &PlannerState, view: Option<Oid>) -> bool {
     let view = view.and_then(|oid| st.ctx.env.snapshot().relation(oid));
-    view.is_some_and(|rel| pgarbor_sql::binder::ddl_view::is_security_barrier(rel))
+    view.is_some_and(pgarbor_sql::binder::ddl_view::is_security_barrier)
 }
 
 /// Has `query` neither a WITH clause nor one of those that work on its result?
@@ -334,11 +334,10 @@ fn pull_up(sel: &mut BoundSelect, rt: u32) -> Result<Vec<u32>> {
             _ => return Err(PgError::internal(format!("sub-select has no column {}", c.attnum))),
         };
         walk_expr(&mut value, 0, &mut |x, inner| {
-            if let ExprKind::Column(c) = &mut x.kind {
-                if c.levels_up >= inner {
+            if let ExprKind::Column(c) = &mut x.kind
+                && c.levels_up >= inner {
                     c.levels_up += depth;
                 }
-            }
             Ok(false)
         })?;
         *e = value;

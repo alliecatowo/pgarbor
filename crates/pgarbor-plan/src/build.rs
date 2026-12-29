@@ -34,6 +34,7 @@
 //!    `Distinct`/`Sort`/`Limit` and a final projection dropping junk entries (`n_visible`), `LockRows`
 //!    for `q.locking` (applied above step 3, see `wrap_lock_rows`; LIMIT without ORDER BY then locks
 //!    only the rows pulled; with ORDER BY the rows are sorted below `LockRows`, so the same holds).
+//!
 //! `QueryBody::Values` -> a `Values` scan wrapped by sort/limit; `QueryBody::SetOp` ->
 //! `setop::build_setop` then sort/limit. CTEs of the query are registered first with
 //! `cte::register_ctes` (they must be available to every reference, including from sub-queries).
@@ -681,8 +682,8 @@ fn simplify_select_exprs(st: &mut PlannerState, sel: &BoundSelect) -> Result<Bou
 /// Expand whole-row references to `FROM (VALUES ...)` inside `IS [NOT] NULL` into `ROW(...)`
 /// so `simplify::split_row_test` breaks them into per-field tests matching PG 18.7 (bug #14235).
 fn expand_values_whole_row_null_tests(range_table: &[RangeEntry], e: &mut BoundExpr) {
-    if let ExprKind::NullTest(nt) = &mut e.kind {
-        if nt.row_semantics
+    if let ExprKind::NullTest(nt) = &mut e.kind
+        && nt.row_semantics
             && let ExprKind::Column(c) = &nt.arg.kind
             && c.levels_up == 0
             && c.attnum == 0
@@ -698,7 +699,6 @@ fn expand_values_whole_row_null_tests(range_table: &[RangeEntry], e: &mut BoundE
             let row = pgarbor_sql::ir::RowExpr { args, names, explicit_cast: false, join_alias: None, version: None };
             nt.arg = BoundExpr::new(ExprKind::Row(Box::new(row)), nt.arg.ty);
         }
-    }
     e.for_each_child_mut(&mut |child| expand_values_whole_row_null_tests(range_table, child));
 }
 
@@ -788,12 +788,11 @@ fn inline_simple_range_funcs(st: &mut PlannerState, sel: &BoundSelect, q: &Bound
         let mut valid_refs = true;
         for e in &mut exprs {
             walk_expr(e, 0, &mut |x, depth| {
-                if let ExprKind::Column(c) = &x.kind {
-                    if c.levels_up == depth && (c.rt_index == rt || !live_rts.contains(&c.rt_index)) {
+                if let ExprKind::Column(c) = &x.kind
+                    && c.levels_up == depth && (c.rt_index == rt || !live_rts.contains(&c.rt_index)) {
                         valid_refs = false;
                         return Ok(true);
                     }
-                }
                 Ok(false)
             })?;
         }
@@ -1610,10 +1609,9 @@ fn push_order_by_into_union_all(sel: &BoundSelect, q: &BoundQuery) -> Option<(Bo
     let RangeKind::Subquery { query } = &mut new_sel.range_table[0].kind else {
         return None;
     };
-    *query = Box::new(new_sub);
-    let mut next_attnum = width as i16 + 1;
+    **query = new_sub;
     let mut remap_idx: Vec<(usize, usize)> = Vec::with_capacity(to_push.len());
-    for (orig_idx, expr) in to_push {
+    for (next_attnum, (orig_idx, expr)) in (width as i16 + 1..).zip(to_push) {
         new_sel.range_table[0].columns.push(pgarbor_sql::ir::RangeColumn {
             name: "?column?".to_string(),
             ty: expr.ty,
@@ -1628,7 +1626,6 @@ fn push_order_by_into_union_all(sel: &BoundSelect, q: &BoundQuery) -> Option<(Bo
             origin: None,
         });
         remap_idx.push((orig_idx, junk_idx));
-        next_attnum += 1;
     }
     for key in &mut new_q.order_by {
         if let Some((_, junk_idx)) = remap_idx.iter().find(|(orig, _)| *orig == key.target_idx) {

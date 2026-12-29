@@ -125,7 +125,7 @@ impl PlannerInfo {
     /// PG `build_join_rel`.
     pub(crate) fn build_join_rel(&mut self, st: &PlannerState, joinrelids: Relids, outer_rel: RelId, inner_rel: RelId, sjinfo: &Special, restrictlist: &[usize]) -> Result<RelId> {
         let rows = self.set_joinrel_size_estimates(st, joinrelids, (outer_rel, inner_rel), sjinfo, restrictlist)?;
-        let mut joinrel = RelOptInfo::new(RelOptKind::JoinRel, joinrelids, rows, self.p.width(st, joinrelids));
+        let mut joinrel = RelOptInfo::new(RelOptKind::Join, joinrelids, rows, self.p.width(st, joinrelids));
         let (outer, inner) = (&self.rels[outer_rel], &self.rels[inner_rel]);
         joinrel.target_cost = self.p.computed_cost(st, joinrelids, &[outer.relids, inner.relids]);
         joinrel.consider_startup = self.tuple_fraction > 0.0;
@@ -166,7 +166,7 @@ impl PlannerInfo {
     /// PG `build_child_join_rel`.
     pub(crate) fn build_child_join_rel(&mut self, st: &PlannerState, outer_rel: RelId, inner_rel: RelId, parent_joinrel: RelId, restrictlist: &[usize], sjinfo: &Special) -> Result<RelId> {
         let parent = &self.rels[parent_joinrel];
-        let mut joinrel = RelOptInfo::new(RelOptKind::OtherJoinRel, parent.relids, 0.0, 0.0);
+        let mut joinrel = RelOptInfo::new(RelOptKind::OtherJoin, parent.relids, 0.0, 0.0);
         joinrel.consider_startup = self.tuple_fraction > 0.0;
         joinrel.target_cost = parent.target_cost;
         joinrel.joininfo.clone_from(&parent.joininfo);
@@ -275,8 +275,8 @@ impl PlannerInfo {
             }
         }
         // The keys can also be known to be equal by the equivalence classes.
-        for ipk in 0..partnatts {
-            if pk_known_equal[ipk] {
+        for (ipk, known_eq) in pk_known_equal.iter_mut().enumerate().take(partnatts) {
+            if *known_eq {
                 continue;
             }
             let key = &part_scheme.keys[ipk];
@@ -295,7 +295,7 @@ impl PlannerInfo {
             if !known {
                 return false;
             }
-            pk_known_equal[ipk] = true;
+            *known_eq = true;
         }
         true
     }
@@ -354,7 +354,7 @@ impl PlannerInfo {
                 pclauses.push(*c);
             }
         }
-        let is_child_join = self.rels[joinrel].reloptkind == RelOptKind::OtherJoinRel
+        let is_child_join = self.rels[joinrel].reloptkind == RelOptKind::OtherJoin
             || inner_path.relids.iter().any(|id| crate::partitionwise::parent_outer_rows(self.p.level, id).is_some());
         let inner_enforced = if is_child_join { self.param_path_clause_serials(inner_path) } else { Vec::new() };
         let mut dropped_ecs = Vec::new();

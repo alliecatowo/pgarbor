@@ -341,11 +341,10 @@ pub(crate) fn split_partial(
         let mut waiting = vec![part];
         while let Some(next) = waiting.pop() {
             waiting.extend(next.parts.iter().rev());
-            if next.parts.is_empty() {
-                if let Some(at) = remaining.iter().position(|s| table_of(s) == Some(next.table)) {
+            if next.parts.is_empty()
+                && let Some(at) = remaining.iter().position(|s| table_of(s) == Some(next.table)) {
                     leaves.push(remaining.remove(at));
                 }
-            }
         }
         if leaves.is_empty() {
             continue;
@@ -646,11 +645,10 @@ impl Template {
         let mut waiting: Vec<&PartNode> = vec![part];
         while let Some(next) = waiting.pop() {
             waiting.extend(next.parts.iter().rev());
-            if next.parts.is_empty() {
-                if let Some(at) = scans.iter().position(|s| table_of(s) == Some(next.table)) {
+            if next.parts.is_empty()
+                && let Some(at) = scans.iter().position(|s| table_of(s) == Some(next.table)) {
                     leaves.push(scans.remove(at));
                 }
-            }
         }
         match leaves.len() {
             0 => Ok(()),

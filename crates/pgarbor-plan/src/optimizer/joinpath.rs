@@ -93,7 +93,7 @@ fn user_alias_builtin_type(env: &pgarbor_catalog::CatalogEnv, ty: pgarbor_types:
     if info.typtype != b'b' {
         return None;
     }
-    pgarbor_types::io::builtin_with_input(&info.input).map(|b| pgarbor_types::TypeId::of(b.oid))
+    pgarbor_types::io::builtin_with_input(info.input).map(|b| pgarbor_types::TypeId::of(b.oid))
 }
 
 fn user_alias_hashable(st: &PlannerState, c: &super::initsplan::Clause) -> bool {
@@ -182,21 +182,18 @@ impl PlannerInfo {
             let out = e
                 .clone()
                 .transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
-                    if let ExprKind::Column(c) = &node.kind {
-                        if c.levels_up == 0 {
+                    if let ExprKind::Column(c) = &node.kind
+                        && c.levels_up == 0 {
                             let entry = super::relids::NullSets::entry(c.rt_index);
                             let nullable = p.nulls.joins(c.rt_index);
                             let has_live_oj = p.specials.iter().any(|s| s.id != 0 && nullable.has(s.id));
-                            if !has_live_oj {
-                                if let Some(comp) = p.computed(entry, c.attnum) {
-                                    if let Some(inner) = resolve(p, &comp.expr, depth + 1) {
+                            if !has_live_oj
+                                && let Some(comp) = p.computed(entry, c.attnum)
+                                    && let Some(inner) = resolve(p, &comp.expr, depth + 1) {
                                         return Ok(inner);
                                     }
-                                }
-                            }
                             ok = false;
                         }
-                    }
                     Ok(node)
                 })
                 .ok()?;
@@ -223,11 +220,10 @@ impl PlannerInfo {
                 return None;
             }
             // Cached values are told apart as the condition tells them apart (PG `paraminfo_get_equal_hashops`).
-            if let ExprKind::Op(o) = &c.expr.kind {
-                if st.ctx.env.collation_info(o.op.collation).is_some() && !crate::join::collations_agree(st, expr.collation, o.op.collation) {
+            if let ExprKind::Op(o) = &c.expr.kind
+                && st.ctx.env.collation_info(o.op.collation).is_some() && !crate::join::collations_agree(st, expr.collation, o.op.collation) {
                     expr.collation = o.op.collation;
                 }
-            }
             if !param_exprs.contains(&expr) {
                 param_exprs.push(expr);
             }
@@ -256,11 +252,10 @@ impl PlannerInfo {
         let mut outer_params: Vec<BoundExpr> = Vec::new();
         for key in &param_exprs {
             key.walk(&mut |e| {
-                if let ExprKind::Column(c) = &e.kind {
-                    if c.levels_up > 0 && !outer_params.contains(e) {
+                if let ExprKind::Column(c) = &e.kind
+                    && c.levels_up > 0 && !outer_params.contains(e) {
                         outer_params.push(e.clone());
                     }
-                }
                 true
             });
         }
@@ -693,24 +688,22 @@ impl PlannerInfo {
                 if sortkeycnt < num_sortkeys { s.trim_mergeclauses_for_inner_pathkeys(&mergeclauses, trialsortkeys, outer, inner) } else { mergeclauses.clone() }
             };
             let innerpath = get_cheapest_path_for_pathkeys(&self.rels[innerrel].pathlist, trialsortkeys, Relids::EMPTY, CostSelector::Total, is_partial);
-            if let Some(innerpath) = innerpath {
-                if cheapest_total_inner.as_ref().is_none_or(|c| compare_path_costs(&innerpath, c, CostSelector::Total).is_lt()) {
+            if let Some(innerpath) = innerpath
+                && cheapest_total_inner.as_ref().is_none_or(|c| compare_path_costs(&innerpath, c, CostSelector::Total).is_lt()) {
                     let clauses = clauses_now(self);
                     self.try_mergejoin_path(st, joinrel, (outerpath, &[]), (&innerpath, &[]), merge_pathkeys, &clauses, jointype, extra, is_partial)?;
                     newclauses = Some(clauses);
                     cheapest_total_inner = Some(innerpath);
                 }
-            }
             let innerpath = get_cheapest_path_for_pathkeys(&self.rels[innerrel].pathlist, trialsortkeys, Relids::EMPTY, CostSelector::Startup, is_partial);
-            if let Some(innerpath) = innerpath {
-                if cheapest_startup_inner.as_ref().is_none_or(|c| compare_path_costs(&innerpath, c, CostSelector::Startup).is_lt()) {
+            if let Some(innerpath) = innerpath
+                && cheapest_startup_inner.as_ref().is_none_or(|c| compare_path_costs(&innerpath, c, CostSelector::Startup).is_lt()) {
                     if !cheapest_total_inner.as_ref().is_some_and(|c| Rc::ptr_eq(c, &innerpath)) {
                         let clauses = newclauses.unwrap_or_else(|| clauses_now(self));
                         self.try_mergejoin_path(st, joinrel, (outerpath, &[]), (&innerpath, &[]), merge_pathkeys, &clauses, jointype, extra, is_partial)?;
                     }
                     cheapest_startup_inner = Some(innerpath);
                 }
-            }
             if useallclauses {
                 break;
             }
@@ -906,11 +899,10 @@ impl PlannerInfo {
         }
         let Some(cheapest_partial_outer) = self.rels[outerrel].partial_pathlist.first().cloned() else { return Ok(()) };
         let cheapest_partial_inner = self.rels[innerrel].partial_pathlist.first().cloned();
-        if save_jointype != JoinType::UniqueInner && st.ctx.options.parallel.hash && shares_hash_table(jointype) {
-            if let Some(partial_inner) = cheapest_partial_inner {
+        if save_jointype != JoinType::UniqueInner && st.ctx.options.parallel.hash && shares_hash_table(jointype)
+            && let Some(partial_inner) = cheapest_partial_inner {
                 self.try_partial_hashjoin_path(st, joinrel, &cheapest_partial_outer, &partial_inner, &hashclauses, jointype, extra, true)?;
             }
-        }
         let cheapest_safe_inner = if matches!(save_jointype, JoinType::Full | JoinType::Right | JoinType::RightAnti) {
             None
         } else if cheapest_total_inner.parallel_safe {
@@ -1116,7 +1108,7 @@ mod tests {
         };
         let mut root = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
         let inner_rel = root.add_rel(super::super::pathnodes::RelOptInfo::new(
-            super::super::pathnodes::RelOptKind::BaseRel,
+            super::super::pathnodes::RelOptKind::Base,
             Relids::one(1),
             10.0,
             8.0,
@@ -1606,21 +1598,21 @@ mod tests {
         assert_eq!(p.relids(&nulled_col), Relids::one(1).with(3));
         let mut info = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
         let r1 = info.add_rel(super::super::pathnodes::RelOptInfo::new(
-            super::super::pathnodes::RelOptKind::BaseRel,
+            super::super::pathnodes::RelOptKind::Base,
             Relids::one(1),
             1.0,
             11.0,
         ));
         info.join_rel_hash.insert(Relids::one(1), r1);
         let r2 = info.add_rel(super::super::pathnodes::RelOptInfo::new(
-            super::super::pathnodes::RelOptKind::BaseRel,
+            super::super::pathnodes::RelOptKind::Base,
             Relids::one(2),
             1.0,
             32.0,
         ));
         info.join_rel_hash.insert(Relids::one(2), r2);
         let outer_rel = info.add_rel(super::super::pathnodes::RelOptInfo::new(
-            super::super::pathnodes::RelOptKind::JoinRel,
+            super::super::pathnodes::RelOptKind::Join,
             Relids::one(1).with(3),
             2.0,
             11.0,
@@ -1734,7 +1726,7 @@ mod tests {
         };
         let mut info = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
         let mut rel1 = super::super::pathnodes::RelOptInfo::new(
-            super::super::pathnodes::RelOptKind::BaseRel,
+            super::super::pathnodes::RelOptKind::Base,
             Relids::one(1),
             2550.0,
             4.0,
@@ -1743,14 +1735,14 @@ mod tests {
         let r1 = info.add_rel(rel1);
         info.join_rel_hash.insert(Relids::one(1), r1);
         let r2 = info.add_rel(super::super::pathnodes::RelOptInfo::new(
-            super::super::pathnodes::RelOptKind::BaseRel,
+            super::super::pathnodes::RelOptKind::Base,
             Relids::one(2),
             1.0,
             4.0,
         ));
         info.join_rel_hash.insert(Relids::one(2), r2);
         let outer_rel = info.add_rel(super::super::pathnodes::RelOptInfo::new(
-            super::super::pathnodes::RelOptKind::JoinRel,
+            super::super::pathnodes::RelOptKind::Join,
             Relids::one(1),
             10000.0,
             4.0,
@@ -1984,14 +1976,14 @@ mod tests {
         };
         let mut info = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
         let r1 = info.add_rel(super::super::pathnodes::RelOptInfo::new(
-            super::super::pathnodes::RelOptKind::BaseRel,
+            super::super::pathnodes::RelOptKind::Base,
             Relids::one(1),
             3.0,
             8.0,
         ));
         info.join_rel_hash.insert(Relids::one(1), r1);
         let r2 = info.add_rel(super::super::pathnodes::RelOptInfo::new(
-            super::super::pathnodes::RelOptKind::BaseRel,
+            super::super::pathnodes::RelOptKind::Base,
             Relids::one(2),
             1.0,
             8.0,

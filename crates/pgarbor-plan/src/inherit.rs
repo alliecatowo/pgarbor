@@ -76,19 +76,18 @@ fn check_translation(parent: &Relation, member: &Relation) -> Result<()> {
 /// Rewrite `Column{levels_up: 0, rt_index: rt, attnum > 0}` through `map` (parent attnum -> member attnum).
 pub fn map_columns(e: BoundExpr, rt: u32, map: &[Option<i16>]) -> Result<BoundExpr> {
     e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
-        if let ExprKind::Column(c) = &x.kind {
-            if c.levels_up == 0 && c.rt_index == rt && c.attnum > 0 {
+        if let ExprKind::Column(c) = &x.kind
+            && c.levels_up == 0 && c.rt_index == rt && c.attnum > 0 {
                 let mapped = map.get((c.attnum - 1) as usize).copied().flatten();
                 return match mapped {
                     Some(a) => {
-                        let mut c2 = c.clone();
+                        let mut c2 = *c;
                         c2.attnum = a;
                         Ok(BoundExpr::new(ExprKind::Column(c2), x.ty))
                     }
                     None => Ok(BoundExpr::null(x.ty)),
                 };
             }
-        }
         Ok(x)
     })
 }
@@ -134,21 +133,20 @@ impl Translation {
             // A row that a level above converted: convert once, straight to that type (as PG does). Only
             // into such a conversion: any other cast of the row (`::text`) reads the converted row.
             if let (ExprKind::Cast(outer), Some(_)) = (&mut x.kind, &self.row) {
-                if let (true, ExprKind::Cast(inner)) = (is_row_conversion(outer), &outer.arg.kind) {
-                    if matches!(&inner.arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == self.to && c.attnum == 0)
+                if let (true, ExprKind::Cast(inner)) = (is_row_conversion(outer), &outer.arg.kind)
+                    && matches!(&inner.arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == self.to && c.attnum == 0)
                         && inner.plan.to == outer.plan.from
                     {
                         outer.plan.from = inner.plan.from;
                         outer.arg = inner.arg.clone();
                     }
-                }
                 return Ok(x);
             }
             let ExprKind::Column(c) = &x.kind else { return Ok(x) };
             if c.levels_up != 0 || c.rt_index != self.from {
                 return Ok(x);
             }
-            let mut to = c.clone();
+            let mut to = *c;
             to.rt_index = self.to;
             if let (0, Some(plan)) = (c.attnum, &self.row) {
                 let own = BoundExpr { kind: ExprKind::Column(to), ty: plan.from, ..x };
@@ -169,8 +167,8 @@ impl Translation {
     pub(crate) fn back(&self, e: BoundExpr) -> Result<Option<BoundExpr>> {
         let mut known = true;
         let e = e.transform(&mut |mut x: BoundExpr| -> Result<BoundExpr> {
-            if let ExprKind::Column(c) = &mut x.kind {
-                if c.levels_up == 0 && c.rt_index == self.to {
+            if let ExprKind::Column(c) = &mut x.kind
+                && c.levels_up == 0 && c.rt_index == self.to {
                     c.rt_index = self.from;
                     if c.attnum > 0 {
                         match self.map.iter().position(|a| *a == Some(c.attnum)) {
@@ -179,7 +177,6 @@ impl Translation {
                         }
                     }
                 }
-            }
             Ok(x)
         })?;
         Ok(known.then_some(e))
@@ -385,13 +382,11 @@ pub(crate) fn excluded(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[
         for check in &mut known {
             let named = std::mem::replace(check, BoundExpr::bool_const(true));
             *check = named.transform(&mut |e: BoundExpr| -> Result<BoundExpr> {
-                if let ExprKind::Column(c) = &e.kind {
-                    if c.levels_up == 0 && c.rt_index == rt {
-                        if let Some((.., expr)) = generated.iter().find(|(attnum, ..)| *attnum == c.attnum) {
+                if let ExprKind::Column(c) = &e.kind
+                    && c.levels_up == 0 && c.rt_index == rt
+                        && let Some((.., expr)) = generated.iter().find(|(attnum, ..)| *attnum == c.attnum) {
                             return Ok(expr.clone());
                         }
-                    }
-                }
                 Ok(e)
             })?;
         }
@@ -554,11 +549,10 @@ fn member_paths(
         } else {
             goal.order[..in_member.leading(&choice.order, &keys)].to_vec()
         };
-        if let index::Pick::Index(_, dir) = &choice.pick {
-            if order.is_empty() && (*dir == ScanDirection::Backward || !choice.narrows) {
+        if let index::Pick::Index(_, dir) = &choice.pick
+            && order.is_empty() && (*dir == ScanDirection::Backward || !choice.narrows) {
                 continue;
             }
-        }
         let (whole, member) = (Rc::clone(whole), member.clone());
         let wanted = Wanted { keys: keys.clone(), loops: goal.loops, pick: Some(choice.pick), ..Wanted::default() };
         let path = Path::new(st, choice.cost, rows, width, move |st| plan_member(st, &whole, &member, wanted.clone()));

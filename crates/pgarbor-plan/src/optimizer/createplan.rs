@@ -681,7 +681,7 @@ impl PlannerInfo {
             UniqueMethod::Hash if exprs.iter().all(|e| matches!(renamed_column(st, e.clone()).kind, ExprKind::Column(_))) => {
                 let mut group_keys: Vec<BoundExpr> = Vec::new();
                 let mut key_raws: Vec<BoundExpr> = Vec::new();
-                for (raw, e) in by.exprs.iter().zip(exprs.into_iter()) {
+                for (raw, e) in by.exprs.iter().zip(exprs) {
                     let key = renamed_column(st, e);
                     if !group_keys.contains(&key) {
                         group_keys.push(key);
@@ -885,11 +885,10 @@ impl PlannerInfo {
                         if let Some(better) = self.earlier_ec_member(ec_id, arg, join.outer.relids, ovars) {
                             *arg = better;
                         }
-                    } else if arg_relids.within(join.inner.relids) {
-                        if let Some(better) = self.earlier_ec_member(ec_id, arg, join.inner.relids, ivars) {
+                    } else if arg_relids.within(join.inner.relids)
+                        && let Some(better) = self.earlier_ec_member(ec_id, arg, join.inner.relids, ivars) {
                             *arg = better;
                         }
-                    }
                 }
             }
             if matches!(&e.kind, ExprKind::Const(pgarbor_types::Datum::Bool(true))) {
@@ -912,7 +911,7 @@ impl PlannerInfo {
             JoinType::RightAnti => (&join.inner, &join.outer, outer),
             _ => return None,
         };
-        self.p.from_left_join(joinrel, kept.relids, gone.relids).then(|| (node.vars.clone(), node.out.clone()))
+        self.p.is_left_join_anti(joinrel, kept.relids, gone.relids).then(|| (node.vars.clone(), node.out.clone()))
     }
 
     #[allow(clippy::type_complexity)]
@@ -1396,7 +1395,7 @@ mod tests {
         let leftover = p.equate(&st, clause, 0)?;
         assert!(leftover.is_none());
         let mut info = PlannerInfo::new(p, Rc::new(lp.clone()), &crate::paths::Goal::default());
-        let rel = info.add_rel(RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 4.0, 4.0));
+        let rel = info.add_rel(RelOptInfo::new(RelOptKind::Base, Relids::one(1), 4.0, 4.0));
         let path = Path {
             parent: rel,
             relids: Relids::one(1),

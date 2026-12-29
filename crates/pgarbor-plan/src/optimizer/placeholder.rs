@@ -42,7 +42,7 @@ impl Problem {
     pub(super) fn meet_computed(&mut self, st: &PlannerState, lp: &LogicalPlan, outer: &Visible, visible: &mut Visible) {
         let mut all_rels = lp.rels.clone();
         collect_all_rels(lp, &mut all_rels);
-        let mut ready: Vec<u32> = lp.rels.iter().copied().collect();
+        let mut ready: Vec<u32> = lp.rels.to_vec();
         let mut extra: Vec<u32> = st
             .computed
             .iter()
@@ -154,14 +154,13 @@ impl Problem {
             return self.plain(e);
         }
         e.clone().transform(&mut |mut e: BoundExpr| {
-            if let ExprKind::Column(c) = &mut e.kind {
-                if c.levels_up == 0 {
+            if let ExprKind::Column(c) = &mut e.kind
+                && c.levels_up == 0 {
                     c.rt_index = NullSets::entry(c.rt_index);
                     if let Some(c) = self.computed(c.rt_index, c.attnum).filter(|c| !there(c)) {
                         return self.spread(&c.expr, there);
                     }
                 }
-            }
             Ok(e)
         })
     }

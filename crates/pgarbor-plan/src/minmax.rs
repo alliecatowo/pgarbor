@@ -402,11 +402,10 @@ fn disabled_nodes(node: &PlanNode, options: &PlanOptions) -> usize {
 
 fn one_level_down(e: BoundExpr) -> Result<BoundExpr> {
     e.transform(&mut |mut n: BoundExpr| {
-        if let ExprKind::Column(c) = &mut n.kind {
-            if c.levels_up > 0 {
+        if let ExprKind::Column(c) = &mut n.kind
+            && c.levels_up > 0 {
                 c.levels_up += 1;
             }
-        }
         Ok(n)
     })
 }

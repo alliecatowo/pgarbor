@@ -32,6 +32,7 @@
 //!   before (re)starting the inner subtree) — index nested-loop joins;
 //! * `SubPlanRef::args[i]` for a correlated sub-plan;
 //! * `CteScan`/`RecursiveUnion` have no parameters.
+//!
 //! `levels_up: n` skips `n` further such boundaries (a sub-plan inside a sub-plan referring two
 //! levels out). An *uncorrelated* sub-plan is executed once and its result cached.
 //!
@@ -191,7 +192,8 @@ impl PlanNode {
             | NodeKind::Filter(_)
             | NodeKind::Sort(_)
             | NodeKind::Aggregate(_)
-            | NodeKind::Distinct(_) => {
+            | NodeKind::Distinct(_)
+            | NodeKind::Limit(_) => {
                 self.children().into_iter().for_each(|c| c.driving_scans(found))
             }
             _ => {}
@@ -415,7 +417,8 @@ impl PlanNode {
 }
 
 /// Node variants (module docs for the row layout of each).
-// CONTRACT
+// CONTRACT: public enum layout is shared across workspace crates; boxing variants is a cross-crate breaking change.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum NodeKind {
     /// One row of constant-ish expressions, no input (`SELECT 1`, `INSERT ... VALUES` single row
@@ -1620,7 +1623,8 @@ pub struct SubPlanDef {
 }
 
 /// CTE body.
-// CONTRACT
+// CONTRACT: public enum layout is shared across workspace crates; boxing variants is a cross-crate breaking change.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum CteBodyPlan {
     /// Plain query: executed lazily on first reference, result buffered; referenced by `CteScan`.

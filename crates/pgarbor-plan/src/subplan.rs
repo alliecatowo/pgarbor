@@ -429,9 +429,9 @@ fn plan_one_sublink_with_top(
     // converting it to an uncorrelated hashed ANY subplan with `unknown_eq_false = true` (NULL
     // behaves as FALSE, matching EXISTS even outside top-level quals) and pick the cheaper one
     // (preserving PG's SubPlan numbering when ANY wins).
-    if kind == SubLinkKind::Exists && !is_initplan {
-        if let Some(simple_exists) = &tested {
-            if let Some(hashed_any) = try_exists_to_any(
+    if kind == SubLinkKind::Exists && !is_initplan
+        && let Some(simple_exists) = &tested
+            && let Some(hashed_any) = try_exists_to_any(
                 st,
                 simple_exists,
                 &root,
@@ -442,8 +442,6 @@ fn plan_one_sublink_with_top(
             )? {
                 return Ok(hashed_any);
             }
-        }
-    }
     let (mut test, mut ops) = (test, ops);
     let mut inlined_test: Option<BoundExpr> = None;
     if matches!(kind, SubLinkKind::Any | SubLinkKind::All) {
@@ -565,12 +563,14 @@ const SUBLINK_TEST_PARAM: u32 = 0;
 /// Rewrites `test op param` to `(lhs, new_op)` when inlining yields `lhs new_op param` (or an
 /// `AND` of identical non-volatile copies) with `param` only on the RHS. Flipped or asymmetric
 /// expressions are left untouched so hashing is abandoned without inverting operator order.
+type SimplifiedQuantified = (Option<(BoundExpr, OpRef)>, Option<BoundExpr>);
+
 fn simplify_quantified_test(
     st: &PlannerState,
     test: Option<&BoundExpr>,
     ops: &[OpRef],
     root: &PlanNode,
-) -> Result<(Option<(BoundExpr, OpRef)>, Option<BoundExpr>)> {
+) -> Result<SimplifiedQuantified> {
     let (Some(test_expr), [op], [col]) = (test, ops, root.out.as_slice()) else {
         return Ok((None, None));
     };
@@ -882,11 +882,10 @@ fn estimate_exists_probes(st: &PlannerState, test: &BoundExpr, sibling_quals: &[
     }
     let mut rows = 0.0_f64;
     for &rt in &rts {
-        if let Some(&oid) = st.range_tables.get(&(st.cur_level, rt)) {
-            if let Some(rel) = crate::relstats::RelEstimate::of(st, oid)? {
+        if let Some(&oid) = st.range_tables.get(&(st.cur_level, rt))
+            && let Some(rel) = crate::relstats::RelEstimate::of(st, oid)? {
                 rows = rows.max(rel.tuples);
             }
-        }
     }
     if rows <= 0.0 {
         rows = st.ctx.options.default_table_rows;
@@ -1315,14 +1314,13 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
                 for (_, e) in ins.generated.iter_mut() {
                     f(e)?;
                 }
-                if let Some(conflict) = &mut ins.on_conflict {
-                    if let ConflictPlanAction::DoUpdate { assignments, where_ } = &mut conflict.action {
+                if let Some(conflict) = &mut ins.on_conflict
+                    && let ConflictPlanAction::DoUpdate { assignments, where_ } = &mut conflict.action {
                         for (_, e) in assignments.iter_mut() {
                             f(e)?;
                         }
                         visit_opt(where_, f)?;
                     }
-                }
             }
             if let Some(upd) = &mut n.update {
                 for (_, e) in upd.assignments.iter_mut() {

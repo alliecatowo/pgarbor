@@ -100,13 +100,12 @@ fn unique_rtable_name(base: &str, counter: u32) -> String {
 
 /// Whether `node` contains a displayed `Subquery Scan` reading `(level, rt)`.
 fn has_subquery_scan_for(node: &PlanNode, level: u32, rt: u32) -> bool {
-    if let NodeKind::Project(p) = &node.kind {
-        if matches!(p.shown, Some(ShownProject::Subquery { .. }))
+    if let NodeKind::Project(p) = &node.kind
+        && matches!(p.shown, Some(ShownProject::Subquery { .. }))
             && p.scan.as_ref().is_some_and(|s| s.level == level && s.rt_index == rt)
         {
             return true;
         }
-    }
     node.children().into_iter().any(|child| has_subquery_scan_for(child, level, rt))
 }
 
@@ -293,14 +292,13 @@ fn owned_exec_subplan_ids(node: &PlanNode, out: &mut Vec<u32>) {
                 for (_, e) in ins.defaults.iter().chain(ins.generated.iter()) {
                     exprs.push(e);
                 }
-                if let Some(cs) = &ins.on_conflict {
-                    if let ConflictPlanAction::DoUpdate { assignments, where_ } = &cs.action {
+                if let Some(cs) = &ins.on_conflict
+                    && let ConflictPlanAction::DoUpdate { assignments, where_ } = &cs.action {
                         for (_, e) in assignments {
                             exprs.push(e);
                         }
                         exprs.extend(where_.iter());
                     }
-                }
             }
             if let Some(upd) = &n.update {
                 for (_, e) in upd.assignments.iter().chain(upd.generated.iter()) {
@@ -470,14 +468,13 @@ impl<'a, 'c> NameCollector<'a, 'c> {
 
         // PG `flatten_simple_union_all` (`prepjointree.c:3097`) keeps the outer subquery RTE as the
         // flattened `Append`'s `apprelids`, so it consumes the base alias before the child scans.
-        if let NodeKind::Project(p) = &node.kind {
-            if p.shown.is_none()
+        if let NodeKind::Project(p) = &node.kind
+            && p.shown.is_none()
                 && let Some(scan) = &p.scan
                 && is_union_all_append(&self.st.range_names, &self.st.append_rels, &p.input)
             {
                 self.record(scan.level, [scan.rt_index], bucket);
             }
-        }
 
         let mut level = node.level;
         let shown: Vec<u32> = match &node.kind {

@@ -819,11 +819,10 @@ fn subquery_node(st: &mut PlannerState, mut child: PlanNode, shown: &SubquerySho
         return Err(PgError::internal("sub-query plan output does not match its range entry"));
     }
     // The `Append` of a `UNION ALL` stands for the sub-query (PG `apprelids`), which takes a name among the tables.
-    if let NodeKind::Append(append) = &mut child.kind {
-        if append.rels.is_empty() {
+    if let NodeKind::Append(append) = &mut child.kind
+        && append.rels.is_empty() {
             append.rels.push(shown.rt_index);
         }
-    }
     let level = st.cur_level;
     let child_exprs = child.vars.clone();
     let child_level = child.level;
@@ -994,11 +993,10 @@ fn push_into_subquery(
         if let ExprKind::Op(o) = &mut condition.kind {
             for arg in o.args.iter_mut().filter(|a| !matches!(a.kind, ExprKind::WindowFunc(_))) {
                 walk_expr(arg, 0, &mut |e, depth| {
-                    if let ExprKind::Column(c) = &mut e.kind {
-                        if c.levels_up >= depth.max(1) {
+                    if let ExprKind::Column(c) = &mut e.kind
+                        && c.levels_up >= depth.max(1) {
                             c.levels_up += 1;
                         }
-                    }
                     Ok(false)
                 })?;
             }
@@ -1241,7 +1239,7 @@ pub(crate) fn filter_paths(st: &mut PlannerState, f: &LogicalFilter, input: Rel)
 
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let const_false = is_const_false(&f.quals);
-    let saved = const_false.then(|| (st.subplans.len(), st.next_plan_num, st.initplan_cost, st.converted.len()));
+    let saved = const_false.then_some((st.subplans.len(), st.next_plan_num, st.initplan_cost, st.converted.len()));
     let child = plan_logical(st, &f.input)?;
     let node = filter_node(st, child, &f.quals, f.input.level)?;
     if let Some((len, plan_num, init_cost, converted_len)) = saved
@@ -1300,11 +1298,10 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], le
     // PG `create_gating_plan` puts no `Result` above a trivial one: the gate becomes its own.
     let mut child = child;
     // A plan that has no rows stays as it is: PG asks its dummy relation nothing else.
-    if let NodeKind::Result(r) = &child.kind {
-        if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const) && is_const_false(std::slice::from_ref(&predicate)) {
+    if let NodeKind::Result(r) = &child.kind
+        && r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const) && is_const_false(std::slice::from_ref(&predicate)) {
             return Ok(child);
         }
-    }
     if let NodeKind::Result(r) = &mut child.kind
         && gate
     {
@@ -1366,19 +1363,17 @@ pub(crate) fn scan_conditions(st: &mut PlannerState, level: u32, scan: &LogicalS
     for p in &mut policies {
         p.qual = subplan::process_sublinks(st, p.qual.clone())?;
     }
-    if let ScanSource::Table { table, .. } = &scan.source {
-        if let Some(rel) = st.ctx.env.snapshot().relation(table.oid) {
+    if let ScanSource::Table { table, .. } = &scan.source
+        && let Some(rel) = st.ctx.env.snapshot().relation(table.oid) {
             quals = quals.into_iter().map(|q| qual_order::without_own_collations(rel, scan.rt_index, q)).collect::<Result<_>>()?;
         }
-    }
     let quals = subplan::process_sublinks_in(st, quals)?;
     let mut quals = qual_order::equalities_last(st.ctx.env, !policies.is_empty(), quals);
     for p in &mut policies {
-        if p.merged {
-            if let Some(pos) = quals.iter().position(|q| *q == p.qual) {
+        if p.merged
+            && let Some(pos) = quals.iter().position(|q| *q == p.qual) {
                 quals.remove(pos);
             }
-        }
         p.merged = true;
     }
     let mut all: Vec<BoundExpr> = policies.iter().map(|p| p.qual.clone()).collect();
@@ -1391,11 +1386,10 @@ pub(crate) fn scan_conditions(st: &mut PlannerState, level: u32, scan: &LogicalS
         let entry = (st.current_level(), scan.rt_index);
         if st.ctx.options.constraint_exclusion == ConstraintExclusion::On && !st.is_inherit_scan(entry.0, entry.1) && !st.append_rels.contains_key(&entry) {
             let env = st.ctx.env;
-            if let Some(rel) = env.snapshot().relation(table.oid) {
-                if crate::inherit::excluded(st, rel, scan.rt_index, &all, true)? {
+            if let Some(rel) = env.snapshot().relation(table.oid)
+                && crate::inherit::excluded(st, rel, scan.rt_index, &all, true)? {
                     return Ok((Vec::new(), vec![BoundExpr::bool_const(false)]));
                 }
-            }
         }
     }
     Ok((policies, all))
@@ -1431,11 +1425,10 @@ pub(crate) fn drop_join_null_tests(st: &PlannerState, left: &LogicalPlan, right:
 fn collect_never_nulled(st: &PlannerState, plan: &LogicalPlan, out: &mut Vec<(u32, pgarbor_common::Oid)>) {
     match &plan.node {
         LogicalNode::Scan(scan) => {
-            if let ScanSource::Table { table, is_virtual: false } = &scan.source {
-                if judged_by_own_columns(st, plan.level, scan) {
+            if let ScanSource::Table { table, is_virtual: false } = &scan.source
+                && judged_by_own_columns(st, plan.level, scan) {
                     out.push((scan.rt_index, table.oid));
                 }
-            }
         }
         LogicalNode::Join(j) => {
             if matches!(j.join_type, JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti) {
@@ -1733,7 +1726,7 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
         | NodeKind::LockRows(_)
         | NodeKind::BindCtes(_)
         | NodeKind::Memoize(_)
-        | NodeKind::Materialize(_) => node.children().first().and_then(|c| find_rowid_slot(*c, rt)),
+        | NodeKind::Materialize(_) => node.children().first().and_then(|c| find_rowid_slot(c, rt)),
         NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {
             let join_type = match &node.kind {
                 NodeKind::NestedLoop(j) => j.join_type,

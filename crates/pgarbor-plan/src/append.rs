@@ -304,7 +304,7 @@ fn ordered(st: &PlannerState, inputs: Vec<Rc<Path>>, keys: Vec<SortKeySpec>, sha
 /// The node over `inputs`, whose rows come in the order `order`. It merges by `keys`.
 fn node(st: &PlannerState, inputs: &[Rc<Path>], parts: Vec<Rc<Path>>, order: Vec<SortKeySpec>, keys: Vec<SortKeySpec>, (cost, rows): (Cost, f64), shape: &Rc<Shape>) -> Path {
     if let ([_], [only]) = (inputs, parts.as_slice()) {
-        return Path { order, parts: Vec::new(), ..renamed(st, only, &shape) };
+        return Path { order, parts: Vec::new(), ..renamed(st, only, shape) };
     }
     let width = inputs.iter().map(|p| p.width).fold(0.0, f64::max);
     let disabled = inputs.iter().map(|p| p.disabled).sum();

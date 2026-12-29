@@ -363,11 +363,10 @@ pub(crate) fn note_expr_deps(st: &mut PlannerState, e: &BoundExpr) {
     e.walk(&mut |x: &BoundExpr| -> bool {
         if let ExprKind::FuncCall(f) = &x.kind {
             funcs.push(f.func);
-            if f.name == "nextval" {
-                if let Some(ExprKind::Const(Datum::Oid(seq))) = f.args.first().map(|a| &a.kind) {
+            if f.name == "nextval"
+                && let Some(ExprKind::Const(Datum::Oid(seq))) = f.args.first().map(|a| &a.kind) {
                     seqs.push(*seq);
                 }
-            }
         }
         true
     });
@@ -429,11 +428,10 @@ fn dml_input_slot(c: &ColumnRef, target_rt: u32, ncols: u32, from_vars: &[BoundE
 
 /// UPDATE/DELETE RETURNING input row: `new/deleted table row (ncols) ++ what follows the rowid`.
 fn dml_returning_slot(c: &ColumnRef, target_rt: u32, ncols: u32, from_vars: &[BoundExpr], system: &[i16]) -> Result<u32> {
-    if c.levels_up == 0 && c.rt_index == target_rt {
-        if let Some(k) = returned_system_slot(c.attnum, system) {
+    if c.levels_up == 0 && c.rt_index == target_rt
+        && let Some(k) = returned_system_slot(c.attnum, system) {
             return Ok(ncols + from_vars.len() as u32 + k);
         }
-    }
     if c.levels_up == 0 && c.rt_index == target_rt {
         return row_slot(c, ncols);
     }
@@ -1163,8 +1161,8 @@ fn propagate_view_rowmarks(node: &mut PlanNode, out: &mut Vec<BoundExpr>) {
             NodeKind::Project(p) => {
                 collect_and_wire(&mut p.input, out);
                 for col in out.iter() {
-                    if !n.vars.contains(col) {
-                        if let Some(slot) = p.input.vars.iter().position(|v| v == col) {
+                    if !n.vars.contains(col)
+                        && let Some(slot) = p.input.vars.iter().position(|v| v == col) {
                             let name = match &col.kind {
                                 ExprKind::Column(c) if c.attnum == TABLEOID_ATTNUM => "tableoid",
                                 _ => "ctid",
@@ -1173,7 +1171,6 @@ fn propagate_view_rowmarks(node: &mut PlanNode, out: &mut Vec<BoundExpr>) {
                             n.vars.push(col.clone());
                             n.out.push(OutCol { name: name.to_string(), ty: col.ty });
                         }
-                    }
                 }
             }
             NodeKind::BindCtes(b) => collect_and_wire(&mut b.input, out),
@@ -1231,11 +1228,10 @@ fn project_input(st: &mut PlannerState, input: PlanNode, exprs: Vec<BoundExpr>, 
 /// PG `CheckValidResultRel` for the members of the target that the plan reads: a foreign one is a result
 /// relation whose handler cannot write. Pruned members are not opened.
 fn refuse_foreign_members(st: &PlannerState, target: Oid, node: &PlanNode, verb: &str) -> Result<()> {
-    if let NodeKind::ForeignScan(scan) = &node.kind {
-        if st.ctx.env.inheritance_members(target).contains(&scan.table.oid) {
+    if let NodeKind::ForeignScan(scan) = &node.kind
+        && st.ctx.env.inheritance_members(target).contains(&scan.table.oid) {
             return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot {verb} foreign table \"{}\"", scan.table.name)));
         }
-    }
     node.children().into_iter().try_for_each(|child| refuse_foreign_members(st, target, child, verb))
 }
 

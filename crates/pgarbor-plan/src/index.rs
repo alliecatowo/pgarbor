@@ -874,15 +874,12 @@ pub(crate) fn coerce_value(env: &CatalogEnv, value: &BoundExpr, key_ty: TypeId) 
     if let Ok(plan) = plan_cast(env, from, target, CastContext::Implicit) {
         return Some(cast_node(value, plan));
     }
-    if fam == Family::Int {
-        if let Some(v) = int_const(value) {
-            if fits(v, key_ty.oid) {
-                if let Ok(plan) = plan_cast(env, from, target, CastContext::Assignment) {
+    if fam == Family::Int
+        && let Some(v) = int_const(value)
+            && fits(v, key_ty.oid)
+                && let Ok(plan) = plan_cast(env, from, target, CastContext::Assignment) {
                     return Some(cast_node(value, plan));
                 }
-            }
-        }
-    }
     None
 }
 
@@ -1100,6 +1097,9 @@ struct RowRange {
 }
 
 /// The row comparison `q` as a condition on an index, starting at key column `k` (PG `expand_indexqual_rowcompare`).
+type KeyCompareFn<'a> = dyn Fn(usize, &BoundExpr) -> Option<(Cmp, QualInfo)> + 'a;
+type FoundQualGroup = (usize, bool, Vec<(BoundExpr, Test)>);
+
 /// `compare(j, e)` is how `e` compares key column `j`. Pairs that are no such comparison end the condition, which then
 /// also holds for rows that are equal up to there.
 fn row_range(
@@ -1108,7 +1108,7 @@ fn row_range(
     k: usize,
     pos: usize,
     q: &BoundExpr,
-    compare: &dyn Fn(usize, &BoundExpr) -> Option<(Cmp, QualInfo)>,
+    compare: &KeyCompareFn<'_>,
 ) -> Option<RowRange> {
     let ExprKind::RowCompare(row) = &q.kind else { return None };
     let pair = |i: usize| {
@@ -1195,7 +1195,7 @@ fn build_match(
             Some(_) => quals.iter().enumerate().filter_map(|(i, q)| classify(env, q, rt, i, allow_other_rels, &key_of)).collect(),
             None => column_infos.iter().filter(|q| q.key == id).cloned().collect(),
         };
-        let mut found: Vec<(usize, bool, Vec<(BoundExpr, Test)>)> = Vec::new();
+        let mut found: Vec<FoundQualGroup> = Vec::new();
         for q in infos {
             let test = key_cmp(env, &q, key, column_collation(id)).and_then(|cmp| range_test(env, cmp, &q, key));
             if let Some(test) = test {

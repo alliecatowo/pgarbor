@@ -188,11 +188,10 @@ impl PartitionBounds {
             }
         }
         for (from, _) in &b.ranges {
-            if let Some(low) = low_a {
-                if partition::cmp_bounds(env, &self.keys, from, low)?.is_lt() {
+            if let Some(low) = low_a
+                && partition::cmp_bounds(env, &self.keys, from, low)?.is_lt() {
                     return Ok(false);
                 }
-            }
         }
         if low_a.is_some() {
             return Ok(true);
@@ -246,11 +245,10 @@ impl PartitionBounds {
         // PG `merge_null_partitions`: NULL never equals NULL, so only pair NULL partitions when an outer join keeps them.
         if keep_a || keep_b {
             let null = b.parts.iter().enumerate().find(|(j, y)| y.keys.null && partner.get(*j) == Some(&None)).map(|(j, _)| j);
-            if let Some((i, j)) = a.parts.iter().position(|x| x.keys.null).zip(null) {
-                if let (Some(found @ None), Some(taken)) = (matched.get_mut(i), partner.get_mut(j)) {
+            if let Some((i, j)) = a.parts.iter().position(|x| x.keys.null).zip(null)
+                && let (Some(found @ None), Some(taken)) = (matched.get_mut(i), partner.get_mut(j)) {
                     (*found, *taken) = (Some(j), Some(i));
                 }
-            }
         }
         let mut joined = Vec::with_capacity(a.parts.len());
         for (x, found) in a.parts.iter().zip(matched) {

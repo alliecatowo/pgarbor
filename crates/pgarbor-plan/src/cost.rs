@@ -19,6 +19,7 @@
 //!   (pages = rows * width / 8192), `random_page_cost 4.0`, `cpu_index_tuple_cost 0.005`; sort
 //!   `2 * cpu_operator_cost * n * log2(n)`; hash join build/probe linear; nested loop `outer_rows *
 //!   inner_cost`.
+//!
 //! All functions are pure over their arguments.
 use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ColumnRef, ExprKind, OpExpr};
@@ -101,14 +102,13 @@ pub(crate) fn output_width(columns: &[crate::plan::OutCol]) -> u32 {
 
 /// Estimated rows of a scan after its own quals (`table_rows * selectivity(quals)`, at least 1).
 pub fn estimate_scan_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> {
-    if let ScanSource::Table { table, is_virtual: false } = &scan.source {
-        if let Some(rel) = RelEstimate::of(st, table.oid)? {
+    if let ScanSource::Table { table, is_virtual: false } = &scan.source
+        && let Some(rel) = RelEstimate::of(st, table.oid)? {
             // `planner::plan_scan` has put the policies among the conditions already.
             let policies = scan.policies.iter().filter(|p| !p.merged).map(|p| &p.qual);
             let quals: Vec<BoundExpr> = policies.chain(&scan.quals).cloned().collect();
             return Ok(rel.rows(&quals));
         }
-    }
     let base = table_rows(st, scan)?;
     let sel = conjunction_selectivity(&scan.quals);
     Ok((base * sel).max(1.0))
@@ -240,16 +240,14 @@ fn range_bound(e: &BoundExpr) -> Option<(ColumnRef, Bound)> {
     };
     match o.args.as_slice() {
         [l, r] => {
-            if let ExprKind::Column(c) = &l.kind {
-                if is_pseudo_const(r) {
+            if let ExprKind::Column(c) = &l.kind
+                && is_pseudo_const(r) {
                     return Some((*c, dir));
                 }
-            }
-            if let ExprKind::Column(c) = &r.kind {
-                if is_pseudo_const(l) {
+            if let ExprKind::Column(c) = &r.kind
+                && is_pseudo_const(l) {
                     return Some((*c, flip(dir)));
                 }
-            }
             None
         }
         _ => None,
@@ -416,13 +414,11 @@ fn logical_rows(st: &PlannerState, plan: &LogicalPlan) -> Result<f64> {
         LogicalNode::BindCtes(b) => logical_rows(st, &b.input),
         LogicalNode::Limit(lim) => {
             let input = logical_rows(st, &lim.input)?;
-            if let Some(count) = &lim.count {
-                if let ExprKind::Const(Datum::Int8(n)) = &count.kind {
-                    if *n >= 0 {
+            if let Some(count) = &lim.count
+                && let ExprKind::Const(Datum::Int8(n)) = &count.kind
+                    && *n >= 0 {
                         return Ok(input.min(*n as f64).max(1.0));
                     }
-                }
-            }
             Ok(input)
         }
         LogicalNode::Distinct(d) => {

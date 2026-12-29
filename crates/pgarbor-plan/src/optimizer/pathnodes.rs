@@ -82,13 +82,16 @@ pub(crate) struct PathKey {
     pub nulls_first: bool,
 }
 
+type BucketSizeKey = (usize, bool, u64, u64, Option<RelId>);
+type ScanSelCacheKey = (usize, bool, JoinType, Option<(RelId, RelId)>);
+
 /// `RelOptKind`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RelOptKind {
-    BaseRel,
-    JoinRel,
-    OtherMemberRel,
-    OtherJoinRel,
+    Base,
+    Join,
+    OtherMember,
+    OtherJoin,
 }
 
 /// A member of an append relation, or a join of members: what leads to it from the terms of its topmost parents.
@@ -219,17 +222,17 @@ impl RelOptInfo {
 
     /// `IS_SIMPLE_REL`.
     pub fn is_simple(&self) -> bool {
-        matches!(self.reloptkind, RelOptKind::BaseRel | RelOptKind::OtherMemberRel)
+        matches!(self.reloptkind, RelOptKind::Base | RelOptKind::OtherMember)
     }
 
     /// `IS_OTHER_REL`.
     pub fn is_other(&self) -> bool {
-        matches!(self.reloptkind, RelOptKind::OtherMemberRel | RelOptKind::OtherJoinRel)
+        matches!(self.reloptkind, RelOptKind::OtherMember | RelOptKind::OtherJoin)
     }
 
     /// `IS_JOIN_REL`.
     pub fn is_join(&self) -> bool {
-        matches!(self.reloptkind, RelOptKind::JoinRel | RelOptKind::OtherJoinRel)
+        matches!(self.reloptkind, RelOptKind::Join | RelOptKind::OtherJoin)
     }
 
     /// `IS_PARTITIONED_REL`.
@@ -479,9 +482,9 @@ pub(crate) struct PlannerInfo {
     /// `unique_for_rels`, `non_unique_for_rels`.
     pub unique_for_rels: HashMap<(Option<RelId>, Relids, Relids), bool>,
     /// `MergeScanSelCache`, by condition, way round, kind of join and member.
-    pub scansel_cache: HashMap<(usize, bool, JoinType, Option<(RelId, RelId)>), [Span; 2]>,
+    pub scansel_cache: HashMap<ScanSelCacheKey, [Span; 2]>,
     /// `left_bucketsize`, `right_bucketsize`.
-    pub bucketsize: HashMap<(usize, bool, u64, u64, Option<RelId>), f64>,
+    pub bucketsize: HashMap<BucketSizeKey, f64>,
 }
 
 impl PlannerInfo {

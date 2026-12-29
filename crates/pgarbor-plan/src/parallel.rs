@@ -188,11 +188,10 @@ pub(crate) fn mark_planner_handled(node: &mut PlanNode) {
 
 fn strip_markers(node: &mut PlanNode, clear_parallel_hash: bool) {
     node.hints = PlanHints { full_part_agg: node.hints.full_part_agg, ..PlanHints::default() };
-    if clear_parallel_hash {
-        if let NodeKind::HashJoin(h) = &mut node.kind {
+    if clear_parallel_hash
+        && let NodeKind::HashJoin(h) = &mut node.kind {
             h.parallel = false;
         }
-    }
     for child in node.children_mut() {
         strip_markers(child, clear_parallel_hash);
     }
@@ -258,13 +257,12 @@ fn apply_deferred_agg_split(cx: Cx<'_, '_>, node: &mut PlanNode, spec: &Deferred
     partial_node.props.retain(|prop| prop.key != "Filter");
     partial_node.est = split.partial_est;
     for prop in &mut final_node.props {
-        if prop.key == "Group Key" {
-            if let PropValue::List(items) = &mut prop.value {
+        if prop.key == "Group Key"
+            && let PropValue::List(items) = &mut prop.value {
                 for item in items.iter_mut().filter(|i| i.contains('(') && !i.starts_with('(')) {
                     *item = format!("({item})");
                 }
             }
-        }
     }
     let mut gathered = gather(partial_node, spec.workers.max(1), spec.single_copy, merge, spec.hidden, spec.append_aware);
     if let NodeKind::Gather(gn) = &mut gathered.kind {
@@ -324,11 +322,10 @@ fn contains_gather(node: &PlanNode) -> bool {
 
 fn clear_dangling_parallel_hash(node: &mut PlanNode, under_gather: bool) {
     let under_gather = under_gather || matches!(node.kind, NodeKind::Gather(_));
-    if !under_gather {
-        if let NodeKind::HashJoin(h) = &mut node.kind {
+    if !under_gather
+        && let NodeKind::HashJoin(h) = &mut node.kind {
             h.parallel = false;
         }
-    }
     for child in node.children_mut() {
         clear_dangling_parallel_hash(child, under_gather);
     }
@@ -347,8 +344,8 @@ fn strip_gathers_and_markers(node: &mut PlanNode) {
         if let NodeKind::Gather(g) = std::mem::replace(&mut node.kind, placeholder.kind) {
             *node = g.input;
         }
-    } else if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Final && matches!(&a.input.kind, NodeKind::Aggregate(p) if p.split == AggSplit::Partial)) {
-        if let NodeKind::Aggregate(a) = &mut node.kind {
+    } else if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Final && matches!(&a.input.kind, NodeKind::Aggregate(p) if p.split == AggSplit::Partial))
+        && let NodeKind::Aggregate(a) = &mut node.kind {
             let placeholder = PlanNode::new(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)), Vec::new());
             let prev = std::mem::replace(&mut a.input, placeholder);
             if let NodeKind::Aggregate(p) = prev.kind {
@@ -357,7 +354,6 @@ fn strip_gathers_and_markers(node: &mut PlanNode) {
                 a.strategy = p.strategy;
             }
         }
-    }
 }
 
 /// Ensure native `Gather` nodes emitted before `explain::annotate_plan` (which replaces
@@ -376,13 +372,12 @@ fn ensure_gather_props(node: &mut PlanNode) {
         }
         NodeKind::Aggregate(a) if a.split == AggSplit::Final && matches!(a.input.kind, NodeKind::Gather(_)) => {
             for prop in &mut node.props {
-                if prop.key == "Group Key" {
-                    if let PropValue::List(items) = &mut prop.value {
+                if prop.key == "Group Key"
+                    && let PropValue::List(items) = &mut prop.value {
                         for item in items.iter_mut().filter(|i| i.contains('(') && !i.starts_with('(')) {
                             *item = format!("({item})");
                         }
                     }
-                }
             }
         }
         _ => {}
@@ -881,11 +876,10 @@ fn apply_gather_input_props(props: &mut [Prop], input: &mut PlanNode) {
                 _ => break,
             }
         }
-        if matches!(target.kind, NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_)) {
-            if let Some(existing) = target.props.iter_mut().find(|prop| prop.key == "Output") {
+        if matches!(target.kind, NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_))
+            && let Some(existing) = target.props.iter_mut().find(|prop| prop.key == "Output") {
                 existing.value = out_prop.value;
             }
-        }
     }
     // The entries of the Gather are PG Vars over those of its input, and a Var of what is no Var itself prints in
     // parentheses. A `Result` or hidden `Project` has its expressions at hand, one for each entry.
@@ -1009,17 +1003,15 @@ fn split_gather_append_initplans(cx: Cx<'_, '_>, node: &mut PlanNode) {
                     let mut found_here = false;
                     for e in exprs {
                         e.walk(&mut |x: &BoundExpr| {
-                            if let ExprKind::SubPlan(sp) = &x.kind {
-                                if let Some(def) = cx.subplans.iter().find(|d| d.id == sp.plan_id) {
-                                    if def.is_initplan
+                            if let ExprKind::SubPlan(sp) = &x.kind
+                                && let Some(def) = cx.subplans.iter().find(|d| d.id == sp.plan_id)
+                                    && def.is_initplan
                                         && def.n_params == 0
                                         && (contains_limit(&def.plan) || contains_gather(&def.plan))
                                     {
                                         distinct_ext.insert(def.id);
                                         found_here = true;
                                     }
-                                }
-                            }
                             true
                         });
                     }
@@ -1773,21 +1765,18 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
         node.est = Estimate { startup_cost: est.startup_cost + p.setup_cost, total_cost: total, ..est };
         return Ok(true);
     }
-    if let NodeKind::Aggregate(_) = node.kind {
-        if split_aggregate(cx, node)? {
+    if let NodeKind::Aggregate(_) = node.kind
+        && split_aggregate(cx, node)? {
             return Ok(true);
         }
-    }
-    if let NodeKind::Distinct(_) = node.kind {
-        if distinct::split_distinct(cx, node)? {
+    if let NodeKind::Distinct(_) = node.kind
+        && distinct::split_distinct(cx, node)? {
             return Ok(true);
         }
-    }
-    if let NodeKind::Sort(_) = node.kind {
-        if merge_sorted(cx, node)? {
+    if let NodeKind::Sort(_) = node.kind
+        && merge_sorted(cx, node)? {
             return Ok(true);
         }
-    }
     // What the inputs of this step are read for.
     let ordered = match &node.kind {
         NodeKind::Sort(s) => s.presorted > 0,
@@ -1815,7 +1804,8 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
                 && !n.with_ties
                 && n.offset.is_none()
                 && n.count.as_ref().and_then(BoundExpr::as_const).is_some_and(|d| matches!(d, pgarbor_types::Datum::Int8(1) | pgarbor_types::Datum::Int4(1)))
-                && n.input.est.rows <= 1.5 =>
+                && n.input.est.rows <= 1.5
+                && !contains_gather(&n.input) =>
         {
             split_limit_one(cx, n)?
         }
@@ -1835,13 +1825,12 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
                 }
                 any |= descend(cx, child, ordered)?;
             }
-            if let NodeKind::Distinct(d) = &node.kind {
-                if matches!(d.input.kind, NodeKind::Gather(_)) {
+            if let NodeKind::Distinct(d) = &node.kind
+                && matches!(d.input.kind, NodeKind::Gather(_)) {
                     for prop in node.props.iter_mut().filter(|prop| prop.key == "Group Key") {
                         passed_up(&mut prop.value);
                     }
                 }
-            }
             any
         }
     })
@@ -1921,13 +1910,12 @@ fn split_aggregate(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
     partial_node.est = Estimate { startup_cost, total_cost: partial_cost, rows: (groups / shared.divisor).round().max(1.0), ..est };
     // The final step names the group keys as columns of what it reads.
     for prop in &mut final_node.props {
-        if prop.key == "Group Key" {
-            if let PropValue::List(items) = &mut prop.value {
+        if prop.key == "Group Key"
+            && let PropValue::List(items) = &mut prop.value {
                 for item in items.iter_mut().filter(|i| i.contains('(') && !i.starts_with('(')) {
                     *item = format!("({item})");
                 }
             }
-        }
     }
     let mut gathered = gather(partial_node, shared.workers, false, merge, false, p.append);
     gathered.est = Estimate { startup_cost: p.setup_cost, total_cost: gather_cost, rows: groups.round(), ..est };
@@ -1948,8 +1936,9 @@ fn passed_up(value: &mut PropValue) {
     }
 }
 
-/// `Limit 1 -> Gather -> Limit 1 -> Parallel Scan` when a single row is wanted from a scan expected
-/// to visit all rows (e.g. `SELECT DISTINCT four FROM tenk1 WHERE four = 10`).
+/// Legacy fallback: `Limit 1 -> Gather -> Limit 1 -> Parallel Scan` when a single row is wanted
+/// from a scan expected to visit all rows (e.g. `SELECT DISTINCT four FROM tenk1 WHERE four = 10`).
+/// Only runs when no native `Gather` was produced by `optimizer/planner.rs::create_limit_path`.
 fn split_limit_one(cx: Cx<'_, '_>, limit: &mut crate::plan::LimitNode) -> Result<bool> {
     let p = cx.st.ctx.options.parallel.clone();
     let Some(shared) = partial(cx, &limit.input)? else { return Ok(false) };

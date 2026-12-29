@@ -124,12 +124,11 @@ fn rows(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Result<Rel> {
                 _ => {}
             }
         }
-        if let LogicalNode::Filter(f) = &lp.node {
-            if !planner::is_const_false(&f.quals) {
+        if let LogicalNode::Filter(f) = &lp.node
+            && !planner::is_const_false(&f.quals) {
                 let input = paths(st, &f.input, Goal { kept: None, ..goal })?;
                 return planner::filter_paths(st, f, input);
             }
-        }
     }
     if goal.loops.is_some() && matches!(lp.node, LogicalNode::Scan(_)) {
         st.wanted.get_or_insert_default().loops = goal.loops;

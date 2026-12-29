@@ -240,9 +240,9 @@ enum Method {
     /// Every inner row for every outer row.
     Nested { kept: bool },
     /// The inner rows looked up for each outer row, remembered for this many values if there is a number.
-    Search { lookup: Lookup, remembered: Option<Remembered> },
+    Search { lookup: Box<Lookup>, remembered: Option<Remembered> },
     /// The inputs may be planned another way, so that they come sorted.
-    Merge { sorted: [Option<PlanNode>; 2], kept: bool },
+    Merge { sorted: Box<[Option<PlanNode>; 2]>, kept: bool },
     Hash,
 }
 
@@ -350,7 +350,8 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, fraction: f64) -> Resul
             }
             build_nested_loop(st, seen, outer, inner, qual, Vec::new(), 0, nother)?
         }
-        Method::Search { lookup: Lookup { mut inner, params, rest }, remembered } => {
+        Method::Search { lookup, remembered } => {
+            let Lookup { mut inner, params, rest } = *lookup;
             if let Some(found) = remembered {
                 inner = memoized(st, inner, &params, false, found);
             }
@@ -358,7 +359,8 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, fraction: f64) -> Resul
             let qual = crate::qual_order::filter(st, rest);
             build_nested_loop(st, seen, outer, inner, qual, params, 0, nother)?
         }
-        Method::Merge { sorted: [first, second], kept } => {
+        Method::Merge { sorted, kept } => {
+            let [first, second] = *sorted;
             outer = first.unwrap_or(outer);
             inner = second.unwrap_or(inner);
             plan_merge_join(st, seen, (outer, okeys), (inner, ikeys), kept, residual)?
@@ -456,7 +458,7 @@ fn join_ways(
                 };
                 let merge = merged(*left, *right, spans, pairs, nkeys, filter, how, work_mem);
                 let sorted = [(sorts_left, 0), (sorts_right, 1)].map(|(sorts, side)| if *sorts { None } else { presorted[side].clone() });
-                let method = Method::Merge { sorted, kept: merge.kept };
+                let method = Method::Merge { sorted: Box::new(sorted), kept: merge.kept };
                 offer(JoinWay { swapped, unique, method, cost: merge.cost, disabled: left_off + right_off + merge_off });
             }
         }
@@ -490,7 +492,7 @@ fn join_ways(
                     best = (cost, Some(cache));
                 }
             }
-            offer(JoinWay { swapped, unique, method: Method::Search { lookup, remembered: best.1 }, cost: best.0, disabled: off });
+            offer(JoinWay { swapped, unique, method: Method::Search { lookup: Box::new(lookup), remembered: best.1 }, cost: best.0, disabled: off });
         }
     }
 
@@ -1045,7 +1047,7 @@ fn look_up(st: &mut PlannerState, inner: &LogicalPlan, plain: &PlanNode, quals: 
         if c.levels_up != MARK_LEVEL {
             return Ok(x);
         }
-        let (column, ty) = (BoundExpr::new(ExprKind::Column(ColumnRef { levels_up: 0, ..c.clone() }), x.ty), x.ty);
+        let (column, ty) = (BoundExpr::new(ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), x.ty), x.ty);
         let index = params.iter().position(|p| *p == column).unwrap_or_else(|| {
             params.push(column);
             params.len() - 1

@@ -130,14 +130,13 @@ fn simplify_quals_inner(st: &mut PlannerState, quals: Vec<BoundExpr>, keep_null:
 /// same in a condition (PG `canonicalize_qual`).
 fn without_unmet_arms(mut q: BoundExpr) -> Option<BoundExpr> {
     use pgarbor_sql::ir::{BoolOp, ExprKind};
-    if let ExprKind::Bool(b) = &mut q.kind {
-        if b.op == BoolOp::Or {
+    if let ExprKind::Bool(b) = &mut q.kind
+        && b.op == BoolOp::Or {
             b.args.retain(|a| !a.is_false_const() && !a.is_null_const());
             if b.args.len() < 2 {
                 return b.args.pop();
             }
         }
-    }
     Some(q)
 }
 
@@ -188,13 +187,12 @@ fn simp(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Result<Bou
     }
     // CASE and COALESCE determine their result collation before pruning unreachable inputs.
     // The selected expression may carry no explicit collation even when the original did.
-    if let Some(explicit) = explicit {
-        if simplified.explicit_result_collation() != Some(explicit) {
+    if let Some(explicit) = explicit
+        && simplified.explicit_result_collation() != Some(explicit) {
             let ty = simplified.ty;
             let wrapped = BoundExpr::new(ExprKind::Collate(Box::new(CollateExpr { arg: simplified, collation: explicit })), ty);
             return Ok(wrapped.keep_collation(collation));
         }
-    }
     Ok(simplified)
 }
 
@@ -228,11 +226,10 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
                 }
                 return Ok(BoundExpr::constant(Datum::Null, ty));
             }
-            if let ExprKind::FuncCall(call) = &e.kind {
-                if let Some(value) = crate::inline::simplify_call(ctx, call, ty, e.collation)? {
+            if let ExprKind::FuncCall(call) = &e.kind
+                && let Some(value) = crate::inline::simplify_call(ctx, call, ty, e.collation)? {
                     return Ok(value);
                 }
-            }
             if let ExprKind::Op(op) = &e.kind {
                 if let Some(value) = crate::inline::simplify_operator(ctx, op, ty, e.collation)? {
                     return Ok(value);
@@ -253,12 +250,11 @@ fn simp_json(ctx: &PlanContext, mut e: BoundExpr, case_val: Option<&Datum>) -> R
     let mut kept = [None, None];
     if let ExprKind::SqlJson(json) = &mut e.kind {
         for (slot, behavior) in kept.iter_mut().zip([&mut json.on_empty, &mut json.on_error]) {
-            if let Some(JsonBehavior::Default(d)) = behavior {
-                if matches!(&d.kind, ExprKind::Cast(c) if is_json(c.arg.ty) && !is_json(d.ty)) {
+            if let Some(JsonBehavior::Default(d)) = behavior
+                && matches!(&d.kind, ExprKind::Cast(c) if is_json(c.arg.ty) && !is_json(d.ty)) {
                     let ty = d.ty;
                     *slot = Some(std::mem::replace(&mut **d, BoundExpr::constant(Datum::Null, ty)));
                 }
-            }
         }
     }
     let mut e = e.map_children(&mut |c| simp(ctx, c, case_val))?;
@@ -1066,11 +1062,10 @@ fn negate(x: BoundExpr) -> BoundExpr {
         }
         ExprKind::Op(o) => {
             let OpExpr { op, args } = *o;
-            if args.len() == 2 {
-                if let Some(nop) = negated_op(&op, args[0].ty.oid, Some(args[1].ty.oid)) {
+            if args.len() == 2
+                && let Some(nop) = negated_op(&op, args[0].ty.oid, Some(args[1].ty.oid)) {
                     return BoundExpr { kind: ExprKind::Op(Box::new(OpExpr { op: nop, args })), ty, collation: 0 };
                 }
-            }
             ExprKind::Op(Box::new(OpExpr { op, args }))
         }
         ExprKind::ScalarArrayOp(s) => {
@@ -1135,11 +1130,10 @@ fn negated_op(op: &OpRef, left: Oid, right: Option<Oid>) -> Option<OpRef> {
     if bo.negator == 0 || bo.result != TypeId::BOOL.oid || bo.left != left {
         return None;
     }
-    if let Some(r) = right {
-        if bo.right != r {
+    if let Some(r) = right
+        && bo.right != r {
             return None;
         }
-    }
     let neg = builtin_operator(bo.negator)?;
     if neg.result != TypeId::BOOL.oid || neg.left != bo.left || neg.right != bo.right {
         return None;
