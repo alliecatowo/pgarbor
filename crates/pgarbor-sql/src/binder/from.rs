@@ -1222,14 +1222,11 @@ fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, claus
     };
     let FromItem::Range(rt) = item else { return Err(wrong_object()) };
     let index = (*rt as usize).checked_sub(1).ok_or_else(|| PgError::internal("invalid range table index"))?;
-    let oid = match b.scope_mut()?.range_table.get_mut(index).and_then(sampled_table) {
+    match b.scope_mut()?.range_table.get_mut(index).and_then(sampled_table) {
         Some(RangeKind::Relation {
-            oid, rel_kind: RelKind::Table | RelKind::MatView | RelKind::PartitionedTable, ..
-        }) => *oid,
+            rel_kind: RelKind::Table | RelKind::MatView | RelKind::PartitionedTable, ..
+        }) => {}
         _ => return Err(wrong_object()),
-    };
-    if oid < 16384 {
-        return Err(PgError::unimplemented("SQL-23", "TABLESAMPLE on a system catalog"));
     }
 
     let names = &clause.method.name.0[1..];
@@ -1939,5 +1936,19 @@ mod tests {
             assert_eq!(err.sqlstate, SqlState::DUPLICATE_ALIAS, "{sql}: {err:?}");
             assert_eq!(err.message, "table name \"x\" specified more than once", "{sql}");
         }
+    }
+
+    #[test]
+    fn tablesample_allows_system_catalog_tables_but_rejects_system_views() {
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let ctx = ctx_for(&env);
+
+        let raw = crate::parser::parse_one("SELECT * FROM pg_class TABLESAMPLE SYSTEM(10)").expect("parse");
+        crate::binder::bind(&raw, &ctx).expect("pg_class TABLESAMPLE binds");
+
+        let raw = crate::parser::parse_one("SELECT * FROM pg_tables TABLESAMPLE SYSTEM(10)").expect("parse");
+        let err = crate::binder::bind(&raw, &ctx).expect_err("pg_tables TABLESAMPLE rejected");
+        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        assert_eq!(err.message, "TABLESAMPLE clause can only be applied to tables and materialized views");
     }
 }
