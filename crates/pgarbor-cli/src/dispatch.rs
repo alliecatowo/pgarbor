@@ -48,6 +48,9 @@ pub fn dispatch(ctx: &mut Ctx, cli: &Cli) -> CliResult<Exit> {
         Command::Migrate(a) => cmd::migrate::run_migrate(ctx, a),
         Command::DiffSql(a) => cmd::migrate::run_diff_sql(ctx, a),
         Command::PlanDiff(a) => cmd::migrate::run_plan_diff(ctx, a),
+        Command::Pull(a) => cmd::pull::run(ctx, a),
+        Command::Bundle(a) => cmd::bundle::run(ctx, a),
+        Command::Top(a) => cmd::top::run(ctx, a),
     }
 }
 

@@ -9,6 +9,7 @@ mod assignment_targets;
 mod branch_error_hints;
 mod branch_process_e2e;
 mod cli_22;
+mod data_dx_cli;
 mod ddl_followups;
 mod exec_flags;
 mod explain_usage;

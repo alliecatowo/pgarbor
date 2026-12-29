@@ -313,6 +313,15 @@ pub enum Command {
     /// Compare EXPLAIN plans for SQL statements across two branches.
     #[command(name = "plan-diff", after_help = "Examples:\n  pgarbor plan-diff main feature/idx --sql 'SELECT 1' --db app.pga\n  pgarbor plan-diff main feature/idx --sql queries.sql --db app.pga --analyze")]
     PlanDiff(PlanDiffArgs),
+    /// Pull schema and rows from a PostgreSQL server into a fresh `.pga` file with optional PII masking.
+    #[command(after_help = "Examples:\n  pgarbor pull --from postgres://postgres@127.0.0.1:5432/postgres --out dev.pga\n  pgarbor pull --from postgres://postgres@127.0.0.1:5432/postgres --out dev.pga --mask mask.toml --sample-rows 100")]
+    Pull(PullArgs),
+    /// Pack, unpack, inspect, and emit OCI manifests for portable `.pgabundle` archives.
+    #[command(subcommand, after_help = "Examples:\n  pgarbor bundle pack app.pga -o app.pgabundle\n  pgarbor bundle inspect app.pgabundle\n  pgarbor bundle unpack app.pgabundle -o restored.pga --verify\n  pgarbor bundle oci-manifest app.pgabundle --ref ghcr.io/acme/app:dev")]
+    Bundle(BundleCommand),
+    /// Show a live terminal monitor of a database file, its active server, and branch tree.
+    #[command(after_help = "Examples:\n  pgarbor top app.pga\n  pgarbor top app.pga --interval-ms 500 --once")]
+    Top(TopArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -1320,6 +1329,119 @@ pub struct BranchSetDefaultArgs {
     pub name: String,
     #[command(flatten)]
     pub db: DbFlag,
+}
+
+/// Arguments for `pgarbor pull`.
+#[derive(Args, Debug)]
+pub struct PullArgs {
+    /// Source PostgreSQL or PGArbor connection URL (`postgres://...`).
+    #[arg(long = "from", value_name = "POSTGRES_URL")]
+    pub from: String,
+    /// Destination `.pga` database file to create.
+    #[arg(short = 'o', long = "out", value_name = "FILE")]
+    pub out: PathBuf,
+    /// TOML file containing deterministic PII masking rules under `[mask]`.
+    #[arg(long = "mask", value_name = "RULES.toml")]
+    pub mask: Option<PathBuf>,
+    /// Maximum number of rows to copy from each table.
+    #[arg(long = "sample-rows", value_name = "N")]
+    pub sample_rows: Option<u64>,
+    /// Only pull the named `public` table (repeatable).
+    #[arg(long = "table", value_name = "TABLE", action = ArgAction::Append)]
+    pub tables: Vec<String>,
+    /// Branch name to create inside the output database file.
+    #[arg(short = 'b', long = "branch", default_value = "main", value_name = "NAME")]
+    pub branch: String,
+    /// Overwrite the output file if it already exists.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Subcommands for `pgarbor bundle`.
+#[derive(Subcommand, Debug)]
+pub enum BundleCommand {
+    /// Pack a `.pga` database (or a single branch) into a `.pgabundle` archive.
+    #[command(after_help = "Examples:\n  pgarbor bundle pack app.pga -o app.pgabundle\n  pgarbor bundle pack app.pga -o seed.pgabundle --branch main --description 'dev seed'")]
+    Pack(BundlePackArgs),
+    /// Verify SHA-256 integrity and atomically unpack a `.pgabundle` archive to a `.pga` file.
+    #[command(after_help = "Examples:\n  pgarbor bundle unpack app.pgabundle -o app.pga\n  pgarbor bundle unpack app.pgabundle -o app.pga --verify --force")]
+    Unpack(BundleUnpackArgs),
+    /// Display manifest metadata, branches, table row counts, size, and SHA-256 without extracting.
+    #[command(after_help = "Examples:\n  pgarbor bundle inspect app.pgabundle\n  pgarbor --json bundle inspect app.pgabundle")]
+    Inspect(BundleInspectArgs),
+    /// Emit an OCI Image Manifest v1 JSON referencing a `.pgabundle` blob and `oras` commands.
+    #[command(name = "oci-manifest", after_help = "Examples:\n  pgarbor bundle oci-manifest app.pgabundle --ref ghcr.io/acme/app:dev")]
+    OciManifest(BundleOciManifestArgs),
+}
+
+/// Arguments for `pgarbor bundle pack`.
+#[derive(Args, Debug)]
+pub struct BundlePackArgs {
+    /// Source `.pga` database file to pack.
+    #[arg(value_name = "DB")]
+    pub db: PathBuf,
+    /// Output `.pgabundle` archive path.
+    #[arg(short = 'o', long = "out", value_name = "OUT")]
+    pub out: PathBuf,
+    /// Export and bundle only this branch instead of the full database file.
+    #[arg(short = 'b', long = "branch", value_name = "NAME")]
+    pub branch: Option<String>,
+    /// Human-readable description recorded in the bundle manifest.
+    #[arg(long = "description", value_name = "TEXT")]
+    pub description: Option<String>,
+    /// Overwrite the output archive if it already exists.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments for `pgarbor bundle unpack`.
+#[derive(Args, Debug)]
+pub struct BundleUnpackArgs {
+    /// Input `.pgabundle` archive to unpack.
+    #[arg(value_name = "BUNDLE")]
+    pub bundle: PathBuf,
+    /// Output `.pga` database file path.
+    #[arg(short = 'o', long = "out", value_name = "OUT")]
+    pub out: PathBuf,
+    /// Also run full container verification on the unpacked file before finalizing it.
+    #[arg(long)]
+    pub verify: bool,
+    /// Overwrite the output file if it already exists.
+    #[arg(long)]
+    pub force: bool,
+}
+
+/// Arguments for `pgarbor bundle inspect`.
+#[derive(Args, Debug)]
+pub struct BundleInspectArgs {
+    /// Input `.pgabundle` archive to inspect.
+    #[arg(value_name = "BUNDLE")]
+    pub bundle: PathBuf,
+}
+
+/// Arguments for `pgarbor bundle oci-manifest`.
+#[derive(Args, Debug)]
+pub struct BundleOciManifestArgs {
+    /// Input `.pgabundle` archive referenced by the OCI manifest.
+    #[arg(value_name = "BUNDLE")]
+    pub bundle: PathBuf,
+    /// Target OCI image reference (`REGISTRY/REPO:TAG`).
+    #[arg(long = "ref", value_name = "REGISTRY/REPO:TAG")]
+    pub reference: String,
+}
+
+/// Arguments for `pgarbor top`.
+#[derive(Args, Debug)]
+pub struct TopArgs {
+    /// Database `.pga` file to monitor.
+    #[arg(value_name = "FILE")]
+    pub file: PathBuf,
+    /// Refresh interval in milliseconds.
+    #[arg(long = "interval-ms", default_value_t = 1000, value_name = "MS")]
+    pub interval_ms: u64,
+    /// Print one frame and exit with status 0.
+    #[arg(long)]
+    pub once: bool,
 }
 
 #[cfg(test)]
