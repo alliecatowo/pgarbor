@@ -30,6 +30,7 @@ pub fn dispatch(ctx: &mut Ctx, cli: &Cli) -> CliResult<Exit> {
         Command::Archive(a) => cmd::archive::run(ctx, a),
         Command::Standby(a) => cmd::standby::run(ctx, a),
         Command::Promote(a) => cmd::promote::run(ctx, a),
+        Command::Replicate(a) => cmd::replicate::run(ctx, a),
         Command::Run(a) => cmd::run::run(ctx, &cmd::run::RunSpec {
             branch: a.branch.clone(),
             ephemeral: a.ephemeral,
