@@ -1,0 +1,276 @@
+name: PostgreSQL 18.7 Regress & Isolation Suites
+
+# Nightly and on-demand verification against PostgreSQL 18.7's own src/test/isolation
+# and src/test/regress suites, keeping normal PR CI fast while gating parity scores.
+on:
+  workflow_dispatch:
+  schedule:
+    # Daily at 05:23 UTC (offset from oracle-verify.yml's weekly Mon 06:17 UTC run).
+    - cron: "23 5 * * *"
+
+# Strictly read-only token posture: no secrets, no package publishing, no privileged containers,
+# and strictly loopback-only network access.
+permissions:
+  contents: read
+
+concurrency:
+  group: pg18-suites-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  PGARBOR_CONTAINER_RUNTIME: docker
+  PG_VERSION: "18.7"
+  PG_SOURCE_TAG: REL_18_7
+  PG_IMAGE: docker.io/library/postgres@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f
+  MIN_ISOLATION_PASS: "130"
+  MIN_REGRESS_PASS: "234"
+
+jobs:
+  pg18-suites:
+    name: PG 18.7 isolation (>=130) & regress (>=234)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: rust python uv
+          cache: false
+
+      - name: Cache Cargo registry and pruned release artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/release/deps
+            target/release/build
+            target/release/.fingerprint
+          key: cargo-pg18-suites-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-pg18-suites-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-pg18-suites-v1-${{ runner.os }}-
+
+      - name: Cache uv packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-harness-${{ runner.os }}-${{ hashFiles('harness/uv.lock') }}
+          restore-keys: |
+            uv-harness-${{ runner.os }}-
+
+      - name: Cache PostgreSQL 18.7 source tree
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/postgres-18.7
+          key: pg-source-v1-${{ env.PG_SOURCE_TAG }}
+
+      - name: Fetch PostgreSQL 18.7 source tree on cache miss
+        env:
+          PGARBOR_PG_SOURCE: ${{ runner.temp }}/postgres-18.7
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "PGARBOR_PG_SOURCE=${PGARBOR_PG_SOURCE}" >> "$GITHUB_ENV"
+          if [[ ! -d "${PGARBOR_PG_SOURCE}/src/test/regress" || ! -d "${PGARBOR_PG_SOURCE}/src/test/isolation" ]]; then
+            rm -rf "${PGARBOR_PG_SOURCE}"
+            git clone --depth 1 --branch "${PG_SOURCE_TAG}" \
+              https://github.com/postgres/postgres.git "${PGARBOR_PG_SOURCE}"
+          fi
+          found_ver="$(sed -n 's/^AC_INIT(\[PostgreSQL\], \[\([^]]*\)\].*/\1/p' "${PGARBOR_PG_SOURCE}/configure.ac" | head -n 1)"
+          if [[ "${found_ver}" != "${PG_VERSION}" ]]; then
+            echo "ERROR: expected PostgreSQL source ${PG_VERSION}, found '${found_ver}'" >&2
+            exit 1
+          fi
+          test -d "${PGARBOR_PG_SOURCE}/src/test/regress"
+          test -d "${PGARBOR_PG_SOURCE}/src/test/isolation"
+          chmod -R a+rX "${PGARBOR_PG_SOURCE}/src/test"
+          echo "Verified PostgreSQL ${found_ver} source at ${PGARBOR_PG_SOURCE}"
+
+      - name: Install and enable fast linker (mold)
+        shell: bash
+        run: |
+          if ! command -v mold >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends mold || true
+          fi
+          if command -v mold >/dev/null 2>&1; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+            echo "Enabled mold fast linker"
+          elif command -v ld.lld >/dev/null 2>&1; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+            echo "Enabled ld.lld fast linker"
+          else
+            echo "No fast linker available; falling back to default linker"
+          fi
+
+      - name: Build pgarbor release binary with regress-library
+        env:
+          MISE_AUTO_INSTALL: "false"
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f /tmp/ci-pg18-artifacts.jsonl
+          cargo build --release --locked -p pgarbor-cli --features regress-library \
+            --message-format=json-render-diagnostics \
+            | tee /tmp/ci-pg18-artifacts.jsonl >/dev/null
+          test -x target/release/pgarbor
+
+      - name: Sync harness environment (frozen)
+        working-directory: harness
+        env:
+          MISE_AUTO_INSTALL: "false"
+        run: uv sync --frozen
+
+      - name: Pull pinned PostgreSQL 18.7 image for psql container pool
+        shell: bash
+        run: |
+          set -euo pipefail
+          # regress executes psql 18.7 via PsqlContainerPool against pgarbor serve;
+          # isolation connects directly to pgarbor serve over loopback TCP.
+          docker pull "${PG_IMAGE}"
+
+      - name: Run PostgreSQL 18.7 isolation suite
+        working-directory: harness
+        env:
+          MISE_AUTO_INSTALL: "false"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ../artifacts/pg18-suites/isolation
+          uv run --frozen python -m pgarbor_harness isolation \
+            --target pgarbor \
+            --binary "${GITHUB_WORKSPACE}/target/release/pgarbor" \
+            --jobs 4 \
+            --out ../artifacts/pg18-suites/isolation \
+            --json > ../artifacts/pg18-suites/isolation-summary.json
+
+      - name: Run PostgreSQL 18.7 regression suite
+        if: ${{ !cancelled() }}
+        working-directory: harness
+        env:
+          MISE_AUTO_INSTALL: "false"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ../artifacts/pg18-suites/regress
+          chmod a+rwx ../artifacts/pg18-suites/regress
+          uv run --frozen python -m pgarbor_harness regress \
+            --target pgarbor \
+            --binary "${GITHUB_WORKSPACE}/target/release/pgarbor" \
+            --out ../artifacts/pg18-suites/regress \
+            --json > ../artifacts/pg18-suites/regress-summary.json
+
+      - name: Gate on isolation and regress pass floors
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+
+          min_iso = int(os.environ["MIN_ISOLATION_PASS"])
+          min_reg = int(os.environ["MIN_REGRESS_PASS"])
+          root = pathlib.Path("artifacts/pg18-suites")
+
+          def load_summary(name: str) -> dict:
+              path = root / f"{name}-summary.json"
+              if not path.is_file():
+                  raise SystemExit(f"ERROR: missing summary file {path}")
+              return json.loads(path.read_text(encoding="utf-8"))
+
+          iso = load_summary("isolation")
+          reg = load_summary("regress")
+
+          iso_counts = iso.get("counts", {})
+          iso_pass = int(iso_counts.get("PASS", 0))
+          iso_total = len(iso.get("results", []))
+          iso_non_pass = [
+              {"test": r.get("test"), "outcome": r.get("outcome"), "diff_lines": r.get("diff_lines"), "reason": r.get("reason")}
+              for r in iso.get("results", [])
+              if r.get("outcome") != "PASS"
+          ]
+
+          reg_counts = reg.get("official_counts", {})
+          reg_pass = int(reg_counts.get("PASS", 0))
+          reg_total = len(reg.get("results", []))
+          reg_non_pass = [
+              {"test": r.get("test"), "official": r.get("official"), "diff_lines": r.get("diff_lines"), "reason": r.get("reason")}
+              for r in reg.get("results", [])
+              if r.get("official") != "PASS"
+          ]
+
+          summary = {
+              "isolation": {"pass": iso_pass, "total": iso_total, "min_pass": min_iso, "counts": iso_counts, "non_pass": iso_non_pass},
+              "regress": {"pass": reg_pass, "total": reg_total, "min_pass": min_reg, "counts": reg_counts, "non_pass": reg_non_pass},
+          }
+          (root / "gate-summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+          print(f"isolation: {iso_pass}/{iso_total} PASS (floor {min_iso}) counts={json.dumps(iso_counts, sort_keys=True)}")
+          if iso_non_pass:
+              print("isolation non-PASS:", json.dumps(iso_non_pass, sort_keys=True))
+          print(f"regress:   {reg_pass}/{reg_total} PASS (floor {min_reg}) counts={json.dumps(reg_counts, sort_keys=True)}")
+          if reg_non_pass:
+              print("regress non-PASS:", json.dumps(reg_non_pass, sort_keys=True))
+
+          step_summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if step_summary:
+              with open(step_summary, "a", encoding="utf-8") as fh:
+                  fh.write("## PostgreSQL 18.7 Suite Results\n\n")
+                  fh.write("| Suite | PASS | Total | Floor | Non-PASS |\n")
+                  fh.write("| --- | ---: | ---: | ---: | --- |\n")
+                  iso_np = ", ".join(f"`{r['test']}` ({r['outcome']}, {r['diff_lines']}d)" for r in iso_non_pass) or "none"
+                  reg_np = ", ".join(f"`{r['test']}` ({r['official']}, {r['diff_lines']}d)" for r in reg_non_pass) or "none"
+                  fh.write(f"| isolation | {iso_pass} | {iso_total} | {min_iso} | {iso_np} |\n")
+                  fh.write(f"| regress | {reg_pass} | {reg_total} | {min_reg} | {reg_np} |\n")
+
+          failures = []
+          if iso_pass < min_iso:
+              failures.append(f"isolation PASS {iso_pass}/{iso_total} below floor {min_iso}")
+          if reg_pass < min_reg:
+              failures.append(f"regress PASS {reg_pass}/{reg_total} below floor {min_reg}")
+          if failures:
+              print("PG 18.7 SUITES GATE FAILED:", file=sys.stderr)
+              for f in failures:
+                  print(f"  - {f}", file=sys.stderr)
+              sys.exit(1)
+          print(f"PG 18.7 SUITES GATE PASSED (isolation={iso_pass}/{iso_total}, regress={reg_pass}/{reg_total})")
+          PY
+
+      - name: Clean up any stray psql pool containers
+        if: always()
+        shell: bash
+        run: |
+          docker ps -aq --filter 'name=pgarbor-psql-pool-' | xargs -r docker rm -f >/dev/null 2>&1 || true
+
+      - name: Upload PG 18.7 suites results artifact
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: pg18-suites-results
+          path: |
+            artifacts/pg18-suites/gate-summary.json
+            artifacts/pg18-suites/isolation-summary.json
+            artifacts/pg18-suites/regress-summary.json
+            artifacts/pg18-suites/regress/regression.diffs
+            artifacts/pg18-suites/regress/regression.out
+            artifacts/pg18-suites/regress/summary.json
+          retention-days: 14
+
+      - name: Prune stale target artifacts before cache save
+        if: success()
+        shell: bash
+        run: python3 scripts/ci-prune-target.py --target-dir target/release --artifacts-json /tmp/ci-pg18-artifacts.jsonl
