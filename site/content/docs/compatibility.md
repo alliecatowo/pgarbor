@@ -9,23 +9,24 @@ PGArbor targets PostgreSQL 18.7. It is pre-alpha. Queries that execute successfu
 
 [Explore individual cases](/compatibility) or [inspect the open cases](/compatibility?mode=open). Filter by a SQL feature or a test name. Every case links to the exact revision tested.
 
-On December 28, 2026, Wave 29 (`dd27bf71c`, PR `#434`) — measured directly against PostgreSQL 18.7 — passed
-**5,826 of 5,837** recorded cases on macOS (`11.9s`; 0 regressions; 2 known macOS fp last-digit diffs, 9 unrecordable on oracle),
-**7,506 / 7,506** Rust `nextest --profile ci` tests (`56.8s`), **234 / 235** PostgreSQL 18.7 regression
+On December 29, 2026, Wave 31 (`pgarbor-wave31`, atop Wave 30 `62bebe185`, PR `#443`) — measured directly against PostgreSQL 18.7 — passed
+**5,826 of 5,837** recorded cases on macOS (`16.57s`; 0 regressions; 2 known macOS fp last-digit diffs, 9 unrecordable on oracle),
+**7,555 / 7,555** Rust `nextest` tests (11 skipped), **234 / 235** PostgreSQL 18.7 regression
 files standalone with `--features regress-library` (**16** total diff lines — ONLY `misc_functions:16`, the intentional
-single-file copy-on-write architecture boundary: lists `<db>.pga` + `postmaster.pid` and empty `pg_ls_waldir()` instead
-of fake `base/` or WAL files), **130 / 130** isolation files standalone (**0** diff lines), **3,000** random
-differential fuzz queries vs PG 18.7 (**0 new wrong rows**; `seed 99007 #35` verified as nondeterministic ICU `'B'` vs
-`'b'` spelling with identical counts), **13 / 13** checks in `tests/apps/orm_dropin_matrix.py` (`sqlalchemy` +
-`pgvector`, incl. 9/9 MCP tools), **48 / 48** checks in `tests/apps/supabase_dropin_matrix.py` (`wal_level=logical`),
-**10 / 10 ALL PASS** in `tests/apps/driver_matrix.py` (TLSv1.3 `require`/`verify-ca`/`verify-full` + bidirectional
-`pg_dump`), **16 / 16 PASS** on the unmodified live `tests/apps/sqlx` (`sqlx 0.8.6`) fixture, and **5 / 5 rounds PASS**
-in the live `SIGKILL` (`kill -9`) crash-recovery torture harness (`tests/apps/crash_torture.py`: **1,136** committed
-txns verified / **0 lost**, **512** must-not-exist rows absent / **0 ghosts**, **2** in-doubt 2PC txns recovered &
-rolled back cleanly, `doctor` rc **`0`** every round, secondary branch isolation intact, `pgvector` HNSW
-`recall@5 = 1.0000` distance-exact after every crash). Wave 29 ships **52 bundled extensions** (+`pg_surgery 1.0`,
-`pageinspect 1.12`, `pg_walinspect 1.1`, `pg_logicalinspect 1.0`). Non-test `crates/*/src/` contains **0**
-`#[allow(dead_code)]` sites.
+single-file copy-on-write architecture boundary), **130 / 130** isolation files standalone (**0** diff lines), **3,000** random
+differential fuzz queries vs PG 18.7 (`seed 1`, 9,000 runs, **0 real wrong rows**; `seed 1 #2974 anti` verified nondeterministic ICU `'b'` vs `'B'`),
+**13 / 13** checks in `tests/apps/orm_dropin_matrix.py` (`sqlalchemy` + `pgvector` + 13 MCP tools w/ protected-branch refusal),
+**48 / 48** checks in `tests/apps/supabase_dropin_matrix.py` (`wal_level=logical`),
+**9 / 9 live** checks in `tests/apps/driver_matrix.py` (TLSv1.3 `require`/`verify-ca`/`verify-full`; `pg_dump` skipped: not in PATH),
+**27 / 27** checks in `tests/apps/multi_orm_matrix.py` (Go `pgx` v5.13.0 **7/7**, `asyncpg 0.32.0` **6/6**, `psycopg2 2.9.13` **6/6**, Django 6.1.4 ORM **8/8**),
+**16 / 16 PASS** on the unmodified live `tests/apps/sqlx` (`sqlx 0.8.6`) fixture, and **5 / 5 rounds PASS**
+in the live `SIGKILL` (`kill -9`) crash-recovery torture harness (`tests/apps/crash_torture.py`: **1,395** committed
+txns verified / **0 lost**, **555** must-not-exist rows absent / **0 ghosts**, `doctor` rc **`0`** every round, cold startup **`40.94 ms`**, idle RSS **`11,952 KB`**).
+Wave 31 also ships Rust `EphemeralBranch`, expanded C ABI, Node/TS (`./testing`, **5/5**), Python (`pytest11` plugin, **11/11**),
+Go (`pgarbortest` + `StartServer`, **6/6**), MCP **`2025-11-25`** (resources, templates, prompts, tool annotations, hybrid
+protected-branch guard + auto-snapshot undo + `--audit-log`, `--setup`), unified `plugins/pgarbor/`, `migrate check`, `diff-sql`,
+`plan-diff`, colorized CLI/`shell \branch`/`open`/58 `man` pages, `pgcrypto` CR-1..CR-4 hardening, live atomic `pg_hba.conf` reload,
+and the `intagg` `trusted` flag parity fix across **52 bundled extensions**.
 
 | Run on December 25, 2026 | Passed | Mismatches | Quarantined |
 | --- | ---: | ---: | ---: |
@@ -58,6 +59,8 @@ The upstream suites exercise a different surface. Some tests require platform fe
 | PGArbor Wave 27 (`d68868ece`, PR `#423`, with `regress-library`) | **234 / 235** (**16** diff lines: ONLY `misc_functions:16`) | **130 / 130** (**0** diff lines) |
 | PGArbor Wave 28 (`5c05530ec`, PR `#427`, standalone, with `regress-library`) | **234 / 235** (**16** diff lines: ONLY `misc_functions:16`) | **130 / 130** (**0** diff lines) |
 | PGArbor Wave 29 (`dd27bf71c`, PR `#434`, standalone, with `regress-library`) | **234 / 235** (**16** diff lines: ONLY `misc_functions:16`) | **130 / 130** (**0** diff lines) |
+| PGArbor Wave 30 (`62bebe185`, PR `#443`, standalone, with `regress-library`) | **234 / 235** (**16** diff lines: ONLY `misc_functions:16`) | **130 / 130** (**0** diff lines) |
+| PGArbor Wave 31 (`wave-31-merged`, standalone, with `regress-library`) | **234 / 235** (**16** diff lines: ONLY `misc_functions:16`) | **130 / 130** (**0** diff lines) |
 | PostgreSQL 18.7 in this setup | 203 / 235 | 128 / 130 |
 
 Read the [parity tracker](https://github.com/alliecatowo/pgarbor/blob/main/docs/PARITY.md) for revisions and [issue #188](https://github.com/alliecatowo/pgarbor/issues/188) for remaining differences.
