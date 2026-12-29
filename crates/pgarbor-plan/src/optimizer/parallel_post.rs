@@ -9,7 +9,8 @@ use crate::context::PlannerState;
 use crate::parallel::{contains_gather, contains_limit, gather, per_worker, runs_in_worker_with, take};
 use crate::plan::{AggSplit, AppendNode, Estimate, NodeKind, PlanNode, Prop, PropValue, SubPlanDef, TableRef};
 
-/// Transient property key recording the exact equal-cost rotation (`perm[new_pos] = old_pos`)
+/// Transient property key recording the inverse equal-cost rotation (`perm[pos]` is the current
+/// child index holding original position `pos`'s aliases after `rotate_left(1)`)
 /// between `restore_nested_append_levels` and `align_nested_append_aliases` (kept out of
 /// `PlanHints` because `explain.rs` constructs `PlanHints` with an exhaustive struct literal).
 /// Consumed before `explain::annotate_all` and defensively cleared by `parallelize`.
@@ -177,8 +178,8 @@ pub(crate) fn nested_append_has_distinct_initplans(
 /// Restore distinct query levels on nested `Parallel Append` children of a `Gather [Merge -> Sort]
 /// -> Parallel Append` (or a `deferred_gather`-annotated `Append` / `Sort -> Append` prior to
 /// `parallel::parallelize`) when sibling inner `Append` nodes reference distinct uncorrelated
-/// `InitPlan`s (PG `partition_prune:4371`), and record the exact equal-cost rotation
-/// (`perm[new_pos] = old_pos`) for [`align_nested_append_aliases`].
+/// `InitPlan`s (PG `partition_prune:4371`), and record the inverse equal-cost rotation
+/// (`perm[pos] = (pos + n - 1) % n` for `rotate_left(1)`) for [`align_nested_append_aliases`].
 pub(crate) fn restore_nested_append_levels(st: &PlannerState<'_>, node: &mut PlanNode) {
     if let Some(outer_node) = nested_append_outer_mut(node) {
         restore_outer_append(st, outer_node);
@@ -221,7 +222,7 @@ fn restore_outer_append(st: &PlannerState<'_>, outer_node: &mut PlanNode) {
     if children_equal_cost(outer) {
         let n = outer.children.len();
         outer.children.rotate_left(1);
-        record_append_rotation(outer_node, (0..n).map(|i| (i + 1) % n).collect());
+        record_append_rotation(outer_node, (0..n).map(|i| (i + n - 1) % n).collect());
     }
 }
 
@@ -289,6 +290,9 @@ fn resolve_scan_rt(node: &PlanNode, range_names: &[Vec<(String, Vec<String>)>]) 
     for e in exprs {
         let mut found = None;
         e.walk(&mut |x: &BoundExpr| {
+            if found.is_some() || matches!(x.kind, ExprKind::SubPlan(_) | ExprKind::SubLink(_)) {
+                return false;
+            }
             if let ExprKind::Column(c) = &x.kind
                 && c.levels_up == 0
             {
@@ -393,11 +397,7 @@ pub(crate) fn wrap_partitionwise_simple_agg_sort(
         && let Some((wanted, max_child)) = partitionwise_simple_agg(&s.input)
     {
         let workers = wanted.min(p.workers_per_gather);
-        let mut divisor = f64::from(workers);
-        if p.leader_participation {
-            divisor += (1.0 - 0.3 * f64::from(workers)).max(0.0);
-        }
-        let divisor = divisor.max(1.0);
+        let divisor = crate::parallel::parallel_divisor(workers, p.leader_participation);
         let (est, input) = (node.est, s.input.est);
         let worker_cost =
             max_child.max(input.total_cost / divisor) + (est.total_cost - input.total_cost).max(0.0) / divisor;
@@ -702,5 +702,114 @@ mod tests {
         assert_eq!(leaf_aliases(&ios), vec!["p_idx_new"]);
         assert_eq!(leaf_aliases(&fscan), vec!["p_fdw_new"]);
         Ok(())
+    }
+
+    #[test]
+    fn align_nested_append_aliases_handles_three_equal_cost_children() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        st.subplans = vec![make_initplan(0), make_initplan(1), make_initplan(2)];
+        // Original children have levels [3, 2, 1] and aliases ["l1", "l2", "l3"].
+        // `name_ranges` names entries by level, so after `rotate_left(1)` the rotated
+        // children at positions [0, 1, 2] have levels [2, 1, 3] and aliases ["l2", "l3", "l1"].
+        st.range_names = vec![
+            vec![],
+            vec![("l3".into(), vec!["a".into()])],
+            vec![("l2".into(), vec!["a".into()])],
+            vec![("l1".into(), vec!["a".into()])],
+        ];
+        let outer = PlanNode::new(
+            NodeKind::Append(AppendNode {
+                children: vec![
+                    make_inner_append(0, 3, "l1", false),
+                    make_inner_append(1, 2, "l2", false),
+                    make_inner_append(2, 1, "l3", false),
+                ],
+                ..AppendNode::default()
+            }),
+            vec![OutCol { name: "count".into(), ty: TypeId::INT8 }],
+        );
+        let mut gnode = gather_node(outer, 3, Vec::new());
+        restore_nested_append_levels(&st, &mut gnode);
+        let NodeKind::Gather(g) = &gnode.kind else { panic!("expected Gather") };
+        let NodeKind::Append(app) = &g.input.kind else { panic!("expected Append") };
+        assert_eq!(
+            (app.children[0].level, app.children[1].level, app.children[2].level),
+            (2, 1, 3)
+        );
+        assert!(has_append_rotation(&g.input));
+
+        align_nested_append_aliases(&mut st, &mut gnode);
+        let NodeKind::Gather(g) = &gnode.kind else { panic!("expected Gather") };
+        assert!(!has_append_rotation(&g.input));
+        let NodeKind::Append(app) = &g.input.kind else { panic!("expected Append") };
+        // With the old `(i + 1) % 3` bug, these came back as ["l3", "l1", "l2"].
+        assert_eq!(leaf_aliases(&app.children[0]), vec!["l1"]);
+        assert_eq!(leaf_aliases(&app.children[1]), vec!["l2"]);
+        assert_eq!(leaf_aliases(&app.children[2]), vec!["l3"]);
+        assert_eq!(
+            (
+                st.range_names[2][0].0.as_str(),
+                st.range_names[1][0].0.as_str(),
+                st.range_names[3][0].0.as_str(),
+            ),
+            ("l1", "l2", "l3")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_scan_rt_skips_subplan_interiors() {
+        let range_names = vec![
+            vec![],
+            vec![("t1".into(), vec!["a".into()])],
+        ];
+        let subplan_with_inner_cols = BoundExpr::new(
+            ExprKind::SubPlan(Box::new(SubPlanRef {
+                plan_id: 0,
+                kind: SubLinkKind::Any,
+                test: Some(Box::new(BoundExpr::column(0, 9, 1, TypeId::INT4))),
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                args: vec![BoundExpr::column(0, 8, 1, TypeId::INT4)],
+                use_hash: false,
+                unknown_eq_false: false,
+            })),
+            TypeId::BOOL,
+        );
+        let mut scan = seq_scan(100, "t", "t1", 5.0, 10.0);
+        scan.level = 1;
+        if let NodeKind::SeqScan(s) = &mut scan.kind {
+            s.filter = Some(subplan_with_inner_cols.clone());
+        }
+        assert_eq!(resolve_scan_rt(&scan, &range_names), Some(1));
+
+        let mut scan_no_alias_match = seq_scan(100, "t", "unlisted", 5.0, 10.0);
+        scan_no_alias_match.level = 1;
+        if let NodeKind::SeqScan(s) = &mut scan_no_alias_match.kind {
+            s.filter = Some(subplan_with_inner_cols.clone());
+        }
+        assert_eq!(resolve_scan_rt(&scan_no_alias_match, &range_names), None);
+
+        let and_filter = BoundExpr::new(
+            ExprKind::Bool(Box::new(pgarbor_sql::ir::BoolExpr {
+                op: pgarbor_sql::ir::BoolOp::And,
+                args: vec![subplan_with_inner_cols, BoundExpr::column(0, 3, 1, TypeId::INT4)],
+            })),
+            TypeId::BOOL,
+        );
+        if let NodeKind::SeqScan(s) = &mut scan_no_alias_match.kind {
+            s.filter = Some(and_filter);
+        }
+        assert_eq!(resolve_scan_rt(&scan_no_alias_match, &range_names), Some(3));
     }
 }
