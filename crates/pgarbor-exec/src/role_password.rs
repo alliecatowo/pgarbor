@@ -4,36 +4,23 @@
 //! would match comes back empty; the catalog clears it with a notice.
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use pgarbor_common::crypto::{hmac_sha256_parts, sha256};
 use pgarbor_common::Result;
 use pgarbor_types::crypto::{parse_scram_secret, password_type, PasswordType};
-use sha2::{Digest, Sha256};
 
 const DEFAULT_ITERATIONS: i64 = 4096;
 const SALT_LEN: usize = 16;
 
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    match Hmac::<Sha256>::new_from_slice(key) {
-        Ok(mut mac) => {
-            for part in parts {
-                mac.update(part);
-            }
-            mac.finalize().into_bytes().into()
-        }
-        Err(_) => [0; 32],
-    }
-}
-
 /// PG `scram_SaltedPassword`: PBKDF2 with one output block. The caller chooses the iteration count, so
 /// the loop can be cancelled.
 fn salted_password(password: &str, salt: &[u8], iterations: i64, check: &dyn Fn() -> Result<()>) -> Result<[u8; 32]> {
-    let mut block = hmac_sha256(password.as_bytes(), &[salt, &1u32.to_be_bytes()]);
+    let mut block = hmac_sha256_parts(password.as_bytes(), &[salt, &1u32.to_be_bytes()]);
     let mut out = block;
     for i in 1..iterations {
         if i % 1024 == 0 {
             check()?;
         }
-        block = hmac_sha256(password.as_bytes(), &[&block]);
+        block = hmac_sha256_parts(password.as_bytes(), &[&block]);
         for (o, b) in out.iter_mut().zip(block) {
             *o ^= b;
         }
@@ -44,9 +31,9 @@ fn salted_password(password: &str, salt: &[u8], iterations: i64, check: &dyn Fn(
 /// Build a SCRAM-SHA-256 secret for `password` with the given salt.
 fn scram_secret(password: &str, salt: &[u8], iterations: i64, check: &dyn Fn() -> Result<()>) -> Result<String> {
     let salted = salted_password(password, salt, iterations, check)?;
-    let client_key = hmac_sha256(&salted, &[b"Client Key"]);
-    let stored_key: [u8; 32] = Sha256::digest(client_key).into();
-    let server_key = hmac_sha256(&salted, &[b"Server Key"]);
+    let client_key = hmac_sha256_parts(&salted, &[b"Client Key"]);
+    let stored_key: [u8; 32] = sha256(&client_key);
+    let server_key = hmac_sha256_parts(&salted, &[b"Server Key"]);
     Ok(format!("SCRAM-SHA-256${}:{}${}:{}", iterations, STANDARD.encode(salt), STANDARD.encode(stored_key), STANDARD.encode(server_key)))
 }
 
@@ -67,7 +54,7 @@ fn matches_empty(secret: &str, role: &str, check: &dyn Fn() -> Result<()>) -> Re
         PasswordType::ScramSha256 => {
             let Some(parts) = parse_scram_secret(secret) else { return Ok(false) };
             let salted = salted_password("", &parts.salt, parts.iterations, check)?;
-            Ok(hmac_sha256(&salted, &[b"Server Key"]) == parts.server_key)
+            Ok(hmac_sha256_parts(&salted, &[b"Server Key"]) == parts.server_key)
         }
     }
 }

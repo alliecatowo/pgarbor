@@ -5,12 +5,12 @@ use std::net::ToSocketAddrs;
 use std::path::{Path, PathBuf};
 
 use pgarbor::{Database, SessionOptions};
+use pgarbor_common::crypto::{hmac_sha256_hex, hmac_sha256_parts};
 use pgarbor_common::SqlState;
 use pgarbor_wire::client::WireClient;
 use serde::Serialize;
 
 use crate::cli::PullArgs;
-use crate::cmd::bundle::sha256_bytes;
 use crate::cmd::dump::{quote_ident, quote_literal};
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
@@ -467,40 +467,10 @@ pub fn apply_mask(
     }
 }
 
-/// RFC 2104 HMAC-SHA256 using the crate's pure-Rust SHA-256 implementation.
-fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
-    if key.len() > 64 {
-        let hashed = sha256_bytes(key);
-        k_block[..32].copy_from_slice(&hashed);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-    let mut inner = crate::cmd::bundle::Sha256::new();
-    inner.update(&ipad);
-    inner.update(message);
-    let inner_digest = inner.finalize();
-
-    let mut outer = crate::cmd::bundle::Sha256::new();
-    outer.update(&opad);
-    outer.update(&inner_digest);
-    outer.finalize()
-}
-
 fn digest_cell(table: &str, column: &str, value: &str, salt: &[u8]) -> [u8; 32] {
-    let mut buf = Vec::with_capacity(table.len() + column.len() + value.len() + 2);
-    buf.extend_from_slice(table.to_ascii_lowercase().as_bytes());
-    buf.push(b'.');
-    buf.extend_from_slice(column.to_ascii_lowercase().as_bytes());
-    buf.push(0);
-    buf.extend_from_slice(value.as_bytes());
-    hmac_sha256(salt, &buf)
+    let table_lc = table.to_ascii_lowercase();
+    let column_lc = column.to_ascii_lowercase();
+    hmac_sha256_parts(salt, &[table_lc.as_bytes(), b".", column_lc.as_bytes(), b"\0", value.as_bytes()])
 }
 
 /// Load `PGARBOR_MASK_SALT` if set and non-empty, otherwise generate a fresh 32-byte per-run salt.
@@ -1129,9 +1099,8 @@ mod tests {
 
     #[test]
     fn hmac_sha256_matches_rfc4231_case2() {
-        let digest = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
         assert_eq!(
-            crate::cmd::bundle::hex_encode(&digest),
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
             "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
     }
