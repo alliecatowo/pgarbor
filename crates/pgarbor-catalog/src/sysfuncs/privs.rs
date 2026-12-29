@@ -400,6 +400,9 @@ fn column_attnum(env: &CatalogEnv, oid: Oid, name: &str) -> Result<Option<i16>> 
         if let Some(idx) = crate::ddl::seclabel::SEQUENCE_COLUMNS.iter().position(|c| *c == name) {
             return Ok(Some((idx + 1) as i16));
         }
+        if let Some((attnum, _)) = crate::model::SYSTEM_COLUMNS.iter().find(|(_, n)| *n == name) {
+            return Ok(Some(*attnum));
+        }
         return Err(errors::column_of_relation_does_not_exist(name, &seq.name));
     }
     match snap.class(oid) {
@@ -448,14 +451,19 @@ fn column_check(
         if column_mask_any(graph, user, rel.owner, &col_acl, mask)? {
             return Ok(Some(true));
         }
-    } else if let Some(seq) = seq && attnum > 0 {
-        if (attnum as usize) > crate::ddl::seclabel::SEQUENCE_COLUMNS.len() {
+    } else if let Some(seq) = seq {
+        if attnum > 0 && (attnum as usize) > crate::ddl::seclabel::SEQUENCE_COLUMNS.len() {
+            return Ok(None);
+        }
+        if attnum < 0 && !crate::model::SYSTEM_COLUMNS.iter().any(|(n, _)| *n == attnum) {
             return Ok(None);
         }
         let col_acl = acl::effective_acl(AclObject::Column, seq.owner, seq.column_acl(attnum))?;
         if column_mask_any(graph, user, seq.owner, &col_acl, mask)? {
             return Ok(Some(true));
         }
+    } else if attnum < 0 && !crate::model::SYSTEM_COLUMNS.iter().any(|(n, _)| *n == attnum) {
+        return Ok(None);
     }
     let Some(table) = class_owned(snap, oid) else {
         return Ok(None);
@@ -1023,6 +1031,22 @@ mod tests {
             Datum::Null
         );
         assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("public"), t("s_priv"), t("tableoid"), t("SELECT")])?,
+            Datum::Bool(false)
+        );
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("postgres"), t("s_priv"), t("tableoid"), t("SELECT")])?,
+            Datum::Bool(true)
+        );
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("public"), Datum::Oid(seq_oid), Datum::Int2(-99), t("SELECT")])?,
+            Datum::Null
+        );
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("postgres"), Datum::Oid(seq_oid), Datum::Int2(-99), t("SELECT")])?,
+            Datum::Null
+        );
+        assert_eq!(
             call_named(&env, "has_column_privilege", &[t("public"), t("s_priv"), t("last_value"), t("UPDATE")])?,
             Datum::Bool(false)
         );
@@ -1054,6 +1078,10 @@ mod tests {
         })?;
         assert_eq!(
             call_named(&env, "has_column_privilege", &[t("public"), t("s_priv"), t("log_cnt"), t("SELECT")])?,
+            Datum::Bool(true)
+        );
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("public"), t("s_priv"), t("tableoid"), t("SELECT")])?,
             Datum::Bool(true)
         );
         Ok(())

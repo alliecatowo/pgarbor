@@ -397,8 +397,8 @@ fn system_column_fields(relid: Oid, acl: Option<&Acl>, def: (i16, &'static str, 
 
 /// Sequence state columns (attnum 1..3), all NOT NULL.
 fn push_sequence_rows(ctx: &ScanContext, schema: &'static SystemRel, seq: &crate::model::Sequence, out: &mut Vec<Row>) -> Result<()> {
-    const SEQUENCE_COLUMNS: [(&str, Oid); 3] = [("last_value", 20), ("log_cnt", 20), ("is_called", 16)];
-    for (i, &(name, type_oid)) in SEQUENCE_COLUMNS.iter().enumerate() {
+    const SEQUENCE_COLUMN_TYPES: [Oid; 3] = [20, 20, 16];
+    for (i, (&name, &type_oid)) in crate::ddl::seclabel::SEQUENCE_COLUMNS.iter().zip(&SEQUENCE_COLUMN_TYPES).enumerate() {
         let info = type_meta(ctx, type_oid)?;
         let attnum = (i + 1) as i16;
         out.push(attr_row(
