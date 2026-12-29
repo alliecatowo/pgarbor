@@ -9,7 +9,7 @@
 //! > otherwise win method resolution. fs2 uses `flock(2)` on Unix (lock follows the open file
 //! > description; it survives `rename` of the path, which compaction relies on) and `LockFileEx` on
 //! > Windows.
-use super::file_io::{FileIo, LockMode};
+use super::file_io::{FileIo, LockMode, WalSyncMethod};
 use super::vfs::{OpenMode, Vfs};
 use std::fs::{File, OpenOptions as FsOpenOptions};
 use std::io;
@@ -159,6 +159,61 @@ impl FileIo for OsFile {
 
     fn sync_all(&self) -> io::Result<()> {
         self.file.sync_all()
+    }
+
+    fn sync_with(&self, method: WalSyncMethod) -> io::Result<()> {
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        ))]
+        {
+            match method {
+                WalSyncMethod::FsyncWritethrough => {
+                    use std::os::unix::io::AsRawFd;
+                    loop {
+                        // SAFETY: valid open fd; F_FULLFSYNC ignores arg.
+                        let rc = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_FULLFSYNC, 0) };
+                        if rc != -1 {
+                            return Ok(());
+                        }
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::EINVAL | libc::ENOTTY)
+                        ) {
+                            return self.sync_all();
+                        }
+                        return Err(err);
+                    }
+                }
+                WalSyncMethod::Fsync => self.sync_all(),
+                WalSyncMethod::Fdatasync
+                | WalSyncMethod::OpenSync
+                | WalSyncMethod::OpenDatasync => self.sync_data(),
+            }
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos",
+            target_os = "watchos",
+            target_os = "visionos"
+        )))]
+        {
+            match method {
+                WalSyncMethod::Fsync => self.sync_all(),
+                WalSyncMethod::Fdatasync
+                | WalSyncMethod::OpenSync
+                | WalSyncMethod::OpenDatasync
+                | WalSyncMethod::FsyncWritethrough => self.sync_data(),
+            }
+        }
     }
 
     fn len(&self) -> io::Result<u64> {

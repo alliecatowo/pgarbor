@@ -30,7 +30,7 @@ opened with:
 Parsed with the already-vendored `toml_edit` crate:
 
 ```toml
-salt = "deployment-secret-salt" # required (non-empty) when any rule is keyed
+salt = "deployment-secret-salt" # required (non-empty, non-whitespace) when any rule is keyed
 
 [[rules]]
 schema = "public"               # optional, defaults to "public"; must be non-empty if present

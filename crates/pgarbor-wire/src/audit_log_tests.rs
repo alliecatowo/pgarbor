@@ -273,3 +273,27 @@ fn verify_chain_and_open_reject_fifo_without_blocking() {
     let res2 = rx2.recv_timeout(Duration::from_secs(2)).expect("AuditLog::open must not hang on FIFO");
     assert!(res2.is_err(), "AuditLog::open must reject FIFO");
 }
+
+#[cfg(unix)]
+#[test]
+fn open_regular_file_create_append_rejects_fifo_without_blocking() {
+    use std::process::Command;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fifo = dir.path().join("append.fifo");
+    let status = Command::new("mkfifo").arg(&fifo).status().expect("spawn mkfifo");
+    assert!(status.success(), "mkfifo failed: {status}");
+
+    let (tx, rx) = mpsc::channel();
+    let fifo_open = fifo.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(open_regular_file(&fifo_open, true).map(|_| ()));
+    });
+    let res = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("open_regular_file(create_append=true) must not block on FIFO");
+    let err = res.expect_err("open_regular_file(create_append=true) must reject FIFO");
+    assert_eq!(err.sqlstate.code(), "58030");
+}

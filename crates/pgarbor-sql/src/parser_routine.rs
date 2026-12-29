@@ -383,8 +383,8 @@ pub(super) fn set_clause(cx: &mut Cx<'_>) -> Result<RoutineSetting> {
         if cx.word("DEFAULT") || cx.word("LOCAL") {
             return Ok(RoutineSetting::Reset { name: "timezone".to_string() });
         }
-        if is_word(&cx.peek(), "INTERVAL") {
-            return Err(PgError::unimplemented("SQL-40", "SET TIME ZONE with an INTERVAL value (interval normalization)"));
+        if cx.word("INTERVAL") {
+            return Ok(one("timezone", timezone_interval(cx)?));
         }
         return Ok(one("timezone", var_value(cx)?));
     }
@@ -434,6 +434,68 @@ pub(super) fn set_clause(cx: &mut Cx<'_>) -> Result<RoutineSetting> {
         return Ok(RoutineSetting::Reset { name });
     }
     Ok(RoutineSetting::Set { name, values: cx.comma_list(var_value)? })
+}
+
+/// gram.y `zone_value` `ConstInterval` forms: `INTERVAL (p) 's'` or `INTERVAL 's' [HOUR [TO MINUTE]]`.
+fn timezone_interval(cx: &mut Cx<'_>) -> Result<String> {
+    use pgarbor_types::context::{IoConfig, IoCtx};
+    use pgarbor_types::datetime::interval_fields as ivf;
+    use pgarbor_types::registry::BuiltinTypeEnv;
+    use pgarbor_types::{Datum, TypeId};
+
+    let precision_typmod = if cx.token(&Token::LParen) {
+        let num = cx.peek();
+        let Token::Number(digits, _) = &num.token else {
+            return Err(cx.fail_at(&num));
+        };
+        let p: i32 = digits.parse().map_err(|_| cx.fail_at(&num))?;
+        cx.p.next_token();
+        cx.expect_token(&Token::RParen)?;
+        Some((ivf::FULL_RANGE << 16) | p.clamp(0, i16::MAX as i32))
+    } else {
+        None
+    };
+    let text = cx.string_const().ok_or_else(|| cx.fail_here())?;
+    let typmod = if let Some(tm) = precision_typmod {
+        tm
+    } else {
+        let opt_span = cx.peek().span;
+        if cx.word("HOUR") {
+            if cx.word("TO") {
+                if !cx.word("MINUTE") {
+                    return Err(diag::syntax(
+                        "time zone interval must be HOUR or HOUR TO MINUTE",
+                        cx.src.pos_of_span(opt_span),
+                    ));
+                }
+                ((ivf::HOUR | ivf::MINUTE) << 16) | ivf::FULL_PRECISION
+            } else {
+                (ivf::HOUR << 16) | ivf::FULL_PRECISION
+            }
+        } else if matches!(
+            cx.peek().token,
+            Token::Word(ref w)
+                if w.quote_style.is_none()
+                    && matches!(
+                        w.value.to_ascii_uppercase().as_str(),
+                        "YEAR" | "MONTH" | "DAY" | "MINUTE" | "SECOND"
+                    )
+        ) {
+            return Err(diag::syntax(
+                "time zone interval must be HOUR or HOUR TO MINUTE",
+                cx.src.pos_of_span(opt_span),
+            ));
+        } else {
+            -1
+        }
+    };
+    let io_config = IoConfig::default();
+    let io_ctx = IoCtx::new(&BuiltinTypeEnv, &io_config);
+    let ty = TypeId::new(pgarbor_types::oids::INTERVAL, typmod);
+    let Datum::Interval(iv) = pgarbor_types::datetime::interval::input(&io_ctx, ty, &text)? else {
+        return Err(PgError::internal("interval input did not return an interval"));
+    };
+    crate::binder::utility_session::format_timezone_interval(&BuiltinTypeEnv, &io_config, iv)
 }
 
 /// gram.y `VariableResetStmt`, after `RESET`.
@@ -640,4 +702,63 @@ fn sole_expr(query: &Query, expr: &[TokenWithSpan], src: &SourceMap) -> Result<E
         }
     }
     Err(expr.first().map_or_else(|| diag::syntax_error_eof(src.end_pos()), |t| fail_at_token(t, src)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlparser::tokenizer::{Location, Span, Tokenizer};
+
+    fn parse_set(sql: &str) -> Result<RoutineSetting> {
+        let dialect = PostgreSqlDialect {};
+        let mut toks = Tokenizer::new(&dialect, sql).tokenize_with_location().expect("tokenize");
+        let end = toks.last().map(|t| t.span.end).unwrap_or(Location { line: 1, column: 1 });
+        toks.push(TokenWithSpan::new(Token::EOF, Span::new(end, end)));
+        let src = SourceMap::new(sql);
+        let mut cx = cursor(&dialect, toks, &src)?;
+        cx.expect_word("SET")?;
+        let setting = set_clause(&mut cx)?;
+        cx.finish()?;
+        Ok(setting)
+    }
+
+    #[test]
+    fn set_time_zone_interval_normalizes() {
+        assert_eq!(
+            parse_set("SET TIME ZONE INTERVAL '2 hours'").unwrap(),
+            RoutineSetting::Set { name: "timezone".into(), values: vec!["interval '+02:00:00'".into()] }
+        );
+        assert_eq!(
+            parse_set("SET TIME ZONE INTERVAL '-05:30'").unwrap(),
+            RoutineSetting::Set { name: "timezone".into(), values: vec!["interval '-05:30:00'".into()] }
+        );
+        assert_eq!(
+            parse_set("SET TIME ZONE INTERVAL '2:30' HOUR").unwrap(),
+            RoutineSetting::Set { name: "timezone".into(), values: vec!["interval '+02:00:00'".into()] }
+        );
+        assert_eq!(
+            parse_set("SET TIME ZONE INTERVAL '2:30:45' HOUR TO MINUTE").unwrap(),
+            RoutineSetting::Set { name: "timezone".into(), values: vec!["interval '+02:30:00'".into()] }
+        );
+        assert_eq!(
+            parse_set("SET TIME ZONE INTERVAL(0) '01:00:00.7'").unwrap(),
+            RoutineSetting::Set { name: "timezone".into(), values: vec!["interval '+01:00:01'".into()] }
+        );
+    }
+
+    #[test]
+    fn set_time_zone_interval_rejects_bad_units_and_ranges() {
+        let err = parse_set("SET TIME ZONE INTERVAL '1 day'").unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(err.detail.as_deref(), Some("Cannot specify days in time zone interval."));
+        let err = parse_set("SET TIME ZONE INTERVAL '1 year'").unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(err.detail.as_deref(), Some("Cannot specify months in time zone interval."));
+        let err = parse_set("SET TIME ZONE INTERVAL '1 day' DAY").unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(err.message, "time zone interval must be HOUR or HOUR TO MINUTE");
+        let err = parse_set("SET TIME ZONE INTERVAL '1:00' HOUR TO SECOND").unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(err.message, "time zone interval must be HOUR or HOUR TO MINUTE");
+    }
 }

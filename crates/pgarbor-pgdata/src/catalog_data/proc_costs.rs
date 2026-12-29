@@ -1,4 +1,4 @@
-//! `pg_proc.proleakproof`, `procost`, `prorows` and `proparallel` of the builtin functions, read from PostgreSQL 18.6.
+//! `pg_proc.proleakproof`, `procost`, `prorows` and `proparallel` of the builtin functions, read from PostgreSQL 18.7.
 use pgarbor_common::Oid;
 
 /// Functions that say nothing about their arguments but their result.

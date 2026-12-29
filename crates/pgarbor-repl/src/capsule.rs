@@ -314,7 +314,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
     let mut select_cols: Option<(Vec<String>, usize, usize)> = None;
     let (mut saw_insert, mut saw_update, mut saw_update_set, mut saw_update_set_lhs) = (false, false, false, false);
     let (mut capturing_cols, mut paren_depth, mut in_insert_from) = (false, 0usize, false);
-    let (mut saw_do, mut saw_execute, mut saw_do_lang) = (false, false, false);
+    let (mut saw_do, mut saw_execute, mut saw_execute_schema, mut saw_execute_dot, mut saw_do_lang) = (false, false, false, false, false);
     let (mut exec_dyn, mut exec_dyn_secret, mut just_saw_exec_lit, mut last_exec_secret) = (false, false, false, false);
     let mut exec_concat_tail = String::new();
     let (mut saw_create, mut saw_create_or, mut saw_create_fn, mut saw_fn_as) = (false, false, false, false);
@@ -348,7 +348,17 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             let unq = inner.replace("\"\"", "\"");
             let lower = if is_uni { decode_pg_unicode_escapes(&unq, uesc_char) } else { unq }.to_ascii_lowercase();
             pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false; saw_json_arrow = false;
-            if saw_do_lang { saw_do_lang = false; saw_execute = false; } else { saw_do = false; saw_execute = false; }
+            let was_saw_execute = saw_execute;
+            let was_saw_execute_dot = saw_execute_dot;
+            saw_execute = false; saw_execute_schema = false; saw_execute_dot = false;
+            if saw_do_lang { saw_do_lang = false; } else { saw_do = false; }
+            if was_saw_execute || was_saw_execute_dot {
+                if is_exec_dyn_fn(&lower) {
+                    exec_dyn = true;
+                } else if was_saw_execute && lower == "pg_catalog" {
+                    saw_execute_schema = true;
+                }
+            }
             dispatch_fn_ident(&lower, &mut pending_set_cfg, &mut pending_kv_fn, &mut pending_wrap_fn);
             if capturing_cols && paren_depth == 1 { pending_cols.push(lower.clone()); }
             if !is_skip_ident(&lower) { last_ident = lower; }
@@ -379,25 +389,33 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             let was_exec_start = !was_lang_name && saw_execute;
             let was_dyn_exec = !was_lang_name && exec_dyn;
             let was_exec_body = !was_lang_name && (saw_do || was_exec_start || was_fn_body || (was_dyn_exec && !exec_dyn_secret));
-            if was_lang_name { saw_do_lang = false; } else { saw_do = false; saw_execute = false; }
+            if was_lang_name { saw_do_lang = false; } else { saw_do = false; saw_execute = false; saw_execute_schema = false; saw_execute_dot = false; }
             if was_fn_body { saw_fn_as = false; saw_create_fn = false; }
             if was_dyn_exec && exec_dyn_secret {
                 out.push_str("[REDACTED_SECRET]");
             } else if was_exec_body && !active {
                 let decoded_body = decoded_owned.unwrap_or_else(|| inner.replace("''", "'"));
+                let mut redact_whole = false;
                 if was_exec_start || was_dyn_exec {
                     push_exec_tail(&mut exec_concat_tail, &decoded_body);
                     let mentions = sql_mentions_secret(&decoded_body) || sql_mentions_secret(&exec_concat_tail);
                     if was_dyn_exec {
-                        exec_dyn_secret |= mentions;
+                        if mentions {
+                            exec_dyn_secret = true;
+                            redact_whole = true;
+                        }
                     } else {
                         just_saw_exec_lit = true;
                         last_exec_secret = mentions;
                     }
                 }
-                let (mut red, _) = redact_sql_depth(&decoded_body, depth + 1);
-                if was_dyn_exec { red = redact_pii_text(&red); }
-                if is_esc { out.push_str(&escape_e_str(&red)); } else { out.push_str(&red.replace('\'', "''")); }
+                if redact_whole {
+                    out.push_str("[REDACTED_SECRET]");
+                } else {
+                    let (mut red, _) = redact_sql_depth(&decoded_body, depth + 1);
+                    if was_dyn_exec { red = redact_pii_text(&red); }
+                    if is_esc { out.push_str(&escape_e_str(&red)); } else { out.push_str(&red.replace('\'', "''")); }
+                }
             } else if set_cfg_stack.last().is_some_and(|&(st, d)| st == 1 && paren_depth >= d) {
                 emit_pii_or_raw(&mut out, inner, decoded_owned.as_deref(), is_esc);
                 if is_secret_key(&logical_lower) && let Some(top) = set_cfg_stack.last_mut() { top.0 = 2; }
@@ -421,24 +439,32 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 let was_exec_start = saw_execute;
                 let was_dyn_exec = exec_dyn;
                 let was_exec_body = saw_do || was_exec_start || was_fn_body || (was_dyn_exec && !exec_dyn_secret);
-                saw_do = false; saw_execute = false; saw_do_lang = false;
+                saw_do = false; saw_execute = false; saw_execute_schema = false; saw_execute_dot = false; saw_do_lang = false;
                 if was_fn_body { saw_fn_as = false; saw_create_fn = false; }
                 if was_dyn_exec && exec_dyn_secret {
                     out.push_str("[REDACTED_SECRET]");
                 } else if was_exec_body && !active {
+                    let mut redact_whole = false;
                     if was_exec_start || was_dyn_exec {
                         push_exec_tail(&mut exec_concat_tail, inner);
                         let mentions = sql_mentions_secret(inner) || sql_mentions_secret(&exec_concat_tail);
                         if was_dyn_exec {
-                            exec_dyn_secret |= mentions;
+                            if mentions {
+                                exec_dyn_secret = true;
+                                redact_whole = true;
+                            }
                         } else {
                             just_saw_exec_lit = true;
                             last_exec_secret = mentions;
                         }
                     }
-                    let mut red = redact_sql_depth(inner, depth + 1).0;
-                    if was_dyn_exec { red = redact_pii_text(&red); }
-                    out.push_str(&red);
+                    if redact_whole {
+                        out.push_str("[REDACTED_SECRET]");
+                    } else {
+                        let mut red = redact_sql_depth(inner, depth + 1).0;
+                        if was_dyn_exec { red = redact_pii_text(&red); }
+                        out.push_str(&red);
+                    }
                 } else if set_cfg_stack.last().is_some_and(|&(st, d)| st == 1 && paren_depth >= d) {
                     out.push_str(&redact_pii_text(inner));
                     if is_secret_key(&inner.to_ascii_lowercase()) && let Some(top) = set_cfg_stack.last_mut() { top.0 = 2; }
@@ -464,29 +490,28 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             let keep_do_for_lang = saw_do && lower == "language";
             let consume_lang_name = saw_do_lang;
             let was_saw_execute = saw_execute;
+            let was_saw_execute_dot = saw_execute_dot;
             let prev_saw_create = saw_create;
             let prev_saw_create_or = saw_create_or;
             saw_create = false;
             saw_create_or = false;
             saw_do_lang = keep_do_for_lang;
-            if !keep_do_for_lang && !consume_lang_name { saw_do = false; saw_execute = false; }
-            else if consume_lang_name { saw_execute = false; }
+            saw_execute = false;
+            saw_execute_schema = false;
+            saw_execute_dot = false;
+            if !keep_do_for_lang && !consume_lang_name { saw_do = false; }
             let prev_just_exec = just_saw_exec_lit;
             just_saw_exec_lit = false;
-            if was_saw_execute {
-                match lower.as_str() {
-                    "format" | "concat" | "concat_ws" | "quote_literal" | "quote_nullable" | "select" => {
-                        exec_dyn = true;
-                        saw_execute = false;
-                    }
-                    "function" | "procedure" => {
-                        saw_execute = false;
-                        exec_dyn = false;
-                        exec_dyn_secret = false;
-                        last_exec_secret = false;
-                        exec_concat_tail.clear();
-                    }
-                    _ => {}
+            if was_saw_execute || was_saw_execute_dot {
+                if is_exec_dyn_fn(&lower) || (was_saw_execute && lower == "select") {
+                    exec_dyn = true;
+                } else if was_saw_execute && lower == "pg_catalog" {
+                    saw_execute_schema = true;
+                } else if was_saw_execute && matches!(lower.as_str(), "function" | "procedure") {
+                    exec_dyn = false;
+                    exec_dyn_secret = false;
+                    last_exec_secret = false;
+                    exec_concat_tail.clear();
                 }
             }
             match lower.as_str() {
@@ -545,7 +570,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
         } else {
             if b == b'|' && bytes.get(i + 1) == Some(&b'|') {
                 pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false;
-                saw_json_arrow = false; saw_do = false; saw_execute = false; saw_do_lang = false;
+                saw_json_arrow = false; saw_do = false; saw_execute = false; saw_execute_schema = false; saw_execute_dot = false; saw_do_lang = false;
                 if just_saw_exec_lit || exec_dyn {
                     exec_dyn = true;
                     exec_dyn_secret |= last_exec_secret;
@@ -556,10 +581,17 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 continue;
             }
             if !b.is_ascii_whitespace() && b != b'(' { pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false; }
-            if !b.is_ascii_whitespace() { saw_json_arrow = false; saw_do = false; saw_do_lang = false; }
+            if !b.is_ascii_whitespace() { saw_json_arrow = false; saw_do = false; saw_do_lang = false; saw_execute_dot = false; }
             if !b.is_ascii_whitespace() && b != b'(' { saw_execute = false; }
+            if !b.is_ascii_whitespace() && b != b'.' { saw_execute_schema = false; }
             if !b.is_ascii_whitespace() && b != b')' { just_saw_exec_lit = false; }
             match b {
+                b'.' => {
+                    if saw_execute_schema {
+                        saw_execute_schema = false;
+                        saw_execute_dot = true;
+                    }
+                }
                 b'(' => {
                     paren_depth += 1;
                     if pending_set_cfg { pending_set_cfg = false; set_cfg_stack.push((1, paren_depth)); }
@@ -612,7 +644,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 }
                 b';' => {
                     last_ident.clear(); saw_insert = false; saw_update = false; saw_update_set = false; saw_update_set_lhs = false;
-                    capturing_cols = false; in_insert_from = false; saw_do = false; saw_execute = false; saw_do_lang = false; saw_json_arrow = false;
+                    capturing_cols = false; in_insert_from = false; saw_do = false; saw_execute = false; saw_execute_schema = false; saw_execute_dot = false; saw_do_lang = false; saw_json_arrow = false;
                     exec_dyn = false; exec_dyn_secret = false; just_saw_exec_lit = false; last_exec_secret = false; exec_concat_tail.clear();
                     saw_create = false; saw_create_or = false; saw_create_fn = false; saw_fn_as = false;
                     pending_cols.clear(); insert_cols.clear(); values_cols = None; select_cols = None;
@@ -625,6 +657,10 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
         }
     }
     (out, secret_params)
+}
+
+fn is_exec_dyn_fn(lower: &str) -> bool {
+    matches!(lower, "format" | "concat" | "concat_ws" | "quote_literal" | "quote_nullable")
 }
 
 fn dispatch_fn_ident(lower: &str, set_cfg: &mut bool, kv_fn: &mut bool, wrap_fn: &mut bool) {

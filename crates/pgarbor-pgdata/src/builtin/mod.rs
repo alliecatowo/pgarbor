@@ -1,4 +1,4 @@
-//! Compiled-in PG 18.6 catalog objects (ARCHITECTURE §9): plain-data descriptor structs and
+//! Compiled-in PG 18.7 catalog objects (ARCHITECTURE §9): plain-data descriptor structs and
 //! generated static tables. Runtime lookup functions and `Relation` materialization live in
 //! `pgarbor_catalog::builtin`, which re-exports everything in this module.
 use pgarbor_common::Oid;
@@ -19,7 +19,7 @@ pub use system_indexes::{SystemIndex, SYSTEM_INDEXES, SYSTEM_NOT_NULLS};
 pub use system_rels::{relid, SYSTEM_RELS, SYSTEM_REL_COUNT, SYSTEM_VIEW_DEFS};
 pub use system_stats::{SystemColumnStats, SystemSlot, SYSTEM_COLUMN_STATS, SYSTEM_SIZES};
 
-/// One column of a system relation (attnum > 0), exactly as PG 18.6's pg_attribute.
+/// One column of a system relation (attnum > 0), exactly as PG 18.7's pg_attribute.
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SysCol {

@@ -983,6 +983,10 @@ impl FileIo for EncryptedFile {
         self.inner.sync_all()
     }
 
+    fn sync_with(&self, method: super::file_io::WalSyncMethod) -> io::Result<()> {
+        self.inner.sync_with(method)
+    }
+
     fn len(&self) -> io::Result<u64> {
         let physical_len = self.inner.len()?;
         if physical_len <= PAGES_OFFSET {

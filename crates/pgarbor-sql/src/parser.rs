@@ -8178,35 +8178,6 @@ fn identity_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, Vec<Tok
     Some((last, replacement))
 }
 
-/// Index of the `SET` keyword of a `CREATE [OR REPLACE] PROCEDURE` clause (PG `opt_createproc_opt_list`,
-/// `SET configuration_parameter`). The clause follows the parameter list and comes before the body
-/// (`AS` or `BEGIN ATOMIC`). sqlparser 0.63 has no such clause, and PGArbor does not apply it on CALL
-/// yet (lease SQL-37), so the caller reports it as 0A000.
-fn procedure_set_clause(toks: &[TokenWithSpan]) -> Option<usize> {
-    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
-    let head: Vec<String> = sig.iter().take(4).filter_map(|&i| bare_word(&toks[i].token)).collect();
-    let is_procedure = matches!(head.as_slice(), [a, b, ..] if a == "CREATE" && b == "PROCEDURE")
-        || matches!(head.as_slice(), [a, b, c, d, ..] if a == "CREATE" && b == "OR" && c == "REPLACE" && d == "PROCEDURE");
-    if !is_procedure {
-        return None;
-    }
-    let open = sig.iter().position(|&i| matches!(toks[i].token, Token::LParen))?;
-    let mut depth = 0usize;
-    for &i in &sig[open..] {
-        match toks[i].token {
-            Token::LParen => depth += 1,
-            Token::RParen => depth = depth.saturating_sub(1),
-            _ if depth == 0 => match bare_word(&toks[i].token).as_deref() {
-                Some("SET") => return Some(i),
-                Some("AS" | "BEGIN") => return None,
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    None
-}
-
 /// `FROM f(..) AS (a int, b text)`: PG's `func_alias_clause` allows a column definition list without
 /// an alias name, and the range entry is then called after the function. sqlparser needs the name, so
 /// the function's own is written in.
@@ -9715,13 +9686,6 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = drop_domain_list_as_type(&toks);
     let toks = domain_optional_as(&toks);
     let toks = domain_null_constraints(&toks);
-    if let Some(at) = procedure_set_clause(&toks) {
-        let err = PgError::unimplemented("SQL-01", "CREATE PROCEDURE with a SET clause");
-        return Err(match src.char_pos(toks[at].span.start) {
-            Some(pos) => err.with_position(pos),
-            None => err,
-        });
-    }
     if let Some(at) = begin_atomic_body(&toks) {
         let err = PgError::unimplemented("SQL-01", "BEGIN ATOMIC function and procedure bodies");
         return Err(match src.char_pos(toks[at].span.start) {
@@ -10673,6 +10637,7 @@ mod tests {
     #[test]
     fn parameter_grants_parse() {
         assert!(parse_one("CREATE PROCEDURE wm(INOUT v text) LANGUAGE plpgsql SET work_mem = '1MB' AS $$ BEGIN END $$").is_ok());
+        assert!(parse_one("CREATE OR REPLACE PROCEDURE wm(INOUT v text) LANGUAGE plpgsql SET work_mem = '1MB' SET TIME ZONE INTERVAL '2 hours' AS $$ BEGIN END $$").is_ok());
         assert!(parse_one("GRANT SET ON PARAMETER work_mem TO dpd_g").is_ok());
         // A table named parameter is not a parameter privilege.
         assert!(parse_one("GRANT SELECT ON parameter TO dpd_g").is_ok());

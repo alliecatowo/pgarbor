@@ -924,6 +924,56 @@ describe('Wave 44 OPFS & WASM hardening', () => {
     assert.equal(wlWaiterRan, false);
   });
 
+  it('aborts pending WebLocks AbortControllers immediately on close() without firing onLockTimeout', async () => {
+    let timeoutHandlerCalls = 0;
+    const coord = createOpfsCoordinator({
+      fileName: 'close-abort-wl.pga',
+      locks: createMockWebLocks(),
+      storage: createAdvancedMockStorage(),
+      BroadcastChannel: createMockBroadcastChannelClass(),
+      lockTimeoutMs: 60_000,
+      onLockTimeout: () => {
+        timeoutHandlerCalls += 1;
+        return 'should-not-run';
+      },
+    });
+    let releaseHolder;
+    let markEntered;
+    const entered = new Promise((r) => { markEntered = r; });
+    const holder = coord.withExclusiveLock(() => new Promise((r) => {
+      releaseHolder = r;
+      markEntered();
+    }));
+    await entered;
+
+    let waiterRan = false;
+    const queued = coord.withExclusiveLock(() => {
+      waiterRan = true;
+      return 'nope';
+    });
+    // Close BEFORE releasing holder: pending AbortController must reject waiter immediately.
+    coord.close();
+    await assert.rejects(() => queued, /OpfsCoordinator is closed/);
+    assert.equal(waiterRan, false);
+    assert.equal(timeoutHandlerCalls, 0);
+
+    releaseHolder();
+    await holder;
+  });
+
+  it('guards withLock/withExclusiveLock/withSharedLock against null options', async () => {
+    const coord = createOpfsCoordinator({
+      fileName: 'null-opts.pga',
+      locks: createMockWebLocks(),
+      storage: createAdvancedMockStorage(),
+      BroadcastChannel: createMockBroadcastChannelClass(),
+    });
+    assert.equal(await coord.withLock('exclusive', () => 'direct', null), 'direct');
+    assert.equal(await coord.withExclusiveLock(() => 'excl', null), 'excl');
+    assert.equal(await coord.withSharedLock(() => 'shared', null), 'shared');
+    coord.close();
+  });
+
   it('ships dedicated opfs-worker.d.ts referenced by package.json exports', () => {
     const pkg = JSON.parse(fs.readFileSync(path.join(PKG_ROOT, 'package.json'), 'utf8'));
     assert.equal(pkg.exports['./opfs-worker'].types, './opfs-worker.d.ts');

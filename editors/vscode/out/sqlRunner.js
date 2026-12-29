@@ -162,7 +162,7 @@ function splitSqlStatements(sql) {
                 advance(1);
             }
             else if (ch === "'") {
-                const contQuote = escapeSingle ? findStringContinuation(sql, i + 1) : -1;
+                const contQuote = findStringContinuation(sql, i + 1);
                 if (contQuote !== -1) {
                     advance(1);
                     while (i <= contQuote) {
@@ -335,7 +335,7 @@ function stripStringsAndComments(sql) {
                 i += 2;
             }
             else if (ch === "'") {
-                const contQuote = escapeSingle ? findStringContinuation(sql, i + 1) : -1;
+                const contQuote = findStringContinuation(sql, i + 1);
                 if (contQuote !== -1) {
                     out += " ";
                     i += 1;

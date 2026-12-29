@@ -1,5 +1,5 @@
 //! The indexes of the system catalogs and the constraints initdb records for them (`pg_index`,
-//! `pg_constraint`), with the OIDs of PostgreSQL 18.6. Generated from the catalogs of the pinned
+//! `pg_constraint`), with the OIDs of PostgreSQL 18.7. Generated from the catalogs of the pinned
 //! server; only relations in [`super::SYSTEM_RELS`] are listed.
 
 use pgarbor_common::Oid;

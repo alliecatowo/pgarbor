@@ -349,34 +349,62 @@ fn skip_parens(tokens: &[Tok], open: usize) -> usize {
     i
 }
 
+fn skip_cte_col_list_to_set(tokens: &[Tok], mut i: usize) -> Option<usize> {
+    let mut saw_col = false;
+    let mut expect_col = true;
+    while i < tokens.len() {
+        if tokens[i].kind == TokKind::LParen {
+            i = skip_parens(tokens, i);
+            continue;
+        }
+        if tokens[i].kind == TokKind::Semi {
+            break;
+        }
+        if expect_col {
+            if tokens[i].ident_lower().is_some() {
+                saw_col = true;
+                expect_col = false;
+                i += 1;
+                continue;
+            }
+            break;
+        }
+        if tokens[i].kind == TokKind::Comma {
+            expect_col = true;
+            i += 1;
+            continue;
+        }
+        if saw_col && tokens[i].is_kw("SET") {
+            return tokens.get(i + 1).and_then(Tok::ident_lower).map(|_| i + 2);
+        }
+        break;
+    }
+    None
+}
+
 fn skip_cte_search_and_cycle(tokens: &[Tok], mut i: usize) -> usize {
     // PG 18.7 gram.y:
     //   SEARCH {BREADTH|DEPTH} FIRST BY col [, ...] SET col
     //   CYCLE col [, ...] SET col [TO const DEFAULT const] USING col
     if tokens.get(i).is_some_and(|t| t.is_kw("SEARCH")) {
         let saved = i;
-        i += 1;
-        let mut found_set = false;
-        while i < tokens.len() {
-            if tokens[i].kind == TokKind::Semi {
-                break;
-            }
-            if tokens[i].is_kw("SET") {
-                if tokens.get(i + 1).and_then(Tok::ident_lower).is_some() {
-                    i += 2;
-                    found_set = true;
-                }
-                break;
-            }
-            i += 1;
-        }
-        if !found_set {
+        if !tokens.get(i + 1).is_some_and(|t| t.is_kw("BREADTH") || t.is_kw("DEPTH"))
+            || !tokens.get(i + 2).is_some_and(|t| t.is_kw("FIRST"))
+            || !tokens.get(i + 3).is_some_and(|t| t.is_kw("BY"))
+        {
             return saved;
+        }
+        match skip_cte_col_list_to_set(tokens, i + 4) {
+            Some(next) => i = next,
+            None => return saved,
         }
     }
     if tokens.get(i).is_some_and(|t| t.is_kw("CYCLE")) {
         let saved = i;
-        i += 1;
+        match skip_cte_col_list_to_set(tokens, i + 1) {
+            Some(next) => i = next,
+            None => return saved,
+        }
         let mut found_using = false;
         while i < tokens.len() {
             if tokens[i].kind == TokKind::LParen {
@@ -1086,5 +1114,11 @@ mod tests {
         assert!(!check_sql("WITH RECURSIVE r(a, b) AS (SELECT 1, 2 UNION ALL SELECT a+1, b FROM r WHERE a<3) SEARCH BREADTH FIRST BY a, b SET ord SELECT * INTO new_t FROM r", &ddl, None, None).unwrap().ok);
         assert!(!check_sql("WITH RECURSIVE r(a, b) AS (SELECT 1, 2 UNION ALL SELECT a+1, b FROM r WHERE a<3) SEARCH DEPTH FIRST BY a, b SET ord, d AS (DELETE FROM users) SELECT * FROM r", &p, None, None).unwrap().ok);
         assert!(!check_sql("EXPLAIN (ANALYZE) WITH RECURSIVE r(a, b) AS (SELECT 1, 2 UNION ALL SELECT a+1, b FROM r WHERE a<3) SEARCH BREADTH FIRST BY a, b SET ord DELETE FROM users", &p, None, None).unwrap().ok);
+        // Wave 49: B-P1-1b `set` as an unreserved column identifier inside CTE SEARCH/CYCLE.
+        assert!(!check_sql("WITH RECURSIVE r(a, set) AS (SELECT 1, 2 UNION ALL SELECT a+1, set FROM r WHERE a<3) SEARCH DEPTH FIRST BY a, set SET ord SELECT * INTO new_t FROM r", &ddl, None, None).unwrap().ok);
+        assert!(!check_sql("WITH RECURSIVE r(set, b) AS (SELECT 1, 2 UNION ALL SELECT set+1, b FROM r WHERE set<3) SEARCH BREADTH FIRST BY set, b SET ord SELECT * INTO new_t FROM r", &ddl, None, None).unwrap().ok);
+        assert!(!check_sql("WITH RECURSIVE r(set, b) AS (SELECT 1, 2 UNION ALL SELECT set+1, b FROM r WHERE set<3) CYCLE set, b SET is_cycle TO 'Y' DEFAULT 'N' USING path SELECT * INTO new_t FROM r", &ddl, None, None).unwrap().ok);
+        assert!(!check_sql("WITH RECURSIVE r(a, set) AS (SELECT 1, 2 UNION ALL SELECT a+1, set FROM r WHERE a<3) CYCLE a, set SET set USING path DELETE FROM users", &p, None, None).unwrap().ok);
+        assert!(!check_sql("WITH RECURSIVE r(a, set) AS (SELECT 1, 2 UNION ALL SELECT a+1, set FROM r WHERE a<3) SEARCH DEPTH FIRST BY a, set SET ord, d AS (DELETE FROM users) SELECT * FROM r", &p, None, None).unwrap().ok);
     }
 }

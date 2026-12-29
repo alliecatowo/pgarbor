@@ -428,7 +428,9 @@ impl Engine {
         let vfs = Self::vfs_of(options);
         let copts = pgarbor_storage::CreateOptions {
             page_size: options.page_size, db_uuid: options.db_uuid, sync: options.sync,
-            cache_pages: options.cache_pages, micro_wal: options.micro_wal, ..Default::default()
+            cache_pages: options.cache_pages, micro_wal: options.micro_wal,
+            wal_sync_method: options.wal_sync_method, wal_ring_bytes: options.wal_ring_bytes,
+            ..Default::default()
         };
         let container = Container::create_with(vfs, path, &copts)?;
         let branches = BranchManager::new(container.clone());
@@ -468,7 +470,9 @@ impl Engine {
         let oopts = pgarbor_storage::OpenOptions {
             read_only: options.read_only, sync: options.sync,
             cache_pages: options.cache_pages, verify: options.verify,
-            micro_wal: options.micro_wal, ..Default::default()
+            micro_wal: options.micro_wal,
+            wal_sync_method: options.wal_sync_method, wal_ring_bytes: options.wal_ring_bytes,
+            ..Default::default()
         };
         let container = Container::open_with(vfs, path, &oopts)?;
         Self::recover_or_attach_wal(&container, path, options)?;

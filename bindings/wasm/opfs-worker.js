@@ -119,6 +119,7 @@ export class OpfsCoordinator {
     this._memoryBytes = null;
     this._fallbackLocked = false;
     this._fallbackQueue = [];
+    this._pendingControllers = new Set();
     this._broadcastSeq = 0;
     this._closed = false;
 
@@ -267,17 +268,18 @@ export class OpfsCoordinator {
   /**
    * Run `fn` while holding the WebLock (`exclusive` or `shared`) with timeout failover.
    */
-  async withLock(mode, fn, options = {}) {
+  async withLock(mode, fn, options) {
     if (this._closed) {
       throw new Error('OpfsCoordinator is closed');
     }
-    const operation = options.operation || mode;
-    const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : this.lockTimeoutMs;
+    const opts = options ?? {};
+    const operation = opts.operation || mode;
+    const timeoutMs = typeof opts.timeoutMs === 'number' ? opts.timeoutMs : this.lockTimeoutMs;
     let onTimeout;
-    if (options.onTimeout === undefined) {
+    if (opts.onTimeout === undefined) {
       onTimeout = this._onLockTimeout;
-    } else if (options.onTimeout === null || typeof options.onTimeout === 'function') {
-      onTimeout = options.onTimeout;
+    } else if (opts.onTimeout === null || typeof opts.onTimeout === 'function') {
+      onTimeout = opts.onTimeout;
     } else {
       throw new TypeError('options.onTimeout must be a function, null, or undefined');
     }
@@ -287,6 +289,9 @@ export class OpfsCoordinator {
     }
 
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    if (controller) {
+      this._pendingControllers.add(controller);
+    }
     let timedOut = false;
     let acquired = false;
     let timer = null;
@@ -301,6 +306,7 @@ export class OpfsCoordinator {
               timedOut = true;
               const err = new LockTimeoutError(this.lockName, timeoutMs);
               if (controller) {
+                this._pendingControllers.delete(controller);
                 try {
                   controller.abort(err);
                 } catch {
@@ -317,6 +323,9 @@ export class OpfsCoordinator {
         this.lockName,
         controller ? { mode, signal: controller.signal } : { mode },
         async () => {
+          if (controller) {
+            this._pendingControllers.delete(controller);
+          }
           if (timer !== null) {
             clearTimeout(timer);
             timer = null;
@@ -338,6 +347,9 @@ export class OpfsCoordinator {
         clearTimeout(timer);
         timer = null;
       }
+      if (this._closed && !acquired && !timedOut) {
+        throw new Error('OpfsCoordinator is closed');
+      }
       const isAcquisitionTimeout = !acquired && (
         err instanceof LockTimeoutError || (timedOut && err && err.name === 'AbortError')
       );
@@ -352,6 +364,9 @@ export class OpfsCoordinator {
       }
       throw err;
     } finally {
+      if (controller) {
+        this._pendingControllers.delete(controller);
+      }
       if (timer !== null) {
         clearTimeout(timer);
       }
@@ -697,6 +712,18 @@ export class OpfsCoordinator {
       const entry = this._fallbackQueue.shift();
       entry.cancel(closedErr);
     }
+    for (const controller of this._pendingControllers) {
+      try {
+        controller.abort(closedErr);
+      } catch {
+        try {
+          controller.abort();
+        } catch {
+          // Ignore abort errors on already-settled controllers.
+        }
+      }
+    }
+    this._pendingControllers.clear();
     this._listeners.clear();
     if (this._channel) {
       this._channel.onmessage = null;

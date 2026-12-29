@@ -136,20 +136,19 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
     }
     // Defaults are evaluated over no input row; they overwrite supplied values for OVERRIDING USER
     // VALUE columns. Deferred domain checks of supplied values run between them, in attnum order.
-    // C-P2-5: DEFAULT / CHECK evaluations are internal integrity logic and must run unmasked.
+    // Evaluate DEFAULT and CHECK expressions under active masking so embedded query/XML functions
+    // cannot leak unmasked data.
     if spec.supplied_checks.is_empty() {
         for (attnum, expr) in spec.defaults.iter() {
             let slot = slot_index(td, *attnum)?;
-            let value = crate::spi::without_masking_exec(ex, |ex| {
-                if let Some((seq_oid, identity, target_ty)) = match_nextval_default(expr) {
-                    match eval_nextval_default(ex, seq_oid, identity, target_ty)? {
-                        Some(v) => Ok(v),
-                        None => eval::eval(ex, expr, &[]),
-                    }
-                } else {
-                    eval::eval(ex, expr, &[])
+            let value = if let Some((seq_oid, identity, target_ty)) = match_nextval_default(expr) {
+                match eval_nextval_default(ex, seq_oid, identity, target_ty)? {
+                    Some(v) => v,
+                    None => eval::eval(ex, expr, &[])?,
                 }
-            })?;
+            } else {
+                eval::eval(ex, expr, &[])?
+            };
             row[slot] = value;
         }
     } else {
@@ -157,24 +156,22 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
         for (attnum, expr) in spec.defaults.iter() {
             while let Some((checked, check)) = checks.next_if(|(c, _)| c < attnum) {
                 let slot = slot_index(td, *checked)?;
-                row[slot] = crate::spi::without_masking_exec(ex, |ex| eval::eval(ex, check, &row))?;
+                row[slot] = eval::eval(ex, check, &row)?;
             }
             let slot = slot_index(td, *attnum)?;
-            let value = crate::spi::without_masking_exec(ex, |ex| {
-                if let Some((seq_oid, identity, target_ty)) = match_nextval_default(expr) {
-                    match eval_nextval_default(ex, seq_oid, identity, target_ty)? {
-                        Some(v) => Ok(v),
-                        None => eval::eval(ex, expr, &[]),
-                    }
-                } else {
-                    eval::eval(ex, expr, &[])
+            let value = if let Some((seq_oid, identity, target_ty)) = match_nextval_default(expr) {
+                match eval_nextval_default(ex, seq_oid, identity, target_ty)? {
+                    Some(v) => v,
+                    None => eval::eval(ex, expr, &[])?,
                 }
-            })?;
+            } else {
+                eval::eval(ex, expr, &[])?
+            };
             row[slot] = value;
         }
         for (checked, check) in checks {
             let slot = slot_index(td, *checked)?;
-            row[slot] = crate::spi::without_masking_exec(ex, |ex| eval::eval(ex, check, &row))?;
+            row[slot] = eval::eval(ex, check, &row)?;
         }
     }
     // Dropped slots are always NULL.
@@ -227,7 +224,7 @@ pub(crate) fn check_new_row(ex: &mut Executor, td: &TableDesc, row: &[Datum], rl
         // Callers route first: the partition's triggers may skip the row.
         return Err(PgError::internal(format!("row for partitioned table \"{}\" was not routed", td.name)));
     }
-    crate::spi::without_masking_exec(ex, |ex| constraints::enforce(ex, td, row, rls))?;
+    constraints::enforce(ex, td, row, rls)?;
     crate::partition::check_direct_insert(ex, td, row)
 }
 

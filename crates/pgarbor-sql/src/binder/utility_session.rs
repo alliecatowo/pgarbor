@@ -142,14 +142,18 @@ fn render_arg(b: &mut Binder, expr: &Expr, zone: bool) -> Result<Arg> {
         Expr::Value(v) => Ok(Arg::Text(render_value(&v.value, b.pos(expr))?)),
         Expr::UnaryOp { op, expr: inner } if matches!(op, UnaryOperator::Minus | UnaryOperator::Plus) => {
             let sign = if matches!(op, UnaryOperator::Minus) { "-" } else { "" };
-            let op_tok = if matches!(op, UnaryOperator::Minus) { "-" } else { "+" };
             match &**inner {
                 Expr::Value(v) => match &v.value {
                     Value::Number(n, _) => Ok(Arg::Text(format!("{sign}{n}"))),
-                    _ => Err(diag::syntax_error_near(op_tok, b.pos(expr))),
+                    Value::SingleQuotedString(s) => Err(diag::syntax_error_near(&format!("'{}'", s.replace('\'', "''")), b.pos(&**inner))),
+                    other => Err(diag::syntax_error_near(&other.to_string(), b.pos(&**inner))),
                 },
-                _ => Err(diag::syntax_error_near(op_tok, b.pos(expr))),
+                Expr::Nested(_) => Err(diag::syntax_error_near("(", b.pos(&**inner))),
+                other => Err(diag::syntax_error_near(&other.to_string(), b.pos(&**inner))),
             }
+        }
+        Expr::BinaryOp { left, op, .. } => {
+            Err(diag::syntax_error_near(&op.to_string(), super::expr::binary_op_pos(b.src, left)))
         }
         // `SET TIME ZONE INTERVAL '...'`: the value is the interval as an ISO offset.
         Expr::Interval(_) if zone => {
@@ -157,31 +161,41 @@ fn render_arg(b: &mut Binder, expr: &Expr, zone: bool) -> Result<Arg> {
             let ExprKind::Const(Datum::Interval(iv)) = bound.kind else {
                 return Err(diag::syntax_error_near("INTERVAL", b.pos(expr)));
             };
-            if iv.months != 0 || iv.days != 0 || iv.is_infinite() {
-                let shown = pgarbor_types::io::output(
-                    &pgarbor_types::context::IoCtx::new(b.env, &b.ctx.io_config),
-                    pgarbor_types::TypeId::INTERVAL,
-                    &Datum::Interval(iv),
-                )?;
-                let err = PgError::new(
-                    pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
-                    format!("invalid value for parameter \"TimeZone\": \"{shown}\""),
-                );
-                return Err(if iv.months != 0 {
-                    err.with_detail("Cannot specify months in time zone interval.")
-                } else if iv.days != 0 {
-                    err.with_detail("Cannot specify days in time zone interval.")
-                } else {
-                    err
-                });
-            }
-            let secs = iv.micros.unsigned_abs() / 1_000_000;
-            let sign = if iv.micros < 0 { "-" } else { "+" };
-            let text = format!("{sign}{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
-            Ok(Arg::Text(format!("interval '{text}'")))
+            Ok(Arg::Text(format_timezone_interval(b.env, &b.ctx.io_config, iv)?))
         }
         _ => Err(diag::syntax_error_near(&expr.to_string(), b.pos(expr))),
     }
+}
+
+/// Normalize a `SET TIME ZONE INTERVAL ...` value into PG's `interval '±HH:MM:SS'` text, or
+/// reject months, days, or infinities with 22023.
+pub(crate) fn format_timezone_interval(
+    env: &dyn pgarbor_types::context::TypeEnv,
+    io_config: &pgarbor_types::context::IoConfig,
+    iv: pgarbor_types::Interval,
+) -> Result<String> {
+    if iv.months != 0 || iv.days != 0 || iv.is_infinite() {
+        let shown = pgarbor_types::io::output(
+            &pgarbor_types::context::IoCtx::new(env, io_config),
+            pgarbor_types::TypeId::INTERVAL,
+            &Datum::Interval(iv),
+        )?;
+        let err = PgError::new(
+            pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
+            format!("invalid value for parameter \"TimeZone\": \"{shown}\""),
+        );
+        return Err(if iv.months != 0 {
+            err.with_detail("Cannot specify months in time zone interval.")
+        } else if iv.days != 0 {
+            err.with_detail("Cannot specify days in time zone interval.")
+        } else {
+            err
+        });
+    }
+    let secs = iv.micros.unsigned_abs() / 1_000_000;
+    let sign = if iv.micros < 0 { "-" } else { "+" };
+    let text = format!("{sign}{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60);
+    Ok(format!("interval '{text}'"))
 }
 
 /// The value of a `SET` (one or several arguments). A single `DEFAULT` is [`SetValue::Default`];
@@ -655,9 +669,19 @@ mod tests {
     fn set_time_zone_bad_arg_reports_at_or_near() {
         let err = run("SET TIME ZONE -'abc'", bind_set).unwrap_err();
         assert_eq!(err.sqlstate.code(), "42601");
-        assert!(err.message.contains("at or near"), "got: {}", err.message);
+        assert_eq!(err.message, "syntax error at or near \"'abc'\"");
+        assert_eq!(err.position, Some(16));
+        let err = run("SET TIME ZONE -'a''b'", bind_set).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42601");
+        assert_eq!(err.message, "syntax error at or near \"'a''b'\"");
+        assert_eq!(err.position, Some(16));
         let err = run("SET TIME ZONE 1 + 2", bind_set).unwrap_err();
         assert_eq!(err.sqlstate.code(), "42601");
-        assert!(err.message.contains("at or near"), "got: {}", err.message);
+        assert_eq!(err.message, "syntax error at or near \"+\"");
+        assert_eq!(err.position, Some(17));
+        let err = run("SET TIME ZONE -foo", bind_set).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42601");
+        assert_eq!(err.message, "syntax error at or near \"foo\"");
+        assert_eq!(err.position, Some(16));
     }
 }

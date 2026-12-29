@@ -113,23 +113,22 @@ fn in_range_function(env: &CatalogEnv, key: &SortKeyRt, offset: TypeId) -> Resul
     let column = base_type(env, key.ty.oid);
     let offset_oid = base_type(env, offset.oid);
     let btree = IndexMethod::Btree.am_oid();
-    let user_using_op = key.using_op.as_ref().filter(|o| o.op >= FIRST_NORMAL_OID).is_some();
+    let default_family = default_opclass(env, column, IndexMethod::Btree)
+        .and_then(|opc| opclass_family(env, opc));
+    let explicit_using_op = key.using_op.as_ref().filter(|o| o.op != 0);
 
-    let families: Vec<Oid> = if let Some(op) = key.using_op.as_ref().filter(|o| o.op != 0) {
+    let families: Vec<Oid> = if let Some(op) = explicit_using_op {
         let mut fams = env.families_of(op.op, btree, BTLESS_STRATEGY);
         if fams.is_empty() {
             fams = env.families_of(op.op, btree, BTGREATER_STRATEGY);
         }
         fams
     } else {
-        default_opclass(env, column, IndexMethod::Btree)
-            .and_then(|opc| opclass_family(env, opc))
-            .into_iter()
-            .collect()
+        default_family.into_iter().collect()
     };
 
-    for fam in families {
-        let procs = env.family_procs(fam);
+    for fam in &families {
+        let procs = env.family_procs(*fam);
         let found = procs.iter().find(|p| {
             p.procnum == BTINRANGE_PROC
                 && (p.lefttype == column || p.lefttype == key.ty.oid)
@@ -169,7 +168,9 @@ fn in_range_function(env: &CatalogEnv, key: &SortKeyRt, offset: TypeId) -> Resul
         }
     }
 
-    if user_using_op {
+    if let Some(op) = explicit_using_op
+        && (op.op >= FIRST_NORMAL_OID || default_family.is_none_or(|df| !families.contains(&df)))
+    {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
             "RANGE with offset PRECEDING/FOLLOWING is not supported for this operator family",

@@ -239,6 +239,18 @@ impl AuditLog {
     }
 
     /// Append a record with an explicit Unix timestamp in milliseconds.
+    ///
+    /// # Partial-write (`ENOSPC`) fail-closed recovery
+    /// On a write/flush/`sync_data` failure (for example `ENOSPC`), this method returns
+    /// `SqlState::IO_ERROR` (`58030`) without advancing the in-memory chain tip (`next_seq`,
+    /// `prev_hash`, `last_len`, `last_stamp`, `last_tail`):
+    /// - If 0 bytes reached disk (`file.len() == last_len`), the chain remains valid and later
+    ///   appends resume cleanly from the unchanged tip once space is available.
+    /// - If a partial record was written (`file.len() > last_len` without a complete canonical
+    ///   newline-terminated JSON line), both subsequent `append_at` calls and `AuditLog::open` /
+    ///   `verify_chain` on restart run `verify_chain_from` and fail closed with
+    ///   `SqlState::DATA_CORRUPTED` (`XX001`) instead of overwriting or skipping the partial tail.
+    ///   Recovery requires operator intervention (free space and restore/rotate/remediate the file).
     pub fn append_at(&self, ts_unix_ms: u64, event: AuditEvent) -> Result<AuditRecord> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let AuditLogInner {
@@ -303,6 +315,9 @@ impl AuditLog {
                 return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("audit log record exceeds {MAX_LINE_BYTES} byte limit")));
             }
             let mut out = &*file;
+            // On ENOSPC or any partial write, returning early leaves the in-memory tip untouched;
+            // any partial bytes written past `last_len` cause subsequent appends and reopen
+            // verification to fail closed with DATA_CORRUPTED until an operator remediates the log.
             out.write_all(line.as_bytes())
                 .and_then(|()| out.flush())
                 .and_then(|()| out.sync_data())

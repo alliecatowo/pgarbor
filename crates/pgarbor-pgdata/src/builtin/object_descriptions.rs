@@ -1,5 +1,5 @@
 //! The descriptions of built-in objects other than functions, types, operators, collations and conversions, which the
-//! generated [`super::BUILTIN_DESCRIPTIONS`] does not carry (as PostgreSQL 18.6 reports them).
+//! generated [`super::BUILTIN_DESCRIPTIONS`] does not carry (as PostgreSQL 18.7 reports them).
 //! Collations and conversions are in the generated table (see `gen/gen_builtin.py`).
 
 /// (classoid, objoid, description), sorted by (classoid, objoid).

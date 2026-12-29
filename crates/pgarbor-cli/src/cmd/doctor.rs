@@ -19,7 +19,7 @@ use crate::ctx::{CliResult, Ctx};
 use crate::exit::Exit;
 use crate::humanize;
 use crate::open::{open_container_readonly, open_database, OpenSpec};
-use crate::reports::{DoctorCheck, DoctorOutput, ServeInfo};
+use crate::reports::{DoctorCheck, DoctorOutput, ServeInfo, WalRingMetaJson};
 
 const COMPACT_BLOAT_THRESHOLD: f64 = 0.25;
 
@@ -39,7 +39,30 @@ struct DoctorFixOutput {
 }
 
 fn check(name: &str, status: &str, message: impl Into<String>, hint: Option<&str>) -> DoctorCheck {
-    DoctorCheck { name: name.to_string(), status: status.to_string(), message: message.into(), hint: hint.map(str::to_string) }
+    DoctorCheck { name: name.to_string(), status: status.to_string(), message: message.into(), hint: hint.map(str::to_string), wal_ring: None }
+}
+
+fn wal_ring_suffix(ring_meta: Option<pgarbor_storage::wal::WalRingMeta>) -> String {
+    match ring_meta {
+        Some(m) => format!(
+            " [format={}, epoch={}, capacity={}, head={}]",
+            m.format, m.wal_epoch, m.ring_capacity, m.head_offset
+        ),
+        None => String::new(),
+    }
+}
+
+fn check_with_wal_ring(
+    name: &str,
+    status: &str,
+    message: impl Into<String>,
+    hint: Option<&str>,
+    ring_meta: Option<pgarbor_storage::wal::WalRingMeta>,
+) -> DoctorCheck {
+    DoctorCheck {
+        wal_ring: ring_meta.map(WalRingMetaJson::from),
+        ..check(name, status, message, hint)
+    }
 }
 
 fn file_check(path: &Path) -> DoctorCheck {
@@ -434,26 +457,34 @@ fn wal_check(path: &Path) -> DoctorCheck {
         ),
         Ok(container) => match crate::open::inspect_wal_sidecar(path, &container) {
             crate::open::WalSidecarStatus::Absent => check("wal", "ok", "no micro-WAL sidecar present", None),
-            crate::open::WalSidecarStatus::Clean { wal_path } => check(
+            crate::open::WalSidecarStatus::Clean { wal_path, ring_meta } => check_with_wal_ring(
                 "wal",
                 "ok",
-                format!("micro-WAL \"{}\" is clean (0 un-checkpointed frames)", wal_path.display()),
+                format!("micro-WAL \"{}\" is clean (0 un-checkpointed frames){}", wal_path.display(), wal_ring_suffix(ring_meta)),
                 None,
+                ring_meta,
             ),
-            crate::open::WalSidecarStatus::PendingFrames { wal_path, frames, valid_bytes, file_bytes } => check(
+            crate::open::WalSidecarStatus::PendingFrames { wal_path, frames, valid_bytes, file_bytes, ring_meta } => check_with_wal_ring(
                 "wal",
                 "warn",
                 format!(
-                    "micro-WAL \"{}\" contains {frames} un-checkpointed frame(s) ({valid_bytes} valid of {file_bytes} bytes)",
-                    wal_path.display()
+                    "micro-WAL \"{}\" contains {frames} un-checkpointed frame(s) ({valid_bytes} valid of {file_bytes} bytes){}",
+                    wal_path.display(),
+                    wal_ring_suffix(ring_meta)
                 ),
                 Some("open the database writable to replay and checkpoint pending micro-WAL frames"),
+                ring_meta,
             ),
-            crate::open::WalSidecarStatus::TruncatedTail { wal_path, reason } => check(
+            crate::open::WalSidecarStatus::TruncatedTail { wal_path, reason, ring_meta } => check_with_wal_ring(
                 "wal",
                 "warn",
-                format!("micro-WAL \"{}\" has truncated/corrupt tail: {reason}", wal_path.display()),
+                format!(
+                    "micro-WAL \"{}\" has truncated/corrupt tail: {reason}{}",
+                    wal_path.display(),
+                    wal_ring_suffix(ring_meta)
+                ),
                 Some("open the database writable to clean up the micro-WAL tail"),
+                ring_meta,
             ),
             crate::open::WalSidecarStatus::Error { wal_path, message } => check(
                 "wal",

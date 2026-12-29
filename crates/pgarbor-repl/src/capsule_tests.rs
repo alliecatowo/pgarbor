@@ -365,3 +365,42 @@ fn redact_wave48_execute_dynamic_function_bodies_and_depth_cap() {
     assert!(!deep.contains("deep_secret") && deep.contains("[REDACTED_SECRET]"), "deep={deep}");
     assert_eq!(redact_sql_depth("SELECT 'should_not_leak'", MAX_REDACT_DEPTH).0, "[REDACTED_SECRET]");
 }
+
+#[test]
+fn redact_wave49_split_keyword_and_schema_qualified_execute() {
+    // A-P1-6a: split-keyword dynamic EXECUTE (single-quoted and dollar-quoted)
+    let sq_split = redact_sql_literals("EXECUTE 'ALTER ROLE app WITH PASS' || 'WORD ''leak_me''';");
+    assert!(!sq_split.contains("leak_me") && sq_split.contains("[REDACTED_SECRET]"), "sq_split={sq_split}");
+
+    let dq_split = redact_sql_literals("EXECUTE $$ALTER ROLE app WITH PASS$$ || $$WORD 'leak_me_dq'$$;");
+    assert!(!dq_split.contains("leak_me_dq") && dq_split.contains("[REDACTED_SECRET]"), "dq_split={dq_split}");
+
+    let mix_split = redact_sql_literals("EXECUTE 'ALTER ROLE app WITH PASS' || $$WORD 'leak_me_mix'$$; SELECT 'keep_after';");
+    assert!(!mix_split.contains("leak_me_mix") && mix_split.contains("[REDACTED_SECRET]") && mix_split.contains("'keep_after'"), "mix_split={mix_split}");
+
+    // A-P1-6b: schema-qualified EXECUTE pg_catalog.<fn>(...) including quoted forms
+    for sql in [
+        "EXECUTE pg_catalog.format('ALTER ROLE %I WITH PASSWORD %L', 'app', 'qfmt_secret');",
+        "EXECUTE pg_catalog.concat('ALTER ROLE app WITH PASSWORD ', quote_literal('qcat_secret'));",
+        "EXECUTE pg_catalog.concat_ws(' ', 'ALTER ROLE app WITH PASSWORD', quote_literal('qws_secret'));",
+        "EXECUTE pg_catalog.quote_literal('ALTER ROLE app WITH PASS') || 'WORD ''qlit_secret''';",
+        "EXECUTE pg_catalog.quote_nullable('ALTER ROLE app WITH PASS') || 'WORD ''qnull_secret''';",
+        r#"EXECUTE "pg_catalog"."format"('ALTER ROLE %I WITH PASSWORD %L', 'app', 'qqfmt_secret');"#,
+        r#"EXECUTE "pg_catalog".concat('ALTER ROLE app WITH PASSWORD ', quote_literal('qqcat_secret'));"#,
+        r#"EXECUTE pg_catalog."format"('SELECT set_config(%L, %L, true)', 'app.api_key', 'qmixed_secret');"#,
+        r#"EXECUTE ("pg_catalog"."format"('ALTER ROLE %I WITH PASSWORD %L', 'app', 'qpar_secret'));"#,
+    ] {
+        let out = redact_sql_literals(sql);
+        for leak in [
+            "qfmt_secret", "qcat_secret", "qws_secret", "qlit_secret", "qnull_secret",
+            "qqfmt_secret", "qqcat_secret", "qmixed_secret", "qpar_secret",
+        ] {
+            assert!(!out.contains(leak), "leaked {leak} in sql={sql} out={out}");
+        }
+        assert!(out.contains("[REDACTED_SECRET]"), "sql={sql} out={out}");
+    }
+
+    // Double qualifier must NOT stay in EXECUTE header position.
+    let dbl = redact_sql_literals("EXECUTE pg_catalog.pg_catalog.format('ALTER ROLE %I WITH PASSWORD %L', 'app', 'not_exec_dyn');");
+    assert!(dbl.contains("'not_exec_dyn'"), "dbl={dbl}");
+}

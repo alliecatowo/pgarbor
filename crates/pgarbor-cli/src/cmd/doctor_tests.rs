@@ -173,3 +173,26 @@ fn wal_check_reports_absent_clean_pending_and_corrupt_sidecars() {
 
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn doctor_check_serializes_wal_ring_meta_only_when_present() {
+    let without = serde_json::to_value(check("wal", "ok", "clean", None)).expect("serialize");
+    let obj_without = without.as_object().expect("object");
+    for k in ["wal_format", "wal_epoch", "ring_capacity", "head_offset"] {
+        assert!(!obj_without.contains_key(k), "unexpected key {k} in {without}");
+    }
+
+    let meta = pgarbor_storage::wal::WalRingMeta {
+        format: "PGAWAL02",
+        wal_epoch: 7,
+        ring_capacity: 64 * 1024 * 1024,
+        head_offset: 8192,
+    };
+    let with_meta = check_with_wal_ring("wal", "ok", format!("clean{}", wal_ring_suffix(Some(meta))), None, Some(meta));
+    let val = serde_json::to_value(&with_meta).expect("serialize");
+    assert_eq!(val["wal_format"], "PGAWAL02");
+    assert_eq!(val["wal_epoch"], 7);
+    assert_eq!(val["ring_capacity"], 64 * 1024 * 1024);
+    assert_eq!(val["head_offset"], 8192);
+    assert!(with_meta.message.contains("PGAWAL02"), "{}", with_meta.message);
+}

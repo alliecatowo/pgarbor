@@ -1127,12 +1127,9 @@ pub(super) fn identity_option_list(
                     None,
                 ));
             }
-            if let Some(cat) = &g.sequence_catalog
-                && cat != &b.ctx.session.database {
-                    let schema = g.sequence_schema.as_deref().unwrap_or_default();
-                    let name = g.sequence_name.as_deref().unwrap_or_default();
-                    return Err(diag::cross_database_relation(&format!("{cat}.{schema}.{name}"), None));
-                }
+            // PG 18.7 `parse_utilcmd.c:441-455,518` silently drops `rv->catalogname` on a 3-part
+            // `SEQUENCE NAME` instead of raising a cross-database error.
+            let _ = &g.sequence_catalog;
             // PG 18 resolves the table by its name in the sequence's schema, so a schema that is not
             // the table's own fails as an unknown relation (42P01), not as a schema mismatch.
             if let Some(schema) = &g.sequence_schema {
@@ -1684,5 +1681,28 @@ mod tests {
         assert!(select::leftmost_select_into(&inner.body).is_none());
         assert!(select::leftmost_select_into(&q.body).is_some());
         assert!(matches!(&*inner.body, SetExpr::SetOperation { right, .. } if matches!(&**right, SetExpr::Select(sel) if sel.into.is_none())));
+    }
+
+    #[test]
+    fn identity_three_part_sequence_name_ignores_catalog() {
+        let mut g = crate::identity_opts::IdentityGroup::default();
+        g.sequence_catalog = Some("otherdb".to_string());
+        g.sequence_schema = Some("public".to_string());
+        g.sequence_name = Some("my_seq".to_string());
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let ctx = crate::binder::BindContext {
+            env: &env,
+            session: crate::binder::BindSession { database: "postgres".to_string() },
+            io_config: pgarbor_types::context::IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let src = crate::source::SourceMap::new("");
+        let mut b = Binder::new(&ctx, &src);
+        b.identity_groups.push_back(g);
+        b.scratch.insert("identity_schema", "public".to_string());
+        let (_, seq_name, _) = identity_option_list(&mut b, None).expect("catalog should be ignored");
+        assert_eq!(seq_name.as_deref(), Some("my_seq"));
     }
 }
