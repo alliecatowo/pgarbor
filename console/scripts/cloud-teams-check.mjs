@@ -271,6 +271,51 @@ try {
     console.log(
       "Mobile team review, disposable writes, quota attribution, decisions, feedback and revocation passed",
     );
+    const fresh = await (await b.post({ action: "code" })).json();
+    expect(
+      (
+        await a.post({ action: "invite", target: second.id, code: fresh.code })
+      ).status(),
+    ).toBe(204);
+    expect(
+      (
+        await a.post({
+          action: "review",
+          target,
+          preview: review.preview,
+          revision: 2,
+          password,
+        })
+      ).status(),
+    ).toBe(204);
+    const active = (await b.list()).reviews[0];
+    expect((await b.post({ action: "remove-person", target })).status()).toBe(
+      409,
+    );
+    await a.page.keyboard.press("Escape");
+    await a.click("Organizations & teams");
+    await a.page.getByText("People & access (1)", { exact: true }).click();
+    const person = a.page
+      .locator("section")
+      .filter({
+        has: a.page.getByRole("button", { name: "Remove from all teams" }),
+      });
+    await expect(person).toContainText(b.username);
+    await expect(person).toContainText("Invitation pending");
+    await expect(person).toContainText("Review · checkout");
+    expect(
+      await a.page
+        .getByRole("dialog")
+        .evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    ).toBe(true);
+    await a.click("Remove from all teams");
+    await expect(a.page.getByText(/People & access/)).toHaveCount(0);
+    expect((await b.list()).members).toEqual([]);
+    expect((await b.list()).reviews).toEqual([]);
+    expect((await query({ review: active.id })).status()).toBe(403);
+    console.log(
+      "Owner removed a reviewer and pending invitation across teams, and the old SQL grant stopped working",
+    );
   } else if (process.argv.includes("--editing")) {
     await a.page.getByLabel("Confirm sharing password").fill(password);
     await a.click("Grant editor access");

@@ -263,6 +263,75 @@ console.log(
 await check(204, "bob", "remove", grant);
 await check(404, "bob", "download", grant);
 await check(204, "alice", "invite", await invite());
+// A person can be an invitee and an active member in several organizations.
+const [first, second, third] = (await list("alice")).teams;
+const add = async (owner, recipient, group) => {
+  const { code } = await (await send(recipient, "code")).json();
+  await check(204, owner, "invite", { target: group.id, code });
+  return (await list(recipient)).members.find((m) => m.team === group.id);
+};
+const accepted = await add("alice", "bob", second);
+await check(204, "bob", "accept", { target: accepted.id });
+const editing = { target: accepted.id, revision: 4, password: "valid" };
+await check(204, "alice", "edit", editing);
+const proposal = await (
+  await createPreview(env.DB, "alice", 4, "review")
+).json();
+await check(204, "alice", "review", {
+  ...editing,
+  preview: proposal.id,
+  revision: 1,
+});
+const pending = await add("alice", "bob", third);
+const other = await add("alice", "eve", first);
+await check(204, "eve", "organization", { name: "Orchard" });
+await check(204, "eve", "team", {
+  target: (await list("eve")).org.id,
+  name: first.name,
+});
+const outside = await add("eve", "bob", (await list("eve")).teams[0]);
+await check(204, "bob", "accept", { target: outside.id });
+const directory = (await list("alice")).members;
+const bob = directory.filter((m) => m.recipient === "bob");
+assert.equal(bob.length, 3);
+assert.equal(new Set(bob.map((m) => m.person)).size, 1);
+assert.ok(bob.some((m) => m.id === bob[0].person));
+assert.ok((await list("bob")).members.every((m) => m.person === null));
+const offboard = { target: bob[0].person };
+await check(409, "alice", "remove-person", { target: outside.id });
+await check(409, "eve", "remove-person", offboard);
+await check(409, "bob", "remove-person", offboard);
+await check(409, "alice", "remove-person", grant);
+assert.equal((await list("bob")).members.length, 4);
+const lastEvent = db.prepare("SELECT max(seq) n FROM security_event").get().n;
+await check(204, "alice", "remove-person", offboard);
+await check(409, "alice", "remove-person", offboard);
+await check(409, "bob", "accept", { target: pending.id });
+assert.deepEqual(
+  (await list("alice")).members.map((m) => m.id),
+  [other.id],
+);
+assert.deepEqual(
+  (await list("bob")).members.map((m) => m.id),
+  [outside.id],
+);
+assert.equal((await list("bob")).reviews.length, 0);
+assert.equal(db.prepare("SELECT count(*) n FROM cloud_editor").get().n, 0);
+assert.equal(
+  db
+    .prepare(
+      "SELECT count(*) n FROM security_event WHERE owner='alice' AND seq>? AND action='Team membership or invitation removed'",
+    )
+    .get(lastEvent).n,
+  3,
+);
+await check(204, "eve", "remove-person", { target: outside.id });
+await check(204, "alice", "invite", await invite());
+await check(409, "alice", "remove-person", offboard);
+assert.equal((await list("bob")).members.length, 1);
+console.log(
+  "Organization offboarding, independent grants, editor and review revocation, security history and stale re-invitation passed",
+);
 db.exec("DELETE FROM user WHERE id='alice'");
 assert.deepEqual((await list("bob")).members, []);
 assert.equal(db.prepare("SELECT owner FROM workspace").get().owner, "bob");

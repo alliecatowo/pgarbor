@@ -86,6 +86,16 @@ Use **Projects → Organizations & teams** in the [free console](/console) to re
 
 The grant ends after 24 hours, when the owner replaces, restores or deletes the save, or when either side ends the membership. The owner can also select **Stop sharing**. Requests already served and independent copies stay with the recipient. Deleting an organization removes its teams and access grants while preserving personal projects.
 
+### Remove someone from an organization
+
+An account can belong to several teams. Removing someone inside one team leaves the other memberships active.
+
+1. As the owner, open **Projects → Organizations & teams → Manage** and choose **Refresh teams**. Expand **People & access** to see each account once, with pending invitations, shared saves, editor access and preview reviews by team. The count includes invitees.
+2. Verify the username and organization. Save any review feedback you need. Choose **Remove from all teams** and confirm. This removes the account’s current memberships and pending invitations across this organization in one operation. It ends shared access and removes the associated review decisions and notes. If the membership changed, refresh and check again.
+3. Check **Account security → Security history** for the removals. Review recent edits and restore a protected save if necessary. Rotate any independent credentials the person held and disable their workplace sign-in at your identity provider if needed.
+
+This action leaves the account, other organizations, downloaded copies and completed changes intact. A new invitation can grant membership again.
+
 ### Edit a shared project in Cloud SQL
 
 For a working session, the owner can grant an accepted teammate **editor** access. Use disposable data. Editors can read and change every branch and snapshot, including future saves and changes that feed connected GitHub Actions checks. They can copy query results. Only the owner can manage access, connect workflows, restore whole files or delete the project.
