@@ -1,0 +1,48 @@
+# Install locally with: lefthook install
+# Keep hooks fast, portable, and safe when optional linters are absent.
+
+pre-commit:
+  parallel: true
+  commands:
+    whitespace:
+      run: git diff --cached --no-ext-diff --no-textconv --check
+    gitleaks:
+      run: |
+        if command -v gitleaks >/dev/null 2>&1; then
+          gitleaks protect --staged --no-banner
+        fi
+    protected-paths:
+      run: |
+        if [ "${PGARBOR_ORACLE_REVIEW:-0}" = "1" ]; then exit 0; fi
+        blocked=$(git diff --cached --name-only -- tests/expected/ tests/cases/ harness/)
+        if [ -n "$blocked" ]; then
+          echo "ERROR: staged edits to oracle-protected paths without PGARBOR_ORACLE_REVIEW=1:" >&2
+          echo "$blocked" >&2
+          exit 1
+        fi
+    ruff:
+      glob: "*.py"
+      run: |
+        if command -v ruff >/dev/null 2>&1; then
+          ruff check {staged_files}
+        fi
+    shellcheck:
+      glob: "*.sh"
+      run: |
+        if command -v shellcheck >/dev/null 2>&1; then
+          shellcheck -S warning {staged_files}
+        fi
+
+commit-msg:
+  commands:
+    trailers:
+      run: |
+        msg_file="{1}"
+        if grep -qE "https?://([^/]*\.)?claude\.ai/" "$msg_file"; then
+          echo "ERROR: commit message must not contain claude.ai session links." >&2
+          exit 1
+        fi
+        if ! grep -q "^Co-Authored-By:" "$msg_file"; then
+          echo "ERROR: commit message must end with a Co-Authored-By: trailer." >&2
+          exit 1
+        fi

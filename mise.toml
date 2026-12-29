@@ -1,31 +1,138 @@
-# Rust is pinned once, in rust-toolchain.toml. mise reads it from there.
+# mise.toml — Single source of truth for PGArbor tools, env, and tasks.
+# Rust is pinned once in rust-toolchain.toml; mise reads it from there.
+# Note: console/cloud/site tasks remain in .mise/tasks/ at repo root because
+# .github/workflows/* invoke them directly (e.g. platform, stack, site*, cloud-sdk,
+# cloud-databricks, wire-tls, crates-package) and site-preview.yml installs npm:vercel.
+
 [settings]
 idiomatic_version_file_enable_tools = ["rust"]
+# Never surprise offline agents or CI by downloading missing tools mid-command.
+# Run `mise install` once locally; CI uses jdx/mise-action with explicit install_args.
+auto_install = false
+not_found_auto_install = false
+
+[env]
+# Fast local incremental dev builds; respects CI's CARGO_INCREMENTAL=0 override.
+CARGO_INCREMENTAL = "{{ get_env(name='CARGO_INCREMENTAL', default='1') }}"
+CARGO_PROFILE_DEV_DEBUG = "{{ get_env(name='CARGO_PROFILE_DEV_DEBUG', default='0') }}"
+CARGO_TERM_COLOR = "auto"
+
+# Deterministic paths for local developer and agent shells.
+# harness/pgarbor_harness/config.py auto-detects .claude/swarm/downloads/pg187/postgresql-18.7
+# across parent directories (worktrees) and falls back to ~/develop/reference/postgres-18.
+_.path = [
+  "{{config_root}}/target/debug",
+  "{{config_root}}/harness/.venv/bin",
+]
+PGARBOR_REPO = "{{config_root}}"
+PGARBOR_BIN = "{{ get_env(name='PGARBOR_BIN', default=config_root ~ '/target/debug/pgarbor') }}"
+PGARBOR_EMBEDDED_BIN = "{{ get_env(name='PGARBOR_EMBEDDED_BIN', default=config_root ~ '/target/debug/examples/embedded_case') }}"
+PGARBOR_ORACLE_CONTAINER = "{{ get_env(name='PGARBOR_ORACLE_CONTAINER', default='pgarbor-harness-pg18') }}"
+PGARBOR_ORACLE_PORT = "{{ get_env(name='PGARBOR_ORACLE_PORT', default='54319') }}"
+UV_LINK_MODE = "clone"
 
 [tools]
+# --- Core Engine & Verification ---
+# rust is read from rust-toolchain.toml (1.97.0)
 node = "24.22.2"
 pnpm = "12.18.0"
+# Note: harness/.venv and cloud/.venv currently use uv-managed CPython 3.13;
+# python stays pinned at 3.14.10 here until local/CI python caches rotate together.
 python = "3.14.10"
 uv = "0.13.7"
 go = "1.27.3"
 "github:wasm-bindgen/wasm-bindgen" = "0.2.129"
 "github:nextest-rs/nextest" = "cargo-nextest-0.9.151"
+
+# --- Recovery, Oracle & Local Quality Tools (verified installed) ---
+postgres = "18.7"
+age = "1.4.0"
+rclone = "1.76.1"
+shellcheck = "0.11.0"
+lefthook = "2.2.2"
+gitleaks = "8.30.1"
+
+# --- Cloud / Release CLIs (kept at root for site-preview.yml & .mise/tasks/*) ---
 gh = "2.103.3"
 stripe = "1.55.20"
 "npm:vercel" = "69.10.0"
 "npm:wrangler" = "4.158.0"
 
-[tasks.clean-builds]
-description = "Delete idle build output from other worktrees (--dry-run to preview)"
-run = "bash scripts/clean-builds.sh"
+# Optional recommended local tools (not forced in [tools] yet so offline installs stay clean):
+# ruff, actionlint, taplo, cargo-deny, cargo-machete, aqua:WebAssembly/binaryen (wasm-opt)
+
+# ============================================================================
+# Core Developer & Agent Tasks
+# ============================================================================
+
+[tasks.setup]
+description = "One-time checkout bootstrap: tools, wasm32 target, harness venv, git hooks"
+run = """
+mise install
+rustup target add wasm32-unknown-unknown
+(cd harness && uv sync --frozen)
+if command -v lefthook >/dev/null 2>&1; then lefthook install; fi
+"""
+
+[tasks.build]
+description = "Build pgarbor CLI and embedded corpus runner"
+run = "cargo build --locked -p pgarbor-cli --bin pgarbor --example embedded_case"
+
+[tasks.build-regress]
+description = "Build release pgarbor CLI with PG 18.7 regress-library (fast non-LTO release)"
+env = { CARGO_PROFILE_RELEASE_LTO = "off", CARGO_PROFILE_RELEASE_CODEGEN_UNITS = "16" }
+run = "cargo build --release --locked -p pgarbor-cli --features regress-library"
+
+[tasks.check]
+description = "Run recorded PG 18.7 differential corpus (usage: mise run check [family ...])"
+run = "bash ./check"
+
+[tasks.test-rust]
+description = "Run workspace Rust unit/integration tests via nextest + doctests"
+run = """
+cargo nextest run --locked --workspace --no-fail-fast
+cargo test --locked --workspace --doc --no-fail-fast
+"""
+
+[tasks.test-affected]
+description = "Run only Rust tests affected by git diff against origin/main"
+run = "python3 scripts/ci-affected.py --base origin/main --run"
+
+[tasks.test-harness]
+description = "Run harness selftest, case validation, and pytest (offline)"
+dir = "harness"
+run = """
+uv run --frozen --offline python -m pgarbor_harness selftest
+uv run --frozen --offline python -m pgarbor_harness cases validate
+uv run --frozen --offline pytest -q
+"""
+
+[tasks.test-bindings]
+description = "Test C FFI, Python, Node, Go bindings and MCP plugin"
+depends = ["build"]
+run = """
+cargo build --locked -p pgarbor-ffi
+cargo test --locked -p pgarbor-ffi
+PGARBOR_LIB="$PWD/target/debug/libpgarbor_ffi.$( [ "$(uname)" = Darwin ] && echo dylib || echo so )" \
+  uv run --directory bindings/python --frozen --offline --with pytest python -m pytest tests -v
+(cd bindings/node && npm test)
+(cd bindings/go && go test ./...)
+node plugins/pgarbor/test.mjs
+"""
 
 [tasks.lint]
-description = "Clippy on non-test engine code, with the rules in Cargo.toml [workspace.lints]"
-run = "cargo clippy --locked --workspace --lib --bins"
+description = "Clippy on non-test engine code, plus optional shell/yaml/toml/python linters"
+run = """
+cargo clippy --locked --workspace --lib --bins
+if command -v ruff >/dev/null 2>&1; then ruff check scripts packaging harness/pgarbor_harness tests/apps; fi
+if command -v shellcheck >/dev/null 2>&1; then shellcheck -S warning check scripts/*.sh packaging/*.sh; fi
+if command -v actionlint >/dev/null 2>&1; then actionlint; fi
+if command -v taplo >/dev/null 2>&1; then taplo check Cargo.toml mise.toml .config/nextest.toml; fi
+"""
 
-[tasks.app-fixtures]
-description = "Run the apps in tests/apps against a live pgarbor serve (names optional)"
-run = "bash scripts/app-fixtures.sh"
+[tasks.whitespace]
+description = "Check git diff whitespace against origin/main (matches PR gate)"
+run = "git diff --no-ext-diff --no-textconv --check origin/main...HEAD"
 
 [tasks.wasm]
 description = "Build and exercise the browser engine"
@@ -33,6 +140,96 @@ run = """
 rustup target add wasm32-unknown-unknown
 sh demo/build.sh
 node demo/test-node.mjs
+"""
+
+[tasks.wasm-check]
+description = "Fast wasm32 compile check (catches 32-bit / std-clock regressions)"
+run = "cargo check --locked -p pgarbor-wasm --target wasm32-unknown-unknown"
+
+[tasks.preflight]
+description = "Fast pre-PR gate: whitespace, wasm check, clippy, affected Rust tests, harness"
+depends = ["whitespace", "wasm-check", "lint", "test-affected", "test-harness"]
+
+# ============================================================================
+# PostgreSQL 18.7 Oracle, Suites, Benchmarks & Drop-In Matrices
+# ============================================================================
+
+[tasks.oracle-up]
+description = "Start the pinned PostgreSQL 18.7 oracle container (127.0.0.1:54319)"
+dir = "harness"
+run = "uv run --frozen --offline python -m pgarbor_harness oracle up"
+
+[tasks.oracle-status]
+description = "Check pinned PG 18.7 oracle status and fingerprint"
+dir = "harness"
+run = "uv run --frozen --offline python -m pgarbor_harness oracle status --json"
+
+[tasks.regress]
+description = "Run PG 18.7 regression suite (usage: mise run regress -- --only join,stats)"
+depends = ["build-regress"]
+dir = "harness"
+run = """
+out=$(mktemp -d "$PGARBOR_REPO/target/regress.XXXXXXXX")
+echo "Results in $out"
+uv run --frozen --offline python -m pgarbor_harness regress \
+  --target pgarbor --binary "$PGARBOR_REPO/target/release/pgarbor" --out "$out" "$@"
+"""
+
+[tasks.isolation]
+description = "Run PG 18.7 isolation suite (usage: mise run isolation -- --only eval-plan-qual)"
+depends = ["build-regress"]
+dir = "harness"
+run = """
+out=$(mktemp -d "$PGARBOR_REPO/target/isolation.XXXXXXXX")
+echo "Results in $out"
+uv run --frozen --offline python -m pgarbor_harness isolation \
+  --target pgarbor --binary "$PGARBOR_REPO/target/release/pgarbor" --out "$out" "$@"
+"""
+
+[tasks.bench]
+description = "Run head-to-head benchmarks vs PG 18.7 (pass -- --durable, --runs N, etc.)"
+run = """
+cargo build --release --locked -p pgarbor-cli
+uv run --directory harness --frozen --offline python ../scripts/bench_vs_pg.py \
+  --pgarbor-bin "$PGARBOR_REPO/target/release/pgarbor" "$@"
+"""
+
+[tasks.crash-torture]
+description = "Run live SIGKILL crash-recovery torture harness"
+depends = ["build"]
+run = 'uv run --directory harness --frozen --offline python ../tests/apps/crash_torture.py --pgarbor-bin "$PGARBOR_BIN" --rounds 5'
+
+[tasks.app-fixtures]
+description = "Run the apps in tests/apps against a live pgarbor serve (names optional)"
+run = "bash scripts/app-fixtures.sh"
+
+[tasks.dropin-matrices]
+description = "Run Supabase and ORM drop-in matrices against live pgarbor"
+depends = ["build"]
+run = """
+uv run --directory harness --frozen --offline python ../tests/apps/supabase_dropin_matrix.py --pgarbor-bin "$PGARBOR_BIN"
+uv run --directory harness --frozen --offline python ../tests/apps/orm_dropin_matrix.py --pgarbor-bin "$PGARBOR_BIN"
+"""
+
+[tasks.pg-host]
+description = "Build RFC 003 C-extension host binary and test extensions"
+dir = "tools/pgarbor-pg-host"
+run = "make all"
+
+# ============================================================================
+# Maintenance, Packaging & Dashboard
+# ============================================================================
+
+[tasks.clean-builds]
+description = "Delete idle build output from other worktrees (--dry-run to preview)"
+run = "bash scripts/clean-builds.sh"
+
+[tasks.clean-worktrees]
+description = "Report disk usage of .claude/worktrees and .claude/swarm (read-only audit)"
+run = """
+echo "Registered git worktrees: $(git worktree list | wc -l | tr -d ' ')"
+du -sh "$PGARBOR_REPO/target" "$PGARBOR_REPO/.claude/swarm" 2>/dev/null || true
+du -sh "$PGARBOR_REPO/.claude/worktrees"/*/target 2>/dev/null | sort -hr | head -n 20 || true
 """
 
 [tasks.dashboard]
