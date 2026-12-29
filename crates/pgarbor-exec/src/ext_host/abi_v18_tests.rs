@@ -114,6 +114,29 @@ fn spawned_c_host_e2e_abi_v18_and_gate() -> Result<()> {
     assert_eq!(rethrow_err.message, "rethrow:inner");
 
     // 6. Uncaught ereport(ERROR, ...) propagates cleanly without crashing or poisoning worker.
+    verify_abi_v18_errors_and_gucs(&mut host, &abi_path)?;
+    // 11. Subsequent call on the SAME worker still succeeds cleanly.
+    let after_err = host.client_mut().call_with_spi(
+        &abi_path,
+        "arena_text_roundtrip",
+        vec![Some("still_alive".to_string())],
+        14,
+        &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
+        &mut |_st, _msg, _d, _h| {},
+    )?;
+    assert_eq!(after_err.as_deref(), Some("hi:still_alive"));
+
+    // 12. Clean shutdown.
+    let status = host.shutdown()?;
+    assert!(status.success(), "host exited with non-zero status: {status}");
+    drop(build_dir);
+    Ok(())
+}
+
+fn verify_abi_v18_errors_and_gucs(
+    host: &mut crate::ext_host::worker::SpawnedHost,
+    abi_path: &str,
+) -> Result<()> {
     let Err(err) = host.client_mut().call_with_spi(
         &abi_path,
         "uncaught_error",
@@ -248,22 +271,6 @@ fn spawned_c_host_e2e_abi_v18_and_gate() -> Result<()> {
         return Err(PgError::internal("expected int64 overflow error"));
     };
     assert_eq!(i64_ovf.sqlstate.code(), "22003");
-
-    // 11. Subsequent call on the SAME worker still succeeds cleanly.
-    let after_err = host.client_mut().call_with_spi(
-        &abi_path,
-        "arena_text_roundtrip",
-        vec![Some("still_alive".to_string())],
-        14,
-        &mut |_c, _id, _sql, _ro, _cnt| Err(PgError::internal("unexpected SPI")),
-        &mut |_st, _msg, _d, _h| {},
-    )?;
-    assert_eq!(after_err.as_deref(), Some("hi:still_alive"));
-
-    // 12. Clean shutdown.
-    let status = host.shutdown()?;
-    assert!(status.success(), "host exited with non-zero status: {status}");
-    drop(build_dir);
     Ok(())
 }
 

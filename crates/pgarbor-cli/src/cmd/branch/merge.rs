@@ -137,10 +137,8 @@ pub fn merge_on(db: &Database, src: &str, dst: &str, dry_run: bool, resolution: 
     let branches = db.engine().branches();
     let r_src = branches.get(&BranchRef::name(src))?;
     let r_dst = branches.get(&BranchRef::name(dst))?;
-    if !r_src.extra_databases.is_empty() || !r_dst.extra_databases.is_empty() {
-        return Err(PgError::unimplemented("BR-MERGE", "merging branches with multiple logical databases"));
-    }
     let base = find_merge_base(&branches.snapshot().directory(), &r_src, &r_dst)?;
+    pgarbor_branches::merge::reject_extra_databases(&r_src, &r_dst, &base)?;
     let mut report = MergeReport {
         src: src.to_string(),
         dst: dst.to_string(),

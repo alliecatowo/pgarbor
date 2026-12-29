@@ -436,41 +436,15 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         limits.activity_tracker.touch(&server.config().branch, crate::humanize::now_unix_ms());
     }
     let sweep_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let sweep_thread = if !opts.read_only {
-        let stop_flag = std::sync::Arc::clone(&sweep_stop);
-        let sweep_db = db.clone();
-        let sweep_handle = server.handle();
-        let sweep_tracker = limits.activity_tracker.clone();
-        let sweep_quota = limits.quota.clone();
-        std::thread::Builder::new()
-            .name("pgarbor-branch-sweep".into())
-            .spawn(move || {
-                let mut waited = 0u32;
-                while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                    waited += 1;
-                    if waited >= 1200 {
-                        waited = 0;
-                        let now = crate::humanize::now_unix_ms();
-                        let _ = sweep_db.engine().branches().sweep_expired(now, |id| {
-                            let active = sweep_handle.has_sessions_on_branch(&id.to_hyphenated());
-                            if active { sweep_tracker.touch(&id.to_hyphenated(), now); }
-                            active
-                        });
-                        let _ = crate::serve_runtime::sweep_idle_branches(
-                            &sweep_db,
-                            &sweep_quota,
-                            &sweep_tracker,
-                            now,
-                            |id| sweep_handle.has_sessions_on_branch(&id.to_hyphenated()),
-                        );
-                    }
-                }
-            })
-            .ok()
-    } else {
-        None
-    };
+    let sweep_thread = (!opts.read_only).then(|| {
+        crate::serve_runtime::spawn_branch_sweep(
+            &db,
+            server.handle(),
+            std::sync::Arc::clone(&sweep_stop),
+            limits.activity_tracker.clone(),
+            limits.quota.clone(),
+        )
+    }).flatten();
     struct SighupReloadGuard(bool);
     impl Drop for SighupReloadGuard {
         fn drop(&mut self) {

@@ -243,6 +243,39 @@ pub(crate) fn sweep_idle_branches(
     deleted
 }
 
+/// Spawn the background TTL & idle-branch sweep thread when writable.
+pub(crate) fn spawn_branch_sweep(
+    db: &Database,
+    handle: ServerHandle,
+    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tracker: BranchActivityTracker,
+    quota: QuotaPolicy,
+) -> Option<std::thread::JoinHandle<()>> {
+    let sweep_db = db.clone();
+    std::thread::Builder::new()
+        .name("pgarbor-branch-sweep".into())
+        .spawn(move || {
+            let mut waited = 0u32;
+            while !stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                waited += 1;
+                if waited >= 1200 {
+                    waited = 0;
+                    let now = crate::humanize::now_unix_ms();
+                    let _ = sweep_db.engine().branches().sweep_expired(now, |id| {
+                        let active = handle.has_sessions_on_branch(&id.to_hyphenated());
+                        if active { tracker.touch(&id.to_hyphenated(), now); }
+                        active
+                    });
+                    let _ = sweep_idle_branches(&sweep_db, &quota, &tracker, now, |id| {
+                        handle.has_sessions_on_branch(&id.to_hyphenated())
+                    });
+                }
+            }
+        })
+        .ok()
+}
+
 /// Register `db.on_config_reload` to reload HBA (with ident maps) and TLS together.
 pub(crate) fn install_config_reload_hook(
     db: &Database,

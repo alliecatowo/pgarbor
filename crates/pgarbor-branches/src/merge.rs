@@ -313,6 +313,21 @@ fn hex_key(key: &[u8]) -> String {
     s
 }
 
+/// Fail closed with `BR-MERGE` (`0A000`) when any branch record carries additional logical databases.
+pub fn reject_extra_databases(
+    r_src: &pgarbor_storage::BranchRecord,
+    r_dst: &pgarbor_storage::BranchRecord,
+    base: &MergeBase,
+) -> Result<()> {
+    if !r_src.extra_databases.is_empty() || !r_dst.extra_databases.is_empty() || !base.extra_databases.is_empty() {
+        return Err(PgError::unimplemented(
+            "BR-MERGE",
+            "three-way merge diff does not yet support branches with additional databases",
+        ));
+    }
+    Ok(())
+}
+
 /// Compute a storage-level three-way diff between `src` (`theirs`) and `dst` (`ours`) over the
 /// default logical database (`postgres`, OID 5).
 pub fn three_way_diff(
@@ -325,12 +340,7 @@ pub fn three_way_diff(
     let r_src = directory::resolve(&dir, src)?;
     let r_dst = directory::resolve(&dir, dst)?;
     let base = find_merge_base(&dir, &r_src, &r_dst)?;
-    if !r_src.extra_databases.is_empty() || !r_dst.extra_databases.is_empty() || !base.extra_databases.is_empty() {
-        return Err(PgError::unimplemented(
-            "BR-MERGE",
-            "three-way merge diff does not yet support branches with additional databases",
-        ));
-    }
+    reject_extra_databases(&r_src, &r_dst, &base)?;
 
     let mut report = ThreeWayReport {
         src: r_src.name.clone(),
