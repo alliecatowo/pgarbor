@@ -4,7 +4,9 @@
 //! Zero new dependencies, zero `unsafe`, synchronous, and `wasm32-unknown-unknown` clean
 //! (host filesystem reads return `0A000` on `wasm32` while in-memory parsers stay available).
 
-use std::collections::{BTreeMap, HashMap};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::BTreeMap;
+use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 
@@ -18,20 +20,34 @@ use crate::numeric::Numeric;
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 /// Default maximum rows materialized by `read_csv_file` / `read_jsonl_file`.
 pub const MAX_ROWS: usize = 1_000_000;
+/// Default maximum materialized JSONB bytes accumulated by `read_csv_file` / `read_jsonl_file`.
+#[cfg(not(target_arch = "wasm32"))]
+pub const MAX_MATERIALIZED_BYTES: usize = 128 * 1024 * 1024;
 /// Parquet header and footer magic bytes.
 pub const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 /// Minimum byte length of a valid Parquet file: leading `PAR1` + u32 footer length + trailing `PAR1`.
 const MIN_PARQUET_BYTES: usize = 12;
 
-#[cfg(all(unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+#[cfg(all(not(target_arch = "wasm32"), unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
 const O_NONBLOCK: i32 = 0x0004;
-#[cfg(all(unix, any(target_os = "linux", target_os = "android"), not(any(target_arch = "mips", target_arch = "mips64", target_arch = "sparc", target_arch = "sparc64"))))]
+#[cfg(all(not(target_arch = "wasm32"), unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(not(target_arch = "wasm32"), unix, any(target_os = "linux", target_os = "android"), not(any(target_arch = "mips", target_arch = "mips64", target_arch = "sparc", target_arch = "sparc64"))))]
 const O_NONBLOCK: i32 = 0x0800;
-#[cfg(all(unix, not(any(
+#[cfg(all(not(target_arch = "wasm32"), unix, any(target_os = "linux", target_os = "android"), any(target_arch = "x86", target_arch = "x86_64", target_arch = "s390x", target_arch = "riscv32", target_arch = "riscv64", target_arch = "loongarch64")))]
+const O_NOFOLLOW: i32 = 0x20000;
+#[cfg(all(not(target_arch = "wasm32"), unix, any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64")))]
+const O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(not(target_arch = "wasm32"), unix, not(any(
     target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly",
     all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "mips", target_arch = "mips64", target_arch = "sparc", target_arch = "sparc64")))
 ))))]
 const O_NONBLOCK: i32 = 0;
+#[cfg(all(not(target_arch = "wasm32"), unix, not(any(
+    target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly",
+    all(any(target_os = "linux", target_os = "android"), any(target_arch = "x86", target_arch = "x86_64", target_arch = "s390x", target_arch = "riscv32", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "arm", target_arch = "aarch64"))
+))))]
+const O_NOFOLLOW: i32 = 0;
 
 /// Recognized external file formats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,14 +87,36 @@ pub fn delimiter_for_path(path: &str) -> char {
     if FileFormat::from_path(path) == FileFormat::Tsv { '\t' } else { ',' }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn size_limit_err(path: &str, max_bytes: u64) -> PgError {
     PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("file \"{path}\" exceeds maximum allowed size of {max_bytes} bytes"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn row_limit_err(max_rows: usize) -> PgError {
     PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("file exceeds maximum allowed row count of {max_rows}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn materialized_limit_err(max_bytes: usize) -> PgError {
+    PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("materialized file data exceeds maximum allowed size of {max_bytes} bytes"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn estimate_jsonb_bytes(v: &Jsonb) -> usize {
+    match v {
+        Jsonb::Null => 8,
+        Jsonb::Bool(_) => 8,
+        Jsonb::Number(_) => 32,
+        Jsonb::String(s) => 24usize.saturating_add(s.len()),
+        Jsonb::Array(items) => items.iter().fold(24usize, |acc, item| acc.saturating_add(estimate_jsonb_bytes(item))),
+        Jsonb::Object(pairs) => pairs.iter().fold(24usize, |acc, (k, val)| {
+            acc.saturating_add(24).saturating_add(k.len()).saturating_add(estimate_jsonb_bytes(val))
+        }),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn utf8_err(path: &str, err: std::str::Utf8Error) -> PgError {
     PgError::new(SqlState(*b"22021"), format!("file \"{path}\" is not valid UTF-8: {err}"))
 }
@@ -91,7 +129,7 @@ fn open_regular_file(path: &str, max_bytes: u64) -> Result<(std::fs::File, u64)>
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(O_NONBLOCK);
+        opts.custom_flags(O_NONBLOCK | O_NOFOLLOW);
     }
     let file = opts.open(path).map_err(|err| match err.kind() {
         std::io::ErrorKind::NotFound => PgError::new(SqlState(*b"58P01"), format!("could not open file \"{path}\" for reading: No such file or directory")),
@@ -167,11 +205,15 @@ fn read_csv_file_with_limits(path: &str, max_bytes: u64, max_rows: usize) -> Res
     let mut parser = CsvStream::new(delimiter_for_path(path))?;
     let mut header_info: Option<(Vec<String>, HashMap<String, usize>)> = None;
     let mut rows = Vec::new();
+    let mut mat_bytes: usize = 0;
     let mut data_idx: usize = 0;
     let mut emit = |rec: Vec<String>| -> Result<()> {
         if let Some((headers, seen)) = &header_info {
             if rows.len() >= max_rows { return Err(row_limit_err(max_rows)); }
-            rows.push(csv_record_to_jsonb(headers, seen, &rec, data_idx + 2)?);
+            let row = csv_record_to_jsonb(headers, seen, &rec, data_idx + 2)?;
+            mat_bytes = mat_bytes.saturating_add(estimate_jsonb_bytes(&row));
+            if mat_bytes > MAX_MATERIALIZED_BYTES { return Err(materialized_limit_err(MAX_MATERIALIZED_BYTES)); }
+            rows.push(row);
             data_idx += 1;
         } else {
             let (headers, seen) = normalize_headers_with_seen(&rec)?;
@@ -200,6 +242,7 @@ pub fn read_jsonl_file(path: &str) -> Result<Vec<Jsonb>> {
 fn read_jsonl_file_with_limits(path: &str, max_bytes: u64, max_rows: usize) -> Result<Vec<Jsonb>> {
     let (file, _) = open_regular_file(path, max_bytes)?;
     let mut rows = Vec::new();
+    let mut mat_bytes: usize = 0;
     let mut line_no: usize = 0;
     let mut first = true;
     read_utf8_chunks(path, file, max_bytes, |chunk| {
@@ -208,7 +251,10 @@ fn read_jsonl_file_with_limits(path: &str, max_bytes: u64, max_rows: usize) -> R
         let trimmed = s.trim();
         if trimmed.is_empty() { return Ok(()); }
         if rows.len() >= max_rows { return Err(row_limit_err(max_rows)); }
-        rows.push(parse_jsonl_line(trimmed, line_no)?);
+        let row = parse_jsonl_line(trimmed, line_no)?;
+        mat_bytes = mat_bytes.saturating_add(estimate_jsonb_bytes(&row));
+        if mat_bytes > MAX_MATERIALIZED_BYTES { return Err(materialized_limit_err(MAX_MATERIALIZED_BYTES)); }
+        rows.push(row);
         Ok(())
     })?;
     Ok(rows)
@@ -304,10 +350,24 @@ fn csv_record_to_jsonb(
         pairs.push((key.clone(), val));
     }
     if record.len() > headers.len() {
-        let mut seen = header_seen.clone();
+        let mut extra_seen: HashMap<String, usize> = HashMap::new();
         for (col_idx, s) in record.iter().enumerate().skip(headers.len()) {
             reject_nul_in_value(s, line)?;
-            let key = unique_key(format!("col_{}", col_idx + 1), &mut seen);
+            let base = format!("col_{}", col_idx + 1);
+            let key = if let Some(&existing_count) = extra_seen.get(&base).or_else(|| header_seen.get(&base)) {
+                let mut next = existing_count + 1;
+                let mut candidate = format!("{base}_{next}");
+                while extra_seen.contains_key(&candidate) || header_seen.contains_key(&candidate) {
+                    next += 1;
+                    candidate = format!("{base}_{next}");
+                }
+                extra_seen.insert(base, next);
+                extra_seen.insert(candidate.clone(), 1);
+                candidate
+            } else {
+                extra_seen.insert(base.clone(), 1);
+                base
+            };
             pairs.push((key, Jsonb::String(s.clone())));
         }
     }
@@ -772,6 +832,10 @@ mod tests {
             let fifo = dir.0.join("pipe.csv");
             if std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()) {
                 assert_eq!(read_file_bytes(fifo.to_str().unwrap(), MAX_FILE_BYTES).unwrap_err().sqlstate, SqlState::WRONG_OBJECT_TYPE);
+            }
+            let sym = dir.0.join("link.csv");
+            if std::os::unix::fs::symlink(&csv_path, &sym).is_ok() {
+                assert_eq!(read_file_bytes(sym.to_str().unwrap(), MAX_FILE_BYTES).unwrap_err().sqlstate, SqlState(*b"58P01"));
             }
         }
     }

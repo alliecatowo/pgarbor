@@ -16,6 +16,8 @@ const POLL: Duration = Duration::from_millis(20);
 const MAX_MESSAGE: usize = 1 << 30;
 /// Cap buffered unread bytes during non-blocking polls (`dblink_is_busy` / `consume`).
 const MAX_BUFFERED_INPUT: usize = 64 * 1024 * 1024;
+/// Cap queued asynchronous notifications per connection.
+const MAX_NOTIFICATIONS: usize = 1024;
 /// Cap untrusted server-chosen SCRAM-SHA-256 PBKDF2 iteration count.
 const MAX_SCRAM_ITERATIONS: u32 = 1_000_000;
 /// Cap accumulated `Outcome::Rows` memory per query result.
@@ -149,9 +151,16 @@ fn message(tag: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn cstr(out: &mut Vec<u8>, text: &str) {
-    out.extend(text.bytes().take_while(|b| *b != 0));
+fn cstr(out: &mut Vec<u8>, text: &str) -> Result<()> {
+    if text.as_bytes().contains(&0) {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "string argument cannot contain NUL bytes",
+        ));
+    }
+    out.extend_from_slice(text.as_bytes());
     out.push(0);
+    Ok(())
 }
 
 fn hmac(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
@@ -254,8 +263,8 @@ impl Conn {
         let mut body = 196_608u32.to_be_bytes().to_vec();
         let fixed = [("user", to.user.as_str()), ("database", to.dbname.as_str()), ("client_encoding", "UTF8")];
         for (name, value) in fixed.into_iter().chain(to.startup.iter().map(|(n, v)| (n.as_str(), v.as_str()))) {
-            cstr(&mut body, name);
-            cstr(&mut body, value);
+            cstr(&mut body, name)?;
+            cstr(&mut body, value)?;
         }
         body.push(0);
         self.send(&message(0, &body), &check)?;
@@ -281,11 +290,17 @@ impl Conn {
                         }
                     }
                     3 => {
+                        if !to.host.starts_with('/') && to.sslmode != "disable" {
+                            return Ok(Some(format!(
+                                "refusing to send cleartext password with sslmode=\"{}\" (no TLS); set sslmode=disable to allow",
+                                to.sslmode
+                            )));
+                        }
                         if to.password.is_empty() {
                             return no_password();
                         }
                         let mut p = Vec::new();
-                        cstr(&mut p, &to.password);
+                        cstr(&mut p, &to.password)?;
                         self.send(&message(b'p', &p), &check)?;
                         self.used_password = true;
                     }
@@ -301,7 +316,7 @@ impl Conn {
                         let mut salted = inner.into_bytes();
                         salted.extend_from_slice(&salt);
                         let mut p = Vec::new();
-                        cstr(&mut p, &format!("md5{}", hex(&salted)?));
+                        cstr(&mut p, &format!("md5{}", hex(&salted)?))?;
                         self.send(&message(b'p', &p), &check)?;
                         self.used_password = true;
                     }
@@ -321,7 +336,7 @@ impl Conn {
                         let bare = format!("n=,r={nonce}");
                         let first = format!("n,,{bare}");
                         let mut p = Vec::new();
-                        cstr(&mut p, "SCRAM-SHA-256");
+                        cstr(&mut p, "SCRAM-SHA-256")?;
                         p.extend_from_slice(&u32::try_from(first.len()).unwrap_or(0).to_be_bytes());
                         p.extend_from_slice(first.as_bytes());
                         self.send(&message(b'p', &p), &check)?;
@@ -406,6 +421,9 @@ impl Conn {
         if !(4..MAX_MESSAGE).contains(&length) {
             return Err(broken("invalid message length"));
         }
+        if length > MAX_BUFFERED_INPUT {
+            return Err(broken("message exceeds maximum buffered input size"));
+        }
         Ok((self.input.len() > length).then_some(length + 1))
     }
 
@@ -415,6 +433,9 @@ impl Conn {
         match self.stream.read(&mut buf) {
             Ok(0) => Err(broken("server closed the connection unexpectedly")),
             Ok(n) => {
+                if self.input.len().saturating_add(n) > MAX_BUFFERED_INPUT {
+                    return Err(broken("input buffer exceeds maximum size"));
+                }
                 self.input.extend_from_slice(buf.get(..n).unwrap_or_default());
                 Ok(true)
             }
@@ -438,7 +459,7 @@ impl Conn {
 
     pub(crate) fn send_query(&mut self, sql: &str, check: Interrupted<'_>) -> Result<()> {
         let mut body = Vec::with_capacity(sql.len() + 1);
-        cstr(&mut body, sql);
+        cstr(&mut body, sql)?;
         self.busy = true;
         self.send(&message(b'Q', &body), check)
     }
@@ -583,6 +604,12 @@ impl Conn {
     }
 
     fn notification(&mut self, mut body: &[u8]) -> Result<()> {
+        if self.notifications.len() >= MAX_NOTIFICATIONS {
+            return Err(PgError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                format!("too many queued notifications (limit {MAX_NOTIFICATIONS})"),
+            ));
+        }
         let pid = i32::from_be_bytes(take::<4>(&mut body)?);
         let channel = take_cstr(&mut body)?;
         let payload = take_cstr(&mut body)?;
@@ -772,6 +799,69 @@ mod tests {
         conn.send_query("SELECT x", &|| Ok(())).unwrap();
         let err = conn.result_with_limit(&|| Ok(()), 200).err().expect("expected limit exceeded");
         assert_eq!(err.sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_cleartext_auth_unless_sslmode_disable() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).unwrap();
+            sock.write_all(&message(b'R', &3u32.to_be_bytes())).unwrap();
+        });
+        let target = Target {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            user: "postgres".into(),
+            password: "secret".into(),
+            dbname: "postgres".into(),
+            sslmode: "prefer".into(),
+            connect_timeout: Some(Duration::from_secs(5)),
+            startup: Vec::new(),
+        };
+        let err = match Conn::connect(&target, &|| Ok(())) {
+            Ok(Err(e)) => e,
+            _ => panic!("expected cleartext rejection under sslmode=prefer"),
+        };
+        assert!(err.contains("refusing to send cleartext password"), "unexpected error: {err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_header_and_embedded_nul_and_caps_notifications() {
+        let mut out = Vec::new();
+        assert_eq!(cstr(&mut out, "abc\0def").unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+
+        let (mut conn, handle) = mock_conn(|mut sock| {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).unwrap();
+            sock.write_all(&message(b'R', &0u32.to_be_bytes())).unwrap();
+            sock.write_all(&message(b'Z', b"I")).unwrap();
+            let _ = sock.read(&mut buf).unwrap();
+            let mut hdr = vec![b'D'];
+            hdr.extend_from_slice(&((MAX_BUFFERED_INPUT as u32) + 1).to_be_bytes());
+            let _ = sock.write_all(&hdr);
+        });
+        conn.send_query("SELECT 1", &|| Ok(())).unwrap();
+        let err = conn.result(&|| Ok(())).err().expect("expected oversized message error");
+        assert!(err.message.contains("maximum buffered input"), "unexpected error: {}", err.message);
+        handle.join().unwrap();
+
+        let (mut conn, handle) = mock_conn(|mut sock| {
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).unwrap();
+            sock.write_all(&message(b'R', &0u32.to_be_bytes())).unwrap();
+            sock.write_all(&message(b'Z', b"I")).unwrap();
+        });
+        let mut nbody = 1i32.to_be_bytes().to_vec();
+        nbody.extend_from_slice(b"ch\0payload\0");
+        for _ in 0..MAX_NOTIFICATIONS {
+            conn.notification(&nbody).unwrap();
+        }
+        assert_eq!(conn.notification(&nbody).unwrap_err().sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
         handle.join().unwrap();
     }
 }

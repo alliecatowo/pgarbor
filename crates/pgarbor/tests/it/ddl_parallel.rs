@@ -115,3 +115,50 @@ fn concurrent_create_table_and_plain_types_commit_without_deadlock() {
     a.simple_query("SELECT (1, 'a')::thr_comp_t1, (2, 'b')::thr_comp_t2, 'a'::thr_enum_t1, 'b'::thr_enum_t2")
         .expect("threaded types visible");
 }
+
+/// Regression for C-P1-1: when a publication exists, temp tables cannot belong to publications, so
+/// `CREATE TEMP TABLE t1(f1 int); DROP TABLE t1;` stays on `ForShare` and never upgrades
+/// `ForShare -> ForUpdate` into a `40P01` deadlock against concurrent DDL.
+#[test]
+fn concurrent_temp_table_create_drop_with_publication_no_deadlock() {
+    let db = std::sync::Arc::new(Database::in_memory().expect("database"));
+    let mut setup = db.session("main", SessionOptions::default()).expect("setup session");
+    setup.simple_query("CREATE TABLE pub_base(id int)").expect("pub_base");
+    setup.simple_query("CREATE PUBLICATION p_all FOR ALL TABLES").expect("publication");
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let db_a = std::sync::Arc::clone(&db);
+    let b_a = std::sync::Arc::clone(&barrier);
+    let thread_a = std::thread::spawn(move || {
+        let mut s = db_a.session("main", SessionOptions::default()).expect("session a");
+        s.simple_query("SET lock_timeout = '10s'").expect("lock_timeout a");
+        for i in 0..20 {
+            s.simple_query("BEGIN").expect("begin a");
+            s.simple_query("CREATE TEMP TABLE t1(f1 int)").expect("create temp a");
+            if i == 0 {
+                b_a.wait();
+            }
+            s.simple_query("DROP TABLE t1").expect("drop temp a");
+            s.simple_query("COMMIT").expect("commit a");
+        }
+    });
+
+    let db_b = std::sync::Arc::clone(&db);
+    let b_b = std::sync::Arc::clone(&barrier);
+    let thread_b = std::thread::spawn(move || {
+        let mut s = db_b.session("main", SessionOptions::default()).expect("session b");
+        s.simple_query("SET lock_timeout = '10s'").expect("lock_timeout b");
+        for i in 0..20 {
+            s.simple_query("BEGIN").expect("begin b");
+            s.simple_query("CREATE TEMP TABLE t1(f1 int)").expect("create temp b");
+            if i == 0 {
+                b_b.wait();
+            }
+            s.simple_query("DROP TABLE t1").expect("drop temp b");
+            s.simple_query("COMMIT").expect("commit b");
+        }
+    });
+
+    thread_a.join().expect("thread a finished without deadlock");
+    thread_b.join().expect("thread b finished without deadlock");
+}

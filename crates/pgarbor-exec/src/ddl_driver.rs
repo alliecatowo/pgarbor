@@ -196,7 +196,7 @@ pub(crate) fn stands_alone(cx: &ExecContext, table: Oid) -> Result<bool> {
     let snapshot = cx.se.env.snapshot();
     let Some(relation) = snapshot.relation(table) else { return Ok(false) };
     if !parallel_allowed(cx)
-        || !snapshot.publications().is_empty()
+        || (relation.persistence != pgarbor_catalog::model::Persistence::Temp && !snapshot.publications().is_empty())
         || relation.kind != RelKind::Table
         || snapshot.data().triggers.values().any(|t| t.relation == table)
     {

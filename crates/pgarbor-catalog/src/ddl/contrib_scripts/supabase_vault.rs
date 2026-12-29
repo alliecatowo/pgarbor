@@ -150,6 +150,10 @@ pub(crate) static SQL: &[&str] = &[
         WHERE s.id = secret_id
     $$",
     "REVOKE ALL ON FUNCTION vault.update_secret(uuid, text, text, text) FROM PUBLIC",
+    "REVOKE ALL ON FUNCTION @extschema@.pg_vault_generate_key() FROM PUBLIC",
+    "REVOKE ALL ON FUNCTION @extschema@.pg_vault_master_key(bytea) FROM PUBLIC",
+    "REVOKE ALL ON FUNCTION @extschema@.pg_vault_encrypt_b64(text, uuid, bytea) FROM PUBLIC",
+    "REVOKE ALL ON FUNCTION @extschema@.pg_vault_decrypt_b64(text, uuid, bytea) FROM PUBLIC",
 ];
 
 #[cfg(test)]
@@ -168,5 +172,9 @@ mod tests {
         assert!(update_fn.contains("pg_catalog.now()"));
         assert!(SQL.contains(&"REVOKE ALL ON FUNCTION vault.create_secret(text, text, text) FROM PUBLIC"));
         assert!(SQL.contains(&"REVOKE ALL ON FUNCTION vault.update_secret(uuid, text, text, text) FROM PUBLIC"));
+        assert!(SQL.contains(&"REVOKE ALL ON FUNCTION @extschema@.pg_vault_generate_key() FROM PUBLIC"));
+        assert!(SQL.contains(&"REVOKE ALL ON FUNCTION @extschema@.pg_vault_master_key(bytea) FROM PUBLIC"));
+        assert!(SQL.contains(&"REVOKE ALL ON FUNCTION @extschema@.pg_vault_encrypt_b64(text, uuid, bytea) FROM PUBLIC"));
+        assert!(SQL.contains(&"REVOKE ALL ON FUNCTION @extschema@.pg_vault_decrypt_b64(text, uuid, bytea) FROM PUBLIC"));
     }
 }

@@ -22,14 +22,17 @@ use crate::spill::hash_bytes_u32;
 
 const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
-#[derive(Clone, Copy, Default)]
-struct FastBuildHasher;
+#[derive(Clone, Copy)]
+struct FastBuildHasher(u64);
 struct FastHasher(u64);
 
+impl Default for FastBuildHasher {
+    fn default() -> Self { Self(std::collections::hash_map::RandomState::new().hash_one(0u64)) }
+}
 impl BuildHasher for FastBuildHasher {
     type Hasher = FastHasher;
     #[inline]
-    fn build_hasher(&self) -> Self::Hasher { FastHasher(0) }
+    fn build_hasher(&self) -> Self::Hasher { FastHasher(self.0) }
 }
 impl Hasher for FastHasher {
     #[inline]

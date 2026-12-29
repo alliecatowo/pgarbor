@@ -26,10 +26,9 @@
 //! `ALTER DEFAULT PRIVILEGES` is `ExtraStatement::AlterDefaultPrivileges`: `bind_alter_default_privileges`
 //! validates it like PG and yields `BoundStatement::AlterDefaultPrivileges`.
 //!
-//! `bind_grant_role`: `GRANT r1, r2 TO m1, m2 [WITH ADMIN OPTION | ...] [GRANTED BY g]` ->
-//! `GrantRole(Vec<MembershipSpec>)`, `REVOKE [ADMIN | INHERIT | SET OPTION FOR] r FROM m [CASCADE]` -> `RevokeRole`.
-//! NOT REACHABLE with sqlparser 0.63: its `parse_grant_permission` rejects a bare role name in the
-//! privilege list, so no `Statement` value represents the role form. See the function's body.
+//! `bind_grant_role_extra` / `bind_revoke_role_extra`: `GRANT r1, r2 TO m1, m2 [WITH ADMIN OPTION | ...] [GRANTED BY g]` ->
+//! `GrantRole(Vec<MembershipSpec>)`, `REVOKE [ADMIN | INHERIT | SET OPTION FOR] r FROM m [CASCADE]` -> `RevokeRole`
+//! (parsed via `ExtraStatement::{GrantRole, RevokeRole}`).
 //! Self-membership and other membership rules are enforced by the catalog (`ddl::spec::MembershipSpec`).
 use std::collections::BTreeMap;
 
@@ -377,21 +376,6 @@ fn default_acl_grantee(b: &mut Binder, id: &Ident) -> Result<Oid> {
         return Ok(0);
     }
     role_from_ident(b, id)
-}
-
-/// `GRANT role TO member` / `REVOKE role FROM member` (called by `bind_grant` when the statement is the
-/// role form).
-///
-/// Not implemented: sqlparser 0.63 has no `Statement` for the role form. `parse_grant_permission` only
-/// accepts privilege keywords, so `GRANT r1 TO r2` never reaches the binder. The membership rules
-/// (grantor, `WITH ADMIN | INHERIT | SET` options, `REVOKE ... CASCADE`) need a parser hook that
-/// yields a role-membership statement (an `ExtraStatement` variant) before this function can do work.
-pub fn bind_grant_role(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
-    let _ = (b, stmt);
-    Err(PgError::unimplemented(
-        "SQL-39",
-        "role membership GRANT/REVOKE (ddl_grant::bind_grant_role): sqlparser 0.63 has no AST for the role form",
-    ))
 }
 
 /// `ExtraStatement::GrantRole`: `GRANT r1, r2 TO m1, m2 [WITH ADMIN|INHERIT|SET ..] [GRANTED BY g]`, one

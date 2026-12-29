@@ -187,7 +187,7 @@ pub(crate) fn mark_planner_handled(node: &mut PlanNode) {
 }
 
 fn strip_markers(node: &mut PlanNode, clear_parallel_hash: bool) {
-    node.hints = PlanHints::default();
+    node.hints = PlanHints { full_part_agg: node.hints.full_part_agg, ..PlanHints::default() };
     if clear_parallel_hash {
         if let NodeKind::HashJoin(h) = &mut node.kind {
             h.parallel = false;

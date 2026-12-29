@@ -429,7 +429,7 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             let setting = text_arg(args, 0)?;
             let is_local = bool_or(args, 2, false);
             match args.get(1) {
-                Some(Datum::Null) | None => Ok(Datum::Text(crate::spi::reset_setting(ex.cx, setting, is_local)?)),
+                Some(Datum::Null) | None => { crate::spi::reset_setting(ex.cx, setting, is_local)?; Ok(Datum::Null) }
                 Some(_) => {
                     let value = text_arg(args, 1)?;
                     let new_value = crate::spi::set_setting(ex.cx, setting, value, is_local)?;
