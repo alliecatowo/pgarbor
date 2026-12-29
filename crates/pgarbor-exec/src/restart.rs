@@ -162,6 +162,12 @@ mod tests {
     }
 
     impl GucAccess for NestTracker {
+        fn get(&self, _name: &str) -> Option<String> { None }
+        fn set(&self, _name: &str, value: &str, _is_local: bool) -> pgarbor_common::Result<String> { Ok(value.to_string()) }
+        fn check_setting(&self, _name: &str, _value: &str) -> pgarbor_common::Result<()> { Ok(()) }
+        fn check_reset(&self, _name: &str) -> pgarbor_common::Result<()> { Ok(()) }
+        fn check_parameter_name(&self, _name: &str) -> pgarbor_common::Result<()> { Ok(()) }
+        fn settings(&self) -> pgarbor_common::Result<Vec<pgarbor_catalog::session::SettingRow>> { Ok(Vec::new()) }
         fn push_nest(&self) -> pgarbor_common::Result<()> {
             self.pushed.set(self.pushed.get() + 1);
             Ok(())
