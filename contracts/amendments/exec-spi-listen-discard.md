@@ -17,7 +17,7 @@ fn discard_sequences(&self) -> Result<()> { Ok(()) }
 
 In `pgarbor_exec::spi_session::session_statement`:
 - `BoundStatement::Discard(kind)` calls `restricted_operation(cx, "DISCARD")?` and matches `kind`:
-  - `DiscardKind::All` returns `25001` (`ACTIVE_SQL_TRANSACTION`, `"DISCARD ALL cannot run inside a transaction block"`), matching PostgreSQL 18.7 `discard.c::DiscardAll`.
+  - `DiscardKind::All` returns `25001` (`ACTIVE_SQL_TRANSACTION`, `"DISCARD ALL cannot be executed from a function"`), matching PostgreSQL 18.7 `discard.c::DiscardAll` / `PreventInTransactionBlock(false, ...)`.
   - `DiscardKind::Plans` delegates to `cx.se.services.discard_plans()?`.
   - `DiscardKind::Sequences` delegates to `cx.se.services.discard_sequences()?`.
   - `DiscardKind::Temp` calls `crate::temp::discard_temp_objects(cx)?`.

@@ -183,9 +183,9 @@ fn listening_channels(s: &mut Session) -> Result<Vec<String>> {
     match out.first().map(|o| &o.result) {
         Some(StatementResult::Rows { rows, .. }) => Ok(rows
             .iter()
-            .filter_map(|r| match r.first() {
-                Some(Datum::Text(v)) => Some(v.clone()),
-                _ => None,
+            .map(|r| match r.first() {
+                Some(Datum::Text(v)) => v.clone(),
+                other => panic!("expected Text channel name, got {other:?}"),
             })
             .collect()),
         _ => panic!("expected rows from pg_listening_channels()"),
@@ -197,9 +197,9 @@ fn do_block_listen_subtransaction_rollback_and_unlisten() -> Result<()> {
     let db = Database::in_memory()?;
     let mut s = db.session("main", SessionOptions::default())?;
     s.simple_query(
-        "LISTEN outer_ch; \
-         DO $$ \
+        "DO $$ \
          BEGIN \
+             LISTEN outer_ch; \
              BEGIN \
                  LISTEN inner_ch; \
                  RAISE EXCEPTION 'boom'; \
@@ -211,6 +211,11 @@ fn do_block_listen_subtransaction_rollback_and_unlisten() -> Result<()> {
     assert_eq!(listening_channels(&mut s)?, vec!["outer_ch".to_string()]);
 
     s.simple_query("DO $$ BEGIN UNLISTEN outer_ch; END $$;")?;
+    assert!(listening_channels(&mut s)?.is_empty());
+
+    s.simple_query("DO $$ BEGIN LISTEN ch_a; LISTEN ch_b; END $$;")?;
+    assert_eq!(listening_channels(&mut s)?, vec!["ch_a".to_string(), "ch_b".to_string()]);
+    s.simple_query("DO $$ BEGIN UNLISTEN *; END $$;")?;
     assert!(listening_channels(&mut s)?.is_empty());
     Ok(())
 }
@@ -262,9 +267,16 @@ fn do_block_discard_plans_drains_flag_and_clears_cached_plans() -> Result<()> {
          PREPARE p_disc (int) AS SELECT $1 + 1; \
          EXECUTE p_disc(1); \
          CREATE FUNCTION f_disc() RETURNS int LANGUAGE plpgsql AS $$ DECLARE v int; BEGIN SELECT a INTO v FROM t_plan WHERE a IS NOT NULL LIMIT 1; RETURN v; END $$; \
-         SELECT f_disc();",
+         SELECT f_disc(); \
+         CREATE FUNCTION f_sql_disc() RETURNS int LANGUAGE sql VOLATILE AS $$ SELECT count(*)::int FROM t_plan $$; \
+         SELECT f_sql_disc();",
     )?;
     assert!(!s.prepared.plpgsql.borrow().is_empty(), "expected cached plpgsql plan before DISCARD PLANS");
+    assert!(!s.prepared.plsql_plans.borrow().is_empty(), "expected cached plsql_plans entry before DISCARD PLANS");
+    assert!(
+        s.prepared.get("p_disc").and_then(|p| p.generic_plan.as_ref()).is_some(),
+        "expected cached generic_plan for p_disc before DISCARD PLANS"
+    );
 
     s.simple_query("DO $$ BEGIN DISCARD PLANS; END $$;")?;
     assert!(!s.prepared.plans_discarded.get(), "plans_discarded flag must be drained after with_exec");
@@ -288,5 +300,62 @@ fn do_block_discard_all_is_rejected() -> Result<()> {
     let mut s = db.session("main", SessionOptions::default())?;
     let err = s.simple_query("DO $$ BEGIN DISCARD ALL; END $$;").expect_err("DISCARD ALL must fail inside DO");
     assert_eq!(err.sqlstate.code(), "25001");
+    assert_eq!(err.message, "DISCARD ALL cannot be executed from a function");
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn do_block_discard_sequences_preserves_pending_durability() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static SEQ_DIR_ID: AtomicUsize = AtomicUsize::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let dir = TempDir(std::env::temp_dir().join(format!(
+        "pgarbor-seq-dur-{}-{nanos}-{}",
+        pgarbor_common::time::process_id(),
+        SEQ_DIR_ID.fetch_add(1, Ordering::Relaxed),
+    )));
+    std::fs::create_dir(&dir.0).expect("create temp dir");
+    let src = dir.0.join("src.pga");
+    let copy = dir.0.join("crash_copy.pga");
+
+    let db = Database::create(&src, crate::types::OpenOptions::default())?;
+    let mut s = db.session("main", SessionOptions::default())?;
+    s.simple_query("CREATE SEQUENCE s_dur;")?;
+    s.simple_query("BEGIN;")?;
+    s.simple_query("SELECT nextval('s_dur');")?;
+    s.simple_query("DO $$ BEGIN DISCARD SEQUENCES; END $$;")?;
+    assert!(
+        s.handle.shared().sequences.lock().unwrap_or_else(|e| e.into_inner()).has_pending_txn(),
+        "DISCARD SEQUENCES must preserve pending_txn"
+    );
+    s.simple_query("COMMIT;")?;
+
+    // Copy database file (and any .wal sidecar) before dropping `db` to simulate crash without flush_all.
+    std::fs::copy(&src, &copy).expect("copy db");
+    let wal_src = src.with_extension("pga.wal");
+    if wal_src.exists() {
+        std::fs::copy(&wal_src, copy.with_extension("pga.wal")).expect("copy wal");
+    }
+    drop(s);
+    drop(db);
+
+    let recovered = Database::open(&copy, crate::types::OpenOptions::default())?;
+    let mut rs = recovered.session("main", SessionOptions::default())?;
+    let out = rs.simple_query("SELECT nextval('s_dur')")?;
+    match out.first().map(|o| &o.result) {
+        Some(StatementResult::Rows { rows, .. }) => match rows.first().and_then(|r| r.first()) {
+            Some(Datum::Int8(v)) => assert!(*v >= 34, "expected nextval >= 34 after recovery, got {v}"),
+            other => panic!("expected Int8 from nextval, got {other:?}"),
+        },
+        _ => panic!("expected row from nextval"),
+    }
     Ok(())
 }

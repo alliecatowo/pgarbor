@@ -268,6 +268,22 @@ pub struct SessionSequences {
     pub(crate) pending_txn: Option<TxnId>,
 }
 
+impl SessionSequences {
+    /// Clear session-local sequence caches (`DISCARD SEQUENCES`) while preserving `pending_txn`
+    /// so commit still flushes any deferred durability ceiling.
+    pub fn reset_cache(&mut self) {
+        self.last.clear();
+        self.lastval = None;
+        self.cached.clear();
+        self.cached_at.clear();
+    }
+
+    /// True if this session has a pending deferred sequence durability ceiling awaiting commit.
+    pub fn has_pending_txn(&self) -> bool {
+        self.pending_txn.is_some()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +378,21 @@ mod tests {
         let mut bad = b.clone();
         bad[17] = 2;
         assert!(SequenceState::decode(1, &bad).is_err());
+    }
+
+    #[test]
+    fn reset_cache_preserves_pending_txn() {
+        let mut s = SessionSequences::default();
+        s.last.insert((1, 2), 42);
+        s.lastval = Some((1, 2));
+        s.cached.entry((1, 2)).or_default().push_back(43);
+        s.cached_at.insert((1, 2), 7);
+        s.pending_txn = Some(TxnId(99));
+        s.reset_cache();
+        assert!(s.last.is_empty());
+        assert_eq!(s.lastval, None);
+        assert!(s.cached.is_empty());
+        assert!(s.cached_at.is_empty());
+        assert_eq!(s.pending_txn, Some(TxnId(99)));
     }
 }

@@ -2426,7 +2426,11 @@ mod tests {
         table.set("log_min_messages", &["debug1".to_string()], GucScope::Session).expect("set suset");
         table.set_internal("session_authorization", "app_auth", GucScope::Session).expect("set session_auth");
         table.set_internal("role", "app_role", GucScope::Session).expect("set role");
-        table.set_internal("is_superuser", "off", GucScope::Session).expect("drop superuser");
+        table.force_value("is_superuser", "off").expect("drop superuser");
+        let denied = table
+            .set("log_min_messages", &["info".to_string()], GucScope::Session)
+            .expect_err("non-superuser must not be allowed to set log_min_messages");
+        assert_eq!(denied.sqlstate, pgarbor_common::SqlState::INSUFFICIENT_PRIVILEGE);
         table.reset_all().expect("reset all");
         assert_eq!(table.show("log_min_messages").expect("log_min_messages"), "warning");
         assert_eq!(table.show("role").expect("role"), "app_role");

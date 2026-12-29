@@ -238,7 +238,7 @@
       "crates/pgarbor-wire/tests/it/tls_enterprise.rs": 2339,
       "crates/pgarbor/src/apply.rs": 1474,
       "crates/pgarbor/src/ctx_build.rs": 1361,
-      "crates/pgarbor/src/guc.rs": 2436,
+      "crates/pgarbor/src/guc.rs": 2440,
       "crates/pgarbor/src/guc_table.rs": 5605,
       "crates/pgarbor/src/portal.rs": 1633,
       "crates/pgarbor/src/prepared.rs": 1187,

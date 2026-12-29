@@ -278,7 +278,7 @@ pub(super) fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> 
                 DiscardKind::All => {
                     return Err(PgError::new(
                         SqlState::ACTIVE_SQL_TRANSACTION,
-                        "DISCARD ALL cannot run inside a transaction block",
+                        "DISCARD ALL cannot be executed from a function",
                     ));
                 }
                 DiscardKind::Plans => cx.se.services.discard_plans()?,

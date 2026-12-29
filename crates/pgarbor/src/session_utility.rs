@@ -37,7 +37,6 @@ use crate::guc::GucTable;
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::{CatalogEnv, CatalogSnapshot, SearchPath};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
-use pgarbor_core::sequence::SessionSequences;
 use pgarbor_core::types::IsolationLevel;
 use pgarbor_exec::context::{GucAccess, ParameterRights};
 use pgarbor_exec::ExecTxn;
@@ -558,7 +557,7 @@ impl Session {
     /// Clear the per-session sequence memory (PG `DISCARD SEQUENCES`, `ResetSequenceCaches`).
     fn reset_sequence_state(&self) {
         let mut seqs = self.handle.shared().sequences.lock().unwrap_or_else(|e| e.into_inner());
-        *seqs = SessionSequences::default();
+        seqs.reset_cache();
     }
 
     /// `DISCARD ALL` (PG `DiscardAll`): refused in a block; drops portals, prepared statements, GUC

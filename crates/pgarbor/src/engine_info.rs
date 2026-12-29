@@ -705,7 +705,7 @@ impl EngineServices for SessionServices<'_> {
         Ok(())
     }
     fn discard_sequences(&self) -> Result<()> {
-        *self.shared.sequences.lock().unwrap_or_else(|e| e.into_inner()) = pgarbor_core::sequence::SessionSequences::default();
+        self.shared.sequences.lock().unwrap_or_else(|e| e.into_inner()).reset_cache();
         Ok(())
     }
     fn notification_queue_usage(&self) -> f64 {
