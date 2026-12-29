@@ -388,6 +388,76 @@ fn apply_fixes(path: &Path, do_compact: bool) -> Vec<DoctorAction> {
     actions
 }
 
+fn wal_check(path: &Path) -> DoctorCheck {
+    let wal_path = pgarbor_storage::wal::wal_path_for(path);
+    match fs::symlink_metadata(&wal_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return check("wal", "ok", "no micro-WAL sidecar present", None);
+        }
+        Err(e) => {
+            return check(
+                "wal",
+                "fail",
+                format!("could not inspect micro-WAL \"{}\": {e}", wal_path.display()),
+                Some("check file permissions for the micro-WAL sidecar"),
+            );
+        }
+        Ok(m) if !m.is_file() => {
+            return check(
+                "wal",
+                "fail",
+                format!("micro-WAL path \"{}\" is not a regular file", wal_path.display()),
+                Some("remove or replace the invalid micro-WAL path before opening the database"),
+            );
+        }
+        Ok(_) => {}
+    }
+    match open_container_readonly(path, VerifyLevel::None) {
+        Err(e) if e.exit == Exit::LOCKED => check(
+            "wal",
+            "skip",
+            format!("micro-WAL \"{}\" present; skipped validation while database is locked", wal_path.display()),
+            Some("stop the process holding the database lock before inspecting the micro-WAL"),
+        ),
+        Err(e) => check(
+            "wal",
+            "fail",
+            format!("micro-WAL \"{}\" present; could not open container to validate it: {}", wal_path.display(), e.message),
+            Some("run pgarbor verify and inspect the database and micro-WAL"),
+        ),
+        Ok(container) => match crate::open::inspect_wal_sidecar(path, &container) {
+            crate::open::WalSidecarStatus::Absent => check("wal", "ok", "no micro-WAL sidecar present", None),
+            crate::open::WalSidecarStatus::Clean { wal_path } => check(
+                "wal",
+                "ok",
+                format!("micro-WAL \"{}\" is clean (0 un-checkpointed frames)", wal_path.display()),
+                None,
+            ),
+            crate::open::WalSidecarStatus::PendingFrames { wal_path, frames, valid_bytes, file_bytes } => check(
+                "wal",
+                "warn",
+                format!(
+                    "micro-WAL \"{}\" contains {frames} un-checkpointed frame(s) ({valid_bytes} valid of {file_bytes} bytes)",
+                    wal_path.display()
+                ),
+                Some("open the database writable to replay and checkpoint pending micro-WAL frames"),
+            ),
+            crate::open::WalSidecarStatus::TruncatedTail { wal_path, reason } => check(
+                "wal",
+                "warn",
+                format!("micro-WAL \"{}\" has truncated/corrupt tail: {reason}", wal_path.display()),
+                Some("open the database writable to clean up the micro-WAL tail"),
+            ),
+            crate::open::WalSidecarStatus::Error { wal_path, message } => check(
+                "wal",
+                "fail",
+                format!("micro-WAL \"{}\" could not be validated: {message}", wal_path.display()),
+                Some("do not open read-only until the micro-WAL is inspected or recovered"),
+            ),
+        },
+    }
+}
+
 fn superblock_check(path: &Path) -> DoctorCheck {
     match open_container_readonly(path, VerifyLevel::Roots) {
         Err(e) => {
@@ -483,12 +553,13 @@ pub fn run(ctx: &mut Ctx, args: &DoctorArgs) -> CliResult<Exit> {
         if path.is_file() {
             checks.push(directory_check(path));
             checks.push(leftovers_check(path));
+            let wal = wal_check(path); corrupt |= wal.status == "fail"; checks.push(wal);
             let sb = superblock_check(path); corrupt |= sb.status == "fail"; checks.push(sb);
             let integrity = integrity_check(path); corrupt |= integrity.status == "fail"; checks.push(integrity);
             checks.push(lock_check(path));
             checks.push(listener_check(path));
         } else {
-            for name in ["directory", "leftovers", "superblock", "integrity", "lock", "listener"] {
+            for name in ["directory", "leftovers", "wal", "superblock", "integrity", "lock", "listener"] {
                 checks.push(check(name, "skip", "database path is not an existing regular file", Some("provide an existing database file")));
             }
         }
@@ -669,6 +740,62 @@ mod tests {
         assert!(crate::serve_registry::info_path(&db).exists());
         assert!(pid_path.exists());
         assert!(live_actions.iter().all(|a| a.status == "skip"));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn wal_check_reports_absent_clean_pending_and_corrupt_sidecars() {
+        use pgarbor_storage::wal::{wal_path_for, MicroWal, WalCommitFrame, WalHeader};
+        use pgarbor_storage::{OsVfs, SyncMode};
+        use std::sync::Arc;
+
+        let dir = temp_dir();
+        let db_path = dir.join("wal.pga");
+        let db = pgarbor::Database::open_or_create(&db_path, pgarbor::OpenOptions::default()).expect("create db");
+        db.close().expect("close db");
+        drop(db);
+
+        // Absent
+        let absent = wal_check(&db_path);
+        assert_eq!(absent.status, "ok", "{absent:?}");
+        assert!(absent.message.contains("no micro-WAL"));
+
+        let container = open_container_readonly(&db_path, VerifyLevel::Roots).expect("open ro");
+        let sb = container.superblock();
+        drop(container);
+        let wal_path = wal_path_for(&db_path);
+
+        // Clean (0 frames)
+        let hdr = WalHeader {
+            db_uuid: sb.db_uuid,
+            page_size: sb.page_size,
+            base_commit_seq: sb.commit_seq,
+            base_page_generation: 0,
+        };
+        let mut wal = MicroWal::create(Arc::new(OsVfs), &wal_path, hdr, SyncMode::Off).expect("create wal");
+        let clean = wal_check(&db_path);
+        assert_eq!(clean.status, "ok", "{clean:?}");
+        assert!(clean.message.contains("clean"));
+
+        // Pending frame
+        let frame = WalCommitFrame {
+            commit_seq: pgarbor_common::CommitSeq(sb.commit_seq.0 + 1),
+            directory_root: sb.directory_root,
+            page_count: sb.page_count,
+            feature_flags: sb.feature_flags,
+            pages: Vec::new(),
+        };
+        wal.append_commit(&frame).expect("append frame");
+        drop(wal);
+        let pending = wal_check(&db_path);
+        assert_eq!(pending.status, "warn", "{pending:?}");
+        assert!(pending.message.contains("1 un-checkpointed frame"));
+
+        // Corrupt
+        fs::write(&wal_path, b"corrupt-wal").expect("write corrupt wal");
+        let corrupt = wal_check(&db_path);
+        assert_eq!(corrupt.status, "fail", "{corrupt:?}");
 
         let _ = fs::remove_dir_all(dir);
     }

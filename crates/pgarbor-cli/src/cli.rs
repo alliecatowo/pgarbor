@@ -156,6 +156,9 @@ pub struct ServeOpts {
     /// Auto-create missing routed branches from the served branch (implies --branch-routing).
     #[arg(long)]
     pub auto_branch: bool,
+    /// TOML dynamic PII masking policy file (fallback: PGARBOR_MASKING_CONFIG).
+    #[arg(long = "masking-config", value_name = "FILE")]
+    pub masking_config: Option<PathBuf>,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]

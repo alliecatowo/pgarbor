@@ -41,8 +41,26 @@ function matchDollarQuoteTag(text: string, index: number): string | null {
     return null;
   }
   const rest = text.slice(index);
-  const match = /^\$(?:[\p{L}_\u0080-\uFFFF][\p{L}\p{N}_\u0080-\uFFFF]*)?\$/u.exec(rest);
+  const match = /^\$(?:[\p{L}_\u{80}-\u{10FFFF}][\p{L}\p{N}_\u{80}-\u{10FFFF}]*)?\$/u.exec(rest);
   return match ? match[0] : null;
+}
+
+function isPrevIdentChar(text: string, index: number): boolean {
+  if (index <= 0) {
+    return false;
+  }
+  const low = text.charCodeAt(index - 1);
+  let cp: number | undefined;
+  if (low >= 0xDC00 && low <= 0xDFFF && index >= 2) {
+    const high = text.charCodeAt(index - 2);
+    if (high >= 0xD800 && high <= 0xDBFF) {
+      cp = text.codePointAt(index - 2);
+    }
+  }
+  if (cp === undefined) {
+    cp = text.codePointAt(index - 1);
+  }
+  return cp !== undefined && /[\p{L}\p{N}_$\u{80}-\u{10FFFF}]/u.test(String.fromCodePoint(cp));
 }
 
 function findStringContinuation(text: string, from: number): number {
@@ -57,7 +75,7 @@ function findStringContinuation(text: string, from: number): number {
       k += 1;
     } else if (c === "-" && text[k + 1] === "-") {
       k += 2;
-      while (k < text.length && text[k] !== "\n") {
+      while (k < text.length && text[k] !== "\n" && text[k] !== "\r") {
         k += 1;
       }
     } else if (c === "'") {
@@ -90,7 +108,7 @@ export function splitSqlStatements(sql: string): SqlStatementSpan[] {
 
   const advance = (count: number): void => {
     for (let k = 0; k < count; k += 1) {
-      if (sql[i] === "\n") {
+      if (sql[i] === "\n" || (sql[i] === "\r" && sql[i + 1] !== "\n")) {
         line += 1;
         col = 0;
       } else {
@@ -117,7 +135,7 @@ export function splitSqlStatements(sql: string): SqlStatementSpan[] {
     const next = sql[i + 1];
 
     if (inLineComment) {
-      if (ch === "\n") {
+      if (ch === "\n" || ch === "\r") {
         inLineComment = false;
       }
       advance(1);
@@ -212,7 +230,7 @@ export function splitSqlStatements(sql: string): SqlStatementSpan[] {
       continue;
     }
 
-    if ((ch === "E" || ch === "e") && next === "'" && !(i > 0 && /[\p{L}\p{N}_$\u0080-\uFFFF]/u.test(sql[i - 1]))) {
+    if ((ch === "E" || ch === "e") && next === "'" && !isPrevIdentChar(sql, i)) {
       inSingleStart = true;
       escapeSingle = true;
       markToken(i, line, col);
@@ -299,9 +317,9 @@ function stripStringsAndComments(sql: string): string {
     const next = sql[i + 1];
 
     if (inLineComment) {
-      if (ch === "\n") {
+      if (ch === "\n" || ch === "\r") {
         inLineComment = false;
-        out += "\n";
+        out += ch;
       } else {
         out += " ";
       }
@@ -388,7 +406,7 @@ function stripStringsAndComments(sql: string): string {
       i += 2;
       continue;
     }
-    if ((ch === "E" || ch === "e") && next === "'" && !(i > 0 && /[\p{L}\p{N}_$\u0080-\uFFFF]/u.test(sql[i - 1]))) {
+    if ((ch === "E" || ch === "e") && next === "'" && !isPrevIdentChar(sql, i)) {
       inSingle = true;
       escapeSingle = true;
       out += "  ";

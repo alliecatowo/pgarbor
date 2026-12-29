@@ -324,9 +324,7 @@ pub fn handle_line_with_audit(
     }
 
     // Notifications carry no `id` and receive no response.
-    let Some(req_id) = id else {
-        return None;
-    };
+    let req_id = id?;
 
     let params = obj.get("params");
 
@@ -1482,18 +1480,18 @@ fn call_vector_search(
         other => return Err(format!("unsupported metric \"{other}\": expected l2, cosine, ip, or l1")),
     };
     let iterative_scan = opt_str(args, "iterative_scan")?;
-    if let Some(mode) = iterative_scan {
-        if !matches!(mode, "off" | "relaxed_order" | "strict_order") {
-            return Err(format!(
-                "unsupported iterative_scan \"{mode}\": expected off, relaxed_order, or strict_order"
-            ));
-        }
+    if let Some(mode) = iterative_scan
+        && !matches!(mode, "off" | "relaxed_order" | "strict_order")
+    {
+        return Err(format!(
+            "unsupported iterative_scan \"{mode}\": expected off, relaxed_order, or strict_order"
+        ));
     }
     let filter = opt_str(args, "filter")?.map(str::trim).filter(|s| !s.is_empty());
-    if let Some(pred) = filter {
-        if let Err(err) = validate_read_only_filter(pred) {
-            return Ok(tool_err(pg_error_value(&err)));
-        }
+    if let Some(pred) = filter
+        && let Err(err) = validate_read_only_filter(pred)
+    {
+        return Ok(tool_err(pg_error_value(&err)));
     }
     let text_col_opt = opt_str(args, "text_column")?;
     let text_query_opt = opt_str(args, "text_query")?;
@@ -1563,12 +1561,11 @@ fn call_vector_search(
                 return Ok(tool_err(pg_error_value(&err)));
             }
             for stmt in &type_out.statements {
-                if let StatementResult::Rows { columns, rows, .. } = &stmt.result {
-                    if let (Some(col), Some(row)) = (columns.first(), rows.first()) {
-                        if let Some(val) = row.first() {
-                            is_tsvector = text_col(&session, col, val) == "tsvector";
-                        }
-                    }
+                if let StatementResult::Rows { columns, rows, .. } = &stmt.result
+                    && let (Some(col), Some(row)) = (columns.first(), rows.first())
+                    && let Some(val) = row.first()
+                {
+                    is_tsvector = text_col(&session, col, val) == "tsvector";
                 }
             }
             let tsv_expr = if is_tsvector {
@@ -1633,17 +1630,17 @@ fn call_vector_search(
     }
     let mut out_cols = Vec::new();
     let mut out_rows = Vec::new();
-    if let Some(stmt) = output.statements.last() {
-        if let StatementResult::Rows { columns, rows, .. } = &stmt.result {
-            match rows_payload(&session, columns, rows) {
-                Ok((cols, vals)) => {
-                    out_cols = cols;
-                    out_rows = vals;
-                }
-                Err(e) => {
-                    session.close();
-                    return Ok(tool_err(json!({ "error": e.message })));
-                }
+    if let Some(stmt) = output.statements.last()
+        && let StatementResult::Rows { columns, rows, .. } = &stmt.result
+    {
+        match rows_payload(&session, columns, rows) {
+            Ok((cols, vals)) => {
+                out_cols = cols;
+                out_rows = vals;
+            }
+            Err(e) => {
+                session.close();
+                return Ok(tool_err(json!({ "error": e.message })));
             }
         }
     }
@@ -1871,37 +1868,37 @@ fn call_migration_dry_run(
     let mut modified_set = std::collections::BTreeSet::new();
     let mut diff_summary = String::new();
 
-    if error_msg.is_none() {
-        if let Ok(diff) = db.diff_branch(&scratch, &DiffBase::Branch(BranchRef::name(base_branch.to_string()))) {
-            diff_summary = render_diff(&diff.schema);
-            let mut added_set = std::collections::BTreeSet::new();
-            let mut removed_set = std::collections::BTreeSet::new();
-            for change in &diff.schema {
-                if change.object_type == "table" {
-                    match change.kind {
-                        ChangeKind::Added => {
-                            added_set.insert(change.name.clone());
-                        }
-                        ChangeKind::Removed => {
-                            removed_set.insert(change.name.clone());
-                        }
-                        ChangeKind::Modified => {
-                            modified_set.insert(change.name.clone());
-                        }
+    if error_msg.is_none()
+        && let Ok(diff) = db.diff_branch(&scratch, &DiffBase::Branch(BranchRef::name(base_branch.to_string())))
+    {
+        diff_summary = render_diff(&diff.schema);
+        let mut added_set = std::collections::BTreeSet::new();
+        let mut removed_set = std::collections::BTreeSet::new();
+        for change in &diff.schema {
+            if change.object_type == "table" {
+                match change.kind {
+                    ChangeKind::Added => {
+                        added_set.insert(change.name.clone());
+                    }
+                    ChangeKind::Removed => {
+                        removed_set.insert(change.name.clone());
+                    }
+                    ChangeKind::Modified => {
+                        modified_set.insert(change.name.clone());
                     }
                 }
             }
-            for change in &diff.schema {
-                if matches!(change.object_type, "column" | "constraint") {
-                    let tbl = table_parent_name(&change.name);
-                    if !added_set.contains(tbl) && !removed_set.contains(tbl) {
-                        modified_set.insert(tbl.to_string());
-                    }
-                }
-            }
-            tables_added = added_set.into_iter().collect();
-            tables_removed = removed_set.into_iter().collect();
         }
+        for change in &diff.schema {
+            if matches!(change.object_type, "column" | "constraint") {
+                let tbl = table_parent_name(&change.name);
+                if !added_set.contains(tbl) && !removed_set.contains(tbl) {
+                    modified_set.insert(tbl.to_string());
+                }
+            }
+        }
+        tables_added = added_set.into_iter().collect();
+        tables_removed = removed_set.into_iter().collect();
     }
 
     // Unconditionally remove the ephemeral branch (even on SQL error).
@@ -2058,10 +2055,10 @@ fn call_branch_delete(
         Ok(r) => r,
         Err(err) => return Ok(tool_err(pg_error_value(&err))),
     };
-    if let Ok(Some(def)) = mgr.default_branch() {
-        if def.id == rec.id {
-            return Ok(tool_err(pg_error_value(&pgarbor_branches::error::cannot_delete_default(branch))));
-        }
+    if let Ok(Some(def)) = mgr.default_branch()
+        && def.id == rec.id
+    {
+        return Ok(tool_err(pg_error_value(&pgarbor_branches::error::cannot_delete_default(branch))));
     }
     let is_protected = branch_is_protected(db, config, branch);
     if is_protected && !config.allow_protected_writes && !confirm_protected {
@@ -2084,7 +2081,7 @@ fn collect_branch_statuses(db: &Database, config: &McpConfig) -> Result<Vec<Valu
     let spaces = mgr.space().ok().map(|(s, _)| s);
     let items = branches
         .iter()
-        .map(|info| build_branch_status(db, config, &mgr, spaces.as_deref(), info))
+        .map(|info| build_branch_status(db, config, mgr, spaces.as_deref(), info))
         .collect();
     Ok(items)
 }
@@ -2166,12 +2163,12 @@ fn call_branch_status(
         let Some(info) = branches.iter().find(|b| b.name == name) else {
             return Ok(tool_err(pg_error_value(&pgarbor_branches::error::branch_not_found(name))));
         };
-        return Ok(tool_ok(build_branch_status(db, config, &mgr, spaces.as_deref(), info)));
+        return Ok(tool_ok(build_branch_status(db, config, mgr, spaces.as_deref(), info)));
     }
 
     let items: Vec<Value> = branches
         .iter()
-        .map(|info| build_branch_status(db, config, &mgr, spaces.as_deref(), info))
+        .map(|info| build_branch_status(db, config, mgr, spaces.as_deref(), info))
         .collect();
     Ok(tool_ok(json!({ "branches": items })))
 }
@@ -2502,20 +2499,20 @@ fn read_table_resource(
     }
     let mut found: Option<(String, String, String)> = None;
     for stmt in &rel_out.statements {
-        if let StatementResult::Rows { columns, rows, .. } = &stmt.result {
-            if let Some(row) = rows.first() {
-                if columns.len() >= 3 && row.len() >= 3 {
-                    let sname = text_col(&session, &columns[0], &row[0]);
-                    let rname = text_col(&session, &columns[1], &row[1]);
-                    let kind = match text_col(&session, &columns[2], &row[2]).as_str() {
-                        "v" => "view",
-                        "m" => "materialized_view",
-                        "p" => "partitioned_table",
-                        _ => "table",
-                    };
-                    found = Some((sname, rname, kind.to_string()));
-                }
-            }
+        if let StatementResult::Rows { columns, rows, .. } = &stmt.result
+            && let Some(row) = rows.first()
+            && columns.len() >= 3
+            && row.len() >= 3
+        {
+            let sname = text_col(&session, &columns[0], &row[0]);
+            let rname = text_col(&session, &columns[1], &row[1]);
+            let kind = match text_col(&session, &columns[2], &row[2]).as_str() {
+                "v" => "view",
+                "m" => "materialized_view",
+                "p" => "partitioned_table",
+                _ => "table",
+            };
+            found = Some((sname, rname, kind.to_string()));
         }
     }
     let Some((schema_name, rel_name, kind)) = found else {
@@ -2586,10 +2583,10 @@ fn read_table_resource(
     let mut row_count = Value::Null;
     if count_out.error.is_none() {
         for stmt in &count_out.statements {
-            if let StatementResult::Rows { columns, rows, .. } = &stmt.result {
-                if let (Some(col), Some(val)) = (columns.first(), rows.first().and_then(|r| r.first())) {
-                    row_count = datum_to_json(&session, col, val).unwrap_or(Value::Null);
-                }
+            if let StatementResult::Rows { columns, rows, .. } = &stmt.result
+                && let (Some(col), Some(val)) = (columns.first(), rows.first().and_then(|r| r.first()))
+            {
+                row_count = datum_to_json(&session, col, val).unwrap_or(Value::Null);
             }
         }
     }
@@ -3068,10 +3065,8 @@ fn parse_toml_header_path(line: &str) -> Option<Vec<String>> {
     let s = line.trim_start();
     let (double, mut rest) = if let Some(r) = s.strip_prefix("[[") {
         (true, r)
-    } else if let Some(r) = s.strip_prefix('[') {
-        (false, r)
     } else {
-        return None;
+        (false, s.strip_prefix('[')?)
     };
     let mut keys = Vec::new();
     loop {
@@ -3151,15 +3146,15 @@ fn merge_codex_toml(existing: &str, bin: &str, mcp_args: &[String], path: &Path)
     let mut skipping = false;
     let mut ml_state = TomlMlState::None;
     for line in existing.lines() {
-        if ml_state == TomlMlState::None {
-            if let Some(header_path) = parse_toml_header_path(line) {
-                skipping = is_pgarbor_mcp_section(&header_path);
-                if !skipping {
-                    kept.push(line);
-                }
-                ml_state = advance_toml_ml_state(ml_state, line);
-                continue;
+        if ml_state == TomlMlState::None
+            && let Some(header_path) = parse_toml_header_path(line)
+        {
+            skipping = is_pgarbor_mcp_section(&header_path);
+            if !skipping {
+                kept.push(line);
             }
+            ml_state = advance_toml_ml_state(ml_state, line);
+            continue;
         }
         ml_state = advance_toml_ml_state(ml_state, line);
         if !skipping {
