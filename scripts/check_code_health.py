@@ -623,6 +623,9 @@ def _is_match_guard_if(clean: str, if_idx: int) -> bool:
                 if _kw_at(clean, after_ws, "else"):
                     p = after_ws + 4
                     continue
+                if _kw_at(clean, after_ws, "as"):
+                    p = after_ws + 2
+                    continue
                 return False
             brace += 1
         elif ch == "}":
@@ -1628,6 +1631,8 @@ def _self_test() -> int:
         "        pat_e! { x } if if cond { mac_a! { x } } else { mac_b! { x } } % 2 == 0 => { test_else_guard(); },\n"
         "        #[cfg(test)]\n"
         "        pat_b! { x } if mac_c! { x } ^ 1 & 3 != 0 => { test_bit_guard(); },\n"
+        "        #[cfg(test)]\n"
+        "        pat_as! { x } if mac_as! { x } as usize == 1 => { test_as_guard(); },\n"
         "        _ => prod_after_w50_match(),\n"
         "    }\n"
         "    after_all_conts();\n"
@@ -1638,7 +1643,7 @@ def _self_test() -> int:
         "let _ = 1", "test_struct_guard", "calc_eq", "calc_ne", "calc_lt", "calc_le",
         "calc_gt", "calc_ge", "calc_add", "calc_sub", "calc_mul", "calc_div", "calc_as",
         "calc_mod", "calc_xor", "calc_and", "mac_else", "test_else_guard", "test_bit_guard",
-        "mac_a", "mac_b", "mac_c",
+        "mac_a", "mac_b", "mac_c", "mac_as", "test_as_guard",
     ):
         assert gone not in mc_stripped, f"{gone!r} should be stripped"
     for kept in ("prod_if_after_macro()", "assert_prod()", "prod_match_arm()", "prod_after_w50_match()", "after_all_conts()"):

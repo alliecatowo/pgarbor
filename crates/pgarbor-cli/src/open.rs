@@ -416,10 +416,32 @@ pub(crate) fn inspect_wal_ring_meta_readonly(
 
 /// Inspect `<path>.wal` read-only against `container`'s superblock and `page_generation`.
 pub(crate) fn inspect_wal_sidecar(path: &Path, container: &Container) -> WalSidecarStatus {
-    use pgarbor_storage::{OpenMode, Vfs as _};
     let wal_path = pgarbor_storage::wal::wal_path_for(path);
-    match std::fs::symlink_metadata(&wal_path) {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match opts.open(&wal_path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return WalSidecarStatus::Absent,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return WalSidecarStatus::Error {
+                wal_path,
+                message: "micro-WAL path is not a regular file".to_string(),
+            };
+        }
+        Err(e) => {
+            return WalSidecarStatus::Error {
+                wal_path,
+                message: format!("could not open micro-WAL: {e}"),
+            };
+        }
+        Ok(f) => f,
+    };
+    match file.metadata() {
         Err(e) => {
             return WalSidecarStatus::Error {
                 wal_path,
@@ -443,18 +465,9 @@ pub(crate) fn inspect_wal_sidecar(path: &Path, container: &Container) -> WalSide
             };
         }
     };
-    let vfs = pgarbor_storage::OsVfs;
-    let file = match vfs.open(&wal_path, OpenMode::ReadOnly) {
-        Ok(f) => f,
-        Err(e) => {
-            return WalSidecarStatus::Error {
-                wal_path,
-                message: format!("could not open micro-WAL: {e}"),
-            };
-        }
-    };
     let sb = container.superblock();
-    match pgarbor_storage::wal::read_valid_frames(file.as_ref(), &wal_path, &sb, page_gen) {
+    let wal_file = ReadOnlyWalFile(file);
+    match pgarbor_storage::wal::read_valid_frames(&wal_file, &wal_path, &sb, page_gen) {
         Err(e) => WalSidecarStatus::Error { wal_path, message: e.message.clone() },
         Ok(report) if !report.frames.is_empty() => WalSidecarStatus::PendingFrames {
             wal_path,
@@ -681,5 +694,38 @@ mod tests {
         let (e, out, err) = run_cli(&["pgarbor", "exec", "--key-file", key_s, db_s, "-c", "SELECT body FROM notes"]);
         assert_eq!(e, crate::exit::Exit::OK, "{err}");
         assert!(out.contains(secret), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_wal_sidecar_rejects_symlink_and_non_regular_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("wal_check.pga");
+        let db_s = db.to_str().expect("utf8");
+        let (e, _, err) = run_cli(&["pgarbor", "init", db_s]);
+        assert_eq!(e, crate::exit::Exit::OK, "{err}");
+
+        let container = open_container_readonly(&db, VerifyLevel::Roots).expect("open container");
+        assert!(matches!(inspect_wal_sidecar(&db, &container), WalSidecarStatus::Absent));
+
+        let wal_path = pgarbor_storage::wal::wal_path_for(&db);
+        let target = dir.path().join("real.wal");
+        std::fs::write(&target, b"").expect("write target");
+        std::os::unix::fs::symlink(&target, &wal_path).expect("symlink");
+        match inspect_wal_sidecar(&db, &container) {
+            WalSidecarStatus::Error { message, .. } => {
+                assert_eq!(message, "micro-WAL path is not a regular file");
+            }
+            _ => panic!("expected symlink rejection error"),
+        }
+
+        std::fs::remove_file(&wal_path).expect("remove symlink");
+        std::fs::create_dir(&wal_path).expect("mkdir wal");
+        match inspect_wal_sidecar(&db, &container) {
+            WalSidecarStatus::Error { message, .. } => {
+                assert_eq!(message, "micro-WAL path is not a regular file");
+            }
+            _ => panic!("expected directory rejection error"),
+        }
     }
 }
