@@ -1524,6 +1524,7 @@ fn check_header(td: &TableDesc, attnums: &[i16], fmt: &Fmt, fields: &[RawField])
 pub(crate) struct CopyRows {
     td: Rc<TableDesc>,
     attnums: Vec<i16>,
+    marker_defaults: Vec<Option<BoundExpr>>,
     options: CopyOptions,
     reader: Reader,
     started: bool,
@@ -1534,9 +1535,9 @@ pub(crate) struct CopyRows {
 }
 
 impl CopyRows {
-    pub(crate) fn new(td: Rc<TableDesc>, attnums: Vec<i16>, options: CopyOptions) -> CopyRows {
+    pub(crate) fn new(td: Rc<TableDesc>, attnums: Vec<i16>, marker_defaults: Vec<Option<BoundExpr>>, options: CopyOptions) -> CopyRows {
         let header = options.header && options.format != CopyFormat::Binary;
-        CopyRows { td, attnums, options, reader: Reader::new(false), started: false, header, skipped: 0, ticks: 0, done: false }
+        CopyRows { td, attnums, marker_defaults, options, reader: Reader::new(false), started: false, header, skipped: 0, ticks: 0, done: false }
     }
 
     /// The columns the input holds.
@@ -1555,8 +1556,7 @@ impl CopyRows {
                 check_client_encoding(fmt.codec.client, fmt.codec.server)?;
             }
         }
-        let marker_defaults = vec![None; self.attnums.len()];
-        let from = InputColumns { td: &self.td, attnums: &self.attnums, marker_defaults: &marker_defaults, fmt: &fmt };
+        let from = InputColumns { td: &self.td, attnums: &self.attnums, marker_defaults: &self.marker_defaults, fmt: &fmt };
         while !self.done {
             ex.tick(&mut self.ticks)?;
             let next = self.reader.next_record(input, &fmt, self.attnums.len());

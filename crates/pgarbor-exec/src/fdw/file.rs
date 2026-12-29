@@ -5,7 +5,7 @@ use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::Datum;
 use pgarbor_sql::extra_stmt::{CopyArg, CopyOptionAst};
-use pgarbor_sql::ir::CopyOptions;
+use pgarbor_sql::ir::{BoundExpr, CopyOptions};
 
 use super::{invalid_option, split_options, ForeignRows};
 use crate::context::ExecContext;
@@ -144,9 +144,6 @@ pub(super) fn scan(cx: &ExecContext, table: Oid) -> Result<FileRows> {
     let columns: Vec<(i16, &str, bool, bool)> =
         rel.columns.iter().map(|c| (c.attnum, c.name.as_str(), c.dropped, c.generated.is_some())).collect();
     let (options, attnums) = pgarbor_sql::binder::copy::foreign_copy(&copy, &columns, &rel.name)?;
-    if options.default_string.is_some() {
-        return Err(PgError::unimplemented(super::LEASE, "the default option of file_fdw"));
-    }
     let width = columns.len();
     Ok(FileRows { source, options, attnums, table, width, open: None })
 }
@@ -162,7 +159,12 @@ impl ForeignRows for FileRows {
                 }
             };
             let td = std::rc::Rc::new(crate::tabledesc::foreign_table_desc(&ex.cx.se, self.table)?);
-            self.open = Some((input, CopyRows::new(td, self.attnums.clone(), self.options.clone())));
+            let marker_defaults = if self.options.default_string.is_some() {
+                bind_marker_defaults(ex.cx, self.table, &self.attnums)?
+            } else {
+                Vec::new()
+            };
+            self.open = Some((input, CopyRows::new(td, self.attnums.clone(), marker_defaults, self.options.clone())));
         }
         let Some((input, rows)) = self.open.as_mut() else { return Ok(None) };
         let Some(values) = rows.next(ex, input.as_mut())? else { return Ok(None) };
@@ -181,9 +183,146 @@ impl ForeignRows for FileRows {
     }
 }
 
+fn bind_marker_defaults(cx: &ExecContext, table: Oid, attnums: &[i16]) -> Result<Vec<Option<BoundExpr>>> {
+    let snap = cx.se.env.snapshot();
+    let rel = snap.relation(table).ok_or_else(|| PgError::internal("a foreign table has vanished"))?;
+    attnums
+        .iter()
+        .map(|attnum| {
+            let Some(col) = rel.columns.iter().find(|c| c.attnum == *attnum) else {
+                return Ok(None);
+            };
+            let Some(default) = col.default.as_ref().filter(|_| col.generated.is_none()) else {
+                return Ok(None);
+            };
+            let bound = crate::tabledesc::bind_column_default_text(&cx.se, &default.expr, table, &col.name, col.type_id)?;
+            Ok(Some(crate::tabledesc::columns_to_input_refs(bound)?))
+        })
+        .collect()
+}
+
 fn open(path: &str) -> Result<FileChannel> {
     if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{path}\" is a directory")));
     }
     FileChannel::open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use pgarbor_catalog::builtin::PUBLIC_NAMESPACE;
+    use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+    use pgarbor_catalog::model::{Persistence, RelKind, StoredExpr};
+    use pgarbor_catalog::testing;
+    use pgarbor_sql::ir::CopyFormat;
+    use pgarbor_types::context::IoConfig;
+    use pgarbor_types::TypeId;
+
+    use crate::context::{NoGuc, NoServices, SessionEnv};
+    use crate::memtxn::MemTxn;
+
+    fn csv_default_options(marker: &str) -> CopyOptions {
+        CopyOptions {
+            format: CopyFormat::Csv,
+            delimiter: ',',
+            null_string: String::new(),
+            default_string: Some(marker.to_string()),
+            header: false,
+            header_match: false,
+            quote: '"',
+            escape: '"',
+            force_quote: Vec::new(),
+            force_quote_all: false,
+            force_not_null: Vec::new(),
+            force_null: Vec::new(),
+            freeze: false,
+            encoding: None,
+            on_error_ignore: false,
+            reject_limit: None,
+            log_verbosity: pgarbor_sql::ir::CopyLogVerbosity::Default,
+            convert_selectively: None,
+        }
+    }
+
+    #[test]
+    fn default_marker_evaluates_defaults_and_rejects_defaultless_marker() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("pgarbor-file-fdw-def-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tempdir");
+        let csv_path = dir.join("ok.csv");
+        let bad_path = dir.join("bad.csv");
+        std::fs::write(&csv_path, "\\D,2,\\D\n1,,3\n").expect("write ok.csv");
+        std::fs::write(&bad_path, "1,\\D,3\n").expect("write bad.csv");
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut table_oid: Oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let mut a = ColumnSpec::new("a", TypeId::INT4);
+            a.default = Some(StoredExpr::new("10"));
+            let b = ColumnSpec::new("b", TypeId::INT4);
+            let mut c = ColumnSpec::new("c", TypeId::TEXT);
+            c.default = Some(StoredExpr::new("'hi' || '!'"));
+            let spec = CreateTableSpec {
+                namespace: PUBLIC_NAMESPACE,
+                name: "ft_def".to_string(),
+                owner: 10,
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![a, b, c],
+                constraints: Vec::new(),
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: Default::default(),
+            };
+            table_oid = t
+                .create_table(&spec)?
+                .ok_or_else(|| PgError::internal("create_table returned no table"))?
+                .table;
+            Ok(())
+        })?;
+
+        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
+        let mut txn = MemTxn::new();
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+        let mut rt = crate::runtime::Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut cx);
+
+        let mut rows = FileRows {
+            source: Source::File(csv_path.display().to_string()),
+            options: csv_default_options("\\D"),
+            attnums: vec![1, 2, 3],
+            table: table_oid,
+            width: 3,
+            open: None,
+        };
+        assert_eq!(
+            rows.next(&mut ex)?,
+            Some(vec![Datum::Int4(10), Datum::Int4(2), Datum::Text("hi!".to_string())])
+        );
+        assert_eq!(
+            rows.next(&mut ex)?,
+            Some(vec![Datum::Int4(1), Datum::Null, Datum::Text("3".to_string())])
+        );
+        assert_eq!(rows.next(&mut ex)?, None);
+
+        // PG 18.7: default marker on a column with no default raises 22P04.
+        let mut bad_rows = FileRows {
+            source: Source::File(bad_path.display().to_string()),
+            options: csv_default_options("\\D"),
+            attnums: vec![1, 2, 3],
+            table: table_oid,
+            width: 3,
+            open: None,
+        };
+        let err = bad_rows.next(&mut ex).expect_err("default marker on defaultless column must fail");
+        assert_eq!(err.sqlstate, SqlState(*b"22P04"));
+        assert_eq!(err.message, "unexpected default marker in COPY data");
+        assert_eq!(err.detail.as_deref(), Some("Column \"b\" has no default value."));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }
