@@ -415,11 +415,8 @@ impl Engine {
     pub fn create(path: &Path, options: &EngineOptions) -> Result<Arc<Engine>> {
         let vfs = Self::vfs_of(options);
         let copts = pgarbor_storage::CreateOptions {
-            page_size: options.page_size,
-            db_uuid: options.db_uuid,
-            sync: options.sync,
-            cache_pages: options.cache_pages,
-            ..Default::default()
+            page_size: options.page_size, db_uuid: options.db_uuid, sync: options.sync,
+            cache_pages: options.cache_pages, micro_wal: options.micro_wal, ..Default::default()
         };
         let container = Container::create_with(vfs, path, &copts)?;
         let branches = BranchManager::new(container.clone());
@@ -457,13 +454,11 @@ impl Engine {
     pub fn open(path: &Path, options: &EngineOptions) -> Result<Arc<Engine>> {
         let vfs = Self::vfs_of(options);
         let oopts = pgarbor_storage::OpenOptions {
-            read_only: options.read_only,
-            sync: options.sync,
-            cache_pages: options.cache_pages,
-            verify: options.verify,
-            ..Default::default()
+            read_only: options.read_only, sync: options.sync,
+            cache_pages: options.cache_pages, verify: options.verify, ..Default::default()
         };
         let container = Container::open_with(vfs, path, &oopts)?;
+        Self::recover_or_attach_wal(&container, path, options)?;
         let branches = BranchManager::open(container.clone())?;
         // C6: if a recorded file identity differs on a writable open (e.g. after a live `cp`),
         // run a full verification before serving writes.
@@ -507,8 +502,8 @@ impl Engine {
         }
         let seq_res = self.sequences.flush_all(self);
         let dur_res = self.container.flush_durable();
-        seq_res?;
-        dur_res
+        let wal_res = if seq_res.is_ok() && dur_res.is_ok() { self.container.unlink_wal_clean() } else { Ok(()) };
+        seq_res?; dur_res?; wal_res
     }
 
     /// Real background checkpointer `(pid, start_unix_ms)` while running (file-backed writable
@@ -657,9 +652,9 @@ impl Engine {
 
     /// Record an explicitly committed transaction id and its real commit sequence for logical log flushing.
     pub fn record_logical_committed(&self, xid: u64, commit_seq: pgarbor_common::CommitSeq) {
-        if !self.has_logical_slots() { self.logical_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid); return; }
+        if !self.has_logical_slots() { self.discard_logical_txn(xid); return; }
         let pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
-        if !pending.contains_key(&xid) { return; }
+        if !pending.contains_key(&xid) { self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid); return; }
         let mut c = self.logical_committed.lock().unwrap_or_else(|e| e.into_inner());
         let eff = c.get(&xid).map_or(commit_seq, |&(r, _)| r); c.insert(xid, (eff, true));
     }
@@ -675,6 +670,7 @@ impl Engine {
             let mut explicit = self.logical_committed.lock().unwrap_or_else(|e| e.into_inner());
             let aborted_xids: Vec<u64> = pending.keys().copied().filter(|&x| self.aborted.contains(x)).collect();
             for xid in aborted_xids { pending.remove(&xid); explicit.remove(&xid); }
+            explicit.retain(|x, _| pending.contains_key(x));
             let min_inflight = explicit.values().filter(|&&(_, done)| !done).map(|&(s, _)| s).min();
             let mut committed_xids: Vec<_> = pending.keys().copied().filter_map(|x| {
                 let &(seq, true) = explicit.get(&x)? else { return None; }; min_inflight.is_none_or(|m| seq < m).then_some((seq, x))
@@ -1156,7 +1152,7 @@ impl Engine {
         let (db_uuid, file_id) = (snap.db_uuid(), snap.pager().file().identity().ok());
         drop(snap);
         // Bump Mfile_identity (if active), Mbackup_identity, and Mpage_generation with one counter.
-        self.branches.write(|dir, ctx| {
+        let (next_gen, _) = self.branches.write(|dir, ctx| {
             let mut ident = directory::file_identity(dir)?;
             let mut bkp = match dir.get(META_BACKUP_IDENTITY)? {
                 Some(b) => serde_json::from_slice::<SourceIdentity>(&b).map_err(|e| pgarbor_storage::error::corrupt(format!("bad backup identity metadata: {e}")))?,
@@ -1177,8 +1173,9 @@ impl Engine {
             (bkp.db_uuid, bkp.page_generation, bkp.writer_id, bkp.commit_seq) = (db_uuid, next_gen, w, ctx.commit_seq.0);
             bkp.lineage = vec![WriterEntry { writer_id: w, start_commit_seq: ctx.commit_seq.0, end_commit_seq: ctx.commit_seq.0 }];
             dir.put(META_BACKUP_IDENTITY, &serde_json::to_vec(&bkp).map_err(|e| PgError::internal(format!("failed to encode backup identity: {e}")))?)?;
-            dir.put(b"Mpage_generation", &next_gen.to_le_bytes())
+            dir.put(b"Mpage_generation", &next_gen.to_le_bytes())?; Ok(next_gen)
         })?;
+        if self.options.micro_wal && !self.is_read_only() { self.container.create_and_attach_wal(next_gen)?; }
         Ok(report)
     }
 

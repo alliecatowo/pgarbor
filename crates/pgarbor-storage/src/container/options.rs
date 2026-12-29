@@ -60,6 +60,8 @@ pub struct CreateOptions {
     /// Dirty bytes a write txn keeps in memory before spilling private pages to the file.
     /// Default 64 MiB.
     pub spill_threshold_bytes: usize,
+    /// Enable the opt-in sequential `PGAWAL01` micro-WAL sidecar (`<path>.wal`). Default `false`.
+    pub micro_wal: bool,
 }
 
 impl Default for CreateOptions {
@@ -71,6 +73,7 @@ impl Default for CreateOptions {
             sync: SyncMode::Full,
             cache_pages: 8192,
             spill_threshold_bytes: 64 << 20,
+            micro_wal: false,
         }
     }
 }
@@ -86,6 +89,8 @@ pub struct OpenOptions {
     pub verify: VerifyLevel,
     pub recovery: RecoveryPolicy,
     pub spill_threshold_bytes: usize,
+    /// Enable the opt-in sequential `PGAWAL01` micro-WAL sidecar (`<path>.wal`). Default `false`.
+    pub micro_wal: bool,
 }
 
 impl Default for OpenOptions {
@@ -97,6 +102,7 @@ impl Default for OpenOptions {
             verify: VerifyLevel::Roots,
             recovery: RecoveryPolicy::Strict,
             spill_threshold_bytes: 64 << 20,
+            micro_wal: false,
         }
     }
 }
@@ -108,6 +114,7 @@ impl OpenOptions {
             sync: c.sync,
             cache_pages: c.cache_pages,
             spill_threshold_bytes: c.spill_threshold_bytes,
+            micro_wal: c.micro_wal,
             ..OpenOptions::default()
         }
     }

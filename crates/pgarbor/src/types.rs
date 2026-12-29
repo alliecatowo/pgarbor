@@ -229,6 +229,8 @@ pub struct OpenOptions {
     pub settings: Vec<(String, String)>,
     /// Optional 256-bit master key for per-page encryption at rest (`EncryptedVfs`).
     pub encryption_key: Option<pgarbor_storage::EncryptionKey>,
+    /// Enable the opt-in sequential `PGAWAL01` micro-WAL sidecar (`<path>.wal`). Default `false`.
+    pub micro_wal: bool,
 }
 
 impl Default for OpenOptions {
@@ -245,6 +247,7 @@ impl Default for OpenOptions {
             max_prepared_transactions: 0,
             settings: Vec::new(),
             encryption_key: None,
+            micro_wal: false,
         }
     }
 }
@@ -284,6 +287,9 @@ impl OpenOptions {
         } else {
             self.vfs.clone()
         };
+        let micro_wal = self.micro_wal || std::env::var("PGARBOR_MICRO_WAL").ok().is_some_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on")
+        });
         pgarbor_core::EngineOptions {
             vfs,
             sync,
@@ -294,6 +300,7 @@ impl OpenOptions {
             db_uuid: None,
             initial_branch: self.initial_branch.clone(),
             max_sessions: self.max_sessions,
+            micro_wal,
         }
     }
 }

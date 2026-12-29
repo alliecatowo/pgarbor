@@ -125,6 +125,13 @@ pub(crate) struct ContainerInner {
     pub(crate) has_pending: AtomicBool,
     /// Edge-triggered flag to avoid notifying the checkpointer on every commit past wake threshold.
     pub(crate) flush_requested: AtomicBool,
+    /// Optional `PGAWAL01` micro-WAL handle.
+    /// Lock order: `writer -> slot_sync -> wal -> write_mu -> {in_flight, deferred} -> {meta, state}`.
+    pub(crate) wal: Mutex<Option<crate::wal::MicroWal>>,
+    /// `page_generation` stamped in the attached micro-WAL header.
+    pub(crate) wal_page_generation: std::sync::atomic::AtomicU64,
+    /// Set inside `meta` when `commit_deferred()` lands an unlogged commit; cleared when `pending_durable` clears.
+    pub(crate) unlogged_deferred: AtomicBool,
     /// Optional non-blocking callback registered by the engine's background checkpointer.
     pub(crate) flush_waker: OnceLock<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -175,15 +182,13 @@ impl ContainerInner {
     pub(crate) fn syncing(&self) -> bool {
         self.sync == SyncMode::Full
     }
-    /// Non-blockingly wake the background checkpointer when buffered deferred bytes pass the
-    /// high-water mark (`DEFERRED_WAKE_BYTES`).
+    pub(crate) fn wake_checkpointer(&self) {
+        if !self.flush_requested.swap(true, Ordering::AcqRel)
+            && let Some(wake) = self.flush_waker.get() { wake(); }
+    }
+    /// Non-blockingly wake the background checkpointer past `DEFERRED_WAKE_BYTES`.
     pub(crate) fn maybe_wake_checkpointer(&self, buffered_bytes: u64) {
-        if buffered_bytes >= crate::pager::pager::DEFERRED_WAKE_BYTES as u64
-            && !self.flush_requested.swap(true, Ordering::AcqRel)
-            && let Some(wake) = self.flush_waker.get()
-        {
-            wake();
-        }
+        if buffered_bytes >= crate::pager::pager::DEFERRED_WAKE_BYTES as u64 { self.wake_checkpointer(); }
     }
     /// Flush any deferred superblock commit without holding `self.writer`.
     /// Strict ordering: drain deferred -> `in_flight` -> encode & `pwrite` -> `sync_data` (pages)
@@ -207,7 +212,9 @@ impl ContainerInner {
         let (target, durable_seq) = {
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
             meta.sync_after_compaction(&st.pager, &st.sb, st.slot);
-            self.has_pending.store(meta.pending_durable.is_some(), Ordering::Release);
+            let hp = meta.pending_durable.is_some();
+            self.has_pending.store(hp, Ordering::Release);
+            if !hp { self.unlogged_deferred.store(false, Ordering::Release); }
             (meta.pending_durable, meta.durable_sb.commit_seq)
         };
         if target.is_none() && st.pager.deferred_page_count() == 0 {
@@ -259,24 +266,24 @@ impl ContainerInner {
                 c.wal_syncs += 1;
             });
         }
-        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        let cur_after = self.current();
-        meta.sync_after_compaction(&cur_after.pager, &cur_after.sb, cur_after.slot);
-        if meta.durable_pager_is(&st.pager) {
-            if sb.commit_seq > meta.durable_sb.commit_seq {
-                meta.durable_slot = slot;
-                meta.durable_sb = sb;
+        let (durable_after, cleared_pending) = {
+            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+            let cur_after = self.current();
+            meta.sync_after_compaction(&cur_after.pager, &cur_after.sb, cur_after.slot);
+            let mut cleared = false;
+            if meta.durable_pager_is(&st.pager) {
+                if sb.commit_seq > meta.durable_sb.commit_seq { meta.durable_slot = slot; meta.durable_sb = sb; }
+                if meta.pending_durable.is_some_and(|p| p.commit_seq <= sb.commit_seq) {
+                    meta.pending_durable = None;
+                    self.unlogged_deferred.store(false, Ordering::Release);
+                    cleared = true;
+                }
+                self.has_pending.store(meta.pending_durable.is_some(), Ordering::Release);
             }
-            // Preserve newer deferred commits that arrived during Phase 2/3.
-            if meta
-                .pending_durable
-                .is_some_and(|p| p.commit_seq <= sb.commit_seq)
-            {
-                meta.pending_durable = None;
-            }
-            self.has_pending.store(meta.pending_durable.is_some(), Ordering::Release);
-        }
-        Ok(meta.durable_sb.commit_seq)
+            (meta.durable_sb.commit_seq, cleared)
+        };
+        if cleared_pending { crate::wal::reset_wal_locked(self, durable_after, true)?; }
+        Ok(durable_after)
     }
     pub(crate) fn flush_durable(&self) -> Result<()> {
         self.flush_durable_seq().map(|_| ())
@@ -320,31 +327,27 @@ impl Container {
     /// Errors: existing path → 58P02 via `error::open_failed`; invalid page size → 22023
     /// `invalid page size <n>` (detail "Page size must be a power of two between 4096 and 65536.").
     pub fn create_with(vfs: Arc<dyn Vfs>, path: &Path, opts: &CreateOptions) -> Result<Container> {
+        if opts.micro_wal && vfs.is_encrypted() { return Err(crate::wal::wal_enc_error()); }
         let rec = crate::container::recovery::initialize(vfs.as_ref(), path, opts)?;
         let sb = rec.choice.superblock;
         let slot = rec.choice.slot;
         let pager = Arc::new(Pager::new(rec.file, path.to_path_buf(), sb.page_size, opts.cache_pages));
         let meta = DurabilityMeta::new(&pager, sb, slot);
-        Ok(Container {
+        let c = Container {
             inner: Arc::new(ContainerInner {
-                vfs,
-                path: path.to_path_buf(),
-                read_only: false,
-                sync: opts.sync,
-                cache_pages: opts.cache_pages,
-                spill_threshold: opts.spill_threshold_bytes,
+                vfs, path: path.to_path_buf(), read_only: false, sync: opts.sync,
+                cache_pages: opts.cache_pages, spill_threshold: opts.spill_threshold_bytes,
                 state: RwLock::new(ContainerState { pager, sb, slot }),
-                writer: Mutex::new(WriterState::new()),
-                slot_sync: Mutex::new(()),
-                meta: Mutex::new(meta),
-                poison: Mutex::new(None),
-                pins: PinTable::new(),
-                recovery: rec.report,
-                has_pending: AtomicBool::new(false),
-                flush_requested: AtomicBool::new(false),
-                flush_waker: OnceLock::new(),
+                writer: Mutex::new(WriterState::new()), slot_sync: Mutex::new(()),
+                meta: Mutex::new(meta), poison: Mutex::new(None), pins: PinTable::new(),
+                recovery: rec.report, has_pending: AtomicBool::new(false),
+                flush_requested: AtomicBool::new(false), wal: Mutex::new(None),
+                wal_page_generation: std::sync::atomic::AtomicU64::new(0),
+                unlogged_deferred: AtomicBool::new(false), flush_waker: OnceLock::new(),
             }),
-        })
+        };
+        if opts.micro_wal { c.create_and_attach_wal(0)?; }
+        Ok(c)
     }
 
     /// Open through any `Vfs`. Steps: `recovery::recover(vfs, path, opts)`; Pager over the file;
@@ -383,26 +386,23 @@ impl Container {
             }
         }
         let meta = DurabilityMeta::new(&pager, sb, slot);
-        Ok(Container {
+        let c = Container {
             inner: Arc::new(ContainerInner {
-                vfs,
-                path: path.to_path_buf(),
-                read_only: opts.read_only,
-                sync: opts.sync,
-                cache_pages: opts.cache_pages,
-                spill_threshold: opts.spill_threshold_bytes,
+                vfs, path: path.to_path_buf(), read_only: opts.read_only, sync: opts.sync,
+                cache_pages: opts.cache_pages, spill_threshold: opts.spill_threshold_bytes,
                 state: RwLock::new(ContainerState { pager, sb, slot }),
-                writer: Mutex::new(WriterState::new()),
-                slot_sync: Mutex::new(()),
-                meta: Mutex::new(meta),
-                poison: Mutex::new(None),
-                pins: PinTable::new(),
-                recovery: rec.report,
-                has_pending: AtomicBool::new(false),
-                flush_requested: AtomicBool::new(false),
-                flush_waker: OnceLock::new(),
+                writer: Mutex::new(WriterState::new()), slot_sync: Mutex::new(()),
+                meta: Mutex::new(meta), poison: Mutex::new(None), pins: PinTable::new(),
+                recovery: rec.report, has_pending: AtomicBool::new(false),
+                flush_requested: AtomicBool::new(false), wal: Mutex::new(None),
+                wal_page_generation: std::sync::atomic::AtomicU64::new(0),
+                unlogged_deferred: AtomicBool::new(false), flush_waker: OnceLock::new(),
             }),
-        })
+        };
+        if opts.micro_wal && (c.vfs().is_encrypted() || (sb.feature_flags & crate::format::consts::FEATURE_ENCRYPTED_PAGES) != 0) {
+            return Err(crate::wal::wal_enc_error());
+        }
+        Ok(c)
     }
 
     pub fn path(&self) -> &Path {
@@ -489,7 +489,7 @@ impl Container {
 
     /// Rewrite the file with only live pages (STORE-16). See `gc::compact::compact`.
     pub fn compact(&self, resolver: &dyn RootResolver, opts: &CompactOptions) -> Result<CompactReport> {
-        self.flush_durable()?;
+        self.detach_and_unlink_wal()?;
         let rep = crate::gc::compact::compact(&self.inner, resolver, opts)?;
         let _dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
         let st = self.inner.current();

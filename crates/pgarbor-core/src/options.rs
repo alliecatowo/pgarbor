@@ -26,6 +26,8 @@ pub struct EngineOptions {
     /// Maximum concurrent sessions (PG `max_connections`, default 100). Exceeding →
     /// 53300 `sorry, too many clients already` (FATAL).
     pub max_sessions: usize,
+    /// Enable the opt-in sequential `PGAWAL01` micro-WAL sidecar (`<path>.wal`). Default `false`.
+    pub micro_wal: bool,
 }
 
 impl Default for EngineOptions {
@@ -40,6 +42,7 @@ impl Default for EngineOptions {
             db_uuid: None,
             initial_branch: "main".to_string(),
             max_sessions: 100,
+            micro_wal: false,
         }
     }
 }

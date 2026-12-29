@@ -387,31 +387,19 @@ impl Engine {
     /// attempt leaves the transaction prepared (unless `ROLLBACK PREPARED` already removed its
     /// durable record from disk).
     pub fn finish_prepared(self: &Arc<Self>, gid: &str, commit: bool) -> Result<()> {
-        struct BusyGuard<'a> {
-            prepared: &'a Prepared,
-            gid: &'a str,
-            removed: bool,
-        }
+        struct BusyGuard<'a> { prepared: &'a Prepared, gid: &'a str, removed: bool }
         impl Drop for BusyGuard<'_> {
             fn drop(&mut self) {
-                if !self.removed {
-                    let mut inner = self.prepared.lock();
-                    if let Some(Some(held)) = inner.held.get_mut(self.gid) {
-                        held.busy = false;
-                    }
-                }
+                if !self.removed && let Some(Some(held)) = self.prepared.lock().held.get_mut(self.gid) { held.busy = false; }
             }
         }
-
         let (record, session) = {
             let mut inner = self.prepared.lock();
             let Some(Some(held)) = inner.held.get_mut(gid) else {
-                let message = format!("prepared transaction with identifier \"{gid}\" does not exist");
-                return Err(PgError::new(SqlState::UNDEFINED_OBJECT, message));
+                return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("prepared transaction with identifier \"{gid}\" does not exist")));
             };
             if held.busy {
-                let message = format!("prepared transaction with identifier \"{gid}\" is busy");
-                return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, message));
+                return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("prepared transaction with identifier \"{gid}\" is busy")));
             }
             held.busy = true;
             (Arc::clone(&held.record), Arc::clone(&held.session))
@@ -420,7 +408,7 @@ impl Engine {
         let mut removed_on_disk = false;
         let done = self.resolve(&record, &session, commit, &mut removed_on_disk);
         if done.is_ok() || removed_on_disk {
-            self.record_resolved_logical(record.info.xid, &done);
+            if !commit || done.is_ok() { self.record_resolved_logical(record.info.xid, &done); }
             let mut inner = self.prepared.lock();
             inner.held.remove(gid);
             self.prepared.has_any.store(inner.held.values().any(Option::is_some), std::sync::atomic::Ordering::Release);
@@ -466,7 +454,15 @@ impl Engine {
         // The statement that decides is what commits, whichever way it decides.
         txn.stats.count_as_commit();
         let stats = pgarbor_common::relstats::TxnStats::new(Arc::clone(&self.stats), (record.info.branch, record.info.database));
-        let outcome = if commit { txn.commit()? } else { txn.rollback()?; crate::types::CommitOutcome::RolledBack };
+        let outcome = if commit {
+            match txn.commit() {
+                Ok(o) => o,
+                Err(e) => {
+                    if directory::prepared_records(&self.container().snapshot().directory()).is_ok_and(|rs| rs.iter().all(|(k, _)| k != gid)) { *removed_on_disk = true; }
+                    return Err(e);
+                }
+            }
+        } else { txn.rollback()?; crate::types::CommitOutcome::RolledBack };
         stats.resolve_prepared(gid, commit);
         Ok(outcome)
     }

@@ -344,27 +344,25 @@ impl<'c> WriteTxn<'c> {
             .unwrap_or(0);
         let page_count = self.base.page_count.max(highest);
         let ps = self.pager.page_size();
-
-        // Step 2: acquire `slot_sync` (lock order: `writer -> slot_sync -> write_mu`), and write
-        // this txn's still-dirty pages directly into coalesced run buffers together with ALL
-        // pending deferred and in-flight pages. Failure does not poison and leaves unwritten pages
-        // readable.
+        let new_features = self.base.feature_flags | FEATURE_ROW_PLACEMENT | self.required_features;
+        if let Some((seq, wake)) = crate::wal::try_commit_wal(&mut self, page_count, new_features)? {
+            drop(self.guard);
+            if wake { self.inner.wake_checkpointer(); }
+            return Ok(seq);
+        }
+        // Step 2: acquire `slot_sync` (`writer -> slot_sync -> write_mu`), write dirty + deferred.
         let dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
         self.inner.check_writable()?;
         self.inner.flush_requested.store(false, Ordering::Release);
         self.pager.flush_deferred_with_dirty(&self.dirty)?;
 
-        // Step 3: order all pages (this txn's and any earlier deferred commits') strictly before
-        // the superblock write. Uses `F_BARRIERFSYNC` on Apple platforms (`sync_data()` elsewhere)
-        // followed by a full `sync_data()` (`F_FULLFSYNC`) in Step 5 after the superblock write.
+        // Step 3: barrier before superblock write (`sync_data()` follows in Step 5).
         if self.inner.syncing()
             && let Err(e) = self.pager.sync_barrier() {
                 self.inner.poison(format!("fsync before superblock write failed: {}", e.message));
                 return Err(e);
             }
-
-        // Step 4: write the new superblock into the inactive durable slot (never overwriting
-        // `durable_slot`, even if earlier deferred commits advanced in-memory state).
+        // Step 4: write new superblock into the inactive durable slot.
         let new_slot = {
             let mut meta = self.inner.meta.lock().unwrap_or_else(|e| e.into_inner());
             meta.sync_after_compaction(&self.pager, &self.base, self.base_slot);
@@ -374,10 +372,8 @@ impl<'c> WriteTxn<'c> {
             commit_seq: self.commit_seq,
             directory_root: self.directory_root,
             page_count,
-            // A file of an older build gets the row placement feature with the first commit that may use it.
-            feature_flags: self.base.feature_flags
-                | FEATURE_ROW_PLACEMENT
-                | self.required_features,
+            // A file of an older build gets the row placement feature on its first commit.
+            feature_flags: self.base.feature_flags | FEATURE_ROW_PLACEMENT | self.required_features,
             ..self.base
         };
         let image = new_sb.encode()?;
@@ -412,12 +408,15 @@ impl<'c> WriteTxn<'c> {
             meta.durable_pager = Arc::downgrade(&self.pager);
             meta.pending_durable = None;
             self.inner.has_pending.store(false, Ordering::Release);
+            self.inner.unlogged_deferred.store(false, Ordering::Release);
         }
         self.inner.publish(crate::container::handle::ContainerState {
-            pager: self.pager.clone(),
-            sb: new_sb,
-            slot: new_slot,
+            pager: self.pager.clone(), sb: new_sb, slot: new_slot,
         });
+        if let Err(e) = crate::wal::reset_wal_locked(self.inner, new_sb.commit_seq, false) {
+            self.inner.poison(format!("WAL reset after CoW commit failed: {}", e.message));
+            return Err(e);
+        }
         self.guard.commits += 1;
         drop(dur);
         let pager = self.pager.clone();
@@ -509,6 +508,7 @@ impl<'c> WriteTxn<'c> {
             let mut meta = self.inner.meta.lock().unwrap_or_else(|e| e.into_inner());
             meta.sync_after_compaction(&self.pager, &self.base, self.base_slot);
             meta.pending_durable = Some(new_sb);
+            self.inner.unlogged_deferred.store(true, Ordering::Release);
             self.inner.has_pending.store(true, Ordering::Release);
             1 - meta.durable_slot
         };
