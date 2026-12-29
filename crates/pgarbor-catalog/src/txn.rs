@@ -575,10 +575,16 @@ impl<'a> CatalogTxn<'a> {
         self.put(CatalogObject::Function(r))
     }
 
-    /// Modify a persisted database row.
+    /// Modify a persisted or built-in template database row (materializing it on first write).
     pub fn update_database(&mut self, oid: Oid, f: impl FnOnce(&mut Database) -> Result<()>) -> Result<()> {
-        let mut r =
-            self.data.databases.get(&oid).cloned().ok_or_else(|| crate::errors::cache_lookup_failed("database", oid))?;
+        let mut r = match self.data.databases.get(&oid).cloned() {
+            Some(r) => r,
+            None => self
+                .snapshot()?
+                .database(oid)
+                .cloned()
+                .ok_or_else(|| crate::errors::cache_lookup_failed("database", oid))?,
+        };
         f(&mut r)?;
         self.put(CatalogObject::Database(r))
     }

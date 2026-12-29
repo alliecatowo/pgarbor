@@ -99,19 +99,13 @@ fn is_kw(token: &Token, kw: &str) -> bool {
 #[inline]
 fn cursor_command(token: &Token) -> Option<&'static str> {
     let Token::Word(w) = token else { return None };
-    if w.quote_style.is_some() {
-        return None;
-    }
-    if w.value.eq_ignore_ascii_case("DECLARE") {
-        Some("DECLARE")
-    } else if w.value.eq_ignore_ascii_case("FETCH") {
-        Some("FETCH")
-    } else if w.value.eq_ignore_ascii_case("MOVE") {
-        Some("MOVE")
-    } else if w.value.eq_ignore_ascii_case("CLOSE") {
-        Some("CLOSE")
-    } else {
-        None
+    if w.quote_style.is_some() { return None; }
+    match w.value.to_ascii_uppercase().as_str() {
+        "DECLARE" => Some("DECLARE"),
+        "FETCH" => Some("FETCH"),
+        "MOVE" => Some("MOVE"),
+        "CLOSE" => Some("CLOSE"),
+        _ => None,
     }
 }
 
@@ -815,35 +809,22 @@ fn try_fast_parse_simple(sql: &str, lexing: Lexing) -> Option<Vec<SimpleStatemen
         })
     };
     if c.pos >= bytes.len() {
-        if c.line > 1 && !c.saw_insert {
-            return None;
-        }
+        if c.line > 1 && !c.saw_insert { return None; }
         let src = Arc::new(SourceMap::new(sql).with_encoding(lexing.encoding));
         return Some(vec![make_raw(&src, 0, first)]);
     }
     let mut parsed_list = vec![first];
-    loop {
-        if c.pos >= bytes.len() {
-            break;
-        }
+    while c.pos < bytes.len() {
         parsed_list.push(c.parse_one_stmt()?);
         c.skip_ws();
         if c.pos < bytes.len() {
-            if bytes[c.pos] != b';' {
-                return None;
-            }
+            if bytes[c.pos] != b';' { return None; }
             c.skip_ws_and_semis();
         }
     }
-    if c.line > 1 && !c.saw_insert {
-        return None;
-    }
+    if c.line > 1 && !c.saw_insert { return None; }
     let src = Arc::new(SourceMap::new(sql).with_encoding(lexing.encoding));
-    let mut out = Vec::with_capacity(parsed_list.len());
-    for (index, item) in parsed_list.into_iter().enumerate() {
-        out.push(make_raw(&src, index, item));
-    }
-    Some(out)
+    Some(parsed_list.into_iter().enumerate().map(|(i, item)| make_raw(&src, i, item)).collect())
 }
 
 /// PG `ExplainableStmt`: after `EXPLAIN [options]` only a query, DML, DECLARE, CREATE TABLE AS / MATERIALIZED
@@ -883,9 +864,7 @@ pub(super) fn explain_grammar_error(src: &SourceMap, tokens: &[TokenWithSpan], s
         word.as_str(),
         "SELECT" | "WITH" | "VALUES" | "TABLE" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "DECLARE" | "CREATE" | "REFRESH" | "EXECUTE"
     );
-    if explainable {
-        return None;
-    }
+    if explainable { return None; }
     Some(syntax_error::token_problem(&tokens[first], src))
 }
 
@@ -1009,15 +988,9 @@ impl Header<'_> {
         let mut insensitive = false;
         let mut binary = false;
         while !self.eat("CURSOR") {
-            if self.eat("INSENSITIVE") {
-                insensitive = true;
-                continue;
-            }
+            if self.eat("INSENSITIVE") { insensitive = true; continue; }
             if self.eat("ASENSITIVE") { continue; }
-            if self.eat("BINARY") {
-                binary = true;
-                continue;
-            }
+            if self.eat("BINARY") { binary = true; continue; }
             let yes = !self.eat("NO");
             if !self.eat("SCROLL") { return Err(self.error()); }
             conflicting_scroll |= scroll.replace(yes).is_some_and(|old| old != yes);
@@ -1036,22 +1009,14 @@ impl Header<'_> {
         let Parsed::Ast(stmt) = &query.parsed else { return Err(self.error()) };
         let Statement::Query(ast) = stmt.as_ref() else { return Err(self.error()) };
         let unsupported = if conflicting_scroll {
-            Some(PgError::new(
-                pgarbor_common::SqlState(*b"42P11"),
-                "cannot specify both SCROLL and NO SCROLL",
-            ))
-        } else if has_dml(ast) {
-            Some(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "DECLARE CURSOR must not contain data-modifying statements in WITH"))
+            Some(PgError::new(pgarbor_common::SqlState(*b"42P11"), "cannot specify both SCROLL and NO SCROLL"))
+        } else if let Some(msg) = has_dml(ast) {
+            Some(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, msg))
         } else if modifying_query(ast) {
             // Only `SELECT ... INTO` is left: PG rejects it while analyzing the cursor query.
             Some(PgError::syntax("SELECT ... INTO is not allowed here", into_target(ast).and_then(|e| self.src.pos_of_span(sqlparser::ast::Spanned::span(e)))))
         } else {
-            match lock {
-                Some(lock) if hold || insensitive || scroll == Some(true) => {
-                    Some(lock_error(lock, hold, insensitive))
-                }
-                _ => None,
-            }
+            lock.filter(|_| hold || insensitive || scroll == Some(true)).map(|l| lock_error(l, hold, insensitive))
         };
         // A locking cursor cannot scan backwards unless SCROLL was given, which is rejected above.
         let scroll = scroll.or(lock.map(|_| false));
@@ -1062,18 +1027,12 @@ impl Header<'_> {
     /// Strength of the first row-locking clause at any query level.
     fn locks(&self) -> Option<&'static str> {
         let kw_eq = |i: usize, kw: &str| self.indices.get(i).is_some_and(|&at| is_kw(&self.tokens[at].token, kw));
-        (0..self.indices.len()).filter(|&i| kw_eq(i, "FOR")).find_map(|i| {
-            if kw_eq(i + 1, "UPDATE") {
-                Some("UPDATE")
-            } else if kw_eq(i + 1, "SHARE") {
-                Some("SHARE")
-            } else if kw_eq(i + 1, "KEY") && kw_eq(i + 2, "SHARE") {
-                Some("KEY SHARE")
-            } else if kw_eq(i + 1, "NO") && kw_eq(i + 2, "KEY") && kw_eq(i + 3, "UPDATE") {
-                Some("NO KEY UPDATE")
-            } else {
-                None
-            }
+        (0..self.indices.len()).filter(|&i| kw_eq(i, "FOR")).find_map(|i| match () {
+            _ if kw_eq(i + 1, "UPDATE") => Some("UPDATE"),
+            _ if kw_eq(i + 1, "SHARE") => Some("SHARE"),
+            _ if kw_eq(i + 1, "KEY") && kw_eq(i + 2, "SHARE") => Some("KEY SHARE"),
+            _ if kw_eq(i + 1, "NO") && kw_eq(i + 2, "KEY") && kw_eq(i + 3, "UPDATE") => Some("NO KEY UPDATE"),
+            _ => None,
         })
     }
 }
@@ -1100,20 +1059,31 @@ fn into_target(query: &sqlparser::ast::Query) -> Option<&sqlparser::ast::Expr> {
         .or_else(|| in_body(&query.body))
 }
 
-/// True when the query (or a WITH member) runs INSERT/UPDATE/DELETE/MERGE.
-fn has_dml(query: &sqlparser::ast::Query) -> bool {
-    has_dml_body(&query.body)
-        || query.with.as_ref().is_some_and(|with| with.cte_tables.iter().any(|cte| has_dml(&cte.query)))
-}
-
-fn has_dml_body(body: &sqlparser::ast::SetExpr) -> bool {
-    use sqlparser::ast::SetExpr;
-    match body {
-        SetExpr::Insert(_) | SetExpr::Delete(_) | SetExpr::Merge(_) | SetExpr::Update(_) => true,
-        SetExpr::Select(_) | SetExpr::Values(_) | SetExpr::Table(_) => false,
-        SetExpr::Query(query) => has_dml(query),
-        SetExpr::SetOperation { left, right, .. } => has_dml_body(left) || has_dml_body(right),
+/// Error message when `query` (top-level or any nested subquery) has DML in WITH (PG 18.7).
+fn has_dml(query: &sqlparser::ast::Query) -> Option<&'static str> {
+    use sqlparser::ast::{SetExpr, Visit};
+    fn is_dml(body: &SetExpr) -> bool {
+        matches!(body, SetExpr::Insert(_) | SetExpr::Delete(_) | SetExpr::Merge(_) | SetExpr::Update(_))
+            || matches!(body, SetExpr::Query(q) if is_dml(&q.body))
     }
+    let has_cte_dml = |q: &sqlparser::ast::Query| q.with.as_ref().is_some_and(|w| w.cte_tables.iter().any(|c| is_dml(&c.query.body)));
+    let mut top = query;
+    while top.with.is_none() {
+        match &*top.body { SetExpr::Query(inner) => top = inner, _ => break }
+    }
+    if has_cte_dml(top) {
+        return Some("DECLARE CURSOR must not contain data-modifying statements in WITH");
+    }
+    struct NestedDml;
+    impl sqlparser::ast::Visitor for NestedDml {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &sqlparser::ast::Query) -> std::ops::ControlFlow<()> {
+            let dml = q.with.as_ref().is_some_and(|w| w.cte_tables.iter().any(|c| is_dml(&c.query.body)));
+            if dml { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+        }
+    }
+    query.visit(&mut NestedDml).is_break()
+        .then_some("WITH clause containing a data-modifying statement must be at the top level")
 }
 
 fn modifying_body(body: &sqlparser::ast::SetExpr) -> bool {
@@ -1133,11 +1103,7 @@ fn lock_error(lock: &str, hold: bool, insensitive: bool) -> PgError {
             format!("DECLARE INSENSITIVE CURSOR ... FOR {lock} is not valid"))
             .with_detail("Insensitive cursors must be READ ONLY.");
     }
-    let (clause, kind) = if hold {
-        ("CURSOR WITH HOLD", "Holdable")
-    } else {
-        ("SCROLL CURSOR", "Scrollable")
-    };
+    let (clause, kind) = if hold { ("CURSOR WITH HOLD", "Holdable") } else { ("SCROLL CURSOR", "Scrollable") };
     PgError::new(SqlState(*b"0A000"), format!("DECLARE {clause} ... FOR {lock} is not supported"))
         .with_detail(format!("{kind} cursors must be READ ONLY."))
 }
@@ -1160,6 +1126,29 @@ mod tests {
             .err().expect("modifying cursor query");
         assert_eq!(err.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
         assert_eq!(err.message, "DECLARE CURSOR must not contain data-modifying statements in WITH");
+        // PG 18.7: nested DML CTEs anywhere below top level are rejected as non-top-level.
+        for sql in [
+            "DECLARE c CURSOR FOR (WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d)",
+            "DECLARE c CURSOR FOR ((WITH d AS (INSERT INTO t VALUES (1) RETURNING 1) SELECT * FROM d))",
+            "DECLARE c CURSOR FOR WITH d AS (UPDATE t SET a = 1 RETURNING 1) (SELECT * FROM d) UNION SELECT 2",
+        ] {
+            let e = parse_simple(sql).err().expect(sql);
+            assert_eq!(e.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "{sql}");
+            assert_eq!(e.message, "DECLARE CURSOR must not contain data-modifying statements in WITH", "{sql}");
+        }
+        for sql in [
+            "DECLARE c CURSOR FOR SELECT * FROM (WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d) s",
+            "DECLARE c CURSOR FOR SELECT * FROM t JOIN (WITH d AS (INSERT INTO t VALUES (1) RETURNING 1) SELECT * FROM d) s ON true",
+            "DECLARE c CURSOR FOR (SELECT 1) UNION ALL (WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d)",
+            "DECLARE c CURSOR FOR WITH s AS (SELECT 1) SELECT * FROM s WHERE EXISTS (WITH d AS (DELETE FROM t RETURNING 1) SELECT 1 FROM d)",
+            "DECLARE c CURSOR FOR SELECT (WITH d AS (UPDATE t SET a = 1 RETURNING 1) SELECT * FROM d)",
+            "DECLARE c CURSOR FOR WITH s AS (WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d) SELECT * FROM s",
+        ] {
+            let e = parse_simple(sql).err().expect(sql);
+            assert_eq!(e.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "{sql}");
+            assert_eq!(e.message, "WITH clause containing a data-modifying statement must be at the top level", "{sql}");
+        }
+        assert!(parse_simple("DECLARE c CURSOR FOR SELECT * FROM (WITH s AS (SELECT 1 AS delete) SELECT delete FROM s) sub").is_ok());
         // PG: SELECT ... INTO inside a cursor is 42601 at the INTO target name.
         let err = parse_simple("DECLARE c CURSOR FOR SELECT 1 INTO t").err().expect("select into in cursor");
         assert_eq!(err.sqlstate.code(), "42601");
