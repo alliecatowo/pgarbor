@@ -318,7 +318,7 @@ fn write_bundle_file(
             staged
                 .write_all(&buf[..n])
                 .map_err(|e| CliError::io("could not stage bundle payload", &e))?;
-            total += n as u64;
+            total = total.checked_add(n as u64).ok_or_else(|| CliError::new(Exit::CORRUPT, "bundle size overflow"))?;
         }
         staged
             .seek(SeekFrom::Start(0))
@@ -562,7 +562,7 @@ fn run_unpack(ctx: &mut Ctx, args: &BundleUnpackArgs) -> CliResult<Exit> {
             hasher.update(&buf[..n]);
             dst.write_all(&buf[..n])
                 .map_err(|e| CliError::io("could not write unpacked database", &e))?;
-            copied += n as u64;
+            copied = copied.checked_add(n as u64).ok_or_else(|| CliError::new(Exit::CORRUPT, "bundle size overflow"))?;
         }
         if copied != manifest.payload_bytes {
             return Err(CliError::new(
