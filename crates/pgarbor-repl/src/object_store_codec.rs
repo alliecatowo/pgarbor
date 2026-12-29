@@ -127,6 +127,9 @@ pub(crate) fn decode_segment(bytes: &[u8], meta: &SegmentMeta, manifest: &ObjSto
         return Err(PgError::corruption("bad segment magic or version"));
     }
     let kind = SegmentKind::from_u8(flags[0]).ok_or_else(|| PgError::corruption("unknown segment kind"))?;
+    if flags[1..4] != [0, 0, 0] {
+        return Err(PgError::corruption("non-zero reserved segment flags"));
+    }
     let page_size = read_u32_le(body, &mut pos)?;
     let commit_seq = read_u64_le(body, &mut pos)?;
     let base_commit_seq = read_u64_le(body, &mut pos)?;
@@ -220,6 +223,7 @@ enum JsonVal {
     U64(u64),
     Str(String),
 }
+type JsonObj = BTreeMap<String, JsonVal>;
 
 struct JsonCur<'a> {
     src: &'a [u8],
@@ -296,7 +300,7 @@ impl<'a> JsonCur<'a> {
         let text = std::str::from_utf8(raw).map_err(|_| PgError::corruption("bad number"))?;
         Ok(JsonVal::U64(text.parse::<u64>().map_err(|_| PgError::corruption("manifest integer out of u64 range"))?))
     }
-    fn parse_obj(&mut self, depth: usize) -> Result<(BTreeMap<String, JsonVal>, Option<Vec<BTreeMap<String, JsonVal>>>)> {
+    fn parse_obj(&mut self, depth: usize) -> Result<(JsonObj, Option<Vec<JsonObj>>)> {
         self.eat(b'{')?;
         let allowed = if depth == 0 { ROOT_KEYS } else { SEG_KEYS };
         let (mut scalars, mut segs) = (BTreeMap::new(), None);
@@ -480,5 +484,39 @@ mod tests {
         // Segment count cap enforced.
         let too_many = std::iter::repeat_n("{}", MAX_MANIFEST_SEGMENTS + 1).collect::<Vec<_>>().join(",");
         assert!(decode_manifest_json(&valid_manifest(&too_many)).is_err());
+    }
+
+    #[test]
+    fn segment_codec_rejects_nonzero_reserved_flags() {
+        let mut sb = Superblock::new_empty(8192, DatabaseUuid([7u8; 16]), 0);
+        sb.commit_seq = pgarbor_common::CommitSeq(1);
+        sb.page_count = 1;
+        let hdr = SegmentHeader {
+            kind: SegmentKind::Base,
+            page_size: 8192,
+            commit_seq: 1,
+            base_commit_seq: 0,
+            from_page_count: 0,
+            to_page_count: 1,
+            page_generation: 1,
+            db_uuid: [7u8; 16],
+        };
+        let mut bytes = encode_segment(&hdr, &sb.encode().unwrap(), &[]).unwrap();
+        let meta = SegmentMeta {
+            commit_seq: 1, base_commit_seq: 0, kind: SegmentKind::Base, from_page_count: 0,
+            to_page_count: 1, page_generation: 1, page_count_stored: 0,
+            key: "segments/1.seg".into(), sha256: hex32(&sha256_bytes(&bytes)),
+        };
+        let manifest = ObjStoreManifest {
+            version: MANIFEST_VERSION, db_uuid: [7u8; 16], page_size: 8192,
+            page_generation: 1, latest_commit_seq: 1, segments: vec![meta.clone()],
+        };
+        assert!(decode_segment(&bytes, &meta, &manifest).is_ok());
+        // Flip a reserved flag byte (offset 8 magic + 4 version + 1 kind = 13) and recompute trailer.
+        bytes[13] = 1;
+        let body_len = bytes.len() - SEG_TRAILER_LEN;
+        let digest = sha256_bytes(&bytes[..body_len]);
+        bytes[body_len..].copy_from_slice(&digest);
+        assert!(decode_segment(&bytes, &meta, &manifest).is_err());
     }
 }

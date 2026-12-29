@@ -634,6 +634,35 @@ describe('Wave 44 OPFS & WASM hardening', () => {
     );
     assert.equal(shared.getClosed(), 0);
     shared.coord.close();
+
+    const ownedCreateFail = makeCoord();
+    await assert.rejects(
+      () => open({
+        createModule: async () => { throw new Error('factory boom'); },
+        coordinator: ownedCreateFail.coord,
+      }),
+      /factory boom/,
+    );
+    assert.equal(ownedCreateFail.getClosed(), 1);
+
+    const ownedMissing = makeCoord();
+    await assert.rejects(
+      () => open({ coordinator: ownedMissing.coord }),
+      TypeError,
+    );
+    assert.equal(ownedMissing.getClosed(), 1);
+
+    const sharedCreateFail = makeCoord();
+    await assert.rejects(
+      () => open({
+        createModule: async () => { throw new Error('factory boom'); },
+        coordinator: sharedCreateFail.coord,
+        ownsCoordinator: false,
+      }),
+      /factory boom/,
+    );
+    assert.equal(sharedCreateFail.getClosed(), 0);
+    sharedCreateFail.coord.close();
   });
 
   it('wraps version at MAX_SAFE_INTEGER and preserves stale flag on concurrent broadcast during read', async () => {

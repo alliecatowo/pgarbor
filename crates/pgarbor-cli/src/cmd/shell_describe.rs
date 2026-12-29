@@ -6,8 +6,6 @@ use std::io::Write;
 
 use pgarbor::{Session, StatementResult};
 
-use pgarbor_common::PgError;
-
 use crate::cmd::shell_meta::{pattern_to_regex, sql_literal, ShellSettings};
 use crate::cmd::shell_describe_verbose;
 use crate::ctx::{CliError, Ctx};
@@ -322,7 +320,8 @@ pub fn describe_relation(ctx: &mut Ctx, session: &mut Session, name: &str, plus:
         "I" => "Partitioned index",
         "S" if unlogged => "Unlogged sequence",
         "S" => "Sequence",
-        _ => return Err(CliError::from(PgError::unimplemented("CLI-09", "\\d for this relation kind"))),
+        "t" => "TOAST table",
+        _ => return Err(CliError::data(format!("unknown relation kind \"{}\"", relation.kind))),
     };
     let title = format!("{word} {}", quoted(&format!("{}.{}", cell(row, 1), cell(row, 2))));
     let oid = relation.oid.as_str();

@@ -689,7 +689,7 @@ fn elements(a: &Array) -> Result<Vec<&str>> {
 }
 
 /// The two operands of an operator whose arguments are written in either order.
-fn operands<'a>(args: &'a [Datum], swapped: bool) -> Result<(&'a Datum, &'a Datum)> {
+fn operands(args: &[Datum], swapped: bool) -> Result<(&Datum, &Datum)> {
     let (a, b) = (arg(args, 0)?, arg(args, 1)?);
     Ok(if swapped { (b, a) } else { (a, b) })
 }
@@ -699,7 +699,7 @@ fn str_of(d: &Datum) -> Result<&str> {
 }
 
 /// The first path among `paths` that satisfies `test`.
-fn find<'a>(paths: &'a Datum, mut test: impl FnMut(&str) -> bool) -> Result<Option<&'a str>> {
+fn find(paths: &Datum, mut test: impl FnMut(&str) -> bool) -> Result<Option<&str>> {
     let paths = paths.as_array().ok_or_else(|| PgError::internal("ltree function argument is not an array"))?;
     Ok(elements(paths)?.into_iter().find(|p| test(p)))
 }

@@ -97,13 +97,12 @@ fn apply_step(plan: &CastPlan, step: &CastStep, value: Datum, ctx: &FuncCtx) -> 
                 // A binary-coercible array takes the target's element type (PG ExecEvalArrayCoerce):
                 // comparisons and concatenation look at the one the value carries.
                 Datum::Array(mut array) => {
-                    if let Some(elem) = crate::registry::element_type_of(ctx.env, target) {
-                        if array.elem != elem {
+                    if let Some(elem) = crate::registry::element_type_of(ctx.env, target)
+                        && array.elem != elem {
                             array.elem = elem;
                             let items = std::mem::take(&mut array.items);
                             array.items = items.into_iter().map(|item| relabel_variant(elem, item)).collect();
                         }
-                    }
                     Datum::Array(array)
                 }
                 other => relabel_variant(target, other),
@@ -119,11 +118,10 @@ fn apply_step(plan: &CastPlan, step: &CastStep, value: Datum, ctx: &FuncCtx) -> 
         CastStep::ViaIo { from, to } => {
             let text = io::output(&ctx.io_ctx(), *from, &value)?;
             let out = io::input(&ctx.io_ctx(), *to, &text)?;
-            if let Datum::TsQuery(q) = &out {
-                if let Some(n) = crate::tsearch::input_notice(q, &text) {
+            if let Datum::TsQuery(q) = &out
+                && let Some(n) = crate::tsearch::input_notice(q, &text) {
                     ctx.session.notice(n);
                 }
-            }
             Ok(out)
         }
         CastStep::ArrayCoerce { elem_plan } => apply_array(elem_plan, value, ctx),
@@ -185,6 +183,14 @@ fn apply_array(elem_plan: &CastPlan, value: Datum, ctx: &FuncCtx) -> Result<Datu
 
 /// `RecordCoerce` step: field-wise coercion of a composite (or anonymous record) value.
 fn apply_record(plan: &CastPlan, to: TypeId, value: Datum, ctx: &FuncCtx) -> Result<Datum> {
+    let stamp_oid = if to.oid == oids::RECORD {
+        match &value {
+            Datum::Record(values) => crate::record_version::own_type(plan.from.oid, values),
+            _ => to.oid,
+        }
+    } else {
+        to.oid
+    };
     let mut out = Vec::new();
     for field in record_field_casts(plan, to, value, ctx)? {
         out.push(match field {
@@ -192,7 +198,7 @@ fn apply_record(plan: &CastPlan, to: TypeId, value: Datum, ctx: &FuncCtx) -> Res
             None => Datum::Null,
         });
     }
-    Ok(Datum::Record(crate::record_version::stamped(ctx.env, to.oid, out)))
+    Ok(Datum::Record(crate::record_version::stamped(ctx.env, stamp_oid, out)))
 }
 
 /// The cast and source value of each attribute a `RecordCoerce { to }` step produces.
@@ -209,8 +215,36 @@ pub fn record_field_casts(
     let from = crate::record_version::own_type(plan.from.oid, &values);
     let values = crate::record_version::readable(ctx.env, ctx.io.composite_mismatch, from, &values)?.into_owned();
     if to.oid == oids::RECORD {
-        // Datum::Record does not retain a tuple descriptor for an anonymous result.
-        return Err(PgError::unimplemented("TYP-53", "coercion to anonymous record without a tuple descriptor"));
+        if let Some(fields) = ctx.env.composite_fields(from) {
+            if values.len() != fields.len() {
+                return Err(PgError::corruption(format!(
+                    "record value has {} fields but type {} has {} attributes",
+                    values.len(),
+                    from,
+                    fields.len()
+                )));
+            }
+            return Ok(fields
+                .iter()
+                .zip(values)
+                .map(|(f, v)| {
+                    if f.dropped {
+                        None
+                    } else {
+                        Some((
+                            CastPlan {
+                                from: f.type_id,
+                                to: f.type_id,
+                                context: plan.context,
+                                steps: vec![CastStep::Relabel],
+                            },
+                            v,
+                        ))
+                    }
+                })
+                .collect());
+        }
+        return Err(PgError::internal(format!("composite fields unknown for type {from}")));
     }
     let to_fields = ctx.env.composite_fields(to.oid).ok_or_else(|| {
         PgError::internal(format!("composite fields unknown for type {}", to.oid))
@@ -430,5 +464,100 @@ mod tests {
         assert_eq!(relabel_variant(oids::INT4, Datum::Float4(1.0)), Datum::Int4(0x3f80_0000));
         assert_eq!(relabel_variant(oids::FLOAT8, Datum::Int8(0x3ff0_0000_0000_0000)), Datum::Float8(1.0));
         assert_eq!(relabel_variant(oids::INT8, Datum::Float8(1.0)), Datum::Int8(0x3ff0_0000_0000_0000));
+    }
+
+    #[test]
+    fn named_composite_to_record_preserves_stamped_shape() {
+        use crate::context::{RowTypeVersion, TypeEnv};
+        use crate::registry::TypeInfo;
+        use std::borrow::Cow;
+        use std::sync::Arc;
+
+        const COMP_OID: Oid = 20001;
+        struct Env {
+            fields: Arc<[CompositeField]>,
+            version: u64,
+        }
+        impl TypeEnv for Env {
+            fn type_info(&self, oid: Oid) -> Option<TypeInfo> {
+                if oid == COMP_OID {
+                    return Some(TypeInfo {
+                        oid,
+                        name: Cow::Borrowed("pair"),
+                        namespace: oids::PUBLIC_NAMESPACE,
+                        len: -1,
+                        byval: false,
+                        typtype: b'c',
+                        category: b'C',
+                        preferred: false,
+                        delim: b',',
+                        relid: 0,
+                        elem: 0,
+                        array: 0,
+                        input: "record_in",
+                        output: "record_out",
+                        receive: "record_recv",
+                        send: "record_send",
+                        align: b'd',
+                        storage: b'x',
+                        basetype: 0,
+                        typmod: -1,
+                        ndims: 0,
+                        collation: 0,
+                    });
+                }
+                builtin_env().type_info(oid)
+            }
+            fn type_by_name(&self, schema: Option<&str>, typname: &str) -> Option<Oid> {
+                if typname == "pair" && (schema.is_none() || schema == Some("public")) {
+                    Some(COMP_OID)
+                } else {
+                    builtin_env().type_by_name(schema, typname)
+                }
+            }
+            fn composite_fields(&self, oid: Oid) -> Option<Arc<[CompositeField]>> {
+                (oid == COMP_OID).then(|| self.fields.clone())
+            }
+            fn row_version(&self, oid: Oid, _upto: usize) -> Option<RowTypeVersion> {
+                (oid == COMP_OID).then_some(RowTypeVersion { natts: self.fields.len(), version: self.version })
+            }
+        }
+
+        let env = Env {
+            fields: vec![
+                CompositeField { name: "a".into(), type_id: TypeId::INT4, dropped: false, collation: 0 },
+                CompositeField { name: "gone".into(), type_id: TypeId::TEXT, dropped: true, collation: 0 },
+                CompositeField { name: "b".into(), type_id: TypeId::TEXT, dropped: false, collation: 0 },
+            ]
+            .into(),
+            version: 7,
+        };
+        let cfg = IoConfig::default();
+        let session = TestSession::default();
+        let ctx = FuncCtx {
+            env: &env,
+            io: &cfg,
+            session: &session,
+            arg_types: &[],
+            result_type: TypeId::RECORD,
+            collation: 0,
+        };
+        let plan = CastPlan {
+            from: TypeId::of(COMP_OID),
+            to: TypeId::RECORD,
+            context: CastContext::Implicit,
+            steps: vec![CastStep::RecordCoerce { to: TypeId::RECORD }],
+        };
+        let input = Datum::Record(crate::record_version::stamped(
+            &env,
+            COMP_OID,
+            vec![Datum::Int4(42), Datum::text("ignored"), Datum::text("hi")],
+        ));
+        let out = apply_cast(&plan, input, &ctx).expect("named composite -> record");
+        let Datum::Record(rec) = out else { panic!("expected Record") };
+        let stamp = rec.stamp().expect("stamp must be preserved");
+        assert_eq!(stamp.type_oid(), COMP_OID);
+        assert_eq!(stamp.version, 7);
+        assert_eq!(&rec[..], &[Datum::Int4(42), Datum::Null, Datum::text("hi")]);
     }
 }

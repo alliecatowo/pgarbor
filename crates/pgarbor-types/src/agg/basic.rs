@@ -24,11 +24,11 @@
 //!   tid), compared with `compare::cmp_datums`.
 //!   Result type = input type (bpchar keeps padding).
 //! - `bool_and`/`every`, `bool_or`; `bit_and`/`bit_or`/`bit_xor` over int2/int4/int8 (and bit, unsupported).
-//! - `any_value(anyelement)`: first non-NULL value.
-//! All of them except count(*) ignore NULL inputs; with no non-NULL input the result is NULL (count → 0).
-//! `retract` (moving aggregates) should be implemented where PG defines an inverse transition
-//! (`aggminvtransfn`): count, sum/avg of int2/int4/int8/numeric/interval, bool_and/bool_or (via counts).
-//! Floats (`float8pl`, `float8_accum`), min/max and bit ops have none: return `Ok(false)`.
+//! - `any_value(anyelement)`: first non-NULL value. All of them except count(*) ignore NULL inputs;
+//!   with no non-NULL input the result is NULL (count → 0).
+//!   `retract` (moving aggregates) should be implemented where PG defines an inverse transition
+//!   (`aggminvtransfn`): count, sum/avg of int2/int4/int8/numeric/interval, bool_and/bool_or (via counts).
+//!   Floats (`float8pl`, `float8_accum`), min/max and bit ops have none: return `Ok(false)`.
 //!
 //! Implementation notes:
 //! - Ties in min/max keep PG's transition semantics: `max` keeps the state only when it is strictly

@@ -833,13 +833,20 @@ impl PlanStream {
     }
 
     fn fetch_with(&mut self, cx: &mut ExecContext, max_rows: Option<usize>, fire: bool) -> Result<Vec<Row>> {
-        self.run(cx, fire, |stream, cx| stream.fetch_rows(cx, max_rows))
+        let out = self.run(cx, fire, |stream, cx| stream.fetch_rows(cx, max_rows));
+        let Some(mask) = cx.masking().cloned() else { return out };
+        match out {
+            Ok(mut rows) => { crate::execute::apply_result_masking(&mask, &self.desc, &mut rows, cx)?; Ok(rows) }
+            Err(e) => {
+                if !self.partial.is_empty() && crate::execute::apply_result_masking(&mask, &self.desc, &mut self.partial, cx).is_err() { self.partial.clear(); }
+                Err(e)
+            }
+        }
     }
 
-    /// Go back over up to `max_rows` rows (`None` = all) and return them in that order, for a stream that
-    /// [`Self::read_both_ways`] has prepared. Fewer rows mean that it stands before the first.
+    /// Go back over up to `max_rows` rows (`None` = all) in reverse order ([`Self::read_both_ways`]).
     pub(crate) fn fetch_back(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
-        self.run(cx, true, |stream, cx| {
+        let mut rows = self.run(cx, true, |stream, cx| {
             stream.done = false;
             let mut ex = Executor::new(&mut stream.rt, cx);
             let mut out = Vec::new();
@@ -848,35 +855,27 @@ impl PlanStream {
                 out.push(row);
             }
             Ok(out)
-        })
+        })?;
+        if let Some(mask) = cx.masking().cloned() { crate::execute::apply_result_masking(&mask, &self.desc, &mut rows, cx)?; }
+        Ok(rows)
     }
 
     /// Start over (PG `ExecutorRewind`), for a stream that [`Self::read_both_ways`] has prepared.
     pub(crate) fn rewind(&mut self, cx: &mut ExecContext) -> Result<()> {
-        self.run(cx, true, |stream, cx| {
-            stream.done = false;
-            stream.root.rescan(&mut Executor::new(&mut stream.rt, cx), &[]).map(|()| Vec::new())
-        })
-        .map(drop)
+        self.run(cx, true, |stream, cx| { stream.done = false; stream.root.rescan(&mut Executor::new(&mut stream.rt, cx), &[]).map(|()| Vec::new()) }).map(drop)
     }
 
-    /// Before the first fetch: the stream will go back, too. A plan that cannot has its rows kept as they were
-    /// first read, as PG puts a `Material` node on top of it.
+    /// Before the first fetch: materialize if needed so the stream can also read backwards.
     pub(crate) fn read_both_ways(&mut self) {
         self.both_ways = true;
         if !self.root.read_both_ways() {
-            let nothing = Completed { rows: Vec::new().into_iter(), affected: None };
-            let plan = std::mem::replace(&mut self.root, Box::new(nothing));
+            let plan = std::mem::replace(&mut self.root, Box::new(Completed { rows: Vec::new().into_iter(), affected: None }));
             self.root = crate::node_basic::materialize(plan, true, None);
         }
     }
 
     /// The table rows behind the row returned last ([`RowSource::positions`]).
-    pub(crate) fn position(&self) -> Vec<RowPosition> {
-        let mut now = Vec::new();
-        self.root.positions(&mut now);
-        now
-    }
+    pub(crate) fn position(&self) -> Vec<RowPosition> { let mut now = Vec::new(); self.root.positions(&mut now); now }
 
     /// Run `step` as part of this query: under its own view, rights and event queue.
     fn run(

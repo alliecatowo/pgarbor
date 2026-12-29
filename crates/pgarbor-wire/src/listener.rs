@@ -154,10 +154,11 @@ impl BranchPortAllocator {
     /// otherwise selects and records the lowest free port in `[start, end]`.
     pub fn allocate_and_bind(&self, branch_id: &str, host: &str) -> Result<(TcpListener, SocketAddr)> {
         let mut map = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(&port) = map.get(branch_id) {
-            if port >= self.start && port <= self.end {
-                return Self::bind_tcp(host, port);
-            }
+        if let Some(&port) = map.get(branch_id)
+            && port >= self.start
+            && port <= self.end
+        {
+            return Self::bind_tcp(host, port);
         }
         let used: BTreeSet<u16> = map.values().copied().collect();
         for port in self.start..=self.end {
@@ -190,6 +191,7 @@ pub fn bind_all(cfg: &ServerConfig) -> Result<Vec<BoundListener>> {
     cfg.validate()?;
     let mut bound = Vec::with_capacity(cfg.listen.len());
     let mut first_tcp_port = None;
+    let mut bound_first_port_hosts = BTreeSet::new();
     // Resolve TCP ports before binding Unix sockets, then restore configuration order.
     let (tcp, unix): (Vec<_>, Vec<_>) = cfg.listen.iter().enumerate()
         .partition(|(_, spec)| matches!(spec, ListenAddr::Tcp { .. }));
@@ -198,17 +200,15 @@ pub fn bind_all(cfg: &ServerConfig) -> Result<Vec<BoundListener>> {
             ListenAddr::Tcp { host, port } => {
                 let bind_host = if host.eq_ignore_ascii_case("localhost") { "127.0.0.1" } else { host.as_str() };
                 let bind_host = bind_host.trim_start_matches('[').trim_end_matches(']');
-                TcpListener::bind((bind_host, *port)).and_then(|listener| {
-                    let addr = listener.local_addr()?;
-                    listener.set_nonblocking(true)?;
-                    Ok(BoundListener { tcp: Some((listener, addr)), #[cfg(unix)] unix: None, spec: spec.clone() })
-                }).map_err(|e| {
-                    let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
-                        format!("could not bind {host}:{port}: address in use")
-                    } else {
-                        format!("could not bind {host}:{port}: {e}")
-                    };
-                    PgError::new(SqlState::IO_ERROR, msg)
+                let bind_port = match (*port, first_tcp_port) {
+                    (0, Some(p)) if !bound_first_port_hosts.contains(bind_host) => p,
+                    (p, _) => p,
+                };
+                BranchPortAllocator::bind_tcp(host, bind_port).map(|(listener, addr)| {
+                    if first_tcp_port.is_none() || first_tcp_port == Some(addr.port()) {
+                        bound_first_port_hosts.insert(bind_host.to_owned());
+                    }
+                    BoundListener { tcp: Some((listener, addr)), #[cfg(unix)] unix: None, spec: spec.clone() }
                 })
             }
             ListenAddr::Unix { dir, port } => bind_unix(dir, if *port == 0 {
@@ -470,7 +470,7 @@ mod tests {
         let (l1, a1) = alloc.allocate_and_bind("branch-a", "127.0.0.1").expect("bind a");
         assert_eq!(a1.port(), p);
         assert_eq!(alloc.port_for("branch-a"), Some(p));
-        let err = alloc.allocate_and_bind("branch-b", "127.0.0.1").err().expect("exhausted");
+        let err = alloc.allocate_and_bind("branch-b", "127.0.0.1").expect_err("exhausted");
         assert_eq!(err.sqlstate.code(), "53400");
         drop(l1);
         let (_l2, a2) = alloc.allocate_and_bind("branch-a", "127.0.0.1").expect("rebind a");

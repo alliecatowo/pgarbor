@@ -73,10 +73,15 @@ def _strip_rust_line_comment(line: str) -> str:
     return line
 
 
-def _check_escaping_includes(repo_root: Path, rust_files: list[str]) -> list[str]:
+def _check_escaping_includes(
+    repo_root: Path,
+    rust_files: list[str],
+    *,
+    rs_cache: dict[str, tuple[str, str, str, str]] | None = None,
+) -> list[str]:
     violations: list[str] = []
     for rel in rust_files:
-        text = _read_text(repo_root / rel)
+        text = rs_cache[rel][0] if rs_cache and rel in rs_cache else _read_text(repo_root / rel)
         for m in INCLUDE_MACRO_RE.finditer(text):
             arg = m.group(1)
             if "../../../" in arg:
@@ -85,7 +90,12 @@ def _check_escaping_includes(repo_root: Path, rust_files: list[str]) -> list[str
     return violations
 
 
-def _check_claude_session_links(repo_root: Path, all_files: list[str]) -> list[str]:
+def _check_claude_session_links(
+    repo_root: Path,
+    all_files: list[str],
+    *,
+    rs_cache: dict[str, tuple[str, str, str, str]] | None = None,
+) -> list[str]:
     violations: list[str] = []
     for rel in all_files:
         if rel.startswith("docs/audits/"):
@@ -99,7 +109,7 @@ def _check_claude_session_links(repo_root: Path, all_files: list[str]) -> list[s
             ".swift", ".java", ".rb", ".php", ".cs", ".csproj", ".gemspec",
         } and Path(rel).name not in {"Makefile", "Dockerfile", "AGENTS.md", "README"}:
             continue
-        text = _read_text(repo_root / rel)
+        text = rs_cache[rel][0] if rs_cache and rel in rs_cache else _read_text(repo_root / rel)
         for idx, line in enumerate(text.splitlines(), 1):
             if CLAUDE_SESSION_LINK_RE.search(line):
                 violations.append(f"{rel}:{idx}: claude.ai session link forbidden")
@@ -468,16 +478,96 @@ def _prev_non_ws_two(clean: str, idx: int) -> str:
     return ""
 
 
-def _strip_cfg_test_blocks(text: str) -> str:
+def _prev_is_macro_bang(clean: str, idx: int) -> bool:
+    j = idx - 1
+    while j >= 0 and clean[j].isspace():
+        j -= 1
+    if j < 0 or clean[j] != "!":
+        return False
+    k = j - 1
+    while k >= 0 and clean[k].isspace():
+        k -= 1
+    return k >= 0 and (clean[k].isalnum() or clean[k] == "_")
+
+
+def _consume_control_flow_block(clean: str, scan: int, kw: str) -> int:
+    """Consume a control-flow statement (`if`/`else`/`while`/`for`/`loop`/`match`), including `else if` chains."""
+    n = len(clean)
+    idx = scan
+    allow_else = kw in ("if", "else")
+    if kw == "else":
+        after_else = _skip_ws(clean, scan + len("else"))
+        im = IDENT_RE.match(clean, after_else)
+        if im and im.group(0) == "if":
+            idx = im.end()
+        else:
+            idx = after_else
+            allow_else = False
+    elif kw == "if":
+        idx = scan + len("if")
+    while True:
+        paren = 0
+        bracket = 0
+        brace = 0
+        end = n
+        while idx < n:
+            ch = clean[idx]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren = max(0, paren - 1)
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket = max(0, bracket - 1)
+            elif ch == "{":
+                if paren == 0 and bracket == 0 and brace == 0:
+                    end = _consume_balanced_braces(clean, idx)
+                    break
+                brace += 1
+            elif ch == "}":
+                if paren == 0 and bracket == 0 and brace == 0:
+                    return idx
+                brace = max(0, brace - 1)
+            elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+                return idx + 1
+            idx += 1
+        if allow_else:
+            tail = _skip_ws(clean, end)
+            em = IDENT_RE.match(clean, tail)
+            if em and em.group(0) == "else":
+                after_else = _skip_ws(clean, em.end())
+                im = IDENT_RE.match(clean, after_else)
+                if im and im.group(0) == "if":
+                    idx = im.end()
+                else:
+                    idx = after_else
+                    allow_else = False
+                continue
+        return end
+
+
+def _strip_cfg_test_blocks(
+    text: str,
+    *,
+    clean: str | None = None,
+    return_clean: bool = False,
+) -> str | tuple[str, str]:
     """Blank out test-only `#[cfg(...)]` items/fields/variants using a Rust-aware depth tracker."""
     if "cfg" not in text:
+        if return_clean:
+            return text, (clean if clean is not None else _strip_rust_non_code(text))
         return text
-    clean = _strip_rust_non_code(text)
+    if clean is None:
+        clean = _strip_rust_non_code(text)
     if not CFG_ATTR_START_RE.search(clean):
-        return text
+        return (text, clean) if return_clean else text
     out = list(text)
+    clean_out = list(clean) if return_clean else None
+    changed = False
     n = len(clean)
     pos = 0
+    control_keywords = {"if", "else", "while", "for", "loop", "match"}
     item_keywords = {"mod", "fn", "impl", "trait", "struct", "enum", "union", "extern", "macro_rules"}
     stmt_keywords = {"const", "static", "let"}
     while True:
@@ -561,6 +651,14 @@ def _strip_cfg_test_blocks(text: str) -> str:
                 break
             break
 
+        # Optional loop/block label: `'label: loop { ... }` or `'label: { ... }`.
+        if scan < n and clean[scan] == "'":
+            lm = IDENT_RE.match(clean, scan + 1)
+            if lm:
+                colon = _skip_ws(clean, lm.end())
+                if colon < n and clean[colon] == ":":
+                    scan = _skip_ws(clean, colon + 1)
+
         kw_match = IDENT_RE.match(clean, scan)
         kw = kw_match.group(0) if kw_match else ""
         paren = 0
@@ -571,6 +669,8 @@ def _strip_cfg_test_blocks(text: str) -> str:
         if scan < n and clean[scan] == "{":
             # Standalone block: `#[cfg(test)] { ... }`
             end = _consume_balanced_braces(clean, scan)
+        elif kw in control_keywords:
+            end = _consume_control_flow_block(clean, scan, kw)
         elif kw in stmt_keywords:
             # `const`, `static`, `let`: consume through top-level `;` (handles brace-initialized consts).
             idx = scan
@@ -596,7 +696,8 @@ def _strip_cfg_test_blocks(text: str) -> str:
                     break
                 idx += 1
         elif kw in item_keywords:
-            # Block/declaration item: stop after matching `{ ... }` or `;`.
+            # Block/declaration item: stop after matching `{ ... }` or `;` (tracking `<...>` for const generics).
+            angle = 0
             idx = scan
             while idx < n:
                 ch = clean[idx]
@@ -608,22 +709,27 @@ def _strip_cfg_test_blocks(text: str) -> str:
                     bracket += 1
                 elif ch == "]":
                     bracket = max(0, bracket - 1)
+                elif ch == "<" and paren == 0 and bracket == 0 and brace == 0:
+                    angle += 1
+                elif ch == ">" and paren == 0 and bracket == 0 and brace == 0 and angle > 0:
+                    if idx == 0 or clean[idx - 1] not in ("-", "="):
+                        angle -= 1
                 elif ch == "{":
-                    if paren == 0 and bracket == 0 and brace == 0:
+                    if paren == 0 and bracket == 0 and brace == 0 and angle == 0:
                         end = _consume_balanced_braces(clean, idx)
                         break
                     brace += 1
                 elif ch == "}":
-                    if paren == 0 and bracket == 0 and brace == 0:
+                    if paren == 0 and bracket == 0 and brace == 0 and angle == 0:
                         end = idx
                         break
                     brace = max(0, brace - 1)
-                elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+                elif ch == ";" and paren == 0 and bracket == 0 and brace == 0 and angle == 0:
                     end = idx + 1
                     break
                 idx += 1
         else:
-            # Field, initializer entry, enum variant, match arm, param, `use`, `type`, or expr.
+            # Field, initializer entry, enum variant, match arm, braced macro, param, `use`, `type`, or expr.
             idx = scan
             while idx < n:
                 ch = clean[idx]
@@ -644,10 +750,14 @@ def _strip_cfg_test_blocks(text: str) -> str:
                 elif ch == "{":
                     if paren == 0 and bracket == 0 and brace == 0:
                         is_match_arm = _prev_non_ws_two(clean, idx) == "=>"
+                        is_macro_brace = _prev_is_macro_bang(clean, idx)
                         after_brace = _consume_balanced_braces(clean, idx)
-                        if is_match_arm:
+                        if is_match_arm or is_macro_brace:
                             tail = _skip_ws(clean, after_brace)
-                            end = tail + 1 if tail < n and clean[tail] == "," else after_brace
+                            if is_match_arm:
+                                end = tail + 1 if tail < n and clean[tail] == "," else after_brace
+                            else:
+                                end = tail + 1 if tail < n and clean[tail] in (",", ";") else after_brace
                             break
                         idx = after_brace
                         continue
@@ -668,8 +778,16 @@ def _strip_cfg_test_blocks(text: str) -> str:
         for k in range(start, end):
             if out[k] != "\n":
                 out[k] = " "
+                if clean_out is not None:
+                    clean_out[k] = " "
+        changed = True
         pos = end
-    return "".join(out)
+    if not changed:
+        return (text, clean) if return_clean else text
+    res = "".join(out)
+    if clean_out is not None:
+        return res, "".join(clean_out)
+    return res
 
 
 def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int] | None:
@@ -690,14 +808,22 @@ def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int] | None
     return text[open_idx + 1:p - 1], p
 
 
-def _collect_large_functions(repo_root: Path, rust_files: list[str]) -> dict[str, int]:
+def _collect_large_functions(
+    repo_root: Path,
+    rust_files: list[str],
+    *,
+    rs_cache: dict[str, tuple[str, str, str, str]] | None = None,
+) -> dict[str, int]:
     """Collect non-test Rust functions >= LARGE_FN_LOC_LIMIT lines (disambiguating duplicates stably)."""
     large: dict[str, int] = {}
     for rel in rust_files:
         if _is_test_file(rel):
             continue
-        raw = _strip_cfg_test_blocks(_read_text(repo_root / rel))
-        clean = _strip_rust_non_code(raw)
+        if rs_cache and rel in rs_cache:
+            clean = rs_cache[rel][3]
+        else:
+            raw = _strip_cfg_test_blocks(_read_text(repo_root / rel))
+            clean = _strip_rust_non_code(raw)
         n = len(clean)
         found: list[tuple[str, int, int]] = []
         for m in RUST_FN_DEF_RE.finditer(clean):
@@ -780,8 +906,14 @@ def _extract_allow_lints_from_body(body: str) -> list[str]:
     return lints
 
 
-def _collect_allow_attrs_by_lint_text(text: str, counts: dict[str, int]) -> None:
-    clean = _strip_rust_non_code(text)
+def _collect_allow_attrs_by_lint_text(
+    text: str,
+    counts: dict[str, int],
+    *,
+    clean: str | None = None,
+) -> None:
+    if clean is None:
+        clean = _strip_rust_non_code(text)
     n = len(clean)
     pos = 0
     while True:
@@ -820,34 +952,54 @@ def _collect_allow_attrs_by_lint_text(text: str, counts: dict[str, int]) -> None
                 apos = parsed[1]
 
 
-def _collect_allow_attrs_by_lint(repo_root: Path, rust_files: list[str]) -> dict[str, int]:
+def _collect_allow_attrs_by_lint(
+    repo_root: Path,
+    rust_files: list[str],
+    *,
+    rs_cache: dict[str, tuple[str, str, str, str]] | None = None,
+) -> dict[str, int]:
     """Count `#[allow(...)]`, `#![allow(...)]`, and `#[cfg_attr(..., allow(...))]` per lint name."""
     counts: dict[str, int] = {}
     for rel in rust_files:
-        _collect_allow_attrs_by_lint_text(_read_text(repo_root / rel), counts)
+        if rs_cache and rel in rs_cache:
+            raw, clean_all, _, _ = rs_cache[rel]
+            _collect_allow_attrs_by_lint_text(raw, counts, clean=clean_all)
+        else:
+            _collect_allow_attrs_by_lint_text(_read_text(repo_root / rel), counts)
     return dict(sorted(counts.items()))
 
 
-def _collect_guc_wiring(repo_root: Path, rust_files: list[str]) -> dict[str, int]:
+def _collect_guc_wiring(
+    repo_root: Path,
+    rust_files: list[str],
+    *,
+    rs_cache: dict[str, tuple[str, str, str, str]] | None = None,
+) -> dict[str, int]:
     """Report wired vs unwired `GUC_DEFS` entries (exact quoted literal in non-test Rust)."""
     table_path = repo_root / "crates/pgarbor/src/guc_table.rs"
     if not table_path.is_file():
         return {"total": 0, "wired": 0, "unwired": 0}
-    guc_names = re.findall(r'name:\s*"([^"]+)"', _read_text(table_path))
+    table_text = rs_cache["crates/pgarbor/src/guc_table.rs"][0] if rs_cache and "crates/pgarbor/src/guc_table.rs" in rs_cache else _read_text(table_path)
+    guc_names = re.findall(r'name:\s*"([^"]+)"', table_text)
     skip_files = {"crates/pgarbor/src/guc_table.rs", "crates/pgarbor-types/src/guc_flags.rs"}
     quoted_lower: set[str] = set()
     quoted_re = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"')
     for rel in rust_files:
         if rel in skip_files or _is_test_file(rel):
             continue
-        text = _strip_cfg_test_blocks(_read_text(repo_root / rel))
+        text = rs_cache[rel][2] if rs_cache and rel in rs_cache else _strip_cfg_test_blocks(_read_text(repo_root / rel))
         for tok in quoted_re.findall(text):
             quoted_lower.add(tok.lower())
     wired = sum(1 for name in guc_names if name.lower() in quoted_lower)
     return {"total": len(guc_names), "wired": wired, "unwired": len(guc_names) - wired}
 
 
-def _collect_unchecked_abs(repo_root: Path, rust_files: list[str]) -> list[str]:
+def _collect_unchecked_abs(
+    repo_root: Path,
+    rust_files: list[str],
+    *,
+    rs_cache: dict[str, tuple[str, str, str, str]] | None = None,
+) -> list[str]:
     """Collect non-test `.abs()` calls that are not clearly floating-point math.
 
     Float math (e.g., `f32`/`f64`/decimal literals on the line, trig/sqrt calls,
@@ -859,8 +1011,11 @@ def _collect_unchecked_abs(repo_root: Path, rust_files: list[str]) -> list[str]:
     for rel in rust_files:
         if _is_test_file(rel):
             continue
-        raw = _strip_cfg_test_blocks(_read_text(repo_root / rel))
-        clean = _strip_rust_non_code(raw)
+        if rs_cache and rel in rs_cache:
+            raw, clean = rs_cache[rel][2], rs_cache[rel][3]
+        else:
+            raw = _strip_cfg_test_blocks(_read_text(repo_root / rel))
+            clean = _strip_rust_non_code(raw)
         for idx, (raw_line, clean_line) in enumerate(zip(raw.splitlines(), clean.splitlines()), 1):
             if not ABS_CALL_RE.search(clean_line):
                 continue
@@ -878,9 +1033,15 @@ def collect_metrics(repo_root: Path) -> dict[str, Any]:
     large_files: dict[str, int] = {}
     unsafe_count = 0
     unimplemented_count = 0
+    # Cache (raw, clean_all, stripped_cfg, clean_stripped) once per .rs file.
+    rs_cache: dict[str, tuple[str, str, str, str]] = {}
 
     for rel in rust_files:
         text = _read_text(repo_root / rel)
+        clean_all = _strip_rust_non_code(text)
+        stripped_cfg, clean_stripped = _strip_cfg_test_blocks(text, clean=clean_all, return_clean=True)
+        rs_cache[rel] = (text, clean_all, stripped_cfg, clean_stripped)
+
         loc = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
         if loc > NEW_FILE_LOC_LIMIT:
             large_files[rel] = loc
@@ -890,25 +1051,25 @@ def collect_metrics(repo_root: Path) -> dict[str, Any]:
             unsafe_count += len(UNSAFE_SITE_RE.findall(code))
             unimplemented_count += len(UNIMPL_SITE_RE.findall(code))
 
-    parser_path = repo_root / "crates/pgarbor-sql/src/parser.rs"
-    parser_text = _read_text(parser_path) if parser_path.is_file() else ""
+    parser_rel = "crates/pgarbor-sql/src/parser.rs"
+    parser_text = rs_cache[parser_rel][0] if parser_rel in rs_cache else ""
     parser_loc = parser_text.count("\n") + (1 if parser_text and not parser_text.endswith("\n") else 0)
     parser_nul_markers = sum(
-        len(PARSER_NUL_RE.findall(_strip_rust_comments_keep_strings(_strip_cfg_test_blocks(_read_text(repo_root / rel)))))
+        len(PARSER_NUL_RE.findall(_strip_rust_comments_keep_strings(rs_cache[rel][2])))
         for rel in rust_files
         if rel.startswith("crates/pgarbor-sql/src/parser") and rel.endswith(".rs") and not _is_test_file(rel)
     )
 
-    large_functions = _collect_large_functions(repo_root, rust_files)
-    allow_attrs_by_lint = _collect_allow_attrs_by_lint(repo_root, rust_files)
+    large_functions = _collect_large_functions(repo_root, rust_files, rs_cache=rs_cache)
+    allow_attrs_by_lint = _collect_allow_attrs_by_lint(repo_root, rust_files, rs_cache=rs_cache)
     allow_count = sum(allow_attrs_by_lint.values())
-    guc_wiring = _collect_guc_wiring(repo_root, rust_files)
-    unchecked_abs = _collect_unchecked_abs(repo_root, rust_files)
+    guc_wiring = _collect_guc_wiring(repo_root, rust_files, rs_cache=rs_cache)
+    unchecked_abs = _collect_unchecked_abs(repo_root, rust_files, rs_cache=rs_cache)
     contrib_overlap = _check_contrib_controls_overlap(repo_root)
     versions = _check_packaging_versions(repo_root)
     ffi_sync = _check_ffi_header_sync(repo_root)
-    escaping_includes = _check_escaping_includes(repo_root, rust_files)
-    claude_links = _check_claude_session_links(repo_root, all_files)
+    escaping_includes = _check_escaping_includes(repo_root, rust_files, rs_cache=rs_cache)
+    claude_links = _check_claude_session_links(repo_root, all_files, rs_cache=rs_cache)
 
     return {
         "hard": {
@@ -1254,6 +1415,77 @@ def _self_test() -> int:
         "const C: char = char::from(0);\n"
     )
     assert len(PARSER_NUL_RE.findall(_strip_rust_comments_keep_strings(_strip_cfg_test_blocks(nul_sample)))) == 3
+
+    # Control-flow #[cfg(test)] blocks (including else-if chains, loops, match) preserve following prod statements.
+    cf_rs = (
+        "fn probe(cond: bool, opt: Option<i32>) -> i32 {\n"
+        "    #[cfg(test)]\n"
+        "    if let Some(plan) = opt {\n"
+        "        return plan;\n"
+        "    }\n"
+        "    fill_prod();\n"
+        "    #[cfg(test)]\n"
+        "    if cond {\n"
+        "        test_a();\n"
+        "    } else if !cond {\n"
+        "        test_b();\n"
+        "    } else {\n"
+        "        test_c();\n"
+        "    }\n"
+        "    keep_after_if_chain();\n"
+        "    #[cfg(test)]\n"
+        "    while cond { test_while(); }\n"
+        "    keep_after_while();\n"
+        "    #[cfg(test)]\n"
+        "    for _x in 0..1 { test_for(); }\n"
+        "    keep_after_for();\n"
+        "    #[cfg(test)]\n"
+        "    'lbl: loop { test_loop(); break 'lbl; }\n"
+        "    keep_after_loop();\n"
+        "    #[cfg(test)]\n"
+        "    match opt { Some(_) => test_m1(), None => test_m2() }\n"
+        "    keep_after_match();\n"
+        "    1\n"
+        "}\n"
+    )
+    cf_stripped = _strip_cfg_test_blocks(cf_rs)
+    for gone in ("return plan", "test_a()", "test_b()", "test_c()", "test_while()", "test_for()", "test_loop()", "test_m1()", "test_m2()"):
+        assert gone not in cf_stripped, f"{gone!r} should be stripped"
+    for kept in ("fill_prod()", "keep_after_if_chain()", "keep_after_while()", "keep_after_for()", "keep_after_loop()", "keep_after_match()"):
+        assert kept in cf_stripped, f"{kept!r} should be preserved"
+    assert cf_stripped.count("{") == cf_stripped.count("}"), cf_stripped
+
+    # Braced macro invocation #[cfg(test)] foo! { ... } preserves following statement.
+    macro_rs = (
+        "fn run() {\n"
+        "    #[cfg(test)]\n"
+        "    helper::trace! { let _ = 1; }\n"
+        "    after_macro_no_semi();\n"
+        "    #[cfg(test)]\n"
+        "    other_macro! { let _ = 2; };\n"
+        "    after_macro_semi();\n"
+        "}\n"
+    )
+    macro_stripped = _strip_cfg_test_blocks(macro_rs)
+    assert "let _ = 1" not in macro_stripped
+    assert "let _ = 2" not in macro_stripped
+    assert "after_macro_no_semi();" in macro_stripped
+    assert "after_macro_semi();" in macro_stripped
+    assert macro_stripped.count("{") == macro_stripped.count("}"), macro_stripped
+
+    # Const-generic `<{ ... }>` blocks in item signatures must not terminate stripping early.
+    const_gen_rs = (
+        "#[cfg(test)]\n"
+        "fn f<T: Trait<Item = fn() -> i32>>() -> Foo<{ 1 }> {\n"
+        "    test_body()\n"
+        "}\n"
+        "pub fn prod_after_const_generic() -> i32 { 7 }\n"
+    )
+    cg_stripped, cg_clean = _strip_cfg_test_blocks(const_gen_rs, return_clean=True)
+    assert "test_body()" not in cg_stripped
+    assert "Foo<{ 1 }>" not in cg_stripped
+    assert "pub fn prod_after_const_generic()" in cg_stripped
+    assert cg_clean == _strip_rust_non_code(cg_stripped)
 
     print("check_code_health self-test: all checks passed.")
     return 0

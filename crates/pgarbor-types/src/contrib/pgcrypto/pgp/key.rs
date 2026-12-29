@@ -223,7 +223,7 @@ impl MontCtx {
         mont_mul(a, b, &self.m, self.m0_inv, out, scratch);
     }
 
-    fn from_mont(&self, a: &[u64], out: &mut [u64], scratch: &mut [u64]) {
+    fn unmont(&self, a: &[u64], out: &mut [u64], scratch: &mut [u64]) {
         mont_mul(a, &self.one, &self.m, self.m0_inv, out, scratch);
     }
 
@@ -275,7 +275,7 @@ fn power(base: &BigUint, exponent: &BigUint, modulus: &BigUint) -> Result<BigUin
     let mut tmp = SecretLimbs(vec![0u64; k]);
     ctx.to_mont(base, modulus, &mut base_mont.0, &mut scratch.0);
     ctx.pow_mont(&base_mont.0, exponent, &mut res_mont.0)?;
-    ctx.from_mont(&res_mont.0, &mut tmp.0, &mut scratch.0);
+    ctx.unmont(&res_mont.0, &mut tmp.0, &mut scratch.0);
     Ok(BigUint::new(
         tmp.0
             .iter()
@@ -394,7 +394,7 @@ fn rsa_decrypt_blinded(
     ctx.mul(&c_mont.0, &r_e_mont.0, &mut c_blind_mont.0, &mut scratch.0);
     ctx.pow_mont(&c_blind_mont.0, d, &mut m_blind_mont.0)?;
     ctx.mul(&m_blind_mont.0, &r_inv_mont.0, &mut m_mont.0, &mut scratch.0);
-    ctx.from_mont(&m_mont.0, &mut out.0, &mut scratch.0);
+    ctx.unmont(&m_mont.0, &mut out.0, &mut scratch.0);
     Ok(out)
 }
 
@@ -453,7 +453,7 @@ fn elgamal_decrypt_blinded(
     ctx.mul(&inv_bb_mont.0, &b_mont.0, &mut inv_b_mont.0, &mut scratch.0);
     ctx.mul(&inv_b_mont.0, &y_s_mont.0, &mut inv_mont.0, &mut scratch.0);
     ctx.mul(&c2_mont.0, &inv_mont.0, &mut m_mont.0, &mut scratch.0);
-    ctx.from_mont(&m_mont.0, &mut out.0, &mut scratch.0);
+    ctx.unmont(&m_mont.0, &mut out.0, &mut scratch.0);
     Ok(out)
 }
 
@@ -1031,16 +1031,14 @@ mod tests {
         let mut trailing_pkt = make_body(&valid_em);
         trailing_pkt.push(0xAA);
 
-        let cases = vec![
-            make_body(&bad_first),
+        let cases = [make_body(&bad_first),
             make_body(&bad_bt),
             make_body(&zero_in_pad),
             make_body(&no_sep),
             make_body(&bad_cksum),
             make_body(&bad_cipher_len),
             make_body(&short_pad),
-            trailing_pkt,
-        ];
+            trailing_pkt];
         let expected_msg = Error::from(Fault::WrongKey).0.message.clone();
         for (idx, body) in cases.iter().enumerate() {
             let mut logs = Vec::new();

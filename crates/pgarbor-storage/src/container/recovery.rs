@@ -24,6 +24,30 @@ pub const COMPACT_TEMP_SUFFIX: &str = ".compact-tmp";
 // CONTRACT
 /// Suffix of the temporary file `ExportBuilder` writes before renaming to the destination.
 pub const EXPORT_TEMP_SUFFIX: &str = ".export-tmp";
+/// Suffix of the temporary file `reidentify_encrypted` writes before renaming over the target.
+pub const REIDENTIFY_TEMP_SUFFIX: &str = ".reidentify-tmp";
+/// Suffix of the temporary file `MicroWal::reset` writes before renaming over `<path>.wal`.
+pub const WAL_TEMP_SUFFIX: &str = ".wal.tmp";
+
+fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid, exclusively borrowed, aligned pointer to one `u8`.
+        unsafe { std::ptr::write_volatile(b, 0); }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+fn open_create_new_private(vfs: &dyn Vfs, path: &Path) -> io::Result<Box<dyn FileIo>> {
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    if let Some(host_path) = vfs.host_path(path) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true).write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW)
+            .open(&host_path)?;
+        return Ok(Box::new(crate::io::OsFile::from_std(file, host_path, true)));
+    }
+    vfs.open(path, OpenMode::CreateNew)
+}
 
 /// Output of initialize/recover: a locked file handle and the adopted superblock.
 #[derive(Debug)]
@@ -219,7 +243,7 @@ pub(crate) fn recover(vfs: &dyn Vfs, path: &Path, opts: &OpenOptions) -> Result<
             }
             truncated_tail_bytes = file_len - committed_len;
         }
-        for suffix in [COMPACT_TEMP_SUFFIX, EXPORT_TEMP_SUFFIX] {
+        for suffix in [COMPACT_TEMP_SUFFIX, EXPORT_TEMP_SUFFIX, REIDENTIFY_TEMP_SUFFIX, WAL_TEMP_SUFFIX] {
             let tmp = sibling_path(path, suffix);
             let present = vfs
                 .exists(&tmp)
@@ -240,6 +264,7 @@ pub(crate) fn recover(vfs: &dyn Vfs, path: &Path, opts: &OpenOptions) -> Result<
             if !vfs.is_current_file(&tmp, temporary.as_ref()).map_err(|e| error::open_failed(&tmp, &e))? {
                 continue;
             }
+            drop(temporary);
             match vfs.remove_file(&tmp) {
                 Ok(()) => removed_temp_files.push(tmp),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -273,6 +298,13 @@ pub(crate) fn recover(vfs: &dyn Vfs, path: &Path, opts: &OpenOptions) -> Result<
 pub fn reidentify(
     vfs: &dyn Vfs, path: &Path, new_uuid: pgarbor_common::DatabaseUuid, sync: SyncMode,
 ) -> Result<Superblock> {
+    let wal_path = crate::wal::wal_path_for(path);
+    if vfs.exists(&wal_path).map_err(|e| error::open_failed(&wal_path, &e))? {
+        return Err(PgError::new(
+            pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("cannot reidentify database file \"{}\" while micro-WAL \"{}\" exists", path.display(), wal_path.display()),
+        ));
+    }
     let file = vfs.open(path, OpenMode::ReadWrite).map_err(|e| error::open_failed(path, &e))?;
     lock(file.as_ref(), path, LockMode::Exclusive)?;
     if !vfs.is_current_file(path, file.as_ref()).map_err(|e| error::open_failed(path, &e))? {
@@ -342,8 +374,11 @@ pub fn reidentify_encrypted(
     let ps = sb.page_size as usize;
     let phys_ps = ps.checked_add(PAGE_BLOCK_OVERHEAD).ok_or_else(|| error::corrupt("encrypted page size overflow"))?;
 
-    let tmp_path = sibling_path(path, ".reidentify-tmp");
-    let tmp_file = vfs.open(&tmp_path, OpenMode::CreateTruncate).map_err(|e| error::open_failed(&tmp_path, &e))?;
+    let tmp_path = sibling_path(path, REIDENTIFY_TEMP_SUFFIX);
+    if vfs.exists(&tmp_path).map_err(|e| error::open_failed(&tmp_path, &e))? {
+        let _ = vfs.remove_file(&tmp_path);
+    }
+    let tmp_file = open_create_new_private(vfs, &tmp_path).map_err(|e| error::open_failed(&tmp_path, &e))?;
     let cleanup = |p: &Path| { let _ = vfs.remove_file(p); };
     let res = (|| -> Result<()> {
         lock(tmp_file.as_ref(), &tmp_path, LockMode::Exclusive)?;
@@ -360,13 +395,15 @@ pub fn reidentify_encrypted(
             decrypt_page_block(old_enc.as_bytes(), old_mac.as_bytes(), sb.db_uuid, page_id, &old_block, &mut plain)
                 .map_err(|e| error::corrupt(format!("database file \"{}\": {e}", path.display())))?;
             let enc_res = encrypt_page_block(new_enc.as_bytes(), new_mac.as_bytes(), new_uuid, page_id, &plain, &mut new_block);
-            plain.fill(0);
+            zeroize_bytes(&mut plain);
             enc_res.map_err(|e| error::corrupt(format!("database file \"{}\": {e}", tmp_path.display())))?;
             tmp_file.write_all_at(phys_off, &new_block).map_err(|e| error::write_failed(&tmp_path, &e))?;
         }
         if sync == SyncMode::Full { tmp_file.sync_all().map_err(|e| error::fsync_failed(&tmp_path, &e))?; }
         Ok(())
     })();
+    drop(tmp_file);
+    drop(src_file);
     if let Err(e) = res { cleanup(&tmp_path); return Err(e); }
     if let Err(e) = vfs.rename(&tmp_path, path) { cleanup(&tmp_path); return Err(error::rename_failed(&tmp_path, path, &e)); }
     if sync == SyncMode::Full {

@@ -433,7 +433,8 @@ pub fn format(val: u64, short_type: bool) -> Result<String> {
 
     let (mut formatted, kind) = if let Some((mut p1, used1)) = hyphenate_prefix(body, EAN13_range, &EAN13_index) {
         let rest = &body[used1..];
-        let (k, table, index): (Kind, Option<&[(&str, &str)]>, Option<&[(usize, usize); 10]>) =
+        type PrefixRange<'a> = (Kind, Option<&'a [(&'a str, &'a str)]>, Option<&'a [(usize, usize); 10]>);
+        let (k, table, index): PrefixRange<'_> =
             if p1.starts_with(b"978-") {
                 (Kind::Isbn, Some(ISBN_range), Some(&ISBN_index))
             } else if p1.starts_with(b"977-") {

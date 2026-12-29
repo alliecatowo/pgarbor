@@ -409,8 +409,12 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
         || unsafe_anywhere(st, plan)
     {
         strip_gathers_and_markers(&mut plan.root);
-        for def in &mut plan.subplans {
-            strip_gathers_and_markers(&mut def.plan);
+        for def in &mut plan.subplans { strip_gathers_and_markers(&mut def.plan); }
+        for cte in &mut plan.ctes {
+            match &mut cte.body {
+                crate::plan::CteBodyPlan::Query(p) | crate::plan::CteBodyPlan::Modify(p) => strip_gathers_and_markers(p),
+                crate::plan::CteBodyPlan::Recursive { non_recursive: nr, recursive: r, .. } => { strip_gathers_and_markers(nr); strip_gathers_and_markers(r); }
+            }
         }
         return Ok(());
     }
@@ -2559,64 +2563,44 @@ mod tests {
             functions: Default::default(),
         };
         let st = PlannerState::new(&ctx);
-        let subplans = [0u32, 1u32]
-            .into_iter()
-            .map(|id| SubPlanDef {
-                id,
-                plan_num: id,
-                kind: SubLinkKind::Scalar,
-                plan: PlanNode::new(
-                    NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }),
-                    Vec::new(),
-                ),
-                n_params: 0,
-                is_initplan: true,
-                volatility: Volatility::Immutable,
-            })
-            .collect::<Vec<_>>();
+        let subplans = [0u32, 1u32].into_iter().map(|id| SubPlanDef {
+            id, plan_num: id, kind: SubLinkKind::Scalar,
+            plan: PlanNode::new(NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }), Vec::new()),
+            n_params: 0, is_initplan: true, volatility: Volatility::Immutable,
+        }).collect::<Vec<_>>();
         let mk_inner = |plan_id: u32, leaf_level: u32| {
             let mut s1 = simple_seq_scan(100, "listp_12_1", "l1", 5.0, 10.0);
             s1.level = leaf_level;
-            if let NodeKind::SeqScan(s) = &mut s1.kind {
-                s.filter = Some(subplan_expr(plan_id));
-            }
-            let mut app = PlanNode::new(
-                NodeKind::Append(crate::plan::AppendNode {
-                    children: vec![s1],
-                    merge: Vec::new(),
-                    rels: Vec::new(),
-                    prune: Some(Box::new(crate::partprune::PruneTree {
-                        bounds: bounds.clone(),
-                        start: Vec::new(),
-                        scan: Vec::new(),
-                        members: Vec::new(),
-                    })),
-                    removed: 0,
-                    partitionwise: false,
-                }),
-                vec![crate::plan::OutCol { name: "a".into(), ty: TypeId::INT4 }],
-            );
+            if let NodeKind::SeqScan(s) = &mut s1.kind { s.filter = Some(subplan_expr(plan_id)); }
+            let prune = Some(Box::new(crate::partprune::PruneTree { bounds: bounds.clone(), start: Vec::new(), scan: Vec::new(), members: Vec::new() }));
+            let mut app = PlanNode::new(NodeKind::Append(crate::plan::AppendNode { children: vec![s1], merge: Vec::new(), rels: Vec::new(), prune, removed: 0, partitionwise: false }), vec![crate::plan::OutCol { name: "a".into(), ty: TypeId::INT4 }]);
             app.level = 0;
             app
         };
-        let mut outer = PlanNode::new(
-            NodeKind::Append(crate::plan::AppendNode {
-                children: vec![mk_inner(0, 1), mk_inner(1, 2)],
-                merge: Vec::new(),
-                rels: Vec::new(),
-                prune: None,
-                removed: 0,
-                partitionwise: false,
-            }),
-            vec![crate::plan::OutCol { name: "a".into(), ty: TypeId::INT4 }],
-        );
+        let mut outer = PlanNode::new(NodeKind::Append(crate::plan::AppendNode { children: vec![mk_inner(0, 1), mk_inner(1, 2)], merge: Vec::new(), rels: Vec::new(), prune: None, removed: 0, partitionwise: false }), vec![crate::plan::OutCol { name: "a".into(), ty: TypeId::INT4 }]);
         outer.level = 0;
         let mut gnode = gather(outer, 2, false, Vec::new(), false, true);
         restore_nested_append_levels(Cx { st: &st, subplans: &subplans }, &mut gnode);
         let NodeKind::Gather(g) = &gnode.kind else { panic!("expected Gather") };
         let NodeKind::Append(outer_app) = &g.input.kind else { panic!("expected outer Append") };
-        assert_eq!(outer_app.children[0].level, 2);
-        assert_eq!(outer_app.children[1].level, 1);
+        assert_eq!((outer_app.children[0].level, outer_app.children[1].level), (2, 1));
+        Ok(())
+    }
+    #[test]
+    fn parallelize_strips_hints_in_ctes() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext { env: &env, param_types: Vec::new(), param_values: None, options: PlanOptions::default(), rows_written: None, notices: Default::default(), functions: Default::default() };
+        let st = PlannerState::new(&ctx);
+        let hinted = || { let mut n = simple_seq_scan(100, "t", "t", 10.0, 100.0); n.hints.deferred_gather = Some(Box::new(DeferredGatherSpec { workers: 2, single_copy: false, is_merge: false, hidden: false, serial: Vec::new(), append_aware: false, est: n.est, split_agg: None })); n };
+        let mut plan = Plan { kind: PlanKind::Select, root: hinted(), subplans: Vec::new(), ctes: Vec::new(), output: Vec::new(), param_types: Vec::new(), view_access: Vec::new(), depends_on_role: false, deps: Default::default(), unscanned: Vec::new(), partitioned: Vec::new(), catalog_version: Default::default() };
+        plan.ctes.push(crate::plan::CteDef { id: 0, name: "q".into(), body: crate::plan::CteBodyPlan::Query(hinted()), columns: Vec::new(), materialize: true });
+        plan.ctes.push(crate::plan::CteDef { id: 1, name: "r".into(), body: crate::plan::CteBodyPlan::Recursive { non_recursive: hinted(), recursive: hinted(), union_all: true, collations: Vec::new() }, columns: Vec::new(), materialize: true });
+        parallelize(&st, &mut plan)?;
+        assert!(plan.root.hints.deferred_gather.is_none());
+        let crate::plan::CteBodyPlan::Query(q) = &plan.ctes[0].body else { panic!("expected Query") };
+        assert!(q.hints.deferred_gather.is_none());
+        let crate::plan::CteBodyPlan::Recursive { non_recursive: nr, recursive: r, .. } = &plan.ctes[1].body else { panic!("expected Recursive") };
+        assert!(nr.hints.deferred_gather.is_none() && r.hints.deferred_gather.is_none());
         Ok(())
     }
 }

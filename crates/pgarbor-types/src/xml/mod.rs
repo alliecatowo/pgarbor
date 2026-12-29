@@ -136,14 +136,13 @@ pub fn output(value: &str) -> String {
 /// PG `xml_send`: [`output`] with a declaration that names the encoding of the client, so that a reader of the bytes
 /// does not take them for UTF8.
 fn output_in(value: &str, encoding: i32) -> String {
-    if encoding != UTF8 && encoding != SQL_ASCII {
-        if let Ok(decl) = parse_decl(value) {
+    if encoding != UTF8 && encoding != SQL_ASCII
+        && let Ok(decl) = parse_decl(value) {
             let mut out = String::new();
             print_decl(&mut out, decl.version.as_deref(), Some(name_of(encoding)), decl.standalone);
             out.push_str(&value[decl.len..]);
             return out;
         }
-    }
     output(value)
 }
 
@@ -293,8 +292,8 @@ pub fn unmap_name(name: &str) -> String {
 /// PG `map_sql_identifier_to_xml_name`.
 pub fn map_name(ident: &str, fully_escaped: bool, escape_period: bool) -> String {
     let mut out = String::with_capacity(ident.len());
-    let mut chars = ident.char_indices();
-    while let Some((i, c)) = chars.next() {
+    let chars = ident.char_indices();
+    for (i, c) in chars {
         let first = i == 0;
         if c == ':' && (first || fully_escaped) {
             out.push_str("_x003A_");
@@ -444,11 +443,10 @@ fn infinite(what: &str) -> PgError {
 /// ISO output in XML Schema form: `T` between date and time, a two-part zone offset.
 fn xsd_datetime(iso: &str, zoned: bool) -> String {
     let mut out = iso.to_string();
-    if let Some(at) = out.find(' ') {
-        if out.as_bytes().get(at + 1).is_some_and(u8::is_ascii_digit) {
+    if let Some(at) = out.find(' ')
+        && out.as_bytes().get(at + 1).is_some_and(u8::is_ascii_digit) {
             out.replace_range(at..at + 1, "T");
         }
-    }
     if zoned {
         let era = if out.ends_with(" BC") { out.split_off(out.len() - 3) } else { String::new() };
         if out.len() > 3 && matches!(out.as_bytes()[out.len() - 3], b'+' | b'-') {
@@ -504,7 +502,7 @@ mod tests {
     #[test]
     fn indent_reports_a_rejected_document_as_not_an_xml_document() {
         // PG `xmltotext_with_options`: the parser's own message is replaced by 2200L "not an XML document".
-        let err = indent("<a>", true).err().expect("rejected");
+        let err = indent("<a>", true).expect_err("rejected");
         assert_eq!(err.message, "not an XML document");
         assert_eq!(err.sqlstate, SqlState(*b"2200L"));
     }

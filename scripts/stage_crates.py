@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 """Create an isolated public Cargo workspace without changing the source checkout."""
 import argparse
-import re
 import shutil
 import subprocess
 import tomllib
@@ -73,12 +72,6 @@ def stage(dest):
     replace_once(cli / "Cargo.toml", 'regress-library = ["pgarbor/regress-library"]\n')
     replace_once(api / "src/database.rs",
                  '        #[cfg(feature = "regress-library")]\n        pgarbor_regress::register();\n')
-    assets = cli / "dashboard"
-    assets.mkdir()
-    module = cli / "src/cmd/dashboard.rs"
-    for name in set(re.findall(r'asset!\("([\w.-]+)"\)', module.read_text())):
-        shutil.copyfile(ROOT / "dashboard" / name, assets / name)
-    replace_once(module, "../../../../dashboard/", "../../dashboard/")
     for filename in (*NOTICES, "rust-toolchain.toml"):
         shutil.copyfile(ROOT / filename, dest / filename)
     reference = Path("contracts/reference/pg18/pg_keywords.csv")

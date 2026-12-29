@@ -74,12 +74,6 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
                 replication_listen = Some(value.clone());
             }
             "listen_addresses" => {
-                if value == "*" || value.contains(',') {
-                    return Err(CliError::from(pgarbor_common::PgError::unimplemented(
-                        "SERVE-LISTEN-LIST",
-                        "listen_addresses must name one host: a list or \"*\" is not supported, serve binds one address",
-                    )));
-                }
                 host = value.clone();
             }
             _ => {}
@@ -186,7 +180,9 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         ));
     }
     cfg.command_line_gucs = settings;
-    cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: host.clone(), port: opts.port }];
+    let listen_hosts = crate::serve_runtime::parse_listen_addresses(&host);
+    let primary_host = listen_hosts.first().cloned().unwrap_or_default();
+    cfg.listen = listen_hosts.iter().map(|h| pgarbor_wire::ListenAddr::Tcp { host: h.clone(), port: opts.port }).collect();
     if let Some(dir) = &opts.socket_dir {
         cfg.listen.push(pgarbor_wire::ListenAddr::Unix { dir: dir.clone(), port: opts.port });
     }
@@ -197,6 +193,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         crate::cli::AuthArg::Password => pgarbor_wire::AuthPolicy::Password,
         crate::cli::AuthArg::Md5 => pgarbor_wire::AuthPolicy::Md5,
         crate::cli::AuthArg::ScramSha256 => pgarbor_wire::AuthPolicy::ScramSha256,
+        crate::cli::AuthArg::Oidc => pgarbor_wire::AuthPolicy::Oidc,
     };
     if opts.auto_branch && opts.read_only {
         return Err(CliError::refused(
@@ -258,9 +255,10 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     } else {
         None
     };
+    cfg.oidc = crate::serve_runtime::parse_oidc_env()?;
     cfg.validate()
         .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
-    let listening = |port| crate::pid_file::Listening { port, socket_dir: opts.socket_dir.as_deref().and_then(|p| p.to_str()), host: &host };
+    let listening = |port| crate::pid_file::Listening { port, socket_dir: opts.socket_dir.as_deref().and_then(|p| p.to_str()), host: &primary_host };
     let pid_file = crate::pid_file::PidFileGuard::create(&params.target.db_path, &listening(opts.port))?;
     let metrics_port = crate::serve_runtime::parse_metrics_port_env()?;
     let audit_log = crate::serve_runtime::open_audit_log_env()?;
@@ -310,7 +308,14 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         cfg.hba.is_some(),
         cfg.tls_identity.is_some(),
     );
-    let addr = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
+    let (real_port, listen_label) = match (server.tcp_addr(), server.unix_paths().first()) {
+        (Some(a), _) => (a.port(), format!("{primary_host}:{}", a.port())),
+        (None, Some(p)) => {
+            let port = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix(".s.PGSQL.")).and_then(|s| s.parse().ok()).unwrap_or(opts.port);
+            (port, p.display().to_string())
+        }
+        (None, None) => return Err(CliError::internal("server has no listener")),
+    };
     let metrics_server = match (metrics_port, metrics_registry.as_ref()) {
         (Some(port), Some(reg)) => {
             let bind = std::net::SocketAddr::from(([127, 0, 0, 1], port));
@@ -331,7 +336,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         }
         _ => None,
     };
-    pid_file.ready(&listening(addr.port()))?;
+    pid_file.ready(&listening(real_port))?;
     if let Some(ref repl) = repl_server {
         ctx.info(&format!("pgarbor: replication listening on {}", repl.local_addr()));
     }
@@ -353,8 +358,8 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             listeners: vec![crate::reports::ListenerInfo {
                 branch: branch.clone(),
                 branch_id: Some(branch_id.to_hyphenated()),
-                host: host.clone(),
-                port: addr.port(),
+                host: primary_host.clone(),
+                port: real_port,
                 socket_dir: socket_dir.clone(),
                 on_demand: false,
             }],
@@ -371,8 +376,8 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
                     db_path: params.target.db_path.clone(),
                     primary_branch: branch.clone(),
                     primary_branch_id: branch_id,
-                    primary_host: host.clone(),
-                    primary_port: addr.port(),
+                    primary_host: primary_host.clone(),
+                    primary_port: real_port,
                     template: cfg,
                 },
             ) {
@@ -384,8 +389,8 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     if ctx.json {
         ctx.emit_json_line(&crate::reports::ListeningEvent {
             event: "listening",
-            host: host.clone(),
-            port: addr.port(),
+            host: primary_host.clone(),
+            port: real_port,
             url: url.clone(),
             socket_dir,
             branch,
@@ -393,10 +398,9 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             db_path: params.target.db_path.display().to_string(),
         })?;
     } else {
-        ctx.out_line(&format!("pgarbor: listening on {}:{}", host, addr.port()));
+        ctx.out_line(&format!("pgarbor: listening on {listen_label}"));
         ctx.info(&format!("pgarbor: url: {url}"));
     }
-    let listen_label = format!("{host}:{}", addr.port());
     if let Some(ref audit) = audit_log {
         let _ = audit.append(pgarbor_wire::audit_log::AuditEvent {
             event: "server_start".into(),

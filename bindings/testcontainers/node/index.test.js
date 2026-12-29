@@ -1,7 +1,8 @@
 'use strict';
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { PGArborContainer, DEFAULT_IMAGE, parseDockerPort } = require('./index');
+const net = require('node:net');
+const { PGArborContainer, DEFAULT_IMAGE, parseDockerPort, defaultProbeTcp } = require('./index');
 
 function createFakeDocker(portOutput = '0.0.0.0:54321\n[::]:54321\n') {
   const calls = [];
@@ -157,4 +158,44 @@ test('IPv6 hosts are bracketed in -p publish spec and connection URLs', async ()
   assert.equal(docker2.calls[0].args[pIdx2 + 1], '[::1]::5432');
   assert.equal(pg2.getConnectionUrl(), 'postgresql://postgres@[::1]:54321/postgres');
   await pg2.stop();
+});
+
+test('pre-bracketed IPv6 host keeps single brackets in URLs and strips brackets for TCP probes', async () => {
+  const docker = createFakeDocker();
+  const seenProbeHosts = [];
+  const pg = new PGArborContainer({
+    host: '[::1]',
+    hostPort: 15432,
+    execFile: docker.execFile,
+    probeTcp: async (host) => {
+      seenProbeHosts.push(host);
+      return true;
+    },
+  });
+  await pg.start();
+  const pIdx = docker.calls[0].args.indexOf('-p');
+  assert.equal(docker.calls[0].args[pIdx + 1], '[::1]:15432:5432');
+  assert.equal(pg.getConnectionUrl(), 'postgresql://postgres@[::1]:15432/postgres');
+  assert.deepEqual(seenProbeHosts, ['[::1]']);
+  await pg.stop();
+
+  const origCreateConnection = net.createConnection;
+  let capturedOpts = null;
+  net.createConnection = (opts) => {
+    capturedOpts = opts;
+    return {
+      setTimeout() {},
+      once(ev, cb) {
+        if (ev === 'connect') setImmediate(cb);
+      },
+      destroy() {},
+    };
+  };
+  try {
+    const ok = await defaultProbeTcp('[::1]', 15432, 200);
+    assert.equal(ok, true);
+    assert.deepEqual(capturedOpts, { host: '::1', port: 15432 });
+  } finally {
+    net.createConnection = origCreateConnection;
+  }
 });

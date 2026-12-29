@@ -666,7 +666,7 @@ fn scalar(proc: &BuiltinProc) -> Option<ScalarFn> {
         "ts_lexize" => ts_lexize,
         "tsvectorin" => |a, _| Ok(Datum::TsVector(Box::new(TsVector::parse(cstring(a)?)?))),
         "tsvectorout" => |a, _| match a.first() {
-            Some(Datum::TsVector(v)) => Ok(Datum::Text(v.output().into())),
+            Some(Datum::TsVector(v)) => Ok(Datum::Text(v.output())),
             _ => Err(PgError::internal("tsvectorout without a tsvector")),
         },
         "tsqueryin" => |a, ctx| {
@@ -678,7 +678,7 @@ fn scalar(proc: &BuiltinProc) -> Option<ScalarFn> {
             Ok(new_query(q))
         },
         "tsqueryout" => |a, _| match a.first() {
-            Some(Datum::TsQuery(q)) => Ok(Datum::Text(q.output().into())),
+            Some(Datum::TsQuery(q)) => Ok(Datum::Text(q.output())),
             _ => Err(PgError::internal("tsqueryout without a tsquery")),
         },
         "tsquery_rewrite_query" => |_, _| Err(needs_executor()),

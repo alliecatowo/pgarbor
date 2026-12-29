@@ -127,13 +127,12 @@ pub fn construct(elem: Oid, items: Vec<Datum>, elements_are_arrays: bool) -> Res
         if sub_dims.is_none() {
             check_depth(a.dims.len() + 1)?;
             sub_dims = Some(a.dims.clone());
-        } else if let Some(d) = &sub_dims {
-            if *d != a.dims {
+        } else if let Some(d) = &sub_dims
+            && *d != a.dims {
                 return Err(subscript_err(
                     "multidimensional arrays must have array expressions with matching dimensions",
                 ));
             }
-        }
         out.extend(a.items);
         outer += 1;
     }

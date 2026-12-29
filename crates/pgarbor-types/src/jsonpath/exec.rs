@@ -806,17 +806,15 @@ impl<'v, 'a> Walker<'v, 'a> {
     fn object_id(&self, item: &Item<'a>) -> i64 {
         const BASE: i64 = 10_000_000_000;
         let Item::Json(Cow::Borrowed(target)) = item else { return self.generated * BASE };
-        if let Item::Json(root) = &self.root {
-            if let Some(offset) = offset_of(root, target, 0) {
+        if let Item::Json(root) = &self.root
+            && let Some(offset) = offset_of(root, target, 0) {
                 return offset as i64;
             }
-        }
         for (i, (_, v)) in self.vars.named.iter().enumerate() {
-            if let Item::Json(base) = v {
-                if let Some(offset) = offset_of(base, target, 0) {
+            if let Item::Json(base) = v
+                && let Some(offset) = offset_of(base, target, 0) {
                     return (i as i64 + 1) * BASE + offset as i64;
                 }
-            }
         }
         0
     }

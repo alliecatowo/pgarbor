@@ -616,7 +616,7 @@ mod tests {
             }
         };
         let five = Datum::Int8(5);
-        assert_eq!(call("int8inc", &[five.clone()]).expect("int8inc"), Datum::Int8(6));
+        assert_eq!(call("int8inc", std::slice::from_ref(&five)).expect("int8inc"), Datum::Int8(6));
         let pair = [five.clone(), Datum::Float8(1.0), Datum::Float8(2.0)];
         assert_eq!(call("int8inc_float8_float8", &pair).expect("int8inc_float8_float8"), Datum::Int8(6));
         assert_eq!(call("int8dec_any", &[five, Datum::Int8(1)]).expect("int8dec_any"), Datum::Int8(4));

@@ -6,15 +6,16 @@
 //! and fold back into a [`Container`] via [`MicroWal::checkpoint_into`].
 //! Zero `unsafe` code, zero new dependencies, `wasm32-unknown-unknown` clean.
 
-use crate::container::handle::ContainerState;
+use crate::container::handle::{ContainerInner, ContainerState};
+use crate::container::write::WriteTxn;
 use crate::container::{Container, SyncMode};
 use crate::error;
-use crate::format::consts::{is_valid_page_size, FEATURE_ENCRYPTED_PAGES, FEATURE_REQUIRED_MASK, KNOWN_FEATURES};
-use crate::format::page::decode_page;
+use crate::format::consts::{is_valid_page_size, payload_capacity, FEATURE_ENCRYPTED_PAGES, FEATURE_REQUIRED_MASK, KNOWN_FEATURES, PAGE_HEADER_LEN, PAGE_MAGIC};
+use crate::format::page::{decode_page, page_checksum, PageRef};
 use crate::format::superblock::Superblock;
 use crate::io::{parent_dir, sibling_path, FileIo, OpenMode, Vfs};
 use pgarbor_common::{CommitSeq, DatabaseUuid, PageId, PgError, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -27,7 +28,23 @@ pub const WAL_FRAME_HEADER_LEN: usize = 48;
 pub const WAL_FRAME_CRC_LEN: usize = 4;
 pub const WAL_SUFFIX: &str = ".wal";
 pub const MAX_WAL_FRAME_BYTES: u64 = 64 * 1024 * 1024;
+/// Wake the background checkpointer once the micro-WAL reaches 16 MiB.
+pub const WAL_CHECKPOINT_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum WAL offset eligible for fast-path appends before falling back to CoW + reset.
+pub const WAL_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const ENTRY_ID_LEN: usize = 8;
+
+/// Default micro-WAL sidecar path for a container file (`<path>.wal`).
+pub fn wal_path_for(path: &Path) -> PathBuf { sibling_path(path, WAL_SUFFIX) }
+/// Temporary path used for atomic micro-WAL header resets (`<path>.wal.tmp`).
+pub fn wal_tmp_path_for(path: &Path) -> PathBuf { sibling_path(&wal_path_for(path), ".tmp") }
+
+/// Encoded byte length of a WAL frame carrying `dirty_pages` entries of `page_size` bytes.
+pub fn frame_len_for(page_size: u32, dirty_pages: usize) -> Option<u64> {
+    let entry_size = (ENTRY_ID_LEN as u64).checked_add(u64::from(page_size))?;
+    let payload_len = (dirty_pages as u64).checked_mul(entry_size)?;
+    (WAL_FRAME_HEADER_LEN as u64).checked_add(payload_len)?.checked_add(WAL_FRAME_CRC_LEN as u64)
+}
 
 /// Validated identity header stored at offset `0..WAL_HEADER_LEN`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -162,7 +179,7 @@ pub struct WalRecoveryReport {
 /// Append-only sequential micro-WAL handle.
 pub struct MicroWal {
     vfs: Arc<dyn Vfs>,
-    file: Box<dyn FileIo>,
+    file: Option<Box<dyn FileIo>>,
     path: PathBuf,
     header: WalHeader,
     write_offset: u64,
@@ -170,6 +187,7 @@ pub struct MicroWal {
     sync: SyncMode,
     frames_written: u64,
     poisoned: Option<String>,
+    scratch: Vec<u8>,
 }
 
 impl MicroWal {
@@ -178,6 +196,10 @@ impl MicroWal {
             return Err(PgError::internal(format!("micro-WAL \"{}\" is poisoned: {reason}", self.path.display())));
         }
         Ok(())
+    }
+
+    fn file_ref(&self) -> Result<&dyn FileIo> {
+        self.file.as_deref().ok_or_else(|| PgError::internal(format!("micro-WAL \"{}\" handle is closed", self.path.display())))
     }
 
     fn reject_encrypted(vfs: &dyn Vfs, feature_flags: u64) -> Result<()> {
@@ -199,18 +221,20 @@ impl MicroWal {
             vfs.sync_dir(&dir).map_err(|e| error::fsync_failed(&dir, &e))?;
         }
         Ok(MicroWal {
-            vfs, file, path: path.to_path_buf(), header,
+            vfs, file: Some(file), path: path.to_path_buf(), header,
             write_offset: WAL_HEADER_LEN as u64, last_commit_seq: header.base_commit_seq,
-            sync, frames_written: 0, poisoned: None,
+            sync, frames_written: 0, poisoned: None, scratch: Vec::new(),
         })
     }
 
     /// Open an existing micro-WAL file, validate against `(expected_sb, expected_page_generation)`,
-    /// recover valid monotonic frames, and truncate any torn/corrupt tail.
+    /// recover valid monotonic frames, clean up any stale `.tmp`, and truncate any torn/corrupt tail.
     pub fn open(
         vfs: Arc<dyn Vfs>, path: &Path, expected_sb: &Superblock, expected_page_generation: u64, sync: SyncMode,
     ) -> Result<(MicroWal, WalRecoveryReport)> {
         Self::reject_encrypted(vfs.as_ref(), expected_sb.feature_flags)?;
+        let tmp = sibling_path(path, ".tmp");
+        if vfs.exists(&tmp).unwrap_or(false) { let _ = vfs.remove_file(&tmp); }
         let file = vfs.open(path, OpenMode::ReadWrite).map_err(|e| error::open_failed(path, &e))?;
         let report = read_valid_frames(file.as_ref(), path, expected_sb, expected_page_generation)?;
         if report.truncated_tail && report.valid_bytes < report.file_bytes {
@@ -219,9 +243,9 @@ impl MicroWal {
         }
         let last_commit_seq = report.frames.last().map_or(expected_sb.commit_seq, |f| f.commit_seq);
         let wal = MicroWal {
-            vfs, file, path: path.to_path_buf(), header: report.header,
+            vfs, file: Some(file), path: path.to_path_buf(), header: report.header,
             write_offset: report.valid_bytes, last_commit_seq, sync,
-            frames_written: report.frames.len() as u64, poisoned: None,
+            frames_written: report.frames.len() as u64, poisoned: None, scratch: Vec::new(),
         };
         Ok((wal, report))
     }
@@ -244,16 +268,88 @@ impl MicroWal {
         let encoded = frame.encode(self.header.page_size)?;
         let next_offset = self.write_offset.checked_add(encoded.len() as u64)
             .ok_or_else(|| PgError::internal("WAL file offset overflow"))?;
-        self.file.write_all_at(self.write_offset, &encoded).map_err(|e| error::write_failed(&self.path, &e))?;
-        if self.sync == SyncMode::Full { sync_wal_file(self.file.as_ref(), &self.path)?; }
+        let file = self.file_ref()?;
+        file.write_all_at(self.write_offset, &encoded).map_err(|e| error::write_failed(&self.path, &e))?;
+        if self.sync == SyncMode::Full {
+            if let Err(e) = sync_wal_file(file, &self.path) {
+                self.poisoned = Some(format!("sync after WAL append failed: {}", e.message));
+                return Err(e);
+            }
+        }
         self.write_offset = next_offset;
         self.last_commit_seq = frame.commit_seq;
         self.frames_written = self.frames_written.saturating_add(1);
         Ok(next_offset)
     }
 
+    /// Encode and append dirty pages directly into one reusable contiguous buffer (zero per-page
+    /// `Vec<u8>` allocations) with **1 sequential `write_all_at` + 1 `sync_data()`**.
+    pub fn append_dirty_pages<S: std::hash::BuildHasher>(
+        &mut self, commit_seq: CommitSeq, directory_root: PageId, page_count: u64,
+        feature_flags: u64, dirty: &HashMap<u64, PageRef, S>,
+    ) -> Result<u64> {
+        self.check_healthy()?;
+        if commit_seq <= self.last_commit_seq {
+            return Err(PgError::internal(format!(
+                "WAL commit_seq {} must be strictly greater than {}", commit_seq.0, self.last_commit_seq.0
+            )));
+        }
+        validate_frame_meta(commit_seq, directory_root, page_count, feature_flags)?;
+        let ps_u32 = self.header.page_size;
+        let ps = ps_u32 as usize;
+        let cap = payload_capacity(ps_u32);
+        let entry_count = u32::try_from(dirty.len()).map_err(|_| PgError::internal("WAL frame has more than u32::MAX pages"))?;
+        let total_u64 = frame_len_for(ps_u32, dirty.len()).ok_or_else(|| PgError::internal("WAL frame size overflow"))?;
+        if total_u64 > MAX_WAL_FRAME_BYTES {
+            return Err(PgError::internal(format!("WAL frame size {total_u64} exceeds MAX_WAL_FRAME_BYTES ({MAX_WAL_FRAME_BYTES})")));
+        }
+        let total_len = usize::try_from(total_u64).map_err(|_| PgError::internal("WAL frame too large"))?;
+        let payload_len = (entry_count as u64) * (ENTRY_ID_LEN as u64 + u64::from(ps_u32));
+        for (&id, page) in dirty {
+            if id == 0 || id > page_count || page.id.0 != id {
+                return Err(PgError::internal(format!("WAL page id {id} invalid or out of 1..={page_count}")));
+            }
+            if page.payload.len() > cap {
+                return Err(PgError::internal(format!("payload length {} exceeds page capacity {cap}", page.payload.len())));
+            }
+        }
+        let next_offset = self.write_offset.checked_add(total_u64).ok_or_else(|| PgError::internal("WAL file offset overflow"))?;
+        let buf = &mut self.scratch;
+        buf.clear(); buf.resize(total_len, 0);
+        buf[0..4].copy_from_slice(&WAL_FRAME_MAGIC); buf[4..8].copy_from_slice(&entry_count.to_le_bytes());
+        buf[8..16].copy_from_slice(&commit_seq.0.to_le_bytes()); buf[16..24].copy_from_slice(&directory_root.0.to_le_bytes());
+        buf[24..32].copy_from_slice(&page_count.to_le_bytes()); buf[32..40].copy_from_slice(&feature_flags.to_le_bytes());
+        buf[40..48].copy_from_slice(&payload_len.to_le_bytes());
+        let mut pos = WAL_FRAME_HEADER_LEN;
+        for (&id, page) in dirty {
+            buf[pos..pos + ENTRY_ID_LEN].copy_from_slice(&id.to_le_bytes());
+            let slot = &mut buf[pos + ENTRY_ID_LEN..pos + ENTRY_ID_LEN + ps];
+            let mut hdr = [0u8; PAGE_HEADER_LEN];
+            hdr[0..4].copy_from_slice(&PAGE_MAGIC.to_le_bytes()); hdr[4] = page.kind.as_u8();
+            hdr[8..16].copy_from_slice(&page.id.0.to_le_bytes()); hdr[16..24].copy_from_slice(&page.commit_seq.0.to_le_bytes());
+            hdr[28..32].copy_from_slice(&(page.payload.len() as u32).to_le_bytes());
+            let p_crc = page_checksum(&hdr, &page.payload); hdr[24..28].copy_from_slice(&p_crc.to_le_bytes());
+            slot[..PAGE_HEADER_LEN].copy_from_slice(&hdr);
+            slot[PAGE_HEADER_LEN..PAGE_HEADER_LEN + page.payload.len()].copy_from_slice(&page.payload);
+            pos += ENTRY_ID_LEN + ps;
+        }
+        let f_crc = crc32c::crc32c(&buf[..pos]); buf[pos..pos + WAL_FRAME_CRC_LEN].copy_from_slice(&f_crc.to_le_bytes());
+        let file = self.file.as_deref().ok_or_else(|| PgError::internal(format!("micro-WAL \"{}\" handle is closed", self.path.display())))?;
+        file.write_all_at(self.write_offset, &buf[..total_len]).map_err(|e| error::write_failed(&self.path, &e))?;
+        if self.sync == SyncMode::Full
+            && let Err(e) = sync_wal_file(file, &self.path)
+        {
+            self.poisoned = Some(format!("sync after WAL append failed: {}", e.message));
+            return Err(e);
+        }
+        self.write_offset = next_offset;
+        self.last_commit_seq = commit_seq;
+        self.frames_written = self.frames_written.saturating_add(1);
+        Ok(next_offset)
+    }
+
     /// Atomically rewrite the WAL header via `<path>.tmp`, `sync_data`, `rename`, and `sync_dir`
-    /// so a crash between truncate and write cannot brick reopen.
+    /// so a crash between truncate and write cannot brick reopen. Drops handles before `rename`.
     pub fn reset(&mut self, base_commit_seq: CommitSeq, base_page_generation: u64) -> Result<()> {
         self.check_healthy()?;
         let new_header = WalHeader {
@@ -269,17 +365,29 @@ impl MicroWal {
             if self.sync == SyncMode::Full { sync_wal_file(tmp.as_ref(), &tmp_path)?; }
             Ok(())
         })();
+        drop(tmp);
         if let Err(e) = prep {
-            drop(tmp);
             let _ = self.vfs.remove_file(&tmp_path);
             return Err(e);
         }
+        drop(self.file.take());
         if let Err(e) = self.vfs.rename(&tmp_path, &self.path) {
-            drop(tmp);
             let _ = self.vfs.remove_file(&tmp_path);
+            match self.vfs.open(&self.path, OpenMode::ReadWrite) {
+                Ok(orig) => self.file = Some(orig),
+                Err(re) => self.poisoned = Some(format!("reopen after failed WAL reset failed: {re}")),
+            }
             return Err(error::rename_failed(&tmp_path, &self.path, &e));
         }
-        self.file = tmp;
+        let reopened = match self.vfs.open(&self.path, OpenMode::ReadWrite) {
+            Ok(f) => f,
+            Err(e) => {
+                let err = error::open_failed(&self.path, &e);
+                self.poisoned = Some(format!("reopen after WAL reset failed: {}", err.message));
+                return Err(err);
+            }
+        };
+        self.file = Some(reopened);
         self.header = new_header;
         self.write_offset = WAL_HEADER_LEN as u64;
         self.last_commit_seq = base_commit_seq;
@@ -307,7 +415,7 @@ impl MicroWal {
         let st = container.inner.current();
         let sb = st.sb;
         Self::reject_encrypted(container.vfs().as_ref(), sb.feature_flags)?;
-        let report = read_valid_frames(self.file.as_ref(), &self.path, &sb, page_generation)?;
+        let report = read_valid_frames(self.file_ref()?, &self.path, &sb, page_generation)?;
         let Some(last) = report.frames.last() else {
             if report.truncated_tail || report.header.base_commit_seq != sb.commit_seq
                 || report.file_bytes > WAL_HEADER_LEN as u64
@@ -356,6 +464,14 @@ impl MicroWal {
             return Err(error::corrupt(format!(
                 "WAL checkpoint directory_root {} is missing or out of range (base page_count {}, target page_count {})",
                 last.directory_root.0, sb.page_count, last.page_count
+            )));
+        }
+        if (folded.is_empty() && last.page_count != sb.page_count)
+            || (last.page_count > sb.page_count && !folded.contains_key(&PageId(last.page_count)))
+        {
+            return Err(error::corrupt(format!(
+                "WAL checkpoint page_count {} is missing trailing page (base page_count {})",
+                last.page_count, sb.page_count
             )));
         }
         for (&id, bytes) in &folded { decode_page(sb.page_size, id, bytes)?; }
@@ -511,11 +627,132 @@ fn decode_entries(
     Ok(out)
 }
 
-fn wal_enc_error() -> PgError {
-    PgError::unimplemented(
-        "STORAGE-WAL-ENC",
-        "micro-WAL does not support encrypted containers",
-    )
+/// Error returned when micro-WAL is requested or present on an encrypted container.
+pub fn wal_enc_error() -> PgError {
+    PgError::unimplemented("STORAGE-WAL-ENC", "micro-WAL does not support encrypted containers")
+}
+
+impl Container {
+    /// Attach an open/created [`MicroWal`] with its matching `page_generation`.
+    pub fn attach_wal(&self, wal: MicroWal, page_generation: u64) {
+        let _dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
+        self.inner.wal_page_generation.store(page_generation, Ordering::Release);
+        *self.inner.wal.lock().unwrap_or_else(|e| e.into_inner()) = Some(wal);
+    }
+    pub fn has_wal(&self) -> bool { self.inner.wal.lock().unwrap_or_else(|e| e.into_inner()).is_some() }
+    pub fn wal_page_generation(&self) -> u64 { self.inner.wal_page_generation.load(Ordering::Acquire) }
+    /// Remove the attached WAL handle (dropping the file handle first) and unlink `<path>.wal`.
+    pub fn unlink_wal_clean(&self) -> Result<()> {
+        let _dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
+        unlink_wal_under_slot_sync(&self.inner)
+    }
+    /// Flush any pending durable commits under `writer -> slot_sync` and unlink `<path>.wal`.
+    pub(crate) fn detach_and_unlink_wal(&self) -> Result<()> {
+        loop {
+            self.flush_durable()?;
+            let _writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+            let _dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
+            if self.inner.has_pending.load(Ordering::Acquire) { continue; }
+            return unlink_wal_under_slot_sync(&self.inner);
+        }
+    }
+    /// Create and attach `<path>.wal` for the current container superblock and `page_generation`.
+    pub fn create_and_attach_wal(&self, page_generation: u64) -> Result<()> {
+        if self.inner.read_only { return Ok(()); }
+        let sb = self.superblock();
+        let hdr = WalHeader { db_uuid: sb.db_uuid, page_size: sb.page_size, base_commit_seq: sb.commit_seq, base_page_generation: page_generation };
+        let wal = MicroWal::create(self.inner.vfs.clone(), &wal_path_for(&self.inner.path), hdr, self.inner.sync)?;
+        self.attach_wal(wal, page_generation);
+        Ok(())
+    }
+}
+
+/// Attempt the 1-flush micro-WAL fast path for `tx`. Caller holds `tx.guard` (`writer`).
+/// Lock order: `writer -> slot_sync -> wal -> deferred -> {meta, state}`.
+pub(crate) fn try_commit_wal(
+    tx: &mut WriteTxn<'_>, page_count: u64, new_features: u64,
+) -> Result<Option<(CommitSeq, bool)>> {
+    if !tx.spilled.is_empty() || tx.inner.unlogged_deferred.load(Ordering::Acquire)
+        || tx.inner.vfs.is_encrypted() || (new_features & FEATURE_ENCRYPTED_PAGES) != 0
+    {
+        return Ok(None);
+    }
+    let ps = tx.pager.page_size();
+    let Some(frame_bytes) = frame_len_for(ps, tx.dirty.len()) else { return Ok(None); };
+    let dirty_bytes = (tx.dirty.len() as u64).saturating_mul(u64::from(ps));
+    if frame_bytes > MAX_WAL_FRAME_BYTES
+        || tx.pager.deferred_bytes().saturating_add(dirty_bytes) > crate::pager::pager::DEFERRED_FLUSH_BYTES as u64
+    {
+        return Ok(None);
+    }
+    let _dur = tx.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
+    tx.inner.check_writable()?;
+    let mut wal_guard = tx.inner.wal.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(wal) = wal_guard.as_mut() else { return Ok(None); };
+    if wal.is_poisoned() || wal.write_offset() >= WAL_MAX_BYTES || tx.commit_seq <= wal.last_commit_seq() {
+        return Ok(None);
+    }
+    let wal_offset = match wal.append_dirty_pages(tx.commit_seq, tx.directory_root, page_count, new_features, &tx.dirty) {
+        Ok(off) => off,
+        Err(e) => {
+            if wal.is_poisoned() {
+                tx.inner.poison(format!("WAL sync failed: {}", e.message));
+            }
+            return Err(e);
+        }
+    };
+    let new_sb = Superblock {
+        commit_seq: tx.commit_seq, directory_root: tx.directory_root,
+        page_count, feature_flags: new_features, ..tx.base
+    };
+    let grown = u64::from(page_count.saturating_sub(tx.base.page_count));
+    pgarbor_common::iocounts::note(|c| {
+        c.wal_records += 1;
+        c.wal_bytes += frame_bytes;
+        c.extends += grown;
+        c.extend_bytes += grown * u64::from(ps);
+    });
+    let dirty = std::mem::take(&mut tx.dirty);
+    let _ = tx.pager.cache().insert_refs(dirty.values());
+    let _ = tx.pager.stage_deferred(dirty);
+    let target_slot = {
+        let mut meta = tx.inner.meta.lock().unwrap_or_else(|e| e.into_inner());
+        meta.sync_after_compaction(&tx.pager, &tx.base, tx.base_slot);
+        meta.pending_durable = Some(new_sb);
+        tx.inner.has_pending.store(true, Ordering::Release);
+        1 - meta.durable_slot
+    };
+    tx.inner.publish(ContainerState { pager: tx.pager.clone(), sb: new_sb, slot: target_slot });
+    tx.guard.commits += 1;
+    Ok(Some((new_sb.commit_seq, wal_offset >= WAL_CHECKPOINT_BYTES)))
+}
+
+/// Reset the attached micro-WAL after a CoW fallback commit or durable flush.
+/// Caller holds `slot_sync` (and `writer` for CoW fallback).
+pub(crate) fn reset_wal_locked(inner: &ContainerInner, seq: CommitSeq, only_if_flushed: bool) -> Result<()> {
+    let mut wal_guard = inner.wal.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(wal) = wal_guard.as_mut() else { return Ok(()); };
+    if only_if_flushed && (wal.frames_written() == 0 || wal.last_commit_seq() > seq) {
+        return Ok(());
+    }
+    let pg = inner.wal_page_generation.load(Ordering::Acquire);
+    wal.reset(seq, pg)
+}
+
+
+fn unlink_wal_under_slot_sync(inner: &ContainerInner) -> Result<()> {
+    let wal_path = inner.wal.lock().unwrap_or_else(|e| e.into_inner()).take().map(|w| w.path().to_path_buf());
+    let Some(wal_path) = wal_path else { return Ok(()); };
+    match inner.vfs.remove_file(&wal_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(PgError::io(&format!("could not remove file \"{}\"", wal_path.display()), &e)),
+    }
+    if inner.syncing() {
+        let dir = parent_dir(&wal_path);
+        inner.vfs.sync_dir(&dir).map_err(|e| error::fsync_failed(&dir, &e))?;
+    }
+    Ok(())
 }
 
 fn validate_frame_meta(commit_seq: CommitSeq, directory_root: PageId, page_count: u64, feature_flags: u64) -> Result<()> {

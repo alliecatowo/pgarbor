@@ -31,6 +31,7 @@
 //! 6. Result: declared arg types (after polymorphic resolution), return type (polymorphic return resolved by
 //!    `polymorphic::resolve_polymorphic_return`), set-returning flag, how many variadic args were folded,
 //!    defaults to append.
+//!
 //! Oracle fixtures: `abs('1')` and `round('2.5')` → the float8 overloads (category N, preferred type
 //! float8); `upper('x')`, `'a' || 'b'` → text; `length(1)` → 42883 `function length(integer) does not exist`; `substr(1, 1)` → 42883 `function substr(integer, integer) does not exist`;
 //! `array_cat(array[1], array['a'])` → 42883 `function array_cat(integer[], text[]) does not exist`;
@@ -210,8 +211,8 @@ fn layout_candidate(idx: usize, c: &FuncCandidate, call: &FuncCall) -> Option<Ef
     }
     let mut order = vec![DEFAULT_SLOT; pronargs];
     let mut args = Vec::with_capacity(nargs);
-    for j in 0..npos {
-        order[j] = j;
+    for (j, slot) in order.iter_mut().enumerate().take(npos) {
+        *slot = j;
         args.push(c.arg_types[j]);
     }
     for j in npos..nargs {

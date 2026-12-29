@@ -7,7 +7,7 @@ use std::ops::Bound;
 pub type KvIter<'a> = Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + 'a>;
 
 /// Callback invoked for each `(key, value)` pair by [`KvRead::visit_range`].
-type RangeVisitor<'a> = &'a mut (dyn FnMut(&[u8], &[u8]) -> Result<bool> + 'a);
+pub type RangeVisitor<'a> = &'a mut (dyn FnMut(&[u8], &[u8]) -> Result<bool> + 'a);
 
 /// Read access to an ordered byte keyspace (bytewise key order).
 pub trait KvRead {

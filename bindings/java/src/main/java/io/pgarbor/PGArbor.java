@@ -197,7 +197,7 @@ public final class PGArbor {
             withoutHash = jdbcUrl.substring(0, hashIdx);
             hash = jdbcUrl.substring(hashIdx);
         }
-        String branchOpt = "-c pgarbor.branch=" + branch;
+        String branchOpt = "-c pgarbor.branch=" + branch.replace("\\", "\\\\");
         int queryIdx = withoutHash.indexOf('?');
         if (queryIdx < 0) {
             return withoutHash + "?options=" + encodeSegment(branchOpt) + hash;
@@ -215,8 +215,16 @@ public final class PGArbor {
                 String key = eqIdx >= 0 ? part.substring(0, eqIdx) : part;
                 if ("options".equals(key)) {
                     String rawVal = eqIdx >= 0 ? part.substring(eqIdx + 1) : "";
-                    String decodedVal = decodeSegment(rawVal.replace('+', ' ')).trim();
+                    String decodedVal = trimOptions(decodeSegment(rawVal.replace('+', ' ')));
                     if (!decodedVal.isEmpty()) {
+                        int trailingBackslashes = 0;
+                        for (int k = decodedVal.length() - 1; k >= 0 && decodedVal.charAt(k) == '\\'; k--) {
+                            trailingBackslashes++;
+                        }
+                        if ((trailingBackslashes & 1) == 1) {
+                            throw new IllegalArgumentException(
+                                    "existing JDBC options parameter must not end with an unescaped backslash");
+                        }
                         existingOptions.add(decodedVal);
                     }
                 } else {
@@ -333,6 +341,38 @@ public final class PGArbor {
         return URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
+    private static int hexDigit(char c) {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return c - 'a' + 10;
+        }
+        if (c >= 'A' && c <= 'F') {
+            return c - 'A' + 10;
+        }
+        return -1;
+    }
+
+    private static String trimOptions(String s) {
+        int start = 0;
+        int end = s.length();
+        while (start < end && Character.isWhitespace(s.charAt(start))) {
+            start++;
+        }
+        while (end > start && Character.isWhitespace(s.charAt(end - 1))) {
+            int backslashes = 0;
+            for (int k = end - 2; k >= start && s.charAt(k) == '\\'; k--) {
+                backslashes++;
+            }
+            if ((backslashes & 1) == 1) {
+                break;
+            }
+            end--;
+        }
+        return s.substring(start, end);
+    }
+
     private static String decodeSegment(String s) {
         if (s.indexOf('%') < 0) {
             return s;
@@ -343,8 +383,8 @@ public final class PGArbor {
         while (i < len) {
             char c = s.charAt(i);
             if (c == '%' && i + 2 < len) {
-                int hi = Character.digit(s.charAt(i + 1), 16);
-                int lo = Character.digit(s.charAt(i + 2), 16);
+                int hi = hexDigit(s.charAt(i + 1));
+                int lo = hexDigit(s.charAt(i + 2));
                 if (hi >= 0 && lo >= 0) {
                     out.write((hi << 4) | lo);
                     i += 3;

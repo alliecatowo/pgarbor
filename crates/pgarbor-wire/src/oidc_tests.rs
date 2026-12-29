@@ -414,3 +414,96 @@ fn unix_local_oidc_live_e2e() {
 
     server.shutdown().expect("shutdown unix server");
 }
+
+#[test]
+fn allowed_roles_enforced_against_mapped_pg_role() {
+    let db = seed_db();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let hba_path = dir.path().join("pg_hba.conf");
+    let ident_path = dir.path().join("pg_ident.conf");
+    std::fs::write(
+        &hba_path,
+        "local all postgres oidc map=corp\nlocal all bob oidc map=corp\n",
+    )
+    .expect("write hba");
+    std::fs::write(
+        &ident_path,
+        "corp bob@idp.test postgres\ncorp bob@idp.test bob\n",
+    )
+    .expect("write ident");
+    let rules = Rules::load(&hba_path)
+        .expect("load hba")
+        .with_ident_maps(IdentMaps::load(&ident_path).expect("load ident"));
+
+    // (a) allowed_roles = ["bob@idp.test"] must NOT bypass into postgres via map=.
+    let cfg_a = OidcConfig::new(ISSUER, AUDIENCE).with_allowed_roles(["bob@idp.test"]);
+    let auth_a = OidcAuth::hs256_with_config(cfg_a, SECRET).expect("auth a");
+    let mut s_cfg_a = ServerConfig::loopback("main");
+    s_cfg_a.listen = vec![crate::config::ListenAddr::Unix { dir: dir.path().to_path_buf(), port: 54323 }];
+    s_cfg_a.hba = Some(Arc::new(std::sync::RwLock::new(rules.clone())));
+    s_cfg_a.oidc = Some(auth_a);
+    let srv_a = Server::start(db.clone(), s_cfg_a).expect("start srv_a");
+    let mut sock = std::os::unix::net::UnixStream::connect(dir.path().join(".s.PGSQL.54323")).expect("connect a");
+    sock.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+    assert!(oidc_wire_exchange(&mut sock, "postgres", &valid_token_for("bob@idp.test", 300)).is_err());
+    srv_a.shutdown().expect("shutdown srv_a");
+
+    // (b) allowed_roles = ["bob"] succeeds when bob@idp.test maps to bob.
+    let cfg_b = OidcConfig::new(ISSUER, AUDIENCE).with_allowed_roles(["bob"]);
+    let auth_b = OidcAuth::hs256_with_config(cfg_b, SECRET).expect("auth b");
+    let mut s_cfg_b = ServerConfig::loopback("main");
+    s_cfg_b.listen = vec![crate::config::ListenAddr::Unix { dir: dir.path().to_path_buf(), port: 54324 }];
+    s_cfg_b.hba = Some(Arc::new(std::sync::RwLock::new(rules)));
+    s_cfg_b.oidc = Some(auth_b);
+    let srv_b = Server::start(db, s_cfg_b).expect("start srv_b");
+    let mut sock = std::os::unix::net::UnixStream::connect(dir.path().join(".s.PGSQL.54324")).expect("connect b");
+    sock.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+    oidc_wire_exchange(&mut sock, "bob", &valid_token_for("bob@idp.test", 300)).expect("mapped bob allowed");
+    write_frame(&mut sock, b'X', b"");
+    srv_b.shutdown().expect("shutdown srv_b");
+}
+
+#[test]
+fn rejects_crit_b64_control_escapes_bad_hex_and_untrimmed_claims() {
+    let verifier = Hs256Verifier::new(SECRET).expect("verifier");
+    let cfg = OidcConfig::new(ISSUER, AUDIENCE);
+    let now = now_secs();
+    let ok_payload = format!(r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","sub":"alice","exp":{}}}"#, now + 300);
+
+    // RFC 7515 "crit" and RFC 7797 "b64" header parameters must be rejected when present.
+    for hdr in [
+        r#"{"alg":"HS256","crit":["exp"]}"#,
+        r#"{"alg":"HS256","crit":[]}"#,
+        r#"{"alg":"HS256","crit":null}"#,
+        r#"{"alg":"HS256","b64":false}"#,
+        r#"{"alg":"HS256","b64":true}"#,
+        r#"{"alg":"HS256","b64":null}"#,
+    ] {
+        let tok = sign_token(hdr, &ok_payload, SECRET);
+        assert!(cfg.verify_token(&tok, &verifier, now).is_err(), "must reject hdr={hdr}");
+    }
+
+    // \b/\f/\n/\r/\t escapes and invalid \u+041 hex escape must be rejected.
+    for esc in [r"\b", r"\f", r"\n", r"\r", r"\t", r"\u+041", r"\u-041", r"\u004g"] {
+        let bad = format!(r#"{{"iss":"{ISSUER}","aud":"{AUDIENCE}","sub":"a{esc}b","exp":{}}}"#, now + 300);
+        let tok = sign_token(r#"{"alg":"HS256"}"#, &bad, SECRET);
+        assert!(cfg.verify_token(&tok, &verifier, now).is_err(), "must reject esc={esc}");
+    }
+
+    // Leading/trailing whitespace and control chars on non-empty claims rejected before trimming.
+    for bad_sub in [" alice", "alice ", " alice ", "alice\u{007f}", "alice\n", "\t"] {
+        let claims = OidcClaims {
+            iss: ISSUER.into(),
+            aud: vec![AUDIENCE.into()],
+            sub: Some(bad_sub.into()),
+            preferred_username: None,
+            email: None,
+            email_verified: None,
+            exp: now + 300,
+            nbf: None,
+            iat: None,
+            extra: BTreeMap::new(),
+        };
+        assert!(cfg.resolve_role(&claims).is_err(), "must reject sub={bad_sub:?}");
+    }
+}

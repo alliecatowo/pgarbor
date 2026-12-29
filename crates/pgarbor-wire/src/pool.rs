@@ -442,12 +442,13 @@ impl<T> ConnectionPool<T> {
             }
         }
         let mut guard = ReleaseGuard { pool: self, returned: None, keep: !discard };
-        if guard.keep && !self.inner.config.reset_sql.is_empty() {
-            if let Some(ref reset_fn) = self.inner.reset_fn {
-                self.inner.stats.resets_total.fetch_add(1, Ordering::Relaxed);
-                if reset_fn(&mut backend, &self.inner.config.reset_sql).is_err() {
-                    guard.keep = false;
-                }
+        if guard.keep
+            && !self.inner.config.reset_sql.is_empty()
+            && let Some(ref reset_fn) = self.inner.reset_fn
+        {
+            self.inner.stats.resets_total.fetch_add(1, Ordering::Relaxed);
+            if reset_fn(&mut backend, &self.inner.config.reset_sql).is_err() {
+                guard.keep = false;
             }
         }
         if guard.keep {

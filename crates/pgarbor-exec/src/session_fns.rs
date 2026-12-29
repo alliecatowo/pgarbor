@@ -141,7 +141,7 @@ pub fn call(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum], arg_types: &[
         let xid = args.first().and_then(Datum::as_oid).ok_or_else(|| bad_arg(0))?;
         return Ok(Datum::Int4(if proc.prosrc == "xid_age" {
             // PG `xid_age`: permanent ids are infinitely old; reading the age assigns no id.
-            let now = ex.txn().xid().unwrap_or_else(|| ex.txn().next_txn_id());
+            let now = ex.txn().stable_latest_xid();
             id_age(now as u32, xid, FIRST_NORMAL_XID)
         } else {
             // No multixact is ever created, so the next one is still the first.

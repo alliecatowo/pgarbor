@@ -122,6 +122,7 @@ fn run_reclaim_pass_inner(db: &Database, cfg: &ReclaimWorkerConfig, now_us: u64,
     };
     let page_generation = directory::file_identity(&container.snapshot().directory())?.map_or(0, |r| r.page_generation);
     if coord.candidates().is_none() {
+        if container.has_pending_durable() { container.flush_durable()?; }
         let (_s, cands) = reclaim_mark_at(container, &BranchRootResolver, coord, page_generation, now_us, now_mono)?;
         if cands.candidates.is_empty() {
             coord.clear_candidates();

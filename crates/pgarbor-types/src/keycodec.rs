@@ -15,6 +15,7 @@
 //! - NULL: one byte `0x00` if `nulls_first` else `0xFF`.
 //! - non-NULL: one byte `0x80`, then BODY; if `desc`, every byte of BODY is bitwise inverted (`!b`).
 //!   All BODY encodings are prefix-free, so inversion keeps the order correct.
+//!
 //! BODY by type (after following domains to the base type):
 //! - bool: `0x00` / `0x01`.
 //! - int2/int4/int8: big-endian two's complement with the sign bit flipped (2/4/8 bytes).
@@ -742,11 +743,10 @@ fn encode_body(
                     Datum::Text(value) => {
                         let key = order.key(env.database_text().ctype, value)?;
                         // citext sorts by the collation; its own bytes then tell unequal values apart.
-                        if order == Order::Citext {
-                            if let TextOrder::Icu(c) = env.text_order() {
+                        if order == Order::Citext
+                            && let TextOrder::Icu(c) = env.text_order() {
                                 put_bytes(out, &c.sort_key(&String::from_utf8_lossy(&key)));
                             }
-                        }
                         encode_body(env, oids::BYTEA, &Datum::Bytea(key), declared_elems, out)?;
                     }
                     _ => return Err(type_mismatch("text", d)),

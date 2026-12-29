@@ -21,7 +21,7 @@
 //!   `a column definition list is required for functions returning "record"` in FROM; elsewhere this
 //!   module raises 0A000 `could not determine row type for result of ..`. Field values are produced
 //!   with the column type's input function applied to the JSON text (strings unescaped).
-//! Oracle: `select * from jsonb_each('{"a":1,"b":[2]}')` → (a, 1), (b, [2]).
+//!   Oracle: `select * from jsonb_each('{"a":1,"b":[2]}')` → (a, 1), (b, [2]).
 //!
 //! Implementation notes (PG parity):
 //! - json sources keep the verbatim token text of nested values (`json_each` value `[2, 3]` keeps the
@@ -605,11 +605,10 @@ fn populate_row(
         }
         _ => None,
     };
-    if let Some(b) = &base {
-        if obj.is_empty() {
+    if let Some(b) = &base
+        && obj.is_empty() {
             return Ok(b.clone().into_owned());
         }
-    }
     let mut out = Vec::with_capacity(fields.len());
     for (i, f) in fields.iter().enumerate() {
         if f.dropped {

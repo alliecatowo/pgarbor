@@ -63,9 +63,14 @@ def _parse_docker_port(output: str) -> int:
     raise RuntimeError(f"could not parse mapped port from docker port output: {output!r}")
 
 
+def _format_host_spec(host: str) -> str:
+    return f"[{host}]" if ":" in host and not (host.startswith("[") and host.endswith("]")) else host
+
+
 def _default_probe_tcp(host: str, port: int, timeout: float) -> bool:
+    probe_host = host[1:-1] if host.startswith("[") and host.endswith("]") else host
     try:
-        with socket.create_connection((host, port), timeout=timeout):
+        with socket.create_connection((probe_host, port), timeout=timeout):
             return True
     except OSError:
         return False
@@ -171,7 +176,7 @@ class PGArborContainer:
         if self.name:
             cmd.extend(["--name", self.name])
 
-        host_spec = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+        host_spec = _format_host_spec(self.host)
         publish = f"{host_spec}:{self.host_port}:{self.port}" if self.host_port else f"{host_spec}::{self.port}"
         cmd.extend(["-p", publish])
 
@@ -278,7 +283,7 @@ class PGArborContainer:
             db_part = f"{quote(self.dbname, safe='')}%40{quote(target_branch, safe='')}"
         else:
             db_part = quote(self.dbname, safe="")
-        host_spec = f"[{self.host}]" if ":" in self.host and not self.host.startswith("[") else self.host
+        host_spec = _format_host_spec(self.host)
         url = f"{scheme}://{auth}@{host_spec}:{port}/{db_part}"
         if query:
             url = f"{url}?{urlencode(query)}"

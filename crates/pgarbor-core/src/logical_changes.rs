@@ -595,13 +595,13 @@ impl LogicalChangeLog {
         let mut state = self.lock();
         let scope = state.scopes.entry((record.branch, record.database)).or_default();
         if let Some(last) = scope.commits.last() {
-            if record.commit_seq < last.commit_seq || record.lsn < last.lsn {
+            if record.commit_seq < last.commit_seq {
                 return Err(PgError::internal(format!(
                     "logical change log out of order: got commit_seq {} (lsn {}) after {} (lsn {})",
                     record.commit_seq.0, record.lsn, last.commit_seq.0, last.lsn
                 )));
             }
-            if record.lsn == last.lsn {
+            if record.lsn <= last.lsn {
                 record.lsn = last.end_lsn;
             }
             if record.end_lsn <= record.lsn {

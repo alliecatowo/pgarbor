@@ -195,8 +195,8 @@ fn apply(node: Flat, rule: &Rule, budget: &mut usize) -> TsResult<Option<Flat>> 
     let node = match node {
         Flat::Set { and, mut children, sign: own } => {
             // A subset of the children may match a target with the same operator.
-            if let Flat::Set { and: other, children: wanted, .. } = &rule.target {
-                if *other == and && children.len() > wanted.len() && mine & wanted_sign == wanted_sign {
+            if let Flat::Set { and: other, children: wanted, .. } = &rule.target
+                && *other == and && children.len() > wanted.len() && mine & wanted_sign == wanted_sign {
                     let mut used = vec![false; children.len()];
                     let all = wanted.iter().all(|w| {
                         let at = (0..children.len()).find(|&i| !used[i] && flat_cmp(&children[i], w).is_eq());
@@ -227,7 +227,6 @@ fn apply(node: Flat, rule: &Rule, budget: &mut usize) -> TsResult<Option<Flat>> 
                         return Ok(set);
                     }
                 }
-            }
             let mut rest = Vec::new();
             for child in children {
                 rest.extend(apply(child, rule, budget)?);

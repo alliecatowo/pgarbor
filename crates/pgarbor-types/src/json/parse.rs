@@ -225,12 +225,11 @@ fn normalize_object(encoding: i32, mut pairs: Vec<(String, Jsonb)>) -> Jsonb {
     pairs.sort_by(|a, b| jsonb_key_cmp_in(encoding, &a.0, &b.0));
     let mut out: Vec<(String, Jsonb)> = Vec::with_capacity(pairs.len());
     for (k, v) in pairs {
-        if let Some(last) = out.last_mut() {
-            if last.0 == k {
+        if let Some(last) = out.last_mut()
+            && last.0 == k {
                 last.1 = v;
                 continue;
             }
-        }
         out.push((k, v));
     }
     Jsonb::Object(out)

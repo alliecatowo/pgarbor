@@ -111,11 +111,10 @@ impl Analyzer {
     fn filtered(&self, before: &[Arc<Dictionary>], word: &str) -> String {
         let mut word = word.to_string();
         for dictionary in before {
-            if matches!(dictionary.as_ref(), Dictionary::Unaccent(_)) {
-                if let Some(found) = dictionary.lexize(self.ctype, &word).and_then(|mut l| l.pop()) {
+            if matches!(dictionary.as_ref(), Dictionary::Unaccent(_))
+                && let Some(found) = dictionary.lexize(self.ctype, &word).and_then(|mut l| l.pop()) {
                     word = found.text;
                 }
-            }
         }
         word
     }

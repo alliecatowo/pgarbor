@@ -294,7 +294,7 @@ fn container(header: u32, children: usize, out: &mut Vec<u8>) -> usize {
 /// Stores the entry of child number `i`; `end` is where the children end so far.
 fn child(entry: u32, i: usize, end: &mut u32, entries: usize, out: &mut [u8]) {
     *end += entry & JENTRY_LENGTH;
-    let entry = if i % JB_OFFSET_STRIDE == 0 { entry & !JENTRY_LENGTH | *end | JENTRY_HAS_OFF } else { entry };
+    let entry = if i.is_multiple_of(JB_OFFSET_STRIDE) { entry & !JENTRY_LENGTH | *end | JENTRY_HAS_OFF } else { entry };
     put_u32(out, entries + 4 * i, entry);
 }
 

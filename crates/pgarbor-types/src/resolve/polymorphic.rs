@@ -259,8 +259,8 @@ fn resolve_compatible(env: &dyn TypeEnv, f: &mut Family, declared: &[Oid], mut i
             }
         }
     }
-    if let Some(subtype) = subtype {
-        if subtype != f.elem {
+    if let Some(subtype) = subtype
+        && subtype != f.elem {
             let (d, t) = if declared.contains(&oids::ANYCOMPATIBLERANGE) {
                 (oids::ANYCOMPATIBLERANGE, f.range)
             } else {
@@ -273,7 +273,6 @@ fn resolve_compatible(env: &dyn TypeEnv, f: &mut Family, declared: &[Oid], mut i
                 display_name(env, f.elem)
             )));
         }
-    }
     if declared.contains(&oids::ANYCOMPATIBLENONARRAY) && is_array_type(env, base_type(env, f.elem)) {
         return Err(mismatch(format!(
             "type matched to anycompatiblenonarray is an array type: {}",

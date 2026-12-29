@@ -372,11 +372,10 @@ impl Ispell {
             let mut words = lowered.split_whitespace();
             match words.next() {
                 Some("compoundwords") => {
-                    if words.next() == Some("controlled") {
-                        if let Some(flag) = line.split_whitespace().nth(2).and_then(|w| w.chars().next()) {
+                    if words.next() == Some("controlled")
+                        && let Some(flag) = line.split_whitespace().nth(2).and_then(|w| w.chars().next()) {
                             self.compound_flags.insert(flag.to_string(), COMPOUND);
                         }
-                    }
                 }
                 Some("suffixes") => section = Some(true),
                 Some("prefixes") => section = Some(false),
@@ -542,11 +541,10 @@ impl Ispell {
             push(word);
         }
         for prefix in self.affixes.iter().filter(|a| !a.suffix) {
-            if let Some(stem) = self.strip_affix(word, prefix, part, None) {
-                if self.find(&stem, Some(&prefix.flag), part) {
+            if let Some(stem) = self.strip_affix(word, prefix, part, None)
+                && self.find(&stem, Some(&prefix.flag), part) {
                     push(&stem);
                 }
-            }
         }
         for suffix in self.affixes.iter().filter(|a| a.suffix) {
             let Some(stem) = self.strip_affix(word, suffix, part, None) else { continue };

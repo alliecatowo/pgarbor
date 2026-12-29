@@ -653,7 +653,7 @@ mod shortest_tests {
         // PostgreSQL 18.6 output.
         assert_eq!(format_float4(42_874_232.0, 1).unwrap(), "4.2874232e+07");
         assert_eq!(format_float8(-955_574e15, 1).unwrap(), "-9.555740000000001e+20");
-        assert_eq!(format_float4(0.000_244_140_625, 1).unwrap(), "0.00024414062");
+        assert_eq!(format_float4(0.000_244_140_63, 1).unwrap(), "0.00024414062");
         assert_eq!(format_float8(0.1, 1).unwrap(), "0.1");
         assert_eq!(format_float4(1.5, 1).unwrap(), "1.5");
     }

@@ -208,4 +208,38 @@ fn append_detects_rotation_truncation_and_same_length_overwrites() {
     drop(f);
     let err = tail.append_at(2, sample_event("e2", "bbbb")).expect_err("tail overwrite+append must fail");
     assert_eq!(err.sqlstate.code(), "XX001");
+
+    // 6. Same-length forged valid chain rewrite must fail even if rewritten records verify standalone.
+    let forge_path = dir.path().join("forge.jsonl");
+    let forge = AuditLog::open(&forge_path).expect("open forge");
+    let r1 = forge.append_at(100, sample_event("e1", "aaaa")).expect("r1");
+    let r2 = forge.append_at(200, sample_event("e2", "bbbb")).expect("r2");
+    let forged_e1 = sample_event("e1", "xxxx");
+    let forged_wo1 = canonical_without_hash(1, 100, &forged_e1, GENESIS_PREV_HASH);
+    let forged_h1 = compute_hash(GENESIS_PREV_HASH, &forged_wo1);
+    let forged_e2 = sample_event("e2", "yyyy");
+    let forged_wo2 = canonical_without_hash(2, 200, &forged_e2, &forged_h1);
+    let forged_h2 = compute_hash(&forged_h1, &forged_wo2);
+    let mut forged_buf = format!(
+        "{},\"hash\":\"{forged_h1}\"}}\n{},\"hash\":\"{forged_h2}\"}}\n",
+        &forged_wo1[..forged_wo1.len() - 1],
+        &forged_wo2[..forged_wo2.len() - 1],
+    );
+    assert_eq!(forged_buf.len(), std::fs::metadata(&forge_path).expect("meta").len() as usize);
+    assert_ne!(forged_h2, r2.hash);
+    let _ = r1;
+    // Wait briefly so mtime/ctime changes on filesystems with coarse timestamps.
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    std::fs::write(&forge_path, forged_buf.as_bytes()).expect("write forged chain");
+    assert!(verify_chain(&forge_path).expect("standalone forged chain").valid);
+    let err = forge.append_at(300, sample_event("e3", "cccc")).expect_err("forged rewrite must fail");
+    assert_eq!(err.sqlstate.code(), "XX001");
+    forged_buf.clear();
+
+    // 7. Oversized append record is rejected before writing.
+    let big_path = dir.path().join("big_append.jsonl");
+    let big = AuditLog::open(&big_path).expect("open big");
+    let err = big.append_at(1, sample_event("e", &"z".repeat(MAX_LINE_BYTES))).expect_err("oversized append");
+    assert_eq!(err.sqlstate.code(), "22023");
+    assert_eq!(std::fs::metadata(&big_path).expect("meta").len(), 0);
 }

@@ -491,7 +491,7 @@ fn format_g(v: f64, prec: usize) -> String {
         let int_len = (exp + 1) as usize;
         if digits.len() <= int_len {
             let mut s = digits.to_string();
-            s.extend(std::iter::repeat('0').take(int_len - digits.len()));
+            s.extend(std::iter::repeat_n('0', int_len - digits.len()));
             s
         } else {
             format!("{}.{}", &digits[..int_len], &digits[int_len..])
@@ -900,9 +900,9 @@ pub fn nbase_groups(d: &BigDecimal) -> (Vec<u16>, i64) {
     let lead_pad = (4 - int_len % 4) % 4;
     let trail_pad = (4 - frac_len % 4) % 4;
     let mut all: Vec<u8> = Vec::with_capacity(lead_pad + digits.len() + trail_pad);
-    all.extend(std::iter::repeat(b'0').take(lead_pad));
+    all.extend(std::iter::repeat_n(b'0', lead_pad));
     all.extend_from_slice(&digits);
-    all.extend(std::iter::repeat(b'0').take(trail_pad));
+    all.extend(std::iter::repeat_n(b'0', trail_pad));
     let int_groups = ((int_len + lead_pad) / 4) as i64;
     let groups: Vec<u16> = all
         .chunks(4)

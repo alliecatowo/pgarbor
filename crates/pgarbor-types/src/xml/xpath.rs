@@ -173,7 +173,7 @@ enum Axis {
     Parent,
     Preceding,
     PrecedingSibling,
-    SelfAxis,
+    CurrentNode,
 }
 
 #[derive(Debug, Clone)]
@@ -279,7 +279,7 @@ impl ExprParser {
         }
         if minus > 0 {
             e = Expr::Negate(Box::new(e));
-            if minus % 2 == 0 {
+            if minus.is_multiple_of(2) {
                 e = Expr::Negate(Box::new(e));
             }
         }
@@ -351,7 +351,7 @@ impl ExprParser {
 
     fn step(&mut self) -> Result<Step, Error> {
         if self.eat(".") {
-            return Ok(Step { axis: Axis::SelfAxis, test: Test::Node, predicates: Vec::new() });
+            return Ok(Step { axis: Axis::CurrentNode, test: Test::Node, predicates: Vec::new() });
         }
         if self.eat("..") {
             return Ok(Step { axis: Axis::Parent, test: Test::Node, predicates: Vec::new() });
@@ -359,8 +359,8 @@ impl ExprParser {
         let mut axis = Axis::Child;
         if self.eat("@") {
             axis = Axis::Attribute;
-        } else if let Some(Token::Name(None, name)) = self.peek() {
-            if matches!(self.tokens.get(self.pos + 1), Some(Token::Punct("::"))) {
+        } else if let Some(Token::Name(None, name)) = self.peek()
+            && matches!(self.tokens.get(self.pos + 1), Some(Token::Punct("::"))) {
                 axis = match name.as_str() {
                     "ancestor" => Axis::Ancestor,
                     "ancestor-or-self" => Axis::AncestorOrSelf,
@@ -374,12 +374,11 @@ impl ExprParser {
                     "parent" => Axis::Parent,
                     "preceding" => Axis::Preceding,
                     "preceding-sibling" => Axis::PrecedingSibling,
-                    "self" => Axis::SelfAxis,
+                    "self" => Axis::CurrentNode,
                     _ => return Err(INVALID),
                 };
                 self.pos += 2;
             }
-        }
         let Some(Token::Name(prefix, name)) = self.peek().cloned() else { return Err(INVALID) };
         self.pos += 1;
         let test = if prefix.is_none() && Self::node_type(&name) && self.eat("(") {
@@ -489,7 +488,7 @@ pub fn format_number(n: f64) -> String {
         }
     };
     let abs = n.abs();
-    if abs > 1e9 || abs < 1e-5 {
+    if !(1e-5..=1e9).contains(&abs) {
         let s = format!("{n:.14e}");
         let (mantissa, exponent) = s.split_once('e').unwrap_or((s.as_str(), "0"));
         let exponent: i32 = exponent.parse().unwrap_or(0);
@@ -714,7 +713,7 @@ impl Evaluator<'_> {
         let element = n.ns == 0 && node.kind == Kind::Element;
         let mut out = Vec::new();
         match axis {
-            Axis::SelfAxis => out.push(n),
+            Axis::CurrentNode => out.push(n),
             Axis::Child if n.ns == 0 => out.extend(node.children.iter().map(|&c| NodeRef::node(c))),
             Axis::Descendant | Axis::DescendantOrSelf => {
                 if axis == Axis::DescendantOrSelf {

@@ -50,14 +50,36 @@ const OWN_STATS_STAMP_KEY: [u8; 17] = [
     0, 0, 0, 3, b'c', b'a', b't', b':', b's', b't', b'a', b't', b's', b':', b'o', b'w', b'n',
 ];
 
+/// RAII guard releasing uncompleted logical commit reservations on error or unwind.
+pub(crate) struct LogicalReserveGuard<'a> {
+    engine: &'a crate::engine::Engine,
+    xids: Vec<u64>,
+}
+
+impl<'a> LogicalReserveGuard<'a> {
+    pub(crate) fn new(engine: &'a crate::engine::Engine) -> Self { Self { engine, xids: Vec::new() } }
+    pub(crate) fn reserve(&mut self, xid: u64, seq: CommitSeq) {
+        if self.engine.reserve_logical_commit(xid, seq) { self.xids.push(xid); }
+    }
+    pub(crate) fn disarm(mut self) { self.xids.clear(); }
+}
+
+impl Drop for LogicalReserveGuard<'_> {
+    fn drop(&mut self) {
+        for &xid in &self.xids { self.engine.unreserve_logical_commit(xid); }
+    }
+}
+
 impl crate::engine::Engine {
     /// Reserve `(xid, seq)` under the container writer lock so later commits cannot flush ahead of it.
-    pub(crate) fn reserve_logical_commit(&self, xid: u64, seq: CommitSeq) {
-        if !self.has_logical_slots() { return; }
+    pub(crate) fn reserve_logical_commit(&self, xid: u64, seq: CommitSeq) -> bool {
+        if !self.has_logical_slots() { return false; }
         let pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
         if pending.contains_key(&xid) {
             self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).insert(xid, (seq, false));
+            return true;
         }
+        false
     }
 
     /// Release an uncommitted reservation (keeps `logical_pending` intact for prepared retry).
@@ -70,6 +92,79 @@ impl crate::engine::Engine {
     pub(crate) fn record_logical_committed_at_head(&self, xid: u64) {
         let _flush_guard = self.logical_flush_mu.lock().unwrap_or_else(|e| e.into_inner());
         self.record_logical_committed(xid, self.container().commit_seq());
+    }
+
+    /// Read the highest recorded `page_generation` across file identity, backup, and replication metadata.
+    pub(crate) fn read_page_generation(container: &pgarbor_storage::Container) -> Result<u64> {
+        let snap = container.snapshot();
+        let dir = snap.directory();
+        let id_gen = directory::file_identity(&dir)?.map_or(0, |r| r.page_generation);
+        let bkp_gen = match dir.get(pgarbor_storage::backup::META_BACKUP_IDENTITY)? {
+            Some(b) => serde_json::from_slice::<pgarbor_storage::backup::SourceIdentity>(&b)
+                .map_err(|e| pgarbor_storage::error::corrupt(format!("bad backup identity metadata: {e}")))?.page_generation,
+            None => 0,
+        };
+        let repl_gen = match dir.get(b"Mpage_generation")? {
+            Some(b) => u64::from_le_bytes(<[u8; 8]>::try_from(b.as_slice())
+                .map_err(|_| pgarbor_common::PgError::corruption("malformed Mpage_generation"))?),
+            None => 0,
+        };
+        Ok(id_gen.max(bkp_gen).max(repl_gen))
+    }
+
+    /// Inspect `<path>.wal` on open (even when `options.micro_wal == false`), replay on writable
+    /// open, fail closed `55000` on read-only open with un-checkpointed frames, and attach or unlink.
+    pub(crate) fn recover_or_attach_wal(
+        container: &pgarbor_storage::Container, path: &std::path::Path, options: &crate::options::EngineOptions,
+    ) -> Result<()> {
+        let sb = container.superblock();
+        let vfs = container.vfs();
+        if options.micro_wal && (vfs.is_encrypted() || (sb.feature_flags & pgarbor_storage::FEATURE_ENCRYPTED_PAGES) != 0) {
+            return Err(pgarbor_storage::wal::wal_enc_error());
+        }
+        let wal_path = pgarbor_storage::wal::wal_path_for(path);
+        let wal_exists = vfs.exists(&wal_path).map_err(|e| pgarbor_storage::error::open_failed(&wal_path, &e))?;
+        let page_gen = Self::read_page_generation(container)?;
+        if wal_exists {
+            if options.read_only {
+                let file = vfs.open(&wal_path, pgarbor_storage::OpenMode::ReadOnly)
+                    .map_err(|e| pgarbor_storage::error::open_failed(&wal_path, &e))?;
+                let report = pgarbor_storage::wal::read_valid_frames(file.as_ref(), &wal_path, &sb, page_gen)?;
+                if !report.frames.is_empty() {
+                    return Err(pgarbor_common::PgError::new(
+                        pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("cannot open database \"{}\" read-only: micro-WAL \"{}\" contains {} un-checkpointed frame(s)",
+                            path.display(), wal_path.display(), report.frames.len()),
+                    ));
+                }
+                return Ok(());
+            }
+            let (mut wal, _rep) = pgarbor_storage::wal::MicroWal::open(
+                Arc::clone(vfs), &wal_path, &sb, page_gen, options.sync,
+            )?;
+            wal.checkpoint_into(container, page_gen)?;
+            let page_gen_after = Self::read_page_generation(container)?;
+            if options.micro_wal {
+                if page_gen_after != page_gen {
+                    wal.reset(container.commit_seq(), page_gen_after)?;
+                }
+                container.attach_wal(wal, page_gen_after);
+            } else {
+                drop(wal);
+                match vfs.remove_file(&wal_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(pgarbor_common::PgError::io(&format!("could not remove file \"{}\"", wal_path.display()), &e)),
+                }
+                if options.sync == pgarbor_storage::SyncMode::Full {
+                    let dir = pgarbor_storage::io::parent_dir(&wal_path);
+                    vfs.sync_dir(&dir).map_err(|e| pgarbor_storage::error::fsync_failed(&dir, &e))?;
+                }
+            }
+        } else if options.micro_wal && !options.read_only {
+            container.create_and_attach_wal(page_gen)?;
+        }
+        Ok(())
     }
 }
 
@@ -300,19 +395,12 @@ impl Txn {
         };
         // Lets a snapshot tell that this id is finished as soon as the head shows the commit.
         let commit_seq = w.commit_seq();
-        if let Some(xid) = self.xid {
-            engine.reserve_logical_commit(xid.0, commit_seq);
-        }
+        let mut reserve = LogicalReserveGuard::new(&engine);
+        if let Some(xid) = self.xid { reserve.reserve(xid.0, commit_seq); }
         self.session.update_activity(|a| a.xid_commit_seq = Some(commit_seq));
         let seq = match w.commit() {
-            Ok(s) => s,
-            Err(e) => {
-                if let Some(xid) = self.xid {
-                    engine.unreserve_logical_commit(xid.0);
-                }
-                self.abandon_commit();
-                return Err(e);
-            }
+            Ok(s) => { reserve.disarm(); s }
+            Err(e) => { drop(reserve); self.abandon_commit(); return Err(e); }
         };
 
         // 5. Durable: clear flushed pending ceilings and invalidate cached sequence state before
@@ -603,5 +691,256 @@ mod tests {
         e.finish_prepared("g_ok", true).unwrap();
         e.flush_logical_committed_checked().unwrap();
         assert_eq!(e.logical_change_log().commits_since(main.id, 5, 0, Any).len(), 1);
+    }
+
+    #[test]
+    fn slot_drop_mid_commit_and_reserve_guard_prevent_leaks() {
+        use crate::engine::Engine;
+        use crate::logical_changes::LogicalChangeKind::Message;
+        use crate::options::{EngineOptions, SessionRequest};
+        use pgarbor_branches::BranchRef;
+        use pgarbor_storage::MemVfs;
+        use std::path::Path;
+
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let e = Engine::create(Path::new("/logical-leak.pga"), &opts).unwrap();
+        let main = e.branches().get(&BranchRef::name("main")).unwrap();
+        let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut sopts = crate::logical_slots::CreateSlotOptions::new("dropme", "pgoutput");
+        (sopts.temporary, sopts.export_snapshot) = (true, false);
+        e.logical_slots().create_slot_with_snapshot(&e, &s, &sopts, e.logical_change_log(), Some(std::time::Duration::from_secs(1))).unwrap();
+
+        // Reserve XID 200, drop the slot mid-commit, then record_logical_committed must clean both maps.
+        let xid = 200u64;
+        e.record_logical_change(s.id(), main.id, 5, xid, None, Message { transactional: true, prefix: "m".into(), content: b"x".to_vec() });
+        assert!(e.reserve_logical_commit(xid, CommitSeq(10)));
+        e.logical_slots().drop_slot("dropme", Some(s.id())).unwrap();
+        e.record_logical_committed(xid, CommitSeq(10));
+        assert!(e.logical_pending.lock().unwrap().is_empty());
+        assert!(e.logical_committed.lock().unwrap().is_empty());
+
+        // Re-add slot; verify orphaned reservation without pending is pruned by flush_logical_committed_checked
+        // and does not wedge a subsequent committed txn at higher commit_seq.
+        let mut sopts2 = crate::logical_slots::CreateSlotOptions::new("keep", "pgoutput");
+        (sopts2.temporary, sopts2.export_snapshot) = (true, false);
+        e.logical_slots().create_slot_with_snapshot(&e, &s, &sopts2, e.logical_change_log(), Some(std::time::Duration::from_secs(1))).unwrap();
+        e.logical_committed.lock().unwrap().insert(999, (CommitSeq(5), false));
+        let xid_ok = 201u64;
+        e.record_logical_change(s.id(), main.id, 5, xid_ok, None, Message { transactional: true, prefix: "ok".into(), content: b"y".to_vec() });
+        e.record_logical_committed(xid_ok, CommitSeq(12));
+        e.flush_logical_committed_checked().unwrap();
+        assert!(!e.logical_committed.lock().unwrap().contains_key(&999));
+        assert_eq!(e.logical_change_log().commits_since(main.id, 5, 0, crate::logical_changes::OriginFilter::Any).len(), 1);
+
+        // LogicalReserveGuard unreserves on drop/unwind, and keeps completed entry when disarmed.
+        let xid_g = 202u64;
+        e.record_logical_change(s.id(), main.id, 5, xid_g, None, Message { transactional: true, prefix: "g".into(), content: b"z".to_vec() });
+        {
+            let mut g = LogicalReserveGuard::new(&e);
+            g.reserve(xid_g, CommitSeq(13));
+            assert!(e.logical_committed.lock().unwrap().contains_key(&xid_g));
+        }
+        assert!(!e.logical_committed.lock().unwrap().contains_key(&xid_g));
+        let mut g2 = LogicalReserveGuard::new(&e);
+        g2.reserve(xid_g, CommitSeq(14));
+        e.record_logical_committed(xid_g, CommitSeq(14));
+        g2.disarm();
+        assert_eq!(e.logical_committed.lock().unwrap().get(&xid_g), Some(&(CommitSeq(14), true)));
+    }
+
+    #[test]
+    fn logical_append_multi_writer_same_and_consecutive_batches() {
+        use crate::logical_changes::{commit_lsn_for_seq, LogicalChangeLog, LogicalChangeRecorder, OriginFilter::Any, WalLevel};
+        use pgarbor_common::BranchId;
+
+        let log = LogicalChangeLog::new();
+        let b = BranchId([1u8; 16]);
+        let make_rec = |xid: u64, seq: u64| {
+            let mut r = LogicalChangeRecorder::new(WalLevel::Logical, b, 5, xid);
+            r.record_message(true, "p".into(), vec![xid as u8]);
+            r.finish_commit(CommitSeq(seq), 100).unwrap()
+        };
+        // 3 writers in batch 1 (same commit_seq 10) + 2 consecutive 2-writer batches (11, 12).
+        for (xid, seq) in [(1, 10), (2, 10), (3, 10), (4, 11), (5, 11), (6, 12), (7, 12)] {
+            log.append(make_rec(xid, seq)).unwrap();
+        }
+        let recs = log.commits_since(b, 5, 0, Any);
+        assert_eq!(recs.len(), 7);
+        for w in recs.windows(2) {
+            assert!(w[1].commit_seq >= w[0].commit_seq);
+            assert!(w[1].lsn >= w[0].end_lsn, "lsns must strictly advance: {:?}", recs.iter().map(|r| (r.commit_seq.0, r.lsn, r.end_lsn)).collect::<Vec<_>>());
+        }
+        // Strictly decreasing commit_seq is still rejected.
+        let mut reg = make_rec(8, 11);
+        reg.lsn = commit_lsn_for_seq(CommitSeq(99));
+        assert!(log.append(reg).is_err());
+    }
+
+    #[test]
+    fn group_commit_three_logical_writers_and_only_pending_concurrent() {
+        use crate::engine::Engine;
+        use crate::logical_changes::{LogicalChangeKind::Message, OriginFilter::Any};
+        use crate::options::{EngineOptions, SessionRequest};
+        use crate::sequence::{state::SequenceParams, store};
+        use crate::types::TxnOptions;
+        use pgarbor_branches::BranchRef;
+        use pgarbor_common::KvWrite;
+        use pgarbor_storage::MemVfs;
+        use std::path::Path;
+
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let e = Engine::create(Path::new("/gc-logical-3w.pga"), &opts).unwrap();
+        let main = e.branches().get(&BranchRef::name("main")).unwrap();
+        let s0 = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let params = SequenceParams { name: "seq1".into(), increment: 1, min_value: 1, max_value: 1000, start: 1, cache: 5, cycle: false };
+        let mut st = e.begin(&s0, &TxnOptions::default()).unwrap();
+        store::create(&mut st, 16384, &params).unwrap();
+        st.commit().unwrap();
+        let mut sopts = crate::logical_slots::CreateSlotOptions::new("gc_slot", "pgoutput");
+        (sopts.temporary, sopts.export_snapshot) = (true, false);
+        e.logical_slots().create_slot_with_snapshot(&e, &s0, &sopts, e.logical_change_log(), Some(std::time::Duration::from_secs(1))).unwrap();
+
+        // Fire 3 writing sessions + 1 only_pending session concurrently across 2 waves.
+        for wave in 0..2u32 {
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let mut handles = Vec::new();
+            for tid in 0..4u32 {
+                let (e, b, main_id, params) = (Arc::clone(&e), Arc::clone(&barrier), main.id, params.clone());
+                handles.push(std::thread::spawn(move || {
+                    let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+                    let mut txn = e.begin(&s, &TxnOptions::default()).unwrap();
+                    txn.begin_statement().unwrap();
+                    if tid == 3 {
+                        let _ = store::nextval(&mut txn, 16384, &params).unwrap();
+                    } else {
+                        txn.kv("INSERT").put(format!("k{wave}_{tid}").as_bytes(), b"v").unwrap();
+                    }
+                    let xid = txn.request_xid().0;
+                    e.record_logical_change(s.id(), main_id, 5, xid, None, Message { transactional: true, prefix: "gc".into(), content: vec![wave as u8, tid as u8] });
+                    b.wait();
+                    txn.commit().unwrap();
+                }));
+            }
+            for h in handles { h.join().unwrap(); }
+            e.flush_logical_committed_checked().unwrap();
+        }
+        assert_eq!(e.logical_change_log().commits_since(main.id, 5, 0, Any).len(), 8);
+    }
+
+    #[test]
+    fn engine_micro_wal_crash_matrix() {
+        use crate::engine::Engine;
+        use crate::options::{EngineOptions, SessionRequest};
+        use crate::types::TxnOptions;
+        use pgarbor_branches::BranchRef;
+        use pgarbor_common::{KvRead, KvWrite};
+        use pgarbor_storage::{CompactOptions, EncryptedVfs, EncryptionKey, MemVfs, SyncMode, Vfs};
+        use std::path::Path;
+
+        let snapshot_vfs = |src: &MemVfs, db: &Path, wal: &Path| -> MemVfs {
+            let dst = MemVfs::new();
+            dst.write_bytes(db, src.read_bytes(db).unwrap());
+            if src.exists(wal).unwrap() { dst.write_bytes(wal, src.read_bytes(wal).unwrap()); }
+            dst
+        };
+        let put = |e: &Arc<Engine>, s: &crate::session::SessionHandle, k: &[u8], v: &[u8]| {
+            let mut txn = e.begin(s, &TxnOptions::default()).unwrap();
+            txn.begin_statement().unwrap();
+            txn.kv("INSERT").put(k, v).unwrap();
+            txn.commit().unwrap();
+        };
+        let get = |e: &Arc<Engine>, k: &[u8]| -> Option<Vec<u8>> {
+            let main = e.branches().get(&BranchRef::name("main")).unwrap();
+            e.branch_head(&main.id, 5).unwrap().get(k).unwrap()
+        };
+
+        let db_path = Path::new("/wal_matrix.pga");
+        let wal_path = pgarbor_storage::wal::wal_path_for(db_path);
+        let mem = Arc::new(MemVfs::new());
+        let opts = EngineOptions { vfs: Some(mem.clone()), sync: SyncMode::Full, micro_wal: true, ..Default::default() };
+        let e = Engine::create(db_path, &opts).unwrap();
+        let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        put(&e, &s, b"k1", b"v1");
+        put(&e, &s, b"k2", b"v2");
+        assert!(mem.exists(&wal_path).unwrap());
+
+        // Crash snapshot before close/flush_durable: .wal holds un-checkpointed commits.
+        let crash_ro = Arc::new(snapshot_vfs(&mem, db_path, &wal_path));
+        let ro_err = Engine::open(db_path, &EngineOptions { vfs: Some(crash_ro), read_only: true, ..Default::default() }).unwrap_err();
+        assert_eq!(ro_err.sqlstate.code(), "55000");
+
+        // Reopen with micro_wal=false replays .wal and unlinks it.
+        let crash_off = Arc::new(snapshot_vfs(&mem, db_path, &wal_path));
+        let e_off = Engine::open(db_path, &EngineOptions { vfs: Some(crash_off.clone()), micro_wal: false, ..Default::default() }).unwrap();
+        assert_eq!(get(&e_off, b"k1"), Some(b"v1".to_vec()));
+        assert_eq!(get(&e_off, b"k2"), Some(b"v2".to_vec()));
+        assert!(!crash_off.exists(&wal_path).unwrap());
+        e_off.close().unwrap();
+
+        // Reopen with micro_wal=true and torn tail replays valid prefix cleanly.
+        let crash_torn = Arc::new(snapshot_vfs(&mem, db_path, &wal_path));
+        let mut raw_wal = crash_torn.read_bytes(&wal_path).unwrap();
+        raw_wal.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22]);
+        crash_torn.write_bytes(&wal_path, raw_wal);
+        let e_torn = Engine::open(db_path, &EngineOptions { vfs: Some(crash_torn), micro_wal: true, ..Default::default() }).unwrap();
+        assert_eq!(get(&e_torn, b"k1"), Some(b"v1".to_vec()));
+        assert_eq!(get(&e_torn, b"k2"), Some(b"v2".to_vec()));
+        assert!(e_torn.container().has_wal());
+        e_torn.close().unwrap();
+
+        // Mixed synchronous_commit=off/on + large commit CoW fallback.
+        e.set_session_synchronous_commit(s.id(), crate::durability::SynchronousCommit::Off);
+        put(&e, &s, b"k_off", b"v_off");
+        e.set_session_synchronous_commit(s.id(), crate::durability::SynchronousCommit::On);
+        put(&e, &s, b"k_on", b"v_on");
+        let mut big = e.begin(&s, &TxnOptions::default()).unwrap();
+        big.begin_statement().unwrap();
+        big.kv("INSERT").put(b"k_big", &vec![b'Z'; 4096]).unwrap();
+        big.commit().unwrap();
+        put(&e, &s, b"k_after_big", b"v_after_big");
+
+        // 2PC prepare + crash snapshot + reopen + COMMIT PREPARED.
+        let mut tp = e.begin(&s, &TxnOptions::default()).unwrap();
+        tp.begin_statement().unwrap();
+        tp.kv("INSERT").put(b"k_2pc", b"v_2pc").unwrap();
+        tp.prepare_two_phase("g_wal", 10, 4).unwrap();
+        let crash_2pc = Arc::new(snapshot_vfs(&mem, db_path, &wal_path));
+        let e_2pc = Engine::open(db_path, &EngineOptions { vfs: Some(crash_2pc), micro_wal: true, ..Default::default() }).unwrap();
+        e_2pc.finish_prepared("g_wal", true).unwrap();
+        let crash_2pc_post = Arc::new(snapshot_vfs(&mem, db_path, &wal_path));
+        drop(crash_2pc_post);
+        assert_eq!(get(&e_2pc, b"k_2pc"), Some(b"v_2pc".to_vec()));
+        e_2pc.close().unwrap();
+
+        // compact() recreates .wal with bumped page_generation; subsequent commit survives crash.
+        e.compact(&CompactOptions::default()).unwrap();
+        assert!(e.container().has_wal());
+        let pg_after_compact = e.container().wal_page_generation();
+        assert!(pg_after_compact >= 1);
+        put(&e, &s, b"k_post_compact", b"v_post_compact");
+        let crash_compact = Arc::new(snapshot_vfs(&mem, db_path, &wal_path));
+        let e_post_compact = Engine::open(db_path, &EngineOptions { vfs: Some(crash_compact), micro_wal: true, ..Default::default() }).unwrap();
+        assert_eq!(get(&e_post_compact, b"k_post_compact"), Some(b"v_post_compact".to_vec()));
+        e_post_compact.close().unwrap();
+
+        // 8-writer concurrent group_commit with micro_wal=true.
+        let handles: Vec<_> = (0..8u32).map(|i| {
+            let e = Arc::clone(&e);
+            std::thread::spawn(move || {
+                let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+                put(&e, &s, format!("w{i}").as_bytes(), format!("v{i}").as_bytes());
+            })
+        }).collect();
+        for h in handles { h.join().unwrap(); }
+        for i in 0..8u32 { assert_eq!(get(&e, format!("w{i}").as_bytes()), Some(format!("v{i}").into_bytes())); }
+
+        // Clean close() unlinks .wal.
+        e.close().unwrap();
+        assert!(!mem.exists(&wal_path).unwrap());
+
+        // Encrypted + micro_wal=true fails closed with 0A000.
+        let enc_vfs = Arc::new(EncryptedVfs::new(MemVfs::new(), EncryptionKey::from_raw([0x44; 32])));
+        let enc_err = Engine::create(Path::new("/enc.pga"), &EngineOptions { vfs: Some(enc_vfs), micro_wal: true, ..Default::default() }).unwrap_err();
+        assert_eq!(enc_err.sqlstate.code(), "0A000");
     }
 }

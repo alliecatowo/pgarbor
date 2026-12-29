@@ -115,11 +115,11 @@ impl ConnRegistry {
     pub fn terminate_branch(&self, branch_id: &str) -> usize {
         let mut signaled = 0usize;
         for e in self.lock().values() {
-            if e.branch_id.as_deref() == Some(branch_id) {
-                if let Some(t) = &e.token {
-                    t.terminate();
-                    signaled += 1;
-                }
+            if e.branch_id.as_deref() == Some(branch_id)
+                && let Some(t) = &e.token
+            {
+                t.terminate();
+                signaled += 1;
             }
         }
         signaled

@@ -62,7 +62,7 @@ impl Default for BloomOptions {
 impl BloomOptions {
     /// PG `makeDefaultBloomOptions` (`blutils.c`).
     pub fn make_default() -> Self {
-        let bloom_length = (DEFAULT_BLOOM_LENGTH as usize + SIGN_WORD_BITS - 1) / SIGN_WORD_BITS;
+        let bloom_length = (DEFAULT_BLOOM_LENGTH as usize).div_ceil(SIGN_WORD_BITS);
         Self { bloom_length, bit_size: [DEFAULT_BLOOM_BITS; INDEX_MAX_KEYS] }
     }
 
@@ -102,7 +102,7 @@ impl BloomOptions {
             }
         }
         // Convert signature length from # of bits to # of words, rounding up (`bloptions`).
-        opts.bloom_length = (length_bits as usize + SIGN_WORD_BITS - 1) / SIGN_WORD_BITS;
+        opts.bloom_length = (length_bits as usize).div_ceil(SIGN_WORD_BITS);
         Ok(opts)
     }
 

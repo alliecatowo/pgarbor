@@ -514,12 +514,11 @@ pub fn make_multirange(env: &dyn TypeEnv, type_oid: Oid, ranges: Vec<Range>) -> 
     }
     let mut out: Vec<Range> = Vec::with_capacity(ranges.len());
     for r in ranges {
-        if let Some(last) = out.last_mut() {
-            if sub.overlaps(last, &r)? || sub.adjacent(last, &r)? {
+        if let Some(last) = out.last_mut()
+            && (sub.overlaps(last, &r)? || sub.adjacent(last, &r)?) {
                 *last = sub.union(last, &r, false)?;
                 continue;
             }
-        }
         out.push(r);
     }
     Ok(Multirange { type_oid, ranges: out })

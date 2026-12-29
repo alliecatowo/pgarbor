@@ -1172,7 +1172,7 @@ mod tests {
         let a = Datum::record(vec![Datum::Int4(1), Datum::Null]);
         assert!(record_eq_value(&fctx, &a, &a).is_err());
         let b = Datum::record(vec![Datum::Int4(2), Datum::Null]);
-        assert_eq!(record_eq_value(&fctx, &a, &b).unwrap(), false);
+        assert!(!record_eq_value(&fctx, &a, &b).unwrap());
     }
 
     #[test]
@@ -1244,8 +1244,8 @@ mod tests {
     fn values_image_eq_treats_null_as_equal_only_to_null() {
         let zero = Datum::Int4(0);
         assert!(values_image_eq(&[Datum::Null, zero.clone()], &[Datum::Null, Datum::Int4(0)]).unwrap());
-        assert!(!values_image_eq(&[Datum::Null], &[zero.clone()]).unwrap());
-        assert!(!values_image_eq(&[zero.clone()], &[Datum::Int4(1)]).unwrap());
+        assert!(!values_image_eq(&[Datum::Null], std::slice::from_ref(&zero)).unwrap());
+        assert!(!values_image_eq(std::slice::from_ref(&zero), &[Datum::Int4(1)]).unwrap());
         assert!(values_image_eq(&[], &[]).unwrap());
     }
 }

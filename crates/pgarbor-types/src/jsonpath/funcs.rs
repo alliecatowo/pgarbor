@@ -68,15 +68,14 @@ fn exists(args: &[Datum], ctx: &FuncCtx, tz: bool, silent: bool) -> Result<Datum
 
 fn matches(args: &[Datum], ctx: &FuncCtx, tz: bool, silent: bool) -> Result<Datum> {
     run(args, ctx, tz, silent, false, |_, found| {
-        if !found.suppressed {
-            if let [Item::Json(j)] = found.items.as_slice() {
+        if !found.suppressed
+            && let [Item::Json(j)] = found.items.as_slice() {
                 match j.as_ref() {
                     Jsonb::Bool(b) => return Ok(Datum::Bool(*b)),
                     Jsonb::Null => return Ok(Datum::Null),
                     _ => {}
                 }
             }
-        }
         if silent {
             return Ok(Datum::Null);
         }

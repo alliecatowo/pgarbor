@@ -23,7 +23,7 @@
 //! | `Exists`, `Subquery`, `InSubquery`, `InUnnest` | `expr_sublink::*` |
 //! | `Wildcard`/`QualifiedWildcard` | only legal as `count(*)`/target list: 42601 `syntax error` here |
 //! | `GroupingSets`/`Cube`/`Rollup` | only legal in GROUP BY: 42601 |
-//! | all other variants (JSON access `->` shorthand variants, `Lambda`, `Struct`, `Map`, `Dictionary`, `MatchAgainst`, `OuterJoin`, `Prior`, `MemberOf`, `IsJson`, `IsNormalized`, ...) | 0A000 via `PgError::unimplemented("SQL-10", "<construct>")` naming the construct (or 42601 for non-PostgreSQL syntax such as `Prior`/`OuterJoin`/`MatchAgainst`/`Lambda`/`Struct`/`Map`/`Dictionary`) |
+//! | all other variants (JSON access `->` shorthand variants, `Lambda`, `Struct`, `Map`, `Dictionary`, `MatchAgainst`, `OuterJoin`, `Prior`, `MemberOf`, `IsNormalized`, ...) | 0A000 via `PgError::unimplemented("SQL-10", "<construct>")` naming the construct (or 42601 for non-PostgreSQL syntax such as `Prior`/`OuterJoin`/`MatchAgainst`/`Lambda`/`Struct`/`Map`/`Dictionary`) |
 //!
 //! ## Cross-cutting duties of `bind_expr`
 //! * `b.enter(bytes)` / `b.leave(bytes)` around recursion (54001).
@@ -322,7 +322,7 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         Expr::Interval(_) => expr_misc::bind_interval(b, e, ec),
         Expr::CompoundFieldAccess { .. } => expr_misc::bind_field_access(b, e, ec),
         Expr::JsonAccess { .. } => Err(PgError::unimplemented("SQL-10", "JSON path access (-> shorthand)")),
-        Expr::IsJson { .. } => Err(PgError::unimplemented("SQL-10", "IS [NOT] JSON")),
+        Expr::IsJson { .. } => Err(PgError::internal("unexpected unrewritten IS [NOT] JSON node")),
         Expr::IsNormalized { .. } => expr_func::bind_special_syntax(b, e, ec),
         Expr::Prefixed { .. } => Err(PgError::unimplemented("SQL-10", "prefixed expression")),
         Expr::InUnnest { .. } => Err(diag::syntax_error_near("UNNEST", pos)),

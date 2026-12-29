@@ -394,20 +394,19 @@ export class PgarborWasm {
 export async function open(options = {}) {
   let mod = options.module || null;
   const createModule = typeof options.createModule === 'function' ? options.createModule : null;
-
-  if (!mod && createModule) {
-    mod = await createModule();
-  }
-  if (!mod) {
-    throw new TypeError('open() requires options.module or options.createModule');
-  }
-
   const coordinator = options.coordinator || null;
   const ownsCoordinator = options.ownsCoordinator !== undefined
     ? Boolean(options.ownsCoordinator)
     : Boolean(coordinator);
 
   try {
+    if (!mod && createModule) {
+      mod = await createModule();
+    }
+    if (!mod) {
+      throw new TypeError('open() requires options.module or options.createModule');
+    }
+
     const db = new PgarborWasm(mod, {
       createModule,
       coordinator,
@@ -424,7 +423,7 @@ export async function open(options = {}) {
       try {
         coordinator.close();
       } catch {
-        // Preserve original assertModule/importBytes error.
+        // Preserve original error.
       }
     }
     throw err;

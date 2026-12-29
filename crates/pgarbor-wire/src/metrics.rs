@@ -300,21 +300,7 @@ pub fn spawn_metrics_server(
                                 HttpResponse::text("503 Service Unavailable", b"server busy\n"),
                             );
                             // Drain already-arrived bytes (bounded) so closing emits FIN instead of RST.
-                            let _ = stream.set_nonblocking(true);
-                            let drain_deadline = Instant::now() + Duration::from_millis(10);
-                            let mut sink = [0u8; 4096];
-                            let mut drained = 0usize;
-                            while drained < 64 * 1024
-                                && !stop_flag.load(Ordering::Acquire)
-                                && Instant::now() < drain_deadline
-                            {
-                                match stream.read(&mut sink) {
-                                    Ok(0) => break,
-                                    Ok(n) => drained += n,
-                                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                                    Err(_) => break,
-                                }
-                            }
+                            drain_nonblocking(&mut stream, &stop_flag);
                             continue;
                         };
                         let reg = Arc::clone(&registry);
@@ -346,6 +332,24 @@ pub fn spawn_metrics_server(
         shutdown,
         thread: Some(thread),
     })
+}
+
+fn drain_nonblocking(stream: &mut TcpStream, stop_flag: &AtomicBool) {
+    let _ = stream.set_nonblocking(true);
+    let drain_deadline = Instant::now() + Duration::from_millis(10);
+    let mut sink = [0u8; 4096];
+    let mut drained = 0usize;
+    while drained < 64 * 1024
+        && !stop_flag.load(Ordering::Acquire)
+        && Instant::now() < drain_deadline
+    {
+        match stream.read(&mut sink) {
+            Ok(0) => break,
+            Ok(n) => drained += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -397,24 +401,28 @@ fn handle_connection(
         };
         let space = MAX_REQUEST_BYTES.saturating_sub(buf.len());
         if space == 0 {
-            return write_response_deadline(
+            let res = write_response_deadline(
                 &mut stream,
                 deadline,
                 stop_flag,
                 HttpResponse::text("431 Request Header Fields Too Large", b"request header too large\n"),
             );
+            drain_nonblocking(&mut stream, stop_flag);
+            return res;
         }
         buf.extend_from_slice(&chunk[..n.min(space)]);
         if find_header_end(&buf).is_some() {
             break;
         }
         if buf.len() >= MAX_REQUEST_BYTES {
-            return write_response_deadline(
+            let res = write_response_deadline(
                 &mut stream,
                 deadline,
                 stop_flag,
                 HttpResponse::text("431 Request Header Fields Too Large", b"request header too large\n"),
             );
+            drain_nonblocking(&mut stream, stop_flag);
+            return res;
         }
     }
 

@@ -578,7 +578,8 @@ mod tests {
     /// Columns: length, md5, sha224, sha256, sha384, sha512, crc32 (IEEE), crc32c.
     #[test]
     fn padding_boundary_vectors() {
-        let rows: &[(usize, &str, &str, &str, &str, &str, u32, u32)] = &[
+        type Vector<'a> = (usize, &'a str, &'a str, &'a str, &'a str, &'a str, u32, u32);
+        let rows: &[Vector<'_>] = &[
             (0, "d41d8cd98f00b204e9800998ecf8427e", "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f",
              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
              "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b",

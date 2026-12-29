@@ -412,12 +412,11 @@ impl Tree {
         if digit == b'X' || same {
             dirty.push(node);
         }
-        if new {
-            if let Some(child) = self.child(node, digit) {
+        if new
+            && let Some(child) = self.child(node, digit) {
                 self.initialize(child, letter);
                 dirty.push(child);
             }
-        }
         for node in dirty {
             let target = &mut self.nodes[node];
             target.next_index |= index;

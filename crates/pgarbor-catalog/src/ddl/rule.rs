@@ -202,8 +202,18 @@ impl<'a> CatalogTxn<'a> {
     /// `ev_enabled` to `mode` (`'O'`, `'D'`, `'R'` or `'A'`). Nothing changes when it already has that value.
     pub fn set_rule_enabled(&mut self, table: Oid, name: &str, mode: u8) -> Result<()> {
         let rel = self.rule_relation(table)?;
-        if rel.kind == RelKind::View && name == RETURN_RULE {
-            return Err(PgError::unimplemented("SQL-28", "ENABLE or DISABLE of the ON SELECT rule of a view"));
+        if rel.kind == RelKind::View {
+            let action = match mode {
+                b'D' => "DISABLE RULE",
+                b'A' => "ENABLE ALWAYS RULE",
+                b'R' => "ENABLE REPLICA RULE",
+                _ => "ENABLE RULE",
+            };
+            return Err(PgError::new(
+                SqlState::WRONG_OBJECT_TYPE,
+                format!("ALTER action {action} cannot be performed on relation \"{}\"", rel.name),
+            )
+            .with_detail("This operation is not supported for views."));
         }
         match rel.rules.iter().find(|r| r.name == name) {
             None => return Err(missing_rule(name, &rel.name)),
@@ -217,5 +227,38 @@ impl<'a> CatalogTxn<'a> {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ddl::spec::{ColumnSpec, ViewSpec};
+    use pgarbor_types::TypeId;
+
+    #[test]
+    fn set_rule_enabled_rejects_views_with_wrong_object_type() -> Result<()> {
+        let (mut kv, env) = crate::testing::bootstrapped()?;
+        let mut view_oid = 0;
+        let (_, _env) = crate::testing::run(&mut kv, &env, |t| {
+            let v = ViewSpec {
+                namespace: 2200, name: "v".into(), owner: 10, columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+                query: StoredExpr { sql: "SELECT 1 AS a".into(), ..Default::default() }, or_replace: false,
+                materialized: false, access_method: None, populated: true, check_option: None,
+                if_not_exists: false, options: Vec::new(), tablespace: None,
+            };
+            view_oid = t.create_view(&v)?.expect("view");
+            Ok(())
+        })?;
+        let (_, _env) = crate::testing::run(&mut kv, &_env, |t| {
+            for (mode, action) in [(b'D', "DISABLE RULE"), (b'O', "ENABLE RULE"), (b'A', "ENABLE ALWAYS RULE"), (b'R', "ENABLE REPLICA RULE")] {
+                let err = t.set_rule_enabled(view_oid, RETURN_RULE, mode).unwrap_err();
+                assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
+                assert_eq!(err.message, format!("ALTER action {action} cannot be performed on relation \"v\""));
+                assert_eq!(err.detail.as_deref(), Some("This operation is not supported for views."));
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 }

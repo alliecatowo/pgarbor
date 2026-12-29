@@ -534,7 +534,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         }
         let attslot = |c: &ColumnRef| -> Result<u32> {
             if c.attnum < 1 || c.attnum as u32 > ncols {
-                return Err(PgError::unimplemented("PLN-17", "whole-row reference in MERGE RETURNING"));
+                return Err(PgError::internal(format!("column reference {} is outside the MERGE RETURNING row", c.attnum)));
             }
             Ok(c.attnum as u32 - 1)
         };

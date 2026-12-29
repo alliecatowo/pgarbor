@@ -75,42 +75,26 @@ pub trait ExecTxn: KvWrite {
     /// In-process transaction id (diagnostics, `txid_current()`, catalog stamps).
     fn txn_id(&self) -> u64;
     /// The SQL-visible transaction id, once a write or `txid_current()` has assigned one.
-    fn xid(&self) -> Option<u64> {
-        None
-    }
+    fn xid(&self) -> Option<u64> { None }
     /// The SQL-visible transaction id, assigning it now if there is none (`txid_current()`).
-    fn request_xid(&mut self) -> u64 {
-        self.txn_id()
-    }
+    fn request_xid(&mut self) -> u64 { self.txn_id() }
     /// Whether the transaction `id` was rolled back (`txid_status` reads the commit log for it).
-    fn was_rolled_back(&self, _id: u64) -> bool {
-        false
-    }
+    fn was_rolled_back(&self, _id: u64) -> bool { false }
     /// Whether another transaction, a prepared one too, is running under the id `id`.
-    fn is_running_xid(&self, _id: u64) -> bool {
-        false
-    }
+    fn is_running_xid(&self, _id: u64) -> bool { false }
     /// `(xmin, xmax, running ids)` of the current snapshot (`pg_current_snapshot`).
-    fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) {
-        (self.txn_id(), self.txn_id(), Vec::new())
-    }
+    fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) { (self.txn_id(), self.txn_id(), Vec::new()) }
     /// See `Txn::recent_xmin`.
-    fn recent_xmin(&self) -> u64 {
-        self.xid_snapshot().0
-    }
+    fn recent_xmin(&self) -> u64 { self.xid_snapshot().0 }
     /// The oldest transaction id of the database file.
-    fn oldest_xid(&self) -> u64 {
-        pgarbor_common::xid_horizon::FIRST_NORMAL_XID
-    }
+    fn oldest_xid(&self) -> u64 { pgarbor_common::xid_horizon::FIRST_NORMAL_XID }
     /// The next id the engine would allocate: every id below it is assigned to some transaction.
-    fn next_txn_id(&self) -> u64 {
-        self.txn_id() + 1
-    }
+    fn next_txn_id(&self) -> u64 { self.txn_id() + 1 }
+    /// PG `GetStableLatestTransactionId()`: cached once per transaction for `age(xid)`.
+    fn stable_latest_xid(&self) -> u64 { self.xid().unwrap_or_else(|| self.next_txn_id()) }
     /// Durable end of the database's commit log in bytes (`Container::commit_position`), which
     /// `pg_current_wal_lsn()` reports. `None` for a view that is not backed by a database file.
-    fn commit_position(&self) -> Option<u64> {
-        None
-    }
+    fn commit_position(&self) -> Option<u64> { None }
     /// Rows with long values were written: builds that do not know their header must refuse the file.
     /// Nothing to do for a view that is not backed by a database file.
     fn note_long_values(&mut self) {}
@@ -972,6 +956,9 @@ macro_rules! read_methods {
     }
     fn next_txn_id(&self) -> u64 {
         self.txn().engine().peek_next_txn_id()
+    }
+    fn stable_latest_xid(&self) -> u64 {
+        self.txn().stable_latest_xid()
     }
     fn commit_position(&self) -> Option<u64> {
         Some(self.txn().engine().container().commit_position())

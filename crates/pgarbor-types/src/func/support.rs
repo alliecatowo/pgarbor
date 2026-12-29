@@ -204,7 +204,7 @@ fn type_output(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     if d.is_null() {
         return Ok(Datum::Null);
     }
-    Ok(Datum::Text(io::output(&ctx.io_ctx(), *ty, d)?.into()))
+    Ok(Datum::Text(io::output(&ctx.io_ctx(), *ty, d)?))
 }
 
 fn type_input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
@@ -246,7 +246,7 @@ fn typmod_input(args: &[Datum], ctx: &FuncCtx, oid: Oid) -> Result<Datum> {
 fn typmod_output(args: &[Datum], oid: Oid) -> Result<Datum> {
     let Some(Datum::Int4(modifier)) = args.first() else { return Ok(Datum::Null) };
     let text = if *modifier < 0 { String::new() } else { typmod::typmod_out(oid, *modifier)? };
-    Ok(Datum::Text(text.into()))
+    Ok(Datum::Text(text))
 }
 
 /// The `[count, sum]` state of `avg(int2)` and `avg(int4)`.

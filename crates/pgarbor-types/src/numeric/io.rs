@@ -83,7 +83,7 @@ fn decompose(d: &BigDecimal) -> (bool, String, i64) {
     let mut scale = scale;
     if scale < 0 {
         if digs != "0" {
-            digs.extend(std::iter::repeat('0').take((-scale) as usize));
+            digs.extend(std::iter::repeat_n('0', (-scale) as usize));
         }
         scale = 0;
     }
@@ -106,7 +106,7 @@ fn decimal_to_string(d: &BigDecimal) -> String {
         out.push_str(&digs[split..]);
     } else {
         out.push_str("0.");
-        out.extend(std::iter::repeat('0').take(scale - digs.len()));
+        out.extend(std::iter::repeat_n('0', scale - digs.len()));
         out.push_str(&digs);
     }
     out
@@ -488,7 +488,7 @@ pub fn from_binary(buf: &[u8]) -> Result<Numeric> {
     // value = text * 10^e
     let e = 4 * (weight - (nd as i64 - 1));
     let scale = if e >= 0 {
-        text.extend(std::iter::repeat('0').take(e as usize));
+        text.extend(std::iter::repeat_n('0', e as usize));
         0
     } else {
         -e

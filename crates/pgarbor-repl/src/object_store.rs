@@ -129,23 +129,9 @@ pub enum SegmentKind {
 }
 
 impl SegmentKind {
-    pub(crate) fn as_str(self) -> &'static str {
-        if self == SegmentKind::Base { "base" } else { "incremental" }
-    }
-    pub(crate) fn from_str(s: &str) -> Option<Self> {
-        match s {
-            "base" => Some(SegmentKind::Base),
-            "incremental" => Some(SegmentKind::Incremental),
-            _ => None,
-        }
-    }
-    pub(crate) fn from_u8(b: u8) -> Option<Self> {
-        match b {
-            1 => Some(SegmentKind::Base),
-            2 => Some(SegmentKind::Incremental),
-            _ => None,
-        }
-    }
+    pub(crate) fn as_str(self) -> &'static str { if self == SegmentKind::Base { "base" } else { "incremental" } }
+    pub(crate) fn from_str(s: &str) -> Option<Self> { match s { "base" => Some(Self::Base), "incremental" => Some(Self::Incremental), _ => None } }
+    pub(crate) fn from_u8(b: u8) -> Option<Self> { match b { 1 => Some(Self::Base), 2 => Some(Self::Incremental), _ => None } }
 }
 
 /// Manifest descriptor for one immutable `.seg` segment.
@@ -232,6 +218,7 @@ pub fn read_manifest<S: ObjectStore>(store: &S) -> Result<Option<ObjStoreManifes
 /// Rejects encrypted containers with SQLSTATE `0A000` (`REPL-OBJSTORE-ENC`).
 pub fn sync_database<S: ObjectStore>(store: &S, db: &Database) -> Result<ObjStoreSyncReport> {
     let container = db.engine().container();
+    container.flush_durable()?;
     let snap = container.snapshot();
     if let Ok(slots) = read_slots(snap.pager().file(), container.path())
         && slots.iter().any(|s| s.valid().is_some_and(|sb| (sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0))
@@ -242,14 +229,14 @@ pub fn sync_database<S: ObjectStore>(store: &S, db: &Database) -> Result<ObjStor
 }
 
 /// Stream a [`Snapshot`] into `store` (base snapshot if empty, incremental segment otherwise).
-pub fn sync_snapshot<S: ObjectStore>(
-    store: &S,
-    snap: &Snapshot,
-    vfs_encrypted: bool,
-) -> Result<ObjStoreSyncReport> {
+pub fn sync_snapshot<S: ObjectStore>(store: &S, snap: &Snapshot, vfs_encrypted: bool) -> Result<ObjStoreSyncReport> {
     let sb = *snap.superblock();
-    if vfs_encrypted || (sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
-        return Err(encrypted_err());
+    if vfs_encrypted || (sb.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 { return Err(encrypted_err()); }
+    if snap.pager().deferred_page_count() > 0 {
+        return Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "cannot sync snapshot while unflushed deferred commits exist; call Container::flush_durable() first",
+        ));
     }
     let id = read_identity_from_kv(&snap.directory(), sb.db_uuid.0, sb.commit_seq.0, sb.page_count)?;
     let (kind, base_commit_seq, from_page_count, mut manifest) = match read_manifest(store)? {
@@ -523,10 +510,10 @@ fn read_and_verify_object<S: ObjectStore>(
     Ok(obj)
 }
 
-fn select_segment_chain<'a>(
-    manifest: &'a ObjStoreManifest,
+fn select_segment_chain(
+    manifest: &ObjStoreManifest,
     up_to_seq: Option<u64>,
-) -> Result<Vec<&'a SegmentMeta>> {
+) -> Result<Vec<&SegmentMeta>> {
     let target = up_to_seq.unwrap_or(manifest.latest_commit_seq);
     let base_idx = manifest
         .segments
@@ -626,14 +613,9 @@ fn check_not_symlink(path: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn sync_directory(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
+fn sync_directory(dir: &Path) -> io::Result<()> { File::open(dir)?.sync_all() }
 #[cfg(not(unix))]
-fn sync_directory(_dir: &Path) -> io::Result<()> {
-    Ok(())
-}
+fn sync_directory(_dir: &Path) -> io::Result<()> { Ok(()) }
 
 #[cfg(test)]
 mod tests {
@@ -646,16 +628,9 @@ mod tests {
 
     fn dump_rows(db: &Database, sql: &str) -> Vec<Vec<String>> {
         let mut s = db.session("main", SessionOptions::default()).unwrap();
-        s.simple_query(sql)
-            .unwrap()
-            .into_iter()
-            .filter_map(|o| match o.result {
-                StatementResult::Rows { rows, .. } => Some(rows),
-                _ => None,
-            })
-            .flatten()
-            .map(|r| r.into_iter().map(|d| format!("{d:?}")).collect())
-            .collect()
+        s.simple_query(sql).unwrap().into_iter()
+            .filter_map(|o| match o.result { StatementResult::Rows { rows, .. } => Some(rows), _ => None })
+            .flatten().map(|r| r.into_iter().map(|d| format!("{d:?}")).collect()).collect()
     }
 
     #[test]
@@ -790,6 +765,25 @@ mod tests {
         m.segments.clear();
         store.put_atomic(MANIFEST_KEY, encode_manifest_json(&m).as_bytes()).unwrap();
         assert!(verify_store(&store).is_err());
+        db.close().unwrap();
+    }
+
+    #[test]
+    fn rejects_unflushed_deferred_snapshot_with_55000() {
+        use pgarbor_common::KvWrite;
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalObjectStore::new(dir.path().join("objstore"));
+        let db = Database::create(dir.path().join("def.pga"), OpenOptions::default()).unwrap();
+        let c = db.engine().container();
+        let mut wt = c.begin_write().unwrap();
+        let nr = { let mut t = wt.tree(wt.directory_root()); t.put(b"k", b"deferred").unwrap(); t.root() };
+        wt.set_directory_root(nr);
+        wt.commit_deferred().unwrap();
+        assert!(c.snapshot().pager().deferred_page_count() > 0);
+        let err = sync_snapshot(&store, &c.snapshot(), false).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE);
+        assert!(sync_database(&store, &db).unwrap().committed);
+        assert_eq!(c.snapshot().pager().deferred_page_count(), 0);
         db.close().unwrap();
     }
 }

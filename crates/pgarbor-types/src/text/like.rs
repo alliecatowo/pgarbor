@@ -616,24 +616,24 @@ mod tests {
 
     #[test]
     fn like_basic() {
-        assert_eq!(like("abc", "a%").unwrap(), true);
-        assert_eq!(like("abc", "abc").unwrap(), true);
-        assert_eq!(like("abc", "ab").unwrap(), false);
-        assert_eq!(like("", "%").unwrap(), true);
-        assert_eq!(like("", "_").unwrap(), false);
-        assert_eq!(like("abc", "%%_c").unwrap(), true);
-        assert_eq!(like("abc", "a_").unwrap(), false);
-        assert_eq!(like("abcabc", "%bc").unwrap(), true);
-        assert_eq!(like("abcabd", "%abc%").unwrap(), true);
-        assert_eq!(like("héllo", "h_llo").unwrap(), true);
+        assert!(like("abc", "a%").unwrap());
+        assert!(like("abc", "abc").unwrap());
+        assert!(!like("abc", "ab").unwrap());
+        assert!(like("", "%").unwrap());
+        assert!(!like("", "_").unwrap());
+        assert!(like("abc", "%%_c").unwrap());
+        assert!(!like("abc", "a_").unwrap());
+        assert!(like("abcabc", "%bc").unwrap());
+        assert!(like("abcabd", "%abc%").unwrap());
+        assert!(like("héllo", "h_llo").unwrap());
     }
 
     #[test]
     fn like_escapes() {
-        assert_eq!(like("a_c", "a\\_c").unwrap(), true);
-        assert_eq!(like("abc", "a\\_c").unwrap(), false);
-        assert_eq!(like("x", "a\\").unwrap(), false);
-        assert_eq!(like("", "a\\").unwrap(), false);
+        assert!(like("a_c", "a\\_c").unwrap());
+        assert!(!like("abc", "a\\_c").unwrap());
+        assert!(!like("x", "a\\").unwrap());
+        assert!(!like("", "a\\").unwrap());
         let e = like("ab\\", "ab\\").unwrap_err();
         assert_eq!(code_of(&e), "22025");
         assert_eq!(e.message, "LIKE pattern must not end with escape character");
@@ -643,17 +643,17 @@ mod tests {
 
     #[test]
     fn ilike_case() {
-        assert_eq!(ilike("ABC", "a%").unwrap(), true);
-        assert_eq!(ilike("abc", "A_C").unwrap(), true);
+        assert!(ilike("ABC", "a%").unwrap());
+        assert!(ilike("abc", "A_C").unwrap());
         assert!(ilike("İ", "i").unwrap());
         assert!(!ilike("İ", "i_").unwrap());
-        assert_eq!(ilike("ABC", "a\\_c").unwrap(), false);
+        assert!(!ilike("ABC", "a\\_c").unwrap());
     }
 
     #[test]
     fn bytea_like() {
-        assert_eq!(like_bytes(b"abc", b"a%").unwrap(), true);
-        assert_eq!(like_bytes(b"a\xffc", b"a_c").unwrap(), true);
+        assert!(like_bytes(b"abc", b"a%").unwrap());
+        assert!(like_bytes(b"a\xffc", b"a_c").unwrap());
         assert_eq!(like_bytes(b"ab\\", b"ab\\").unwrap_err().sqlstate.code(), "22025");
     }
 

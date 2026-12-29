@@ -83,7 +83,7 @@ fn b64url_val(b: u8) -> Option<u8> {
 pub fn base64url_decode(input: &str) -> Result<Vec<u8>> {
     let trimmed = input.trim_end_matches('=');
     let pad_len = input.len() - trimmed.len();
-    if pad_len > 2 || (pad_len > 0 && input.len() % 4 != 0) {
+    if pad_len > 2 || (pad_len > 0 && !input.len().is_multiple_of(4)) {
         return Err(invalid_text("invalid base64url padding"));
     }
     let bytes = trimmed.as_bytes();
@@ -530,7 +530,7 @@ fn civil_from_days(days_since_unix: i64) -> (i64, u32, u32) {
 // Datum extraction & dispatch
 // ---------------------------------------------------------------------------
 
-fn bytea_arg<'a>(args: &'a [Datum], i: usize) -> Result<&'a [u8]> {
+fn bytea_arg(args: &[Datum], i: usize) -> Result<&[u8]> {
     match arg(args, i)? {
         Datum::Bytea(b) => Ok(b.as_slice()),
         _ => Err(PgError::internal("extension function argument is not bytea")),

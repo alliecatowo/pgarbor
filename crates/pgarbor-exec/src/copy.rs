@@ -1157,36 +1157,32 @@ fn open_sink<'a>(
 }
 
 fn copy_to_table_rows(cx: &mut ExecContext, td: &TableDesc, attnums: &[i16], fmt: &Fmt, out: &mut Sink<'_>) -> Result<u64> {
-    let mut outcols = Vec::with_capacity(attnums.len());
-    let mut names = Vec::with_capacity(attnums.len());
-    let mut needed = vec![false; td.ncols()];
+    let (mut outcols, mut names, mut needed) = (Vec::with_capacity(attnums.len()), Vec::with_capacity(attnums.len()), vec![false; td.ncols()]);
+    let mask = cx.masking().cloned();
+    let mut mask_desc = Vec::with_capacity(if mask.is_some() { attnums.len() } else { 0 });
     for a in attnums {
         let col = col_of(td, *a)?;
         outcols.push(OutCol { idx: (*a - 1) as usize, ty: col.ty, force_quote: fmt.force_quote(*a) });
         names.push(col.name.clone());
         needed[(*a - 1) as usize] = true;
+        if mask.is_some() { mask_desc.push(pgarbor_plan::plan::ColumnDesc { name: col.name.clone(), type_id: col.ty, table_oid: td.oid, column_attnum: *a }); }
     }
+    if let Some(m) = mask.as_ref() { crate::execute::apply_result_masking(m, &mask_desc, &mut [], cx)?; }
+    let masked_cols: Vec<OutCol> = outcols.iter().enumerate().map(|(i, c)| OutCol { idx: i, ty: c.ty, force_quote: c.force_quote }).collect();
     let mut buf: Vec<u8> = Vec::new();
     write_header(&mut buf, fmt, &names)?;
-    if fmt.format != CopyFormat::Binary {
-        out.row_done(&cx.se, &mut buf)?;
-    }
-
-    let mut rt = Runtime::default();
+    if fmt.format != CopyFormat::Binary { out.row_done(&cx.se, &mut buf)?; }
+    let (mut rt, mut cursor, mut count, mut ticks) = (Runtime::default(), HeapCursor::new(td.oid), 0u64, 0u32);
     let mut ex = Executor::new(&mut rt, cx);
-    let mut cursor = HeapCursor::new(td.oid);
-    let mut count = 0u64;
-    let mut ticks = 0u32;
     loop {
         ex.tick(&mut ticks)?;
-        let next = cursor.next(&mut ex, td, Some(needed.as_slice()))?;
-        let row = match next {
-            Some((_rowid, row)) => row,
-            None => break,
-        };
-        {
-            let ctx = ex.se().io_ctx();
-            format_row(&ctx, fmt, &outcols, &row, &mut buf)?;
+        let Some((_rowid, row)) = cursor.next(&mut ex, td, Some(needed.as_slice()))? else { break };
+        if let Some(m) = mask.as_ref() {
+            let mut mrow = vec![outcols.iter().map(|c| row[c.idx].clone()).collect()];
+            crate::execute::apply_result_masking(m, &mask_desc, &mut mrow, ex.cx)?;
+            format_row(&ex.se().io_ctx(), fmt, &masked_cols, &mrow[0], &mut buf)?;
+        } else {
+            format_row(&ex.se().io_ctx(), fmt, &outcols, &row, &mut buf)?;
         }
         count += 1;
         out.row_done(ex.se(), &mut buf)?;

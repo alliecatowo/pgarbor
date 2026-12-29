@@ -21,7 +21,7 @@ fn num(s: &str) -> Datum {
 fn numrange_subdiff_saturates_to_infinity() {
     // Values from PostgreSQL 18.7: a difference beyond the numeric range is an infinity, not an error.
     let types = [TypeId::NUMERIC, TypeId::NUMERIC];
-    let nines = format!("{}", "9".repeat(131072));
+    let nines = "9".repeat(131072).to_string();
     let big = call(3924, &[num(&nines), num(&format!("-{nines}"))], &types).unwrap();
     assert_eq!(big, Datum::Float8(f64::INFINITY));
     let small = call(3924, &[num("1e1000"), num("1")], &types).unwrap();

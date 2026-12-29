@@ -318,7 +318,7 @@ impl CatalogEnv {
             return Ok(found);
         }
         let built = Arc::new(Dictionary::build(ctype, kind, options, &|name| {
-            let dict = self.resolve_ts_dict(&qualified_name(name)?)?;
+            let dict = self.resolve_ts_dict(&self.qualified_name(name)?)?;
             let kind = self.ts_template_kind(dict.template)?;
             if kind == Template::Thesaurus {
                 return Err(PgError::unimplemented("CAT-EXT-TS", "a thesaurus as subdictionary of a thesaurus"));
@@ -475,7 +475,7 @@ impl CatalogEnv {
 
     /// Check a `default_text_search_config` value and return its schema-qualified form.
     pub fn ts_config_setting(&self, value: &str) -> Result<String> {
-        let found = qualified_name(value).and_then(|name| self.lookup_ts_config(&name));
+        let found = self.qualified_name(value).and_then(|name| self.lookup_ts_config(&name));
         let Ok(Some(config)) = found else {
             return Err(PgError::new(
                 SqlState::INVALID_PARAMETER_VALUE,
@@ -492,23 +492,24 @@ impl CatalogEnv {
 
     /// Resolve the parser a function argument names.
     pub fn check_ts_parser_name(&self, name: &str) -> Result<()> {
-        self.resolve_ts_parser(&qualified_name(name)?).map(|_| ())
+        self.resolve_ts_parser(&self.qualified_name(name)?).map(|_| ())
     }
 
     fn resolve_ts_template(&self, name: &QName) -> Result<Oid> {
         self.lookup_ts_template(name)?.map(|t| t.oid).ok_or_else(|| missing("template", name))
     }
-}
 
-/// A dotted name written as a definition value (`stringToQualifiedNameList`).
-fn qualified_name(text: &str) -> Result<QName> {
-    let mut parts = crate::typeenv::split_qualified(text, pgarbor_types::text::encoding::UTF8)
-        .ok_or_else(|| PgError::new(SqlState::INVALID_NAME, "invalid name syntax"))?;
-    let name = parts.pop().ok_or_else(|| PgError::new(SqlState::INVALID_NAME, "invalid name syntax"))?;
-    match parts.len() {
-        0 => Ok(QName::new(None, name)),
-        1 => Ok(QName::new(parts.pop(), name)),
-        _ => Err(PgError::unimplemented("CAT-EXT-TS", "three-part text search names")),
+    /// A dotted name written as a definition value (`stringToQualifiedNameList`).
+    fn qualified_name(&self, text: &str) -> Result<QName> {
+        let mut parts = crate::typeenv::split_qualified(text, pgarbor_types::text::encoding::UTF8).ok_or_else(|| PgError::new(SqlState::INVALID_NAME, "invalid name syntax"))?;
+        let name = parts.pop().ok_or_else(|| PgError::new(SqlState::INVALID_NAME, "invalid name syntax"))?;
+        match parts.as_slice() {
+            [] => Ok(QName::new(None, name)),
+            [schema] => Ok(QName::new(Some(schema.clone()), name)),
+            [db, schema] if self.snapshot().database(self.database()).is_some_and(|d| d.name == *db) => Ok(QName::new(Some(schema.clone()), name)),
+            [_, _] => Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cross-database references are not implemented: \"{text}\""))),
+            _ => Err(PgError::new(SqlState::SYNTAX_ERROR, format!("improper qualified name (too many dotted names): \"{text}\""))),
+        }
     }
 }
 
@@ -1038,10 +1039,7 @@ impl CatalogTxn<'_> {
         for name in names {
             let dict = match env.lookup_ts_dict(name) {
                 Ok(dict) => dict,
-                Err(error) if if_exists && error.sqlstate == SqlState::INVALID_SCHEMA_NAME => {
-                    self.notice(PgError::notice(format!("{}, skipping", error.message)));
-                    continue;
-                }
+                Err(error) if if_exists && error.sqlstate == SqlState::INVALID_SCHEMA_NAME => { self.notice(PgError::notice(format!("{}, skipping", error.message))); continue; }
                 Err(error) => return Err(error),
             };
             match dict {
@@ -1050,10 +1048,7 @@ impl CatalogTxn<'_> {
                     self.require_drop(&addr, Written::as_named(&name.display()))?;
                     targets.push(addr);
                 }
-                None if if_exists => {
-                    let error = missing("dictionary", name);
-                    self.notice(PgError::notice(format!("{}, skipping", error.message)));
-                }
+                None if if_exists => { self.notice(PgError::notice(format!("{}, skipping", missing("dictionary", name).message))); }
                 None => return Err(missing("dictionary", name)),
             }
         }
@@ -1066,36 +1061,36 @@ impl CatalogTxn<'_> {
         for name in names {
             let config = match env.lookup_ts_config(name) {
                 Ok(config) => config,
-                Err(error) if if_exists && error.sqlstate == SqlState::INVALID_SCHEMA_NAME => {
-                    self.notice(PgError::notice(format!("{}, skipping", error.message)));
-                    continue;
-                }
+                Err(error) if if_exists && error.sqlstate == SqlState::INVALID_SCHEMA_NAME => { self.notice(PgError::notice(format!("{}, skipping", error.message))); continue; }
                 Err(error) => return Err(error),
             };
             if let Some(config) = config {
                 let addr = address(config.oid);
                 self.require_drop(&addr, Written::as_named(&name.display()))?;
                 if addr.is_pinned() {
-                    return Err(PgError::unimplemented(
-                        "CAT-EXT-TS",
-                        "dropping builtin text search configurations",
-                    ));
+                    let msg = format!("cannot drop text search configuration {} because it is required by the database system", name.name);
+                    return Err(PgError::new(SqlState::DEPENDENT_OBJECTS_STILL_EXIST, msg));
                 }
                 targets.push(addr);
-            } else if if_exists {
-                let error = missing("configuration", name);
-                self.notice(PgError::notice(format!("{}, skipping", error.message)));
-            } else {
-                return Err(missing("configuration", name));
-            }
+            } else if if_exists { self.notice(PgError::notice(format!("{}, skipping", missing("configuration", name).message))); } else { return Err(missing("configuration", name)); }
         }
-        self.drop_objects(
-            &targets,
-            if cascade {
-                DropBehavior::Cascade
-            } else {
-                DropBehavior::Restrict
-            },
-        )
+        self.drop_objects(&targets, if cascade { DropBehavior::Cascade } else { DropBehavior::Restrict })
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn ts_qualified_name_and_drop_pinned_config() -> Result<()> {
+        let (mut kv, env) = crate::testing::bootstrapped()?;
+        assert_eq!(env.qualified_name("postgres.pg_catalog.english")?, QName::new(Some("pg_catalog".into()), "english"));
+        let e1 = env.qualified_name("otherdb.pg_catalog.english").unwrap_err();
+        assert_eq!((e1.sqlstate, e1.message.as_str()), (SqlState::FEATURE_NOT_SUPPORTED, "cross-database references are not implemented: \"otherdb.pg_catalog.english\""));
+        assert_eq!(env.qualified_name("a.b.c.d").unwrap_err().sqlstate, SqlState::SYNTAX_ERROR);
+        crate::testing::run(&mut kv, &env, |t| {
+            let e2 = t.drop_ts_configs(&[QName::new(Some("pg_catalog".into()), "english")], false, false).unwrap_err();
+            assert_eq!((e2.sqlstate, e2.message.as_str()), (SqlState::DEPENDENT_OBJECTS_STILL_EXIST, "cannot drop text search configuration english because it is required by the database system"));
+            Ok(())
+        }).map(|_| ())
     }
 }

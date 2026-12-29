@@ -151,11 +151,10 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     }
     if crate::contrib::io_name(info.input).is_some() {
         let datum = crate::contrib::input(info.input, &info.name, s)?;
-        if orig_typmod >= 0 && crate::contrib::vector::is_vector_input(info.input) {
-            if let Datum::Text(ref t) = datum {
+        if orig_typmod >= 0 && crate::contrib::vector::is_vector_input(info.input)
+            && let Datum::Text(ref t) = datum {
                 crate::contrib::vector::check_vector_typmod_text(info.input, t, orig_typmod)?;
             }
-        }
         return Ok(datum);
     }
     match family_of(&info) {
@@ -228,18 +227,17 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let (info, ty) = info_for(ctx, ty)?;
     if crate::contrib::io_name(info.input).is_some() {
         let datum = crate::contrib::recv(info.input, &info.name, buf)?;
-        if orig_typmod >= 0 && crate::contrib::vector::is_vector_input(info.input) {
-            if let Datum::Text(ref t) = datum {
+        if orig_typmod >= 0 && crate::contrib::vector::is_vector_input(info.input)
+            && let Datum::Text(ref t) = datum {
                 crate::contrib::vector::check_vector_typmod_text(info.input, t, orig_typmod)?;
             }
-        }
         return Ok(datum);
     }
     // A fixed-size receive function reads its fields, then the caller finds what is left over.
-    if let Some(size) = fixed_receive_size(&info.receive, buf.len()) {
+    if let Some(size) = fixed_receive_size(info.receive, buf.len()) {
         if buf.len() < size {
             // These read byte by byte, so running out is reported as the byte reader does.
-            let bytewise = matches!(&*info.receive, "boolrecv" | "macaddr_recv" | "macaddr8_recv");
+            let bytewise = matches!(info.receive, "boolrecv" | "macaddr_recv" | "macaddr8_recv");
             let message = if bytewise { "no data left in message" } else { "insufficient data left in message" };
             return Err(PgError::new(pgarbor_common::SqlState::PROTOCOL_VIOLATION, message));
         }
@@ -298,7 +296,7 @@ fn fixed_receive_size(symbol: &str, len: usize) -> Option<usize> {
 /// [`recv`] for a range bound, where PG does not mind bytes a fixed-size receive function leaves.
 pub(crate) fn recv_leading(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let (info, _) = info_for(ctx, ty)?;
-    let size = fixed_receive_size(&info.receive, buf.len()).filter(|size| *size < buf.len());
+    let size = fixed_receive_size(info.receive, buf.len()).filter(|size| *size < buf.len());
     recv(ctx, ty, &buf[..size.unwrap_or(buf.len())])
 }
 

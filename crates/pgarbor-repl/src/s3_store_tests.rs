@@ -180,3 +180,35 @@ fn end_to_end_sync_verify_list_restore_over_mock_s3() {
     let out = rdb.session("main", SessionOptions::default()).expect("s").simple_query("SELECT count(*) FROM items").expect("q");
     assert!(format!("{out:?}").contains("2"));
 }
+
+#[test]
+fn wave46_s3_dns_limit_xml_refs_bucket_and_strict_http() {
+    // Bounded DNS slot limiter (local counter avoids parallel test races).
+    let ctr = AtomicUsize::new(0);
+    let mut guards = (0..MAX_INFLIGHT_DNS).map(|_| DnsSlotGuard::try_acquire(&ctr).unwrap()).collect::<Vec<_>>();
+    assert!(DnsSlotGuard::try_acquire(&ctr).is_none());
+    guards.pop();
+    assert!(DnsSlotGuard::try_acquire(&ctr).is_some());
+    drop(guards);
+    assert_eq!(ctr.load(Ordering::Acquire), 0);
+    // Literal IP bypasses DNS thread spawn even past expired deadline.
+    assert_eq!(resolve_with_deadline("127.0.0.1", 9000, Instant::now()).unwrap().len(), 1);
+
+    // Bucket validation reused in S3ObjectStore::new.
+    for bad_bucket in ["", "a/b", "a b", "a\nb", "a?b", "a#b", "a\\b"] {
+        let mut cfg = S3Config::from_uri_and_env("s3://ok/p", Some("http://127.0.0.1:9000"), Some("us-east-1")).unwrap();
+        cfg.bucket = bad_bucket.into();
+        assert!(S3ObjectStore::new(cfg).is_err(), "accepted bucket {bad_bucket:?}");
+    }
+
+    // XML numeric char refs: valid dec/hex succeed, NUL/surrogates/overflow/bad fail.
+    assert_eq!(unescape_xml("a&#65;b&#x42;c&#x1F600;").unwrap(), "aAbBc\u{1F600}");
+    for bad in ["&#0;", "&#x0;", "&#55296;", "&#xD800;", "&#xDFFF;", "&#x110000;", "&#99999999999;", "&#+65;", "&#x;", "&#;"] {
+        assert!(unescape_xml(bad).is_err(), "accepted XML entity {bad:?}");
+    }
+
+    // Strict ASCII status code (reject +200, 20) and chunk-size CRLF (reject bare \n).
+    assert!(read_http_response_from(&mut std::io::Cursor::new(b"HTTP/1.1 +200 OK\r\nContent-Length: 0\r\n\r\n".as_slice()), false, 64).is_err());
+    assert!(read_http_response_from(&mut std::io::Cursor::new(b"HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n".as_slice()), false, 64).is_err());
+    assert!(read_chunked(&mut std::io::Cursor::new(b"5\nhello\r\n0\r\n\r\n".as_slice()), 64).is_err());
+}

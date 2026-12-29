@@ -618,7 +618,7 @@ impl Parser {
                 '*' | '+' | '?' => return Err(E_BADRPT),
                 '{' => {
                     self.skip_ws();
-                    if self.peek().map_or(false, |d| d.is_ascii_digit()) {
+                    if self.peek().is_some_and(|d| d.is_ascii_digit()) {
                         return Err(E_BADRPT);
                     }
                     atom = Node::Char('{');
@@ -725,16 +725,15 @@ impl Parser {
             comma = true;
             self.i += 1;
             self.skip_ws();
-            if self.peek().map_or(false, |d| d.is_ascii_digit()) {
+            if self.peek().is_some_and(|d| d.is_ascii_digit()) {
                 n = Some(self.scan_num()?);
             } else {
                 n = None;
             }
-            if let Some(nv) = n {
-                if m > nv {
+            if let Some(nv) = n
+                && m > nv {
                     return Err(E_BADBR);
                 }
-            }
         }
         self.skip_ws();
         if bre {
@@ -780,7 +779,7 @@ impl Parser {
                 let save = self.i;
                 self.i += 1;
                 self.skip_ws();
-                if self.peek().map_or(false, |d| d.is_ascii_digit()) {
+                if self.peek().is_some_and(|d| d.is_ascii_digit()) {
                     let (m, n, comma) = self.parse_bound(false)?;
                     let lazy = self.lazy_suffix();
                     q = (m, n, lazy, comma);
@@ -1792,7 +1791,7 @@ impl<'a> Vm<'a> {
                 }
                 Inst::LookEnd => match sub {
                     Some(me) => {
-                        if me.map_or(true, |m| m == pos) {
+                        if me.is_none_or(|m| m == pos) {
                             return Ok(true);
                         }
                         ok = false;
@@ -1868,14 +1867,13 @@ impl<'a> Vm<'a> {
                         continue 'outer;
                     }
                     Some(Bt::RepL { pc: p, pos: q, count }) => {
-                        if let Inst::Rep { one, max, .. } = &prog.insts[p] {
-                            if (*max == u32::MAX || count < *max) && q < n && self.single(one, s[q]) {
+                        if let Inst::Rep { one, max, .. } = &prog.insts[p]
+                            && (*max == u32::MAX || count < *max) && q < n && self.single(one, s[q]) {
                                 stack.push(Bt::RepL { pc: p, pos: q + 1, count: count + 1 });
                                 pc = p + 1;
                                 pos = q + 1;
                                 continue 'outer;
                             }
-                        }
                     }
                 }
             }
@@ -2002,20 +2000,17 @@ fn exec_slots(prog: &Program, s: &[char], from: usize, first_only: bool) -> Resu
         }
         vm.best = None;
         let hit = vm.run(0, st, None).map_err(exec_error)?;
-        if hit && st == n {
-            if let Some(approx) = prog.approx.as_deref() {
-                if !end_start_reached(approx, s, from)? {
+        if hit && st == n
+            && let Some(approx) = prog.approx.as_deref()
+                && !end_start_reached(approx, s, from)? {
                     break;
                 }
-            }
-        }
-        if hit {
-            if let Some((end, mut slots)) = vm.best.take() {
+        if hit
+            && let Some((end, mut slots)) = vm.best.take() {
                 slots[0] = st;
                 slots[1] = end;
                 return Ok(Some(slots));
             }
-        }
         st += 1;
     }
     Ok(None)
@@ -2096,13 +2091,13 @@ impl<'a> Subj<'a> {
     fn slice_bytes(&self, a: usize, b: usize) -> &[u8] {
         match &self.raw {
             Some(raw) => &raw[self.offs[a]..self.offs[b]],
-            None => self.text[self.offs[a]..self.offs[b]].as_bytes(),
+            None => &self.text.as_bytes()[self.offs[a]..self.offs[b]],
         }
     }
     fn slice_to_end_bytes(&self, a: usize) -> &[u8] {
         match &self.raw {
             Some(raw) => &raw[self.offs[a]..],
-            None => self.text[self.offs[a]..].as_bytes(),
+            None => &self.text.as_bytes()[self.offs[a]..],
         }
     }
     fn slice_text(&self, a: usize, b: usize) -> String {
@@ -2752,8 +2747,8 @@ fn regexp_replace(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         3 => Ok(Datum::Text(replace_core(s, p, r, plain_flags(false, ctx), 0, 1)?)),
         4 if matches!(args[3], Datum::Text(_)) => {
             let opt = txt(&args[3])?;
-            if let Some(first) = opt.chars().next() {
-                if first.is_ascii_digit() {
+            if let Some(first) = opt.chars().next()
+                && first.is_ascii_digit() {
                     return Err(PgError::new(
                         SqlState::INVALID_PARAMETER_VALUE,
                         format!("invalid regular expression option: \"{first}\""),
@@ -2762,7 +2757,6 @@ fn regexp_replace(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
                         "If you meant to use regexp_replace() with a start parameter, cast the fourth argument to integer explicitly.",
                     ));
                 }
-            }
             let flags = RegexFlags { ctype: ctx.ctype(), byte_order: byte_order(ctx), ..parse_flags(opt)? };
             Ok(Datum::Text(replace_core(s, p, r, flags, 0, if flags.global { 0 } else { 1 })?))
         }

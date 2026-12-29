@@ -345,11 +345,11 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
             m.observe_query_duration(t.elapsed());
         }
     }
-    if out.error.is_some() || transport_error.is_some() {
-        if let Some(sink) = streamed {
-            // A failed statement leaves its mark behind.
-            sink.borrow_mut().take_header_sent();
-        }
+    if (out.error.is_some() || transport_error.is_some())
+        && let Some(sink) = streamed
+    {
+        // A failed statement leaves its mark behind.
+        sink.borrow_mut().take_header_sent();
     }
     if let Some(e) = transport_error {
         return Err(e);
@@ -386,8 +386,8 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
     }
 
     crate::logical_repl::after_sql_statement(ctx.shared, session, before_head, sql);
-    crate::notify_out::queue(&mut io_ref, session)?;
-    crate::result_encode::finish_cycle(&mut io_ref, reporter, out.status)
+    drop(io_ref);
+    ctx.finish_command_cycle(session, out.status, true)
 }
 
 #[cfg(test)]

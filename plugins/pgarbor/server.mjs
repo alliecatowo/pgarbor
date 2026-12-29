@@ -138,6 +138,10 @@ class NativeBridge {
       entry.reject(err);
     }
     this.pending.clear();
+    if (target && this.child === target) {
+      this.child = null;
+      try { target.kill('SIGKILL'); } catch {}
+    }
   }
 
   ensureStarted() {

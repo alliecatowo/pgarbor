@@ -68,7 +68,7 @@ pub fn apply_char_typmod(s: String, typmod: i32, is_bpchar: bool, explicit: bool
                     format!("invalid memory alloc request size {request}"),
                 ));
             }
-            s.extend(std::iter::repeat(' ').take(max - len));
+            s.extend(std::iter::repeat_n(' ', max - len));
         }
     }
     Ok(s)
@@ -205,11 +205,10 @@ pub fn verify_utf8(buf: &[u8]) -> Result<&str> {
         Err(e) => {
             let at = e.valid_up_to();
             // NUL is valid UTF-8, so a NUL before the first invalid byte is reported first.
-            if let Some(n) = nul {
-                if n < at {
+            if let Some(n) = nul
+                && n < at {
                     return Err(encoding_error(&[0]));
                 }
-            }
             let len = utf8_mblen(buf[at]).min(buf.len() - at);
             Err(encoding_error(&buf[at..at + len]))
         }
@@ -284,7 +283,7 @@ mod tests {
 
     #[test]
     fn name_truncates_on_char_boundary() {
-        let long: String = std::iter::repeat('é').take(40).collect(); // 80 bytes
+        let long: String = std::iter::repeat_n('é', 40).collect(); // 80 bytes
         let t = truncate_name(&long).unwrap();
         assert_eq!(t.len(), 62);
         assert!(t.chars().all(|c| c == 'é'));

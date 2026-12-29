@@ -539,7 +539,7 @@ pub struct Txn {
     /// The SQL-visible transaction id. Unlike `id`, reserved at begin, it is allocated when first
     /// needed (PG `GetTopTransactionId`), so a snapshot taken before then sees it as not started.
     pub(crate) xid: Option<TxnId>,
-    /// Running-transaction view taken with the current data snapshot.
+    pub(crate) stable_latest_xid: std::sync::atomic::AtomicU64,
     pub(crate) xid_snapshot: Option<XidSnapshot>,
     /// Row versions written, ended and locked so far ([`crate::versions`]).
     pub(crate) versions: TxnVersions,
@@ -672,6 +672,7 @@ impl Txn {
             limits: WaitLimits::default(),
             wrote: false,
             xid: None,
+            stable_latest_xid: std::sync::atomic::AtomicU64::new(0),
             xid_snapshot: None,
             versions: TxnVersions::default(),
             started_unix_us: now,
@@ -1038,27 +1039,25 @@ impl Txn {
         self.deferrable
     }
     /// Effective `synchronous_commit` mode for this transaction.
-    pub fn synchronous_commit(&self) -> crate::durability::SynchronousCommit {
-        self.synchronous_commit
-    }
+    pub fn synchronous_commit(&self) -> crate::durability::SynchronousCommit { self.synchronous_commit }
     /// Set `synchronous_commit` for this transaction only (`SET LOCAL`).
-    pub fn set_synchronous_commit(&mut self, mode: crate::durability::SynchronousCommit) {
-        self.synchronous_commit = mode;
-    }
+    pub fn set_synchronous_commit(&mut self, mode: crate::durability::SynchronousCommit) { self.synchronous_commit = mode; }
     /// Set `synchronous_commit` for this transaction and promote it to the session on commit.
     pub fn set_session_synchronous_commit(&mut self, mode: crate::durability::SynchronousCommit) {
         self.synchronous_commit = mode;
         self.session_sync_change = Some(mode);
     }
-    pub fn state(&self) -> TxnState {
-        self.state
-    }
-    pub fn has_written(&self) -> bool {
-        self.wrote
-    }
+    pub fn state(&self) -> TxnState { self.state }
+    pub fn has_written(&self) -> bool { self.wrote }
     /// PG `GetTopTransactionIdIfAny()`: set once a write or an explicit xid request assigned one.
-    pub fn xid(&self) -> Option<TxnId> {
-        self.xid
+    pub fn xid(&self) -> Option<TxnId> { self.xid }
+    /// PG `GetStableLatestTransactionId()`: cached once per transaction for `age(xid)`.
+    pub fn stable_latest_xid(&self) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let cur = self.stable_latest_xid.load(Relaxed);
+        if cur != 0 { return cur; }
+        let v = self.xid.map_or_else(|| self.engine.peek_next_txn_id(), |x| x.0);
+        self.stable_latest_xid.compare_exchange(0, v, Relaxed, Relaxed).map(|_| v).unwrap_or_else(|p| p)
     }
     /// PG clog lookup for `txid_status`: whether the transaction `id` was rolled back.
     /// Whether a session or a prepared transaction is running under the id `id`.

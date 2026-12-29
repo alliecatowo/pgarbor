@@ -409,20 +409,16 @@ fn rint(x: f64) -> f64 {
     }
     let f = x.floor();
     let d = x - f;
-    if d > 0.5 {
+    if d > 0.5 || (d == 0.5 && f % 2.0 != 0.0) {
         f + 1.0
-    } else if d < 0.5 {
-        f
-    } else if f % 2.0 == 0.0 {
-        f
     } else {
-        f + 1.0
+        f
     }
 }
 
 /// PG `float_time_overflows` (date.c).
 fn float_time_overflows(hour: i32, min: i32, sec: f64) -> bool {
-    if hour < 0 || hour > 24 || min < 0 || min >= 60 {
+    if !(0..=24).contains(&hour) || !(0..60).contains(&min) {
         return true;
     }
     if sec.is_nan() {
@@ -453,7 +449,7 @@ fn c_fmt_g(x: f64) -> String {
         return sci;
     };
     let exp: i32 = exp_str.parse().unwrap_or(0);
-    if exp < -4 || exp >= P {
+    if !(-4..P).contains(&exp) {
         let m = strip_fraction_zeros(&mant);
         format!("{}e{}{:02}", m, if exp < 0 { '-' } else { '+' }, exp.abs())
     } else {

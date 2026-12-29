@@ -102,11 +102,20 @@ fn file_stamp(meta: &std::fs::Metadata) -> (i64, i64, i64, i64) {
 }
 
 #[cfg(not(unix))]
-fn file_stamp(_meta: &std::fs::Metadata) -> (i64, i64, i64, i64) {
-    (0, 0, 0, 0)
+fn file_stamp(meta: &std::fs::Metadata) -> (i64, i64, i64, i64) {
+    let d = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).unwrap_or_default();
+    (0, 0, i64::try_from(d.as_secs()).unwrap_or(i64::MAX), i64::from(d.subsec_nanos()))
+}
+
+fn corrupted(msg: impl Into<String>) -> PgError {
+    PgError::new(SqlState::DATA_CORRUPTED, msg)
 }
 
 fn open_regular_file(path: &Path, create_append: bool) -> Result<(File, std::fs::Metadata)> {
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(PgError::new(SqlState::IO_ERROR, "audit log path must be a regular file"));
+    }
     let mut opts = OpenOptions::new();
     opts.read(true);
     if create_append {
@@ -176,8 +185,10 @@ impl AuditLog {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot chmod audit log to 0600: {err}")))?;
+            if meta.permissions().mode() & 0o777 != 0o600 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .map_err(|err| PgError::new(SqlState::IO_ERROR, format!("cannot chmod audit log to 0600: {err}")))?;
+            }
         }
         let (report, last_tail, last_len, last_stamp) = {
             let _lock = FileLock::exclusive(&file)?;
@@ -254,59 +265,43 @@ impl AuditLog {
             let current_len = meta.len();
             let current_stamp = file_stamp(&meta);
             if current_len < *last_len {
-                return Err(PgError::new(
-                    SqlState::DATA_CORRUPTED,
-                    "audit log integrity check failed: file truncated or replaced",
-                ));
+                return Err(corrupted("audit log integrity check failed: file truncated or replaced"));
             } else if current_len > *last_len {
                 if !tail_matches(file, *last_tail)? {
-                    return Err(PgError::new(
-                        SqlState::DATA_CORRUPTED,
-                        "audit log integrity check failed: tail record modified",
-                    ));
+                    return Err(corrupted("audit log integrity check failed: tail record modified"));
                 }
-                let (report, tail) =
-                    verify_chain_from(file, *last_len, *cur_next_seq, cur_prev_hash.clone())?;
+                let (report, tail) = verify_chain_from(file, *last_len, *cur_next_seq, cur_prev_hash.clone())?;
                 if !report.valid {
-                    return Err(PgError::new(
-                        SqlState::DATA_CORRUPTED,
-                        format!(
-                            "audit log integrity check failed: {}",
-                            report.error.as_deref().unwrap_or("corrupted chain")
-                        ),
-                    ));
+                    return Err(corrupted(format!("audit log integrity check failed: {}", report.error.as_deref().unwrap_or("corrupted chain"))));
                 }
-                *cur_next_seq = report.last_seq.unwrap_or(0).checked_add(1).ok_or_else(|| {
-                    PgError::new(SqlState::INTERNAL_ERROR, "audit log sequence overflow")
-                })?;
+                let Some(last_seq) = report.last_seq.filter(|_| report.records > 0) else {
+                    return Err(corrupted("audit log integrity check failed: file grew without valid records"));
+                };
+                *cur_next_seq = last_seq.checked_add(1).ok_or_else(|| PgError::new(SqlState::INTERNAL_ERROR, "audit log sequence overflow"))?;
                 *cur_prev_hash = report.head_hash;
                 *last_len = current_len;
                 *last_tail = tail;
                 *last_stamp = current_stamp;
-            } else if current_stamp != *last_stamp || !tail_matches(file, *last_tail)? {
+            } else if !tail_matches(file, *last_tail)? {
+                return Err(corrupted("audit log integrity check failed: tail record modified"));
+            } else if current_stamp != *last_stamp {
                 let (report, tail) = verify_chain_from(file, 0, 1, GENESIS_PREV_HASH.to_owned())?;
-                if !report.valid {
-                    return Err(PgError::new(
-                        SqlState::DATA_CORRUPTED,
-                        format!(
-                            "audit log integrity check failed: {}",
-                            report.error.as_deref().unwrap_or("corrupted chain")
-                        ),
-                    ));
+                if !report.valid || report.head_hash != *cur_prev_hash || report.last_seq.unwrap_or(0).checked_add(1) != Some(*cur_next_seq) || tail != *last_tail {
+                    return Err(corrupted(format!("audit log integrity check failed: {}", report.error.as_deref().unwrap_or("chain rewritten"))));
                 }
-                *last_tail = tail;
                 *last_stamp = current_stamp;
             }
             let seq = *cur_next_seq;
-            let next_seq = seq.checked_add(1).ok_or_else(|| {
-                PgError::new(SqlState::INTERNAL_ERROR, "audit log sequence overflow")
-            })?;
+            let next_seq = seq.checked_add(1).ok_or_else(|| PgError::new(SqlState::INTERNAL_ERROR, "audit log sequence overflow"))?;
             let prev_hash = cur_prev_hash.clone();
             let without_hash = canonical_without_hash(seq, ts_unix_ms, &event, &prev_hash);
             let hash = compute_hash(&prev_hash, &without_hash);
             let mut line = String::with_capacity(without_hash.len() + hash.len() + 12);
             line.push_str(&without_hash[..without_hash.len() - 1]);
             let _ = writeln!(line, ",\"hash\":\"{hash}\"}}");
+            if line.len() - 1 > MAX_LINE_BYTES {
+                return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("audit log record exceeds {MAX_LINE_BYTES} byte limit")));
+            }
             let mut out = &*file;
             out.write_all(line.as_bytes())
                 .and_then(|()| out.flush())

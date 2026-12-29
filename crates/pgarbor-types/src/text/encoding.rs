@@ -145,13 +145,11 @@ pub fn has_raw_bytes(text: &str) -> bool {
 /// Encode arbitrary bytes into a valid UTF-8 `String` without NUL bytes.
 /// Valid UTF-8 without NUL or the escape marker is returned verbatim.
 pub fn encode_raw_bytes(bytes: &[u8]) -> String {
-    if !bytes.contains(&0) {
-        if let Ok(s) = std::str::from_utf8(bytes) {
-            if !has_raw_bytes(s) {
+    if !bytes.contains(&0)
+        && let Ok(s) = std::str::from_utf8(bytes)
+            && !has_raw_bytes(s) {
                 return s.to_string();
             }
-        }
-    }
     let mut out = String::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -213,13 +211,12 @@ pub fn decode_raw_bytes(text: &str) -> Cow<'_, [u8]> {
     out.extend_from_slice(&b[..first]);
     let mut i = first;
     while i < b.len() {
-        if b[i] == RAW_ESC_BYTES[0] {
-            if let Some(byte) = raw_escape_at(&b[i..]) {
+        if b[i] == RAW_ESC_BYTES[0]
+            && let Some(byte) = raw_escape_at(&b[i..]) {
                 out.push(byte);
                 i += RAW_ESC_LEN;
                 continue;
             }
-        }
         out.push(b[i]);
         i += 1;
     }

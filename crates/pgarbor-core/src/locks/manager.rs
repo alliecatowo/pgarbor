@@ -741,29 +741,11 @@ impl LockManager {
         }
     }
 
-    fn release_matching_in(
-        &self,
-        s: usize,
-        st: &mut ShardTable,
-        session: SessionId,
-        pred: &dyn Fn(&LockTag, &Grant) -> bool,
-        woken: &mut Vec<WokenWaiter>,
-    ) -> Result<usize> {
-        let Some(held) = st.held_by.remove(&session) else {
-            return Ok(0);
-        };
-        let mut removed = 0usize;
-        let mut touched: Vec<LockTag> = Vec::new();
-        let mut remaining: Option<HeldTags> = None;
-        let release_tag = |tag: LockTag,
-                           st: &mut ShardTable,
-                           removed: &mut usize,
-                           touched: &mut Vec<LockTag>,
-                           remaining: &mut Option<HeldTags>| {
-            let mut n = 0usize;
-            let mut still_held = false;
-            let mut has_waiters = false;
-            let mut empty = false;
+    fn remove_matching_in(&self, s: usize, st: &mut ShardTable, session: SessionId, pred: &dyn Fn(&LockTag, &Grant) -> bool) -> (usize, Vec<LockTag>) {
+        let Some(held) = st.held_by.remove(&session) else { return (0, Vec::new()); };
+        let (mut removed, mut touched, mut remaining) = (0usize, Vec::new(), None::<HeldTags>);
+        let release_tag = |tag: LockTag, st: &mut ShardTable, removed: &mut usize, touched: &mut Vec<LockTag>, remaining: &mut Option<HeldTags>| {
+            let (mut n, mut still_held, mut has_waiters, mut empty) = (0usize, false, false, false);
             if let Some(e) = st.entries.get_mut(&tag) {
                 let mut i = 0;
                 while i < e.granted.len() {
@@ -782,11 +764,7 @@ impl LockManager {
                 empty = e.is_empty();
             }
             *removed += n;
-            if empty {
-                st.entries.remove(&tag);
-            } else if n > 0 && has_waiters {
-                touched.push(tag.clone());
-            }
+            if empty { st.entries.remove(&tag); } else if n > 0 && has_waiters { touched.push(tag.clone()); }
             if still_held {
                 match remaining {
                     Some(rem) => rem.insert(tag),
@@ -796,30 +774,22 @@ impl LockManager {
         };
         match held {
             HeldTags::One(tag) => release_tag(tag, st, &mut removed, &mut touched, &mut remaining),
-            HeldTags::Many(set) => {
-                for tag in set {
-                    release_tag(tag, st, &mut removed, &mut touched, &mut remaining);
-                }
-            }
+            HeldTags::Many(set) => { for tag in set { release_tag(tag, st, &mut removed, &mut touched, &mut remaining); } }
         }
         match remaining {
-            Some(rem) if !rem.is_empty() => {
-                st.held_by.insert(session, rem);
-            }
-            _ => {
-                self.clear_held_shard(session, s);
-            }
+            Some(rem) if !rem.is_empty() => { st.held_by.insert(session, rem); }
+            _ => { self.clear_held_shard(session, s); }
         }
+        (removed, touched)
+    }
+
+    fn release_matching_in(&self, s: usize, st: &mut ShardTable, session: SessionId, pred: &dyn Fn(&LockTag, &Grant) -> bool, woken: &mut Vec<WokenWaiter>) -> Result<usize> {
+        let (removed, touched) = self.remove_matching_in(s, st, session, pred);
         let mut first_err = None;
         for tag in &touched {
-            if let Err(e) = self.grant_waiters_in(s, st, tag, woken) {
-                first_err.get_or_insert(e);
-            }
+            if let Err(e) = self.grant_waiters_in(s, st, tag, woken) { first_err.get_or_insert(e); }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(removed),
-        }
+        match first_err { Some(e) => Err(e), None => Ok(removed) }
     }
 
     fn remove_waiter_in(&self, st: &mut ShardTable, tag: &LockTag, slot: &Arc<WaitSlot>) {
@@ -1496,23 +1466,23 @@ impl LockManager {
             }
             fp.held_shards.get(&session).copied().unwrap_or(0)
         };
-        let mut woken = Vec::new();
-        let mut first_err = None;
-        let mut bits = mask;
+        // Remove grants across all held shards (ascending) before waking any waiter.
+        let (mut guards, mut touched, mut bits) = (Vec::new(), Vec::new(), mask);
         while bits != 0 {
             let s = bits.trailing_zeros() as usize;
             bits &= bits - 1;
             let mut st = self.lock_shard(s);
-            if let Err(e) = self.release_matching_in(
-                s,
-                &mut st,
-                session,
-                &|_, g| matches!(g.scope, LockScope::Transaction { txn: x, .. } if x == txn),
-                &mut woken,
-            ) {
-                first_err.get_or_insert(e);
+            let (_, tags) = self.remove_matching_in(s, &mut st, session, &|_, g| matches!(g.scope, LockScope::Transaction { txn: x, .. } if x == txn));
+            if !tags.is_empty() { touched.push((guards.len(), s, tags)); }
+            guards.push(st);
+        }
+        let (mut woken, mut first_err) = (Vec::new(), None);
+        for (gi, s, tags) in touched {
+            for tag in &tags {
+                if let Err(e) = self.grant_waiters_in(s, &mut guards[gi], tag, &mut woken) { first_err.get_or_insert(e); }
             }
         }
+        drop(guards);
         if !woken.is_empty() || self.aux_active.load(Ordering::Acquire) != 0 {
             let mut aux = self.lock_aux();
             if aux.session_txn.get(&session) == Some(&txn) {

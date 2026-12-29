@@ -217,10 +217,12 @@ public sealed class PGArborClient
         }
 
         using var proc = Process.Start(psi) ?? throw new PGArborException("Failed to start pgarbor CLI.");
-        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
+        Task<string>? stdoutTask = null;
+        Task<string>? stderrTask = null;
         try
         {
+            stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+            stderrTask = proc.StandardError.ReadToEndAsync(ct);
             Exception? stdinError = null;
             try
             {
@@ -280,24 +282,36 @@ public sealed class PGArborClient
         }
         finally
         {
-            if (!proc.HasExited)
+            // Observe stdout/stderr tasks before Kill so faults do not go unobserved even if Kill throws.
+            _ = stdoutTask?.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            _ = stderrTask?.ContinueWith(
+                static t => _ = t.Exception,
+                CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default);
+            try
             {
-                try
+                if (!proc.HasExited)
                 {
                     proc.Kill(entireProcessTree: true);
                 }
-                catch (InvalidOperationException)
-                {
-                    // Process exited between HasExited check and Kill.
-                }
             }
-            // Observe stdout/stderr tasks on cancellation or early failure so faults do not go unobserved.
-            _ = stdoutTask.ContinueWith(
-                static t => _ = t.Exception,
-                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
-            _ = stderrTask.ContinueWith(
-                static t => _ = t.Exception,
-                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+            catch (InvalidOperationException)
+            {
+                // Process exited between HasExited check and Kill.
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                // Best-effort cleanup when terminating the process tree fails or is denied.
+            }
+            catch (AggregateException)
+            {
+                // Best-effort cleanup when terminating the process tree aggregates errors.
+            }
         }
     }
 
