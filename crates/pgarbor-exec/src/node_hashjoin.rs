@@ -364,6 +364,7 @@ impl SharedHashTable {
         }
         #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
+        #[cfg(not(target_family = "wasm"))]
         loop {
             if state.aborted {
                 ex.check_interrupts()?;
@@ -372,14 +373,18 @@ impl SharedHashTable {
             if let Some(built) = &state.built {
                 return Ok(Arc::clone(built));
             }
-            #[cfg(not(target_family = "wasm"))]
-            {
-                state = self.cond.wait(state).map_err(|_| hash_worker_failed())?;
-            }
-            #[cfg(target_family = "wasm")]
-            {
+            state = self.cond.wait(state).map_err(|_| hash_worker_failed())?;
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            if state.aborted {
+                ex.check_interrupts()?;
                 return Err(hash_worker_failed());
             }
+            if let Some(built) = &state.built {
+                return Ok(Arc::clone(built));
+            }
+            Err(hash_worker_failed())
         }
     }
 
@@ -397,6 +402,7 @@ impl SharedHashTable {
             self.cond.notify_all();
             return Ok(true);
         }
+        #[cfg(not(target_family = "wasm"))]
         loop {
             if state.aborted {
                 ex.check_interrupts()?;
@@ -405,14 +411,18 @@ impl SharedHashTable {
             if state.probe_arrived == self.participants {
                 return Ok(false);
             }
-            #[cfg(not(target_family = "wasm"))]
-            {
-                state = self.cond.wait(state).map_err(|_| hash_worker_failed())?;
-            }
-            #[cfg(target_family = "wasm")]
-            {
+            state = self.cond.wait(state).map_err(|_| hash_worker_failed())?;
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            if state.aborted {
+                ex.check_interrupts()?;
                 return Err(hash_worker_failed());
             }
+            if state.probe_arrived == self.participants {
+                return Ok(false);
+            }
+            Err(hash_worker_failed())
         }
     }
 }

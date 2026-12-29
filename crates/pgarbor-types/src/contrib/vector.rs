@@ -992,9 +992,9 @@ unsafe fn dense_cosine_parts_neon(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
     let (mut b0_acc, mut b1_acc, mut b2_acc, mut b3_acc) =
         (vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0));
     let mut i = 0usize;
-    while i + 8 <= n {
-        // SAFETY: `i + 8 <= n <= a.len().min(b.len())`; `vld1q_f32` permits unaligned loads.
-        unsafe {
+    // SAFETY: Each loop/tail guards `i + k <= n <= a.len().min(b.len())`; `vld1q_f32` permits unaligned loads.
+    unsafe {
+        while i + 8 <= n {
             let va0 = vld1q_f32(pa.add(i));
             let vb0 = vld1q_f32(pb.add(i));
             let va1 = vld1q_f32(pa.add(i + 4));
@@ -1019,12 +1019,9 @@ unsafe fn dense_cosine_parts_neon(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
             d3 = vfmaq_f64(d3, xa3, yb3);
             a3_acc = vfmaq_f64(a3_acc, xa3, xa3);
             b3_acc = vfmaq_f64(b3_acc, yb3, yb3);
+            i += 8;
         }
-        i += 8;
-    }
-    if i + 4 <= n {
-        // SAFETY: `i + 4 <= n <= a.len().min(b.len())`; `vld1q_f32` permits unaligned loads.
-        unsafe {
+        if i + 4 <= n {
             let va0 = vld1q_f32(pa.add(i));
             let vb0 = vld1q_f32(pb.add(i));
             let xa0 = vcvt_f64_f32(vget_low_f32(va0));
@@ -1037,8 +1034,8 @@ unsafe fn dense_cosine_parts_neon(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
             d1 = vfmaq_f64(d1, xa1, yb1);
             a1_acc = vfmaq_f64(a1_acc, xa1, xa1);
             b1_acc = vfmaq_f64(b1_acc, yb1, yb1);
+            i += 4;
         }
-        i += 4;
     }
     let mut dot = vaddvq_f64(vaddq_f64(vaddq_f64(d0, d1), vaddq_f64(d2, d3)));
     let mut na = vaddvq_f64(vaddq_f64(vaddq_f64(a0_acc, a1_acc), vaddq_f64(a2_acc, a3_acc)));
