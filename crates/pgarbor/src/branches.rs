@@ -21,6 +21,7 @@
 //! | `verify()` | `branches().verify(VerifyLevel::Full)` -> `DoctorReport` |
 //! Errors are those of the lower layers (branch-not-found, name syntax `invalid branch name`, in-use 55006,
 //! ...), unchanged.
+use pgarbor_branches::options::AtTarget;
 use pgarbor_branches::{
     error as branch_error, BranchRecord, BranchRef, BranchState, CompareOptions, CompareReport, CreateOptions,
     CreateSource, DeleteOptions, DetachOptions, DiffBase, DetachReport, PurgeFilter, ResetOptions, ResetTarget, SinceForkReport,
@@ -122,6 +123,151 @@ impl Database {
             let rec = self.inner.engine.create_branch(name, &source, &CreateOptions::default())?;
             info_of(self, &rec)
         })
+    }
+
+    /// Carry out a SQL `BranchOp` after verifying transaction state and per-branch privileges.
+    pub(crate) fn exec_branch_op(
+        &self,
+        op: pgarbor_catalog::session::BranchOp,
+        role: &str,
+        database_name: &str,
+        caller_branch: pgarbor_common::BranchId,
+        in_block: bool,
+        read_only: bool,
+    ) -> Result<()> {
+        use pgarbor_catalog::session::BranchOp;
+        let what = match &op {
+            BranchOp::Create { .. } | BranchOp::CreateAt { .. } => "CREATE BRANCH",
+            BranchOp::Rename { .. } => "RENAME BRANCH",
+            BranchOp::Delete { .. } => "DELETE BRANCH",
+            BranchOp::Reset { .. } => "RESET BRANCH",
+            BranchOp::Rewind { .. } => "REWIND BRANCH",
+            BranchOp::Snapshot { .. } => "CREATE SNAPSHOT",
+        };
+        if in_block {
+            return Err(PgError::new(
+                SqlState::ACTIVE_SQL_TRANSACTION,
+                format!("{what} cannot run inside a transaction block"),
+            ));
+        }
+        if read_only {
+            return Err(PgError::new(
+                SqlState::READ_ONLY_SQL_TRANSACTION,
+                format!("cannot execute {what} in a read-only transaction"),
+            ));
+        }
+        let current = || -> Result<String> {
+            let all = self.inner.engine.branches().list(true)?;
+            all.into_iter()
+                .find(|b| b.id == caller_branch)
+                .map(|b| b.name)
+                .ok_or_else(|| PgError::internal("the session's branch is gone"))
+        };
+        let not_own = |name: &str, verb: &str| -> Result<()> {
+            if current()? == name {
+                return Err(PgError::new(SqlState::OBJECT_IN_USE, format!("cannot {verb} the current branch \"{name}\""))
+                    .with_hint("Connect to another branch first."));
+            }
+            Ok(())
+        };
+        let parent_branch = |name: &str| -> Result<Option<String>> {
+            let branches = self.list_branches(false)?;
+            let parent = branches.iter().find(|b| b.name == name).and_then(|b| b.parent.clone());
+            Ok(parent.filter(|parent| branches.iter().any(|b| b.name == *parent)))
+        };
+        let touched: Vec<String> = match &op {
+            BranchOp::Create { from: Some(from), .. } | BranchOp::CreateAt { from: Some(from), .. } => {
+                vec![from.clone()]
+            }
+            BranchOp::Create { from: None, .. } | BranchOp::CreateAt { from: None, .. } => Vec::new(),
+            BranchOp::Rename { name, .. } | BranchOp::Delete { name } | BranchOp::Rewind { name, .. } => {
+                vec![name.clone()]
+            }
+            BranchOp::Snapshot { branch, .. } => vec![branch.clone()],
+            BranchOp::Reset { name, from, snapshot } => {
+                let source = match (from, snapshot) {
+                    (_, Some(_)) => None,
+                    (Some(from), None) => Some(from.clone()),
+                    (None, None) => parent_branch(name)?,
+                };
+                std::iter::once(name.clone()).chain(source).collect()
+            }
+        };
+        for branch in touched {
+            require_branch_admin(self, database_name, &branch, role)?;
+        }
+        match op {
+            BranchOp::Create { name, from, snapshot } => {
+                let from = from.map_or_else(current, Ok)?;
+                match snapshot {
+                    Some(label) => self.create_branch_from_snapshot(&name, &from, &label)?,
+                    None => self.create_branch(&name, &from)?,
+                };
+            }
+            BranchOp::CreateAt { name, from, at } => {
+                let from = from.map_or_else(current, Ok)?;
+                self.create_branch_at_sql(&name, &from, &at)?;
+            }
+            BranchOp::Rename { name, new_name } => {
+                self.rename_branch(&name, &new_name)?;
+            }
+            BranchOp::Delete { name } => {
+                not_own(&name, "delete")?;
+                self.delete_branch(&name, false)?;
+            }
+            BranchOp::Reset { name, from, snapshot } => {
+                not_own(&name, "reset")?;
+                let target = match (from, snapshot) {
+                    (_, Some(label)) => ResetTarget::Snapshot(label),
+                    (Some(from), None) => ResetTarget::Branch(BranchRef::name(&from)),
+                    (None, None) => ResetTarget::Parent,
+                };
+                self.reset_branch(&name, target, false)?;
+            }
+            BranchOp::Rewind { name, at, undo_name } => {
+                not_own(&name, "rewind")?;
+                self.rewind_branch_sql(&name, &at, undo_name.as_deref(), caller_branch)?;
+            }
+            BranchOp::Snapshot { branch, label } => self.create_snapshot(&branch, &label)?,
+        }
+        Ok(())
+    }
+
+    /// Fork a new branch `name` from `from` at a historical timestamp or LSN (`AtTarget::parse`).
+    pub(crate) fn create_branch_at_sql(&self, name: &str, from: &str, at: &str) -> Result<()> {
+        let target = AtTarget::parse(at)?;
+        self.inner.engine.branches().create_at(name, &BranchRef::name(from), &target, false)?;
+        Ok(())
+    }
+
+    /// Rewind `name` to a historical timestamp or LSN while keeping the old head as an undo branch.
+    pub(crate) fn rewind_branch_sql(
+        &self,
+        name: &str,
+        at: &str,
+        undo_name: Option<&str>,
+        caller_branch: pgarbor_common::BranchId,
+    ) -> Result<()> {
+        let target = AtTarget::parse(at)?;
+        let mgr = self.inner.engine.branches();
+        let rec = mgr.get(&BranchRef::name(name))?;
+        if rec.id == caller_branch {
+            return Err(PgError::new(SqlState::OBJECT_IN_USE, format!("cannot rewind the current branch \"{name}\""))
+                .with_hint("Connect to another branch first."));
+        }
+        let others = pgarbor_core::diag::activity_rows(&self.inner.engine, Some(rec.id))?;
+        if !others.is_empty() {
+            return Err(PgError::new(
+                SqlState::OBJECT_IN_USE,
+                format!("branch \"{name}\" is being accessed by other sessions"),
+            ));
+        }
+        let undo_label = match undo_name {
+            Some(label) => label.to_string(),
+            None => default_undo_name(name, now_unix_ms()),
+        };
+        mgr.reset_at(&BranchRef::name(name), &target, &undo_label, false)?;
+        Ok(())
     }
 
     /// All branches in name order; tombstones only when `include_deleted`.
@@ -287,6 +433,45 @@ impl Database {
             self.inner.engine.compact(&CompactOptions::default())
         })
     }
+}
+
+/// `role` must be superuser, or own `database_name`, in the catalog of `branch`.
+pub(crate) fn require_branch_admin(db: &Database, database_name: &str, branch: &str, role: &str) -> Result<()> {
+    let (_, catalog) = crate::bootstrap::read_catalog(db, branch)?;
+    let allowed = match (catalog.role_by_name(role), catalog.database_by_name(database_name)) {
+        (Some(role), _) if role.superuser => true,
+        (Some(role), Some(database)) => {
+            pgarbor_catalog::acl::RoleGraph::build(&catalog, database.oid)?.has_privs_of_role(role.oid, database.owner)?
+        }
+        _ => false,
+    };
+    if allowed {
+        return Ok(());
+    }
+    Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied for branch \"{branch}\""))
+        .with_detail("Only superusers and the database owner of a branch may change or copy it."))
+}
+
+fn now_unix_ms() -> u64 {
+    pgarbor_common::time::SystemTime::now()
+        .duration_since(pgarbor_common::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn default_undo_name(branch: &str, now_ms: u64) -> String {
+    let suffix = format!("-undo-{now_ms}");
+    let max_prefix = pgarbor_branches::name::MAX_NAME_LEN.saturating_sub(suffix.len());
+    let prefix = if branch.len() <= max_prefix {
+        branch
+    } else {
+        let mut end = max_prefix;
+        while end > 0 && !branch.is_char_boundary(end) {
+            end -= 1;
+        }
+        &branch[..end]
+    };
+    format!("{prefix}{suffix}")
 }
 
 #[cfg(test)]
