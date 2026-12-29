@@ -15,13 +15,16 @@ fn io_err(ctx: &str, e: &std::io::Error) -> (PgError, bool) {
     (PgError::io(ctx, e), is_retryable_io(e))
 }
 
-pub(crate) struct DeadlineStream { pub(crate) inner: TcpStream, pub(crate) deadline: Instant }
+struct DeadlineStream { inner: TcpStream, deadline: Instant, service: &'static str }
 
 impl DeadlineStream {
-    pub(crate) fn remaining(&self) -> std::io::Result<Duration> {
+    fn remaining(&self) -> std::io::Result<Duration> {
         let now = Instant::now();
         if now >= self.deadline {
-            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "S3 request deadline exceeded"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("{} request deadline exceeded", self.service),
+            ));
         }
         Ok(self.deadline - now)
     }
@@ -67,7 +70,7 @@ pub(crate) fn send_http_once_deadline(
 }
 
 pub(crate) fn send_http_once_deadline_for(
-    ep: &ParsedEndpoint, service: &str, method: &str, target: &str, headers: &[(String, String)], body: &[u8], deadline: Instant, max_body: usize,
+    ep: &ParsedEndpoint, service: &'static str, method: &str, target: &str, headers: &[(String, String)], body: &[u8], deadline: Instant, max_body: usize,
 ) -> std::result::Result<HttpResponse, (PgError, bool)> {
     let addrs = resolve_with_deadline(&ep.host, ep.port, deadline)
         .map_err(|e| io_err(&format!("resolve {service} {}", ep.host), &e))?;
@@ -90,7 +93,7 @@ pub(crate) fn send_http_once_deadline_for(
         let retryable = !saw_non_retryable && is_retryable_io(&err);
         (PgError::io(&format!("connect {service}"), &err), retryable)
     })?;
-    let mut stream = DeadlineStream { inner: stream, deadline };
+    let mut stream = DeadlineStream { inner: stream, deadline, service };
     let mut req = format!("{method} {target} HTTP/1.1\r\n");
     for (k, v) in headers { req.push_str(&format!("{k}: {v}\r\n")); }
     if !body.is_empty() || matches!(method, "PUT" | "POST") { req.push_str(&format!("content-length: {}\r\n", body.len())); }
