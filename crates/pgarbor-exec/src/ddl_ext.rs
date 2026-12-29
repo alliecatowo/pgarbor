@@ -199,7 +199,8 @@ fn run_script(cx: &mut ExecContext, plan: &ExtensionPlan) -> Result<()> {
         return Ok(());
     }
     for text in statements {
-        for raw in spi::parse(text)? {
+        let substituted = plan.substitute_extschema(&cx.se.env, text)?;
+        for raw in spi::parse(&substituted)? {
             let bound = spi::bind(cx, &raw, &[], None)?;
             let plan = spi::plan(cx, &bound.statement, &bound.param_types)?;
             crate::event_trigger::in_extension(|| {

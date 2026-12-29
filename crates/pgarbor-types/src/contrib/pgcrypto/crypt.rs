@@ -209,7 +209,8 @@ fn strtoint(s: &[u8]) -> (i32, &[u8]) {
     }
     let value = s[i..i + digits].iter().fold(0i64, |n, &d| n.saturating_mul(10).saturating_add(i64::from(d - b'0')));
     let value = if negative { value.saturating_neg() } else { value };
-    (value as i32, &s[i + digits..])
+    let clamped = value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    (clamped, &s[i + digits..])
 }
 
 fn sha(session: &Session, password: &[u8], setting: &[u8]) -> Result<Vec<u8>> {
@@ -372,4 +373,16 @@ pub(super) fn gen_salt(name: &str, rounds: i32) -> Result<Vec<u8>> {
         return Err(failed("gen_salt failed"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strtoint_clamps_to_i32_bounds() {
+        assert_eq!(strtoint(b"99999999999999999999$salt"), (i32::MAX, b"$salt".as_slice()));
+        assert_eq!(strtoint(b"-99999999999999999999$salt"), (i32::MIN, b"$salt".as_slice()));
+        assert_eq!(strtoint(b"5000$salt"), (5000, b"$salt".as_slice()));
+    }
 }

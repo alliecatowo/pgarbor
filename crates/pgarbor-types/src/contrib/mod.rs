@@ -381,3 +381,25 @@ fn comparison(suffix: &str, o: Ordering) -> Option<Output> {
         _ => return None,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_subvector_computes_end_before_clamping() {
+        let v = vector::Vector::parse("[1,2,3,4]").unwrap().to_text();
+        let sub = |start: i32, count: i32| {
+            vector::call("subvector", &[Datum::Text(v.clone()), Datum::Int4(start), Datum::Int4(count)])
+        };
+        let out = sub(0, 3).unwrap();
+        assert!(matches!(out, Some(Output::Scalar(Datum::Text(s))) if s == "[1,2]"));
+        assert!(sub(-5, 3).is_err());
+        assert!(sub(0, 1).is_err());
+        let out = sub(2, 10).unwrap();
+        assert!(matches!(out, Some(Output::Scalar(Datum::Text(s))) if s == "[2,3,4]"));
+        let out = sub(1, i32::MAX).unwrap();
+        assert!(matches!(out, Some(Output::Scalar(Datum::Text(s))) if s == "[1,2,3,4]"));
+        assert!(sub(i32::MIN, 5).is_err());
+    }
+}

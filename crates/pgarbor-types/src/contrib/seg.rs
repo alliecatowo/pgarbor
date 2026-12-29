@@ -57,16 +57,28 @@ fn token(input: &str) -> (Token<'_>, &str) {
     }
     let sign = usize::from(matches!(bytes[0], b'+' | b'-'));
     let whole = digits(sign);
-    if whole > 0 {
-        let mut end = sign + whole;
-        if bytes.get(end) == Some(&b'.') && digits(end + 1) > 0 {
-            end += 1 + digits(end + 1);
+    let mut end = sign + whole;
+    let has_number = if whole > 0 {
+        if bytes.get(end) == Some(&b'.') {
+            let frac = digits(end + 1);
+            // Leave `..` / `...` range operators intact after an integer (e.g. `1..2`).
+            if frac > 0 || bytes.get(end + 1) != Some(&b'.') {
+                end += 1 + frac;
+            }
         }
+        true
+    } else if bytes.get(end) == Some(&b'.') && digits(end + 1) > 0 {
+        end += 1 + digits(end + 1);
+        true
+    } else {
+        false
+    };
+    if has_number {
         if matches!(bytes.get(end), Some(b'e' | b'E')) {
-            let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
-            let exponent = digits(end + 1 + sign);
+            let exp_sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+            let exponent = digits(end + 1 + exp_sign);
             if exponent > 0 {
-                end += 1 + sign + exponent;
+                end += 1 + exp_sign + exponent;
             }
         }
         let (t, rest) = split(end);
@@ -391,5 +403,30 @@ pub fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
                 _ => Ok(None),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_leading_and_trailing_decimal_points() {
+        let s = Seg::parse(".5").unwrap();
+        assert_eq!((s.lower, s.upper), (0.5, 0.5));
+        let neg = Seg::parse("-.5").unwrap();
+        assert_eq!((neg.lower, neg.upper), (-0.5, -0.5));
+        let trail = Seg::parse("1.").unwrap();
+        assert_eq!((trail.lower, trail.upper), (1.0, 1.0));
+        let range = Seg::parse(".5..1.5").unwrap();
+        assert_eq!((range.lower, range.upper), (0.5, 1.5));
+        let int_range = Seg::parse("1..2").unwrap();
+        assert_eq!((int_range.lower, int_range.upper), (1.0, 2.0));
+        let spaced = Seg::parse("1. .. 2.").unwrap();
+        assert_eq!((spaced.lower, spaced.upper), (1.0, 2.0));
+        let exp = Seg::parse("1.e2").unwrap();
+        assert_eq!((exp.lower, exp.upper), (100.0, 100.0));
+        let open_hi = Seg::parse("..5").unwrap();
+        assert_eq!((open_hi.lower, open_hi.upper), (f32::NEG_INFINITY, 5.0));
     }
 }
