@@ -1,0 +1,110 @@
+"""Unit tests for the zero-dependency PGArbor Python container wrapper."""
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pgarbor_container import DEFAULT_IMAGE, PGArborContainer, _parse_docker_port  # noqa: E402
+
+
+class FakeDocker:
+    def __init__(self, port_output: str = "0.0.0.0:54321\n[::]:54321\n") -> None:
+        self.calls: list[tuple[list[str], dict[str, str]]] = []
+        self.port_output = port_output
+
+    def __call__(self, cmd, *, capture_output=True, text=True, env=None, check=True):
+        self.calls.append((list(cmd), dict(env or {})))
+        sub = cmd[1] if len(cmd) > 1 else ""
+        if sub == "run":
+            return subprocess.CompletedProcess(cmd, 0, stdout="abc123def4567890\n", stderr="")
+        if sub == "port":
+            return subprocess.CompletedProcess(cmd, 0, stdout=self.port_output, stderr="")
+        if sub == "logs":
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="boom logs")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+
+class TestPGArborContainer(unittest.TestCase):
+    def test_parse_docker_port(self) -> None:
+        self.assertEqual(_parse_docker_port("0.0.0.0:55432\n"), 55432)
+        self.assertEqual(_parse_docker_port("[::]:49152\n"), 49152)
+        with self.assertRaises(RuntimeError):
+            _parse_docker_port("no-port-here\n")
+
+    def test_lifecycle_and_secret_not_in_argv(self) -> None:
+        docker = FakeDocker()
+        pg = PGArborContainer(
+            password="s3cr3t/pass@word",
+            dbname="app",
+            runner=docker,
+            probe_tcp=lambda host, port, timeout: True,
+        )
+        with pg as started:
+            self.assertIs(started, pg)
+            self.assertEqual(pg.get_exposed_port(), 54321)
+            self.assertEqual(
+                pg.get_connection_url(),
+                "postgresql://postgres:s3cr3t%2Fpass%40word@127.0.0.1:54321/app",
+            )
+            self.assertEqual(
+                pg.get_connection_url(branch="feat/login", driver="psycopg", query={"sslmode": "disable"}),
+                "postgresql+psycopg://postgres:s3cr3t%2Fpass%40word@127.0.0.1:54321/app%40feat%2Flogin?sslmode=disable",
+            )
+
+        run_cmd, run_env = docker.calls[0]
+        self.assertEqual(run_cmd[0], "docker")
+        self.assertIn(DEFAULT_IMAGE, run_cmd)
+        self.assertIn("--rm", run_cmd)
+        self.assertIn("--branch-routing", run_cmd)
+        self.assertIn("--auto-branch", run_cmd)
+        self.assertNotIn("s3cr3t/pass@word", " ".join(run_cmd))
+        self.assertEqual(run_env["POSTGRES_PASSWORD"], "s3cr3t/pass@word")
+
+        stop_cmd, _ = docker.calls[-1]
+        self.assertEqual(stop_cmd[:4], ["docker", "stop", "-t", "5"])
+        self.assertEqual(stop_cmd[4], "abc123def4567890")
+
+    def test_ephemeral_branch_cleans_up_on_error(self) -> None:
+        docker = FakeDocker()
+        with PGArborContainer(runner=docker, probe_tcp=lambda *_: True) as pg:
+            with self.assertRaisesRegex(ValueError, "boom"):
+                with pg.with_ephemeral_branch(prefix="testbr") as br:
+                    self.assertTrue(br.name.startswith("testbr-"))
+                    self.assertIn(f"%40{br.name}", br.url)
+                    self.assertEqual(str(br), br.url)
+                    raise ValueError("boom")
+
+        exec_cmds = [cmd for cmd, _ in docker.calls if cmd[1] == "exec"]
+        self.assertEqual(len(exec_cmds), 2)
+        self.assertEqual(exec_cmds[0][3:6], ["pgarbor", "branch", "create"])
+        self.assertEqual(exec_cmds[1][3:6], ["pgarbor", "branch", "delete"])
+        self.assertEqual(exec_cmds[0][6], exec_cmds[1][6])
+        self.assertIn("--yes", exec_cmds[1])
+
+    def test_invalid_branch_name_rejected(self) -> None:
+        docker = FakeDocker()
+        with PGArborContainer(runner=docker, probe_tcp=lambda *_: True) as pg:
+            with self.assertRaises(ValueError):
+                pg.create_branch("-bad")
+            with self.assertRaises(ValueError):
+                pg.delete_branch("")
+
+    def test_readiness_timeout_stops_container(self) -> None:
+        docker = FakeDocker()
+        pg = PGArborContainer(
+            runner=docker,
+            probe_tcp=lambda *_: False,
+            startup_timeout=0.04,
+            poll_interval=0.01,
+        )
+        with self.assertRaisesRegex(RuntimeError, r"(?s)did not become ready.*boom logs"):
+            pg.start()
+        self.assertIsNone(pg.container_id)
+        self.assertTrue(any(cmd[1] == "stop" for cmd, _ in docker.calls))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <PackageId>PGArbor</PackageId>
+    <Version>0.1.0-pre-alpha.5</Version>
+    <Description>Zero-dependency starter .NET SDK for PGArbor</Description>
+    <PackageLicenseExpression>PolyForm-Small-Business-1.0.0</PackageLicenseExpression>
+    <RepositoryUrl>https://github.com/alliecatowo/pgarbor</RepositoryUrl>
+  </PropertyGroup>
+</Project>

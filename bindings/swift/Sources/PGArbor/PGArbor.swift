@@ -1,0 +1,217 @@
+import Foundation
+
+/// Error thrown by ``PGArborClient`` operations.
+public struct PGArborError: Error, LocalizedError, Sendable {
+    public let message: String
+    public let exitCode: Int32
+    public let stdout: String
+    public let stderr: String
+    public let sqlState: String?
+
+    public var errorDescription: String? {
+        if let code = sqlState, !code.isEmpty {
+            return "\(code): \(message)"
+        }
+        return message
+    }
+}
+
+/// Zero-dependency starter Swift SDK wrapping the local `pgarbor --json` CLI
+/// and providing Wave 30 branch-routing URL helpers (`database%40branch`).
+public final class PGArborClient: @unchecked Sendable {
+    private static let seqLock = NSLock()
+    private static var ephemeralSeq: UInt64 = 0
+
+    public let file: String
+    public let branch: String
+    public let binary: String
+
+    public init(file: String, branch: String = "main", binary: String = "pgarbor") throws {
+        guard !file.isEmpty else {
+            throw PGArborError(message: "file must not be empty", exitCode: -1, stdout: "", stderr: "", sqlState: nil)
+        }
+        try Self.validateBranchName(branch)
+        self.file = file
+        self.branch = branch
+        self.binary = binary.isEmpty ? "pgarbor" : binary
+    }
+
+    public func initDatabase() throws -> [String: Any] {
+        return try runJSON(["init", cliPath()])
+    }
+
+    public func fork(_ name: String) throws -> PGArborClient {
+        try Self.validateBranchName(name)
+        _ = try runCLI(["branch", "create", name, "--from=\(branch)", "--db", cliPath()])
+        return try PGArborClient(file: file, branch: name, binary: binary)
+    }
+
+    public func branches() throws -> [[String: Any]] {
+        let report = try runJSON(["branch", "list", "--db", cliPath()])
+        return report["branches"] as? [[String: Any]] ?? []
+    }
+
+    public func deleteBranch(_ name: String) throws {
+        try Self.validateBranchName(name)
+        _ = try runCLI(["branch", "delete", name, "--yes", "--db", cliPath()])
+    }
+
+    public func diff(_ name: String, against: String? = nil) throws -> [String: Any] {
+        try Self.validateBranchName(name)
+        var args = ["branch", "diff", name, "--db", cliPath()]
+        if let against = against, !against.isEmpty {
+            try Self.validateBranchName(against)
+            args.append("--against=\(against)")
+        }
+        return try runJSON(args)
+    }
+
+    public func resetBranch(_ name: String, to target: String) throws {
+        try Self.validateBranchName(name)
+        try Self.validateBranchName(target)
+        _ = try runCLI(["branch", "reset", name, "--to-branch=\(target)", "--yes", "--db", cliPath()])
+    }
+
+    public func query(_ sql: String) throws -> [String: Any] {
+        return try runJSON(["exec", cliPath(), "--branch=\(branch)", "--command-stdin"], stdin: sql)
+    }
+
+    public func status() throws -> [String: Any] {
+        return try runJSON(["status", cliPath()])
+    }
+
+    public func doctor() throws -> [String: Any] {
+        return try runJSON(["doctor", cliPath()])
+    }
+
+    /// Creates a unique ephemeral branch, executes `body`, and always deletes the branch afterwards.
+    public func withEphemeralBranch<T>(prefix: String = "ephemeral", _ body: (PGArborClient) throws -> T) throws -> T {
+        let seq = Self.nextSeq()
+        let name = "\(prefix)-\(ProcessInfo.processInfo.processIdentifier)-\(seq)"
+        let scratch = try fork(name)
+        defer {
+            try? deleteBranch(name)
+        }
+        return try body(scratch)
+    }
+
+    /// Rewrites a PostgreSQL URL to route to `branch` using Wave 30 `database%40branch` syntax.
+    public static func branchURL(_ baseURL: String, branch: String) throws -> String {
+        guard !baseURL.isEmpty else {
+            throw PGArborError(message: "baseURL must not be empty", exitCode: -1, stdout: "", stderr: "", sqlState: nil)
+        }
+        try validateBranchName(branch)
+
+        let hashParts = baseURL.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)
+        let withoutHash = String(hashParts[0])
+        let hash = hashParts.count > 1 ? "#" + String(hashParts[1]) : ""
+
+        let queryParts = withoutHash.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
+        let withoutQuery = String(queryParts[0])
+        let query = queryParts.count > 1 ? "?" + String(queryParts[1]) : ""
+
+        guard let schemeRange = withoutQuery.range(of: "://") else {
+            throw PGArborError(message: "invalid PostgreSQL URL: \(baseURL)", exitCode: -1, stdout: "", stderr: "", sqlState: nil)
+        }
+        let rest = withoutQuery[schemeRange.upperBound...]
+        let authority: String
+        let rawDB: String
+        if let slashIdx = rest.firstIndex(of: "/") {
+            authority = String(withoutQuery[..<slashIdx])
+            rawDB = String(rest[rest.index(after: slashIdx)...])
+        } else {
+            authority = withoutQuery
+            rawDB = ""
+        }
+
+        let decodedDB = rawDB.isEmpty ? "postgres" : (rawDB.removingPercentEncoding ?? rawDB)
+        let baseDB: String
+        if let atIdx = decodedDB.lastIndex(of: "@") {
+            let prefix = String(decodedDB[..<atIdx])
+            baseDB = prefix.isEmpty ? "postgres" : prefix
+        } else {
+            baseDB = decodedDB.isEmpty ? "postgres" : decodedDB
+        }
+
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        let encodedDB = baseDB.addingPercentEncoding(withAllowedCharacters: allowed) ?? baseDB
+        let encodedBranch = branch.addingPercentEncoding(withAllowedCharacters: allowed) ?? branch
+        return "\(authority)/\(encodedDB)%40\(encodedBranch)\(query)\(hash)"
+    }
+
+    private func cliPath() -> String {
+        return file.hasPrefix("/") ? file : "./\(file)"
+    }
+
+    private static func nextSeq() -> UInt64 {
+        seqLock.lock()
+        defer { seqLock.unlock() }
+        ephemeralSeq += 1
+        return ephemeralSeq
+    }
+
+    private static func validateBranchName(_ name: String) throws {
+        guard !name.isEmpty, !name.hasPrefix("-") else {
+            throw PGArborError(message: "invalid branch name: \(name)", exitCode: -1, stdout: "", stderr: "", sqlState: nil)
+        }
+        for scalar in name.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7f {
+                throw PGArborError(message: "branch name contains control characters", exitCode: -1, stdout: "", stderr: "", sqlState: nil)
+            }
+        }
+    }
+
+    private func runCLI(_ args: [String], stdin: String? = nil) throws -> String {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = [binary, "--json"] + args
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        process.standardInput = inPipe
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        try process.run()
+        if let stdin = stdin, let data = stdin.data(using: .utf8) {
+            inPipe.fileHandleForWriting.write(data)
+        }
+        try? inPipe.fileHandleForWriting.close()
+
+        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+
+        let stdout = String(data: outData, encoding: .utf8) ?? ""
+        let stderr = String(data: errData, encoding: .utf8) ?? ""
+        guard process.terminationStatus == 0 else {
+            let trimmedErr = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            var msg = trimmedErr.isEmpty ? stdout.trimmingCharacters(in: .whitespacesAndNewlines) : trimmedErr
+            var sqlState: String?
+            if let data = msg.data(using: .utf8),
+               let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                let errObj = (obj["error"] as? [String: Any]) ?? obj
+                if let code = errObj["sqlstate"] as? String {
+                    sqlState = code
+                }
+                if let parsedMsg = errObj["message"] as? String {
+                    msg = parsedMsg
+                }
+            }
+            throw PGArborError(message: msg, exitCode: process.terminationStatus, stdout: stdout, stderr: stderr, sqlState: sqlState)
+        }
+        return stdout
+    }
+
+    private func runJSON(_ args: [String], stdin: String? = nil) throws -> [String: Any] {
+        let raw = try runCLI(args, stdin: stdin).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, let data = raw.data(using: .utf8) else {
+            return [:]
+        }
+        guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw PGArborError(message: "invalid JSON returned by pgarbor CLI", exitCode: 0, stdout: raw, stderr: "", sqlState: nil)
+        }
+        return obj
+    }
+}
