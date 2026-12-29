@@ -271,16 +271,29 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         }
     }
     let pid_file = PidFileGuard(Some(crate::pid_file::PidFile::create(&params.target.db_path, &listening(opts.port))?));
+    let metrics_port = parse_metrics_port_env()?;
+    let audit_log = open_audit_log_env()?;
+    let metrics_registry = metrics_port.map(|_| std::sync::Arc::new(pgarbor_wire::metrics::MetricsRegistry::new()));
     let repl_server = match repl_cfg {
         Some(rcfg) => {
             let srv = pgarbor_repl::ReplicationServer::start(db.clone(), rcfg)?;
             let hub = srv.hub();
+            let metrics_hook = metrics_registry.clone();
             cfg.on_commit = Some(std::sync::Arc::new(move |seq| {
+                if let Some(ref m) = metrics_hook { m.inc_commits(); }
                 hub.notify_primary_commit(seq);
             }));
             Some(srv)
         }
-        None => None,
+        None => {
+            if let Some(ref m) = metrics_registry {
+                let metrics_hook = std::sync::Arc::clone(m);
+                cfg.on_commit = Some(std::sync::Arc::new(move |_seq| {
+                    metrics_hook.inc_commits();
+                }));
+            }
+            None
+        }
     };
     let server = match pgarbor_wire::Server::start(db.clone(), cfg.clone()) {
         Ok(s) => s,
@@ -296,6 +309,26 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         db.on_config_reload(move || handle.reload_hba());
     }
     let addr = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
+    let metrics_server = match (metrics_port, metrics_registry.as_ref()) {
+        (Some(port), Some(reg)) => {
+            let bind = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            match pgarbor_wire::metrics::spawn_metrics_server(bind, std::sync::Arc::clone(reg), stop) {
+                Ok(srv) => {
+                    ctx.info(&format!("pgarbor: metrics listening on http://{}", srv.local_addr()));
+                    Some(srv)
+                }
+                Err(err) => {
+                    let _ = server.shutdown();
+                    if let Some(repl) = repl_server {
+                        let _ = repl.shutdown();
+                    }
+                    return Err(CliError::refused(format!("failed to bind metrics server on {bind}: {err}")));
+                }
+            }
+        }
+        _ => None,
+    };
     if let Some(pf) = pid_file.0.as_ref() {
         pf.ready(&listening(addr.port()))?;
     }
@@ -363,6 +396,16 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         ctx.out_line(&format!("pgarbor: listening on {}:{}", host, addr.port()));
         ctx.info(&format!("pgarbor: url: {url}"));
     }
+    let listen_label = format!("{host}:{}", addr.port());
+    if let Some(ref audit) = audit_log {
+        let _ = audit.append(pgarbor_wire::audit_log::AuditEvent {
+            event: "server_start".into(),
+            branch: server.config().branch.clone(),
+            client: listen_label.clone(),
+            detail: format!("pid={}", std::process::id()),
+            ..pgarbor_wire::audit_log::AuditEvent::default()
+        });
+    }
     let sweep_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let sweep_thread = if !opts.read_only {
         let stop_flag = std::sync::Arc::clone(&sweep_stop);
@@ -397,18 +440,41 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         }
     }
     let reload_handle = server.config().hba.is_some().then(|| server.handle());
-    let _sighup_guard = SighupReloadGuard(reload_handle.is_some());
-    if reload_handle.is_some() {
+    let tls_reload = server.config().tls_identity.as_ref().map(|id| id.reloadable());
+    let sighup_enabled = reload_handle.is_some() || tls_reload.is_some();
+    let _sighup_guard = SighupReloadGuard(sighup_enabled);
+    if sighup_enabled {
         crate::signals::set_sighup_reload(true);
     }
     let closing = std::cell::Cell::new(0);
     let waited = server.wait_for(&|| {
-        if let Some(ref handle) = reload_handle
-            && crate::signals::take_reload_request()
-        {
-            match handle.reload_hba() {
-                Ok(()) => eprintln!("pgarbor: reloaded pg_hba.conf"),
-                Err(err) => eprintln!("pgarbor: failed to reload pg_hba.conf: {err}"),
+        if let Some(ref m) = metrics_registry {
+            m.set_active_connections(server.connection_count() as i64);
+        }
+        if sighup_enabled && crate::signals::take_reload_request() {
+            if let Some(ref handle) = reload_handle {
+                match handle.reload_hba() {
+                    Ok(()) => {
+                        eprintln!("pgarbor: reloaded pg_hba.conf");
+                        audit_reload(&audit_log, &server.config().branch, &listen_label, "hba_reload", "ok");
+                    }
+                    Err(err) => {
+                        eprintln!("pgarbor: failed to reload pg_hba.conf: {err}");
+                        audit_reload(&audit_log, &server.config().branch, &listen_label, "hba_reload_failed", &err.to_string());
+                    }
+                }
+            }
+            if let Some(ref tls) = tls_reload {
+                match tls.reload() {
+                    Ok(()) => {
+                        eprintln!("pgarbor: reloaded TLS configuration");
+                        audit_reload(&audit_log, &server.config().branch, &listen_label, "tls_reload", "ok");
+                    }
+                    Err(err) => {
+                        eprintln!("pgarbor: failed to reload TLS configuration: {err}");
+                        audit_reload(&audit_log, &server.config().branch, &listen_label, "tls_reload_failed", &err.to_string());
+                    }
+                }
             }
         }
         let stop = crate::signals::shutdown_requested();
@@ -421,7 +487,18 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     }
     if let Some(c) = control { c.stop()?; }
     server.shutdown()?;
+    if let Some(ms) = metrics_server { ms.shutdown(); }
     if let Some(repl) = repl_server { repl.shutdown()?; }
+    if let Some(ref audit) = audit_log {
+        let closed = closing.get().saturating_sub(server.connection_count());
+        let _ = audit.append(pgarbor_wire::audit_log::AuditEvent {
+            event: "server_stop".into(),
+            branch: server.config().branch.clone(),
+            client: listen_label,
+            detail: format!("signal={},connections_closed={closed}", crate::signals::last_signal()),
+            ..pgarbor_wire::audit_log::AuditEvent::default()
+        });
+    }
     if !opts.no_registry { crate::serve_registry::remove_info(&params.target.db_path)?; }
     pid_file.remove()?;
     db.close()?;
@@ -503,4 +580,70 @@ fn command_line_settings(raw: &[String]) -> CliResult<Vec<(String, String)>> {
         out.push((name.to_string(), table.show(name)?));
     }
     Ok(out)
+}
+
+fn parse_metrics_port_str(raw: &str) -> CliResult<Option<u16>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    trimmed
+        .parse::<u16>()
+        .map(Some)
+        .map_err(|_| CliError::refused(format!("invalid PGARBOR_METRICS_PORT \"{raw}\": expected port 0..=65535")))
+}
+
+fn parse_metrics_port_env() -> CliResult<Option<u16>> {
+    let Some(raw) = std::env::var_os("PGARBOR_METRICS_PORT") else {
+        return Ok(None);
+    };
+    let text = raw
+        .into_string()
+        .map_err(|_| CliError::refused("invalid PGARBOR_METRICS_PORT: must be valid UTF-8"))?;
+    parse_metrics_port_str(&text)
+}
+
+fn open_audit_log_env() -> CliResult<Option<pgarbor_wire::audit_log::AuditLog>> {
+    let Some(raw) = std::env::var_os("PGARBOR_AUDIT_LOG") else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    pgarbor_wire::audit_log::AuditLog::open(std::path::Path::new(&raw))
+        .map(Some)
+        .map_err(|e| CliError::refused(e.into_inner().message))
+}
+
+fn audit_reload(
+    audit_log: &Option<pgarbor_wire::audit_log::AuditLog>,
+    branch: &str,
+    client: &str,
+    event: &str,
+    detail: &str,
+) {
+    if let Some(audit) = audit_log {
+        let _ = audit.append(pgarbor_wire::audit_log::AuditEvent {
+            event: event.into(),
+            branch: branch.into(),
+            client: client.into(),
+            detail: detail.into(),
+            ..pgarbor_wire::audit_log::AuditEvent::default()
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_metrics_port_str;
+
+    #[test]
+    fn parse_metrics_port_handles_empty_valid_and_invalid() {
+        assert_eq!(parse_metrics_port_str("").expect("empty"), None);
+        assert_eq!(parse_metrics_port_str("   ").expect("whitespace"), None);
+        assert_eq!(parse_metrics_port_str("9090").expect("valid"), Some(9090));
+        assert_eq!(parse_metrics_port_str("0").expect("ephemeral"), Some(0));
+        assert!(parse_metrics_port_str("70000").is_err());
+        assert!(parse_metrics_port_str("abc").is_err());
+    }
 }

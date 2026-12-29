@@ -47,6 +47,7 @@
 //! * `TCP_NODELAY` on every accepted TCP stream.
 #![allow(clippy::too_many_arguments)]
 
+pub mod audit_log;
 pub mod auth;
 pub mod hba;
 pub mod ident;
@@ -68,6 +69,7 @@ pub mod frontend;
 pub mod limits;
 pub mod listener;
 pub mod logical_repl;
+pub mod metrics;
 pub mod notify_out;
 pub mod options_parse;
 pub mod param_report;
