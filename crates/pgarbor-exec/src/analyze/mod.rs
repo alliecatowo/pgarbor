@@ -829,6 +829,9 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     if v.vacuum && v.full && v.process_main && !partitioned {
         crate::utility::rebuild_after_rewrite(cx, oid)?;
         crate::utility::rewritten(cx, oid)?;
+        for idx in cx.se.env.snapshot().indexes_of(oid) {
+            crate::vector_index::invalidate_node_cache(idx.oid);
+        }
     }
     // VACUUM FULL with PROCESS_MAIN FALSE rewrites only the TOAST table: it gets new file nodes.
     if rel.toast.is_some() && v.vacuum && v.full && v.process_toast && !v.process_main && !partitioned {
@@ -847,6 +850,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         SpaceChange::Rewritten(indexes) => {
             for relation in std::iter::once(oid).chain(indexes) {
                 crate::heap_space::forget(cx, relation, false)?;
+                crate::vector_index::invalidate_node_cache(relation);
             }
         }
     }

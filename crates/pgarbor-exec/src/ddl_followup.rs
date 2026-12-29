@@ -477,6 +477,7 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
         }
         FollowUp::DropRelationData { relation } => {
             rowstore::delete_relation_data(ex, *relation)?;
+            crate::vector_index::invalidate_node_cache(*relation);
         }
         FollowUp::DropStats { function, oid } => {
             let (_, subxact) = ex.txn().writer_id();
@@ -505,6 +506,9 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
         FollowUp::RebuildIndexes { table } => {
             let td = crate::tabledesc::table_desc(&*ex.cx, *table)?;
             index_maint::rebuild_unchecked(ex, &td)?;
+            for idx in &td.indexes {
+                crate::vector_index::invalidate_node_cache(idx.oid);
+            }
         }
         FollowUp::ConformComposite { table, attnum, type_oid, old_dropped, new_dropped } => {
             conform_composite(ex, *table, *attnum, &CompositeShape { type_oid: *type_oid, old_dropped, new_dropped })?;
@@ -725,7 +729,11 @@ fn conform_composite(ex: &mut Executor, table: Oid, attnum: i16, shape: &Composi
             rowstore::store_version(ex, &td, rowid, &version, &row)?;
         }
     }
-    index_maint::rebuild_unchecked(ex, &td)
+    index_maint::rebuild_unchecked(ex, &td)?;
+    for idx in &td.indexes {
+        crate::vector_index::invalidate_node_cache(idx.oid);
+    }
+    Ok(())
 }
 
 /// Parameters of a sequence from the snapshot of the session environment.
