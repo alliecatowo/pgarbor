@@ -7,7 +7,7 @@
   },
   "new_file_loc_limit": 800,
   "ratchets": {
-    "allow_attrs": 235,
+    "allow_attrs": 234,
     "contrib_controls_overlap": 0,
     "large_files": {
       "crates/pgarbor-branches/src/compare.rs": 1169,
@@ -35,7 +35,7 @@
       "crates/pgarbor-catalog/src/ddl/schema.rs": 1065,
       "crates/pgarbor-catalog/src/ddl/sequence.rs": 820,
       "crates/pgarbor-catalog/src/ddl/spec.rs": 969,
-      "crates/pgarbor-catalog/src/ddl/subscription.rs": 885,
+      "crates/pgarbor-catalog/src/ddl/subscription.rs": 881,
       "crates/pgarbor-catalog/src/ddl/table.rs": 869,
       "crates/pgarbor-catalog/src/ddl/text_search.rs": 1101,
       "crates/pgarbor-catalog/src/ddl/typedef.rs": 1620,
@@ -112,7 +112,7 @@
       "crates/pgarbor-exec/src/node_gather.rs": 1168,
       "crates/pgarbor-exec/src/node_hashjoin.rs": 2998,
       "crates/pgarbor-exec/src/node_mergejoin.rs": 1600,
-      "crates/pgarbor-exec/src/node_scan.rs": 2669,
+      "crates/pgarbor-exec/src/node_scan.rs": 2666,
       "crates/pgarbor-exec/src/node_sort.rs": 1591,
       "crates/pgarbor-exec/src/node_window.rs": 1074,
       "crates/pgarbor-exec/src/plfunc.rs": 963,
@@ -177,7 +177,7 @@
       "crates/pgarbor-plan/src/sort_limit.rs": 875,
       "crates/pgarbor-plan/src/subplan.rs": 1963,
       "crates/pgarbor-plan/src/window.rs": 981,
-      "crates/pgarbor-repl/src/standby.rs": 1077,
+      "crates/pgarbor-repl/src/standby.rs": 1076,
       "crates/pgarbor-sql/src/binder/collation.rs": 938,
       "crates/pgarbor-sql/src/binder/copy.rs": 1073,
       "crates/pgarbor-sql/src/binder/cte.rs": 1029,
@@ -216,7 +216,7 @@
       "crates/pgarbor-sql/src/ir/stmt.rs": 1623,
       "crates/pgarbor-sql/src/parser.rs": 11473,
       "crates/pgarbor-sql/src/parser_ext.rs": 2365,
-      "crates/pgarbor-sql/src/parser_extra.rs": 4285,
+      "crates/pgarbor-sql/src/parser_extra.rs": 4110,
       "crates/pgarbor-sql/src/parser_sqljson.rs": 1128,
       "crates/pgarbor-sql/src/parser_xml.rs": 883,
       "crates/pgarbor-sql/src/plpgsql/parse.rs": 2157,
@@ -231,7 +231,7 @@
       "crates/pgarbor-storage/src/btree/read.rs": 1315,
       "crates/pgarbor-storage/src/container/handle.rs": 850,
       "crates/pgarbor-storage/src/container/write.rs": 903,
-      "crates/pgarbor-storage/src/doctor/verify.rs": 866,
+      "crates/pgarbor-storage/src/doctor/verify.rs": 845,
       "crates/pgarbor-storage/src/gc/reclaim.rs": 1128,
       "crates/pgarbor-storage/src/io/encrypted.rs": 1728,
       "crates/pgarbor-storage/src/pager/pager.rs": 949,
@@ -269,7 +269,7 @@
       "crates/pgarbor-types/src/scalar/oid_types.rs": 997,
       "crates/pgarbor-types/src/system_funcs.rs": 1315,
       "crates/pgarbor-types/src/text/collate.rs": 890,
-      "crates/pgarbor-types/src/text/encoding.rs": 1124,
+      "crates/pgarbor-types/src/text/encoding.rs": 1117,
       "crates/pgarbor-types/src/text/format.rs": 944,
       "crates/pgarbor-types/src/text/funcs.rs": 1595,
       "crates/pgarbor-types/src/text/regex.rs": 3182,
@@ -321,7 +321,7 @@
       "crates/pgarbor-types/src/xml/xpath.rs"
     ],
     "unimplemented_sites": 362,
-    "unsafe_sites": 214
+    "unsafe_sites": 213
   },
   "schema_version": 1
 }

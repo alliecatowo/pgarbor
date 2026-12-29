@@ -109,9 +109,7 @@ pub(super) fn open(cx: &ExecContext, text: &str) -> Result<Conn> {
             "Non-superusers must provide a password in the connection string or send delegated GSSAPI credentials.",
         ));
     }
-    if let Some(unknown) = ["service", "passfile", "hostaddr"].into_iter().find(|k| get(k).is_some()) {
-        return Err(PgError::unimplemented(super::LEASE, format!("the connection option \"{unknown}\"")));
-    }
+    check_supported_options(&get)?;
     // Without a host or a port the server is this one, as libpq's compiled-in defaults make it for
     // PostgreSQL's own.
     let session = cx.txn.parallel_reader().map(|t| std::sync::Arc::clone(t.session()));
@@ -160,6 +158,14 @@ pub(super) fn open(cx: &ExecContext, text: &str) -> Result<Conn> {
             .with_hint("Ensure provided credentials match target server's authentication method."));
     }
     Ok(conn)
+}
+
+/// Reject libpq connection options not yet implemented by the built-in wire client (`0A000`).
+pub(crate) fn check_supported_options<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> Result<()> {
+    if let Some(unknown) = ["service", "passfile", "hostaddr"].into_iter().find(|k| get(k).is_some()) {
+        return Err(PgError::unimplemented(super::LEASE, format!("the connection option \"{unknown}\"")));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

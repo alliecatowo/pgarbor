@@ -463,4 +463,3 @@ impl SerializeStructVariant for StructSer<'_, '_> {
         Ok(())
     }
 }
-

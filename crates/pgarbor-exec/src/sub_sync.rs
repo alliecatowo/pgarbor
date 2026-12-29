@@ -63,14 +63,7 @@ fn parse_targets(cx: &ExecContext, sub_name: &str, conninfo: &str) -> Result<Vec
             .map(|(_, v)| v.as_str())
             .filter(|v| !v.is_empty())
     };
-    for unsupported in ["service", "passfile", "hostaddr"] {
-        if get(unsupported).is_some() {
-            return Err(PgError::unimplemented(
-                "SQL-SUBSCRIPTION-CONNECT-OPT",
-                format!("subscription connection option \"{unsupported}\""),
-            ));
-        }
-    }
+    crate::fdw::connect::check_supported_options(&get)?;
     let sslmode = get("sslmode").unwrap_or("prefer");
     if !VALID_SSLMODES.contains(&sslmode) {
         return Err(connect_err(sub_name, &format!("invalid sslmode value: \"{sslmode}\"")));
@@ -161,12 +154,7 @@ fn connect_publisher(
     conninfo: &str,
     password_required: bool,
 ) -> Result<Conn> {
-    if cfg!(target_arch = "wasm32") {
-        return Err(PgError::unimplemented(
-            "SQL-SUBSCRIPTION-CONNECT-WASM",
-            "connecting a subscription to its publisher in the browser build",
-        ));
-    }
+    crate::fdw::require_host()?;
     let targets = parse_targets(cx, sub_name, conninfo)?;
     let env = &cx.se.env;
     let is_super = RoleGraph::build(env.snapshot(), env.database())?.is_superuser(env.current_user());
