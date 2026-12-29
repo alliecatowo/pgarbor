@@ -344,7 +344,7 @@ export async function checkHistory({ page, api, headers }) {
       leaked = true;
   });
   const replace = dialog.getByRole("button", { name: "Replace all branches" });
-  async function previewBackup() {
+  async function loadBackup() {
     await page.reload();
     await page.getByText("Back up & verify", { exact: true }).click();
     await page.getByLabel("Check backup locally").setInputFiles({
@@ -359,6 +359,9 @@ export async function checkHistory({ page, api, headers }) {
       mimeType: "text/plain",
       buffer: Buffer.from(identity),
     });
+  }
+  async function previewBackup() {
+    await loadBackup();
     await page.getByRole("button", { name: "Preview backup restore" }).click();
     await expect(dialog.getByText("Removed · rescued")).toBeVisible({
       timeout: 20000,
@@ -372,6 +375,49 @@ export async function checkHistory({ page, api, headers }) {
       await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
     ).toBe(true);
   }
+  await loadBackup();
+  await page.getByText("Restore to preview", { exact: true }).click();
+  await page.getByLabel("Backup preview name").fill("archive");
+  const upload = page.waitForResponse((r) =>
+    r.url().endsWith(previews + "/backup"),
+  );
+  await click("Upload to preview");
+  const uploaded = await upload;
+  expect(uploaded.status()).toBe(200);
+  const { preview: restored } = await uploaded.json();
+  expect(restored.revision).toBe(1);
+  await expect(
+    page.getByText("Preview verified against your backup."),
+  ).toBeVisible();
+  const archivedHeaders = { ...headers, "x-revision": "1" };
+  const archive = await api.get(previews + "?id=" + restored.id, {
+    headers: archivedHeaders,
+  });
+  expect((await archive.body()).equals(original)).toBe(true);
+  await click("Open restored preview");
+  await expect(page.getByText(/From uploaded backup/)).toBeVisible();
+  await editor.fill("SELECT id FROM cloud_test");
+  const run = page.waitForResponse((r) =>
+    r.url().endsWith(previews + "/query"),
+  );
+  await click("Run");
+  expect((await (await run).json()).results.at(-1).rows).toEqual([["41"]]);
+  await expect(
+    page.getByRole("button", { name: "Recover rows" }),
+  ).toBeVisible();
+  expect((await read()).equals(latest)).toBe(true);
+  expect(leaked).toBe(false);
+  expect(
+    (
+      await api.delete(previews, {
+        headers: archivedHeaders,
+        data: { id: restored.id },
+      })
+    ).status(),
+  ).toBe(204);
+  console.log(
+    "Encrypted backup verified in private SQL preview without key disclosure or project writes",
+  );
   await previewBackup();
   expect(writes).toBe(0);
   const racedSave = await api.post(workspace + "/query", {

@@ -33,6 +33,11 @@ export type Preview = {
   bytes: number;
   expires: number;
 };
+export function previewOrigin(p: Preview) {
+  return p.source_revision === 0
+    ? "From uploaded backup"
+    : "From save " + p.source_revision;
+}
 export function previewLabel(p: Preview) {
   return p.repository ? p.repository + " #" + p.name.slice(3) : p.name;
 }
@@ -247,8 +252,8 @@ export function CloudPreviews({
                 )}
               </strong>
               <small>
-                From save {p.source_revision} · {Math.ceil(p.bytes / 1024)} KiB
-                · Ends {new Date(p.expires * 1000).toLocaleString()}
+                {previewOrigin(p)} · {Math.ceil(p.bytes / 1024)} KiB · Ends{" "}
+                {new Date(p.expires * 1000).toLocaleString()}
               </small>
               <div className="flex flex-wrap gap-2">
                 <Button

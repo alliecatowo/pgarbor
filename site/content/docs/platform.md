@@ -664,6 +664,16 @@ The relay builds a fresh [Sentry envelope](https://develop.sentry.dev/sdk/founda
 4. To recover after deletion, sign in with an empty project slot and choose **Restore from backup**. Repeat the local check and query an important record on each branch. Confirm the branch list and hash, then choose **Upload and restore**. The browser sends the decrypted database to PGArbor. The recovery key stays on your device. A project created in another tab blocks the restore.
 5. Wait for **Restored and verified against your backup**. PGArbor reads the restored file back and compares its hash. Open **Cloud SQL** and query known records on each important branch before resuming work.
 
+#### Restore a backup to a private preview
+
+Use this to recover a few missing records after the original save leaves history. Your current project and its save history stay intact while you inspect the copy.
+
+1. In **Projects → Back up & verify**, choose **Check backup locally**. Select a trusted backup up to 1 MiB after decryption. Supply its recovery key if prompted. You can stop here and use **Query backup locally** without uploading the file.
+2. Choose **Restore to preview**, give the copy a name and select **Upload to preview**. PGArbor receives the decrypted database, including every branch and snapshot. The key stays on your device. The copy uses one of two [database preview](#database-previews) slots for up to 24 hours.
+3. Wait for **Preview verified against your backup**. The browser downloads the copy and checks its SHA-256 against the local database. If verification fails, check **Database previews** before uploading again.
+4. Select **Open restored preview**, pick a branch and run a query. Use [Recover rows](#recover-a-cloud-save) to insert selected results into a fresh branch of your current project. Only **Save to project** writes those rows to your project.
+5. Verify the recovered rows in Cloud SQL. Delete the copy under **Database previews** when finished. Keep your original backup.
+
 #### Replace an existing project from a backup
 
 Use this when a change has already fallen out of the two previous saves. Keep the original backup until you verify the result.

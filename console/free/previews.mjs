@@ -25,11 +25,7 @@ export async function createPreview(
   )
     return empty(400);
   const [, created] = await db.batch([
-    db
-      .prepare(
-        "DELETE FROM cloud_preview WHERE owner=? AND expires<=unixepoch()",
-      )
-      .bind(owner),
+    expired(db, owner),
     historical !== null
       ? db
           .prepare(
@@ -126,9 +122,7 @@ export async function previews(request, env, owner, history = false) {
     (history
       ? !Number.isSafeInteger(body?.source) || body.source < 1
       : body?.source !== undefined) ||
-    typeof body?.name !== "string" ||
-    !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/.test(body.name) ||
-    /^pr-/i.test(body.name)
+    !validName(body?.name)
   )
     return empty(400);
   if (!(await env.LINKS.limit({ key: "preview:" + owner })).success)
@@ -141,4 +135,52 @@ export async function previews(request, env, owner, history = false) {
     null,
     history ? body.source : null,
   );
+}
+
+const expired = (db, owner) =>
+  db
+    .prepare("DELETE FROM cloud_preview WHERE owner=? AND expires<=unixepoch()")
+    .bind(owner);
+const validName = (name) =>
+  typeof name === "string" &&
+  /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/.test(name) &&
+  !/^pr-/i.test(name);
+
+export async function backupPreview(request, env, owner) {
+  if (request.method !== "PUT") return empty(405);
+  if (request.headers.get("content-type") !== "application/octet-stream")
+    return empty(415);
+  const name = request.headers.get("x-project-name");
+  const revision = Number(request.headers.get("x-revision"));
+  if (!validName(name) || !Number.isSafeInteger(revision) || revision < 1)
+    return empty(400);
+  if (!(await env.LINKS.limit({ key: "preview:" + owner })).success)
+    return empty(429);
+  if (Number(request.headers.get("content-length")) > 1048576)
+    return empty(413);
+  const image = await request.arrayBuffer();
+  if (image.byteLength > 1048576) return empty(413);
+  // Either superblock can survive. The engine validates the database on open.
+  const magic = new TextEncoder().encode("PGARBOR\0");
+  const bytes = new Uint8Array(image);
+  if (
+    bytes.length < 8192 ||
+    ![0, 4096].some((offset) => magic.every((b, i) => bytes[offset + i] === b))
+  )
+    return empty(400);
+  const db = env.DB;
+  // Zero denotes an external backup. Workspace revisions always start at one.
+  const [, created] = await db.batch([
+    expired(db, owner),
+    db
+      .prepare(
+        `INSERT INTO cloud_preview(id,owner,name,source_revision,image,expires)
+    SELECT ?,owner,?,0,?,unixepoch()+86400 FROM workspace
+    WHERE owner=? AND revision=? AND (SELECT count(*) FROM cloud_preview WHERE owner=?)<2
+    ON CONFLICT DO NOTHING RETURNING id,name,source_revision,revision,expires,length(image) AS bytes`,
+      )
+      .bind(crypto.randomUUID(), name, image, owner, revision, owner),
+  ]);
+  const preview = created.results[0];
+  return preview ? Response.json({ preview }) : empty(409);
 }

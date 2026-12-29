@@ -348,6 +348,21 @@ export default function FreeWorkspace() {
       },
     });
   }
+  async function openPreview(owner: string, item: Preview) {
+    const data = await execute(
+      owner,
+      item.revision,
+      "main",
+      "",
+      false,
+      undefined,
+      undefined,
+      item.id,
+    );
+    if (data.error) throw Error(data.error);
+    setPreview(item);
+    setSql(data);
+  }
   async function openCloud(account: Account, branch: string) {
     if (!account.project) throw Error("Project unavailable. Refresh Projects.");
     const data = await execute(account.owner, account.project.revision, branch);
@@ -690,21 +705,7 @@ export default function FreeWorkspace() {
                   owner={user.owner}
                   revision={saved.revision}
                   disabled={busy}
-                  enter={async (item) => {
-                    const data = await execute(
-                      user.owner,
-                      item.revision,
-                      "main",
-                      "",
-                      false,
-                      undefined,
-                      undefined,
-                      item.id,
-                    );
-                    if (data.error) throw Error(data.error);
-                    setPreview(item);
-                    setSql(data);
-                  }}
+                  enter={(item) => openPreview(user.owner, item)}
                 />
                 <CloudActivity
                   revision={saved.revision}
@@ -823,6 +824,7 @@ export default function FreeWorkspace() {
                   revision={saved.revision}
                   source={saved.name + "-" + saved.revision}
                   projectName={saved.name}
+                  openPreview={(item) => openPreview(user.owner, item)}
                   replace={(backup) => restoreBackup(user, saved.name, backup)}
                   read={async () => (await project(user, "GET")).arrayBuffer()}
                   disabled={busy}

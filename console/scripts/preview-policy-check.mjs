@@ -13,7 +13,12 @@ import {
 } from "age-encryption";
 import { imports } from "../free/imports.mjs";
 import { manage } from "../free/github.mjs";
-import { createPreview, sweep } from "../free/previews.mjs";
+import {
+  backupPreview,
+  previews,
+  createPreview,
+  sweep,
+} from "../free/previews.mjs";
 import worker from "../free/worker.mjs";
 import { plan } from "../free/plans.mjs";
 import { cloudQuery } from "../free/query.mjs";
@@ -739,4 +744,83 @@ db.exec("DELETE FROM workspace WHERE owner IN ('alice','eve')");
 assert.equal(db.prepare("SELECT count(*) n FROM cloud_preview").get().n, 0);
 console.log(
   "Historical source isolation, revision, shared capacity, expiry and deletion passed",
+);
+
+db.exec(
+  "INSERT INTO workspace(owner,name,revision,image) VALUES('alice','New',8,x'aa'),('eve','New',8,x'bb')",
+);
+const file = new Uint8Array(8192);
+file.set(new TextEncoder().encode("PGARBOR\0"), 4096);
+const restore = (
+  name = "archive",
+  revision = 8,
+  body = file,
+  type = "application/octet-stream",
+) =>
+  backupPreview(
+    new Request("https://example.test/previews/backup", {
+      method: "PUT",
+      headers: {
+        "x-project-name": name,
+        "x-revision": String(revision),
+        "content-type": type,
+      },
+      body,
+    }),
+    env,
+    "alice",
+  );
+assert.equal((await restore("pr-2")).status, 400);
+assert.equal((await restore("archive", 7)).status, 409);
+assert.equal((await restore("archive", 8, file, "text/plain")).status, 415);
+assert.equal((await restore("archive", 8, new Uint8Array())).status, 400);
+assert.equal((await restore("archive", 8, new Uint8Array(8192))).status, 400);
+assert.equal(
+  (await restore("archive", 8, new Uint8Array(1048577))).status,
+  413,
+);
+const { preview: archive } = await (await restore()).json();
+assert.equal(archive.source_revision, 0);
+assert.equal(archive.revision, 1);
+assert.equal(archive.bytes, file.length);
+assert.ok(Math.abs(archive.expires - Date.now() / 1000 - 86400) < 5);
+const download = (owner) =>
+  previews(
+    new Request("https://example.test/previews?id=" + archive.id, {
+      headers: { "x-revision": "1" },
+    }),
+    env,
+    owner,
+  );
+assert.deepEqual(
+  new Uint8Array(await (await download("alice")).arrayBuffer()),
+  file,
+);
+assert.equal((await download("eve")).status, 404);
+assert.equal((await restore()).status, 409);
+assert.equal((await createPreview(env.DB, "alice", 8, "current")).status, 200);
+assert.equal((await restore("more")).status, 409);
+assert.equal(
+  db
+    .prepare("SELECT count(*) n FROM preview_sql_key WHERE preview=?")
+    .get(archive.id).n,
+  0,
+);
+assert.equal(
+  db
+    .prepare(
+      "SELECT hex(image) bytes FROM workspace WHERE owner='alice' AND revision=8",
+    )
+    .get().bytes,
+  "AA",
+);
+db.prepare("UPDATE cloud_preview SET expires=unixepoch() WHERE id=?").run(
+  archive.id,
+);
+assert.equal((await download("alice")).status, 404);
+assert.equal((await restore()).status, 200);
+db.exec("DELETE FROM workspace WHERE owner IN ('alice','eve')");
+assert.equal(db.prepare("SELECT count(*) n FROM cloud_preview").get().n, 0);
+console.log(
+  "Backup preview isolation, limits, stale revisions, expiry and deletion passed",
 );
