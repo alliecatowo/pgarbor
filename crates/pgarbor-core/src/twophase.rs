@@ -242,13 +242,7 @@ impl Txn {
         self.stop_running();
         engine.storage_changes.remove_reader(self.id);
         engine.sessions().reopen(self.id);
-        self.session.update_activity(|a| {
-            a.xact_start_us = None;
-            a.txn = None;
-            a.backend_xid = None;
-            a.xid_commit_seq = None;
-            a.wait = None;
-        });
+        self.clear_activity();
         adopted
     }
 }

@@ -69,14 +69,16 @@ pub(crate) fn sequence_relids<'a>(keys: impl Iterator<Item = &'a Vec<u8>>) -> Ve
 }
 
 impl Txn {
-    /// Clear the session activity fields owned by the transaction.
+    /// Clear the session activity fields owned by the transaction and wake slot waiters.
     pub(crate) fn clear_activity(&self) {
         self.session.update_activity(|a| {
             a.xact_start_us = None;
             a.txn = None;
             a.backend_xid = None;
             a.xid_commit_seq = None;
+            a.wait = None;
         });
+        self.engine.logical_slots().notify_writer_finished();
     }
 
     /// Roll back after a failed commit attempt: release everything, clear activity.

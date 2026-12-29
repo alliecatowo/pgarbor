@@ -1865,13 +1865,7 @@ impl Txn {
         self.record_rolled_back();
         self.clear_modified_sequence_cache();
         let res = self.release_all();
-        self.session.update_activity(|a| {
-            a.xact_start_us = None;
-            a.txn = None;
-            a.backend_xid = None;
-            a.xid_commit_seq = None;
-            a.wait = None;
-        });
+        self.clear_activity();
         res
     }
 
@@ -1880,6 +1874,7 @@ impl Txn {
     pub(crate) fn stop_needing_rows(&self) {
         self.stop_running();
         self.session.update_activity(|a| a.backend_xid = None);
+        self.engine.logical_slots().notify_writer_finished();
     }
 
     /// Discard the overlay and release all transaction-scope locks (`locks.release_txn`).
@@ -1960,13 +1955,7 @@ impl Drop for Txn {
             self.record_rolled_back();
             self.clear_modified_sequence_cache();
             let _ = self.release_all();
-            self.session.update_activity(|a| {
-                a.xact_start_us = None;
-                a.txn = None;
-                a.backend_xid = None;
-                a.xid_commit_seq = None;
-                a.wait = None;
-            });
+            self.clear_activity();
         }
     }
 }
