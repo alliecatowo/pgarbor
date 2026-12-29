@@ -654,8 +654,12 @@ fn pack_variadic_agg_args(
         .len()
         .checked_sub(resolved.nvariadic)
         .ok_or_else(|| PgError::internal(format!("{label}: variadic argument count mismatch")))?;
+    let elem = resolved
+        .coerce_to
+        .get(fixed)
+        .copied()
+        .ok_or_else(|| PgError::internal(format!("{label}: missing variadic element coercion target")))?;
     let elements = args.split_off(fixed);
-    let elem = resolved.coerce_to[fixed];
     let arr = pgarbor_types::registry::array_type_of(b.env, elem).ok_or_else(|| {
         at(
             PgError::new(
@@ -1268,6 +1272,38 @@ mod tests {
         let a = ColumnRef { levels_up: 0, rt_index: 1, attnum: 2, pos: 3 };
         let b = ColumnRef { levels_up: 0, rt_index: 1, attnum: 2, pos: 9 };
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn pack_variadic_agg_args_rejects_short_coerce_to() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: Default::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let src = crate::source::SourceMap::new("");
+        let b = Binder::new(&ctx, &src);
+        let resolved = ResolvedFunc {
+            oid: 0,
+            kind: ProcKind::Aggregate,
+            coerce_to: vec![oids::INT4],
+            arg_order: vec![0, 1],
+            nvariadic: 1,
+            ndefaults_used: 0,
+            ret: TypeId::INT4,
+            retset: false,
+        };
+        let mut args = vec![int(1), int(2)];
+        let err = pack_variadic_agg_args(&b, &mut args, &resolved, Some(3), "aggregate call")
+            .expect_err("short coerce_to must return an error instead of panicking");
+        assert_eq!(err.sqlstate, SqlState::INTERNAL_ERROR);
+        assert_eq!(err.message, "aggregate call: missing variadic element coercion target");
+        assert_eq!(args.len(), 2, "args must stay intact on error");
+        Ok(())
     }
 
     #[test]

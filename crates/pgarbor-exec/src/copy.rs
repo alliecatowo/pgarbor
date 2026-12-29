@@ -68,7 +68,7 @@ use pgarbor_plan::plan::{InsertSpec, Plan};
 use pgarbor_plan::context::PlannerState;
 use pgarbor_plan::PlanContext;
 use pgarbor_sql::ir::stmt::CopyLogVerbosity;
-use pgarbor_sql::ir::{BoundCopy, BoundExpr, CopyDirection, CopyEndpoint, CopyFormat, CopyOptions, CopyTarget, TargetTable};
+use pgarbor_sql::ir::{BoundCopy, BoundExpr, CopyDirection, CopyEndpoint, CopyFormat, CopyOptions, CopyTarget, ExprKind, TargetTable};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::context::IoCtx;
 use pgarbor_types::io;
@@ -1238,6 +1238,22 @@ fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut Si
 // COPY FROM
 // ---------------------------------------------------------------------------------------------
 
+/// System attribute number for `tableoid` (`pgarbor_sql::binder::scope::TABLEOID_ATTNUM`).
+const TABLEOID_ATTNUM: i16 = -6;
+
+/// Replace references to `tableoid` (`Column{levels_up: 0, rt_index: 1, attnum: -6}`) anywhere in
+/// a `COPY FROM ... WHERE` expression with the target table's OID constant.
+fn substitute_tableoid(expr: BoundExpr, table_oid: Oid) -> Result<BoundExpr> {
+    expr.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
+        if matches!(&node.kind, ExprKind::Column(c)
+            if c.levels_up == 0 && c.rt_index == 1 && c.attnum == TABLEOID_ATTNUM)
+        {
+            return Ok(BoundExpr::new(ExprKind::Const(Datum::Oid(table_oid)), TypeId::OID));
+        }
+        Ok(node)
+    })
+}
+
 fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChannel) -> Result<ExecResult> {
     let (table, columns): (&TargetTable, &Vec<i16>) = match &c.target {
         CopyTarget::Table { table, columns } => (table.as_ref(), columns),
@@ -1277,7 +1293,9 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
     let where_expr: Option<BoundExpr> = match &c.where_ {
         Some(w) => {
             let columns = table.columns.iter().map(|c| (c.name.as_str(), c.ty, c.dropped));
-            Some(columns_to_input_refs(spell_out_row(w.clone(), table.oid, columns)?)?)
+            let expanded = spell_out_row(w.clone(), table.oid, columns)?;
+            let substituted = substitute_tableoid(expanded, table.oid)?;
+            Some(columns_to_input_refs(substituted)?)
         }
         None => None,
     };
@@ -2089,5 +2107,83 @@ mod tests {
         data.extend_from_slice(&3i16.to_be_bytes());
         let err = read_all(&data, 100, &o, 2).unwrap_err();
         assert_eq!(err.message, "row field count is 3, expected 2");
+    }
+
+    #[test]
+    fn copy_from_where_tableoid_filters_rows() -> Result<()> {
+        use std::cell::Cell;
+        use pgarbor_catalog::builtin::PUBLIC_NAMESPACE;
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use pgarbor_catalog::model::Persistence;
+        use pgarbor_catalog::testing;
+        use pgarbor_sql::binder::context::{BindContext, BindSession};
+        use pgarbor_sql::ir::BoundStatement;
+        use pgarbor_types::context::IoConfig;
+
+        use crate::context::{NoGuc, NoServices};
+        use crate::memtxn::MemTxn;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut table_oid: Oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let spec = CreateTableSpec {
+                namespace: PUBLIC_NAMESPACE,
+                name: "t_copy_oid".to_string(),
+                owner: 10,
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+                constraints: Vec::new(),
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: Default::default(),
+            };
+            table_oid = t
+                .create_table(&spec)?
+                .ok_or_else(|| PgError::internal("create_table returned no table"))?
+                .table;
+            Ok(())
+        })?;
+
+        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
+        let mut txn = MemTxn::new();
+
+        let run_copy = |txn: &mut MemTxn, sql: &str, data: &[u8]| -> Result<ExecResult> {
+            let raw = pgarbor_sql::parse(sql)?;
+            let ctx = BindContext {
+                env: &env,
+                session: BindSession { database: "postgres".to_string() },
+                io_config: IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::binder::bind(&raw[0], &ctx)?;
+            let BoundStatement::Copy(c) = bound.statement else {
+                panic!("expected BoundStatement::Copy");
+            };
+            let se = SessionEnv::new(env.clone(), IoConfig::default(), &guc, &services, &rng, 0, 0);
+            let mut cx = ExecContext::new(txn, se);
+            let mut chan = Chunks::split(data, 1024);
+            exec_copy_from(&mut cx, &c, &mut chan)
+        };
+
+        // Matching tableoid inserts both rows.
+        let eq_sql = format!("COPY t_copy_oid FROM STDIN WHERE tableoid = {table_oid}");
+        let res = run_copy(&mut txn, &eq_sql, b"1\n2\n\\.\n")?;
+        assert_eq!(res.tag(), "COPY 2");
+
+        // Non-matching tableoid filters out all rows.
+        let ne_sql = format!("COPY t_copy_oid FROM STDIN WHERE tableoid <> {table_oid}");
+        let res = run_copy(&mut txn, &ne_sql, b"3\n4\n\\.\n")?;
+        assert_eq!(res.tag(), "COPY 0");
+
+        // Nested expression containing tableoid (COALESCE + AND) filters properly.
+        let nested_sql = format!("COPY t_copy_oid FROM STDIN WHERE COALESCE(tableoid, 0) = {table_oid} AND a > 10");
+        let res = run_copy(&mut txn, &nested_sql, b"5\n15\n25\n\\.\n")?;
+        assert_eq!(res.tag(), "COPY 2");
+
+        Ok(())
     }
 }

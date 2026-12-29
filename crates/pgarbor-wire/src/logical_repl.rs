@@ -281,9 +281,18 @@ pub fn run_walsender(
             .with_severity(Severity::Fatal),
         ));
     }
-    let result = run_walsender_loop(&shared_io, shared, session, branch_ref, branch_id, db_oid, session_id);
-    shared.db.engine().logical_slots().drop_temp_slots_for_session(session_id);
-    result
+    run_walsender_loop(&shared_io, shared, session, branch_ref, branch_id, db_oid, session_id)
+}
+
+struct TempSlotGuard<'a> {
+    shared: &'a Shared,
+    session_id: SessionId,
+}
+
+impl Drop for TempSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.shared.db.engine().logical_slots().drop_temp_slots_for_session(self.session_id);
+    }
 }
 
 fn run_walsender_loop(
@@ -321,6 +330,8 @@ fn run_walsender_loop(
         sync_state: "async".to_owned(),
         reply_time: None,
     });
+    // Drop order: temporary slots must be torn down before the walsender guard unregisters.
+    let _temp_slots = TempSlotGuard { shared, session_id };
     loop {
         if shared.is_stopping() {
             let err = PgError::new(SqlState::ADMIN_SHUTDOWN, "terminating connection due to administrator command")
@@ -610,7 +621,6 @@ fn send_commits(
 
     let mut io = shared_io.borrow_mut();
     let mut sent_any = false;
-    let mut last_sent_lsn = 0u64;
     for rec in commits {
         let mut pending_rels: HashMap<RelId, PgOutputRelation> = HashMap::new();
         let mut frames: Vec<Vec<u8>> = Vec::new();
@@ -677,13 +687,14 @@ fn send_commits(
             for frame in frames { push_xlog(&mut io, frame)?; }
             push_xlog(&mut io, commit)?;
             sent_any = true;
-            last_sent_lsn = last_sent_lsn.max(rec.end_lsn);
         }
         *cursor_lsn = (*cursor_lsn).max(rec.end_lsn);
     }
     if sent_any {
         io.flush()?;
-        walsender.update_sent_lsn(last_sent_lsn);
+    }
+    if *cursor_lsn > 0 {
+        walsender.update_sent_lsn(*cursor_lsn);
     }
     Ok(())
 }

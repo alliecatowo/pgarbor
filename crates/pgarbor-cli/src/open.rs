@@ -416,6 +416,36 @@ fn is_symlink_open_error(err: &std::io::Error) -> bool {
     }
 }
 
+#[cfg(windows)]
+fn is_disk_file_handle(file: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle as _;
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileType(h_file: *mut core::ffi::c_void) -> u32;
+    }
+    // SAFETY: `as_raw_handle()` returns a live HANDLE owned by `file` for the duration of this call.
+    unsafe { GetFileType(file.as_raw_handle()) == FILE_TYPE_DISK }
+}
+
+/// Return true when `file` refers to a regular disk file (not a reparse point, pipe, or device).
+pub(crate) fn is_regular_disk_file(file: &std::fs::File) -> std::io::Result<bool> {
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Ok(false);
+        }
+        Ok(meta.is_file() && is_disk_file_handle(file))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(meta.is_file())
+    }
+}
+
 /// Safely open `wal_path` read-only without following symlinks or accepting non-regular files.
 fn open_wal_readonly(wal_path: &Path) -> Result<Option<std::fs::File>, WalOpenError> {
     #[cfg(not(any(unix, windows)))]
@@ -450,23 +480,10 @@ fn open_wal_readonly(wal_path: &Path) -> Result<Option<std::fs::File>, WalOpenEr
         Err(e) => return Err(WalOpenError::Open(e)),
         Ok(f) => f,
     };
-    match file.metadata() {
+    match is_regular_disk_file(&file) {
         Err(e) => Err(WalOpenError::Inspect(e)),
-        Ok(m) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt as _;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
-                if (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !m.is_file() {
-                    return Err(WalOpenError::NotRegular);
-                }
-            }
-            #[cfg(not(windows))]
-            if !m.is_file() {
-                return Err(WalOpenError::NotRegular);
-            }
-            Ok(Some(file))
-        }
+        Ok(false) => Err(WalOpenError::NotRegular),
+        Ok(true) => Ok(Some(file)),
     }
 }
 

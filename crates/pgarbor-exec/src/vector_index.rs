@@ -7,9 +7,9 @@
 //! - Synchronous execution compatible with `wasm32-unknown-unknown`.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::ops::Bound;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use pgarbor_catalog::index_am::{self, VectorAm, VectorMetric};
 use pgarbor_common::kv::prefix_upper_bound;
@@ -3144,7 +3144,6 @@ fn hnsw_delete_id(ex: &mut Executor, idx_oid: Oid, info: VectorIndexInfo, rowid:
     ex.txn().delete(&node_key(idx_oid, rowid))?;
     if info.quant.is_sq8() {
         ex.txn().delete(&crate::vector_sq8::sq8_key(idx_oid, rowid))?;
-        crate::vector_sq8::invalidate_global_node_cache(idx_oid);
     }
 
     let mut meta = load_hnsw_meta(ex, idx_oid, info)?;
@@ -3205,8 +3204,9 @@ pub struct HnswSearch {
     quant: crate::vector_sq8::HnswQuantOptions,
     sq8_query: Option<Vec<u8>>,
     sq8_cache: Option<crate::vector_sq8::DiskHnswNodeCache>,
-    sq8_cache_scope: Option<(BranchId, u64)>,
-    pending_reranked: VecDeque<(f64, u64)>,
+    sq8_cache_scope: Option<crate::vector_sq8::DiskNodeCacheScope>,
+    pending_reranked: BinaryHeap<MinDist>,
+    sq8_watermark: Option<f64>,
     /// Immutable snapshot graph when served from `HNSW_CACHE`.
     cached_graph: Option<Arc<CachedHnswGraph>>,
     cached_visited: Vec<u64>,
@@ -4411,23 +4411,80 @@ fn acquire_cached_hnsw_graph(
     Ok(Some(arc))
 }
 
-/// Return the `(branch, snap_seq)` key for the shared process-wide SQ8 node cache when the
+fn sq8_engines() -> &'static Mutex<HashMap<usize, Weak<Engine>>> {
+    static ENGINES: OnceLock<Mutex<HashMap<usize, Weak<Engine>>>> = OnceLock::new();
+    ENGINES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_sq8_engine(engine_addr: usize, engine: &Arc<Engine>) {
+    let mut map = sq8_engines().lock().unwrap_or_else(PoisonError::into_inner);
+    let same_alive = map
+        .get(&engine_addr)
+        .and_then(Weak::upgrade)
+        .is_some_and(|cur| Arc::ptr_eq(&cur, engine));
+    if !same_alive {
+        let mut dead_addrs = Vec::new();
+        map.retain(|&addr, w| {
+            let alive = w.strong_count() > 0;
+            if !alive {
+                dead_addrs.push(addr);
+            }
+            alive
+        });
+        map.insert(engine_addr, Arc::downgrade(engine));
+        drop(map);
+        let mut cache = crate::vector_sq8::global_disk_node_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        cache.invalidate_engine(engine_addr);
+        for addr in dead_addrs {
+            cache.invalidate_engine(addr);
+        }
+    }
+}
+
+/// Return the full snapshot scope for the shared process-wide SQ8 node cache when the
 /// current transaction sees an exact, uncontaminated MVCC snapshot of `idx_oid`.
-fn sq8_snapshot_scope(ex: &mut Executor, idx_oid: Oid) -> Option<(BranchId, u64)> {
+fn sq8_snapshot_scope(
+    ex: &mut Executor,
+    idx_oid: Oid,
+    metric: VectorMetric,
+) -> Option<crate::vector_sq8::DiskNodeCacheScope> {
     let idx_prefix = index_key::index_prefix(idx_oid);
     let idx_upper = prefix_upper_bound(&idx_prefix)?;
-    let txn = ex.txn().parallel_reader()?;
-    if txn.isolation() == IsolationLevel::Serializable {
-        return None;
-    }
-    let snap = txn.snapshot()?;
-    if snap.later.is_some() {
-        return None;
-    }
-    if txn.overlay().overlaps_range(&idx_prefix, &idx_upper) {
-        return None;
-    }
-    Some((txn.branch(), snap.commit_seq.0))
+    let (engine, branch, db_oid, snap_seq, root) = {
+        let txn = ex.txn().parallel_reader()?;
+        if txn.isolation() == IsolationLevel::Serializable {
+            return None;
+        }
+        let snap = txn.snapshot()?;
+        if snap.later.is_some() {
+            return None;
+        }
+        if txn.overlay().overlaps_range(&idx_prefix, &idx_upper) {
+            return None;
+        }
+        (
+            Arc::clone(txn.engine()),
+            txn.branch(),
+            txn.database(),
+            snap.commit_seq.0,
+            snap.tree.root().0,
+        )
+    };
+    let head = engine.branch_head(&branch, db_oid).ok()?;
+    let engine_addr = Arc::as_ptr(&engine) as usize;
+    register_sq8_engine(engine_addr, &engine);
+    Some(crate::vector_sq8::DiskNodeCacheScope {
+        engine_addr,
+        db_oid,
+        branch,
+        branch_generation: head.record.generation,
+        root,
+        idx_oid,
+        metric: metric_to_u8(metric),
+        snap_seq,
+    })
 }
 
 /// Remove all cached SQ8 node entries for `idx_oid` from the process-wide shared cache.
@@ -4466,7 +4523,8 @@ impl HnswSearch {
             sq8_query,
             sq8_cache,
             sq8_cache_scope: None,
-            pending_reranked: VecDeque::new(),
+            pending_reranked: BinaryHeap::new(),
+            sq8_watermark: None,
             cached_graph: None,
             cached_visited: Vec::new(),
             cached_emitted: Vec::new(),
@@ -4510,7 +4568,8 @@ impl HnswSearch {
             sq8_query,
             sq8_cache,
             sq8_cache_scope: None,
-            pending_reranked: VecDeque::new(),
+            pending_reranked: BinaryHeap::new(),
+            sq8_watermark: None,
             cached_graph: None,
             cached_visited: Vec::new(),
             cached_emitted: Vec::new(),
@@ -4589,7 +4648,7 @@ impl HnswSearch {
         // Determine whether SQ8 scoring can be used consistently from the entry point onward.
         let mut sq8_ep_q: Option<Vec<u8>> = None;
         if self.quant.is_sq8() && self.sq8_query.is_some() {
-            self.sq8_cache_scope = sq8_snapshot_scope(ex, self.idx_oid);
+            self.sq8_cache_scope = sq8_snapshot_scope(ex, self.idx_oid, self.metric);
             if let Some(ep_q) = crate::vector_sq8::load_sq8_bytes(&*ex.txn(), self.idx_oid, ep_id)? {
                 sq8_ep_q = Some(ep_q);
             } else {
@@ -4670,27 +4729,35 @@ impl HnswSearch {
 
     #[inline]
     fn sq8_cache_key(&self, rowid: u64) -> Option<crate::vector_sq8::DiskNodeCacheKey> {
-        self.sq8_cache_scope.map(|(branch, snap_seq)| {
-            crate::vector_sq8::DiskNodeCacheKey::new(branch, self.idx_oid, snap_seq, rowid)
-        })
+        self.sq8_cache_scope
+            .map(|scope| crate::vector_sq8::DiskNodeCacheKey::from_scope(scope, rowid))
+    }
+
+    #[inline]
+    fn sq8_local_key(&self, rowid: u64) -> crate::vector_sq8::DiskNodeCacheKey {
+        crate::vector_sq8::DiskNodeCacheKey::local(self.idx_oid, metric_to_u8(self.metric), rowid)
     }
 
     fn sq8_cache_get_qbytes(&mut self, rowid: u64) -> Option<Vec<u8>> {
         if let Some(key) = self.sq8_cache_key(rowid) {
-            return crate::vector_sq8::global_disk_node_cache().lock().ok()?.get_qbytes(key);
+            return crate::vector_sq8::global_disk_node_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_qbytes(key);
         }
-        let key = crate::vector_sq8::DiskNodeCacheKey::new(BranchId([0u8; 16]), self.idx_oid, 0, rowid);
+        let key = self.sq8_local_key(rowid);
         self.sq8_cache.as_mut()?.get_qbytes(key)
     }
 
     fn sq8_cache_put_qbytes(&mut self, rowid: u64, qbytes: Vec<u8>) {
         if let Some(key) = self.sq8_cache_key(rowid) {
-            if let Ok(mut guard) = crate::vector_sq8::global_disk_node_cache().lock() {
-                guard.upsert_qbytes(key, qbytes);
-            }
+            let mut guard = crate::vector_sq8::global_disk_node_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.upsert_qbytes(key, qbytes);
             return;
         }
-        let key = crate::vector_sq8::DiskNodeCacheKey::new(BranchId([0u8; 16]), self.idx_oid, 0, rowid);
+        let key = self.sq8_local_key(rowid);
         if let Some(cache) = self.sq8_cache.as_mut() {
             cache.upsert_qbytes(key, qbytes);
         }
@@ -4698,65 +4765,36 @@ impl HnswSearch {
 
     fn sq8_cache_get_l0(&mut self, rowid: u64) -> Option<Vec<u64>> {
         if let Some(key) = self.sq8_cache_key(rowid) {
-            return crate::vector_sq8::global_disk_node_cache().lock().ok()?.get_l0(key);
+            return crate::vector_sq8::global_disk_node_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get_l0(key);
         }
-        let key = crate::vector_sq8::DiskNodeCacheKey::new(BranchId([0u8; 16]), self.idx_oid, 0, rowid);
+        let key = self.sq8_local_key(rowid);
         self.sq8_cache.as_mut()?.get_l0(key)
     }
 
     fn sq8_cache_put_l0(&mut self, rowid: u64, l0: Vec<u64>) {
         if let Some(key) = self.sq8_cache_key(rowid) {
-            if let Ok(mut guard) = crate::vector_sq8::global_disk_node_cache().lock() {
-                guard.upsert_l0(key, l0);
-            }
+            let mut guard = crate::vector_sq8::global_disk_node_cache()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.upsert_l0(key, l0);
             return;
         }
-        let key = crate::vector_sq8::DiskNodeCacheKey::new(BranchId([0u8; 16]), self.idx_oid, 0, rowid);
+        let key = self.sq8_local_key(rowid);
         if let Some(cache) = self.sq8_cache.as_mut() {
             cache.upsert_l0(key, l0);
         }
     }
 
-    fn next_batch_sq8(&mut self, ex: &mut Executor) -> Result<Vec<u64>> {
+    fn expand_sq8_beam(
+        &mut self,
+        ex: &mut Executor,
+        q_sq8: &[u8],
+        beam_ef: usize,
+    ) -> Result<Vec<(f64, u64)>> {
         use crate::vector_sq8::Quantizer as _;
-        let target = if self.mode == IterativeScan::Off {
-            self.ef
-        } else {
-            self.ef.min(MAX_SCAN_TUPLES.saturating_sub(self.scanned))
-        };
-        if target == 0 {
-            self.exhausted = true;
-            return Ok(Vec::new());
-        }
-        let mut emitted_batch: Vec<(f64, u64)> = Vec::with_capacity(target);
-        while emitted_batch.len() < target {
-            let Some((d, rowid)) = self.pending_reranked.pop_front() else {
-                break;
-            };
-            if self.emitted.insert(rowid) {
-                emitted_batch.push((d, rowid));
-                self.scanned += 1;
-            }
-        }
-        let remaining = target.saturating_sub(emitted_batch.len()).min(MAX_SCAN_TUPLES.saturating_sub(self.scanned));
-        if remaining == 0 {
-            if self.mode == IterativeScan::Off
-                || self.scanned >= MAX_SCAN_TUPLES
-                || (self.candidates.is_empty() && self.pending_reranked.is_empty())
-            {
-                self.exhausted = true;
-            }
-            return Ok(emitted_batch.into_iter().map(|(_, id)| id).collect());
-        }
-        let Some(q_sq8) = self.sq8_query.clone() else {
-            return Ok(emitted_batch.into_iter().map(|(_, id)| id).collect());
-        };
-        let scan_budget = MAX_SCAN_TUPLES.saturating_sub(self.scanned);
-        let beam_ef = if self.quant.rerank {
-            remaining.saturating_mul(self.quant.rerank_k_mult).max(remaining).min(scan_budget)
-        } else {
-            remaining.min(scan_budget)
-        };
         let is_bit = self.metric.is_bit();
         let quantizer = crate::vector_sq8::Sq8Quantizer;
         let mut raw_batch: Vec<(f64, u64)> = Vec::with_capacity(beam_ef);
@@ -4765,10 +4803,9 @@ impl HnswSearch {
             let Some(cur) = self.candidates.pop() else {
                 break;
             };
-            if !self.emitted.contains(cur.id) {
-                raw_batch.push((cur.dist, cur.id));
-            }
             // Lazily load TAG_NODE neighbor list only when cur.id is popped for expansion.
+            // Skip vanished nodes before adding to raw_batch so rerank=false never emits ghosts
+            // and vanished nodes do not consume beam_ef budget.
             let neighbors = if let Some(cached_l0) = self.sq8_cache_get_l0(cur.id) {
                 l0_scratch = cached_l0;
                 l0_scratch.as_slice()
@@ -4779,64 +4816,154 @@ impl HnswSearch {
                 let (_, layers_buf) = split_hnsw_node_raw(&bytes, is_bit)?;
                 let Some(raw_l0) = raw_layer_neighbors(layers_buf, 0)? else {
                     self.sq8_cache_put_l0(cur.id, Vec::new());
+                    if !self.emitted.contains(cur.id) {
+                        raw_batch.push((cur.dist, cur.id));
+                    }
                     continue;
                 };
                 decode_neighbor_ids(raw_l0, &mut l0_scratch);
                 self.sq8_cache_put_l0(cur.id, l0_scratch.clone());
                 l0_scratch.as_slice()
             };
+            if !self.emitted.contains(cur.id) {
+                raw_batch.push((cur.dist, cur.id));
+            }
             for &nb_id in neighbors {
                 if !self.visited.insert(nb_id) {
                     continue;
                 }
                 let d = if let Some(nb_q) = self.sq8_cache_get_qbytes(nb_id) {
-                    quantizer.distance(self.metric, &q_sq8, &nb_q)?
+                    quantizer.distance(self.metric, q_sq8, &nb_q)?
                 } else if let Some(nb_q) =
                     crate::vector_sq8::load_sq8_bytes(&*ex.txn(), self.idx_oid, nb_id)?
                 {
-                    let d = quantizer.distance(self.metric, &q_sq8, &nb_q)?;
+                    let d = quantizer.distance(self.metric, q_sq8, &nb_q)?;
                     self.sq8_cache_put_qbytes(nb_id, nb_q);
                     d
                 } else {
+                    // On-the-fly SQ8 encode for neighbors missing TAG_SQ8 so all beam distances
+                    // stay in the same quantized metric space (never mix exact f32 with SQ8).
                     let Some(nb_bytes) = ex.txn().get(&node_key_stack(self.idx_oid, nb_id))? else {
                         continue;
                     };
                     let (nb_payload, _) = split_hnsw_node_raw(&nb_bytes, is_bit)?;
-                    let query = self.query.as_ref().map_err(Clone::clone)?;
-                    query.dist_to_raw(self.metric, nb_payload)
+                    if is_bit
+                        || (nb_payload.len() >= 4
+                            && u32::from_le_bytes([
+                                nb_payload[0],
+                                nb_payload[1],
+                                nb_payload[2],
+                                nb_payload[3],
+                            ]) == SPARSE_ELEM_TAG)
+                    {
+                        continue;
+                    }
+                    let nb_vec = decode_f32_bytes(nb_payload)?;
+                    let Some(nb_q) =
+                        crate::vector_sq8::encode_sq8_if_supported(self.metric, &nb_vec)
+                    else {
+                        continue;
+                    };
+                    quantizer.distance(self.metric, q_sq8, &nb_q)?
                 };
                 self.candidates.push(MinDist { dist: d, id: nb_id });
             }
         }
-        let ordered = if self.quant.rerank {
-            let query = self.query.as_ref().map_err(Clone::clone)?;
-            let mut reranked = Vec::with_capacity(raw_batch.len());
-            for (_, rowid) in raw_batch {
-                // Drop entries whose exact TAG_NODE vanished instead of keeping approximate SQ8 distance.
-                if let Some(nb_bytes) = ex.txn().get(&node_key_stack(self.idx_oid, rowid))? {
-                    let (nb_payload, _) = split_hnsw_node_raw(&nb_bytes, is_bit)?;
-                    reranked.push((query.dist_to_raw(self.metric, nb_payload), rowid));
-                }
-            }
-            reranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            reranked
-        } else {
-            raw_batch.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-            raw_batch
-        };
-        let mut iter = ordered.into_iter();
+        Ok(raw_batch)
+    }
+
+    fn drain_pending_sq8(&mut self, emitted_batch: &mut Vec<u64>, target: usize) {
         while emitted_batch.len() < target && self.scanned < MAX_SCAN_TUPLES {
-            let Some((d, rowid)) = iter.next() else {
+            let Some(cand) = self.pending_reranked.pop() else {
                 break;
             };
-            if self.emitted.insert(rowid) {
-                emitted_batch.push((d, rowid));
+            if self.mode == IterativeScan::StrictOrder
+                && self.sq8_watermark.is_some_and(|wm| cand.dist < wm)
+            {
+                self.emitted.insert(cand.id);
+                continue;
+            }
+            if self.emitted.insert(cand.id) {
+                if self.mode == IterativeScan::StrictOrder {
+                    self.sq8_watermark =
+                        Some(self.sq8_watermark.map_or(cand.dist, |wm| wm.max(cand.dist)));
+                }
+                emitted_batch.push(cand.id);
                 self.scanned += 1;
             }
         }
-        if self.mode != IterativeScan::Off {
-            for entry in iter {
-                self.pending_reranked.push_back(entry);
+    }
+
+    fn next_batch_sq8(&mut self, ex: &mut Executor) -> Result<Vec<u64>> {
+        let target = if self.mode == IterativeScan::Off {
+            self.ef
+        } else {
+            self.ef.min(MAX_SCAN_TUPLES.saturating_sub(self.scanned))
+        };
+        if target == 0 {
+            self.exhausted = true;
+            return Ok(Vec::new());
+        }
+        let mut emitted_batch: Vec<u64> = Vec::with_capacity(target);
+        let Some(q_sq8) = self.sq8_query.clone() else {
+            self.drain_pending_sq8(&mut emitted_batch, target);
+            if self.mode == IterativeScan::Off
+                || self.scanned >= MAX_SCAN_TUPLES
+                || (self.candidates.is_empty() && self.pending_reranked.is_empty())
+            {
+                self.exhausted = true;
+            }
+            return Ok(emitted_batch);
+        };
+        let is_bit = self.metric.is_bit();
+        let mut did_expand = false;
+        while emitted_batch.len() < target && self.scanned < MAX_SCAN_TUPLES {
+            let remaining_target = target.saturating_sub(emitted_batch.len());
+            let need_more = self.pending_reranked.len() < remaining_target;
+            let need_order_refresh = !did_expand
+                && self.mode == IterativeScan::StrictOrder
+                && self.candidates.peek().is_some_and(|c| {
+                    self.pending_reranked.peek().is_none_or(|p| c.dist < p.dist)
+                });
+            if (need_more || need_order_refresh) && !self.candidates.is_empty() {
+                let scan_budget = MAX_SCAN_TUPLES.saturating_sub(self.scanned);
+                let base_need = if need_more {
+                    remaining_target.saturating_sub(self.pending_reranked.len())
+                } else {
+                    remaining_target
+                };
+                let beam_ef = if self.quant.rerank {
+                    base_need
+                        .saturating_mul(self.quant.rerank_k_mult)
+                        .max(base_need)
+                        .min(scan_budget)
+                } else {
+                    base_need.min(scan_budget)
+                };
+                let raw_batch = self.expand_sq8_beam(ex, &q_sq8, beam_ef)?;
+                did_expand = true;
+                if self.quant.rerank {
+                    let query = self.query.as_ref().map_err(Clone::clone)?;
+                    for (_, rowid) in raw_batch {
+                        // Drop entries whose exact TAG_NODE vanished instead of keeping approximate SQ8 distance.
+                        if let Some(nb_bytes) = ex.txn().get(&node_key_stack(self.idx_oid, rowid))? {
+                            let (nb_payload, _) = split_hnsw_node_raw(&nb_bytes, is_bit)?;
+                            let dist = query.dist_to_raw(self.metric, nb_payload);
+                            self.pending_reranked.push(MinDist { dist, id: rowid });
+                        }
+                    }
+                } else {
+                    for (dist, rowid) in raw_batch {
+                        self.pending_reranked.push(MinDist { dist, id: rowid });
+                    }
+                }
+            }
+            self.drain_pending_sq8(&mut emitted_batch, target);
+            if self.mode == IterativeScan::Off
+                || self.candidates.is_empty()
+                || (self.pending_reranked.is_empty() && emitted_batch.len() >= target)
+            {
+                break;
             }
         }
         if self.mode == IterativeScan::Off
@@ -4845,7 +4972,7 @@ impl HnswSearch {
         {
             self.exhausted = true;
         }
-        Ok(emitted_batch.into_iter().map(|(_, id)| id).collect())
+        Ok(emitted_batch)
     }
 
     fn next_batch_cached(&mut self) -> Result<Vec<u64>> {
@@ -5814,5 +5941,173 @@ mod wave53_tests {
         assert_eq!(offs, vec![42]);
         let err = push_u32_offset(&mut offs, (u32::MAX as usize) + 1, "value").unwrap_err();
         assert_eq!(err.sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
+    }
+
+    fn seed_sq8_graph(
+        ex: &mut Executor,
+        idx_oid: Oid,
+        vecs: &[(u64, Vec<f32>)],
+        rerank: bool,
+        rerank_k_mult: usize,
+    ) -> Result<VectorIndexInfo> {
+        let metric = VectorMetric::L2;
+        let info = VectorIndexInfo {
+            am: VectorAm::Hnsw,
+            metric,
+            m: 16,
+            ef_construction: 64,
+            lists: 1,
+            quant: crate::vector_sq8::HnswQuantOptions {
+                quant_mode: crate::vector_sq8::QUANT_SQ8,
+                rerank,
+                rerank_k_mult,
+                node_cache_mb: 1,
+            },
+        };
+        let mut meta = HnswMeta::new(info);
+        meta.entry_point = Some(vecs[0].0);
+        meta.max_level = 0;
+        meta.count = vecs.len() as u64;
+        meta.dim = vecs[0].1.len() as u32;
+        ex.txn().put(&meta_key(idx_oid), &meta.encode())?;
+        let rowids: Vec<u64> = vecs.iter().map(|(r, _)| *r).collect();
+        for (rowid, v) in vecs {
+            let nbs: Vec<Vec<usize>> =
+                vec![(0..vecs.len()).filter(|&j| vecs[j].0 != *rowid).collect()];
+            let mut buf = Vec::new();
+            encode_hnsw_node_into(&mut buf, 0, &Elem::Dense(v.clone()), &nbs, &rowids);
+            ex.txn().put(&node_key(idx_oid, *rowid), &buf)?;
+            let qb = crate::vector_sq8::encode_sq8_if_supported(metric, v).expect("sq8");
+            ex.txn().put(&crate::vector_sq8::sq8_key(idx_oid, *rowid), &qb)?;
+        }
+        Ok(info)
+    }
+
+    #[test]
+    fn sq8_strict_order_across_batch_boundaries() {
+        with_test_ex(|ex| {
+            let idx_oid = 77703u32;
+            let vecs = vec![
+                (1u64, vec![0.0f32, 0.0]),
+                (2u64, vec![1.0f32, 0.0]),
+                (3u64, vec![10.0f32, 0.0]),
+                (4u64, vec![11.0f32, 0.0]),
+                (5u64, vec![3.0f32, 0.0]),
+            ];
+            let info = seed_sq8_graph(ex, idx_oid, &vecs, true, 1)?;
+            let mut search = HnswSearch::new(ex, idx_oid, info, vec![0.0f32, 0.0]);
+            search.mode = IterativeScan::StrictOrder;
+            search.ef = 2;
+            search.init(ex)?;
+            // Seed stale far leftovers in pending_reranked while closer node 5 remains in candidates.
+            search.pending_reranked.push(MinDist { dist: 100.0, id: 3 });
+            search.pending_reranked.push(MinDist { dist: 121.0, id: 4 });
+            search.visited.insert(3);
+            search.visited.insert(4);
+            search.visited.insert(5);
+            search.candidates.push(MinDist { dist: 9.0, id: 5 });
+
+            let mut all_ids = Vec::new();
+            let b1 = search.next_batch(ex)?;
+            assert!(!b1.is_empty());
+            all_ids.extend(b1);
+            // Expand batch size to force merging remaining pending leftovers with newly searched nodes.
+            search.ef = 3;
+            while !search.exhausted {
+                let b = search.next_batch(ex)?;
+                if b.is_empty() {
+                    assert!(search.exhausted, "must never return empty batch with !exhausted");
+                }
+                all_ids.extend(b);
+            }
+            let dist_of = |id: u64| {
+                let v = &vecs.iter().find(|(r, _)| *r == id).expect("vec").1;
+                crate::vector_sq8::exact_f32_distance(VectorMetric::L2, &[0.0, 0.0], v)
+            };
+            for pair in all_ids.windows(2) {
+                assert!(
+                    dist_of(pair[0]) <= dist_of(pair[1]),
+                    "strict order violated across batch boundary: {:?} ({}) > {:?} ({})",
+                    pair[0], dist_of(pair[0]), pair[1], dist_of(pair[1]),
+                );
+            }
+            assert!(all_ids.contains(&5) && all_ids.contains(&3) && all_ids.contains(&4));
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn sq8_vanished_nodes_no_early_stop_and_no_ghost_rowids() {
+        with_test_ex(|ex| {
+            // Case 1: rerank=true with vanished TAG_NODEs must NOT return Ok(vec![]) with !exhausted.
+            let idx_rerank = 77704u32;
+            let vecs = vec![
+                (1u64, vec![0.0f32, 0.0]),
+                (2u64, vec![1.0f32, 0.0]),
+                (3u64, vec![2.0f32, 0.0]),
+                (4u64, vec![3.0f32, 0.0]),
+                (5u64, vec![4.0f32, 0.0]),
+            ];
+            let info_r = seed_sq8_graph(ex, idx_rerank, &vecs, true, 1)?;
+            // Vanish nodes 2, 3, 4 while keeping their TAG_SQ8 records.
+            for vanished in [2u64, 3, 4] {
+                ex.txn().delete(&node_key(idx_rerank, vanished))?;
+            }
+            let mut s_r = HnswSearch::new(ex, idx_rerank, info_r, vec![0.0f32, 0.0]);
+            s_r.mode = IterativeScan::StrictOrder;
+            s_r.ef = 2;
+            let mut found_r = Vec::new();
+            loop {
+                let batch = s_r.next_batch(ex)?;
+                if batch.is_empty() {
+                    assert!(s_r.exhausted, "must never return empty batch with !exhausted");
+                    break;
+                }
+                found_r.extend(batch);
+            }
+            assert_eq!(found_r, vec![1, 5]);
+
+            // Case 2: rerank=false must NEVER emit vanished ghost rowids.
+            let idx_no_rerank = 77705u32;
+            let info_nr = seed_sq8_graph(ex, idx_no_rerank, &vecs, false, 1)?;
+            for vanished in [2u64, 3, 4] {
+                ex.txn().delete(&node_key(idx_no_rerank, vanished))?;
+            }
+            let mut s_nr = HnswSearch::new(ex, idx_no_rerank, info_nr, vec![0.0f32, 0.0]);
+            s_nr.mode = IterativeScan::StrictOrder;
+            s_nr.ef = 2;
+            let mut found_nr = Vec::new();
+            loop {
+                let batch = s_nr.next_batch(ex)?;
+                if batch.is_empty() {
+                    assert!(s_nr.exhausted, "must never return empty batch with !exhausted");
+                    break;
+                }
+                found_nr.extend(batch);
+            }
+            assert_eq!(found_nr, vec![1, 5]);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn sq8_missing_neighbor_sq8_encodes_on_the_fly_without_error() {
+        with_test_ex(|ex| {
+            let idx_oid = 77706u32;
+            let vecs = vec![
+                (1u64, vec![0.0f32, 0.0]),
+                (2u64, vec![1.0f32, 0.0]),
+                (3u64, vec![2.0f32, 0.0]),
+            ];
+            let info = seed_sq8_graph(ex, idx_oid, &vecs, false, 1)?;
+            // Drop TAG_SQ8 for neighbor 2 so beam expansion hits the on-the-fly SQ8 fallback.
+            ex.txn().delete(&crate::vector_sq8::sq8_key(idx_oid, 2))?;
+            let mut search = HnswSearch::new(ex, idx_oid, info, vec![0.0f32, 0.0]);
+            search.mode = IterativeScan::StrictOrder;
+            search.ef = 3;
+            let res = search.next_batch(ex)?;
+            assert_eq!(res, vec![1, 2, 3]);
+            Ok(())
+        });
     }
 }

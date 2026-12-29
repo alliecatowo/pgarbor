@@ -222,3 +222,133 @@ impl WalsenderRegistry {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_state(pid: i32, state: &str) -> WalsenderState {
+        WalsenderState {
+            pid: SessionId(pid),
+            branch: BranchId([0; 16]),
+            usesysid: Some(10),
+            usename: Some("repl".to_string()),
+            application_name: "app".to_string(),
+            client_addr: None,
+            client_hostname: None,
+            client_port: None,
+            backend_start: 100,
+            backend_xmin: None,
+            state: state.to_string(),
+            sent_lsn: None,
+            write_lsn: None,
+            flush_lsn: None,
+            replay_lsn: None,
+            write_lag: None,
+            flush_lag: None,
+            replay_lag: None,
+            sync_priority: 0,
+            sync_state: "async".to_string(),
+            reply_time: None,
+        }
+    }
+
+    #[test]
+    fn empty_state_defaults_to_startup() {
+        let reg = WalsenderRegistry::new();
+        let _g1 = reg.register(sample_state(1, ""));
+        let _g2 = reg.register(sample_state(2, "streaming"));
+        let snap = reg.snapshot_for_branch(BranchId([0; 16]));
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].state, "startup");
+        assert_eq!(snap[1].state, "streaming");
+    }
+
+    #[test]
+    fn stale_guard_updates_and_drop_ignored_after_pid_reuse() {
+        let reg = WalsenderRegistry::new();
+        let old = reg.register(sample_state(42, "streaming"));
+        let new = reg.register(sample_state(42, "catchup"));
+        assert_ne!(old.token(), new.token());
+
+        // Stale guard updates must be ignored.
+        old.update_state("stopping");
+        old.update_sent_lsn(999);
+        old.update_lsns(998, 997, 996, Some(9999));
+
+        let snap = reg.snapshot_for_branch(BranchId([0; 16]));
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].state, "catchup");
+        assert_eq!(snap[0].sent_lsn, None);
+        assert_eq!(snap[0].write_lsn, None);
+        assert_eq!(snap[0].flush_lsn, None);
+        assert_eq!(snap[0].replay_lsn, None);
+        assert_eq!(snap[0].reply_time, None);
+
+        // Dropping the stale guard must not remove the new registration.
+        drop(old);
+        assert_eq!(reg.snapshot_for_branch(BranchId([0; 16])).len(), 1);
+
+        // New guard updates apply normally and dropping it removes the entry.
+        new.update_state("streaming");
+        new.update_sent_lsn(50);
+        let snap = reg.snapshot_for_branch(BranchId([0; 16]));
+        assert_eq!(snap[0].state, "streaming");
+        assert_eq!(snap[0].sent_lsn, Some(50));
+
+        drop(new);
+        assert!(reg.snapshot_for_branch(BranchId([0; 16])).is_empty());
+    }
+
+    #[test]
+    fn update_lsns_ignores_zero_and_is_monotonic() {
+        let reg = WalsenderRegistry::new();
+        let g = reg.register(sample_state(7, "streaming"));
+
+        // Initial zero / None updates leave slots as None.
+        g.update_sent_lsn(0);
+        g.update_lsns(0, 0, 0, None);
+        let s = &reg.snapshot_for_branch(BranchId([0; 16]))[0];
+        assert_eq!(s.sent_lsn, None);
+        assert_eq!(s.write_lsn, None);
+        assert_eq!(s.flush_lsn, None);
+        assert_eq!(s.replay_lsn, None);
+        assert_eq!(s.reply_time, None);
+
+        // Non-zero values populate slots.
+        g.update_sent_lsn(100);
+        g.update_lsns(90, 80, 70, Some(500));
+
+        // Zero, None, and smaller values never regress.
+        g.update_sent_lsn(0);
+        g.update_sent_lsn(50);
+        g.update_lsns(0, 40, 0, None);
+        g.update_lsns(89, 79, 69, Some(499));
+        let s = &reg.snapshot_for_branch(BranchId([0; 16]))[0];
+        assert_eq!(s.sent_lsn, Some(100));
+        assert_eq!(s.write_lsn, Some(90));
+        assert_eq!(s.flush_lsn, Some(80));
+        assert_eq!(s.replay_lsn, Some(70));
+        assert_eq!(s.reply_time, Some(500));
+
+        // Larger values advance monotonically.
+        g.update_sent_lsn(120);
+        g.update_lsns(110, 0, 95, Some(600));
+        let s = &reg.snapshot_for_branch(BranchId([0; 16]))[0];
+        assert_eq!(s.sent_lsn, Some(120));
+        assert_eq!(s.write_lsn, Some(110));
+        assert_eq!(s.flush_lsn, Some(80));
+        assert_eq!(s.replay_lsn, Some(95));
+        assert_eq!(s.reply_time, Some(600));
+
+        // Registry-level non-token methods also stay monotonic and ignore zero.
+        reg.update_sent_lsn(SessionId(7), 0);
+        reg.update_lsns(SessionId(7), 10, 10, 10, Some(100));
+        let s = &reg.snapshot_for_branch(BranchId([0; 16]))[0];
+        assert_eq!(s.sent_lsn, Some(120));
+        assert_eq!(s.write_lsn, Some(110));
+        assert_eq!(s.flush_lsn, Some(80));
+        assert_eq!(s.replay_lsn, Some(95));
+        assert_eq!(s.reply_time, Some(600));
+    }
+}

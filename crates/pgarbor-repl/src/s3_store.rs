@@ -624,6 +624,26 @@ fn read_http_response_from(reader: &mut impl BufRead, is_head: bool, max_body: u
     read_http_response_from_for(reader, "S3", is_head, max_body)
 }
 
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(is_http_tchar)
+}
+
+fn trim_ows(s: &str) -> &str {
+    s.trim_matches(|c| matches!(c, ' ' | '\t'))
+}
+
+fn has_invalid_http_ctl(s: &str) -> bool {
+    s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+}
+
 fn read_http_response_from_for(reader: &mut impl BufRead, service: &str, is_head: bool, max_body: usize) -> std::result::Result<HttpResponse, (PgError, bool)> {
     let (status, chunked, content_len, headers) = {
         let mut interim = 0usize;
@@ -631,12 +651,17 @@ fn read_http_response_from_for(reader: &mut impl BufRead, service: &str, is_head
             let mut line = String::new();
             let mut used = read_bounded_for(reader, service, &mut line, MAX_HEADER_BYTES)?;
             if used == 0 { return Err((PgError::new(SqlState::IO_ERROR, format!("empty {service} HTTP response")), true)); }
-            let st_line = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(&line);
+            let Some(st_line) = line.strip_suffix("\r\n") else {
+                return Err((PgError::new(SqlState::IO_ERROR, format!("missing CRLF in {service} status line")), false));
+            };
             if st_line.contains('\r') {
                 return Err((PgError::new(SqlState::IO_ERROR, format!("bare CR in {service} status line")), false));
             }
-            let mut parts = st_line.split_whitespace();
-            let (ver, code_s) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            if has_invalid_http_ctl(st_line) {
+                return Err((PgError::new(SqlState::IO_ERROR, format!("invalid control character in {service} status line")), false));
+            }
+            let (ver, rest) = st_line.split_once(' ').unwrap_or((st_line, ""));
+            let code_s = rest.split_once(' ').map_or(rest, |(c, _)| c);
             let status = (matches!(ver, "HTTP/1.0" | "HTTP/1.1") && code_s.len() == 3 && code_s.bytes().all(|b| b.is_ascii_digit()))
                 .then(|| code_s.parse::<u16>().ok()).flatten()
                 .ok_or_else(|| (PgError::new(SqlState::IO_ERROR, format!("bad {service} status line: {line:?}")), false))?;
@@ -646,14 +671,22 @@ fn read_http_response_from_for(reader: &mut impl BufRead, service: &str, is_head
                 let hlen = read_bounded_for(reader, service, &mut h, MAX_HEADER_BYTES - used)?;
                 if hlen == 0 { return Err((PgError::new(SqlState::IO_ERROR, format!("truncated {service} headers")), true)); }
                 used += hlen;
-                let t = h.strip_suffix("\r\n").or_else(|| h.strip_suffix('\n')).unwrap_or(&h);
+                let Some(t) = h.strip_suffix("\r\n") else {
+                    return Err((PgError::new(SqlState::IO_ERROR, format!("missing CRLF in {service} header")), false));
+                };
                 if t.contains('\r') {
                     return Err((PgError::new(SqlState::IO_ERROR, format!("bare CR in {service} header")), false));
                 }
                 if t.is_empty() { break; }
                 let (k, v) = t.split_once(':').ok_or_else(|| (PgError::new(SqlState::IO_ERROR, format!("malformed {service} header")), false))?;
-                let kn = k.trim();
-                let val = v.trim();
+                if !is_valid_header_name(k) {
+                    return Err((PgError::new(SqlState::IO_ERROR, format!("invalid {service} header name")), false));
+                }
+                if has_invalid_http_ctl(v) {
+                    return Err((PgError::new(SqlState::IO_ERROR, format!("invalid control character in {service} header value")), false));
+                }
+                let kn = k;
+                let val = trim_ows(v);
                 if kn.eq_ignore_ascii_case("transfer-encoding") {
                     if chunked || !val.eq_ignore_ascii_case("chunked") {
                         return Err((PgError::new(SqlState::IO_ERROR, "unsupported or duplicate Transfer-Encoding"), false));
@@ -728,7 +761,7 @@ fn read_chunked_for(r: &mut impl BufRead, service: &str, max_body: usize) -> std
         let Some(sz_body) = sz_line.strip_suffix("\r\n").filter(|s| !s.contains('\r')) else {
             return Err((PgError::new(SqlState::IO_ERROR, format!("missing CRLF in {service} chunk size line")), false));
         };
-        let hex = sz_body.split(';').next().unwrap_or("").trim();
+        let hex = trim_ows(sz_body.split(';').next().unwrap_or(""));
         if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err((PgError::new(SqlState::IO_ERROR, format!("bad {service} chunk size")), false));
         }
@@ -775,3 +808,47 @@ fn read_chunked_for(r: &mut impl BufRead, service: &str, max_body: usize) -> std
 #[cfg(test)]
 #[path = "s3_store_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod rfc9112_tests {
+    use super::*;
+
+    #[test]
+    fn strict_crlf_header_names_ows_and_ctl_checks() {
+        for bad in [
+            b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\n".as_slice(),
+            b"HTTP/1.1 200 O\rK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 O\x00K\r\nContent-Length: 0\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 O\x0bK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 O\x7fK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+            b"HTTP/1.1  200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+            b"HTTP/1.1\t200 OK\r\nContent-Length: 0\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\n: val\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\n X-Foo: 1\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nX-Foo : 1\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nX(Foo): 1\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nX-Foo: a\rb\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nX-Foo: a\x00b\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nX-Foo: a\x0cb\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nX-Foo: a\x1fb\r\n\r\n".as_slice(),
+            b"HTTP/1.1 200 OK\r\nX-Foo: a\x7fb\r\n\r\n".as_slice(),
+            "HTTP/1.1 200 OK\r\nContent-Length: \u{00a0}0\r\n\r\n".as_bytes(),
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: \u{00a0}chunked\r\n\r\n0\r\n\r\n".as_bytes(),
+            "HTTP/1.1\u{00a0}200 OK\r\nContent-Length: 0\r\n\r\n".as_bytes(),
+        ] {
+            assert!(
+                read_http_response_from(&mut std::io::Cursor::new(bad), false, 64).is_err(),
+                "accepted invalid HTTP response: {bad:?}"
+            );
+        }
+
+        // Valid token header name and ASCII SP/HTAB OWS trimming succeed.
+        let ok = b"HTTP/1.1 200 OK\r\nX-Custom_1!#$%&'*+-.^`|~: \t val\t \r\nContent-Length:\t 2 \r\n\r\nok";
+        let resp = read_http_response_from(&mut std::io::Cursor::new(ok.as_slice()), false, 64).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.header("x-custom_1!#$%&'*+-.^`|~"), Some("val"));
+        assert_eq!(resp.body, b"ok");
+    }
+}

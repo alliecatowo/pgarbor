@@ -425,9 +425,17 @@ pub(crate) fn validate_v2_frame_len(buf: &[u8]) -> Result<usize> {
 }
 
 /// Validate a 4 KiB-aligned `PGW2` commit frame buffer in a single pass, verifying
-/// alignment, `MAX_WAL_FRAME_BYTES`, magic, `frame_kind`, `reserved == 0`, header `commit_seq`,
-/// `padded_len`, and `payload_len + CRC` bounds. Returns the CRC byte offset.
-pub(crate) fn validate_v2_commit_frame_buf(buf: &[u8], expected_seq: CommitSeq) -> Result<usize> {
+/// `page_size`, alignment, `MAX_WAL_FRAME_BYTES`, magic, `frame_kind`, `reserved == 0`, header
+/// `commit_seq`, `validate_frame_meta`, `entry_count`/`payload_len`/`page_size`, and
+/// `align_up_4k == padded_len`. Returns the CRC byte offset.
+pub(crate) fn validate_v2_commit_frame_buf(
+    buf: &[u8],
+    expected_seq: CommitSeq,
+    page_size: u32,
+) -> Result<usize> {
+    if !is_valid_page_size(page_size) {
+        return Err(PgError::internal(format!("invalid WAL page size {page_size}")));
+    }
     let crc_off = validate_v2_frame_len(buf)?;
     let frame_kind = read_u32(buf, 4)?;
     if frame_kind != WAL_V2_FRAME_COMMIT {
@@ -446,6 +454,34 @@ pub(crate) fn validate_v2_commit_frame_buf(buf: &[u8], expected_seq: CommitSeq) 
         return Err(PgError::internal(format!(
             "PGW2 frame header commit_seq {} does not match expected {}",
             hdr_seq.0, expected_seq.0
+        )));
+    }
+    let directory_root = PageId(read_u64(buf, 24)?);
+    let page_count = read_u64(buf, 32)?;
+    let feature_flags = read_u64(buf, 40)?;
+    validate_frame_meta(hdr_seq, directory_root, page_count, feature_flags)?;
+
+    let entry_count = read_u32(buf, 48)?;
+    let payload_len = read_u64(buf, 56)?;
+    let padded_len = read_u64(buf, 64)?;
+    let entry_size = (ENTRY_ID_LEN as u64)
+        .checked_add(u64::from(page_size))
+        .ok_or_else(|| PgError::internal("PGW2 entry size overflow"))?;
+    let expected_payload = (entry_count as u64)
+        .checked_mul(entry_size)
+        .ok_or_else(|| PgError::internal("PGW2 payload length overflow"))?;
+    if payload_len != expected_payload {
+        return Err(PgError::internal(format!(
+            "PGW2 frame payload_len {payload_len} does not match expected {expected_payload} for {entry_count} entries of page_size {page_size}"
+        )));
+    }
+    let expected_padded = (WAL_V2_FRAME_HEADER_LEN as u64)
+        .checked_add(expected_payload)
+        .and_then(|n| n.checked_add(WAL_V2_FRAME_CRC_LEN as u64))
+        .and_then(align_up_4k);
+    if expected_padded != Some(padded_len) {
+        return Err(PgError::internal(format!(
+            "PGW2 frame padded_len {padded_len} does not match aligned length {expected_padded:?}"
         )));
     }
     Ok(crc_off)

@@ -376,13 +376,17 @@ fn read_regular_file_bounded(
         use std::os::unix::fs::OpenOptionsExt as _;
         opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     let file = opts
         .open(path)
         .map_err(|e| CliError::refused(format!("could not open {label}: {e}")))?;
-    if !file
-        .metadata()
+    if !crate::open::is_regular_disk_file(&file)
         .map_err(|e| CliError::refused(format!("could not stat {label}: {e}")))?
-        .is_file()
     {
         return Err(CliError::refused(format!("{label} must be a regular file")));
     }
@@ -422,7 +426,7 @@ pub(crate) fn parse_oidc_from(
     );
     let kid = match lookup("PGARBOR_OIDC_KID")? {
         Some(raw) if !raw.is_empty() => {
-            if has_disallowed_control_char(&raw) {
+            if raw.chars().any(pgarbor_wire::auth::oidc::is_forbidden_kid_char) {
                 return Err(CliError::refused(
                     "PGARBOR_OIDC_KID must not contain control or invisible formatting characters",
                 ));
@@ -511,7 +515,7 @@ pub(crate) fn parse_oidc_from(
         }
         let mut v = Hs256Verifier::new(secret).map_err(|e| CliError::refused(e.into_inner().message))?;
         if let Some(k) = kid {
-            v = v.with_kid(k);
+            v = v.try_with_kid(k).map_err(|e| CliError::refused(e.into_inner().message))?;
         }
         Arc::new(v)
     };
@@ -542,23 +546,6 @@ fn parse_mask_rule(raw: &str) -> CliResult<pgarbor::MaskRule> {
     }
 }
 
-fn has_disallowed_control_char(s: &str) -> bool {
-    s.chars().any(|c| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{00AD}'
-                    | '\u{061C}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{2028}'
-                    | '\u{2029}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2066}'..='\u{2069}'
-                    | '\u{FEFF}'
-            )
-    })
-}
-
 fn parse_mask_string_array(item: &toml_edit::Item, key: &str, idx: usize) -> CliResult<Vec<String>> {
     let arr = item
         .as_array()
@@ -574,7 +561,7 @@ fn parse_mask_string_array(item: &toml_edit::Item, key: &str, idx: usize) -> Cli
         if s != s.trim() {
             return Err(CliError::refused(format!("masking rule #{idx} key '{key}' entries must not have leading or trailing whitespace")));
         }
-        if has_disallowed_control_char(s) {
+        if s.chars().any(pgarbor_wire::auth::oidc::is_forbidden_kid_char) {
             return Err(CliError::refused(format!("masking rule #{idx} key '{key}' entries must not contain control or invisible formatting characters")));
         }
         out.push(s.to_string());
@@ -622,7 +609,7 @@ pub(crate) fn parse_masking_config_toml(text: &str) -> CliResult<pgarbor_wire::c
                     if s != s.trim() {
                         return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not have leading or trailing whitespace")));
                     }
-                    if has_disallowed_control_char(s) {
+                    if s.chars().any(pgarbor_wire::auth::oidc::is_forbidden_kid_char) {
                         return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not contain control or invisible formatting characters")));
                     }
                     Ok(s.to_string())
@@ -1109,9 +1096,10 @@ mod tests {
             ])).expect_err("blank or padded kid");
             assert!(err.message.contains("PGARBOR_OIDC_KID"), "kid={padded_kid:?} -> {}", err.message);
         }
-        // Control and invisible formatting characters in PGARBOR_OIDC_KID must be rejected (B-P2-W51-4).
+        // Control and invisible formatting characters in PGARBOR_OIDC_KID must be rejected (B-P2-W51-4, B-1).
         for bad_kid in [
-            "k1\u{0000}", "k1\n", "k\u{00AD}1", "\u{061C}k1", "k\u{200B}1", "k\u{200C}1", "k\u{200D}1", "\u{FEFF}k1", "k\u{202E}1",
+            "k1\u{0000}", "k1\n", "k\u{00AD}1", "k\u{034F}1", "\u{061C}k1", "k\u{180E}1",
+            "k\u{200B}1", "k\u{200C}1", "k\u{200D}1", "k\u{2060}1", "\u{FEFF}k1", "k\u{202E}1",
         ] {
             let err = parse_oidc_from(map_lookup(&[
                 ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
@@ -1123,6 +1111,13 @@ mod tests {
                 err.message
             );
         }
+        // Oversized KID (> 256 bytes) must be rejected via try_with_kid (B-1).
+        let long_kid = "k".repeat(257);
+        let err = parse_oidc_from(map_lookup(&[
+            ("PGARBOR_OIDC_ISSUER", "https://idp"), ("PGARBOR_OIDC_AUDIENCE", "pgarbor"),
+            ("PGARBOR_OIDC_HS256_SECRET", good_secret), ("PGARBOR_OIDC_KID", &long_kid),
+        ])).expect_err("oversized kid");
+        assert!(err.message.contains("256"), "oversized kid error -> {}", err.message);
         // Asymmetric files mutually exclusive with HS256 and each other.
         let jwks_path = dir.path().join("jwks.json");
         let pem_path = dir.path().join("pub.pem");
@@ -1239,6 +1234,10 @@ mod tests {
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\\u200dd\"\nrule = \"keep\"\n",
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_roles = [\"\\ufeffadmin\"]\n",
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_branches = [\"st\\u200baging\"]\n",
+            // Wave 54: B-1 shared is_forbidden_kid_char rejects U+034F, U+180E, and U+2060 too.
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\\u034fd\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_roles = [\"adm\\u180ein\"]\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_branches = [\"st\\u2060aging\"]\n",
         ] {
             let err = parse_masking_config_toml(bad).expect_err(&format!("expected rejected: {bad}"));
             if bad.contains("\\u") {

@@ -457,9 +457,10 @@ impl WalRing {
 
         self.batch_buf1.clear();
         self.batch_buf2.clear();
+        let page_size = self.header.page_size;
         let res = (|| -> Result<(usize, RingAppendResult)> {
             for (seq, frame_buf) in batch.iter_mut() {
-                let crc_off = validate_v2_commit_frame_buf(frame_buf, *seq)?;
+                let crc_off = validate_v2_commit_frame_buf(frame_buf, *seq, page_size)?;
                 let flen = frame_buf.len() as u64;
                 if *seq <= last_seq {
                     return Err(PgError::internal(format!(
@@ -598,6 +599,14 @@ impl WalRing {
         let file = self.file.as_deref().ok_or_else(|| {
             PgError::internal(format!("micro-WAL \"{}\" handle is closed", self.path.display()))
         })?;
+        // Zero the 4 KiB frame header slot at `new_head` before flipping the ping-pong header
+        // slot so a stale prior-epoch frame cannot linger and mask a bit-flip at `head_offset`.
+        static ZERO_FRAME_SLOT: [u8; WAL_ALIGN as usize] = [0u8; WAL_ALIGN as usize];
+        if let Err(e) = file.write_all_at(WAL_V2_RING_OFFSET + new_head, &ZERO_FRAME_SLOT) {
+            let err = error::write_failed(&self.path, &e);
+            self.poisoned = Some(format!("WAL new_head zeroing write failed: {}", err.message));
+            return Err(err);
+        }
         if let Err(e) = file.write_all_at(slot_offset(next_slot), &slot_bytes) {
             let err = error::write_failed(&self.path, &e);
             self.poisoned = Some(format!("WAL header slot advance write failed: {}", err.message));

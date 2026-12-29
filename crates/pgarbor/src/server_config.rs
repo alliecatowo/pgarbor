@@ -26,11 +26,16 @@ pub(crate) struct Loaded {
 }
 
 impl ServerSettings {
-    /// Read what is stored (PG `ProcessConfigFile`).
-    pub(crate) fn load(&self, engine: &Engine) -> Result<()> {
-        let entries = Arc::new(engine.branches().auto_conf()?);
+    /// Install already-read settings atomically.
+    pub(crate) fn install(&self, entries: Vec<(String, String)>) {
+        let entries = Arc::new(entries);
         let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
         *loaded = Loaded { generation: loaded.generation + 1, entries };
+    }
+
+    /// Read what is stored (PG `ProcessConfigFile`).
+    pub(crate) fn load(&self, engine: &Engine) -> Result<()> {
+        self.install(engine.branches().auto_conf()?);
         Ok(())
     }
 

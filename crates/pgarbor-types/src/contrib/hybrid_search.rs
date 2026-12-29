@@ -238,7 +238,8 @@ pub fn sq8_dequantize(buf: &[u8]) -> Result<Vec<f32>> {
     let view = parse_sq8(buf)?;
     let mut out = Vec::with_capacity(view.dim);
     for &b in view.data {
-        out.push((view.min + f64::from(b) * view.scale) as f32);
+        let x = (view.min + f64::from(b) * view.scale).clamp(f64::from(-f32::MAX), f64::from(f32::MAX));
+        out.push(x as f32);
     }
     Ok(out)
 }
@@ -724,5 +725,10 @@ mod tests {
         assert!(l2_sq > 0.0 && l2_sq != 0.0, "expected positive l2_sq, got {l2_sq}");
         assert!(ip_same < 0.0, "expected negative -dot for same-sign extreme vectors, got {ip_same}");
         assert!(ip_opp > 0.0, "expected positive -dot for opposite-sign extreme vectors, got {ip_opp}");
+        let pos_deq = sq8_dequantize(&pos).unwrap();
+        let neg_deq = sq8_dequantize(&neg).unwrap();
+        assert!(pos_deq.iter().all(|x| x.is_finite()), "sq8_dequantize overflowed to inf: {pos_deq:?}");
+        assert!(neg_deq.iter().all(|x| x.is_finite()), "sq8_dequantize overflowed to inf: {neg_deq:?}");
+        assert_eq!(pos_deq, vec![f32::MAX; 4]);
     }
 }

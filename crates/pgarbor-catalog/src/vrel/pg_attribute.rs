@@ -252,8 +252,8 @@ fn push_attribute_rows(ctx: &ScanContext, schema: &'static SystemRel, oid: Oid, 
             }
         }
         Some(ClassRef::Sequence(o)) => {
-            if snap.sequence(o).is_some() {
-                push_sequence_rows(ctx, schema, o, out)?;
+            if let Some(seq) = snap.sequence(o) {
+                push_sequence_rows(ctx, schema, seq, out)?;
             }
         }
         Some(ClassRef::SystemIndex(o)) => {
@@ -396,16 +396,17 @@ fn system_column_fields(relid: Oid, acl: Option<&Acl>, def: (i16, &'static str, 
 }
 
 /// Sequence state columns (attnum 1..3), all NOT NULL.
-fn push_sequence_rows(ctx: &ScanContext, schema: &'static SystemRel, relid: Oid, out: &mut Vec<Row>) -> Result<()> {
+fn push_sequence_rows(ctx: &ScanContext, schema: &'static SystemRel, seq: &crate::model::Sequence, out: &mut Vec<Row>) -> Result<()> {
     const SEQUENCE_COLUMNS: [(&str, Oid); 3] = [("last_value", 20), ("log_cnt", 20), ("is_called", 16)];
     for (i, &(name, type_oid)) in SEQUENCE_COLUMNS.iter().enumerate() {
         let info = type_meta(ctx, type_oid)?;
+        let attnum = (i + 1) as i16;
         out.push(attr_row(
             schema,
             AttrFields {
-                relid,
+                relid: seq.oid,
                 name,
-                attnum: (i + 1) as i16,
+                attnum,
                 type_oid,
                 typmod: -1,
                 len: info.len,
@@ -425,7 +426,7 @@ fn push_sequence_rows(ctx: &ScanContext, schema: &'static SystemRel, relid: Oid,
                 inh_count: 0,
                 collation: info.collation,
                 stat_target: None,
-                acl: Datum::Null,
+                acl: d::acl_array(seq.column_acl(attnum)),
                 options: Datum::Null,
                 fdw_options: Datum::Null,
             },
@@ -660,6 +661,52 @@ mod tests {
         assert_eq!(defs.len(), 1);
         assert_eq!(cell(ddef, &defs[0], "adnum")?, &Datum::Int2(2));
         assert_eq!(cell(ddef, &defs[0], "adbin")?, &Datum::Text("42".into()));
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_column_attacl_exposed() -> Result<()> {
+        use crate::ddl::spec::{CreateSequenceSpec, GrantSpec, GrantTarget, PrivilegeSet, SequenceOptions};
+        use crate::model::{acl_mode, ObjectAddress};
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut seq_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let spec = CreateSequenceSpec {
+                namespace: builtin::PUBLIC_NAMESPACE,
+                name: "s_attacl".into(),
+                owner: builtin::BOOTSTRAP_SUPERUSER,
+                persistence: Persistence::Permanent,
+                options: SequenceOptions::default(),
+                owned_by: None,
+                if_not_exists: false,
+            };
+            seq_oid = t.create_sequence(&spec)?.ok_or_else(|| PgError::internal("seq missing"))?;
+            t.grant_object_privileges(
+                &GrantSpec {
+                    target: GrantTarget::Object(ObjectAddress::relation(seq_oid)),
+                    privileges: PrivilegeSet::Bits(acl_mode::SELECT),
+                    grantees: vec![0],
+                    grant_option: false,
+                    grantor: builtin::BOOTSTRAP_SUPERUSER,
+                    columns: vec![1],
+                    cascade: false,
+                },
+                false,
+            )
+        })?;
+        let session = NullSessionInfo;
+        let io = IoConfig::default();
+        let ctx = ScanContext { env: &env, session: &session, io_config: &io };
+        let schema = PgAttribute.schema()?;
+        let rows = PgAttribute.scan(&ctx, &ScanRequest { eq: vec![(0, d::oid(seq_oid))] })?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(cell(schema, &rows[0], "attname")?, &Datum::Text("last_value".into()));
+        assert!(matches!(cell(schema, &rows[0], "attacl")?, Datum::Array(a) if a.items.len() == 1));
+        assert_eq!(cell(schema, &rows[1], "attname")?, &Datum::Text("log_cnt".into()));
+        assert_eq!(cell(schema, &rows[1], "attacl")?, &Datum::Null);
+        assert_eq!(cell(schema, &rows[2], "attname")?, &Datum::Text("is_called".into()));
+        assert_eq!(cell(schema, &rows[2], "attacl")?, &Datum::Null);
         Ok(())
     }
 }
