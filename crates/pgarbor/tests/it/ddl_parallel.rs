@@ -65,3 +65,53 @@ fn a_sequence_or_index_name_taken_while_waiting_is_a_unique_violation() {
         assert_eq!(error.message, "duplicate key value violates unique constraint \"pg_class_relname_nsp_index\"", "{second}");
     }
 }
+
+/// Regression for #188: two transactions doing `BEGIN; CREATE TABLE ...; CREATE TYPE ... AS (...);`
+/// (and plain enums) both stay on `ForShare` on `cat:version` and commit without a `40P01` deadlock.
+#[test]
+fn concurrent_create_table_and_plain_types_commit_without_deadlock() {
+    let db = std::sync::Arc::new(Database::in_memory().expect("database"));
+    let mut a = db.session("main", SessionOptions::default()).expect("session a");
+    let mut b = db.session("main", SessionOptions::default()).expect("session b");
+    b.simple_query("SET lock_timeout = '5s'").expect("lock_timeout");
+
+    a.simple_query("BEGIN").expect("begin a");
+    b.simple_query("BEGIN").expect("begin b");
+    a.simple_query("CREATE TABLE price_a(id int PRIMARY KEY, amount numeric)").expect("table a");
+    b.simple_query("CREATE TABLE price_b(id int PRIMARY KEY, amount numeric)").expect("table b");
+    a.simple_query("CREATE TYPE price_input_a AS (amount numeric, label text)").expect("composite a");
+    b.simple_query("CREATE TYPE price_input_b AS (amount numeric, label text)").expect("composite b");
+    a.simple_query("CREATE TYPE mood_a AS ENUM ('ok', 'great')").expect("enum a");
+    b.simple_query("CREATE TYPE mood_b AS ENUM ('ok', 'great')").expect("enum b");
+    a.simple_query("COMMIT").expect("commit a");
+    b.simple_query("COMMIT").expect("commit b");
+
+    a.simple_query("SELECT (1.5, 'x')::price_input_a, 'ok'::mood_a, (2.5, 'y')::price_input_b, 'great'::mood_b")
+        .expect("both sessions' types visible");
+
+    // True 2-thread concurrency with barrier to ensure overlapping statements never deadlock.
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let handles: Vec<_> = ["t1", "t2"]
+        .into_iter()
+        .map(|suffix| {
+            let db = std::sync::Arc::clone(&db);
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let mut s = db.session("main", SessionOptions::default()).expect("session");
+                s.simple_query("BEGIN").expect("begin");
+                s.simple_query(&format!("CREATE TABLE thr_{suffix}(id int)")).expect("create table");
+                barrier.wait();
+                s.simple_query(&format!("CREATE TYPE thr_comp_{suffix} AS (n int, v text)")).expect("create composite");
+                barrier.wait();
+                s.simple_query(&format!("CREATE TYPE thr_enum_{suffix} AS ENUM ('a', 'b')")).expect("create enum");
+                barrier.wait();
+                s.simple_query("COMMIT").expect("commit");
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("thread finished without deadlock");
+    }
+    a.simple_query("SELECT (1, 'a')::thr_comp_t1, (2, 'b')::thr_comp_t2, 'a'::thr_enum_t1, 'b'::thr_enum_t2")
+        .expect("threaded types visible");
+}

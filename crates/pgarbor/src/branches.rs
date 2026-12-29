@@ -241,6 +241,8 @@ impl Database {
     }
 
     /// Rewind `name` to a historical timestamp or LSN while keeping the old head as an undo branch.
+    /// Routes through `Engine::reset_branch_at` (or `Engine::reset_branch` for fork/snapshot points
+    /// without a canonical `H` entry) so sequences, branch caches, and logical slots are invalidated.
     pub(crate) fn rewind_branch_sql(
         &self,
         name: &str,
@@ -255,6 +257,13 @@ impl Database {
             return Err(PgError::new(SqlState::OBJECT_IN_USE, format!("cannot rewind the current branch \"{name}\""))
                 .with_hint("Connect to another branch first."));
         }
+        if mgr.is_protected(&rec.id)? {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot reset protected branch \"{}\"", rec.name),
+            )
+            .with_hint(format!("Unprotect it first with: pgarbor branch unprotect {}.", rec.name)));
+        }
         let others = pgarbor_core::diag::activity_rows(&self.inner.engine, Some(rec.id))?;
         if !others.is_empty() {
             return Err(PgError::new(
@@ -266,7 +275,48 @@ impl Database {
             Some(label) => label.to_string(),
             None => default_undo_name(name, now_unix_ms()),
         };
-        mgr.reset_at(&BranchRef::name(name), &target, &undo_label, false)?;
+        pgarbor_branches::name::validate_branch_name(&undo_label)?;
+        if mgr.get(&BranchRef::name(&undo_label)).is_ok() {
+            return Err(branch_error::branch_exists(&undo_label));
+        }
+        let by_id = BranchRef::Id(rec.id);
+        let point = mgr.resolve_at(&by_id, &target)?;
+        // Preserve the old head (with pending sequences flushed) as the undo branch before resetting.
+        let undo_rec = self.inner.engine.create_branch(
+            &undo_label,
+            &CreateSource::Branch(by_id.clone()),
+            &CreateOptions::default(),
+        )?;
+        let reset = if point.kind == "commit" {
+            let history_target = pgarbor_branches::history::HistoryTarget::CommitSeq(point.commit_seq);
+            let clock_us = now_unix_ms().saturating_mul(1000);
+            self.inner
+                .engine
+                .reset_branch_at(&by_id, &history_target, &ResetOptions::default(), &admin(false), clock_us)
+                .map(|_| ())
+        } else if point.kind == "fork_point" {
+            self.inner
+                .engine
+                .reset_branch(&by_id, &ResetTarget::ForkPoint, &ResetOptions::default(), &admin(false))
+                .map(|_| ())
+        } else if let Some(label) = point.kind.strip_prefix("snapshot:") {
+            self.inner
+                .engine
+                .reset_branch(
+                    &by_id,
+                    &ResetTarget::Snapshot(label.to_string()),
+                    &ResetOptions::default(),
+                    &admin(false),
+                )
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        if let Err(err) = reset {
+            let _ = self.inner.engine.delete_branch(&BranchRef::Id(undo_rec.id), &DeleteOptions::default(), &admin(true));
+            let _ = self.inner.engine.purge_deleted(&PurgeFilter::Id(undo_rec.id));
+            return Err(err);
+        }
         Ok(())
     }
 

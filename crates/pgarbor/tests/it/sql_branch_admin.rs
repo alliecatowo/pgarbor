@@ -305,3 +305,72 @@ fn create_branch_at_and_rewind_branch_sql_wrappers() {
     assert_eq!(rows(&mut ops, "SELECT pgarbor_create_branch_at('x', NULL)"), vec![vec![Datum::Null]]);
     assert_eq!(rows(&mut ops, "SELECT pgarbor_rewind_branch('dev', NULL)"), vec![vec![Datum::Null]]);
 }
+
+#[test]
+fn rewind_branch_resets_sequence_and_cache_state() {
+    use pgarbor_branches::history::commit_seq_to_lsn;
+    use pgarbor_branches::manager::HistoryPoint;
+    use pgarbor_branches::options::AtTarget;
+    use pgarbor_branches::BranchRef;
+
+    let (db, mut main) = crate::support::open_main();
+    let mgr = db.engine().branches();
+    let t1_us = match AtTarget::parse("2026-12-23 11:00:00+00").expect("t1") {
+        AtTarget::TimestampUnixMicros(us) => us,
+        AtTarget::Lsn(_) => unreachable!(),
+    };
+
+    execute(&mut main, "CREATE SEQUENCE seq_rw CACHE 10");
+    execute(&mut main, "CREATE TABLE items(id int PRIMARY KEY)");
+    execute(&mut main, "SELECT pgarbor_create_branch('ops')");
+    execute(&mut main, "SELECT pgarbor_create_branch('seqbr')");
+    drop(main);
+
+    let mut seqbr = session(&db, "seqbr");
+    execute(&mut seqbr, "INSERT INTO items VALUES (1)");
+    let rec1 = mgr.get(&BranchRef::name("seqbr")).expect("seqbr v1");
+    let lsn1 = AtTarget::format_lsn(commit_seq_to_lsn(rec1.head_seq));
+    mgr.record_history_point(
+        &BranchRef::Id(rec1.id),
+        HistoryPoint {
+            commit_seq: rec1.head_seq,
+            lsn: commit_seq_to_lsn(rec1.head_seq),
+            time_unix_us: t1_us,
+            data_root: rec1.data_root,
+            extra_databases: Vec::new(),
+            kind: "commit".to_string(),
+        },
+    )
+    .expect("record seqbr v1");
+
+    // Advance sequence in-cache (CACHE 10 reserves 1..=10) and insert another row after the rewind point.
+    assert_eq!(rows(&mut seqbr, "SELECT nextval('seq_rw')"), vec![vec![Datum::Int8(1)]]);
+    assert_eq!(rows(&mut seqbr, "SELECT nextval('seq_rw')"), vec![vec![Datum::Int8(2)]]);
+    assert_eq!(rows(&mut seqbr, "SELECT nextval('seq_rw')"), vec![vec![Datum::Int8(3)]]);
+    execute(&mut seqbr, "INSERT INTO items VALUES (2)");
+    drop(seqbr);
+
+    let mut ops = session(&db, "ops");
+    assert_eq!(
+        rows(&mut ops, &format!("SELECT pgarbor_rewind_branch('seqbr', '{lsn1}', 'seqbr-undo')")),
+        text_rows(&["seqbr"])
+    );
+
+    // Rewound branch must NOT serve stale cached sequence values from before the rewind.
+    let mut seqbr_after = session(&db, "seqbr");
+    assert_eq!(rows(&mut seqbr_after, "SELECT id FROM items ORDER BY id"), want(&[1]));
+    let after_val = match rows(&mut seqbr_after, "SELECT nextval('seq_rw')")[0][0] {
+        Datum::Int8(v) => v,
+        ref other => panic!("expected Int8, got {other:?}"),
+    };
+    assert_eq!(after_val, 1, "expected sequence cache on seqbr to be reset by rewind");
+
+    // Undo branch preserves the pre-rewind rows and flushed sequence state (CACHE 10 reserved 1..=10).
+    let mut undo = session(&db, "seqbr-undo");
+    assert_eq!(rows(&mut undo, "SELECT id FROM items ORDER BY id"), want(&[1, 2]));
+    let undo_val = match rows(&mut undo, "SELECT nextval('seq_rw')")[0][0] {
+        Datum::Int8(v) => v,
+        ref other => panic!("expected Int8, got {other:?}"),
+    };
+    assert_eq!(undo_val, 11, "expected undo branch to keep pre-rewind flushed sequence state");
+}
