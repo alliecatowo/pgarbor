@@ -147,7 +147,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p ../artifacts/pg18-suites/isolation
+          mkdir -p ../artifacts/pg18-suites/isolation/results
+          chmod a+rwx ../artifacts/pg18-suites/isolation ../artifacts/pg18-suites/isolation/results
           uv run --frozen python -m pgarbor_harness isolation \
             --target pgarbor \
             --binary "${GITHUB_WORKSPACE}/target/release/pgarbor" \
@@ -163,8 +164,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p ../artifacts/pg18-suites/regress
-          chmod a+rwx ../artifacts/pg18-suites/regress
+          mkdir -p ../artifacts/pg18-suites/regress/results
+          chmod a+rwx ../artifacts/pg18-suites/regress ../artifacts/pg18-suites/regress/results
           uv run --frozen python -m pgarbor_harness regress \
             --target pgarbor \
             --binary "${GITHUB_WORKSPACE}/target/release/pgarbor" \
