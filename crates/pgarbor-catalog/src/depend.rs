@@ -295,6 +295,11 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
     // row for them. The index is dropped with its table or constraint instead.
     for s in data.sequences.values() {
         note(ObjectAddress::relation(s.oid), Some(s.owner), s.acl.as_ref());
+        if role != s.owner {
+            for (&attnum, acl) in &s.column_acls {
+                note(ObjectAddress::column(s.oid, attnum), None, Some(acl));
+            }
+        }
     }
     for t in data.types.values() {
         // A multirange is a dependent type (PG `TypeCreate`: isDependentType), so it has no owner row.
@@ -1410,5 +1415,22 @@ mod derive_tests {
         assert!(owner.contains(&SharedDep { object: ObjectAddress::relation(T), kind: SharedDepKind::Owner }));
         let grantee = role_dependencies(&s, 16500).expect("acl deps");
         assert_eq!(grantee, vec![SharedDep { object: ObjectAddress::relation(T), kind: SharedDepKind::Acl }]);
+    }
+
+    #[test]
+    fn role_deps_include_sequence_column_acls() {
+        let mut data = serial_table();
+        if let Some(s) = data.sequences.get_mut(&SEQ) {
+            s.column_acls.insert(
+                1,
+                vec![AclItem { grantee: 16500, grantor: 16384, privileges: acl_mode::SELECT, grant_options: 0 }],
+            );
+        }
+        let s = snapshot_of(data);
+        let grantee = role_dependencies(&s, 16500).expect("grantee deps");
+        assert!(grantee.contains(&SharedDep { object: ObjectAddress::column(SEQ, 1), kind: SharedDepKind::Acl }));
+        let owner = role_dependencies(&s, 16384).expect("owner deps");
+        assert!(owner.contains(&SharedDep { object: ObjectAddress::relation(SEQ), kind: SharedDepKind::Owner }));
+        assert!(!owner.iter().any(|d| d.object == ObjectAddress::column(SEQ, 1)));
     }
 }

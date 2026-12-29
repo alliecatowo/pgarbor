@@ -396,6 +396,12 @@ fn column_attnum(env: &CatalogEnv, oid: Oid, name: &str) -> Result<Option<i16>> 
         }
         return Err(errors::column_of_relation_does_not_exist(name, &rel.name));
     }
+    if let Some(seq) = snap.sequence(oid) {
+        if let Some(idx) = crate::ddl::seclabel::SEQUENCE_COLUMNS.iter().position(|c| *c == name) {
+            return Ok(Some((idx + 1) as i16));
+        }
+        return Err(errors::column_of_relation_does_not_exist(name, &seq.name));
+    }
     match snap.class(oid) {
         None => Ok(None),
         Some(_) => Err(errors::column_of_relation_does_not_exist(name, &class_name(snap, oid))),
@@ -430,7 +436,8 @@ fn column_check(
         return Ok(None);
     }
     let rel = snap.relation(oid);
-    if attnum > 0 && rel.is_none() {
+    let seq = snap.sequence(oid);
+    if attnum > 0 && rel.is_none() && seq.is_none() {
         return Ok(None);
     }
     if let Some(rel) = rel {
@@ -439,6 +446,14 @@ fn column_check(
         };
         let col_acl = acl::effective_acl(AclObject::Column, rel.owner, col_acl)?;
         if column_mask_any(graph, user, rel.owner, &col_acl, mask)? {
+            return Ok(Some(true));
+        }
+    } else if let Some(seq) = seq && attnum > 0 {
+        if (attnum as usize) > crate::ddl::seclabel::SEQUENCE_COLUMNS.len() {
+            return Ok(None);
+        }
+        let col_acl = acl::effective_acl(AclObject::Column, seq.owner, seq.column_acl(attnum))?;
+        if column_mask_any(graph, user, seq.owner, &col_acl, mask)? {
             return Ok(Some(true));
         }
     }
@@ -516,6 +531,13 @@ fn has_any_column(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         for col in rel.columns.iter().filter(|c| !c.dropped) {
             let col_acl = acl::effective_acl(AclObject::Column, rel.owner, col.acl.as_ref())?;
             if column_mask_any(&graph, user, rel.owner, &col_acl, mask)? {
+                return Ok(Datum::Bool(true));
+            }
+        }
+    } else if let Some(seq) = snap.sequence(oid) {
+        for attnum in 1..=(crate::ddl::seclabel::SEQUENCE_COLUMNS.len() as i16) {
+            let col_acl = acl::effective_acl(AclObject::Column, seq.owner, seq.column_acl(attnum))?;
+            if column_mask_any(&graph, user, seq.owner, &col_acl, mask)? {
                 return Ok(Datum::Bool(true));
             }
         }
@@ -943,5 +965,97 @@ mod tests {
             call_named(&env, "has_parameter_privilege", &[t("work_mem"), t("SET")]).unwrap(),
             Datum::Bool(true)
         );
+    }
+
+    #[test]
+    fn sequence_column_privileges_and_any_column() -> Result<()> {
+        use crate::ddl::spec::{CreateSequenceSpec, GrantSpec, GrantTarget, PrivilegeSet, SequenceOptions};
+        use crate::model::{ObjectAddress, Persistence};
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut seq_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let spec = CreateSequenceSpec {
+                namespace: builtin::PUBLIC_NAMESPACE,
+                name: "s_priv".into(),
+                owner: builtin::BOOTSTRAP_SUPERUSER,
+                persistence: Persistence::Permanent,
+                options: SequenceOptions::default(),
+                owned_by: None,
+                if_not_exists: false,
+            };
+            seq_oid = t.create_sequence(&spec)?.ok_or_else(|| PgError::internal("seq missing"))?;
+            t.grant_object_privileges(
+                &GrantSpec {
+                    target: GrantTarget::Object(ObjectAddress::relation(seq_oid)),
+                    privileges: PrivilegeSet::Bits(acl_mode::SELECT),
+                    grantees: vec![0],
+                    grant_option: false,
+                    grantor: builtin::BOOTSTRAP_SUPERUSER,
+                    columns: vec![1],
+                    cascade: false,
+                },
+                false,
+            )
+        })?;
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("public"), t("s_priv"), t("last_value"), t("SELECT")])?,
+            Datum::Bool(true)
+        );
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("public"), t("s_priv"), t("log_cnt"), t("SELECT")])?,
+            Datum::Bool(false)
+        );
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("public"), Datum::Oid(seq_oid), Datum::Int2(1), t("SELECT")])?,
+            Datum::Bool(true)
+        );
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("public"), Datum::Oid(seq_oid), Datum::Int2(2), t("SELECT")])?,
+            Datum::Bool(false)
+        );
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("public"), Datum::Oid(seq_oid), Datum::Int2(4), t("SELECT")])?,
+            Datum::Null
+        );
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("public"), Datum::Oid(seq_oid), Datum::Int2(0), t("SELECT")])?,
+            Datum::Null
+        );
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("public"), t("s_priv"), t("last_value"), t("UPDATE")])?,
+            Datum::Bool(false)
+        );
+        let e = call_named(&env, "has_column_privilege", &[t("public"), t("s_priv"), t("nosuch"), t("SELECT")]).unwrap_err();
+        assert_eq!(e.sqlstate, SqlState::UNDEFINED_COLUMN);
+        assert_eq!(e.message, "column \"nosuch\" of relation \"s_priv\" does not exist");
+        assert_eq!(
+            call_named(&env, "has_any_column_privilege", &[t("public"), t("s_priv"), t("SELECT")])?,
+            Datum::Bool(true)
+        );
+        assert_eq!(
+            call_named(&env, "has_any_column_privilege", &[t("public"), t("s_priv"), t("UPDATE")])?,
+            Datum::Bool(false)
+        );
+        // Sequence-level SELECT also satisfies column checks on columns without a column ACL.
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            t.grant_object_privileges(
+                &GrantSpec {
+                    target: GrantTarget::Object(ObjectAddress::relation(seq_oid)),
+                    privileges: PrivilegeSet::Bits(acl_mode::SELECT),
+                    grantees: vec![0],
+                    grant_option: false,
+                    grantor: builtin::BOOTSTRAP_SUPERUSER,
+                    columns: Vec::new(),
+                    cascade: false,
+                },
+                false,
+            )
+        })?;
+        assert_eq!(
+            call_named(&env, "has_column_privilege", &[t("public"), t("s_priv"), t("log_cnt"), t("SELECT")])?,
+            Datum::Bool(true)
+        );
+        Ok(())
     }
 }
