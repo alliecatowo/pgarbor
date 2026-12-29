@@ -49,6 +49,8 @@ jobs:
             cargo-gate-wasm-${{ runner.os }}-
       - run: rustup target add wasm32-unknown-unknown
       - name: Build
+        env:
+          RUSTFLAGS: "-D warnings"
         run: |
           set -o pipefail
           mkdir -p out
@@ -86,7 +88,6 @@ jobs:
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
-            target/debug/incremental
           key: cargo-gate-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
           restore-keys: |
             cargo-gate-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
@@ -121,7 +122,10 @@ jobs:
         timeout-minutes: 12
         run: |
           set -o pipefail
-          cargo nextest run --locked --workspace --profile ci --no-fail-fast --retries 1 2>&1 | tee out/nextest.log
+          rc=0
+          cargo nextest run --locked --workspace --profile ci --no-fail-fast --retries 1 2>&1 | tee out/nextest.log || rc=$?
+          cargo test --locked --workspace --doc --no-fail-fast 2>&1 | tee -a out/nextest.log || rc=$?
+          exit "$rc"
 
       - name: Recorded corpus
         id: corpus
