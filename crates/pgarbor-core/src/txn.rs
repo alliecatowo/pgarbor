@@ -789,6 +789,9 @@ impl Txn {
     pub fn id(&self) -> TxnId {
         self.id
     }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
     pub fn engine(&self) -> &Arc<Engine> {
         &self.engine
     }

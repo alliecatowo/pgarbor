@@ -20,6 +20,7 @@
 #![allow(clippy::too_many_arguments)]
 
 pub mod binder;
+pub use binder::scope::TABLEOID_ATTNUM;
 pub mod classify;
 pub mod deparse;
 pub mod diag;

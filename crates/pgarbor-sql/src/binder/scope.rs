@@ -503,7 +503,7 @@ const AMBIGUOUS_ALIAS: SqlState = SqlState(*b"42P09");
 /// PG `MaxTupleAttributeNumber`: 54011 `tables can have at most 1600 columns`.
 const MAX_COLUMNS: usize = 1600;
 /// PG `TableOidAttributeNumber`.
-pub(super) const TABLEOID_ATTNUM: i16 = -6;
+pub const TABLEOID_ATTNUM: i16 = -6;
 const CTID_ATTNUM: i16 = -1;
 /// The row identity slot of an UPDATE or DELETE target, which `CURRENT OF` compares. It is not a system
 /// column of PostgreSQL, whose `ctid` changes with every update of the row.
