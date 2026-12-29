@@ -262,7 +262,7 @@ impl DeferredDurability {
 
         // Step 2: write the inactive superblock slot (never overwriting the last durable slot).
         let offset = (pending.slot as u64).saturating_mul(slot_size);
-        if let Err(e) = file.write_at(offset, &pending.image) {
+        if let Err(e) = file.write_all_at(offset, &pending.image) {
             self.poisoned.store(true, Ordering::Release);
             return Err(PgError::new(SqlState::IO_ERROR, format!("superblock write failed: {e}")));
         }
@@ -498,5 +498,61 @@ mod tests {
         let chosen = choose_slot(std::path::Path::new("ok.pga"), &slots).unwrap();
         assert_eq!(chosen.superblock.commit_seq, CommitSeq(51));
         assert_eq!(chosen.superblock.page_count, 50);
+    }
+
+    #[derive(Debug)]
+    struct ShortWriteFile {
+        inner: PowerCutFile,
+        max_chunk: usize,
+        zero_after: Option<usize>,
+        calls: Mutex<usize>,
+    }
+
+    impl FileIo for ShortWriteFile {
+        fn read_at(&self, o: u64, b: &mut [u8]) -> io::Result<usize> { self.inner.read_at(o, b) }
+        fn write_at(&self, o: u64, b: &[u8]) -> io::Result<usize> {
+            let mut n = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+            if self.zero_after.is_some_and(|limit| *n >= limit) {
+                return Ok(0);
+            }
+            *n += 1;
+            let take = b.len().min(self.max_chunk);
+            self.inner.write_at(o, &b[..take])
+        }
+        fn sync_data(&self) -> io::Result<()> { self.inner.sync_data() }
+        fn sync_all(&self) -> io::Result<()> { self.inner.sync_all() }
+        fn len(&self) -> io::Result<u64> { self.inner.len() }
+        fn set_len(&self, l: u64) -> io::Result<()> { self.inner.set_len(l) }
+        fn try_lock(&self, m: LockMode) -> io::Result<()> { self.inner.try_lock(m) }
+        fn unlock(&self) -> io::Result<()> { self.inner.unlock() }
+    }
+
+    #[test]
+    fn flush_pending_handles_short_writes_and_write_zero() {
+        let ps = DEFAULT_PAGE_SIZE;
+        let sb0 = Superblock::new_empty(ps, DatabaseUuid([9u8; 16]), 1);
+        let mut init = vec![0u8; 2 * SUPERBLOCK_SLOT_SIZE];
+        init[..SUPERBLOCK_SLOT_SIZE].copy_from_slice(&sb0.encode().unwrap());
+        let sb1 = Superblock { commit_seq: CommitSeq(2), ..sb0 };
+        let pending = PendingSuperblock { commit_seq: CommitSeq(2), slot: 1, image: sb1.encode().unwrap() };
+
+        // Case 1: repeated short writes loop to completion via write_all_at.
+        let inner = PowerCutFile::with_initial(init.clone());
+        let partial = ShortWriteFile { inner: inner.clone(), max_chunk: 1000, zero_after: None, calls: Mutex::new(0) };
+        let dur = DeferredDurability::new(CommitSeq(1));
+        dur.flush_pending(&partial, SUPERBLOCK_SLOT_SIZE as u64, &pending, true).unwrap();
+        assert!(!dur.is_poisoned());
+        assert_eq!(dur.stats().durable_seq, 2);
+        let disk = inner.durable_snapshot();
+        assert_eq!(&disk[SUPERBLOCK_SLOT_SIZE..2 * SUPERBLOCK_SLOT_SIZE], pending.image.as_slice());
+
+        // Case 2: short write followed by Ok(0) (WriteZero) fails, poisons, and does not advance durable_seq.
+        let inner2 = PowerCutFile::with_initial(init);
+        let stalled = ShortWriteFile { inner: inner2, max_chunk: 1000, zero_after: Some(1), calls: Mutex::new(0) };
+        let dur2 = DeferredDurability::new(CommitSeq(1));
+        let err = dur2.flush_pending(&stalled, SUPERBLOCK_SLOT_SIZE as u64, &pending, true).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::IO_ERROR);
+        assert!(dur2.is_poisoned());
+        assert_eq!(dur2.stats().durable_seq, 1);
     }
 }
