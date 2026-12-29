@@ -26,7 +26,7 @@ use crate::format::consts::SUPERBLOCK_SLOT_SIZE;
 use crate::format::superblock::Superblock;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::io::OsVfs;
-use crate::io::Vfs;
+use crate::io::{Vfs, WalSyncMethod};
 use crate::pager::{Pager, PagerStats};
 use crate::roots::RootResolver;
 use crate::container::options::VerifyLevel;
@@ -125,9 +125,15 @@ pub(crate) struct ContainerInner {
     pub(crate) has_pending: AtomicBool,
     /// Edge-triggered flag to avoid notifying the checkpointer on every commit past wake threshold.
     pub(crate) flush_requested: AtomicBool,
-    /// Optional `PGAWAL01` micro-WAL handle.
-    /// Lock order: `writer -> slot_sync -> wal -> write_mu -> {in_flight, deferred} -> {meta, state}`.
-    pub(crate) wal: Mutex<Option<crate::wal::MicroWal>>,
+    /// Optional micro-WAL handle (`PGAWAL01` or `PGAWAL02`).
+    /// Lock order: `writer -> slot_sync -> wal_group_mu -> wal -> write_mu -> {in_flight, deferred} -> {meta, state}`.
+    pub(crate) wal: Mutex<Option<crate::wal::WalBackend>>,
+    /// Leader/follower WAL group commit coordinator when `PGAWAL02` is active.
+    pub(crate) wal_group: crate::wal::WalGroupCommit,
+    /// `wal_sync_method` used for micro-WAL durability barriers.
+    pub(crate) wal_sync_method: WalSyncMethod,
+    /// Pre-allocated ring capacity in bytes for `PGAWAL02`.
+    pub(crate) wal_ring_bytes: u64,
     /// `page_generation` stamped in the attached micro-WAL header.
     pub(crate) wal_page_generation: std::sync::atomic::AtomicU64,
     /// Set inside `meta` when `commit_deferred()` lands an unlogged commit; cleared when `pending_durable` clears.
@@ -332,6 +338,7 @@ impl Container {
     /// `invalid page size <n>` (detail "Page size must be a power of two between 4096 and 65536.").
     pub fn create_with(vfs: Arc<dyn Vfs>, path: &Path, opts: &CreateOptions) -> Result<Container> {
         if opts.micro_wal && vfs.is_encrypted() { return Err(crate::wal::wal_enc_error()); }
+        if opts.micro_wal { crate::wal::validate_wal_ring_bytes(opts.wal_ring_bytes)?; }
         let rec = crate::container::recovery::initialize(vfs.as_ref(), path, opts)?;
         let sb = rec.choice.superblock;
         let slot = rec.choice.slot;
@@ -346,6 +353,9 @@ impl Container {
                 meta: Mutex::new(meta), poison: Mutex::new(None), pins: PinTable::new(),
                 recovery: rec.report, has_pending: AtomicBool::new(false),
                 flush_requested: AtomicBool::new(false), wal: Mutex::new(None),
+                wal_group: crate::wal::WalGroupCommit::new(),
+                wal_sync_method: opts.wal_sync_method,
+                wal_ring_bytes: opts.wal_ring_bytes,
                 wal_page_generation: std::sync::atomic::AtomicU64::new(0),
                 unlogged_deferred: AtomicBool::new(false), flush_waker: OnceLock::new(),
             }),
@@ -362,6 +372,9 @@ impl Container {
     /// Errors: missing file → 58P01; locked → 55006 (`error::locked`); format errors per
     /// `format::superblock::choose_slot`.
     pub fn open_with(vfs: Arc<dyn Vfs>, path: &Path, opts: &OpenOptions) -> Result<Container> {
+        if opts.micro_wal && !opts.read_only {
+            crate::wal::validate_wal_ring_bytes(opts.wal_ring_bytes)?;
+        }
         let rec = crate::container::recovery::recover(vfs.as_ref(), path, opts)?;
         let sb = rec.choice.superblock;
         let slot = rec.choice.slot;
@@ -399,6 +412,9 @@ impl Container {
                 meta: Mutex::new(meta), poison: Mutex::new(None), pins: PinTable::new(),
                 recovery: rec.report, has_pending: AtomicBool::new(false),
                 flush_requested: AtomicBool::new(false), wal: Mutex::new(None),
+                wal_group: crate::wal::WalGroupCommit::new(),
+                wal_sync_method: opts.wal_sync_method,
+                wal_ring_bytes: opts.wal_ring_bytes,
                 wal_page_generation: std::sync::atomic::AtomicU64::new(0),
                 unlogged_deferred: AtomicBool::new(false), flush_waker: OnceLock::new(),
             }),
@@ -431,27 +447,57 @@ impl Container {
                         ));
                     }
                 } else {
-                    let (mut wal, _rep) = crate::wal::MicroWal::open(
-                        Arc::clone(c.vfs()), &wal_path, &sb, page_gen, opts.sync,
-                    )?;
-                    wal.checkpoint_into(&c, page_gen)?;
-                    let page_gen_after = crate::wal::read_directory_page_generation(&c.snapshot())?;
-                    if opts.micro_wal {
-                        if page_gen_after != page_gen {
-                            wal.reset(c.commit_seq(), page_gen_after)?;
+                    let magic = {
+                        let f = c.vfs().open(&wal_path, crate::io::OpenMode::ReadOnly)
+                            .map_err(|e| error::open_failed(&wal_path, &e))?;
+                        crate::wal::peek_wal_magic(f.as_ref(), &wal_path)?
+                    };
+                    match magic {
+                        crate::wal::WAL_MAGIC => {
+                            let (mut wal, _rep) = crate::wal::MicroWal::open(
+                                Arc::clone(c.vfs()), &wal_path, &sb, page_gen, opts.sync,
+                            )?;
+                            wal.checkpoint_into(&c, page_gen)?;
+                            drop(wal);
+                            match c.vfs().remove_file(&wal_path) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => return Err(PgError::io(&format!("could not remove file \"{}\"", wal_path.display()), &e)),
+                            }
+                            if opts.sync == SyncMode::Full {
+                                let dir = crate::io::parent_dir(&wal_path);
+                                c.vfs().sync_dir(&dir).map_err(|e| error::fsync_failed(&dir, &e))?;
+                            }
+                            if opts.micro_wal {
+                                let page_gen_after = crate::wal::read_directory_page_generation(&c.snapshot())?;
+                                c.create_and_attach_wal(page_gen_after)?;
+                            }
                         }
-                        c.attach_wal(wal, page_gen_after);
-                    } else {
-                        drop(wal);
-                        match c.vfs().remove_file(&wal_path) {
-                            Ok(()) => {}
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(e) => return Err(PgError::io(&format!("could not remove file \"{}\"", wal_path.display()), &e)),
+                        crate::wal::WAL_V2_MAGIC => {
+                            let (mut ring, _rep) = crate::wal::WalRing::open(
+                                Arc::clone(c.vfs()), &wal_path, &sb, page_gen, opts.sync, opts.wal_sync_method,
+                            )?;
+                            ring.checkpoint_into(&c, page_gen)?;
+                            let page_gen_after = crate::wal::read_directory_page_generation(&c.snapshot())?;
+                            if opts.micro_wal {
+                                if page_gen_after != page_gen {
+                                    ring.reset(c.commit_seq(), page_gen_after)?;
+                                }
+                                c.attach_wal_ring(ring, page_gen_after);
+                            } else {
+                                drop(ring);
+                                match c.vfs().remove_file(&wal_path) {
+                                    Ok(()) => {}
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(e) => return Err(PgError::io(&format!("could not remove file \"{}\"", wal_path.display()), &e)),
+                                }
+                                if opts.sync == SyncMode::Full {
+                                    let dir = crate::io::parent_dir(&wal_path);
+                                    c.vfs().sync_dir(&dir).map_err(|e| error::fsync_failed(&dir, &e))?;
+                                }
+                            }
                         }
-                        if opts.sync == SyncMode::Full {
-                            let dir = crate::io::parent_dir(&wal_path);
-                            c.vfs().sync_dir(&dir).map_err(|e| error::fsync_failed(&dir, &e))?;
-                        }
+                        _ => return Err(error::corrupt("micro-WAL header has bad magic")),
                     }
                 }
             } else {

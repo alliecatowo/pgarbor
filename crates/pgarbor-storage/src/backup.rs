@@ -284,9 +284,13 @@ pub fn bump_page_generation(container: &Container) -> Result<SourceIdentity> {
             }
         }
     };
+    let prev_max = crate::wal::read_page_generation_kv(&txn.tree(dir))?;
+    let next_gen = prev_max
+        .checked_add(1)
+        .ok_or_else(|| PgError::internal("page generation counter overflow"))?;
     let next_seq = txn.commit_seq().0;
     id.db_uuid = base_sb.db_uuid;
-    id.page_generation = id.page_generation.saturating_add(1);
+    id.page_generation = next_gen;
     let new_writer = WriterId::random();
     id.writer_id = new_writer;
     id.commit_seq = next_seq;
@@ -1997,8 +2001,11 @@ pub fn restore_from_backups(
                 &std::io::Error::from(std::io::ErrorKind::IsADirectory),
             ));
         }
-        // Unlink stale sidecars and sync the directory before renaming so a crash right after
-        // rename cannot pair the newly published database with an old `.wal`.
+        // Trade-off: unlinking stale sidecars before renaming means a failed rename or crash
+        // between this unlink and the rename discards un-checkpointed `.wal` frames of the old
+        // database being overwritten. That is accepted for an explicit `overwrite = true` restore
+        // because it ensures a crash right after rename cannot pair the newly published database
+        // with the old `.wal`.
         if let Err(e) = remove_stale_wal_files(vfs.as_ref(), dest, opts.sync) {
             let _ = vfs.remove_file(&tmp);
             return Err(e);
@@ -2017,7 +2024,7 @@ pub fn restore_from_backups(
             error::rename_failed(&tmp, dest, &e)
         });
     }
-    // Best-effort second sweep in case a sidecar appeared concurrently during the rename window.
+    // Mandatory second sweep (errors propagate) in case a sidecar appeared during the rename window.
     remove_stale_wal_files(vfs.as_ref(), dest, opts.sync)?;
 
     Ok(RestoreReport {

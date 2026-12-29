@@ -1,8 +1,8 @@
 use super::*;
-use crate::container::{CreateOptions, OpenOptions};
+use crate::container::{CreateOptions, OpenOptions, SyncMode};
 use crate::format::consts::{PageKind, FEATURE_ENCRYPTED_PAGES, FEATURE_ROW_PLACEMENT};
 use crate::format::page::{encode_page, Page};
-use crate::io::{EncryptedVfs, EncryptionKey, LockMode, MemVfs};
+use crate::io::{EncryptedVfs, EncryptionKey, LockMode, MemVfs, OpenMode};
 use pgarbor_common::KvRead;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -692,9 +692,16 @@ fn a_p1_2_cow_commit_returns_ok_and_poisons_when_post_sync_wal_reset_fails() {
     let path = Path::new("/post_sync.pga");
     let c = Container::create_with(
         vfs.clone(), path,
-        &CreateOptions { page_size: 4096, sync: SyncMode::Full, micro_wal: true, ..Default::default() },
+        &CreateOptions { page_size: 4096, sync: SyncMode::Full, micro_wal: false, ..Default::default() },
     ).unwrap();
-    // Force the CoW commit path by setting a new wal page_generation, then fail WAL reset rename.
+    let sb = c.superblock();
+    let v1 = MicroWal::create(
+        vfs.clone(), &wal_path_for(path),
+        WalHeader { db_uuid: sb.db_uuid, page_size: sb.page_size, base_commit_seq: sb.commit_seq, base_page_generation: 0 },
+        SyncMode::Full,
+    ).unwrap();
+    c.attach_wal(v1, 0);
+    // Force the CoW commit path by setting a new wal page_generation, then fail v1 WAL reset rename.
     vfs.fail_rename.store(true, Ordering::Relaxed);
     let mut w = c.begin_write().unwrap();
     let d = w.put(w.directory_root(), b"durable_k", b"durable_v").unwrap().root;
@@ -750,8 +757,15 @@ fn a_p1_1_flush_durable_seq_returns_ok_and_poisons_when_wal_reset_fails() {
     let path = Path::new("/flush_wal_reset_fail.pga");
     let c = Container::create_with(
         vfs.clone(), path,
-        &CreateOptions { page_size: 4096, sync: SyncMode::Full, micro_wal: true, ..Default::default() },
+        &CreateOptions { page_size: 4096, sync: SyncMode::Full, micro_wal: false, ..Default::default() },
     ).unwrap();
+    let sb = c.superblock();
+    let v1 = MicroWal::create(
+        vfs.clone(), &wal_path_for(path),
+        WalHeader { db_uuid: sb.db_uuid, page_size: sb.page_size, base_commit_seq: sb.commit_seq, base_page_generation: 0 },
+        SyncMode::Full,
+    ).unwrap();
+    c.attach_wal(v1, 0);
     let mut w = c.begin_write().unwrap();
     let d = w.put(w.directory_root(), b"fk", b"fv").unwrap().root;
     w.set_directory_root(d);
@@ -759,7 +773,7 @@ fn a_p1_1_flush_durable_seq_returns_ok_and_poisons_when_wal_reset_fails() {
     assert_eq!(seq, CommitSeq(2));
     assert!(c.has_pending_durable());
 
-    // Fail WAL reset rename during flush_durable_seq after the container superblock is durable.
+    // Fail v1 WAL reset rename during flush_durable_seq after the container superblock is durable.
     vfs.fail_rename.store(true, Ordering::Relaxed);
     let durable = c.inner.flush_durable_seq().expect("post-sync WAL reset failure must still return Ok(durable_after)");
     assert_eq!(durable, CommitSeq(2));

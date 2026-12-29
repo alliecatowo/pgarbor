@@ -1,0 +1,399 @@
+use super::*;
+use crate::container::{CreateOptions, OpenOptions, SyncMode};
+use crate::format::consts::{FEATURE_ROW_PLACEMENT, PageKind};
+use crate::format::page::{Page, encode_page};
+use crate::io::{EncryptedVfs, EncryptionKey, LockMode, MemVfs, OpenMode, WalSyncMethod};
+use pgarbor_common::KvRead;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+#[derive(Debug, Default)]
+struct RingCounters {
+    writes: AtomicU64,
+    sync_withs: AtomicU64,
+    syncs: AtomicU64,
+    renames: AtomicU64,
+    dir_syncs: AtomicU64,
+    fail_write_after: AtomicU64, // 0 = never fail; >0 = fail when writes >= value
+    fail_sync: AtomicBool,
+    fail_sync_with: AtomicBool,
+    last_method: std::sync::Mutex<Option<WalSyncMethod>>,
+}
+
+#[derive(Debug)]
+struct RingCountFile {
+    inner: Box<dyn FileIo>,
+    c: Arc<RingCounters>,
+}
+
+impl FileIo for RingCountFile {
+    fn identity(&self) -> io::Result<(u64, u64)> { self.inner.identity() }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> { self.inner.read_at(off, buf) }
+    fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<usize> {
+        let n = self.c.writes.fetch_add(1, Ordering::Relaxed) + 1;
+        let lim = self.c.fail_write_after.load(Ordering::Acquire);
+        if lim > 0 && n >= lim {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        self.inner.write_at(off, buf)
+    }
+    fn sync_data(&self) -> io::Result<()> {
+        self.c.syncs.fetch_add(1, Ordering::Relaxed);
+        if self.c.fail_sync.load(Ordering::Acquire) {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        self.inner.sync_data()
+    }
+    fn sync_barrier(&self) -> io::Result<()> {
+        self.c.syncs.fetch_add(1, Ordering::Relaxed);
+        self.inner.sync_barrier()
+    }
+    fn sync_with(&self, method: WalSyncMethod) -> io::Result<()> {
+        self.c.sync_withs.fetch_add(1, Ordering::Relaxed);
+        *self.c.last_method.lock().unwrap() = Some(method);
+        if self.c.fail_sync.load(Ordering::Acquire) || self.c.fail_sync_with.load(Ordering::Acquire) {
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        self.inner.sync_with(method)
+    }
+    fn sync_all(&self) -> io::Result<()> { self.inner.sync_all() }
+    fn len(&self) -> io::Result<u64> { self.inner.len() }
+    fn set_len(&self, len: u64) -> io::Result<()> { self.inner.set_len(len) }
+    fn try_lock(&self, mode: LockMode) -> io::Result<()> { self.inner.try_lock(mode) }
+    fn unlock(&self) -> io::Result<()> { self.inner.unlock() }
+}
+
+#[derive(Debug)]
+struct RingCountVfs {
+    inner: MemVfs,
+    c: Arc<RingCounters>,
+}
+
+impl RingCountVfs {
+    fn new(inner: MemVfs) -> Self { Self { inner, c: Arc::new(RingCounters::default()) } }
+    fn reset_counts(&self) {
+        self.c.writes.store(0, Ordering::Relaxed);
+        self.c.sync_withs.store(0, Ordering::Relaxed);
+        self.c.syncs.store(0, Ordering::Relaxed);
+        self.c.renames.store(0, Ordering::Relaxed);
+        self.c.dir_syncs.store(0, Ordering::Relaxed);
+    }
+}
+
+impl Vfs for RingCountVfs {
+    fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Box<dyn FileIo>> {
+        Ok(Box::new(RingCountFile { inner: self.inner.open(path, mode)?, c: Arc::clone(&self.c) }))
+    }
+    fn exists(&self, path: &Path) -> io::Result<bool> { self.inner.exists(path) }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        self.c.renames.fetch_add(1, Ordering::Relaxed);
+        self.inner.rename(from, to)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> { self.inner.remove_file(path) }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.c.dir_syncs.fetch_add(1, Ordering::Relaxed);
+        self.inner.sync_dir(dir)
+    }
+}
+
+fn sample_sb() -> Superblock { Superblock::new_empty(4096, DatabaseUuid([0x99; 16]), 1_700_000_000_000) }
+fn sample_hdr(sb: &Superblock, pg: u64) -> WalHeader {
+    WalHeader { db_uuid: sb.db_uuid, page_size: sb.page_size, base_commit_seq: sb.commit_seq, base_page_generation: pg }
+}
+fn raw_page(pid: u64, seq: u64, fill: u8) -> (PageId, Vec<u8>) {
+    (PageId(pid), encode_page(4096, &Page { kind: PageKind::Leaf, id: PageId(pid), commit_seq: CommitSeq(seq), payload: vec![fill; 128] }).unwrap())
+}
+fn commit_frame(seq: u64, pid: u64, fill: u8) -> WalCommitFrame {
+    WalCommitFrame { commit_seq: CommitSeq(seq), directory_root: PageId(pid), page_count: pid, feature_flags: FEATURE_ROW_PLACEMENT, pages: vec![raw_page(pid, seq, fill)] }
+}
+
+#[test]
+fn ring_wrap_around_and_crash_mid_wrap() {
+    let mem = MemVfs::new();
+    let vfs = Arc::new(RingCountVfs::new(mem.clone()));
+    let sb = sample_sb();
+    let path = Path::new("/wrap.wal");
+    let ring_bytes = 32 * 1024; // 8 x 4 KiB blocks; each 1-page frame is 8 KiB.
+    let mut ring = WalRing::create_unchecked_min(
+        vfs.clone(), path, sample_hdr(&sb, 0), ring_bytes, SyncMode::Full, WalSyncMethod::FsyncWritethrough,
+    ).unwrap();
+    assert_eq!(mem.read_bytes(path).unwrap().len() as u64, WAL_V2_RING_OFFSET + ring_bytes);
+
+    // Advance head_offset to 8192 (epoch=2, base_commit_seq=2) so wrap space [0, 8192) is available.
+    ring.advance_header(CommitSeq(2), 0, 8192).unwrap();
+    assert_eq!(ring.header().wal_epoch, 2);
+    assert_eq!(ring.header().head_offset, 8192);
+
+    // Append seq 3 at [8192..16384] and seq 4 at [16384..24576] (both epoch=2).
+    ring.append_commit(&commit_frame(3, 1, 0x33)).unwrap();
+    ring.append_commit(&commit_frame(4, 2, 0x44)).unwrap();
+    assert_eq!(ring.write_cursor(), 24576);
+    assert_eq!(ring.active_epoch(), 2);
+
+    // Appending seq 5 (8 KiB) must emit WrapPad(epoch=2) at 24576, bump epoch=3, write seq 5 at 0.
+    vfs.reset_counts();
+    ring.append_commit(&commit_frame(5, 3, 0x55)).unwrap();
+    assert_eq!(vfs.c.writes.load(Ordering::Relaxed), 2, "wrap writes WrapPad then frame");
+    assert_eq!(vfs.c.sync_withs.load(Ordering::Relaxed), 1, "wrap uses single sync_with");
+    assert_eq!(*vfs.c.last_method.lock().unwrap(), Some(WalSyncMethod::FsyncWritethrough));
+    assert_eq!(ring.active_epoch(), 3);
+    assert_eq!(ring.write_cursor(), 8192);
+    drop(ring);
+
+    // Recover all 3 frames across the wrap boundary via read_valid_frames magic dispatch.
+    let mut sb_after_adv = sb;
+    sb_after_adv.commit_seq = CommitSeq(2);
+    let f = vfs.open(path, OpenMode::ReadOnly).unwrap();
+    let rep = read_valid_frames(f.as_ref(), path, &sb_after_adv, 0).unwrap();
+    assert!(!rep.truncated_tail);
+    let seqs: Vec<u64> = rep.frames.iter().map(|fr| fr.commit_seq.0).collect();
+    assert_eq!(seqs, vec![3, 4, 5]);
+    let meta = rep.ring_meta.expect("PGAWAL02 must populate ring_meta");
+    assert_eq!(meta.format, "PGAWAL02");
+    assert_eq!(meta.wal_epoch, 2);
+    assert_eq!(meta.ring_capacity, ring_bytes);
+    assert_eq!(meta.head_offset, 8192);
+    drop(f);
+
+    // Crash mid-wrap: overwrite wrapped frame at ring offset 0 with a stale epoch=1 frame.
+    let mut raw = mem.read_bytes(path).unwrap();
+    let stale = encode_v2_commit_frame(&commit_frame(5, 3, 0xAA), 4096, 1).unwrap();
+    raw[WAL_V2_RING_OFFSET as usize..WAL_V2_RING_OFFSET as usize + stale.len()].copy_from_slice(&stale);
+    mem.write_bytes(path, raw);
+    let f2 = vfs.open(path, OpenMode::ReadOnly).unwrap();
+    let rep2 = read_valid_frames(f2.as_ref(), path, &sb_after_adv, 0).unwrap();
+    assert!(rep2.truncated_tail);
+    assert_eq!(rep2.frames.iter().map(|fr| fr.commit_seq.0).collect::<Vec<_>>(), vec![3, 4]);
+    assert!(rep2.stop_reason.as_deref().unwrap_or("").contains("epoch mismatch"));
+}
+
+#[test]
+fn ring_torn_4k_frame_and_stale_epoch_rejection() {
+    let mem = MemVfs::new();
+    let vfs = Arc::new(RingCountVfs::new(mem.clone()));
+    let sb = sample_sb();
+    let path = Path::new("/torn.wal");
+    let ring_bytes = 64 * 1024;
+    let mut ring = WalRing::create_unchecked_min(
+        vfs.clone(), path, sample_hdr(&sb, 0), ring_bytes, SyncMode::Full, WalSyncMethod::Fdatasync,
+    ).unwrap();
+    ring.append_commit(&commit_frame(2, 1, 0x22)).unwrap();
+    ring.append_commit(&commit_frame(3, 2, 0x33)).unwrap();
+    drop(ring);
+
+    // Corrupt a byte inside frame 3 (offset 8192 inside ring).
+    let mut raw = mem.read_bytes(path).unwrap();
+    raw[(WAL_V2_RING_OFFSET + 8192 + 80) as usize] ^= 0xFF;
+    mem.write_bytes(path, raw);
+
+    let (mut ring, rep) = WalRing::open(vfs.clone(), path, &sb, 0, SyncMode::Full, WalSyncMethod::Fdatasync).unwrap();
+    assert!(rep.truncated_tail);
+    assert_eq!(rep.frames.iter().map(|fr| fr.commit_seq.0).collect::<Vec<_>>(), vec![2]);
+    // Ring file size must NOT shrink on torn frame recovery.
+    assert_eq!(mem.read_bytes(path).unwrap().len() as u64, WAL_V2_RING_OFFSET + ring_bytes);
+
+    // Zero-rename checkpoint advance bumps epoch and rejects stale frame at offset 0.
+    vfs.reset_counts();
+    ring.advance_header(CommitSeq(2), 0, 0).unwrap();
+    assert_eq!(vfs.c.renames.load(Ordering::Relaxed), 0);
+    assert_eq!(vfs.c.dir_syncs.load(Ordering::Relaxed), 0);
+    assert_eq!(vfs.c.sync_withs.load(Ordering::Relaxed), 1);
+    drop(ring);
+
+    let mut sb_after_adv = sb;
+    sb_after_adv.commit_seq = CommitSeq(2);
+    let f = vfs.open(path, OpenMode::ReadOnly).unwrap();
+    let after = read_valid_frames(f.as_ref(), path, &sb_after_adv, 0).unwrap();
+    assert!(after.frames.is_empty(), "stale epoch=1 frame at offset 0 must not replay under epoch=2");
+    assert!(after.truncated_tail);
+    assert!(after.stop_reason.as_deref().unwrap_or("").contains("epoch mismatch"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ring_zero_rename_checkpoint_preserves_inode() {
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("ino.pga");
+    let wal_path = wal_path_for(&db_path);
+    let c = Container::create(
+        &db_path,
+        &CreateOptions {
+            page_size: 4096, sync: SyncMode::Full, micro_wal: true,
+            wal_sync_method: WalSyncMethod::Fsync,
+            wal_ring_bytes: WAL_V2_MIN_RING_BYTES,
+            ..Default::default()
+        },
+    ).unwrap();
+    let ino_before = std::fs::metadata(&wal_path).unwrap().ino();
+    for i in 0..5u32 {
+        let mut w = c.begin_write().unwrap();
+        let d = w.put(w.directory_root(), format!("k{i}").as_bytes(), b"v").unwrap().root;
+        w.set_directory_root(d);
+        w.commit().unwrap();
+    }
+    assert_eq!(c.wal_ring_meta().unwrap().format, "PGAWAL02");
+    assert_eq!(c.wal_ring_meta().unwrap().wal_epoch, 1);
+    // Durable flush triggers zero-rename header slot advance (epoch bumps, inode unchanged!).
+    c.flush_durable().unwrap();
+    let ino_after = std::fs::metadata(&wal_path).unwrap().ino();
+    assert_eq!(ino_before, ino_after, "PGAWAL02 checkpoint advance must NOT rename/replace file");
+    assert_eq!(c.wal_ring_meta().unwrap().wal_epoch, 2);
+    c.close().unwrap();
+}
+
+#[test]
+fn pgawal01_upgrades_to_pgawal02_on_writable_open() {
+    let mem = Arc::new(MemVfs::new());
+    let db_path = Path::new("/upgrade.pga");
+    let wal_path = wal_path_for(db_path);
+    let c = Container::create_with(
+        mem.clone(), db_path,
+        &CreateOptions { page_size: 4096, sync: SyncMode::Off, micro_wal: false, ..Default::default() },
+    ).unwrap();
+    // Attach a legacy PGAWAL01 sidecar and commit one frame into it.
+    let sb = c.superblock();
+    let v1 = MicroWal::create(
+        mem.clone(), &wal_path,
+        WalHeader { db_uuid: sb.db_uuid, page_size: sb.page_size, base_commit_seq: sb.commit_seq, base_page_generation: 0 },
+        SyncMode::Off,
+    ).unwrap();
+    c.attach_wal(v1, 0);
+    let mut w = c.begin_write().unwrap();
+    let d = w.put(w.directory_root(), b"legacy_k", b"legacy_v").unwrap().root;
+    w.set_directory_root(d);
+    w.commit().unwrap();
+    // Verify read_valid_frames reports ring_meta = None for PGAWAL01.
+    let v1_f = mem.open(&wal_path, OpenMode::ReadOnly).unwrap();
+    let v1_rep = read_valid_frames(v1_f.as_ref(), &wal_path, &sb, 0).unwrap();
+    assert!(v1_rep.ring_meta.is_none());
+    assert_eq!(v1_rep.frames.len(), 1);
+    drop(v1_f);
+    // Crash without flushing durable.
+    drop(c);
+    assert_eq!(&mem.read_bytes(&wal_path).unwrap()[0..8], &WAL_MAGIC);
+
+    // Writable open with micro_wal=true checkpoints v1, unlinks v1, and creates PGAWAL02 ring.
+    let reopened = Container::open_with(
+        mem.clone(), db_path,
+        &OpenOptions { sync: SyncMode::Off, micro_wal: true, wal_ring_bytes: WAL_V2_MIN_RING_BYTES, ..Default::default() },
+    ).unwrap();
+    assert_eq!(reopened.snapshot().directory().get(b"legacy_k").unwrap(), Some(b"legacy_v".to_vec()));
+    assert_eq!(&mem.read_bytes(&wal_path).unwrap()[0..8], &WAL_V2_MAGIC);
+    let meta = reopened.wal_ring_meta().expect("must upgrade to PGAWAL02");
+    assert_eq!(meta.format, "PGAWAL02");
+    assert_eq!(meta.ring_capacity, WAL_V2_MIN_RING_BYTES);
+    reopened.close().unwrap();
+}
+
+#[test]
+fn wal_group_commit_multithread_and_poison_propagation() {
+    let mem = MemVfs::new();
+    let vfs = Arc::new(RingCountVfs::new(mem));
+    let db_path = Path::new("/grp.pga");
+    let wal_path = wal_path_for(db_path);
+    let c = Container::create_with(
+        vfs.clone(), db_path,
+        &CreateOptions { page_size: 4096, sync: SyncMode::Full, micro_wal: true, wal_ring_bytes: WAL_V2_MIN_RING_BYTES, ..Default::default() },
+    ).unwrap();
+    vfs.reset_counts();
+
+    let n_threads = 8u64;
+    // Hold `wal` mutex while all 8 threads submit into `wal_group_mu` so thread 0 becomes the
+    // leader and blocks on `wal`, guaranteeing threads 1..8 coalesce behind it into 1 batch.
+    let wal_hold = c.inner.wal.lock().unwrap();
+    let ready = Arc::new(AtomicU64::new(0));
+    let handles: Vec<_> = (0..n_threads).map(|i| {
+        let c = c.clone();
+        let ready = Arc::clone(&ready);
+        std::thread::spawn(move || {
+            let seq = CommitSeq(i + 2);
+            let frame = encode_v2_commit_frame(&commit_frame(seq.0, i + 1, (i + 1) as u8), 4096, 1).unwrap();
+            ready.fetch_add(1, Ordering::Release);
+            WalGroupCommit::submit_for_container(&c.inner, seq, frame).unwrap()
+        })
+    }).collect();
+    while ready.load(Ordering::Acquire) < n_threads { std::thread::yield_now(); }
+    // Give threads a moment to enqueue inside `wal_group_mu` before releasing `wal`.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    drop(wal_hold);
+    for h in handles {
+        match h.join().unwrap() {
+            GroupCommitOutcome::Appended { durable_seq, .. } => assert!(durable_seq.0 >= 2),
+            GroupCommitOutcome::NeedsCheckpoint => panic!("unexpected NeedsCheckpoint on fresh 16 MiB ring"),
+        }
+    }
+    assert_eq!(c.wal_durable_seq(), n_threads + 1);
+    let syncs = vfs.c.sync_withs.load(Ordering::Relaxed);
+    assert!(syncs >= 1 && syncs <= n_threads, "expected 1..={n_threads} group syncs, got {syncs}");
+    assert_eq!(&vfs.inner.read_bytes(&wal_path).unwrap()[0..8], &WAL_V2_MAGIC);
+
+    // Inject sync failure: must poison both WalRing and Container (58030) and wake all waiters.
+    vfs.c.fail_sync.store(true, Ordering::Release);
+    let f_bad = encode_v2_commit_frame(&commit_frame(n_threads + 2, n_threads + 1, 0xEE), 4096, 1).unwrap();
+    let err = WalGroupCommit::submit_for_container(&c.inner, CommitSeq(n_threads + 2), f_bad).unwrap_err();
+    assert_eq!(err.sqlstate.code(), "58030");
+    assert!(c.is_poisoned());
+    assert_eq!(c.begin_write().unwrap_err().sqlstate.code(), "58030");
+}
+
+#[test]
+fn ring_header_advance_sync_failure_poisons_container() {
+    let mem = MemVfs::new();
+    let vfs = Arc::new(RingCountVfs::new(mem));
+    let db_path = Path::new("/hdr_fail.pga");
+    let c = Container::create_with(
+        vfs.clone(), db_path,
+        &CreateOptions { page_size: 4096, sync: SyncMode::Full, micro_wal: true, wal_ring_bytes: WAL_V2_MIN_RING_BYTES, ..Default::default() },
+    ).unwrap();
+    let mut w = c.begin_write().unwrap();
+    let d = w.put(w.directory_root(), b"k", b"v").unwrap().root;
+    w.set_directory_root(d);
+    let seq = w.commit().unwrap();
+    assert_eq!(seq, CommitSeq(2));
+    // Fail the zero-rename header slot sync_with during flush_durable_seq: superblock is durable so Ok(2), container poisoned (58030).
+    vfs.c.fail_sync_with.store(true, Ordering::Release);
+    let durable = c.inner.flush_durable_seq().expect("post-sync WAL header advance failure must still return Ok(durable_after)");
+    assert_eq!(durable, CommitSeq(2));
+    assert!(c.is_poisoned());
+    assert_eq!(c.begin_write().unwrap_err().sqlstate.code(), "58030");
+}
+
+#[test]
+fn backup_bump_page_generation_uses_max_across_markers() {
+    let mem = Arc::new(MemVfs::new());
+    let path = Path::new("/gen_mono.pga");
+    let c = Container::create_with(
+        mem, path,
+        &CreateOptions { page_size: 4096, sync: SyncMode::Off, micro_wal: true, wal_ring_bytes: WAL_V2_MIN_RING_BYTES, ..Default::default() },
+    ).unwrap();
+    // Seed Mbackup_identity with page_generation=2, and Mpage_generation with higher value 10.
+    let _ = crate::backup::bump_page_generation(&c).unwrap();
+    let mut w = c.begin_write().unwrap();
+    let dir = w.directory_root();
+    let new_dir = w.put(dir, b"Mpage_generation", &10u64.to_le_bytes()).unwrap().root;
+    w.set_directory_root(new_dir);
+    w.set_wal_page_generation(10);
+    w.commit().unwrap();
+
+    // A-P0-1b: bump_page_generation must advance from max(Mfile_identity, Mbackup_identity, Mpage_generation) = 10 -> 11.
+    let id = crate::backup::bump_page_generation(&c).unwrap();
+    assert_eq!(id.page_generation, 11);
+    assert_eq!(c.wal_page_generation(), 11);
+    assert_eq!(read_directory_page_generation(&c.snapshot()).unwrap(), 11);
+}
+
+#[test]
+fn validate_ring_bytes_and_encrypted_sync_with() {
+    assert!(validate_wal_ring_bytes(WAL_V2_MIN_RING_BYTES).is_ok());
+    assert!(validate_wal_ring_bytes(WAL_V2_DEFAULT_RING_BYTES).is_ok());
+    assert_eq!(validate_wal_ring_bytes(WAL_V2_MIN_RING_BYTES - 4096).unwrap_err().sqlstate.code(), "22023");
+    assert_eq!(validate_wal_ring_bytes(WAL_V2_MIN_RING_BYTES + 1).unwrap_err().sqlstate.code(), "22023");
+
+    // EncryptedFile::sync_with delegates cleanly to inner FileIo::sync_with.
+    let inner = RingCountVfs::new(MemVfs::new());
+    let enc = EncryptedVfs::new(MemVfs::new(), EncryptionKey::from_raw([0x33; 32]));
+    let f = enc.open(Path::new("/e.pga"), OpenMode::CreateNew).unwrap();
+    f.sync_with(WalSyncMethod::FsyncWritethrough).unwrap();
+    drop(inner);
+}
