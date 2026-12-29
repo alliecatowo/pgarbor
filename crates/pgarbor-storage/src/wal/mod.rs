@@ -150,6 +150,37 @@ pub(crate) fn peek_wal_magic(file: &dyn FileIo, path: &Path) -> Result<[u8; 8]> 
     Ok(magic)
 }
 
+/// Peek `PGAWAL02` ring metadata from an open micro-WAL sidecar without validating frames.
+/// Returns `Ok(None)` for `PGAWAL01` sidecars.
+pub fn peek_wal_ring_meta(file: &dyn FileIo, path: &Path) -> Result<Option<WalRingMeta>> {
+    let magic = peek_wal_magic(file, path)?;
+    if magic == WAL_MAGIC {
+        return Ok(None);
+    }
+    if magic != WAL_V2_MAGIC {
+        return Err(error::corrupt(format!(
+            "micro-WAL \"{}\" has unrecognized magic",
+            path.display()
+        )));
+    }
+    let file_bytes = file.len().map_err(|e| error::read_failed(path, &e))?;
+    if file_bytes < ring_codec::WAL_V2_RING_OFFSET {
+        return Err(error::corrupt(format!(
+            "PGAWAL02 micro-WAL \"{}\" is truncated: {file_bytes} bytes (headers need {})",
+            path.display(),
+            ring_codec::WAL_V2_RING_OFFSET
+        )));
+    }
+    let mut slot_a = [0u8; ring_codec::WAL_ALIGN as usize];
+    let mut slot_b = [0u8; ring_codec::WAL_ALIGN as usize];
+    file.read_exact_at(0, &mut slot_a)
+        .map_err(|e| error::read_failed(path, &e))?;
+    file.read_exact_at(ring_codec::WAL_ALIGN, &mut slot_b)
+        .map_err(|e| error::read_failed(path, &e))?;
+    let (_slot, hdr) = ring_codec::choose_v2_slot(&slot_a, &slot_b)?;
+    Ok(Some(hdr.ring_meta()))
+}
+
 /// Validate header identity/generation and recover valid frames, dispatching on magic
 /// (`b"PGAWAL01"` vs `b"PGAWAL02"`).
 pub fn read_valid_frames(
@@ -365,7 +396,7 @@ impl Container {
                 hdr,
                 self.inner.wal_ring_bytes,
                 self.inner.sync,
-                self.inner.wal_sync_method,
+                WalSyncMethod::from_u8(self.inner.wal_sync_method.load(Ordering::Acquire)),
             )?;
             let _grp = self.inner.wal_group.lock_mu();
             self.inner.wal_group.set_durable(sb.commit_seq);

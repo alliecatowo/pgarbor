@@ -14,6 +14,31 @@ pub enum WalSyncMethod {
     FsyncWritethrough,
 }
 
+impl WalSyncMethod {
+    /// Compact atomic representation for live `SIGHUP` updates.
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            WalSyncMethod::Fsync => 0,
+            WalSyncMethod::Fdatasync => 1,
+            WalSyncMethod::OpenSync => 2,
+            WalSyncMethod::OpenDatasync => 3,
+            WalSyncMethod::FsyncWritethrough => 4,
+        }
+    }
+
+    /// Decode from [`WalSyncMethod::to_u8`], defaulting unknown tags to `Fdatasync`.
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => WalSyncMethod::Fsync,
+            1 => WalSyncMethod::Fdatasync,
+            2 => WalSyncMethod::OpenSync,
+            3 => WalSyncMethod::OpenDatasync,
+            4 => WalSyncMethod::FsyncWritethrough,
+            _ => WalSyncMethod::Fdatasync,
+        }
+    }
+}
+
 // CONTRACT
 /// Advisory lock mode taken on a database file (STORE-12, ADR-004).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

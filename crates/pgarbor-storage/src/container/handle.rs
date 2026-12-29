@@ -130,8 +130,8 @@ pub(crate) struct ContainerInner {
     pub(crate) wal: Mutex<Option<crate::wal::WalBackend>>,
     /// Leader/follower WAL group commit coordinator when `PGAWAL02` is active.
     pub(crate) wal_group: crate::wal::WalGroupCommit,
-    /// `wal_sync_method` used for micro-WAL durability barriers.
-    pub(crate) wal_sync_method: WalSyncMethod,
+    /// `wal_sync_method` used for micro-WAL durability barriers (updated live on `SIGHUP`).
+    pub(crate) wal_sync_method: std::sync::atomic::AtomicU8,
     /// Pre-allocated ring capacity in bytes for `PGAWAL02`.
     pub(crate) wal_ring_bytes: u64,
     /// `page_generation` stamped in the attached micro-WAL header.
@@ -354,7 +354,7 @@ impl Container {
                 recovery: rec.report, has_pending: AtomicBool::new(false),
                 flush_requested: AtomicBool::new(false), wal: Mutex::new(None),
                 wal_group: crate::wal::WalGroupCommit::new(),
-                wal_sync_method: opts.wal_sync_method,
+                wal_sync_method: std::sync::atomic::AtomicU8::new(opts.wal_sync_method.to_u8()),
                 wal_ring_bytes: opts.wal_ring_bytes,
                 wal_page_generation: std::sync::atomic::AtomicU64::new(0),
                 unlogged_deferred: AtomicBool::new(false), flush_waker: OnceLock::new(),
@@ -362,6 +362,20 @@ impl Container {
         };
         if opts.micro_wal { c.create_and_attach_wal(0)?; }
         Ok(c)
+    }
+
+    /// Return the active `wal_sync_method` configured for micro-WAL barriers.
+    pub fn wal_sync_method(&self) -> WalSyncMethod {
+        WalSyncMethod::from_u8(self.inner.wal_sync_method.load(Ordering::Acquire))
+    }
+
+    /// Update `wal_sync_method` live (including on any currently attached `PGAWAL02` ring).
+    pub fn set_wal_sync_method(&self, method: WalSyncMethod) {
+        self.inner.wal_sync_method.store(method.to_u8(), Ordering::Release);
+        let mut wal = self.inner.wal.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(crate::wal::WalBackend::V2(ring)) = wal.as_mut() {
+            ring.set_sync_method(method);
+        }
     }
 
     /// Open through any `Vfs`. Steps: `recovery::recover(vfs, path, opts)`; Pager over the file;
@@ -413,7 +427,7 @@ impl Container {
                 recovery: rec.report, has_pending: AtomicBool::new(false),
                 flush_requested: AtomicBool::new(false), wal: Mutex::new(None),
                 wal_group: crate::wal::WalGroupCommit::new(),
-                wal_sync_method: opts.wal_sync_method,
+                wal_sync_method: std::sync::atomic::AtomicU8::new(opts.wal_sync_method.to_u8()),
                 wal_ring_bytes: opts.wal_ring_bytes,
                 wal_page_generation: std::sync::atomic::AtomicU64::new(0),
                 unlogged_deferred: AtomicBool::new(false), flush_waker: OnceLock::new(),

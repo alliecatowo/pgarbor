@@ -222,6 +222,8 @@ impl WalRing {
     pub fn is_poisoned(&self) -> bool { self.poisoned.is_some() }
     pub fn poison_reason(&self) -> Option<&str> { self.poisoned.as_deref() }
     pub fn sync_method(&self) -> WalSyncMethod { self.sync_method }
+    /// Update the live sync method used for subsequent WAL durability barriers.
+    pub fn set_sync_method(&mut self, method: WalSyncMethod) { self.sync_method = method; }
     pub fn poison(&mut self, reason: String) {
         if self.poisoned.is_none() {
             self.poisoned = Some(reason);

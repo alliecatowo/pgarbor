@@ -730,6 +730,14 @@ impl Engine {
     pub fn container(&self) -> &Container {
         &self.container
     }
+    /// Return the active `wal_sync_method` used for micro-WAL durability barriers.
+    pub fn wal_sync_method(&self) -> pgarbor_storage::WalSyncMethod {
+        self.container.wal_sync_method()
+    }
+    /// Update `wal_sync_method` live on the container and any attached `PGAWAL02` ring.
+    pub fn set_wal_sync_method(&self, method: pgarbor_storage::WalSyncMethod) {
+        self.container.set_wal_sync_method(method);
+    }
     pub fn branches(&self) -> &BranchManager {
         &self.branches
     }
