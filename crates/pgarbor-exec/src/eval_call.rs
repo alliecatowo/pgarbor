@@ -195,6 +195,9 @@ fn invoke_collated(
         if session_fns::handles(proc) {
             return session_fns::call(ex, proc, args, arg_types);
         }
+        if proc.name == "pgarbor_file_schema" {
+            return crate::eval_srf::call_file_schema(&*ex.cx, args);
+        }
         if !sysfuncs::handles(proc) {
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,

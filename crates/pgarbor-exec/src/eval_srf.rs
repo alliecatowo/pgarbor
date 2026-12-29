@@ -137,6 +137,16 @@ pub fn open_srf_desc(
                 let cctx = CatalogCallCtx { env: &cx.se.env, session: &sess, io_config: &cx.se.io };
                 return sysfuncs::session_fns::open_table_at(&cctx, &args);
             }
+            if matches!(proc.name, "pgarbor_read_csv" | "pgarbor_read_jsonl") {
+                require_file_read_role(&*ex.cx, proc.name)?;
+                let path = eval_call::text_arg(&args, 0)?;
+                let rows = if proc.name == "pgarbor_read_csv" {
+                    pgarbor_types::contrib::file_scan::read_csv_file(path)?
+                } else {
+                    pgarbor_types::contrib::file_scan::read_jsonl_file(path)?
+                };
+                return Ok(values_iter(rows.into_iter().map(Datum::Jsonb).collect()));
+            }
             if sysfuncs::handles(proc) {
                 let cx: &ExecContext = &*ex.cx;
                 let sess = ExecSessionInfo::new(&cx.se, &*cx.txn);
@@ -162,6 +172,36 @@ pub fn open_srf_desc(
             proc.name
         ))),
     }
+}
+
+/// Scalar entry point for `pgarbor_file_schema(path text) -> jsonb` (OID 9926).
+pub(crate) fn call_file_schema(cx: &ExecContext, args: &[Datum]) -> Result<Datum> {
+    require_file_read_role(cx, "pgarbor_file_schema")?;
+    let path = eval_call::text_arg(args, 0)?;
+    Ok(Datum::Jsonb(pgarbor_types::contrib::file_scan::inspect_file_schema(path)?))
+}
+
+/// Host file-scan functions require superuser or membership in `pg_read_server_files`.
+fn require_file_read_role(cx: &ExecContext, fn_name: &str) -> Result<()> {
+    let env = &cx.se.env;
+    let snap = env.snapshot();
+    let me = env.current_user();
+    let graph = pgarbor_catalog::acl::RoleGraph::build(snap, env.database())?;
+    let allowed = graph.is_superuser(me)
+        || match snap.role_by_name("pg_read_server_files") {
+            Some(role) => graph.has_privs_of_role(me, role.oid)?,
+            None => false,
+        };
+    if allowed {
+        return Ok(());
+    }
+    Err(PgError::new(
+        SqlState::INSUFFICIENT_PRIVILEGE,
+        format!("permission denied for function {fn_name}"),
+    )
+    .with_detail(format!(
+        "Only superusers or roles with privileges of \"pg_read_server_files\" may execute {fn_name}."
+    )))
 }
 
 /// Lazy iterator over already materialized SRF output values.

@@ -269,9 +269,37 @@ const SQ8_COSINE: BuiltinProc = BuiltinProc {
     ..SQ8_L2
 };
 
+/// Zero-ETL file query functions: CSV/TSV reader, JSONL reader, and file/Parquet schema inspector.
+const READ_CSV: BuiltinProc = BuiltinProc {
+    oid: 9924,
+    name: "pgarbor_read_csv",
+    prosrc: "pgarbor_read_csv",
+    ret: 3802,
+    retset: true,
+    volatility: Volatility::Volatile,
+    nargs: 1,
+    arg_types: &[25],
+    arg_names: &["path"],
+    ..CURRENT_BRANCH
+};
+const READ_JSONL: BuiltinProc = BuiltinProc {
+    oid: 9925,
+    name: "pgarbor_read_jsonl",
+    prosrc: "pgarbor_read_jsonl",
+    ..READ_CSV
+};
+const FILE_SCHEMA: BuiltinProc = BuiltinProc {
+    oid: 9926,
+    name: "pgarbor_file_schema",
+    prosrc: "pgarbor_file_schema",
+    retset: false,
+    ..READ_CSV
+};
+
 pub const PGARBOR_PROCS: &[BuiltinProc] = &[
     TABLE_AT, TABLE_AT_SHAPED,
     CURRENT_BRANCH, BRANCHES, CREATE, CREATE_FROM, CREATE_AT, RENAME, DELETE, RESET, RESET_FROM, RESET_TO, SNAPSHOT,
     CREATE_BRANCH_AT, CREATE_BRANCH_AT_FROM, REWIND_BRANCH, REWIND_BRANCH_NAMED,
     BM25_2, BM25_7, RRF_PAIR, RRF_ARRAY, SQ8_QUANTIZE, SQ8_L2, SQ8_COSINE,
+    READ_CSV, READ_JSONL, FILE_SCHEMA,
 ];
