@@ -8,6 +8,8 @@
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static RELOAD: AtomicBool = AtomicBool::new(false);
+static RELOAD_ENABLED: AtomicBool = AtomicBool::new(false);
 static LAST_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
 pub const SIGHUP: i32 = 1;
@@ -22,6 +24,10 @@ unsafe extern "C" {
 
 #[cfg(unix)]
 extern "C" fn on_signal(sig: i32) {
+    if sig == SIGHUP && RELOAD_ENABLED.load(Ordering::SeqCst) {
+        RELOAD.store(true, Ordering::SeqCst);
+        return;
+    }
     LAST_SIGNAL.store(sig, Ordering::SeqCst);
     SHUTDOWN.store(true, Ordering::SeqCst);
 }
@@ -60,7 +66,26 @@ pub fn request_shutdown() {
 /// Clear the flag (tests).
 pub fn reset() {
     SHUTDOWN.store(false, Ordering::SeqCst);
+    RELOAD.store(false, Ordering::SeqCst);
     LAST_SIGNAL.store(0, Ordering::SeqCst);
+}
+
+/// Enable or disable treating `SIGHUP` as a live config reload request instead of shutdown.
+pub fn set_sighup_reload(enabled: bool) {
+    RELOAD_ENABLED.store(enabled, Ordering::SeqCst);
+    if !enabled {
+        RELOAD.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Atomically consume a pending `SIGHUP` reload request.
+pub fn take_reload_request() -> bool {
+    RELOAD.swap(false, Ordering::SeqCst)
+}
+
+/// Request a live config reload (tests / programmatic callers).
+pub fn request_reload() {
+    RELOAD.store(true, Ordering::SeqCst);
 }
 
 /// Holds signal handlers for as long as it lives (see [`guard`]) and then puts back the ones it
@@ -171,5 +196,21 @@ mod tests {
         assert!(!send_signal(0, 0));
         assert!(!send_signal((i32::MAX as u32) + 1, 0));
         assert!(!send_signal(u32::MAX, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sighup_reload_flag_routes_sighup_without_shutdown() {
+        reset();
+        set_sighup_reload(true);
+        on_signal(SIGHUP);
+        assert!(take_reload_request(), "SIGHUP should set reload flag when enabled");
+        assert!(!take_reload_request(), "reload flag should be consumed atomically");
+        assert!(!shutdown_requested(), "SIGHUP must not trigger shutdown while reload is enabled");
+
+        set_sighup_reload(false);
+        on_signal(SIGHUP);
+        assert!(shutdown_requested(), "SIGHUP should trigger shutdown when reload is disabled");
+        reset();
     }
 }

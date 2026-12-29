@@ -1,17 +1,20 @@
-//! Replication identity, lineage history, and commit-history metadata stored in the container
-//! directory tree under forward-compatible `M*` keys.
-use std::ops::Bound;
+//! Replication identity and lineage metadata stored in the container directory tree under
+//! forward-compatible `M*` keys, with commit history stored in the canonical `H` namespace so
+//! `BranchRootResolver` traces and remaps roots across `compact()` and `reclaim_punch()`.
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pgarbor::Database;
-use pgarbor_branches::BranchRecord;
-use pgarbor_common::{KvRead, KvWrite, PgError, Result, SqlState};
+use pgarbor_branches::history::{HistoryEntry as BranchHistoryEntry, HISTORY_PREFIX};
+use pgarbor_branches::record::DatabaseRoot;
+use pgarbor_branches::{directory, BranchRecord};
+use pgarbor_common::{BranchId, CommitSeq, KvRead, KvWrite, PageId, PgError, Result, SqlState};
+use pgarbor_storage::format::consts::FEATURE_HISTORY_RECLAIM;
 
 use crate::protocol::{read_arr, read_i64_be, read_u32_le, read_u64_le, read_u8, HelloMsg};
 use crate::{
     hex16, HistoryEntry, ReplicationIdentity, WriterHistoryEntry, MAX_WRITER_HISTORY,
-    META_HISTORY_PREFIX, META_PAGE_GENERATION, META_STANDBY_MODE, META_WRITER_EPOCH,
-    META_WRITER_HISTORY, META_WRITER_ID, REPL_PROTOCOL_VERSION,
+    META_PAGE_GENERATION, META_STANDBY_MODE, META_WRITER_EPOCH, META_WRITER_HISTORY,
+    META_WRITER_ID, REPL_PROTOCOL_VERSION,
 };
 
 pub(crate) fn diverged_err(msg: impl Into<String>) -> PgError {
@@ -111,11 +114,52 @@ pub(crate) fn decode_history_entry(bytes: &[u8]) -> Result<HistoryEntry> {
     Ok(HistoryEntry { branch_id, commit_seq, unix_us, data_root, directory_root, extra_databases })
 }
 
-pub(crate) fn history_key(commit_seq: u64) -> Vec<u8> {
-    let mut k = Vec::with_capacity(META_HISTORY_PREFIX.len() + 8);
-    k.extend_from_slice(META_HISTORY_PREFIX);
-    k.extend_from_slice(&commit_seq.to_be_bytes());
-    k
+pub(crate) fn to_canonical_history(e: &HistoryEntry) -> Result<BranchHistoryEntry> {
+    let mut extra_databases: Vec<DatabaseRoot> = e
+        .extra_databases
+        .iter()
+        .map(|&(db_oid, root)| DatabaseRoot { db_oid, root: PageId(root) })
+        .collect();
+    extra_databases.sort_by_key(|d| d.db_oid);
+    let canonical = BranchHistoryEntry {
+        branch: BranchId(e.branch_id),
+        commit_seq: CommitSeq(e.commit_seq),
+        time_us: u64::try_from(e.unix_us).unwrap_or(0),
+        data_root: PageId(e.data_root),
+        extra_databases,
+    };
+    if let Err(msg) = canonical.validate() {
+        return Err(PgError::corruption(format!("invalid replication history entry: {msg}")));
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn from_canonical_history(e: &BranchHistoryEntry) -> HistoryEntry {
+    HistoryEntry {
+        branch_id: e.branch.0,
+        commit_seq: e.commit_seq.0,
+        unix_us: i64::try_from(e.time_us).unwrap_or(i64::MAX),
+        data_root: e.data_root.0,
+        // Canonical `H` entries live inside the directory tree and intentionally do not pin
+        // `directory_root` (avoids self-referential GC cycles).
+        directory_root: 0,
+        extra_databases: e.extra_databases.iter().map(|d| (d.db_oid, d.root.0)).collect(),
+    }
+}
+
+/// Import missing replication history entries into the canonical `H` namespace.
+pub(crate) fn import_canonical_history(dir: &mut dyn KvWrite, entries: &[HistoryEntry]) -> Result<usize> {
+    let mut imported = 0usize;
+    for h in entries {
+        let branch_id = BranchId(h.branch_id);
+        let commit_seq = CommitSeq(h.commit_seq);
+        if directory::load_history_entry(&*dir, &branch_id, commit_seq)?.is_none() {
+            let canonical = to_canonical_history(h)?;
+            directory::store_history_entry(dir, &canonical)?;
+            imported += 1;
+        }
+    }
+    Ok(imported)
 }
 
 pub(crate) fn read_identity_from_kv(
@@ -262,7 +306,8 @@ pub fn bump_page_generation(db: &Database) -> Result<u64> {
     Ok(next)
 }
 
-/// Record a commit-level history entry in the directory tree under `Mrepl_h:<seq BE>`.
+/// Record a commit-level history entry in the canonical `H<branch_id><commit_seq BE>` index so
+/// `BranchRootResolver` traces and remaps its roots across `compact()` and `reclaim_punch()`.
 pub fn record_history_entry(db: &Database, entry: &HistoryEntry) -> Result<()> {
     let container = db.engine().container();
     if container.is_read_only() {
@@ -271,10 +316,12 @@ pub fn record_history_entry(db: &Database, entry: &HistoryEntry) -> Result<()> {
             "cannot record replication history on a read-only database",
         ));
     }
+    let canonical = to_canonical_history(entry)?;
     let mut w = container.begin_write()?;
+    w.require_feature(FEATURE_HISTORY_RECLAIM);
     let dir_root = w.directory_root();
     let mut t = w.tree(dir_root);
-    t.put(&history_key(entry.commit_seq), &encode_history_entry(entry))?;
+    directory::store_history_entry(&mut t, &canonical)?;
     let new_dir = t.root();
     w.set_directory_root(new_dir);
     w.commit()?;
@@ -282,19 +329,15 @@ pub fn record_history_entry(db: &Database, entry: &HistoryEntry) -> Result<()> {
 }
 
 pub(crate) fn read_history_entries_after(dir: &dyn KvRead, after_seq: u64, up_to_seq: u64) -> Result<Vec<HistoryEntry>> {
-    let start = history_key(after_seq.saturating_add(1));
     let mut out = Vec::new();
-    for item in dir.scan(Bound::Included(start.as_slice()), Bound::Unbounded)? {
+    for item in dir.scan_prefix(&[HISTORY_PREFIX])? {
         let (key, val) = item?;
-        if !key.starts_with(META_HISTORY_PREFIX) {
-            break;
+        let entry = BranchHistoryEntry::decode_key_value(&key, &val)?;
+        if entry.commit_seq.0 > after_seq && entry.commit_seq.0 <= up_to_seq {
+            out.push(from_canonical_history(&entry));
         }
-        let entry = decode_history_entry(&val)?;
-        if entry.commit_seq > up_to_seq {
-            break;
-        }
-        out.push(entry);
     }
+    out.sort_unstable_by_key(|e| (e.commit_seq, e.branch_id));
     Ok(out)
 }
 

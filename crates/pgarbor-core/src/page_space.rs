@@ -362,6 +362,24 @@ mod tests {
     }
 
     #[test]
+    fn prune_reclaims_older_versions_while_retaining_recent_versions() {
+        let mut space = PageSpace::default();
+        space.left(0, 0, 227, false);
+        // Successive heap-only updates on the same page ended at xids 10, 15, and 20.
+        space.ended(slot_at(0, 4), 10, true);
+        space.ended(slot_at(0, 5), 15, true);
+        space.ended(slot_at(0, 6), 20, true);
+        // With an open snapshot at xid 16, only versions ended before 16 are reclaimed.
+        assert_eq!(space.prune(0, 16, 32), [4, 5]);
+        assert_eq!(space.take_on(0, 32, 32), Some(slot_at(0, 4)));
+        assert_eq!(space.take_on(0, 32, 32), Some(slot_at(0, 5)));
+        // Offset 6 remains reserved until the snapshot advances past xid 20.
+        assert_eq!(space.take_on(0, 32, 32), None);
+        assert_eq!(space.prune(0, 21, 32), [6]);
+        assert_eq!(space.take_on(0, 32, 32), Some(slot_at(0, 6)));
+    }
+
+    #[test]
     fn a_stored_list_of_an_older_file_leaves_out_the_slots_filled_since() -> Result<()> {
         let mut kv = MemKv::default();
         kv.put(&positions_key(16384), &encode_free_slots(&[2..4, 9..10]))?;

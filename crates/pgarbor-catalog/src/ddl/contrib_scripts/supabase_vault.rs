@@ -70,7 +70,7 @@ pub(crate) static SQL: &[&str] = &[
     )",
     "REVOKE ALL ON TABLE vault._config FROM PUBLIC",
     "INSERT INTO vault._config (id, key_seed)
-     VALUES (1, pg_vault_generate_key())
+     VALUES (1, @extschema@.pg_vault_generate_key())
      ON CONFLICT (id) DO NOTHING",
     "CREATE TABLE IF NOT EXISTS vault.secrets (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -90,10 +90,10 @@ pub(crate) static SQL: &[&str] = &[
          s.name,
          s.description,
          s.secret,
-         pg_vault_decrypt_b64(
+         @extschema@.pg_vault_decrypt_b64(
              s.secret,
              s.key_id,
-             pg_vault_master_key((SELECT c.key_seed FROM vault._config c WHERE c.id = 1))
+             @extschema@.pg_vault_master_key((SELECT c.key_seed FROM vault._config c WHERE c.id = 1))
          ) AS decrypted_secret,
          s.key_id,
          s.nonce,
@@ -113,10 +113,10 @@ pub(crate) static SQL: &[&str] = &[
         SELECT
             new_name,
             COALESCE(new_description, ''),
-            pg_vault_encrypt_b64(
+            @extschema@.pg_vault_encrypt_b64(
                 new_secret,
                 kid.id,
-                pg_vault_master_key((SELECT c.key_seed FROM vault._config c WHERE c.id = 1))
+                @extschema@.pg_vault_master_key((SELECT c.key_seed FROM vault._config c WHERE c.id = 1))
             ),
             kid.id
         FROM kid
@@ -135,10 +135,10 @@ pub(crate) static SQL: &[&str] = &[
         SET
             secret = CASE
                 WHEN new_secret IS NULL THEN s.secret
-                ELSE pg_vault_encrypt_b64(
+                ELSE @extschema@.pg_vault_encrypt_b64(
                     new_secret,
                     s.key_id,
-                    pg_vault_master_key((SELECT c.key_seed FROM vault._config c WHERE c.id = 1))
+                    @extschema@.pg_vault_master_key((SELECT c.key_seed FROM vault._config c WHERE c.id = 1))
                 )
             END,
             name = COALESCE(new_name, s.name),

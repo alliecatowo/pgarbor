@@ -38,6 +38,9 @@ pub struct IoCounts {
     /// Parallel workers Gather nodes requested and started (PG `pg_stat_database`).
     pub parallel_workers_to_launch: u64,
     pub parallel_workers_launched: u64,
+    /// Temporary spill files closed and bytes written (PG `pg_stat_database`).
+    pub temp_files: u64,
+    pub temp_bytes: u64,
     /// Time spent reading pages from the file and writing them to it.
     pub read_ns: u64,
     pub write_ns: u64,
@@ -72,6 +75,8 @@ macro_rules! each_count {
             deadlocks: $a.deadlocks.$op($b.deadlocks),
             parallel_workers_to_launch: $a.parallel_workers_to_launch.$op($b.parallel_workers_to_launch),
             parallel_workers_launched: $a.parallel_workers_launched.$op($b.parallel_workers_launched),
+            temp_files: $a.temp_files.$op($b.temp_files),
+            temp_bytes: $a.temp_bytes.$op($b.temp_bytes),
             read_ns: $a.read_ns.$op($b.read_ns),
             write_ns: $a.write_ns.$op($b.write_ns),
             active_us: $a.active_us.$op($b.active_us),

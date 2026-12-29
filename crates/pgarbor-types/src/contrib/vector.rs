@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use pgarbor_common::{PgError, Result, SqlState};
 
-use super::{arg, array, array_of, boolean, comparison, int4, scalar, text, Output};
+use super::{arg, array, array_of, comparison, int4, scalar, text, Output};
 use crate::array::Array;
 use crate::datum::{BitString, Datum};
 use crate::numeric::Numeric;
@@ -1857,9 +1857,10 @@ fn subvector_slice(data: &[f32], start_1: i32, count: i32, ty: &str) -> Result<V
     if count < 1 {
         return Err(syntax_err(format!("{ty} must have at least 1 dimension")));
     }
-    let len = data.len() as i32;
-    let start = if start_1 < 1 { 1 } else { start_1 };
-    let end_excl = start.saturating_add(count).min(len.saturating_add(1));
+    let len = data.len() as i64;
+    let start_i = i64::from(start_1);
+    let end_excl = (start_i + i64::from(count)).min(len + 1);
+    let start = start_i.max(1);
     if start > len || start >= end_excl {
         return Err(data_err(format!("{ty} must have at least 1 dimension")));
     }
@@ -2276,9 +2277,6 @@ pub fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
             let b = opt_bm25_float(args, 5, DEFAULT_BM25_B, "b")?;
             scalar(Datum::Float8(bm25_score(doc, query, doc_len, avg_doc_len, k1, b)?))
         }
-
-        // Convenience unused helper guard
-        "vector_has_eq" => boolean(true),
 
         _ => Ok(None),
     }

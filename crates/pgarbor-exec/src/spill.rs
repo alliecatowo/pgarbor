@@ -1,20 +1,26 @@
-//! Temporary-file run and batch storage for external merge sorts and spilled hash aggregations.
+//! Temporary-file run and batch storage for external merge sorts, spilled hash aggregations,
+//! grace hash joins, and spilled window partitions.
 //!
 //! PG references: `src/backend/utils/sort/tuplesort.c`, `src/backend/utils/sort/logtape.c`,
-//! `src/backend/executor/nodeAgg.c`.
+//! `src/backend/executor/nodeAgg.c`, `src/backend/storage/file/fd.c`.
 //!
-//! On non-wasm32 targets each run or batch uses an unnamed OS temporary file via
-//! `tempfile::tempfile()`, which is unlinked on creation (Unix) or delete-on-close (Windows),
-//! guaranteeing strict cleanup when dropped — including on errors or early returns.
+//! On non-wasm32 targets each operator's runs or batches are multiplexed into a single unnamed OS
+//! temporary file (`ArenaFile`) via `tempfile::tempfile()` using 8 KiB blocks and a freelist.
+//! This caps open OS file descriptors at 1 per spilling operator (preventing `EMFILE` when hundreds
+//! of runs or up to 1,024 partitions exist simultaneously) while guaranteeing strict cleanup on
+//! drop — including on errors, early returns, or process termination.
 //! On `wasm32`, storage falls back cleanly to an in-memory `Cursor<Vec<u8>>`.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::physical::PAGE_SIZE;
 use pgarbor_types::{tuple, Datum};
 
+use crate::context::{EngineServices, ExecContext};
+use crate::memory_model::bytes as parse_mem_bytes;
 use crate::runtime::Row;
 
 /// Minimum and maximum merge fan-in (PG `tuplesort.c`: `MINORDER`, `MAXORDER`).
@@ -48,11 +54,98 @@ pub(crate) struct HashSpillStats {
     pub(crate) spilled: bool,
 }
 
-/// Shared disk-usage counter for all temporary runs/batches belonging to one operator
-/// (models PG `LogicalTapeSetBlocks`).
-#[derive(Clone, Debug, Default)]
+/// Block size for the per-operator multiplexed spill arena (matches PG `BLCKSZ`).
+#[cfg(not(target_arch = "wasm32"))]
+const ARENA_BLOCK_SIZE: usize = PAGE_SIZE;
+
+/// PG `ERRCODE_CONFIGURATION_LIMIT_EXCEEDED` (53400), raised when `temp_file_limit` is exceeded.
+const CONFIGURATION_LIMIT_EXCEEDED: SqlState = SqlState(*b"53400");
+
+static NEXT_TEMP_FILE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Total live temporary file bytes across all active spill operators on the current thread.
+    static ACTIVE_TEMP_BYTES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Parse a kB-unit GUC such as `temp_file_limit` or `log_temp_files`.
+/// Returns `None` when disabled/unlimited (`-1` or negative).
+fn parse_kb_guc(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+    if trimmed == "0" {
+        return Some(0);
+    }
+    parse_mem_bytes(trimmed).and_then(|b| u64::try_from(b).ok())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) struct ArenaFile {
+    file: std::fs::File,
+    next_block: u64,
+    free_blocks: Vec<u64>,
+    active_stores: usize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl ArenaFile {
+    fn open() -> std::io::Result<Self> {
+        Ok(Self { file: tempfile::tempfile()?, next_block: 0, free_blocks: Vec::new(), active_stores: 0 })
+    }
+
+    fn alloc_block(&mut self) -> std::io::Result<u64> {
+        if let Some(blk) = self.free_blocks.pop() {
+            return Ok(blk);
+        }
+        let blk = self.next_block;
+        self.next_block = self
+            .next_block
+            .checked_add(1)
+            .ok_or_else(|| std::io::Error::other("spill arena block limit reached"))?;
+        Ok(blk)
+    }
+}
+
+/// Shared disk-usage counter, policy (`temp_file_limit`, `log_temp_files`), and single-FD block
+/// arena for all temporary runs/batches belonging to one operator (models PG `LogicalTapeSetBlocks`).
+#[derive(Clone, Default)]
 pub(crate) struct SpillDiskUsage {
-    inner: Rc<Cell<DiskCounters>>,
+    inner: Rc<SpillDiskInner>,
+}
+
+impl std::fmt::Debug for SpillDiskUsage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpillDiskUsage")
+            .field("counters", &self.inner.counters.get())
+            .field("limit_bytes", &self.inner.limit_bytes.get())
+            .field("log_threshold_bytes", &self.inner.log_threshold_bytes.get())
+            .finish()
+    }
+}
+
+#[derive(Default)]
+struct SpillDiskInner {
+    counters: Cell<DiskCounters>,
+    limit_bytes: Cell<Option<u64>>,
+    log_threshold_bytes: Cell<Option<u64>>,
+    log_sink: RefCell<Option<Rc<dyn Fn(&str)>>>,
+    log_queue: RefCell<Vec<String>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    arena: RefCell<Option<ArenaFile>>,
+}
+
+impl Drop for SpillDiskInner {
+    fn drop(&mut self) {
+        let pending = self.log_queue.get_mut();
+        if !pending.is_empty() {
+            let mut err = std::io::stderr();
+            for msg in pending.drain(..) {
+                let _ = writeln!(err, "{msg}");
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -68,42 +161,133 @@ impl SpillDiskUsage {
         Self::default()
     }
 
+    pub(crate) fn from_context(cx: &ExecContext) -> Self {
+        let usage = Self::new();
+        usage.configure_from_context(cx);
+        usage
+    }
+
+    pub(crate) fn configure_from_context(&self, cx: &ExecContext) {
+        let limit = cx.se.guc.get("temp_file_limit").and_then(|v| parse_kb_guc(&v));
+        let log_thresh = cx.se.guc.get("log_temp_files").and_then(|v| parse_kb_guc(&v));
+        self.inner.limit_bytes.set(limit);
+        self.inner.log_threshold_bytes.set(log_thresh);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_policy(
+        limit_bytes: Option<u64>,
+        log_threshold_bytes: Option<u64>,
+        sink: Rc<dyn Fn(&str)>,
+    ) -> Self {
+        let usage = Self::new();
+        usage.inner.limit_bytes.set(limit_bytes);
+        usage.inner.log_threshold_bytes.set(log_threshold_bytes);
+        *usage.inner.log_sink.borrow_mut() = Some(sink);
+        usage
+    }
+
+    /// Flush any pending `log_temp_files` messages to the server log sink.
+    pub(crate) fn flush_logs(&self, services: &dyn EngineServices) {
+        let msgs: Vec<String> = {
+            let mut q = self.inner.log_queue.borrow_mut();
+            if q.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *q)
+        };
+        for msg in msgs {
+            services.server_log(&msg);
+        }
+    }
+
+    /// Enforce `temp_file_limit` before writing `bytes` to temporary storage.
+    pub(crate) fn reserve(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 || !SpillStore::is_disk() {
+            return Ok(());
+        }
+        if let Some(limit_bytes) = self.inner.limit_bytes.get() {
+            let active = ACTIVE_TEMP_BYTES.with(Cell::get);
+            if active.saturating_add(bytes) > limit_bytes {
+                let limit_kb = limit_bytes / 1024;
+                return Err(PgError::new(
+                    CONFIGURATION_LIMIT_EXCEEDED,
+                    format!("temporary file size exceeds temp_file_limit ({limit_kb}kB)"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn add(&self, bytes: u64) {
-        let mut c = self.inner.get();
+        let mut c = self.inner.counters.get();
         c.current_bytes = c.current_bytes.saturating_add(bytes);
         if c.current_bytes > c.peak_bytes {
             c.peak_bytes = c.current_bytes;
         }
         if SpillStore::is_disk() && bytes > 0 {
             c.used_disk = true;
+            ACTIVE_TEMP_BYTES.with(|a| a.set(a.get().saturating_add(bytes)));
         }
-        self.inner.set(c);
+        self.inner.counters.set(c);
     }
 
-    pub(crate) fn sub(&self, bytes: u64) {
-        let mut c = self.inner.get();
+    /// Release a closed logical temp file's bytes, update `pg_stat_database` counters,
+    /// and emit a `log_temp_files` message when the file size meets the configured threshold.
+    fn release(&self, file_id: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let mut c = self.inner.counters.get();
         c.current_bytes = c.current_bytes.saturating_sub(bytes);
-        self.inner.set(c);
+        self.inner.counters.set(c);
+        if SpillStore::is_disk() {
+            ACTIVE_TEMP_BYTES.with(|a| a.set(a.get().saturating_sub(bytes)));
+            pgarbor_common::iocounts::note(|io| {
+                io.temp_files = io.temp_files.saturating_add(1);
+                io.temp_bytes = io.temp_bytes.saturating_add(bytes);
+            });
+            if let Some(threshold) = self.inner.log_threshold_bytes.get()
+                && bytes >= threshold
+            {
+                let msg = format!("LOG:  temporary file: path \"pg_temp/spill-{file_id}\", size {bytes}");
+                if let Some(sink) = self.inner.log_sink.borrow().as_ref() {
+                    sink(&msg);
+                } else {
+                    self.inner.log_queue.borrow_mut().push(msg);
+                }
+            }
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn current_bytes(&self) -> u64 {
-        self.inner.get().current_bytes
+        self.inner.counters.get().current_bytes
     }
 
     #[cfg(test)]
     pub(crate) fn peak_bytes(&self) -> u64 {
-        self.inner.get().peak_bytes
+        self.inner.counters.get().peak_bytes
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn arena(&self) -> &RefCell<Option<ArenaFile>> {
+        &self.inner.arena
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn arena_open(&self) -> bool {
+        self.inner.arena.borrow().is_some()
     }
 
     pub(crate) fn used_disk(&self) -> bool {
-        self.inner.get().used_disk
+        self.inner.counters.get().used_disk
     }
 
     /// Peak disk usage rounded up to `PAGE_SIZE` (8 KiB) blocks, matching PG
     /// `LogicalTapeSetBlocks(tapeset) * (BLCKSZ / 1024)`.
     pub(crate) fn peak_block_kilobytes(&self) -> u64 {
-        let peak = self.inner.get().peak_bytes;
+        let peak = self.inner.counters.get().peak_bytes;
         if peak == 0 {
             0
         } else {
@@ -113,53 +297,9 @@ impl SpillDiskUsage {
     }
 }
 
-/// Platform-gated backing store: unnamed OS temp file on native targets, in-memory cursor on wasm32.
-struct SpillStore {
-    #[cfg(not(target_arch = "wasm32"))]
-    inner: std::fs::File,
-    #[cfg(target_arch = "wasm32")]
-    inner: std::io::Cursor<Vec<u8>>,
-}
-
-impl SpillStore {
-    fn create() -> Result<Self> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let file = tempfile::tempfile().map_err(spool_error)?;
-            Ok(Self { inner: file })
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-            Ok(Self { inner: std::io::Cursor::new(Vec::new()) })
-        }
-    }
-
-    const fn is_disk() -> bool {
-        cfg!(not(target_arch = "wasm32"))
-    }
-}
-
-impl Read for SpillStore {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.inner.read(buf)
-    }
-}
-
-impl Write for SpillStore {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.inner.write(buf)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
-impl Seek for SpillStore {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        self.inner.seek(pos)
-    }
-}
+#[path = "spill_arena.rs"]
+mod spill_arena;
+use spill_arena::SpillStore;
 
 fn spool_error(e: std::io::Error) -> PgError {
     PgError::io("could not use temporary file", &e)
@@ -298,6 +438,7 @@ fn estimate_datum_bytes(d: &Datum) -> usize {
 pub(crate) struct SpillRunWriter {
     writer: Option<BufWriter<SpillStore>>,
     disk: SpillDiskUsage,
+    file_id: u64,
     #[cfg(test)]
     rows: u64,
     bytes: u64,
@@ -306,10 +447,11 @@ pub(crate) struct SpillRunWriter {
 
 impl SpillRunWriter {
     pub(crate) fn create(disk: SpillDiskUsage, random_access: bool) -> Result<Self> {
-        let store = SpillStore::create()?;
+        let store = SpillStore::create(&disk)?;
         Ok(Self {
             writer: Some(BufWriter::with_capacity(IO_BUF_CAPACITY, store)),
             disk,
+            file_id: NEXT_TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed),
             #[cfg(test)]
             rows: 0,
             bytes: 0,
@@ -320,14 +462,14 @@ impl SpillRunWriter {
     pub(crate) fn push(&mut self, row: &[Datum]) -> Result<usize> {
         let encoded = tuple::encode_row(row)?;
         let len = encode_len(&encoded)?;
+        let written = 4usize + encoded.len() + if self.random_access { 4 } else { 0 };
+        self.disk.reserve(written as u64)?;
         let len_bytes = len.to_le_bytes();
         let w = self.writer.as_mut().ok_or_else(|| PgError::internal("spill run writer already finished"))?;
         w.write_all(&len_bytes).map_err(spool_error)?;
         w.write_all(&encoded).map_err(spool_error)?;
-        let mut written = 4usize + encoded.len();
         if self.random_access {
             w.write_all(&len_bytes).map_err(spool_error)?;
-            written += 4;
         }
         #[cfg(test)]
         {
@@ -345,6 +487,7 @@ impl SpillRunWriter {
         let mut store = w.into_inner().map_err(|e| spool_error(e.into_error()))?;
         store.seek(SeekFrom::Start(0)).map_err(spool_error)?;
         let bytes = self.bytes;
+        let file_id = self.file_id;
         #[cfg(test)]
         let rows = self.rows;
         let random_access = self.random_access;
@@ -354,6 +497,7 @@ impl SpillRunWriter {
         Ok(SpillRunReader {
             reader: BufReader::with_capacity(IO_BUF_CAPACITY, store),
             disk,
+            file_id,
             #[cfg(test)]
             rows,
             bytes,
@@ -367,17 +511,18 @@ impl SpillRunWriter {
 impl Drop for SpillRunWriter {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.disk.sub(self.bytes);
+            self.disk.release(self.file_id, self.bytes);
             self.bytes = 0;
         }
     }
 }
 
 /// Sequential (and optionally bidirectional) reader over a single sorted spill run.
-/// Deletes its underlying temporary file strictly on `Drop`.
+/// Deletes its underlying temporary storage strictly on `Drop`.
 pub(crate) struct SpillRunReader {
     reader: BufReader<SpillStore>,
     disk: SpillDiskUsage,
+    file_id: u64,
     #[cfg(test)]
     rows: u64,
     bytes: u64,
@@ -457,7 +602,7 @@ impl SpillRunReader {
 impl Drop for SpillRunReader {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.disk.sub(self.bytes);
+            self.disk.release(self.file_id, self.bytes);
             self.bytes = 0;
         }
     }
@@ -469,16 +614,18 @@ impl Drop for SpillRunReader {
 pub(crate) struct SpillBatchWriter {
     writer: Option<BufWriter<SpillStore>>,
     disk: SpillDiskUsage,
+    file_id: u64,
     tuples: u64,
     bytes: u64,
 }
 
 impl SpillBatchWriter {
     pub(crate) fn create(disk: SpillDiskUsage) -> Result<Self> {
-        let store = SpillStore::create()?;
+        let store = SpillStore::create(&disk)?;
         Ok(Self {
             writer: Some(BufWriter::with_capacity(IO_BUF_CAPACITY, store)),
             disk,
+            file_id: NEXT_TEMP_FILE_ID.fetch_add(1, Ordering::Relaxed),
             tuples: 0,
             bytes: 0,
         })
@@ -492,11 +639,12 @@ impl SpillBatchWriter {
     pub(crate) fn push(&mut self, hash: u32, row: &[Datum]) -> Result<usize> {
         let encoded = tuple::encode_row(row)?;
         let len = encode_len(&encoded)?;
+        let written = 8usize + encoded.len();
+        self.disk.reserve(written as u64)?;
         let w = self.writer.as_mut().ok_or_else(|| PgError::internal("spill batch writer already finished"))?;
         w.write_all(&hash.to_le_bytes()).map_err(spool_error)?;
         w.write_all(&len.to_le_bytes()).map_err(spool_error)?;
         w.write_all(&encoded).map_err(spool_error)?;
-        let written = 8usize + encoded.len();
         self.tuples += 1;
         self.bytes += written as u64;
         self.disk.add(written as u64);
@@ -509,6 +657,7 @@ impl SpillBatchWriter {
         let mut store = w.into_inner().map_err(|e| spool_error(e.into_error()))?;
         store.seek(SeekFrom::Start(0)).map_err(spool_error)?;
         let bytes = self.bytes;
+        let file_id = self.file_id;
         let tuples = self.tuples;
         let disk = self.disk.clone();
         // Transfer byte ownership to SpillBatchReader so Drop does not double-subtract.
@@ -516,6 +665,7 @@ impl SpillBatchWriter {
         Ok(SpillBatchReader {
             reader: BufReader::with_capacity(IO_BUF_CAPACITY, store),
             disk,
+            file_id,
             tuples,
             bytes,
             read: 0,
@@ -527,17 +677,18 @@ impl SpillBatchWriter {
 impl Drop for SpillBatchWriter {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.disk.sub(self.bytes);
+            self.disk.release(self.file_id, self.bytes);
             self.bytes = 0;
         }
     }
 }
 
 /// Sequential reader over a spilled HashAgg partition batch (PG `hashagg_batch_read`).
-/// Deletes its underlying temporary file strictly on `Drop`.
+/// Deletes its underlying temporary storage strictly on `Drop`.
 pub(crate) struct SpillBatchReader {
     reader: BufReader<SpillStore>,
     disk: SpillDiskUsage,
+    file_id: u64,
     tuples: u64,
     bytes: u64,
     read: u64,
@@ -563,102 +714,12 @@ impl SpillBatchReader {
 impl Drop for SpillBatchReader {
     fn drop(&mut self) {
         if self.bytes > 0 {
-            self.disk.sub(self.bytes);
+            self.disk.release(self.file_id, self.bytes);
             self.bytes = 0;
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn run_writer_reader_roundtrip_and_drop_cleanup() {
-        let disk = SpillDiskUsage::new();
-        let mut w = SpillRunWriter::create(disk.clone(), false).expect("create run");
-        let rows = vec![
-            vec![Datum::Int4(1), Datum::Text("alpha".to_string())],
-            vec![Datum::Null, Datum::Int8(42)],
-            vec![Datum::Int4(3), Datum::Text("gamma".to_string())],
-        ];
-        for r in &rows {
-            w.push(r).expect("push");
-        }
-        assert!(disk.current_bytes() > 0);
-        let peak = disk.peak_bytes();
-        assert_eq!(peak, disk.current_bytes());
-
-        let mut reader = w.finish().expect("finish");
-        assert_eq!(reader.rows(), 3);
-        let mut out = Vec::new();
-        while let Some(r) = reader.next().expect("next") {
-            out.push(r);
-        }
-        assert_eq!(out, rows);
-        reader.rewind().expect("rewind");
-        assert_eq!(reader.next().expect("first after rewind"), Some(rows[0].clone()));
-
-        drop(reader);
-        assert_eq!(disk.current_bytes(), 0);
-        assert_eq!(disk.peak_bytes(), peak);
-    }
-
-    #[test]
-    fn run_random_access_backward_roundtrip() {
-        let disk = SpillDiskUsage::new();
-        let mut w = SpillRunWriter::create(disk.clone(), true).expect("create random run");
-        let rows = vec![
-            vec![Datum::Int4(10)],
-            vec![Datum::Int4(20), Datum::Text("middle".to_string())],
-            vec![Datum::Int4(30)],
-        ];
-        for r in &rows {
-            w.push(r).expect("push");
-        }
-        let mut reader = w.finish().expect("finish");
-        assert_eq!(reader.next().expect("0"), Some(rows[0].clone()));
-        assert_eq!(reader.next().expect("1"), Some(rows[1].clone()));
-        assert_eq!(reader.next().expect("2"), Some(rows[2].clone()));
-        assert_eq!(reader.next().expect("eof"), None);
-        assert_eq!(reader.prev().expect("p2"), Some(rows[2].clone()));
-        assert_eq!(reader.prev().expect("p1"), Some(rows[1].clone()));
-        assert_eq!(reader.prev().expect("p0"), Some(rows[0].clone()));
-        assert_eq!(reader.prev().expect("bof"), None);
-        drop(reader);
-        assert_eq!(disk.current_bytes(), 0);
-    }
-
-    #[test]
-    fn batch_writer_reader_roundtrip_and_drop_cleanup() {
-        let disk = SpillDiskUsage::new();
-        let mut w = SpillBatchWriter::create(disk.clone()).expect("create batch");
-        w.push(0x1234_5678, &[Datum::Int4(1), Datum::Text("a".to_string())]).expect("p1");
-        w.push(0xdead_beef, &[Datum::Int4(2), Datum::Null]).expect("p2");
-        assert_eq!(w.tuples(), 2);
-        let peak = disk.peak_bytes();
-        assert!(peak > 0);
-        let mut r = w.finish().expect("finish");
-        assert_eq!(
-            r.next().expect("n1"),
-            Some((0x1234_5678, vec![Datum::Int4(1), Datum::Text("a".to_string())]))
-        );
-        assert_eq!(r.next().expect("n2"), Some((0xdead_beef, vec![Datum::Int4(2), Datum::Null])));
-        assert_eq!(r.next().expect("eof"), None);
-        drop(r);
-        assert_eq!(disk.current_bytes(), 0);
-        assert_eq!(disk.peak_bytes(), peak);
-    }
-
-    #[test]
-    fn merge_order_and_hash_partitions_match_pg_bounds() {
-        assert_eq!(tuplesort_merge_order(64 << 10), MIN_MERGE_ORDER);
-        assert_eq!(tuplesort_merge_order(4 << 20), 15);
-        assert_eq!(tuplesort_merge_order(1 << 30), MAX_MERGE_ORDER);
-
-        let (parts, bits) = hash_choose_num_partitions(25000.0, 48.0, 0, 128 << 10);
-        assert_eq!(parts, 4);
-        assert_eq!(bits, 2);
-        assert_eq!(hash_agg_mem_limit(128 << 10, 4), (128 << 10) * 3 / 4);
-    }
-}
+#[path = "spill_tests.rs"]
+mod tests;

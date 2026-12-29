@@ -538,4 +538,35 @@ mod tests {
         assert_eq!(run(&[3, 2, 1]), 1);
         assert_eq!(run(&[3, 3]), 1);
     }
+
+    #[test]
+    fn older_version_slots_are_reclaimed_while_newer_and_root_stay_reserved() {
+        // Row A: slot 2 ended by xid 7 (< 10), slot 3 (root of live heap-only version at slot 4) ended by xid 11 (>= 10).
+        // Row B: slot 5 live (root 5).
+        // Row C: slot 6 ended by xid 8 (< 10), slot 7 ended by xid 12 (>= 10).
+        let at = |slot, root| RowHeader { root, ..RowHeader::new(9, 0, slot) };
+        let mut used = UsedSlots {
+            bytes: BTreeMap::new(),
+            end: 8,
+            runs: Vec::new(),
+            free: Vec::new(),
+            vacated: vec![(2, 7), (3, 11), (6, 8), (7, 12)],
+            seen: (0, 0),
+        };
+        used.add(&at(4, 3), 32);
+        used.add(&at(5, 5), 32);
+        let keep_dead_copy = UsedSlots {
+            bytes: used.bytes.clone(),
+            end: used.end,
+            runs: used.runs.clone(),
+            free: used.free.clone(),
+            vacated: used.vacated.clone(),
+            seen: used.seen,
+        };
+        // Slots 1 (unreferenced old slot), 2 (xid 7), and 6 (xid 8) are reclaimed;
+        // slots 3 (root of live HOT slot 4 & xid 11), 4 (live), 5 (live), and 7 (xid 12) remain reserved.
+        assert_eq!(used.free(false, 10).runs, [1..3, 6..7]);
+        // When dead pointers must be kept (keep_dead = true), no previously occupied slot is reclaimed.
+        assert_eq!(keep_dead_copy.free(true, 10).runs, []);
+    }
 }

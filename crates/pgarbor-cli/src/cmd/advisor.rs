@@ -396,6 +396,19 @@ fn collect_slow_queries(session: &mut Session, findings: &mut Vec<AdvisorFinding
 mod tests {
     use super::*;
     use pgarbor::Database;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_DB_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_db_path(dir: &std::path::Path, prefix: &str) -> std::path::PathBuf {
+        let seq = TEST_DB_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tid = format!("{:?}", std::thread::current().id())
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>();
+        dir.join(format!("{prefix}-{pid}-{tid}-{seq}.pga"))
+    }
 
     #[test]
     fn normalizes_duplicate_index_definitions() {
@@ -409,7 +422,7 @@ mod tests {
     #[test]
     fn detects_missing_pk_and_duplicate_index() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("advisor.pga");
+        let db_path = unique_db_path(dir.path(), "advisor");
         let db = Database::open_or_create(&db_path, pgarbor::OpenOptions::default()).expect("create db");
         let mut s = db.session("main", SessionOptions::default()).expect("session");
         s.simple_query(
@@ -449,7 +462,7 @@ mod tests {
     #[test]
     fn clean_database_reports_no_findings() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("clean.pga");
+        let db_path = unique_db_path(dir.path(), "clean");
         let db = Database::open_or_create(&db_path, pgarbor::OpenOptions::default()).expect("create db");
         let mut s = db.session("main", SessionOptions::default()).expect("session");
         s.simple_query(

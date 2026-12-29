@@ -57,8 +57,10 @@ use pgarbor_types::{Datum, TypeId};
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_exprs, eval_opt_qual};
 use crate::eval_call::{call_operator, with_collated_ctx};
+use crate::memory_model::work_mem;
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::{eval_keys, SortKeyRt};
+use crate::spill::{estimate_row_bytes, SpillDiskUsage, SpillRunReader, SpillRunWriter};
 use crate::store_space::{SharedStore, WindowReads};
 use crate::window_funcs::{eval_window_func, is_pure_window_function, ntile_column, WinFrame, WinPartition};
 
@@ -757,6 +759,10 @@ struct WindowAggOp {
     input_done: bool,
     done: bool,
     out: VecDeque<Row>,
+    /// Spilled output rows for a partition that exceeded `work_mem`.
+    out_spilled: Option<SpillRunReader>,
+    /// Disk-usage, `temp_file_limit`, `log_temp_files`, and single-FD arena for spilled partitions.
+    spill_disk: SpillDiskUsage,
     /// With statistics: what it takes for the rows of a partition.
     store: Option<(SharedStore, WindowReads)>,
     gate: Gate,
@@ -764,8 +770,57 @@ struct WindowAggOp {
     stream: Option<Stream>,
 }
 
+/// Read buffer for one window partition that spills to temp storage when exceeding `work_mem`.
+struct PartitionSpool {
+    rows: Vec<Row>,
+    writer: Option<SpillRunWriter>,
+    bytes: usize,
+    allowed_mem: usize,
+}
+
+impl PartitionSpool {
+    fn new(allowed_mem: usize) -> Self {
+        Self { rows: Vec::new(), writer: None, bytes: 0, allowed_mem }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.writer.is_none() && self.rows.is_empty()
+    }
+
+    fn push(&mut self, disk: &SpillDiskUsage, row: Row) -> Result<()> {
+        if let Some(w) = &mut self.writer {
+            w.push(&row)?;
+            return Ok(());
+        }
+        self.bytes = self.bytes.saturating_add(estimate_row_bytes(&row));
+        self.rows.push(row);
+        if cfg!(not(target_arch = "wasm32")) && self.bytes > self.allowed_mem && self.rows.len() > 1 {
+            let mut w = SpillRunWriter::create(disk.clone(), false)?;
+            for r in self.rows.drain(..) {
+                w.push(&r)?;
+            }
+            self.writer = Some(w);
+        }
+        Ok(())
+    }
+
+    fn into_rows(self) -> Result<(Vec<Row>, bool)> {
+        match self.writer {
+            None => Ok((self.rows, false)),
+            Some(w) => {
+                let mut reader = w.finish()?;
+                let mut rows = Vec::new();
+                while let Some(r) = reader.next()? {
+                    rows.push(r);
+                }
+                Ok((rows, true))
+            }
+        }
+    }
+}
+
 impl WindowAggOp {
-    /// Read the next partition from the input and compute its output rows into `out`.
+    /// Read the next partition from the input and compute its output rows into `out` (or `out_spilled`).
     fn fill(&mut self, ex: &mut Executor) -> Result<()> {
         let bounds = match self.bounds.take() {
             Some(bounds) => bounds,
@@ -776,10 +831,12 @@ impl WindowAggOp {
             }
         };
         let bounds = self.bounds.insert(bounds);
-        let mut rows: Vec<Row> = Vec::new();
+        self.spill_disk.configure_from_context(ex.cx);
+        let allowed_mem = work_mem(ex.cx).max(64 << 10);
+        let mut spool = PartitionSpool::new(allowed_mem);
         let mut key: Vec<Datum> = Vec::new();
         if let Some((row, k)) = self.pending.take() {
-            rows.push(row);
+            spool.push(&self.spill_disk, row)?;
             key = k;
         }
         while !self.input_done {
@@ -791,9 +848,9 @@ impl WindowAggOp {
                 }
             };
             let k = eval_exprs(ex, &self.spec.partition_by, &row)?;
-            if rows.is_empty() {
+            if spool.is_empty() {
                 key = k;
-                rows.push(row);
+                spool.push(&self.spill_disk, row)?;
                 continue;
             }
             let same = {
@@ -801,22 +858,36 @@ impl WindowAggOp {
                 same_keys(env, &self.spec.part_types, &key, &k)?
             };
             if same {
-                rows.push(row);
+                spool.push(&self.spill_disk, row)?;
             } else {
                 self.pending = Some((row, k));
                 break;
             }
         }
-        if rows.is_empty() {
+        if spool.is_empty() {
             self.done = true;
             return Ok(());
+        }
+        let (rows, spilled) = spool.into_rows()?;
+        if spilled {
+            self.spill_disk.flush_logs(ex.cx.se.services);
         }
         let produced = process_partition(ex, &self.spec, bounds, rows, self.store.as_ref())?;
         self.gate.status = Status::Run;
         let partitioned = !self.spec.partition_by.is_empty();
-        for row in produced {
-            let kept = self.gate.admit(ex, row, self.spec.funcs.len(), partitioned, &mut self.done)?;
-            self.out.extend(kept);
+        if spilled {
+            let mut out_writer = SpillRunWriter::create(self.spill_disk.clone(), false)?;
+            for row in produced {
+                if let Some(kept) = self.gate.admit(ex, row, self.spec.funcs.len(), partitioned, &mut self.done)? {
+                    out_writer.push(&kept)?;
+                }
+            }
+            self.out_spilled = Some(out_writer.finish()?);
+        } else {
+            for row in produced {
+                let kept = self.gate.admit(ex, row, self.spec.funcs.len(), partitioned, &mut self.done)?;
+                self.out.extend(kept);
+            }
         }
         Ok(())
     }
@@ -915,6 +986,15 @@ impl RowSource for WindowAggOp {
             if let Some(row) = self.out.pop_front() {
                 return Ok(Some(row));
             }
+            if let Some(reader) = self.out_spilled.as_mut() {
+                match reader.next()? {
+                    Some(row) => return Ok(Some(row)),
+                    None => {
+                        self.out_spilled = None;
+                        self.spill_disk.flush_logs(ex.cx.se.services);
+                    }
+                }
+            }
             if self.done {
                 return Ok(None);
             }
@@ -936,6 +1016,9 @@ impl RowSource for WindowAggOp {
         self.input_done = false;
         self.done = false;
         self.out.clear();
+        self.out_spilled = None;
+        self.spill_disk.flush_logs(ex.cx.se.services);
+        self.spill_disk = SpillDiskUsage::new();
         self.gate.status = Status::Run;
         if let Some(stream) = &mut self.stream {
             stream.reset();
@@ -970,172 +1053,22 @@ pub fn build_window_agg(node: &PlanNode, n: &WindowAggNode, b: &mut BuildCtx) ->
     let gate = Gate { run_condition: n.run_condition.clone(), filter: n.filter.clone(), top: n.top, status: Status::Run };
     let stream = gate.run_condition.as_ref().and_then(|_| Stream::new(&spec));
     let out = VecDeque::new();
-    Ok(Box::new(WindowAggOp { spec, input, bounds: None, pending: None, input_done: false, done: false, out, store, gate, stream }))
+    Ok(Box::new(WindowAggOp {
+        spec,
+        input,
+        bounds: None,
+        pending: None,
+        input_done: false,
+        done: false,
+        out,
+        out_spilled: None,
+        spill_disk: SpillDiskUsage::new(),
+        store,
+        gate,
+        stream,
+    }))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pgarbor_types::context::{IoConfig, TestSession};
-    use pgarbor_types::registry::builtin_env;
-
-    fn peers_of(ints: &[i32]) -> Peers {
-        let vals: Vec<Vec<Datum>> = ints.iter().map(|v| vec![Datum::Int4(*v)]).collect();
-        compute_peers(builtin_env(), &[(TypeId::INT4, 0)], &vals).expect("peer groups")
-    }
-
-    fn rows_frame(i: usize, len: usize, s: Bd, e: Bd) -> (usize, usize) {
-        (rows_pos(&s, i, len, true).expect("start"), rows_pos(&e, i, len, false).expect("end"))
-    }
-
-    #[test]
-    fn rows_sliding_one_preceding_one_following() {
-        let pre = || Bd::Pre(Datum::Int8(1), TypeId::INT8);
-        let fol = || Bd::Fol(Datum::Int8(1), TypeId::INT8);
-        let expect = [(0, 2), (0, 3), (1, 4), (2, 5), (3, 5)];
-        for (i, want) in expect.iter().enumerate() {
-            assert_eq!(rows_frame(i, 5, pre(), fol()), *want, "row {i}");
-        }
-    }
-
-    #[test]
-    fn rows_unbounded_and_current_row() {
-        assert_eq!(rows_frame(2, 5, Bd::UnPre, Bd::Cur), (0, 3));
-        assert_eq!(rows_frame(2, 5, Bd::Cur, Bd::UnFol), (2, 5));
-        assert_eq!(rows_frame(0, 0, Bd::UnPre, Bd::UnFol), (0, 0));
-    }
-
-    #[test]
-    fn groups_offsets_move_by_peer_groups() {
-        // Peer groups: [0,2) [2,3) [3,5).
-        let peers = peers_of(&[1, 1, 2, 3, 3]);
-        let expect = [(0, 2), (0, 2), (0, 3), (2, 5), (2, 5)];
-        for (i, want) in expect.iter().enumerate() {
-            let s = groups_pos(&Bd::Pre(Datum::Int8(1), TypeId::INT8), i, 5, &peers, true).expect("start");
-            let e = groups_pos(&Bd::Cur, i, 5, &peers, false).expect("end");
-            assert_eq!((s, e), *want, "row {i}");
-        }
-    }
-
-    #[test]
-    fn exclude_current_row_removes_only_self() {
-        let peers = peers_of(&[1, 2, 3]);
-        let f = frame_from_positions(2, 0, 3, FrameExclusion::CurrentRow, &peers);
-        assert_eq!(f.excluded, vec![2]);
-        assert_eq!(f.indexes().collect::<Vec<_>>(), vec![0, 1]);
-    }
-
-    #[test]
-    fn exclude_ties_and_group() {
-        let peers = peers_of(&[1, 1, 2]);
-        let ties = frame_from_positions(0, 0, 3, FrameExclusion::Ties, &peers);
-        assert_eq!(ties.indexes().collect::<Vec<_>>(), vec![0, 2]);
-        let group = frame_from_positions(1, 0, 3, FrameExclusion::Group, &peers);
-        assert_eq!(group.indexes().collect::<Vec<_>>(), vec![2]);
-    }
-
-    #[test]
-    fn default_range_frame_includes_peers() {
-        let peers = peers_of(&[1, 2, 2, 3]);
-        let f = frame_from_positions(2, 0, peers.end(2), FrameExclusion::NoOthers, &peers);
-        assert_eq!((f.start, f.end), (0, 3));
-        assert!(f.excluded.is_empty());
-    }
-
-    #[test]
-    fn empty_inverted_frame_is_empty() {
-        let peers = peers_of(&[1, 2]);
-        let f = frame_from_positions(0, 2, 1, FrameExclusion::NoOthers, &peers);
-        assert!(f.is_empty());
-        assert_eq!(f.start, f.end);
-    }
-
-    #[test]
-    fn offsets_reject_null_and_negative() {
-        let e = check_offset(&Datum::Null, false, true).expect_err("null");
-        assert_eq!(e.sqlstate.code(), "22004");
-        assert_eq!(e.message, "frame starting offset must not be null");
-        let e = check_offset(&Datum::Int8(-1), false, false).expect_err("negative");
-        assert_eq!(e.sqlstate.code(), "22013");
-        assert_eq!(e.message, "frame ending offset must not be negative");
-        assert!(check_offset(&Datum::Int8(0), false, true).is_ok());
-        assert!(check_offset(&Datum::Int4(-2), true, true).is_ok(), "in_range refuses it");
-    }
-
-    #[test]
-    fn partition_point_on_prefix() {
-        assert_eq!(partition_point(5, |j| Ok(j < 3)).expect("pp"), 3);
-        assert_eq!(partition_point(0, |_| Ok(true)).expect("pp"), 0);
-        assert_eq!(partition_point(4, |_| Ok(false)).expect("pp"), 0);
-    }
-
-    fn test_ctx<'a>(session: &'a TestSession, io: &'a IoConfig, arg_types: &'a [TypeId]) -> FuncCtx<'a> {
-        FuncCtx { env: builtin_env(), io, session, arg_types, result_type: TypeId::INT8, collation: 0 }
-    }
-
-    fn sum_int4(vals: &[i32], frames: &[WinFrame]) -> Vec<Option<i64>> {
-        let session = TestSession::default();
-        let io = IoConfig::default();
-        let arg_types = [TypeId::INT4];
-        let ctx = test_ctx(&session, &io, &arg_types);
-        let spec = AggSpec {
-            agg_oid: 2108,
-            arg_types: vec![TypeId::INT4],
-            result_type: TypeId::INT8,
-            direct_args: Vec::new(),
-            sort_orders: Vec::new(),
-        };
-        let v: Vec<Option<Vec<Datum>>> = vals.iter().map(|x| Some(vec![Datum::Int4(*x)])).collect();
-        let out = agg_inner(&ctx, &spec, &v, frames).expect("sum over frames");
-        out.iter().map(|d| d.as_i64()).collect()
-    }
-
-    #[test]
-    fn running_sum_default_frame_with_peers() {
-        // Values 1,2,2,3: RANGE UNBOUNDED PRECEDING .. CURRENT ROW gives equal sums for peers.
-        let vals = [1, 2, 2, 3];
-        let peers = peers_of(&vals);
-        let frames: Vec<WinFrame> =
-            (0..vals.len()).map(|i| frame_from_positions(i, 0, peers.end(i), FrameExclusion::NoOthers, &peers)).collect();
-        assert_eq!(sum_int4(&vals, &frames), vec![Some(1), Some(5), Some(5), Some(8)]);
-    }
-
-    #[test]
-    fn sliding_rows_sum() {
-        let vals = [1, 2, 3, 4, 5];
-        let frames: Vec<WinFrame> = (0..vals.len())
-            .map(|i| {
-                let (s, e) = rows_frame(
-                    i,
-                    vals.len(),
-                    Bd::Pre(Datum::Int8(1), TypeId::INT8),
-                    Bd::Fol(Datum::Int8(1), TypeId::INT8),
-                );
-                WinFrame { start: s, end: e, excluded: Vec::new() }
-            })
-            .collect();
-        assert_eq!(sum_int4(&vals, &frames), vec![Some(3), Some(6), Some(9), Some(12), Some(9)]);
-    }
-
-    #[test]
-    fn exclude_current_row_sum_uses_other_rows() {
-        let vals = [1, 2, 3];
-        let peers = peers_of(&vals);
-        let frames: Vec<WinFrame> =
-            (0..vals.len()).map(|i| frame_from_positions(i, 0, 3, FrameExclusion::CurrentRow, &peers)).collect();
-        assert_eq!(sum_int4(&vals, &frames), vec![Some(5), Some(4), Some(3)]);
-    }
-
-    #[test]
-    fn count_star_over_whole_partition() {
-        let session = TestSession::default();
-        let io = IoConfig::default();
-        let arg_types: [TypeId; 0] = [];
-        let ctx = test_ctx(&session, &io, &arg_types);
-        let spec = AggSpec { agg_oid: 2803, arg_types: Vec::new(), result_type: TypeId::INT8, direct_args: Vec::new(), sort_orders: Vec::new() };
-        let vals: Vec<Option<Vec<Datum>>> = vec![Some(Vec::new()); 3];
-        let frames: Vec<WinFrame> = (0..3).map(|_| WinFrame { start: 0, end: 3, excluded: Vec::new() }).collect();
-        let out = agg_inner(&ctx, &spec, &vals, &frames).expect("count");
-        assert_eq!(out.iter().map(|d| d.as_i64()).collect::<Vec<_>>(), vec![Some(3), Some(3), Some(3)]);
-    }
-}
+#[path = "node_window_tests.rs"]
+mod tests;

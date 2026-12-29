@@ -112,8 +112,7 @@ pub(super) fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Op
             nullable(out)
         }
         "xpath_string" => {
-            let path = format!("string({})", text(args, 1)?);
-            nullable(evaluate(args, &path, |e, v| Datum::Text(e.to_string(&v)))?)
+            nullable(evaluate(args, text(args, 1)?, |e, v| Datum::Text(e.to_string(&v)))?)
         }
         "xpath_number" => {
             let number = evaluate(args, text(args, 1)?, |e, v| e.to_number(&v))?;
@@ -121,5 +120,46 @@ pub(super) fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Op
         }
         "xpath_bool" => boolean(evaluate(args, text(args, 1)?, |_, v| Evaluator::to_bool(&v))?.unwrap_or(false)),
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::IoConfig;
+    use crate::registry::BuiltinTypeEnv;
+
+    fn test_session<'a>(env: &'a BuiltinTypeEnv, io: &'a IoConfig) -> Session<'a> {
+        Session {
+            env,
+            io,
+            setting: &|_| None,
+            set_setting: &|_, _| Ok(()),
+            notice: &|_| {},
+            check_interrupts: &|| Ok(()),
+        }
+    }
+
+    #[test]
+    fn xpath_string_rejects_unbalanced_parens() {
+        let env = BuiltinTypeEnv;
+        let io = IoConfig::default();
+        let session = test_session(&env, &io);
+        let err = call(
+            &session,
+            "xpath_string",
+            &[Datum::Text("<a/>".into()), Datum::Text("1) + (2".into())],
+        )
+        .err()
+        .expect("unbalanced XPath must error");
+        assert_eq!(err.sqlstate, SqlState(*b"10608"));
+
+        let ok = call(
+            &session,
+            "xpath_string",
+            &[Datum::Text("<a>hello</a>".into()), Datum::Text("/a".into())],
+        )
+        .unwrap();
+        assert!(matches!(ok, Some(Output::Scalar(Datum::Text(s))) if s == "hello"));
     }
 }

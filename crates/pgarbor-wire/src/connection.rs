@@ -64,9 +64,10 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     };
     let _registry_guard = shared.registry.register(conn_id, socket);
     let deadline = Instant::now() + shared.config.startup_timeout;
-    let stream = crate::tls::accept(stream, &shared.config, deadline)?;
-    let mut io = ConnIo::new(stream, conn_id, &shared.config)?;
-    let startup = match crate::startup_flow::negotiate(&mut io, shared, deadline) {
+    let accepted = crate::tls::accept(stream, &shared.config, deadline)?;
+    let mut io = ConnIo::new(accepted.stream, conn_id, &shared.config)?;
+    io.reader.prepend(&accepted.prefetched);
+    let startup = match crate::startup_flow::negotiate_with_gss(&mut io, shared, deadline, accepted.saw_gss) {
         Ok(crate::startup_flow::Outcome::Proceed(info)) => info,
         Ok(crate::startup_flow::Outcome::CancelHandled | crate::startup_flow::Outcome::Dropped) => {
             io.shutdown();

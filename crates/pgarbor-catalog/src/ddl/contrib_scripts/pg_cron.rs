@@ -59,7 +59,7 @@ pub(crate) static SQL: &[&str] = &[
     LANGUAGE sql
     AS $$
         INSERT INTO cron.job (schedule, command)
-        VALUES (pg_cron_validate_schedule(schedule), command)
+        VALUES (@extschema@.pg_cron_validate_schedule(schedule), command)
         RETURNING jobid
     $$",
     "CREATE OR REPLACE FUNCTION cron.schedule(
@@ -70,7 +70,7 @@ pub(crate) static SQL: &[&str] = &[
     LANGUAGE sql
     AS $$
         INSERT INTO cron.job (jobname, schedule, command)
-        VALUES (job_name, pg_cron_validate_schedule(schedule), command)
+        VALUES (job_name, @extschema@.pg_cron_validate_schedule(schedule), command)
         ON CONFLICT (jobname) DO UPDATE
         SET schedule = EXCLUDED.schedule,
             command = EXCLUDED.command,
@@ -108,7 +108,7 @@ pub(crate) static SQL: &[&str] = &[
     LANGUAGE sql
     AS $$
         UPDATE cron.job j
-        SET schedule = CASE WHEN alter_job.schedule IS NULL THEN j.schedule ELSE pg_cron_validate_schedule(alter_job.schedule) END,
+        SET schedule = CASE WHEN alter_job.schedule IS NULL THEN j.schedule ELSE @extschema@.pg_cron_validate_schedule(alter_job.schedule) END,
             command = COALESCE(alter_job.command, j.command),
             database = COALESCE(alter_job.database, j.database),
             username = COALESCE(alter_job.username, j.username),

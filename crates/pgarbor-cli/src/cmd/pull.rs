@@ -77,18 +77,18 @@ impl SourceUrl {
                 )
             })?;
 
-        let (without_query, query) = match rest.split_once('?') {
-            Some((before, q)) => (before, Some(q)),
-            None => (rest, None),
-        };
-        let without_fragment = without_query
+        let without_fragment = rest
             .split_once('#')
             .map(|(before, _)| before)
-            .unwrap_or(without_query);
+            .unwrap_or(rest);
+        let (without_query, query) = match without_fragment.split_once('?') {
+            Some((before, q)) => (before, Some(q)),
+            None => (without_fragment, None),
+        };
 
-        let (authority, db_part) = match without_fragment.split_once('/') {
+        let (authority, db_part) = match without_query.split_once('/') {
             Some((auth, db)) => (auth, db),
-            None => (without_fragment, ""),
+            None => (without_query, ""),
         };
 
         let (userinfo, hostport) = match authority.rsplit_once('@') {
@@ -125,6 +125,17 @@ impl SourceUrl {
                             CliError::usage(format!("invalid port \"{val}\" in --from URL"))
                         })?;
                         port_override = Some(p);
+                    }
+                    "sslmode" => {
+                        let mode = val.to_ascii_lowercase();
+                        if mode != "disable" {
+                            return Err(CliError::from(pgarbor_common::PgError::unimplemented(
+                                "PULL-TLS",
+                                format!(
+                                    "sslmode={val} is not supported by pgarbor pull (WireClient is plaintext-only); pass sslmode=disable for trusted local or tunneled connections"
+                                ),
+                            )));
+                        }
                     }
                     _ => {}
                 }
@@ -416,48 +427,111 @@ impl MaskRules {
     }
 }
 
-/// Apply a deterministic masking rule to a single cell value.
+/// Apply a deterministic, HMAC-salted masking rule to a single cell value.
 /// SQL `NULL` (`None`) stays `None` for every rule.
-pub fn apply_mask(rule: MaskRule, table: &str, column: &str, raw: Option<&str>) -> Option<String> {
+pub fn apply_mask(
+    rule: MaskRule,
+    table: &str,
+    column: &str,
+    raw: Option<&str>,
+    salt: &[u8],
+) -> Option<String> {
     let val = raw?;
     match rule {
         MaskRule::Keep => Some(val.to_string()),
         MaskRule::Null => None,
         MaskRule::Redact => Some("[REDACTED]".to_string()),
         MaskRule::Email => {
-            let d = digest_cell(table, column, val);
+            let d = digest_cell(table, column, val, salt);
             Some(format!(
                 "user_{:02x}{:02x}{:02x}{:02x}@example.invalid",
                 d[0], d[1], d[2], d[3]
             ))
         }
         MaskRule::Phone => {
-            let d = digest_cell(table, column, val);
+            let d = digest_cell(table, column, val, salt);
             let n = u32::from_be_bytes([d[0], d[1], d[2], d[3]]) % 10_000;
             Some(format!("+1-555-010-{n:04}"))
         }
         MaskRule::Hash => {
-            let d = digest_cell(table, column, val);
+            let d = digest_cell(table, column, val, salt);
             Some(format!(
                 "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
                 d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
             ))
         }
         MaskRule::FakeName => {
-            let d = digest_cell(table, column, val);
+            let d = digest_cell(table, column, val, salt);
             Some(format!("User {:02x}{:02x}{:02x}", d[0], d[1], d[2]))
         }
     }
 }
 
-fn digest_cell(table: &str, column: &str, value: &str) -> [u8; 32] {
+/// RFC 2104 HMAC-SHA256 using the crate's pure-Rust SHA-256 implementation.
+fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha256_bytes(key);
+        k_block[..32].copy_from_slice(&hashed);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = crate::cmd::bundle::Sha256::new();
+    inner.update(&ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = crate::cmd::bundle::Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    outer.finalize()
+}
+
+fn digest_cell(table: &str, column: &str, value: &str, salt: &[u8]) -> [u8; 32] {
     let mut buf = Vec::with_capacity(table.len() + column.len() + value.len() + 2);
     buf.extend_from_slice(table.to_ascii_lowercase().as_bytes());
     buf.push(b'.');
     buf.extend_from_slice(column.to_ascii_lowercase().as_bytes());
     buf.push(0);
     buf.extend_from_slice(value.as_bytes());
-    sha256_bytes(&buf)
+    hmac_sha256(salt, &buf)
+}
+
+/// Load `PGARBOR_MASK_SALT` if set and non-empty, otherwise generate a fresh 32-byte per-run salt.
+fn resolve_mask_salt() -> CliResult<Vec<u8>> {
+    if let Some(s) = std::env::var_os("PGARBOR_MASK_SALT").filter(|v| !v.is_empty()) {
+        return Ok(s.to_string_lossy().into_owned().into_bytes());
+    }
+    let mut salt = vec![0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| CliError::io("could not open /dev/urandom for mask salt", &e))?;
+        f.read_exact(&mut salt)
+            .map_err(|e| CliError::io("could not read random bytes for mask salt", &e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::hash::{BuildHasher as _, Hasher as _};
+        let mut off = 0;
+        while off < salt.len() {
+            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+            h.write_usize(off);
+            h.write_u32(std::process::id());
+            let bytes = h.finish().to_le_bytes();
+            let take = bytes.len().min(salt.len() - off);
+            salt[off..off + take].copy_from_slice(&bytes[..take]);
+            off += take;
+        }
+    }
+    Ok(salt)
 }
 
 // ----------------------------------------------------------------------------- introspection
@@ -606,18 +680,26 @@ fn introspect_tables(
 }
 
 fn parse_pk_columns(constraint_def: &str) -> Vec<String> {
-    let Some(start) = constraint_def.find('(') else {
+    let trimmed_def = constraint_def.trim();
+    if trimmed_def.len() < "PRIMARY KEY".len()
+        || !trimmed_def[.."PRIMARY KEY".len()].eq_ignore_ascii_case("PRIMARY KEY")
+    {
+        return Vec::new();
+    }
+    let after_kw = trimmed_def["PRIMARY KEY".len()..].trim_start();
+    let Some(rest) = after_kw.strip_prefix('(') else {
         return Vec::new();
     };
-    let rest = &constraint_def[start + 1..];
     let mut cols = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
-    let mut chars = rest.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut closed = false;
+    let mut trailing = "";
+    let mut chars = rest.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
         if in_quotes {
             if ch == '"' {
-                if chars.peek() == Some(&'"') {
+                if chars.peek().is_some_and(|(_, next)| *next == '"') {
                     chars.next();
                     cur.push('"');
                 } else {
@@ -639,12 +721,33 @@ fn parse_pk_columns(constraint_def: &str) -> Vec<String> {
             if !trimmed.is_empty() {
                 cols.push(trimmed.to_string());
             }
+            closed = true;
+            trailing = rest[idx + 1..].trim();
             break;
         } else {
             cur.push(ch);
         }
     }
+    if !closed || in_quotes || !trailing.is_empty() {
+        return Vec::new();
+    }
     cols
+}
+
+fn validate_data_type(data_type: &str, table: &str, col: &str) -> CliResult<()> {
+    let trimmed = data_type.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(';')
+        || trimmed.contains("--")
+        || trimmed.contains("/*")
+        || trimmed.contains("*/")
+        || trimmed.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+    {
+        return Err(CliError::data(format!(
+            "unsafe column data type \"{data_type}\" returned for public.{table}.{col}"
+        )));
+    }
+    Ok(())
 }
 
 fn build_create_table_sql(meta: &TableMeta, rules: &MaskRules) -> CliResult<String> {
@@ -654,6 +757,7 @@ fn build_create_table_sql(meta: &TableMeta, rules: &MaskRules) -> CliResult<Stri
     let mut defs = Vec::with_capacity(meta.columns.len() + usize::from(meta.pk_def.is_some()));
     for col in &meta.columns {
         let col_ident = quote_ident(&col.name)?;
+        validate_data_type(&col.data_type, &meta.name, &col.name)?;
         let rule = rules.rule_for(&meta.name, &col.name);
         let keep_not_null = col.not_null && (rule != MaskRule::Null || pk_set.contains(col.name.as_str()));
         if keep_not_null {
@@ -662,8 +766,18 @@ fn build_create_table_sql(meta: &TableMeta, rules: &MaskRules) -> CliResult<Stri
             defs.push(format!("{col_ident} {}", col.data_type));
         }
     }
-    if let Some(pk) = &meta.pk_def {
-        defs.push(pk.clone());
+    if !meta.pk_columns.is_empty() {
+        let quoted_pk: Vec<String> = meta
+            .pk_columns
+            .iter()
+            .map(|c| quote_ident(c))
+            .collect::<CliResult<Vec<_>>>()?;
+        defs.push(format!("PRIMARY KEY ({})", quoted_pk.join(", ")));
+    } else if let Some(pk) = &meta.pk_def {
+        return Err(CliError::data(format!(
+            "could not safely parse primary key definition for public.{}: \"{pk}\"",
+            meta.name
+        )));
     }
     Ok(format!("CREATE TABLE public.{tbl} ({})", defs.join(", ")))
 }
@@ -713,7 +827,20 @@ pub fn run(ctx: &mut Ctx, args: &PullArgs) -> CliResult<Exit> {
     let tmp_path = parent.join(format!(".{file_name}.pull.{}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&tmp_path);
 
-    let result = pull_into_temp(&mut client, &tmp_path, &args.branch, &tables, &rules, args.sample_rows);
+    let mask_salt = if rules.is_empty() {
+        Vec::new()
+    } else {
+        resolve_mask_salt()?
+    };
+    let result = pull_into_temp(
+        &mut client,
+        &tmp_path,
+        &args.branch,
+        &tables,
+        &rules,
+        &mask_salt,
+        args.sample_rows,
+    );
     let _ = client.terminate();
     let table_reports = match result {
         Ok(reports) => reports,
@@ -788,10 +915,12 @@ fn pull_into_temp(
     branch: &str,
     tables: &[TableMeta],
     rules: &MaskRules,
+    mask_salt: &[u8],
     sample_rows: Option<u64>,
 ) -> CliResult<Vec<PullTableReport>> {
     let opts = pgarbor::OpenOptions {
         initial_branch: branch.to_string(),
+        encryption_key: crate::open::active_encryption_key(),
         ..pgarbor::OpenOptions::default()
     };
     let db = Database::create(tmp_path, opts).map_err(CliError::from)?;
@@ -841,7 +970,7 @@ fn pull_into_temp(
                         let mut values_sql = Vec::with_capacity(meta.columns.len());
                         for (idx, col) in meta.columns.iter().enumerate() {
                             let raw = row.get(idx).and_then(|c| c.as_deref());
-                            let masked = apply_mask(col_rules[idx], &meta.name, &col.name, raw);
+                            let masked = apply_mask(col_rules[idx], &meta.name, &col.name, raw, mask_salt);
                             match masked {
                                 None => values_sql.push("NULL".to_string()),
                                 Some(val) => values_sql.push(quote_literal(&val)?),
@@ -953,31 +1082,58 @@ mod tests {
 
     #[test]
     fn masking_is_deterministic_and_matches_formats() {
-        let e1 = apply_mask(MaskRule::Email, "users", "email", Some("alice@corp.com")).unwrap();
-        let e2 = apply_mask(MaskRule::Email, "users", "email", Some("alice@corp.com")).unwrap();
-        let e3 = apply_mask(MaskRule::Email, "users", "email", Some("bob@corp.com")).unwrap();
+        let salt = b"test-salt-1";
+        let other_salt = b"test-salt-2";
+        let e1 = apply_mask(MaskRule::Email, "users", "email", Some("alice@corp.com"), salt).unwrap();
+        let e2 = apply_mask(MaskRule::Email, "users", "email", Some("alice@corp.com"), salt).unwrap();
+        let e3 = apply_mask(MaskRule::Email, "users", "email", Some("bob@corp.com"), salt).unwrap();
+        let e_salted = apply_mask(MaskRule::Email, "users", "email", Some("alice@corp.com"), other_salt).unwrap();
         assert_eq!(e1, e2);
         assert_ne!(e1, e3);
+        assert_ne!(e1, e_salted);
         assert!(e1.starts_with("user_") && e1.ends_with("@example.invalid"));
         assert_eq!(e1.len(), "user_".len() + 8 + "@example.invalid".len());
 
-        let p = apply_mask(MaskRule::Phone, "users", "phone", Some("555-1234")).unwrap();
-        assert_eq!(p, apply_mask(MaskRule::Phone, "users", "phone", Some("555-1234")).unwrap());
+        let p = apply_mask(MaskRule::Phone, "users", "phone", Some("555-1234"), salt).unwrap();
+        assert_eq!(p, apply_mask(MaskRule::Phone, "users", "phone", Some("555-1234"), salt).unwrap());
         assert!(p.starts_with("+1-555-010-") && p.len() == "+1-555-010-0000".len());
 
-        assert_eq!(apply_mask(MaskRule::Redact, "users", "ssn", Some("123-45-6789")).as_deref(), Some("[REDACTED]"));
+        assert_eq!(apply_mask(MaskRule::Redact, "users", "ssn", Some("123-45-6789"), salt).as_deref(), Some("[REDACTED]"));
 
-        let h = apply_mask(MaskRule::Hash, "users", "secret", Some("tok")).unwrap();
+        let h = apply_mask(MaskRule::Hash, "users", "secret", Some("tok"), salt).unwrap();
         assert_eq!(h.len(), 16);
         assert!(h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
 
-        assert_eq!(apply_mask(MaskRule::Null, "users", "x", Some("val")), None);
-        assert_eq!(apply_mask(MaskRule::Email, "users", "email", None), None);
+        assert_eq!(apply_mask(MaskRule::Null, "users", "x", Some("val"), salt), None);
+        assert_eq!(apply_mask(MaskRule::Email, "users", "email", None, salt), None);
 
-        let n = apply_mask(MaskRule::FakeName, "users", "name", Some("Alice")).unwrap();
+        let n = apply_mask(MaskRule::FakeName, "users", "name", Some("Alice"), salt).unwrap();
         assert!(n.starts_with("User ") && n.len() == "User ".len() + 6);
 
-        assert_eq!(apply_mask(MaskRule::Keep, "users", "role", Some("admin")).as_deref(), Some("admin"));
+        assert_eq!(apply_mask(MaskRule::Keep, "users", "role", Some("admin"), salt).as_deref(), Some("admin"));
+    }
+
+    #[test]
+    fn url_strips_fragment_before_query_and_rejects_tls_sslmode() {
+        let u = SourceUrl::parse("postgres://alice@127.0.0.1/app?port=5434&sslmode=disable#section")
+            .expect("fragment stripped before query");
+        assert_eq!(u.port, 5434);
+        assert_eq!(u.database, "app");
+
+        for mode in ["prefer", "allow", "require", "verify-ca", "verify-full"] {
+            let err = SourceUrl::parse(&format!("postgres://alice@127.0.0.1/app?sslmode={mode}#frag"))
+                .expect_err("non-disable sslmode must fail");
+            assert_eq!(err.sqlstate.as_deref(), Some("0A000"), "mode={mode}");
+        }
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_case2() {
+        let digest = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            crate::cmd::bundle::hex_encode(&digest),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
     }
 
     #[test]
@@ -987,5 +1143,45 @@ mod tests {
             parse_pk_columns("PRIMARY KEY (\"tenant,id\", \"a\"\"b\", seq)"),
             vec!["tenant,id", "a\"b", "seq"]
         );
+        assert!(parse_pk_columns("PRIMARY KEY (id); DROP TABLE users").is_empty());
+        assert!(parse_pk_columns("CHECK (id > 0)").is_empty());
+    }
+
+    #[test]
+    fn build_create_table_sql_quotes_pk_and_rejects_injection() {
+        let rules = MaskRules::default();
+        let meta = TableMeta {
+            oid: "1".into(),
+            name: "items".into(),
+            columns: vec![TableColumn {
+                name: "a\"b".into(),
+                data_type: "integer".into(),
+                not_null: true,
+            }],
+            pk_def: Some("PRIMARY KEY (\"a\"\"b\")".into()),
+            pk_columns: vec!["a\"b".into()],
+        };
+        let sql = build_create_table_sql(&meta, &rules).expect("safe sql");
+        assert_eq!(sql, "CREATE TABLE public.items (\"a\"\"b\" integer NOT NULL, PRIMARY KEY (\"a\"\"b\"))");
+
+        let bad_pk = TableMeta {
+            pk_def: Some("PRIMARY KEY (id); DROP TABLE x".into()),
+            pk_columns: Vec::new(),
+            ..meta
+        };
+        assert!(build_create_table_sql(&bad_pk, &rules).is_err());
+
+        let bad_type = TableMeta {
+            oid: "1".into(),
+            name: "items".into(),
+            columns: vec![TableColumn {
+                name: "id".into(),
+                data_type: "int); DROP TABLE x; --".into(),
+                not_null: false,
+            }],
+            pk_def: None,
+            pk_columns: Vec::new(),
+        };
+        assert!(build_create_table_sql(&bad_type, &rules).is_err());
     }
 }

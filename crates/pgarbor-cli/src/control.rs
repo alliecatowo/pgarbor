@@ -193,40 +193,32 @@ impl ControlServer {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            use std::os::unix::net::UnixListener;
             let mut info = crate::serve_registry::read_info(&cfg.db_path)?
                 .ok_or_else(|| CliError::failure("serve info is missing or stale"))?;
             let socket_path = crate::serve_registry::control_socket_path(&cfg.db_path);
             if let Some(parent) = socket_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| CliError::io("create control socket directory", &e))?;
-            }
-            let listener = match UnixListener::bind(&socket_path) {
-                Ok(listener) => listener,
-                Err(first) if first.kind() == std::io::ErrorKind::AddrInUse => {
-                    if std::os::unix::net::UnixStream::connect(&socket_path).is_ok() {
-                        return Err(CliError::io("bind control socket", &first));
-                    }
-                    std::fs::remove_file(&socket_path)
-                        .map_err(|e| CliError::io("remove stale control socket", &e))?;
-                    UnixListener::bind(&socket_path)
-                        .map_err(|e| CliError::io("bind control socket", &e))?
+                if crate::serve_registry::is_fallback_socket_path(&cfg.db_path, &socket_path) {
+                    crate::serve_registry::ensure_private_runtime_dir(parent)?;
+                } else {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| CliError::io("create control socket directory", &e))?;
                 }
-                Err(e) => return Err(CliError::io("bind control socket", &e)),
-            };
+            }
+            let listener = bind_control_socket(&socket_path)?;
             if let Err(e) = std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600)) {
-                let _ = std::fs::remove_file(&socket_path);
+                let _ = crate::serve_registry::remove_socket_if_socket(&socket_path);
                 return Err(CliError::io("set control socket permissions", &e));
             }
             if let Err(e) = listener.set_nonblocking(true) {
-                let _ = std::fs::remove_file(&socket_path);
+                let _ = crate::serve_registry::remove_socket_if_socket(&socket_path);
                 return Err(CliError::io("configure control socket", &e));
             }
+            let bound_id = socket_identity(&socket_path);
             info.control = Some(crate::reports::ControlEndpoint {
                 unix_path: socket_path.display().to_string(),
             });
             if let Err(e) = crate::serve_registry::write_info(&cfg.db_path, &info) {
-                let _ = std::fs::remove_file(&socket_path);
+                remove_bound_socket(&socket_path, bound_id);
                 return Err(e);
             }
             let info = std::sync::Arc::new(std::sync::Mutex::new(info));
@@ -253,6 +245,9 @@ impl ControlServer {
                 while !thread_state.stopped.load(std::sync::atomic::Ordering::Acquire) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            if !crate::serve_registry::peer_uid_matches_self(&stream) {
+                                continue;
+                            }
                             let st = std::sync::Arc::clone(&thread_state);
                             let inf = std::sync::Arc::clone(&thread_info);
                             if let Ok(worker) = std::thread::Builder::new()
@@ -279,7 +274,7 @@ impl ControlServer {
                         Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
                     }
                 }
-                let _ = std::fs::remove_file(path_for_thread);
+                remove_bound_socket(&path_for_thread, bound_id);
             }) {
                 Ok(handle) => handle,
                 Err(e) => {
@@ -287,7 +282,7 @@ impl ControlServer {
                         record.control = None;
                         let _ = crate::serve_registry::write_info(&state.cfg.db_path, &record);
                     }
-                    let _ = std::fs::remove_file(&socket_path);
+                    remove_bound_socket(&socket_path, bound_id);
                     return Err(CliError::io("start control socket thread", &e));
                 }
             };
@@ -326,7 +321,7 @@ impl ControlServer {
                     let _ = worker.join();
                 }
             }
-            let _ = std::fs::remove_file(&self.socket_path);
+            let _ = crate::serve_registry::remove_socket_if_socket(&self.socket_path);
             if !already_stopped {
                 let listeners = self.listeners();
                 let mut info = self
@@ -358,6 +353,64 @@ impl ControlServer {
 #[cfg(unix)]
 impl Drop for ControlServer {
     fn drop(&mut self) { let _ = self.stop(); }
+}
+
+#[cfg(unix)]
+fn socket_identity(path: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type().is_socket().then_some((meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn remove_bound_socket(path: &std::path::Path, expected: Option<(u64, u64)>) {
+    if let Some(id) = expected {
+        if socket_identity(path) == Some(id) {
+            let _ = crate::serve_registry::remove_socket_if_socket(path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn bind_control_socket(path: &std::path::Path) -> Result<std::os::unix::net::UnixListener, CliError> {
+    use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    match std::fs::symlink_metadata(path) {
+        Ok(original) => {
+            if !original.file_type().is_socket() {
+                return Err(CliError::refused(format!(
+                    "control socket path \"{}\" exists and is not a socket",
+                    path.display()
+                )));
+            }
+            match UnixStream::connect(path) {
+                Ok(_) => {
+                    return Err(CliError::io(
+                        "bind control socket",
+                        &std::io::Error::from(std::io::ErrorKind::AddrInUse),
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                Err(e) => return Err(CliError::io("inspect existing control socket", &e)),
+            }
+            let current = std::fs::symlink_metadata(path)
+                .map_err(|e| CliError::io("inspect control socket", &e))?;
+            if !current.file_type().is_socket()
+                || current.dev() != original.dev()
+                || current.ino() != original.ino()
+            {
+                return Err(CliError::refused(format!(
+                    "control socket \"{}\" changed during probe",
+                    path.display()
+                )));
+            }
+            std::fs::remove_file(path)
+                .map_err(|e| CliError::io("remove stale control socket", &e))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(CliError::io("inspect control socket", &e)),
+    }
+    UnixListener::bind(path).map_err(|e| CliError::io("bind control socket", &e))
 }
 
 #[cfg(unix)]
@@ -696,5 +749,26 @@ mod tests {
         let read = crate::serve_registry::read_info(&path).expect("read").expect("live");
         assert_eq!(read.listeners[0].branch, "trunk");
         control.stop().expect("stop");
+    }
+
+    #[test]
+    fn bind_control_socket_refuses_non_socket_and_replaces_stale_socket() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reg = dir.path().join("db.serve.sock");
+        std::fs::write(&reg, b"do-not-delete").expect("write");
+        assert!(bind_control_socket(&reg).is_err());
+        assert_eq!(std::fs::read(&reg).expect("preserved"), b"do-not-delete");
+
+        let link = dir.path().join("link.serve.sock");
+        std::os::unix::fs::symlink(&reg, &link).expect("symlink");
+        assert!(bind_control_socket(&link).is_err());
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+
+        let sock = dir.path().join("stale.serve.sock");
+        let first = std::os::unix::net::UnixListener::bind(&sock).expect("bind");
+        drop(first);
+        let rebound = bind_control_socket(&sock).expect("rebind stale");
+        drop(rebound);
+        let _ = crate::serve_registry::remove_socket_if_socket(&sock);
     }
 }

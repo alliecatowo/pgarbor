@@ -72,10 +72,10 @@ pub(crate) static SQL: &[&str] = &[
         INSERT INTO net.http_request_queue (method, url, headers, body, timeout_milliseconds)
         VALUES (
             'GET',
-            pg_net_build_url(http_get.url, COALESCE(http_get.params, '{}'::jsonb)::text),
+            @extschema@.pg_net_build_url(http_get.url, COALESCE(http_get.params, '{}'::jsonb)::text),
             COALESCE(http_get.headers, '{}'::jsonb),
             NULL,
-            pg_net_validate_timeout(COALESCE(http_get.timeout_milliseconds, 5000))
+            @extschema@.pg_net_validate_timeout(COALESCE(http_get.timeout_milliseconds, 5000))
         )
         RETURNING id
     $$",
@@ -91,10 +91,10 @@ pub(crate) static SQL: &[&str] = &[
         INSERT INTO net.http_request_queue (method, url, headers, body, timeout_milliseconds)
         VALUES (
             'POST',
-            pg_net_build_url(http_post.url, COALESCE(http_post.params, '{}'::jsonb)::text),
+            @extschema@.pg_net_build_url(http_post.url, COALESCE(http_post.params, '{}'::jsonb)::text),
             COALESCE(http_post.headers, '{}'::jsonb),
             convert_to(COALESCE(http_post.body, '{}'::jsonb)::text, 'UTF8'),
-            pg_net_validate_timeout(COALESCE(http_post.timeout_milliseconds, 5000))
+            @extschema@.pg_net_validate_timeout(COALESCE(http_post.timeout_milliseconds, 5000))
         )
         RETURNING id
     $$",
@@ -109,10 +109,10 @@ pub(crate) static SQL: &[&str] = &[
         INSERT INTO net.http_request_queue (method, url, headers, body, timeout_milliseconds)
         VALUES (
             'DELETE',
-            pg_net_build_url(http_delete.url, COALESCE(http_delete.params, '{}'::jsonb)::text),
+            @extschema@.pg_net_build_url(http_delete.url, COALESCE(http_delete.params, '{}'::jsonb)::text),
             COALESCE(http_delete.headers, '{}'::jsonb),
             NULL,
-            pg_net_validate_timeout(COALESCE(http_delete.timeout_milliseconds, 5000))
+            @extschema@.pg_net_validate_timeout(COALESCE(http_delete.timeout_milliseconds, 5000))
         )
         RETURNING id
     $$",

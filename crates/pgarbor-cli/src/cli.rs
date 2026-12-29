@@ -303,6 +303,12 @@ pub enum Command {
     /// Show recorded commit timestamps and LSNs of a branch.
     #[command(after_help = "Examples:\n  pgarbor history main\n  pgarbor history feature/login --db app.pga")]
     History(HistoryArgs),
+    /// Rewind a branch to an earlier timestamp (with offset) or LSN, saving the old head as a branch.
+    #[command(after_help = "Examples:\n  pgarbor rewind app.pga --to 2026-12-28T12:00:00Z --confirm\n  pgarbor rewind app.pga --branch main --to 0/2 --undo-name pre-rewind --confirm")]
+    Rewind(crate::cmd::bisect::RewindArgs),
+    /// Binary-search canonical commit history to find the first commit where a SQL check fails.
+    #[command(after_help = "Examples:\n  pgarbor bisect app.pga --sql 'SELECT count(*) > 0 FROM users'\n  pgarbor bisect app.pga --branch main --sql 'SELECT ok FROM checks' --expect true")]
+    Bisect(crate::cmd::bisect::BisectArgs),
     /// Create, list, compare, reset, copy and delete branches.
     #[command(subcommand, after_help = "Examples:\n  pgarbor branch list\n  pgarbor branch create feature/login --from main\n  pgarbor branch compare main feature/login")]
     Branch(BranchCommand),
@@ -1049,26 +1055,7 @@ pub enum BranchCommand {
     Url(BranchUrlArgs),
     /// Map the current git branch to a PGArbor branch name and DATABASE_URL hint.
     #[command(after_help = "Examples:\n  pgarbor branch for-git\n  pgarbor branch for-git --create --from main\n  pgarbor branch for-git --git-branch feat/login --prefix work/ --json")]
-    ForGit(BranchForGitArgs),
-}
-
-/// Arguments for `pgarbor branch for-git`.
-#[derive(Args, Debug)]
-pub struct BranchForGitArgs {
-    /// Source branch to fork from when creating (default: the default branch).
-    #[arg(long)]
-    pub from: Option<String>,
-    /// Prefix prepended to the sanitized git branch name.
-    #[arg(long, default_value = "git/")]
-    pub prefix: String,
-    /// Create the PGArbor branch if it does not already exist.
-    #[arg(long)]
-    pub create: bool,
-    /// Override git branch detection (`git rev-parse --abbrev-ref HEAD`).
-    #[arg(long, value_name = "NAME")]
-    pub git_branch: Option<String>,
-    #[command(flatten)]
-    pub db: DbFlag,
+    ForGit(crate::cmd::branch::dx::BranchForGitArgs),
 }
 
 /// Arguments for branch commands that take only a branch name and `--db`.

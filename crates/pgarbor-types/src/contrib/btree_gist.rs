@@ -90,7 +90,7 @@ pub(super) fn call(env: &dyn TypeEnv, symbol: &str, args: &[Datum]) -> Result<Op
             if [a, b].iter().any(|d| matches!(**d, i32::MIN | i32::MAX)) {
                 return Err(PgError::new(SqlState::DATETIME_VALUE_OUT_OF_RANGE, "cannot subtract infinite dates"));
             }
-            Datum::Int4(a.wrapping_sub(*b).wrapping_abs())
+            Datum::Int4(a.checked_sub(*b).and_then(i32::checked_abs).ok_or_else(|| out_of_range("integer"))?)
         }
         ("time_dist", Datum::Time(a), Datum::Time(b)) => {
             Datum::Interval(Interval { months: 0, days: 0, micros: (a - b).abs() })
@@ -101,4 +101,25 @@ pub(super) fn call(env: &dyn TypeEnv, symbol: &str, args: &[Datum]) -> Result<Op
         _ => return Ok(None),
     };
     scalar(distance)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::BuiltinTypeEnv;
+
+    #[test]
+    fn date_dist_rejects_i32_overflow() {
+        let env = BuiltinTypeEnv;
+        let err = call(&env, "date_dist", &[Datum::Date(i32::MAX - 1), Datum::Date(-100)])
+            .err()
+            .expect("distant dates must overflow int4");
+        assert_eq!(err.sqlstate, SqlState::NUMERIC_VALUE_OUT_OF_RANGE);
+        let err_neg = call(&env, "date_dist", &[Datum::Date(-100), Datum::Date(i32::MAX - 1)])
+            .err()
+            .expect("reversed distant dates must overflow int4");
+        assert_eq!(err_neg.sqlstate, SqlState::NUMERIC_VALUE_OUT_OF_RANGE);
+        let ok = call(&env, "date_dist", &[Datum::Date(10), Datum::Date(-5)]).unwrap();
+        assert!(matches!(ok, Some(Output::Scalar(Datum::Int4(15)))));
+    }
 }

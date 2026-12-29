@@ -363,7 +363,7 @@ fn run_pack(ctx: &mut Ctx, args: &BundlePackArgs) -> CliResult<Exit> {
         let tmp_pga = temp_sibling(&args.out, "export");
         let _ = std::fs::remove_file(&tmp_pga);
         let export_res = (|| -> CliResult<(Vec<String>, Vec<BundleTableEntry>)> {
-            let db = open_database(&args.db, &OpenSpec::existing())?;
+            let db = open_database(&args.db, &OpenSpec::read_only())?;
             let opts = DetachOptions {
                 strategy: DetachStrategy::Copy,
                 target_name: branch_name.clone(),
@@ -455,7 +455,52 @@ fn write_bundle_file(
     branches: Vec<String>,
     tables: Vec<BundleTableEntry>,
 ) -> CliResult<BundlePackReport> {
-    let (sha256, payload_bytes) = sha256_file(payload_path)?;
+    use std::io::{Seek as _, SeekFrom};
+
+    // Single-pass read of the source payload into a private temp file while hashing it so the
+    // digest in the manifest always matches the exact bytes copied into the bundle (no TOCTOU).
+    let tmp_payload = temp_sibling(out_path, "payload");
+    let _ = std::fs::remove_file(&tmp_payload);
+    let stage_res = (|| -> CliResult<(File, String, u64)> {
+        let mut src = File::open(payload_path).map_err(|e| {
+            CliError::io(&format!("could not open payload \"{}\"", payload_path.display()), &e)
+        })?;
+        let mut staged = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&tmp_payload)
+            .map_err(|e| CliError::io(&format!("could not create \"{}\"", tmp_payload.display()), &e))?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; IO_CHUNK];
+        let mut total = 0u64;
+        loop {
+            let n = src
+                .read(&mut buf)
+                .map_err(|e| CliError::io(&format!("could not read \"{}\"", payload_path.display()), &e))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            staged
+                .write_all(&buf[..n])
+                .map_err(|e| CliError::io("could not stage bundle payload", &e))?;
+            total += n as u64;
+        }
+        staged
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| CliError::io("could not rewind staged bundle payload", &e))?;
+        Ok((staged, hex_encode(&hasher.finalize()), total))
+    })();
+    let (mut staged_payload, sha256, payload_bytes) = match stage_res {
+        Ok(res) => res,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_payload);
+            return Err(e);
+        }
+    };
+
     let manifest = BundleManifest {
         format_version: BUNDLE_FORMAT_VERSION,
         created_unix_ms: crate::humanize::now_unix_ms(),
@@ -466,17 +511,26 @@ fn write_bundle_file(
         branches,
         tables,
     };
-    let manifest_bytes = serde_json::to_vec(&manifest)
-        .map_err(|e| CliError::internal(format!("could not serialize bundle manifest: {e}")))?;
-    let manifest_len = u32::try_from(manifest_bytes.len())
-        .map_err(|_| CliError::internal("bundle manifest exceeds 4 GiB"))?;
+    let manifest_bytes = match serde_json::to_vec(&manifest) {
+        Ok(b) => b,
+        Err(e) => {
+            drop(staged_payload);
+            let _ = std::fs::remove_file(&tmp_payload);
+            return Err(CliError::internal(format!("could not serialize bundle manifest: {e}")));
+        }
+    };
+    let manifest_len = match u32::try_from(manifest_bytes.len()) {
+        Ok(n) => n,
+        Err(_) => {
+            drop(staged_payload);
+            let _ = std::fs::remove_file(&tmp_payload);
+            return Err(CliError::internal("bundle manifest exceeds 4 GiB"));
+        }
+    };
 
     let tmp_bundle = temp_sibling(out_path, "bundle");
     let _ = std::fs::remove_file(&tmp_bundle);
     let write_res = (|| -> CliResult<u64> {
-        let mut src = File::open(payload_path).map_err(|e| {
-            CliError::io(&format!("could not open payload \"{}\"", payload_path.display()), &e)
-        })?;
         let mut dst = File::create(&tmp_bundle).map_err(|e| {
             CliError::io(&format!("could not create \"{}\"", tmp_bundle.display()), &e)
         })?;
@@ -486,17 +540,19 @@ fn write_bundle_file(
             .map_err(|e| CliError::io("could not write bundle manifest length", &e))?;
         dst.write_all(&manifest_bytes)
             .map_err(|e| CliError::io("could not write bundle manifest", &e))?;
-        let copied = std::io::copy(&mut src, &mut dst)
+        let copied = std::io::copy(&mut staged_payload, &mut dst)
             .map_err(|e| CliError::io("could not write bundle payload", &e))?;
         if copied != payload_bytes {
             return Err(CliError::failure(format!(
-                "source database changed size while packing (expected {payload_bytes} bytes, copied {copied})"
+                "staged payload changed size while packing (expected {payload_bytes} bytes, copied {copied})"
             )));
         }
         dst.sync_all()
             .map_err(|e| CliError::io("could not sync bundle file", &e))?;
         Ok(BUNDLE_MAGIC.len() as u64 + 4 + manifest_bytes.len() as u64 + copied)
     })();
+    drop(staged_payload);
+    let _ = std::fs::remove_file(&tmp_payload);
 
     let bundle_bytes = match write_res {
         Ok(n) => n,
@@ -583,6 +639,16 @@ fn open_and_read_manifest(path: &Path) -> CliResult<(File, BundleManifest, u64)>
             format!("bundle \"{}\" has invalid manifest JSON: {e}", path.display()),
         )
     })?;
+    if manifest.format_version != BUNDLE_FORMAT_VERSION {
+        return Err(CliError::new(
+            Exit::CORRUPT,
+            format!(
+                "bundle \"{}\" has unsupported format version {} (expected {BUNDLE_FORMAT_VERSION})",
+                path.display(),
+                manifest.format_version
+            ),
+        ));
+    }
     let remaining = bundle_bytes - header_len;
     if manifest.payload_bytes != remaining {
         return Err(CliError::new(
@@ -761,6 +827,27 @@ fn run_inspect(ctx: &mut Ctx, args: &BundleInspectArgs) -> CliResult<Exit> {
 
 // ----------------------------------------------------------------------------- oci-manifest
 
+fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b':' | b'@' | b'+' | b'=' | b'-'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('\'');
+    for ch in arg.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 fn run_oci_manifest(ctx: &mut Ctx, args: &BundleOciManifestArgs) -> CliResult<Exit> {
     let reference = args.reference.trim();
     if reference.is_empty() || reference.contains(char::is_whitespace) {
@@ -768,7 +855,18 @@ fn run_oci_manifest(ctx: &mut Ctx, args: &BundleOciManifestArgs) -> CliResult<Ex
             "invalid --ref: expected REGISTRY/REPO:TAG with no whitespace",
         ));
     }
-    let (_file, bundle_manifest, _bundle_bytes) = open_and_read_manifest(&args.bundle)?;
+    let (mut file, bundle_manifest, _bundle_bytes) = open_and_read_manifest(&args.bundle)?;
+    let (actual_payload_sha, _) = hash_remaining(&mut file)?;
+    if !actual_payload_sha.eq_ignore_ascii_case(&bundle_manifest.sha256) {
+        return Err(CliError::new(
+            Exit::CORRUPT,
+            format!(
+                "bundle SHA-256 verification failed: expected {}, got {actual_payload_sha}",
+                bundle_manifest.sha256
+            ),
+        ));
+    }
+    drop(file);
     let (bundle_sha, bundle_size) = sha256_file(&args.bundle)?;
     let blob_digest = format!("sha256:{bundle_sha}");
     let title = args
@@ -823,11 +921,12 @@ fn run_oci_manifest(ctx: &mut Ctx, args: &BundleOciManifestArgs) -> CliResult<Ex
         "annotations": annotations
     });
 
+    let ref_q = shell_quote(reference);
+    let blob_arg_q = shell_quote(&format!("{}:{BUNDLE_MEDIA_TYPE}", args.bundle.display()));
     let oras_push = format!(
-        "oras push --artifact-type {BUNDLE_MEDIA_TYPE} {reference} {}:{BUNDLE_MEDIA_TYPE}",
-        args.bundle.display()
+        "oras push --artifact-type {BUNDLE_MEDIA_TYPE} {ref_q} {blob_arg_q}"
     );
-    let oras_pull = format!("oras pull {reference}");
+    let oras_pull = format!("oras pull {ref_q}");
 
     let report = BundleOciReport {
         reference: reference.to_string(),
@@ -921,5 +1020,37 @@ mod tests {
         let (mut tf, tm, _) = open_and_read_manifest(&tampered).expect("header still valid");
         let (tsha, _) = hash_remaining(&mut tf).expect("hash tampered");
         assert_ne!(tsha, tm.sha256);
+
+        // oci-manifest rejects tampered payload.
+        let mut ctx = Ctx::with_sinks(false, Box::new(Vec::new()), Box::new(Vec::new()));
+        let oci_err = run_oci_manifest(
+            &mut ctx,
+            &BundleOciManifestArgs {
+                bundle: tampered,
+                reference: "ghcr.io/example/db:v1".to_string(),
+            },
+        )
+        .expect_err("tampered payload must fail oci-manifest");
+        assert_eq!(oci_err.exit, Exit::CORRUPT);
+
+        // Unsupported format_version rejected.
+        let mut bad_manifest = manifest.clone();
+        bad_manifest.format_version = BUNDLE_FORMAT_VERSION + 1;
+        let bad_json = serde_json::to_vec(&bad_manifest).expect("json");
+        let mut bad_ver = Vec::new();
+        bad_ver.extend_from_slice(BUNDLE_MAGIC);
+        bad_ver.extend_from_slice(&(bad_json.len() as u32).to_le_bytes());
+        bad_ver.extend_from_slice(&bad_json);
+        bad_ver.extend_from_slice(b"hello world payload");
+        let bad_ver_path = dir.path().join("v2.pgabundle");
+        std::fs::write(&bad_ver_path, bad_ver).expect("write v2");
+        assert_eq!(open_and_read_manifest(&bad_ver_path).unwrap_err().exit, Exit::CORRUPT);
+    }
+
+    #[test]
+    fn shell_quote_escapes_special_characters() {
+        assert_eq!(shell_quote("ghcr.io/org/db:1.0"), "ghcr.io/org/db:1.0");
+        assert_eq!(shell_quote("my dir/db$(id).pgabundle"), "'my dir/db$(id).pgabundle'");
+        assert_eq!(shell_quote("it's.pgabundle"), "'it'\\''s.pgabundle'");
     }
 }
