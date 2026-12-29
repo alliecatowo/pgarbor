@@ -20,6 +20,7 @@ pub mod initdb;
 pub mod inspect;
 pub mod man;
 pub mod mcp;
+pub mod migrate;
 pub mod postgres_front;
 pub mod promote;
 pub mod restore;
