@@ -617,8 +617,11 @@ def _is_match_guard_if(clean: str, if_idx: int) -> bool:
                 if clean[after_ws:after_ws + 2] in ("&&", "||", "==", "!=", "<=", ">="):
                     p = after_ws + 2
                     continue
-                if after_ws < n and clean[after_ws] in (".", "?", "+", "-", "*", "/", "<", ">", "&", "|", "^"):
+                if after_ws < n and clean[after_ws] in (".", "?", "+", "-", "*", "/", "%", "<", ">", "&", "|", "^"):
                     p = after_ws + 1
+                    continue
+                if _kw_at(clean, after_ws, "else"):
+                    p = after_ws + 4
                     continue
                 return False
             brace += 1
@@ -843,8 +846,9 @@ def _strip_cfg_test_blocks(
                             tail = _skip_ws(clean, after_brace)
                             if is_macro_brace and tail < n and (
                                 clean[tail:tail + 2] in ("=>", "&&", "==", "!=", "<=", ">=")
-                                or clean[tail] in ("|", ".", "?", "<", ">", "+", "-", "*", "/")
+                                or clean[tail] in ("|", ".", "?", "<", ">", "+", "-", "*", "/", "%", "^", "&")
                                 or _kw_at(clean, tail, "as")
+                                or _kw_at(clean, tail, "else")
                                 or (_kw_at(clean, tail, "if") and _is_match_guard_if(clean, tail))
                             ):
                                 idx = after_brace
@@ -1615,6 +1619,17 @@ def _self_test() -> int:
         "    #[cfg(test)] calc_mul! { 1 } * 2;\n"
         "    #[cfg(test)] calc_div! { 1 } / 2;\n"
         "    #[cfg(test)] calc_as! { 1 } as usize;\n"
+        "    #[cfg(test)] calc_mod! { 5 } % 2;\n"
+        "    #[cfg(test)] calc_xor! { 5 } ^ 2;\n"
+        "    #[cfg(test)] calc_and! { 5 } & 2;\n"
+        "    #[cfg(test)] mac_else! { 1 } else { 2 };\n"
+        "    match v {\n"
+        "        #[cfg(test)]\n"
+        "        pat_e! { x } if if cond { mac_a! { x } } else { mac_b! { x } } % 2 == 0 => { test_else_guard(); },\n"
+        "        #[cfg(test)]\n"
+        "        pat_b! { x } if mac_c! { x } ^ 1 & 3 != 0 => { test_bit_guard(); },\n"
+        "        _ => prod_after_w50_match(),\n"
+        "    }\n"
         "    after_all_conts();\n"
         "}\n"
     )
@@ -1622,9 +1637,11 @@ def _self_test() -> int:
     for gone in (
         "let _ = 1", "test_struct_guard", "calc_eq", "calc_ne", "calc_lt", "calc_le",
         "calc_gt", "calc_ge", "calc_add", "calc_sub", "calc_mul", "calc_div", "calc_as",
+        "calc_mod", "calc_xor", "calc_and", "mac_else", "test_else_guard", "test_bit_guard",
+        "mac_a", "mac_b", "mac_c",
     ):
         assert gone not in mc_stripped, f"{gone!r} should be stripped"
-    for kept in ("prod_if_after_macro()", "assert_prod()", "prod_match_arm()", "after_all_conts()"):
+    for kept in ("prod_if_after_macro()", "assert_prod()", "prod_match_arm()", "prod_after_w50_match()", "after_all_conts()"):
         assert kept in mc_stripped, f"{kept!r} should be preserved"
     assert mc_stripped.count("{") == mc_stripped.count("}"), mc_stripped
 

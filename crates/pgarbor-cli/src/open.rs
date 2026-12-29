@@ -341,6 +341,79 @@ fn read_container_page_generation(container: &Container) -> pgarbor_common::Resu
     Ok(id_gen.max(bkp_gen).max(repl_gen))
 }
 
+/// Minimal read-only [`pgarbor_storage::FileIo`] wrapper for `O_NOFOLLOW`-opened sidecar files.
+#[derive(Debug)]
+struct ReadOnlyWalFile(std::fs::File);
+
+impl pgarbor_storage::FileIo for ReadOnlyWalFile {
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::FileExt::read_at(&self.0, buf, offset)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::FileExt::seek_read(&self.0, buf, offset)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (offset, buf);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "positional I/O unsupported on this target",
+            ))
+        }
+    }
+
+    fn write_at(&self, _offset: u64, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file opened read-only"))
+    }
+
+    fn sync_data(&self) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file opened read-only"))
+    }
+
+    fn sync_all(&self) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file opened read-only"))
+    }
+
+    fn len(&self) -> std::io::Result<u64> {
+        Ok(self.0.metadata()?.len())
+    }
+
+    fn set_len(&self, _len: u64) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file opened read-only"))
+    }
+
+    fn try_lock(&self, _mode: pgarbor_storage::LockMode) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "locking unsupported"))
+    }
+
+    fn unlock(&self) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "locking unsupported"))
+    }
+}
+
+/// Peek `PGAWAL02` ring metadata from `wal_path` read-only without following symlinks.
+pub(crate) fn inspect_wal_ring_meta_readonly(
+    wal_path: &Path,
+) -> Option<pgarbor_storage::wal::WalRingMeta> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(wal_path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    pgarbor_storage::wal::peek_wal_ring_meta(&ReadOnlyWalFile(file), wal_path)
+        .ok()
+        .flatten()
+}
+
 /// Inspect `<path>.wal` read-only against `container`'s superblock and `page_generation`.
 pub(crate) fn inspect_wal_sidecar(path: &Path, container: &Container) -> WalSidecarStatus {
     use pgarbor_storage::{OpenMode, Vfs as _};

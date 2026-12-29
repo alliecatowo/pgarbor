@@ -443,12 +443,16 @@ fn wal_check(path: &Path) -> DoctorCheck {
             Some("stop the process holding the database lock before inspecting the micro-WAL"),
         ),
         Err(e) if e.sqlstate.as_deref() == Some(pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE.code())
-            && e.message.contains("un-checkpointed frame") => check(
-            "wal",
-            "warn",
-            format!("micro-WAL \"{}\" present: {}", wal_path.display(), e.message),
-            Some("open the database writable (without --read-only) to replay and checkpoint pending micro-WAL frames"),
-        ),
+            && e.message.contains("un-checkpointed frame") => {
+            let ring_meta = crate::open::inspect_wal_ring_meta_readonly(&wal_path);
+            check_with_wal_ring(
+                "wal",
+                "warn",
+                format!("micro-WAL \"{}\" present: {}{}", wal_path.display(), e.message, wal_ring_suffix(ring_meta)),
+                Some("open the database writable (without --read-only) to replay and checkpoint pending micro-WAL frames"),
+                ring_meta,
+            )
+        }
         Err(e) => check(
             "wal",
             "fail",

@@ -353,10 +353,6 @@ fn skip_cte_col_list_to_set(tokens: &[Tok], mut i: usize) -> Option<usize> {
     let mut saw_col = false;
     let mut expect_col = true;
     while i < tokens.len() {
-        if tokens[i].kind == TokKind::LParen {
-            i = skip_parens(tokens, i);
-            continue;
-        }
         if tokens[i].kind == TokKind::Semi {
             break;
         }
@@ -382,6 +378,67 @@ fn skip_cte_col_list_to_set(tokens: &[Tok], mut i: usize) -> Option<usize> {
     None
 }
 
+/// Skip one PostgreSQL `AexprConst` expression inside `CYCLE ... TO <expr> DEFAULT <expr>`.
+/// Fails closed (returns `None`) if a statement boundary or clause verb appears.
+fn skip_cycle_const_expr(tokens: &[Tok], mut i: usize) -> Option<usize> {
+    let start = i;
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        match &tok.kind {
+            TokKind::Semi | TokKind::Comma | TokKind::RParen => break,
+            TokKind::LParen => i = skip_parens(tokens, i),
+            TokKind::StringLit(_)
+            | TokKind::EscStringLit
+            | TokKind::UnicodeEscape
+            | TokKind::Other
+            | TokKind::Dot => i += 1,
+            TokKind::Ident(_) => {
+                if i == start {
+                    break;
+                }
+                i += 1;
+            }
+            TokKind::Word(w) => {
+                if matches!(w.as_str(), "DEFAULT" | "USING") {
+                    break;
+                }
+                if matches!(
+                    w.as_str(),
+                    "SELECT"
+                        | "INSERT"
+                        | "UPDATE"
+                        | "DELETE"
+                        | "MERGE"
+                        | "WITH"
+                        | "CREATE"
+                        | "ALTER"
+                        | "DROP"
+                        | "TRUNCATE"
+                        | "COPY"
+                        | "LOCK"
+                        | "GRANT"
+                        | "REVOKE"
+                        | "EXPLAIN"
+                        | "DO"
+                        | "CALL"
+                        | "SET"
+                        | "RESET"
+                        | "DISCARD"
+                        | "VACUUM"
+                        | "ANALYZE"
+                        | "ANALYSE"
+                        | "FROM"
+                        | "WHERE"
+                ) {
+                    return None;
+                }
+                i += 1;
+            }
+        }
+    }
+    (i > start).then_some(i)
+}
+
 fn skip_cte_search_and_cycle(tokens: &[Tok], mut i: usize) -> usize {
     // PG 18.7 gram.y:
     //   SEARCH {BREADTH|DEPTH} FIRST BY col [, ...] SET col
@@ -405,25 +462,23 @@ fn skip_cte_search_and_cycle(tokens: &[Tok], mut i: usize) -> usize {
             Some(next) => i = next,
             None => return saved,
         }
-        let mut found_using = false;
-        while i < tokens.len() {
-            if tokens[i].kind == TokKind::LParen {
-                i = skip_parens(tokens, i);
-                continue;
+        if tokens.get(i).is_some_and(|t| t.is_kw("TO")) {
+            let Some(after_to) = skip_cycle_const_expr(tokens, i + 1) else {
+                return saved;
+            };
+            if !tokens.get(after_to).is_some_and(|t| t.is_kw("DEFAULT")) {
+                return saved;
             }
-            if tokens[i].kind == TokKind::Semi {
-                break;
-            }
-            if tokens[i].is_kw("USING") {
-                if tokens.get(i + 1).and_then(Tok::ident_lower).is_some() {
-                    i += 2;
-                    found_using = true;
-                }
-                break;
-            }
-            i += 1;
+            let Some(after_default) = skip_cycle_const_expr(tokens, after_to + 1) else {
+                return saved;
+            };
+            i = after_default;
         }
-        if !found_using {
+        if tokens.get(i).is_some_and(|t| t.is_kw("USING"))
+            && tokens.get(i + 1).and_then(Tok::ident_lower).is_some()
+        {
+            i += 2;
+        } else {
             return saved;
         }
     }
@@ -795,7 +850,8 @@ fn check_sql(
         }
         let explain_body = explain_analyzed_body(stmt_tokens);
         let explain_verb = explain_body.and_then(|b| match &b.get(main_verb_index(b).unwrap_or(0))?.kind { TokKind::Word(w) => Some(w.as_str()), _ => None });
-        let is_opaque = matches!(verb, "DO" | "CALL" | "PREPARE" | "EXECUTE") || explain_verb.is_some_and(|v| matches!(v, "DO" | "CALL" | "PREPARE" | "EXECUTE"));
+        let is_opaque = matches!(verb, "DO" | "CALL" | "PREPARE" | "EXECUTE" | "SEARCH" | "CYCLE")
+            || explain_verb.is_some_and(|v| matches!(v, "DO" | "CALL" | "PREPARE" | "EXECUTE" | "SEARCH" | "CYCLE"));
         if policy.block_truncate && (verb == "TRUNCATE" || explain_verb == Some("TRUNCATE") || is_opaque) {
             push_v(&mut violations, "block_truncate", format!("{verb} statement is blocked by block_truncate policy"));
         }
@@ -1120,5 +1176,22 @@ mod tests {
         assert!(!check_sql("WITH RECURSIVE r(set, b) AS (SELECT 1, 2 UNION ALL SELECT set+1, b FROM r WHERE set<3) CYCLE set, b SET is_cycle TO 'Y' DEFAULT 'N' USING path SELECT * INTO new_t FROM r", &ddl, None, None).unwrap().ok);
         assert!(!check_sql("WITH RECURSIVE r(a, set) AS (SELECT 1, 2 UNION ALL SELECT a+1, set FROM r WHERE a<3) CYCLE a, set SET set USING path DELETE FROM users", &p, None, None).unwrap().ok);
         assert!(!check_sql("WITH RECURSIVE r(a, set) AS (SELECT 1, 2 UNION ALL SELECT a+1, set FROM r WHERE a<3) SEARCH DEPTH FIRST BY a, set SET ord, d AS (DELETE FROM users) SELECT * FROM r", &p, None, None).unwrap().ok);
+        // Wave 50: malformed CYCLE missing its own USING must not swallow DELETE FROM users USING t.
+        let dml_only = GuardPolicy { block_unbounded_dml: true, ..GuardPolicy::default() };
+        for malformed in [
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle DELETE FROM users USING t",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 'Y' DELETE FROM users USING t",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 'Y' DEFAULT 'N' DELETE FROM users USING t",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 'Y' DEFAULT 'N' USING 'bad' DELETE FROM users USING t",
+            "EXPLAIN (ANALYZE) WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle DELETE FROM users USING t",
+        ] {
+            let res = check_sql(malformed, &dml_only, None, None).unwrap();
+            assert!(!res.ok, "expected malformed CYCLE blocked: {malformed}");
+        }
+        // Valid CYCLE with TO/DEFAULT (including string/numeric/cast forms) still parses through to the main verb.
+        assert!(check_sql("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 'Y' DEFAULT 'N' USING path SELECT * FROM r", &dml_only, None, None).unwrap().ok);
+        assert!(check_sql("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 1 DEFAULT 0 USING path SELECT * FROM r", &dml_only, None, None).unwrap().ok);
+        assert!(check_sql("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 'Y'::text DEFAULT 'N'::text USING path DELETE FROM users USING t WHERE users.id = t.id", &dml_only, None, None).unwrap().ok);
+        assert!(!check_sql("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO -1 DEFAULT 0 USING path DELETE FROM users USING t", &dml_only, None, None).unwrap().ok);
     }
 }
