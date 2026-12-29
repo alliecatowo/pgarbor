@@ -308,7 +308,7 @@ function stripStringsAndComments(sql) {
                 i += 2;
             }
             else {
-                out += ch === "\n" ? "\n" : " ";
+                out += ch === "\n" || ch === "\r" ? ch : " ";
                 i += 1;
             }
             continue;
@@ -320,14 +320,14 @@ function stripStringsAndComments(sql) {
                 dollarTag = null;
             }
             else {
-                out += ch === "\n" ? "\n" : " ";
+                out += ch === "\n" || ch === "\r" ? ch : " ";
                 i += 1;
             }
             continue;
         }
         if (inSingle) {
             if (escapeSingle && ch === "\\" && i + 1 < sql.length) {
-                out += next === "\n" ? " \n" : "  ";
+                out += next === "\n" || next === "\r" ? ` ${next}` : "  ";
                 i += 2;
             }
             else if (ch === "'" && next === "'") {
@@ -340,7 +340,7 @@ function stripStringsAndComments(sql) {
                     out += " ";
                     i += 1;
                     while (i <= contQuote) {
-                        out += sql[i] === "\n" ? "\n" : " ";
+                        out += sql[i] === "\n" || sql[i] === "\r" ? sql[i] : " ";
                         i += 1;
                     }
                 }
@@ -352,7 +352,7 @@ function stripStringsAndComments(sql) {
                 }
             }
             else {
-                out += ch === "\n" ? "\n" : " ";
+                out += ch === "\n" || ch === "\r" ? ch : " ";
                 i += 1;
             }
             continue;
@@ -368,7 +368,7 @@ function stripStringsAndComments(sql) {
                 i += 1;
             }
             else {
-                out += ch === "\n" ? "\n" : " ";
+                out += ch === "\n" || ch === "\r" ? ch : " ";
                 i += 1;
             }
             continue;
