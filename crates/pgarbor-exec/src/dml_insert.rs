@@ -107,6 +107,7 @@ fn eval_nextval_default(
     let res = ex.txn().seq_nextval(seq_oid, &params);
     ex.txn().set_temp_writes(prev_temp);
     let v = res?;
+    crate::session_fns::record_seq_io(ex, seq_oid);
     let datum = match target_ty.oid {
         oids::INT8 => Datum::Int8(v),
         oids::INT4 => i32::try_from(v)
@@ -1352,6 +1353,22 @@ fn build_bulk_index_run(
 /// parallel on disjoint keys.
 const BULK_INSERT_MIN: usize = 128;
 
+fn reserve_seq_batch_counted(
+    ex: &mut Executor,
+    seq_oid: Oid,
+    params: &pgarbor_core::SequenceParams,
+    is_temp: bool,
+    n: usize,
+) -> Result<Option<Vec<i64>>> {
+    let prev_temp = ex.txn().set_temp_writes(is_temp);
+    let reserved = ex.txn().reserve_sequence_batch(seq_oid, params, n);
+    ex.txn().set_temp_writes(prev_temp);
+    if matches!(&reserved, Ok(Some(_))) {
+        crate::session_fns::record_seq_io(ex, seq_oid);
+    }
+    reserved
+}
+
 /// Bulk plain-table `INSERT` fast path: batches sequence `nextval` reservations, allocates all
 /// rowids in one `alloc_rows` call, checks unique B-tree indexes once via `scan_rev(limit 1)`
 /// when keys are strictly ascending and uncontended, emits sorted runs directly onto the overlay,
@@ -1539,9 +1556,7 @@ pub(crate) fn insert_rows_bulk(
             };
             (params, seq.persistence == Persistence::Temp)
         };
-        let prev_temp = ex.txn().set_temp_writes(is_temp);
-        let reserved = ex.txn().reserve_sequence_batch(*seq_oid, &params, n);
-        ex.txn().set_temp_writes(prev_temp);
+        let reserved = reserve_seq_batch_counted(ex, *seq_oid, &params, is_temp, n);
         let Some(vals) = reserved? else {
             // Only safe to fall back to row-by-row if no earlier sequence already reserved a block.
             if seq_batches.is_empty() {

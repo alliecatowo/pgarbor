@@ -22,13 +22,14 @@
 //!   Errors: unknown OID or a non-table relation kind -> XX000 `cache lookup failed for relation N`
 //!   (`error::relation_vanished`).
 use crate::plfunc::{LANG_C, LANG_INTERNAL};
+#[cfg(test)]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
-use std::fmt::{self, Write as _};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use pgarbor_catalog::index_am::{key_encoding_type, key_rule, support_proc, KeyRule, key_check, KeyCheck, returnable};
 use pgarbor_catalog::model::{
@@ -36,13 +37,16 @@ use pgarbor_catalog::model::{
     RelKind, StoredExpr,
 };
 use pgarbor_catalog::partition::all_partitions_of;
+use pgarbor_catalog::persist::CatalogVersion;
 use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::coerce::coerce_assignment;
 use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, BoundArg, ExprCtx};
 use pgarbor_sql::binder::stored::{bind_stored_expr, spell_out_row};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
+use pgarbor_types::anon_record::RecordShapes;
 use pgarbor_types::catalog_data::Volatility;
+use pgarbor_types::context::IoConfig;
 use pgarbor_sql::source::SourceMap;
 use pgarbor_types::keycodec::KeyColumn;
 use pgarbor_types::varlena::Compression;
@@ -352,11 +356,178 @@ impl TableDesc {
     }
 }
 
+const TABLE_DESC_CACHE_MAX: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TableDescCacheKey {
+    scope_id: usize,
+    catalog_version: CatalogVersion,
+    io_hash: u64,
+    database_oid: Oid,
+    search_path_hash: u64,
+    rel_oid: Oid,
+}
+
+struct TableDescCacheEntry {
+    owner: Weak<RecordShapes>,
+    io: IoConfig,
+    search_path: Vec<Oid>,
+    desc: Rc<TableDesc>,
+}
+
+struct TableDescCache {
+    map: HashMap<TableDescCacheKey, TableDescCacheEntry>,
+    order: VecDeque<TableDescCacheKey>,
+    #[cfg(test)]
+    hits: Cell<u64>,
+    #[cfg(test)]
+    misses: Cell<u64>,
+}
+
+impl TableDescCache {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            #[cfg(test)]
+            hits: Cell::new(0),
+            #[cfg(test)]
+            misses: Cell::new(0),
+        }
+    }
+
+    fn get(
+        &self,
+        key: &TableDescCacheKey,
+        shapes: &Arc<RecordShapes>,
+        io: &IoConfig,
+        search_path: &[Oid],
+    ) -> Option<Rc<TableDesc>> {
+        if let Some(entry) = self.map.get(key)
+            && entry.owner.upgrade().is_some_and(|arc| Arc::ptr_eq(&arc, shapes))
+            && entry.io == *io
+            && entry.search_path == search_path
+        {
+            #[cfg(test)]
+            self.hits.set(self.hits.get() + 1);
+            return Some(Rc::clone(&entry.desc));
+        }
+        #[cfg(test)]
+        self.misses.set(self.misses.get() + 1);
+        None
+    }
+
+    fn insert(
+        &mut self,
+        key: TableDescCacheKey,
+        owner: Weak<RecordShapes>,
+        io: IoConfig,
+        search_path: Vec<Oid>,
+        desc: Rc<TableDesc>,
+    ) {
+        let entry = TableDescCacheEntry { owner, io, search_path, desc };
+        if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(key) {
+            e.insert(entry);
+            return;
+        }
+        while self.map.len() >= TABLE_DESC_CACHE_MAX {
+            if let Some(oldest) = self.order.pop_front() {
+                self.map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key);
+        self.map.insert(key, entry);
+    }
+}
+
+thread_local! {
+    static TABLE_DESC_CACHE: RefCell<TableDescCache> = RefCell::new(TableDescCache::new());
+}
+
+fn hash_value<T: Hash + ?Sized>(v: &T) -> u64 {
+    let mut h = DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+fn is_timestamp_sensitive_sql(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    const NEEDLES: &[&[u8]] = &[b"now", b"today", b"tomorrow", b"yesterday"];
+    NEEDLES.iter().any(|needle| {
+        bytes.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+    })
+}
+
+fn table_desc_cacheable(se: &SessionEnv, oid: Oid) -> bool {
+    let snap = se.env.snapshot();
+    let ver = snap.version();
+    if ver.over != 0
+        || ver.shared_over != 0
+        || se.stored_env.is_some()
+        || !se.env.renamed_labels().is_empty()
+    {
+        return false;
+    }
+    let Some(rel) = snap.relation(oid) else { return false };
+    if rel.persistence == pgarbor_catalog::model::Persistence::Temp {
+        return false;
+    }
+    if rel.columns.iter().any(|c| c.default.as_ref().is_some_and(|d| is_timestamp_sensitive_sql(&d.expr.sql))) {
+        return false;
+    }
+    if snap.constraints_of(oid).iter().any(|c| c.check.as_ref().is_some_and(|e| is_timestamp_sensitive_sql(&e.sql))) {
+        return false;
+    }
+    if snap.indexes_of(oid).iter().any(|i| {
+        i.predicate.as_ref().is_some_and(|p| is_timestamp_sensitive_sql(&p.sql))
+            || i.key_columns().iter().any(|k| k.expr.as_ref().is_some_and(|e| is_timestamp_sensitive_sql(&e.sql)))
+    }) {
+        return false;
+    }
+    true
+}
+
+fn table_desc_cache_key(se: &SessionEnv, shapes: &Arc<RecordShapes>, oid: Oid) -> TableDescCacheKey {
+    TableDescCacheKey {
+        scope_id: Arc::as_ptr(shapes) as usize,
+        catalog_version: se.env.snapshot().version(),
+        io_hash: hash_value(&se.io),
+        database_oid: se.env.database(),
+        search_path_hash: hash_value(se.env.search_path()),
+        rel_oid: oid,
+    }
+}
+
 /// Cached description of table `oid` (module docs, "Building").
 pub fn table_desc(cx: &ExecContext, oid: Oid) -> Result<Rc<TableDesc>> {
     let cached = cx.stmt.tables.borrow().get(&oid).cloned();
     if let Some(hit) = cached {
         return Ok(hit);
+    }
+    let cacheable = table_desc_cacheable(&cx.se, oid);
+    if cacheable {
+        let shapes = cx.se.env.shared_record_shapes();
+        let key = table_desc_cache_key(&cx.se, &shapes, oid);
+        if let Some(hit) = TABLE_DESC_CACHE.with(|c| {
+            c.borrow().get(&key, &shapes, &cx.se.io, cx.se.env.search_path())
+        }) {
+            cx.stmt.tables.borrow_mut().insert(oid, Rc::clone(&hit));
+            return Ok(hit);
+        }
+        let desc = Rc::new(build_table_desc(&cx.se, oid)?);
+        TABLE_DESC_CACHE.with(|c| {
+            c.borrow_mut().insert(
+                key,
+                Arc::downgrade(&shapes),
+                cx.se.io.clone(),
+                cx.se.env.search_path().to_vec(),
+                Rc::clone(&desc),
+            );
+        });
+        cx.stmt.tables.borrow_mut().insert(oid, Rc::clone(&desc));
+        return Ok(desc);
     }
     let desc = Rc::new(build_table_desc(&cx.se, oid)?);
     cx.stmt.tables.borrow_mut().insert(oid, Rc::clone(&desc));
@@ -886,19 +1057,30 @@ const BOUND_EXPR_CACHE_MAX: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct BoundExprCacheKey {
-    catalog_version: u64,
+    database_oid: Oid,
+    env_scope: usize,
+    catalog_version: CatalogVersion,
     rel_oid: Oid,
     sql_hash: u64,
     sql_len: usize,
     expr_ctx_tag: u8,
     target_type: Option<TypeId>,
-    io_date_style_hash: u64,
+    io_hash: u64,
+    search_path_hash: u64,
+    current_user: Oid,
+    temp_namespace: Option<Oid>,
 }
 
 struct BoundExprCacheEntry {
+    owner: Weak<RecordShapes>,
+    io: IoConfig,
+    search_path: Vec<Oid>,
     sql: String,
+    depends_on: Vec<pgarbor_catalog::model::ObjectAddress>,
     casts: Vec<pgarbor_catalog::model::StoredCast>,
     xml_names: Vec<Vec<String>>,
+    shapes: Vec<pgarbor_catalog::model::RelShape>,
+    generated_aliases: Vec<String>,
     expr: Arc<BoundExpr>,
 }
 
@@ -906,9 +1088,9 @@ struct BoundExprCache {
     map: HashMap<BoundExprCacheKey, BoundExprCacheEntry>,
     order: VecDeque<BoundExprCacheKey>,
     #[cfg(test)]
-    hits: u64,
+    hits: Cell<u64>,
     #[cfg(test)]
-    misses: u64,
+    misses: Cell<u64>,
 }
 
 impl BoundExprCache {
@@ -917,39 +1099,63 @@ impl BoundExprCache {
             map: HashMap::new(),
             order: VecDeque::new(),
             #[cfg(test)]
-            hits: 0,
+            hits: Cell::new(0),
             #[cfg(test)]
-            misses: 0,
+            misses: Cell::new(0),
         }
     }
 
-    fn get(&mut self, key: &BoundExprCacheKey, stored: &StoredExpr) -> Option<Arc<BoundExpr>> {
+    fn get(
+        &self,
+        key: &BoundExprCacheKey,
+        owner: &Arc<RecordShapes>,
+        io: &IoConfig,
+        search_path: &[Oid],
+        stored: &StoredExpr,
+    ) -> Option<Arc<BoundExpr>> {
         if let Some(entry) = self.map.get(key)
+            && entry.owner.upgrade().is_some_and(|arc| Arc::ptr_eq(&arc, owner))
+            && entry.io == *io
+            && entry.search_path == search_path
             && entry.sql == stored.sql
+            && entry.depends_on == stored.depends_on
             && entry.casts == stored.casts
             && entry.xml_names == stored.xml_names
+            && entry.shapes == stored.shapes
+            && entry.generated_aliases == stored.generated_aliases
         {
             #[cfg(test)]
-            {
-                self.hits += 1;
-            }
+            self.hits.set(self.hits.get() + 1);
             return Some(Arc::clone(&entry.expr));
         }
         #[cfg(test)]
-        {
-            self.misses += 1;
-        }
+        self.misses.set(self.misses.get() + 1);
         None
     }
 
-    fn insert(&mut self, key: BoundExprCacheKey, stored: &StoredExpr, expr: Arc<BoundExpr>) {
+    fn insert(
+        &mut self,
+        key: BoundExprCacheKey,
+        owner: Weak<RecordShapes>,
+        io: IoConfig,
+        search_path: Vec<Oid>,
+        stored: &StoredExpr,
+        expr: Arc<BoundExpr>,
+    ) {
+        let entry = BoundExprCacheEntry {
+            owner,
+            io,
+            search_path,
+            sql: stored.sql.clone(),
+            depends_on: stored.depends_on.clone(),
+            casts: stored.casts.clone(),
+            xml_names: stored.xml_names.clone(),
+            shapes: stored.shapes.clone(),
+            generated_aliases: stored.generated_aliases.clone(),
+            expr,
+        };
         if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(key) {
-            e.insert(BoundExprCacheEntry {
-                sql: stored.sql.clone(),
-                casts: stored.casts.clone(),
-                xml_names: stored.xml_names.clone(),
-                expr,
-            });
+            e.insert(entry);
             return;
         }
         while self.map.len() >= BOUND_EXPR_CACHE_MAX {
@@ -960,15 +1166,7 @@ impl BoundExprCache {
             }
         }
         self.order.push_back(key);
-        self.map.insert(
-            key,
-            BoundExprCacheEntry {
-                sql: stored.sql.clone(),
-                casts: stored.casts.clone(),
-                xml_names: stored.xml_names.clone(),
-                expr,
-            },
-        );
+        self.map.insert(key, entry);
     }
 }
 
@@ -976,41 +1174,26 @@ thread_local! {
     static BOUND_EXPR_CACHE: RefCell<BoundExprCache> = RefCell::new(BoundExprCache::new());
 }
 
-struct HashWriter<'a>(&'a mut DefaultHasher);
-
-impl fmt::Write for HashWriter<'_> {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.0.write(s.as_bytes());
-        Ok(())
-    }
-}
-
 fn bound_expr_cache_key(
     se: &SessionEnv,
+    shapes: &Arc<RecordShapes>,
     stored: &StoredExpr,
     rel_oid: Oid,
     target_type: Option<TypeId>,
 ) -> BoundExprCacheKey {
-    let mut vh = DefaultHasher::new();
-    se.env.snapshot().version().hash(&mut vh);
-    let catalog_version = vh.finish();
-
-    let mut sh = DefaultHasher::new();
-    stored.sql.hash(&mut sh);
-    let sql_hash = sh.finish();
-
-    let mut ioh = DefaultHasher::new();
-    let _ = write!(HashWriter(&mut ioh), "{:?}", se.io);
-    let io_date_style_hash = ioh.finish();
-
     BoundExprCacheKey {
-        catalog_version,
+        database_oid: se.env.database(),
+        env_scope: Arc::as_ptr(shapes) as usize,
+        catalog_version: se.env.snapshot().version(),
         rel_oid,
-        sql_hash,
+        sql_hash: hash_value(stored.sql.as_str()),
         sql_len: stored.sql.len(),
         expr_ctx_tag: u8::from(target_type.is_some()),
         target_type,
-        io_date_style_hash,
+        io_hash: hash_value(&se.io),
+        search_path_hash: hash_value(se.env.search_path()),
+        current_user: se.env.current_user(),
+        temp_namespace: se.env.existing_temp_namespace(),
     }
 }
 
@@ -1020,10 +1203,23 @@ fn bind_stored_text_as(
     rel_oid: Oid,
     target: Option<(&str, TypeId)>,
 ) -> Result<BoundExpr> {
-    let cache_key = bound_expr_cache_key(se, stored, rel_oid, target.map(|(_, ty)| ty));
-    if let Some(hit) = BOUND_EXPR_CACHE.with(|c| c.borrow_mut().get(&cache_key, stored)) {
-        return Ok((*hit).clone());
-    }
+    let ver = se.env.snapshot().version();
+    let cacheable = ver.over == 0
+        && ver.shared_over == 0
+        && se.stored_env.is_none()
+        && !is_timestamp_sensitive_sql(&stored.sql);
+    let cache_bundle = if cacheable {
+        let shapes = se.env.shared_record_shapes();
+        let key = bound_expr_cache_key(se, &shapes, stored, rel_oid, target.map(|(_, ty)| ty));
+        if let Some(hit) = BOUND_EXPR_CACHE.with(|c| {
+            c.borrow().get(&key, &shapes, &se.io, se.env.search_path(), stored)
+        }) {
+            return Ok((*hit).clone());
+        }
+        Some((shapes, key))
+    } else {
+        None
+    };
     let env = se.stored_text_env();
     let ctx = BindContext {
         env: &env,
@@ -1060,7 +1256,18 @@ fn bind_stored_text_as(
             coerce_assignment(&mut binder, &BoundArg::new(bound, None), name, ty)?
         }
     };
-    BOUND_EXPR_CACHE.with(|c| c.borrow_mut().insert(cache_key, stored, Arc::new(result.clone())));
+    if let Some((shapes, key)) = cache_bundle {
+        BOUND_EXPR_CACHE.with(|c| {
+            c.borrow_mut().insert(
+                key,
+                Arc::downgrade(&shapes),
+                se.io.clone(),
+                se.env.search_path().to_vec(),
+                stored,
+                Arc::new(result.clone()),
+            );
+        });
+    }
     Ok(result)
 }
 
@@ -1320,13 +1527,13 @@ mod tests {
 
         let before = BOUND_EXPR_CACHE.with(|c| {
             let st = c.borrow();
-            (st.hits, st.misses)
+            (st.hits.get(), st.misses.get())
         });
         let _first = bind_stored_text(&se1, &stored, t)?;
         let _second = bind_stored_text(&se1, &stored, t)?;
         let after_two = BOUND_EXPR_CACHE.with(|c| {
             let st = c.borrow();
-            (st.hits, st.misses)
+            (st.hits.get(), st.misses.get())
         });
         assert_eq!(after_two.1, before.1 + 1, "first bind should miss");
         assert_eq!(after_two.0, before.0 + 1, "second bind at same version should hit");
@@ -1341,8 +1548,26 @@ mod tests {
             method: b'b',
         });
         let _third = bind_stored_text(&se1, &altered_casts, t)?;
-        let after_cast_change = BOUND_EXPR_CACHE.with(|c| c.borrow().misses);
+        let after_cast_change = BOUND_EXPR_CACHE.with(|c| c.borrow().misses.get());
         assert_eq!(after_cast_change, after_two.1 + 1, "cast change must miss");
+
+        // Changing stored.depends_on with identical SQL must miss.
+        let mut altered_deps = stored.clone();
+        altered_deps.depends_on.push(pgarbor_catalog::model::ObjectAddress::relation(t));
+        let _dep_miss = bind_stored_text(&se1, &altered_deps, t)?;
+        let after_dep_change = BOUND_EXPR_CACHE.with(|c| c.borrow().misses.get());
+        assert_eq!(after_dep_change, after_cast_change + 1, "depends_on change must miss");
+
+        // Timestamp-sensitive SQL bypasses cache completely.
+        let ts_stored = StoredExpr::new("('now'::timestamp IS NOT NULL)");
+        let _ts1 = bind_stored_text(&se1, &ts_stored, t)?;
+        let _ts2 = bind_stored_text(&se1, &ts_stored, t)?;
+        let after_ts = BOUND_EXPR_CACHE.with(|c| {
+            let st = c.borrow();
+            (st.hits.get(), st.misses.get())
+        });
+        assert_eq!(after_ts.0, after_two.0, "timestamp-sensitive expr must not hit");
+        assert_eq!(after_ts.1, after_dep_change, "timestamp-sensitive expr must bypass cache");
 
         // DDL version bump invalidates automatically.
         let (_, env2) = testing::run(&mut kv, &env, |x| {
@@ -1351,8 +1576,101 @@ mod tests {
         assert_ne!(env.snapshot().version(), env2.snapshot().version());
         let se2 = session(env2, &guc, &services, &rng);
         let _fourth = bind_stored_text(&se2, &stored, t)?;
-        let after_ddl = BOUND_EXPR_CACHE.with(|c| c.borrow().misses);
-        assert_eq!(after_ddl, after_cast_change + 1, "DDL bump must miss");
+        let after_ddl = BOUND_EXPR_CACHE.with(|c| c.borrow().misses.get());
+        assert_eq!(after_ddl, after_dep_change + 1, "DDL bump must miss");
+        Ok(())
+    }
+
+    #[test]
+    fn table_desc_cache_handles_ddl_io_uncommitted_rollback_and_renamed_labels() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (t, env) = make_table(
+            &mut kv,
+            &env,
+            "t_td_cache",
+            vec![ColumnSpec::new("a", TypeId::INT4)],
+            Vec::new(),
+        )?;
+        let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
+        let mut txn = MemTxn::new();
+
+        // Hit across separate statements at the same committed version and IoConfig.
+        let cx1 = ExecContext::new(&mut txn, session(env.clone(), &guc, &services, &rng));
+        let d1 = table_desc(&cx1, t)?;
+        let cx2 = ExecContext::new(&mut txn, session(env.clone(), &guc, &services, &rng));
+        let d2 = table_desc(&cx2, t)?;
+        assert!(Rc::ptr_eq(&d1, &d2), "second statement should hit TableDescCache");
+
+        // SET DateStyle / TimeZone invalidates (different IoConfig).
+        let mut io_dmy = IoConfig::default();
+        io_dmy.date_order = pgarbor_types::context::DateOrder::Dmy;
+        let se_dmy = SessionEnv::new(env.clone(), io_dmy, &guc, &services, &rng, 0, 0);
+        let cx_dmy = ExecContext::new(&mut txn, se_dmy);
+        let d_dmy = table_desc(&cx_dmy, t)?;
+        assert!(!Rc::ptr_eq(&d1, &d_dmy), "DateStyle change must miss");
+
+        let mut io_tz = IoConfig::default();
+        io_tz.time_zone = pgarbor_types::context::TimeZoneSetting::Fixed { name: "+01:00".into(), secs_east: 3600 };
+        let se_tz = SessionEnv::new(env.clone(), io_tz, &guc, &services, &rng, 0, 0);
+        let cx_tz = ExecContext::new(&mut txn, se_tz);
+        let d_tz = table_desc(&cx_tz, t)?;
+        assert!(!Rc::ptr_eq(&d1, &d_tz), "TimeZone change must miss");
+
+        // Uncommitted DDL (over != 0) bypasses TableDescCache.
+        let mut uncommitted_data = env.snapshot().data().clone();
+        let mut uncommitted_ver = env.snapshot().version();
+        uncommitted_ver.counter += 1;
+        uncommitted_ver.stamp += 10;
+        uncommitted_ver.over = env.snapshot().version().stamp.max(1);
+        if let Some(rel) = uncommitted_data.relations.get_mut(&t) {
+            let mut tmp_col = rel.columns[0].clone();
+            tmp_col.attnum = 2;
+            tmp_col.name = "tmp_col".into();
+            rel.columns.push(tmp_col);
+        }
+        let uncommitted_snap = CatalogSnapshot::build(uncommitted_ver, uncommitted_data)?;
+        let uncommitted_se = session(env.with_snapshot(uncommitted_snap), &guc, &services, &rng);
+        assert!(!table_desc_cacheable(&uncommitted_se, t), "over != 0 must bypass");
+        let cx_unc = ExecContext::new(&mut txn, uncommitted_se);
+        let d_unc = table_desc(&cx_unc, t)?;
+        assert_eq!(d_unc.ncols(), 2);
+
+        // Rollback to committed env reuses original committed descriptor (1 column).
+        let cx_rb = ExecContext::new(&mut txn, session(env.clone(), &guc, &services, &rng));
+        let d_rb = table_desc(&cx_rb, t)?;
+        assert!(Rc::ptr_eq(&d1, &d_rb), "rollback should see original committed TableDesc");
+        assert_eq!(d_rb.ncols(), 1);
+
+        // Committed DDL bump invalidates TableDescCache.
+        let (_, env2) = testing::run(&mut kv, &env, |x| {
+            x.add_column(t, &ColumnSpec::new("b", TypeId::INT4), false).map(|_| ())
+        })?;
+        let cx_ddl = ExecContext::new(&mut txn, session(env2.clone(), &guc, &services, &rng));
+        let d_ddl = table_desc(&cx_ddl, t)?;
+        assert_eq!(d_ddl.ncols(), 2);
+        assert!(!Rc::ptr_eq(&d1, &d_ddl));
+
+        // Non-empty renamed_labels bypasses TableDescCache.
+        let mut enum_oid = 0;
+        let (_, env_enum) = testing::run(&mut kv, &env2, |x| {
+            let spec = pgarbor_catalog::ddl::spec::CreateEnumSpec {
+                namespace: pgarbor_catalog::builtin::PUBLIC_NAMESPACE,
+                name: "mood_td".into(),
+                owner: env2.current_user(),
+                labels: vec!["ok".into()],
+            };
+            enum_oid = x.create_enum(&spec)?;
+            Ok(())
+        })?;
+        let (_, env_renamed) = testing::run(&mut kv, &env_enum, |x| {
+            x.rename_enum_value(enum_oid, "ok", "good")
+        })?;
+        let with_renames = env_enum
+            .clone()
+            .with_transaction_catalog(Some(env_renamed.snapshot().clone()), true);
+        assert!(!with_renames.renamed_labels().is_empty(), "renamed_labels should be non-empty");
+        let se_ren = session(with_renames, &guc, &services, &rng);
+        assert!(!table_desc_cacheable(&se_ren, t), "renamed_labels must bypass");
         Ok(())
     }
 }

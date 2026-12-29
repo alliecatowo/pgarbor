@@ -548,12 +548,14 @@ pub(crate) fn validate_auto_conf(db: &Database) -> Result<()> {
 /// Load `ServerSettings` and validate/apply `wal_sync_method` against that exact loaded snapshot
 /// before mutating live engine state.
 pub(crate) fn reload_server_settings_atomic(db: &Database) -> Result<()> {
-    validate_auto_conf(db)?;
+    let entries = db.engine().branches().auto_conf()?;
+    let method = validate_wal_sync_method_entries(&entries)?
+        .unwrap_or(db.inner.default_wal_sync_method);
     db.inner.server.load(&db.inner.engine)?;
     let loaded = db.inner.server.current();
-    let method = validate_wal_sync_method_entries(&loaded.entries)?
-        .unwrap_or(db.inner.default_wal_sync_method);
-    db.inner.engine.set_wal_sync_method(method);
+    let effective = validate_wal_sync_method_entries(&loaded.entries)?
+        .unwrap_or(method);
+    db.inner.engine.set_wal_sync_method(effective);
     Ok(())
 }
 

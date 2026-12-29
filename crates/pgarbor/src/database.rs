@@ -298,7 +298,7 @@ impl Database {
         stack::deep(|| {
             let path: PathBuf = path.as_ref().to_path_buf();
             server_config::check_start_settings(&opts.settings)?;
-            let engine = Engine::create(&path, &opts.to_engine_options())?;
+            let engine = Engine::create(&path, &opts.try_to_engine_options()?)?;
             let db = Database::from_engine(engine, opts, path);
             let initial = db.inner.opts.initial_branch.clone();
             bootstrap::bootstrap_branch(&db, &BranchRef::name(initial))?;
@@ -313,7 +313,7 @@ impl Database {
         stack::deep(|| {
             let path: PathBuf = path.as_ref().to_path_buf();
             server_config::check_start_settings(&opts.settings)?;
-            let engine = Engine::open(&path, &opts.to_engine_options())?;
+            let engine = Engine::open(&path, &opts.try_to_engine_options()?)?;
             let db = Database::from_engine(engine, opts, path);
             db.inner.server.load(&db.inner.engine)?;
             if !db.inner.opts.read_only {

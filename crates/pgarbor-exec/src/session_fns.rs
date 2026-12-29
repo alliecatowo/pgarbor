@@ -371,6 +371,13 @@ fn sleep_for(ex: &Executor, total: Duration) -> Result<()> {
     }
 }
 
+/// Record one sequence block fetch+hit for `pg_statio_*_sequences`.
+pub(crate) fn record_seq_io(ex: &mut Executor, relid: Oid) {
+    let counter = crate::stat_counts::reads(ex, relid);
+    crate::stat_counts::add(&counter, |c| &c.blocks_fetched);
+    crate::stat_counts::add(&counter, |c| &c.blocks_hit);
+}
+
 /// Run a sequence write. PostgreSQL lets a read-only transaction advance a temporary sequence, and only
 /// that one, even from a statement that is writing a temporary table.
 fn with_sequence_writes<T>(ex: &mut Executor, relid: Oid, write: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
@@ -378,6 +385,9 @@ fn with_sequence_writes<T>(ex: &mut Executor, relid: Oid, write: impl FnOnce(&mu
     let previous = ex.txn().set_temp_writes(temp);
     let written = write(ex);
     ex.txn().set_temp_writes(previous);
+    if written.is_ok() {
+        record_seq_io(ex, relid);
+    }
     written
 }
 
