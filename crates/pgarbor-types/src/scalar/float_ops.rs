@@ -1210,7 +1210,7 @@ fn c_dacosh(x: f64) -> Result<f64> {
 
 fn c_datanh(x: f64) -> Result<f64> {
     // NaN passes PG's `< -1 || > 1` test and yields NaN.
-    if !(-1.0..=1.0).contains(&x) {
+    if !x.is_nan() && !(-1.0..=1.0).contains(&x) {
         return Err(input_out_of_range());
     }
     if x == -1.0 {
