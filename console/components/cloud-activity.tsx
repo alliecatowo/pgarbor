@@ -19,6 +19,7 @@ const labels = {
   snapshot: "Snapshot",
   fork: "New branch",
   restore: "Restore as branch",
+  rewind: "Rewind branch",
 };
 const outcomes = {
   ok: "Success",

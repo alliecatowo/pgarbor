@@ -97,7 +97,15 @@ export async function cloudQuery(
           input.change !== undefined)))
   )
     return reject(400);
-  const change = input.change;
+  const rewind = input.change?.kind === "rewind";
+  if (rewind && (source !== "console" || editor || preview || review))
+    return reject(403);
+  const change = rewind
+    ? {
+        ...input.change,
+        name: "before-rewind-" + crypto.randomUUID().slice(0, 12),
+      }
+    : input.change;
   if (change !== undefined) {
     const valid = (value) =>
       typeof value === "string" &&
@@ -106,9 +114,15 @@ export async function cloudQuery(
       !input.save ||
       input.sql ||
       !change ||
-      !["fork", "snapshot", "restore"].includes(change.kind) ||
+      !["fork", "snapshot", "restore", "rewind"].includes(change.kind) ||
       !valid(change.name) ||
-      (change.kind === "restore" && !valid(change.label))
+      ((change.kind === "restore" || rewind) && !valid(change.label)) ||
+      (rewind &&
+        (input.branch === "main" ||
+          !valid(input.branch) ||
+          input.change.name !== undefined ||
+          typeof change.sequence !== "string" ||
+          !/^[0-9]{1,20}$/.test(change.sequence)))
     )
       return reject(400);
   }
@@ -223,7 +237,8 @@ export async function cloudQuery(
       RETURNING id`,
             ).bind(operation, input.branch, ...keys, day, day)
           : env.DB.prepare(beginActivity).bind(
-              operation,
+              rewind ? "restore" : operation,
+              Number(rewind),
               repository ? "github" : "console",
               repository,
               owner,
@@ -445,6 +460,7 @@ export async function cloudQuery(
   return Response.json({
     revision,
     remaining,
+    backup: rewind ? change.name : undefined,
     protections:
       !preview && source === "console" && result.branches
         ? editor

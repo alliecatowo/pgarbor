@@ -49,6 +49,26 @@ export function run(module, bytes, branch, sql, save, change, files, params) {
         case "snapshot":
           raw = db.create_snapshot(branch, change.name);
           break;
+        case "rewind": {
+          // branch_undo also accepts branch names, timestamps and LSNs.
+          // Only an exact local snapshot may be the target here.
+          const source = JSON.parse(db.branch_directory()).find(
+            (b) => b.name === branch,
+          );
+          if (
+            branch === "main" ||
+            !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}$/.test(change.label) ||
+            !source?.snapshots.some(
+              (p) => p.label === change.label && p.sequence === change.sequence,
+            )
+          )
+            return {
+              error:
+                "Snapshot unavailable. Reopen Cloud SQL and check the branch.",
+            };
+          raw = db.branch_undo(branch, change.label, change.name);
+          break;
+        }
         case "restore":
           raw = db.fork_snapshot(change.name, branch, change.label);
           break;
@@ -59,6 +79,14 @@ export function run(module, bytes, branch, sql, save, change, files, params) {
       if (!result.ok)
         return { error: result.error.sqlstate + " · " + result.error.message };
       const directory = JSON.parse(db.branch_directory());
+      if (
+        change.kind === "rewind" &&
+        (result.backup !== change.name ||
+          !directory.some((b) => b.name === change.name))
+      )
+        return {
+          error: "Could not verify the backup branch. No changes saved.",
+        };
       const image = db.save_image();
       if (image.byteLength > 1048576)
         return { error: "This change exceeds the 1 MiB project limit." };
@@ -68,7 +96,9 @@ export function run(module, bytes, branch, sql, save, change, files, params) {
         branches: directory.map((b) => b.name),
         catalog: readCatalog(
           db,
-          change.kind === "snapshot" ? branch : change.name,
+          change.kind === "snapshot" || change.kind === "rewind"
+            ? branch
+            : change.name,
         ),
       };
     }

@@ -74,6 +74,27 @@ const [rule] = (await (await manage()).json()).protections;
 assert.equal((await manage()).status, 409);
 assert.equal((await app()).status, 403);
 assert.equal((await edit()).status, 423);
+const rewind = {
+  branch: "review",
+  sql: "",
+  save: true,
+  change: { kind: "rewind", label: "point", sequence: "1" },
+};
+assert.equal((await edit(rewind)).status, 403);
+assert.equal(
+  (await cloudQuery(env, "alice", 1, rewind, "console", undefined, "preview"))
+    .status,
+  403,
+);
+assert.equal(
+  (await cloudQuery(env, "alice", 1, rewind, { client: "client" })).status,
+  403,
+);
+assert.equal(
+  (await cloudQuery(env, "alice", 1, rewind, { repository: "org/repo" }))
+    .status,
+  403,
+);
 for (const kind of ["fork", "restore", "snapshot"]) {
   const snapshot = kind === "snapshot";
   assert.equal(

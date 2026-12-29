@@ -38,7 +38,8 @@ type State = {
 };
 type Change =
   | { kind: "fork" | "snapshot"; name: string }
-  | { kind: "restore"; name: string; label: string };
+  | { kind: "restore"; name: string; label: string }
+  | { kind: "rewind"; label: string; sequence: string };
 export async function execute(
   owner: string,
   revision: number,
@@ -113,6 +114,7 @@ export async function execute(
       "Could not confirm execution. Check your project before retrying.",
     );
   return (await response.json()) as State & {
+    backup?: string;
     error?: string;
     results?: Result[];
   };
@@ -232,7 +234,18 @@ export default function CloudSql({
         return;
       }
       if (change) {
-        if (change.kind === "snapshot")
+        if (change.kind === "rewind") {
+          update({
+            status:
+              "Rewound " +
+              source +
+              " to " +
+              change.label +
+              ". Previous state saved on " +
+              data.backup +
+              ".",
+          });
+        } else if (change.kind === "snapshot")
           update({ status: "Saved " + change.name + " on " + source });
         else {
           update({
@@ -667,6 +680,12 @@ export default function CloudSql({
         ) : (
           <div className="min-w-0">
             <Snapshots
+              rewind={
+                shared || preview
+                  ? undefined
+                  : (label, sequence) =>
+                      void run("", true, { kind: "rewind", label, sequence })
+              }
               preventSnapshot={locked}
               cloud
               branches={state.directory}

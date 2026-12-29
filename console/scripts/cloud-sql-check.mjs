@@ -88,6 +88,7 @@ try {
   ]);
   const page = await ctx.newPage();
   page.setDefaultTimeout(15000);
+  page.setDefaultNavigationTimeout(30000);
   page.on("dialog", (d) => d.accept());
   await page.route("**/*.wasm", (route) => route.abort());
   await page.goto("/console");
@@ -394,6 +395,69 @@ try {
   await expect(dialog.getByText(summary.used + " / 120")).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
+  const rewind = (branch, label, sequence) =>
+    api.post("/api/free/workspace/query", {
+      headers,
+      data: {
+        branch,
+        save: true,
+        sql: "",
+        change: { kind: "rewind", label, sequence },
+      },
+    });
+  expect((await rewind("main", "before-update", "1")).status()).toBe(400);
+  // A branch with this name exists, but it is not a snapshot.
+  expect((await rewind("review", "canary", "1")).status()).toBe(422);
+  expect((await rewind("review", "before-update", "0")).status()).toBe(422);
+  await page.getByLabel("Cloud branch").selectOption("review");
+  await click("Rewind review to before-update");
+  await page.getByLabel("Type review to confirm").fill("main");
+  await expect(
+    page.getByRole("button", { name: "Rewind and keep backup" }),
+  ).toBeDisabled();
+  await click("Cancel");
+  await click("Rewind review to before-update");
+  const field = page.getByLabel("Type review to confirm");
+  await expect(field).toHaveValue("");
+  await field.fill("review");
+  const response = page.waitForResponse(
+    (r) =>
+      r.url().endsWith("/api/free/workspace/query") &&
+      r.request().method() === "POST",
+  );
+  await click("Rewind and keep backup");
+  const saved = await (await response).json();
+  expect(saved.backup).toMatch(/^before-rewind-[0-9a-f-]+$/);
+  expect(saved.revision).toBe(me.project.revision + 1);
+  await expect(
+    page.getByText(
+      "Rewound review to before-update. Previous state saved on " +
+        saved.backup +
+        ".",
+    ),
+  ).toBeVisible();
+  await expect(page.getByLabel("Cloud branch")).toHaveValue("review");
+  expect((await rewind("review", "before-update", "1")).status()).toBe(409);
+  headers["x-revision"] = String(saved.revision);
+  for (const [branch, value] of [
+    ["review", "41"],
+    ["main", "41"],
+    ["canary", "42"],
+    [saved.backup, "42"],
+  ]) {
+    const result = await query(select, false, branch);
+    expect((await result.json()).results[0].rows).toEqual([[value]]);
+  }
+  const history = await (await api.get(endpoint, { headers })).json();
+  expect(
+    history.events.filter(
+      (e) => e.operation === "rewind" && e.outcome === "ok",
+    ),
+  ).toHaveLength(1);
+  expect(JSON.stringify(history)).not.toContain(saved.backup);
+  console.log(
+    "Owner rewind, stale rejection, backup data, sibling branches and private activity passed",
+  );
   expect((await api.delete("/api/free/workspace", { headers })).status()).toBe(
     204,
   );
