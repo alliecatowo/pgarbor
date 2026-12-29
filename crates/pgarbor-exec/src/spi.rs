@@ -348,6 +348,17 @@ pub(crate) fn without_masking<T>(cx: &mut ExecContext, f: impl FnOnce(&mut ExecC
     match res { Ok(v) => v, Err(p) => std::panic::resume_unwind(p) }
 }
 
+/// Like [`without_masking`], for callers holding an [`crate::runtime::Executor`].
+pub(crate) fn without_masking_exec<T>(
+    ex: &mut crate::runtime::Executor,
+    f: impl FnOnce(&mut crate::runtime::Executor) -> T,
+) -> T {
+    let saved = ex.cx.stmt.masking.take();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(ex)));
+    ex.cx.stmt.masking = saved;
+    match res { Ok(v) => v, Err(p) => std::panic::resume_unwind(p) }
+}
+
 /// Execute a bound (and, when plannable, planned) statement with `$n` = `values` (module docs).
 pub fn execute_bound(cx: &mut ExecContext, stmt: &BoundStatement, plan: Option<&pgarbor_plan::Plan>, types: &[TypeId], values: &[Datum]) -> Result<SpiResult> {
     use BoundStatement as S;
@@ -651,7 +662,7 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         }
         S::SetRole { role, local } => {
             set_setting(cx, "role", role.as_deref().unwrap_or("none"), *local)?;
-            let tag = stmt.tag().into();
+            let tag = stmt.tag();
             Ok(Some(SpiResult { tag, ..SpiResult::default() }))
         }
         S::Show(Some(name)) => {
@@ -748,13 +759,12 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
 /// same routine resolve names with it).
 pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
     // Query rewrite reads `row_security`: a statement analyzed from here on follows the new value.
-    if name.eq_ignore_ascii_case("row_security") {
-        if let Some(value) = cx.se.guc.get("row_security") {
+    if name.eq_ignore_ascii_case("row_security")
+        && let Some(value) = cx.se.guc.get("row_security") {
             let on = !matches!(value.as_str(), "off");
             cx.se.env = cx.se.env.clone().with_row_security(on);
             cx.stmt.tables.borrow_mut().clear();
         }
-    }
     // `session_replication_role` decides which rules fire, so a statement analyzed from here on follows it.
     if name.eq_ignore_ascii_case("session_replication_role") {
         let on = cx.se.guc.get("session_replication_role").as_deref() == Some("replica");

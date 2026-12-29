@@ -183,9 +183,9 @@ pub(crate) fn add_path(parent_rel: &mut RelOptInfo, new_path: Path) {
                         }
                         _ => match outercmp {
                             Comparison::Equal => {
-                                if new_path.parallel_safe > old_path.parallel_safe {
+                                if new_path.parallel_safe & !old_path.parallel_safe {
                                     remove_old = true;
-                                } else if new_path.parallel_safe < old_path.parallel_safe {
+                                } else if !new_path.parallel_safe & old_path.parallel_safe {
                                     accept_new = false;
                                 } else if new_path.rows < old_path.rows {
                                     remove_old = true;
@@ -813,7 +813,7 @@ mod tests {
             view: None,
         };
         let mut info = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
-        let r1 = info.add_rel(RelOptInfo::new(RelOptKind::BaseRel, Relids::one(2), 1.0, 4.0));
+        let r1 = info.add_rel(RelOptInfo::new(RelOptKind::Base, Relids::one(2), 1.0, 4.0));
         let mut p_scan1 = info.blank_path(r1, PathNode::Dummy);
         p_scan1.required_outer = Relids::one(1);
         p_scan1.ppi_clauses = vec![0, 1];

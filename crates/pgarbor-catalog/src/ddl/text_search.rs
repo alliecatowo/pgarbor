@@ -173,11 +173,10 @@ impl CatalogEnv {
     }
 
     pub(crate) fn ts_config_in_namespace(&self, ns: Oid, name: &str) -> Option<TsConfig> {
-        if ns == PG_CATALOG_NAMESPACE {
-            if let Some(builtin) = builtin_configs().find(|c| c.name == name) {
+        if ns == PG_CATALOG_NAMESPACE
+            && let Some(builtin) = builtin_configs().find(|c| c.name == name) {
                 return Some(builtin);
             }
-        }
         self.user_ts_configs()
             .find(|c| c.namespace == ns && c.name == name)
             .cloned()
@@ -304,14 +303,13 @@ impl CatalogEnv {
         static CACHE: Mutex<Option<HashMap<String, Arc<Dictionary>>>> = Mutex::new(None);
         const MAX_CACHED: usize = 256;
         let kind = self.ts_template_kind(template)?;
-        if !options.is_empty() {
-            if let Some(row) = self.ts_template_by_oid(template).filter(|t| t.init == 0) {
+        if !options.is_empty()
+            && let Some(row) = self.ts_template_by_oid(template).filter(|t| t.init == 0) {
                 return Err(PgError::new(
                     SqlState::SYNTAX_ERROR,
                     format!("text search template \"{}\" does not accept options", row.name),
                 ));
             }
-        }
         let key = format!("{kind:?} {options:?}");
         let ctype = TypeEnv::database_text(self).ctype;
         if let Some(found) = CACHE.lock().ok().and_then(|cache| cache.as_ref()?.get(&key).cloned()) {
@@ -329,14 +327,13 @@ impl CatalogEnv {
             };
             Dictionary::build(ctype, kind, &options, &|_| Err(PgError::internal("unexpected subdictionary")))
         })?);
-        if kind != Template::Thesaurus {
-            if let Ok(mut cache) = CACHE.lock() {
+        if kind != Template::Thesaurus
+            && let Ok(mut cache) = CACHE.lock() {
                 let cache = cache.get_or_insert_with(HashMap::new);
                 if cache.len() < MAX_CACHED {
                     cache.insert(key, built.clone());
                 }
             }
-        }
         Ok(built)
     }
 
@@ -867,12 +864,11 @@ impl CatalogTxn<'_> {
         let user = self.current_user();
         let mut targets = Vec::new();
         for name in names {
-            if let Some(schema) = &name.schema {
-                if if_exists && env.explicit_namespace(schema).is_none() {
+            if let Some(schema) = &name.schema
+                && if_exists && env.explicit_namespace(schema).is_none() {
                     self.notice(crate::errors::schema_does_not_exist_skipping(schema));
                     continue;
                 }
-            }
             let found = if template {
                 env.lookup_ts_template(name)?.map(|t| t.oid)
             } else {

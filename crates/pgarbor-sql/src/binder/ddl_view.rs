@@ -83,7 +83,7 @@ pub fn check_alter_view_check_option(b: &mut Binder, view: pgarbor_common::Oid, 
     };
     let parsed = crate::parser::parse_one(&stored.sql)?;
     let query: &Query = match parsed.as_ast() {
-        Some(Statement::Query(q)) => &**q,
+        Some(Statement::Query(q)) => q,
         _ => return Err(PgError::internal("stored definition of a view is not a query")),
     };
     let _names = env.enter_stored(&stored.sql, &stored.depends_on);
@@ -206,15 +206,14 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     let check_option = b.view_trailer.as_ref().and_then(|t| t.check_option.clone()).or(option_check);
     // The trailing `WITH [NO] DATA` of a materialized view; absent means WITH DATA.
     let with_data = b.view_trailer.as_ref().and_then(|t| t.with_data).unwrap_or(true);
-    if check_option.is_some() {
-        if let Some(reason) = auto_updatable_error(&bq) {
+    if check_option.is_some()
+        && let Some(reason) = auto_updatable_error(&bq) {
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 "WITH CHECK OPTION is supported only on automatically updatable views",
             )
             .with_hint(reason));
         }
-    }
 
     // Column alias list: fewer names than columns is accepted (the rest keep their query names),
     // more names than columns is 42601. Materialized views use the CREATE TABLE AS diagnostic
@@ -314,11 +313,10 @@ pub fn bind_refresh_matview(b: &mut Binder, name: &ObjectName, concurrently: boo
     check_catalog_qualifier(b, &qn)?;
     // A utility command looks the schema up first (PG `LookupExplicitNamespace`), so a missing one is
     // 3F000 rather than a missing relation.
-    if let Some(schema) = qn.schema_str() {
-        if schema != "pg_temp" && b.env.lookup_namespace(schema).is_none() {
+    if let Some(schema) = qn.schema_str()
+        && schema != "pg_temp" && b.env.lookup_namespace(schema).is_none() {
             return Err(pgarbor_catalog::errors::schema_does_not_exist(schema));
         }
-    }
     let oid = match b.env.resolve_class(qn.schema_str(), &qn.name)? {
         ClassRef::Relation(oid) => oid,
         _ => {
@@ -409,11 +407,10 @@ fn reject_query_forms(q: &Query) -> Result<()> {
             }
         }
     }
-    if let SetExpr::Select(sel) = &*q.body {
-        if sel.into.is_some() {
+    if let SetExpr::Select(sel) = &*q.body
+        && sel.into.is_some() {
             return Err(feature_not_supported("views must not contain SELECT INTO"));
         }
-    }
     Ok(())
 }
 
@@ -454,7 +451,7 @@ fn bind_view_options(b: &mut Binder, opts: &CreateTableOptions, materialized: bo
         if materialized && VIEW_OPTIONS.contains(&name.as_str()) {
             return Err(diag::invalid_parameter_value(format!("unrecognized parameter \"{name}\""), None));
         }
-        if seen.iter().any(|s| *s == name) {
+        if seen.contains(&name) {
             return Err(diag::invalid_parameter_value(
                 format!("parameter \"{name}\" specified more than once"),
                 None,

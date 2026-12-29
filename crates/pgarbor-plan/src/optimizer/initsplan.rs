@@ -52,10 +52,10 @@ pub(crate) enum Tree {
 
 impl Tree {
     /// The FROM list whose comma is the join at the top.
-    fn from_list(&self) -> Option<u32> {
+    fn comma_list_id(&self) -> Option<u32> {
         match self {
             Tree::Entry(_) => None,
-            Tree::Where { input, .. } => input.from_list(),
+            Tree::Where { input, .. } => input.comma_list_id(),
             Tree::Join { list, .. } => list.map(|(of, _)| of),
         }
     }
@@ -361,11 +361,10 @@ impl Problem {
     pub fn place(&mut self, e: BoundExpr, visible: &Visible) -> Result<BoundExpr> {
         let nulls = &mut self.nulls;
         e.transform(&mut |mut e: BoundExpr| {
-            if let ExprKind::Column(c) = &mut e.kind {
-                if c.levels_up == 0 {
+            if let ExprKind::Column(c) = &mut e.kind
+                && c.levels_up == 0 {
                     c.rt_index = nulls.index(c.rt_index, visible.get(&c.rt_index).copied().unwrap_or_default());
                 }
-            }
             Ok(e)
         })
     }
@@ -373,11 +372,10 @@ impl Problem {
     /// `e` as the rest of the planner knows it.
     pub fn plain(&self, e: &BoundExpr) -> Result<BoundExpr> {
         e.clone().transform(&mut |mut e: BoundExpr| {
-            if let ExprKind::Column(c) = &mut e.kind {
-                if c.levels_up == 0 {
+            if let ExprKind::Column(c) = &mut e.kind
+                && c.levels_up == 0 {
                     c.rt_index = NullSets::entry(c.rt_index);
                 }
-            }
             Ok(e)
         })
     }
@@ -412,11 +410,10 @@ impl Problem {
                 inside |= computed.is_some();
                 // A value of a sub-query over one entry is NULL when the columns of that are.
                 let of = computed.map_or(Some(entry), |c| c.within.single());
-                if let Some(of) = of.filter(|of| !out.has(*of)) {
-                    if is_strict_for_rels(q, &[c.rt_index])? {
+                if let Some(of) = of.filter(|of| !out.has(*of))
+                    && is_strict_for_rels(q, &[c.rt_index])? {
                         out = out.with(of);
                     }
-                }
             }
             if inside {
                 let q = self.spread(q, &|_| false)?;
@@ -512,7 +509,7 @@ impl Problem {
                     Kind::Full => new_domain(self),
                     _ => domain,
                 };
-                let extends_list = list.is_some_and(|(of, _)| left.from_list() == Some(of));
+                let extends_list = list.is_some_and(|(of, _)| left.comma_list_id() == Some(of));
                 let mut groups = self.collect(*left, left_domain, items)?;
                 let l = items.len() - 1;
                 let right_domain = match kind {
@@ -1002,7 +999,7 @@ impl Problem {
     }
 
     /// Whether the join of `outer` and `inner` into `joined` is where an antijoin that was written as a left join is made.
-    pub fn from_left_join(&self, joined: Relids, outer: Relids, inner: Relids) -> bool {
+    pub fn is_left_join_anti(&self, joined: Relids, outer: Relids, inner: Relids) -> bool {
         self.specials.iter().any(|s| s.kind == Kind::Anti && s.id != 0 && joined.has(s.id) && !outer.has(s.id) && !inner.has(s.id))
     }
 

@@ -189,11 +189,10 @@ fn unwrap_uncast(query: &mut BoundQuery) -> Result<()> {
         return Err(PgError::internal("set operation: derived SELECT lost its query"));
     };
     rule_walk::walk_query(&mut child, 1, &mut |e, depth| {
-        if let ExprKind::Column(c) = &mut e.kind {
-            if c.levels_up > depth {
+        if let ExprKind::Column(c) = &mut e.kind
+            && c.levels_up > depth {
                 c.levels_up -= 1;
             }
-        }
         Ok(false)
     })?;
     *query = *child;
@@ -205,11 +204,10 @@ fn unwrap_uncast(query: &mut BoundQuery) -> Result<()> {
 /// from the queries around it.
 fn derived_select(mut child: BoundQuery) -> Result<BoundQuery> {
     rule_walk::walk_query(&mut child, 1, &mut |e, depth| {
-        if let ExprKind::Column(c) = &mut e.kind {
-            if c.levels_up >= depth {
+        if let ExprKind::Column(c) = &mut e.kind
+            && c.levels_up >= depth {
                 c.levels_up += 1;
             }
-        }
         Ok(false)
     })?;
     let output = child.output.clone();
@@ -261,7 +259,7 @@ fn visible_index(sel: &BoundSelect, i: usize) -> Result<usize> {
 fn column_rep(child: &mut BoundQuery, i: usize) -> Result<BoundExpr> {
     match &mut child.body {
         QueryBody::Select(sel) => {
-            let idx = visible_index(&**sel, i)?;
+            let idx = visible_index(sel, i)?;
             let target = sel
                 .target_list
                 .get_mut(idx)
@@ -294,7 +292,7 @@ fn write_column(
 ) -> Result<()> {
     match &mut child.body {
         QueryBody::Select(sel) => {
-            let idx = visible_index(&**sel, i)?;
+            let idx = visible_index(sel, i)?;
             let target = sel
                 .target_list
                 .get_mut(idx)
@@ -351,12 +349,11 @@ pub fn bind_set_operation(
     let _ = qctx;
     // PG gram.y rejects INTO on any operand after the first SELECT at parse time, before the
     // operands are analyzed, so this check runs before the left side is bound.
-    if let SetExpr::Select(sel) = right {
-        if let Some(into) = &sel.into {
+    if let SetExpr::Select(sel) = right
+        && let Some(into) = &sel.into {
             let pos = into.targets.first().and_then(|t| b.pos(t));
             return Err(diag::syntax("INTO is only allowed on first SELECT of UNION/INTERSECT/EXCEPT", pos));
         }
-    }
     let (kind, word) = operator_kind(op)?;
     let all = quantifier_all(quantifier)?;
 

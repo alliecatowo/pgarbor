@@ -380,12 +380,11 @@ pub(super) fn own_paren(ctx: &DeparseCtx, paren: char, out: &mut String) {
 /// A sort, group or partition key that is not a plain column (PG `get_rule_sortgroupclause`): whatever
 /// does not bring its own parentheses gets them.
 pub(super) fn sort_key(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
-    if !matches!(e.kind, ExprKind::Column(_) | ExprKind::Const(_)) {
-        if let Some(name) = ctx.namer.merged_column(e) {
+    if !matches!(e.kind, ExprKind::Column(_) | ExprKind::Const(_))
+        && let Some(name) = ctx.namer.merged_column(e) {
             out.push_str(&name);
             return Ok(());
         }
-    }
     let parens = match &e.kind {
         ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::OuterRef(_) | ExprKind::Const(_) => false,
         ExprKind::Cast(c) if !ctx.opts.pretty_paren => matches!(c.plan.steps.first(), Some(CastStep::Func { .. })),
@@ -488,14 +487,13 @@ pub(super) fn simple_quote_literal(out: &mut String, s: &str) {
 /// `(expr)::type`, or `'const'::type` when the operand is a constant already of the target type
 /// (PG `get_coercion_expr`).
 fn coercion(ctx: &DeparseCtx, arg: &BoundExpr, target: TypeId, two_step: bool, out: &mut String) -> Result<()> {
-    if let ExprKind::Const(d) = &arg.kind {
-        if arg.ty.oid == target.oid && arg.ty.typmod == -1 {
+    if let ExprKind::Const(d) = &arg.kind
+        && arg.ty.oid == target.oid && arg.ty.typmod == -1 {
             const_expr(ctx, d, arg.ty, -1, out)?;
             out.push_str("::");
             out.push_str(&type_display_name(ctx, target)?);
             return Ok(());
         }
-    }
     own_paren(ctx, '(', out);
     // A length coercion is a call of its own around the conversion, and each of the two parenthesizes
     // the operand: `((a || b))::character varying(3)`.
@@ -535,7 +533,7 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
     let text = io::output(&io_ctx, ty, d)?;
     let looks_float = |s: &str| {
         s.as_bytes().first().is_some_and(|c| c.is_ascii_digit())
-            && s.contains(|c: char| matches!(c, 'e' | 'E' | '.'))
+            && s.contains(['e', 'E', '.'])
     };
     let needlabel: bool = match ty.oid {
         oids::INT4 => {
@@ -595,12 +593,11 @@ pub(super) fn expr_showing_cast(ctx: &DeparseCtx, e: &BoundExpr, out: &mut Strin
 
 pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
     pgarbor_common::stack::check()?;
-    if !matches!(e.kind, ExprKind::Column(_) | ExprKind::Const(_)) {
-        if let Some(name) = ctx.namer.merged_column(e) {
+    if !matches!(e.kind, ExprKind::Column(_) | ExprKind::Const(_))
+        && let Some(name) = ctx.namer.merged_column(e) {
             out.push_str(&name);
             return Ok(());
         }
-    }
     match &e.kind {
         ExprKind::Const(d) => const_expr(ctx, d, e.ty, 0, out),
         ExprKind::SqlJson(j) => super::json::sql_json(ctx, j, e.ty, out),
@@ -818,8 +815,8 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         }
         ExprKind::FieldSelect(f) => {
             // A column of the row a sub-plan returns is named by its place there.
-            if let ExprKind::SubPlan(p) = &f.arg.kind {
-                if p.kind == SubLinkKind::Row {
+            if let ExprKind::SubPlan(p) = &f.arg.kind
+                && p.kind == SubLinkKind::Row {
                     require_explain(ctx)?;
                     ctx.namer.subplan(p.plan_id).ok_or_else(|| PgError::internal("could not deparse subplan"))?;
                     let num = ctx.namer.subplan_number(p.plan_id);
@@ -828,7 +825,6 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
                     out.push_str(&format!("({what} {num}).col{}", f.field));
                     return Ok(());
                 }
-            }
             let need_parens = !matches!(f.arg.kind, ExprKind::Subscript(_) | ExprKind::FieldSelect(_));
             if need_parens {
                 out.push('(');
@@ -1032,9 +1028,9 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
         return Ok(());
     }
     // PG `COERCE_SQL_SYNTAX`: `EXTRACT(field FROM src)`; the field is the constant the binder put first.
-    if f.sql_extract && f.args.len() == 2 {
-        if let ExprKind::Const(field) = &f.args[0].kind {
-            if let Some(field) = field.as_str() {
+    if f.sql_extract && f.args.len() == 2
+        && let ExprKind::Const(field) = &f.args[0].kind
+            && let Some(field) = field.as_str() {
                 out.push_str("EXTRACT(");
                 out.push_str(field);
                 out.push_str(" FROM ");
@@ -1042,8 +1038,6 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
                 out.push(')');
                 return Ok(());
             }
-        }
-    }
     // PG `COERCE_SQL_SYNTAX` `timezone`: `(ts AT TIME ZONE zone)` (the binder put the zone first) and `(ts AT LOCAL)`.
     if f.sql_at_time_zone && f.args.len() == 2 {
         out.push('(');
@@ -1329,7 +1323,7 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
     let number = ctx.namer.subplan_number(p.plan_id);
     let tested = matches!(p.kind, SubLinkKind::Any | SubLinkKind::All);
     // A sub-query with one result that takes no parameter from its immediate owner level runs as an init plan.
-    let initplan = !tested && ctx.namer.subplan_is_initplan(p.plan_id).unwrap_or_else(|| p.args.is_empty());
+    let initplan = !tested && ctx.namer.subplan_is_initplan(p.plan_id).unwrap_or(p.args.is_empty());
     let plan = format!("{}SubPlan {number}", if p.use_hash { "hashed " } else { "" });
     // A row comparison shows what it compares (PG `ROWCOMPARE_SUBLINK`).
     if let (SubLinkKind::Row, Some(compared)) = (p.kind, &p.test) {

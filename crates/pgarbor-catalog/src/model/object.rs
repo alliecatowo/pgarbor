@@ -286,6 +286,7 @@ pub struct ReplicationOrigin {
 
 /// One OID-keyed catalog object.
 // CONTRACT
+#[allow(clippy::large_enum_variant)] // Public CONTRACT enum matched across downstream crates; boxing requires a cross-crate change.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CatalogObject {
     Namespace(Namespace),

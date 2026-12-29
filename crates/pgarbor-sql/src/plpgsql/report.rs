@@ -40,15 +40,14 @@ fn transpose_position(prosrc: &str, query: &str, cursor: usize) -> Option<usize>
             }
             let chars_before = query.get(..cur + 1).map(|s| s.chars().count())?;
             matchpos = Some(chars_before + cursor);
-        } else if q[cur] == b'\'' {
-            if let Some(newcp) = match_literal(prosrc, &query[cur + 1..], cursor) {
+        } else if q[cur] == b'\''
+            && let Some(newcp) = match_literal(prosrc, &query[cur + 1..], cursor) {
                 if matchpos.is_some() {
                     return None;
                 }
                 let chars_before = query.get(..cur + 1).map(|s| s.chars().count())?;
                 matchpos = Some(chars_before + newcp);
             }
-        }
     }
     matchpos.filter(|m| *m > 0)
 }

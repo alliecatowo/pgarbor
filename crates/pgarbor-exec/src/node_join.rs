@@ -16,7 +16,7 @@
 //!    * `Anti`: emit `o` if NO inner row satisfied `qual`.
 //!    * `Right`/`Full`: not supported by nested loops (the planner swaps or uses hash/merge): XX000
 //!      `nested loop does not support {type} joins`.
-//! The outer side is pulled lazily one row at a time. NULL padding uses `Datum::Null`.
+//!      The outer side is pulled lazily one row at a time. NULL padding uses `Datum::Null`.
 //!
 //! Implementation notes:
 //! * The outer side is rescanned with the parameters this node itself receives in `rescan`, under

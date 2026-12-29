@@ -14,6 +14,7 @@
 //! - syntax errors (empty item like `a,,b`, unterminated quote, junk after a quoted item) →
 //!   22023 `invalid value for parameter "search_path": "<value>"` + DETAIL `List syntax is invalid.`
 //!   (`errors::invalid_search_path`).
+//!
 //! Examples: `"$user", public` → [CurrentUser, Name("public")]; `A, "B"` → [Name("a"), Name("B")];
 //! `pg_temp, public` → [Name("pg_temp"), Name("public")].
 //!
@@ -26,6 +27,7 @@
 //!   (PG would create it lazily on first temp object; later work);
 //! - `Name(n)` → the schema `n` if it exists; nonexistent schemas are silently skipped;
 //! - duplicates are skipped (first occurrence wins).
+//!
 //! The implicit `pg_catalog` and temp schema below are searched without a privilege check.
 //! `creation_namespace` = the first element of `explicit` (PG `firstNS = linitial(oidlist)`). It CAN
 //! be pg_catalog when listed first; creating there then fails with 42501
@@ -282,11 +284,10 @@ pub fn resolve_search_path(
             SearchPathItem::Name(name) if name == TEMP_ITEM => temp_namespace,
             SearchPathItem::Name(name) => usable(name),
         };
-        if let Some(oid) = found {
-            if !explicit.contains(&oid) {
+        if let Some(oid) = found
+            && !explicit.contains(&oid) {
                 explicit.push(oid);
             }
-        }
     }
 
     // effective: pg_catalog is implicitly searched first unless listed explicitly.
@@ -299,11 +300,10 @@ pub fn resolve_search_path(
     // effective_for_relations: the temp schema is searched first for relations when it exists and
     // was not listed explicitly (PG `activeTempCreationPending` rules); otherwise identical.
     let mut effective_for_relations: Vec<Oid> = Vec::with_capacity(effective.len() + 1);
-    if let Some(temp) = temp_namespace {
-        if !explicit.contains(&temp) {
+    if let Some(temp) = temp_namespace
+        && !explicit.contains(&temp) {
             effective_for_relations.push(temp);
         }
-    }
     effective_for_relations.extend_from_slice(&effective);
 
     // PG `firstNS = linitial(oidlist)`: the first explicit schema, which may be pg_catalog.

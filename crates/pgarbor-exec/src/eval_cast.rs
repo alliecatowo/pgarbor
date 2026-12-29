@@ -156,13 +156,28 @@ fn run_cast(cx: &mut ExecContext, plan: &CastPlan, value: Datum, arg_type: TypeI
                 other => return Err(type_mismatch("Array", &other)),
             },
             CastStep::RecordCoerce { to } => {
-                let stamp_oid = if to.oid == oids::RECORD {
-                    match &value {
-                        Datum::Record(values) => record_version::own_type(plan.from.oid, values),
-                        _ => to.oid,
+                let (stamp_oid, out_shape) = if to.oid == oids::RECORD {
+                    if to.typmod >= 0 {
+                        (oids::RECORD, Some(to.typmod))
+                    } else {
+                        match &value {
+                            Datum::Record(values) => {
+                                let own = record_version::own_type(plan.from.oid, values);
+                                let shape = (own == oids::RECORD)
+                                    .then(|| {
+                                        values.shape().or_else(|| {
+                                            (plan.from.oid == oids::RECORD && plan.from.typmod >= 0)
+                                                .then_some(plan.from.typmod)
+                                        })
+                                    })
+                                    .flatten();
+                                (own, shape)
+                            }
+                            _ => (to.oid, None),
+                        }
                     }
                 } else {
-                    to.oid
+                    (to.oid, None)
                 };
                 let fields = with_func_ctx(cx, &[arg_type], result_type, |fc| record_field_casts(plan, *to, value, fc))?;
                 let mut out = Vec::with_capacity(fields.len());
@@ -172,7 +187,11 @@ fn run_cast(cx: &mut ExecContext, plan: &CastPlan, value: Datum, arg_type: TypeI
                         None => Datum::Null,
                     });
                 }
-                crate::record_check::new_row(cx, stamp_oid, out)
+                if let Some(typmod) = out_shape {
+                    Datum::Record(pgarbor_types::composite::Record::from(out).with_shape(typmod))
+                } else {
+                    crate::record_check::new_row(cx, stamp_oid, out)
+                }
             }
             step => {
                 let one = CastPlan { from: plan.from, to: plan.to, context: plan.context, steps: vec![step.clone()] };
@@ -404,9 +423,9 @@ pub fn eval_field_select(ex: &mut Executor, f: &FieldSelect, result_type: TypeId
         Datum::Record(fields) => {
             let idx = i64::from(f.field) - 1;
             let index = usize::try_from(idx).map_err(|_| PgError::internal("invalid composite field number"))?;
-            crate::record_check::check_field_type(&ex.cx, f.arg.ty.oid, index, result_type)?;
+            crate::record_check::check_field_type(ex.cx, f.arg.ty.oid, index, result_type)?;
             if f.arg.ty.oid == pgarbor_types::oids::RECORD && matches!(f.arg.kind, ExprKind::FuncCall(_)) {
-                crate::record_check::check_returned_field(&ex.cx, &fields, index, result_type)?;
+                crate::record_check::check_returned_field(ex.cx, &fields, index, result_type)?;
             }
             let io = ex.cx.se.io_ctx();
             let read = record_version::check_fields(io.env, io.config.composite_mismatch, f.arg.ty.oid, &fields)?;
@@ -475,7 +494,7 @@ pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId,
         }
         other => return Err(type_mismatch("array", &other)),
     };
-    subscript::fetch(&*arr, &subs)
+    subscript::fetch(&arr, &subs)
 }
 
 /// `container[subs] = value` (PG `array_subscript_assign`). An array container (or NULL, which is an
@@ -614,7 +633,7 @@ fn assign_field(ex: &mut Executor, f: &FieldAssignExpr, row: &[Datum], container
     let Some(desc) = ex.se().env.composite_fields(type_oid) else {
         return Err(PgError::internal("field assignment into a value without composite type"));
     };
-    let mut fields = match crate::record_check::readable(&ex.cx, type_oid, container)? {
+    let mut fields = match crate::record_check::readable(ex.cx, type_oid, container)? {
         Datum::Record(fields) => fields.into_fields(),
         Datum::Null => Vec::new(),
         other => return Err(type_mismatch("record", &other)),
@@ -627,7 +646,7 @@ fn assign_field(ex: &mut Executor, f: &FieldAssignExpr, row: &[Datum], container
     } else {
         eval(ex, &f.value, row)?
     };
-    Ok(crate::record_check::new_row(&ex.cx, type_oid, fields))
+    Ok(crate::record_check::new_row(ex.cx, type_oid, fields))
 }
 
 /// Evaluate the next step of an assignment using the selected field or element of the parent.
@@ -778,7 +797,7 @@ fn build_domain_rt(se: &SessionEnv, domain: Oid) -> Result<DomainRt> {
             },
         };
         levels.push((cur, base, not_null));
-        let base_is_domain = snap.type_obj(base.oid).map_or(false, |t| t.is_domain());
+        let base_is_domain = snap.type_obj(base.oid).is_some_and(|t| t.is_domain());
         if !base_is_domain {
             break;
         }
@@ -815,7 +834,7 @@ fn bind_domain_check(se: &SessionEnv, base: TypeId, stored: &StoredExpr) -> Resu
     let sql = stored.sql.as_str();
     let env = se.stored_text_env();
     let _names = env.enter_stored(&stored.sql, &stored.depends_on);
-    let _casts = env.enter_stored_casts(&stored);
+    let _casts = env.enter_stored_casts(stored);
     let ctx = BindContext {
         env: &env,
         session: BindSession { database: EngineServices::database_name(se.services) },
@@ -1009,6 +1028,85 @@ mod tests {
                 assert_eq!(rec.as_slice(), &[Datum::Int4(1), Datum::Text("hi".into())]);
             }
             other => panic!("expected stamped record, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn record_coerce_anon_shaped_to_shapeless_preserves_shape() {
+        let (kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
+        let shape_ty = pgarbor_types::anon_record::record_type(&env, [TypeId::INT4, TypeId::TEXT]).unwrap();
+        let guc = crate::context::NoGuc;
+        let svc = crate::context::NoServices;
+        let rng = std::cell::Cell::new(1);
+        let mut txn = crate::memtxn::MemTxn::new();
+        txn.kv = kv;
+        let se = SessionEnv::new(env, pgarbor_types::IoConfig::default(), &guc, &svc, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+
+        let shaped = Datum::Record(
+            pgarbor_types::composite::Record::from(vec![Datum::Int4(7), Datum::Text("ok".into())])
+                .with_shape(shape_ty.typmod),
+        );
+        let plan = CastPlan {
+            from: shape_ty,
+            to: TypeId::RECORD,
+            context: CastContext::Implicit,
+            steps: vec![CastStep::RecordCoerce { to: TypeId::RECORD }],
+        };
+        let out = run_cast(&mut cx, &plan, shaped, shape_ty, TypeId::RECORD).unwrap();
+        match out {
+            Datum::Record(rec) => {
+                assert_eq!(rec.shape(), Some(shape_ty.typmod));
+                assert_eq!(rec.stamp(), None);
+                assert_eq!(rec.as_slice(), &[Datum::Int4(7), Datum::Text("ok".into())]);
+            }
+            other => panic!("expected shaped anonymous record, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn record_coerce_named_composite_to_shaped_anon_drops_stamp() {
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
+        let spec = pgarbor_catalog::ddl::spec::CreateCompositeSpec {
+            namespace: 2200,
+            name: "pair_c_p1_1".into(),
+            owner: 10,
+            attributes: vec![
+                pgarbor_catalog::ddl::spec::ColumnSpec::new("a", TypeId::INT4),
+                pgarbor_catalog::ddl::spec::ColumnSpec::new("b", TypeId::TEXT),
+            ],
+        };
+        let mut rel_oid = 0;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            rel_oid = t.create_composite(&spec)?;
+            Ok(())
+        })
+        .unwrap();
+        let oid = env.snapshot().relation(rel_oid).unwrap().rowtype;
+        let shape_ty = pgarbor_types::anon_record::record_type(&env, [TypeId::INT8, TypeId::TEXT]).unwrap();
+        let guc = crate::context::NoGuc;
+        let svc = crate::context::NoServices;
+        let rng = std::cell::Cell::new(1);
+        let mut txn = crate::memtxn::MemTxn::new();
+        txn.kv = kv;
+        let se = SessionEnv::new(env, pgarbor_types::IoConfig::default(), &guc, &svc, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+
+        let stamped = crate::record_check::new_row(&cx, oid, vec![Datum::Int4(9), Datum::Text("hey".into())]);
+        let plan = CastPlan {
+            from: TypeId::of(oid),
+            to: shape_ty,
+            context: CastContext::Implicit,
+            steps: vec![CastStep::RecordCoerce { to: shape_ty }],
+        };
+        let out = run_cast(&mut cx, &plan, stamped, TypeId::of(oid), shape_ty).unwrap();
+        match out {
+            Datum::Record(rec) => {
+                assert_eq!(rec.stamp(), None);
+                assert_eq!(rec.shape(), Some(shape_ty.typmod));
+                assert_eq!(rec.as_slice(), &[Datum::Int8(9), Datum::Text("hey".into())]);
+            }
+            other => panic!("expected shaped anonymous record without stamp, got {other:?}"),
         }
     }
 }

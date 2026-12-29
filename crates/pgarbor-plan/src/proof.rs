@@ -132,18 +132,16 @@ fn refutes_simply(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, w
     if clause == predicate {
         return false;
     }
-    if let ExprKind::NullTest(t) = &predicate.kind {
-        if t.is_null {
+    if let ExprKind::NullTest(t) = &predicate.kind
+        && t.is_null {
             let not_null = matches!(&clause.kind, ExprKind::NullTest(c) if !c.is_null && !c.row_semantics && c.arg == t.arg);
             return !t.row_semantics && (not_null || strict_for(env, clause, &t.arg, true));
         }
-    }
-    if let ExprKind::NullTest(t) = &clause.kind {
-        if t.is_null {
+    if let ExprKind::NullTest(t) = &clause.kind
+        && t.is_null {
             let not_null = matches!(&predicate.kind, ExprKind::NullTest(p) if !p.is_null && !p.row_semantics && p.arg == t.arg);
             return !t.row_semantics && (not_null || (weak && strict_for(env, predicate, &t.arg, true)));
         }
-    }
     operators(env, clause, predicate, true, weak)
 }
 

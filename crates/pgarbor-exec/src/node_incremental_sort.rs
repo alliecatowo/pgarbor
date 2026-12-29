@@ -100,11 +100,10 @@ impl IncrementalSortOp {
     }
 
     fn add(&self, ex: &mut Executor, batch: &mut Batch, Read { keys, row }: Read) -> Result<()> {
-        if let Some(space) = &mut batch.space {
-            if !space.add(ex, &self.keys, &keys, &row)? {
+        if let Some(space) = &mut batch.space
+            && !space.add(ex, &self.keys, &keys, &row)? {
                 batch.space = None;
             }
-        }
         match &mut batch.top {
             Some(top) => top.push(ex, &self.keys, keys, row),
             None => {

@@ -144,7 +144,7 @@ pub(crate) fn pull_up_subquery_sublinks(st: &mut PlannerState, sel: &BoundSelect
         if let Some(new_sub) = pulled.or(nested) {
             let next = out.get_or_insert_with(|| sel.clone());
             if let RangeKind::Subquery { query: q } = &mut next.range_table[idx].kind {
-                *q = Box::new(BoundQuery { body: QueryBody::Select(Box::new(new_sub)), ..(**q).clone() });
+                **q = BoundQuery { body: QueryBody::Select(Box::new(new_sub)), ..(**q).clone() };
             }
         }
     }
@@ -396,13 +396,12 @@ fn pull(st: &mut PlannerState, q: &BoundExpr, rels: &[u32], sel: &mut BoundSelec
         let ExprKind::Op(o) = &t.kind else { continue };
         let Some(outer) = o.args.first() else { continue };
         walk_expr(&mut outer.clone(), 0, &mut |e, depth| {
-            if let ExprKind::Column(c) = &e.kind {
-                if c.levels_up == depth {
+            if let ExprKind::Column(c) = &e.kind
+                && c.levels_up == depth {
                     refs.any = true;
                     tested = true;
                     refs.rels.push(c.rt_index);
                 }
-            }
             Ok(false)
         })?;
     }

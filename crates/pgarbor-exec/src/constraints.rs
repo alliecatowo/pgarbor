@@ -12,7 +12,7 @@
 //!   row_description)` (23514); TRUE or NULL pass. Constraints are checked in NAME order (PG:
 //!   alphabetical by constraint name) after NOT NULL.
 //! * [`enforce`]: `check_not_null` then `check_constraints` - the order PG uses for INSERT and UPDATE.
-//! Row descriptions use `td.desc_cols()` and the session `IoCtx` (`cx.se.io_ctx()`).
+//!   Row descriptions use `td.desc_cols()` and the session `IoCtx` (`cx.se.io_ctx()`).
 //!
 //! PG reference: `src/backend/executor/execMain.c` (`ExecConstraints`, `ExecRelCheck`) and
 //! `src/backend/executor/execMain.c` (`ExecBuildSlotValueDescription`). The check order is the
@@ -94,7 +94,7 @@ pub fn check_constraints(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Re
         return Ok(());
     }
     for c in checks_in_name_order(td) {
-        let v = eval_bool3(ex, &c.expr, row)?;
+        let v = crate::spi::without_masking_exec(ex, |ex| eval_bool3(ex, &c.expr, row))?;
         if v == Some(false) {
             let detail = visible::failing_row(ex, td, row)?;
             return Err(visible::with_detail(check_violation(&td.schema, &td.name, &c.name, ""), detail));

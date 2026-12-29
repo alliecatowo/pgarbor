@@ -838,6 +838,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     match space {
         SpaceChange::None => {}
         SpaceChange::Vacuumed(outcome, indexes, free) => {
+            let outcome = *outcome;
             outcome.apply(cx, &indexes)?;
             if let Some(free) = free {
                 row_order::reuse(cx, oid, &free)?;
@@ -849,12 +850,11 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
             }
         }
     }
-    if let Some(database) = &v.verbose {
-        if v.analyze && !partitioned {
+    if let Some(database) = &v.verbose
+        && v.analyze && !partitioned {
             let schema = snap.namespace(rel.namespace).map(|n| n.name.as_str()).unwrap_or_default();
             analyze_report(cx, database, schema, &rel.name, f64::from(rows), dead_rows, pages, started);
         }
-    }
     if let Some(stats) = cx.txn.stats() {
         let elapsed = i64::try_from(started.elapsed().as_micros()).unwrap_or(i64::MAX);
         let (live, dead) = (rows.round() as i64, i64::try_from(dead_rows).unwrap_or(i64::MAX));
@@ -988,7 +988,7 @@ fn analyze_report(
 enum SpaceChange {
     None,
     /// With the slots new rows can fill, if VACUUM could tell.
-    Vacuumed(Vacuumed, Vec<IndexSize>, Option<row_order::Room>),
+    Vacuumed(Box<Vacuumed>, Vec<IndexSize>, Option<row_order::Room>),
     /// New storage for the table and these indexes.
     Rewritten(Vec<Oid>),
 }
@@ -1144,7 +1144,7 @@ fn collect(
                     stats.visible_below = space.visible_after_vacuum();
                 }
                 let free = used.take().map(|used| used.free(outcome.keeps_dead(), outcome.recent_from()));
-                change = SpaceChange::Vacuumed(outcome, index_sizes, free);
+                change = SpaceChange::Vacuumed(Box::new(outcome), index_sizes, free);
             }
         }
         stats.tuples = own.total as f32;
@@ -1186,7 +1186,7 @@ fn collect(
 /// `brinvacuumcleanup`: summarizing the ranges of BRIN indexes that need it.
 fn summarize_brin(cx: &mut ExecContext, table: Oid) -> Result<()> {
     let brin_index = |i: &&pgarbor_catalog::model::Index| i.method == IndexMethod::Brin && i.valid;
-    if !cx.se.env.snapshot().indexes_of(table).iter().any(|i| brin_index(&i)) {
+    if !cx.se.env.snapshot().indexes_of(table).iter().any(brin_index) {
         return Ok(());
     }
     let td = tabledesc::build_table_desc(&cx.se, table)?;

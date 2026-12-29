@@ -660,11 +660,10 @@ impl CatalogEnv {
     /// Schema named in a reference to an object inside it or as a creation target (PG
     /// `LookupNamespaceNoError`): `pg_temp` means the session's temporary namespace.
     pub fn explicit_namespace(&self, name: &str) -> Option<Oid> {
-        if name == "pg_temp" {
-            if let Some(t) = self.path().temp_namespace {
+        if name == "pg_temp"
+            && let Some(t) = self.path().temp_namespace {
                 return Some(t);
             }
-        }
         self.lookup_namespace(name)
     }
 

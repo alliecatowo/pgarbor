@@ -694,6 +694,17 @@ pub fn read_directory_page_generation(snap: &crate::container::Snapshot) -> Resu
     read_page_generation_kv(&snap.directory())
 }
 
+/// Maximum retry attempts waiting for concurrent deferred writers to quiesce during WAL
+/// attach, detach, or page-generation updates.
+pub const MAX_WAL_QUIESCE_RETRIES: usize = 64;
+
+fn wal_quiesce_error(op: &str) -> PgError {
+    PgError::new(
+        pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+        format!("cannot {op}: concurrent deferred writers did not quiesce after {MAX_WAL_QUIESCE_RETRIES} retries"),
+    )
+}
+
 impl Container {
     /// Attach an open/created [`MicroWal`] with its matching `page_generation`.
     pub fn attach_wal(&self, wal: MicroWal, page_generation: u64) {
@@ -707,7 +718,7 @@ impl Container {
     /// micro-WAL under `writer -> slot_sync -> wal` so subsequent commits match.
     pub fn update_wal_page_generation(&self, page_generation: u64) -> Result<()> {
         if self.inner.read_only { return Ok(()); }
-        loop {
+        for _ in 0..MAX_WAL_QUIESCE_RETRIES {
             self.flush_durable()?;
             let _writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
             let _dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
@@ -724,6 +735,7 @@ impl Container {
             }
             return Ok(());
         }
+        Err(wal_quiesce_error("update micro-WAL page_generation"))
     }
     /// Remove the attached WAL handle (dropping the file handle first) and unlink `<path>.wal`.
     pub fn unlink_wal_clean(&self) -> Result<()> {
@@ -732,18 +744,19 @@ impl Container {
     }
     /// Flush any pending durable commits under `writer -> slot_sync` and unlink `<path>.wal`.
     pub fn detach_and_unlink_wal(&self) -> Result<()> {
-        loop {
+        for _ in 0..MAX_WAL_QUIESCE_RETRIES {
             self.flush_durable()?;
             let _writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
             let _dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
             if self.inner.has_pending.load(Ordering::Acquire) { continue; }
             return unlink_wal_under_slot_sync(&self.inner);
         }
+        Err(wal_quiesce_error("detach micro-WAL"))
     }
     /// Create and attach `<path>.wal` for the current container superblock and `page_generation`.
     pub fn create_and_attach_wal(&self, page_generation: u64) -> Result<()> {
         if self.inner.read_only { return Ok(()); }
-        loop {
+        for _ in 0..MAX_WAL_QUIESCE_RETRIES {
             self.flush_durable()?;
             let _writer = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
             let _dur = self.inner.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
@@ -761,6 +774,7 @@ impl Container {
             *self.inner.wal.lock().unwrap_or_else(|e| e.into_inner()) = Some(wal);
             return Ok(());
         }
+        Err(wal_quiesce_error("create and attach micro-WAL"))
     }
 }
 

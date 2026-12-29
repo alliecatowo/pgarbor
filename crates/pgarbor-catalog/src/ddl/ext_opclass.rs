@@ -452,7 +452,8 @@ impl<'a> CatalogTxn<'a> {
                 }
                 continue;
             }
-            let required_proc = if base == BTREE { 1 } else { 1 };
+            // Both BTREE and HASH tie support function 1 to the opclass.
+            let required_proc = 1;
             if (m.is_func && m.number != required_proc) || m.lefttype != m.righttype {
                 m.opclass = 0;
                 continue;
@@ -636,8 +637,8 @@ impl<'a> CatalogTxn<'a> {
                 format!("operator class \"{}\" for access method \"{method}\" already exists", name.name),
             ));
         }
-        if is_default {
-            if let Some(c) = env.all_opclasses().iter().find(|c| c.method == am && c.input_type == typeoid && c.is_default) {
+        if is_default
+            && let Some(c) = env.all_opclasses().iter().find(|c| c.method == am && c.input_type == typeoid && c.is_default) {
                 return Err(PgError::new(
                     SqlState::DUPLICATE_OBJECT,
                     format!(
@@ -648,7 +649,6 @@ impl<'a> CatalogTxn<'a> {
                 )
                 .with_detail(format!("Operator class \"{}\" already is the default.", c.name)));
             }
-        }
         let oid = self.new_oid()?;
         self.put_ext(ExtObject::OpClass(OpClass {
             oid,

@@ -56,11 +56,10 @@ pub fn remap_expr(expr: &StoredExpr, from: Oid, to: Oid, map: &dyn Fn(i16) -> Op
     for d in e.depends_on.iter_mut() {
         if d.class == ObjClass::Relation && d.oid == from {
             d.oid = to;
-            if d.sub_id > 0 {
-                if let Some(n) = map(d.sub_id as i16) {
+            if d.sub_id > 0
+                && let Some(n) = map(d.sub_id as i16) {
                     d.sub_id = n as i32;
                 }
-            }
         }
     }
     e.bound = None;
@@ -255,11 +254,10 @@ impl<'a> CatalogTxn<'a> {
                         i
                     }
                     None => {
-                        if let Some(kind) = col.generated {
-                            if let Some(d) = &col.default {
+                        if let Some(kind) = col.generated
+                            && let Some(d) = &col.default {
                                 newdef.generated = Some(GeneratedSpec { kind, expr: d.expr.clone() });
                             }
-                        }
                         inh.push(newdef);
                         inh_count.push(1);
                         defaults.push(None);
@@ -289,11 +287,10 @@ impl<'a> CatalogTxn<'a> {
             }
             // Generated expressions of new inherited columns need their dependencies mapped too.
             for c in inh.iter_mut() {
-                if let Some(g) = c.generated.as_mut() {
-                    if g.expr.depends_on.iter().any(|d| d.class == ObjClass::Relation && d.oid == *parent) {
+                if let Some(g) = c.generated.as_mut()
+                    && g.expr.depends_on.iter().any(|d| d.class == ObjClass::Relation && d.oid == *parent) {
                         g.expr = remap_expr(&g.expr, *parent, SELF_REL, &map);
                     }
-                }
             }
             let parent_checks: Vec<Constraint> = {
                 let mut v: Vec<Constraint> = self
@@ -351,11 +348,10 @@ impl<'a> CatalogTxn<'a> {
         let n_inh = inh.len();
         for (i, c) in inh.iter().enumerate() {
             let mut c = c.clone();
-            if let Some(Some(d)) = &defaults[i] {
-                if c.generated.is_none() {
+            if let Some(Some(d)) = &defaults[i]
+                && c.generated.is_none() {
                     c.default = Some(d.clone());
                 }
-            }
             columns.push(c);
             is_local.push(false);
             counts.push(inh_count[i]);
@@ -394,15 +390,14 @@ impl<'a> CatalogTxn<'a> {
                     }
                     // A partition's own column definition takes only its defaults and constraints from the
                     // definition (PG MergeAttributes merges saved columns without collations): its COLLATE is not compared.
-                    if let (false, Some(lc), Some(ic)) = (is_partition, local.collation, columns[i].collation) {
-                        if lc != ic {
+                    if let (false, Some(lc), Some(ic)) = (is_partition, local.collation, columns[i].collation)
+                        && lc != ic {
                             return Err(PgError::new(
                                 SqlState(*b"42P21"),
                                 format!("column \"{}\" has a collation conflict", local.name),
                             )
                             .with_detail(collation_versus(&env, ic, lc)));
                         }
-                    }
                     if local.storage.is_some() {
                         let inherited =
                             columns[i].storage.or_else(|| pgarbor_types::TypeEnv::type_info(&env, inh_ty.oid).map(|t| t.storage));
@@ -436,8 +431,8 @@ impl<'a> CatalogTxn<'a> {
                         )
                         .with_hint("A child table column cannot be generated unless its parent column is."));
                     }
-                    if let (Some(ig), Some(lg)) = (&target.generated, &local.generated) {
-                        if ig.kind != lg.kind {
+                    if let (Some(ig), Some(lg)) = (&target.generated, &local.generated)
+                        && ig.kind != lg.kind {
                             let word = |k: GeneratedKind| if k == GeneratedKind::Stored { "STORED" } else { "VIRTUAL" };
                             return Err(PgError::new(
                                 SqlState::INVALID_COLUMN_DEFINITION,
@@ -449,7 +444,6 @@ impl<'a> CatalogTxn<'a> {
                                 word(lg.kind)
                             )));
                         }
-                    }
                     if local.not_null.is_some() {
                         target.not_null = local.not_null.clone();
                         target.not_null_no_inherit = local.not_null_no_inherit;
@@ -593,11 +587,10 @@ impl<'a> CatalogTxn<'a> {
                     c.is_local = *l;
                     c.inh_count = *n;
                 }
-                if c.identity.is_none() && !c.dropped {
-                    if let Some((_, idn)) = parent_identities.iter().find(|(name, _)| *name == c.name) {
+                if c.identity.is_none() && !c.dropped
+                    && let Some((_, idn)) = parent_identities.iter().find(|(name, _)| *name == c.name) {
                         c.identity = Some(*idn);
                     }
-                }
             }
             r.inherits = parents.clone();
             r.partition_of = key_text.clone();
@@ -928,7 +921,7 @@ impl<'a> CatalogTxn<'a> {
                 ));
             };
             if pk.kind == ConstraintKind::Check
-                && !same_check(&self.env, &ck, &pk)?
+                && !same_check(&self.env, ck, pk)?
             {
                 return Err(PgError::new(
                     SqlState::DATATYPE_MISMATCH,

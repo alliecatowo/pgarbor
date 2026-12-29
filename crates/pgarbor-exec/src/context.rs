@@ -587,12 +587,49 @@ impl<'a> SessionEnv<'a> {
 }
 
 /// Per-session dynamic masking configuration installed via `Session::set_masking`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// ## Scope
+/// When installed on a session, dynamic masking applies to:
+/// - **Query output** (`SELECT`, `FETCH`, protocol `Execute`, rule-added `SELECT` / `RETURNING`
+///   rows) based on column origin (`table_oid`, `column_attnum`) and the session's active effective
+///   role (`SET ROLE` / `RESET ROLE` updates `role` dynamically).
+/// - **CTAS / `SELECT INTO`** (`fetch_for_ctas`), using `bound.query` origin metadata so persisted
+///   rows are masked and embedded SQL/XML mapping calls see active masking.
+/// - **SQL/XML mapping functions** (`table_to_xml`, `query_to_xml`, `schema_to_xml`,
+///   `database_to_xml`, `cursor_to_xml`) via `spi::execute_bound_with_masking`.
+/// - **Client cursors** (`DECLARE`, `FETCH`, `WITH HOLD`, DML `RETURNING` cursors), while
+///   PL/pgSQL internal cursors, `DEFAULT`, and `CHECK` evaluations run unmasked.
+/// - **Materialized views**: creating or refreshing a materialized view over a masked relation is
+///   refused with `42501 INSUFFICIENT_PRIVILEGE` for non-exempt roles.
+///
+/// The `Debug` implementation redacts `salt` (showing only `salt_len`), and `Drop` zeroizes `salt`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct MaskConfig {
     pub registry: pgarbor_catalog::masking::MaskRegistry,
     pub role: String,
     pub branch: String,
     pub salt: Vec<u8>,
+}
+
+impl std::fmt::Debug for MaskConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaskConfig")
+            .field("registry", &self.registry)
+            .field("role", &self.role)
+            .field("branch", &self.branch)
+            .field("salt_len", &self.salt.len())
+            .finish()
+    }
+}
+
+impl Drop for MaskConfig {
+    fn drop(&mut self) {
+        for b in &mut self.salt {
+            // SAFETY: `b` is a valid, exclusively borrowed mutable reference to initialized memory.
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Per-statement bookkeeping.
@@ -771,5 +808,18 @@ mod tests {
             let b = se.next_random();
             assert_ne!(a, b);
         }
+    }
+
+    #[test]
+    fn mask_config_debug_redacts_salt() {
+        let cfg = MaskConfig {
+            registry: pgarbor_catalog::masking::MaskRegistry::new(),
+            role: "analyst".into(),
+            branch: "main".into(),
+            salt: b"super-secret-salt".to_vec(),
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("super-secret-salt"), "Debug leaked salt: {dbg}");
+        assert!(dbg.contains("salt_len: 17"), "Debug missing salt_len: {dbg}");
     }
 }

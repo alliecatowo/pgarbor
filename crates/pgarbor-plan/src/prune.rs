@@ -250,16 +250,16 @@ impl Builder<'_, '_> {
                 }
                 _ => {}
             }
-            for i in 0..columns {
+            for (i, compared_col) in compared.iter_mut().enumerate().take(columns) {
                 match self.match_clause(clause, i)? {
                     Match::Compare(c) => {
                         if nulls.contains(&i) {
                             return Ok(None);
                         }
-                        compared[i].push(c);
+                        compared_col.push(c);
                     }
                     Match::Null(true) => {
-                        if not_nulls.contains(&i) || !compared[i].is_empty() {
+                        if not_nulls.contains(&i) || !compared_col.is_empty() {
                             return Ok(None);
                         }
                         nulls.insert(i);
@@ -360,7 +360,7 @@ impl Builder<'_, '_> {
             };
             rows = rows.iter().flat_map(longer).collect();
         }
-        let strategy = Some(last.strategy).filter(|_| !last.not_equal);
+        let strategy = (!last.not_equal).then_some(last.strategy);
         let step = |mut values: Vec<PruneValue>| {
             values.push(last.value.clone());
             PruneStep::Compare { strategy, values, nulls: nulls.clone() }
@@ -622,8 +622,8 @@ struct Constants<'a, 'c> {
 
 /// Leave out of every `Append` below `node` the children that its start steps rule out.
 pub fn prune_at_start(env: &CatalogEnv, node: &mut PlanNode, calls: &mut dyn PruneCalls) -> Result<()> {
-    if let NodeKind::Append(a) = &mut node.kind {
-        if let Some(tree) = a.prune.as_mut().filter(|p| p.any_steps(true)) {
+    if let NodeKind::Append(a) = &mut node.kind
+        && let Some(tree) = a.prune.as_mut().filter(|p| p.any_steps(true)) {
             let mut kept = BTreeSet::new();
             tree.matching(env, true, calls, &mut kept)?;
             if calls.left_unknown() {
@@ -638,7 +638,6 @@ pub fn prune_at_start(env: &CatalogEnv, node: &mut PlanNode, calls: &mut dyn Pru
                 kept.contains(&(i - 1))
             });
         }
-    }
     for child in node.children_mut() {
         prune_at_start(env, child, calls)?;
     }
@@ -656,11 +655,10 @@ pub(crate) struct Parameters<'a, 'c> {
 impl PruneCalls for Parameters<'_, '_> {
     fn value(&mut self, e: &BoundExpr) -> Result<Option<Datum>> {
         let known = e.clone().transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
-            if let ExprKind::Param(n) = x.kind {
-                if let Some(v) = (n as usize).checked_sub(1).and_then(|i| self.values.get(i)) {
+            if let ExprKind::Param(n) = x.kind
+                && let Some(v) = (n as usize).checked_sub(1).and_then(|i| self.values.get(i)) {
                     return Ok(BoundExpr::constant(v.clone(), x.ty).collated(x.collation));
                 }
-            }
             simplify_node(self.ctx, x)
         })?;
         // Not constant when a function that is not folded (a stable one) takes it: left to the executor.

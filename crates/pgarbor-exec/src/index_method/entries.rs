@@ -119,7 +119,7 @@ fn hashed_by(ex: &mut Executor, idx: &IndexDesc, column: usize, v: &Datum) -> Re
     let (Some(ty), Some(function)) = (ty, function) else {
         return Err(PgError::internal(format!("index \"{}\" has no hash function for key column {column}", idx.name)));
     };
-    match call_operator(ex, function, &[v.clone()], &[ty], TypeId::INT4)? {
+    match call_operator(ex, function, std::slice::from_ref(v), &[ty], TypeId::INT4)? {
         Datum::Null => Err(PgError::internal(format!("function {} returned NULL", function.proc))),
         hash => Ok(hash),
     }

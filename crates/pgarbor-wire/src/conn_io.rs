@@ -219,6 +219,9 @@ impl ConnIo {
         };
         match polled {
             Polled::Ready(frame) => {
+                // `b'S'` (Sync) is intentionally excluded so a malformed Sync frame (when not
+                // already skipping until Sync) routes through `finish_command_cycle` and emits
+                // `ReadyForQuery` rather than entering `skipping_until_sync` indefinitely.
                 self.extended = matches!(frame.tag, b'P' | b'B' | b'D' | b'E' | b'C' | b'H');
                 if record_now {
                     let name = crate::frontend::tag_name(frame.tag);

@@ -366,11 +366,10 @@ impl SortOp {
 
     /// Count a row in `space`, which is given up where the size of a row is not known.
     fn measure(&self, ex: &mut Executor, space: &mut Option<SortSpace>, keys: &[Datum], row: &[Datum]) -> Result<()> {
-        if let Some(counted) = space {
-            if !counted.add(ex, &self.keys, keys, row)? {
+        if let Some(counted) = space
+            && !counted.add(ex, &self.keys, keys, row)? {
                 *space = None;
             }
-        }
         Ok(())
     }
 
@@ -732,10 +731,7 @@ pub fn build_sort(node: &PlanNode, n: &SortNode, b: &mut BuildCtx) -> Result<Box
     let rewinds = b.take_rewinds();
     let measured = b.stats.is_some().then(|| (node.out_types(), rewinds));
     let input = b.child(&n.input)?;
-    let limit = match n.limit {
-        Some(l) => Some(usize::try_from(l).unwrap_or(usize::MAX)),
-        None => None,
-    };
+    let limit = n.limit.map(|l| usize::try_from(l).unwrap_or(usize::MAX));
     let keys: Vec<SortKeyRt> = n.keys.iter().map(SortKeyRt::from_spec).collect();
     let sort = SortOp {
         locks: Vec::new(),

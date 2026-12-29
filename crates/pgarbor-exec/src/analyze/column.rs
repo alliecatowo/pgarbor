@@ -164,7 +164,7 @@ fn scalar(
 
     // Candidates for the common values: seen more than once, most frequent first, ties by value.
     let mut common: Vec<&Counted> = groups.iter().filter(|g| g.count > 1).collect();
-    common.sort_by(|a, b| b.count.cmp(&a.count));
+    common.sort_by_key(|a| std::cmp::Reverse(a.count));
     common.truncate(spec.target);
     let all_listed = common.len() == distinct && sample.too_wide == 0 && estimate > 0.0;
     if !all_listed {
@@ -353,7 +353,7 @@ fn array_elements(env: &CatalogEnv, spec: &ColumnSpec, values: &[Datum], elem: O
             size += 1;
             element_count += 1;
             tracker.pending.push(items[i]);
-            if element_count % round == 0 {
+            if element_count.is_multiple_of(round) {
                 tracker.finish_round(true)?;
             }
         }
@@ -369,7 +369,7 @@ fn array_elements(env: &CatalogEnv, spec: &ColumnSpec, values: &[Datum], elem: O
     if !common.is_empty() {
         let highest = common.iter().map(|c| c.1).max().unwrap_or(0);
         if common.len() > wanted {
-            common.sort_by(|a, b| b.1.cmp(&a.1));
+            common.sort_by_key(|a| std::cmp::Reverse(a.1));
             common.truncate(wanted);
         }
         let lowest = common.iter().map(|c| c.1).min().unwrap_or(0);

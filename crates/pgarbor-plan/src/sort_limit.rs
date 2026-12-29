@@ -15,6 +15,7 @@
 //! 3. LIMIT/OFFSET (`q.limit`, `q.offset`, `q.limit_with_ties`) -> `LogicalLimit` (ties keys = the sort
 //!    keys; `WITH TIES` without sort keys is a binder error already).
 //! 4. A final projection removes junk entries (`n_visible`) when there are any.
+//!
 //! Order of nodes bottom-up: Project -> Distinct -> Sort -> Limit -> (final Project).
 //! `DISTINCT ON` with an ORDER BY has the sort below: which row of a group comes first depends on it.
 //!
@@ -145,12 +146,11 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
         }
         let expr = &p.exprs[i];
         let dup_volatile = is_volatile(expr) && p.exprs.iter().filter(|other| *other == expr).count() > 1;
-        if !dup_volatile {
-            if let Some(existing) = lower.iter().position(|x| x == expr) {
+        if !dup_volatile
+            && let Some(existing) = lower.iter().position(|x| x == expr) {
                 slot_for.insert(i, existing);
                 return existing;
             }
-        }
         lower.push(expr.clone());
         lower_out.push(projected.out.get(i).cloned());
         let slot = lower.len() - 1;
@@ -192,14 +192,13 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
             // Pull outer columns referenced inside postponed `SubLink`s so `ProjectSet` can supply them.
             let mut cols = Vec::new();
             let _ = pgarbor_sql::binder::rule_walk::walk_expr(&mut e.clone(), 0, &mut |n, depth| {
-                if let ExprKind::Column(c) = &n.kind {
-                    if c.levels_up == depth {
+                if let ExprKind::Column(c) = &n.kind
+                    && c.levels_up == depth {
                         let own = BoundExpr::column(0, c.rt_index, c.attnum, n.ty);
                         if !cols.contains(&own) {
                             cols.push(own);
                         }
                     }
-                }
                 Ok(false)
             });
             for col in cols {
@@ -414,11 +413,10 @@ pub(crate) fn distinct_paths(st: &mut PlannerState, d: &LogicalDistinct, goal: G
     // field type without a comparison raises only if two rows get as far as that field.
     let hashes = !d.on && hashable(st, &exprs)?;
     let sorts = sortable(st, &exprs)?;
-    if let LogicalNode::SetOp(union) = &d.input.node {
-        if union.kind == LogicalSetKind::UnionAll {
+    if let LogicalNode::SetOp(union) = &d.input.node
+        && union.kind == LogicalSetKind::UnionAll {
             return union_paths(st, d, union, &exprs, made, (hashes, sorts), goal);
         }
-    }
     // `DISTINCT ON` takes the first row of each group in this order.
     let (source, first_by) = match &d.input.node {
         LogicalNode::Sort(s) if d.on => (&s.input, s.keys.as_slice()),

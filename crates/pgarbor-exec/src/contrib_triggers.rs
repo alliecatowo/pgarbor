@@ -206,7 +206,7 @@ fn autoinc(cx: &mut ExecContext, e: &Event) -> Result<Option<Vec<Datum>>> {
     before_row(e, "", false)?;
     let table = &e.table.name;
     let args = &e.trigger.args;
-    if args.is_empty() || args.len() % 2 != 0 {
+    if args.is_empty() || !args.len().is_multiple_of(2) {
         return Err(internal(format!("autoinc ({table}): even number gt 0 of arguments was expected")));
     }
     let mut row = e.last().to_vec();
@@ -398,13 +398,12 @@ fn lo_manage(cx: &mut ExecContext, e: &Event, updated: &[i16]) -> Result<Option<
         let is = e.text(cx, row, slot)?;
         is != was
     };
-    if replaced || e.event == TriggerEvent::Delete {
-        if let Some(object) = was {
+    if (replaced || e.event == TriggerEvent::Delete)
+        && let Some(object) = was {
             // `atooid`
             let object: Oid = object.parse().unwrap_or(0);
             value(cx, "SELECT pg_catalog.lo_unlink($1)", &[(Datum::Oid(object), TypeId::of(oids::OID))])?;
         }
-    }
     Ok(Some(row.to_vec()))
 }
 

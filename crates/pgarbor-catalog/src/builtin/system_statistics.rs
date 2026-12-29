@@ -54,7 +54,7 @@ fn slot(slot: &SystemSlot, type_oid: Oid) -> Option<StatSlot> {
     let value = |text: &&str| match type_oid {
         // name, "char", text
         19 | 25 => Some(Datum::text(*text)),
-        18 => text.bytes().next().map(|b| Datum::Char(b)),
+        18 => text.bytes().next().map(Datum::Char),
         21 => text.parse().ok().map(Datum::Int2),
         23 => text.parse().ok().map(Datum::Int4),
         26 => text.parse().ok().map(Datum::Oid),

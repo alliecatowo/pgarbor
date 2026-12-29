@@ -183,21 +183,19 @@ pub fn origin_of(b: &Binder, e: &BoundExpr) -> Result<Option<ColumnOrigin>> {
     }
     // A column of the view a DML statement modifies, whatever it stands for in the base table.
     for item in b.scopes.last().into_iter().flat_map(|s| s.namespace.iter()) {
-        if let Some(view) = item.view {
-            if let Some(i) = item.columns.iter().position(|c| !c.dropped && (c.expr == *e || c.expr == *cur)) {
+        if let Some(view) = item.view
+            && let Some(i) = item.columns.iter().position(|c| !c.dropped && (c.expr == *e || c.expr == *cur)) {
                 return Ok(i16::try_from(i + 1).ok().map(|attnum| ColumnOrigin { table: view.oid, attnum }));
             }
-        }
     }
     // `(t).f` or `(t).*` over the whole-row reference of a plain relation is the relation's column `f`
     // (PG expands a whole-row Var of a relation into its column Vars, so the origin follows the column).
-    if let ExprKind::FieldSelect(fs) = &cur.kind {
-        if matches!(&fs.arg.kind, ExprKind::Column(wr) if wr.attnum == 0) {
+    if let ExprKind::FieldSelect(fs) = &cur.kind
+        && matches!(&fs.arg.kind, ExprKind::Column(wr) if wr.attnum == 0) {
             return Ok(origin_of(b, &fs.arg)?
                 .filter(|o| o.attnum == 0)
                 .map(|o| ColumnOrigin { table: o.table, attnum: fs.field }));
         }
-    }
     let cr = match &cur.kind {
         ExprKind::Column(cr) => *cr,
         // A VIRTUAL generated column reads as its expansion but still reports its stored column.
@@ -316,12 +314,11 @@ pub(super) fn bind_qualified_star(
         }
         SelectItemQualifiedWildcardKind::ObjectName(name) => {
             let q = b.qual(name)?;
-            if let Some(cat) = q.catalog.as_deref() {
-                if cat != b.ctx.session.database.as_str() {
+            if let Some(cat) = q.catalog.as_deref()
+                && cat != b.ctx.session.database.as_str() {
                     let full = format!("{}.{}.{}", cat, q.schema.as_deref().unwrap_or(""), q.name);
                     return Err(diag::cross_database(&full, pos));
                 }
-            }
             match q.schema.clone() {
                 None => {
                     // A table or the alias of a join.

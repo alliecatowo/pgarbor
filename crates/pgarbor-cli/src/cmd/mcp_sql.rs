@@ -85,6 +85,7 @@ pub(super) enum SqlScanTok {
     EscStr(String),
     LParen,
     RParen,
+    Comma,
     Semi,
 }
 
@@ -150,6 +151,7 @@ pub(super) fn scan_sql_tokens(sql: &str) -> Result<Vec<SqlScanTok>, &'static str
             b';' => { out.push(SqlScanTok::Semi); i += 1; continue; }
             b'(' => { out.push(SqlScanTok::LParen); i += 1; continue; }
             b')' => { out.push(SqlScanTok::RParen); i += 1; continue; }
+            b',' => { out.push(SqlScanTok::Comma); i += 1; continue; }
             _ => {}
         }
         let prev_is_ident = i.checked_sub(1).and_then(|p| bytes.get(p)).is_some_and(|p| is_ident_cont_byte(*p));
@@ -349,6 +351,9 @@ fn stmt_has_lexer_desync(toks: &[&SqlScanTok]) -> bool {
                                 }
                                 depth = depth.saturating_sub(1);
                             }
+                            SqlScanTok::Comma if depth == 1 => {
+                                break;
+                            }
                             SqlScanTok::Str(s) if depth == 1 => {
                                 if seen_arg_tok {
                                     // Adjacent or concatenated literal parts: combine conservatively.
@@ -431,7 +436,7 @@ fn stmt_contains_branch_mutation(toks: &[&SqlScanTok]) -> bool {
                 }
                 _ => {}
             },
-            SqlScanTok::Ident(_) | SqlScanTok::LParen | SqlScanTok::RParen | SqlScanTok::Semi => {}
+            SqlScanTok::Ident(_) | SqlScanTok::LParen | SqlScanTok::RParen | SqlScanTok::Comma | SqlScanTok::Semi => {}
         }
         i += 1;
     }
@@ -506,7 +511,7 @@ pub fn is_read_only_sql(sql: &str) -> bool {
                         return false;
                     }
                 }
-                SqlScanTok::Str(_) | SqlScanTok::EscStr(_) | SqlScanTok::LParen | SqlScanTok::RParen | SqlScanTok::Semi => {}
+                SqlScanTok::Str(_) | SqlScanTok::EscStr(_) | SqlScanTok::LParen | SqlScanTok::RParen | SqlScanTok::Comma | SqlScanTok::Semi => {}
             }
         }
         true
@@ -571,7 +576,7 @@ pub(super) fn validate_read_only_filter(filter: &str) -> Result<(), PgError> {
                     "filter must be a single read-only SQL WHERE predicate without semicolons or comments",
                 ));
             }
-            SqlScanTok::Str(_) | SqlScanTok::EscStr(_) => {}
+            SqlScanTok::Str(_) | SqlScanTok::EscStr(_) | SqlScanTok::Comma => {}
         }
     }
     if paren_depth != 0 {
@@ -753,5 +758,10 @@ mod tests {
             assert!(contains_branch_mutation_sql(q), "expected blocked in branch mutation: {q}");
             assert!(validate_read_only_filter(q).is_err(), "expected blocked in filter: {q}");
         }
+        // Wave 48: B-P2-1 benign set_config stops scanning at first-argument comma.
+        assert!(!contains_branch_mutation_sql("SELECT set_config('search_path', 'public', true)"));
+        assert!(!is_read_only_sql("SELECT set_config('search_path', 'public', true)"));
+        assert!(contains_branch_mutation_sql("SELECT set_config('standard_conforming_strings', 'off', false)"));
+        assert!(contains_branch_mutation_sql("SELECT set_config('backslash_quote', 'on', true)"));
     }
 }

@@ -336,7 +336,7 @@ function stripStringsAndComments(sql: string): string {
         out += "  ";
         i += 2;
       } else {
-        out += ch === "\n" ? "\n" : " ";
+        out += ch === "\n" || ch === "\r" ? ch : " ";
         i += 1;
       }
       continue;
@@ -347,14 +347,14 @@ function stripStringsAndComments(sql: string): string {
         i += dollarTag.length;
         dollarTag = null;
       } else {
-        out += ch === "\n" ? "\n" : " ";
+        out += ch === "\n" || ch === "\r" ? ch : " ";
         i += 1;
       }
       continue;
     }
     if (inSingle) {
       if (escapeSingle && ch === "\\" && i + 1 < sql.length) {
-        out += next === "\n" ? " \n" : "  ";
+        out += next === "\n" || next === "\r" ? ` ${next}` : "  ";
         i += 2;
       } else if (ch === "'" && next === "'") {
         out += "  ";
@@ -365,7 +365,7 @@ function stripStringsAndComments(sql: string): string {
           out += " ";
           i += 1;
           while (i <= contQuote) {
-            out += sql[i] === "\n" ? "\n" : " ";
+            out += sql[i] === "\n" || sql[i] === "\r" ? sql[i] : " ";
             i += 1;
           }
         } else {
@@ -375,7 +375,7 @@ function stripStringsAndComments(sql: string): string {
           i += 1;
         }
       } else {
-        out += ch === "\n" ? "\n" : " ";
+        out += ch === "\n" || ch === "\r" ? ch : " ";
         i += 1;
       }
       continue;
@@ -389,7 +389,7 @@ function stripStringsAndComments(sql: string): string {
         out += " ";
         i += 1;
       } else {
-        out += ch === "\n" ? "\n" : " ";
+        out += ch === "\n" || ch === "\r" ? ch : " ";
         i += 1;
       }
       continue;

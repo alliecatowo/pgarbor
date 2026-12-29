@@ -45,6 +45,7 @@
 //!   are exactly `InputRef(0)..InputRef(n-1)` with `n == child.width()` is removed (replaced by its child,
 //!   keeping the Project's `out` names and `est`); do this bottom-up AFTER translating the node and its
 //!   children so that parents' `InputRef` slots (which refer to the Project's slots) stay valid.
+//!
 //! After translation clear every `PlanNode::vars`/`ordering` (set to empty, `level` to 0). Also re-derive each node's `out` types from the translated expressions when
 //! the planner left them empty (`Project`, `Aggregate`, `WindowAgg`).
 //!
@@ -83,12 +84,11 @@ pub fn finalize(plan: &mut Plan) -> Result<()> {
 /// startup): its version is fixed here.
 pub(crate) fn stamp_rows(plan: &mut Plan, env: &dyn TypeEnv) -> Result<()> {
     fn expr(e: &mut BoundExpr, env: &dyn TypeEnv) {
-        if let ExprKind::Row(row) = &mut e.kind {
-            if row.version.is_none() {
+        if let ExprKind::Row(row) = &mut e.kind
+            && row.version.is_none() {
                 // Only a row with a field for each attribute has the layout the version describes.
                 row.version = env.row_version(e.ty.oid, usize::MAX).filter(|now| now.natts == row.args.len()).map(|now| now.version);
             }
-        }
         e.for_each_child_mut(&mut |child| expr(child, env));
     }
     fn node(n: &mut PlanNode, env: &dyn TypeEnv) -> Result<()> {
@@ -370,19 +370,18 @@ fn translate_step(node: BoundExpr, ctx: &Ctx<'_>) -> Result<(BoundExpr, bool)> {
 fn resolve_column(c: ColumnRef, ty: TypeId, ctx: &Ctx<'_>) -> Result<BoundExpr> {
     // The row identity `CURRENT OF` compares: the slot after the table's columns, which the scan of an
     // UPDATE or DELETE target always has.
-    if c.attnum == crate::planner::ROWID_ATTNUM && c.levels_up == 0 {
-        if let Some(info) = ctx.scan {
+    if c.attnum == crate::planner::ROWID_ATTNUM && c.levels_up == 0
+        && let Some(info) = ctx.scan {
             return Ok(BoundExpr::input_ref(info.cols.len() as u32, ty));
         }
-    }
     if c.attnum < 0 && c.attnum != -6 {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
             format!("system column \"{}\" is not supported", system_column_name(c.attnum)),
         ));
     }
-    if c.levels_up == 0 {
-        if let Some(info) = ctx.scan {
+    if c.levels_up == 0
+        && let Some(info) = ctx.scan {
             if c.attnum == 0 {
                 return Ok(info.whole_row(ty));
             }
@@ -390,12 +389,10 @@ fn resolve_column(c: ColumnRef, ty: TypeId, ctx: &Ctx<'_>) -> Result<BoundExpr> 
                 return Ok(BoundExpr::constant(Datum::Oid(info.oid), ty));
             }
         }
-    }
-    if c.levels_up == 0 && c.attnum == 0 {
-        if let Some(row) = whole_row_from_sides(c, ty, ctx) {
+    if c.levels_up == 0 && c.attnum == 0
+        && let Some(row) = whole_row_from_sides(c, ty, ctx) {
             return Ok(row);
         }
-    }
     Err(PgError::internal("variable not found in subplan target list"))
 }
 
@@ -660,14 +657,13 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
                 for (_, e) in ins.generated.iter_mut() {
                     f(e, Scope::NoRow)?;
                 }
-                if let Some(conflict) = ins.on_conflict.as_mut() {
-                    if let ConflictPlanAction::DoUpdate { assignments, where_ } = &mut conflict.action {
+                if let Some(conflict) = ins.on_conflict.as_mut()
+                    && let ConflictPlanAction::DoUpdate { assignments, where_ } = &mut conflict.action {
                         for (_, e) in assignments.iter_mut() {
                             f(e, Scope::NoRow)?;
                         }
                         each_opt(where_, Scope::NoRow, f)?;
                     }
-                }
             }
             if let Some(upd) = n.update.as_mut() {
                 for (_, e) in upd.assignments.iter_mut() {
@@ -898,14 +894,13 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
                 for (_, e) in &ins.generated {
                     out.push(e);
                 }
-                if let Some(conflict) = &ins.on_conflict {
-                    if let ConflictPlanAction::DoUpdate { assignments, where_ } = &conflict.action {
+                if let Some(conflict) = &ins.on_conflict
+                    && let ConflictPlanAction::DoUpdate { assignments, where_ } = &conflict.action {
                         for (_, e) in assignments {
                             out.push(e);
                         }
                         out.extend(where_.iter());
                     }
-                }
             }
             if let Some(upd) = &n.update {
                 for (_, e) in &upd.assignments {
@@ -1072,12 +1067,11 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
         };
         // A final step over partitions or gathered partial states computes nothing from their rows: its
         // keys and calls are those of the partial step below, which are resolved below.
-        if combines_states(&node.kind) {
-            if let NodeKind::Aggregate(n) = &mut node.kind {
+        if combines_states(&node.kind)
+            && let NodeKind::Aggregate(n) = &mut node.kind {
                 n.group_keys.clear();
                 n.aggs.clear();
             }
-        }
         match &mut node.kind {
             // A projection that hands its input on column by column, as a sub-query scan does, reads them by
             // position: two of them may be written the same way (`SELECT random() x, random() y`).
@@ -1090,7 +1084,7 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
         }
     }
 
-    for (child, vars) in node.children_mut().into_iter().zip(child_vars.into_iter()) {
+    for (child, vars) in node.children_mut().into_iter().zip(child_vars) {
         child.vars = vars;
     }
     for child in node.children_mut() {
@@ -1099,8 +1093,8 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
     for child in node.children_mut() {
         elide_identity_project(child);
     }
-    if combines_states(&node.kind) {
-        if let NodeKind::Aggregate(n) = &mut node.kind {
+    if combines_states(&node.kind)
+        && let NodeKind::Aggregate(n) = &mut node.kind {
             let source = match &mut n.input.kind {
                 NodeKind::Sort(s) if s.limit.is_none() => &mut s.input.kind,
                 other => other,
@@ -1124,16 +1118,14 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
                 // node_agg.rs matches GatherNode::merge against Final's group_keys by expr equality.
                 if let NodeKind::Gather(gather) = source {
                     for spec in &mut gather.merge {
-                        if let ExprKind::InputRef(slot) = spec.expr.kind {
-                            if let Some(key) = part_keys.get(slot as usize) {
+                        if let ExprKind::InputRef(slot) = spec.expr.kind
+                            && let Some(key) = part_keys.get(slot as usize) {
                                 spec.expr = key.clone();
                             }
-                        }
                     }
                 }
             }
         }
-    }
     node.vars.clear();
     node.ordering.clear();
     node.level = 0;

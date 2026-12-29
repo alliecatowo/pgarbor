@@ -145,8 +145,8 @@ fn walk_insert(i: &mut BoundInsert, depth: u32, f: &mut Visit<'_>) -> Result<()>
         InsertSource::Query(q) => walk_query(q, depth + 1, f)?,
         InsertSource::DefaultValues => {}
     }
-    if let Some(oc) = &mut i.on_conflict {
-        if let ConflictAction::DoUpdate { assignments, where_ } = &mut oc.action {
+    if let Some(oc) = &mut i.on_conflict
+        && let ConflictAction::DoUpdate { assignments, where_ } = &mut oc.action {
             for a in assignments {
                 walk_expr(&mut a.value, depth, f)?;
             }
@@ -154,7 +154,6 @@ fn walk_insert(i: &mut BoundInsert, depth: u32, f: &mut Visit<'_>) -> Result<()>
                 walk_expr(w, depth, f)?;
             }
         }
-    }
     for t in &mut i.returning {
         walk_expr(&mut t.expr, depth, f)?;
     }

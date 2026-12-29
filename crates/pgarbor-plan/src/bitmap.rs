@@ -5,6 +5,7 @@
 //!   side is computable before the scan starts (`index::value_ok`);
 //! * the operator (or its commutator, when the key is on the right) has a search strategy in the operator
 //!   family of the key, and the key's [`KeyRule`] answers that strategy.
+//!
 //! Everything else stays in the filter, so an operator the index does not know is never lost. A partial
 //! index is used only when the quals of the scan imply its predicate.
 //!

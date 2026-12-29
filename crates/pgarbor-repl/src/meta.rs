@@ -289,14 +289,8 @@ pub fn bump_page_generation(db: &Database) -> Result<u64> {
     let mut w = container.begin_write()?;
     let dir_root = w.directory_root();
     let mut t = w.tree(dir_root);
-    let cur = match t.get(META_PAGE_GENERATION)? {
-        Some(v) => u64::from_le_bytes(
-            <[u8; 8]>::try_from(v.as_slice())
-                .map_err(|_| PgError::corruption("malformed Mpage_generation"))?,
-        ),
-        None => 0,
-    };
-    let next = cur
+    let max_gen = pgarbor_storage::wal::read_page_generation_kv(&t)?;
+    let next = max_gen
         .checked_add(1)
         .ok_or_else(|| PgError::internal("page generation counter overflow"))?;
     t.put(META_PAGE_GENERATION, &next.to_le_bytes())?;

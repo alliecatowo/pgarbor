@@ -194,11 +194,10 @@ fn keyword_call_arity(
             },
             _ => None,
         };
-        if let Some((open, stop)) = wrong {
-            if !names_statement(sig, words, open) && !names_relation(sig, words, partners, from_items, open) {
+        if let Some((open, stop)) = wrong
+            && !names_statement(sig, words, open) && !names_relation(sig, words, partners, from_items, open) {
                 return Some(stop);
             }
-        }
     }
     None
 }

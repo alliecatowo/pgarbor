@@ -342,23 +342,21 @@ pub fn build_aggregate(
                 if matches!(n.kind, ExprKind::Aggref(_)) || group_exprs.contains(n) {
                     return false;
                 }
-                if let ExprKind::Column(c) = &n.kind {
-                    if c.levels_up == 0 && !extra.contains(n) {
+                if let ExprKind::Column(c) = &n.kind
+                    && c.levels_up == 0 && !extra.contains(n) {
                         extra.push(n.clone());
                     }
-                }
                 true
             });
             // Sub-selects read them too.
             walk_expr(&mut root.clone(), 0, &mut |n: &mut BoundExpr, depth: u32| {
-                if let ExprKind::Column(c) = &n.kind {
-                    if depth > 0 && c.levels_up == depth && c.attnum > 0 && c.rt_index < FIXED_KEY_RT {
+                if let ExprKind::Column(c) = &n.kind
+                    && depth > 0 && c.levels_up == depth && c.attnum > 0 && c.rt_index < FIXED_KEY_RT {
                         let own = BoundExpr::column(0, c.rt_index, c.attnum, n.ty);
                         if !group_exprs.contains(&own) && !extra.contains(&own) {
                             extra.push(own);
                         }
                     }
-                }
                 // This level's aggregates read the input rows, not the groups, and a key is read as a whole.
                 Ok(matches!(&n.kind, ExprKind::Aggref(a) if a.levels_up == depth) || depth == 0 && group_exprs.contains(n))
             })?;
@@ -432,11 +430,10 @@ pub fn build_aggregate(
     // Plain column group keys are exposed directly by the aggregate's output.
     let mut rels: Vec<u32> = Vec::new();
     for g in &group_exprs {
-        if let ExprKind::Column(c) = &g.kind {
-            if c.levels_up == 0 && c.rt_index < FIXED_KEY_RT {
+        if let ExprKind::Column(c) = &g.kind
+            && c.levels_up == 0 && c.rt_index < FIXED_KEY_RT {
                 rels.push(c.rt_index);
             }
-        }
     }
     rels.sort_unstable();
     rels.dedup();
@@ -584,11 +581,10 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
         let sequence = if order.is_empty() { &keys } else { &order };
         let mut key_order: Vec<usize> = Vec::with_capacity(parts.group_exprs.len());
         for key in sequence {
-            if let Some(i) = parts.group_exprs.iter().position(|g| key.orders(g)) {
-                if !key_order.contains(&i) {
+            if let Some(i) = parts.group_exprs.iter().position(|g| key.orders(g))
+                && !key_order.contains(&i) {
                     key_order.push(i);
                 }
-            }
         }
         let left: Vec<usize> = (0..parts.group_exprs.len()).filter(|i| !key_order.contains(i)).collect();
         key_order.extend(left);
@@ -752,11 +748,10 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
                 let mut key_order: Vec<usize> = Vec::with_capacity(parts.group_exprs.len());
                 let sequence = if order.is_empty() { &keys } else { &order };
                 for key in sequence {
-                    if let Some(i) = parts.group_exprs.iter().position(|g| key.orders(g)) {
-                        if !key_order.contains(&i) {
+                    if let Some(i) = parts.group_exprs.iter().position(|g| key.orders(g))
+                        && !key_order.contains(&i) {
                             key_order.push(i);
                         }
-                    }
                 }
                 let left: Vec<usize> = (0..parts.group_exprs.len()).filter(|i| !key_order.contains(i)).collect();
                 key_order.extend(left);
@@ -779,9 +774,8 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
             && st.ctx.options.parallel.workers_per_gather > 0
             && st.ctx.options.parallel.setup_cost == 0.0
             && !keys.is_empty()
-        {
-            if let Ok(cheapest) = input.cheapest() {
-                if cheapest.parts.len() >= 2 {
+            && let Ok(cheapest) = input.cheapest()
+                && cheapest.parts.len() >= 2 {
                     let workers = st
                         .ctx
                         .options
@@ -808,8 +802,6 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
                     );
                     full_pw_wins = pw_cost.total < sort_overhead.total;
                 }
-            }
-        }
         if !full_pw_wins {
             for p in partial_out.paths {
                 out.add(std::rc::Rc::unwrap_or_clone(p));
@@ -867,11 +859,10 @@ fn sequences(st: &PlannerState, equal: &Equal, path: &Path, keys: &[SortKeySpec]
     }
     let incremental = st.ctx.options.enable_incremental_sort;
     for (have, all) in [(path.order.as_slice(), keys.len()), (order_by, order_by.len())] {
-        if let Some((other, matched)) = crate::upper::resequenced(equal, have, keys) {
-            if (incremental || matched == all) && !out.contains(&other) {
+        if let Some((other, matched)) = crate::upper::resequenced(equal, have, keys)
+            && (incremental || matched == all) && !out.contains(&other) {
                 out.push(other);
             }
-        }
     }
     out
 }
@@ -1124,8 +1115,8 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
     let width = cost::output_width(&node.out);
     node.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width };
     // Consider partial aggregation via PG 18.7 `create_partial_grouping_paths` when parallel mode is active.
-    if extra.is_empty() && supports_partial_agg(a) && st.parallel_mode_ok {
-        if let Some(rel) = input_rel.filter(|r| r.consider_parallel && !r.partial.is_empty()) {
+    if extra.is_empty() && supports_partial_agg(a) && st.parallel_mode_ok
+        && let Some(rel) = input_rel.filter(|r| r.consider_parallel && !r.partial.is_empty()) {
             let mut candidates = Rel::new(false, Rc::clone(&rel.equal));
             let serial_node = node.clone();
             candidates.add(Path::new(st, cost, rows, f64::from(width), move |_| Ok(serial_node.clone())));
@@ -1151,7 +1142,6 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
                 return best.build(st);
             }
         }
-    }
     Ok(node)
 }
 
@@ -1385,11 +1375,10 @@ fn column_name(st: &PlannerState, level: u32, e: &BoundExpr) -> String {
     if c.attnum == 0 {
         return alias.clone();
     }
-    if c.attnum > 0 {
-        if let Some(name) = cols.get((c.attnum as usize) - 1) {
+    if c.attnum > 0
+        && let Some(name) = cols.get((c.attnum as usize) - 1) {
             return name.clone();
         }
-    }
     "?column?".to_string()
 }
 

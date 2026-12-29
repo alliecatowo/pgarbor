@@ -48,8 +48,7 @@ impl Problem {
             .first()
             .map(|c| NullSets::entry(c.rt_index))
             .filter(|entry| found.iter().all(|c| NullSets::entry(c.rt_index) == *entry))
-        {
-            if let Some(scan) = self.scan_of(entry) {
+            && let Some(scan) = self.scan_of(entry) {
                 let table = match &scan.source {
                     ScanSource::Table { table, is_virtual }
                         if !is_virtual || crate::system_index::is_indexed_catalog(table.oid) =>
@@ -80,7 +79,6 @@ impl Problem {
                     }
                 }
             }
-        }
         Ok(Values { column: None, tuples: rows, rows, unique: false })
     }
 
@@ -127,8 +125,8 @@ impl Problem {
     }
 
     pub(super) fn share_of_entry(&self, st: &PlannerState, entry: u32, quals: &[BoundExpr]) -> Result<f64> {
-        if let Some(scan) = self.scan_of(entry) {
-            if let ScanSource::Table { table, is_virtual: false } = &scan.source {
+        if let Some(scan) = self.scan_of(entry)
+            && let ScanSource::Table { table, is_virtual: false } = &scan.source {
                 let rel = match RelEstimate::of(st, table.oid)? {
                     Some(rel) => Some(rel),
                     None if st.ctx.env.snapshot().is_partitioned(table.oid) => match RelEstimate::of_tree(st, table.oid)? {
@@ -145,7 +143,6 @@ impl Problem {
                     return Ok(rel.conjunction(&own));
                 }
             }
-        }
         quals.iter().try_fold(1.0, |all, q| Ok(all * cost::selectivity(q)?))
     }
 
@@ -168,11 +165,10 @@ impl Problem {
             _ => {}
         }
         let named = self.relids(e);
-        if let ExprKind::Op(o) = &e.kind {
-            if o.op.strict && o.args.iter().any(|arg| self.is_always_null(arg)) {
+        if let ExprKind::Op(o) = &e.kind
+            && o.op.strict && o.args.iter().any(|arg| self.is_always_null(arg)) {
                 return Ok(0.0);
             }
-        }
         if let Some(entry) = named.and(self.base).single() {
             return self.share_of_entry(st, entry, &[self.plain(e)?]);
         }
@@ -334,11 +330,10 @@ impl Problem {
                             if ec.broken {
                                 return false;
                             }
-                            if let Some(fams) = &pf_families {
-                                if !ec.families.iter().any(|f| fams.contains(f)) {
+                            if let Some(fams) = &pf_families
+                                && !ec.families.iter().any(|f| fams.contains(f)) {
                                     return false;
                                 }
-                            }
                             let has_con = ec.members.iter().any(|m| {
                                 m.relids == Relids::one(con_rt)
                                     && plain_col(&m.expr) == Some((con_rt, con_att))
@@ -372,15 +367,14 @@ impl Problem {
                             if o.op.name != "=" || !o.op.strict {
                                 return false;
                             }
-                            if let Some(op) = pf_op {
-                                if o.op.op != op
+                            if let Some(op) = pf_op
+                                && o.op.op != op
                                     && !pf_families.as_ref().is_some_and(|fams| {
                                         c.families.iter().any(|f| fams.contains(f))
                                     })
                                 {
                                     return false;
                                 }
-                            }
                             let [a, b] = o.args.as_slice() else { return false };
                             let (pa, pb) = (plain_col(a), plain_col(b));
                             (pa == Some((con_rt, con_att)) && pb == Some((ref_rt, ref_att)))

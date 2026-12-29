@@ -230,11 +230,10 @@ pub(crate) fn rewrite(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
             let before = start.checked_sub(1).map_or("", |b| words[b].as_str());
             let expression = before == "COLLATION" && sig.get(start + 1).is_some_and(|t| t.token == Token::LParen);
             let alias = words[start] == "FOR" && start > 0 && before != "AS" && !expression;
-            if alias && follows_select_list(&sig, &words, start) {
-                if let Some(next) = sig.get(start + 1) {
+            if alias && follows_select_list(&sig, &words, start)
+                && let Some(next) = sig.get(start + 1) {
                     return Err(token_problem(next, src));
                 }
-            }
             i += 1;
             continue;
         }

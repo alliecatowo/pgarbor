@@ -981,11 +981,10 @@ impl CatalogEnv {
 
     /// Exact operator lookup (PG `OpernameGetOprid`): `left = 0` for prefix operators.
     pub fn lookup_operator(&self, schema: Option<&str>, name: &str, left: Oid, right: Oid) -> Result<Option<Oid>> {
-        if schema.is_none() {
-            if let Some(o) = self.stored_operators(name)?.into_iter().find(|o| o.left == left && o.right == right) {
+        if schema.is_none()
+            && let Some(o) = self.stored_operators(name)?.into_iter().find(|o| o.left == left && o.right == right) {
                 return Ok(Some(o.oid));
             }
-        }
         for (ns, _) in self.searched_namespaces(schema)? {
             if let Some(oid) = self.operator_in_namespace(ns, name, left, right) {
                 return Ok(Some(oid));
@@ -1267,11 +1266,10 @@ impl CatalogEnv {
         let encoding = self.database_encoding();
         let icu = crate::ddl::locale::icu_supports_encoding(encoding);
         let usable = |provider: u8, of: i32| if of == -1 { provider != b'i' || icu } else { of == encoding };
-        if ns == builtin::PG_CATALOG_NAMESPACE {
-            if let Some(c) = self.snapshot().builtin_collations().find(|c| c.name == name && usable(c.provider, c.encoding)) {
+        if ns == builtin::PG_CATALOG_NAMESPACE
+            && let Some(c) = self.snapshot().builtin_collations().find(|c| c.name == name && usable(c.provider, c.encoding)) {
                 return Some(c.oid);
             }
-        }
         self.snapshot().user_collations().find(|c| c.namespace == ns && c.name == name && usable(c.provider, c.encoding)).map(|c| c.oid)
     }
 
@@ -1328,11 +1326,10 @@ impl CatalogEnv {
     }
 
     fn conversion_in_ns(&self, ns: Oid, name: &str) -> Option<Oid> {
-        if ns == builtin::PG_CATALOG_NAMESPACE {
-            if let Some(c) = self.snapshot().builtin_conversion_oids().find(|c| c.1 == name) {
+        if ns == builtin::PG_CATALOG_NAMESPACE
+            && let Some(c) = self.snapshot().builtin_conversion_oids().find(|c| c.1 == name) {
                 return Some(c.0);
             }
-        }
         self.snapshot().user_conversions().find(|c| c.namespace == ns && c.name == name).map(|c| c.oid)
     }
 
@@ -1509,8 +1506,7 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
             None => None,
         },
         ObjClass::OpFamily => env.opfamily_description(oid),
-        ObjClass::AmOp => match env.amop_row(oid) {
-            Some((fam, row)) => Some(format!(
+        ObjClass::AmOp => env.amop_row(oid).map(|(fam, row)| format!(
                 "operator {} ({}, {}) of {}: {}",
                 row.strategy,
                 pgarbor_types::names::display_name(env, row.lefttype),
@@ -1518,8 +1514,6 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
                 env.opfamily_description(fam).unwrap_or_default(),
                 env.format_operator(row.operator).unwrap_or_default()
             )),
-            None => None,
-        },
         ObjClass::AmProc => match env.amproc_row(oid) {
             Some((fam, row)) => {
                 let proc = crate::describe::describe(env, &ObjectAddress::proc(row.proc))?
@@ -1561,10 +1555,7 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
         }
         ObjClass::Conversion => env.format_conversion(oid).map(|n| format!("conversion {n}")),
         ObjClass::Collation => env.format_collation(oid).map(|n| format!("collation {n}")),
-        ObjClass::Cast => match env.cast_info(oid) {
-            Some(c) => Some(format!("cast from {} to {}", pgarbor_types::names::display_name(env, c.source), pgarbor_types::names::display_name(env, c.target))),
-            None => None,
-        },
+        ObjClass::Cast => env.cast_info(oid).map(|c| format!("cast from {} to {}", pgarbor_types::names::display_name(env, c.source), pgarbor_types::names::display_name(env, c.target))),
         ObjClass::Extension => match env.snapshot().user_extension(oid) {
             Some(e) => Some(format!("extension {}", e.name)),
             None => env.snapshot().builtin_extensions().find(|e| e.oid == oid).map(|e| format!("extension {}", e.name)),
@@ -1590,14 +1581,11 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
         ObjClass::ForeignDataWrapper => env.snapshot().foreign_wrapper(oid).map(|w| format!("foreign-data wrapper {}", w.name)),
         ObjClass::ForeignServer => env.snapshot().foreign_server(oid).map(|s| format!("server {}", s.name)),
         ObjClass::UserMapping => user_mapping_identity(env, oid).map(|(user, server)| format!("user mapping for {user} on server {server}")),
-        ObjClass::Transform => match env.snapshot().transform(oid) {
-            Some(t) => Some(format!(
+        ObjClass::Transform => env.snapshot().transform(oid).map(|t| format!(
                 "transform for {} language {}",
                 pgarbor_types::names::display_name(env, t.type_oid),
                 env.snapshot().language(t.language).map(|l| l.name).unwrap_or_default()
             )),
-            None => None,
-        },
         _ => return Ok(None),
     };
     Ok(Some(s))

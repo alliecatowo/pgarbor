@@ -293,9 +293,9 @@ struct TypeCache {
 impl TypeCache {
     fn get(&mut self, env: &CatalogEnv, oid: Oid, typmod: i32) -> Result<&InfoSchemaType> {
         let key = (oid, typmod);
-        if !self.map.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = self.map.entry(key) {
             let v = describe_type_for_info_schema(env, oid, typmod)?;
-            self.map.insert(key, v);
+            e.insert(v);
         }
         match self.map.get(&key) {
             Some(v) => Ok(v),
@@ -691,12 +691,10 @@ define_vrel!(
         {
             if let Some(dom) =
                 domains.iter().find(|x| x.name == dom_name && x.namespace == oids::INFORMATION_SCHEMA_NAMESPACE)
-            {
-                if cx.type_usable(dom.owner, dom.acl)? {
+                && cx.type_usable(dom.owner, dom.acl)? {
                     let con_schema = cx.ns(oids::INFORMATION_SCHEMA_NAMESPACE)?;
                     push(&mut rows, con_schema, con_name, dom, false, false)?;
                 }
-            }
         }
         for c in cx.snap.data().constraints.values() {
             if c.domain == 0 {

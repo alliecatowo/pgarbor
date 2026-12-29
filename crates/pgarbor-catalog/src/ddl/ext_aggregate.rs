@@ -173,12 +173,11 @@ impl<'a> CatalogTxn<'a> {
 
         let mut kind = b'n';
         let mut num_direct: i32 = 0;
-        if let Some(a) = args {
-            if a.order_by_at >= 0 {
+        if let Some(a) = args
+            && a.order_by_at >= 0 {
                 kind = b'o';
                 num_direct = a.order_by_at;
             }
-        }
         let mut transfn: Option<QName> = None;
         let mut finalfn: Option<QName> = None;
         let mut combinefn: Option<QName> = None;
@@ -372,12 +371,11 @@ impl<'a> CatalogTxn<'a> {
         // Initial values must be valid input of the transition type.
         let io = pgarbor_types::IoConfig::default();
         let check_init = |v: &Option<String>, t: Oid| -> Result<()> {
-            if let Some(s) = v {
-                if typtype(&env, t) != b'p' {
+            if let Some(s) = v
+                && typtype(&env, t) != b'p' {
                     let ctx = pgarbor_types::context::IoCtx::new(&env, &io);
                     pgarbor_types::io::input(&ctx, pgarbor_types::TypeId::new(t, -1), s)?;
                 }
-            }
             Ok(())
         };
         check_init(&initval, trans)?;
@@ -400,11 +398,10 @@ impl<'a> CatalogTxn<'a> {
         if let Some(d) = undetermined_result_detail(trans, &arg_types) {
             return Err(PgError::new(INVALID_FUNCTION_DEFINITION, "cannot determine transition data type").with_detail(d));
         }
-        if mtrans != 0 {
-            if let Some(d) = undetermined_result_detail(mtrans, &arg_types) {
+        if mtrans != 0
+            && let Some(d) = undetermined_result_detail(mtrans, &arg_types) {
                 return Err(PgError::new(INVALID_FUNCTION_DEFINITION, "cannot determine transition data type").with_detail(d));
             }
-        }
         if kind != b'n' && variadic != 0 && variadic != oids::ANY {
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,

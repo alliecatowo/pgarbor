@@ -509,11 +509,10 @@ impl ColumnNamer for PropNamer<'_, '_> {
             // An aggregate of this query that is written in one of its sub-selects.
             return render_one(self.st, self.st.outer_aggs.get(i as usize)?, self.sc).ok();
         }
-        if col.levels_up == 0 {
-            if let Some((_, text)) = self.computed.iter().find(|(at, _)| *at == (col.rt_index, col.attnum)) {
+        if col.levels_up == 0
+            && let Some((_, text)) = self.computed.iter().find(|(at, _)| *at == (col.rt_index, col.attnum)) {
                 return Some(text.clone());
             }
-        }
         if let Some(text) = self.value(col) {
             return Some(text);
         }
@@ -912,7 +911,7 @@ fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>, wrap_con
     // A `Unique -> Sort` (no `group_keys` on this level) also computes `(col)::text` when sorting under a
     // different collation, whereas `GROUP BY 1 ORDER BY t1.c COLLATE "C"` keeps `t1.c COLLATE "C"`.
     let group_keys = st.group_keys.get(&sc.level).filter(|ks| !ks.is_empty());
-    let in_group_keys = group_keys.is_some_and(|ks| ks.iter().any(|g| *g == k.expr));
+    let in_group_keys = group_keys.is_some_and(|ks| ks.contains(&k.expr));
     let relabeled_col = group_keys.is_none()
         && matches!(&k.expr.kind, ExprKind::Collate(c) if match &c.arg.kind {
             ExprKind::Column(col) if col.levels_up == 0 => {
@@ -1196,11 +1195,10 @@ fn exprs_contain_grouping(st: &PlannerState<'_>, exprs: &[BoundExpr], visited: &
             continue;
         }
         visited.push(id);
-        if let Some(def) = st.subplans.iter().find(|d| d.id == id) {
-            if node_contains_grouping(st, &def.plan, visited) {
+        if let Some(def) = st.subplans.iter().find(|d| d.id == id)
+            && node_contains_grouping(st, &def.plan, visited) {
                 return true;
             }
-        }
     }
     false
 }
@@ -1433,14 +1431,13 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
                 for (_, e) in &ins.generated {
                     exprs.push(e);
                 }
-                if let Some(cs) = &ins.on_conflict {
-                    if let ConflictPlanAction::DoUpdate { assignments, where_ } = &cs.action {
+                if let Some(cs) = &ins.on_conflict
+                    && let ConflictPlanAction::DoUpdate { assignments, where_ } = &cs.action {
                         for (_, e) in assignments {
                             exprs.push(e);
                         }
                         exprs.extend(where_.iter());
                     }
-                }
             }
             if let Some(upd) = &m.update {
                 for (_, e) in &upd.assignments {
@@ -2552,6 +2549,8 @@ fn map_expr_to_member(child: &PlanNode, e: &BoundExpr) -> Option<BoundExpr> {
         .ok()
 }
 
+type DmlJoinOutput = (Vec<BoundExpr>, Vec<BoundExpr>, Option<u32>, u32);
+
 /// Pruned `Output:` and propagated column set for an `UPDATE` or `DELETE` whose input is a join
 /// (`Nested Loop`, `Hash Join`, `Merge Join`), returning `(top_output, needed_cols, target_rowid_rt, terms_level)`.
 fn dml_join_output(
@@ -2559,7 +2558,7 @@ fn dml_join_output(
     m: &crate::plan::ModifyTableNode,
     level: u32,
     inherited: bool,
-) -> Option<(Vec<BoundExpr>, Vec<BoundExpr>, Option<u32>, u32)> {
+) -> Option<DmlJoinOutput> {
     let mut child = &m.input;
     while let NodeKind::Project(p) = &child.kind
         && p.shown.is_none()
@@ -3535,11 +3534,13 @@ fn ann_shown(
             }
             outer.push(texts);
         }
-        let mut child_pend = Pending::default();
-        child_pend.is_nl_outer = i == 0 && is_nl;
-        child_pend.ancestor_subplan_cols = agg_subplan_cols.clone();
-        child_pend.in_nestloop_inner = (is_nl && i == 1) || pend.in_nestloop_inner;
-        child_pend.has_parent = terms_level(child) == level;
+        let mut child_pend = Pending {
+            is_nl_outer: i == 0 && is_nl,
+            ancestor_subplan_cols: agg_subplan_cols.clone(),
+            in_nestloop_inner: (is_nl && i == 1) || pend.in_nestloop_inner,
+            has_parent: terms_level(child) == level,
+            ..Pending::default()
+        };
         if i == 0 && is_nl {
             child_pend.nl_outer_whole_rows = nl_outer_whole_rows.clone();
         }
@@ -4124,14 +4125,13 @@ fn collect_covered_rts(
             }
         }
         NodeKind::Project(p) => {
-            if let Some(scan) = &p.scan {
-                if matches!(p.shown, Some(ShownProject::Subquery { .. })) || !scan.merged {
+            if let Some(scan) = &p.scan
+                && (matches!(p.shown, Some(ShownProject::Subquery { .. })) || !scan.merged) {
                     if scan.level == level {
                         *covered = covered.with(scan.rt_index);
                     }
                     return;
                 }
-            }
             collect_covered_rts(st, &p.input, level, covered);
         }
         NodeKind::NestedLoop(n) => {
@@ -4206,15 +4206,14 @@ fn collect_output_rts(
             }
         }
         NodeKind::Project(p) => {
-            if let Some(scan) = &p.scan {
-                if matches!(p.shown, Some(ShownProject::Subquery { .. })) || !scan.merged {
+            if let Some(scan) = &p.scan
+                && (matches!(p.shown, Some(ShownProject::Subquery { .. })) || !scan.merged) {
                     if scan.level == level {
                         *rts = rts.with(scan.rt_index);
                         *covered = covered.with(scan.rt_index);
                     }
                     return;
                 }
-            }
             collect_output_rts(st, &p.input, level, rts, covered, available);
         }
         NodeKind::NestedLoop(n) => {
@@ -4348,6 +4347,8 @@ fn render_attr_needed_output(
     Ok((!extra_items.is_empty()).then(|| prop_list("Output", extra_items)))
 }
 
+type AttrNeededExtras = (Vec<(BoundExpr, bool)>, Option<Vec<(u32, i16)>>);
+
 fn attr_needed_extras(
     st: &PlannerState<'_>,
     node: &PlanNode,
@@ -4355,7 +4356,7 @@ fn attr_needed_extras(
     existing: &[BoundExpr],
     outer_names: &[Vec<String>],
     has_parent: bool,
-) -> (Vec<(BoundExpr, bool)>, Option<Vec<(u32, i16)>>) {
+) -> AttrNeededExtras {
     if !has_parent {
         return (Vec::new(), None);
     }
@@ -4676,7 +4677,7 @@ fn node_props(
                         } else {
                             text
                         };
-                        let already = exprs.iter().any(|e| e == key) || items.iter().any(|it| *it == wrapped);
+                        let already = exprs.iter().any(|e| e == key) || items.contains(&wrapped);
                         if !already {
                             items.push(wrapped);
                         }
@@ -4701,7 +4702,7 @@ fn node_props(
                     }
                     for col in extra_cols {
                         let text = render_with_windows(st, &col, scope, windows.to_vec())?;
-                        if !items.iter().any(|it| *it == text) {
+                        if !items.contains(&text) {
                             items.push(text);
                         }
                     }
@@ -4732,7 +4733,7 @@ fn node_props(
                             let mut prepend: Vec<String> = Vec::new();
                             for col in filter_own {
                                 let text = render_with_windows(st, &col, scope, windows.to_vec())?;
-                                if !items.iter().any(|it| *it == text) && !prepend.contains(&text) {
+                                if !items.contains(&text) && !prepend.contains(&text) {
                                     prepend.push(text);
                                 }
                             }
@@ -4770,7 +4771,7 @@ fn node_props(
                     }
                     for col in extra_cols {
                         let text = render_with_windows(st, &col, scope, windows.to_vec())?;
-                        if !items.iter().any(|it| *it == text) {
+                        if !items.contains(&text) {
                             items.push(text);
                         }
                     }
@@ -4820,18 +4821,18 @@ fn node_props(
                         && gs_sort_consts.iter().any(|k| pgarbor_sql::predicate::strip_relabel(key_expr(st, k)) == target);
                     let from_merge_sort = wrap_merge_on_self && pend.merge_sort_exprs.contains(expr);
                     let from_merge_append_result = !item.starts_with("((") && merge_append_result_keys.iter().any(|k| k == expr);
-                    if from_merge_sort || from_merge_append_result {
-                        *item = format!("({item})");
-                    } else if !encloses_whole(item)
-                        && ((from_setop_result && (from_const_or_cast || from_term))
-                            || from_gs_sort_const
-                            || (from_term && matches!(&node.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result)))
-                            || (matches!(target.kind, ExprKind::Const(_))
-                                && sc_keys.below.iter().chain(sc_up.below.iter()).any(|k| {
-                                    k.level == sc_up.level
-                                        && pgarbor_sql::predicate::strip_relabel(key_expr(st, &k.expr)) == target
-                                })))
-                    {
+                    let should_wrap = from_merge_sort
+                        || from_merge_append_result
+                        || (!encloses_whole(item)
+                            && ((from_setop_result && (from_const_or_cast || from_term))
+                                || from_gs_sort_const
+                                || (from_term && matches!(&node.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result)))
+                                || (matches!(target.kind, ExprKind::Const(_))
+                                    && sc_keys.below.iter().chain(sc_up.below.iter()).any(|k| {
+                                        k.level == sc_up.level
+                                            && pgarbor_sql::predicate::strip_relabel(key_expr(st, &k.expr)) == target
+                                    }))));
+                    if should_wrap {
                         *item = format!("({item})");
                     }
                 }
@@ -5223,8 +5224,8 @@ fn node_props(
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
         NodeKind::ModifyTable(m) => {
-            if let Some(ins) = &m.insert {
-                if let Some(cs) = &ins.on_conflict {
+            if let Some(ins) = &m.insert
+                && let Some(cs) = &ins.on_conflict {
                     let resolution = match &cs.action {
                         ConflictPlanAction::DoNothing => "NOTHING",
                         ConflictPlanAction::DoUpdate { .. } => "UPDATE",
@@ -5248,7 +5249,6 @@ fn node_props(
                         props.push(prop_text("Conflict Filter", render_one(st, &read, sc_up)?));
                     }
                 }
-            }
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
         _ => push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?,

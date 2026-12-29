@@ -16,6 +16,7 @@
 //! * a parenthesized list `(a, b)` -> its elements, each one of these forms;
 //! * any expression: bound with `ExprCtx::group_by()` (no aggs/windows/SRFs), matched by structural
 //!   equality against existing target entries (reuse index) else appended as a junk target entry.
+//!
 //! `GroupBy::exprs` are target-list indexes in first-appearance order, de-duplicated. A volatile
 //! or SRF grouping expression is fine. Grouping on a type with no equality operator: 42883
 //! `could not identify an equality operator for type X`.
@@ -199,13 +200,11 @@ pub fn check_grouping(
     };
     let mut common_cols: Vec<(u32, i16)> = Vec::new();
     for p in common_positions {
-        if let Some(&ti) = group.exprs.get(p) {
-            if let Some(TargetEntry { expr: BoundExpr { kind: ExprKind::Column(c), .. }, .. }) = target_list.get(ti) {
-                if c.levels_up == 0 {
+        if let Some(&ti) = group.exprs.get(p)
+            && let Some(TargetEntry { expr: BoundExpr { kind: ExprKind::Column(c), .. }, .. }) = target_list.get(ti)
+                && c.levels_up == 0 {
                     common_cols.push((c.rt_index, c.attnum));
                 }
-            }
-        }
     }
 
     let mut checker = Checker { env, rtable, group_exprs, common_cols, fd_proven: Vec::new(), pk_deps: Vec::new(), in_direct_args: false };
@@ -335,8 +334,8 @@ fn grouping_set_alternatives(
     set: &[Expr],
     written: &mut Vec<GroupingItem>,
 ) -> Result<Vec<Vec<usize>>> {
-    if let [Expr::Function(f)] = set {
-        if let Some(nested) = nested_cube_or_rollup(f) {
+    if let [Expr::Function(f)] = set
+        && let Some(nested) = nested_cube_or_rollup(f) {
             if matches!(&nested, Expr::Cube(units) | Expr::Rollup(units) if units.is_empty()) {
                 let start = b.pos(f).unwrap_or(1);
                 let close = b.src.text().chars().skip((start as usize).saturating_sub(1)).position(|c| c == ')');
@@ -345,7 +344,6 @@ fn grouping_set_alternatives(
             }
             return grouping_item(b, tl, exprs, &nested, written);
         }
-    }
     let members = group_members(b, tl, exprs, set)?;
     written.push(GroupingItem::Keys(members.clone()));
     Ok(vec![members])
@@ -397,7 +395,7 @@ fn add_group_index(b: &mut Binder, exprs: &mut Vec<usize>, target: usize, ty: Ty
 fn int_literal(e: &Expr) -> Option<(i32, Span)> {
     match e {
         Expr::Value(v) => match &v.value {
-            Value::Number(text, _) => text.parse::<i32>().ok().map(|n| (n, v.span.clone())),
+            Value::Number(text, _) => text.parse::<i32>().ok().map(|n| (n, v.span)),
             _ => None,
         },
         _ => None,
@@ -587,7 +585,7 @@ struct Checker<'a> {
 
 impl<'a> Checker<'a> {
     fn expr(&mut self, e: &BoundExpr, s: u32) -> Result<()> {
-        if s == 0 && self.group_exprs.iter().any(|g| *g == e) {
+        if s == 0 && self.group_exprs.contains(&e) {
             return Ok(());
         }
         match &e.kind {
@@ -762,7 +760,7 @@ impl<'a> Checker<'a> {
             }
         }
         for item in &sel.from {
-            self.from_item(item, d)?;
+            self.walk_from_item(item, d)?;
         }
         if let Some(where_) = &sel.where_ {
             self.expr(where_, d)?;
@@ -776,10 +774,10 @@ impl<'a> Checker<'a> {
         self.windows(&sel.windows, d)
     }
 
-    fn from_item(&mut self, item: &FromItem, d: u32) -> Result<()> {
+    fn walk_from_item(&mut self, item: &FromItem, d: u32) -> Result<()> {
         if let FromItem::Join(join) = item {
-            self.from_item(&join.left, d)?;
-            self.from_item(&join.right, d)?;
+            self.walk_from_item(&join.left, d)?;
+            self.walk_from_item(&join.right, d)?;
             if let Some(quals) = &join.quals {
                 self.expr(quals, d)?;
             }

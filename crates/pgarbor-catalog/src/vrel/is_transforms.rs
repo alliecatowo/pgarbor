@@ -28,7 +28,8 @@ define_vrel!(
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         let db_name = snap.database(ctx.env.database()).map(|db| db.name.as_str()).unwrap_or("");
-        let mut rows_keyed: Vec<((String, String, String, String, &'static str), Row)> = Vec::new();
+        type TransformKey = (String, String, String, String, &'static str);
+        let mut rows_keyed: Vec<(TransformKey, Row)> = Vec::new();
         for t in snap.transforms() {
             let Some(ty) = ctx.env.type_info(t.type_oid) else { continue };
             let Some(ty_ns) = snap.namespace(ty.namespace) else { continue };

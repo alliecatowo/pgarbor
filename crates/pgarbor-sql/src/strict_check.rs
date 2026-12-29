@@ -9,6 +9,7 @@
 //! * `EXECUTE name execute_param_clause` with `name: ColId` and `'(' expr_list ')'` (non-empty);
 //! * `RESET var_name` with `var_name: ColId | var_name '.' ColId`;
 //! * `ALTER SCHEMA name {RENAME TO | OWNER TO}`.
+//!
 //! `ColId` is an identifier, an unreserved keyword or a column-name keyword; reserved and
 //! type-or-function-name keywords (`kwlist.h`) must be quoted.
 use pgarbor_common::{PgError, Result, SqlState};
@@ -317,13 +318,11 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         }
     }
     // gram.y `CreateMatViewStmt` is `CREATE OptNoLog MATERIALIZED VIEW`: no TEMP, no OR REPLACE.
-    if word(0) == "CREATE" {
-        if let Some(m) = (1..5).find(|&i| word(i) == "MATERIALIZED" && word(i + 1) == "VIEW") {
-            if (1..m).any(|i| matches!(word(i).as_str(), "TEMP" | "TEMPORARY")) {
+    if word(0) == "CREATE"
+        && let Some(m) = (1..5).find(|&i| word(i) == "MATERIALIZED" && word(i + 1) == "VIEW")
+            && (1..m).any(|i| matches!(word(i).as_str(), "TEMP" | "TEMPORARY")) {
                 return Err(at_token(sig[m], src));
             }
-        }
-    }
     // PostgreSQL gram.y does not have the SQL-standard window null-treatment clause.
     for i in 0..sig.len().saturating_sub(1) {
         // `SELECT select`, `SELECT when`, ...: a reserved word that can neither begin nor follow a target list.
@@ -349,8 +348,8 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     }
     if word(0) == "CREATE" && matches!(word(1).as_str(), "INDEX" | "UNIQUE") {
         // At the index key-list level, operators/casts need an extra pair of parentheses.
-        if let Some(on) = (1..sig.len()).find(|&i| word(i) == "ON") {
-            if let Some(open) = (on + 1..sig.len()).find(|&i| matches!(sig[i].token, Token::LParen)) {
+        if let Some(on) = (1..sig.len()).find(|&i| word(i) == "ON")
+            && let Some(open) = (on + 1..sig.len()).find(|&i| matches!(sig[i].token, Token::LParen)) {
                 let mut depth = 0usize;
                 let mut closed = false;
                 for t in &sig[open..] {
@@ -371,7 +370,6 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
                     }
                 }
             }
-        }
     }
     if word(0) == "CREATE" && word(1) == "TABLE" {
         // DEFAULT takes b_expr, which excludes a bare IN predicate (parenthesized a_expr is valid).
@@ -543,11 +541,10 @@ fn numeric_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
                 // `0.0e+a`: scan.l's `realfail` (`{numeric}[Ee][-+]`) reads the sign after a bare
                 // exponent marker, and it is longer than the `numeric_junk` match `0.0e`.
                 let sign = toks.get(k + 2).filter(|s| s.span.start == end && matches!(s.token, Token::Plus | Token::Minus));
-                if let (Some(sign), Some(w)) = (sign, word) {
-                    if w.value == "e" || w.value == "E" {
+                if let (Some(sign), Some(w)) = (sign, word)
+                    && (w.value == "e" || w.value == "E") {
                         end = sign.span.end;
                     }
-                }
                 return Err(junk(end));
             }
             Token::HexStringLiteral(digits) if is_hex_prefix(src, &t.span) => {
@@ -740,7 +737,7 @@ fn owner_to_rolespec(sig: &[&TokenWithSpan], src: &SourceMap) -> Result<()> {
         let Token::Word(w) = &role.token else { continue };
         if w.value.eq_ignore_ascii_case("none") {
             let e = PgError::new(SqlState::RESERVED_NAME, "role name \"none\" is reserved");
-            return Err(match src.pos_of_span(role.span.clone()) {
+            return Err(match src.pos_of_span(role.span) {
                 Some(p) => e.with_position(p),
                 None => e,
             });

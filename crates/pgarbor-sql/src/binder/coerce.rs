@@ -87,12 +87,12 @@ pub fn try_coerce(
     if stored.is_none() {
         check_row_arity(b, arg, target)?;
     }
-    if arg.ty().oid == oids::RECORD {
-        if let ExprKind::Row(row) = &arg.expr.kind {
+    if arg.ty().oid == oids::RECORD
+        && let ExprKind::Row(row) = &arg.expr.kind {
             let env: &dyn TypeEnv = b.env;
             let composite = if is_domain(env, target.oid) { domain_base(env, target) } else { target };
-            if env.type_info(composite.oid).is_some_and(|t| t.typtype == b'c') {
-                if let Some(fields) = env.composite_fields(composite.oid) {
+            if env.type_info(composite.oid).is_some_and(|t| t.typtype == b'c')
+                && let Some(fields) = env.composite_fields(composite.oid) {
                     let mut args = Vec::with_capacity(fields.len());
                     let mut names = Vec::with_capacity(fields.len());
                     let mut source = row.args.iter();
@@ -127,9 +127,7 @@ pub fn try_coerce(
                     let record = BoundExpr::new(ExprKind::Row(Box::new(crate::ir::RowExpr { args, names, explicit_cast: form != CoercionForm::Implicit, join_alias: None, version })), composite);
                     return Ok(Some(if composite.oid != target.oid { wrap_domain(record, target, form) } else { record }));
                 }
-            }
         }
-    }
     coerce_expr_to(b, &arg.expr, target, cctx, form)
 }
 
@@ -361,11 +359,10 @@ fn coerce_unknown(
                 e.position = arg.pos.or(e.position);
                 e
             })?;
-            if let Datum::TsQuery(q) = &datum {
-                if let Some(n) = pgarbor_types::tsearch::input_notice(q, s) {
+            if let Datum::TsQuery(q) = &datum
+                && let Some(n) = pgarbor_types::tsearch::input_notice(q, s) {
                     b.notice(n);
                 }
-            }
             let literal = BoundExpr::constant(datum, input_ty);
             // `io::input` cannot evaluate constraints: a literal of an array or composite type with a
             // domain inside carries a node that makes the executor check its parts.

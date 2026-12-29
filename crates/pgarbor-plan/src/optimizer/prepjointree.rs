@@ -148,7 +148,7 @@ impl Problem {
                     own.quals.clear();
                     for p in &mut own.policies {
                         p.qual = subplan::process_sublinks(st, p.qual.clone())?;
-                        self.security = self.security.max(p.level as u32 + 1);
+                        self.security = self.security.max(p.level + 1);
                         if p.merged {
                             if let Some(pos) = quals.iter().position(|q| *q == p.qual) {
                                 quals.remove(pos);
@@ -482,8 +482,8 @@ impl Problem {
             .collect();
         let strip_expr = |nulls: &mut NullSets, e: BoundExpr| -> Result<BoundExpr> {
             e.transform(&mut |mut e: BoundExpr| {
-                if let ExprKind::Column(c) = &mut e.kind {
-                    if c.levels_up == 0 {
+                if let ExprKind::Column(c) = &mut e.kind
+                    && c.levels_up == 0 {
                         let entry = NullSets::entry(c.rt_index);
                         let mut joins = nulls.joins(c.rt_index).minus(inner_reduced);
                         for &(oj_id, side) in partial_reduced {
@@ -498,7 +498,6 @@ impl Problem {
                         }
                         c.rt_index = nulls.index(entry, joins);
                     }
-                }
                 Ok(e)
             })
         };
@@ -581,11 +580,10 @@ impl Problem {
         const ONLY: u32 = u32::MAX;
         for q in quals {
             let q = q.clone().transform(&mut |mut e: BoundExpr| {
-                if let ExprKind::Column(c) = &mut e.kind {
-                    if c.levels_up == 0 && NullSets::entry(c.rt_index) == entry && c.attnum == attnum {
+                if let ExprKind::Column(c) = &mut e.kind
+                    && c.levels_up == 0 && NullSets::entry(c.rt_index) == entry && c.attnum == attnum {
                         c.rt_index = ONLY;
                     }
-                }
                 Ok(e)
             })?;
             if is_strict_for_rels(&q, &[ONLY])? {
@@ -840,11 +838,10 @@ impl Problem {
                 continue;
             }
             if let Some(scan) = entry.scan() {
-                if let ScanSource::Sample { sample, .. } = &scan.source {
-                    if sample.exprs().any(|e| entry_expr_mentions(e, target)) {
+                if let ScanSource::Sample { sample, .. } = &scan.source
+                    && sample.exprs().any(|e| entry_expr_mentions(e, target)) {
                         return true;
                     }
-                }
                 if scan.quals.iter().any(|q| entry_expr_mentions(q, target)) {
                     return true;
                 }
@@ -975,20 +972,18 @@ impl Problem {
     fn rename_entry_in_tree(&mut self, st: &PlannerState, tree: &mut Tree, a: u32, b: u32) -> Result<()> {
         let rename_qual = |nulls: &mut NullSets, q: BoundExpr| -> Result<BoundExpr> {
             let mut q = q.transform(&mut |mut e: BoundExpr| {
-                if let ExprKind::Column(c) = &mut e.kind {
-                    if c.levels_up == 0 && NullSets::entry(c.rt_index) == a {
+                if let ExprKind::Column(c) = &mut e.kind
+                    && c.levels_up == 0 && NullSets::entry(c.rt_index) == a {
                         let joins = nulls.joins(c.rt_index);
                         c.rt_index = nulls.index(b, joins);
                     }
-                }
                 Ok(e)
             })?;
-            if let Some((o, l, r)) = builtin_eq(&q) {
-                if plain_expr_eq(l, r) && !is_volatile(l) && may_test_null(st.ctx.env, o) {
+            if let Some((o, l, r)) = builtin_eq(&q)
+                && plain_expr_eq(l, r) && !is_volatile(l) && may_test_null(st.ctx.env, o) {
                     let test = NullTest { arg: l.clone(), is_null: false, row_semantics: false };
                     q = BoundExpr::new(ExprKind::NullTest(Box::new(test)), TypeId::BOOL);
                 }
-            }
             Ok(q)
         };
         match tree {
@@ -1011,7 +1006,7 @@ impl Problem {
         }
     }
 
-    fn dedup_tree_quals(&self, st: &PlannerState, tree: &mut Tree, seen: &mut Vec<ExprKind>) {
+    fn dedup_tree_quals(&self, _st: &PlannerState, tree: &mut Tree, seen: &mut Vec<ExprKind>) {
         match tree {
             Tree::Entry(_) => {}
             Tree::Where { input, quals } => {
@@ -1026,12 +1021,12 @@ impl Problem {
                     }
                     keep
                 });
-                self.dedup_tree_quals(st, input, seen);
+                self.dedup_tree_quals(_st, input, seen);
             }
             Tree::Join { kind, left, right, quals, .. } => {
                 if *kind == Kind::Inner {
-                    self.dedup_tree_quals(st, left, seen);
-                    self.dedup_tree_quals(st, right, seen);
+                    self.dedup_tree_quals(_st, left, seen);
+                    self.dedup_tree_quals(_st, right, seen);
                     quals.retain(|q| {
                         if is_volatile(q) {
                             return true;
@@ -1044,8 +1039,8 @@ impl Problem {
                         keep
                     });
                 } else {
-                    self.dedup_tree_quals(st, left, &mut Vec::new());
-                    self.dedup_tree_quals(st, right, &mut Vec::new());
+                    self.dedup_tree_quals(_st, left, &mut Vec::new());
+                    self.dedup_tree_quals(_st, right, &mut Vec::new());
                 }
             }
         }
@@ -1194,15 +1189,13 @@ impl Problem {
             let of_outer = |rt: u32| rt != id && (self.base.has(rt) || self.computed.iter().any(|c| c.entry == rt));
             if let Some(node) = &node {
                 outer_columns(st, node, self.level, &of_outer, &mut reads);
-            } else if inherits {
-                if let LogicalNode::Scan(scan) = &plan.node {
-                    if let ScanSource::Sample { sample, .. } = &scan.source {
+            } else if inherits
+                && let LogicalNode::Scan(scan) = &plan.node
+                    && let ScanSource::Sample { sample, .. } = &scan.source {
                         for e in sample.exprs() {
                             outer_columns_in_expr(st, e, plan.level, self.level, &of_outer, &mut reads);
                         }
                     }
-                }
-            }
             if let Some(extra) = st.lateral_reads.get(&(self.level, id)) {
                 for e in extra {
                     if let ExprKind::Column(c) = &e.kind
@@ -1381,14 +1374,13 @@ fn outer_columns(st: &PlannerState, node: &PlanNode, owner: u32, of: &dyn Fn(u32
 
 fn outer_columns_in_expr(st: &PlannerState, e: &BoundExpr, level: u32, owner: u32, of: &dyn Fn(u32) -> bool, out: &mut Vec<BoundExpr>) {
     e.any(&mut |x| {
-        if let ExprKind::Column(c) = &x.kind {
-            if st.level_above(level, c.levels_up) == Some(owner) && c.rt_index < LIMIT && of(c.rt_index) {
+        if let ExprKind::Column(c) = &x.kind
+            && st.level_above(level, c.levels_up) == Some(owner) && c.rt_index < LIMIT && of(c.rt_index) {
                 let column = BoundExpr { kind: ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), ..x.clone() };
                 if !out.contains(&column) {
                     out.push(column);
                 }
             }
-        }
         false
     });
 }
@@ -1600,14 +1592,11 @@ fn tree_same_side(tree: &Tree, a: u32, b: u32) -> bool {
 fn peel_single_entry(node: &Tree, target: u32, hoisted: &mut Vec<BoundExpr>) -> bool {
     match node {
         Tree::Entry(rt) => *rt == target,
-        Tree::Where { input, quals } => {
-            if peel_single_entry(input, target, hoisted) {
+        Tree::Where { input, quals }
+            if peel_single_entry(input, target, hoisted) => {
                 hoisted.extend(quals.iter().cloned());
                 true
-            } else {
-                false
             }
-        }
         _ => false,
     }
 }

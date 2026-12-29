@@ -499,14 +499,13 @@ impl Join {
         let inner = inner.filter(|r| !matches!(self.join_type, JoinType::Left | JoinType::Full) || !r.iter().all(Datum::is_null));
         let outer = outer.filter(|r| !matches!(self.join_type, JoinType::Right | JoinType::Full) || !r.iter().all(Datum::is_null));
         let nulls = |n: usize| std::iter::repeat_n(Datum::Null, n);
-        if let (Some(outer), Some(inner)) = (&outer, &inner) {
-            if self.keys_match(ex, outer, inner)? {
+        if let (Some(outer), Some(inner)) = (&outer, &inner)
+            && self.keys_match(ex, outer, inner)? {
                 let joined: Row = outer.iter().chain(inner).cloned().collect();
                 if eval_opt_qual(ex, &self.qual, &joined)? {
                     return Ok(Some(joined));
                 }
             }
-        }
         Ok(match (self.join_type, outer, inner) {
             (JoinType::Left | JoinType::Full, Some(outer), _) => Some(outer.into_iter().chain(nulls(right.len())).collect()),
             (JoinType::Right | JoinType::Full, _, Some(inner)) => Some(nulls(left.len()).chain(inner).collect()),

@@ -84,7 +84,7 @@ define_vrel!(
         let nsp = req.oid_eq_on(2);
         let snap = ctx.env.snapshot();
         for p in by_oid(catalog_data::PROCS, oid, |p| p.oid) {
-            if name.map_or(false, |n| p.name != n) || nsp.map_or(false, |n| p.namespace != n) || snap.builtin_dropped(p.oid) {
+            if name.is_some_and(|n| p.name != n) || nsp.is_some_and(|n| p.namespace != n) || snap.builtin_dropped(p.oid) {
                 continue;
             }
             if emit(builtin_proc_row(schema, p, snap)?)?.is_break() {
@@ -96,7 +96,7 @@ define_vrel!(
             None => snap.data().functions.values().collect(),
         };
         for f in users {
-            if name.map_or(false, |n| f.name != n) || nsp.map_or(false, |n| f.namespace != n) {
+            if name.is_some_and(|n| f.name != n) || nsp.is_some_and(|n| f.namespace != n) {
                 continue;
             }
             if emit(user_proc_row(ctx.env, schema, f)?)?.is_break() {
@@ -145,7 +145,7 @@ define_vrel!(
         let oid = req.oid_eq_on(0);
         let name = text_filter(req, 1);
         for o in by_oid(catalog_data::OPERATORS, oid, |o| o.oid) {
-            if name.map_or(false, |n| o.name != n) {
+            if name.is_some_and(|n| o.name != n) {
                 continue;
             }
             if emit(operator_row(schema, o)?)?.is_break() {
@@ -175,7 +175,7 @@ define_vrel!(
         let source = req.oid_eq_on(1);
         let target = req.oid_eq_on(2);
         for c in by_oid(catalog_data::CASTS, oid, |c| c.oid) {
-            if source.map_or(false, |s| c.source != s) || target.map_or(false, |t| c.target != t) {
+            if source.is_some_and(|s| c.source != s) || target.is_some_and(|t| c.target != t) {
                 continue;
             }
             if emit(cast_row(schema, c)?)?.is_break() {
@@ -196,7 +196,7 @@ define_vrel!(
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let mut rows = Vec::new();
-        for l in ctx.env.snapshot().languages().iter().filter(|l| oid.map_or(true, |o| l.oid == o)) {
+        for l in ctx.env.snapshot().languages().iter().filter(|l| oid.is_none_or(|o| l.oid == o)) {
             let mut b = RowBuilder::new(schema);
             b.set("oid", d::oid(l.oid))
                 .set("lanname", d::name(&l.name))
@@ -218,7 +218,7 @@ define_vrel!(
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let mut rows = Vec::new();
-        for t in ctx.env.snapshot().transforms().filter(|t| oid.map_or(true, |o| t.oid == o)) {
+        for t in ctx.env.snapshot().transforms().filter(|t| oid.is_none_or(|o| t.oid == o)) {
             let mut b = RowBuilder::new(schema);
             b.set("oid", d::oid(t.oid))
                 .set("trftype", d::oid(t.type_oid))
@@ -249,7 +249,7 @@ fn text_filter(req: &ScanRequest, idx: usize) -> Option<&str> {
 fn by_oid<T: 'static>(all: &'static [T], oid: Option<Oid>, key: impl Fn(&T) -> Oid) -> &'static [T] {
     match oid {
         None => all,
-        Some(o) => match all.binary_search_by_key(&o, |t| key(t)) {
+        Some(o) => match all.binary_search_by_key(&o, key) {
             Ok(i) => &all[i..=i],
             Err(_) => &all[..0],
         },

@@ -17,13 +17,13 @@
 //!   `ACCESS EXCLUSIVE`) or `SELECT` for `ACCESS SHARE`; `copy::execute_copy`: `SELECT` (TO) / `INSERT` (FROM);
 //! * `session_fns`: `nextval` needs `USAGE` or `UPDATE` on the sequence, `currval` `SELECT` or `USAGE`,
 //!   `setval` `UPDATE`.
-//! Foreign-key checks run with the privileges of the table OWNER (no check); catalog-owned virtual
-//! relations (`oid < 16384`) are readable by everyone, except the restricted ones
-//! ([`require_catalog_select`]).
-//! Failure: 42501 `permission denied for table t` (word `sequence`/`view` as appropriate: use
-//! `pgarbor_catalog::errors::permission_denied_for(word, name)`); views: the view owner's privileges
-//! apply to the underlying tables (`check_as`), and the view itself is checked against the caller
-//! (`Plan::view_access`, `TargetTable::requires`).
+//!   Foreign-key checks run with the privileges of the table OWNER (no check); catalog-owned virtual
+//!   relations (`oid < 16384`) are readable by everyone, except the restricted ones
+//!   ([`require_catalog_select`]).
+//!   Failure: 42501 `permission denied for table t` (word `sequence`/`view` as appropriate: use
+//!   `pgarbor_catalog::errors::permission_denied_for(word, name)`); views: the view owner's privileges
+//!   apply to the underlying tables (`check_as`), and the view itself is checked against the caller
+//!   (`Plan::view_access`, `TargetTable::requires`).
 use pgarbor_catalog::acl::{
     catalog_object_word, effective_acl, privilege_mask, AclObject, RoleGraph,
 };

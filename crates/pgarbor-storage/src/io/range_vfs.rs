@@ -515,6 +515,10 @@ impl<R: RangeReader + 'static> Vfs for RangeVfs<R> {
     fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
         Ok(())
     }
+
+    fn supports_wal_sidecar(&self) -> bool {
+        false
+    }
 }
 
 fn read_only_err(op: &str) -> io::Error {
@@ -547,13 +551,14 @@ mod tests {
         files: HashMap<PathBuf, Vec<u8>>,
         max_chunk: Option<usize>,
         calls: Mutex<Vec<(u64, usize)>>,
+        exists_calls: Mutex<Vec<PathBuf>>,
     }
 
     impl MemRangeReader {
         fn single(path: impl Into<PathBuf>, bytes: Vec<u8>) -> Self {
             let mut files = HashMap::new();
             files.insert(path.into(), bytes);
-            Self { files, max_chunk: None, calls: Mutex::new(Vec::new()) }
+            Self { files, max_chunk: None, calls: Mutex::new(Vec::new()), exists_calls: Mutex::new(Vec::new()) }
         }
 
         fn with_max_chunk(mut self, max_chunk: usize) -> Self {
@@ -564,9 +569,22 @@ mod tests {
         fn recorded_calls(&self) -> Vec<(u64, usize)> {
             self.calls.lock().unwrap().clone()
         }
+
+        fn recorded_exists(&self) -> Vec<PathBuf> {
+            self.exists_calls.lock().unwrap().clone()
+        }
     }
 
     impl RangeReader for MemRangeReader {
+        fn exists(&self, path: &Path) -> io::Result<bool> {
+            self.exists_calls.lock().unwrap().push(path.to_path_buf());
+            match self.content_length(path) {
+                Ok(_) => Ok(true),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        }
+
         fn content_length(&self, path: &Path) -> io::Result<u64> {
             self.files
                 .get(path)
@@ -723,5 +741,30 @@ mod tests {
         assert_eq!(rf.fetch_run(0, blocks).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         // Oversized config block_size is rejected as well.
         assert!(RangeVfs::with_config(Arc::new(ZeroReader(len)), RangeVfsConfig { block_size: MAX_RANGE_FETCH_BYTES * 2, max_cached_blocks: 1 }).is_err());
+    }
+
+    #[test]
+    fn a_p2_1_open_with_does_not_probe_wal_sidecar_and_encrypted_delegates() {
+        let path = Path::new("remote/no_wal_probe.pga");
+        let bytes = build_sample_container(path, 10);
+        let reader = Arc::new(MemRangeReader::single(path, bytes));
+        let vfs = Arc::new(RangeVfs::new(reader.clone()));
+        assert!(!vfs.supports_wal_sidecar());
+        let enc = crate::io::EncryptedVfs::new(vfs.clone(), crate::io::EncryptionKey::from_raw([0x11; 32]));
+        assert!(!enc.supports_wal_sidecar());
+        let enc_mem = crate::io::EncryptedVfs::new(MemVfs::new(), crate::io::EncryptionKey::from_raw([0x11; 32]));
+        assert!(enc_mem.supports_wal_sidecar());
+
+        let open_opts = OpenOptions {
+            read_only: true,
+            micro_wal: false,
+            verify: VerifyLevel::Roots,
+            ..OpenOptions::default()
+        };
+        let c = Container::open_with(vfs, path, &open_opts).unwrap();
+        assert_eq!(c.snapshot().directory().get(b"key-0000").unwrap().as_deref(), Some(b"value-0000-payload-bytes".as_slice()));
+        let wal_path = crate::wal::wal_path_for(path);
+        let probed = reader.recorded_exists();
+        assert!(!probed.iter().any(|p| p == &wal_path || p.extension().is_some_and(|e| e == "wal")), "unexpected .wal probe: {probed:?}");
     }
 }

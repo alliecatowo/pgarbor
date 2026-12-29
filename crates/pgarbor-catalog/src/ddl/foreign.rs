@@ -925,7 +925,7 @@ pub fn altered_option_checks(
     };
     let snap = env.snapshot();
     let Some(mut row) = snap.relation(oid).and_then(|r| r.foreign.clone()) else { return Ok((Vec::new(), None)) };
-    let (checks, applied) = change_table_options(env, &snap, oid, &mut row, changes);
+    let (checks, applied) = change_table_options(env, snap, oid, &mut row, changes);
     Ok((checks, applied.err()))
 }
 

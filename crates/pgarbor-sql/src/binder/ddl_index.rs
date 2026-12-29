@@ -197,11 +197,10 @@ pub(super) fn dot_position(b: &Binder, id: &Ident) -> Option<u32> {
 /// Table of the index: 42P01 via the catalog, cross-database names, system catalogs, kind check.
 fn resolve_table<'a>(b: &mut Binder<'a>, n: &ObjectName) -> Result<&'a Relation> {
     let qn: QualName = b.qual(n)?;
-    if let Some(cat) = &qn.catalog {
-        if *cat != b.ctx.session.database {
+    if let Some(cat) = &qn.catalog
+        && *cat != b.ctx.session.database {
             return Err(diag::cross_database_relation(&format!("{}.{}", cat, qn.display()), qn.pos));
         }
-    }
     let env: &'a CatalogEnv = b.env;
     // DefineIndex looks the table up without a parse location: no POSITION field.
     // A sequence or an index is found by name but is not a Relation: DefineIndex refuses it by kind.
@@ -392,8 +391,8 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
     if let Some(c) = key_collation.or(derived) {
         check_key_collation(b, c, am.method, None)?;
     }
-    if let ExprKind::Column(c) = &bound.kind {
-        if let Some(name) = column_name_for_attnum(rel, c.attnum).filter(|_| c.levels_up == 0) {
+    if let ExprKind::Column(c) = &bound.kind
+        && let Some(name) = column_name_for_attnum(rel, c.attnum).filter(|_| c.levels_up == 0) {
             let opclass = match &ic.operator_class {
                 Some(n) => Some(resolve_opclass(b, n, Some(bound.ty.oid), am)?),
                 None => None,
@@ -413,7 +412,6 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
                 nulls_first,
             });
         }
-    }
 
     let func_name = super::target::figure_index_colname(b, base)?;
     let expr_type = bound.ty;

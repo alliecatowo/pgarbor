@@ -1306,11 +1306,10 @@ fn check_sql_result(b: &Binder<'_>, f: &Function, last: Option<&BoundStatement>)
         return Ok(());
     }
     // One column that is (or converts to) the row type is the whole result.
-    if let ([actual], true) = (columns.as_slice(), f.kind != FuncKind::Procedure) {
-        if *actual == f.ret || (f.ret != oids::RECORD && coercible(*actual, f.ret)?) {
+    if let ([actual], true) = (columns.as_slice(), f.kind != FuncKind::Procedure)
+        && (*actual == f.ret || (f.ret != oids::RECORD && coercible(*actual, f.ret)?)) {
             return Ok(());
         }
-    }
     let Some(fields) = declared_fields(b, f) else { return Ok(()) };
     for (i, actual) in columns.iter().enumerate() {
         let Some(want) = fields.get(i) else {

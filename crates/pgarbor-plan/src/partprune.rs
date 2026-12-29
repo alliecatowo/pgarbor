@@ -79,11 +79,10 @@ impl PruneTree {
     pub(crate) fn init_plans(&self, out: &mut Vec<u32>) {
         for e in self.start.iter().chain(&self.scan).flat_map(PruneStep::exprs) {
             e.walk(&mut |x| {
-                if let ExprKind::SubPlan(sp) = &x.kind {
-                    if sp.test.is_none() {
+                if let ExprKind::SubPlan(sp) = &x.kind
+                    && sp.test.is_none() {
                         out.push(sp.plan_id);
                     }
-                }
                 true
             });
         }
@@ -398,11 +397,10 @@ impl PartitionBounds {
         let bounds = if keys.iter().any(|k| k.cmp_proc != 0) {
             if strategy == b'l' {
                 for (i, bound) in resolved.iter().enumerate() {
-                    if let ResolvedBound::List(list) = bound {
-                        if list.iter().any(Datum::is_null) {
+                    if let ResolvedBound::List(list) = bound
+                        && list.iter().any(Datum::is_null) {
                             null = Some(i);
                         }
-                    }
                 }
             }
             Bounds::Custom(resolved)
@@ -448,11 +446,10 @@ impl PartitionBounds {
                     sort(&mut ends, |a, b| Ok(partition::cmp_bounds(env, &keys, &a.0, &b.0)?.then(b.1.is_some().cmp(&a.1.is_some()))))?;
                     let (mut bounds, mut owners): (Vec<Vec<RangeDatum>>, Vec<Option<usize>>) = (Vec::new(), Vec::new());
                     for (bound, owner) in ends {
-                        if let Some(last) = bounds.last() {
-                            if partition::cmp_bounds(env, &keys, last, &bound)? == Ordering::Equal {
+                        if let Some(last) = bounds.last()
+                            && partition::cmp_bounds(env, &keys, last, &bound)? == Ordering::Equal {
                                 continue;
                             }
-                        }
                         bounds.push(bound);
                         owners.push(owner);
                     }

@@ -1219,25 +1219,14 @@ impl Engine {
 
     /// Record the current file's `(dev, ino)` identity and page generation in directory metadata.
     pub fn record_file_identity(&self) -> Result<history::FileIdentityRecord> {
-        use pgarbor_common::KvRead;
         let mut w = self.container.begin_write()?;
         let (dev, ino) = self.container.snapshot().pager().file().identity()
             .map_err(|e| pgarbor_storage::error::read_failed(self.container.path(), &e))?;
         let dir = w.directory_root();
         let (rec, new_dir) = {
             let mut t = w.tree(dir);
-            let id_gen = directory::file_identity(&t)?.map_or(0, |r| r.page_generation);
-            let bkp_gen = match t.get(pgarbor_storage::backup::META_BACKUP_IDENTITY)? {
-                Some(b) => serde_json::from_slice::<pgarbor_storage::backup::SourceIdentity>(&b)
-                    .map_err(|e| pgarbor_storage::error::corrupt(format!("bad backup identity metadata: {e}")))?.page_generation,
-                None => 0,
-            };
-            let repl_gen = match t.get(b"Mpage_generation")? {
-                Some(b) => u64::from_le_bytes(<[u8; 8]>::try_from(b.as_slice())
-                    .map_err(|_| PgError::corruption("malformed Mpage_generation"))?),
-                None => 0,
-            };
-            let rec = history::FileIdentityRecord { dev, ino, page_generation: id_gen.max(bkp_gen).max(repl_gen).max(1) };
+            let prev_gen = pgarbor_storage::wal::read_page_generation_kv(&t)?;
+            let rec = history::FileIdentityRecord { dev, ino, page_generation: prev_gen.max(1) };
             directory::store_file_identity(&mut t, &rec)?;
             (rec, t.root())
         };

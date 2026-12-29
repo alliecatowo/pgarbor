@@ -15,13 +15,11 @@ type JoinColumn = (Vec<ColumnId>, String);
 pub(crate) fn first_column(value: &BoundExpr) -> Option<ColumnId> {
     let mut found = None;
     value.walk(&mut |e| {
-        if found.is_none() {
-            if let ExprKind::Column(c) = &e.kind {
-                if c.levels_up == 0 {
+        if found.is_none()
+            && let ExprKind::Column(c) = &e.kind
+                && c.levels_up == 0 {
                     found = u32::try_from(c.attnum).ok().map(|attnum| (c.rt_index, attnum));
                 }
-            }
-        }
         found.is_none()
     });
     found

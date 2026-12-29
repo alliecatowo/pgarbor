@@ -292,7 +292,7 @@ pub fn relation_range_entry(b: &Binder, rel: &Relation, alias: Option<&str>, onl
     let columns = rel
         .columns
         .iter()
-        .map(|c| stored_column(shape.as_ref(), c.attnum, &c.name, c.type_id.clone(), c.dropped))
+        .map(|c| stored_column(shape.as_ref(), c.attnum, &c.name, c.type_id, c.dropped))
         .collect();
     Ok(RangeEntry {
         kind: RangeKind::Relation {
@@ -415,11 +415,10 @@ fn is_plain_query(q: &Query) -> bool {
 
 /// `db.s.t` naming another database: 0A000 (only the connected database may be named).
 fn check_database(b: &Binder, qn: &QualName) -> Result<()> {
-    if let Some(cat) = qn.catalog.as_deref() {
-        if cat != b.ctx.session.database.as_str() {
+    if let Some(cat) = qn.catalog.as_deref()
+        && cat != b.ctx.session.database.as_str() {
             return Err(diag::cross_database_relation(&format!("{}.{}", cat, qn.display()), qn.pos));
         }
-    }
     Ok(())
 }
 
@@ -518,8 +517,8 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
     check_database(b, &qn)?;
     let alias_name: Option<String> = alias.map(|a| b.ident(&a.name));
 
-    if qn.schema.is_none() && qn.catalog.is_none() {
-        if let Some(cr) = cte::find_cte(b, &qn.name, pos)? {
+    if qn.schema.is_none() && qn.catalog.is_none()
+        && let Some(cr) = cte::find_cte(b, &qn.name, pos)? {
             let mut entry = RangeEntry {
                 kind: RangeKind::Cte {
                     cte_index: cr.cte_index,
@@ -549,10 +548,9 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
             }
             return Ok(item);
         }
-    }
 
-    if qn.schema.is_none() && qn.catalog.is_none() && !b.storing_definition {
-        if let Some(table) = super::plhook::transition_table(b.src, &qn.name) {
+    if qn.schema.is_none() && qn.catalog.is_none() && !b.storing_definition
+        && let Some(table) = super::plhook::transition_table(b.src, &qn.name) {
             let rel = b
                 .env
                 .snapshot()
@@ -566,12 +564,11 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
             }
             return register_entry(b, entry);
         }
-    }
 
     let env: &CatalogEnv = b.env;
     // `SELECT * FROM seq`: a sequence reads as a one-row relation (last_value, log_cnt, is_called).
-    if let Ok(Some(pgarbor_catalog::snapshot::ClassRef::Sequence(seq_oid))) = env.lookup_class(qn.schema.as_deref(), &qn.name) {
-        if let Some(seq) = env.snapshot().sequence(seq_oid) {
+    if let Ok(Some(pgarbor_catalog::snapshot::ClassRef::Sequence(seq_oid))) = env.lookup_class(qn.schema.as_deref(), &qn.name)
+        && let Some(seq) = env.snapshot().sequence(seq_oid) {
             let schema = env
                 .snapshot()
                 .namespace(seq.namespace)
@@ -604,17 +601,15 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
             }
             return register_entry(b, entry);
         }
-    }
     // Naming a schema needs USAGE on it (PG `LookupExplicitNamespace`); a stored view or rule
     // was checked when it was defined.
-    if let Some(schema) = qn.schema.as_deref() {
-        if b.expanding_views.is_empty() && b.check_as.is_none() {
+    if let Some(schema) = qn.schema.as_deref()
+        && b.expanding_views.is_empty() && b.check_as.is_none() {
             match env.namespace_for_use(schema) {
                 Err(e) if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE => return Err(at(e, pos)),
                 _ => {}
             }
         }
-    }
     let rel = match env.resolve_relation(qn.schema.as_deref(), &qn.name) {
         Ok(rel) => rel,
         Err(e) if qn.schema.is_none() && qn.catalog.is_none() && cte::is_future_cte(b, &qn.name) => {
@@ -709,7 +704,7 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) 
     let _casts = b.env.enter_stored_casts(&view.query);
     let raw = parser::parse_one(&view.query.sql).map_err(stored_text_error)?;
     let query: &Query = match raw.as_ast() {
-        Some(Statement::Query(q)) => &**q,
+        Some(Statement::Query(q)) => q,
         _ => {
             return Err(PgError::internal(format!(
                 "stored definition of view \"{}\" is not a query",
@@ -760,8 +755,8 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Option<u32>) 
 
 /// A derived table: `(SELECT ...)`, `(VALUES ...)` or `LATERAL (...)`.
 fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&TableAlias>) -> Result<FromItem> {
-    if is_plain_query(subquery) {
-        if let SetExpr::Values(values_body) = &*subquery.body {
+    if is_plain_query(subquery)
+        && let SetExpr::Values(values_body) = &*subquery.body {
             let bv = values::bind_values_body(b, values_body, None)?;
             let columns = range_columns(&values::values_output_columns(&bv, &[]));
             let alias_name = match alias {
@@ -782,7 +777,6 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
             }
             return register_derived(b, entry, alias.is_some());
         }
-    }
     let bq = select::bind_subselect(b, subquery, &[])?;
     let columns = range_columns(&bq.output);
     let one_column = alias.is_some_and(|a| a.name.quote_style == Some(crate::parser_sqljson::ONE_COLUMN_ALIAS));
@@ -930,12 +924,12 @@ fn bind_function_factor(
     };
     let ret = call.ty;
 
-    let any_typed = alias.map_or(false, |a| a.columns.iter().any(|c| c.data_type.is_some()));
-    let all_typed = alias.map_or(false, |a| !a.columns.is_empty() && a.columns.iter().all(|c| c.data_type.is_some()));
+    let any_typed = alias.is_some_and(|a| a.columns.iter().any(|c| c.data_type.is_some()));
+    let all_typed = alias.is_some_and(|a| !a.columns.is_empty() && a.columns.iter().all(|c| c.data_type.is_some()));
     let outs = function_out_columns(b, func_oid, &call);
     let is_record = ret.oid == oids::RECORD;
     let rowtype = pgarbor_types::registry::base_type(b.env, ret.oid);
-    let composite = !is_record && b.env.type_info(rowtype).map_or(false, |t| t.is_composite());
+    let composite = !is_record && b.env.type_info(rowtype).is_some_and(|t| t.is_composite());
     // PG `get_expr_result_type`: a pseudo-type result (not void, cstring, record or composite) gives the
     // call no row description, so the function cannot be called in FROM (PG `get_type_func_class` treats
     // void and cstring as scalars). Pseudo-typed arrays such as `_record` are ordinary arrays.
@@ -1036,11 +1030,10 @@ fn bind_function_factor(
         written_alias: false,
         access: AccessNeeded::default(),
     };
-    if let Some(a) = alias {
-        if !names_from_defs {
+    if let Some(a) = alias
+        && !names_from_defs {
             apply_column_aliases(b, &mut entry, a)?;
         }
-    }
     let fn_part: Vec<RangeColumn> = entry.columns[..fn_count].to_vec();
     entry.kind = RangeKind::Function {
         funcs: vec![RangeFunction { expr: call, columns: fn_part }],
@@ -1141,7 +1134,7 @@ fn bind_multi_unnest(
     let fn_count = calls.len();
     let mut columns: Vec<RangeColumn> = calls
         .iter()
-        .map(|c| RangeColumn { name: "unnest".to_string(), ty: c.ty.clone(), dropped: false, mark: Default::default() })
+        .map(|c| RangeColumn { name: "unnest".to_string(), ty: c.ty, dropped: false, mark: Default::default() })
         .collect();
     if with_ordinality {
         columns.push(RangeColumn { name: "ordinality".to_string(), ty: TypeId::of(oids::INT8), dropped: false, mark: Default::default() });
@@ -1491,11 +1484,11 @@ fn bind_rows_from(
             ExprKind::FuncCall(fc) => Some(fc.func),
             _ => None,
         };
-        let ret = call.ty.clone();
+        let ret = call.ty;
         let outs = function_out_columns(b, func_oid, &call);
         let is_record = ret.oid == oids::RECORD;
         let rowtype = pgarbor_types::registry::base_type(b.env, ret.oid);
-    let composite = !is_record && b.env.type_info(rowtype).map_or(false, |t| t.is_composite());
+    let composite = !is_record && b.env.type_info(rowtype).is_some_and(|t| t.is_composite());
         let defs_pos = defs.first().and_then(|(name, _)| b.pos_span(name.span));
         let columns: Vec<RangeColumn> = if !outs.is_empty() {
             if !defs.is_empty() {
@@ -1577,11 +1570,10 @@ pub(super) fn function_out_columns(b: &Binder, func_oid: Option<Oid>, call: &Bou
         _ => Vec::new(),
     };
     let resolved = |ty: Oid, declared_in: &[Oid]| {
-        if pgarbor_types::registry::is_polymorphic(ty) && actual.len() == declared_in.len() {
-            if let Ok(t) = pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency(b.env, &actual, declared_in, ty) {
+        if pgarbor_types::registry::is_polymorphic(ty) && actual.len() == declared_in.len()
+            && let Ok(t) = pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency(b.env, &actual, declared_in, ty) {
                 return t.1;
             }
-        }
         ty
     };
     if oid < 16384 {
@@ -1655,7 +1647,7 @@ fn branch_table_columns(b: &Binder, call: &mut BoundExpr) -> Result<Option<Vec<R
         fc.func = TABLE_AT_SHAPED_OID;
     }
     let columns = rel.columns.iter().filter(|c| !c.dropped);
-    Ok(Some(columns.map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id.clone(), dropped: false, mark: Default::default() }).collect()))
+    Ok(Some(columns.map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id, dropped: false, mark: Default::default() }).collect()))
 }
 
 /// The JSON record functions read the wanted columns from their result type, so a column definition

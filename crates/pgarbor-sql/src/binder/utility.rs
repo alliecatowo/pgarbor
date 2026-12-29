@@ -307,7 +307,7 @@ pub fn bind_execute(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
         }
         args.push(arg.expr);
     }
-    Ok(BoundStatement::Execute(Box::new(BoundExecute { name: qn.name, args, arg_positions: arg_positions })))
+    Ok(BoundStatement::Execute(Box::new(BoundExecute { name: qn.name, args, arg_positions })))
 }
 
 /// DEALLOCATE.
@@ -597,7 +597,7 @@ pub(super) fn explain_body_pos(text: &str, start: u32) -> Option<u32> {
     }
     let i = skip_ws(bytes, i);
     let chars = text.get(..i)?.chars().count();
-    Some(start.checked_add(u32::try_from(chars).ok()?)?)
+    start.checked_add(u32::try_from(chars).ok()?)
 }
 
 /// EXPLAIN.
@@ -724,11 +724,10 @@ pub fn bind_notify(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         }
         Statement::NOTIFY { channel, payload } => {
             let name = channel_name(b, channel)?;
-            if let Some(text) = payload {
-                if text.len() > NOTIFY_PAYLOAD_MAX_BYTES {
+            if let Some(text) = payload
+                && text.len() > NOTIFY_PAYLOAD_MAX_BYTES {
                     return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "payload string too long"));
                 }
-            }
             Ok(BoundStatement::Notify { channel: name, payload: payload.clone() })
         }
         _ => Err(PgError::internal("bind_notify called with a non-LISTEN/NOTIFY statement")),
@@ -771,11 +770,10 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         let qn = b.qual(&target.name)?;
         check_database(b, &qn)?;
         let env: &CatalogEnv = b.env;
-        if let Some(s) = qn.schema.as_deref() {
-            if s != "pg_temp" && env.lookup_namespace(s).is_none() {
+        if let Some(s) = qn.schema.as_deref()
+            && s != "pg_temp" && env.lookup_namespace(s).is_none() {
                 return Err(PgError::new(SqlState::INVALID_SCHEMA_NAME, format!("schema \"{s}\" does not exist")));
             }
-        }
         let not_lockable = |name: &str, plural: &str| {
             PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot lock relation \"{name}\""))
                 .with_detail(format!("This operation is not supported for {plural}."))

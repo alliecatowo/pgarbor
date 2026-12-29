@@ -23,8 +23,8 @@ impl CatalogTxn<'_> {
             return Err(ownership::not_owner(&self.env()?, addr, None)?);
         }
         // Columns: only relations that have columns PG dumps labels for (PG `ExecSecLabelStmt`).
-        if addr.is_column() {
-            if let Some((_, name, kind)) = snap.class_identity(addr.oid) {
+        if addr.is_column()
+            && let Some((_, name, kind)) = snap.class_identity(addr.oid) {
                 let allowed = matches!(
                     kind,
                     RelKind::Table | RelKind::PartitionedTable | RelKind::View | RelKind::MatView | RelKind::CompositeType | RelKind::ForeignTable
@@ -34,7 +34,6 @@ impl CatalogTxn<'_> {
                         .with_detail(format!("This operation is not supported for {}.", kind_plural(kind))));
                 }
             }
-        }
         (provider.check)(addr, label)?;
         let key = SecLabelKey { target, provider: provider.name.clone() };
         self.set_seclabel(&key, label)

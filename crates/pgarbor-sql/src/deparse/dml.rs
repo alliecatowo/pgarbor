@@ -69,11 +69,13 @@ pub fn deparse_routine_body(
 }
 
 /// Catalog dependencies (first-occurrence order) and casts used by a query or DML statement of a new routine
+pub type StmtRefs = (Vec<pgarbor_catalog::ObjectAddress>, Vec<StoredCast>, Vec<Vec<String>>);
+
 /// body. The user needs USAGE on the types it names.
 pub fn statement_references(
     env: &pgarbor_catalog::CatalogEnv,
     stmt: &BoundStatement,
-) -> Result<(Vec<pgarbor_catalog::ObjectAddress>, Vec<StoredCast>, Vec<Vec<String>>)> {
+) -> Result<StmtRefs> {
     let mut d = DepCollector { env, views: Vec::new(), out: Vec::new(), seen: HashSet::new(), casts: Vec::new(), named: Vec::new(), xml: Vec::new(), outer_table: None, stored: true };
     collect_statement(stmt, &mut Vec::new(), &mut d)?;
     // The body is about to be stored, so its types are used by the user who writes it.
@@ -403,7 +405,7 @@ impl<'e> Printer<'e> {
         enc: &[String],
     ) -> Result<()> {
         let sel = BoundSelect { range_table: range_table.to_vec(), from: items.to_vec(), ..BoundSelect::empty() };
-        self.from_clause(prefix, &sel, scope, enc)
+        self.emit_from_clause(prefix, &sel, scope, enc)
     }
 
     fn returning(
@@ -443,7 +445,7 @@ impl<'e> Printer<'e> {
     fn assignments(&mut self, target: &TargetTable, list: &[Assignment], scope: &ScopeNamer<'_>) -> Result<()> {
         let mut first = true;
         for a in list {
-            let names = a.targets.iter().map(|t| Ok(quote_identifier(&target_column(self.env, target, t.attnum)?)?)).collect::<Result<Vec<String>>>()?;
+            let names = a.targets.iter().map(|t| quote_identifier(&target_column(self.env, target, t.attnum)?)).collect::<Result<Vec<String>>>()?;
             let single = std::slice::from_ref(&a.value);
             let values: &[BoundExpr] = match &a.value.kind {
                 ExprKind::Row(r) if names.len() > 1 && r.args.len() == names.len() => &r.args,
@@ -673,13 +675,11 @@ fn link_parts(e: &BoundExpr) -> Option<(&BoundExpr, IndirectStep<'_>, bool, &Bou
 }
 
 fn uncoerced_source(q: &BoundQuery, source_coercion: bool) -> &BoundQuery {
-    if source_coercion {
-        if let QueryBody::Select(sel) = &q.body {
-            if let [RangeEntry { kind: RangeKind::Subquery { query }, .. }] = sel.range_table.as_slice() {
+    if source_coercion
+        && let QueryBody::Select(sel) = &q.body
+            && let [RangeEntry { kind: RangeKind::Subquery { query }, .. }] = sel.range_table.as_slice() {
                 return query;
             }
-        }
-    }
     q
 }
 

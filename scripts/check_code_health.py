@@ -790,7 +790,12 @@ def _strip_cfg_test_blocks(
                             tail = _skip_ws(clean, after_brace)
                             if is_macro_brace and tail < n and (
                                 clean[tail:tail + 2] == "=>"
-                                or (clean[tail] == "|" and clean[tail:tail + 2] != "||")
+                                or clean[tail:tail + 2] == "&&"
+                                or clean[tail] in ("|", ".", "?")
+                                or (
+                                    clean[tail:tail + 2] == "if"
+                                    and (tail + 2 >= n or not (clean[tail + 2].isalnum() or clean[tail + 2] == "_"))
+                                )
                             ):
                                 idx = after_brace
                                 continue
@@ -1509,8 +1514,15 @@ def _self_test() -> int:
         "        pat_mac! { x } => { test_pat_arm(x); },\n"
         "        #[cfg(test)]\n"
         "        other_pat! { a } | Alt => { test_or_arm(); },\n"
+        "        #[cfg(test)]\n"
+        "        pat_mac! { x } if x > 0 => { test_guard_arm(x); },\n"
+        "        #[cfg(test)]\n"
+        "        _ if mac! { true } && c => { test_guard_expr(); },\n"
         "        _ => prod_arm(),\n"
         "    }\n"
+        "    #[cfg(test)]\n"
+        "    vec_mac! { 1 }.len();\n"
+        "    after_method_macro();\n"
         "}\n"
     )
     macro_stripped = _strip_cfg_test_blocks(macro_rs)
@@ -1518,8 +1530,12 @@ def _self_test() -> int:
     assert "let _ = 2" not in macro_stripped
     assert "test_pat_arm" not in macro_stripped
     assert "test_or_arm" not in macro_stripped
+    assert "test_guard_arm" not in macro_stripped
+    assert "test_guard_expr" not in macro_stripped
+    assert "vec_mac" not in macro_stripped
     assert "after_macro_no_semi();" in macro_stripped
     assert "after_macro_semi();" in macro_stripped
+    assert "after_method_macro();" in macro_stripped
     assert "prod_arm()" in macro_stripped
     assert macro_stripped.count("{") == macro_stripped.count("}"), macro_stripped
 

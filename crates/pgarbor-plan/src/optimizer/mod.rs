@@ -115,8 +115,8 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal:
         };
         let mut parts = Vec::new();
         let mut prune = None;
-        if let Some((subpaths, limit_tuples, sort)) = flat {
-            if root.borrow().rel(path.parent).is_simple() {
+        if let Some((subpaths, limit_tuples, sort)) = flat
+            && root.borrow().rel(path.parent).is_simple() {
                 prune = root.borrow_mut().append_prune(st, &path, subpaths)?.map(|p| Rc::new(*p));
                 for subpath in subpaths {
                     let (disabled, cost) = if sort && !pathkeys::pathkeys_contained_in(&path.pathkeys, &subpath.pathkeys) {
@@ -138,7 +138,6 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal:
                     }));
                 }
             }
-        }
         let mark_handled = parallel_ok && consider_parallel && has_partial && !is_partial;
         let (root_c, chosen) = (Rc::clone(&root), Rc::clone(&path));
         let made = crate::paths::Path::new(st, path.cost, rows, width, move |st| {

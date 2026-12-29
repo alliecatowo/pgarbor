@@ -321,10 +321,19 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         }
         Expr::Interval(_) => expr_misc::bind_interval(b, e, ec),
         Expr::CompoundFieldAccess { .. } => expr_misc::bind_field_access(b, e, ec),
-        Expr::JsonAccess { .. } => Err(PgError::unimplemented("SQL-10", "JSON path access (-> shorthand)")),
+        Expr::JsonAccess { .. } => Err(diag::syntax_error_near(":", pos)),
         Expr::IsJson { .. } => Err(PgError::internal("unexpected unrewritten IS [NOT] JSON node")),
         Expr::IsNormalized { .. } => expr_func::bind_special_syntax(b, e, ec),
-        Expr::Prefixed { .. } => Err(PgError::unimplemented("SQL-10", "prefixed expression")),
+        Expr::Prefixed { value, .. } => {
+            let near = match &**value {
+                Expr::Value(v) => match &v.value {
+                    sqlparser::ast::Value::SingleQuotedString(s) => format!("'{s}'"),
+                    other => other.to_string(),
+                },
+                other => other.to_string(),
+            };
+            Err(diag::syntax_error_near(&near, b.pos(&**value)))
+        }
         Expr::InUnnest { .. } => Err(diag::syntax_error_near("UNNEST", pos)),
         Expr::GroupingSets(_) => Err(diag::syntax_error_near("GROUPING SETS", pos)),
         Expr::Cube(_) => Err(diag::syntax_error_near("CUBE", pos)),
@@ -382,11 +391,10 @@ pub(super) fn bare_value_function(id: &Ident) -> Option<SqlValueOp> {
 /// nothing matches, the same lookup is repeated with `want_error = true` so that the error is the
 /// one of the whole-name interpretation (42703 / 42P01 / 42702 as produced by `scope`).
 pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
-    if let [part] = parts {
-        if let Some(op) = bare_value_function(part) {
+    if let [part] = parts
+        && let Some(op) = bare_value_function(part) {
             return expr_func::bind_sql_value_function(b, op, None, pos);
         }
-    }
     // PG parse_expr.c: the column-reference check of the expression kind, before any name is looked up.
     if !ec.columns_ok {
         let kind = match ec.clause {
@@ -492,11 +500,10 @@ fn resolve_name(b: &mut Binder, qualifier: &[String], name: &str, pos: Option<u3
         if let Some(e) = found {
             return Ok(e);
         }
-        if let Some(param) = super::plhook::composite_param(src, qualifier)? {
-            if let Some(field) = expr_misc::named_field(b, param, name) {
+        if let Some(param) = super::plhook::composite_param(src, qualifier)?
+            && let Some(field) = expr_misc::named_field(b, param, name) {
                 return Ok(field);
             }
-        }
     } else if let Some(found) = scope::resolve_column(b, qualifier, name, pos, false)? {
         return Ok(found.expr);
     }
@@ -610,8 +617,8 @@ pub fn bind_cast(
     while let Expr::Nested(inner) = bare {
         bare = inner;
     }
-    if let Expr::Array(arr) = bare {
-        if arr.named && arr.elem.is_empty() {
+    if let Expr::Array(arr) = bare
+        && arr.named && arr.elem.is_empty() {
             let type_pos = type_pos_after(b.src, operand).or(pos);
             let target = types::resolve_data_type(b, data_type, type_pos)?.id;
             if let Some(empty) = expr_misc::cast_empty_array(b, target) {
@@ -628,15 +635,14 @@ pub fn bind_cast(
                 return Ok(empty);
             }
         }
-    }
     // `ARRAY[..]::T[]` (PG transformTypeCast): each element is coerced to `T` on its own, with no common
     // type of the elements first; the cast to the named type (a domain, a typmod) follows. Not through
     // parentheses: stored text prints a cast of a whole array value as `(ARRAY[..])::T[]`, and reading
     // it back must not move the cast into the elements. Elements of a composite type are the exception:
     // `record[]` has no cast to an array of them, so only the elements can be converted.
     let mut array_operand = None;
-    if let Expr::Array(arr) = bare {
-        if arr.named && !arr.elem.is_empty() {
+    if let Expr::Array(arr) = bare
+        && arr.named && !arr.elem.is_empty() {
             let type_pos = type_pos_after(b.src, operand).or(pos);
             let target = types::resolve_data_type(b, data_type, type_pos)?.id;
             let env = b.env as &dyn pgarbor_types::TypeEnv;
@@ -651,7 +657,6 @@ pub fn bind_cast(
                 array_operand = Some(expr_misc::bind_array_as(b, &arr.elem, base, element, arg_pos(b, operand), ec)?);
             }
         }
-    }
     // A row constructor cast to a composite type keeps its unknown literals unknown, so each is read
     // as its field's type.
     let row_fields = match array_operand {
@@ -696,13 +701,12 @@ pub fn bind_cast(
     // PG `coerce_type_typmod`: a cast naming no type modifier still forgets the operand's one, with a
     // `RelabelType`, so `numeric(18,3)` cast to `numeric` is a plain `numeric`. The typmod of a
     // `record` names its column types, which a cast to `record` keeps.
-    if resolved.id.typmod < 0 && resolved.id.oid != pgarbor_types::oids::RECORD && !arg.is_unknown() && arg.ty().oid == resolved.id.oid && arg.ty().typmod >= 0 {
-        if let Some(e) = coerced.as_ref().filter(|e| e.ty == arg.ty()) {
+    if resolved.id.typmod < 0 && resolved.id.oid != pgarbor_types::oids::RECORD && !arg.is_unknown() && arg.ty().oid == resolved.id.oid && arg.ty().typmod >= 0
+        && let Some(e) = coerced.as_ref().filter(|e| e.ty == arg.ty()) {
             let env = b.env as &dyn pgarbor_types::TypeEnv;
             let plan = pgarbor_types::cast::plan_cast(env, e.ty, resolved.id, CastContext::Explicit)?;
             return Ok(coerce::make_cast_node(e.clone(), plan, CoercionForm::Explicit));
         }
-    }
     coerced.ok_or_else(|| {
             // `CAST(x AS t)` is reported at CAST, `x::t` at the `::`.
             let cast_pos = match kind {

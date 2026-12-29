@@ -756,11 +756,10 @@ impl Problem {
         let mut merged = Vec::new();
         for (class, c) in self.classes.each() {
             for (at, m) in c.members.iter().enumerate() {
-                if let ExprKind::Coalesce(args) = &strip_relabel(&m.expr).kind {
-                    if let [x, y] = args.as_slice() {
+                if let ExprKind::Coalesce(args) = &strip_relabel(&m.expr).kind
+                    && let [x, y] = args.as_slice() {
                         merged.push((class, at, x.clone(), y.clone()));
                     }
-                }
             }
         }
         for (class, at, x, y) in merged {

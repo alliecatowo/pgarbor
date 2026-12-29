@@ -159,15 +159,14 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     // Kind check (PG: the target must be a table or a view).
     let qn = b.qual(name)?;
     let env = b.env;
-    if let Ok(rel) = env.resolve_relation(qn.schema.as_deref(), &qn.name) {
-        if !rel.is_virtual() && !matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable | RelKind::View) {
+    if let Ok(rel) = env.resolve_relation(qn.schema.as_deref(), &qn.name)
+        && !rel.is_virtual() && !matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable | RelKind::View) {
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 format!("cannot execute MERGE on relation \"{}\"", rel.name),
             )
             .with_detail(relkind_detail(rel.kind)));
         }
-    }
 
     let has = |f: fn(&MergeAction) -> bool| m.clauses.iter().any(|c| f(&c.action));
     let wants_insert = has(|a| matches!(a, MergeAction::Insert(_)));
@@ -398,8 +397,8 @@ fn bind_action(b: &mut Binder, action: &MergeAction, target: &TargetTable, targe
 /// `merge_action()` (PG `transformMergeSupportFunc`): only inside the RETURNING list of a MERGE (any
 /// sub-query depth); it reads the pseudo column `Column{action_rt, 1}` of the MERGE level.
 pub fn bind_merge_action(b: &mut Binder, f: &Function, pos: Option<u32>) -> Result<BoundExpr> {
-    if let FunctionArguments::List(list) = &f.args {
-        if let Some(first) = list.args.first() {
+    if let FunctionArguments::List(list) = &f.args
+        && let Some(first) = list.args.first() {
             let arg_pos = match first {
                 sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(e)) => b.pos(e),
                 _ => pos,
@@ -410,7 +409,6 @@ pub fn bind_merge_action(b: &mut Binder, f: &Function, pos: Option<u32>) -> Resu
             };
             return Err(diag::syntax_error_near(word.as_deref().unwrap_or(")"), arg_pos));
         }
-    }
     let info = b.scratch.get(MERGE_ACTION_KEY).cloned();
     let Some(info) = info else {
         return Err(diag::with_position(

@@ -169,8 +169,8 @@ pub(crate) fn subplan_eval_cost<'q>(subplans: &[SubPlanDef], quals: impl IntoIte
     let mut total = 0.0;
     for q in quals {
         q.walk(&mut |n| {
-            if let ExprKind::SubPlan(sub) = &n.kind {
-                if let Some(def) = subplans.get(sub.plan_id as usize).filter(|d| !d.is_initplan) {
+            if let ExprKind::SubPlan(sub) = &n.kind
+                && let Some(def) = subplans.get(sub.plan_id as usize).filter(|d| !d.is_initplan) {
                     if sub.use_hash {
                         total += sub.ops.len() as f64 * cpu_operator_cost();
                     } else {
@@ -185,7 +185,6 @@ pub(crate) fn subplan_eval_cost<'q>(subplans: &[SubPlanDef], quals: impl IntoIte
                         total += def.plan.est.startup_cost + per_call;
                     }
                 }
-            }
             true
         });
     }

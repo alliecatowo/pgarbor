@@ -60,14 +60,13 @@ pub(crate) fn in_pass_order(commands: &mut [(Oid, &AlterTableCmd)]) -> Result<()
             AlterTableCmd::OnTypedTable { cmd, .. } => cmd,
             other => other,
         };
-        if let AlterTableCmd::AlterColumnType { column, .. } = cmd {
-            if !retyped.insert((table, column.as_str())) {
+        if let AlterTableCmd::AlterColumnType { column, .. } = cmd
+            && !retyped.insert((table, column.as_str())) {
                 return Err(PgError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
                     format!("cannot alter type of column \"{column}\" twice"),
                 ));
             }
-        }
     }
     commands.sort_by_key(|(_, cmd)| pass(cmd));
     Ok(())

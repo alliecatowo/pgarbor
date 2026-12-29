@@ -50,7 +50,7 @@ use crate::source::SourceMap;
 /// Bind a literal value (typing rules above). `negate`: the literal is the direct operand of a unary
 /// minus and the sign must be folded into the constant.
 pub fn bind_value(b: &mut Binder, v: &ValueWithSpan, negate: bool) -> Result<BoundExpr> {
-    let pos = b.pos_span(v.span.clone());
+    let pos = b.pos_span(v.span);
     match &v.value {
         Value::Number(text, _) => numeric_literal(b, text.as_str(), negate, pos),
         Value::Boolean(t) => {
@@ -98,7 +98,7 @@ pub fn bind_value(b: &mut Binder, v: &ValueWithSpan, negate: bool) -> Result<Bou
 /// literal: `SingleQuotedString`, `EscapedStringLiteral`, `DollarQuotedString`, ...) with
 /// `io::input` and return the typed constant.
 pub fn bind_typed_string(b: &mut Binder, data_type: &DataType, value: &ValueWithSpan) -> Result<BoundExpr> {
-    let pos = b.pos_span(value.span.clone());
+    let pos = b.pos_span(value.span);
     let resolved = resolve_data_type(b, data_type, pos)?;
     let text = string_value(b, value)?;
     let ctx = b.io_ctx();
@@ -170,8 +170,8 @@ fn bit_literal(b: &Binder, digits: &str, binary: bool, negate: bool, pos: Option
 
 /// Source text covered by a token span (sqlparser spans are inclusive of the last character).
 fn raw_token<'s>(src: &'s SourceMap, span: &Span) -> Option<&'s str> {
-    let start = src.byte_offset(span.start.clone())?;
-    let end = src.byte_offset(span.end.clone())?;
+    let start = src.byte_offset(span.start)?;
+    let end = src.byte_offset(span.end)?;
     // A span ends before the character that follows its token.
     src.text().get(start..end)
 }
@@ -213,7 +213,7 @@ pub(crate) fn quoted_segments(raw: &str, prefix_len: usize, backslashes: bool) -
 /// used when the raw token is not available.
 fn string_value(b: &Binder, v: &ValueWithSpan) -> Result<String> {
     let encoding = TypeEnv::database_text(b.env).encoding;
-    let pos = b.pos_span(v.span.clone());
+    let pos = b.pos_span(v.span);
     match &v.value {
         Value::SingleQuotedString(s) | Value::NationalStringLiteral(s) => Ok(s.clone()),
         Value::DollarQuotedString(d) => Ok(d.value.clone()),
@@ -273,7 +273,7 @@ fn strip_underscores(text: &str) -> Result<String> {
     for (i, &c) in bytes.iter().enumerate() {
         if c == b'_' {
             let before_ok = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
-            let after_ok = bytes.get(i + 1).map_or(false, |n| n.is_ascii_alphanumeric());
+            let after_ok = bytes.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric());
             if !(before_ok && after_ok) {
                 return Err(junk_error(text));
             }

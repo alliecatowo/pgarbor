@@ -213,7 +213,7 @@ fn user_routine(b: &Binder<'_>, oid: Oid) -> Result<Oid> {
 fn attributes(b: &mut Binder<'_>, func: Oid, name: &QualName, options: &[RoutineOption]) -> Result<AlterAction> {
     let func = user_routine(b, func)?;
     let (kind, retset) = match b.env.snapshot().function(func) {
-        Some(f) => (f.kind.clone(), f.retset),
+        Some(f) => (f.kind, f.retset),
         None => return Err(errors::cache_lookup_failed("function", func)),
     };
     if kind == FuncKind::Aggregate {

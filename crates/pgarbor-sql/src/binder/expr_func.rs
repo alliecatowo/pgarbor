@@ -239,8 +239,8 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     }
     let qn = b.qual(&f.name)?;
     let pos = qn.pos;
-    if let Some(cat) = &qn.catalog {
-        if *cat != b.ctx.session.database {
+    if let Some(cat) = &qn.catalog
+        && *cat != b.ctx.session.database {
             let mut q = cat.clone();
             if let Some(s) = &qn.schema {
                 q.push('.');
@@ -250,7 +250,6 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
             q.push_str(&qn.name);
             return Err(diag::cross_database(&q, pos));
         }
-    }
     let name: String = qn.name.clone();
     if name == crate::parser_xml::XML_MARKER {
         return super::expr_xml::bind_call(b, f, ec);
@@ -260,19 +259,17 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
 
     // `NORMALIZE(s)` with the keyword written bare leaves the form out.
     let bare = matches!(f.name.0.as_slice(), [sqlparser::ast::ObjectNamePart::Identifier(id)] if id.quote_style.is_none());
-    if name == "normalize" && bare {
-        if let FunctionArguments::List(list) = &f.args {
-            if list.args.len() == 1 {
+    if name == "normalize" && bare
+        && let FunctionArguments::List(list) = &f.args
+            && list.args.len() == 1 {
                 let mut args = vec![bind_arg(b, &plain_exprs(f, pos)?[0], ec)?];
                 args.push(BoundArg::new(BoundExpr::constant(Datum::text("NFC".to_string()), TypeId::of(oids::UNKNOWN)), pos));
                 return pg_call(b, "normalize", args, pos, ec).map(mark_sql_normalize).map(mark_sql_extract);
             }
-        }
-    }
     // `normalize(s, NFC)`: the grammar's unicode_normal_form keyword becomes a text constant.
-    if name == "normalize" && (qn.schema.is_none() || qn.schema.as_deref() == Some(PG_CATALOG)) {
-        if let FunctionArguments::List(list) = &f.args {
-            if let [first, FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(id)))] = list.args.as_slice() {
+    if name == "normalize" && (qn.schema.is_none() || qn.schema.as_deref() == Some(PG_CATALOG))
+        && let FunctionArguments::List(list) = &f.args
+            && let [first, FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Identifier(id)))] = list.args.as_slice() {
                 let upper = id.value.to_ascii_uppercase();
                 if id.quote_style.is_none() && matches!(upper.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
                     let mut rewritten = f.clone();
@@ -288,16 +285,13 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
                     return bind_function_call(b, &rewritten, ec).map(mark_sql_normalize);
                 }
             }
-        }
-    }
 
     // Step 2: special names (no function lookup, no OVER/FILTER/WITHIN GROUP decoration).
     let special_schema = qn.schema.is_none() || qn.schema.as_deref() == Some(PG_CATALOG);
-    if special_schema && f.over.is_none() && f.filter.is_none() && f.within_group.is_empty() {
-        if let Some(e) = bind_special_function(b, &name, f, pos, ec)? {
+    if special_schema && f.over.is_none() && f.filter.is_none() && f.within_group.is_empty()
+        && let Some(e) = bind_special_function(b, &name, f, pos, ec)? {
             return Ok(e);
         }
-    }
 
     let flags = call_flags(f, pos)?;
     let variadic_kw = variadic_call(f, pos)?;
@@ -328,21 +322,19 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     let arg_oids: Vec<Oid> = args.iter().map(|a| a.ty().oid).collect();
     // PG `func_get_detail`: a one-argument call whose name is a type, and that matches no candidate
     // exactly, is a type coercion (`int4('12')`), tried before overload resolution.
-    if args.len() == 1 && names.iter().all(|n| n.is_none()) && !cands.iter().any(|c| c.arg_types == arg_oids) {
-        if let Some(cast) = function_style_cast(b, schema, &name, &args[0])? {
+    if args.len() == 1 && names.iter().all(|n| n.is_none()) && !cands.iter().any(|c| c.arg_types == arg_oids)
+        && let Some(cast) = function_style_cast(b, schema, &name, &args[0])? {
             return Ok(cast);
         }
-    }
     // PG names a function it cannot resolve the way the call did, schema included.
     let shown = schema.map_or_else(|| name.to_string(), |s| format!("{s}.{name}"));
     let resolved = match resolve_with(b, &cands, &shown, arg_oids.clone(), names.clone(), variadic_kw, pos) {
         Ok(r) => r,
         Err(e) if e.sqlstate == SqlState::UNDEFINED_FUNCTION => {
-            if schema.is_none() && !variadic_kw {
-                if let Some(field) = complex_projection(b, f, &args, &names, &name, pos)? {
+            if schema.is_none() && !variadic_kw
+                && let Some(field) = complex_projection(b, f, &args, &names, &name, pos)? {
                     return Ok(field);
                 }
-            }
             return Err(misplaced_order_by(e, f));
         }
         Err(e) => return Err(misplaced_order_by(variadic_array_error(b, e, f), f)),
@@ -363,11 +355,11 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     match resolved.kind {
         ProcKind::Procedure => {
             let sig = func::signature_string(b.env, &shown, &arg_oids)?;
-            return Err(diag::with_position(
+            Err(diag::with_position(
                 PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{sig} is a procedure"))
                     .with_hint("To call a procedure, use CALL."),
                 pos,
-            ));
+            ))
         }
         ProcKind::Function => {
             if star {
@@ -589,8 +581,8 @@ pub fn build_call(
         if fixed + resolved.nvariadic != nargs {
             return Err(PgError::internal("binder: variadic argument count mismatch"));
         }
-        for p in 0..fixed {
-            slots[p] = Some(take_arg(&mut coerced, p)?);
+        for (p, slot) in slots.iter_mut().enumerate().take(fixed) {
+            *slot = Some(take_arg(&mut coerced, p)?);
         }
         let mut elements: Vec<BoundExpr> = Vec::with_capacity(resolved.nvariadic);
         for j in fixed..nargs {
@@ -622,8 +614,8 @@ pub fn build_call(
         if nargs > nparams {
             return Err(PgError::internal("binder: more call arguments than declared parameters"));
         }
-        for p in 0..nargs {
-            slots[p] = Some(take_arg(&mut coerced, p)?);
+        for (p, slot) in slots.iter_mut().enumerate().take(nargs) {
+            *slot = Some(take_arg(&mut coerced, p)?);
         }
     }
 
@@ -1080,22 +1072,26 @@ pub(super) fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundAr
             return Ok(BoundArg::new(e, q.pos));
         }
     }
-    if q.catalog.is_none() {
-        // `f.p.*` names the parameter `p` of the routine `f` (PG `sql_fn_post_column_ref`): its whole value.
-        // That hook runs only when the FROM lookup of `schema.name.*` finds nothing, so the FROM whole row is
-        // the hook's column side and wins.
-        let whole = match q.schema.clone() {
-            Some(routine) => super::plhook::resolve_with_hook(b.src, &[routine], &q.name, q.pos, || {
-                Ok(scope::whole_row_qualified(b, q.schema_str(), &q.name, q.pos)?.map(|row| row.expr))
-            })?,
-            None => scope::whole_row_qualified(b, None, &q.name, q.pos)?.map(|row| row.expr),
-        };
-        if let Some(e) = whole {
-            return Ok(BoundArg::new(e, q.pos));
+    if let Some(cat) = &q.catalog
+        && cat != &b.ctx.session.database {
+            return Err(diag::cross_database(&format!("{cat}.{}", q.display()), q.pos));
         }
+    // `f.p.*` names the parameter `p` of the routine `f` (PG `sql_fn_post_column_ref`): its whole value.
+    // That hook runs only when the FROM lookup of `schema.name.*` finds nothing, so the FROM whole row is
+    // the hook's column side and wins. PG 18.7 also allows a 3-part `current_db.schema.t.*`.
+    let whole = match q.schema.clone() {
+        Some(routine) if q.catalog.is_none() => super::plhook::resolve_with_hook(b.src, &[routine], &q.name, q.pos, || {
+            Ok(scope::whole_row_qualified(b, q.schema_str(), &q.name, q.pos)?.map(|row| row.expr))
+        })?,
+        _ => scope::whole_row_qualified(b, q.schema_str(), &q.name, q.pos)?.map(|row| row.expr),
+    };
+    if let Some(e) = whole {
+        return Ok(BoundArg::new(e, q.pos));
     }
-    scope::expand_star(b, Some(&q), q.pos)?;
-    Err(PgError::unimplemented("SQL-12", "schema-qualified whole-row reference as a function argument"))
+    let mut local = q;
+    local.catalog = None;
+    let _ = scope::expand_star(b, Some(&local), local.pos)?;
+    Err(PgError::internal("whole-row reference resolution mismatch"))
 }
 
 /// `ROW(..)`: like [`plain_exprs`], but `t.*` arguments expand to the columns of `t`
@@ -1477,8 +1473,8 @@ fn resolve_with(
     })?;
     // A call in a query, unlike the lookup of a support function by declared types, needs the element
     // type of an `anyarray` value.
-    if call.arg_types.contains(&oids::ANYARRAY) && found.ndefaults_used == 0 && found.nvariadic == 0 {
-        if let Some(cand) = cands.iter().find(|c| c.oid == found.oid) {
+    if call.arg_types.contains(&oids::ANYARRAY) && found.ndefaults_used == 0 && found.nvariadic == 0
+        && let Some(cand) = cands.iter().find(|c| c.oid == found.oid) {
             // Named arguments: the declared types by call position.
             let mut declared = cand.arg_types.clone();
             for (param, arg) in found.arg_order.iter().enumerate() {
@@ -1488,7 +1484,6 @@ fn resolve_with(
             }
             polymorphic::check_pseudo_anyarray_input(&call.arg_types, &declared, cand.ret)?;
         }
-    }
     Ok(found)
 }
 
@@ -1534,11 +1529,10 @@ fn complex_projection(
     if !f.within_group.is_empty() {
         return Ok(None);
     }
-    if let FunctionArguments::List(list) = &f.args {
-        if list.duplicate_treatment == Some(DuplicateTreatment::Distinct) || !list.clauses.is_empty() {
+    if let FunctionArguments::List(list) = &f.args
+        && (list.duplicate_treatment == Some(DuplicateTreatment::Distinct) || !list.clauses.is_empty()) {
             return Ok(None);
         }
-    }
     let composite = matches!(arg.expr.kind, crate::ir::ExprKind::Row(_)) || {
         let base = registry::base_type(b.env, arg.expr.ty.oid);
         b.env.type_info(base).is_some_and(|t| t.is_composite())

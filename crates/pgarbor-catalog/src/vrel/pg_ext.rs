@@ -11,7 +11,7 @@ use crate::model::*;
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::Datum;
 
-fn text_eq<'a>(req: &'a ScanRequest, idx: usize) -> Option<&'a str> {
+fn text_eq(req: &ScanRequest, idx: usize) -> Option<&str> {
     match req.eq_on(idx) {
         Some(Datum::Text(t)) => Some(t.as_str()),
         _ => None,

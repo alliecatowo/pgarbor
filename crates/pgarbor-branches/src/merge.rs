@@ -190,7 +190,11 @@ fn ancestor_forks(dir: &dyn KvRead, start: &BranchRecord) -> Result<Vec<ForkStep
 }
 
 fn same_extra_roots(a: &[DatabaseRoot], b: &[DatabaseRoot]) -> bool {
-    a.len() == b.len() && a.iter().all(|d| b.contains(d))
+    let mut na: Vec<DatabaseRoot> = a.iter().copied().filter(|d| !d.root.is_none()).collect();
+    let mut nb: Vec<DatabaseRoot> = b.iter().copied().filter(|d| !d.root.is_none()).collect();
+    na.sort_by_key(|d| (d.db_oid, d.root.0));
+    nb.sort_by_key(|d| (d.db_oid, d.root.0));
+    na == nb
 }
 
 fn same_roots(
@@ -743,5 +747,19 @@ mod tests {
         let err = reject_extra_databases(&feat, &main, &base).unwrap_err();
         assert_eq!(err.sqlstate.code(), "0A000");
         assert!(err.detail.as_deref().unwrap_or("").contains("BR-MERGE"));
+    }
+
+    #[test]
+    fn same_extra_roots_normalizes_none_and_absent_entries() {
+        let none_entry = DatabaseRoot { db_oid: 16400, root: PageId::NONE };
+        let live_a = DatabaseRoot { db_oid: 16401, root: PageId(42) };
+        let live_b = DatabaseRoot { db_oid: 16402, root: PageId(99) };
+        let live_a_diff = DatabaseRoot { db_oid: 16401, root: PageId(43) };
+
+        assert!(same_extra_roots(&[], &[none_entry]));
+        assert!(same_extra_roots(&[none_entry], &[]));
+        assert!(same_extra_roots(&[none_entry, live_a, live_b], &[live_b, live_a]));
+        assert!(!same_extra_roots(&[none_entry, live_a], &[live_a_diff]));
+        assert!(!same_extra_roots(&[live_a], &[]));
     }
 }

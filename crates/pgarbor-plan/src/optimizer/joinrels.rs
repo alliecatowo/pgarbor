@@ -247,17 +247,15 @@ impl PlannerInfo {
                     both(self, JoinType::Semi, JoinType::RightSemi)?;
                 }
             }
-            if !done && sjinfo.0.right == self.rels[rel2].relids {
-                if let Some(special) = sjinfo.1 {
-                    if self.create_unique_path(st, rel2, special)?.is_some() {
+            if !done && sjinfo.0.right == self.rels[rel2].relids
+                && let Some(special) = sjinfo.1
+                    && self.create_unique_path(st, rel2, special)?.is_some() {
                         if nothing {
                             self.mark_dummy_rel(joinrel);
                         } else {
                             both(self, JoinType::UniqueInner, JoinType::UniqueOuter)?;
                         }
                     }
-                }
-            }
         } else if nothing {
             self.mark_dummy_rel(joinrel);
         } else {
@@ -586,8 +584,8 @@ mod tests {
             view: None,
         };
         let mut root = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
-        let r1 = root.add_rel(RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 1.0, 4.0));
-        let mut r3_info = RelOptInfo::new(RelOptKind::BaseRel, Relids::one(3), 1.0, 4.0);
+        let r1 = root.add_rel(RelOptInfo::new(RelOptKind::Base, Relids::one(1), 1.0, 4.0));
+        let mut r3_info = RelOptInfo::new(RelOptKind::Base, Relids::one(3), 1.0, 4.0);
         r3_info.lateral_relids = Relids::one(4);
         let r3 = root.add_rel(r3_info);
         assert!(root.join_is_legal(&st, r1, r3)?.is_none());
@@ -653,8 +651,8 @@ mod tests {
             view: None,
         };
         let mut root = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
-        let r1 = root.add_rel(RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 1.0, 4.0));
-        let r12 = root.add_rel(RelOptInfo::new(RelOptKind::JoinRel, Relids::one(1).with(2), 1.0, 8.0));
+        let r1 = root.add_rel(RelOptInfo::new(RelOptKind::Base, Relids::one(1), 1.0, 4.0));
+        let r12 = root.add_rel(RelOptInfo::new(RelOptKind::Join, Relids::one(1).with(2), 1.0, 8.0));
         assert!(root.has_join_restriction(r1));
         assert!(!root.has_join_restriction(r12));
         Ok(())

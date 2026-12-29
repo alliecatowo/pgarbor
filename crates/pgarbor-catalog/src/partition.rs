@@ -459,13 +459,12 @@ fn tokenize(text: &str) -> Result<Vec<Tok>> {
     let mut folded = Vec::with_capacity(out.len());
     let mut k = 0;
     while k < out.len() {
-        if let (Tok::Word(w), Some(Tok::Num(n))) = (&out[k], out.get(k + 1)) {
-            if let Ok(v) = n.parse::<u32>() {
+        if let (Tok::Word(w), Some(Tok::Num(n))) = (&out[k], out.get(k + 1))
+            && let Ok(v) = n.parse::<u32>() {
                 folded.push(Tok::Pair(w.clone(), v));
                 k += 2;
                 continue;
             }
-        }
         folded.push(out[k].clone());
         k += 1;
     }
@@ -479,12 +478,11 @@ struct Parser {
 
 impl Parser {
     fn word(&mut self, w: &str) -> bool {
-        if let Some(Tok::Word(x)) = self.toks.get(self.i) {
-            if x.eq_ignore_ascii_case(w) {
+        if let Some(Tok::Word(x)) = self.toks.get(self.i)
+            && x.eq_ignore_ascii_case(w) {
                 self.i += 1;
                 return true;
             }
-        }
         false
     }
     fn expect_word(&mut self, w: &str) -> Result<()> {
@@ -1130,11 +1128,10 @@ pub fn partitions_of(snap: &CatalogSnapshot, parent: Oid) -> Result<Vec<(Oid, Pa
 pub fn all_partitions_of(snap: &CatalogSnapshot, parent: Oid) -> Result<Vec<(Oid, PartitionBound)>> {
     let mut out = Vec::new();
     for r in snap.user_relations() {
-        if let Some((p, text)) = &r.partition_of {
-            if *p == parent {
+        if let Some((p, text)) = &r.partition_of
+            && *p == parent {
                 out.push((r.oid, PartitionBound::parse(text)?));
             }
-        }
     }
     out.sort_by_key(|(o, _)| *o);
     Ok(out)
@@ -1469,15 +1466,14 @@ pub fn check_new_partition_bound_with(
                 };
                 return Err(overlap(name, at));
             }
-            if let Some((name, nl)) = next {
-                if cmp_bounds_with(env, keys, nl, upper, cmp)? == Ordering::Less {
+            if let Some((name, nl)) = next
+                && cmp_bounds_with(env, keys, nl, upper, cmp)? == Ordering::Less {
                     let at = match diff_index_with(env, keys, upper, nl, cmp)? {
                         Some(i) => pos.upper.get(i).copied().flatten(),
                         None => pos.upper.first().copied().flatten(),
                     };
                     return Err(overlap(name, at));
                 }
-            }
         }
         ResolvedBound::Hash { modulus, remainder } => {
             // Every modulus must be a factor of the next larger one.
@@ -1490,7 +1486,7 @@ pub fn check_new_partition_bound_with(
                 .collect();
             others.sort_by_key(|(_, m, r)| (*m, *r));
             if !others.is_empty() {
-                let prev = others.iter().filter(|(_, m, r)| (*m, *r) <= (*modulus, *remainder)).last();
+                let prev = others.iter().rfind(|(_, m, r)| (*m, *r) <= (*modulus, *remainder));
                 match prev {
                     None => {
                         let (n, m, _) = others[0];
@@ -1514,8 +1510,8 @@ pub fn check_new_partition_bound_with(
                                 "The new modulus {modulus} is not divisible by {m}, the modulus of existing partition \"{n}\"."
                             )));
                         }
-                        if let Some((n2, m2, _)) = others.iter().find(|(_, m2, r2)| (*m2, *r2) > (*m, *r)) {
-                            if m2 % modulus != 0 {
+                        if let Some((n2, m2, _)) = others.iter().find(|(_, m2, r2)| (*m2, *r2) > (*m, *r))
+                            && m2 % modulus != 0 {
                                 return Err(PgError::new(
                                     SqlState::INVALID_OBJECT_DEFINITION,
                                     "every hash partition modulus must be a factor of the next larger modulus",
@@ -1524,7 +1520,6 @@ pub fn check_new_partition_bound_with(
                                     "The new modulus {modulus} is not a factor of {m2}, the modulus of existing partition \"{n2}\"."
                                 )));
                             }
-                        }
                         let _ = n;
                     }
                 }

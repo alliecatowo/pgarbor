@@ -294,6 +294,61 @@ fn page_generation_mismatch_is_rejected_loudly() {
 }
 
 #[test]
+fn bump_page_generation_never_downgrades_below_backup_or_file_identity() {
+    use pgarbor_common::{KvRead, KvWrite};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("gen_monotonic.pga");
+    let db = Database::create(&path, OpenOptions::default()).expect("create");
+    let c = db.engine().container();
+
+    // Advance Mbackup_identity to page_generation = 5 while Mpage_generation is absent.
+    for expected in 1..=5u64 {
+        let id = pgarbor_storage::backup::bump_page_generation(c).expect("bump backup identity");
+        assert_eq!(id.page_generation, expected);
+    }
+    assert!(c.snapshot().directory().get(crate::META_PAGE_GENERATION).expect("read Mpage_generation").is_none());
+
+    let g1 = bump_page_generation(&db).expect("bump after backup identity");
+    assert_eq!(g1, 6);
+    assert_eq!(c.wal_page_generation(), 6);
+    let stored1 = c
+        .snapshot()
+        .directory()
+        .get(crate::META_PAGE_GENERATION)
+        .expect("read Mpage_generation")
+        .expect("Mpage_generation present");
+    assert_eq!(u64::from_le_bytes(stored1.as_slice().try_into().expect("8 bytes")), 6);
+
+    // Seed Mfile_identity (dev, ino, page_generation) with page_generation = 12 (> Mpage_generation).
+    let mut file_id = [0u8; 24];
+    file_id[16..24].copy_from_slice(&12u64.to_le_bytes());
+    {
+        let mut w = c.begin_write().expect("begin write");
+        let dir_root = w.directory_root();
+        let mut t = w.tree(dir_root);
+        t.put(b"Mfile_identity", &file_id).expect("put file identity");
+        let new_root = t.root();
+        w.set_directory_root(new_root);
+        w.set_wal_page_generation(12);
+        w.commit().expect("commit file identity");
+    }
+
+    let g2 = bump_page_generation(&db).expect("bump after file identity");
+    assert_eq!(g2, 13);
+    assert_eq!(c.wal_page_generation(), 13);
+    let stored2 = c
+        .snapshot()
+        .directory()
+        .get(crate::META_PAGE_GENERATION)
+        .expect("read Mpage_generation")
+        .expect("Mpage_generation present");
+    assert_eq!(u64::from_le_bytes(stored2.as_slice().try_into().expect("8 bytes")), 13);
+
+    db.close().expect("close db");
+}
+
+#[test]
 fn worker_handles_are_pruned_across_reconnects_and_auth_token_enforced() {
     let dir = tempfile::tempdir().expect("tempdir");
     let primary_path = dir.path().join("auth_primary.pga");

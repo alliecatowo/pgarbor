@@ -15,6 +15,7 @@
 //! - `Modified`: same identity in both with differences; `details` lists them in a stable order, e.g.
 //!   `type integer -> bigint`, `NOT NULL added`, `default (none) -> 0`, `owner postgres -> app`,
 //!   `renamed`-style changes are NOT detected (a rename is Removed + Added).
+//!
 //! Comparison inputs per kind: Relation (kind, persistence, owner, options, tablespace, view query text,
 //! columns via the column rules, `acl`), Column (type + typmod via `format_type`, not-null, default
 //! text, identity/generated kind, collation name), Constraint (kind, columns by NAME, check text,
@@ -676,11 +677,10 @@ fn diff_relations(sa: Side, sb: Side, out: &mut Vec<Entry>) -> Result<()> {
                 d.push("column options changed".to_string());
             }
         }
-        if let (Some(va), Some(vb)) = (&ra.view, &rb.view) {
-            if va.query.sql != vb.query.sql {
+        if let (Some(va), Some(vb)) = (&ra.view, &rb.view)
+            && va.query.sql != vb.query.sql {
                 d.push("query changed".to_string());
             }
-        }
         change(&mut d, "acl", acl_text(sa.snap, ra.acl.as_ref()), acl_text(sb.snap, rb.acl.as_ref()));
         let ca = comment_at(sa, class_oid::PG_CLASS, ra.oid, 0);
         let cb = comment_at(sb, class_oid::PG_CLASS, rb.oid, 0);

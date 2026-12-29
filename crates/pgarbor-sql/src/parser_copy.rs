@@ -450,18 +450,15 @@ impl CopyParser<'_> {
             e
         })?;
         let mut parsed = None;
-        if let Parsed::Ast(stmt) = staged.parsed {
-            if let Statement::Query(q) = *stmt {
-                if let sqlparser::ast::SetExpr::Select(s) = *q.body {
+        if let Parsed::Ast(stmt) = staged.parsed
+            && let Statement::Query(q) = *stmt
+                && let sqlparser::ast::SetExpr::Select(s) = *q.body {
                     let mut items = s.projection;
-                    if items.len() == 1 && s.from.is_empty() {
-                        if let Some(sqlparser::ast::SelectItem::UnnamedExpr(Expr::Nested(e))) = items.pop() {
+                    if items.len() == 1 && s.from.is_empty()
+                        && let Some(sqlparser::ast::SelectItem::UnnamedExpr(Expr::Nested(e))) = items.pop() {
                             parsed = Some(*e);
                         }
-                    }
                 }
-            }
-        }
         self.at = stop;
         parsed.ok_or_else(|| self.error())
     }

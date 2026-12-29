@@ -467,6 +467,7 @@ pub enum DetachMode {
 /// in-memory copy of the relation (see `binder::ddl_alter`), so
 /// `ADD COLUMN b int, ADD CHECK (b > 0)` binds the CHECK against the new column.
 // CONTRACT
+#[allow(clippy::large_enum_variant)] // CONTRACT enum; boxing variants would break downstream crates
 #[derive(Clone, Debug, PartialEq)]
 pub enum AlterTableCmd {
     /// ATTACH PARTITION: `child` becomes the partition of the altered table described by `of`.

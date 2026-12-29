@@ -234,9 +234,11 @@ fn same_side(item: &FromItem, a: u32, b: u32) -> bool {
     (j.kind == JoinKind::Inner || together(&j.left) && together(&j.right)) && same_side(&j.left, a, b) && same_side(&j.right, a, b)
 }
 
+type RlsWrapperInfo<'a> = (Oid, bool, Option<Oid>, Option<&'a BoundExpr>, bool);
+
 /// Unwrap a plain table range entry or a simple `rls_wrapper` subquery wrapping a single table,
 /// returning `(oid, only, check_as, rls_where, lock)`.
-fn relation_or_rls_wrapper(e: &RangeEntry) -> Option<(Oid, bool, Option<Oid>, Option<&BoundExpr>, bool)> {
+fn relation_or_rls_wrapper(e: &RangeEntry) -> Option<RlsWrapperInfo<'_>> {
     if e.lateral {
         return None;
     }
@@ -317,7 +319,7 @@ fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[Bo
     // `relation_has_unique_index_ext` + `match_unique_clauses`: pick the first unique index
     // satisfied by join equalities and/or `b`'s constant quals, then require `a` to carry the
     // same constant quals for every non-joined key instead of falling through to another index.
-    indexes.sort_by(|x, y| y.oid.cmp(&x.oid));
+    indexes.sort_by_key(|x| std::cmp::Reverse(x.oid));
     let unique = indexes.iter().find_map(|i| {
         let keys = i.key_columns();
         if !(i.unique && i.valid && i.immediate && i.predicate.is_none() && !keys.is_empty()) {
@@ -343,9 +345,7 @@ fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[Bo
             if equated(idx, k) {
                 continue;
             }
-            let Some((_, cb, vb, ob)) = of_b.iter().find(|(kb, cb, _, ob)| *kb == idx && agrees(k, *cb, *ob)) else {
-                return None;
-            };
+            let (_, cb, vb, ob) = of_b.iter().find(|(kb, cb, _, ob)| *kb == idx && agrees(k, *cb, *ob))?;
             used_b.push((idx, *cb, *vb, *ob));
         }
         Some(used_b.into_iter().all(|(idx, cb, vb, ob)| {

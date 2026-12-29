@@ -367,11 +367,10 @@ impl PlannerInfo {
         let e = self.p.spread(&self.p.clauses[clause].expr, &|c| {
             c.at.within(required_outer) || (!c.at.has(id) && c.at.and(self.p.base).within(required_outer))
         })?.transform(&mut |mut e: BoundExpr| {
-            if let ExprKind::Column(c) = &mut e.kind {
-                if c.levels_up == 0 && c.rt_index != id {
+            if let ExprKind::Column(c) = &mut e.kind
+                && c.levels_up == 0 && c.rt_index != id {
                     c.levels_up = MARK_LEVEL;
                 }
-            }
             Ok::<_, PgError>(e)
         })?;
         if rt == id { Ok(e) } else { self.p.in_view(&e) }
@@ -471,7 +470,7 @@ impl PlannerInfo {
                     let e = index::strip_collate(&e);
                     match (&e.kind, column, key_expr.as_ref()) {
                         (ExprKind::Column(c), Some(attnum), _) => c.attnum == attnum,
-                        (_, None, Some(idx_expr)) => strip_relabel(&e) == strip_relabel(index::strip_collate(idx_expr)),
+                        (_, None, Some(idx_expr)) => strip_relabel(e) == strip_relabel(index::strip_collate(idx_expr)),
                         _ => false,
                     }
                 };
@@ -527,8 +526,8 @@ impl PlannerInfo {
                 pick => matches!(pick, Pick::Index(..) | Pick::Direct(_)),
             };
             let searches = one && used.iter().all(|u| *u);
-            if matches!(choice.pick, Pick::Index(..)) && !checks.is_empty() && used.iter().any(|u| *u) {
-                if let Some(idx_of) = self.scanned_for_index(rel, id, &checks, &choice.by)? {
+            if matches!(choice.pick, Pick::Index(..)) && !checks.is_empty() && used.iter().any(|u| *u)
+                && let Some(idx_of) = self.scanned_for_index(rel, id, &checks, &choice.by)? {
                     let idx_reading = Reading {
                         scan: reading.scan.clone(),
                         of: idx_of,
@@ -541,7 +540,6 @@ impl PlannerInfo {
                     self.create_scan_paths(st, rel, &idx_reading, choice, searches)?;
                     continue;
                 }
-            }
             self.create_scan_paths(st, rel, &reading, choice, searches)?;
         }
         Ok(())
@@ -830,10 +828,10 @@ mod tests {
             view: None,
         };
         let mut root = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
-        let r2 = root.add_rel(RelOptInfo::new(RelOptKind::BaseRel, Relids::one(2), 12.0, 8.0));
+        let r2 = root.add_rel(RelOptInfo::new(RelOptKind::Base, Relids::one(2), 12.0, 8.0));
         root.join_rel_hash.insert(Relids::one(2), r2);
         root.mark_dummy_rel(r2);
-        let r3 = root.add_rel(RelOptInfo::new(RelOptKind::BaseRel, Relids::one(3), 8.0, 8.0));
+        let r3 = root.add_rel(RelOptInfo::new(RelOptKind::Base, Relids::one(3), 8.0, 8.0));
         root.join_rel_hash.insert(Relids::one(3), r3);
         // Dummy rel 2 must be ignored instead of falling back to entry.rows (25.0),
         // and non-dummy rel 3 uses parent rel rows (8.0) rather than stale entry.rows (50.0).
@@ -1201,7 +1199,7 @@ mod tests {
         let c = p.condition(&st, eq_expr, Relids::one(1).with(2));
         assert!(p.equate(&st, c, 0)?.is_none());
         let mut root = PlannerInfo::new(p, Rc::clone(&lp), &crate::paths::Goal::default());
-        let mut r1 = RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 10.0, 8.0);
+        let mut r1 = RelOptInfo::new(RelOptKind::Base, Relids::one(1), 10.0, 8.0);
         r1.relid = 1;
         let rel1 = root.add_rel(r1);
         let table_ref = TableRef {
@@ -1313,7 +1311,7 @@ mod tests {
             view: None,
         };
         let mut root = PlannerInfo::new(p, Rc::clone(&lp), &crate::paths::Goal::default());
-        let rel = root.add_rel(RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 1.0, 4.0));
+        let rel = root.add_rel(RelOptInfo::new(RelOptKind::Base, Relids::one(1), 1.0, 4.0));
         let checks = vec![join_cond.clone(), join_filter.clone()];
         let by = vec![base_cond.clone(), join_cond.clone()];
         let Some(Scanned::Table(plan)) = root.scanned_for_index(rel, 1, &checks, &by)? else {
@@ -1389,7 +1387,7 @@ mod tests {
                 assert!(p.equate(&st, c, 0)?.is_none());
             }
             let mut root = PlannerInfo::new(p, Rc::clone(&lp), &crate::paths::Goal::default());
-            let mut r = RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 10.0, 4.0);
+            let mut r = RelOptInfo::new(RelOptKind::Base, Relids::one(1), 10.0, 4.0);
             r.has_eclass_joins = with_ec;
             let rel = root.add_rel(r);
             Ok((root, rel))

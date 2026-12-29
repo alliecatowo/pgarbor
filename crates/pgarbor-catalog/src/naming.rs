@@ -301,7 +301,7 @@ pub fn choose_index_column_names(keys: &[IndexKeySource]) -> Result<Vec<String>>
         // base name, clipped so the whole stays within 63 bytes).
         let mut cur = base.clone();
         let mut i = 1u32;
-        while result.iter().any(|r| *r == cur) {
+        while result.contains(&cur) {
             let suffix = i.to_string();
             let keep = clip_len(&base, MAX_IDENTIFIER_BYTES - suffix.len());
             cur = format!("{}{}", &base[..keep], suffix);

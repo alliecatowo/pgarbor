@@ -12,6 +12,7 @@ use std::rc::Rc;
 
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{Datum, TypeId};
 
 use super::costsize::{cost_agg, cost_group, gather_merge_cost, get_parallel_divisor, AggClauseCosts, QualCost};
@@ -72,12 +73,11 @@ fn expr_blocks_parallel(st: &PlannerState, e: &BoundExpr) -> bool {
             return false;
         }
         if let ExprKind::SubLink(sl) = &x.kind {
-            if let Some(test) = &sl.test {
-                if expr_blocks_parallel(st, test) {
+            if let Some(test) = &sl.test
+                && expr_blocks_parallel(st, test) {
                     found = true;
                     return false;
                 }
-            }
             if query_blocks_parallel(st, &sl.subquery) {
                 found = true;
                 return false;
@@ -585,6 +585,7 @@ pub(crate) fn create_ordered_paths(
     if st.parallel_mode_ok && input.consider_parallel && !keys.is_empty() && !input.partial.is_empty() && st.ctx.options.parallel.workers_per_gather > 0 {
         let cheapest_partial = &input.partial[0];
         let enable_inc = st.ctx.options.enable_incremental_sort;
+        let gathermerge = st.ctx.options.parallel.gathermerge;
         for path in &input.partial {
             let given = input.equal.presorted(&path.order, &keys);
             if given == keys.len() {
@@ -592,6 +593,10 @@ pub(crate) fn create_ordered_paths(
                 let total_rows = clamp_rows(path.rows * get_parallel_divisor(st, path.workers));
                 if let Some(gm) = make_gather_merge_path(st, path, total_rows, keys.clone()) {
                     out.add(gm);
+                }
+                if !gathermerge {
+                    let g = make_gather_path(st, path, total_rows, false);
+                    out.add(crate::upper::sort_path(st, lp, &g, &keys, 0, kept)?);
                 }
                 continue;
             }
@@ -604,6 +609,10 @@ pub(crate) fn create_ordered_paths(
             let total_rows = clamp_rows(sorted.rows * get_parallel_divisor(st, sorted.workers));
             if let Some(gm) = make_gather_merge_path(st, &sorted, total_rows, keys.clone()) {
                 out.add(gm);
+            }
+            if !gathermerge && Rc::ptr_eq(path, cheapest_partial) {
+                let g = make_gather_path(st, path, clamp_rows(path.rows * get_parallel_divisor(st, path.workers)), false);
+                out.add(crate::upper::sort_path(st, lp, &g, &keys, 0, kept)?);
             }
         }
     }
@@ -1108,9 +1117,10 @@ pub(crate) struct PartialDistinctArgs<'a> {
 
 /// PG `create_partial_distinct_paths` (src/backend/optimizer/plan/planner.c:5086).
 ///
-/// Builds partial `Distinct` paths over `input.partial` (keeping `DISTINCT ON`, volatile, and
-/// non-parallel-safe expressions out of partial workers), wraps them in `Gather` / `Gather Merge`,
-/// and adds final `Distinct` (or `Limit 1` for constant-keyed distinct) paths above the gather.
+/// Builds partial `Distinct` paths over `input.partial` (keeping `DISTINCT ON` and
+/// non-`parallel_safe` expressions out of partial workers per PG 18.7 `planner.c:5086`), wraps
+/// them in `Gather` / `Gather Merge`, and adds final `Distinct` (or `Limit 1` for
+/// constant-keyed distinct) paths above the gather.
 pub(crate) fn create_partial_distinct_paths(
     st: &PlannerState,
     source: &LogicalPlan,
@@ -1148,25 +1158,26 @@ pub(crate) fn create_partial_distinct_paths(
     let mut partial_rel = input.next();
     partial_rel.consider_parallel = true;
 
-    if sorts {
+    if keys.is_empty() {
+        if !exprs.is_empty() {
+            for path in &input.partial {
+                if path.workers == 0 {
+                    continue;
+                }
+                partial_rel.add_partial(distinct_first_row(st, path));
+            }
+        }
+    } else if sorts {
         for path in &input.partial {
             if path.workers == 0 {
                 continue;
             }
-            if keys.is_empty() {
-                if !exprs.is_empty() {
-                    partial_rel.add_partial(distinct_first_row(st, path));
-                }
-                continue;
-            }
             let mut sequences = vec![keys.to_vec()];
-            if st.ctx.options.enable_distinct_reordering {
-                if let Some((other, matched)) = crate::upper::resequenced(&input.equal, &path.order, keys) {
-                    if matched == keys.len() || st.ctx.options.enable_incremental_sort {
+            if st.ctx.options.enable_distinct_reordering
+                && let Some((other, matched)) = crate::upper::resequenced(&input.equal, &path.order, keys)
+                    && (matched == keys.len() || st.ctx.options.enable_incremental_sort) {
                         sequences.push(other);
                     }
-                }
-            }
             for ord in sequences {
                 if let Some(sorted) = make_ordered_path(st, source, input, path, cheapest_partial, &ord, None)? {
                     partial_rel.add_partial(distinct_unique_path(st, &sorted, ord.len(), partial_rows, made.clone()));
@@ -1184,23 +1195,26 @@ pub(crate) fn create_partial_distinct_paths(
         return Ok(None);
     }
 
-    let gathered_rows = if keys.is_empty() {
-        clamp_rows(get_parallel_divisor(st, partial_rel.partial[0].workers))
-    } else {
-        clamp_rows((partial_rel.partial[0].rows * get_parallel_divisor(st, partial_rel.partial[0].workers)).min(input.cheapest().map_or(f64::INFINITY, |c| c.rows.max(1.0))))
-    };
-
+    let input_rows = input.cheapest().map_or(f64::INFINITY, |c| c.rows.max(1.0));
     let mut gathered: Vec<Path> = Vec::new();
     for path in &partial_rel.partial {
         if path.workers == 0 {
             continue;
         }
+        let gathered_rows = if keys.is_empty() {
+            clamp_rows(get_parallel_divisor(st, path.workers))
+        } else {
+            clamp_rows((path.rows * get_parallel_divisor(st, path.workers)).min(input_rows))
+        };
         if keys.is_empty() {
             gathered.push(make_gather_path(st, path, gathered_rows, false));
         } else if !path.order.is_empty() {
             if let Some(gm) = make_gather_merge_path(st, path, gathered_rows, path.order.clone()) {
                 gathered.push(gm);
             }
+            // PG planner.c:5250+: also consider unordered Gather so final Distinct can use
+            // hashing or avoid Gather Merge when enable_gathermerge=off.
+            gathered.push(make_gather_path(st, path, gathered_rows, false));
         } else {
             // Unordered Gather over Partial Distinct(Hashed).
             gathered.push(make_gather_path(st, path, gathered_rows, false));
@@ -1213,13 +1227,12 @@ pub(crate) fn create_partial_distinct_paths(
                     memory: st.ctx.options.work_mem,
                 };
                 let sort_cost = path.cost.sorted(sort_size);
-                let sort_disabled = path.disabled + u32::from(!st.ctx.options.enable_sort);
                 let sort_keys = keys.to_vec();
                 let sorted_partial = {
                     let p = path.above(st, sort_cost, move |st, child| {
                         crate::sort_limit::sort_node(st, child, sort_keys.clone(), None, 0)
                     });
-                    Path { order: keys.to_vec(), disabled: sort_disabled, ..p }
+                    Path { order: keys.to_vec(), ..p }
                 };
                 if let Some(gm) = make_gather_merge_path(st, &Rc::new(sorted_partial), gathered_rows, keys.to_vec()) {
                     gathered.push(gm);
@@ -1302,13 +1315,11 @@ pub(crate) fn create_distinct_paths(
         if sorts {
             for path in &input.paths {
                 let mut sequences = vec![keys.clone()];
-                if st.ctx.options.enable_distinct_reordering {
-                    if let Some((other, matched)) = crate::upper::resequenced(&input.equal, &path.order, &keys) {
-                        if matched == keys.len() || st.ctx.options.enable_incremental_sort {
+                if st.ctx.options.enable_distinct_reordering
+                    && let Some((other, matched)) = crate::upper::resequenced(&input.equal, &path.order, &keys)
+                        && (matched == keys.len() || st.ctx.options.enable_incremental_sort) {
                             sequences.push(other);
                         }
-                    }
-                }
                 for ord in sequences {
                     if let Some(sorted) = crate::upper::in_order(st, source, &input, path, &ord, None)? {
                         out.add(distinct_unique_path(st, &sorted, columns, groups, made.clone()));
@@ -1366,10 +1377,14 @@ pub(crate) fn create_window_paths(
 // Limit (PG planner.c / pathnode.c create_limit_path)
 // ---------------------------------------------------------------------------------------------
 
+type LimitShown = (Option<BoundExpr>, Option<BoundExpr>, bool, Vec<SortKeySpec>);
+
 /// PG `create_limit_path` (src/backend/optimizer/util/pathnode.c:4121).
 ///
-/// Applies LIMIT/OFFSET costing over `input.paths` (preserving ordering, disabling parallel
-/// safety because `driving_scans` does not descend into `NodeKind::Limit`).
+/// Applies LIMIT/OFFSET costing over `input.paths` and, when a finite non-negative constant
+/// `count` (with optional non-negative constant `offset`) is known and inputs/expressions are
+/// parallel-safe, builds partial `Limit(count + offset)` -> `Gather` / `Gather Merge` -> final
+/// `Limit(count, offset)` candidates over `input.partial`.
 pub(crate) fn create_limit_path(
     st: &mut PlannerState,
     l: &LogicalLimit,
@@ -1391,7 +1406,7 @@ pub(crate) fn create_limit_path(
     };
     let input = crate::upper::paths(st, &l.input, below)?;
     let shown = Rc::new((l.count.clone(), l.offset.clone(), l.with_ties, l.ties_keys.clone()));
-    input.map(|path| {
+    let mut out = input.map(|path| {
         let (cost, rows) = share.limited(path.cost, path.rows);
         let shown = Rc::clone(&shown);
         let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: path.width as u32 };
@@ -1402,7 +1417,153 @@ pub(crate) fn create_limit_path(
             Ok(super::createplan::create_limit_plan(st, child, count, offset, *with_ties, ties_keys.clone(), est))
         });
         Ok(Path { rows, safe: false, workers: 0, ..made })
-    })
+    })?;
+
+    add_parallel_limit_paths(
+        st,
+        &input,
+        ParallelLimitArgs {
+            limit: l,
+            goal: &goal,
+            count: count.as_ref(),
+            offset: offset.as_ref(),
+            share: &share,
+            shown: &shown,
+        },
+        &mut out,
+    );
+
+    Ok(out)
+}
+
+struct ParallelLimitArgs<'a> {
+    limit: &'a LogicalLimit,
+    goal: &'a Goal,
+    count: Option<&'a BoundExpr>,
+    offset: Option<&'a BoundExpr>,
+    share: &'a Share,
+    shown: &'a Rc<LimitShown>,
+}
+
+fn add_parallel_limit_paths(
+    st: &PlannerState,
+    input: &Rel,
+    args: ParallelLimitArgs<'_>,
+    out: &mut Rel,
+) {
+    let ParallelLimitArgs { limit: l, goal, count, offset, share, shown } = args;
+    let const_nonneg_i64 = |e: &BoundExpr| -> Option<i64> {
+        if e.volatility() == Volatility::Volatile {
+            return None;
+        }
+        match e.as_const()? {
+            Datum::Int8(n) if *n >= 0 => Some(*n),
+            Datum::Int4(n) if *n >= 0 => Some(i64::from(*n)),
+            _ => None,
+        }
+    };
+    let partial_count = count.and_then(|c_expr| {
+        let c = const_nonneg_i64(c_expr)?;
+        let o = match offset {
+            None => Some(0),
+            Some(e) if e.is_null_const() => Some(0),
+            Some(e) => const_nonneg_i64(e),
+        }?;
+        c.checked_add(o)
+    });
+    let exprs_parallel_safe = count.is_none_or(|e| parallel::is_parallel_safe(st, e))
+        && offset.is_none_or(|e| parallel::is_parallel_safe(st, e));
+
+    if !st.parallel_mode_ok
+        || !input.consider_parallel
+        || input.partial.is_empty()
+        || l.with_ties
+        || st.ctx.options.parallel.workers_per_gather == 0
+        || !exprs_parallel_safe
+    {
+        return;
+    }
+    let Some(p_count) = partial_count else { return };
+    let p_count_expr = BoundExpr::constant(Datum::Int8(p_count), TypeId::INT8);
+    let p_share = Share::of_limit(Some(&p_count_expr), None, None);
+    let required_order = limit_required_order(&l.input, goal);
+    let input_rows = input.cheapest().map_or(f64::INFINITY, |c| c.rows.max(1.0));
+    for path in &input.partial {
+        if path.workers == 0 {
+            continue;
+        }
+        let (p_cost, p_rows) = p_share.limited(path.cost, path.rows);
+        let p_est = Estimate {
+            startup_cost: p_cost.startup,
+            total_cost: p_cost.total,
+            rows: p_rows,
+            width: path.width as u32,
+        };
+        let p_expr_clone = p_count_expr.clone();
+        let partial_limit = path.above(st, p_cost, move |st, child| {
+            Ok(super::createplan::create_limit_plan(
+                st,
+                child,
+                Some(p_expr_clone.clone()),
+                None,
+                false,
+                Vec::new(),
+                p_est,
+            ))
+        });
+        let partial_limit = Rc::new(Path { rows: p_rows, ..partial_limit });
+        let gathered_rows = clamp_rows((p_rows * get_parallel_divisor(st, path.workers)).min(input_rows));
+        let gather_path = if required_order.is_empty() {
+            Some(make_gather_path(st, &partial_limit, gathered_rows, false))
+        } else if !path.order.is_empty()
+            && input.equal.presorted(&path.order, required_order) == required_order.len()
+        {
+            make_gather_merge_path(st, &partial_limit, gathered_rows, path.order.clone())
+        } else {
+            None
+        };
+        if let Some(g) = gather_path {
+            let (final_cost, final_rows) = share.limited(g.cost, g.rows);
+            let shown = Rc::clone(shown);
+            let final_est = Estimate {
+                startup_cost: final_cost.startup,
+                total_cost: final_cost.total,
+                rows: final_rows,
+                width: g.width as u32,
+            };
+            let made = g.above(st, final_cost, move |st, child| {
+                let (count, offset, with_ties, ties_keys) = shown.as_ref();
+                let count = count.clone().map(|e| crate::subplan::process_sublinks(st, e)).transpose()?;
+                let offset = offset.clone().map(|e| crate::subplan::process_sublinks(st, e)).transpose()?;
+                Ok(super::createplan::create_limit_plan(
+                    st,
+                    child,
+                    count,
+                    offset,
+                    *with_ties,
+                    ties_keys.clone(),
+                    final_est,
+                ))
+            });
+            out.add(Path { rows: final_rows, safe: false, workers: 0, ..made });
+        }
+    }
+}
+
+/// Ordering required above a `LIMIT` input (from `goal` or a `Sort` beneath the `Limit`).
+fn limit_required_order<'a>(plan: &'a LogicalPlan, goal: &'a Goal) -> &'a [SortKeySpec] {
+    if !goal.order_by.is_empty() {
+        return &goal.order_by;
+    }
+    if !goal.order.is_empty() {
+        return &goal.order;
+    }
+    match &plan.node {
+        LogicalNode::Sort(s) => &s.keys,
+        LogicalNode::Project(p) => limit_required_order(&p.input, goal),
+        LogicalNode::Limit(l) => limit_required_order(&l.input, goal),
+        _ => &[],
+    }
 }
 
 /// PG `preprocess_limit`: tuple fraction requested of the child below a `LIMIT`/`OFFSET`.
@@ -1443,7 +1604,7 @@ mod tests {
     use crate::plan::OutCol;
     use pgarbor_catalog::testing;
     use pgarbor_sql::ir::{Aggref, FuncCallExpr, OpExpr, OpRef};
-    use pgarbor_types::catalog_data::{AggKind, Volatility};
+    use pgarbor_types::catalog_data::AggKind;
     use pgarbor_types::TypeId;
 
     fn ctx<'a>(env: &'a pgarbor_catalog::CatalogEnv, options: PlanOptions) -> PlanContext<'a> {
@@ -1803,7 +1964,7 @@ mod tests {
             &st_no_hash,
             &source,
             &input,
-            PartialDistinctArgs { exprs: &[col1], keys: &[key], groups: 50.0, key_slots: &[0], collations: &[0], on: false, hashes: true, sorts: true },
+            PartialDistinctArgs { exprs: &[col1.clone()], keys: &[key.clone()], groups: 50.0, key_slots: &[0], collations: &[0], on: false, hashes: true, sorts: true },
         )?
             .expect("expected sorted parallel distinct rel");
         let node = sorted_only.cheapest()?.build(&mut st_no_hash)?;
@@ -1811,6 +1972,321 @@ mod tests {
         assert_eq!(top.strategy, DistinctStrategy::Sorted);
         let NodeKind::Gather(g) = &top.input.kind else { panic!("expected Gather Merge") };
         assert!(!g.merge.is_empty());
+
+        // C-P1-5: When path.order is non-empty and enable_gathermerge = false, unordered Gather
+        // is also emitted so final Distinct can use hashing without a disabled Gather Merge.
+        let mut opts_no_gm = c.options.clone();
+        opts_no_gm.parallel.gathermerge = false;
+        let c_no_gm = ctx(&env, opts_no_gm);
+        let mut st_no_gm = PlannerState::new(&c_no_gm);
+        st_no_gm.parallel_mode_ok = true;
+        let mut ordered_input = Rel::new(false, Rc::default());
+        ordered_input.consider_parallel = true;
+        ordered_input.add(Path {
+            safe: false,
+            workers: 0,
+            cost: Cost { startup: 0.0, total: 5000.0 },
+            rows: 10000.0,
+            order: vec![key.clone()],
+            ..input.partial[0].as_ref().clone()
+        });
+        ordered_input.add_partial(Path {
+            order: vec![key.clone()],
+            ..input.partial[0].as_ref().clone()
+        });
+        let no_gm_rel = create_partial_distinct_paths(
+            &st_no_gm,
+            &source,
+            &ordered_input,
+            PartialDistinctArgs { exprs: &[col1.clone()], keys: &[key.clone()], groups: 50.0, key_slots: &[0], collations: &[0], on: false, hashes: false, sorts: true },
+        )?
+            .expect("expected parallel distinct rel with enable_gathermerge=off");
+        let best_no_gm = no_gm_rel.cheapest()?;
+        assert_eq!(best_no_gm.disabled, 0);
+        let built_no_gm = best_no_gm.build(&mut st_no_gm)?;
+        let NodeKind::Distinct(top_no_gm) = &built_no_gm.kind else { panic!("expected final Distinct") };
+        let below_no_gm = match &top_no_gm.input.kind {
+            NodeKind::Sort(s) => &s.input.kind,
+            other => other,
+        };
+        let NodeKind::Gather(g_no_gm) = below_no_gm else { panic!("expected unordered Gather, got {:?}", top_no_gm.input.kind) };
+        assert!(g_no_gm.merge.is_empty());
+        assert!(matches!(&g_no_gm.input.kind, NodeKind::Distinct(d) if d.strategy == DistinctStrategy::Sorted));
+
+        // C-P2-3: Constant-keyed DISTINCT (keys empty, exprs non-empty) produces parallel Limit 1
+        // even when sorts == false.
+        let const_expr = BoundExpr::constant(Datum::Int4(1), TypeId::INT4);
+        let const_rel = create_partial_distinct_paths(
+            &st,
+            &source,
+            &input,
+            PartialDistinctArgs { exprs: &[const_expr], keys: &[], groups: 1.0, key_slots: &[0], collations: &[0], on: false, hashes: false, sorts: false },
+        )?
+            .expect("expected parallel constant-keyed distinct rel when sorts=false");
+        let const_node = const_rel.cheapest()?.build(&mut st)?;
+        let NodeKind::Limit(outer_lim) = &const_node.kind else { panic!("expected outer Limit 1, got {:?}", const_node.kind) };
+        let NodeKind::Gather(const_g) = &outer_lim.input.kind else { panic!("expected Gather, got {:?}", outer_lim.input.kind) };
+        assert!(matches!(const_g.input.kind, NodeKind::Limit(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn create_ordered_paths_uses_unordered_gather_when_gathermerge_off() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let mut opts = PlanOptions::default();
+        opts.parallel.workers_per_gather = 2;
+        opts.parallel.setup_cost = 10.0;
+        opts.parallel.tuple_cost = 0.01;
+        opts.parallel.gathermerge = false;
+        let c = ctx(&env, opts);
+        let mut st = PlannerState::new(&c);
+        st.parallel_mode_ok = true;
+
+        let source = dummy_scan();
+        let key = asc_distinct_key(col(1));
+        let partial = Path {
+            safe: true,
+            workers: 2,
+            ..Path::new(&st, Cost { startup: 0.0, total: 100.0 }, 5000.0, 8.0, |st| {
+                let mut n = st.new_node(
+                    NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)),
+                    vec![crate::plan::OutCol { name: "a".into(), ty: TypeId::INT4 }],
+                );
+                n.vars = vec![col(1)];
+                Ok(n)
+            })
+        };
+        let mut input = Rel::new(false, Rc::default());
+        input.consider_parallel = true;
+        input.add(Path { safe: false, workers: 0, cost: Cost { startup: 0.0, total: 5000.0 }, rows: 10000.0, ..partial.clone() });
+        input.add_partial(partial);
+
+        let ordered = create_ordered_paths(&st, &source, &input, &[key], None)?;
+        let best = ordered.cheapest()?;
+        assert_eq!(best.disabled, 0);
+        let node = best.build(&mut st)?;
+        let NodeKind::Sort(s) = &node.kind else { panic!("expected Sort -> Gather, got {:?}", node.kind) };
+        let NodeKind::Gather(g) = &s.input.kind else { panic!("expected unordered Gather under Sort, got {:?}", s.input.kind) };
+        assert!(g.merge.is_empty());
+        Ok(())
+    }
+
+    fn dummy_seq_scan_node(st: &mut PlannerState) -> PlanNode {
+        st.new_node(
+            NodeKind::SeqScan(crate::plan::SeqScan {
+                table: crate::plan::TableRef {
+                    oid: 1,
+                    schema: "public".into(),
+                    name: "t".into(),
+                    alias: "t".into(),
+                    ncols: 1,
+                    col_types: vec![TypeId::INT4],
+                    check_as: None,
+                    select_cols: Vec::new(),
+                    select_acl: None,
+                },
+                filter: None,
+                with_rowid: false,
+                system: Vec::new(),
+                needed: vec![true],
+                sample: None,
+                tid: None,
+            }),
+            vec![OutCol { name: "a".into(), ty: TypeId::INT4 }],
+        )
+    }
+
+    #[test]
+    fn driving_scans_descends_into_limit() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let c = ctx(&env, PlanOptions::default());
+        let mut st = PlannerState::new(&c);
+        let scan = dummy_seq_scan_node(&mut st);
+        let limit = st.new_node(
+            NodeKind::Limit(Box::new(LimitNode {
+                input: scan,
+                count: Some(BoundExpr::constant(Datum::Int8(5), TypeId::INT8)),
+                offset: None,
+                with_ties: false,
+                ties_keys: Vec::new(),
+            })),
+            vec![OutCol { name: "a".into(), ty: TypeId::INT4 }],
+        );
+        let mut scans = Vec::new();
+        limit.driving_scans(&mut scans);
+        assert_eq!(scans.len(), 1);
+        assert!(matches!(scans[0].kind, NodeKind::SeqScan(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn limit_required_order_respects_goal_and_sort_input() {
+        let key = asc_distinct_key(col(1));
+        let scan = dummy_scan();
+        let goal_empty = Goal::default();
+        assert!(limit_required_order(&scan, &goal_empty).is_empty());
+
+        let goal_with_order_by = Goal { order_by: vec![key.clone()], ..Goal::default() };
+        assert_eq!(limit_required_order(&scan, &goal_with_order_by).len(), 1);
+
+        let sort_lp = LogicalPlan {
+            node: LogicalNode::Sort(Box::new(crate::logical::LogicalSort { input: scan, keys: vec![key] })),
+            vars: vec![col(1)],
+            out: vec![OutCol { name: "a".into(), ty: TypeId::INT4 }],
+            rels: vec![1],
+            level: 0,
+        };
+        assert_eq!(limit_required_order(&sort_lp, &goal_empty).len(), 1);
+    }
+
+    #[test]
+    fn create_limit_path_parallel_candidate_and_gates() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let mut opts = PlanOptions::default();
+        opts.parallel.workers_per_gather = 2;
+        opts.parallel.setup_cost = 10.0;
+        opts.parallel.tuple_cost = 0.01;
+        let c = ctx(&env, opts);
+        let mut st = PlannerState::new(&c);
+        st.parallel_mode_ok = true;
+
+        // Build a synthetic LogicalScan that triggers a partial path via build_parallel_limit_candidate.
+        // We exercise the helper directly on a Rel with cheap parallel partial path vs expensive serial path.
+        let count_expr = BoundExpr::constant(Datum::Int8(10), TypeId::INT8);
+        let offset_expr = BoundExpr::constant(Datum::Int8(5), TypeId::INT8);
+        let partial = Path {
+            safe: true,
+            workers: 2,
+            ..Path::new(&st, Cost { startup: 0.0, total: 100.0 }, 5000.0, 8.0, |st| {
+                let mut n = dummy_seq_scan_node(st);
+                n.vars = vec![col(1)];
+                Ok(n)
+            })
+        };
+        let mut input = Rel::new(false, Rc::default());
+        input.consider_parallel = true;
+        input.add(Path { safe: false, workers: 0, cost: Cost { startup: 0.0, total: 50000.0 }, rows: 10000.0, ..partial.clone() });
+        input.add_partial(partial);
+
+        let limit = LogicalLimit {
+            input: dummy_scan(),
+            count: Some(count_expr.clone()),
+            offset: Some(offset_expr.clone()),
+            with_ties: false,
+            ties_keys: Vec::new(),
+        };
+        let share = Share::of_limit(Some(&count_expr), Some(&offset_expr), None);
+        let mut out = input.map(|path| {
+            let (cost, rows) = share.limited(path.cost, path.rows);
+            Ok(Path { rows, safe: false, workers: 0, ..path.above(&st, cost, |_, c| Ok(c)) })
+        })?;
+        add_parallel_limit_paths(
+            &st,
+            &input,
+            ParallelLimitArgs {
+                limit: &limit,
+                goal: &Goal::default(),
+                count: Some(&count_expr),
+                offset: Some(&offset_expr),
+                share: &share,
+                shown: &Rc::new((limit.count.clone(), limit.offset.clone(), false, Vec::new())),
+            },
+            &mut out,
+        );
+        let best = out.cheapest()?;
+        let node = best.build(&mut st)?;
+        let NodeKind::Limit(outer) = &node.kind else { panic!("expected outer Limit, got {:?}", node.kind) };
+        assert_eq!(outer.count.as_ref().and_then(BoundExpr::as_const), Some(&Datum::Int8(10)));
+        assert_eq!(outer.offset.as_ref().and_then(BoundExpr::as_const), Some(&Datum::Int8(5)));
+        let NodeKind::Gather(g) = &outer.input.kind else { panic!("expected Gather, got {:?}", outer.input.kind) };
+        assert!(g.merge.is_empty());
+        let NodeKind::Limit(inner) = &g.input.kind else { panic!("expected partial Limit, got {:?}", g.input.kind) };
+        assert_eq!(inner.count.as_ref().and_then(BoundExpr::as_const), Some(&Datum::Int8(15)));
+        assert!(inner.offset.is_none());
+        let mut scans = Vec::new();
+        g.input.driving_scans(&mut scans);
+        assert_eq!(scans.len(), 1);
+        assert!(matches!(scans[0].kind, NodeKind::SeqScan(_)));
+
+        // WITH TIES disables parallel Limit.
+        let mut ties_out = input.next();
+        let ties_limit = LogicalLimit { with_ties: true, ..limit.clone() };
+        add_parallel_limit_paths(
+            &st,
+            &input,
+            ParallelLimitArgs {
+                limit: &ties_limit,
+                goal: &Goal::default(),
+                count: Some(&count_expr),
+                offset: Some(&offset_expr),
+                share: &share,
+                shown: &Rc::new((ties_limit.count.clone(), ties_limit.offset.clone(), true, Vec::new())),
+            },
+            &mut ties_out,
+        );
+        assert!(ties_out.paths.is_empty());
+
+        // Non-constant offset disables parallel Limit.
+        let volatile_offset = BoundExpr::new(
+            ExprKind::FuncCall(Box::new(FuncCallExpr {
+                func: 1598,
+                name: "random".into(),
+                args: Vec::new(),
+                variadic: false,
+                retset: false,
+                volatility: Volatility::Volatile,
+                strict: false,
+                is_cast_call: false,
+                sql_extract: false,
+                sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                input_collation: 0,
+                packed_arg: false,
+                identity_next: false,
+                written_args: None,
+            })),
+            TypeId::INT8,
+        );
+        let mut vol_out = input.next();
+        add_parallel_limit_paths(
+            &st,
+            &input,
+            ParallelLimitArgs {
+                limit: &limit,
+                goal: &Goal::default(),
+                count: Some(&count_expr),
+                offset: Some(&volatile_offset),
+                share: &share,
+                shown: &Rc::new((limit.count.clone(), Some(volatile_offset.clone()), false, Vec::new())),
+            },
+            &mut vol_out,
+        );
+        assert!(vol_out.paths.is_empty());
+
+        // Ordered partial path produces Gather Merge when ORDER BY is required.
+        let key = asc_distinct_key(col(1));
+        let mut ord_input = Rel::new(false, Rc::default());
+        ord_input.consider_parallel = true;
+        ord_input.add_partial(Path { order: vec![key.clone()], ..input.partial[0].as_ref().clone() });
+        let mut ord_out = ord_input.next();
+        add_parallel_limit_paths(
+            &st,
+            &ord_input,
+            ParallelLimitArgs {
+                limit: &limit,
+                goal: &Goal { order_by: vec![key.clone()], ..Goal::default() },
+                count: Some(&count_expr),
+                offset: None,
+                share: &Share::of_limit(Some(&count_expr), None, None),
+                shown: &Rc::new((limit.count.clone(), None, false, Vec::new())),
+            },
+            &mut ord_out,
+        );
+        let ord_node = ord_out.cheapest()?.build(&mut st)?;
+        let NodeKind::Limit(ord_outer) = &ord_node.kind else { panic!("expected outer Limit") };
+        let NodeKind::Gather(ord_g) = &ord_outer.input.kind else { panic!("expected Gather Merge") };
+        assert_eq!(ord_g.merge.len(), 1);
         Ok(())
     }
 }

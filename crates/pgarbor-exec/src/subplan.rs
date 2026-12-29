@@ -30,8 +30,8 @@
 //!   the same type by the binder, so equal values have equal keys.)
 //! * `All` (`test op ALL (subquery)`): TRUE for no rows; FALSE on the first FALSE row; NULL if no FALSE
 //!   but a NULL occurred; else TRUE.
-//! A sub-plan that errors aborts the statement; the frame stack and the taken-out operator are
-//! restored before returning the error.
+//!   A sub-plan that errors aborts the statement; the frame stack and the taken-out operator are
+//!   restored before returning the error.
 use std::rc::Rc;
 
 use pgarbor_common::{PgError, Result};
@@ -153,11 +153,10 @@ where
 
 /// `EXISTS`: TRUE iff at least one row; stops after the first row (`nodeSubplan.c` EXISTS_SUBLINK).
 fn eval_exists(ex: &mut Executor, idx: usize, args: Vec<Datum>, cacheable: bool) -> Result<Datum> {
-    if cacheable {
-        if let Some(SubPlanCache::Exists(b)) = get_cache(ex, idx) {
+    if cacheable
+        && let Some(SubPlanCache::Exists(b)) = get_cache(ex, idx) {
             return Ok(Datum::Bool(*b));
         }
-    }
     let mut found = false;
     drive_subplan(ex, idx, args, |_ex, _row| {
         found = true;
@@ -171,11 +170,10 @@ fn eval_exists(ex: &mut Executor, idx: usize, args: Vec<Datum>, cacheable: bool)
 
 /// Scalar subquery: first column of the single row; no rows -> NULL; a second row -> 21000.
 fn eval_scalar(ex: &mut Executor, idx: usize, args: Vec<Datum>, cacheable: bool) -> Result<Datum> {
-    if cacheable {
-        if let Some(SubPlanCache::Value(v)) = get_cache(ex, idx) {
+    if cacheable
+        && let Some(SubPlanCache::Value(v)) = get_cache(ex, idx) {
             return Ok(v.clone());
         }
-    }
     let mut value: Option<Datum> = None;
     drive_subplan(ex, idx, args, |_ex, r| {
         if value.is_some() {
@@ -193,11 +191,10 @@ fn eval_scalar(ex: &mut Executor, idx: usize, args: Vec<Datum>, cacheable: bool)
 
 /// `ROW(subquery)`: the single row as a record; no rows -> NULL; a second row -> 21000.
 fn eval_row(ex: &mut Executor, idx: usize, args: Vec<Datum>, cacheable: bool) -> Result<Datum> {
-    if cacheable {
-        if let Some(SubPlanCache::Value(v)) = get_cache(ex, idx) {
+    if cacheable
+        && let Some(SubPlanCache::Value(v)) = get_cache(ex, idx) {
             return Ok(v.clone());
         }
-    }
     let mut value: Option<Datum> = None;
     drive_subplan(ex, idx, args, |_ex, r| {
         if value.is_some() {
@@ -215,11 +212,10 @@ fn eval_row(ex: &mut Executor, idx: usize, args: Vec<Datum>, cacheable: bool) ->
 
 /// `ARRAY(subquery)`: 1-D array of the first column of all rows (empty -> `{}`), NULLs kept.
 fn eval_array(ex: &mut Executor, idx: usize, args: Vec<Datum>, cacheable: bool) -> Result<Datum> {
-    if cacheable {
-        if let Some(SubPlanCache::Value(v)) = get_cache(ex, idx) {
+    if cacheable
+        && let Some(SubPlanCache::Value(v)) = get_cache(ex, idx) {
             return Ok(v.clone());
         }
-    }
     let elem = out_types(ex, idx)
         .first()
         .map(|t| t.oid)

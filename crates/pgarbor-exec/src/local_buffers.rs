@@ -12,9 +12,11 @@ use std::collections::HashMap;
 /// PG's default, 8 MB of pages.
 const DEFAULT_PAGES: usize = 1024;
 
+type SessionPins = HashMap<SessionKey, HashMap<(Oid, u32), u32>>;
+
 thread_local! {
     /// Pins of each pinned page of each session.
-    static PINNED: RefCell<HashMap<SessionKey, HashMap<(Oid, u32), u32>>> = RefCell::new(HashMap::new());
+    static PINNED: RefCell<SessionPins> = RefCell::new(HashMap::new());
 }
 
 /// One scan's pin; dropping it releases the page.
@@ -42,7 +44,7 @@ impl TempPin {
         self.release();
         PINNED.with(|p| {
             let mut all = p.borrow_mut();
-            let pages = all.entry(self.session.clone()).or_default();
+            let pages = all.entry(self.session).or_default();
             if !pages.contains_key(&(self.table, at)) && pages.len() >= self.limit {
                 return Err(PgError::new(SqlState::INSUFFICIENT_RESOURCES, "no empty local buffer available"));
             }

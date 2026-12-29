@@ -289,10 +289,10 @@ fn inline_simple_ctes_inner(st: &PlannerState, sel: &BoundSelect, allow_from: bo
         {
             let target = out.get_or_insert_with(|| sel.clone());
             if let RangeKind::Subquery { query: q } = &mut target.range_table[idx].kind {
-                *q = Box::new(pgarbor_sql::ir::BoundQuery {
+                **q = pgarbor_sql::ir::BoundQuery {
                     body: QueryBody::Select(Box::new(new_sub)),
                     ..(**q).clone()
-                });
+                };
             }
             continue;
         }
@@ -338,11 +338,10 @@ fn inline_simple_ctes_inner(st: &PlannerState, sel: &BoundSelect, allow_from: bo
 }
 
 fn has_cte_ref(q: &BoundQuery) -> bool {
-    if let QueryBody::Select(sel) = &q.body {
-        if sel.range_table.iter().any(|rte| matches!(rte.kind, RangeKind::Cte { .. })) {
+    if let QueryBody::Select(sel) = &q.body
+        && sel.range_table.iter().any(|rte| matches!(rte.kind, RangeKind::Cte { .. })) {
             return true;
         }
-    }
     child_queries(q).into_iter().any(has_cte_ref)
 }
 
@@ -730,7 +729,7 @@ pub(crate) fn calls_volatile(e: &BoundExpr) -> bool {
 
 /// PG `contain_volatile_functions` over the whole query tree.
 fn contain_volatile(q: &BoundQuery) -> bool {
-    block_exprs(q).into_iter().any(|e| expr_volatile(e)) || child_queries(q).into_iter().any(contain_volatile)
+    block_exprs(q).into_iter().any(expr_volatile) || child_queries(q).into_iter().any(contain_volatile)
 }
 
 /// Whether `q` reads a column of a query around it.

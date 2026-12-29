@@ -492,8 +492,8 @@ fn is_nonpartial_append_child(child: &PlanNode, serial_ptrs: &HashSet<usize>) ->
 
 /// Find `Parallel Append` nodes whose children include exclusive nonpartial subplans, recording
 /// their cursors and all scans inside those nonpartial subplans so no `SharedScan` is created there.
-fn collect_parallel_appends<'a>(
-    node: &'a PlanNode,
+fn collect_parallel_appends(
+    node: &PlanNode,
     serial_ptrs: &HashSet<usize>,
     appends: &mut Vec<(usize, Arc<ParallelAppendCursor>)>,
     excluded_scans: &mut HashSet<usize>,
@@ -685,11 +685,10 @@ fn collect_referenced_subplans(plan: &Plan, root: &PlanNode) -> HashSet<u32> {
         ids.clear();
         collect_exprs_subplans(&node.kind, &mut ids);
         for &id in &ids {
-            if found.insert(id) {
-                if let Some(def) = plan.subplans.iter().find(|d| d.id == id) {
+            if found.insert(id)
+                && let Some(def) = plan.subplans.iter().find(|d| d.id == id) {
                     stack.push(&def.plan);
                 }
-            }
         }
         stack.extend(node.children());
     }
@@ -713,7 +712,8 @@ fn parallel_hash_joins<'a>(node: &'a PlanNode, found: &mut Vec<&'a PlanNode>) {
         | NodeKind::Filter(_)
         | NodeKind::Sort(_)
         | NodeKind::Aggregate(_)
-        | NodeKind::Distinct(_) => {
+        | NodeKind::Distinct(_)
+        | NodeKind::Limit(_) => {
             node.children().into_iter().for_each(|c| parallel_hash_joins(c, found));
         }
         _ => {}
@@ -981,15 +981,14 @@ fn add_actual(total: &mut NodeActual, one: &NodeActual, worker: Option<usize>) {
             }
         }
         Some(idx) => {
-            if let Some(report) = o.sort {
-                if report.method != pgarbor_plan::explain_fmt::SortMethod::InProgress {
+            if let Some(report) = o.sort
+                && report.method != pgarbor_plan::explain_fmt::SortMethod::InProgress {
                     if let Some(entry) = worker_sorts.iter_mut().find(|(w, _)| *w == idx) {
                         entry.1 = report;
                     } else {
                         worker_sorts.push((idx, report));
                     }
                 }
-            }
         }
     }
     worker_sorts.sort_by_key(|(w, _)| *w);

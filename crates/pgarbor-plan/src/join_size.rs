@@ -153,11 +153,10 @@ fn cte_source_values<'a>(st: &PlannerState<'a>, node: &PlanNode, slot: usize, ro
             if let Some(below) = p.input.vars.iter().position(|v| v == e) {
                 return cte_source_values(st, &p.input, below, rows);
             }
-            if let Some(c) = local_column(e) {
-                if let Some(below) = p.input.vars.iter().position(|v| local_column(v) == Some(c)) {
+            if let Some(c) = local_column(e)
+                && let Some(below) = p.input.vars.iter().position(|v| local_column(v) == Some(c)) {
                     return cte_source_values(st, &p.input, below, rows);
                 }
-            }
             Ok(None)
         }
         NodeKind::Sort(s) => cte_source_values(st, &s.input, slot, rows),
@@ -199,27 +198,23 @@ pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, level: u32, scan: &Logic
     if let Some(rel) = tree_of(st, level, scan)? {
         return Ok(Values { tuples: rel.tuples, rows, unique: false, column: Some((rel, attnum)) });
     }
-    if let Some(table) = estimated_table(scan) {
-        if let Some(rel) = RelEstimate::of(st, table.oid)? {
+    if let Some(table) = estimated_table(scan)
+        && let Some(rel) = RelEstimate::of(st, table.oid)? {
             return Ok(Values { tuples: rel.tuples, rows, unique: false, column: Some((rel, attnum)) });
         }
-    }
     let tuples = cost::table_rows(st, scan)?;
-    if let ScanSource::Table { table, is_virtual: false } = &scan.source {
-        if let Some(rel) = RelEstimate::of_partitioned(st, table.oid, tuples) {
+    if let ScanSource::Table { table, is_virtual: false } = &scan.source
+        && let Some(rel) = RelEstimate::of_partitioned(st, table.oid, tuples) {
             return Ok(Values { tuples, rows, unique: false, column: Some((rel, attnum)) });
         }
-    }
-    if let ScanSource::Cte { cte_id } = &scan.source {
-        if let Some(cte) = st.ctes.get(*cte_id as usize) {
-            if let CteBodyPlan::Query(body) = &cte.body {
+    if let ScanSource::Cte { cte_id } = &scan.source
+        && let Some(cte) = st.ctes.get(*cte_id as usize)
+            && let CteBodyPlan::Query(body) = &cte.body {
                 let slot = usize::try_from(i32::from(attnum) - 1).unwrap_or(usize::MAX);
                 if let Some(v) = cte_source_values(st, body, slot, rows)? {
                     return Ok(v);
                 }
             }
-        }
-    }
     if let ScanSource::Subquery(child) = &scan.source {
         let slot = usize::try_from(i32::from(attnum) - 1).unwrap_or(usize::MAX);
         match output_of(child, slot) {
@@ -228,12 +223,11 @@ pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, level: u32, scan: &Logic
             }
             Some(SubqueryOutput::Expr(e, input)) => {
                 let input = from_part(input);
-                if let Some(c) = local_column(e) {
-                    if let Some(below) = scan_of(input, c.rt_index) {
+                if let Some(c) = local_column(e)
+                    && let Some(below) = scan_of(input, c.rt_index) {
                         pgarbor_common::stack::check()?;
                         return Ok(Values { rows, ..values_of_scan(st, input.level, below, c.attnum)? });
                     }
-                }
             }
             None => {}
         }
@@ -242,21 +236,18 @@ pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, level: u32, scan: &Logic
 }
 
 fn values<'a>(st: &PlannerState<'a>, side: &LogicalPlan, e: &BoundExpr, side_rows: f64) -> Result<Values<'a>> {
-    if let Some(c) = local_column(e) {
-        if let Some(scan) = scan_of(side, c.rt_index) {
+    if let Some(c) = local_column(e)
+        && let Some(scan) = scan_of(side, c.rt_index) {
             return values_of_scan(st, side.level, scan, c.attnum);
         }
-    }
     // PG `examine_variable`: consult expression-index `pg_statistic` when all columns belong to one scan.
     let mut found = Vec::new();
     e.collect_columns(0, &mut found);
-    if let Some(rt) = found.first().map(|c| c.rt_index).filter(|rt| found.iter().all(|c| c.rt_index == *rt)) {
-        if let Some(scan) = scan_of(side, rt) {
-            if let Some(id) = stored_of(st, side.level, Some(scan))?.and_then(|rel| rel.expression_id(e)) {
+    if let Some(rt) = found.first().map(|c| c.rt_index).filter(|rt| found.iter().all(|c| c.rt_index == *rt))
+        && let Some(scan) = scan_of(side, rt)
+            && let Some(id) = stored_of(st, side.level, Some(scan))?.and_then(|rel| rel.expression_id(e)) {
                 return values_of_scan(st, side.level, scan, id);
             }
-        }
-    }
     Ok(Values { column: None, tuples: side_rows, rows: side_rows, unique: false })
 }
 
@@ -383,11 +374,10 @@ fn condition(st: &PlannerState<'_>, q: &BoundExpr, sides: (&LogicalPlan, &Logica
             if let Some(sel) = side_selectivity(st, q, sides.0, *only)? {
                 return Ok(sel.clamp(0.0, 1.0));
             }
-        } else if sides.1.rels.contains(only) {
-            if let Some(sel) = side_selectivity(st, q, sides.1, *only)? {
+        } else if sides.1.rels.contains(only)
+            && let Some(sel) = side_selectivity(st, q, sides.1, *only)? {
                 return Ok(sel.clamp(0.0, 1.0));
             }
-        }
     }
     let ExprKind::Op(o) = &q.kind else { return cost::selectivity(q) };
     let ([a, b], true) = (o.args.as_slice(), matches!(o.op.name.as_str(), "=" | "<>")) else { return cost::selectivity(q) };
@@ -619,12 +609,11 @@ fn groups_among_with_rows<'p>(
             return Ok((rows, guess));
         }
         // An expression that statistics were made over is one value of its own.
-        if let Some(rt) = found.first().map(|c| c.rt_index).filter(|rt| found.iter().all(|c| c.rt_index == *rt)) {
-            if let Some(id) = stored_of(st, level, find(rt))?.and_then(|rel| rel.expression_id(e)) {
+        if let Some(rt) = found.first().map(|c| c.rt_index).filter(|rt| found.iter().all(|c| c.rt_index == *rt))
+            && let Some(id) = stored_of(st, level, find(rt))?.and_then(|rel| rel.expression_id(e)) {
                 add(&mut columns, ColumnRef { levels_up: 0, rt_index: rt, attnum: id, pos: 0 });
                 continue;
             }
-        }
         found.into_iter().for_each(|c| add(&mut columns, c));
     }
     let mut rels: Vec<u32> = columns.iter().map(|c| c.rt_index).collect();

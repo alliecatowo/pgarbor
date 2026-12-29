@@ -74,12 +74,11 @@ struct RowUse {
 impl RowUse {
     /// `level` is the depth of the OLD/NEW level relative to the walked tree's root.
     fn note(&mut self, e: &BoundExpr, depth: u32, level: u32) {
-        if let ExprKind::Column(c) = &e.kind {
-            if c.levels_up == depth + level {
+        if let ExprKind::Column(c) = &e.kind
+            && c.levels_up == depth + level {
                 self.old |= c.rt_index == OLD_RT;
                 self.new |= c.rt_index == NEW_RT;
             }
-        }
     }
 
     fn check(&self, event: RuleEvent) -> Result<()> {

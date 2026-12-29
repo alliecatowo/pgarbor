@@ -208,7 +208,7 @@ fn validate_function_access(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum
     }
     // Builtin routines are executable by PUBLIC; a user routine needs EXECUTE on it.
     if let Some(f) = &user {
-        crate::perm::require_call(&ex.cx, f)?;
+        crate::perm::require_call(ex.cx, f)?;
     }
     // `check_function_bodies` is the session setting, read here as the GUC text.
     let bodies_on = ex.cx.se.guc.get("check_function_bodies").is_none_or(|v| !matches!(v.as_str(), "off" | "false" | "0" | "no"));

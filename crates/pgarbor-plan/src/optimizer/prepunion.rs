@@ -202,6 +202,9 @@ pub(crate) struct SetOpRel {
 }
 
 /// Per-query state passed through `plan_set_operations` and its subroutines.
+type PlanLeafFn<'a> = dyn FnMut(u32, Option<&SetOperationStmt>, f64) -> Result<SetOpSubquery> + 'a;
+type EstimateGroupsFn<'a> = dyn Fn(&SetOpSubquery, f64) -> f64 + 'a;
+
 pub(crate) struct SetOpRoot<'a, 'b> {
     pub st: &'a PlannerState<'b>,
     pub topop: &'a SetOperationStmt,
@@ -215,11 +218,11 @@ pub(crate) struct SetOpRoot<'a, 'b> {
     /// Leaf subqueries indexed by 1-based `rtindex`.
     pub subqueries: Vec<Option<SetOpSubquery>>,
     /// Optional callback invoked when `recurse_set_operations` plans a leaf subquery.
-    pub plan_leaf: Option<&'a mut dyn FnMut(u32, Option<&SetOperationStmt>, f64) -> Result<SetOpSubquery>>,
+    pub plan_leaf: Option<&'a mut PlanLeafFn<'a>>,
     /// Optional callback to insert a datatype coercion when `generate_setop_tlist` sees differing types.
     pub coerce_expr: Option<&'a dyn Fn(BoundExpr, TypeId) -> Result<BoundExpr>>,
     /// Optional callback for `estimate_num_groups` on a leaf subquery's `parse->targetList`.
-    pub estimate_groups: Option<&'a dyn Fn(&SetOpSubquery, f64) -> f64>,
+    pub estimate_groups: Option<&'a EstimateGroupsFn<'a>>,
 }
 
 /// Result of `recurse_set_operations` / `plan_union_children`.
@@ -825,8 +828,8 @@ fn build_setop_child_paths(
         }
     }
 
-    if rel.consider_parallel && !rel.has_lateral_refs {
-        if let Some(partial_subpath) = subroot.partial_paths.first() {
+    if rel.consider_parallel && !rel.has_lateral_refs
+        && let Some(partial_subpath) = subroot.partial_paths.first() {
             add_setop_partial_path(
                 rel,
                 SetOpPath {
@@ -845,7 +848,6 @@ fn build_setop_child_paths(
                 },
             );
         }
-    }
 
     postprocess_setop_rel(root, rel);
 
@@ -1415,8 +1417,8 @@ fn plan_union_children(
     pending.push(&owned_top);
 
     while let Some(set_op) = pending.pop() {
-        if let SetOpTree::Op(op) = set_op {
-            if op.op == top_union.op
+        if let SetOpTree::Op(op) = set_op
+            && op.op == top_union.op
                 && same_union_signature(
                     op.all,
                     top_union.all,
@@ -1431,7 +1433,6 @@ fn plan_union_children(
                 pending.push(&op.larg);
                 continue;
             }
-        }
 
         let parent_op = if top_union.all { None } else { Some(top_union) };
         let child = recurse_set_operations(

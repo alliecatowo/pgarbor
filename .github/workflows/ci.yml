@@ -505,7 +505,7 @@ jobs:
           restore-keys: |
             cargo-lint-v2-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
             cargo-lint-v2-${{ runner.os }}-
-      - name: Lints denied in Cargo.toml
+      - name: Clippy -D warnings (workspace)
         env:
           CARGO_INCREMENTAL: "0"
           MISE_AUTO_INSTALL: "false"
@@ -513,21 +513,7 @@ jobs:
         run: |
           set -euo pipefail
           rm -f /tmp/ci-lint-artifacts.jsonl
-          cargo clippy --locked --workspace --lib --bins --examples --message-format=json-render-diagnostics -- -A warnings \
-            | tee /tmp/ci-lint-artifacts.jsonl >/dev/null
-      - name: Ratcheted clippy -D warnings (14 clean crates)
-        env:
-          CARGO_INCREMENTAL: "0"
-          MISE_AUTO_INSTALL: "false"
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo clippy --locked --no-deps \
-            -p pgarbor-common -p pgarbor-fault -p pgarbor-pgdata -p pgarbor-regress \
-            -p pgarbor-storage -p pgarbor-branches -p pgarbor-core -p pgarbor-repl \
-            -p pgarbor-types -p pgarbor -p pgarbor-wire -p pgarbor-cli \
-            -p pgarbor-ffi -p pgarbor-wasm \
-            --lib --message-format=json-render-diagnostics -- -D warnings \
+          cargo clippy --locked --workspace --lib --bins --examples --message-format=json-render-diagnostics -- -D warnings \
             | tee -a /tmp/ci-lint-artifacts.jsonl >/dev/null
       - name: Check workspace with --no-default-features
         env:

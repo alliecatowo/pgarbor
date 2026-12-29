@@ -393,11 +393,13 @@ fn all_relations(snap: &CatalogSnapshot) -> Vec<&Relation> {
     rels
 }
 
+type PrivRowsFn = fn(&PrivEnv<'_>, Option<&HashSet<Oid>>) -> Result<Vec<Row>>;
+
 /// Runs one privilege view: all grants, or only those touching an enabled role (`role_*` views).
 fn scan_view(
     ctx: &ScanContext<'_>,
     enabled_only: bool,
-    rows_of: fn(&PrivEnv<'_>, Option<&HashSet<Oid>>) -> Result<Vec<Row>>,
+    rows_of: PrivRowsFn,
 ) -> Result<Vec<Row>> {
     let env = PrivEnv::new(ctx)?;
     if enabled_only {

@@ -544,6 +544,9 @@ fn parse_mask_string_array(item: &toml_edit::Item, key: &str, idx: usize) -> Cli
         if s.trim().is_empty() {
             return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not contain blank entries")));
         }
+        if s != s.trim() {
+            return Err(CliError::refused(format!("masking rule #{idx} key '{key}' entries must not have leading or trailing whitespace")));
+        }
         out.push(s.to_string());
     }
     Ok(out)
@@ -568,6 +571,7 @@ pub(crate) fn parse_masking_config_toml(text: &str) -> CliResult<pgarbor_wire::c
         None => Vec::new(),
     };
     let mut registry = pgarbor::MaskRegistry::new();
+    let mut seen_targets = std::collections::HashSet::new();
     let mut needs_salt = false;
     if let Some(rules_item) = doc.get("rules") {
         let rules = rules_item
@@ -580,6 +584,15 @@ pub(crate) fn parse_masking_config_toml(text: &str) -> CliResult<pgarbor_wire::c
                     return Err(CliError::refused(format!("unknown masking rule #{idx} key '{k}'")));
                 }
             }
+            let validate_ident = |key: &str, s: &str| -> CliResult<String> {
+                if s.trim().is_empty() {
+                    return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not be empty")));
+                }
+                if s != s.trim() {
+                    return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not have leading or trailing whitespace")));
+                }
+                Ok(s.to_string())
+            };
             let req_nonempty = |key: &str| -> CliResult<String> {
                 let s = tbl
                     .get(key)
@@ -595,15 +608,17 @@ pub(crate) fn parse_masking_config_toml(text: &str) -> CliResult<pgarbor_wire::c
                     let s = item
                         .as_str()
                         .ok_or_else(|| CliError::refused(format!("masking rule #{idx} key 'schema' must be a string")))?;
-                    if s.trim().is_empty() {
-                        return Err(CliError::refused(format!("masking rule #{idx} key 'schema' must not be empty")));
-                    }
-                    s.to_string()
+                    validate_ident("schema", s)?
                 }
                 None => "public".to_string(),
             };
-            let table = req_nonempty("table")?;
-            let column = req_nonempty("column")?;
+            let table = validate_ident("table", &req_nonempty("table")?)?;
+            let column = validate_ident("column", &req_nonempty("column")?)?;
+            if !seen_targets.insert((schema.clone(), table.clone(), column.clone())) {
+                return Err(CliError::refused(format!(
+                    "duplicate masking rule #{idx} for '{schema}.{table}.{column}'"
+                )));
+            }
             let rule_str = req_nonempty("rule")?;
             let rule = parse_mask_rule(&rule_str)?;
             needs_salt |= rule.is_keyed();
@@ -617,8 +632,9 @@ pub(crate) fn parse_masking_config_toml(text: &str) -> CliResult<pgarbor_wire::c
             registry.register(policy);
         }
     }
-    if needs_salt && salt.is_empty() {
-        return Err(CliError::refused("masking config requires a non-empty 'salt' when any keyed rule is configured"));
+    let salt_blank = std::str::from_utf8(&salt).is_ok_and(|s| s.trim().is_empty());
+    if needs_salt && salt_blank {
+        return Err(CliError::refused("masking config requires a non-empty, non-whitespace 'salt' when any keyed rule is configured"));
     }
     Ok(pgarbor_wire::config::ServerMasking {
         registry: Arc::new(registry),
@@ -1120,6 +1136,14 @@ mod tests {
             "bogus = true\n",
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nunknown = 1\n",
             "[[rules]]\nschema = \"\"\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\n",
+            // Wave 48: B-P2-3 whitespace salt, padded identifiers, and duplicate target rules.
+            "salt = \"   \\t\\n \"\n[[rules]]\ntable = \"u\"\ncolumn = \"ssn\"\nrule = \"salted_hash\"\n",
+            "[[rules]]\nschema = \" public\"\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u \"\ncolumn = \"c\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \" c\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_roles = [\" admin\"]\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_branches = [\"staging \"]\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\n[[rules]]\nschema = \"public\"\ntable = \"u\"\ncolumn = \"c\"\nrule = \"redact\"\n",
         ] {
             assert!(parse_masking_config_toml(bad).is_err(), "expected rejected: {bad}");
         }

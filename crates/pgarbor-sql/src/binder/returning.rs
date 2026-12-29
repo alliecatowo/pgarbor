@@ -120,11 +120,10 @@ fn add_row_version(b: &mut Binder, target_rt: u32, alias: String, which: PseudoR
         // Outer references inside a sub-query column are moved to the row version too.
         let mut expr = std::mem::replace(&mut col.expr, BoundExpr::bool_const(false));
         walk_expr(&mut expr, 0, &mut |e, depth| {
-            if let ExprKind::Column(c) = &mut e.kind {
-                if c.levels_up == depth && c.rt_index == target_rt {
+            if let ExprKind::Column(c) = &mut e.kind
+                && c.levels_up == depth && c.rt_index == target_rt {
                     c.rt_index = rt;
                 }
-            }
             Ok(false)
         })?;
         col.expr = if matches!(expr.kind, ExprKind::Column(_)) {
@@ -148,11 +147,10 @@ fn version_reads(items: &mut [TargetEntry], rts: &[u32]) -> Result<bool> {
     let mut read = false;
     for item in items {
         walk_expr(&mut item.expr, 0, &mut |e, depth| {
-            if let ExprKind::Column(c) = &e.kind {
-                if c.levels_up == depth && c.rt_index != 0 && rts.contains(&c.rt_index) {
+            if let ExprKind::Column(c) = &e.kind
+                && c.levels_up == depth && c.rt_index != 0 && rts.contains(&c.rt_index) {
                     read = true;
                 }
-            }
             Ok(false)
         })?;
     }

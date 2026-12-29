@@ -50,11 +50,10 @@ impl CatalogTxn<'_> {
     pub(crate) fn record_new_storage_horizon(&mut self) -> Result<()> {
         for oid in std::mem::take(&mut self.new_storage) {
             let creator = self.data().versions.created(oid).xmin;
-            if let Some(xid) = self.recent_xmin.filter(|&xid| xid < creator) {
-                if self.data().relations.contains_key(&oid) {
+            if let Some(xid) = self.recent_xmin.filter(|&xid| xid < creator)
+                && self.data().relations.contains_key(&oid) {
                     self.update_stats(oid, |s| (s.frozen_xid, s.freeze_limit) = (xid, xid))?;
                 }
-            }
         }
         Ok(())
     }

@@ -146,14 +146,13 @@ pub fn bind_json_constructor(b: &mut Binder, f: &Function, ec: ExprCtx) -> Resul
     let mut plain;
     let mut f = f;
     let mut output = None;
-    if let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() {
-        if let Some((name, note)) = id.value.split_once(OUTPUT_FORMAT_MARKER) {
+    if let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice()
+        && let Some((name, note)) = id.value.split_once(OUTPUT_FORMAT_MARKER) {
             output = Some(FormatNote::parse(note)?);
             plain = f.clone();
             plain.name = ObjectName::from(vec![sqlparser::ast::Ident::new(name)]);
             f = &plain;
         }
-    }
     let Some((name, unique)) = call_name(f) else {
         return Ok(None);
     };
@@ -210,11 +209,10 @@ fn category(b: &Binder, ty: TypeId) -> u8 {
 /// `JSON()` and `JSON_SERIALIZE` imply (`implied`).
 fn value_expr(b: &mut Binder, arg: BoundExpr, format: Option<FormatNote>, implied: bool, pos: Option<u32>) -> Result<BoundExpr> {
     let is_json = matches!(arg.ty.oid, oids::JSON | oids::JSONB);
-    if let Some(note) = format {
-        if note.encoding.is_some() && arg.ty.oid != oids::BYTEA {
+    if let Some(note) = format
+        && note.encoding.is_some() && arg.ty.oid != oids::BYTEA {
             return Err(mismatch("JSON ENCODING clause is only allowed for bytea input type", note.pos));
         }
-    }
     if is_json || (format.is_none() && !implied) {
         return Ok(arg);
     }

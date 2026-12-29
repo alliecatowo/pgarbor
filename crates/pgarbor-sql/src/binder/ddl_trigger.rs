@@ -77,7 +77,7 @@ fn found(b: &mut Binder, table: &ObjectName) -> Result<Oid> {
     named_relation(b, table, false)?.ok_or_else(|| PgError::internal("trigger relation missing"))
 }
 
-fn relation<'a>(env: &'a CatalogEnv, oid: Oid) -> Result<&'a Relation> {
+fn relation(env: &CatalogEnv, oid: Oid) -> Result<&Relation> {
     env.snapshot().relation(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))
 }
 
@@ -133,7 +133,7 @@ fn relation_for_rename(b: &mut Binder, table: &ObjectName) -> Result<Oid> {
                 }
                 return Ok(oid);
             }
-            rel.kind.clone()
+            rel.kind
         }
         ClassRef::Index(oid) => match b.env.snapshot().index(oid) {
             Some(i) if relation(b.env, i.table)?.kind == RelKind::PartitionedTable => RelKind::PartitionedIndex,
@@ -393,7 +393,7 @@ fn bind_when(b: &mut Binder, rel: &Relation, t: &CreateTrigger, condition: &Expr
 /// PG lets the condition read the system columns of a stored row; only `tableoid` is known here.
 fn check_system_column(c: &ColumnRef) -> Result<()> {
     match ["ctid", "xmin", "cmin", "xmax", "cmax"].iter().find(|n| system_attnum(n) == Some(c.attnum)) {
-        Some(name) => Err(PgError::unimplemented("SQL-28", &format!("system column \"{name}\" in a trigger's WHEN condition"))),
+        Some(name) => Err(PgError::unimplemented("SQL-28", format!("system column \"{name}\" in a trigger's WHEN condition"))),
         None => Ok(()),
     }
 }
@@ -499,7 +499,7 @@ pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid)
     let ast = parse_expr_text(&stored.sql)?;
     let bound = {
         let _names = env.enter_stored(&stored.sql, &stored.depends_on);
-        let _casts = env.enter_stored_casts(&stored);
+        let _casts = env.enter_stored_casts(stored);
         b.in_stored_text(|b| with_transition_scope(b, rel, None, |b| bind_expr(b, &ast, when_context())))?
     };
     let width = rel.columns.len();

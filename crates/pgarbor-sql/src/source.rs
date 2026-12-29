@@ -43,7 +43,7 @@ impl SourceMap {
         let mut marks = Vec::with_capacity(text.len() / MARK + 1);
         let mut chars = 0usize;
         for (byte, ch) in text.char_indices() {
-            if chars % MARK == 0 {
+            if chars.is_multiple_of(MARK) {
                 marks.push(byte);
             }
             chars += 1;

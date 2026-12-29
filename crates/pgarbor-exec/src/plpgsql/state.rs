@@ -368,8 +368,8 @@ impl Interp {
                 if old_oid == in_oid && old_natts == in_natts && old_ver == in_ver && var_base == old_oid
         );
         let _ = from_base;
-        if of_row && same_as_retained {
-            if let Datum::Record(r) = &value {
+        if of_row && same_as_retained
+            && let Datum::Record(r) = &value {
                 let io = cx.se.io_ctx();
                 if matches!(
                     pgarbor_types::record_version::readable(io.env, io.config.composite_mismatch, from.oid, r),
@@ -383,10 +383,9 @@ impl Interp {
                     return Ok(());
                 }
             }
-        }
         let mut value = crate::record_check::readable(cx, from.oid, value)?;
-        if let (Some((old_oid, old_natts, old_ver)), Some((in_oid, _, in_ver))) = (var.retained, in_stamp) {
-            if old_oid == in_oid
+        if let (Some((old_oid, old_natts, old_ver)), Some((in_oid, _, in_ver))) = (var.retained, in_stamp)
+            && old_oid == in_oid
                 && in_ver > old_ver
                 && cx.se.env.row_version(old_oid, old_natts).is_some_and(|now| now.version > old_ver)
             {
@@ -403,7 +402,6 @@ impl Interp {
                     _ => return Err(err),
                 }
             }
-        }
         let layout = RowLayout::of_value(cx, &value);
         // Record and row variables hold the live attributes of a composite type only.
         if var.is_record() || var.rec_fields.is_some() {
@@ -606,7 +604,7 @@ impl Interp {
                 is_slice = true;
                 let lo = if lo.trim().is_empty() { None } else { Some(self.eval_int(cx, lo)?) };
                 let hi = if hi.trim().is_empty() { None } else { Some(self.eval_int(cx, hi)?) };
-                subs.push((lo, hi.map(|h| h), true));
+                subs.push((lo, hi, true));
             } else {
                 let i = self.eval_int(cx, &s.text)?;
                 subs.push((Some(i), None, false));
@@ -769,11 +767,10 @@ pub fn resolve_parts(scopes: &[Scope], vars: &[Var], parts: &[String]) -> Option
     match parts {
         [a] => lookup_in(scopes, a).map(VarRef::Var),
         [a, b] => {
-            if let Some(s) = lookup_label(scopes, a) {
-                if let Some(i) = in_scope(s, b) {
+            if let Some(s) = lookup_label(scopes, a)
+                && let Some(i) = in_scope(s, b) {
                     return Some(VarRef::Var(i));
                 }
-            }
             let i = lookup_in(scopes, a)?;
             if vars.get(i).is_some_and(is_composite_var) {
                 return Some(VarRef::Field(i, b.clone()));

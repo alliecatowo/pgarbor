@@ -146,11 +146,10 @@ fn pull_up_subqueries_filtered(
     if let Some(out) = &out {
         let reads = |e: &BoundExpr| e.any(&mut |x| matches!(x.kind, ExprKind::Column(_)));
         for &i in &sel.group_by.exprs {
-            if let (Some(before), Some(after)) = (sel.target_list.get(i), out.target_list.get(i)) {
-                if reads(&before.expr) && !reads(&after.expr) {
+            if let (Some(before), Some(after)) = (sel.target_list.get(i), out.target_list.get(i))
+                && reads(&before.expr) && !reads(&after.expr) {
                     st.pulled_grouping_keys.push(after.expr.clone());
                 }
-            }
         }
     }
     Ok(out)
@@ -329,13 +328,15 @@ fn seen(nulled: bool) -> Seen {
     if nulled { Seen::Nulled } else { Seen::Plain }
 }
 
+type RefCallback<'f> = dyn FnMut(&mut BoundExpr, u32, Seen) -> Result<bool> + 'f;
+
 /// The references to one entry in a query.
 struct References<'f> {
     rt: u32,
     /// What is called for each, with the number of query levels around it.
-    f: &'f mut dyn FnMut(&mut BoundExpr, u32, Seen) -> Result<bool>,
+    f: &'f mut RefCallback<'f>,
     /// Optional callback for an implicit `Cast` wrapping a direct column reference to `self.rt`.
-    cast_f: Option<&'f mut dyn FnMut(&mut BoundExpr, u32, Seen) -> Result<bool>>,
+    cast_f: Option<&'f mut RefCallback<'f>>,
 }
 
 impl References<'_> {
@@ -875,11 +876,10 @@ fn lift_join_whole_rows(sel: &mut BoundSelect) -> Result<bool> {
         if depth > 0 {
             let mut has_local = false;
             let _ = walk_expr(&mut row_expr, 0, &mut |x, d| {
-                if let ExprKind::Column(c) = &x.kind {
-                    if c.levels_up >= d && c.levels_up < d + depth {
+                if let ExprKind::Column(c) = &x.kind
+                    && c.levels_up >= d && c.levels_up < d + depth {
                         has_local = true;
                     }
-                }
                 Ok(false)
             });
             if has_local {

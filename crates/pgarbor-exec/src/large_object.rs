@@ -737,7 +737,7 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
                 d.offset += out.len() as u64;
                 Ok(())
             })?;
-            Ok(Datum::Bytea(out.into()))
+            Ok(Datum::Bytea(out))
         }
         "lowrite" => {
             let fd = int4(args, 0)?;
@@ -794,7 +794,7 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
                 .filter(|o| *o <= MAX_SIZE)
                 .ok_or_else(|| invalid_parameter(format!("invalid large object seek target: {offset}")))?;
             let len = len.unwrap_or(u64::MAX);
-            Ok(Datum::Bytea(read(ex, oid, Source::Statement, meta.size, offset, len)?.into()))
+            Ok(Datum::Bytea(read(ex, oid, Source::Statement, meta.size, offset, len)?))
         }
         "lo_put" => {
             let oid = oid_arg(args, 0)?;
@@ -885,7 +885,7 @@ pub(crate) fn catalog_rows(
         seen.txn.check_interrupts()?;
         for (page, data) in lo::pages(seen, oid, 0, u64::MAX - 1)? {
             let page = i32::try_from(page).map_err(|_| PgError::corruption("large object page number"))?;
-            out.push(vec![Datum::Oid(oid), Datum::Int4(page), Datum::Bytea(data.into())]);
+            out.push(vec![Datum::Oid(oid), Datum::Int4(page), Datum::Bytea(data)]);
         }
     }
     Ok(Some(out))

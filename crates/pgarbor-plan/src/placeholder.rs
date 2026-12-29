@@ -154,11 +154,10 @@ fn preprocess_subquery_phvs(
         phvs: &[(u32, i16, BoundExpr)],
     ) -> Result<()> {
         if let ExprKind::Column(c) = &e.kind {
-            if c.levels_up == depth {
-                if let Some((_, _, raw)) = phvs.iter().find(|(rt, att, _)| *rt == c.rt_index && *att == c.attnum) {
+            if c.levels_up == depth
+                && let Some((_, _, raw)) = phvs.iter().find(|(rt, att, _)| *rt == c.rt_index && *att == c.attnum) {
                     let _ = crate::subplan::process_sublinks(st, raw.clone())?;
                 }
-            }
             return Ok(());
         }
         if let ExprKind::SubLink(sl) = &e.kind {

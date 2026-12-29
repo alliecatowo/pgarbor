@@ -312,15 +312,14 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let mut targets = Vec::new();
         for n in names {
-            if let Some(s) = &n.schema {
-                if env.explicit_namespace(s).is_none() {
+            if let Some(s) = &n.schema
+                && env.explicit_namespace(s).is_none() {
                     if if_exists {
                         self.notice(PgError::notice(format!("schema \"{s}\" does not exist, skipping")));
                         continue;
                     }
                     return Err(errors::schema_does_not_exist(s));
                 }
-            }
             let found = match class {
                 ObjClass::Conversion => env.lookup_conversion(n.schema.as_deref(), &n.name)?,
                 _ => match env.collation_oid(n.schema.as_deref(), &n.name) {
@@ -779,7 +778,7 @@ impl<'a> CatalogTxn<'a> {
             .collect();
         for mut extension in extensions {
             let listed = extension.auto_dependents.iter_mut().chain(&mut extension.members);
-            listed.filter(|m| *m == old).for_each(|m| *m = new.clone());
+            listed.filter(|m| *m == old).for_each(|m| *m = *new);
             self.put_ext(ExtObject::Extension(extension))?;
         }
         Ok(())

@@ -231,11 +231,10 @@ fn inline(
 fn arguments_fit(ctx: &PlanContext, body: &BoundExpr, args: &[BoundExpr]) -> bool {
     let mut uses = vec![0usize; args.len()];
     body.walk(&mut |e| {
-        if let ExprKind::Param(n) = &e.kind {
-            if let Some(count) = (*n as usize).checked_sub(1).and_then(|i| uses.get_mut(i)) {
+        if let ExprKind::Param(n) = &e.kind
+            && let Some(count) = (*n as usize).checked_sub(1).and_then(|i| uses.get_mut(i)) {
                 *count += 1;
             }
-        }
         true
     });
     let has = |arg: &BoundExpr, wanted: fn(&ExprKind) -> bool| arg.any(&mut |e: &BoundExpr| wanted(&e.kind));

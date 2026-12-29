@@ -22,6 +22,7 @@
 //! - `CREATE INDEX i1 ON zz_cat.t USING btree (((a + 1)))` (expression keys that are not plain function
 //!   calls get an extra pair of parentheses), `... (lower(b))`, `... (a DESC NULLS LAST, b)`,
 //!   `... (a) INCLUDE (a)`.
+//!
 //! Key rendering: plain column -> quoted CURRENT column name (looked up by attnum, so a renamed
 //! column prints its new name even though `IndexKey::name` keeps the old one); expression -> the
 //! stored text; then ` <opclass>` only when the opclass is not the default for the type, then
@@ -472,7 +473,7 @@ fn build_indexdef(
     let nkey = idx.n_key_columns as usize;
     let mut buf = String::new();
 
-    if let Some(_) = exclusion_ops {
+    if exclusion_ops.is_some() {
         buf.push_str("EXCLUDE USING ");
         buf.push_str(&quote_identifier(&index_am_name(env, idx)?)?);
         buf.push_str(" (");
@@ -958,12 +959,11 @@ fn print_function_arguments(
             buf.push(' ');
         }
         buf.push_str(&display_name(env, a.ty));
-        if print_defaults && isinput {
-            if let Some(d) = &a.default {
+        if print_defaults && isinput
+            && let Some(d) = &a.default {
                 buf.push_str(" DEFAULT ");
                 buf.push_str(d);
             }
-        }
         printed += 1;
     }
     Ok(printed)
@@ -1280,11 +1280,10 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
         (Some(b), true) => buf.push_str(&routine_body(env, f, b)?),
         _ => {
             buf.push_str("AS ");
-            if f.language == builtin::LANG_C {
-                if let Some(module) = f.probin.clone().or_else(|| crate::ddl::contrib::module_of(&f.body)) {
+            if f.language == builtin::LANG_C
+                && let Some(module) = f.probin.clone().or_else(|| crate::ddl::contrib::module_of(&f.body)) {
                     buf.push_str(&format!("'{}', ", module.replace('\'', "''")));
                 }
-            }
             let mut dq = String::from(if isfunction { "$function" } else { "$procedure" });
             while f.body.contains(dq.as_str()) {
                 dq.push('x');

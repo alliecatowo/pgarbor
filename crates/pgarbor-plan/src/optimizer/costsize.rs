@@ -214,15 +214,14 @@ impl PlannerInfo {
         let computed = &self.p.computed;
         let mut changed = false;
         let out = expr.clone().transform(&mut |e: BoundExpr| {
-            if let ExprKind::Column(c) = &e.kind {
-                if c.levels_up == 0 {
+            if let ExprKind::Column(c) = &e.kind
+                && c.levels_up == 0 {
                     let entry = super::relids::NullSets::entry(c.rt_index);
                     if let Some(comp) = computed.iter().find(|comp| comp.entry == entry && comp.attnum == c.attnum) {
                         changed = true;
                         return self.p.plain(&comp.expr);
                     }
                 }
-            }
             Ok(e)
         })?;
         if changed { self.unwrap_computed_depth(&out, depth + 1) } else { Ok(out) }
@@ -558,9 +557,9 @@ fn ranges_disjoint(left: &join_size::Values<'_>, right: &join_size::Values<'_>) 
         let enable_material = st.ctx.options.enable_material;
         merge.materialize_inner = if merge.skip_mark_restore {
             false
-        } else if enable_material && mat_inner_cost < bare_inner_cost {
-            true
-        } else if merge.innersortkeys.is_empty() && (!inner_path.supports_mark_restore() || is_subquery_scan(inner_path)) {
+        } else if (enable_material && mat_inner_cost < bare_inner_cost)
+            || (merge.innersortkeys.is_empty() && (!inner_path.supports_mark_restore() || is_subquery_scan(inner_path)))
+        {
             true
         } else {
             enable_material && !merge.innersortkeys.is_empty() && relation_byte_size(inner_path_rows, inner_path.width) > st.ctx.options.work_mem
@@ -776,7 +775,7 @@ pub(crate) fn compute_parallel_worker(st: &PlannerState, rel: &RelOptInfo, heap_
         return workers.min(max_workers);
     }
     // A member of an append relation is worth a worker however small it is.
-    if rel.reloptkind == super::pathnodes::RelOptKind::BaseRel
+    if rel.reloptkind == super::pathnodes::RelOptKind::Base
         && (heap_pages.is_some_and(|pages| pages < p.min_table_scan_pages) || index_pages.is_some_and(|pages| pages < p.min_index_scan_pages))
     {
         return 0;
@@ -1336,8 +1335,8 @@ mod tests {
             view: None,
         };
         let mut root = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
-        let inner_rel = root.add_rel(RelOptInfo::new(super::super::pathnodes::RelOptKind::BaseRel, Relids::one(1), 60.0, 4.0));
-        let outer_rel = root.add_rel(RelOptInfo::new(super::super::pathnodes::RelOptKind::BaseRel, Relids::one(2), 180.0, 4.0));
+        let inner_rel = root.add_rel(RelOptInfo::new(super::super::pathnodes::RelOptKind::Base, Relids::one(1), 60.0, 4.0));
+        let outer_rel = root.add_rel(RelOptInfo::new(super::super::pathnodes::RelOptKind::Base, Relids::one(2), 180.0, 4.0));
         let inner_path = Path { rows: 60.0, ..root.blank_path(inner_rel, PathNode::Dummy) };
         let outer_path = Path { rows: 180.0, ..root.blank_path(outer_rel, PathNode::Dummy) };
         let (bucketsize, _) = root.hash_bucket_stats(&st, &[0], &outer_path, &inner_path, 1024.0)?;

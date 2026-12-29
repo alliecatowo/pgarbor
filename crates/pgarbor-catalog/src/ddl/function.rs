@@ -380,7 +380,7 @@ impl<'a> CatalogTxn<'a> {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "COST must be positive"));
         };
         let rows_given = f.rows != 0.0;
-        if rows_given && !(f.rows > 0.0) {
+        if rows_given && (f.rows.is_nan() || f.rows <= 0.0) {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "ROWS must be positive"));
         }
         if rows_given && !retset {
@@ -485,11 +485,10 @@ impl<'a> CatalogTxn<'a> {
                     let old_base = old_in.len().saturating_sub(old_defaults);
                     let new_base = new_in.len().saturating_sub(old_defaults);
                     for k in 0..old_defaults {
-                        if let (Some(o), Some(n)) = (old_in.get(old_base + k), new_in.get(new_base + k)) {
-                            if o.type_oid != n.type_oid {
+                        if let (Some(o), Some(n)) = (old_in.get(old_base + k), new_in.get(new_base + k))
+                            && o.type_oid != n.type_oid {
                                 return Err(hint_err("cannot change data type of existing parameter default value", None));
                             }
-                        }
                     }
                 }
                 // OID, owner and ACL are kept; everything else is replaced.
@@ -532,13 +531,13 @@ impl<'a> CatalogTxn<'a> {
         })?;
         let mut f = old;
         if let Some(c) = changes.cost {
-            if !(c > 0.0) {
+            if c.is_nan() || c <= 0.0 {
                 return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "COST must be positive"));
             }
             f.cost = c;
         }
         if let Some(r) = changes.rows {
-            if !(r > 0.0) {
+            if r.is_nan() || r <= 0.0 {
                 return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "ROWS must be positive"));
             }
             if !f.retset {

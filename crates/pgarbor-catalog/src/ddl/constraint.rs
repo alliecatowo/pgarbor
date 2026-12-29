@@ -1584,8 +1584,8 @@ impl<'a> CatalogTxn<'a> {
             }
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
-        if con.kind == ConstraintKind::NotNull {
-            if let Some(&attnum) = con.columns.first() {
+        if con.kind == ConstraintKind::NotNull
+            && let Some(&attnum) = con.columns.first() {
                 let col_name = rel.column(attnum).map(|c| c.name.clone()).unwrap_or_default();
                 let in_pk = self
                     .data
@@ -1614,7 +1614,6 @@ impl<'a> CatalogTxn<'a> {
                     ));
                 }
             }
-        }
 
         if con.kind == ConstraintKind::ForeignKey && con.parent != 0 {
             return Err(PgError::new(
@@ -1809,11 +1808,10 @@ impl<'a> CatalogTxn<'a> {
                 format!("not-null constraint \"{name}\" on partitioned table \"{}\" cannot be NO INHERIT", rel.name),
             ));
         }
-        if let Some(inherit) = inherit {
-            if inherit == con.no_inherit {
+        if let Some(inherit) = inherit
+            && inherit == con.no_inherit {
                 self.set_not_null_inheritability(&rel, &con, inherit)?;
             }
-        }
         if con.parent != 0 {
             return Err(PgError::new(
                 SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -1836,14 +1834,13 @@ impl<'a> CatalogTxn<'a> {
         let mut new_enforced = con.enforced;
         let mut new_validated = con.validated;
         let mut queue_validation = false;
-        if let Some(e) = enforced {
-            if e != con.enforced {
+        if let Some(e) = enforced
+            && e != con.enforced {
                 // PG: NOT ENFORCED constraints are always marked invalid; enabling validates at once.
                 new_enforced = e;
                 new_validated = e;
                 queue_validation = e;
             }
-        }
 
         let changed = new_deferrable != con.deferrable
             || new_deferred != con.initially_deferred

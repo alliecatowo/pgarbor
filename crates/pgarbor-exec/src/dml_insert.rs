@@ -136,17 +136,20 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
     }
     // Defaults are evaluated over no input row; they overwrite supplied values for OVERRIDING USER
     // VALUE columns. Deferred domain checks of supplied values run between them, in attnum order.
+    // C-P2-5: DEFAULT / CHECK evaluations are internal integrity logic and must run unmasked.
     if spec.supplied_checks.is_empty() {
         for (attnum, expr) in spec.defaults.iter() {
             let slot = slot_index(td, *attnum)?;
-            let value = if let Some((seq_oid, identity, target_ty)) = match_nextval_default(expr) {
-                match eval_nextval_default(ex, seq_oid, identity, target_ty)? {
-                    Some(v) => v,
-                    None => eval::eval(ex, expr, &[])?,
+            let value = crate::spi::without_masking_exec(ex, |ex| {
+                if let Some((seq_oid, identity, target_ty)) = match_nextval_default(expr) {
+                    match eval_nextval_default(ex, seq_oid, identity, target_ty)? {
+                        Some(v) => Ok(v),
+                        None => eval::eval(ex, expr, &[]),
+                    }
+                } else {
+                    eval::eval(ex, expr, &[])
                 }
-            } else {
-                eval::eval(ex, expr, &[])?
-            };
+            })?;
             row[slot] = value;
         }
     } else {
@@ -154,22 +157,24 @@ pub fn assemble_row(ex: &mut Executor, td: &TableDesc, spec: &InsertSpec, input:
         for (attnum, expr) in spec.defaults.iter() {
             while let Some((checked, check)) = checks.next_if(|(c, _)| c < attnum) {
                 let slot = slot_index(td, *checked)?;
-                row[slot] = eval::eval(ex, check, &row)?;
+                row[slot] = crate::spi::without_masking_exec(ex, |ex| eval::eval(ex, check, &row))?;
             }
             let slot = slot_index(td, *attnum)?;
-            let value = if let Some((seq_oid, identity, target_ty)) = match_nextval_default(expr) {
-                match eval_nextval_default(ex, seq_oid, identity, target_ty)? {
-                    Some(v) => v,
-                    None => eval::eval(ex, expr, &[])?,
+            let value = crate::spi::without_masking_exec(ex, |ex| {
+                if let Some((seq_oid, identity, target_ty)) = match_nextval_default(expr) {
+                    match eval_nextval_default(ex, seq_oid, identity, target_ty)? {
+                        Some(v) => Ok(v),
+                        None => eval::eval(ex, expr, &[]),
+                    }
+                } else {
+                    eval::eval(ex, expr, &[])
                 }
-            } else {
-                eval::eval(ex, expr, &[])?
-            };
+            })?;
             row[slot] = value;
         }
         for (checked, check) in checks {
             let slot = slot_index(td, *checked)?;
-            row[slot] = eval::eval(ex, check, &row)?;
+            row[slot] = crate::spi::without_masking_exec(ex, |ex| eval::eval(ex, check, &row))?;
         }
     }
     // Dropped slots are always NULL.
@@ -222,7 +227,7 @@ pub(crate) fn check_new_row(ex: &mut Executor, td: &TableDesc, row: &[Datum], rl
         // Callers route first: the partition's triggers may skip the row.
         return Err(PgError::internal(format!("row for partitioned table \"{}\" was not routed", td.name)));
     }
-    constraints::enforce(ex, td, row, rls)?;
+    crate::spi::without_masking_exec(ex, |ex| constraints::enforce(ex, td, row, rls))?;
     crate::partition::check_direct_insert(ex, td, row)
 }
 
@@ -507,6 +512,8 @@ fn build_plain_cols(
     Some(plan)
 }
 
+type EncodedPlainRows = (Vec<u32>, Vec<u32>, Vec<u8>);
+
 #[inline]
 fn estimate_plain_row_bytes(
     plan: &[PlainCol],
@@ -584,7 +591,7 @@ fn try_encode_int4_text_vals(
     row_hdr: &[u8],
     hdr_no_null: usize,
     hdr_with_null: usize,
-) -> Result<Option<(Vec<u32>, Vec<u32>, Vec<u8>)>> {
+) -> Result<Option<EncodedPlainRows>> {
     if row_hdr.len() > 30 {
         return Ok(None);
     }
@@ -605,11 +612,10 @@ fn try_encode_int4_text_vals(
             }
             i += step;
         }
-        if let Some(last) = input_rows.last().and_then(|r| r.get(1)) {
-            if let Datum::Text(s) = last {
+        if let Some(last) = input_rows.last().and_then(|r| r.get(1))
+            && let Datum::Text(s) = last {
                 max_text = max_text.max(s.len());
             }
-        }
     }
     let est_row_bytes = (prefix_len + 7 + max_text + 1).max(16);
     let mut sizes = Vec::with_capacity(n);
@@ -695,7 +701,7 @@ fn try_encode_plain_vals(
     input_rows: &[Vec<Datum>],
     row_hdr: &[u8],
     expected_input_len: usize,
-) -> Result<Option<(Vec<u32>, Vec<u32>, Vec<u8>)>> {
+) -> Result<Option<EncodedPlainRows>> {
     let Some(plan) = build_plain_cols(td, sources, defaults, seq_batches) else {
         return Ok(None);
     };
@@ -1626,11 +1632,10 @@ pub(crate) fn insert_rows_bulk(
         let mut all_in_place = true;
         let mut prev_rowid: Option<u64> = None;
         for &(rowid, slot, moved) in &new.rows {
-            if let Some(prev) = prev_rowid {
-                if rowid <= prev {
+            if let Some(prev) = prev_rowid
+                && rowid <= prev {
                     all_ascending_rowids = false;
                 }
-            }
             prev_rowid = Some(rowid);
             if moved || slot != rowid {
                 all_in_place = false;
@@ -2005,7 +2010,7 @@ fn assemble_rows_with_seqs(
     for (i, input) in input_rows.into_iter().enumerate() {
         let mut row = Vec::with_capacity(ncols);
         row.resize(ncols, Datum::Null);
-        for (&slot, v) in col_slots.iter().zip(input.into_iter()) {
+        for (&slot, v) in col_slots.iter().zip(input) {
             row[slot] = v;
         }
         for &(slot, v) in &const_defaults {

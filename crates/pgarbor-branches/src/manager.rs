@@ -254,6 +254,12 @@ impl BranchManager {
             }
             DiffBase::Snapshot(label) => {
                 let snap = rec.snapshot(label).ok_or_else(|| error::snapshot_not_found(&rec.name, label))?;
+                if !rec.extra_databases.is_empty() {
+                    return Err(PgError::unimplemented(
+                        "BR-06",
+                        "comparing branches with several databases against a snapshot",
+                    ));
+                }
                 (snap.created_seq, snap.root, Vec::new())
             }
         };
@@ -1082,5 +1088,31 @@ mod tests {
         assert_eq!(directory::list_history(&mgr.snapshot().directory(), &feat2.id).unwrap().len(), 1);
         mgr.purge_deleted(&PurgeFilter::Id(feat2.id)).unwrap();
         assert!(directory::list_history(&mgr.snapshot().directory(), &feat2.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn diff_roots_all_rejects_snapshot_with_extra_databases() {
+        use crate::record::DatabaseRoot;
+        let vfs: Arc<dyn Vfs> = Arc::new(MemVfs::new());
+        let c = Container::create_with(vfs, Path::new("/diff_all.pga"), &pgarbor_storage::CreateOptions::default()).unwrap();
+        let mgr = BranchManager::open(c).unwrap();
+        let mut main = mgr.get(&BranchRef::name("main")).unwrap();
+        main.extra_databases.push(DatabaseRoot { db_oid: 16400, root: PageId(101) });
+        let mut txn = mgr.container().begin_write().unwrap();
+        let mut bkey = vec![b'B'];
+        bkey.extend_from_slice(main.id.as_bytes());
+        let dir_root = txn.put(mgr.snapshot().directory_root(), &bkey, &main.encode().unwrap()).unwrap().root;
+        txn.set_directory_root(dir_root);
+        txn.commit().unwrap();
+
+        mgr.create_snapshot(&BranchRef::name("main"), "s1").unwrap();
+        let err = match mgr
+            .diff_roots_all(&BranchRef::name("main"), &DiffBase::Snapshot("s1".into()))
+        {
+            Ok(_) => panic!("expected BR-06 for multi-db snapshot diff_roots_all"),
+            Err(e) => e,
+        };
+        assert_eq!(err.sqlstate.code(), "0A000");
+        assert!(err.detail.as_deref().unwrap_or("").contains("BR-06"));
     }
 }

@@ -374,11 +374,10 @@ impl Interp {
             }
             PlStmtKind::Foreach { label, targets, slice, array, body } => self.exec_foreach(cx, label, targets, *slice, array, body),
             PlStmtKind::Exit { is_continue, label, cond } => {
-                if let Some(c) = cond {
-                    if !self.eval_cond(cx, c)? {
+                if let Some(c) = cond
+                    && !self.eval_cond(cx, c)? {
                         return Ok(Flow::Normal);
                     }
-                }
                 Ok(if *is_continue { Flow::Continue(label.clone()) } else { Flow::Exit(label.clone()) })
             }
             PlStmtKind::Return { expr } => self.exec_return(cx, expr.as_ref()),
@@ -644,8 +643,8 @@ impl Interp {
         }
         let elem = TypeId::of(arr.elem);
         // Target type checks (PG: slice needs an array variable, no slice needs a non-array one).
-        if targets.len() == 1 {
-            if let Some(VarRef::Var(i)) = self.resolve(&targets[0].name) {
+        if targets.len() == 1
+            && let Some(VarRef::Var(i)) = self.resolve(&targets[0].name) {
                 let vt = self.vars.borrow()[i].ty;
                 let is_arr = pgarbor_types::registry::element_type_of(&cx.se.env, pgarbor_types::registry::base_type(&cx.se.env, vt.oid)).is_some_and(|e| e != 0);
                 if slice > 0 && !is_arr {
@@ -655,7 +654,6 @@ impl Interp {
                     return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "FOREACH loop variable must not be of an array type"));
                 }
             }
-        }
         self.flush_notices(cx);
         let items: Vec<(Datum, TypeId)> = if slice == 0 {
             arr.items.iter().map(|d| (d.clone(), elem)).collect()
@@ -836,11 +834,10 @@ impl Interp {
             }
             // PG `exec_move_row`: a scalar target takes the first column, which strict_multi_assignment
             // reports when the query has more than one.
-            if types.len() > 1 {
-                if let Some(sev) = extra_check(cx, "strict_multi_assignment") {
+            if types.len() > 1
+                && let Some(sev) = extra_check(cx, "strict_multi_assignment") {
                     raise_strict_multi(cx, sev)?;
                 }
-            }
             let v = row.into_iter().next().unwrap_or(Datum::Null);
             let ty = types.first().copied().unwrap_or(TypeId::UNKNOWN);
             return self.assign_target(cx, t, v, ty);
@@ -850,27 +847,25 @@ impl Interp {
         let strict_multi = extra_check(cx, "strict_multi_assignment");
         let mut it = row.into_iter();
         for (k, t) in targets.iter().enumerate() {
-            if k >= types.len() {
-                if let Some(sev) = strict_multi {
+            if k >= types.len()
+                && let Some(sev) = strict_multi {
                     raise_strict_multi(cx, sev)?;
                 }
-            }
             let v = it.next().unwrap_or(Datum::Null);
             let ty = types.get(k).copied().unwrap_or(TypeId::UNKNOWN);
             self.assign_target(cx, t, v, ty)?;
         }
-        if let Some(sev) = strict_multi {
-            if targets.len() < types.len() {
+        if let Some(sev) = strict_multi
+            && targets.len() < types.len() {
                 raise_strict_multi(cx, sev)?;
             }
-        }
         Ok(())
     }
 
     /// Set INTO targets to NULLs (no row).
     pub(super) fn assign_nulls(&mut self, cx: &mut ExecContext, targets: &[PlTarget], types: &[TypeId], names: &[String]) -> Result<()> {
-        if targets.len() == 1 {
-            if let Some(VarRef::Var(i)) = self.resolve(&targets[0].name) {
+        if targets.len() == 1
+            && let Some(VarRef::Var(i)) = self.resolve(&targets[0].name) {
                 let is_rec = self.vars.borrow()[i].is_record();
                 if is_rec {
                     // A record takes the result's column structure even when no row came back,
@@ -891,7 +886,6 @@ impl Interp {
                     return Ok(());
                 }
             }
-        }
         for t in targets {
             self.assign_target(cx, t, Datum::Null, TypeId::UNKNOWN)?;
         }
@@ -960,11 +954,10 @@ impl Interp {
         // A nested DO may control transactions when this frame may.
         cx.stmt.nonatomic = first_word == "do" && !self.atomic;
         let r = self.run_sql(cx, &sql.text, sql.offset, &|stmt| {
-            if let BoundStatement::Copy(c) = stmt {
-                if matches!(c.endpoint, pgarbor_sql::ir::CopyEndpoint::Stdin | pgarbor_sql::ir::CopyEndpoint::Stdout) {
+            if let BoundStatement::Copy(c) = stmt
+                && matches!(c.endpoint, pgarbor_sql::ir::CopyEndpoint::Stdin | pgarbor_sql::ir::CopyEndpoint::Stdout) {
                     return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot COPY to/from client in PL/pgSQL"));
                 }
-            }
             Ok(())
         })?;
         let is_dml = matches!(first_word, "insert" | "update" | "delete" | "merge");
@@ -1115,13 +1108,11 @@ impl Interp {
         // so an outdated datum fails in the caller rather than under "while casting return value".
         // `RETURN NEXT` (`pl_exec.c:exec_stmt_return_next`) deconstructs the datum into the tuplestore immediately,
         // so version mismatches raise 22P07 at the `RETURN NEXT` statement.
-        if !check_version && t.oid == rt.oid && rt.oid == base && plfunc::composite_fields(cx, base).is_some() {
-            if let Datum::Record(r) = &v {
-                if r.stamp().is_some_and(|s| s.type_oid() == base) {
+        if !check_version && t.oid == rt.oid && rt.oid == base && plfunc::composite_fields(cx, base).is_some()
+            && let Datum::Record(r) = &v
+                && r.stamp().is_some_and(|s| s.type_oid() == base) {
                     return Ok(v);
                 }
-            }
-        }
         let v = crate::record_check::readable(cx, t.oid, v)?;
         if let Some(fields) = plfunc::composite_fields(cx, base) {
             let row = match crate::record_check::live_values(cx, t.oid, v) {

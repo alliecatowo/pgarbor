@@ -850,7 +850,7 @@ impl<'a> Builder<'a> {
                     extra: Vec::new(),
                     rel: "InitPlan",
                     heading: Some(heading),
-                    cost: Some(crate::initplans::cte_estimate(&cte.body)).filter(|_| first.cost.is_some()),
+                    cost: first.cost.is_some().then(|| crate::initplans::cte_estimate(&cte.body)),
                     actual: actual.map(NodeActual::per_loop),
                     aware: false,
                     disabled: false,
@@ -1114,8 +1114,8 @@ impl<'a> Builder<'a> {
         };
         let aware = self.aware.contains(&std::ptr::from_ref(node));
         let label = if aware && !label.is_empty() { format!("Parallel {label}") } else { label };
-        if let NodeKind::Gather(g) = &node.kind {
-            if !g.single_copy {
+        if let NodeKind::Gather(g) = &node.kind
+            && !g.single_copy {
                 parallel_aware(&g.input, &mut self.aware);
                 if !g.append_aware {
                     let mut appends = Vec::new();
@@ -1128,7 +1128,6 @@ impl<'a> Builder<'a> {
                     self.aware.retain(|found| !std::ptr::eq(*found, *scan));
                 }
             }
-        }
         let actual = match (own, above) {
             (Some(own), Some(hidden)) => Some(hidden.over(own)),
             (own, _) => own,
@@ -1262,11 +1261,10 @@ impl<'a> Builder<'a> {
         let mut props = with_removed_by_filter(&node.props, actual, text);
         props.retain(|p| p.key != HASH_OUTPUT && p.key != HAS_GROUPING_PROP && p.key != ATTACH_CTES_PROP);
         props.retain(|p| self.opts.costs || p.key != "Foreign File Size");
-        if let NodeKind::Append(a) = &node.kind {
-            if a.removed > 0 {
+        if let NodeKind::Append(a) = &node.kind
+            && a.removed > 0 {
                 props.push(int_prop("Subplans Removed", a.removed as u64));
             }
-        }
         if let Some(launched) = actual.and_then(|a| a.scan.workers_launched) {
             let at = props.iter().position(|p| p.key == "Workers Planned").map_or(props.len(), |i| i + 1);
             props.insert(at, int_prop("Workers Launched", launched));
@@ -1666,14 +1664,13 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
                 for (_, e) in ins.defaults.iter().chain(ins.generated.iter()) {
                     v.push(e);
                 }
-                if let Some(cs) = &ins.on_conflict {
-                    if let crate::plan::ConflictPlanAction::DoUpdate { assignments, where_ } = &cs.action {
+                if let Some(cs) = &ins.on_conflict
+                    && let crate::plan::ConflictPlanAction::DoUpdate { assignments, where_ } = &cs.action {
                         for (_, e) in assignments {
                             v.push(e);
                         }
                         v.extend(where_.iter());
                     }
-                }
             }
             if let Some(upd) = &n.update {
                 for (_, e) in upd.assignments.iter().chain(upd.generated.iter()) {
@@ -1796,11 +1793,10 @@ fn owned_subplan_ids(node: &PlanNode) -> Vec<u32> {
         });
     }
     // The init plans whose values say which partitions an `Append` reads are shown with it, not with its first child.
-    if let NodeKind::Append(append) = &node.kind {
-        if let Some(prune) = &append.prune {
+    if let NodeKind::Append(append) = &node.kind
+        && let Some(prune) = &append.prune {
             prune.init_plans(&mut ids);
         }
-    }
     if matches!(&node.kind, NodeKind::ModifyTable(m) if m.merge.is_some()) {
         // Preserve `node_exprs` order for MERGE actions (`action->qual` before `action->targetList`,
         // matching PG `ExecInitMerge`).
@@ -1833,14 +1829,13 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
         Some(col) => (format!("{}->  ", " ".repeat(col)), col + 6),
     };
     let mut line = format!("{}{}", prefix, t.label);
-    if opts.costs {
-        if let Some(e) = t.cost {
+    if opts.costs
+        && let Some(e) = t.cost {
             line.push_str(&format!(
                 "  (cost={:.2}..{:.2} rows={:.0} width={})",
                 e.startup_cost, e.total_cost, e.rows, e.width
             ));
         }
-    }
     if let Some(a) = &t.actual {
         if a.loops == 0 {
             line.push_str(" (never executed)");
@@ -1959,18 +1954,16 @@ fn with_removed_by_filter(props: &[Prop], actual: Option<&NodeActual>, text: boo
             out.push(Prop { key: "Tuples".to_string(), value });
         }
     }
-    if let Some(total) = actual.scan.removed_by_recheck.filter(|n| !text || *n > 0) {
-        if let Some(pos) = props.iter().position(|p| p.key == "Recheck Cond" || p.key == "Index Cond") {
+    if let Some(total) = actual.scan.removed_by_recheck.filter(|n| !text || *n > 0)
+        && let Some(pos) = props.iter().position(|p| p.key == "Recheck Cond" || p.key == "Index Cond") {
             let per_loop = (total as f64 / actual.loops.max(1) as f64).round_ties_even() as u64;
             out.insert(pos + 1, int("Rows Removed by Index Recheck", per_loop));
         }
-    }
-    if let Some(total) = actual.scan.removed_by_join_filter.filter(|n| !text || *n > 0) {
-        if let Some(pos) = out.iter().position(|p| p.key == "Join Filter") {
+    if let Some(total) = actual.scan.removed_by_join_filter.filter(|n| !text || *n > 0)
+        && let Some(pos) = out.iter().position(|p| p.key == "Join Filter") {
             let per_loop = (total as f64 / actual.loops.max(1) as f64).round_ties_even() as u64;
             out.insert(pos + 1, int("Rows Removed by Join Filter", per_loop));
         }
-    }
     if let Some(n) = actual.scan.heap_blocks {
         if !text {
             out.push(int("Exact Heap Blocks", n));
@@ -2038,14 +2031,13 @@ fn node_val(t: &TNode, opts: &ExplainOptions) -> Val {
     for (k, v) in t.extra.iter().filter(|(k, _)| !matches!(*k, "Strategy" | "Partial Mode" | "Operation")) {
         o.push(((*k).to_string(), v.clone()));
     }
-    if opts.costs {
-        if let Some(e) = t.cost {
+    if opts.costs
+        && let Some(e) = t.cost {
             o.push(("Startup Cost".to_string(), vnum(e.startup_cost, 2)));
             o.push(("Total Cost".to_string(), vnum(e.total_cost, 2)));
             o.push(("Plan Rows".to_string(), vnum(e.rows, 0)));
             o.push(("Plan Width".to_string(), Val::Num(e.width.to_string())));
         }
-    }
     if let Some(a) = &t.actual {
         if opts.timing {
             o.push(("Actual Startup Time".to_string(), vnum(a.startup_ms, 3)));

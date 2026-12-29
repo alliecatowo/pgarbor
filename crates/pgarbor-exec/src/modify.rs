@@ -22,8 +22,8 @@
 //!    ON CONFLICT DO NOTHING, concurrently deleted, or `WHERE`-rechecked-away are NOT counted).
 //! 5. `next` then yields the queued RETURNING rows (none without RETURNING: the operator returns
 //!    `None` right away after the work) and `affected_rows()` returns the count.
-//! Errors abort the statement; the transaction layer discards all writes (implicit transaction) or
-//! marks the block failed (explicit).
+//!    Errors abort the statement; the transaction layer discards all writes (implicit transaction) or
+//!    marks the block failed (explicit).
 //!
 //! ## EvalPlanQual policy ([`epq_policy`])
 //! Walk down the UPDATE/DELETE input: a chain of `Filter` nodes ending in `SeqScan` / `IndexScan` on the
@@ -298,7 +298,7 @@ struct EventOrder {
 
 impl EventOrder {
     /// Move the events queued since the queue was `queued` long to where the current row arrived.
-    fn place<T>(&mut self, after: &mut Vec<T>, queued: usize) {
+    fn place<T>(&mut self, after: &mut [T], queued: usize) {
         let Some(mark) = self.marks.next() else { return };
         let at = mark + self.moved;
         if at < queued && queued <= after.len() {
@@ -366,14 +366,12 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         perm::require_columns(&b.cx.se, oid, mode, &columns, as_user)?;
     }
     check_publications(&b.cx.se, n)?;
-    if let Some(spec) = &n.insert {
-        if let Some(conflict) = &spec.on_conflict {
-            if let ConflictPlanAction::DoUpdate { assignments, .. } = &conflict.action {
+    if let Some(spec) = &n.insert
+        && let Some(conflict) = &spec.on_conflict
+            && let ConflictPlanAction::DoUpdate { assignments, .. } = &conflict.action {
                 let assigned: Vec<i16> = assignments.iter().map(|(attnum, _)| *attnum).collect();
                 perm::require_relation_privilege_as(&b.cx.se, oid, acl_mode::UPDATE, &assigned, as_user)?;
             }
-        }
-    }
     if !b.cx.se.options.explain_only {
         crate::temp::check_not_other_temp(&b.cx.se.env, oid, "access")?;
     }
@@ -1156,11 +1154,10 @@ fn run_merge(
                 (false, false) => break 'row,
             };
             for a in spec.actions.iter().filter(|a| a.match_kind == kind) {
-                if let Some(c) = &a.condition {
-                    if !eval::eval_qual(ex, c, input_row)? {
+                if let Some(c) = &a.condition
+                    && !eval::eval_qual(ex, c, input_row)? {
                         continue;
                     }
-                }
                 match &a.kind {
                     MergePlanActionKind::DoNothing => {}
                     MergePlanActionKind::Update(u) if view => {
@@ -1327,11 +1324,10 @@ kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, input_ro
             split += u64::from(both);
             let input_row = null_target(spec, rowid_slot, target_system, restarted.as_deref().unwrap_or(&source_row))?;
             for a in spec.actions.iter().filter(|a| a.match_kind == MergeMatchKind::NotMatchedByTarget) {
-                if let Some(c) = &a.condition {
-                    if !eval::eval_qual(ex, c, &input_row)? {
+                if let Some(c) = &a.condition
+                    && !eval::eval_qual(ex, c, &input_row)? {
                         continue;
                     }
-                }
                 if let MergePlanActionKind::Insert { values, spec: ins } = &a.kind {
                     let vals = eval::eval_exprs(ex, values, &input_row)?;
                     if let Some(inserted) = dml_insert::insert_input_row(ex, td, ins, &vals, &mut conflict)? {
@@ -1410,14 +1406,12 @@ fn lock_merge_target(
             rowstore::mark_locked(ex, mtd.oid, rowid, mode)?;
             ex.refresh_system_columns(&mut row, mtd.oid, rowid, target_system)?;
             // A matched source row must still join the latest version; an absent source has no join to re-check.
-            if has_source {
-                if let Some(on) = &spec.on_condition {
-                    if !eval::eval_qual(ex, on, &row)? {
+            if has_source
+                && let Some(on) = &spec.on_condition
+                    && !eval::eval_qual(ex, on, &row)? {
                         *pinned = Some((mode, latest));
                         return Ok(TargetLock::Unjoined(row));
                     }
-                }
-            }
             *pinned = Some((mode, latest));
             Ok(TargetLock::Restart(row))
         }
@@ -1466,11 +1460,10 @@ pub(crate) fn push_version(out: &mut Row, version: Option<(&[Datum], pgarbor_com
 
 /// RETURNING input row: the stored image followed by the input's extra FROM/USING columns.
 pub(crate) fn returning_input(mut image: Row, input: &[Datum], extra_from: Option<usize>) -> Row {
-    if let Some(from) = extra_from {
-        if let Some(extra) = input.get(from..) {
+    if let Some(from) = extra_from
+        && let Some(extra) = input.get(from..) {
             image.extend_from_slice(extra);
         }
-    }
     image
 }
 

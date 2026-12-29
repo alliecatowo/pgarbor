@@ -189,6 +189,7 @@ export class OpfsCoordinator {
   }
 
   _pumpFallbackQueue() {
+    if (this._closed) return;
     while (!this._fallbackLocked && this._fallbackQueue.length > 0) {
       const next = this._fallbackQueue.shift();
       if (next.cancelled) continue;
@@ -199,31 +200,39 @@ export class OpfsCoordinator {
   }
 
   async _withFallbackMutex(mode, operation, timeoutMs, onTimeout, fn) {
-    let timer = null;
     let entry = null;
     if (this._fallbackLocked || this._fallbackQueue.length > 0) {
       try {
         await new Promise((resolve, reject) => {
           entry = {
             cancelled: false,
+            timer: null,
             grant: () => {
-              if (timer !== null) {
-                clearTimeout(timer);
-                timer = null;
+              if (entry.timer !== null) {
+                clearTimeout(entry.timer);
+                entry.timer = null;
               }
               resolve();
+            },
+            cancel: (err) => {
+              entry.cancelled = true;
+              if (entry.timer !== null) {
+                clearTimeout(entry.timer);
+                entry.timer = null;
+              }
+              reject(err);
             },
           };
           this._fallbackQueue.push(entry);
           if (timeoutMs >= 0 && Number.isFinite(timeoutMs)) {
-            timer = setTimeout(() => {
-              timer = null;
+            entry.timer = setTimeout(() => {
+              entry.timer = null;
               entry.cancelled = true;
               const idx = this._fallbackQueue.indexOf(entry);
               if (idx >= 0) this._fallbackQueue.splice(idx, 1);
               reject(new LockTimeoutError(this.lockName, timeoutMs));
             }, timeoutMs);
-            if (timer && typeof timer.unref === 'function') timer.unref();
+            if (entry.timer && typeof entry.timer.unref === 'function') entry.timer.unref();
           }
         });
       } catch (err) {
@@ -235,8 +244,9 @@ export class OpfsCoordinator {
         }
         throw err;
       } finally {
-        if (timer !== null) {
-          clearTimeout(timer);
+        if (entry && entry.timer !== null) {
+          clearTimeout(entry.timer);
+          entry.timer = null;
         }
       }
     } else {
@@ -244,6 +254,9 @@ export class OpfsCoordinator {
     }
 
     try {
+      if (this._closed) {
+        throw new Error('OpfsCoordinator is closed');
+      }
       return await fn();
     } finally {
       this._fallbackLocked = false;
@@ -260,9 +273,14 @@ export class OpfsCoordinator {
     }
     const operation = options.operation || mode;
     const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : this.lockTimeoutMs;
-    const onTimeout = options.onTimeout !== undefined
-      ? (typeof options.onTimeout === 'function' ? options.onTimeout : null)
-      : this._onLockTimeout;
+    let onTimeout;
+    if (options.onTimeout === undefined) {
+      onTimeout = this._onLockTimeout;
+    } else if (options.onTimeout === null || typeof options.onTimeout === 'function') {
+      onTimeout = options.onTimeout;
+    } else {
+      throw new TypeError('options.onTimeout must be a function, null, or undefined');
+    }
 
     if (!this._locks || typeof this._locks.request !== 'function') {
       return await this._withFallbackMutex(mode, operation, timeoutMs, onTimeout, fn);
@@ -305,6 +323,9 @@ export class OpfsCoordinator {
           }
           if (timedOut) {
             throw new LockTimeoutError(this.lockName, timeoutMs);
+          }
+          if (this._closed) {
+            throw new Error('OpfsCoordinator is closed');
           }
           acquired = true;
           return await fn();
@@ -671,6 +692,11 @@ export class OpfsCoordinator {
   close() {
     if (this._closed) return;
     this._closed = true;
+    const closedErr = new Error('OpfsCoordinator is closed');
+    while (this._fallbackQueue.length > 0) {
+      const entry = this._fallbackQueue.shift();
+      entry.cancel(closedErr);
+    }
     this._listeners.clear();
     if (this._channel) {
       this._channel.onmessage = null;

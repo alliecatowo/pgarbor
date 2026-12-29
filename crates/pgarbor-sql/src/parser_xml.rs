@@ -229,11 +229,10 @@ fn name_position(toks: &[TokenWithSpan], index: usize) -> bool {
                 let Some(k) = i.checked_sub(1) else { return false };
                 i = k;
             }
-            if let Some(k) = i.checked_sub(1) {
-                if matches!(toks[k].token, Token::Word(_)) && (toks[k].token.to_string().starts_with('"') || item_word(k).is_some()) {
+            if let Some(k) = i.checked_sub(1)
+                && matches!(toks[k].token, Token::Word(_)) && (toks[k].token.to_string().starts_with('"') || item_word(k).is_some()) {
                     i = k;
                 }
-            }
         } else if !matches!(&toks[i].token, Token::Word(w) if w.quote_style.is_some()) {
             // A reserved word names an item only after a schema.
             let qualified = i.checked_sub(1).is_some_and(|k| toks[k].token == Token::Period);
@@ -380,8 +379,8 @@ impl Rewriter<'_> {
             let open = toks.get(i + 1).is_some_and(|t| t.token == Token::LParen);
             // A prepared statement or relation may carry one of these names before its own list.
             let names_object = out.last().and_then(word).is_some_and(|w| matches!(w.as_str(), "PREPARE" | "EXECUTE" | "INTO" | "TABLE" | "REFERENCES"));
-            if let (Some(name), false, true) = (name, after_dot || names_object, open && !name_position(toks, i)) {
-                if let Some(close) = closing(toks, i + 1) {
+            if let (Some(name), false, true) = (name, after_dot || names_object, open && !name_position(toks, i))
+                && let Some(close) = closing(toks, i + 1) {
                     let body = &toks[i + 2..close];
                     let key = std::ptr::from_ref(t);
                     let done = self.rewritten.borrow().get(&key).cloned();
@@ -402,7 +401,6 @@ impl Rewriter<'_> {
                     i = close + 1;
                     continue;
                 }
-            }
             out.push(t.clone());
             i += 1;
         }
@@ -588,12 +586,11 @@ impl Rewriter<'_> {
     fn labelled(&self, part: &[TokenWithSpan], close: &TokenWithSpan, call: &mut Call) -> Result<()> {
         let mut expr = part;
         let mut name = String::new();
-        if let [head @ .., kw, last] = part {
-            if word(kw).as_deref() == Some("AS") {
+        if let [head @ .., kw, last] = part
+            && word(kw).as_deref() == Some("AS") {
                 name = label(last).ok_or_else(|| self.syntax(last))?;
                 expr = head;
             }
-        }
         call.spec.push(name);
         call.args.push(self.expr(expr, close)?);
         Ok(())
@@ -659,11 +656,10 @@ impl Rewriter<'_> {
             return Err(self.syntax(kw));
         }
         let words = |toks: &[TokenWithSpan]| toks.iter().map(word).collect::<Option<Vec<_>>>().map(|w| w.join(" "));
-        if let [no, value, extra, ..] = version {
-            if word(no).as_deref() == Some("NO") && word(value).as_deref() == Some("VALUE") {
+        if let [no, value, extra, ..] = version
+            && word(no).as_deref() == Some("NO") && word(value).as_deref() == Some("VALUE") {
                 return Err(self.syntax(extra));
             }
-        }
         if words(version).as_deref() != Some("NO VALUE") {
             call.args.push(self.expr(version, close)?);
         }

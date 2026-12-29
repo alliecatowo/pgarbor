@@ -97,7 +97,7 @@ export class OpfsCoordinator {
   withLock<T>(
     mode: 'exclusive' | 'shared',
     fn: () => Promise<T> | T,
-    options?: { operation?: string; timeoutMs?: number; onTimeout?: null },
+    options: { operation?: string; timeoutMs?: number; onTimeout: null },
   ): Promise<T>;
   withLock<T, R = unknown>(
     mode: 'exclusive' | 'shared',
@@ -111,7 +111,7 @@ export class OpfsCoordinator {
   ): Promise<T | R>;
   withExclusiveLock<T>(
     fn: () => Promise<T> | T,
-    options?: { operation?: string; timeoutMs?: number; onTimeout?: null },
+    options: { operation?: string; timeoutMs?: number; onTimeout: null },
   ): Promise<T>;
   withExclusiveLock<T, R = unknown>(
     fn: () => Promise<T> | T,
@@ -123,7 +123,7 @@ export class OpfsCoordinator {
   ): Promise<T | R>;
   withSharedLock<T>(
     fn: () => Promise<T> | T,
-    options?: { operation?: string; timeoutMs?: number; onTimeout?: null },
+    options: { operation?: string; timeoutMs?: number; onTimeout: null },
   ): Promise<T>;
   withSharedLock<T, R = unknown>(
     fn: () => Promise<T> | T,
@@ -137,7 +137,7 @@ export class OpfsCoordinator {
   writeBytes(bytes: Uint8Array | ArrayBuffer | ArrayBufferView, reason?: string): Promise<{ version: number; persistent: boolean; bytesWritten: number }>;
   transact<T>(
     updater: (current: Uint8Array | null) => Promise<{ bytes?: Uint8Array | null; result?: T; reason?: string } | void | undefined> | { bytes?: Uint8Array | null; result?: T; reason?: string } | void | undefined,
-    options?: { operation?: string; timeoutMs?: number; onTimeout?: null },
+    options: { operation?: string; timeoutMs?: number; onTimeout: null },
   ): Promise<{ result: T | undefined; version: number; persistent: boolean }>;
   transact<T, R = unknown>(
     updater: (current: Uint8Array | null) => Promise<{ bytes?: Uint8Array | null; result?: T; reason?: string } | void | undefined> | { bytes?: Uint8Array | null; result?: T; reason?: string } | void | undefined,

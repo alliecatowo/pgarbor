@@ -204,11 +204,10 @@ pub fn resolve_with_hook(
         Some(v) => v,
         None => (PlConflict::UseColumn, None),
     };
-    if conflict == PlConflict::UseVariable {
-        if let Some(v) = var {
+    if conflict == PlConflict::UseVariable
+        && let Some(v) = var {
             return Ok(Some(v));
         }
-    }
     let col = match column.take() {
         Some(c) => c()?,
         None => None,

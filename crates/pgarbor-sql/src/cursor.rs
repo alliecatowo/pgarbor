@@ -261,11 +261,10 @@ impl<'a> FastCursor<'a> {
         if len == 0 || len > 63 {
             return None;
         }
-        if let Some(&next) = self.bytes.get(i) {
-            if next == b'$' || next == b'\'' || (next == b'.' && !allow_dot_after) {
+        if let Some(&next) = self.bytes.get(i)
+            && (next == b'$' || next == b'\'' || (next == b'.' && !allow_dot_after)) {
                 return None;
             }
-        }
         let mut lower = [0u8; 63];
         for (dst, &src_b) in lower.iter_mut().zip(&self.bytes[start..i]) {
             *dst = src_b.to_ascii_lowercase();
@@ -347,7 +346,7 @@ impl<'a> FastCursor<'a> {
                             span: self.span(start, end),
                         }));
                     }
-                    if b < 0x20 || b >= 0x7f || b == b'\\' {
+                    if !(0x20..0x7f).contains(&b) || b == b'\\' {
                         return None;
                     }
                     i += 1;
@@ -464,7 +463,7 @@ impl<'a> FastCursor<'a> {
                         span: self.span(start, end),
                     }));
                 }
-                if b < 0x20 || b >= 0x7f || b == b'\\' {
+                if !(0x20..0x7f).contains(&b) || b == b'\\' {
                     return None;
                 }
                 i += 1;

@@ -393,8 +393,8 @@ impl Rewriter<'_> {
             if w.as_deref() == Some("WITH") {
                 mark_cte_names(toks, base, parens, i, &mut cte_names);
             }
-            if w.as_deref() == Some("IS") {
-                if let Some((marker, used)) = is_json(&toks[i..]) {
+            if w.as_deref() == Some("IS")
+                && let Some((marker, used)) = is_json(&toks[i..]) {
                     // Both halves are postfix, so what follows applies to the whole predicate.
                     let last = &toks[i + used - 1];
                     out.push(t.clone());
@@ -406,7 +406,6 @@ impl Rewriter<'_> {
                     i += used;
                     continue;
                 }
-            }
             // `WITH UNIQUE KEYS` has already renamed its constructor.
             let marked = match &t.token {
                 Token::Word(w) => w.value.strip_suffix(crate::parser::JSON_UNIQUE_KEYS_MARKER).map(str::to_ascii_uppercase),
@@ -777,7 +776,7 @@ impl Rewriter<'_> {
         for item in split_commas(body) {
             let mut c = Cursor { toks: item, at: 0 };
             let first = item.first().unwrap_or(name);
-            let column = if c.is(0, "NESTED") && !matches!(item.get(1).map(|t| &t.token), None) && (c.is(1, "PATH") || matches!(item.get(1).map(|t| &t.token), Some(Token::SingleQuotedString(_)))) {
+            let column = if c.is(0, "NESTED") && !item.get(1).map(|t| &t.token).is_none() && (c.is(1, "PATH") || matches!(item.get(1).map(|t| &t.token), Some(Token::SingleQuotedString(_)))) {
                 c.at += 1;
                 c.eat("PATH");
                 let path = c.until(|c| matches!(c.word(0).as_deref(), Some("AS" | "COLUMNS")));

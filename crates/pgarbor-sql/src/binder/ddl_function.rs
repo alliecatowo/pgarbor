@@ -355,15 +355,14 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
         Some(p) => p,
         None => {
             // A function (not a procedure) matches: PG reports the kind first.
-            if let Ok(r) = resolve_function(env, &call, &all) {
-                if !matches!(r.kind, ProcKind::Procedure) {
+            if let Ok(r) = resolve_function(env, &call, &all)
+                && !matches!(r.kind, ProcKind::Procedure) {
                     return Err(at(
                         PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{sig} is not a procedure"))
                             .with_hint("To call a function, use SELECT."),
                         name_pos,
                     ));
                 }
-            }
             if let Some(e) = first_err {
                 if e.sqlstate != SqlState::UNDEFINED_FUNCTION && e.sqlstate != SqlState::AMBIGUOUS_FUNCTION {
                     return Err(at(e, name_pos));

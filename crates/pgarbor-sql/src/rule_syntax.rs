@@ -75,7 +75,7 @@ impl<'a> Cursor<'a> {
         if matches!(t.token, Token::EOF) {
             return diag::syntax_error_eof(self.src.end_pos());
         }
-        let pos = self.src.pos_of_span(t.span.clone());
+        let pos = self.src.pos_of_span(t.span);
         match (self.src.byte_offset(t.span.start), self.src.byte_offset(t.span.end)) {
             (Some(s), Some(e)) => diag::syntax_error_near(self.src.slice(s, e), pos),
             _ => diag::syntax("syntax error", pos),
@@ -111,7 +111,7 @@ impl<'a> Cursor<'a> {
         match &t.token {
             Token::Word(w) => {
                 self.advance();
-                Ok(Ident { value: w.value.clone(), quote_style: w.quote_style, span: t.span.clone() })
+                Ok(Ident { value: w.value.clone(), quote_style: w.quote_style, span: t.span })
             }
             _ => Err(self.fail()),
         }

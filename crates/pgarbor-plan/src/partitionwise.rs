@@ -74,12 +74,11 @@ fn parent_member_rows(
 
 fn split_and_conjuncts<'a>(quals: &'a [BoundExpr], out: &mut Vec<&'a BoundExpr>) {
     for q in quals {
-        if let ExprKind::Bool(b) = &q.kind {
-            if b.op == BoolOp::And {
+        if let ExprKind::Bool(b) = &q.kind
+            && b.op == BoolOp::And {
                 split_and_conjuncts(&b.args, out);
                 continue;
             }
-        }
         out.push(q);
     }
 }

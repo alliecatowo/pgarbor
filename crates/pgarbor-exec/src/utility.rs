@@ -331,7 +331,7 @@ pub(crate) fn restart_transaction(
             "cannot perform transaction commands inside a cursor loop that is not read-only",
         ));
     }
-    crate::spi::without_masking(cx, |cx| crate::cursors::hold_pinned(cx))?;
+    crate::spi::without_masking(cx, crate::cursors::hold_pinned)?;
     if commit {
         // A deferred trigger may declare a cursor, and the query of a cursor may postpone triggers.
         loop {
@@ -678,7 +678,7 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
 /// Whether CLUSTER sorts the heap instead of walking a btree index: the planner's choice when index scans
 /// are off (PG `plan_cluster_use_sort`: the index path then carries `disable_cost` and loses).
 fn cluster_sorts(se: &crate::context::SessionEnv<'_>, btree: bool) -> bool {
-    let index_scans = se.guc.get("enable_indexscan").map_or(true, |v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1"));
+    let index_scans = se.guc.get("enable_indexscan").is_none_or(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1"));
     btree && !index_scans
 }
 

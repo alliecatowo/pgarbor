@@ -1002,11 +1002,10 @@ impl Survey {
             while map.runs.get(self.run + 1).is_some_and(|r| r.0 <= rowid) {
                 self.run += 1;
             }
-            if let Some(&(_, page)) = map.runs.get(self.run).filter(|r| r.0 <= rowid) {
-                if self.pages.try_on(page, need) {
+            if let Some(&(_, page)) = map.runs.get(self.run).filter(|r| r.0 <= rowid)
+                && self.pages.try_on(page, need) {
                     return page;
                 }
-            }
         }
         self.pages.insert(need)
     }
@@ -1075,7 +1074,7 @@ impl Survey {
         if !total.has_heap() {
             return None;
         }
-        let bytes = if total.versions > 0 { total.bytes / total.versions } else { total.hole };
+        let bytes = total.bytes.checked_div(total.versions).unwrap_or(total.hole);
         let version = usize::try_from(bytes).unwrap_or(CAPACITY).clamp(1, CAPACITY - LINE_POINTER);
         let stubs = usize::try_from(total.stubs).unwrap_or(CAPACITY).saturating_mul(LINE_POINTER).min(CAPACITY);
         let first = if total.versions > 0 { version + LINE_POINTER } else { 0 };
@@ -1739,9 +1738,9 @@ impl Vacuumed {
                 buckets.push(kept);
             }
         }
-        if self.main && self.keep_entries {
-            if let Some(old_xid) = old_max_xid {
-                if let Some(&(_, page)) = self.moved.binary_search_by_key(&rowid, |m| m.0).ok().and_then(|i| self.moved.get(i)) {
+        if self.main && self.keep_entries
+            && let Some(old_xid) = old_max_xid
+                && let Some(&(_, page)) = self.moved.binary_search_by_key(&rowid, |m| m.0).ok().and_then(|i| self.moved.get(i)) {
                     // A later move counts on the page of the first.
                     if left == 0 {
                         left_page = page.into();
@@ -1749,8 +1748,6 @@ impl Vacuumed {
                     left += 1;
                     left_xid = left_xid.max(old_xid);
                 }
-            }
-        }
         DeadRow { buckets, left, left_page, left_xid }
     }
 
@@ -1761,7 +1758,7 @@ impl Vacuumed {
         let mut ticks = 0u32;
         while let Some((rowid, row)) = dead.next(cx)? {
             ticks = ticks.wrapping_add(1);
-            if ticks % 1024 == 0 {
+            if ticks.is_multiple_of(1024) {
                 cx.txn.check_interrupts()?;
             }
             let left = self.vacuum_dead_row(rowid, &row);

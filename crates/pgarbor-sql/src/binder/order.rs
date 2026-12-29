@@ -17,6 +17,7 @@
 //!    entry (reuse); if none, append a JUNK target entry — except for `SELECT DISTINCT`, where it is
 //!    42P10 `for SELECT DISTINCT, ORDER BY expressions must appear in select list`
 //!    (`diag::distinct_order_by`).
+//!
 //! Direction: `ASC`/default ascending; `DESC`; `USING <op>` (not in sqlparser's PG dialect? if exposed,
 //! resolve `<`/`>`-family operator and store `using_op`); default null ordering: `NULLS LAST` for ASC,
 //! `NULLS FIRST` for DESC unless explicit. Ordering requires an ordering operator: type without
@@ -746,7 +747,7 @@ fn resolve_sort_item(
 
 /// Type of a target entry used for sorting; an `unknown` entry becomes `text` in place (PG
 /// `addTargetToSortList` / `addTargetToGroupList`).
-fn sort_type_of(b: &mut Binder, target_list: &mut Vec<TargetEntry>, idx: usize, pos: Option<u32>) -> Result<TypeId> {
+fn sort_type_of(b: &mut Binder, target_list: &mut [TargetEntry], idx: usize, pos: Option<u32>) -> Result<TypeId> {
     if target_list[idx].expr.ty.oid != pgarbor_types::oids::UNKNOWN {
         return Ok(target_list[idx].expr.ty);
     }

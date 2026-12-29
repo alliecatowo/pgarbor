@@ -249,11 +249,10 @@ pub(crate) fn record_ddl(before: &CatalogEnv, outcome: &DdlOutcome) -> Result<()
             let at = view_types_start(&dropped, before, addr.oid);
             // A view's `_RETURN` rule goes with it: it is no object of its own in this catalog, and
             // shares the view's OID. PG removes it ahead of the view's row types.
-            if let Some(rule) = return_rule(before, addr) {
-                if let Some((ident, temporary)) = listed_identity(before, &rule, true)? {
+            if let Some(rule) = return_rule(before, addr)
+                && let Some((ident, temporary)) = listed_identity(before, &rule, true)? {
                     dropped.insert(at, Listed { addr: rule, ident, original: false, normal, temporary });
                 }
-            }
             // PG `performDeletion`: output order is relation, rowtype, array_type, [_RETURN rule],
             // toast table, toast index. `dropped` is reversed on read, so insert toast before `at`.
             if let Some(toast) = toast_of(addr) {

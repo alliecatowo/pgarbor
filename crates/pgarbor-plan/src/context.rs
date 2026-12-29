@@ -512,12 +512,15 @@ pub struct PlannerState<'a> {
     /// itself what it reads.
     pub wanted: Option<Wanted>,
     /// PG `attr_needed` captured by `optimizer::createplan` (in `needed_order`) for `EXPLAIN (VERBOSE)` `Output:` retention.
-    pub(crate) attr_needed: std::collections::HashMap<u32, Vec<((u32, i16), crate::optimizer::relids::Relids)>>,
+    pub(crate) attr_needed: AttrNeededMap,
     /// PG `joinrel->reltarget->exprs` column order captured by `optimizer::createplan` for `EXPLAIN (VERBOSE)`.
-    pub(crate) join_target_orders: std::collections::HashMap<(u32, Vec<u32>), Vec<(u32, i16)>>,
+    pub(crate) join_target_orders: JoinTargetOrderMap,
     /// The statement has an `ORDER BY` somewhere.
     pub orders_rows: bool,
 }
+
+pub(crate) type AttrNeededMap = std::collections::HashMap<u32, Vec<((u32, i16), crate::optimizer::relids::Relids)>>;
+pub(crate) type JoinTargetOrderMap = std::collections::HashMap<(u32, Vec<u32>), Vec<(u32, i16)>>;
 
 impl<'a> PlannerState<'a> {
     pub fn new(ctx: &'a PlanContext<'a>) -> PlannerState<'a> {

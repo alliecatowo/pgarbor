@@ -326,11 +326,10 @@ pub(super) fn over_target(e: BoundExpr, target_rt: u32) -> Result<BoundExpr> {
         return Ok(e);
     }
     e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
-        if let ExprKind::Column(c) = &x.kind {
-            if c.levels_up == 0 && c.rt_index == 1 {
+        if let ExprKind::Column(c) = &x.kind
+            && c.levels_up == 0 && c.rt_index == 1 {
                 return Ok(BoundExpr::column(0, target_rt, c.attnum, x.ty));
             }
-        }
         Ok(x)
     })
 }
@@ -588,11 +587,10 @@ fn bind_row_items(b: &mut Binder, items: &[&Expr], cols: &[SetCol], pos: Option<
         check_default_only(col, is_default)?;
         args.push(v);
     }
-    if args.len() == 1 {
-        if let Some(v) = args.pop() {
+    if args.len() == 1
+        && let Some(v) = args.pop() {
             return Ok(v);
         }
-    }
     let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
     Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), TypeId::of(oids::RECORD)))
 }
@@ -710,13 +708,12 @@ fn top_level_keyword(b: &Binder, from: Option<u32>, word: &str) -> Option<(u32, 
             Token::LParen | Token::LBracket => depth += 1,
             Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
             Token::SemiColon if depth == 0 => return None,
-            Token::Word(w) if depth == 0 && !qualified && w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word) => {
-                if !word.eq_ignore_ascii_case("ORDER") || tokens.peek().is_some_and(|t| {
+            Token::Word(w) if depth == 0 && !qualified && w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word)
+                && (!word.eq_ignore_ascii_case("ORDER") || tokens.peek().is_some_and(|t| {
                     matches!(&t.token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("BY"))
-                }) {
+                })) => {
                     return Some((pos, w.value));
                 }
-            }
             _ => {}
         }
     }

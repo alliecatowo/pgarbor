@@ -203,6 +203,24 @@ public final class PGArborClient: @unchecked Sendable {
         return (exeExts.isEmpty ? [".exe"] : exeExts) + comExts + scriptExts
     }
 
+    private static func splitWindowsPath(_ raw: String) -> [String] {
+        var entries: [String] = []
+        var current = ""
+        var inQuotes = false
+        for ch in raw {
+            if ch == "\"" {
+                inQuotes.toggle()
+            } else if ch == ";" && !inQuotes {
+                entries.append(current.trimmingCharacters(in: .whitespaces))
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        entries.append(current.trimmingCharacters(in: .whitespaces))
+        return entries
+    }
+
     private final class DataBox: @unchecked Sendable {
         var data = Data()
     }
@@ -219,16 +237,10 @@ public final class PGArborClient: @unchecked Sendable {
             resolvedURL = URL(fileURLWithPath: binary)
         } else {
             let env = ProcessInfo.processInfo.environment
-            let pathEntries = (Self.environmentValue("PATH", in: env) ?? "")
-                .split(separator: ";")
-                .map { raw -> String in
-                    var entry = String(raw).trimmingCharacters(in: .whitespaces)
-                    if entry.count >= 2 && entry.hasPrefix("\"") && entry.hasSuffix("\"") {
-                        entry = String(entry.dropFirst().dropLast())
-                    }
-                    return entry
-                }
+            let pathEntries = Self.splitWindowsPath(Self.environmentValue("PATH", in: env) ?? "")
             let orderedExts = Self.windowsExecutableExtensions(from: Self.environmentValue("PATHEXT", in: env))
+            let binaryExt = URL(fileURLWithPath: binary).pathExtension.lowercased()
+            let hasKnownExt = binaryExt == "exe" || binaryExt == "com" || binaryExt == "cmd" || binaryExt == "bat"
             var found: URL?
             var nativeFallback: URL?
             var scriptFallback: URL?
@@ -240,20 +252,22 @@ public final class PGArborClient: @unchecked Sendable {
                     found = direct
                     break
                 }
-                for ext in orderedExts {
-                    let withExt = dirURL.appendingPathComponent(binary + ext)
-                    if fm.isExecutableFile(atPath: withExt.path) {
-                        let candidateExt = withExt.pathExtension.lowercased()
-                        if candidateExt == "exe" {
-                            found = withExt
-                            break
-                        } else if candidateExt == "com" {
-                            if nativeFallback == nil {
-                                nativeFallback = withExt
-                            }
-                        } else if candidateExt == "cmd" || candidateExt == "bat" {
-                            if scriptFallback == nil {
-                                scriptFallback = withExt
+                if !hasKnownExt {
+                    for ext in orderedExts {
+                        let withExt = dirURL.appendingPathComponent(binary + ext)
+                        if fm.isExecutableFile(atPath: withExt.path) {
+                            let candidateExt = withExt.pathExtension.lowercased()
+                            if candidateExt == "exe" {
+                                found = withExt
+                                break
+                            } else if candidateExt == "com" {
+                                if nativeFallback == nil {
+                                    nativeFallback = withExt
+                                }
+                            } else if candidateExt == "cmd" || candidateExt == "bat" {
+                                if scriptFallback == nil {
+                                    scriptFallback = withExt
+                                }
                             }
                         }
                     }

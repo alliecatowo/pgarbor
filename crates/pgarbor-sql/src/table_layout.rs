@@ -640,11 +640,10 @@ fn option_word(c: &Cur, k: usize) -> Result<String> {
 
 /// `LIKE name [INCLUDING|EXCLUDING option]...` at `start`.
 fn like_clause(c: &Cur, start: usize, end: usize, columns_before: usize) -> Result<LikeClause> {
-    if let Some(Token::Word(w)) = c.tok(start + 1) {
-        if w.quote_style.is_none() && crate::strict_check::NON_COLID_KEYWORDS.contains(&w.value.to_ascii_lowercase().as_str()) {
+    if let Some(Token::Word(w)) = c.tok(start + 1)
+        && w.quote_style.is_none() && crate::strict_check::NON_COLID_KEYWORDS.contains(&w.value.to_ascii_lowercase().as_str()) {
             return Err(c.syntax_error(start + 1));
         }
-    }
     let (source, mut k) = c.name(start + 1).ok_or_else(|| c.syntax_error(start + 1))?;
     let mut options = LikeOptions::default();
     while k < end {
@@ -835,11 +834,10 @@ fn element_list(
         }
         k = end + usize::from(has_comma);
     }
-    if !layout.likes.is_empty() && kept > 0 {
-        if let Some(comma) = open_comma {
+    if !layout.likes.is_empty() && kept > 0
+        && let Some(comma) = open_comma {
             c.drop_range(comma, comma + 1);
         }
-    }
     debug_assert!(first <= k);
     Ok(())
 }
@@ -875,14 +873,12 @@ fn partition_layout(c: &mut Cur, k: usize, layout: &mut TableLayout) -> Result<u
             m = c.name(m + 1).map_or(m + 1, |(_, next)| next);
         }
         let mut opclass = None;
-        if m < stop {
-            if let Some((name, next)) = c.name(m) {
-                if next == stop {
+        if m < stop
+            && let Some((name, next)) = c.name(m)
+                && next == stop {
                     opclass = Some(name);
                     c.drop_range(m, stop);
                 }
-            }
-        }
         layout.partition_items.push(PartitionItem { pos: c.pos(i), opclass });
         i = stop + 1;
     }

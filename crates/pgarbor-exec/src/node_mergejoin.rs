@@ -378,11 +378,7 @@ impl MergeJoinOp {
                 Ordering::Equal => {
                     self.group_keys = r.keys.clone();
                     self.group.push(r);
-                    loop {
-                        let nx = match self.pull_right(ex)? {
-                            Some(x) => x,
-                            None => break,
-                        };
+                    while let Some(nx) = self.pull_right(ex)? {
                         if nx.null_key {
                             self.right_next = Some(nx);
                             break;
@@ -628,10 +624,7 @@ impl MergeJoinOp {
                     if self.fast_track_matched {
                         self.fast_group_matched.push(false);
                     }
-                    loop {
-                        let Some((nx_row, nx_key)) = self.fast_pull_right(ex, fk)? else {
-                            break;
-                        };
+                    while let Some((nx_row, nx_key)) = self.fast_pull_right(ex, fk)? {
                         if nx_key == Some(rk) {
                             self.fast_group.push(nx_row);
                             if self.fast_track_matched {

@@ -143,7 +143,7 @@ fn warn(ex: &mut Executor, warning: PgError) {
 
 /// The name/value pairs of `VARIADIC "any"`; false = some pair could not be used.
 fn named_args(ex: &mut Executor, specs: &'static [Spec], args: &[Datum], types: &[TypeId]) -> Result<(Args, bool)> {
-    if args.len() % 2 != 0 {
+    if !args.len().is_multiple_of(2) {
         return Err(invalid("variadic arguments must be name/value pairs".into())
             .with_hint("Provide an even number of variadic arguments that can be divided into pairs."));
     }
@@ -486,8 +486,8 @@ fn attribute_stats(ex: &mut Executor, args: &Args) -> Result<bool> {
         values,
     };
     let mut slots = Vec::new();
-    if let (true, Some(freqs)) = (do_mcv, mcv_freqs) {
-        if let Some(values) = values_array(ex, args, "most_common_vals", att.ty, &mut ok)? {
+    if let (true, Some(freqs)) = (do_mcv, mcv_freqs)
+        && let Some(values) = values_array(ex, args, "most_common_vals", att.ty, &mut ok)? {
             if values.len() == freqs.len() {
                 slots.push(slot(stats::KIND_MCV, eq, collation, freqs, att.ty.oid, values));
             } else {
@@ -495,20 +495,17 @@ fn attribute_stats(ex: &mut Executor, args: &Args) -> Result<bool> {
                 ok = false;
             }
         }
-    }
-    if do_histogram {
-        if let Some(values) = values_array(ex, args, "histogram_bounds", att.ty, &mut ok)? {
+    if do_histogram
+        && let Some(values) = values_array(ex, args, "histogram_bounds", att.ty, &mut ok)? {
             slots.push(slot(stats::KIND_HISTOGRAM, lt.unwrap_or(0), collation, Vec::new(), att.ty.oid, values));
         }
-    }
     if let Some(c) = correlation {
         slots.push(slot(stats::KIND_CORRELATION, lt.unwrap_or(0), collation, vec![c], 0, Vec::new()));
     }
-    if let (true, Some(freqs), Some((ty, elem_eq))) = (do_elems, elem_freqs, element) {
-        if let Some(values) = values_array(ex, args, "most_common_elems", TypeId::new(ty, att.ty.typmod), &mut ok)? {
+    if let (true, Some(freqs), Some((ty, elem_eq))) = (do_elems, elem_freqs, element)
+        && let Some(values) = values_array(ex, args, "most_common_elems", TypeId::new(ty, att.ty.typmod), &mut ok)? {
             slots.push(slot(stats::KIND_MCELEM, elem_eq, collation, freqs, ty, values));
         }
-    }
     if let (Some(numbers), Some((_, elem_eq))) = (dechist, element) {
         slots.push(slot(stats::KIND_DECHIST, elem_eq, collation, numbers, 0, Vec::new()));
     }
@@ -519,11 +516,10 @@ fn attribute_stats(ex: &mut Executor, args: &Args) -> Result<bool> {
             slots.push(slot(stats::KIND_BOUNDS_HISTOGRAM, 0, 0, Vec::new(), ty, values));
         }
     }
-    if let (true, Some(empty)) = (do_lengths, args.float4("range_empty_frac")) {
-        if let Some(values) = values_array(ex, args, "range_length_histogram", TypeId::of(oids::FLOAT8), &mut ok)? {
+    if let (true, Some(empty)) = (do_lengths, args.float4("range_empty_frac"))
+        && let Some(values) = values_array(ex, args, "range_length_histogram", TypeId::of(oids::FLOAT8), &mut ok)? {
             slots.push(slot(stats::KIND_RANGE_LENGTH_HISTOGRAM, FLOAT8_LT, 0, vec![empty], oids::FLOAT8, values));
         }
-    }
 
     // User code ran since the column was looked up, and may have dropped it (PG
     // `attribute_statistics_update`).

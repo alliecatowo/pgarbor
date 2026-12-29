@@ -579,11 +579,10 @@ fn shift_rt(e: BoundExpr, rt: u32) -> Result<BoundExpr> {
         return Ok(e);
     }
     e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
-        if let ExprKind::Column(c) = &x.kind {
-            if c.levels_up == 0 && c.rt_index == 1 {
+        if let ExprKind::Column(c) = &x.kind
+            && c.levels_up == 0 && c.rt_index == 1 {
                 return Ok(BoundExpr::column(0, rt, c.attnum, x.ty));
             }
-        }
         Ok(x)
     })
 }
@@ -747,11 +746,10 @@ fn and_all(mut parts: Vec<BoundExpr>) -> Option<BoundExpr> {
 /// Move the column defaults of the view at `level` onto the base columns.
 fn overlay_defaults(tt: &mut TargetTable, info: &ViewInfo, level: usize, view_tt: &TargetTable) {
     for vc in view_tt.columns.iter().filter(|c| !c.dropped) {
-        if let (Some(d), Some(ba)) = (&vc.default, info.base_attnum_from(level, vc.attnum)) {
-            if let Some(bc) = tt.columns.get_mut((ba as usize).saturating_sub(1)) {
+        if let (Some(d), Some(ba)) = (&vc.default, info.base_attnum_from(level, vc.attnum))
+            && let Some(bc) = tt.columns.get_mut((ba as usize).saturating_sub(1)) {
                 bc.default = Some(d.clone());
             }
-        }
     }
 }
 
@@ -883,12 +881,11 @@ fn substitute_view_columns(info: &ViewInfo, expr: &mut BoundExpr, rt: u32) -> Re
             return Err(PgError::unimplemented("SQL-25", "this view column in ON CONFLICT"));
         };
         super::rule_walk::walk_expr(&mut column, 0, &mut |inner: &mut BoundExpr, _| -> Result<bool> {
-            if let ExprKind::Column(c) = &mut inner.kind {
-                if c.levels_up == 0 {
+            if let ExprKind::Column(c) = &mut inner.kind
+                && c.levels_up == 0 {
                     c.levels_up = depth;
                     c.rt_index = rt;
                 }
-            }
             Ok(false)
         })?;
         *e = column;
@@ -1127,7 +1124,7 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
         })
         .collect();
     let first = changes.first().copied();
-    let saved = std::mem::replace(&mut b.merge_kinds, Some(changes));
+    let saved = b.merge_kinds.replace(changes);
     let info = analyze_view(b, &view, first);
     b.merge_kinds = saved;
     let info = info?;

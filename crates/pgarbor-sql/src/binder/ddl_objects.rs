@@ -128,12 +128,11 @@ fn conflicting_options(pos: Option<u32>) -> PgError {
 /// connected database is 0A000 (cross-database reference).
 fn target_name(b: &mut Binder, name: &ObjectName) -> Result<(Option<String>, String, Option<u32>)> {
     let q = b.qual(name)?;
-    if let Some(cat) = &q.catalog {
-        if *cat != b.ctx.session.database {
+    if let Some(cat) = &q.catalog
+        && *cat != b.ctx.session.database {
             let full = format!("{}.{}.{}", cat, q.schema.as_deref().unwrap_or(""), q.name);
             return Err(diag::cross_database_relation(&full, q.pos));
         }
-    }
     Ok((q.schema, q.name, q.pos))
 }
 
@@ -861,13 +860,12 @@ pub fn bind_create_domain(b: &mut Binder, stmt: &Statement) -> Result<BoundState
             TableConstraint::Check(check)
                 if matches!(&*check.expr, Expr::Identifier(id) if refused_domain_qualifier(&id.value).is_some()) =>
             {
-                if let Expr::Identifier(id) = &*check.expr {
-                    if let Some((state, message)) = refused_domain_qualifier(&id.value) {
+                if let Expr::Identifier(id) = &*check.expr
+                    && let Some((state, message)) = refused_domain_qualifier(&id.value) {
                         let mut e = PgError::new(state, message);
                         e.position = b.pos_span(id.span);
                         return Err(e);
                     }
-                }
             }
             TableConstraint::Check(check)
                 if matches!(&*check.expr, Expr::Identifier(id)
@@ -1067,7 +1065,7 @@ fn database_connection_limit(options: &[DatabaseOption]) -> Result<Option<i32>> 
 pub(super) fn bind_alter_database_options(name: String, options: &[DatabaseOption]) -> Result<AlterAction> {
     for (i, option) in options.iter().enumerate() {
         if !["is_template", "allow_connections", "connection_limit", "tablespace"].contains(&option.name.as_str()) {
-            return Err(diag::syntax(&format!("option \"{}\" not recognized", option.name), option.pos));
+            return Err(diag::syntax(format!("option \"{}\" not recognized", option.name), option.pos));
         }
         if options.iter().take(i).any(|o| o.name == option.name) {
             return Err(conflicting_options(option.pos));

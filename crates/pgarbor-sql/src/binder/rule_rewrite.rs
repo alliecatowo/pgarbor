@@ -566,11 +566,10 @@ fn rewrite_one(
             }
             products.push(action);
         }
-        if rule.instead {
-            if let Some(q) = qual {
+        if rule.instead
+            && let Some(q) = qual {
                 conditions.push(q);
             }
-        }
     }
 
     if has_returning(&stmt) && returned.is_none() && rules.iter().any(|r| r.instead) {
@@ -679,11 +678,10 @@ fn returning_mut(stmt: &mut BoundStatement) -> Option<&mut Vec<TargetEntry>> {
 
 /// Turn a reference to the OLD / NEW level, `depth` levels up from `e`, into a placeholder.
 fn mark(e: &mut BoundExpr, depth: u32) {
-    if let ExprKind::Column(c) = &mut e.kind {
-        if c.levels_up == depth && (c.rt_index == OLD_RT || c.rt_index == NEW_RT) {
+    if let ExprKind::Column(c) = &mut e.kind
+        && c.levels_up == depth && (c.rt_index == OLD_RT || c.rt_index == NEW_RT) {
             c.rt_index = if c.rt_index == OLD_RT { OLD_MARK } else { NEW_MARK };
         }
-    }
 }
 
 /// Whether an action or the condition of its rule reads OLD or NEW.
@@ -759,11 +757,10 @@ fn set_together_error() -> PgError {
 
 /// The system columns of OLD and NEW that the placeholders below `e` read.
 fn note_system(e: &BoundExpr, found: &mut Vec<i16>) {
-    if let ExprKind::Column(c) = &e.kind {
-        if (c.rt_index == OLD_MARK || c.rt_index == NEW_MARK) && c.attnum < 0 && !found.contains(&c.attnum) {
+    if let ExprKind::Column(c) = &e.kind
+        && (c.rt_index == OLD_MARK || c.rt_index == NEW_MARK) && c.attnum < 0 && !found.contains(&c.attnum) {
             found.push(c.attnum);
         }
-    }
 }
 
 impl Source {
@@ -806,8 +803,8 @@ impl Source {
     /// Point every placeholder below `stmt` at range entry `rt` of the level `home` levels deep.
     fn resolve(&self, stmt: &mut BoundStatement, rt: u32, home: u32) -> Result<()> {
         walk_stmt(stmt, 0, &mut |e, depth| {
-            if let ExprKind::Column(c) = &mut e.kind {
-                if c.rt_index == OLD_MARK || c.rt_index == NEW_MARK {
+            if let ExprKind::Column(c) = &mut e.kind
+                && (c.rt_index == OLD_MARK || c.rt_index == NEW_MARK) {
                     if depth < home {
                         return Err(unsupported("OLD or NEW in this part of a rule action"));
                     }
@@ -831,7 +828,6 @@ impl Source {
                     c.rt_index = rt;
                     c.levels_up = depth - home;
                 }
-            }
             Ok(false)
         })
     }
@@ -918,7 +914,7 @@ impl Source {
                     let assigned = upd
                         .assignments
                         .iter()
-                        .find_map(|a| a.targets.iter().any(|t| t.attnum == c.attnum).then_some(a));
+                        .find(|a| a.targets.iter().any(|t| t.attnum == c.attnum));
                     let expr = match assigned {
                         Some(a) => match assigned_value(a, c.attnum) {
                             Some(v) if matches!(v.kind, ExprKind::SetToDefault { .. }) => {
@@ -1402,22 +1398,20 @@ fn shift_update_rt(u: &mut crate::ir::BoundUpdate) -> Result<()> {
         shift_from(item)?;
     }
     super::rule_walk::walk_update(u, 0, &mut |e, depth| {
-        if let ExprKind::Column(c) = &mut e.kind {
-            if c.levels_up == depth && c.rt_index >= 1 {
+        if let ExprKind::Column(c) = &mut e.kind
+            && c.levels_up == depth && c.rt_index >= 1 {
                 c.rt_index = c.rt_index.checked_add(1).ok_or_else(|| limit_exceeded("too many range entries"))?;
             }
-        }
         Ok(false)
     })
 }
 
 /// Join an action with the affected rows, if there are any to join, and apply conditions to it.
 fn attach(action: &mut BoundStatement, source: Option<&Source>, quals: [Option<&BoundExpr>; 2]) -> Result<()> {
-    if let BoundStatement::Query(q) = action {
-        if matches!(q.body, QueryBody::Values(_)) {
+    if let BoundStatement::Query(q) = action
+        && matches!(q.body, QueryBody::Values(_)) {
             wrap_set_body(q)?;
         }
-    }
     let join = |range_table: &mut Vec<RangeEntry>, from: &mut Vec<FromItem>| -> Result<u32> {
         let Some(source) = source else { return Ok(0) };
         range_table.push(source.entry.clone());
@@ -1592,11 +1586,10 @@ fn as_query_source(ins: &mut BoundInsert) -> Result<()> {
 pub(super) fn deepen(mut expr: BoundExpr, by: u32) -> Result<BoundExpr> {
     if by > 0 {
         walk_expr(&mut expr, 0, &mut |e, depth| {
-            if let ExprKind::Column(c) = &mut e.kind {
-                if c.levels_up >= depth {
+            if let ExprKind::Column(c) = &mut e.kind
+                && c.levels_up >= depth {
                     c.levels_up += by;
                 }
-            }
             Ok(false)
         })?;
     }
@@ -1624,8 +1617,8 @@ fn restrict(mut stmt: BoundStatement, source: &Source, conditions: Vec<BoundExpr
             for q in conditions {
                 let mut q = not_true(q);
                 walk_expr(&mut q, 0, &mut |e, depth| {
-                    if let ExprKind::Column(c) = &mut e.kind {
-                        if c.rt_index == OLD_MARK || c.rt_index == NEW_MARK {
+                    if let ExprKind::Column(c) = &mut e.kind
+                        && (c.rt_index == OLD_MARK || c.rt_index == NEW_MARK) {
                             if c.attnum == 0 {
                                 let new = c.rt_index == NEW_MARK;
                                 e.kind = ExprKind::Row(Box::new(source.whole_row(new, 1, depth)?));
@@ -1639,7 +1632,6 @@ fn restrict(mut stmt: BoundStatement, source: &Source, conditions: Vec<BoundExpr
                             c.rt_index = 1;
                             c.levels_up = depth;
                         }
-                    }
                     Ok(false)
                 })?;
                 sel.where_ = Some(conjoin(sel.where_.take(), q));
@@ -1679,12 +1671,11 @@ fn restrict(mut stmt: BoundStatement, source: &Source, conditions: Vec<BoundExpr
                     c.rt_index = target_rt;
                     c.levels_up = depth;
                     if new {
-                        if let Some(t) = &target {
-                            if let Some(generated) = new_generated(t, attnum, target_rt, &assignments, depth)? {
+                        if let Some(t) = &target
+                            && let Some(generated) = new_generated(t, attnum, target_rt, &assignments, depth)? {
                                 *e = generated;
                                 return Ok(true);
                             }
-                        }
                         let value = assignments.iter().find(|a| a.targets.iter().any(|t| t.attnum == attnum));
                         if let Some(a) = value {
                             let value = assigned_value(a, attnum).ok_or_else(set_together_error)?;
@@ -1732,11 +1723,10 @@ fn substitute_returning(
     let mut out = list.clone();
     for target in &mut out {
         // A column of the statement's target stays that relation's column in the row description.
-        if let (ExprKind::Column(c), Some(table)) = (&target.expr.kind, relation) {
-            if c.levels_up == 0 && c.rt_index == target_rt && c.attnum > 0 {
+        if let (ExprKind::Column(c), Some(table)) = (&target.expr.kind, relation)
+            && c.levels_up == 0 && c.rt_index == target_rt && c.attnum > 0 {
                 target.origin = Some(ColumnOrigin { table, attnum: c.attnum });
             }
-        }
         walk_expr(&mut target.expr, 0, &mut |e, depth| {
             let ExprKind::Column(c) = &e.kind else { return Ok(false) };
             if c.levels_up != depth {
@@ -1792,11 +1782,10 @@ fn row_version_of(action: &mut BoundStatement, mut expr: BoundExpr, which: Pseud
     }
     let version_rt = *version_rt;
     walk_expr(&mut expr, 0, &mut |e, depth| {
-        if let ExprKind::Column(c) = &mut e.kind {
-            if c.levels_up == depth && c.rt_index == target_rt {
+        if let ExprKind::Column(c) = &mut e.kind
+            && c.levels_up == depth && c.rt_index == target_rt {
                 c.rt_index = version_rt;
             }
-        }
         Ok(false)
     })?;
     let is_update = matches!(action, BoundStatement::Update(_));

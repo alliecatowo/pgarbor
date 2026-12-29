@@ -249,11 +249,10 @@ pub(super) fn is_strict_in_all(body: &BoundExpr, params: usize) -> bool {
             ExprKind::Op(o) => builtin_proc(o.op.proc).is_some_and(|p| p.strict),
             _ => false,
         };
-        if let ExprKind::Param(p) = &e.kind {
-            if let Some(slot) = (*p as usize).checked_sub(1).and_then(|i| seen.get_mut(i)) {
+        if let ExprKind::Param(p) = &e.kind
+            && let Some(slot) = (*p as usize).checked_sub(1).and_then(|i| seen.get_mut(i)) {
                 *slot = true;
             }
-        }
         strict
     });
     strict && seen.into_iter().all(|s| s)

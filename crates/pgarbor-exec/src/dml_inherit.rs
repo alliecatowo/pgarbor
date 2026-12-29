@@ -153,6 +153,9 @@ fn lock_member(
 /// UPDATE one row of member `member` of the target `td` (module docs). Returns the new image in the
 /// target's layout.
 #[allow(clippy::too_many_arguments)]
+type UpdatedMember = (Oid, Vec<Datum>, Oid, Vec<Datum>);
+type MoveOutcome = (Option<Rc<TableDesc>>, Vec<Datum>);
+
 pub fn update_member(
     ex: &mut Executor,
     td: &TableDesc,
@@ -162,7 +165,7 @@ pub fn update_member(
     input: &[Datum],
     member: Oid,
     rowid: u64,
-) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
+) -> Result<Option<UpdatedMember>> {
     let mtd = table_desc(&*ex.cx, member)?;
     rowstore::check_not_self_modified(ex, member, rowid, "updated")?;
     let mode = dml_update::member_lock_mode(ex, td, &mtd, target, spec, Some(input))?;
@@ -195,7 +198,7 @@ pub fn update_locked_member(
     rowid: u64,
     old_member: Vec<Datum>,
     old_policy: Option<WcoKind>,
-) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
+) -> Result<Option<UpdatedMember>> {
     write_member(ex, td, target, spec, input, mtd, rowid, old_member, old_policy, None)
 }
 
@@ -212,7 +215,7 @@ fn write_member(
     old_member: Vec<Datum>,
     old_policy: Option<WcoKind>,
     computed: Option<Vec<Datum>>,
-) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
+) -> Result<Option<UpdatedMember>> {
     let old_parent = partition::convert_row(mtd, td, &old_member);
     let new_parent = match computed {
         Some(first) => {
@@ -276,7 +279,7 @@ pub(crate) fn update_or_move(
     new: Vec<Datum>,
     modified: &[i16],
     computed: &[i16],
-) -> Result<Option<(Option<Rc<TableDesc>>, Vec<Datum>)>> {
+) -> Result<Option<MoveOutcome>> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let new = crate::triggers::before_row_computing(ex.cx, mtd, event, Some(old), new, modified)?;
     let Some(new) = new else { return Ok(None) };

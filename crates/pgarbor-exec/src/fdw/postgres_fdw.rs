@@ -412,12 +412,11 @@ pub fn split_filter(info: &RemoteTableInfo, filter: Option<&BoundExpr>) -> Resul
     let mut conjuncts = Vec::new();
     flatten_and(expr, &mut conjuncts);
     for c in conjuncts {
-        if is_foreign_expr(info, c) {
-            if let Some(sql) = deparse_expr(info, c)? {
+        if is_foreign_expr(info, c)
+            && let Some(sql) = deparse_expr(info, c)? {
                 remote_parts.push(sql);
                 continue;
             }
-        }
         local_parts.push(c.clone());
     }
     let pushed = (!remote_parts.is_empty()).then(|| remote_parts.join(" AND "));
@@ -535,9 +534,17 @@ fn finish_cursor(conn: &mut Conn, cursor: &str, own_txn: bool, rollback: bool) {
     if own_txn { let _ = conn.execute("COMMIT", &|| Ok(())); }
 }
 
+struct OpenScan {
+    conn: Conn,
+    cursor: String,
+    own_txn: bool,
+    rows: std::vec::IntoIter<Row>,
+    eof: bool,
+}
+
 enum ScanState {
     Idle,
-    Open { conn: Conn, cursor: String, own_txn: bool, rows: std::vec::IntoIter<Row>, eof: bool },
+    Open(Box<OpenScan>),
     Done,
 }
 
@@ -559,7 +566,8 @@ pub fn scan(cx: &ExecContext, table: Oid, pushed_where: Option<&str>) -> Result<
 
 impl PgFdwRows {
     fn finish_state(&mut self, next: ScanState, rollback: bool) {
-        if let ScanState::Open { mut conn, cursor, own_txn, .. } = std::mem::replace(&mut self.state, next) {
+        if let ScanState::Open(s) = std::mem::replace(&mut self.state, next) {
+            let OpenScan { mut conn, cursor, own_txn, .. } = *s;
             finish_cursor(&mut conn, &cursor, own_txn, rollback);
         }
     }
@@ -567,18 +575,17 @@ impl PgFdwRows {
     fn open_cursor(&mut self, cx: &mut ExecContext) -> Result<()> {
         let mut conn = super::connect::open(cx, &self.info.server_name)?;
         let own_txn = conn.txn_status == b'I';
-        if own_txn {
-            if let Outcome::Failed(r) = conn.execute("BEGIN", &|| cx.check_interrupts())? {
+        if own_txn
+            && let Outcome::Failed(r) = conn.execute("BEGIN", &|| cx.check_interrupts())? {
                 return Err(remote_error(&r, &self.info.server_name));
             }
-        }
         let cursor = "pgarbor_fdw_c1".to_string();
         let declare = format!("DECLARE {} CURSOR FOR {}", quote_identifier(&cursor)?, self.sql);
         if let Outcome::Failed(r) = conn.execute(&declare, &|| cx.check_interrupts())? {
             finish_cursor(&mut conn, &cursor, own_txn, true);
             return Err(remote_error(&r, &self.info.server_name));
         }
-        self.state = ScanState::Open { conn, cursor, own_txn, rows: Vec::new().into_iter(), eof: false };
+        self.state = ScanState::Open(Box::new(OpenScan { conn, cursor, own_txn, rows: Vec::new().into_iter(), eof: false }));
         Ok(())
     }
 
@@ -593,16 +600,16 @@ impl ForeignRows for PgFdwRows {
         if matches!(self.state, ScanState::Idle) { self.open_cursor(ex.cx)?; }
         loop {
             match &mut self.state {
-                ScanState::Open { rows, eof, .. } => {
-                    if let Some(row) = rows.next() { return Ok(Some(row)); }
-                    if *eof { break; }
+                ScanState::Open(s) => {
+                    if let Some(row) = s.rows.next() { return Ok(Some(row)); }
+                    if s.eof { break; }
                 }
                 _ => return Ok(None),
             }
             let (outcome, styles) = match &mut self.state {
-                ScanState::Open { conn, cursor, .. } => {
-                    let sql = format!("FETCH {} FROM {}", self.fetch_size, quote_identifier(cursor)?);
-                    (conn.execute(&sql, &|| ex.cx.check_interrupts()), conn.styles.clone())
+                ScanState::Open(s) => {
+                    let sql = format!("FETCH {} FROM {}", self.fetch_size, quote_identifier(&s.cursor)?);
+                    (s.conn.execute(&sql, &|| ex.cx.check_interrupts()), s.conn.styles.clone())
                 }
                 _ => return Ok(None),
             };
@@ -618,9 +625,9 @@ impl ForeignRows for PgFdwRows {
                     let decoded = decode_remote_rows(ex.cx, self.info.columns.len(), &live, columns.len(), rrows, &styles)
                         .inspect_err(|_| self.finish_state(ScanState::Done, true))?;
                     let hit_eof = decoded.len() < self.fetch_size;
-                    if let ScanState::Open { rows, eof, .. } = &mut self.state {
-                        *rows = decoded.into_iter();
-                        *eof = hit_eof;
+                    if let ScanState::Open(s) = &mut self.state {
+                        s.rows = decoded.into_iter();
+                        s.eof = hit_eof;
                     }
                 }
             }

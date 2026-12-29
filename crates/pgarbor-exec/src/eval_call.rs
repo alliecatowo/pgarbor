@@ -16,9 +16,9 @@
 //! * `FuncImpl::Set` / retset=true in a scalar position: XX000 (the planner puts SRFs in `ProjectSet`
 //!   / `FunctionScan`, see `eval_srf`);
 //! * `FuncImpl::Aggregate` / `Window`: XX000 `aggregate function called as a plain function`.
-//! `FuncCtx` = `{env: &cx.se.env, io: &cx.se.io, session: &ExecSessionContext, arg_types (the static
+//!   `FuncCtx` = `{env: &cx.se.env, io: &cx.se.io, session: &ExecSessionContext, arg_types (the static
 //! types of the argument expressions), result_type: e.ty, collation: 0}`; build it with
-//! [`with_func_ctx`].
+//!   [`with_func_ctx`].
 //!
 //! `Op(o)`: identical, using `o.op.proc` as the function and `o.args` (1 or 2 arguments).
 //! [`call_operator`] evaluates an `OpRef` over ALREADY evaluated datums (used by NULLIF, row
@@ -394,11 +394,10 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
     }
     let handle = resolve_handle(ex, f.func, &f.name)?;
     let (mut args, mut arg_types) = eval_args(ex, &f.args, row)?;
-    if f.identity_next {
-        if let [Datum::Oid(sequence)] = args.as_slice() {
+    if f.identity_next
+        && let [Datum::Oid(sequence)] = args.as_slice() {
             return session_fns::identity_nextval(ex, *sequence);
         }
-    }
     if f.packed_arg {
         match args.as_slice() {
             [Datum::Null, ..] => return Ok(Datum::Null),

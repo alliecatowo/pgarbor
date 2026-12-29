@@ -154,8 +154,8 @@ pub fn arrange(elements: &[RawStatement], schema: &str) -> Result<Vec<RawStateme
         let Some(name) = target_name(stmt) else { continue };
         // The parser puts clauses that the AST lacks in front of the name, as parts that begin with a NUL.
         let own = name.0.len().saturating_sub(1);
-        let written = name.0.iter().take(own).filter_map(|p| p.as_ident()).filter(|i| !i.value.starts_with('\0'));
-        let written = written.last().map(fold_ident);
+        let mut written = name.0.iter().take(own).filter_map(|p| p.as_ident()).filter(|i| !i.value.starts_with('\0'));
+        let written = written.next_back().map(fold_ident);
         match written {
             Some(s) if s != schema => {
                 return Err(PgError::new(

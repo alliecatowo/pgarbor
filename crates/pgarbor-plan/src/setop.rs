@@ -14,6 +14,7 @@
 //! * `vars` of the result: `Column`-free placeholders - use the LEFT child's `vars` for `vars`
 //!   (positions are what matter) with `out` = the set-op output (names of the left child, common types);
 //!   `rels` empty.
+//!
 //! Operator precedence/nesting is already in the bound tree.
 //!
 //! ## Physical
@@ -141,16 +142,16 @@ fn wrap_setop(op: SetOpKind, all: bool, types: &[TypeId], collations: &[Oid], le
 pub(crate) fn union_leaves<'p>(s: &'p LogicalSetOp, distinct: bool, out: &mut Vec<&'p LogicalPlan>) {
     let types = |lp: &LogicalPlan| lp.out.iter().map(|c| c.ty).collect::<Vec<_>>();
     for (side, other) in [(&s.left, &s.right), (&s.right, &s.left)] {
-        let below = match &side.node {
-            LogicalNode::SetOp(below) => Some(below),
+        let below: Option<&LogicalSetOp> = match &side.node {
+            LogicalNode::SetOp(below) => Some(below.as_ref()),
             LogicalNode::Distinct(d) if distinct && !d.on => match &d.input.node {
-                LogicalNode::SetOp(below) => Some(below),
+                LogicalNode::SetOp(below) => Some(below.as_ref()),
                 _ => None,
             },
             _ => None,
         };
         let parent_types = types(other);
-        let same = |below: &&Box<LogicalSetOp>| {
+        let same = |below: &&LogicalSetOp| {
             below.kind == LogicalSetKind::UnionAll
                 && crate::optimizer::prepunion::same_union_signature(
                     true,
@@ -265,11 +266,10 @@ fn child(st: &mut PlannerState, lp: &LogicalPlan, collations: &[Oid], sorts: boo
         }
     }
     // PG `build_setop_child_paths`: propagate the cheapest partial path when parallel-safe and non-lateral.
-    if st.parallel_mode_ok && rel.consider_parallel && !has_outer_refs(lp) {
-        if let Some(partial) = rel.partial.first() {
+    if st.parallel_mode_ok && rel.consider_parallel && !has_outer_refs(lp)
+        && let Some(partial) = rel.partial.first() {
             all.add_partial(Path::clone(partial));
         }
-    }
     let groups = match has_groups(lp) {
         true => cheapest.rows,
         false => crate::join_size::groups(st, lp, &lp.vars, cheapest.rows)?.0,
@@ -556,9 +556,9 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
     // Only safe when every child carries a driving scan, because `Gather`'s `serial` list indexes
     // `driving_scans()` and would otherwise execute scanless children (e.g. `Result`) in every worker.
     let all_have_driving = inputs.iter().all(|i| !i.rel.partial.is_empty());
-    if st.parallel_mode_ok && rel.consider_parallel && all_have_driving {
-        if let Some(papath) = rel.partial.first().cloned() {
-            if let Some(mut gpath) = crate::append::gather_path(st, &papath) {
+    if st.parallel_mode_ok && rel.consider_parallel && all_have_driving
+        && let Some(papath) = rel.partial.first().cloned()
+            && let Some(mut gpath) = crate::append::gather_path(st, &papath) {
                 // PG `generate_union_paths` passes the union rel's own row estimate to
                 // `create_gather_path` rather than recomputing `partial_rows * divisor`, which
                 // can exceed `Append(Gather, ...)` by rounding and lose the fuzzy tie-break.
@@ -569,8 +569,6 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
                 }
                 rel.add(gpath);
             }
-        }
-    }
     Ok(rel)
 }
 

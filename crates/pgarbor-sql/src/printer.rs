@@ -174,7 +174,7 @@ fn print_as(
             }
             TextOwner::Domain(oid) => {
                 let base = match env.snapshot().type_obj(oid).map(|t| &t.def) {
-                    Some(TypeDef::Domain { base, .. }) => base.clone(),
+                    Some(TypeDef::Domain { base, .. }) => *base,
                     _ => return Err(PgError::internal(format!("type {oid} is not a domain"))),
                 };
                 table_expr_scope(b, "domain", &[("value".to_string(), base)])?;
@@ -207,7 +207,7 @@ fn tree_as(
         let converted = |b: &mut Binder, bound: BoundExpr| match &target {
             Some(to) if to.oid != bound.ty.oid || to.typmod != bound.ty.typmod => {
                 let arg = BoundArg::new(bound, None);
-                coerce_strict(b, &arg, to.clone(), CastContext::Assignment, CoercionForm::Implicit)
+                coerce_strict(b, &arg, *to, CastContext::Assignment, CoercionForm::Implicit)
             }
             _ => Ok(bound),
         };
@@ -224,7 +224,7 @@ fn tree_as(
             }
             TextOwner::Domain(oid) => {
                 let base = match env.snapshot().type_obj(oid).map(|t| &t.def) {
-                    Some(TypeDef::Domain { base, .. }) => base.clone(),
+                    Some(TypeDef::Domain { base, .. }) => *base,
                     _ => return Err(PgError::internal(format!("type {oid} is not a domain"))),
                 };
                 table_expr_scope(b, "domain", &[("value".to_string(), base)])?;

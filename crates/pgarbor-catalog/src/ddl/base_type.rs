@@ -252,14 +252,13 @@ impl<'a> CatalogTxn<'a> {
                 return Err(PgError::unimplemented(LEASE, "this type subscripting function"));
             }
         }
-        if let Some(what) = volatile {
-            if env.snapshot().function(f).is_some_and(|f| f.volatility == FuncVolatility::Volatile) {
+        if let Some(what) = volatile
+            && env.snapshot().function(f).is_some_and(|f| f.volatility == FuncVolatility::Volatile) {
                 self.notice(
                     invalid_definition(format!("{what} {} should not be volatile", name.display()))
                         .with_severity(Severity::Warning),
                 );
             }
-        }
         // A modifier function has to be PostgreSQL's own: its type says what the modifier means.
         let builtin = f < pgarbor_common::FIRST_NORMAL_OID;
         let known = match kind {

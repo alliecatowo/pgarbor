@@ -398,13 +398,12 @@ pub fn bind_with(b: &mut Binder, with: &With, top_level: bool) -> Result<Vec<Bou
         let scope = b.scopes.len();
         b.cte_frames.push(CteFrame { names: names.clone(), scope, ..CteFrame::default() });
         let frame = b.cte_frames.len() - 1;
-        if with.recursive {
-            if let Some(f) = b.cte_frames.last_mut() {
+        if with.recursive
+            && let Some(f) = b.cte_frames.last_mut() {
                 for name in &names {
                     f.entries.push(pending_entry(name));
                 }
             }
-        }
         match analyze_all(b, with, top_level, &names, frame) {
             Ok(bound) => return Ok(bound),
             Err(Attempt::Fail(e)) => {
@@ -608,11 +607,10 @@ fn analyze_query(
 ) -> Result<BoundCte> {
     let aliases = column_aliases(b, cte);
     let clauses = cte_search::Clauses::of(cte)?;
-    if let (Some(c), true) = (&clauses, recursive_with) {
-        if !matches!(cte.query.body.as_ref(), SetExpr::SetOperation { op: SetOperator::Union, .. }) {
+    if let (Some(c), true) = (&clauses, recursive_with)
+        && !matches!(cte.query.body.as_ref(), SetExpr::SetOperation { op: SetOperator::Union, .. }) {
             return Err(err_at(SqlState::SYNTAX_ERROR, "WITH query is not recursive".to_string(), c.position()));
         }
-    }
     if !recursive_with {
         // PG analyzes the body first: a self reference that is not recursive is 42P01 before the clause is refused.
         let mut bq = select::bind_subselect(b, &cte.query, &[])?;

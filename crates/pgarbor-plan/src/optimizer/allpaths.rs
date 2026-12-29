@@ -33,7 +33,7 @@ impl PlannerInfo {
             let relids = Relids::one(id);
             let Some(entry) = self.p.entry(id) else { continue };
             let table = entry.table().cloned();
-            let mut rel = RelOptInfo::new(RelOptKind::BaseRel, relids, entry.rows, self.p.width(st, relids));
+            let mut rel = RelOptInfo::new(RelOptKind::Base, relids, entry.rows, self.p.width(st, relids));
             rel.relid = id;
             rel.joininfo.clone_from(&entry.joins);
             rel.lateral_relids = entry.reads_all;
@@ -169,7 +169,7 @@ impl PlannerInfo {
             let mut parents: Vec<(RelId, Rc<Translation>)> = above.iter().map(|(rel, t)| (*rel, Rc::new(t.then(&m.from_parent)))).collect();
             parents.push((parent, Rc::new(m.from_parent.clone())));
             let p = &self.rels[parent];
-            let mut child = RelOptInfo::new(RelOptKind::OtherMemberRel, relids, 0.0, 0.0);
+            let mut child = RelOptInfo::new(RelOptKind::OtherMember, relids, 0.0, 0.0);
             child.relid = m.rt;
             child.consider_startup = p.consider_startup;
             child.consider_param_startup = p.consider_param_startup;
@@ -206,11 +206,10 @@ impl PlannerInfo {
                 if self.rels[child].live_children.is_empty() {
                     continue;
                 }
-                if let Some(c) = &mut self.rels[child].child {
-                    if let Some(entry) = Rc::make_mut(c).members.get_mut(&id) {
+                if let Some(c) = &mut self.rels[child].child
+                    && let Some(entry) = Rc::make_mut(c).members.get_mut(&id) {
                         entry.1 = rows;
                     }
-                }
                 self.add_live_child(parent, child, m.place);
             } else {
                 let (stored, workers) = crate::parallel::table_in_worker(st, m.table);
@@ -872,11 +871,10 @@ impl PlannerInfo {
             if self.truncate_useless_pathkeys(&self.rels[rel], std::slice::from_ref(&key)).is_empty() {
                 continue;
             }
-            if let Ok(spec) = self.p.sort_key(st, &key, own) {
-                if !out.iter().any(|o| o.first() == Some(&spec)) {
+            if let Ok(spec) = self.p.sort_key(st, &key, own)
+                && !out.iter().any(|o| o.first() == Some(&spec)) {
                     out.push(vec![spec]);
                 }
-            }
         }
         out
     }
@@ -1291,13 +1289,13 @@ mod tests {
         };
         let st = PlannerState::new(&ctx);
         let (mut root, lp) = test_root(&env, opts);
-        let mut parent = RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 50.0, 20.0);
+        let mut parent = RelOptInfo::new(RelOptKind::Base, Relids::one(1), 50.0, 20.0);
         parent.consider_parallel = true;
         let parent_id = root.add_rel(parent);
         let mut children = Vec::new();
         // Mirror a_star..f_star where c_star and d_star have parallel_workers = 0.
         for (idx, (rows, workers)) in [(3.0, Some(1)), (4.0, Some(1)), (4.0, None), (16.0, None), (7.0, Some(1)), (16.0, Some(1))].into_iter().enumerate() {
-            let mut child = RelOptInfo::new(RelOptKind::OtherMemberRel, Relids::one(1), rows, 20.0);
+            let mut child = RelOptInfo::new(RelOptKind::OtherMember, Relids::one(1), rows, 20.0);
             child.consider_parallel = true;
             child.rel_parallel_workers = Some(workers.unwrap_or(0));
             let cid = root.add_rel(child);
@@ -1378,7 +1376,7 @@ mod tests {
             inherits: false,
         }));
         // Non-lateral planned node remains parallel-safe.
-        let mut non_lat = RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 1.0, 4.0);
+        let mut non_lat = RelOptInfo::new(RelOptKind::Base, Relids::one(1), 1.0, 4.0);
         non_lat.consider_parallel = true;
         let non_lat_id = root.add_rel(non_lat);
         root.set_planned_pathlist(&mut st, non_lat_id, 1)?;
@@ -1386,7 +1384,7 @@ mod tests {
         assert!(root.rels[non_lat_id].pathlist[0].parallel_safe);
 
         // Lateral planned node depends on outer PARAM_EXEC values and must not be marked parallel-safe.
-        let mut lat = RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 1.0, 4.0);
+        let mut lat = RelOptInfo::new(RelOptKind::Base, Relids::one(1), 1.0, 4.0);
         lat.consider_parallel = true;
         lat.lateral_relids = Relids::one(2);
         let lat_id = root.add_rel(lat);

@@ -25,8 +25,8 @@
 //!   n beyond the frame -> NULL. `IGNORE NULLS` (`call.ignore_nulls`) skips NULL values when counting
 //!   (0A000 in PG 18 for most functions; honor it only where PG does: lag/lead/first_value/last_value/
 //!   nth_value).
-//! Aggregates used as window functions (`call.is_agg`) are NOT handled here (`node_window` drives
-//! `pgarbor_types::agg` over the frame).
+//!   Aggregates used as window functions (`call.is_agg`) are NOT handled here (`node_window` drives
+//!   `pgarbor_types::agg` over the frame).
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_plan::plan::WindowCall;
 use pgarbor_sql::ir::BoundExpr;
@@ -218,14 +218,13 @@ pub(crate) fn ntile_column(ex: &mut Executor, call: &WindowCall, part: &WinParti
     let mut counter = 0u32;
     for i in 0..part.len() {
         ex.tick(&mut counter)?;
-        if state.is_none() {
-            if let Some(buckets) = int_value(&eval(ex, e, row_at(part, i)?)?)? {
+        if state.is_none()
+            && let Some(buckets) = int_value(&eval(ex, e, row_at(part, i)?)?)? {
                 if buckets <= 0 {
                     return Err(PgError::new(SqlState(*b"22014"), "argument of ntile must be greater than zero"));
                 }
                 state = Some((i, buckets));
             }
-        }
         out.push(match state {
             None => Datum::Null,
             Some((first, buckets)) => {

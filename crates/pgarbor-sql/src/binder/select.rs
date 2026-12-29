@@ -374,7 +374,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
         }
         SetExpr::SetOperation { op, set_quantifier, left, right } => {
             let child = QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: qctx.keep_unknown_outputs };
-            let setop_bq = setop::bind_set_operation(b, op, set_quantifier, &**left, &**right, &child)?;
+            let setop_bq = setop::bind_set_operation(b, op, set_quantifier, left, right, &child)?;
             let BoundQuery { body, output, .. } = setop_bq;
             order::check_setop_order_qualifiers(b, order_items)?;
             let leaves = setop_leaf_outputs(&body);
@@ -389,7 +389,7 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             let order_by = order::bind_order_by_output(b, order_items, &output, &[])?;
             let (limit, offset, with_ties, limit_all) = bind_tail(b, q, !order_by.is_empty())?;
             let site = match &body {
-                QueryBody::Select(s) => LockSite::Select(&**s, &[]),
+                QueryBody::Select(s) => LockSite::Select(s, &[]),
                 _ => LockSite::SetOp,
             };
             let locking = bind_locking(b, &q.locks, site)?;
@@ -668,7 +668,7 @@ fn find_with_ties_keyword(text: &str, start: usize) -> Option<usize> {
         let whole = i == 0 || !is_word(bytes[i - 1]);
         if whole && bytes[i..i + 4].eq_ignore_ascii_case(b"WITH") && bytes.get(i + 4).is_some_and(|c| c.is_ascii_whitespace()) {
             let rest = text.get(i + 4..).unwrap_or("").trim_start();
-            if rest.len() >= 4 && rest.as_bytes()[..4].eq_ignore_ascii_case(b"TIES") && rest.as_bytes().get(4).map_or(true, |&c| !is_word(c)) {
+            if rest.len() >= 4 && rest.as_bytes()[..4].eq_ignore_ascii_case(b"TIES") && rest.as_bytes().get(4).is_none_or(|&c| !is_word(c)) {
                 return Some(i);
             }
         }
@@ -844,11 +844,10 @@ fn is_table_function(e: &BoundExpr) -> bool {
 /// `markQueryForLocking`).
 fn mark_locked(entry: &mut RangeEntry) {
     entry.access.lock = true;
-    if let RangeKind::Subquery { query } = &mut entry.kind {
-        if let QueryBody::Select(sel) = &mut query.body {
+    if let RangeKind::Subquery { query } = &mut entry.kind
+        && let QueryBody::Select(sel) = &mut query.body {
             sel.range_table.iter_mut().for_each(mark_locked);
         }
-    }
 }
 
 /// PG refuses a locking clause on a set operation, or on one of its arms, before it looks at the rest.
@@ -921,11 +920,10 @@ fn drop_made_up_aliases(b: &Binder, range_table: &mut [RangeEntry]) {
         if let RangeKind::Relation { name, pseudo: None, .. } = &entry.kind {
             if !entry.written_alias && entry.alias != *name && b.env.stored_alias_is_generated(&entry.alias) {
                 entry.alias.clone_from(name);
-            } else if entry.written_alias {
-                if let Some(written) = b.env.stored_written_alias(&entry.alias) {
+            } else if entry.written_alias
+                && let Some(written) = b.env.stored_written_alias(&entry.alias) {
                     entry.alias = written;
                 }
-            }
         }
     }
 }

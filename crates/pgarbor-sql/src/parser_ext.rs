@@ -123,7 +123,7 @@ fn is_foreign_object(h: &[String]) -> bool {
 /// `ALTER ... DEPENDS ON EXTENSION`, for every object kind that has it.
 fn is_depends_on_extension(tokens: &[TokenWithSpan]) -> bool {
     let words: Vec<&TokenWithSpan> = tokens.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).collect();
-    let at = |i: usize, w: &str| words.get(i).is_some_and(|t| is_word(*t, w));
+    let at = |i: usize, w: &str| words.get(i).is_some_and(|t| is_word(t, w));
     let skip_name = |mut i: usize| {
         if !matches!(words.get(i).map(|t| &t.token), Some(Token::Word(_))) {
             return None;
@@ -310,7 +310,7 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         // PostgreSQL raises 0A000 as soon as the DROP VALUE production reduces, even if another
         // token follows the label. Missing or non-string labels do not reach that production.
         let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "dropping an enum value is not implemented");
-        return Err(match cx.src.pos_of_span(cx.tokens[v].span.clone()) {
+        return Err(match cx.src.pos_of_span(cx.tokens[v].span) {
             Some(p) => e.with_position(p),
             None => e,
         });
@@ -622,7 +622,7 @@ fn at_word(cx: &Cx<'_>, kw: &str) -> bool {
 
 fn pos_here(cx: &Cx<'_>) -> Option<u32> {
     let t = cx.peek();
-    cx.src.pos_of_span(t.span.clone())
+    cx.src.pos_of_span(t.span)
 }
 
 fn if_not_exists(cx: &mut Cx<'_>) -> Result<bool> {
@@ -684,18 +684,17 @@ fn op_token_text(cx: &Cx<'_>, t: &TokenWithSpan) -> Option<String> {
 /// `all_Op`: read one operator (adjacent operator-character tokens), applying the lexer rules.
 fn all_op(cx: &mut Cx<'_>) -> Result<(String, Option<u32>)> {
     let first = cx.peek();
-    let pos = cx.src.pos_of_span(first.span.clone());
+    let pos = cx.src.pos_of_span(first.span);
     let mut toks: Vec<(String, TokenWithSpan)> = Vec::new();
     // Collect adjacent operator tokens without consuming.
     let mut idx = 0usize;
     loop {
         let t = cx.p.peek_nth_token(idx);
         let Some(text) = op_token_text(cx, &t) else { break };
-        if let Some((_, prev)) = toks.last() {
-            if prev.span.end != t.span.start {
+        if let Some((_, prev)) = toks.last()
+            && prev.span.end != t.span.start {
                 break;
             }
-        }
         // A comment start ends the operator (`--`, `/*`): the tokenizer already split them out.
         toks.push((text, t));
         idx += 1;
@@ -755,7 +754,7 @@ fn oper_name(cx: &mut Cx<'_>) -> Result<OperName> {
                 if schema.is_some() {
                     // catalog.schema.op: PG accepts it grammatically; keep the last two parts.
                 }
-                schema = Some(Ident { value: w.value.clone(), quote_style: w.quote_style, span: t.span.clone() });
+                schema = Some(Ident { value: w.value.clone(), quote_style: w.quote_style, span: t.span });
                 cx.p.next_token();
                 cx.p.next_token();
             }
@@ -794,7 +793,7 @@ fn oper_argtypes(cx: &mut Cx<'_>) -> Result<(OperArg, OperArg)> {
         let t = cx.peek();
         // A lone `(NONE)` is read as the start of `NONE, type`, so it fails at the `)`.
         if matches!(t.token, Token::RParen) && left.is_some() {
-            return Err(diag::syntax("missing argument", cx.src.pos_of_span(t.span.clone()))
+            return Err(diag::syntax("missing argument", cx.src.pos_of_span(t.span))
                 .with_hint("Use NONE to denote the missing argument of a unary operator."));
         }
         return Err(cx.fail_at(&t));
@@ -835,7 +834,7 @@ fn definition(cx: &mut Cx<'_>) -> Result<Vec<DefElem>> {
 /// `def_elem`: `ColLabel [= def_arg]`.
 fn def_elem(cx: &mut Cx<'_>) -> Result<DefElem> {
     let t = cx.peek();
-    let pos = cx.src.pos_of_span(t.span.clone());
+    let pos = cx.src.pos_of_span(t.span);
     let name = match &t.token {
         Token::Word(w) if op_token_text(cx, &t).is_none() => {
             if w.quote_style.is_some() {
@@ -848,7 +847,7 @@ fn def_elem(cx: &mut Cx<'_>) -> Result<DefElem> {
     };
     cx.p.next_token();
     let (arg, arg_pos) = if cx.token(&Token::Eq) {
-        let arg_pos = cx.src.pos_of_span(cx.peek().span.clone());
+        let arg_pos = cx.src.pos_of_span(cx.peek().span);
         (Some(def_arg(cx)?), arg_pos)
     } else {
         (None, None)
@@ -884,8 +883,8 @@ fn def_arg(cx: &mut Cx<'_>) -> Result<DefArg> {
     if op_token_text(cx, &t).is_some() {
         return Ok(DefArg::Operator(qual_all_op(cx)?));
     }
-    if let Token::Word(w) = &t.token {
-        if w.quote_style.is_none() {
+    if let Token::Word(w) = &t.token
+        && w.quote_style.is_none() {
             let lower = w.value.to_ascii_lowercase();
             if lower == "operator" && matches!(cx.p.peek_nth_token(1).token, Token::LParen) {
                 return Ok(DefArg::Operator(qual_all_op(cx)?));
@@ -905,7 +904,6 @@ fn def_arg(cx: &mut Cx<'_>) -> Result<DefArg> {
                 return Ok(DefArg::Keyword(lower));
             }
         }
-    }
     // A `Typename` whose type modifiers are expressions (`balkifnull(int8, int4)`, the function form
     // some options take): PG's grammar accepts any expression list there, and the name is all that
     // the option reads (`defGetQualifiedName`, `typenameTypeId`), so the expressions are parsed and
@@ -994,8 +992,8 @@ fn aggr_args(cx: &mut Cx<'_>) -> Result<AggrArgs> {
         cx.expect_token(&Token::RParen)?;
         // PG makeOrderedSetArgs.
         let ndirect = direct.len() as i32;
-        if let Some(last) = direct.last() {
-            if last.mode == Some(ArgMode::Variadic) {
+        if let Some(last) = direct.last()
+            && last.mode == Some(ArgMode::Variadic) {
                 let first_ordered = &ordered[0];
                 if ordered.len() != 1
                     || first_ordered.mode != Some(ArgMode::Variadic)
@@ -1012,7 +1010,6 @@ fn aggr_args(cx: &mut Cx<'_>) -> Result<AggrArgs> {
                 }
                 return Ok(AggrArgs { args: direct, order_by_at: ndirect, star: false });
             }
-        }
         direct.extend(ordered);
         return Ok(AggrArgs { args: direct, order_by_at: ndirect, star: false });
     }
@@ -1220,7 +1217,7 @@ fn parse_foreign_object(cx: &mut Cx<'_>) -> Result<ForeignStmt> {
 fn mapping_user(cx: &mut Cx<'_>) -> Result<Ident> {
     let t = cx.peek();
     if cx.word("USER") {
-        return Ok(Ident { value: "CURRENT_USER".to_string(), quote_style: None, span: t.span.clone() });
+        return Ok(Ident { value: "CURRENT_USER".to_string(), quote_style: None, span: t.span });
     }
     role_spec(cx)
 }
@@ -1295,7 +1292,7 @@ fn option_name(cx: &mut Cx<'_>) -> Result<Ident> {
     let t = cx.peek();
     let Token::Word(w) = &t.token else { return Err(cx.fail_at(&t)) };
     cx.p.next_token();
-    Ok(Ident { value: w.value.clone(), quote_style: w.quote_style, span: t.span.clone() })
+    Ok(Ident { value: w.value.clone(), quote_style: w.quote_style, span: t.span })
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1344,11 +1341,10 @@ struct PublicationItem {
 /// A `ColId`: any identifier that is not a reserved word.
 fn col_id(cx: &mut Cx<'_>) -> Result<Ident> {
     let t = cx.peek();
-    if let Token::Word(w) = &t.token {
-        if w.quote_style.is_none() && NON_COLID_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(&w.value)) {
+    if let Token::Word(w) = &t.token
+        && w.quote_style.is_none() && NON_COLID_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(&w.value)) {
             return Err(cx.fail_at(&t));
         }
-    }
     cx.ident()
 }
 
@@ -1405,7 +1401,7 @@ fn publication_objects(cx: &mut Cx<'_>) -> Result<Vec<PublicationItem>> {
 
 /// gram.y `preprocess_pubobj_list`: a continuation takes the kind of the item before it.
 fn preprocess_publication_objects(cx: &Cx<'_>, items: Vec<PublicationItem>) -> Result<Vec<PublicationObject>> {
-    let at = |t: &TokenWithSpan, message: &str| diag::syntax(message, cx.src.pos_of_span(t.span.clone()));
+    let at = |t: &TokenWithSpan, message: &str| diag::syntax(message, cx.src.pos_of_span(t.span));
     let mut kind = None;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
@@ -1599,7 +1595,7 @@ fn parse_alter_operator(cx: &mut Cx<'_>) -> Result<ExtStmt> {
 /// `operator_def_elem`: `ColLabel = NONE | ColLabel = operator_def_arg | ColLabel`.
 fn operator_def_elem(cx: &mut Cx<'_>) -> Result<DefElem> {
     let t = cx.peek();
-    let pos = cx.src.pos_of_span(t.span.clone());
+    let pos = cx.src.pos_of_span(t.span);
     let name = match &t.token {
         Token::Word(w) if op_token_text(cx, &t).is_none() => {
             if w.quote_style.is_some() {
@@ -1616,7 +1612,7 @@ fn operator_def_elem(cx: &mut Cx<'_>) -> Result<DefElem> {
             cx.p.next_token();
             (None, None)
         } else {
-            let arg_pos = cx.src.pos_of_span(cx.peek().span.clone());
+            let arg_pos = cx.src.pos_of_span(cx.peek().span);
             (Some(def_arg(cx)?), arg_pos)
         }
     } else {
@@ -1881,7 +1877,7 @@ fn parse_create_extension(cx: &mut Cx<'_>) -> Result<ExtStmt> {
             version = Some(word_or_sconst(cx)?);
         } else if cx.word("FROM") {
             let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "CREATE EXTENSION ... FROM is no longer supported");
-            return Err(match cx.src.pos_of_span(t.span.clone()) {
+            return Err(match cx.src.pos_of_span(t.span) {
                 Some(p) => e.with_position(p),
                 None => e,
             });

@@ -297,7 +297,7 @@ fn equal(ex: &mut Executor, idx: &IndexDesc, a: &[Datum], b: &[Datum]) -> Result
 }
 
 /// Index order; equal keys keep the order of their rows.
-fn sort(ex: &mut Executor, idx: &IndexDesc, entries: &mut Vec<Entry>) -> Result<()> {
+fn sort(ex: &mut Executor, idx: &IndexDesc, entries: &mut [Entry]) -> Result<()> {
     try_sort_by(entries, |a, b| compare_keys(ex, idx, &a.keys, &b.keys))
 }
 
@@ -415,12 +415,14 @@ pub(crate) fn look(ex: &mut Executor, idx: &IndexDesc, own: Option<u64>, row: &[
 }
 
 /// [`look`] among the entries `counts` accepts.
+type CountFn<'a> = &'a mut dyn FnMut(&mut Executor, &[u8], &[u8], u64) -> Result<Count>;
+
 fn look_that(
     ex: &mut Executor,
     idx: &IndexDesc,
     own: Option<u64>,
     row: &[Datum],
-    counts: &mut dyn FnMut(&mut Executor, &[u8], &[u8], u64) -> Result<Count>,
+    counts: CountFn<'_>,
 ) -> Result<Look> {
     let Some(keys) = keys_of(ex, idx, row)?.filter(|k| can_conflict(idx, k)) else { return Ok(Look::Clear) };
     let prefix = index_prefix(idx.oid);
@@ -485,7 +487,7 @@ pub(crate) fn find_equal_that(
     idx: &IndexDesc,
     own: Option<u64>,
     row: &[Datum],
-    counts: &mut dyn FnMut(&mut Executor, &[u8], &[u8], u64) -> Result<Count>,
+    counts: CountFn<'_>,
 ) -> Result<Option<(Entry, Vec<Datum>)>> {
     let mut ticks = 0u32;
     loop {
@@ -509,7 +511,7 @@ pub(crate) fn find_equal_once(
     own: Option<u64>,
     row: &[Datum],
     adds: Option<&[u8]>,
-    counts: &mut dyn FnMut(&mut Executor, &[u8], &[u8], u64) -> Result<Count>,
+    counts: CountFn<'_>,
 ) -> Result<Look> {
     let found = look_that(ex, idx, own, row, counts)?;
     if let Look::Clear = found {

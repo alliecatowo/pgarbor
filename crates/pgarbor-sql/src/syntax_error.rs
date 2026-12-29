@@ -114,11 +114,10 @@ fn parser_problem(msg: &str, src: &SourceMap, tokens: &[TokenWithSpan]) -> PgErr
     }
     // In a CREATE TABLE column list, `NOT` starts a column constraint and only `NULL` may follow it
     // (gram.y `ColConstraintElem`), so bison fails on the token after `NOT`, not on `NOT` itself.
-    if let Some(at) = found.and_then(|t| tokens.iter().position(|x| std::ptr::eq(x, t))) {
-        if is_not_in_create_table_column_list(tokens, at) {
+    if let Some(at) = found.and_then(|t| tokens.iter().position(|x| std::ptr::eq(x, t)))
+        && is_not_in_create_table_column_list(tokens, at) {
             found = tokens[at + 1..].iter().find(|t| !matches!(t.token, Token::Whitespace(_)));
         }
-    }
     if let Some(error) = found.and_then(|t| extra_numeric_modifier(t, src, tokens)) {
         return error;
     }
@@ -404,8 +403,8 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
 
     // sqlparser rejects a misplaced digit separator (`1__0`, `1_`, `1.5_e5`) inside the literal; PG's scanner
     // reads the whole run as `integer_junk` / `real_junk` and reports it from the literal's first character.
-    if message.contains("Unexpected character '_'") {
-        if let Some(off) = loc_off {
+    if message.contains("Unexpected character '_'")
+        && let Some(off) = loc_off {
             let bytes = text.as_bytes();
             let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
             let mut start = off;
@@ -423,7 +422,6 @@ fn tokenizer_problem(message: &str, loc: Option<Location>, src: &SourceMap) -> P
                 );
             }
         }
-    }
 
     match loc {
         Some(l) => error_at_location(l, src),

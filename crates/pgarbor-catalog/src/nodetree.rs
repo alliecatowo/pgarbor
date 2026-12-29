@@ -79,11 +79,10 @@ pub fn source_of(env: &CatalogEnv, rel: Oid, tree: &str, io: &IoConfig) -> Resul
     };
     if rel == 0 {
         for t in snap.data().types.values() {
-            if let TypeDef::Domain { base, default: Some(e), .. } = &t.def {
-                if let Some(found) = one(TextOwner::Constant, e, Some(base.clone())) {
+            if let TypeDef::Domain { base, default: Some(e), .. } = &t.def
+                && let Some(found) = one(TextOwner::Constant, e, Some(*base)) {
                     return Ok(Some(found));
                 }
-            }
         }
         for c in snap.data().constraints.values().filter(|c| c.is_domain_constraint()) {
             if let Some(found) = c.check.as_ref().and_then(|e| one(c.text_owner(), e, None)) {
@@ -94,13 +93,11 @@ pub fn source_of(env: &CatalogEnv, rel: Oid, tree: &str, io: &IoConfig) -> Resul
     }
     let Some(r) = snap.relation(rel) else { return Ok(None) };
     let over = TextOwner::Relation(rel);
-    if let Some((parent, text)) = &r.partition_of {
-        if let Some(parent) = snap.relation(*parent) {
-            if partition_bound(env, parent, text).as_deref() == Some(tree) {
+    if let Some((parent, text)) = &r.partition_of
+        && let Some(parent) = snap.relation(*parent)
+            && partition_bound(env, parent, text).as_deref() == Some(tree) {
                 return Ok(Some(PartitionBound::parse(text)?.to_sql_in(env, &key_types(parent), io)));
             }
-        }
-    }
     for c in &r.columns {
         if let Some(found) = c.default.as_ref().and_then(|d| one(over, &d.expr, Some(c.type_id))) {
             return Ok(Some(found));

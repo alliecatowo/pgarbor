@@ -194,7 +194,7 @@ impl<'a> Fmt<'a> {
     }
 
     /// The bytes of the character at the start of `rest`, in data in the encoding `embeds`.
-    fn character<'b>(embeds: Option<i32>, rest: &'b [u8]) -> Option<&'b [u8]> {
+    fn character(embeds: Option<i32>, rest: &[u8]) -> Option<&[u8]> {
         let encoding = embeds.filter(|_| rest.first().is_some_and(|&b| b >= 0x80))?;
         let length = announced_length(encoding, rest).clamp(1, rest.len());
         rest.get(..length)
@@ -301,11 +301,10 @@ fn require_server_role(cx: &ExecContext, role_name: &str, action: &str) -> Resul
     if graph.is_superuser(me) {
         return Ok(());
     }
-    if let Some(role) = snap.role_by_name(role_name) {
-        if graph.has_privs_of_role(me, role.oid)? {
+    if let Some(role) = snap.role_by_name(role_name)
+        && graph.has_privs_of_role(me, role.oid)? {
             return Ok(());
         }
-    }
     Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied to {action}"))
         .with_detail(format!("Only roles with privileges of the \"{role_name}\" role may {action}."))
         .with_hint("Anyone can COPY to stdout or from stdin. psql's \\copy command also works for anyone."))
@@ -1584,12 +1583,11 @@ impl CopyRows {
             };
             match row.map_err(|e| e.with_context_line(place.describe(&self.td.name, binary)))? {
                 Some(values) => return Ok(Some(values)),
-                None if self.done => {
-                    if self.skipped > 0 && fmt.opts.log_verbosity != CopyLogVerbosity::Silent {
+                None if self.done
+                    && self.skipped > 0 && fmt.opts.log_verbosity != CopyLogVerbosity::Silent => {
                         let rows = if self.skipped == 1 { "row was" } else { "rows were" };
                         ex.cx.notice(PgError::notice(format!("{} {rows} skipped due to data type incompatibility", self.skipped)));
                     }
-                }
                 None => {}
             }
         }
@@ -1731,12 +1729,11 @@ impl CopyFrom<'_> {
             return Ok(false);
         };
         let row = dml_insert::assemble_row(ex, self.td, self.spec, &values)?;
-        if let Some(w) = self.where_expr {
-            if !eval::eval_qual(ex, w, &row)? {
+        if let Some(w) = self.where_expr
+            && !eval::eval_qual(ex, w, &row)? {
                 self.excluded += 1;
                 return Ok(false);
             }
-        }
         let event = pgarbor_catalog::model::object::TriggerEvent::Insert;
         if self.td.kind == pgarbor_catalog::model::RelKind::View {
             // PG `CopyFrom`: a view's row goes to its INSTEAD OF INSERT row triggers, which store it.

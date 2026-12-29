@@ -13,7 +13,7 @@
 //! 3. Tag `SELECT n` when the query ran (PG tags CTAS as `SELECT n`); `WITH NO DATA` keeps the
 //!    `CREATE TABLE AS` tag because the query never starts. `AS EXECUTE ... WITH NO DATA` does start
 //!    the prepared query (privileges are checked) and fetches nothing from it: tag `SELECT 0`.
-//! `SELECT ... INTO t` arrives as the same node.
+//!    `SELECT ... INTO t` arrives as the same node.
 //!
 //! ## `populate_matview(cx, relation)` / `exec_refresh_matview_data`
 //! Re-run the materialized view's stored query: the view row's `ViewDef::query` text is bound to a
@@ -141,8 +141,8 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     };
     if n > 0 && !td.schema.starts_with("pg_temp_") && cx.txn.stats().is_some() {
         let pages = crate::heap_space::relation_pages(&mut *cx, oid)?;
-        if pages > 0 {
-            if let Some(stats) = cx.txn.stats() {
+        if pages > 0
+            && let Some(stats) = cx.txn.stats() {
                 stats.server().record_io(
                     cx.se.services.backend_pid(),
                     pgarbor_common::serverstats::IoContext::BulkWrite,
@@ -153,7 +153,6 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
                     },
                 );
             }
-        }
     }
     Ok(ExecResult::command(format!("SELECT {n}")))
 }
@@ -255,9 +254,44 @@ pub fn analyze_create_table_as(
         .ok_or_else(|| PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan"))
 }
 
+/// Fail closed (`42501`) if `mask` has any non-`Keep` policy active for `(role, branch)` on any
+/// relation OID in `oids`.
+pub(crate) fn check_matview_masking_oids(
+    cx: &ExecContext,
+    mask: Option<&crate::context::MaskConfig>,
+    oids: impl IntoIterator<Item = Oid>,
+) -> Result<()> {
+    let Some(mask) = mask else { return Ok(()) };
+    if mask.registry.policies().is_empty() {
+        return Ok(());
+    }
+    let snap = cx.se.env.snapshot();
+    for oid in oids {
+        let Some(rel) = snap.relation(oid) else { continue };
+        let schema = snap.namespace(rel.namespace).map(|n| n.name.as_str()).unwrap_or("public");
+        if mask.registry.policies().iter().any(|p| {
+            p.schema == schema
+                && p.table == rel.name
+                && p.should_mask(&mask.role, &mask.branch)
+                && p.rule != pgarbor_catalog::masking::MaskRule::Keep
+        }) {
+            return Err(PgError::new(
+                SqlState::INSUFFICIENT_PRIVILEGE,
+                format!(
+                    "permission denied: cannot create or refresh materialized view over masked relation \"{}.{}\"",
+                    schema, rel.name
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// `EXPLAIN ANALYZE CREATE MATERIALIZED VIEW`: create the view and fill it from the plan being explained,
 /// or only start that plan `WITH NO DATA`. The caller has set `collect_stats` and found the name free.
 pub fn analyze_create_matview(cx: &mut ExecContext, v: &BoundCreateView, plan: &Plan) -> Result<Vec<NodeActual>> {
+    let caller_mask = cx.masking().cloned();
+    check_matview_masking_oids(cx, caller_mask.as_ref(), plan.deps.relations.iter().chain(&plan.partitioned).copied())?;
     let spec = &v.spec;
     let before = cx.se.env.snapshot().clone();
     let (_, outcome) = crate::ddl_driver::run_ddl(cx, |ddl| ddl.create_view(spec))?;
@@ -352,10 +386,34 @@ pub(crate) fn populate_matview_concurrently(cx: &mut ExecContext, relation: Oid)
 }
 
 fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(u64, Vec<BuiltIndex>)> {
-    crate::spi::without_masking(cx, |cx| populate_unmasked(cx, relation, concurrently))
+    let caller_mask = cx.masking().cloned();
+    if let Some(mask) = caller_mask.as_ref() {
+        let dep_oids: Vec<Oid> = cx
+            .se
+            .env
+            .snapshot()
+            .relation(relation)
+            .and_then(|r| r.view.as_ref())
+            .map(|v| {
+                v.query
+                    .depends_on
+                    .iter()
+                    .filter(|a| a.class == pgarbor_catalog::model::ObjClass::Relation)
+                    .map(|a| a.oid)
+                    .collect()
+            })
+            .unwrap_or_default();
+        check_matview_masking_oids(cx, Some(mask), dep_oids)?;
+    }
+    crate::spi::without_masking(cx, |cx| populate_unmasked(cx, relation, concurrently, caller_mask.as_ref()))
 }
 
-fn populate_unmasked(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(u64, Vec<BuiltIndex>)> {
+fn populate_unmasked(
+    cx: &mut ExecContext,
+    relation: Oid,
+    concurrently: bool,
+    caller_mask: Option<&crate::context::MaskConfig>,
+) -> Result<(u64, Vec<BuiltIndex>)> {
     let query = {
         let snap = cx.se.env.snapshot();
         let rel = match snap.relation(relation) {
@@ -433,6 +491,7 @@ fn populate_unmasked(cx: &mut ExecContext, relation: Oid, concurrently: bool) ->
             pctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
             plan
         };
+        check_matview_masking_oids(cx, caller_mask, plan.deps.relations.iter().chain(&plan.partitioned).copied())?;
 
         // The query reads the pinned snapshot (see `exec_refresh_matview`); the old contents are
         // removed and the new rows written against the current one.
@@ -512,15 +571,14 @@ fn populate_unmasked(cx: &mut ExecContext, relation: Oid, concurrently: bool) ->
             built.push(crate::index_maint::build_index(&mut Executor::new(&mut rt, &mut *cx), &td, idx)?);
         }
         // The rows are matched by a unique index that is still there once the query has run, which may have dropped it.
-        if concurrently {
-            if !has_usable_matview_index(cx, relation)? {
+        if concurrently
+            && !has_usable_matview_index(cx, relation)? {
                 let name = cx.se.env.snapshot().relation(relation).map_or_else(String::new, |r| r.name.clone());
                 return Err(PgError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
                     format!("could not find suitable unique index on materialized view \"{name}\""),
                 ));
             }
-        }
         Ok((n, built))
     })
 }
@@ -554,12 +612,11 @@ pub(crate) fn with_restricted_search_path<T>(
         .with_record_shapes(caller.shared_record_shapes());
     // Embedded test sessions have no GUC store; they keep only the env below.
     cx.se.guc.push_nest()?;
-    if cx.se.guc.get("search_path").is_some() {
-        if let Err(e) = cx.se.guc.set("search_path", RESTRICTED, true) {
+    if cx.se.guc.get("search_path").is_some()
+        && let Err(e) = cx.se.guc.set("search_path", RESTRICTED, true) {
             let _ = cx.se.guc.pop_nest();
             return Err(e);
         }
-    }
     // Nothing fallible may come between the change above and the guard that undoes it.
     let outer_stored = cx.se.stored_env.clone();
     cx.se.stored_env.get_or_insert_with(|| caller.clone());
@@ -653,7 +710,7 @@ fn fetch_for_ctas(
     let Some(mask) = cx.masking().cloned() else {
         return stream.fetch(cx, max_rows);
     };
-    let mut rows = crate::spi::without_masking(cx, |cx| stream.fetch(cx, max_rows))?;
+    let mut rows = stream.fetch(cx, max_rows)?;
     crate::execute::apply_result_masking(&mask, desc, &mut rows, cx)?;
     Ok(rows)
 }
@@ -778,8 +835,8 @@ fn insert_batches(
         }
         for row in batch {
             // The stored encoding tells apart values that are equal but differ in image, as PG's `*=` does.
-            if let Some(seen) = distinct.as_mut().filter(|_| !row.iter().any(Datum::is_null)) {
-                if !seen.insert(pgarbor_types::tuple::encode_row(&row)?) {
+            if let Some(seen) = distinct.as_mut().filter(|_| !row.iter().any(Datum::is_null))
+                && !seen.insert(pgarbor_types::tuple::encode_row(&row)?) {
                     // Only the error shows the row, in its output form.
                     let types: Vec<TypeId> = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty).collect();
                     let text = pgarbor_types::record::output_record(&cx.se.io_ctx(), &types, &row)?;
@@ -789,7 +846,6 @@ fn insert_batches(
                     )
                     .with_detail(format!("Row: {text}")));
                 }
-            }
             if distinct.is_some() {
                 staged.push(row);
                 continue;
@@ -814,7 +870,7 @@ fn insert_output_row(
     inserted: u64,
     mut row: Vec<Datum>,
 ) -> Result<()> {
-    if inserted % INTERRUPT_EVERY == 0 {
+    if inserted.is_multiple_of(INTERRUPT_EVERY) {
         cx.check_interrupts()?;
     }
     // The columns that tell a method follow those of the table.
@@ -1034,18 +1090,45 @@ mod tests {
             run_sql(cx, "CREATE TABLE pii (id int, email text)")?;
             run_sql(cx, "INSERT INTO pii VALUES (1, 'alice@example.com')")?;
             let mut reg = MaskRegistry::new();
-            reg.register(MaskPolicy::new("public", "pii", "email", MaskRule::Redact));
+            reg.register(
+                MaskPolicy::new("public", "pii", "email", MaskRule::Redact)
+                    .with_exempt_role("auditor"),
+            );
+            cx.stmt.masking = Some(Rc::new(crate::context::MaskConfig {
+                registry: reg.clone(),
+                role: "analyst".into(),
+                branch: "main".into(),
+                salt: b"salt".to_vec(),
+            }));
+
+            // C-P0-1: Masked role is refused (42501) on CREATE MATERIALIZED VIEW over a masked relation.
+            let err = run_sql(cx, "CREATE MATERIALIZED VIEW mv_pii AS SELECT id, email FROM pii")
+                .err()
+                .expect("masked role must be denied CREATE MATERIALIZED VIEW");
+            assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+
+            // Exempt role succeeds and stores unmasked rows.
+            cx.stmt.masking = Some(Rc::new(crate::context::MaskConfig {
+                registry: reg.clone(),
+                role: "auditor".into(),
+                branch: "main".into(),
+                salt: b"salt".to_vec(),
+            }));
+            run_sql(cx, "CREATE MATERIALIZED VIEW mv_pii AS SELECT id, email FROM pii")?;
+            run_sql(cx, "INSERT INTO pii VALUES (2, 'bob@example.com')")?;
+            run_sql(cx, "REFRESH MATERIALIZED VIEW mv_pii")?;
+
+            // C-P0-1: Masked role is refused (42501) on REFRESH MATERIALIZED VIEW over a masked relation.
             cx.stmt.masking = Some(Rc::new(crate::context::MaskConfig {
                 registry: reg,
                 role: "analyst".into(),
                 branch: "main".into(),
                 salt: b"salt".to_vec(),
             }));
-
-            // C-P1-2: CREATE MATERIALIZED VIEW and REFRESH MATERIALIZED VIEW persist unmasked data.
-            run_sql(cx, "CREATE MATERIALIZED VIEW mv_pii AS SELECT id, email FROM pii")?;
-            run_sql(cx, "INSERT INTO pii VALUES (2, 'bob@example.com')")?;
-            run_sql(cx, "REFRESH MATERIALIZED VIEW mv_pii")?;
+            let err = run_sql(cx, "REFRESH MATERIALIZED VIEW mv_pii")
+                .err()
+                .expect("masked role must be denied REFRESH MATERIALIZED VIEW");
+            assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
 
             // CTAS remains masked for the issuing session.
             run_sql(cx, "CREATE TABLE ctas_pii AS SELECT id, email FROM pii")?;
@@ -1072,6 +1155,41 @@ mod tests {
                     vec![Datum::Int4(2), Datum::Text("[REDACTED]".into())],
                 ]
             );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn ctas_with_table_to_xml_stays_masked() -> Result<()> {
+        use pgarbor_catalog::masking::{MaskPolicy, MaskRegistry, MaskRule};
+        use std::rc::Rc;
+
+        with_session(|cx| {
+            run_sql(cx, "CREATE TABLE pii_xml (id int, email text)")?;
+            run_sql(cx, "INSERT INTO pii_xml VALUES (1, 'alice@example.com')")?;
+            let mut reg = MaskRegistry::new();
+            reg.register(MaskPolicy::new("public", "pii_xml", "email", MaskRule::Redact));
+            cx.stmt.masking = Some(Rc::new(crate::context::MaskConfig {
+                registry: reg,
+                role: "analyst".into(),
+                branch: "main".into(),
+                salt: b"salt".to_vec(),
+            }));
+
+            run_sql(
+                cx,
+                "CREATE TABLE ctas_xml AS SELECT table_to_xml('pii_xml'::regclass, false, false, '')::text AS doc",
+            )?;
+
+            cx.stmt.masking = None;
+            let ExecResult::Rows { rows, .. } = run_sql(cx, "SELECT doc FROM ctas_xml")? else {
+                panic!("expected rows");
+            };
+            let Datum::Text(xml) = &rows[0][0] else {
+                panic!("expected text xml, got {:?}", rows[0][0]);
+            };
+            assert!(xml.contains("[REDACTED]"), "expected redacted xml, got: {xml}");
+            assert!(!xml.contains("alice@example.com"), "xml leaked plaintext PII: {xml}");
             Ok(())
         })
     }

@@ -216,7 +216,7 @@ fn interval_range_bits(fields: &IntervalFields) -> i32 {
 /// Lower-case base word of a type that PostgreSQL does not know (`binary(10)` -> `binary`).
 fn other_base_name(dt: &DataType) -> String {
     let text = dt.to_string().to_lowercase();
-    let cut = text.find(|c: char| c == '(' || c == '<' || c == '[').unwrap_or(text.len());
+    let cut = text.find(['(', '<', '[']).unwrap_or(text.len());
     let base = text[..cut].trim();
     if base.is_empty() {
         text.trim().to_string()
@@ -304,21 +304,19 @@ fn resolve_data_type_with(
     pos: Option<u32>,
     resolve: fn(&dyn TypeEnv, &TypeName) -> Result<TypeId>,
 ) -> Result<ResolvedType> {
-    if let DataType::Custom(name, _) = dt {
-        if let Some(parts) = pct_type_parts(name) {
+    if let DataType::Custom(name, _) = dt
+        && let Some(parts) = pct_type_parts(name) {
             return resolve_pct_type(b, &parts, pos);
         }
-    }
     let tn = data_type_to_type_name(b, dt, pos)?;
     // Naming a schema needs USAGE on it (PG `LookupExplicitNamespace`).
-    if let Some(schema) = tn.schema.as_deref() {
-        if b.expanding_views.is_empty() && b.check_as.is_none() && !matches!(schema, "pg_catalog" | "information_schema" | "pg_temp") {
+    if let Some(schema) = tn.schema.as_deref()
+        && b.expanding_views.is_empty() && b.check_as.is_none() && !matches!(schema, "pg_catalog" | "information_schema" | "pg_temp") {
             match b.env.namespace_for_use(schema) {
                 Err(e) if e.sqlstate == pgarbor_common::SqlState::INSUFFICIENT_PRIVILEGE => return Err(diag::with_position(e, pos)),
                 _ => {}
             }
         }
-    }
     let ndims = tn.array_dims as i32;
     // PG (gram.y `opt_float`) reports a bad `float(p)` precision at the precision literal.
     let error_pos = match dt {

@@ -189,11 +189,10 @@ fn compute_virtual_columns(b: &mut Binder, rel: &Relation, e: &mut BoundExpr) ->
 }
 
 fn or_all(mut parts: Vec<BoundExpr>) -> BoundExpr {
-    if parts.len() == 1 {
-        if let Some(p) = parts.pop() {
+    if parts.len() == 1
+        && let Some(p) = parts.pop() {
             return p;
         }
-    }
     BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::Or, args: parts })), TypeId::BOOL)
 }
 
@@ -237,11 +236,10 @@ fn with_check_options(
 ) -> Result<()> {
     let (perm, restr) = policies_for(b, rel, cmd)?;
     let pick = |p: &Policy| -> Option<StoredExpr> {
-        if !force_using {
-            if let Some(w) = &p.with_check {
+        if !force_using
+            && let Some(w) = &p.with_check {
                 return Some(w.clone());
             }
-        }
         p.using.clone()
     };
     let mut permissive: Vec<BoundExpr> = Vec::new();
@@ -284,8 +282,8 @@ pub fn security_levels(where_: BoundExpr) -> Vec<BoundExpr> {
 pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
     let RangeKind::Subquery { query } = &mut entry.kind else { return Ok(()) };
     let QueryBody::Select(sel) = &mut query.body else { return Ok(()) };
-    if let [inner] = sel.range_table.as_slice() {
-        if let RangeKind::Relation { oid, .. } = &inner.kind {
+    if let [inner] = sel.range_table.as_slice()
+        && let RangeKind::Relation { oid, .. } = &inner.kind {
             let env = b.env;
             let Some(rel) = env.snapshot().relation(*oid) else { return Ok(()) };
             // Below a view the policies are those of the view's owner.
@@ -308,7 +306,6 @@ pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
             sel.where_ = by_level(quals);
             return Ok(());
         }
-    }
     for inner in &mut sel.range_table {
         add_locking_quals(b, inner)?;
     }

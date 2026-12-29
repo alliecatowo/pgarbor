@@ -797,12 +797,11 @@ impl<'a> CatalogTxn<'a> {
                     }
                 }
                 None => {
-                    if let Some(s) = &op.name.schema {
-                        if env.explicit_namespace(s).is_none() {
+                    if let Some(s) = &op.name.schema
+                        && env.explicit_namespace(s).is_none() {
                             self.notice(PgError::notice(format!("schema \"{s}\" does not exist, skipping")));
                             continue;
                         }
-                    }
                     self.notice(PgError::notice(format!("operator {} does not exist, skipping", op.name.display())));
                 }
             }

@@ -476,7 +476,8 @@ fn unrecognized_role_option(b: &Binder, name: &Ident) -> PgError {
 /// Shared GRANT / REVOKE implementation over the sqlparser fields (PG `ExecuteGrantStmt`).
 fn bind_grant_input(b: &mut Binder, input: GrantInput<'_>) -> Result<BoundStatement> {
     // Syntax stage: privilege names become acl bits (unknown names are parse errors in PG).
-    let items: Option<Vec<(u32, Option<&[Ident]>)>> = match input.privileges {
+    type GrantItem<'a> = (u32, Option<&'a [Ident]>);
+    let items: Option<Vec<GrantItem<'_>>> = match input.privileges {
         Privileges::All { .. } => None,
         Privileges::Actions(actions) => {
             let mut v = Vec::with_capacity(actions.len());
@@ -1063,7 +1064,7 @@ fn all_routines_in_schema(
     out: &mut Vec<Resolved>,
 ) -> Result<()> {
     let (_, oid) = schema_target(b, env, schema)?;
-    let builtin = env.snapshot().builtin_routines(oid).into_iter();
+    let builtin = env.snapshot().builtin_routines(oid);
     for p in builtin.filter(|p| !procedures || matches!(p.kind, ProcKind::Procedure)) {
         out.push(Resolved {
             target: GrantTarget::Object(ObjectAddress::proc(p.oid)),
@@ -1126,11 +1127,10 @@ fn column_attnums(env: &CatalogEnv, obj: &Resolved, names: &[String]) -> Result<
 /// A possibly qualified name, rejecting another database (0A000 `cross-database references`).
 fn qualify(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
     let qn = b.qual(name)?;
-    if let Some(catalog) = &qn.catalog {
-        if *catalog != b.ctx.session.database {
+    if let Some(catalog) = &qn.catalog
+        && *catalog != b.ctx.session.database {
             return Err(diag::cross_database(&format!("{catalog}.{}", qn.display()), qn.pos));
         }
-    }
     Ok(qn)
 }
 

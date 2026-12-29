@@ -50,6 +50,7 @@
 //!    deleted.
 //! 4. Deletion order for execution = dependents before referenced (reverse topological; ties by
 //!    OID). `DropPlan::items` is that order.
+//!
 //! Dropping an object listed twice, or reachable from two targets, appears once. Targets that do
 //! not exist are the caller's problem (XX000 `cache lookup failed`).
 //!
@@ -73,6 +74,7 @@
 //! - TypeObj (enum/domain): remove the row; its constraints (domain) are separate items.
 //! - Function: remove the row. Namespace: remove the row (its contents are separate items).
 //! - Role/Database: not droppable through this path (`role.rs`, `schema.rs`).
+//!
 //! Every removed object is appended with `record_dropped` and, for relations/indexes/sequences,
 //! `follow_up`s are queued in deletion order. A relation that is the `ref_table` of FK constraints
 //! is only reachable through Normal edges, so by construction no dangling FK remains.
@@ -225,15 +227,14 @@ impl<'a> Planner<'a> {
         // What this object depends on (its "owners" matter).
         let mut refs: Vec<(ObjectAddress, DepType)> =
             graph.references_of(&object).iter().map(|e| (e.referenced, e.deptype)).collect();
-        if object.sub_id == 0 && object.class == ObjClass::Relation {
-            if let Some(r) = snap.relation(object.oid) {
+        if object.sub_id == 0 && object.class == ObjClass::Relation
+            && let Some(r) = snap.relation(object.oid) {
                 for c in &r.columns {
                     for e in graph.references_of(&ObjectAddress::column(object.oid, c.attnum)) {
                         refs.push((e.referenced, e.deptype));
                     }
                 }
             }
-        }
 
         let mut owning: Option<ObjectAddress> = None;
         let mut partition_object: Option<ObjectAddress> = None;
@@ -396,11 +397,10 @@ fn plan_with_graph(
         match behavior {
             DropBehavior::Restrict => {
                 ok = false;
-                if let Some(dep) = ex.dependee {
-                    if let Some(other) = describe(env, &shown_address(env, &dep))? {
+                if let Some(dep) = ex.dependee
+                    && let Some(other) = describe(env, &shown_address(env, &dep))? {
                         lines.push(format!("{desc} depends on {other}"));
                     }
-                }
             }
             DropBehavior::Cascade => descs.push(desc),
         }
@@ -531,11 +531,10 @@ impl<'a> CatalogTxn<'a> {
         let mut reshaped: BTreeMap<Oid, Relation> = BTreeMap::new();
         for it in &plan.items {
             let a = it.address;
-            if a.class == ObjClass::Relation && a.sub_id != 0 && !rel_set.contains(&a.oid) {
-                if let Some(r) = self.data.relations.get(&a.oid).filter(|r| r.kind.has_rowtype()) {
+            if a.class == ObjClass::Relation && a.sub_id != 0 && !rel_set.contains(&a.oid)
+                && let Some(r) = self.data.relations.get(&a.oid).filter(|r| r.kind.has_rowtype()) {
                     reshaped.entry(a.oid).or_insert_with(|| Relation::clone(r));
                 }
-            }
         }
 
         for it in &plan.items {
@@ -558,11 +557,10 @@ impl<'a> CatalogTxn<'a> {
                         let array = self.data.types.get(&a.oid).map(|t| t.array_type);
                         self.remove(ObjKind::Type, a.oid)?;
                         self.clear_descriptions(class_oid::PG_TYPE, a.oid)?;
-                        if let Some(arr) = array {
-                            if arr != 0 {
+                        if let Some(arr) = array
+                            && arr != 0 {
                                 self.clear_descriptions(class_oid::PG_TYPE, arr)?;
                             }
-                        }
                     }
                     true
                 }
@@ -581,11 +579,10 @@ impl<'a> CatalogTxn<'a> {
                     {
                         let ad = a.oid;
                         self.update_relation(rel, |r| {
-                            if let Some(c) = col_mut(r, att) {
-                                if c.default.as_ref().map(|d| d.oid) == Some(ad) {
+                            if let Some(c) = col_mut(r, att)
+                                && c.default.as_ref().map(|d| d.oid) == Some(ad) {
                                     c.default = None;
                                 }
-                            }
                             Ok(())
                         })?;
                     }

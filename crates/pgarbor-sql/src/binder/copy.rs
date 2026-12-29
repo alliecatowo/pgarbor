@@ -294,11 +294,10 @@ fn bind_where(b: &mut Binder, e: &Expr, table: &TargetTable) -> Result<BoundExpr
 
 /// The statement inside `COPY (...) TO`.
 fn bind_copy_query(b: &mut Binder, stmt: &Statement, overriding: Option<Overriding>) -> Result<(BoundStatement, Vec<RulePrivilege>)> {
-    if let Statement::Query(q) = stmt {
-        if super::select::leftmost_select_into(&q.body).is_some() {
+    if let Statement::Query(q) = stmt
+        && super::select::leftmost_select_into(&q.body).is_some() {
             return Err(not_supported("COPY (SELECT INTO) is not supported"));
         }
-    }
     b.overriding = overriding;
     let levels = super::rule_rewrite::bind_levels(b, |b| super::dispatch::bind_inner_statement(b, stmt, true))?;
     super::rule_rewrite::rewrite_copy_query(b, levels)
@@ -325,8 +324,8 @@ fn lookup_copy_relation<'a>(
     let env: &'a CatalogEnv = b.env;
     let pos = b.pos(name);
     let qn = qual_name(name, b.src, pgarbor_types::TypeEnv::database_text(env).encoding, notices)?;
-    if let Some(cat) = qn.catalog.as_deref() {
-        if cat != b.ctx.session.database.as_str() {
+    if let Some(cat) = qn.catalog.as_deref()
+        && cat != b.ctx.session.database.as_str() {
             let mut text = String::from(cat);
             if let Some(s) = qn.schema.as_deref() {
                 text.push('.');
@@ -336,7 +335,6 @@ fn lookup_copy_relation<'a>(
             text.push_str(&qn.name);
             return Err(diag::cross_database_relation(&text, pos));
         }
-    }
     let schema = qn.schema.as_deref();
     let class = env.resolve_class(schema, &qn.name)?;
     if let ClassRef::Sequence(_) = class {

@@ -365,11 +365,10 @@ fn frame_units(units: &WindowFrameUnits) -> FrameUnits {
 /// `name` is `Some` for `WINDOW name AS (...)`, `None` for an inline `OVER (...)`.
 fn resolve_spec(b: &mut Binder, spec: &WindowSpec, name: Option<String>, site: SpecSite) -> Result<WindowDef> {
     let frame: Option<&WindowFrame> = spec.window_frame.as_ref();
-    if let Some(f) = frame {
-        if let Err(e) = check_frame_shape(&f.start_bound, f.end_bound.as_ref()) {
+    if let Some(f) = frame
+        && let Err(e) = check_frame_shape(&f.start_bound, f.end_bound.as_ref()) {
             return Err(frame_err(b, site, e));
         }
-    }
 
     // Referenced window (`OVER (w ...)`, `WINDOW v AS (w ...)`): must be defined earlier.
     let refwc: Option<(String, WindowDef)> = match &spec.window_name {
@@ -422,20 +421,19 @@ fn resolve_spec(b: &mut Binder, spec: &WindowSpec, name: Option<String>, site: S
         None => (own_partition, own_order),
     };
 
-    if let Some((ref_name, rdef)) = &refwc {
-        if !rdef.frame_is_default {
+    if let Some((ref_name, rdef)) = &refwc
+        && !rdef.frame_is_default {
             let msg = format!("cannot copy window \"{ref_name}\" because it has a frame clause");
             if name.is_some() || has_own_order || frame.is_some() {
                 return Err(spec_err(b, site, SqlState::WINDOWING_ERROR, msg));
             }
             return Err(spec_err(b, site, SqlState::WINDOWING_ERROR, msg).with_hint("Omit the parentheses in this OVER clause."));
         }
-    }
 
     let has_range_offset = match frame {
         Some(f) => {
             matches!(f.units, WindowFrameUnits::Range)
-                && (is_offset_bound(&f.start_bound) || f.end_bound.as_ref().map_or(false, is_offset_bound))
+                && (is_offset_bound(&f.start_bound) || f.end_bound.as_ref().is_some_and(is_offset_bound))
         }
         None => false,
     };
@@ -443,7 +441,7 @@ fn resolve_spec(b: &mut Binder, spec: &WindowSpec, name: Option<String>, site: S
         let msg = "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column";
         return Err(spec_err(b, site, SqlState::WINDOWING_ERROR, msg));
     }
-    let is_groups = frame.map_or(false, |f| matches!(f.units, WindowFrameUnits::Groups));
+    let is_groups = frame.is_some_and(|f| matches!(f.units, WindowFrameUnits::Groups));
     if is_groups && order_by.is_empty() {
         return Err(spec_err(b, site, SqlState::WINDOWING_ERROR, "GROUPS mode requires an ORDER BY clause"));
     }

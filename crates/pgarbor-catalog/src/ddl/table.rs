@@ -44,6 +44,7 @@
 //!    - plain `default`: `ColumnDefault{oid: new_oid, expr: bind_self_deps(expr, table_oid)}`.
 //!    - `not_null`: `Column::not_null = true` and a `NotNull` constraint named
 //!      `<table>_<col>_not_null` (or the given `CONSTRAINT name NOT NULL`).
+//!
 //!    The rowtype of the table is implicit: `Relation::{rowtype, array_type}` hold the OIDs and
 //!    `CatalogSnapshot::build` derives the pg_type rows.
 //! 4. Build and `put` the `Relation` (kind Table, owner, persistence, options, `view = None`,
@@ -259,8 +260,8 @@ impl<'a> CatalogTxn<'a> {
             return Err(PgError::internal("partitioned table without a partition key"));
         }
         // PG `DefineRelation`: a foreign table cannot join a parent that has a unique or primary index.
-        if let Some(p) = spec.extra.partition_of.as_ref().filter(|_| spec.kind == RelKind::ForeignTable) {
-            if self.data.indexes.values().any(|i| i.table == p.parent && (i.unique || i.primary)) {
+        if let Some(p) = spec.extra.partition_of.as_ref().filter(|_| spec.kind == RelKind::ForeignTable)
+            && self.data.indexes.values().any(|i| i.table == p.parent && (i.unique || i.primary)) {
                 let name = self.data.relations.get(&p.parent).map_or_else(String::new, |r| r.name.clone());
                 return Err(PgError::new(
                     SqlState::WRONG_OBJECT_TYPE,
@@ -268,7 +269,6 @@ impl<'a> CatalogTxn<'a> {
                 )
                 .with_detail(format!("Table \"{name}\" contains indexes that are unique.")));
             }
-        }
         self.ensure_temp_namespace(spec.namespace)?;
         if spec.persistence == Persistence::Temp && !self.temp_namespace_allowed(spec.namespace) {
             return Err(PgError::unimplemented("CAT-11", "temporary tables"));
@@ -458,7 +458,7 @@ impl<'a> CatalogTxn<'a> {
             partition_key: None,
             partition_of: None,
             of_type: spec.extra.of_type,
-            access_method: access_method,
+            access_method,
             inherits: Vec::new(),
             tablespace,
         }))?;
@@ -672,11 +672,10 @@ impl<'a> CatalogTxn<'a> {
             let commented = match &mut o.source {
                 LikeObjectSource::Constraint(c) => {
                     let rel = self.data().relations.get(&table).map(|r| r.name.clone()).unwrap_or_default();
-                    if let Some(name) = &c.name {
-                        if self.data().constraints.values().any(|x| x.table == table && &x.name == name) {
+                    if let Some(name) = &c.name
+                        && self.data().constraints.values().any(|x| x.table == table && &x.name == name) {
                             return Err(errors::constraint_already_exists(name, &rel));
                         }
-                    }
                     let created = self.add_constraints_to_new_table(table, std::slice::from_ref(c))?;
                     constraints.extend(created.iter().copied());
                     // A primary key also creates NOT NULL constraints, before itself.

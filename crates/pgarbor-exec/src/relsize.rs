@@ -280,8 +280,8 @@ fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
     let indexes = measured.iter().zip(&keys).zip(&groups).map(|((&i, (entries, size)), groups)| {
         let idx = &td.indexes[i];
         let average = usize::try_from(size / (*entries).max(1)).unwrap_or(usize::MAX);
-        if let Some(cat_idx) = ex.se().env.snapshot().index(idx.oid) {
-            if let Some(am) = pgarbor_catalog::index_am::vector_am_of(&ex.se().env, cat_idx.user_am) {
+        if let Some(cat_idx) = ex.se().env.snapshot().index(idx.oid)
+            && let Some(am) = pgarbor_catalog::index_am::vector_am_of(&ex.se().env, cat_idx.user_am) {
                 let m = pgarbor_catalog::index_am::int_option(&cat_idx.options, "m", 16).clamp(2, 100) as usize;
                 let lists = pgarbor_catalog::index_am::int_option(&cat_idx.options, "lists", 100).clamp(1, 32_768) as usize;
                 let pages = pgarbor_catalog::model::stats::vector_index_pages(
@@ -293,7 +293,6 @@ fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
                 );
                 return Ok((idx.oid, u32::try_from(pages).unwrap_or(1)));
             }
-        }
         let groups = groups.as_ref().map(|g| g.values().copied().collect::<Vec<_>>());
         Ok((idx.oid, space.index_pages(ex.cx, idx, *entries, average, groups.as_deref())?))
     });
@@ -411,14 +410,12 @@ fn entry_size(env: &CatalogEnv, idx: &IndexDesc, row: &[Datum], entries: &[Vec<u
             .is_some_and(|ci| pgarbor_catalog::index_am::vector_am_of(env, ci.user_am).is_some());
         let value = key.expr.is_none().then(|| column(key.column));
         if let Some(value) = value.filter(|v| !v.is_null()) {
-            if is_vector_idx {
-                if let Datum::Text(t) = value {
-                    if let Some(bytes) = pgarbor_types::contrib::vector::indexed_byte_size(t) {
+            if is_vector_idx
+                && let Datum::Text(t) = value
+                    && let Some(bytes) = pgarbor_types::contrib::vector::indexed_byte_size(t) {
                         size += bytes as u64;
                         continue;
                     }
-                }
-            }
             size += value_size(env, key.ty.oid, value)? as u64;
         }
         if idx.method == IndexMethod::Btree {

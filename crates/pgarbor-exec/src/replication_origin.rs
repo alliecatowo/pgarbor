@@ -37,7 +37,7 @@ fn not_set_up() -> PgError {
     PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "no replication origin is configured")
 }
 
-fn name_of<'a>(args: &'a [Datum]) -> Result<&'a str> {
+fn name_of(args: &[Datum]) -> Result<&str> {
     args.first().and_then(Datum::as_str).ok_or_else(|| PgError::internal("replication origin functions take a name"))
 }
 

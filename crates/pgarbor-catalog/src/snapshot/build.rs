@@ -226,16 +226,15 @@ impl CatalogSnapshot {
     // CONTRACT
     pub fn build(version: CatalogVersion, data: CatalogData) -> Result<CatalogSnapshot> {
         let defaults = builtin_defaults()?;
-        let mut idx = SnapshotIndexes::default();
-
-        // 1. namespaces
-        idx.namespaces = defaults.namespaces.clone();
+        let mut idx = SnapshotIndexes {
+            namespaces: defaults.namespaces.clone(),
+            ..Default::default()
+        };
         for obj in data.ext.values() {
-            if let ExtObject::BuiltinSchemaAcl(a) = obj {
-                if let Some(n) = idx.namespaces.get_mut(&a.oid) {
+            if let ExtObject::BuiltinSchemaAcl(a) = obj
+                && let Some(n) = idx.namespaces.get_mut(&a.oid) {
                     n.acl = Some(a.acl.clone());
                 }
-            }
         }
         if data.namespaces.is_empty() {
             idx.namespace_by_name = defaults.namespace_by_name.clone();
@@ -282,15 +281,12 @@ impl CatalogSnapshot {
         // object ACL; the persisted row below takes precedence once one is written.
         idx.tablespaces = defaults.tablespaces.clone();
         for obj in data.ext.values() {
-            if let ExtObject::BuiltinObjectAcl(a) = obj {
-                if a.class == ObjClass::Tablespace {
-                    if let Some(t) = idx.tablespaces.get_mut(&a.oid) {
-                        if t.acl.is_none() {
+            if let ExtObject::BuiltinObjectAcl(a) = obj
+                && a.class == ObjClass::Tablespace
+                    && let Some(t) = idx.tablespaces.get_mut(&a.oid)
+                        && t.acl.is_none() {
                             t.acl = Some(a.acl.clone());
                         }
-                    }
-                }
-            }
         }
         for t in data.tablespaces.values() {
             idx.tablespaces.insert(t.oid, t.clone());
