@@ -33,6 +33,7 @@
 use std::collections::BTreeMap;
 
 use pgarbor_catalog::acl::AclObject;
+use pgarbor_catalog::ddl::seclabel::SEQUENCE_COLUMNS;
 use pgarbor_catalog::ddl::spec::{DefaultPrivilegesSpec, GrantSpec, GrantTarget, MembershipOption, MembershipSpec, PrivilegeSet};
 use pgarbor_catalog::model::{acl_mode, FuncKind, Function};
 use pgarbor_catalog::snapshot::ClassRef;
@@ -1093,11 +1094,8 @@ fn schema_target(b: &mut Binder, env: &CatalogEnv, name: &ObjectName) -> Result<
     Ok((schema, oid))
 }
 
-/// A sequence's columns, attnum 1 to 3 (PG `pg_attribute` rows of a sequence).
-const SEQUENCE_COLUMNS: [&str; 3] = ["last_value", "log_cnt", "is_called"];
-
 /// Column attnums for `GRANT priv (cols) ON obj` (PG `expand_col_privileges`). A sequence is a relation
-/// with the three columns above, so its column lists resolve against them.
+/// with the columns in [`SEQUENCE_COLUMNS`], so its column lists resolve against them.
 fn column_attnums(env: &CatalogEnv, obj: &Resolved, names: &[String]) -> Result<Vec<i16>> {
     if matches!(obj.target, GrantTarget::AllTablesInSchema(_)) {
         return Err(PgError::new(

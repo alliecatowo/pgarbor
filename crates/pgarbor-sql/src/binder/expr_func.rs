@@ -526,12 +526,7 @@ pub fn build_call(
     };
 
     // Coerce every supplied argument (call order) to the resolved input type.
-    let mut coerced: Vec<Option<BoundExpr>> = Vec::with_capacity(nargs);
-    for (j, a) in args.iter().enumerate() {
-        let target = TypeId::of(resolved.coerce_to[j]);
-        let e = coerce::coerce_strict(b, a, target, CastContext::Implicit, CoercionForm::Implicit)?;
-        coerced.push(Some(e));
-    }
+    let mut coerced = coerce_call_args(b, resolved, &args)?;
 
     // VARIADIC "any" (concat, format, json_build_array, num_nulls, ...): PG passes the trailing
     // arguments through unpacked, so the call may carry more args than declared parameters. The
@@ -572,33 +567,7 @@ pub fn build_call(
     slots.resize_with(nparams, || None);
     let mut packed = false;
     if resolved.nvariadic > 0 {
-        let fixed = nparams
-            .checked_sub(1)
-            .ok_or_else(|| PgError::internal("variadic call without a variadic parameter"))?;
-        if fixed + resolved.nvariadic != nargs {
-            return Err(PgError::internal("binder: variadic argument count mismatch"));
-        }
-        for (p, slot) in slots.iter_mut().enumerate().take(fixed) {
-            *slot = Some(take_arg(&mut coerced, p)?);
-        }
-        let mut elements: Vec<BoundExpr> = Vec::with_capacity(resolved.nvariadic);
-        for j in fixed..nargs {
-            elements.push(take_arg(&mut coerced, j)?);
-        }
-        let elem = resolved.coerce_to[fixed];
-        let arr = registry::array_type_of(b.env, elem).ok_or_else(|| {
-            diag::with_position(
-                PgError::new(
-                    SqlState::UNDEFINED_OBJECT,
-                    format!("could not find array type for data type {}", b.type_name(TypeId::of(elem))),
-                ),
-                pos,
-            )
-        })?;
-        slots[nparams - 1] = Some(BoundExpr::new(
-            ExprKind::Array(Box::new(ArrayExpr { elements, elem_type: elem, multidims: false })),
-            TypeId::of(arr),
-        ));
+        pack_variadic_args(b, &mut coerced, &mut slots, resolved, nparams, nargs, pos)?;
         packed = true;
     } else if resolved.arg_order.len() == nparams {
         for (p, idx) in resolved.arg_order.iter().enumerate() {
@@ -716,6 +685,70 @@ pub fn build_call(
         }
     }
     Ok(call)
+}
+
+/// Coerce every supplied call argument to its resolved input type.
+fn coerce_call_args(b: &mut Binder, resolved: &ResolvedFunc, args: &[BoundArg]) -> Result<Vec<Option<BoundExpr>>> {
+    let mut coerced: Vec<Option<BoundExpr>> = Vec::with_capacity(args.len());
+    for (j, a) in args.iter().enumerate() {
+        let target = TypeId::of(
+            resolved
+                .coerce_to
+                .get(j)
+                .copied()
+                .ok_or_else(|| PgError::internal("binder: missing argument coercion target"))?,
+        );
+        let e = coerce::coerce_strict(b, a, target, CastContext::Implicit, CoercionForm::Implicit)?;
+        coerced.push(Some(e));
+    }
+    Ok(coerced)
+}
+
+/// Place fixed arguments and pack trailing VARIADIC arguments into the final parameter slot.
+fn pack_variadic_args(
+    b: &Binder,
+    coerced: &mut [Option<BoundExpr>],
+    slots: &mut [Option<BoundExpr>],
+    resolved: &ResolvedFunc,
+    nparams: usize,
+    nargs: usize,
+    pos: Option<u32>,
+) -> Result<()> {
+    let fixed = nparams
+        .checked_sub(1)
+        .ok_or_else(|| PgError::internal("variadic call without a variadic parameter"))?;
+    if fixed + resolved.nvariadic != nargs {
+        return Err(PgError::internal("binder: variadic argument count mismatch"));
+    }
+    let elem = resolved
+        .coerce_to
+        .get(fixed)
+        .copied()
+        .ok_or_else(|| PgError::internal("binder: missing variadic element coercion target"))?;
+    if slots.len() <= fixed {
+        return Err(PgError::internal("binder: variadic slot out of range"));
+    }
+    for (p, slot) in slots.iter_mut().enumerate().take(fixed) {
+        *slot = Some(take_arg(coerced, p)?);
+    }
+    let mut elements: Vec<BoundExpr> = Vec::with_capacity(resolved.nvariadic);
+    for j in fixed..nargs {
+        elements.push(take_arg(coerced, j)?);
+    }
+    let arr = registry::array_type_of(b.env, elem).ok_or_else(|| {
+        diag::with_position(
+            PgError::new(
+                SqlState::UNDEFINED_OBJECT,
+                format!("could not find array type for data type {}", b.type_name(TypeId::of(elem))),
+            ),
+            pos,
+        )
+    })?;
+    slots[fixed] = Some(BoundExpr::new(
+        ExprKind::Array(Box::new(ArrayExpr { elements, elem_type: elem, multidims: false })),
+        TypeId::of(arr),
+    ));
+    Ok(())
 }
 
 /// The call of a polymorphic function that leaves parameters to their defaults: the resolved call
@@ -1801,6 +1834,77 @@ mod tests {
         assert_eq!(wf.func, func_oid);
         assert_eq!(wf.args.len(), 1);
         assert_eq!(wf.args[0].ty.oid, oids::INT4_ARRAY);
+        Ok(())
+    }
+
+    #[test]
+    fn coerce_call_args_rejects_short_coerce_to() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = crate::binder::context::BindContext {
+            env: &env,
+            session: crate::binder::context::BindSession { database: "postgres".to_string() },
+            io_config: Default::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let src = crate::source::SourceMap::new("");
+        let mut b = Binder::new(&ctx, &src);
+        let resolved = ResolvedFunc {
+            oid: 0,
+            kind: ProcKind::Function,
+            coerce_to: vec![oids::INT4],
+            arg_order: vec![0, 1],
+            nvariadic: 0,
+            ndefaults_used: 0,
+            ret: TypeId::INT4,
+            retset: false,
+        };
+        let args = vec![
+            BoundArg { expr: BoundExpr::new(ExprKind::Const(Datum::Int4(1)), TypeId::INT4), pos: None },
+            BoundArg { expr: BoundExpr::new(ExprKind::Const(Datum::Int4(2)), TypeId::INT4), pos: None },
+        ];
+        let err = coerce_call_args(&mut b, &resolved, &args)
+            .expect_err("short coerce_to must return an error instead of panicking");
+        assert_eq!(err.sqlstate, SqlState::INTERNAL_ERROR);
+        assert_eq!(err.message, "binder: missing argument coercion target");
+        Ok(())
+    }
+
+    #[test]
+    fn pack_variadic_args_rejects_short_coerce_to() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = crate::binder::context::BindContext {
+            env: &env,
+            session: crate::binder::context::BindSession { database: "postgres".to_string() },
+            io_config: Default::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let src = crate::source::SourceMap::new("");
+        let b = Binder::new(&ctx, &src);
+        let resolved = ResolvedFunc {
+            oid: 0,
+            kind: ProcKind::Function,
+            coerce_to: vec![oids::INT4],
+            arg_order: vec![0, 1],
+            nvariadic: 1,
+            ndefaults_used: 0,
+            ret: TypeId::INT4,
+            retset: false,
+        };
+        let mut coerced = vec![
+            Some(BoundExpr::new(ExprKind::Const(Datum::Int4(1)), TypeId::INT4)),
+            Some(BoundExpr::new(ExprKind::Const(Datum::Int4(2)), TypeId::INT4)),
+        ];
+        let mut slots = vec![None, None];
+        let err = pack_variadic_args(&b, &mut coerced, &mut slots, &resolved, 2, 2, Some(3))
+            .expect_err("short coerce_to must return an error instead of panicking");
+        assert_eq!(err.sqlstate, SqlState::INTERNAL_ERROR);
+        assert_eq!(err.message, "binder: missing variadic element coercion target");
+        assert!(coerced.iter().all(Option::is_some), "coerced args must stay intact on error");
+        assert!(slots.iter().all(Option::is_none), "slots must stay intact on error");
         Ok(())
     }
 }
