@@ -9,7 +9,7 @@
 //! - Enforces `LOAD` privilege: non-superusers may load ONLY files inside `$libdir/plugins/`
 //!   (`42501` otherwise, with traversal and symlink-escape protection).
 
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use pgarbor_common::{PgError, Result, SqlState};
 
@@ -75,21 +75,28 @@ pub fn ext_host_enabled() -> Option<PathBuf> {
 }
 
 /// Pure predicate behind [`ext_host_enabled`] (strictly requires `allow == Some("1")` and a
-/// non-empty path to an existing regular file).
+/// non-empty path to an existing, canonicalized, executable regular file).
 pub fn ext_host_enabled_from(allow: Option<&str>, host_bin: Option<&str>) -> Option<PathBuf> {
     if allow != Some("1") {
         return None;
     }
     let bin = host_bin?.trim();
-    if bin.is_empty() {
+    if bin.is_empty() || bin.contains('\0') {
         return None;
     }
-    let path = PathBuf::from(bin);
-    if path.is_file() {
-        Some(path)
-    } else {
-        None
+    let canonical = std::fs::canonicalize(Path::new(bin)).ok()?;
+    let meta = std::fs::metadata(&canonical).ok()?;
+    if !meta.is_file() {
+        return None;
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    Some(canonical)
 }
 
 /// Fail closed with `0A000` when no external C-extension host binary is configured.
@@ -120,7 +127,7 @@ pub fn resolve_library_with_suffix(
     }
 
     if name.starts_with('$') {
-        let expanded = expand_macro(name, &config.libdir)?;
+        let expanded = expand_macro(name, &config.libdir, false)?;
         return pick_existing_file(name, Path::new(&expanded), suffix);
     }
 
@@ -141,7 +148,7 @@ pub fn resolve_library_with_suffix(
             ));
         }
         let dir = if component.starts_with('$') {
-            expand_macro(component, &config.libdir)?
+            expand_macro(component, &config.libdir, true)?
         } else {
             component.to_string()
         };
@@ -181,19 +188,20 @@ pub fn check_load_privilege(
     .with_hint("Non-superusers can only load libraries from $libdir/plugins/."))
 }
 
-fn expand_macro(input: &str, libdir: &Path) -> Result<String> {
+fn expand_macro(input: &str, libdir: &Path, allow_bare: bool) -> Result<String> {
     let rest = input.strip_prefix('$').unwrap_or(input);
     let split_at = rest
         .find(|c| c == '/' || c == '\\')
         .unwrap_or(rest.len());
     let macro_name = &rest[..split_at];
-    if macro_name.is_empty() {
+    if macro_name.is_empty() || macro_name != "libdir" {
         return Err(PgError::new(
             SqlState::INVALID_PARAMETER_VALUE,
             format!("invalid macro name in dynamic library path: \"{input}\""),
         ));
     }
-    if macro_name != "libdir" {
+    let tail = &rest[split_at..];
+    if !allow_bare && (tail.is_empty() || tail == "/" || tail == "\\") {
         return Err(PgError::new(
             SqlState::INVALID_PARAMETER_VALUE,
             format!("invalid macro name in dynamic library path: \"{input}\""),
@@ -211,7 +219,6 @@ fn expand_macro(input: &str, libdir: &Path) -> Result<String> {
             "zero-length component in parameter \"dynamic_library_path\"",
         ));
     }
-    let tail = &rest[split_at..];
     Ok(format!("{libdir_str}{tail}"))
 }
 
@@ -248,22 +255,13 @@ fn find_existing_candidate(base: &Path, suffix: &str) -> std::result::Result<Pat
 }
 
 fn is_inside_plugins_dir(plugins_dir: &Path, resolved_path: &Path) -> bool {
-    if let (Ok(canon_plugins), Ok(canon_target)) =
-        (std::fs::canonicalize(plugins_dir), std::fs::canonicalize(resolved_path))
-    {
-        return canon_target.starts_with(&canon_plugins) && canon_target != canon_plugins;
-    }
-    // Lexical fallback rejects any `..` traversal component before accepting.
-    if resolved_path
-        .components()
-        .any(|c| matches!(c, Component::ParentDir))
-        || plugins_dir
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-    {
+    let (Ok(canon_plugins), Ok(canon_target)) = (
+        std::fs::canonicalize(plugins_dir),
+        std::fs::canonicalize(resolved_path),
+    ) else {
         return false;
-    }
-    resolved_path.starts_with(plugins_dir) && resolved_path != plugins_dir
+    };
+    canon_target.starts_with(&canon_plugins) && canon_target != canon_plugins
 }
 
 fn could_not_access_file(name: &str, reason: &str) -> PgError {
@@ -354,6 +352,15 @@ mod tests {
             err.message,
             "could not access file \"missing_mod\": No such file or directory"
         );
+
+        let Err(err) = resolve_library_with_suffix(&valid, "$libdir", ".so", ':') else {
+            return Err(PgError::internal("expected bare $libdir rejection"));
+        };
+        assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        let Err(err) = resolve_library_with_suffix(&valid, "$libdir/", ".so", ':') else {
+            return Err(PgError::internal("expected trailing-slash-only $libdir/ rejection"));
+        };
+        assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
         Ok(())
     }
 
@@ -381,6 +388,25 @@ mod tests {
             check_load_privilege(&cfg, "$libdir/plugins/../hstore", &traversal, false)
         else {
             return Err(PgError::internal("expected 42501 for traversal escaping plugins/"));
+        };
+        assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+
+        // Fail closed when canonicalize fails (missing target or missing plugins dir).
+        let ghost_plugin = libdir.join("plugins").join("does_not_exist.so");
+        let Err(err) =
+            check_load_privilege(&cfg, "$libdir/plugins/does_not_exist", &ghost_plugin, false)
+        else {
+            return Err(PgError::internal("expected 42501 when canonicalize fails on target"));
+        };
+        assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+        let missing_cfg = LoaderConfig::new(tmp.path().join("no_such_lib"), "$libdir");
+        let Err(err) = check_load_privilege(
+            &missing_cfg,
+            "$libdir/plugins/x",
+            &tmp.path().join("no_such_lib").join("plugins").join("x.so"),
+            false,
+        ) else {
+            return Err(PgError::internal("expected 42501 when canonicalize fails on plugins dir"));
         };
         assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
 
@@ -416,8 +442,21 @@ mod tests {
         let dir_str = tmp.path().to_string_lossy().to_string();
         assert_eq!(ext_host_enabled_from(Some("1"), Some(&dir_str)), None);
 
-        // Explicit "1" + existing regular file enables the host.
-        assert_eq!(ext_host_enabled_from(Some("1"), Some(&bin_str)), Some(fake_bin));
+        // Non-executable regular file must refuse on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o644))
+                .map_err(|e| PgError::internal(e.to_string()))?;
+            assert_eq!(ext_host_enabled_from(Some("1"), Some(&bin_str)), None);
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| PgError::internal(e.to_string()))?;
+        }
+
+        // Explicit "1" + existing executable regular file returns canonical path.
+        let expected = std::fs::canonicalize(&fake_bin)
+            .map_err(|e| PgError::internal(e.to_string()))?;
+        assert_eq!(ext_host_enabled_from(Some("1"), Some(&bin_str)), Some(expected));
         Ok(())
     }
 }

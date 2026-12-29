@@ -31,6 +31,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include <errno.h>
+#include <limits.h>
 #include <setjmp.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -154,26 +156,6 @@ typedef Datum (*PGFunction)(FunctionCallInfo fcinfo);
 #define PG_ARGISNULL(n)                                                          \
     (((n) < 0 || (n) >= fcinfo->nargs) ? true : fcinfo->args[(n)].isnull)
 
-static inline int32_t pgarbor_arg_int32(FunctionCallInfo fcinfo, int n) {
-    if (n < 0 || n >= fcinfo->nargs || fcinfo->args[n].isnull) {
-        return 0;
-    }
-    if (fcinfo->args[n].raw_text != NULL) {
-        return (int32_t)strtol(fcinfo->args[n].raw_text, NULL, 10);
-    }
-    return (int32_t)(uint32_t)fcinfo->args[n].value;
-}
-
-static inline int64_t pgarbor_arg_int64(FunctionCallInfo fcinfo, int n) {
-    if (n < 0 || n >= fcinfo->nargs || fcinfo->args[n].isnull) {
-        return 0;
-    }
-    if (fcinfo->args[n].raw_text != NULL) {
-        return (int64_t)strtoll(fcinfo->args[n].raw_text, NULL, 10);
-    }
-    return (int64_t)(uint64_t)fcinfo->args[n].value;
-}
-
 static inline const char *pgarbor_arg_cstring(FunctionCallInfo fcinfo, int n) {
     if (n < 0 || n >= fcinfo->nargs || fcinfo->args[n].isnull) {
         return NULL;
@@ -239,12 +221,14 @@ static inline const char *pgarbor_arg_cstring(FunctionCallInfo fcinfo, int n) {
     (PGSIXBIT(ch1) + (PGSIXBIT(ch2) << 6) + (PGSIXBIT(ch3) << 12) +              \
      (PGSIXBIT(ch4) << 18) + (PGSIXBIT(ch5) << 24))
 
-#define ERRCODE_SUCCESSFUL_COMPLETION   MAKE_SQLSTATE('0', '0', '0', '0', '0')
-#define ERRCODE_FEATURE_NOT_SUPPORTED   MAKE_SQLSTATE('0', 'A', '0', '0', '0')
-#define ERRCODE_DATA_EXCEPTION          MAKE_SQLSTATE('2', '2', '0', '0', '0')
-#define ERRCODE_INVALID_PARAMETER_VALUE MAKE_SQLSTATE('2', '2', '0', '2', '3')
-#define ERRCODE_OUT_OF_MEMORY           MAKE_SQLSTATE('5', '3', '2', '0', '0')
-#define ERRCODE_INTERNAL_ERROR          MAKE_SQLSTATE('X', 'X', '0', '0', '0')
+#define ERRCODE_SUCCESSFUL_COMPLETION      MAKE_SQLSTATE('0', '0', '0', '0', '0')
+#define ERRCODE_FEATURE_NOT_SUPPORTED      MAKE_SQLSTATE('0', 'A', '0', '0', '0')
+#define ERRCODE_DATA_EXCEPTION             MAKE_SQLSTATE('2', '2', '0', '0', '0')
+#define ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE MAKE_SQLSTATE('2', '2', '0', '0', '3')
+#define ERRCODE_INVALID_PARAMETER_VALUE    MAKE_SQLSTATE('2', '2', '0', '2', '3')
+#define ERRCODE_INVALID_TEXT_REPRESENTATION MAKE_SQLSTATE('2', '2', 'P', '0', '2')
+#define ERRCODE_OUT_OF_MEMORY              MAKE_SQLSTATE('5', '3', '2', '0', '0')
+#define ERRCODE_INTERNAL_ERROR             MAKE_SQLSTATE('X', 'X', '0', '0', '0')
 
 typedef struct ErrorData {
     int elevel;
@@ -276,6 +260,13 @@ PG_EXPORT void FlushErrorState(void);
         pgarbor_err_finish();                                                    \
     } while (0)
 
+/*
+ * NOTE: Do NOT execute return, break, continue, or goto out of a PG_TRY() or
+ * PG_CATCH() block. Early exit leaves PG_exception_stack pointing at a popped
+ * stack frame's sigjmp_buf (dangling pointer / undefined behavior on a later
+ * ereport). Local variables modified inside PG_TRY() and read in or after
+ * PG_CATCH() must be qualified with `volatile`.
+ */
 #define PG_TRY()                                                                 \
     do {                                                                         \
         sigjmp_buf *volatile _save_exception_stack = PG_exception_stack;         \
@@ -295,6 +286,58 @@ PG_EXPORT void FlushErrorState(void);
     } while (0)
 
 #define PG_RE_THROW() pgarbor_re_throw()
+
+static inline int32_t pgarbor_arg_int32(FunctionCallInfo fcinfo, int n) {
+    if (n < 0 || n >= fcinfo->nargs || fcinfo->args[n].isnull) {
+        return 0;
+    }
+    if (fcinfo->args[n].raw_text != NULL) {
+        const char *s = fcinfo->args[n].raw_text;
+        if (s[0] == '\0') {
+            ereport(ERROR, (errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+                            errmsg("invalid input syntax for type integer: \"\"")));
+        }
+        errno = 0;
+        char *endptr = NULL;
+        long val = strtol(s, &endptr, 10);
+        if (endptr == s || *endptr != '\0') {
+            ereport(ERROR, (errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+                            errmsg("invalid input syntax for type integer: \"%s\"", s)));
+        }
+        if (errno == ERANGE || val < INT32_MIN || val > INT32_MAX) {
+            ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+                            errmsg("value \"%s\" is out of range for type integer", s)));
+        }
+        return (int32_t)val;
+    }
+    return (int32_t)(uint32_t)fcinfo->args[n].value;
+}
+
+static inline int64_t pgarbor_arg_int64(FunctionCallInfo fcinfo, int n) {
+    if (n < 0 || n >= fcinfo->nargs || fcinfo->args[n].isnull) {
+        return 0;
+    }
+    if (fcinfo->args[n].raw_text != NULL) {
+        const char *s = fcinfo->args[n].raw_text;
+        if (s[0] == '\0') {
+            ereport(ERROR, (errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+                            errmsg("invalid input syntax for type bigint: \"\"")));
+        }
+        errno = 0;
+        char *endptr = NULL;
+        long long val = strtoll(s, &endptr, 10);
+        if (endptr == s || *endptr != '\0') {
+            ereport(ERROR, (errcode(ERRCODE_INVALID_TEXT_REPRESENTATION),
+                            errmsg("invalid input syntax for type bigint: \"%s\"", s)));
+        }
+        if (errno == ERANGE || val < INT64_MIN || val > INT64_MAX) {
+            ereport(ERROR, (errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+                            errmsg("value \"%s\" is out of range for type bigint", s)));
+        }
+        return (int64_t)val;
+    }
+    return (int64_t)(uint64_t)fcinfo->args[n].value;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Per-call tracked MemoryContext arena                                       */
@@ -343,6 +386,13 @@ typedef varlena text;
 #define VARHDRSZ ((int32_t)sizeof(int32_t))
 
 static inline void pgarbor_set_varsize(void *ptr, size_t len) {
+    if (len > MaxAllocSize) {
+        ereport(
+            ERROR,
+            (errcode(ERRCODE_OUT_OF_MEMORY),
+             errmsg("varlena length %zu exceeds MaxAllocSize", len))
+        );
+    }
     uint32_t hdr = ((uint32_t)len) << 2;
     unsigned char b[4];
     b[0] = (unsigned char)(hdr & 0xFFu);

@@ -272,13 +272,8 @@ mod unix {
                     self.hooks.commit(hooks.clone());
                     Ok(hooks)
                 }
-                HostReply::Error {
-                    frame_id: reply_id,
-                    sqlstate,
-                    message,
-                    detail,
-                    hint,
-                } => {
+                HostReply::Error { frame_id: reply_id, sqlstate, message, detail, hint } => {
+                    self.poisoned = true;
                     check_frame_id(frame_id, reply_id)?;
                     Err(reply_to_pg_error(&sqlstate, message, detail, hint))
                 }
