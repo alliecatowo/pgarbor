@@ -1269,7 +1269,7 @@ impl<'a> Builder<'a> {
         let mut props = with_removed_by_filter(&node.props, actual, text);
         props.retain(|p| p.key != HASH_OUTPUT && p.key != HAS_GROUPING_PROP && p.key != ATTACH_CTES_PROP);
         props.retain(|p| self.opts.costs || p.key != "Foreign File Size");
-        if !text && matches!(&node.kind, NodeKind::SeqScan(s) if s.sample.is_some()) {
+        if !text && (matches!(&node.kind, NodeKind::SeqScan(s) if s.sample.is_some()) || matches!(&node.kind, NodeKind::VirtualScan(s) if s.sample.is_some())) {
             let mut expanded = Vec::with_capacity(props.len() + 2);
             for p in props {
                 if p.key == "Sampling"
@@ -1379,7 +1379,7 @@ impl<'a> Builder<'a> {
             NodeKind::BitmapOr(_) => ("BitmapOr", Vec::new()),
             NodeKind::BitmapAnd(_) => ("BitmapAnd", Vec::new()),
             NodeKind::ForeignScan(s) => ("Foreign Scan", table_extra(&s.table, verbose)),
-            NodeKind::VirtualScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
+            NodeKind::VirtualScan(s) => (if s.sample.is_some() { "Sample Scan" } else { "Seq Scan" }, table_extra(&s.table, verbose)),
             NodeKind::ValuesScan(v) => ("Values Scan", vec![("Alias", vstr(&v.alias))]),
             NodeKind::FunctionScan(s) => {
                 if let Some(name) = crate::explain::table_function_name(s) {
@@ -1471,7 +1471,7 @@ pub(crate) fn is_disabled(kind: &NodeKind, on: &PlanOptions) -> bool {
             Some(tid) => !tid.tests.contains(&TidTest::Current) && !on.enable_tidscan,
             None => s.sample.is_none() && !on.enable_seqscan,
         },
-        NodeKind::VirtualScan(_) => !on.enable_seqscan,
+        NodeKind::VirtualScan(s) => s.sample.is_none() && !on.enable_seqscan,
         NodeKind::IndexScan(_) => !on.enable_indexscan,
         NodeKind::BitmapHeapScan(_) => !on.enable_bitmapscan,
         NodeKind::NestedLoop(_) => !on.enable_nestloop,
@@ -1595,6 +1595,7 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::ForeignScan(s) => v.extend(s.filter.iter()),
         NodeKind::VirtualScan(n) => {
+            v.extend(n.sample.iter().flat_map(|s| s.exprs()));
             for (_, e) in n.eq_filters.iter() {
                 v.push(e);
             }

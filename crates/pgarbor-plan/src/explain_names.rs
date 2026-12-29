@@ -206,6 +206,7 @@ fn owned_exec_subplan_ids(node: &PlanNode, out: &mut Vec<u32>) {
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
         NodeKind::ForeignScan(s) => exprs.extend(s.filter.iter()),
         NodeKind::VirtualScan(n) => {
+            exprs.extend(n.sample.iter().flat_map(|s| s.exprs()));
             for (_, e) in &n.eq_filters {
                 exprs.push(e);
             }

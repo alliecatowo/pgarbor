@@ -393,6 +393,17 @@ fn endpoint_path_and_upload_location_hardening() {
         "/v2/pgarbor/db/blobs/uploads/1?a%0Db=1",
         "/v2/pgarbor/db/blobs/uploads/1?a%23b=1",
         "/v2/pgarbor/db/blobs/uploads/1?a%09b=1",
+        "/v2/pgarbor/db/blobs/uploads/1%",
+        "/v2/pgarbor/db/blobs/uploads/1%2",
+        "/v2/pgarbor/db/blobs/uploads/1%ZZ",
+        "/v2/pgarbor/db/blobs/uploads/1%2g",
+        "/v2/pgarbor/db/blobs/uploads/1%%20",
+        "/v2/pgarbor/db/blobs/uploads/1?%0bdigest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?%0cdigest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?%7fdigest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?+digest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?%2bdigest=sha256:deadbeef",
+        "/v2/pgarbor/db/blobs/uploads/1?%2Bdigest=sha256:deadbeef",
     ] {
         assert!(resolve_upload_location(bad_loc, &ep, uploads, &hex).is_err(), "accepted {bad_loc:?}");
     }

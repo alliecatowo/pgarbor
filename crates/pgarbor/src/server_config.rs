@@ -15,10 +15,13 @@ use crate::session::Session;
 /// The `ALTER SYSTEM` settings in force, shared by all sessions of a database.
 #[derive(Default)]
 pub(crate) struct ServerSettings {
-    /// Serializes full reload cycles (read `auto_conf`, validate, install) so concurrent reloads
-    /// cannot finish out of order and overwrite newer state with older state.
-    /// Lock order: `reload_lock` -> `loaded` -> `container.inner.wal` (`branches().auto_conf()`
-    /// runs before `loaded` is acquired). `reload_lock` is never acquired while holding `loaded`.
+    /// Serializes full reload cycles (optional `auto_conf` file sync via `alter_auto_conf`,
+    /// read `auto_conf`, validate, install) so concurrent reloads cannot interleave or overwrite
+    /// newer state with older state.
+    /// Lock order: `reload_lock` -> `container` write lock (released before `loaded` is acquired)
+    /// and `reload_lock` -> `loaded` -> `container.inner.wal` (`branches().auto_conf()` runs before
+    /// `loaded` is acquired). `reload_lock` is never acquired while holding `loaded`, the container
+    /// write lock, or `container.inner.wal`.
     reload_lock: Mutex<()>,
     loaded: Mutex<Loaded>,
 }

@@ -1487,7 +1487,23 @@ fn sample_scan_node(
     vars: Vec<BoundExpr>,
     base: f64,
 ) -> Result<PlanNode> {
-    let mut n = seq_scan_node(st, scan, table, out, vars, base)?;
+    let is_virtual = table.oid < pgarbor_common::FIRST_NORMAL_OID;
+    let mut n = if is_virtual {
+        let width = cost::output_width(&out);
+        let node = VirtualScan {
+            table: table.clone(),
+            system: scan.system.clone(),
+            eq_filters: Vec::new(),
+            filter: crate::qual_order::filter(st, scan.quals.clone()),
+            sample: Some(Box::new(sample.clone())),
+        };
+        let mut n = st.new_node(NodeKind::VirtualScan(node), out);
+        n.vars = vars;
+        n.est = estimate(base, base * cpu_tuple_cost(), width);
+        n
+    } else {
+        seq_scan_node(st, scan, table, out, vars, base)?
+    };
     let rel = RelEstimate::of(st, table.oid)?;
     let (rel_pages, rel_tuples) = match &rel {
         Some(r) => (r.pages, r.tuples),
@@ -2181,7 +2197,7 @@ fn tids(st: &PlannerState, scan: &LogicalScan, repeated: bool) -> Vec<TidSearch>
 fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<Option<PlanNode>> {
     let (table, is_virtual) = match &scan.source {
         ScanSource::Table { table, is_virtual } => (table, *is_virtual),
-        ScanSource::Sample { table, .. } => (table, false),
+        ScanSource::Sample { table, .. } => (table, table.oid < pgarbor_common::FIRST_NORMAL_OID),
         _ => return Err(PgError::internal("access path selection needs a base table scan")),
     };
     let rt = scan.rt_index;

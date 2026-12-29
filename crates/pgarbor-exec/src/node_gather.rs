@@ -594,6 +594,7 @@ fn collect_exprs_subplans(kind: &NodeKind, out: &mut Vec<u32>) {
         }
         NodeKind::ForeignScan(n) => visit_opt(&n.filter, out),
         NodeKind::VirtualScan(n) => {
+            n.sample.iter().flat_map(|s| s.exprs()).for_each(|e| visit(e, out));
             n.eq_filters.iter().for_each(|(_, e)| visit(e, out));
             visit_opt(&n.filter, out);
         }

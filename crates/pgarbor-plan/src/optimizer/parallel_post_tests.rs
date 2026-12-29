@@ -351,4 +351,56 @@ fn resolve_scan_rt_walks_subplan_test_and_args_and_skips_sublink() {
         s.filter = Some(and_filter);
     }
     assert_eq!(resolve_scan_rt(&scan_no_alias_match, &range_names), Some(3));
+
+    // Verify canonical `for_each_child` traversal on `ExprKind::SubLink`:
+    // visits `test` (catching local `rt_index = 11`) while keeping `subquery` opaque
+    // (ignoring inner `levels_up == 0` column with `rt_index = 42`).
+    let mut inner_sel = pgarbor_sql::ir::BoundSelect::empty();
+    inner_sel.target_list.push(pgarbor_sql::ir::TargetEntry {
+        expr: BoundExpr::column(0, 42, 1, TypeId::INT4),
+        name: "x".into(),
+        junk: false,
+        origin: None,
+    });
+    let inner_query = std::sync::Arc::new(pgarbor_sql::ir::BoundQuery {
+        ctes: Vec::new(),
+        body: pgarbor_sql::ir::QueryBody::Select(Box::new(inner_sel)),
+        output: vec![pgarbor_sql::ir::OutputColumn { name: "x".into(), ty: TypeId::INT4, origin: None }],
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        limit_with_ties: false,
+        limit_all: false,
+        locking: Vec::new(),
+    });
+    let sublink_opaque_only = BoundExpr::new(
+        ExprKind::SubLink(Box::new(pgarbor_sql::ir::SubLink {
+            kind: SubLinkKind::Any,
+            test: Some(Box::new(BoundExpr::column(1, 11, 1, TypeId::INT4))),
+            ops: Vec::new(),
+            eq_ops: Vec::new(),
+            subquery: inner_query.clone(),
+        })),
+        TypeId::BOOL,
+    );
+    assert_eq!(first_local_rt(&sublink_opaque_only), None);
+    let sublink_local_test = BoundExpr::new(
+        ExprKind::SubLink(Box::new(pgarbor_sql::ir::SubLink {
+            kind: SubLinkKind::Any,
+            test: Some(Box::new(BoundExpr::column(0, 11, 1, TypeId::INT4))),
+            ops: Vec::new(),
+            eq_ops: Vec::new(),
+            subquery: inner_query,
+        })),
+        TypeId::BOOL,
+    );
+    assert_eq!(first_local_rt(&sublink_local_test), Some(11));
+    if let NodeKind::SeqScan(s) = &mut scan_no_alias_match.kind {
+        s.filter = Some(sublink_opaque_only);
+    }
+    assert_eq!(resolve_scan_rt(&scan_no_alias_match, &range_names), None);
+    if let NodeKind::SeqScan(s) = &mut scan_no_alias_match.kind {
+        s.filter = Some(sublink_local_test);
+    }
+    assert_eq!(resolve_scan_rt(&scan_no_alias_match, &range_names), Some(11));
 }
