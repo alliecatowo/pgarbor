@@ -24,6 +24,212 @@ pub(crate) fn push(st: &PlannerState<'_>, root: &mut PlanNode) {
     push_node(st, root);
 }
 
+fn peel_hidden_project(node: &PlanNode) -> &PlanNode {
+    match &node.kind {
+        NodeKind::Project(p) if p.shown.is_none() => peel_hidden_project(&p.input),
+        _ => node,
+    }
+}
+
+fn peel_hidden_project_mut(node: &mut PlanNode) -> &mut PlanNode {
+    let is_hidden = matches!(&node.kind, NodeKind::Project(p) if p.shown.is_none());
+    if is_hidden {
+        match &mut node.kind {
+            NodeKind::Project(p) => peel_hidden_project_mut(&mut p.input),
+            _ => unreachable!(),
+        }
+    } else {
+        node
+    }
+}
+
+fn nested_append_outer(node: &PlanNode) -> Option<(&AppendNode, u32)> {
+    let has_dg = node.hints.deferred_gather.as_ref().is_some_and(|s| !s.single_copy && !s.is_merge);
+    let (outer, level) = match &node.kind {
+        NodeKind::Gather(g) if !g.single_copy && g.merge.is_empty() => match &g.input.kind {
+            NodeKind::Append(outer) => (outer, g.input.level),
+            _ => return None,
+        },
+        NodeKind::Append(outer) if has_dg => (outer, node.level),
+        _ => return None,
+    };
+    is_nested_append(outer).then_some((outer, level))
+}
+
+fn nested_append_outer_mut(node: &mut PlanNode) -> Option<(&mut AppendNode, u32)> {
+    let node_level = node.level;
+    let has_dg = node.hints.deferred_gather.as_ref().is_some_and(|s| !s.single_copy && !s.is_merge);
+    let (outer, level) = match &mut node.kind {
+        NodeKind::Gather(g) if !g.single_copy && g.merge.is_empty() => match &mut g.input.kind {
+            NodeKind::Append(outer) => (outer, g.input.level),
+            _ => return None,
+        },
+        NodeKind::Append(outer) if has_dg => (outer, node_level),
+        _ => return None,
+    };
+    is_nested_append(outer).then_some((outer, level))
+}
+
+fn is_nested_append(outer: &AppendNode) -> bool {
+    outer.prune.is_none()
+        && outer.merge.is_empty()
+        && outer.children.len() >= 2
+        && outer
+            .children
+            .iter()
+            .all(|c| matches!(&peel_hidden_project(c).kind, NodeKind::Append(inner) if inner.merge.is_empty()))
+}
+
+fn children_equal_cost(outer: &AppendNode) -> bool {
+    let first = outer.children[0].est;
+    outer.children.iter().all(|c| {
+        c.est.startup_cost.total_cmp(&first.startup_cost).is_eq()
+            && c.est.total_cost.total_cmp(&first.total_cost).is_eq()
+    })
+}
+
+/// Whether `outer` is a nested `Append` whose children reference at least two distinct
+/// uncorrelated `InitPlan`s in `subplans` (PG `partition_prune:4371`).
+pub(crate) fn nested_append_has_distinct_initplans(
+    subplans: &[crate::plan::SubPlanDef],
+    outer: &AppendNode,
+) -> bool {
+    if !is_nested_append(outer) {
+        return false;
+    }
+    let mut distinct_inits = std::collections::HashSet::new();
+    let mut per_child_inits = 0usize;
+    for child in &outer.children {
+        let mut exprs = Vec::new();
+        crate::parallel::collect_subtree_exprs(child, &mut exprs);
+        let mut here = false;
+        for e in exprs {
+            e.walk(&mut |x: &BoundExpr| {
+                if let ExprKind::SubPlan(sp) = &x.kind
+                    && subplans.iter().any(|d| d.id == sp.plan_id && d.is_initplan && d.n_params == 0)
+                {
+                    distinct_inits.insert(sp.plan_id);
+                    here = true;
+                }
+                true
+            });
+        }
+        if here {
+            per_child_inits += 1;
+        }
+    }
+    per_child_inits >= 2 && distinct_inits.len() >= 2
+}
+
+/// Restore distinct query levels on nested `Parallel Append` children of a `Gather -> Parallel Append`
+/// (or a `deferred_gather`-annotated `Append` prior to `parallel::parallelize`) when sibling inner
+/// `Append` nodes reference distinct uncorrelated `InitPlan`s (PG `partition_prune:4371`), and apply
+/// PG 18.7 equal-cost tie-breaking (`partition_prune:4373`: `InitPlan 2` precedes `InitPlan 1`).
+pub(crate) fn restore_nested_append_levels(st: &PlannerState<'_>, node: &mut PlanNode) {
+    if let Some((outer, outer_level)) = nested_append_outer_mut(node)
+        && nested_append_has_distinct_initplans(&st.subplans, outer)
+    {
+        let child_levels: Vec<Option<u32>> = outer
+            .children
+            .iter()
+            .map(|c| match &peel_hidden_project(c).kind {
+                NodeKind::Append(inner) => inner.children.first().map(|gc| gc.level),
+                _ => None,
+            })
+            .collect();
+        for (idx, child) in outer.children.iter_mut().enumerate() {
+            let target = match child_levels.get(idx).copied().flatten() {
+                Some(lvl) if lvl != outer_level => lvl,
+                _ => (1u32 << 30) + idx as u32,
+            };
+            if child.level == outer_level {
+                child.level = target;
+            }
+            let inner = peel_hidden_project_mut(child);
+            if inner.level == outer_level {
+                inner.level = target;
+            }
+        }
+        if children_equal_cost(outer) {
+            outer.children.rotate_left(1);
+        }
+    }
+    for child in node.children_mut() {
+        restore_nested_append_levels(st, child);
+    }
+}
+
+/// Align leaf scan aliases (and `st.range_names` entries) for equal-cost nested `Parallel Append`
+/// children rotated by [`restore_nested_append_levels`]. Runs right after `explain_names::name_ranges`
+/// and before `explain::annotate_all`, so EXPLAIN properties are formatted from the final aliases.
+pub(crate) fn align_nested_append_aliases(st: &mut PlannerState<'_>, node: &mut PlanNode) {
+    let reordered = nested_append_outer(node).is_some_and(|(outer, _)| {
+        nested_append_has_distinct_initplans(&st.subplans, outer)
+            && children_equal_cost(outer)
+            && outer.children.windows(2).any(|w| w[0].level > w[1].level)
+    });
+    if reordered
+        && let Some((outer, _)) = nested_append_outer_mut(node)
+    {
+        let mut order: Vec<usize> = (0..outer.children.len()).collect();
+        order.sort_by_key(|&i| outer.children[i].level);
+        let by_pos: Vec<Vec<String>> = outer.children.iter().map(leaf_aliases).collect();
+        let target_by_pos: Vec<Vec<String>> = order.into_iter().map(|i| by_pos[i].clone()).collect();
+        for (child, target) in outer.children.iter_mut().zip(target_by_pos) {
+            if leaf_aliases(child).len() == target.len() {
+                let mut idx = 0usize;
+                assign_leaf_aliases(child, &target, &mut idx, &mut st.range_names);
+            }
+        }
+    }
+    for child in node.children_mut() {
+        align_nested_append_aliases(st, child);
+    }
+}
+
+fn leaf_aliases(node: &PlanNode) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(n: &PlanNode, out: &mut Vec<String>) {
+        match &n.kind {
+            NodeKind::SeqScan(s) => out.push(s.table.alias.clone()),
+            NodeKind::IndexScan(s) => out.push(s.table.alias.clone()),
+            NodeKind::BitmapHeapScan(s) => out.push(s.table.alias.clone()),
+            _ => n.children().into_iter().for_each(|c| walk(c, out)),
+        }
+    }
+    walk(node, &mut out);
+    out
+}
+
+fn assign_leaf_aliases(node: &mut PlanNode, target: &[String], idx: &mut usize, range_names: &mut [Vec<(String, Vec<String>)>]) {
+    let rt = node.vars.iter().find_map(|v| match &v.kind {
+        ExprKind::Column(c) if c.levels_up == 0 => Some(c.rt_index),
+        _ => None,
+    });
+    let level = node.level as usize;
+    let alias_slot = match &mut node.kind {
+        NodeKind::SeqScan(s) => Some(&mut s.table.alias),
+        NodeKind::IndexScan(s) => Some(&mut s.table.alias),
+        NodeKind::BitmapHeapScan(s) => Some(&mut s.table.alias),
+        _ => None,
+    };
+    if let Some(alias) = alias_slot {
+        if let Some(new_alias) = target.get(*idx) {
+            alias.clone_from(new_alias);
+            if let Some(rt_idx) = rt.and_then(|r| r.checked_sub(1))
+                && let Some(entry) = range_names.get_mut(level).and_then(|lvl| lvl.get_mut(rt_idx as usize))
+            {
+                entry.0.clone_from(new_alias);
+            }
+        }
+        *idx += 1;
+        return;
+    }
+    for child in node.children_mut() {
+        assign_leaf_aliases(child, target, idx, range_names);
+    }
+}
+
 fn push_node(st: &PlannerState<'_>, node: &mut PlanNode) {
     for child in node.children_mut() {
         push_node(st, child);
@@ -61,8 +267,6 @@ fn push_node(st: &PlannerState<'_>, node: &mut PlanNode) {
     let empty_app = || PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new());
     let mut partial = std::mem::replace(target, empty_app());
     let partial_est = partial.est;
-    let partial_out = std::mem::take(&mut partial.out);
-    let partial_vars = std::mem::take(&mut partial.vars);
     let partial_level = partial.level;
     let NodeKind::Aggregate(mut agg) = partial.kind else {
         *target = partial;
@@ -72,7 +276,13 @@ fn push_node(st: &PlannerState<'_>, node: &mut PlanNode) {
     let (mut app, proj_shell) = match raw_input.kind {
         NodeKind::Project(mut p) => {
             let below = std::mem::replace(&mut p.input, empty_app());
-            let NodeKind::Append(app) = below.kind else { return };
+            let NodeKind::Append(app) = below.kind else {
+                p.input = below;
+                agg.input = PlanNode { kind: NodeKind::Project(p), ..raw_input };
+                partial.kind = NodeKind::Aggregate(agg);
+                *target = partial;
+                return;
+            };
             (
                 app,
                 Some(PlanNode {
@@ -88,8 +298,15 @@ fn push_node(st: &PlannerState<'_>, node: &mut PlanNode) {
             )
         }
         NodeKind::Append(app) => (app, None),
-        _ => return,
+        _ => {
+            agg.input = raw_input;
+            partial.kind = NodeKind::Aggregate(agg);
+            *target = partial;
+            return;
+        }
     };
+    let partial_out = std::mem::take(&mut partial.out);
+    let partial_vars = std::mem::take(&mut partial.vars);
     let total_rows: f64 = app.children.iter().map(|c| c.est.rows.max(1.0)).sum::<f64>().max(1.0);
     let app_cost = app.children.iter().map(|c| c.est.total_cost).sum::<f64>();
     let agg_overhead = (partial_est.total_cost - app_cost).max(0.0);
@@ -194,11 +411,7 @@ fn inspect_partial_agg_append<'a>(
         })
     });
     let is_full_pw = partial_node.hints.full_part_agg
-        || first_leaf_oid.is_some_and(|oid| {
-            is_full_partkey_exprs(st, oid, &a.group_keys)
-                || (!partial_node.props.is_empty()
-                    && crate::partition_agg::is_full_partkey_grouping_prop(st, oid, &partial_node.props))
-        });
+        || first_leaf_oid.is_some_and(|oid| is_full_partkey_exprs(st, oid, &a.group_keys));
     let any_np = app.children.iter().any(|c| is_nonpartial_append_child(st, c));
     Some((
         is_full_pw,
@@ -531,6 +744,54 @@ mod tests {
         push(&st, &mut cheap_push);
         let NodeKind::Gather(g3) = &cheap_push.kind else { panic!("expected Gather") };
         assert!(matches!(g3.input.kind, NodeKind::Append(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn restore_nested_append_levels_separates_runtime_pruned_initplans() -> Result<()> {
+        use crate::plan::{ResultNode, SubPlanDef};
+        use pgarbor_sql::ir::{SubLinkKind, SubPlanRef};
+        use pgarbor_types::catalog_data::Volatility;
+
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext { env: &env, param_types: Vec::new(), param_values: None, options: PlanOptions::default(), rows_written: None, notices: Default::default(), functions: Default::default() };
+        let mut st = PlannerState::new(&ctx);
+        for id in [0u32, 1u32] {
+            st.subplans.push(SubPlanDef {
+                id,
+                plan_num: id,
+                kind: SubLinkKind::Scalar,
+                plan: PlanNode::new(NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }), Vec::new()),
+                n_params: 0,
+                is_initplan: true,
+                volatility: Volatility::Immutable,
+            });
+        }
+        let mk_inner = |plan_id: u32, leaf_level: u32| {
+            let mut s1 = seq_scan(100, "listp_12_1", "l1", 5.0, 10.0);
+            s1.level = leaf_level;
+            if let NodeKind::SeqScan(s) = &mut s1.kind {
+                s.filter = Some(BoundExpr::new(ExprKind::SubPlan(Box::new(SubPlanRef {
+                    plan_id, kind: SubLinkKind::Scalar, test: None, ops: Vec::new(), eq_ops: Vec::new(), args: Vec::new(), use_hash: false, unknown_eq_false: false,
+                })), TypeId::BOOL));
+            }
+            PlanNode::new(NodeKind::Append(AppendNode { children: vec![s1], ..AppendNode::default() }), vec![OutCol { name: "a".into(), ty: TypeId::INT4 }])
+        };
+        let mk_outer = || PlanNode::new(NodeKind::Append(AppendNode { children: vec![mk_inner(0, 1), mk_inner(1, 2)], ..AppendNode::default() }), vec![OutCol { name: "a".into(), ty: TypeId::INT4 }]);
+
+        let mut gnode = gather_node(mk_outer(), 2, Vec::new());
+        restore_nested_append_levels(&st, &mut gnode);
+        let NodeKind::Gather(g) = &gnode.kind else { panic!("expected Gather") };
+        let NodeKind::Append(outer_app) = &g.input.kind else { panic!("expected outer Append") };
+        assert_eq!((outer_app.children[0].level, outer_app.children[1].level), (2, 1));
+
+        let mut deferred = mk_outer();
+        deferred.hints.deferred_gather = Some(Box::new(crate::parallel::DeferredGatherSpec {
+            workers: 2, single_copy: false, is_merge: false, hidden: false, serial: Vec::new(), append_aware: true, est: deferred.est, split_agg: None,
+        }));
+        restore_nested_append_levels(&st, &mut deferred);
+        let NodeKind::Append(deferred_app) = &deferred.kind else { panic!("expected deferred Append") };
+        assert_eq!((deferred_app.children[0].level, deferred_app.children[1].level), (2, 1));
         Ok(())
     }
 }

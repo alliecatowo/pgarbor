@@ -271,9 +271,19 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             text
         }
         NodeKind::TransitionScan(_) => "Named Tuplestore Scan".to_string(),
-        NodeKind::CteScan(_) | NodeKind::WorkTableScan(_) => {
-            // The CTE name lives in `Plan::ctes`, which a node label cannot reach (see contract_breaks).
-            return Err(PgError::unimplemented("PLN-15", "EXPLAIN of a CTE scan (CTE name not available to the label)"));
+        NodeKind::CteScan(s) => {
+            if s.alias.is_empty() {
+                "CTE Scan".to_string()
+            } else {
+                format!("CTE Scan on {}", quote_identifier(&s.alias)?)
+            }
+        }
+        NodeKind::WorkTableScan(s) => {
+            if s.alias.is_empty() {
+                "WorkTable Scan".to_string()
+            } else {
+                format!("WorkTable Scan on {}", quote_identifier(&s.alias)?)
+            }
         }
         NodeKind::Filter(f) if f.gate => "Result".to_string(),
         NodeKind::Filter(f) => label_of(&f.input, verbose)?,
@@ -5292,6 +5302,7 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
     each_tree(st, root, &mut |tree| show_sort_append_result(&partitioned_rts, tree));
     each_tree(st, root, &mut |tree| show_gather_merge_sort_result(tree));
     crate::explain_names::name_ranges(st, root);
+    crate::optimizer::parallel_append_agg::align_nested_append_aliases(st, root);
     let mut result = Ok(());
     each_tree(st, root, &mut |tree| {
         if result.is_ok() {
@@ -5725,10 +5736,27 @@ mod tests {
     }
 
     #[test]
-    fn cte_scan_label_is_unimplemented_without_the_name() {
-        let scan = CteScan { cte_id: 0, alias: String::new(), filter: None };
-        let node = PlanNode::new(NodeKind::CteScan(scan), Vec::new());
-        assert!(node_label(&node, false).is_err());
+    fn cte_and_worktable_scan_labels_avoid_unimplemented() {
+        let cte_bare = PlanNode::new(NodeKind::CteScan(CteScan { cte_id: 0, alias: String::new(), filter: None }), Vec::new());
+        assert_eq!(node_label(&cte_bare, false).unwrap(), "CTE Scan");
+
+        let cte_alias = PlanNode::new(NodeKind::CteScan(CteScan { cte_id: 0, alias: "r".into(), filter: None }), Vec::new());
+        assert_eq!(node_label(&cte_alias, false).unwrap(), "CTE Scan on r");
+
+        let cte_quoted = PlanNode::new(NodeKind::CteScan(CteScan { cte_id: 1, alias: "My CTE".into(), filter: None }), Vec::new());
+        assert_eq!(node_label(&cte_quoted, false).unwrap(), "CTE Scan on \"My CTE\"");
+
+        let wt_bare = PlanNode::new(
+            NodeKind::WorkTableScan(crate::plan::WorkTableScan { cte_id: 0, alias: String::new(), filter: None }),
+            Vec::new(),
+        );
+        assert_eq!(node_label(&wt_bare, false).unwrap(), "WorkTable Scan");
+
+        let wt_alias = PlanNode::new(
+            NodeKind::WorkTableScan(crate::plan::WorkTableScan { cte_id: 0, alias: "rec".into(), filter: None }),
+            Vec::new(),
+        );
+        assert_eq!(node_label(&wt_alias, false).unwrap(), "WorkTable Scan on rec");
     }
 
     #[test]
