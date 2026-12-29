@@ -111,11 +111,15 @@ export class PgarborWasm {
    * @param {object} [options]
    * @param {() => Promise<object> | object} [options.createModule] - Optional factory used by `importBytes()` to replace the single-init WASM module.
    * @param {import('./opfs-worker.js').OpfsCoordinator | null} [options.coordinator] - Optional multi-tab OPFS/WebLocks coordinator.
+   * @param {boolean} [options.ownsCoordinator] - When false, `close()` leaves `coordinator` open for other handles sharing it (defaults to true when `coordinator` is provided).
    */
   constructor(mod, options = {}) {
     this._mod = assertModule(mod);
     this._createModule = typeof options.createModule === 'function' ? options.createModule : null;
     this._coordinator = options.coordinator || null;
+    this._ownsCoordinator = options.ownsCoordinator !== undefined
+      ? Boolean(options.ownsCoordinator)
+      : Boolean(this._coordinator);
     this._hasInitialized = Boolean(options.initialized);
     this._closed = false;
   }
@@ -224,7 +228,12 @@ export class PgarborWasm {
   branchDirectory() {
     this._assertOpen();
     this._hasInitialized = true;
-    return JSON.parse(this._mod.branch_directory());
+    try {
+      return JSON.parse(this._mod.branch_directory());
+    } catch (err) {
+      if (err instanceof PgarborWasmError) throw err;
+      throw new PgarborWasmError('XX000', err instanceof Error ? err.message : String(err));
+    }
   }
 
   /**
@@ -360,12 +369,12 @@ export class PgarborWasm {
   }
 
   /**
-   * Close this wrapper and release any attached OPFS coordinator channel.
+   * Close this wrapper and release any owned OPFS coordinator channel.
    */
   close() {
     if (this._closed) return;
     this._closed = true;
-    if (this._coordinator && typeof this._coordinator.close === 'function') {
+    if (this._ownsCoordinator && this._coordinator && typeof this._coordinator.close === 'function') {
       this._coordinator.close();
     }
   }
@@ -379,6 +388,7 @@ export class PgarborWasm {
  * @param {() => Promise<object> | object} [options.createModule] - Factory producing a fresh `pgarbor-wasm` module.
  * @param {Uint8Array | ArrayBuffer | ArrayBufferView} [options.bytes] - Optional `.pga` image to load on open.
  * @param {import('./opfs-worker.js').OpfsCoordinator | null} [options.coordinator] - Optional OPFS/WebLocks coordinator.
+ * @param {boolean} [options.ownsCoordinator] - When false, `close()` leaves `coordinator` open for reuse.
  * @returns {Promise<PgarborWasm>}
  */
 export async function open(options = {}) {
@@ -395,6 +405,7 @@ export async function open(options = {}) {
   const db = new PgarborWasm(mod, {
     createModule,
     coordinator: options.coordinator || null,
+    ownsCoordinator: options.ownsCoordinator,
     initialized: false,
   });
 

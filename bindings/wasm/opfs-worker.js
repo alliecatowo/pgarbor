@@ -108,6 +108,7 @@ export class OpfsCoordinator {
     this.stale = false;
     this.persistent = Boolean(this._storage && typeof this._storage.getDirectory === 'function');
     this._memoryBytes = null;
+    this._lockHeld = false;
     this._closed = false;
 
     this._channel = BC ? new BC(this.channelName) : null;
@@ -120,12 +121,15 @@ export class OpfsCoordinator {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type !== 'db-changed' || msg.fileName !== this.fileName) return;
     if (msg.tabId === this.tabId) return;
-    if (typeof msg.version === 'number' && msg.version >= this.version) {
-      this.version = msg.version;
-      this.stale = true;
-    }
-    for (const listener of this._listeners) {
-      listener(msg);
+    if (!Number.isSafeInteger(msg.version) || msg.version < 0) return;
+    this.version = Math.max(this.version, msg.version);
+    this.stale = true;
+    for (const listener of [...this._listeners]) {
+      try {
+        listener(msg);
+      } catch {
+        // Isolate throwing listeners so other subscribers still receive events.
+      }
     }
   }
 
@@ -168,62 +172,80 @@ export class OpfsCoordinator {
     if (this._closed) {
       throw new Error('OpfsCoordinator is closed');
     }
+    if (this._lockHeld) {
+      throw new Error(`Re-entrant lock acquisition on "${this.lockName}" is not allowed`);
+    }
     const operation = options.operation || mode;
     const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : this.lockTimeoutMs;
     const onTimeout = typeof options.onTimeout === 'function' ? options.onTimeout : this._onLockTimeout;
 
     if (!this._locks || typeof this._locks.request !== 'function') {
-      return await fn();
+      this._lockHeld = true;
+      try {
+        return await fn();
+      } finally {
+        this._lockHeld = false;
+      }
     }
 
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     let timedOut = false;
+    let acquired = false;
     let timer = null;
     let rejectTimeout = null;
-
-    const timeoutPromise = timeoutMs >= 0 && Number.isFinite(timeoutMs)
-      ? new Promise((_, reject) => {
-          rejectTimeout = reject;
-          timer = setTimeout(() => {
-            timedOut = true;
-            const err = new LockTimeoutError(this.lockName, timeoutMs);
-            if (controller) {
-              try {
-                controller.abort(err);
-              } catch {
-                controller.abort();
-              }
-            }
-            reject(err);
-          }, timeoutMs);
-          if (timer && typeof timer.unref === 'function') timer.unref();
-        })
-      : null;
-
-    const lockPromise = this._locks.request(
-      this.lockName,
-      controller ? { mode, signal: controller.signal } : { mode },
-      async () => {
-        if (timer !== null) {
-          clearTimeout(timer);
-          timer = null;
-        }
-        if (timedOut) {
-          throw new LockTimeoutError(this.lockName, timeoutMs);
-        }
-        return await fn();
-      },
-    );
+    let lockPromise = null;
 
     try {
+      const timeoutPromise = timeoutMs >= 0 && Number.isFinite(timeoutMs)
+        ? new Promise((_, reject) => {
+            rejectTimeout = reject;
+            timer = setTimeout(() => {
+              timedOut = true;
+              const err = new LockTimeoutError(this.lockName, timeoutMs);
+              if (controller) {
+                try {
+                  controller.abort(err);
+                } catch {
+                  controller.abort();
+                }
+              }
+              reject(err);
+            }, timeoutMs);
+            if (timer && typeof timer.unref === 'function') timer.unref();
+          })
+        : null;
+
+      lockPromise = this._locks.request(
+        this.lockName,
+        controller ? { mode, signal: controller.signal } : { mode },
+        async () => {
+          if (timer !== null) {
+            clearTimeout(timer);
+            timer = null;
+          }
+          if (timedOut) {
+            throw new LockTimeoutError(this.lockName, timeoutMs);
+          }
+          acquired = true;
+          this._lockHeld = true;
+          try {
+            return await fn();
+          } finally {
+            this._lockHeld = false;
+          }
+        },
+      );
+
       return timeoutPromise ? await Promise.race([lockPromise, timeoutPromise]) : await lockPromise;
     } catch (err) {
       if (timer !== null) {
         clearTimeout(timer);
         timer = null;
       }
-      const isTimeout = err instanceof LockTimeoutError || (timedOut && err && err.name === 'AbortError');
-      if (isTimeout) {
+      const isAcquisitionTimeout = !acquired && (
+        err instanceof LockTimeoutError || (timedOut && err && err.name === 'AbortError')
+      );
+      if (isAcquisitionTimeout) {
         const timeoutErr = err instanceof LockTimeoutError
           ? err
           : new LockTimeoutError(this.lockName, timeoutMs);
@@ -238,7 +260,7 @@ export class OpfsCoordinator {
         clearTimeout(timer);
       }
       // Prevent unhandled rejection if lockPromise rejects after timeoutPromise already won.
-      if (rejectTimeout) {
+      if (rejectTimeout && lockPromise && typeof lockPromise.catch === 'function') {
         lockPromise.catch(() => {});
       }
     }
@@ -284,14 +306,29 @@ export class OpfsCoordinator {
       throw err;
     }
 
+    if (typeof fileHandle.createSyncAccessHandle !== 'function') {
+      this.persistent = false;
+      return this._memoryBytes ? cloneBytes(this._memoryBytes) : null;
+    }
+
     let syncHandle;
     try {
       syncHandle = await fileHandle.createSyncAccessHandle();
       const size = syncHandle.getSize();
       if (size === 0) return new Uint8Array(0);
       const buf = new Uint8Array(size);
-      const read = syncHandle.read(buf, { at: 0 });
-      return read === size ? buf : buf.subarray(0, read);
+      let offset = 0;
+      while (offset < size) {
+        const view = offset === 0 ? buf : buf.subarray(offset);
+        const read = syncHandle.read(view, { at: offset });
+        if (typeof read !== 'number' || !Number.isFinite(read) || read <= 0 || read > view.byteLength) {
+          throw new Error(
+            `Short read from OPFS file "${this.fileName}": unexpected EOF at offset ${offset} of ${size}`,
+          );
+        }
+        offset += read;
+      }
+      return buf;
     } catch (err) {
       if (isStorageAccessDenied(err)) {
         this.persistent = false;
@@ -305,46 +342,131 @@ export class OpfsCoordinator {
     }
   }
 
+  _writeAllSync(syncHandle, data, label) {
+    let offset = 0;
+    while (offset < data.byteLength) {
+      const view = offset === 0 ? data : data.subarray(offset);
+      const written = syncHandle.write(view, { at: offset });
+      if (typeof written !== 'number' || !Number.isFinite(written) || written <= 0 || written > view.byteLength) {
+        throw new Error(
+          `Short write to OPFS file "${label}": wrote ${offset} of ${data.byteLength} bytes`,
+        );
+      }
+      offset += written;
+    }
+    return offset;
+  }
+
+  _writeMemoryFallback(data) {
+    this._memoryBytes = cloneBytes(data);
+    this.stale = false;
+    return { version: this.version, persistent: false, bytesWritten: data.byteLength };
+  }
+
   async _writeUnlocked(bytes, reason) {
     const data = toBytes(bytes);
     const dir = await this._getDirectory();
     if (!dir) {
-      this._memoryBytes = cloneBytes(data);
-      const msg = this._broadcastChange(reason);
-      return { version: msg.version, persistent: false, bytesWritten: data.byteLength };
+      return this._writeMemoryFallback(data);
     }
 
-    let fileHandle;
+    const tmpName = `${this.fileName}.tmp`;
+    let tmpHandle;
     try {
-      fileHandle = await dir.getFileHandle(this.fileName, { create: true });
+      tmpHandle = await dir.getFileHandle(tmpName, { create: true });
     } catch (err) {
       if (isStorageAccessDenied(err)) {
         this.persistent = false;
-        this._memoryBytes = cloneBytes(data);
-        const msg = this._broadcastChange(reason);
-        return { version: msg.version, persistent: false, bytesWritten: data.byteLength };
+        return this._writeMemoryFallback(data);
       }
       throw err;
     }
 
-    let syncHandle;
+    if (typeof tmpHandle.createSyncAccessHandle !== 'function') {
+      try {
+        await dir.removeEntry(tmpName);
+      } catch {
+        // Ignore cleanup failure when falling back to volatile memory.
+      }
+      this.persistent = false;
+      return this._writeMemoryFallback(data);
+    }
+
     let written = 0;
-    try {
-      syncHandle = await fileHandle.createSyncAccessHandle();
-      syncHandle.truncate(0);
-      written = syncHandle.write(data, { at: 0 });
-      syncHandle.flush();
-    } catch (err) {
-      if (isStorageAccessDenied(err)) {
-        this.persistent = false;
-        this._memoryBytes = cloneBytes(data);
-        const msg = this._broadcastChange(reason);
-        return { version: msg.version, persistent: false, bytesWritten: data.byteLength };
+    if (typeof tmpHandle.move === 'function') {
+      let tmpSyncHandle = null;
+      let tmpClosed = false;
+      let moved = false;
+      try {
+        tmpSyncHandle = await tmpHandle.createSyncAccessHandle();
+        written = this._writeAllSync(tmpSyncHandle, data, tmpName);
+        tmpSyncHandle.truncate(data.byteLength);
+        tmpSyncHandle.flush();
+        tmpSyncHandle.close();
+        tmpClosed = true;
+        await tmpHandle.move(this.fileName);
+        moved = true;
+      } catch (err) {
+        if (tmpSyncHandle && !tmpClosed && typeof tmpSyncHandle.close === 'function') {
+          tmpSyncHandle.close();
+          tmpClosed = true;
+        }
+        if (!moved) {
+          try {
+            await dir.removeEntry(tmpName);
+          } catch {
+            // Preserve original error on temp cleanup failure.
+          }
+        }
+        if (isStorageAccessDenied(err)) {
+          this.persistent = false;
+          return this._writeMemoryFallback(data);
+        }
+        throw err;
+      } finally {
+        if (tmpSyncHandle && !tmpClosed && typeof tmpSyncHandle.close === 'function') {
+          tmpSyncHandle.close();
+        }
       }
-      throw err;
-    } finally {
-      if (syncHandle && typeof syncHandle.close === 'function') {
-        syncHandle.close();
+    } else {
+      try {
+        await dir.removeEntry(tmpName);
+      } catch {
+        // Ignore cleanup failure when atomic rename is unavailable.
+      }
+
+      let fileHandle;
+      try {
+        fileHandle = await dir.getFileHandle(this.fileName, { create: true });
+      } catch (err) {
+        if (isStorageAccessDenied(err)) {
+          this.persistent = false;
+          return this._writeMemoryFallback(data);
+        }
+        throw err;
+      }
+
+      if (typeof fileHandle.createSyncAccessHandle !== 'function') {
+        this.persistent = false;
+        return this._writeMemoryFallback(data);
+      }
+
+      let syncHandle;
+      try {
+        syncHandle = await fileHandle.createSyncAccessHandle();
+        written = this._writeAllSync(syncHandle, data, this.fileName);
+        syncHandle.truncate(data.byteLength);
+        syncHandle.flush();
+      } catch (err) {
+        if (isStorageAccessDenied(err)) {
+          this.persistent = false;
+          return this._writeMemoryFallback(data);
+        }
+        throw err;
+      } finally {
+        if (syncHandle && typeof syncHandle.close === 'function') {
+          syncHandle.close();
+        }
       }
     }
 
@@ -372,9 +494,9 @@ export class OpfsCoordinator {
    * @param {Uint8Array | ArrayBuffer | ArrayBufferView} bytes
    * @param {string} [reason]
    */
-  writeBytes(bytes, reason = 'write') {
+  async writeBytes(bytes, reason = 'write') {
     const data = toBytes(bytes);
-    return this.withExclusiveLock(
+    return await this.withExclusiveLock(
       () => this._writeUnlocked(data, reason),
       { operation: 'write' },
     );
@@ -383,11 +505,11 @@ export class OpfsCoordinator {
   /**
    * Atomically read -> transform -> write under a single exclusive WebLock.
    */
-  transact(updater, options = {}) {
+  async transact(updater, options = {}) {
     if (typeof updater !== 'function') {
       throw new TypeError('updater must be a function');
     }
-    return this.withExclusiveLock(
+    return await this.withExclusiveLock(
       async () => {
         const current = await this._readUnlocked();
         const outcome = await updater(current);
@@ -418,8 +540,8 @@ export class OpfsCoordinator {
         const dir = await this._getDirectory();
         if (!dir) {
           this._memoryBytes = null;
-          const msg = this._broadcastChange('delete');
-          return { version: msg.version, persistent: false };
+          this.stale = false;
+          return { version: this.version, persistent: false };
         }
         try {
           await dir.removeEntry(this.fileName);
@@ -428,9 +550,10 @@ export class OpfsCoordinator {
             if (isStorageAccessDenied(err)) {
               this.persistent = false;
               this._memoryBytes = null;
-            } else {
-              throw err;
+              this.stale = false;
+              return { version: this.version, persistent: false };
             }
+            throw err;
           }
         }
         const msg = this._broadcastChange('delete');

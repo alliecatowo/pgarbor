@@ -171,9 +171,23 @@ public final class PGArbor {
             throw new IllegalArgumentException("expected jdbc:postgresql:// URL");
         }
         validateBranchName(branch);
-        String sep = jdbcUrl.contains("?") ? "&" : "?";
+        for (int i = 0; i < branch.length(); i++) {
+            char c = branch.charAt(i);
+            if (Character.isWhitespace(c) || c < 0x20 || c == 0x7f) {
+                throw new IllegalArgumentException(
+                        "branch name must not contain whitespace or control characters for JDBC options mode");
+            }
+        }
+        String withoutHash = jdbcUrl;
+        String hash = "";
+        int hashIdx = jdbcUrl.indexOf('#');
+        if (hashIdx >= 0) {
+            withoutHash = jdbcUrl.substring(0, hashIdx);
+            hash = jdbcUrl.substring(hashIdx);
+        }
+        String sep = withoutHash.contains("?") ? "&" : "?";
         String opt = encodeSegment("-c pgarbor.branch=" + branch);
-        return jdbcUrl + sep + "options=" + opt;
+        return withoutHash + sep + "options=" + opt + hash;
     }
 
     private String cliPath() {
@@ -190,21 +204,62 @@ public final class PGArbor {
         cmd.addAll(List.of(args));
 
         ProcessBuilder pb = new ProcessBuilder(cmd);
+        Process proc = null;
         try {
-            Process proc = pb.start();
-            if (stdin != null) {
-                try (OutputStream out = proc.getOutputStream()) {
+            proc = pb.start();
+            final Process p = proc;
+            final String[] outHolder = new String[]{""};
+            final String[] errHolder = new String[]{""};
+            final IOException[] outErr = new IOException[1];
+            final IOException[] errErr = new IOException[1];
+
+            Thread outThread = new Thread(() -> {
+                try {
+                    outHolder[0] = readAll(p.getInputStream());
+                } catch (IOException e) {
+                    outErr[0] = e;
+                }
+            }, "pgarbor-stdout");
+            outThread.setDaemon(true);
+
+            Thread errThread = new Thread(() -> {
+                try {
+                    errHolder[0] = readAll(p.getErrorStream());
+                } catch (IOException e) {
+                    errErr[0] = e;
+                }
+            }, "pgarbor-stderr");
+            errThread.setDaemon(true);
+
+            outThread.start();
+            errThread.start();
+
+            IOException stdinErr = null;
+            try (OutputStream out = proc.getOutputStream()) {
+                if (stdin != null && !stdin.isEmpty()) {
                     out.write(stdin.getBytes(StandardCharsets.UTF_8));
                 }
-            } else {
-                proc.getOutputStream().close();
+            } catch (IOException e) {
+                stdinErr = e;
             }
-            String stdout = readAll(proc.getInputStream());
-            String stderr = readAll(proc.getErrorStream());
+
             int rc = proc.waitFor();
+            outThread.join();
+            errThread.join();
+            String stdout = outHolder[0];
+            String stderr = errHolder[0];
             if (rc != 0) {
                 String msg = !stderr.isBlank() ? stderr.trim() : stdout.trim();
                 throw new PGArborException("pgarbor exited with status " + rc + ": " + msg, rc, stdout, stderr);
+            }
+            if (stdinErr != null) {
+                throw stdinErr;
+            }
+            if (outErr[0] != null) {
+                throw outErr[0];
+            }
+            if (errErr[0] != null) {
+                throw errErr[0];
             }
             return stdout;
         } catch (InterruptedException e) {
@@ -212,6 +267,10 @@ public final class PGArbor {
             throw new PGArborException("interrupted waiting for pgarbor CLI", -1, "", "", e);
         } catch (IOException e) {
             throw new PGArborException("failed to run pgarbor CLI: " + e.getMessage(), -1, "", "", e);
+        } finally {
+            if (proc != null && proc.isAlive()) {
+                proc.destroyForcibly();
+            }
         }
     }
 

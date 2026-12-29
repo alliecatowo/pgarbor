@@ -112,10 +112,20 @@ final class PGArbor
         self::$ephemeralSeq += 1;
         $name = sprintf('%s-%d-%d', $prefix, getmypid(), self::$ephemeralSeq);
         $scratch = $this->fork($name);
+        $primaryError = null;
         try {
             return $callback($scratch);
+        } catch (\Throwable $e) {
+            $primaryError = $e;
+            throw $e;
         } finally {
-            $this->deleteBranch($name);
+            try {
+                $this->deleteBranch($name);
+            } catch (\Throwable $cleanupError) {
+                if ($primaryError === null) {
+                    throw $cleanupError;
+                }
+            }
         }
     }
 
@@ -190,78 +200,186 @@ final class PGArbor
     private function runCli(array $args, ?string $stdin = null): string
     {
         $cmd = array_merge([$this->binary, '--json'], $args);
-        $descriptors = [
-            0 => ['pipe', 'r'],
-            1 => ['pipe', 'w'],
-            2 => ['pipe', 'w'],
-        ];
-        $proc = proc_open($cmd, $descriptors, $pipes);
-        if (!is_resource($proc)) {
-            throw new PGArborException('failed to start pgarbor CLI');
-        }
-        foreach ($pipes as $pipe) {
-            stream_set_blocking($pipe, false);
-        }
-        $write = [];
-        $stdinData = $stdin ?? '';
-        $stdinLen = strlen($stdinData);
-        $stdinOffset = 0;
-        if ($stdinLen > 0) {
-            $write[] = $pipes[0];
-        } else {
-            fclose($pipes[0]);
-        }
-        $read = [1 => $pipes[1], 2 => $pipes[2]];
-        $stdout = '';
-        $stderr = '';
-        while ($read !== [] || $write !== []) {
-            $r = array_values($read);
-            $w = array_values($write);
-            $e = null;
-            $ready = @stream_select($r, $w, $e, 1);
-            if ($ready === false) {
-                break;
-            }
-            foreach ($r as $stream) {
-                $key = $stream === $pipes[1] ? 1 : 2;
-                $chunk = fread($stream, 65536);
-                if ($chunk === false || ($chunk === '' && feof($stream))) {
-                    fclose($stream);
-                    unset($read[$key]);
-                } elseif ($key === 1) {
-                    $stdout .= $chunk;
-                } else {
-                    $stderr .= $chunk;
+        if (PHP_OS_FAMILY === 'Windows') {
+            $tempFiles = [];
+            $makeTempFile = static function (string $prefix) use (&$tempFiles): string {
+                $path = tempnam(sys_get_temp_dir(), $prefix);
+                if ($path === false) {
+                    throw new PGArborException('failed to create temporary file');
                 }
-            }
-            if ($w !== []) {
-                $written = @fwrite($pipes[0], substr($stdinData, $stdinOffset, 65536));
-                if ($written === false) {
-                    fclose($pipes[0]);
-                    $write = [];
-                } else {
-                    $stdinOffset += $written;
-                    if ($stdinOffset >= $stdinLen) {
-                        fclose($pipes[0]);
-                        $write = [];
+                @chmod($path, 0600);
+                $tempFiles[] = $path;
+                return $path;
+            };
+            $proc = false;
+            $closed = false;
+            $stdout = '';
+            $stderr = '';
+            $exitCode = -1;
+            try {
+                $stdinPath = $makeTempFile('pgarbor-in-');
+                if ($stdin !== null && $stdin !== '') {
+                    if (file_put_contents($stdinPath, $stdin, LOCK_EX) === false) {
+                        throw new PGArborException('failed to write temporary stdin file');
                     }
                 }
+                $stdoutPath = $makeTempFile('pgarbor-out-');
+                $stderrPath = $makeTempFile('pgarbor-err-');
+                $descriptors = [
+                    0 => ['file', $stdinPath, 'r'],
+                    1 => ['file', $stdoutPath, 'w'],
+                    2 => ['file', $stderrPath, 'w'],
+                ];
+                $pipes = [];
+                $proc = proc_open($cmd, $descriptors, $pipes);
+                if (!is_resource($proc)) {
+                    throw new PGArborException('failed to start pgarbor CLI');
+                }
+                $exitCode = proc_close($proc);
+                $closed = true;
+                $stdout = (string) @file_get_contents($stdoutPath);
+                $stderr = (string) @file_get_contents($stderrPath);
+            } finally {
+                if (!$closed && is_resource($proc)) {
+                    @proc_terminate($proc);
+                    @proc_close($proc);
+                }
+                foreach ($tempFiles as $tmp) {
+                    @unlink($tmp);
+                }
+            }
+        } else {
+            $descriptors = [
+                0 => ['pipe', 'r'],
+                1 => ['pipe', 'w'],
+                2 => ['pipe', 'w'],
+            ];
+            $proc = proc_open($cmd, $descriptors, $pipes);
+            if (!is_resource($proc)) {
+                throw new PGArborException('failed to start pgarbor CLI');
+            }
+            $closed = false;
+            $write = [];
+            $read = [1 => $pipes[1], 2 => $pipes[2]];
+            $stdout = '';
+            $stderr = '';
+            $exitCode = -1;
+            try {
+                foreach ($pipes as $pipe) {
+                    stream_set_blocking($pipe, false);
+                }
+                $stdinData = $stdin ?? '';
+                $stdinLen = strlen($stdinData);
+                $stdinOffset = 0;
+                if ($stdinLen > 0) {
+                    $write[] = $pipes[0];
+                } else {
+                    fclose($pipes[0]);
+                }
+                $eintrRetries = 0;
+                $zeroWrites = 0;
+                $zeroWriteSince = null;
+                while ($read !== [] || $write !== []) {
+                    $r = array_values($read);
+                    $w = array_values($write);
+                    $e = null;
+                    $lastSelectError = '';
+                    set_error_handler(static function (int $severity, string $message) use (&$lastSelectError): bool {
+                        $lastSelectError = $message;
+                        return true;
+                    });
+                    try {
+                        $ready = stream_select($r, $w, $e, 1);
+                    } finally {
+                        restore_error_handler();
+                    }
+                    if ($ready === false) {
+                        if (
+                            stripos($lastSelectError, 'interrupted') !== false
+                            || stripos($lastSelectError, 'EINTR') !== false
+                        ) {
+                            $eintrRetries += 1;
+                            if ($eintrRetries <= 1000) {
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    $eintrRetries = 0;
+                    if ($ready === 0) {
+                        continue;
+                    }
+                    foreach ($r as $stream) {
+                        $key = $stream === $pipes[1] ? 1 : 2;
+                        $chunk = fread($stream, 65536);
+                        if ($chunk === false || ($chunk === '' && feof($stream))) {
+                            fclose($stream);
+                            unset($read[$key]);
+                        } elseif ($key === 1) {
+                            $stdout .= $chunk;
+                        } else {
+                            $stderr .= $chunk;
+                        }
+                    }
+                    if ($w !== []) {
+                        $written = @fwrite($pipes[0], substr($stdinData, $stdinOffset, 65536));
+                        if ($written === false || feof($pipes[0])) {
+                            fclose($pipes[0]);
+                            $write = [];
+                        } elseif ($written === 0) {
+                            $zeroWrites += 1;
+                            if ($zeroWriteSince === null) {
+                                $zeroWriteSince = microtime(true);
+                            }
+                            if ($zeroWrites >= 64 || (microtime(true) - $zeroWriteSince) >= 5.0) {
+                                fclose($pipes[0]);
+                                $write = [];
+                            } else {
+                                usleep(1000);
+                            }
+                        } else {
+                            $zeroWrites = 0;
+                            $zeroWriteSince = null;
+                            $stdinOffset += $written;
+                            if ($stdinOffset >= $stdinLen) {
+                                fclose($pipes[0]);
+                                $write = [];
+                            }
+                        }
+                    }
+                }
+                if ($write !== []) {
+                    fclose($pipes[0]);
+                    $write = [];
+                }
+                foreach ($read as $key => $stream) {
+                    stream_set_blocking($stream, true);
+                    $rest = (string) stream_get_contents($stream);
+                    if ($key === 1) {
+                        $stdout .= $rest;
+                    } else {
+                        $stderr .= $rest;
+                    }
+                    fclose($stream);
+                    unset($read[$key]);
+                }
+                $exitCode = proc_close($proc);
+                $closed = true;
+            } finally {
+                if ($write !== [] && isset($pipes[0]) && is_resource($pipes[0])) {
+                    @fclose($pipes[0]);
+                }
+                foreach ($read as $stream) {
+                    if (is_resource($stream)) {
+                        @fclose($stream);
+                    }
+                }
+                if (!$closed && is_resource($proc)) {
+                    @proc_terminate($proc);
+                    @proc_close($proc);
+                }
             }
         }
-        foreach ($read as $stream) {
-            $key = $stream === $pipes[1] ? 1 : 2;
-            $rest = (string) stream_get_contents($stream);
-            if ($key === 1) {
-                $stdout .= $rest;
-            } else {
-                $stderr .= $rest;
-            }
-            fclose($stream);
-        }
-        if ($write !== []) {
-            fclose($pipes[0]);
-        }
-        $exitCode = proc_close($proc);
 
         if ($exitCode !== 0) {
             $msg = trim($stderr) !== '' ? trim($stderr) : trim($stdout);

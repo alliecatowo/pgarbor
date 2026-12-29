@@ -18,7 +18,7 @@
       "default": "./index.js"
     },
     "./opfs-worker": {
-      "types": "./index.d.ts",
+      "types": "./opfs-worker.d.ts",
       "default": "./opfs-worker.js"
     }
   },
@@ -26,6 +26,7 @@
     "index.js",
     "index.d.ts",
     "opfs-worker.js",
+    "opfs-worker.d.ts",
     "README.md"
   ],
   "scripts": {

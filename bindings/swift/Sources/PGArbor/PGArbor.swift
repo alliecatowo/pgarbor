@@ -171,8 +171,47 @@ public final class PGArborClient: @unchecked Sendable {
 
     private func runCLI(_ args: [String], stdin: String? = nil) throws -> String {
         let process = Process()
+        #if !os(Windows)
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["--", binary, "--json"] + args
+        #else
+        let fm = FileManager.default
+        let resolvedURL: URL
+        if binary.contains("\\") || binary.contains("/") {
+            resolvedURL = URL(fileURLWithPath: binary)
+        } else {
+            let pathEntries = (ProcessInfo.processInfo.environment["PATH"] ?? "")
+                .split(separator: ";")
+                .map(String.init)
+            let exts = (ProcessInfo.processInfo.environment["PATHEXT"] ?? ".EXE;.CMD;.BAT")
+                .split(separator: ";")
+                .map(String.init)
+            var found: URL?
+            for dir in pathEntries where !dir.isEmpty {
+                let direct = URL(fileURLWithPath: dir).appendingPathComponent(binary)
+                if fm.isExecutableFile(atPath: direct.path) {
+                    found = direct
+                    break
+                }
+                for ext in exts {
+                    let withExt = URL(fileURLWithPath: dir).appendingPathComponent(binary + ext)
+                    if fm.isExecutableFile(atPath: withExt.path) {
+                        found = withExt
+                        break
+                    }
+                }
+                if found != nil {
+                    break
+                }
+            }
+            guard let match = found else {
+                throw PGArborError(message: "could not locate executable '\(binary)' in PATH", exitCode: -1, stdout: "", stderr: "", sqlState: nil)
+            }
+            resolvedURL = match
+        }
+        process.executableURL = resolvedURL
+        process.arguments = ["--json"] + args
+        #endif
 
         let outPipe = Pipe()
         let errPipe = Pipe()

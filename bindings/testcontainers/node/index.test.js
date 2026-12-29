@@ -106,3 +106,27 @@ test('invalid branch names and readiness timeouts fail cleanly', async () => {
   }
   await okPg.stop();
 });
+
+test('withEphemeralBranch preserves user error when deleteBranch fails', async () => {
+  const base = createFakeDocker();
+  const execFile = async (bin, args, opts) => {
+    if (args[0] === 'exec' && args[3] === 'branch' && args[4] === 'delete') {
+      throw new Error('delete failed');
+    }
+    return base.execFile(bin, args, opts);
+  };
+  const pg = new PGArborContainer({ execFile, probeTcp: async () => true });
+  await pg.start();
+
+  await assert.rejects(
+    pg.withEphemeralBranch(async () => {
+      throw new Error('user boom');
+    }),
+    /user boom/,
+  );
+  await assert.rejects(
+    pg.withEphemeralBranch(async () => 'ok'),
+    /delete failed/,
+  );
+  await pg.stop();
+});
