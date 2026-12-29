@@ -277,7 +277,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
                         &mut io,
                         fatal_state(
                             SqlState::UNDEFINED_OBJECT,
-                            format!("cannot resolve branch name for masking (branch id {})", id.to_hyphenated()),
+                            "cannot resolve branch name for masking",
                         ),
                     );
                     session.close();
