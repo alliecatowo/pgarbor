@@ -7,8 +7,9 @@ PGArbor is a work-in-progress relational database that lives in a single `.pga` 
 it in a program, run SQL from its CLI, or serve a branch over the PostgreSQL wire protocol. It is
 written in Rust and aims for behavioral compatibility with PostgreSQL 18.
 
-**It is pre-alpha.** Compatibility is incomplete, nothing is published to crates.io, npm or PyPI, and
-previews can change between builds. Use disposable data, keep the server off untrusted networks and avoid
+[Download a release](/install/) or [install the Node.js and WebAssembly clients from GitHub Packages](/docs/embedding/#install-from-github-packages). Public releases on crates.io, npmjs.org and PyPI are pending.
+
+**PGArbor is pre-alpha.** Compatibility is incomplete and previews can change between builds. Use disposable data, keep the server off untrusted networks and avoid
 production workloads.
 
 [Try SQL in the browser](/demo/) · [Install the CLI](/docs/quickstart/) · [Start the local dashboard](/docs/dashboard/) · [Connect an agent](/docs/agents/)
