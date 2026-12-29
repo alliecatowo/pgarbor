@@ -54,8 +54,16 @@ pub use container::{
 };
 pub use doctor::{DoctorReport, Issue, IssueSeverity, SpaceReport};
 pub use export::{ExportBuilder, ExportOptions, ExportReport};
-pub use format::{FEATURE_BUILTIN_FAMILY_MEMBERS, FEATURE_COMPOSITE_VERSIONS, FEATURE_LONG_VALUES, FEATURE_PAGE_ROOM, FEATURE_PREPARED_XACTS, PageKind, SlotStatus, Superblock};
-pub use io::{FileIo, LockMode, MemFile, MemVfs, OpenMode, Vfs};
+pub use format::{
+    FEATURE_BUILTIN_FAMILY_MEMBERS, FEATURE_COMPOSITE_VERSIONS, FEATURE_ENCRYPTED_PAGES,
+    FEATURE_LONG_VALUES, FEATURE_PAGE_ROOM, FEATURE_PREPARED_XACTS, PageKind, SlotStatus,
+    Superblock,
+};
+pub use io::{
+    DEFAULT_PBKDF2_ITERATIONS, ENCRYPTION_KEY_LEN, EncryptedFile, EncryptedPageError,
+    EncryptedVfs, EncryptionKey, FileIo, LockMode, MemFile, MemVfs, OpenMode, PAGE_MAC_LEN,
+    PAGE_NONCE_LEN, Vfs,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use io::{OsFile, OsVfs};
 pub use pager::{Page, PageCache, PageRef, PageSink, PageSource, Pager};
