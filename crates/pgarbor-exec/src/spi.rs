@@ -547,18 +547,19 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
 }
 
 /// `RESET name` / `SET name TO DEFAULT` in a function.
-fn reset_setting(cx: &mut ExecContext, name: &str, local: bool) -> Result<()> {
+pub(crate) fn reset_setting(cx: &mut ExecContext, name: &str, local: bool) -> Result<String> {
     if name.eq_ignore_ascii_case("role") {
-        return reset_role(cx, local);
-    }
-    if name.eq_ignore_ascii_case("session_authorization") {
+        reset_role(cx, local)?;
+    } else if name.eq_ignore_ascii_case("session_authorization") {
         reject_restricted_identity_change(cx, "session_authorization")?;
         return Err(PgError::unimplemented("EXE-06", "RESET SESSION AUTHORIZATION inside a function"));
+    } else {
+        let rights = ParameterRights::of(&cx.se.env)?;
+        cx.se.guc.set_parameter_rights(rights);
+        cx.se.guc.reset_to_default(name, local)?;
+        refresh_search_path(cx, name)?;
     }
-    let rights = ParameterRights::of(&cx.se.env)?;
-    cx.se.guc.set_parameter_rights(rights);
-    cx.se.guc.reset_to_default(name, local)?;
-    refresh_search_path(cx, name)
+    Ok(cx.se.guc.get(name).unwrap_or_default())
 }
 
 /// Put back the value a function's `SET` clause replaced. The value was in force before, so the current user
@@ -643,7 +644,9 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
                 SetValue::Values(v) => {
                     set_setting(cx, &s.name, &v.join(", "), local)?;
                 }
-                SetValue::Default => reset_setting(cx, &s.name, local)?,
+                SetValue::Default => {
+                    reset_setting(cx, &s.name, local)?;
+                }
                 SetValue::FromCurrent => {}
             }
             Ok(Some(SpiResult { tag: "SET".into(), ..SpiResult::default() }))

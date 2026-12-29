@@ -209,14 +209,17 @@ impl Database {
                 self.create_branch_at_sql(&name, &from, &at)?;
             }
             BranchOp::Rename { name, new_name } => {
+                self.check_not_protected(&name, "rename", true)?;
                 self.rename_branch(&name, &new_name)?;
             }
             BranchOp::Delete { name } => {
                 not_own(&name, "delete")?;
+                self.check_not_protected(&name, "delete", false)?;
                 self.delete_branch(&name, false)?;
             }
             BranchOp::Reset { name, from, snapshot } => {
                 not_own(&name, "reset")?;
+                self.check_not_protected(&name, "reset", false)?;
                 let target = match (from, snapshot) {
                     (_, Some(label)) => ResetTarget::Snapshot(label),
                     (Some(from), None) => ResetTarget::Branch(BranchRef::name(&from)),
@@ -316,6 +319,24 @@ impl Database {
             let _ = self.inner.engine.delete_branch(&BranchRef::Id(undo_rec.id), &DeleteOptions::default(), &admin(true));
             let _ = self.inner.engine.purge_deleted(&PurgeFilter::Id(undo_rec.id));
             return Err(err);
+        }
+        Ok(())
+    }
+
+    fn check_not_protected(&self, name: &str, verb: &str, explicit_only: bool) -> Result<()> {
+        let mgr = self.inner.engine.branches();
+        let rec = mgr.get(&BranchRef::name(name))?;
+        let protected = if explicit_only {
+            mgr.dx_meta(&rec.id)?.protected == Some(true)
+        } else {
+            mgr.is_protected(&rec.id)?
+        };
+        if protected {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot {verb} protected branch \"{}\"", rec.name),
+            )
+            .with_hint(format!("Unprotect it first with: pgarbor branch unprotect {}.", rec.name)));
         }
         Ok(())
     }
@@ -615,5 +636,96 @@ mod tests {
     fn deleting_default_branch_fails() {
         let db = Database::in_memory().unwrap();
         assert!(db.delete_branch("main", false).is_err());
+    }
+
+    #[test]
+    fn sql_branch_ops_refuse_protected_branch() {
+        use crate::types::SessionOptions;
+        use pgarbor_types::Datum;
+
+        let db = Database::in_memory().unwrap();
+        let mgr = db.inner.engine.branches();
+        let mut main = db.session("main", SessionOptions::default()).unwrap();
+        main.simple_query("SELECT pgarbor_create_branch('ops')").unwrap();
+        main.simple_query("SELECT pgarbor_create_branch('guarded')").unwrap();
+        drop(main);
+
+        mgr.set_protected(&BranchRef::name("guarded"), true).unwrap();
+        let mut ops = db.session("ops", SessionOptions::default()).unwrap();
+
+        for (sql, want_msg) in [
+            ("SELECT pgarbor_delete_branch('guarded')", "cannot delete protected branch \"guarded\""),
+            ("SELECT pgarbor_reset_branch('guarded')", "cannot reset protected branch \"guarded\""),
+            ("SELECT pgarbor_rename_branch('guarded', 'moved')", "cannot rename protected branch \"guarded\""),
+            ("SELECT pgarbor_delete_branch('main')", "cannot delete protected branch \"main\""),
+            ("SELECT pgarbor_reset_branch('main')", "cannot reset protected branch \"main\""),
+        ] {
+            let err = ops.simple_query(sql).expect_err(sql);
+            assert_eq!(err.sqlstate.code(), "55000", "{sql}: {err}");
+            assert_eq!(err.message, want_msg, "{sql}");
+        }
+
+        // Default branch with implicit protection (meta.protected == None) remains renamable.
+        // Once explicitly unprotected, guarded can be renamed, reset, and deleted.
+        mgr.set_protected(&BranchRef::name("guarded"), false).unwrap();
+        let res = ops.simple_query("SELECT pgarbor_rename_branch('guarded', 'moved')").unwrap();
+        match &res[0].result {
+            crate::types::StatementResult::Rows { rows, .. } => {
+                assert_eq!(rows, &vec![vec![Datum::Text("moved".into())]]);
+            }
+            other => panic!("expected rows, got {other:?}"),
+        }
+        ops.simple_query("SELECT pgarbor_reset_branch('moved')").unwrap();
+        ops.simple_query("SELECT pgarbor_delete_branch('moved')").unwrap();
+    }
+
+    // EXE-10 regression test (placed here to respect session.rs and session_fns.rs LOC ratchets).
+    #[test]
+    fn set_config_null_resets_to_default_and_respects_txn_scope() {
+        use crate::types::{SessionOptions, StatementResult};
+        use pgarbor_types::Datum;
+
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        let text = |s: &mut crate::Session, sql: &str| match s.simple_query(sql).unwrap().pop().unwrap().result {
+            StatementResult::Rows { mut rows, .. } => match rows.pop().unwrap().pop().unwrap() {
+                Datum::Text(v) => v,
+                other => panic!("expected text for {sql}, got {other:?}"),
+            },
+            other => panic!("expected rows for {sql}, got {other:?}"),
+        };
+
+        s.simple_query("SET work_mem = '9MB'").unwrap();
+        assert_eq!(text(&mut s, "SELECT set_config('work_mem', NULL, false)"), "4MB");
+        assert_eq!(text(&mut s, "SHOW work_mem"), "4MB");
+
+        s.simple_query("SET work_mem = '9MB'").unwrap();
+        s.simple_query("BEGIN").unwrap();
+        assert_eq!(text(&mut s, "SELECT set_config('work_mem', NULL, true)"), "4MB");
+        assert_eq!(text(&mut s, "SELECT current_setting('work_mem')"), "4MB");
+        s.simple_query("ROLLBACK").unwrap();
+        assert_eq!(text(&mut s, "SELECT current_setting('work_mem')"), "9MB");
+
+        s.simple_query("BEGIN").unwrap();
+        assert_eq!(text(&mut s, "SELECT set_config('work_mem', NULL, true)"), "4MB");
+        s.simple_query("COMMIT").unwrap();
+        assert_eq!(text(&mut s, "SELECT current_setting('work_mem')"), "9MB");
+
+        s.simple_query("BEGIN").unwrap();
+        assert_eq!(text(&mut s, "SELECT set_config('work_mem', NULL, false)"), "4MB");
+        s.simple_query("ROLLBACK").unwrap();
+        assert_eq!(text(&mut s, "SELECT current_setting('work_mem')"), "9MB");
+
+        s.simple_query("BEGIN").unwrap();
+        assert_eq!(text(&mut s, "SELECT set_config('work_mem', NULL, false)"), "4MB");
+        s.simple_query("COMMIT").unwrap();
+        assert_eq!(text(&mut s, "SELECT current_setting('work_mem')"), "4MB");
+
+        assert_eq!(text(&mut s, "SELECT set_config('app.unset', NULL, false)"), "");
+        s.simple_query("SELECT set_config('app.v', 'hello', false)").unwrap();
+        assert_eq!(text(&mut s, "SELECT set_config('app.v', NULL, false)"), "");
+        assert_eq!(text(&mut s, "SELECT set_config('role', NULL, false)"), "none");
+        let err = s.simple_query("SELECT set_config('no_such_param', NULL, false)").unwrap_err();
+        assert_eq!(err.sqlstate.code(), "42704");
     }
 }
