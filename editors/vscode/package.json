@@ -1,0 +1,226 @@
+{
+  "name": "pgarbor",
+  "displayName": "PGArbor",
+  "description": "Branch-native PostgreSQL database explorer, inline SQL runner, schema diffs, migration hazard checks, and MCP setup for PGArbor.",
+  "version": "0.1.0",
+  "publisher": "pgarbor",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "vscode": ">=1.85.0"
+  },
+  "categories": [
+    "Other",
+    "Programming Languages",
+    "Visualization"
+  ],
+  "keywords": [
+    "pgarbor",
+    "postgres",
+    "postgresql",
+    "database",
+    "branches",
+    "sql",
+    "migrations",
+    "mcp"
+  ],
+  "activationEvents": [
+    "onView:pgarbor.branches",
+    "onLanguage:sql",
+    "workspaceContains:**/.pgabranch",
+    "workspaceContains:**/*.pgabranch",
+    "workspaceContains:**/*.pga"
+  ],
+  "main": "./out/extension.js",
+  "scripts": {
+    "compile": "tsc -p ./tsconfig.json",
+    "check": "tsc -p ./tsconfig.json --noEmit",
+    "test": "node --test test/extension.test.mjs",
+    "vscode:prepublish": "npm run compile"
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "pgarbor",
+          "title": "PGArbor",
+          "icon": "media/pgarbor.svg"
+        }
+      ]
+    },
+    "views": {
+      "pgarbor": [
+        {
+          "id": "pgarbor.branches",
+          "name": "Branches"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "pgarbor.refresh",
+        "title": "Refresh Branches",
+        "category": "PGArbor",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "pgarbor.createBranch",
+        "title": "Create Branch",
+        "category": "PGArbor",
+        "icon": "$(add)"
+      },
+      {
+        "command": "pgarbor.switchBranch",
+        "title": "Switch Branch",
+        "category": "PGArbor",
+        "icon": "$(git-branch)"
+      },
+      {
+        "command": "pgarbor.deleteBranch",
+        "title": "Delete Branch",
+        "category": "PGArbor",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "pgarbor.diffBranch",
+        "title": "Diff Branch Schema",
+        "category": "PGArbor",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "pgarbor.diffSql",
+        "title": "Preview Branch Diff SQL",
+        "category": "PGArbor",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "pgarbor.copyUrl",
+        "title": "Copy Branch Connection URL",
+        "category": "PGArbor",
+        "icon": "$(copy)"
+      },
+      {
+        "command": "pgarbor.runSql",
+        "title": "Run SQL on Branch",
+        "category": "PGArbor",
+        "icon": "$(play)"
+      },
+      {
+        "command": "pgarbor.migrateCheck",
+        "title": "Check Migration Safety",
+        "category": "PGArbor",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "pgarbor.setupMcp",
+        "title": "Setup MCP Config",
+        "category": "PGArbor",
+        "icon": "$(plug)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "pgarbor.refresh",
+          "when": "view == pgarbor.branches",
+          "group": "navigation@1"
+        },
+        {
+          "command": "pgarbor.createBranch",
+          "when": "view == pgarbor.branches",
+          "group": "navigation@2"
+        },
+        {
+          "command": "pgarbor.setupMcp",
+          "when": "view == pgarbor.branches",
+          "group": "1_tools@1"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "pgarbor.switchBranch",
+          "when": "view == pgarbor.branches && viewItem =~ /^pgarbor\\.branch/",
+          "group": "inline@1"
+        },
+        {
+          "command": "pgarbor.diffBranch",
+          "when": "view == pgarbor.branches && viewItem =~ /^pgarbor\\.branch/",
+          "group": "1_diff@1"
+        },
+        {
+          "command": "pgarbor.diffSql",
+          "when": "view == pgarbor.branches && viewItem =~ /^pgarbor\\.branch/",
+          "group": "1_diff@2"
+        },
+        {
+          "command": "pgarbor.copyUrl",
+          "when": "view == pgarbor.branches && viewItem =~ /^pgarbor\\.branch/",
+          "group": "2_connect@1"
+        },
+        {
+          "command": "pgarbor.deleteBranch",
+          "when": "view == pgarbor.branches && viewItem == pgarbor.branch",
+          "group": "9_danger@1"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "pgarbor.runSql",
+          "when": "resourceLangId == sql",
+          "group": "navigation@1"
+        },
+        {
+          "command": "pgarbor.migrateCheck",
+          "when": "resourceLangId == sql",
+          "group": "navigation@2"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "pgarbor.refresh"
+        },
+        {
+          "command": "pgarbor.createBranch"
+        },
+        {
+          "command": "pgarbor.switchBranch"
+        },
+        {
+          "command": "pgarbor.deleteBranch"
+        },
+        {
+          "command": "pgarbor.diffBranch"
+        },
+        {
+          "command": "pgarbor.diffSql"
+        },
+        {
+          "command": "pgarbor.copyUrl"
+        },
+        {
+          "command": "pgarbor.runSql"
+        },
+        {
+          "command": "pgarbor.migrateCheck"
+        },
+        {
+          "command": "pgarbor.setupMcp"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "PGArbor",
+      "properties": {
+        "pgarbor.binaryPath": {
+          "type": "string",
+          "default": "pgarbor",
+          "description": "Path to the pgarbor CLI executable."
+        },
+        "pgarbor.dbPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the default PGArbor .pga database file (relative to the workspace root or absolute)."
+        }
+      }
+    }
+  }
+}
