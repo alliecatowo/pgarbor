@@ -37,7 +37,7 @@ pub(crate) fn validate_key(key: &str) -> Result<()> {
     let bad = key.is_empty()
         || key.starts_with('/')
         || key.ends_with('/')
-        || key.contains(['\\', '\0'])
+        || key.chars().any(|c| c.is_control() || matches!(c, '\\' | '\0' | '"'))
         || key.split('/').any(|p| p.is_empty() || p == "." || p == "..");
     if bad {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid object store key \"{key}\"")));
@@ -160,7 +160,11 @@ pub(crate) fn decode_segment(bytes: &[u8], meta: &SegmentMeta, manifest: &ObjSto
     if (superblock.feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
         return Err(encrypted_err());
     }
+    if entry_count > to_page_count.saturating_sub(from_page_count) {
+        return Err(PgError::corruption("segment entry count exceeds page range"));
+    }
     let mut entries = Vec::with_capacity(entry_count as usize);
+    let mut seen_pages = std::collections::HashSet::with_capacity(entry_count as usize);
     let mut epos = entries_off;
     for _ in 0..entry_count {
         let page_id = read_u64_le(body, &mut epos)?;
@@ -168,6 +172,9 @@ pub(crate) fn decode_segment(bytes: &[u8], meta: &SegmentMeta, manifest: &ObjSto
             return Err(PgError::corruption(format!(
                 "segment page id {page_id} outside ({from_page_count}, {to_page_count}]"
             )));
+        }
+        if !seen_pages.insert(page_id) {
+            return Err(PgError::corruption(format!("duplicate segment page id {page_id}")));
         }
         entries.push((page_id, read_arr::<32>(body, &mut epos)?));
     }
@@ -221,7 +228,8 @@ impl<'a> JsonCur<'a> {
     fn parse_str(&mut self) -> Result<String> {
         self.eat(b'"')?;
         let mut out = String::new();
-        while let Some(&b) = self.src.get(self.pos) {
+        while self.pos < self.src.len() {
+            let b = self.src[self.pos];
             self.pos += 1;
             match b {
                 b'"' => return Ok(out),
@@ -232,7 +240,16 @@ impl<'a> JsonCur<'a> {
                     }
                     _ => return Err(PgError::corruption("unsupported manifest JSON escape")),
                 },
-                c => out.push(c as char),
+                c if c < 0x20 => return Err(PgError::corruption("unescaped control char in manifest JSON string")),
+                c if c < 0x80 => out.push(c as char),
+                _ => {
+                    let start = self.pos - 1;
+                    while self.pos < self.src.len() && self.src[self.pos] >= 0x80 {
+                        self.pos += 1;
+                    }
+                    out.push_str(std::str::from_utf8(&self.src[start..self.pos])
+                        .map_err(|_| PgError::corruption("invalid UTF-8 in manifest JSON string"))?);
+                }
             }
         }
         Err(PgError::corruption("unterminated manifest JSON string"))

@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use pgarbor_common::{PgError, Result, SqlState};
@@ -94,8 +94,11 @@ impl CapsuleEvent {
     /// Return a copy with SQL literals and parameter PII deterministically redacted.
     pub fn redacted(&self) -> Self {
         let mut copy = self.clone();
-        copy.sql = redact_sql_literals(&self.sql);
-        copy.params = self.params.iter().map(|p| redact_pii_text(p)).collect();
+        let (sql, secret_params) = redact_sql_inner(&self.sql);
+        copy.sql = sql;
+        copy.params = self.params.iter().enumerate().map(|(i, p)| {
+            if secret_params.contains(&(i + 1)) { "[REDACTED_SECRET]".into() } else { redact_pii_text(p) }
+        }).collect();
         copy
     }
 }
@@ -179,18 +182,13 @@ pub fn read_capsule<R: BufRead>(mut reader: R) -> Result<Vec<CapsuleEvent>> {
     let (mut events, mut buf) = (Vec::new(), Vec::new());
     loop {
         buf.clear();
-        let n = reader.read_until(b'\n', &mut buf)
+        let n = reader.by_ref().take(MAX_CAPSULE_LINE_LEN as u64 + 1).read_until(b'\n', &mut buf)
             .map_err(|e| PgError::io("could not read capsule stream", &e))?;
         if n == 0 { break; }
         if buf.len() > MAX_CAPSULE_LINE_LEN {
-            return Err(PgError::new(
-                SqlState::PROGRAM_LIMIT_EXCEEDED,
-                format!("capsule JSONL line exceeds limit ({MAX_CAPSULE_LINE_LEN} bytes)"),
-            ));
+            return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, format!("capsule JSONL line exceeds limit ({MAX_CAPSULE_LINE_LEN} bytes)")));
         }
-        let line = std::str::from_utf8(&buf)
-            .map_err(|_| PgError::corruption("capsule JSONL line is not valid UTF-8"))?
-            .trim();
+        let line = std::str::from_utf8(&buf).map_err(|_| PgError::corruption("capsule JSONL line is not valid UTF-8"))?.trim();
         if !line.is_empty() { events.push(CapsuleEvent::from_json_line(line)?); }
     }
     Ok(events)
@@ -322,105 +320,104 @@ where
 /// Deterministically redact PII inside SQL string literals while preserving SQL structure.
 /// Masks secret/password/token literals (`[REDACTED_SECRET]`), emails (`[REDACTED_EMAIL]`),
 /// SSNs (`[REDACTED_SSN]`), and credit-card-like digit runs (`[REDACTED_CC]`).
-pub fn redact_sql_literals(sql: &str) -> String {
+pub fn redact_sql_literals(sql: &str) -> String { redact_sql_inner(sql).0 }
+
+fn redact_sql_inner(sql: &str) -> (String, Vec<usize>) {
     let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let (mut i, mut last_ident) = (0usize, String::new());
+    let (mut out, mut secret_params) = (String::with_capacity(sql.len()), Vec::new());
+    let (mut i, mut last_ident, mut pending_cols, mut values_cols) = (0usize, String::new(), Vec::<String>::new(), None::<(Vec<String>, usize)>);
+    let (mut saw_insert, mut capturing_cols, mut paren_depth, mut set_cfg_arg) = (false, false, 0usize, 0u8);
+    let active_secret = |last: &str, vc: &Option<(Vec<String>, usize)>, sc: u8| -> bool {
+        sc == 2 || is_secret_key(last) || vc.as_ref().and_then(|(c, idx)| c.get(*idx)).is_some_and(|n| is_secret_key(n))
+    };
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            let start = i;
-            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
-            out.push_str(&sql[start..i]);
+            let s = i; while i < bytes.len() && bytes[i] != b'\n' { i += 1; } out.push_str(&sql[s..i]);
         } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let start = i;
-            i += 2;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') { depth += 1; i += 2; }
-                else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') { depth -= 1; i += 2; }
+            let s = i; i += 2; let mut d = 1usize;
+            while i < bytes.len() && d > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') { d += 1; i += 2; }
+                else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') { d -= 1; i += 2; }
                 else { i += 1; }
             }
-            out.push_str(&sql[start..i]);
+            out.push_str(&sql[s..i]);
         } else if b == b'"' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    i += 1;
-                    if bytes.get(i) == Some(&b'"') { i += 1; continue; }
-                    break;
-                }
-                i += 1;
-            }
-            let raw = &sql[start..i];
-            out.push_str(raw);
+            let s = i; i += 1;
+            while i < bytes.len() { if bytes[i] == b'"' { i += 1; if bytes.get(i) == Some(&b'"') { i += 1; continue; } break; } i += 1; }
+            let raw = &sql[s..i]; out.push_str(raw);
             last_ident = raw.trim_matches('"').to_ascii_lowercase();
-        } else if ((b == b'E' || b == b'e')
-            && bytes.get(i + 1) == Some(&b'\'')
-            && (i == 0 || !is_ident_char(bytes[i - 1])))
-            || b == b'\''
-        {
-            let is_escape = b != b'\'';
-            if is_escape { out.push(b as char); i += 1; }
-            out.push('\'');
-            i += 1;
-            let content_start = i;
+            if capturing_cols && paren_depth == 1 { pending_cols.push(last_ident.clone()); }
+        } else if ((b == b'E' || b == b'e') && bytes.get(i + 1) == Some(&b'\'') && (i == 0 || !is_ident_char(bytes[i - 1]))) || b == b'\'' {
+            let is_esc = b != b'\'';
+            if is_esc { out.push(b as char); i += 1; }
+            out.push('\''); i += 1; let cs = i;
             while i < bytes.len() {
-                if is_escape && bytes[i] == b'\\' && i + 1 < bytes.len() { i += 2; continue; }
-                if bytes[i] == b'\'' {
-                    if bytes.get(i + 1) == Some(&b'\'') { i += 2; continue; }
-                    break;
-                }
+                if is_esc && bytes[i] == b'\\' && i + 1 < bytes.len() { i += 2; continue; }
+                if bytes[i] == b'\'' { if bytes.get(i + 1) == Some(&b'\'') { i += 2; continue; } break; }
                 i += 1;
             }
-            push_redacted_literal(&mut out, &sql[content_start..i], &last_ident);
+            let inner = &sql[cs..i];
+            if set_cfg_arg == 1 {
+                out.push_str(&redact_pii_text(inner));
+                set_cfg_arg = if is_secret_key(&inner.to_ascii_lowercase()) { 2 } else { 0 };
+            } else if active_secret(&last_ident, &values_cols, set_cfg_arg) {
+                let pii = redact_pii_text(inner);
+                out.push_str(if pii != inner { &pii } else { "[REDACTED_SECRET]" });
+                if set_cfg_arg == 2 { set_cfg_arg = 0; }
+            } else { out.push_str(&redact_pii_text(inner)); }
             if i < bytes.len() { out.push('\''); i += 1; }
         } else if b == b'$' {
             if let Some(tag_len) = parse_dollar_tag(&bytes[i..]) {
-                let tag = &sql[i..i + tag_len];
-                out.push_str(tag);
-                i += tag_len;
-                let content_start = i;
-                if let Some(rel_end) = sql[i..].find(tag) {
-                    push_redacted_literal(&mut out, &sql[content_start..i + rel_end], &last_ident);
-                    out.push_str(tag);
-                    i += rel_end + tag_len;
-                } else {
-                    push_redacted_literal(&mut out, &sql[content_start..], &last_ident);
-                    break;
-                }
+                let tag = &sql[i..i + tag_len]; out.push_str(tag); i += tag_len; let cs = i;
+                let (end, adv) = sql[i..].find(tag).map_or((bytes.len(), 0), |rel| (i + rel, tag_len));
+                if active_secret(&last_ident, &values_cols, set_cfg_arg) { out.push_str("[REDACTED_SECRET]"); }
+                else { out.push_str(&redact_pii_text(&sql[cs..end])); }
+                if adv > 0 { out.push_str(tag); i = end + adv; } else { break; }
             } else {
-                out.push('$');
-                i += 1;
+                let s = i; i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+                out.push_str(&sql[s..i]);
+                if i > s + 1 && active_secret(&last_ident, &values_cols, set_cfg_arg)
+                    && let Ok(n) = sql[s + 1..i].parse::<usize>()
+                { secret_params.push(n); if set_cfg_arg == 2 { set_cfg_arg = 0; } }
             }
         } else if is_ident_start(b) {
-            let start = i;
-            i += 1;
-            while i < bytes.len() && is_ident_char(bytes[i]) { i += 1; }
-            let word = &sql[start..i];
-            out.push_str(word);
-            let lower = word.to_ascii_lowercase();
-            if !matches!(lower.as_str(), "like" | "ilike" | "not" | "is" | "by" | "to" | "with" | "set") {
+            let s = i; i += 1; while i < bytes.len() && is_ident_char(bytes[i]) { i += 1; }
+            let word = &sql[s..i]; out.push_str(word); let lower = word.to_ascii_lowercase();
+            if lower == "insert" { saw_insert = true; pending_cols.clear(); values_cols = None; }
+            else if lower == "values" && !pending_cols.is_empty() { values_cols = Some((std::mem::take(&mut pending_cols), 0)); saw_insert = false; }
+            else if lower == "set_config" { set_cfg_arg = 1; }
+            if capturing_cols && paren_depth == 1 { pending_cols.push(lower.clone()); }
+            if !matches!(lower.as_str(), "like" | "ilike" | "not" | "is" | "by" | "to" | "with" | "set" | "lower" | "upper" | "trim" | "btrim" | "md5" | "sha256" | "coalesce" | "cast" | "pgp_sym_encrypt") {
                 last_ident = lower;
             }
         } else {
-            if matches!(b, b',' | b';' | b')') { last_ident.clear(); }
+            match b {
+                b'(' => { paren_depth += 1; if saw_insert && paren_depth == 1 && pending_cols.is_empty() { capturing_cols = true; } }
+                b')' => {
+                    if capturing_cols && paren_depth == 1 { capturing_cols = false; }
+                    if values_cols.is_some() && paren_depth == 1 { if let Some((_, idx)) = values_cols.as_mut() { *idx = 0; } }
+                    paren_depth = paren_depth.saturating_sub(1);
+                    let keep = values_cols.is_none() && is_secret_key(&last_ident)
+                        && bytes[i + 1..].iter().find(|b| !b.is_ascii_whitespace()).is_some_and(|&c| matches!(c, b'=' | b'!' | b'<' | b'>' | b'l' | b'L' | b'i' | b'I'));
+                    if !keep { last_ident.clear(); }
+                }
+                b',' => {
+                    if let Some((_, idx)) = values_cols.as_mut() && paren_depth == 1 { *idx += 1; }
+                    if set_cfg_arg == 1 { /* wait for value arg */ } else { last_ident.clear(); }
+                }
+                b';' => { last_ident.clear(); saw_insert = false; capturing_cols = false; pending_cols.clear(); values_cols = None; set_cfg_arg = 0; }
+                _ => {}
+            }
             if let Some(ch) = sql[i..].chars().next() { out.push(ch); i += ch.len_utf8(); } else { break; }
         }
     }
-    out
+    (out, secret_params)
 }
 
 /// Scrub emails, SSNs, and credit-card-like digit runs from a plain text value.
-pub fn redact_pii_text(input: &str) -> String {
-    redact_credit_cards(&redact_ssns(&redact_emails(input)))
-}
-
-fn push_redacted_literal(out: &mut String, inner: &str, last_ident: &str) {
-    if is_secret_key(last_ident) { out.push_str("[REDACTED_SECRET]"); }
-    else { out.push_str(&redact_pii_text(inner)); }
-}
+pub fn redact_pii_text(input: &str) -> String { redact_credit_cards(&redact_ssns(&redact_emails(input))) }
 
 fn is_ident_start(b: u8) -> bool { b.is_ascii_alphabetic() || b == b'_' }
 fn is_ident_char(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
@@ -428,10 +425,13 @@ fn is_ident_char(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
 fn is_secret_key(ident: &str) -> bool {
     matches!(
         ident,
-        "password" | "passwd" | "pwd" | "secret" | "token" | "apikey" | "api_key"
-            | "access_key" | "private_key" | "auth_token" | "client_secret" | "bearer"
-            | "ssn" | "credit_card" | "card_number" | "cvv"
-    ) || ident.split('_').any(|s| matches!(s, "password" | "passwd" | "secret" | "token" | "pwd"))
+        "password" | "passwd" | "pwd" | "passphrase" | "secret" | "token" | "apikey" | "api_key"
+            | "access_key" | "access_token" | "refresh_token" | "session_token" | "secret_key"
+            | "private_key" | "auth_token" | "client_secret" | "bearer" | "authorization" | "auth"
+            | "cookie" | "credential" | "credentials" | "pin" | "hmac" | "signature" | "signing_key"
+            | "encryption_key" | "master_key" | "dsn" | "conninfo" | "ssn" | "credit_card" | "card_number" | "cvv"
+    ) || ident.split(['_', '.']).any(|s| matches!(s, "password" | "passwd" | "passphrase" | "secret" | "token" | "pwd" | "apikey" | "authorization" | "credential" | "credentials" | "ssn" | "cvv"))
+      || ident.rsplit('.').next().is_some_and(|t| t != ident && is_secret_key(t))
 }
 
 fn parse_dollar_tag(bytes: &[u8]) -> Option<usize> {
@@ -476,7 +476,7 @@ fn redact_emails(s: &str) -> String {
 fn redact_ssns(s: &str) -> String {
     let (bytes, mut out, mut i) = (s.as_bytes(), String::with_capacity(s.len()), 0usize);
     while i < bytes.len() {
-        let prev_ok = i == 0 || (!bytes[i - 1].is_ascii_digit() && bytes[i - 1] != b'-');
+        let prev_ok = i == 0 || !bytes[i - 1].is_ascii_digit() && (bytes[i - 1] != b'-' || i >= 2 && bytes[i - 2].is_ascii_alphabetic());
         let next_ok = i + 11 >= bytes.len() || (!bytes[i + 11].is_ascii_digit() && bytes[i + 11] != b'-');
         if prev_ok && next_ok && i + 11 <= bytes.len()
             && bytes[i..i + 3].iter().all(u8::is_ascii_digit) && bytes[i + 3] == b'-'
@@ -589,15 +589,22 @@ impl<'a> JsonCursor<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let end = self.pos.checked_add(4).filter(|&e| e <= self.src.len())
-                                .ok_or_else(|| PgError::corruption("truncated \\uXXXX escape"))?;
-                            let hex = std::str::from_utf8(&self.src[self.pos..end])
-                                .map_err(|_| PgError::corruption("bad \\uXXXX escape"))?;
-                            let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| PgError::corruption("bad \\uXXXX hex"))?;
-                            out.push(char::from_u32(code)
-                                .ok_or_else(|| PgError::corruption("invalid unicode scalar"))?);
-                            self.pos = end;
+                            let parse_h4 = |p: usize| -> Result<u16> {
+                                let end = p.checked_add(4).filter(|&e| e <= self.src.len()).ok_or_else(|| PgError::corruption("truncated \\uXXXX escape"))?;
+                                let hex = std::str::from_utf8(&self.src[p..end]).map_err(|_| PgError::corruption("bad \\uXXXX escape"))?;
+                                u16::from_str_radix(hex, 16).map_err(|_| PgError::corruption("bad \\uXXXX hex"))
+                            };
+                            let u1 = parse_h4(self.pos)?;
+                            self.pos += 4;
+                            let code = if (0xD800..=0xDBFF).contains(&u1) {
+                                if self.src.get(self.pos..self.pos + 2) != Some(b"\\u") { return Err(PgError::corruption("lone high surrogate")); }
+                                self.pos += 2;
+                                let u2 = parse_h4(self.pos)?;
+                                if !(0xDC00..=0xDFFF).contains(&u2) { return Err(PgError::corruption("invalid low surrogate")); }
+                                self.pos += 4;
+                                0x10000 + (((u1 - 0xD800) as u32) << 10) + ((u2 - 0xDC00) as u32)
+                            } else { u32::from(u1) };
+                            out.push(char::from_u32(code).ok_or_else(|| PgError::corruption("invalid unicode scalar"))?);
                         }
                         _ => return Err(PgError::corruption("unsupported JSON escape sequence")),
                     }
@@ -774,5 +781,19 @@ mod tests {
     #[test]
     fn hash_rows_is_length_prefixed() {
         assert_ne!(hash_rows(&[vec!["ab".into(), "c".into()]]), hash_rows(&[vec!["a".into(), "bc".into()]]));
+    }
+
+    #[test]
+    fn redact_extended_patterns_surrogates_and_line_cap() {
+        let mut ev = sample_event(1, "INSERT INTO u (name, password) VALUES ('a', $1)", &[], None);
+        ev.params = vec!["s3cr3t!".into()];
+        assert_eq!(ev.redacted().params, vec!["[REDACTED_SECRET]"]);
+        assert!(redact_sql_literals("INSERT INTO u (id, password) VALUES (1, 'hunter2')").contains("'[REDACTED_SECRET]'"));
+        assert!(redact_sql_literals("SELECT set_config('app.api_key', 'k999', true)").contains("'[REDACTED_SECRET]'"));
+        assert!(redact_sql_literals("SELECT * FROM u WHERE lower(password) = 'abc'").contains("'[REDACTED_SECRET]'"));
+        assert!(redact_pii_text("order-123-45-6789").contains("[REDACTED_SSN]"));
+        assert_eq!(CapsuleEvent::from_json_line(&sample_event(1, "\u{1F600}", &[], None).to_json_line().replace('\u{1F600}', "\\uD83D\\uDE00")).unwrap().sql, "\u{1F600}");
+        let big = vec![b'x'; MAX_CAPSULE_LINE_LEN + 100];
+        assert_eq!(read_capsule(big.as_slice()).unwrap_err().sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
     }
 }

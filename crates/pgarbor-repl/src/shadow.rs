@@ -5,6 +5,7 @@
 //! bounded mismatch ring buffer, and JSON summary output.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use pgarbor_common::{PgError, Result, SqlState};
 
@@ -14,6 +15,8 @@ use crate::capsule::{push_json_str, push_kv_u64};
 pub const DEFAULT_SHADOW_SEED: u64 = 0x5EED_5A0D_0000_0001;
 /// Default capacity of the bounded mismatch ring buffer.
 pub const DEFAULT_MAX_MISMATCHES: usize = 256;
+/// Hard upper bound enforced on `ShadowConfig::max_mismatches`.
+pub const MAX_ALLOWED_MISMATCHES: usize = 4096;
 
 /// Configuration for [`ShadowRunner`].
 #[derive(Clone, Debug, PartialEq)]
@@ -136,6 +139,31 @@ impl ShadowSummary {
     }
 }
 
+#[derive(Clone, Debug)]
+struct StoredMismatch {
+    seq: u64,
+    sql: Arc<str>,
+    kind: ShadowDiffKind,
+    primary: String,
+    shadow: String,
+    primary_duration_us: u64,
+    shadow_duration_us: u64,
+}
+
+impl StoredMismatch {
+    fn to_public(&self) -> ShadowMismatch {
+        ShadowMismatch {
+            seq: self.seq,
+            sql: self.sql.to_string(),
+            kind: self.kind,
+            primary: self.primary.clone(),
+            shadow: self.shadow.clone(),
+            primary_duration_us: self.primary_duration_us,
+            shadow_duration_us: self.shadow_duration_us,
+        }
+    }
+}
+
 /// Shadow traffic tee mirroring sampled SQL statements onto a secondary target.
 pub struct ShadowRunner {
     config: ShadowConfig,
@@ -153,20 +181,21 @@ pub struct ShadowRunner {
     shadow_total_us: u64,
     primary_max_us: u64,
     shadow_max_us: u64,
-    mismatches: VecDeque<ShadowMismatch>,
+    mismatches: VecDeque<StoredMismatch>,
 }
 
 impl ShadowRunner {
     /// Construct a new runner after validating `config.sample_rate` is within `0.0..=1.0`.
-    pub fn new(config: ShadowConfig) -> Result<Self> {
+    pub fn new(mut config: ShadowConfig) -> Result<Self> {
         if config.sample_rate.is_nan() || !(0.0..=1.0).contains(&config.sample_rate) {
             return Err(PgError::new(
                 SqlState::INVALID_PARAMETER_VALUE,
                 format!("shadow sample_rate must be in 0.0..=1.0, got {}", config.sample_rate),
             ));
         }
+        config.max_mismatches = config.max_mismatches.min(MAX_ALLOWED_MISMATCHES);
         let rng_state = config.seed;
-        let cap = config.max_mismatches.min(4096);
+        let cap = config.max_mismatches;
         Ok(Self {
             config,
             rng_state,
@@ -221,44 +250,50 @@ impl ShadowRunner {
         self.shadow_max_us = self.shadow_max_us.max(shadow.duration_us);
 
         let mut diverged = false;
-        if primary.sqlstate != shadow.sqlstate {
-            self.sqlstate_mismatches += 1;
-            self.push_mismatch(ShadowMismatch {
-                seq,
-                sql: sql.to_string(),
-                kind: ShadowDiffKind::SqlState,
-                primary: primary.sqlstate.clone().unwrap_or_else(|| "OK".to_string()),
-                shadow: shadow.sqlstate.clone().unwrap_or_else(|| "OK".to_string()),
-                primary_duration_us: primary.duration_us,
-                shadow_duration_us: shadow.duration_us,
-            });
-            diverged = true;
-        }
-        if primary.row_count != shadow.row_count {
-            self.row_count_mismatches += 1;
-            self.push_mismatch(ShadowMismatch {
-                seq,
-                sql: sql.to_string(),
-                kind: ShadowDiffKind::RowCount,
-                primary: primary.row_count.to_string(),
-                shadow: shadow.row_count.to_string(),
-                primary_duration_us: primary.duration_us,
-                shadow_duration_us: shadow.duration_us,
-            });
-            diverged = true;
-        }
-        if primary.sha256_rows != shadow.sha256_rows {
-            self.hash_mismatches += 1;
-            self.push_mismatch(ShadowMismatch {
-                seq,
-                sql: sql.to_string(),
-                kind: ShadowDiffKind::RowHash,
-                primary: primary.sha256_rows.clone(),
-                shadow: shadow.sha256_rows,
-                primary_duration_us: primary.duration_us,
-                shadow_duration_us: shadow.duration_us,
-            });
-            diverged = true;
+        let sql_arc: Option<Arc<str>> = (primary.sqlstate != shadow.sqlstate
+            || primary.row_count != shadow.row_count
+            || primary.sha256_rows != shadow.sha256_rows)
+            .then(|| Arc::from(sql));
+        if let Some(ref sql_arc) = sql_arc {
+            if primary.sqlstate != shadow.sqlstate {
+                self.sqlstate_mismatches += 1;
+                self.push_mismatch(StoredMismatch {
+                    seq,
+                    sql: Arc::clone(sql_arc),
+                    kind: ShadowDiffKind::SqlState,
+                    primary: primary.sqlstate.clone().unwrap_or_else(|| "OK".to_string()),
+                    shadow: shadow.sqlstate.clone().unwrap_or_else(|| "OK".to_string()),
+                    primary_duration_us: primary.duration_us,
+                    shadow_duration_us: shadow.duration_us,
+                });
+                diverged = true;
+            }
+            if primary.row_count != shadow.row_count {
+                self.row_count_mismatches += 1;
+                self.push_mismatch(StoredMismatch {
+                    seq,
+                    sql: Arc::clone(sql_arc),
+                    kind: ShadowDiffKind::RowCount,
+                    primary: primary.row_count.to_string(),
+                    shadow: shadow.row_count.to_string(),
+                    primary_duration_us: primary.duration_us,
+                    shadow_duration_us: shadow.duration_us,
+                });
+                diverged = true;
+            }
+            if primary.sha256_rows != shadow.sha256_rows {
+                self.hash_mismatches += 1;
+                self.push_mismatch(StoredMismatch {
+                    seq,
+                    sql: Arc::clone(sql_arc),
+                    kind: ShadowDiffKind::RowHash,
+                    primary: primary.sha256_rows.clone(),
+                    shadow: shadow.sha256_rows,
+                    primary_duration_us: primary.duration_us,
+                    shadow_duration_us: shadow.duration_us,
+                });
+                diverged = true;
+            }
         }
         if diverged {
             self.mismatched_requests += 1;
@@ -283,7 +318,7 @@ impl ShadowRunner {
 
     /// Snapshot the retained mismatch ring buffer (oldest first).
     pub fn mismatches(&self) -> Vec<ShadowMismatch> {
-        self.mismatches.iter().cloned().collect()
+        self.mismatches.iter().map(StoredMismatch::to_public).collect()
     }
 
     /// Compute the current aggregate [`ShadowSummary`].
@@ -346,7 +381,7 @@ impl ShadowRunner {
         self.mismatches.clear();
     }
 
-    fn push_mismatch(&mut self, entry: ShadowMismatch) {
+    fn push_mismatch(&mut self, entry: StoredMismatch) {
         if self.config.max_mismatches == 0 {
             self.dropped_mismatches += 1;
             return;
@@ -494,5 +529,16 @@ mod tests {
         );
         assert_eq!(timed.row_count, 1);
         assert_eq!(runner.summary().matched, 1);
+    }
+
+    #[test]
+    fn hard_caps_max_mismatches() {
+        let mut runner = ShadowRunner::new(ShadowConfig { sample_rate: 1.0, seed: 1, max_mismatches: usize::MAX }).unwrap();
+        for i in 0..(MAX_ALLOWED_MISMATCHES + 10) {
+            runner.execute("SELECT 1", |_| res((i + 1) as u64, None, "a", 1), |_| res(0, None, "a", 1));
+        }
+        let s = runner.summary();
+        assert_eq!(s.retained_mismatches, MAX_ALLOWED_MISMATCHES);
+        assert_eq!(s.dropped_mismatches, 10);
     }
 }

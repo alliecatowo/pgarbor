@@ -420,6 +420,7 @@ impl Engine {
         let mut removed_on_disk = false;
         let done = self.resolve(&record, &session, commit, &mut removed_on_disk);
         if done.is_ok() || removed_on_disk {
+            if done.is_ok() && commit { self.record_logical_committed(record.info.xid); } else { self.discard_logical_txn(record.info.xid); }
             let mut inner = self.prepared.lock();
             inner.held.remove(gid);
             self.prepared.has_any.store(inner.held.values().any(Option::is_some), std::sync::atomic::Ordering::Release);
@@ -436,11 +437,7 @@ impl Engine {
         removed_on_disk: &mut bool,
     ) -> Result<()> {
         let gid = &record.info.gid;
-        if !commit {
-            // Removed first: once the locks go, nothing may bring the transaction back.
-            store(self, &record.info.branch, "", record.generation, None, gid, None)?;
-            *removed_on_disk = true;
-        }
+        if !commit { store(self, &record.info.branch, "", record.generation, None, gid, None)?; *removed_on_disk = true; }
         let opts = TxnOptions { kind: TxnKind::Explicit, isolation: record.isolation, ..Default::default() };
         // The record is decoded anew: a commit changes what it is given, and may have to be tried again.
         let fresh = decode(gid, &encode(record)?)?;
@@ -468,11 +465,7 @@ impl Engine {
         // The statement that decides is what commits, whichever way it decides.
         txn.stats.count_as_commit();
         let stats = pgarbor_common::relstats::TxnStats::new(Arc::clone(&self.stats), (record.info.branch, record.info.database));
-        if commit {
-            txn.commit()?;
-        } else {
-            txn.rollback()?;
-        }
+        if commit { txn.commit()?; } else { txn.rollback()?; }
         stats.resolve_prepared(gid, commit);
         Ok(())
     }

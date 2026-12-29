@@ -325,6 +325,12 @@ pub fn three_way_diff(
     let r_src = directory::resolve(&dir, src)?;
     let r_dst = directory::resolve(&dir, dst)?;
     let base = find_merge_base(&dir, &r_src, &r_dst)?;
+    if !r_src.extra_databases.is_empty() || !r_dst.extra_databases.is_empty() || !base.extra_databases.is_empty() {
+        return Err(PgError::unimplemented(
+            "BR-MERGE",
+            "three-way merge diff does not yet support branches with additional databases",
+        ));
+    }
 
     let mut report = ThreeWayReport {
         src: r_src.name.clone(),
@@ -608,5 +614,22 @@ mod tests {
         let feat = mgr.get(&BranchRef::name("feat")).unwrap();
         let err = find_merge_base(&snap.directory(), &feat, &main).unwrap_err();
         assert_eq!(err.sqlstate, SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE);
+    }
+
+    #[test]
+    fn extra_databases_fail_closed_with_br_merge() {
+        let mgr = open_mgr();
+        mgr.create("feat", &CreateSource::branch("main"), &CreateOptions::default()).unwrap();
+        let mut feat = mgr.get(&BranchRef::name("feat")).unwrap();
+        feat.extra_databases.push(DatabaseRoot { db_oid: 16400, root: PageId::NONE });
+        let mut txn = mgr.container().begin_write().unwrap();
+        let mut bkey = vec![b'B'];
+        bkey.extend_from_slice(feat.id.as_bytes());
+        let dir_root = txn.put(mgr.snapshot().directory_root(), &bkey, &feat.encode().unwrap()).unwrap().root;
+        txn.set_directory_root(dir_root);
+        txn.commit().unwrap();
+        let err = three_way_diff(&mgr.snapshot(), &BranchRef::name("feat"), &BranchRef::name("main"), 10).unwrap_err();
+        assert_eq!(err.sqlstate.code(), "0A000");
+        assert!(err.detail.as_deref().unwrap_or("").contains("BR-MERGE"));
     }
 }

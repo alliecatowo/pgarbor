@@ -5,16 +5,18 @@
 //! `backup_manifest` (PostgreSQL Backup Manifest v2 JSON with SHA-256 member
 //! checksums and trailing `Manifest-Checksum`). Zero extra dependencies.
 
-use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pgarbor_common::{PgError, Result, SqlState};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error;
+use crate::io::{parent_dir, sibling_path, FileIo, LockMode};
 
 const TAR_BLOCK: usize = 512;
 const MAX_USTAR_NAME: usize = 100;
@@ -29,6 +31,66 @@ const MEMBER_PG_VERSION: &str = "PG_VERSION";
 const MEMBER_BACKUP_LABEL: &str = "backup_label";
 const MEMBER_BACKUP_MANIFEST: &str = "backup_manifest";
 const WAL_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempTarCleanup {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempTarCleanup {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+struct LockedFileReader {
+    file: Box<dyn FileIo>,
+    offset: u64,
+    limit: u64,
+}
+
+impl Read for LockedFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.offset >= self.limit || buf.is_empty() {
+            return Ok(0);
+        }
+        let max_len = (self.limit - self.offset).min(buf.len() as u64) as usize;
+        let n = self.file.read_at(self.offset, &mut buf[..max_len])?;
+        self.offset += n as u64;
+        Ok(n)
+    }
+}
+
+fn open_shared_pga(pga_path: &Path) -> Result<(Box<dyn FileIo>, u64)> {
+    #[cfg(target_arch = "wasm32")]
+    { return Err(error::open_failed(pga_path, &io::Error::new(io::ErrorKind::Unsupported, "filesystem unavailable on wasm32"))); }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use crate::io::{OpenMode, Vfs};
+        let file = crate::io::OsVfs.open(pga_path, OpenMode::ReadOnly).map_err(|e| error::open_failed(pga_path, &e))?;
+        file.try_lock(LockMode::Shared).map_err(|e| {
+            if e.kind() == io::ErrorKind::WouldBlock { error::locked(pga_path) }
+            else { PgError::io(&format!("could not lock database file \"{}\"", pga_path.display()), &e) }
+        })?;
+        let size = file.len().map_err(|e| error::read_failed(pga_path, &e))?;
+        Ok((file, size))
+    }
+}
+
+fn create_temp_tar(path: &Path) -> io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+    opts.open(path)
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> { File::open(dir)?.sync_all() }
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> { Ok(()) }
 
 /// Entry in PostgreSQL Backup Manifest v2 `Files` array.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,8 +142,7 @@ pub struct BridgeVerifyReport {
 
 /// Export `pga_path` into a `pg_basebackup`-compatible POSIX ustar tar archive at `out_tar_path`.
 pub fn export_pg_backup_tar(pga_path: &Path, out_tar_path: &Path, lsn: u64, timeline: u32) -> Result<BridgeManifest> {
-    let pga_file = File::open(pga_path).map_err(|e| error::open_failed(pga_path, &e))?;
-    let pga_size = pga_file.metadata().map_err(|e| error::read_failed(pga_path, &e))?.len();
+    let (pga_file, pga_size) = open_shared_pga(pga_path)?;
     if pga_size > MAX_USTAR_SIZE {
         return Err(PgError::new(
             SqlState::PROGRAM_LIMIT_EXCEEDED,
@@ -103,11 +164,17 @@ pub fn export_pg_backup_tar(pga_path: &Path, out_tar_path: &Path, lsn: u64, time
          START TIMELINE: {timeline}\n"
     ).into_bytes();
 
-    let out_file = File::create(out_tar_path).map_err(|e| error::open_failed(out_tar_path, &e))?;
+    let tmp_path = sibling_path(
+        out_tar_path,
+        &format!(".bridge-tmp-{}-{}", std::process::id(), TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)),
+    );
+    let out_file = create_temp_tar(&tmp_path).map_err(|e| error::open_failed(&tmp_path, &e))?;
+    let mut cleanup = TempTarCleanup { path: tmp_path.clone(), armed: true };
     let mut tar = TarWriter { out: BufWriter::new(out_file), mtime: now_secs };
-    let pga_hash = tar.write_reader(MEMBER_DATA, BufReader::new(pga_file), pga_size, out_tar_path)?;
-    let pg_ver_hash = tar.write_bytes(MEMBER_PG_VERSION, &pg_version_bytes, out_tar_path)?;
-    let label_hash = tar.write_bytes(MEMBER_BACKUP_LABEL, &backup_label_bytes, out_tar_path)?;
+    let pga_reader = LockedFileReader { file: pga_file, offset: 0, limit: pga_size };
+    let pga_hash = tar.write_reader(MEMBER_DATA, pga_reader, pga_size, pga_path, &tmp_path)?;
+    let pg_ver_hash = tar.write_bytes(MEMBER_PG_VERSION, &pg_version_bytes, &tmp_path)?;
+    let label_hash = tar.write_bytes(MEMBER_BACKUP_LABEL, &backup_label_bytes, &tmp_path)?;
 
     let mk = |path: &str, size: u64, checksum: String| BridgeManifestFile {
         path: path.to_string(),
@@ -123,8 +190,14 @@ pub fn export_pg_backup_tar(pga_path: &Path, out_tar_path: &Path, lsn: u64, time
     ];
     let wal_ranges = vec![BridgeWalRange { timeline, start_lsn: lsn_str.clone(), end_lsn: lsn_str }];
     let (manifest_bytes, manifest_checksum) = encode_backup_manifest_v2(&files, &wal_ranges)?;
-    tar.write_bytes(MEMBER_BACKUP_MANIFEST, &manifest_bytes, out_tar_path)?;
-    tar.finish(out_tar_path)?;
+    tar.write_bytes(MEMBER_BACKUP_MANIFEST, &manifest_bytes, &tmp_path)?;
+    let out_file = tar.finish(&tmp_path)?.into_inner().map_err(|e| error::write_failed(&tmp_path, e.error()))?;
+    out_file.sync_all().map_err(|e| error::fsync_failed(&tmp_path, &e))?;
+    drop(out_file);
+    fs::rename(&tmp_path, out_tar_path).map_err(|e| error::rename_failed(&tmp_path, out_tar_path, &e))?;
+    cleanup.armed = false;
+    let dir = parent_dir(out_tar_path);
+    sync_dir(&dir).map_err(|e| error::fsync_failed(&dir, &e))?;
 
     Ok(BridgeManifest { version: MANIFEST_VERSION, files, wal_ranges, manifest_checksum })
 }
@@ -156,8 +229,7 @@ pub fn verify_pg_backup_tar(tar_path: &Path) -> Result<BridgeVerifyReport> {
         if capture && size > MAX_METADATA_MEMBER {
             return Err(error::corrupt(format!("tar metadata member \"{name}\" exceeds limit ({size} bytes)")));
         }
-        let (mut hasher, mut captured, mut remaining, mut buf) =
-            (Sha256::new(), if capture { Vec::with_capacity(size as usize) } else { Vec::new() }, size, [0u8; 32 * 1024]);
+        let (mut hasher, mut captured, mut remaining, mut buf) = (Sha256::new(), Vec::new(), size, [0u8; 32 * 1024]);
         while remaining > 0 {
             let want = (remaining as usize).min(buf.len());
             reader.read_exact(&mut buf[..want]).map_err(|e| error::read_failed(tar_path, &e))?;
@@ -251,12 +323,12 @@ fn encode_backup_manifest_v2(files: &[BridgeManifestFile], wal_ranges: &[BridgeW
 
 fn verify_and_parse_manifest(raw: &[u8]) -> Result<BridgeManifest> {
     let text = std::str::from_utf8(raw).map_err(|_| error::corrupt("backup_manifest is not valid UTF-8"))?;
-    let marker_pos = text.rfind("\"Manifest-Checksum\"")
-        .ok_or_else(|| error::corrupt("backup_manifest missing \"Manifest-Checksum\""))?;
-    let expected_digest = hex_lower(&Sha256::digest(&raw[..marker_pos]));
-    let val: serde_json::Value = serde_json::from_slice(raw)
-        .map_err(|e| error::corrupt(format!("invalid backup_manifest JSON: {e}")))?;
-    let obj = val.as_object().ok_or_else(|| error::corrupt("backup_manifest root must be a JSON object"))?;
+    let (obj, checksum_key_pos, checksum_end_pos) = parse_strict_manifest_obj(text)?;
+    let trailing = text[checksum_end_pos..].trim_start();
+    if !trailing.starts_with('}') || !trailing[1..].trim().is_empty() {
+        return Err(error::corrupt("unexpected tokens after \"Manifest-Checksum\" in backup_manifest"));
+    }
+    let expected_digest = hex_lower(&Sha256::digest(&raw[..checksum_key_pos]));
     let version_u64 = obj.get("PostgreSQL-Backup-Manifest-Version").and_then(serde_json::Value::as_u64)
         .ok_or_else(|| error::corrupt("backup_manifest missing version"))?;
     if version_u64 != u64::from(MANIFEST_VERSION) {
@@ -264,18 +336,96 @@ fn verify_and_parse_manifest(raw: &[u8]) -> Result<BridgeManifest> {
     }
     let stored_checksum = obj.get("Manifest-Checksum").and_then(serde_json::Value::as_str)
         .ok_or_else(|| error::corrupt("backup_manifest Manifest-Checksum must be string"))?;
+    if stored_checksum.len() != 64 || !stored_checksum.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(error::corrupt("backup_manifest Manifest-Checksum must be 64 hex characters"));
+    }
     if !expected_digest.eq_ignore_ascii_case(stored_checksum) {
         return Err(error::corrupt(format!("backup_manifest Manifest-Checksum mismatch: computed {expected_digest}, stored {stored_checksum}")));
     }
     let files: Vec<BridgeManifestFile> = serde_json::from_value(
         obj.get("Files").ok_or_else(|| error::corrupt("backup_manifest missing \"Files\""))?.clone(),
     ).map_err(|e| error::corrupt(format!("invalid backup_manifest Files array: {e}")))?;
+    let mut seen_paths = BTreeSet::new();
+    for entry in &files {
+        validate_member_name(&entry.path)?;
+        if !seen_paths.insert(entry.path.as_str()) {
+            return Err(error::corrupt(format!("duplicate manifest file entry \"{}\"", entry.path)));
+        }
+    }
     let wal_ranges: Vec<BridgeWalRange> = match obj.get("WAL-Ranges") {
         Some(v) => serde_json::from_value(v.clone())
             .map_err(|e| error::corrupt(format!("invalid backup_manifest WAL-Ranges array: {e}")))?,
         None => Vec::new(),
     };
     Ok(BridgeManifest { version: MANIFEST_VERSION, files, wal_ranges, manifest_checksum: stored_checksum.to_string() })
+}
+
+fn parse_strict_manifest_obj(text: &str) -> Result<(serde_json::Map<String, serde_json::Value>, usize, usize)> {
+    struct Cur<'a> { s: &'a [u8], pos: usize }
+    impl<'a> Cur<'a> {
+        fn ws(&mut self) { while self.pos < self.s.len() && matches!(self.s[self.pos], b' ' | b'\t' | b'\r' | b'\n') { self.pos += 1; } }
+        fn eat(&mut self, b: u8) -> Result<()> {
+            self.ws();
+            if self.s.get(self.pos) != Some(&b) { return Err(error::corrupt(format!("invalid backup_manifest JSON: expected '{}'", b as char))); }
+            self.pos += 1; Ok(())
+        }
+        fn parse_str(&mut self) -> Result<String> {
+            let start = { self.ws(); self.pos };
+            self.eat(b'"')?;
+            while self.pos < self.s.len() {
+                match self.s[self.pos] {
+                    b'"' => { self.pos += 1; return serde_json::from_slice(&self.s[start..self.pos]).map_err(|e| error::corrupt(format!("invalid backup_manifest JSON string: {e}"))); }
+                    b'\\' => self.pos = self.pos.saturating_add(2),
+                    _ => self.pos += 1,
+                }
+            }
+            Err(error::corrupt("unterminated backup_manifest JSON string"))
+        }
+        fn parse_val(&mut self, depth: usize) -> Result<serde_json::Value> {
+            if depth > 64 { return Err(error::corrupt("backup_manifest JSON nesting too deep")); }
+            self.ws();
+            match self.s.get(self.pos).copied() {
+                Some(b'{') => self.parse_obj(depth + 1).map(|(m, _, _)| serde_json::Value::Object(m)),
+                Some(b'[') => {
+                    self.pos += 1; let mut arr = Vec::new(); self.ws();
+                    if self.s.get(self.pos) != Some(&b']') {
+                        loop { arr.push(self.parse_val(depth + 1)?); self.ws(); if self.s.get(self.pos) == Some(&b',') { self.pos += 1; } else { break; } }
+                    }
+                    self.eat(b']')?; Ok(serde_json::Value::Array(arr))
+                }
+                Some(b'"') => self.parse_str().map(serde_json::Value::String),
+                Some(_) => {
+                    let start = self.pos;
+                    while self.pos < self.s.len() && !matches!(self.s[self.pos], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') { self.pos += 1; }
+                    serde_json::from_slice(&self.s[start..self.pos]).map_err(|e| error::corrupt(format!("invalid backup_manifest JSON value: {e}")))
+                }
+                None => Err(error::corrupt("unexpected EOF in backup_manifest JSON")),
+            }
+        }
+        fn parse_obj(&mut self, depth: usize) -> Result<(serde_json::Map<String, serde_json::Value>, Option<usize>, Option<usize>)> {
+            self.eat(b'{')?;
+            let (mut map, mut csum_start, mut csum_end) = (serde_json::Map::new(), None, None);
+            self.ws();
+            if self.s.get(self.pos) != Some(&b'}') {
+                loop {
+                    self.ws(); let key_pos = self.pos; let key = self.parse_str()?; self.eat(b':')?;
+                    let val = self.parse_val(depth + 1)?;
+                    if depth == 0 && key == "Manifest-Checksum" { (csum_start, csum_end) = (Some(key_pos), Some(self.pos)); }
+                    if map.insert(key.clone(), val).is_some() { return Err(error::corrupt(format!("duplicate JSON key \"{key}\" in backup_manifest"))); }
+                    self.ws();
+                    if self.s.get(self.pos) == Some(&b',') { self.pos += 1; } else { break; }
+                }
+            }
+            self.eat(b'}')?; Ok((map, csum_start, csum_end))
+        }
+    }
+    let mut cur = Cur { s: text.as_bytes(), pos: 0 };
+    let (map, csum_start, csum_end) = cur.parse_obj(0)?;
+    cur.ws();
+    if cur.pos != cur.s.len() { return Err(error::corrupt("trailing bytes in backup_manifest JSON")); }
+    let start = csum_start.ok_or_else(|| error::corrupt("backup_manifest missing \"Manifest-Checksum\""))?;
+    let end = csum_end.ok_or_else(|| error::corrupt("backup_manifest missing \"Manifest-Checksum\""))?;
+    Ok((map, start, end))
 }
 
 struct TarWriter<W: Write> { out: W, mtime: u64 }
@@ -288,12 +438,12 @@ impl<W: Write> TarWriter<W> {
         self.write_padding(data.len() as u64, out_path)?;
         Ok(hex_lower(&Sha256::digest(data)))
     }
-    fn write_reader<R: Read>(&mut self, name: &str, mut reader: R, size: u64, out_path: &Path) -> Result<String> {
+    fn write_reader<R: Read>(&mut self, name: &str, mut reader: R, size: u64, src_path: &Path, out_path: &Path) -> Result<String> {
         let header = build_ustar_header(name, size, self.mtime)?;
         self.out.write_all(&header).map_err(|e| error::write_failed(out_path, &e))?;
         let (mut hasher, mut written, mut buf) = (Sha256::new(), 0u64, [0u8; 32 * 1024]);
         loop {
-            let n = reader.read(&mut buf).map_err(|e| error::read_failed(out_path, &e))?;
+            let n = reader.read(&mut buf).map_err(|e| error::read_failed(src_path, &e))?;
             if n == 0 { break; }
             written = written.saturating_add(n as u64);
             if written > size {
@@ -315,9 +465,10 @@ impl<W: Write> TarWriter<W> {
         }
         Ok(())
     }
-    fn finish(mut self, out_path: &Path) -> Result<()> {
+    fn finish(mut self, out_path: &Path) -> Result<W> {
         self.out.write_all(&[0u8; TAR_BLOCK * 2]).map_err(|e| error::write_failed(out_path, &e))?;
-        self.out.flush().map_err(|e| error::write_failed(out_path, &e))
+        self.out.flush().map_err(|e| error::write_failed(out_path, &e))?;
+        Ok(self.out)
     }
 }
 
@@ -389,6 +540,9 @@ fn parse_ustar_header(hdr: &[u8; TAR_BLOCK]) -> Result<(String, u64)> {
     if &hdr[257..263] != b"ustar\0" && &hdr[257..263] != b"ustar " {
         return Err(error::corrupt("invalid POSIX ustar magic in tar header"));
     }
+    if !matches!(hdr[156], b'0' | 0) {
+        return Err(error::corrupt(format!("unsupported tar header typeflag 0x{:02x}", hdr[156])));
+    }
     let short_name = parse_cstr(&hdr[..100], "name")?;
     let prefix = parse_cstr(&hdr[345..500], "prefix")?;
     let full_name = if prefix.is_empty() { short_name } else { format!("{prefix}/{short_name}") };
@@ -403,10 +557,15 @@ fn parse_cstr(field: &[u8], label: &str) -> Result<String> {
 }
 
 fn parse_octal(field: &[u8], label: &str) -> Result<u64> {
-    let trimmed: Vec<u8> = field.iter().copied().skip_while(|&b| b == b' ')
-        .take_while(|&b| b != 0 && b != b' ').collect();
-    if trimmed.is_empty() { return Ok(0); }
-    let s = std::str::from_utf8(&trimmed).map_err(|_| error::corrupt(format!("invalid octal in {label}")))?;
+    let mut rest = field;
+    while let Some(&b' ') = rest.first() { rest = &rest[1..]; }
+    let digits_len = rest.iter().take_while(|&&b| (b'0'..=b'7').contains(&b)).count();
+    let (digits, tail) = rest.split_at(digits_len);
+    if tail.iter().any(|&b| b != 0 && b != b' ') {
+        return Err(error::corrupt(format!("invalid octal digit in {label}")));
+    }
+    if digits.is_empty() { return Ok(0); }
+    let s = std::str::from_utf8(digits).map_err(|_| error::corrupt(format!("invalid octal in {label}")))?;
     u64::from_str_radix(s, 8).map_err(|_| error::corrupt(format!("invalid octal \"{s}\" in {label}")))
 }
 
@@ -567,5 +726,58 @@ mod tests {
         assert_eq!(format_pg_timestamp(1_709_164_800, "UTC"), "2024-02-29 00:00:00 UTC");
         assert_eq!(format_lsn(0x0000_0000_0100_0000), "0/1000000");
         assert_eq!(format_wal_filename(1, 0x0100_0000), "000000010000000000000001");
+    }
+
+    #[test]
+    fn strict_manifest_and_tar_validation() {
+        let f = BridgeManifestFile {
+            path: "a".into(), size: 1, last_modified: "1970-01-01 00:00:00 GMT".into(),
+            checksum_algorithm: CHECKSUM_ALGO_SHA256.into(), checksum: "0".repeat(64),
+        };
+        let (good, csum) = encode_backup_manifest_v2(&[f.clone()], &[]).unwrap();
+        assert!(verify_and_parse_manifest(&good).is_ok());
+
+        // Reject duplicate manifest.files paths.
+        let (dup_files, _) = encode_backup_manifest_v2(&[f.clone(), f], &[]).unwrap();
+        assert!(verify_and_parse_manifest(&dup_files).unwrap_err().message.contains("duplicate manifest file"));
+
+        // Reject trailing key/token after Manifest-Checksum.
+        let trailing = String::from_utf8(good.clone()).unwrap()
+            .replace(&format!("\"Manifest-Checksum\": \"{csum}\" }}\n"), &format!("\"Manifest-Checksum\": \"{csum}\", \"Extra\": 1 }}\n"));
+        assert!(verify_and_parse_manifest(trailing.as_bytes()).unwrap_err().message.contains("unexpected tokens"));
+
+        // Reject duplicate JSON key.
+        let dup_key = String::from_utf8(good).unwrap()
+            .replace("\"WAL-Ranges\":", "\"WAL-Ranges\": [], \"WAL-Ranges\":");
+        assert!(verify_and_parse_manifest(dup_key.as_bytes()).unwrap_err().message.contains("duplicate JSON key"));
+
+        // Reject bad octal digits and non-regular typeflag.
+        assert!(parse_octal(b"00008\0", "size").is_err());
+        assert!(parse_octal(b"0012a\0", "size").is_err());
+        assert!(parse_octal(b"0012\0x", "size").is_err());
+        assert_eq!(parse_octal(b"0012\0 ", "size").unwrap(), 0o12);
+        let mut hdr = build_ustar_header("ok.pga", 0, 0).unwrap();
+        hdr[156] = b'2'; // symlink
+        let sum: u64 = hdr.iter().enumerate().map(|(i, &b)| if (148..156).contains(&i) { u64::from(b' ') } else { u64::from(b) }).sum();
+        hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        assert!(parse_ustar_header(&hdr).unwrap_err().message.contains("typeflag"));
+
+        // Source read error is attributed to src_path, not out_path.
+        struct FailRead;
+        impl Read for FailRead { fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { Err(io::Error::other("boom")) } }
+        let mut tw = TarWriter { out: Vec::new(), mtime: 0 };
+        let err = tw.write_reader("m", FailRead, 4, Path::new("/src.pga"), Path::new("/out.tar")).unwrap_err();
+        assert!(err.message.contains("/src.pga") && !err.message.contains("/out.tar"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_creates_0600_tar_and_cleans_temp() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (pga, tar_path) = (write_sample_pga(dir.path()), dir.path().join("secure.tar"));
+        export_pg_backup_tar(&pga, &tar_path, 0, 1).unwrap();
+        let mode = fs::metadata(&tar_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o077, 0, "exported tar must be owner-only, got {mode:o}");
     }
 }

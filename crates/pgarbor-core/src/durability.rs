@@ -27,6 +27,7 @@
 use pgarbor_common::{CommitSeq, PgError, Result, SqlState};
 use pgarbor_storage::FileIo;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 /// PostgreSQL 18.7 `synchronous_commit` enum values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -184,6 +185,7 @@ pub struct DurabilityStats {
 /// slot is NOT written until `sync_data` makes those pages durable first.
 #[derive(Debug)]
 pub struct DeferredDurability {
+    flush_mu: Mutex<()>,
     acked_seq: AtomicU64,
     durable_seq: AtomicU64,
     synced_commits: AtomicU64,
@@ -196,6 +198,7 @@ pub struct DeferredDurability {
 impl DeferredDurability {
     pub fn new(initial_durable: CommitSeq) -> DeferredDurability {
         DeferredDurability {
+            flush_mu: Mutex::new(()),
             acked_seq: AtomicU64::new(initial_durable.0),
             durable_seq: AtomicU64::new(initial_durable.0),
             synced_commits: AtomicU64::new(0),
@@ -245,12 +248,22 @@ impl DeferredDurability {
         pending: &PendingSuperblock,
         from_sync_commit: bool,
     ) -> Result<()> {
+        let _guard = self.flush_mu.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_poisoned() {
             return Err(PgError::new(
                 SqlState::IO_ERROR,
                 "durability barrier unavailable after an earlier I/O failure",
             ));
         }
+        if pending.slot >= 2 || slot_size == 0 || pending.image.len() as u64 != slot_size {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("invalid superblock slot {} or image size {} (expected {slot_size})", pending.slot, pending.image.len()),
+            ));
+        }
+        let offset = (pending.slot as u64)
+            .checked_mul(slot_size)
+            .ok_or_else(|| PgError::new(SqlState::INVALID_PARAMETER_VALUE, "superblock slot offset overflow"))?;
         // Step 1: order every page referenced by `pending` strictly BEFORE touching either
         // superblock (Apple `F_BARRIERFSYNC`, `sync_data()` elsewhere), then run full `sync_data()`
         // in Step 3 after writing the superblock slot.
@@ -261,7 +274,6 @@ impl DeferredDurability {
         self.fsync_calls.fetch_add(1, Ordering::Relaxed);
 
         // Step 2: write the inactive superblock slot (never overwriting the last durable slot).
-        let offset = (pending.slot as u64).saturating_mul(slot_size);
         if let Err(e) = file.write_all_at(offset, &pending.image) {
             self.poisoned.store(true, Ordering::Release);
             return Err(PgError::new(SqlState::IO_ERROR, format!("superblock write failed: {e}")));
@@ -554,5 +566,17 @@ mod tests {
         assert_eq!(err.sqlstate, SqlState::IO_ERROR);
         assert!(dur2.is_poisoned());
         assert_eq!(dur2.stats().durable_seq, 1);
+    }
+
+    #[test]
+    fn flush_pending_rejects_bad_slot_and_size_without_poisoning() {
+        let file = PowerCutFile::with_initial(vec![0u8; 2 * SUPERBLOCK_SLOT_SIZE]);
+        let dur = DeferredDurability::new(CommitSeq(1));
+        let bad_slot = PendingSuperblock { commit_seq: CommitSeq(2), slot: 2, image: vec![0u8; SUPERBLOCK_SLOT_SIZE] };
+        assert_eq!(dur.flush_pending(&file, SUPERBLOCK_SLOT_SIZE as u64, &bad_slot, true).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        let bad_len = PendingSuperblock { commit_seq: CommitSeq(2), slot: 1, image: vec![0u8; 16] };
+        assert_eq!(dur.flush_pending(&file, SUPERBLOCK_SLOT_SIZE as u64, &bad_len, true).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(dur.flush_pending(&file, 0, &bad_len, true).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert!(!dur.is_poisoned());
     }
 }

@@ -334,6 +334,7 @@ pub struct Engine {
     logical_change_log: crate::logical_changes::LogicalChangeLog,
     logical_slots: crate::logical_slots::LogicalSlotManager,
     logical_pending: std::sync::Mutex<std::collections::HashMap<u64, PendingLogicalTxn>>,
+    logical_committed: std::sync::Mutex<std::collections::HashSet<u64>>,
     /// Serializes `flush_logical_committed` so `commit_seq` assignment and `LogicalChangeLog::append`
     /// always occur in strictly non-decreasing commit order across concurrent callers.
     logical_flush_mu: std::sync::Mutex<()>,
@@ -401,6 +402,7 @@ impl Engine {
             logical_change_log: crate::logical_changes::LogicalChangeLog::new(),
             logical_slots: crate::logical_slots::LogicalSlotManager::new(),
             logical_pending: std::sync::Mutex::new(std::collections::HashMap::new()),
+            logical_committed: std::sync::Mutex::new(std::collections::HashSet::new()),
             logical_flush_mu: std::sync::Mutex::new(()),
             logical_wake: LogicalWake::default(),
             checkpointer: Checkpointer::new(),
@@ -652,88 +654,60 @@ impl Engine {
     /// Discard buffered logical changes for an aborted transaction.
     pub fn discard_logical_txn(&self, xid: u64) {
         self.logical_pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid);
+        self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid);
+    }
+
+    /// Record an explicitly committed transaction id for logical change log flushing.
+    pub fn record_logical_committed(&self, xid: u64) {
+        if self.has_logical_slots() { self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).insert(xid); }
     }
 
     /// Seal and append all buffered logical transactions that have durably committed,
     /// and discard any that rolled back. Safe to call repeatedly (idempotent).
-    pub fn flush_logical_committed(&self) {
-        let _ = self.flush_logical_committed_checked();
-    }
+    pub fn flush_logical_committed(&self) { let _ = self.flush_logical_committed_checked(); }
 
     pub(crate) fn flush_logical_committed_checked(&self) -> Result<()> {
         let _flush_guard = self.logical_flush_mu.lock().unwrap_or_else(|e| e.into_inner());
         let mut ready: Vec<PendingLogicalTxn> = Vec::new();
         {
             let mut pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.is_empty() {
-                return Ok(());
-            }
+            if pending.is_empty() { return Ok(()); }
+            let explicit = self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let sessions = self.sessions.sessions.read().unwrap_or_else(|e| e.into_inner());
-            let mut aborted_xids = Vec::new();
-            let mut candidate_xids = Vec::new();
+            let (mut aborted_xids, mut candidate_xids) = (Vec::new(), Vec::new());
             for (&xid, entry) in pending.iter() {
-                if self.aborted.contains(xid) {
-                    aborted_xids.push(xid);
-                } else {
-                    let still_active = sessions.get(&entry.session_id).is_some_and(|s| {
-                        s.activity.lock().unwrap_or_else(|e| e.into_inner()).backend_xid
-                            == Some(TxnId(entry.xid))
-                    });
-                    if !still_active {
-                        candidate_xids.push(xid);
-                    }
+                if self.aborted.contains(xid) { aborted_xids.push(xid); }
+                else if explicit.contains(&xid) || !sessions.get(&entry.session_id).is_some_and(|s| s.activity.lock().unwrap_or_else(|e| e.into_inner()).backend_xid == Some(TxnId(entry.xid))) {
+                    candidate_xids.push(xid);
                 }
             }
             drop(sessions);
-            // Exclude prepared transactions until `COMMIT PREPARED` removes them from `prepared`.
-            // Checking `prepared` AFTER releasing `sessions` closes the prepare handoff window
-            // (`prepare_two_phase` inserts into `prepared` before clearing `backend_xid`).
-            let prepared_xids: std::collections::HashSet<u64> = if self.prepared.has_any() {
-                self.prepared_transactions().into_iter().map(|p| p.xid).collect()
-            } else {
-                std::collections::HashSet::new()
-            };
-            let mut committed_xids: Vec<u64> = candidate_xids
-                .into_iter()
-                .filter(|xid| !prepared_xids.contains(xid))
-                .collect();
-            for xid in aborted_xids {
-                pending.remove(&xid);
-            }
+            let prepared_xids: std::collections::HashSet<u64> = if self.prepared.has_any() { self.prepared_transactions().into_iter().map(|p| p.xid).collect() } else { Default::default() };
+            for xid in aborted_xids { pending.remove(&xid); }
+            let mut committed_xids: Vec<u64> = candidate_xids.into_iter().filter(|xid| explicit.contains(xid) || !prepared_xids.contains(xid)).collect();
             committed_xids.sort_unstable();
-            for xid in committed_xids {
-                if let Some(entry) = pending.remove(&xid) {
-                    ready.push(entry);
-                }
-            }
+            for xid in committed_xids { if let Some(entry) = pending.remove(&xid) { ready.push(entry); } }
         }
-        if ready.is_empty() {
-            return Ok(());
-        }
-        let commit_seq = self.container.commit_seq();
-        let commit_time_us = crate::logical_changes::unix_ms_to_pg_us(now_unix_ms());
-        let mut appended = false;
-        let mut first_err: Option<PgError> = None;
+        if ready.is_empty() { return Ok(()); }
+        let (commit_seq, commit_time_us) = (self.container.commit_seq(), crate::logical_changes::unix_ms_to_pg_us(now_unix_ms()));
+        let (mut appended, mut first_err, mut retry) = (false, None, Vec::new());
         for entry in ready {
-            if let Some(record) = entry.recorder.finish_commit(commit_seq, commit_time_us) {
-                match self.logical_change_log.append(record) {
-                    Ok(_) => appended = true,
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                }
+            let xid = entry.xid;
+            let Some(record) = entry.recorder.clone().finish_commit(commit_seq, commit_time_us) else {
+                self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid);
+                continue;
+            };
+            match self.logical_change_log.append(record) {
+                Ok(_) => { appended = true; self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).remove(&xid); }
+                Err(e) => { retry.push(entry); if first_err.is_none() { first_err = Some(e); } }
             }
         }
-        if appended {
-            self.prune_logical_change_log();
-            self.logical_wake.notify_all();
+        if !retry.is_empty() {
+            let mut pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in retry { pending.entry(entry.xid).or_insert(entry); }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        if appended { self.prune_logical_change_log(); self.logical_wake.notify_all(); }
+        first_err.map_or(Ok(()), Err)
     }
 
     pub fn path(&self) -> &Path {
@@ -1188,26 +1162,28 @@ impl Engine {
         let snap = self.container.snapshot();
         let (db_uuid, file_id) = (snap.db_uuid(), snap.pager().file().identity().ok());
         drop(snap);
-        // Atomically bump Mfile_identity (if active), Mbackup_identity, and Mpage_generation.
+        // Bump Mfile_identity (if active), Mbackup_identity, and Mpage_generation with one counter.
         self.branches.write(|dir, ctx| {
-            if let Some(mut ident) = directory::file_identity(dir)? {
-                ident.page_generation = ident.page_generation.saturating_add(1);
-                if let Some((dev, ino)) = file_id { (ident.dev, ident.ino) = (dev, ino); }
-                directory::store_file_identity(dir, &ident)?;
-            }
+            let mut ident = directory::file_identity(dir)?;
             let mut bkp = match dir.get(META_BACKUP_IDENTITY)? {
                 Some(b) => serde_json::from_slice::<SourceIdentity>(&b).map_err(|e| pgarbor_storage::error::corrupt(format!("bad backup identity metadata: {e}")))?,
                 None => SourceIdentity { db_uuid, page_generation: 0, writer_id: WriterId::ZERO, commit_seq: ctx.commit_seq.0, lineage: Vec::new() },
             };
-            let w = WriterId::random();
-            (bkp.db_uuid, bkp.page_generation, bkp.writer_id, bkp.commit_seq) = (db_uuid, bkp.page_generation.saturating_add(1), w, ctx.commit_seq.0);
-            bkp.lineage = vec![WriterEntry { writer_id: w, start_commit_seq: ctx.commit_seq.0, end_commit_seq: ctx.commit_seq.0 }];
-            dir.put(META_BACKUP_IDENTITY, &serde_json::to_vec(&bkp).map_err(|e| PgError::internal(format!("failed to encode backup identity: {e}")))?)?;
-            let cur_gen = match dir.get(b"Mpage_generation")? {
+            let repl_gen = match dir.get(b"Mpage_generation")? {
                 Some(v) => u64::from_le_bytes(<[u8; 8]>::try_from(v.as_slice()).map_err(|_| PgError::corruption("malformed Mpage_generation"))?),
                 None => 0,
             };
-            let next_gen = cur_gen.checked_add(1).ok_or_else(|| PgError::internal("page generation counter overflow"))?;
+            let next_gen = ident.as_ref().map_or(0, |r| r.page_generation).max(bkp.page_generation).max(repl_gen)
+                .checked_add(1).ok_or_else(|| PgError::internal("page generation counter overflow"))?;
+            if let Some(ref mut id) = ident {
+                id.page_generation = next_gen;
+                if let Some((dev, ino)) = file_id { (id.dev, id.ino) = (dev, ino); }
+                directory::store_file_identity(dir, id)?;
+            }
+            let w = WriterId::random();
+            (bkp.db_uuid, bkp.page_generation, bkp.writer_id, bkp.commit_seq) = (db_uuid, next_gen, w, ctx.commit_seq.0);
+            bkp.lineage = vec![WriterEntry { writer_id: w, start_commit_seq: ctx.commit_seq.0, end_commit_seq: ctx.commit_seq.0 }];
+            dir.put(META_BACKUP_IDENTITY, &serde_json::to_vec(&bkp).map_err(|e| PgError::internal(format!("failed to encode backup identity: {e}")))?)?;
             dir.put(b"Mpage_generation", &next_gen.to_le_bytes())
         })?;
         Ok(report)
@@ -1225,19 +1201,15 @@ impl Engine {
 
     /// Record the current file's `(dev, ino)` identity and page generation in directory metadata.
     pub fn record_file_identity(&self) -> Result<history::FileIdentityRecord> {
+        use pgarbor_common::KvRead;
         let snap = self.container.snapshot();
-        let (dev, ino) = snap
-            .pager()
-            .file()
-            .identity()
-            .map_err(|e| pgarbor_storage::error::read_failed(self.container.path(), &e))?;
-        let existing = directory::file_identity(&snap.directory())?;
-        drop(snap);
-        let rec = history::FileIdentityRecord {
-            dev,
-            ino,
-            page_generation: existing.map_or(1, |r| r.page_generation.max(1)),
-        };
+        let (dev, ino) = snap.pager().file().identity().map_err(|e| pgarbor_storage::error::read_failed(self.container.path(), &e))?;
+        let d = snap.directory();
+        let id_gen = directory::file_identity(&d)?.map_or(0, |r| r.page_generation);
+        let bkp_gen = d.get(pgarbor_storage::backup::META_BACKUP_IDENTITY)?.and_then(|b| serde_json::from_slice::<pgarbor_storage::backup::SourceIdentity>(&b).ok()).map_or(0, |s| s.page_generation);
+        let repl_gen = d.get(b"Mpage_generation")?.and_then(|b| <[u8; 8]>::try_from(b.as_slice()).ok()).map_or(0, u64::from_le_bytes);
+        drop(d); drop(snap);
+        let rec = history::FileIdentityRecord { dev, ino, page_generation: id_gen.max(bkp_gen).max(repl_gen).max(1) };
         self.branches.write(|dir, _| directory::store_file_identity(dir, &rec))?;
         Ok(rec)
     }
@@ -1306,7 +1278,6 @@ impl Engine {
         admin: &BranchAdminOptions,
         clock_us: u64,
     ) -> Result<(ResetReport, history::HistoryEntry)> {
-        self.enable_history_reclaim();
         let rec = self.branches.get(branch)?;
         let others = self.check_branch_idle(&rec, admin)?;
         let by_id = BranchRef::Id(rec.id);
@@ -1321,9 +1292,14 @@ impl Engine {
             let res = history::reset_at(&mut t, &ctx, &by_id, target, opts, clock_us)?;
             (res, t.root())
         };
+        self.enable_history_reclaim();
         w.require_feature(pgarbor_storage::format::FEATURE_HISTORY_RECLAIM);
         w.set_directory_root(new_dir);
-        w.commit()?;
+        let committed = w.commit();
+        if committed.is_err() {
+            SequenceStore::forget_entries(&mut seqs, &rec.id);
+            committed?;
+        }
         self.terminate_sessions(&others);
         self.forget_branch_caches(&mut seqs, &rec.id);
         drop(seqs);
@@ -1872,12 +1848,14 @@ mod tests {
         let read_u64 = || e.container().snapshot().directory().get(b"Mpage_generation").unwrap().map_or(0, |b| u64::from_le_bytes(b.try_into().unwrap()));
         let read_bkp = || pgarbor_storage::backup::read_source_identity(&e.container().snapshot()).unwrap();
         e.compact(&CompactOptions::default()).unwrap();
-        assert!(directory::file_identity(&e.container().snapshot().directory()).unwrap().is_none());
-        assert_eq!((read_bkp().unwrap().page_generation, read_u64()), (1, 1));
-        assert_eq!(e.record_file_identity().unwrap().page_generation, 1);
         e.compact(&CompactOptions::default()).unwrap();
-        assert_eq!(directory::file_identity(&e.container().snapshot().directory()).unwrap().unwrap().page_generation, 2);
+        assert_eq!((read_bkp().unwrap().page_generation, read_u64()), (2, 2));
+        assert_eq!(e.record_file_identity().unwrap().page_generation, 2);
+        e.compact(&CompactOptions::default()).unwrap();
+        assert_eq!(directory::file_identity(&e.container().snapshot().directory()).unwrap().unwrap().page_generation, 3);
         let bkp = read_bkp().unwrap();
-        assert_eq!((bkp.page_generation, bkp.db_uuid, bkp.lineage.len(), bkp.lineage[0].writer_id, read_u64()), (2, e.container().db_uuid(), 1, bkp.writer_id, 2));
+        assert_eq!((bkp.page_generation, bkp.db_uuid, bkp.lineage.len(), bkp.lineage[0].writer_id, read_u64()), (3, e.container().db_uuid(), 1, bkp.writer_id, 3));
+        assert!(e.reset_branch_at(&BranchRef::name("main"), &history::HistoryTarget::TimeUs(1), &ResetOptions::default(), &BranchAdminOptions::default(), 1).is_err());
+        assert!(!e.has_history_reclaim.load(Ordering::SeqCst));
     }
 }
