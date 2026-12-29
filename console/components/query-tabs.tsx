@@ -18,6 +18,7 @@ const empty = {
   status: "",
   error: "",
   sample: "",
+  requestId: "",
 };
 const fresh = (id: number, draft: Draft) => ({ id, ...draft, ...empty });
 type Tab = ReturnType<typeof fresh>;

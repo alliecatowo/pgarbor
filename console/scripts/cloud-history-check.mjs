@@ -102,10 +102,10 @@ assert.equal(
   undefined,
 );
 const bob = start.get("save", 0, "console", null, "bob", 1, day, day);
-assert.equal(finish.run("ok", 10, 1, "alice", bob.id).changes, 0);
+assert.equal(finish.run("ok", 10, 1, null, "alice", bob.id).changes, 0);
 for (let i = 0; i < 245; i++) {
   const event = start.get("run", 0, "console", null, "alice", 1, day, day);
-  finish.run("ok", i, 2, "alice", event.id);
+  finish.run("ok", i, 2, null, "alice", event.id);
 }
 assert.equal(activity.all("alice").length, 240);
 assert.equal(activity.all("alice").at(-1).elapsed, 5);

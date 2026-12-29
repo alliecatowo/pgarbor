@@ -2,6 +2,7 @@
 "use client";
 import { useState } from "react";
 import { Activity, RefreshCw, Download } from "lucide-react";
+import { Input } from "./ui/input";
 import TokenAccess from "./token-access";
 import { Button } from "./ui/button";
 import {
@@ -29,6 +30,8 @@ const outcomes = {
   pending: "Pending",
 };
 type Event = {
+  requestId?: string | null;
+  cpuMs?: number | null;
   editor?: string;
   reviewer?: string;
   preview?: string;
@@ -51,11 +54,13 @@ const issue = (event: Event) =>
   event.outcome !== "ok" && event.outcome !== "pending";
 
 export default function CloudActivity({
+  lastRun,
   owner,
   disabled,
   revision,
 }: {
   revision: number;
+  lastRun?: string;
   owner: string;
   disabled: boolean;
 }) {
@@ -65,10 +70,19 @@ export default function CloudActivity({
   const [busy, lock] = useState(false);
   const [errorsOnly, filter] = useState(false);
   const [selected, select] = useState<number>();
+  const [source, chooseSource] = useState("");
+  const [search, find] = useState("");
+  const [order, sortBy] = useState("recent");
+  function reset() {
+    chooseSource("");
+    find("");
+    sortBy("recent");
+    filter(false);
+    select(undefined);
+  }
   async function refresh() {
     lock(true);
     fail("");
-    select(undefined);
     set(undefined);
     try {
       const response = await fetch("/api/free/activity", {
@@ -85,16 +99,36 @@ export default function CloudActivity({
   }
   const events = usage?.events ?? [];
   const latest = hour(usage?.now ?? 0);
+  const prefix = search.trim().toLowerCase();
+  const matching = events.filter(
+    (e) =>
+      (!source || (e.editor || e.reviewer ? "team" : e.source) === source) &&
+      (!prefix || e.requestId?.startsWith(prefix)),
+  );
   const buckets = Array.from({ length: 24 }, (_, i) => {
     const time = latest - 23 + i;
-    const items = events.filter((e) => hour(e.started) === time);
+    const items = matching.filter((e) => hour(e.started) === time);
     return { time, total: items.length, failed: items.filter(issue).length };
   });
   const peak = Math.max(1, ...buckets.map((b) => b.total));
-  const visible = events.filter(
+  const visible = matching.filter(
     (e) =>
       (selected === undefined || hour(e.started) === selected) &&
       (!errorsOnly || issue(e)),
+  );
+  if (order === "elapsed" || order === "cpuMs")
+    visible.sort((a, b) => (b[order] ?? -1) - (a[order] ?? -1));
+  const durations = visible
+    .flatMap((e) => (e.elapsed === null ? [] : [e.elapsed]))
+    .sort((a, b) => a - b);
+  const p95 = durations[Math.ceil(durations.length * 0.95) - 1];
+  const timed = visible.filter((e) => e.cpuMs != null);
+  const filtered = !!(
+    source ||
+    search ||
+    errorsOnly ||
+    selected !== undefined ||
+    order !== "recent"
   );
   function download() {
     const link = document.createElement("a");
@@ -111,7 +145,7 @@ export default function CloudActivity({
         variant="outline"
         disabled={disabled || busy}
         onClick={() => {
-          filter(false);
+          reset();
           toggle(true);
           void refresh();
         }}
@@ -167,6 +201,59 @@ export default function CloudActivity({
                   {120 - usage.used} requests left today. You can keep working
                   in the browser editor.
                 </p>
+              )}
+              <div className="grid min-w-0 grid-cols-2 items-end gap-2 text-xs sm:grid-cols-[1fr_1fr_1.6fr]">
+                <label className="grid gap-1">
+                  Source
+                  <select
+                    value={source}
+                    onChange={(e) => chooseSource(e.target.value)}
+                    className="h-8 w-full min-w-0 rounded-lg border px-2"
+                  >
+                    <option value="">All sources</option>
+                    <option value="console">Console</option>
+                    <option value="api">App API</option>
+                    <option value="github">GitHub Actions</option>
+                    <option value="team">Team</option>
+                  </select>
+                </label>
+                <label className="grid gap-1">
+                  Sort requests
+                  <select
+                    value={order}
+                    onChange={(e) => sortBy(e.target.value)}
+                    className="h-8 w-full min-w-0 rounded-lg border px-2"
+                  >
+                    <option value="recent">Newest first</option>
+                    <option value="elapsed">Slowest first</option>
+                    <option value="cpuMs">Highest CPU</option>
+                  </select>
+                </label>
+                <label className="col-span-2 grid gap-1 sm:col-span-1">
+                  Request ID
+                  <Input
+                    type="search"
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="Paste ID or prefix"
+                    value={search}
+                    onChange={(e) => find(e.target.value)}
+                    className="font-mono"
+                  />
+                </label>
+              </div>
+              {lastRun && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="justify-self-start"
+                  onClick={() => {
+                    reset();
+                    find(lastRun);
+                  }}
+                >
+                  Find this tab’s last run
+                </Button>
               )}
               <section>
                 <div className="flex items-center justify-between gap-1">
@@ -230,6 +317,11 @@ export default function CloudActivity({
                     All hours
                   </Button>
                 )}
+                {filtered && (
+                  <Button size="sm" variant="ghost" onClick={reset}>
+                    Reset filters
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant={errorsOnly ? "default" : "outline"}
@@ -239,16 +331,51 @@ export default function CloudActivity({
                   Errors only
                 </Button>
               </div>
+              <dl
+                aria-label="Matching requests"
+                className="grid grid-cols-3 gap-2 rounded-lg bg-muted p-3 text-xs tabular-nums"
+              >
+                <div>
+                  <dt>Matches</dt>
+                  <dd className="font-semibold">
+                    {visible.length} / {events.length}
+                  </dd>
+                </div>
+                <div>
+                  <dt>Compute p95</dt>
+                  <dd className="font-semibold">
+                    {p95 === undefined ? "—" : p95 + " ms"}
+                  </dd>
+                  <dd>{durations.length} timed</dd>
+                </div>
+                <div>
+                  <dt>Total CPU</dt>
+                  <dd className="font-semibold">
+                    {timed.length
+                      ? timed.reduce((sum, e) => sum + (e.cpuMs ?? 0), 0) +
+                        " ms"
+                      : "—"}
+                  </dd>
+                  <dd>{timed.length} measured</dd>
+                </div>
+              </dl>
               <div
-                className="max-h-56 overflow-auto divide-y text-xs"
+                key={JSON.stringify([
+                  order,
+                  source,
+                  prefix,
+                  selected,
+                  errorsOnly,
+                ])}
+                className="max-h-64 overflow-auto divide-y text-xs"
                 aria-label="Request list"
               >
                 {visible.map((e, i) => (
                   <div
-                    key={i}
+                    key={e.requestId ?? i}
                     className="flex flex-wrap items-center justify-between gap-2 py-2"
                   >
-                    <div>
+                    <div className="min-w-0 break-all">
                       <b>
                         {e.source === "api" && (
                           <span>
@@ -260,6 +387,11 @@ export default function CloudActivity({
                       </b>
                       <div className="text-muted-foreground">
                         {timestamp(e.started)} UTC
+                        {e.requestId && (
+                          <code className="block select-all text-[11px]">
+                            {e.requestId}
+                          </code>
+                        )}
                         {e.repository && (
                           <small className="block break-all">
                             Repository · {e.repository}
@@ -294,6 +426,7 @@ export default function CloudActivity({
                       </span>
                       <div className="text-muted-foreground">
                         {e.elapsed !== null && e.elapsed + " ms"}
+                        {e.cpuMs != null && " · " + e.cpuMs + " ms CPU"}
                         {e.rows !== null &&
                           " · " + e.rows + (e.rows === 1 ? " row" : " rows")}
                       </div>
@@ -307,10 +440,12 @@ export default function CloudActivity({
                 )}
               </div>
               <p className="text-xs text-muted-foreground">
-                Last 240 requests for this project. Team editors use their own
-                daily allowance. Timings cover the compute call. Row counts
-                include rows beyond the display limit. SQL text and results stay
-                out of this log.
+                {events.length === 240 && "Showing the latest 240 requests. "}
+                CPU readings can arrive later. Refresh to check. Team requests
+                use the teammate’s allowance and omit CPU. Timings cover the
+                compute call. Row counts include rows beyond the display limit.
+                SQL text and results stay out of this log. Export includes all
+                retained events.
               </p>
             </>
           )}

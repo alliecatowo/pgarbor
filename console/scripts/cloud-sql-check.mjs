@@ -366,9 +366,11 @@ try {
   expect(summary.events[0].rows).toBe(1);
   for (const e of summary.events)
     expect(Object.keys(e).sort()).toEqual([
+      "cpuMs",
       "elapsed",
       "operation",
       "outcome",
+      "requestId",
       "rows",
       "source",
       "started",
@@ -382,6 +384,38 @@ try {
   expect(await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth)).toBe(
     true,
   );
+  const lookup = discard.headers()["x-pgarbor-request-id"];
+  expect(lookup).toMatch(/^[0-9a-f]{32}$/);
+  const input = dialog.getByLabel("Request ID", { exact: true });
+  await click("Find this tab’s last run");
+  const lastId = await input.inputValue();
+  expect(lastId).toMatch(/^[0-9a-f]{32}$/);
+  await expect(dialog.getByText(lastId, { exact: true })).toBeVisible();
+  expect(summary.events.find((e) => e.requestId === lastId)?.operation).toBe(
+    "run",
+  );
+  await input.fill(lookup.toUpperCase());
+  await expect(dialog.getByText(lookup, { exact: true })).toBeVisible();
+  await expect(dialog.locator("code").filter({ hasText: lookup })).toHaveCount(
+    1,
+  );
+  const source = dialog.getByRole("combobox", { name: "Source", exact: true });
+  await source.selectOption("api");
+  await expect(dialog.getByText("No matching requests.")).toBeVisible();
+  await source.selectOption("console");
+  await input.fill(lookup.slice(0, 16));
+  await expect(dialog.getByText(lookup, { exact: true })).toBeVisible();
+  await click("Reset filters");
+  await dialog.getByLabel("Sort requests").selectOption("elapsed");
+  const slowest = Math.max(...summary.events.map((e) => e.elapsed));
+  const first = dialog.locator('[aria-label="Request list"] code').first();
+  const slowId = await first.textContent();
+  expect(summary.events.find((e) => e.requestId === slowId).elapsed).toBe(
+    slowest,
+  );
+  await expect(
+    dialog.getByText(summary.events.length + " timed", { exact: true }),
+  ).toBeVisible();
   await click("Errors only");
   await expect(dialog.getByText("Failed", { exact: true })).toHaveCount(2);
   await expect(dialog.getByText("Success", { exact: true })).toHaveCount(0);
@@ -390,7 +424,9 @@ try {
   const exported = JSON.parse(
     readFileSync(await (await download).path(), "utf8"),
   );
-  expect(exported.events).toEqual(summary.events);
+  // CPU receipts can arrive between the direct read and opening the dialog.
+  const stable = (events) => events.map((e) => ({ ...e, cpuMs: null }));
+  expect(stable(exported.events)).toEqual(stable(summary.events));
   await click("Refresh");
   await expect(dialog.getByText(summary.used + " / 120")).toBeVisible();
   await page.keyboard.press("Escape");
