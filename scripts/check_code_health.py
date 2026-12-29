@@ -187,7 +187,16 @@ def _check_packaging_versions(repo_root: Path) -> dict[str, Any]:
         m = re.search(r'(?m)^DEFAULT_VERSION="v?([^"]+)"', _read_text(install_sh))
         manifests["packaging/install.sh"] = m.group(1) if m else None
 
-    drift = sorted(k for k, v in manifests.items() if v != canonical)
+    pep440 = canonical
+    m_pre = re.fullmatch(r"([0-9]+[.][0-9]+[.][0-9]+)-pre-alpha[.]([1-9][0-9]*)", canonical)
+    if m_pre:
+        pep440 = f"{m_pre.group(1)}a{m_pre.group(2)}"
+
+    drift = sorted(
+        k
+        for k, v in manifests.items()
+        if v != (pep440 if k == "bindings/python/pyproject.toml" else canonical)
+    )
     return {
         "valid": valid,
         "canonical": canonical,
