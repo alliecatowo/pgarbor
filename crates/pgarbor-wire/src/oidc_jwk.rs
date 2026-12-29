@@ -7,7 +7,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use pgarbor_common::Result;
 
-use super::{JsonValue, SignatureVerifier, auth_error, config_error, parse_json_object};
+use super::{JsonValue, SignatureVerifier, auth_error, config_error, parse_json_object, validate_kid_str};
 
 /// Asymmetric RS256/ES256 JWT signature verifier loaded from PEM (SPKI/cert) or JWKS JSON.
 #[derive(Clone, Debug)]
@@ -146,7 +146,10 @@ impl AsymmetricVerifier {
             }
             let kid = match obj.remove("kid") {
                 None | Some(JsonValue::Null) => None,
-                Some(JsonValue::Str(s)) if !s.is_empty() => Some(s),
+                Some(JsonValue::Str(s)) => {
+                    validate_kid_str(&s, "OIDC JWK 'kid'")?;
+                    Some(s)
+                }
                 Some(_) => return Err(config_error("OIDC JWK 'kid' must be a non-empty string")),
             };
             match &kid {
@@ -320,12 +323,7 @@ fn parse_spki(spki: &x509_parser::x509::SubjectPublicKeyInfo<'_>) -> Result<Asym
 
 fn validate_expected_kid(expected_kid: Option<&str>) -> Result<()> {
     if let Some(kid) = expected_kid {
-        if kid.trim().is_empty() {
-            return Err(config_error("OIDC expected kid must not be empty or whitespace-only"));
-        }
-        if kid.chars().any(char::is_control) {
-            return Err(config_error("OIDC expected kid must not contain control characters"));
-        }
+        validate_kid_str(kid, "OIDC expected kid")?;
     }
     Ok(())
 }

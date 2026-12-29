@@ -64,6 +64,11 @@ pub trait SignatureVerifier: Send + Sync {
     /// Return true if this verifier accepts the JOSE header `alg` (never `"none"`).
     fn supports_alg(&self, alg: &str) -> bool;
 
+    /// Validate verifier configuration before use (for example, expected `kid` syntax).
+    fn validate_config(&self) -> Result<()> {
+        Ok(())
+    }
+
     /// Verify `signature` over `signing_input` (`"<header_b64>.<payload_b64>"`).
     fn verify(&self, alg: &str, kid: Option<&str>, signing_input: &[u8], signature: &[u8]) -> Result<()>;
 }
@@ -92,9 +97,20 @@ impl Hs256Verifier {
     }
 
     /// Require tokens to carry a matching JOSE `kid` header.
+    ///
+    /// Invalid `kid` values are rejected by [`OidcAuth::new`] and [`SignatureVerifier::verify`];
+    /// prefer [`Self::try_with_kid`] to validate eagerly.
     pub fn with_kid(mut self, kid: impl Into<String>) -> Self {
         self.kid = Some(kid.into());
         self
+    }
+
+    /// Require tokens to carry a validated matching JOSE `kid` header.
+    pub fn try_with_kid(mut self, kid: impl Into<String>) -> Result<Self> {
+        let kid = kid.into();
+        validate_kid_str(&kid, "OIDC expected kid")?;
+        self.kid = Some(kid);
+        Ok(self)
     }
 }
 
@@ -103,14 +119,22 @@ impl SignatureVerifier for Hs256Verifier {
         alg == "HS256"
     }
 
+    fn validate_config(&self) -> Result<()> {
+        if let Some(expected_kid) = self.kid.as_deref() {
+            validate_kid_str(expected_kid, "OIDC expected kid")?;
+        }
+        Ok(())
+    }
+
     fn verify(&self, alg: &str, kid: Option<&str>, signing_input: &[u8], signature: &[u8]) -> Result<()> {
         if alg != "HS256" {
             return Err(auth_error("unsupported JWT algorithm"));
         }
-        if let Some(expected_kid) = self.kid.as_deref()
-            && kid != Some(expected_kid)
-        {
-            return Err(auth_error("JWT key identifier (kid) mismatch"));
+        if let Some(expected_kid) = self.kid.as_deref() {
+            validate_kid_str(expected_kid, "OIDC expected kid")?;
+            if kid != Some(expected_kid) {
+                return Err(auth_error("JWT key identifier (kid) mismatch"));
+            }
         }
         let expected = pgarbor_common::crypto::hmac_sha256(&self.secret, signing_input);
         if !pgarbor_common::crypto::ct_eq(&expected, signature) {
@@ -147,6 +171,7 @@ impl OidcAuth {
         if config.issuer.is_empty() || config.audience.is_empty() {
             return Err(config_error("OIDC issuer and audience must not be empty"));
         }
+        verifier.validate_config()?;
         Ok(Self { config, verifier })
     }
 
@@ -384,6 +409,42 @@ fn auth_error(msg: &'static str) -> PgError {
 
 fn config_error(msg: &'static str) -> PgError {
     PgError::new(SqlState::INVALID_PARAMETER_VALUE, msg)
+}
+
+fn is_forbidden_kid_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+pub(super) fn validate_kid_str(kid: &str, label: &str) -> Result<()> {
+    let trimmed = kid.trim();
+    if trimmed.is_empty() {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("{label} must not be empty or whitespace-only"),
+        ));
+    }
+    if kid != trimmed {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("{label} must not have leading or trailing whitespace"),
+        ));
+    }
+    if kid.chars().any(is_forbidden_kid_char) {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("{label} must not contain control, bidirectional, line-separator, or invisible characters"),
+        ));
+    }
+    Ok(())
 }
 
 fn decode_b64url(input: &str, label: &str) -> Result<Vec<u8>> {
