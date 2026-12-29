@@ -1000,13 +1000,26 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                     }
                 }
                 ObjectRef::Schema(name) => ExtObjRef::Schema(b.ident(name)),
-                // Tablespaces, databases and roles resolve through `comment_address`; a failed lookup waits for the provider check.
-                ObjectRef::Named { keyword, .. } if matches!(keyword.as_str(), "TABLESPACE" | "DATABASE" | "ROLE") => {
+                // Tablespaces, databases, roles and languages resolve through `comment_address`; a failed lookup waits for the provider check.
+                ObjectRef::Named { keyword, .. }
+                    if matches!(keyword.as_str(), "TABLESPACE" | "DATABASE" | "ROLE" | "LANGUAGE") =>
+                {
                     match comment_address(b, object) {
                         Ok(addr) => ExtObjRef::Address(addr),
                         Err(e) => ExtObjRef::Unresolved(Box::new(e)),
                     }
                 }
+                ObjectRef::Routine { keyword, name, args } => match func_ref(b, name, args) {
+                    Ok(func) => ExtObjRef::Routine { keyword: keyword.clone(), func },
+                    Err(e) => ExtObjRef::Unresolved(Box::new(unpositioned(e))),
+                },
+                ObjectRef::Aggregate(sig) => match agg_ref(b, sig) {
+                    Ok(agg) => ExtObjRef::Aggregate(agg),
+                    Err(e) => ExtObjRef::Unresolved(Box::new(unpositioned(e))),
+                },
+                ObjectRef::Publication(name) => ExtObjRef::Publication(b.ident(name)),
+                ObjectRef::Subscription(name) => ExtObjRef::Subscription(b.ident(name)),
+                ObjectRef::EventTrigger(name) => ExtObjRef::EventTrigger(b.ident(name)),
                 ObjectRef::Type { keyword, ty } => match tn(b, ty) {
                     Ok(name) if keyword == "DOMAIN" => ExtObjRef::Domain(name),
                     Ok(name) => ExtObjRef::Type { domain: false, name },
@@ -1048,9 +1061,8 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                         "security labels are not supported for this type of object",
                     )))
                 }
-                // Remaining parsed kinds (FUNCTION/PROCEDURE/ROUTINE/AGGREGATE/
-                // LARGE OBJECT/EVENT TRIGGER/LANGUAGE/PUBLICATION/SUBSCRIPTION) are supported by PG
-                // `SecLabelSupportsObjectType` and await binder/catalog wiring.
+                // Remaining parsed kinds whose name/OID is dropped by `parser_ext::security_label_object`
+                // (`LARGE OBJECT`, `EVENT TRIGGER`, `LANGUAGE`, `PUBLICATION`, `SUBSCRIPTION`).
                 _ => ExtObjRef::Unresolved(Box::new(PgError::unimplemented(
                     "SEC-LABEL-KIND",
                     "SECURITY LABEL on this kind of object",
@@ -1193,9 +1205,56 @@ mod tests {
     }
 
     #[test]
+    fn security_label_resolves_routine_and_aggregate_refs() {
+        let bind_obj = |sql: &str| {
+            let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+            let ctx = crate::binder::BindContext {
+                env: &env,
+                session: crate::binder::BindSession { database: "postgres".to_string() },
+                io_config: pgarbor_types::context::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let stmt = crate::parse_one(sql).expect("parses");
+            let BoundStatement::Ext(ext) = crate::bind(&stmt, &ctx).expect("binds").statement else {
+                panic!("expected Ext SecurityLabel for: {sql}");
+            };
+            let ExtDdl::SecurityLabel { object, .. } = *ext else {
+                panic!("expected SecurityLabel for: {sql}");
+            };
+            object
+        };
+
+        assert!(matches!(
+            bind_obj("SECURITY LABEL FOR dummy ON FUNCTION f(int, OUT text) IS 'lbl'"),
+            ExtObjRef::Routine { keyword, func } if keyword == "FUNCTION" && func.name.name == "f"
+        ));
+        assert!(matches!(
+            bind_obj("SECURITY LABEL FOR dummy ON PROCEDURE p(int) IS 'lbl'"),
+            ExtObjRef::Routine { keyword, func } if keyword == "PROCEDURE" && func.name.name == "p"
+        ));
+        assert!(matches!(
+            bind_obj("SECURITY LABEL FOR dummy ON ROUTINE r(text) IS 'lbl'"),
+            ExtObjRef::Routine { keyword, func } if keyword == "ROUTINE" && func.name.name == "r"
+        ));
+        assert!(matches!(
+            bind_obj("SECURITY LABEL FOR dummy ON AGGREGATE a(int) IS 'lbl'"),
+            ExtObjRef::Aggregate(agg) if agg.name.name == "a"
+        ));
+        // Type lookup is deferred to the catalog so the provider check still precedes lookup.
+        assert!(matches!(
+            bind_obj("SECURITY LABEL FOR dummy ON FUNCTION f(no_such_type) IS 'lbl'"),
+            ExtObjRef::Routine { keyword, func }
+                if keyword == "FUNCTION"
+                    && func.name.name == "f"
+                    && func.args.as_ref().is_some_and(|a| a.len() == 1)
+        ));
+    }
+
+    #[test]
     fn security_label_keeps_0a000_for_pg_supported_unimplemented_kinds() {
         for sql in [
-            "SECURITY LABEL FOR dummy ON FUNCTION f() IS 'lbl'",
             "SECURITY LABEL FOR dummy ON LARGE OBJECT 1234 IS 'lbl'",
             "SECURITY LABEL FOR dummy ON EVENT TRIGGER et IS 'lbl'",
         ] {

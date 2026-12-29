@@ -650,6 +650,8 @@ pub enum RoutineOptionKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RoutineSetting {
     Set { name: String, values: Vec<String> },
+    /// `SET TIME ZONE INTERVAL(p) '...'` where `p > MAX_INTERVAL_PRECISION` was clamped to 6.
+    SetClampedInterval { name: String, values: Vec<String>, precision: i32 },
     FromCurrent { name: String },
     /// `RESET name` and `SET name TO DEFAULT`.
     Reset { name: String },

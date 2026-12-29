@@ -303,16 +303,37 @@ fn config_change(s: &RoutineSetting) -> Result<ConfigChange> {
         }
         Ok(())
     };
-    if let RoutineSetting::Set { name, .. } | RoutineSetting::FromCurrent { name } = s {
+    if let RoutineSetting::Set { name, .. }
+    | RoutineSetting::SetClampedInterval { name, .. }
+    | RoutineSetting::FromCurrent { name } = s
+    {
         allowed(name)?;
     }
     Ok(stored_change(s))
 }
 
+/// Emit the PG 18.7 `WARNING` (22023) when `SET TIME ZONE INTERVAL(p)` clamped `p > 6` to 6.
+pub(super) fn emit_setting_warnings(b: &mut Binder<'_>, s: &RoutineSetting) {
+    use pgarbor_common::Severity;
+    use pgarbor_types::datetime::MAX_INTERVAL_PRECISION;
+    if let RoutineSetting::SetClampedInterval { precision, .. } = s {
+        b.notice(
+            PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("INTERVAL({precision}) precision reduced to maximum allowed, {MAX_INTERVAL_PRECISION}"),
+            )
+            .with_severity(Severity::Warning),
+        );
+    }
+}
+
 /// A `SET` / `RESET` clause as the executor takes it.
 pub(super) fn stored_change(s: &RoutineSetting) -> ConfigChange {
     match s {
-        RoutineSetting::Set { name, values } => ConfigChange::Set { name: name.clone(), values: values.clone() },
+        RoutineSetting::Set { name, values }
+        | RoutineSetting::SetClampedInterval { name, values, .. } => {
+            ConfigChange::Set { name: name.clone(), values: values.clone() }
+        }
         RoutineSetting::FromCurrent { name } => ConfigChange::FromCurrent { name: name.clone() },
         RoutineSetting::Reset { name } => ConfigChange::Reset { name: name.clone() },
         RoutineSetting::ResetAll => ConfigChange::ResetAll,
@@ -662,7 +683,9 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
 
     let attrs = Attributes::collect(&cr.options, cr.is_procedure)?;
     let config = attrs.config()?;
-    warn_timezone_interval_precision(b, &cr.options);
+    for s in &attrs.settings {
+        emit_setting_warnings(b, s);
+    }
     let (cost, rows) = attrs.estimates()?;
     let support = attrs.support_function(b)?.unwrap_or(0);
     let parallel = attrs.parallel_code(b)?.unwrap_or(b'u');
@@ -1347,58 +1370,6 @@ fn is_composite_domain(b: &Binder<'_>, ty: Oid) -> bool {
     base != ty && pgarbor_types::registry::type_info(b.env, base).is_ok_and(|t| t.typtype == b'c')
 }
 
-/// PG 18.7 `gram.y:1874` -> `guc_funcs.c:272-279` -> `intervaltypmodin` (`timestamp.c:1103-1114`):
-/// `SET TIME ZONE INTERVAL(p) '...'` with `p > 6` warns with 22023 and clamps to 6 (done in the parser).
-fn warn_timezone_interval_precision(b: &mut Binder<'_>, options: &[RoutineOption]) {
-    use pgarbor_common::Severity;
-    use pgarbor_types::datetime::MAX_INTERVAL_PRECISION;
-    use sqlparser::dialect::PostgreSqlDialect;
-    use sqlparser::tokenizer::{Token, Tokenizer};
-
-    let is_kw = |tok: &Token, word: &str| {
-        matches!(tok, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
-    };
-    for opt in options {
-        let RoutineOptionKind::Set(RoutineSetting::Set { name, .. }) = &opt.kind else { continue };
-        if name != "timezone" {
-            continue;
-        }
-        let Some(pos) = opt.pos else { continue };
-        let Some((byte_start, _)) = b.src.text().char_indices().nth(pos.saturating_sub(1) as usize) else {
-            continue;
-        };
-        let tail = &b.src.text()[byte_start..];
-        let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, tail).tokenize() else { continue };
-        let mut sig = tokens.into_iter().filter(|t| !matches!(t, Token::Whitespace(_)));
-        let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5), Some(t6)) =
-            (sig.next(), sig.next(), sig.next(), sig.next(), sig.next(), sig.next(), sig.next())
-        else {
-            continue;
-        };
-        if !(is_kw(&t0, "SET")
-            && is_kw(&t1, "TIME")
-            && is_kw(&t2, "ZONE")
-            && is_kw(&t3, "INTERVAL")
-            && matches!(t4, Token::LParen)
-            && matches!(t6, Token::RParen))
-        {
-            continue;
-        }
-        let Token::Number(digits, _) = t5 else { continue };
-        if let Ok(p) = digits.parse::<i32>()
-            && p > MAX_INTERVAL_PRECISION
-        {
-            b.notice(
-                PgError::new(
-                    SqlState::INVALID_PARAMETER_VALUE,
-                    format!("INTERVAL({p}) precision reduced to maximum allowed, {MAX_INTERVAL_PRECISION}"),
-                )
-                .with_severity(Severity::Warning),
-            );
-        }
-    }
-}
-
 /// Column types of the declared row result; `None` for a record of unknown shape.
 fn declared_fields(b: &Binder<'_>, f: &Function) -> Option<Vec<Oid>> {
     use pgarbor_types::TypeEnv;
@@ -1449,7 +1420,7 @@ mod tests {
         };
         assert_eq!(
             cf.config,
-            vec![ConfigChange::Set { name: "timezone".into(), values: vec!["interval '+01:00:00'".into()] }]
+            vec![ConfigChange::Set { name: "timezone".into(), values: vec!["INTERVAL '01:00:00'".into()] }]
         );
         assert_eq!(out.notices.len(), 1);
         assert_eq!(out.notices[0].severity, Severity::Warning);

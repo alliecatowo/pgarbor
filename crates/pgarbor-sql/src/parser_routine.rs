@@ -384,7 +384,15 @@ pub(super) fn set_clause(cx: &mut Cx<'_>) -> Result<RoutineSetting> {
             return Ok(RoutineSetting::Reset { name: "timezone".to_string() });
         }
         if cx.word("INTERVAL") {
-            return Ok(one("timezone", timezone_interval(cx)?));
+            let (value, clamped) = timezone_interval(cx)?;
+            return Ok(match clamped {
+                Some(precision) => RoutineSetting::SetClampedInterval {
+                    name: "timezone".to_string(),
+                    values: vec![value],
+                    precision,
+                },
+                None => one("timezone", value),
+            });
         }
         return Ok(one("timezone", var_value(cx)?));
     }
@@ -437,7 +445,8 @@ pub(super) fn set_clause(cx: &mut Cx<'_>) -> Result<RoutineSetting> {
 }
 
 /// gram.y `zone_value` `ConstInterval` forms: `INTERVAL (p) 's'` or `INTERVAL 's' [HOUR [TO MINUTE]]`.
-fn timezone_interval(cx: &mut Cx<'_>) -> Result<String> {
+/// Returns the formatted interval text and the original precision if it exceeded `MAX_INTERVAL_PRECISION`.
+fn timezone_interval(cx: &mut Cx<'_>) -> Result<(String, Option<i32>)> {
     use pgarbor_types::context::{IoConfig, IoCtx};
     use pgarbor_types::datetime::{interval_fields as ivf, MAX_INTERVAL_PRECISION};
     use pgarbor_types::registry::BuiltinTypeEnv;
@@ -456,6 +465,7 @@ fn timezone_interval(cx: &mut Cx<'_>) -> Result<String> {
         None
     };
     let text = cx.string_const().ok_or_else(|| cx.fail_here())?;
+    let mut clamped_precision = None;
     let typmod = if let Some(p) = precision {
         // PG 18.7 `intervaltypmodin` (`timestamp.c:1103-1114`) warns and clamps precision > 6 to 6.
         // Negative values are already rejected by the parser as `syntax error at or near "-"`.
@@ -465,6 +475,9 @@ fn timezone_interval(cx: &mut Cx<'_>) -> Result<String> {
                 SqlState::INVALID_PARAMETER_VALUE,
                 format!("interval({p}) precision must be between 0 and {MAX_INTERVAL_PRECISION}"),
             ));
+        }
+        if p > MAX_INTERVAL_PRECISION {
+            clamped_precision = Some(p);
         }
         (ivf::FULL_RANGE << 16) | clamped
     } else {
@@ -504,7 +517,8 @@ fn timezone_interval(cx: &mut Cx<'_>) -> Result<String> {
     let Datum::Interval(iv) = pgarbor_types::datetime::interval::input(&io_ctx, ty, &text)? else {
         return Err(PgError::internal("interval input did not return an interval"));
     };
-    crate::binder::utility_session::format_timezone_interval(&BuiltinTypeEnv, &io_config, iv)
+    let text = crate::binder::utility_session::format_timezone_interval(&BuiltinTypeEnv, &io_config, iv)?;
+    Ok((text, clamped_precision))
 }
 
 /// gram.y `VariableResetStmt`, after `RESET`.
@@ -735,27 +749,31 @@ mod tests {
     fn set_time_zone_interval_normalizes() {
         assert_eq!(
             parse_set("SET TIME ZONE INTERVAL '2 hours'").unwrap(),
-            RoutineSetting::Set { name: "timezone".into(), values: vec!["interval '+02:00:00'".into()] }
+            RoutineSetting::Set { name: "timezone".into(), values: vec!["INTERVAL '02:00:00'".into()] }
         );
         assert_eq!(
             parse_set("SET TIME ZONE INTERVAL '-05:30'").unwrap(),
-            RoutineSetting::Set { name: "timezone".into(), values: vec!["interval '-05:30:00'".into()] }
+            RoutineSetting::Set { name: "timezone".into(), values: vec!["INTERVAL '-05:30:00'".into()] }
         );
         assert_eq!(
             parse_set("SET TIME ZONE INTERVAL '2:30' HOUR").unwrap(),
-            RoutineSetting::Set { name: "timezone".into(), values: vec!["interval '+02:00:00'".into()] }
+            RoutineSetting::Set { name: "timezone".into(), values: vec!["INTERVAL '02:00:00'".into()] }
         );
         assert_eq!(
             parse_set("SET TIME ZONE INTERVAL '2:30:45' HOUR TO MINUTE").unwrap(),
-            RoutineSetting::Set { name: "timezone".into(), values: vec!["interval '+02:30:00'".into()] }
+            RoutineSetting::Set { name: "timezone".into(), values: vec!["INTERVAL '02:30:00'".into()] }
         );
         assert_eq!(
             parse_set("SET TIME ZONE INTERVAL(0) '01:00:00.7'").unwrap(),
-            RoutineSetting::Set { name: "timezone".into(), values: vec!["interval '+01:00:01'".into()] }
+            RoutineSetting::Set { name: "timezone".into(), values: vec!["INTERVAL '01:00:01'".into()] }
         );
         assert_eq!(
             parse_set("SET TIME ZONE INTERVAL(40000) '01:00'").unwrap(),
-            RoutineSetting::Set { name: "timezone".into(), values: vec!["interval '+01:00:00'".into()] }
+            RoutineSetting::SetClampedInterval {
+                name: "timezone".into(),
+                values: vec!["INTERVAL '01:00:00'".into()],
+                precision: 40000,
+            }
         );
     }
 

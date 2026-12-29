@@ -506,7 +506,7 @@ fn comment_column(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<
     let oid = match found {
         Some(ClassRef::Relation(oid)) => oid,
         Some(ClassRef::Index(_)) | Some(ClassRef::SystemIndex(_)) => {
-            let what = format!("cannot open relation \"{table}\"");
+            let what = format!("cannot set comment on relation \"{table}\"");
             return Err(at(errors::operation_not_supported_for(&what, "indexes"), pos));
         }
         Some(ClassRef::Sequence(_)) => {
@@ -514,7 +514,7 @@ fn comment_column(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<
             if !matches!(column, "last_value" | "log_cnt" | "is_called") {
                 return Err(at(errors::column_of_relation_does_not_exist(column, table), pos));
             }
-            let what = format!("cannot open relation \"{table}\"");
+            let what = format!("cannot set comment on relation \"{table}\"");
             return Err(at(errors::operation_not_supported_for(&what, "sequences"), pos));
         }
         None => {
@@ -1083,6 +1083,105 @@ mod tests {
             .err()
             .expect("missing column must fail");
         assert_eq!(err.sqlstate.code(), "42703");
+        Ok(())
+    }
+
+    #[test]
+    fn comment_on_index_and_sequence_column_reports_cannot_set_comment() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{CreateSequenceSpec, SequenceOptions};
+        use pgarbor_catalog::model::{CatalogObject, Index, IndexKey, IndexMethod};
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let tspec = CreateTableSpec {
+            namespace: PUBLIC_NAMESPACE,
+            name: "t".to_string(),
+            owner: BOOTSTRAP_SUPERUSER,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", TypeId::of(oids::INT4))],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: CreateTableExtra::default(),
+        };
+        let sspec = CreateSequenceSpec {
+            namespace: PUBLIC_NAMESPACE,
+            name: "s".to_string(),
+            owner: BOOTSTRAP_SUPERUSER,
+            persistence: Persistence::Permanent,
+            options: SequenceOptions::default(),
+            if_not_exists: false,
+            owned_by: None,
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let table = t.create_table(&tspec)?.expect("table created").table;
+            let idx_oid = t.new_oid()?;
+            t.put(CatalogObject::Index(Index {
+                checked_with: 0,
+                filenode: 0,
+                tablespace: 0,
+                oid: idx_oid,
+                name: "t_a_idx".into(),
+                namespace: PUBLIC_NAMESPACE,
+                table,
+                owner: BOOTSTRAP_SUPERUSER,
+                method: IndexMethod::Btree,
+                user_am: 0,
+                keys: vec![IndexKey {
+                    column: Some(1),
+                    expr: None,
+                    name: "a".into(),
+                    type_id: TypeId::INT4,
+                    collation: 0,
+                    expr_collation: 0,
+                    opclass: 1978,
+                    descending: false,
+                    nulls_first: false,
+                    stat_target: None,
+                    opclass_options: Vec::new(),
+                    entry_collation: 0,
+                }],
+                n_key_columns: 1,
+                unique: false,
+                nulls_not_distinct: false,
+                primary: false,
+                exclusion: false,
+                immediate: true,
+                clustered: false,
+                valid: true,
+                state: Default::default(),
+                replident: false,
+                predicate: None,
+                constraint: None,
+                options: Vec::new(),
+                persistence: Persistence::Permanent,
+                parent: 0,
+                citext_by_ctype: true,
+                keys_by_opclass: true,
+            }))?;
+            t.create_sequence(&sspec)?;
+            Ok(())
+        })?;
+        let idx_err = with_binder(&env, "comment on column t_a_idx.a is 'x'", bind_comment)
+            .err()
+            .expect("index column comment must fail");
+        assert_eq!(idx_err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
+        assert_eq!(idx_err.message, "cannot set comment on relation \"t_a_idx\"");
+        assert_eq!(idx_err.detail.as_deref(), Some("This operation is not supported for indexes."));
+
+        let seq_err = with_binder(&env, "comment on column s.last_value is 'x'", bind_comment)
+            .err()
+            .expect("sequence column comment must fail");
+        assert_eq!(seq_err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
+        assert_eq!(seq_err.message, "cannot set comment on relation \"s\"");
+        assert_eq!(seq_err.detail.as_deref(), Some("This operation is not supported for sequences."));
+
+        let seq_missing = with_binder(&env, "comment on column s.nope is 'x'", bind_comment)
+            .err()
+            .expect("missing sequence column must fail");
+        assert_eq!(seq_missing.sqlstate, SqlState::UNDEFINED_COLUMN);
+        assert_eq!(seq_missing.message, "column \"nope\" of relation \"s\" does not exist");
         Ok(())
     }
 
