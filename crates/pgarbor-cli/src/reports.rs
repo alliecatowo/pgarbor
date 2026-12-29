@@ -311,6 +311,26 @@ pub struct ScriptErrorJson {
     pub context: Option<String>,
 }
 
+/// Ring-buffer metadata for `PGAWAL02` micro-WAL sidecars surfaced in `doctor --json`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct WalRingMetaJson {
+    pub wal_format: String,
+    pub wal_epoch: u64,
+    pub ring_capacity: u64,
+    pub head_offset: u64,
+}
+
+impl From<pgarbor_storage::wal::WalRingMeta> for WalRingMetaJson {
+    fn from(m: pgarbor_storage::wal::WalRingMeta) -> Self {
+        WalRingMetaJson {
+            wal_format: m.format.to_string(),
+            wal_epoch: m.wal_epoch,
+            ring_capacity: m.ring_capacity,
+            head_offset: m.head_offset,
+        }
+    }
+}
+
 /// One `doctor` check.
 // CONTRACT
 #[derive(Debug, Clone, Serialize)]
@@ -320,6 +340,8 @@ pub struct DoctorCheck {
     pub status: String,
     pub message: String,
     pub hint: Option<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub wal_ring: Option<WalRingMetaJson>,
 }
 
 /// `doctor --json`.

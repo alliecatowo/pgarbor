@@ -207,17 +207,42 @@ public final class PGArborClient: @unchecked Sendable {
         var entries: [String] = []
         var current = ""
         var inQuotes = false
+        var unclosedPrefix = ""
+        var unclosedTail = ""
         for ch in raw {
             if ch == "\"" {
-                inQuotes.toggle()
+                if inQuotes {
+                    inQuotes = false
+                    current = unclosedPrefix + unclosedTail
+                    unclosedPrefix = ""
+                    unclosedTail = ""
+                } else {
+                    inQuotes = true
+                    unclosedPrefix = current
+                    unclosedTail = ""
+                }
             } else if ch == ";" && !inQuotes {
                 entries.append(current.trimmingCharacters(in: .whitespaces))
                 current = ""
+            } else if inQuotes {
+                unclosedTail.append(ch)
             } else {
                 current.append(ch)
             }
         }
-        entries.append(current.trimmingCharacters(in: .whitespaces))
+        if inQuotes {
+            // Re-split an unclosed quoted tail on `;` so a stray quote cannot merge
+            // and corrupt all remaining PATH segments.
+            let parts = unclosedTail.split(separator: ";", omittingEmptySubsequences: false)
+            if let first = parts.first {
+                entries.append((unclosedPrefix + first).trimmingCharacters(in: .whitespaces))
+                for part in parts.dropFirst() {
+                    entries.append(part.trimmingCharacters(in: .whitespaces))
+                }
+            }
+        } else {
+            entries.append(current.trimmingCharacters(in: .whitespaces))
+        }
         return entries
     }
 

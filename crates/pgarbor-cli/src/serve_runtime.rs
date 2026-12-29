@@ -532,6 +532,10 @@ fn parse_mask_rule(raw: &str) -> CliResult<pgarbor::MaskRule> {
     }
 }
 
+fn has_control_byte(s: &str) -> bool {
+    s.bytes().any(|b| b <= 0x1F || b == 0x7F)
+}
+
 fn parse_mask_string_array(item: &toml_edit::Item, key: &str, idx: usize) -> CliResult<Vec<String>> {
     let arr = item
         .as_array()
@@ -547,6 +551,9 @@ fn parse_mask_string_array(item: &toml_edit::Item, key: &str, idx: usize) -> Cli
         if s != s.trim() {
             return Err(CliError::refused(format!("masking rule #{idx} key '{key}' entries must not have leading or trailing whitespace")));
         }
+        if has_control_byte(s) {
+            return Err(CliError::refused(format!("masking rule #{idx} key '{key}' entries must not contain NUL or control characters")));
+        }
         out.push(s.to_string());
     }
     Ok(out)
@@ -561,7 +568,7 @@ pub(crate) fn parse_masking_config_toml(text: &str) -> CliResult<pgarbor_wire::c
             return Err(CliError::refused(format!("unknown masking config top-level key '{k}'")));
         }
     }
-    let salt = match doc.get("salt") {
+    let mut salt = match doc.get("salt") {
         Some(item) => {
             let s = item
                 .as_str()
@@ -570,72 +577,85 @@ pub(crate) fn parse_masking_config_toml(text: &str) -> CliResult<pgarbor_wire::c
         }
         None => Vec::new(),
     };
-    let mut registry = pgarbor::MaskRegistry::new();
-    let mut seen_targets = std::collections::HashSet::new();
-    let mut needs_salt = false;
-    if let Some(rules_item) = doc.get("rules") {
-        let rules = rules_item
-            .as_array_of_tables()
-            .ok_or_else(|| CliError::refused("masking config key 'rules' must be an array of tables ([[rules]])"))?;
-        for (i, tbl) in rules.iter().enumerate() {
-            let idx = i + 1;
-            for (k, _) in tbl.iter() {
-                if !matches!(k, "schema" | "table" | "column" | "rule" | "exempt_roles" | "exempt_branches") {
-                    return Err(CliError::refused(format!("unknown masking rule #{idx} key '{k}'")));
+    let res = (|| -> CliResult<pgarbor::MaskRegistry> {
+        let mut registry = pgarbor::MaskRegistry::new();
+        let mut seen_targets = std::collections::HashSet::new();
+        let mut needs_salt = false;
+        if let Some(rules_item) = doc.get("rules") {
+            let rules = rules_item
+                .as_array_of_tables()
+                .ok_or_else(|| CliError::refused("masking config key 'rules' must be an array of tables ([[rules]])"))?;
+            for (i, tbl) in rules.iter().enumerate() {
+                let idx = i + 1;
+                for (k, _) in tbl.iter() {
+                    if !matches!(k, "schema" | "table" | "column" | "rule" | "exempt_roles" | "exempt_branches") {
+                        return Err(CliError::refused(format!("unknown masking rule #{idx} key '{k}'")));
+                    }
                 }
+                let validate_ident = |key: &str, s: &str| -> CliResult<String> {
+                    if s.trim().is_empty() {
+                        return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not be empty")));
+                    }
+                    if s != s.trim() {
+                        return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not have leading or trailing whitespace")));
+                    }
+                    if has_control_byte(s) {
+                        return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not contain NUL or control characters")));
+                    }
+                    Ok(s.to_string())
+                };
+                let req_nonempty = |key: &str| -> CliResult<String> {
+                    let s = tbl
+                        .get(key)
+                        .and_then(toml_edit::Item::as_str)
+                        .ok_or_else(|| CliError::refused(format!("masking rule #{idx} requires string key '{key}'")))?;
+                    if s.trim().is_empty() {
+                        return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not be empty")));
+                    }
+                    Ok(s.to_string())
+                };
+                let schema = match tbl.get("schema") {
+                    Some(item) => {
+                        let s = item
+                            .as_str()
+                            .ok_or_else(|| CliError::refused(format!("masking rule #{idx} key 'schema' must be a string")))?;
+                        validate_ident("schema", s)?
+                    }
+                    None => "public".to_string(),
+                };
+                let table = validate_ident("table", &req_nonempty("table")?)?;
+                let column = validate_ident("column", &req_nonempty("column")?)?;
+                if !seen_targets.insert((schema.clone(), table.clone(), column.clone())) {
+                    return Err(CliError::refused(format!(
+                        "duplicate masking rule #{idx} for '{schema}.{table}.{column}'"
+                    )));
+                }
+                let rule_str = req_nonempty("rule")?;
+                let rule = parse_mask_rule(&rule_str)?;
+                needs_salt |= rule.is_keyed();
+                let mut policy = pgarbor::MaskPolicy::new(schema, table, column, rule);
+                if let Some(item) = tbl.get("exempt_roles") {
+                    policy = policy.with_exempt_roles(parse_mask_string_array(item, "exempt_roles", idx)?);
+                }
+                if let Some(item) = tbl.get("exempt_branches") {
+                    policy = policy.with_exempt_branches(parse_mask_string_array(item, "exempt_branches", idx)?);
+                }
+                registry.register(policy);
             }
-            let validate_ident = |key: &str, s: &str| -> CliResult<String> {
-                if s.trim().is_empty() {
-                    return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not be empty")));
-                }
-                if s != s.trim() {
-                    return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not have leading or trailing whitespace")));
-                }
-                Ok(s.to_string())
-            };
-            let req_nonempty = |key: &str| -> CliResult<String> {
-                let s = tbl
-                    .get(key)
-                    .and_then(toml_edit::Item::as_str)
-                    .ok_or_else(|| CliError::refused(format!("masking rule #{idx} requires string key '{key}'")))?;
-                if s.trim().is_empty() {
-                    return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not be empty")));
-                }
-                Ok(s.to_string())
-            };
-            let schema = match tbl.get("schema") {
-                Some(item) => {
-                    let s = item
-                        .as_str()
-                        .ok_or_else(|| CliError::refused(format!("masking rule #{idx} key 'schema' must be a string")))?;
-                    validate_ident("schema", s)?
-                }
-                None => "public".to_string(),
-            };
-            let table = validate_ident("table", &req_nonempty("table")?)?;
-            let column = validate_ident("column", &req_nonempty("column")?)?;
-            if !seen_targets.insert((schema.clone(), table.clone(), column.clone())) {
-                return Err(CliError::refused(format!(
-                    "duplicate masking rule #{idx} for '{schema}.{table}.{column}'"
-                )));
-            }
-            let rule_str = req_nonempty("rule")?;
-            let rule = parse_mask_rule(&rule_str)?;
-            needs_salt |= rule.is_keyed();
-            let mut policy = pgarbor::MaskPolicy::new(schema, table, column, rule);
-            if let Some(item) = tbl.get("exempt_roles") {
-                policy = policy.with_exempt_roles(parse_mask_string_array(item, "exempt_roles", idx)?);
-            }
-            if let Some(item) = tbl.get("exempt_branches") {
-                policy = policy.with_exempt_branches(parse_mask_string_array(item, "exempt_branches", idx)?);
-            }
-            registry.register(policy);
         }
-    }
-    let salt_blank = std::str::from_utf8(&salt).is_ok_and(|s| s.trim().is_empty());
-    if needs_salt && salt_blank {
-        return Err(CliError::refused("masking config requires a non-empty, non-whitespace 'salt' when any keyed rule is configured"));
-    }
+        let salt_blank = std::str::from_utf8(&salt).is_ok_and(|s| s.trim().is_empty());
+        if needs_salt && salt_blank {
+            return Err(CliError::refused("masking config requires a non-empty, non-whitespace 'salt' when any keyed rule is configured"));
+        }
+        Ok(registry)
+    })();
+    let registry = match res {
+        Ok(r) => r,
+        Err(e) => {
+            crate::open::zeroize_bytes(&mut salt);
+            return Err(e);
+        }
+    };
     Ok(pgarbor_wire::config::ServerMasking {
         registry: Arc::new(registry),
         salt,
@@ -656,9 +676,18 @@ pub(crate) fn load_masking_config_from(
         return Ok(None);
     };
     let bytes = read_regular_file_bounded(path, label, MAX_CONFIG_FILE_BYTES, false)?;
-    let text = String::from_utf8(bytes)
-        .map_err(|_| CliError::refused(format!("{label} must be valid UTF-8")))?;
-    parse_masking_config_toml(&text).map(Some)
+    let text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut raw = e.into_bytes();
+            crate::open::zeroize_bytes(&mut raw);
+            return Err(CliError::refused(format!("{label} must be valid UTF-8")));
+        }
+    };
+    let parsed = parse_masking_config_toml(&text);
+    let mut text_bytes = text.into_bytes();
+    crate::open::zeroize_bytes(&mut text_bytes);
+    parsed.map(Some)
 }
 
 pub(crate) fn load_masking_config(
@@ -1144,6 +1173,12 @@ mod tests {
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_roles = [\" admin\"]\n",
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_branches = [\"staging \"]\n",
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\n[[rules]]\nschema = \"public\"\ntable = \"u\"\ncolumn = \"c\"\nrule = \"redact\"\n",
+            // Wave 49: NUL and control characters rejected in masking identifiers and exemptions.
+            "[[rules]]\nschema = \"pub\\u0000lic\"\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\\nb\"\ncolumn = \"c\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\\u007fd\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_roles = [\"adm\\tin\"]\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_branches = [\"st\\u001faging\"]\n",
         ] {
             assert!(parse_masking_config_toml(bad).is_err(), "expected rejected: {bad}");
         }

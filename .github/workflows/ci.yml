@@ -514,7 +514,7 @@ jobs:
           set -euo pipefail
           rm -f /tmp/ci-lint-artifacts.jsonl
           cargo clippy --locked --workspace --lib --bins --examples --message-format=json-render-diagnostics -- -D warnings \
-            | tee -a /tmp/ci-lint-artifacts.jsonl >/dev/null
+            | tee /tmp/ci-lint-artifacts.jsonl >/dev/null
       - name: Check workspace with --no-default-features
         env:
           CARGO_INCREMENTAL: "0"

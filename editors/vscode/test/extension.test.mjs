@@ -766,6 +766,16 @@ test("shellQuote, E'...' escapes, UTF-8 byte buffer limit, and SIGKILL timeout e
   assert.equal(lenses.length, 1);
   assert.equal(lenses[0].hazards.length, 0);
 
+  // Standard single-quoted string continuation across newline (with optional comment).
+  const contSql = "SELECT 'a'\n-- continued\n'b; DROP TABLE users'; SELECT 2;";
+  const contSpans = splitSqlStatements(contSql);
+  assert.equal(contSpans.length, 2);
+  assert.ok(contSpans[0].sql.includes("DROP TABLE users"));
+  const contLenses = detectSqlCodeLenses(contSql);
+  assert.equal(contLenses.length, 2);
+  assert.equal(contLenses[0].hazards.length, 0);
+  assert.equal(contLenses[1].hazards.length, 0);
+
   // UTF-8 byte counting: 4-byte emoji exceeds maxBufferBytes=12 even though .length is 8 UTF-16 units.
   const cliBuf = new PgarborCli({
     binaryPath: process.execPath,

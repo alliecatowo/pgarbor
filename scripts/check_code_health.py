@@ -581,6 +581,59 @@ def _consume_control_flow_block(clean: str, scan: int, kw: str) -> int:
         return end
 
 
+def _kw_at(text: str, idx: int, kw: str) -> bool:
+    end = idx + len(kw)
+    return (
+        text[idx:end] == kw
+        and (end >= len(text) or not (text[end].isalnum() or text[end] == "_"))
+    )
+
+
+def _is_match_guard_if(clean: str, if_idx: int) -> bool:
+    """Return True when `if` at `if_idx` introduces a match-arm guard (reaches `=>` at depth 0)."""
+    n = len(clean)
+    p = if_idx + 2
+    paren = bracket = brace = 0
+    while p < n:
+        ch = clean[p]
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            if paren == 0 and bracket == 0 and brace == 0:
+                return False
+            paren -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            if paren == 0 and bracket == 0 and brace == 0:
+                return False
+            bracket -= 1
+        elif ch == "{":
+            if paren == 0 and bracket == 0 and brace == 0:
+                after = _consume_balanced_braces(clean, p)
+                after_ws = _skip_ws(clean, after)
+                if clean[after_ws:after_ws + 2] == "=>":
+                    return True
+                if clean[after_ws:after_ws + 2] in ("&&", "||", "==", "!=", "<=", ">="):
+                    p = after_ws + 2
+                    continue
+                if after_ws < n and clean[after_ws] in (".", "?", "+", "-", "*", "/", "<", ">", "&", "|", "^"):
+                    p = after_ws + 1
+                    continue
+                return False
+            brace += 1
+        elif ch == "}":
+            if paren == 0 and bracket == 0 and brace == 0:
+                return False
+            brace -= 1
+        elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+            return False
+        elif ch == "=" and p + 1 < n and clean[p + 1] == ">" and paren == 0 and bracket == 0 and brace == 0:
+            return True
+        p += 1
+    return False
+
+
 def _strip_cfg_test_blocks(
     text: str,
     *,
@@ -789,13 +842,10 @@ def _strip_cfg_test_blocks(
                         if is_match_arm or is_macro_brace:
                             tail = _skip_ws(clean, after_brace)
                             if is_macro_brace and tail < n and (
-                                clean[tail:tail + 2] == "=>"
-                                or clean[tail:tail + 2] == "&&"
-                                or clean[tail] in ("|", ".", "?")
-                                or (
-                                    clean[tail:tail + 2] == "if"
-                                    and (tail + 2 >= n or not (clean[tail + 2].isalnum() or clean[tail + 2] == "_"))
-                                )
+                                clean[tail:tail + 2] in ("=>", "&&", "==", "!=", "<=", ">=")
+                                or clean[tail] in ("|", ".", "?", "<", ">", "+", "-", "*", "/")
+                                or _kw_at(clean, tail, "as")
+                                or (_kw_at(clean, tail, "if") and _is_match_guard_if(clean, tail))
                             ):
                                 idx = after_brace
                                 continue
@@ -1538,6 +1588,45 @@ def _self_test() -> int:
     assert "after_method_macro();" in macro_stripped
     assert "prod_arm()" in macro_stripped
     assert macro_stripped.count("{") == macro_stripped.count("}"), macro_stripped
+
+    # Wave 49: statement-position `if` after braced macro must not be swallowed,
+    # while match-arm guards (including struct literals) and comparison/arith/`as` continuations are stripped.
+    macro_cont_rs = (
+        "fn run(cond: bool, v: i32) {\n"
+        "    #[cfg(test)]\n"
+        "    helper! { let _ = 1; }\n"
+        "    if cond { prod_if_after_macro(); }\n"
+        "    #[cfg(test)]\n"
+        "    helper2! { 1 }\n"
+        "    assert_prod();\n"
+        "    match v {\n"
+        "        #[cfg(test)]\n"
+        "        pat_s! { x } if x == Foo { a: 1 } => { test_struct_guard(); },\n"
+        "        _ => prod_match_arm(),\n"
+        "    }\n"
+        "    #[cfg(test)] calc_eq! { 1 } == 1;\n"
+        "    #[cfg(test)] calc_ne! { 1 } != 2;\n"
+        "    #[cfg(test)] calc_lt! { 1 } < 2;\n"
+        "    #[cfg(test)] calc_le! { 1 } <= 2;\n"
+        "    #[cfg(test)] calc_gt! { 1 } > 0;\n"
+        "    #[cfg(test)] calc_ge! { 1 } >= 0;\n"
+        "    #[cfg(test)] calc_add! { 1 } + 2;\n"
+        "    #[cfg(test)] calc_sub! { 1 } - 2;\n"
+        "    #[cfg(test)] calc_mul! { 1 } * 2;\n"
+        "    #[cfg(test)] calc_div! { 1 } / 2;\n"
+        "    #[cfg(test)] calc_as! { 1 } as usize;\n"
+        "    after_all_conts();\n"
+        "}\n"
+    )
+    mc_stripped = _strip_cfg_test_blocks(macro_cont_rs)
+    for gone in (
+        "let _ = 1", "test_struct_guard", "calc_eq", "calc_ne", "calc_lt", "calc_le",
+        "calc_gt", "calc_ge", "calc_add", "calc_sub", "calc_mul", "calc_div", "calc_as",
+    ):
+        assert gone not in mc_stripped, f"{gone!r} should be stripped"
+    for kept in ("prod_if_after_macro()", "assert_prod()", "prod_match_arm()", "after_all_conts()"):
+        assert kept in mc_stripped, f"{kept!r} should be preserved"
+    assert mc_stripped.count("{") == mc_stripped.count("}"), mc_stripped
 
     # Struct patterns inside `if let`, `else if let`, let-chains, `while let`, and `for`.
     struct_pat_rs = (

@@ -55,7 +55,7 @@ pub fn active_encryption_key() -> Option<EncryptionKey> {
     ACTIVE_ENCRYPTION_KEY.with(|cell| cell.borrow().clone())
 }
 
-fn zeroize_bytes(bytes: &mut [u8]) {
+pub(crate) fn zeroize_bytes(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
         // SAFETY: `b` is a valid, exclusively borrowed, aligned pointer to one `u8`.
         unsafe {
@@ -309,9 +309,19 @@ fn cli_open_error(path: &Path, err: PgError) -> CliError {
 /// Outcome of inspecting a `<path>.wal` micro-WAL sidecar against an open container.
 pub(crate) enum WalSidecarStatus {
     Absent,
-    Clean { wal_path: std::path::PathBuf },
-    PendingFrames { wal_path: std::path::PathBuf, frames: usize, valid_bytes: u64, file_bytes: u64 },
-    TruncatedTail { wal_path: std::path::PathBuf, reason: String },
+    Clean { wal_path: std::path::PathBuf, ring_meta: Option<pgarbor_storage::wal::WalRingMeta> },
+    PendingFrames {
+        wal_path: std::path::PathBuf,
+        frames: usize,
+        valid_bytes: u64,
+        file_bytes: u64,
+        ring_meta: Option<pgarbor_storage::wal::WalRingMeta>,
+    },
+    TruncatedTail {
+        wal_path: std::path::PathBuf,
+        reason: String,
+        ring_meta: Option<pgarbor_storage::wal::WalRingMeta>,
+    },
     Error { wal_path: std::path::PathBuf, message: String },
 }
 
@@ -378,12 +388,14 @@ pub(crate) fn inspect_wal_sidecar(path: &Path, container: &Container) -> WalSide
             frames: report.frames.len(),
             valid_bytes: report.valid_bytes,
             file_bytes: report.file_bytes,
+            ring_meta: report.ring_meta,
         },
         Ok(report) if report.truncated_tail => WalSidecarStatus::TruncatedTail {
             wal_path,
             reason: report.stop_reason.unwrap_or_else(|| "truncated or corrupt tail".to_string()),
+            ring_meta: report.ring_meta,
         },
-        Ok(_) => WalSidecarStatus::Clean { wal_path },
+        Ok(report) => WalSidecarStatus::Clean { wal_path, ring_meta: report.ring_meta },
     }
 }
 
@@ -397,7 +409,7 @@ pub(crate) fn ensure_no_pending_wal(path: &Path, container: &Container, action: 
             wal_path.display()
         ))
         .with_hint("open the database writable to replay and checkpoint pending micro-WAL frames before retrying")),
-        WalSidecarStatus::TruncatedTail { wal_path, reason } => Err(CliError::refused(format!(
+        WalSidecarStatus::TruncatedTail { wal_path, reason, .. } => Err(CliError::refused(format!(
             "cannot {action} \"{}\": micro-WAL \"{}\" has truncated/corrupt tail ({reason})",
             path.display(),
             wal_path.display()
