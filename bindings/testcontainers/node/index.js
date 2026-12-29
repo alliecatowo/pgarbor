@@ -9,6 +9,7 @@ const DEFAULT_PGDATA = '/var/lib/postgresql/data';
 let ephemeralSeq = 0;
 
 function nextEphemeralName(prefix = 'ephemeral') {
+  validateBranchName(prefix);
   ephemeralSeq += 1;
   return `${prefix}-${process.pid}-${Date.now()}-${ephemeralSeq}`;
 }
@@ -21,6 +22,25 @@ function validateBranchName(name) {
     const code = name.charCodeAt(i);
     if (code < 0x20 || code === 0x7f) {
       throw new Error(`Branch name contains control characters: ${JSON.stringify(name)}`);
+    }
+  }
+}
+
+function validateDbName(name) {
+  if (
+    typeof name !== 'string' ||
+    name.length === 0 ||
+    name.startsWith('-') ||
+    name.includes('..') ||
+    name.includes('/') ||
+    name.includes('\\')
+  ) {
+    throw new Error(`Invalid dbname: ${JSON.stringify(name)}`);
+  }
+  for (let i = 0; i < name.length; i += 1) {
+    const code = name.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      throw new Error(`Invalid dbname: ${JSON.stringify(name)}`);
     }
   }
 }
@@ -76,7 +96,8 @@ class PGArborContainer {
     this.port = options.port ?? 5432;
     this.username = options.username || 'postgres';
     this.password = options.password ?? null;
-    this.dbname = options.dbname || 'postgres';
+    this.dbname = options.dbname ?? 'postgres';
+    validateDbName(this.dbname);
     this.branch = options.branch || 'main';
     validateBranchName(this.branch);
     this.autoBranch = options.autoBranch ?? true;

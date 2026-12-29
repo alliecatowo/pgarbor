@@ -28,6 +28,7 @@ _EPHEMERAL_SEQ = 0
 
 def _next_ephemeral_name(prefix: str) -> str:
     global _EPHEMERAL_SEQ
+    _validate_branch_name(prefix)
     with _EPHEMERAL_LOCK:
         _EPHEMERAL_SEQ += 1
         seq = _EPHEMERAL_SEQ
@@ -37,6 +38,18 @@ def _next_ephemeral_name(prefix: str) -> str:
 def _validate_branch_name(name: str) -> None:
     if not name or name.startswith("-") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
         raise ValueError(f"invalid branch name: {name!r}")
+
+
+def _validate_dbname(name: str) -> None:
+    if (
+        not name
+        or name.startswith("-")
+        or ".." in name
+        or "/" in name
+        or "\\" in name
+        or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name)
+    ):
+        raise ValueError(f"invalid dbname: {name!r}")
 
 
 def _parse_docker_port(output: str) -> int:
@@ -107,6 +120,7 @@ class PGArborContainer:
         probe_tcp=_default_probe_tcp,
     ) -> None:
         _validate_branch_name(branch)
+        _validate_dbname(dbname)
         self.image = image
         self.port = port
         self.username = username

@@ -39,7 +39,7 @@ module PGArbor
     without_hash, hash = base_url.split('#', 2)
     without_query, query = without_hash.split('?', 2)
     scheme_idx = without_query.index('://')
-    raise ArgumentError, "invalid PostgreSQL URL: #{base_url.inspect}" unless scheme_idx
+    raise ArgumentError, "invalid PostgreSQL URL: missing scheme separator '://'" unless scheme_idx
 
     rest = without_query[(scheme_idx + 3)..-1]
     slash_idx = rest.index('/')
@@ -51,7 +51,7 @@ module PGArbor
       raw_db = ''
     end
 
-    decoded_db = raw_db.empty? ? 'postgres' : URI.decode_www_form_component(raw_db)
+    decoded_db = raw_db.empty? ? 'postgres' : URI.decode_www_form_component(raw_db.gsub('+', '%2B'))
     at_idx = decoded_db.rindex('@')
     base_db = at_idx ? decoded_db[0, at_idx] : decoded_db
     base_db = 'postgres' if base_db.empty?
@@ -144,10 +144,13 @@ module PGArbor
     private
 
     def cli_path
-      @file.start_with?('/') ? @file : "./#{@file}"
+      return @file if @file.start_with?('/', '\\') || @file.match?(/\A[A-Za-z]:[\\\/]/)
+
+      "./#{@file}"
     end
 
     def next_ephemeral_name(prefix)
+      PGArbor.validate_branch_name!(prefix)
       seq = @seq_mutex.synchronize do
         @seq += 1
         @seq

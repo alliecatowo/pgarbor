@@ -100,5 +100,9 @@ test('invalid branch names and readiness timeouts fail cleanly', async () => {
   await okPg.start();
   await assert.rejects(okPg.createBranch('-bad'), /Invalid branch name/);
   await assert.rejects(okPg.deleteBranch(''), /Invalid branch name/);
+  await assert.rejects(okPg.withEphemeralBranch(async () => {}, { prefix: '-bad' }), /Invalid branch name/);
+  for (const bad of ['', '-bad', '..', 'a/../b', 'a/b', 'a\\b', 'bad\x00name']) {
+    assert.throws(() => new PGArborContainer({ dbname: bad }), /Invalid dbname/);
+  }
   await okPg.stop();
 });

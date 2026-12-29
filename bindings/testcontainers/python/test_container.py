@@ -91,6 +91,18 @@ class TestPGArborContainer(unittest.TestCase):
                 pg.create_branch("-bad")
             with self.assertRaises(ValueError):
                 pg.delete_branch("")
+            with self.assertRaises(ValueError):
+                with pg.with_ephemeral_branch(prefix="-bad"):
+                    pass
+            with self.assertRaises(ValueError):
+                with pg.with_ephemeral_branch(prefix=""):
+                    pass
+
+    def test_invalid_dbname_rejected(self) -> None:
+        for bad in ("", "-bad", "..", "a/../b", "a/b", r"a\b", "bad\x00name"):
+            with self.subTest(dbname=bad):
+                with self.assertRaises(ValueError):
+                    PGArborContainer(dbname=bad, runner=FakeDocker(), probe_tcp=lambda *_: True)
 
     def test_readiness_timeout_stops_container(self) -> None:
         docker = FakeDocker()

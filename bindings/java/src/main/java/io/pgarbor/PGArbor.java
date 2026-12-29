@@ -116,7 +116,8 @@ public final class PGArbor {
      */
     public <T> T withEphemeralBranch(String prefix, ThrowingFunction<PGArbor, T> action) throws Exception {
         Objects.requireNonNull(action, "action must not be null");
-        String safePrefix = (prefix == null || prefix.isBlank()) ? "ephemeral" : prefix;
+        String safePrefix = (prefix == null) ? "ephemeral" : prefix;
+        validateBranchName(safePrefix);
         String name = safePrefix + "-" + ProcessHandle.current().pid() + "-" + EPHEMERAL_SEQ.incrementAndGet();
         PGArbor scratch = fork(name);
         try {
@@ -149,13 +150,13 @@ public final class PGArbor {
         }
         int schemeIdx = withoutQuery.indexOf("://");
         if (schemeIdx < 0) {
-            throw new IllegalArgumentException("invalid PostgreSQL URL: " + baseUrl);
+            throw new IllegalArgumentException("invalid PostgreSQL URL: missing scheme separator '://'");
         }
         String rest = withoutQuery.substring(schemeIdx + 3);
         int slashIdx = rest.indexOf('/');
         String authority = slashIdx >= 0 ? withoutQuery.substring(0, schemeIdx + 3 + slashIdx) : withoutQuery;
         String rawDb = slashIdx >= 0 ? rest.substring(slashIdx + 1) : "";
-        String decodedDb = rawDb.isEmpty() ? "postgres" : java.net.URLDecoder.decode(rawDb, StandardCharsets.UTF_8);
+        String decodedDb = rawDb.isEmpty() ? "postgres" : java.net.URLDecoder.decode(rawDb.replace("+", "%2B"), StandardCharsets.UTF_8);
         int atIdx = decodedDb.lastIndexOf('@');
         String baseDb = atIdx >= 0 ? decodedDb.substring(0, atIdx) : decodedDb;
         if (baseDb.isEmpty()) {

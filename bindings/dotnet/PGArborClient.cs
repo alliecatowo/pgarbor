@@ -114,6 +114,7 @@ public sealed class PGArborClient
         CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(action);
+        ValidateBranchName(prefix);
         var seq = Interlocked.Increment(ref _ephemeralSeq);
         var name = $"{prefix}-{Environment.ProcessId}-{seq}";
         var scratch = await ForkAsync(name, ct).ConfigureAwait(false);
@@ -149,7 +150,7 @@ public sealed class PGArborClient
         var schemeIdx = withoutQuery.IndexOf("://", StringComparison.Ordinal);
         if (schemeIdx < 0)
         {
-            throw new ArgumentException($"Invalid PostgreSQL URL: {baseUrl}", nameof(baseUrl));
+            throw new ArgumentException("Invalid PostgreSQL URL: missing scheme separator '://'.", nameof(baseUrl));
         }
         var rest = withoutQuery[(schemeIdx + 3)..];
         var slashIdx = rest.IndexOf('/');

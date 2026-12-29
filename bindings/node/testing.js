@@ -2,6 +2,18 @@
 // Framework-agnostic test helpers for node:test, Vitest, and Jest.
 const pgarbor = require('./index');
 
+function validatePrefix(prefix) {
+  if (typeof prefix !== 'string' || prefix.length === 0 || prefix.startsWith('-')) {
+    throw new TypeError(`invalid branch prefix: ${JSON.stringify(prefix)}`);
+  }
+  for (let i = 0; i < prefix.length; i += 1) {
+    const code = prefix.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      throw new TypeError('branch prefix contains control characters');
+    }
+  }
+}
+
 function isConnection(target) {
   return Boolean(target && typeof target === 'object' && typeof target.withEphemeralBranch === 'function');
 }
@@ -11,6 +23,7 @@ function isConnection(target) {
  * Accepts either an open Connection or a database file path.
  */
 function withBranchTest(dbOrPath, fn, opts = {}) {
+  if (opts.prefix !== undefined) validatePrefix(opts.prefix);
   if (isConnection(dbOrPath)) {
     return dbOrPath.withEphemeralBranch(fn, opts);
   }
@@ -43,6 +56,7 @@ function withBranchTest(dbOrPath, fn, opts = {}) {
  */
 function createBranchHarness(fileOrConn, opts = {}) {
   const { from = 'main', prefix = 'ephemeral', keep = false, memory = false } = opts;
+  validatePrefix(prefix);
   let parent = null;
   let ownsParent = false;
   let active = null;
