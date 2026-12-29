@@ -51,6 +51,7 @@ try {
     };
     const page = await ctx.newPage();
     page.setDefaultTimeout(10000);
+    page.setDefaultNavigationTimeout(30000);
     page.on("dialog", (d) => d.accept());
     const click = async (name) => {
       await page.getByRole("button", { name, exact: true }).click();
@@ -295,11 +296,9 @@ try {
     await a.page.keyboard.press("Escape");
     await a.click("Organizations & teams");
     await a.page.getByText("People & access (1)", { exact: true }).click();
-    const person = a.page
-      .locator("section")
-      .filter({
-        has: a.page.getByRole("button", { name: "Remove from all teams" }),
-      });
+    const person = a.page.locator("section").filter({
+      has: a.page.getByRole("button", { name: "Remove from all teams" }),
+    });
     await expect(person).toContainText(b.username);
     await expect(person).toContainText("Invitation pending");
     await expect(person).toContainText("Review · checkout");
@@ -320,6 +319,27 @@ try {
     await a.page.getByLabel("Confirm sharing password").fill(password);
     await a.click("Grant editor access");
     await expect(a.page.getByText("Revoke editing")).toBeVisible();
+    await a.page.keyboard.press("Escape");
+    await a.click("Cloud SQL");
+    const manage = async (action) => {
+      await a.click("Branch protection");
+      await a.page.getByLabel("Confirm owner password").fill(password);
+      await a.click(action);
+      await expect(a.page.getByLabel("Confirm owner password")).toHaveCount(0);
+    };
+    await manage("Protect branch");
+    await expect(a.page.getByText("Owner-only saves · main")).toBeVisible();
+    await expect(
+      a.page.getByRole("button", { name: "Run & save" }),
+    ).toBeEnabled();
+    expect(
+      (
+        await b.api.post("/api/free/branch-protection", {
+          headers: { ...a.headers, "x-revision": String(revision) },
+          data: { action: "protect", branch: "review", password },
+        })
+      ).status(),
+    ).toBe(409);
     await b.click("Refresh teams");
     const { editor, recipient } = (await b.list()).members[0];
     expect(editor).toBeTruthy();
@@ -334,7 +354,29 @@ try {
     ).toBe(404);
     await b.page.getByRole("button", { name: "Open shared Cloud SQL" }).click();
     await expect(b.page.getByText(/Team editor · Orchard Labs/)).toBeVisible();
+    await expect(b.page.getByText("Owner-only saves · main")).toBeVisible();
+    const button = (name) => b.page.getByRole("button", { name, exact: true });
+    await expect(button("Run & save")).toBeDisabled();
+    await expect(button("New snapshot")).toBeDisabled();
+    await expect(button("New branch")).toBeEnabled();
+    await expect(button("Branch protection")).toHaveCount(0);
+    expect(
+      (
+        await b.api.post("/api/free/teams/query", {
+          headers: { ...b.headers, "x-revision": String(revision) },
+          data: {
+            editor,
+            branch: "main",
+            sql: "DELETE FROM cloud_test",
+            save: true,
+          },
+        })
+      ).status(),
+    ).toBe(423);
     await b.page.getByLabel("Cloud branch").selectOption("review");
+    await expect(button("Run & save")).toBeEnabled();
+    await manage("Remove protection");
+    await expect(a.page.getByText("Owner-only saves · main")).toHaveCount(0);
     await b.page.locator(".cm-content").click();
     await b.page.keyboard.press("ControlOrMeta+a");
     const write = "UPDATE cloud_test SET id=id+1; SELECT * FROM cloud_test";
@@ -350,7 +392,7 @@ try {
     const activity = await (
       await a.api.get("/api/free/activity", { headers: a.headers })
     ).json();
-    expect(activity.used).toBe(0);
+    expect(activity.used).toBe(1); // Only the owner opening Cloud SQL
     expect(
       activity.events.filter(
         (e) =>

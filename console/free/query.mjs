@@ -156,12 +156,36 @@ export async function cloudQuery(
     keys.push(source.approvedHead);
   }
   const target = preview ? "live_preview" : "workspace";
+  // Fork and restore write a new destination, not the protected source.
+  const destination =
+    change && change.kind !== "snapshot" ? change.name : input.branch;
+  const delegatedSave = !preview && input.save && (editor || client);
+  const policy =
+    !preview && (source === "console" || delegatedSave)
+      ? ",(SELECT json_group_array(json_object('branch',branch,'id',id)) FROM branch_protection WHERE owner=workspace.owner) AS rules"
+      : "";
   const row = await env.DB.prepare(
-    "SELECT image,date('now') today FROM " + target + " WHERE " + match,
+    "SELECT image,date('now') today" +
+      policy +
+      " FROM " +
+      target +
+      " WHERE " +
+      match,
   )
     .bind(...keys)
     .first();
   if (!row) return reject(409);
+  const protections = row.rules ? JSON.parse(row.rules) : [];
+  // Repeat the policy check in the admission batch and in the actual write.
+  const guard = delegatedSave
+    ? " AND NOT EXISTS(SELECT 1 FROM branch_protection WHERE owner=? AND branch=?)"
+    : "";
+  if (delegatedSave) {
+    if (protections.some((rule) => rule.branch === destination))
+      return reject(editor ? 423 : 403);
+    match += guard;
+    keys.push(owner, destination);
+  }
   const operation =
     change?.kind ?? (input.save ? "save" : input.sql || files ? "run" : "open");
   // Use one UTC date and revision for both statements even across midnight.
@@ -194,7 +218,7 @@ export async function cloudQuery(
           ? env.DB.prepare(
               `INSERT INTO cloud_activity(owner,operation,source,editor,team,branch)
       SELECT w.owner,?,'console',e.actor,e.team,? FROM workspace w JOIN active_editor e ON w.owner=e.owner
-      WHERE w.owner=? AND w.revision=? AND e.id=? AND e.recipient=?
+      WHERE w.owner=? AND w.revision=? AND e.id=? AND e.recipient=? ${guard}
       AND NOT EXISTS(SELECT 1 FROM query_budget b WHERE b.owner=e.recipient AND (b.day>? OR (b.day=? AND b.used>=120)))
       RETURNING id`,
             ).bind(operation, input.branch, ...keys, day, day)
@@ -237,6 +261,15 @@ export async function cloudQuery(
   const event = events.results[0],
     budget = budgets.results[0];
   if (!event || !budget) {
+    if (
+      delegatedSave &&
+      (await env.DB.prepare(
+        "SELECT 1 FROM branch_protection WHERE owner=? AND branch=?",
+      )
+        .bind(owner, destination)
+        .first())
+    )
+      return reject(editor ? 423 : 403);
     if (
       review &&
       !(await env.DB.prepare("SELECT 1 FROM live_preview WHERE " + match)
@@ -412,6 +445,14 @@ export async function cloudQuery(
   return Response.json({
     revision,
     remaining,
+    protections:
+      !preview && source === "console" && result.branches
+        ? editor
+          ? protections
+              .filter((rule) => result.branches?.includes(rule.branch))
+              .map(({ branch }) => ({ branch }))
+          : protections
+        : undefined,
     branches: result.branches,
     directory: result.directory,
     catalog: source === "console" ? result.catalog : undefined,

@@ -283,7 +283,8 @@ export function CloudTeams({
           {!!editors && (
             <p>
               {editors} team {editors === 1 ? "editor has" : "editors have"}{" "}
-              access to all branches and future saves.
+              read access to all branches and future saves. Editors can save to
+              unprotected branches.
             </p>
           )}
           {!!protectedSave && (
@@ -603,7 +604,7 @@ export function CloudTeams({
                                         !confirm(
                                           "Let " +
                                             m.recipient +
-                                            " edit every branch of " +
+                                            " edit unprotected branches of " +
                                             project.name +
                                             " and read future saves for 24 hours?",
                                         )

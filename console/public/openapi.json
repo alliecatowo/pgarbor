@@ -41,7 +41,7 @@
           "400": { "description": "Invalid fields or missing save revision" },
           "401": { "description": "Invalid, expired or revoked credential" },
           "403": {
-            "description": "Disallowed request, branch outside grant scope or insufficient save privileges"
+            "description": "Disallowed request, branch outside grant scope, owner-only branch saves or insufficient save privileges"
           },
           "409": {
             "description": "Project or access changed. Reconcile before retrying."

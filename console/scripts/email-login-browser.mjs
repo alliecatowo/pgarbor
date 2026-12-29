@@ -90,6 +90,7 @@ try {
     ["cloud-recovery-check.mjs", "--history"],
     ["cloud-recovery-check.mjs", "--app"],
     ["cloud-teams-check.mjs", "--reviews"],
+    ["cloud-teams-check.mjs", "--editing"],
     ["cloud-metrics-check.mjs"],
     ["cloud-onboarding.mjs"],
   ]) {
