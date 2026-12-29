@@ -1,4 +1,11 @@
 import "./catalog.mjs";
+import { unified } from "unified";
+import parse from "remark-parse";
+import gfm from "remark-gfm";
+import rehype from "remark-rehype";
+import slugify from "rehype-slug";
+import { toString } from "hast-util-to-string";
+import highlight from "highlight.js";
 import { randomUUID } from "node:crypto";
 import {
   copyFileSync,
@@ -31,6 +38,58 @@ for (const file of ["engine.js", "festival.js"])
 for (const f of ["pgarbor_wasm.js", "pgarbor_wasm_bg.wasm"])
   publishCopy("../demo/web/pkg/" + f, "public/runtime/demo/pkg/" + f);
 
+// Use the same Markdown pipeline as the Next guide renderer. Only the
+// highlighter's escaped output is passed to the code block as HTML.
+const markdown = unified().use(parse).use(gfm).use(rehype).use(slugify);
+highlight.registerLanguage("pgshell", (hljs) => {
+  const shell = hljs.getLanguage("bash").rawDefinition();
+  shell.keywords.built_in.push(
+    "pgarbor",
+    "mise",
+    "cargo",
+    "pnpm",
+    "uv",
+    "gh",
+    "docker",
+    "npm",
+    "npx",
+  );
+  shell.contains.unshift({
+    scope: "attr",
+    match: /(?<!\S)--?[A-Za-z][A-Za-z0-9_-]*/,
+  });
+  return shell;
+});
+function annotate(body) {
+  const headings = [],
+    snippets = [];
+  function visit(node) {
+    if (node.type === "element" && /^h[2-6]$/.test(node.tagName))
+      headings.push({
+        id: node.properties.id,
+        title: toString(node),
+        level: Number(node.tagName[1]),
+      });
+    if (node.tagName === "pre") {
+      const code = node.children[0];
+      const lang =
+        code.properties?.className
+          ?.find((c) => c.startsWith("language-"))
+          ?.slice(9) || "text";
+      const language = ["sh", "bash"].includes(lang) ? "pgshell" : lang;
+      if (!highlight.getLanguage(language))
+        throw Error("Unrecognized documentation language " + lang);
+      snippets.push({
+        offset: node.position.start.offset,
+        lang,
+        html: highlight.highlight(toString(code).trimEnd(), { language }).value,
+      });
+    }
+    node.children?.forEach(visit);
+  }
+  visit(markdown.runSync(markdown.parse(body)));
+  return { headings, snippets };
+}
 const docs = readdirSync("../site/content/docs")
   .filter((f) => f.endsWith(".md"))
   .map((f) => {
@@ -45,6 +104,7 @@ const docs = readdirSync("../site/content/docs")
       slug,
       path: slug ? "/docs/" + slug + "/" : "/docs/",
       body: body.trim(),
+      ...annotate(body.trim()),
     };
   })
   .sort((a, b) => a.order - b.order);

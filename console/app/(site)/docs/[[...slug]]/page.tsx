@@ -6,8 +6,33 @@ import slugify from "rehype-slug";
 import docs from "@/docs.json";
 import { Frame, repo } from "../../frame";
 import { sqlPath } from "@/lib/sql-link";
+import Navigation from "../navigation";
+import "../guides.css";
 import { Snippet } from "../../interactions";
 
+const sections = [
+  ["Get started", ["", "quickstart", "playground"]],
+  ["Development", ["dashboard", "branching", "agents"]],
+  ["Cloud & teams", ["platform", "cloud-sdks", "team-sql"]],
+] as const;
+const groups = [
+  ...sections,
+  [
+    "Reference",
+    docs
+      .map((d) => d.slug)
+      .filter(
+        (slug) => !sections.some(([, keys]) => keys.some((k) => k === slug)),
+      ),
+  ] as const,
+].map(([name, keys]) => ({
+  name,
+  pages: keys.map((key) => {
+    const { title, slug, path, headings } = docs.find((d) => d.slug === key)!;
+    return { title, slug, path, headings };
+  }),
+}));
+const pages = groups.flatMap((g) => g.pages);
 type Props = { params: Promise<{ slug?: string[] }> };
 async function guide({ params }: Props) {
   const slug = (await params).slug?.join("/") ?? "";
@@ -19,26 +44,16 @@ export async function generateMetadata(props: Props) {
 }
 export default async function Guide(props: Props) {
   const doc = await guide(props);
-  const index = docs.indexOf(doc);
+  const index = pages.findIndex((p) => p.slug === doc.slug);
   return (
     <Frame>
-      <div className="bound guides">
-        <div className="toc">
-          <p className="kicker">Documentation</p>
-          <div>
-            {docs.map((d) => (
-              <Link
-                key={d.path}
-                href={d.path}
-                aria-current={d === doc ? "page" : undefined}
-              >
-                {d.title}
-              </Link>
-            ))}
-          </div>
-        </div>
+      <div className="guides" id="guide-top">
+        <Navigation key={doc.slug} groups={groups} slug={doc.slug} />
         <article className="prose">
-          <p className="kicker">PGArbor / Guides</p>
+          <div className="guide-crumb">
+            <Link href="/docs/">Docs</Link> /{" "}
+            {groups.find((g) => g.pages.some((p) => p.slug === doc.slug))?.name}
+          </div>
           <h1>{doc.title}</h1>
           <Markdown
             remarkPlugins={[gfm]}
@@ -50,6 +65,9 @@ export default async function Guide(props: Props) {
                   code?.type === "element" ? code.children[0] : code;
                 const text =
                   child?.type === "text" ? child.value.trimEnd() : "";
+                const snippet = doc.snippets.find(
+                  (s) => s.offset === node?.position?.start.offset,
+                );
                 const festival =
                   doc.slug === "playground" &&
                   code?.type === "element" &&
@@ -58,6 +76,8 @@ export default async function Guide(props: Props) {
                 return (
                   <Snippet
                     text={text}
+                    language={snippet?.lang}
+                    highlighted={snippet?.html}
                     demo={festival ? sqlPath(text) : undefined}
                   />
                 );
@@ -74,7 +94,7 @@ export default async function Guide(props: Props) {
             {doc.body}
           </Markdown>
           <div className="turn">
-            {[docs[index - 1], docs[index + 1]].map((d, i) =>
+            {[pages[index - 1], pages[index + 1]].map((d, i) =>
               d ? (
                 <Link key={d.path} href={d.path}>
                   {i ? "Next · " : "← "}

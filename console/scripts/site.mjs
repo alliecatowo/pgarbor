@@ -31,6 +31,55 @@ try {
           .some(({ name }) => name.includes(".wasm")),
       ),
     ).toBe(false);
+    await page.getByRole("button", { name: "Product", exact: true }).click();
+    await page.getByRole("menuitem", { name: "What is PGArbor?" }).click();
+    await expect(page.locator(".price-model")).toContainText("$81,550");
+    await page.getByRole("slider").press("ArrowRight");
+    await expect(page.locator(".price-model")).toContainText("$83,325");
+    await layout();
+    await page.getByRole("link", { name: "Check the math in SQL" }).click();
+    await expect(page.getByRole("dialog").locator("pre")).toContainText(
+      "price + 6",
+    );
+    await page
+      .getByRole("button", { name: "Load into editor" })
+      .click({ timeout: 60000 });
+    await page.getByRole("button", { name: "Run SQL" }).click();
+    await expect(page.locator(".results td").first()).toHaveText("83325", {
+      timeout: 15000,
+    });
+    for (const path of [
+      "features",
+      "use-cases",
+      "integrations",
+      "trust",
+      "support",
+      "changelog",
+    ]) {
+      const response = await page.goto("/" + path);
+      expect(response.status(), path).toBe(200);
+      await layout();
+      for (const href of await page
+        .locator('main a[href^="/docs/"]')
+        .evaluateAll((nodes) => nodes.map((n) => n.getAttribute("href")))) {
+        const [url, anchor] = href.split("#");
+        const guide = docs.find((d) => d.path === url || d.path === url + "/");
+        expect(guide?.title, href).toBeTruthy();
+        if (anchor)
+          expect(
+            guide.headings.some((h) => h.id === anchor),
+            href,
+          ).toBe(true);
+      }
+      if (path === "integrations") {
+        await page
+          .getByRole("button", { name: "Monitoring", exact: true })
+          .click();
+        await expect(page.locator(".directory>a")).toHaveCount(5);
+        await expect(page.locator(".directory")).toContainText("Sentry");
+      }
+    }
+    await page.goto("/");
     await page.getByRole("link", { name: "Install locally" }).click();
     const packages = page.getByRole("navigation", { name: "Choose a package" });
     const picker = page.getByLabel("Verify your download");
@@ -120,10 +169,76 @@ try {
     await page.getByLabel("Search the guides").fill("Keycloak");
     await page.getByRole("dialog").getByRole("link").first().click();
     await expect(page.locator("article h1")).toBeVisible();
-    for (const { title, path } of docs) {
+    for (const { title, path, headings, snippets } of docs) {
       const response = await page.goto(path);
       expect(response.status(), path).toBe(200);
       await expect(page.locator("article h1")).toHaveText(title);
+      expect(
+        await page
+          .locator("article :is(h2,h3,h4,h5,h6)")
+          .evaluateAll((nodes) => nodes.map((n) => n.id)),
+        path,
+      ).toEqual(headings.map((h) => h.id));
+      await expect(
+        page.locator(".snippet pre code[class^=language-]"),
+      ).toHaveCount(snippets.length);
+      if (path === "/docs/platform/") {
+        await page
+          .locator("#connect-monitoring")
+          .evaluate((n) => n.scrollIntoView());
+        if (width < 1001)
+          await page.getByRole("button", { name: "On this page" }).click();
+        const outline = page.getByRole("navigation", { name: "On this page" });
+        await expect(outline.locator('[aria-current="location"]')).toHaveText(
+          "Connect monitoring",
+        );
+        await expect(
+          outline.locator('[aria-current="location"]'),
+        ).toBeInViewport();
+        if (width < 1001) await page.keyboard.press("Escape");
+      }
+      if (path === "/docs/quickstart/") {
+        await expect(page.locator("pre .hljs-built_in").first()).toHaveText(
+          "cargo",
+        );
+        const code = await page.locator("pre code").first().innerText();
+        await page.evaluate(() =>
+          Object.defineProperty(navigator, "clipboard", {
+            value: {
+              writeText: async (value) => {
+                window.copiedExample = value;
+              },
+            },
+          }),
+        );
+        await page.getByRole("button", { name: "Copy code" }).first().click();
+        await expect
+          .poll(() => page.evaluate(() => window.copiedExample))
+          .toBe(code);
+        const mobile = width < 1001;
+        if (mobile)
+          await page.getByRole("button", { name: "All docs" }).click();
+        const tree = page.getByRole("navigation", { name: "Documentation" });
+        await expect(tree.locator(".chapter-line a")).toHaveCount(docs.length);
+        if (mobile) await expect(tree).toBeInViewport({ ratio: 0.95 });
+        await tree.getByRole("button", { name: "Branching sections" }).click();
+        await expect(
+          tree.getByRole("link", { name: "Snapshots and reset" }),
+        ).toBeVisible();
+        if (mobile) {
+          await page.keyboard.press("Escape");
+          await page.getByRole("button", { name: "On this page" }).click();
+        }
+        const outline = page.getByRole("navigation", { name: "On this page" });
+        await outline.getByRole("link", { name: "Create a database" }).click();
+        await expect(page).toHaveURL(/#create-a-database$/);
+        await expect(page.locator("#create-a-database")).toBeInViewport();
+        if (!mobile)
+          await expect(outline.locator("[aria-current=location]")).toHaveText(
+            "Create a database",
+          );
+        else await expect(page.getByRole("dialog")).toHaveCount(0);
+      }
       await layout();
     }
     expect((await page.goto("/docs/missing-guide")).status()).toBe(404);
@@ -187,7 +302,7 @@ try {
     await page.close();
     console.log(
       width,
-      "home, install, search, all guides, 404, pricing and console passed",
+      "product pages, interactive pricing example, docs tree, scroll tracking, highlighted snippets, search, install and console passed",
     );
   }
 } finally {
