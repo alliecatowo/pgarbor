@@ -14,8 +14,8 @@
 //!   child; otherwise discard the buffer, `child.rescan(params)` and refill lazily. The buffer fills
 //!   incrementally as rows are pulled (a partially consumed Materialize that is rescanned must not
 //!   lose already buffered rows: finish filling from the child on the next pull).
-//! All of them call `ex.check_interrupts()` at least every 1024 rows pulled in a loop that can skip
-//! rows (Filter).
+//!   All of them call `ex.check_interrupts()` at least every 1024 rows pulled in a loop that can skip
+//!   rows (Filter).
 //!
 //! PG reference (read only, not copied): `src/backend/executor/nodeResult.c` (qual handling),
 //! `nodeAppend.c` (child switching and rescan), `nodeMaterial.c` (tuplestore replay and rescan).
@@ -302,11 +302,10 @@ impl RowSource for AppendOp {
     /// A child left behind stands after its last row, and one not reached yet before its first.
     fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         loop {
-            if let Some(child) = self.children.get_mut(self.idx) {
-                if let Some(row) = child.prev(ex)? {
+            if let Some(child) = self.children.get_mut(self.idx)
+                && let Some(row) = child.prev(ex)? {
                     return Ok(Some(row));
                 }
-            }
             if self.idx == 0 {
                 return Ok(None);
             }

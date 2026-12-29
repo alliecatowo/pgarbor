@@ -168,10 +168,7 @@ pub fn call_function(
     let r = interp.run_block_top(cx, &ast.block);
     let r = r.and_then(|_| interp.finish(cx, f, &arg_types));
     interp.close_local_cursors();
-    match r {
-        Ok(v) => Ok(v),
-        Err(e) => Err(e),
-    }
+    r
 }
 
 /// Run a DO block (`inline_code_block`). `nonatomic`: transaction control is allowed.

@@ -24,8 +24,8 @@
 //!    written (PG writes a new tuple version); skipping index maintenance is allowed.
 //! 4. [`apply_update`]: `constraints::enforce` -> `rowstore::write_row` (same rowid) ->
 //!    `index_maint::update_entries(.., modified_cols)` -> `after::queue_row_events`. Returns the new image.
-//! A target row matched by SEVERAL input rows is updated once (first match): the caller
-//! (`modify`) dedups by rowid before calling.
+//!    A target row matched by SEVERAL input rows is updated once (first match): the caller
+//!    (`modify`) dedups by rowid before calling.
 use std::borrow::Cow;
 
 use pgarbor_sql::ir::WcoKind;
@@ -194,11 +194,10 @@ pub fn update_one(
     let (mut lock, mut locked_header) =
         rowstore::lock_row_with_header(ex, td, rowid, mode, WaitPolicy::SkipLocked)
             .map_err(|e| rowstore::wait_context(ex, e, td, rowid, "updating"))?;
-    if matches!(lock, RowLock::NotAvailable | RowLock::Changed(_)) {
-        if let Some(read) = input.get(..n) {
+    if matches!(lock, RowLock::NotAvailable | RowLock::Changed(_))
+        && let Some(read) = input.get(..n) {
             first = Some(build_new_row(ex, td, target, spec, read, input)?);
         }
-    }
     if matches!(lock, RowLock::NotAvailable) {
         (lock, locked_header) = rowstore::lock_row_with_header(ex, td, rowid, mode, WaitPolicy::Block)
             .map_err(|e| rowstore::wait_context(ex, e, td, rowid, "updating"))?;

@@ -12,10 +12,10 @@
 //! 5. `cx.set_catalog_snapshot(res.snapshot)` (so later steps and statements see the change);
 //! 6. forwards `outcome.notices` to the client (`cx.notice`);
 //! 7. refuses a dropped table that has pending trigger events (55006);
-//! and returns the closure's value plus the [`DdlOutcome`]. The caller then performs the data-level
-//! `outcome.follow_ups` with `ddl_followup::run_followups`.
-//! On any error nothing is cleaned up here: the surrounding transaction discards the statement's
-//! writes (implicit txn) or becomes failed (explicit txn).
+//!    and returns the closure's value plus the [`DdlOutcome`]. The caller then performs the data-level
+//!    `outcome.follow_ups` with `ddl_followup::run_followups`.
+//!    On any error nothing is cleaned up here: the surrounding transaction discards the statement's
+//!    writes (implicit txn) or becomes failed (explicit txn).
 use pgarbor_catalog::row_versions::RowVersion;
 use pgarbor_catalog::{CatalogData, CatalogSnapshot, CatalogTxn, DdlOutcome, FollowUp, ObjectAddress};
 use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateCompositeSpec, CreateEnumSpec, CreateTableSpec};

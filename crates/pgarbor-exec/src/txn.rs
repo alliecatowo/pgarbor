@@ -64,6 +64,9 @@ pub type FreeSlots = (u64, Vec<Range<u64>>, Vec<(Range<u64>, u32)>);
 /// The transaction as the executor sees it (module docs). Object-safe; `KvWrite` is a supertrait so
 /// `&mut dyn ExecTxn` can be passed wherever `&mut dyn KvWrite` is expected (catalog code).
 // CONTRACT
+/// Callback for zero-allocation raw key/value range visitors.
+pub type RawVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<bool>;
+
 pub trait ExecTxn: KvWrite {
     /// The transaction, if other threads can read through it: what parallel workers need. `None` runs a parallel
     /// plan in the leader alone.
@@ -316,7 +319,7 @@ pub trait ExecTxn: KvWrite {
         &self,
         _start: &[u8],
         _end: &[u8],
-        _f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+        _f: RawVisitor<'_>,
     ) -> Result<bool> {
         Ok(false)
     }
@@ -331,7 +334,7 @@ pub trait ExecTxn: KvWrite {
         lower: std::ops::Bound<&[u8]>,
         upper: std::ops::Bound<&[u8]>,
         limit: usize,
-        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+        f: RawVisitor<'_>,
     ) -> Result<()> {
         if limit == 0 {
             return Ok(());

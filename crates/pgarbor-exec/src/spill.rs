@@ -125,12 +125,14 @@ impl std::fmt::Debug for SpillDiskUsage {
     }
 }
 
+type SpillLogSink = Rc<dyn Fn(&str)>;
+
 #[derive(Default)]
 struct SpillDiskInner {
     counters: Cell<DiskCounters>,
     limit_bytes: Cell<Option<u64>>,
     log_threshold_bytes: Cell<Option<u64>>,
-    log_sink: RefCell<Option<Rc<dyn Fn(&str)>>>,
+    log_sink: RefCell<Option<SpillLogSink>>,
     log_queue: RefCell<Vec<String>>,
     #[cfg(not(target_arch = "wasm32"))]
     arena: RefCell<Option<ArenaFile>>,

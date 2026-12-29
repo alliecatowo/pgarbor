@@ -413,10 +413,10 @@ pub fn bulk_build(
         let num_nodes = count.div_ceil(MAX_ENTRIES);
         let slices = (num_nodes as f64).sqrt().ceil() as usize;
         let slice_cap = slices.max(1) * MAX_ENTRIES;
-        entries.sort_unstable_by(|a, b| TotalF64(a.bounds.center().0).cmp(&TotalF64(b.bounds.center().0)));
+        entries.sort_unstable_by_key(|a| TotalF64(a.bounds.center().0));
         let mut next_level = Vec::with_capacity(num_nodes);
         for slice in entries.chunks_mut(slice_cap) {
-            slice.sort_unstable_by(|a, b| TotalF64(a.bounds.center().1).cmp(&TotalF64(b.bounds.center().1)));
+            slice.sort_unstable_by_key(|a| TotalF64(a.bounds.center().1));
             for group in slice.chunks(MAX_ENTRIES) {
                 let Some(mbr) = group.iter().map(|e| e.bounds).reduce(Bounds2D::union) else { continue };
                 let id = next_id;

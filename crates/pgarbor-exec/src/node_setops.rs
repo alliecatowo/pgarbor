@@ -7,7 +7,7 @@
 //! * `Hashed`: a `HashSet` of key bytes; rows stream out as they are first seen.
 //! * `Sorted`: input is ordered so equal keys are adjacent: compare with the previous emitted key
 //!   (`compare::not_distinct` per slot) and emit only changes.
-//! Output row = input row (junk columns are stripped by a `Project` above).
+//!   Output row = input row (junk columns are stripped by a `Project` above).
 //!
 //! ## SetOp (`SetOpNode{cmd, left, right}`; all slots compared, NULLs equal)
 //! Group `left` by key, keeping the first row of each and its count, then count the `right` rows of
@@ -124,11 +124,10 @@ impl DistinctOp {
             };
             ex.tick(&mut self.counter)?;
             if !self.hashed && self.compares_rows(ex)? {
-                if let Some(last) = &self.emitted {
-                    if self.key.not_distinct(ex, last, &row)? {
+                if let Some(last) = &self.emitted
+                    && self.key.not_distinct(ex, last, &row)? {
                         continue;
                     }
-                }
                 self.emitted = Some(row.clone());
                 return Ok(Some(row));
             }

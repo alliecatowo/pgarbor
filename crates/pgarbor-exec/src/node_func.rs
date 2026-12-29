@@ -50,13 +50,13 @@ impl FastIntSeries {
         if call.name != "generate_series" || !call.retset {
             return false;
         }
-        match (call.func, result_ty.oid, call.args.len()) {
+        matches!(
+            (call.func, result_ty.oid, call.args.len()),
             (1067, oids::INT4, 2)
-            | (1066, oids::INT4, 3)
-            | (1069, oids::INT8, 2)
-            | (1068, oids::INT8, 3) => true,
-            _ => false,
-        }
+                | (1066, oids::INT4, 3)
+                | (1069, oids::INT8, 2)
+                | (1068, oids::INT8, 3)
+        )
     }
 
     fn try_open(
@@ -317,11 +317,11 @@ impl FunctionScanOp {
                         || (!is_known_scalar_oid(item.expr.ty.oid)
                             && ex.se().env.composite_fields(item.expr.ty.oid).is_some());
                     if composite {
-                        let value = crate::record_check::readable(&ex.cx, item.expr.ty.oid, value)?;
+                        let value = crate::record_check::readable(ex.cx, item.expr.ty.oid, value)?;
                         // The columns of a column definition list are live attributes. Those of a named type
                         // keep a place for each dropped one.
                         let value = if item.expr.ty.oid == pgarbor_types::oids::RECORD {
-                            crate::record_check::live_values(&ex.cx, item.expr.ty.oid, value)
+                            crate::record_check::live_values(ex.cx, item.expr.ty.oid, value)
                         } else {
                             value
                         };

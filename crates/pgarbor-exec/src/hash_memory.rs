@@ -472,11 +472,7 @@ fn kept(cx: &ExecContext, call: &AggCall) -> Option<Kept> {
         name if name.ends_with("larger") || name.ends_with("smaller") => Next::Either,
         _ => Next::New,
     };
-    let first = match initval {
-        // The text of the initial value has about its length.
-        Some(initial) => Some(cx.se.env.type_info(ty).filter(|t| t.len > 0).map_or(4 + initial.len(), |t| t.len as usize)),
-        None => None,
-    };
+    let first = initval.map(|initial| cx.se.env.type_info(ty).filter(|t| t.len > 0).map_or(4 + initial.len(), |t| t.len as usize));
     Some(Kept::Copy { ty, next, first })
 }
 

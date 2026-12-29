@@ -25,8 +25,8 @@
 //!   committed.
 //! * **Partial index**: a row gets an entry only if the predicate evaluates to TRUE.
 //! * Expression keys are evaluated over the full table row.
-//! Because keycodec bodies are prefix-free, `[oid][enc(values)]` is a PREFIX of exactly the entries
-//! with those key values (with or without suffix): equality scans use prefix range scans.
+//!   Because keycodec bodies are prefix-free, `[oid][enc(values)]` is a PREFIX of exactly the entries
+//!   with those key values (with or without suffix): equality scans use prefix range scans.
 //!
 //! ## Interval arithmetic for scans
 //! Per column tag bytes (never inverted by DESC): NULL = `0x00` if `nulls_first` else `0xFF`;
@@ -43,8 +43,8 @@
 //!   inclusive end = `Excluded(upper_bound(P ++ enc(x)))`, exclusive end = `Excluded(P ++ enc(x))`.
 //! * a missing side is bounded by the non-NULL region (`P ++ 0x80` as start, `upper_bound(P ++ 0x80)`
 //!   as end) because a range predicate never matches NULL.
-//! `upper_bound(x)` = `pgarbor_common::kv::prefix_upper_bound` (smallest key greater than all keys
-//! with prefix `x`).
+//!   `upper_bound(x)` = `pgarbor_common::kv::prefix_upper_bound` (smallest key greater than all keys
+//!   with prefix `x`).
 use std::ops::Bound;
 
 use pgarbor_catalog::model::IndexMethod;
@@ -439,7 +439,7 @@ fn interval(
             cols.len()
         )));
     }
-    if lower.map_or(false, |(v, _)| v.is_null()) || upper.map_or(false, |(v, _)| v.is_null()) {
+    if lower.is_some_and(|(v, _)| v.is_null()) || upper.is_some_and(|(v, _)| v.is_null()) {
         return Ok(None);
     }
     let mut prefix = Vec::with_capacity(4 + 16 * eq.len());
@@ -506,11 +506,10 @@ fn interval(
         }
     };
     // An empty interval (start at or past end) matches nothing; scanning it would be an invalid range.
-    if let (Bound::Included(s), Bound::Excluded(e)) = (&start, &end) {
-        if s >= e {
+    if let (Bound::Included(s), Bound::Excluded(e)) = (&start, &end)
+        && s >= e {
             return Ok(None);
         }
-    }
     Ok(Some(KeyInterval { start, end }))
 }
 

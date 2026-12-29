@@ -83,8 +83,10 @@ fn normal_rand(cx: &mut ExecContext, args: &[Datum]) -> Result<Vec<Datum>> {
     Ok(rows)
 }
 
+type TextTable = (Vec<TypeId>, Vec<Vec<Option<String>>>);
+
 /// The column types of a query and its rows as text (`SPI_getvalue`).
-fn source(cx: &mut ExecContext, sql: &str) -> Result<(Vec<TypeId>, Vec<Vec<Option<String>>>)> {
+fn source(cx: &mut ExecContext, sql: &str) -> Result<TextTable> {
     // An error position is one in this text, not in the statement that called.
     let mut cursor = spi::open_query(cx, sql).map_err(|mut e| {
         if let Some(position) = e.position.take() {
@@ -408,11 +410,10 @@ fn connectby(cx: &mut ExecContext, serial: bool, args: &[Datum], columns: Option
             branch.push_str(found);
         }
         emit(cx, found.clone(), found_parent, depth, &branch)?;
-        if let Some(found) = found {
-            if max_depth <= 0 || depth < max_depth as usize {
+        if let Some(found) = found
+            && (max_depth <= 0 || depth < max_depth as usize) {
                 stack.push(Level { rows: children(cx, &found)?, branch: branch.len() });
             }
-        }
     }
     Ok(out)
 }

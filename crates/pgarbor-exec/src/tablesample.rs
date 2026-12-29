@@ -223,17 +223,15 @@ impl Sampler {
         }
         loop {
             while let Some(rowid) = self.current_block.pop_front() {
-                if let Some(BlockState::Rows(s)) = self.block_sampler.as_ref() {
-                    if s.donetuples >= s.ntuples {
+                if let Some(BlockState::Rows(s)) = self.block_sampler.as_ref()
+                    && s.donetuples >= s.ntuples {
                         return Ok(None);
                     }
-                }
                 if let Some((version, row)) = rowstore::get_row_for_query(ex, td, rowid)? {
-                    if let Some(BlockState::Rows(s)) = self.block_sampler.as_mut() {
-                        if !s.take_tuple() {
+                    if let Some(BlockState::Rows(s)) = self.block_sampler.as_mut()
+                        && !s.take_tuple() {
                             return Ok(None);
                         }
-                    }
                     return Ok(Some((rowid, version, row)));
                 }
             }

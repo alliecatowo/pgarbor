@@ -49,7 +49,7 @@ impl Drop for SpillStore {
         }
         let mut slot = self.disk.arena().borrow_mut();
         if let Some(arena) = slot.as_mut() {
-            arena.free_blocks.extend(self.blocks.drain(..));
+            arena.free_blocks.append(&mut self.blocks);
             arena.active_stores = arena.active_stores.saturating_sub(1);
             if arena.active_stores == 0 {
                 *slot = None;

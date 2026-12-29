@@ -29,8 +29,8 @@
 //!   DELETE) of each referencing row to NULL / the column default; a NOT NULL FK column then fails with
 //!   23502 as usual. `SET DEFAULT` runs the NO ACTION check afterwards (PG `ri_set`): if the default is
 //!   still the vanished key, 23503 fires.
-//! Row locks: every referencing row is changed through `rowstore::lock_row` first (EvalPlanQual not
-//! needed: a concurrently deleted row is simply skipped).
+//!   Row locks: every referencing row is changed through `rowstore::lock_row` first (EvalPlanQual not
+//!   needed: a concurrently deleted row is simply skipped).
 //!
 //! ## PERIOD
 //! The last column of a temporal key is a range. The referenced rows with the same other columns must
@@ -574,7 +574,7 @@ fn key_vals(row: &[Datum], attnums: &[i16]) -> Result<Vec<Datum>> {
     attnums.iter().map(|a| col_val(row, *a)).collect()
 }
 
-fn set_col(row: &mut Vec<Datum>, attnum: i16, value: Datum) -> Result<()> {
+fn set_col(row: &mut [Datum], attnum: i16, value: Datum) -> Result<()> {
     let slot = usize::try_from(attnum).ok().and_then(|a| a.checked_sub(1)).and_then(|i| row.get_mut(i));
     match slot {
         Some(s) => {
@@ -1447,11 +1447,10 @@ fn change_referencing_rows(
     let new_fk_vals: Option<Vec<Datum>> = match new_key {
         Some(nk) => {
             // ON UPDATE CASCADE assigns the new key: PG's UPDATE is refused when it is planned.
-            if action == FkAction::Cascade {
-                if let Some(err) = unassignable_key(ex, declared, fk_td, fk, &ref_types, &fk_types)? {
+            if action == FkAction::Cascade
+                && let Some(err) = unassignable_key(ex, declared, fk_td, fk, &ref_types, &fk_types)? {
                     return Err(err);
                 }
-            }
             Some(cast_all(ex, nk, &ref_types, &fk_types)?)
         }
         None => None,

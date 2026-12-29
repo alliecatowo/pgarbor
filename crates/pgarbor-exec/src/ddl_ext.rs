@@ -25,8 +25,8 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
     if let ExtDdl::AlterExtensionSchema { name, schema } = stmt {
         let env = cx.se.env.clone();
         let snap = env.snapshot();
-        if let Some(ext) = env.extension_oid(name).and_then(|oid| snap.user_extension(oid)) {
-            if ext.relocatable && env.lookup_namespace(schema).is_some_and(|target| target != ext.namespace) {
+        if let Some(ext) = env.extension_oid(name).and_then(|oid| snap.user_extension(oid))
+            && ext.relocatable && env.lookup_namespace(schema).is_some_and(|target| target != ext.namespace) {
                 let mut tables: Vec<_> = ext.members.iter().filter(|m| m.class == ObjClass::Relation)
                     .map(|m| m.oid).collect();
                 tables.sort_unstable();
@@ -35,7 +35,6 @@ pub fn exec_ext(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<ExecResult> {
                     crate::rel_locks::lock_relation(cx, oid, LockMode::AccessExclusive)?;
                 }
             }
-        }
     }
     if let ExtDdl::CreateExtension { if_not_exists, name, schema, version, cascade } = stmt {
         create_extension(cx, *if_not_exists, name, schema.as_deref(), version.as_deref(), *cascade)?;

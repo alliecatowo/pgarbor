@@ -176,11 +176,10 @@ pub(crate) fn note_compiled_name(cx: &ExecContext, func: Oid) -> Result<()> {
 /// the result is ignored.
 pub(crate) fn validate_options(cx: &mut ExecContext, check: &pgarbor_catalog::ddl::foreign::OptionCheck) -> Result<()> {
     let symbol = pgarbor_catalog::ddl::foreign::c_symbol(cx.se.env.snapshot(), check.validator).map(str::to_string);
-    if let Some(symbol) = symbol {
-        if crate::fdw::validate_options(cx, &symbol, check)? {
+    if let Some(symbol) = symbol
+        && crate::fdw::validate_options(cx, &symbol, check)? {
             return Ok(());
         }
-    }
     let f = lookup(cx, check.validator)?;
     let null_is_void = f.ret == pgarbor_types::oids::VOID && f.language != pgarbor_catalog::builtin::LANG_SQL;
     let ret = TypeId::of(f.ret);
@@ -417,13 +416,12 @@ pub fn resolve_declared_type(cx: &ExecContext, f: &Function, declared: Oid, actu
     }
     let decl_in: Vec<Oid> = f.in_arg_types();
     let actual: Vec<Oid> = actual_in.iter().map(|t| t.oid).collect();
-    if decl_in.len() == actual.len() {
-        if let Ok((_, t)) =
+    if decl_in.len() == actual.len()
+        && let Ok((_, t)) =
             pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency(&cx.se.env, &actual, &decl_in, declared)
         {
             return TypeId::of(t);
         }
-    }
     TypeId::of(declared)
 }
 
@@ -643,15 +641,15 @@ pub fn call_sql_function(
                 // A SQL-standard body was analyzed when the function was created: it keeps the objects it
                 // named then, whatever the caller's search_path.
                 let _stored = f.sql_body.as_ref().map(|body| {
-                    (cx.se.env.enter_stored(&body.sql, &body.depends_on), cx.se.env.enter_stored_casts(&body))
+                    (cx.se.env.enter_stored(&body.sql, &body.depends_on), cx.se.env.enter_stored_casts(body))
                 });
                 let cached_transform = cache_key.as_ref().and_then(|(key, sp)| {
                     cx.se.services.plpgsql_analysis(key, sp, cx.se.env.snapshot())
                 });
                 let transform = cached_transform.unwrap_or_else(|| spi::transform_null_equals(cx));
                 let bound = spi::analyze(cx, raw, arg_types, Some(Rc::clone(&hook)), transform).map_err(analysis)?;
-                if cached_transform.is_none() {
-                    if let Some((key, search_path)) = cache_key.clone() {
+                if cached_transform.is_none()
+                    && let Some((key, search_path)) = cache_key.clone() {
                         let mut deps = pgarbor_catalog::invalidation::PlanDeps {
                             relations: bound.views.clone(),
                             uses_search_path: true,
@@ -677,7 +675,6 @@ pub fn call_sql_function(
                             },
                         );
                     }
-                }
                 (bound, cache_key, transform)
             };
             let (bound, cache_key, transform) = bound;
@@ -688,8 +685,8 @@ pub fn call_sql_function(
             let folded_args = (inline && const_args).then_some(args);
             let plan = spi::plan_custom(cx, &bound.statement, &ptypes, folded_args)
                 .map_err(|e| if inline { analysis(e) } else { in_statement(e) })?;
-            if !inline && (arg_types.is_empty() || !const_args) && bound.param_types.is_empty() {
-                if let (Some(p), Some((key, search_path))) = (&plan, cache_key) {
+            if !inline && (arg_types.is_empty() || !const_args) && bound.param_types.is_empty()
+                && let (Some(p), Some((key, search_path))) = (&plan, cache_key) {
                     let mut deps = p.deps.clone();
                     deps.uses_search_path = true;
                     cx.se.services.plsql_planned(
@@ -703,7 +700,6 @@ pub fn call_sql_function(
                         },
                     );
                 }
-            }
             spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, args).map_err(|e| {
                 if inline {
                     e
@@ -713,13 +709,11 @@ pub fn call_sql_function(
             })
         };
         let step = if f.volatility == FuncVolatility::Volatile { spi::in_own_snapshot(cx, run) } else { run(cx) };
-        match step {
-            Ok(r) => {
-                if i + 1 == n {
-                    last = Some(r);
-                }
+        {
+            let r = step?;
+            if i + 1 == n {
+                last = Some(r);
             }
-            Err(e) => return Err(e),
         }
     }
     if result_type.oid == oids::VOID || (f.kind == FuncKind::Procedure && result_type.oid != oids::RECORD) {
@@ -885,8 +879,8 @@ fn shape_result_row(
             // result (OUT parameters) is returned as it is: whoever reads a field checks its type.
             if row.len() == 1 && fields.len() != 1 && t.oid == oids::RECORD && result_type.oid != oids::RECORD {
                 let shape = pgarbor_types::anon_record::field_types(&cx.se.env, t);
-                if let (Datum::Record(inner), Some(src)) = (&row[0], shape) {
-                    if inner.len() == fields.len() && src.len() == fields.len() {
+                if let (Datum::Record(inner), Some(src)) = (&row[0], shape)
+                    && inner.len() == fields.len() && src.len() == fields.len() {
                         let mut vals = Vec::with_capacity(fields.len());
                         for ((v, src_t), (_, ft)) in inner.clone().into_iter().zip(src.iter()).zip(fields.iter()) {
                             vals.push(coerce_value(cx, v, *src_t, *ft)?);
@@ -896,13 +890,11 @@ fn shape_result_row(
                             None => crate::record_check::new_row(cx, result_type.oid, vals),
                         });
                     }
-                }
             }
-            if row.len() == 1 && fields.len() != 1 {
-                if t.oid == result_type.oid || t.oid == oids::RECORD || matches!(row[0], Datum::Record(_) | Datum::Null) {
+            if row.len() == 1 && fields.len() != 1
+                && (t.oid == result_type.oid || t.oid == oids::RECORD || matches!(row[0], Datum::Record(_) | Datum::Null)) {
                     return Ok(row.pop().unwrap_or(Datum::Null));
                 }
-            }
             if row.len() != fields.len() {
                 let t = col_types.first().copied().unwrap_or(TypeId::UNKNOWN);
                 let e = PgError::new(

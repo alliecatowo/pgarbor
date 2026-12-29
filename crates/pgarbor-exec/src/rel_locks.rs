@@ -244,11 +244,10 @@ pub(crate) fn lock_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) ->
         lock_relation(cx, parent, LockMode::ShareUpdateExclusive)?;
     }
     for constraint in &spec.constraints {
-        if let ConstraintSpecKind::ForeignKey { ref_table, .. } = &constraint.kind {
-            if cx.se.env.snapshot().relation(*ref_table).is_some() {
+        if let ConstraintSpecKind::ForeignKey { ref_table, .. } = &constraint.kind
+            && cx.se.env.snapshot().relation(*ref_table).is_some() {
                 lock_relation(cx, *ref_table, LockMode::ShareRowExclusive)?;
             }
-        }
     }
     Ok(())
 }

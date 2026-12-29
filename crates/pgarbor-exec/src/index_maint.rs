@@ -261,14 +261,13 @@ fn taken_probe(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probe: &[u8],
 /// transaction snapshot may still have the row that had the key before: that row stays reachable for
 /// this transaction's own scans under a suffixed entry which is never committed.
 fn put_owner(ex: &mut Executor, probe: &[u8], key: &[u8], value: &[u8]) -> Result<()> {
-    if !ex.txn().isolation().uses_statement_snapshot() {
-        if let Some(seen) = ex.txn().snapshot_get(probe)? {
+    if !ex.txn().isolation().uses_statement_snapshot()
+        && let Some(seen) = ex.txn().snapshot_get(probe)? {
             let rowid = index_key::rowid_of_entry_value(&seen)?;
             if ex.txn().get_untracked(probe)?.as_deref() == Some(&seen[..]) {
                 ex.txn().put_private(&index_key::with_rowid(probe, rowid), &seen)?;
             }
         }
-    }
     ex.txn().put_fresh(key, value)
 }
 
@@ -343,7 +342,7 @@ fn recheck(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, row: 
         return Ok(());
     }
     // Waits for a transaction that is storing the same key.
-    let owned = !matches!(lock_key_for(ex, &td, idx, probe, rowid)?, KeyState::Free);
+    let owned = !matches!(lock_key_for(ex, td, idx, probe, rowid)?, KeyState::Free);
     let upper = prefix_upper_bound(probe);
     let upper = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
     // `own` is there, so a second entry is another row's.
@@ -354,7 +353,7 @@ fn recheck(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, row: 
         entries.iter().filter(|(key, _)| !ex.txn().is_private(key)).count() > 1
     };
     if taken {
-        return Err(taken_probe(ex, &td, idx, probe, &e.values)?);
+        return Err(taken_probe(ex, td, idx, probe, &e.values)?);
     }
     ex.txn().delete(&own)?;
     put_owner(ex, probe, &e.key, &e.value)
@@ -540,11 +539,10 @@ pub fn update_entries(
         if !idx.exclusion.is_empty() {
             crate::exclusion::mark_writer(ex, idx, rowid)?;
         }
-        if let Some(cols) = modified_cols {
-            if !index_touched(idx, cols) {
+        if let Some(cols) = modified_cols
+            && !index_touched(idx, cols) {
                 continue;
             }
-        }
         if idx.is_compared() && compared::unchanged(ex, idx, old_row, new_row)? {
             continue;
         }
@@ -560,8 +558,8 @@ pub fn update_entries(
         }
         let old_e = index_key::make_entry(ex, idx, rowid, old_row)?;
         let new_e = index_key::make_entry(ex, idx, rowid, new_row)?;
-        if let (Some(o), Some(n)) = (&old_e, &new_e) {
-            if o.key == n.key {
+        if let (Some(o), Some(n)) = (&old_e, &new_e)
+            && o.key == n.key {
                 // Same key bytes (equal key values, same rowid): at most the stored columns changed.
                 if o.value != n.value {
                     let value = n.value.clone();
@@ -571,7 +569,6 @@ pub fn update_entries(
                 }
                 continue;
             }
-        }
         // Delete the old entry first so the unique check does not see the row's own key.
         if let Some(o) = old_e {
             let key = stored_key(ex, idx, o, rowid)?;
@@ -820,11 +817,10 @@ fn probe_arbiters(
         }
         if idx.is_compared() {
             // Do not wait for the index while holding a constraint lock.
-            if excluding {
-                if let Some(lock) = compared::lock_busy(ex, idx, row)? {
+            if excluding
+                && let Some(lock) = compared::lock_busy(ex, idx, row)? {
                     return Ok(Probe::Wait(lock));
                 }
-            }
             let found = compared::look(ex, idx, None, row)?;
             probed.push(compared::lock_key(idx));
             let entry = match found {
@@ -846,11 +842,10 @@ fn probe_arbiters(
             };
             let row_key = rowstore::row_key(td.oid, entry.rowid);
             let held = ex.txn().holds_key(&row_key);
-            if let Some(c) = conflicting_row(ex, td, idx, entry.rowid, None, mode)? {
-                if compared::same_key(ex, idx, row, &c.row)? {
+            if let Some(c) = conflicting_row(ex, td, idx, entry.rowid, None, mode)?
+                && compared::same_key(ex, idx, row, &c.row)? {
                     return Ok(Probe::Done(Some(c)));
                 }
-            }
             // The insert has nothing to do with the row any more, and may have to wait for others now.
             if !held {
                 ex.txn().release_key(&row_key)?;
@@ -907,12 +902,11 @@ fn probe_arbiters(
         }
         let Some(mode) = lock else {
             // PG computes the key of the row it found, to compare.
-            if idx.keys.iter().any(|k| k.column.is_none()) {
-                if let Some(image) = crate::exclusion::latest_image(ex, td, rowid)? {
+            if idx.keys.iter().any(|k| k.column.is_none())
+                && let Some(image) = crate::exclusion::latest_image(ex, td, rowid)? {
                     let found = rowstore::decode_row(td, &image, None)?;
                     index_key::make_entry(ex, idx, rowid, &found)?;
                 }
-            }
             return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: Vec::new(), changed: false })));
         };
         return Ok(match conflicting_row(ex, td, idx, rowid, Some(&probe), mode)? {
@@ -1145,8 +1139,8 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, check: boo
             let includes = idx.include.iter().map(|k| k.column.and_then(|a| row.get(usize::try_from(a - 1).ok()?)));
             width.add(ex, idx, e.values.iter().chain(includes.map(|v| v.unwrap_or(&Datum::Null))))?;
         }
-        if let Some(probe) = &e.probe {
-            if let Some(first) = seen.insert(probe.clone(), rowid) {
+        if let Some(probe) = &e.probe
+            && let Some(first) = seen.insert(probe.clone(), rowid) {
                 if !check {
                     ex.txn().put(&index_key::with_rowid(probe, rowid), &e.value)?;
                     written += 1;
@@ -1159,7 +1153,6 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, check: boo
                 };
                 return Err(duplicate_key(ex, td, idx, &first_entry.as_ref().unwrap_or(&e).values)?);
             }
-        }
         if fresh {
             ex.txn().put_fresh(&e.key, &e.value)?;
         } else {

@@ -300,17 +300,20 @@ fn check_tid_array(arr: &Array) -> Result<()> {
     Ok(())
 }
 
+type BlockRows = BTreeMap<u16, (u64, RowHeader, Vec<u8>)>;
+type HeapBlocksMap = BTreeMap<u32, BlockRows>;
+
 /// Map live slots in a table to their `(rowid, header, raw_bytes)` for blocks that are referenced.
 fn live_rows_in_blocks(
     ex: &Executor,
     relid: Oid,
     wanted_blocks: &BTreeSet<u32>,
-) -> Result<(u64, BTreeMap<u32, BTreeMap<u16, (u64, RowHeader, Vec<u8>)>>)> {
+) -> Result<(u64, HeapBlocksMap)> {
     let prefix = relid.to_be_bytes();
     let end = prefix_upper_bound(&prefix);
     let upper = end.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
     let mut max_slot: u64 = 0;
-    let mut by_block: BTreeMap<u32, BTreeMap<u16, (u64, RowHeader, Vec<u8>)>> = BTreeMap::new();
+    let mut by_block: HeapBlocksMap = BTreeMap::new();
     let mut lower = Bound::Included(prefix.as_slice());
     let mut last_key: Vec<u8>;
     loop {
@@ -326,12 +329,11 @@ fn live_rows_in_blocks(
             if header.slot > max_slot {
                 max_slot = header.slot;
             }
-            if let Ok(blk) = u32::try_from(block_of(header.slot)) {
-                if wanted_blocks.contains(&blk) {
+            if let Ok(blk) = u32::try_from(block_of(header.slot))
+                && wanted_blocks.contains(&blk) {
                     let off = offset_of(header.slot);
                     by_block.entry(blk).or_default().insert(off, (rowid, header, value));
                 }
-            }
         }
         if !full {
             break;
@@ -470,13 +472,12 @@ fn heap_force(cx: &mut ExecContext, args: &[Datum], op: SurgeryOp) -> Result<Dat
                             return Err(PgError::internal("missing table descriptor for heap_force_kill"));
                         };
                         let old_row = rowstore::get_row(&mut ex, td_ref, *rowid)?;
-                        if rowstore::delete_heap(&mut ex, relid, *rowid)? {
-                            if let Some(old_vals) = old_row {
+                        if rowstore::delete_heap(&mut ex, relid, *rowid)?
+                            && let Some(old_vals) = old_row {
                                 index_maint::delete_entries(&mut ex, td_ref, *rowid, &old_vals)?;
                                 heap_space::deleted(&mut ex, td_ref, *rowid, &old_vals)?;
                                 stat_counts::changed(&mut ex, td_ref, [0, 0, 1]);
                             }
-                        }
                     }
                     SurgeryOp::Freeze => {
                         let (mut frozen, tuple) = RowHeader::split(*rowid, raw)?;
@@ -591,7 +592,7 @@ fn synthesize_heap_page(
     page: &mut [u8],
     lsn: u64,
     blkno: u32,
-    rows: Option<&BTreeMap<u16, (u64, RowHeader, Vec<u8>)>>,
+    rows: Option<&BlockRows>,
 ) {
     let Some(rows_map) = rows else {
         write_page_header(page, lsn, 0, PAGE_HEADER_SIZE as u16, PG_BLCKSZ as u16, PG_BLCKSZ as u16);
@@ -910,7 +911,7 @@ fn heap_page_items(cx: &mut ExecContext, args: &[Datum]) -> Result<Vec<Datum>> {
         {
             let bits = if infomask & HEAP_HASNULL != 0 {
                 let natts = usize::from(infomask2 & 0x07FF);
-                let bitmap_bytes = (natts + 7) / 8;
+                let bitmap_bytes = natts.div_ceil(8);
                 if bitmap_bytes <= hoff_usize - SIZEOF_HEAP_TUPLE_HEADER {
                     if let Some(raw_bits) = page.get(off_usize + SIZEOF_HEAP_TUPLE_HEADER..off_usize + SIZEOF_HEAP_TUPLE_HEADER + bitmap_bytes) {
                         let mut s = String::with_capacity(natts);
@@ -1085,7 +1086,7 @@ fn bt_page_stats(cx: &mut ExecContext, args: &[Datum]) -> Result<Datum> {
                 let item_len = k.len().saturating_sub(4).max(8);
                 (cnt + 1, sz + item_len)
             });
-        let avg = if slice_count.0 > 0 { slice_count.1 / slice_count.0 } else { 0 };
+        let avg = slice_count.1.checked_div(slice_count.0).unwrap_or(0);
         (slice_count.0 as i32, avg as i32, slice_count.1 + slice_count.0 * 4)
     } else {
         (0, 0, 0)
@@ -1351,15 +1352,14 @@ fn gist_page_opaque_info(cx: &mut ExecContext, args: &[Datum]) -> Result<Datum> 
 
 fn pg_get_wal_record_info(cx: &ExecContext, args: &[Datum]) -> Result<Datum> {
     let lsn = arg_i64(args, 0, "pg_get_wal_record_info")? as u64;
-    if let Some(curr) = cx.txn.commit_position() {
-        if lsn > curr {
+    if let Some(curr) = cx.txn.commit_position()
+        && lsn > curr {
             return Err(PgError::new(
                 SqlState::INVALID_PARAMETER_VALUE,
                 "WAL input LSN must be less than current LSN",
             )
             .with_detail(format!("Current WAL LSN on the database system is at {}.", format_lsn(curr))));
         }
-    }
     if lsn < PG_XLOG_BLCKSZ {
         return Err(PgError::new(
             SqlState::INVALID_PARAMETER_VALUE,

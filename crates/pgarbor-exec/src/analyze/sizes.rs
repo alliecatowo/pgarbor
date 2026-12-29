@@ -240,11 +240,10 @@ pub(super) fn as_rebuilt(td: &TableDesc, heap_pages: u32, indexes: &mut [IndexSt
 pub(crate) fn kept_for_truncate(cx: &mut ExecContext, tables: &[Oid]) -> Result<bool> {
     let snap = cx.se.env.snapshot().clone();
     for &table in tables {
-        if let Some(toast) = snap.relation(table).and_then(|r| r.toast.as_ref()) {
-            if latest(cx, toast.table)?.is_some() {
+        if let Some(toast) = snap.relation(table).and_then(|r| r.toast.as_ref())
+            && latest(cx, toast.table)?.is_some() {
                 return Ok(true);
             }
-        }
         let storage = snap.relation(table).is_some_and(|r| r.kind == RelKind::Table);
         if storage && (!snap.indexes_of(table).is_empty() || latest(cx, table)?.is_some()) {
             return Ok(true);
@@ -258,14 +257,13 @@ pub(crate) fn kept_for_truncate(cx: &mut ExecContext, tables: &[Oid]) -> Result<
 pub(crate) fn before_truncate(cx: &mut ExecContext, tables: &[Oid]) -> Result<()> {
     let snap = cx.se.env.snapshot().clone();
     for &table in tables {
-        if let Some(toast) = snap.relation(table).and_then(|r| r.toast.as_ref()) {
-            if latest(cx, toast.table)?.is_some() {
+        if let Some(toast) = snap.relation(table).and_then(|r| r.toast.as_ref())
+            && latest(cx, toast.table)?.is_some() {
                 change(cx, toast.table, |s| {
                     forget_table_size(s);
                     put_index(s, toast.index, 0, -1.0);
                 })?;
             }
-        }
         let storage = snap.relation(table).is_some_and(|r| r.kind == RelKind::Table);
         if !storage || (snap.indexes_of(table).is_empty() && latest(cx, table)?.is_none()) {
             continue;

@@ -198,7 +198,7 @@ pub(crate) fn lock_virtual_relation(ex: &mut Executor, relid: Oid) -> Result<()>
 /// scan node is opened, so plain EXPLAIN (which never opens the plan) is unaffected.
 pub(crate) fn require_scannable(b: &BuildCtx, relid: Oid, table_name: &str) -> Result<()> {
     let snap = b.cx.se.env.snapshot();
-    let populated = snap.relation(relid).and_then(|r| r.view.as_ref()).map_or(true, |v| v.populated);
+    let populated = snap.relation(relid).and_then(|r| r.view.as_ref()).is_none_or(|v| v.populated);
     if populated {
         Ok(())
     } else {
@@ -345,11 +345,10 @@ impl RowSource for ResultSource {
             return Ok(None);
         }
         self.done = true;
-        if let Some(filter) = &self.one_time_filter {
-            if !eval_qual(ex, filter, &[])? {
+        if let Some(filter) = &self.one_time_filter
+            && !eval_qual(ex, filter, &[])? {
                 return Ok(None);
             }
-        }
         let row = eval_exprs(ex, &self.exprs, &[])?;
         Ok(Some(row))
     }
@@ -543,8 +542,8 @@ impl RowSource for SeqScanSource {
             crate::stat_counts::add(&self.reads, |c| &c.scans);
             if self.td.oid >= pgarbor_common::FIRST_NORMAL_OID {
                 let pid = ex.cx.se.services.backend_pid();
-                if let Some(stats) = ex.txn().stats() {
-                    if let Some(cold_pages) = stats.server().take_cold(stats.scope(), self.td.oid) {
+                if let Some(stats) = ex.txn().stats()
+                    && let Some(cold_pages) = stats.server().take_cold(stats.scope(), self.td.oid) {
                         self.cold_pages = cold_pages;
                         stats.server().record_io(
                             pid,
@@ -556,7 +555,6 @@ impl RowSource for SeqScanSource {
                             },
                         );
                     }
-                }
             }
         } else if self.pin.is_some() {
             return Ok(None);
@@ -577,8 +575,8 @@ impl RowSource for SeqScanSource {
             self.last = Some(rowid);
         }
         if finished {
-            if self.tid.is_none() {
-                if let Some(counter) = &self.reads {
+            if self.tid.is_none()
+                && let Some(counter) = &self.reads {
                     if self.cold_pages > self.pages_counted {
                         let cold_extra = (self.cold_pages - self.pages_counted) as i64;
                         counter.blocks_fetched.fetch_add(cold_extra, std::sync::atomic::Ordering::Relaxed);
@@ -598,7 +596,6 @@ impl RowSource for SeqScanSource {
                         }
                     }
                 }
-            }
             self.flush_returned();
             self.done = true;
             self.last = None;
@@ -626,8 +623,8 @@ impl RowSource for SeqScanSource {
             self.pin = temporary.then(|| TempPin::new(ex.cx, self.relid));
             if self.td.oid >= pgarbor_common::FIRST_NORMAL_OID {
                 let pid = ex.cx.se.services.backend_pid();
-                if let Some(stats) = ex.txn().stats() {
-                    if let Some(cold_pages) = stats.server().take_cold(stats.scope(), self.td.oid) {
+                if let Some(stats) = ex.txn().stats()
+                    && let Some(cold_pages) = stats.server().take_cold(stats.scope(), self.td.oid) {
                         self.cold_pages = cold_pages;
                         let ctx = if temporary {
                             pgarbor_common::serverstats::IoContext::NormalTempRelation
@@ -644,7 +641,6 @@ impl RowSource for SeqScanSource {
                             },
                         );
                     }
-                }
             }
         }
         if let Some(sample) = &mut self.sample {
@@ -699,8 +695,8 @@ impl RowSource for SeqScanSource {
                     self.last = Some(rowid);
                     return Ok(true);
                 }
-                if self.tid.is_none() {
-                    if let Some(counter) = &self.reads {
+                if self.tid.is_none()
+                    && let Some(counter) = &self.reads {
                         if self.cold_pages > self.pages_counted {
                             let cold_extra = (self.cold_pages - self.pages_counted) as i64;
                             counter.blocks_fetched.fetch_add(cold_extra, std::sync::atomic::Ordering::Relaxed);
@@ -720,7 +716,6 @@ impl RowSource for SeqScanSource {
                             }
                         }
                     }
-                }
                 self.flush_returned();
                 self.done = true;
                 return Ok(false);
@@ -818,11 +813,10 @@ impl RowSource for SeqScanSource {
                     return Ok(false);
                 }
             };
-            if let Some(sample) = &mut self.sample {
-                if !sample.uses_block_sampling() && !sample.keep(version.slot)? {
+            if let Some(sample) = &mut self.sample
+                && !sample.uses_block_sampling() && !sample.keep(version.slot)? {
                     continue;
                 }
-            }
             self.returned_pending += 1;
             if let Some(trail) = &mut self.trail {
                 trail.add(rowid);
@@ -938,10 +932,7 @@ pub fn build_seq_scan(node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<
     perm::require_scan_select(&b.cx.se, &n.table)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
-    let sample = match &n.sample {
-        Some(spec) => Some(Sampler::new(spec)),
-        None => None,
-    };
+    let sample = n.sample.as_ref().map(|spec| Sampler::new(spec));
     let needed = needed_mask(&n.needed);
     let need_version = td.renamed_labels.is_some();
     let need_tuple = needed.as_deref().is_none_or(|f| f.iter().any(|&b| b)) || need_version;
@@ -1133,14 +1124,13 @@ impl IndexScanSource {
                     None => possible = false,
                 }
             }
-            if possible {
-                if let Some(r) = &self.upper {
+            if possible
+                && let Some(r) = &self.upper {
                     match range_bound(ex, r, &self.key_cols[col])? {
                         Some(b) => hi = Some(b),
                         None => possible = false,
                     }
                 }
-            }
         }
         // Re-validate stamped composite bounds after all bounds have been evaluated, because a
         // later bound's volatile check (e.g. a domain CHECK) may have altered an earlier bound's type.

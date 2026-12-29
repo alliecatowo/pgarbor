@@ -11,10 +11,10 @@
 //! 4. returns the resumable [`PlanStream`]. Nothing has executed yet: a plan that writes runs as a
 //!    whole on the first fetch; data-modifying CTEs run when first read, the unread ones last (PG
 //!    runs them to completion even when unreferenced).
-//! Per-node builders live in the `node_*` modules and have the signature
-//! `fn(node: &PlanNode, spec: &<NodeStruct>, b: &mut BuildCtx) -> Result<Box<dyn RowSource>>`:
-//! they COPY what they need out of the plan node (module `runtime` docs: operators own their data)
-//! and build children with `b.child(&spec.input)`.
+//!    Per-node builders live in the `node_*` modules and have the signature
+//!    `fn(node: &PlanNode, spec: &<NodeStruct>, b: &mut BuildCtx) -> Result<Box<dyn RowSource>>`:
+//!    they COPY what they need out of the plan node (module `runtime` docs: operators own their data)
+//!    and build children with `b.child(&spec.input)`.
 use std::cell::RefCell;
 use std::rc::Rc;
 

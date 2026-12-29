@@ -293,11 +293,10 @@ fn coerce_item(ex: &mut Executor, e: &SqlJsonExpr, item: Option<Item>, row: &[Da
     let target = e.coerce_from.oid;
     if target == oids::JSONB && e.omit_quotes {
         // The unquoted string is the text of the result, read by the jsonb input function.
-        if let Item::Json(j) = &item {
-            if let Jsonb::String(s) = j.as_ref() {
+        if let Item::Json(j) = &item
+            && let Jsonb::String(s) = j.as_ref() {
                 return coerce_text(ex, e, s, row);
             }
-        }
     }
     if target == oids::JSONB {
         return finish(ex, e, Datum::Jsonb(item.to_jsonb()?), row);
@@ -653,11 +652,10 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
         JsonCtorKind::Array | JsonCtorKind::Scalar | JsonCtorKind::Format { .. } => Some(JsonArgs::Values),
         _ => None,
     };
-    if let Some(layout) = layout {
-        if let std::borrow::Cow::Owned(converted) = json_casts::convert_args(ex.cx, layout, &args, &types)? {
+    if let Some(layout) = layout
+        && let std::borrow::Cow::Owned(converted) = json_casts::convert_args(ex.cx, layout, &args, &types)? {
             args = converted;
         }
-    }
     match e.kind {
         JsonCtorKind::Object | JsonCtorKind::Array => {}
         JsonCtorKind::Output | JsonCtorKind::Agg(_) => return Ok(args.pop().unwrap_or(Datum::Null)),

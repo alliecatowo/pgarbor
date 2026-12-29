@@ -31,16 +31,13 @@ pub fn execute(cx: &mut ExecContext, rewritten: &BoundRewritten) -> Result<ExecR
     let values = cx.se.params.clone();
     for (i, stmt) in rewritten.queries.iter().enumerate() {
         let plan = crate::spi::plan(cx, stmt, &types)?;
-        let result = crate::spi::execute_bound(cx, stmt, plan.as_ref(), &types, &values)?;
+        let result = crate::spi::execute_bound_with_masking(cx, stmt, plan.as_ref(), &types, &values)?;
         if rewritten.tag_query == Some(i) {
             tagged = Some(result);
         } else if let Some(shown) = shown.as_mut().filter(|_| !returning && matches!(stmt, BoundStatement::Query(_))) {
             // PG sends them unless the statement returns rows itself (`PORTAL_ONE_RETURNING`).
-            let mut rows = result.rows;
-            if let Some(mask) = cx.masking().cloned() {
-                crate::execute::apply_result_masking(&mask, &result.columns, &mut rows, cx)?;
-            }
-            shown.push(RuleRows { desc: result.columns, rows });
+            // `execute_bound_with_masking` already applied active masking via `PlanStream::fetch_with`.
+            shown.push(RuleRows { desc: result.columns, rows: result.rows });
         }
     }
     cx.stmt.rule_rows = shown;
@@ -53,17 +50,39 @@ pub fn execute(cx: &mut ExecContext, rewritten: &BoundRewritten) -> Result<ExecR
                 .and_then(|i| rewritten.queries.get(i))
                 .and_then(|q| q.result_columns())
                 .unwrap_or_default();
+            let orig_desc = r.columns.clone();
             let mut desc = r.columns;
-            for (column, original) in desc.iter_mut().zip(origins) {
+            let mut remapped_desc = desc.clone();
+            let mut any_remapped = false;
+            let mask_opt = cx.masking().cloned();
+            for (((column, remap), orig), original) in desc.iter_mut().zip(&mut remapped_desc).zip(&orig_desc).zip(origins) {
+                let mut mask_here = false;
                 if let Some(o) = original.origin {
+                    let changed = column.table_oid != o.table || column.column_attnum != o.attnum;
                     column.table_oid = o.table;
                     column.column_attnum = o.attnum;
+                    if changed {
+                        let already_masked = mask_opt
+                            .as_ref()
+                            .is_some_and(|m| crate::execute::is_column_masked(m, orig, cx));
+                        if !already_masked {
+                            remap.table_oid = o.table;
+                            remap.column_attnum = o.attnum;
+                            mask_here = true;
+                            any_remapped = true;
+                        }
+                    }
+                }
+                if !mask_here {
+                    remap.table_oid = 0;
+                    remap.column_attnum = 0;
                 }
             }
             let mut rows = r.rows;
-            if let Some(mask) = cx.masking().cloned() {
-                crate::execute::apply_result_masking(&mask, &desc, &mut rows, cx)?;
-            }
+            if any_remapped
+                && let Some(mask) = mask_opt.as_ref() {
+                    crate::execute::apply_result_masking(mask, &remapped_desc, &mut rows, cx)?;
+                }
             // The tag counts only a query of the statement's own command (PG `QueryRewrite`
             // `canSetTag`): a RETURNING list answered by another command reports none.
             let verb = |tag: &str| tag.split(' ').next().map(str::to_owned);

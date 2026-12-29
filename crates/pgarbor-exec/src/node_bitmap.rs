@@ -56,7 +56,7 @@ struct BitmapSource {
 }
 
 enum Producer {
-    Range { td: Rc<TableDesc>, source: RowidSource, volatile: bool },
+    Range { td: Rc<TableDesc>, source: Box<RowidSource>, volatile: bool },
     Index { td: Rc<TableDesc>, index: usize, probes: Vec<IndexProbe> },
     Or(Vec<Box<dyn RowSource>>),
     And(Vec<Box<dyn RowSource>>),
@@ -337,7 +337,7 @@ pub fn build_bitmap_index_scan(n: &BitmapIndexScan, b: &mut BuildCtx) -> Result<
         let source = RowidSource::new(n, bounds, b)?;
         let volatile = bounds_volatile(bounds);
         return Ok(Box::new(BitmapSource {
-            kind: Producer::Range { td, source, volatile },
+            kind: Producer::Range { td, source: Box::new(source), volatile },
             out: None,
             searches: 0,
             extra_searches: 0,

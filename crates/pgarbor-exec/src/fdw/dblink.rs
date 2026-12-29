@@ -84,7 +84,7 @@ fn flag(args: &[Datum], i: usize) -> bool {
 }
 
 fn say(text: impl Into<String>) -> Result<CallOutput> {
-    Ok(CallOutput::Scalar(Datum::Text(text.into().into())))
+    Ok(CallOutput::Scalar(Datum::Text(text.into())))
 }
 
 /// Restore `DateOrder` / `IntervalStyle` even if decoding errors or panics.
@@ -255,11 +255,10 @@ fn run(cx: &mut ExecContext, links: &mut Links, symbol: &str, args: &[Datum]) ->
                 [_] => (None, text(args, 0)?),
                 _ => (Some(text(args, 0)?), text(args, 1)?),
             };
-            if let Some(n) = name {
-                if links.named.contains_key(n) {
+            if let Some(n) = name
+                && links.named.contains_key(n) {
                     return Err(PgError::new(SqlState(*b"42710"), "duplicate connection name"));
                 }
-            }
             let link = Link { conn: super::connect::open(cx, to)?, own_transaction: false, cursors: 0 };
             match name {
                 Some(n) => {
@@ -419,7 +418,7 @@ fn run(cx: &mut ExecContext, links: &mut Links, symbol: &str, args: &[Datum]) ->
             let link = take_link(links, name)?;
             link.conn.consume(&|| cx.check_interrupts())?;
             let rows = std::mem::take(&mut link.conn.notifications).into_iter().map(|n| {
-                let fields = vec![Datum::Text(n.channel.into()), Datum::Int4(n.pid), Datum::Text(n.payload.into())];
+                let fields = vec![Datum::Text(n.channel), Datum::Int4(n.pid), Datum::Text(n.payload)];
                 Datum::Record(fields.into())
             });
             Ok(CallOutput::Set(rows.collect()))

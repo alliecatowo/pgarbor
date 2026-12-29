@@ -326,12 +326,14 @@ fn with_executor<T>(cx: &mut ExecContext, f: impl FnOnce(&mut Executor) -> Resul
     f(&mut ex)
 }
 
+type BuildOneResult = (BuiltIndex, Vec<(i16, bool)>, Option<Option<HeapCount>>);
+
 fn build_one_detailed(
     ex: &mut Executor,
     table: Oid,
     index: Oid,
     track_null_attnums: &[i16],
-) -> Result<(BuiltIndex, Vec<(i16, bool)>, Option<Option<HeapCount>>)> {
+) -> Result<BuildOneResult> {
     let td = tabledesc::build_table_desc(ex.se(), table)?;
     let idx = td
         .index(index)

@@ -18,7 +18,7 @@
 //!   4. `restart_identity`: for each identity/serial sequence OWNED by the table's columns restart it at
 //!      its start value (`seq_restart`) - via a `run_ddl` + `alter_sequence(RESTART)`, or directly
 //!      through `ExecTxn::seq_restart` for owned sequences (ALTER SEQUENCE ... RESTART semantics).
-//!   Tag `TRUNCATE TABLE`.
+//!      Tag `TRUNCATE TABLE`.
 //! * [`exec_drop_owned`] / [`exec_reassign_owned`]: `drop_owned(roles, behavior)`, `reassign_owned(old,
 //!   new)` (tags `DROP OWNED`, `REASSIGN OWNED`) followed by follow-ups.
 //! * [`exec_drop_database`]: removes the `pg_database` row and the database's tree at commit.
@@ -154,12 +154,11 @@ pub fn exec_drop(cx: &mut ExecContext, d: &BoundDrop) -> Result<ExecResult> {
     let tag = drop_tag(d.kind);
     cx.txn.check_writable(&tag)?;
     let behavior = behavior_of(d.cascade);
-    if d.concurrently {
-        if let Some((table, index)) = concurrent_target(cx, d)? {
+    if d.concurrently
+        && let Some((table, index)) = concurrent_target(cx, d)? {
             crate::concurrent_index::drop_index(cx, table, index, d)?;
             return Ok(ExecResult::command(tag));
         }
-    }
     let parallel = parallel_drop(cx, d)?;
     with_parallel_ddl(cx, parallel, |cx| drop_relations(cx, d, behavior, tag))
 }

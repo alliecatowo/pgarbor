@@ -17,6 +17,8 @@ use crate::context::{ExecContext, SessionEnv};
 use crate::runtime::{Executor, Runtime};
 use crate::txn::{ExecTxn, LatestRead};
 
+type OtherDbSnapshot = (Box<dyn KvRead>, CatalogVersion, CatalogData);
+
 /// Load another database's committed tree and catalog data when `include_if_empty` or `keep(&data)` holds.
 /// For a compiled-in template with no committed tree yet, bootstraps a pristine in-memory catalog only when
 /// `include_if_empty` is true.
@@ -25,7 +27,7 @@ pub(crate) fn load_other_database(
     oid: Oid,
     include_if_empty: bool,
     keep: impl FnOnce(&CatalogData) -> bool,
-) -> Result<Option<(Box<dyn KvRead>, CatalogVersion, CatalogData)>> {
+) -> Result<Option<OtherDbSnapshot>> {
     let Some(tree) = ex.cx.txn.committed_database(oid)? else {
         if !include_if_empty {
             return Ok(None);
@@ -62,7 +64,7 @@ fn merge_shared_catalog(local: &mut CatalogData, shared: &CatalogData) {
     local.descriptions.retain(|k, _| !is_shared_class(k.classoid));
     for (k, v) in &shared.descriptions {
         if is_shared_class(k.classoid) {
-            local.descriptions.insert(k.clone(), v.clone());
+            local.descriptions.insert(*k, v.clone());
         }
     }
     local.seclabels.retain(|k, _| !is_shared_class(k.target.classoid));

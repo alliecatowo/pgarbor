@@ -155,11 +155,10 @@ fn with_kept_values(ex: &mut Executor, td: &TableDesc, row: &[Datum], kept: Vec<
     let pinned = |v: &LongValue| outside.contains(&v.attnum);
     let mut wanted: Vec<usize> = movable.clone();
     for v in kept.iter().filter(|v| pinned(v)) {
-        if let Some(i) = (v.attnum as usize).checked_sub(1).filter(|i| *i < columns.len()) {
-            if !wanted.contains(&i) {
+        if let Some(i) = (v.attnum as usize).checked_sub(1).filter(|i| *i < columns.len())
+            && !wanted.contains(&i) {
                 wanted.push(i);
             }
-        }
     }
     if wanted.is_empty() {
         return Ok(Vec::new());

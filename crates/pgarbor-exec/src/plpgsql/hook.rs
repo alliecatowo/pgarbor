@@ -119,13 +119,16 @@ fn merge_views(mut deps: PlanDeps, views: &[Oid]) -> PlanDeps {
     deps
 }
 
+type ParsedLegacyMap = HashMap<(u64, usize, String), Rc<Vec<RawStatement>>>;
+type BoundEntry = (Rc<BindOutput>, Rc<VarHook>, Option<Rc<KeptStatement>>);
+
 /// The bound statements of one function by their place in its body and text.
 #[derive(Default)]
 pub struct KeptStatements {
     bound: RefCell<HashMap<usize, HashMap<String, Rc<KeptStatement>>>>,
     /// Parsed under `standard_conforming_strings = off`, by body, place and text: PG's scanner warns when
     /// it first reads an expression, not at each execution.
-    parsed: RefCell<HashMap<(u64, usize, String), Rc<Vec<RawStatement>>>>,
+    parsed: RefCell<ParsedLegacyMap>,
 }
 
 /// Session (backend pid), function, trigger (else 0) and input types.
@@ -259,12 +262,11 @@ impl VarHook {
         // Every use of one variable in a statement is the same `$n` (PG `replace_nonsql_param` maps a datum
         // to one parameter), so `unique1/p1` and `unique1/$1` of the same datum match in GROUP BY.
         // A routine parameter is already `$n` (its slot is `param_slots[n-1]`), so the name is that `$n` too.
-        if let VarRef::Var(i) = &r {
-            if let Some(j) = self.param_slots.iter().position(|&slot| slot == *i) {
+        if let VarRef::Var(i) = &r
+            && let Some(j) = self.param_slots.iter().position(|&slot| slot == *i) {
                 self.used_params.borrow_mut().push(*i);
                 return Ok(Some(BoundExpr::param(j as u32 + 1, ty)));
             }
-        }
         let mut extra = self.extra.borrow_mut();
         let mut refs = self.refs.borrow_mut();
         if let Some(k) = refs.iter().position(|(seen, _)| *seen == r) {
@@ -439,17 +441,16 @@ impl Interp {
         text: &str,
         site: usize,
         ptypes: &[TypeId],
-    ) -> Result<(Rc<BindOutput>, Rc<VarHook>, Option<Rc<KeptStatement>>)> {
+    ) -> Result<BoundEntry> {
         let (transform, first) = self.null_equals(cx, text, site, ptypes)?;
         // A bound transition table holds the rows of one firing, and its name may hide a table: such
         // a trigger function binds afresh every time.
         let keep = self.transition_tables.is_empty() && !discard_caches(cx);
         let kept = self.statements(cx);
-        if first.is_some() || !keep {
-            if let Some(m) = kept.bound.borrow_mut().get_mut(&site) {
+        if (first.is_some() || !keep)
+            && let Some(m) = kept.bound.borrow_mut().get_mut(&site) {
                 m.remove(text);
             }
-        }
         let earlier = keep.then(|| kept.bound.borrow().get(&site).and_then(|m| m.get(text)).cloned()).flatten();
         if let Some(k) = earlier {
             let env = &cx.se.env;
@@ -708,8 +709,8 @@ impl Interp {
                 let built = spi::plan_custom(cx, &bound.statement, &types, folded)
                     .map_err(|e| labelled(e, true))?
                     .map(Rc::new);
-                if cacheable {
-                    if let (Some(k), Some(p)) = (kept_stmt.as_ref(), built.as_ref()) {
+                if cacheable
+                    && let (Some(k), Some(p)) = (kept_stmt.as_ref(), built.as_ref()) {
                         let deps = merge_views(p.deps.clone(), &bound.views);
                         *k.cached_plan.borrow_mut() = Some(CachedPlPlan {
                             plan: Rc::clone(p),
@@ -719,7 +720,6 @@ impl Interp {
                             deps,
                         });
                     }
-                }
                 built
             }
         };
@@ -811,10 +811,7 @@ impl Interp {
             Ok(())
         });
         rebase_expr_notices(cx, mark, &text, &query_text, prefix_chars);
-        let (r, simple) = match res {
-            Ok(x) => x,
-            Err(e) => return Err(e),
-        };
+        let (r, simple) = res?;
         if !simple {
             let label2 = match kind {
                 ExprKind::Expr => format!("PL/pgSQL expression \"{}\"", query_text),

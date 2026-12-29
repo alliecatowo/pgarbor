@@ -191,7 +191,7 @@ pub fn check_load_privilege(
 fn expand_macro(input: &str, libdir: &Path, allow_bare: bool) -> Result<String> {
     let rest = input.strip_prefix('$').unwrap_or(input);
     let split_at = rest
-        .find(|c| c == '/' || c == '\\')
+        .find(['/', '\\'])
         .unwrap_or(rest.len());
     let macro_name = &rest[..split_at];
     if macro_name.is_empty() || macro_name != "libdir" {

@@ -133,11 +133,10 @@ fn metric_to_u8(m: VectorMetric) -> u8 {
 /// Mask unused trailing bits in the final byte of an MSB-first packed bit vector.
 fn mask_trailing_bits(bit_len: u32, bytes: &mut [u8]) {
     let rem = bit_len % 8;
-    if rem != 0 {
-        if let Some(last) = bytes.last_mut() {
+    if rem != 0
+        && let Some(last) = bytes.last_mut() {
             *last &= 0xFFu8 << (8 - rem);
         }
-    }
 }
 
 /// Sentinel header word marking a sparse-encoded vector payload in KV index records.
@@ -343,7 +342,7 @@ fn unpack_bits_from_f32(packed: &[f32]) -> Result<Elem> {
     }
     let mut bytes = Vec::with_capacity(nbytes);
     for &lane in &packed[1..] {
-        if !lane.is_finite() || lane < 0.0 || lane > 16_777_215.0 || lane.fract() != 0.0 {
+        if !lane.is_finite() || !(0.0..=16_777_215.0).contains(&lane) || lane.fract() != 0.0 {
             return Err(PgError::internal("corrupt packed bit query word"));
         }
         let w = lane as u32;
@@ -855,10 +854,7 @@ fn hnsw_search_layer_greedy(
     layer: usize,
 ) -> Result<(u64, f64, Elem)> {
     let is_bit = metric.is_bit();
-    loop {
-        let Some(cur_node) = load_hnsw_node(ex, idx_oid, cur_id, is_bit)? else {
-            break;
-        };
+    while let Some(cur_node) = load_hnsw_node(ex, idx_oid, cur_id, is_bit)? {
         let Some(neighbors) = cur_node.neighbors.get(layer) else {
             break;
         };
@@ -884,6 +880,8 @@ fn hnsw_search_layer_greedy(
 
 /// Beam search at `layer`, returning up to `ef` nearest `(dist, rowid)` sorted ascending
 /// alongside the elements for those surviving candidates.
+type LayerSearchResult = (Vec<(f64, u64)>, HashMap<u64, Elem>);
+
 fn hnsw_search_layer(
     ex: &mut Executor,
     idx_oid: Oid,
@@ -894,7 +892,7 @@ fn hnsw_search_layer(
     entry_elem: Elem,
     ef: usize,
     layer: usize,
-) -> Result<(Vec<(f64, u64)>, HashMap<u64, Elem>)> {
+) -> Result<LayerSearchResult> {
     let is_bit = metric.is_bit();
     let ef = ef.max(1);
     let mut visited = FastU64Set::with_capacity(ef.saturating_mul(4).max(64));
@@ -1005,11 +1003,10 @@ fn select_neighbors_heuristic(
     extra: Option<(u64, &Elem)>,
 ) -> Vec<u64> {
     select_neighbors_heuristic_with(metric, candidates, max_m, |id| {
-        if let Some((eid, ev)) = extra {
-            if id == eid {
+        if let Some((eid, ev)) = extra
+            && id == eid {
                 return Some(ev);
             }
-        }
         elems.get(&id)
     })
 }
@@ -1451,11 +1448,11 @@ impl MemVecStore {
         let mut is_zero = Vec::new();
         let mut safe_f32 = false;
 
-        if !metric.is_bit() {
-            if let Some(Elem::Dense(first)) = elems.first() {
+        if !metric.is_bit()
+            && let Some(Elem::Dense(first)) = elems.first() {
                 let dim = first.len();
-                if dim > 0 && elems.iter().all(|e| matches!(e, Elem::Dense(v) if v.len() == dim)) {
-                    if let Some(total) = elems.len().checked_mul(dim) {
+                if dim > 0 && elems.iter().all(|e| matches!(e, Elem::Dense(v) if v.len() == dim))
+                    && let Some(total) = elems.len().checked_mul(dim) {
                         flat_dim = dim;
                         flat_f32 = Vec::with_capacity(total);
                         let mut any_zero = false;
@@ -1497,9 +1494,7 @@ impl MemVecStore {
                             _ => false,
                         };
                     }
-                }
             }
-        }
 
         Self { metric, elems, flat_dim, flat_f32, is_zero, safe_f32 }
     }
@@ -1547,7 +1542,7 @@ impl MemVecStore {
 /// in-memory node indices (`usize`), matching `select_neighbors_heuristic_with` exactly.
 fn select_neighbors_heuristic_idx(
     store: &MemVecStore,
-    candidates: &mut Vec<(f64, usize)>,
+    candidates: &mut [(f64, usize)],
     max_m: usize,
     discarded: &mut Vec<usize>,
     selected: &mut Vec<usize>,
@@ -1639,10 +1634,7 @@ fn hnsw_search_layer_greedy_idx(
     mut cur_dist: f64,
     layer: usize,
 ) -> (usize, f64) {
-    loop {
-        let Some(nbs) = neighbors[cur_id].get(layer) else {
-            break;
-        };
+    while let Some(nbs) = neighbors[cur_id].get(layer) {
         let mut improved = false;
         for &nb_id in nbs {
             let d = store.dist(query_idx, nb_id);
@@ -1939,7 +1931,7 @@ fn cmp_dist_id_f32(a: &(f32, u32), b: &(f32, u32)) -> Ordering {
 fn select_neighbors_forward_f32<const M: u8>(
     flat: &[f32],
     dim: usize,
-    candidates: &mut Vec<(f32, u32)>,
+    candidates: &mut [(f32, u32)],
     max_m: usize,
     selected: &mut Vec<u32>,
     discarded: &mut Vec<usize>,
@@ -2944,12 +2936,11 @@ fn hnsw_delete_id(ex: &mut Executor, idx_oid: Oid, info: VectorIndexInfo, rowid:
             if nb_id == rowid {
                 continue;
             }
-            if let Some(mut nb_node) = load_hnsw_node(ex, idx_oid, nb_id, is_bit)? {
-                if let Some(nb_list) = nb_node.neighbors.get_mut(layer) {
+            if let Some(mut nb_node) = load_hnsw_node(ex, idx_oid, nb_id, is_bit)?
+                && let Some(nb_list) = nb_node.neighbors.get_mut(layer) {
                     nb_list.retain(|&id| id != rowid);
                     save_hnsw_node(ex, idx_oid, nb_id, &nb_node)?;
                 }
-            }
         }
     }
     ex.txn().delete(&node_key(idx_oid, rowid))?;
@@ -3734,10 +3725,7 @@ fn search_cached_flat_f32<const M: u8>(
     let mut cur_key = score(cur_idx);
     for lc in (1..=graph.max_level).rev() {
         let layer = lc as usize;
-        loop {
-            let Some(nbs) = graph.upper_neighbors(cur_idx, layer) else {
-                break;
-            };
+        while let Some(nbs) = graph.upper_neighbors(cur_idx, layer) {
             let mut improved = false;
             for &nb in nbs {
                 let k = score(nb as usize);
@@ -4063,7 +4051,6 @@ impl CachedHnswGraph {
                 after = batch.last().map(|(k, _)| k.clone());
             }
         }
-        drop(push_entry);
         if too_large || rowids.is_empty() {
             return Ok(None);
         }
@@ -4180,11 +4167,10 @@ fn acquire_cached_hnsw_graph(
         (key, engine, snap.commit_seq, snap.tree.root())
     };
 
-    if let Ok(mut guard) = hnsw_cache().lock() {
-        if let Some(hit) = guard.get(&key, &engine_arc, commit_seq, root) {
+    if let Ok(mut guard) = hnsw_cache().lock()
+        && let Some(hit) = guard.get(&key, &engine_arc, commit_seq, root) {
             return Ok(Some(hit));
         }
-    }
 
     let Some(built) = CachedHnswGraph::build_from_txn(ex, idx_oid, metric)? else {
         return Ok(None);
@@ -4275,10 +4261,7 @@ impl HnswSearch {
             let mut cur_dist = graph.dist(query, cur_idx);
             for lc in (1..=graph.max_level).rev() {
                 let layer = lc as usize;
-                loop {
-                    let Some(nbs) = graph.upper_neighbors(cur_idx, layer) else {
-                        break;
-                    };
+                while let Some(nbs) = graph.upper_neighbors(cur_idx, layer) {
                     let mut improved = false;
                     for &nb in nbs {
                         let nb_idx = nb as usize;
@@ -4422,10 +4405,7 @@ impl HnswSearch {
                     let mut cur_dist = graph.dist(query, cur_idx);
                     for lc in (1..=graph.max_level).rev() {
                         let layer = lc as usize;
-                        loop {
-                            let Some(nbs) = graph.upper_neighbors(cur_idx, layer) else {
-                                break;
-                            };
+                        while let Some(nbs) = graph.upper_neighbors(cur_idx, layer) {
                             let mut improved = false;
                             for &nb in nbs {
                                 let nb_idx = nb as usize;
@@ -4945,11 +4925,10 @@ impl IvfflatSearch {
     /// non-decreasing distances across expanded centroid batches without letting filtered-out rows
     /// raise the watermark.
     pub fn note_emitted(&mut self, rowid: u64) {
-        if self.mode == IterativeScan::StrictOrder {
-            if let Some(&d) = self.last_batch_dists.get(&rowid) {
+        if self.mode == IterativeScan::StrictOrder
+            && let Some(&d) = self.last_batch_dists.get(&rowid) {
                 self.emitted_watermark = Some(self.emitted_watermark.map_or(d, |w| w.max(d)));
             }
-        }
     }
 
     fn init(&mut self, ex: &mut Executor) -> Result<()> {
@@ -5036,13 +5015,11 @@ impl IvfflatSearch {
                         ]);
                         let elem = Elem::decode_bytes(v, is_bit)?;
                         let d = elem_distance(self.metric, &self.q_elem, &elem);
-                        if self.mode == IterativeScan::StrictOrder {
-                            if let Some(wm) = self.emitted_watermark {
-                                if d < wm {
+                        if self.mode == IterativeScan::StrictOrder
+                            && let Some(wm) = self.emitted_watermark
+                                && d < wm {
                                     continue;
                                 }
-                            }
-                        }
                         found.push((d, rowid));
                     }
                 }

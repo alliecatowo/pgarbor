@@ -136,7 +136,7 @@ fn shown(value: Option<&Datum>) -> String {
 }
 
 fn say(text: String) -> Result<CallOutput> {
-    Ok(CallOutput::Scalar(Datum::Text(text.into())))
+    Ok(CallOutput::Scalar(Datum::Text(text)))
 }
 
 /// Run `symbol` if it is one of these.
@@ -145,7 +145,7 @@ pub(super) fn call(cx: &mut ExecContext, symbol: &str, args: &[Datum]) -> Result
         "dblink_get_pkey" => {
             let name = args.first().and_then(Datum::as_str).ok_or_else(|| PgError::internal("dblink: no relation"))?;
             let columns = primary_key(cx, name)?;
-            let rows = (1i32..).zip(columns).map(|(i, c)| Datum::Record(vec![Datum::Int4(i), Datum::Text(c.into())].into()));
+            let rows = (1i32..).zip(columns).map(|(i, c)| Datum::Record(vec![Datum::Int4(i), Datum::Text(c)].into()));
             CallOutput::Set(rows.collect())
         }
         "dblink_build_sql_insert" | "dblink_build_sql_update" | "dblink_build_sql_delete" => build_sql(cx, symbol, args)?,

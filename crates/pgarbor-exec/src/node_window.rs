@@ -36,7 +36,7 @@
 //!      new rows; for sliding frames use `AggState::retract` when it returns `Ok(true)`, otherwise
 //!      recompute the frame from scratch. `star` aggregates (`count(*) OVER`) take no args.
 //! 5. Emit `input_row ++ results`; rows are emitted in input order, one per `next` call.
-//! `rescan(params)` clears buffers and rescans the input.
+//!    `rescan(params)` clears buffers and rescans the input.
 use std::borrow::Cow;
 use pgarbor_common::ids::FIRST_NORMAL_OID;
 use pgarbor_types::catalog_data::Volatility;
@@ -48,6 +48,9 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, FrameExclusion, FrameUnit
 use crate::node_agg::user_window_aggregate;
 use pgarbor_types::agg::{make_aggregate, AggSpec, AggState};
 use pgarbor_types::catalog_data::{builtin_aggregate, procs_named};
+use pgarbor_catalog::index_am::{default_opclass, opclass_family};
+use pgarbor_catalog::model::IndexMethod;
+use pgarbor_catalog::CatalogEnv;
 use pgarbor_types::compare::not_distinct;
 use pgarbor_types::context::{FuncCtx, TypeEnv};
 use pgarbor_types::registry::base_type;
@@ -100,12 +103,82 @@ struct WinSpec {
     funcs: Vec<WindowCall>,
 }
 
-/// The `in_range` support function for a sort column and offset of these types, as an operator to call.
-fn in_range_function(env: &dyn TypeEnv, column: TypeId, offset: TypeId) -> Result<OpRef> {
-    let column = base_type(env, column.oid);
+/// The `in_range` support function (`BTINRANGE_PROC = 3`) for a sort key and offset of these types,
+/// as an operator to call. Honors `key.using_op`'s btree operator family when specified, falling
+/// back to the default btree opfamily for the key type.
+fn in_range_function(env: &CatalogEnv, key: &SortKeyRt, offset: TypeId) -> Result<OpRef> {
+    const BTINRANGE_PROC: i16 = 3;
+    const BTLESS_STRATEGY: i16 = 1;
+    const BTGREATER_STRATEGY: i16 = 5;
+    let column = base_type(env, key.ty.oid);
+    let offset_oid = base_type(env, offset.oid);
+    let btree = IndexMethod::Btree.am_oid();
+    let user_using_op = key.using_op.as_ref().filter(|o| o.op >= FIRST_NORMAL_OID).is_some();
+
+    let families: Vec<Oid> = if let Some(op) = key.using_op.as_ref().filter(|o| o.op != 0) {
+        let mut fams = env.families_of(op.op, btree, BTLESS_STRATEGY);
+        if fams.is_empty() {
+            fams = env.families_of(op.op, btree, BTGREATER_STRATEGY);
+        }
+        fams
+    } else {
+        default_opclass(env, column, IndexMethod::Btree)
+            .and_then(|opc| opclass_family(env, opc))
+            .into_iter()
+            .collect()
+    };
+
+    for fam in families {
+        let procs = env.family_procs(fam);
+        let found = procs.iter().find(|p| {
+            p.procnum == BTINRANGE_PROC
+                && (p.lefttype == column || p.lefttype == key.ty.oid)
+                && (p.righttype == offset_oid || p.righttype == offset.oid)
+        });
+        if let Some(amproc) = found {
+            if amproc.proc >= FIRST_NORMAL_OID {
+                if let Some(f) = env.snapshot().function(amproc.proc) {
+                    let volatility = match f.volatility {
+                        pgarbor_catalog::model::FuncVolatility::Immutable => Volatility::Immutable,
+                        pgarbor_catalog::model::FuncVolatility::Stable => Volatility::Stable,
+                        pgarbor_catalog::model::FuncVolatility::Volatile => Volatility::Volatile,
+                    };
+                    return Ok(OpRef {
+                        op: 0,
+                        proc: amproc.proc,
+                        name: f.name.clone(),
+                        volatility,
+                        strict: f.strict,
+                        collation: key.collation,
+                    });
+                }
+            } else if let Some(proc) = pgarbor_types::catalog_data::PROCS
+                .iter()
+                .chain(pgarbor_types::catalog_data::PGARBOR_PROCS)
+                .find(|p| p.oid == amproc.proc)
+            {
+                return Ok(OpRef {
+                    op: 0,
+                    proc: proc.oid,
+                    name: proc.name.to_string(),
+                    volatility: proc.volatility,
+                    strict: true,
+                    collation: key.collation,
+                });
+            }
+        }
+    }
+
+    if user_using_op {
+        return Err(PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "RANGE with offset PRECEDING/FOLLOWING is not supported for this operator family",
+        ));
+    }
+
     let found = procs_named("in_range").find(|p| p.arg_types.first() == Some(&column) && p.arg_types.get(2) == Some(&offset.oid));
     let proc = found.ok_or_else(|| PgError::internal("no in_range support function for the frame offset"))?;
-    Ok(OpRef { op: 0, proc: proc.oid, name: proc.name.to_string(), volatility: proc.volatility, strict: true, collation: 0 })
+    Ok(OpRef { op: 0, proc: proc.oid, name: proc.name.to_string(), volatility: proc.volatility, strict: true, collation: key.collation })
 }
 
 fn offset_error(is_start: bool, state: SqlState, what: &str) -> PgError {
@@ -243,7 +316,7 @@ fn range_pos(
     if current.is_null() {
         return Ok(if is_start { peers.start(i) } else { peers.end(i) });
     }
-    let in_range = in_range_function(&ex.se().env, key.ty, off_ty)?;
+    let in_range = in_range_function(&ex.se().env, key, off_ty)?;
     // A descending order turns both the arithmetic and the comparison around.
     let sub = Datum::Bool(preceding != key.descending);
     let less = Datum::Bool(is_start == key.descending);
@@ -361,11 +434,10 @@ fn row_args(ex: &mut Executor, call: &WindowCall, row: &Row) -> Result<Option<Ve
     if call.result_type.oid == pgarbor_types::oids::RECORD {
         crate::record_check::name_record_inputs(ex.cx, &call.args, &mut args)?;
     }
-    if let Some(layout) = crate::json_casts::builder(&call.name).filter(|_| call.func < pgarbor_common::ids::FIRST_NORMAL_OID) {
-        if let Cow::Owned(converted) = crate::json_casts::convert_args(ex.cx, layout, &args, &call.arg_types)? {
+    if let Some(layout) = crate::json_casts::builder(&call.name).filter(|_| call.func < pgarbor_common::ids::FIRST_NORMAL_OID)
+        && let Cow::Owned(converted) = crate::json_casts::convert_args(ex.cx, layout, &args, &call.arg_types)? {
             args = converted;
         }
-    }
     Ok(Some(args))
 }
 
@@ -454,11 +526,10 @@ fn volatile_agg_column(
         let state = st.as_mut().ok_or_else(|| PgError::internal("window aggregate state missing"))?;
         for row in hi..f.end {
             ex.tick(&mut counter)?;
-            if f.excluded.binary_search(&row).is_err() {
-                if let Some(a) = input.args(ex, row)? {
+            if f.excluded.binary_search(&row).is_err()
+                && let Some(a) = input.args(ex, row)? {
                     with_collated_ctx(&*ex.cx, collation, &call.arg_types, call.result_type, |ctx| state.transition(&a, ctx))?;
                 }
-            }
         }
         hi = hi.max(f.end);
         out.push(with_collated_ctx(&*ex.cx, collation, &call.arg_types, call.result_type, |ctx| state.finalize(ctx))?);
@@ -482,32 +553,25 @@ fn agg_inner(ctx: &FuncCtx, spec: &AggSpec, vals: &[Option<Vec<Datum>>], frames:
     let (mut lo, mut hi) = (0usize, 0usize);
     for f in frames {
         let mut ok = false;
-        if let Some(state) = st.as_mut() {
-            if f.start >= lo && f.start <= hi && f.end >= hi {
+        if let Some(state) = st.as_mut()
+            && f.start >= lo && f.start <= hi && f.end >= hi {
                 ok = true;
-                for r in lo..f.start {
-                    if let Some(a) = &vals[r] {
-                        if !state.retract(a, ctx)? {
-                            ok = false;
-                            break;
-                        }
+                for a in vals[lo..f.start].iter().flatten() {
+                    if !state.retract(a, ctx)? {
+                        ok = false;
+                        break;
                     }
                 }
                 if ok {
-                    for r in hi..f.end {
-                        if let Some(a) = &vals[r] {
-                            state.transition(a, ctx)?;
-                        }
+                    for a in vals[hi..f.end].iter().flatten() {
+                        state.transition(a, ctx)?;
                     }
                 }
             }
-        }
         if !ok {
             let mut state = make_aggregate(spec, ctx)?;
-            for r in f.start..f.end {
-                if let Some(a) = &vals[r] {
-                    state.transition(a, ctx)?;
-                }
+            for a in vals[f.start..f.end].iter().flatten() {
+                state.transition(a, ctx)?;
             }
             st = Some(state);
         }
@@ -520,12 +584,11 @@ fn agg_inner(ctx: &FuncCtx, spec: &AggSpec, vals: &[Option<Vec<Datum>>], frames:
         } else {
             let mut all = true;
             for &x in &f.excluded {
-                if let Some(a) = &vals[x] {
-                    if !state.retract(a, ctx)? {
+                if let Some(a) = &vals[x]
+                    && !state.retract(a, ctx)? {
                         all = false;
                         break;
                     }
-                }
             }
             if all {
                 let v = state.finalize(ctx)?;
@@ -618,9 +681,9 @@ fn process_partition(
             cols.push(ntile_column(ex, call, &part)?);
         } else if is_pure_window_function(&call.name) {
             let mut col = Vec::with_capacity(n);
-            for i in 0..n {
+            for (i, frame) in frames.iter().enumerate().take(n) {
                 ex.tick(&mut counter)?;
-                col.push(eval_window_func(ex, call, &part, i, &frames[i])?);
+                col.push(eval_window_func(ex, call, &part, i, frame)?);
             }
             cols.push(col);
         } else {
@@ -741,7 +804,9 @@ impl Stream {
     }
 }
 
-fn read_keyed(ex: &mut Executor, spec: &WinSpec, input: &mut dyn RowSource) -> Result<Option<(Row, Vec<Datum>, Vec<Datum>)>> {
+type KeyedRow = (Row, Vec<Datum>, Vec<Datum>);
+
+fn read_keyed(ex: &mut Executor, spec: &WinSpec, input: &mut dyn RowSource) -> Result<Option<KeyedRow>> {
     let Some(row) = input.next(ex)? else { return Ok(None) };
     let key = eval_exprs(ex, &spec.partition_by, &row)?;
     let order = eval_keys(ex, &spec.order_keys, &row)?;

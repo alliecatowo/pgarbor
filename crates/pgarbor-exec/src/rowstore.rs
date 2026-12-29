@@ -139,7 +139,7 @@ fn decode_tuple_into(
 /// Fast header skip when callers only need the tuple payload bytes (never `RowHeader` fields)
 /// and already know whether the row is moved. Handles the dominant unmarked-fresh case (`0xA8`
 /// + 1-byte varint `xmin`) and frozen legacy rows (`< 0x88`) in a branch; falls back to
-/// `RowHeader::split` for all other headers and corruption checks.
+///   `RowHeader::split` for all other headers and corruption checks.
 #[inline]
 fn split_tuple_fast(rowid: u64, value: &[u8]) -> Result<(bool, &[u8])> {
     let Some(&b0) = value.first() else {
@@ -194,7 +194,7 @@ fn skip_v1_datum(bytes: &[u8], pos: &mut usize) -> Option<()> {
     let tag = *bytes.get(*pos)?;
     *pos += 1;
     match tag {
-        0x00 | 0x01 | 0x02 => {}
+        0x00..=0x02 => {}
         0x03 => *pos = pos.checked_add(2)?,
         0x04 | 0x06 | 0x0C | 0x15 => *pos = pos.checked_add(4)?,
         0x05 | 0x07 | 0x0D | 0x0F | 0x10 => *pos = pos.checked_add(8)?,
@@ -228,7 +228,7 @@ fn decode_v1_single_scalar(bytes: &[u8], ncols: usize, col: usize) -> Option<(u8
     let tag = *bytes.get(pos)?;
     pos += 1;
     let bits = match tag {
-        0x00 | 0x01 | 0x02 => 0u64,
+        0x00..=0x02 => 0u64,
         0x03 => {
             let end = pos.checked_add(2)?;
             let s = bytes.get(pos..end)?;
@@ -304,11 +304,10 @@ fn decode_v1_projected_into(
     if stored_n > ncols || stored_n > bytes.len().saturating_sub(pos) {
         return None;
     }
-    if let Some(flags) = needed {
-        if flags.len() != ncols {
+    if let Some(flags) = needed
+        && flags.len() != ncols {
             return None;
         }
-    }
     out.clear();
     if out.capacity() < ncols {
         out.reserve(ncols - out.capacity());
@@ -319,7 +318,7 @@ fn decode_v1_projected_into(
         pos += 1;
         if !want {
             match tag {
-                0x00 | 0x01 | 0x02 => {}
+                0x00..=0x02 => {}
                 0x03 => pos = pos.checked_add(2)?,
                 0x04 | 0x06 | 0x0C | 0x15 => pos = pos.checked_add(4)?,
                 0x05 | 0x07 | 0x0D | 0x0F | 0x10 => pos = pos.checked_add(8)?,
@@ -1679,14 +1678,12 @@ impl HeapCursor {
             return Ok(None);
         }
         // Check whether `moved` is empty before allocating `StoredRow` buffers on batch 1.
-        if self.share.is_none() && self.buf.is_empty() && !self.exhausted {
-            if let Some(moved) = &mut self.moved {
-                if moved.peek(ex, self.relid, self.query)?.is_none() {
+        if self.share.is_none() && self.buf.is_empty() && !self.exhausted
+            && let Some(moved) = &mut self.moved
+                && moved.peek(ex, self.relid, self.query)?.is_none() {
                     self.no_moved = true;
                     return self.next_row_fast_into(ex, td, needed, need_version, need_tuple, single_col, out);
                 }
-            }
-        }
         let Some(row) = self.next_stored(ex)? else { return Ok(None) };
         decode_tuple_into(td, Some(&row.version), row.tuple(), needed, out)?;
         Ok(Some(row.rowid))
@@ -1732,14 +1729,12 @@ impl HeapCursor {
             return Ok(None);
         }
         // Check whether `moved` is empty before allocating `StoredRow` buffers on batch 1.
-        if self.share.is_none() && self.buf.is_empty() && !self.exhausted {
-            if let Some(moved) = &mut self.moved {
-                if moved.peek(ex, self.relid, self.query)?.is_none() {
+        if self.share.is_none() && self.buf.is_empty() && !self.exhausted
+            && let Some(moved) = &mut self.moved
+                && moved.peek(ex, self.relid, self.query)?.is_none() {
                     self.no_moved = true;
                     return self.next_for_scan_into(ex, td, needed, out);
                 }
-            }
-        }
         let Some(row) = self.next_stored(ex)? else { return Ok(None) };
         decode_tuple_into(td, Some(&row.version), row.tuple(), needed, out)?;
         Ok(Some((row.rowid, row.version)))
@@ -1774,14 +1769,13 @@ impl HeapCursor {
         if self.exhausted {
             return Ok(Some((0, None, true)));
         }
-        if let Some(moved) = &mut self.moved {
-            if !self.no_moved {
+        if let Some(moved) = &mut self.moved
+            && !self.no_moved {
                 if moved.peek(ex, self.relid, self.query)?.is_some() {
                     return Ok(None);
                 }
                 self.no_moved = true;
             }
-        }
         const FAST_FOLD_BATCH: usize = 16_384;
         let prefix = self.relid.to_be_bytes();
         let next = self.relid.checked_add(1).map(|r| r.to_be_bytes());

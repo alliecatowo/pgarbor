@@ -83,6 +83,25 @@ fn is_text_base_type(snap: &pgarbor_catalog::CatalogSnapshot, oid: pgarbor_commo
     })
 }
 
+/// Return `true` when `mask` has an active non-`Keep` policy targeting `col`.
+pub(crate) fn is_column_masked(
+    mask: &crate::context::MaskConfig,
+    col: &pgarbor_plan::plan::ColumnDesc,
+    cx: &ExecContext,
+) -> bool {
+    use pgarbor_catalog::masking::MaskRule;
+    if mask.registry.policies().is_empty() || col.table_oid == 0 || col.column_attnum <= 0 {
+        return false;
+    }
+    let snap = cx.se.env.snapshot();
+    let Some(rel) = snap.relation(col.table_oid) else { return false };
+    let schema = snap.namespace(rel.namespace).map(|n| n.name.as_str()).unwrap_or("public");
+    let Some(col_name) = rel.column(col.column_attnum).map(|c| c.name.as_str()) else { return false };
+    mask.registry.policy_for(schema, &rel.name, col_name).is_some_and(|p| {
+        p.should_mask(&mask.role, &mask.branch) && p.rule != MaskRule::Keep
+    })
+}
+
 /// Apply dynamic masking policies to query output rows using `ColumnDesc::{table_oid, column_attnum}`.
 ///
 /// Validates active keyed policies (`22023` empty salt) and non-text rules (`42804`) before any
@@ -107,12 +126,12 @@ pub(crate) fn apply_result_masking(
     let mut any = false;
     for col in desc {
         let mut resolved = None;
-        if col.table_oid != 0 && col.column_attnum > 0 {
-            if let Some(rel) = snap.relation(col.table_oid) {
+        if col.table_oid != 0 && col.column_attnum > 0
+            && let Some(rel) = snap.relation(col.table_oid) {
                 let schema = snap.namespace(rel.namespace).map(|n| n.name.as_str()).unwrap_or("public");
-                if let Some(col_name) = rel.column(col.column_attnum).map(|c| c.name.as_str()) {
-                    if let Some(policy) = mask.registry.policy_for(schema, &rel.name, col_name) {
-                        if policy.should_mask(mctx.role, mctx.branch) {
+                if let Some(col_name) = rel.column(col.column_attnum).map(|c| c.name.as_str())
+                    && let Some(policy) = mask.registry.policy_for(schema, &rel.name, col_name)
+                        && policy.should_mask(mctx.role, mctx.branch) {
                             if policy.rule.is_keyed() && mask.salt.is_empty() {
                                 return Err(PgError::new(
                                     SqlState::INVALID_PARAMETER_VALUE,
@@ -134,10 +153,7 @@ pub(crate) fn apply_result_masking(
                                 resolved = Some((schema.to_owned(), rel.name.clone(), col_name.to_owned(), policy.rule));
                             }
                         }
-                    }
-                }
             }
-        }
         any |= resolved.is_some();
         targets.push(resolved);
     }

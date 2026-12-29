@@ -261,10 +261,13 @@ impl ColumnAcc {
 }
 
 /// Spill and group-order callbacks passed by `node_agg::AggregateOp`.
+pub(crate) type NewGroupHook<'a> = &'a mut dyn FnMut(&mut Executor, usize, &Datum) -> Result<()>;
+pub(crate) type SpillHook<'a> = &'a mut dyn FnMut(u32, &Row, usize, usize) -> Result<usize>;
+
 pub(crate) struct FastHashHooks<'a> {
     pub mem_limit: usize,
-    pub on_new_group: Option<&'a mut dyn FnMut(&mut Executor, usize, &Datum) -> Result<()>>,
-    pub on_spill: Option<&'a mut dyn FnMut(u32, &Row, usize, usize) -> Result<usize>>,
+    pub on_new_group: Option<NewGroupHook<'a>>,
+    pub on_spill: Option<SpillHook<'a>>,
 }
 
 /// Output of [`run_fast_hash_agg`].

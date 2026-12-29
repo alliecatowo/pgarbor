@@ -129,11 +129,10 @@ pub(super) fn scan(cx: &ExecContext, table: Oid) -> Result<FileRows> {
     for forced in COLUMN_OPTIONS {
         let mut names = Vec::new();
         for (attnum, options) in &foreign.columns {
-            if let Some((_, value)) = options.iter().find(|(n, _)| n == forced) {
-                if boolean(forced, value)? {
+            if let Some((_, value)) = options.iter().find(|(n, _)| n == forced)
+                && boolean(forced, value)? {
                     names.extend(rel.columns.iter().find(|c| c.attnum == *attnum).map(|c| c.name.clone()));
                 }
-            }
         }
         if !names.is_empty() {
             copy.push(option(forced, CopyArg::List(names)));

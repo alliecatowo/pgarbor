@@ -14,7 +14,7 @@
 //!   `pgarbor_catalog::sysfuncs::call_set` (returns a `Vec<Datum>`; wrap in an iterator).
 //! * A scalar function in a FROM item (`FROM now()`, `ProjectSet` of a non-SRF expression): evaluate
 //!   once, yield exactly one row.
-//! The `FuncCtx` borrows only `ex.cx`; the returned iterator must not borrow anything ('static).
+//!   The `FuncCtx` borrows only `ex.cx`; the returned iterator must not borrow anything ('static).
 //!
 //! ## Row shape
 //! A SRF whose result type is a scalar yields one value per row. A SRF returning a composite

@@ -23,7 +23,7 @@
 //!    * `dml_update::apply_update(ex, td, rowid, &existing, new_row, modified_cols)` (BEFORE UPDATE
 //!      triggers, then stored generated columns, constraints,
 //!      heap write, index update, FK hooks); `state.touched.insert(rowid)`; result `Updated`.
-//! The row lock taken by `find_conflict` is released only at transaction end (PG keeps it too).
+//!      The row lock taken by `find_conflict` is released only at transaction end (PG keeps it too).
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::plan::{ConflictPlanAction, ConflictSpec};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
@@ -121,17 +121,15 @@ pub fn insert_or_resolve(
         }
         ready.clear();
         for idx in &computed {
-            if let Some(entry) = index_key::make_entry(ex, idx, 0, &full_row)? {
-                if entry.probe.is_some() {
+            if let Some(entry) = index_key::make_entry(ex, idx, 0, &full_row)?
+                && entry.probe.is_some() {
                     ready.push((idx.oid, entry));
                 }
-            }
         }
-        if !computed.is_empty() {
-            if let Some(found) = index_maint::find_conflict(ex, td, &full_row, Some(&others), lock)? {
+        if !computed.is_empty()
+            && let Some(found) = index_maint::find_conflict(ex, td, &full_row, Some(&others), lock)? {
                 return resolve_conflict(ex, td, root, conflict, &full_row, (found, lock.unwrap_or(LockMode::ForUpdate)), state);
             }
-        }
         let mut clear = true;
         for (idx, entry) in computed.iter().filter_map(|i| Some((i, ready.iter().find(|r| r.0 == i.oid)?))) {
             if let Some(probe) = &entry.1.probe {
@@ -190,11 +188,10 @@ fn resolve_conflict(
     for kind in [pgarbor_sql::ir::WcoKind::RlsConflict, pgarbor_sql::ir::WcoKind::ViewConflict] {
         crate::constraints::check_stored_wco(ex, td, rowid, &existing, kind)?;
     }
-    if let Some(w) = where_ {
-        if !eval::eval_qual(ex, w, &eval_row)? {
+    if let Some(w) = where_
+        && !eval::eval_qual(ex, w, &eval_row)? {
             return Ok(ConflictOutcome::Skipped);
         }
-    }
     let mut new_row = target;
     ex.per_row(|ex| {
         for (attnum, expr) in assignments.iter() {

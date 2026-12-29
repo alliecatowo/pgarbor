@@ -257,11 +257,10 @@ pub(crate) fn forget(cx: &mut ExecContext, relid: Oid, latest: bool) -> Result<(
 
 /// Delete the keys of a range in O(log N) via `RangeDelete` when safe, else in batches.
 pub(crate) fn delete_range(cx: &mut ExecContext, mut lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>, latest: bool) -> Result<()> {
-    if latest && cx.txn.can_bulk_write() {
-        if let (Bound::Included(start), Bound::Excluded(end)) = (&lower, &upper) {
+    if latest && cx.txn.can_bulk_write()
+        && let (Bound::Included(start), Bound::Excluded(end)) = (&lower, &upper) {
             return cx.txn.delete_range(start, end);
         }
-    }
     loop {
         cx.txn.check_interrupts()?;
         let (from, to) = (lower.as_ref().map(Vec::as_slice), upper.as_ref().map(Vec::as_slice));

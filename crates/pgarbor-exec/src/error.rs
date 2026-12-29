@@ -87,8 +87,8 @@ pub fn key_description(ctx: &IoCtx, names: &[String], types: &[TypeId], values: 
 }
 
 /// 23502. Oracle: `null value in column "name" of relation "t" violates not-null constraint`
-/// DETAIL `Failing row contains (2, null, 1.50, y, null).` (note the trailing period), schema/table/
-/// column fields set. `row_desc` comes from [`row_description`].
+///        DETAIL `Failing row contains (2, null, 1.50, y, null).` (note the trailing period), schema/table/
+///        column fields set. `row_desc` comes from [`row_description`].
 pub fn not_null_violation(schema: &str, table: &str, column: &str, row_desc: &str) -> PgError {
     PgError::new(
         SqlState::NOT_NULL_VIOLATION,
@@ -100,7 +100,7 @@ pub fn not_null_violation(schema: &str, table: &str, column: &str, row_desc: &st
 }
 
 /// 23514. Oracle: `new row for relation "t" violates check constraint "t_v_check"` DETAIL
-/// `Failing row contains (5, b, -1.00, q, null).` constraint field set.
+///        `Failing row contains (5, b, -1.00, q, null).` constraint field set.
 pub fn check_violation(schema: &str, table: &str, constraint: &str, row_desc: &str) -> PgError {
     PgError::new(
         SqlState::CHECK_VIOLATION,
@@ -112,8 +112,8 @@ pub fn check_violation(schema: &str, table: &str, constraint: &str, row_desc: &s
 }
 
 /// 23505. Oracle: `duplicate key value violates unique constraint "t_pkey"` DETAIL
-/// `Key (id)=(1) already exists.`; `key_desc` comes from [`key_description`]. `constraint` is the
-/// CONSTRAINT name when the index backs one, else the index name (PG reports the index name).
+///        `Key (id)=(1) already exists.`; `key_desc` comes from [`key_description`]. `constraint` is the
+///        CONSTRAINT name when the index backs one, else the index name (PG reports the index name).
 pub fn unique_violation(schema: &str, table: &str, constraint: &str, key_desc: &str) -> PgError {
     PgError::new(
         SqlState::UNIQUE_VIOLATION,

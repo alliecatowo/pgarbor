@@ -31,9 +31,9 @@
 //!   `set_relation_options`, `set_persistence`, `set_replica_identity`, `set_row_security`).
 //! * DROP COLUMN needs no data work (slots stay; `DropRelationData` for dropped indexes arrives as a
 //!   follow-up).
-//! Tag: `alter.keyword` -> `ALTER TABLE` / `ALTER VIEW` / `ALTER MATERIALIZED VIEW` / `ALTER INDEX` /
-//! `ALTER SEQUENCE` / `ALTER FOREIGN TABLE` / `ALTER TYPE` (same as `BoundStatement::tag()`).
-//! `SET NOT NULL` over NULLs: 23502 `column "a" of relation "t" contains null values`.
+//!   Tag: `alter.keyword` -> `ALTER TABLE` / `ALTER VIEW` / `ALTER MATERIALIZED VIEW` / `ALTER INDEX` /
+//!   `ALTER SEQUENCE` / `ALTER FOREIGN TABLE` / `ALTER TYPE` (same as `BoundStatement::tag()`).
+//!   `SET NOT NULL` over NULLs: 23502 `column "a" of relation "t" contains null values`.
 use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpecKind, CreateTableSpec};
 use pgarbor_catalog::ddl::ext_spec::StatisticsKey;
 use pgarbor_catalog::model::constraint::ConstraintKind;
@@ -75,13 +75,12 @@ fn create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResu
     let uses_storage = spec.kind == pgarbor_catalog::model::RelKind::Table;
     let parent = spec.extra.partition_of.as_ref().and_then(|p| cx.se.env.snapshot().relation(p.parent));
     let inherited = parent.is_some_and(|p| p.access_method != 0);
-    if uses_storage && spec.extra.access_method.is_none() && !inherited {
-        if let Some(name) = cx.se.guc.get("default_table_access_method").filter(|n| n != "heap") {
+    if uses_storage && spec.extra.access_method.is_none() && !inherited
+        && let Some(name) = cx.se.guc.get("default_table_access_method").filter(|n| n != "heap") {
             defaulted = spec.clone();
             defaulted.extra.access_method = Some(name);
             spec = &defaulted;
         }
-    }
     crate::rel_locks::lock_create_table(cx, spec)?;
     if let Some(of) = &spec.extra.partition_of {
         check_not_in_use(cx, cx.se.env.snapshot(), of.parent, "CREATE TABLE .. PARTITION OF")?;
@@ -210,13 +209,11 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
     {
         let snap = cx.se.env.snapshot();
         for &(tbl, cmd) in &commands {
-            if matches!(cmd, AlterTableCmd::SetTablespace(_)) {
-                if let Some(rel) = snap.relation(tbl) {
-                    if matches!(rel.kind, pgarbor_catalog::model::RelKind::Table | pgarbor_catalog::model::RelKind::MatView) {
+            if matches!(cmd, AlterTableCmd::SetTablespace(_))
+                && let Some(rel) = snap.relation(tbl)
+                    && matches!(rel.kind, pgarbor_catalog::model::RelKind::Table | pgarbor_catalog::model::RelKind::MatView) {
                         tablespace_moves.push((tbl, rel.tablespace, rel.persistence == pgarbor_catalog::model::Persistence::Temp));
                     }
-                }
-            }
         }
     }
     let prevalidated = prevalidate_attach_partition_bounds(cx, &commands)?;
@@ -276,8 +273,8 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
             let new_ts = cx.se.env.snapshot().relation(oid).map(|r| r.tablespace);
             if new_ts != Some(old_ts) {
                 let pages = crate::heap_space::relation_pages(&mut *cx, oid)?;
-                if pages > 0 {
-                    if let Some(stats) = cx.txn.stats() {
+                if pages > 0
+                    && let Some(stats) = cx.txn.stats() {
                         let ctx = if is_temp {
                             pgarbor_common::serverstats::IoContext::NormalTempRelation
                         } else {
@@ -294,7 +291,6 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
                         );
                         stats.server().mark_cold(stats.scope(), oid, pages);
                     }
-                }
             }
         }
     }

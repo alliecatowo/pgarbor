@@ -277,11 +277,10 @@ fn create_index(cx: &mut ExecContext, spec: &IndexSpec, concurrently: bool) -> R
     if concurrently {
         return crate::concurrent_index::create(cx, spec);
     }
-    if let Some(name) = &spec.name {
-        if let Some(namespace) = cx.se.env.snapshot().relation(spec.table).map(|r| r.namespace) {
+    if let Some(name) = &spec.name
+        && let Some(namespace) = cx.se.env.snapshot().relation(spec.table).map(|r| r.namespace) {
             lock_new_name(cx, namespace, name).map_err(|e| name_lost_wait(cx, NameIndex::Class, namespace, name, e))?;
         }
-    }
     ddl_command(cx, "CREATE INDEX", |ddl| ddl.create_index(spec))
 }
 
@@ -421,11 +420,10 @@ pub fn exec_create_sequence(cx: &mut ExecContext, spec: &CreateSequenceSpec) -> 
 pub fn exec_create_view(cx: &mut ExecContext, v: &BoundCreateView) -> Result<ExecResult> {
     // A materialized view that names no access method takes `default_table_access_method`.
     let mut spec = std::borrow::Cow::Borrowed(&v.spec);
-    if spec.materialized && spec.access_method.is_none() {
-        if let Some(name) = cx.se.guc.get("default_table_access_method").filter(|n| n != "heap") {
+    if spec.materialized && spec.access_method.is_none()
+        && let Some(name) = cx.se.guc.get("default_table_access_method").filter(|n| n != "heap") {
             spec.to_mut().access_method = Some(name);
         }
-    }
     // Analysis locks what the query names; filling a materialized view reads through views as well.
     crate::rel_locks::lock_queried(cx, &spec.query.depends_on, spec.materialized)?;
     // PG `DefineVirtualRelation` locks the view it replaces.
@@ -434,6 +432,15 @@ pub fn exec_create_view(cx: &mut ExecContext, v: &BoundCreateView) -> Result<Exe
         if let Some(ClassRef::Relation(existing)) = env.snapshot().class_in_namespace(spec.namespace, &spec.name) {
             crate::rel_locks::lock_relation(cx, existing, pgarbor_core::locks::LockMode::AccessExclusive)?;
         }
+    }
+    if spec.materialized {
+        let dep_oids = spec
+            .query
+            .depends_on
+            .iter()
+            .filter(|a| a.class == pgarbor_catalog::model::ObjClass::Relation)
+            .map(|a| a.oid);
+        crate::ctas::check_matview_masking_oids(cx, cx.masking(), dep_oids)?;
     }
     let (_, outcome) = run_ddl(cx, |ddl| ddl.create_view(&spec))
         .map_err(|e| name_lost_wait(cx, NameIndex::Relation, spec.namespace, &spec.name, e))?;

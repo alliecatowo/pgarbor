@@ -74,12 +74,13 @@ struct Place {
 /// What a cursor reads its rows from.
 #[derive(Debug)]
 pub enum Source {
-    Query(Query),
+    Query(Box<Query>),
     /// A query that changes data. The first FETCH starts it and runs all of it (PG `PORTAL_ONE_RETURNING`,
     /// `PORTAL_ONE_MOD_WITH`).
     Unstarted { plan: Box<Plan>, params: Params },
-    /// Rows that have all been read (PG `holdStore`).
-    Rows { rows: Vec<Row>, walk: Walk },
+    /// Rows that have all been read (PG `holdStore`). `masked_for` records `(role, branch)` when
+    /// materialized under an active masking configuration with at least one non-`Keep` policy.
+    Rows { rows: Vec<Row>, walk: Walk, masked_for: Option<(String, String)> },
     /// PG `PORTAL_ACTIVE`: a FETCH is running it.
     Running,
     /// PG `PORTAL_FAILED`.
@@ -126,10 +127,19 @@ fn whole(max_rows: Option<u64>) -> Option<usize> {
     max_rows.map(|n| usize::try_from(n).unwrap_or(usize::MAX))
 }
 
+fn active_mask_key(cx: &ExecContext) -> Option<(String, String)> {
+    let mask = cx.masking()?;
+    let active = mask.registry.policies().iter().any(|p| {
+        p.should_mask(&mask.role, &mask.branch)
+            && p.rule != pgarbor_catalog::masking::MaskRule::Keep
+    });
+    active.then(|| (mask.role.clone(), mask.branch.clone()))
+}
+
 impl Source {
     /// The query `stream`, ready to run, as `cx` was about to run it.
     pub(crate) fn query(stream: PlanStream, cx: &ExecContext) -> Source {
-        Source::Query(Query { stream, params: Params::of(cx) })
+        Source::Query(Box::new(Query { stream, params: Params::of(cx) }))
     }
 
     pub(crate) fn unstarted(plan: &Plan, cx: &ExecContext) -> Source {
@@ -137,7 +147,7 @@ impl Source {
     }
 
     pub fn rows(rows: Vec<Row>) -> Source {
-        Source::Rows { rows, walk: Walk::default() }
+        Source::Rows { rows, walk: Walk::default(), masked_for: None }
     }
 
     /// Run a query that changes data, all of it, and keep its rows with the walk at their start. Any other source
@@ -145,8 +155,9 @@ impl Source {
     fn start(&mut self, cx: Option<&mut ExecContext>) -> Result<()> {
         if let Source::Unstarted { plan, params } = self {
             let cx = cx.ok_or_else(|| PgError::internal("a cursor's query was read outside a statement"))?;
+            let masked_for = active_mask_key(cx);
             let rows = params.during(cx, |cx| crate::build::open_plan(plan, cx)?.fetch(cx, None))?;
-            *self = Source::rows(rows);
+            *self = Source::Rows { rows, walk: Walk::default(), masked_for };
         }
         Ok(())
     }
@@ -159,11 +170,11 @@ impl Source {
                 self.start(cx)?;
                 self.read(None, forward, max_rows)
             }
-            Source::Query(Query { stream, params }) => params.during(cx.ok_or_else(outside)?, |cx| match forward {
-                true => stream.fetch(cx, whole(max_rows)),
-                false => stream.fetch_back(cx, whole(max_rows)),
+            Source::Query(q) => q.params.during(cx.ok_or_else(outside)?, |cx| match forward {
+                true => q.stream.fetch(cx, whole(max_rows)),
+                false => q.stream.fetch_back(cx, whole(max_rows)),
             }),
-            Source::Rows { rows, walk } => {
+            Source::Rows { rows, walk, .. } => {
                 let mut out = Vec::new();
                 while max_rows.is_none_or(|n| (out.len() as u64) < n) {
                     let Some(at) = (if forward { walk.next(rows.len()) } else { walk.prev() }) else {
@@ -184,9 +195,9 @@ impl Source {
 
     fn rewind(&mut self, cx: Option<&mut ExecContext>) -> Result<()> {
         match self {
-            Source::Query(Query { stream, params }) => {
+            Source::Query(q) => {
                 let cx = cx.ok_or_else(|| PgError::internal("a cursor's query was read outside a statement"))?;
-                params.during(cx, |cx| stream.rewind(cx))
+                q.params.during(cx, |cx| q.stream.rewind(cx))
             }
             Source::Rows { walk, .. } => {
                 *walk = Walk::default();
@@ -219,7 +230,8 @@ impl Source {
             let at = usize::try_from(place.pos).ok().filter(|&at| at <= rows.len());
             walk = Walk::at(at.ok_or_else(|| PgError::internal("unexpected end of tuple stream"))?);
         }
-        Ok(Source::Rows { rows, walk })
+        let masked_for = active_mask_key(cx);
+        Ok(Source::Rows { rows, walk, masked_for })
     }
 }
 
@@ -487,6 +499,13 @@ pub fn runs_query(session: SessionKey, txn_id: u64, name: &str) -> Result<bool> 
     with_portal(session, txn_id, name, |p| Ok(matches!(&*p.source.borrow(), Source::Query(_) | Source::Unstarted { .. })))
 }
 
+/// Whether held cursor `name` holds rows materialized under an active masking role.
+pub fn is_kept_masked(session: SessionKey, txn_id: u64, name: &str) -> Result<bool> {
+    with_portal(session, txn_id, name, |p| {
+        Ok(matches!(&*p.source.borrow(), Source::Rows { masked_for: Some(_), .. }))
+    })
+}
+
 fn run_motion(
     cx: Option<&mut ExecContext>,
     session: SessionKey,
@@ -496,18 +515,51 @@ fn run_motion(
     count: i64,
     wanted: bool,
 ) -> Result<(Vec<Row>, u64)> {
-    let (source, scroll, place) = with_portal(session, txn_id, name, |p| Ok((Rc::clone(&p.source), p.scroll, p.place)))?;
+    let (source, scroll, place, columns) =
+        with_portal(session, txn_id, name, |p| Ok((Rc::clone(&p.source), p.scroll, p.place, p.columns.clone())))?;
     let taken = take_ready(&source, name)?;
+    let was_kept_rows = matches!(&taken, Source::Rows { .. });
+    if wanted && was_kept_rows
+        && let Source::Rows { masked_for: Some((mat_role, mat_branch)), .. } = &taken {
+            let matches = cx.as_deref().and_then(ExecContext::masking).is_some_and(|m| {
+                &m.role == mat_role && &m.branch == mat_branch
+            });
+            if !matches {
+                let message = format!(
+                    "permission denied: cannot fetch cursor \"{name}\" materialized under masking role \"{mat_role}\""
+                );
+                source.replace(taken);
+                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, message));
+            }
+        }
     let mut motion = Motion { cx, scroll, place, source: taken };
     let mut out = Vec::new();
     let processed = motion.run(dir, count, wanted.then_some(&mut out));
-    let Motion { place, source: taken, .. } = motion;
+    let Motion { cx, place, source: taken, .. } = motion;
+    let mask_res = if wanted && was_kept_rows && processed.is_ok() {
+        if let Source::Rows { masked_for: None, .. } = &taken {
+            if let Some(cx) = cx.as_deref() {
+                if let Some(mask) = cx.masking().cloned() {
+                    crate::execute::apply_result_masking(&mask, &columns, &mut out, cx)
+                } else {
+                    Ok(())
+                }
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        }
+    } else {
+        Ok(())
+    };
     let under = match &taken {
         Source::Query(query) => query.stream.position(),
         _ => Vec::new(),
     };
     source.replace(if processed.is_ok() { taken } else { Source::Failed });
     let processed = processed?;
+    mask_res?;
     with_portal(session, txn_id, name, |p| {
         (p.place, p.under) = (place, under);
         Ok(())
@@ -836,15 +888,14 @@ pub fn active_sort_memory(session: SessionKey) -> Vec<(String, u64, u64, u64)> {
     let mut out = Vec::new();
     REGISTRY.with(|r| {
         for (_, p) in r.borrow().iter().filter(|((s, _), _)| *s == session) {
-            if let Ok(src) = p.source.try_borrow() {
-                if let Source::Query(q) = &*src {
+            if let Ok(src) = p.source.try_borrow()
+                && let Source::Query(q) = &*src {
                     let mut bufs = Vec::new();
                     q.stream.root.sort_memory(&mut bufs);
                     for (total, blocks, free) in bufs {
                         out.push((p.name.clone(), total, blocks, free));
                     }
                 }
-            }
         }
     });
     out
@@ -912,5 +963,97 @@ mod tests {
         portal("m", 3, true);
         let moved = |dir| fetch_kept(PID, 1, "m", dir, ALL, false).expect("move").1;
         assert_eq!((moved(Direction::Forward), moved(Direction::Backward)), (3, 3));
+    }
+
+    #[test]
+    fn dml_returning_cursor_respects_masking_across_set_role() -> Result<()> {
+        use pgarbor_catalog::masking::{MaskPolicy, MaskRegistry, MaskRule};
+        use pgarbor_plan::context::{PlanContext, PlanOptions};
+        use pgarbor_plan::inline::FunctionInlining;
+        use pgarbor_sql::binder::{BindContext, BindSession};
+
+        let guc = crate::context::NoGuc;
+        let services = crate::context::NoServices;
+        let rng = std::cell::Cell::new(12345u128);
+        let (kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mut txn = crate::memtxn::MemTxn::new();
+        txn.kv = kv;
+        let se = crate::context::SessionEnv::new(env, pgarbor_types::IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+        let session = cx.se.services.session_key();
+        let txn_id = cx.txn.txn_id();
+
+        let bind_plan = |cx: &mut ExecContext, sql: &str| -> Result<(pgarbor_sql::ir::BoundStatement, Option<Plan>)> {
+            let raw = pgarbor_sql::parse_one(sql)?;
+            let bctx = BindContext {
+                env: &cx.se.env,
+                session: BindSession { database: "postgres".to_string() },
+                io_config: cx.se.io.clone(),
+                statement_timestamp: cx.se.txn_ts,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::bind(&raw, &bctx)?;
+            let pctx = PlanContext {
+                env: &cx.se.env,
+                param_types: bound.param_types.clone(),
+                param_values: None,
+                options: PlanOptions::default(),
+                rows_written: None,
+                notices: Default::default(),
+                functions: FunctionInlining::new(|| Ok(crate::spi::bind_context(cx, &cx.se.env, &[], false).into())),
+            };
+            let plan = pgarbor_plan::plan(&bound.statement, &pctx).ok();
+            Ok((bound.statement, plan))
+        };
+
+        let (stmt, plan) = bind_plan(&mut cx, "CREATE TABLE ret_pii (id int, email text)")?;
+        crate::execute::execute(&stmt, plan.as_ref(), &mut cx)?;
+        let (stmt, plan) = bind_plan(&mut cx, "INSERT INTO ret_pii VALUES (1, 'alice@example.com')")?;
+        crate::execute::execute(&stmt, plan.as_ref(), &mut cx)?;
+
+        let mut reg = MaskRegistry::new();
+        reg.register(
+            MaskPolicy::new("public", "ret_pii", "email", MaskRule::Redact)
+                .with_exempt_role("auditor"),
+        );
+        let set_role = |cx: &mut ExecContext, role: &str| {
+            cx.stmt.masking = Some(Rc::new(crate::context::MaskConfig {
+                registry: reg.clone(),
+                role: role.to_owned(),
+                branch: "main".to_owned(),
+                salt: b"salt".to_vec(),
+            }));
+        };
+
+        let (_, ret_plan) = bind_plan(&mut cx, "UPDATE ret_pii SET id = id WHERE id = 1 RETURNING email")?;
+        let ret_plan = ret_plan.expect("update returning plan");
+
+        // 1. Exempt role materializes unmasked DML RETURNING cursor; masked role fetches redacted value.
+        set_role(&mut cx, "auditor");
+        let name_a = "c_ret_audit_exec";
+        end_loop(session, name_a);
+        open(session, Portal::new(name_a, ret_plan.output.clone(), Source::unstarted(&ret_plan, &cx), true, txn_id))?;
+        let (rows, _) = fetch(&mut cx, name_a, Direction::Forward, 1, true)?;
+        assert_eq!(rows, vec![vec![Datum::Text("alice@example.com".into())]]);
+        set_role(&mut cx, "viewer");
+        let (rows, _) = fetch(&mut cx, name_a, Direction::Absolute, 1, true)?;
+        assert_eq!(rows, vec![vec![Datum::Text("[REDACTED]".into())]]);
+        close(session, txn_id, name_a)?;
+
+        // 2. Masked role materializes DML RETURNING cursor; exempt role and fetch_kept are refused (42501).
+        set_role(&mut cx, "viewer");
+        let name_v = "c_ret_view_exec";
+        end_loop(session, name_v);
+        open(session, Portal::new(name_v, ret_plan.output.clone(), Source::unstarted(&ret_plan, &cx), true, txn_id))?;
+        let (rows, _) = fetch(&mut cx, name_v, Direction::Forward, 1, true)?;
+        assert_eq!(rows, vec![vec![Datum::Text("[REDACTED]".into())]]);
+        set_role(&mut cx, "auditor");
+        let err = fetch(&mut cx, name_v, Direction::Absolute, 1, true).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+        let err = fetch_kept(session, txn_id, name_v, Direction::Absolute, 1, true).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+        close(session, txn_id, name_v)?;
+        Ok(())
     }
 }

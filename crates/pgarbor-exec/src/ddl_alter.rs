@@ -18,8 +18,8 @@
 //! * `AddEnumValue`, `RenameEnumValue`, `AlterTypeOwner`, `FunctionAttrs`, `Role`, `RenameRole`, `RoleConfig`,
 //!   `RenameDatabase`, `DatabaseOwner`, `DatabaseConfig`, `DatabaseOptions`, `Owner`, `SchemaOwner`,
 //!   `RenameSchema`, `IndexOptions`, `ViewOptions`, `DomainDefault`, `RelationOwner`: direct calls.
-//! `ALTER TYPE ... ADD VALUE` inside a transaction block is allowed in PG >= 12 (the new label cannot be
-//! used until commit; not enforced in v1).
+//!   `ALTER TYPE ... ADD VALUE` inside a transaction block is allowed in PG >= 12 (the new label cannot be
+//!   used until commit; not enforced in v1).
 //!
 //! Domain validation (PG 18.6 `commands/typecmds.c`, `validateDomainNotNullConstraint` and
 //! `validateDomainCheckConstraint`): NULL column values are skipped by CHECK validation (a NULL passes a
@@ -442,7 +442,7 @@ fn bind_domain_check(cx: &ExecContext, value_type: TypeId, stored: &StoredExpr) 
     let sql = stored.sql.as_str();
     let env = cx.se.stored_text_env();
     let _names = env.enter_stored(&stored.sql, &stored.depends_on);
-    let _casts = env.enter_stored_casts(&stored);
+    let _casts = env.enter_stored_casts(stored);
     let bctx = BindContext {
         env: &env,
         session: BindSession { database: cx.se.services.database_name() },
@@ -638,14 +638,13 @@ fn rename_stored_enum_label(cx: &mut ExecContext, enum_oid: Oid, old: &str, new:
             if column.dropped || column.type_id.oid != enum_oid {
                 continue;
             }
-            if let Some(default) = &mut next.default {
-                if let Some(sql) =
+            if let Some(default) = &mut next.default
+                && let Some(sql) =
                     rename_enum_scalar_default(&default.expr.sql, &enum_name, old, new)?
                 {
                     default.expr.sql = sql;
                     changed = true;
                 }
-            }
             // missing_value is already the type's output representation, and only belongs to
             // this typed column. Compare the complete value, never substrings.
             if column.missing_value.as_deref() == Some(old) {

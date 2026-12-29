@@ -95,11 +95,10 @@ fn merge_documents(format: ExplainFormat, documents: Vec<Vec<String>>) -> Vec<St
     let mut merged = vec![open.to_string()];
     for mut document in documents {
         document.retain(|line| line != open && line != close);
-        if format == ExplainFormat::Json && merged.len() > 1 {
-            if let Some(last) = merged.last_mut() {
+        if format == ExplainFormat::Json && merged.len() > 1
+            && let Some(last) = merged.last_mut() {
                 last.push(',');
             }
-        }
         merged.append(&mut document);
     }
     merged.push(close.to_string());
@@ -252,12 +251,14 @@ fn analyze_lines(
 /// Run `plan` to completion, discarding its rows, and return the per-node actuals with the wall time of
 /// the run. The caller's transaction owns the effects (DML really writes; CREATE TABLE AS fills the new
 /// table). `None` when CREATE TABLE AS skipped an existing table.
+type InstrumentedRun = (Vec<NodeActual>, TriggerReport, f64, Serialization);
+
 fn run_instrumented(
     cx: &mut ExecContext,
     stmt: &BoundStatement,
     plan: &Plan,
     serialize: Option<ExplainSerialize>,
-) -> Result<Option<(Vec<NodeActual>, TriggerReport, f64, Serialization)>> {
+) -> Result<Option<InstrumentedRun>> {
     let mut serialization = Serialization::default();
     let t_exec = Instant::now();
     let (nodes, triggers) = match stmt {

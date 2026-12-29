@@ -20,10 +20,10 @@
 //! * `Semi`: emit `o` at the first match.   * `Anti`: emit `o` if there was no match.
 //! * `Right`: matches as Inner; after the outer side is exhausted emit `NULLs ++ inner` for every inner
 //!   entry (including NULL-key rows) never matched.   * `Full`: Left behavior plus the Right tail.
-//! Candidates of a bucket are walked newest first (the order of PG's chains). Multiple matches produce multiple output rows; emit lazily (keep a pending-output queue so `next`
-//! returns one row per call). Output row = `outer ++ inner` (Semi/Anti: outer only).
-//! `rescan(params)`: rescan the outer child; the build side is reused when the epoch is unchanged,
-//! otherwise rebuilt after rescanning the inner child.
+//!   Candidates of a bucket are walked newest first (the order of PG's chains). Multiple matches produce multiple output rows; emit lazily (keep a pending-output queue so `next`
+//!   returns one row per call). Output row = `outer ++ inner` (Semi/Anti: outer only).
+//!   `rescan(params)`: rescan the outer child; the build side is reused when the epoch is unchanged,
+//!   otherwise rebuilt after rescanning the inner child.
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -845,7 +845,7 @@ fn alias_builtin_type(env: &dyn TypeEnv, ty: TypeId) -> Option<TypeId> {
     if info.typtype != b'b' {
         return None;
     }
-    pgarbor_types::io::builtin_with_input(&info.input).map(|b| TypeId::of(b.oid))
+    pgarbor_types::io::builtin_with_input(info.input).map(|b| TypeId::of(b.oid))
 }
 
 fn resolve_hash_key_type(env: &dyn TypeEnv, o: TypeId, i: TypeId) -> Option<TypeId> {
@@ -881,6 +881,8 @@ fn choose_hash_buckets(rows: f64, width: usize, base_allowed: usize, skew: bool)
     }
     buckets.max(1)
 }
+
+type OuterEntry = (Row, Option<Vec<u8>>, usize);
 
 impl HashJoinOp {
     /// Validate the key lists and build the operator. Key types are compared by type OID: keycodec
@@ -1064,12 +1066,10 @@ impl HashJoinOp {
             && matches!(self.inner_keys[0].kind, ExprKind::InputRef(_))
             && matches!(self.outer_keys[0].ty.oid, oids::INT2 | oids::INT4 | oids::INT8)
             && matches!(self.inner_keys[0].ty.oid, oids::INT2 | oids::INT4 | oids::INT8)
-        {
-            if let (ExprKind::InputRef(oc), ExprKind::InputRef(ic)) = (&self.outer_keys[0].kind, &self.inner_keys[0].kind) {
+            && let (ExprKind::InputRef(oc), ExprKind::InputRef(ic)) = (&self.outer_keys[0].kind, &self.inner_keys[0].kind) {
                 self.int_key = Some((*oc as usize, *ic as usize));
                 return self.build_int(ex, *ic as usize);
             }
-        }
         self.int_key = None;
         let mut table: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
         let mut entries: Vec<InnerEntry> = Vec::new();
@@ -1088,8 +1088,8 @@ impl HashJoinOp {
             if encoded.is_none() && !self.need_tail {
                 continue;
             }
-            if measure_ok {
-                if let (Some((types, _)), Some(sizes)) = (&self.measured, &mut measured_sizes) {
+            if measure_ok
+                && let (Some((types, _)), Some(sizes)) = (&self.measured, &mut measured_sizes) {
                     match raw_minimal_tuple(ex.cx, types, &row) {
                         Some(tuple) => {
                             sizes.push(tuple + hash_join_space::TUPLE_OVERHEAD);
@@ -1100,7 +1100,6 @@ impl HashJoinOp {
                         None => measure_ok = false,
                     }
                 }
-            }
             let hash = encoded.as_deref().map_or(0, hash_bytes_u32);
             if let Some(sp) = spill.as_mut() {
                 sp.total_inner_rows += 1;
@@ -1116,12 +1115,11 @@ impl HashJoinOp {
                 entries.push(InnerEntry { row, matched: false });
                 if let Some(key) = encoded {
                     table.entry(key).or_default().push(idx);
-                    if let Some(nbuckets) = tail_nbuckets {
-                        if sp.nbatch == 1 {
+                    if let Some(nbuckets) = tail_nbuckets
+                        && sp.nbatch == 1 {
                             let h = hash_join_space::hash_keys(ex, &key_types, &values)?;
                             tail_buckets.push(((h as usize) & (nbuckets - 1), idx));
                         }
-                    }
                 } else if tail_nbuckets.is_some() && sp.nbatch == 1 {
                     // PG `ExecHashTableInsert` assigns hashvalue = 0 (bucket 0) to NULL keys.
                     tail_buckets.push((0, idx));
@@ -1170,12 +1168,11 @@ impl HashJoinOp {
             } else {
                 self.report = None;
             }
-        } else if spilled {
-            if let Some(sp) = &spill {
+        } else if spilled
+            && let Some(sp) = &spill {
                 let built = sp.report();
                 self.report = Some(self.prior_report.map_or(built, |before| before.and(built)));
             }
-        }
         self.spill = spill;
         self.data = TableData::Local { table, entries };
         Ok(())
@@ -1208,8 +1205,8 @@ impl HashJoinOp {
             if key.is_none() && !self.need_tail {
                 continue;
             }
-            if measure_ok {
-                if let (Some((types, _)), Some(sizes)) = (&self.measured, &mut measured_sizes) {
+            if measure_ok
+                && let (Some((types, _)), Some(sizes)) = (&self.measured, &mut measured_sizes) {
                     match raw_minimal_tuple(ex.cx, types, &row) {
                         Some(tuple) => {
                             sizes.push(tuple + hash_join_space::TUPLE_OVERHEAD);
@@ -1229,7 +1226,6 @@ impl HashJoinOp {
                         None => measure_ok = false,
                     }
                 }
-            }
             let hash = hash_int_key(key);
             if let Some(sp) = spill.as_mut() {
                 sp.total_inner_rows += 1;
@@ -1245,8 +1241,8 @@ impl HashJoinOp {
                 if let Some(k) = key {
                     let prev = table.insert(k, idx).unwrap_or(NO_NEXT);
                     next_link.push(prev);
-                    if let Some(nbuckets) = tail_nbuckets {
-                        if sp.nbatch == 1 {
+                    if let Some(nbuckets) = tail_nbuckets
+                        && sp.nbatch == 1 {
                             let vd = match key_types[0].oid {
                                 oids::INT2 => Datum::Int2(k as i16),
                                 oids::INT4 => Datum::Int4(k as i32),
@@ -1255,7 +1251,6 @@ impl HashJoinOp {
                             let h = hash_join_space::hash_keys(ex, &key_types, &[vd])?;
                             tail_buckets.push(((h as usize) & (nbuckets - 1), idx));
                         }
-                    }
                 } else {
                     next_link.push(NO_NEXT);
                     if tail_nbuckets.is_some() && sp.nbatch == 1 {
@@ -1308,12 +1303,11 @@ impl HashJoinOp {
             } else {
                 self.report = None;
             }
-        } else if spilled {
-            if let Some(sp) = &spill {
+        } else if spilled
+            && let Some(sp) = &spill {
                 let built = sp.report();
                 self.report = Some(self.prior_report.map_or(built, |before| before.and(built)));
             }
-        }
         self.spill = spill;
         self.data = TableData::LocalInt { table, next_link, entries };
         Ok(())
@@ -1435,8 +1429,8 @@ impl HashJoinOp {
                 // Inner batch is empty and unmatched outer rows are not emitted.
                 // Still forward any outer rows that belong to a higher batch if `nbatch` grew
                 // after `outer_spills[next_batch]` was first written.
-                if let Some((mut outer_reader, min_written)) = outer_finished {
-                    if min_written < current_nbatch {
+                if let Some((mut outer_reader, min_written)) = outer_finished
+                    && min_written < current_nbatch {
                         while let Some((hash, row)) = outer_reader.next()? {
                             ex.tick(&mut self.ticks)?;
                             if let Some(sp) = self.spill.as_mut() {
@@ -1447,7 +1441,6 @@ impl HashJoinOp {
                             }
                         }
                     }
-                }
                 continue;
             }
 
@@ -1465,7 +1458,7 @@ impl HashJoinOp {
 
     /// Pull the next outer row destined for `cur_batch`, spilling rows for higher batches.
     #[inline]
-    fn next_outer_for_batch(&mut self, ex: &mut Executor) -> Result<Option<(Row, Option<Vec<u8>>, usize)>> {
+    fn next_outer_for_batch(&mut self, ex: &mut Executor) -> Result<Option<OuterEntry>> {
         loop {
             let cur_batch = self.spill.as_ref().map_or(0, |s| s.cur_batch);
             if cur_batch == 0 {
@@ -1482,8 +1475,8 @@ impl HashJoinOp {
                 };
                 if let Some((outer_col, _)) = self.int_key {
                     let key = extract_int_key(&row, outer_col)?;
-                    if let Some(sp) = self.spill.as_mut() {
-                        if sp.nbatch > 1 {
+                    if let Some(sp) = self.spill.as_mut()
+                        && sp.nbatch > 1 {
                             let hash = hash_int_key(key);
                             let b = batch_of(hash, sp.nbuckets, sp.nbatch);
                             if b != 0 {
@@ -1492,13 +1485,12 @@ impl HashJoinOp {
                                 continue;
                             }
                         }
-                    }
                     let head = key.map_or(NO_NEXT, |k| self.data.int_head(k));
                     return Ok(Some((row, None, head)));
                 }
                 let key = eval_key(ex, &self.outer_keys, &self.key_cols, &row)?;
-                if let Some(sp) = self.spill.as_mut() {
-                    if sp.nbatch > 1 {
+                if let Some(sp) = self.spill.as_mut()
+                    && sp.nbatch > 1 {
                         let hash = key.as_deref().map_or(0, hash_bytes_u32);
                         let b = batch_of(hash, sp.nbuckets, sp.nbatch);
                         if b != 0 {
@@ -1507,7 +1499,6 @@ impl HashJoinOp {
                             continue;
                         }
                     }
-                }
                 return Ok(Some((row, key, NO_NEXT)));
             }
             let next_spilled = match &mut self.spill {

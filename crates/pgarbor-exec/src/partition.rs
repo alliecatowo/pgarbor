@@ -15,7 +15,7 @@
 //! * [`check_partition_constraint`]: a row of a partition (in its own layout) satisfies its bound and
 //!   every ancestor's bound (DEFAULT: no sibling accepts it). Direct INSERT/UPDATE/COPY into a
 //!   partition and ATTACH/default-partition validation use it.
-//! Partition descriptions are cached per statement in `StmtState::partitions`.
+//!   Partition descriptions are cached per statement in `StmtState::partitions`.
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -395,11 +395,10 @@ pub(crate) fn call_cmp_proc(ex: &mut Executor, proc: Oid, collation: Oid, ty: Ty
 fn find_partition(ex: &mut Executor, info: &PartInfo, key: &[Datum], leaving: bool) -> Result<Option<Oid>> {
     let mut hash: Option<u64> = None;
     for (oid, bound) in info.children.iter().filter(|(oid, _)| leaving || info.leaving != Some(*oid)) {
-        if let ResolvedBound::Hash { .. } = bound {
-            if hash.is_none() {
+        if let ResolvedBound::Hash { .. } = bound
+            && hash.is_none() {
                 hash = Some(row_hash(ex, info, key)?);
             }
-        }
         let h = hash.unwrap_or(0);
         let env = ex.cx.se.env.clone();
         let accepted = partition::bound_accepts_with(

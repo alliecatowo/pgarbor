@@ -45,10 +45,10 @@
 //!   `sortutil::sort_pairs` and feed the sorted rows to `transition`;
 //! * otherwise `state.transition(&arg_values, &FuncCtx)` immediately.
 //! * Finalize the state, using FINALFUNC when specified for a catalog aggregate.
-//! The `FuncCtx` is built like the evaluator's (`eval_call::with_func_ctx`) with `arg_types =
+//!   The `FuncCtx` is built like the evaluator's (`eval_call::with_func_ctx`) with `arg_types =
 //! call.arg_types`, `result_type = call.result_type`.
-//! Memory: all groups are held in memory (no spilling in v1). Call `ex.check_interrupts()` at least
-//! every 1024 input rows.
+//!   Memory: all groups are held in memory (no spilling in v1). Call `ex.check_interrupts()` at least
+//!   every 1024 input rows.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
@@ -342,13 +342,12 @@ impl HashAggSpill {
     /// PG `hashagg_spill_finish`: convert non-empty partitions into `SpillBatch` work items.
     fn finish(self, setno: usize, batches: &mut Vec<SpillBatch>, stats: &mut HashSpillStats) -> Result<()> {
         for (i, writer) in self.partitions.into_iter().enumerate() {
-            if let Some(w) = writer {
-                if self.counts[i] > 0 {
+            if let Some(w) = writer
+                && self.counts[i] > 0 {
                     let reader = w.finish()?;
                     batches.push(SpillBatch { setno, used_bits: self.used_bits, reader });
                     stats.batches += 1;
                 }
-            }
         }
         Ok(())
     }
@@ -708,12 +707,11 @@ pub(crate) fn user_window_aggregate(
     let (mut lo, mut hi) = (0usize, 0usize);
     let mut counter = 0u32;
     for (current, f) in frames.iter().enumerate() {
-        if peers_share_result && f.start == lo && current < hi {
-            if let Some(previous) = out.last().cloned() {
+        if peers_share_result && f.start == lo && current < hi
+            && let Some(previous) = out.last().cloned() {
                 out.push(previous);
                 continue;
             }
-        }
         // A head that moved needs the inverse function, even when FILTER rejected every row that
         // left (nodeWindowAgg.c restarts such a frame).
         let head_kept = f.start == lo || (catalog.inverse.is_some() && f.start > lo && f.start < hi);
@@ -733,11 +731,10 @@ pub(crate) fn user_window_aggregate(
         }
         for row in hi..f.end {
             ex.tick(&mut counter)?;
-            if f.excluded.binary_search(&row).is_err() {
-                if let Some(args) = input.args(ex, row)? {
+            if f.excluded.binary_search(&row).is_err()
+                && let Some(args) = input.args(ex, row)? {
                     catalog.add(ex, &mut state, &args)?;
                 }
-            }
         }
         // A state built around excluded rows cannot be extended.
         (lo, hi) = if f.excluded.is_empty() { (f.start, f.end) } else { (usize::MAX, usize::MAX) };
@@ -1398,32 +1395,28 @@ impl FastAggSpec {
                 }
             }
             (Self::MinInt4 { arg }, FastAgg::MinInt4 { cur }) => {
-                if let Some(v) = arg.eval_int4(row)? {
-                    if cur.is_none_or(|c| v <= c) {
+                if let Some(v) = arg.eval_int4(row)?
+                    && cur.is_none_or(|c| v <= c) {
                         *cur = Some(v);
                     }
-                }
             }
             (Self::MaxInt4 { arg }, FastAgg::MaxInt4 { cur }) => {
-                if let Some(v) = arg.eval_int4(row)? {
-                    if cur.is_none_or(|c| v >= c) {
+                if let Some(v) = arg.eval_int4(row)?
+                    && cur.is_none_or(|c| v >= c) {
                         *cur = Some(v);
                     }
-                }
             }
             (Self::MinInt8 { arg }, FastAgg::MinInt8 { cur }) => {
-                if let Some(v) = arg.eval_int8(row)? {
-                    if cur.is_none_or(|c| v <= c) {
+                if let Some(v) = arg.eval_int8(row)?
+                    && cur.is_none_or(|c| v <= c) {
                         *cur = Some(v);
                     }
-                }
             }
             (Self::MaxInt8 { arg }, FastAgg::MaxInt8 { cur }) => {
-                if let Some(v) = arg.eval_int8(row)? {
-                    if cur.is_none_or(|c| v >= c) {
+                if let Some(v) = arg.eval_int8(row)?
+                    && cur.is_none_or(|c| v >= c) {
                         *cur = Some(v);
                     }
-                }
             }
             (Self::MinFloat8 { arg }, FastAgg::MinFloat8 { cur }) => {
                 if let Some(v) = arg.eval_float8(row)? {
@@ -1757,11 +1750,10 @@ pub fn build_aggregate(_node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) ->
     let fast_int_hash = fast_specs.and_then(|aggs| {
         if sets[0].members == [0] && n.group_keys.len() == 1 && n.group_keys[0].collation == 0 {
             let key_ty_oid = n.group_keys[0].ty.oid;
-            if matches!(key_ty_oid, oids::INT2 | oids::INT4 | oids::INT8) {
-                if let ExprKind::InputRef(slot) = n.group_keys[0].kind {
+            if matches!(key_ty_oid, oids::INT2 | oids::INT4 | oids::INT8)
+                && let ExprKind::InputRef(slot) = n.group_keys[0].kind {
                     return Some(FastIntHashSpec { key_col: slot as usize, key_ty_oid, aggs });
                 }
-            }
         }
         None
     });
@@ -2076,22 +2068,20 @@ fn feed_row(
         if c.share_from.is_some() {
             continue;
         }
-        if let Some(filter) = &c.call.filter {
-            if !eval_qual(ex, filter, row)? {
+        if let Some(filter) = &c.call.filter
+            && !eval_qual(ex, filter, row)? {
                 continue;
             }
-        }
         let mut args: Vec<Datum> = if c.call.star { Vec::new() } else { eval_exprs(ex, &c.call.args, row)? };
         if c.call.result_type.oid == oids::RECORD {
             crate::record_check::name_record_inputs(ex.cx, &c.call.args, &mut args)?;
         }
         // A sort key with its own operator can tell apart values that `=` does not (`USING *<` against `<`), so
         // the repeats of such a call are found after the sort (`drop_repeats`), not as the rows come.
-        if c.call.distinct && !c.sorts_by_operator() {
-            if !insert_distinct(&ex.se().env, c, inst, &args)? {
+        if c.call.distinct && !c.sorts_by_operator()
+            && !insert_distinct(&ex.se().env, c, inst, &args)? {
                 continue;
             }
-        }
         if c.sort_keys.is_empty() {
             inst.transition(ex, c, &args)?;
             if let Some((memory, table, group)) = &mut memory {
@@ -2194,15 +2184,14 @@ fn insert_distinct(
     let key = try_encode_hash_key_vec(env, &c.distinct_cols, args)?;
     match key {
         Some(bytes) => {
-            if inst.has_unkeyed_seen {
-                if let Some(rows) = &inst.seen_rows {
+            if inst.has_unkeyed_seen
+                && let Some(rows) = &inst.seen_rows {
                     for prev in rows {
                         if record_keys_match(env, &c.distinct_cols, prev, args)? {
                             return Ok(false);
                         }
                     }
                 }
-            }
             if !inst.seen.insert(bytes) {
                 return Ok(false);
             }
@@ -2455,16 +2444,16 @@ impl AggregateOp {
                 if allow_spill && !spill_mode && self.total_hashed_groups() > 0 && est_bytes > mem_limit {
                     spill_mode = true;
                     let mut new_limit = mem_limit;
-                    for sj in 0..self.sets.len() {
-                        if !self.sets[sj].members.is_empty() {
-                            let est_groups = (self.tables[sj].groups.len().max(64)) as f64;
-                            let entry_size = if self.tables[sj].groups.is_empty() {
+                    for ((set, table), spill_slot) in self.sets.iter().zip(&self.tables).zip(&mut spills) {
+                        if !set.members.is_empty() {
+                            let est_groups = (table.groups.len().max(64)) as f64;
+                            let entry_size = if table.groups.is_empty() {
                                 DEFAULT_HASH_ENTRY_SIZE
                             } else {
                                 (est_bytes as f64 / self.total_hashed_groups().max(1) as f64).max(DEFAULT_HASH_ENTRY_SIZE)
                             };
                             let (spill, lim) = HashAggSpill::init(0, est_groups, entry_size, hash_mem_limit);
-                            spills[sj] = Some(spill);
+                            *spill_slot = Some(spill);
                             new_limit = lim;
                         }
                     }
@@ -2677,13 +2666,13 @@ impl AggregateOp {
                 }
                 _ => self.input.fold_plain_scalar(ex, single_col, &mut |tag, bits| {
                     // Validate every spec before mutating any accumulator on mismatch.
-                    let all_ok = specs.iter().all(|s| match (*s, tag) {
-                        (FastAggSpec::CountStar | FastAggSpec::CountCol { .. }, _) => true,
-                        (FastAggSpec::SumInt4 { .. } | FastAggSpec::AvgInt4 { .. } | FastAggSpec::MinInt4 { .. } | FastAggSpec::MaxInt4 { .. }, 0x00 | 0x04) => true,
-                        (FastAggSpec::SumInt8 { .. } | FastAggSpec::AvgInt8 { .. } | FastAggSpec::MinInt8 { .. } | FastAggSpec::MaxInt8 { .. }, 0x00 | 0x05) => true,
-                        (FastAggSpec::SumFloat8 { .. } | FastAggSpec::AvgFloat8 { .. } | FastAggSpec::MinFloat8 { .. } | FastAggSpec::MaxFloat8 { .. }, 0x00 | 0x07) => true,
-                        _ => false,
-                    });
+                    let all_ok = specs.iter().all(|s| matches!(
+                        (*s, tag),
+                        (FastAggSpec::CountStar | FastAggSpec::CountCol { .. }, _)
+                            | (FastAggSpec::SumInt4 { .. } | FastAggSpec::AvgInt4 { .. } | FastAggSpec::MinInt4 { .. } | FastAggSpec::MaxInt4 { .. }, 0x00 | 0x04)
+                            | (FastAggSpec::SumInt8 { .. } | FastAggSpec::AvgInt8 { .. } | FastAggSpec::MinInt8 { .. } | FastAggSpec::MaxInt8 { .. }, 0x00 | 0x05)
+                            | (FastAggSpec::SumFloat8 { .. } | FastAggSpec::AvgFloat8 { .. } | FastAggSpec::MinFloat8 { .. } | FastAggSpec::MaxFloat8 { .. }, 0x00 | 0x07)
+                    ));
                     if !all_ok {
                         return Ok(false);
                     }
@@ -2823,7 +2812,7 @@ impl AggregateOp {
                 continue;
             }
             let gi = keys.len(); keys.push(key);
-            for i in 0..naggs { let mut acc = aggs_spec[i].init(); aggs_spec[i].step(&mut acc, &row)?; accs.push(acc); }
+            for spec in aggs_spec.iter().take(naggs) { let mut acc = spec.init(); spec.step(&mut acc, &row)?; accs.push(acc); }
             match key { Some(k) => { map.insert(k, gi); } None => { null_group = Some(gi); } }
             if self.tables[0].slot_order.is_some() && let Some(procs) = self.sets[0].hash_procs.as_deref() {
                 let kd = int_key_to_datum(key_ty_oid, key);

@@ -276,11 +276,10 @@ fn in_body<T>(ex: &mut Executor, idx: usize, f: impl FnOnce(&mut Executor) -> Re
 
 /// Index of CTE `id` in `Runtime::ctes` (normally `id` itself).
 fn cte_index(ex: &Executor, id: u32) -> Result<usize> {
-    if let Some(c) = ex.rt.ctes.get(id as usize) {
-        if c.id == id {
+    if let Some(c) = ex.rt.ctes.get(id as usize)
+        && c.id == id {
             return Ok(id as usize);
         }
-    }
     ex.rt
         .ctes
         .iter()
@@ -451,15 +450,14 @@ fn advance_recursive(ex: &mut Executor, idx: usize) -> Result<()> {
     ex.rt.ctes[idx].body = body;
     if let (Some(began), Some(node)) = (began, node) {
         let ms = began.elapsed().as_secs_f64() * 1000.0;
-        if let Some(stats) = &ex.rt.stats {
-            if let Some(actual) = stats.borrow_mut().get_mut(node) {
+        if let Some(stats) = &ex.rt.stats
+            && let Some(actual) = stats.borrow_mut().get_mut(node) {
                 if actual.loops == 0 {
                     (actual.loops, actual.startup_ms) = (1, ms);
                 }
                 actual.total_ms += ms;
                 actual.rows += if matches!(result, Ok(false)) { 1.0 } else { 0.0 };
             }
-        }
     }
     match result {
         Ok(true) => {

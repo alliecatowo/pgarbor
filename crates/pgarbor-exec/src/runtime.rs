@@ -520,7 +520,7 @@ impl<'r, 'c, 'a> Executor<'r, 'c, 'a> {
     /// Loop helper: increments `*counter` and polls interrupts every 1024th call.
     pub fn tick(&self, counter: &mut u32) -> Result<()> {
         *counter = counter.wrapping_add(1);
-        if *counter % 1024 == 0 {
+        if (*counter).is_multiple_of(1024) {
             self.check_interrupts()?;
         }
         Ok(())
@@ -971,11 +971,10 @@ impl PlanStream {
         notice_marks.clear();
         let mut seen = ex.cx.se.notices.borrow().len();
         loop {
-            if let Some(m) = max_rows {
-                if out.len() >= m {
+            if let Some(m) = max_rows
+                && out.len() >= m {
                     break;
                 }
-            }
             let next = root.next(&mut ex);
             let raised = ex.cx.se.notices.borrow().len();
             if raised > seen {

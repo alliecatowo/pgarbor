@@ -1461,7 +1461,10 @@ impl Session {
             Ok((portal.columns.clone(), portal.binary))
         })?;
         let count = if max_rows == 0 { cursors::ALL } else { i64::from(max_rows) };
-        let (rows, processed) = if cursors::runs_query(session, txn, name)? {
+        let need_exec = cursors::runs_query(session, txn, name)?
+            || self.masking().is_some()
+            || cursors::is_kept_masked(session, txn, name)?;
+        let (rows, processed) = if need_exec {
             self.set_output_left(true);
             let fetched = self.read_on(|cx| cursors::fetch(cx, name, cursors::Direction::Forward, count, true));
             self.set_output_left(false);
@@ -1520,7 +1523,10 @@ impl Session {
         let (session, txn) = (self.session_key(), self.cursor_txn());
         let (direction, count) = cursors::Direction::of(direction);
         let columns = cursors::with_portal(session, txn, name, |portal| Ok(portal.columns.clone()))?;
-        let (rows, processed) = if cursors::runs_query(session, txn, name)? {
+        let need_exec = cursors::runs_query(session, txn, name)?
+            || self.masking().is_some()
+            || cursors::is_kept_masked(session, txn, name)?;
+        let (rows, processed) = if need_exec {
             self.read_on(|cx| cursors::fetch(cx, name, direction, count, !moving))?
         } else {
             cursors::fetch_kept(session, txn, name, direction, count, !moving)?

@@ -41,7 +41,7 @@ const ROWVER_FLAGS_MASK: u8 = 0x57;
 /// Extract the value of column `col_idx` (0-based) directly from raw stored row bytes if the
 /// tuple header and preceding columns match simple encodings. Returns `None` to fall back to the
 /// general decoder.
-fn seek_raw_column<'a>(stored: &'a [u8], rowid: u64, col_idx: usize) -> Option<&'a [u8]> {
+fn seek_raw_column(stored: &[u8], rowid: u64, col_idx: usize) -> Option<&[u8]> {
     let (_, mut rest) = RowHeader::split(rowid, stored).ok()?;
     let (&ver, after_ver) = rest.split_first()?;
     if ver != TUPLE_V1 && ver != TUPLE_V2 {
@@ -733,13 +733,15 @@ fn radix_sort_u64_pairs(entries: &mut Vec<(u64, u64)>) {
     }
 }
 
+type ScalarIntBuildResult = (BulkBuildStats, bool, Option<(u32, u64)>);
+
 fn try_build_scalar_int_index(
     ex: &mut Executor,
     td: &TableDesc,
     idx: &IndexDesc,
     check: bool,
     heap_spec: Option<&RawHeapSpec>,
-) -> Result<Option<(BulkBuildStats, bool, Option<(u32, u64)>)>> {
+) -> Result<Option<ScalarIntBuildResult>> {
     if idx.keys.len() != 1
         || !idx.include.is_empty()
         || idx.predicate.is_some()

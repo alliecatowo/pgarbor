@@ -19,8 +19,8 @@
 //!   way; `ForeignKey` where `table == oid` -> `fks_out`; `foreign_keys_referencing(oid)` -> `fks_in`
 //!   (names resolved through the snapshot; NOT ENFORCED constraints omitted);
 //! * non-btree indexes and invalid indexes (`valid == false`) are skipped for maintenance.
-//! Errors: unknown OID or a non-table relation kind -> XX000 `cache lookup failed for relation N`
-//! (`error::relation_vanished`).
+//!   Errors: unknown OID or a non-table relation kind -> XX000 `cache lookup failed for relation N`
+//!   (`error::relation_vanished`).
 use crate::plfunc::{LANG_C, LANG_INTERNAL};
 use std::rc::Rc;
 
@@ -807,13 +807,11 @@ fn expand_virtual_columns(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, e
         return Ok(expr);
     }
     expr.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
-        if let ExprKind::Column(c) = &node.kind {
-            if c.levels_up == 0 && c.rt_index == 1 {
-                if let Some((_, g)) = gens.iter().find(|(a, _)| *a == c.attnum) {
+        if let ExprKind::Column(c) = &node.kind
+            && c.levels_up == 0 && c.rt_index == 1
+                && let Some((_, g)) = gens.iter().find(|(a, _)| *a == c.attnum) {
                     return Ok(g.clone());
                 }
-            }
-        }
         Ok(node)
     })
 }
@@ -916,7 +914,7 @@ fn bind_stored_text_as(
         None => Ok(bound),
         // The text leaves the implicit cast to the column type out; the casts recorded with it do not.
         Some((name, ty)) => {
-            let _casts = env.enter_stored_casts(&stored);
+            let _casts = env.enter_stored_casts(stored);
             coerce_assignment(&mut binder, &BoundArg::new(bound, None), name, ty)
         }
     }

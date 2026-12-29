@@ -77,11 +77,10 @@ impl BranchOriginInfo {
         if self.has_parent {
             return Some(DisableReason::ForkedBranch);
         }
-        if let Some(expected) = self.expected_db_uuid {
-            if expected != self.current_db_uuid {
+        if let Some(expected) = self.expected_db_uuid
+            && expected != self.current_db_uuid {
                 return Some(DisableReason::ContainerUuidMismatch);
             }
-        }
         None
     }
 }
