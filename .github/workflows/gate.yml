@@ -137,7 +137,26 @@ jobs:
           uv run --frozen python -m pgarbor_harness.runner.embedded --json \
             --binary ../target/debug/examples/embedded_case --timeout 60 \
             --jobs "$(nproc)" --out ../out/c > /dev/null 2> ../out/corpus.log || true
-          test -s ../out/c/results.jsonl
+          uv run --frozen python -c '
+          import json, pathlib, sys
+          p = pathlib.Path("../out/c/results.jsonl")
+          if not p.is_file() or p.stat().st_size == 0:
+              sys.exit("results.jsonl is missing or empty")
+          rows = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+          expected_root = pathlib.Path("../tests/expected")
+          expected_count = sum(1 for _ in expected_root.rglob("*.json")) if expected_root.is_dir() else 0
+          min_rows = max(1, expected_count // 2)
+          if len(rows) < min_rows:
+              sys.exit(f"results.jsonl has unexpectedly few rows: {len(rows)} (expected >= {min_rows})")
+          for i, ln in enumerate(rows, 1):
+              try:
+                  obj = json.loads(ln)
+              except json.JSONDecodeError as exc:
+                  sys.exit(f"results.jsonl line {i} is invalid JSON: {exc}")
+              if not isinstance(obj, dict):
+                  sys.exit(f"results.jsonl line {i} is not a JSON object")
+          print(f"Verified {len(rows)} JSONL rows in {p} (expected_count={expected_count})")
+          '
 
       - name: Harness tests (harness and tests lanes)
         id: pytest

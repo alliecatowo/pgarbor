@@ -402,15 +402,31 @@ export async function open(options = {}) {
     throw new TypeError('open() requires options.module or options.createModule');
   }
 
-  const db = new PgarborWasm(mod, {
-    createModule,
-    coordinator: options.coordinator || null,
-    ownsCoordinator: options.ownsCoordinator,
-    initialized: false,
-  });
+  const coordinator = options.coordinator || null;
+  const ownsCoordinator = options.ownsCoordinator !== undefined
+    ? Boolean(options.ownsCoordinator)
+    : Boolean(coordinator);
 
-  if (options.bytes !== undefined && options.bytes !== null) {
-    await db.importBytes(options.bytes);
+  try {
+    const db = new PgarborWasm(mod, {
+      createModule,
+      coordinator,
+      ownsCoordinator: options.ownsCoordinator,
+      initialized: false,
+    });
+
+    if (options.bytes !== undefined && options.bytes !== null) {
+      await db.importBytes(options.bytes);
+    }
+    return db;
+  } catch (err) {
+    if (ownsCoordinator && coordinator && typeof coordinator.close === 'function') {
+      try {
+        coordinator.close();
+      } catch {
+        // Preserve original assertModule/importBytes error.
+      }
+    }
+    throw err;
   }
-  return db;
 }

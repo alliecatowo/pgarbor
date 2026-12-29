@@ -217,16 +217,17 @@ public sealed class PGArborClient
         }
 
         using var proc = Process.Start(psi) ?? throw new PGArborException("Failed to start pgarbor CLI.");
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
+        var stderrTask = proc.StandardError.ReadToEndAsync(ct);
         try
         {
-            var stdoutTask = proc.StandardOutput.ReadToEndAsync(ct);
-            var stderrTask = proc.StandardError.ReadToEndAsync(ct);
             Exception? stdinError = null;
             try
             {
                 if (!string.IsNullOrEmpty(stdin))
                 {
                     await proc.StandardInput.WriteAsync(stdin.AsMemory(), ct).ConfigureAwait(false);
+                    await proc.StandardInput.FlushAsync(ct).ConfigureAwait(false);
                 }
                 proc.StandardInput.Close();
             }
@@ -290,6 +291,13 @@ public sealed class PGArborClient
                     // Process exited between HasExited check and Kill.
                 }
             }
+            // Observe stdout/stderr tasks on cancellation or early failure so faults do not go unobserved.
+            _ = stdoutTask.ContinueWith(
+                static t => _ = t.Exception,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
+            _ = stderrTask.ContinueWith(
+                static t => _ = t.Exception,
+                TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously);
         }
     }
 

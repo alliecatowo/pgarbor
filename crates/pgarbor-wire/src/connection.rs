@@ -110,8 +110,6 @@ fn run_replication_session(
     mut session: pgarbor::Session,
     branch: &pgarbor::BranchRef,
     conn_id: u64,
-    pool_ref: Option<&crate::pool::ConnectionPool<crate::pool::PoolSlot>>,
-    pool_guard: &Option<crate::pool::PoolGuard<crate::pool::PoolSlot>>,
 ) {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         crate::logical_repl::run_walsender(
@@ -139,13 +137,6 @@ fn run_replication_session(
         }
     }
     session.close();
-    if let Some(pool) = pool_ref
-        && pool_guard.as_ref().is_some_and(|g| !g.is_discarded())
-        && !pool.config().reset_sql.is_empty()
-        && !pool.has_reset_fn()
-    {
-        pool.record_reset();
-    }
     if let Ok(mut io) = shared_io.try_borrow_mut() { io.shutdown(); }
 }
 
@@ -318,7 +309,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
 
     let shared_io = std::rc::Rc::new(std::cell::RefCell::new(io));
     if replication_mode == crate::repl_proto::ReplicationMode::Database {
-        run_replication_session(&shared_io, shared, session, &branch, conn_id, pool_ref, &_pool_guard);
+        run_replication_session(&shared_io, shared, session, &branch, conn_id);
         return Ok(());
     }
     let copy_handle = crate::copy::install(&mut session, &shared_io, shared.config.idle_poll);
@@ -369,13 +360,6 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         }
     }
     session.close();
-    if let Some(pool) = pool_ref
-        && _pool_guard.as_ref().is_some_and(|g| !g.is_discarded())
-        && !pool.config().reset_sql.is_empty()
-        && !pool.has_reset_fn()
-    {
-        pool.record_reset();
-    }
     if let Ok(mut io) = shared_io.try_borrow_mut() { io.shutdown(); }
     Ok(())
 }
@@ -745,5 +729,30 @@ mod duplex_e2e {
         );
         let snap = pool.stats().snapshot();
         assert!(snap.resets_total >= 3, "expected real resets counted, got {snap:?}");
+    }
+
+    #[test]
+    fn session_pool_without_reset_fn_does_not_fake_resets_total() {
+        let pool = crate::pool::ConnectionPool::new(
+            crate::pool::PoolConfig {
+                mode: crate::pool::PoolMode::Session,
+                max_backends: 1,
+                max_waiters: 1,
+                wait_timeout: std::time::Duration::from_millis(200),
+                reset_sql: crate::pool::DEFAULT_RESET_SQL.into(),
+            },
+            vec![crate::pool::PoolSlot { id: 0 }],
+        )
+        .expect("pool");
+        let db = pgarbor::Database::in_memory().expect("db");
+        let mut cfg = crate::ServerConfig::loopback("main");
+        cfg.pool = Some(Arc::new(pool.clone()));
+        let shared = crate::shared::Shared::new(db, cfg);
+        let mut input = startup();
+        query(&mut input, "SELECT 1");
+        frame(&mut input, b'X', &[]);
+        let (stream, _out) = crate::transport::scripted(input);
+        run_connection(&shared, stream).expect("run");
+        assert_eq!(pool.stats().snapshot().resets_total, 0);
     }
 }

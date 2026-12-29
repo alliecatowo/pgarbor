@@ -378,30 +378,292 @@ describe('Wave 44 OPFS & WASM hardening', () => {
     coord.close();
   });
 
-  it('detects re-entrant lock acquisition instead of deadlocking', async () => {
+  it('serializes concurrent callers on the same coordinator with WebLocks and FIFO no-locks fallback', async () => {
+    // With WebLocks: concurrent exclusive calls on the SAME instance serialize cleanly (no false re-entrancy error).
     const coord = createOpfsCoordinator({
-      fileName: 'reent.pga',
+      fileName: 'concurrent-weblocks.pga',
       locks: createMockWebLocks(),
       storage: createAdvancedMockStorage(),
       BroadcastChannel: createMockBroadcastChannelClass(),
       lockTimeoutMs: 50,
     });
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const run = (val) => coord.withExclusiveLock(async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 10));
+      inFlight -= 1;
+      return val;
+    });
+    const results = await Promise.all([run('a'), run('b'), run('c')]);
+    assert.deepEqual(results, ['a', 'b', 'c']);
+    assert.equal(maxInFlight, 1);
 
+    // True nested re-entrancy times out with LockTimeoutError (55P03) instead of deadlocking.
     await assert.rejects(
       () => coord.withExclusiveLock(async () => {
         await coord.readBytes();
       }),
-      /Re-entrant lock acquisition/,
+      (err) => err instanceof LockTimeoutError && err.sqlstate === '55P03',
     );
-    await assert.rejects(
-      () => coord.transact(async () => {
-        await coord.writeBytes(new Uint8Array([1]));
-      }),
-      /Re-entrant lock acquisition/,
-    );
-    // Coordinator remains usable after rejected re-entrant calls.
     await coord.writeBytes(new Uint8Array([7, 8]));
     assert.deepEqual([...(await coord.readBytes())], [7, 8]);
+    coord.close();
+
+    // Without navigator.locks: FIFO promise-queue mutex serializes concurrent callers in order and recovers from errors.
+    const fallback = createOpfsCoordinator({
+      fileName: 'concurrent-nolocks.pga',
+      locks: null,
+      storage: createAdvancedMockStorage(),
+      BroadcastChannel: createMockBroadcastChannelClass(),
+      lockTimeoutMs: 200,
+    });
+    const order = [];
+    let active = 0;
+    let maxActive = 0;
+    const p1 = fallback.withExclusiveLock(async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      order.push('start-1');
+      await new Promise((r) => setTimeout(r, 20));
+      order.push('end-1');
+      active -= 1;
+      throw new Error('boom-1');
+    });
+    const p2 = fallback.withExclusiveLock(async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      order.push('start-2');
+      await new Promise((r) => setTimeout(r, 5));
+      order.push('end-2');
+      active -= 1;
+      return 2;
+    });
+    const p3 = fallback.withExclusiveLock(async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      order.push('start-3');
+      order.push('end-3');
+      active -= 1;
+      return 3;
+    });
+    await assert.rejects(() => p1, /boom-1/);
+    assert.equal(await p2, 2);
+    assert.equal(await p3, 3);
+    assert.equal(maxActive, 1);
+    assert.deepEqual(order, ['start-1', 'end-1', 'start-2', 'end-2', 'start-3', 'end-3']);
+
+    // Timeout on fallback mutex works too.
+    let releaseBlocker;
+    const blocker = fallback.withExclusiveLock(() => new Promise((r) => { releaseBlocker = r; }));
+    await assert.rejects(
+      () => fallback.withExclusiveLock(() => 'late', { timeoutMs: 20 }),
+      (err) => err instanceof LockTimeoutError && err.sqlstate === '55P03',
+    );
+    releaseBlocker();
+    await blocker;
+    fallback.close();
+  });
+
+  it('guards tmpSyncHandle.close() errors inside catch so cleanup, fallback, and original error survive', async () => {
+    const files = new Map();
+    files.set('orig.pga', new Uint8Array([9, 9]));
+    let removedTmp = false;
+    const secErr = new Error('write denied');
+    secErr.name = 'SecurityError';
+    const storage = {
+      async getDirectory() {
+        return {
+          async getFileHandle(name, fhOpts) {
+            if (!files.has(name) && fhOpts && fhOpts.create) {
+              files.set(name, new Uint8Array(0));
+            }
+            return {
+              async createSyncAccessHandle() {
+                return {
+                  write() {
+                    throw secErr;
+                  },
+                  truncate() {},
+                  flush() {},
+                  close() {
+                    throw new Error('close exploded');
+                  },
+                };
+              },
+              async move(newName) {
+                files.set(newName, files.get(name));
+                files.delete(name);
+              },
+            };
+          },
+          async removeEntry(name) {
+            if (name === 'orig.pga.tmp') removedTmp = true;
+            files.delete(name);
+          },
+        };
+      },
+    };
+    const coord = createOpfsCoordinator({
+      fileName: 'orig.pga',
+      locks: createMockWebLocks(),
+      storage,
+      BroadcastChannel: createMockBroadcastChannelClass(),
+    });
+    const res = await coord.writeBytes(new Uint8Array([1, 2, 3]), 'fallback');
+    assert.equal(removedTmp, true, '.tmp file must be cleaned up even when close() throws');
+    assert.equal(res.persistent, false, 'memory fallback must still run on SecurityError');
+    assert.deepEqual([...(await coord.readBytes())], [1, 2, 3]);
+    assert.deepEqual([...files.get('orig.pga')], [9, 9]);
+    coord.close();
+
+    // Non-access-denied error must not be masked by close() throwing.
+    const ioErr = new Error('original disk io error');
+    const ioStorage = {
+      async getDirectory() {
+        return {
+          async getFileHandle() {
+            return {
+              async createSyncAccessHandle() {
+                return {
+                  write() { throw ioErr; },
+                  truncate() {},
+                  flush() {},
+                  close() { throw new Error('secondary close error'); },
+                };
+              },
+              async move() {},
+            };
+          },
+          async removeEntry() {},
+        };
+      },
+    };
+    const ioCoord = createOpfsCoordinator({
+      fileName: 'io.pga',
+      locks: createMockWebLocks(),
+      storage: ioStorage,
+      BroadcastChannel: createMockBroadcastChannelClass(),
+    });
+    await assert.rejects(() => ioCoord.writeBytes(new Uint8Array([4, 5])), (err) => err === ioErr);
+    ioCoord.close();
+  });
+
+  it('guards BroadcastChannel constructor and postMessage failures without failing committed writes', async () => {
+    class ThrowingCtorBC {
+      constructor() {
+        throw new Error('BroadcastChannel blocked');
+      }
+    }
+    const c1 = createOpfsCoordinator({
+      fileName: 'bc-ctor.pga',
+      locks: createMockWebLocks(),
+      storage: createAdvancedMockStorage({ withMove: true }),
+      BroadcastChannel: ThrowingCtorBC,
+    });
+    const w1 = await c1.writeBytes(new Uint8Array([1, 2]), 'ctor-ok');
+    assert.equal(w1.persistent, true);
+    c1.close();
+
+    class ThrowingPostBC {
+      constructor() {
+        this.onmessage = null;
+      }
+      postMessage() {
+        throw new Error('channel closed');
+      }
+      close() {
+        throw new Error('close failed');
+      }
+    }
+    const storage = createAdvancedMockStorage({ withMove: true });
+    const c2 = createOpfsCoordinator({
+      fileName: 'bc-post.pga',
+      locks: createMockWebLocks(),
+      storage,
+      BroadcastChannel: ThrowingPostBC,
+    });
+    const w2 = await c2.writeBytes(new Uint8Array([8, 9]), 'post-ok');
+    assert.equal(w2.persistent, true);
+    assert.deepEqual([...storage.files.get('bc-post.pga')], [8, 9]);
+    c2.close();
+  });
+
+  it('closes owned coordinator when open() fails in assertModule() or importBytes()', async () => {
+    const makeCoord = () => {
+      const c = createOpfsCoordinator({
+        fileName: 'open-fail.pga',
+        locks: createMockWebLocks(),
+        storage: createAdvancedMockStorage(),
+        BroadcastChannel: createMockBroadcastChannelClass(),
+      });
+      let closed = 0;
+      const orig = c.close.bind(c);
+      c.close = () => { closed += 1; orig(); };
+      return { coord: c, getClosed: () => closed };
+    };
+
+    const owned1 = makeCoord();
+    await assert.rejects(
+      () => open({ module: {}, coordinator: owned1.coord }),
+      TypeError,
+    );
+    assert.equal(owned1.getClosed(), 1);
+
+    const owned2 = makeCoord();
+    await assert.rejects(
+      () => open({
+        module: createMockWasmModule({ open_image: () => { throw new Error('corrupt image'); } }),
+        bytes: new Uint8Array([1, 2]),
+        coordinator: owned2.coord,
+      }),
+      /corrupt image/,
+    );
+    assert.equal(owned2.getClosed(), 1);
+
+    const shared = makeCoord();
+    await assert.rejects(
+      () => open({
+        module: createMockWasmModule({ open_image: () => { throw new Error('corrupt image'); } }),
+        bytes: new Uint8Array([1, 2]),
+        coordinator: shared.coord,
+        ownsCoordinator: false,
+      }),
+      /corrupt image/,
+    );
+    assert.equal(shared.getClosed(), 0);
+    shared.coord.close();
+  });
+
+  it('wraps version at MAX_SAFE_INTEGER and preserves stale flag on concurrent broadcast during read', async () => {
+    const BC = createMockBroadcastChannelClass();
+    const storage = createAdvancedMockStorage({ withMove: true });
+    const coord = createOpfsCoordinator({
+      fileName: 'edge.pga',
+      tabId: 'tab-a',
+      locks: createMockWebLocks(),
+      storage,
+      BroadcastChannel: BC,
+    });
+    coord.version = Number.MAX_SAFE_INTEGER;
+    const res = await coord.writeBytes(new Uint8Array([1]), 'wrap');
+    assert.equal(Number.isSafeInteger(res.version), true);
+    assert.equal(res.version, 1);
+
+    const peer = new BC(coord.channelName);
+    let injected = false;
+    const origGetDir = storage.getDirectory.bind(storage);
+    storage.getDirectory = async () => {
+      if (!injected) {
+        injected = true;
+        peer.postMessage({ type: 'db-changed', fileName: 'edge.pga', tabId: 'tab-b', version: 2 });
+      }
+      return origGetDir();
+    };
+    await coord.readBytes();
+    assert.equal(coord.stale, true, 'broadcast arriving during readBytes() must keep stale=true');
+    peer.close();
     coord.close();
   });
 

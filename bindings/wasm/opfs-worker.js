@@ -43,6 +43,15 @@ function cloneBytes(bytes) {
   return copy;
 }
 
+function safeClose(handle) {
+  if (!handle || typeof handle.close !== 'function') return;
+  try {
+    handle.close();
+  } catch {
+    // Best-effort close so original error and cleanup still proceed.
+  }
+}
+
 /**
  * Error raised when acquiring the WebLock exceeds `lockTimeoutMs`.
  * Uses PostgreSQL `lock_not_available` SQLSTATE (`55P03`).
@@ -108,12 +117,21 @@ export class OpfsCoordinator {
     this.stale = false;
     this.persistent = Boolean(this._storage && typeof this._storage.getDirectory === 'function');
     this._memoryBytes = null;
-    this._lockHeld = false;
+    this._fallbackLocked = false;
+    this._fallbackQueue = [];
+    this._broadcastSeq = 0;
     this._closed = false;
 
-    this._channel = BC ? new BC(this.channelName) : null;
-    if (this._channel) {
-      this._channel.onmessage = (event) => this._handleBroadcast(event && event.data);
+    this._channel = null;
+    if (BC) {
+      try {
+        const channel = new BC(this.channelName);
+        channel.onmessage = (event) => this._handleBroadcast(event && event.data);
+        this._channel = channel;
+      } catch {
+        // Sandboxed or restricted contexts may throw SecurityError on BroadcastChannel.
+        this._channel = null;
+      }
     }
   }
 
@@ -122,6 +140,7 @@ export class OpfsCoordinator {
     if (msg.type !== 'db-changed' || msg.fileName !== this.fileName) return;
     if (msg.tabId === this.tabId) return;
     if (!Number.isSafeInteger(msg.version) || msg.version < 0) return;
+    this._broadcastSeq += 1;
     this.version = Math.max(this.version, msg.version);
     this.stale = true;
     for (const listener of [...this._listeners]) {
@@ -134,7 +153,7 @@ export class OpfsCoordinator {
   }
 
   _broadcastChange(reason) {
-    this.version += 1;
+    this.version = this.version >= Number.MAX_SAFE_INTEGER ? 1 : this.version + 1;
     this.stale = false;
     const msg = {
       type: 'db-changed',
@@ -145,7 +164,11 @@ export class OpfsCoordinator {
       reason,
     };
     if (this._channel) {
-      this._channel.postMessage(msg);
+      try {
+        this._channel.postMessage(msg);
+      } catch {
+        // Never fail an already-committed write if cross-tab notification fails.
+      }
     }
     return msg;
   }
@@ -165,6 +188,69 @@ export class OpfsCoordinator {
     };
   }
 
+  _pumpFallbackQueue() {
+    while (!this._fallbackLocked && this._fallbackQueue.length > 0) {
+      const next = this._fallbackQueue.shift();
+      if (next.cancelled) continue;
+      this._fallbackLocked = true;
+      next.grant();
+      return;
+    }
+  }
+
+  async _withFallbackMutex(mode, operation, timeoutMs, onTimeout, fn) {
+    let timer = null;
+    let entry = null;
+    if (this._fallbackLocked || this._fallbackQueue.length > 0) {
+      try {
+        await new Promise((resolve, reject) => {
+          entry = {
+            cancelled: false,
+            grant: () => {
+              if (timer !== null) {
+                clearTimeout(timer);
+                timer = null;
+              }
+              resolve();
+            },
+          };
+          this._fallbackQueue.push(entry);
+          if (timeoutMs >= 0 && Number.isFinite(timeoutMs)) {
+            timer = setTimeout(() => {
+              timer = null;
+              entry.cancelled = true;
+              const idx = this._fallbackQueue.indexOf(entry);
+              if (idx >= 0) this._fallbackQueue.splice(idx, 1);
+              reject(new LockTimeoutError(this.lockName, timeoutMs));
+            }, timeoutMs);
+            if (timer && typeof timer.unref === 'function') timer.unref();
+          }
+        });
+      } catch (err) {
+        if (err instanceof LockTimeoutError) {
+          if (onTimeout) {
+            return await onTimeout(err, { mode, operation });
+          }
+          throw err;
+        }
+        throw err;
+      } finally {
+        if (timer !== null) {
+          clearTimeout(timer);
+        }
+      }
+    } else {
+      this._fallbackLocked = true;
+    }
+
+    try {
+      return await fn();
+    } finally {
+      this._fallbackLocked = false;
+      this._pumpFallbackQueue();
+    }
+  }
+
   /**
    * Run `fn` while holding the WebLock (`exclusive` or `shared`) with timeout failover.
    */
@@ -172,20 +258,12 @@ export class OpfsCoordinator {
     if (this._closed) {
       throw new Error('OpfsCoordinator is closed');
     }
-    if (this._lockHeld) {
-      throw new Error(`Re-entrant lock acquisition on "${this.lockName}" is not allowed`);
-    }
     const operation = options.operation || mode;
     const timeoutMs = typeof options.timeoutMs === 'number' ? options.timeoutMs : this.lockTimeoutMs;
     const onTimeout = typeof options.onTimeout === 'function' ? options.onTimeout : this._onLockTimeout;
 
     if (!this._locks || typeof this._locks.request !== 'function') {
-      this._lockHeld = true;
-      try {
-        return await fn();
-      } finally {
-        this._lockHeld = false;
-      }
+      return await this._withFallbackMutex(mode, operation, timeoutMs, onTimeout, fn);
     }
 
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -227,12 +305,7 @@ export class OpfsCoordinator {
             throw new LockTimeoutError(this.lockName, timeoutMs);
           }
           acquired = true;
-          this._lockHeld = true;
-          try {
-            return await fn();
-          } finally {
-            this._lockHeld = false;
-          }
+          return await fn();
         },
       );
 
@@ -312,6 +385,7 @@ export class OpfsCoordinator {
     }
 
     let syncHandle;
+    let readFailed = false;
     try {
       syncHandle = await fileHandle.createSyncAccessHandle();
       const size = syncHandle.getSize();
@@ -330,13 +404,16 @@ export class OpfsCoordinator {
       }
       return buf;
     } catch (err) {
+      readFailed = true;
       if (isStorageAccessDenied(err)) {
         this.persistent = false;
         return this._memoryBytes ? cloneBytes(this._memoryBytes) : null;
       }
       throw err;
     } finally {
-      if (syncHandle && typeof syncHandle.close === 'function') {
+      if (readFailed) {
+        safeClose(syncHandle);
+      } else if (syncHandle && typeof syncHandle.close === 'function') {
         syncHandle.close();
       }
     }
@@ -407,8 +484,8 @@ export class OpfsCoordinator {
         await tmpHandle.move(this.fileName);
         moved = true;
       } catch (err) {
-        if (tmpSyncHandle && !tmpClosed && typeof tmpSyncHandle.close === 'function') {
-          tmpSyncHandle.close();
+        if (tmpSyncHandle && !tmpClosed) {
+          safeClose(tmpSyncHandle);
           tmpClosed = true;
         }
         if (!moved) {
@@ -424,8 +501,9 @@ export class OpfsCoordinator {
         }
         throw err;
       } finally {
-        if (tmpSyncHandle && !tmpClosed && typeof tmpSyncHandle.close === 'function') {
-          tmpSyncHandle.close();
+        if (tmpSyncHandle && !tmpClosed) {
+          safeClose(tmpSyncHandle);
+          tmpClosed = true;
         }
       }
     } else {
@@ -452,19 +530,23 @@ export class OpfsCoordinator {
       }
 
       let syncHandle;
+      let writeFailed = false;
       try {
         syncHandle = await fileHandle.createSyncAccessHandle();
         written = this._writeAllSync(syncHandle, data, this.fileName);
         syncHandle.truncate(data.byteLength);
         syncHandle.flush();
       } catch (err) {
+        writeFailed = true;
         if (isStorageAccessDenied(err)) {
           this.persistent = false;
           return this._writeMemoryFallback(data);
         }
         throw err;
       } finally {
-        if (syncHandle && typeof syncHandle.close === 'function') {
+        if (writeFailed) {
+          safeClose(syncHandle);
+        } else if (syncHandle && typeof syncHandle.close === 'function') {
           syncHandle.close();
         }
       }
@@ -481,8 +563,11 @@ export class OpfsCoordinator {
   readBytes() {
     return this.withSharedLock(
       async () => {
+        const seq = this._broadcastSeq;
         const bytes = await this._readUnlocked();
-        this.stale = false;
+        if (this._broadcastSeq === seq) {
+          this.stale = false;
+        }
         return bytes;
       },
       { operation: 'read' },
@@ -511,6 +596,7 @@ export class OpfsCoordinator {
     }
     return await this.withExclusiveLock(
       async () => {
+        const seq = this._broadcastSeq;
         const current = await this._readUnlocked();
         const outcome = await updater(current);
         if (outcome && outcome.bytes !== undefined && outcome.bytes !== null) {
@@ -520,6 +606,9 @@ export class OpfsCoordinator {
             version: writeInfo.version,
             persistent: writeInfo.persistent,
           };
+        }
+        if (this._broadcastSeq === seq) {
+          this.stale = false;
         }
         return {
           result: outcome ? outcome.result : undefined,
@@ -583,7 +672,11 @@ export class OpfsCoordinator {
     this._listeners.clear();
     if (this._channel) {
       this._channel.onmessage = null;
-      this._channel.close();
+      try {
+        this._channel.close();
+      } catch {
+        // Ignore close errors on already-torn-down channels.
+      }
       this._channel = null;
     }
   }

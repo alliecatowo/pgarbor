@@ -212,3 +212,72 @@ fn rejects_oversized_header_and_embedded_nul_and_caps_notifications() {
     assert_eq!(conn.notification(&nbody).unwrap_err().sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
     handle.join().unwrap();
 }
+
+#[test]
+fn exact_64mib_boundary_completes_and_plus_one_rejected_in_complete_and_would_block() {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let (mut conn, handle) = mock_conn(move |mut sock| {
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).unwrap();
+        sock.write_all(&message(b'R', &0u32.to_be_bytes())).unwrap();
+        sock.write_all(&message(b'Z', b"I")).unwrap();
+        let _ = done_rx.recv();
+    });
+    // Exact MAX_BUFFERED_INPUT total frame size = 1 tag + (MAX_BUFFERED_INPUT - 1) length.
+    let exact_len = (MAX_BUFFERED_INPUT - 1) as u32;
+    conn.input.clear();
+    conn.input.push(b'D');
+    conn.input.extend_from_slice(&exact_len.to_be_bytes());
+    // Not yet complete until all MAX_BUFFERED_INPUT bytes are present.
+    assert_eq!(conn.complete().unwrap(), None);
+    conn.input.resize(MAX_BUFFERED_INPUT, 0);
+    assert_eq!(conn.complete().unwrap(), Some(MAX_BUFFERED_INPUT));
+
+    // length == MAX_BUFFERED_INPUT implies wire frame size MAX_BUFFERED_INPUT + 1 -> rejected.
+    let over_len = MAX_BUFFERED_INPUT as u32;
+    conn.input.clear();
+    conn.input.push(b'D');
+    conn.input.extend_from_slice(&over_len.to_be_bytes());
+    let err = conn.complete().unwrap_err();
+    assert!(err.message.contains("maximum buffered input"), "got: {}", err.message);
+
+    // would_block must also reject oversized headers instead of returning busy forever.
+    conn.busy = true;
+    let err = conn.would_block(&|| Ok(())).unwrap_err();
+    assert!(err.message.contains("maximum buffered input"), "got: {}", err.message);
+    let _ = done_tx.send(());
+    handle.join().unwrap();
+}
+
+#[test]
+fn consume_applies_parameter_status_and_surfaces_error_response() {
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let (mut conn, handle) = mock_conn(move |mut sock| {
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf).unwrap();
+        sock.write_all(&message(b'R', &0u32.to_be_bytes())).unwrap();
+        sock.write_all(&message(b'Z', b"I")).unwrap();
+        let _ = done_rx.recv();
+    });
+    // Feed ParameterStatus for DateStyle and verify conn.styles is updated.
+    conn.input.extend_from_slice(&message(b'S', b"DateStyle\0ISO, DMY\0"));
+    conn.consume(&|| Ok(())).unwrap();
+    assert_eq!(
+        conn.styles.iter().find(|(k, _)| k == "DateStyle").map(|(_, v)| v.as_str()),
+        Some("ISO, DMY")
+    );
+
+    // Feed unsolicited ErrorResponse and verify it is surfaced and stored in last_error.
+    conn.input.extend_from_slice(&message(
+        b'E',
+        b"SFATAL\0C57P01\0Mterminating connection\0Dadmin shutdown\0Hreconnect\0\0",
+    ));
+    let err = conn.consume(&|| Ok(())).unwrap_err();
+    assert_eq!(err.sqlstate, SqlState(*b"57P01"));
+    assert_eq!(err.message, "terminating connection");
+    assert_eq!(err.detail.as_deref(), Some("admin shutdown"));
+    assert_eq!(err.hint.as_deref(), Some("reconnect"));
+    assert_eq!(conn.last_error, "FATAL:  terminating connection\n");
+    let _ = done_tx.send(());
+    handle.join().unwrap();
+}

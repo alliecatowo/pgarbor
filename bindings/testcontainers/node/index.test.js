@@ -130,3 +130,31 @@ test('withEphemeralBranch preserves user error when deleteBranch fails', async (
   );
   await pg.stop();
 });
+
+test('IPv6 hosts are bracketed in -p publish spec and connection URLs', async () => {
+  const docker = createFakeDocker();
+  const pg = new PGArborContainer({
+    host: '::1',
+    hostPort: 15432,
+    execFile: docker.execFile,
+    probeTcp: async () => true,
+  });
+  await pg.start();
+  const runCall = docker.calls[0];
+  const pIdx = runCall.args.indexOf('-p');
+  assert.equal(runCall.args[pIdx + 1], '[::1]:15432:5432');
+  assert.equal(pg.getConnectionUrl(), 'postgresql://postgres@[::1]:15432/postgres');
+  await pg.stop();
+
+  const docker2 = createFakeDocker();
+  const pg2 = new PGArborContainer({
+    host: '::1',
+    execFile: docker2.execFile,
+    probeTcp: async () => true,
+  });
+  await pg2.start();
+  const pIdx2 = docker2.calls[0].args.indexOf('-p');
+  assert.equal(docker2.calls[0].args[pIdx2 + 1], '[::1]::5432');
+  assert.equal(pg2.getConnectionUrl(), 'postgresql://postgres@[::1]:54321/postgres');
+  await pg2.stop();
+});

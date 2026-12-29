@@ -31,26 +31,13 @@ RUST_FFI_FN_RE = re.compile(
     r'#\[(?:unsafe\()?no_mangle\)?\]\s*(?:#\[[^\]]*\]\s*)*pub\s+(?:unsafe\s+)?extern\s+"C"\s+fn\s+(pga(?:rbor)?_[A-Za-z0-9_]+)\s*\(',
     re.DOTALL,
 )
-ALLOW_ATTR_RE = re.compile(r'#!?\[allow\(')
 ATTR_ALLOW_START_RE = re.compile(r'#!?\[\s*(allow|cfg_attr)\s*\(')
 ALLOW_CALL_RE = re.compile(r'\ballow\s*\(')
 ALLOW_REASON_ITEM_RE = re.compile(r'^reason\s*=')
 LARGE_FN_LOC_LIMIT = 250
 RUST_FN_DEF_RE = re.compile(r'(?<!\.)(?<!::)\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<|\()')
-RUST_NON_CODE_RE = re.compile(
-    r'//[^\n]*'
-    r'|/\*.*?\*/'
-    r'|b?r(#*)".*?"\1'
-    r'|b?"(?:\\.|[^"\\])*"'
-    r"|'(?:\\.|[^'\\])'",
-    re.DOTALL,
-)
-RUST_COMMENT_OR_STRING_RE = re.compile(
-    r'(//[^\n]*|/\*.*?\*/)'
-    r'|(b?r(#*)".*?"\3|b?"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])\')',
-    re.DOTALL,
-)
-CFG_TEST_RE = re.compile(r'#\[\s*cfg\s*\(\s*test\s*\)\s*\]')
+CFG_ATTR_START_RE = re.compile(r'#\[\s*cfg\s*\(')
+IDENT_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
 PARSER_NUL_RE = re.compile(r'\\0(?![0-9])|\\x00|\\u\{0+\}|char::from\(\s*0\s*\)|NUL_SENTINEL|sentinel')
 UNSAFE_SITE_RE = re.compile(r'\bunsafe\s*(?:\{|fn\b|extern\b|impl\b|trait\b)')
 UNIMPL_SITE_RE = re.compile(r'PgError::unimplemented\b')
@@ -167,6 +154,23 @@ def _check_contrib_controls_overlap(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def _is_test_file(rel: str) -> bool:
+    return "/tests/" in rel or rel.endswith("_test.rs") or rel.endswith("_tests.rs")
+
+
+def _extract_toml_section_value(text: str, section: str, key: str) -> str | None:
+    header_re = re.compile(rf'(?m)^\[{re.escape(section)}\]\s*(?:#.*)?$')
+    m = header_re.search(text)
+    if not m:
+        return None
+    rest = text[m.end():]
+    next_sec = re.search(r'(?m)^\[', rest)
+    body = rest[:next_sec.start()] if next_sec else rest
+    val_re = re.compile(rf'(?m)^{re.escape(key)}\s*=\s*"([^"]+)"\s*(?:#.*)?$')
+    vm = val_re.search(body)
+    return vm.group(1) if vm else None
+
+
 def _check_packaging_versions(repo_root: Path) -> dict[str, Any]:
     version_file = repo_root / "packaging/VERSION"
     if not version_file.is_file():
@@ -176,24 +180,23 @@ def _check_packaging_versions(repo_root: Path) -> dict[str, Any]:
     valid = bool(SEMVER_RE.match(canonical))
     manifests: dict[str, str | None] = {}
 
-    # Cargo.toml [workspace.package].version
+    # Cargo.toml [workspace.package].version (section-bounded)
     cargo_toml = repo_root / "Cargo.toml"
     if cargo_toml.is_file():
-        m = re.search(r'(?m)^\[workspace\.package\](?:.*?\n)version\s*=\s*"([^"]+)"', _read_text(cargo_toml), re.S)
-        manifests["Cargo.toml"] = m.group(1) if m else None
+        manifests["Cargo.toml"] = _extract_toml_section_value(_read_text(cargo_toml), "workspace.package", "version")
 
-    # bindings/python/pyproject.toml
+    # bindings/python/pyproject.toml [project].version (section-bounded)
     pyproj = repo_root / "bindings/python/pyproject.toml"
     if pyproj.is_file():
-        m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', _read_text(pyproj))
-        manifests["bindings/python/pyproject.toml"] = m.group(1) if m else None
+        manifests["bindings/python/pyproject.toml"] = _extract_toml_section_value(_read_text(pyproj), "project", "version")
 
-    # JSON manifests
+    # JSON manifests.
+    # NOTE: bindings/php/composer.json is intentionally exempt because Packagist/Composer
+    # derives package versions from Git tags and recommends omitting "version".
     for rel in (
         "bindings/node/package.json",
         "bindings/wasm/package.json",
         "bindings/testcontainers/node/package.json",
-        "bindings/php/composer.json",
         "editors/vscode/package.json",
         "plugins/pgarbor/plugin.json",
         "plugins/pgarbor/.claude-plugin/plugin.json",
@@ -259,88 +262,409 @@ def _check_packaging_versions(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def _blank_preserving_newlines(segment: str) -> str:
+    return "".join("\n" if ch == "\n" else " " for ch in segment)
+
+
+def _match_char_literal_end(text: str, start: int) -> int | None:
+    """If `text[start:]` begins a Rust char literal (starting at `'`), return index after closing `'`."""
+    n = len(text)
+    if start >= n or text[start] != "'":
+        return None
+    i = start + 1
+    if i >= n:
+        return None
+    if text[i] == "\\":
+        i += 1
+        if i >= n:
+            return None
+        esc = text[i]
+        if esc == "x":
+            if i + 3 < n and all(c in "0123456789abcdefABCDEF" for c in text[i + 1:i + 3]) and text[i + 3] == "'":
+                return i + 4
+            return None
+        if esc == "u" and i + 1 < n and text[i + 1] == "{":
+            j = i + 2
+            hex_count = 0
+            while j < n and (text[j] in "0123456789abcdefABCDEF_"):
+                if text[j] != "_":
+                    hex_count += 1
+                j += 1
+            if hex_count >= 1 and j + 1 < n and text[j] == "}" and text[j + 1] == "'":
+                return j + 2
+            return None
+        if i + 1 < n and text[i + 1] == "'":
+            return i + 2
+        return None
+    if text[i] != "'" and i + 1 < n and text[i + 1] == "'":
+        return i + 2
+    return None
+
+
+_RUST_TOK_RE = re.compile(
+    r'//|/\*|(?<![A-Za-z0-9_])(?:br|cr|r)#*"|(?<![A-Za-z0-9_])(?:b|c)"|"|(?<![A-Za-z0-9_])b\'|\''
+)
+_BLOCK_COMMENT_STEP_RE = re.compile(r'/\*|\*/')
+_STR_STEP_RE = re.compile(r'["\\]')
+
+
+def _scan_rust_tokens(text: str, *, blank_strings: bool) -> str:
+    """Single-pass Rust lexer supporting nested `/* */` comments, raw strings, and `\\x`/`\\u` escapes."""
+    if not _RUST_TOK_RE.search(text):
+        return text
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    search_tok = _RUST_TOK_RE.search
+    search_bc = _BLOCK_COMMENT_STEP_RE.search
+    search_str = _STR_STEP_RE.search
+    while i < n:
+        m = search_tok(text, i)
+        if not m:
+            out.append(text[i:])
+            break
+        start = m.start()
+        if start > i:
+            out.append(text[i:start])
+        tok = m.group(0)
+        # Line comment: // ... \n
+        if tok == "//":
+            j = text.find("\n", start + 2)
+            end = n if j == -1 else j
+            out.append(" " * (end - start))
+            i = end
+            continue
+        # Nested block comment: /* /* ... */ */
+        if tok == "/*":
+            depth = 1
+            j = start + 2
+            while j < n and depth > 0:
+                bm = search_bc(text, j)
+                if not bm:
+                    j = n
+                    break
+                if bm.group(0) == "/*":
+                    depth += 1
+                else:
+                    depth -= 1
+                j = bm.end()
+            out.append(_blank_preserving_newlines(text[start:j]))
+            i = j
+            continue
+        # Raw string: r#"..."#, br#"..."#, cr#"..."#
+        if tok.endswith('"') and (tok.startswith("r") or tok.startswith("br") or tok.startswith("cr")):
+            hashes = tok.count("#")
+            closing = '"' + ("#" * hashes)
+            end_pos = text.find(closing, m.end())
+            end = n if end_pos == -1 else end_pos + len(closing)
+            seg = text[start:end]
+            out.append(_blank_preserving_newlines(seg) if blank_strings else seg)
+            i = end
+            continue
+        # Normal / byte / c-string: "...", b"...", c"..."
+        if tok.endswith('"'):
+            j = m.end()
+            while j < n:
+                sm = search_str(text, j)
+                if not sm:
+                    j = n
+                    break
+                if sm.group(0) == "\\":
+                    j = sm.start() + 2
+                else:
+                    j = sm.end()
+                    break
+            end = min(j, n)
+            seg = text[start:end]
+            out.append(_blank_preserving_newlines(seg) if blank_strings else seg)
+            i = end
+            continue
+        # Byte char literal b'...' or char literal '...'
+        char_quote = m.end() - 1
+        end = _match_char_literal_end(text, char_quote)
+        if end is not None:
+            seg = text[start:end]
+            out.append(_blank_preserving_newlines(seg) if blank_strings else seg)
+            i = end
+            continue
+        out.append(tok)
+        i = m.end()
+    return "".join(out)
+
+
 def _strip_rust_non_code(text: str) -> str:
     """Replace Rust comments, strings, and char literals with spaces while preserving line numbers."""
-    return RUST_NON_CODE_RE.sub(lambda m: "".join("\n" if ch == "\n" else " " for ch in m.group(0)), text)
+    return _scan_rust_tokens(text, blank_strings=True)
 
 
 def _strip_rust_comments_keep_strings(text: str) -> str:
     """Replace Rust comments with spaces while preserving strings, chars, and line numbers."""
-    def _repl(m: re.Match[str]) -> str:
-        if m.group(1) is not None:
-            return "".join("\n" if ch == "\n" else " " for ch in m.group(1))
-        return m.group(2)
+    return _scan_rust_tokens(text, blank_strings=False)
 
-    return RUST_COMMENT_OR_STRING_RE.sub(_repl, text)
+
+def _split_top_level_commas(expr: str) -> list[str]:
+    parts: list[str] = []
+    paren = 0
+    start = 0
+    for idx, ch in enumerate(expr):
+        if ch == "(":
+            paren += 1
+        elif ch == ")":
+            paren = max(0, paren - 1)
+        elif ch == "," and paren == 0:
+            item = expr[start:idx].strip()
+            if item:
+                parts.append(item)
+            start = idx + 1
+    tail = expr[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _is_cfg_test_predicate(expr: str) -> bool:
+    s = expr.strip()
+    if s == "test":
+        return True
+    if s.startswith("all("):
+        parsed = _extract_balanced_parens(s, 3)
+        if parsed is not None and parsed[1] == len(s):
+            return any(_is_cfg_test_predicate(arg) for arg in _split_top_level_commas(parsed[0]))
+    if s.startswith("any("):
+        parsed = _extract_balanced_parens(s, 3)
+        if parsed is not None and parsed[1] == len(s):
+            args = _split_top_level_commas(parsed[0])
+            return bool(args) and all(_is_cfg_test_predicate(arg) for arg in args)
+    return False
+
+
+def _skip_ws(clean: str, idx: int) -> int:
+    n = len(clean)
+    while idx < n and clean[idx].isspace():
+        idx += 1
+    return idx
+
+
+def _consume_balanced_braces(clean: str, open_idx: int) -> int:
+    n = len(clean)
+    depth = 1
+    idx = open_idx + 1
+    while idx < n and depth > 0:
+        ch = clean[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        idx += 1
+    return idx
+
+
+def _prev_non_ws_two(clean: str, idx: int) -> str:
+    j = idx - 1
+    while j >= 0 and clean[j].isspace():
+        j -= 1
+    if j >= 1:
+        return clean[j - 1:j + 1]
+    return ""
 
 
 def _strip_cfg_test_blocks(text: str) -> str:
-    """Blank out `#[cfg(test)]` items using brace/semicolon depth so later production code stays visible."""
+    """Blank out test-only `#[cfg(...)]` items/fields/variants using a Rust-aware depth tracker."""
+    if "cfg" not in text:
+        return text
     clean = _strip_rust_non_code(text)
-    if not CFG_TEST_RE.search(clean):
+    if not CFG_ATTR_START_RE.search(clean):
         return text
     out = list(text)
     n = len(clean)
     pos = 0
+    item_keywords = {"mod", "fn", "impl", "trait", "struct", "enum", "union", "extern", "macro_rules"}
+    stmt_keywords = {"const", "static", "let"}
     while True:
-        m = CFG_TEST_RE.search(clean, pos)
+        m = CFG_ATTR_START_RE.search(clean, pos)
         if not m:
             break
+        parsed = _extract_balanced_parens(clean, m.end() - 1)
+        if parsed is None:
+            pos = m.end()
+            continue
+        inner, after_paren = parsed
+        after_bracket = _skip_ws(clean, after_paren)
+        if after_bracket >= n or clean[after_bracket] != "]":
+            pos = after_paren
+            continue
+        after_bracket += 1
+        if not _is_cfg_test_predicate(inner):
+            pos = after_bracket
+            continue
+
         start = m.start()
-        idx = m.end()
-        # Skip whitespace and any stacked attributes following `#[cfg(test)]`.
+        idx = after_bracket
+        # Skip whitespace and any stacked attributes following `#[cfg(...)]`.
         while idx < n:
-            if clean[idx].isspace():
-                idx += 1
-            elif clean[idx:idx + 2] == "#[":
-                depth = 1
+            idx = _skip_ws(clean, idx)
+            if clean[idx:idx + 2] == "#[":
+                bdepth = 1
                 idx += 2
-                while idx < n and depth > 0:
+                while idx < n and bdepth > 0:
                     if clean[idx] == "[":
-                        depth += 1
+                        bdepth += 1
                     elif clean[idx] == "]":
-                        depth -= 1
+                        bdepth -= 1
                     idx += 1
             else:
                 break
+
+        # Skip optional visibility and qualifiers to identify the annotated construct.
+        scan = _skip_ws(clean, idx)
+        while scan < n:
+            km = IDENT_RE.match(clean, scan)
+            if not km:
+                break
+            tok = km.group(0)
+            after_tok = _skip_ws(clean, km.end())
+            if tok == "pub":
+                if after_tok < n and clean[after_tok] == "(":
+                    vis = _extract_balanced_parens(clean, after_tok)
+                    if vis is None:
+                        break
+                    scan = _skip_ws(clean, vis[1])
+                else:
+                    scan = after_tok
+                continue
+            if tok in ("async", "unsafe"):
+                nm = IDENT_RE.match(clean, after_tok)
+                if nm and nm.group(0) in ("fn", "trait", "impl", "extern", "unsafe", "async", "const", "mod"):
+                    scan = after_tok
+                    continue
+                break
+            if tok == "default":
+                nm = IDENT_RE.match(clean, after_tok)
+                if nm and nm.group(0) in ("fn", "type", "const", "impl", "unsafe", "async"):
+                    scan = after_tok
+                    continue
+                break
+            if tok == "const":
+                nm = IDENT_RE.match(clean, after_tok)
+                if nm and nm.group(0) in ("fn", "unsafe", "extern"):
+                    scan = after_tok
+                    continue
+                break
+            if tok == "extern":
+                probe = after_tok
+                while probe < n and clean[probe].isspace():
+                    probe += 1
+                nm = IDENT_RE.match(clean, probe)
+                if nm and nm.group(0) in ("fn", "unsafe"):
+                    scan = probe
+                    continue
+                break
+            break
+
+        kw_match = IDENT_RE.match(clean, scan)
+        kw = kw_match.group(0) if kw_match else ""
         paren = 0
         bracket = 0
         brace = 0
         end = n
-        while idx < n:
-            ch = clean[idx]
-            if ch == "(":
-                paren += 1
-            elif ch == ")":
-                paren = max(0, paren - 1)
-            elif ch == "[":
-                bracket += 1
-            elif ch == "]":
-                bracket = max(0, bracket - 1)
-            elif ch == "{":
-                brace += 1
-                if paren == 0 and bracket == 0 and brace == 1:
-                    idx += 1
-                    while idx < n and brace > 0:
-                        if clean[idx] == "{":
-                            brace += 1
-                        elif clean[idx] == "}":
-                            brace -= 1
-                        idx += 1
-                    # Consume optional trailing `;` after brace-initialized const/static/struct.
-                    j = idx
-                    while j < n and clean[j].isspace():
-                        j += 1
-                    if j < n and clean[j] == ";":
-                        idx = j + 1
-                    end = idx
+
+        if scan < n and clean[scan] == "{":
+            # Standalone block: `#[cfg(test)] { ... }`
+            end = _consume_balanced_braces(clean, scan)
+        elif kw in stmt_keywords:
+            # `const`, `static`, `let`: consume through top-level `;` (handles brace-initialized consts).
+            idx = scan
+            while idx < n:
+                ch = clean[idx]
+                if ch == "(":
+                    paren += 1
+                elif ch == ")":
+                    paren = max(0, paren - 1)
+                elif ch == "[":
+                    bracket += 1
+                elif ch == "]":
+                    bracket = max(0, bracket - 1)
+                elif ch == "{":
+                    brace += 1
+                elif ch == "}":
+                    if paren == 0 and bracket == 0 and brace == 0:
+                        end = idx
+                        break
+                    brace = max(0, brace - 1)
+                elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+                    end = idx + 1
                     break
-            elif ch == "}":
-                brace = max(0, brace - 1)
-            elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
-                end = idx + 1
-                break
-            idx += 1
+                idx += 1
+        elif kw in item_keywords:
+            # Block/declaration item: stop after matching `{ ... }` or `;`.
+            idx = scan
+            while idx < n:
+                ch = clean[idx]
+                if ch == "(":
+                    paren += 1
+                elif ch == ")":
+                    paren = max(0, paren - 1)
+                elif ch == "[":
+                    bracket += 1
+                elif ch == "]":
+                    bracket = max(0, bracket - 1)
+                elif ch == "{":
+                    if paren == 0 and bracket == 0 and brace == 0:
+                        end = _consume_balanced_braces(clean, idx)
+                        break
+                    brace += 1
+                elif ch == "}":
+                    if paren == 0 and bracket == 0 and brace == 0:
+                        end = idx
+                        break
+                    brace = max(0, brace - 1)
+                elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+                    end = idx + 1
+                    break
+                idx += 1
+        else:
+            # Field, initializer entry, enum variant, match arm, param, `use`, `type`, or expr.
+            idx = scan
+            while idx < n:
+                ch = clean[idx]
+                if ch == "(":
+                    paren += 1
+                elif ch == ")":
+                    if paren == 0 and bracket == 0 and brace == 0:
+                        end = idx
+                        break
+                    paren = max(0, paren - 1)
+                elif ch == "[":
+                    bracket += 1
+                elif ch == "]":
+                    if paren == 0 and bracket == 0 and brace == 0:
+                        end = idx
+                        break
+                    bracket = max(0, bracket - 1)
+                elif ch == "{":
+                    if paren == 0 and bracket == 0 and brace == 0:
+                        is_match_arm = _prev_non_ws_two(clean, idx) == "=>"
+                        after_brace = _consume_balanced_braces(clean, idx)
+                        if is_match_arm:
+                            tail = _skip_ws(clean, after_brace)
+                            end = tail + 1 if tail < n and clean[tail] == "," else after_brace
+                            break
+                        idx = after_brace
+                        continue
+                    brace += 1
+                elif ch == "}":
+                    if paren == 0 and bracket == 0 and brace == 0:
+                        end = idx
+                        break
+                    brace = max(0, brace - 1)
+                elif ch == "," and paren == 0 and bracket == 0 and brace == 0:
+                    end = idx + 1
+                    break
+                elif ch == ";" and paren == 0 and bracket == 0 and brace == 0:
+                    end = idx + 1
+                    break
+                idx += 1
+
         for k in range(start, end):
             if out[k] != "\n":
                 out[k] = " "
@@ -367,15 +691,15 @@ def _extract_balanced_parens(text: str, open_idx: int) -> tuple[str, int] | None
 
 
 def _collect_large_functions(repo_root: Path, rust_files: list[str]) -> dict[str, int]:
-    """Collect non-test Rust functions >= LARGE_FN_LOC_LIMIT lines (disambiguating duplicates)."""
+    """Collect non-test Rust functions >= LARGE_FN_LOC_LIMIT lines (disambiguating duplicates stably)."""
     large: dict[str, int] = {}
     for rel in rust_files:
-        if "/tests/" in rel or rel.endswith("_test.rs"):
+        if _is_test_file(rel):
             continue
         raw = _strip_cfg_test_blocks(_read_text(repo_root / rel))
         clean = _strip_rust_non_code(raw)
         n = len(clean)
-        per_file_counts: dict[str, int] = {}
+        found: list[tuple[str, int, int]] = []
         for m in RUST_FN_DEF_RE.finditer(clean):
             p = m.end() - 1
             # Reject type-syntax forms: after optional generics `<...>`, a real fn def must have `(`.
@@ -431,11 +755,18 @@ def _collect_large_functions(repo_root: Path, rust_files: list[str]) -> dict[str
             end_line = clean.count("\n", 0, q - 1) + 1
             loc = end_line - start_line + 1
             if loc >= LARGE_FN_LOC_LIMIT:
-                name = m.group(1)
-                occ = per_file_counts.get(name, 0) + 1
-                per_file_counts[name] = occ
-                key = f"{rel}::{name}" if occ == 1 else f"{rel}::{name}#{occ}"
-                large[key] = loc
+                found.append((m.group(1), start_line, loc))
+        by_name: dict[str, list[tuple[int, int]]] = {}
+        for name, start_line, loc in found:
+            by_name.setdefault(name, []).append((start_line, loc))
+        for name, entries in by_name.items():
+            entries.sort(key=lambda item: (-item[1], item[0]))
+            if len(entries) == 1:
+                large[f"{rel}::{name}"] = entries[0][1]
+            else:
+                for idx, (_, loc) in enumerate(entries, 1):
+                    key = f"{rel}::{name}" if idx == 1 else f"{rel}::{name}#{idx}"
+                    large[key] = loc
     return dict(sorted(large.items()))
 
 
@@ -507,7 +838,7 @@ def _collect_guc_wiring(repo_root: Path, rust_files: list[str]) -> dict[str, int
     quoted_lower: set[str] = set()
     quoted_re = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"')
     for rel in rust_files:
-        if rel in skip_files or "/tests/" in rel or rel.endswith("_test.rs"):
+        if rel in skip_files or _is_test_file(rel):
             continue
         text = _strip_cfg_test_blocks(_read_text(repo_root / rel))
         for tok in quoted_re.findall(text):
@@ -526,7 +857,7 @@ def _collect_unchecked_abs(repo_root: Path, rust_files: list[str]) -> list[str]:
     hits: list[str] = []
     float_hint_re = re.compile(r'(\d+\.\d+|\be-\d+|f32|f64|float|sqrt|sin|cos|recall|penalty|diff_f|eps|tol)', re.I)
     for rel in rust_files:
-        if "/tests/" in rel or rel.endswith("_test.rs"):
+        if _is_test_file(rel):
             continue
         raw = _strip_cfg_test_blocks(_read_text(repo_root / rel))
         clean = _strip_rust_non_code(raw)
@@ -545,7 +876,6 @@ def collect_metrics(repo_root: Path) -> dict[str, Any]:
     rust_files = [f for f in all_files if f.startswith("crates/") and f.endswith(".rs")]
 
     large_files: dict[str, int] = {}
-    allow_count = 0
     unsafe_count = 0
     unimplemented_count = 0
 
@@ -557,8 +887,6 @@ def collect_metrics(repo_root: Path) -> dict[str, Any]:
 
         for raw in text.splitlines():
             code = _strip_rust_line_comment(raw)
-            if ALLOW_ATTR_RE.search(code):
-                allow_count += 1
             unsafe_count += len(UNSAFE_SITE_RE.findall(code))
             unimplemented_count += len(UNIMPL_SITE_RE.findall(code))
 
@@ -568,11 +896,12 @@ def collect_metrics(repo_root: Path) -> dict[str, Any]:
     parser_nul_markers = sum(
         len(PARSER_NUL_RE.findall(_strip_rust_comments_keep_strings(_strip_cfg_test_blocks(_read_text(repo_root / rel)))))
         for rel in rust_files
-        if rel.startswith("crates/pgarbor-sql/src/parser") and rel.endswith(".rs")
+        if rel.startswith("crates/pgarbor-sql/src/parser") and rel.endswith(".rs") and not _is_test_file(rel)
     )
 
     large_functions = _collect_large_functions(repo_root, rust_files)
     allow_attrs_by_lint = _collect_allow_attrs_by_lint(repo_root, rust_files)
+    allow_count = sum(allow_attrs_by_lint.values())
     guc_wiring = _collect_guc_wiring(repo_root, rust_files)
     unchecked_abs = _collect_unchecked_abs(repo_root, rust_files)
     contrib_overlap = _check_contrib_controls_overlap(repo_root)
@@ -816,6 +1145,85 @@ def _self_test() -> int:
     stripped_rs = _strip_cfg_test_blocks(sample_rs)
     assert "fn t()" not in stripped_rs
     assert "pub fn prod()" in stripped_rs
+    assert stripped_rs.count("{") == stripped_rs.count("}"), stripped_rs
+
+    # Field-level #[cfg(test)] stops at enclosing top-level `,` and preserves following prod fields & brace balance.
+    field_rs = (
+        "struct SpillRun {\n"
+        "    file_id: u64,\n"
+        "    #[cfg(test)]\n"
+        "    rows: u64,\n"
+        "    bytes: u64,\n"
+        "    #[cfg(test)]\n"
+        "    extra: usize\n"
+        "}\n"
+        "impl SpillRun {\n"
+        "    fn init(file_id: u64, bytes: u64) -> Self {\n"
+        "        Self {\n"
+        "            file_id,\n"
+        "            #[cfg(test)]\n"
+        "            rows: 0,\n"
+        "            bytes,\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+        "#[cfg(test)]\n"
+        "const TEST_CFG: SpillRun = SpillRun { file_id: 1, bytes: 2 };\n"
+        "pub fn after_const() -> u32 { 42 }\n"
+    )
+    stripped_field = _strip_cfg_test_blocks(field_rs)
+    assert "rows: u64" not in stripped_field
+    assert "extra: usize" not in stripped_field
+    assert "rows: 0" not in stripped_field
+    assert "TEST_CFG" not in stripped_field
+    assert "bytes: u64," in stripped_field
+    assert "bytes," in stripped_field
+    assert "pub fn after_const()" in stripped_field
+    assert stripped_field.count("{") == stripped_field.count("}"), stripped_field
+
+    # Nested block comments and \x / \u escapes in Rust lexer.
+    lex_rs = (
+        "/* outer /* inner */ still comment */ let a = 1;\n"
+        "let c1 = '\\x7f';\n"
+        "let c2 = '\\u{1f600}';\n"
+        "let s = \"/* not a comment */\";\n"
+        "fn lifetime<'a, 'b>(x: &'a str, y: &'b str) -> &'a str { x }\n"
+    )
+    lex_clean = _strip_rust_non_code(lex_rs)
+    assert "inner" not in lex_clean and "still comment" not in lex_clean
+    assert "let a = 1;" in lex_clean
+    assert "\\x7f" not in lex_clean and "\\u{1f600}" not in lex_clean
+    assert "not a comment" not in lex_clean
+    assert "fn lifetime<'a, 'b>(x: &'a str, y: &'b str) -> &'a str { x }" in lex_clean
+
+    # cfg(all(test, ...)) is stripped; cfg(any(test, feature = "prod")) and cfg(not(test)) are preserved.
+    cfg_pred_rs = (
+        "#[cfg(all(test, unix))]\n"
+        "fn unix_test_only() { let _ = 1; }\n"
+        "#[cfg(any(test, feature = \"prod\"))]\n"
+        "fn shared_with_prod() { let _ = 2; }\n"
+        "#[cfg(not(test))]\n"
+        "fn prod_only() { let _ = 3; }\n"
+    )
+    cfg_pred_clean = _strip_cfg_test_blocks(cfg_pred_rs)
+    assert "unix_test_only" not in cfg_pred_clean
+    assert "shared_with_prod" in cfg_pred_clean
+    assert "prod_only" in cfg_pred_clean
+
+    # Section-bounded TOML helper ignores keys in other sections.
+    toml_sample = (
+        "[other]\nversion = \"9.9.9\"\n"
+        "[workspace.package]\nname = \"pgarbor\"\nversion = \"0.1.0\"\n"
+        "[workspace.dependencies]\nversion = \"8.8.8\"\n"
+    )
+    assert _extract_toml_section_value(toml_sample, "workspace.package", "version") == "0.1.0"
+    assert _extract_toml_section_value(toml_sample, "project", "version") is None
+
+    # Test-file helper skips *_tests.rs consistently.
+    assert _is_test_file("crates/x/src/foo_tests.rs")
+    assert _is_test_file("crates/x/src/foo_test.rs")
+    assert _is_test_file("crates/x/tests/it.rs")
+    assert not _is_test_file("crates/x/src/foo.rs")
 
     # #[allow(..., reason = "...")] and #[cfg_attr(..., allow(...))] parsing.
     allow_counts: dict[str, int] = {}

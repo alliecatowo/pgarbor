@@ -207,6 +207,8 @@ final class PGArbor
                 if ($path === false) {
                     throw new PGArborException('failed to create temporary file');
                 }
+                // Note: on Windows chmod(0600) only affects the read-only bit, not NTFS ACLs;
+                // temp file isolation relies on the per-user sys_get_temp_dir() directory.
                 @chmod($path, 0600);
                 $tempFiles[] = $path;
                 return $path;
@@ -303,7 +305,8 @@ final class PGArbor
                                 continue;
                             }
                         }
-                        break;
+                        $detail = $lastSelectError !== '' ? ": {$lastSelectError}" : '';
+                        throw new PGArborException("stream_select failed while communicating with pgarbor CLI{$detail}");
                     }
                     $eintrRetries = 0;
                     if ($ready === 0) {
@@ -332,8 +335,9 @@ final class PGArbor
                                 $zeroWriteSince = microtime(true);
                             }
                             if ($zeroWrites >= 64 || (microtime(true) - $zeroWriteSince) >= 5.0) {
-                                fclose($pipes[0]);
-                                $write = [];
+                                throw new PGArborException(
+                                    "timed out writing stdin to pgarbor CLI after {$stdinOffset} of {$stdinLen} bytes",
+                                );
                             } else {
                                 usleep(1000);
                             }

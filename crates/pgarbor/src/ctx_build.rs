@@ -1086,10 +1086,9 @@ impl Session {
         );
         let top_level = self.block == crate::txn_block::BlockState::Started;
 
+        let masking = self.masking();
         let notice_sink = self.notice_sink.clone();
-        let client_min = notice_sink
-            .as_ref()
-            .map(|_| self.guc.show("client_min_messages").unwrap_or_default());
+        let client_min = notice_sink.as_ref().map(|_| self.guc.show("client_min_messages").unwrap_or_default());
         let (result, notices, catalog_changed, new_env) = {
             let Session { txn, guc, rng, prepared, db, handle, listen, signatures, pending_notices, deferred, mid_statement_commit, notices_sent, kept_members, .. } = self;
             let txn = txn
@@ -1127,10 +1126,9 @@ impl Session {
                 read_only,
             };
             let mut se = SessionEnv::new(env.clone(), io, &*guc, &services, &*rng, statement_ts, txn_ts);
-            se.params = params;
-            se.param_types = param_types;
-
+            (se.params, se.param_types) = (params, param_types);
             let mut cx = ExecContext::new(&mut kv, se);
+            cx.stmt.masking = masking;
             // A top-level CALL / DO outside any transaction block may commit and roll back.
             cx.stmt.nonatomic = top_level && matches!(command, "CALL" | "DO");
             // The transaction's postponed events. What a failed attempt did to them is undone, because

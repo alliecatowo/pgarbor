@@ -762,11 +762,9 @@ pub fn trim_history(
     let mut remaining: Vec<HistoryEntry> = Vec::with_capacity(all_entries.len());
 
     // Proportional byte estimate per entry when callers pass aggregate history bytes.
-    let avg_entry_bytes = if total_entries > 0 {
-        (estimated_history_bytes / total_entries).max(1)
-    } else {
-        0
-    };
+    let avg_entry_bytes = estimated_history_bytes
+        .checked_div(total_entries)
+        .map_or(0, |n| n.max(1));
 
     for entry in all_entries {
         let is_latest = latest_per_branch.contains(&(entry.branch, entry.commit_seq.0));
@@ -986,12 +984,12 @@ pub fn reset(
     let previous_root = rec.data_root;
     // Backfill snapshots created by an older version before moving the branch's fork point,
     // otherwise their fallback in `resolve_target` (`f.seq <= snap.created_seq`) strands them.
-    if let Some(prev) = &previous_fork {
-        if new_fork.as_ref() != Some(prev) {
-            for snap in &mut rec.snapshots {
-                if snap.kind != SnapshotKind::Inherited && snap.fork.is_none() && prev.seq <= snap.created_seq {
-                    snap.fork = Some(prev.clone());
-                }
+    if let Some(prev) = &previous_fork
+        && new_fork.as_ref() != Some(prev)
+    {
+        for snap in &mut rec.snapshots {
+            if snap.kind != SnapshotKind::Inherited && snap.fork.is_none() && prev.seq <= snap.created_seq {
+                snap.fork = Some(prev.clone());
             }
         }
     }

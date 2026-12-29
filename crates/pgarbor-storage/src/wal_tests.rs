@@ -1,0 +1,430 @@
+use super::*;
+use crate::container::{CreateOptions, OpenOptions};
+use crate::format::consts::{PageKind, FEATURE_ENCRYPTED_PAGES, FEATURE_ROW_PLACEMENT};
+use crate::format::page::{encode_page, Page};
+use crate::io::{EncryptedVfs, EncryptionKey, LockMode, MemVfs};
+use pgarbor_common::KvRead;
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+#[derive(Debug)]
+struct CountingVfs {
+    inner: MemVfs,
+    writes: Arc<AtomicU64>,
+    syncs: Arc<AtomicU64>,
+    dir_syncs: Arc<AtomicU64>,
+    fail_rename: Arc<AtomicBool>,
+    fail_sync_dir: Arc<AtomicBool>,
+}
+
+impl CountingVfs {
+    fn new(inner: MemVfs) -> Self {
+        Self {
+            inner,
+            writes: Arc::new(AtomicU64::new(0)),
+            syncs: Arc::new(AtomicU64::new(0)),
+            dir_syncs: Arc::new(AtomicU64::new(0)),
+            fail_rename: Arc::new(AtomicBool::new(false)),
+            fail_sync_dir: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CountingFile { inner: Box<dyn FileIo>, writes: Arc<AtomicU64>, syncs: Arc<AtomicU64> }
+
+impl FileIo for CountingFile {
+    fn identity(&self) -> io::Result<(u64, u64)> { self.inner.identity() }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> { self.inner.read_at(off, buf) }
+    fn write_at(&self, off: u64, buf: &[u8]) -> io::Result<usize> { self.writes.fetch_add(1, Ordering::Relaxed); self.inner.write_at(off, buf) }
+    fn sync_data(&self) -> io::Result<()> { self.syncs.fetch_add(1, Ordering::Relaxed); self.inner.sync_data() }
+    fn sync_barrier(&self) -> io::Result<()> { self.syncs.fetch_add(1, Ordering::Relaxed); self.inner.sync_barrier() }
+    fn sync_all(&self) -> io::Result<()> { self.inner.sync_all() }
+    fn len(&self) -> io::Result<u64> { self.inner.len() }
+    fn set_len(&self, len: u64) -> io::Result<()> { self.inner.set_len(len) }
+    fn try_lock(&self, mode: LockMode) -> io::Result<()> { self.inner.try_lock(mode) }
+    fn unlock(&self) -> io::Result<()> { self.inner.unlock() }
+}
+
+impl Vfs for CountingVfs {
+    fn open(&self, path: &Path, mode: OpenMode) -> io::Result<Box<dyn FileIo>> {
+        Ok(Box::new(CountingFile { inner: self.inner.open(path, mode)?, writes: Arc::clone(&self.writes), syncs: Arc::clone(&self.syncs) }))
+    }
+    fn exists(&self, path: &Path) -> io::Result<bool> { self.inner.exists(path) }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if self.fail_rename.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Other, "injected rename failure"));
+        }
+        self.inner.rename(from, to)
+    }
+    fn remove_file(&self, path: &Path) -> io::Result<()> { self.inner.remove_file(path) }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        self.dir_syncs.fetch_add(1, Ordering::Relaxed);
+        if self.fail_sync_dir.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Other, "injected sync_dir failure"));
+        }
+        self.inner.sync_dir(dir)
+    }
+}
+
+fn sample_sb() -> Superblock { Superblock::new_empty(4096, DatabaseUuid([0x42; 16]), 1_700_000_000_000) }
+fn sample_hdr(sb: &Superblock, page_gen: u64) -> WalHeader {
+    WalHeader { db_uuid: sb.db_uuid, page_size: sb.page_size, base_commit_seq: sb.commit_seq, base_page_generation: page_gen }
+}
+fn frame(seq: u64, pid: u64, fill: u8) -> WalCommitFrame {
+    let p = Page { id: PageId(pid), kind: PageKind::Leaf, commit_seq: CommitSeq(seq), payload: vec![fill; 16] };
+    WalCommitFrame {
+        commit_seq: CommitSeq(seq), directory_root: PageId(pid), page_count: pid,
+        feature_flags: FEATURE_ROW_PLACEMENT, pages: vec![(PageId(pid), encode_page(4096, &p).unwrap())],
+    }
+}
+fn raw_page(pid: u64, seq: u64, fill: u8) -> (PageId, Vec<u8>) {
+    let p = Page { id: PageId(pid), kind: PageKind::Leaf, commit_seq: CommitSeq(seq), payload: vec![fill; 16] };
+    (PageId(pid), encode_page(4096, &p).unwrap())
+}
+
+#[test]
+fn header_and_multi_commit_replay() {
+    let (vfs, sb, path) = (Arc::new(MemVfs::new()), sample_sb(), Path::new("/multi.wal"));
+    let mut wal = MicroWal::create(vfs.clone(), path, sample_hdr(&sb, 3), SyncMode::Full).unwrap();
+    for s in 2..=4u64 { wal.append_commit(&frame(s, s - 1, s as u8)).unwrap(); }
+    assert_eq!((wal.frames_written(), wal.last_commit_seq()), (3, CommitSeq(4)));
+    drop(wal);
+    let (wal2, report) = MicroWal::open(vfs, path, &sb, 3, SyncMode::Full).unwrap();
+    assert!(!report.truncated_tail);
+    assert_eq!(report.frames.iter().map(|f| f.commit_seq.0).collect::<Vec<_>>(), vec![2, 3, 4]);
+    assert_eq!(wal2.write_offset(), report.file_bytes);
+}
+
+#[test]
+fn torn_mid_frame_tail_recovery_and_truncate() {
+    let (vfs, sb, path) = (Arc::new(MemVfs::new()), sample_sb(), Path::new("/torn.wal"));
+    let mut wal = MicroWal::create(vfs.clone(), path, sample_hdr(&sb, 0), SyncMode::Off).unwrap();
+    let end1 = wal.append_commit(&frame(2, 1, 0xAA)).unwrap();
+    let end2 = wal.append_commit(&frame(3, 2, 0xBB)).unwrap();
+    drop(wal);
+    vfs.open(path, OpenMode::ReadWrite).unwrap().set_len(end1 + (end2 - end1) / 2).unwrap();
+    let (wal2, report) = MicroWal::open(vfs.clone(), path, &sb, 0, SyncMode::Off).unwrap();
+    assert!(report.truncated_tail && report.frames.len() == 1 && report.frames[0].commit_seq == CommitSeq(2));
+    assert_eq!((report.valid_bytes, wal2.write_offset(), vfs.read_bytes(path).unwrap().len() as u64), (end1, end1, end1));
+}
+
+#[test]
+fn bit_flip_crc32c_rejected() {
+    let (vfs, sb, path) = (Arc::new(MemVfs::new()), sample_sb(), Path::new("/flip.wal"));
+    let mut wal = MicroWal::create(vfs.clone(), path, sample_hdr(&sb, 0), SyncMode::Off).unwrap();
+    let end1 = wal.append_commit(&frame(2, 1, 0x11)).unwrap();
+    wal.append_commit(&frame(3, 2, 0x22)).unwrap();
+    drop(wal);
+    let mut bytes = vfs.read_bytes(path).unwrap();
+    bytes[end1 as usize + 60] ^= 0x01;
+    vfs.open(path, OpenMode::ReadWrite).unwrap().write_all_at(0, &bytes).unwrap();
+    let (_, report) = MicroWal::open(vfs, path, &sb, 0, SyncMode::Off).unwrap();
+    assert!(report.truncated_tail && report.frames.len() == 1);
+    assert!(report.stop_reason.unwrap().contains("CRC32C mismatch"));
+}
+
+#[test]
+fn wrong_uuid_and_stale_generation_rejected() {
+    let (vfs, sb, path) = (Arc::new(MemVfs::new()), sample_sb(), Path::new("/id.wal"));
+    MicroWal::create(vfs.clone(), path, sample_hdr(&sb, 5), SyncMode::Off).unwrap();
+    let mut wrong_uuid = sb; wrong_uuid.db_uuid = DatabaseUuid([0x99; 16]);
+    assert!(MicroWal::open(vfs.clone(), path, &wrong_uuid, 5, SyncMode::Off).err().unwrap().message.contains("db_uuid"));
+    assert!(MicroWal::open(vfs, path, &sb, 6, SyncMode::Off).err().unwrap().message.contains("page_generation"));
+}
+
+#[test]
+fn non_monotonic_commit_seq_rejected() {
+    let (vfs, sb, path) = (Arc::new(MemVfs::new()), sample_sb(), Path::new("/mono.wal"));
+    let mut wal = MicroWal::create(vfs.clone(), path, sample_hdr(&sb, 0), SyncMode::Off).unwrap();
+    wal.append_commit(&frame(5, 1, 1)).unwrap();
+    assert!(wal.append_commit(&frame(5, 1, 1)).is_err());
+    let bad = frame(4, 1, 2).encode(4096).unwrap();
+    wal.file.write_all_at(wal.write_offset, &bad).unwrap();
+    drop(wal);
+    let (_, report) = MicroWal::open(vfs, path, &sb, 0, SyncMode::Off).unwrap();
+    assert!(report.truncated_tail && report.frames.len() == 1);
+    assert!(report.stop_reason.unwrap().contains("non-monotonic"));
+}
+
+#[test]
+fn checkpoint_folds_frames_into_container_and_resets_wal() {
+    let (mem, db_path, wal_path) = (Arc::new(MemVfs::new()), Path::new("/ckpt.pga"), Path::new("/ckpt.pga.wal"));
+    let c = Container::create_with(mem.clone(), db_path, &CreateOptions { page_size: 4096, sync: SyncMode::Full, ..Default::default() }).unwrap();
+    let (base_sb, scratch) = (c.superblock(), Arc::new(MemVfs::new()));
+    let sc = Container::create_with(scratch, Path::new("/s.pga"), &CreateOptions { page_size: 4096, sync: SyncMode::Off, ..Default::default() }).unwrap();
+    let mut w = sc.begin_write().unwrap();
+    let dir = w.put(w.directory_root(), b"wal_key", b"wal_val").unwrap().root;
+    w.set_directory_root(dir);
+    let next_seq = w.commit().unwrap();
+    let sc_sb = sc.superblock();
+    let pages = (1..=sc_sb.page_count).map(|pid| (PageId(pid), sc.inner.current().pager.read_raw(PageId(pid)).unwrap())).collect();
+    let mut wal = MicroWal::create(mem.clone(), wal_path, sample_hdr(&base_sb, 1), SyncMode::Full).unwrap();
+    wal.append_commit(&WalCommitFrame {
+        commit_seq: next_seq, directory_root: sc_sb.directory_root,
+        page_count: sc_sb.page_count, feature_flags: sc_sb.feature_flags, pages,
+    }).unwrap();
+    assert_eq!(wal.checkpoint_into(&c, 1).unwrap(), Some(next_seq));
+    assert_eq!((c.commit_seq(), wal.write_offset(), wal.header().base_commit_seq), (next_seq, WAL_HEADER_LEN as u64, next_seq));
+    assert_eq!(c.snapshot().directory().get(b"wal_key").unwrap(), Some(b"wal_val".to_vec()));
+    c.close().unwrap();
+    let reopened = Container::open_with(mem, db_path, &OpenOptions { read_only: true, ..Default::default() }).unwrap();
+    assert_eq!(reopened.snapshot().directory().get(b"wal_key").unwrap(), Some(b"wal_val".to_vec()));
+}
+
+#[test]
+fn durable_commit_sync_count_one_flush_wal_vs_two_flush_cow() {
+    let wal_vfs = Arc::new(CountingVfs::new(MemVfs::new()));
+    let sb = sample_sb();
+    let mut wal = MicroWal::create(wal_vfs.clone(), Path::new("/bench.wal"), sample_hdr(&sb, 0), SyncMode::Full).unwrap();
+    wal_vfs.writes.store(0, Ordering::Relaxed);
+    wal_vfs.syncs.store(0, Ordering::Relaxed);
+    for s in 2..=11u64 { wal.append_commit(&frame(s, 1, s as u8)).unwrap(); }
+    assert_eq!((wal_vfs.writes.load(Ordering::Relaxed), wal_vfs.syncs.load(Ordering::Relaxed)), (10, 10));
+    let cow_vfs = Arc::new(CountingVfs::new(MemVfs::new()));
+    let c = Container::create_with(cow_vfs.clone(), Path::new("/bench.pga"), &CreateOptions { page_size: 4096, sync: SyncMode::Full, ..Default::default() }).unwrap();
+    cow_vfs.writes.store(0, Ordering::Relaxed);
+    cow_vfs.syncs.store(0, Ordering::Relaxed);
+    for i in 0..10u32 {
+        let mut w = c.begin_write().unwrap();
+        let d = w.put(w.directory_root(), format!("k{i}").as_bytes(), b"v").unwrap().root;
+        w.set_directory_root(d); w.commit().unwrap();
+    }
+    assert_eq!(cow_vfs.syncs.load(Ordering::Relaxed), 20, "2 flushes (sync_barrier + sync_data) per CoW commit");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn os_single_client_durable_commit_timing_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db_path, wal_path) = (dir.path().join("timing.pga"), dir.path().join("timing.pga.wal"));
+    let c = Container::create(&db_path, &CreateOptions { page_size: 4096, sync: SyncMode::Full, ..Default::default() }).unwrap();
+    let mut wal = MicroWal::create(Arc::new(crate::io::OsVfs), &wal_path, sample_hdr(&c.superblock(), 0), SyncMode::Full).unwrap();
+    let n = 10u64;
+    let t_wal = std::time::Instant::now();
+    for s in 2..=1 + n { wal.append_commit(&frame(s, 1, s as u8)).unwrap(); }
+    let wal_ms = t_wal.elapsed().as_secs_f64() * 1000.0;
+    let t_cow = std::time::Instant::now();
+    for i in 0..n {
+        let mut w = c.begin_write().unwrap();
+        let d = w.put(w.directory_root(), format!("k{i}").as_bytes(), b"v").unwrap().root;
+        w.set_directory_root(d); w.commit().unwrap();
+    }
+    let cow_ms = t_cow.elapsed().as_secs_f64() * 1000.0;
+    // Disclosure: both runs used SyncMode::Full (OsFile::sync_data -> fdatasync/F_FULLFSYNC).
+    eprintln!("micro-WAL timing (SyncMode::Full, n={n}): WAL 1-flush={wal_ms:.2}ms, CoW 2-flush={cow_ms:.2}ms");
+    assert_eq!(wal.frames_written(), n);
+}
+
+#[test]
+fn checkpoint_rejects_in_place_overwrite_and_shrinking_page_count() {
+    let (mem, db_path, wal_path) = (Arc::new(MemVfs::new()), Path::new("/cow.pga"), Path::new("/cow.pga.wal"));
+    let c = Container::create_with(mem.clone(), db_path, &CreateOptions { page_size: 4096, sync: SyncMode::Off, ..Default::default() }).unwrap();
+    let mut w = c.begin_write().unwrap();
+    let dir = w.put(w.directory_root(), b"k", b"v").unwrap().root;
+    w.set_directory_root(dir);
+    let seq1 = w.commit().unwrap();
+    let base_sb = c.superblock();
+    assert!(base_sb.page_count >= 1);
+
+    // Overwriting an existing page id (<= sb.page_count) must be rejected before write_pages.
+    let mut wal = MicroWal::create(mem.clone(), wal_path, sample_hdr(&base_sb, 1), SyncMode::Off).unwrap();
+    let p = Page { id: PageId(1), kind: PageKind::Leaf, commit_seq: CommitSeq(seq1.0 + 1), payload: vec![0xAA; 16] };
+    wal.append_commit(&WalCommitFrame {
+        commit_seq: CommitSeq(seq1.0 + 1), directory_root: PageId(1), page_count: base_sb.page_count + 1,
+        feature_flags: base_sb.feature_flags, pages: vec![(PageId(1), encode_page(4096, &p).unwrap())],
+    }).unwrap();
+    let err = wal.checkpoint_into(&c, 1).unwrap_err();
+    assert!(err.message.contains("overwrites existing page id 1"), "err={}", err.message);
+    assert_eq!(c.commit_seq(), seq1);
+
+    // Shrinking page_count must also be rejected.
+    wal.reset(seq1, 1).unwrap();
+    let shrink_pc = base_sb.page_count - 1;
+    wal.append_commit(&WalCommitFrame {
+        commit_seq: CommitSeq(seq1.0 + 1), directory_root: PageId(shrink_pc), page_count: shrink_pc,
+        feature_flags: base_sb.feature_flags, pages: vec![],
+    }).unwrap();
+    let err = wal.checkpoint_into(&c, 1).unwrap_err();
+    assert!(err.message.contains("shrinks page_count"), "err={}", err.message);
+    assert_eq!(c.commit_seq(), seq1);
+}
+
+#[test]
+fn oversized_frame_header_rejected_without_allocation() {
+    let (vfs, sb, path) = (Arc::new(MemVfs::new()), sample_sb(), Path::new("/huge.wal"));
+    let wal = MicroWal::create(vfs.clone(), path, sample_hdr(&sb, 0), SyncMode::Off).unwrap();
+    let entry_count = (MAX_WAL_FRAME_BYTES / (ENTRY_ID_LEN as u64 + 4096)) as u32 + 1;
+    let payload_len = entry_count as u64 * (ENTRY_ID_LEN as u64 + 4096);
+    let mut fhdr = [0u8; WAL_FRAME_HEADER_LEN];
+    fhdr[0..4].copy_from_slice(&WAL_FRAME_MAGIC);
+    fhdr[4..8].copy_from_slice(&entry_count.to_le_bytes());
+    fhdr[8..16].copy_from_slice(&2u64.to_le_bytes());
+    fhdr[16..24].copy_from_slice(&1u64.to_le_bytes());
+    fhdr[24..32].copy_from_slice(&1u64.to_le_bytes());
+    fhdr[40..48].copy_from_slice(&payload_len.to_le_bytes());
+    wal.file.write_all_at(WAL_HEADER_LEN as u64, &fhdr).unwrap();
+    drop(wal);
+    let (_, report) = MicroWal::open(vfs, path, &sb, 0, SyncMode::Off).unwrap();
+    assert!(report.truncated_tail && report.frames.is_empty());
+    assert!(report.stop_reason.unwrap().contains("MAX_WAL_FRAME_BYTES"));
+}
+
+#[test]
+fn encode_and_append_enforce_max_wal_frame_bytes() {
+    let (vfs, sb, path) = (Arc::new(MemVfs::new()), sample_sb(), Path::new("/enc_huge.wal"));
+    let wal = MicroWal::create(vfs, path, sample_hdr(&sb, 0), SyncMode::Off).unwrap();
+    let page_size = 65_536u32;
+    let entry_count = (MAX_WAL_FRAME_BYTES / (ENTRY_ID_LEN as u64 + page_size as u64)) as usize + 1;
+    let pages = (1..=entry_count).map(|i| (PageId(i as u64), Vec::new())).collect();
+    let huge = WalCommitFrame {
+        commit_seq: CommitSeq(2),
+        directory_root: PageId(1),
+        page_count: entry_count as u64,
+        feature_flags: FEATURE_ROW_PLACEMENT,
+        pages,
+    };
+    let err = huge.encode(page_size).unwrap_err();
+    assert!(err.message.contains("MAX_WAL_FRAME_BYTES"), "err={}", err.message);
+    let mut wal_64k = MicroWal::create(
+        Arc::new(MemVfs::new()),
+        Path::new("/enc_huge64.wal"),
+        WalHeader { page_size, ..sample_hdr(&sb, 0) },
+        SyncMode::Off,
+    ).unwrap();
+    assert!(wal_64k.append_commit(&huge).unwrap_err().message.contains("MAX_WAL_FRAME_BYTES"));
+    assert_eq!(wal.frames_written(), 0);
+}
+
+#[test]
+fn reset_is_atomic_and_poisons_on_post_rename_sync_dir_failure() {
+    let mem = MemVfs::new();
+    let vfs = Arc::new(CountingVfs::new(mem.clone()));
+    let sb = sample_sb();
+    let path = Path::new("/atomic.wal");
+    let mut wal = MicroWal::create(vfs.clone(), path, sample_hdr(&sb, 1), SyncMode::Full).unwrap();
+    wal.append_commit(&frame(2, 1, 0xCC)).unwrap();
+    let before_bytes = mem.read_bytes(path).unwrap();
+
+    // Pre-rename failure leaves the original WAL intact, removes .tmp, and stays healthy.
+    vfs.fail_rename.store(true, Ordering::Relaxed);
+    assert!(wal.reset(CommitSeq(2), 1).is_err());
+    assert!(!wal.is_poisoned());
+    assert_eq!(mem.read_bytes(path).unwrap(), before_bytes);
+    assert!(!mem.exists(&sibling_path(path, ".tmp")).unwrap());
+    vfs.fail_rename.store(false, Ordering::Relaxed);
+
+    // Successful atomic reset writes .tmp, syncs, renames, syncs dir, and accepts new appends.
+    let dir_syncs_before = vfs.dir_syncs.load(Ordering::Relaxed);
+    wal.reset(CommitSeq(2), 1).unwrap();
+    assert!(vfs.dir_syncs.load(Ordering::Relaxed) > dir_syncs_before);
+    assert!(!mem.exists(&sibling_path(path, ".tmp")).unwrap());
+    assert_eq!(mem.read_bytes(path).unwrap().len(), WAL_HEADER_LEN);
+    wal.append_commit(&frame(3, 1, 0xDD)).unwrap();
+    assert_eq!(wal.frames_written(), 1);
+
+    // Post-rename sync_dir failure poisons the in-memory handle while leaving a valid WAL on disk.
+    vfs.fail_sync_dir.store(true, Ordering::Relaxed);
+    assert!(wal.reset(CommitSeq(3), 1).is_err());
+    assert!(wal.is_poisoned());
+    assert!(wal.append_commit(&frame(4, 1, 0xEE)).unwrap_err().message.contains("poisoned"));
+    vfs.fail_sync_dir.store(false, Ordering::Relaxed);
+    let mut sb3 = sb;
+    sb3.commit_seq = CommitSeq(3);
+    let (_reopened, report) = MicroWal::open(Arc::new(mem), path, &sb3, 1, SyncMode::Full).unwrap();
+    assert!(!report.truncated_tail && report.frames.is_empty());
+}
+
+#[test]
+fn checkpoint_rejects_intra_wal_duplicate_and_invalid_directory_root() {
+    let (mem, db_path, wal_path) = (Arc::new(MemVfs::new()), Path::new("/dup_ckpt.pga"), Path::new("/dup_ckpt.pga.wal"));
+    let c = Container::create_with(mem.clone(), db_path, &CreateOptions { page_size: 4096, sync: SyncMode::Off, ..Default::default() }).unwrap();
+    let base_sb = c.superblock();
+    let new_pid = base_sb.page_count + 1;
+
+    // Intra-WAL duplicate PageId across two frames.
+    let mut wal = MicroWal::create(mem.clone(), wal_path, sample_hdr(&base_sb, 0), SyncMode::Off).unwrap();
+    wal.append_commit(&WalCommitFrame {
+        commit_seq: CommitSeq(base_sb.commit_seq.0 + 1), directory_root: PageId(new_pid),
+        page_count: new_pid, feature_flags: base_sb.feature_flags, pages: vec![raw_page(new_pid, 2, 1)],
+    }).unwrap();
+    wal.append_commit(&WalCommitFrame {
+        commit_seq: CommitSeq(base_sb.commit_seq.0 + 2), directory_root: PageId(new_pid),
+        page_count: new_pid, feature_flags: base_sb.feature_flags, pages: vec![raw_page(new_pid, 3, 2)],
+    }).unwrap();
+    let err = wal.checkpoint_into(&c, 0).unwrap_err();
+    assert!(err.message.contains("duplicates page id"), "err={}", err.message);
+
+    // Empty (NONE) directory_root.
+    wal.reset(base_sb.commit_seq, 0).unwrap();
+    wal.append_commit(&WalCommitFrame {
+        commit_seq: CommitSeq(base_sb.commit_seq.0 + 1), directory_root: PageId::NONE,
+        page_count: new_pid, feature_flags: base_sb.feature_flags, pages: vec![raw_page(new_pid, 2, 1)],
+    }).unwrap();
+    let err = wal.checkpoint_into(&c, 0).unwrap_err();
+    assert!(err.message.contains("directory_root"), "err={}", err.message);
+
+    // Dangling directory_root (> sb.page_count and not in folded pages).
+    wal.reset(base_sb.commit_seq, 0).unwrap();
+    let missing_pid = new_pid + 1;
+    wal.append_commit(&WalCommitFrame {
+        commit_seq: CommitSeq(base_sb.commit_seq.0 + 1), directory_root: PageId(missing_pid),
+        page_count: missing_pid, feature_flags: base_sb.feature_flags, pages: vec![raw_page(new_pid, 2, 1)],
+    }).unwrap();
+    let err = wal.checkpoint_into(&c, 0).unwrap_err();
+    assert!(err.message.contains("directory_root"), "err={}", err.message);
+}
+
+#[test]
+fn duplicate_page_id_in_same_frame_and_encrypted_wal_rejected() {
+    let sb = sample_sb();
+    let dup = WalCommitFrame {
+        commit_seq: CommitSeq(2),
+        directory_root: PageId(1),
+        page_count: 1,
+        feature_flags: FEATURE_ROW_PLACEMENT,
+        pages: vec![raw_page(1, 2, 0xAA), raw_page(1, 2, 0xBB)],
+    };
+    assert!(dup.encode(4096).unwrap_err().message.contains("duplicate page id 1"));
+
+    // Hand-craft a valid-CRC frame with duplicate PageId to test read_valid_frames rejection.
+    let (vfs, path) = (Arc::new(MemVfs::new()), Path::new("/dup_frame.wal"));
+    let wal = MicroWal::create(vfs.clone(), path, sample_hdr(&sb, 0), SyncMode::Off).unwrap();
+    let payload_len = 2u64 * (ENTRY_ID_LEN as u64 + 4096);
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&WAL_FRAME_MAGIC);
+    raw.extend_from_slice(&2u32.to_le_bytes());
+    raw.extend_from_slice(&2u64.to_le_bytes());
+    raw.extend_from_slice(&1u64.to_le_bytes());
+    raw.extend_from_slice(&1u64.to_le_bytes());
+    raw.extend_from_slice(&FEATURE_ROW_PLACEMENT.to_le_bytes());
+    raw.extend_from_slice(&payload_len.to_le_bytes());
+    for (id, img) in [raw_page(1, 2, 1), raw_page(1, 2, 2)] {
+        raw.extend_from_slice(&id.0.to_le_bytes());
+        raw.extend_from_slice(&img);
+    }
+    let crc = crc32c::crc32c(&raw);
+    raw.extend_from_slice(&crc.to_le_bytes());
+    wal.file.write_all_at(WAL_HEADER_LEN as u64, &raw).unwrap();
+    drop(wal);
+    let (_, report) = MicroWal::open(vfs.clone(), path, &sb, 0, SyncMode::Off).unwrap();
+    assert!(report.truncated_tail && report.frames.is_empty());
+    assert!(report.stop_reason.unwrap().contains("duplicate page id 1"));
+
+    // Encrypted containers and EncryptedVfs must be rejected with 0A000.
+    let enc_frame = WalCommitFrame {
+        commit_seq: CommitSeq(2), directory_root: PageId(1), page_count: 1,
+        feature_flags: FEATURE_ROW_PLACEMENT | FEATURE_ENCRYPTED_PAGES, pages: vec![raw_page(1, 2, 1)],
+    };
+    assert_eq!(enc_frame.encode(4096).unwrap_err().sqlstate.code(), "0A000");
+
+    let enc_vfs = Arc::new(EncryptedVfs::new(MemVfs::new(), EncryptionKey::from_raw([0x33; 32])));
+    assert_eq!(MicroWal::create(enc_vfs.clone(), Path::new("/e.wal"), sample_hdr(&sb, 0), SyncMode::Off).err().unwrap().sqlstate.code(), "0A000");
+    let mut enc_sb = sb;
+    enc_sb.feature_flags |= FEATURE_ENCRYPTED_PAGES;
+    assert_eq!(MicroWal::open(vfs.clone(), path, &enc_sb, 0, SyncMode::Off).err().unwrap().sqlstate.code(), "0A000");
+
+    let enc_c = Container::create_with(enc_vfs, Path::new("/e.pga"), &CreateOptions { page_size: 4096, sync: SyncMode::Off, ..Default::default() }).unwrap();
+    let mut plain_wal = MicroWal::create(vfs, Path::new("/p.wal"), sample_hdr(&enc_c.superblock(), 0), SyncMode::Off).unwrap();
+    assert_eq!(plain_wal.checkpoint_into(&enc_c, 0).unwrap_err().sqlstate.code(), "0A000");
+}

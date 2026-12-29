@@ -384,7 +384,10 @@ fn backup_refuses_snapshot_with_unflushed_deferred_commits() {
 #[test]
 fn reclaim_punch_pauses_while_backup_active_for_same_db() {
     use crate::format::consts::FEATURE_HISTORY_RECLAIM;
-    use crate::gc::{reclaim_mark, reclaim_punch, ReclaimConfig, ReclaimCoordinator, ReclaimMode, RECLAIM_GRACE_US};
+    use crate::gc::reclaim::{reclaim_mark_at, reclaim_punch_at};
+    use crate::gc::{ReclaimConfig, ReclaimCoordinator, ReclaimMode, RECLAIM_GRACE_US};
+    use pgarbor_common::time::Instant;
+    use std::time::Duration;
     let vfs = Arc::new(MemVfs::new());
     let opts = CreateOptions { sync: SyncMode::Off, ..CreateOptions::default() };
     let c = Container::create_with(vfs.clone(), Path::new("/bp_same.pga"), &opts).unwrap();
@@ -404,7 +407,9 @@ fn reclaim_punch_pauses_while_backup_active_for_same_db() {
     put(&c, b"v2");
     put(&c, b"v3");
     let coord = ReclaimCoordinator::new();
-    reclaim_mark(&c, &PrefixU64Roots::new(b"R"), &coord, 0, 0).unwrap();
+    let t0 = Instant::now();
+    let after_grace = t0 + Duration::from_micros(RECLAIM_GRACE_US);
+    reclaim_mark_at(&c, &PrefixU64Roots::new(b"R"), &coord, 0, 0, t0).unwrap();
 
     struct StopOnDrop(&'static str);
     impl Drop for StopOnDrop {
@@ -421,14 +426,47 @@ fn reclaim_punch_pauses_while_backup_active_for_same_db() {
     // Live backup on this DB pauses hole-punching and keeps staged candidates.
     let same_guard = StopOnDrop("reclaim-same-db-backup");
     start_backup("reclaim-same-db-backup", &c.snapshot());
-    let paused = reclaim_punch(&c, &coord, &cfg, RECLAIM_GRACE_US).unwrap();
+    let paused = reclaim_punch_at(&c, &coord, &cfg, RECLAIM_GRACE_US, after_grace).unwrap();
     assert_eq!(paused.punched_pages, 0);
     assert_eq!(paused.skipped_reason.as_deref(), Some("backup in progress"));
     assert!(coord.candidates().is_some());
 
     // Stopping the backup lets the staged reclaim proceed immediately.
     drop(same_guard);
-    let resumed = reclaim_punch(&c, &coord, &cfg, RECLAIM_GRACE_US).unwrap();
+    let resumed = reclaim_punch_at(&c, &coord, &cfg, RECLAIM_GRACE_US, after_grace).unwrap();
     assert!(resumed.skipped_reason.is_none());
     assert!(resumed.punched_pages > 0);
+}
+
+#[test]
+fn start_backup_not_starved_by_try_begin_punch() {
+    use crate::backup::registry::waiting_backups_for;
+    let vfs = Arc::new(MemVfs::new());
+    let opts = CreateOptions { sync: SyncMode::Off, ..CreateOptions::default() };
+    let c = Container::create_with(vfs.clone(), Path::new("/starve_a.pga"), &opts).unwrap();
+    let other = Container::create_with(vfs, Path::new("/starve_b.pga"), &opts).unwrap();
+    let uuid = c.snapshot().db_uuid();
+    let other_uuid = other.snapshot().db_uuid();
+
+    let punch_guard = try_begin_punch(uuid).expect("initial punch allowed");
+    let snap = c.snapshot();
+    let waiter = std::thread::spawn(move || start_backup("starve-waiter", &snap));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while waiting_backups_for(uuid) == 0 {
+        assert!(std::time::Instant::now() < deadline, "waiter never registered in waiting_backups");
+        std::thread::yield_now();
+    }
+    // New punches for this DB must yield while a backup is waiting; other DBs stay unaffected.
+    assert!(try_begin_punch(uuid).is_none());
+    assert!(try_begin_punch(other_uuid).is_some());
+
+    drop(punch_guard);
+    let entry = waiter.join().unwrap();
+    assert_eq!(entry.label, "starve-waiter");
+    assert_eq!(waiting_backups_for(uuid), 0);
+    assert!(is_backup_active_for(uuid));
+    assert!(try_begin_punch(uuid).is_none());
+    stop_backup("starve-waiter");
+    assert!(try_begin_punch(uuid).is_some());
 }

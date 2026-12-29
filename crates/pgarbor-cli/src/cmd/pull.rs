@@ -468,9 +468,9 @@ pub fn apply_mask(
 }
 
 fn digest_cell(table: &str, column: &str, value: &str, salt: &[u8]) -> [u8; 32] {
-    let table_lc = table.to_ascii_lowercase();
-    let column_lc = column.to_ascii_lowercase();
-    hmac_sha256_parts(salt, &[table_lc.as_bytes(), b".", column_lc.as_bytes(), b"\0", value.as_bytes()])
+    let (t, c) = (table.to_ascii_lowercase(), column.to_ascii_lowercase());
+    let (tl, cl, vl) = ((t.len() as u64).to_be_bytes(), (c.len() as u64).to_be_bytes(), (value.len() as u64).to_be_bytes());
+    hmac_sha256_parts(salt, &[&tl, t.as_bytes(), &cl, c.as_bytes(), &vl, value.as_bytes()])
 }
 
 /// Load `PGARBOR_MASK_SALT` if set and non-empty, otherwise generate a fresh 32-byte per-run salt.
@@ -1057,10 +1057,8 @@ mod tests {
         let e1 = apply_mask(MaskRule::Email, "users", "email", Some("alice@corp.com"), salt).unwrap();
         let e2 = apply_mask(MaskRule::Email, "users", "email", Some("alice@corp.com"), salt).unwrap();
         let e3 = apply_mask(MaskRule::Email, "users", "email", Some("bob@corp.com"), salt).unwrap();
-        let e_salted = apply_mask(MaskRule::Email, "users", "email", Some("alice@corp.com"), other_salt).unwrap();
-        assert_eq!(e1, e2);
-        assert_ne!(e1, e3);
-        assert_ne!(e1, e_salted);
+        assert_eq!(e1, e2); assert_ne!(e1, e3);
+        assert_ne!(e1, apply_mask(MaskRule::Email, "users", "email", Some("alice@corp.com"), other_salt).unwrap());
         assert!(e1.starts_with("user_") && e1.ends_with("@example.invalid"));
         assert_eq!(e1.len(), "user_".len() + 8 + "@example.invalid".len());
 
@@ -1081,6 +1079,8 @@ mod tests {
         assert!(n.starts_with("User ") && n.len() == "User ".len() + 6);
 
         assert_eq!(apply_mask(MaskRule::Keep, "users", "role", Some("admin"), salt).as_deref(), Some("admin"));
+        assert_ne!(digest_cell("a.b", "c", "v", salt), digest_cell("a", "b.c", "v", salt));
+        assert_ne!(digest_cell("t", "c\0x", "y", salt), digest_cell("t", "c", "x\0y", salt));
     }
 
     #[test]

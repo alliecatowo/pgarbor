@@ -43,7 +43,7 @@ pub struct LongValue {
 }
 
 /// `p` marks a value that stays out of line though the row fits: see `LongValue::storage`.
-const STORAGES: [u8; 4] = [b'x', b'e', b'm', b'p'];
+const STORAGES: [u8; 4] = *b"xemp";
 
 /// The header of one row version.
 // CONTRACT
@@ -124,7 +124,8 @@ impl RowHeader {
     pub fn split(rowid: u64, value: &[u8]) -> Result<(RowHeader, &[u8])> {
         let (header, mut rest, long) = RowHeader::fields(rowid, value)?;
         for _ in 0..long {
-            (take_varint(&mut rest)?, take_varint(&mut rest)?);
+            take_varint(&mut rest)?;
+            take_varint(&mut rest)?;
         }
         Ok((header, rest))
     }
@@ -431,7 +432,7 @@ mod tests {
 
     #[test]
     fn free_slots_round_trip() -> Result<()> {
-        for runs in [&[][..], &[1..2], &[3..9, 10..11, 1 << 40..u64::MAX]] {
+        for runs in [&[][..], std::slice::from_ref(&(1..2)), &[3..9, 10..11, 1 << 40..u64::MAX]] {
             assert_eq!(decode_free_slots(&encode_free_slots(runs))?, runs);
         }
         assert!(decode_free_slots(&[1]).is_err());

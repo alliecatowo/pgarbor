@@ -255,8 +255,15 @@ impl Session {
     /// Install the channel `COPY FROM STDIN` reads from / `COPY TO STDOUT` writes to for the next
     /// statements (the wire layer wraps CopyData messages; embedders may use
     /// `pgarbor_exec::copy::MemChannel`). `None` removes it.
-    pub fn set_copy_channel(&mut self, chan: Option<Box<dyn pgarbor_exec::copy::CopyChannel>>) {
-        self.copy_channel = chan;
+    pub fn set_copy_channel(&mut self, chan: Option<Box<dyn pgarbor_exec::copy::CopyChannel>>) { self.copy_channel = chan; }
+    /// Install or clear per-session dynamic masking (zero overhead when `None`).
+    pub fn set_masking(&mut self, cfg: Option<pgarbor_exec::context::MaskConfig>) {
+        let key = self.plan_cache_key();
+        SESSION_PLAN_CACHES.with(|c| { c.borrow_mut().entry(key).or_default().masking = cfg.map(Rc::new); });
+    }
+    pub(crate) fn masking(&self) -> Option<Rc<pgarbor_exec::context::MaskConfig>> {
+        let key = self.plan_cache_key();
+        SESSION_PLAN_CACHES.with(|c| c.borrow().get(&key).and_then(|s| s.masking.clone()))
     }
 
     /// True once `close` ran.
@@ -675,6 +682,7 @@ pub(crate) struct SessionPlanCache {
     guc: Option<TrackedGucState>,
     env_guc_epoch: Option<u64>,
     tick: u64,
+    masking: Option<Rc<pgarbor_exec::context::MaskConfig>>,
     hits: u64,
     misses: u64,
 }
@@ -774,30 +782,15 @@ impl Session {
     /// `(hits, misses)` for this session's bounded LRU Parse+Bind+Plan cache.
     pub fn plan_cache_stats(&self) -> (u64, u64) {
         let key = self.plan_cache_key();
-        SESSION_PLAN_CACHES.with(|caches| {
-            caches
-                .borrow()
-                .get(&key)
-                .map_or((0, 0), |c| (c.hits, c.misses))
-        })
+        SESSION_PLAN_CACHES.with(|c| c.borrow().get(&key).map_or((0, 0), |s| (s.hits, s.misses)))
     }
-
     pub(crate) fn clear_plan_cache(&self) {
         let key = self.plan_cache_key();
-        // Called from `Session::drop`, which may run during thread-local destruction
-        // (e.g. `pgarbor-wasm` dropping a `Session` stored in a `thread_local!`).
-        let _ = SESSION_PLAN_CACHES.try_with(|caches| {
-            caches.borrow_mut().remove(&key);
-        });
+        let _ = SESSION_PLAN_CACHES.try_with(|c| { c.borrow_mut().remove(&key); });
     }
-
     pub(crate) fn plan_cache_guc_snapshot(&self) -> PlanCacheGucSnapshot {
         let key = self.plan_cache_key();
-        SESSION_PLAN_CACHES.with(|caches| {
-            let mut map = caches.borrow_mut();
-            let cache = map.entry(key).or_default();
-            cache.guc_snapshot(&self.guc)
-        })
+        SESSION_PLAN_CACHES.with(|c| c.borrow_mut().entry(key).or_default().guc_snapshot(&self.guc))
     }
 
     pub(crate) fn env_guc_epoch(&self) -> Option<u64> {

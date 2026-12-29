@@ -586,9 +586,20 @@ impl<'a> SessionEnv<'a> {
     }
 }
 
+/// Per-session dynamic masking configuration installed via `Session::set_masking`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaskConfig {
+    pub registry: pgarbor_catalog::masking::MaskRegistry,
+    pub role: String,
+    pub branch: String,
+    pub salt: Vec<u8>,
+}
+
 /// Per-statement bookkeeping.
 #[derive(Default)]
 pub struct StmtState {
+    /// Optional per-session dynamic masking configuration (zero overhead when `None`).
+    pub masking: Option<Rc<MaskConfig>>,
     /// The column definition list of the `record` function in FROM that is being called, for the
     /// function to shape its result by. Taken by the function when it starts.
     pub record_desc: Option<Vec<(String, pgarbor_types::TypeId)>>,
@@ -716,6 +727,12 @@ impl<'a> ExecContext<'a> {
     /// Queue a NOTICE/WARNING.
     pub fn notice(&self, n: PgError) {
         self.se.notice(n);
+    }
+
+    /// Active dynamic masking configuration for this statement, if installed.
+    #[inline]
+    pub fn masking(&self) -> Option<&MaskConfig> {
+        self.stmt.masking.as_deref()
     }
 }
 

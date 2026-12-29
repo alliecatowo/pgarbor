@@ -150,5 +150,26 @@ fn size_row_caps_nonregular_rejection_and_streaming_schema() {
         if std::os::unix::fs::symlink(&csv_path, &sym).is_ok() {
             assert_eq!(read_file_bytes(sym.to_str().unwrap(), MAX_FILE_BYTES).unwrap_err().sqlstate, SqlState(*b"58P01"));
         }
+        assert_ne!(O_NONBLOCK, 0);
+        assert_ne!(O_NOFOLLOW, 0);
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn estimate_jsonb_bytes_accounts_for_big_numeric_and_object_slots() {
+    let small = parse_jsonb("1").unwrap();
+    let huge_digits = "9".repeat(10_000);
+    let huge = parse_jsonb(&huge_digits).unwrap();
+    let small_est = estimate_jsonb_bytes(&small);
+    let huge_est = estimate_jsonb_bytes(&huge);
+    assert!(huge_est > small_est + 4000, "huge={huge_est} small={small_est}");
+
+    let pairs: Vec<(String, Jsonb)> = (0..16)
+        .map(|i| (format!("k{i}"), Jsonb::Null))
+        .collect();
+    let obj = Jsonb::object_from_pairs(pairs);
+    let obj_est = estimate_jsonb_bytes(&obj);
+    let min_inline = 16 * (std::mem::size_of::<String>() + std::mem::size_of::<Jsonb>());
+    assert!(obj_est > min_inline, "obj_est={obj_est} min_inline={min_inline}");
 }

@@ -121,7 +121,21 @@ test-asan: $(ASAN_HOST_BIN) $(ASAN_EXT_LIBS)
 	  '            r = recv(conn); assert r["op"] == "error" and r["sqlstate"] == "22021", r' \
 	  '            send(conn, {"op": "call", "frame_id": 26, "library": ext, "symbol": "read_guc", "args": [], "fn_id": 18})' \
 	  '            assert recv(conn)["value"] == "after_rb"' \
-	  '            send(conn, {"op": "shutdown", "frame_id": 27})' \
+	  '            send(conn, {"op": "set_guc", "frame_id": 27, "name": "abi_v18.no_such_guc", "value": "x"})' \
+	  '            r = recv(conn); assert r["op"] == "error" and r["sqlstate"] == "42704", r' \
+	  '            send(conn, {"op": "set_guc", "frame_id": 28, "name": "abi_v18.realloc_trigger", "value": "trigger_check"})' \
+	  '            assert recv(conn)["op"] == "value"' \
+	  '            send(conn, {"op": "call", "frame_id": 29, "library": ext, "symbol": "read_realloc_trigger", "args": [], "fn_id": 19})' \
+	  '            assert recv(conn)["value"] == "trigger_check"' \
+	  '            send(conn, {"op": "set_guc", "frame_id": 30, "name": "abi_v18.realloc_trigger", "value": "trigger_assign"})' \
+	  '            assert recv(conn)["op"] == "value"' \
+	  '            send(conn, {"op": "call", "frame_id": 31, "library": ext, "symbol": "read_realloc_trigger", "args": [], "fn_id": 20})' \
+	  '            assert recv(conn)["value"] == "trigger_assign"' \
+	  '            send(conn, {"op": "set_guc", "frame_id": 32, "name": "abi_v18.dyn_c_31", "value": "ok_c"})' \
+	  '            assert recv(conn)["op"] == "value"' \
+	  '            send(conn, {"op": "set_guc", "frame_id": 33, "name": "abi_v18.dyn_a_31", "value": "ok_a"})' \
+	  '            assert recv(conn)["op"] == "value"' \
+	  '            send(conn, {"op": "shutdown", "frame_id": 34})' \
 	  '            assert recv(conn)["op"] == "value"' \
 	  '        finally:' \
 	  '            conn.close()' \

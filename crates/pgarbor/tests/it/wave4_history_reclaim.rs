@@ -17,11 +17,13 @@ use pgarbor_storage::format::consts::{
     page_offset, FEATURE_HISTORY_RECLAIM, FEATURE_ROW_PLACEMENT, PAGE_HEADER_LEN,
 };
 use pgarbor_storage::format::superblock::{choose_slot, SlotStatus, Superblock};
+use pgarbor_storage::gc::reclaim::{reclaim_mark_at, reclaim_punch_at};
 use pgarbor_storage::gc::{
-    apparent_size_warning, check_file_identity_change, disk_usage_warning, reclaim_mark,
-    reclaim_punch, DiskReserve, ReclaimConfig, ReclaimMode, WritePurpose, HISTORY_FLOOR_US,
-    RECLAIM_GRACE_US,
+    apparent_size_warning, check_file_identity_change, disk_usage_warning, DiskReserve,
+    ReclaimConfig, ReclaimMode, WritePurpose, HISTORY_FLOOR_US, RECLAIM_GRACE_US,
 };
+use pgarbor_common::time::Instant;
+use std::time::Duration;
 use pgarbor_storage::{CompactOptions, MemVfs, SyncMode, VerifyLevel};
 use std::path::Path;
 use std::sync::Arc;
@@ -186,14 +188,28 @@ fn reclaim_report_only_respects_pins_grace_and_punches_unmarked() {
     drop(_pinned);
     drop(txn);
 
-    // Re-mark without the pin, enforce 10-minute grace, then punch.
-    reclaim_mark(engine.container(), &BranchRootResolver, engine.reclaim_coordinator(), 0, t0 + 4_000_000).unwrap();
+    // Re-mark without the pin, enforce 10-minute grace (wall + monotonic), then punch.
+    let mono_t0 = Instant::now();
+    let grace_dur = Duration::from_micros(RECLAIM_GRACE_US);
+    reclaim_mark_at(engine.container(), &BranchRootResolver, engine.reclaim_coordinator(), 0, t0 + 4_000_000, mono_t0).unwrap();
     let cfg = ReclaimConfig { mode: ReclaimMode::Punch, ..Default::default() };
-    let early = reclaim_punch(engine.container(), engine.reclaim_coordinator(), &cfg, t0 + 4_000_000 + RECLAIM_GRACE_US - 1).unwrap();
+    let early = reclaim_punch_at(
+        engine.container(),
+        engine.reclaim_coordinator(),
+        &cfg,
+        t0 + 4_000_000 + RECLAIM_GRACE_US - 1,
+        mono_t0 + grace_dur - Duration::from_micros(1),
+    ).unwrap();
     assert_eq!(early.punched_pages, 0);
     assert_eq!(early.grace_remaining_us, 1);
 
-    let punched = reclaim_punch(engine.container(), engine.reclaim_coordinator(), &cfg, t0 + 4_000_000 + RECLAIM_GRACE_US).unwrap();
+    let punched = reclaim_punch_at(
+        engine.container(),
+        engine.reclaim_coordinator(),
+        &cfg,
+        t0 + 4_000_000 + RECLAIM_GRACE_US,
+        mono_t0 + grace_dur,
+    ).unwrap();
     assert!(punched.punched_pages > 0);
     assert!(punched.punch_supported);
 

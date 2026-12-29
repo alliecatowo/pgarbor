@@ -420,10 +420,7 @@ impl Engine {
         let mut removed_on_disk = false;
         let done = self.resolve(&record, &session, commit, &mut removed_on_disk);
         if done.is_ok() || removed_on_disk {
-            match &done {
-                Ok(seq) if commit => self.record_logical_committed(record.info.xid, seq.unwrap_or_else(|| self.container.commit_seq())),
-                _ => self.discard_logical_txn(record.info.xid),
-            }
+            self.record_resolved_logical(record.info.xid, &done);
             let mut inner = self.prepared.lock();
             inner.held.remove(gid);
             self.prepared.has_any.store(inner.held.values().any(Option::is_some), std::sync::atomic::Ordering::Release);
@@ -432,13 +429,14 @@ impl Engine {
         done.map(|_| ())
     }
 
+    pub(crate) fn record_resolved_logical(&self, xid: u64, done: &Result<crate::types::CommitOutcome>) {
+        // `Committed` was already registered inside `txn.commit()`; discard on rollback or error.
+        if !matches!(done, Ok(crate::types::CommitOutcome::Committed { .. })) { self.discard_logical_txn(xid); }
+    }
+
     fn resolve(
-        self: &Arc<Self>,
-        record: &Record,
-        session: &Arc<SessionShared>,
-        commit: bool,
-        removed_on_disk: &mut bool,
-    ) -> Result<Option<pgarbor_common::CommitSeq>> {
+        self: &Arc<Self>, record: &Record, session: &Arc<SessionShared>, commit: bool, removed_on_disk: &mut bool,
+    ) -> Result<crate::types::CommitOutcome> {
         let gid = &record.info.gid;
         if !commit { store(self, &record.info.branch, "", record.generation, None, gid, None)?; *removed_on_disk = true; }
         let opts = TxnOptions { kind: TxnKind::Explicit, isolation: record.isolation, ..Default::default() };
@@ -468,17 +466,9 @@ impl Engine {
         // The statement that decides is what commits, whichever way it decides.
         txn.stats.count_as_commit();
         let stats = pgarbor_common::relstats::TxnStats::new(Arc::clone(&self.stats), (record.info.branch, record.info.database));
-        let seq = if commit {
-            match txn.commit()? {
-                crate::types::CommitOutcome::Committed { seq } => seq,
-                crate::types::CommitOutcome::RolledBack => None,
-            }
-        } else {
-            txn.rollback()?;
-            None
-        };
+        let outcome = if commit { txn.commit()? } else { txn.rollback()?; crate::types::CommitOutcome::RolledBack };
         stats.resolve_prepared(gid, commit);
-        Ok(seq)
+        Ok(outcome)
     }
 
     /// Take up the transactions that were prepared when the file was last open.

@@ -148,10 +148,6 @@ fn pull_up_sources(
     let inlined = crate::cte::inline_simple_ctes_for_dml(st, &sel);
     let sel_ref = inlined.as_ref().unwrap_or(&sel);
     let Some(out) = crate::pull_up::pull_up_subqueries(st, sel_ref)? else { return Ok(false) };
-    // The input of UPDATE and DELETE computes no value below an outer join (PG `PlaceHolderVar`): such a sub-query stays.
-    if out.range_table.iter().any(|e| matches!(&e.kind, RangeKind::Computed { exprs, .. } if !exprs.is_empty())) {
-        return Ok(false);
-    }
     for (e, t) in exprs.into_iter().zip(out.target_list) {
         *e = t.expr;
     }
@@ -1089,6 +1085,7 @@ fn dml_input(
     }
     let (mut from_lp, join_quals) = join::order_join_tree(st, items, Vec::new())?;
     build::add_table_identity(&mut from_lp, &extras.identity, false);
+    if let Some(with_phv) = crate::placeholder::in_projections(st, &from_lp)? { from_lp = with_phv; }
     let mut from_vars = target_lp.vars[ncols..].to_vec();
     from_vars.extend(from_lp.vars.iter().cloned());
     let target_vars = target_lp.vars[..ncols].to_vec();
@@ -1119,6 +1116,14 @@ fn dml_input(
     let lp = pushdown::push_down_quals(st, joined, quals)?;
     let lp = build::join_pulled(st, lp, &joins.sel, &joins.pulled, extras)?;
     let node = planner::plan_logical(st, &lp)?;
+    // Sync computed PlaceHolderVar slots emitted by the optimizer into `from_vars`.
+    if !st.computed.is_empty() {
+        for v in &node.vars {
+            if matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && st.computed.contains_key(&(st.cur_level, c.rt_index))) && !from_vars.contains(v) {
+                from_vars.push(v.clone());
+            }
+        }
+    }
     // Keep non-target FROM base tables' rowid slots (`ROW_MARK_REFERENCE`) alive across `project_input`
     // so `narrow` does not drop them before EXPLAIN / EPQ.
     for &rt in &extras.rowid {
@@ -1690,37 +1695,12 @@ mod tests {
     }
 
     fn col(attnum: i16, name: &str, identity: Option<IdentityKind>) -> TargetColumn {
-        TargetColumn {
-            attnum,
-            name: name.to_string(),
-            ty: int4(),
-            dropped: false,
-            not_null: false,
-            collation: 0,
-            default: None,
-            identity,
-            generated: None,
-        }
+        TargetColumn { attnum, name: name.to_string(), ty: int4(), dropped: false, not_null: false, collation: 0, default: None, identity, generated: None }
     }
-
     fn table(columns: Vec<TargetColumn>) -> TargetTable {
-        TargetTable {
-            oid: 16400,
-            namespace: 2200,
-            schema: "public".to_string(),
-            name: "t".to_string(),
-            kind: RelKind::Table,
-            columns,
-            checks: Vec::new(),
-            wco: Vec::new(),
-            check_as: None,
-            requires: Vec::new(),
-        }
+        TargetTable { oid: 16400, namespace: 2200, schema: "public".to_string(), name: "t".to_string(), kind: RelKind::Table, columns, checks: Vec::new(), wco: Vec::new(), check_as: None, requires: Vec::new() }
     }
-
-    fn colref(rt: u32, attnum: i16) -> ColumnRef {
-        ColumnRef { levels_up: 0, rt_index: rt, attnum, pos: 0 }
-    }
+    fn colref(rt: u32, attnum: i16) -> ColumnRef { ColumnRef { levels_up: 0, rt_index: rt, attnum, pos: 0 } }
 
     #[test]
     fn remap_maps_target_columns_to_row_slots() {
@@ -1921,50 +1901,45 @@ mod tests {
     #[test]
     fn wave14_14b_swap_update_rts_swaps_target_and_old() {
         let e1 = pgarbor_sql::ir::RangeEntry {
-            kind: RangeKind::Relation {
-                oid: 42,
-                schema: "pg_temp".into(),
-                name: "foo".into(),
-                rel_kind: RelKind::Table,
-                pseudo: None,
-                sample: None,
-                only: false,
-            },
-            alias: "foo_target".into(),
-            columns: Vec::new(),
-            lateral: false,
-            visible: true,
-            written_alias: false,
-            access: Default::default(),
+            kind: RangeKind::Relation { oid: 42, schema: "pg_temp".into(), name: "foo".into(), rel_kind: RelKind::Table, pseudo: None, sample: None, only: false },
+            alias: "foo_target".into(), columns: Vec::new(), lateral: false, visible: true, written_alias: false, access: Default::default(),
         };
         let mut e2 = e1.clone();
         e2.alias = "foo_old".into();
         let mut upd = BoundUpdate {
-            target: table(vec![col(1, "f1", None)]),
-            target_rt: 1,
-            range_table: vec![e1, e2],
-            ctes: Vec::new(),
-            from: vec![FromItem::Range(2)],
-            assignments: Vec::new(),
-            policies: Vec::new(),
+            target: table(vec![col(1, "f1", None)]), target_rt: 1, range_table: vec![e1, e2], ctes: Vec::new(),
+            from: vec![FromItem::Range(2)], assignments: Vec::new(), policies: Vec::new(),
             where_: Some(BoundExpr::column(0, 1, 1, int4())),
-            returning: vec![TargetEntry {
-                expr: BoundExpr::column(0, 2, 1, int4()),
-                name: "old_f1".into(),
-                junk: false,
-                origin: None,
-            }],
-            old_rt: 2,
-            new_rt: 1,
+            returning: vec![TargetEntry { expr: BoundExpr::column(0, 2, 1, int4()), name: "old_f1".into(), junk: false, origin: None }],
+            old_rt: 2, new_rt: 1,
         };
         swap_update_rts(&mut upd, 1, 2).unwrap();
-        assert_eq!(upd.target_rt, 2);
-        assert_eq!(upd.old_rt, 1);
-        assert_eq!(upd.new_rt, 2);
+        assert_eq!((upd.target_rt, upd.old_rt, upd.new_rt), (2, 1, 2));
         assert_eq!(upd.from, vec![FromItem::Range(1)]);
-        assert_eq!(upd.range_table[0].alias, "foo_old");
-        assert_eq!(upd.range_table[1].alias, "foo_target");
+        assert_eq!((upd.range_table[0].alias.as_str(), upd.range_table[1].alias.as_str()), ("foo_old", "foo_target"));
         assert_eq!(upd.where_, Some(BoundExpr::column(0, 2, 1, int4())));
         assert_eq!(upd.returning[0].expr, BoundExpr::column(0, 1, 1, int4()));
+    }
+    #[test]
+    fn dml_phv_update_from_and_delete_using() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use pgarbor_catalog::model::Persistence;
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mk = |name: &str| CreateTableSpec { namespace: 2200, name: name.into(), owner: 10, kind: RelKind::Table, persistence: Persistence::Permanent, columns: vec![ColumnSpec::new("k", int4()), ColumnSpec::new("v", int4())], constraints: Vec::new(), options: Vec::new(), if_not_exists: false, inherits: Vec::new(), extra: Default::default() };
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| { t.create_table(&mk("t"))?; t.create_table(&mk("a"))?; t.create_table(&mk("b"))?; Ok(()) })?;
+        let plan_sql = |sql: &str| -> Result<crate::plan::Plan> {
+            let stmts = pgarbor_sql::parse(sql)?;
+            let bctx = pgarbor_sql::BindContext { env: &env, session: pgarbor_sql::BindSession { database: "postgres".into() }, io_config: pgarbor_types::IoConfig::default(), statement_timestamp: 0, declared_params: Vec::new(), transform_null_equals: false };
+            let bound = pgarbor_sql::bind(&stmts[0], &bctx)?;
+            let pctx = crate::context::PlanContext { env: &env, param_types: Vec::new(), param_values: None, options: crate::context::PlanOptions::default(), rows_written: None, notices: Default::default(), functions: Default::default() };
+            crate::plan(&bound.statement, &pctx)
+        };
+        let u = plan_sql("UPDATE t SET v = s.c FROM a LEFT JOIN (SELECT k, 1 AS c FROM b) s ON a.k = s.k WHERE t.k = a.k RETURNING s.c")?;
+        assert_eq!(u.kind, PlanKind::Update);
+        assert_eq!(u.output.len(), 1);
+        let d = plan_sql("DELETE FROM t USING a LEFT JOIN (SELECT k, coalesce(v, 0) AS c FROM b) s ON a.k = s.k WHERE t.k = a.k AND s.c IS NULL RETURNING s.c")?;
+        assert_eq!(d.kind, PlanKind::Delete);
+        assert_eq!(d.output.len(), 1);
+        Ok(())
     }
 }

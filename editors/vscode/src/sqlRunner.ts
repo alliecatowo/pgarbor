@@ -429,6 +429,25 @@ function splitTopLevelCommas(text: string): string[] {
   return parts;
 }
 
+function hasTopLevelWhere(normalized: string): boolean {
+  let depth = 0;
+  for (let i = 0; i < normalized.length; i += 1) {
+    const ch = normalized[i];
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")" && depth > 0) {
+      depth -= 1;
+    } else if (depth === 0 && normalized.startsWith("WHERE", i)) {
+      const before = i > 0 ? normalized[i - 1] : " ";
+      const after = i + 5 < normalized.length ? normalized[i + 5] : " ";
+      if (!/[A-Z0-9_$]/.test(before) && !/[A-Z0-9_$]/.test(after)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function detectStatementHazards(statementSql: string): SqlHazardMatch[] {
   const normalized = stripStringsAndComments(statementSql).replace(/\s+/g, " ").trim().toUpperCase();
   const hazards: SqlHazardMatch[] = [];
@@ -490,14 +509,14 @@ export function detectStatementHazards(statementSql: string): SqlHazardMatch[] {
       message: "DROP INDEX without CONCURRENTLY acquires an exclusive lock"
     });
   }
-  if (/^UPDATE\b/.test(normalized) && !/\bWHERE\b/.test(normalized)) {
+  if (/^UPDATE\b/.test(normalized) && !hasTopLevelWhere(normalized)) {
     hazards.push({
       severity: "medium",
       rule: "update_without_where",
       message: "UPDATE without WHERE modifies every row"
     });
   }
-  if (/^DELETE\s+FROM\b/.test(normalized) && !/\bWHERE\b/.test(normalized)) {
+  if (/^DELETE\s+FROM\b/.test(normalized) && !hasTopLevelWhere(normalized)) {
     hazards.push({
       severity: "medium",
       rule: "delete_without_where",

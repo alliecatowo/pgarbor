@@ -32,20 +32,31 @@ const MIN_PARQUET_BYTES: usize = 12;
 const O_NONBLOCK: i32 = 0x0004;
 #[cfg(all(not(target_arch = "wasm32"), unix, any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
 const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(all(not(target_arch = "wasm32"), unix, any(target_os = "linux", target_os = "android"), any(target_arch = "mips", target_arch = "mips64")))]
+const O_NONBLOCK: i32 = 0x0080;
+#[cfg(all(not(target_arch = "wasm32"), unix, any(target_os = "linux", target_os = "android"), any(target_arch = "sparc", target_arch = "sparc64")))]
+const O_NONBLOCK: i32 = 0x4000;
 #[cfg(all(not(target_arch = "wasm32"), unix, any(target_os = "linux", target_os = "android"), not(any(target_arch = "mips", target_arch = "mips64", target_arch = "sparc", target_arch = "sparc64"))))]
 const O_NONBLOCK: i32 = 0x0800;
-#[cfg(all(not(target_arch = "wasm32"), unix, any(target_os = "linux", target_os = "android"), any(target_arch = "x86", target_arch = "x86_64", target_arch = "s390x", target_arch = "riscv32", target_arch = "riscv64", target_arch = "loongarch64")))]
+#[cfg(all(not(target_arch = "wasm32"), unix, any(target_os = "linux", target_os = "android"), any(target_arch = "x86", target_arch = "x86_64", target_arch = "s390x", target_arch = "riscv32", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips", target_arch = "mips64", target_arch = "sparc", target_arch = "sparc64", target_arch = "csky", target_arch = "hexagon")))]
 const O_NOFOLLOW: i32 = 0x20000;
-#[cfg(all(not(target_arch = "wasm32"), unix, any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64")))]
+#[cfg(all(not(target_arch = "wasm32"), unix, any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k")))]
 const O_NOFOLLOW: i32 = 0x8000;
 #[cfg(all(not(target_arch = "wasm32"), unix, not(any(
     target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly",
-    all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "mips", target_arch = "mips64", target_arch = "sparc", target_arch = "sparc64")))
+    target_os = "linux", target_os = "android"
 ))))]
 const O_NONBLOCK: i32 = 0;
 #[cfg(all(not(target_arch = "wasm32"), unix, not(any(
     target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly",
-    all(any(target_os = "linux", target_os = "android"), any(target_arch = "x86", target_arch = "x86_64", target_arch = "s390x", target_arch = "riscv32", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "arm", target_arch = "aarch64"))
+    all(any(target_os = "linux", target_os = "android"), any(
+        target_arch = "x86", target_arch = "x86_64", target_arch = "s390x",
+        target_arch = "riscv32", target_arch = "riscv64", target_arch = "loongarch64",
+        target_arch = "mips", target_arch = "mips64", target_arch = "sparc", target_arch = "sparc64",
+        target_arch = "csky", target_arch = "hexagon",
+        target_arch = "arm", target_arch = "aarch64",
+        target_arch = "powerpc", target_arch = "powerpc64", target_arch = "m68k"
+    ))
 ))))]
 const O_NOFOLLOW: i32 = 0;
 
@@ -104,14 +115,30 @@ fn materialized_limit_err(max_bytes: usize) -> PgError {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn estimate_jsonb_bytes(v: &Jsonb) -> usize {
+    let slot = std::mem::size_of::<Jsonb>();
     match v {
-        Jsonb::Null => 8,
-        Jsonb::Bool(_) => 8,
-        Jsonb::Number(_) => 32,
-        Jsonb::String(s) => 24usize.saturating_add(s.len()),
-        Jsonb::Array(items) => items.iter().fold(24usize, |acc, item| acc.saturating_add(estimate_jsonb_bytes(item))),
-        Jsonb::Object(pairs) => pairs.iter().fold(24usize, |acc, (k, val)| {
-            acc.saturating_add(24).saturating_add(k.len()).saturating_add(estimate_jsonb_bytes(val))
+        Jsonb::Null | Jsonb::Bool(_) => slot,
+        Jsonb::Number(n) => {
+            let extra = match n {
+                Numeric::Finite(d) => {
+                    let (unscaled, _) = d.as_bigint_and_scale();
+                    usize::try_from(unscaled.bits())
+                        .unwrap_or(usize::MAX)
+                        .div_ceil(8)
+                        .saturating_add(std::mem::size_of::<Vec<u8>>())
+                }
+                _ => 0,
+            };
+            slot.saturating_add(extra)
+        }
+        Jsonb::String(s) => slot.saturating_add(s.len()),
+        Jsonb::Array(items) => items
+            .iter()
+            .fold(slot, |acc, item| acc.saturating_add(estimate_jsonb_bytes(item))),
+        Jsonb::Object(pairs) => pairs.iter().fold(slot, |acc, (k, val)| {
+            acc.saturating_add(std::mem::size_of::<String>())
+                .saturating_add(k.len())
+                .saturating_add(estimate_jsonb_bytes(val))
         }),
     }
 }

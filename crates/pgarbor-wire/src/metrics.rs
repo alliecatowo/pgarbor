@@ -20,6 +20,7 @@ const BUCKET_LABELS: [&str; 12] = [
 const MAX_REQUEST_BYTES: usize = 8192;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const READ_POLL_SLICE: Duration = Duration::from_millis(100);
+const WRITE_POLL_SLICE: Duration = Duration::from_millis(100);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_CONCURRENT_CONNS: usize = 4;
 
@@ -260,6 +261,17 @@ fn try_acquire_worker(counter: &Arc<AtomicUsize>) -> Option<WorkerGuard> {
     }
 }
 
+fn reap_finished(workers: &mut Vec<JoinHandle<()>>) {
+    let mut i = 0;
+    while i < workers.len() {
+        if workers[i].is_finished() {
+            let _ = workers.swap_remove(i).join();
+        } else {
+            i += 1;
+        }
+    }
+}
+
 /// Start an HTTP/1.1 server exposing `/metrics` and `/healthz` on bounded worker threads.
 pub fn spawn_metrics_server(
     bind_addr: SocketAddr,
@@ -274,37 +286,48 @@ pub fn spawn_metrics_server(
     let thread = std::thread::Builder::new()
         .name("pgarbor-metrics".into())
         .spawn(move || {
+            let mut workers: Vec<JoinHandle<()>> = Vec::new();
             while !stop_flag.load(Ordering::Acquire) {
+                reap_finished(&mut workers);
                 match listener.accept() {
                     Ok((mut stream, _)) => {
                         let Some(guard) = try_acquire_worker(&active_workers) else {
                             let _ = stream.set_nonblocking(false);
-                            let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
                             let _ = write_response_deadline(
                                 &mut stream,
                                 Instant::now() + Duration::from_millis(50),
                                 &stop_flag,
                                 HttpResponse::text("503 Service Unavailable", b"server busy\n"),
                             );
-                            // Drain already-arrived request bytes so closing emits FIN instead of RST.
+                            // Drain already-arrived bytes (bounded) so closing emits FIN instead of RST.
                             let _ = stream.set_nonblocking(true);
-                            let mut sink = [0u8; 1024];
-                            for _ in 0..8 {
+                            let drain_deadline = Instant::now() + Duration::from_millis(10);
+                            let mut sink = [0u8; 4096];
+                            let mut drained = 0usize;
+                            while drained < 64 * 1024
+                                && !stop_flag.load(Ordering::Acquire)
+                                && Instant::now() < drain_deadline
+                            {
                                 match stream.read(&mut sink) {
-                                    Ok(0) | Err(_) => break,
-                                    Ok(_) => {}
+                                    Ok(0) => break,
+                                    Ok(n) => drained += n,
+                                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                                    Err(_) => break,
                                 }
                             }
                             continue;
                         };
                         let reg = Arc::clone(&registry);
                         let stop = Arc::clone(&stop_flag);
-                        let _ = std::thread::Builder::new()
+                        if let Ok(handle) = std::thread::Builder::new()
                             .name("pgarbor-metrics-conn".into())
                             .spawn(move || {
                                 let _guard = guard;
                                 let _ = handle_connection(stream, &reg, &stop);
-                            });
+                            })
+                        {
+                            workers.push(handle);
+                        }
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                         std::thread::sleep(ACCEPT_POLL_INTERVAL);
@@ -313,6 +336,9 @@ pub fn spawn_metrics_server(
                         std::thread::sleep(ACCEPT_POLL_INTERVAL);
                     }
                 }
+            }
+            for handle in workers {
+                let _ = handle.join();
             }
         })?;
     Ok(MetricsServer {
@@ -381,6 +407,14 @@ fn handle_connection(
         buf.extend_from_slice(&chunk[..n.min(space)]);
         if find_header_end(&buf).is_some() {
             break;
+        }
+        if buf.len() >= MAX_REQUEST_BYTES {
+            return write_response_deadline(
+                &mut stream,
+                deadline,
+                stop_flag,
+                HttpResponse::text("431 Request Header Fields Too Large", b"request header too large\n"),
+            );
         }
     }
 
@@ -484,15 +518,40 @@ fn write_all_deadline(
         let Some(remaining) = remaining_until(deadline) else {
             return Err(io::ErrorKind::TimedOut.into());
         };
-        stream.set_write_timeout(Some(remaining))?;
+        stream.set_write_timeout(Some(remaining.min(WRITE_POLL_SLICE)))?;
         match stream.write(data) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(n) => data = &data[n..],
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                continue;
+            }
             Err(err) => return Err(err),
         }
     }
     Ok(())
+}
+
+fn flush_deadline(
+    stream: &mut TcpStream,
+    deadline: Instant,
+    stop_flag: &AtomicBool,
+) -> io::Result<()> {
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "metrics server stopping"));
+        }
+        let Some(remaining) = remaining_until(deadline) else {
+            return Err(io::ErrorKind::TimedOut.into());
+        };
+        stream.set_write_timeout(Some(remaining.min(WRITE_POLL_SLICE)))?;
+        match stream.flush() {
+            Ok(()) => return Ok(()),
+            Err(err) if matches!(err.kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 struct HttpResponse<'a> {
@@ -527,10 +586,7 @@ fn write_response_deadline(
     if !resp.head_only {
         write_all_deadline(stream, deadline, stop_flag, resp.body)?;
     }
-    if let Some(remaining) = remaining_until(deadline) {
-        let _ = stream.set_write_timeout(Some(remaining));
-        stream.flush()?;
-    }
+    flush_deadline(stream, deadline, stop_flag)?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
     Ok(())
 }
@@ -660,6 +716,55 @@ mod tests {
         let stop_start = Instant::now();
         server.shutdown();
         assert!(stop_start.elapsed() < Duration::from_millis(500), "shutdown stalled: {:?}", stop_start.elapsed());
+        drop(slow);
+    }
+
+    #[test]
+    fn oversized_header_returns_431_immediately_and_503_drains_cleanly() {
+        let registry = Arc::new(MetricsRegistry::new());
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let server = spawn_metrics_server(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::clone(&registry),
+            Arc::clone(&shutdown),
+        )
+        .expect("spawn metrics server");
+        let addr = server.local_addr();
+
+        // Exactly MAX_REQUEST_BYTES without terminator must return 431 (not 408 timeout).
+        let prefix = b"GET /metrics HTTP/1.1\r\nX-Pad: ";
+        let mut exact = Vec::with_capacity(MAX_REQUEST_BYTES);
+        exact.extend_from_slice(prefix);
+        exact.resize(MAX_REQUEST_BYTES, b'a');
+        let start = Instant::now();
+        let mut s = TcpStream::connect(addr).expect("connect exact");
+        s.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        s.write_all(&exact).expect("write exact");
+        s.flush().expect("flush");
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).expect("read 431");
+        assert!(resp.starts_with("HTTP/1.1 431 Request Header Fields Too Large\r\n"), "{resp}");
+        assert!(start.elapsed() < Duration::from_millis(500), "431 stalled: {:?}", start.elapsed());
+
+        // Fill workers and send > 8 KiB body to 503 path; server remains responsive.
+        let mut slow = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CONNS {
+            let mut st = TcpStream::connect(addr).expect("connect slow");
+            st.write_all(b"G").expect("write partial");
+            st.flush().expect("flush");
+            slow.push(st);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let mut flood = TcpStream::connect(addr).expect("connect flood");
+        flood.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        let mut big = vec![b'a'; MAX_REQUEST_BYTES + 2048];
+        big[..4].copy_from_slice(b"GET ");
+        let _ = flood.write_all(&big);
+        let mut busy = String::new();
+        flood.read_to_string(&mut busy).expect("read 503");
+        assert!(busy.starts_with("HTTP/1.1 503 Service Unavailable\r\n"), "{busy}");
+
+        server.shutdown();
         drop(slow);
     }
 }

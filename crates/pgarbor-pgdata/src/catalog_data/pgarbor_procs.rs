@@ -35,7 +35,7 @@ const BRANCHES: BuiltinProc = BuiltinProc {
     retset: true,
     prosrc: "pgarbor_branches",
     all_arg_types: &[25, 25, 1184, 20, 20, 16],
-    arg_modes: &[b'o', b'o', b'o', b'o', b'o', b'o'],
+    arg_modes: b"oooooo",
     arg_names: &["name", "parent", "created", "fork_point", "size_bytes", "is_default"],
     ..CURRENT_BRANCH
 };

@@ -294,6 +294,88 @@ pub fn reidentify(
     Ok(sb)
 }
 
+/// Assign a fresh identity to a closed, unpublished encrypted container file using `key`,
+/// re-encrypting every committed page under the key derived from `(key, new_uuid)` into a sibling
+/// temporary file and atomically renaming it into place. Requires an unencrypted raw `Vfs`.
+pub fn reidentify_encrypted(
+    vfs: &dyn Vfs,
+    path: &Path,
+    new_uuid: pgarbor_common::DatabaseUuid,
+    key: &crate::io::EncryptionKey,
+    sync: SyncMode,
+) -> Result<Superblock> {
+    use crate::io::encrypted::{
+        decrypt_page_block, derive_file_keys_zeroizing, encrypt_page_block, logical_to_physical_len,
+        PAGE_BLOCK_OVERHEAD,
+    };
+    if vfs.is_encrypted() {
+        return Err(PgError::new(
+            pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
+            "reidentify_encrypted requires an unencrypted raw VFS handle",
+        ));
+    }
+    let src_file = vfs.open(path, OpenMode::ReadWrite).map_err(|e| error::open_failed(path, &e))?;
+    lock(src_file.as_ref(), path, LockMode::Exclusive)?;
+    if !vfs.is_current_file(path, src_file.as_ref()).map_err(|e| error::open_failed(path, &e))? {
+        return Err(error::locked(path));
+    }
+    let choice = choose_slot(path, &read_slots(src_file.as_ref(), path)?)?;
+    let sb = choice.superblock;
+    if (sb.feature_flags & FEATURE_ENCRYPTED_PAGES) == 0 {
+        return Err(PgError::new(
+            pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
+            format!("database file \"{}\" is not encrypted", path.display()),
+        ));
+    }
+    let expected_len = logical_to_physical_len(sb.committed_len(), sb.page_size)
+        .map_err(|e| error::corrupt(format!("invalid encrypted container size: {e}")))?;
+    let actual_len = src_file.len().map_err(|e| error::read_failed(path, &e))?;
+    if actual_len < expected_len {
+        return Err(error::corrupt(format!(
+            "database file \"{}\" is truncated: expected at least {expected_len} bytes, got {actual_len}",
+            path.display()
+        )));
+    }
+    let new_sb = Superblock { db_uuid: new_uuid, ..sb };
+    let (old_enc, old_mac) = derive_file_keys_zeroizing(key, sb.db_uuid);
+    let (new_enc, new_mac) = derive_file_keys_zeroizing(key, new_uuid);
+    let ps = sb.page_size as usize;
+    let phys_ps = ps.checked_add(PAGE_BLOCK_OVERHEAD).ok_or_else(|| error::corrupt("encrypted page size overflow"))?;
+
+    let tmp_path = sibling_path(path, ".reidentify-tmp");
+    let tmp_file = vfs.open(&tmp_path, OpenMode::CreateTruncate).map_err(|e| error::open_failed(&tmp_path, &e))?;
+    let cleanup = |p: &Path| { let _ = vfs.remove_file(p); };
+    let res = (|| -> Result<()> {
+        lock(tmp_file.as_ref(), &tmp_path, LockMode::Exclusive)?;
+        tmp_file.write_all_at(slot_offset(choice.slot), &new_sb.encode()?).map_err(|e| error::write_failed(&tmp_path, &e))?;
+        tmp_file.write_all_at(slot_offset(1 - choice.slot), &[0; SUPERBLOCK_SLOT_SIZE]).map_err(|e| error::write_failed(&tmp_path, &e))?;
+        let mut old_block = vec![0u8; phys_ps];
+        let mut new_block = vec![0u8; phys_ps];
+        let mut plain = vec![0u8; ps];
+        for page_idx in 0..sb.page_count {
+            let page_id = page_idx.checked_add(1).ok_or_else(|| error::corrupt("page id overflow"))?;
+            let phys_off = page_idx.checked_mul(phys_ps as u64).and_then(|n| PAGES_OFFSET.checked_add(n))
+                .ok_or_else(|| error::corrupt("encrypted file offset overflow"))?;
+            src_file.read_exact_at(phys_off, &mut old_block).map_err(|e| error::read_failed(path, &e))?;
+            decrypt_page_block(old_enc.as_bytes(), old_mac.as_bytes(), sb.db_uuid, page_id, &old_block, &mut plain)
+                .map_err(|e| error::corrupt(format!("database file \"{}\": {e}", path.display())))?;
+            let enc_res = encrypt_page_block(new_enc.as_bytes(), new_mac.as_bytes(), new_uuid, page_id, &plain, &mut new_block);
+            plain.fill(0);
+            enc_res.map_err(|e| error::corrupt(format!("database file \"{}\": {e}", tmp_path.display())))?;
+            tmp_file.write_all_at(phys_off, &new_block).map_err(|e| error::write_failed(&tmp_path, &e))?;
+        }
+        if sync == SyncMode::Full { tmp_file.sync_all().map_err(|e| error::fsync_failed(&tmp_path, &e))?; }
+        Ok(())
+    })();
+    if let Err(e) = res { cleanup(&tmp_path); return Err(e); }
+    if let Err(e) = vfs.rename(&tmp_path, path) { cleanup(&tmp_path); return Err(error::rename_failed(&tmp_path, path, &e)); }
+    if sync == SyncMode::Full {
+        let dir = parent_dir(path);
+        vfs.sync_dir(&dir).map_err(|e| error::fsync_failed(&dir, &e))?;
+    }
+    Ok(new_sb)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -579,6 +661,49 @@ mod tests {
         assert_eq!(err_enc.sqlstate.code(), "0A000");
         let err_plain = reidentify(&mem, p(), DatabaseUuid([1u8; 16]), SyncMode::Off).unwrap_err();
         assert_eq!(err_plain.sqlstate.code(), "0A000");
+    }
+
+    #[test]
+    fn reidentify_encrypted_rotates_uuid_and_reencrypts_pages() {
+        use crate::container::handle::Container;
+        use crate::io::{EncryptedVfs, EncryptionKey};
+        use pgarbor_common::{DatabaseUuid, KvRead};
+        use std::sync::Arc;
+
+        let mem = MemVfs::new();
+        let key = EncryptionKey::from_raw([0x55u8; 32]);
+        let wrong_key = EncryptionKey::from_raw([0x66u8; 32]);
+        let enc_vfs = EncryptedVfs::new(mem.clone(), key.clone());
+        let c = Container::create_with(Arc::new(enc_vfs.clone()), p(), &copts()).unwrap();
+        let orig_uuid = c.db_uuid();
+        let mut w = c.begin_write().unwrap();
+        let nd = w.put(w.directory_root(), b"k", b"secret-reid").unwrap().root;
+        w.set_directory_root(nd);
+        w.commit().unwrap();
+        c.close().unwrap();
+
+        let new_uuid = DatabaseUuid([0xABu8; 16]);
+        assert_ne!(orig_uuid, new_uuid);
+        let raw_before = mem.read_bytes(p()).unwrap();
+
+        // Keyless reidentify still refuses with 0A000; wrong key fails without modifying file.
+        assert_eq!(reidentify(&mem, p(), new_uuid, SyncMode::Off).unwrap_err().sqlstate.code(), "0A000");
+        assert_eq!(reidentify_encrypted(&enc_vfs, p(), new_uuid, &key, SyncMode::Off).unwrap_err().sqlstate.code(), "22023");
+        assert_eq!(reidentify_encrypted(&mem, p(), new_uuid, &wrong_key, SyncMode::Off).unwrap_err().sqlstate.code(), "XX001");
+        assert_eq!(mem.read_bytes(p()).unwrap(), raw_before);
+
+        // Correct key re-identifies and re-encrypts every page atomically.
+        let sb = reidentify_encrypted(&mem, p(), new_uuid, &key, SyncMode::Full).unwrap();
+        assert_eq!(sb.db_uuid, new_uuid);
+        let reopened = Container::open_with(Arc::new(enc_vfs), p(), &oopts()).unwrap();
+        assert_eq!(reopened.db_uuid(), new_uuid);
+        assert_eq!(reopened.snapshot().directory().get(b"k").unwrap(), Some(b"secret-reid".to_vec()));
+        reopened.close().unwrap();
+
+        // Plain file is rejected with 22023.
+        let plain_path = Path::new("plain_reid.pga");
+        drop(initialize(&mem, plain_path, &copts()).unwrap());
+        assert_eq!(reidentify_encrypted(&mem, plain_path, new_uuid, &key, SyncMode::Off).unwrap_err().sqlstate.code(), "22023");
     }
 }
 

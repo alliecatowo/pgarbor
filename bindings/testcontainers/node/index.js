@@ -133,9 +133,10 @@ class PGArborContainer {
     if (this.remove) args.push('--rm');
     if (this.name) args.push('--name', this.name);
 
+    const hostSpec = this.host.includes(':') && !this.host.startsWith('[') ? `[${this.host}]` : this.host;
     const publish = this.hostPort
-      ? `${this.host}:${this.hostPort}:${this.port}`
-      : `${this.host}::${this.port}`;
+      ? `${hostSpec}:${this.hostPort}:${this.port}`
+      : `${hostSpec}::${this.port}`;
     args.push('-p', publish);
 
     const env = {
@@ -253,7 +254,8 @@ class PGArborContainer {
       validateBranchName(branch);
       dbPart = `${dbPart}%40${encodeURIComponent(branch)}`;
     }
-    let url = `${scheme}://${auth}@${this.host}:${port}/${dbPart}`;
+    const hostSpec = this.host.includes(':') && !this.host.startsWith('[') ? `[${this.host}]` : this.host;
+    let url = `${scheme}://${auth}@${hostSpec}:${port}/${dbPart}`;
     if (opts.query && Object.keys(opts.query).length > 0) {
       url += `?${new URLSearchParams(opts.query).toString()}`;
     }

@@ -50,6 +50,29 @@ const OWN_STATS_STAMP_KEY: [u8; 17] = [
     0, 0, 0, 3, b'c', b'a', b't', b':', b's', b't', b'a', b't', b's', b':', b'o', b'w', b'n',
 ];
 
+impl crate::engine::Engine {
+    /// Reserve `(xid, seq)` under the container writer lock so later commits cannot flush ahead of it.
+    pub(crate) fn reserve_logical_commit(&self, xid: u64, seq: CommitSeq) {
+        if !self.has_logical_slots() { return; }
+        let pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.contains_key(&xid) {
+            self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).insert(xid, (seq, false));
+        }
+    }
+
+    /// Release an uncommitted reservation (keeps `logical_pending` intact for prepared retry).
+    pub(crate) fn unreserve_logical_commit(&self, xid: u64) {
+        let mut explicit = self.logical_committed.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(explicit.get(&xid), Some(&(_, false))) { explicit.remove(&xid); }
+    }
+
+    /// Record a read-only (`seq = None`) commit at the current head serialized against flushes.
+    pub(crate) fn record_logical_committed_at_head(&self, xid: u64) {
+        let _flush_guard = self.logical_flush_mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.record_logical_committed(xid, self.container().commit_seq());
+    }
+}
+
 pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -105,7 +128,10 @@ impl Txn {
         }
         crate::ssi::finish_txn(&self, true);
         if let Some(xid) = self.xid {
-            engine.record_logical_committed(xid.0, seq.unwrap_or_else(|| engine.container().commit_seq()));
+            match seq {
+                Some(s) => engine.record_logical_committed(xid.0, s),
+                None => engine.record_logical_committed_at_head(xid.0),
+            }
         }
         engine.sequences().clear_session_pending(&self);
         match seq {
@@ -274,10 +300,16 @@ impl Txn {
         };
         // Lets a snapshot tell that this id is finished as soon as the head shows the commit.
         let commit_seq = w.commit_seq();
+        if let Some(xid) = self.xid {
+            engine.reserve_logical_commit(xid.0, commit_seq);
+        }
         self.session.update_activity(|a| a.xid_commit_seq = Some(commit_seq));
         let seq = match w.commit() {
             Ok(s) => s,
             Err(e) => {
+                if let Some(xid) = self.xid {
+                    engine.unreserve_logical_commit(xid.0);
+                }
                 self.abandon_commit();
                 return Err(e);
             }
@@ -487,5 +519,89 @@ mod tests {
         let (shared, local) = split_shared_and_local(5, local_only);
         assert!(shared.is_empty());
         assert_eq!(local.len(), 1);
+    }
+
+    #[test]
+    fn logical_commit_reservation_prevents_out_of_order_wedge_and_loss() {
+        use crate::engine::Engine;
+        use crate::logical_changes::{LogicalChangeKind::Message, OriginFilter::Any};
+        use crate::options::{EngineOptions, SessionRequest};
+        use pgarbor_branches::BranchRef;
+        use pgarbor_storage::MemVfs;
+        use std::path::Path;
+
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let e = Engine::create(Path::new("/logical-ooo.pga"), &opts).unwrap();
+        let main = e.branches().get(&BranchRef::name("main")).unwrap();
+        let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut sopts = crate::logical_slots::CreateSlotOptions::new("ooo", "pgoutput");
+        (sopts.temporary, sopts.export_snapshot) = (true, false);
+        e.logical_slots().create_slot_with_snapshot(&e, &s, &sopts, e.logical_change_log(), Some(std::time::Duration::from_secs(1))).unwrap();
+
+        let (xid_a, xid_b) = (100u64, 101u64);
+        let (seq_a, seq_b) = (CommitSeq(10), CommitSeq(11));
+        e.record_logical_change(s.id(), main.id, 5, xid_a, None, Message { transactional: true, prefix: "a".into(), content: b"first".to_vec() });
+        e.record_logical_change(s.id(), main.id, 5, xid_b, None, Message { transactional: true, prefix: "b".into(), content: b"second".to_vec() });
+
+        // Both reserve under the writer lock before releasing it.
+        e.reserve_logical_commit(xid_a, seq_a);
+        e.reserve_logical_commit(xid_b, seq_b);
+
+        // Txn B (seq 11) completes durability registration and flushes BEFORE Txn A (seq 10).
+        e.record_logical_committed(xid_b, seq_b);
+        e.flush_logical_committed_checked().unwrap();
+        assert!(e.logical_change_log().commits_since(main.id, 5, 0, Any).is_empty(), "seq 11 must wait for in-flight seq 10");
+
+        // Txn A completes; next flush appends both in strict order (10 then 11) with no wedge or loss.
+        e.record_logical_committed(xid_a, seq_a);
+        e.flush_logical_committed_checked().unwrap();
+        let commits = e.logical_change_log().commits_since(main.id, 5, 0, Any);
+        let seqs: Vec<u64> = commits.iter().map(|r| r.commit_seq.0).collect();
+        assert_eq!(seqs, vec![10, 11]);
+    }
+
+    #[test]
+    fn twophase_resolved_logical_outcome_handles_rollback_and_no_double_record() {
+        use crate::engine::Engine;
+        use crate::logical_changes::{LogicalChangeKind::Message, OriginFilter::Any};
+        use crate::options::{EngineOptions, SessionRequest};
+        use crate::types::TxnOptions;
+        use pgarbor_branches::BranchRef;
+        use pgarbor_common::KvWrite;
+        use pgarbor_storage::MemVfs;
+        use std::path::Path;
+
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let e = Engine::create(Path::new("/twophase-logical.pga"), &opts).unwrap();
+        let main = e.branches().get(&BranchRef::name("main")).unwrap();
+        let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut sopts = crate::logical_slots::CreateSlotOptions::new("tp", "pgoutput");
+        (sopts.temporary, sopts.two_phase, sopts.export_snapshot) = (true, true, false);
+        e.logical_slots().create_slot_with_snapshot(&e, &s, &sopts, e.logical_change_log(), Some(std::time::Duration::from_secs(1))).unwrap();
+
+        // RolledBack outcome from resolve must discard logical changes, never mark committed.
+        let xid_rb = 500u64;
+        e.record_logical_change(s.id(), main.id, 5, xid_rb, None, Message { transactional: true, prefix: "rb".into(), content: b"no".to_vec() });
+        e.record_resolved_logical(xid_rb, &Ok(CommitOutcome::RolledBack));
+        e.flush_logical_committed_checked().unwrap();
+        assert!(e.logical_change_log().commits_since(main.id, 5, 0, Any).is_empty());
+
+        // Committed outcome from resolve must NOT call record_logical_committed a second time.
+        let xid_cm = 501u64;
+        e.record_logical_change(s.id(), main.id, 5, xid_cm, None, Message { transactional: true, prefix: "cm".into(), content: b"ok".to_vec() });
+        e.record_resolved_logical(xid_cm, &Ok(CommitOutcome::Committed { seq: Some(CommitSeq(7)) }));
+        e.flush_logical_committed_checked().unwrap();
+        assert!(e.logical_change_log().commits_since(main.id, 5, 0, Any).is_empty());
+
+        // Real COMMIT PREPARED records exactly once (inside txn.commit()) and flushes cleanly.
+        let mut txn = e.begin(&s, &TxnOptions::default()).unwrap();
+        txn.begin_statement().unwrap();
+        txn.kv("INSERT").put(b"k", b"v").unwrap();
+        let xid = txn.request_xid().0;
+        e.record_logical_change(s.id(), main.id, 5, xid, None, Message { transactional: true, prefix: "ok".into(), content: b"yes".to_vec() });
+        txn.prepare_two_phase("g_ok", 10, 4).unwrap();
+        e.finish_prepared("g_ok", true).unwrap();
+        e.flush_logical_committed_checked().unwrap();
+        assert_eq!(e.logical_change_log().commits_since(main.id, 5, 0, Any).len(), 1);
     }
 }

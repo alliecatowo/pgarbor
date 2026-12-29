@@ -92,21 +92,34 @@ export class OpfsCoordinator {
   withLock<T>(
     mode: 'exclusive' | 'shared',
     fn: () => Promise<T> | T,
-    options?: { operation?: string; timeoutMs?: number; onTimeout?: OpfsCoordinatorOptions['onLockTimeout'] },
+    options?: { operation?: string; timeoutMs?: number; onTimeout?: null },
   ): Promise<T>;
+  withLock<T, R = unknown>(
+    mode: 'exclusive' | 'shared',
+    fn: () => Promise<T> | T,
+    options: { operation?: string; timeoutMs?: number; onTimeout: (err: LockTimeoutError, ctx: { mode: 'exclusive' | 'shared'; operation: string }) => R | Promise<R> },
+  ): Promise<T | R>;
   withExclusiveLock<T>(
     fn: () => Promise<T> | T,
-    options?: { operation?: string; timeoutMs?: number; onTimeout?: OpfsCoordinatorOptions['onLockTimeout'] },
+    options?: { operation?: string; timeoutMs?: number; onTimeout?: null },
   ): Promise<T>;
+  withExclusiveLock<T, R = unknown>(
+    fn: () => Promise<T> | T,
+    options: { operation?: string; timeoutMs?: number; onTimeout: (err: LockTimeoutError, ctx: { mode: 'exclusive' | 'shared'; operation: string }) => R | Promise<R> },
+  ): Promise<T | R>;
   withSharedLock<T>(
     fn: () => Promise<T> | T,
-    options?: { operation?: string; timeoutMs?: number; onTimeout?: OpfsCoordinatorOptions['onLockTimeout'] },
+    options?: { operation?: string; timeoutMs?: number; onTimeout?: null },
   ): Promise<T>;
+  withSharedLock<T, R = unknown>(
+    fn: () => Promise<T> | T,
+    options: { operation?: string; timeoutMs?: number; onTimeout: (err: LockTimeoutError, ctx: { mode: 'exclusive' | 'shared'; operation: string }) => R | Promise<R> },
+  ): Promise<T | R>;
   readBytes(): Promise<Uint8Array | null>;
   writeBytes(bytes: Uint8Array | ArrayBuffer | ArrayBufferView, reason?: string): Promise<{ version: number; persistent: boolean; bytesWritten: number }>;
   transact<T>(
-    updater: (current: Uint8Array | null) => Promise<{ bytes?: Uint8Array | null; result?: T; reason?: string }> | { bytes?: Uint8Array | null; result?: T; reason?: string },
-    options?: { timeoutMs?: number; onTimeout?: OpfsCoordinatorOptions['onLockTimeout'] },
+    updater: (current: Uint8Array | null) => Promise<{ bytes?: Uint8Array | null; result?: T; reason?: string } | void | undefined> | { bytes?: Uint8Array | null; result?: T; reason?: string } | void | undefined,
+    options?: { operation?: string; timeoutMs?: number; onTimeout?: OpfsCoordinatorOptions['onLockTimeout'] },
   ): Promise<{ result: T | undefined; version: number; persistent: boolean }>;
   deleteFile(): Promise<{ version: number; persistent: boolean }>;
   status(): { fileName: string; lockName: string; channelName: string; tabId: string; version: number; stale: boolean; persistent: boolean };

@@ -121,7 +121,7 @@ class TestPGArborContainer(unittest.TestCase):
         docker = FakeDocker()
         pg = PGArborContainer(host="::1", host_port=15432, runner=docker, probe_tcp=lambda *_: True)
         with pg:
-            pass
+            self.assertEqual(pg.get_connection_url(), "postgresql://postgres@[::1]:15432/postgres")
         run_cmd, _ = docker.calls[0]
         p_idx = run_cmd.index("-p")
         self.assertEqual(run_cmd[p_idx + 1], "[::1]:15432:5432")
@@ -129,7 +129,7 @@ class TestPGArborContainer(unittest.TestCase):
         docker2 = FakeDocker()
         pg2 = PGArborContainer(host="::1", runner=docker2, probe_tcp=lambda *_: True)
         with pg2:
-            pass
+            self.assertEqual(pg2.get_connection_url(), "postgresql://postgres@[::1]:54321/postgres")
         run_cmd2, _ = docker2.calls[0]
         p_idx2 = run_cmd2.index("-p")
         self.assertEqual(run_cmd2[p_idx2 + 1], "[::1]::5432")

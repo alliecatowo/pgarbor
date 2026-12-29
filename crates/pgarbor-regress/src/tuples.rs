@@ -12,10 +12,12 @@ use pgarbor_types::{Datum, TypeEnv};
 
 use crate::values::{arg, int4};
 
+type ExpandedSnapshot = (Arc<[CompositeField]>, Record);
+
 thread_local! {
     /// Snapshots captured by `expanded_record_identity` so later `expanded_record_field_text`
     /// reads with the descriptor that existed when the expanded record was formed.
-    static EXPANDED_SNAPSHOTS: RefCell<HashMap<i32, (Arc<[CompositeField]>, Record)>> = RefCell::new(HashMap::new());
+    static EXPANDED_SNAPSHOTS: RefCell<HashMap<i32, ExpandedSnapshot>> = RefCell::new(HashMap::new());
     static NEXT_EXPANDED_TOKEN: Cell<i32> = const { Cell::new(i32::MAX) };
 }
 

@@ -26,6 +26,7 @@ use crate::gc::trace::{collect_roots, trace, ReachSet};
 use crate::io::{sibling_path, OpenMode};
 use crate::pager::PageSource;
 use crate::roots::{NamedRoot, RootResolver};
+use pgarbor_common::time::Instant;
 use pgarbor_common::{CommitSeq, PageId, PgError, Result, SqlState};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -306,6 +307,7 @@ impl ReclaimConfig {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CandidateSet {
     pub captured_at_us: u64,
+    pub captured_at_mono: Instant,
     pub commit_seq: CommitSeq,
     pub page_count: u64,
     pub page_size: u32,
@@ -512,15 +514,10 @@ pub fn coalesce_page_ranges(page_size: u32, ids: &[PageId]) -> Vec<(u64, u64)> {
     out
 }
 
-/// Step 1 of reclaim: atomically capture snapshot `S`, both superblock slots, and all pinned
-/// `PageId` roots under `coord.gate`, then trace reachability and stage unmarked ids below
-/// `S.page_count` as in-memory candidates.
-pub fn reclaim_mark(
-    container: &Container,
-    resolver: &dyn RootResolver,
-    coord: &ReclaimCoordinator,
-    page_generation: u64,
-    now_us: u64,
+/// Step 1 of reclaim using an explicit monotonic timestamp (`now_mono`) alongside wall clock `now_us`.
+pub fn reclaim_mark_at(
+    container: &Container, resolver: &dyn RootResolver, coord: &ReclaimCoordinator,
+    page_generation: u64, now_us: u64, now_mono: Instant,
 ) -> Result<(Snapshot, CandidateSet)> {
     let (snap, slots, pins, file_identity) = {
         let _gate = coord.gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -582,17 +579,21 @@ pub fn reclaim_mark(
     let traced = trace(&snap, page_count, &roots, false)?;
     let candidates: Vec<PageId> = traced.reachable.iter_unmarked().collect();
     let set = CandidateSet {
-        captured_at_us: now_us,
-        commit_seq: snap.commit_seq(),
-        page_count,
-        page_size: snap.page_size(),
-        reachable_pages: traced.reachable.len(),
-        file_identity,
-        page_generation,
-        candidates,
+        captured_at_us: now_us, captured_at_mono: now_mono, commit_seq: snap.commit_seq(),
+        page_count, page_size: snap.page_size(), reachable_pages: traced.reachable.len(),
+        file_identity, page_generation, candidates,
     };
     coord.set_candidates(set.clone());
     Ok((snap, set))
+}
+
+/// Step 1 of reclaim: atomically capture snapshot `S`, both superblock slots, and all pinned
+/// `PageId` roots under `coord.gate`, enforcing monotonic grace via [`Instant::now`].
+pub fn reclaim_mark(
+    container: &Container, resolver: &dyn RootResolver, coord: &ReclaimCoordinator,
+    page_generation: u64, now_us: u64,
+) -> Result<(Snapshot, CandidateSet)> {
+    reclaim_mark_at(container, resolver, coord, page_generation, now_us, Instant::now())
 }
 
 /// Compare reclaim candidates against `doctor` (report-only verification, C5).
@@ -636,54 +637,54 @@ pub fn compare_with_doctor(
     })
 }
 
-/// Step 2 & 3 of reclaim: check maintenance lock, grace period, file identity, page generation,
-/// and `FEATURE_HISTORY_RECLAIM`, then either report or hole-punch the staged candidates.
+/// Step 2 & 3 of reclaim: check maintenance lock, grace period (`wall.min(mono)`), identity,
+/// generation, and `FEATURE_HISTORY_RECLAIM`, then report or hole-punch staged candidates.
 pub fn reclaim_punch(
-    container: &Container,
-    coord: &ReclaimCoordinator,
-    cfg: &ReclaimConfig,
-    now_us: u64,
+    container: &Container, coord: &ReclaimCoordinator, cfg: &ReclaimConfig, now_us: u64,
+) -> Result<ReclaimReport> {
+    reclaim_punch_at(container, coord, cfg, now_us, Instant::now())
+}
+
+/// [`reclaim_punch`] with an explicit monotonic timestamp (`now_mono`).
+pub fn reclaim_punch_at(
+    container: &Container, coord: &ReclaimCoordinator, cfg: &ReclaimConfig, now_us: u64, now_mono: Instant,
+) -> Result<ReclaimReport> {
+    let Some(_maint) = coord.try_lock_maintenance() else {
+        let apparent_size_bytes = container.snapshot().pager().file_len().unwrap_or(0);
+        let cands = coord.candidates();
+        let sb = container.superblock();
+        return Ok(ReclaimReport {
+            mode: cfg.mode, commit_seq: cands.as_ref().map_or(sb.commit_seq, |c| c.commit_seq),
+            page_count: cands.as_ref().map_or(sb.page_count, |c| c.page_count),
+            reachable_pages: cands.as_ref().map_or(0, |c| c.reachable_pages),
+            candidate_pages: cands.as_ref().map_or(0, |c| c.candidates.len() as u64),
+            punched_pages: 0, punched_bytes: 0, grace_remaining_us: 0, punch_supported: true,
+            skipped_reason: Some("compaction in progress".to_string()), doctor_comparison: None,
+            apparent_size_bytes, apparent_size_warning: apparent_size_warning(apparent_size_bytes, cfg.max_file_bytes),
+        });
+    };
+    reclaim_punch_locked_at(container, coord, &_maint, cfg, now_us, now_mono)
+}
+
+/// [`reclaim_punch_at`] when the caller already holds `coord.try_lock_maintenance()`.
+pub fn reclaim_punch_locked_at(
+    container: &Container, coord: &ReclaimCoordinator, _maint: &MutexGuard<'_, ()>,
+    cfg: &ReclaimConfig, now_us: u64, now_mono: Instant,
 ) -> Result<ReclaimReport> {
     let apparent_size_bytes = container.snapshot().pager().file_len().unwrap_or(0);
     let apparent_warn = apparent_size_warning(apparent_size_bytes, cfg.max_file_bytes);
-
     let skipped = |commit_seq, page_count, reachable_pages, candidate_pages, grace_remaining_us, punch_supported, reason: &str| {
         Ok(ReclaimReport {
-            mode: cfg.mode,
-            commit_seq,
-            page_count,
-            reachable_pages,
-            candidate_pages,
-            punched_pages: 0,
-            punched_bytes: 0,
-            grace_remaining_us,
-            punch_supported,
-            skipped_reason: Some(reason.to_string()),
-            doctor_comparison: None,
-            apparent_size_bytes,
-            apparent_size_warning: apparent_warn.clone(),
+            mode: cfg.mode, commit_seq, page_count, reachable_pages, candidate_pages,
+            punched_pages: 0, punched_bytes: 0, grace_remaining_us, punch_supported,
+            skipped_reason: Some(reason.to_string()), doctor_comparison: None,
+            apparent_size_bytes, apparent_size_warning: apparent_warn.clone(),
         })
     };
-
-    let Some(_maint) = coord.try_lock_maintenance() else {
-        let cands = coord.candidates();
-        let sb = container.superblock();
-        return skipped(
-            cands.as_ref().map_or(sb.commit_seq, |c| c.commit_seq),
-            cands.as_ref().map_or(sb.page_count, |c| c.page_count),
-            cands.as_ref().map_or(0, |c| c.reachable_pages),
-            cands.as_ref().map_or(0, |c| c.candidates.len() as u64),
-            0,
-            true,
-            "compaction in progress",
-        );
-    };
-
     let Some(cands) = coord.candidates() else {
         let sb = container.superblock();
         return skipped(sb.commit_seq, sb.page_count, 0, 0, 0, true, "no staged candidates");
     };
-
     let snap = container.snapshot();
     let current_identity = snap.pager().file().identity().ok();
     if check_file_identity_change(cands.file_identity, current_identity)
@@ -692,42 +693,17 @@ pub fn reclaim_punch(
         || cands.page_size != snap.page_size()
     {
         coord.clear_candidates();
-        return skipped(
-            cands.commit_seq,
-            cands.page_count,
-            cands.reachable_pages,
-            cands.candidates.len() as u64,
-            0,
-            true,
-            "file identity or generation changed",
-        );
+        return skipped(cands.commit_seq, cands.page_count, cands.reachable_pages, cands.candidates.len() as u64, 0, true, "file identity or generation changed");
     }
-
     let grace_us = cfg.effective_grace_us();
-    let elapsed_us = now_us.saturating_sub(cands.captured_at_us);
-    let grace_remaining_us = grace_us.saturating_sub(elapsed_us);
+    let wall_elapsed_us = now_us.saturating_sub(cands.captured_at_us);
+    let mono_elapsed_us = now_mono.saturating_duration_since(cands.captured_at_mono).as_micros().min(u64::MAX as u128) as u64;
+    let grace_remaining_us = grace_us.saturating_sub(wall_elapsed_us.min(mono_elapsed_us));
     if grace_remaining_us > 0 {
-        return skipped(
-            cands.commit_seq,
-            cands.page_count,
-            cands.reachable_pages,
-            cands.candidates.len() as u64,
-            grace_remaining_us,
-            true,
-            "grace period not elapsed",
-        );
+        return skipped(cands.commit_seq, cands.page_count, cands.reachable_pages, cands.candidates.len() as u64, grace_remaining_us, true, "grace period not elapsed");
     }
-
     if cfg.mode == ReclaimMode::ReportOnly {
-        return skipped(
-            cands.commit_seq,
-            cands.page_count,
-            cands.reachable_pages,
-            cands.candidates.len() as u64,
-            0,
-            true,
-            "report-only mode",
-        );
+        return skipped(cands.commit_seq, cands.page_count, cands.reachable_pages, cands.candidates.len() as u64, 0, true, "report-only mode");
     }
 
     let Some(_punch_guard) = crate::backup::try_begin_punch(snap.db_uuid()) else {
@@ -916,41 +892,29 @@ mod tests {
     #[test]
     fn report_only_agrees_with_doctor_and_respects_pins_and_grace() {
         let (vfs, c) = mk();
-        let resolver = PrefixU64Roots::new(b"R");
-        let coord = ReclaimCoordinator::new();
-
-        // Commit 1 writes initial root; commit 2 overwrites; commit 3 overwrites again so commit 1's
-        // pages are neither in the active nor inactive superblock slot.
+        let (resolver, coord, t0) = (PrefixU64Roots::new(b"R"), ReclaimCoordinator::new(), Instant::now());
+        let grace = std::time::Duration::from_micros(RECLAIM_GRACE_US);
         let r1 = commit_kv(&c, b"k", b"v1", true);
         let _r2 = commit_kv(&c, b"k", b"v2", true);
         let _r3 = commit_kv(&c, b"k", b"v3", true);
-
-        // Pin r1 explicitly (carries PageId root, not just CommitSeq).
         let pin = coord.pins().pin_roots(CommitSeq(2), PageId::NONE, vec![r1], c.snapshot().pager().file().identity().ok());
-        let (snap, cands) = reclaim_mark(&c, &resolver, &coord, 1, 1_000_000).unwrap();
+        let (snap, cands) = reclaim_mark_at(&c, &resolver, &coord, 1, 1_000_000, t0).unwrap();
         assert!(!cands.candidates.contains(&r1), "pinned PageId root must stay marked");
         let cmp = compare_with_doctor(&snap, &resolver, &cands).unwrap();
-        assert!(cmp.agrees, "false candidates: {:?}", cmp.false_candidates);
-        assert!(cmp.only_in_doctor.contains(&r1));
-
-        // Report-only never punches even after grace.
+        assert!(cmp.agrees && cmp.only_in_doctor.contains(&r1), "false candidates: {:?}", cmp.false_candidates);
         let ro_cfg = ReclaimConfig { mode: ReclaimMode::ReportOnly, page_generation: 1, ..Default::default() };
-        let rep = reclaim_punch(&c, &coord, &ro_cfg, 1_000_000 + RECLAIM_GRACE_US).unwrap();
-        assert_eq!(rep.punched_pages, 0);
-        assert_eq!(rep.skipped_reason.as_deref(), Some("report-only mode"));
-
-        // Drop pin, re-mark, enforce grace period, then punch.
+        let rep = reclaim_punch_at(&c, &coord, &ro_cfg, 1_000_000 + RECLAIM_GRACE_US, t0 + grace).unwrap();
+        assert_eq!((rep.punched_pages, rep.skipped_reason.as_deref()), (0, Some("report-only mode")));
         drop(pin);
-        let (_snap, cands) = reclaim_mark(&c, &resolver, &coord, 1, 2_000_000).unwrap();
+        let (_snap, cands) = reclaim_mark_at(&c, &resolver, &coord, 1, 2_000_000, t0).unwrap();
         assert!(cands.candidates.contains(&r1));
-
         let punch_cfg = ReclaimConfig { mode: ReclaimMode::Punch, grace_us: 1, page_generation: 1, ..Default::default() };
-        // Effective grace is strictly clamped to 10 minutes even if caller passed 1us.
-        let early = reclaim_punch(&c, &coord, &punch_cfg, 2_000_000 + RECLAIM_GRACE_US - 1).unwrap();
-        assert_eq!(early.punched_pages, 0);
-        assert_eq!(early.grace_remaining_us, 1);
-
-        let done = reclaim_punch(&c, &coord, &punch_cfg, 2_000_000 + RECLAIM_GRACE_US).unwrap();
+        // Wall clock jumping forward past grace without monotonic progress must NOT punch.
+        let spoof = reclaim_punch_at(&c, &coord, &punch_cfg, 2_000_000 + RECLAIM_GRACE_US, t0).unwrap();
+        assert_eq!((spoof.punched_pages, spoof.grace_remaining_us), (0, RECLAIM_GRACE_US));
+        let early = reclaim_punch_at(&c, &coord, &punch_cfg, 2_000_000 + RECLAIM_GRACE_US - 1, t0 + grace - std::time::Duration::from_micros(1)).unwrap();
+        assert_eq!((early.punched_pages, early.grace_remaining_us), (0, 1));
+        let done = reclaim_punch_at(&c, &coord, &punch_cfg, 2_000_000 + RECLAIM_GRACE_US, t0 + grace).unwrap();
         assert_eq!(done.punched_pages, cands.candidates.len() as u64);
         assert!(done.punch_supported);
 
@@ -1022,17 +986,16 @@ mod tests {
         let _r2 = commit_kv(&c, b"k", b"v2", false);
         let _r3 = commit_kv(&c, b"k", b"v3", false);
 
-        let (_snap, cands) = reclaim_mark(&c, &resolver, &coord, 1, 0).unwrap();
+        let (t0, after) = (Instant::now(), Instant::now() + std::time::Duration::from_micros(RECLAIM_GRACE_US));
+        let (_snap, cands) = reclaim_mark_at(&c, &resolver, &coord, 1, 0, t0).unwrap();
         assert!(!cands.candidates.is_empty());
-
         let mismatch = ReclaimConfig { mode: ReclaimMode::Punch, page_generation: 2, ..Default::default() };
-        let rep = reclaim_punch(&c, &coord, &mismatch, RECLAIM_GRACE_US).unwrap();
+        let rep = reclaim_punch_at(&c, &coord, &mismatch, RECLAIM_GRACE_US, after).unwrap();
         assert_eq!(rep.skipped_reason.as_deref(), Some("file identity or generation changed"));
         assert!(coord.candidates().is_none());
-
-        reclaim_mark(&c, &resolver, &coord, 1, 0).unwrap();
+        reclaim_mark_at(&c, &resolver, &coord, 1, 0, t0).unwrap();
         let punch = ReclaimConfig { mode: ReclaimMode::Punch, page_generation: 1, ..Default::default() };
-        let err = reclaim_punch(&c, &coord, &punch, RECLAIM_GRACE_US).unwrap_err();
+        let err = reclaim_punch_at(&c, &coord, &punch, RECLAIM_GRACE_US, after).unwrap_err();
         assert_eq!(err.sqlstate, SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE);
     }
 
@@ -1085,8 +1048,9 @@ mod tests {
         commit_kv(&c, b"k", b"v3", true);
         let coord = ReclaimCoordinator::new();
         let cfg = ReclaimConfig { mode: ReclaimMode::Punch, ..Default::default() };
-        reclaim_mark(&c, &PrefixU64Roots::new(b"R"), &coord, 0, 0).unwrap();
-        let rep = reclaim_punch(&c, &coord, &cfg, RECLAIM_GRACE_US).unwrap();
+        let t0 = Instant::now();
+        reclaim_mark_at(&c, &PrefixU64Roots::new(b"R"), &coord, 0, 0, t0).unwrap();
+        let rep = reclaim_punch_at(&c, &coord, &cfg, RECLAIM_GRACE_US, t0 + std::time::Duration::from_micros(RECLAIM_GRACE_US)).unwrap();
         assert!(!rep.punch_supported);
         assert_eq!(rep.punched_pages, 0);
         assert_eq!(rep.skipped_reason.as_deref(), Some("hole punching unsupported"));
@@ -1108,13 +1072,13 @@ mod tests {
             w.require_feature(FEATURE_HISTORY_RECLAIM);
             w.commit_deferred().unwrap();
         }
-        reclaim_mark(&c, &resolver, &coord, 0, 0).unwrap();
+        let (t0, after) = (Instant::now(), Instant::now() + std::time::Duration::from_micros(RECLAIM_GRACE_US));
+        reclaim_mark_at(&c, &resolver, &coord, 0, 0, t0).unwrap();
         let cfg = ReclaimConfig { mode: ReclaimMode::Punch, ..Default::default() };
-        let err = reclaim_punch(&c, &coord, &cfg, RECLAIM_GRACE_US).unwrap_err();
+        let err = reclaim_punch_at(&c, &coord, &cfg, RECLAIM_GRACE_US, after).unwrap_err();
         assert_eq!(err.sqlstate, SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE);
-        // Once durably flushed, punching is allowed.
         c.flush_durable().unwrap();
-        let rep = reclaim_punch(&c, &coord, &cfg, RECLAIM_GRACE_US).unwrap();
+        let rep = reclaim_punch_at(&c, &coord, &cfg, RECLAIM_GRACE_US, after).unwrap();
         assert!(rep.skipped_reason.is_none());
     }
 }

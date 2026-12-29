@@ -914,16 +914,11 @@ fn execute_batch(
         for (i, item) in batch.iter().enumerate() {
             if outcomes[i].is_none() && !item.only_pending {
                 live_writers += 1;
-                if item.txn.synchronous_commit().requires_sync_on_commit() {
-                    all_deferred = false;
-                }
+                if item.txn.synchronous_commit().requires_sync_on_commit() { all_deferred = false; }
+                if let Some(xid) = item.txn.xid { engine.reserve_logical_commit(xid.0, commit_seq); }
             }
         }
-        let commit_res = if all_deferred && live_writers > 0 {
-            w.commit_deferred()
-        } else {
-            w.commit()
-        };
+        let commit_res = if all_deferred && live_writers > 0 { w.commit_deferred() } else { w.commit() };
         match commit_res {
             Ok(seq) => {
                 // Clear flushed pending ceilings and invalidate written sequence keys while still
@@ -961,8 +956,9 @@ fn execute_batch(
                 // Commit failed: leave `pending_persist` intact and propagate the error to every
                 // member that depended on this `WriteTxn`.
                 drop(entries);
-                for slot in &mut outcomes {
+                for (i, slot) in outcomes.iter_mut().enumerate() {
                     if slot.is_none() {
+                        if let Some(xid) = batch[i].txn.xid { engine.unreserve_logical_commit(xid.0); }
                         *slot = Some(Err(e.clone()));
                     }
                 }
@@ -1090,18 +1086,20 @@ fn execute_single_plain_no_pending(
             return CommitResult { txn: req.txn, saved_slots: Vec::new(), outcome: Err(e) };
         }
     };
+    if let Some(xid) = req.txn.xid { engine.reserve_logical_commit(xid.0, commit_seq); }
     let defer = engine.container().is_syncing() && !req.txn.synchronous_commit().requires_sync_on_commit();
     let commit_res = if defer { w.commit_deferred() } else { w.commit() };
     match commit_res {
         Ok(seq) => {
             req.txn.session.update_activity(|a| a.xid_commit_seq = Some(commit_seq));
-            if !req.seq_relids.is_empty() {
-                engine.sequences().invalidate_keys(&branch, db, &req.seq_relids);
-            }
+            if !req.seq_relids.is_empty() { engine.sequences().invalidate_keys(&branch, db, &req.seq_relids); }
             counters.record_batch(1, 1);
             CommitResult { txn: req.txn, saved_slots: saved, outcome: Ok(CommitOutcome::Committed { seq: Some(seq) }) }
         }
-        Err(e) => CommitResult { txn: req.txn, saved_slots: saved, outcome: Err(e) },
+        Err(e) => {
+            if let Some(xid) = req.txn.xid { engine.unreserve_logical_commit(xid.0); }
+            CommitResult { txn: req.txn, saved_slots: saved, outcome: Err(e) }
+        }
     }
 }
 

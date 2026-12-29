@@ -7,10 +7,12 @@
 
 use pgarbor_branches::history::{HistoryPolicy, TrimHistoryReport};
 use pgarbor_branches::{directory, BranchRootResolver};
+use pgarbor_common::time::Instant;
 use pgarbor_common::{KvRead, Result, SqlState};
 use pgarbor_storage::format::consts::FEATURE_HISTORY_RECLAIM;
+use pgarbor_storage::gc::reclaim::{reclaim_mark_at, reclaim_punch_locked_at};
 use pgarbor_storage::gc::{
-    probe_punch_hole, reclaim_mark, reclaim_punch, ReclaimConfig, ReclaimMode, ReclaimReport,
+    probe_punch_hole, ReclaimConfig, ReclaimMode, ReclaimReport,
     DEFAULT_HISTORY_SIZE_BYTES, DEFAULT_HISTORY_WINDOW_US, EXT4_ASSUMED_MAX_FILE_BYTES,
     HISTORY_FLOOR_US, RECLAIM_GRACE_US,
 };
@@ -90,7 +92,7 @@ fn has_trimmable_history(dir: &dyn KvRead, policy: &HistoryPolicy, now_us: u64, 
     Ok(false)
 }
 
-fn run_reclaim_pass_inner(db: &Database, cfg: &ReclaimWorkerConfig, now_us: u64, do_probe: bool) -> Result<ReclaimPassReport> {
+fn run_reclaim_pass_inner(db: &Database, cfg: &ReclaimWorkerConfig, now_us: u64, now_mono: Instant, do_probe: bool) -> Result<ReclaimPassReport> {
     let engine = db.engine();
     if engine.is_closed() { return Ok(skipped_pass("database is closed")); }
     if engine.is_read_only() { return Ok(skipped_pass("read-only database")); }
@@ -115,22 +117,19 @@ fn run_reclaim_pass_inner(db: &Database, cfg: &ReclaimWorkerConfig, now_us: u64,
         return Ok(ReclaimPassReport { trim, reclaim: None, skipped_reason: Some("pre-reclaim snapshot still active".into()) });
     }
     let coord = engine.reclaim_coordinator();
-    let page_generation = {
-        let Some(_maint) = coord.try_lock_maintenance() else {
-            return Ok(ReclaimPassReport { trim, reclaim: None, skipped_reason: Some("compaction in progress".into()) });
-        };
-        let page_generation = directory::file_identity(&container.snapshot().directory())?.map_or(0, |r| r.page_generation);
-        if coord.candidates().is_none() {
-            let (_s, cands) = reclaim_mark(container, &BranchRootResolver, coord, page_generation, now_us)?;
-            if cands.candidates.is_empty() {
-                coord.clear_candidates();
-                return Ok(ReclaimPassReport { trim, reclaim: None, skipped_reason: Some("no unreachable candidates".into()) });
-            }
-        }
-        page_generation
+    let Some(maint) = coord.try_lock_maintenance() else {
+        return Ok(ReclaimPassReport { trim, reclaim: None, skipped_reason: Some("compaction in progress".into()) });
     };
+    let page_generation = directory::file_identity(&container.snapshot().directory())?.map_or(0, |r| r.page_generation);
+    if coord.candidates().is_none() {
+        let (_s, cands) = reclaim_mark_at(container, &BranchRootResolver, coord, page_generation, now_us, now_mono)?;
+        if cands.candidates.is_empty() {
+            coord.clear_candidates();
+            return Ok(ReclaimPassReport { trim, reclaim: None, skipped_reason: Some("no unreachable candidates".into()) });
+        }
+    }
     let gc_cfg = ReclaimConfig { mode: cfg.mode, grace_us: cfg.grace_us.max(RECLAIM_GRACE_US), max_file_bytes: EXT4_ASSUMED_MAX_FILE_BYTES, page_generation };
-    match reclaim_punch(container, coord, &gc_cfg, now_us) {
+    match reclaim_punch_locked_at(container, coord, &maint, &gc_cfg, now_us, now_mono) {
         Ok(rep) => Ok(ReclaimPassReport { trim, skipped_reason: rep.skipped_reason.clone(), reclaim: Some(rep) }),
         Err(e) if e.sqlstate == SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE => {
             Ok(ReclaimPassReport { trim, reclaim: None, skipped_reason: Some("FEATURE_HISTORY_RECLAIM not yet durable".into()) })
@@ -140,9 +139,15 @@ fn run_reclaim_pass_inner(db: &Database, cfg: &ReclaimWorkerConfig, now_us: u64,
 }
 
 impl Database {
-    /// Run one synchronous history-trim and mark/punch reclaim pass at `now_us` (Unix us).
+    /// Run one synchronous history-trim and mark/punch reclaim pass at `now_us` (Unix us),
+    /// enforcing monotonic grace via [`Instant::now`].
     pub fn run_reclaim_pass(&self, cfg: &ReclaimWorkerConfig, now_us: u64) -> Result<ReclaimPassReport> {
-        run_reclaim_pass_inner(self, cfg, now_us, true)
+        run_reclaim_pass_inner(self, cfg, now_us, Instant::now(), true)
+    }
+
+    /// Run one synchronous reclaim pass with an explicit monotonic timestamp (`now_mono`).
+    pub fn run_reclaim_pass_at(&self, cfg: &ReclaimWorkerConfig, now_us: u64, now_mono: Instant) -> Result<ReclaimPassReport> {
+        run_reclaim_pass_inner(self, cfg, now_us, now_mono, true)
     }
 }
 
@@ -192,7 +197,7 @@ impl ReclaimWorker {
             if *guard || db.engine().is_closed() { break; }
             drop(guard);
             let now_us = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as u64).unwrap_or(0);
-            let _ = run_reclaim_pass_inner(&db, &cfg, now_us, false);
+            let _ = run_reclaim_pass_inner(&db, &cfg, now_us, Instant::now(), false);
         }).map_err(|e| PgError::new(SqlState::INTERNAL_ERROR, format!("failed to spawn reclaim worker thread: {e}")))?;
         Ok(Self { stop, thread: std::sync::Mutex::new(Some(handle)), running: true })
     }
@@ -325,22 +330,24 @@ mod tests {
 
         // Mark without pin, verify 10-min grace enforcement (even with grace_us = 1).
         let mark_t = t0 + 4_000_000;
-        let staged = db.run_reclaim_pass(&cfg, mark_t).unwrap();
+        let mono_t0 = Instant::now();
+        let grace_dur = Duration::from_micros(RECLAIM_GRACE_US);
+        let staged = db.run_reclaim_pass_at(&cfg, mark_t, mono_t0).unwrap();
         assert_eq!(staged.reclaim.unwrap().grace_remaining_us, RECLAIM_GRACE_US);
-        let early = db.run_reclaim_pass(&cfg, mark_t + RECLAIM_GRACE_US - 1).unwrap();
+        let early = db.run_reclaim_pass_at(&cfg, mark_t + RECLAIM_GRACE_US - 1, mono_t0 + grace_dur - Duration::from_micros(1)).unwrap();
         assert_eq!(early.reclaim.unwrap().grace_remaining_us, 1);
 
         // Active backup pauses punching cleanly while keeping staged candidates intact.
         let backup_guard = BackupTestGuard("reclaim-worker-backup-pause");
         start_backup("reclaim-worker-backup-pause", &db.engine().container().snapshot());
-        let paused = db.run_reclaim_pass(&cfg, mark_t + RECLAIM_GRACE_US).unwrap();
+        let paused = db.run_reclaim_pass_at(&cfg, mark_t + RECLAIM_GRACE_US, mono_t0 + grace_dur).unwrap();
         assert_eq!(paused.skipped_reason.as_deref(), Some("backup in progress"));
         assert_eq!(paused.reclaim.unwrap().punched_pages, 0);
         assert!(coord.candidates().is_some());
         drop(backup_guard);
 
         // Once backup stops, staged candidates punch and doctor verification stays clean.
-        let punched = db.run_reclaim_pass(&cfg, mark_t + RECLAIM_GRACE_US).unwrap();
+        let punched = db.run_reclaim_pass_at(&cfg, mark_t + RECLAIM_GRACE_US, mono_t0 + grace_dur).unwrap();
         let rep = punched.reclaim.expect("punch report");
         assert!(rep.skipped_reason.is_none() && rep.punched_pages > 0 && rep.punch_supported);
         let bytes = std::fs::read(&path).unwrap();

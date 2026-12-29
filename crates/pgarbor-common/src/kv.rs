@@ -6,6 +6,9 @@ use std::ops::Bound;
 /// Boxed ascending iterator of `(key, value)` pairs.
 pub type KvIter<'a> = Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + 'a>;
 
+/// Callback invoked for each `(key, value)` pair by [`KvRead::visit_range`].
+type RangeVisitor<'a> = &'a mut (dyn FnMut(&[u8], &[u8]) -> Result<bool> + 'a);
+
 /// Read access to an ordered byte keyspace (bytewise key order).
 pub trait KvRead {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
@@ -26,10 +29,10 @@ pub trait KvRead {
         &self,
         lower: Bound<&[u8]>,
         upper: Bound<&[u8]>,
-        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool>,
+        f: RangeVisitor<'_>,
     ) -> Result<()> {
-        let mut iter = self.scan(lower, upper)?;
-        while let Some(pair) = iter.next() {
+        let iter = self.scan(lower, upper)?;
+        for pair in iter {
             let (k, v) = pair?;
             if !f(&k, &v)? {
                 break;
