@@ -64,7 +64,7 @@ pub use format::{
 pub use io::{
     DEFAULT_PBKDF2_ITERATIONS, ENCRYPTION_KEY_LEN, EncryptedFile, EncryptedPageError,
     EncryptedVfs, EncryptionKey, FileIo, LockMode, MemFile, MemVfs, OpenMode, PAGE_MAC_LEN,
-    PAGE_NONCE_LEN, Vfs,
+    PAGE_NONCE_LEN, Vfs, WalSyncMethod,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use io::{OsFile, OsVfs};

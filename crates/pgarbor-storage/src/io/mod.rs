@@ -14,7 +14,7 @@ pub use encrypted::{
     DEFAULT_PBKDF2_ITERATIONS, ENCRYPTION_KEY_LEN, EncryptedFile, EncryptedPageError,
     EncryptedVfs, EncryptionKey, PAGE_MAC_LEN, PAGE_NONCE_LEN,
 };
-pub use file_io::{FileIo, LockMode};
+pub use file_io::{FileIo, LockMode, WalSyncMethod};
 pub use mem::{MemFile, MemVfs};
 #[cfg(not(target_arch = "wasm32"))]
 pub use os::{OsFile, OsVfs};

@@ -347,6 +347,16 @@ impl Database {
         Ok(view.all.iter().filter(|r| include_deleted || r.is_active()).map(|r| view.info(r)).collect())
     }
 
+    /// Direct lookup of a branch's canonical name by [`BranchId`] without scanning all branches.
+    /// Returns `Ok(None)` if no branch record exists for `id` (`42704`).
+    pub fn branch_name_by_id(&self, id: BranchId) -> Result<Option<String>> {
+        match self.inner.engine.branches().get(&BranchRef::Id(id)) {
+            Ok(rec) => Ok(Some(rec.name)),
+            Err(e) if e.sqlstate == SqlState::UNDEFINED_OBJECT => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Delete branch `name` (retained tombstone, restorable). 55006 while other sessions use it unless
     /// `force`, which terminates them. The default branch cannot be deleted.
     pub fn delete_branch(&self, name: &str, force: bool) -> Result<BranchInfo> {

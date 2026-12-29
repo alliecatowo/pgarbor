@@ -74,14 +74,7 @@ impl SynchronousCommit {
     }
 }
 
-/// Validated PostgreSQL `wal_sync_method` values. All keep full disk flush strength.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WalSyncMethod {
-    Fsync,
-    Fdatasync,
-    OpenSync,
-    OpenDatasync,
-}
+pub use pgarbor_storage::WalSyncMethod;
 
 /// Outcome of validating a `wal_sync_method` setting change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,12 +92,13 @@ pub fn validate_wal_sync_method(raw: &str) -> Result<WalSyncMethodDecision> {
         "fdatasync" => WalSyncMethod::Fdatasync,
         "open_sync" => WalSyncMethod::OpenSync,
         "open_datasync" => WalSyncMethod::OpenDatasync,
+        "fsync_writethrough" => WalSyncMethod::FsyncWritethrough,
         _ => {
             return Err(PgError::new(
                 SqlState::INVALID_PARAMETER_VALUE,
                 format!("invalid value for parameter \"wal_sync_method\": \"{raw}\""),
             )
-            .with_hint("Available values: fsync, fdatasync, open_sync, open_datasync."));
+            .with_hint("Available values: fsync, fdatasync, open_sync, open_datasync, fsync_writethrough."));
         }
     };
     Ok(WalSyncMethodDecision { method, keeps_full_sync: true })

@@ -1,6 +1,7 @@
 //! Container options and reports. CONTRACT. Fully implemented (data only).
 use crate::format::consts::DEFAULT_PAGE_SIZE;
 use crate::format::superblock::SlotStatus;
+use crate::io::WalSyncMethod;
 use crate::roots::NamedRoot;
 use pgarbor_common::{CommitSeq, DatabaseUuid, PageId};
 use serde::Serialize;
@@ -60,8 +61,12 @@ pub struct CreateOptions {
     /// Dirty bytes a write txn keeps in memory before spilling private pages to the file.
     /// Default 64 MiB.
     pub spill_threshold_bytes: usize,
-    /// Enable the opt-in sequential `PGAWAL01` micro-WAL sidecar (`<path>.wal`). Default `false`.
+    /// Enable the opt-in micro-WAL sidecar (`<path>.wal`). Default `false`.
     pub micro_wal: bool,
+    /// Sync method used for micro-WAL durability barriers. Default `Fdatasync`.
+    pub wal_sync_method: WalSyncMethod,
+    /// Pre-allocated ring capacity in bytes for `PGAWAL02` (4 KiB-aligned). Default 64 MiB.
+    pub wal_ring_bytes: u64,
 }
 
 impl Default for CreateOptions {
@@ -74,6 +79,8 @@ impl Default for CreateOptions {
             cache_pages: 8192,
             spill_threshold_bytes: 64 << 20,
             micro_wal: false,
+            wal_sync_method: WalSyncMethod::default(),
+            wal_ring_bytes: 64 << 20,
         }
     }
 }
@@ -89,8 +96,12 @@ pub struct OpenOptions {
     pub verify: VerifyLevel,
     pub recovery: RecoveryPolicy,
     pub spill_threshold_bytes: usize,
-    /// Enable the opt-in sequential `PGAWAL01` micro-WAL sidecar (`<path>.wal`). Default `false`.
+    /// Enable the opt-in micro-WAL sidecar (`<path>.wal`). Default `false`.
     pub micro_wal: bool,
+    /// Sync method used for micro-WAL durability barriers. Default `Fdatasync`.
+    pub wal_sync_method: WalSyncMethod,
+    /// Pre-allocated ring capacity in bytes for `PGAWAL02` (4 KiB-aligned). Default 64 MiB.
+    pub wal_ring_bytes: u64,
 }
 
 impl Default for OpenOptions {
@@ -103,6 +114,8 @@ impl Default for OpenOptions {
             recovery: RecoveryPolicy::Strict,
             spill_threshold_bytes: 64 << 20,
             micro_wal: false,
+            wal_sync_method: WalSyncMethod::default(),
+            wal_ring_bytes: 64 << 20,
         }
     }
 }
@@ -115,6 +128,8 @@ impl OpenOptions {
             cache_pages: c.cache_pages,
             spill_threshold_bytes: c.spill_threshold_bytes,
             micro_wal: c.micro_wal,
+            wal_sync_method: c.wal_sync_method,
+            wal_ring_bytes: c.wal_ring_bytes,
             ..OpenOptions::default()
         }
     }

@@ -160,6 +160,15 @@ impl WalCommitFrame {
     }
 }
 
+/// Ring metadata reported for `PGAWAL02` micro-WAL sidecars.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalRingMeta {
+    pub format: &'static str,
+    pub wal_epoch: u64,
+    pub ring_capacity: u64,
+    pub head_offset: u64,
+}
+
 /// Outcome of scanning and validating a micro-WAL file against a container superblock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalRecoveryReport {
@@ -174,6 +183,8 @@ pub struct WalRecoveryReport {
     pub truncated_tail: bool,
     /// Human-readable reason when recovery stopped before EOF.
     pub stop_reason: Option<String>,
+    /// Ring-buffer metadata when the sidecar is `PGAWAL02`; `None` for `PGAWAL01`.
+    pub ring_meta: Option<WalRingMeta>,
 }
 
 /// Append-only sequential micro-WAL handle.
@@ -606,6 +617,7 @@ pub fn read_valid_frames(
     Ok(WalRecoveryReport {
         header, frames, valid_bytes: offset, file_bytes,
         truncated_tail: stop_reason.is_some(), stop_reason,
+        ring_meta: None,
     })
 }
 

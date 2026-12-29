@@ -1,7 +1,7 @@
 //! Engine and session options. CONTRACT. Data only, fully implemented.
 use pgarbor_branches::BranchRef;
 use pgarbor_common::{DatabaseUuid, Oid};
-use pgarbor_storage::{SyncMode, VerifyLevel, Vfs};
+use pgarbor_storage::{SyncMode, VerifyLevel, Vfs, WalSyncMethod};
 use std::sync::Arc;
 
 // CONTRACT
@@ -26,8 +26,12 @@ pub struct EngineOptions {
     /// Maximum concurrent sessions (PG `max_connections`, default 100). Exceeding →
     /// 53300 `sorry, too many clients already` (FATAL).
     pub max_sessions: usize,
-    /// Enable the opt-in sequential `PGAWAL01` micro-WAL sidecar (`<path>.wal`). Default `false`.
+    /// Enable the opt-in micro-WAL sidecar (`<path>.wal`). Default `false`.
     pub micro_wal: bool,
+    /// Sync method used for micro-WAL durability barriers. Default `Fdatasync`.
+    pub wal_sync_method: WalSyncMethod,
+    /// Pre-allocated ring capacity in bytes for `PGAWAL02` (4 KiB-aligned). Default 64 MiB.
+    pub wal_ring_bytes: u64,
 }
 
 impl Default for EngineOptions {
@@ -43,6 +47,8 @@ impl Default for EngineOptions {
             initial_branch: "main".to_string(),
             max_sessions: 100,
             micro_wal: false,
+            wal_sync_method: WalSyncMethod::default(),
+            wal_ring_bytes: 64 << 20,
         }
     }
 }

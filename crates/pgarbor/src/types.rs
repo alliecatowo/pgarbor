@@ -301,6 +301,8 @@ impl OpenOptions {
             initial_branch: self.initial_branch.clone(),
             max_sessions: self.max_sessions,
             micro_wal,
+            wal_sync_method: pgarbor_storage::WalSyncMethod::default(),
+            wal_ring_bytes: 64 << 20,
         }
     }
 }

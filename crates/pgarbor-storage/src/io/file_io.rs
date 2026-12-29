@@ -3,6 +3,18 @@ use std::fmt;
 use std::io;
 
 // CONTRACT
+/// Validated PostgreSQL `wal_sync_method` values. All keep full disk flush strength.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalSyncMethod {
+    Fsync,
+    #[default]
+    Fdatasync,
+    OpenSync,
+    OpenDatasync,
+    FsyncWritethrough,
+}
+
+// CONTRACT
 /// Advisory lock mode taken on a database file (STORE-12, ADR-004).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LockMode {
@@ -48,6 +60,11 @@ pub trait FileIo: Send + Sync + fmt::Debug {
     /// [`FileIo::sync_data`] afterward before acknowledging durability.
     /// Defaults to [`FileIo::sync_data`].
     fn sync_barrier(&self) -> io::Result<()> {
+        self.sync_data()
+    }
+    /// Flush writes using the requested [`WalSyncMethod`]. Defaults to [`FileIo::sync_data`],
+    /// preserving full flush durability on all backends.
+    fn sync_with(&self, _method: WalSyncMethod) -> io::Result<()> {
         self.sync_data()
     }
     fn sync_all(&self) -> io::Result<()>;
