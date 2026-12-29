@@ -96,7 +96,9 @@ fn ctrl_c_cancels_a_running_query_of_exec_watch_at_once() {
     let mut command = c.command();
     command.args(["exec", path(&c.db), "--watch", "5", "-c", "select pg_sleep(60)"]).env("TERM", "xterm-256color");
     let mut pty = Pty::spawn(command, 80, 24).unwrap();
-    std::thread::sleep(Duration::from_millis(500));
+    // Wait until exec --watch has cold-started, installed SIGINT handling, and begun the query.
+    pty.expect("(every 5s)", WAIT).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
     let pressed = Instant::now();
     pty.interrupt().unwrap();
     pty.expect(CANCELLED, Duration::from_secs(10)).unwrap();

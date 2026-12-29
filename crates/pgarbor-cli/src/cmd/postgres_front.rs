@@ -428,21 +428,45 @@ pub fn run_first_start_initdb_d(
             return Err(CliError::internal("temporary initdb listener has no TCP address"));
         }
     };
-    let run_res = run_initdb_d_scripts(
-        db,
-        initdb_d,
-        user,
-        database,
-        "127.0.0.1",
-        bound_port,
-        password,
-        data_dir,
-        log,
-    );
+    let run_res = run_initdb_d_scripts(db, initdb_d, user, database, "127.0.0.1", bound_port, password, data_dir, log);
     let stop_res = temp_server.shutdown().map_err(CliError::from);
     let count = run_res?;
     stop_res?;
     Ok(count)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn wire_runtime_cfg(
+    cfg: &mut pgarbor_wire::ServerConfig,
+    metrics_port: Option<u16>,
+    audit_log: Option<std::sync::Arc<pgarbor_wire::audit_log::AuditLog>>,
+    pool_cfg: Option<&pgarbor_wire::pool::PoolConfig>,
+) -> CliResult<Option<std::sync::Arc<pgarbor_wire::metrics::MetricsRegistry>>> {
+    let reg = metrics_port.map(|_| std::sync::Arc::new(pgarbor_wire::metrics::MetricsRegistry::new()));
+    if let Some(ref m) = reg {
+        let mh = std::sync::Arc::clone(m);
+        cfg.on_commit = Some(std::sync::Arc::new(move |_| mh.inc_commits()));
+    }
+    cfg.metrics = reg.clone();
+    cfg.audit_log = audit_log;
+    if let Some(pc) = pool_cfg {
+        cfg.pool = Some(crate::serve_runtime::build_connection_pool(pc)?);
+    }
+    Ok(reg)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn start_front_metrics(
+    port: Option<u16>,
+    reg: Option<&std::sync::Arc<pgarbor_wire::metrics::MetricsRegistry>>,
+) -> CliResult<Option<pgarbor_wire::metrics::MetricsServer>> {
+    let (Some(port), Some(reg)) = (port, reg) else { return Ok(None) };
+    let bind = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let srv = pgarbor_wire::metrics::spawn_metrics_server(bind, std::sync::Arc::clone(reg), stop)
+        .map_err(|e| CliError::refused(format!("failed to bind metrics server on {bind}: {e}")))?;
+    eprintln!("LOG:  metrics listening on http://{}", srv.local_addr());
+    Ok(Some(srv))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -614,104 +638,68 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     let max_connections: usize = loaded.get("max_connections").and_then(|s| s.parse().ok()).unwrap_or(100);
     let max_prepared_transactions: usize = loaded.get("max_prepared_transactions").and_then(|s| s.parse().ok()).unwrap_or(0);
     let socket_dir = loaded.get("unix_socket_directories").filter(|s| !s.is_empty()).map(PathBuf::from);
-
-    let db = crate::open::open_database(
-        &db_path,
-        &crate::open::OpenSpec {
-            max_prepared_transactions,
-            settings: loaded.as_pairs(),
-            ..crate::open::OpenSpec::existing()
-        },
-    )?;
-
-    let branch = db
-        .engine()
-        .branches()
-        .default_branch()?
-        .map(|b| b.name)
-        .unwrap_or_else(|| "main".to_string());
+    let db = crate::open::open_database(&db_path, &crate::open::OpenSpec {
+        max_prepared_transactions, settings: loaded.as_pairs(), ..crate::open::OpenSpec::existing()
+    })?;
+    let branch = db.engine().branches().default_branch()?.map(|b| b.name).unwrap_or_else(|| "main".to_string());
     let branch_id = db.engine().branches().get(&pgarbor::BranchRef::name(branch.as_str()))?.id;
-
     if first_start {
         let mut log = |msg: &str| eprintln!("{msg}");
-        run_first_start_initdb_d(
-            &db,
-            Path::new(DEFAULT_INITDB_D),
-            &pg_user,
-            &pg_db,
-            pg_password.as_deref(),
-            &data_dir,
-            &branch,
-            branch_id,
-            &mut log,
-        )?;
+        run_first_start_initdb_d(&db, Path::new(DEFAULT_INITDB_D), &pg_user, &pg_db, pg_password.as_deref(), &data_dir, &branch, branch_id, &mut log)?;
     }
 
     let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch).with_branch_id(branch_id);
     cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: host.clone(), port }];
-    if let Some(dir) = &socket_dir {
-        cfg.listen.push(pgarbor_wire::ListenAddr::Unix { dir: dir.clone(), port });
-    }
+    if let Some(dir) = &socket_dir { cfg.listen.push(pgarbor_wire::ListenAddr::Unix { dir: dir.clone(), port }); }
     cfg.max_connections = max_connections;
     cfg.allow_nonloopback = allow_nonloopback;
     cfg.command_line_gucs = cli_overrides.clone();
     apply_branch_routing(&mut cfg, &cli, &loaded)?;
-    if let Some(ssl_raw) = loaded.get("ssl") {
-        if parse_pg_bool_opt("ssl", ssl_raw)? { configure_optional_tls(&mut cfg, &loaded, &data_dir)?; }
+    if let Some(ssl_raw) = loaded.get("ssl") && parse_pg_bool_opt("ssl", ssl_raw)? {
+        configure_optional_tls(&mut cfg, &loaded, &data_dir)?;
     }
-    if let Some(hba_cfg) = hba {
-        cfg = cfg.with_hba(hba_cfg);
-    } else if allow_nonloopback {
-        cfg.auth = pgarbor_wire::AuthPolicy::ScramSha256;
-    }
-    cfg.validate()
-        .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
+    if let Some(hba_cfg) = hba { cfg = cfg.with_hba(hba_cfg); } else if allow_nonloopback { cfg.auth = pgarbor_wire::AuthPolicy::ScramSha256; }
+    let metrics_port = crate::serve_runtime::parse_metrics_port_env()?;
+    let audit_log = crate::serve_runtime::open_audit_log_env()?;
+    let limits = crate::serve_runtime::parse_pool_and_quota_env(max_connections)?;
+    let metrics_reg = wire_runtime_cfg(&mut cfg, metrics_port, audit_log.clone(), limits.pool.as_ref())?;
+    cfg.validate().map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
 
-    let listening = |p| crate::pid_file::Listening {
-        port: p,
-        socket_dir: socket_dir.as_deref().and_then(|d| d.to_str()),
-        host: &host,
-    };
+    let listening = |p| crate::pid_file::Listening { port: p, socket_dir: socket_dir.as_deref().and_then(|d| d.to_str()), host: &host };
     let pid_file = crate::pid_file::PidFile::create(&db_path, &listening(port))?;
     let server = pgarbor_wire::Server::start(db.clone(), cfg.clone())?;
+    let metrics_server = match start_front_metrics(metrics_port, metrics_reg.as_ref()) {
+        Ok(ms) => ms,
+        Err(e) => { let _ = server.shutdown(); return Err(e); }
+    };
     let in_sighup_reload = std::sync::Arc::new(AtomicBool::new(false));
     if cfg.hba.is_some() {
-        let handle = server.handle();
-        let guard = std::sync::Arc::clone(&in_sighup_reload);
-        db.on_config_reload(move || {
-            if guard.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            handle.reload_hba()
-        });
+        let (handle, guard) = (server.handle(), std::sync::Arc::clone(&in_sighup_reload));
+        db.on_config_reload(move || if guard.load(Ordering::Acquire) { Ok(()) } else { handle.reload_hba() });
     }
     let bound = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
     pid_file.ready(&listening(bound.port()))?;
-
+    let listen_label = format!("{host}:{}", bound.port());
+    crate::serve_runtime::audit_reload(&audit_log, &branch, &listen_label, "server_start", "ok");
+    if let Some(ref p) = limits.pool { eprintln!("LOG:  pooler configured: mode={}, size={}", p.mode, p.max_backends); }
     eprintln!("LOG:  starting PostgreSQL {} (PGArbor)", crate::cmd::initdb::PG_COMPAT_VERSION);
     eprintln!("LOG:  listening on IPv4 address \"{host}\", port {}", bound.port());
-    if let Some(dir) = &socket_dir {
-        eprintln!("LOG:  listening on Unix socket \"{}/.s.PGSQL.{}\"", dir.display(), bound.port());
-    }
+    if let Some(dir) = &socket_dir { eprintln!("LOG:  listening on Unix socket \"{}/.s.PGSQL.{}\"", dir.display(), bound.port()); }
     eprintln!("LOG:  {READY_LOG_LINE}");
-
     while !shutdown_requested() {
         if take_reload_request() {
             eprintln!("LOG:  received SIGHUP, reloading configuration files");
             match reload_all(&db, &data_dir, config_override, &cli_overrides, &hba_path, &cfg, &loaded, &in_sighup_reload) {
-                Ok(next) => {
-                    loaded = next;
-                }
-                Err(e) => {
-                    eprintln!("LOG:  configuration reload failed (keeping previous configuration): {}", e.message);
-                }
+                Ok(next) => loaded = next,
+                Err(e) => eprintln!("LOG:  configuration reload failed (keeping previous configuration): {}", e.message),
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-
     eprintln!("LOG:  received fast shutdown request");
     server.shutdown()?;
+    if let Some(ms) = metrics_server { ms.shutdown(); }
+    crate::serve_runtime::audit_reload(&audit_log, &branch, &listen_label, "server_stop", "ok");
     pid_file.remove()?;
     db.close()?;
     eprintln!("LOG:  database system is shut down");
@@ -855,18 +843,7 @@ mod tests {
 
         let db = pgarbor::Database::in_memory().expect("db");
         let mut logs = Vec::new();
-        let ran = run_initdb_d_scripts(
-            &db,
-            &scripts,
-            "postgres",
-            "postgres",
-            "127.0.0.1",
-            5432,
-            None,
-            dir.path(),
-            &mut |m| logs.push(m.to_string()),
-        )
-        .expect("run");
+        let ran = run_initdb_d_scripts(&db, &scripts, "postgres", "postgres", "127.0.0.1", 5432, None, dir.path(), &mut |m| logs.push(m.to_string())).expect("run");
         assert_eq!(ran, 2);
 
         let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
@@ -904,31 +881,12 @@ mod tests {
         std::fs::create_dir(&scripts).expect("mkdir");
         let marker = dir.path().join("connected.txt");
         let script = scripts.join("01-check-listen.sh");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nset -eu\nprintf '%s:%s' \"$PGHOST\" \"$PGPORT\" > '{}'\n",
-                marker.display()
-            ),
-        )
-        .expect("write script");
+        std::fs::write(&script, format!("#!/bin/sh\nset -eu\nprintf '%s:%s' \"$PGHOST\" \"$PGPORT\" > '{}'\n", marker.display())).expect("write script");
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-
         let db = pgarbor::Database::in_memory().expect("db");
         let branch_id = db.engine().branches().get(&pgarbor::BranchRef::name("main")).expect("branch").id;
         let mut logs = Vec::new();
-        let ran = run_first_start_initdb_d(
-            &db,
-            &scripts,
-            "postgres",
-            "postgres",
-            None,
-            dir.path(),
-            "main",
-            branch_id,
-            &mut |m| logs.push(m.to_string()),
-        )
-        .expect("run");
+        let ran = run_first_start_initdb_d(&db, &scripts, "postgres", "postgres", None, dir.path(), "main", branch_id, &mut |m| logs.push(m.to_string())).expect("run");
         assert_eq!(ran, 1);
         let content = std::fs::read_to_string(&marker).expect("marker");
         let (host, port_s) = content.split_once(':').expect("host:port");
@@ -948,5 +906,24 @@ mod tests {
         let err = configure_optional_tls(&mut cfg, &loaded, dir.path()).expect_err("crl without ca");
         assert_ne!(err.sqlstate.as_deref(), Some("0A000"));
         assert!(err.message.contains("ssl_crl_file requires ssl_ca_file"), "got: {}", err.message);
+    }
+
+    #[test]
+    fn wires_runtime_metrics_audit_and_pool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audit_path = dir.path().join("audit.jsonl");
+        let audit = std::sync::Arc::new(pgarbor_wire::audit_log::AuditLog::open(&audit_path).expect("audit"));
+        let pool_cfg = pgarbor_wire::pool::PoolConfig {
+            mode: pgarbor_wire::pool::PoolMode::Transaction, max_backends: 2, ..Default::default()
+        };
+        let mut cfg = pgarbor_wire::ServerConfig::loopback("main");
+        let reg = wire_runtime_cfg(&mut cfg, Some(0), Some(audit), Some(&pool_cfg)).expect("wire").expect("reg");
+        assert!(cfg.metrics.is_some() && cfg.audit_log.is_some() && cfg.pool.is_some());
+        if let Some(ref hook) = cfg.on_commit { hook(1); }
+        assert_eq!(reg.commits_total(), 1);
+        assert_eq!(cfg.pool.as_ref().expect("pool").config().mode, pgarbor_wire::pool::PoolMode::Transaction);
+        let srv = start_front_metrics(Some(0), Some(&reg)).expect("start").expect("srv");
+        assert!(srv.local_addr().port() > 0);
+        srv.shutdown();
     }
 }

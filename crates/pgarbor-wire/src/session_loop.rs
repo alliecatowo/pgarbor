@@ -72,6 +72,8 @@ pub struct SessionCtx<'a> {
     pub copy: Option<crate::copy::CopyHandle>,
     /// The row sink installed in the session (see `row_sink.rs`).
     pub rows: Option<crate::row_sink::SharedRowSink>,
+    /// Per-client transaction-boundary pool lease state (`PoolMode::Transaction`).
+    pub pool_state: Option<crate::pool::ClientPoolState<crate::pool::PoolSlot>>,
 }
 
 impl<'a> SessionCtx<'a> {
@@ -84,6 +86,7 @@ impl<'a> SessionCtx<'a> {
             skipping_until_sync: false,
             copy: None,
             rows: None,
+            pool_state: None,
         }
     }
 }
@@ -209,22 +212,57 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
             Ok(Polled::Ready(msg)) => {
                 partial_timeout = false;
                 idle_since = Instant::now();
-                match classify(&msg, ctx.skipping_until_sync) {
+                let action = classify(&msg, ctx.skipping_until_sync);
+                match action {
                     Action::Ignore => continue,
-                    Action::Sync => extended::handle(ctx, session, msg)?,
-                    Action::Query => {
-                        if let Frontend::Query(sql) = msg { simple_query::handle(ctx, session, &sql)?; }
-                    }
-                    Action::Extended => extended::handle(ctx, session, msg)?,
                     Action::Terminate => return Ok(()),
-                    Action::FunctionCall => {
-                        if let Frontend::FunctionCall(body) = msg { function_call::handle(ctx, session, &body)?; }
-                    }
                     Action::Password => {
                         let err = PgError::new(SqlState::PROTOCOL_VIOLATION, "invalid frontend message type 112").with_severity(Severity::Fatal);
                         let mut io = ctx.io.borrow_mut();
                         send_fatal(&mut io, &mut ctx.reporter, &err)?;
                         return Ok(());
+                    }
+                    Action::Query | Action::Extended | Action::Sync | Action::FunctionCall => {
+                        if let Some(pool_state) = ctx.pool_state.as_mut()
+                            && !matches!(msg, Frontend::Flush)
+                            && let Err(pool_err) = pool_state.begin_statement()
+                        {
+                            let err = pool_err.to_pg_error();
+                            if let Some(m) = &ctx.shared.config.metrics { m.inc_errors(); }
+                            if matches!(pool_err, crate::pool::PoolError::Closed) {
+                                let fatal = err.with_severity(Severity::Fatal);
+                                let mut io = ctx.io.borrow_mut();
+                                send_fatal(&mut io, &mut ctx.reporter, &fatal)?;
+                                return Ok(());
+                            }
+                            let mut io = ctx.io.borrow_mut();
+                            result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &err, &[])?;
+                            match action {
+                                Action::Extended => ctx.skipping_until_sync = true,
+                                Action::Sync => {
+                                    ctx.skipping_until_sync = false;
+                                    result_encode::finish_cycle(&mut io, &mut ctx.reporter, session.txn_status())?;
+                                }
+                                _ => result_encode::finish_cycle(&mut io, &mut ctx.reporter, session.txn_status())?,
+                            }
+                            continue;
+                        }
+                        match action {
+                            Action::Sync => extended::handle(ctx, session, msg)?,
+                            Action::Query => {
+                                if let Frontend::Query(sql) = msg { simple_query::handle(ctx, session, &sql)?; }
+                            }
+                            Action::Extended => extended::handle(ctx, session, msg)?,
+                            Action::FunctionCall => {
+                                if let Frontend::FunctionCall(body) = msg { function_call::handle(ctx, session, &body)?; }
+                            }
+                            _ => {}
+                        }
+                        if matches!(action, Action::Query | Action::Sync | Action::FunctionCall)
+                            && let Some(pool_state) = ctx.pool_state.as_mut()
+                        {
+                            pool_state.on_ready_for_query(session.txn_status());
+                        }
                     }
                 }
                 // Notifications queued during Query/Sync are already sent before ReadyForQuery,
