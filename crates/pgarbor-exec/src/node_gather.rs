@@ -164,12 +164,13 @@ impl Participant {
 }
 
 /// A participant's copy of the leader's settings. Only a function's `SET` clause changes them, for as long as it runs.
-struct WorkerGuc {
+struct WorkerGuc<'a> {
     values: RefCell<HashMap<String, String>>,
     saved: RefCell<Vec<HashMap<String, String>>>,
+    setting_rows: &'a [SettingRow],
 }
 
-impl GucAccess for WorkerGuc {
+impl GucAccess for WorkerGuc<'_> {
     fn get(&self, name: &str) -> Option<String> {
         self.values.borrow().get(&name.to_ascii_lowercase()).cloned()
     }
@@ -205,7 +206,18 @@ impl GucAccess for WorkerGuc {
         Ok(())
     }
     fn settings(&self) -> Result<Vec<SettingRow>> {
-        Err(PgError::unimplemented("EXE-41", "reading all settings in a parallel worker"))
+        let values = self.values.borrow();
+        Ok(self
+            .setting_rows
+            .iter()
+            .cloned()
+            .map(|mut row| {
+                if let Some(value) = values.get(&row.name.to_ascii_lowercase()) {
+                    row.setting = Some(value.clone());
+                }
+                row
+            })
+            .collect())
     }
 }
 
@@ -217,6 +229,7 @@ struct Leader<'a> {
     stored_env: &'a Option<pgarbor_catalog::CatalogEnv>,
     io: &'a pgarbor_types::IoConfig,
     settings: HashMap<String, String>,
+    setting_rows: Vec<SettingRow>,
     params: &'a [Datum],
     param_types: &'a [pgarbor_types::TypeId],
     statement_ts: i64,
@@ -286,7 +299,11 @@ fn participate(leader: &Leader, worker: bool) -> (Result<Output>, bool) {
 fn run_plan(leader: &Leader, stopped: &Cell<bool>, worker: bool) -> Result<Output> {
     let mut txn = Reader::new(leader.txn, &leader.stop, stopped, worker);
     let rng = Cell::new(1u128);
-    let guc = WorkerGuc { values: RefCell::new(leader.settings.clone()), saved: RefCell::default() };
+    let guc = WorkerGuc {
+        values: RefCell::new(leader.settings.clone()),
+        saved: RefCell::default(),
+        setting_rows: &leader.setting_rows,
+    };
     let services = NoServices;
     let mut se = SessionEnv::new(leader.env.clone(), leader.io.clone(), &guc, &services, &rng, leader.statement_ts, leader.txn_ts);
     se.stored_env = leader.stored_env.clone();
@@ -765,7 +782,8 @@ impl GatherOp {
         for (oid, name) in read {
             crate::node_scan::lock_scan_relation(ex, oid, &name)?;
         }
-        let mut names: Vec<String> = ex.cx.se.guc.settings()?.into_iter().map(|row| row.name).collect();
+        let mut setting_rows = ex.cx.se.guc.settings()?;
+        let mut names: Vec<String> = setting_rows.iter().map(|row| row.name.clone()).collect();
         names.extend(ex.cx.se.guc.session_overrides().into_iter().map(|(name, _)| name));
         // `pg_settings` does not list these.
         names.extend(["role", "session_authorization", "is_superuser"].map(String::from));
@@ -776,6 +794,13 @@ impl GatherOp {
         // A query a participant runs for a function is not parallel again.
         settings.insert("max_parallel_workers_per_gather".into(), "0".into());
         settings.insert("debug_parallel_query".into(), "off".into());
+        for row in &mut setting_rows {
+            match row.name.to_ascii_lowercase().as_str() {
+                "max_parallel_workers_per_gather" => row.setting = Some("0".into()),
+                "debug_parallel_query" => row.setting = Some("off".into()),
+                _ => {}
+            }
+        }
         let mut scans = Vec::new();
         let mut hashes = Vec::new();
         let mut appends = Vec::new();
@@ -860,6 +885,7 @@ impl GatherOp {
             stored_env: &se.stored_env,
             io: &se.io,
             settings,
+            setting_rows,
             params: &se.params,
             param_types: &se.param_types,
             statement_ts: se.statement_ts,
@@ -1204,5 +1230,46 @@ mod tests {
         let mut hashes = Vec::new();
         parallel_hash_joins(&distinct, &mut hashes);
         assert_eq!(hashes.len(), 1);
+    }
+
+    #[test]
+    fn worker_guc_settings_applies_overrides_and_reflects_mutations() -> Result<()> {
+        let rows = vec![
+            SettingRow {
+                name: "max_parallel_workers_per_gather".into(),
+                setting: Some("2".into()),
+                ..SettingRow::default()
+            },
+            SettingRow {
+                name: "debug_parallel_query".into(),
+                setting: Some("on".into()),
+                ..SettingRow::default()
+            },
+            SettingRow {
+                name: "work_mem".into(),
+                setting: Some("4MB".into()),
+                ..SettingRow::default()
+            },
+        ];
+        let mut values = HashMap::new();
+        values.insert("max_parallel_workers_per_gather".into(), "0".into());
+        values.insert("debug_parallel_query".into(), "off".into());
+        values.insert("work_mem".into(), "4MB".into());
+        let guc = WorkerGuc { values: RefCell::new(values), saved: RefCell::default(), setting_rows: &rows };
+
+        let lookup = |rows: &[SettingRow], name: &str| {
+            rows.iter().find(|r| r.name == name).and_then(|r| r.setting.as_deref()).map(str::to_string)
+        };
+        let initial = guc.settings()?;
+        assert_eq!(lookup(&initial, "max_parallel_workers_per_gather").as_deref(), Some("0"));
+        assert_eq!(lookup(&initial, "debug_parallel_query").as_deref(), Some("off"));
+        assert_eq!(lookup(&initial, "work_mem").as_deref(), Some("4MB"));
+
+        guc.set("WORK_MEM", "16MB", true)?;
+        let updated = guc.settings()?;
+        assert_eq!(lookup(&updated, "work_mem").as_deref(), Some("16MB"));
+        assert_eq!(lookup(&updated, "max_parallel_workers_per_gather").as_deref(), Some("0"));
+        assert_eq!(lookup(&updated, "debug_parallel_query").as_deref(), Some("off"));
+        Ok(())
     }
 }

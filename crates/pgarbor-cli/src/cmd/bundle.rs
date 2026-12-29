@@ -31,27 +31,6 @@ pub const BUNDLE_MEDIA_TYPE: &str = "application/vnd.pgarbor.db.v1";
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
 const IO_CHUNK: usize = 64 * 1024;
 
-// ----------------------------------------------------------------------------- FIPS 180-4 SHA-256
-
-fn sha256_file(path: &Path) -> CliResult<(String, u64)> {
-    let mut file = File::open(path)
-        .map_err(|e| CliError::io(&format!("could not open \"{}\"", path.display()), &e))?;
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; IO_CHUNK];
-    let mut total = 0u64;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .map_err(|e| CliError::io(&format!("could not read \"{}\"", path.display()), &e))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        total += n as u64;
-    }
-    Ok((hex_encode(&hasher.finalize()), total))
-}
-
 // ----------------------------------------------------------------------------- manifest types
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -12,6 +12,13 @@ use std::rc::Rc;
 struct RoleGuc {
     role: RefCell<String>,
     role_oid: Cell<Oid>,
+    session_authorization: RefCell<String>,
+    session_authorization_oid: Cell<Oid>,
+    conn_session_auth: RefCell<String>,
+    conn_session_auth_oid: Cell<Oid>,
+    conn_role_oid: Cell<Oid>,
+    is_superuser: Cell<bool>,
+    last_local: Cell<bool>,
     search_path: RefCell<String>,
     row_security: RefCell<String>,
     session_replication_role: RefCell<String>,
@@ -24,12 +31,26 @@ impl RoleGuc {
         Self {
             role: RefCell::new("none".into()),
             role_oid: Cell::new(0),
+            session_authorization: RefCell::new(String::new()),
+            session_authorization_oid: Cell::new(0),
+            conn_session_auth: RefCell::new(String::new()),
+            conn_session_auth_oid: Cell::new(0),
+            conn_role_oid: Cell::new(0),
+            is_superuser: Cell::new(true),
+            last_local: Cell::new(false),
             search_path: RefCell::new("\"$user\", public".into()),
             row_security: RefCell::new("on".into()),
             session_replication_role: RefCell::new("origin".into()),
             work_mem: RefCell::new("4MB".into()),
             reset_all_calls: Cell::new(0),
         }
+    }
+
+    fn set_connection_auth(&self, name: &str, oid: Oid) {
+        *self.conn_session_auth.borrow_mut() = name.to_string();
+        self.conn_session_auth_oid.set(oid);
+        *self.session_authorization.borrow_mut() = name.to_string();
+        self.session_authorization_oid.set(oid);
     }
 }
 
@@ -38,11 +59,28 @@ impl GucAccess for RoleGuc {
         match name.to_ascii_lowercase().as_str() {
             "role" => Some(self.role.borrow().clone()),
             "role_oid" => Some(self.role_oid.get().to_string()),
+            "session_authorization" => Some(self.session_authorization.borrow().clone()),
+            "session_authorization_oid" => Some(self.session_authorization_oid.get().to_string()),
+            "is_superuser" => Some(if self.is_superuser.get() { "on" } else { "off" }.into()),
             "search_path" => Some(self.search_path.borrow().clone()),
             "row_security" => Some(self.row_security.borrow().clone()),
             "session_replication_role" => Some(self.session_replication_role.borrow().clone()),
             "work_mem" => Some(self.work_mem.borrow().clone()),
             _ => None,
+        }
+    }
+    fn connection_value(&self, name: &str) -> Option<String> {
+        match name.to_ascii_lowercase().as_str() {
+            "session_authorization" => {
+                let s = self.conn_session_auth.borrow();
+                (!s.is_empty()).then(|| s.clone())
+            }
+            "session_authorization_oid" => {
+                let oid = self.conn_session_auth_oid.get();
+                (oid != 0).then(|| oid.to_string())
+            }
+            "role_oid" => Some(self.conn_role_oid.get().to_string()),
+            _ => self.get(name),
         }
     }
     fn set(&self, name: &str, value: &str, _is_local: bool) -> Result<String> {
@@ -72,9 +110,28 @@ impl GucAccess for RoleGuc {
             ("work_mem".into(), self.work_mem.borrow().clone(), "Sets the maximum memory for query workspaces.".into()),
         ])
     }
-    fn set_role(&self, name: &str, role_oid: Oid, _is_superuser: bool, _is_local: bool) -> Result<()> {
+    fn set_role(&self, name: &str, role_oid: Oid, is_superuser: bool, is_local: bool) -> Result<()> {
         *self.role.borrow_mut() = name.to_string();
         self.role_oid.set(role_oid);
+        self.is_superuser.set(is_superuser);
+        self.last_local.set(is_local);
+        Ok(())
+    }
+    fn set_session_authorization(
+        &self,
+        name: &str,
+        session_oid: Oid,
+        role: &str,
+        role_oid: Oid,
+        is_superuser: bool,
+        is_local: bool,
+    ) -> Result<()> {
+        *self.session_authorization.borrow_mut() = name.to_string();
+        self.session_authorization_oid.set(session_oid);
+        *self.role.borrow_mut() = role.to_string();
+        self.role_oid.set(role_oid);
+        self.is_superuser.set(is_superuser);
+        self.last_local.set(is_local);
         Ok(())
     }
     fn check_setting(&self, _name: &str, _value: &str) -> Result<()> { Ok(()) }
@@ -339,5 +396,101 @@ fn listen_unlisten_discard_inside_spi() -> Result<()> {
     assert_eq!(services.unlistened.borrow().len(), 2);
     assert_eq!(services.discard_plans_calls.get(), 1);
     assert_eq!(services.discard_sequences_calls.get(), 1);
+    Ok(())
+}
+
+#[test]
+fn session_authorization_inside_spi() -> Result<()> {
+    let (kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+    let guc = RoleGuc::new();
+    let services = NoServices;
+    let rng = Cell::new(1u128);
+    let mut txn = MemTxn::new();
+    txn.kv = kv;
+    let mut cx = setup_mask_ctx(&mut txn, env, &guc, &services, &rng);
+
+    let login_oid = cx.se.env.session_user();
+    let login_name = cx.se.env.snapshot().role(login_oid).expect("login role").name.clone();
+    guc.set_connection_auth(&login_name, login_oid);
+    run_text(&mut cx, "CREATE ROLE alice LOGIN; CREATE ROLE bob LOGIN;", &[], &[])?;
+    let alice_oid = cx.se.env.snapshot().role_by_name("alice").expect("alice").oid;
+    let bob_oid = cx.se.env.snapshot().role_by_name("bob").expect("bob").oid;
+
+    // SET SESSION AUTHORIZATION preserves snapshot_unused and resets role to none.
+    switch_role(&mut cx, "bob", bob_oid, false)?;
+    cx.stmt.snapshot_unused = true;
+    let res = run_text(&mut cx, "SET SESSION AUTHORIZATION alice", &[], &[])?;
+    assert_eq!(res[0].tag, "SET");
+    assert!(cx.stmt.snapshot_unused, "SET SESSION AUTHORIZATION must not mark snapshot used");
+    assert!(!guc.last_local.get());
+    assert_eq!(guc.get("session_authorization").as_deref(), Some("alice"));
+    assert_eq!(guc.get("session_authorization_oid").as_deref(), Some(alice_oid.to_string().as_str()));
+    assert_eq!(guc.get("role").as_deref(), Some("none"));
+    assert_eq!(guc.get("role_oid").as_deref(), Some("0"));
+    assert_eq!(guc.get("is_superuser").as_deref(), Some("off"));
+    assert_eq!(cx.se.env.session_user(), alice_oid);
+    assert_eq!(cx.se.env.current_user(), alice_oid);
+
+    // SET LOCAL SESSION AUTHORIZATION passes local = true.
+    let res = run_text(&mut cx, "SET LOCAL SESSION AUTHORIZATION bob", &[], &[])?;
+    assert_eq!(res[0].tag, "SET");
+    assert!(guc.last_local.get());
+    assert_eq!(guc.get("session_authorization").as_deref(), Some("bob"));
+    assert_eq!(cx.se.env.session_user(), bob_oid);
+
+    // RESET SESSION AUTHORIZATION restores the authenticated login role.
+    let res = run_text(&mut cx, "RESET SESSION AUTHORIZATION", &[], &[])?;
+    assert_eq!(res[0].tag, "SET");
+    assert_eq!(guc.get("session_authorization").as_deref(), Some(login_name.as_str()));
+    assert_eq!(guc.get("session_authorization_oid").as_deref(), Some(login_oid.to_string().as_str()));
+    assert_eq!(guc.get("role").as_deref(), Some("none"));
+    assert_eq!(guc.get("is_superuser").as_deref(), Some("on"));
+    assert_eq!(cx.se.env.session_user(), login_oid);
+    assert_eq!(cx.se.env.current_user(), login_oid);
+
+    // set_config('session_authorization', ...) works and NULL resets.
+    let res = run_text(&mut cx, "SELECT set_config('session_authorization', 'alice', true)", &[], &[])?;
+    assert_eq!(res[0].rows, vec![vec![Datum::Text("alice".into())]]);
+    assert!(guc.last_local.get());
+    assert_eq!(cx.se.env.session_user(), alice_oid);
+    let _ = run_text(&mut cx, "SELECT set_config('session_authorization', NULL, false)", &[], &[])?;
+    assert_eq!(cx.se.env.session_user(), login_oid);
+    assert_eq!(guc.get("session_authorization").as_deref(), Some(login_name.as_str()));
+
+    // Unknown role -> 22023.
+    let err = run_text(&mut cx, "SET SESSION AUTHORIZATION no_such_role", &[], &[]).expect_err("unknown role");
+    assert_eq!(err.sqlstate.code(), "22023");
+
+    // SECURITY DEFINER and security_restricted -> 42501.
+    cx.stmt.security_definer_depth = 1;
+    for sql in [
+        "SET SESSION AUTHORIZATION alice",
+        "RESET SESSION AUTHORIZATION",
+        "SELECT set_config('session_authorization', 'alice', false)",
+    ] {
+        let err = run_text(&mut cx, sql, &[], &[]).expect_err("security definer must deny");
+        assert_eq!(err.sqlstate.code(), "42501", "{sql}");
+    }
+    cx.stmt.security_definer_depth = 0;
+    cx.stmt.security_restricted = true;
+    for sql in [
+        "SET SESSION AUTHORIZATION alice",
+        "RESET SESSION AUTHORIZATION",
+        "SELECT set_config('session_authorization', 'alice', false)",
+    ] {
+        let err = run_text(&mut cx, sql, &[], &[]).expect_err("security_restricted must deny");
+        assert_eq!(err.sqlstate.code(), "42501", "{sql}");
+    }
+    cx.stmt.security_restricted = false;
+
+    // Non-superuser authenticated user may set to self but not to another role (42501).
+    guc.set_connection_auth("alice", alice_oid);
+    cx.se.env = cx.se.env.clone().with_session(alice_oid, cx.se.env.database());
+    run_text(&mut cx, "SET SESSION AUTHORIZATION alice", &[], &[])?;
+    let err = run_text(&mut cx, "SET SESSION AUTHORIZATION bob", &[], &[]).expect_err("non-superuser denied");
+    assert_eq!(err.sqlstate.code(), "42501");
+    let err = run_text(&mut cx, "SELECT set_config('session_authorization', 'bob', false)", &[], &[])
+        .expect_err("non-superuser set_config denied");
+    assert_eq!(err.sqlstate.code(), "42501");
     Ok(())
 }

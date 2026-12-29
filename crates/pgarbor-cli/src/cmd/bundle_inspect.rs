@@ -4,7 +4,7 @@ use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 
 use super::{
-    hash_remaining, open_and_read_manifest, sha256_file, BundleInspectReport, BundleOciReport,
+    hash_remaining, open_and_read_manifest, BundleInspectReport, BundleOciReport,
     BUNDLE_MEDIA_TYPE,
 };
 
@@ -106,8 +106,10 @@ pub(super) fn run_oci_manifest(ctx: &mut Ctx, args: &BundleOciManifestArgs) -> C
             ),
         ));
     }
-    drop(file);
-    let (bundle_sha, bundle_size) = sha256_file(&args.bundle)?;
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::Start(0))
+        .map_err(|e| CliError::io("could not rewind bundle", &e))?;
+    let (bundle_sha, bundle_size) = hash_remaining(&mut file)?;
     let blob_digest = format!("sha256:{bundle_sha}");
     let title = args
         .bundle

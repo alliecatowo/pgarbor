@@ -338,3 +338,25 @@ fn sequence_system_column_grant_not_in_has_any_column() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn large_object_privilege_as_of_statement_flag() {
+    let (_kv, env) = testing::bootstrapped().unwrap();
+    let cases = [
+        ("SELECT", true),
+        ("SELECT WITH GRANT OPTION", true),
+        ("UPDATE", false),
+        ("UPDATE WITH GRANT OPTION", false),
+        ("SELECT, UPDATE", false),
+    ];
+    for (priv_str, expected) in cases {
+        let mut seen = None;
+        let _ = has_large_object_privilege(&env, &[Datum::Oid(1234), t(priv_str)], false, |oid, as_of_statement| {
+            assert_eq!(oid, 1234);
+            seen = Some(as_of_statement);
+            Ok(Some((builtin::BOOTSTRAP_SUPERUSER, None)))
+        })
+        .unwrap();
+        assert_eq!(seen, Some(expected), "privilege string: {priv_str}");
+    }
+}

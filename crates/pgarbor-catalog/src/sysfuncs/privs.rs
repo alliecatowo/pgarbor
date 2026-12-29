@@ -31,10 +31,11 @@
 //! - `pg_has_role(user, role, priv)` with `priv` in `USAGE | MEMBER | SET` (+ `WITH ADMIN OPTION`):
 //!   USAGE = `has_privs_of_role`, MEMBER = `is_member_of_role`, SET = `can_set_role`, superuser true
 //!   for all; unknown word 22023 `unrecognized privilege type: "x"`.
-//! - `row_security_active(table)` -> whether policies apply to the current user (relrowsecurity without policies
-//!   does not hide rows from owners; return `rowsecurity && !owner/bypass` = false in v1).
+//! - `row_security_active(table)` -> delegates to `crate::row_security::enabled` to check whether
+//!   policies apply to the table for the current user (`false` for an unknown OID, 42P01 for an
+//!   unknown name).
 //! - `has_foreign_data_wrapper_privilege` and `has_server_privilege` read the object's ACL;
-//!   `has_largeobject_privilege` checks owner/ACL via `privs_ops::has_large_object_privilege`
+//!   `has_largeobject_privilege` checks owner/ACL via `privs::has_large_object_privilege`
 //!   using the executor's `find` lookup closure (returning NULL when the OID is unknown, or `true`
 //!   for an existing object when `lo_compat_privileges` is set);
 //!   `has_parameter_privilege(name, priv)` reads `pg_parameter_acl`.
