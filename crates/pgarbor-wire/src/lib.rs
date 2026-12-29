@@ -74,6 +74,7 @@ pub mod notify_out;
 pub mod options_parse;
 pub mod param_report;
 pub mod pgoutput;
+pub mod pool;
 pub mod registry;
 pub mod repl_proto;
 pub mod result_encode;
