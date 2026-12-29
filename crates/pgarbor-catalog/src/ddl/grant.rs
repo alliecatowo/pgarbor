@@ -13,8 +13,7 @@
 //!    `TRIGGER`, `MAINTAIN`, `EXECUTE`, `USAGE`, `CREATE`, `TEMP`, `CONNECT`, `SET`,
 //!    `ALTER SYSTEM`). `ALL` expands per kind.
 //! 2. sequences accept table-style `GRANT SELECT ON TABLE seq` (privilege set restricted to
-//!    `ALL_SEQUENCE`: PG treats USAGE/SELECT/UPDATE; others -> 0LP01 `invalid privilege type INSERT for
-//!    sequence`).
+//!    `ALL_SEQUENCE`: PG treats USAGE/SELECT/UPDATE; others -> 0LP01 `invalid privilege type INSERT for sequence`).
 //! 3. the ACL change is computed by `acl::grant_privileges`/`revoke_privileges` with
 //!    `AclRequest{caller = current_user, grantor = spec.grantor, ...}`; its WARNINGs go to the
 //!    outcome notices; the new ACL is stored in the object (`Relation::acl`, `Sequence::acl`,
@@ -31,14 +30,11 @@
 //! `GRANT role TO role` is `role::grant_role`.
 //!
 //! Implementation notes (this file):
-//! - All targets are resolved BEFORE the first write, so a failing target leaves nothing behind
-//!   (the caller rolls the statement back anyway).
-//! - The catalog snapshot is taken once per statement; grants never change roles or memberships,
-//!   so the role graph used inside `acl` stays valid for the whole statement.
+//! - All targets are resolved BEFORE the first write, so a failing target leaves nothing behind (the caller rolls the statement back anyway).
+//! - The catalog snapshot is taken once per statement; grants never change roles or memberships, so the role graph used inside `acl` stays valid for the whole statement.
 //! - Relation names in messages are bare (PG `aclcheck_error` uses `relname`), as are column names.
-//! - A relation-level REVOKE that carries table privileges also revokes the matching column
-//!   privileges of every column that has a column ACL (PG implicit column revoke). The warnings of
-//!   that implicit step are not emitted (PG's implicit step is silent for users).
+//! - A relation-level REVOKE that carries table privileges also revokes the matching column privileges of every column that has a column ACL (PG implicit column revoke).
+//!   The warnings of that implicit step are not emitted (PG's implicit step is silent for users).
 use crate::large_object;
 use super::spec::*;
 use crate::acl::{self, AclChange, AclObject, AclRequest};

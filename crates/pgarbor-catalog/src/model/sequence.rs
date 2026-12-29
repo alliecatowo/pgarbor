@@ -46,7 +46,7 @@ pub struct Sequence {
     #[serde(default)]
     pub acl: Option<Acl>,
     /// Per-column ACLs (`attnum` -> ACL) for sequence columns
-    /// (`last_value` = 1, `log_cnt` = 2, `is_called` = 3).
+    /// (`last_value` = 1, `log_cnt` = 2, `is_called` = 3) and system columns (`-6..=-1`).
     #[serde(default)]
     pub column_acls: BTreeMap<i16, Acl>,
 }
