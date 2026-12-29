@@ -55,7 +55,7 @@
       "crates/pgarbor-catalog/src/ddl/schema.rs": 1065,
       "crates/pgarbor-catalog/src/ddl/sequence.rs": 820,
       "crates/pgarbor-catalog/src/ddl/spec.rs": 969,
-      "crates/pgarbor-catalog/src/ddl/subscription.rs": 880,
+      "crates/pgarbor-catalog/src/ddl/subscription.rs": 879,
       "crates/pgarbor-catalog/src/ddl/table.rs": 869,
       "crates/pgarbor-catalog/src/ddl/text_search.rs": 1101,
       "crates/pgarbor-catalog/src/ddl/typedef.rs": 1620,

@@ -710,7 +710,6 @@ impl CatalogTxn<'_> {
             }
             AlterSubscription::Connection(conninfo) => {
                 let (_, password) = check_conninfo(conninfo)?;
-                check_proxy_conninfo(conninfo)?;
                 require_password(sub.password_required && !self.is_superuser(sub.owner)?, password)?;
                 sub.conninfo = conninfo.clone();
             }

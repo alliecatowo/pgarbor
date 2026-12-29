@@ -688,8 +688,9 @@ mod tests {
             t.store_subscription(plan.sub.clone(), false, false).unwrap_err();
             t.store_subscription(plan.sub, true, false)?;
             assert_eq!(t.store_subscription(dup, true, false).unwrap_err().sqlstate, SqlState::DUPLICATE_OBJECT);
-            let bad = pgarbor_catalog::ddl::ext_spec::AlterSubscription::Connection("dbname=x sslkeylogfile=./log".into());
-            assert_eq!(t.prepare_alter_subscription("sub_a", &bad).err().expect("proxy denied").sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
+            // PG 18.7 `ALTER_SUBSCRIPTION_CONNECTION` runs `walrcv_check_conninfo` (proxy check runs on connect/DROP).
+            let unsafe_opt = pgarbor_catalog::ddl::ext_spec::AlterSubscription::Connection("dbname=x sslkeylogfile=./log".into());
+            t.prepare_alter_subscription("sub_a", &unsafe_opt)?;
             Ok(())
         })
         .unwrap();
