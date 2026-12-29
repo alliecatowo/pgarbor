@@ -340,7 +340,7 @@ mod tests {
                 namespace: PUBLIC_NAMESPACE,
                 name: "ft_div0".to_string(),
                 owner: 10,
-                kind: RelKind::Table,
+                kind: RelKind::ForeignTable,
                 persistence: Persistence::Permanent,
                 columns: vec![a],
                 constraints: Vec::new(),
