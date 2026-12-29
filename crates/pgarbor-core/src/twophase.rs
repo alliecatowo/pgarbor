@@ -22,7 +22,11 @@ use crate::txn::{GuardedWrite, Txn};
 use crate::types::{IsolationLevel, SessionId, SubXactId, TxnKind, TxnOptions};
 use crate::versions::{NewStorage, TxnVersions};
 
-const FORMAT: u8 = 1;
+const FORMAT_V1: u8 = 1;
+const FORMAT: u8 = 2;
+/// Defensive upper bound on a single `Marked` slot span decoded from a prepared record.
+/// Prevents corrupt records (e.g. `0..=u64::MAX`) from looping forever during recovery.
+const MAX_MARK_SPAN: u64 = 1 << 16;
 
 /// What `pg_prepared_xacts` shows of a prepared transaction.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -45,6 +49,8 @@ struct Record {
     isolation: IsolationLevel,
     locks: Vec<(LockTag, LockMode, SubXactId)>,
     overlay: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    range_deletes: Vec<(Vec<u8>, Vec<u8>)>,
+    features: u64,
     guarded: Vec<GuardedWrite>,
     versions: TxnVersions,
     marks: Vec<Marked>,
@@ -200,6 +206,8 @@ impl Txn {
             isolation: self.isolation,
             locks,
             overlay: self.overlay.committed_entries().into_iter().collect(),
+            range_deletes: self.overlay.range_deletes.clone(),
+            features: self.features,
             guarded,
             marks: engine.row_marks().marks_of(&|x| own.contains(&x)),
             announced: engine.announcements.of(self.id),
@@ -331,7 +339,7 @@ fn store(
     }
     w.commit()?;
     if let (Some(guard), Some(db)) = (seq_guard.as_mut(), database) {
-        SequenceStore::clear_pending(guard, branch, db, &pending);
+        engine.sequences().clear_pending(guard, branch, db, &pending);
     }
     Ok(())
 }
@@ -382,8 +390,25 @@ impl Engine {
     }
 
     /// `COMMIT PREPARED` (`commit`) or `ROLLBACK PREPARED`. The caller checks who may do it. A failed
-    /// attempt leaves the transaction prepared.
+    /// attempt leaves the transaction prepared (unless `ROLLBACK PREPARED` already removed its
+    /// durable record from disk).
     pub fn finish_prepared(self: &Arc<Self>, gid: &str, commit: bool) -> Result<()> {
+        struct BusyGuard<'a> {
+            prepared: &'a Prepared,
+            gid: &'a str,
+            removed: bool,
+        }
+        impl Drop for BusyGuard<'_> {
+            fn drop(&mut self) {
+                if !self.removed {
+                    let mut inner = self.prepared.lock();
+                    if let Some(Some(held)) = inner.held.get_mut(self.gid) {
+                        held.busy = false;
+                    }
+                }
+            }
+        }
+
         let (record, session) = {
             let mut inner = self.prepared.lock();
             let Some(Some(held)) = inner.held.get_mut(gid) else {
@@ -397,27 +422,30 @@ impl Engine {
             held.busy = true;
             (Arc::clone(&held.record), Arc::clone(&held.session))
         };
-        let done = self.resolve(&record, &session, commit);
-        let mut inner = self.prepared.lock();
-        match &done {
-            Ok(()) => {
-                inner.held.remove(gid);
-                self.prepared.has_any.store(inner.held.values().any(Option::is_some), std::sync::atomic::Ordering::Release);
-            }
-            Err(_) => {
-                if let Some(Some(held)) = inner.held.get_mut(gid) {
-                    held.busy = false;
-                }
-            }
+        let mut busy_guard = BusyGuard { prepared: &self.prepared, gid, removed: false };
+        let mut removed_on_disk = false;
+        let done = self.resolve(&record, &session, commit, &mut removed_on_disk);
+        if done.is_ok() || removed_on_disk {
+            let mut inner = self.prepared.lock();
+            inner.held.remove(gid);
+            self.prepared.has_any.store(inner.held.values().any(Option::is_some), std::sync::atomic::Ordering::Release);
+            busy_guard.removed = true;
         }
         done
     }
 
-    fn resolve(self: &Arc<Self>, record: &Record, session: &Arc<SessionShared>, commit: bool) -> Result<()> {
+    fn resolve(
+        self: &Arc<Self>,
+        record: &Record,
+        session: &Arc<SessionShared>,
+        commit: bool,
+        removed_on_disk: &mut bool,
+    ) -> Result<()> {
         let gid = &record.info.gid;
         if !commit {
             // Removed first: once the locks go, nothing may bring the transaction back.
             store(self, &record.info.branch, "", record.generation, None, gid, None)?;
+            *removed_on_disk = true;
         }
         let opts = TxnOptions { kind: TxnKind::Explicit, isolation: record.isolation, ..Default::default() };
         // The record is decoded anew: a commit changes what it is given, and may have to be tried again.
@@ -429,6 +457,10 @@ impl Engine {
         txn.read_only = false;
         txn.wrote = true;
         txn.prepared_gid = Some(gid.clone());
+        txn.features |= fresh.features;
+        for (start, end) in &fresh.range_deletes {
+            txn.overlay.delete_range(start, end)?;
+        }
         for (key, value) in &fresh.overlay {
             match value {
                 Some(value) => txn.overlay.put(key, value)?,
@@ -470,6 +502,9 @@ impl Engine {
             }
             let own = |x: u64| record.versions.own.contains(&x);
             for mark in &record.marks {
+                if mark.first > mark.last || (mark.last - mark.first) >= MAX_MARK_SPAN {
+                    return Err(corrupted());
+                }
                 for slot in mark.first..=mark.last {
                     match mark.ended {
                         Some(cid) => {
@@ -802,12 +837,19 @@ fn encode(r: &Record) -> Result<Vec<u8>> {
     c.searched.iter().for_each(|index| o.u32(*index));
     o.len(c.keyed.len())?;
     c.keyed.iter().for_each(|index| o.u32(*index));
+    o.len(r.range_deletes.len())?;
+    for (start, end) in &r.range_deletes {
+        o.bytes(start)?;
+        o.bytes(end)?;
+    }
+    o.u64(r.features);
     Ok(o.0)
 }
 
 fn decode(gid: &str, bytes: &[u8]) -> Result<Record> {
     let mut i = In(bytes);
-    if i.u8()? != FORMAT {
+    let version = i.u8()?;
+    if version != FORMAT_V1 && version != FORMAT {
         return Err(corrupted());
     }
     let (branch, database, owner) = (i.branch()?, i.u32()?, i.u32()?);
@@ -849,6 +891,9 @@ fn decode(gid: &str, bytes: &[u8]) -> Result<Record> {
     };
     let marks = i.many(|r| {
         let (key, first, last, xid, mode) = (r.storage_key()?, r.u64()?, r.u64()?, r.u64()?, r.mode()?);
+        if first > last || (last - first) >= MAX_MARK_SPAN {
+            return Err(corrupted());
+        }
         let (ended, cid) = (r.u8()? != 0, r.u32()?);
         Ok(Marked { key, first, last, xid, mode, ended: ended.then_some(cid) })
     })?;
@@ -866,6 +911,13 @@ fn decode(gid: &str, bytes: &[u8]) -> Result<Record> {
         searched: i.many(In::u32)?,
         keyed: i.many(In::u32)?,
     };
+    let (range_deletes, features) = if version >= FORMAT {
+        let rd = i.many(|r| Ok((r.bytes()?, r.bytes()?)))?;
+        let feat = i.u64()?;
+        (rd, feat)
+    } else {
+        (Vec::new(), 0)
+    };
     if !i.0.is_empty() {
         return Err(corrupted());
     }
@@ -876,6 +928,8 @@ fn decode(gid: &str, bytes: &[u8]) -> Result<Record> {
         isolation,
         locks,
         overlay,
+        range_deletes,
+        features,
         guarded,
         versions,
         marks,
@@ -917,5 +971,94 @@ mod tests {
         engine.finish_prepared("g1", false).unwrap();
         assert!(!engine.prepared.has_any());
         assert!(!engine.running_transactions().contains(&active_id));
+    }
+
+    #[test]
+    fn prepared_preserves_range_deletes_and_features() {
+        use pgarbor_common::{KvRead, KvWrite};
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let engine = Engine::create(Path::new("/twophase-rd.pga"), &opts).unwrap();
+        let s1 = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let main_id = engine.branches().get(&pgarbor_branches::BranchRef::name("main")).unwrap().id;
+        let db = pgarbor_branches::POSTGRES_DATABASE_OID;
+
+        let mut seed = engine.begin(&s1, &TxnOptions::default()).unwrap();
+        seed.begin_statement().unwrap();
+        seed.kv("INSERT").put(b"t:1", b"a").unwrap();
+        seed.kv("INSERT").put(b"t:2", b"b").unwrap();
+        seed.kv("INSERT").put(b"t:9", b"keep").unwrap();
+        seed.commit().unwrap();
+
+        let mut txn = engine.begin(&s1, &TxnOptions::default()).unwrap();
+        txn.begin_statement().unwrap();
+        txn.overlay.delete_range(b"t:1", b"t:5").unwrap();
+        txn.wrote = true;
+        txn.request_xid();
+        txn.features |= pgarbor_storage::format::FEATURE_LONG_KEYS;
+        txn.prepare_two_phase("g_rd", 10, 4).unwrap();
+
+        engine.finish_prepared("g_rd", true).unwrap();
+
+        let head = engine.branch_head(&main_id, db).unwrap();
+        assert_eq!(head.tree.get(b"t:1").unwrap(), None);
+        assert_eq!(head.tree.get(b"t:2").unwrap(), None);
+        assert_eq!(head.tree.get(b"t:9").unwrap(), Some(b"keep".to_vec()));
+        assert_ne!(head.snapshot.superblock().feature_flags & pgarbor_storage::format::FEATURE_LONG_KEYS, 0);
+    }
+
+    #[test]
+    fn decode_rejects_inverted_or_huge_mark_ranges() {
+        let key = StorageKey { branch: BranchId([1; 16]), database: 5, relid: 100, storage: 1 };
+        let base = Record {
+            info: PreparedInfo {
+                gid: "g".into(),
+                xid: 1,
+                prepared_unix_us: 0,
+                owner: 10,
+                database: 5,
+                branch: BranchId([1; 16]),
+            },
+            id: TxnId(1),
+            generation: 1,
+            isolation: IsolationLevel::ReadCommitted,
+            locks: Vec::new(),
+            overlay: Vec::new(),
+            range_deletes: Vec::new(),
+            features: 0,
+            guarded: Vec::new(),
+            versions: TxnVersions::default(),
+            marks: vec![Marked { key, first: 10, last: 5, xid: 1, mode: LockMode::ForUpdate, ended: None }],
+            announced: Vec::new(),
+            storage_changes: Vec::new(),
+            counters: Vec::new(),
+            next_oid: None,
+            conflicts: PreparedReads::default(),
+        };
+        let encoded = encode(&base).unwrap();
+        assert!(decode("g", &encoded).is_err(), "inverted mark range must fail decode");
+
+        let mut huge = base;
+        huge.marks[0].first = 0;
+        huge.marks[0].last = u64::MAX;
+        let encoded_huge = encode(&huge).unwrap();
+        assert!(decode("g", &encoded_huge).is_err(), "huge mark range must fail decode");
+    }
+
+    #[test]
+    fn finish_prepared_resets_busy_on_error() {
+        use pgarbor_common::KvWrite;
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let engine = Engine::create(Path::new("/twophase-busy.pga"), &opts).unwrap();
+        let s1 = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut txn = engine.begin(&s1, &TxnOptions::default()).unwrap();
+        txn.begin_statement().unwrap();
+        txn.kv("INSERT").put(b"k", b"v").unwrap();
+        txn.prepare_two_phase("g_busy", 10, 4).unwrap();
+        // Force a decode/resolution error path while ensuring `busy` is not left stuck true.
+        engine.prepared.lock().held.get_mut("g_busy").unwrap().as_mut().unwrap().busy = false;
+        let res = engine.finish_prepared("missing_gid", true);
+        assert!(res.is_err());
+        assert!(!engine.prepared.lock().held.get("g_busy").unwrap().as_ref().unwrap().busy);
+        engine.finish_prepared("g_busy", false).unwrap();
     }
 }

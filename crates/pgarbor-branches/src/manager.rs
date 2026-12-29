@@ -35,7 +35,6 @@ pub const DEFAULT_BRANCH_NAME: &str = "main";
 
 const META_DX_PREFIX: &str = "dx:";
 const META_BRANCH_PORTS: &str = "branch_ports";
-const META_HIST_PREFIX: &str = "hist:";
 
 /// One recorded point in a branch's history (`pgarbor history <branch>` and `--at`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,20 +320,85 @@ impl BranchManager {
         dir.put(&keys::meta_key(META_BRANCH_PORTS), &bytes)
     }
 
-    fn load_history_kv(dir: &dyn KvRead, id: &BranchId) -> Result<Vec<HistoryPoint>> {
-        let key = keys::meta_key(&format!("{META_HIST_PREFIX}{}", id.to_hyphenated()));
-        match dir.get(&key)? {
-            Some(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| error::directory_corrupt(format!("bad branch history index: {e}"))),
-            None => Ok(Vec::new()),
+    fn history_points_kv(dir: &dyn KvRead, rec: &BranchRecord) -> Result<Vec<HistoryPoint>> {
+        let entries = directory::list_history(dir, &rec.id)?;
+        let mut points: Vec<HistoryPoint> = entries
+            .into_iter()
+            .map(|e| HistoryPoint {
+                commit_seq: e.commit_seq,
+                lsn: history::commit_seq_to_lsn(e.commit_seq),
+                time_unix_us: i64::try_from(e.time_us).unwrap_or(i64::MAX),
+                data_root: e.data_root,
+                extra_databases: e.extra_databases.into_iter().map(|d| (d.db_oid, d.root)).collect(),
+                kind: "commit".to_string(),
+            })
+            .collect();
+        let mut seen: BTreeSet<u64> = points.iter().map(|p| p.commit_seq.0).collect();
+
+        if let Some(fork) = rec.known_fork() {
+            if let ForkBase::Retained { root, databases } = fork.base {
+                if seen.insert(fork.seq.0) {
+                    points.push(HistoryPoint {
+                        commit_seq: fork.seq,
+                        lsn: history::commit_seq_to_lsn(fork.seq),
+                        time_unix_us: i64::try_from(fork.unix_ms).unwrap_or(i64::MAX).saturating_mul(1000),
+                        data_root: root,
+                        extra_databases: databases.into_iter().map(|d| (d.db_oid, d.root)).collect(),
+                        kind: "fork_point".to_string(),
+                    });
+                }
+            }
         }
+        for s in &rec.snapshots {
+            if seen.insert(s.created_seq.0) {
+                points.push(HistoryPoint {
+                    commit_seq: s.created_seq,
+                    lsn: history::commit_seq_to_lsn(s.created_seq),
+                    time_unix_us: i64::try_from(s.created_unix_ms).unwrap_or(i64::MAX).saturating_mul(1000),
+                    data_root: s.root,
+                    extra_databases: Vec::new(),
+                    kind: format!("snapshot:{}", s.label),
+                });
+            }
+        }
+        if seen.insert(rec.head_seq.0) {
+            points.push(HistoryPoint {
+                commit_seq: rec.head_seq,
+                lsn: history::commit_seq_to_lsn(rec.head_seq),
+                time_unix_us: i64::try_from(rec.updated_unix_ms).unwrap_or(i64::MAX).saturating_mul(1000),
+                data_root: rec.data_root,
+                extra_databases: rec.extra_databases.iter().map(|d| (d.db_oid, d.root)).collect(),
+                kind: "head".to_string(),
+            });
+        }
+        points.sort_by_key(|p| (p.commit_seq.0, p.time_unix_us));
+        Ok(points)
     }
 
-    fn store_history_kv(dir: &mut dyn KvWrite, id: &BranchId, points: &[HistoryPoint]) -> Result<()> {
-        let key = keys::meta_key(&format!("{META_HIST_PREFIX}{}", id.to_hyphenated()));
-        let bytes = serde_json::to_vec(points)
-            .map_err(|e| PgError::internal(format!("cannot encode branch history index: {e}")))?;
-        dir.put(&key, &bytes)
+    fn resolve_at_kv(dir: &dyn KvRead, branch: &BranchRef, target: &AtTarget) -> Result<HistoryPoint> {
+        let rec = directory::resolve(dir, branch)?;
+        let points = Self::history_points_kv(dir, &rec)?;
+        let Some(oldest) = points.first() else {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("branch \"{branch}\" has no recorded history"),
+            ));
+        };
+        let chosen = match *target {
+            AtTarget::Lsn(lsn) => points.iter().rfind(|p| p.lsn <= lsn),
+            AtTarget::TimestampUnixMicros(us) => points.iter().rfind(|p| p.time_unix_us <= us),
+        };
+        match chosen {
+            Some(p) => Ok(p.clone()),
+            None => Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!(
+                    "requested point is outside the history window of branch \"{branch}\"; oldest recorded time is {} (LSN {})",
+                    AtTarget::format_timestamp_utc(oldest.time_unix_us),
+                    AtTarget::format_lsn(oldest.lsn)
+                ),
+            )),
+        }
     }
 
     fn is_protected_kv(dir: &dyn KvRead, id: &BranchId) -> Result<bool> {
@@ -700,98 +764,52 @@ impl BranchManager {
         .map(|(r, _)| r)
     }
 
-    /// Record an explicit history point for `branch` (kept in ascending `(commit_seq, time_unix_us)` order).
+    /// Record an explicit history point for `branch` in the canonical `H<branch_id><seq_BE>`
+    /// index so `BranchRootResolver` traces and remaps its `PageId` roots during compaction and
+    /// reclaim.
     pub fn record_history_point(&self, branch: &BranchRef, point: HistoryPoint) -> Result<()> {
         self.write(|dir, _| {
             let rec = directory::resolve(&*dir, branch)?;
-            let mut points = Self::load_history_kv(&*dir, &rec.id)?;
-            points.push(point);
-            points.sort_by_key(|p| (p.commit_seq.0, p.time_unix_us));
-            points.dedup_by_key(|p| p.commit_seq.0);
-            Self::store_history_kv(dir, &rec.id, &points)
+            let mut extra_databases: Vec<DatabaseRoot> = point
+                .extra_databases
+                .into_iter()
+                .map(|(db_oid, root)| DatabaseRoot { db_oid, root })
+                .collect();
+            extra_databases.sort_by_key(|d| d.db_oid);
+            extra_databases.dedup_by_key(|d| d.db_oid);
+            let entry = history::HistoryEntry {
+                branch: rec.id,
+                commit_seq: point.commit_seq,
+                time_us: u64::try_from(point.time_unix_us).unwrap_or(0),
+                data_root: point.data_root,
+                extra_databases,
+            };
+            directory::store_history_entry(dir, &entry)
         })
         .map(|_| ())
     }
 
-    /// List known history points for `branch`, oldest first. Combines any recorded `Mhist:`
+    /// List known history points for `branch`, oldest first. Combines canonical `H<branch_id>*`
     /// entries with the branch's retained fork point, named snapshots, and current head.
     pub fn history_points(&self, branch: &BranchRef) -> Result<Vec<HistoryPoint>> {
         let snap = self.snapshot();
         let dir = snap.directory();
         let rec = directory::resolve(&dir, branch)?;
-        let mut points = Self::load_history_kv(&dir, &rec.id)?;
-        let mut seen: BTreeSet<u64> = points.iter().map(|p| p.commit_seq.0).collect();
-
-        if let Some(fork) = rec.known_fork() {
-            if let ForkBase::Retained { root, databases } = fork.base {
-                if seen.insert(fork.seq.0) {
-                    points.push(HistoryPoint {
-                        commit_seq: fork.seq,
-                        lsn: fork.seq.0.saturating_mul(4096),
-                        time_unix_us: i64::try_from(fork.unix_ms).unwrap_or(i64::MAX).saturating_mul(1000),
-                        data_root: root,
-                        extra_databases: databases.into_iter().map(|d| (d.db_oid, d.root)).collect(),
-                        kind: "fork_point".to_string(),
-                    });
-                }
-            }
-        }
-        for s in &rec.snapshots {
-            if seen.insert(s.created_seq.0) {
-                points.push(HistoryPoint {
-                    commit_seq: s.created_seq,
-                    lsn: s.created_seq.0.saturating_mul(4096),
-                    time_unix_us: i64::try_from(s.created_unix_ms).unwrap_or(i64::MAX).saturating_mul(1000),
-                    data_root: s.root,
-                    extra_databases: Vec::new(),
-                    kind: format!("snapshot:{}", s.label),
-                });
-            }
-        }
-        if seen.insert(rec.head_seq.0) {
-            points.push(HistoryPoint {
-                commit_seq: rec.head_seq,
-                lsn: rec.head_seq.0.saturating_mul(4096),
-                time_unix_us: i64::try_from(rec.updated_unix_ms).unwrap_or(i64::MAX).saturating_mul(1000),
-                data_root: rec.data_root,
-                extra_databases: rec.extra_databases.iter().map(|d| (d.db_oid, d.root)).collect(),
-                kind: "head".to_string(),
-            });
-        }
-        points.sort_by_key(|p| (p.commit_seq.0, p.time_unix_us));
-        Ok(points)
+        Self::history_points_kv(&dir, &rec)
     }
 
     /// Resolve `--at <timestamp|LSN>` to the last recorded point at or before `target`.
     /// Outside the recorded window is an error naming the oldest point (never a nearest match).
     pub fn resolve_at(&self, branch: &BranchRef, target: &AtTarget) -> Result<HistoryPoint> {
-        let points = self.history_points(branch)?;
-        let Some(oldest) = points.first() else {
-            return Err(PgError::new(
-                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                format!("branch \"{branch}\" has no recorded history"),
-            ));
-        };
-        let chosen = match *target {
-            AtTarget::Lsn(lsn) => points.iter().rfind(|p| p.lsn <= lsn),
-            AtTarget::TimestampUnixMicros(us) => points.iter().rfind(|p| p.time_unix_us <= us),
-        };
-        match chosen {
-            Some(p) => Ok(p.clone()),
-            None => Err(PgError::new(
-                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                format!(
-                    "requested point is outside the history window of branch \"{branch}\"; oldest recorded time is {} (LSN {})",
-                    AtTarget::format_timestamp_utc(oldest.time_unix_us),
-                    AtTarget::format_lsn(oldest.lsn)
-                ),
-            )),
-        }
+        let snap = self.snapshot();
+        let dir = snap.directory();
+        Self::resolve_at_kv(&dir, branch, target)
     }
 
     /// Create a new branch from `from` at `target` (`--at <timestamp|LSN>`).
     /// Marks the new branch `from_past = true` and `open_to_roles` so non-superusers are refused
-    /// unless `--open-to-roles` was requested.
+    /// unless `--open-to-roles` was requested. Resolves `target` inside the writer transaction to
+    /// prevent TOCTOU races against concurrent trimming or compaction.
     pub fn create_at(
         &self,
         name: &str,
@@ -799,13 +817,13 @@ impl BranchManager {
         target: &AtTarget,
         open_to_roles: bool,
     ) -> Result<BranchRecord> {
-        let point = self.resolve_at(from, target)?;
         self.write(|dir, ctx| {
             name::validate_branch_name(name)?;
             if directory::lookup_name(&*dir, name)?.is_some() {
                 return Err(error::branch_exists(name));
             }
             let src = directory::resolve(&*dir, from)?;
+            let point = Self::resolve_at_kv(&*dir, from, target)?;
             let id = ops::new_branch_id();
             let mut rec = BranchRecord::new_active(
                 id,
@@ -844,7 +862,8 @@ impl BranchManager {
     }
 
     /// Reset `branch` to `target` (`--at <timestamp|LSN>`), preserving the old head as an active
-    /// undo branch named `undo_branch_name` in the same atomic commit.
+    /// undo branch named `undo_branch_name` in the same atomic commit. Resolves `target` inside
+    /// the writer transaction to prevent TOCTOU races against concurrent trimming or compaction.
     pub fn reset_at(
         &self,
         branch: &BranchRef,
@@ -852,7 +871,6 @@ impl BranchManager {
         undo_branch_name: &str,
         allow_protected: bool,
     ) -> Result<(ResetReport, BranchRecord)> {
-        let point = self.resolve_at(branch, target)?;
         self.write(|dir, ctx| {
             let mut rec = directory::resolve(&*dir, branch)?;
             if !allow_protected && Self::is_protected_kv(&*dir, &rec.id)? {
@@ -870,6 +888,7 @@ impl BranchManager {
             if directory::lookup_name(&*dir, undo_branch_name)?.is_some() {
                 return Err(error::branch_exists(undo_branch_name));
             }
+            let point = Self::resolve_at_kv(&*dir, branch, target)?;
             let generation = rec
                 .generation
                 .checked_add(1)
@@ -952,5 +971,115 @@ impl BranchManager {
 
     pub fn export(&self, branch: &BranchRef, dest: &Path, opts: &DetachOptions) -> Result<DetachReport> {
         export::export_branch(&self.container, branch, dest, opts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_storage::{MemVfs, Vfs};
+    use std::sync::Arc;
+
+    #[test]
+    fn canonical_history_survives_compact_and_cleans_on_delete_and_purge() {
+        let vfs: Arc<dyn Vfs> = Arc::new(MemVfs::new());
+        let c = Container::create_with(vfs, Path::new("/hist.pga"), &pgarbor_storage::CreateOptions::default()).unwrap();
+        let mgr = BranchManager::open(c).unwrap();
+        let main_ref = BranchRef::name("main");
+
+        // Commit tree root `r1` ("v1"), then commit a new head `r2` ("v2") in a separate WriteTxn
+        // so copy-on-write preserves `r1` intact.
+        let mut w1 = mgr.container().begin_write().unwrap();
+        let r1 = w1.put(PageId::NONE, b"k", b"v1").unwrap().root;
+        let dir1 = w1.directory_root();
+        let ctx1 = OpCtx { commit_seq: w1.commit_seq(), now_unix_ms: 1000 };
+        let (main_id, new_dir1) = {
+            let mut t = w1.tree(dir1);
+            let rec = directory::resolve(&t, &main_ref).unwrap();
+            ops::advance_head(&mut t, &ctx1, &rec.id, rec.generation, POSTGRES_DATABASE_OID, r1).unwrap();
+            (rec.id, t.root())
+        };
+        w1.set_directory_root(new_dir1);
+        let seq1 = w1.commit().unwrap();
+
+        let mut w2 = mgr.container().begin_write().unwrap();
+        let r2 = w2.put(r1, b"k", b"v2").unwrap().root;
+        let dir2 = w2.directory_root();
+        let ctx2 = OpCtx { commit_seq: w2.commit_seq(), now_unix_ms: 2000 };
+        let new_dir2 = {
+            let mut t = w2.tree(dir2);
+            let rec = directory::resolve(&t, &main_ref).unwrap();
+            ops::advance_head(&mut t, &ctx2, &rec.id, rec.generation, POSTGRES_DATABASE_OID, r2).unwrap();
+            t.root()
+        };
+        w2.set_directory_root(new_dir2);
+        w2.commit().unwrap();
+
+        // Record the older tree root via `record_history_point` — must use canonical `H` key.
+        mgr.record_history_point(
+            &main_ref,
+            HistoryPoint {
+                commit_seq: seq1,
+                lsn: history::commit_seq_to_lsn(seq1),
+                time_unix_us: 1_000_000,
+                data_root: r1,
+                extra_databases: Vec::new(),
+                kind: "commit".to_string(),
+            },
+        )
+        .unwrap();
+
+        // Confirm no legacy Mhist: key exists and canonical H key does.
+        let snap = mgr.snapshot();
+        let dir_snap = snap.directory();
+        assert!(dir_snap.get(&keys::meta_key(&format!("hist:{}", main_id.to_hyphenated()))).unwrap().is_none());
+        assert!(directory::load_history_entry(&dir_snap, &main_id, seq1).unwrap().is_some());
+        drop(dir_snap);
+        drop(snap);
+
+        // Compact must trace and remap the H entry's root so `create_at` reads "v1".
+        mgr.compact(&CompactOptions::default()).unwrap();
+        let past = mgr
+            .create_at("past", &main_ref, &AtTarget::TimestampUnixMicros(1_000_000), false)
+            .unwrap();
+        let snap = mgr.snapshot();
+        assert_eq!(snap.tree(past.data_root).unwrap().get(b"k").unwrap(), Some(b"v1".to_vec()));
+        drop(snap);
+
+        // Delete with !retain removes H entries for the branch.
+        let feat = mgr.create("feat", &CreateSource::Branch(main_ref.clone()), &CreateOptions::default()).unwrap();
+        mgr.record_history_point(
+            &BranchRef::Id(feat.id),
+            HistoryPoint {
+                commit_seq: CommitSeq(50),
+                lsn: history::commit_seq_to_lsn(CommitSeq(50)),
+                time_unix_us: 2_000_000,
+                data_root: PageId::NONE,
+                extra_databases: Vec::new(),
+                kind: "commit".to_string(),
+            },
+        )
+        .unwrap();
+        mgr.delete(&BranchRef::Id(feat.id), &DeleteOptions { retain: false, allow_default: false }).unwrap();
+        assert!(directory::list_history(&mgr.snapshot().directory(), &feat.id).unwrap().is_empty());
+
+        // Delete with retain keeps H entries, then purge_deleted removes them.
+        let feat2 = mgr.create("feat2", &CreateSource::Branch(main_ref), &CreateOptions::default()).unwrap();
+        mgr.record_history_point(
+            &BranchRef::Id(feat2.id),
+            HistoryPoint {
+                commit_seq: CommitSeq(60),
+                lsn: history::commit_seq_to_lsn(CommitSeq(60)),
+                time_unix_us: 3_000_000,
+                data_root: PageId::NONE,
+                extra_databases: Vec::new(),
+                kind: "commit".to_string(),
+            },
+        )
+        .unwrap();
+        mgr.delete(&BranchRef::Id(feat2.id), &DeleteOptions { retain: true, allow_default: false }).unwrap();
+        assert_eq!(directory::list_history(&mgr.snapshot().directory(), &feat2.id).unwrap().len(), 1);
+        mgr.purge_deleted(&PurgeFilter::Id(feat2.id)).unwrap();
+        assert!(directory::list_history(&mgr.snapshot().directory(), &feat2.id).unwrap().is_empty());
     }
 }

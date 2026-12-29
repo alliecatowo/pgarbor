@@ -334,6 +334,23 @@ pub fn delete_history_entry(
     dir.delete(&crate::history::history_key(branch, commit_seq))
 }
 
+/// Remove every canonical `H<branch_id>*` history entry for `branch`; returns the count removed.
+pub fn delete_branch_history(dir: &mut dyn KvWrite, branch: &BranchId) -> Result<u64> {
+    let prefix = crate::history::history_branch_prefix(branch);
+    let mut keys_to_delete = Vec::new();
+    for item in dir.scan_prefix(&prefix)? {
+        let (key, _) = item?;
+        keys_to_delete.push(key);
+    }
+    let mut removed = 0u64;
+    for key in &keys_to_delete {
+        if dir.delete(key)? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// List all retained history entries for `branch` in ascending `commit_seq` order.
 pub fn list_history(dir: &dyn KvRead, branch: &BranchId) -> Result<Vec<crate::history::HistoryEntry>> {
     let prefix = crate::history::history_branch_prefix(branch);

@@ -265,15 +265,22 @@ impl SequenceStore {
     /// Clear pending ceilings after the storage commit that persisted them succeeded.
     /// Caller must hold the same `entries` guard taken before `pending_for`.
     pub(crate) fn clear_pending(
+        &self,
         entries: &mut SeqEntries,
         branch: &BranchId,
         database: Oid,
         flushed: &[(RelId, SequenceState)],
     ) {
+        let mut cleared = false;
         for &(relid, _) in flushed {
-            if let Some(e) = entries.get_mut(&SeqCacheKey { branch: *branch, database, relid }) {
-                e.pending_persist = None;
+            if let Some(e) = entries.get_mut(&SeqCacheKey { branch: *branch, database, relid })
+                && e.pending_persist.take().is_some()
+            {
+                cleared = true;
             }
+        }
+        if cleared {
+            self.refresh_has_any_pending(entries);
         }
     }
 
@@ -537,8 +544,8 @@ fn advance(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i64> 
     }
 
     let ckey = SeqCacheKey { branch: txn.branch, database: txn.database, relid };
-    // Session CACHE range first: no shared sequence state involved.
-    {
+    // Session CACHE range first: no shared sequence state involved unless a pending ceiling exists.
+    let cached_hit = {
         let mut guard = lock_session(txn);
         let s = &mut *guard;
         if s.cached_at.get(&skey).is_some_and(|at| *at != txn.engine.sequences().revocation(&ckey)) {
@@ -548,8 +555,25 @@ fn advance(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i64> 
         if let Some(v) = popped {
             s.last.insert(skey, v);
             s.lastval = Some(skey);
-            return Ok(v);
         }
+        popped
+    };
+    if let Some(v) = cached_hit {
+        // If this cached value is still backed by a `pending_persist` ceiling (e.g. the previous
+        // transaction that populated `cached` rolled back), mark `pending_txn` on this transaction
+        // so committing it persists the ceiling before returning.
+        if txn.engine.sequences().has_any_pending() {
+            let has_pending = txn
+                .engine
+                .sequences()
+                .lock_entries()
+                .get(&ckey)
+                .is_some_and(|e| e.pending_persist.is_some());
+            if has_pending {
+                lock_session(txn).pending_txn = Some(txn.id);
+            }
+        }
+        return Ok(v);
     }
 
     // Sequence created or restarted by this very transaction: its state lives in the overlay.
@@ -617,7 +641,7 @@ pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, 
         }
         let pending = SequenceStore::pending_for(&entries, &ckey.branch, ckey.database, &[relid]);
         mini_commit(&engine, &ckey.branch, txn.generation, ckey.database, (relid, new_state), &pending)?;
-        SequenceStore::clear_pending(&mut entries, &ckey.branch, ckey.database, &pending);
+        engine.sequences().clear_pending(&mut entries, &ckey.branch, ckey.database, &pending);
         entries.insert(ckey, SeqEntry { state: new_state, pending_persist: None });
         engine.sequences().refresh_has_any_pending(&entries);
     }
