@@ -219,12 +219,39 @@ fn parse_ascii_u64(s: &str) -> Option<u64> {
     }
     let mut val = 0u64;
     for &b in bytes {
-        if !b.is_ascii_digit() {
+        let digit = b.wrapping_sub(b'0');
+        if digit > 9 {
             return None;
         }
-        val = val * 10 + u64::from(b - b'0');
+        val = val * 10 + u64::from(digit);
     }
     Some(val)
+}
+
+#[inline]
+fn try_bind_fast_int4_text_row(row: &[Expr]) -> Option<Vec<BoundExpr>> {
+    let [Expr::Value(v0), Expr::Value(v1)] = row else {
+        return None;
+    };
+    let c0 = match &v0.value {
+        Value::Number(s, false) => {
+            let val = parse_ascii_u64(s)?;
+            if val > i32::MAX as u64 {
+                return None;
+            }
+            BoundExpr::constant(Datum::Int4(val as i32), TypeId::INT4)
+        }
+        Value::Null => BoundExpr::null(TypeId::INT4),
+        _ => return None,
+    };
+    let c1 = match &v1.value {
+        Value::SingleQuotedString(s) if !s.as_bytes().contains(&0) => {
+            BoundExpr::constant(Datum::Text(s.clone()), TypeId::TEXT)
+        }
+        Value::Null => BoundExpr::null(TypeId::TEXT),
+        _ => return None,
+    };
+    Some(vec![c0, c1])
 }
 
 fn try_bind_fast_insert_row(row: &[Expr], targets: &[InsertTargetCol], kinds: &[FastColKind]) -> Option<Vec<BoundExpr>> {
@@ -343,12 +370,26 @@ fn bind_insert_source(b: &mut Binder, values: &Values, targets: &[InsertTargetCo
     };
     let mut rows: Vec<Vec<BoundExpr>> = Vec::with_capacity(values.rows.len());
     if let Some(kinds) = &fast_kinds {
-        for row in &values.rows {
-            if let Some(out) = try_bind_fast_insert_row(&row.content, targets, kinds) {
-                rows.push(out);
-                continue;
+        if kinds.as_slice() == [FastColKind::Int4, FastColKind::Text] {
+            for row in &values.rows {
+                if let Some(out) = try_bind_fast_int4_text_row(&row.content) {
+                    rows.push(out);
+                    continue;
+                }
+                if let Some(out) = try_bind_fast_insert_row(&row.content, targets, kinds) {
+                    rows.push(out);
+                    continue;
+                }
+                rows.push(bind_insert_row_slow(b, &row.content, targets, ctx)?);
             }
-            rows.push(bind_insert_row_slow(b, &row.content, targets, ctx)?);
+        } else {
+            for row in &values.rows {
+                if let Some(out) = try_bind_fast_insert_row(&row.content, targets, kinds) {
+                    rows.push(out);
+                    continue;
+                }
+                rows.push(bind_insert_row_slow(b, &row.content, targets, ctx)?);
+            }
         }
     } else {
         for row in &values.rows {
@@ -587,5 +628,34 @@ mod tests {
         // Passing FastColKind::Slow directly must return None.
         let ok_row = values_of("values (1)");
         assert!(try_bind_fast_insert_row(&ok_row.rows[0].content, &ind, &[FastColKind::Slow]).is_none());
+    }
+
+    #[test]
+    fn fast_int4_text_row_matches_generic_fast_and_falls_back() {
+        let targets = int_text_targets();
+        let kinds = [FastColKind::Int4, FastColKind::Text];
+        for sql in [
+            "values (0, '')",
+            "values (42, 'v42')",
+            "values (2147483647, 'max')",
+            "values (null, 'x')",
+            "values (7, null)",
+            "values (null, null)",
+        ] {
+            let v = values_of(sql);
+            let fast = try_bind_fast_int4_text_row(&v.rows[0].content).expect("fast int4/text");
+            let generic = try_bind_fast_insert_row(&v.rows[0].content, &targets, &kinds).expect("generic fast");
+            assert_eq!(fast, generic, "mismatch for {sql}");
+        }
+        for sql in [
+            "values (-1, 'neg')",
+            "values (2147483648, 'ovf')",
+            "values (1, default)",
+            "values (1)",
+            "values (1, 'a', 'b')",
+        ] {
+            let v = values_of(sql);
+            assert!(try_bind_fast_int4_text_row(&v.rows[0].content).is_none(), "expected fallback for {sql}");
+        }
     }
 }

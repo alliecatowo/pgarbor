@@ -304,6 +304,15 @@ pub enum Command {
     /// Candidates for shell completion scripts: branch names or `.pga` files (internal).
     #[command(name = "complete-values", hide = true, after_help = "Examples:\n  pgarbor complete-values branches --db app.pga\n  pgarbor complete-values files")]
     Complete(CompleteArgs),
+    /// Analyze, dry-run on an ephemeral branch, and diff SQL migrations.
+    #[command(subcommand, after_help = "Examples:\n  pgarbor migrate check migration.sql --db app.pga\n  pgarbor migrate check migration.sql --db app.pga --branch main --strict")]
+    Migrate(MigrateCommand),
+    /// Emit runnable PostgreSQL DDL for schema differences between branches or snapshots.
+    #[command(name = "diff-sql", after_help = "Examples:\n  pgarbor diff-sql feature/login --db app.pga\n  pgarbor diff-sql feature/login --against main --db app.pga\n  pgarbor diff-sql feature/login --snapshot before-migration --db app.pga")]
+    DiffSql(DiffSqlArgs),
+    /// Compare EXPLAIN plans for SQL statements across two branches.
+    #[command(name = "plan-diff", after_help = "Examples:\n  pgarbor plan-diff main feature/idx --sql 'SELECT 1' --db app.pga\n  pgarbor plan-diff main feature/idx --sql queries.sql --db app.pga --analyze")]
+    PlanDiff(PlanDiffArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -734,6 +743,64 @@ pub struct HistoryArgs {
     pub branch: String,
     #[command(flatten)]
     pub db: DbFlag,
+}
+
+/// Subcommands for `pgarbor migrate`.
+#[derive(Subcommand, Debug)]
+pub enum MigrateCommand {
+    /// Analyze a SQL migration for hazards, test it on an ephemeral branch, and diff the result.
+    #[command(after_help = "Examples:\n  pgarbor migrate check migration.sql --db app.pga\n  pgarbor migrate check migration.sql --db app.pga --branch main --strict")]
+    Check(MigrateCheckArgs),
+}
+
+/// Arguments for `pgarbor migrate check`.
+#[derive(Args, Debug)]
+pub struct MigrateCheckArgs {
+    /// SQL migration file to check (`-` reads stdin).
+    #[arg(value_name = "SQL_FILE")]
+    pub file: PathBuf,
+    #[command(flatten)]
+    pub db: DbFlag,
+    /// Source branch to fork the ephemeral scratch branch from (default: the database's default branch).
+    #[arg(short = 'b', long, value_name = "NAME")]
+    pub branch: Option<String>,
+    /// Exit non-zero if any `high` severity hazard is detected.
+    #[arg(long)]
+    pub strict: bool,
+}
+
+/// Arguments for `pgarbor diff-sql`.
+#[derive(Args, Debug)]
+pub struct DiffSqlArgs {
+    /// Branch whose schema changes to emit as SQL DDL.
+    pub branch: String,
+    /// Compare with the head of this branch instead of the fork point.
+    #[arg(long, value_name = "BASE", conflicts_with = "snapshot")]
+    pub against: Option<String>,
+    /// Compare with this named snapshot of the branch instead of the fork point.
+    #[arg(long, value_name = "LABEL")]
+    pub snapshot: Option<String>,
+    #[command(flatten)]
+    pub db: DbFlag,
+}
+
+/// Arguments for `pgarbor plan-diff`.
+#[derive(Args, Debug)]
+pub struct PlanDiffArgs {
+    /// First (baseline) branch.
+    #[arg(value_name = "BRANCH_A")]
+    pub branch_a: String,
+    /// Second (candidate) branch.
+    #[arg(value_name = "BRANCH_B")]
+    pub branch_b: String,
+    /// Inline SQL query string or path to a SQL file.
+    #[arg(long, value_name = "QUERY_OR_FILE")]
+    pub sql: String,
+    #[command(flatten)]
+    pub db: DbFlag,
+    /// Execute statements using EXPLAIN (ANALYZE, FORMAT TEXT) to compare actual runtimes.
+    #[arg(long)]
+    pub analyze: bool,
 }
 
 /// Arguments for `pgarbor run`.
