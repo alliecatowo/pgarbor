@@ -22,6 +22,7 @@ pub mod diff;
 pub mod exec;
 pub mod hints;
 pub mod link;
+pub mod merge;
 pub mod reset_compare;
 pub mod snapshot;
 pub mod tree;
@@ -41,6 +42,7 @@ fn served_next_step(mut error: CliError, cmd: &BranchCommand) -> CliError {
             | BranchCommand::Resolve(_)
             | BranchCommand::Reset(_)
             | BranchCommand::Compare(_)
+            | BranchCommand::Merge(_)
             | BranchCommand::Apply(_)
             | BranchCommand::ReleaseFork(_)
             | BranchCommand::Detach(_)
@@ -72,6 +74,7 @@ fn dispatch(ctx: &mut Ctx, cmd: &BranchCommand) -> CliResult<Exit> {
         BranchCommand::Reset(a) => reset_compare::reset(ctx, a),
         BranchCommand::Compare(a) => reset_compare::compare(ctx, a),
         BranchCommand::Diff(a) => diff::diff(ctx, a),
+        BranchCommand::Merge(a) => merge::run(ctx, a),
         BranchCommand::Apply(a) => apply::apply(ctx, a),
         BranchCommand::ReleaseFork(a) => reset_compare::release_fork(ctx, a),
         BranchCommand::Detach(a) => detach_export::detach(ctx, a),
