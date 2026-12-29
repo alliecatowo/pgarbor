@@ -1,5 +1,5 @@
-//! Subscriptions: PG `commands/subscriptioncmds.c`. A subscription is a catalog row here and nothing
-//! replicates, so whatever would have to reach the publisher is refused (`SQL-SUBSCRIPTION-CONNECT`).
+//! Subscriptions: PG `commands/subscriptioncmds.c`. Pure validation and catalog updates live here;
+//! publisher TCP connections run in `pgarbor-exec::sub_sync`.
 
 use super::ext_operator::def_string;
 use super::ext_spec::{AlterExt, AlterSubscription, DefItem};
@@ -472,41 +472,40 @@ fn check_proxy_conninfo(conninfo: &str) -> Result<Option<String>> {
     Ok(info.port)
 }
 
-/// A connection to the publisher: the checks that come before libpq connects. PGArbor cannot connect.
-fn connect_publisher(conninfo: &str) -> Result<()> {
-    check_proxy_conninfo(conninfo)?;
-    Err(unreachable_publisher())
+/// Validated plan for `CREATE SUBSCRIPTION`.
+pub struct CreateSubscriptionPlan { pub sub: Subscription, pub connect: bool, pub create_slot: bool, pub copy_data: bool }
+
+/// Validated plan for `ALTER SUBSCRIPTION`.
+pub enum AlterSubscriptionPlan { Store(Subscription), Refresh { sub: Subscription, copy_data: bool } }
+
+fn no_publisher_connection(name: &str) -> PgError {
+    PgError::new(SqlState::CONNECTION_FAILURE, format!("subscription \"{name}\" could not connect to the publisher: no executor connection available"))
+}
+
+fn alter_slot_unimplemented() -> PgError {
+    PgError::unimplemented("SQL-SUBSCRIPTION-ALTER-SLOT", "altering a subscription's replication slot on the publisher")
 }
 
 fn require_password(needed: bool, given: bool) -> Result<()> {
     if needed && !given {
-        return Err(PgError::new(SqlState(*b"2F003"), "password is required")
-            .with_detail("Non-superusers must provide a password in the connection string."));
+        return Err(PgError::new(SqlState(*b"2F003"), "password is required").with_detail("Non-superusers must provide a password in the connection string."));
     }
     Ok(())
 }
 
 fn superuser_only_password_setting() -> PgError {
-    PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "password_required=false is superuser-only").with_hint(
-        "Subscriptions with the password_required option set to false may only be created or modified by the superuser.",
-    )
+    PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "password_required=false is superuser-only")
+        .with_hint("Subscriptions with the password_required option set to false may only be created or modified by the superuser.")
 }
 
 /// `check_duplicates_in_publist`.
 fn check_publication_list(publications: &[String]) -> Result<()> {
     for (i, name) in publications.iter().enumerate() {
         if publications[..i].contains(name) {
-            return Err(PgError::new(
-                SqlState::DUPLICATE_OBJECT,
-                format!("publication name \"{name}\" used more than once"),
-            ));
+            return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!("publication name \"{name}\" used more than once")));
         }
     }
     Ok(())
-}
-
-fn unreachable_publisher() -> PgError {
-    PgError::unimplemented("SQL-SUBSCRIPTION-CONNECT", "connecting a subscription to its publisher")
 }
 
 fn does_not_exist(name: &str) -> PgError {
@@ -524,18 +523,13 @@ pub fn outside_block_only(
 ) -> Option<&'static str> {
     let sub = snap.subscriptions().into_iter().find(|s| s.database == database && s.name == name)?;
     let Some(change) = change else { return sub.slot_name.is_some().then_some("DROP SUBSCRIPTION") };
-    let refreshes = |defs: &[DefItem]| {
-        parse_options(defs, REFRESH_OPTIONS).is_ok_and(|o| o.refresh != Some(false)) && sub.enabled
-    };
+    let refreshes = |defs: &[DefItem]| parse_options(defs, REFRESH_OPTIONS).is_ok_and(|o| o.refresh != Some(false)) && sub.enabled;
     match change {
         AlterSubscription::Refresh { .. } => sub.enabled.then_some("ALTER SUBSCRIPTION ... REFRESH"),
-        AlterSubscription::Publications { options, .. } => {
-            refreshes(options).then_some("ALTER SUBSCRIPTION with refresh")
-        }
+        AlterSubscription::Publications { options, .. } => refreshes(options).then_some("ALTER SUBSCRIPTION with refresh"),
         AlterSubscription::Set(defs) => {
             let o = parse_options(defs, SET_OPTIONS).ok()?;
-            let free = !sub.enabled && sub.slot_name.is_some();
-            (o.failover.is_some() && free).then_some("ALTER SUBSCRIPTION ... SET (failover)")
+            (o.failover.is_some() && !sub.enabled && sub.slot_name.is_some()).then_some("ALTER SUBSCRIPTION ... SET (failover)")
         }
         _ => None,
     }
@@ -568,19 +562,11 @@ impl CatalogTxn<'_> {
         Ok(sub)
     }
 
-    /// CREATE SUBSCRIPTION (`CreateSubscription`).
-    pub fn create_subscription(
-        &mut self,
-        name: &str,
-        conninfo: &str,
-        publications: &[String],
-        defs: &[DefItem],
-    ) -> Result<()> {
+    /// CREATE SUBSCRIPTION (`CreateSubscription`), validated for executor-side connect.
+    pub fn prepare_create_subscription(&mut self, name: &str, conninfo: &str, publications: &[String], defs: &[DefItem]) -> Result<CreateSubscriptionPlan> {
         let o = create_options(defs)?;
         check_publication_list(publications)?;
-        let database = self.session_database()?;
-        let owner = self.current_user();
-        let superuser = self.current_is_superuser_ext()?;
+        let (database, owner, superuser) = (self.session_database()?, self.current_user(), self.current_is_superuser_ext()?);
         let snap = self.snapshot()?;
         let graph = RoleGraph::build(&snap, database)?;
         if !superuser && !graph.has_privs_of_role(owner, ROLE_CREATE_SUBSCRIPTION)? {
@@ -589,9 +575,7 @@ impl CatalogTxn<'_> {
         }
         check_database_create(&snap, &graph, database, owner)?;
         let password_required = o.password_required.unwrap_or(true);
-        if !password_required && !superuser {
-            return Err(superuser_only_password_setting());
-        }
+        if !password_required && !superuser { return Err(superuser_only_password_setting()); }
         if self.subscription_by_name(name)?.is_some() {
             return Err(PgError::new(SqlState::DUPLICATE_OBJECT, format!("subscription \"{name}\" already exists")));
         }
@@ -600,52 +584,48 @@ impl CatalogTxn<'_> {
         let connect = o.connect.unwrap_or(true);
         if connect {
             check_proxy_conninfo(conninfo)?;
-            // One port for each host; an empty one is the default.
-            let mut ports = port.iter().flat_map(|p| p.split(','));
-            if let Some(port) = ports.find(|p| !p.is_empty() && !p.parse::<u16>().is_ok_and(|n| n > 0)) {
-                let reason = match port.parse::<i32>() {
-                    Ok(_) => format!("invalid port number: \"{port}\""),
-                    Err(_) => format!("invalid integer value \"{port}\" for connection option \"port\""),
-                };
-                return Err(PgError::new(
-                    SqlState::CONNECTION_FAILURE,
-                    format!("subscription \"{name}\" could not connect to the publisher: {reason}"),
-                ));
+            if let Some(p) = port.iter().flat_map(|p| p.split(',')).find(|p| !p.is_empty() && !p.parse::<u16>().is_ok_and(|n| n > 0)) {
+                let reason = if p.parse::<i32>().is_ok() { format!("invalid port number: \"{p}\"") } else { format!("invalid integer value \"{p}\" for connection option \"port\"") };
+                return Err(PgError::new(SqlState::CONNECTION_FAILURE, format!("subscription \"{name}\" could not connect to the publisher: {reason}")));
             }
-            return Err(unreachable_publisher());
         }
-        let oid = self.new_oid()?;
         let sub = Subscription {
-            oid,
-            name: name.into(),
-            database,
-            owner,
-            enabled: false,
-            binary: o.binary.unwrap_or(false),
-            streaming: o.streaming.unwrap_or(b'p'),
-            two_phase: o.two_phase.unwrap_or(false),
-            disable_on_error: o.disable_on_error.unwrap_or(false),
-            password_required,
-            run_as_owner: o.run_as_owner.unwrap_or(false),
-            failover: o.failover.unwrap_or(false),
-            conninfo: conninfo.into(),
-            slot_name: o.slot_name.unwrap_or_else(|| Some(name.into())),
+            oid: self.new_oid()?, name: name.into(), database, owner,
+            enabled: connect && o.enabled.unwrap_or(true), binary: o.binary.unwrap_or(false),
+            streaming: o.streaming.unwrap_or(b'p'), two_phase: o.two_phase.unwrap_or(false),
+            disable_on_error: o.disable_on_error.unwrap_or(false), password_required,
+            run_as_owner: o.run_as_owner.unwrap_or(false), failover: o.failover.unwrap_or(false),
+            conninfo: conninfo.into(), slot_name: o.slot_name.unwrap_or_else(|| Some(name.into())),
             synchronous_commit: o.synchronous_commit.unwrap_or_else(|| "off".into()),
-            publications: publications.to_vec(),
-            origin: o.origin.unwrap_or_else(|| "any".into()),
-            skip_lsn: 0,
+            publications: publications.to_vec(), origin: o.origin.unwrap_or_else(|| "any".into()), skip_lsn: 0,
         };
+        Ok(CreateSubscriptionPlan { sub, connect, create_slot: connect && o.create_slot.unwrap_or(true), copy_data: connect && o.copy_data.unwrap_or(true) })
+    }
+
+    /// Persist a validated subscription row (and optionally emit the unconnected warning).
+    pub fn store_subscription(&mut self, sub: Subscription, warn_unconnected: bool) -> Result<()> {
         self.put_ext(ExtObject::Subscription(sub))?;
-        self.notice(
-            PgError::new(SqlState::WARNING, "subscription was created, but is not connected")
-                .with_hint("To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription.")
-                .with_severity(Severity::Warning),
-        );
+        if warn_unconnected {
+            self.notice(
+                PgError::new(SqlState::WARNING, "subscription was created, but is not connected")
+                    .with_hint("To initiate replication, you must manually create the replication slot, enable the subscription, and refresh the subscription.")
+                    .with_severity(Severity::Warning),
+            );
+        }
         Ok(())
     }
 
-    /// ALTER SUBSCRIPTION (`AlterSubscription`).
-    pub fn alter_subscription(&mut self, name: &str, change: &AlterSubscription) -> Result<()> {
+    /// CREATE SUBSCRIPTION (`CreateSubscription`).
+    pub fn create_subscription(&mut self, name: &str, conninfo: &str, publications: &[String], defs: &[DefItem]) -> Result<()> {
+        let plan = self.prepare_create_subscription(name, conninfo, publications, defs)?;
+        if plan.connect {
+            return Err(no_publisher_connection(name));
+        }
+        self.store_subscription(plan.sub, true)
+    }
+
+    /// ALTER SUBSCRIPTION (`AlterSubscription`), validated for executor-side refresh.
+    pub fn prepare_alter_subscription(&mut self, name: &str, change: &AlterSubscription) -> Result<AlterSubscriptionPlan> {
         let mut sub = self.owned_subscription(name)?;
         let superuser = self.current_is_superuser_ext()?;
         if let AlterSubscription::Object(action) = change {
@@ -668,7 +648,7 @@ impl CatalogTxn<'_> {
                 AlterExt::Owner(owner) => self.set_subscription_owner(&mut sub, *owner)?,
                 AlterExt::SetSchema(_) => return Err(PgError::internal("subscriptions have no schema")),
             }
-            return self.put_ext(ExtObject::Subscription(sub));
+            return Ok(AlterSubscriptionPlan::Store(sub));
         }
         if !sub.password_required && !superuser {
             return Err(superuser_only_password_setting());
@@ -707,10 +687,9 @@ impl CatalogTxn<'_> {
                         format!("cannot set option \"{option}\" for {why}"),
                     ));
                 }
-                // PG changes the slot on the publisher too (`walrcv_alter_slot`), so the change is refused before it
-                // is stored: a catalog that said `failover` while the publisher's slot did not would be wrong.
                 if o.two_phase.is_some() || o.failover.is_some() {
-                    return connect_publisher(&sub.conninfo);
+                    check_proxy_conninfo(&sub.conninfo)?;
+                    return Err(alter_slot_unimplemented());
                 }
                 sub.binary = o.binary.unwrap_or(sub.binary);
                 sub.streaming = o.streaming.unwrap_or(sub.streaming);
@@ -728,7 +707,6 @@ impl CatalogTxn<'_> {
                         "cannot enable subscription that does not have a slot name",
                     ));
                 }
-                // An enabled subscription only records the wish: no worker replicates.
                 sub.enabled = *enabled;
             }
             AlterSubscription::Connection(conninfo) => {
@@ -784,7 +762,7 @@ impl CatalogTxn<'_> {
                         )
                         .with_hint(format!("Use ALTER SUBSCRIPTION ... {form} WITH (refresh = false).").replace("... ...", "...")));
                     }
-                    return connect_publisher(&sub.conninfo);
+                    return Ok(AlterSubscriptionPlan::Refresh { sub, copy_data: o.copy_data.unwrap_or(true) });
                 }
             }
             AlterSubscription::Refresh { options } => {
@@ -794,8 +772,8 @@ impl CatalogTxn<'_> {
                         "ALTER SUBSCRIPTION ... REFRESH is not allowed for disabled subscriptions",
                     ));
                 }
-                parse_options(options, &["copy_data"])?;
-                return connect_publisher(&sub.conninfo);
+                let o = parse_options(options, &["copy_data"])?;
+                return Ok(AlterSubscriptionPlan::Refresh { sub, copy_data: o.copy_data.unwrap_or(true) });
             }
             AlterSubscription::Skip(defs) => {
                 let o = parse_options(defs, &["lsn"])?;
@@ -806,7 +784,15 @@ impl CatalogTxn<'_> {
             }
             AlterSubscription::Object(_) => {}
         }
-        self.put_ext(ExtObject::Subscription(sub))
+        Ok(AlterSubscriptionPlan::Store(sub))
+    }
+
+    /// ALTER SUBSCRIPTION (`AlterSubscription`).
+    pub fn alter_subscription(&mut self, name: &str, change: &AlterSubscription) -> Result<()> {
+        match self.prepare_alter_subscription(name, change)? {
+            AlterSubscriptionPlan::Store(sub) => self.put_ext(ExtObject::Subscription(sub)),
+            AlterSubscriptionPlan::Refresh { sub, .. } => Err(no_publisher_connection(&sub.name)),
+        }
     }
 
     /// `AlterSubscriptionOwner_internal`.
@@ -828,20 +814,30 @@ impl CatalogTxn<'_> {
         Ok(())
     }
 
-    /// DROP SUBSCRIPTION (`DropSubscription`). A slot would have to be dropped at the publisher.
-    pub fn drop_subscription(&mut self, name: &str, if_exists: bool) -> Result<()> {
+    /// Validate `DROP SUBSCRIPTION`; returns `None` when `IF EXISTS` skipped a missing object.
+    pub fn prepare_drop_subscription(&mut self, name: &str, if_exists: bool) -> Result<Option<Subscription>> {
         if self.subscription_by_name(name)?.is_none() {
             if if_exists {
                 self.notice(PgError::notice(format!("subscription \"{name}\" does not exist, skipping")));
-                return Ok(());
+                return Ok(None);
             }
             return Err(does_not_exist(name));
         }
-        let sub = self.owned_subscription(name)?;
+        self.owned_subscription(name).map(Some)
+    }
+
+    /// Remove a subscription row from the catalog.
+    pub fn remove_subscription(&mut self, oid: Oid) -> Result<()> {
+        self.drop_objects(&[ObjectAddress::new(ObjClass::Subscription, oid)], DropBehavior::Restrict)
+    }
+
+    /// DROP SUBSCRIPTION (`DropSubscription`).
+    pub fn drop_subscription(&mut self, name: &str, if_exists: bool) -> Result<()> {
+        let Some(sub) = self.prepare_drop_subscription(name, if_exists)? else { return Ok(()) };
         if sub.slot_name.is_some() {
-            return connect_publisher(&sub.conninfo);
+            return Err(no_publisher_connection(name));
         }
-        self.drop_objects(&[ObjectAddress::new(ObjClass::Subscription, sub.oid)], DropBehavior::Restrict)
+        self.remove_subscription(sub.oid)
     }
 }
 

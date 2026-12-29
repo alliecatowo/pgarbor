@@ -7,7 +7,7 @@ pub(crate) mod dblink;
 mod dblink_sql;
 mod file;
 pub mod postgres_fdw;
-mod pq;
+pub(crate) mod pq;
 mod program;
 
 
