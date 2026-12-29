@@ -1669,6 +1669,23 @@ mod tests {
                 drain(&mut fast_p, ex)?,
                 vec![vec![Datum::Int4(101)], vec![Datum::Int4(102)], vec![Datum::Int4(104)]]
             );
+
+            // Empty-left, empty-right, and both-empty edge cases for fast and general paths.
+            let sample = vec![int_row(Some(1), 10), int_row(Some(2), 20)];
+            for (l, r) in [
+                (Vec::new(), sample.clone()),
+                (sample, Vec::new()),
+                (Vec::new(), Vec::new()),
+            ] {
+                let mut f = custom_merge_op(
+                    JoinType::RightSemi, l.clone(), r.clone(), TypeId::INT4, TypeId::INT4, false, false, None, true, None,
+                );
+                let mut g = custom_merge_op(
+                    JoinType::RightSemi, l, r, TypeId::INT4, TypeId::INT4, false, false, None, false, None,
+                );
+                assert!(drain(&mut f, ex)?.is_empty());
+                assert!(drain(&mut g, ex)?.is_empty());
+            }
             Ok(())
         })
     }

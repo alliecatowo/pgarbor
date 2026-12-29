@@ -461,3 +461,36 @@ fn redact_wave50_exec_dyn_fns_and_cast_using_concat() {
     let dbl_ty = redact_sql_literals("EXECUTE 'INSERT INTO u(password) VALUES ($1)'::pg_catalog.pg_catalog.text USING 'not_cast';");
     assert!(dbl_ty.contains("'not_cast'"), "dbl_ty={dbl_ty}");
 }
+
+#[test]
+fn redact_wave51_sql_standard_cast_in_execute() {
+    // A-P2-4: preserve just_saw_exec_lit across SQL-standard CAST('...' AS <type>) before USING / || / ::
+    for (sql, leak) in [
+        ("EXECUTE CAST('INSERT INTO u(password) VALUES ($1)' AS text) USING 'cast_pw1';", "cast_pw1"),
+        ("EXECUTE CAST('INSERT INTO u(password) VALUES ($1)' AS text) || quote_literal('cast_pw2');", "cast_pw2"),
+        ("EXECUTE CAST('INSERT INTO u(password) VALUES ($1)' AS pg_catalog.text) USING 'cast_pw3';", "cast_pw3"),
+        (r#"EXECUTE CAST('INSERT INTO u(password) VALUES ($1)' AS "pg_catalog"."text") || quote_literal('cast_pw4');"#, "cast_pw4"),
+        ("EXECUTE CAST('INSERT INTO u(password) VALUES ($1)' AS varchar(100)) USING 'cast_pw5';", "cast_pw5"),
+        ("EXECUTE CAST('INSERT INTO u(password) VALUES ($1)' AS character varying) USING 'cast_pw6';", "cast_pw6"),
+        ("EXECUTE CAST('INSERT INTO u(password) VALUES ($1)' AS character varying(255)) USING 'cast_pw7';", "cast_pw7"),
+        ("EXECUTE CAST($$INSERT INTO u(password) VALUES ($1)$$ AS text) USING 'cast_pw8';", "cast_pw8"),
+        ("EXECUTE CAST(CAST('INSERT INTO u(password) VALUES ($1)' AS text) AS pg_catalog.text) USING 'cast_pw9';", "cast_pw9"),
+        ("EXECUTE CAST('INSERT INTO u(password) VALUES ($1)' AS text)::text USING 'cast_pw10';", "cast_pw10"),
+        ("EXECUTE (CAST('INSERT INTO u(password) VALUES ($1)' AS text)) USING 'cast_pw11';", "cast_pw11"),
+        ("EXECUTE CAST('SELECT ' AS text) || 'password = ' || quote_literal('cast_pw12');", "cast_pw12"),
+    ] {
+        let out = redact_sql_literals(sql);
+        assert!(!out.contains(leak), "leaked {leak} in sql={sql} out={out}");
+        assert!(out.contains("[REDACTED_SECRET]"), "sql={sql} out={out}");
+    }
+
+    // Statement boundary clears state, non-secret EXECUTE CAST keeps USING arg, and double-qualified type does not trigger.
+    let after = redact_sql_literals("EXECUTE CAST('INSERT INTO u(password) VALUES ($1)' AS text) USING 'pw_std'; SELECT 'keep_after';");
+    assert!(!after.contains("pw_std") && after.contains("'keep_after'"), "after={after}");
+    let safe = redact_sql_literals("EXECUTE CAST('SELECT * FROM u WHERE note = $1' AS text) USING 'keep_note';");
+    assert!(safe.contains("'keep_note'"), "safe={safe}");
+    let dbl_ty = redact_sql_literals("EXECUTE CAST('INSERT INTO u(password) VALUES ($1)' AS pg_catalog.pg_catalog.text) USING 'not_std_cast';");
+    assert!(dbl_ty.contains("'not_std_cast'"), "dbl_ty={dbl_ty}");
+    let non_exec = redact_sql_literals("SELECT CAST('keep_select_cast' AS text);");
+    assert!(non_exec.contains("'keep_select_cast'"), "non_exec={non_exec}");
+}

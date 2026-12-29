@@ -156,7 +156,7 @@ fn parse_string_list(item: &toml_edit::Item, key: &str) -> CliResult<BTreeSet<St
 // ----------------------------------------------------------------------------- SQL lexer
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum TokKind { Word(String), Ident(String), StringLit(String), EscStringLit, UnicodeEscape, LParen, RParen, Dot, Comma, Semi, Other }
+enum TokKind { Word(String), Ident(String), StringLit(String), EscStringLit, UnicodeEscape, LParen, RParen, Dot, Comma, Semi, Other(char) }
 
 #[derive(Clone, Debug)]
 struct Tok {
@@ -319,10 +319,10 @@ fn lex_sql(sql: &str) -> Vec<Tok> {
                     out.push(Tok { kind: TokKind::Word(sql[start..i].to_ascii_uppercase()), line: start_line, start, end: i });
                 } else {
                     i += ch.map_or(1, char::len_utf8);
-                    out.push(Tok { kind: TokKind::Other, line: start_line, start, end: i });
+                    out.push(Tok { kind: TokKind::Other(ch.unwrap_or('\0')), line: start_line, start, end: i });
                 }
             }
-            _ => { i += 1; out.push(single(TokKind::Other)); }
+            _ => { i += 1; out.push(single(TokKind::Other(b as char))); }
         }
     }
     out
@@ -378,65 +378,221 @@ fn skip_cte_col_list_to_set(tokens: &[Tok], mut i: usize) -> Option<usize> {
     None
 }
 
-/// Skip one PostgreSQL `AexprConst` expression inside `CYCLE ... TO <expr> DEFAULT <expr>`.
-/// Fails closed (returns `None`) if a statement boundary or clause verb appears.
-fn skip_cycle_const_expr(tokens: &[Tok], mut i: usize) -> Option<usize> {
-    let start = i;
-    while i < tokens.len() {
-        let tok = &tokens[i];
-        match &tok.kind {
-            TokKind::Semi | TokKind::Comma | TokKind::RParen => break,
-            TokKind::LParen => i = skip_parens(tokens, i),
-            TokKind::StringLit(_)
-            | TokKind::EscStringLit
-            | TokKind::UnicodeEscape
-            | TokKind::Other
-            | TokKind::Dot => i += 1,
-            TokKind::Ident(_) => {
-                if i == start {
-                    break;
-                }
-                i += 1;
-            }
-            TokKind::Word(w) => {
-                if matches!(w.as_str(), "DEFAULT" | "USING") {
-                    break;
-                }
-                if matches!(
-                    w.as_str(),
-                    "SELECT"
-                        | "INSERT"
-                        | "UPDATE"
-                        | "DELETE"
-                        | "MERGE"
-                        | "WITH"
-                        | "CREATE"
-                        | "ALTER"
-                        | "DROP"
-                        | "TRUNCATE"
-                        | "COPY"
-                        | "LOCK"
-                        | "GRANT"
-                        | "REVOKE"
-                        | "EXPLAIN"
-                        | "DO"
-                        | "CALL"
-                        | "SET"
-                        | "RESET"
-                        | "DISCARD"
-                        | "VACUUM"
-                        | "ANALYZE"
-                        | "ANALYSE"
-                        | "FROM"
-                        | "WHERE"
-                ) {
-                    return None;
-                }
-                i += 1;
-            }
+const MAX_CYCLE_CONST_DEPTH: usize = 16;
+
+fn is_digit_tok(t: &Tok) -> bool {
+    matches!(t.kind, TokKind::Other(c) if c.is_ascii_digit())
+}
+
+fn is_other_char(t: &Tok, ch: char) -> bool {
+    matches!(t.kind, TokKind::Other(c) if c == ch)
+}
+
+fn is_disallowed_cycle_kw(w: &str) -> bool {
+    matches!(
+        w,
+        "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "WITH"
+            | "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "COPY" | "LOCK"
+            | "GRANT" | "REVOKE" | "EXPLAIN" | "DO" | "CALL" | "PREPARE"
+            | "EXECUTE" | "SET" | "RESET" | "DISCARD" | "VACUUM" | "ANALYZE"
+            | "ANALYSE" | "REFRESH" | "SECURITY" | "REASSIGN" | "IMPORT"
+            | "LOAD" | "CHECKPOINT" | "COMMENT" | "RENAME" | "REINDEX"
+            | "CLUSTER" | "FROM" | "WHERE" | "INTO" | "RETURNING" | "VALUES"
+            | "SEARCH" | "CYCLE" | "DEFAULT" | "USING" | "UNION" | "INTERSECT"
+            | "EXCEPT"
+    )
+}
+
+fn parse_cycle_number(tokens: &[Tok], mut i: usize) -> Option<usize> {
+    if tokens.get(i).is_some_and(|t| is_other_char(t, '+') || is_other_char(t, '-')) {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    while tokens.get(i).is_some_and(is_digit_tok) {
+        saw_digit = true;
+        i += 1;
+    }
+    if tokens.get(i).is_some_and(|t| t.kind == TokKind::Dot) {
+        i += 1;
+        while tokens.get(i).is_some_and(is_digit_tok) {
+            saw_digit = true;
+            i += 1;
         }
     }
-    (i > start).then_some(i)
+    if !saw_digit {
+        return None;
+    }
+    if let Some(TokKind::Word(w)) = tokens.get(i).map(|t| &t.kind) {
+        if w == "E" {
+            let mut j = i + 1;
+            if tokens.get(j).is_some_and(|t| is_other_char(t, '+') || is_other_char(t, '-')) {
+                j += 1;
+            }
+            let exp_start = j;
+            while tokens.get(j).is_some_and(is_digit_tok) {
+                j += 1;
+            }
+            if j == exp_start {
+                return None;
+            }
+            i = j;
+        } else if w.starts_with('E') && w[1..].bytes().all(|b| b.is_ascii_digit()) {
+            i += 1;
+        }
+    }
+    Some(i)
+}
+
+fn parse_cycle_type_name(tokens: &[Tok], mut i: usize) -> Option<usize> {
+    match &tokens.get(i)?.kind {
+        TokKind::Word(w) if !is_disallowed_cycle_kw(w) => {}
+        TokKind::Ident(_) => {}
+        _ => return None,
+    }
+    i += 1;
+    while tokens.get(i).is_some_and(|t| t.kind == TokKind::Dot) {
+        match &tokens.get(i + 1)?.kind {
+            TokKind::Word(w) if !is_disallowed_cycle_kw(w) => {}
+            TokKind::Ident(_) => {}
+            _ => return None,
+        }
+        i += 2;
+    }
+    while let Some(TokKind::Word(w)) = tokens.get(i).map(|t| &t.kind) {
+        if matches!(w.as_str(), "PRECISION" | "VARYING" | "CHARACTER" | "CHAR" | "INT" | "INTEGER" | "DOUBLE") {
+            i += 1;
+        } else if matches!(w.as_str(), "WITH" | "WITHOUT")
+            && tokens.get(i + 1).is_some_and(|t| t.is_kw("TIME"))
+            && tokens.get(i + 2).is_some_and(|t| t.is_kw("ZONE"))
+        {
+            i += 3;
+        } else {
+            break;
+        }
+    }
+    if tokens.get(i).is_some_and(|t| t.kind == TokKind::LParen) {
+        let mut j = i + 1;
+        let mut saw_digit = false;
+        while j < tokens.len() && tokens[j].kind != TokKind::RParen {
+            if is_digit_tok(&tokens[j]) {
+                saw_digit = true;
+                j += 1;
+            } else if tokens[j].kind == TokKind::Comma && saw_digit {
+                j += 1;
+            } else {
+                return None;
+            }
+        }
+        if !saw_digit || !tokens.get(j).is_some_and(|t| t.kind == TokKind::RParen) {
+            return None;
+        }
+        i = j + 1;
+    }
+    while tokens.get(i).is_some_and(|t| is_other_char(t, '[')) {
+        let mut j = i + 1;
+        while tokens.get(j).is_some_and(is_digit_tok) {
+            j += 1;
+        }
+        if !tokens.get(j).is_some_and(|t| is_other_char(t, ']')) {
+            return None;
+        }
+        i = j + 1;
+    }
+    Some(i)
+}
+
+fn cycle_const_binop_end(tokens: &[Tok], i: usize) -> Option<usize> {
+    match tokens.get(i)?.kind {
+        TokKind::Other('+') | TokKind::Other('-') | TokKind::Other('*') | TokKind::Other('/') | TokKind::Other('%') => Some(i + 1),
+        TokKind::Other('|') if tokens.get(i + 1).is_some_and(|t| is_other_char(t, '|')) => Some(i + 2),
+        _ => None,
+    }
+}
+
+fn parse_cycle_const_expr(tokens: &[Tok], i: usize, depth: usize) -> Option<usize> {
+    if depth > MAX_CYCLE_CONST_DEPTH {
+        return None;
+    }
+    let tok = tokens.get(i)?;
+    let mut cur = match &tok.kind {
+        TokKind::StringLit(_) | TokKind::EscStringLit => i + 1,
+        TokKind::Word(w) if matches!(w.as_str(), "NULL" | "TRUE" | "FALSE") => i + 1,
+        TokKind::Word(w) if w == "ARRAY" && tokens.get(i + 1).is_some_and(|t| is_other_char(t, '[')) => {
+            if depth == MAX_CYCLE_CONST_DEPTH {
+                return None;
+            }
+            let mut j = i + 2;
+            if !tokens.get(j).is_some_and(|t| is_other_char(t, ']')) {
+                loop {
+                    j = parse_cycle_const_expr(tokens, j, depth + 1)?;
+                    if tokens.get(j).is_some_and(|t| t.kind == TokKind::Comma) {
+                        j += 1;
+                        continue;
+                    }
+                    break;
+                }
+            }
+            if !tokens.get(j).is_some_and(|t| is_other_char(t, ']')) {
+                return None;
+            }
+            j + 1
+        }
+        TokKind::Word(w) if !is_disallowed_cycle_kw(w) => {
+            let after_type = parse_cycle_type_name(tokens, i)?;
+            if !tokens.get(after_type).is_some_and(|t| matches!(t.kind, TokKind::StringLit(_) | TokKind::EscStringLit)) {
+                return None;
+            }
+            after_type + 1
+        }
+        TokKind::Ident(_) => {
+            let after_type = parse_cycle_type_name(tokens, i)?;
+            if !tokens.get(after_type).is_some_and(|t| matches!(t.kind, TokKind::StringLit(_) | TokKind::EscStringLit)) {
+                return None;
+            }
+            after_type + 1
+        }
+        TokKind::LParen => {
+            if depth == MAX_CYCLE_CONST_DEPTH {
+                return None;
+            }
+            let mut j = parse_cycle_const_expr(tokens, i + 1, depth + 1)?;
+            while let Some(after_op) = cycle_const_binop_end(tokens, j) {
+                j = parse_cycle_const_expr(tokens, after_op, depth + 1)?;
+            }
+            if !tokens.get(j).is_some_and(|t| t.kind == TokKind::RParen) {
+                return None;
+            }
+            j + 1
+        }
+        TokKind::Other('+') | TokKind::Other('-') if tokens.get(i + 1).is_some_and(|t| t.kind == TokKind::LParen) => {
+            if depth == MAX_CYCLE_CONST_DEPTH {
+                return None;
+            }
+            let mut j = parse_cycle_const_expr(tokens, i + 2, depth + 1)?;
+            while let Some(after_op) = cycle_const_binop_end(tokens, j) {
+                j = parse_cycle_const_expr(tokens, after_op, depth + 1)?;
+            }
+            if !tokens.get(j).is_some_and(|t| t.kind == TokKind::RParen) {
+                return None;
+            }
+            j + 1
+        }
+        TokKind::Other('+') | TokKind::Other('-') | TokKind::Dot => parse_cycle_number(tokens, i)?,
+        TokKind::Other(c) if c.is_ascii_digit() => parse_cycle_number(tokens, i)?,
+        _ => return None,
+    };
+    while tokens.get(cur).is_some_and(|t| is_other_char(t, ':'))
+        && tokens.get(cur + 1).is_some_and(|t| is_other_char(t, ':'))
+    {
+        cur = parse_cycle_type_name(tokens, cur + 2)?;
+    }
+    Some(cur)
+}
+
+/// Skip one PostgreSQL `AexprConst` expression inside `CYCLE ... TO <expr> DEFAULT <expr>`.
+/// Uses an allowlist and fails closed (returns `None`) on unsupported or DML/DDL/opaque forms.
+fn skip_cycle_const_expr(tokens: &[Tok], i: usize) -> Option<usize> {
+    parse_cycle_const_expr(tokens, i, 0)
 }
 
 fn skip_cte_search_and_cycle(tokens: &[Tok], mut i: usize) -> usize {
@@ -850,13 +1006,16 @@ fn check_sql(
         }
         let explain_body = explain_analyzed_body(stmt_tokens);
         let explain_verb = explain_body.and_then(|b| match &b.get(main_verb_index(b).unwrap_or(0))?.kind { TokKind::Word(w) => Some(w.as_str()), _ => None });
-        let is_opaque = matches!(verb, "DO" | "CALL" | "PREPARE" | "EXECUTE" | "SEARCH" | "CYCLE")
-            || explain_verb.is_some_and(|v| matches!(v, "DO" | "CALL" | "PREPARE" | "EXECUTE" | "SEARCH" | "CYCLE"));
+        let is_opaque_verb = |v: &str| matches!(v, "DO" | "CALL" | "PREPARE" | "EXECUTE" | "SEARCH" | "CYCLE");
+        let opaque_verb = is_opaque_verb(verb).then_some(verb)
+            .or_else(|| explain_verb.filter(|v| is_opaque_verb(v)));
+        let is_opaque = opaque_verb.is_some();
+        let opaque_label = opaque_verb.unwrap_or(verb);
         if policy.block_truncate && (verb == "TRUNCATE" || explain_verb == Some("TRUNCATE") || is_opaque) {
-            push_v(&mut violations, "block_truncate", format!("{verb} statement is blocked by block_truncate policy"));
+            push_v(&mut violations, "block_truncate", format!("{opaque_label} statement is blocked by block_truncate policy"));
         }
         if policy.block_drop && (verb == "DROP" || explain_verb == Some("DROP") || is_opaque) {
-            push_v(&mut violations, "block_drop", format!("{verb} statement is blocked by block_drop policy"));
+            push_v(&mut violations, "block_drop", format!("{opaque_label} statement is blocked by block_drop policy"));
         }
         let is_ddl_verb = |v: &str| matches!(v,
             "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "GRANT" | "REVOKE" | "COMMENT" | "RENAME"
@@ -867,12 +1026,12 @@ fn check_sql(
             || (explain_verb == Some("SELECT") && explain_body.is_some_and(|b| has_top_level_kw(b, main_verb_index(b).unwrap_or(0) + 1, "INTO")));
         let explain_ddl = explain_verb.filter(|v| is_ddl_verb(v));
         if policy.block_ddl && (is_opaque || is_ddl_verb(verb) || explain_ddl.is_some() || select_into) {
-            let label = if select_into { "SELECT INTO" } else { explain_ddl.unwrap_or(verb) };
+            let label = if select_into { "SELECT INTO" } else { opaque_verb.or(explain_ddl).unwrap_or(verb) };
             push_v(&mut violations, "block_ddl", format!("DDL/opaque statement ({label}) is blocked by policy"));
         }
         if policy.block_unbounded_dml {
             if is_opaque {
-                push_v(&mut violations, "block_unbounded_dml", format!("{verb} statement is blocked by block_unbounded_dml policy"));
+                push_v(&mut violations, "block_unbounded_dml", format!("{opaque_label} statement is blocked by block_unbounded_dml policy"));
             }
             let mut hits = Vec::new();
             check_unbounded_dml_in(stmt_tokens, &mut hits);
@@ -1193,5 +1352,57 @@ mod tests {
         assert!(check_sql("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 1 DEFAULT 0 USING path SELECT * FROM r", &dml_only, None, None).unwrap().ok);
         assert!(check_sql("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 'Y'::text DEFAULT 'N'::text USING path DELETE FROM users USING t WHERE users.id = t.id", &dml_only, None, None).unwrap().ok);
         assert!(!check_sql("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO -1 DEFAULT 0 USING path DELETE FROM users USING t", &dml_only, None, None).unwrap().ok);
+        // Wave 51: AexprConst allowlist for CYCLE TO/DEFAULT (valid forms pass; adversarial forms fail closed).
+        for valid in [
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO true DEFAULT false USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO NULL DEFAULT 'N' USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO -1.5e-2 DEFAULT +0.5 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO DATE '2026-01-01' DEFAULT TIMESTAMP WITH TIME ZONE '2026-01-01' USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 'Y'::pg_catalog.varchar(10) DEFAULT 'N'::text USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO ARRAY[1, 2]::int[] DEFAULT ARRAY[]::int[] USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO (1 + 2) DEFAULT ('a' || 'b') USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO -(1) DEFAULT (+2) USING path SELECT * FROM r",
+        ] {
+            let res = check_sql(valid, &dml_only, None, None).unwrap();
+            assert!(res.ok, "expected valid CYCLE const allowed: {valid} -> {:?}", res.violations);
+        }
+        let all_policies = GuardPolicy { block_unbounded_dml: true, block_ddl: true, block_drop: true, block_truncate: true, ..GuardPolicy::default() };
+        for adv in [
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO (SELECT 1) DEFAULT 0 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO (1 + (DELETE FROM users)) DEFAULT 0 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO ((DO $$ BEGIN END $$)) DEFAULT 0 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO (1; DROP TABLE users) DEFAULT 0 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO (pg_sleep(1)) DEFAULT 0 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO ARRAY[(SELECT 1)] DEFAULT ARRAY[0] USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO ARRAY(SELECT 1) DEFAULT ARRAY[0] USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 'Y':: DEFAULT 'N' USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 'Y'::int(SELECT 1) DEFAULT 'N' USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO ((((((((((((((((((1)))))))))))))))))) DEFAULT 0 USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO bare_ident DEFAULT 'N' USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO 'Y'::text WITH x AS (SELECT 1) DEFAULT 'N' USING path SELECT * FROM r",
+            "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO () DEFAULT 0 USING path SELECT * FROM r",
+        ] {
+            let res = check_sql(adv, &all_policies, None, None).unwrap();
+            assert!(!res.ok, "expected adversarial CYCLE const blocked: {adv}");
+            let s1: Vec<_> = res.violations.iter().filter(|v| v.statement_index == 1).collect();
+            assert!(!s1.is_empty() && s1.iter().all(|v| v.message.contains("CYCLE")), "expected CYCLE surfaced on stmt 1: {adv} -> {:?}", res.violations);
+        }
+        // Wave 51: EXPLAIN wrapping malformed CYCLE/SEARCH surfaces CYCLE/SEARCH cleanly.
+        let exp_cycle = check_sql(
+            "EXPLAIN (ANALYZE) WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) CYCLE n SET is_cycle TO (SELECT 1) DEFAULT 0 USING path SELECT * FROM r",
+            &all_policies, None, None,
+        ).unwrap();
+        assert!(!exp_cycle.ok);
+        for rule in ["block_ddl", "block_drop", "block_truncate", "block_unbounded_dml"] {
+            assert!(exp_cycle.violations.iter().any(|v| v.rule == rule && v.message.contains("CYCLE")), "expected {rule} to surface CYCLE: {:?}", exp_cycle.violations);
+        }
+        let exp_search = check_sql(
+            "EXPLAIN (ANALYZE) WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) SEARCH DEPTH FIRST BY n SELECT * FROM r",
+            &all_policies, None, None,
+        ).unwrap();
+        assert!(!exp_search.ok);
+        for rule in ["block_ddl", "block_drop", "block_truncate", "block_unbounded_dml"] {
+            assert!(exp_search.violations.iter().any(|v| v.rule == rule && v.message.contains("SEARCH")), "expected {rule} to surface SEARCH: {:?}", exp_search.violations);
+        }
     }
 }

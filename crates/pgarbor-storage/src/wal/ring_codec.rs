@@ -12,7 +12,7 @@
 use super::{
     decode_entries, read_u32, read_u64,
     validate_frame_meta, WalCommitFrame, WalHeader, WalRecoveryReport,
-    WalRingMeta, ENTRY_ID_LEN, MAX_WAL_FRAME_BYTES,
+    WalRingMeta, ENTRY_ID_LEN, MAX_WAL_FRAME_BYTES, WAL_MAGIC,
 };
 use crate::error;
 use crate::format::consts::is_valid_page_size;
@@ -391,19 +391,94 @@ pub(crate) fn write_v2_header_fields(buf: &mut [u8], f: &V2FrameFields) {
     buf[64..72].copy_from_slice(&f.padded_len.to_le_bytes());
 }
 
-/// Rewrite `wal_epoch` and recompute `frame_crc32c` on an already-encoded `PGW2` commit frame.
-pub(crate) fn restamp_v2_frame_epoch(buf: &mut [u8], wal_epoch: u64) -> Result<()> {
+/// Validate 4 KiB frame alignment and payload/CRC bounds, returning the CRC byte offset.
+pub(crate) fn validate_v2_frame_len(buf: &[u8]) -> Result<usize> {
+    let flen = buf.len() as u64;
+    if flen < WAL_ALIGN || !flen.is_multiple_of(WAL_ALIGN) {
+        return Err(PgError::internal(format!(
+            "PGW2 frame length {flen} is not a positive multiple of {WAL_ALIGN}"
+        )));
+    }
     let payload_len = read_u64(buf, 56)?;
     let crc_off = WAL_V2_FRAME_HEADER_LEN
         .checked_add(usize::try_from(payload_len).map_err(|_| PgError::internal("frame payload overflow"))?)
         .ok_or_else(|| PgError::internal("frame crc offset overflow"))?;
-    if crc_off + WAL_V2_FRAME_CRC_LEN > buf.len() {
+    if crc_off.checked_add(WAL_V2_FRAME_CRC_LEN).is_none_or(|end| end > buf.len()) {
         return Err(PgError::internal("PGW2 frame buffer shorter than payload + CRC"));
     }
+    Ok(crc_off)
+}
+
+/// Rewrite `wal_epoch` and recompute `frame_crc32c` on an already-encoded `PGW2` commit frame.
+pub(crate) fn restamp_v2_frame_epoch(buf: &mut [u8], wal_epoch: u64) -> Result<()> {
+    let crc_off = validate_v2_frame_len(buf)?;
     buf[8..16].copy_from_slice(&wal_epoch.to_le_bytes());
     let crc = crc32c::crc32c(&buf[..crc_off]);
     buf[crc_off..crc_off + WAL_V2_FRAME_CRC_LEN].copy_from_slice(&crc.to_le_bytes());
     Ok(())
+}
+
+/// Result of probing an open micro-WAL file once (`file.len()` + header read(s)).
+pub(crate) enum WalSlotProbe {
+    V1,
+    V2 {
+        file_bytes: u64,
+        slot_a: Box<[u8; WAL_ALIGN as usize]>,
+        slot_b: Box<[u8; WAL_ALIGN as usize]>,
+    },
+}
+
+/// Probe an open micro-WAL file once, checking Slot B when Slot A's magic is corrupt on a
+/// `PGAWAL02`-sized file.
+pub(crate) fn probe_wal_slots(file: &dyn FileIo, path: &Path) -> Result<WalSlotProbe> {
+    let file_bytes = file.len().map_err(|e| error::read_failed(path, &e))?;
+    if file_bytes < 8 {
+        return Err(error::corrupt(format!(
+            "micro-WAL \"{}\" is truncated: {file_bytes} bytes (magic needs 8)",
+            path.display()
+        )));
+    }
+    if file_bytes < WAL_V2_RING_OFFSET {
+        let mut magic = [0u8; 8];
+        file.read_exact_at(0, &mut magic)
+            .map_err(|e| error::read_failed(path, &e))?;
+        if magic == WAL_MAGIC {
+            return Ok(WalSlotProbe::V1);
+        }
+        if magic == WAL_V2_MAGIC {
+            return Err(error::corrupt(format!(
+                "PGAWAL02 micro-WAL \"{}\" is truncated: {file_bytes} bytes (headers need {WAL_V2_RING_OFFSET})",
+                path.display()
+            )));
+        }
+        return Err(error::corrupt("micro-WAL header has bad magic"));
+    }
+    let mut slot_a = Box::new([0u8; WAL_ALIGN as usize]);
+    file.read_exact_at(WAL_V2_SLOT_A_OFFSET, &mut *slot_a)
+        .map_err(|e| error::read_failed(path, &e))?;
+    if slot_a[0..8] == WAL_MAGIC {
+        return Ok(WalSlotProbe::V1);
+    }
+    let mut slot_b = Box::new([0u8; WAL_ALIGN as usize]);
+    file.read_exact_at(WAL_V2_SLOT_B_OFFSET, &mut *slot_b)
+        .map_err(|e| error::read_failed(path, &e))?;
+    if slot_a[0..8] != WAL_V2_MAGIC && slot_b[0..8] != WAL_V2_MAGIC {
+        return Err(error::corrupt("micro-WAL header has bad magic"));
+    }
+    Ok(WalSlotProbe::V2 { file_bytes, slot_a, slot_b })
+}
+
+/// Peek `PGAWAL02` ring metadata from an open micro-WAL sidecar without validating frames.
+/// Returns `Ok(None)` for `PGAWAL01` sidecars. Checks Slot B when Slot A is corrupt on a
+/// `PGAWAL02`-sized file.
+pub fn peek_wal_ring_meta(file: &dyn FileIo, path: &Path) -> Result<Option<WalRingMeta>> {
+    match probe_wal_slots(file, path)? {
+        WalSlotProbe::V1 => Ok(None),
+        WalSlotProbe::V2 { slot_a, slot_b, .. } => {
+            let (_slot, hdr) = choose_v2_slot(&slot_a, &slot_b)?;
+            Ok(Some(hdr.ring_meta()))
+        }
+    }
 }
 
 /// Internal recovery state carried into `WalRing::open`.
@@ -437,7 +512,20 @@ pub(crate) fn read_v2_recovery(
         .map_err(|e| error::read_failed(path, &e))?;
     file.read_exact_at(WAL_V2_SLOT_B_OFFSET, &mut slot_b)
         .map_err(|e| error::read_failed(path, &e))?;
-    let (active_slot, header) = choose_v2_slot(&slot_a, &slot_b)?;
+    read_v2_recovery_with_slots(file, path, expected_sb, expected_page_generation, file_bytes, &slot_a, &slot_b)
+}
+
+/// Validate pre-read `PGAWAL02` header slots and recover committed ring frames.
+pub(crate) fn read_v2_recovery_with_slots(
+    file: &dyn FileIo,
+    path: &Path,
+    expected_sb: &Superblock,
+    expected_page_generation: u64,
+    file_bytes: u64,
+    slot_a: &[u8; WAL_ALIGN as usize],
+    slot_b: &[u8; WAL_ALIGN as usize],
+) -> Result<(WalRecoveryReport, V2RecoveryState)> {
+    let (active_slot, header) = choose_v2_slot(slot_a, slot_b)?;
     let v1_hdr = header.as_v1_header();
     v1_hdr.validate_against(expected_sb, expected_page_generation)?;
 

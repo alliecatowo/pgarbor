@@ -662,6 +662,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
 
     let attrs = Attributes::collect(&cr.options, cr.is_procedure)?;
     let config = attrs.config()?;
+    warn_timezone_interval_precision(b, &cr.options);
     let (cost, rows) = attrs.estimates()?;
     let support = attrs.support_function(b)?.unwrap_or(0);
     let parallel = attrs.parallel_code(b)?.unwrap_or(b'u');
@@ -1346,6 +1347,58 @@ fn is_composite_domain(b: &Binder<'_>, ty: Oid) -> bool {
     base != ty && pgarbor_types::registry::type_info(b.env, base).is_ok_and(|t| t.typtype == b'c')
 }
 
+/// PG 18.7 `gram.y:1874` -> `guc_funcs.c:272-279` -> `intervaltypmodin` (`timestamp.c:1103-1114`):
+/// `SET TIME ZONE INTERVAL(p) '...'` with `p > 6` warns with 22023 and clamps to 6 (done in the parser).
+fn warn_timezone_interval_precision(b: &mut Binder<'_>, options: &[RoutineOption]) {
+    use pgarbor_common::Severity;
+    use pgarbor_types::datetime::MAX_INTERVAL_PRECISION;
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    let is_kw = |tok: &Token, word: &str| {
+        matches!(tok, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
+    };
+    for opt in options {
+        let RoutineOptionKind::Set(RoutineSetting::Set { name, .. }) = &opt.kind else { continue };
+        if name != "timezone" {
+            continue;
+        }
+        let Some(pos) = opt.pos else { continue };
+        let Some((byte_start, _)) = b.src.text().char_indices().nth(pos.saturating_sub(1) as usize) else {
+            continue;
+        };
+        let tail = &b.src.text()[byte_start..];
+        let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, tail).tokenize() else { continue };
+        let mut sig = tokens.into_iter().filter(|t| !matches!(t, Token::Whitespace(_)));
+        let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5), Some(t6)) =
+            (sig.next(), sig.next(), sig.next(), sig.next(), sig.next(), sig.next(), sig.next())
+        else {
+            continue;
+        };
+        if !(is_kw(&t0, "SET")
+            && is_kw(&t1, "TIME")
+            && is_kw(&t2, "ZONE")
+            && is_kw(&t3, "INTERVAL")
+            && matches!(t4, Token::LParen)
+            && matches!(t6, Token::RParen))
+        {
+            continue;
+        }
+        let Token::Number(digits, _) = t5 else { continue };
+        if let Ok(p) = digits.parse::<i32>()
+            && p > MAX_INTERVAL_PRECISION
+        {
+            b.notice(
+                PgError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    format!("INTERVAL({p}) precision reduced to maximum allowed, {MAX_INTERVAL_PRECISION}"),
+                )
+                .with_severity(Severity::Warning),
+            );
+        }
+    }
+}
+
 /// Column types of the declared row result; `None` for a record of unknown shape.
 fn declared_fields(b: &Binder<'_>, f: &Function) -> Option<Vec<Oid>> {
     use pgarbor_types::TypeEnv;
@@ -1363,4 +1416,62 @@ fn declared_fields(b: &Binder<'_>, f: &Function) -> Option<Vec<Oid>> {
     let base = pgarbor_types::registry::base_type(b.env, f.ret);
     let fields = b.env.composite_fields(base)?;
     Some(fields.iter().filter(|c| !c.dropped).map(|c| c.type_id.oid).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binder::context::BindSession;
+    use pgarbor_common::Severity;
+    use pgarbor_types::context::IoConfig;
+
+    fn bind_sql(sql: &str) -> crate::binder::BindOutput {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let raw = crate::parse_one(sql).expect("parses");
+        crate::bind(&raw, &ctx).expect("binds")
+    }
+
+    #[test]
+    fn create_function_set_time_zone_interval_warns_and_clamps() {
+        let out = bind_sql(
+            "CREATE FUNCTION public.f_tz_test() RETURNS int LANGUAGE sql SET TIME ZONE INTERVAL(40000) '01:00' AS 'SELECT 1'",
+        );
+        let BoundStatement::CreateFunction(cf) = out.statement else {
+            panic!("expected CreateFunction");
+        };
+        assert_eq!(
+            cf.config,
+            vec![ConfigChange::Set { name: "timezone".into(), values: vec!["interval '+01:00:00'".into()] }]
+        );
+        assert_eq!(out.notices.len(), 1);
+        assert_eq!(out.notices[0].severity, Severity::Warning);
+        assert_eq!(out.notices[0].sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(out.notices[0].message, "INTERVAL(40000) precision reduced to maximum allowed, 6");
+
+        let ok = bind_sql(
+            "CREATE FUNCTION public.f_tz_ok() RETURNS int LANGUAGE sql SET TIME ZONE INTERVAL(6) '01:00' AS 'SELECT 1'",
+        );
+        assert!(ok.notices.is_empty());
+
+        let commented = bind_sql(
+            "CREATE FUNCTION public.f_tz_c() RETURNS int LANGUAGE sql SET /*c*/ TIME ZONE INTERVAL ( 9 ) '01:00' AS 'SELECT 1'",
+        );
+        assert_eq!(commented.notices.len(), 1);
+        assert_eq!(commented.notices[0].severity, Severity::Warning);
+        assert_eq!(commented.notices[0].sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(commented.notices[0].message, "INTERVAL(9) precision reduced to maximum allowed, 6");
+
+        let body_text = bind_sql(
+            "CREATE FUNCTION public.f_tz_body() RETURNS text LANGUAGE sql SET TIME ZONE 'UTC' AS $$SELECT 'SET TIME ZONE INTERVAL(40000) ''01:00'''$$",
+        );
+        assert!(body_text.notices.is_empty());
+    }
 }

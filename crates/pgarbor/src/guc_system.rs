@@ -527,31 +527,60 @@ pub fn alter_system_in_db(db: &Database, auto_conf_path: Option<&Path>, op: Alte
     Ok(())
 }
 
-/// Apply `wal_sync_method` from the currently loaded `auto_conf` entries to the live engine.
-pub(crate) fn apply_wal_sync_method_from_conf(db: &Database) -> Result<()> {
-    let entries = db.inner.server.current().entries;
+/// Validate any `wal_sync_method` entry in `entries` without mutating live config or engine state.
+fn validate_wal_sync_method_entries(
+    entries: &[(String, String)],
+) -> Result<Option<pgarbor_storage::WalSyncMethod>> {
     if let Some((_, value)) = entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("wal_sync_method")) {
         let decision = pgarbor_core::durability::validate_wal_sync_method(value)?;
-        db.inner.engine.set_wal_sync_method(decision.method);
+        Ok(Some(decision.method))
+    } else {
+        Ok(None)
     }
+}
+
+/// Validate stored `auto_conf` entries for `wal_sync_method` before loading them into `db.inner.server`.
+pub(crate) fn validate_auto_conf(db: &Database) -> Result<()> {
+    let entries = db.engine().branches().auto_conf()?;
+    validate_wal_sync_method_entries(&entries).map(|_| ())
+}
+
+/// Apply `wal_sync_method` from the currently loaded `auto_conf` entries to the live engine,
+/// resetting to `db.inner.default_wal_sync_method` when absent.
+pub(crate) fn apply_wal_sync_method_from_conf(db: &Database) -> Result<()> {
+    let entries = db.inner.server.current().entries;
+    let method = validate_wal_sync_method_entries(&entries)?
+        .unwrap_or(db.inner.default_wal_sync_method);
+    db.inner.engine.set_wal_sync_method(method);
     Ok(())
 }
 
 /// Trigger a live configuration reload on `db` (equivalent to `SELECT pg_reload_conf()` / `SIGHUP`).
-/// When `auto_conf_path` is supplied and exists, its entries are synced into the database's stored
-/// `auto_conf` before reloading sessions.
+/// When `auto_conf_path` is supplied and exists, its entries are validated before syncing into the
+/// database's stored `auto_conf` or reloading live settings.
 pub fn reload_database_config(
     db: &Database,
     #[cfg(not(target_arch = "wasm32"))] auto_conf_path: Option<&Path>,
 ) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(path) = auto_conf_path
-        && path.exists() {
-            let file_entries = read_auto_conf_file(path)?;
-            db.engine().branches().alter_auto_conf(|settings| {
-                *settings = file_entries;
-            })?;
-        }
+    let candidate_entries = if let Some(path) = auto_conf_path
+        && path.exists()
+    {
+        let file_entries = read_auto_conf_file(path)?;
+        validate_wal_sync_method_entries(&file_entries)?;
+        Some(file_entries)
+    } else {
+        validate_auto_conf(db)?;
+        None
+    };
+    #[cfg(target_arch = "wasm32")]
+    validate_auto_conf(db)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(file_entries) = candidate_entries {
+        db.engine().branches().alter_auto_conf(|settings| {
+            *settings = file_entries;
+        })?;
+    }
     db.inner.server.load(&db.inner.engine)?;
     apply_wal_sync_method_from_conf(db)?;
     if let Some(autovacuum) = &db.autovacuum {
@@ -638,5 +667,44 @@ mod tests {
         reload_database_config(&db).expect("reload_database_config");
         assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
         assert_eq!(hooks.load(Ordering::Relaxed), 2);
+
+        // ALTER SYSTEM RESET restores the open-time default.
+        s.simple_query("ALTER SYSTEM RESET wal_sync_method").expect("reset wal_sync_method");
+        s.simple_query("SELECT pg_reload_conf()").expect("pg_reload_conf after reset");
+        assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fdatasync);
+
+        // ALTER SYSTEM RESET ALL also restores the open-time default.
+        s.simple_query("ALTER SYSTEM SET wal_sync_method = 'fsync'").expect("alter system fsync 2");
+        s.simple_query("SELECT pg_reload_conf()").expect("pg_reload_conf fsync 2");
+        assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+        s.simple_query("ALTER SYSTEM RESET ALL").expect("reset all");
+        s.simple_query("SELECT pg_reload_conf()").expect("pg_reload_conf reset all");
+        assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fdatasync);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn malformed_auto_conf_wal_sync_method_does_not_poison_live_config() {
+        use pgarbor_storage::WalSyncMethod;
+
+        let db = Database::in_memory().expect("in_memory db");
+        let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");
+        s.simple_query("ALTER SYSTEM SET wal_sync_method = 'fsync'").expect("set fsync");
+        s.simple_query("SELECT pg_reload_conf()").expect("reload fsync");
+        assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+
+        let dir = std::env::temp_dir().join(format!("pgarbor-autoconf-test-{}", pgarbor_common::time::process_id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("postgresql.auto.conf");
+        let bad = format_auto_conf(&[("wal_sync_method".to_string(), "bogus_method".to_string())]);
+        std::fs::write(&path, bad).expect("write bad auto.conf");
+
+        let err = reload_database_config(&db, Some(&path)).expect_err("must reject invalid wal_sync_method");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(err.sqlstate.code(), "22023");
+        // Live engine and stored auto_conf remain untouched.
+        assert_eq!(db.engine().wal_sync_method(), WalSyncMethod::Fsync);
+        let stored = db.engine().branches().auto_conf().expect("auto_conf");
+        assert!(stored.iter().any(|(k, v)| k == "wal_sync_method" && v == "fsync"));
     }
 }

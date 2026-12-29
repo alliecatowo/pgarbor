@@ -203,7 +203,9 @@ impl WalGroupCommit {
                     let mut valid_waiters: Vec<Arc<PendingWaiter>> = Vec::with_capacity(sorted.len());
                     let mut rejected: Vec<(Arc<PendingWaiter>, PgError)> = Vec::new();
                     for item in sorted {
-                        if item.commit_seq <= expected_seq {
+                        if let Err(err) = crate::wal::ring_codec::validate_v2_frame_len(&item.frame_bytes) {
+                            rejected.push((item.waiter, err));
+                        } else if item.commit_seq <= expected_seq {
                             let err = PgError::internal(format!(
                                 "WAL commit_seq {} must be strictly greater than {}",
                                 item.commit_seq.0, expected_seq.0
@@ -461,5 +463,77 @@ mod tests {
         let rep = read_valid_frames(f.as_ref(), &wal_path, &sb, 0).unwrap();
         assert!(!rep.truncated_tail);
         assert_eq!(rep.frames.iter().map(|fr| fr.commit_seq.0).collect::<Vec<_>>(), vec![2, 3, 4]);
+    }
+
+    #[test]
+    fn group_commit_isolates_malformed_frames() {
+        let mem = Arc::new(MemVfs::new());
+        let db_path = Path::new("/grp_malformed.pga");
+        let wal_path = wal_path_for(db_path);
+        let c = Container::create_with(
+            mem.clone(),
+            db_path,
+            &CreateOptions {
+                page_size: 4096,
+                sync: SyncMode::Full,
+                micro_wal: true,
+                wal_ring_bytes: WAL_V2_MIN_RING_BYTES,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let sb = c.superblock();
+
+        let g = &c.inner.wal_group;
+        let w_valid2 = enqueue(g, 2, 1, 0x22);
+        let w_unaligned = {
+            let waiter = Arc::new(PendingWaiter { done: Mutex::new(None), cv: Condvar::new() });
+            g.lock_mu().queue.push_back(QueuedFrame {
+                commit_seq: CommitSeq(3),
+                frame_bytes: vec![0u8; 100],
+                waiter: Arc::clone(&waiter),
+            });
+            waiter
+        };
+        let w_bad_hdr = {
+            let mut bad = frame(4, 3, 0x44);
+            bad[56..64].copy_from_slice(&u64::MAX.to_le_bytes());
+            let waiter = Arc::new(PendingWaiter { done: Mutex::new(None), cv: Condvar::new() });
+            g.lock_mu().queue.push_back(QueuedFrame {
+                commit_seq: CommitSeq(4),
+                frame_bytes: bad,
+                waiter: Arc::clone(&waiter),
+            });
+            waiter
+        };
+        let w_valid3 = enqueue(g, 3, 2, 0x33);
+        let w_valid5 = enqueue(g, 5, 4, 0x55);
+
+        g.lock_mu().leader_active = true;
+        let path = c.inner.path.clone();
+        g.run_leader_loop(
+            &c.inner.wal,
+            &|reason| c.inner.poison(reason),
+            &|reason| error::poisoned(&path, reason),
+        );
+
+        assert!(take_result(&w_unaligned).unwrap_err().message.contains("not a positive multiple"));
+        assert!(take_result(&w_bad_hdr).unwrap_err().message.contains("overflow"));
+        for w in [w_valid2, w_valid3, w_valid5] {
+            assert_eq!(
+                take_result(&w).unwrap(),
+                GroupCommitOutcome::Appended {
+                    durable_seq: CommitSeq(5),
+                    wake_checkpoint: false,
+                }
+            );
+        }
+        assert!(!c.is_poisoned());
+        assert_eq!(c.wal_durable_seq(), 5);
+
+        let f = mem.open(&wal_path, OpenMode::ReadOnly).unwrap();
+        let rep = read_valid_frames(f.as_ref(), &wal_path, &sb, 0).unwrap();
+        assert!(!rep.truncated_tail);
+        assert_eq!(rep.frames.iter().map(|fr| fr.commit_seq.0).collect::<Vec<_>>(), vec![2, 3, 5]);
     }
 }

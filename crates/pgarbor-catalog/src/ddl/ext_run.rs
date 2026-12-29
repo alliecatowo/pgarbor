@@ -389,7 +389,7 @@ fn resolve_relation_member(env: &CatalogEnv, keyword: &str, name: &QName) -> Res
         ClassRef::Sequence(oid) => (oid, Some(Sequence)),
         ClassRef::Index(oid) => (oid, env.snapshot().index(oid).map(|_| Index)),
         ClassRef::Relation(oid) => (oid, env.snapshot().relation(oid).map(|r| r.kind)),
-        ClassRef::SystemIndex(oid) => (oid, None),
+        ClassRef::SystemIndex(oid) => (oid, Some(Index)),
     };
     if !kind.is_some_and(|k| wanted.contains(&k)) {
         let article = if keyword.eq_ignore_ascii_case("index") { "an" } else { "a" };

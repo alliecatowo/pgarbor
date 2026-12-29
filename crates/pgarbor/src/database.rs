@@ -60,6 +60,8 @@ pub(crate) struct DbInner {
     pub(crate) rebuilt_keys: Mutex<crate::rebuild_keys::Seen>,
     /// When the configuration was last loaded, same unit (`pg_conf_load_time()`).
     pub(crate) conf_load_time_us: AtomicI64,
+    /// Initial `wal_sync_method` configured when the database was opened (restored on RESET).
+    pub(crate) default_wal_sync_method: pgarbor_storage::WalSyncMethod,
     /// The server settings in force.
     pub(crate) server: ServerSettings,
     /// Whether the autovacuum thread was started.
@@ -164,6 +166,7 @@ impl Database {
             .duration_since(pgarbor_common::time::UNIX_EPOCH)
             .map(|d| d.as_micros() as i64)
             .unwrap_or(0);
+        let default_wal_sync_method = engine.wal_sync_method();
         Database {
             inner: Arc::new(DbInner {
                 engine,
@@ -176,6 +179,7 @@ impl Database {
                 reload_hooks: Mutex::new(Vec::new()),
                 rebuilt_keys: Mutex::default(),
                 conf_load_time_us: AtomicI64::new(now_us - PG_EPOCH_OFFSET_US),
+                default_wal_sync_method,
                 server: ServerSettings::default(),
                 autovacuum_runs: AtomicBool::new(false),
                 autovacuum_naptime_override_ms: std::sync::atomic::AtomicU64::new(0),

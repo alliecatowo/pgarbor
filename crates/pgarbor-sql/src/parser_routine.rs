@@ -457,13 +457,16 @@ fn timezone_interval(cx: &mut Cx<'_>) -> Result<String> {
     };
     let text = cx.string_const().ok_or_else(|| cx.fail_here())?;
     let typmod = if let Some(p) = precision {
-        if !(0..=MAX_INTERVAL_PRECISION).contains(&p) {
+        // PG 18.7 `intervaltypmodin` (`timestamp.c:1103-1114`) warns and clamps precision > 6 to 6.
+        // Negative values are already rejected by the parser as `syntax error at or near "-"`.
+        let clamped = p.min(MAX_INTERVAL_PRECISION);
+        if clamped < 0 {
             return Err(PgError::new(
                 SqlState::INVALID_PARAMETER_VALUE,
                 format!("interval({p}) precision must be between 0 and {MAX_INTERVAL_PRECISION}"),
             ));
         }
-        (ivf::FULL_RANGE << 16) | p
+        (ivf::FULL_RANGE << 16) | clamped
     } else {
         let opt_span = cx.peek().span;
         if cx.word("HOUR") {
@@ -750,6 +753,10 @@ mod tests {
             parse_set("SET TIME ZONE INTERVAL(0) '01:00:00.7'").unwrap(),
             RoutineSetting::Set { name: "timezone".into(), values: vec!["interval '+01:00:01'".into()] }
         );
+        assert_eq!(
+            parse_set("SET TIME ZONE INTERVAL(40000) '01:00'").unwrap(),
+            RoutineSetting::Set { name: "timezone".into(), values: vec!["interval '+01:00:00'".into()] }
+        );
     }
 
     #[test]
@@ -766,8 +773,8 @@ mod tests {
         let err = parse_set("SET TIME ZONE INTERVAL '1:00' HOUR TO SECOND").unwrap_err();
         assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
         assert_eq!(err.message, "time zone interval must be HOUR or HOUR TO MINUTE");
-        let err = parse_set("SET TIME ZONE INTERVAL(40000) '01:00'").unwrap_err();
-        assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
-        assert_eq!(err.message, "interval(40000) precision must be between 0 and 6");
+        let err = parse_set("SET TIME ZONE INTERVAL(-1) '01:00'").unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR);
+        assert_eq!(err.message, "syntax error at or near \"-\"");
     }
 }

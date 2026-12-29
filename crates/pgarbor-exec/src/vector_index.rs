@@ -1258,16 +1258,20 @@ unsafe fn fast_dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
     let pb = b.as_ptr();
     let mut s0 = _mm256_setzero_ps();
     let mut s1 = _mm256_setzero_ps();
+    let mut s2 = _mm256_setzero_ps();
+    let mut s3 = _mm256_setzero_ps();
     let mut i = 0usize;
-    while i + 16 <= n {
-        // SAFETY: Caller verified AVX2+FMA; `i + 16 <= n`; `_mm256_loadu_ps` allows unaligned loads.
+    while i + 32 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 32 <= n`; `_mm256_loadu_ps` allows unaligned loads.
         unsafe {
             s0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), s0);
             s1 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i + 8)), _mm256_loadu_ps(pb.add(i + 8)), s1);
+            s2 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i + 16)), _mm256_loadu_ps(pb.add(i + 16)), s2);
+            s3 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i + 24)), _mm256_loadu_ps(pb.add(i + 24)), s3);
         }
-        i += 16;
+        i += 32;
     }
-    if i + 8 <= n {
+    while i + 8 <= n {
         // SAFETY: Caller verified AVX2+FMA; `i + 8 <= n`.
         unsafe {
             s0 = _mm256_fmadd_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)), s0);
@@ -1275,7 +1279,7 @@ unsafe fn fast_dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
         i += 8;
     }
     // SAFETY: Caller verified AVX2.
-    let mut sum = unsafe { hsum_m256(_mm256_add_ps(s0, s1)) };
+    let mut sum = unsafe { hsum_m256(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3))) };
     while i < n {
         sum += a[i] * b[i];
         i += 1;
@@ -1295,18 +1299,24 @@ unsafe fn fast_l2_sq_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
     let pb = b.as_ptr();
     let mut s0 = _mm256_setzero_ps();
     let mut s1 = _mm256_setzero_ps();
+    let mut s2 = _mm256_setzero_ps();
+    let mut s3 = _mm256_setzero_ps();
     let mut i = 0usize;
-    while i + 16 <= n {
-        // SAFETY: Caller verified AVX2+FMA; `i + 16 <= n`.
+    while i + 32 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 32 <= n`.
         unsafe {
             let d0 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)));
             let d1 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i + 8)), _mm256_loadu_ps(pb.add(i + 8)));
+            let d2 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i + 16)), _mm256_loadu_ps(pb.add(i + 16)));
+            let d3 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i + 24)), _mm256_loadu_ps(pb.add(i + 24)));
             s0 = _mm256_fmadd_ps(d0, d0, s0);
             s1 = _mm256_fmadd_ps(d1, d1, s1);
+            s2 = _mm256_fmadd_ps(d2, d2, s2);
+            s3 = _mm256_fmadd_ps(d3, d3, s3);
         }
-        i += 16;
+        i += 32;
     }
-    if i + 8 <= n {
+    while i + 8 <= n {
         // SAFETY: Caller verified AVX2+FMA; `i + 8 <= n`.
         unsafe {
             let d0 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)));
@@ -1315,7 +1325,7 @@ unsafe fn fast_l2_sq_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
         i += 8;
     }
     // SAFETY: Caller verified AVX2.
-    let mut sum = unsafe { hsum_m256(_mm256_add_ps(s0, s1)) };
+    let mut sum = unsafe { hsum_m256(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3))) };
     while i < n {
         let d = a[i] - b[i];
         sum += d * d;
@@ -1337,18 +1347,24 @@ unsafe fn fast_l1_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
     let sign_mask = _mm256_set1_ps(-0.0);
     let mut s0 = _mm256_setzero_ps();
     let mut s1 = _mm256_setzero_ps();
+    let mut s2 = _mm256_setzero_ps();
+    let mut s3 = _mm256_setzero_ps();
     let mut i = 0usize;
-    while i + 16 <= n {
-        // SAFETY: Caller verified AVX2+FMA; `i + 16 <= n`.
+    while i + 32 <= n {
+        // SAFETY: Caller verified AVX2+FMA; `i + 32 <= n`.
         unsafe {
             let d0 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)));
             let d1 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i + 8)), _mm256_loadu_ps(pb.add(i + 8)));
+            let d2 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i + 16)), _mm256_loadu_ps(pb.add(i + 16)));
+            let d3 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i + 24)), _mm256_loadu_ps(pb.add(i + 24)));
             s0 = _mm256_add_ps(s0, _mm256_andnot_ps(sign_mask, d0));
             s1 = _mm256_add_ps(s1, _mm256_andnot_ps(sign_mask, d1));
+            s2 = _mm256_add_ps(s2, _mm256_andnot_ps(sign_mask, d2));
+            s3 = _mm256_add_ps(s3, _mm256_andnot_ps(sign_mask, d3));
         }
-        i += 16;
+        i += 32;
     }
-    if i + 8 <= n {
+    while i + 8 <= n {
         // SAFETY: Caller verified AVX2+FMA; `i + 8 <= n`.
         unsafe {
             let d0 = _mm256_sub_ps(_mm256_loadu_ps(pa.add(i)), _mm256_loadu_ps(pb.add(i)));
@@ -1357,7 +1373,7 @@ unsafe fn fast_l1_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
         i += 8;
     }
     // SAFETY: Caller verified AVX2.
-    let mut sum = unsafe { hsum_m256(_mm256_add_ps(s0, s1)) };
+    let mut sum = unsafe { hsum_m256(_mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3))) };
     while i < n {
         sum += (a[i] - b[i]).abs();
         i += 1;
@@ -1365,61 +1381,153 @@ unsafe fn fast_l1_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
-/// SIMD-accelerated `f32` dot product (NEON / AVX2+FMA with safe scalar fallback for WASM).
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline(always)]
-fn fast_dot_f32(a: &[f32], b: &[f32]) -> f32 {
+fn dot_f32_neon_safe(a: &[f32], b: &[f32]) -> f32 {
+    // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
+    unsafe { fast_dot_f32_neon(a, b) }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn l2_sq_f32_neon_safe(a: &[f32], b: &[f32]) -> f32 {
+    // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
+    unsafe { fast_l2_sq_f32_neon(a, b) }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn l1_f32_neon_safe(a: &[f32], b: &[f32]) -> f32 {
+    // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
+    unsafe { fast_l1_f32_neon(a, b) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+fn dot_f32_avx2_safe(a: &[f32], b: &[f32]) -> f32 {
+    // SAFETY: Caller verified AVX2+FMA before calling or storing this function pointer.
+    unsafe { fast_dot_f32_avx2(a, b) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+fn l2_sq_f32_avx2_safe(a: &[f32], b: &[f32]) -> f32 {
+    // SAFETY: Caller verified AVX2+FMA before calling or storing this function pointer.
+    unsafe { fast_l2_sq_f32_avx2(a, b) }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[inline(always)]
+fn l1_f32_avx2_safe(a: &[f32], b: &[f32]) -> f32 {
+    // SAFETY: Caller verified AVX2+FMA before calling or storing this function pointer.
+    unsafe { fast_l1_f32_avx2(a, b) }
+}
+
+fn cosine_from_dot(dot: f32) -> f32 {
+    if dot.is_finite() { 1.0 - dot.clamp(-1.0, 1.0) } else { f32::NAN }
+}
+
+type F32DistFn = fn(&[f32], &[f32]) -> f32;
+
+fn resolve_dot_fn() -> F32DistFn {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
-        return unsafe { fast_dot_f32_neon(a, b) };
+        return dot_f32_neon_safe;
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
-            return unsafe { fast_dot_f32_avx2(a, b) };
+            return dot_f32_avx2_safe;
         }
     }
     #[allow(unreachable_code)]
-    fast_dot_f32_scalar(a, b)
+    fast_dot_f32_scalar
+}
+
+fn resolve_l2_sq_fn() -> F32DistFn {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        return l2_sq_f32_neon_safe;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            return l2_sq_f32_avx2_safe;
+        }
+    }
+    #[allow(unreachable_code)]
+    fast_l2_sq_f32_scalar
+}
+
+fn resolve_l1_fn() -> F32DistFn {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        return l1_f32_neon_safe;
+    }
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            return l1_f32_avx2_safe;
+        }
+    }
+    #[allow(unreachable_code)]
+    fast_l1_f32_scalar
+}
+
+/// Resolve the flat `f32` metric distance function pointer once per `MemVecStore`,
+/// hoisting both CPU feature detection and `metric` dispatch out of the hot loop.
+fn resolve_dist_fn(metric: VectorMetric) -> Option<F32DistFn> {
+    match metric {
+        VectorMetric::Cosine => {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            {
+                Some(|a, b| cosine_from_dot(dot_f32_neon_safe(a, b)))
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            {
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                    return Some(|a, b| cosine_from_dot(dot_f32_avx2_safe(a, b)));
+                }
+                Some(|a, b| cosine_from_dot(fast_dot_f32_scalar(a, b)))
+            }
+        }
+        VectorMetric::InnerProduct => {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            {
+                Some(|a, b| -dot_f32_neon_safe(a, b))
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            {
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+                    return Some(|a, b| -dot_f32_avx2_safe(a, b));
+                }
+                Some(|a, b| -fast_dot_f32_scalar(a, b))
+            }
+        }
+        VectorMetric::L2 => Some(resolve_l2_sq_fn()),
+        VectorMetric::L1 => Some(resolve_l1_fn()),
+        _ => None,
+    }
+}
+
+/// SIMD-accelerated `f32` dot product (NEON / AVX2+FMA with safe scalar fallback for WASM).
+#[inline(always)]
+fn fast_dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    resolve_dot_fn()(a, b)
 }
 
 /// SIMD-accelerated `f32` squared L2 distance (NEON / AVX2+FMA with safe scalar fallback for WASM).
 #[inline(always)]
 fn fast_l2_sq_f32(a: &[f32], b: &[f32]) -> f32 {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
-        return unsafe { fast_l2_sq_f32_neon(a, b) };
-    }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
-            return unsafe { fast_l2_sq_f32_avx2(a, b) };
-        }
-    }
-    #[allow(unreachable_code)]
-    fast_l2_sq_f32_scalar(a, b)
+    resolve_l2_sq_fn()(a, b)
 }
 
 /// SIMD-accelerated `f32` L1 distance (NEON / AVX2+FMA with safe scalar fallback for WASM).
 #[inline(always)]
 fn fast_l1_f32(a: &[f32], b: &[f32]) -> f32 {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
-        return unsafe { fast_l1_f32_neon(a, b) };
-    }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    {
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
-            // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
-            return unsafe { fast_l1_f32_avx2(a, b) };
-        }
-    }
-    #[allow(unreachable_code)]
-    fast_l1_f32_scalar(a, b)
+    resolve_l1_fn()(a, b)
 }
 
 /// Dense-index in-memory distance evaluator for bulk HNSW construction.
@@ -1436,6 +1544,8 @@ struct MemVecStore {
     flat_f32: Vec<f32>,
     /// Marks zero/invalid vectors when `metric == Cosine` and `flat_dim > 0`.
     is_zero: Vec<bool>,
+    /// Resolved distance function pointer for `flat_f32` (hoists feature detection + metric dispatch).
+    dist_fn: Option<F32DistFn>,
     /// True when all rows fit in the branch-free `f32` distance fast path (no zero vectors for
     /// Cosine, no magnitudes >= 1e15 for L2/IP/L1).
     safe_f32: bool,
@@ -1496,42 +1606,26 @@ impl MemVecStore {
                     }
             }
 
-        Self { metric, elems, flat_dim, flat_f32, is_zero, safe_f32 }
+        let dist_fn = if flat_dim > 0 { resolve_dist_fn(metric) } else { None };
+        Self { metric, elems, flat_dim, flat_f32, is_zero, dist_fn, safe_f32 }
     }
 
     #[inline]
     fn dist(&self, a: usize, b: usize) -> f64 {
-        if self.flat_dim > 0 {
+        if let Some(dist_fn) = self.dist_fn {
+            if !self.safe_f32 && !self.is_zero.is_empty() && (self.is_zero[a] || self.is_zero[b]) {
+                return f64::INFINITY;
+            }
             let dim = self.flat_dim;
             let xa = &self.flat_f32[a * dim..(a + 1) * dim];
             let xb = &self.flat_f32[b * dim..(b + 1) * dim];
-            let d = match self.metric {
-                VectorMetric::Cosine => {
-                    if self.is_zero[a] || self.is_zero[b] {
-                        return f64::INFINITY;
-                    }
-                    let dot = f64::from(fast_dot_f32(xa, xb));
-                    if dot.is_finite() {
-                        1.0 - dot.clamp(-1.0, 1.0)
-                    } else {
-                        elem_distance(self.metric, &self.elems[a], &self.elems[b])
-                    }
-                }
-                VectorMetric::L2 => {
-                    let v = f64::from(fast_l2_sq_f32(xa, xb));
-                    if v.is_finite() { v } else { elem_distance(self.metric, &self.elems[a], &self.elems[b]) }
-                }
-                VectorMetric::InnerProduct => {
-                    let v = -f64::from(fast_dot_f32(xa, xb));
-                    if v.is_finite() { v } else { elem_distance(self.metric, &self.elems[a], &self.elems[b]) }
-                }
-                VectorMetric::L1 => {
-                    let v = f64::from(fast_l1_f32(xa, xb));
-                    if v.is_finite() { v } else { elem_distance(self.metric, &self.elems[a], &self.elems[b]) }
-                }
-                _ => elem_distance(self.metric, &self.elems[a], &self.elems[b]),
-            };
-            if d.is_nan() { f64::INFINITY } else { d }
+            let d = f64::from(dist_fn(xa, xb));
+            if d.is_finite() {
+                d
+            } else {
+                let fallback = elem_distance(self.metric, &self.elems[a], &self.elems[b]);
+                if fallback.is_nan() { f64::INFINITY } else { fallback }
+            }
         } else {
             elem_distance(self.metric, &self.elems[a], &self.elems[b])
         }

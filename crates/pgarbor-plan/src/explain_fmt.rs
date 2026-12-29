@@ -1261,6 +1261,20 @@ impl<'a> Builder<'a> {
         let mut props = with_removed_by_filter(&node.props, actual, text);
         props.retain(|p| p.key != HASH_OUTPUT && p.key != HAS_GROUPING_PROP && p.key != ATTACH_CTES_PROP);
         props.retain(|p| self.opts.costs || p.key != "Foreign File Size");
+        if !text && matches!(&node.kind, NodeKind::SeqScan(s) if s.sample.is_some()) {
+            let mut expanded = Vec::with_capacity(props.len() + 2);
+            for p in props {
+                if p.key == "Sampling"
+                    && let PropValue::Text(s) = &p.value
+                    && let Some(items) = expand_sampling_prop(s)
+                {
+                    expanded.extend(items);
+                } else {
+                    expanded.push(p);
+                }
+            }
+            props = expanded;
+        }
         if let NodeKind::Append(a) = &node.kind
             && a.removed > 0 {
                 props.push(int_prop("Subplans Removed", a.removed as u64));
@@ -1341,12 +1355,7 @@ impl<'a> Builder<'a> {
         let (name, extra): (&str, Vec<(&'static str, Val)>) = match &node.kind {
             NodeKind::Gather(g) => (if g.merge.is_empty() { "Gather" } else { "Gather Merge" }, Vec::new()),
             NodeKind::Result(_) => ("Result", Vec::new()),
-            NodeKind::SeqScan(s) if s.sample.is_some() => {
-                if self.opts.format != ExplainFormat::Text {
-                    return Err(PgError::unimplemented("SQL-23", "EXPLAIN of TABLESAMPLE in a non-text format"));
-                }
-                ("Sample Scan", table_extra(&s.table, verbose))
-            }
+            NodeKind::SeqScan(s) if s.sample.is_some() => ("Sample Scan", table_extra(&s.table, verbose)),
             NodeKind::SeqScan(s) => (crate::explain::seq_scan_name(s), table_extra(&s.table, verbose)),
             NodeKind::IndexScan(s) => {
                 let dir = match s.direction {
@@ -1979,6 +1988,51 @@ fn with_removed_by_filter(props: &[Prop], actual: Option<&NodeActual>, text: boo
         out.push(int("Index Searches", n));
     }
     out
+}
+
+fn expand_sampling_prop(s: &str) -> Option<Vec<Prop>> {
+    let (method, rest) = s.split_once(" (")?;
+    let mut depth = 1usize;
+    let mut in_quote = false;
+    let mut chars = rest.char_indices().peekable();
+    let mut close_idx = None;
+    while let Some((i, ch)) = chars.next() {
+        if in_quote {
+            if ch == '\'' {
+                if matches!(chars.peek(), Some((_, '\''))) {
+                    chars.next();
+                } else {
+                    in_quote = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_quote = true,
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close_idx?;
+    let param = &rest[..close];
+    let tail = rest[close + 1..].trim_start();
+    let mut out = vec![
+        Prop { key: "Sampling Method".to_string(), value: PropValue::Text(method.to_string()) },
+        Prop { key: "Sampling Parameters".to_string(), value: PropValue::List(vec![param.to_string()]) },
+    ];
+    if let Some(seed_rest) = tail.strip_prefix("REPEATABLE (")
+        && let Some(seed) = seed_rest.strip_suffix(')')
+    {
+        out.push(Prop { key: "Repeatable Seed".to_string(), value: PropValue::Text(seed.to_string()) });
+    }
+    Some(out)
 }
 
 fn prop_text(v: &PropValue) -> String {
@@ -3423,5 +3477,60 @@ mod string_list_tests {
         let p_cte = text.find("CTE t_cte").expect("CTE t_cte");
         assert!(p_ss < p_i8 && p_i8 < p_cte, "expected CTE t_cte under i8:\n{text}");
         assert!(!text.contains(ATTACH_CTES_PROP), "internal marker leaked:\n{text}");
+    }
+
+    #[test]
+    fn sample_scan_non_text_formats_emit_pg18_sampling_properties() {
+        use crate::plan::{NodeKind, Prop, PropValue, SeqScan};
+        use pgarbor_sql::ir::{BoundExpr, ExplainFormat, ExplainOptions, SampleMethod, TableSample};
+        use pgarbor_types::TypeId;
+
+        let make_plan = |sampling: &str, with_repeat: bool| {
+            let mut scan = plain_node(NodeKind::SeqScan(SeqScan {
+                table: table_ref(100, "t_sample", "t_sample"),
+                filter: None,
+                with_rowid: false,
+                system: Vec::new(),
+                needed: Vec::new(),
+                sample: Some(Box::new(TableSample {
+                    method: SampleMethod::Bernoulli,
+                    percent: BoundExpr::constant(pgarbor_types::Datum::Float4(10.0), TypeId::FLOAT4),
+                    repeatable: with_repeat
+                        .then(|| BoundExpr::constant(pgarbor_types::Datum::Float8(1.0), TypeId::FLOAT8)),
+                })),
+                tid: None,
+            }));
+            scan.props.push(Prop { key: "Sampling".into(), value: PropValue::Text(sampling.into()) });
+            plan_of(scan, Vec::new())
+        };
+
+        let plan_rep = make_plan("bernoulli (10) REPEATABLE (1)", true);
+        let plan_plain = make_plan("system ((1 + 1))", false);
+        let session = super::ExplainSession::default();
+
+        let json = super::render(&plan_rep, &ExplainOptions { format: ExplainFormat::Json, costs: false, ..ExplainOptions::default() }, &session)
+            .expect("json")
+            .join("\n");
+        assert!(json.contains("\"Node Type\": \"Sample Scan\""), "{json}");
+        assert!(json.contains("\"Sampling Method\": \"bernoulli\""), "{json}");
+        assert!(json.contains("\"Sampling Parameters\": [\"10\"]"), "{json}");
+        assert!(json.contains("\"Repeatable Seed\": \"1\""), "{json}");
+        assert!(!json.contains("\"Sampling\":"), "{json}");
+
+        let yaml = super::render(&plan_rep, &ExplainOptions { format: ExplainFormat::Yaml, costs: false, ..ExplainOptions::default() }, &session)
+            .expect("yaml")
+            .join("\n");
+        assert!(yaml.contains("Sampling Method: \"bernoulli\""), "{yaml}");
+        assert!(yaml.contains("Sampling Parameters: \n"), "{yaml}");
+        assert!(yaml.contains("- \"10\""), "{yaml}");
+        assert!(yaml.contains("Repeatable Seed: \"1\""), "{yaml}");
+
+        let xml = super::render(&plan_plain, &ExplainOptions { format: ExplainFormat::Xml, costs: false, ..ExplainOptions::default() }, &session)
+            .expect("xml")
+            .join("\n");
+        assert!(xml.contains("<Sampling-Method>system</Sampling-Method>"), "{xml}");
+        assert!(xml.contains("<Sampling-Parameters>"), "{xml}");
+        assert!(xml.contains("<Item>(1 + 1)</Item>"), "{xml}");
+        assert!(!xml.contains("Repeatable-Seed"), "{xml}");
     }
 }

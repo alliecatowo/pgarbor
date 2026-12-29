@@ -204,6 +204,9 @@ impl pgarbor_catalog::SessionInfo for ExecSessionInfo<'_, '_> {
     fn cursors(&self) -> Result<Vec<CursorRow>> {
         self.se.services.cursors()
     }
+    fn replication_slots(&self) -> Result<Vec<pgarbor_catalog::session::ReplicationSlotRow>> {
+        self.se.services.replication_slots()
+    }
     fn current_branch(&self) -> Result<Option<String>> {
         self.se.services.current_branch()
     }

@@ -68,6 +68,7 @@ impl AsymmetricVerifier {
         use x509_parser::prelude::FromDer;
         use x509_parser::x509::SubjectPublicKeyInfo;
 
+        validate_expected_kid(expected_kid.as_deref())?;
         if pem_bytes.is_empty() || pem_bytes.len() > MAX_PEM_BYTES {
             return Err(config_error("OIDC PEM input is empty or exceeds size limit"));
         }
@@ -104,9 +105,6 @@ impl AsymmetricVerifier {
         let key = parsed_key.ok_or_else(|| config_error("OIDC PEM input contained no public key or certificate"))?;
         let mut kid_index = HashMap::new();
         if let Some(ref k) = expected_kid {
-            if k.is_empty() {
-                return Err(config_error("OIDC expected kid must not be empty"));
-            }
             kid_index.insert(k.clone(), 0);
         }
         Ok(Self {
@@ -118,6 +116,7 @@ impl AsymmetricVerifier {
 
     /// Load RSA (>= 2048-bit) and P-256 ECDSA signing keys from an RFC 7517 JWKS JSON document.
     pub fn from_jwks_json(jwks_json: &[u8], expected_kid: Option<String>) -> Result<Self> {
+        validate_expected_kid(expected_kid.as_deref())?;
         if jwks_json.is_empty() || jwks_json.len() > MAX_JWKS_BYTES {
             return Err(config_error("OIDC JWKS document is empty or exceeds size limit"));
         }
@@ -317,6 +316,18 @@ fn parse_spki(spki: &x509_parser::x509::SubjectPublicKeyInfo<'_>) -> Result<Asym
         }
         _ => Err(config_error("unsupported OIDC public key algorithm (only RSA and EC P-256 are supported)")),
     }
+}
+
+fn validate_expected_kid(expected_kid: Option<&str>) -> Result<()> {
+    if let Some(kid) = expected_kid {
+        if kid.trim().is_empty() {
+            return Err(config_error("OIDC expected kid must not be empty or whitespace-only"));
+        }
+        if kid.chars().any(char::is_control) {
+            return Err(config_error("OIDC expected kid must not contain control characters"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_der_non_negative_uint(bytes: &[u8]) -> Result<()> {

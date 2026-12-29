@@ -19,6 +19,7 @@ pub use ring::{
     WAL_V2_FRAME_WRAP_PAD, WAL_V2_HEADER_LEN, WAL_V2_MAGIC, WAL_V2_MIN_RING_BYTES,
     WAL_V2_RING_OFFSET, WAL_V2_SLOT_A_OFFSET, WAL_V2_SLOT_B_OFFSET, WAL_V2_VERSION,
 };
+pub use ring_codec::peek_wal_ring_meta;
 pub use v1::{
     frame_len_for, MicroWal, WAL_FRAME_CRC_LEN, WAL_FRAME_HEADER_LEN, WAL_FRAME_MAGIC,
     WAL_HEADER_LEN, WAL_MAGIC,
@@ -136,7 +137,8 @@ pub struct WalRecoveryReport {
     pub ring_meta: Option<WalRingMeta>,
 }
 
-/// Peek the 8-byte magic of an open micro-WAL file.
+/// Peek the 8-byte magic of an open micro-WAL file, checking Slot B when Slot A is corrupt
+/// on a `PGAWAL02`-sized file.
 pub(crate) fn peek_wal_magic(file: &dyn FileIo, path: &Path) -> Result<[u8; 8]> {
     let file_bytes = file.len().map_err(|e| error::read_failed(path, &e))?;
     if file_bytes < 8 {
@@ -148,54 +150,36 @@ pub(crate) fn peek_wal_magic(file: &dyn FileIo, path: &Path) -> Result<[u8; 8]> 
     let mut magic = [0u8; 8];
     file.read_exact_at(0, &mut magic)
         .map_err(|e| error::read_failed(path, &e))?;
+    if magic != WAL_MAGIC && magic != WAL_V2_MAGIC && file_bytes >= ring_codec::WAL_V2_RING_OFFSET {
+        let mut slot_b_magic = [0u8; 8];
+        file.read_exact_at(ring_codec::WAL_V2_SLOT_B_OFFSET, &mut slot_b_magic)
+            .map_err(|e| error::read_failed(path, &e))?;
+        if slot_b_magic == WAL_V2_MAGIC {
+            return Ok(WAL_V2_MAGIC);
+        }
+    }
     Ok(magic)
 }
 
-/// Peek `PGAWAL02` ring metadata from an open micro-WAL sidecar without validating frames.
-/// Returns `Ok(None)` for `PGAWAL01` sidecars.
-pub fn peek_wal_ring_meta(file: &dyn FileIo, path: &Path) -> Result<Option<WalRingMeta>> {
-    let magic = peek_wal_magic(file, path)?;
-    if magic == WAL_MAGIC {
-        return Ok(None);
-    }
-    if magic != WAL_V2_MAGIC {
-        return Err(error::corrupt(format!(
-            "micro-WAL \"{}\" has unrecognized magic",
-            path.display()
-        )));
-    }
-    let file_bytes = file.len().map_err(|e| error::read_failed(path, &e))?;
-    if file_bytes < ring_codec::WAL_V2_RING_OFFSET {
-        return Err(error::corrupt(format!(
-            "PGAWAL02 micro-WAL \"{}\" is truncated: {file_bytes} bytes (headers need {})",
-            path.display(),
-            ring_codec::WAL_V2_RING_OFFSET
-        )));
-    }
-    let mut slot_a = [0u8; ring_codec::WAL_ALIGN as usize];
-    let mut slot_b = [0u8; ring_codec::WAL_ALIGN as usize];
-    file.read_exact_at(0, &mut slot_a)
-        .map_err(|e| error::read_failed(path, &e))?;
-    file.read_exact_at(ring_codec::WAL_ALIGN, &mut slot_b)
-        .map_err(|e| error::read_failed(path, &e))?;
-    let (_slot, hdr) = ring_codec::choose_v2_slot(&slot_a, &slot_b)?;
-    Ok(Some(hdr.ring_meta()))
-}
-
 /// Validate header identity/generation and recover valid frames, dispatching on magic
-/// (`b"PGAWAL01"` vs `b"PGAWAL02"`).
+/// (`b"PGAWAL01"` vs `b"PGAWAL02"`). Checks Slot B when Slot A is corrupt on a
+/// `PGAWAL02`-sized file.
 pub fn read_valid_frames(
     file: &dyn FileIo,
     path: &Path,
     expected_sb: &Superblock,
     expected_page_generation: u64,
 ) -> Result<WalRecoveryReport> {
-    match peek_wal_magic(file, path)? {
-        WAL_MAGIC => v1::read_valid_v1_frames(file, path, expected_sb, expected_page_generation),
-        WAL_V2_MAGIC => {
-            ring::read_v2_recovery(file, path, expected_sb, expected_page_generation).map(|(r, _)| r)
+    match ring_codec::probe_wal_slots(file, path)? {
+        ring_codec::WalSlotProbe::V1 => {
+            v1::read_valid_v1_frames(file, path, expected_sb, expected_page_generation)
         }
-        _ => Err(error::corrupt("micro-WAL header has bad magic")),
+        ring_codec::WalSlotProbe::V2 { file_bytes, slot_a, slot_b } => {
+            ring_codec::read_v2_recovery_with_slots(
+                file, path, expected_sb, expected_page_generation, file_bytes, &slot_a, &slot_b,
+            )
+            .map(|(r, _)| r)
+        }
     }
 }
 

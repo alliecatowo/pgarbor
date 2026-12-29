@@ -812,7 +812,17 @@ fn dense_dot_scalar(a: &[f32], b: &[f32]) -> f64 {
 }
 
 #[inline]
-fn dense_cosine_distance_scalar(a: &[f32], b: &[f32]) -> f64 {
+fn finalize_cosine(dot: f64, na: f64, nb: f64) -> f64 {
+    let denom = (na * nb).sqrt();
+    if denom == 0.0 {
+        return f64::NAN;
+    }
+    let sim = (dot / denom).clamp(-1.0, 1.0);
+    1.0 - sim
+}
+
+#[inline]
+fn dense_cosine_parts_scalar(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let (mut d0, mut d1, mut d2, mut d3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
@@ -837,12 +847,14 @@ fn dense_cosine_distance_scalar(a: &[f32], b: &[f32]) -> f64 {
         na += fx * fx;
         nb += fy * fy;
     }
-    let denom = (na * nb).sqrt();
-    if denom == 0.0 {
-        return f64::NAN;
-    }
-    let sim = (dot / denom).clamp(-1.0, 1.0);
-    1.0 - sim
+    (dot, na, nb)
+}
+
+#[cfg(test)]
+#[inline]
+fn dense_cosine_distance_scalar(a: &[f32], b: &[f32]) -> f64 {
+    let (dot, na, nb) = dense_cosine_parts_scalar(a, b);
+    finalize_cosine(dot, na, nb)
 }
 
 #[inline]
@@ -968,24 +980,57 @@ unsafe fn dense_dot_neon(a: &[f32], b: &[f32]) -> f64 {
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[target_feature(enable = "neon")]
 #[inline]
-unsafe fn dense_cosine_distance_neon(a: &[f32], b: &[f32]) -> f64 {
+unsafe fn dense_cosine_parts_neon(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
     use core::arch::aarch64::*;
     let n = a.len().min(b.len());
     let pa = a.as_ptr();
     let pb = b.as_ptr();
-    let (mut d0, mut d1) = (vdupq_n_f64(0.0), vdupq_n_f64(0.0));
-    let (mut a0_acc, mut a1_acc) = (vdupq_n_f64(0.0), vdupq_n_f64(0.0));
-    let (mut b0_acc, mut b1_acc) = (vdupq_n_f64(0.0), vdupq_n_f64(0.0));
+    let (mut d0, mut d1, mut d2, mut d3) =
+        (vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0));
+    let (mut a0_acc, mut a1_acc, mut a2_acc, mut a3_acc) =
+        (vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0));
+    let (mut b0_acc, mut b1_acc, mut b2_acc, mut b3_acc) =
+        (vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0), vdupq_n_f64(0.0));
     let mut i = 0usize;
-    while i + 4 <= n {
+    while i + 8 <= n {
+        // SAFETY: `i + 8 <= n <= a.len().min(b.len())`; `vld1q_f32` permits unaligned loads.
+        unsafe {
+            let va0 = vld1q_f32(pa.add(i));
+            let vb0 = vld1q_f32(pb.add(i));
+            let va1 = vld1q_f32(pa.add(i + 4));
+            let vb1 = vld1q_f32(pb.add(i + 4));
+            let xa0 = vcvt_f64_f32(vget_low_f32(va0));
+            let yb0 = vcvt_f64_f32(vget_low_f32(vb0));
+            let xa1 = vcvt_high_f64_f32(va0);
+            let yb1 = vcvt_high_f64_f32(vb0);
+            d0 = vfmaq_f64(d0, xa0, yb0);
+            a0_acc = vfmaq_f64(a0_acc, xa0, xa0);
+            b0_acc = vfmaq_f64(b0_acc, yb0, yb0);
+            d1 = vfmaq_f64(d1, xa1, yb1);
+            a1_acc = vfmaq_f64(a1_acc, xa1, xa1);
+            b1_acc = vfmaq_f64(b1_acc, yb1, yb1);
+            let xa2 = vcvt_f64_f32(vget_low_f32(va1));
+            let yb2 = vcvt_f64_f32(vget_low_f32(vb1));
+            let xa3 = vcvt_high_f64_f32(va1);
+            let yb3 = vcvt_high_f64_f32(vb1);
+            d2 = vfmaq_f64(d2, xa2, yb2);
+            a2_acc = vfmaq_f64(a2_acc, xa2, xa2);
+            b2_acc = vfmaq_f64(b2_acc, yb2, yb2);
+            d3 = vfmaq_f64(d3, xa3, yb3);
+            a3_acc = vfmaq_f64(a3_acc, xa3, xa3);
+            b3_acc = vfmaq_f64(b3_acc, yb3, yb3);
+        }
+        i += 8;
+    }
+    if i + 4 <= n {
         // SAFETY: `i + 4 <= n <= a.len().min(b.len())`; `vld1q_f32` permits unaligned loads.
         unsafe {
-            let va = vld1q_f32(pa.add(i));
-            let vb = vld1q_f32(pb.add(i));
-            let xa0 = vcvt_f64_f32(vget_low_f32(va));
-            let yb0 = vcvt_f64_f32(vget_low_f32(vb));
-            let xa1 = vcvt_high_f64_f32(va);
-            let yb1 = vcvt_high_f64_f32(vb);
+            let va0 = vld1q_f32(pa.add(i));
+            let vb0 = vld1q_f32(pb.add(i));
+            let xa0 = vcvt_f64_f32(vget_low_f32(va0));
+            let yb0 = vcvt_f64_f32(vget_low_f32(vb0));
+            let xa1 = vcvt_high_f64_f32(va0);
+            let yb1 = vcvt_high_f64_f32(vb0);
             d0 = vfmaq_f64(d0, xa0, yb0);
             a0_acc = vfmaq_f64(a0_acc, xa0, xa0);
             b0_acc = vfmaq_f64(b0_acc, yb0, yb0);
@@ -995,9 +1040,9 @@ unsafe fn dense_cosine_distance_neon(a: &[f32], b: &[f32]) -> f64 {
         }
         i += 4;
     }
-    let mut dot = vaddvq_f64(vaddq_f64(d0, d1));
-    let mut na = vaddvq_f64(vaddq_f64(a0_acc, a1_acc));
-    let mut nb = vaddvq_f64(vaddq_f64(b0_acc, b1_acc));
+    let mut dot = vaddvq_f64(vaddq_f64(vaddq_f64(d0, d1), vaddq_f64(d2, d3)));
+    let mut na = vaddvq_f64(vaddq_f64(vaddq_f64(a0_acc, a1_acc), vaddq_f64(a2_acc, a3_acc)));
+    let mut nb = vaddvq_f64(vaddq_f64(vaddq_f64(b0_acc, b1_acc), vaddq_f64(b2_acc, b3_acc)));
     while i < n {
         let (fx, fy) = (f64::from(a[i]), f64::from(b[i]));
         dot += fx * fy;
@@ -1005,12 +1050,7 @@ unsafe fn dense_cosine_distance_neon(a: &[f32], b: &[f32]) -> f64 {
         nb += fy * fy;
         i += 1;
     }
-    let denom = (na * nb).sqrt();
-    if denom == 0.0 {
-        return f64::NAN;
-    }
-    let sim = (dot / denom).clamp(-1.0, 1.0);
-    1.0 - sim
+    (dot, na, nb)
 }
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -1168,7 +1208,7 @@ unsafe fn dense_dot_avx2(a: &[f32], b: &[f32]) -> f64 {
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dense_cosine_distance_avx2(a: &[f32], b: &[f32]) -> f64 {
+unsafe fn dense_cosine_parts_avx2(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
     #[cfg(target_arch = "x86")]
     use core::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
@@ -1222,12 +1262,7 @@ unsafe fn dense_cosine_distance_avx2(a: &[f32], b: &[f32]) -> f64 {
         nb += fy * fy;
         i += 1;
     }
-    let denom = (na * nb).sqrt();
-    if denom == 0.0 {
-        return f64::NAN;
-    }
-    let sim = (dot / denom).clamp(-1.0, 1.0);
-    1.0 - sim
+    (dot, na, nb)
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1312,42 +1347,136 @@ pub fn dense_dot(a: &[f32], b: &[f32]) -> f64 {
     dense_dot_scalar(a, b)
 }
 
+/// Every `f32` widens cleanly into `f64` without overflow/underflow when squared
+/// (`f32::MAX^2 ≈ 1.16e77 << f64::MAX`, `min_subnormal^2 ≈ 1.96e-90 >> f64::MIN_POSITIVE`),
+/// and `NaN` / `±Inf` propagate identically through `dense_dot(a, a).sqrt()`.
 pub fn dense_norm(a: &[f32]) -> f64 {
-    let mut s0 = 0.0f64;
-    let mut s1 = 0.0f64;
-    let mut s2 = 0.0f64;
-    let mut s3 = 0.0f64;
-    let mut ac = a.chunks_exact(4);
-    for x in ac.by_ref() {
-        let (x0, x1, x2, x3) = (f64::from(x[0]), f64::from(x[1]), f64::from(x[2]), f64::from(x[3]));
-        s0 += x0 * x0;
-        s1 += x1 * x1;
-        s2 += x2 * x2;
-        s3 += x3 * x3;
-    }
-    let mut rem = 0.0f64;
-    for &x in ac.remainder() {
-        let fx = f64::from(x);
-        rem += fx * fx;
-    }
-    ((s0 + s1) + (s2 + s3) + rem).sqrt()
+    dense_dot(a, a).sqrt()
 }
 
-pub fn dense_cosine_distance(a: &[f32], b: &[f32]) -> f64 {
+#[inline]
+fn dense_cosine_parts(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
-        return unsafe { dense_cosine_distance_neon(a, b) };
+        return unsafe { dense_cosine_parts_neon(a, b) };
     }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
-            return unsafe { dense_cosine_distance_avx2(a, b) };
+            return unsafe { dense_cosine_parts_avx2(a, b) };
         }
     }
     #[allow(unreachable_code)]
-    dense_cosine_distance_scalar(a, b)
+    dense_cosine_parts_scalar(a, b)
+}
+
+pub fn dense_cosine_distance(a: &[f32], b: &[f32]) -> f64 {
+    let (dot, na, nb) = dense_cosine_parts(a, b);
+    finalize_cosine(dot, na, nb)
+}
+
+const HALFVEC_CHUNK: usize = 64;
+
+#[inline]
+fn halfvec_l2_squared(a: &[u16], b: &[u16]) -> f64 {
+    let n = a.len().min(b.len());
+    let mut ba = [0.0f32; HALFVEC_CHUNK];
+    let mut bb = [0.0f32; HALFVEC_CHUNK];
+    let mut sum = 0.0f64;
+    let mut off = 0usize;
+    while off < n {
+        let len = (n - off).min(HALFVEC_CHUNK);
+        for i in 0..len {
+            ba[i] = f16_to_f32(a[off + i]);
+            bb[i] = f16_to_f32(b[off + i]);
+        }
+        sum += dense_l2_squared(&ba[..len], &bb[..len]);
+        off += len;
+    }
+    sum
+}
+
+#[inline]
+fn halfvec_l2(a: &[u16], b: &[u16]) -> f64 {
+    halfvec_l2_squared(a, b).sqrt()
+}
+
+#[inline]
+fn halfvec_dot(a: &[u16], b: &[u16]) -> f64 {
+    let n = a.len().min(b.len());
+    let mut ba = [0.0f32; HALFVEC_CHUNK];
+    let mut bb = [0.0f32; HALFVEC_CHUNK];
+    let mut sum = 0.0f64;
+    let mut off = 0usize;
+    while off < n {
+        let len = (n - off).min(HALFVEC_CHUNK);
+        for i in 0..len {
+            ba[i] = f16_to_f32(a[off + i]);
+            bb[i] = f16_to_f32(b[off + i]);
+        }
+        sum += dense_dot(&ba[..len], &bb[..len]);
+        off += len;
+    }
+    sum
+}
+
+#[inline]
+fn halfvec_norm(a: &[u16]) -> f64 {
+    let mut ba = [0.0f32; HALFVEC_CHUNK];
+    let mut sum = 0.0f64;
+    let mut off = 0usize;
+    while off < a.len() {
+        let len = (a.len() - off).min(HALFVEC_CHUNK);
+        for i in 0..len {
+            ba[i] = f16_to_f32(a[off + i]);
+        }
+        sum += dense_dot(&ba[..len], &ba[..len]);
+        off += len;
+    }
+    sum.sqrt()
+}
+
+#[inline]
+fn halfvec_cosine_distance(a: &[u16], b: &[u16]) -> f64 {
+    let n = a.len().min(b.len());
+    let mut ba = [0.0f32; HALFVEC_CHUNK];
+    let mut bb = [0.0f32; HALFVEC_CHUNK];
+    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    let mut off = 0usize;
+    while off < n {
+        let len = (n - off).min(HALFVEC_CHUNK);
+        for i in 0..len {
+            ba[i] = f16_to_f32(a[off + i]);
+            bb[i] = f16_to_f32(b[off + i]);
+        }
+        let (cd, ca, cb) = dense_cosine_parts(&ba[..len], &bb[..len]);
+        dot += cd;
+        na += ca;
+        nb += cb;
+        off += len;
+    }
+    finalize_cosine(dot, na, nb)
+}
+
+#[inline]
+fn halfvec_l1(a: &[u16], b: &[u16]) -> f64 {
+    let n = a.len().min(b.len());
+    let mut ba = [0.0f32; HALFVEC_CHUNK];
+    let mut bb = [0.0f32; HALFVEC_CHUNK];
+    let mut sum = 0.0f64;
+    let mut off = 0usize;
+    while off < n {
+        let len = (n - off).min(HALFVEC_CHUNK);
+        for i in 0..len {
+            ba[i] = f16_to_f32(a[off + i]);
+            bb[i] = f16_to_f32(b[off + i]);
+        }
+        sum += dense_l1(&ba[..len], &bb[..len]);
+        off += len;
+    }
+    sum
 }
 
 pub fn dense_l1(a: &[f32], b: &[f32]) -> f64 {
@@ -2051,35 +2180,35 @@ pub fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
         "halfvec_l2_distance" => {
             let (a, b) = (Halfvec::parse(text(args, 0)?)?, Halfvec::parse(text(args, 1)?)?);
             check_same_dim(a.data.len(), b.data.len(), "halfvec")?;
-            scalar(Datum::Float8(dense_l2(&a.to_f32_vec(), &b.to_f32_vec())))
+            scalar(Datum::Float8(halfvec_l2(&a.data, &b.data)))
         }
         "halfvec_l2_squared_distance" => {
             let (a, b) = (Halfvec::parse(text(args, 0)?)?, Halfvec::parse(text(args, 1)?)?);
             check_same_dim(a.data.len(), b.data.len(), "halfvec")?;
-            scalar(Datum::Float8(dense_l2_squared(&a.to_f32_vec(), &b.to_f32_vec())))
+            scalar(Datum::Float8(halfvec_l2_squared(&a.data, &b.data)))
         }
         "halfvec_inner_product" => {
             let (a, b) = (Halfvec::parse(text(args, 0)?)?, Halfvec::parse(text(args, 1)?)?);
             check_same_dim(a.data.len(), b.data.len(), "halfvec")?;
-            scalar(Datum::Float8(dense_dot(&a.to_f32_vec(), &b.to_f32_vec())))
+            scalar(Datum::Float8(halfvec_dot(&a.data, &b.data)))
         }
         "halfvec_negative_inner_product" => {
             let (a, b) = (Halfvec::parse(text(args, 0)?)?, Halfvec::parse(text(args, 1)?)?);
             check_same_dim(a.data.len(), b.data.len(), "halfvec")?;
-            scalar(Datum::Float8(-dense_dot(&a.to_f32_vec(), &b.to_f32_vec())))
+            scalar(Datum::Float8(-halfvec_dot(&a.data, &b.data)))
         }
         "halfvec_cosine_distance" => {
             let (a, b) = (Halfvec::parse(text(args, 0)?)?, Halfvec::parse(text(args, 1)?)?);
             check_same_dim(a.data.len(), b.data.len(), "halfvec")?;
-            scalar(Datum::Float8(dense_cosine_distance(&a.to_f32_vec(), &b.to_f32_vec())))
+            scalar(Datum::Float8(halfvec_cosine_distance(&a.data, &b.data)))
         }
         "halfvec_l1_distance" => {
             let (a, b) = (Halfvec::parse(text(args, 0)?)?, Halfvec::parse(text(args, 1)?)?);
             check_same_dim(a.data.len(), b.data.len(), "halfvec")?;
-            scalar(Datum::Float8(dense_l1(&a.to_f32_vec(), &b.to_f32_vec())))
+            scalar(Datum::Float8(halfvec_l1(&a.data, &b.data)))
         }
         "halfvec_dims" => scalar(Datum::Int4(Halfvec::parse(text(args, 0)?)?.data.len() as i32)),
-        "halfvec_l2_norm" => scalar(Datum::Float8(dense_norm(&Halfvec::parse(text(args, 0)?)?.to_f32_vec()))),
+        "halfvec_l2_norm" => scalar(Datum::Float8(halfvec_norm(&Halfvec::parse(text(args, 0)?)?.data))),
         "halfvec_l2_normalize" => {
             let a = Halfvec::parse(text(args, 0)?)?;
             let f = a.to_f32_vec();
@@ -2597,5 +2726,97 @@ mod tests {
         let parsed = Sparsevec::parse(&text).expect("valid sparsevec");
         assert_eq!(parsed.indices, vec![1]);
         assert_eq!(parsed.values, vec![1.0]);
+    }
+
+    fn dense_norm_scalar_ref(a: &[f32]) -> f64 {
+        dense_dot_scalar(a, a).sqrt()
+    }
+
+    #[test]
+    fn simd_and_chunked_halfvec_match_scalar_across_dims_and_specials() {
+        let dims = [0usize, 1, 3, 4, 7, 8, 15, 16, 127, 128, 1536];
+        for dim in dims {
+            let a_f32: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.213 + 0.1).sin() * 3.5).collect();
+            let b_f32: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.317 - 0.2).cos() * 2.75).collect();
+            assert_rel_eq(dense_norm(&a_f32), dense_norm_scalar_ref(&a_f32), &format!("norm dim={dim}"));
+            assert_rel_eq(dense_l2_squared(&a_f32, &b_f32), dense_l2_squared_scalar(&a_f32, &b_f32), &format!("l2sq dim={dim}"));
+            assert_rel_eq(dense_dot(&a_f32, &b_f32), dense_dot_scalar(&a_f32, &b_f32), &format!("dot dim={dim}"));
+            assert_rel_eq(dense_cosine_distance(&a_f32, &b_f32), dense_cosine_distance_scalar(&a_f32, &b_f32), &format!("cos dim={dim}"));
+            assert_rel_eq(dense_l1(&a_f32, &b_f32), dense_l1_scalar(&a_f32, &b_f32), &format!("l1 dim={dim}"));
+
+            let a_h: Vec<u16> = a_f32.iter().map(|&v| f32_to_f16(v).unwrap()).collect();
+            let b_h: Vec<u16> = b_f32.iter().map(|&v| f32_to_f16(v).unwrap()).collect();
+            let a_ref: Vec<f32> = a_h.iter().map(|&h| f16_to_f32(h)).collect();
+            let b_ref: Vec<f32> = b_h.iter().map(|&h| f16_to_f32(h)).collect();
+            assert_rel_eq(halfvec_l2_squared(&a_h, &b_h), dense_l2_squared_scalar(&a_ref, &b_ref), &format!("hv l2sq dim={dim}"));
+            assert_rel_eq(halfvec_l2(&a_h, &b_h), dense_l2_squared_scalar(&a_ref, &b_ref).sqrt(), &format!("hv l2 dim={dim}"));
+            assert_rel_eq(halfvec_dot(&a_h, &b_h), dense_dot_scalar(&a_ref, &b_ref), &format!("hv dot dim={dim}"));
+            assert_rel_eq(halfvec_norm(&a_h), dense_norm_scalar_ref(&a_ref), &format!("hv norm dim={dim}"));
+            assert_rel_eq(halfvec_cosine_distance(&a_h, &b_h), dense_cosine_distance_scalar(&a_ref, &b_ref), &format!("hv cos dim={dim}"));
+            assert_rel_eq(halfvec_l1(&a_h, &b_h), dense_l1_scalar(&a_ref, &b_ref), &format!("hv l1 dim={dim}"));
+        }
+
+        // dense_norm extreme finite f32 values do not overflow/underflow in f64.
+        assert_rel_eq(dense_norm(&[f32::MAX, f32::MAX]), f64::from(f32::MAX) * std::f64::consts::SQRT_2, "norm f32::MAX");
+        let f32_sub = f32::from_bits(1);
+        assert_rel_eq(dense_norm(&[f32_sub, f32_sub]), f64::from(f32_sub) * std::f64::consts::SQRT_2, "norm f32 subnormal");
+        assert_eq!(dense_norm(&[]), 0.0);
+        assert!(dense_norm(&[f32::NAN, 1.0]).is_nan());
+        assert_eq!(dense_norm(&[f32::INFINITY, 1.0]), f64::INFINITY);
+        assert_eq!(dense_norm(&[f32::NEG_INFINITY, 1.0]), f64::INFINITY);
+
+        // halfvec raw f16 NaN, ±Inf, and subnormals across chunk boundaries.
+        let h_sub: u16 = 0x0001; // smallest positive f16 subnormal (2^-24)
+        let h_one: u16 = 0x3C00; // 1.0
+        let h_nan: u16 = 0x7E00; // quiet NaN
+        let h_pinf: u16 = 0x7C00; // +Inf
+        let h_ninf: u16 = 0xFC00; // -Inf
+        for dim in [1usize, 7, 8, 63, 64, 65, 128] {
+            let sub_a = vec![h_sub; dim];
+            let sub_b = vec![h_one; dim];
+            let sub_ar: Vec<f32> = sub_a.iter().map(|&h| f16_to_f32(h)).collect();
+            let sub_br: Vec<f32> = sub_b.iter().map(|&h| f16_to_f32(h)).collect();
+            assert_rel_eq(halfvec_l2_squared(&sub_a, &sub_b), dense_l2_squared_scalar(&sub_ar, &sub_br), "hv sub l2sq");
+            assert_rel_eq(halfvec_dot(&sub_a, &sub_b), dense_dot_scalar(&sub_ar, &sub_br), "hv sub dot");
+            assert_rel_eq(halfvec_norm(&sub_a), dense_norm_scalar_ref(&sub_ar), "hv sub norm");
+            assert_rel_eq(halfvec_cosine_distance(&sub_a, &sub_b), dense_cosine_distance_scalar(&sub_ar, &sub_br), "hv sub cos");
+            assert_rel_eq(halfvec_l1(&sub_a, &sub_b), dense_l1_scalar(&sub_ar, &sub_br), "hv sub l1");
+
+            let mut nan_a = sub_b.clone();
+            nan_a[dim - 1] = h_nan;
+            assert!(halfvec_l2(&nan_a, &sub_b).is_nan());
+            assert!(halfvec_l2_squared(&nan_a, &sub_b).is_nan());
+            assert!(halfvec_dot(&nan_a, &sub_b).is_nan());
+            assert!(halfvec_norm(&nan_a).is_nan());
+            assert!(halfvec_cosine_distance(&nan_a, &sub_b).is_nan());
+            assert!(halfvec_l1(&nan_a, &sub_b).is_nan());
+
+            for inf_h in [h_pinf, h_ninf] {
+                let mut inf_a = sub_b.clone();
+                inf_a[dim - 1] = inf_h;
+                let inf_ar: Vec<f32> = inf_a.iter().map(|&h| f16_to_f32(h)).collect();
+                assert_rel_eq(halfvec_l2_squared(&inf_a, &sub_b), dense_l2_squared_scalar(&inf_ar, &sub_br), "hv inf l2sq");
+                assert_rel_eq(halfvec_dot(&inf_a, &sub_b), dense_dot_scalar(&inf_ar, &sub_br), "hv inf dot");
+                assert_rel_eq(halfvec_norm(&inf_a), dense_norm_scalar_ref(&inf_ar), "hv inf norm");
+                assert_rel_eq(halfvec_cosine_distance(&inf_a, &sub_b), dense_cosine_distance_scalar(&inf_ar, &sub_br), "hv inf cos");
+                assert_rel_eq(halfvec_l1(&inf_a, &sub_b), dense_l1_scalar(&inf_ar, &sub_br), "hv inf l1");
+            }
+        }
+
+        // halfvec dimension mismatch error preserved on all distance functions.
+        for sym in [
+            "halfvec_l2_distance",
+            "halfvec_l2_squared_distance",
+            "halfvec_inner_product",
+            "halfvec_negative_inner_product",
+            "halfvec_cosine_distance",
+            "halfvec_l1_distance",
+        ] {
+            let err = match call(sym, &[Datum::Text("[1,2]".into()), Datum::Text("[1,2,3]".into())]) {
+                Err(e) => e,
+                Ok(_) => panic!("{sym}: expected dimension mismatch error"),
+            };
+            assert_eq!(err.sqlstate, SqlState::DATA_EXCEPTION, "{sym}");
+        }
     }
 }

@@ -617,6 +617,24 @@ pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Bound
     Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(call)), TypeId::TEXT))
 }
 
+/// PG 18.7 `intervaltypmodin` (`timestamp.c:1103-1114`): warn with 22023 and clamp precision > 6 to 6.
+pub(crate) fn clamp_interval_precision(b: &mut Binder, precision: Option<u64>) -> Option<u64> {
+    let max = pgarbor_types::datetime::MAX_INTERVAL_PRECISION as u64;
+    match precision {
+        Some(p) if p > max && p <= i32::MAX as u64 => {
+            b.notice(
+                PgError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    format!("INTERVAL({p}) precision reduced to maximum allowed, {max}"),
+                )
+                .with_severity(pgarbor_common::Severity::Warning),
+            );
+            Some(max)
+        }
+        other => other,
+    }
+}
+
 /// `Expr::Interval`.
 pub fn bind_interval(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     // The literal does not depend on the expression context.
@@ -642,6 +660,7 @@ pub fn bind_interval(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr>
         (Some(p), Some(DateTimeField::Second), None) if iv.fractional_seconds_precision.is_none() => Some(p),
         (Some(_), _, _) => return Err(diag::unsupported_construct("INTERVAL leading field precision", pos)),
     };
+    let precision = clamp_interval_precision(b, precision);
     let fields = interval_fields(iv.leading_field.as_ref(), iv.last_field.as_ref(), pos)?;
     let data_type = DataType::Interval { fields, precision };
     bind_typed_string(b, &data_type, value)

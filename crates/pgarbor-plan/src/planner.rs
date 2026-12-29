@@ -132,6 +132,9 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
     if ctx.options.cursor_scroll && !root.supports_backward_scan() {
         root = crate::join::materialized(&st, root)?;
     }
+    if ctx.options.enable_partitionwise_aggregate {
+        crate::optimizer::parallel_append_agg::push(&st, &mut root);
+    }
     if ctx.options.for_explain {
         if let Some(values) = &ctx.options.start_params {
             prune::prune_at_start(ctx.env, &mut root, &mut prune::Parameters { ctx, values, unknown: false })?;

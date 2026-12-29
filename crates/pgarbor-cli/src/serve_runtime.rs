@@ -532,8 +532,19 @@ fn parse_mask_rule(raw: &str) -> CliResult<pgarbor::MaskRule> {
     }
 }
 
-fn has_control_byte(s: &str) -> bool {
-    s.chars().any(char::is_control)
+fn has_disallowed_control_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+            )
+    })
 }
 
 fn parse_mask_string_array(item: &toml_edit::Item, key: &str, idx: usize) -> CliResult<Vec<String>> {
@@ -551,7 +562,7 @@ fn parse_mask_string_array(item: &toml_edit::Item, key: &str, idx: usize) -> Cli
         if s != s.trim() {
             return Err(CliError::refused(format!("masking rule #{idx} key '{key}' entries must not have leading or trailing whitespace")));
         }
-        if has_control_byte(s) {
+        if has_disallowed_control_char(s) {
             return Err(CliError::refused(format!("masking rule #{idx} key '{key}' entries must not contain NUL or control characters")));
         }
         out.push(s.to_string());
@@ -599,7 +610,7 @@ pub(crate) fn parse_masking_config_toml(text: &str) -> CliResult<pgarbor_wire::c
                     if s != s.trim() {
                         return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not have leading or trailing whitespace")));
                     }
-                    if has_control_byte(s) {
+                    if has_disallowed_control_char(s) {
                         return Err(CliError::refused(format!("masking rule #{idx} key '{key}' must not contain NUL or control characters")));
                     }
                     Ok(s.to_string())
@@ -1183,6 +1194,15 @@ mod tests {
             "[[rules]]\nschema = \"pub\\u0085lic\"\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\n",
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\\u009bd\"\nrule = \"keep\"\n",
             "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_roles = [\"adm\\u0080in\"]\n",
+            // Wave 51: line/paragraph separators and Unicode bidi format chars rejected as well.
+            "[[rules]]\nschema = \"pub\\u2028lic\"\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\\u2029b\"\ncolumn = \"c\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\\u200ed\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\\u200fd\"\nrule = \"keep\"\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_roles = [\"adm\\u202ain\"]\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_roles = [\"adm\\u202ein\"]\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_branches = [\"st\\u2066aging\"]\n",
+            "[[rules]]\ntable = \"u\"\ncolumn = \"c\"\nrule = \"keep\"\nexempt_branches = [\"st\\u2069aging\"]\n",
         ] {
             assert!(parse_masking_config_toml(bad).is_err(), "expected rejected: {bad}");
         }

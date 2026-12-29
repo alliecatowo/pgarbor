@@ -38,6 +38,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+const WAL_SCRATCH_RETAIN_BYTES: usize = 4 * 1024 * 1024;
+
 /// Pre-allocated `PGAWAL02` ring-buffer micro-WAL handle.
 pub struct WalRing {
     file: Option<Box<dyn FileIo>>,
@@ -371,26 +373,30 @@ impl WalRing {
         let file = self.file.as_deref().ok_or_else(|| {
             PgError::internal(format!("micro-WAL \"{}\" handle is closed", self.path.display()))
         })?;
-        let next_cursor = if needs_wrap {
+        let write_res = if needs_wrap {
             let wrap_pad = encode_wrap_pad_frame(wrap_epoch, self.last_commit_seq);
-            if let Err(e) = file.write_all_at(WAL_V2_RING_OFFSET + self.write_cursor, &wrap_pad) {
-                let err = error::write_failed(&self.path, &e);
-                self.poisoned = Some(format!("WAL WrapPad write failed: {}", err.message));
-                return Err(err);
-            }
-            if let Err(e) = file.write_all_at(WAL_V2_RING_OFFSET, &buf[..frame_usize]) {
-                let err = error::write_failed(&self.path, &e);
-                self.poisoned = Some(format!("WAL wrapped append write failed: {}", err.message));
-                return Err(err);
-            }
-            padded_len
+            file.write_all_at(WAL_V2_RING_OFFSET + self.write_cursor, &wrap_pad)
+                .map_err(|e| ("WAL WrapPad write failed", error::write_failed(&self.path, &e)))
+                .and_then(|()| {
+                    file.write_all_at(WAL_V2_RING_OFFSET, &buf[..frame_usize])
+                        .map_err(|e| ("WAL wrapped append write failed", error::write_failed(&self.path, &e)))
+                })
+                .map(|()| padded_len)
         } else {
-            if let Err(e) = file.write_all_at(WAL_V2_RING_OFFSET + self.write_cursor, &buf[..frame_usize]) {
-                let err = error::write_failed(&self.path, &e);
-                self.poisoned = Some(format!("WAL append write failed: {}", err.message));
+            file.write_all_at(WAL_V2_RING_OFFSET + self.write_cursor, &buf[..frame_usize])
+                .map_err(|e| ("WAL append write failed", error::write_failed(&self.path, &e)))
+                .map(|()| self.write_cursor + padded_len)
+        };
+        if self.scratch.capacity() > WAL_SCRATCH_RETAIN_BYTES {
+            self.scratch.clear();
+            self.scratch.shrink_to(WAL_SCRATCH_RETAIN_BYTES);
+        }
+        let next_cursor = match write_res {
+            Ok(c) => c,
+            Err((ctx, err)) => {
+                self.poisoned = Some(format!("{ctx}: {}", err.message));
                 return Err(err);
             }
-            self.write_cursor + padded_len
         };
         if self.sync == SyncMode::Full
             && let Err(e) = sync_wal_file_with(file, &self.path, self.sync_method)

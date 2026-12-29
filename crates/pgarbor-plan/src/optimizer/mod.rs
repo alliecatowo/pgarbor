@@ -23,6 +23,7 @@ mod indxpath;
 mod initsplan;
 mod joinpath;
 mod joinrels;
+pub(crate) mod parallel_append_agg;
 mod pathkeys;
 mod pathnode;
 mod pathnodes;

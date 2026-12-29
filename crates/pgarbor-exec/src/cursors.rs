@@ -506,6 +506,14 @@ pub fn is_kept_masked(session: SessionKey, txn_id: u64, name: &str) -> Result<bo
     })
 }
 
+/// Whether cursor `name` has been held across a transaction boundary (`p.held`) or holds rows
+/// materialized under an active masking role.
+pub fn is_held_or_masked(session: SessionKey, txn_id: u64, name: &str) -> Result<bool> {
+    with_portal(session, txn_id, name, |p| {
+        Ok(p.held || matches!(&*p.source.borrow(), Source::Rows { masked_for: Some(_), .. }))
+    })
+}
+
 fn run_motion(
     cx: Option<&mut ExecContext>,
     session: SessionKey,
@@ -533,10 +541,14 @@ fn run_motion(
                 return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, message));
             }
         }
+    let saved_walk = match &taken {
+        Source::Rows { walk, .. } => Some(*walk),
+        _ => None,
+    };
     let mut motion = Motion { cx, scroll, place, source: taken };
     let mut out = Vec::new();
     let processed = motion.run(dir, count, wanted.then_some(&mut out));
-    let Motion { cx, place, source: taken, .. } = motion;
+    let Motion { cx, place, source: mut taken, .. } = motion;
     let mask_res = if wanted && was_kept_rows && processed.is_ok() {
         if let Source::Rows { masked_for: None, .. } = &taken {
             if let Some(cx) = cx.as_deref() {
@@ -554,6 +566,11 @@ fn run_motion(
     } else {
         Ok(())
     };
+    if mask_res.is_err()
+        && let (Some(prev), Source::Rows { walk, .. }) = (saved_walk, &mut taken)
+    {
+        *walk = prev;
+    }
     let under = match &taken {
         Source::Query(query) => query.stream.position(),
         _ => Vec::new(),
@@ -1055,6 +1072,87 @@ mod tests {
         let err = fetch_kept(session, txn_id, name_v, Direction::Absolute, 1, true).unwrap_err();
         assert_eq!(err.sqlstate, SqlState::INSUFFICIENT_PRIVILEGE);
         close(session, txn_id, name_v)?;
+        Ok(())
+    }
+
+    #[test]
+    fn masking_error_restores_walk_to_match_portal_place() -> Result<()> {
+        use pgarbor_catalog::masking::{MaskPolicy, MaskRegistry, MaskRule};
+        use pgarbor_plan::context::{PlanContext, PlanOptions};
+        use pgarbor_plan::inline::FunctionInlining;
+        use pgarbor_sql::binder::{BindContext, BindSession};
+
+        let guc = crate::context::NoGuc;
+        let services = crate::context::NoServices;
+        let rng = std::cell::Cell::new(7u128);
+        let (kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mut txn = crate::memtxn::MemTxn::new();
+        txn.kv = kv;
+        let se = crate::context::SessionEnv::new(env, pgarbor_types::IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+        let session = cx.se.services.session_key();
+        let txn_id = cx.txn.txn_id();
+
+        let bind_plan = |cx: &mut ExecContext, sql: &str| -> Result<(pgarbor_sql::ir::BoundStatement, Option<Plan>)> {
+            let raw = pgarbor_sql::parse_one(sql)?;
+            let bctx = BindContext {
+                env: &cx.se.env,
+                session: BindSession { database: "postgres".to_string() },
+                io_config: cx.se.io.clone(),
+                statement_timestamp: cx.se.txn_ts,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::bind(&raw, &bctx)?;
+            let pctx = PlanContext {
+                env: &cx.se.env,
+                param_types: bound.param_types.clone(),
+                param_values: None,
+                options: PlanOptions::default(),
+                rows_written: None,
+                notices: Default::default(),
+                functions: FunctionInlining::new(|| Ok(crate::spi::bind_context(cx, &cx.se.env, &[], false).into())),
+            };
+            let plan = pgarbor_plan::plan(&bound.statement, &pctx).ok();
+            Ok((bound.statement, plan))
+        };
+
+        let (stmt, plan) = bind_plan(&mut cx, "CREATE TABLE walk_sync (id int, email text)")?;
+        crate::execute::execute(&stmt, plan.as_ref(), &mut cx)?;
+        let (stmt, plan) = bind_plan(&mut cx, "INSERT INTO walk_sync VALUES (1, 'a@x'), (2, 'b@x')")?;
+        crate::execute::execute(&stmt, plan.as_ref(), &mut cx)?;
+
+        let (_, sel_plan) = bind_plan(&mut cx, "SELECT email FROM walk_sync ORDER BY id")?;
+        let sel_plan = sel_plan.expect("select plan");
+        let name = "c_walk_sync";
+        end_loop(session, name);
+        let mut p = Portal::new(
+            name,
+            sel_plan.output.clone(),
+            Source::rows(vec![vec![Datum::Text("a@x".into())], vec![Datum::Text("b@x".into())]]),
+            true,
+            txn_id,
+        );
+        p.held = true;
+        open(session, p)?;
+
+        // SaltedHash with empty salt forces `apply_result_masking` to return Err.
+        let mut reg = MaskRegistry::new();
+        reg.register(MaskPolicy::new("public", "walk_sync", "email", MaskRule::SaltedHash));
+        cx.stmt.masking = Some(Rc::new(crate::context::MaskConfig {
+            registry: reg,
+            role: "viewer".into(),
+            branch: "main".into(),
+            salt: Vec::new(),
+        }));
+        assert!(fetch(&mut cx, name, Direction::Forward, 1, true).is_err());
+
+        // Clear masking and fetch 1 row: must still return the FIRST row ('a@x'), not 'b@x'.
+        cx.stmt.masking = None;
+        let (rows, n) = fetch(&mut cx, name, Direction::Forward, 1, true)?;
+        assert_eq!(n, 1);
+        assert_eq!(rows, vec![vec![Datum::Text("a@x".into())]]);
+        close(session, txn_id, name)?;
         Ok(())
     }
 }

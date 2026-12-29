@@ -108,6 +108,7 @@ fn ensure_column_live(snap: &CatalogSnapshot, addr: &ObjectAddress) -> Result<()
             Some(ClassRef::SystemIndex(oid)) => {
                 builtin::system_rel(oid).is_some_and(|r| r.columns.iter().any(|c| c.attnum == attnum))
             }
+            Some(ClassRef::Sequence(_)) => (1..=3).contains(&attnum),
             _ => snap.relation(addr.oid).and_then(|r| r.column(attnum)).is_some_and(|c| !c.dropped),
         }
     };
@@ -134,13 +135,20 @@ impl<'a> CatalogTxn<'a> {
         if addr.is_pinned() && addr.class != ObjClass::Role && !self.current_is_superuser(&snap) {
             return Err(ownership::not_owner(&self.env()?, addr, None)?);
         }
-        // Columns of indexes cannot carry comments (PG 18.7 `comment.c:93-105`, matching `seclabel.rs`).
+        // Columns can only carry comments on tables, views, matviews, composite types, foreign tables,
+        // and partitioned tables (PG 18.7 `comment.c:93-105`, matching `seclabel.rs`).
         if addr.is_column()
-            && let Some(ClassRef::Index(oid) | ClassRef::SystemIndex(oid)) = snap.class(addr.oid)
+            && let Some((_, name, kind)) = snap.class_identity(addr.oid)
+            && !matches!(
+                kind,
+                RelKind::Table
+                    | RelKind::View
+                    | RelKind::MatView
+                    | RelKind::CompositeType
+                    | RelKind::ForeignTable
+                    | RelKind::PartitionedTable
+            )
         {
-            let (_, name, kind) = snap
-                .class_identity(oid)
-                .ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
             return Err(errors::operation_not_supported_for(
                 &format!("cannot set comment on relation \"{name}\""),
                 crate::ddl::alter_table::kind_plural(kind),
@@ -717,6 +725,43 @@ mod tests {
         assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
         assert_eq!(err.message, format!("cannot set comment on relation \"{}\"", sys_idx.name));
         assert_eq!(err.detail.as_deref(), Some("This operation is not supported for indexes."));
+        Ok(())
+    }
+
+    #[test]
+    fn comment_on_sequence_column_is_42809_and_missing_is_42703() -> Result<()> {
+        use crate::ddl::spec::{CreateSequenceSpec, SequenceOptions};
+        use crate::testing;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut seq_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            seq_oid = t
+                .create_sequence(&CreateSequenceSpec {
+                    namespace: 2200,
+                    name: "s_cmt".into(),
+                    owner: 10,
+                    persistence: Persistence::Permanent,
+                    options: SequenceOptions::default(),
+                    owned_by: None,
+                    if_not_exists: false,
+                })?
+                .expect("created sequence");
+            Ok(())
+        })?;
+
+        // last_value (1), log_cnt (2), is_called (3) -> 42809 (PG 18.7 `comment.c:93-105`).
+        for attnum in 1..=3 {
+            let err = testing::run(&mut kv, &env, |t| t.comment_on(&ObjectAddress::column(seq_oid, attnum), Some("x")))
+                .unwrap_err();
+            assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
+            assert_eq!(err.message, "cannot set comment on relation \"s_cmt\"");
+            assert_eq!(err.detail.as_deref(), Some("This operation is not supported for sequences."));
+        }
+        // Nonexistent column on a sequence -> 42703.
+        let err = testing::run(&mut kv, &env, |t| t.comment_on(&ObjectAddress::column(seq_oid, 4), Some("x")))
+            .unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_COLUMN);
         Ok(())
     }
 }

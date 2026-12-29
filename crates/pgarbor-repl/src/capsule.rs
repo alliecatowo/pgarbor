@@ -318,6 +318,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
     let (mut exec_dyn, mut exec_dyn_secret, mut just_saw_exec_lit, mut last_exec_secret) = (false, false, false, false);
     let (mut exec_cast_expect, mut exec_cast_after_ident, mut exec_cast_saw_dot) = (false, false, false);
     let mut exec_cast_typmod_depth: Option<usize> = None;
+    let (mut saw_exec_cast_kw, mut exec_cast_parens) = (false, Vec::<usize>::new());
     let mut exec_concat_tail = String::new();
     let (mut saw_create, mut saw_create_or, mut saw_create_fn, mut saw_fn_as) = (false, false, false, false);
     let (mut pending_set_cfg, mut set_cfg_stack) = (false, Vec::<(u8, usize)>::new());
@@ -352,7 +353,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false; saw_json_arrow = false;
             let was_saw_execute = saw_execute;
             let was_saw_execute_dot = saw_execute_dot;
-            saw_execute = false; saw_execute_schema = false; saw_execute_dot = false;
+            saw_execute = false; saw_execute_schema = false; saw_execute_dot = false; saw_exec_cast_kw = false;
             if saw_do_lang { saw_do_lang = false; } else { saw_do = false; }
             if was_saw_execute || was_saw_execute_dot {
                 if is_exec_dyn_fn(&lower) {
@@ -397,7 +398,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             let was_dyn_exec = !was_lang_name && exec_dyn;
             let was_exec_body = !was_lang_name && (saw_do || was_exec_start || was_fn_body || (was_dyn_exec && !exec_dyn_secret));
             if was_lang_name { saw_do_lang = false; } else { saw_do = false; saw_execute = false; saw_execute_schema = false; saw_execute_dot = false; }
-            just_saw_exec_lit = false; exec_cast_expect = false; exec_cast_after_ident = false; exec_cast_saw_dot = false; exec_cast_typmod_depth = None;
+            just_saw_exec_lit = false; exec_cast_expect = false; exec_cast_after_ident = false; exec_cast_saw_dot = false; exec_cast_typmod_depth = None; saw_exec_cast_kw = false;
             if was_fn_body { saw_fn_as = false; saw_create_fn = false; }
             if was_dyn_exec && exec_dyn_secret {
                 out.push_str("[REDACTED_SECRET]");
@@ -448,7 +449,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 let was_dyn_exec = exec_dyn;
                 let was_exec_body = saw_do || was_exec_start || was_fn_body || (was_dyn_exec && !exec_dyn_secret);
                 saw_do = false; saw_execute = false; saw_execute_schema = false; saw_execute_dot = false; saw_do_lang = false;
-                just_saw_exec_lit = false; exec_cast_expect = false; exec_cast_after_ident = false; exec_cast_saw_dot = false; exec_cast_typmod_depth = None;
+                just_saw_exec_lit = false; exec_cast_expect = false; exec_cast_after_ident = false; exec_cast_saw_dot = false; exec_cast_typmod_depth = None; saw_exec_cast_kw = false;
                 if was_fn_body { saw_fn_as = false; saw_create_fn = false; }
                 if was_dyn_exec && exec_dyn_secret {
                     out.push_str("[REDACTED_SECRET]");
@@ -488,7 +489,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 if adv > 0 { out.push_str(tag); i = end + adv; } else { break; }
             } else {
                 let s = i; i += 1; saw_json_arrow = false;
-                just_saw_exec_lit = false; exec_cast_expect = false; exec_cast_after_ident = false; exec_cast_saw_dot = false; exec_cast_typmod_depth = None;
+                just_saw_exec_lit = false; exec_cast_expect = false; exec_cast_after_ident = false; exec_cast_saw_dot = false; exec_cast_typmod_depth = None; saw_exec_cast_kw = false;
                 while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
                 out.push_str(&sql[s..i]);
                 if i > s + 1 && (active || (exec_dyn && exec_dyn_secret)) && let Ok(n) = sql[s + 1..i].parse::<usize>() { secret_params.push(n); }
@@ -509,6 +510,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             saw_execute = false;
             saw_execute_schema = false;
             saw_execute_dot = false;
+            saw_exec_cast_kw = false;
             if !keep_do_for_lang && !consume_lang_name { saw_do = false; }
             let prev_just_exec = just_saw_exec_lit;
             let prev_exec_cast_expect = exec_cast_expect;
@@ -526,6 +528,8 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             if was_saw_execute || was_saw_execute_dot {
                 if is_exec_dyn_fn(&lower) || (was_saw_execute && lower == "select") {
                     exec_dyn = true;
+                } else if was_saw_execute && lower == "cast" {
+                    saw_exec_cast_kw = true;
                 } else if was_saw_execute && lower == "pg_catalog" {
                     saw_execute_schema = true;
                 } else if was_saw_execute && matches!(lower.as_str(), "function" | "procedure") {
@@ -541,6 +545,11 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 "replace" if prev_saw_create_or => { saw_create = true; }
                 "function" | "procedure" if prev_saw_create && !was_saw_execute => { saw_create_fn = true; saw_fn_as = false; }
                 "as" if saw_create_fn && paren_depth == 0 => { saw_fn_as = true; }
+                "as" if prev_just_exec && exec_cast_parens.last() == Some(&paren_depth) => {
+                    exec_cast_expect = true;
+                    exec_cast_saw_dot = false;
+                    exec_cast_typmod_depth = None;
+                }
                 "using" if prev_just_exec || exec_dyn => {
                     exec_dyn = true;
                     exec_dyn_secret |= last_exec_secret;
@@ -591,7 +600,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
         } else {
             if b == b'|' && bytes.get(i + 1) == Some(&b'|') {
                 pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false;
-                saw_json_arrow = false; saw_do = false; saw_execute = false; saw_execute_schema = false; saw_execute_dot = false; saw_do_lang = false;
+                saw_json_arrow = false; saw_do = false; saw_execute = false; saw_execute_schema = false; saw_execute_dot = false; saw_do_lang = false; saw_exec_cast_kw = false;
                 if just_saw_exec_lit || exec_dyn {
                     exec_dyn = true;
                     exec_dyn_secret |= last_exec_secret;
@@ -604,7 +613,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             }
             if b == b':' && bytes.get(i + 1) == Some(&b':') {
                 pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false;
-                saw_json_arrow = false; saw_do = false; saw_execute = false; saw_execute_schema = false; saw_execute_dot = false; saw_do_lang = false;
+                saw_json_arrow = false; saw_do = false; saw_execute = false; saw_execute_schema = false; saw_execute_dot = false; saw_do_lang = false; saw_exec_cast_kw = false;
                 exec_cast_expect = just_saw_exec_lit;
                 just_saw_exec_lit = false;
                 exec_cast_after_ident = false; exec_cast_saw_dot = false; exec_cast_typmod_depth = None;
@@ -614,7 +623,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
             }
             if !b.is_ascii_whitespace() && b != b'(' { pending_set_cfg = false; pending_kv_fn = false; pending_wrap_fn = false; }
             if !b.is_ascii_whitespace() { saw_json_arrow = false; saw_do = false; saw_do_lang = false; saw_execute_dot = false; }
-            if !b.is_ascii_whitespace() && b != b'(' { saw_execute = false; }
+            if !b.is_ascii_whitespace() && b != b'(' { saw_execute = false; saw_exec_cast_kw = false; }
             if !b.is_ascii_whitespace() && b != b'.' { saw_execute_schema = false; }
             let keep_exec_cast = b.is_ascii_whitespace()
                 || (b == b'.' && exec_cast_after_ident && !exec_cast_saw_dot)
@@ -645,7 +654,12 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                 }
                 b'(' => {
                     paren_depth += 1;
-                    if exec_cast_after_ident && exec_cast_typmod_depth.is_none() {
+                    if saw_exec_cast_kw {
+                        saw_exec_cast_kw = false;
+                        pending_wrap_fn = false;
+                        exec_cast_parens.push(paren_depth);
+                        saw_execute = true;
+                    } else if exec_cast_after_ident && exec_cast_typmod_depth.is_none() {
                         exec_cast_typmod_depth = Some(paren_depth);
                         exec_cast_after_ident = false;
                     } else if pending_set_cfg { pending_set_cfg = false; set_cfg_stack.push((1, paren_depth)); }
@@ -672,6 +686,9 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                         exec_cast_expect = false;
                         exec_cast_after_ident = false;
                         exec_cast_saw_dot = false;
+                        if exec_cast_parens.last() == Some(&paren_depth) {
+                            exec_cast_parens.pop();
+                        }
                     }
                     if capturing_cols && paren_depth == 1 { capturing_cols = false; }
                     if paren_depth == 1 {
@@ -707,7 +724,7 @@ fn redact_sql_depth(sql: &str, depth: usize) -> (String, Vec<usize>) {
                     last_ident.clear(); saw_insert = false; saw_update = false; saw_update_set = false; saw_update_set_lhs = false;
                     capturing_cols = false; in_insert_from = false; saw_do = false; saw_execute = false; saw_execute_schema = false; saw_execute_dot = false; saw_do_lang = false; saw_json_arrow = false;
                     exec_dyn = false; exec_dyn_secret = false; just_saw_exec_lit = false; last_exec_secret = false; exec_concat_tail.clear();
-                    exec_cast_expect = false; exec_cast_after_ident = false; exec_cast_saw_dot = false; exec_cast_typmod_depth = None;
+                    exec_cast_expect = false; exec_cast_after_ident = false; exec_cast_saw_dot = false; exec_cast_typmod_depth = None; saw_exec_cast_kw = false; exec_cast_parens.clear();
                     saw_create = false; saw_create_or = false; saw_create_fn = false; saw_fn_as = false;
                     pending_cols.clear(); insert_cols.clear(); values_cols = None; select_cols = None;
                     set_cfg_stack.clear(); kv_frames.clear(); secret_fn_depths.clear(); secret_rhs_frames.clear(); case_stack.clear();

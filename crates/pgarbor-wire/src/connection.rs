@@ -84,6 +84,15 @@ fn fatal_state(state: SqlState, message: impl Into<String>) -> PgError {
     PgError::new(state, message).with_severity(Severity::Fatal)
 }
 
+fn sanitize_masking_branch_error(
+    conn_id: u64,
+    id: pgarbor_common::BranchId,
+    error: &PgError,
+) -> PgError {
+    eprintln!("pgarbor-wire: connection {conn_id} failed to resolve branch {id} for masking: {error}");
+    fatal_state(SqlState::INTERNAL_ERROR, "cannot resolve branch name for masking")
+}
+
 fn register_session_branch(
     shared: &Shared,
     conn_id: u64,
@@ -286,7 +295,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
                 }
                 Err(error) => {
                     inc_error(shared);
-                    send_fatal(&mut io, error);
+                    send_fatal(&mut io, sanitize_masking_branch_error(conn_id, id, &error));
                     session.close();
                     io.shutdown();
                     return Ok(());
@@ -401,3 +410,30 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
 #[cfg(test)]
 #[path = "connection_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod masking_error_tests {
+    use super::*;
+
+    #[test]
+    fn masking_branch_error_does_not_leak_branch_uuid() {
+        let id = pgarbor_common::BranchId([0xab; 16]);
+        let uuid = id.to_hyphenated();
+        let raw = PgError::new(
+            SqlState(*b"58030"),
+            format!("storage failure reading branch {uuid}"),
+        )
+        .with_detail(format!("branch id={uuid}"))
+        .with_hint(format!("check branch {uuid}"))
+        .with_context_line(format!("lookup {uuid}"));
+
+        let sanitized = sanitize_masking_branch_error(42, id, &raw);
+        assert_eq!(sanitized.severity, Severity::Fatal);
+        assert_eq!(sanitized.sqlstate, SqlState::INTERNAL_ERROR);
+        assert_eq!(sanitized.message, "cannot resolve branch name for masking");
+        assert!(!sanitized.message.contains(&uuid));
+        assert!(sanitized.detail.is_none());
+        assert!(sanitized.hint.is_none());
+        assert!(sanitized.context.is_none());
+    }
+}

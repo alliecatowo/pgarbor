@@ -1109,16 +1109,57 @@ fn jwks_high_key_count_indexed_lookup_and_empty_kid() {
 }
 
 #[test]
-fn from_pem_rejects_empty_expected_kid() {
+fn from_pem_and_jwks_reject_invalid_expected_kid_before_parsing() {
     let valid_n = URL_SAFE_NO_PAD.decode(TEST_RSA_A_N).expect("decode modulus");
     let mut minimal_n = vec![0x00];
     minimal_n.extend_from_slice(&valid_n);
     let rsa_pem = build_rsa_spki_pem(&minimal_n, &[1, 0, 1]);
+    let jwks = format!(
+        r#"{{"keys":[{{"kty":"RSA","use":"sig","kid":"k1","n":"{TEST_RSA_A_N}","e":"{TEST_RSA_A_E}"}}]}}"#
+    );
+
     assert!(AsymmetricVerifier::from_pem(rsa_pem.as_bytes(), None).is_ok());
     assert!(AsymmetricVerifier::from_pem(rsa_pem.as_bytes(), Some("k1".into())).is_ok());
-    let err = AsymmetricVerifier::from_pem(rsa_pem.as_bytes(), Some(String::new()))
-        .expect_err("empty expected_kid must be rejected");
-    assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+    assert!(AsymmetricVerifier::from_jwks_json(jwks.as_bytes(), Some("k1".into())).is_ok());
+
+    let bad_kids = [
+        "",
+        " ",
+        "   \t\n  ",
+        "\t",
+        "\n",
+        "k\n1",
+        "k\r1",
+        "k\01",
+        "k\t1",
+        "k\u{0001}1",
+        "k\u{007f}1",
+        "k\u{0085}1",
+    ];
+    for bad in bad_kids {
+        // Must reject before PEM parsing (even on malformed/empty input).
+        for input in [rsa_pem.as_bytes(), b"not valid pem".as_slice(), b"".as_slice()] {
+            let err = AsymmetricVerifier::from_pem(input, Some(bad.into()))
+                .expect_err("invalid expected_kid must be rejected in from_pem");
+            assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE, "bad={bad:?}");
+            assert!(
+                err.message.contains("OIDC expected kid"),
+                "expected kid validation must run before PEM parsing for bad={bad:?}, got: {}",
+                err.message
+            );
+        }
+        // Must reject before JWKS parsing (even on malformed/empty input).
+        for input in [jwks.as_bytes(), b"not valid json".as_slice(), b"".as_slice()] {
+            let err = AsymmetricVerifier::from_jwks_json(input, Some(bad.into()))
+                .expect_err("invalid expected_kid must be rejected in from_jwks_json");
+            assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE, "bad={bad:?}");
+            assert!(
+                err.message.contains("OIDC expected kid"),
+                "expected kid validation must run before JWKS parsing for bad={bad:?}, got: {}",
+                err.message
+            );
+        }
+    }
 }
 
 #[test]
