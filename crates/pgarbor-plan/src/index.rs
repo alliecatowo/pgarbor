@@ -1568,7 +1568,6 @@ pub(crate) fn index_ref(idx: &Index) -> IndexRef {
 }
 
 /// Index scan node over `idx` with the chosen match (or none: an ordered full index scan).
-#[allow(clippy::too_many_arguments)]
 fn index_scan_node(
     st: &PlannerState,
     scan: &LogicalScan,
@@ -1985,7 +1984,6 @@ fn bitmap_by(quals: &[BoundExpr], uses: Vec<BoundExpr>) -> Vec<BoundExpr> {
 }
 
 /// The cheapest way to read the table for what is `wanted` of its rows, `None` if there is none.
-#[allow(clippy::too_many_arguments)]
 fn best_way<'c>(
     env: &CatalogEnv,
     options: &PlanOptions,
@@ -2425,27 +2423,6 @@ impl IndexMatch {
     }
 }
 
-/// Match `quals` against index `index_oid` of table `table_oid` for range-table entry `rt_index`.
-/// `None` when nothing matches. Pure function over the catalog snapshot (`st.ctx.env`).
-pub fn match_index(
-    st: &mut PlannerState,
-    table_oid: pgarbor_common::Oid,
-    rt_index: u32,
-    index_oid: pgarbor_common::Oid,
-    quals: &[BoundExpr],
-) -> Result<Option<IndexMatch>> {
-    let env = st.ctx.env;
-    let idx = match env.snapshot().index(index_oid) {
-        Some(idx) => idx,
-        None => return Ok(None),
-    };
-    let Some(usable) = index_usable(st, idx, table_oid, rt_index, quals)? else {
-        return Ok(None);
-    };
-    let infos = collect_infos(env, quals, rt_index, false);
-    Ok(build_match(env, idx, &usable, quals, &infos, rt_index, false))
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -2630,9 +2607,9 @@ mod tests {
         assert_eq!(s.index.name, "t_pkey");
         assert_eq!(s.bounds.eq, vec![KeyEq::Value(int4(5))]);
         assert!(s.filter.is_none());
-        let pk = index_oid(&env, tbl, "t_pkey").ok_or_else(|| PgError::internal("no t_pkey"))?;
-        let m = match_index(&mut st, tbl, 1, pk, &quals)?.ok_or_else(|| PgError::internal("no match"))?;
-        assert!(m.unique_point);
+        let cands = candidates(&mut st, &scan, &s.table, &Wanted::default())?;
+        let pk = cands.iter().find(|c| c.idx.name == "t_pkey").ok_or_else(|| PgError::internal("no t_pkey"))?;
+        assert!(pk.m.as_ref().is_some_and(|m| m.unique_point));
         Ok(())
     }
 

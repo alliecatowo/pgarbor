@@ -147,37 +147,9 @@ fn categorize(env: &dyn TypeEnv, ty: TypeId) -> Cat {
 /// from the datum variant.
 fn variant_type(d: &Datum) -> TypeId {
     match d {
-        Datum::Null | Datum::Array(_) => TypeId::UNKNOWN,
-        Datum::Bool(_) => TypeId::BOOL,
-        Datum::Int2(_) => TypeId::INT2,
-        Datum::Int4(_) => TypeId::INT4,
-        Datum::Int8(_) => TypeId::INT8,
-        Datum::Float4(_) => TypeId::FLOAT4,
-        Datum::Float8(_) => TypeId::FLOAT8,
-        Datum::Numeric(_) => TypeId::NUMERIC,
+        // Keep plain TEXT here even for aclitem-shaped strings, unlike `record::natural_type`.
         Datum::Text(_) => TypeId::TEXT,
-        Datum::Bytea(_) => TypeId::BYTEA,
-        Datum::Bits(_) => TypeId::of(oids::BIT),
-        Datum::TsVector(_) => TypeId::of(oids::TSVECTOR),
-        Datum::TsQuery(_) => TypeId::of(oids::TSQUERY),
-        Datum::Uuid(_) => TypeId::UUID,
-        Datum::Date(_) => TypeId::DATE,
-        Datum::Time(_) => TypeId::TIME,
-        Datum::TimeTz(..) => TypeId::TIMETZ,
-        Datum::Timestamp(_) => TypeId::TIMESTAMP,
-        Datum::TimestampTz(_) => TypeId::TIMESTAMPTZ,
-        Datum::Interval(_) => TypeId::INTERVAL,
-        Datum::Json(_) => TypeId::JSON,
-        Datum::Jsonb(_) => TypeId::JSONB,
-        Datum::Oid(_) => TypeId::OID,
-        Datum::Char(_) => TypeId::CHAR,
-        Datum::Record(_) => TypeId::RECORD,
-        Datum::Range(r) => TypeId::of(r.type_oid),
-        Datum::Multirange(m) => TypeId::of(m.type_oid),
-        Datum::Geo(geo) => TypeId::of(geo.type_oid()),
-        Datum::Inet(_) => TypeId::of(crate::oids::INET),
-        Datum::MacAddr(_) => TypeId::of(crate::oids::MACADDR),
-        Datum::MacAddr8(_) => TypeId::of(crate::oids::MACADDR8),
+        other => crate::record::natural_type(other).unwrap_or(TypeId::UNKNOWN),
     }
 }
 

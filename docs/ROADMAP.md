@@ -7,15 +7,17 @@ The issues hold the details and the progress. This page holds the order.
 Every recorded PostgreSQL case passes, and real applications run without changes.
 Progress: [PARITY.md](PARITY.md). This comes first.
 
-Verified at Wave 28 (`5c05530ec`, PR `#427`):
+Verified at Wave 29 (`dd27bf71c`, PR `#434`):
 - PG 18.7 regression suite (`--features regress-library`, standalone): **234 / 235** (**16** diff lines — ONLY `misc_functions:16`, the intentional single-file copy-on-write architecture boundary)
 - PG 18.7 isolation suite (standalone): **130 / 130** (**0** diff lines)
-- Recorded corpus (`./check`): **5,826 / 5,837** on macOS (0 regressions; 2 known macOS fp last-digit diffs, 9 unrecordable on oracle)
-- Rust tests (`nextest --profile ci`): **7,494 / 7,494** (11 skipped, `49.4s`)
-- Random differential fuzz vs PG 18.7: **3,000 queries / 9,000 runs, 0 wrong rows** (`7.5s`; `seed 99007 #35` verified as nondeterministic ICU `'B'` vs `'b'` spelling with identical counts)
-- Bundled extensions: **48**; drop-in matrices: `supabase_dropin_matrix.py` (`wal_level=logical`) **48 / 48**, `orm_dropin_matrix.py` (`sqlalchemy` + `pgvector`) **13 / 13** (incl. 9/9 MCP tools), `driver_matrix.py` (TLSv1.3 `require`/`verify-ca`/`verify-full` + bidirectional `pg_dump`) **10 / 10 ALL PASS**, live `tests/apps/sqlx` (`sqlx 0.8.6`) **16 / 16 PASS**
-- 6 `#215` fixes: O(dirty) IOS visibility (`107 -> 10` buffers / `1.720 -> 0.097 ms`), `HashMemory::new` bucket cap, selective method IOS narrowing, `dump.rs` ACL ordering before expression indexes, `shell`/`sql_script` `standard_conforming_strings=off`, `session.rs` advisory locks released before temp-table drop
+- Recorded corpus (`./check`): **5,826 / 5,837** on macOS (`11.9s`; 0 regressions; 2 known macOS fp last-digit diffs, 9 unrecordable on oracle)
+- Rust tests (`nextest --profile ci`): **7,506 / 7,506** (`56.8s`)
+- Random differential fuzz vs PG 18.7: **3,000 queries / 0 new wrong rows** (`seed 99007 #35` verified as nondeterministic ICU `'B'` vs `'b'` spelling with identical counts)
+- Bundled extensions: **52** (+`pg_surgery 1.0`, `pageinspect 1.12`, `pg_walinspect 1.1`, `pg_logicalinspect 1.0`); drop-in matrices: `supabase_dropin_matrix.py` (`wal_level=logical`) **48 / 48**, `orm_dropin_matrix.py` (`sqlalchemy` + `pgvector`) **13 / 13** (incl. 9/9 MCP tools), `driver_matrix.py` (TLSv1.3 `require`/`verify-ca`/`verify-full` + bidirectional `pg_dump`) **10 / 10 ALL PASS**, live `tests/apps/sqlx` (`sqlx 0.8.6`) **16 / 16 PASS**
+- Live `SIGKILL` (`kill -9`) crash-recovery torture (`tests/apps/crash_torture.py`, `fsync=on, synchronous_commit=on, max_prepared_transactions=16`): **5 / 5 rounds PASS**, **1,136** committed txns verified (**0 lost**), **512** must-not-exist rows absent (**0 ghosts**), **2** in-doubt 2PC txns recovered & rolled back cleanly, `doctor` exit code **`0`** every round, secondary branch isolation intact, HNSW **`recall@5 = 1.0000`** (distance-exact) after every crash
+- Wave 29 `#215` fixes & speedups: hash partition modulus limit (`XX000`), constant `ROW(...)` partition bound folding, BRIN `EXPLAIN ANALYZE` `found_rows` accuracy, ASCII `SourceMap` fast path, plain `VALUES` collation skip, zero-alloc `next_into` for `Filter`/`Project`/`HashJoin`
 - Hygiene: **0** non-test `#[allow(dead_code)]` across `crates/*/src/`
+- Audits (Wave 29 baseline): [Security & crash audit](audits/2026-12-security-crash-audit.md) · [Distribution & lightweight audit](audits/2026-12-distribution-lightweight-audit.md) · [Multi-agent DX roadmap](audits/2026-12-multi-agent-dx-roadmap.md)
 
 ## 2. Stretch goal: run existing PostgreSQL extensions
 
@@ -27,8 +29,9 @@ them: [#136](https://github.com/alliecatowo/pgarbor/issues/136). It starts as so
 - Features only a branching, single-file database can have:
   [#137](https://github.com/alliecatowo/pgarbor/issues/137)
 - Speed, proven with public benchmarks: [#138](https://github.com/alliecatowo/pgarbor/issues/138)
-  - Wave 28 (`5c05530ec`, PR `#427`) `scripts/bench_vs_pg.py` (3-run median, `--workers-mode processes`; PGArbor `fsync=off, synchronous_commit=off, full_page_writes=on` vs PG 18.7 `fsync=off, synchronous_commit=off, full_page_writes=off`): **9 / 11 clear wins, 1 noise tie (`hash_join_agg_20kx40k`: 11.216 vs 11.004 ms, 1.02×), 1 close gap (`bulk_insert_50k_multi_val`: 27.853 vs 26.355 ms, 1.06×, `-10.82 ms` / `-28.0%` from Wave 27's 38.676 ms!)**. PGArbor-only: `branch_create` **0.1656 ms**, `init_and_ready` **42.264 ms**, `pgvector_hnsw_build_and_search` **269.52 ms**.
-  - Durable group commit (`scripts/bench_vs_pg.py --durable`, 2-run median, `fsync=on, synchronous_commit=on, full_page_writes=on`): **246.9 tps (1c) -> 1,968.8 tps (8c)** (**7.97× scaling**).
+  - Wave 29 (`dd27bf71c`, PR `#434`) `scripts/bench_vs_pg.py` (`fsync=off, synchronous_commit=off` parity vs PG 18.7): **9 / 11 head-to-head wins** (`hash_join_agg_20kx40k` **9.680 vs 10.186 ms / 1.05× faster!**, `serial_insert_5k_multi_val` **1.741 vs 2.440 ms / 1.40× faster!**, `delete_200k` **1.297 vs 27.309 ms / 21.05× faster**, `agg_100k` **1.307 vs 3.064 ms / 2.34× faster**, `add_pk_100k` **5.271 vs 10.207 ms / 1.94× faster**, `point_lookup_8c_prepared` **47,996.5 vs 32,783.2 qps / 1.46× faster**, `max_id` **0.0498 vs 0.0693 ms / 1.39× faster**, `order_desc_limit1` **0.0838 vs 0.1028 ms / 1.23× faster**, `point_lookup_1c_prepared` **16,807.8 vs 13,731.1 qps / 1.22× faster**; `point_lookup_1c_simple` 11,064.6 vs 12,822.9 qps / 1.16× slower, `bulk_insert_50k_multi_val` 29.016 vs 24.941 ms / 1.16× slower). PGArbor-only: `branch_create` **0.1699 ms**, `init_and_ready` **40.966 ms**.
+  - Durable group commit (`fsync=on, synchronous_commit=on`): **245.7 -> 1,950.4 tps (7.94× scaling)**.
+  - Wave 28 (`5c05530ec`, PR `#427`) baseline: 9 / 11 clear wins, 1 noise tie, 1 close gap; durable group commit **246.9 -> 1,968.8 tps (7.97× scaling)**.
 
 ## 4. Tools around it
 

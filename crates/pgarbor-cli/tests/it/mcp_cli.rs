@@ -103,27 +103,46 @@ fn mcp_end_to_end_lifecycle_tools_and_branching() {
     let bad_tool = mcp.call("tools/call", json!({ "name": "pgarbor_does_not_exist" }));
     assert_eq!(bad_tool["error"]["code"], -32602);
 
-    // 3. tools/list advertises all 9 tools.
+    // 3. tools/list advertises all 13 tools (9 original unchanged + 4 new).
     let list = mcp.call("tools/list", json!({}));
-    let tool_names: Vec<&str> = list["result"]["tools"]
-        .as_array()
-        .expect("tools array")
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    let tool_names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
         .collect();
-    assert_eq!(tool_names.len(), 9, "expected 9 MCP tools, got {tool_names:?}");
+    assert_eq!(tool_names.len(), 13, "expected 13 MCP tools, got {tool_names:?}");
+    let tool_by_name = |name: &str| -> &Value {
+        tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("missing tool {name} in {tool_names:?}"))
+    };
+    let original_signatures: &[(&str, &[&str])] = &[
+        ("pgarbor_query", &["sql"]),
+        ("pgarbor_schema", &[]),
+        ("pgarbor_explain", &["sql"]),
+        ("pgarbor_branch_list", &[]),
+        ("pgarbor_branch_create", &["name"]),
+        ("pgarbor_branch_diff", &["from", "to"]),
+        ("pgarbor_branch_reset", &["name", "to"]),
+        ("pgarbor_vector_search", &["table", "vector_column", "query_vector"]),
+        ("pgarbor_branch_ephemeral_query", &["sql"]),
+    ];
+    for (name, required) in original_signatures {
+        let def = tool_by_name(name);
+        let actual_req: Vec<&str> = def["inputSchema"]["required"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        assert_eq!(actual_req.as_slice(), *required, "required signature changed for {name}");
+    }
     for expected in [
-        "pgarbor_query",
-        "pgarbor_schema",
-        "pgarbor_explain",
-        "pgarbor_branch_list",
-        "pgarbor_branch_create",
-        "pgarbor_branch_diff",
-        "pgarbor_branch_reset",
-        "pgarbor_vector_search",
-        "pgarbor_branch_ephemeral_query",
+        "pgarbor_migration_dry_run",
+        "pgarbor_branch_undo",
+        "pgarbor_branch_delete",
+        "pgarbor_branch_status",
     ] {
-        assert!(tool_names.contains(&expected), "missing tool {expected} in {tool_names:?}");
+        let _ = tool_by_name(expected);
     }
 
     // 4. Query DDL + DML + SELECT + SQL error handling.
@@ -344,6 +363,128 @@ fn mcp_end_to_end_lifecycle_tools_and_branching() {
     assert!(!is_err);
     assert_eq!(after_err_list["branches"].as_array().expect("branches").len(), before_count);
 
+    // 8d. pgarbor_migration_dry_run: added, modified, removed tables; unconditional cleanup on success & error.
+    let (is_err, setup_drop) = mcp.tool(
+        "pgarbor_query",
+        json!({ "sql": "CREATE TABLE old_tmp (id int PRIMARY KEY)" }),
+    );
+    assert!(!is_err, "setup old_tmp failed: {setup_drop}");
+    let (is_err, pre_dry_all) = mcp.tool("pgarbor_branch_list", json!({ "include_deleted": true }));
+    assert!(!is_err);
+    let pre_dry_count = pre_dry_all["branches"].as_array().expect("branches").len();
+
+    let (is_err, dry_ok) = mcp.tool(
+        "pgarbor_migration_dry_run",
+        json!({
+            "branch": "main",
+            "sql": "CREATE TABLE dry_new (id int PRIMARY KEY); ALTER TABLE notes ADD COLUMN tag text; DROP TABLE old_tmp"
+        }),
+    );
+    assert!(!is_err, "dry run failed: {dry_ok}");
+    assert_eq!(dry_ok["ok"], true);
+    assert!(dry_ok.get("error").is_none(), "expected no error: {dry_ok}");
+    assert_eq!(dry_ok["statements_executed"], 3);
+    assert_eq!(dry_ok["tables_added"], json!(["public.dry_new"]));
+    assert_eq!(dry_ok["tables_removed"], json!(["public.old_tmp"]));
+    assert_eq!(dry_ok["tables_modified"], json!(["public.notes"]));
+    assert!(dry_ok["diff_summary"].as_str().unwrap_or("").contains("dry_new"));
+
+    let (is_err, dry_err) = mcp.tool(
+        "pgarbor_migration_dry_run",
+        json!({ "sql": "CREATE TABLE dry_fail (id int); SELECT * FROM no_such_table_xyz" }),
+    );
+    assert!(!is_err, "dry run with bad SQL should return ok=false payload: {dry_err}");
+    assert_eq!(dry_err["ok"], false);
+    assert_eq!(dry_err["sqlstate"], "42P01");
+    assert!(dry_err["error"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let (is_err, post_dry_all) = mcp.tool("pgarbor_branch_list", json!({ "include_deleted": true }));
+    assert!(!is_err);
+    assert_eq!(
+        post_dry_all["branches"].as_array().expect("branches").len(),
+        pre_dry_count,
+        "dry-run scratch branch leaked: {post_dry_all}"
+    );
+    let (is_err, main_still_has_old) = mcp.tool("pgarbor_query", json!({ "branch": "main", "sql": "SELECT count(*) FROM old_tmp" }));
+    assert!(!is_err, "main must still have old_tmp: {main_still_has_old}");
+
+    // 8e. pgarbor_branch_status: all branches & single branch.
+    let (is_err, status_all) = mcp.tool("pgarbor_branch_status", json!({}));
+    assert!(!is_err, "branch status all failed: {status_all}");
+    let status_items = status_all["branches"].as_array().expect("status branches");
+    let main_status = status_items.iter().find(|b| b["name"] == "main").expect("main status");
+    assert_eq!(main_status["is_default"], true);
+    assert_eq!(main_status["protected"], true);
+    assert!(main_status["head_seq"].as_u64().is_some());
+    assert!(main_status["pages"]["pages"].as_u64().is_some());
+    assert_eq!(main_status["diff_summary"]["has_fork_point"], false);
+
+    // 8f. pgarbor_branch_undo: rewind to prior fork point while keeping safety backup branch.
+    let (is_err, _) = mcp.tool("pgarbor_branch_create", json!({ "name": "undo_work", "from": "main" }));
+    assert!(!is_err);
+    let (is_err, _) = mcp.tool(
+        "pgarbor_query",
+        json!({ "branch": "undo_work", "sql": "CREATE TABLE undo_tbl (k int PRIMARY KEY); INSERT INTO notes VALUES (9, 'undo-me')" }),
+    );
+    assert!(!is_err);
+
+    let (is_err, undo_status) = mcp.tool("pgarbor_branch_status", json!({ "branch": "undo_work" }));
+    assert!(!is_err, "single branch status failed: {undo_status}");
+    assert_eq!(undo_status["name"], "undo_work");
+    assert_eq!(undo_status["parent"], "main");
+    assert_eq!(undo_status["protected"], false);
+    assert_eq!(undo_status["diff_summary"]["has_fork_point"], true);
+    assert!(undo_status["diff_summary"]["rendered"].as_str().unwrap_or("").contains("undo_tbl"));
+
+    let (is_err, undone) = mcp.tool(
+        "pgarbor_branch_undo",
+        json!({ "branch": "undo_work", "undo_backup": "undo_saved" }),
+    );
+    assert!(!is_err, "branch undo failed: {undone}");
+    assert_eq!(undone["branch"], "undo_work");
+    assert_eq!(undone["backup_branch"], "undo_saved");
+    assert!(undone["restored_to"].as_str().is_some_and(|s| !s.is_empty()));
+
+    let (is_err, after_undo) = mcp.tool("pgarbor_query", json!({ "branch": "undo_work", "sql": "SELECT count(*) FROM notes" }));
+    assert!(!is_err);
+    assert_eq!(after_undo["rows"][0][0], 2);
+    let (is_err, backup_rows) = mcp.tool("pgarbor_query", json!({ "branch": "undo_saved", "sql": "SELECT count(*) FROM notes" }));
+    assert!(!is_err);
+    assert_eq!(backup_rows["rows"][0][0], 3);
+
+    // Undo to explicit branch target works and saves another backup branch.
+    let (is_err, reapplied) = mcp.tool(
+        "pgarbor_branch_undo",
+        json!({ "branch": "undo_work", "to": "undo_saved", "undo_backup": "undo_saved_2" }),
+    );
+    assert!(!is_err, "branch undo to branch failed: {reapplied}");
+    assert_eq!(reapplied["restored_to"], "undo_saved");
+    assert_eq!(reapplied["backup_branch"], "undo_saved_2");
+    let (is_err, restored_rows) = mcp.tool("pgarbor_query", json!({ "branch": "undo_work", "sql": "SELECT count(*) FROM notes" }));
+    assert!(!is_err);
+    assert_eq!(restored_rows["rows"][0][0], 3);
+
+    // Protected default branch refuses undo and delete.
+    let (is_err, undo_main) = mcp.tool("pgarbor_branch_undo", json!({ "branch": "main", "to": "undo_saved" }));
+    assert!(is_err, "main undo should fail: {undo_main}");
+    let (is_err, del_main) = mcp.tool("pgarbor_branch_delete", json!({ "branch": "main" }));
+    assert!(is_err, "main delete should fail: {del_main}");
+
+    // 8g. pgarbor_branch_delete removes non-default, non-protected branches cleanly.
+    for b in ["undo_work", "undo_saved", "undo_saved_2"] {
+        let (is_err, del) = mcp.tool("pgarbor_branch_delete", json!({ "branch": b }));
+        assert!(!is_err, "branch delete {b} failed: {del}");
+        assert_eq!(del["branch"], b);
+        assert_eq!(del["deleted"], true);
+    }
+    let (is_err, del_missing) = mcp.tool("pgarbor_branch_delete", json!({ "branch": "no_such_branch" }));
+    assert!(is_err);
+    assert_eq!(del_missing["sqlstate"], "42704");
+
+    let (is_err, status_missing) = mcp.tool("pgarbor_branch_status", json!({ "branch": "no_such_branch" }));
+    assert!(is_err);
+    assert_eq!(status_missing["sqlstate"], "42704");
+
     mcp.finish();
 
     // 9. Read-only mode enforcement.
@@ -370,7 +511,23 @@ fn mcp_end_to_end_lifecycle_tools_and_branching() {
     assert!(is_err, "read-only ephemeral branch query must fail: {ro_eph}");
     assert_eq!(ro_eph["sqlstate"], "25006");
 
-    // Vector search stays allowed in read-only mode.
+    let (is_err, ro_dry) = ro.tool("pgarbor_migration_dry_run", json!({ "sql": "SELECT 1" }));
+    assert!(is_err, "read-only migration dry run must fail: {ro_dry}");
+    assert_eq!(ro_dry["sqlstate"], "25006");
+
+    let (is_err, ro_undo) = ro.tool("pgarbor_branch_undo", json!({ "branch": "feat", "to": "main" }));
+    assert!(is_err, "read-only branch undo must fail: {ro_undo}");
+    assert_eq!(ro_undo["sqlstate"], "25006");
+
+    let (is_err, ro_del) = ro.tool("pgarbor_branch_delete", json!({ "branch": "feat" }));
+    assert!(is_err, "read-only branch delete must fail: {ro_del}");
+    assert_eq!(ro_del["sqlstate"], "25006");
+
+    // Branch status and vector search stay allowed in read-only mode.
+    let (is_err, ro_status) = ro.tool("pgarbor_branch_status", json!({ "branch": "main" }));
+    assert!(!is_err, "read-only branch status should succeed: {ro_status}");
+    assert_eq!(ro_status["name"], "main");
+
     let (is_err, ro_vs) = ro.tool(
         "pgarbor_vector_search",
         json!({ "table": "docs", "vector_column": "emb", "query_vector": [1.0, 0.0, 0.0], "limit": 1 }),
@@ -379,4 +536,85 @@ fn mcp_end_to_end_lifecycle_tools_and_branching() {
     assert_eq!(ro_vs["rows"][0][0], 1);
 
     ro.finish();
+}
+
+#[test]
+fn branch_for_git_creates_and_reports_url_hint() {
+    let cli = Cli::new();
+    cli.init();
+
+    let out = cli
+        .command()
+        .args([
+            "--json",
+            "branch",
+            "for-git",
+            "--db",
+            path(&cli.db),
+            "--git-branch",
+            "feat/multi agent@v1",
+            "--create",
+            "--from",
+            "main",
+        ])
+        .output()
+        .expect("run branch for-git");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let report: Value = serde_json::from_slice(&out.stdout).expect("for-git json");
+    assert_eq!(report["branch"], "git/feat/multi-agent-v1");
+    assert_eq!(report["prefix"], "git/");
+    assert_eq!(report["from"], "main");
+    assert_eq!(report["exists"], true);
+    assert_eq!(report["created"], true);
+    assert!(
+        report["database_url"]
+            .as_str()
+            .unwrap_or("")
+            .contains("postgres@git%2Ffeat%2Fmulti-agent-v1"),
+        "unexpected database_url: {report}"
+    );
+
+    // Running again reports exists=true, created=false.
+    let out2 = cli
+        .command()
+        .args([
+            "--json",
+            "branch",
+            "for-git",
+            "--db",
+            path(&cli.db),
+            "--git-branch",
+            "feat/multi agent@v1",
+            "--prefix",
+            "git/",
+            "--create",
+        ])
+        .output()
+        .expect("run branch for-git again");
+    assert!(out2.status.success());
+    let report2: Value = serde_json::from_slice(&out2.stdout).expect("for-git json 2");
+    assert_eq!(report2["exists"], true);
+    assert_eq!(report2["created"], false);
+
+    // Missing branch without --create reports exists=false without failing.
+    let out3 = cli
+        .command()
+        .args([
+            "--json",
+            "branch",
+            "for-git",
+            "--db",
+            path(&cli.db),
+            "--git-branch",
+            "chore/preview",
+            "--prefix",
+            "work/",
+        ])
+        .output()
+        .expect("run branch for-git dry");
+    assert!(out3.status.success());
+    let report3: Value = serde_json::from_slice(&out3.stdout).expect("for-git json 3");
+    assert_eq!(report3["branch"], "work/chore/preview");
+    assert_eq!(report3["exists"], false);
+    assert_eq!(report3["created"], false);
 }
