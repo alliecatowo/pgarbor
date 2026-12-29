@@ -427,10 +427,7 @@ impl SortOp {
         }
         if self.rewinds || self.scrollable || runs.len() <= 1 {
             let reader = if runs.len() == 1 && !self.scrollable {
-                match runs.pop() {
-                    Some(r) => r,
-                    None => SpillRunWriter::create(self.spill_disk.clone(), false)?.finish()?,
-                }
+                match runs.pop() { Some(r) => r, None => SpillRunWriter::create(self.spill_disk.clone(), false)?.finish()? }
             } else {
                 self.merge_runs_to_file(ex, runs, self.scrollable)?
             };
@@ -459,7 +456,7 @@ impl SortOp {
         let locking = !self.input_locks().is_empty();
         self.locks.clear();
         self.spilled = None;
-        self.spill_disk = SpillDiskUsage::new();
+        self.spill_disk = SpillDiskUsage::from_context(ex.cx);
         let allowed_mem = work_mem(ex.cx).max(64 << 10);
         let mut space = self
             .measured
@@ -491,6 +488,7 @@ impl SortOp {
                         self.spill_run(ex, &mut all, &mut buf_bytes, &mut runs)?;
                     }
                     let spilled = self.merge_all_runs(ex, runs, allowed_mem)?;
+                    self.spill_disk.flush_logs(ex.cx.se.services);
                     self.spilled = Some(spilled);
                 }
             }
@@ -621,6 +619,7 @@ impl RowSource for SortOp {
                                 *finished = true;
                                 // Reclaim temporary run files as soon as the merge finishes.
                                 readers.clear();
+                                self.spill_disk.flush_logs(ex.cx.se.services);
                                 None
                             }
                         }

@@ -336,6 +336,8 @@ pub(crate) fn database_value(db: &DbStats, name: &str) -> Option<Datum> {
         "tuples_updated" => Datum::Int8(db.tuples_updated),
         "tuples_deleted" => Datum::Int8(db.tuples_deleted),
         "deadlocks" => Datum::Int8(db.deadlocks),
+        "temp_files" => Datum::Int8(db.temp_files),
+        "temp_bytes" => Datum::Int8(db.temp_bytes),
         "parallel_workers_to_launch" => Datum::Int8(db.parallel_workers_to_launch),
         "parallel_workers_launched" => Datum::Int8(db.parallel_workers_launched),
         "sessions" => Datum::Int8(db.sessions),
@@ -346,7 +348,7 @@ pub(crate) fn database_value(db: &DbStats, name: &str) -> Option<Datum> {
         "checksum_last_failure" => Datum::Null,
         "blk_read_time" | "blk_write_time" => millis(0),
         "conflict_tablespace" | "conflict_lock" | "conflict_snapshot" | "conflict_bufferpin"
-        | "conflict_startup_deadlock" | "conflict_logicalslot" | "conflict_all" | "temp_files" | "temp_bytes"
+        | "conflict_startup_deadlock" | "conflict_logicalslot" | "conflict_all"
         | "checksum_failures" | "sessions_abandoned" | "sessions_fatal" | "sessions_killed" => Datum::Int8(0),
         _ => return None,
     })

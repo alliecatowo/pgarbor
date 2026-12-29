@@ -49,6 +49,8 @@ pub struct DbStats {
     pub tuples_updated: i64,
     pub tuples_deleted: i64,
     pub deadlocks: i64,
+    pub temp_files: i64,
+    pub temp_bytes: i64,
     pub parallel_workers_to_launch: i64,
     pub parallel_workers_launched: i64,
     pub sessions: i64,
@@ -166,6 +168,8 @@ struct AtomicIoCounts {
     wal_bytes: AtomicU64,
     wal_syncs: AtomicU64,
     deadlocks: AtomicU64,
+    temp_files: AtomicU64,
+    temp_bytes: AtomicU64,
     parallel_workers_to_launch: AtomicU64,
     parallel_workers_launched: AtomicU64,
     read_ns: AtomicU64,
@@ -200,105 +204,30 @@ macro_rules! atomic_io_zero {
     };
 }
 
+macro_rules! with_io_fields {
+    ($cb:ident $(, $arg:expr)*) => {
+        $cb!(
+            $($arg,)*
+            hits, local_hits, local_reads, local_read_bytes, local_writes, local_write_bytes,
+            local_extends, local_extend_bytes, local_evictions, reads, read_bytes, writes,
+            write_bytes, extends, extend_bytes, evictions, syncs, wal_records, wal_bytes,
+            wal_syncs, deadlocks, temp_files, temp_bytes, parallel_workers_to_launch,
+            parallel_workers_launched, read_ns, write_ns, active_us, idle_in_xact_us
+        )
+    };
+}
+
 impl AtomicIoCounts {
     fn add(&self, io: IoCounts) {
-        atomic_io_add!(
-            self,
-            io,
-            hits,
-            local_hits,
-            local_reads,
-            local_read_bytes,
-            local_writes,
-            local_write_bytes,
-            local_extends,
-            local_extend_bytes,
-            local_evictions,
-            reads,
-            read_bytes,
-            writes,
-            write_bytes,
-            extends,
-            extend_bytes,
-            evictions,
-            syncs,
-            wal_records,
-            wal_bytes,
-            wal_syncs,
-            deadlocks,
-            parallel_workers_to_launch,
-            parallel_workers_launched,
-            read_ns,
-            write_ns,
-            active_us,
-            idle_in_xact_us,
-        );
+        with_io_fields!(atomic_io_add, self, io);
     }
 
     fn load(&self) -> IoCounts {
-        atomic_io_load!(
-            self,
-            hits,
-            local_hits,
-            local_reads,
-            local_read_bytes,
-            local_writes,
-            local_write_bytes,
-            local_extends,
-            local_extend_bytes,
-            local_evictions,
-            reads,
-            read_bytes,
-            writes,
-            write_bytes,
-            extends,
-            extend_bytes,
-            evictions,
-            syncs,
-            wal_records,
-            wal_bytes,
-            wal_syncs,
-            deadlocks,
-            parallel_workers_to_launch,
-            parallel_workers_launched,
-            read_ns,
-            write_ns,
-            active_us,
-            idle_in_xact_us,
-        )
+        with_io_fields!(atomic_io_load, self)
     }
 
     fn zero(&self) {
-        atomic_io_zero!(
-            self,
-            hits,
-            local_hits,
-            local_reads,
-            local_read_bytes,
-            local_writes,
-            local_write_bytes,
-            local_extends,
-            local_extend_bytes,
-            local_evictions,
-            reads,
-            read_bytes,
-            writes,
-            write_bytes,
-            extends,
-            extend_bytes,
-            evictions,
-            syncs,
-            wal_records,
-            wal_bytes,
-            wal_syncs,
-            deadlocks,
-            parallel_workers_to_launch,
-            parallel_workers_launched,
-            read_ns,
-            write_ns,
-            active_us,
-            idle_in_xact_us,
-        );
+        with_io_fields!(atomic_io_zero, self);
     }
 }
 
@@ -394,6 +323,8 @@ fn merge_db(dst: &mut DbStats, src: &DbStats) {
     dst.tuples_updated += src.tuples_updated;
     dst.tuples_deleted += src.tuples_deleted;
     dst.deadlocks += src.deadlocks;
+    dst.temp_files += src.temp_files;
+    dst.temp_bytes += src.temp_bytes;
     dst.parallel_workers_to_launch += src.parallel_workers_to_launch;
     dst.parallel_workers_launched += src.parallel_workers_launched;
     dst.sessions += src.sessions;
@@ -406,6 +337,8 @@ fn apply_flush_to_db(db: &mut DbStats, io: IoCounts, lived: i64, committed: bool
     db.blocks_read += (io.reads + io.local_reads) as i64;
     db.blocks_hit += (io.hits + io.local_hits) as i64;
     db.deadlocks += io.deadlocks as i64;
+    db.temp_files += io.temp_files as i64;
+    db.temp_bytes += io.temp_bytes as i64;
     db.parallel_workers_to_launch += io.parallel_workers_to_launch as i64;
     db.parallel_workers_launched += io.parallel_workers_launched as i64;
     db.session_us += lived.max(0);

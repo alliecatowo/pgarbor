@@ -330,17 +330,10 @@ impl HashAggSpill {
         } else {
             0
         };
-        let writer = match &mut self.partitions[partition] {
-            Some(w) => w,
-            None => {
-                let w = SpillBatchWriter::create(disk.clone())?;
-                self.partitions[partition] = Some(w);
-                match &mut self.partitions[partition] {
-                    Some(w) => w,
-                    None => return Err(PgError::internal("missing spill partition writer")),
-                }
-            }
-        };
+        if self.partitions[partition].is_none() {
+            self.partitions[partition] = Some(SpillBatchWriter::create(disk.clone())?);
+        }
+        let writer = self.partitions[partition].as_mut().ok_or_else(|| PgError::internal("missing spill partition writer"))?;
         writer.push(hash, row)?;
         self.counts[partition] += 1;
         Ok(())
@@ -2422,6 +2415,7 @@ impl AggregateOp {
     /// PG `agg_fill_hash_table`: consume the input into per-set hash tables, spilling new groups to
     /// partitioned temporary batch files when memory exceeds `hash_mem_limit`.
     fn consume(&mut self, ex: &mut Executor) -> Result<()> {
+        self.spill_disk.configure_from_context(ex.cx);
         if self.split == AggSplit::Final {
             self.combine(ex)?;
         }
@@ -2532,6 +2526,7 @@ impl AggregateOp {
                 }
             }
         }
+        self.spill_disk.flush_logs(ex.cx.se.services);
         self.spill_stats.peak_memory_bytes = self.spill_stats.peak_memory_bytes.max(peak_mem);
         self.spill_stats.disk_kilobytes = self.spill_stats.disk_kilobytes.max(self.spill_disk.peak_block_kilobytes());
         // An empty grouping set always yields its one group, even for empty input.
@@ -2728,6 +2723,7 @@ impl AggregateOp {
     /// Fast path for single-integer-key `HashAgg` with unboxed scalar accumulators and zero
     /// per-row key/arg allocations.
     fn consume_fast_int_hash(&mut self, ex: &mut Executor) -> Result<()> {
+        self.spill_disk.configure_from_context(ex.cx);
         let Some(spec) = self.fast_int_hash.as_ref() else { return Ok(()) };
         let key_col = spec.key_col;
         let key_ty_oid = spec.key_ty_oid;
@@ -2824,6 +2820,7 @@ impl AggregateOp {
                 s.finish(0, &mut self.spill_batches, &mut self.spill_stats)?;
             }
         }
+        self.spill_disk.flush_logs(ex.cx.se.services);
         self.spill_stats.peak_memory_bytes = self.spill_stats.peak_memory_bytes.max(peak_mem);
         self.spill_stats.disk_kilobytes = self.spill_stats.disk_kilobytes.max(self.spill_disk.peak_block_kilobytes());
         self.fast_state.map = map;
@@ -3034,6 +3031,7 @@ impl RowSource for AggregateOp {
             table.emit_order = None;
         }
         self.queue.clear();
+        self.spill_disk.flush_logs(ex.cx.se.services);
         self.spill_batches.clear();
         self.spill_disk = SpillDiskUsage::new();
         self.spill_stats = HashSpillStats { batches: 1, ..HashSpillStats::default() };
