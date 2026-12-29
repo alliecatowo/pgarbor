@@ -10,6 +10,7 @@ use super::common::Acl;
 use super::relation::Persistence;
 use pgarbor_common::Oid;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// A sequence definition.
 ///
@@ -44,4 +45,27 @@ pub struct Sequence {
     pub identity: bool,
     #[serde(default)]
     pub acl: Option<Acl>,
+    /// Per-column ACLs (`attnum` -> ACL) for sequence columns
+    /// (`last_value` = 1, `log_cnt` = 2, `is_called` = 3).
+    #[serde(default)]
+    pub column_acls: BTreeMap<i16, Acl>,
+}
+
+impl Sequence {
+    /// Stored column ACL for sequence attribute `attnum`, if any.
+    pub fn column_acl(&self, attnum: i16) -> Option<&Acl> {
+        self.column_acls.get(&attnum)
+    }
+
+    /// Set or clear the column ACL for sequence attribute `attnum`.
+    pub fn set_column_acl(&mut self, attnum: i16, acl: Option<Acl>) {
+        match acl {
+            Some(acl) => {
+                self.column_acls.insert(attnum, acl);
+            }
+            None => {
+                self.column_acls.remove(&attnum);
+            }
+        }
+    }
 }

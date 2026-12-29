@@ -23,6 +23,7 @@ fn existing_seq(type_oid: Oid, increment: i64, min: i64, max: i64, start: i64, c
         owned_by: None,
         identity: false,
         acl: None,
+        column_acls: Default::default(),
     }
 }
 

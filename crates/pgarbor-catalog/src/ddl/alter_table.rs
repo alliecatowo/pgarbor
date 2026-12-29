@@ -1528,6 +1528,7 @@ mod tests {
             owned_by: None,
             identity: true,
             acl: None,
+            column_acls: Default::default(),
         };
         assert_eq!(retarget_sequence_bounds(&seq, 20).unwrap(), (1, i64::MAX));
         let mut custom = seq.clone();

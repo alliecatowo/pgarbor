@@ -137,6 +137,7 @@ fn build_sequence(
         owned_by,
         identity,
         acl: None,
+        column_acls: Default::default(),
     }
 }
 

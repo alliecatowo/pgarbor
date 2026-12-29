@@ -372,6 +372,7 @@ mod tests {
             oid, name: name.into(), namespace, owner: 10, persistence: Persistence::Permanent,
             type_oid: 20, start: 1, increment: 1, min: 1, max: i64::MAX, cache: 1,
             cycle: false, owned_by: None, identity: false, acl: None,
+            column_acls: Default::default(),
         }
     }
 

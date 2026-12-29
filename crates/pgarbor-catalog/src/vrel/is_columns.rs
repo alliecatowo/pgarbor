@@ -1227,6 +1227,7 @@ mod tests {
                 owned_by: Some((T_OID, 7)),
                 identity: true,
                 acl: None,
+                column_acls: Default::default(),
             },
         );
 

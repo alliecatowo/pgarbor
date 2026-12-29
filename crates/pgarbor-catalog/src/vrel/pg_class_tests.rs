@@ -162,6 +162,7 @@ fn pg_class_user_objects() -> Result<()> {
         owned_by: None,
         identity: false,
         acl: None,
+        column_acls: Default::default(),
     };
     let mut data = CatalogData::default();
     // `public` (2200) is persisted, not builtin: the snapshot rejects objects whose namespace is absent.

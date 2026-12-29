@@ -414,6 +414,7 @@ mod tests {
             identity: true,
             persistence: Persistence::Permanent,
             acl: None,
+            column_acls: Default::default(),
         };
         let mut stats = RelationStats::new(16384);
         stats.pages = 42;

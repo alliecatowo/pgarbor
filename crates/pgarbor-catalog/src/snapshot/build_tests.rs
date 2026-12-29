@@ -27,6 +27,7 @@ fn seq(oid: Oid, name: &str, ns: Oid) -> Sequence {
         owned_by: None,
         identity: false,
         acl: None,
+        column_acls: Default::default(),
     }
 }
 

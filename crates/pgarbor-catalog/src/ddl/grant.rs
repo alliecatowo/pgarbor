@@ -47,7 +47,7 @@ use crate::errors;
 use crate::model::*;
 use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::catalog_data::{BuiltinProc, ProcKind};
 
 /// PG `privilege_to_string` names, indexed by bit position (`acl_mode` bit i).
@@ -121,6 +121,12 @@ fn not_grantable(name: &str, what: &str) -> PgError {
 /// 42703 for a column number that names no visible column of the relation.
 fn missing_column(attnum: i16, rel: &str) -> PgError {
     PgError::new(SqlState::UNDEFINED_COLUMN, format!("column number {attnum} of relation \"{rel}\" does not exist"))
+}
+
+/// Column name for a 1-based sequence attribute (`last_value`, `log_cnt`, `is_called`).
+fn sequence_column_name(attnum: i16) -> Option<&'static str> {
+    let idx = usize::try_from(attnum.checked_sub(1)?).ok()?;
+    crate::ddl::seclabel::SEQUENCE_COLUMNS.get(idx).copied()
 }
 
 /// A target object resolved for a privilege change (owned copy of the stored object).
@@ -319,23 +325,11 @@ impl<'a> CatalogTxn<'a> {
 
     /// Apply the grant or revoke to one resolved object and store the new ACL(s).
     fn grant_one(&mut self, snap: &CatalogSnapshot, found: Found, spec: &GrantSpec, revoke: bool) -> Result<()> {
-        if !spec.columns.is_empty() {
-            match &found {
-                Found::Relation(_) => {}
-                Found::Sequence(_) => {
-                    // PG 18.7 `aclchk.c:2059-2074` emits WARNING 0LP01
-                    // `sequence "%s" only supports SELECT column privileges` for non-SELECT bits,
-                    // masks to ACL_SELECT, and stores per-column ACLs via `ExecGrant_Attribute`.
-                    // `model::Sequence` has no per-column ACL storage yet.
-                    return Err(PgError::unimplemented("CAT-21", "column privileges on sequences"));
-                }
-                _ => {
-                    return Err(PgError::new(
-                        SqlState(*b"0LP01"),
-                        "column privileges are only valid for relations",
-                    ));
-                }
-            }
+        if !spec.columns.is_empty() && !matches!(&found, Found::Relation(_) | Found::Sequence(_)) {
+            return Err(PgError::new(
+                SqlState(*b"0LP01"),
+                "column privileges are only valid for relations",
+            ));
         }
         match found {
             Found::LargeObject(oid, owner) => {
@@ -356,6 +350,9 @@ impl<'a> CatalogTxn<'a> {
                 self.store_parameter_acl(row.map(|r| r.oid), name, acl)
             }
             Found::Relation(rel) => self.grant_relation(snap, *rel, spec, revoke),
+            Found::Sequence(seq) if !spec.columns.is_empty() => {
+                self.grant_sequence_columns(snap, seq, spec, revoke)
+            }
             Found::Sequence(seq) => {
                 let bits = requested_bits(spec.privileges, acl_mode::ALL_SEQUENCE, acl_mode::ALL_SEQUENCE, "sequence")?;
                 let acl = self.grant_plain(
@@ -368,8 +365,29 @@ impl<'a> CatalogTxn<'a> {
                     spec,
                     revoke,
                 )?;
+                let mut col_acls: Vec<(i16, Option<Acl>)> = Vec::new();
+                if revoke && (bits & acl_mode::SELECT) != 0 && !seq.column_acls.is_empty() {
+                    let base_acl = acl::effective_acl(AclObject::Sequence, seq.owner, seq.acl.as_ref())?;
+                    for &attnum in seq.column_acls.keys() {
+                        if sequence_column_name(attnum).is_none() {
+                            return Err(missing_column(attnum, &seq.name));
+                        }
+                        let ch = self.seq_column_acl_change(
+                            snap,
+                            &seq,
+                            &base_acl,
+                            attnum,
+                            spec,
+                            true,
+                        )?;
+                        col_acls.push((attnum, self.take_change(ch)));
+                    }
+                }
                 self.update_sequence(seq.oid, |s| {
                     s.acl = acl;
+                    for (attnum, col_acl) in col_acls {
+                        s.set_column_acl(attnum, col_acl);
+                    }
                     Ok(())
                 })
             }
@@ -610,6 +628,81 @@ impl<'a> CatalogTxn<'a> {
         })
     }
 
+    /// `GRANT priv (cols) ON seq` / `REVOKE priv (cols) ON seq` (PG 18.7 `aclchk.c:2059-2074`):
+    /// warns on non-SELECT privileges, masks to `ACL_SELECT`, and stores per-column ACLs.
+    fn grant_sequence_columns(
+        &mut self,
+        snap: &CatalogSnapshot,
+        seq: Sequence,
+        spec: &GrantSpec,
+        revoke: bool,
+    ) -> Result<()> {
+        let mut bits = requested_bits(spec.privileges, acl_mode::ALL_COLUMN, acl_mode::ALL_COLUMN, "column")?;
+        if bits & !acl_mode::SELECT != 0 {
+            self.notice(
+                PgError::new(
+                    SqlState(*b"0LP01"),
+                    format!("sequence \"{}\" only supports SELECT column privileges", seq.name),
+                )
+                .with_severity(Severity::Warning),
+            );
+            bits &= acl_mode::SELECT;
+        }
+        let mut attnums = spec.columns.clone();
+        attnums.sort_unstable();
+        attnums.dedup();
+        if bits == 0 {
+            for attnum in attnums {
+                if sequence_column_name(attnum).is_none() {
+                    return Err(missing_column(attnum, &seq.name));
+                }
+            }
+            return Ok(());
+        }
+        let base_acl = acl::effective_acl(AclObject::Sequence, seq.owner, seq.acl.as_ref())?;
+        let mut col_acls: Vec<(i16, Option<Acl>)> = Vec::with_capacity(attnums.len());
+        for attnum in attnums {
+            if sequence_column_name(attnum).is_none() {
+                return Err(missing_column(attnum, &seq.name));
+            }
+            let ch = self.seq_column_acl_change(snap, &seq, &base_acl, attnum, spec, revoke)?;
+            col_acls.push((attnum, self.take_change(ch)));
+        }
+        self.update_sequence(seq.oid, |s| {
+            for (attnum, acl) in col_acls {
+                s.set_column_acl(attnum, acl);
+            }
+            Ok(())
+        })
+    }
+
+    fn seq_column_acl_change(
+        &self,
+        snap: &CatalogSnapshot,
+        seq: &Sequence,
+        base_acl: &Acl,
+        attnum: i16,
+        spec: &GrantSpec,
+        revoke: bool,
+    ) -> Result<AclChange> {
+        let column = sequence_column_name(attnum).ok_or_else(|| missing_column(attnum, &seq.name))?;
+        let req = AclRequest {
+            snapshot: snap,
+            kind: AclObject::Column,
+            object_name: column,
+            owner: seq.owner,
+            current: seq.column_acl(attnum),
+            caller: self.current_user(),
+            grantor: spec.grantor,
+            privileges: acl_mode::SELECT,
+            all: spec.privileges == PrivilegeSet::All,
+            grantees: &spec.grantees,
+            grant_option: spec.grant_option,
+            cascade: spec.cascade,
+        };
+        acl::column_privileges(&req, !revoke, &seq.name, base_acl)
+    }
+
     /// Non-relation objects: one ACL change, returning the new stored ACL.
     #[allow(clippy::too_many_arguments)]
     fn grant_plain(
@@ -704,3 +797,69 @@ impl<'a> CatalogTxn<'a> {
 #[cfg(test)]
 #[path = "grant_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod sequence_col_priv_tests {
+    use super::*;
+    use crate::testing;
+
+    #[test]
+    fn sequence_column_privileges_select_warns_and_masks() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut seq_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let spec = CreateSequenceSpec {
+                namespace: 2200,
+                name: "s_col".into(),
+                owner: 10,
+                persistence: Persistence::Permanent,
+                options: SequenceOptions::default(),
+                owned_by: None,
+                if_not_exists: false,
+            };
+            seq_oid = t.create_sequence(&spec)?.expect("created sequence");
+            Ok(())
+        })?;
+        let grant = |privs: PrivilegeSet, cols: Vec<i16>| GrantSpec {
+            target: GrantTarget::Object(ObjectAddress::relation(seq_oid)),
+            privileges: privs,
+            grantees: vec![0],
+            grant_option: false,
+            grantor: 10,
+            columns: cols,
+            cascade: false,
+        };
+        // Non-SELECT emits WARNING 0LP01 and stores nothing when masked bits are 0.
+        let (res, env) = testing::run(&mut kv, &env, |t| {
+            t.grant_object_privileges(&grant(PrivilegeSet::Bits(acl_mode::UPDATE), vec![1]), false)
+        })?;
+        assert!(res.outcome.notices.iter().any(|n| {
+            n.severity == Severity::Warning
+                && n.sqlstate == SqlState(*b"0LP01")
+                && n.message == "sequence \"s_col\" only supports SELECT column privileges"
+        }));
+        assert!(env.snapshot().sequence(seq_oid).expect("seq").column_acls.is_empty());
+
+        // SELECT | UPDATE warns and masks to SELECT on `last_value` (attnum 1).
+        let (res, env) = testing::run(&mut kv, &env, |t| {
+            t.grant_object_privileges(&grant(PrivilegeSet::Bits(acl_mode::SELECT | acl_mode::UPDATE), vec![1]), false)
+        })?;
+        assert!(res.outcome.notices.iter().any(|n| n.sqlstate == SqlState(*b"0LP01")));
+        let stored = env.snapshot().sequence(seq_oid).expect("seq").column_acl(1).cloned().expect("col acl");
+        assert!(stored.iter().any(|i| i.grantee == 0 && (i.privileges & acl_mode::SELECT) != 0 && (i.privileges & acl_mode::UPDATE) == 0));
+
+        // Invalid column number is rejected with 42703.
+        let err = testing::run(&mut kv, &env, |t| {
+            t.grant_object_privileges(&grant(PrivilegeSet::Bits(acl_mode::SELECT), vec![4]), false)
+        })
+        .unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::UNDEFINED_COLUMN);
+
+        // Sequence-level REVOKE SELECT clears column-level SELECT too.
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            t.grant_object_privileges(&grant(PrivilegeSet::Bits(acl_mode::SELECT), Vec::new()), true)
+        })?;
+        assert!(env.snapshot().sequence(seq_oid).expect("seq").column_acl(1).is_none());
+        Ok(())
+    }
+}
