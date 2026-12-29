@@ -10,7 +10,7 @@
 //! Kind bytes: `n` namespace, `r` relation, `i` index, `S` sequence, `t` type, `c` constraint,
 //! `f` function, `a` role, `m` role membership, `d` database, `D` description, `L` security label
 //! (`model::ObjKind::byte`). `objsubid` is stored sign-flipped so keys sort numerically.
-//! Values: see `persist::codec` (`[0x01] + serde_json`).
+//! Values: see `persist::codec` (`b"\x00PB1"` binary `FORMAT_V3`, or legacy `[0x01]`/`[0x02]`/`{` JSON).
 //!
 //! ## Space 3 (`0x0000_0003`, branch-local metadata, SHARED with pgarbor-core)
 //!
