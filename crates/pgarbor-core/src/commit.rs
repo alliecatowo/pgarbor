@@ -88,6 +88,9 @@ impl Txn {
             self.finished = true;
             return;
         }
+        if let Some(xid) = self.xid {
+            self.engine.discard_logical_txn(xid.0);
+        }
         crate::ssi::finish_txn(&*self, false);
         let _ = self.release_all();
         self.clear_activity();
@@ -101,6 +104,9 @@ impl Txn {
             engine.set_session_synchronous_commit(self.session.id, mode);
         }
         crate::ssi::finish_txn(&self, true);
+        if let Some(xid) = self.xid {
+            engine.record_logical_committed(xid.0);
+        }
         engine.sequences().clear_session_pending(&self);
         match seq {
             None => {
@@ -142,6 +148,9 @@ impl Txn {
         // 1. COMMIT of an aborted block rolls back.
         if self.state == crate::types::TxnState::Failed {
             crate::ssi::finish_txn(&self, false);
+            if let Some(xid) = self.xid {
+                self.engine.discard_logical_txn(xid.0);
+            }
             let r = self.release_all();
             self.clear_activity();
             r?;

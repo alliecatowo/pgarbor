@@ -239,7 +239,6 @@ impl LogicalWake {
 /// Uncommitted logical row changes buffered for an in-flight transaction.
 #[derive(Debug)]
 struct PendingLogicalTxn {
-    session_id: SessionId,
     xid: u64,
     recorder: crate::logical_changes::LogicalChangeRecorder,
 }
@@ -614,7 +613,7 @@ impl Engine {
     /// No-op when zero logical slots exist.
     pub fn record_logical_change(
         &self,
-        session_id: SessionId,
+        _session_id: SessionId,
         branch: BranchId,
         database: Oid,
         xid: u64,
@@ -626,7 +625,6 @@ impl Engine {
         }
         let mut pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
         let entry = pending.entry(xid).or_insert_with(|| PendingLogicalTxn {
-            session_id,
             xid,
             recorder: crate::logical_changes::LogicalChangeRecorder::new(
                 crate::logical_changes::WalLevel::Logical,
@@ -659,7 +657,11 @@ impl Engine {
 
     /// Record an explicitly committed transaction id for logical change log flushing.
     pub fn record_logical_committed(&self, xid: u64) {
-        if self.has_logical_slots() { self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).insert(xid); }
+        if !self.has_logical_slots() { return; }
+        let pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.contains_key(&xid) {
+            self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).insert(xid);
+        }
     }
 
     /// Seal and append all buffered logical transactions that have durably committed,
@@ -672,19 +674,14 @@ impl Engine {
         {
             let mut pending = self.logical_pending.lock().unwrap_or_else(|e| e.into_inner());
             if pending.is_empty() { return Ok(()); }
-            let explicit = self.logical_committed.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            let sessions = self.sessions.sessions.read().unwrap_or_else(|e| e.into_inner());
-            let (mut aborted_xids, mut candidate_xids) = (Vec::new(), Vec::new());
-            for (&xid, entry) in pending.iter() {
+            let mut explicit = self.logical_committed.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut aborted_xids, mut committed_xids) = (Vec::new(), Vec::new());
+            for &xid in pending.keys() {
                 if self.aborted.contains(xid) { aborted_xids.push(xid); }
-                else if explicit.contains(&xid) || !sessions.get(&entry.session_id).is_some_and(|s| s.activity.lock().unwrap_or_else(|e| e.into_inner()).backend_xid == Some(TxnId(entry.xid))) {
-                    candidate_xids.push(xid);
-                }
+                else if explicit.contains(&xid) { committed_xids.push(xid); }
             }
-            drop(sessions);
-            let prepared_xids: std::collections::HashSet<u64> = if self.prepared.has_any() { self.prepared_transactions().into_iter().map(|p| p.xid).collect() } else { Default::default() };
-            for xid in aborted_xids { pending.remove(&xid); }
-            let mut committed_xids: Vec<u64> = candidate_xids.into_iter().filter(|xid| explicit.contains(xid) || !prepared_xids.contains(xid)).collect();
+            for xid in aborted_xids { pending.remove(&xid); explicit.remove(&xid); }
+            drop(explicit);
             committed_xids.sort_unstable();
             for xid in committed_xids { if let Some(entry) = pending.remove(&xid) { ready.push(entry); } }
         }

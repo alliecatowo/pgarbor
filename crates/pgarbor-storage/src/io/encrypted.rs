@@ -450,16 +450,15 @@ pub fn derive_file_keys(
     (enc_key, mac_key)
 }
 
-fn derive_file_key_material(
-    master_key: &EncryptionKey,
-    db_uuid: DatabaseUuid,
-) -> (KeyMaterial, KeyMaterial) {
+fn derive_file_key_material(master_key: &EncryptionKey, db_uuid: DatabaseUuid) -> (KeyMaterial, KeyMaterial) {
     let (mut enc, mut mac) = derive_file_keys(master_key, db_uuid);
-    let enc_m = KeyMaterial(enc);
-    let mac_m = KeyMaterial(mac);
-    zeroize_bytes(&mut enc);
-    zeroize_bytes(&mut mac);
-    (enc_m, mac_m)
+    let out = (KeyMaterial(enc), KeyMaterial(mac));
+    zeroize_bytes(&mut enc); zeroize_bytes(&mut mac); out
+}
+/// Derive domain-separated subkeys as `EncryptionKey`s, zeroizing temporaries via `write_volatile`.
+pub(crate) fn derive_file_keys_zeroizing(master_key: &EncryptionKey, db_uuid: DatabaseUuid) -> (EncryptionKey, EncryptionKey) {
+    let (enc, mac) = derive_file_key_material(master_key, db_uuid);
+    (EncryptionKey(*enc.as_bytes()), EncryptionKey(*mac.as_bytes()))
 }
 
 /// Generate a fresh CSPRNG 12-byte RFC 8439 ChaCha20 nonce for each physical page write.
