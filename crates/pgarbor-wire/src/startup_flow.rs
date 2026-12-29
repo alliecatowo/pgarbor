@@ -466,7 +466,7 @@ mod tests {
         assert!(startup_frames.iter().any(|(t, _)| *t == b'Z'), "expected ReadyForQuery, got {startup_frames:?}");
         assert!(!startup_frames.iter().any(|(t, _)| *t == b'E'), "unexpected error: {startup_frames:?}");
         let sql = b"SHOW statement_timeout\0";
-        stream.write_all(&[b'Q']).expect("tag");
+        stream.write_all(b"Q").expect("tag");
         stream.write_all(&((sql.len() + 4) as u32).to_be_bytes()).expect("len");
         stream.write_all(sql).expect("sql");
         stream.flush().expect("flush");

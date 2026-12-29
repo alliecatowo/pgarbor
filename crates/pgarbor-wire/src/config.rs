@@ -90,6 +90,9 @@ pub enum TlsPolicy {
 
 /// Everything a [`crate::server::Server`] needs.
 // CONTRACT
+/// Optional branch check invoked after auth and branch resolution.
+pub type BranchSessionCheck = Arc<dyn Fn(&BranchId) -> Result<()> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ServerConfig {
     /// The branch every connection of this listener is bound to (RFC 001 section 7).
@@ -141,7 +144,7 @@ pub struct ServerConfig {
     pub pool: Option<Arc<crate::pool::ConnectionPool<crate::pool::PoolSlot>>>,
     /// Optional branch check invoked after auth and branch resolution (e.g. disk-delta quota
     /// returning SQLSTATE `53100` and idle-TTL activity tracking).
-    pub branch_session_check: Option<Arc<dyn Fn(&BranchId) -> Result<()> + Send + Sync>>,
+    pub branch_session_check: Option<BranchSessionCheck>,
     /// Optional OIDC/JWT token authenticator used by `AuthPolicy::Oidc` and `oidc` HBA rules.
     pub oidc: Option<crate::auth::oidc::OidcAuth>,
 }

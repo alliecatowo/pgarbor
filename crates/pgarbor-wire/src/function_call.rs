@@ -67,7 +67,8 @@ pub(crate) fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, body: &[u8
         }
         Err(err) => result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &err, &[])?,
     }
-    result_encode::finish_cycle(&mut io, &mut ctx.reporter, session.txn_status())
+    drop(io);
+    ctx.finish_command_cycle(session, session.txn_status(), false)
 }
 
 #[cfg(test)]

@@ -277,13 +277,16 @@ pub fn authenticate(
                 let token = crate::frontend::parse_password(&body).map_err(WireError::Pg)?;
                 authenticated = !expired
                     && role.is_some()
-                    && match oidc.verify_now(&token) {
-                        Ok((_claims, claimed_identity)) => match &auth_map {
-                            Some((maps, map_name)) => maps
-                                .as_ref()
-                                .is_some_and(|m| m.allows(map_name, &claimed_identity, &startup.user)),
-                            None => claimed_identity == startup.user,
-                        },
+                    && match oidc.verify_identity_now(&token) {
+                        Ok((_claims, claimed_identity)) => {
+                            let mapped = match &auth_map {
+                                Some((maps, map_name)) => maps
+                                    .as_ref()
+                                    .is_some_and(|m| m.allows(map_name, &claimed_identity, &startup.user)),
+                                None => claimed_identity == startup.user,
+                            };
+                            mapped && oidc.check_allowed_role(&startup.user).is_ok()
+                        }
                         Err(_) => false,
                     };
             }

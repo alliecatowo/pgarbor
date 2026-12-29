@@ -700,11 +700,11 @@ pub fn encode_message(msg: &PgOutputMessage, proto_version: u32) -> Result<Vec<u
             put_u8(&mut out, TAG_STREAM_ABORT);
             put_u32(&mut out, *xid);
             put_u32(&mut out, *subxact_xid);
-            if proto_version >= 4 {
-                if let (Some(lsn), Some(ts)) = (abort_lsn, abort_time_us) {
-                    put_u64(&mut out, *lsn);
-                    put_i64(&mut out, *ts);
-                }
+            if proto_version >= 4
+                && let (Some(lsn), Some(ts)) = (abort_lsn, abort_time_us)
+            {
+                put_u64(&mut out, *lsn);
+                put_i64(&mut out, *ts);
             }
         }
     }

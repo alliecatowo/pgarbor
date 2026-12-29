@@ -176,15 +176,31 @@ impl OidcAuth {
         Ok((claims, role))
     }
 
+    /// Verify a JWT against the current wall-clock time without checking `allowed_roles`.
+    pub fn verify_identity_now(&self, token: &str) -> Result<(OidcClaims, String)> {
+        let claims = self.verify_token(token, now_unix_secs()?)?;
+        let identity = self.config.extract_role_claim(&claims)?;
+        Ok((claims, identity))
+    }
+
+    /// Enforce `allowed_roles` against the mapped PostgreSQL role name.
+    pub fn check_allowed_role(&self, role: &str) -> Result<()> {
+        self.config.check_allowed_role(role)
+    }
+
     /// Verify a JWT against the current wall-clock time (fails closed on clock error).
     pub fn verify_now(&self, token: &str) -> Result<(OidcClaims, String)> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| auth_error("system clock precedes Unix epoch"))?;
-        let now_secs = i64::try_from(now.as_secs())
-            .map_err(|_| auth_error("system clock overflow"))?;
-        self.verify_and_resolve_role(token, now_secs)
+        let (claims, role) = self.verify_identity_now(token)?;
+        self.check_allowed_role(&role)?;
+        Ok((claims, role))
     }
+}
+
+fn now_unix_secs() -> Result<i64> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| auth_error("system clock precedes Unix epoch"))?;
+    i64::try_from(now.as_secs()).map_err(|_| auth_error("system clock overflow"))
 }
 
 /// Validation policy and role-mapping configuration for OIDC/JWT authentication.
@@ -311,9 +327,9 @@ impl OidcConfig {
         Ok(())
     }
 
-    /// Map validated claims to a PostgreSQL role name using `role_claim_order` and allowlist.
-    pub fn resolve_role(&self, claims: &OidcClaims) -> Result<String> {
-        let candidate = self.role_claim_order.iter().find_map(|claim| {
+    /// Extract the first usable role claim without checking `allowed_roles`.
+    pub fn extract_role_claim(&self, claims: &OidcClaims) -> Result<String> {
+        for claim in &self.role_claim_order {
             let value = match claim {
                 RoleClaim::PreferredUsername => claims.preferred_username.as_deref(),
                 RoleClaim::Email if !self.require_email_verified || claims.email_verified == Some(true) => {
@@ -322,18 +338,37 @@ impl OidcConfig {
                 RoleClaim::Email => None,
                 RoleClaim::Sub => claims.sub.as_deref(),
             };
-            value.map(str::trim).filter(|s| !s.is_empty())
-        });
-        let role = candidate.ok_or_else(|| auth_error("JWT does not contain a usable role claim"))?;
-        if role.chars().any(|c| c == '\0' || c.is_control()) {
-            return Err(auth_error("JWT role claim contains invalid control characters"));
+            let Some(raw) = value else { continue };
+            if raw.chars().any(|c| c == '\0' || c.is_control()) {
+                return Err(auth_error("JWT role claim contains invalid control characters"));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if raw != trimmed {
+                return Err(auth_error("JWT role claim must not have leading or trailing whitespace"));
+            }
+            return Ok(raw.to_owned());
         }
+        Err(auth_error("JWT does not contain a usable role claim"))
+    }
+
+    /// Enforce `allowed_roles` against the given PostgreSQL role name.
+    pub fn check_allowed_role(&self, role: &str) -> Result<()> {
         if let Some(allowed) = &self.allowed_roles
             && !allowed.contains(role)
         {
             return Err(auth_error("OIDC role is not permitted by allowlist"));
         }
-        Ok(role.to_owned())
+        Ok(())
+    }
+
+    /// Map validated claims to a PostgreSQL role name using `role_claim_order` and allowlist.
+    pub fn resolve_role(&self, claims: &OidcClaims) -> Result<String> {
+        let role = self.extract_role_claim(claims)?;
+        self.check_allowed_role(&role)?;
+        Ok(role)
     }
 }
 
@@ -354,6 +389,9 @@ fn decode_b64url(input: &str, label: &str) -> Result<Vec<u8>> {
 fn parse_header(bytes: &[u8]) -> Result<JwtHeader> {
     let text = std::str::from_utf8(bytes).map_err(|_| auth_error("JWT header is not valid UTF-8"))?;
     let mut obj = parse_json_object(text).map_err(|_| auth_error("JWT header is not a valid JSON object"))?;
+    if obj.contains_key("crit") || obj.contains_key("b64") {
+        return Err(auth_error("unsupported JWT critical header parameter"));
+    }
     let alg = match obj.remove("alg") {
         Some(JsonValue::Str(s)) => s,
         _ => return Err(auth_error("JWT header missing string 'alg'")),
@@ -503,11 +541,7 @@ impl<'a> JsonParser<'a> {
                     b'"' => out.push('"'),
                     b'\\' => out.push('\\'),
                     b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000c}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                    b'b' | b'f' | b'n' | b'r' | b't' => return Err(()),
                     b'u' => {
                         let first = self.parse_hex4()?;
                         let code = if (0xd800..=0xdbff).contains(&first) {
@@ -539,6 +573,7 @@ impl<'a> JsonParser<'a> {
 
     fn parse_hex4(&mut self) -> std::result::Result<u16, ()> {
         let slice = self.bytes.get(self.pos..self.pos + 4).ok_or(())?;
+        if !slice.iter().all(u8::is_ascii_hexdigit) { return Err(()); }
         self.pos += 4;
         u16::from_str_radix(std::str::from_utf8(slice).map_err(|_| ())?, 16).map_err(|_| ())
     }

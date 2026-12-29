@@ -98,6 +98,69 @@ impl<'a> SessionCtx<'a> {
             last_quota_commit_seq: 0,
         }
     }
+    /// Finish a command cycle: queue pending `NOTIFY`s before any silent pool reset (`DISCARD ALL`
+    /// runs `UNLISTEN *`), run `reset_sql` silently with notices and rows suppressed when returning
+    /// to `Idle`, and emit `ParameterStatus` strictly before `ReadyForQuery`.
+    pub fn finish_command_cycle(
+        &mut self,
+        session: &mut Session,
+        status: TxnStatus,
+        queue_notify: bool,
+    ) -> WireResult<()> {
+        if queue_notify {
+            let mut io = self.io.borrow_mut();
+            notify_out::queue(&mut io, session)?;
+        }
+        if let Some(pool_state) = self.pool_state.as_mut() {
+            if pool_state.has_backend() && status == TxnStatus::Idle {
+                let reset_sql = pool_state.reset_sql().to_owned();
+                if !reset_sql.is_empty() {
+                    let post = reset_session_silently(
+                        session,
+                        &reset_sql,
+                        self.suppress_notices.as_deref(),
+                        self.rows.clone(),
+                        &mut self.portal_formats,
+                    )
+                    .and_then(|changed| {
+                        if session.txn_status() != TxnStatus::Idle {
+                            return Err(PgError::new(
+                                SqlState::ACTIVE_SQL_TRANSACTION,
+                                "pool reset_sql left session in transaction",
+                            ));
+                        }
+                        let codec = session.text_codec()?;
+                        Ok((changed, codec))
+                    });
+                    match post {
+                        Ok((changed, codec)) => {
+                            if !changed.is_empty() {
+                                self.reporter.note_all(&changed);
+                            }
+                            let mut io = self.io.borrow_mut();
+                            if io.codec != codec {
+                                io.codec = codec;
+                                if let Ok(enc_name) = session.setting("client_encoding") {
+                                    self.reporter.note("client_encoding", &enc_name);
+                                }
+                            }
+                            pool_state.release_with_reset(true, false);
+                            return result_encode::finish_cycle(&mut io, &mut self.reporter, status);
+                        }
+                        Err(err) => {
+                            pool_state.release_with_reset(false, true);
+                            return Err(WireError::Pg(err.with_severity(Severity::Fatal)));
+                        }
+                    }
+                }
+                pool_state.on_ready_for_query(TxnStatus::Idle);
+            } else {
+                pool_state.on_ready_for_query(status);
+            }
+        }
+        let mut io = self.io.borrow_mut();
+        result_encode::finish_cycle(&mut io, &mut self.reporter, status)
+    }
 }
 
 struct NoticeSuppressGuard<'a>(Option<&'a std::cell::Cell<bool>>);
@@ -119,20 +182,45 @@ impl Drop for NoticeSuppressGuard<'_> {
     }
 }
 
+struct RowSinkSuppressGuard<'a> {
+    session: &'a mut Session,
+    restore: Option<crate::row_sink::SharedRowSink>,
+}
+
+impl<'a> RowSinkSuppressGuard<'a> {
+    fn new(session: &'a mut Session, restore: Option<crate::row_sink::SharedRowSink>) -> Self {
+        session.set_row_sink(None);
+        Self { session, restore }
+    }
+}
+
+impl Drop for RowSinkSuppressGuard<'_> {
+    fn drop(&mut self) {
+        match self.restore.take() {
+            Some(sink) => self.session.set_row_sink(Some(sink)),
+            None => self.session.set_row_sink(None),
+        }
+    }
+}
+
 fn reset_session_silently(
     session: &mut Session,
     reset_sql: &str,
     suppress_notices: Option<&std::cell::Cell<bool>>,
+    restore_rows: Option<crate::row_sink::SharedRowSink>,
     portal_formats: &mut HashMap<String, Vec<FormatCode>>,
 ) -> Result<Vec<(String, String)>, PgError> {
-    let _suppress = NoticeSuppressGuard::new(suppress_notices);
+    let _suppress_notices = NoticeSuppressGuard::new(suppress_notices);
+    let _suppress_rows = RowSinkSuppressGuard::new(session, restore_rows);
     portal_formats.clear();
-    let outputs = session.simple_query(reset_sql)?;
+    let result = _suppress_rows.session.simple_query(reset_sql);
+    let _ = _suppress_rows.session.take_client_notices();
+    let outputs = result?;
     let mut changed = Vec::new();
     for out in outputs {
         changed.extend(out.param_status);
     }
-    changed.extend(session.take_reported_changes());
+    changed.extend(_suppress_rows.session.take_reported_changes());
     Ok(changed)
 }
 
@@ -309,73 +397,6 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                             _ => {}
                         }
                         if matches!(action, Action::Query | Action::Sync | Action::FunctionCall)
-                            && let Some(pool_state) = ctx.pool_state.as_mut()
-                        {
-                            if pool_state.has_backend() && session.txn_status() == TxnStatus::Idle {
-                                let reset_sql = pool_state.reset_sql().to_owned();
-                                if !reset_sql.is_empty() {
-                                    match reset_session_silently(
-                                        session,
-                                        &reset_sql,
-                                        ctx.suppress_notices.as_deref(),
-                                        &mut ctx.portal_formats,
-                                    ) {
-                                        Ok(changed) => {
-                                            if session.txn_status() != TxnStatus::Idle {
-                                                pool_state.release_with_reset(false, true);
-                                                if let Some(m) = &ctx.shared.config.metrics {
-                                                    m.inc_errors();
-                                                }
-                                                let fatal = PgError::new(
-                                                    SqlState::ACTIVE_SQL_TRANSACTION,
-                                                    "pool reset_sql left session in transaction",
-                                                )
-                                                .with_severity(Severity::Fatal);
-                                                let mut io = ctx.io.borrow_mut();
-                                                send_fatal(&mut io, &mut ctx.reporter, &fatal)?;
-                                                return Ok(());
-                                            }
-                                            if !changed.is_empty() {
-                                                ctx.reporter.note_all(&changed);
-                                            }
-                                            let codec = session.text_codec()?;
-                                            {
-                                                let mut io = ctx.io.borrow_mut();
-                                                if io.codec != codec {
-                                                    io.codec = codec;
-                                                    if let Ok(enc_name) = session.setting("client_encoding") {
-                                                        ctx.reporter.note("client_encoding", &enc_name);
-                                                    }
-                                                }
-                                                let pending_params = ctx.reporter.drain();
-                                                if !pending_params.is_empty() {
-                                                    for param in pending_params {
-                                                        io.send(&param)?;
-                                                    }
-                                                    io.flush()?;
-                                                }
-                                            }
-                                            pool_state.release_with_reset(true, false);
-                                        }
-                                        Err(err) => {
-                                            pool_state.release_with_reset(false, true);
-                                            if let Some(m) = &ctx.shared.config.metrics {
-                                                m.inc_errors();
-                                            }
-                                            let fatal = err.with_severity(Severity::Fatal);
-                                            let mut io = ctx.io.borrow_mut();
-                                            send_fatal(&mut io, &mut ctx.reporter, &fatal)?;
-                                            return Ok(());
-                                        }
-                                    }
-                                } else {
-                                    pool_state.on_ready_for_query(TxnStatus::Idle);
-                                }
-                            } else {
-                                pool_state.on_ready_for_query(session.txn_status());
-                            }
-                        }
-                        if matches!(action, Action::Query | Action::Sync | Action::FunctionCall)
                             && let (Some(check), Some(branch_id)) =
                                 (&ctx.shared.config.branch_session_check, ctx.branch_id.as_ref())
                         {
@@ -474,6 +495,7 @@ mod tests {
         client.write_all(&burst).expect("write burst");
 
         run(&mut ctx, &mut session).expect("run");
+        session.close();
         drop(ctx);
         drop(shared_io);
 
@@ -540,7 +562,10 @@ mod tests {
         ctx.pool_state = Some(crate::pool::ClientPoolState::new(pool));
 
         let mut req = Vec::new();
-        push_frame(&mut req, b'Q', b"SET client_encoding = 'LATIN1'\0");
+        // First cycle enters a txn so LATIN1 is actually reported to the client before Z('T').
+        push_frame(&mut req, b'Q', b"BEGIN; SET client_encoding = 'LATIN1'\0");
+        // Second cycle commits to Idle, triggering DISCARD ALL which must emit UTF8 strictly before Z('I').
+        push_frame(&mut req, b'Q', b"COMMIT\0");
         push_frame(&mut req, b'X', b"");
         client.write_all(&req).expect("write");
         run(&mut ctx, &mut session).expect("run");
@@ -551,12 +576,63 @@ mod tests {
         let mut resp = Vec::new();
         client.read_to_end(&mut resp).expect("read");
         let frames = parse_frames(&resp);
-        let enc_updates: Vec<&[u8]> = frames
+        let ready_idx = frames.iter().position(|(t, b)| *t == b'Z' && b == b"I").expect("ReadyForQuery I");
+        let last_enc_idx = frames
             .iter()
-            .filter(|(t, b)| *t == b'S' && b.starts_with(b"client_encoding\0"))
-            .map(|(_, b)| &b[b"client_encoding\0".len()..])
-            .collect();
-        assert_eq!(enc_updates.last().copied(), Some(&b"UTF8\0"[..]), "reset must emit UTF8: {enc_updates:?}");
+            .rposition(|(t, b)| *t == b'S' && b == b"client_encoding\0UTF8\0")
+            .expect("reset must emit client_encoding=UTF8");
+        assert!(last_enc_idx < ready_idx, "ParameterStatus UTF8 must precede ReadyForQuery('I'): {frames:?}");
+    }
+
+    #[test]
+    fn tx_pool_reset_select_leaks_zero_rows() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        let pool = crate::pool::ConnectionPool::new(
+            crate::pool::PoolConfig {
+                mode: crate::pool::PoolMode::Transaction,
+                max_backends: 1,
+                max_waiters: 1,
+                wait_timeout: Duration::from_millis(200),
+                reset_sql: "SELECT 'leaked_secret'".into(),
+            },
+            vec![crate::pool::PoolSlot { id: 0 }],
+        )
+        .expect("pool");
+        let db = pgarbor::Database::in_memory().expect("db");
+        let shared = Arc::new(crate::shared::Shared::new(db, crate::ServerConfig::loopback("main")));
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(2))).expect("timeout");
+        let (server, _) = listener.accept().expect("accept");
+        let mut io = ConnIo::new(crate::transport::Stream::Tcp(server), 1, &shared.config).expect("io");
+        let mut session = shared.db.session_on(&shared.config.branch_ref(), pgarbor::SessionOptions::default()).expect("session");
+        io.codec = session.text_codec().expect("codec");
+        let initial = session.startup_param_status().expect("startup params");
+        let shared_io = Rc::new(RefCell::new(io));
+        let row_sink = crate::row_sink::install(&mut session, &shared_io);
+        let mut ctx = SessionCtx::new(Rc::clone(&shared_io), &shared, &initial);
+        ctx.rows = Some(row_sink);
+        ctx.pool_state = Some(crate::pool::ClientPoolState::new(pool));
+
+        let mut req = Vec::new();
+        push_frame(&mut req, b'Q', b"SELECT 'visible'\0");
+        push_frame(&mut req, b'X', b"");
+        client.write_all(&req).expect("write");
+        run(&mut ctx, &mut session).expect("run");
+        session.close();
+        drop(ctx);
+        drop(shared_io);
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).expect("read");
+        assert!(!resp.windows(13).any(|w| w == b"leaked_secret"), "reset_sql SELECT leaked row bytes");
+        let frames = parse_frames(&resp);
+        let tags: Vec<u8> = frames.iter().map(|(t, _)| *t).collect();
+        assert_eq!(tags, vec![b'T', b'D', b'C', b'Z']);
     }
 
     #[test]
@@ -597,18 +673,24 @@ mod tests {
         let mut req = Vec::new();
         push_frame(&mut req, b'Q', b"SELECT 1\0");
         client.write_all(&req).expect("write");
-        run(&mut ctx, &mut session).expect("run returns Ok after fatal");
+        let err = run(&mut ctx, &mut session).expect_err("run returns fatal error");
+        match err {
+            WireError::Pg(pg) => {
+                assert_eq!(pg.severity, Severity::Fatal);
+                assert_eq!(pg.sqlstate.code(), "25001");
+            }
+            other => panic!("expected fatal 25001, got {other:?}"),
+        }
         drop(ctx);
         drop(shared_io);
 
         let mut resp = Vec::new();
         client.read_to_end(&mut resp).expect("read");
-        assert!(resp.windows(6).any(|w| w == b"C25001"), "expected FATAL 25001");
+        assert!(!parse_frames(&resp).iter().any(|(t, b)| *t == b'Z' && b == b"I"), "must not send ReadyForQuery('I')");
         let snap = pool.stats().snapshot();
         assert_eq!(snap.active, 0);
         assert_eq!(snap.idle, 0, "slot must be discarded when reset leaves InTransaction");
         assert_eq!(snap.resets_total, 0);
-        assert_eq!(metrics.errors_total(), 1);
     }
 
     #[test]

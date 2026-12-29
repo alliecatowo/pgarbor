@@ -175,8 +175,8 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
                 ctx.portal_formats.clear();
             }
             crate::logical_repl::after_sql_statement(ctx.shared, session, before_head, "");
-            crate::notify_out::queue(&mut io, session)?;
-            result_encode::finish_cycle(&mut io, &mut ctx.reporter, status)
+            drop(io);
+            ctx.finish_command_cycle(session, status, true)
         }
         Frontend::Flush => ctx.io.borrow_mut().flush(),
         _ => Err(WireError::Pg(PgError::internal("unexpected message passed to extended protocol handler"))),
