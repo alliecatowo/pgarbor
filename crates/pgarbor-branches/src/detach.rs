@@ -202,43 +202,44 @@ pub fn reflink_detach(
         exported_unix_ms: now_unix_ms(),
         strategy: "reflink".to_string(),
     };
-    let result = finish_clone(&vfs, &temp, dest, opts, &rec, new_uuid, new_id, &origin);
+    let target = CloneTarget { temp: &temp, dest, rec: &rec, new_uuid, new_id, origin: &origin };
+    let result = finish_clone(&vfs, &target, opts);
     if result.is_err() {
         let _ = export::remove_stale_temp(&vfs, &temp);
     }
     result.map(Ok)
 }
 
-/// Steps 5-8 of `reflink_detach`, on the private temp clone.
-#[allow(clippy::too_many_arguments)]
-fn finish_clone(
-    vfs: &Arc<dyn Vfs>,
-    temp: &Path,
-    dest: &Path,
-    opts: &DetachOptions,
-    rec: &BranchRecord,
+struct CloneTarget<'a> {
+    temp: &'a Path,
+    dest: &'a Path,
+    rec: &'a BranchRecord,
     new_uuid: DatabaseUuid,
     new_id: BranchId,
-    origin: &ExportOrigin,
-) -> Result<DetachReport> {
-    reidentify_file(&**vfs, temp, new_uuid, opts.sync)?;
+    origin: &'a ExportOrigin,
+}
+
+/// Steps 5-8 of `reflink_detach`, on the private temp clone.
+fn finish_clone(vfs: &Arc<dyn Vfs>, target: &CloneTarget<'_>, opts: &DetachOptions) -> Result<DetachReport> {
+    reidentify_file(&**vfs, target.temp, target.new_uuid, opts.sync)?;
     let open_opts = OpenOptions { sync: opts.sync, verify: VerifyLevel::Roots, ..OpenOptions::default() };
-    let c = Container::open_with(vfs.clone(), temp, &open_opts)?;
-    let (mut new_rec, _seq) = prune_to_branch(&c, rec, new_id, &opts.target_name, opts.include_snapshots, origin)?;
+    let c = Container::open_with(vfs.clone(), target.temp, &open_opts)?;
+    let (mut new_rec, _seq) =
+        prune_to_branch(&c, target.rec, target.new_id, &opts.target_name, opts.include_snapshots, target.origin)?;
     let mut compacted = false;
     if opts.compact_after_reflink {
         c.compact(&BranchRootResolver, &CompactOptions::default())?;
         // Compaction renumbers pages: re-read the record to compare against the real roots.
-        new_rec = directory::resolve(&c.snapshot().directory(), &BranchRef::Id(new_id))?;
+        new_rec = directory::resolve(&c.snapshot().directory(), &BranchRef::Id(target.new_id))?;
         compacted = true;
     }
     c.close()?;
-    let published = export::verify_and_publish_owned(vfs, temp, dest, opts, &new_rec)?;
+    let published = export::verify_and_publish_owned(vfs, target.temp, target.dest, opts, &new_rec)?;
     Ok(DetachReport::from_parts(
-        dest,
+        target.dest,
         StrategyUsed::Reflink,
         None,
-        origin.clone(),
+        target.origin.clone(),
         &new_rec,
         &published,
         compacted,

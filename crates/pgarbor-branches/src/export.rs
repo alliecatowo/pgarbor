@@ -143,7 +143,8 @@ pub fn export_branch(container: &Container, branch: &BranchRef, dest: &Path, opt
         strategy: "copy".to_string(),
     };
 
-    let new_rec = match write_export(&vfs, &snap, &rec, &tmp, new_uuid, new_id, now, &origin, opts) {
+    let spec = ExportSpec { rec: &rec, tmp: &tmp, new_uuid, new_id, now, origin: &origin };
+    let new_rec = match write_export(&vfs, &snap, &spec, opts) {
         Ok(r) => r,
         Err(e) => {
             let _ = remove_stale_temp(&vfs, &tmp);
@@ -174,39 +175,42 @@ fn copy_tree_filtered(
     b.build_tree(&mut iter)
 }
 
-/// Steps 4-6: build the standalone file at `tmp`. On error the builder removes its own temp;
-/// the caller removes `tmp` (which exists only if `finish` got as far as renaming).
-#[allow(clippy::too_many_arguments)]
-fn write_export(
-    vfs: &Arc<dyn Vfs>,
-    snap: &pgarbor_storage::Snapshot,
-    rec: &BranchRecord,
-    tmp: &Path,
+struct ExportSpec<'a> {
+    rec: &'a BranchRecord,
+    tmp: &'a Path,
     new_uuid: DatabaseUuid,
     new_id: BranchId,
     now: u64,
-    origin: &ExportOrigin,
+    origin: &'a ExportOrigin,
+}
+
+/// Steps 4-6: build the standalone file at `spec.tmp`. On error the builder removes its own temp;
+/// the caller removes `tmp` (which exists only if `finish` got as far as renaming).
+fn write_export(
+    vfs: &Arc<dyn Vfs>,
+    snap: &pgarbor_storage::Snapshot,
+    spec: &ExportSpec<'_>,
     opts: &DetachOptions,
 ) -> Result<BranchRecord> {
     let page_size = opts.page_size.unwrap_or(snap.superblock().page_size);
     let eo = ExportOptions {
         page_size,
-        db_uuid: Some(new_uuid),
+        db_uuid: Some(spec.new_uuid),
         sync: opts.sync,
         overwrite: false,
         ..ExportOptions::default()
     };
-    let mut b = ExportBuilder::create(Arc::clone(vfs), tmp, &eo)?;
+    let mut b = ExportBuilder::create(Arc::clone(vfs), spec.tmp, &eo)?;
     b.require_feature(snap.superblock().feature_flags);
     // 5. Copy the data tree, extra logical databases, and optional snapshot trees.
-    let data = copy_tree_filtered(&mut b, snap, rec.data_root, opts.include_statistics)?;
-    let mut new_rec = BranchRecord::new_active(new_id, &opts.target_name, None, data, CommitSeq(1), now);
-    for extra in &rec.extra_databases {
+    let data = copy_tree_filtered(&mut b, snap, spec.rec.data_root, opts.include_statistics)?;
+    let mut new_rec = BranchRecord::new_active(spec.new_id, &opts.target_name, None, data, CommitSeq(1), spec.now);
+    for extra in &spec.rec.extra_databases {
         let root = copy_tree_filtered(&mut b, snap, extra.root, opts.include_statistics)?;
         new_rec.extra_databases.push(DatabaseRoot { db_oid: extra.db_oid, root });
     }
     if opts.include_snapshots {
-        for s in &rec.snapshots {
+        for s in &spec.rec.snapshots {
             let root = copy_tree_filtered(&mut b, snap, s.root, opts.include_statistics)?;
             new_rec.snapshots.push(NamedSnapshot {
                 label: s.label.clone(),
@@ -222,7 +226,7 @@ fn write_export(
     let next_xid = crate::directory::next_xid(&snap.directory())?;
     let oldest_xid = crate::directory::oldest_xid(&snap.directory())?;
     let version = crate::directory::attribute_version(&snap.directory())?;
-    let entries = standalone_directory_entries(&new_rec, origin, next_xid, oldest_xid, version)?;
+    let entries = standalone_directory_entries(&new_rec, spec.origin, next_xid, oldest_xid, version)?;
     let dir = b.build_tree(&mut entries.into_iter().map(Ok))?;
     b.finish(dir)?;
     Ok(new_rec)

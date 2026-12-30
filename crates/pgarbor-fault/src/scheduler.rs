@@ -152,20 +152,24 @@ pub fn run_scenario(s: &Scenario) -> Result<ScenarioReport> {
     // Dropping the executor after the image is taken: its drop cannot affect the image.
     drop(exec);
 
-    recover_and_check(s, &path, create_ok, model, summary, crashed, ops_executed, &image)
+    recover_and_check(s, &path, RunOutcome { create_ok, model, summary, crashed, ops_executed }, &image)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn recover_and_check(
-    s: &Scenario,
-    path: &Path,
+struct RunOutcome {
     create_ok: bool,
-    mut model: RefModel,
+    model: RefModel,
     summary: RunSummary,
     crashed: bool,
     ops_executed: u64,
+}
+
+fn recover_and_check(
+    s: &Scenario,
+    path: &Path,
+    outcome: RunOutcome,
     image: &DiskImage,
 ) -> Result<ScenarioReport> {
+    let RunOutcome { create_ok, mut model, summary, crashed, ops_executed } = outcome;
     let spec = &s.workload;
     let mut report = ScenarioReport {
         seed: s.plan.seed,

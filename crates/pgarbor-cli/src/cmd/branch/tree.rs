@@ -55,42 +55,49 @@ pub fn render_styled(nodes: &[Node], glyphs: Glyphs, color: bool) -> String {
     let by_name = |a: &usize, b: &usize| nodes[*a].name.cmp(&nodes[*b].name);
     roots.sort_by(by_name);
     for kids in children.values_mut() { kids.sort_by(by_name); }
+    let ctx = DrawCtx { nodes, children: &children, glyphs, color };
     let mut seen = vec![false; nodes.len()];
     let mut lines: Vec<String> = Vec::with_capacity(nodes.len());
     for &root in &roots {
-        if !seen[root] { draw(nodes, &children, glyphs, root, "", None, color, &mut seen, &mut lines); }
+        if !seen[root] { draw(&ctx, root, "", None, &mut seen, &mut lines); }
     }
     // Anything still unseen is part of a parent cycle: show it as a root rather than drop it.
     for i in 0..nodes.len() {
-        if !seen[i] { draw(nodes, &children, glyphs, i, "", None, color, &mut seen, &mut lines); }
+        if !seen[i] { draw(&ctx, i, "", None, &mut seen, &mut lines); }
     }
     lines.join("\n")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw(nodes: &[Node], children: &BTreeMap<&str, Vec<usize>>, glyphs: Glyphs, idx: usize, prefix: &str,
-        last: Option<bool>, color: bool, seen: &mut [bool], lines: &mut Vec<String>) {
+struct DrawCtx<'a> {
+    nodes: &'a [Node],
+    children: &'a BTreeMap<&'a str, Vec<usize>>,
+    glyphs: Glyphs,
+    color: bool,
+}
+
+fn draw(ctx: &DrawCtx<'_>, idx: usize, prefix: &str, last: Option<bool>,
+        seen: &mut [bool], lines: &mut Vec<String>) {
     seen[idx] = true;
-    let node = &nodes[idx];
-    let connector = match last { None => "", Some(true) => glyphs.last, Some(false) => glyphs.branch };
+    let node = &ctx.nodes[idx];
+    let connector = match last { None => "", Some(true) => ctx.glyphs.last, Some(false) => ctx.glyphs.branch };
     let stem = format!("{prefix}{connector}");
     let styled_stem = if stem.is_empty() {
         stem
     } else {
-        crate::style::paint(color, crate::style::SGR_DIM, &stem)
+        crate::style::paint(ctx.color, crate::style::SGR_DIM, &stem)
     };
     let is_deleted = node.marks.split_whitespace().any(|m| m == "[deleted]");
     let is_default = node.marks.split_whitespace().any(|m| m == "*");
     let styled_name = if is_deleted {
-        crate::style::paint(color, crate::style::SGR_DIM, &node.name)
+        crate::style::paint(ctx.color, crate::style::SGR_DIM, &node.name)
     } else if is_default {
-        crate::style::paint(color, crate::style::SGR_BOLD_CYAN, &node.name)
+        crate::style::paint(ctx.color, crate::style::SGR_BOLD_CYAN, &node.name)
     } else {
         node.name.clone()
     };
     let marks = if node.marks.is_empty() {
         String::new()
-    } else if !color {
+    } else if !ctx.color {
         format!(" {}", node.marks)
     } else {
         let styled_marks: Vec<String> = node.marks.split_whitespace().map(|mark| match mark {
@@ -101,12 +108,12 @@ fn draw(nodes: &[Node], children: &BTreeMap<&str, Vec<usize>>, glyphs: Glyphs, i
         format!(" {}", styled_marks.join(" "))
     };
     lines.push(format!("{styled_stem}{styled_name}{marks}"));
-    let child_prefix = match last { None => prefix.to_string(), Some(true) => format!("{prefix}{}", glyphs.gap), Some(false) => format!("{prefix}{}", glyphs.pipe) };
-    let kids: Vec<usize> = children.get(node.name.as_str()).map(|v| v.iter().copied().filter(|&k| !seen[k]).collect()).unwrap_or_default();
+    let child_prefix = match last { None => prefix.to_string(), Some(true) => format!("{prefix}{}", ctx.glyphs.gap), Some(false) => format!("{prefix}{}", ctx.glyphs.pipe) };
+    let kids: Vec<usize> = ctx.children.get(node.name.as_str()).map(|v| v.iter().copied().filter(|&k| !seen[k]).collect()).unwrap_or_default();
     let count = kids.len();
     for (n, kid) in kids.into_iter().enumerate() {
         if seen[kid] { continue; }
-        draw(nodes, children, glyphs, kid, &child_prefix, Some(n + 1 == count), color, seen, lines);
+        draw(ctx, kid, &child_prefix, Some(n + 1 == count), seen, lines);
     }
 }
 
