@@ -219,6 +219,7 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
         }
     }
     let prevalidated = prevalidate_attach_partition_bounds(cx, &commands)?;
+    let mut foreign_checks: Vec<pgarbor_catalog::ddl::foreign::OptionCheck> = Vec::new();
     let ((), outcome) = pgarbor_catalog::ddl::partitioned::with_prevalidated_custom_bounds(&prevalidated, || {
         run_ddl(cx, |ddl| {
         // PG `RangeVarCallbackForAlterRelation`, whatever the sub-commands do.
@@ -237,6 +238,8 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
                 ddl.set_access_method(table, method.as_deref(), default)?;
             } else if let AlterTableCmd::SetTablespace(name) = cmd {
                 ddl.alter_relation_tablespace(table, name)?;
+            } else if let AlterTableCmd::ForeignOptions { column, changes } = cmd {
+                foreign_checks.extend(ddl.apply_foreign_options(table, column.as_deref(), changes)?);
             } else {
                 apply_command(ddl, table, cmd, alter.only, &mut rewrites)?;
             }
@@ -255,6 +258,9 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
         redefine_statistics(cx, table, commands.iter().filter(|(t, _)| *t == table).map(|(_, cmd)| *cmd))?;
     }
     recollate_index_expressions(cx, &commands)?;
+    for check in foreign_checks {
+        crate::plfunc::validate_options(cx, &check)?;
+    }
     for (table, cmd) in &commands {
         if matches!(cmd, AlterTableCmd::AddColumn { spec, .. } if !spec.fdw_options.is_empty()) {
             crate::ddl_ext::validate_foreign_table(cx, *table)?;

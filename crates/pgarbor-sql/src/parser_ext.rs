@@ -1086,25 +1086,11 @@ pub(super) fn server_clause(cx: &mut Cx<'_>) -> Result<(Ident, Vec<OptionElem>)>
 
 /// The actions of ALTER [FOREIGN] TABLE when one of them is OPTIONS.
 fn alter_table_options(cx: &mut Cx<'_>, foreign: bool) -> Result<ForeignStmt> {
-    let if_exists = parse_if_exists(cx)?;
-    cx.word("ONLY");
-    let table = cx.object_name()?;
-    cx.token(&Token::Mul);
-    let actions = cx.comma_list(|c| {
-        if at_word(c, "OPTIONS") {
-            return Ok((None, alter_options(c)?));
-        }
-        if !c.word("ALTER") {
-            return Err(PgError::unimplemented("SQL-14", "ALTER FOREIGN TABLE with OPTIONS and other actions"));
-        }
-        c.word("COLUMN");
-        let column = c.ident()?;
-        if !at_word(c, "OPTIONS") {
-            return Err(PgError::unimplemented("SQL-14", "ALTER FOREIGN TABLE with OPTIONS and other actions"));
-        }
-        Ok((Some(column), alter_options(c)?))
-    })?;
-    Ok(ForeignStmt::TableOptions { foreign, if_exists, table, actions })
+    let stmt = crate::foreign_alter::alter_table_options(&cx.tokens, cx.src, foreign)?;
+    while !is_eof(&cx.peek()) {
+        cx.p.next_token();
+    }
+    Ok(stmt)
 }
 
 /// `IMPORT FOREIGN SCHEMA`.

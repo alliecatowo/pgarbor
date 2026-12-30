@@ -38,6 +38,7 @@ pub mod ddl_alter_other;
 pub mod ddl_constraint;
 pub mod ddl_drop;
 pub mod ddl_ext;
+mod ddl_foreign_alter;
 pub mod ddl_function;
 pub mod ddl_grant;
 pub mod ddl_like;

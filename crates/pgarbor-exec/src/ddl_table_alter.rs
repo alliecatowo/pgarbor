@@ -342,6 +342,7 @@ pub(super) fn apply_command(
     match cmd {
         AlterTableCmd::EnableTrigger { .. } => return Err(PgError::internal("trigger command reached apply_command")),
         AlterTableCmd::SetRuleEnabled { .. } => return Err(PgError::internal("rule command reached apply_command")),
+        AlterTableCmd::ForeignOptions { .. } => return Err(PgError::internal("foreign options command reached apply_command")),
         AlterTableCmd::AddColumn { spec, if_not_exists } => {
             let before = ddl.env()?;
             for (relation, attnum) in ddl.alter_add_column(table, spec, *if_not_exists, only)? {

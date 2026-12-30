@@ -6163,6 +6163,7 @@ fn conflict_element(
         && !nulls_order(&parser)
         && let Ok(name) = parser.parse_object_name(false) {
             opclass = name.to_string();
+            crate::parser_opclass::consume_conflict_opclass_params(&mut parser, src)?;
         }
     let mut order = "";
     if parser.parse_one_of_keywords(&[Keyword::ASC, Keyword::DESC]).is_some() {
@@ -6176,19 +6177,8 @@ fn conflict_element(
         }
     }
     let next = parser.peek_token();
-    if matches!(&next.token, Token::Word(w) if w.keyword == Keyword::NULLS) {
-        let err = PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, format!("syntax error at or near \"{}\"", next.token));
-        return Err(match src.char_pos(next.span.start) {
-            Some(pos) => err.with_position(pos),
-            None => err,
-        });
-    }
-    if !matches!(parser.peek_token().token, Token::EOF) {
-        let err = PgError::unimplemented("SQL-01", "ON CONFLICT inference element with operator class parameters");
-        return Err(match src.char_pos(toks[first].span.start) {
-            Some(pos) => err.with_position(pos),
-            None => err,
-        });
+    if !matches!(next.token, Token::EOF) {
+        return Err(syntax_error::token_problem(&next, src));
     }
     let (start, _) = token_bytes(src, &toks[first].span)?;
     let (_, end) = token_bytes(src, &toks[last].span)?;

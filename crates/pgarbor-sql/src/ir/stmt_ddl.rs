@@ -99,6 +99,8 @@ pub enum AlterTableCmd {
     EnableTrigger { which: TriggerSelector, mode: TriggerEnabled },
     /// `ENABLE [REPLICA|ALWAYS] RULE name` / `DISABLE RULE name`: `set_rule_enabled` (PG `EnableDisableRule`).
     SetRuleEnabled { name: String, mode: TriggerEnabled },
+    /// `apply_foreign_options(table, column, changes)`: foreign `OPTIONS` sub-command in a mixed `ALTER [FOREIGN] TABLE`.
+    ForeignOptions { column: Option<String>, changes: Vec<pgarbor_catalog::ddl::foreign::OptionChange> },
 }
 
 /// `ALTER TABLE`/`VIEW`/`MATERIALIZED VIEW`/`TYPE (composite)` with a command list.

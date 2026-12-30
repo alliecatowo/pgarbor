@@ -292,11 +292,20 @@ mod tests {
         assert!(stdout.contains("a,b\n1,2\n"), "expected csv output: {stdout}");
         assert!(stdout.contains("Column") && stdout.contains("integer"), "expected gdesc output: {stdout}");
 
-        // Unknown send command still returns 0A000 (CLI-09).
+        // \crosstabview pivots 3-column results and reports PG 18.7 diagnostics on invalid ones.
+        let ctv_items = split_script("VALUES ('r1','c1',1),('r2','c2',2) \\crosstabview\n").expect("split");
+        let (out, err) = (Buf::default(), Buf::default());
+        let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+        let exit = execute_items(&mut ctx, &args, &mut session, "main", &ctv_items).expect("crosstabview ok");
+        assert_eq!(exit, Exit::OK, "stderr: {}", text(&err));
+        assert!(text(&out).contains("c1") && text(&out).contains("c2"), "stdout: {}", text(&out));
+
         let bad_items = split_script("SELECT 1 \\crosstabview\n").expect("split");
-        let mut ctx = Ctx::with_sinks(false, Box::new(Buf::default()), Box::new(Buf::default()));
-        let err = execute_items(&mut ctx, &args, &mut session, "main", &bad_items).expect_err("crosstabview");
-        assert!(err.message.contains("crosstabview"), "unexpected error: {}", err.message);
+        let (out, err) = (Buf::default(), Buf::default());
+        let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+        let exit = execute_items(&mut ctx, &args, &mut session, "main", &bad_items).expect("crosstabview diag");
+        assert_eq!(exit, Exit::FAILURE);
+        assert!(text(&err).contains("\\crosstabview: query must return at least three columns"), "stderr: {}", text(&err));
 
         session.close();
         db.close().expect("close");

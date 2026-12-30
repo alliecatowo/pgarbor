@@ -154,12 +154,12 @@ struct EvCol {
 }
 
 /// The relation as the sub-commands leave it so far.
-struct Evolving {
+pub(super) struct Evolving {
     oid: Oid,
-    rel_name: String,
+    pub(super) rel_name: String,
     cols: Vec<EvCol>,
     /// What the AST lacks of the ADD subcommand being bound.
-    added: Option<TableElement>,
+    pub(super) added: Option<TableElement>,
 }
 
 impl Evolving {
@@ -167,7 +167,7 @@ impl Evolving {
         usize::try_from(attnum - 1).ok().and_then(|i| self.cols.get(i)).is_some_and(|c| c.generated)
     }
 
-    fn load(env: &CatalogEnv, oid: Oid, rel_name: &str) -> Evolving {
+    pub(super) fn load(env: &CatalogEnv, oid: Oid, rel_name: &str) -> Evolving {
         let cols: Vec<EvCol> = match env.snapshot().relation(oid) {
             Some(rel) => rel
                 .columns
@@ -207,7 +207,7 @@ impl Evolving {
     }
 
     /// Index of a visible (not dropped) column.
-    fn find(&self, name: &str) -> Option<usize> {
+    pub(super) fn find(&self, name: &str) -> Option<usize> {
         self.cols.iter().position(|c| !c.dropped && c.name == name)
     }
 
@@ -297,7 +297,7 @@ fn transform_ctx() -> ExprCtx {
 // ---------------------------------------------------------------------------------------------
 
 /// Qualified name with the cross-database check (only the connected database is allowed).
-fn qualify(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
+pub(super) fn qualify(b: &mut Binder, name: &ObjectName) -> Result<QualName> {
     let qn = b.qual(name)?;
     if let Some(cat) = &qn.catalog
         && *cat != b.ctx.session.database {
@@ -357,7 +357,7 @@ pub(super) fn alter_target(b: &Binder, qn: &QualName) -> Result<Option<(Oid, Rel
 }
 
 /// Syntax error at a token (generic message when the token is not known).
-fn syntax_at(token: &str) -> PgError {
+pub(super) fn syntax_at(token: &str) -> PgError {
     if token.is_empty() {
         PgError::new(SqlState::SYNTAX_ERROR, "syntax error")
     } else {
@@ -366,7 +366,7 @@ fn syntax_at(token: &str) -> PgError {
 }
 
 /// PostgreSQL-valid or foreign syntax that PGArbor does not implement yet.
-fn not_implemented(what: &str) -> PgError {
+pub(super) fn not_implemented(what: &str) -> PgError {
     PgError::new(
         SqlState::FEATURE_NOT_SUPPORTED,
         format!("{what} is not supported by PGArbor yet"),
@@ -397,7 +397,7 @@ fn quote_ident(name: &str) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// `kind_plural` of PG `errdetail_relkind_not_supported`.
-fn kind_plural(kind: RelKind) -> &'static str {
+pub(super) fn kind_plural(kind: RelKind) -> &'static str {
     match kind {
         RelKind::View => "views",
         RelKind::MatView => "materialized views",
@@ -530,7 +530,7 @@ fn action_word(op: &AlterTableOperation) -> &'static str {
 
 /// `ATSimplePermissions`: the action word when `kind` does not support `op`, `None` when it does.
 /// Renames and owner changes are allowed on every non-composite relation.
-fn disallowed_action(kind: RelKind, op: &AlterTableOperation) -> Option<&'static str> {
+pub(super) fn disallowed_action(kind: RelKind, op: &AlterTableOperation) -> Option<&'static str> {
     let moves = matches!(op, AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(SET_TABLESPACE_MARKER));
     match kind {
         RelKind::MatView | RelKind::Index | RelKind::PartitionedIndex if moves => None,
@@ -1864,7 +1864,7 @@ fn replica_setting(
 }
 
 /// One sub-command other than RENAME TO / OWNER TO (those are whole-statement actions).
-fn bind_op(
+pub(super) fn bind_op(
     b: &mut Binder,
     ev: &mut Evolving,
     op: &AlterTableOperation,
@@ -2490,7 +2490,7 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
 }
 
 /// The columns of a typed table are the attributes of its type: they change through ALTER TYPE.
-fn refuse_on_typed_table(b: &Binder, op: &AlterTableOperation) -> Result<()> {
+pub(super) fn refuse_on_typed_table(b: &Binder, op: &AlterTableOperation) -> Result<()> {
     let (message, pos) = match op {
         AlterTableOperation::AddColumn { .. } => ("cannot add column to typed table", None),
         AlterTableOperation::DropColumn { .. } => ("cannot drop column from typed table", None),

@@ -320,6 +320,7 @@ fn command_mode(cmd: &AlterTableCmd) -> LockMode {
         }
         AlterTableCmd::EnableTrigger { .. } => LockMode::ShareRowExclusive,
         AlterTableCmd::SetRuleEnabled { .. } => LockMode::AccessExclusive,
+        AlterTableCmd::ForeignOptions { .. } => LockMode::AccessExclusive,
         AlterTableCmd::AddConstraint(spec) if matches!(spec.kind, ConstraintSpecKind::ForeignKey { .. }) => {
             LockMode::ShareRowExclusive
         }
@@ -380,7 +381,8 @@ fn recurses(snapshot: &CatalogSnapshot, table: Oid, cmd: &AlterTableCmd) -> bool
         | AlterTableCmd::DetachPartition { .. }
         | AlterTableCmd::OnTypedTable { .. }
         | AlterTableCmd::RowSecurity { .. }
-        | AlterTableCmd::ClusterOn { .. } => false,
+        | AlterTableCmd::ClusterOn { .. }
+        | AlterTableCmd::ForeignOptions { .. } => false,
     }
 }
 

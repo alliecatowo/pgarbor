@@ -376,6 +376,12 @@ pub enum ForeignStmt {
     Drop { server: bool, if_exists: bool, names: Vec<Ident>, cascade: bool },
     /// `ALTER [FOREIGN] TABLE t OPTIONS (...), ALTER c OPTIONS (...)`; `None` is the table itself.
     TableOptions { foreign: bool, if_exists: bool, table: ObjectName, actions: Vec<(Option<Ident>, Vec<OptionElem>)> },
+    /// Mixed `ALTER [FOREIGN] TABLE` combining `OPTIONS` / `ALTER [COLUMN] c OPTIONS` with other actions.
+    TableMixed {
+        foreign: bool,
+        alter: Box<crate::parser::RawStatement>,
+        slots: Vec<Option<(Option<Ident>, Vec<OptionElem>)>>,
+    },
     /// `IMPORT FOREIGN SCHEMA remote [LIMIT TO (..) | EXCEPT (..)] FROM SERVER server INTO local [OPTIONS (..)]`.
     ImportSchema { server: Ident, remote_schema: Ident, limit: ImportLimit, local_schema: Ident, options: Vec<OptionElem> },
 }
