@@ -86,7 +86,8 @@ pub fn bind_alter_schema(b: &mut Binder, stmt: &Statement) -> Result<BoundStatem
     }
     let op = match operations.as_slice() {
         [op] => op,
-        _ => return Err(unsupported("ALTER SCHEMA with more than one action")),
+        [_, second, ..] => return Err(diag::syntax_error_near(alter_schema_op_keyword(second), None)),
+        [] => return Err(PgError::syntax("syntax error at end of input", None)),
     };
     match op {
         AlterSchemaOperation::Rename { name: new_name } => {
@@ -105,10 +106,11 @@ pub fn bind_alter_schema(b: &mut Binder, stmt: &Statement) -> Result<BoundStatem
             };
             Ok(alter(AlterAction::SchemaOwner { name: schema_name, new_owner }))
         }
-        AlterSchemaOperation::SetDefaultCollate { .. } => Err(unsupported("ALTER SCHEMA ... SET DEFAULT COLLATE")),
-        AlterSchemaOperation::AddReplica { .. } => Err(unsupported("ALTER SCHEMA ... ADD REPLICA")),
-        AlterSchemaOperation::DropReplica { .. } => Err(unsupported("ALTER SCHEMA ... DROP REPLICA")),
-        AlterSchemaOperation::SetOptionsParens { .. } => Err(unsupported("ALTER SCHEMA ... SET OPTIONS")),
+        AlterSchemaOperation::SetDefaultCollate { .. } | AlterSchemaOperation::SetOptionsParens { .. } => {
+            Err(diag::syntax_error_near("SET", None))
+        }
+        AlterSchemaOperation::AddReplica { .. } => Err(diag::syntax_error_near("ADD", None)),
+        AlterSchemaOperation::DropReplica { .. } => Err(diag::syntax_error_near("DROP", None)),
     }
 }
 
@@ -414,7 +416,9 @@ pub fn bind_alter_view_rename(
             let new_schema = env.explicit_namespace_oid(&s)?;
             Ok(alter(AlterAction::SetRelationSchema { rel, new_schema, keyword }))
         }
-        AlterMatViewAction::OwnerTo(_) => Err(unsupported("ALTER VIEW action")),
+        AlterMatViewAction::OwnerTo(_) => {
+            Err(PgError::internal("bind_alter_view_rename: unexpected OwnerTo action"))
+        }
     }
 }
 
@@ -476,6 +480,17 @@ fn internal_wrong_stmt(fname: &str) -> PgError {
 /// Explicit "not supported by PGArbor yet" (0A000) for syntax this binder does not implement.
 fn unsupported(what: &str) -> PgError {
     PgError::unimplemented("SQL-34", what)
+}
+
+/// Keyword reported in `syntax error at or near "..."` for non-PG `ALTER SCHEMA` operations.
+fn alter_schema_op_keyword(op: &AlterSchemaOperation) -> &'static str {
+    match op {
+        AlterSchemaOperation::Rename { .. } => "RENAME",
+        AlterSchemaOperation::OwnerTo { .. } => "OWNER",
+        AlterSchemaOperation::SetDefaultCollate { .. } | AlterSchemaOperation::SetOptionsParens { .. } => "SET",
+        AlterSchemaOperation::AddReplica { .. } => "ADD",
+        AlterSchemaOperation::DropReplica { .. } => "DROP",
+    }
 }
 
 fn alter(action: AlterAction) -> BoundStatement {
