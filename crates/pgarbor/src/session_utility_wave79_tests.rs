@@ -57,3 +57,7 @@ fn wave79_formatting_vector_jsonschema_ddl_and_deparse() -> Result<()> {
     assert!(viewdef.contains("w79_t") && viewdef.contains("tag"), "unexpected viewdef: {viewdef}");
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "session_utility_wave80_tests.rs"]
+mod session_utility_wave80_tests;
