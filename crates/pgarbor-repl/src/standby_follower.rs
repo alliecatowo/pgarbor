@@ -568,10 +568,13 @@ mod tests {
             )
             .expect("send welcome");
             sock.flush().expect("flush welcome");
-            match recv_repl_frame(&mut sock).expect("status ack") {
+            let ack = match recv_repl_frame(&mut sock).expect("status ack") {
                 Some(ReplFrame::Ack(ack)) => ack,
                 other => panic!("expected periodic Ack frame, got {other:?}"),
-            }
+            };
+            // Keep socket open silently so the follower hits wal_receiver_timeout instead of EOF.
+            std::thread::sleep(Duration::from_millis(450));
+            ack
         });
 
         let data_path = PathBuf::from(format!(

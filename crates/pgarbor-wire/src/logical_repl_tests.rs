@@ -552,7 +552,7 @@ fn walsender_sends_keepalive_reply_requested_and_times_out() {
 
     write_query(
         &mut repl,
-        "START_REPLICATION SLOT ws_to_slot LOGICAL 0/0 (proto_version '1')",
+        "START_REPLICATION SLOT ws_to_slot LOGICAL 0/0 (proto_version '1', publication_names 'pub')",
     );
     let (cb_tag, _) = read_msg(&mut repl);
     assert_eq!(cb_tag, b'W');

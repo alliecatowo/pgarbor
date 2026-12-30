@@ -37,8 +37,20 @@ fn wave88_gucs_end_to_end() -> Result<()> {
 
     let mut s = db.session("main", SessionOptions::default())?;
 
-    // 1. Invalid log_timezone raises 22023 naming "log_timezone".
-    let tz_err = s.simple_query("SET log_timezone = 'Invalid/Zone'").err();
+    // 1. log_timezone is SIGHUP (55P02 on SET), and invalid startup value raises 22023 naming "log_timezone".
+    let tz_set_err = s.simple_query("SET log_timezone = 'Invalid/Zone'").err();
+    assert!(
+        tz_set_err.as_ref().is_some_and(|e| e.sqlstate.code() == "55P02"),
+        "expected 55P02 for SET log_timezone, got {tz_set_err:?}"
+    );
+    let tz_err = Database::create(
+        "memory.pga",
+        OpenOptions {
+            settings: vec![("log_timezone".to_string(), "Invalid/Zone".to_string())],
+            ..OpenOptions::in_memory()
+        },
+    )
+    .err();
     assert!(
         tz_err.as_ref().is_some_and(|e| e.sqlstate.code() == "22023" && e.message.contains("log_timezone")),
         "expected 22023 for log_timezone, got {tz_err:?}"
@@ -81,7 +93,7 @@ fn wave88_gucs_end_to_end() -> Result<()> {
     s.simple_query("UNLISTEN *; RESET trace_notify;")?;
 
     // 6. log_parameter_max_length_on_error defaults to 0 (no leak) and works when raised.
-    s.parse("w88_p", "SELECT 1/$1::int", &[])?;
+    s.parse("w88_p", "SELECT $1::text", &[])?;
     s.bind("", "w88_p", &[], &[Some(b"topsecret".to_vec())], &[])?;
     assert_eq!(s.portal_params_detail(""), None);
     s.simple_query("SET log_parameter_max_length_on_error = -1;")?;

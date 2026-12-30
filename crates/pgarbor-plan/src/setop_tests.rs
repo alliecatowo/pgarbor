@@ -1,11 +1,16 @@
 use super::*;
 
 use pgarbor_catalog::testing;
+use pgarbor_sql::ir::CastExpr;
+use pgarbor_types::cast::CastContext;
 use pgarbor_types::Datum;
 
+use crate::append::Input;
 use crate::context::{PlanContext, PlanOptions};
 use crate::logical::{LogicalScan, ScanSource};
-use crate::plan::ResultNode;
+use crate::plan::{NodeKind, PlanNode, ResultNode};
+use crate::scan_cost::Cost;
+use crate::wanted::Equal;
 
 fn konst(ty: TypeId) -> BoundExpr {
     BoundExpr { kind: ExprKind::Const(Datum::Null), ty, collation: 0 }

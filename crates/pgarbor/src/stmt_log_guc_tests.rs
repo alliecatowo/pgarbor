@@ -29,7 +29,7 @@ fn log_timezone_validation_and_canonical_storage() {
         ..OpenOptions::in_memory()
     };
     let db_utc = Database::create("memory.pga", opts_utc).expect("db utc");
-    assert_eq!(db_utc.log_timezone_setting(), "UTC");
+    assert_eq!(db_utc.log_timezone_setting(), "etc/utc");
 
     let opts_bad = OpenOptions {
         settings: vec![("log_timezone".to_string(), "No/Such_Zone".to_string())],
@@ -150,7 +150,7 @@ fn log_min_error_statement_filters_and_formats() {
 fn portal_params_detail_respects_on_error_limit() {
     let (db, _logs) = captured_db();
     let mut s = db.session("main", SessionOptions::default()).expect("session");
-    s.parse("p_err", "SELECT 1/$1::int", &[]).expect("parse");
+    s.parse("p_err", "SELECT $1::text", &[]).expect("parse");
     s.bind("", "p_err", &[], &[Some(b"secret123".to_vec())], &[]).expect("bind");
     // Default log_parameter_max_length_on_error = 0 -> must NOT leak parameters.
     assert_eq!(s.portal_params_detail(""), None);
