@@ -194,6 +194,11 @@ pub(super) fn bind_action(ctx: &BindContext, rel: &Relation, text: &str, storing
         | BoundStatement::Update(_)
         | BoundStatement::Delete(_)
         | BoundStatement::Notify { .. } => {}
+        BoundStatement::Merge(_) => {
+            // `WITH ... MERGE` parses as `Statement::Query` in sqlparser; point 42601 at `MERGE`.
+            let pos = text.to_ascii_uppercase().find("MERGE").and_then(|i| u32::try_from(text[..i].chars().count() + 1).ok());
+            return Err(crate::diag::syntax_error_near("MERGE", pos));
+        }
         _ => return Err(invalid_rule_action(text, &raw.source)),
     }
     // PG transformSetOperationTree: a member of a set operation cannot refer to OLD or NEW, which

@@ -55,3 +55,6 @@ fn wave75_amvalidate_bloom_and_user_agg() -> Result<()> {
     );
     Ok(())
 }
+
+#[path = "session_utility_wave76_tests.rs"]
+mod wave76_tests;

@@ -642,11 +642,6 @@ fn push_frame_bound<'a>(b: &'a FrameBound, out: &mut Vec<&'a BoundExpr>) {
     }
 }
 
-/// Does `q`, or a query inside it, have a WITH clause?
-pub(crate) fn declares_ctes(q: &BoundQuery) -> bool {
-    !q.ctes.is_empty() || child_queries(q).into_iter().any(declares_ctes)
-}
-
 /// Sub-queries directly nested in one query block: CTE bodies, FROM sub-queries, set-operation
 /// children and sub-links in its expressions.
 fn child_queries(q: &BoundQuery) -> Vec<&BoundQuery> {

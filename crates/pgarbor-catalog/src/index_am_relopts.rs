@@ -45,7 +45,11 @@ impl VectorMetric {
 /// Return the [`VectorAm`] implemented by access method `am`, if it is `hnsw` or `ivfflat`.
 pub fn vector_am_of(env: &CatalogEnv, am: Oid) -> Option<VectorAm> {
     let user = env.snapshot().user_access_methods().into_iter().find(|a| a.oid == am && a.index)?;
-    let sym = env.snapshot().function(user.handler).map(|f| f.body.as_str())?;
+    let sym = env
+        .snapshot()
+        .function(user.handler)
+        .filter(|f| f.language == crate::builtin::LANG_C && f.probin.is_none())
+        .map(|f| f.body.as_str())?;
     match sym {
         "hnswhandler" => Some(VectorAm::Hnsw),
         "ivfflathandler" => Some(VectorAm::Ivfflat),

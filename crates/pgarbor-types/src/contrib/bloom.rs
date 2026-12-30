@@ -1,4 +1,4 @@
-//! The `bloom` index access method (`contrib/bloom/{bloom.h,blutils.c,blvalidate.c}`).
+//! The `bloom` index access method (`contrib/bloom/{bloom.h,blutils.c}`).
 //!
 //! PGArbor currently supports index AM routines through static executor dispatch; this module
 //! provides the complete Bloom options validation, Park-Miller PRNG, signature encoding, and

@@ -196,7 +196,7 @@ pub fn method_of(env: &CatalogEnv, am: Oid) -> Option<IndexMethod> {
         .or_else(|| {
             env.snapshot()
                 .function(user.handler)
-                .filter(|f| matches!(f.language, builtin::LANG_INTERNAL | builtin::LANG_C))
+                .filter(|f| f.language == builtin::LANG_C && f.probin.is_none())
                 .map(|f| f.body.as_str())
         })?;
     Some(match sym {
@@ -223,7 +223,7 @@ pub fn is_bloom_am(env: &CatalogEnv, am: Oid) -> bool {
         .or_else(|| {
             env.snapshot()
                 .function(user.handler)
-                .filter(|f| matches!(f.language, builtin::LANG_INTERNAL | builtin::LANG_C))
+                .filter(|f| f.language == builtin::LANG_C && f.probin.is_none())
                 .map(|f| f.body.as_str())
         })
         == Some("blhandler")
@@ -655,10 +655,15 @@ mod tests {
     fn sql_language_handler_cannot_spoof_index_am() {
         let mut data = crate::data::CatalogData::default();
         data.insert(crate::model::CatalogObject::Namespace(crate::model::Namespace { oid: 2200, name: "public".into(), owner: 10, acl: None }));
-        for (oid, name, body) in [(50001, "fake_bt", "bthandler"), (50002, "fake_bl", "blhandler")] {
+        for (oid, name, body, language, probin) in [
+            (50001, "fake_bt", "bthandler", builtin::LANG_SQL, None),
+            (50002, "fake_bl", "blhandler", builtin::LANG_SQL, None),
+            (50003, "fake_c_bt", "bthandler", builtin::LANG_C, Some("$libdir/tablefunc".into())),
+            (50004, "fake_c_bl", "blhandler", builtin::LANG_C, Some("$libdir/tablefunc".into())),
+        ] {
             data.insert(crate::model::CatalogObject::Function(crate::model::Function {
-                probin: None, oid, name: name.into(), namespace: 2200, owner: 10,
-                kind: crate::model::FuncKind::Function, language: builtin::LANG_SQL,
+                probin, oid, name: name.into(), namespace: 2200, owner: 10,
+                kind: crate::model::FuncKind::Function, language,
                 args: Vec::new(), ret: 2278, retset: false,
                 volatility: crate::model::FuncVolatility::Volatile,
                 strict: false, security_definer: false, leakproof: false, parallel: b'u',
@@ -667,7 +672,10 @@ mod tests {
                 depends_on: Vec::new(), support: 0,
             }));
         }
-        for (oid, name, handler) in [(50010, "spoof_bt", 50001), (50011, "spoof_bl", 50002)] {
+        for (oid, name, handler) in [
+            (50010, "spoof_bt", 50001), (50011, "spoof_bl", 50002),
+            (50012, "spoof_c_bt", 50003), (50013, "spoof_c_bl", 50004),
+        ] {
             data.ext.insert(oid, crate::model::ExtObject::AccessMethod(crate::model::AccessMethod {
                 oid, name: name.into(), index: true, handler,
             }));
@@ -676,5 +684,8 @@ mod tests {
         let env = crate::env::CatalogEnv::with_default_path(snap);
         assert_eq!(method_of(&env, 50010), None);
         assert!(!is_bloom_am(&env, 50011));
+        assert_eq!(method_of(&env, 50012), None);
+        assert!(!is_bloom_am(&env, 50013));
+        assert_eq!(vector_am_of(&env, 50012), None);
     }
 }
