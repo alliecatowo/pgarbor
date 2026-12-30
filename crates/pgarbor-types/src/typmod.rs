@@ -122,7 +122,6 @@ pub fn char_typmod_length(typmod: i32) -> Option<i32> {
 
 /// PG typmodin semantics for `oid` with integer modifiers; returns (typmod, warnings).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn typmod_in(oid: Oid, mods: &[i32]) -> Result<(i32, Vec<PgError>)> {
     let mut warnings = Vec::new();
     let typmod = match oid {
@@ -147,7 +146,6 @@ pub fn typmod_in(oid: Oid, mods: &[i32]) -> Result<(i32, Vec<PgError>)> {
 
 /// PG typmodout suffix for `oid` (empty string when typmod < 0).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn typmod_out(oid: Oid, typmod: i32) -> Result<String> {
     Ok(match oid {
         oids::VARCHAR | oids::BPCHAR => {
@@ -181,7 +179,6 @@ pub fn typmod_out(oid: Oid, typmod: i32) -> Result<String> {
 
 /// Coerce `value` (already of type `ty.oid`) to `ty.typmod` (see module docs).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn enforce_typmod(ctx: &FuncCtx, ty: TypeId, value: Datum, explicit: bool) -> Result<Datum> {
     if value.is_null() || ty.typmod < 0 {
         return Ok(value);

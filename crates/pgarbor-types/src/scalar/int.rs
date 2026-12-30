@@ -189,21 +189,18 @@ fn scan_integer(s: &str, kind: IntKind) -> Result<i64> {
 
 /// Parse an int2 per the module rules (errors carry PG messages).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn parse_int2(s: &str) -> Result<i16> {
     Ok(scan_integer(s, IntKind::I2)? as i16)
 }
 
 /// Parse an int4 per the module rules.
 // CONTRACT
-#[allow(unused_variables)]
 pub fn parse_int4(s: &str) -> Result<i32> {
     Ok(scan_integer(s, IntKind::I4)? as i32)
 }
 
 /// Parse an int8 per the module rules.
 // CONTRACT
-#[allow(unused_variables)]
 pub fn parse_int8(s: &str) -> Result<i64> {
     scan_integer(s, IntKind::I8)
 }
@@ -219,8 +216,7 @@ fn datum_value(kind: IntKind, d: &Datum) -> Result<i64> {
 }
 
 /// `int2in` / `int4in` / `int8in` by `ty.oid` → `Datum::Int2/Int4/Int8`.
-#[allow(unused_variables)]
-pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
+pub fn input(_ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     let kind = IntKind::of(ty)?;
     let v = scan_integer(s, kind)?;
     Ok(match kind {
@@ -231,15 +227,13 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
 }
 
 /// `int2out` / `int4out` / `int8out`.
-#[allow(unused_variables)]
-pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
+pub fn output(_ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     let kind = IntKind::of(ty)?;
     Ok(datum_value(kind, d)?.to_string())
 }
 
 /// `int2recv` / `int4recv` / `int8recv` (2/4/8 bytes big-endian).
-#[allow(unused_variables)]
-pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
+pub fn recv(_ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let kind = IntKind::of(ty)?;
     Ok(match kind {
         IntKind::I2 => {
@@ -258,8 +252,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 }
 
 /// `int2send` / `int4send` / `int8send`.
-#[allow(unused_variables)]
-pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
+pub fn send(_ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     let kind = IntKind::of(ty)?;
     let v = datum_value(kind, d)?;
     Ok(match kind {

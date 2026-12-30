@@ -435,7 +435,7 @@ fn fmt_g(x: f64) -> String {
         None => (sci.clone(), 0),
     };
     if !(-4..6).contains(&exp) {
-        format!("{}e{}{:02}", strip(&mant), if exp < 0 { '-' } else { '+' }, exp.abs())
+        format!("{}e{}{:02}", strip(&mant), if exp < 0 { '-' } else { '+' }, exp.unsigned_abs())
     } else {
         let prec = (5 - exp).max(0) as usize;
         strip(&format!("{:.*}", prec, x))

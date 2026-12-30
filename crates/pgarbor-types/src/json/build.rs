@@ -53,14 +53,12 @@ use pgarbor_common::{PgError, Result, SqlState};
 
 /// Convert a SQL value of type `ty` to jsonb (`to_jsonb`).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn datum_to_jsonb(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<Jsonb> {
     to_jsonb_value(d, ty, ctx)
 }
 
 /// Convert a SQL value of type `ty` to json text (`to_json`), compact form.
 // CONTRACT
-#[allow(unused_variables)]
 pub fn datum_to_json_text(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<String> {
     let mut out = String::new();
     write_json(&mut out, d, ty, ctx, false)?;
@@ -68,7 +66,6 @@ pub fn datum_to_json_text(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<String
 }
 
 /// Function registry hook (see `crate::func`).
-#[allow(unused_variables)]
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let f: ScalarFn = match proc.prosrc {
         "to_json" => to_json_fn,

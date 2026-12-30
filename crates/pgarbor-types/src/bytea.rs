@@ -39,7 +39,6 @@ const BASE64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopq
 
 /// Parse bytea text (hex or escape format).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn parse_bytea(s: &str) -> Result<Vec<u8>> {
     parse_bytes(s.as_bytes())
 }
@@ -55,7 +54,6 @@ fn parse_bytes(b: &[u8]) -> Result<Vec<u8>> {
 
 /// Format bytea per `bytea_output`.
 // CONTRACT
-#[allow(unused_variables)]
 pub fn format_bytea(b: &[u8], hex: bool) -> Result<String> {
     if hex {
         let mut out = String::with_capacity(2 + 2 * b.len());
@@ -83,33 +81,28 @@ pub fn format_bytea(b: &[u8], hex: bool) -> Result<String> {
 }
 
 /// `byteain`.
-#[allow(unused_variables)]
-pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
+pub fn input(ctx: &IoCtx, _ty: TypeId, s: &str) -> Result<Datum> {
     let encoding = ctx.env.database_text().encoding;
     Ok(Datum::Bytea(parse_bytes(&crate::text::encoding::server_bytes(encoding, s))?))
 }
 
 /// `byteaout` (uses `ctx.config.bytea_output`).
-#[allow(unused_variables)]
-pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
+pub fn output(ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<String> {
     let b = arg_bytes(d)?;
     format_bytea(b, matches!(ctx.config.bytea_output, ByteaOutput::Hex))
 }
 
 /// `bytearecv`.
-#[allow(unused_variables)]
-pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
+pub fn recv(_ctx: &IoCtx, _ty: TypeId, buf: &[u8]) -> Result<Datum> {
     Ok(Datum::Bytea(buf.to_vec()))
 }
 
 /// `byteasend`.
-#[allow(unused_variables)]
-pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
+pub fn send(_ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     Ok(arg_bytes(d)?.to_vec())
 }
 
 /// Function registry hook (see `crate::func`).
-#[allow(unused_variables)]
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let f: crate::func::ScalarFn = match proc.prosrc {
         "byteaoctetlen" => f_octet_length,

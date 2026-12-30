@@ -444,7 +444,6 @@ fn ord_i32<T: PartialOrd>(a: T, b: T) -> i32 {
 // ---------------------------------------------------------------------------
 
 /// Text input for every type in this family (see module docs).
-#[allow(unused_variables)]
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     match ty.oid {
         oids::OID => Ok(Datum::Oid(parse_oid(s, "oid")?)),
@@ -465,7 +464,6 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
 }
 
 /// Text output for every type in this family.
-#[allow(unused_variables)]
 pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     match ty.oid {
         oids::OID | oids::XID | oids::CID => Ok(oid_of(d)?.to_string()),
@@ -530,7 +528,6 @@ fn vector_send(ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
 }
 
 /// Binary input (PG `typreceive`), applying `ty.typmod`.
-#[allow(unused_variables)]
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     match ty.oid {
         oids::XID8 | oids::PG_LSN => Ok(Datum::Int8(u64::from_be_bytes(read_be_exact::<8>(buf)?) as i64)),
@@ -540,8 +537,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 }
 
 /// Binary output.
-#[allow(unused_variables)]
-pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
+pub fn send(_ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     match ty.oid {
         oids::XID8 | oids::PG_LSN => Ok((int8_of(d)? as u64).to_be_bytes().to_vec()),
         oids::INT2VECTOR | oids::OIDVECTOR => vector_send(ty, d),

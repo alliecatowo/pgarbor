@@ -4,7 +4,6 @@
 //! The Pager does NOT know which pages are committed; bound checks against `page_count` and
 //! commit_seq checks are done by its callers (`Snapshot`, `WriteTxn`) via the `PageSource` impls.
 //! It is `Send + Sync`; all methods take `&self`.
-#[allow(unused_imports)]
 use crate::error;
 use crate::format::consts::*;
 use crate::format::page::{decode_page, Page, PageRef};

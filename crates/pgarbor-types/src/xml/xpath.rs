@@ -493,7 +493,7 @@ pub fn format_number(n: f64) -> String {
         let (mantissa, exponent) = s.split_once('e').unwrap_or((s.as_str(), "0"));
         let exponent: i32 = exponent.parse().unwrap_or(0);
         let sign = if exponent < 0 { '-' } else { '+' };
-        format!("{}e{sign}{:02}", trim(mantissa), exponent.abs())
+        format!("{}e{sign}{:02}", trim(mantissa), exponent.unsigned_abs())
     } else {
         let integer_place = abs.log10() as i32;
         let digits = if integer_place > 0 { 15 - integer_place - 1 } else { 15 - integer_place };

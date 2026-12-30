@@ -41,7 +41,6 @@ pub enum Subscript {
 /// `arr[subs...]` fetch. `subs` entries of `None` are NULL subscripts. Returns the element or a
 /// sliced array Datum per module docs.
 // CONTRACT
-#[allow(unused_variables)]
 pub fn fetch(arr: &Array, subs: &[Option<Subscript>]) -> Result<Datum> {
     check_depth(subs.len())?;
     if subs.iter().any(|s| s.is_none()) {
@@ -58,7 +57,6 @@ pub fn fetch(arr: &Array, subs: &[Option<Subscript>]) -> Result<Datum> {
 /// `arr[subs...] := value` (value is an element for index assignment, an array Datum for slices).
 /// `arr` = None means the target was NULL (PG treats it as an empty array).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn assign(arr: Option<&Array>, elem: Oid, subs: &[Option<Subscript>], value: Datum) -> Result<Array> {
     check_depth(subs.len())?;
     if subs.iter().any(|s| s.is_none()) {
@@ -84,7 +82,6 @@ pub fn assign(arr: Option<&Array>, elem: Oid, subs: &[Option<Subscript>], value:
 /// Build `ARRAY[e1, e2, ...]` with element type `elem`. When `elements_are_arrays` the inputs are
 /// array Datums (or NULL) forming a higher-dimensional array.
 // CONTRACT
-#[allow(unused_variables)]
 pub fn construct(elem: Oid, items: Vec<Datum>, elements_are_arrays: bool) -> Result<Array> {
     if !elements_are_arrays {
         if items.is_empty() {

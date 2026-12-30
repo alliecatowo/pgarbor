@@ -289,3 +289,102 @@ def test_run_psql_and_admin_use_native_psql_when_enabled(monkeypatch, tmp_path):
     assert admin_kw["stderr"] == subprocess.STDOUT
     assert "LC_ALL" not in admin_kw["env"]
     assert "LANGUAGE" not in admin_kw["env"]
+
+
+def test_native_psql_path_caches_hit(monkeypatch):
+    psql.clear_native_psql_cache()
+    monkeypatch.setenv("PGARBOR_NATIVE_PSQL", "1")
+    monkeypatch.setenv("PATH", "/opt/bin")
+    monkeypatch.setattr(psql.shutil, "which", lambda name: "/opt/bin/psql")
+    calls = 0
+
+    def fake_run(argv, **kwargs):
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(argv, 0, "psql (PostgreSQL) 18.7\n", "")
+
+    monkeypatch.setattr(psql.subprocess, "run", fake_run)
+    assert psql.native_psql_path() == "/opt/bin/psql"
+    assert psql.native_psql_path() == "/opt/bin/psql"
+    assert calls == 1
+
+
+def test_native_psql_path_invalidates_on_env_change(monkeypatch):
+    psql.clear_native_psql_cache()
+    monkeypatch.setenv("PGARBOR_NATIVE_PSQL", "1")
+    monkeypatch.setenv("PATH", "/opt/bin1")
+    monkeypatch.setattr(psql.shutil, "which", lambda name: "/opt/bin/psql")
+    calls = 0
+
+    def fake_run(argv, **kwargs):
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(argv, 0, "psql (PostgreSQL) 18.7\n", "")
+
+    monkeypatch.setattr(psql.subprocess, "run", fake_run)
+    assert psql.native_psql_path() == "/opt/bin/psql"
+    assert calls == 1
+
+    # Unsetting PGARBOR_NATIVE_PSQL bypasses the cache.
+    monkeypatch.delenv("PGARBOR_NATIVE_PSQL", raising=False)
+    assert psql.native_psql_path() is None
+    assert calls == 1
+
+    # Re-enabling with the same PATH hits the cached entry.
+    monkeypatch.setenv("PGARBOR_NATIVE_PSQL", "1")
+    assert psql.native_psql_path() == "/opt/bin/psql"
+    assert calls == 1
+
+    # Changing PATH invalidates the cache key and triggers a re-probe.
+    monkeypatch.setenv("PATH", "/opt/bin2")
+    assert psql.native_psql_path() == "/opt/bin/psql"
+    assert calls == 2
+
+
+def test_native_psql_path_clear_cache_forces_reprobe(monkeypatch):
+    psql.clear_native_psql_cache()
+    monkeypatch.setenv("PGARBOR_NATIVE_PSQL", "1")
+    monkeypatch.setenv("PATH", "/opt/bin")
+    monkeypatch.setattr(psql.shutil, "which", lambda name: "/opt/bin/psql")
+    calls = 0
+
+    def fake_run(argv, **kwargs):
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(argv, 0, "psql (PostgreSQL) 18.7\n", "")
+
+    monkeypatch.setattr(psql.subprocess, "run", fake_run)
+    assert psql.native_psql_path() == "/opt/bin/psql"
+    assert calls == 1
+
+    psql.clear_native_psql_cache()
+    assert psql.native_psql_path() == "/opt/bin/psql"
+    assert calls == 2
+
+
+def test_native_psql_path_caches_none_result(monkeypatch):
+    psql.clear_native_psql_cache()
+    monkeypatch.setenv("PGARBOR_NATIVE_PSQL", "1")
+    monkeypatch.setenv("PATH", "/opt/none")
+    monkeypatch.setattr(psql.shutil, "which", lambda name: None)
+    calls = 0
+
+    def fake_run(argv, **kwargs):
+        nonlocal calls
+        calls += 1
+        return subprocess.CompletedProcess(argv, 1, "", "not found")
+
+    monkeypatch.setattr(psql.subprocess, "run", fake_run)
+    assert psql.native_psql_path() is None
+    assert psql.native_psql_path() is None
+    assert calls == 1
+
+    # Changing PATH invalidates the cached None.
+    monkeypatch.setenv("PATH", "/opt/none2")
+    assert psql.native_psql_path() is None
+    assert calls == 2
+
+    # Clearing cache also forces a re-probe for None.
+    psql.clear_native_psql_cache()
+    assert psql.native_psql_path() is None
+    assert calls == 3

@@ -60,7 +60,6 @@ const HASH_NUMERIC_EXTENDED_OID: Oid = 780;
 
 /// PG jsonb btree ordering (see module docs).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn compare_jsonb(a: &Jsonb, b: &Jsonb) -> Result<Ordering> {
     match (a, b) {
         (Jsonb::Object(pa), Jsonb::Object(pb)) => Ok(cmp_object(pa, pb)),
@@ -95,7 +94,6 @@ pub fn compare_jsonb(a: &Jsonb, b: &Jsonb) -> Result<Ordering> {
 
 /// `a @> b` (PG `JsonbDeepContains`).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn jsonb_contains(a: &Jsonb, b: &Jsonb) -> Result<bool> {
     jsonb_contains_in(UTF8, a, b)
 }
@@ -601,7 +599,6 @@ fn hash_walk64(v: &Jsonb, seed: u64, h: &mut u64, ctx: &FuncCtx) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 
 /// Function registry hook (see `crate::func`).
-#[allow(unused_variables)]
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let f: ScalarFn = match proc.prosrc {
         "json_object_field" => f_json_object_field,

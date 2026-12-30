@@ -93,7 +93,7 @@ pub(super) fn call(env: &dyn TypeEnv, symbol: &str, args: &[Datum]) -> Result<Op
             Datum::Int4(a.checked_sub(*b).and_then(i32::checked_abs).ok_or_else(|| out_of_range("integer"))?)
         }
         ("time_dist", Datum::Time(a), Datum::Time(b)) => {
-            Datum::Interval(Interval { months: 0, days: 0, micros: (a - b).abs() })
+            Datum::Interval(Interval { months: 0, days: 0, micros: a.abs_diff(*b) as i64 })
         }
         ("ts_dist", Datum::Timestamp(a), Datum::Timestamp(b))
         | ("tstz_dist", Datum::TimestampTz(a), Datum::TimestampTz(b)) => Datum::Interval(timestamp_distance(*a, *b)?),

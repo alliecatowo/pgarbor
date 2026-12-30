@@ -298,7 +298,7 @@ fn materialize_over_filtered_subquery_scan_keeps_filter_column() -> Result<()> {
             vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }, OutCol { name: "g".into(), ty: TypeId::INT4 }],
         );
         scan.vars = vec![f1.clone(), g.clone()];
-        let eq = OpRef_eq();
+        let eq = op_ref_eq();
         let pred = BoundExpr::new(
             ExprKind::Op(Box::new(pgarbor_sql::ir::OpExpr { op: eq, args: vec![f1.clone(), g.clone()] })),
             TypeId::BOOL,
@@ -321,8 +321,7 @@ fn materialize_over_filtered_subquery_scan_keeps_filter_column() -> Result<()> {
     })
 }
 
-#[allow(non_snake_case)]
-fn OpRef_eq() -> pgarbor_sql::ir::OpRef {
+fn op_ref_eq() -> pgarbor_sql::ir::OpRef {
     pgarbor_sql::ir::OpRef { op: 96, proc: 65, name: "=".into(), volatility: Volatility::Immutable, strict: true, collation: 0 }
 }
 
@@ -341,7 +340,7 @@ fn cut_join_preserves_need_order_before_join_cond_columns() -> Result<()> {
             n.vars = vars;
             n
         };
-        let eq = OpRef_eq();
+        let eq = op_ref_eq();
         let hj_inner = PlanNode::new(
             NodeKind::HashJoin(Box::new(HashJoinNode {
                 inner_unique: false,
@@ -481,7 +480,7 @@ fn cut_join_places_computed_phvs_after_plain_vars() -> Result<()> {
             n.vars = vars;
             n
         };
-        let eq = OpRef_eq();
+        let eq = op_ref_eq();
         let mut inner_j = PlanNode::new(
             NodeKind::HashJoin(Box::new(HashJoinNode {
                 inner_unique: false,

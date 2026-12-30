@@ -47,7 +47,6 @@ const TIME_OFFSETS: [i64; 7] = [500_000, 50_000, 5_000, 500, 50, 5, 0];
 
 /// Round µs-since-midnight to `precision` fractional digits (no-op for precision < 0 or >= 6).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn adjust_time_precision(t: i64, precision: i32) -> Result<i64> {
     // PG `AdjustTimeForTypmod`: symmetric rounding (half away from zero).
     if !(0..=MAX_TIMESTAMP_PRECISION).contains(&precision) {
@@ -67,7 +66,6 @@ pub fn adjust_time_precision(t: i64, precision: i32) -> Result<i64> {
 }
 
 /// `time_in` / `timetz_in` by `ty.oid`.
-#[allow(unused_variables)]
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     if ty.oid == oids::TIMETZ {
         let d = decode::parse_time_only(s, ctx, TIMETZ_TYPE_NAME)?;
@@ -90,7 +88,6 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
 }
 
 /// `time_out` / `timetz_out`.
-#[allow(unused_variables)]
 pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     let style = ctx.config.date_style;
     if ty.oid == oids::TIMETZ {
@@ -107,7 +104,6 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 }
 
 /// `time_recv` / `timetz_recv`.
-#[allow(unused_variables)]
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let _ = ctx;
     if ty.oid == oids::TIMETZ {
@@ -141,7 +137,6 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 }
 
 /// `time_send` / `timetz_send`.
-#[allow(unused_variables)]
 pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     let _ = ctx;
     match d {
@@ -157,7 +152,6 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
 }
 
 /// Function registry hook (see `crate::func`).
-#[allow(unused_variables)]
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let f: ScalarFn = match proc.oid {
         // SQL-language builtins (empty prosrc).
@@ -451,7 +445,7 @@ fn c_fmt_g(x: f64) -> String {
     let exp: i32 = exp_str.parse().unwrap_or(0);
     if !(-4..P).contains(&exp) {
         let m = strip_fraction_zeros(&mant);
-        format!("{}e{}{:02}", m, if exp < 0 { '-' } else { '+' }, exp.abs())
+        format!("{}e{}{:02}", m, if exp < 0 { '-' } else { '+' }, exp.unsigned_abs())
     } else {
         let decimals = (P - 1 - exp) as usize;
         strip_fraction_zeros(&format!("{:.*}", decimals, x))

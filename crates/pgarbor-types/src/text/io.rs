@@ -38,7 +38,6 @@ const NAMEDATALEN: usize = 64;
 /// `is_bpchar` selects padding + the `character(n)` message. `explicit` = explicit cast semantics
 /// (`'abcd'::varchar(3)` silently truncates to `abc` instead of erroring; oracle-verified).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn apply_char_typmod(s: String, typmod: i32, is_bpchar: bool, explicit: bool) -> Result<String> {
     if typmod < 4 {
         return Ok(s);
@@ -76,7 +75,6 @@ pub fn apply_char_typmod(s: String, typmod: i32, is_bpchar: bool, explicit: bool
 
 /// Truncate to a valid `name` (≤ 63 bytes on a char boundary).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn truncate_name(s: &str) -> Result<String> {
     check_no_nul(s)?;
     Ok(clip_to_bytes(s, NAME_MAX_BYTES).to_string())
@@ -88,8 +86,7 @@ pub fn bpchar_trimmed(s: &str) -> &str {
 }
 
 /// Text input for this family (see module docs).
-#[allow(unused_variables)]
-pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
+pub fn input(_ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     check_no_nul(s)?;
     match ty.oid {
         oids::CHAR => Ok(Datum::Char(char_from_str(s))),
@@ -102,7 +99,6 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
 }
 
 /// Text output for this family.
-#[allow(unused_variables)]
 pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     match (ty.oid, d) {
         (oids::CHAR, Datum::Char(b)) => Ok(char_to_string(*b)),
@@ -118,7 +114,6 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 }
 
 /// Binary input for this family.
-#[allow(unused_variables)]
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     if ty.oid == oids::CHAR {
         let [b] = crate::io::bytes::<1>(buf)?;
@@ -141,7 +136,6 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 }
 
 /// Binary output for this family.
-#[allow(unused_variables)]
 pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     match (ty.oid, d) {
         (oids::CHAR, Datum::Char(b)) => Ok(vec![*b]),

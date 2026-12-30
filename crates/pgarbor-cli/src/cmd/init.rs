@@ -24,7 +24,6 @@ use crate::cli::InitArgs;
 use crate::ctx::{CliError, CliResult, Ctx};
 use crate::exit::Exit;
 
-#[allow(unused_variables)]
 pub fn run(ctx: &mut Ctx, args: &InitArgs) -> CliResult<Exit> {
     let requested_page_size = args.page_size.unwrap_or(8192);
     if !(4096..=65536).contains(&requested_page_size) || !requested_page_size.is_power_of_two() {

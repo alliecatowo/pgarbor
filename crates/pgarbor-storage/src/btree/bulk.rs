@@ -1,5 +1,4 @@
 //! Batch application and bottom-up bulk build. Lease STO-10.
-#[allow(unused_imports)]
 use crate::btree::long_key::max_stored_key_len;
 use crate::btree::node::{
     decode_node, encode_inline_leaf, encode_node, internal_cell_at, internal_child_for_header,
@@ -8,7 +7,6 @@ use crate::btree::node::{
     InternalEntry, InternalNode, LeafEntry, LeafNode, LeafValue, Node, INTERNAL_CELL_OVERHEAD,
     INTERNAL_HEADER_LEN, LEAF_CELL_OVERHEAD, LEAF_HEADER_LEN, SLOT_LEN, VTAG_INLINE,
 };
-#[allow(unused_imports)]
 use crate::btree::{delete::delete_sorted, insert::put, overflow::write_overflow};
 use crate::batch::{SortedRun, WriteBatch};
 use crate::error;

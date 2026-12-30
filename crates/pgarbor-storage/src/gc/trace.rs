@@ -3,11 +3,8 @@
 //! Live roots of a container = the directory tree (superblock `directory_root`) + every root the
 //! [`RootResolver`] reports for directory entries (branch heads, named snapshots) + caller extras.
 //! Reader pins never add roots in format v1 (see `container::pins`).
-#[allow(unused_imports)]
 use crate::btree::node::{internal_spans, leaf_spans, span_value, LeafValueRef};
-#[allow(unused_imports)]
 use crate::btree::overflow::chain_pages;
-#[allow(unused_imports)]
 use crate::btree::read::RangeIter;
 use crate::format::consts::PageKind;
 use crate::pager::PageSource;
@@ -189,7 +186,6 @@ pub struct TraceResult {
 /// Live roots: `NamedRoot{label: "directory", root: directory_root}` first (omitted when NONE),
 /// then, scanning the directory tree in key order, whatever `resolver.roots(key, value)` appends.
 /// Duplicates are kept (two branches sharing a root are both listed).
-#[allow(unused_variables)]
 pub fn collect_roots(
     src: &dyn PageSource,
     directory_root: PageId,
@@ -213,7 +209,6 @@ pub fn collect_roots(
 /// overflow chain pages after a `false` on the chain's first page are skipped too). NONE root →
 /// no calls. Children are visited in ascending key order; overflow chains of a leaf right after
 /// the leaf, in cell order. Depth > 64 → XX001 ("b-tree too deep, possible cycle").
-#[allow(unused_variables)]
 pub fn visit_tree(
     src: &dyn PageSource,
     root: PageId,
@@ -263,7 +258,6 @@ pub fn visit_tree(
 /// already marked (O(reachable pages)). With `per_root == true`: additionally walk each root with
 /// its own visited set to count `pages`, and maintain an owner array (`u32` per page: unowned /
 /// root index / SHARED) to derive `exclusive_pages` (O(sum of per-root reachable pages)).
-#[allow(unused_variables)]
 pub fn trace(src: &dyn PageSource, page_count: u64, roots: &[NamedRoot], per_root: bool) -> Result<TraceResult> {
     // Global pass: one walk over all roots, skipping anything already marked.
     let mut reachable = ReachSet::try_new(page_count)?;

@@ -43,8 +43,7 @@ use num_bigint::{BigInt, Sign};
 use pgarbor_common::{PgError, Result, SqlState};
 
 /// Instantiate a statistical aggregate.
-#[allow(unused_variables)]
-pub(crate) fn make(agg: &BuiltinAggregate, spec: &AggSpec, ctx: &FuncCtx) -> Result<Box<dyn AggState>> {
+pub(crate) fn make(agg: &BuiltinAggregate, _spec: &AggSpec, _ctx: &FuncCtx) -> Result<Box<dyn AggState>> {
     match classify(agg)? {
         Family::Numeric { stddev, sample } => Ok(Box::new(NumericStats {
             stddev,

@@ -51,7 +51,6 @@ fn branch_id_exists(id: &BranchId) -> PgError {
 /// new database), its `N` entry and `Mdefault_branch` = its id. Returns the record.
 /// Errors: `directory::check_format(dir)` is not `Empty` → 55000
 /// `database file already has a branch directory`; invalid name → 42602.
-#[allow(unused_variables)]
 pub fn initialize(
     dir: &mut dyn KvWrite,
     ctx: &OpCtx,
@@ -93,7 +92,6 @@ pub fn initialize(
 ///   `fork` = the same roots, so the starting state outlives the branch's first commit. Inherited
 ///   snapshots carry no fork point: resetting to one forks from it (`history::reset`).
 ///   The default branch is unchanged.
-#[allow(unused_variables)]
 pub fn create(
     dir: &mut dyn KvWrite,
     ctx: &OpCtx,
@@ -158,7 +156,6 @@ pub fn create(
 /// Validate `new_name` (42602); same name → no-op returning the record (no write);
 /// `N`+new_name exists → 42710; else delete `N`+old, put `N`+new, store record with the new
 /// name and `updated_unix_ms = ctx.now_unix_ms` (generation unchanged).
-#[allow(unused_variables)]
 pub fn rename(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef, new_name: &str) -> Result<BranchRecord> {
     name::validate_branch_name(new_name)?;
     let mut rec = directory::resolve(&*dir, branch)?;
@@ -188,7 +185,6 @@ pub fn rename(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef, new_name: 
 /// Reclaim is deferred: pages become unreachable only once no record references them, and are
 /// returned to the file system by the next `Container::compact` (which never disturbs open
 /// snapshots: they keep reading the pre-compaction file).
-#[allow(unused_variables)]
 pub fn delete(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef, opts: &DeleteOptions) -> Result<BranchRecord> {
     let mut rec = directory::resolve(&*dir, branch)?;
     let is_default = directory::default_branch(&*dir)? == Some(rec.id);
@@ -226,7 +222,6 @@ pub fn delete(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef, opts: &Del
 /// `error::branch_purged(name)`). Name = `new_name.unwrap_or(record.name)`, validated; taken →
 /// 42710. Record becomes Active: `deleted_at_seq = 0`, `deleted_unix_ms = 0`,
 /// `roots_retained = false`, `generation += 1`, `updated_unix_ms = now`; write `B` and `N`.
-#[allow(unused_variables)]
 pub fn restore(dir: &mut dyn KvWrite, ctx: &OpCtx, id: &BranchId, new_name: Option<&str>) -> Result<BranchRecord> {
     let mut rec = directory::load_record(&*dir, id)?.ok_or_else(|| error::branch_id_not_found(id))?;
     if rec.is_active() {
@@ -259,8 +254,7 @@ pub fn restore(dir: &mut dyn KvWrite, ctx: &OpCtx, id: &BranchId, new_name: Opti
 /// Remove tombstones matching `filter` entirely (their `B` keys); returns removed ids in
 /// ascending id order. `PurgeFilter::Id` of an active branch → `error::branch_not_deleted`;
 /// of an unknown id → 42704. Their pages are reclaimed by the next compaction (BRANCH-12).
-#[allow(unused_variables)]
-pub fn purge_deleted(dir: &mut dyn KvWrite, ctx: &OpCtx, filter: &PurgeFilter) -> Result<Vec<BranchId>> {
+pub fn purge_deleted(dir: &mut dyn KvWrite, _ctx: &OpCtx, filter: &PurgeFilter) -> Result<Vec<BranchId>> {
     let mut ids: Vec<BranchId> = match filter {
         PurgeFilter::Id(id) => {
             let rec = directory::load_record(&*dir, id)?.ok_or_else(|| error::branch_id_not_found(id))?;
@@ -290,8 +284,7 @@ pub fn purge_deleted(dir: &mut dyn KvWrite, ctx: &OpCtx, filter: &PurgeFilter) -
 }
 
 /// Make an active branch the default (`Mdefault_branch`). Returns its record (unchanged).
-#[allow(unused_variables)]
-pub fn set_default(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef) -> Result<BranchRecord> {
+pub fn set_default(dir: &mut dyn KvWrite, _ctx: &OpCtx, branch: &BranchRef) -> Result<BranchRecord> {
     let rec = directory::resolve(&*dir, branch)?;
     directory::store_default_branch(dir, Some(&rec.id))?;
     Ok(rec)
@@ -305,7 +298,6 @@ pub fn set_default(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef) -> Re
 /// ctx.commit_seq`, `updated_unix_ms = now`, store. Generation is NOT bumped (ordinary commits
 /// never invalidate other transactions' snapshots). The first commit to a branch of an older file
 /// stores the fork point its old root still represents (`BranchRecord::known_fork`).
-#[allow(unused_variables)]
 pub fn advance_head(
     dir: &mut dyn KvWrite,
     ctx: &OpCtx,

@@ -133,7 +133,6 @@ fn cmp_infinite(d: i32, ts: i64) -> Option<Ordering> {
 /// Date (days since 2000-01-01) → midnight timestamp (µs). Infinities map to timestamp infinities;
 /// dates beyond the timestamp range → 22008 `date out of range for timestamp`.
 // CONTRACT
-#[allow(unused_variables)]
 pub fn date_to_timestamp(d: i32) -> Result<i64> {
     if d == DATE_INFINITY {
         return Ok(TIMESTAMP_INFINITY);
@@ -191,8 +190,7 @@ fn cmp_date_tstz(d: i32, ts: i64, setting: &TimeZoneSetting) -> Result<Ordering>
 }
 
 /// `date_in`.
-#[allow(unused_variables)]
-pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
+pub fn input(ctx: &IoCtx, _ty: TypeId, s: &str) -> Result<Datum> {
     let dec = decode::parse_date_time(s, ctx, "date")?;
     let days = match dec.kind {
         DateTimeKind::Late => DATE_INFINITY,
@@ -219,8 +217,7 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
 }
 
 /// `date_out`.
-#[allow(unused_variables)]
-pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
+pub fn output(ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<String> {
     let days = match d {
         Datum::Date(v) => *v,
         other => return Err(type_mismatch("Date", other)),
@@ -241,8 +238,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 }
 
 /// `date_recv`.
-#[allow(unused_variables)]
-pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
+pub fn recv(_ctx: &IoCtx, _ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let bytes: [u8; 4] = crate::io::fixed(buf)?;
     let days = i32::from_be_bytes(bytes);
     if !is_not_finite(days) && !is_valid_date(days) {
@@ -252,8 +248,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 }
 
 /// `date_send`.
-#[allow(unused_variables)]
-pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
+pub fn send(_ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     match d {
         Datum::Date(v) => Ok(v.to_be_bytes().to_vec()),
         other => Err(type_mismatch("Date", other)),

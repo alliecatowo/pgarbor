@@ -284,7 +284,7 @@ fn eval_lead_lag(
         };
     }
     let step: i128 = if signed < 0 { -1 } else { 1 };
-    let mut remaining: i128 = signed.abs();
+    let mut remaining: u128 = signed.unsigned_abs();
     let mut j = i as i128;
     loop {
         j += step;

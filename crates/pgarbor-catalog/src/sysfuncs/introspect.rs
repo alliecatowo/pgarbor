@@ -149,7 +149,6 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
 
 /// Set-returning dispatch.
 // CONTRACT
-#[allow(unused_variables)]
 pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Vec<Datum>> {
     match proc.name {
         "pg_get_keywords" => keyword_rows(),

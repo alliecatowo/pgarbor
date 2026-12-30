@@ -75,25 +75,21 @@ pub struct WireClient {
 
 impl WireClient {
     /// Connect over TCP and complete the startup (module docs).
-    #[allow(unused_variables)]
     pub fn connect_tcp(addr: SocketAddr, user: &str, database: &str, password: Option<&str>) -> Result<WireClient> {
         let stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(client_io)?;
         Self::startup(Stream::Tcp(stream), CancelTarget::Tcp(addr), user, database, password)
     }
 
     /// Connect to a Unix socket file and complete the startup.
-    #[allow(unused_variables)]
     pub fn connect_unix(path: &Path, user: &str, database: &str, password: Option<&str>) -> Result<WireClient> {
         #[cfg(unix)] { let stream = std::os::unix::net::UnixStream::connect(path).map_err(client_io)?; Self::startup(Stream::Unix(stream), CancelTarget::Unix(path.to_path_buf()), user, database, password) }
-        #[cfg(not(unix))] { Err(PgError::unimplemented("WIR-21", "Unix sockets on this platform")) }
+        #[cfg(not(unix))] { let _ = (path, user, database, password); Err(PgError::unimplemented("WIR-21", "Unix sockets on this platform")) }
     }
 
-    #[allow(unused_variables)]
     pub fn simple_query(&mut self, sql: &str) -> Result<QueryResponse> {
         let mut data = Vec::new(); let mut w = MsgWriter::begin(&mut data, b'Q'); w.put_cstr(sql); w.finish()?; self.send_raw(&data)?; self.read_response()
     }
 
-    #[allow(unused_variables)]
     pub fn extended_query(&mut self, sql: &str, params: &[Option<&str>]) -> Result<QueryResponse> {
         let count = i16::try_from(params.len()).map_err(|_| protocol("too many parameters"))?;
         let mut data = Vec::new();
@@ -107,7 +103,6 @@ impl WireClient {
     }
 
     /// Write raw bytes (already framed) to the socket.
-    #[allow(unused_variables)]
     pub fn send_raw(&mut self, bytes: &[u8]) -> Result<()> {
         self.stream.write_all(bytes).map_err(client_io)?; self.stream.flush().map_err(client_io)
     }
@@ -138,7 +133,6 @@ impl WireClient {
         }
     }
 
-    #[allow(unused_variables)]
     pub fn set_timeout(&self, d: Option<Duration>) -> Result<()> {
         self.stream.set_read_timeout(d).map_err(client_io)?; self.stream.set_write_timeout(d).map_err(client_io)
     }

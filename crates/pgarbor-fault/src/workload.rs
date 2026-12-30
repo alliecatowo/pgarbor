@@ -97,7 +97,6 @@ impl WorkloadSpec {
 /// `from` always name an existing root; root names are `"r1"`, `"r2"`, ... up to `max_roots`;
 /// Compact/Reopen are only emitted right after a Commit/Abort (no open txn). Ends with `Commit`.
 /// Pure function of the spec (uses `DetRng::new(spec.seed)`).
-#[allow(unused_variables)]
 pub fn generate(spec: &WorkloadSpec) -> Result<Vec<WorkOp>> {
     /// Kinds in threshold order (see `generate` docs).
     enum Kind {
@@ -364,7 +363,6 @@ pub struct Executor {
 impl Executor {
     /// `Container::create_with(vfs, path, opts)`, `open_options = OpenOptions::from_create(opts)`,
     /// and an empty model.
-    #[allow(unused_variables)]
     pub fn create(
         vfs: Arc<dyn Vfs>,
         path: PathBuf,
@@ -427,7 +425,6 @@ impl Executor {
     /// Reopen: drop container, `Container::open_with(vfs, path, open_options)`.
     /// Errors are classified into `StepOutcome` (never returned as Err unless the harness itself
     /// is broken, e.g. a lease stub).
-    #[allow(unused_variables)]
     pub fn step(&mut self, op: &WorkOp) -> Result<StepOutcome> {
         match op {
             WorkOp::Put { root, key, value } => {

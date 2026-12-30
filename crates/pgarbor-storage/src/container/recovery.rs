@@ -4,15 +4,10 @@
 //! Recovery is deliberately trivial because the commit protocol never overwrites reachable pages:
 //! the newest valid superblock IS the recovered state; everything past its `page_count` is an
 //! unacknowledged tail. No log replay exists.
-#[allow(unused_imports)]
 use crate::container::options::{CreateOptions, OpenOptions, RecoveryPolicy, RecoveryReport, SyncMode};
-#[allow(unused_imports)]
 use crate::error;
-#[allow(unused_imports)]
 use crate::format::consts::*;
-#[allow(unused_imports)]
 use crate::format::superblock::{choose_slot, now_unix_ms, random_db_uuid, SlotChoice, SlotStatus, Superblock};
-#[allow(unused_imports)]
 use crate::io::{parent_dir, sibling_path, FileIo, LockMode, OpenMode, Vfs};
 use pgarbor_common::{PgError, Result};
 use std::io;

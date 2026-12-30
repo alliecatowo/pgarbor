@@ -54,7 +54,6 @@ pub struct TreeStats {
 ///   `seen_global` accumulates every page visited (for unreachable accounting); pages already in it
 ///   from another tree are still verified only once (skip descent when already global-seen AND
 ///   verified, i.e. shared subtrees across branches are checked once).
-#[allow(unused_variables)]
 pub fn verify_tree(
     src: &dyn PageSource,
     root: PageId,
@@ -111,7 +110,6 @@ fn verify_tree_inner(
 /// `trace(.., per_root = true)` at level Full, else empty). `slots`/`file_len`/`recovery` are
 /// filled by the caller (`verify_container`/`verify_file`); here use `[Empty, Empty]`, the pager's
 /// file length, and `None`.
-#[allow(unused_variables)]
 pub fn verify_snapshot(snap: &Snapshot, resolver: &dyn RootResolver, level: VerifyLevel) -> Result<DoctorReport> {
     let sb = *snap.superblock();
     let mut report = DoctorReport {
@@ -152,7 +150,6 @@ pub fn verify_snapshot(snap: &Snapshot, resolver: &dyn RootResolver, level: Veri
 
 // CONTRACT
 /// `verify_snapshot(&c.snapshot(), ..)` + `slots`/`recovery` from `c.recovery_report()` + file length.
-#[allow(unused_variables)]
 pub fn verify_container(c: &Container, resolver: &dyn RootResolver, level: VerifyLevel) -> Result<DoctorReport> {
     let snap = c.snapshot();
     let mut report = verify_snapshot(&snap, resolver, level)?;
@@ -168,7 +165,6 @@ pub fn verify_container(c: &Container, resolver: &dyn RootResolver, level: Verif
 /// with the slot statuses and one Error issue carrying the open error message (Ok, not Err). If it
 /// succeeds, closes that handle and opens `Container::open_with(vfs, path, read_only, verify None)`
 /// and returns `verify_container`. A file locked exclusively by another process → Err 55006.
-#[allow(unused_variables)]
 pub fn verify_file(vfs: Arc<dyn Vfs>, path: &Path, resolver: &dyn RootResolver, level: VerifyLevel) -> Result<DoctorReport> {
     let file = vfs.open(path, OpenMode::ReadOnly).map_err(|e| error::open_failed(path, &e))?;
     file.try_lock(LockMode::Shared).map_err(|e| {

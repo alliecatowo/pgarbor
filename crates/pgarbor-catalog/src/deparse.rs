@@ -277,7 +277,7 @@ fn fmt_g(v: f64) -> String {
             }
         }
         let sign = if exp < 0 { '-' } else { '+' };
-        format!("{m}e{sign}{:02}", exp.abs())
+        format!("{m}e{sign}{:02}", exp.unsigned_abs())
     } else {
         let decimals = (5 - exp).max(0) as usize;
         let mut f = format!("{:.*}", decimals, v);

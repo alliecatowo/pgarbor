@@ -18,7 +18,6 @@ use pgarbor_common::{PageId, PgError, Result};
 ///
 /// Example: fresh container after one commit writing a 1-leaf data tree and a 1-leaf directory:
 /// page_count 2, reachable 2, garbage 0, roots [directory (1 page, exclusive 1), data (1, 1)].
-#[allow(unused_variables)]
 pub fn space_report(snap: &Snapshot, resolver: &dyn RootResolver) -> Result<SpaceReport> {
     let page_size = snap.page_size();
     let page_size_u64 = u64::from(page_size);
@@ -62,7 +61,6 @@ pub fn space_report(snap: &Snapshot, resolver: &dyn RootResolver) -> Result<Spac
 /// (`PageHeader::parse`), try `decode_page`; on failure fill `error` with the message and return
 /// Ok. For valid node pages fill level/entries/first/last key hex (first 64 bytes of the key,
 /// lowercase hex) and children; for overflow pages `children = [next]` when next != 0.
-#[allow(unused_variables)]
 pub fn inspect_page(snap: &Snapshot, id: PageId) -> Result<PageInspection> {
     let page_count = snap.page_count();
     if id.is_none() || id.0 > page_count {

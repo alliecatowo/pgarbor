@@ -65,7 +65,6 @@ fn parse_bool_bytes(v: &[u8]) -> Option<bool> {
 /// Parse PG boolean text (see module docs). Shared by `boolin`, GUC parsing and casts from text.
 /// Returns `None` for invalid input (callers build the error).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn parse_bool(s: &str) -> Result<Option<bool>> {
     let bytes = s.as_bytes();
     // A NUL byte cannot appear in PG text; PG's strlen-based parsing would stop there.
@@ -78,8 +77,7 @@ pub fn parse_bool(s: &str) -> Result<Option<bool>> {
 }
 
 /// `boolin`. Example: `input(ctx, TypeId::BOOL, " Yes ")` → `Datum::Bool(true)`.
-#[allow(unused_variables)]
-pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
+pub fn input(_ctx: &IoCtx, _ty: TypeId, s: &str) -> Result<Datum> {
     match parse_bool(s)? {
         Some(b) => Ok(Datum::Bool(b)),
         None => Err(crate::io::invalid_input_syntax("boolean", s)),
@@ -87,8 +85,7 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
 }
 
 /// `boolout`: `t` / `f`.
-#[allow(unused_variables)]
-pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
+pub fn output(_ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<String> {
     match d {
         Datum::Bool(true) => Ok("t".to_string()),
         Datum::Bool(false) => Ok("f".to_string()),
@@ -97,15 +94,13 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 }
 
 /// `boolrecv`: exactly 1 byte.
-#[allow(unused_variables)]
-pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
+pub fn recv(_ctx: &IoCtx, _ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let [b] = crate::io::bytes::<1>(buf)?;
     Ok(Datum::Bool(b != 0))
 }
 
 /// `boolsend`: `[1]` / `[0]`.
-#[allow(unused_variables)]
-pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
+pub fn send(_ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     match d {
         Datum::Bool(b) => Ok(vec![u8::from(*b)]),
         other => Err(type_mismatch("Bool", other)),
@@ -113,7 +108,6 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
 }
 
 /// Function registry hook: map `proc.prosrc` to an implementation (see `crate::func`).
-#[allow(unused_variables)]
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     // Every Bool-module proc is an internal (lang 12) builtin, so matching on prosrc is sufficient.
     match proc.prosrc {

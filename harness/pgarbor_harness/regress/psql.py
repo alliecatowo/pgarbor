@@ -61,6 +61,15 @@ from ..oracle.container import OracleError, is_docker, regress_mounts, runtime
 _UNSAFE_NAME_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
 #: Matches PostgreSQL 18.7 exactly (and not e.g. 18.70).
 _NATIVE_PSQL_187_RE = re.compile(r"^psql \(PostgreSQL\) 18\.7(?:\s|$)")
+_MISS: object = object()
+_NATIVE_PSQL_LOCK = threading.Lock()
+_NATIVE_PSQL_CACHE: dict[tuple[Optional[str], Optional[str], object, object], Optional[str]] = {}
+
+
+def clear_native_psql_cache() -> None:
+    """Clear cached ``native_psql_path()`` probe results."""
+    with _NATIVE_PSQL_LOCK:
+        _NATIVE_PSQL_CACHE.clear()
 
 
 def _is_psql_187(binary: str) -> bool:
@@ -78,21 +87,31 @@ def native_psql_path() -> Optional[str]:
     Checks ``PATH`` first, then ``mise which psql``. Returns ``None`` unless the env opt-in is
     enabled and ``<binary> --version`` starts with ``psql (PostgreSQL) 18.7``.
     """
-    if os.environ.get("PGARBOR_NATIVE_PSQL") != "1":
+    env_flag = os.environ.get("PGARBOR_NATIVE_PSQL")
+    if env_flag != "1":
         return None
+    key = (env_flag, os.environ.get("PATH"), shutil.which, subprocess.run)
+    with _NATIVE_PSQL_LOCK:
+        cached = _NATIVE_PSQL_CACHE.get(key, _MISS)
+    if cached is not _MISS:
+        return cached  # type: ignore[return-value]
+    result: Optional[str] = None
     found = shutil.which("psql")
     if found and _is_psql_187(found):
-        return found
-    try:
-        mise = subprocess.run(["mise", "which", "psql"], capture_output=True, text=True,
-                              timeout=5, check=False)
-        if mise.returncode == 0:
-            path = mise.stdout.strip()
-            if path and path != found and _is_psql_187(path):
-                return path
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return None
+        result = found
+    else:
+        try:
+            mise = subprocess.run(["mise", "which", "psql"], capture_output=True, text=True,
+                                  timeout=5, check=False)
+            if mise.returncode == 0:
+                path = mise.stdout.strip()
+                if path and path != found and _is_psql_187(path):
+                    result = path
+        except (OSError, subprocess.SubprocessError):
+            pass
+    with _NATIVE_PSQL_LOCK:
+        _NATIVE_PSQL_CACHE[key] = result
+    return result
 
 
 def _native_env(extra: dict[str, str]) -> dict[str, str]:
