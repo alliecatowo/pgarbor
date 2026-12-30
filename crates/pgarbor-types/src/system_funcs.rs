@@ -456,7 +456,7 @@ fn record_column_size(ctx: &FuncCtx, ty: crate::TypeId, fields: &[Datum]) -> Res
                     (4 + payload, false)
                 }
             }
-            Datum::Bytea(bytes) => {
+            Datum::Bytea(bytes) if info.as_ref().is_none_or(|t| t.len == -1) => {
                 let payload = bytes.len();
                 if payload <= MAX_SHORT_DATA && storage != b'p' {
                     (1 + payload, true)
@@ -471,7 +471,7 @@ fn record_column_size(ctx: &FuncCtx, ty: crate::TypeId, fields: &[Datum]) -> Res
                     let packed = is_varlena && s <= MAX_SHORT_DATA + 1 && storage != b'p';
                     (s, packed)
                 }
-                Err(_) => {
+                Err(_) => { // Fallback matching column_size_sql when type metadata is missing or mismatched.
                     let mut buf = Vec::new();
                     tuple::encode_value(field, &mut buf)?;
                     (buf.len(), false)
