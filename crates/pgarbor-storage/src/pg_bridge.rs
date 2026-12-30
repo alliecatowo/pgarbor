@@ -271,7 +271,7 @@ pub fn verify_pg_backup_tar(tar_path: &Path) -> Result<BridgeVerifyReport> {
             return Err(error::corrupt(format!("backup_label missing \"{req}\"")));
         }
     }
-    let (mut manifest_paths, mut total_bytes_verified) = (BTreeMap::new(), 0u64);
+    let (mut manifest_paths, mut total_bytes_verified) = (BTreeSet::new(), 0u64);
     for entry in &manifest.files {
         if entry.checksum_algorithm != CHECKSUM_ALGO_SHA256 {
             return Err(error::corrupt(format!("unsupported checksum algorithm \"{}\" for \"{}\"", entry.checksum_algorithm, entry.path)));
@@ -285,10 +285,10 @@ pub fn verify_pg_backup_tar(tar_path: &Path) -> Result<BridgeVerifyReport> {
             return Err(error::corrupt(format!("SHA-256 mismatch for \"{}\": manifest {}, tar {}", entry.path, entry.checksum, actual_hash)));
         }
         total_bytes_verified = total_bytes_verified.saturating_add(*actual_size);
-        manifest_paths.insert(entry.path.clone(), ());
+        manifest_paths.insert(entry.path.clone());
     }
     for name in member_hashes.keys() {
-        if name != MEMBER_BACKUP_MANIFEST && !manifest_paths.contains_key(name) {
+        if name != MEMBER_BACKUP_MANIFEST && !manifest_paths.contains(name) {
             return Err(error::corrupt(format!("tar member \"{name}\" is not listed in backup_manifest")));
         }
     }
