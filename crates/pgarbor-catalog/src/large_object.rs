@@ -235,10 +235,10 @@ impl CatalogTxn<'_> {
         Ok(())
     }
 
-    /// Delete a large object, its data and its comment. The caller has checked the privilege.
+    /// Delete a large object, its data, its comment, and its security labels. The caller has checked the privilege.
     pub fn unlink_large_object(&mut self, oid: Oid) -> Result<()> {
         delete(&mut *self.store, oid)?;
-        self.set_description(DescriptionKey { objoid: oid, classoid: CLASS_ID, objsubid: 0 }, None)
+        self.clear_descriptions(CLASS_ID, oid)
     }
 
     /// `ALTER LARGE OBJECT oid OWNER TO new_owner`.

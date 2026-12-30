@@ -466,7 +466,8 @@ pub fn exec_create_domain(cx: &mut ExecContext, spec: &CreateDomainSpec) -> Resu
 }
 
 pub fn exec_create_composite(cx: &mut ExecContext, spec: &CreateCompositeSpec) -> Result<ExecResult> {
-    with_parallel_create_type(cx, parallel_create_composite(cx, spec), spec.namespace, &spec.name, |cx| ddl_command(cx, "CREATE TYPE", |ddl| ddl.create_composite(spec)))
+    let parallel = parallel_create_composite(cx, spec)?;
+    with_parallel_create_type(cx, parallel, spec.namespace, &spec.name, |cx| ddl_command(cx, "CREATE TYPE", |ddl| ddl.create_composite(spec)))
         .map_err(|e| name_lost_wait(cx, NameIndex::Relation, spec.namespace, &spec.name, e))
 }
 

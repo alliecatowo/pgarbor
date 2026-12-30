@@ -195,8 +195,17 @@ impl CatalogTxn<'_> {
             .lookup_ts_config(name)?
             .ok_or_else(|| missing("configuration", name))?;
         let addr = address(config.oid);
-        self.require_owner(&addr)?;
-        self.alter_ext_generic(&addr, action)
+        self.alter_ts_ext(&addr, action)
+    }
+
+    fn alter_ts_ext(&mut self, addr: &ObjectAddress, action: &AlterExt) -> Result<()> {
+        if let AlterExt::SetSchema(schema) = action {
+            let ns = self.env()?.explicit_namespace_oid(schema)?;
+            self.require_schema_create_for(self.current_user(), ns)?;
+        } else {
+            self.require_owner(addr)?;
+        }
+        self.alter_ext_generic(addr, action)
     }
 
     pub fn create_ts_dict(&mut self, name: &QName, defs: &[(String, Option<TsArg>)]) -> Result<()> {
@@ -273,8 +282,8 @@ impl CatalogTxn<'_> {
     }
 
     pub fn alter_ts_dict(&mut self, name: &QName, action: &AlterExt) -> Result<()> {
-        let dict = self.owned_ts_dict(name)?;
-        self.alter_ext_generic(&ObjectAddress::new(ObjClass::TsDictionary, dict.oid), action)
+        let dict = self.env()?.resolve_ts_dict(name)?;
+        self.alter_ts_ext(&ObjectAddress::new(ObjClass::TsDictionary, dict.oid), action)
     }
 
     /// `DROP TEXT SEARCH PARSER | TEMPLATE`. Both belong to the superusers.
@@ -307,10 +316,10 @@ impl CatalogTxn<'_> {
                 return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "must be superuser"));
             }
             if oid < pgarbor_common::FIRST_NORMAL_OID {
-                return Err(PgError::new(
-                    SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-                    format!("cannot drop text search {kind} {} because it is required by the database system", name.name),
-                ));
+                let addr = ObjectAddress::new(class, oid);
+                let desc = crate::describe::describe(&env, &addr)?
+                    .unwrap_or_else(|| format!("text search {kind} {}", name.name));
+                return Err(errors::required_by_system(&desc));
             }
             targets.push(ObjectAddress::new(class, oid));
         }

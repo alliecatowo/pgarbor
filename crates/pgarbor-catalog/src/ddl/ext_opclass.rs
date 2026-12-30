@@ -564,7 +564,7 @@ impl<'a> CatalogTxn<'a> {
             ObjClass::TsDictionary => env.ts_dict_by_oid(addr.oid).map(ExtObject::TsDict),
             ObjClass::TsParser => env.ts_parser_by_oid(addr.oid).map(ExtObject::TsParser),
             ObjClass::TsTemplate => env.ts_template_by_oid(addr.oid).map(ExtObject::TsTemplate),
-            _ => return Err(PgError::unimplemented("CAT-EXT-03", "altering a built-in catalog object")),
+            other => return Err(PgError::internal(format!("store_builtin_row: unexpected built-in class {other:?}"))),
         };
         self.put_ext(row.ok_or_else(|| errors::cache_lookup_failed("object", addr.oid))?)
     }

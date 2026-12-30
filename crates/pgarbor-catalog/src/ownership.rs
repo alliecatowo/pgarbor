@@ -337,6 +337,7 @@ pub(crate) fn class_word(class: ObjClass) -> &'static str {
         ObjClass::Transform => "transform",
         ObjClass::ParameterAcl => "parameter ACL",
         ObjClass::DefaultAcl => "default acl",
+        ObjClass::LargeObject => "large object",
     }
 }
 

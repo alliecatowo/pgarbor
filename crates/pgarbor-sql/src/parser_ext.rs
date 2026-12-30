@@ -2079,8 +2079,7 @@ fn security_label_object(cx: &mut Cx<'_>) -> Result<ObjectRef> {
     }
     if cx.word("LARGE") {
         cx.expect_word("OBJECT")?;
-        cx.numeric()?;
-        return Ok(ObjectRef::Other { keyword: "LARGE OBJECT".into() });
+        return Ok(ObjectRef::LargeObject(cx.numeric()?));
     }
     if cx.word("TEXT") {
         cx.expect_word("SEARCH")?;

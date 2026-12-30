@@ -2,6 +2,7 @@
 //! check (`check_object_ownership`, with comments' pinned-object rule), the provider's veto, then
 //! the provider's label row (`SetSecurityLabel`). A NULL label removes the row.
 //! Amendment: `contracts/amendments/pgarbor-catalog-seclabel.md`.
+use crate::acl::RoleGraph;
 use crate::ddl::alter_table::kind_plural;
 use crate::model::*;
 use crate::ownership;
@@ -17,6 +18,21 @@ impl CatalogTxn<'_> {
         let target = Self::description_key_for(addr).ok_or_else(|| {
             PgError::new(SqlState::WRONG_OBJECT_TYPE, "security labels are not supported for this type of object")
         })?;
+        if addr.class == ObjClass::LargeObject {
+            let meta = crate::large_object::get(&*self.store, addr.oid)?
+                .ok_or_else(|| crate::large_object::does_not_exist(addr.oid))?;
+            let database = self.session_database()?;
+            let graph = RoleGraph::build(&self.snapshot()?, database)?;
+            let user = self.current_user();
+            if !graph.is_superuser(user) && !graph.has_privs_of_role(user, meta.owner)? {
+                return Err(PgError::new(
+                    SqlState::INSUFFICIENT_PRIVILEGE,
+                    format!("must be owner of large object {}", addr.oid),
+                ));
+            }
+            (provider.check)(addr, label)?;
+            return self.set_seclabel(&SecLabelKey { target, provider: provider.name.clone() }, label);
+        }
         self.require_owner(addr)?;
         let snap = self.snapshot()?;
         if addr.is_pinned() && addr.class != ObjClass::Role && !self.current_is_superuser(&snap) {
@@ -39,3 +55,7 @@ impl CatalogTxn<'_> {
         self.set_seclabel(&key, label)
     }
 }
+
+#[cfg(test)]
+#[path = "seclabel_lo_tests.rs"]
+mod lo_tests;

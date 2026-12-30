@@ -369,7 +369,7 @@ fn comment_address(b: &mut Binder, o: &ObjectRef) -> Result<ObjectAddress> {
                     .foreign_wrapper_by_name(&q.name)
                     .map(|w| ObjectAddress::new(ObjClass::ForeignDataWrapper, w.oid))
                     .ok_or_else(|| pgarbor_catalog::ddl::foreign::wrapper_does_not_exist(&shown)),
-                _ => Err(PgError::unimplemented("SQL-EXT-02", "COMMENT ON this object kind")),
+                _ => Err(PgError::internal("comment_address: unexpected named object kind")),
             }
         }
         _ => Err(PgError::internal("comment_address: unexpected object kind")),
@@ -975,11 +975,11 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                     let tag = match keyword.to_ascii_uppercase().as_str() {
                         "INDEX" => "ALTER INDEX",
                         "MATERIALIZED VIEW" => "ALTER MATERIALIZED VIEW",
-                        _ => return Err(PgError::unimplemented("SQL-EXT-01", "DEPENDS ON EXTENSION for this object kind")),
+                        _ => return Err(PgError::internal("DEPENDS ON EXTENSION: unexpected relation kind")),
                     };
                     (ExtObjRef::Relation { keyword: keyword.clone(), name: qname(b, name)? }, tag)
                 }
-                _ => return Err(PgError::unimplemented("SQL-EXT-01", "DEPENDS ON EXTENSION for this object kind")),
+                _ => return Err(PgError::internal("DEPENDS ON EXTENSION: unexpected object kind")),
             };
             Ok(ext(ExtDdl::DependsOnExtension { object: target, no: *no, extension: b.ident(extension), tag }))
         }
@@ -1061,11 +1061,8 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                         "security labels are not supported for this type of object",
                     )))
                 }
-                // Remaining parsed kind whose OID is dropped by `parser_ext::security_label_object` (`LARGE OBJECT`).
-                _ => ExtObjRef::Unresolved(Box::new(PgError::unimplemented(
-                    "SEC-LABEL-KIND",
-                    "SECURITY LABEL on this kind of object",
-                ))),
+                ObjectRef::LargeObject(oid) => super::ddl_alter_other::parse_oid(oid).map_or_else(|e| ExtObjRef::Unresolved(Box::new(e)), ExtObjRef::LargeObject),
+                _ => return Err(PgError::internal("SECURITY LABEL: unexpected object kind")),
             };
             Ok(ext(ExtDdl::SecurityLabel {
                 provider: provider.as_ref().map(|p| b.ident(p)),
@@ -1299,8 +1296,11 @@ mod tests {
     }
 
     #[test]
-    fn security_label_keeps_0a000_for_pg_supported_unimplemented_kinds() {
-        let err = bind_seclabel_err("SECURITY LABEL FOR dummy ON LARGE OBJECT 1234 IS 'lbl'");
-        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+    fn security_label_binds_large_object_and_defers_bad_oid() {
+        assert_eq!(bind_seclabel_err("SECURITY LABEL FOR dummy ON LARGE OBJECT 9999999999999 IS 'x'").sqlstate, SqlState::NUMERIC_VALUE_OUT_OF_RANGE);
+        assert_eq!(bind_seclabel_err("SECURITY LABEL FOR dummy ON LARGE OBJECT 1.5 IS 'x'").sqlstate, SqlState::INVALID_TEXT_REPRESENTATION);
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let ctx = crate::binder::BindContext { env: &env, session: crate::binder::BindSession { database: "postgres".into() }, io_config: Default::default(), statement_timestamp: 0, declared_params: vec![], transform_null_equals: false };
+        assert!(matches!(crate::bind(&crate::parse_one("SECURITY LABEL FOR dummy ON LARGE OBJECT 1234 IS 'lbl'").expect("parses"), &ctx).expect("binds").statement, BoundStatement::Ext(ext) if matches!(*ext, ExtDdl::SecurityLabel { object: ExtObjRef::LargeObject(1234), .. })));
     }
 }

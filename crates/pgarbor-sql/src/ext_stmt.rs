@@ -119,6 +119,8 @@ pub enum ObjectRef {
     Relation { keyword: String, name: ObjectName },
     /// COLUMN table.column (SECURITY LABEL only; COMMENT ON COLUMN is bound by its own path).
     Column(ObjectName),
+    /// LARGE OBJECT oid (raw numeric literal, parsed after the provider check).
+    LargeObject(String),
     /// TYPE / DOMAIN.
     Type { keyword: String, ty: DataType },
     Schema(Ident),

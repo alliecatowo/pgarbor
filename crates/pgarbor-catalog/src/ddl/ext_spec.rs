@@ -185,6 +185,8 @@ pub enum ExtObjRef {
     /// FUNCTION, PROCEDURE or ROUTINE.
     Routine { keyword: String, func: FuncRef },
     Trigger { name: String, table: QName },
+    /// `LARGE OBJECT oid` (`SECURITY LABEL ON LARGE OBJECT`).
+    LargeObject(Oid),
     /// Already resolved by the binder.
     Address(crate::model::ObjectAddress),
 }

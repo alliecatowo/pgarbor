@@ -707,8 +707,13 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
 
 fn unlink(ex: &mut Executor, oid: Oid) -> Result<()> {
     let comment = DescriptionKey { objoid: oid, classoid: lo::CLASS_ID, objsubid: 0 };
-    if ex.cx.se.env.snapshot().description(&comment).is_some() {
-        // Removing the comment changes the catalog.
+    let has_catalog_rows = {
+        let snap = ex.cx.se.env.snapshot();
+        snap.description(&comment).is_some()
+            || snap.data().seclabels.keys().any(|k| k.target.classoid == lo::CLASS_ID && k.target.objoid == oid)
+    };
+    if has_catalog_rows {
+        // Removing the comment or security labels changes the catalog.
         run_ddl(ex.cx, |d| d.unlink_large_object(oid))?;
         return Ok(());
     }

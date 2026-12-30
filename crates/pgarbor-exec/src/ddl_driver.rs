@@ -122,15 +122,39 @@ fn is_row_type(cx: &ExecContext, oid: Oid) -> bool {
         && !data.types.values().any(|t| t.array_type == oid)
 }
 
+/// Whether `oid` is a row type (or its array type) owned by a relation that another transaction
+/// could drop concurrently (neither created by this transaction nor in this session's temp schema).
+fn is_external_row_type(cx: &ExecContext, oid: Oid) -> Result<bool> {
+    if !is_row_type(cx, oid) {
+        return Ok(false);
+    }
+    let owner = cx
+        .se
+        .env
+        .snapshot()
+        .data()
+        .relations
+        .values()
+        .find(|r| r.rowtype == oid || r.array_type == oid)
+        .map(|r| r.oid);
+    match owner {
+        Some(rel) => Ok(!own_or_own_temp_relation(cx, rel)?),
+        None => Ok(true),
+    }
+}
+
 fn free_expr(expr: &pgarbor_catalog::model::StoredExpr) -> bool {
     !expr.depends_on.iter().any(uses_relation)
 }
 
-/// A column that does not make its table depend on a relation or a relation's row type, which a
-/// parallel `DROP TABLE` could remove.
-fn free_column(cx: &ExecContext, c: &ColumnSpec) -> bool {
+/// A column that does not make its table depend on a relation or an external relation's row type,
+/// which a parallel `DROP TABLE` could remove.
+fn free_column(cx: &ExecContext, c: &ColumnSpec) -> Result<bool> {
     let exprs = c.default.iter().chain(c.generated.iter().map(|g| &g.expr));
-    !is_row_type(cx, c.type_id.oid) && exprs.flat_map(|e| &e.depends_on).all(|a| !uses_relation(a))
+    if !exprs.flat_map(|e| &e.depends_on).all(|a| !uses_relation(a)) {
+        return Ok(false);
+    }
+    Ok(!is_external_row_type(cx, c.type_id.oid)?)
 }
 
 fn free_constraint(c: &ConstraintSpecKind) -> bool {
@@ -157,22 +181,30 @@ fn free_like_object(obj: &pgarbor_catalog::ddl::spec::LikeObject) -> bool {
     }
 }
 
-fn free_parent(cx: &ExecContext, parent: Oid) -> bool {
-    let snap = cx.se.env.snapshot();
-    let Some(rel) = snap.relation(parent) else { return false };
-    if !rel
-        .columns
-        .iter()
-        .filter(|c| !c.dropped)
-        .all(|c| !is_row_type(cx, c.type_id.oid) && c.default.iter().all(|d| free_expr(&d.expr)))
-    {
-        return false;
+fn free_parent(cx: &ExecContext, parent: Oid) -> Result<bool> {
+    let cols: Vec<(Oid, bool)> = {
+        let snap = cx.se.env.snapshot();
+        let Some(rel) = snap.relation(parent) else { return Ok(false) };
+        let checks_ok = snap.constraints_of(parent).iter().all(|c| {
+            c.kind != pgarbor_catalog::model::ConstraintKind::Check
+                || c.no_inherit
+                || c.check.as_ref().is_none_or(free_expr)
+        });
+        if !checks_ok {
+            return Ok(false);
+        }
+        rel.columns
+            .iter()
+            .filter(|c| !c.dropped)
+            .map(|c| (c.type_id.oid, c.default.iter().all(|d| free_expr(&d.expr))))
+            .collect()
+    };
+    for (type_oid, default_ok) in cols {
+        if !default_ok || is_external_row_type(cx, type_oid)? {
+            return Ok(false);
+        }
     }
-    snap.constraints_of(parent).iter().all(|c| {
-        c.kind != pgarbor_catalog::model::ConstraintKind::Check
-            || c.no_inherit
-            || c.check.as_ref().is_none_or(free_expr)
-    })
+    Ok(true)
 }
 
 /// A plain `CREATE TABLE` writes only objects it creates (or FKs/INHERITS tied solely to
@@ -183,16 +215,20 @@ pub(crate) fn parallel_create_table(cx: &ExecContext, spec: &CreateTableSpec) ->
         || spec.extra.partition_of.is_some()
         || spec.extra.of_type.is_some()
         || clashes_with_array_type(cx, spec.namespace, &spec.name)
-        || !spec.columns.iter().all(|c| free_column(cx, c))
         || !spec.extra.like_objects.iter().all(free_like_object)
     {
         return Ok(false);
+    }
+    for c in &spec.columns {
+        if !free_column(cx, c)? {
+            return Ok(false);
+        }
     }
     for &parent in &spec.inherits {
         if !own_or_own_temp_relation(cx, parent)? {
             return Ok(false);
         }
-        if !own_relation(cx, parent)? && !free_parent(cx, parent) {
+        if !own_relation(cx, parent)? && !free_parent(cx, parent)? {
             return Ok(false);
         }
     }
@@ -230,10 +266,16 @@ pub(crate) fn parallel_create_enum(cx: &ExecContext, spec: &CreateEnumSpec) -> b
 
 /// A plain `CREATE TYPE ... AS (...)` whose attributes satisfy `free_column` (no user I/O
 /// functions, no event triggers, no array rename).
-pub(crate) fn parallel_create_composite(cx: &ExecContext, spec: &CreateCompositeSpec) -> bool {
-    parallel_allowed(cx)
-        && !clashes_with_array_type(cx, spec.namespace, &spec.name)
-        && spec.attributes.iter().all(|c| free_column(cx, c))
+pub(crate) fn parallel_create_composite(cx: &ExecContext, spec: &CreateCompositeSpec) -> Result<bool> {
+    if !parallel_allowed(cx) || clashes_with_array_type(cx, spec.namespace, &spec.name) {
+        return Ok(false);
+    }
+    for c in &spec.attributes {
+        if !free_column(cx, c)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// `ALTER TABLE` of a table this transaction created, for the sub-commands that write nothing but
@@ -244,7 +286,7 @@ pub(crate) fn parallel_alter_table(cx: &ExecContext, table: Oid, commands: &[Alt
     }
     for command in commands {
         let free = match command {
-            AlterTableCmd::AddColumn { spec, .. } => free_column(cx, spec),
+            AlterTableCmd::AddColumn { spec, .. } => free_column(cx, spec)?,
             AlterTableCmd::SetDefault { expr, .. } => !expr.iter().flat_map(|e| &e.depends_on).any(uses_relation),
             AlterTableCmd::AddConstraint(c) => match &c.kind {
                 ConstraintSpecKind::ForeignKey { ref_table, .. } => own_relation(cx, *ref_table)?,
@@ -545,5 +587,114 @@ mod tests {
         typed.extra.of_type = Some(pgarbor_common::FIRST_NORMAL_OID + 42);
         assert!(!parallel_create_table(&cx, &typed)?);
         Ok(())
+    }
+
+    fn temp_engine(label: &str) -> (std::path::PathBuf, std::sync::Arc<pgarbor_core::Engine>) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("pgarbor-ddl-driver-{label}-{}-{id}.pga", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let engine = pgarbor_core::Engine::create(&path, &pgarbor_core::EngineOptions::default()).unwrap();
+        (path, engine)
+    }
+
+    fn composite_spec(namespace: Oid, owner: Oid, name: &str, type_oid: Oid) -> CreateCompositeSpec {
+        let col = ColumnSpec::new("x", pgarbor_types::TypeId::of(type_oid));
+        CreateCompositeSpec { namespace, name: name.to_string(), owner, attributes: vec![col] }
+    }
+
+    fn table_with_col(namespace: Oid, owner: Oid, name: &str, type_oid: Oid) -> CreateTableSpec {
+        let col = ColumnSpec::new("a", pgarbor_types::TypeId::of(type_oid));
+        CreateTableSpec {
+            namespace,
+            name: name.to_string(),
+            owner,
+            kind: RelKind::Table,
+            persistence: Persistence::Temp,
+            columns: vec![col],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn parallel_create_table_allows_own_and_own_temp_row_types_only() -> Result<()> {
+        let (path, engine) = temp_engine("rowtypes");
+        let res = (|| -> Result<()> {
+            let sess = engine.attach_session(&pgarbor_core::SessionRequest::embedded("main"))?;
+            let (guc, services, rng) = (NoGuc, NoServices, Cell::new(1u128));
+            let bootstrap_env = {
+                let mut txn = engine.begin(&sess, &pgarbor_core::TxnOptions::default())?;
+                txn.begin_statement()?;
+                let mut kv = txn.kv("BOOTSTRAP");
+                pgarbor_catalog::persist::bootstrap(&mut kv)?;
+                let snap = pgarbor_catalog::CatalogCache::with_capacity(4).snapshot(&kv)?;
+                txn.commit()?;
+                pgarbor_catalog::CatalogEnv::new(
+                    snap,
+                    &pgarbor_catalog::SearchPath::default(),
+                    pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER,
+                )?
+            };
+            let owner = bootstrap_env.current_user();
+            let numeric_oid = pgarbor_types::TypeId::of(1700).oid;
+            let public_ns = pgarbor_catalog::builtin::PUBLIC_NAMESPACE;
+
+            // (a) Same-txn CREATE TYPE t_rec AS (x numeric) + CREATE TEMP TABLE pdt(id int, a t_rec)
+            let mut txn = engine.begin(&sess, &pgarbor_core::TxnOptions::default())?;
+            txn.begin_statement()?;
+            let mut kv = txn.kv("DDL");
+            let mut cx = ExecContext::new(&mut kv, SessionEnv::new(bootstrap_env.clone(), IoConfig::default(), &guc, &services, &rng, 0, 0));
+            let t_rec_spec = composite_spec(public_ns, owner, "t_rec", numeric_oid);
+            assert!(parallel_create_composite(&cx, &t_rec_spec)?);
+            let (t_rec_rel, _) = with_parallel_ddl(&mut cx, true, |cx| run_ddl(cx, |d| d.create_composite(&t_rec_spec)))?;
+            let t_rec_type = cx.se.env.snapshot().relation(t_rec_rel).unwrap().rowtype;
+            let t_rec_arr = cx.se.env.snapshot().relation(t_rec_rel).unwrap().array_type;
+            assert!(!is_external_row_type(&cx, t_rec_type)?);
+            assert!(!is_external_row_type(&cx, t_rec_arr)?);
+            assert!(parallel_create_table(&cx, &table_with_col(public_ns, owner, "pdt", t_rec_type))?);
+            assert!(parallel_create_composite(&cx, &composite_spec(public_ns, owner, "t_wrap", t_rec_type))?);
+            let committed_env = cx.se.env.clone();
+            txn.commit()?;
+
+            // (b) Committed external composite row type -> NOT parallel
+            let mut txn2 = engine.begin(&sess, &pgarbor_core::TxnOptions::default())?;
+            txn2.begin_statement()?;
+            let mut kv2 = txn2.kv("DDL");
+            let cx2 = ExecContext::new(&mut kv2, SessionEnv::new(committed_env.clone(), IoConfig::default(), &guc, &services, &rng, 0, 0));
+            assert!(is_external_row_type(&cx2, t_rec_type)?);
+            assert!(is_external_row_type(&cx2, t_rec_arr)?);
+            assert!(!parallel_create_table(&cx2, &table_with_col(public_ns, owner, "pdt2", t_rec_type))?);
+            assert!(!parallel_create_composite(&cx2, &composite_spec(public_ns, owner, "t_wrap2", t_rec_type))?);
+            txn2.rollback()?;
+
+            // (c) Committed temp composite type in this session's pg_temp_* -> parallel
+            let temp_ns = pgarbor_catalog::search_path::TEMP_NAMESPACE_BASE + 1;
+            let temp_env = committed_env.with_temp_namespace(temp_ns, &pgarbor_catalog::SearchPath::default())?;
+            let mut txn3 = engine.begin(&sess, &pgarbor_core::TxnOptions::default())?;
+            txn3.begin_statement()?;
+            let mut kv3 = txn3.kv("DDL");
+            let mut cx3 = ExecContext::new(&mut kv3, SessionEnv::new(temp_env, IoConfig::default(), &guc, &services, &rng, 0, 0));
+            let temp_spec = composite_spec(temp_ns, owner, "t_tmp", numeric_oid);
+            let (tmp_rel, _) = run_ddl(&mut cx3, |d| d.create_composite(&temp_spec))?;
+            let tmp_type = cx3.se.env.snapshot().relation(tmp_rel).unwrap().rowtype;
+            let tmp_env = cx3.se.env.clone();
+            txn3.commit()?;
+
+            let mut txn4 = engine.begin(&sess, &pgarbor_core::TxnOptions::default())?;
+            txn4.begin_statement()?;
+            let mut kv4 = txn4.kv("DDL");
+            let cx4 = ExecContext::new(&mut kv4, SessionEnv::new(tmp_env, IoConfig::default(), &guc, &services, &rng, 0, 0));
+            assert!(!is_external_row_type(&cx4, tmp_type)?);
+            assert!(parallel_create_table(&cx4, &table_with_col(temp_ns, owner, "pdt_tmp", tmp_type))?);
+            txn4.rollback()?;
+            Ok(())
+        })();
+        drop(engine);
+        let _ = std::fs::remove_file(&path);
+        res
     }
 }

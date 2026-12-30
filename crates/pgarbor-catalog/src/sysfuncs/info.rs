@@ -1144,9 +1144,8 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             let name = snap.user_extension(addr.oid).map(|e| e.name.clone()).or_else(builtin);
             name.map(|name| simple_ident(None, &name)).transpose()
         }
-        ObjClass::Tablespace => {
-            snap.tablespace(addr.oid).map(|t| simple_ident(None, &t.name)).transpose()
-        }
+        ObjClass::Tablespace => snap.tablespace(addr.oid).map(|t| simple_ident(None, &t.name)).transpose(),
+        ObjClass::LargeObject => simple_ident(None, &addr.oid.to_string()).map(Some),
         ObjClass::OpFamily => opfamily_ident(env, addr.oid),
         ObjClass::OpClass => {
             let Some(class) = env.opclass_info(addr.oid) else { return Ok(None) };
