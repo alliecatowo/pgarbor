@@ -99,9 +99,13 @@ impl<'e> Printer<'e> {
         f(&ctx)
     }
 
+    pub(super) fn quote_ident(&self, s: &str) -> Result<String> {
+        pgarbor_types::text::format::quote_identifier_with(s, self.io.quote_all_identifiers)
+    }
+
     pub(super) fn push_alias(&mut self, refname: &str) -> Result<()> {
         self.buf.push(' ');
-        let q = quote_identifier(refname)?;
+        let q = self.quote_ident(refname)?;
         self.buf.push_str(&q);
         Ok(())
     }
@@ -111,7 +115,7 @@ impl<'e> Printer<'e> {
         let mut parts = Vec::with_capacity(columns.len());
         for c in columns {
             let ty = names::format_type(self.env, c.ty.oid, c.ty.typmod)?;
-            parts.push(format!("{} {ty}", quote_identifier(&c.name)?));
+            parts.push(format!("{} {ty}", self.quote_ident(&c.name)?));
         }
         self.buf.push('(');
         self.buf.push_str(&parts.join(", "));
@@ -125,7 +129,7 @@ impl<'e> Printer<'e> {
             if i > 0 {
                 self.buf.push_str(", ");
             }
-            let q = quote_identifier(n)?;
+            let q = self.quote_ident(n)?;
             self.buf.push_str(&q);
         }
         self.buf.push(')');
@@ -222,6 +226,7 @@ impl<'e> Printer<'e> {
             names,
             cols,
             qualify: nested || rt_size != 1,
+            quote_all: self.io.quote_all_identifiers,
             transparent,
             has_range_table: rt_size > 0,
             merge_action_rt: 0,
@@ -246,12 +251,12 @@ impl<'e> Printer<'e> {
     /// enclosing level that is called the same would be read instead, so the schema is written then.
     pub(super) fn relation_name(&self, oid: Oid, now: &str) -> Result<String> {
         if !self.opts.qualify_non_visible {
-            return quote_identifier(now);
+            return self.quote_ident(now);
         }
         if self.cte_stack.iter().flatten().any(|cte| cte == now) {
             let snapshot = self.env.snapshot();
             if let Some(ns) = snapshot.class_identity(oid).and_then(|(ns, ..)| snapshot.namespace(ns)) {
-                return Ok(format!("{}.{}", quote_identifier(&ns.name)?, quote_identifier(now)?));
+                return Ok(format!("{}.{}", self.quote_ident(&ns.name)?, self.quote_ident(now)?));
             }
         }
         self.env.qualified_class_name(oid)
@@ -299,7 +304,7 @@ impl<'e> Printer<'e> {
             let mut target = own.clone();
             if let Some(name) = names.get(i).filter(|name| *name != own) {
                 target.push_str(" AS ");
-                target.push_str(&quote_identifier(name)?);
+                target.push_str(&self.quote_ident(name)?);
             }
             self.buf.push_str(if i == 0 { " " } else { ", " });
             if self.pretty && i > 0 && self.overflows(&target) {
@@ -336,7 +341,7 @@ impl<'e> Printer<'e> {
         };
         for cte in ctes {
             self.buf.push_str(sep);
-            let qname = quote_identifier(&cte.name)?;
+            let qname = self.quote_ident(&cte.name)?;
             self.buf.push_str(&qname);
             let written = match (&cte.body, &cte.search_cycle) {
                 (CteBody::Query(bq), Some(spec)) => Some(without_search_cycle(bq, spec)?),
@@ -404,19 +409,24 @@ impl<'e> Printer<'e> {
         written: &WrittenCte,
         outer: Option<&dyn ColumnNamer>,
     ) -> Result<()> {
+        let quote_all = self.io.quote_all_identifiers;
         let list = |names: &[String]| -> Result<String> {
-            Ok(names.iter().map(|n| quote_identifier(n)).collect::<Result<Vec<_>>>()?.join(", "))
+            Ok(names
+                .iter()
+                .map(|n| pgarbor_types::text::format::quote_identifier_with(n, quote_all))
+                .collect::<Result<Vec<_>>>()?
+                .join(", "))
         };
         if let Some(s) = &spec.search {
             let order = if s.breadth { "BREADTH" } else { "DEPTH" };
-            self.buf.push_str(&format!(
-                " SEARCH {order} FIRST BY {} SET {}",
-                list(&s.columns)?,
-                quote_identifier(&s.sequence)?
-            ));
+            let cols = list(&s.columns)?;
+            let seq = pgarbor_types::text::format::quote_identifier_with(&s.sequence, quote_all)?;
+            self.buf.push_str(&format!(" SEARCH {order} FIRST BY {cols} SET {seq}"));
         }
         if let Some(c) = &spec.cycle {
-            self.buf.push_str(&format!(" CYCLE {} SET {}", list(&c.columns)?, quote_identifier(&c.mark)?));
+            let cols = list(&c.columns)?;
+            let mark = pgarbor_types::text::format::quote_identifier_with(&c.mark, quote_all)?;
+            self.buf.push_str(&format!(" CYCLE {cols} SET {mark}"));
             if let Some((to, default)) = &written.mark_values {
                 let booleans = matches!(to.kind, ExprKind::Const(pgarbor_types::Datum::Bool(true)))
                     && matches!(default.kind, ExprKind::Const(pgarbor_types::Datum::Bool(false)));
@@ -433,7 +443,7 @@ impl<'e> Printer<'e> {
                     self.buf.push_str(&format!(" TO {to} DEFAULT {default}"));
                 }
             }
-            self.buf.push_str(&format!(" USING {}", quote_identifier(&c.path)?));
+            self.buf.push_str(&format!(" USING {}", self.quote_ident(&c.path)?));
         }
         Ok(())
     }
@@ -451,7 +461,7 @@ impl<'e> Printer<'e> {
         let keys = keys.map(|key| self.expr(scope, &key.expr)).collect::<Result<Vec<String>>>()?;
         let saved_keys = std::mem::replace(&mut self.cur_grouping_keys, keys);
         let windows = sel.windows.iter().map(|def| match &def.name {
-            Some(n) => quote_identifier(n),
+            Some(n) => self.quote_ident(n),
             None => self.window_spec(def, scope),
         });
         let windows = windows.collect::<Result<Vec<String>>>()?;
@@ -581,7 +591,7 @@ impl<'e> Printer<'e> {
             let mut target = text;
             if attname.as_deref() != Some(colname.as_str()) {
                 target.push_str(" AS ");
-                let q = quote_identifier(&colname)?;
+                let q = self.quote_ident(&colname)?;
                 target.push_str(&q);
             }
             self.buf.push_str(sep);

@@ -133,7 +133,7 @@ impl<'e> Printer<'e> {
                 // `get_utility_query_def`
                 self.keyword("", 0, PRETTYINDENT_STD, 1);
                 self.buf.push_str("NOTIFY ");
-                self.buf.push_str(&quote_identifier(channel)?);
+                self.buf.push_str(&self.quote_ident(channel)?);
                 if let Some(payload) = payload {
                     self.buf.push_str(", ");
                     crate::deparse::expr::simple_quote_literal(&mut self.buf, payload);
@@ -160,6 +160,7 @@ impl<'e> Printer<'e> {
             names,
             cols,
             qualify: true,
+            quote_all: self.io.quote_all_identifiers,
             transparent: false,
             has_range_table: true,
             merge_action_rt,
@@ -326,12 +327,12 @@ impl<'e> Printer<'e> {
             match indirect_target(value) {
                 Some(items) => {
                     for (steps, leaf) in items {
-                        names.push(self.indirected(&quote_identifier(&column)?, &steps, scope)?);
+                        names.push(self.indirected(&self.quote_ident(&column)?, &steps, scope)?);
                         leaves.push(leaf.clone());
                     }
                 }
                 None => {
-                    names.push(quote_identifier(&column)?);
+                    names.push(self.quote_ident(&column)?);
                     leaves.push(value.clone());
                 }
             }
@@ -348,12 +349,12 @@ impl<'e> Printer<'e> {
     fn push_written_targets(&mut self, target: &TargetTable, entries: &[WrittenTarget], scope: &ScopeNamer<'_>) -> Result<()> {
         let mut names = Vec::with_capacity(entries.len());
         for entry in entries {
-            let mut name = quote_identifier(&target_column(self.env, target, entry.attnum)?)?;
+            let mut name = self.quote_ident(&target_column(self.env, target, entry.attnum)?)?;
             for step in &entry.path {
                 match step {
                     TargetStep::Field(field) => {
                         name.push('.');
-                        name.push_str(&quote_identifier(field)?);
+                        name.push_str(&self.quote_ident(field)?);
                     }
                     TargetStep::Subscript { items, is_slice } => {
                         for item in items {
@@ -458,7 +459,7 @@ impl<'e> Printer<'e> {
     fn assignments(&mut self, target: &TargetTable, list: &[Assignment], scope: &ScopeNamer<'_>) -> Result<()> {
         let mut first = true;
         for a in list {
-            let names = a.targets.iter().map(|t| quote_identifier(&target_column(self.env, target, t.attnum)?)).collect::<Result<Vec<String>>>()?;
+            let names = a.targets.iter().map(|t| self.quote_ident(&target_column(self.env, target, t.attnum)?)).collect::<Result<Vec<String>>>()?;
             let single = std::slice::from_ref(&a.value);
             let values: &[BoundExpr] = match &a.value.kind {
                 ExprKind::Row(r) if names.len() > 1 && r.args.len() == names.len() => &r.args,
@@ -517,7 +518,7 @@ impl<'e> Printer<'e> {
             match step {
                 IndirectStep::Field(field) => {
                     target.push('.');
-                    target.push_str(&quote_identifier(field)?);
+                    target.push_str(&self.quote_ident(field)?);
                 }
                 IndirectStep::Subscript(items, is_slice) => {
                     for item in items.iter() {
@@ -544,7 +545,7 @@ impl<'e> Printer<'e> {
         match &oc.arbiter.spec {
             ArbiterSpec::Any => {}
             ArbiterSpec::Constraint { name, .. } => {
-                let q = quote_identifier(name)?;
+                let q = self.quote_ident(name)?;
                 self.buf.push_str(&format!(" ON CONSTRAINT {q}"));
             }
             ArbiterSpec::Inferred { elements, predicate, quals } => {
@@ -554,6 +555,7 @@ impl<'e> Printer<'e> {
                     names: scope.names.clone(),
                     cols: scope.cols.clone(),
                     qualify: false,
+                    quote_all: scope.quote_all,
                     transparent: false,
                     has_range_table: true,
                     merge_action_rt: 0,

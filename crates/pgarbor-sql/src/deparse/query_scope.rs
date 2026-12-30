@@ -13,6 +13,7 @@ pub(super) struct ScopeNamer<'a> {
     pub(super) cols: Vec<Vec<String>>,
     /// Qualify columns with the refname (PG `varprefix`).
     pub(super) qualify: bool,
+    pub(super) quote_all: bool,
     pub(super) transparent: bool,
     /// This level has a range table in PostgreSQL's query tree (decides how routine parameters print).
     pub(super) has_range_table: bool,
@@ -27,6 +28,10 @@ pub(super) struct ScopeNamer<'a> {
 }
 
 impl ScopeNamer<'_> {
+    fn quote_ident(&self, s: &str) -> Option<String> {
+        pgarbor_types::text::format::quote_identifier_with(s, self.quote_all).ok()
+    }
+
     /// The aliased join a reference to `id` goes through, with the column's name there.
     fn through_join(&self, id: ColumnId) -> Option<(&JoinNames, &str)> {
         let inside = self.inside.borrow();
@@ -37,11 +42,11 @@ impl ScopeNamer<'_> {
 
     fn join_reference(&self, id: ColumnId, qualify: bool) -> Option<String> {
         let (join, name) = self.through_join(id)?;
-        let name = quote_identifier(name).ok()?;
+        let name = self.quote_ident(name)?;
         if !qualify {
             return Some(name);
         }
-        Some(format!("{}.{name}", quote_identifier(&join.refname).ok()?))
+        Some(format!("{}.{name}", self.quote_ident(&join.refname)?))
     }
 
     /// PG `get_variable`. References to an enclosing level are qualified whether or not that level
@@ -58,11 +63,11 @@ impl ScopeNamer<'_> {
             return Some(through);
         }
         let idx = (col.rt_index as usize).checked_sub(1)?;
-        let alias = quote_identifier(self.names.get(idx)?).ok()?;
+        let alias = self.quote_ident(self.names.get(idx)?)?;
         if col.attnum == 0 {
             return Some(format!("{alias}.*"));
         }
-        let name = quote_identifier(&self.column_name(col)?).ok()?;
+        let name = self.quote_ident(&self.column_name(col)?)?;
         Some(if qualify { format!("{alias}.{name}") } else { name })
     }
 
@@ -78,7 +83,7 @@ impl ScopeNamer<'_> {
 impl ColumnNamer for ScopeNamer<'_> {
     fn join_refname(&self, alias: &str) -> Option<String> {
         match self.joins.iter().rev().find(|j| j.alias == alias) {
-            Some(join) => quote_identifier(&join.refname).ok(),
+            Some(join) => self.quote_ident(&join.refname),
             None => self.outer?.join_refname(alias),
         }
     }
@@ -95,7 +100,7 @@ impl ColumnNamer for ScopeNamer<'_> {
             return lower_levels(&mut lowered).then(|| self.outer?.merged_column(&lowered)).flatten();
         };
         let through = first_column(e).and_then(|id| self.join_reference(id, self.qualify));
-        through.or_else(|| quote_identifier(name).ok())
+        through.or_else(|| self.quote_ident(name))
     }
 
     fn merged_size(&self) -> usize {

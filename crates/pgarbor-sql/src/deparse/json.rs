@@ -1,6 +1,5 @@
 //! SQL/JSON expressions (PG `get_json_expr_options`, `get_json_table`, `get_json_constructor`).
 use pgarbor_common::{PgError, Result};
-use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::{oids, Datum, TypeId};
 
 use super::expr::{expr, operand, own_paren, simple_quote_literal, type_display_name, Parent};
@@ -39,7 +38,7 @@ fn passing(ctx: &DeparseCtx, list: &[(String, BoundExpr)], out: &mut String) -> 
         out.push_str(if i == 0 { "" } else { ", " });
         expr(ctx, value, out)?;
         out.push_str(" AS ");
-        out.push_str(&quote_identifier(name)?);
+        out.push_str(&ctx.quote_ident(name)?);
     }
     Ok(())
 }
@@ -269,11 +268,11 @@ fn columns(ctx: &DeparseCtx, t: &JsonTableLevel, level: Option<i32>, depth: i32,
         line(out, level, depth + 4);
         match column {
             JsonTableColumn::Ordinality { name } => {
-                out.push_str(&quote_identifier(name)?);
+                out.push_str(&ctx.quote_ident(name)?);
                 out.push_str(" FOR ORDINALITY");
             }
             JsonTableColumn::Value { expr: e, ty, format_json } => {
-                out.push_str(&quote_identifier(e.column.as_deref().unwrap_or_default())?);
+                out.push_str(&ctx.quote_ident(e.column.as_deref().unwrap_or_default())?);
                 out.push(' ');
                 out.push_str(&type_display_name(ctx, *ty)?);
                 if *format_json {
@@ -287,7 +286,7 @@ fn columns(ctx: &DeparseCtx, t: &JsonTableLevel, level: Option<i32>, depth: i32,
                 out.push_str("NESTED PATH ");
                 simple_quote_literal(out, &n.path);
                 out.push_str(" AS ");
-                out.push_str(&quote_identifier(&n.path_name)?);
+                out.push_str(&ctx.quote_ident(&n.path_name)?);
                 columns(ctx, n, level, depth + 4, out)?;
             }
         }
@@ -304,7 +303,7 @@ pub(super) fn table(ctx: &DeparseCtx, t: &JsonTableExpr, level: Option<i32>, out
     out.push_str(", ");
     simple_quote_literal(out, &t.root.path);
     out.push_str(" AS ");
-    out.push_str(&quote_identifier(&t.root.path_name)?);
+    out.push_str(&ctx.quote_ident(&t.root.path_name)?);
     if !t.passing.is_empty() {
         line(out, level, 4);
         out.push_str("PASSING");

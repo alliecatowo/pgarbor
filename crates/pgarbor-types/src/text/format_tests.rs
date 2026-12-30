@@ -44,6 +44,27 @@ fn quote_ident_rules() {
     assert_eq!(quote_identifier("a\"b").unwrap(), "\"a\"\"b\"");
     assert_eq!(quote_identifier("a$b").unwrap(), "\"a$b\"");
     assert_eq!(quote_identifier("1abc").unwrap(), "\"1abc\"");
+    assert_eq!(quote_identifier_with("abc", true).unwrap(), "\"abc\"");
+    assert_eq!(quote_identifier_with("_x1", true).unwrap(), "\"_x1\"");
+    assert_eq!(quote_identifier_with("a\"b", true).unwrap(), "\"a\"\"b\"");
+}
+
+#[test]
+fn quote_all_identifiers_in_quote_ident_and_format() {
+    let cfg = IoConfig { quote_all_identifiers: true, ..IoConfig::default() };
+    let sess = TestSession::default();
+    let ctx = FuncCtx {
+        env: registry::builtin_env(),
+        io: &cfg,
+        session: &sess,
+        arg_types: &[TypeId::TEXT, TypeId::TEXT],
+        result_type: TypeId::TEXT,
+        collation: 0,
+    };
+    let qi = crate::func::implementation(1282).unwrap().call(&[t("abc")], &ctx);
+    assert_eq!(text(qi), "\"abc\"");
+    let fmt = crate::func::implementation(3539).unwrap().call(&[t("SELECT %I"), t("abc")], &ctx);
+    assert_eq!(text(fmt), "SELECT \"abc\"");
 }
 
 #[test]

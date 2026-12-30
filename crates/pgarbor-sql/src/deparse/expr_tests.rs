@@ -77,6 +77,23 @@ use pgarbor_types::IoConfig;
     }
 
     #[test]
+    fn quote_ident_follows_quote_all_identifiers() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let namer = TableColumns::default();
+        let default_cfg = IoConfig::default();
+        let default_ctx = DeparseCtx { env: &env, catalog: &env, namer: &namer, opts: DeparseOptions::default(), io: &default_cfg };
+        let quote_all_cfg = IoConfig { quote_all_identifiers: true, ..IoConfig::default() };
+        let quote_all_ctx = DeparseCtx { env: &env, catalog: &env, namer: &namer, opts: DeparseOptions::default(), io: &quote_all_cfg };
+        let cur = BoundExpr::new(
+            ExprKind::CurrentOf(vec![BoundExpr::constant(Datum::Text("cur1".into()), TypeId::TEXT)]),
+            TypeId::BOOL,
+        );
+        assert_eq!(deparse_expr(&default_ctx, &cur)?, "CURRENT OF cur1");
+        assert_eq!(deparse_expr(&quote_all_ctx, &cur)?, "CURRENT OF \"cur1\"");
+        Ok(())
+    }
+
+    #[test]
     fn numeric_constants() -> Result<()> {
         with_ctx(&[], |ctx| {
             let cfg = IoConfig::default();

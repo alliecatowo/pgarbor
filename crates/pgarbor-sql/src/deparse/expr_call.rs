@@ -3,7 +3,6 @@
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::cast::CastStep;
 use pgarbor_types::catalog_data::AggKind;
-use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::{oids, registry, Datum, TypeId};
 
 use super::ops::{
@@ -186,7 +185,7 @@ pub(super) fn field_select(ctx: &DeparseCtx, f: &FieldSelect, out: &mut String) 
     let column = table
         .and_then(|oid| ctx.catalog.snapshot().relation(oid))
         .and_then(|r| r.columns.iter().find(|c| c.attnum == f.field));
-    out.push_str(&quote_identifier(column.map_or(&f.field_name, |c| &c.name))?);
+    out.push_str(&ctx.quote_ident(column.map_or(&f.field_name, |c| &c.name))?);
     Ok(())
 }
 

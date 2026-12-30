@@ -62,6 +62,8 @@ pub fn io_config(g: &GucTable) -> Result<IoConfig> {
             "disabled" => CompositeMismatch::Disabled,
             _ => CompositeMismatch::Error,
         },
+        array_nulls: bool_setting(g, "array_nulls")?,
+        quote_all_identifiers: bool_setting(g, "quote_all_identifiers")?,
     })
 }
 
@@ -443,6 +445,19 @@ mod tests {
     fn default_table_gives_default_io_config() {
         let g = GucTable::new(true);
         assert_eq!(io_config(&g).unwrap(), IoConfig::default());
+    }
+
+    #[test]
+    fn array_nulls_and_quote_all_identifiers_wire_into_io_config() {
+        let g = GucTable::new(true);
+        let d = io_config(&g).unwrap();
+        assert!(d.array_nulls);
+        assert!(!d.quote_all_identifiers);
+        g.set("array_nulls", &["off".to_string()], crate::guc::GucScope::Session).unwrap();
+        g.set("quote_all_identifiers", &["on".to_string()], crate::guc::GucScope::Session).unwrap();
+        let cfg = io_config(&g).unwrap();
+        assert!(!cfg.array_nulls);
+        assert!(cfg.quote_all_identifiers);
     }
 
     #[test]

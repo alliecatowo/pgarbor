@@ -193,7 +193,7 @@ impl<'e> Printer<'e> {
                                 )
                             })?;
                     self.buf.push_str(" OF ");
-                    let qn = quote_identifier(name)?;
+                    let qn = self.quote_ident(name)?;
                     self.buf.push_str(&qn);
                     match lc.wait {
                         LockWait::Block => {}
@@ -284,7 +284,7 @@ impl<'e> Printer<'e> {
                 } else {
                     self.buf.push_str(", ");
                 }
-                let qn = quote_identifier(name)?;
+                let qn = self.quote_ident(name)?;
                 self.buf.push_str(&qn);
                 self.buf.push_str(" AS ");
                 let spec = self.window_spec(w, scope)?;
@@ -299,7 +299,7 @@ impl<'e> Printer<'e> {
         let mut out = String::from("(");
         let mut needspace = false;
         if let Some(copied) = &w.copies {
-            out.push_str(&quote_identifier(copied)?);
+            out.push_str(&self.quote_ident(copied)?);
             needspace = true;
         }
         if !w.partition_by.is_empty() && w.copies.is_none() {

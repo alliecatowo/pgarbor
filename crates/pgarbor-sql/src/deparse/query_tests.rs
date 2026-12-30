@@ -325,6 +325,12 @@ fn viewdef_with_clause_layout() -> Result<()> {
         text,
         " WITH q AS (\n         SELECT 1 AS a\n        )\n SELECT a\n   FROM q;"
     );
+    let quoted_cfg = IoConfig { quote_all_identifiers: true, ..IoConfig::default() };
+    let quoted = deparse_viewdef(&env, &q, &["a".to_string()], DeparseOptions::default(), &quoted_cfg)?;
+    assert_eq!(
+        quoted,
+        " WITH \"q\" AS (\n         SELECT 1 AS \"a\"\n        )\n SELECT \"a\"\n   FROM \"q\";"
+    );
     Ok(())
 }
 

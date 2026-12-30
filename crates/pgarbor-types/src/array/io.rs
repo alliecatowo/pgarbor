@@ -191,7 +191,14 @@ enum Tok {
 }
 
 /// `ReadArrayToken`.
-fn read_array_token(b: &[u8], pos: &mut usize, elem: &mut Vec<u8>, delim: u8, orig: &str) -> Result<Tok> {
+fn read_array_token(
+    b: &[u8],
+    pos: &mut usize,
+    elem: &mut Vec<u8>,
+    delim: u8,
+    array_nulls: bool,
+    orig: &str,
+) -> Result<Tok> {
     let end_err = || malformed(orig, "Unexpected end of input.");
     let mut p = *pos;
     elem.clear();
@@ -287,7 +294,7 @@ fn read_array_token(b: &[u8], pos: &mut usize, elem: &mut Vec<u8>, delim: u8, or
                 if c == delim || c == b'}' {
                     elem.truncate(dstlen);
                     *pos = p;
-                    if !has_escapes && elem.eq_ignore_ascii_case(b"NULL") {
+                    if array_nulls && !has_escapes && elem.eq_ignore_ascii_case(b"NULL") {
                         return Ok(Tok::ElemNull);
                     }
                     return Ok(Tok::Elem);
@@ -352,7 +359,7 @@ pub fn input_of(ctx: &IoCtx, element: TypeId, s: &str) -> Result<Datum> {
     let mut ndim_frozen = dimensions_specified;
     let mut expect_delim = false;
     loop {
-        let tok = read_array_token(b, &mut p, &mut elembuf, delim, s)?;
+        let tok = read_array_token(b, &mut p, &mut elembuf, delim, ctx.config.array_nulls, s)?;
         match tok {
             Tok::LevelStart => {
                 if expect_delim {
@@ -754,6 +761,15 @@ mod tests {
             let b = send(ctx, INT4_ARR, &d).unwrap();
             assert_eq!(recv(ctx, INT4_ARR, &b).unwrap(), d);
         });
+    }
+
+    #[test]
+    fn array_nulls_off_reads_literal_null() {
+        let cfg = IoConfig { array_nulls: false, ..IoConfig::default() };
+        let ctx = IoCtx::new(registry::builtin_env(), &cfg);
+        let d = input(&ctx, TEXT_ARR, "{NULL,a,null}").unwrap();
+        assert_eq!(output(&ctx, TEXT_ARR, &d).unwrap(), r#"{"NULL",a,"null"}"#);
+        assert_eq!(rt(TEXT_ARR, "{NULL,a}"), "{NULL,a}");
     }
 
     #[test]
