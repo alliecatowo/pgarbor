@@ -233,17 +233,13 @@ pub fn signature_matches(tuple_sign: &[u16], query_sign: &[u16]) -> bool {
     })
 }
 
-/// PG `blhandler` / `bloptions` / `blvalidate` C symbol dispatch.
+/// PG `blhandler` / `bloptions` C symbol dispatch.
 pub fn call(symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
     match symbol {
         // Requires IndexAmRoutine hook in pgarbor-catalog/pgarbor-exec.
         "blhandler" => Err(PgError::unimplemented(
             LEASE,
             "bloom index access method handler (blhandler): requires IndexAmRoutine hook",
-        )),
-        "blvalidate" => Err(PgError::unimplemented(
-            LEASE,
-            "bloom operator class validator (blvalidate): requires IndexAmRoutine hook",
         )),
         "bloptions" => {
             let mut parsed = Vec::new();
