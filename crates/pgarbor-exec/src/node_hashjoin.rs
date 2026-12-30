@@ -309,8 +309,7 @@ impl SharedHashTable {
         measure: impl FnOnce(&mut Executor, &[Row]) -> Result<Option<HashTableReport>>,
     ) -> Result<Arc<SharedBuilt>> {
         let finalized = {
-            #[cfg_attr(target_family = "wasm", allow(unused_mut))]
-        let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
+            let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
             if state.aborted {
                 ex.check_interrupts()?;
                 return Err(hash_worker_failed());
@@ -343,8 +342,7 @@ impl SharedHashTable {
             };
             let matched = (0..rows.len()).map(|_| AtomicBool::new(false)).collect();
             let built = Arc::new(SharedBuilt { table, rows, matched, report });
-            #[cfg_attr(target_family = "wasm", allow(unused_mut))]
-        let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
+            let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
             if state.aborted {
                 ex.check_interrupts()?;
                 return Err(hash_worker_failed());
@@ -353,21 +351,23 @@ impl SharedHashTable {
             self.cond.notify_all();
             return Ok(built);
         }
-        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
-        let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
         #[cfg(not(target_family = "wasm"))]
-        loop {
-            if state.aborted {
-                ex.check_interrupts()?;
-                return Err(hash_worker_failed());
+        {
+            let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
+            loop {
+                if state.aborted {
+                    ex.check_interrupts()?;
+                    return Err(hash_worker_failed());
+                }
+                if let Some(built) = &state.built {
+                    return Ok(Arc::clone(built));
+                }
+                state = self.cond.wait(state).map_err(|_| hash_worker_failed())?;
             }
-            if let Some(built) = &state.built {
-                return Ok(Arc::clone(built));
-            }
-            state = self.cond.wait(state).map_err(|_| hash_worker_failed())?;
         }
         #[cfg(target_family = "wasm")]
         {
+            let state = self.state.lock().map_err(|_| hash_worker_failed())?;
             if state.aborted {
                 ex.check_interrupts()?;
                 return Err(hash_worker_failed());
@@ -382,7 +382,6 @@ impl SharedHashTable {
     /// Wait until every participant has finished probing; returns `true` for exactly one
     /// participant (the last to arrive), which emits the unmatched inner rows.
     fn finish_probe(&self, ex: &Executor) -> Result<bool> {
-        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
         let mut state = self.state.lock().map_err(|_| hash_worker_failed())?;
         if state.aborted {
             ex.check_interrupts()?;
