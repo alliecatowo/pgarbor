@@ -79,18 +79,9 @@ pub(crate) fn eval_domain_in(ex: &mut Executor, args: &[Datum]) -> Result<Datum>
         let shown = pgarbor_types::names::format_type(&ex.se().env, domain, -1)?;
         return Err(PgError::new(SqlState::DATATYPE_MISMATCH, format!("type {shown} is not a domain")));
     }
-    let mut cur = domain;
-    let mut base_typmod = -1;
-    for _ in 0..MAX_DOMAIN_DEPTH {
-        match ex.se().env.type_info(cur) {
-            Some(t) if t.typtype == b'd' && t.basetype != cur => {
-                if base_typmod == -1 {
-                    base_typmod = t.typmod;
-                }
-                cur = t.basetype;
-            }
-            _ => break,
-        }
+    let (base_oid, base_typmod) = pgarbor_types::registry::base_type_and_typmod(&ex.se().env, domain, -1);
+    if ex.se().env.type_info(base_oid).is_some_and(|t| t.typtype == b'd') {
+        return Err(PgError::internal("domain type chain exceeded maximum depth"));
     }
     match args.first() {
         None | Some(Datum::Null) => {
@@ -98,7 +89,7 @@ pub(crate) fn eval_domain_in(ex: &mut Executor, args: &[Datum]) -> Result<Datum>
             Ok(Datum::Null)
         }
         Some(Datum::Text(s)) => {
-            let val = pgarbor_types::io::input(&ex.se().io_ctx(), TypeId { oid: cur, typmod: base_typmod }, s)?;
+            let val = pgarbor_types::io::input(&ex.se().io_ctx(), TypeId { oid: base_oid, typmod: base_typmod }, s)?;
             check_domain_input(ex, TypeId::of(domain), &val).map_err(PgError::from)?;
             Ok(val)
         }

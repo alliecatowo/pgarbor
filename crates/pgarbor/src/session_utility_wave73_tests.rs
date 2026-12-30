@@ -4,6 +4,9 @@
 
 use super::{scalar_text, Database, Result, SessionOptions};
 
+#[path = "session_utility_wave74_tests.rs"]
+mod wave74_tests;
+
 #[test]
 fn wave73_exclusion_constraint_srf_operator_returns_42809() -> Result<()> {
     let db = Database::in_memory()?;

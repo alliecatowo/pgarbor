@@ -449,7 +449,7 @@ fn put_thesaurus(kv: &mut pgarbor_common::MemKv, env: &CatalogEnv, name: &str, s
 }
 
 #[test]
-fn nested_thesaurus_two_and_three_levels_recurse_without_0a000() -> Result<()> {
+fn nested_thesaurus_returns_pg18_xx000() -> Result<()> {
     let (mut kv, env) = testing::bootstrapped()?;
     let (th1_oid, env) = put_thesaurus(&mut kv, &env, "th_lvl1", "pg_catalog.simple")?;
     let (th2_oid, env) = put_thesaurus(&mut kv, &env, "th_lvl2", "pg_catalog.th_lvl1")?;
@@ -458,20 +458,15 @@ fn nested_thesaurus_two_and_three_levels_recurse_without_0a000() -> Result<()> {
     // Level 1 over simple initializes cleanly.
     assert!(env.ts_dictionary(th1_oid).is_ok());
 
-    // 2-level and 3-level chains recurse through subdictionaries rather than returning 0A000.
-    // `thesaurus_sample.ths` rule 1 references "three", which `th_lvl1` does not recognize,
-    // so PG 18.7 raises F0000 from `compileTheLexeme`.
+    // PG 18.7 dict_thesaurus.c:798-799 raises XX000 ("forbidden call of thesaurus or nested call")
+    // whenever a thesaurus invokes a nested thesaurus as subdictionary (`dstate == NULL`).
     for (label, oid) in [("2-level", th2_oid), ("3-level", th3_oid)] {
         let err = env.ts_dictionary(oid).expect_err(label);
-        assert_eq!(err.sqlstate, SqlState::CONFIG_FILE_ERROR, "{label}: {err:?}");
-        assert_eq!(
-            err.message,
-            "thesaurus sample word \"three\" isn't recognized by subdictionary (rule 1)",
-            "{label}"
-        );
+        assert_eq!(err.sqlstate, SqlState::INTERNAL_ERROR, "{label}: {err:?}");
+        assert_eq!(err.message, "forbidden call of thesaurus or nested call", "{label}");
     }
 
-    // Via CREATE TEXT SEARCH DICTIONARY DDL as well (no 0A000).
+    // Via CREATE TEXT SEARCH DICTIONARY DDL as well.
     let mut txn = CatalogTxn::begin(&mut kv, &env)?;
     let err = txn
         .create_ts_dict(
@@ -483,41 +478,21 @@ fn nested_thesaurus_two_and_three_levels_recurse_without_0a000() -> Result<()> {
             ],
         )
         .expect_err("nested thesaurus DDL");
-    assert_eq!(err.sqlstate, SqlState::CONFIG_FILE_ERROR);
+    assert_eq!(err.sqlstate, SqlState::INTERNAL_ERROR);
+    assert_eq!(err.message, "forbidden call of thesaurus or nested call");
     Ok(())
 }
 
 #[test]
-fn nested_thesaurus_cycles_and_depth_limit_return_54001() -> Result<()> {
+fn nested_thesaurus_cycles_return_pg18_xx000() -> Result<()> {
     let (mut kv, env) = testing::bootstrapped()?;
     let (self_oid, env) = put_thesaurus(&mut kv, &env, "th_self", "pg_catalog.th_self")?;
     let err = env.ts_dictionary(self_oid).expect_err("self-cycle");
-    assert_eq!((err.sqlstate.code(), err.message.as_str()), ("54001", "stack depth limit exceeded"));
+    assert_eq!((err.sqlstate.code(), err.message.as_str()), ("XX000", "forbidden call of thesaurus or nested call"));
 
     let (a_oid, env) = put_thesaurus(&mut kv, &env, "th_a", "pg_catalog.th_b")?;
     let (_, env) = put_thesaurus(&mut kv, &env, "th_b", "pg_catalog.th_a")?;
     let err = env.ts_dictionary(a_oid).expect_err("mutual cycle");
-    assert_eq!((err.sqlstate.code(), err.message.as_str()), ("54001", "stack depth limit exceeded"));
-
-    // 3-level cycle proves recursion traverses all three dictionaries before detecting the cycle.
-    let (c1_oid, env) = put_thesaurus(&mut kv, &env, "th_c1", "pg_catalog.th_c2")?;
-    let (_, env) = put_thesaurus(&mut kv, &env, "th_c2", "pg_catalog.th_c3")?;
-    let (_, env) = put_thesaurus(&mut kv, &env, "th_c3", "pg_catalog.th_c1")?;
-    let err = env.ts_dictionary(c1_oid).expect_err("3-level cycle");
-    assert_eq!((err.sqlstate.code(), err.message.as_str()), ("54001", "stack depth limit exceeded"));
-
-    // Non-cyclic chain deeper than 64 also returns 54001.
-    let mut env = env;
-    let mut last = "pg_catalog.simple".to_owned();
-    let mut head_oid = 0;
-    for i in 0..66 {
-        let name = format!("th_depth_{i}");
-        let (oid, next_env) = put_thesaurus(&mut kv, &env, &name, &last)?;
-        env = next_env;
-        last = format!("pg_catalog.{name}");
-        head_oid = oid;
-    }
-    let err = env.ts_dictionary(head_oid).expect_err("depth limit");
-    assert_eq!((err.sqlstate.code(), err.message.as_str()), ("54001", "stack depth limit exceeded"));
+    assert_eq!((err.sqlstate.code(), err.message.as_str()), ("XX000", "forbidden call of thesaurus or nested call"));
     Ok(())
 }

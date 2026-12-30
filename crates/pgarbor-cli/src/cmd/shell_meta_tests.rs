@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(test)]
 mod tests {
     use super::{include_path, interpolate, parse_bool, pattern_to_regex, unknown_command_message};
     use crate::meta::{all_names, help_lines};

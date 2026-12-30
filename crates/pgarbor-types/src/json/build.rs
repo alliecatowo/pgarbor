@@ -152,39 +152,39 @@ fn variant_type(d: &Datum) -> TypeId {
     }
 }
 
-pub(super) fn arg(args: &[Datum], i: usize) -> Result<&Datum> {
+fn arg(args: &[Datum], i: usize) -> Result<&Datum> {
     args.get(i).ok_or_else(|| PgError::internal("function called with too few arguments"))
 }
 
-pub(super) fn jsonb_arg(d: &Datum) -> Result<&Jsonb> {
+fn jsonb_arg(d: &Datum) -> Result<&Jsonb> {
     d.as_jsonb().ok_or_else(|| type_mismatch("jsonb", d))
 }
 
-pub(super) fn array_arg(d: &Datum) -> Result<&Array> {
+fn array_arg(d: &Datum) -> Result<&Array> {
     d.as_array().ok_or_else(|| type_mismatch("array", d))
 }
 
-pub(super) fn text_of(d: &Datum) -> Result<&str> {
+fn text_of(d: &Datum) -> Result<&str> {
     d.as_str().ok_or_else(|| type_mismatch("text", d))
 }
 
-pub(super) fn bool_of(d: &Datum) -> Result<bool> {
+fn bool_of(d: &Datum) -> Result<bool> {
     d.as_bool().ok_or_else(|| type_mismatch("bool", d))
 }
 
 /// A text[] element: NULL → None, text → Some.
-pub(super) fn text_item(d: &Datum) -> Result<Option<&str>> {
+fn text_item(d: &Datum) -> Result<Option<&str>> {
     match d {
         Datum::Null => Ok(None),
         other => other.as_str().map(Some).ok_or_else(|| type_mismatch("text", other)),
     }
 }
 
-pub(super) fn wrong_subscripts() -> PgError {
+fn wrong_subscripts() -> PgError {
     PgError::new(SqlState::ARRAY_SUBSCRIPT_ERROR, "wrong number of array subscripts")
 }
 
-pub(super) fn null_key_error() -> PgError {
+fn null_key_error() -> PgError {
     PgError::new(SqlState::NULL_VALUE_NOT_ALLOWED, "null value not allowed for object key")
 }
 
@@ -371,7 +371,7 @@ fn record_members<'d>(ctx: &FuncCtx, ty: TypeId, vals: &'d crate::datum::Record)
     }
 }
 
-pub(super) fn write_json(out: &mut String, d: &Datum, ty: TypeId, ctx: &FuncCtx, pretty: bool) -> Result<()> {
+fn write_json(out: &mut String, d: &Datum, ty: TypeId, ctx: &FuncCtx, pretty: bool) -> Result<()> {
     match d {
         Datum::Null => out.push_str("null"),
         Datum::Json(s) => out.push_str(s),
@@ -469,7 +469,7 @@ fn write_dim(out: &mut String, a: &Array, elem: TypeId, dim: usize, idx: &mut us
 // jsonb value conversion (PG datum_to_jsonb_internal)
 // ---------------------------------------------------------------------------------------------
 
-pub(super) fn to_jsonb_value(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<Jsonb> {
+fn to_jsonb_value(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<Jsonb> {
     Ok(match d {
         Datum::Null => Jsonb::Null,
         Datum::Json(s) => parse::parse_jsonb_in(ctx.env.database_text().encoding, ctx.io.max_stack_depth_kb, s)?,
@@ -558,7 +558,7 @@ fn is_non_scalar_key_type(env: &dyn TypeEnv, ty: TypeId) -> bool {
 }
 
 /// Object key text (PG key handling: scalars only; booleans and datetimes as plain text).
-pub(super) fn key_text(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<String> {
+fn key_text(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<String> {
     if !matches!(d, Datum::Null) && is_non_scalar_key_type(ctx.env, ty) {
         return Err(PgError::new(
             SqlState::INVALID_PARAMETER_VALUE,
@@ -578,7 +578,7 @@ pub(super) fn key_text(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<String> {
     }
 }
 
-pub(super) fn check_even(n: usize, func: &str) -> Result<()> {
+fn check_even(n: usize, func: &str) -> Result<()> {
     if !n.is_multiple_of(2) {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "argument list must have even number of elements")
             .with_hint(format!("The arguments of {func} must consist of alternating keys and values.")));
