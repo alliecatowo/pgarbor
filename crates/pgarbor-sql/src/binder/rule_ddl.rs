@@ -139,6 +139,26 @@ pub fn bind_qual(ctx: &BindContext, rel: &Relation, event: Option<RuleEvent>, te
     Ok(BoundPart { bound: bound?, rows: scope.range_table, notices: b.notices })
 }
 
+/// PG 18.7 `gram.y:11011-11017` (`RuleActionStmt`): only SELECT, INSERT, UPDATE, DELETE, and NOTIFY
+/// are grammatically valid rule actions; anything else raises 42601 at the first token.
+fn invalid_rule_action(text: &str, src: &crate::source::SourceMap) -> PgError {
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    if let Ok(toks) = Tokenizer::new(&sqlparser::dialect::PostgreSqlDialect {}, text).tokenize_with_location() {
+        let Some(tok) = toks.into_iter().find(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF)) else {
+            return crate::diag::syntax_error_eof(src.end_pos());
+        };
+        let near = match (src.byte_offset(tok.span.start), src.byte_offset(tok.span.end)) {
+            (Some(s), Some(e)) => src.slice(s, e).to_string(),
+            _ => tok.token.to_string(),
+        };
+        return crate::diag::syntax_error_near(&near, src.char_pos(tok.span.start));
+    }
+    let trimmed = text.trim_start();
+    let Some(tok) = trimmed.split_whitespace().next() else { return crate::diag::syntax_error_eof(src.end_pos()) };
+    let pos = u32::try_from(text[..text.len() - trimmed.len()].chars().count().saturating_add(1)).ok();
+    crate::diag::syntax_error_near(tok, pos)
+}
+
 /// Bind the padded text of one action of a rule on `rel`: its references to OLD and NEW point one level
 /// above the statement. `storing`: the action is bound to be stored as text, so it keeps naming the views it
 /// names; their own rules, quals and check options apply when it runs.
@@ -150,8 +170,12 @@ pub(super) fn bind_action(ctx: &BindContext, rel: &Relation, text: &str, storing
     b.check_as = Some(rel.owner);
     b.storing_definition = storing;
     let ast = match &raw.parsed {
-        Parsed::Ast(ast) => ast,
-        Parsed::Extra(_) => return Err(PgError::unimplemented("SQL-28", "this rule action")),
+        Parsed::Ast(ast)
+            if matches!(
+                ast.as_ref(),
+                Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) | Statement::NOTIFY { .. }
+            ) => ast,
+        Parsed::Ast(_) | Parsed::Extra(_) => return Err(invalid_rule_action(text, &raw.source)),
     };
     let mut rows = Vec::new();
     let bound = bind_levels(&mut b, |b| {
@@ -170,7 +194,7 @@ pub(super) fn bind_action(ctx: &BindContext, rel: &Relation, text: &str, storing
         | BoundStatement::Update(_)
         | BoundStatement::Delete(_)
         | BoundStatement::Notify { .. } => {}
-        _ => return Err(PgError::unimplemented("SQL-28", "this rule action")),
+        _ => return Err(invalid_rule_action(text, &raw.source)),
     }
     // PG transformSetOperationTree: a member of a set operation cannot refer to OLD or NEW, which
     // belong to the action's own query level.
@@ -642,3 +666,7 @@ fn bind_select_rule(
     stored.depends_on = depends_on;
     Ok(BoundStatement::Rule(Box::new(RuleStmt::ReplaceViewQuery { view: rel.oid, query: stored, or_replace })))
 }
+
+#[cfg(test)]
+#[path = "rule_ddl_tests.rs"]
+mod tests;
