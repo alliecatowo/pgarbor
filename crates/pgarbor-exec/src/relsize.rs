@@ -5,9 +5,9 @@
 //! (`pgarbor_types::physical`), with the space of dead rows and the pages VACUUM emptied
 //! ([`crate::heap_space`]). The free-space and visibility maps are not counted.
 //!
-//! Every call reads the relation. The indexes of the system catalogs are not stored: asking for the size
-//! of one, or for a size of a catalog that counts them, is 0A000. `pg_database_size` leaves them out, as
-//! it does the catalogs that are not materialized.
+//! Every call reads the relation. System catalog indexes are not stored separately, so their page
+//! counts are estimated from the catalog's produced rows with [`btree_pages`]. `pg_database_size`
+//! leaves out the catalogs that are not materialized.
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Bound;
@@ -23,7 +23,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::{self, KeyColumn};
 use pgarbor_types::physical::{
-    btree_dedup_pages, needs_toast_table, stored_row, tuple_size, value_size, HeapLayout, StoredColumn, PAGE_SIZE,
+    btree_dedup_pages, btree_pages, needs_toast_table, stored_row, tuple_size, value_size, HeapLayout, StoredColumn, PAGE_SIZE,
 };
 use pgarbor_types::{oids, Datum, TypeId};
 
@@ -107,12 +107,6 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
                 "pg_relation_size" | "pg_table_size" => Indexes::None,
                 _ => Indexes::All,
             };
-            // Every table of pg_catalog has an index, and none of those are stored to be measured.
-            if matches!(indexes, Indexes::All)
-                && builtin::system_rel(oid).is_some_and(|r| r.namespace == builtin::PG_CATALOG_NAMESPACE)
-            {
-                return Err(PgError::unimplemented("CAT-49", "size of a system catalog index"));
-            }
             let t = table_pages(ex, oid, indexes)?;
             match name {
                 "pg_relation_size" => t.heap,
@@ -181,7 +175,11 @@ fn bytes(pages: u64) -> Datum {
 
 fn index_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
     let Some((table, valid)) = ex.cx.se.env.snapshot().index(oid).map(|i| (i.table, i.valid)) else {
-        return Err(PgError::unimplemented("CAT-49", "size of a system catalog index"));
+        let Some(sys_idx) = pgarbor_catalog::system_objects::index(oid) else {
+            return Ok(0);
+        };
+        let pages = catalog_pages(ex, sys_idx.table, Indexes::One(oid))?;
+        return Ok(pages.indexes.iter().find_map(|(i, p)| (*i == oid).then_some(*p)).unwrap_or(0));
     };
     if !valid {
         // What the last build recorded; one that failed left an empty file.
@@ -236,7 +234,7 @@ pub(crate) fn heap_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
 
 fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
     if builtin::system_rel(oid).is_some() {
-        return catalog_pages(ex, oid);
+        return catalog_pages(ex, oid, indexes);
     }
     let td = tabledesc::build_table_desc(ex.se(), oid)?;
     let columns = stored_columns(&td);
@@ -501,7 +499,7 @@ pub(crate) fn produced_rows(ex: &mut Executor, oid: Oid) -> Result<Vec<vrel::Row
 }
 
 /// A system catalog, whose rows are produced on demand. One that PGArbor has no rows for is empty.
-fn catalog_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
+fn catalog_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
     let Some(rel) = builtin::system_rel(oid).filter(|_| vrel::lookup(oid).is_some()) else {
         return Ok(Pages::default());
     };
@@ -512,7 +510,30 @@ fn catalog_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
     for row in &rows {
         layout.place(tuple_size(env, &types, row)?);
     }
-    Ok(Pages { heap: layout.pages(), ..Pages::default() })
+    let mut idx_pages = Vec::new();
+    if !matches!(indexes, Indexes::None) {
+        let entries = rows.len() as u64;
+        for idx in pgarbor_catalog::system_objects::indexes().iter().filter(|i| i.table == oid) {
+            if matches!(indexes, Indexes::One(target) if target != idx.oid) {
+                continue;
+            }
+            let mut total_bytes = 0u64;
+            for row in &rows {
+                for key in &idx.keys {
+                    if let Some(attnum) = key.column
+                        && let Ok(col) = usize::try_from(attnum - 1)
+                        && let Some(val) = row.get(col)
+                        && !val.is_null()
+                    {
+                        total_bytes += value_size(env, key.type_id.oid, val)? as u64;
+                    }
+                }
+            }
+            let avg = usize::try_from(total_bytes / entries.max(1)).unwrap_or(usize::MAX);
+            idx_pages.push((idx.oid, btree_pages(entries, avg)));
+        }
+    }
+    Ok(Pages { heap: layout.pages(), indexes: idx_pages, ..Pages::default() })
 }
 
 /// `pg_tablespace_size(name | oid)`: `pg_global` holds the shared catalogs, any other tablespace the relations that

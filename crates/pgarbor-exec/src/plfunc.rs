@@ -309,7 +309,7 @@ fn act_as(cx: &mut ExecContext, user: Oid) -> Result<()> {
     Ok(())
 }
 
-fn with_proconfig<T>(
+pub(crate) fn with_proconfig<T>(
     cx: &mut ExecContext,
     f: &Function,
     body: impl FnOnce(&mut ExecContext) -> Result<T>,
