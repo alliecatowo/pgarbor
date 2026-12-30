@@ -318,7 +318,8 @@ impl<'a> CatalogTxn<'a> {
                     | ExtObject::TypeAcl(_)
                     | ExtObject::DefaultAcl(_)
                     | ExtObject::RoleSetting(_)
-                    | ExtObject::DependEdits(_) => return false,
+                    | ExtObject::DependEdits(_)
+                    | ExtObject::BuiltinOperatorLink(_) => return false,
                 };
                 old_roles.contains(&owner)
             })

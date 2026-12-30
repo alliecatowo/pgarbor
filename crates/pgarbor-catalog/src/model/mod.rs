@@ -33,7 +33,7 @@ pub use common::{
     ACL_ALL_RIGHTS_STR,
 };
 pub use ext::{
-    BuiltinNamed,
+    BuiltinNamed, BuiltinOperatorLink,
     AccessMethod, AggregateDef, AmOpEntry, AmProcEntry, BuiltinObjectAcl, BuiltinRelationAcl, DependEdits, DependRow, SharedDependRow, BuiltinRoutineAcl, BuiltinSchemaAcl, CastDef, Collation, Conversion, ExtObject, Extension, Language, OpClass,
     OpFamily,
     ForeignDataWrapper, ForeignServer, GenericOptions, Operator, Transform, TypeAcl, UserMapping,

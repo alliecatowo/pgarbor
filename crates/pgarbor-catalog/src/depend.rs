@@ -362,7 +362,7 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             // The mapping of PUBLIC (user 0) belongs to no role.
             ExtObject::UserMapping(m) if m.user == 0 => continue,
             ExtObject::UserMapping(m) => (ObjClass::UserMapping, m.oid, m.user, None),
-            ExtObject::DroppedBuiltin(_) | ExtObject::DependEdits(_) => continue,
+            ExtObject::DroppedBuiltin(_) | ExtObject::DependEdits(_) | ExtObject::BuiltinOperatorLink(_) => continue,
             // Still the bootstrap superuser's unless ALTER OWNER changed it.
             ExtObject::BuiltinNamed(b) if b.owner == crate::builtin::BOOTSTRAP_SUPERUSER => continue,
             ExtObject::BuiltinNamed(b) => {

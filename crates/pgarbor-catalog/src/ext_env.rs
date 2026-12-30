@@ -1,5 +1,6 @@
 //! `CatalogEnv` lookups for extensibility objects, extracted from `ext`.
 use super::*;
+use crate::CatalogSnapshot;
 use crate::stored_names::{ambiguous, NameUse};
 use pgarbor_types::catalog_data::{CastContext, CastMethod};
 use pgarbor_types::names::display_name;
@@ -20,10 +21,24 @@ impl CatalogEnv {
         })
     }
 
+    /// Apply any persisted commutator/negator back-links onto a built-in operator.
+    fn builtin_oper_info(snap: &CatalogSnapshot, o: &catalog_data::BuiltinOperator) -> OperInfo {
+        let mut info = OperInfo::from_builtin(o);
+        if let Some(link) = snap.builtin_operator_link(o.oid) {
+            if link.commutator != 0 {
+                info.commutator = link.commutator;
+            }
+            if link.negator != 0 {
+                info.negator = link.negator;
+            }
+        }
+        info
+    }
+
     /// Operator by OID (builtin or user).
     pub fn operator_info(&self, oid: Oid) -> Option<OperInfo> {
         if let Some(o) = catalog_data::builtin_operator(oid) {
-            return Some(OperInfo::from_builtin(o));
+            return Some(Self::builtin_oper_info(self.snapshot(), o));
         }
         self.snapshot().user_operator(oid).map(OperInfo::from_user)
     }
@@ -32,7 +47,8 @@ impl CatalogEnv {
     fn operators_in_ns(&self, ns: Oid, name: &str) -> Vec<OperInfo> {
         let mut out = Vec::new();
         if ns == builtin::PG_CATALOG_NAMESPACE {
-            out.extend(catalog_data::operators_named(name).map(OperInfo::from_builtin));
+            let snap = self.snapshot();
+            out.extend(catalog_data::operators_named(name).map(|o| Self::builtin_oper_info(snap, o)));
         }
         out.extend(self.snapshot().user_operators().filter(|o| o.namespace == ns && o.name == name).map(OperInfo::from_user));
         out
