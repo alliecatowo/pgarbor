@@ -457,6 +457,16 @@ impl SortOp {
         self.spilled = None;
         self.spill_disk = SpillDiskUsage::from_context(ex.cx);
         let allowed_mem = work_mem(ex.cx).max(64 << 10);
+        let trace_sort = ex.cx.se.guc.get("trace_sort").as_deref() == Some("on");
+        let trace_t0 = trace_sort.then(pgarbor_common::time::Instant::now);
+        if trace_sort {
+            ex.cx.se.services.server_log(&format!(
+                "LOG:  begin tuple sort: nkeys = {}, workMem = {}, randomAccess = {}",
+                self.keys.len(),
+                allowed_mem / 1024,
+                if self.rewinds || self.scrollable { 't' } else { 'f' },
+            ));
+        }
         let mut space = self
             .measured
             .as_ref()
@@ -486,8 +496,15 @@ impl SortOp {
                     if !all.is_empty() {
                         self.spill_run(ex, &mut all, &mut buf_bytes, &mut runs)?;
                     }
+                    let run_count = runs.len();
                     let spilled = self.merge_all_runs(ex, runs, allowed_mem)?;
                     self.spill_disk.flush_logs(ex.cx.se.services);
+                    if trace_sort {
+                        ex.cx.se.services.server_log(&format!(
+                            "LOG:  switching to external sort with {run_count} runs: {}kB",
+                            self.spill_disk.peak_block_kilobytes(),
+                        ));
+                    }
                     self.spilled = Some(spilled);
                 }
             }
@@ -521,6 +538,27 @@ impl SortOp {
         } else {
             simulated
         };
+        if let Some(t0) = trace_t0 {
+            let (method, space_kind, kb) = match self.report {
+                Some(r) => (sort_method_name(r.method), if r.space.disk { "Disk" } else { "Memory" }, r.space.kilobytes),
+                None if self.spill_disk.used_disk() => {
+                    let m = match &self.spilled {
+                        Some(SpilledSort::SingleRun { .. }) => "external sort",
+                        _ => "external merge",
+                    };
+                    (m, "Disk", self.spill_disk.peak_block_kilobytes())
+                }
+                None => {
+                    let m = if limit.is_some() { "top-N heapsort" } else { "quicksort" };
+                    let bytes = rows.iter().fold(0usize, |acc, r| acc.saturating_add(estimate_row_bytes(r)));
+                    (m, "Memory", (bytes / 1024) as u64)
+                }
+            };
+            ex.cx.se.services.server_log(&format!(
+                "LOG:  {method} sort ended, {space_kind}: {kb}kB, elapsed {:.6}s",
+                t0.elapsed().as_secs_f64(),
+            ));
+        }
         self.rows = rows;
         self.walk = Walk::default();
         self.filled = true;
@@ -541,6 +579,16 @@ impl SortOp {
     }
 }
 
+fn sort_method_name(method: SortMethod) -> &'static str {
+    match method {
+        SortMethod::InProgress => "still in progress",
+        SortMethod::TopN => "top-N heapsort",
+        SortMethod::Quicksort => "quicksort",
+        SortMethod::ExternalSort => "external sort",
+        SortMethod::ExternalMerge => "external merge",
+    }
+}
+
 #[path = "node_sort_limit.rs"]
 mod node_sort_limit;
 pub use node_sort_limit::{build_limit, build_sort};
@@ -550,3 +598,136 @@ use node_sort_limit::{LimitOp, Over};
 #[cfg(test)]
 #[path = "node_sort_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod trace_sort_tests {
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    use pgarbor_catalog::session::SettingRow;
+    use pgarbor_plan::plan::SortKeySpec;
+    use pgarbor_types::context::IoConfig;
+
+    use super::*;
+    use crate::context::{EngineServices, ExecContext, GucAccess, NoGuc, SessionEnv};
+    use crate::memtxn::MemTxn;
+    use crate::runtime::Runtime;
+
+    struct TraceGuc(&'static [(&'static str, &'static str)]);
+
+    impl GucAccess for TraceGuc {
+        fn get(&self, name: &str) -> Option<String> {
+            self.0.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| (*v).to_string())
+        }
+        fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String> {
+            NoGuc.set(name, value, is_local)
+        }
+        fn check_setting(&self, name: &str, value: &str) -> Result<()> {
+            NoGuc.check_setting(name, value)
+        }
+        fn check_reset(&self, name: &str) -> Result<()> {
+            NoGuc.check_reset(name)
+        }
+        fn check_parameter_name(&self, name: &str) -> Result<()> {
+            NoGuc.check_parameter_name(name)
+        }
+        fn settings(&self) -> Result<Vec<SettingRow>> {
+            NoGuc.settings()
+        }
+    }
+
+    struct LogCapture(Rc<RefCell<Vec<String>>>);
+
+    impl EngineServices for LogCapture {
+        fn server_log(&self, message: &str) {
+            self.0.borrow_mut().push(message.to_string());
+        }
+    }
+
+    struct VecInput(VecDeque<Row>);
+
+    impl RowSource for VecInput {
+        fn next(&mut self, _ex: &mut Executor) -> Result<Option<Row>> {
+            Ok(self.0.pop_front())
+        }
+        fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run_sort_with_guc(guc_pairs: &'static [(&'static str, &'static str)], input: Vec<Row>, limit: Option<usize>) -> Vec<String> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
+        let guc = TraceGuc(guc_pairs);
+        let logs = Rc::new(RefCell::new(Vec::new()));
+        let services = LogCapture(Rc::clone(&logs));
+        let rng = Cell::new(1u128);
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut txn = MemTxn::new();
+        let mut cx = ExecContext::new(&mut txn, se);
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut cx);
+        let key_spec = SortKeySpec {
+            expr: BoundExpr::input_ref(0, TypeId::INT8),
+            descending: false,
+            nulls_first: false,
+            collation: 0,
+            using_op: None,
+        };
+        let mut op = SortOp {
+            locks: Vec::new(),
+            current: None,
+            input: Box::new(VecInput(VecDeque::from(input))),
+            keys: vec![SortKeyRt::from_spec(&key_spec)],
+            limit,
+            rows: Vec::new(),
+            spilled: None,
+            spill_disk: SpillDiskUsage::new(),
+            rewinds: false,
+            scrollable: false,
+            walk: Walk::default(),
+            filled: false,
+            filled_epoch: 0,
+            filled_no_params: true,
+            cur_no_params: true,
+            ticks: 0,
+            measured: None,
+            report: None,
+        };
+        while op.next(&mut ex).unwrap().is_some() {}
+        logs.borrow().clone()
+    }
+
+    #[test]
+    fn trace_sort_silent_when_off() {
+        let rows = vec![vec![Datum::Int8(3)], vec![Datum::Int8(1)], vec![Datum::Int8(2)]];
+        assert!(run_sort_with_guc(&[], rows.clone(), None).is_empty());
+        assert!(run_sort_with_guc(&[("trace_sort", "off")], rows, None).is_empty());
+    }
+
+    #[test]
+    fn trace_sort_logs_in_memory_and_top_n() {
+        let rows = vec![vec![Datum::Int8(3)], vec![Datum::Int8(1)], vec![Datum::Int8(2)]];
+        let logs = run_sort_with_guc(&[("trace_sort", "on")], rows.clone(), None);
+        assert_eq!(logs.len(), 2);
+        assert!(logs[0].starts_with("LOG:  begin tuple sort: nkeys = 1, workMem = "));
+        assert!(logs[0].ends_with(", randomAccess = f"));
+        assert!(logs[1].starts_with("LOG:  quicksort sort ended, Memory: "));
+
+        let top_logs = run_sort_with_guc(&[("trace_sort", "on")], rows, Some(2));
+        assert_eq!(top_logs.len(), 2);
+        assert!(top_logs[1].starts_with("LOG:  top-N heapsort sort ended, Memory: "));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn trace_sort_logs_external_sort_runs() {
+        let rows: Vec<Row> = (1..=2500i64)
+            .map(|i| vec![Datum::Int8((i * 7919) % 2500), Datum::Text("zzzzzzzzzzzzzzzzzzzz".to_string())])
+            .collect();
+        let logs = run_sort_with_guc(&[("trace_sort", "on"), ("work_mem", "64kB")], rows, None);
+        assert!(logs.iter().any(|l| l.starts_with("LOG:  begin tuple sort: nkeys = 1, workMem = 64, randomAccess = f")));
+        assert!(logs.iter().any(|l| l.starts_with("LOG:  switching to external sort with ")));
+        assert!(logs.iter().any(|l| l.starts_with("LOG:  external merge sort ended, Disk: ")));
+    }
+}

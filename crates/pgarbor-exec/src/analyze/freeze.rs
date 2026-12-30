@@ -26,7 +26,7 @@ pub(super) struct Frozen {
 }
 
 /// PG 18.7 vacuum cutoff settings (`vacuum_get_cutoffs`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct VacuumCutoffs {
     pub freeze_min_age: u64,
     pub freeze_table_age: u64,
@@ -34,6 +34,7 @@ pub(super) struct VacuumCutoffs {
     pub multixact_freeze_min_age: u64,
     pub multixact_freeze_table_age: u64,
     pub multixact_failsafe_age: u64,
+    pub max_eager_freeze_failure_rate: f64,
 }
 
 /// Compute PG 18.7 vacuum cutoffs from session GUCs, capped against the autovacuum max ages.
@@ -57,6 +58,11 @@ fn compute_cutoffs(guc: &dyn GucAccess, force_freeze: bool) -> VacuumCutoffs {
         .unwrap_or(150_000_000)
         .min(av_mx_freeze_max.saturating_mul(95) / 100);
     let multixact_failsafe_age = guc_u64("vacuum_multixact_failsafe_age").unwrap_or(1_600_000_000);
+    let max_eager_freeze_failure_rate = guc
+        .get("vacuum_max_eager_freeze_failure_rate")
+        .and_then(|t| t.trim().parse::<f64>().ok())
+        .filter(|r| r.is_finite())
+        .map_or(0.03, |r| r.clamp(0.0, 1.0));
     VacuumCutoffs {
         freeze_min_age,
         freeze_table_age,
@@ -64,6 +70,24 @@ fn compute_cutoffs(guc: &dyn GucAccess, force_freeze: bool) -> VacuumCutoffs {
         multixact_freeze_min_age,
         multixact_freeze_table_age,
         multixact_failsafe_age,
+        max_eager_freeze_failure_rate,
+    }
+}
+
+/// PG 18.7 cap on all-visible pages that VACUUM may eagerly scan and fail to freeze.
+pub(super) fn eager_freeze_failure_cap(rate: f64, rel_pages: u64) -> u64 {
+    if !rate.is_finite() || rate <= 0.0 {
+        return 0;
+    }
+    let prod = ((rel_pages as f64) * rate.clamp(0.0, 1.0)).floor();
+    if !prod.is_finite() {
+        if prod.is_sign_positive() { u64::MAX } else { 0 }
+    } else if prod <= 0.0 {
+        0
+    } else if prod >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        prod as u64
     }
 }
 
@@ -93,6 +117,8 @@ pub(super) fn table(cx: &mut ExecContext, v: &BoundVacuum, td: &TableDesc) -> Re
         cutoffs.multixact_freeze_min_age,
         cutoffs.multixact_freeze_table_age,
         cutoffs.multixact_failsafe_age,
+        cutoffs.max_eager_freeze_failure_rate,
+        eager_freeze_failure_cap(cutoffs.max_eager_freeze_failure_rate, 0),
     );
     let rel_age = next_xid.saturating_sub(before);
     let limit = next_xid
@@ -198,6 +224,7 @@ mod tests {
                 multixact_freeze_min_age: 5_000_000,
                 multixact_freeze_table_age: 150_000_000,
                 multixact_failsafe_age: 1_600_000_000,
+                max_eager_freeze_failure_rate: 0.03,
             }
         );
         let forced = compute_cutoffs(&NoGuc, true);
@@ -269,5 +296,29 @@ mod tests {
         ]);
         let cd = compute_cutoffs(&disabled, false);
         assert_eq!(effective_freeze_min_age(cd, u64::MAX), 50_000_000);
+    }
+
+    #[test]
+    fn eager_freeze_failure_rate_and_cap() {
+        assert_eq!(compute_cutoffs(&NoGuc, false).max_eager_freeze_failure_rate, 0.03);
+        let low = TestGuc(&[("vacuum_max_eager_freeze_failure_rate", "-0.5")]);
+        assert_eq!(compute_cutoffs(&low, false).max_eager_freeze_failure_rate, 0.0);
+        let high = TestGuc(&[("vacuum_max_eager_freeze_failure_rate", "2.5")]);
+        assert_eq!(compute_cutoffs(&high, false).max_eager_freeze_failure_rate, 1.0);
+        let nan = TestGuc(&[("vacuum_max_eager_freeze_failure_rate", "NaN")]);
+        assert_eq!(compute_cutoffs(&nan, false).max_eager_freeze_failure_rate, 0.03);
+        let inf = TestGuc(&[("vacuum_max_eager_freeze_failure_rate", "inf")]);
+        assert_eq!(compute_cutoffs(&inf, false).max_eager_freeze_failure_rate, 0.03);
+
+        assert_eq!(eager_freeze_failure_cap(0.0, 1_000), 0);
+        assert_eq!(eager_freeze_failure_cap(0.03, 1_000), 30);
+        assert_eq!(eager_freeze_failure_cap(0.03, 99), 2);
+        assert_eq!(eager_freeze_failure_cap(1.0, 1_000), 1_000);
+        assert_eq!(eager_freeze_failure_cap(f64::NAN, 1_000), 0);
+        assert_eq!(eager_freeze_failure_cap(f64::INFINITY, 1_000), 0);
+        assert_eq!(eager_freeze_failure_cap(-0.1, 1_000), 0);
+        assert_eq!(eager_freeze_failure_cap(1.0, u64::MAX), u64::MAX);
+        assert_eq!(eager_freeze_failure_cap(2.0, u64::MAX), u64::MAX);
+        assert_eq!(eager_freeze_failure_cap(0.5, u64::MAX), 9_223_372_036_854_775_808);
     }
 }

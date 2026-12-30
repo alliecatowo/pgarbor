@@ -1,6 +1,7 @@
 //! `VACUUM` and `ANALYZE` (PG `vacuum.c`, `analyze.c`): choose the relations, sample their rows and
 //! record the statistics in the catalog.
 mod column;
+mod cost_delay;
 mod extended;
 mod foreign;
 mod freeze;
