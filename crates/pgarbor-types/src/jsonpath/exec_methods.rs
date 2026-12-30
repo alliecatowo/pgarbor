@@ -8,6 +8,13 @@ use crate::numeric::{arith, funcs as nfuncs, io as nio, Numeric};
 use pgarbor_common::{PgError, SqlState};
 use std::borrow::Cow;
 
+#[derive(Clone, Copy)]
+struct AnyRange {
+    first: u32,
+    last: u32,
+    level: u32,
+}
+
 impl<'v, 'a> Walker<'v, 'a> {
     /// Apply `steps` to `item`, depth first. `cur` is the enclosing filter item (`@`).
     pub(super) fn walk(&mut self, steps: &[Step], item: Item<'a>, cur: &Item<'a>, out: &mut Vec<Item<'a>>, depth: u32) -> Exec<()> {
@@ -64,7 +71,7 @@ impl<'v, 'a> Walker<'v, 'a> {
             Step::Any(first, last) => {
                 let saved = self.ignore_structural;
                 self.ignore_structural = true;
-                let r = self.any(*first, *last, 0, rest, item, cur, out, depth);
+                let r = self.any(AnyRange { first: *first, last: *last, level: 0 }, rest, item, cur, out, depth);
                 self.ignore_structural = saved;
                 r?;
             }
@@ -82,8 +89,8 @@ impl<'v, 'a> Walker<'v, 'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn any(&mut self, first: u32, last: u32, level: u32, rest: &[Step], item: Item<'a>, cur: &Item<'a>, out: &mut Vec<Item<'a>>, depth: u32) -> Exec<()> {
+    fn any(&mut self, range: AnyRange, rest: &[Step], item: Item<'a>, cur: &Item<'a>, out: &mut Vec<Item<'a>>, depth: u32) -> Exec<()> {
+        let AnyRange { first, last, level } = range;
         let container = matches!(item.json(), Some(Jsonb::Array(_) | Jsonb::Object(_)));
         // `**{last}` selects the scalars at the bottom of every branch.
         let selected = if first == u32::MAX { !container && level > 0 } else { level >= first && level <= last };
@@ -100,7 +107,7 @@ impl<'v, 'a> Walker<'v, 'a> {
                 return Err(PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded").into());
             }
             for child in item.children() {
-                self.any(first, last, level + 1, rest, child, cur, out, depth + 1)?;
+                self.any(AnyRange { level: level + 1, ..range }, rest, child, cur, out, depth + 1)?;
             }
         }
         Ok(())

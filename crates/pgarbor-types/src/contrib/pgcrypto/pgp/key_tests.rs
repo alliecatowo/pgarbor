@@ -115,7 +115,15 @@ fn rsa_and_elgamal_roundtrip_and_deterministic_blinding() {
     let c2 = (&msg * y.modpow(&k, &p)) % &p;
     let s = BigUint::from(7777777u64);
     let b = BigUint::from(9999991u64);
-    let eg_blinded = elgamal_decrypt_blinded(&c1, &c2, &p, &g, &y, &x, &s, &b).ok().unwrap();
+    let eg_blinded = elgamal_decrypt_blinded(
+        &c1,
+        &c2,
+        &ElGamalKey { p: &p, g: &g, y: &y, x: &x },
+        &s,
+        &b,
+    )
+    .ok()
+    .unwrap();
     let eg_recovered = BigUint::new(eg_blinded.0.iter().flat_map(|&w| [w as u32, (w >> 32) as u32]).collect());
     assert_eq!(eg_recovered, msg);
 }
@@ -202,11 +210,13 @@ fn zeroize_helpers_clear_secret_buffers() {
     let mut bytes = [0xAAu8; 32];
     zeroize_u8(&mut bytes);
     for b in &bytes {
+        // SAFETY: `b` is a valid, aligned, dereferenceable reference into the initialized stack array `bytes`.
         assert_eq!(unsafe { std::ptr::read_volatile(b) }, 0);
     }
     let mut limbs = [0xDEAD_BEEF_CAFE_BABEu64; 8];
     zeroize_u64(&mut limbs);
     for w in &limbs {
+        // SAFETY: `w` is a valid, aligned, dereferenceable reference into the initialized stack array `limbs`.
         assert_eq!(unsafe { std::ptr::read_volatile(w) }, 0);
     }
 }

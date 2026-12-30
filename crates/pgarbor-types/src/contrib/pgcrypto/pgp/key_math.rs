@@ -313,20 +313,25 @@ pub(super) fn rsa_decrypt_blinded(
     Ok(out)
 }
 
+/// ElGamal key parameters (`p`, `g`, `y`, secret `x`) for blinded decryption.
+pub(super) struct ElGamalKey<'a> {
+    pub(super) p: &'a BigUint,
+    pub(super) g: &'a BigUint,
+    pub(super) y: &'a BigUint,
+    pub(super) x: &'a BigUint,
+}
+
 /// Blinded ElGamal decryption and modular inversion in Montgomery space:
 /// blinds `c1` with `g^s`, computes `shared_b = (c1 * g^s)^x = shared * y^s`, blinds the
 /// Fermat inversion by an independent `b`, and unblinds via `b * y^s` in Montgomery space.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn elgamal_decrypt_blinded(
     c1: &BigUint,
     c2: &BigUint,
-    p: &BigUint,
-    g: &BigUint,
-    y: &BigUint,
-    x: &BigUint,
+    key: &ElGamalKey<'_>,
     s: &BigUint,
     b: &BigUint,
 ) -> Result<SecretLimbs, Error> {
+    let ElGamalKey { p, g, y, x } = *key;
     let two = BigUint::from(2u8);
     if *p < two {
         return Err(Fault::Math.into());
