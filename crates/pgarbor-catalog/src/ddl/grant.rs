@@ -238,11 +238,6 @@ impl<'a> CatalogTxn<'a> {
                     return Err(not_grantable(&i.name, "an index"));
                 }
                 if let Some(r) = snap.relation(oid) {
-                    if r.kind == RelKind::Toast {
-                        // PG 18.7 `ExecGrant_Relation` allows grants on TOAST tables for their owner/superuser,
-                        // but PGArbor synthesizes TOAST relations without ACL storage in `update_relation_acl`.
-                        return Err(PgError::unimplemented("CAT-49", "privileges on a TOAST table"));
-                    }
                     return Ok(Found::Relation(Box::new(r.clone())));
                 }
                 if let Some(s) = snap.sequence(oid) {
@@ -792,3 +787,7 @@ impl<'a> CatalogTxn<'a> {
 #[cfg(test)]
 #[path = "grant_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "grant_toast_tests.rs"]
+mod toast_tests;

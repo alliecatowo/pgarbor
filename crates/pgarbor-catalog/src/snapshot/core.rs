@@ -264,7 +264,10 @@ impl CatalogSnapshot {
     }
     /// The TOAST tables of all relations and their indexes, which `data` does not list.
     pub fn toast_tables(&self) -> impl Iterator<Item = &Relation> {
-        self.inner.idx.toast_tables.values().chain(system_toasts::system_toasts().iter().map(|t| &t.0))
+        let system = system_toasts::system_toasts()
+            .iter()
+            .map(|t| self.inner.idx.regranted.get(&t.0.oid).unwrap_or(&t.0));
+        self.inner.idx.toast_tables.values().chain(system)
     }
     pub fn toast_indexes(&self) -> impl Iterator<Item = &Index> {
         self.inner.idx.toast_indexes.values().chain(system_toasts::system_toasts().iter().map(|t| &t.1))

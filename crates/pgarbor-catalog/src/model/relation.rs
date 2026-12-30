@@ -410,6 +410,12 @@ pub struct ToastTable {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_name: Option<String>,
+    /// Table-level ACL granted directly on the TOAST table (`pg_class.relacl`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acl: Option<Acl>,
+    /// Column-level ACLs granted on the TOAST table (`pg_attribute.attacl`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_acls: Vec<(i16, Acl)>,
 }
 
 fn is_zero(oid: &Oid) -> bool {
@@ -441,7 +447,15 @@ impl Relation {
             storage: Some(b'p'),
             ..Column::new(attnum, name, TypeId::of(ty), 0)
         };
-        let columns = vec![column(1, "chunk_id", OID), column(2, "chunk_seq", INT4), column(3, "chunk_data", BYTEA)];
+        let mut columns = vec![column(1, "chunk_id", OID), column(2, "chunk_seq", INT4), column(3, "chunk_data", BYTEA)];
+        let mut system_acls = Vec::new();
+        for (attnum, acl) in &toast.column_acls {
+            if *attnum < 0 {
+                system_acls.push((*attnum, acl.clone()));
+            } else if let Some(col) = columns.iter_mut().find(|c| c.attnum == *attnum) {
+                col.acl = Some(acl.clone());
+            }
+        }
         let key = |c: &Column, opclass| IndexKey {
             column: Some(c.attnum),
             expr: None,
@@ -497,7 +511,7 @@ impl Relation {
             array_type: 0,
             array_type_name: None,
             options: self.options.iter().filter_map(|o| o.strip_prefix(TOAST_OPTION)).map(str::to_string).collect(),
-            acl: None,
+            acl: toast.acl.clone(),
             replica_identity: ReplicaIdentity::Nothing,
             row_security: false,
             force_row_security: false,
@@ -516,7 +530,7 @@ impl Relation {
             foreign: None,
             toast: None,
             tablespace: self.tablespace,
-            system_acls: Vec::new(),
+            system_acls,
         };
         Some((table, index))
     }
