@@ -206,22 +206,38 @@ fn condition_holds(
 /// which changes nothing. PG: `commands/trigger.c`.
 pub(crate) const SUPPRESS_REDUNDANT_UPDATES_TRIGGER: Oid = 1291;
 
+/// Row event and changed-column data delivered to a trigger invocation.
+struct TriggerCall<'a> {
+    event: TriggerEvent,
+    old: Option<&'a [Datum]>,
+    new: Option<&'a [Datum]>,
+    updated: &'a [i16],
+}
+
+/// Queued AFTER trigger invocation passed from [`crate::after`].
+pub(crate) struct AfterTriggerCall<'a> {
+    pub(crate) trigger: Oid,
+    pub(crate) table: Oid,
+    pub(crate) event: TriggerEvent,
+    pub(crate) old: Option<&'a [Datum]>,
+    pub(crate) new: Option<&'a [Datum]>,
+    pub(crate) updated: &'a [i16],
+    pub(crate) tables: Option<usize>,
+}
+
 /// Fire one trigger and count the call.
 fn run_trigger(
     cx: &mut ExecContext,
     trigger: &Trigger,
     td: &TableDesc,
-    event: TriggerEvent,
-    old: Option<&[Datum]>,
-    new: Option<&[Datum]>,
-    updated: &[i16],
+    call: TriggerCall<'_>,
     tables: TransitionTables,
 ) -> Result<Option<Vec<Datum>>> {
     let Some(mut stats) = cx.stmt.trigger_stats.take() else {
-        return call_function(cx, trigger, td, event, old, new, updated, tables);
+        return call_function(cx, trigger, td, call, tables);
     };
     let started = Instant::now();
-    let done = call_function(cx, trigger, td, event, old, new, updated, tables);
+    let done = call_function(cx, trigger, td, call, tables);
     let fired_for = match trigger.timing {
         TriggerTiming::After => FiredFor::After,
         TriggerTiming::Before | TriggerTiming::InsteadOf if trigger.row => FiredFor::Row,
@@ -237,12 +253,10 @@ fn call_function(
     cx: &mut ExecContext,
     trigger: &Trigger,
     td: &TableDesc,
-    event: TriggerEvent,
-    old: Option<&[Datum]>,
-    new: Option<&[Datum]>,
-    updated: &[i16],
+    call: TriggerCall<'_>,
     tables: TransitionTables,
 ) -> Result<Option<Vec<Datum>>> {
+    let TriggerCall { event, old, new, updated } = call;
     if trigger.function == SUPPRESS_REDUNDANT_UPDATES_TRIGGER {
         return suppress_redundant_updates(trigger, td, event, old, new);
     }
@@ -385,7 +399,8 @@ fn run_before_row(
         if !condition_holds(cx, trigger, td.ncols(), old, new, [old_header, None])? {
             continue;
         }
-        match run_trigger(cx, trigger, td, event, old, new, updated, TransitionTables::default())? {
+        let call = TriggerCall { event, old, new, updated };
+        match run_trigger(cx, trigger, td, call, TransitionTables::default())? {
             None => return Ok(None),
             Some(values) if event != TriggerEvent::Delete => {
                 let mut changed = false;
@@ -455,7 +470,8 @@ pub(crate) fn instead_of_row(
         _ => TriggerEvent::Update,
     };
     for trigger in &select(cx, td.oid, TriggerTiming::InsteadOf, true, event, &[]) {
-        let returned = run_trigger(cx, trigger, td, event, old, new.as_deref(), &[], TransitionTables::default())?;
+        let call = TriggerCall { event, old, new: new.as_deref(), updated: &[] };
+        let returned = run_trigger(cx, trigger, td, call, TransitionTables::default())?;
         let Some(values) = returned else { return Ok(None) };
         if let Some(row) = &mut new {
             for (slot, value) in row.iter_mut().zip(values) {
@@ -477,7 +493,8 @@ pub(crate) fn before_statement(cx: &mut ExecContext, relation: Oid, event: Trigg
         if !condition_holds(cx, trigger, td.ncols(), None, None, [None, None])? {
             continue;
         }
-        if run_trigger(cx, trigger, &td, event, None, None, &[], TransitionTables::default())?.is_some() {
+        let call = TriggerCall { event, old: None, new: None, updated: &[] };
+        if run_trigger(cx, trigger, &td, call, TransitionTables::default())?.is_some() {
             return Err(PgError::new(SqlState(*b"39P01"), "BEFORE STATEMENT trigger cannot return a value"));
         }
     }
@@ -570,16 +587,8 @@ pub(crate) fn queue_after_row(
 }
 
 /// Run one queued AFTER trigger. Its return value is ignored.
-pub(crate) fn fire_after(
-    cx: &mut ExecContext,
-    trigger: Oid,
-    table: Oid,
-    event: TriggerEvent,
-    old: Option<&[Datum]>,
-    new: Option<&[Datum]>,
-    updated: &[i16],
-    tables: Option<usize>,
-) -> Result<()> {
+pub(crate) fn fire_after(cx: &mut ExecContext, call: AfterTriggerCall<'_>) -> Result<()> {
+    let AfterTriggerCall { trigger, table, event, old, new, updated, tables } = call;
     let found = cx.se.env.snapshot().triggers_of(table).find(|t| t.oid == trigger).cloned();
     let Some(trigger) = found else { return Ok(()) };
     let td = table_desc(cx, table)?;
@@ -592,7 +601,7 @@ pub(crate) fn fire_after(
             }
         }
     }
-    run_trigger(cx, &trigger, &td, event, old, new, updated, readable)?;
+    run_trigger(cx, &trigger, &td, TriggerCall { event, old, new, updated }, readable)?;
     Ok(())
 }
 

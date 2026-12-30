@@ -12,7 +12,7 @@ use pgarbor_types::{oids, tuple, Datum, TypeId};
 
 use super::encode::{
     assemble_rows_with_seqs, build_slot_sources, encode_plain_tuple_into, try_encode_plain_vals,
-    BulkDefault,
+    BulkDefault, BulkSources,
 };
 use super::index::{build_bulk_index_run, build_bulk_index_run_sources, BuiltIndexRun};
 use super::{check_new_row, insert_row_ref, match_nextval_default, slot_index};
@@ -458,8 +458,9 @@ fn try_insert_plain_bulk(
     let xmin = ex.txn().write_xid();
     let mut hdr_vec = Vec::with_capacity(16);
     RowHeader::new(xmin, cid, 1).encode_with(1, &[], &mut hdr_vec);
+    let bulk = BulkSources { sources: &slot_sources, defaults, seq_batches };
     let Some((sizes, val_offsets, vals)) =
-        try_encode_plain_vals(ex, td, &slot_sources, defaults, seq_batches, input_rows, &hdr_vec, expected_len)?
+        try_encode_plain_vals(ex, td, &bulk, input_rows, &hdr_vec, expected_len)?
     else {
         return Ok(None);
     };
@@ -498,9 +499,7 @@ fn try_insert_plain_bulk(
                 td,
                 idx,
                 &new.rows,
-                &slot_sources,
-                defaults,
-                seq_batches,
+                &bulk,
                 input_rows,
                 existing_maxes[idx_pos].as_deref(),
             )? {

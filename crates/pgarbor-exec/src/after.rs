@@ -343,7 +343,18 @@ fn fire_uncounted(ex: &mut Executor, event: AfterEvent) -> Result<()> {
     match event {
         AfterEvent::Trigger { trigger, table, event, old, new, tables, updated, role, slots } => {
             let pins = ex.cx.txn.pin_pages(table, slots);
-            let run = |cx: &mut ExecContext| crate::triggers::fire_after(cx, trigger, table, event, old.as_deref(), new.as_deref(), &updated, tables);
+            let run = |cx: &mut ExecContext| {
+                let call = crate::triggers::AfterTriggerCall {
+                    trigger,
+                    table,
+                    event,
+                    old: old.as_deref(),
+                    new: new.as_deref(),
+                    updated: &updated,
+                    tables,
+                };
+                crate::triggers::fire_after(cx, call)
+            };
             // PG `AfterTriggerExecute` switches roles only when the current one differs.
             let done = if ex.cx.se.env.current_user() == role {
                 run(ex.cx)

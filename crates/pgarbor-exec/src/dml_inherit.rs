@@ -55,20 +55,45 @@ fn concurrent_update() -> PgError {
     PgError::new(SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update")
 }
 
-/// READ COMMITTED EvalPlanQual for a row of `mtd`, a member of the target `td`, that was just locked in the
-/// later version `latest`: the statement's input row over again for that version, or `None` when it no longer
-/// meets the statement's conditions.
-#[allow(clippy::too_many_arguments)]
+/// Member relation, EPQ policy, rowid, and lock mode for locking or re-checking a member row.
+pub(crate) struct MemberLock<'a> {
+    pub(crate) mtd: &'a TableDesc,
+    pub(crate) policy: &'a EpqPolicy,
+    pub(crate) rowid: u64,
+    pub(crate) mode: LockMode,
+}
+
+/// Target member relation and rowid for an inheritance UPDATE.
+pub struct MemberRow {
+    pub member: Oid,
+    pub rowid: u64,
+}
+
+/// Already-locked member row and its RLS check policy.
+pub struct LockedMemberRow<'a> {
+    pub mtd: &'a TableDesc,
+    pub rowid: u64,
+    pub old_member: Vec<Datum>,
+    pub old_policy: Option<WcoKind>,
+}
+
+/// Modified and recomputed column sets for [`update_or_move`].
+pub(crate) struct MemberUpdateCols<'a> {
+    pub(crate) modified: &'a [i16],
+    pub(crate) computed: &'a [i16],
+}
+
+/// READ COMMITTED EvalPlanQual for a row of `lock.mtd`, a member of the target `td`, that was just
+/// locked in the later version `latest`: the statement's input row over again for that version, or
+/// `None` when it no longer meets the statement's conditions.
 pub(crate) fn changed_input(
     ex: &mut Executor,
     td: &TableDesc,
-    mtd: &TableDesc,
-    policy: &EpqPolicy,
+    lock: MemberLock<'_>,
     latest: &[Datum],
     input: &[Datum],
-    rowid: u64,
-    mode: LockMode,
 ) -> Result<Option<Vec<Datum>>> {
+    let MemberLock { mtd, policy, rowid, mode } = lock;
     let Some(quals) = policy.member(mtd.oid) else {
         let join = policy.join.as_ref().ok_or_else(concurrent_update)?;
         rowstore::mark_locked(ex, mtd.oid, rowid, mode)?;
@@ -119,13 +144,11 @@ type LockedMember = (Vec<Datum>, Option<Vec<Datum>>);
 fn lock_member(
     ex: &mut Executor,
     td: &TableDesc,
-    mtd: &TableDesc,
-    policy: &EpqPolicy,
+    req: MemberLock<'_>,
     input: &[Datum],
-    rowid: u64,
-    mode: LockMode,
     before_wait: impl FnOnce(&mut Executor) -> Result<()>,
 ) -> Result<Option<LockedMember>> {
+    let MemberLock { mtd, policy, rowid, mode } = req;
     ex.txn().write_xid();
     let mut lock = match rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::SkipLocked) {
         Err(e) if gone_with_storage(ex, mtd, &e) => return Ok(None),
@@ -145,15 +168,14 @@ fn lock_member(
         RowLock::Current(img) => Ok(Some((img, None))),
         RowLock::NotAvailable => Err(error::row_lock_not_available(&mtd.name)),
         RowLock::Changed(latest) => {
-            let again = changed_input(ex, td, mtd, policy, &latest, input, rowid, mode)?;
+            let again = changed_input(ex, td, MemberLock { mtd, policy, rowid, mode }, &latest, input)?;
             Ok(again.map(|row| (latest, Some(row))))
         }
     }
 }
 
-/// UPDATE one row of member `member` of the target `td` (module docs). Returns the new image in the
-/// target's layout.
-#[allow(clippy::too_many_arguments)]
+/// UPDATE one row of member `row.member` of the target `td` (module docs). Returns the new image in
+/// the target's layout.
 type UpdatedMember = (Oid, Vec<Datum>, Oid, Vec<Datum>);
 type MoveOutcome = (Option<Rc<TableDesc>>, Vec<Datum>);
 
@@ -164,16 +186,17 @@ pub fn update_member(
     spec: &UpdateSpec,
     policy: &EpqPolicy,
     input: &[Datum],
-    member: Oid,
-    rowid: u64,
+    row: MemberRow,
 ) -> Result<Option<UpdatedMember>> {
+    let MemberRow { member, rowid } = row;
     let mtd = table_desc(&*ex.cx, member)?;
     rowstore::check_not_self_modified(ex, member, rowid, "updated")?;
     let mode = dml_update::member_lock_mode(ex, td, &mtd, target, spec, Some(input))?;
     // As in `dml_update::update_one`: PG computes the new row before it tries to write it, so a statement
     // that meets another transaction runs the assignments over the version it read, too.
     let mut first: Option<Vec<Datum>> = None;
-    let locked = lock_member(ex, td, &mtd, policy, input, rowid, mode, |ex| {
+    let req = MemberLock { mtd: &mtd, policy, rowid, mode };
+    let locked = lock_member(ex, td, req, input, |ex| {
         if let Some(read) = input.get(..td.ncols()) {
             first = Some(dml_update::build_new_row(ex, td, target, spec, read, input)?);
         }
@@ -183,40 +206,34 @@ pub fn update_member(
     // The row did not change after all: what was computed then is its new version.
     let computed = first.filter(|_| changed.is_none());
     let input = changed.as_deref().unwrap_or(input);
-    write_member(ex, td, target, spec, input, &mtd, rowid, old_member, None, computed)
+    let locked = LockedMemberRow { mtd: &mtd, rowid, old_member, old_policy: None };
+    write_member(ex, td, target, spec, input, locked, computed)
 }
 
-/// [`update_member`] for a row of `mtd` that is locked: `old_member` is its latest version, and `input` the
-/// input row for that version.
-#[allow(clippy::too_many_arguments)]
+/// [`update_member`] for a row of `locked.mtd` that is locked: `locked.old_member` is its latest
+/// version, and `input` the input row for that version.
 pub fn update_locked_member(
     ex: &mut Executor,
     td: &TableDesc,
     target: &ModifyTarget,
     spec: &UpdateSpec,
     input: &[Datum],
-    mtd: &TableDesc,
-    rowid: u64,
-    old_member: Vec<Datum>,
-    old_policy: Option<WcoKind>,
+    locked: LockedMemberRow<'_>,
 ) -> Result<Option<UpdatedMember>> {
-    write_member(ex, td, target, spec, input, mtd, rowid, old_member, old_policy, None)
+    write_member(ex, td, target, spec, input, locked, None)
 }
 
 /// [`update_locked_member`]; `computed` is a new row the assignments have already made of this version.
-#[allow(clippy::too_many_arguments)]
 fn write_member(
     ex: &mut Executor,
     td: &TableDesc,
     target: &ModifyTarget,
     spec: &UpdateSpec,
     input: &[Datum],
-    mtd: &TableDesc,
-    rowid: u64,
-    old_member: Vec<Datum>,
-    old_policy: Option<WcoKind>,
+    locked: LockedMemberRow<'_>,
     computed: Option<Vec<Datum>>,
 ) -> Result<Option<UpdatedMember>> {
+    let LockedMemberRow { mtd, rowid, old_member, old_policy } = locked;
     let old_parent = partition::convert_row(mtd, td, &old_member);
     let new_parent = match computed {
         Some(first) => {
@@ -256,7 +273,8 @@ fn write_member(
             }
         }
     }
-    let Some((leaf, stored)) = update_or_move(ex, td, mtd, rowid, &old_member, new_member, &modified, &computed)? else {
+    let cols = MemberUpdateCols { modified: &modified, computed: &computed };
+    let Some((leaf, stored)) = update_or_move(ex, td, mtd, rowid, &old_member, new_member, cols)? else {
         return Ok(None);
     };
     let (after, row) = match &leaf {
@@ -278,9 +296,9 @@ pub(crate) fn update_or_move(
     rowid: u64,
     old: &[Datum],
     new: Vec<Datum>,
-    modified: &[i16],
-    computed: &[i16],
+    cols: MemberUpdateCols<'_>,
 ) -> Result<Option<MoveOutcome>> {
+    let MemberUpdateCols { modified, computed } = cols;
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let new = crate::triggers::before_row_computing(ex.cx, mtd, event, Some(old), new, modified, Some(rowid))?;
     let Some(new) = new else { return Ok(None) };
@@ -310,8 +328,8 @@ pub(crate) fn update_or_move(
         return Ok(Some((Some(leaf), leaf_row)));
     }
     let written = dml_update::written_columns(ex.cx, mtd, modified);
-    let stored =
-        dml_update::store_update(ex, mtd, rowid, old, new, written.as_deref(), modified, computed, "updated")?;
+    let write = dml_update::UpdateWrite { modified_cols: written.as_deref(), updated: modified, computed, change: "updated" };
+    let stored = dml_update::store_update(ex, mtd, rowid, old, new, write)?;
     Ok(Some((None, stored)))
 }
 
@@ -326,7 +344,8 @@ pub fn delete_member(
 ) -> Result<Option<(Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
     dml_delete::check_before_delete(ex, &mtd, rowid, "deleted")?;
-    let lock = lock_member(ex, td, &mtd, policy, input, rowid, LockMode::ForUpdate, |_| Ok(()))?;
+    let req = MemberLock { mtd: &mtd, policy, rowid, mode: LockMode::ForUpdate };
+    let lock = lock_member(ex, td, req, input, |_| Ok(()))?;
     let Some((old_member, _)) = lock else { return Ok(None) };
     delete_locked_member(ex, td, &mtd, rowid, &old_member, None)
 }

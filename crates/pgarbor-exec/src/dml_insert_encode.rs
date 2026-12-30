@@ -21,6 +21,13 @@ pub(super) enum SlotSource {
     Seq(usize),
 }
 
+/// Precomputed column sources, defaults, and sequence batches shared across bulk encoding and indexing.
+pub(super) struct BulkSources<'a> {
+    pub(super) sources: &'a [SlotSource],
+    pub(super) defaults: &'a [BulkDefault],
+    pub(super) seq_batches: &'a [(usize, TypeId, Vec<i64>)],
+}
+
 pub(super) fn build_slot_sources(
     td: &TableDesc,
     col_slots: &[usize],
@@ -342,17 +349,15 @@ fn try_encode_int4_text_vals(
 /// contiguous `vals` buffer with `row_hdr` embedded immediately in front of every tuple,
 /// computing physical `sizes` and `val_offsets` in the same single pass with zero per-row
 /// `Vec<Datum>` allocations and zero secondary tuple-copy pass when rows are placed in-place.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn try_encode_plain_vals(
     ex: &mut Executor,
     td: &TableDesc,
-    sources: &[SlotSource],
-    defaults: &[BulkDefault],
-    seq_batches: &[(usize, TypeId, Vec<i64>)],
+    bulk: &BulkSources<'_>,
     input_rows: &[Vec<Datum>],
     row_hdr: &[u8],
     expected_input_len: usize,
 ) -> Result<Option<EncodedPlainRows>> {
+    let BulkSources { sources, defaults, seq_batches } = *bulk;
     let Some(plan) = build_plain_cols(td, sources, defaults, seq_batches) else {
         return Ok(None);
     };

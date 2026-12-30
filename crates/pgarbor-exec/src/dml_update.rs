@@ -210,15 +210,20 @@ pub fn update_one(
             RowLock::NotAvailable => return Err(error::row_lock_not_available(&td.name)),
             RowLock::Changed(latest) => {
                 if policy.member(td.oid).is_some() {
-                    let again = crate::dml_inherit::changed_input(ex, td, td, policy, &latest, input, rowid, mode)?;
+                    let lock_req = crate::dml_inherit::MemberLock { mtd: td, policy, rowid, mode };
+                    let again = crate::dml_inherit::changed_input(ex, td, lock_req, &latest, input)?;
                     let Some(rebuilt) = again else { return Ok(None) };
-                    return update_locked_with(ex, td, target, spec, &rebuilt, rowid, latest, change, has_trigger, None, None, None);
+                    let locked = LockedRow { rowid, old_row: latest, change };
+                    let hints = UpdateHints { has_trigger: Some(has_trigger), ..Default::default() };
+                    return update_locked_with(ex, td, target, spec, &rebuilt, locked, hints);
                 }
                 if let (None, Some(join)) = (&policy.quals, &policy.join) {
                     rowstore::mark_locked(ex, td.oid, rowid, mode)?;
                     let rebuilt = latest_input(ex, td, &policy.system, &latest, input, rowid)?;
                     let Some(rebuilt) = join.run(ex, &rebuilt, input)? else { return Ok(None) };
-                    return update_locked_with(ex, td, target, spec, &rebuilt, rowid, latest, change, has_trigger, None, None, None);
+                    let locked = LockedRow { rowid, old_row: latest, change };
+                    let hints = UpdateHints { has_trigger: Some(has_trigger), ..Default::default() };
+                    return update_locked_with(ex, td, target, spec, &rebuilt, locked, hints);
                 }
                 let quals = match &policy.quals {
                     Some(q) => q,
@@ -263,14 +268,18 @@ pub fn update_one(
                 *to = from.clone();
             }
         }
-        return update_built_with(ex, td, spec, rowid, old_row, new_row, change, has_trigger, known_mode, known_header, held_mode);
+        let locked = LockedRow { rowid, old_row, change };
+        let hints = UpdateHints { has_trigger: Some(has_trigger), known_mode, known_header, held_mode };
+        return update_built_with(ex, td, spec, locked, new_row, hints);
     }
     let eval_row: &[Datum] = match &eval_input {
         Some(v) => v.as_slice(),
         None => input,
     };
     let known_mode = known_mode.filter(|_| eval_input.is_none());
-    update_locked_with(ex, td, target, spec, eval_row, rowid, old_row, change, has_trigger, known_mode, known_header, held_mode)
+    let locked = LockedRow { rowid, old_row, change };
+    let hints = UpdateHints { has_trigger: Some(has_trigger), known_mode, known_header, held_mode };
+    update_locked_with(ex, td, target, spec, eval_row, locked, hints)
 }
 
 /// The columns among `assignments` and `generated` whose new value is never the old one carried over.
@@ -323,77 +332,78 @@ pub(crate) fn latest_input(
     Ok(row)
 }
 
-/// UPDATE of a row this statement has already locked: `old_row` is its current image. Evaluates the
-/// assignments over `input`, runs BEFORE ROW triggers, and stores the new version. Returns
+/// Precomputed row-lock and trigger state carried from `update_one` into storage writes.
+#[derive(Clone, Copy, Default)]
+struct UpdateHints {
+    has_trigger: Option<bool>,
+    known_mode: Option<LockMode>,
+    known_header: Option<RowHeader>,
+    held_mode: Option<LockMode>,
+}
+
+/// Already-locked target row being updated and the command label for self-modification errors.
+pub struct LockedRow<'a> {
+    pub rowid: u64,
+    pub old_row: Vec<Datum>,
+    pub change: &'a str,
+}
+
+/// Column sets and command label describing a stored UPDATE.
+pub(crate) struct UpdateWrite<'a> {
+    pub(crate) modified_cols: Option<&'a [i16]>,
+    pub(crate) updated: &'a [i16],
+    pub(crate) computed: &'a [i16],
+    pub(crate) change: &'a str,
+}
+
+/// UPDATE of a row this statement has already locked: `row.old_row` is its current image. Evaluates
+/// the assignments over `input`, runs BEFORE ROW triggers, and stores the new version. Returns
 /// `(old image, stored new image)`, or `None` when a BEFORE ROW trigger skipped the row.
-/// `change`: see [`store_update`].
-#[allow(clippy::too_many_arguments)]
+/// `row.change`: see [`store_update`].
 pub fn update_locked(
     ex: &mut Executor,
     td: &TableDesc,
     target: &ModifyTarget,
     spec: &UpdateSpec,
     input: &[Datum],
-    rowid: u64,
-    old_row: Vec<Datum>,
-    change: &str,
+    row: LockedRow<'_>,
 ) -> Result<Option<(Vec<Datum>, Vec<Datum>)>> {
     let has_trigger = crate::triggers::has_row_before(ex.cx, td.oid, pgarbor_catalog::model::object::TriggerEvent::Update);
-    update_locked_with(ex, td, target, spec, input, rowid, old_row, change, has_trigger, None, None, None)
+    update_locked_with(ex, td, target, spec, input, row, UpdateHints { has_trigger: Some(has_trigger), ..Default::default() })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn update_locked_with(
     ex: &mut Executor,
     td: &TableDesc,
     target: &ModifyTarget,
     spec: &UpdateSpec,
     input: &[Datum],
-    rowid: u64,
-    old_row: Vec<Datum>,
-    change: &str,
-    has_trigger: bool,
-    known_mode: Option<LockMode>,
-    known_header: Option<RowHeader>,
-    held_mode: Option<LockMode>,
+    row: LockedRow<'_>,
+    hints: UpdateHints,
 ) -> Result<Option<(Vec<Datum>, Vec<Datum>)>> {
-    let new_row = build_new_row(ex, td, target, spec, &old_row, input)?;
-    update_built_with(ex, td, spec, rowid, old_row, new_row, change, has_trigger, known_mode, known_header, held_mode)
+    let new_row = build_new_row(ex, td, target, spec, &row.old_row, input)?;
+    update_built_with(ex, td, spec, row, new_row, hints)
 }
 
 /// [`update_locked`] once the assignments have run.
-#[allow(clippy::too_many_arguments)]
 fn update_built_with(
     ex: &mut Executor,
     td: &TableDesc,
     spec: &UpdateSpec,
-    rowid: u64,
-    old_row: Vec<Datum>,
+    row: LockedRow<'_>,
     new_row: Vec<Datum>,
-    change: &str,
-    has_trigger: bool,
-    known_mode: Option<LockMode>,
-    known_header: Option<RowHeader>,
-    held_mode: Option<LockMode>,
+    hints: UpdateHints,
 ) -> Result<Option<(Vec<Datum>, Vec<Datum>)>> {
     let assigned = SmallCols::from_iter(spec.assignments.iter().map(|(attnum, _)| *attnum));
     let computed = computed_attnums_inline(&spec.assignments, &spec.generated);
-    let stored = update_in_place_with(
-        ex,
-        td,
-        rowid,
-        &old_row,
-        new_row,
-        Some(assigned.as_slice()),
-        computed.as_slice(),
-        change,
-        false,
-        Some(has_trigger),
-        known_mode,
-        known_header,
-        held_mode,
-    )?;
-    Ok(stored.map(|stored| (old_row, stored)))
+    let write = UpdateWrite {
+        modified_cols: Some(assigned.as_slice()),
+        updated: assigned.as_slice(),
+        computed: computed.as_slice(),
+        change: row.change,
+    };
+    let stored = update_in_place_with(ex, td, row.rowid, &row.old_row, new_row, write, (false, hints))?;
+    Ok(stored.map(|stored| (row.old_row, stored)))
 }
 
 pub fn build_new_row(
@@ -472,30 +482,25 @@ pub fn apply_update(
     modified_cols: Option<&[i16]>,
     computed: &[i16],
 ) -> Result<Option<Vec<Datum>>> {
-    update_in_place_with(ex, td, rowid, old_row, new_row, modified_cols, computed, "updated", true, None, None, None, None)
+    let write = UpdateWrite { modified_cols, updated: modified_cols.unwrap_or_default(), computed, change: "updated" };
+    update_in_place_with(ex, td, rowid, old_row, new_row, write, (true, UpdateHints::default()))
 }
 
 /// BEFORE ROW triggers, stored generated columns (computed once, over what the triggers left: PG
 /// `ExecUpdatePrepareSlot`), then [`store_update`].
-#[allow(clippy::too_many_arguments)]
 fn update_in_place_with(
     ex: &mut Executor,
     td: &TableDesc,
     rowid: u64,
     old_row: &[Datum],
     new_row: Vec<Datum>,
-    assigned: Option<&[i16]>,
-    computed: &[i16],
-    change: &str,
-    on_conflict: bool,
-    known_has_trigger: Option<bool>,
-    known_mode: Option<LockMode>,
-    known_header: Option<RowHeader>,
-    held_mode: Option<LockMode>,
+    write: UpdateWrite<'_>,
+    (on_conflict, hints): (bool, UpdateHints),
 ) -> Result<Option<Vec<Datum>>> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
+    let assigned = write.modified_cols;
     let updated = assigned.unwrap_or_default();
-    let has_trigger = known_has_trigger.unwrap_or_else(|| crate::triggers::has_row_before(ex.cx, td.oid, event));
+    let has_trigger = hints.has_trigger.unwrap_or_else(|| crate::triggers::has_row_before(ex.cx, td.oid, event));
     let new_row = if !has_trigger && td.stored_generated.is_empty() {
         new_row
     } else {
@@ -517,24 +522,17 @@ fn update_in_place_with(
     let written = assigned.and_then(|cols| written_columns_cow(td, cols, has_trigger));
     // A part of this statement that its expressions ran (a WITH query read by SET) wrote the row in the meantime:
     // it is left as that wrote it (PG `TM_SelfModified` by the statement's own command).
-    if crate::modify::written_by_statement(ex, td.oid, rowid, change)? {
+    if crate::modify::written_by_statement(ex, td.oid, rowid, write.change)? {
         return Ok(None);
     }
-    store_update_with_mode(
-        ex,
-        td,
-        rowid,
-        old_row,
-        new_row,
-        written.as_deref(),
-        updated,
-        computed,
-        change,
-        known_mode,
-        known_header.filter(|_| !has_trigger && ex.cx.stmt.view.is_none()),
-        held_mode.filter(|_| !has_trigger && ex.cx.stmt.view.is_none()),
-    )
-    .map(Some)
+    let store_write = UpdateWrite { modified_cols: written.as_deref(), updated, ..write };
+    let store_hints = UpdateHints {
+        has_trigger: hints.has_trigger,
+        known_mode: hints.known_mode,
+        known_header: hints.known_header.filter(|_| !has_trigger && ex.cx.stmt.view.is_none()),
+        held_mode: hints.held_mode.filter(|_| !has_trigger && ex.cx.stmt.view.is_none()),
+    };
+    store_update_with_mode(ex, td, rowid, old_row, new_row, store_write, store_hints).map(Some)
 }
 
 /// The columns an UPDATE assigning `assigned` may have changed, for index maintenance: those and the
@@ -564,36 +562,28 @@ fn written_columns_cow<'a>(td: &TableDesc, assigned: &'a [i16], has_trigger: boo
 /// columns; matching `UPDATE OF` triggers adds the generated ones itself. `change` names the running
 /// command's change in the error for a row its BEFORE triggers or expressions already wrote
 /// ([`rowstore::check_not_self_modified`]).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn store_update(
     ex: &mut Executor,
     td: &TableDesc,
     rowid: u64,
     old_row: &[Datum],
     new_row: Vec<Datum>,
-    modified_cols: Option<&[i16]>,
-    updated: &[i16],
-    computed: &[i16],
-    change: &str,
+    write: UpdateWrite<'_>,
 ) -> Result<Vec<Datum>> {
-    store_update_with_mode(ex, td, rowid, old_row, new_row, modified_cols, updated, computed, change, None, None, None)
+    store_update_with_mode(ex, td, rowid, old_row, new_row, write, UpdateHints::default())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn store_update_with_mode(
     ex: &mut Executor,
     td: &TableDesc,
     rowid: u64,
     old_row: &[Datum],
     new_row: Vec<Datum>,
-    modified_cols: Option<&[i16]>,
-    updated: &[i16],
-    computed: &[i16],
-    change: &str,
-    known_mode: Option<LockMode>,
-    known_header: Option<RowHeader>,
-    held_mode: Option<LockMode>,
+    write: UpdateWrite<'_>,
+    hints: UpdateHints,
 ) -> Result<Vec<Datum>> {
+    let UpdateWrite { modified_cols, updated, computed, change } = write;
+    let UpdateHints { known_mode, known_header, held_mode, .. } = hints;
     // A partition's new row must stay inside its bound (PG `ExecUpdateAct`: before the constraints).
     if crate::partition::is_partition(&*ex.cx, td.oid)? && !crate::partition::check_partition_constraint(ex, td, &new_row)? {
         return Err(crate::partition::partition_constraint_error(ex, td, &new_row));

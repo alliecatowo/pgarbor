@@ -18,7 +18,7 @@ use crate::rowver::Version;
 use crate::runtime::{Executor, Row};
 use crate::tabledesc::{table_desc, TableDesc};
 
-use super::merge::run_merge;
+use super::merge::{run_merge, MergeConfig};
 use super::{should_pull_input, EventOrder, ModifyTableOp, Progress, SmallSeen, StatementEvents};
 
 impl ModifyTableOp {
@@ -294,7 +294,18 @@ impl ModifyTableOp {
             } else {
                 None
             };
-            let (done, split, input_count) = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, (&self.policy.system, &self.returning_system, self.returning_routed_system, self.returning_routed_old_system), input_rows, pull_from, want_returning, &mut kept, &mut p.ticks)?;
+            let cfg = MergeConfig {
+                td: &p.td,
+                target: &self.target,
+                spec,
+                rowid_slot: self.rowid_slot,
+                target_system: &self.policy.system,
+                returning_system: &self.returning_system,
+                returning_routed_system: self.returning_routed_system,
+                returning_routed_old_system: self.returning_routed_old_system,
+                want_returning,
+            };
+            let (done, split, input_count) = run_merge(ex, cfg, input_rows, pull_from, &mut kept, &mut p.ticks)?;
             p.count = done.iter().sum();
             let [inserted, updated, deleted] = done;
             let skipped = (input_count + split).saturating_sub(p.count);
@@ -374,7 +385,8 @@ impl ModifyTableOp {
                         dml_update::update_one(ex, &p.td, &self.target, spec, &self.policy, input_row, rowid)?
                             .map(|(old, new)| (oid, old, oid, new))
                     } else {
-                        crate::dml_inherit::update_member(ex, &p.td, &self.target, spec, &self.policy, input_row, member, rowid)?
+                        let target_row = crate::dml_inherit::MemberRow { member, rowid };
+                        crate::dml_inherit::update_member(ex, &p.td, &self.target, spec, &self.policy, input_row, target_row)?
                     };
                     if let Some((was_in, old_row, stored_in, new_row)) = updated
                     {
