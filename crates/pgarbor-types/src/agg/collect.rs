@@ -45,7 +45,6 @@ use std::collections::HashSet;
 const DUPLICATE_JSON_OBJECT_KEY_VALUE: SqlState = SqlState(*b"22030");
 
 /// Instantiate a collecting aggregate.
-#[allow(unused_variables)]
 pub(crate) fn make(agg: &BuiltinAggregate, spec: &AggSpec, ctx: &FuncCtx) -> Result<Box<dyn AggState>> {
     let arg0 = spec.arg_types.first().copied().unwrap_or(TypeId::UNKNOWN);
     let arg1 = spec.arg_types.get(1).copied().unwrap_or(TypeId::UNKNOWN);

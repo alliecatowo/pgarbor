@@ -43,7 +43,6 @@ const FIRST_GENBKI_OBJECT_ID: Oid = 10000;
 
 /// `record_out` with explicit field types (works for anonymous records).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn output_record(ctx: &IoCtx, field_types: &[TypeId], values: &[Datum]) -> Result<String> {
     if field_types.len() != values.len() {
         return Err(PgError::internal(format!(
@@ -60,7 +59,6 @@ pub fn output_record(ctx: &IoCtx, field_types: &[TypeId], values: &[Datum]) -> R
 }
 
 /// `record_in` for a named composite type.
-#[allow(unused_variables)]
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     if ty.oid == oids::RECORD {
         return Err(PgError::new(
@@ -146,7 +144,6 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
 }
 
 /// `record_out` for a named composite type (fields from `ctx.env`).
-#[allow(unused_variables)]
 pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     let vals = record_values(d)?;
     let ty = own_type(ty, vals);
@@ -232,7 +229,6 @@ pub(crate) fn natural_type(d: &Datum) -> Option<TypeId> {
 }
 
 /// `record_recv`.
-#[allow(unused_variables)]
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     if ty.oid == oids::RECORD {
         return Err(PgError::new(
@@ -294,7 +290,6 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 }
 
 /// `record_send`.
-#[allow(unused_variables)]
 pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     let vals = record_values(d)?;
     let ty = own_type(ty, vals);
@@ -336,7 +331,6 @@ fn send_fields(ctx: &IoCtx, pairs: &[(TypeId, &Datum)]) -> Result<Vec<u8>> {
 }
 
 /// Function registry hook (see `crate::func`).
-#[allow(unused_variables)]
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let f: ScalarFn = match proc.prosrc {
         "record_eq" => record_eq,

@@ -57,7 +57,6 @@ static UUIDV7_PREV_NS: AtomicI64 = AtomicI64::new(0);
 
 /// Parse uuid text per module rules.
 // CONTRACT
-#[allow(unused_variables)]
 pub fn parse_uuid(s: &str) -> Result<[u8; 16]> {
     parse_uuid_bytes(s).ok_or_else(|| invalid_uuid_text(s))
 }
@@ -69,14 +68,12 @@ pub fn format_uuid(u: &[u8; 16]) -> String {
 }
 
 /// `uuid_in`.
-#[allow(unused_variables)]
-pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
+pub fn input(_ctx: &IoCtx, _ty: TypeId, s: &str) -> Result<Datum> {
     Ok(Datum::Uuid(parse_uuid(s)?))
 }
 
 /// `uuid_out`.
-#[allow(unused_variables)]
-pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
+pub fn output(_ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<String> {
     match d {
         Datum::Uuid(u) => Ok(format_uuid(u)),
         other => Err(type_mismatch("uuid", other)),
@@ -84,15 +81,13 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 }
 
 /// `uuid_recv`.
-#[allow(unused_variables)]
-pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
+pub fn recv(_ctx: &IoCtx, _ty: TypeId, buf: &[u8]) -> Result<Datum> {
     let u: [u8; 16] = crate::io::fixed(buf)?;
     Ok(Datum::Uuid(u))
 }
 
 /// `uuid_send`.
-#[allow(unused_variables)]
-pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
+pub fn send(_ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     match d {
         Datum::Uuid(u) => Ok(u.to_vec()),
         other => Err(type_mismatch("uuid", other)),

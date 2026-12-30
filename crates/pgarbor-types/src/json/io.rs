@@ -30,7 +30,6 @@ const JSONB_VERSION: u8 = 1;
 
 /// Canonical jsonb text (`jsonb_out`).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn format_jsonb(j: &Jsonb) -> Result<String> {
     let mut out = String::new();
     write_value(&mut out, j, 0, false, false)?;
@@ -39,7 +38,6 @@ pub fn format_jsonb(j: &Jsonb) -> Result<String> {
 
 /// Indented jsonb text (`jsonb_pretty`).
 // CONTRACT
-#[allow(unused_variables)]
 pub fn format_jsonb_pretty(j: &Jsonb) -> Result<String> {
     let mut out = String::new();
     write_value(&mut out, j, 0, true, false)?;
@@ -119,7 +117,6 @@ fn mismatch(what: &str, ty: TypeId, d: &Datum) -> PgError {
 }
 
 /// `json_in` / `jsonb_in` by `ty.oid`.
-#[allow(unused_variables)]
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     match ty.oid {
         oids::JSON => {
@@ -132,8 +129,7 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
 }
 
 /// `json_out` / `jsonb_out`.
-#[allow(unused_variables)]
-pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
+pub fn output(_ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
     match (ty.oid, d) {
         (oids::JSON, Datum::Json(s)) => Ok(s.clone()),
         (oids::JSONB, Datum::Jsonb(j)) => format_jsonb(j),
@@ -147,7 +143,6 @@ fn client_text<'b>(ctx: &IoCtx, buf: &'b [u8]) -> Result<Cow<'b, str>> {
 }
 
 /// `json_recv` / `jsonb_recv`.
-#[allow(unused_variables)]
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     match ty.oid {
         oids::JSON => {
@@ -170,7 +165,6 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 }
 
 /// `json_send` / `jsonb_send`.
-#[allow(unused_variables)]
 pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     let server = ctx.env.database_text().encoding;
     let sent = |s: &str| to_client(s, server, ctx.config.client_encoding).map(Cow::into_owned);

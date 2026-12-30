@@ -291,7 +291,7 @@ pub fn exp(x: &Numeric) -> Result<Numeric> {
 // ---------------------------------------------------------------------------------------------
 
 /// Number of decimal digits of a small nonnegative integer (at least 1).
-fn ndigits10(mut v: i64) -> i64 {
+fn ndigits10(mut v: u64) -> i64 {
     let mut n = 0;
     while v > 0 {
         n += 1;
@@ -310,7 +310,7 @@ fn estimate_ln_dweight(d: &BigDecimal) -> i64 {
     if *d >= lo && *d <= hi {
         let x = d - BigDecimal::from(1i32);
         match nbase(&x) {
-            Some(nb) => nb.weight * 4 + (ndigits10(nb.digits[0]) - 1),
+            Some(nb) => nb.weight * 4 + (ndigits10(nb.digits[0].unsigned_abs()) - 1),
             None => 0,
         }
     } else {
@@ -365,7 +365,7 @@ fn ln_dec(x: &BigDecimal, rscale: i64) -> Result<BigDecimal> {
     let lead: f64 = ds[..cnt].parse::<f64>().unwrap_or(1.0) / 10f64.powi(cnt as i32 - 1);
     let est = (lead.log10() + dexp as f64) * LOG2_10;
     let k = est.round() as i64;
-    let w = rscale.max(0) + 30 + ndigits10(k.abs());
+    let w = rscale.max(0) + 30 + ndigits10(k.unsigned_abs());
     let one = pow10(w);
     let mut n = u * &one;
     let mut dd = pow10(s);

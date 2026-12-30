@@ -57,7 +57,6 @@ use basic_float::{
 use pgarbor_common::{PgError, Result, SqlState};
 
 /// Instantiate a basic aggregate.
-#[allow(unused_variables)]
 pub(crate) fn make(agg: &BuiltinAggregate, spec: &AggSpec, ctx: &FuncCtx) -> Result<Box<dyn AggState>> {
     let name = agg.name;
     match name {
