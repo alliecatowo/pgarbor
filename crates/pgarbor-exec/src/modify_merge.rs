@@ -435,11 +435,11 @@ enum TargetLock {
     Unjoined(Row),
 }
 
-/// Lock the target row `rowid`, which is in `mtd` (`td` or a member of it), for a WHEN action and classify the outcome under READ COMMITTED.
-/// Images are in the layout of `mtd`, input rows in that of `td`. `pinned` holds the latest image once a restart has locked the row, so that lock is not taken again;
-/// an action that needs a stronger one (a DELETE after a non-key UPDATE) still upgrades it.
-/// REPEATABLE READ / SERIALIZABLE raise the 40001 error inside `lock_row`.
 impl<'a> MergeEnv<'a> {
+    /// Lock the target row `rowid`, which is in `mtd` (`td` or a member of it), for a WHEN action and classify the outcome under READ COMMITTED.
+    /// Images are in the layout of `mtd`, input rows in that of `td`. `pinned` holds the latest image once a restart has locked the row, so that lock is not taken again;
+    /// an action that needs a stronger one (a DELETE after a non-key UPDATE) still upgrades it.
+    /// REPEATABLE READ / SERIALIZABLE raise the 40001 error inside `lock_row`.
     fn lock_merge_target(
         &self,
         ex: &mut Executor,

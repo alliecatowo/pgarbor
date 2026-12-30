@@ -6,18 +6,18 @@ use pgarbor_sql::ir::ExprKind;
 use crate::optimizer::createplan;
 
 use super::{shares_hash_table, user_alias_hashable, JoinRelPair, JoinStep, MergeJoinOpts};
-
-struct GenMergeOpts<'a> {
-    useallclauses: bool,
-    merge_pathkeys: &'a [PathKey],
-    is_partial: bool,
-}
 use crate::context::PlannerState;
 use crate::logical::{LogicalNode, LogicalPlan};
 use crate::optimizer::pathkeys::{get_cheapest_parallel_safe_total_inner, get_cheapest_path_for_pathkeys, pathkeys_contained_in};
 use crate::optimizer::pathnode::{compare_path_costs, CostSelector};
 use crate::optimizer::pathnodes::{JoinPathExtraData, JoinType, Path, PathKey, PlannerInfo, RelId};
 use crate::optimizer::relids::Relids;
+
+struct GenMergeOpts<'a> {
+    useallclauses: bool,
+    merge_pathkeys: &'a [PathKey],
+    is_partial: bool,
+}
 
 impl PlannerInfo {
     /// PG `sort_inner_and_outer`.

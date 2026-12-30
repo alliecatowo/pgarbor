@@ -30,7 +30,7 @@ pub enum AlterTableCmd {
     DropColumn { name: String, cascade: bool, missing_ok: bool },
     /// `rename_column(table, old, new, rewriter)`.
     RenameColumn { old: String, new: String },
-    /// `alter_column_type(table, column, new_type, new_collation, new_ndims, new_default, needs_rewrite)`.
+    /// `alter_column_type(table, column, spec)` using `AlterColumnTypeSpec`.
     /// `using` is the bound USING expression (or the implicit/assignment cast) the executor
     /// evaluates per row when `needs_rewrite`.
     AlterColumnType {

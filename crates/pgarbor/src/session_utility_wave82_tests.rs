@@ -75,3 +75,6 @@ fn wave82_simd_jsonpath_pgcrypto_and_plpgsql_eval_smoke() -> Result<()> {
     assert_eq!(scalar_text(&mut s, "SELECT w82_double(21)::text")?, "42");
     Ok(())
 }
+
+#[path = "session_utility_wave83_tests.rs"]
+mod session_utility_wave83_tests;

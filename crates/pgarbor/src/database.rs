@@ -74,13 +74,14 @@ pub(crate) struct DbInner {
     log_sink: Mutex<Option<ServerLog>>,
 }
 
-type ServerLog = Box<dyn Fn(&str) + Send + Sync>;
+type ServerLog = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Called after a branch was renamed; returns whether to stay registered.
 pub(crate) type BranchRenameHook = Box<dyn Fn() -> bool + Send + Sync>;
 
 fn emit_server_log(inner: &DbInner, message: &str) {
-    match inner.log_sink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    let sink = inner.log_sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match sink {
         Some(sink) => sink(message),
         // A closed standard error loses the message, no more.
         None => {
@@ -231,7 +232,7 @@ impl Database {
     /// Receive what the server logs, a message at a time (`LOG:  ...`, `ERROR:  ...`), in place of
     /// standard error. The function must not use the database.
     pub fn on_server_log(&self, sink: impl Fn(&str) + Send + Sync + 'static) {
-        *self.inner.log_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(sink));
+        *self.inner.log_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(sink));
     }
 
     /// The commit of a replayed transaction moves its origin forward (PG `replorigin_session_advance`).

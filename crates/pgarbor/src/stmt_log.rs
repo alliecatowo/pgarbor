@@ -181,24 +181,76 @@ fn leading_keywords(sql: &str) -> Vec<String> {
 }
 
 fn is_copy_from(sql: &str) -> bool {
-    let mut in_paren = 0usize;
-    let mut prev_paren = false;
-    for tok in sql.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
-        if tok.is_empty() {
-            continue;
-        }
-        in_paren += tok.bytes().filter(|&b| b == b'(').count();
-        let closes = tok.bytes().filter(|&b| b == b')').count();
-        if in_paren == 0 && !prev_paren {
-            if tok.eq_ignore_ascii_case("from") {
-                return true;
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+        } else if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
             }
-            if tok.eq_ignore_ascii_case("to") {
-                return false;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut comment_depth = 1usize;
+            while i + 1 < bytes.len() && comment_depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    comment_depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
+            if comment_depth > 0 {
+                break;
+            }
+        } else if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    i += 1;
+                    if bytes.get(i) == Some(&quote) {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b == b'(' {
+            depth += 1;
+            i += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+        } else if b == b';' {
+            break;
+        } else if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if depth == 0 {
+                let word = &sql[start..i];
+                if word.eq_ignore_ascii_case("from") {
+                    return true;
+                }
+                if word.eq_ignore_ascii_case("to") {
+                    return false;
+                }
+            }
+        } else {
+            i += 1;
         }
-        in_paren = in_paren.saturating_sub(closes);
-        prev_paren = false;
     }
     false
 }
@@ -394,5 +446,14 @@ mod tests {
 
         let out = logs.lock().expect("lock").clone();
         assert!(out.is_empty(), "expected no logs when log_lock_waits is off, got: {out:?}");
+    }
+
+    #[test]
+    fn copy_from_scanner_handles_comments_quotes_and_tight_parens() {
+        assert!(!is_copy_from("COPY t -- from\n TO '/tmp/out'"));
+        assert!(!is_copy_from("COPY t /* from */ TO '/tmp/out'"));
+        assert!(!is_copy_from("COPY \"from\" TO '/tmp/out'"));
+        assert!(is_copy_from("COPY t(a)FROM '/tmp/in'"));
+        assert!(is_copy_from("COPY t(a, /* to */ b) FROM STDIN"));
     }
 }

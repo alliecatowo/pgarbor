@@ -549,9 +549,6 @@ impl LockManager {
                             }
                         }
                         Ok(DeadlockOutcome::Granted) => {
-                            if logged_wait && session.interrupts.log_lock_waits() {
-                                log_lock_wait_event(session, sid, "acquired", mode, tag, start);
-                            }
                             self.clear_woken(vec![(sid, Arc::clone(slot))]);
                             return Ok(AcquireResult::Acquired { newly: true });
                         }

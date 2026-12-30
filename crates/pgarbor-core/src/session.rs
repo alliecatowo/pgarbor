@@ -84,7 +84,8 @@ impl Interrupts {
         self.lock_wait_log.enabled.load(Ordering::Relaxed)
     }
     pub fn emit_lock_wait(&self, message: &str) {
-        if let Some(sink) = self.lock_wait_log.sink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let sink = self.lock_wait_log.sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(sink) = sink {
             sink(message);
         }
     }

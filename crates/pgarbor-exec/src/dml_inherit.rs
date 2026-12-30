@@ -174,11 +174,11 @@ fn lock_member(
     }
 }
 
-/// UPDATE one row of member `row.member` of the target `td` (module docs). Returns the new image in
-/// the target's layout.
 type UpdatedMember = (Oid, Vec<Datum>, Oid, Vec<Datum>);
 type MoveOutcome = (Option<Rc<TableDesc>>, Vec<Datum>);
 
+/// UPDATE one row of member `row.member` of the target `td` (module docs). Returns the new image in
+/// the target's layout.
 pub fn update_member(
     ex: &mut Executor,
     td: &TableDesc,

@@ -4,22 +4,22 @@
     "controls_count": 52,
     "guc_wiring": {
       "total": 400,
-      "unwired": 209,
-      "wired": 191
+      "unwired": 203,
+      "wired": 197
     },
     "packaging_canonical": "0.1.0-pre-alpha.5"
   },
   "large_fn_loc_limit": 250,
   "new_file_loc_limit": 800,
   "ratchets": {
-    "allow_attrs": 85,
+    "allow_attrs": 34,
     "allow_attrs_by_lint": {
       "clippy::approx_constant": 1,
       "clippy::eq_op": 1,
       "clippy::large_enum_variant": 7,
       "clippy::module_inception": 1,
       "clippy::should_implement_trait": 1,
-      "clippy::too_many_arguments": 69,
+      "clippy::too_many_arguments": 18,
       "dead_code": 2,
       "non_camel_case_types": 2,
       "non_upper_case_globals": 1

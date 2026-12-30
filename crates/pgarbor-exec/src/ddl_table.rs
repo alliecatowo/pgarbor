@@ -19,8 +19,8 @@
 //!   `RewriteTable`; supply `ColumnRewrite::FromDefault{attnum}` (the attnum returned by add_column);
 //!   a STORED generated column supplies `Generated{attnum}`. A constant default needs no rewrite
 //!   (`Column::missing_value`).
-//! * `AlterColumnType{..}`: `ddl.alter_column_type(table, &column, new_type, new_collation, new_ndims,
-//!   new_default, needs_rewrite)`; if `needs_rewrite` supply `Using{attnum, expr: using}` (binder
+//! * `AlterColumnType{..}`: `ddl.alter_column_type(table, &column, spec)` (using
+//!   `AlterColumnTypeSpec`); if `needs_rewrite` supply `Using{attnum, expr: using}` (binder
 //!   guarantees `using` is `Some` then).
 //! * `AddConstraint(spec)`: `ddl.add_constraint(table, &spec)` (PK/UNIQUE queue `BuildIndex`, NOT NULL /
 //!   CHECK / FK queue the matching `Validate*` unless `NOT VALID`).
