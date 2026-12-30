@@ -68,6 +68,16 @@ pub(crate) fn lacks_hash_opclass(oid: Oid) -> bool {
             | oids::TSVECTOR
             | oids::TSQUERY
             | oids::TXID_SNAPSHOT
+            | oids::REFCURSOR
+            | oids::JSONPATH
+            | oids::PG_SNAPSHOT
+            | oids::PG_NODE_TREE
+            | oids::PG_NDISTINCT
+            | oids::PG_DEPENDENCIES
+            | oids::PG_MCV_LIST
+            | oids::GTSVECTOR
+            | oids::PG_BRIN_BLOOM_SUMMARY
+            | oids::PG_BRIN_MINMAX_MULTI_SUMMARY
     )
 }
 
