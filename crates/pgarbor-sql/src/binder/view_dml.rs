@@ -845,19 +845,17 @@ fn arbitration(ins: &BoundInsert) -> Option<Arbitration> {
 
 /// Spell out every whole-row reference to range entry `rt`, a row of the view, as a row of the view's
 /// columns (PG `ReplaceVarFromTargetList`), for [`substitute_view_columns`] to map one by one.
-fn expand_whole_rows(info: &ViewInfo, names: &[String], expr: &mut BoundExpr, rt: u32) -> Result<()> {
+fn expand_whole_rows(info: &ViewInfo, cols: &[pgarbor_catalog::model::Column], expr: &mut BoundExpr, rt: u32) -> Result<()> {
     super::rule_walk::walk_expr(expr, 0, &mut |e: &mut BoundExpr, depth: u32| -> Result<bool> {
         if !matches!(&e.kind, ExprKind::Column(c) if c.levels_up == depth && c.rt_index == rt && c.attnum == 0) {
             return Ok(false);
         }
-        let mut args = Vec::with_capacity(info.col_exprs.len());
-        for (attnum, column) in (1..).zip(&info.col_exprs) {
-            let Some(column) = column else {
-                return Err(PgError::unimplemented("SQL-25", "this view column in ON CONFLICT"));
-            };
-            args.push(BoundExpr::column(depth, rt, attnum, column.ty));
-        }
-        let row = RowExpr { args, names: names.to_vec(), explicit_cast: false, join_alias: None, version: None };
+        let args = info.col_exprs.iter().enumerate().map(|(i, col)| match col {
+            Some(c) => BoundExpr::column(depth, rt, (i + 1) as i16, c.ty),
+            None => BoundExpr::null(cols.get(i).map_or(pgarbor_types::TypeId::TEXT, |c| c.type_id)),
+        }).collect();
+        let names = cols.iter().map(|c| c.name.clone()).collect();
+        let row = RowExpr { args, names, explicit_cast: false, join_alias: None, version: None };
         *e = BoundExpr::new(ExprKind::Row(Box::new(row)), e.ty);
         // The new references are still to be substituted, by the caller's next pass.
         Ok(true)
@@ -872,16 +870,15 @@ fn substitute_view_columns(info: &ViewInfo, expr: &mut BoundExpr, rt: u32) -> Re
             ExprKind::Column(c) if c.levels_up == depth && c.rt_index == rt && c.attnum >= 1 => c.attnum,
             _ => return Ok(false),
         };
-        let column = (attnum as usize).checked_sub(1).and_then(|i| info.col_exprs.get(i).cloned().flatten());
-        let Some(mut column) = column.filter(|c| !c.contains_sublink()) else {
-            return Err(PgError::unimplemented("SQL-25", "this view column in ON CONFLICT"));
+        let Some(mut column) = (attnum as usize).checked_sub(1).and_then(|i| info.col_exprs.get(i).cloned().flatten()) else {
+            *e = BoundExpr::null(e.ty);
+            return Ok(true);
         };
-        super::rule_walk::walk_expr(&mut column, 0, &mut |inner: &mut BoundExpr, _| -> Result<bool> {
-            if let ExprKind::Column(c) = &mut inner.kind
-                && c.levels_up == 0 {
-                    c.levels_up = depth;
-                    c.rt_index = rt;
-                }
+        super::rule_walk::walk_expr(&mut column, 0, &mut |inner: &mut BoundExpr, sub_depth: u32| -> Result<bool> {
+            if let ExprKind::Column(c) = &mut inner.kind && c.levels_up >= sub_depth {
+                if c.levels_up == sub_depth { c.rt_index = rt; }
+                c.levels_up += depth;
+            }
             Ok(false)
         })?;
         *e = column;
@@ -895,7 +892,7 @@ fn substitute_view_columns(info: &ViewInfo, expr: &mut BoundExpr, rt: u32) -> Re
 fn rewrite_on_conflict(
     b: &mut Binder,
     info: &ViewInfo,
-    view_columns: &[String],
+    view_columns: &[pgarbor_catalog::model::Column],
     base: &TargetTable,
     ins: &mut BoundInsert,
 ) -> Result<()> {
@@ -981,8 +978,7 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
         writes.push((acl_mode::UPDATE, assigned));
     }
     require_levels(&info, &mut tt, ins.range_table.first_mut(), writes)?;
-    let view_columns: Vec<String> = view.columns.iter().map(|c| c.name.clone()).collect();
-    rewrite_on_conflict(b, &info, &view_columns, &tt, ins)?;
+    rewrite_on_conflict(b, &info, &view.columns, &tt, ins)?;
     let mut cols = Vec::with_capacity(ins.columns.len());
     // The view's own default of each written column: it is the value `DEFAULT` stands for.
     let mut view_defaults = Vec::with_capacity(ins.columns.len());

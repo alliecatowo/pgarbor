@@ -138,7 +138,13 @@ fn write(
             }
             out.push_str("?>");
         }
-        Kind::Doctype => out.push_str(&n.value),
+        Kind::Doctype => {
+            if style.format {
+                format_doctype(out, &n.value);
+            } else {
+                out.push_str(&n.value);
+            }
+        }
         Kind::EntityRef => {
             out.push('&');
             out.push_str(&n.name);
@@ -191,4 +197,153 @@ pub fn inherited_namespaces(doc: &Doc, top: NodeId) -> Vec<(Option<String>, Stri
         stack.extend(n.children.iter().rev());
     }
     added
+}
+
+fn skip_ws(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t', '\n', '\r'])
+}
+
+/// Quote `s` with `"` unless it contains `"`, matching libxml2's `xmlBufWriteQuotedString`.
+fn push_quoted(out: &mut String, s: &str) {
+    let q = if s.contains('"') { '\'' } else { '"' };
+    out.push(q);
+    out.push_str(s);
+    out.push(q);
+}
+
+fn take_quoted(s: &str) -> Option<(&str, &str)> {
+    let q = s.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let body = &s[1..];
+    let end = body.find(q)?;
+    Some((&body[..end], &body[end + 1..]))
+}
+
+fn take_token(s: &str) -> (&str, &str) {
+    let end = s
+        .find(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '[' | '>'))
+        .unwrap_or(s.len());
+    (&s[..end], &s[end..])
+}
+
+/// Byte length through the closing `>` of a DTD markup declaration, honoring quotes.
+fn find_markup_end(s: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (i, c) in s.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '>' => return Some(i + 1),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Format a `<!DOCTYPE ...>` declaration with an internal DTD subset like libxml2's
+/// `xmlDtdDumpOutput`: markup declarations end with `\n`; comments and PIs do not; an internal
+/// subset with no markup declarations omits `[...]`.
+fn format_doctype(out: &mut String, raw: &str) {
+    let Some(after_kw) = raw.strip_prefix("<!DOCTYPE") else {
+        out.push_str(raw);
+        return;
+    };
+    let rest = skip_ws(after_kw);
+    if rest.len() == after_kw.len() {
+        out.push_str(raw);
+        return;
+    }
+    let (name, rest) = take_token(rest);
+    if name.is_empty() {
+        out.push_str(raw);
+        return;
+    }
+    let mut header = String::with_capacity(raw.len());
+    header.push_str("<!DOCTYPE ");
+    header.push_str(name);
+    let mut rest = skip_ws(rest);
+    if let Some(after) = rest.strip_prefix("SYSTEM") {
+        let Some((sysid, tail)) = take_quoted(skip_ws(after)) else {
+            out.push_str(raw);
+            return;
+        };
+        header.push_str(" SYSTEM ");
+        push_quoted(&mut header, sysid);
+        rest = skip_ws(tail);
+    } else if let Some(after) = rest.strip_prefix("PUBLIC") {
+        let Some((pubid, after)) = take_quoted(skip_ws(after)) else {
+            out.push_str(raw);
+            return;
+        };
+        let Some((sysid, tail)) = take_quoted(skip_ws(after)) else {
+            out.push_str(raw);
+            return;
+        };
+        header.push_str(" PUBLIC ");
+        push_quoted(&mut header, pubid);
+        header.push(' ');
+        push_quoted(&mut header, sysid);
+        rest = skip_ws(tail);
+    }
+    let Some(mut s) = rest.strip_prefix('[') else {
+        out.push_str(raw);
+        return;
+    };
+    let mut items: Vec<(&str, bool)> = Vec::new();
+    let mut has_decl = false;
+    while !s.is_empty() {
+        s = skip_ws(s);
+        if s.starts_with(']') {
+            break;
+        }
+        if let Some(body) = s.strip_prefix("<!--") {
+            let Some(end) = body.find("-->") else {
+                out.push_str(raw);
+                return;
+            };
+            let len = 4 + end + 3;
+            items.push((&s[..len], false));
+            s = &s[len..];
+        } else if let Some(body) = s.strip_prefix("<?") {
+            let Some(end) = body.find("?>") else {
+                out.push_str(raw);
+                return;
+            };
+            let len = 2 + end + 2;
+            items.push((&s[..len], false));
+            s = &s[len..];
+        } else if s.starts_with("<!") {
+            let Some(end) = find_markup_end(s) else {
+                out.push_str(raw);
+                return;
+            };
+            has_decl = true;
+            items.push((&s[..end], true));
+            s = &s[end..];
+        } else if s.starts_with('%') {
+            let Some(end) = s.find(';') else {
+                out.push_str(raw);
+                return;
+            };
+            has_decl = true;
+            items.push((&s[..end + 1], true));
+            s = &s[end + 1..];
+        } else {
+            out.push_str(raw);
+            return;
+        }
+    }
+    out.push_str(&header);
+    if !has_decl {
+        out.push('>');
+        return;
+    }
+    out.push_str(" [\n");
+    for (item, nl) in items {
+        out.push_str(item);
+        if nl {
+            out.push('\n');
+        }
+    }
+    out.push_str("]>");
 }

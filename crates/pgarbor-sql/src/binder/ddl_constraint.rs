@@ -55,7 +55,7 @@ use sqlparser::ast::{ConstraintUsingIndex,
 
 use super::coerce;
 use super::context::{Binder, BoundArg, ExprCtx};
-use crate::ir::{ColumnRef, ExprKind};
+use crate::ir::ColumnRef;
 use super::stored;
 use crate::diag::{self, ExprClause};
 use crate::temporal_keys::{PERIOD, WITHOUT_OVERLAPS};
@@ -264,10 +264,7 @@ fn exclusion_parts(
         };
         let left = BoundArg::new(super::expr::bind_expr(b, base, ExprCtx::check())?, None);
         let right = BoundArg::new(super::expr::bind_expr(b, base, ExprCtx::check())?, None);
-        let applied = super::expr_ops::make_op(b, &op_name, Some(left), right, None)?;
-        let ExprKind::Op(applied) = applied.kind else {
-            return Err(PgError::unimplemented("SQL-16", format!("operator {op_name} in an exclusion constraint")));
-        };
+        let op_oid = super::expr_ops::resolve_binary_op(b, &op_name, left, right, None)?;
         let options = &element.column.column.options;
         keys.push(IndexKeySpec {
             column,
@@ -282,7 +279,7 @@ fn exclusion_parts(
             sort_written: false,
             nulls_first: options.nulls_first,
         });
-        operators.push(applied.op.op);
+        operators.push(op_oid);
     }
     let predicate = match &x.where_clause {
         Some(e) => {

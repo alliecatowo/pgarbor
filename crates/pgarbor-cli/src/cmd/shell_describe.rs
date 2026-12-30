@@ -7,6 +7,7 @@ use std::io::Write;
 use pgarbor::{Session, StatementResult};
 
 use crate::cmd::shell_meta::{pattern_to_regex, sql_literal, ShellSettings};
+use crate::cmd::shell_describe_ext;
 use crate::cmd::shell_describe_verbose;
 use crate::ctx::{CliError, Ctx};
 use crate::render;
@@ -38,54 +39,9 @@ pub fn listing_sql_with(listing: Listing, plus: bool, system: bool, pattern: &st
         Listing::Views => relations_sql("'v'", false, pattern, plus, system),
         Listing::Sequences => relations_sql("'S'", false, pattern, plus, system),
         Listing::Relations => relations_sql("'r', 'p', 'v', 'm', 'S', 'f'", false, pattern, plus, system),
-        Listing::Schemas => {
-            let filter = if pattern.is_empty() {
-                "nspname !~ '^pg_' AND nspname <> 'information_schema'".to_string()
-            } else {
-                format!("nspname ~ {}", sql_literal(&pattern_to_regex(pattern)))
-            };
-            // `+` adds the access privileges (one line per grant, as psql's printACLColumn) and the comment.
-            let extra = if plus {
-                ", CASE WHEN pg_catalog.array_length(nspacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(nspacl, E'\\n') END AS \"Access privileges\", pg_catalog.obj_description(oid, 'pg_namespace') AS \"Description\""
-            } else {
-                ""
-            };
-            format!("SELECT nspname AS \"Name\", pg_catalog.pg_get_userbyid(nspowner) AS \"Owner\"{extra} FROM pg_catalog.pg_namespace WHERE {filter} ORDER BY 1")
-        }
-        Listing::Databases => {
-            let filter = if pattern.is_empty() { String::new() } else { format!("WHERE d.datname ~ {}", sql_literal(&pattern_to_regex(pattern))) };
-            format!("SELECT d.datname AS \"Name\", pg_catalog.pg_get_userbyid(d.datdba) AS \"Owner\", \
-                 pg_catalog.pg_encoding_to_char(d.encoding) AS \"Encoding\", \
-                 CASE d.datlocprovider WHEN 'b' THEN 'builtin' WHEN 'c' THEN 'libc' WHEN 'i' THEN 'icu' END AS \"Locale Provider\", \
-                 d.datcollate AS \"Collate\", d.datctype AS \"Ctype\", d.datlocale AS \"Locale\", d.daticurules AS \"ICU Rules\", \
-                 CASE WHEN pg_catalog.array_length(d.datacl, 1) = 0 THEN '(none)' ELSE pg_catalog.array_to_string(d.datacl, E'\\n') END AS \"Access privileges\" \
-                 FROM pg_catalog.pg_database d {filter} ORDER BY 1")
-        }
-        Listing::Roles => {
-            let description = if plus { ", pg_catalog.shobj_description(r.oid, 'pg_authid') AS \"Description\"" } else { "" };
-            let filter = if !pattern.is_empty() {
-                format!("WHERE r.rolname ~ {}", sql_literal(&pattern_to_regex(pattern)))
-            } else if plus {
-                String::new()
-            } else {
-                "WHERE r.rolname !~ '^pg_'".to_owned()
-            };
-            format!(
-                "SELECT r.rolname AS \"Role name\", NULLIF(concat_ws(E'\\n', NULLIF(concat_ws(', ', \
-                 CASE WHEN r.rolsuper THEN 'Superuser' END, \
-                 CASE WHEN NOT r.rolinherit THEN 'No inheritance' END, \
-                 CASE WHEN r.rolcreaterole THEN 'Create role' END, \
-                 CASE WHEN r.rolcreatedb THEN 'Create DB' END, \
-                 CASE WHEN NOT r.rolcanlogin THEN 'Cannot login' END, \
-                 CASE WHEN r.rolreplication THEN 'Replication' END, \
-                 CASE WHEN r.rolbypassrls THEN 'Bypass RLS' END), ''), \
-                 CASE WHEN r.rolconnlimit = 0 THEN 'No connections' \
-                      WHEN r.rolconnlimit = 1 THEN '1 connection' \
-                      WHEN r.rolconnlimit > 1 THEN r.rolconnlimit::text || ' connections' END, \
-                 CASE WHEN r.rolvaliduntil IS NOT NULL THEN 'Password valid until ' || r.rolvaliduntil::text END), '') AS \"Attributes\"{description} \
-                 FROM pg_catalog.pg_roles r {filter} ORDER BY 1"
-            )
-        }
+        Listing::Schemas => shell_describe_ext::schemas_sql(pattern, plus, system),
+        Listing::Databases => shell_describe_ext::databases_sql(pattern, plus),
+        Listing::Roles => shell_describe_ext::roles_sql(pattern, plus, system),
         Listing::Extensions => {
             let filter = if pattern.is_empty() { String::new() } else { format!("WHERE e.extname ~ {}", sql_literal(&pattern_to_regex(pattern))) };
             format!(
@@ -96,57 +52,14 @@ pub fn listing_sql_with(listing: Listing, plus: bool, system: bool, pattern: &st
                  LEFT JOIN pg_catalog.pg_available_extensions x ON x.name = e.extname {filter} ORDER BY 1"
             )
         }
-        Listing::Types => {
-            let filter = name_clause(pattern, "n.nspname", "t.typname", "pg_catalog.pg_type_is_visible(t.oid)");
-            format!(
-                "SELECT n.nspname AS \"Schema\", pg_catalog.format_type(t.oid, NULL) AS \"Name\", \
-                 pg_catalog.obj_description(t.oid, 'pg_type') AS \"Description\" \
-                 FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
-                 WHERE (t.typrelid = 0 OR (SELECT c.relkind = 'c' FROM pg_catalog.pg_class c WHERE c.oid = t.typrelid)) \
-                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type el WHERE el.oid = t.typelem AND el.typarray = t.oid) \
-                 {filter} ORDER BY 1, 2"
-            )
-        }
-        Listing::Domains => {
-            let filter = name_clause(pattern, "n.nspname", "t.typname", "pg_catalog.pg_type_is_visible(t.oid)");
-            format!(
-                "SELECT n.nspname AS \"Schema\", t.typname AS \"Name\", pg_catalog.format_type(t.typbasetype, t.typtypmod) AS \"Type\", \
-                 CASE WHEN t.typcollation <> bt.typcollation THEN co.collname END AS \"Collation\", \
-                 CASE WHEN t.typnotnull THEN 'not null' END AS \"Nullable\", t.typdefault AS \"Default\", \
-                 pg_catalog.array_to_string(ARRAY(SELECT pg_catalog.pg_get_constraintdef(r.oid, true) \
-                 FROM pg_catalog.pg_constraint r WHERE t.oid = r.contypid AND r.contype = 'c' ORDER BY 1), ' ') AS \"Check\" \
-                 FROM pg_catalog.pg_type t \
-                 LEFT JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
-                 LEFT JOIN pg_catalog.pg_type bt ON bt.oid = t.typbasetype \
-                 LEFT JOIN pg_catalog.pg_collation co ON co.oid = t.typcollation \
-                 WHERE t.typtype = 'd' {filter} ORDER BY 1, 2"
-            )
-        }
+        Listing::Types => shell_describe_ext::types_sql(pattern, plus, system),
+        Listing::Domains => shell_describe_ext::domains_sql(pattern, plus, system),
         Listing::MaterializedViews => relations_sql("'m'", false, pattern, plus, system),
         Listing::Privileges => privileges_sql(pattern, system),
         Listing::EventTriggers => event_triggers_sql(pattern, plus),
         Listing::DefaultPrivileges => default_privileges_sql(pattern),
-        Listing::ForeignTables => {
-            let kind = 'f';
-            let type_name = "foreign table";
-            let filter = name_clause(pattern, "n.nspname", "c.relname", "pg_catalog.pg_table_is_visible(c.oid)");
-            format!(
-                "SELECT n.nspname AS \"Schema\", c.relname AS \"Name\", '{type_name}'::text AS \"Type\", \
-                 pg_catalog.pg_get_userbyid(c.relowner) AS \"Owner\" \
-                 FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-                 WHERE c.relkind = '{kind}' {filter} ORDER BY 1, 2"
-            )
-        }
-        Listing::Functions => {
-            let filter = name_clause(pattern, "n.nspname", "p.proname", "pg_catalog.pg_function_is_visible(p.oid)");
-            format!(
-                "SELECT n.nspname AS \"Schema\", p.proname AS \"Name\", pg_catalog.pg_get_function_result(p.oid) AS \"Result data type\", \
-                 pg_catalog.pg_get_function_arguments(p.oid) AS \"Argument data types\", \
-                 CASE p.prokind WHEN 'a' THEN 'agg' WHEN 'w' THEN 'window' WHEN 'p' THEN 'proc' ELSE 'func' END AS \"Type\" \
-                 FROM pg_catalog.pg_proc p LEFT JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-                 WHERE true {filter} ORDER BY 1, 2, 4"
-            )
-        }
+        Listing::ForeignTables => relations_sql("'f'", false, pattern, plus, system),
+        Listing::Functions => shell_describe_ext::functions_sql(pattern, plus, system),
     }
 }
 
@@ -177,6 +90,9 @@ pub fn listing_title(listing: Listing) -> &'static str {
 /// Roles have no row count; the other listings end with `(N rows)`. An empty materialized view or
 /// foreign table list prints psql's "Did not find" message instead of a table.
 pub fn run_listing(ctx: &mut Ctx, session: &mut Session, settings: &ShellSettings, listing: Listing, plus: bool, system: bool, pattern: &str) -> Result<(), CliError> {
+    if listing == Listing::Extensions && plus {
+        return shell_describe_ext::run_extension_contents(ctx, session, settings, pattern);
+    }
     let sql = listing_sql_with(listing, plus, system, pattern);
     if crate::cmd::shell_log::print_hidden_query(ctx, &sql) { return Ok(()); }
     let output = session.simple_query_raw(&sql);
@@ -238,7 +154,7 @@ pub fn print_titled(ctx: &mut Ctx, title: &str, table_text: &str) {
 }
 
 /// Runs a query for the describe commands. A failing query is printed and gives `None`.
-fn fetch(ctx: &mut Ctx, session: &mut Session, sql: &str) -> Result<Option<Table>, CliError> {
+pub(crate) fn fetch(ctx: &mut Ctx, session: &mut Session, sql: &str) -> Result<Option<Table>, CliError> {
     if crate::cmd::shell_log::print_hidden_query(ctx, sql) { return Ok(None); }
     let output = session.simple_query_raw(sql);
     if let Some(error) = &output.error {
@@ -623,7 +539,7 @@ pub fn function_definition_sql(name: &str) -> String {
     format!("SELECT pg_catalog.pg_get_functiondef(({}::{cast})::oid) AS \"definition\"", sql_literal(name))
 }
 
-pub fn show_definition(ctx: &mut Ctx, session: &mut Session, definition: Definition, target: &str) -> Result<(), CliError> {
+pub fn show_definition(ctx: &mut Ctx, session: &mut Session, definition: Definition, target: &str, plus: bool) -> Result<(), CliError> {
     let literal = sql_literal(target);
     let sql = match definition {
         Definition::Function => function_definition_sql(target),
@@ -653,10 +569,13 @@ pub fn show_definition(ctx: &mut Ctx, session: &mut Session, definition: Definit
                 format!("CREATE OR REPLACE VIEW {}.{} AS\n{body}", quote_identifier(&cell(0)), quote_identifier(&cell(1)))
             }
         };
-        let mut text = text;
-        if !text.ends_with('\n') {
-            text.push('\n');
-        }
+        let text = if plus {
+            shell_describe_ext::format_with_linenumbers(&text, definition == Definition::Function)
+        } else if text.ends_with('\n') {
+            text
+        } else {
+            format!("{text}\n")
+        };
         ctx.out.write_all(text.as_bytes()).and_then(|()| ctx.out.flush()).map_err(|e| CliError::io("could not write output", &e))?;
     }
     Ok(())
@@ -740,17 +659,7 @@ fn privileges_sql(pattern: &str, system: bool) -> String {
 /// left out and only visible objects are listed. A `schema.name` pattern matches both parts, and
 /// is not checked for visibility (as in psql).
 fn name_clause(pattern: &str, schema_column: &str, name_column: &str, visible: &str) -> String {
-    if pattern.is_empty() {
-        format!("AND {schema_column} <> 'pg_catalog' AND {schema_column} <> 'information_schema' AND {visible}")
-    } else if let Some((schema, name)) = pattern.split_once('.') {
-        format!(
-            "AND {schema_column} ~ {} AND {name_column} ~ {}",
-            sql_literal(&pattern_to_regex(schema)),
-            sql_literal(&pattern_to_regex(name))
-        )
-    } else {
-        format!("AND {name_column} ~ {} AND {visible}", sql_literal(&pattern_to_regex(pattern)))
-    }
+    shell_describe_ext::name_clause_with(pattern, schema_column, name_column, visible, false)
 }
 
 /// Quotes an identifier only when it needs quoting (psql's `fmtId` rule, without the keyword list).
