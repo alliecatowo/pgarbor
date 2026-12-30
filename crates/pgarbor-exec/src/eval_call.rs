@@ -192,6 +192,9 @@ fn invoke_collated(
         return rewrite.finish();
     }
     if let FuncImpl::External = handle.imp {
+        if proc.prosrc == "domain_in" && proc.nargs == 3 {
+            return crate::eval_cast::eval_domain_in(ex, args);
+        }
         if matches!(proc.name, "current_schema" | "current_schemas") {
             crate::temp::init_pending_namespace(ex.cx)?;
         }

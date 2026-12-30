@@ -423,6 +423,25 @@ impl<'a> CatalogTxn<'a> {
                 }
                 self.put_ext(ExtObject::Operator(p))?;
             }
+            let builtin_links: Vec<BuiltinOperatorLink> = self
+                .snapshot()?
+                .builtin_operator_links()
+                .filter(|l| l.commutator == a.oid || l.negator == a.oid)
+                .cloned()
+                .collect();
+            for mut link in builtin_links {
+                if link.commutator == a.oid {
+                    link.commutator = 0;
+                }
+                if link.negator == a.oid {
+                    link.negator = 0;
+                }
+                if link.commutator == 0 && link.negator == 0 {
+                    self.remove(ObjKind::Ext, link.oid)?;
+                } else {
+                    self.put_ext(ExtObject::BuiltinOperatorLink(link))?;
+                }
+            }
         }
         if a.class == ObjClass::Statistic {
             self.forget_statistic_data(a.oid)?;

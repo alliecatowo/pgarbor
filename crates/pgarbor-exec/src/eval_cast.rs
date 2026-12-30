@@ -72,7 +72,7 @@ use crate::runtime::Executor;
 mod domain;
 
 pub use domain::{check_param_domains, eval_coerce_to_domain, holds_domain};
-pub(crate) use domain::{check_domain_input, rebind_domain_checks, DomainCheckError};
+pub(crate) use domain::{check_domain_input, eval_domain_in, rebind_domain_checks, DomainCheckError};
 use domain::{check_container_parts, check_domain_value, check_value_domains};
 #[cfg(test)]
 use domain::{domain_name, domain_rt};

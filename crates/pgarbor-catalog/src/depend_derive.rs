@@ -461,7 +461,7 @@ pub(super) fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Ve
     let opr = |o: Oid| ObjectAddress::new(ObjClass::Operator, o);
     match e {
         // Entries of a dropped schema are removed when the statement finishes.
-        ExtObject::DefaultAcl(_) | ExtObject::DependEdits(_) => {}
+        ExtObject::DefaultAcl(_) | ExtObject::DependEdits(_) | ExtObject::BuiltinOperatorLink(_) => {}
         ExtObject::Publication(_) | ExtObject::Subscription(_) => {}
         // PG `publication_add_relation`: the row goes with its publication or its table; the columns
         // of the column list and what the row filter names block a DROP, or take the row under CASCADE.

@@ -144,11 +144,12 @@ define_vrel!(
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let name = text_filter(req, 1);
+        let snap = ctx.env.snapshot();
         for o in by_oid(catalog_data::OPERATORS, oid, |o| o.oid) {
             if name.is_some_and(|n| o.name != n) {
                 continue;
             }
-            if emit(operator_row(schema, o)?)?.is_break() {
+            if emit(operator_row(schema, o, snap)?)?.is_break() {
                 return Ok(());
             }
         }
@@ -583,7 +584,10 @@ fn aggregate_final_extra(oid: Oid) -> bool {
 }
 
 /// One `pg_operator` row (module docs, `pg_operator`).
-fn operator_row(schema: &'static SystemRel, o: &BuiltinOperator) -> Result<Row> {
+fn operator_row(schema: &'static SystemRel, o: &BuiltinOperator, snap: &CatalogSnapshot) -> Result<Row> {
+    let link = snap.builtin_operator_link(o.oid);
+    let oprcom = link.filter(|l| l.commutator != 0).map_or(o.commutator, |l| l.commutator);
+    let oprnegate = link.filter(|l| l.negator != 0).map_or(o.negator, |l| l.negator);
     let mut b = RowBuilder::new(schema);
     b.set("oid", d::oid(o.oid))
         .set("oprname", d::name(o.name))
@@ -595,8 +599,8 @@ fn operator_row(schema: &'static SystemRel, o: &BuiltinOperator) -> Result<Row> 
         .set("oprleft", d::oid(o.left))
         .set("oprright", d::oid(o.right))
         .set("oprresult", d::oid(o.result))
-        .set("oprcom", d::oid(o.commutator))
-        .set("oprnegate", d::oid(o.negator))
+        .set("oprcom", d::oid(oprcom))
+        .set("oprnegate", d::oid(oprnegate))
         .set("oprcode", d::oid(o.proc))
         .set("oprrest", d::oid(operator_selectivity(o.oid).0))
         .set("oprjoin", d::oid(operator_selectivity(o.oid).1));

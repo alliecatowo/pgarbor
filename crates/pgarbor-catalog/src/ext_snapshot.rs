@@ -84,6 +84,18 @@ impl CatalogSnapshot {
             _ => None,
         }
     }
+    pub fn builtin_operator_link(&self, oid: Oid) -> Option<&BuiltinOperatorLink> {
+        match self.data().ext.get(&oid) {
+            Some(ExtObject::BuiltinOperatorLink(l)) => Some(l),
+            _ => None,
+        }
+    }
+    pub fn builtin_operator_links(&self) -> impl Iterator<Item = &BuiltinOperatorLink> {
+        self.ext_objects().filter_map(|e| match e {
+            ExtObject::BuiltinOperatorLink(l) => Some(l),
+            _ => None,
+        })
+    }
     pub fn aggregate_def(&self, fnoid: Oid) -> Option<&AggregateDef> {
         match self.data().ext.get(&fnoid) {
             Some(ExtObject::Aggregate(a)) => Some(a),

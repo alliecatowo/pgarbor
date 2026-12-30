@@ -438,6 +438,15 @@ pub struct BuiltinNamed {
     pub owner: Oid,
 }
 
+/// Commutator and/or negator back-links attached to a built-in operator (`oprcom`/`oprnegate`).
+/// `0` keeps the compiled-in default. Removed when both return to `0`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltinOperatorLink {
+    pub oid: Oid,
+    pub commutator: Oid,
+    pub negator: Oid,
+}
+
 /// One persisted extensibility object.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ExtObject {
@@ -489,6 +498,8 @@ pub enum ExtObject {
     TsTemplate(TsTemplate),
     // Appended last (persisted encoding).
     DependEdits(DependEdits),
+    // Appended last (persisted encoding).
+    BuiltinOperatorLink(BuiltinOperatorLink),
 }
 
 /// A row of `pg_depend` as it is shown.
@@ -640,6 +651,7 @@ impl ExtObject {
             ExtObject::BuiltinSchemaAcl(a) => a.oid,
             ExtObject::BuiltinObjectAcl(a) => a.oid,
             ExtObject::DependEdits(e) => e.oid,
+            ExtObject::BuiltinOperatorLink(l) => l.oid,
         }
     }
     /// The object that the value describes; `None` for entries that are not objects of their own.
@@ -679,7 +691,7 @@ impl ExtObject {
             ExtObject::ForeignServer(_) => ObjClass::ForeignServer,
             ExtObject::UserMapping(_) => ObjClass::UserMapping,
             ExtObject::BuiltinRelationAcl(_) => ObjClass::Relation,
-            ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) | ExtObject::DroppedBuiltin(_) | ExtObject::DependEdits(_) => return None,
+            ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) | ExtObject::DroppedBuiltin(_) | ExtObject::DependEdits(_) | ExtObject::BuiltinOperatorLink(_) => return None,
         };
         Some(super::ObjectAddress::new(class, self.oid()))
     }
