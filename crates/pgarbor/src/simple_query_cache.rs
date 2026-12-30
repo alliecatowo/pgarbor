@@ -99,6 +99,7 @@ impl Session {
             let limits = guc_snap.wait_limits();
             shared.interrupts.begin_statement(limits.statement_deadline);
             shared.interrupts.set_log_lock_waits(guc_derive::log_lock_waits(&self.guc).unwrap_or(false));
+            shared.interrupts.set_log_lock_failures(self.guc.show("log_lock_failures").ok().and_then(|v| crate::guc_value::parse_bool(&v).ok().flatten()).unwrap_or(false));
             if let Some(txn) = self.txn.as_mut() {
                 txn.set_limits(limits);
             }
@@ -268,6 +269,7 @@ impl Session {
             let limits = guc_derive::wait_limits(&self.guc, pgarbor_common::time::Instant::now())?;
             shared.interrupts.begin_statement(limits.statement_deadline);
             shared.interrupts.set_log_lock_waits(guc_derive::log_lock_waits(&self.guc)?);
+            shared.interrupts.set_log_lock_failures(self.guc.show("log_lock_failures").ok().and_then(|v| crate::guc_value::parse_bool(&v).ok().flatten()).unwrap_or(false));
             if let Some(txn) = self.txn.as_mut() {
                 txn.set_limits(limits);
             }

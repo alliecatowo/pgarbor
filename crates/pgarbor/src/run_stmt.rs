@@ -346,6 +346,7 @@ impl Session {
         let limits = guc_derive::wait_limits(&self.guc, Instant::now())?;
         self.handle.shared().interrupts.begin_statement(limits.statement_deadline);
         self.handle.shared().interrupts.set_log_lock_waits(guc_derive::log_lock_waits(&self.guc)?);
+        self.handle.shared().interrupts.set_log_lock_failures(self.guc.show("log_lock_failures").ok().and_then(|v| crate::guc_value::parse_bool(&v).ok().flatten()).unwrap_or(false));
         if let Some(txn) = self.txn.as_mut() {
             txn.set_limits(limits);
         }

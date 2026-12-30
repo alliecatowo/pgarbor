@@ -370,6 +370,10 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
             crate::result_encode::send_notices(&mut io_ref, &out.error_notices)?;
             return Err(WireError::Pg(err.clone()));
         }
+        if crate::session_loop::exit_on_error(session) {
+            crate::result_encode::send_notices(&mut io_ref, &out.error_notices)?;
+            return Err(WireError::Pg(err.clone().with_severity(Severity::Fatal)));
+        }
         crate::result_encode::send_error_cycle(
             &mut io_ref,
             reporter,

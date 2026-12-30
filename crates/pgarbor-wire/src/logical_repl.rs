@@ -346,6 +346,7 @@ fn run_walsender_loop(
         match msg {
             Frontend::Terminate => return Ok(()),
             Frontend::Query(sql) => {
+                crate::connection::log_replication_command(shared, session, &sql);
                 let parsed = match parse_repl_command(&sql) {
                     Ok(Some(cmd)) => cmd,
                     Ok(None) => { crate::simple_query::handle(&mut sql_ctx, session, &sql)?; continue; }

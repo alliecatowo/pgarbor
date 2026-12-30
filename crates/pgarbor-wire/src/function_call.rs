@@ -69,6 +69,9 @@ pub(crate) fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, body: &[u8
             if matches!(err.severity, Severity::Fatal | Severity::Panic) {
                 return Err(WireError::Pg(err));
             }
+            if crate::session_loop::exit_on_error(session) {
+                return Err(WireError::Pg(err.with_severity(Severity::Fatal)));
+            }
             result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &err, &[])?;
         }
     }

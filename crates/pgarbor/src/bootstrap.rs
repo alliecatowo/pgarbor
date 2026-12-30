@@ -336,6 +336,7 @@ fn build_session(
     db.inner.engine.set_session_synchronous_commit(handle.id(), sync_commit);
     handle.shared().interrupts.set_lock_wait_logger(Some(db.lock_wait_logger()));
     handle.shared().interrupts.set_log_lock_waits(crate::guc_derive::log_lock_waits(&guc).unwrap_or(false));
+    handle.shared().interrupts.set_log_lock_failures(guc.show("log_lock_failures").ok().and_then(|v| crate::guc_value::parse_bool(&v).ok().flatten()).unwrap_or(false));
     let seed = rng_seed()?;
     let session = Session {
         kept_members: Default::default(),
