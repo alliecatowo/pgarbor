@@ -306,20 +306,7 @@ pub(super) fn run_follower_session(
                 if !cfg.wal_receiver_status_interval.is_zero()
                     && last_status.elapsed() >= cfg.wal_receiver_status_interval
                 {
-                    let (writer_epoch, commit_seq, page_count) = {
-                        let st = shared.status.lock().unwrap_or_else(|e| e.into_inner());
-                        (st.writer_epoch, st.applied_commit_seq, st.applied_page_count)
-                    };
-                    send_repl_frame(
-                        &mut stream,
-                        &ReplFrame::Ack(AckMsg {
-                            commit_seq,
-                            flushed_page_count: page_count,
-                            writer_epoch,
-                            standby_id,
-                        }),
-                    )?;
-                    stream.flush().map_err(|e| PgError::io("standby status ack flush", &e))?;
+                    send_periodic_status_ack(&mut stream, shared, standby_id)?;
                     last_status = std::time::Instant::now();
                 }
                 continue;
@@ -442,10 +429,37 @@ pub(super) fn run_follower_session(
                 return Err(protocol_err("unexpected client frame received from primary"));
             }
         }
+        if !cfg.wal_receiver_status_interval.is_zero()
+            && last_status.elapsed() >= cfg.wal_receiver_status_interval
+        {
+            send_periodic_status_ack(&mut stream, shared, standby_id)?;
+            last_status = std::time::Instant::now();
+        }
     }
     let _ = send_repl_frame(&mut stream, &ReplFrame::Bye);
     let _ = stream.flush();
     Ok(())
+}
+
+fn send_periodic_status_ack(
+    stream: &mut TcpStream,
+    shared: &Arc<StandbyShared>,
+    standby_id: [u8; 16],
+) -> Result<()> {
+    let (writer_epoch, commit_seq, page_count) = {
+        let st = shared.status.lock().unwrap_or_else(|e| e.into_inner());
+        (st.writer_epoch, st.applied_commit_seq, st.applied_page_count)
+    };
+    send_repl_frame(
+        stream,
+        &ReplFrame::Ack(AckMsg {
+            commit_seq,
+            flushed_page_count: page_count,
+            writer_epoch,
+            standby_id,
+        }),
+    )?;
+    stream.flush().map_err(|e| PgError::io("standby status ack flush", &e))
 }
 
 #[cfg(test)]

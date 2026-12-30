@@ -240,14 +240,22 @@ pub fn parse_guc_duration_ms(raw: &str, default: std::time::Duration) -> std::ti
     let Ok(number) = trimmed[..split].parse::<u64>() else {
         return default;
     };
-    let unit = trimmed[split..].trim();
-    let multiplier: u64 = match unit {
-        "" | "ms" => 1,
-        "s" => 1_000,
-        "min" => 60_000,
-        "h" => 3_600_000,
-        "d" => 86_400_000,
-        _ => return default,
+    let unit = trimmed[split..].trim().to_ascii_lowercase();
+    let multiplier_ms: Option<u64> = match unit.as_str() {
+        "" | "ms" => Some(1),
+        "s" => Some(1_000),
+        "min" => Some(60_000),
+        "h" => Some(3_600_000),
+        "d" => Some(86_400_000),
+        "us" => {
+            return number
+                .checked_add(999)
+                .map_or(default, |n| std::time::Duration::from_millis(if number == 0 { 0 } else { n / 1_000 }));
+        }
+        _ => None,
+    };
+    let Some(multiplier) = multiplier_ms else {
+        return default;
     };
     match number.checked_mul(multiplier) {
         Some(ms) => std::time::Duration::from_millis(ms),

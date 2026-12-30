@@ -702,7 +702,8 @@ impl Session {
         self.listen.borrow_mut().queue_op(ListenOp::Listen(channel.to_string()));
         if self.guc.show("trace_notify").is_ok_and(|v| v == "on") {
             let pid = self.pid();
-            self.db.server_log(&format!("LOG:  {pid}: Async_Listen(\"{channel}\")"));
+            let ch = crate::log_prefix::sanitize_field(channel);
+            self.db.server_log(&format!("LOG:  {pid}: Async_Listen(\"{ch}\")"));
         }
         Ok(command("LISTEN"))
     }
@@ -719,7 +720,10 @@ impl Session {
         if self.guc.show("trace_notify").is_ok_and(|v| v == "on") {
             let pid = self.pid();
             match channel {
-                Some(c) => self.db.server_log(&format!("LOG:  {pid}: Async_Unlisten(\"{c}\")")),
+                Some(c) => {
+                    let ch = crate::log_prefix::sanitize_field(c);
+                    self.db.server_log(&format!("LOG:  {pid}: Async_Unlisten(\"{ch}\")"));
+                }
                 None => self.db.server_log(&format!("LOG:  {pid}: Async_UnlistenAll")),
             }
         }
@@ -733,7 +737,8 @@ impl Session {
         self.listen.borrow_mut().queue_notify(channel, payload.unwrap_or(""))?;
         if self.guc.show("trace_notify").is_ok_and(|v| v == "on") {
             let pid = self.pid();
-            self.db.server_log(&format!("LOG:  {pid}: Async_Notify(\"{channel}\")"));
+            let ch = crate::log_prefix::sanitize_field(channel);
+            self.db.server_log(&format!("LOG:  {pid}: Async_Notify(\"{ch}\")"));
         }
         Ok(command("NOTIFY"))
     }

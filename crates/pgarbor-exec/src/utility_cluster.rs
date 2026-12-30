@@ -58,7 +58,7 @@ pub fn exec_maintenance(
             if let Some(t0) = t0 {
                 let secs = t0.elapsed().as_secs_f64();
                 cx.se.services.server_log(&format!(
-                    "LOG:  checkpoint complete: wrote 0 buffers (0.0%), wrote 0 SLRU buffers; 0 WAL file(s) added, 0 removed, 0 recycled; write={secs:.3} s, sync=0.000 s, total={secs:.3} s; sync files=0, longest=0.000 s, average=0.000 s; distance=0 kB, estimate=0 kB; lsn=0/0, redo lsn=0/0"
+                    "LOG:  checkpoint complete: wrote 0 buffers (0.0%), wrote 0 SLRU buffers; 0 WAL file(s) added, 0 removed, 0 recycled; write={secs:.3} s, sync=0.000 s, total={secs:.3} s; sync files=0, longest=0.000 s, average=0.000 s; distance=0 kB, estimate=0 kB; lsn=0/00000000, redo lsn=0/00000000"
                 ));
             }
             Ok(ExecResult::command("CHECKPOINT"))
@@ -581,7 +581,7 @@ mod tests {
             "LOG:  checkpoint complete: wrote 0 buffers (0.0%), wrote 0 SLRU buffers; 0 WAL file(s) added, 0 removed, 0 recycled; write="
         ));
         assert!(logs[1].ends_with(
-            "sync files=0, longest=0.000 s, average=0.000 s; distance=0 kB, estimate=0 kB; lsn=0/0, redo lsn=0/0"
+            "sync files=0, longest=0.000 s, average=0.000 s; distance=0 kB, estimate=0 kB; lsn=0/00000000, redo lsn=0/00000000"
         ));
     }
 }

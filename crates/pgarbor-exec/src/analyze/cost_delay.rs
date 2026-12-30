@@ -43,18 +43,21 @@ fn parse_delay_ms(raw: &str) -> f64 {
     let Ok(val) = num_str.trim().parse::<f64>() else {
         return 0.0;
     };
+    if !val.is_finite() || val <= 0.0 {
+        return 0.0;
+    }
     let ms = val * scale;
-    if !ms.is_finite() || ms <= 0.0 {
-        0.0
-    } else {
+    if ms.is_finite() {
         ms.min(100.0)
+    } else {
+        100.0
     }
 }
 
 fn parse_clamped_i64(guc: &dyn GucAccess, name: &str, default: i64, min: i64, max: i64) -> i64 {
     guc.get(name)
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .map_or(default, |v| v.clamp(min, max))
+        .and_then(|s| s.trim().parse::<i128>().ok())
+        .map_or(default, |v| v.clamp(i128::from(min), i128::from(max)) as i64)
 }
 
 impl VacuumCostPolicy {
@@ -62,6 +65,9 @@ impl VacuumCostPolicy {
         let delay_ms = guc
             .get("vacuum_cost_delay")
             .map_or(0.0, |s| parse_delay_ms(&s));
+        if delay_ms <= 0.0 {
+            return Self::default();
+        }
         let limit = parse_clamped_i64(guc, "vacuum_cost_limit", 200, 1, 10_000);
         let page_hit = parse_clamped_i64(guc, "vacuum_cost_page_hit", 1, 0, 10_000);
         let page_miss = parse_clamped_i64(guc, "vacuum_cost_page_miss", 2, 0, 10_000);
@@ -154,15 +160,16 @@ impl VacuumCostBalance {
                     check_interrupts()?;
                     remaining = remaining.saturating_sub(slice);
                 }
+                self.total_delay_ms += msec;
+                self.sleep_count = self.sleep_count.saturating_add(1);
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
             check_interrupts()?;
+            self.total_delay_ms += msec;
+            self.sleep_count = self.sleep_count.saturating_add(1);
         }
-
-        self.total_delay_ms += msec;
-        self.sleep_count = self.sleep_count.saturating_add(1);
         Ok(())
     }
 }

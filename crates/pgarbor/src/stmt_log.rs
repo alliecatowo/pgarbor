@@ -200,6 +200,7 @@ pub(crate) struct StmtLogConfig {
     pub(crate) statement_sample_rate: f64,
     pub(crate) transaction_sample_rate: f64,
     pub(crate) parameter_max_length: i64,
+    pub(crate) parameter_max_length_on_error: i64,
     pub(crate) error_verbosity: LogErrorVerbosity,
     pub(crate) debug_print_parse: bool,
     pub(crate) debug_print_rewritten: bool,
@@ -227,6 +228,7 @@ impl Default for StmtLogConfig {
             statement_sample_rate: 1.0,
             transaction_sample_rate: 0.0,
             parameter_max_length: -1,
+            parameter_max_length_on_error: 0,
             error_verbosity: LogErrorVerbosity::Default,
             debug_print_parse: false,
             debug_print_rewritten: false,
@@ -264,6 +266,7 @@ impl StmtLogConfig {
         let statement_sample_rate = parse_rate(g, "log_statement_sample_rate", 1.0);
         let transaction_sample_rate = parse_rate(g, "log_transaction_sample_rate", 0.0);
         let parameter_max_length = guc_derive::int_setting(g, "log_parameter_max_length").unwrap_or(-1);
+        let parameter_max_length_on_error = guc_derive::int_setting(g, "log_parameter_max_length_on_error").unwrap_or(0);
         let error_verbosity = g
             .show("log_error_verbosity")
             .map(|v| LogErrorVerbosity::parse(&v))
@@ -298,6 +301,7 @@ impl StmtLogConfig {
             statement_sample_rate,
             transaction_sample_rate,
             parameter_max_length,
+            parameter_max_length_on_error,
             error_verbosity,
             debug_print_parse,
             debug_print_rewritten,
@@ -717,3 +721,6 @@ fn should_log_text(level: LogStatement, sql: &str) -> bool {
 #[cfg(test)]
 #[path = "stmt_log_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "stmt_log_guc_tests.rs"]
+mod guc_tests;

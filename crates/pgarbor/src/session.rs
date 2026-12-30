@@ -380,31 +380,17 @@ impl Session {
     }
 
     /// Formatted parameter list (`$1 = ...`) for a live portal, respecting
-    /// `log_parameter_max_length` (for wire-layer error logging).
+    /// `log_parameter_max_length_on_error` (default `0`: omit parameters on error) and
+    /// `log_min_messages` (for wire-layer error logging). Call *before* executing or describing
+    /// a portal because failure/completion may clear it.
     pub fn portal_params_detail(&self, name: &str) -> Option<String> {
-        let portal = self.portals.get(name)?;
-        let limit = self.stmt_log_config().parameter_max_length;
-        if portal.params.values.is_empty() || limit == 0 {
+        let cfg = self.stmt_log_config();
+        let limit = cfg.parameter_max_length_on_error;
+        if limit == 0 || cfg.log_min_messages > crate::stmt_log::LogMessageLevel::Error {
             return None;
         }
-        let mut parts = Vec::with_capacity(portal.params.values.len());
-        for (i, (ty, val)) in portal.params.types.iter().zip(portal.params.values.iter()).enumerate() {
-            let formatted = if val.is_null() {
-                "NULL".to_string()
-            } else {
-                let text = self
-                    .encode_value(*ty, val, crate::types::FormatCode::Text)
-                    .ok()
-                    .flatten()
-                    .and_then(|bytes| self.text_codec().ok()?.decode(&bytes).ok().map(Cow::into_owned));
-                match text {
-                    Some(s) => escape_param_controls(&crate::extended::quoted_parameter(&s, limit)),
-                    None => "...".to_string(),
-                }
-            };
-            parts.push(format!("${} = {formatted}", i + 1));
-        }
-        Some(parts.join(", "))
+        let portal = self.portals.get(name)?;
+        self.format_portal_params(portal, limit)
     }
 
     pub(crate) fn plan_cache_guc_snapshot(&self) -> PlanCacheGucSnapshot {
@@ -665,29 +651,4 @@ impl Session {
                     }
         });
     }
-}
-
-/// Escape control, bidi, and line-separator characters in logged portal parameters.
-fn escape_param_controls(s: &str) -> String {
-    if !s.chars().any(|c| {
-        c.is_control()
-            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
-    }) {
-        return s.to_owned();
-    }
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c.is_control()
-                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') =>
-            {
-                out.push('?');
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }

@@ -105,11 +105,11 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
         }
         Frontend::Describe { kind: TargetKind::Portal, name } => {
             let portal_sql = session.portal_sql(&name).map(str::to_owned);
+            let params_detail = session.portal_params_detail(&name);
             let cols = match session.describe_portal(&name) {
                 Ok(v) => v,
                 Err(e) => {
                     if let Some(sql) = portal_sql.as_deref() {
-                        let params_detail = session.portal_params_detail(&name);
                         session.log_error_statement(&e, sql, params_detail.as_deref());
                     }
                     return report_error(ctx, session, e);
@@ -128,6 +128,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
             let before_head = crate::logical_repl::capture_before_head(ctx.shared, session);
             let started = ctx.shared.config.metrics.as_ref().map(|_| std::time::Instant::now());
             let exec_sql = session.portal_sql(&portal).map(str::to_owned);
+            let params_detail = session.portal_params_detail(&portal);
             let exec_result = session.execute(&portal, if max_rows <= 0 { 0 } else { max_rows as u32 });
             if let Some(m) = &ctx.shared.config.metrics {
                 m.inc_queries();
@@ -139,7 +140,6 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
                 Ok(v) => v,
                 Err(e) => {
                     if let Some(sql) = exec_sql.as_deref() {
-                        let params_detail = session.portal_params_detail(&portal);
                         session.log_error_statement(&e, sql, params_detail.as_deref());
                     }
                     return report_error(ctx, session, e);

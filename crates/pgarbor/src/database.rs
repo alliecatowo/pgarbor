@@ -106,11 +106,12 @@ fn format_stderr_log_line_with(tz: &str, template: &str, message: &str) -> Strin
         is_session: false,
     };
     let prefix = crate::log_prefix::format_log_line_prefix(template, &ctx);
-    if !message.contains('\n') {
+    let trimmed = message.strip_suffix('\n').unwrap_or(message);
+    if !trimmed.contains('\n') {
         return format!("{prefix}{message}");
     }
     let mut out = String::with_capacity(prefix.len() + message.len() + 8);
-    let mut lines = message.split('\n');
+    let mut lines = trimmed.split('\n');
     if let Some(first) = lines.next() {
         out.push_str(&prefix);
         out.push_str(first);
@@ -119,6 +120,9 @@ fn format_stderr_log_line_with(tz: &str, template: &str, message: &str) -> Strin
         out.push('\n');
         out.push('\t');
         out.push_str(line);
+    }
+    if message.ends_with('\n') {
+        out.push('\n');
     }
     out
 }

@@ -144,6 +144,7 @@ impl TrackedGucState {
                     | "debug_discard_caches"
                     | "search_path"
                     | "log_min_error_statement"
+                    | "log_parameter_max_length_on_error"
             )
     }
 

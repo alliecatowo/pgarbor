@@ -697,7 +697,7 @@ impl Session {
 
     /// Format bound portal parameters for statement logging (`DETAIL:  parameters: $1 = ...`),
     /// respecting `log_parameter_max_length` (-1 = full, 0 = omit line per PG `BuildParamLogString`).
-    fn format_portal_params(&self, portal: &crate::portal::Portal, limit: i64) -> Option<String> {
+    pub(crate) fn format_portal_params(&self, portal: &crate::portal::Portal, limit: i64) -> Option<String> {
         if portal.params.values.is_empty() || limit == 0 {
             return None;
         }

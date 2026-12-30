@@ -62,7 +62,13 @@ fn resolve_wal_sender_timeout(shared: &Shared) -> Duration {
     shared
         .db
         .server_setting("wal_sender_timeout")
-        .and_then(|v| crate::session_loop::parse_pg_duration_ms(&v).ok())
+        .and_then(|v| {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || !trimmed.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            crate::session_loop::parse_pg_duration_ms(trimmed).ok()
+        })
         .map(Duration::from_millis)
         .unwrap_or(DEFAULT_WAL_SENDER_TIMEOUT)
 }

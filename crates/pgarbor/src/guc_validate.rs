@@ -494,7 +494,7 @@ fn timezone_value(text: &str) -> Result<String> {
 fn log_timezone_value(text: &str) -> Result<String> {
     let setting = parse_timezone_setting(text).map_err(|mut e| {
         e.sqlstate = SqlState::INVALID_PARAMETER_VALUE;
-        e.message = e.message.replace("\"TimeZone\"", "\"log_timezone\"");
+        e.message = e.message.replacen("\"TimeZone\"", "\"log_timezone\"", 1);
         e
     })?;
     Ok(setting_display(&setting))

@@ -496,15 +496,15 @@ impl SortOp {
                     if !all.is_empty() {
                         self.spill_run(ex, &mut all, &mut buf_bytes, &mut runs)?;
                     }
-                    let run_count = runs.len();
-                    let spilled = self.merge_all_runs(ex, runs, allowed_mem)?;
-                    self.spill_disk.flush_logs(ex.cx.se.services);
                     if trace_sort {
+                        let tapes = tuplesort_merge_order(allowed_mem);
                         ex.cx.se.services.server_log(&format!(
-                            "LOG:  switching to external sort with {run_count} runs: {}kB",
+                            "LOG:  switching to external sort with {tapes} tapes: {}kB",
                             self.spill_disk.peak_block_kilobytes(),
                         ));
                     }
+                    let spilled = self.merge_all_runs(ex, runs, allowed_mem)?;
+                    self.spill_disk.flush_logs(ex.cx.se.services);
                     self.spilled = Some(spilled);
                 }
             }
@@ -555,7 +555,7 @@ impl SortOp {
                 }
             };
             ex.cx.se.services.server_log(&format!(
-                "LOG:  {method} sort ended, {space_kind}: {kb}kB, elapsed {:.6}s",
+                "LOG:  {method} ended, {space_kind}: {kb}kB, elapsed {:.6}s",
                 t0.elapsed().as_secs_f64(),
             ));
         }
@@ -581,7 +581,7 @@ impl SortOp {
 
 fn sort_method_name(method: SortMethod) -> &'static str {
     match method {
-        SortMethod::InProgress => "still in progress",
+        SortMethod::InProgress => "quicksort",
         SortMethod::TopN => "top-N heapsort",
         SortMethod::Quicksort => "quicksort",
         SortMethod::ExternalSort => "external sort",
@@ -712,11 +712,19 @@ mod trace_sort_tests {
         assert_eq!(logs.len(), 2);
         assert!(logs[0].starts_with("LOG:  begin tuple sort: nkeys = 1, workMem = "));
         assert!(logs[0].ends_with(", randomAccess = f"));
-        assert!(logs[1].starts_with("LOG:  quicksort sort ended, Memory: "));
+        assert!(logs[1].starts_with("LOG:  quicksort ended, Memory: "));
 
         let top_logs = run_sort_with_guc(&[("trace_sort", "on")], rows, Some(2));
         assert_eq!(top_logs.len(), 2);
-        assert!(top_logs[1].starts_with("LOG:  top-N heapsort sort ended, Memory: "));
+        assert!(top_logs[1].starts_with("LOG:  top-N heapsort ended, Memory: "));
+    }
+
+    #[test]
+    fn trace_sort_empty_measured_never_logs_in_progress() {
+        assert_eq!(sort_method_name(SortMethod::InProgress), "quicksort");
+        let logs = run_sort_with_guc(&[("trace_sort", "on")], Vec::new(), None);
+        assert_eq!(logs.len(), 2);
+        assert!(!logs.iter().any(|l| l.contains("still in progress")), "{logs:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -727,7 +735,7 @@ mod trace_sort_tests {
             .collect();
         let logs = run_sort_with_guc(&[("trace_sort", "on"), ("work_mem", "64kB")], rows, None);
         assert!(logs.iter().any(|l| l.starts_with("LOG:  begin tuple sort: nkeys = 1, workMem = 64, randomAccess = f")));
-        assert!(logs.iter().any(|l| l.starts_with("LOG:  switching to external sort with ")));
-        assert!(logs.iter().any(|l| l.starts_with("LOG:  external merge sort ended, Disk: ")));
+        assert!(logs.iter().any(|l| l.starts_with("LOG:  switching to external sort with ") && l.contains(" tapes: ")));
+        assert!(logs.iter().any(|l| l.starts_with("LOG:  external merge ended, Disk: ")));
     }
 }

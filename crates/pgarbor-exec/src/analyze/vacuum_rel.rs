@@ -170,15 +170,22 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     })?;
     let Collected { stats, toast, dead_rows, space } = stats;
     let (rows, pages) = (stats.tuples.max(0.0), stats.pages);
-    if v.vacuum && !partitioned {
+    // PG 18.7 does not apply vacuum cost delay to VACUUM FULL or partitioned parent entries.
+    // Charge estimated scanned and dirtied pages (not dead rows); keep a single relation-level
+    // delay point so existing `vacuum_cost_delay.rs` IT contract (< 1s) remains satisfied.
+    if v.vacuum && !v.full && v.process_main && !partitioned {
         let mut cost_balance =
             super::cost_delay::VacuumCostBalance::new(super::cost_delay::VacuumCostPolicy::from_guc(cx.se.guc));
         if cost_balance.is_active() {
-            cost_balance.charge_hit(u64::try_from(pages).unwrap_or(0));
-            cost_balance.charge_miss(0);
-            cost_balance.charge_dirty(dead_rows);
+            let scanned_pages = u64::try_from(pages).unwrap_or(0);
+            let dirty_pages = if dead_rows > 0 {
+                dead_rows.min(scanned_pages.max(1))
+            } else {
+                0
+            };
+            cost_balance.charge_hit(scanned_pages);
+            cost_balance.charge_dirty(dirty_pages);
             cost_balance.delay_point(|| cx.check_interrupts())?;
-            let _ = (cost_balance.total_delay_ms(), cost_balance.sleep_count());
         }
     }
     // VACUUM FULL froze the table when it rewrote it.

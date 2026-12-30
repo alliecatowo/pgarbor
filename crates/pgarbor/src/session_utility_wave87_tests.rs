@@ -128,3 +128,6 @@ fn wave87_timezone_abbreviations_activity_truncation_and_obs_e2e() -> Result<()>
     assert!(len_bytes > 0, "expected non-empty truncated query");
     Ok(())
 }
+
+#[path = "session_utility_wave88_tests.rs"]
+mod session_utility_wave88_tests;

@@ -213,6 +213,7 @@ pub fn verify_pg_backup_tar(tar_path: &Path) -> Result<BridgeVerifyReport> {
     let mut member_hashes: BTreeMap<String, (u64, String)> = BTreeMap::new();
     let (mut pg_ver_raw, mut label_raw, mut manifest_raw) = (None, None, None);
     let mut header = [0u8; TAR_BLOCK];
+    let mut buf = vec![0u8; 32 * 1024];
     let mut saw_eof_blocks = false;
 
     while read_header_or_eof(&mut reader, &mut header, tar_path)? {
@@ -233,7 +234,7 @@ pub fn verify_pg_backup_tar(tar_path: &Path) -> Result<BridgeVerifyReport> {
         if capture && size > MAX_METADATA_MEMBER {
             return Err(error::corrupt(format!("tar metadata member \"{name}\" exceeds limit ({size} bytes)")));
         }
-        let (mut hasher, mut captured, mut remaining, mut buf) = (Sha256::new(), Vec::new(), size, vec![0u8; 32 * 1024]);
+        let (mut hasher, mut captured, mut remaining) = (Sha256::new(), Vec::new(), size);
         while remaining > 0 {
             let want = (remaining as usize).min(buf.len());
             reader.read_exact(&mut buf[..want]).map_err(|e| error::read_failed(tar_path, &e))?;
