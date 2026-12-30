@@ -6,9 +6,10 @@ use crate::btree::node::{
     decode_node, encode_raw_leaf, internal_cell_at, internal_child_for_header, internal_child_from,
     internal_header, leaf_apply_ops_raw, leaf_replace_same_size_inline, leaf_spans_into,
     max_inline_value, node_capacity, patch_internal_child_at, span_key, underflow_threshold,
-    write_node, InternalEntry, InternalNode, LeafEntry, LeafInPlaceOutcome, LeafNode, LeafSpan,
-    LeafValue, Node, RawLeafItem, INTERNAL_CELL_OVERHEAD, INTERNAL_HEADER_LEN, LEAF_CELL_OVERHEAD,
-    LEAF_HEADER_LEN, OVERFLOW_REF_LEN, SLOT_LEN, VTAG_INLINE, VTAG_OVERFLOW,
+    write_node, InternalEntry, InternalNode, InternalNodeSlice, InternalSearchStart, LeafEntry,
+    LeafInPlaceOutcome, LeafNode, LeafSpan, LeafValue, Node, RawLeafItem, INTERNAL_CELL_OVERHEAD,
+    INTERNAL_HEADER_LEN, LEAF_CELL_OVERHEAD, LEAF_HEADER_LEN, OVERFLOW_REF_LEN, SLOT_LEN,
+    VTAG_INLINE, VTAG_OVERFLOW,
 };
 use crate::batch::SortedRun;
 use crate::btree::overflow::{release_overflow, write_overflow};
@@ -75,22 +76,45 @@ fn emit_staged_leaf(
     sink.cow_write(old_page, PageKind::Leaf, payload)
 }
 
-/// Rebalance two adjacent buffered leaves `(held, open)` when `open_bytes < min_fill`.
-/// Returns `(first_len_in_combined, second_exists)` via mutating `held`/`open` into at most two
-/// non-empty leaves written to `sink`.
-#[allow(clippy::too_many_arguments)]
-fn flush_last_two_leaves<'a>(
-    sink: &mut dyn PageSink,
-    held: &mut Vec<StagedLeafItem<'a>>,
-    held_bytes: usize,
-    open: &mut Vec<StagedLeafItem<'a>>,
-    open_bytes: usize,
-    lower: &mut Vec<u8>,
-    old_page: &mut PageId,
+/// Buffered entries for a single leaf during streaming zero-decode merge.
+struct BufferedLeaf<'a> {
+    items: Vec<StagedLeafItem<'a>>,
+    bytes: usize,
+}
+
+/// Output tracking state shared across leaf flushes in a streaming merge.
+struct LeafOut {
+    lower: Vec<u8>,
+    old_page: PageId,
+    pieces: Vec<Piece>,
+}
+
+/// Sizing and fill configuration for flushing buffered leaves.
+#[derive(Clone, Copy)]
+struct FlushLeafCfg {
     cap: usize,
     min_fill: usize,
     append: bool,
-    pieces: &mut Vec<Piece>,
+}
+
+/// Target leaf page and routing context for streaming zero-decode leaf merges.
+pub(crate) struct LeafMergeTarget<'a> {
+    pub(crate) page: PageId,
+    pub(crate) payload: &'a [u8],
+    pub(crate) spans: &'a [LeafSpan],
+    pub(crate) lower: Vec<u8>,
+    pub(crate) append: bool,
+    pub(crate) is_root: bool,
+}
+
+/// Rebalance two adjacent buffered leaves `(held, open)` when `open.bytes < cfg.min_fill`.
+/// Writes at most two non-empty leaves to `sink` and appends them to `out.pieces`.
+fn flush_last_two_leaves<'a>(
+    sink: &mut dyn PageSink,
+    held: &mut BufferedLeaf<'a>,
+    open: &mut BufferedLeaf<'a>,
+    out: &mut LeafOut,
+    cfg: FlushLeafCfg,
 ) -> Result<()> {
     let take_page = |old: &mut PageId| -> PageId { std::mem::replace(old, PageId::NONE) };
     let take_lower = |pieces_empty: bool, lower: &mut Vec<u8>, first_key: &[u8]| -> Vec<u8> {
@@ -100,47 +124,47 @@ fn flush_last_two_leaves<'a>(
             first_key.to_vec()
         }
     };
-    if held.is_empty() {
-        let p = take_page(old_page);
-        let k = take_lower(pieces.is_empty(), lower, open[0].key);
-        let id = emit_staged_leaf(sink, p, open, open_bytes, cap)?;
-        pieces.push((k, id));
+    if held.items.is_empty() {
+        let p = take_page(&mut out.old_page);
+        let k = take_lower(out.pieces.is_empty(), &mut out.lower, open.items[0].key);
+        let id = emit_staged_leaf(sink, p, &open.items, open.bytes, cfg.cap)?;
+        out.pieces.push((k, id));
         return Ok(());
     }
-    if append || open_bytes >= min_fill {
-        let p1 = take_page(old_page);
-        let k1 = take_lower(pieces.is_empty(), lower, held[0].key);
-        let id1 = emit_staged_leaf(sink, p1, held, held_bytes, cap)?;
-        pieces.push((k1, id1));
-        let p2 = take_page(old_page);
-        let k2 = take_lower(pieces.is_empty(), lower, open[0].key);
-        let id2 = emit_staged_leaf(sink, p2, open, open_bytes, cap)?;
-        pieces.push((k2, id2));
+    if cfg.append || open.bytes >= cfg.min_fill {
+        let p1 = take_page(&mut out.old_page);
+        let k1 = take_lower(out.pieces.is_empty(), &mut out.lower, held.items[0].key);
+        let id1 = emit_staged_leaf(sink, p1, &held.items, held.bytes, cfg.cap)?;
+        out.pieces.push((k1, id1));
+        let p2 = take_page(&mut out.old_page);
+        let k2 = take_lower(out.pieces.is_empty(), &mut out.lower, open.items[0].key);
+        let id2 = emit_staged_leaf(sink, p2, &open.items, open.bytes, cfg.cap)?;
+        out.pieces.push((k2, id2));
         return Ok(());
     }
-    let total_payload = (held_bytes - LEAF_HEADER_LEN) + (open_bytes - LEAF_HEADER_LEN);
-    if LEAF_HEADER_LEN + total_payload <= cap {
-        held.extend_from_slice(open);
-        let p = take_page(old_page);
-        let k = take_lower(pieces.is_empty(), lower, held[0].key);
-        let id = emit_staged_leaf(sink, p, held, LEAF_HEADER_LEN + total_payload, cap)?;
-        pieces.push((k, id));
+    let total_payload = (held.bytes - LEAF_HEADER_LEN) + (open.bytes - LEAF_HEADER_LEN);
+    if LEAF_HEADER_LEN + total_payload <= cfg.cap {
+        held.items.extend_from_slice(&open.items);
+        let p = take_page(&mut out.old_page);
+        let k = take_lower(out.pieces.is_empty(), &mut out.lower, held.items[0].key);
+        let id = emit_staged_leaf(sink, p, &held.items, LEAF_HEADER_LEN + total_payload, cfg.cap)?;
+        out.pieces.push((k, id));
         return Ok(());
     }
     // Split `held ++ open` near the byte midpoint so both leaves stay balanced within `cap`.
-    let held_len = held.len();
-    held.extend_from_slice(open);
-    let n = held.len();
+    let held_len = held.items.len();
+    held.items.extend_from_slice(&open.items);
+    let n = held.items.len();
     let target_half = total_payload / 2;
     let mut acc = 0usize;
     let mut split = held_len.min(n - 1);
-    let mut left_bytes = held_bytes;
+    let mut left_bytes = held.bytes;
     let mut best_diff = usize::MAX;
-    for (i, item) in held[..n - 1].iter().enumerate() {
+    for (i, item) in held.items[..n - 1].iter().enumerate() {
         acc += item.cost;
         let lb = LEAF_HEADER_LEN + acc;
         let rb = LEAF_HEADER_LEN + (total_payload - acc);
-        if lb <= cap && rb <= cap {
+        if lb <= cfg.cap && rb <= cfg.cap {
             let diff = lb.abs_diff(rb);
             if diff < best_diff || (acc >= target_half && diff == best_diff) {
                 best_diff = diff;
@@ -150,68 +174,62 @@ fn flush_last_two_leaves<'a>(
         }
     }
     let right_bytes = LEAF_HEADER_LEN + (total_payload - (left_bytes - LEAF_HEADER_LEN));
-    let left_slice = &held[..split];
-    let right_slice = &held[split..];
-    let p1 = take_page(old_page);
-    let k1 = take_lower(pieces.is_empty(), lower, left_slice[0].key);
-    let id1 = emit_staged_leaf(sink, p1, left_slice, left_bytes, cap)?;
-    pieces.push((k1, id1));
-    let p2 = take_page(old_page);
-    let k2 = take_lower(pieces.is_empty(), lower, right_slice[0].key);
-    let id2 = emit_staged_leaf(sink, p2, right_slice, right_bytes, cap)?;
-    pieces.push((k2, id2));
+    let left_slice = &held.items[..split];
+    let right_slice = &held.items[split..];
+    let p1 = take_page(&mut out.old_page);
+    let k1 = take_lower(out.pieces.is_empty(), &mut out.lower, left_slice[0].key);
+    let id1 = emit_staged_leaf(sink, p1, left_slice, left_bytes, cfg.cap)?;
+    out.pieces.push((k1, id1));
+    let p2 = take_page(&mut out.old_page);
+    let k2 = take_lower(out.pieces.is_empty(), &mut out.lower, right_slice[0].key);
+    let id2 = emit_staged_leaf(sink, p2, right_slice, right_bytes, cfg.cap)?;
+    out.pieces.push((k2, id2));
     Ok(())
 }
 
 /// Core streaming zero-decode leaf merge shared by `apply_sorted(&[Op])` and
 /// `bulk::apply_sorted_run(&SortedRun)`. Holds at most two leaves of borrowed slices in memory.
-#[allow(clippy::too_many_arguments)]
 fn merge_leaf_streaming<'a>(
     sink: &mut dyn PageSink,
-    page: PageId,
-    payload: &'a [u8],
-    spans: &[LeafSpan],
-    mut lower: Vec<u8>,
+    target: LeafMergeTarget<'a>,
     mut next_op: impl FnMut() -> Option<(&'a [u8], Option<&'a [u8]>)>,
     ops_len_hint: usize,
-    append: bool,
-    is_root: bool,
 ) -> Result<LeafMergeOutcome> {
+    let LeafMergeTarget { page, payload, spans, lower, append, is_root } = target;
     let ps = sink.page_size();
     let cap = node_capacity(ps);
     let fill_limit = cap * crate::btree::bulk::BULK_FILL_PERCENT / 100;
     let min_fill = cap / 2;
     let underflow = underflow_threshold(ps);
 
-    let mut held: Vec<StagedLeafItem<'a>> = Vec::new();
-    let mut held_bytes = 0usize;
-    let mut open: Vec<StagedLeafItem<'a>> = Vec::with_capacity((spans.len() + ops_len_hint).min(256));
-    let mut open_bytes = LEAF_HEADER_LEN;
-    let mut pieces: Vec<Piece> = Vec::new();
-    let mut old_page = page;
+    let mut held: BufferedLeaf<'a> = BufferedLeaf { items: Vec::new(), bytes: 0 };
+    let mut open: BufferedLeaf<'a> = BufferedLeaf {
+        items: Vec::with_capacity((spans.len() + ops_len_hint).min(256)),
+        bytes: LEAF_HEADER_LEN,
+    };
+    let mut out = LeafOut { lower, old_page: page, pieces: Vec::new() };
     let mut changed = false;
     let mut cur_op = next_op();
     let mut span_idx = 0usize;
 
     let mut push_item = |item: StagedLeafItem<'a>| -> Result<()> {
-        if !open.is_empty() && open_bytes + item.cost > fill_limit {
-            if !held.is_empty() {
-                let p = std::mem::replace(&mut old_page, PageId::NONE);
-                let k = if pieces.is_empty() {
-                    std::mem::take(&mut lower)
+        if !open.items.is_empty() && open.bytes + item.cost > fill_limit {
+            if !held.items.is_empty() {
+                let p = std::mem::replace(&mut out.old_page, PageId::NONE);
+                let k = if out.pieces.is_empty() {
+                    std::mem::take(&mut out.lower)
                 } else {
-                    held[0].key.to_vec()
+                    held.items[0].key.to_vec()
                 };
-                let id = emit_staged_leaf(sink, p, &held, held_bytes, cap)?;
-                pieces.push((k, id));
-                held.clear();
+                let id = emit_staged_leaf(sink, p, &held.items, held.bytes, cap)?;
+                out.pieces.push((k, id));
+                held.items.clear();
             }
             std::mem::swap(&mut held, &mut open);
-            held_bytes = open_bytes;
-            open_bytes = LEAF_HEADER_LEN;
+            open.bytes = LEAF_HEADER_LEN;
         }
-        open_bytes += item.cost;
-        open.push(item);
+        open.bytes += item.cost;
+        open.items.push(item);
         Ok(())
     };
 
@@ -317,31 +335,19 @@ fn merge_leaf_streaming<'a>(
     if !changed {
         return Ok(LeafMergeOutcome::Unchanged);
     }
-    if open.is_empty() && held.is_empty() {
+    if open.items.is_empty() && held.items.is_empty() {
         // Empty leaf must be removed by caller's `apply_node` path.
         return Ok(LeafMergeOutcome::Fallback);
     }
     // Single-leaf underflow check before writing anything.
-    if pieces.is_empty() && held.is_empty() && !is_root && !append && open_bytes < underflow {
+    if out.pieces.is_empty() && held.items.is_empty() && !is_root && !append && open.bytes < underflow {
         return Ok(LeafMergeOutcome::Fallback);
     }
     // If rebalancing would still leave either leaf below `underflow`, wait — we should have
     // caught it only when `held.is_empty()` or `total <= cap`. Whenever two full-target leaves
     // are split near midpoint, both are well above `underflow = cap / 4`.
-    flush_last_two_leaves(
-        sink,
-        &mut held,
-        held_bytes,
-        &mut open,
-        open_bytes,
-        &mut lower,
-        &mut old_page,
-        cap,
-        min_fill,
-        append,
-        &mut pieces,
-    )?;
-    Ok(LeafMergeOutcome::Written(pieces))
+    flush_last_two_leaves(sink, &mut held, &mut open, &mut out, FlushLeafCfg { cap, min_fill, append })?;
+    Ok(LeafMergeOutcome::Written(out.pieces))
 }
 
 /// Pre-check whether `ops` can be safely merged on the zero-decode streaming leaf path
@@ -365,16 +371,10 @@ fn ops_touch_overflow<'a>(
 
 /// Merge a validated raw leaf page with sorted `ops` directly into packed leaf page(s) in one
 /// linear pass with zero `LeafEntry` allocations.
-#[allow(clippy::too_many_arguments)]
-fn apply_leaf_ops_streaming(
+fn apply_leaf_ops_streaming<'a>(
     sink: &mut dyn PageSink,
-    page: PageId,
-    payload: &[u8],
-    spans: &[LeafSpan],
-    lower: Vec<u8>,
-    ops: &[Op<'_>],
-    append: bool,
-    is_root: bool,
+    target: LeafMergeTarget<'a>,
+    ops: &[Op<'a>],
 ) -> Result<LeafMergeOutcome> {
     let ps = sink.page_size();
     let max_inline = max_inline_value(ps);
@@ -391,7 +391,7 @@ fn apply_leaf_ops_streaming(
             return Ok(LeafMergeOutcome::Fallback);
         }
     }
-    if ops_touch_overflow(payload, spans, ops) {
+    if ops_touch_overflow(target.payload, target.spans, ops) {
         return Ok(LeafMergeOutcome::Fallback);
     }
     // Single-leaf delete/shrink safety: if the leaf is small enough that `held` could be empty and
@@ -405,26 +405,20 @@ fn apply_leaf_ops_streaming(
         }
         item
     };
-    merge_leaf_streaming(sink, page, payload, spans, lower, next_op, ops.len(), append, is_root)
+    merge_leaf_streaming(sink, target, next_op, ops.len())
 }
 
 /// Merge a validated raw leaf page with a pre-validated strictly ascending inline `SortedRun`
 /// directly into packed leaf page(s) in one linear pass with zero `ops` Vec and zero `LeafEntry`
 /// allocations.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_leaf_run_streaming(
+pub(crate) fn apply_leaf_run_streaming<'a>(
     sink: &mut dyn PageSink,
-    page: PageId,
-    payload: &[u8],
-    spans: &[LeafSpan],
-    lower: Vec<u8>,
-    run: &SortedRun,
-    append: bool,
-    is_root: bool,
+    target: LeafMergeTarget<'a>,
+    run: &'a SortedRun,
 ) -> Result<LeafMergeOutcome> {
-    for s in spans {
+    for s in target.spans {
         if s.vtag == VTAG_OVERFLOW {
-            let k = span_key(payload, s);
+            let k = span_key(target.payload, s);
             if run.binary_search_key(k).is_ok() {
                 return Ok(LeafMergeOutcome::Fallback);
             }
@@ -440,7 +434,7 @@ pub(crate) fn apply_leaf_run_streaming(
         idx += 1;
         Some((k, Some(v)))
     };
-    merge_leaf_streaming(sink, page, payload, spans, lower, next_op, n, append, is_root)
+    merge_leaf_streaming(sink, target, next_op, n)
 }
 
 /// Build internal node level(s) bottom-up from already-written `pieces` starting at `start_level`.

@@ -59,13 +59,15 @@ pub(super) fn apply_node(
                     .is_none_or(|last| ops.first().is_some_and(|op| op.0 > span_key(&page_ref.payload, last)));
             let outcome = apply_leaf_ops_streaming(
                 sink,
-                page,
-                &page_ref.payload,
-                &spans,
-                lower.clone(),
+                LeafMergeTarget {
+                    page,
+                    payload: &page_ref.payload,
+                    spans: &spans,
+                    lower: lower.clone(),
+                    append,
+                    is_root: depth == 0,
+                },
                 ops,
-                append,
-                depth == 0,
             )?;
             scratch.leaf = spans;
             match outcome {

@@ -333,13 +333,15 @@ pub(super) fn try_apply_run_single_leaf(sink: &mut dyn PageSink, root: PageId, r
         && spans.last().is_none_or(|last| first_key > span_key(&leaf_payload.payload, last));
     let outcome = crate::btree::apply::apply_leaf_run_streaming(
         sink,
-        id,
-        &leaf_payload.payload,
-        &spans,
-        Vec::new(),
+        crate::btree::apply::LeafMergeTarget {
+            page: id,
+            payload: &leaf_payload.payload,
+            spans: &spans,
+            lower: Vec::new(),
+            append,
+            is_root: path.is_empty(),
+        },
         run,
-        append,
-        path.is_empty(),
     )?;
     drop(leaf_payload);
     let mut cur_pieces = match outcome {

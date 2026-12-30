@@ -415,22 +415,35 @@ pub(crate) struct InternalRoute {
     pub(crate) child_off: usize,
 }
 
-/// Binary-search `slot[start_idx..nkeys]` directly for the child covering `key`, given the
-/// lower-bound child `(child, child_off)` and optional separator `lo_key` already verified to
-/// satisfy `lo_key <= key`. Validates every probed cell (slot bounds, cell bounds, null child
-/// pointer, and strict ascending order among probed separators).
-#[allow(clippy::too_many_arguments)]
+/// Validated internal node header slice parameters for direct slot binary search.
+#[derive(Clone, Copy)]
+pub(crate) struct InternalNodeSlice<'a> {
+    pub(crate) id: PageId,
+    pub(crate) payload: &'a [u8],
+    pub(crate) nkeys: usize,
+    pub(crate) slots_end: usize,
+}
+
+/// Starting lower-bound cursor for `internal_child_from`.
+#[derive(Clone, Copy)]
+pub(crate) struct InternalSearchStart<'a> {
+    pub(crate) start_idx: usize,
+    pub(crate) child: PageId,
+    pub(crate) child_off: usize,
+    pub(crate) lo_key: Option<&'a [u8]>,
+}
+
+/// Binary-search `slot[start.start_idx..node.nkeys]` directly for the child covering `key`, given
+/// the lower-bound child `(start.child, start.child_off)` and optional separator `start.lo_key`
+/// already verified to satisfy `lo_key <= key`. Validates every probed cell (slot bounds, cell
+/// bounds, null child pointer, and strict ascending order among probed separators).
 pub(crate) fn internal_child_from<'a>(
-    id: PageId,
-    payload: &'a [u8],
-    start_idx: usize,
-    nkeys: usize,
-    slots_end: usize,
-    mut child: PageId,
-    mut child_off: usize,
-    mut lo_key: Option<&'a [u8]>,
+    node: InternalNodeSlice<'a>,
+    start: InternalSearchStart<'a>,
     key: &[u8],
 ) -> Result<InternalRoute> {
+    let InternalNodeSlice { id, payload, nkeys, slots_end } = node;
+    let InternalSearchStart { start_idx, mut child, mut child_off, mut lo_key } = start;
     let mut lo = start_idx;
     let mut hi = nkeys;
     let mut hi_key: Option<&'a [u8]> = None;
@@ -471,7 +484,11 @@ pub(crate) fn internal_child_for_header(
     slots_end: usize,
     key: &[u8],
 ) -> Result<InternalRoute> {
-    internal_child_from(id, payload, 0, nkeys, slots_end, first_child, 4, None, key)
+    internal_child_from(
+        InternalNodeSlice { id, payload, nkeys, slots_end },
+        InternalSearchStart { start_idx: 0, child: first_child, child_off: 4, lo_key: None },
+        key,
+    )
 }
 
 /// Direct O(log N) binary-search routing on an internal node payload (header + probed cells).
