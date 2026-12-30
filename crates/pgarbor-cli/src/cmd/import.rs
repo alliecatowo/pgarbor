@@ -287,10 +287,21 @@ mod tests {
         assert!(stderr.contains("unknown option: bogus"), "stderr: {stderr}");
         assert!(stdout.contains("ok\n2\n"), "expected second query to run: {stdout}");
 
-        // Unknown send command still returns 0A000 (CLI-09).
-        let mut ctx = Ctx::with_sinks(false, Box::new(Buf::default()), Box::new(Buf::default()));
-        let err = import_items(&mut ctx, &args, &mut session, "main", Box::new(Cursor::new("SELECT 1 \\crosstabview\n".as_bytes()))).expect_err("crosstabview");
-        assert!(err.message.contains("crosstabview"), "unexpected error: {}", err.message);
+        // \crosstabview pivots 3-column results and reports PG 18.7 diagnostics on invalid ones.
+        let (out, err) = (Buf::default(), Buf::default());
+        let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+        let exit = import_items(&mut ctx, &args, &mut session, "main", Box::new(Cursor::new("VALUES ('r1','c1',1),('r2','c2',2) \\crosstabview\n".as_bytes()))).expect("crosstabview ok");
+        let stdout = String::from_utf8_lossy(&out.0.lock().expect("lock")).into_owned();
+        let stderr = String::from_utf8_lossy(&err.0.lock().expect("lock")).into_owned();
+        assert_eq!(exit, Exit::OK, "stderr: {stderr}");
+        assert!(stdout.contains("c1") && stdout.contains("c2"), "stdout: {stdout}");
+
+        let (out, err) = (Buf::default(), Buf::default());
+        let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+        let exit = import_items(&mut ctx, &args, &mut session, "main", Box::new(Cursor::new("SELECT 1 \\crosstabview\n".as_bytes()))).expect("crosstabview diag");
+        let stderr = String::from_utf8_lossy(&err.0.lock().expect("lock")).into_owned();
+        assert_eq!(exit, Exit::FAILURE);
+        assert!(stderr.contains("\\crosstabview: query must return at least three columns"), "stderr: {stderr}");
 
         session.close();
         db.close().expect("close");

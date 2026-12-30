@@ -6,10 +6,9 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 use pgarbor::{FormatCode, Session, StatementOutput, StatementResult};
-use pgarbor_common::PgError;
 
 use crate::cli::FormatArg;
-use crate::cmd::shell;
+use crate::cmd::{shell, shell_crosstab};
 use crate::cmd::shell_meta::{self, ShellSettings};
 use crate::cmd::shell_tools;
 use crate::ctx::{CliError, CliResult, Ctx};
@@ -34,8 +33,9 @@ pub(crate) fn run_sent(ctx: &mut Ctx, session: &mut Session, settings: &mut Shel
         "gset" => gset(ctx, session, settings, item, &sql, &arg),
         "gexec" => gexec(ctx, session, settings, item, &sql),
         "gdesc" => gdesc(ctx, session, settings, item, &sql),
+        "crosstabview" => shell_crosstab::run(ctx, session, settings, item, &sql, &arg),
         "watch" => shell_tools::watch_sql(ctx, session, settings, branch, &sql, &arg).map(drop),
-        _ => Err(CliError::from(PgError::unimplemented("CLI-09", format!("\\{name}")))),
+        other => Err(CliError::internal(format!("unexpected send command \\{other}"))),
     }
 }
 
@@ -232,7 +232,7 @@ fn file_result(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetting
 
 /// Runs the statement without printing its rows: the notices and the errors are printed, and a
 /// last result that is not a row set is printed as psql prints it.
-fn run_quiet(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, sql: &str) -> CliResult<Option<Vec<StatementOutput>>> {
+pub(super) fn run_quiet(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, sql: &str) -> CliResult<Option<Vec<StatementOutput>>> {
     if settings.disconnected {
         writeln!(ctx.err, "{}", shell_meta::NOT_CONNECTED).map_err(CliError::from)?;
         ctx.failed = true;

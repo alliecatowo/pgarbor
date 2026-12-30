@@ -43,6 +43,7 @@ pub mod schema;
 pub mod serve;
 pub mod shadow;
 pub mod shell;
+pub mod shell_crosstab;
 pub mod shell_describe;
 pub mod shell_describe_verbose;
 pub mod shell_echo;

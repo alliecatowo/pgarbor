@@ -121,10 +121,18 @@ fn g_options_apply_and_restore_display_on_success_and_error() {
     assert_eq!(std::fs::read_to_string(&out_file).expect("read"), "a,b\n1,2\n");
     assert_eq!(settings.display, saved);
 
-    // \crosstabview stays unimplemented (CLI-09).
-    let mut ctx = Ctx::with_sinks(false, Box::new(Buf::default()), Box::new(Buf::default()));
-    let err = run_sent(&mut ctx, &mut session, &mut settings, "main", &sent_item("SELECT 1", "\\crosstabview"), "\\crosstabview").expect_err("crosstabview");
-    assert!(err.message.contains("crosstabview"), "unexpected error: {}", err.message);
+    // \crosstabview pivots 3-column results and reports PG 18.7 diagnostics on invalid ones.
+    let (out, err) = (Buf::default(), Buf::default());
+    let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+    run_sent(&mut ctx, &mut session, &mut settings, "main", &sent_item("VALUES ('r1','c1',1),('r2','c2',2)", "\\crosstabview"), "\\crosstabview").expect("crosstabview ok");
+    assert!(!ctx.failed, "stderr: {}", text(&err));
+    assert!(text(&out).contains("c1") && text(&out).contains("c2"), "stdout: {}", text(&out));
+
+    let (out, err) = (Buf::default(), Buf::default());
+    let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+    run_sent(&mut ctx, &mut session, &mut settings, "main", &sent_item("SELECT 1", "\\crosstabview"), "\\crosstabview").expect("crosstabview diag");
+    assert!(ctx.failed);
+    assert!(text(&err).contains("\\crosstabview: query must return at least three columns"), "stderr: {}", text(&err));
 
     session.close();
     db.close().expect("close");
