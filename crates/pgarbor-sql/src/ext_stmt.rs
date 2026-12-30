@@ -305,12 +305,11 @@ pub struct FunctionSig {
 }
 
 /// `stats_param` of CREATE STATISTICS.
-#[allow(clippy::large_enum_variant, reason = "Public AST enum StatsKeyAst; boxing Expr would break downstream callers.")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum StatsKeyAst {
     Column(Ident),
     /// A function call or a parenthesized expression.
-    Expr(Expr),
+    Expr(Box<Expr>),
 }
 
 /// One item of CREATE STATISTICS ... FROM.
