@@ -84,6 +84,7 @@ tempfile = "3"
 # (they are not compiled by it, and clippy.toml covers `--all-targets` runs).
 [workspace.lints.rust]
 unused = { level = "warn", priority = -1 }
+unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
@@ -93,6 +94,8 @@ todo = "deny"
 unimplemented = "deny"
 dbg_macro = "deny"
 result_large_err = "deny"
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
 
 [profile.dev]
 debug = 0

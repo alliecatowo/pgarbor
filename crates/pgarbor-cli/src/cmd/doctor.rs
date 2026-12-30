@@ -138,11 +138,15 @@ fn is_file_locked_by_other(path: &Path) -> bool {
         let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
             return false;
         };
+        // SAFETY: `file` is an open `File` live for this scope, so `as_raw_fd()` yields a valid
+        // descriptor; `flock` takes integer arguments and touches no user memory.
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
             return err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN);
         }
+        // SAFETY: `file` is still open and exclusively locked by this fd; `flock(LOCK_UN)` takes
+        // integer arguments and touches no user memory.
         unsafe {
             let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
         }

@@ -18,6 +18,8 @@ impl ChildGuard {
     fn terminate(&mut self) {
         #[cfg(unix)]
         {
+            // SAFETY: `self.0.id()` is the PID of the child process owned by this guard; `kill`
+            // takes integer arguments and accesses no Rust memory.
             unsafe {
                 libc::kill(self.0.id() as i32, libc::SIGTERM);
             }

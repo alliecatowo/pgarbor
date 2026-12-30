@@ -117,6 +117,8 @@ unsafe fn str_arg<'a>(p: *const c_char, what: &str) -> Result<&'a str, i32> {
     if p.is_null() {
         return Err(fail("22023", &format!("{what} must not be NULL")));
     }
+    // SAFETY: `p` was checked non-NULL above; caller guarantees it points to a valid
+    // NUL-terminated C string readable for lifetime `'a`.
     match unsafe { CStr::from_ptr(p) }.to_str() {
         Ok(s) => Ok(s),
         Err(_) => Err(fail("22021", &format!("{what} is not valid UTF-8"))),
@@ -126,7 +128,12 @@ unsafe fn str_arg<'a>(p: *const c_char, what: &str) -> Result<&'a str, i32> {
 /// # Safety
 /// If `p` is non-NULL, it must point to a valid NUL-terminated C string readable for `'a`.
 unsafe fn opt_str_arg<'a>(p: *const c_char, what: &str) -> Result<Option<&'a str>, i32> {
-    if p.is_null() { Ok(None) } else { unsafe { str_arg(p, what) }.map(Some) }
+    if p.is_null() {
+        Ok(None)
+    } else {
+        // SAFETY: `p` is non-NULL and caller guarantees it points to a valid NUL-terminated C string for `'a`.
+        unsafe { str_arg(p, what) }.map(Some)
+    }
 }
 
 /// # Safety
@@ -209,9 +216,12 @@ pub unsafe extern "C" fn pga_open(path: *const c_char, flags: u32, out: *mut u64
         let path = if path.is_null() && (flags & PGA_OPEN_MEMORY) != 0 {
             ""
         } else {
+            // SAFETY: Caller guarantees non-NULL `path` points to a valid NUL-terminated C string;
+            // `str_arg` handles NULL by returning error 22023.
             unsafe { str_arg(path, "path") }?
         };
         let h = map_ffi(ffi::db_open(path, flags))?;
+        // SAFETY: `out` was checked non-NULL above; caller guarantees it is aligned and writable for one `u64`.
         unsafe { *out = h };
         Ok(0)
     })
@@ -240,6 +250,8 @@ pub unsafe extern "C" fn pga_session_open(
         if out.is_null() {
             return Err(fail("22023", "out must not be NULL"));
         }
+        // SAFETY: Caller guarantees any non-NULL pointer among `branch`, `user`, `dbname` points to
+        // a valid NUL-terminated C string for the duration of this call.
         let (branch, user, dbname) = unsafe {
             (
                 opt_str_arg(branch, "branch")?.unwrap_or("main"),
@@ -248,6 +260,7 @@ pub unsafe extern "C" fn pga_session_open(
             )
         };
         let h = map_ffi(ffi::session_open(db, branch, user, dbname))?;
+        // SAFETY: `out` was checked non-NULL above; caller guarantees it is aligned and writable for one `u64`.
         unsafe { *out = h };
         Ok(0)
     })
@@ -269,8 +282,10 @@ pub unsafe extern "C" fn pga_exec(session: u64, sql: *const c_char, out: *mut *m
         if out.is_null() {
             return Err(fail("22023", "out must not be NULL"));
         }
+        // SAFETY: Caller guarantees non-NULL `sql` points to a valid NUL-terminated C string for this call.
         let sql = unsafe { str_arg(sql, "sql") }?;
         let r = map_ffi(ffi::exec(session, sql))?;
+        // SAFETY: `out` was checked non-NULL above; caller guarantees it is aligned and writable for one `*mut PgaResult`.
         unsafe { *out = Box::into_raw(Box::new(convert(r))) };
         Ok(0)
     })
@@ -293,9 +308,13 @@ pub unsafe extern "C" fn pga_exec_params(
         if out.is_null() {
             return Err(fail("22023", "out must not be NULL"));
         }
+        // SAFETY: Caller guarantees non-NULL `sql` points to a valid NUL-terminated C string for this call.
         let sql = unsafe { str_arg(sql, "sql") }?;
+        // SAFETY: Caller guarantees that if `nparams > 0`, `params` points to `nparams` readable pointers
+        // that are each NULL or a valid NUL-terminated C string.
         let ps = unsafe { parse_params(nparams, params) }?;
         let r = map_ffi(ffi::exec_params(session, sql, &ps))?;
+        // SAFETY: `out` was checked non-NULL above; caller guarantees it is aligned and writable for one `*mut PgaResult`.
         unsafe { *out = Box::into_raw(Box::new(convert(vec![r]))) };
         Ok(0)
     })
@@ -314,7 +333,10 @@ pub unsafe extern "C" fn pga_exec_params_json(
     params: *const *const c_char,
 ) -> *mut c_char {
     run_ptr(|| {
+        // SAFETY: Caller guarantees non-NULL `sql` points to a valid NUL-terminated C string for this call.
         let sql = unsafe { str_arg(sql, "sql") }?;
+        // SAFETY: Caller guarantees that if `nparams > 0`, `params` points to `nparams` readable pointers
+        // that are each NULL or a valid NUL-terminated C string.
         let ps = unsafe { parse_params(nparams, params) }?;
         let s = map_ffi(ffi::exec_params_json(session, sql, &ps))?;
         Ok(cstring(&s).into_raw())
@@ -328,6 +350,7 @@ pub unsafe extern "C" fn pga_exec_params_json(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pga_exec_json(session: u64, sql: *const c_char) -> *mut c_char {
     run_ptr(|| {
+        // SAFETY: Caller guarantees non-NULL `sql` points to a valid NUL-terminated C string for this call.
         let sql = unsafe { str_arg(sql, "sql") }?;
         let s = map_ffi(ffi::exec_json(session, sql))?;
         Ok(cstring(&s).into_raw())
@@ -342,6 +365,8 @@ pub unsafe extern "C" fn pga_exec_json(session: u64, sql: *const c_char) -> *mut
 pub unsafe extern "C" fn pga_string_free(s: *mut c_char) {
     let _ = catch_unwind(|| {
         if !s.is_null() {
+            // SAFETY: `s` is non-NULL; caller guarantees it came from `CString::into_raw` in this
+            // library and has not yet been freed.
             drop(unsafe { CString::from_raw(s) });
         }
     });
@@ -355,13 +380,21 @@ pub unsafe extern "C" fn pga_string_free(s: *mut c_char) {
 pub unsafe extern "C" fn pga_result_free(r: *mut PgaResult) {
     let _ = catch_unwind(|| {
         if !r.is_null() {
+            // SAFETY: `r` is non-NULL; caller guarantees it came from `Box::into_raw` in this
+            // library and has not yet been freed.
             drop(unsafe { Box::from_raw(r) });
         }
     });
 }
 
 fn stmt<'a>(r: *const PgaResult, i: u32) -> Option<&'a Stmt> {
-    if r.is_null() { None } else { unsafe { &*r }.stmts.get(i as usize) }
+    if r.is_null() {
+        None
+    } else {
+        // SAFETY: Only called by `pga_result_*` functions whose callers guarantee non-NULL `r`
+        // points to a live, properly aligned `PgaResult`.
+        unsafe { &*r }.stmts.get(i as usize)
+    }
 }
 
 /// Number of statements in the result (0 for NULL or empty query string).
@@ -370,7 +403,14 @@ fn stmt<'a>(r: *const PgaResult, i: u32) -> Option<&'a Stmt> {
 /// `r` must be NULL or a valid pointer to a live `PgaResult`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pga_result_nstmts(r: *const PgaResult) -> u32 {
-    run_accessor(|| if r.is_null() { 0 } else { unsafe { &*r }.stmts.len() as u32 })
+    run_accessor(|| {
+        if r.is_null() {
+            0
+        } else {
+            // SAFETY: `r` is non-NULL; caller guarantees it points to a live, properly aligned `PgaResult`.
+            unsafe { &*r }.stmts.len() as u32
+        }
+    })
 }
 
 /// Command tag, e.g. "SELECT 2", "INSERT 0 1". NULL if out of range.
@@ -452,7 +492,9 @@ pub extern "C" fn pga_cancel(session: u64) -> i32 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pga_branch_create(db: u64, name: *const c_char, from: *const c_char) -> i32 {
     run_i32(|| {
+        // SAFETY: Caller guarantees non-NULL `name` points to a valid NUL-terminated C string for this call.
         let name = unsafe { str_arg(name, "name") }?;
+        // SAFETY: Caller guarantees non-NULL `from` points to a valid NUL-terminated C string for this call.
         let from = unsafe { str_arg(from, "from") }?;
         map_ffi(ffi::branch_create(db, name, from)).map(|_| 0)
     })
@@ -465,6 +507,7 @@ pub unsafe extern "C" fn pga_branch_create(db: u64, name: *const c_char, from: *
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pga_branch_delete(db: u64, name: *const c_char) -> i32 {
     run_i32(|| {
+        // SAFETY: Caller guarantees non-NULL `name` points to a valid NUL-terminated C string for this call.
         let name = unsafe { str_arg(name, "name") }?;
         map_ffi(ffi::branch_delete(db, name)).map(|_| 0)
     })
@@ -497,7 +540,9 @@ pub extern "C" fn pga_branch_directory_json(db: u64) -> *mut c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pga_snapshot_create(db: u64, branch: *const c_char, label: *const c_char) -> i32 {
     run_i32(|| {
+        // SAFETY: Caller guarantees non-NULL `branch` points to a valid NUL-terminated C string for this call.
         let branch = unsafe { str_arg(branch, "branch") }?;
+        // SAFETY: Caller guarantees non-NULL `label` points to a valid NUL-terminated C string for this call.
         let label = unsafe { str_arg(label, "label") }?;
         map_ffi(ffi::snapshot_create(db, branch, label)).map(|_| 0)
     })
@@ -515,8 +560,11 @@ pub unsafe extern "C" fn pga_branch_from_snapshot(
     label: *const c_char,
 ) -> i32 {
     run_i32(|| {
+        // SAFETY: Caller guarantees non-NULL `name` points to a valid NUL-terminated C string for this call.
         let name = unsafe { str_arg(name, "name") }?;
+        // SAFETY: Caller guarantees non-NULL `branch` points to a valid NUL-terminated C string for this call.
         let branch = unsafe { str_arg(branch, "branch") }?;
+        // SAFETY: Caller guarantees non-NULL `label` points to a valid NUL-terminated C string for this call.
         let label = unsafe { str_arg(label, "label") }?;
         map_ffi(ffi::branch_from_snapshot(db, name, branch, label)).map(|_| 0)
     })
@@ -533,7 +581,9 @@ pub unsafe extern "C" fn pga_branch_diff_json(
     against_or_null: *const c_char,
 ) -> *mut c_char {
     run_ptr(|| {
+        // SAFETY: Caller guarantees non-NULL `name` points to a valid NUL-terminated C string for this call.
         let name = unsafe { str_arg(name, "name") }?;
+        // SAFETY: Caller guarantees `against_or_null` is NULL or a valid NUL-terminated C string for this call.
         let against = unsafe { opt_str_arg(against_or_null, "against") }?;
         map_ffi(ffi::branch_diff_json(db, name, against)).map(|s| cstring(&s).into_raw())
     })
@@ -546,7 +596,9 @@ pub unsafe extern "C" fn pga_branch_diff_json(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pga_branch_reset(db: u64, name: *const c_char, to_branch: *const c_char) -> i32 {
     run_i32(|| {
+        // SAFETY: Caller guarantees non-NULL `name` points to a valid NUL-terminated C string for this call.
         let name = unsafe { str_arg(name, "name") }?;
+        // SAFETY: Caller guarantees non-NULL `to_branch` points to a valid NUL-terminated C string for this call.
         let to_branch = unsafe { str_arg(to_branch, "to_branch") }?;
         map_ffi(ffi::branch_reset(db, name, to_branch)).map(|_| 0)
     })
@@ -565,8 +617,11 @@ pub unsafe extern "C" fn pga_branch_undo(
     undo_backup_or_null: *const c_char,
 ) -> i32 {
     run_i32(|| {
+        // SAFETY: Caller guarantees non-NULL `name` points to a valid NUL-terminated C string for this call.
         let name = unsafe { str_arg(name, "name") }?;
+        // SAFETY: Caller guarantees `to_or_null` is NULL or a valid NUL-terminated C string for this call.
         let to = unsafe { opt_str_arg(to_or_null, "to") }?;
+        // SAFETY: Caller guarantees `undo_backup_or_null` is NULL or a valid NUL-terminated C string for this call.
         let undo_backup = unsafe { opt_str_arg(undo_backup_or_null, "undo_backup") }?;
         map_ffi(ffi::branch_undo(db, name, to, undo_backup)).map(|_| 0)
     })
@@ -583,15 +638,22 @@ mod tests {
     use super::*;
 
     unsafe fn take_owned_string(p: *mut c_char) -> String {
-        assert!(!p.is_null(), "unexpected NULL string: {}", unsafe {
-            CStr::from_ptr(pga_errmsg()).to_string_lossy()
-        });
+        if p.is_null() {
+            // SAFETY: `pga_errmsg()` returns a valid NUL-terminated C string in thread-local `LAST_ERROR`
+            // and no other `pga_*` call runs while the borrow lives.
+            let msg = unsafe { CStr::from_ptr(pga_errmsg()) }.to_string_lossy();
+            panic!("unexpected NULL string: {msg}");
+        }
+        // SAFETY: `p` is non-NULL; caller guarantees it is an owned, NUL-terminated C string from `pga_*_json`.
         let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+        // SAFETY: `p` was allocated by `CString::into_raw` in this library and has not yet been freed.
         unsafe { pga_string_free(p) };
         s
     }
 
     fn errcode() -> String {
+        // SAFETY: `pga_errcode()` returns a valid NUL-terminated C string in thread-local `LAST_ERROR`
+        // (or static `"XX000"`) and no other `pga_*` call runs during `to_str()`.
         unsafe { CStr::from_ptr(pga_errcode()) }.to_str().unwrap().to_owned()
     }
 
@@ -602,6 +664,8 @@ mod tests {
         let mut res: *mut PgaResult = std::ptr::null_mut();
         let sql = cstring("SELECT $1");
         let bad_utf8 = [0xffu8, 0xfeu8, 0u8];
+        // SAFETY: `sql` and `bad_utf8` are live NUL-terminated byte buffers for the block, `mem_db`/`sess`/`res`
+        // are valid writable stack locals, and intentional NULL pointers exercise `pga_*` validation paths.
         unsafe {
             // pga_open(NULL, PGA_OPEN_MEMORY) succeeds; pga_open(NULL, 0) fails with 22023.
             assert_eq!(pga_open(std::ptr::null(), 0, &mut mem_db), -1);
@@ -662,20 +726,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = cstring(&dir.path().join("ffi.pga").to_string_lossy());
         let mut db: u64 = 0;
+        // SAFETY: `path` is a live `CString` and `&mut db` is a valid writable `u64`.
         assert_eq!(unsafe { pga_open(path.as_ptr(), PGA_OPEN_CREATE, &mut db) }, 0);
 
         let mut sess: u64 = 0;
+        // SAFETY: optional string args are NULL and `&mut sess` is a valid writable `u64`.
         assert_eq!(unsafe { pga_session_open(db, std::ptr::null(), std::ptr::null(), std::ptr::null(), &mut sess) }, 0);
 
         let sql = cstring("SELECT $1::int + 1 AS v, $2::text AS n");
         let p0 = cstring("41");
         let params = [p0.as_ptr(), std::ptr::null()];
+        // SAFETY: `sql` and `p0` are live `CString`s, `params` holds 2 readable pointers, and the returned string is owned by `take_owned_string`.
         let json = unsafe { take_owned_string(pga_exec_params_json(sess, sql.as_ptr(), 2, params.as_ptr())) };
         assert!(json.contains("[\"42\",null]"), "json = {json}");
+        // SAFETY: `sql` is a live `CString`; NULL `params` with `nparams = 1` is tested for 22023 rejection.
         assert!(unsafe { pga_exec_params_json(sess, sql.as_ptr(), 1, std::ptr::null()) }.is_null());
         assert_eq!(errcode(), "22023");
 
         let setup = cstring("CREATE TABLE base_t(id int primary key); INSERT INTO base_t VALUES (1)");
+        // SAFETY: `setup` is a live `CString` and the returned JSON string is owned by `take_owned_string`.
         let _ = unsafe { take_owned_string(pga_exec_json(sess, setup.as_ptr())) };
         assert_eq!(pga_session_close(sess), 0);
 
@@ -683,56 +752,77 @@ mod tests {
         let snap = cstring("s1");
         let feat = cstring("feat");
         let restored = cstring("from-snap");
+        // SAFETY: `main` and `snap` are live `CString`s.
         assert_eq!(unsafe { pga_snapshot_create(db, main.as_ptr(), snap.as_ptr()) }, 0);
+        // SAFETY: `restored`, `main`, and `snap` are live `CString`s.
         assert_eq!(unsafe { pga_branch_from_snapshot(db, restored.as_ptr(), main.as_ptr(), snap.as_ptr()) }, 0);
+        // SAFETY: `feat` and `main` are live `CString`s.
         assert_eq!(unsafe { pga_branch_create(db, feat.as_ptr(), main.as_ptr()) }, 0);
 
+        // SAFETY: `pga_branch_directory_json` returns an owned heap `CString` (or NULL) consumed by `take_owned_string`.
         let dir_json = unsafe { take_owned_string(pga_branch_directory_json(db)) };
         assert!(dir_json.contains("\"label\":\"s1\""), "dir_json = {dir_json}");
         assert!(dir_json.contains("\"name\":\"from-snap\""), "dir_json = {dir_json}");
 
         let mut fsess: u64 = 0;
+        // SAFETY: `feat` is a live `CString`, optional args are NULL, and `&mut fsess` is a valid writable `u64`.
         assert_eq!(unsafe { pga_session_open(db, feat.as_ptr(), std::ptr::null(), std::ptr::null(), &mut fsess) }, 0);
         let ddl = cstring("CREATE TABLE extra_t(x int)");
+        // SAFETY: `ddl` is a live `CString` and the returned JSON string is owned by `take_owned_string`.
         let _ = unsafe { take_owned_string(pga_exec_json(fsess, ddl.as_ptr())) };
         assert_eq!(pga_session_close(fsess), 0);
 
+        // SAFETY: `feat` is a live `CString`, `against` is NULL, and the returned JSON string is owned by `take_owned_string`.
         let diff_fork = unsafe { take_owned_string(pga_branch_diff_json(db, feat.as_ptr(), std::ptr::null())) };
         assert!(diff_fork.contains("\"against\":null"), "diff_fork = {diff_fork}");
         assert!(diff_fork.contains("public.extra_t"), "diff_fork = {diff_fork}");
 
+        // SAFETY: `feat` and `main` are live `CString`s and the returned JSON string is owned by `take_owned_string`.
         let diff_main = unsafe { take_owned_string(pga_branch_diff_json(db, feat.as_ptr(), main.as_ptr())) };
         assert!(diff_main.contains("\"against\":\"main\""), "diff_main = {diff_main}");
         assert!(diff_main.contains("public.extra_t"), "diff_main = {diff_main}");
 
         let backup = cstring("feat-undo-bak");
+        // SAFETY: `feat`, `main`, and `backup` are live `CString`s.
         assert_eq!(unsafe { pga_branch_undo(db, feat.as_ptr(), main.as_ptr(), backup.as_ptr()) }, 0);
+        // SAFETY: `feat` and `main` are live `CString`s and the returned JSON string is owned by `take_owned_string`.
         let after_undo = unsafe { take_owned_string(pga_branch_diff_json(db, feat.as_ptr(), main.as_ptr())) };
         assert!(after_undo.contains("\"schema\":[]"), "after_undo = {after_undo}");
 
+        // SAFETY: `feat` and `backup` are live `CString`s.
         assert_eq!(unsafe { pga_branch_reset(db, feat.as_ptr(), backup.as_ptr()) }, 0);
+        // SAFETY: `feat` and `main` are live `CString`s and the returned JSON string is owned by `take_owned_string`.
         let after_reset = unsafe { take_owned_string(pga_branch_diff_json(db, feat.as_ptr(), main.as_ptr())) };
         assert!(after_reset.contains("public.extra_t"), "after_reset = {after_reset}");
 
         let auto_feat = cstring("auto-feat");
+        // SAFETY: `auto_feat` and `main` are live `CString`s.
         assert_eq!(unsafe { pga_branch_create(db, auto_feat.as_ptr(), main.as_ptr()) }, 0);
         let mut afsess: u64 = 0;
+        // SAFETY: `auto_feat` is a live `CString`, optional args are NULL, and `&mut afsess` is a valid writable `u64`.
         assert_eq!(unsafe { pga_session_open(db, auto_feat.as_ptr(), std::ptr::null(), std::ptr::null(), &mut afsess) }, 0);
         let addl = cstring("CREATE TABLE auto_t(y int)");
+        // SAFETY: `addl` is a live `CString` and the returned JSON string is owned by `take_owned_string`.
         let _ = unsafe { take_owned_string(pga_exec_json(afsess, addl.as_ptr())) };
         assert_eq!(pga_session_close(afsess), 0);
+        // SAFETY: `auto_feat` is a live `CString` and optional args are NULL.
         assert_eq!(unsafe { pga_branch_undo(db, auto_feat.as_ptr(), std::ptr::null(), std::ptr::null()) }, 0);
+        // SAFETY: `auto_feat` and `main` are live `CString`s and the returned JSON string is owned by `take_owned_string`.
         let after_auto_undo = unsafe { take_owned_string(pga_branch_diff_json(db, auto_feat.as_ptr(), main.as_ptr())) };
         assert!(after_auto_undo.contains("\"schema\":[]"), "after_auto_undo = {after_auto_undo}");
 
+        // SAFETY: `feat` is a live `CString` and optional args are NULL.
         assert_eq!(unsafe { pga_branch_undo(db, feat.as_ptr(), std::ptr::null(), std::ptr::null()) }, -1);
         assert_eq!(errcode(), "55000");
         assert_eq!(pga_compact(db), 0);
         assert_eq!(errcode(), "");
 
+        // SAFETY: `main` is a live `CString`; NULL `name` is tested for 22023 rejection.
         assert_eq!(unsafe { pga_branch_reset(db, std::ptr::null(), main.as_ptr()) }, -1);
         assert_eq!(errcode(), "22023");
+        // SAFETY: `main` is a live `CString`; NULL `label` is tested for 22023 rejection.
         assert_eq!(unsafe { pga_snapshot_create(db, main.as_ptr(), std::ptr::null()) }, -1);
+        // SAFETY: NULL `name` and `against` are tested for NULL return on invalid input.
         assert!(unsafe { pga_branch_diff_json(db, std::ptr::null(), std::ptr::null()) }.is_null());
 
         assert_eq!(pga_close(db), 0);
