@@ -65,6 +65,9 @@ pub struct RoleMembership {
     pub admin_option: bool,
     pub inherit_option: bool,
     pub set_option: bool,
+    /// Tombstone suppressing a revoked built-in `pg_auth_members` row across all databases.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dropped: bool,
 }
 
 /// A tablespace (`pg_tablespace`). `pg_default` (1663) and `pg_global` (1664) are compiled in and stored

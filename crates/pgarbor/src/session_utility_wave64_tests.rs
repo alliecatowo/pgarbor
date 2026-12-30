@@ -39,10 +39,14 @@ fn wave64_cat_ext_08_cat10_typ60_and_cursor_into_precedence() -> Result<()> {
         )?,
         "1|false:false"
     );
-    let err = s
-        .simple_query("REVOKE pg_read_all_stats FROM pg_monitor;")
-        .expect_err("full revoke of built-in role membership must stay honest 0A000");
-    assert_eq!(err.sqlstate.code(), "0A000");
+    s.simple_query("REVOKE pg_read_all_stats FROM pg_monitor;")?;
+    assert_eq!(
+        scalar_text(
+            &mut s,
+            "SELECT count(*)::text FROM pg_auth_members WHERE roleid = 'pg_read_all_stats'::regrole AND member = 'pg_monitor'::regrole",
+        )?,
+        "0"
+    );
 
     // TYP-60: physical size of anonymous records matches live PG 18.7 oracle.
     assert_eq!(

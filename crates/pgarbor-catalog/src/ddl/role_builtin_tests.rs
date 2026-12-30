@@ -125,11 +125,8 @@ fn grant_and_revoke_options_then_full_revoke_on_builtin_membership() -> Result<(
     let (res, env) = testing::run(&mut kv, &env, |t| t.revoke_role(&spec, None, false))?;
     assert!(res.outcome.notices.is_empty());
     for cur in [&env, &env.with_snapshot(CatalogSnapshot::load(&kv)?)] {
-        assert!(!cur.snapshot().data().memberships.contains_key(&STATS_MEMBERSHIP_OID));
-        assert!(matches!(
-            cur.snapshot().data().ext.get(&STATS_MEMBERSHIP_OID),
-            Some(ExtObject::DroppedBuiltin(STATS_MEMBERSHIP_OID))
-        ));
+        assert!(cur.snapshot().data().memberships.get(&STATS_MEMBERSHIP_OID).is_some_and(|m| m.dropped));
+        assert!(!cur.snapshot().data().ext.contains_key(&STATS_MEMBERSHIP_OID));
         let mems = memberships(cur.snapshot().data());
         assert_eq!(mems.len(), builtin_count - 1);
         assert!(mems.iter().all(|m| m.oid != STATS_MEMBERSHIP_OID));
@@ -157,8 +154,10 @@ fn revoke_unmaterialized_builtin_membership_hides_everywhere_and_warns_twice() -
     let spec = stats_spec();
 
     assert!(env.snapshot().data().memberships.is_empty());
+    let before = env.snapshot().clone();
     let (res, env) = testing::run(&mut kv, &env, |t| t.revoke_role(&spec, None, false))?;
     assert!(res.outcome.notices.is_empty());
+    assert!(crate::invalidation::diff(&before, env.snapshot()).roles);
 
     for cur in [&env, &env.with_snapshot(CatalogSnapshot::load(&kv)?)] {
         let mems = memberships(cur.snapshot().data());

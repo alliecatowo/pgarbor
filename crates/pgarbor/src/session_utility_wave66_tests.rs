@@ -2,6 +2,9 @@
 
 use super::{scalar_text, Database, Result, SessionOptions};
 
+#[path = "session_utility_wave67_tests.rs"]
+mod session_utility_wave67_tests;
+
 #[test]
 fn wave66_cat35_cat49_exe06_and_sql01_closures() -> Result<()> {
     let db = Database::in_memory()?;

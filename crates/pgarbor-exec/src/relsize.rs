@@ -107,7 +107,8 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
                 "pg_relation_size" | "pg_table_size" => Indexes::None,
                 _ => Indexes::All,
             };
-            let t = table_pages(ex, oid, indexes)?;
+            let include_heap = name != "pg_indexes_size" || builtin::system_rel(oid).is_none();
+            let t = table_pages(ex, oid, indexes, include_heap)?;
             match name {
                 "pg_relation_size" => t.heap,
                 "pg_table_size" => t.heap.saturating_add(t.toast_total()),
@@ -190,7 +191,7 @@ fn index_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
     if ex.cx.se.env.snapshot().relation(table).is_some_and(|r| r.kind == RelKind::Toast) {
         return Ok(toast_owner_pages(ex, table)?.1);
     }
-    let pages = table_pages(ex, table, Indexes::One(oid))?;
+    let pages = table_pages(ex, table, Indexes::One(oid), true)?;
     pages
         .indexes
         .iter()
@@ -206,7 +207,7 @@ fn toast_owner_pages(ex: &mut Executor, toast: Oid) -> Result<(u32, u32)> {
         // No value of a catalog is stored out of line: the table is empty, and its index has its first page.
         return Ok((0, 1));
     }
-    Ok(table_pages(ex, owner, Indexes::None)?.toast)
+    Ok(table_pages(ex, owner, Indexes::None, true)?.toast)
 }
 
 /// Whether the table has a TOAST table. One made before those were recorded, or a temporary one, still
@@ -229,12 +230,12 @@ enum Indexes {
 
 /// The pages of a table's main fork.
 pub(crate) fn heap_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
-    Ok(table_pages(ex, oid, Indexes::None)?.heap)
+    Ok(table_pages(ex, oid, Indexes::None, true)?.heap)
 }
 
-fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
+fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes, include_heap: bool) -> Result<Pages> {
     if builtin::system_rel(oid).is_some() {
-        return catalog_pages(ex, oid, indexes, true);
+        return catalog_pages(ex, oid, indexes, include_heap);
     }
     let td = tabledesc::build_table_desc(ex.se(), oid)?;
     let columns = stored_columns(&td);
@@ -573,7 +574,7 @@ fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         // The cluster-wide catalogs live there.
         let mut total = 0u64;
         for &oid in vrel::pg_class::SHARED_CATALOGS {
-            total += table_pages(ex, oid, Indexes::All)?.total();
+            total += table_pages(ex, oid, Indexes::All, true)?.total();
         }
         return Ok(bytes(total));
     }
@@ -606,7 +607,7 @@ fn database_space_pages(ex: &mut Executor, snap: &CatalogSnapshot, space_oid: Oi
             continue;
         }
         // The init forks of an unlogged relation are counted in `database_pages`, so they move with it.
-        let pages = table_pages(ex, r.oid, Indexes::All)?;
+        let pages = table_pages(ex, r.oid, Indexes::All, true)?;
         let init = init_fork(&ex.cx.se.env, r.oid) + toast_init_fork(ex, r.oid)?;
         let table = (r.tablespace, u64::from(pages.heap) + u64::from(pages.toast_total()) + init);
         let env = &ex.cx.se.env;
@@ -674,7 +675,7 @@ fn database_pages(ex: &mut Executor, snap: &CatalogSnapshot) -> Result<u64> {
         .filter(|r| r.kind == b'r' && vrel::unsupported::UNSUPPORTED_RELATIONS.iter().all(|u| u.0 != r.oid))
         .map(|r| r.oid);
     for oid in tables.chain(catalogs) {
-        total += table_pages(ex, oid, Indexes::All)?.total();
+        total += table_pages(ex, oid, Indexes::All, true)?.total();
         total += toast_init_fork(ex, oid)? + indexes_init_forks(&ex.cx.se.env, oid);
     }
     Ok(total)
@@ -692,13 +693,30 @@ mod tests {
             .find(|i| builtin::system_rel(i.table).is_some())
             .ok_or_else(|| PgError::internal("no system index found"))?;
         let rel = builtin::system_rel(sys_idx.table).ok_or_else(|| PgError::internal("missing system rel"))?;
-        let row: vrel::Row = (0..rel.columns.len()).map(|_| Datum::Null).collect();
+        let row: vrel::Row = rel
+            .columns
+            .iter()
+            .map(|c| match c.type_oid {
+                26 => Datum::Oid(42),
+                19 | 25 => Datum::Text("sample_name".into()),
+                _ => Datum::Null,
+            })
+            .collect();
         let rows = vec![row];
         let full = catalog_pages_from_rows(&env, rel, &rows, Indexes::One(sys_idx.oid), true)?;
         let idx_only = catalog_pages_from_rows(&env, rel, &rows, Indexes::One(sys_idx.oid), false)?;
         assert!(full.heap >= 1);
+        assert_eq!(full.indexes.len(), 1);
         assert_eq!(idx_only.heap, 0);
         assert_eq!(idx_only.indexes, full.indexes);
+        let empty_full = catalog_pages_from_rows(&env, rel, &[], Indexes::All, true)?;
+        let empty_idx = catalog_pages_from_rows(&env, rel, &[], Indexes::All, false)?;
+        assert_eq!((empty_full.heap, empty_idx.heap), (0, 0));
+        assert_eq!(empty_idx.indexes, empty_full.indexes);
+        let all_full = catalog_pages_from_rows(&env, rel, &rows, Indexes::All, true)?;
+        let all_idx = catalog_pages_from_rows(&env, rel, &rows, Indexes::All, false)?;
+        assert_eq!(all_idx.heap, 0);
+        assert_eq!(all_idx.indexes, all_full.indexes);
         Ok(())
     }
 }

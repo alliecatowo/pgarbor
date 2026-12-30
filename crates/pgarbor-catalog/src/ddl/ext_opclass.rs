@@ -502,13 +502,16 @@ impl<'a> CatalogTxn<'a> {
 
     /// Dispatch of a generic ALTER action on an extensibility address.
     pub fn alter_ext_generic(&mut self, addr: &ObjectAddress, action: &AlterExt) -> Result<()> {
+        let env = self.env()?;
+        let set_ns = match action {
+            AlterExt::SetSchema(s) => Some(env.explicit_namespace_oid(s)?),
+            _ => None,
+        };
         if !self.data().ext.contains_key(&addr.oid) {
             // Built-in objects: only superusers pass the ownership check.
-            let env = self.env()?;
             if !self.current_is_superuser_ext()? {
                 if matches!(addr.class, ObjClass::TsParser | ObjClass::TsTemplate) {
-                    if let AlterExt::SetSchema(s) = action {
-                        let ns = env.explicit_namespace_oid(s)?;
+                    if let Some(ns) = set_ns {
                         self.require_schema_create_for(self.current_user(), ns)?;
                     }
                     let verb = match action {
@@ -530,11 +533,7 @@ impl<'a> CatalogTxn<'a> {
         match action {
             AlterExt::Rename(n) => self.rename_ext(addr, n),
             AlterExt::Owner(o) => self.alter_ext_owner(addr, *o),
-            AlterExt::SetSchema(s) => {
-                let env = self.env()?;
-                let ns = env.explicit_namespace_oid(s)?;
-                self.set_ext_schema(addr, ns)
-            }
+            AlterExt::SetSchema(_) => self.set_ext_schema(addr, set_ns.unwrap_or(0)),
         }
     }
 

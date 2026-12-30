@@ -177,25 +177,18 @@ fn builtin_memberships() -> Vec<RoleMembership> {
         let flag = |i: usize| row.get(i).copied().flatten().is_some_and(|s| s == "t");
         if let (Some(o), Some(r), Some(m), Some(g)) = (oid(0), oid(1), oid(2), oid(3)) {
             out.push(RoleMembership {
-                oid: o,
-                role: r,
-                member: m,
-                grantor: g,
-                admin_option: flag(4),
-                inherit_option: flag(5),
-                set_option: flag(6),
+                oid: o, role: r, member: m, grantor: g,
+                admin_option: flag(4), inherit_option: flag(5), set_option: flag(6), dropped: false,
             });
         }
     }
     out
 }
 
-/// All effective memberships: builtin rows (excluding overridden/dropped OIDs) plus persisted rows, in OID order.
+/// All effective memberships: builtin rows (excluding overridden/dropped OIDs) plus live persisted rows, in OID order.
 pub(crate) fn memberships(d: &CatalogData) -> Vec<RoleMembership> {
-    let mut v: Vec<RoleMembership> = builtin_memberships().into_iter()
-        .filter(|b| !d.memberships.contains_key(&b.oid) && !matches!(d.ext.get(&b.oid), Some(ExtObject::DroppedBuiltin(_))))
-        .collect();
-    v.extend(d.memberships.values().cloned());
+    let mut v: Vec<RoleMembership> = builtin_memberships().into_iter().filter(|b| !d.memberships.contains_key(&b.oid)).collect();
+    v.extend(d.memberships.values().filter(|m| !m.dropped).cloned());
     v.sort_by_key(|m| m.oid); v
 }
 
@@ -475,14 +468,13 @@ fn add_role_mems(
         }
     }
 
-    let builtin: Vec<RoleMembership> = builtin_memberships().into_iter()
-        .filter(|b| !matches!(txn.data.ext.get(&b.oid), Some(ExtObject::DroppedBuiltin(_)))).collect();
+    let builtin: Vec<RoleMembership> = builtin_memberships().into_iter().filter(|b| !txn.data.memberships.contains_key(&b.oid)).collect();
     for &m in members {
         let existing = txn
             .data
             .memberships
             .values()
-            .find(|e| e.role == roleid && e.member == m && e.grantor == grantor)
+            .find(|e| !e.dropped && e.role == roleid && e.member == m && e.grantor == grantor)
             .or_else(|| builtin.iter().find(|e| e.role == roleid && e.member == m && e.grantor == grantor))
             .cloned();
         if let Some(mut e) = existing {
@@ -514,13 +506,11 @@ fn add_role_mems(
             attrs(&txn.data, m).map(|a| a.inherit).ok_or_else(|| errors::cache_lookup_failed("role", m))?;
         let oid = txn.new_oid()?;
         txn.put(CatalogObject::RoleMembership(RoleMembership {
-            oid,
-            role: roleid,
-            member: m,
-            grantor,
+            oid, role: roleid, member: m, grantor,
             admin_option: opts.admin.unwrap_or(false),
             inherit_option: opts.inherit.unwrap_or(member_inherit),
             set_option: opts.set.unwrap_or(true),
+            dropped: false,
         }))?;
     }
     Ok(())
@@ -1068,7 +1058,7 @@ impl<'a> CatalogTxn<'a> {
         for oid in granting {
             lines.push((oid, format!("privileges for large object {oid}")));
         }
-        for m in self.data.memberships.values() {
+        for m in self.data.memberships.values().filter(|m| !m.dropped) {
             if m.grantor == role && m.role != role && m.member != role {
                 let (member, granted) = (name_of(&self.data, m.member), name_of(&self.data, m.role));
                 lines.push((m.oid, format!("privileges for membership of role {member} in role {granted}")));
@@ -1081,7 +1071,7 @@ impl<'a> CatalogTxn<'a> {
         }
 
         let doomed: Vec<Oid> =
-            self.data.memberships.values().filter(|m| m.role == role || m.member == role).map(|m| m.oid).collect();
+            self.data.memberships.values().filter(|m| !m.dropped && (m.role == role || m.member == role)).map(|m| m.oid).collect();
         for oid in doomed {
             self.remove(ObjKind::RoleMembership, oid)?;
         }
@@ -1175,8 +1165,11 @@ impl<'a> CatalogTxn<'a> {
                 RevokeAction::Noop => {}
                 RevokeAction::DeleteGrant => {
                     let oid = mem[i].oid;
-                    if self.data.memberships.contains_key(&oid) { self.remove(ObjKind::RoleMembership, oid)?; }
-                    if builtin.iter().any(|b| b.oid == oid) { self.put_ext(ExtObject::DroppedBuiltin(oid))?; }
+                    if builtin.iter().any(|b| b.oid == oid) {
+                        self.put(CatalogObject::RoleMembership(RoleMembership { dropped: true, ..mem[i].clone() }))?;
+                    } else if self.data.memberships.contains_key(&oid) {
+                        self.remove(ObjKind::RoleMembership, oid)?;
+                    }
                 }
                 RevokeAction::RemoveAdmin | RevokeAction::RemoveInherit | RevokeAction::RemoveSet => {
                     let mut m = mem[i].clone();
@@ -1235,13 +1228,7 @@ mod tests {
     #[test]
     fn closure_follows_inherit_edges_only_for_privs() {
         let e = |oid, role, member, inherit| RoleMembership {
-            oid,
-            role,
-            member,
-            grantor: 10,
-            admin_option: false,
-            inherit_option: inherit,
-            set_option: true,
+            oid, role, member, grantor: 10, admin_option: false, inherit_option: inherit, set_option: true, dropped: false,
         };
         let edges = vec![e(1, 20, 21, true), e(2, 22, 20, false)];
         assert_eq!(roles_closure(&edges, 21, Recurse::Members, 0).0, vec![21, 20, 22]);

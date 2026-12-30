@@ -246,11 +246,14 @@ impl<'a> CatalogTxn<'a> {
 
     /// Generic ALTER ... OWNER TO for operators, operator classes/families, conversions, collations.
     pub fn alter_ext_owner(&mut self, addr: &ObjectAddress, new_owner: Oid) -> Result<()> {
+        let cur = self.current_user();
+        if matches!(addr.class, ObjClass::TsParser | ObjClass::TsTemplate) && !self.is_superuser(cur)? {
+            return Err(self.superuser_only(addr, "change owner of")?);
+        }
         let (ns, old_owner) = self.ext_ns_owner(addr)?;
         if old_owner == new_owner {
             return Ok(());
         }
-        let cur = self.current_user();
         if !self.is_superuser(cur)? {
             self.require_owner(addr)?;
             let snap = self.snapshot()?;

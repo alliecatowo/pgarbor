@@ -18,7 +18,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pgarbor_common::iocounts::{self, IoCounts};
+#[cfg(not(target_family = "wasm"))]
+use pgarbor_common::iocounts;
+use pgarbor_common::iocounts::IoCounts;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::overlay::ReadView;
 use pgarbor_core::txn::Txn;
