@@ -66,19 +66,22 @@ pub(super) fn mark_refs(scope: &mut QueryScope, refs: &[ColumnRef]) {
     }
 }
 
-/// Make every level-0 column reference of `expr` refer `by` scopes further out.
-pub(in crate::binder) fn shift_levels(expr: BoundExpr, by: u32) -> Result<BoundExpr> {
+/// Shift references pointing at or above `expr`'s own scope out by `by` levels (PG `IncrementVarSublevelsUp`).
+pub(in crate::binder) fn shift_levels(mut expr: BoundExpr, by: u32) -> Result<BoundExpr> {
     if by == 0 {
         return Ok(expr);
     }
-    expr.transform(&mut |mut e: BoundExpr| -> Result<BoundExpr> {
+    crate::binder::rule_walk::walk_expr(&mut expr, 0, &mut |e: &mut BoundExpr, d: u32| -> Result<bool> {
         match &mut e.kind {
-            ExprKind::Column(c) => c.levels_up += by,
-            ExprKind::SqlValue(SqlValueOp::LostColumn { levels_up, .. }) => *levels_up += by,
+            ExprKind::Column(c) if c.levels_up >= d => c.levels_up += by,
+            ExprKind::SqlValue(SqlValueOp::LostColumn { levels_up, .. }) if *levels_up >= d => *levels_up += by,
+            ExprKind::Aggref(a) if a.levels_up >= d => a.levels_up += by,
+            ExprKind::Grouping(g) if g.levels_up >= d => g.levels_up += by,
             _ => {}
         }
-        Ok(e)
-    })
+        Ok(false)
+    })?;
+    Ok(expr)
 }
 
 /// What a reference to the range column `col` reads.

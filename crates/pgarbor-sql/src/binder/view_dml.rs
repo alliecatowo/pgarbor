@@ -502,12 +502,7 @@ fn subst(e: BoundExpr, from_rt: u32, inner: Option<&[Option<BoundExpr>]>) -> Res
             Some(cols) => {
                 let idx = usize::try_from(attnum).ok().and_then(|a| a.checked_sub(1));
                 match idx.and_then(|i| cols.get(i)).cloned().flatten() {
-                    Some(r) => {
-                        if depth > 0 && r.contains_sublink() {
-                            return Err(PgError::unimplemented("SQL-25", "sub-queries in the definition of a nested updatable view"));
-                        }
-                        super::scope::shift_levels(r, depth)?
-                    }
+                    Some(r) => super::scope::shift_levels(r, depth)?,
                     None => return Err(nested_view_col_err()),
                 }
             }
