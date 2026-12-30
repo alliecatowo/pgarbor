@@ -506,6 +506,22 @@ impl<'a> CatalogTxn<'a> {
             // Built-in objects: only superusers pass the ownership check.
             let env = self.env()?;
             if !self.current_is_superuser_ext()? {
+                if matches!(addr.class, ObjClass::TsParser | ObjClass::TsTemplate) {
+                    if let AlterExt::SetSchema(s) = action {
+                        let ns = env.explicit_namespace_oid(s)?;
+                        self.require_schema_create_for(self.current_user(), ns)?;
+                    }
+                    let verb = match action {
+                        AlterExt::Rename(_) => "rename",
+                        AlterExt::SetSchema(_) => "set schema of",
+                        AlterExt::Owner(_) => "change owner of",
+                    };
+                    let shown = crate::describe::describe(&env, addr)?.unwrap_or_default();
+                    return Err(PgError::new(
+                        SqlState::INSUFFICIENT_PRIVILEGE,
+                        format!("must be superuser to {verb} {shown}"),
+                    ));
+                }
                 let (_, word, n) = env.ext_owner_word_name(addr).unwrap_or((0, "object", addr.oid.to_string()));
                 return Err(errors::must_be_owner(word, &n));
             }
@@ -526,22 +542,7 @@ impl<'a> CatalogTxn<'a> {
     fn store_builtin_row(&mut self, addr: &ObjectAddress) -> Result<()> {
         let env = self.env()?;
         let row = match addr.class {
-            ObjClass::Collation => env.collation_info(addr.oid).map(|c| {
-                ExtObject::Collation(Collation {
-                    oid: c.oid,
-                    name: c.name,
-                    namespace: c.namespace,
-                    owner: c.owner,
-                    provider: c.provider,
-                    deterministic: c.deterministic,
-                    encoding: c.encoding,
-                    collate: c.collate,
-                    ctype: c.ctype,
-                    locale: c.locale,
-                    icu_rules: c.icu_rules,
-                    version: c.version,
-                })
-            }),
+            ObjClass::Collation => env.collation_info(addr.oid).map(|c| ExtObject::Collation(collation_from_info(c))),
             ObjClass::Conversion => env.conversion_info(addr.oid).map(|c| {
                 ExtObject::Conversion(Conversion {
                     oid: c.oid,
@@ -560,6 +561,10 @@ impl<'a> CatalogTxn<'a> {
             ObjClass::OpFamily => env.opfamily_info(addr.oid).map(|f| {
                 ExtObject::BuiltinNamed(crate::model::BuiltinNamed { oid: f.oid, family: true, name: f.name, namespace: f.namespace, owner: f.owner })
             }),
+            ObjClass::TsConfig => env.ts_config_by_oid(addr.oid).map(ExtObject::TsConfig),
+            ObjClass::TsDictionary => env.ts_dict_by_oid(addr.oid).map(ExtObject::TsDict),
+            ObjClass::TsParser => env.ts_parser_by_oid(addr.oid).map(ExtObject::TsParser),
+            ObjClass::TsTemplate => env.ts_template_by_oid(addr.oid).map(ExtObject::TsTemplate),
             _ => return Err(PgError::unimplemented("CAT-EXT-03", "altering a built-in catalog object")),
         };
         self.put_ext(row.ok_or_else(|| errors::cache_lookup_failed("object", addr.oid))?)
@@ -613,6 +618,24 @@ impl<'a> CatalogTxn<'a> {
             return Ok(());
         }
         self.drop_objects(&targets, if cascade { DropBehavior::Cascade } else { DropBehavior::Restrict })
+    }
+}
+
+/// Convert a [`crate::ext::CollInfo`] lookup into a storable [`Collation`] row.
+pub(super) fn collation_from_info(c: crate::ext::CollInfo) -> Collation {
+    Collation {
+        oid: c.oid,
+        name: c.name,
+        namespace: c.namespace,
+        owner: c.owner,
+        provider: c.provider,
+        deterministic: c.deterministic,
+        encoding: c.encoding,
+        collate: c.collate,
+        ctype: c.ctype,
+        locale: c.locale,
+        icu_rules: c.icu_rules,
+        version: c.version,
     }
 }
 

@@ -139,12 +139,6 @@ impl CatalogTxn<'_> {
             .ts_config_by_oid(config.oid)
             .is_some_and(|old| old.mappings != config.mappings);
         if changed {
-            if addr.is_pinned() {
-                return Err(PgError::unimplemented(
-                    "CAT-EXT-TS",
-                    "altering builtin text search configurations",
-                ));
-            }
             self.put_ext(ExtObject::TsConfig(config))?;
         }
         for notice in notices {
@@ -202,12 +196,6 @@ impl CatalogTxn<'_> {
             .ok_or_else(|| missing("configuration", name))?;
         let addr = address(config.oid);
         self.require_owner(&addr)?;
-        if addr.is_pinned() {
-            return Err(PgError::unimplemented(
-                "CAT-EXT-TS",
-                "altering builtin text search configurations",
-            ));
-        }
         self.alter_ext_generic(&addr, action)
     }
 
@@ -264,9 +252,6 @@ impl CatalogTxn<'_> {
         let dict = self.env()?.resolve_ts_dict(name)?;
         let addr = ObjectAddress::new(ObjClass::TsDictionary, dict.oid);
         self.require_owner(&addr)?;
-        if addr.is_pinned() {
-            return Err(PgError::unimplemented("CAT-EXT-TS", "altering builtin text search dictionaries"));
-        }
         Ok(dict)
     }
 
@@ -459,9 +444,6 @@ impl CatalogTxn<'_> {
             ("parser", ObjClass::TsParser, env.lookup_ts_parser(name)?.map(|p| p.oid))
         };
         let addr = ObjectAddress::new(class, found.ok_or_else(|| missing(kind, name))?);
-        if addr.is_pinned() {
-            return Err(PgError::unimplemented("CAT-EXT-TS", "altering builtin text search parsers and templates"));
-        }
         self.alter_ext_generic(&addr, action)
     }
 
@@ -534,3 +516,7 @@ mod tests {
         }).map(|_| ())
     }
 }
+
+#[cfg(test)]
+#[path = "text_search_tests.rs"]
+mod builtin_alter_tests;

@@ -264,7 +264,24 @@ fn set_collation_version_builtin_default_c_and_missing() -> Result<()> {
     let reloaded = env.with_snapshot(CatalogSnapshot::load(&kv)?);
     assert_eq!(reloaded.collation_info(100).expect("default").version.as_deref(), Some("9.9"));
     assert_eq!(reloaded.snapshot().all_collations().iter().filter(|c| c.oid == 100).count(), 1);
-    let (ok, env) = set_ver(&mut kv, &reloaded, 100, None)?;
+    // REFRESH VERSION on `default` (100) is always rejected with XX000.
+    let mut txn = CatalogTxn::begin(&mut kv, &reloaded)?;
+    let err = txn.alter_collation(&QName::new(None, "default"), None).expect_err("default refresh version");
+    assert_eq!(err.sqlstate.code(), "XX000");
+    assert_eq!(err.message, "cannot refresh version of default collation");
+    assert_eq!(err.hint.as_deref(), Some("Use ALTER DATABASE ... REFRESH COLLATION VERSION instead."));
+    drop(txn);
+    // Rolled-back version update on `default` leaves `cat:version` unbumped and restores prior state.
+    let saved = kv.clone();
+    let before_ver = crate::persist::read_version(&kv)?;
+    let mut txn = CatalogTxn::begin(&mut kv, &reloaded)?;
+    assert!(txn.set_collation_version(100, Some("rolled-back".into()))?);
+    drop(txn);
+    assert_eq!(crate::persist::read_version(&kv)?, before_ver);
+    kv = saved;
+    let after_rb = env.with_snapshot(CatalogSnapshot::load(&kv)?);
+    assert_eq!(after_rb.collation_info(100).expect("default").version.as_deref(), Some("9.9"));
+    let (ok, env) = set_ver(&mut kv, &after_rb, 100, None)?;
     assert!(ok);
     assert_eq!(env.collation_info(100).expect("default").version, None);
 
@@ -288,13 +305,37 @@ fn set_collation_version_builtin_icu_and_refresh() -> Result<()> {
     let actual = locale::actual_collation_version(info.provider, info.collate.as_deref(), info.locale.as_deref());
     assert!(actual.is_some(), "expected actual ICU collation version");
 
-    let (ok, env) = set_ver(&mut kv, &env, oid, Some("0.0"))?;
+    // Rolled-back set_collation_version on an unmaterialized built-in leaves `cat:version` unbumped
+    // and, on savepoint rollback, keeps it unmaterialized.
+    let saved = kv.clone();
+    let before_ver = crate::persist::read_version(&kv)?;
+    let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+    assert!(txn.set_collation_version(oid, Some("rolled-back".into()))?);
+    drop(txn);
+    assert_eq!(crate::persist::read_version(&kv)?, before_ver);
+    kv = saved;
+    let after_rb = env.with_snapshot(CatalogSnapshot::load(&kv)?);
+    assert!(!after_rb.snapshot().data().ext.contains_key(&oid));
+    assert_eq!(after_rb.collation_info(oid).expect("en-x-icu").version, actual);
+
+    let (ok, env) = set_ver(&mut kv, &after_rb, oid, Some("0.0"))?;
     assert!(ok);
     let reloaded = env.with_snapshot(CatalogSnapshot::load(&kv)?);
     assert_eq!(reloaded.collation_info(oid).expect("en-x-icu").version.as_deref(), Some("0.0"));
     assert_eq!(reloaded.snapshot().all_collations().iter().filter(|c| c.oid == oid).count(), 1);
 
-    let (_, env) = testing::run(&mut kv, &reloaded, |t| t.alter_collation(&QName::new(None, "en-x-icu"), None))?;
+    // Rolled-back REFRESH VERSION leaves `cat:version` unbumped and preserves the stale version.
+    let saved = kv.clone();
+    let before_ver = crate::persist::read_version(&kv)?;
+    let mut txn = CatalogTxn::begin(&mut kv, &reloaded)?;
+    txn.alter_collation(&QName::new(None, "en-x-icu"), None)?;
+    drop(txn);
+    assert_eq!(crate::persist::read_version(&kv)?, before_ver);
+    kv = saved;
+    let after_rb = env.with_snapshot(CatalogSnapshot::load(&kv)?);
+    assert_eq!(after_rb.collation_info(oid).expect("en-x-icu").version.as_deref(), Some("0.0"));
+
+    let (_, env) = testing::run(&mut kv, &after_rb, |t| t.alter_collation(&QName::new(None, "en-x-icu"), None))?;
     assert_eq!(env.collation_info(oid).expect("en-x-icu").version, actual);
     assert_eq!(env.snapshot().all_collations().iter().filter(|c| c.oid == oid).count(), 1);
     Ok(())
