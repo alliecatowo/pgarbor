@@ -346,7 +346,7 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
                 });
                 Box::new((positional, named.collect::<Vec<_>>()))
             });
-            let mut call = build_call(b, &resolved, &name, args, variadic_kw, false, pos, ec)?;
+            let mut call = build_call(b, &resolved, &name, args, variadic_kw, false, pos)?;
             if let ExprKind::FuncCall(f) = &mut call.kind {
                 f.written_args = written;
             }
@@ -406,19 +406,20 @@ fn reject_internal_signature(b: &Binder, resolved: &ResolvedFunc, pos: Option<u3
     Ok(())
 }
 
+/// Arguments for [`resolve_and_build_call`]. `arg_names[i]` is the named-notation name of argument i.
+pub struct CallSpec<'a> {
+    pub schema: Option<&'a str>,
+    pub name: &'a str,
+    pub args: Vec<BoundArg>,
+    pub arg_names: Vec<Option<String>>,
+    pub variadic_kw: bool,
+    pub pos: Option<u32>,
+}
+
 /// Resolve and build a plain (non-aggregate) call from already bound arguments:
-/// `resolve_function` + [`build_call`]. `arg_names[i]` is the named-notation name of argument i.
-/// `variadic_kw` = call used `VARIADIC`. Aggregates/windows must not come through here.
-pub fn resolve_and_build_call(
-    b: &mut Binder,
-    schema: Option<&str>,
-    name: &str,
-    args: Vec<BoundArg>,
-    arg_names: Vec<Option<String>>,
-    variadic_kw: bool,
-    pos: Option<u32>,
-    ec: ExprCtx,
-) -> Result<BoundExpr> {
+/// `resolve_function` + [`build_call`]. Aggregates/windows must not come through here.
+pub fn resolve_and_build_call(b: &mut Binder, call: CallSpec<'_>, ec: ExprCtx) -> Result<BoundExpr> {
+    let CallSpec { schema, name, args, arg_names, variadic_kw, pos } = call;
     let cands = b
         .env
         .function_candidates(schema, name)
@@ -443,7 +444,7 @@ pub fn resolve_and_build_call(
     }
     reject_nested_from_srf(b, &args, ec)?;
     check_srf_placement(b, resolved.retset, ec, pos)?;
-    build_call(b, &resolved, name, args, variadic_kw, false, pos, ec)
+    build_call(b, &resolved, name, args, variadic_kw, false, pos)
 }
 
 /// Build the `FuncCall` node for an already resolved function (module docs step 6): coercions,
@@ -456,9 +457,7 @@ pub fn build_call(
     variadic_kw: bool,
     is_cast_call: bool,
     pos: Option<u32>,
-    ec: ExprCtx,
 ) -> Result<BoundExpr> {
-    let _ = ec;
     let info = proc_info(b, resolved.oid)?;
     let declared = declared_arg_types(b, resolved.oid)?;
     let nparams = declared.len();

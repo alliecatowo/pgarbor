@@ -572,6 +572,8 @@ impl Session {
         self.message(|s: &mut Session| {
             let pgss = crate::pg_stat_statements::global();
             let pgss_enabled = pgss.is_enabled();
+            let stmt_log = crate::stmt_log::StmtLogConfig::from_guc(&s.guc);
+            let need_text = pgss_enabled || stmt_log.is_active();
             let query_text = match s.portals.get(portal) {
                 Some(bound) => {
                     // PG `exec_execute_message`: a failed block runs only the statements that leave it.
@@ -581,31 +583,35 @@ impl Session {
                         // No cursor command leaves the block, even one whose portal has already run.
                         return Err(pgarbor_core::error::in_failed_transaction());
                     }
-                    if pgss_enabled { bound.text.clone() } else { String::new() }
+                    if need_text { bound.text.clone() } else { String::new() }
                 }
                 None if s.has_declared_cursor(portal) => {
                     // A portal created by SQL DECLARE never exits a failed transaction block.
                     if s.block == BlockState::Failed {
                         return Err(pgarbor_core::error::in_failed_transaction());
                     }
-                    if pgss_enabled { s.declared_cursor_text(portal).unwrap_or_default() } else { String::new() }
+                    if need_text { s.declared_cursor_text(portal).unwrap_or_default() } else { String::new() }
                 }
                 None => return Err(no_portal(portal)),
             };
-            let track = pgss_enabled && !query_text.is_empty();
+            let logged_stmt = stmt_log.log_before_text(&s.db, &query_text);
+            let track = (pgss_enabled && !query_text.is_empty()) || stmt_log.needs_timer();
             let started = track.then(pgarbor_common::time::Instant::now);
             let mut output = s.run_portal(portal, max_rows)?;
             if let Some(t0) = started {
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                let qid = crate::query_id::query_id(&query_text);
-                let rows = output.rows.len() as i64;
-                let key = crate::pg_stat_statements::PgssKey {
-                    userid: s.user_oid,
-                    dbid: s.database_oid,
-                    queryid: qid,
-                    toplevel: true,
-                };
-                pgss.record_exec(key, &query_text, elapsed_ms, rows);
+                if pgss_enabled && !query_text.is_empty() {
+                    let qid = crate::query_id::query_id(&query_text);
+                    let rows = output.rows.len() as i64;
+                    let key = crate::pg_stat_statements::PgssKey {
+                        userid: s.user_oid,
+                        dbid: s.database_oid,
+                        queryid: qid,
+                        toplevel: true,
+                    };
+                    pgss.record_exec(key, &query_text, elapsed_ms, rows);
+                }
+                stmt_log.log_after(&s.db, elapsed_ms, &query_text, logged_stmt);
             }
             s.filter_client_notices(&mut output.notices);
             // PG pipelining: after the first Execute the implicit transaction lasts until Sync.

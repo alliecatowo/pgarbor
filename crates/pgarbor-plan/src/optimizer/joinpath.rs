@@ -11,6 +11,7 @@ use super::initsplan::{Kind, Special};
 use super::pathkeys::{pathkeys_contained_in, pathkeys_count_contained_in};
 use super::pathnode::{
     add_partial_path, add_partial_path_precheck, add_path, add_path_precheck, calc_nestloop_required_outer, calc_non_nestloop_required_outer,
+    JoinBuildCtx, MergeJoinKeys,
 };
 use super::pathnodes::{JoinPathExtraData, JoinType, Path, PathKey, PlannerInfo, RelId};
 use super::relids::Relids;
@@ -123,18 +124,40 @@ fn shares_hash_table(jointype: JoinType) -> bool {
     matches!(jointype, JoinType::Inner | JoinType::Left | JoinType::Full | JoinType::Semi | JoinType::Anti)
 }
 
+/// Relation pair and join type passed into join path generation.
+#[derive(Clone, Copy)]
+pub(crate) struct JoinRelPair {
+    pub joinrel: RelId,
+    pub outerrel: RelId,
+    pub innerrel: RelId,
+    pub jointype: JoinType,
+}
+
+/// Shared join target, type, and extra metadata for path-trial helpers.
+#[derive(Clone, Copy)]
+struct JoinStep<'a, 'b> {
+    joinrel: RelId,
+    jointype: JoinType,
+    extra: &'a JoinPathExtraData<'b>,
+}
+
+/// Options for [`PlannerInfo::try_mergejoin_path`].
+struct MergeJoinOpts<'a> {
+    pathkeys: &'a [PathKey],
+    mergeclauses: &'a [usize],
+    is_partial: bool,
+}
+
 impl PlannerInfo {
     /// PG `add_paths_to_joinrel`.
     pub(crate) fn add_paths_to_joinrel(
         &mut self,
         st: &PlannerState,
-        joinrel: RelId,
-        outerrel: RelId,
-        innerrel: RelId,
-        jointype: JoinType,
+        rels: JoinRelPair,
         (sjinfo, special): (&Special, Option<usize>),
         restrictlist: &[usize],
     ) -> Result<()> {
+        let JoinRelPair { joinrel, outerrel, innerrel, jointype } = rels;
         let joinrelids = self.rels[joinrel].relids;
         let (outer, inner) = (self.rels[outerrel].relids, self.rels[innerrel].relids);
         let inner_unique = match jointype {
@@ -272,7 +295,8 @@ impl PlannerInfo {
     }
 
     /// PG `get_memoize_path`.
-    fn get_memoize_path(&self, st: &PlannerState, innerrel: RelId, outerrel: RelId, inner_path: &Rc<Path>, outer_path: &Path, jointype: JoinType, extra: &JoinPathExtraData) -> Result<Option<Rc<Path>>> {
+    fn get_memoize_path(&self, st: &PlannerState, rels: JoinRelPair, inner_path: &Rc<Path>, outer_path: &Path, extra: &JoinPathExtraData) -> Result<Option<Rc<Path>>> {
+        let JoinRelPair { outerrel, innerrel, jointype, .. } = rels;
         if !st.ctx.options.enable_memoize || self.rels[outer_path.parent].rows < 2.0 {
             return Ok(None);
         }
@@ -449,7 +473,8 @@ impl PlannerInfo {
     }
 
     /// PG `try_nestloop_path`.
-    fn try_nestloop_path(&mut self, st: &PlannerState, joinrel: RelId, outer_path: &Rc<Path>, inner_path: &Rc<Path>, pathkeys: &[PathKey], jointype: JoinType, extra: &JoinPathExtraData) -> Result<()> {
+    fn try_nestloop_path(&mut self, st: &PlannerState, step: JoinStep<'_, '_>, outer_path: &Rc<Path>, inner_path: &Rc<Path>, pathkeys: &[PathKey]) -> Result<()> {
+        let JoinStep { joinrel, jointype, extra } = step;
         let (inner_paramrels, outer_paramrels) = (inner_path.required_outer, outer_path.required_outer);
         let ojrelid = extra.sjinfo.id;
         if ojrelid != 0 && (inner_paramrels.has(ojrelid) || outer_paramrels.has(ojrelid)) {
@@ -469,14 +494,16 @@ impl PlannerInfo {
         let workspace = self.initial_cost_nestloop(st, jointype, outer_path, inner_path, extra);
         let cost = Cost { startup: workspace.startup_cost, total: workspace.total_cost };
         if add_path_precheck(&self.rels[joinrel], workspace.disabled_nodes, cost, pathkeys, required_outer) {
-            let path = self.create_nestloop_path(st, joinrel, jointype, &workspace, extra, outer_path, inner_path, pathkeys.to_vec(), required_outer)?;
+            let ctx = JoinBuildCtx { joinrel, jointype, workspace: &workspace, extra, outer: outer_path, inner: inner_path, required_outer };
+            let path = self.create_nestloop_path(st, ctx, pathkeys.to_vec())?;
             add_path(&mut self.rels[joinrel], path);
         }
         Ok(())
     }
 
     /// PG `try_partial_nestloop_path`.
-    fn try_partial_nestloop_path(&mut self, st: &PlannerState, joinrel: RelId, outer_path: &Rc<Path>, inner_path: &Rc<Path>, pathkeys: &[PathKey], jointype: JoinType, extra: &JoinPathExtraData) -> Result<()> {
+    fn try_partial_nestloop_path(&mut self, st: &PlannerState, step: JoinStep<'_, '_>, outer_path: &Rc<Path>, inner_path: &Rc<Path>, pathkeys: &[PathKey]) -> Result<()> {
+        let JoinStep { joinrel, jointype, extra } = step;
         if !inner_path.required_outer.within(outer_path.relids) || inner_path.required_outer.meets(self.p.not_passed_on(outer_path.relids)) {
             return Ok(());
         }
@@ -484,7 +511,8 @@ impl PlannerInfo {
         if !add_partial_path_precheck(&self.rels[joinrel], workspace.disabled_nodes, workspace.total_cost, pathkeys) {
             return Ok(());
         }
-        let path = self.create_nestloop_path(st, joinrel, jointype, &workspace, extra, outer_path, inner_path, pathkeys.to_vec(), Relids::EMPTY)?;
+        let ctx = JoinBuildCtx { joinrel, jointype, workspace: &workspace, extra, outer: outer_path, inner: inner_path, required_outer: Relids::EMPTY };
+        let path = self.create_nestloop_path(st, ctx, pathkeys.to_vec())?;
         add_partial_path(&mut self.rels[joinrel], path);
         Ok(())
     }
@@ -493,15 +521,13 @@ impl PlannerInfo {
     fn try_mergejoin_path(
         &mut self,
         st: &PlannerState,
-        joinrel: RelId,
+        step: JoinStep<'_, '_>,
         (outer_path, outersortkeys): (&Rc<Path>, &[PathKey]),
         (inner_path, innersortkeys): (&Rc<Path>, &[PathKey]),
-        pathkeys: &[PathKey],
-        mergeclauses: &[usize],
-        jointype: JoinType,
-        extra: &JoinPathExtraData,
-        is_partial: bool,
+        opts: MergeJoinOpts<'_>,
     ) -> Result<()> {
+        let JoinStep { joinrel, jointype, extra } = step;
+        let MergeJoinOpts { pathkeys, mergeclauses, is_partial } = opts;
         let mut required_outer = Relids::EMPTY;
         if is_partial {
             // `try_partial_mergejoin_path`.
@@ -531,18 +557,15 @@ impl PlannerInfo {
         if !useful {
             return Ok(());
         }
-        let path = self.create_mergejoin_path(
-            st,
-            joinrel,
-            jointype,
-            &workspace,
-            extra,
-            (outer_path, outersortkeys.to_vec(), outer_presorted_keys),
-            (inner_path, innersortkeys.to_vec()),
-            pathkeys.to_vec(),
-            required_outer,
-            mergeclauses.to_vec(),
-        )?;
+        let ctx = JoinBuildCtx { joinrel, jointype, workspace: &workspace, extra, outer: outer_path, inner: inner_path, required_outer };
+        let keys = MergeJoinKeys {
+            outersortkeys: outersortkeys.to_vec(),
+            outer_presorted_keys,
+            innersortkeys: innersortkeys.to_vec(),
+            pathkeys: pathkeys.to_vec(),
+            mergeclauses: mergeclauses.to_vec(),
+        };
+        let path = self.create_mergejoin_path(st, ctx, keys)?;
         if is_partial {
             add_partial_path(&mut self.rels[joinrel], path);
         } else {
@@ -552,7 +575,8 @@ impl PlannerInfo {
     }
 
     /// PG `try_hashjoin_path`.
-    fn try_hashjoin_path(&mut self, st: &PlannerState, joinrel: RelId, outer_path: &Rc<Path>, inner_path: &Rc<Path>, hashclauses: &[usize], jointype: JoinType, extra: &JoinPathExtraData) -> Result<()> {
+    fn try_hashjoin_path(&mut self, st: &PlannerState, step: JoinStep<'_, '_>, outer_path: &Rc<Path>, inner_path: &Rc<Path>, hashclauses: &[usize]) -> Result<()> {
+        let JoinStep { joinrel, jointype, extra } = step;
         let ojrelid = extra.sjinfo.id;
         if ojrelid != 0 && (inner_path.required_outer.has(ojrelid) || outer_path.required_outer.has(ojrelid)) {
             return Ok(());
@@ -564,7 +588,8 @@ impl PlannerInfo {
         let workspace = self.initial_cost_hashjoin(st, hashclauses, outer_path, inner_path, false);
         let cost = Cost { startup: workspace.startup_cost, total: workspace.total_cost };
         if add_path_precheck(&self.rels[joinrel], workspace.disabled_nodes, cost, &[], required_outer) {
-            let path = self.create_hashjoin_path(st, joinrel, jointype, &workspace, extra, outer_path, inner_path, false, required_outer, hashclauses.to_vec())?;
+            let ctx = JoinBuildCtx { joinrel, jointype, workspace: &workspace, extra, outer: outer_path, inner: inner_path, required_outer };
+            let path = self.create_hashjoin_path(st, ctx, false, hashclauses.to_vec())?;
             add_path(&mut self.rels[joinrel], path);
         }
         Ok(())
@@ -574,14 +599,13 @@ impl PlannerInfo {
     fn try_partial_hashjoin_path(
         &mut self,
         st: &PlannerState,
-        joinrel: RelId,
+        step: JoinStep<'_, '_>,
         outer_path: &Rc<Path>,
         inner_path: &Rc<Path>,
         hashclauses: &[usize],
-        jointype: JoinType,
-        extra: &JoinPathExtraData,
         parallel_hash: bool,
     ) -> Result<()> {
+        let JoinStep { joinrel, jointype, extra } = step;
         if !inner_path.required_outer.is_empty() {
             return Ok(());
         }
@@ -589,7 +613,8 @@ impl PlannerInfo {
         if !add_partial_path_precheck(&self.rels[joinrel], workspace.disabled_nodes, workspace.total_cost, &[]) {
             return Ok(());
         }
-        let path = self.create_hashjoin_path(st, joinrel, jointype, &workspace, extra, outer_path, inner_path, parallel_hash, Relids::EMPTY, hashclauses.to_vec())?;
+        let ctx = JoinBuildCtx { joinrel, jointype, workspace: &workspace, extra, outer: outer_path, inner: inner_path, required_outer: Relids::EMPTY };
+        let path = self.create_hashjoin_path(st, ctx, parallel_hash, hashclauses.to_vec())?;
         add_partial_path(&mut self.rels[joinrel], path);
         Ok(())
     }

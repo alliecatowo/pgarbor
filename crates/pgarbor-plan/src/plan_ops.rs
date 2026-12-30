@@ -519,8 +519,8 @@ pub struct SubPlanDef {
 }
 
 /// CTE body.
-// CONTRACT: public enum layout is shared across workspace crates; boxing variants is a cross-crate breaking change.
-#[allow(clippy::large_enum_variant)]
+// CONTRACT
+#[allow(clippy::large_enum_variant, reason = "Public CONTRACT enum CteBodyPlan shared across workspace crates; boxing variants is a cross-crate breaking change.")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum CteBodyPlan {
     /// Plain query: executed lazily on first reference, result buffered; referenced by `CteScan`.

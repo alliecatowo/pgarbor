@@ -33,7 +33,7 @@
 //! Stored as given, except the special normalizations done by `normalize` for `DateStyle`, `TimeZone`,
 //! `client_encoding`, `search_path` (see `guc.rs` hooks).
 //!
-//! ## Implementation notes (deviations from the text above, taken from the PG 18.6 source)
+//! ## Implementation notes (deviations from the text above, taken from the PG 18.7 source)
 //! - Range errors on unit parameters append the unit name exactly as `guc.c` does
 //!   (`parse_and_validate_value`, `get_config_unit_name`): `-1 kB is outside the valid range for parameter
 //!   "work_mem" (64 kB .. 2147483647 kB)`.

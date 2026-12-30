@@ -1,7 +1,7 @@
 //! Objects of the `pg_stat_statements` extension as PostgreSQL 18.7 catalogs record them
 //! (`contrib/pg_stat_statements/pg_stat_statements--1.4.sql` .. `--1.11--1.12.sql`).
 
-use super::super::contrib::{f, Script};
+use super::super::contrib::{f, Script, FnAttrs};
 
 /// Output arguments of `pg_stat_statements(showtext boolean)` v1.12 (52 columns).
 const PGSS_1_12_ARGS: &[(&str, &str, u8)] = &[
@@ -65,29 +65,17 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
     versions: (0, 0),
     types: &[],
     functions: &[
-        f("pg_stat_statements", PGSS_1_12_ARGS, "record", true, "pg_stat_statements_1_12", false, b'v', true, b's'),
+        f("pg_stat_statements", PGSS_1_12_ARGS, "record", "pg_stat_statements_1_12", FnAttrs { retset: true, internal: false, volatility: b'v', strict: true, parallel: b's' }),
         f(
             "pg_stat_statements_info",
             &[("int8", "dealloc", b'o'), ("timestamptz", "stats_reset", b'o')],
             "record",
-            false,
-            "pg_stat_statements_info",
-            false,
-            b'v',
-            true,
-            b's',
-        ),
+            "pg_stat_statements_info", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b's' }),
         f(
             "pg_stat_statements_reset",
             &[("oid", "userid", b'i'), ("oid", "dbid", b'i'), ("int8", "queryid", b'i'), ("bool", "minmax_only", b'i')],
             "timestamptz",
-            false,
-            "pg_stat_statements_reset_1_11",
-            false,
-            b'v',
-            true,
-            b's',
-        ),
+            "pg_stat_statements_reset_1_11", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b's' }),
     ],
     aggregates: &[],
     operators: &[],

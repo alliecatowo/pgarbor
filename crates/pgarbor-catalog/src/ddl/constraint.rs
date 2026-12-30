@@ -92,6 +92,14 @@ fn kind_plural(kind: RelKind) -> &'static str {
     }
 }
 
+struct IndexConstraintParams<'a> {
+    columns: &'a [String],
+    include: &'a [String],
+    primary: bool,
+    nulls_not_distinct: bool,
+    existing: Option<Oid>,
+}
+
 /// 54011 `cannot have more than 32 keys in a foreign key`.
 struct ExclusionParams<'a> {
     method: IndexMethod,
@@ -356,18 +364,14 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// PRIMARY KEY / UNIQUE: NOT NULL constraints (PK), the backing index and the constraint row.
-    #[allow(clippy::too_many_arguments)]
     fn con_add_index_constraint(
         &mut self,
         table: Oid,
         spec: &ConstraintSpec,
-        columns: &[String],
-        include: &[String],
-        primary: bool,
-        nulls_not_distinct: bool,
-        existing: Option<Oid>,
+        p: &IndexConstraintParams<'_>,
         creating: bool,
     ) -> Result<Vec<Oid>> {
+        let IndexConstraintParams { columns, include, primary, nulls_not_distinct, existing } = *p;
         let rel = self.con_rel(table)?;
         let what = if primary { "primary key constraint" } else { "unique constraint" };
 

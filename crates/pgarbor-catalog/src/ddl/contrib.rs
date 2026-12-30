@@ -10,7 +10,8 @@ mod contrib_install;
 use super::contrib_scripts as scripts;
 use self::contrib_plan::NOTHING;
 pub(crate) use self::contrib_plan::{
-    cast, f, f_defaults, op, AggSpec, Control, FunctionSpec, OpClassSpec, OperatorSpec, Script, TypeSpec,
+    cast, f, f_defaults, op, AggSpec, Control, FnAttrs, FunctionSpec, OpClassSpec, OpMeta, OperatorSpec, Script,
+    TypeSpec,
 };
 pub use self::contrib_plan::ExtensionPlan;
 

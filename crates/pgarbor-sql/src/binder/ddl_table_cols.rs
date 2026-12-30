@@ -25,19 +25,23 @@ use super::{
 use crate::diag;
 use crate::table_layout::{Clause, TableElement, TableLayout};
 
+pub(super) struct ColumnTransform<'a> {
+    pub def: &'a ColumnDef,
+    pub written: Option<&'a TableElement>,
+    pub ct: &'a CreateTable,
+    pub typed: bool,
+    pub table: &'a str,
+    pub entry: usize,
+}
+
 /// The clause rules of a column definition (`transformColumnDefinition`): conflicts, NOT NULL, COLLATE and
 /// identity. Errors point at the clause. Expressions are bound later, by [`bind_column_exprs`].
-#[allow(clippy::too_many_arguments)]
 pub(super) fn transform_column(
     b: &mut Binder,
-    def: &ColumnDef,
-    written: Option<&TableElement>,
-    ct: &CreateTable,
-    typed: bool,
-    table: &str,
+    col: ColumnTransform<'_>,
     list: &mut ColumnList,
-    entry: usize,
 ) -> Result<()> {
+    let ColumnTransform { def, written, ct, typed, table, entry } = col;
     let Some(column) = list.written.get(entry).and_then(|i| list.columns.get_mut(*i)) else {
         return Err(PgError::internal("column definition without a column"));
     };
@@ -466,11 +470,9 @@ fn bind_default(b: &mut Binder, expr: &Expr, column: &mut ColumnSpec, scope: &[(
         b,
         expr,
         column.type_id,
-        None,
-        &column.name,
+        stored::DdlDefaultTarget { table: None, column: &column.name, strip_pos: false },
         &mut refs,
         &names,
-        false,
     )?;
     stored::reject_regrole_constants(&bound)?;
     column.default = Some(stored_default);

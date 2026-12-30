@@ -261,16 +261,20 @@ fn add_grouped_paths(st: &mut PlannerState, ctx: &GroupedPathCtx<'_>, out: &mut 
                 } else {
                     let est = crate::optimizer::planner::cost_serial_grouping(
                         st,
-                        a,
-                        AggStrategy::Sorted,
-                        keys.len(),
-                        groups,
-                        work,
-                        &a.having,
-                        sorted.disabled,
-                        sorted.cost,
-                        input_rows,
-                        sorted.width,
+                        &crate::optimizer::planner::SerialGroupingSpec {
+                            a,
+                            strategy: AggStrategy::Sorted,
+                            num_group_cols: keys.len(),
+                            groups,
+                            work,
+                            having: &a.having,
+                        },
+                        crate::optimizer::planner::AggInputCost {
+                            disabled_nodes: sorted.disabled,
+                            cost: sorted.cost,
+                            tuples: input_rows,
+                            width: sorted.width,
+                        },
                     )?;
                     (est.cost, sorted.disabled)
                 };
@@ -295,16 +299,20 @@ fn add_grouped_paths(st: &mut PlannerState, ctx: &GroupedPathCtx<'_>, out: &mut 
         } else {
             let est = crate::optimizer::planner::cost_serial_grouping(
                 st,
-                a,
-                AggStrategy::Hashed,
-                keys.len(),
-                groups,
-                work,
-                &a.having,
-                path.disabled,
-                path.cost,
-                input_rows,
-                path.width,
+                &crate::optimizer::planner::SerialGroupingSpec {
+                    a,
+                    strategy: AggStrategy::Hashed,
+                    num_group_cols: keys.len(),
+                    groups,
+                    work,
+                    having: &a.having,
+                },
+                crate::optimizer::planner::AggInputCost {
+                    disabled_nodes: path.disabled,
+                    cost: path.cost,
+                    tuples: input_rows,
+                    width: path.width,
+                },
             )?;
             (est.cost, est.disabled_nodes)
         };
@@ -338,13 +346,9 @@ fn add_partial_grouped_paths(st: &mut PlannerState, ctx: &GroupedPathCtx<'_>, ou
         let mut partial_out = out.next();
         crate::optimizer::planner::add_partial_grouping_paths(
             st,
-            a,
             input,
             &mut partial_out,
-            keys,
-            groups,
-            width,
-            work,
+            &crate::optimizer::planner::GroupingTarget { a, keys, groups, width, work },
             |below, mut cost, rows, disabled, order, mut plan| {
                 // PG `create_partial_grouping_paths` estimates distinct groups over a worker's slice
                 // of rows rather than dividing `groups` by `divisor`, which keeps high-cardinality
@@ -445,12 +449,14 @@ fn add_partial_grouped_paths(st: &mut PlannerState, ctx: &GroupedPathCtx<'_>, ou
                     let pw_cost = crate::partition_agg::estimate_full_parallel_append(
                         st,
                         &cheapest.parts,
-                        groups,
-                        rows,
-                        keys.len(),
-                        work,
-                        width,
-                        workers,
+                        crate::partition_agg::ParallelAppendEstimate {
+                            groups,
+                            output_rows: rows,
+                            keys: keys.len(),
+                            work,
+                            width,
+                            workers,
+                        },
                     );
                     let sort_overhead = Cost { startup: partial_best_total, total: partial_best_total }.sorted(
                         crate::scan_cost::SortSize {

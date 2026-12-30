@@ -38,6 +38,20 @@ struct ActivityMirror {
 /// Asynchronous interrupt flags of one session (PG `ProcessInterrupts`). Set from other threads
 /// (wire CancelRequest, `pg_cancel_backend`, `pg_terminate_backend`, forced branch delete/reset),
 /// polled by the session's own thread at safe points (`check`), including inside lock waits.
+pub type LockWaitLogFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Default)]
+struct LockWaitLog {
+    enabled: AtomicBool,
+    sink: Mutex<Option<LockWaitLogFn>>,
+}
+
+impl std::fmt::Debug for LockWaitLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LockWaitLog").field("enabled", &self.enabled.load(Ordering::Relaxed)).finish()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Interrupts {
     cancel: AtomicBool,
@@ -46,6 +60,7 @@ pub struct Interrupts {
     deadline: Mutex<Option<Instant>>,
     parent: Mutex<Option<Weak<SessionShared>>>,
     activity_mirror: ActivityMirror,
+    lock_wait_log: LockWaitLog,
 }
 
 impl Interrupts {
@@ -58,6 +73,20 @@ impl Interrupts {
     /// True once for each request.
     pub fn take_memory_log(&self) -> bool {
         self.log_memory.swap(false, Ordering::SeqCst)
+    }
+    pub fn set_lock_wait_logger(&self, sink: Option<LockWaitLogFn>) {
+        *self.lock_wait_log.sink.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+    pub fn set_log_lock_waits(&self, enabled: bool) {
+        self.lock_wait_log.enabled.store(enabled, Ordering::Relaxed);
+    }
+    pub fn log_lock_waits(&self) -> bool {
+        self.lock_wait_log.enabled.load(Ordering::Relaxed)
+    }
+    pub fn emit_lock_wait(&self, message: &str) {
+        if let Some(sink) = self.lock_wait_log.sink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            sink(message);
+        }
     }
     /// A short-lived internal session also observes its calling statement's interrupts.
     pub fn set_parent(&self, parent: &Arc<SessionShared>) {

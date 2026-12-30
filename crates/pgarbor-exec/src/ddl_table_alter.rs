@@ -141,7 +141,14 @@ fn alter_column_type_one(
     let AlterTableCmd::AlterColumnType { column, new_type, new_collation, new_ndims, needs_rewrite, .. } = cmd else {
         return Err(PgError::internal("not an ALTER COLUMN TYPE command"));
     };
-    ddl.alter_column_type(table, column, *new_type, *new_collation, *new_ndims, default, *needs_rewrite)?;
+    let spec = pgarbor_catalog::ddl::alter_table::AlterColumnTypeSpec {
+        new_type: *new_type,
+        new_collation: *new_collation,
+        new_ndims: *new_ndims,
+        new_default: default,
+        needs_rewrite: *needs_rewrite,
+    };
+    ddl.alter_column_type(table, column, spec)?;
     if *needs_rewrite {
         let (attnum, _) = column_info(ddl, table, column)?;
         let expr =
@@ -257,14 +264,17 @@ pub(super) fn prevalidate_create_partition_bound(cx: &mut ExecContext, spec: &Cr
     let env = cx.se.env.clone();
     let mut rt = Runtime::default();
     let mut ex = Executor::new(&mut rt, cx);
+    let check = pgarbor_catalog::ddl::partitioned::PartitionBoundCheck {
+        table: None,
+        name: &spec.name,
+        parent: of.parent,
+        bound: &of.bound,
+        positions: &of.positions,
+        extra: &[],
+    };
     pgarbor_catalog::ddl::partitioned::check_partition_bound_with(
         &env,
-        None,
-        &spec.name,
-        of.parent,
-        &of.bound,
-        &of.positions,
-        &[],
+        &check,
         &mut |proc, collation, ty, a, b| crate::partition::call_cmp_proc(&mut ex, proc, collation, ty, a, b),
     )?;
     Ok(vec![(of.parent, spec.namespace, spec.name.clone())])
@@ -315,14 +325,17 @@ pub(super) fn prevalidate_attach_partition_bounds(
         let siblings = extra.get(&parent).map(Vec::as_slice).unwrap_or(&[]);
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, cx);
+        let check = pgarbor_catalog::ddl::partitioned::PartitionBoundCheck {
+            table: Some(*child),
+            name: &child_name,
+            parent,
+            bound: &of.bound,
+            positions: &of.positions,
+            extra: siblings,
+        };
         let (resolved, _) = pgarbor_catalog::ddl::partitioned::check_partition_bound_with(
             &env,
-            Some(*child),
-            &child_name,
-            parent,
-            &of.bound,
-            &of.positions,
-            siblings,
+            &check,
             &mut |proc, collation, ty, a, b| crate::partition::call_cmp_proc(&mut ex, proc, collation, ty, a, b),
         )?;
         extra.entry(parent).or_default().push((child_name.clone(), resolved));

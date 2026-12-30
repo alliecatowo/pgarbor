@@ -234,8 +234,8 @@ impl PlannerInfo {
             Kind::Full => (dummy1 && dummy2) || constant_false(&self.p, true),
         };
         let both = |s: &mut PlannerInfo, forward: JoinType, backward: JoinType| -> Result<()> {
-            s.add_paths_to_joinrel(st, joinrel, rel1, rel2, forward, sjinfo, restrictlist)?;
-            s.add_paths_to_joinrel(st, joinrel, rel2, rel1, backward, sjinfo, restrictlist)
+            s.add_paths_to_joinrel(st, super::joinpath::JoinRelPair { joinrel, outerrel: rel1, innerrel: rel2, jointype: forward }, sjinfo, restrictlist)?;
+            s.add_paths_to_joinrel(st, super::joinpath::JoinRelPair { joinrel, outerrel: rel2, innerrel: rel1, jointype: backward }, sjinfo, restrictlist)
         };
         if sjinfo.0.kind == Kind::Semi {
             let mut done = false;

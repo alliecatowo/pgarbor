@@ -577,21 +577,26 @@ fn sort_operator(env: &CatalogEnv, k: &IndexKey, descending: bool) -> Option<OpR
     op_ref(env, index_am::strategy_operator(env, k.opclass, strategy)?, 0)
 }
 
+pub(super) struct IndexOrderSpec<'a> {
+    pub keys: &'a [IndexKey],
+    pub exprs: &'a [Option<BoundExpr>],
+    pub skip: usize,
+    pub rt: u32,
+    pub table: &'a TableRef,
+    pub wanted: &'a [SortKeySpec],
+    pub simplified: &'a [BoundExpr],
+}
+
 /// The order an index scan in direction `dir` produces: the key columns in index order after the
 /// `skip` leading equality-on-constant columns (constant columns are trivially ordered). `exprs` are the keys as
 /// [`Usable`] has them. A key expression goes by the name it has in `wanted`, whose expressions `simplified` has in
 /// the form of the keys.
 pub(super) fn index_ordering(
     env: &CatalogEnv,
-    keys: &[IndexKey],
-    exprs: &[Option<BoundExpr>],
-    skip: usize,
-    rt: u32,
+    spec: &IndexOrderSpec<'_>,
     dir: ScanDirection,
-    table: &TableRef,
-    wanted: &[SortKeySpec],
-    simplified: &[BoundExpr],
 ) -> Vec<SortKeySpec> {
+    let IndexOrderSpec { keys, exprs, skip, rt, table, wanted, simplified } = *spec;
     let mut out = Vec::with_capacity(keys.len());
     for (k, expr) in keys.iter().zip(exprs).skip(skip) {
         if PATTERN_OPCLASSES.contains(&k.opclass) {

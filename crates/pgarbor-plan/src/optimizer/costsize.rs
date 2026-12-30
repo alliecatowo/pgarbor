@@ -20,7 +20,10 @@ use crate::scan_cost::{Cost, SortSize};
 mod costsize_hashjoin;
 
 use costsize_hashjoin::{has_indexed_join_quals, is_subquery_scan};
-pub(crate) use costsize_hashjoin::{compute_parallel_worker, cost_agg, cost_group, cost_windowagg, gather_merge_cost, UpperCost};
+pub(crate) use costsize_hashjoin::{
+    compute_parallel_worker, cost_agg, cost_group, cost_windowagg, gather_merge_cost, AggCostParams, AggInputCost,
+    UpperCost, WindowCostSpec,
+};
 
 /// PG `DEFAULT_INEQ_SEL` (selfuncs.c).
 const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;

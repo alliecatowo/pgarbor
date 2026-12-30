@@ -13,6 +13,14 @@ use crate::ir::*;
 
 const DEFAULT_COLLATION: Oid = 100;
 
+struct FuncNode {
+    proc: Oid,
+    ty: Oid,
+    set: bool,
+    variadic: bool,
+    form: u8,
+}
+
 /// `parse_collate.c`: the collation an expression carries and how strongly.
 #[derive(Clone, Copy, Default)]
 struct Coll {
@@ -150,12 +158,16 @@ impl<'a> TreeWriter<'a> {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn func(&self, proc: Oid, ty: Oid, set: bool, variadic: bool, form: u8, args: &[String], inputs: Coll) -> (String, Coll) {
-        let result = self.result(ty, inputs);
+    fn func(&self, f: FuncNode, args: &[String], inputs: Coll) -> (String, Coll) {
+        let result = self.result(f.ty, inputs);
         let text = format!(
-            "{{FUNCEXPR :funcid {proc} :funcresulttype {ty} :funcretset {set} :funcvariadic {variadic} \
-             :funcformat {form} :funccollid {} :inputcollid {} :args {} :location -1}}",
+            "{{FUNCEXPR :funcid {} :funcresulttype {} :funcretset {} :funcvariadic {} \
+             :funcformat {} :funccollid {} :inputcollid {} :args {} :location -1}}",
+            f.proc,
+            f.ty,
+            f.set,
+            f.variadic,
+            f.form,
             result.oid,
             inputs.oid,
             list(args)
@@ -226,7 +238,7 @@ impl<'a> TreeWriter<'a> {
                         let explicit = Datum::Bool(how != CoercionForm::Implicit);
                         args.push(self.constant(&explicit, TypeId::of(oids::BOOL), 0)?);
                     }
-                    self.func(*proc, target.oid, false, false, how_code, &args, coll)
+                    self.func(FuncNode { proc: *proc, ty: target.oid, set: false, variadic: false, form: how_code }, &args, coll)
                 }
                 CastStep::ViaIo { to, .. } => {
                     let result = self.result(to.oid, coll);
@@ -256,7 +268,7 @@ impl<'a> TreeWriter<'a> {
                     if nargs > 2 {
                         args.push(self.constant(&Datum::Bool(*explicit), TypeId::of(oids::BOOL), 0)?);
                     }
-                    self.func(proc, to.oid, false, false, how_code, &args, coll)
+                    self.func(FuncNode { proc, ty: to.oid, set: false, variadic: false, form: how_code }, &args, coll)
                 }
                 CastStep::ArrayCoerce { elem_plan } => {
                     let element = self.result(elem_plan.from.oid, coll);

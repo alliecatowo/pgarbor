@@ -5,7 +5,13 @@ use pgarbor_common::Result;
 use pgarbor_sql::ir::ExprKind;
 use crate::optimizer::createplan;
 
-use super::{shares_hash_table, user_alias_hashable};
+use super::{shares_hash_table, user_alias_hashable, JoinRelPair, JoinStep, MergeJoinOpts};
+
+struct GenMergeOpts<'a> {
+    useallclauses: bool,
+    merge_pathkeys: &'a [PathKey],
+    is_partial: bool,
+}
 use crate::context::PlannerState;
 use crate::logical::{LogicalNode, LogicalPlan};
 use crate::optimizer::pathkeys::{get_cheapest_parallel_safe_total_inner, get_cheapest_path_for_pathkeys, pathkeys_contained_in};
@@ -46,9 +52,10 @@ impl PlannerInfo {
             let cur_mergeclauses = self.find_mergeclauses_for_outer_pathkeys(&outerkeys, &extra.mergeclause_list, outer, inner);
             let innerkeys = self.make_inner_pathkeys_for_merge(&cur_mergeclauses, &outerkeys, outer, inner);
             let merge_pathkeys = self.build_join_pathkeys(joinrel, jointype, &outerkeys);
-            self.try_mergejoin_path(st, joinrel, (&outer_path, &outerkeys), (&inner_path, &innerkeys), &merge_pathkeys, &cur_mergeclauses, jointype, extra, false)?;
+            let step = JoinStep { joinrel, jointype, extra };
+            self.try_mergejoin_path(st, step, (&outer_path, &outerkeys), (&inner_path, &innerkeys), MergeJoinOpts { pathkeys: &merge_pathkeys, mergeclauses: &cur_mergeclauses, is_partial: false })?;
             if let Some((partial_outer, safe_inner)) = &partial {
-                self.try_mergejoin_path(st, joinrel, (partial_outer, &outerkeys), (safe_inner, &innerkeys), &merge_pathkeys, &cur_mergeclauses, jointype, extra, true)?;
+                self.try_mergejoin_path(st, step, (partial_outer, &outerkeys), (safe_inner, &innerkeys), MergeJoinOpts { pathkeys: &merge_pathkeys, mergeclauses: &cur_mergeclauses, is_partial: true })?;
             }
         }
         Ok(())
@@ -58,17 +65,16 @@ impl PlannerInfo {
     fn generate_mergejoin_paths(
         &mut self,
         st: &PlannerState,
-        joinrel: RelId,
-        innerrel: RelId,
-        outerpath: &Rc<Path>,
-        save_jointype: JoinType,
+        rels: JoinRelPair,
         extra: &JoinPathExtraData,
-        useallclauses: bool,
+        outerpath: &Rc<Path>,
         inner_cheapest_total: &Rc<Path>,
-        merge_pathkeys: &[PathKey],
-        is_partial: bool,
+        opts: GenMergeOpts<'_>,
     ) -> Result<()> {
+        let JoinRelPair { joinrel, innerrel, jointype: save_jointype, .. } = rels;
+        let GenMergeOpts { useallclauses, merge_pathkeys, is_partial } = opts;
         let jointype = save_jointype.plain();
+        let step = JoinStep { joinrel, jointype, extra };
         let (outer, inner) = (outerpath.relids, self.rels[innerrel].relids);
         let mergeclauses = self.find_mergeclauses_for_outer_pathkeys(&outerpath.pathkeys, &extra.mergeclause_list, outer, inner);
         if mergeclauses.is_empty() && jointype != JoinType::Full {
@@ -78,7 +84,7 @@ impl PlannerInfo {
             return Ok(());
         }
         let innersortkeys = self.make_inner_pathkeys_for_merge(&mergeclauses, &outerpath.pathkeys, outer, inner);
-        self.try_mergejoin_path(st, joinrel, (outerpath, &[]), (inner_cheapest_total, &innersortkeys), merge_pathkeys, &mergeclauses, jointype, extra, is_partial)?;
+        self.try_mergejoin_path(st, step, (outerpath, &[]), (inner_cheapest_total, &innersortkeys), MergeJoinOpts { pathkeys: merge_pathkeys, mergeclauses: &mergeclauses, is_partial })?;
         if save_jointype == JoinType::UniqueInner {
             return Ok(());
         }
@@ -96,7 +102,7 @@ impl PlannerInfo {
             if let Some(innerpath) = innerpath
                 && cheapest_total_inner.as_ref().is_none_or(|c| compare_path_costs(&innerpath, c, CostSelector::Total).is_lt()) {
                     let clauses = clauses_now(self);
-                    self.try_mergejoin_path(st, joinrel, (outerpath, &[]), (&innerpath, &[]), merge_pathkeys, &clauses, jointype, extra, is_partial)?;
+                    self.try_mergejoin_path(st, step, (outerpath, &[]), (&innerpath, &[]), MergeJoinOpts { pathkeys: merge_pathkeys, mergeclauses: &clauses, is_partial })?;
                     newclauses = Some(clauses);
                     cheapest_total_inner = Some(innerpath);
                 }
@@ -105,7 +111,7 @@ impl PlannerInfo {
                 && cheapest_startup_inner.as_ref().is_none_or(|c| compare_path_costs(&innerpath, c, CostSelector::Startup).is_lt()) {
                     if !cheapest_total_inner.as_ref().is_some_and(|c| Rc::ptr_eq(c, &innerpath)) {
                         let clauses = newclauses.unwrap_or_else(|| clauses_now(self));
-                        self.try_mergejoin_path(st, joinrel, (outerpath, &[]), (&innerpath, &[]), merge_pathkeys, &clauses, jointype, extra, is_partial)?;
+                        self.try_mergejoin_path(st, step, (outerpath, &[]), (&innerpath, &[]), MergeJoinOpts { pathkeys: merge_pathkeys, mergeclauses: &clauses, is_partial })?;
                     }
                     cheapest_startup_inner = Some(innerpath);
                 }
@@ -148,26 +154,29 @@ impl PlannerInfo {
                 outerpath = unique;
             }
             let merge_pathkeys = self.build_join_pathkeys(joinrel, jointype, &outerpath.pathkeys);
+            let step = JoinStep { joinrel, jointype, extra };
+            let rels = JoinRelPair { joinrel, outerrel, innerrel, jointype };
             if save_jointype == JoinType::UniqueInner {
                 if let Some(innerpath) = &inner_cheapest_total {
-                    self.try_nestloop_path(st, joinrel, &outerpath, innerpath, &merge_pathkeys, jointype, extra)?;
+                    self.try_nestloop_path(st, step, &outerpath, innerpath, &merge_pathkeys)?;
                 }
             } else if nestjoin_ok {
                 for innerpath in self.rels[innerrel].cheapest_parameterized_paths.clone() {
-                    self.try_nestloop_path(st, joinrel, &outerpath, &innerpath, &merge_pathkeys, jointype, extra)?;
-                    if let Some(mpath) = self.get_memoize_path(st, innerrel, outerrel, &innerpath, &outerpath, jointype, extra)? {
-                        self.try_nestloop_path(st, joinrel, &outerpath, &mpath, &merge_pathkeys, jointype, extra)?;
+                    self.try_nestloop_path(st, step, &outerpath, &innerpath, &merge_pathkeys)?;
+                    if let Some(mpath) = self.get_memoize_path(st, rels, &innerpath, &outerpath, extra)? {
+                        self.try_nestloop_path(st, step, &outerpath, &mpath, &merge_pathkeys)?;
                     }
                 }
                 if let Some(matpath) = &matpath {
-                    self.try_nestloop_path(st, joinrel, &outerpath, matpath, &merge_pathkeys, jointype, extra)?;
+                    self.try_nestloop_path(st, step, &outerpath, matpath, &merge_pathkeys)?;
                 }
             }
             if save_jointype == JoinType::UniqueOuter {
                 continue;
             }
             if let Some(innerpath) = &inner_cheapest_total {
-                self.generate_mergejoin_paths(st, joinrel, innerrel, &outerpath, save_jointype, extra, useallclauses, innerpath, &merge_pathkeys, false)?;
+                let save_rels = JoinRelPair { jointype: save_jointype, ..rels };
+                self.generate_mergejoin_paths(st, save_rels, extra, &outerpath, innerpath, GenMergeOpts { useallclauses, merge_pathkeys: &merge_pathkeys, is_partial: false })?;
             }
         }
         if self.considers_partial(joinrel, outerrel) && !matches!(save_jointype, JoinType::UniqueOuter | JoinType::Full | JoinType::Right | JoinType::RightAnti) {
@@ -181,17 +190,18 @@ impl PlannerInfo {
                 inner_cheapest_total = get_cheapest_parallel_safe_total_inner(&self.rels[innerrel].pathlist);
             }
             if let Some(innerpath) = inner_cheapest_total {
-                self.consider_parallel_mergejoin(st, joinrel, outerrel, innerrel, save_jointype, extra, &innerpath)?;
+                let rels = JoinRelPair { joinrel, outerrel, innerrel, jointype: save_jointype };
+                self.consider_parallel_mergejoin(st, rels, extra, &innerpath)?;
             }
         }
         Ok(())
     }
 
     /// PG `consider_parallel_mergejoin`.
-    fn consider_parallel_mergejoin(&mut self, st: &PlannerState, joinrel: RelId, outerrel: RelId, innerrel: RelId, jointype: JoinType, extra: &JoinPathExtraData, inner_cheapest_total: &Rc<Path>) -> Result<()> {
-        for outerpath in self.rels[outerrel].partial_pathlist.clone() {
-            let merge_pathkeys = self.build_join_pathkeys(joinrel, jointype, &outerpath.pathkeys);
-            self.generate_mergejoin_paths(st, joinrel, innerrel, &outerpath, jointype, extra, false, inner_cheapest_total, &merge_pathkeys, true)?;
+    fn consider_parallel_mergejoin(&mut self, st: &PlannerState, rels: JoinRelPair, extra: &JoinPathExtraData, inner_cheapest_total: &Rc<Path>) -> Result<()> {
+        for outerpath in self.rels[rels.outerrel].partial_pathlist.clone() {
+            let merge_pathkeys = self.build_join_pathkeys(rels.joinrel, rels.jointype, &outerpath.pathkeys);
+            self.generate_mergejoin_paths(st, rels, extra, &outerpath, inner_cheapest_total, GenMergeOpts { useallclauses: false, merge_pathkeys: &merge_pathkeys, is_partial: true })?;
         }
         Ok(())
     }
@@ -220,13 +230,15 @@ impl PlannerInfo {
                     let Some(unique) = self.unique_side(st, innerrel, innerpath, true, extra)? else { continue };
                     innerpath = unique;
                 }
-                self.try_partial_nestloop_path(st, joinrel, &outerpath, &innerpath, &pathkeys, jointype, extra)?;
-                if let Some(mpath) = self.get_memoize_path(st, innerrel, outerrel, &innerpath, &outerpath, jointype, extra)? {
-                    self.try_partial_nestloop_path(st, joinrel, &outerpath, &mpath, &pathkeys, jointype, extra)?;
+                let step = JoinStep { joinrel, jointype, extra };
+                let rels = JoinRelPair { joinrel, outerrel, innerrel, jointype };
+                self.try_partial_nestloop_path(st, step, &outerpath, &innerpath, &pathkeys)?;
+                if let Some(mpath) = self.get_memoize_path(st, rels, &innerpath, &outerpath, extra)? {
+                    self.try_partial_nestloop_path(st, step, &outerpath, &mpath, &pathkeys)?;
                 }
             }
             if let Some(matpath) = &matpath {
-                self.try_partial_nestloop_path(st, joinrel, &outerpath, matpath, &pathkeys, jointype, extra)?;
+                self.try_partial_nestloop_path(st, JoinStep { joinrel, jointype, extra }, &outerpath, matpath, &pathkeys)?;
             }
         }
         Ok(())
@@ -269,22 +281,23 @@ impl PlannerInfo {
             return Ok(());
         }
         let jointype = save_jointype.plain();
+        let step = JoinStep { joinrel, jointype, extra };
         match save_jointype {
             JoinType::UniqueOuter => {
                 let Some(unique) = self.unique_side(st, outerrel, cheapest_total_outer, true, extra)? else { return Ok(()) };
-                self.try_hashjoin_path(st, joinrel, &unique, &cheapest_total_inner, &hashclauses, jointype, extra)?;
+                self.try_hashjoin_path(st, step, &unique, &cheapest_total_inner, &hashclauses)?;
             }
             JoinType::UniqueInner => {
                 let Some(unique) = self.unique_side(st, innerrel, cheapest_total_inner, true, extra)? else { return Ok(()) };
                 cheapest_total_inner = unique;
-                self.try_hashjoin_path(st, joinrel, &cheapest_total_outer, &cheapest_total_inner, &hashclauses, jointype, extra)?;
+                self.try_hashjoin_path(st, step, &cheapest_total_outer, &cheapest_total_inner, &hashclauses)?;
                 if let Some(startup) = cheapest_startup_outer.filter(|s| !Rc::ptr_eq(s, &cheapest_total_outer)) {
-                    self.try_hashjoin_path(st, joinrel, &startup, &cheapest_total_inner, &hashclauses, jointype, extra)?;
+                    self.try_hashjoin_path(st, step, &startup, &cheapest_total_inner, &hashclauses)?;
                 }
             }
             _ => {
                 if let Some(startup) = &cheapest_startup_outer {
-                    self.try_hashjoin_path(st, joinrel, startup, &cheapest_total_inner, &hashclauses, jointype, extra)?;
+                    self.try_hashjoin_path(st, step, startup, &cheapest_total_inner, &hashclauses)?;
                 }
                 for outerpath in self.rels[outerrel].cheapest_parameterized_paths.clone() {
                     if outerpath.required_outer.meets(inner) {
@@ -293,7 +306,7 @@ impl PlannerInfo {
                     for innerpath in self.rels[innerrel].cheapest_parameterized_paths.clone() {
                         let done = cheapest_startup_outer.as_ref().is_some_and(|s| Rc::ptr_eq(s, &outerpath)) && Rc::ptr_eq(&innerpath, &cheapest_total_inner);
                         if !innerpath.required_outer.meets(outer) && !done {
-                            self.try_hashjoin_path(st, joinrel, &outerpath, &innerpath, &hashclauses, jointype, extra)?;
+                            self.try_hashjoin_path(st, step, &outerpath, &innerpath, &hashclauses)?;
                         }
                     }
                 }
@@ -306,7 +319,7 @@ impl PlannerInfo {
         let cheapest_partial_inner = self.rels[innerrel].partial_pathlist.first().cloned();
         if save_jointype != JoinType::UniqueInner && st.ctx.options.parallel.hash && shares_hash_table(jointype)
             && let Some(partial_inner) = cheapest_partial_inner {
-                self.try_partial_hashjoin_path(st, joinrel, &cheapest_partial_outer, &partial_inner, &hashclauses, jointype, extra, true)?;
+                self.try_partial_hashjoin_path(st, step, &cheapest_partial_outer, &partial_inner, &hashclauses, true)?;
             }
         let cheapest_safe_inner = if matches!(save_jointype, JoinType::Full | JoinType::Right | JoinType::RightAnti) {
             None
@@ -318,7 +331,7 @@ impl PlannerInfo {
             None
         };
         if let Some(safe_inner) = cheapest_safe_inner {
-            self.try_partial_hashjoin_path(st, joinrel, &cheapest_partial_outer, &safe_inner, &hashclauses, jointype, extra, false)?;
+            self.try_partial_hashjoin_path(st, step, &cheapest_partial_outer, &safe_inner, &hashclauses, false)?;
         }
         Ok(())
     }

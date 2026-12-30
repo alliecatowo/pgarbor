@@ -132,7 +132,11 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
             // Only the FROM/FOR syntax names `pg_catalog.substring`.
             let schema = (!plain).then_some(PG_CATALOG);
             let n = args.len();
-            let call = resolve_and_build_call(b, schema, name, args, vec![None; n], false, call_pos, ec)?;
+            let call = resolve_and_build_call(
+                b,
+                super::CallSpec { schema, name, args, arg_names: vec![None; n], variadic_kw: false, pos: call_pos },
+                ec,
+            )?;
             Ok(if plain { call } else { mark_sql_normalize(call) })
         }
         Expr::Position { expr, r#in } => {
@@ -449,7 +453,11 @@ fn ceil_floor(b: &mut Binder, name: &str, expr: &Expr, field: &CeilFloorKind, po
     // CEIL and FLOOR are ordinary function names in PG's grammar: no `pg_catalog` is implied.
     let pos = call_keyword_pos(b.src, expr).or(pos);
     let n = args.len();
-    resolve_and_build_call(b, None, name, args, vec![None; n], false, pos, ec)
+    resolve_and_build_call(
+        b,
+        super::CallSpec { schema: None, name, args, arg_names: vec![None; n], variadic_kw: false, pos },
+        ec,
+    )
 }
 
 

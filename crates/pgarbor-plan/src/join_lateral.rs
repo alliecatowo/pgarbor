@@ -43,7 +43,13 @@ pub(super) fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin, quals: V
             right = memoized(st, right, &param_exprs, true, cache);
         }
     }
-    let mut node = build_nested_loop(st, j.join_type, left, right, qual, param_exprs, 0, nother)?;
+    let mut node = build_nested_loop(
+        st,
+        j.join_type,
+        left,
+        right,
+        NestedLoopSpec { qual, inner_params: param_exprs, nkeys: 0, nother },
+    )?;
     (node.est.startup_cost, node.est.total_cost, node.est.rows) = (cost.startup, cost.total, rows);
     if let Some(width) = narrow::join_width(st, j)? {
         node.est.width = width;

@@ -180,16 +180,16 @@ impl<'a> CatalogTxn<'a> {
         )?;
         let mut options = identity.options.clone();
         options.type_oid = None;
-        let seq = self.create_column_sequence(
-            rel.namespace,
-            &seq_name,
-            rel.owner,
-            rel.persistence,
-            col.type_id.oid,
-            &options,
-            (table, attnum),
-            true,
-        )?;
+        let seq = self.create_column_sequence(&crate::ddl::sequence::ColumnSequenceSpec {
+            namespace: rel.namespace,
+            name: &seq_name,
+            owner: rel.owner,
+            persistence: rel.persistence,
+            type_oid: col.type_id.oid,
+            options: &options,
+            owned_by: (table, attnum),
+            identity: true,
+        })?;
         let kind = identity.kind;
         self.update_relation(table, |r| {
             r.columns[idx].identity = Some(Identity { kind, sequence: seq });

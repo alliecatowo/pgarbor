@@ -524,12 +524,14 @@ pub(crate) fn window_paths(st: &mut PlannerState, lp: &LogicalPlan, w: &LogicalW
         let Some(sorted) = crate::upper::in_order(st, &w.input, &input, path, &required, None)? else { continue };
         let est = crate::optimizer::planner::cost_windowagg(
             st,
-            &w.input,
-            &w.funcs,
-            &w.partition_by,
-            &w.order_by,
-            w.units,
-            &w.end,
+            &crate::optimizer::planner::WindowCostSpec {
+                lp: &w.input,
+                funcs: &w.funcs,
+                partition_by: &w.partition_by,
+                order_by: &w.order_by,
+                units: w.units,
+                end: &w.end,
+            },
             sorted.disabled,
             sorted.cost,
             rows,

@@ -486,6 +486,7 @@ impl LockManager {
         let lock_deadline = (limits.lock_timeout_ms > 0)
             .then(|| start + Duration::from_millis(limits.lock_timeout_ms));
         let mut deadlock_checked = false;
+        let mut logged_wait = false;
         pgarbor_common::block_hook::about_to_block();
         loop {
             let guard = lock_slot(slot);
@@ -521,6 +522,9 @@ impl LockManager {
             match step {
                 Step::Granted => {
                     drop(guard);
+                    if logged_wait && session.interrupts.log_lock_waits() {
+                        log_lock_wait_event(session, sid, "acquired", mode, tag, start);
+                    }
                     self.clear_woken(vec![(sid, Arc::clone(slot))]);
                     return Ok(AcquireResult::Acquired { newly: true });
                 }
@@ -538,8 +542,16 @@ impl LockManager {
                     }
                     deadlock_checked = true;
                     match self.deadlock_check(sid, tag, slot) {
-                        Ok(DeadlockOutcome::Clear) => {}
+                        Ok(DeadlockOutcome::Clear) => {
+                            if session.interrupts.log_lock_waits() {
+                                logged_wait = true;
+                                log_lock_wait_event(session, sid, "still waiting for", mode, tag, start);
+                            }
+                        }
                         Ok(DeadlockOutcome::Granted) => {
+                            if logged_wait && session.interrupts.log_lock_waits() {
+                                log_lock_wait_event(session, sid, "acquired", mode, tag, start);
+                            }
                             self.clear_woken(vec![(sid, Arc::clone(slot))]);
                             return Ok(AcquireResult::Acquired { newly: true });
                         }
@@ -638,4 +650,21 @@ impl LockManager {
         self.clear_woken_aux(&mut aux, woken);
         res
     }
+}
+
+fn log_lock_wait_event(
+    session: &SessionShared,
+    sid: SessionId,
+    verb: &str,
+    mode: LockMode,
+    tag: &LockTag,
+    start: Instant,
+) {
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let mode_name = mode.pg_name().unwrap_or("lock");
+    let desc = tag.describe().unwrap_or_default();
+    session.interrupts.emit_lock_wait(&format!(
+        "LOG:  process {} {verb} {mode_name} on {desc} after {elapsed_ms:.3} ms",
+        sid.0
+    ));
 }

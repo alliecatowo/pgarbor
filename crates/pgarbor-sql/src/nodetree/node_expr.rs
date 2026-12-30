@@ -3,7 +3,7 @@
 use pgarbor_common::Result;
 use pgarbor_types::{oids, Datum, TypeEnv};
 
-use super::{list, merge, token, unsupported, Coll, TreeWriter};
+use super::{list, merge, token, unsupported, Coll, FuncNode, TreeWriter};
 use crate::ir::*;
 
 impl<'a> TreeWriter<'a> {
@@ -35,7 +35,7 @@ impl<'a> TreeWriter<'a> {
                     }
                     args = ordered;
                 }
-                self.func(f.func, ty, f.retset, f.variadic, how, &args, inputs)
+                self.func(FuncNode { proc: f.func, ty, set: f.retset, variadic: f.variadic, form: how }, &args, inputs)
             }
             ExprKind::Case(c) => {
                 let mut head = "<>".to_string();

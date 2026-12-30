@@ -3,7 +3,7 @@
 //! Queue-backed async HTTP API matching Supabase's `net` schema with zero network calls
 //! inside SQL transactions.
 
-use super::super::contrib::{f, Script};
+use super::super::contrib::{f, Script, FnAttrs};
 
 /// Version index 0 = `"0.14.0"`.
 pub(crate) static SCRIPTS: &[Script] = &[Script {
@@ -14,24 +14,12 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
             "pg_net_build_url",
             &[("text", "url", b'i'), ("text", "params_json", b'i')],
             "text",
-            false,
-            "pg_net_build_url",
-            false,
-            b'i',
-            true,
-            b's',
-        ),
+            "pg_net_build_url", FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: b's' }),
         f(
             "pg_net_validate_timeout",
             &[("int4", "timeout_ms", b'i')],
             "int4",
-            false,
-            "pg_net_validate_timeout",
-            false,
-            b'i',
-            true,
-            b's',
-        ),
+            "pg_net_validate_timeout", FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: b's' }),
     ],
     aggregates: &[],
     operators: &[],

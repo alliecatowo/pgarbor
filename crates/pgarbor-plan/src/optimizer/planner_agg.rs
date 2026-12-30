@@ -4,7 +4,10 @@ use std::rc::Rc;
 use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 
-use super::super::costsize::{cost_agg, cost_group, gather_merge_cost, get_parallel_divisor, AggClauseCosts, QualCost};
+use super::super::costsize::{
+    cost_agg, cost_group, gather_merge_cost, get_parallel_divisor, AggClauseCosts, AggCostParams, AggInputCost,
+    QualCost,
+};
 use crate::context::PlannerState;
 use crate::cost::cpu_operator_cost;
 use crate::logical::LogicalAggregate;
@@ -185,23 +188,36 @@ pub(crate) fn agg_clause_costs(work: f64) -> AggClauseCosts {
     }
 }
 
+/// Grouping parameters for [`create_partial_grouping_paths`].
+pub(crate) struct PartialGroupingSpec<'a> {
+    pub a: &'a LogicalAggregate,
+    pub keys: &'a [SortKeySpec],
+    pub groups: f64,
+    pub width: f64,
+    pub partial_costs: &'a AggClauseCosts,
+    pub can_sort: bool,
+    pub can_hash: bool,
+}
+
 /// PG `create_partial_grouping_paths` (src/backend/optimizer/plan/planner.c:7577).
 ///
 /// Builds partial aggregate candidates over `input.partial` (hashed, sorted, or plain) and
 /// applies [`gather_grouping_paths`] to produce gathered partial-state candidates ready for
 /// `AggSplit::Final`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn create_partial_grouping_paths(
     st: &PlannerState,
-    a: &LogicalAggregate,
     input: &Rel,
-    keys: &[SortKeySpec],
-    groups: f64,
-    width: f64,
-    agg_partial_costs: &AggClauseCosts,
-    can_sort: bool,
-    can_hash: bool,
+    spec: &PartialGroupingSpec<'_>,
 ) -> Result<Vec<PartialAggChoice>> {
+    let PartialGroupingSpec {
+        a,
+        keys,
+        groups,
+        width,
+        partial_costs: agg_partial_costs,
+        can_sort,
+        can_hash,
+    } = *spec;
     if !input.consider_parallel || input.partial.is_empty() || !can_partial_agg(st, a) {
         return Ok(Vec::new());
     }
@@ -223,17 +239,21 @@ pub(crate) fn create_partial_grouping_paths(
             if keys.is_empty() {
                 let est = cost_agg(
                     st,
-                    AggStrategy::Plain,
-                    false,
-                    Some(agg_partial_costs),
-                    0,
-                    1.0,
-                    num_trans,
-                    &[],
-                    path.disabled,
-                    path.cost,
-                    path.rows.max(1.0),
-                    path.width,
+                    &AggCostParams {
+                        strategy: AggStrategy::Plain,
+                        mixed: false,
+                        aggcosts: Some(agg_partial_costs),
+                        num_group_cols: 0,
+                        num_groups: 1.0,
+                        num_trans,
+                        quals: &[],
+                    },
+                    AggInputCost {
+                        disabled_nodes: path.disabled,
+                        cost: path.cost,
+                        tuples: path.rows.max(1.0),
+                        width: path.width,
+                    },
                 )?;
                 let partial_est = Estimate {
                     startup_cost: est.cost.startup,
@@ -257,17 +277,21 @@ pub(crate) fn create_partial_grouping_paths(
                 };
                 let est = cost_agg(
                     st,
-                    AggStrategy::Sorted,
-                    false,
-                    Some(agg_partial_costs),
-                    num_group_cols,
-                    partial_groups,
-                    num_trans,
-                    &[],
-                    sorted.disabled,
-                    sorted.cost,
-                    sorted.rows.max(1.0),
-                    sorted.width,
+                    &AggCostParams {
+                        strategy: AggStrategy::Sorted,
+                        mixed: false,
+                        aggcosts: Some(agg_partial_costs),
+                        num_group_cols,
+                        num_groups: partial_groups,
+                        num_trans,
+                        quals: &[],
+                    },
+                    AggInputCost {
+                        disabled_nodes: sorted.disabled,
+                        cost: sorted.cost,
+                        tuples: sorted.rows.max(1.0),
+                        width: sorted.width,
+                    },
                 )?;
                 let has_sort = given != keys.len();
                 let partial_est = Estimate {
@@ -284,17 +308,21 @@ pub(crate) fn create_partial_grouping_paths(
     if can_hash && !keys.is_empty() {
         let est = cost_agg(
             st,
-            AggStrategy::Hashed,
-            false,
-            Some(agg_partial_costs),
-            num_group_cols,
-            partial_groups,
-            num_trans,
-            &[],
-            cheapest_partial.disabled,
-            cheapest_partial.cost,
-            worker_input_rows,
-            cheapest_partial.width,
+            &AggCostParams {
+                strategy: AggStrategy::Hashed,
+                mixed: false,
+                aggcosts: Some(agg_partial_costs),
+                num_group_cols,
+                num_groups: partial_groups,
+                num_trans,
+                quals: &[],
+            },
+            AggInputCost {
+                disabled_nodes: cheapest_partial.disabled,
+                cost: cheapest_partial.cost,
+                tuples: worker_input_rows,
+                width: cheapest_partial.width,
+            },
         )?;
         let partial_est = Estimate {
             startup_cost: est.cost.startup,
@@ -320,26 +348,32 @@ pub(crate) struct PartialAggPlan {
     pub merge_order: Vec<SortKeySpec>,
 }
 
+/// Grouping target metadata for [`add_partial_grouping_paths`].
+pub(crate) struct GroupingTarget<'a> {
+    pub a: &'a LogicalAggregate,
+    pub keys: &'a [SortKeySpec],
+    pub groups: f64,
+    pub width: f64,
+    pub work: f64,
+}
+
 /// PG `create_grouping_paths` / `add_paths_to_grouping_rel` (src/backend/optimizer/plan/planner.c:4006, 7340).
 ///
 /// Adds finalized native parallel two-phase grouping paths (`Partial -> Gather [Merge] -> Final`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_partial_grouping_paths(
     st: &PlannerState,
-    a: &LogicalAggregate,
     input: &Rel,
     out: &mut Rel,
-    keys: &[SortKeySpec],
-    groups: f64,
-    width: f64,
-    work: f64,
+    target: &GroupingTarget<'_>,
     make_native: impl Fn(&Path, Cost, f64, u32, Vec<SortKeySpec>, PartialAggPlan) -> Path,
 ) -> Result<()> {
+    let GroupingTarget { a, keys, groups, width, work } = *target;
     let can_sort = !a.group_exprs.is_empty() || keys.is_empty();
     let can_hash = !keys.is_empty() && st.ctx.options.enable_hashagg;
     let partial_costs = agg_clause_costs(work);
     let final_costs = agg_clause_costs(a.aggrefs.len() as f64);
-    let choices = create_partial_grouping_paths(st, a, input, keys, groups, width, &partial_costs, can_sort, can_hash)?;
+    let spec = PartialGroupingSpec { a, keys, groups, width, partial_costs: &partial_costs, can_sort, can_hash };
+    let choices = create_partial_grouping_paths(st, input, &spec)?;
     for choice in choices {
         let gather_cost = Cost {
             startup: choice.gather_est.startup_cost,
@@ -359,17 +393,21 @@ pub(crate) fn add_partial_grouping_paths(
         for final_strategy in strategies {
             let final_est = cost_agg(
                 st,
-                final_strategy,
-                false,
-                Some(&final_costs),
-                keys.len(),
-                groups,
-                a.aggrefs.len(),
-                &a.having,
-                choice.disabled,
-                gather_cost,
-                choice.gather_est.rows.max(1.0),
-                width,
+                &AggCostParams {
+                    strategy: final_strategy,
+                    mixed: false,
+                    aggcosts: Some(&final_costs),
+                    num_group_cols: keys.len(),
+                    num_groups: groups,
+                    num_trans: a.aggrefs.len(),
+                    quals: &a.having,
+                },
+                AggInputCost {
+                    disabled_nodes: choice.disabled,
+                    cost: gather_cost,
+                    tuples: choice.gather_est.rows.max(1.0),
+                    width,
+                },
             )?;
             let est = Estimate {
                 startup_cost: final_est.cost.startup,
@@ -394,39 +432,40 @@ pub(crate) fn add_partial_grouping_paths(
     Ok(())
 }
 
+/// Grouping parameters for [`cost_serial_grouping`].
+pub(crate) struct SerialGroupingSpec<'a> {
+    pub a: &'a LogicalAggregate,
+    pub strategy: AggStrategy,
+    pub num_group_cols: usize,
+    pub groups: f64,
+    pub work: f64,
+    pub having: &'a [BoundExpr],
+}
+
 /// Helper used by `create_grouping_paths` to price serial sorted/hashed grouping paths via PG 18.7
 /// `cost_agg` / `cost_group`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cost_serial_grouping(
     st: &PlannerState,
-    a: &LogicalAggregate,
-    strategy: AggStrategy,
-    num_group_cols: usize,
-    groups: f64,
-    work: f64,
-    having: &[BoundExpr],
-    input_disabled: u32,
-    input_cost: Cost,
-    input_rows: f64,
-    input_width: f64,
+    spec: &SerialGroupingSpec<'_>,
+    input: AggInputCost,
 ) -> Result<super::super::costsize::UpperCost> {
+    let SerialGroupingSpec { a, strategy, num_group_cols, groups, work, having } = *spec;
     if a.aggrefs.is_empty() && strategy == AggStrategy::Sorted {
-        cost_group(st, num_group_cols, groups, having, input_disabled, input_cost, input_rows)
+        cost_group(st, num_group_cols, groups, having, input.disabled_nodes, input.cost, input.tuples)
     } else {
         let costs = agg_clause_costs(work);
         cost_agg(
             st,
-            strategy,
-            false,
-            Some(&costs),
-            num_group_cols,
-            groups,
-            a.aggrefs.len(),
-            having,
-            input_disabled,
-            input_cost,
-            input_rows,
-            input_width,
+            &AggCostParams {
+                strategy,
+                mixed: false,
+                aggcosts: Some(&costs),
+                num_group_cols,
+                num_groups: groups,
+                num_trans: a.aggrefs.len(),
+                quals: having,
+            },
+            input,
         )
     }
 }

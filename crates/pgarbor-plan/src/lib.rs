@@ -18,7 +18,6 @@
 //! | physical choices | [`planner`], [`index`], [`join`], [`agg`], [`window`], [`sort_limit`], [`setop`], [`cost`], [`wanted`] |
 //! | finalization | [`setrefs`] |
 //! | EXPLAIN | [`explain`], [`explain_fmt`] |
-#![allow(clippy::too_many_arguments)]
 
 pub mod agg;
 mod append;

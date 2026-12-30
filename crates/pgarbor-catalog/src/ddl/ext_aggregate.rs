@@ -18,6 +18,7 @@ use pgarbor_types::resolve::func::{resolve_function, FuncCall, FuncCandidate};
 
 #[path = "ext_aggregate_helpers.rs"]
 mod helpers;
+use helpers::ReplaceAggregateTarget;
 
 const LANG_INTERNAL: Oid = 12;
 const BYTEA: Oid = 17;
@@ -186,16 +187,16 @@ impl<'a> CatalogTxn<'a> {
         }
 
         // ProcedureCreate.
-        let (existing, oid) = self.resolve_or_replace_aggregate(
-            &env,
+        let target = ReplaceAggregateTarget {
             or_replace,
             ns,
             name,
-            &inputs.arg_types,
-            fns.finaltype,
-            opts.kind,
-            opts.num_direct,
-        )?;
+            arg_types: &inputs.arg_types,
+            finaltype: fns.finaltype,
+            kind: opts.kind,
+            num_direct: opts.num_direct,
+        };
+        let (existing, oid) = self.resolve_or_replace_aggregate(&env, &target)?;
         let func = Function {
             probin: None,
             oid,

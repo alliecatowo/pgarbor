@@ -35,10 +35,12 @@ impl<'a> CatalogTxn<'a> {
                 self.con_add_using_index(table, spec, index, *primary, creating)
             }
             ConstraintSpecKind::PrimaryKey { columns, include } => {
-                self.con_add_index_constraint(table, spec, columns, include, true, false, None, creating)
+                let p = IndexConstraintParams { columns, include, primary: true, nulls_not_distinct: false, existing: None };
+                self.con_add_index_constraint(table, spec, &p, creating)
             }
             ConstraintSpecKind::Unique { columns, include, nulls_not_distinct } => {
-                self.con_add_index_constraint(table, spec, columns, include, false, *nulls_not_distinct, None, creating)
+                let p = IndexConstraintParams { columns, include, primary: false, nulls_not_distinct: *nulls_not_distinct, existing: None };
+                self.con_add_index_constraint(table, spec, &p, creating)
             }
             ConstraintSpecKind::Check { expr, columns, no_inherit } => {
                 if spec.deferrable {
@@ -229,7 +231,8 @@ impl<'a> CatalogTxn<'a> {
             ));
         }
         let (index, nulls_not_distinct) = (idx.oid, idx.nulls_not_distinct);
-        self.con_add_index_constraint(table, spec, &columns, &include, primary, nulls_not_distinct, Some(index), creating)
+        let p = IndexConstraintParams { columns: &columns, include: &include, primary, nulls_not_distinct, existing: Some(index) };
+        self.con_add_index_constraint(table, spec, &p, creating)
     }
 
     /// EXCLUDE: the backing index and the constraint row (module docs).

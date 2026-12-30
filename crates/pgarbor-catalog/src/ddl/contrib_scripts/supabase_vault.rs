@@ -1,6 +1,6 @@
 //! Objects of the `supabase_vault` extension (`supabase_vault--0.3.1.sql`).
 
-use super::super::contrib::{f, Script};
+use super::super::contrib::{f, Script, FnAttrs};
 
 /// Version index 0 = `"0.3.1"`.
 pub(crate) static SCRIPTS: &[Script] = &[Script {
@@ -11,46 +11,22 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
             "pg_vault_generate_key",
             &[],
             "bytea",
-            false,
-            "pg_vault_generate_key",
-            false,
-            b'v',
-            true,
-            b'r',
-        ),
+            "pg_vault_generate_key", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b'r' }),
         f(
             "pg_vault_master_key",
             &[("bytea", "db_seed", b'i')],
             "bytea",
-            false,
-            "pg_vault_master_key",
-            false,
-            b's',
-            true,
-            b'r',
-        ),
+            "pg_vault_master_key", FnAttrs { retset: false, internal: false, volatility: b's', strict: true, parallel: b'r' }),
         f(
             "pg_vault_encrypt_b64",
             &[("text", "plaintext", b'i'), ("uuid", "key_id", b'i'), ("bytea", "master_key", b'i')],
             "text",
-            false,
-            "pg_vault_encrypt_b64",
-            false,
-            b'v',
-            true,
-            b'r',
-        ),
+            "pg_vault_encrypt_b64", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b'r' }),
         f(
             "pg_vault_decrypt_b64",
             &[("text", "ciphertext_b64", b'i'), ("uuid", "key_id", b'i'), ("bytea", "master_key", b'i')],
             "text",
-            false,
-            "pg_vault_decrypt_b64",
-            false,
-            b's',
-            true,
-            b'r',
-        ),
+            "pg_vault_decrypt_b64", FnAttrs { retset: false, internal: false, volatility: b's', strict: true, parallel: b'r' }),
     ],
     aggregates: &[],
     operators: &[],

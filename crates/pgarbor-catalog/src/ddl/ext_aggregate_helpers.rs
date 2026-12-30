@@ -14,6 +14,16 @@ use pgarbor_types::names::display_name;
 use pgarbor_types::oids;
 use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
 
+pub(super) struct ReplaceAggregateTarget<'a> {
+    pub or_replace: bool,
+    pub ns: Oid,
+    pub name: &'a QName,
+    pub arg_types: &'a [Oid],
+    pub finaltype: Oid,
+    pub kind: u8,
+    pub num_direct: i32,
+}
+
 pub(super) struct AggDefOptions {
     pub(super) kind: u8,
     pub(super) num_direct: i32,
@@ -563,14 +573,9 @@ impl<'a> CatalogTxn<'a> {
     pub(super) fn resolve_or_replace_aggregate(
         &mut self,
         env: &CatalogEnv,
-        or_replace: bool,
-        ns: Oid,
-        name: &QName,
-        arg_types: &[Oid],
-        finaltype: Oid,
-        kind: u8,
-        num_direct: i32,
+        target: &ReplaceAggregateTarget<'_>,
     ) -> Result<(Option<Function>, Oid)> {
+        let ReplaceAggregateTarget { or_replace, ns, name, arg_types, finaltype, kind, num_direct } = *target;
         let existing: Option<Function> = self
             .snapshot()?
             .functions_in_namespace(ns, &name.name)

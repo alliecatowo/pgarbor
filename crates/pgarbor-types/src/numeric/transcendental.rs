@@ -38,8 +38,7 @@ const MAX_RESULT_SCALE: f64 = 2000.0;
 /// `NUMERIC_WEIGHT_MAX` (base-10000 weight limit).
 const WEIGHT_MAX: i64 = 32767;
 /// log10(e) as used by PG.
-// PG's literal (numeric.c). It is not std's LOG10_E: the two round to different f64 values.
-#[allow(clippy::approx_constant)]
+#[allow(clippy::approx_constant, reason = "Matches PG numeric.c literal; rounds to a different f64 than std::f64::consts::LOG10_E")]
 const LOG10_E: f64 = 0.434294481903252;
 use std::f64::consts::LOG2_10;
 

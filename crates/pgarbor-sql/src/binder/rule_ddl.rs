@@ -485,7 +485,18 @@ fn check_with_queries(actions: &mut [BoundStatement]) -> Result<()> {
 pub fn bind_rule(b: &mut Binder, rule: &RuleSyntax) -> Result<BoundStatement> {
     match rule {
         RuleSyntax::Create { or_replace, name, event, table, qual, instead, actions } => {
-            bind_create(b, *or_replace, name, *event, table, qual.as_deref(), *instead, actions)
+            bind_create(
+                b,
+                CreateRule {
+                    or_replace: *or_replace,
+                    name,
+                    event: *event,
+                    table,
+                    qual: qual.as_deref(),
+                    instead: *instead,
+                    actions,
+                },
+            )
         }
         RuleSyntax::Rename { name, table, new_name } => {
             let rel = relation(b, table)?;
@@ -531,17 +542,18 @@ pub fn bind_rule(b: &mut Binder, rule: &RuleSyntax) -> Result<BoundStatement> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn bind_create(
-    b: &mut Binder,
+struct CreateRule<'a> {
     or_replace: bool,
-    name: &Ident,
+    name: &'a Ident,
     event: RuleEvent,
-    table: &ObjectName,
-    qual: Option<&str>,
+    table: &'a ObjectName,
+    qual: Option<&'a str>,
     instead: bool,
-    actions: &[String],
-) -> Result<BoundStatement> {
+    actions: &'a [String],
+}
+
+fn bind_create(b: &mut Binder, spec: CreateRule<'_>) -> Result<BoundStatement> {
+    let CreateRule { or_replace, name, event, table, qual, instead, actions } = spec;
     let rel = relation(b, table)?;
     let name = b.ident(name);
     if event == RuleEvent::Select {

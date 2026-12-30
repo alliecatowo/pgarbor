@@ -251,15 +251,19 @@ pub(super) fn render_nl_inner_params(
     Ok(texts)
 }
 
+pub(super) struct AppendInputScope<'a> {
+    pub level: u32,
+    pub qualify: bool,
+    pub outer: &'a [Vec<String>],
+    pub under: &'a [Known],
+    pub reads: bool,
+    pub windows: &'a [(BoundExpr, WindowText)],
+}
+
 pub(super) fn record_append_names(
     st: &PlannerState<'_>,
     node: &PlanNode,
-    level: u32,
-    qualify: bool,
-    outer: &[Vec<String>],
-    input_under: &[Known],
-    input_reads: bool,
-    input_windows: &[(BoundExpr, WindowText)],
+    input: AppendInputScope<'_>,
     under: &mut Vec<Known>,
 ) -> Result<()> {
     let NodeKind::Append(a) = &node.kind else {
@@ -268,7 +272,13 @@ pub(super) fn record_append_names(
     // The first input that is read gives the names, also where the first one of the query is not. Each input is a query
     // level of its own.
     if let Some(first) = a.children.first() {
-        let scope = Scope { level: terms_level(first), qualify, outer, below: input_under, reads: input_reads };
+        let scope = Scope {
+            level: terms_level(first),
+            qualify: input.qualify,
+            outer: input.outer,
+            below: input.under,
+            reads: input.reads,
+        };
         let mut named: Vec<Known> = Vec::new();
         let setop = a.rels.is_empty() || st.setop_inputs.contains_key(&terms_level(first));
         for (v, e) in node.vars.iter().zip(&first.vars) {
@@ -277,12 +287,12 @@ pub(super) fn record_append_names(
             }
             let (bare, qualified) = match under.iter().find(|k| k.expr == *e) {
                 Some(known) => (known.bare.clone(), known.qualified.clone()),
-                None => match both_texts(st, e, scope, input_windows)? {
+                None => match both_texts(st, e, scope, input.windows)? {
                     texts if matches!(e.kind, ExprKind::Column(_)) => texts,
                     (bare, qualified) => (format!("({bare})"), format!("({qualified})")),
                 },
             };
-            named.push(Known { level, expr: v.clone(), bare, qualified });
+            named.push(Known { level: input.level, expr: v.clone(), bare, qualified });
         }
         under.retain(|k| !named.iter().any(|n| n.level == k.level && n.expr == k.expr));
         under.extend(named);
@@ -360,10 +370,7 @@ pub(super) fn apply_hash_join_output(
     st: &PlannerState<'_>,
     node: &mut PlanNode,
     pend: &Pending,
-    level: u32,
-    qualify: bool,
-    outer: &[Vec<String>],
-    under: &[Known],
+    scope: Scope<'_>,
     props: &mut Vec<Prop>,
 ) -> Result<()> {
     if let NodeKind::HashJoin(h) = &mut node.kind
@@ -373,7 +380,6 @@ pub(super) fn apply_hash_join_output(
         let ordered_outer = reorder_hash_scan_output(&mut h.outer, parent_out, &h.outer_keys, &h.inner_keys, h.qual.as_ref());
         let ordered_inner = reorder_hash_scan_output(&mut h.inner, parent_out, &h.outer_keys, &h.inner_keys, h.qual.as_ref());
         let _ = ordered_outer;
-        let scope = Scope { level, qualify, outer, below: under, reads: false };
         if let Some(items) = ordered_inner {
             props.push(Prop { key: HASH_OUTPUT.into(), value: PropValue::List(items) });
         } else {

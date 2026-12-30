@@ -424,25 +424,20 @@ pub fn bind_ddl_expr(
     // (`AddRelationNewConstraints(..., NULL)`, `cookDefault`), so errors raised while binding or
     // coercing a DEFAULT carry no cursor position.
     let strip_pos = ec.clause == crate::diag::ExprClause::ColumnDefault;
-    bind_ddl_expr_impl(b, e, ec, target, table, columns_ref, column_names, strip_pos, None)
+    bind_ddl_expr_impl(b, e, ec, target, DdlExprOpts { table, strip_pos, column: None }, columns_ref, column_names)
 }
 
-/// [`bind_ddl_expr`] for a column DEFAULT of column `column`: the coercion to the column type reports
-/// the default-specific 42804 (`column "c" is of type .. but default expression is of type ..`).
-/// `strip_pos` is true for ALTER TABLE (no source text, no cursor position), false for CREATE TABLE.
-#[allow(clippy::too_many_arguments)]
+pub struct DdlDefaultTarget<'a> { pub table: Option<Oid>, pub column: &'a str, pub strip_pos: bool }
+struct DdlExprOpts<'a> { table: Option<Oid>, strip_pos: bool, column: Option<&'a str> }
+
+/// [`bind_ddl_expr`] for a column DEFAULT of `info.column`: the coercion reports the default-specific
+/// 42804; `strip_pos` is true for ALTER TABLE (no source text) and false for CREATE TABLE.
 pub fn bind_ddl_column_default(
-    b: &mut Binder,
-    e: &sqlparser::ast::Expr,
-    target: TypeId,
-    table: Option<Oid>,
-    column: &str,
-    columns_ref: &mut Vec<i16>,
-    column_names: &dyn Fn(i16) -> Option<String>,
-    strip_pos: bool,
+    b: &mut Binder, e: &sqlparser::ast::Expr, target: TypeId, info: DdlDefaultTarget<'_>,
+    columns_ref: &mut Vec<i16>, column_names: &dyn Fn(i16) -> Option<String>,
 ) -> Result<(BoundExpr, StoredExpr)> {
-    let ec = ExprCtx::column_default();
-    bind_ddl_expr_impl(b, e, ec, Some(target), table, columns_ref, column_names, strip_pos, Some(column))
+    let opts = DdlExprOpts { table: info.table, strip_pos: info.strip_pos, column: Some(info.column) };
+    bind_ddl_expr_impl(b, e, ExprCtx::column_default(), Some(target), opts, columns_ref, column_names)
 }
 
 /// [`bind_ddl_expr`] for ALTER TABLE generation expressions (`ADD COLUMN .. GENERATED ALWAYS AS`,
@@ -457,7 +452,7 @@ pub fn bind_alter_generated_expr(
     columns_ref: &mut Vec<i16>,
     column_names: &dyn Fn(i16) -> Option<String>,
 ) -> Result<(BoundExpr, StoredExpr)> {
-    bind_ddl_expr_impl(b, e, ec, target, table, columns_ref, column_names, true, None)
+    bind_ddl_expr_impl(b, e, ec, target, DdlExprOpts { table, strip_pos: true, column: None }, columns_ref, column_names)
 }
 
 /// [`bind_ddl_expr`] for CREATE TABLE column clauses and CREATE DOMAIN DEFAULT: both are cooked with
@@ -471,21 +466,19 @@ pub fn bind_ddl_expr_with_source(
     columns_ref: &mut Vec<i16>,
     column_names: &dyn Fn(i16) -> Option<String>,
 ) -> Result<(BoundExpr, StoredExpr)> {
-    bind_ddl_expr_impl(b, e, ec, target, table, columns_ref, column_names, false, None)
+    bind_ddl_expr_impl(b, e, ec, target, DdlExprOpts { table, strip_pos: false, column: None }, columns_ref, column_names)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bind_ddl_expr_impl(
     b: &mut Binder,
     e: &sqlparser::ast::Expr,
     ec: ExprCtx,
     target: Option<TypeId>,
-    table: Option<Oid>,
+    opts: DdlExprOpts<'_>,
     columns_ref: &mut Vec<i16>,
     column_names: &dyn Fn(i16) -> Option<String>,
-    strip_pos: bool,
-    column: Option<&str>,
 ) -> Result<(BoundExpr, StoredExpr)> {
+    let DdlExprOpts { table, strip_pos, column } = opts;
     let bound = bind_expr(b, e, ec).map_err(|mut err| {
         if strip_pos {
             err.position = None;

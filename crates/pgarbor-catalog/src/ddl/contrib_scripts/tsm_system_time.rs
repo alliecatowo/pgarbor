@@ -1,6 +1,6 @@
 //! Objects of the `tsm_system_time` extension (`tsm_system_time--1.0.sql`).
 
-use super::super::contrib::{f, Script};
+use super::super::contrib::{f, Script, FnAttrs};
 
 pub(crate) static SCRIPTS: &[Script] = &[Script {
     versions: (0, 0),
@@ -9,13 +9,7 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
         "system_time",
         &[("internal", "", b'i')],
         "tsm_handler",
-        false,
-        "tsm_system_time_handler",
-        false,
-        b'v',
-        true,
-        b'u',
-    )],
+        "tsm_system_time_handler", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b'u' })],
     aggregates: &[],
     operators: &[],
     casts: &[],

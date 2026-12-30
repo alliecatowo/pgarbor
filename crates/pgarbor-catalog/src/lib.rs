@@ -30,7 +30,6 @@
 //! // executor performs res.outcome.follow_ups, session swaps res.snapshot
 //! // catalog scans: vrel::scan(&ScanContext{env, session, io_config}, rel_oid, &ScanRequest::all())
 //! ```
-#![allow(clippy::too_many_arguments)]
 
 mod open_collations;
 pub mod pending;

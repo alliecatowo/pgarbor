@@ -52,20 +52,26 @@ pub fn has_custom_partition_cmp(env: &CatalogEnv, parent: Oid) -> bool {
         .is_some_and(|prel| partition::key_orders(env, prel).iter().any(|k| k.cmp_proc != 0))
 }
 
-/// Validate `bound` of partition `name` (existing OID `table`, if any) under `parent` using `cmp`
-/// for non-default operator class comparison functions, appending any `extra` sibling bounds from
-/// earlier sub-commands in the same `ALTER TABLE`. Returns the resolved bound and any DEFAULT
-/// partition whose rows must be rechecked.
+/// Partition identity and bound specification for [`check_partition_bound_with`].
+pub struct PartitionBoundCheck<'a> {
+    pub table: Option<Oid>,
+    pub name: &'a str,
+    pub parent: Oid,
+    pub bound: &'a PartitionBound,
+    pub positions: &'a partition::BoundPositions,
+    pub extra: &'a [(String, ResolvedBound)],
+}
+
+/// Validate `check.bound` of partition `check.name` (existing OID `check.table`, if any) under
+/// `check.parent` using `cmp` for non-default operator class comparison functions, appending any
+/// `check.extra` sibling bounds from earlier sub-commands in the same `ALTER TABLE`. Returns the
+/// resolved bound and any DEFAULT partition whose rows must be rechecked.
 pub fn check_partition_bound_with(
     env: &CatalogEnv,
-    table: Option<Oid>,
-    name: &str,
-    parent: Oid,
-    bound: &PartitionBound,
-    positions: &partition::BoundPositions,
-    extra: &[(String, ResolvedBound)],
+    check: &PartitionBoundCheck<'_>,
     cmp: &mut partition::CmpFn<'_>,
 ) -> Result<(ResolvedBound, Option<Oid>)> {
+    let PartitionBoundCheck { table, name, parent, bound, positions, extra } = *check;
     let snap = env.snapshot();
     let prel = snap.relation(parent).ok_or_else(|| errors::cache_lookup_failed("relation", parent))?;
     if prel.kind != RelKind::PartitionedTable || prel.partition_key.is_none() {

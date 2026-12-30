@@ -105,13 +105,15 @@ impl Parts {
         };
         if let Some(rewritten) = crate::partition_agg::split_partial(
             st,
-            self.level,
             partial.clone(),
-            plan.workers,
-            &plan.merge_order,
-            &combine_template,
-            having.clone(),
-            below_info.append_aware,
+            crate::partition_agg::SplitPartialSpec {
+                level: self.level,
+                workers: plan.workers,
+                merge: &plan.merge_order,
+                combine_template: &combine_template,
+                having: having.clone(),
+                append_aware: below_info.append_aware,
+            },
         )? {
             return Ok(rewritten);
         }
@@ -306,13 +308,9 @@ pub(super) fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: 
             candidates.add(Path::new(st, cost, rows, f64::from(width), move |_| Ok(serial_node.clone())));
             crate::optimizer::planner::add_partial_grouping_paths(
                 st,
-                a,
                 &rel,
                 &mut candidates,
-                &[],
-                1.0,
-                f64::from(width),
-                work,
+                &crate::optimizer::planner::GroupingTarget { a, keys: &[], groups: 1.0, width: f64::from(width), work },
                 |below, cost, rows, disabled, order, plan| {
                     let parts = Rc::new(parts.clone());
                     let child = below.clone();

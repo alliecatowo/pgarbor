@@ -6,7 +6,7 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use super::ann_shown_prep::{
     apply_hash_join_output, collect_agg_subplan_cols, collect_answered_initplans, collect_join_extra_cols,
     collect_merge_append_exprs, collect_ps_gather_order, collect_sort_append_extra, record_append_names,
-    record_dummy_cte_scan_terms, render_nl_inner_params, should_push_gather_target,
+    record_dummy_cte_scan_terms, render_nl_inner_params, should_push_gather_target, AppendInputScope,
 };
 use super::annotate::{ann, ann_owned_subplans};
 use super::dml_join::{dml_child_cols, dml_join_output, DmlJoinOutput};
@@ -419,7 +419,19 @@ pub(super) fn ann_shown(
         let keys = values_of(st, &a.group_keys, &under, scope, &input.windows, &|_| true)?;
         under.extend(keys);
     }
-    record_append_names(st, node, meta.level, meta.qualify, outer.as_slice(), &input.under, input.reads, &input.windows, &mut under)?;
+    record_append_names(
+        st,
+        node,
+        AppendInputScope {
+            level: meta.level,
+            qualify: meta.qualify,
+            outer: outer.as_slice(),
+            under: &input.under,
+            reads: input.reads,
+            windows: &input.windows,
+        },
+        &mut under,
+    )?;
     if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Final) {
         under.retain(|k| !matches!(k.expr.kind, ExprKind::Aggref(_)) && !k.bare.starts_with("(PARTIAL "));
     }
@@ -472,7 +484,8 @@ pub(super) fn ann_shown(
             }
         }
     }
-    apply_hash_join_output(st, node, &pend, meta.level, meta.qualify, outer.as_slice(), &under, &mut props)?;
+    let hash_scope = Scope { level: meta.level, qualify: meta.qualify, outer: outer.as_slice(), below: &under, reads: false };
+    apply_hash_join_output(st, node, &pend, hash_scope, &mut props)?;
     node.props = props;
     ann_owned_subplans(st, node, &under, outer, visited)?;
     let computed = |v: &BoundExpr| match &node.kind {

@@ -305,7 +305,7 @@ pub struct FunctionSig {
 }
 
 /// `stats_param` of CREATE STATISTICS.
-#[allow(clippy::large_enum_variant)] // public AST enum; boxing Expr would break downstream callers
+#[allow(clippy::large_enum_variant, reason = "Public AST enum StatsKeyAst; boxing Expr would break downstream callers.")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum StatsKeyAst {
     Column(Ident),

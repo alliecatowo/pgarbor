@@ -17,7 +17,6 @@
 //! | binder | [`binder`] | name resolution, type resolution/coercion, parameter inference, grouping rules, DDL specs |
 //! | deparse | [`deparse`], [`rewrite`] | canonical `pg_get_expr` / `pg_get_viewdef` text; catalog `ExprRewriter` |
 //! | shared | [`names`], [`diag`] | identifier folding, PG-exact parse-analysis errors |
-#![allow(clippy::too_many_arguments)]
 
 pub mod binder;
 pub use binder::scope::TABLEOID_ATTNUM;

@@ -5,7 +5,7 @@
 //! and `pg_read_server_files` execute grants. Strictly validates snapshot filenames matching
 //! `contrib/pg_logicalinspect/pg_logicalinspect.c` and reports missing files cleanly with 58P01.
 
-use super::super::contrib::{f, Script};
+use super::super::contrib::{f, Script, FnAttrs};
 
 const LOGICAL_SNAPSHOT_META_ARGS: &[(&str, &str, u8)] = &[
     ("text", "filename", b'i'),
@@ -41,24 +41,12 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
             "pg_get_logical_snapshot_meta",
             LOGICAL_SNAPSHOT_META_ARGS,
             "record",
-            false,
-            "pg_get_logical_snapshot_meta",
-            false,
-            b'v',
-            true,
-            b's',
-        ),
+            "pg_get_logical_snapshot_meta", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b's' }),
         f(
             "pg_get_logical_snapshot_info",
             LOGICAL_SNAPSHOT_INFO_ARGS,
             "record",
-            false,
-            "pg_get_logical_snapshot_info",
-            false,
-            b'v',
-            true,
-            b's',
-        ),
+            "pg_get_logical_snapshot_info", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b's' }),
     ],
     aggregates: &[],
     operators: &[],

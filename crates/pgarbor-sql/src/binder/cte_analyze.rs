@@ -63,12 +63,28 @@ pub(super) fn analyze_all(
     Ok(out)
 }
 
+struct CteItem<'a> {
+    cte: &'a Cte,
+    i: usize,
+    name: &'a str,
+    def_pos: Option<u32>,
+    materialized: Option<bool>,
+}
+
+struct RecursiveUnion<'a> {
+    quantifier: &'a SetQuantifier,
+    left: &'a SetExpr,
+    right: &'a SetExpr,
+    clauses: Option<cte_search::Clauses>,
+}
+
 fn analyze_one(b: &mut Binder, with: &With, top_level: bool, names: &[String], i: usize) -> Result<BoundCte> {
     let cte = &with.cte_tables[i];
     let name = names[i].clone();
     let def_pos = b.pos_span(cte.alias.name.span);
     let materialized = cte.materialized.as_ref().map(|m| matches!(m, CteAsMaterialized::Materialized));
     let recursive_with = with.recursive;
+    let item = CteItem { cte, i, name: &name, def_pos, materialized };
     let mut bound = match cte.query.body.as_ref() {
         SetExpr::Insert(st) | SetExpr::Update(st) | SetExpr::Delete(st) | SetExpr::Merge(st) => {
             // The PG dependency walker visits the target RangeVar too. The DML
@@ -76,13 +92,13 @@ fn analyze_one(b: &mut Binder, with: &With, top_level: bool, names: &[String], i
             if recursive_with && cte_recursion::reads(b, &cte.query, &name) {
                 return Err(recursive_modification(&name, def_pos));
             }
-            analyze_dml(b, cte, top_level, recursive_with, i, &name, def_pos, materialized, st)
+            analyze_dml(b, &item, top_level, recursive_with, st)
         }
         _ => {
             if recursive_with {
                 cte_recursion::check(b, &cte.query, &name, def_pos, check_recursive_clauses)?;
             }
-            analyze_query(b, cte, recursive_with, i, &name, def_pos, materialized)
+            analyze_query(b, &item, recursive_with)
         }
     }?;
     bound.aliases = cte.alias.columns.len();
@@ -97,18 +113,14 @@ pub(super) fn recursive_modification(name: &str, pos: Option<u32>) -> PgError {
 }
 
 /// Data-modifying item (PG `analyzeCTE`, `DeleteStmt`/`InsertStmt`/`UpdateStmt` bodies).
-#[allow(clippy::too_many_arguments)]
 fn analyze_dml(
     b: &mut Binder,
-    cte: &Cte,
+    item: &CteItem<'_>,
     top_level: bool,
     recursive_with: bool,
-    i: usize,
-    name: &str,
-    def_pos: Option<u32>,
-    materialized: Option<bool>,
     st: &Statement,
 ) -> Result<BoundCte> {
+    let CteItem { cte, i, name, def_pos, materialized } = *item;
     if !top_level {
         let msg = "WITH clause containing a data-modifying statement must be at the top level".to_string();
         return Err(err_at(SqlState::FEATURE_NOT_SUPPORTED, msg, def_pos));
@@ -190,15 +202,8 @@ fn finish_query(b: &mut Binder, i: usize, name: &str, bq: BoundQuery, recursive:
 }
 
 /// Query-bodied item (PG `analyzeCTE`, `SelectStmt` bodies).
-fn analyze_query(
-    b: &mut Binder,
-    cte: &Cte,
-    recursive_with: bool,
-    i: usize,
-    name: &str,
-    def_pos: Option<u32>,
-    materialized: Option<bool>,
-) -> Result<BoundCte> {
+fn analyze_query(b: &mut Binder, item: &CteItem<'_>, recursive_with: bool) -> Result<BoundCte> {
+    let CteItem { cte, i, name, def_pos, materialized } = *item;
     let aliases = column_aliases(b, cte);
     let clauses = cte_search::Clauses::of(cte)?;
     if let (Some(c), true) = (&clauses, recursive_with)
@@ -217,31 +222,17 @@ fn analyze_query(
     match cte.query.body.as_ref() {
         SetExpr::SetOperation { op: SetOperator::Union, set_quantifier, left, right } => analyze_recursive_union(
             b,
-            cte,
-            i,
-            name,
-            def_pos,
-            materialized,
+            item,
             &aliases,
-            set_quantifier,
-            left,
-            right,
-            clauses,
+            RecursiveUnion { quantifier: set_quantifier, left, right, clauses },
         ),
-        _ => analyze_form(b, cte, i, name, def_pos, materialized, &aliases),
+        _ => analyze_form(b, item, &aliases),
     }
 }
 
 /// RECURSIVE item whose top level is not `UNION`: any self reference is the 42P19 form error.
-fn analyze_form(
-    b: &mut Binder,
-    cte: &Cte,
-    i: usize,
-    name: &str,
-    def_pos: Option<u32>,
-    materialized: Option<bool>,
-    aliases: &[String],
-) -> Result<BoundCte> {
+fn analyze_form(b: &mut Binder, item: &CteItem<'_>, aliases: &[String]) -> Result<BoundCte> {
+    let CteItem { cte, i, name, def_pos, materialized } = *item;
     let saved = scratch_get(b, KEY_DEF_POS);
     scratch_set_num(b, KEY_DEF_POS, def_pos.map(|p| p as usize));
     set_state(b, i, true, true, Vec::new())?;
@@ -254,20 +245,14 @@ fn analyze_form(
 /// RECURSIVE `non_recursive UNION [ALL] recursive` item (PG `checkWellFormedRecursion` +
 /// `analyzeCTE` + `determineRecursiveColTypes`). An item whose recursive term never references it
 /// is analyzed as an ordinary UNION.
-#[allow(clippy::too_many_arguments)]
 fn analyze_recursive_union(
     b: &mut Binder,
-    cte: &Cte,
-    i: usize,
-    name: &str,
-    def_pos: Option<u32>,
-    materialized: Option<bool>,
+    item: &CteItem<'_>,
     aliases: &[String],
-    quantifier: &SetQuantifier,
-    left: &SetExpr,
-    right: &SetExpr,
-    clauses: Option<cte_search::Clauses>,
+    union: RecursiveUnion<'_>,
 ) -> Result<BoundCte> {
+    let CteItem { cte, i, name, def_pos, materialized } = *item;
+    let RecursiveUnion { quantifier, left, right, clauses } = union;
     let all = match quantifier {
         SetQuantifier::All => true,
         SetQuantifier::None | SetQuantifier::Distinct => false,

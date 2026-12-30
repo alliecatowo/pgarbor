@@ -362,12 +362,18 @@ impl Session {
             }
             _ => {
                 let pgss = crate::pg_stat_statements::global();
-                let t0 = pgss.is_enabled().then(pgarbor_common::time::Instant::now);
+                let stmt_log = crate::stmt_log::StmtLogConfig::from_guc(&self.guc);
+                let text = if pgss.is_enabled() || stmt_log.is_active() {
+                    self.handle.shared().activity.lock().map(|a| a.query.clone()).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let logged_stmt = stmt_log.log_before_text(&self.db, &text);
+                let t0 = (pgss.is_enabled() || stmt_log.needs_timer()).then(pgarbor_common::time::Instant::now);
                 let out = self.run_cursor(raw);
                 if let (Some(t0), Ok(o)) = (t0, &out) {
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    let text = self.handle.shared().activity.lock().map(|a| a.query.clone()).unwrap_or_default();
-                    if !text.is_empty() {
+                    if pgss.is_enabled() && !text.is_empty() {
                         let qid = crate::query_id::query_id(&text);
                         let key = crate::pg_stat_statements::PgssKey {
                             userid: self.user_oid,
@@ -377,6 +383,7 @@ impl Session {
                         };
                         pgss.record_exec(key, &text, elapsed_ms, o.result.rows().len() as i64);
                     }
+                    stmt_log.log_after(&self.db, elapsed_ms, &text, logged_stmt);
                 }
                 out
             }

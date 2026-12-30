@@ -467,7 +467,15 @@ fn best_way_offers_seq_scan_when_loops_is_some() -> Result<()> {
     let rel = RelEstimate::of(&st, tbl)?.ok_or_else(|| PgError::internal("missing rel estimate"))?;
     let scan = table_scan(tbl, Vec::new());
     let wanted = Wanted { loops: Some(5.0), ..Wanted::default() };
-    let way = best_way(st.ctx.env, &st.ctx.options, &st.subplans, &scan, &wanted, &rel, &[], &[], None, Vec::new());
+    let way = best_way(
+        st.ctx.env,
+        &st.ctx.options,
+        &st.subplans,
+        &scan,
+        &wanted,
+        &rel,
+        WayCandidates { all: &[], direct: &[], bitmap: None, tids: Vec::new() },
+    );
     assert!(matches!(way, Some(Way::Seq)));
     Ok(())
 }

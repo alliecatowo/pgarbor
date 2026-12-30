@@ -429,17 +429,17 @@ fn bind_scalar(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Option<Bound
     super::expr_sqljson::finish_ctor(b, ctor, TypeId::of(oids::JSON)).map(Some)
 }
 
-/// Bind the aggregate that carries out a `JSON_ARRAYAGG` or `JSON_OBJECTAGG`.
-fn bind_json_aggregate(
-    b: &mut Binder,
-    f: &Function,
-    function: &str,
+struct JsonAggCall<'a> {
+    function: &'a str,
     args: Vec<FunctionArg>,
     rest: Vec<FunctionArgumentClause>,
     json: JsonAgg,
     untyped_key: bool,
-    ec: ExprCtx,
-) -> Result<BoundExpr> {
+}
+
+/// Bind the aggregate that carries out a `JSON_ARRAYAGG` or `JSON_OBJECTAGG`.
+fn bind_json_aggregate(b: &mut Binder, f: &Function, spec: JsonAggCall<'_>, ec: ExprCtx) -> Result<BoundExpr> {
+    let JsonAggCall { function, args, rest, json, untyped_key } = spec;
     let Some(list) = argument_list(f) else { return Err(PgError::internal("an aggregate without arguments")) };
     let g = rewritten(f, function, args, list, rest);
     let mut bound = bind_function_call(b, &g, ec)?;
@@ -491,7 +491,12 @@ fn bind_arrayagg(b: &mut Binder, f: &Function, output: Option<FormatNote>, pos: 
     let jsonb = ty.oid == oids::JSONB;
     let name = format!("{}_agg{}", if jsonb { "jsonb" } else { "json" }, if strict { "_strict" } else { "" });
     let json = JsonAgg { object: false, absent_on_null: strict, unique_keys: false, returning: ty };
-    let bound = bind_json_aggregate(b, f, &name, vec![unnamed(e)], rest, json, false, ec)?;
+    let bound = bind_json_aggregate(
+        b,
+        f,
+        JsonAggCall { function: &name, args: vec![unnamed(e)], rest, json, untyped_key: false },
+        ec,
+    )?;
     super::expr_sqljson::cast_ctor_result(b, bound, ty)
 }
 
@@ -525,7 +530,12 @@ fn bind_objectagg(
     );
     let json = JsonAgg { object: true, absent_on_null: strict, unique_keys: unique, returning: ty };
     let untyped_key = matches!(k, sqlparser::ast::Expr::Value(literal) if matches!(literal.value, sqlparser::ast::Value::SingleQuotedString(_)));
-    let bound = bind_json_aggregate(b, f, &name, vec![unnamed(k), unnamed(v)], rest, json, untyped_key, ec)?;
+    let bound = bind_json_aggregate(
+        b,
+        f,
+        JsonAggCall { function: &name, args: vec![unnamed(k), unnamed(v)], rest, json, untyped_key },
+        ec,
+    )?;
     super::expr_sqljson::cast_ctor_result(b, bound, ty)
 }
 

@@ -3,29 +3,27 @@ use pgarbor_catalog::model::{IndexMethod, RelKind, TriggerEvent};
 use pgarbor_common::Result;
 use pgarbor_plan::plan::InsertSpec;
 use pgarbor_sql::ir::ExprKind;
-use pgarbor_types::{oids, Datum, TypeId};
+use pgarbor_types::{oids, Datum};
 
-use super::encode::{fill_row_buf, BulkDefault, SlotSource};
+use super::encode::{fill_row_buf, BulkDefault, BulkSources, SlotSource};
 use super::match_nextval_default;
 use crate::index_key;
 use crate::index_method;
 use crate::runtime::Executor;
 use crate::tabledesc::{IndexDesc, TableDesc};
 
-/// Build a validated ascending run for one plain B-tree index directly from `sources` without
+/// Build a validated ascending run for one plain B-tree index directly from `bulk` without
 /// materializing per-row `Vec<Datum>` buffers.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build_bulk_index_run_sources(
     ex: &mut Executor,
     td: &TableDesc,
     idx: &IndexDesc,
     new_rows: &[(u64, u64, bool)],
-    sources: &[SlotSource],
-    defaults: &[BulkDefault],
-    seq_batches: &[(usize, TypeId, Vec<i64>)],
+    bulk: &BulkSources<'_>,
     input_rows: &[Vec<Datum>],
     existing_max: Option<&[u8]>,
 ) -> Result<Option<BuiltIndexRun>> {
+    let BulkSources { sources, defaults, seq_batches } = *bulk;
     idx.check_usable()?;
     let n = input_rows.len();
     let oid_bytes = index_key::index_prefix(idx.oid);

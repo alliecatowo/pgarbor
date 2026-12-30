@@ -19,6 +19,11 @@ use super::relids::Relids;
 use crate::context::PlannerState;
 use crate::pushdown::is_volatile;
 
+struct ImpliedEq<'a> { op: Oid, collation: Oid, of: (&'a Member, &'a Member), scope: Relids, security: u32, both_const: bool }
+
+#[derive(Clone, Copy)]
+struct JoinEqScope { child: Option<usize>, id: usize, join: Relids, outer: Relids, inner: Relids }
+
 const BTREE: Oid = 403;
 const EQUAL: i16 = 3;
 const ARRAY_EQ_OPERATOR: Oid = 1070;
@@ -359,7 +364,7 @@ impl Problem {
                 self.classes.change(id).broken = true;
                 break;
             };
-            let made = self.implied(st, op, class.collation, (m, constant), class.relids, class.security.0, m.constant)?;
+            let made = self.implied(st, ImpliedEq { op, collation: class.collation, of: (m, constant), scope: class.relids, security: class.security.0, both_const: m.constant })?;
             if let Some(clause) = made.filter(|c| !self.clauses[*c].families.is_empty()) {
                 (self.clauses[clause].left_class, self.clauses[clause].right_class) = (Some(id), Some(id));
             }
@@ -379,7 +384,7 @@ impl Problem {
                     self.classes.change(id).broken = true;
                     break;
                 };
-                let made = self.implied(st, op, class.collation, (before, m), m.relids, class.security.0, false)?;
+                let made = self.implied(st, ImpliedEq { op, collation: class.collation, of: (before, m), scope: m.relids, security: class.security.0, both_const: false })?;
                 if let Some(clause) = made.filter(|c| !self.clauses[*c].families.is_empty()) {
                     (self.clauses[clause].left_class, self.clauses[clause].right_class) = (Some(id), Some(id));
                 }
@@ -393,7 +398,8 @@ impl Problem {
     }
 
     /// PG `process_implied_equality`.
-    fn implied(&mut self, st: &PlannerState, op: Oid, collation: Oid, of: (&Member, &Member), scope: Relids, security: u32, both_const: bool) -> Result<Option<usize>> {
+    fn implied(&mut self, st: &PlannerState, eq: ImpliedEq<'_>) -> Result<Option<usize>> {
+        let ImpliedEq { op, collation, of, scope, security, both_const } = eq;
         let Some(mut e) = operation(st.ctx.env, op, collation, of.0.expr.clone(), of.1.expr.clone()) else { return Ok(None) };
         if both_const {
             e = crate::simplify::simplify_node(st.ctx, e)?;
@@ -501,7 +507,7 @@ impl Problem {
             let class = self.classes.get(id);
             let touches = if outer_join { class.relids.meets(join) } else { class.relids.meets(outer) && class.relids.meets(inner) };
             if touches {
-                self.class_equalities_for(st, child, id, join, outer, inner, &mut out);
+                self.class_equalities_for(st, JoinEqScope { child, id, join, outer, inner }, &mut out);
             }
         }
         out
@@ -509,16 +515,17 @@ impl Problem {
 
     /// The same for one class.
     pub fn class_equalities(&mut self, st: &PlannerState, id: usize, join: Relids, outer: Relids, inner: Relids, out: &mut Vec<usize>) {
-        self.class_equalities_for(st, None, id, join, outer, inner, out);
+        self.class_equalities_for(st, JoinEqScope { child: None, id, join, outer, inner }, out);
     }
 
-    fn class_equalities_for(&mut self, st: &PlannerState, child: Option<usize>, id: usize, join: Relids, outer: Relids, inner: Relids, out: &mut Vec<usize>) {
+    fn class_equalities_for(&mut self, st: &PlannerState, scope: JoinEqScope, out: &mut Vec<usize>) {
+        let JoinEqScope { id, join, outer, inner, .. } = scope;
         let class = self.classes.get(id);
         if class.has_const || class.members.len() < 2 {
             return;
         }
         let from = out.len();
-        if !class.broken && self.join_equalities_of(st, child, id, join, outer, inner, out).is_none() {
+        if !class.broken && self.join_equalities_of(st, scope, out).is_none() {
             out.truncate(from);
             self.classes.change(id).broken = true;
         }
@@ -533,7 +540,8 @@ impl Problem {
     }
 
     /// `None` if there is no operator for a pair of members that has to be compared.
-    fn join_equalities_of(&mut self, st: &PlannerState, child: Option<usize>, id: usize, join: Relids, outer: Relids, inner: Relids, out: &mut Vec<usize>) -> Option<()> {
+    fn join_equalities_of(&mut self, st: &PlannerState, scope: JoinEqScope, out: &mut Vec<usize>) -> Option<()> {
+        let JoinEqScope { child, id, join, outer, inner } = scope;
         // PG `equivclass.c:1796`: only plain Vars (possibly relabeled) earn the Var score bonus;
         // a PlaceHolderVar (`Computed`) is not a Var, so base columns beat lateral PHVs.
         let is_plain_var = |e: &BoundExpr| match &strip_relabel(e).kind {

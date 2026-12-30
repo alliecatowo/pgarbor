@@ -134,12 +134,79 @@ fn register_session_branch(
     shared.registry.set_session_branch(conn_id, &reg_branch_name, reg_branch_id.as_deref());
 }
 
+fn server_log_connections(shared: &Shared) -> pgarbor::guc_derive::LogConnections {
+    shared
+        .db
+        .server_setting("log_connections")
+        .and_then(|v| pgarbor::guc_derive::parse_log_connections(&v).ok())
+        .unwrap_or_default()
+}
+
+fn format_peer_host(peer: &crate::transport::PeerInfo) -> String {
+    if peer.is_unix {
+        "host=[local]".to_owned()
+    } else if let Some(addr) = peer.client_addr() {
+        match peer.client_port() {
+            Some(port) => format!("host={addr} port={port}"),
+            None => format!("host={addr}"),
+        }
+    } else {
+        "host=[local]".to_owned()
+    }
+}
+
+fn log_connection_authorized(
+    shared: &Shared,
+    session: &pgarbor::Session,
+    fallback: pgarbor::guc_derive::LogConnections,
+) -> pgarbor::guc_derive::LogConnections {
+    let cfg = session
+        .setting("log_connections")
+        .ok()
+        .and_then(|v| pgarbor::guc_derive::parse_log_connections(&v).ok())
+        .unwrap_or(fallback);
+    if cfg.authorization {
+        let u = escape_log_controls(session.user_name());
+        let d = escape_log_controls(session.database_name());
+        let app = session.setting("application_name").unwrap_or_default();
+        if app.is_empty() {
+            shared.db.server_log(&format!("LOG:  connection authorized: user={u} database={d}"));
+        } else {
+            let a = escape_log_controls(&app);
+            shared.db.server_log(&format!("LOG:  connection authorized: user={u} database={d} application_name={a}"));
+        }
+    }
+    cfg
+}
+
+fn log_disconnection(
+    session: &pgarbor::Session,
+    peer: &crate::transport::PeerInfo,
+    conn_start: Instant,
+) {
+    if session.setting("log_disconnections").ok().as_deref() != Some("on") {
+        return;
+    }
+    let ms = conn_start.elapsed().as_millis();
+    let h = ms / 3_600_000;
+    let m = (ms / 60_000) % 60;
+    let s = (ms / 1_000) % 60;
+    let rem = ms % 1_000;
+    let user = escape_log_controls(session.user_name());
+    let db = escape_log_controls(session.database_name());
+    let host = format_peer_host(peer);
+    session.database().server_log(&format!(
+        "LOG:  disconnection: session time: {h}:{m:02}:{s:02}.{rem:03} user={user} database={db} {host}"
+    ));
+}
+
 fn run_replication_session(
     shared_io: &std::rc::Rc<std::cell::RefCell<ConnIo>>,
     shared: &Shared,
     mut session: pgarbor::Session,
     branch: &pgarbor::BranchRef,
     conn_id: u64,
+    conn_start: Instant,
 ) {
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         crate::logical_repl::run_walsender(
@@ -165,6 +232,9 @@ fn run_replication_session(
             let error = fatal_state(SqlState(*b"XX000"), "internal error");
             if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
         }
+    }
+    if let Ok(io) = shared_io.try_borrow() {
+        log_disconnection(&session, io.peer(), conn_start);
     }
     session.close();
     if let Ok(mut io) = shared_io.try_borrow_mut() { io.shutdown(); }
@@ -225,6 +295,8 @@ pub fn run_connection(shared: &Arc<Shared>, stream: Stream) -> WireResult<()> {
 }
 
 fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> WireResult<()> {
+    let conn_start = Instant::now();
+    let conn_log = server_log_connections(shared);
     let socket = match stream.try_clone() {
         Ok(socket) => socket,
         Err(error) => return Err(WireError::Io(error)),
@@ -234,6 +306,10 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     let accepted = crate::tls::accept(stream, &shared.config, deadline)?;
     let mut io = ConnIo::new(accepted.stream, conn_id, &shared.config)?;
     io.reader.prepend(&accepted.prefetched);
+    if conn_log.receipt {
+        let host = format_peer_host(io.peer());
+        shared.db.server_log(&format!("LOG:  connection received: {host}"));
+    }
     let startup = match crate::startup_flow::negotiate_with_gss(&mut io, shared, deadline, accepted.saw_gss) {
         Ok(crate::startup_flow::Outcome::Proceed(info)) => info,
         Ok(crate::startup_flow::Outcome::CancelHandled | crate::startup_flow::Outcome::Dropped) => {
@@ -267,6 +343,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
 
     let peer = io.peer().clone();
     let audit_branch = startup.requested_branch.as_deref().unwrap_or(&shared.config.branch);
+    let auth_start = Instant::now();
     if let Err(error) = crate::auth::authenticate(&mut io, shared, &startup, deadline) {
         // Authentication reports its own errors before returning.
         if let Some(m) = &shared.config.metrics {
@@ -276,6 +353,11 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         audit_auth(shared, "auth_failed", &startup.user, &startup.database, audit_branch, &peer, &error.to_string());
         io.shutdown();
         return Err(error);
+    }
+    let auth_elapsed = auth_start.elapsed();
+    if conn_log.authentication {
+        let u = escape_log_controls(&startup.user);
+        shared.db.server_log(&format!("LOG:  connection authenticated: identity=\"{u}\""));
     }
     audit_auth(shared, "auth_ok", &startup.user, &startup.database, audit_branch, &peer, "ok");
 
@@ -344,6 +426,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
             return Ok(());
         }
     };
+    let session_conn_log = log_connection_authorized(shared, &session, conn_log);
     register_session_branch(shared, conn_id, &branch, resolved_branch_id);
     if let Some(masking) = &shared.config.masking {
         let branch_name = match resolve_masking_branch(
@@ -401,6 +484,13 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         io.shutdown();
         return Err(error);
     }
+    if session_conn_log.setup_durations {
+        let total_ms = conn_start.elapsed().as_secs_f64() * 1000.0;
+        let auth_ms = auth_elapsed.as_secs_f64() * 1000.0;
+        shared.db.server_log(&format!(
+            "LOG:  connection ready: setup time: total={total_ms:.3} ms, fork=0.000 ms, authentication={auth_ms:.3} ms"
+        ));
+    }
     shared.registry.set_session(conn_id, session.cancel_token(), &user);
     if let Err(error) = io.writer.end_on_terminate(session.cancel_token()) {
         session.close();
@@ -410,7 +500,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
 
     let shared_io = std::rc::Rc::new(std::cell::RefCell::new(io));
     if replication_mode == crate::repl_proto::ReplicationMode::Database {
-        run_replication_session(&shared_io, shared, session, &branch, conn_id);
+        run_replication_session(&shared_io, shared, session, &branch, conn_id, conn_start);
         return Ok(());
     }
     let copy_handle = crate::copy::install(&mut session, &shared_io, shared.config.idle_poll);
@@ -442,6 +532,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     }
     let outcome = catch_unwind(AssertUnwindSafe(|| crate::session_loop::run(&mut ctx, &mut session)));
     finish_session_outcome(shared, &shared_io, conn_id, outcome);
+    log_disconnection(&session, &peer, conn_start);
     session.close();
     if let Ok(mut io) = shared_io.try_borrow_mut() { io.shutdown(); }
     Ok(())

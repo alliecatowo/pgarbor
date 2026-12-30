@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(dead_code, reason = "Shared integration test helpers; each test binary uses a subset of this module")]
 use pgarbor::{Database, Session, SessionOptions, StatementResult};
 use pgarbor_types::Datum;
 

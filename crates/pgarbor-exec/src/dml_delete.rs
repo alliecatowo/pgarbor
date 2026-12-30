@@ -107,8 +107,8 @@ pub(crate) fn delete_one_cached(
         RowLock::Changed(latest) => {
             // READ COMMITTED EvalPlanQual: every qual must still hold on the latest version.
             if policy.member(td.oid).is_some() {
-                let mode = LockMode::ForUpdate;
-                if crate::dml_inherit::changed_input(ex, td, td, policy, &latest, input, rowid, mode)?.is_none() {
+                let req = crate::dml_inherit::MemberLock { mtd: td, policy, rowid, mode: LockMode::ForUpdate };
+                if crate::dml_inherit::changed_input(ex, td, req, &latest, input)?.is_none() {
                     return Ok(None);
                 }
             } else if let (None, Some(join)) = (&policy.quals, &policy.join) {

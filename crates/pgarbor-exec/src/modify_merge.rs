@@ -47,6 +47,19 @@ struct RowTarget<'a> {
     has_source: bool,
 }
 
+/// Plan, target, and RETURNING configuration for [`run_merge`].
+pub(super) struct MergeConfig<'a> {
+    pub(super) td: &'a TableDesc,
+    pub(super) target: &'a ModifyTarget,
+    pub(super) spec: &'a MergeSpec,
+    pub(super) rowid_slot: Option<u32>,
+    pub(super) target_system: &'a [(u32, i16)],
+    pub(super) returning_system: &'a [i16],
+    pub(super) returning_routed_system: bool,
+    pub(super) returning_routed_old_system: bool,
+    pub(super) want_returning: bool,
+}
+
 struct MergeEnv<'a> {
     td: &'a TableDesc,
     target: &'a ModifyTarget,
@@ -146,14 +159,15 @@ impl<'a> MergeEnv<'a> {
             let mtd = crate::tabledesc::table_desc(&*ex.cx, rt.member)?;
             rowstore::check_not_self_modified(ex, rt.member, rowid, "updated")?;
             let mode = dml_update::member_lock_mode(ex, self.td, &mtd, self.target, u, None)?;
-            let old = match lock_merge_target(ex, self.td, &mtd, self.spec, self.rowid_slot, self.target_system, rt.input_row, rowid, rt.has_source, mode, pinned)? {
+            let old = match self.lock_merge_target(ex, &mtd, &rt, rowid, mode, pinned)? {
                 TargetLock::Current(img) => img,
                 TargetLock::Restart(next) => return Ok(MergeFlow::Restart(next)),
                 TargetLock::Unjoined(latest) => return Ok(MergeFlow::Unjoined(latest)),
             };
             self.touched.insert((rt.member, rowid));
             let wco = Some(pgarbor_sql::ir::WcoKind::RlsMergeUpdate);
-            if let Some((_, old, stored_in, new_row)) = crate::dml_inherit::update_locked_member(ex, self.td, self.target, u, rt.input_row, &mtd, rowid, old, wco)? {
+            let locked = crate::dml_inherit::LockedMemberRow { mtd: &mtd, rowid, old_member: old, old_policy: wco };
+            if let Some((_, old, stored_in, new_row)) = crate::dml_inherit::update_locked_member(ex, self.td, self.target, u, rt.input_row, locked)? {
                 self.count[UPDATED] += 1;
                 crate::triggers::record_change(ex.cx, self.td, TriggerEvent::Update, Some(&old), Some(&new_row));
                 mark_modified(ex, rt.member, rowid)?;
@@ -169,14 +183,15 @@ impl<'a> MergeEnv<'a> {
         let change = if crate::triggers::has_row_before(ex.cx, self.td.oid, TriggerEvent::Update) { "updated" } else { "updated or deleted" };
         rowstore::check_not_self_modified(ex, self.td.oid, rowid, change)?;
         let mode = dml_update::update_lock_mode(ex, self.td, self.target, u, None)?;
-        let old = match lock_merge_target(ex, self.td, self.td, self.spec, self.rowid_slot, self.target_system, rt.input_row, rowid, rt.has_source, mode, pinned)? {
+        let old = match self.lock_merge_target(ex, self.td, &rt, rowid, mode, pinned)? {
             TargetLock::Current(img) => img,
             TargetLock::Restart(next) => return Ok(MergeFlow::Restart(next)),
             TargetLock::Unjoined(latest) => return Ok(MergeFlow::Unjoined(latest)),
         };
         self.touched.insert((rt.member, rowid));
         crate::constraints::check_rls_wco(ex, self.td, &old, pgarbor_sql::ir::WcoKind::RlsMergeUpdate)?;
-        if let Some((stored, new_row)) = dml_update::update_locked(ex, self.td, self.target, u, rt.input_row, rowid, old.clone(), "updated or deleted")? {
+        let locked = dml_update::LockedRow { rowid, old_row: old.clone(), change: "updated or deleted" };
+        if let Some((stored, new_row)) = dml_update::update_locked(ex, self.td, self.target, u, rt.input_row, locked)? {
             self.count[UPDATED] += 1;
             crate::triggers::record_change(ex.cx, self.td, TriggerEvent::Update, Some(&stored), Some(&new_row));
             mark_modified(ex, rt.member, rowid)?;
@@ -201,7 +216,7 @@ impl<'a> MergeEnv<'a> {
         if rt.member != self.td.oid {
             let mtd = crate::tabledesc::table_desc(&*ex.cx, rt.member)?;
             dml_delete::check_before_delete(ex, &mtd, rowid, "deleted")?;
-            let old = match lock_merge_target(ex, self.td, &mtd, self.spec, self.rowid_slot, self.target_system, rt.input_row, rowid, rt.has_source, LockMode::ForUpdate, pinned)? {
+            let old = match self.lock_merge_target(ex, &mtd, &rt, rowid, LockMode::ForUpdate, pinned)? {
                 TargetLock::Current(img) => img,
                 TargetLock::Restart(next) => return Ok(MergeFlow::Restart(next)),
                 TargetLock::Unjoined(latest) => return Ok(MergeFlow::Unjoined(latest)),
@@ -220,7 +235,7 @@ impl<'a> MergeEnv<'a> {
             return Ok(MergeFlow::Done);
         }
         dml_delete::check_before_delete(ex, self.td, rowid, "updated or deleted")?;
-        let existing = match lock_merge_target(ex, self.td, self.td, self.spec, self.rowid_slot, self.target_system, rt.input_row, rowid, rt.has_source, LockMode::ForUpdate, pinned)? {
+        let existing = match self.lock_merge_target(ex, self.td, &rt, rowid, LockMode::ForUpdate, pinned)? {
             TargetLock::Current(img) => img,
             TargetLock::Restart(next) => return Ok(MergeFlow::Restart(next)),
             TargetLock::Unjoined(latest) => return Ok(MergeFlow::Unjoined(latest)),
@@ -259,23 +274,29 @@ impl<'a> MergeEnv<'a> {
 /// MERGE: classify each joined input row, run the first applicable WHEN action (plan.rs `MergeSpec`).
 /// Returns the numbers of rows inserted, updated and deleted; RETURNING input rows go to `kept`.
 ///
-/// READ COMMITTED EvalPlanQual (see [`lock_merge_target`]): when a concurrent transaction deleted the
-/// target row, its source row is re-classified as NOT MATCHED BY TARGET; when it updated the row and
-/// the join condition still holds on the latest version, the WHEN clauses run again over that version.
-#[allow(clippy::too_many_arguments)]
+/// READ COMMITTED EvalPlanQual (see [`MergeEnv::lock_merge_target`]): when a concurrent transaction
+/// deleted the target row, its source row is re-classified as NOT MATCHED BY TARGET; when it updated
+/// the row and the join condition still holds on the latest version, the WHEN clauses run again over
+/// that version.
 pub(super) fn run_merge(
     ex: &mut Executor,
-    td: &crate::tabledesc::TableDesc,
-    target: &ModifyTarget,
-    spec: &MergeSpec,
-    rowid_slot: Option<u32>,
-    (target_system, returning_system, returning_routed_system, returning_routed_old_system): (&[(u32, i16)], &[i16], bool, bool),
+    cfg: MergeConfig<'_>,
     input_rows: Vec<Row>,
     mut pull_from: Option<&mut Box<dyn RowSource>>,
-    want_returning: bool,
     kept: &mut Vec<Row>,
     ticks: &mut u32,
 ) -> Result<([u64; 3], u64, u64)> {
+    let MergeConfig {
+        td,
+        target,
+        spec,
+        rowid_slot,
+        target_system,
+        returning_system,
+        returning_routed_system,
+        returning_routed_old_system,
+        want_returning,
+    } = cfg;
     let ncols = td.ncols();
     let marker = spec.source_marker_slot as usize;
     let mut split = 0u64;
@@ -418,58 +439,55 @@ enum TargetLock {
 /// Images are in the layout of `mtd`, input rows in that of `td`. `pinned` holds the latest image once a restart has locked the row, so that lock is not taken again;
 /// an action that needs a stronger one (a DELETE after a non-key UPDATE) still upgrades it.
 /// REPEATABLE READ / SERIALIZABLE raise the 40001 error inside `lock_row`.
-#[allow(clippy::too_many_arguments)]
-fn lock_merge_target(
-    ex: &mut Executor,
-    td: &TableDesc,
-    mtd: &TableDesc,
-    spec: &MergeSpec,
-    rowid_slot: Option<u32>,
-    target_system: &[(u32, i16)],
-    input_row: &[Datum],
-    rowid: u64,
-    has_source: bool,
-    mode: LockMode,
-    pinned: &mut Option<(LockMode, Vec<Datum>)>,
-) -> Result<TargetLock> {
-    if let Some((_, img)) = pinned.as_ref().filter(|(held, _)| *held >= mode) {
-        return Ok(TargetLock::Current(img.clone()));
-    }
-    match rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::Block)? {
-        RowLock::Current(img) => Ok(TargetLock::Current(img)),
-        RowLock::NotAvailable => Err(error::row_lock_not_available(&mtd.name)),
-        // Deleted concurrently: the source row is NOT MATCHED BY TARGET (PG `TM_Deleted`).
-        RowLock::Gone => {
-            rowstore::check_not_moved(ex, mtd.oid, rowid)?;
-            Ok(TargetLock::Restart(null_target(spec, rowid_slot, target_system, input_row)?))
+impl<'a> MergeEnv<'a> {
+    fn lock_merge_target(
+        &self,
+        ex: &mut Executor,
+        mtd: &TableDesc,
+        rt: &RowTarget<'_>,
+        rowid: u64,
+        mode: LockMode,
+        pinned: &mut Option<(LockMode, Vec<Datum>)>,
+    ) -> Result<TargetLock> {
+        if let Some((_, img)) = pinned.as_ref().filter(|(held, _)| *held >= mode) {
+            return Ok(TargetLock::Current(img.clone()));
         }
-        RowLock::Changed(latest) => {
-            if latest.len() != mtd.ncols() {
-                return Err(PgError::internal(format!(
-                    "latest image of row {rowid} has {} values, table {} has {} attributes",
-                    latest.len(),
-                    mtd.name,
-                    mtd.ncols()
-                )));
+        match rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::Block)? {
+            RowLock::Current(img) => Ok(TargetLock::Current(img)),
+            RowLock::NotAvailable => Err(error::row_lock_not_available(&mtd.name)),
+            // Deleted concurrently: the source row is NOT MATCHED BY TARGET (PG `TM_Deleted`).
+            RowLock::Gone => {
+                rowstore::check_not_moved(ex, mtd.oid, rowid)?;
+                Ok(TargetLock::Restart(null_target(self.spec, self.rowid_slot, self.target_system, rt.input_row)?))
             }
-            let shown = crate::partition::convert_row(mtd, td, &latest);
-            let mut row = input_row.to_vec();
-            for (attnum, slot) in spec.target_slots.iter().enumerate() {
-                if let Some(slot) = slot {
-                    *input_slot_mut(&mut row, *slot)? = shown.get(attnum).cloned().unwrap_or(Datum::Null);
+            RowLock::Changed(latest) => {
+                if latest.len() != mtd.ncols() {
+                    return Err(PgError::internal(format!(
+                        "latest image of row {rowid} has {} values, table {} has {} attributes",
+                        latest.len(),
+                        mtd.name,
+                        mtd.ncols()
+                    )));
                 }
-            }
-            rowstore::mark_locked(ex, mtd.oid, rowid, mode)?;
-            ex.refresh_system_columns(&mut row, mtd.oid, rowid, target_system)?;
-            // A matched source row must still join the latest version; an absent source has no join to re-check.
-            if has_source
-                && let Some(on) = &spec.on_condition
-                    && !eval::eval_qual(ex, on, &row)? {
-                        *pinned = Some((mode, latest));
-                        return Ok(TargetLock::Unjoined(row));
+                let shown = crate::partition::convert_row(mtd, self.td, &latest);
+                let mut row = rt.input_row.to_vec();
+                for (attnum, slot) in self.spec.target_slots.iter().enumerate() {
+                    if let Some(slot) = slot {
+                        *input_slot_mut(&mut row, *slot)? = shown.get(attnum).cloned().unwrap_or(Datum::Null);
                     }
-            *pinned = Some((mode, latest));
-            Ok(TargetLock::Restart(row))
+                }
+                rowstore::mark_locked(ex, mtd.oid, rowid, mode)?;
+                ex.refresh_system_columns(&mut row, mtd.oid, rowid, self.target_system)?;
+                // A matched source row must still join the latest version; an absent source has no join to re-check.
+                if rt.has_source
+                    && let Some(on) = &self.spec.on_condition
+                        && !eval::eval_qual(ex, on, &row)? {
+                            *pinned = Some((mode, latest));
+                            return Ok(TargetLock::Unjoined(row));
+                        }
+                *pinned = Some((mode, latest));
+                Ok(TargetLock::Restart(row))
+            }
         }
     }
 }

@@ -199,18 +199,24 @@ pub(crate) fn is_all_covered(st: &PlannerState, lp: &LogicalPlan, keys: &[BoundE
     }
 }
 
+/// Shape and cost inputs for [`estimate_full_parallel_append`].
+pub(crate) struct ParallelAppendEstimate {
+    pub(crate) groups: f64,
+    pub(crate) output_rows: f64,
+    pub(crate) keys: usize,
+    pub(crate) work: f64,
+    pub(crate) width: f64,
+    pub(crate) workers: u32,
+}
+
 /// Estimate `Gather Merge -> Sort -> Parallel Append -> [HashAggregate -> Seq Scan]` over leaf `parts`
 /// when `enable_partitionwise_aggregate` is on and all partition levels are covered.
 pub(crate) fn estimate_full_parallel_append(
     st: &PlannerState,
     parts: &[std::rc::Rc<Path>],
-    groups: f64,
-    output_rows: f64,
-    keys: usize,
-    work: f64,
-    width: f64,
-    workers: u32,
+    est: ParallelAppendEstimate,
 ) -> Cost {
+    let ParallelAppendEstimate { groups, output_rows, keys, work, width, workers } = est;
     let total_rows: f64 = parts.iter().map(|p| p.rows.max(1.0)).sum::<f64>().max(1.0);
     let mut max_child = 0.0_f64;
     let mut sum_child = 0.0_f64;
@@ -242,6 +248,16 @@ pub(crate) fn estimate_full_parallel_append(
     }
 }
 
+/// Options for [`split_partial`].
+pub(crate) struct SplitPartialSpec<'a> {
+    pub(crate) level: u32,
+    pub(crate) workers: u32,
+    pub(crate) merge: &'a [SortKeySpec],
+    pub(crate) combine_template: &'a AggregateNode,
+    pub(crate) having: Option<BoundExpr>,
+    pub(crate) append_aware: bool,
+}
+
 /// Rewrite a native `Partial HashAggregate` over a partitioned `Append` (inside `Gather Merge`)
 /// into per-partition `Finalize GroupAggregate -> Gather Merge -> Sort -> Partial HashAggregate -> [Append]`
 /// wrapped in `Append` when `group_keys` matches level 1 (but not all sub-partition levels) and
@@ -251,14 +267,10 @@ pub(crate) fn estimate_full_parallel_append(
 /// (covering `1207` sub-partitions as well as `1281`, `1387`, and `1424`).
 pub(crate) fn split_partial(
     st: &mut PlannerState,
-    level: u32,
     partial: PlanNode,
-    workers: u32,
-    merge: &[SortKeySpec],
-    combine_template: &AggregateNode,
-    having: Option<BoundExpr>,
-    append_aware: bool,
+    spec: SplitPartialSpec<'_>,
 ) -> Result<Option<PlanNode>> {
+    let SplitPartialSpec { level, workers, merge, combine_template, having, append_aware } = spec;
     if !st.ctx.options.enable_partitionwise_aggregate {
         return Ok(None);
     }

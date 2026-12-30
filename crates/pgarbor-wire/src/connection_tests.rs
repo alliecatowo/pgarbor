@@ -488,4 +488,76 @@ mod duplex_e2e {
 
         server.shutdown().expect("shutdown");
     }
+
+    #[test]
+    fn log_connections_and_disconnections_silent_by_default() {
+        let mut input = startup();
+        query(&mut input, "SELECT 1");
+        frame(&mut input, b'X', &[]);
+        let db = pgarbor::Database::in_memory().expect("database");
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&logs);
+        db.on_server_log(move |msg| sink.lock().expect("lock").push(msg.to_owned()));
+        let shared = crate::shared::Shared::new(db, crate::ServerConfig::loopback("main"));
+        let (stream, _output) = crate::transport::scripted(input);
+        run_connection(&shared, stream).expect("wire connection");
+        assert!(logs.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn log_connections_all_and_disconnections_emit_pg_lines() {
+        let mut input = startup();
+        query(&mut input, "SELECT 1");
+        frame(&mut input, b'X', &[]);
+        let opts = pgarbor::OpenOptions {
+            settings: vec![
+                ("log_connections".to_owned(), "all".to_owned()),
+                ("log_disconnections".to_owned(), "on".to_owned()),
+            ],
+            ..pgarbor::OpenOptions::default()
+        };
+        let path = std::env::temp_dir().join(format!("pgarbor-wire-log-{}.pga", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = pgarbor::Database::create(&path, opts).expect("database");
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&logs);
+        db.on_server_log(move |msg| sink.lock().expect("lock").push(msg.to_owned()));
+        let shared = crate::shared::Shared::new(db, crate::ServerConfig::loopback("main"));
+        let (stream, _output) = crate::transport::scripted(input);
+        run_connection(&shared, stream).expect("wire connection");
+        let _ = std::fs::remove_file(&path);
+        let out = logs.lock().expect("lock").clone();
+        assert!(out.iter().any(|l| l.starts_with("LOG:  connection received: ")), "got: {out:?}");
+        assert!(out.iter().any(|l| l.starts_with("LOG:  connection authenticated: identity=\"postgres\"")), "got: {out:?}");
+        assert!(out.iter().any(|l| l.starts_with("LOG:  connection authorized: user=postgres database=postgres")), "got: {out:?}");
+        assert!(out.iter().any(|l| l.starts_with("LOG:  connection ready: setup time: total=")), "got: {out:?}");
+        assert!(out.iter().any(|l| l.starts_with("LOG:  disconnection: session time: ") && l.contains("user=postgres database=postgres")), "got: {out:?}");
+    }
+
+    #[test]
+    fn log_connections_bool_on_omits_setup_durations() {
+        let mut input = startup();
+        query(&mut input, "SELECT 1");
+        frame(&mut input, b'X', &[]);
+        let opts = pgarbor::OpenOptions {
+            settings: vec![("log_connections".to_owned(), "on".to_owned())],
+            ..pgarbor::OpenOptions::default()
+        };
+        let path = std::env::temp_dir().join(format!("pgarbor-wire-log-on-{}.pga", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = pgarbor::Database::create(&path, opts).expect("database");
+        let logs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&logs);
+        db.on_server_log(move |msg| sink.lock().expect("lock").push(msg.to_owned()));
+        let shared = crate::shared::Shared::new(db, crate::ServerConfig::loopback("main"));
+        let (stream, _output) = crate::transport::scripted(input);
+        run_connection(&shared, stream).expect("wire connection");
+        let _ = std::fs::remove_file(&path);
+        let out = logs.lock().expect("lock").clone();
+        assert!(out.iter().any(|l| l.starts_with("LOG:  connection received: ")), "got: {out:?}");
+        assert!(out.iter().any(|l| l.starts_with("LOG:  connection authenticated: ")), "got: {out:?}");
+        assert!(out.iter().any(|l| l.starts_with("LOG:  connection authorized: ")), "got: {out:?}");
+        assert!(!out.iter().any(|l| l.starts_with("LOG:  connection ready: ")), "got: {out:?}");
+        assert!(!out.iter().any(|l| l.starts_with("LOG:  disconnection: ")), "got: {out:?}");
+    }
 }

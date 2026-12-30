@@ -262,25 +262,50 @@ pub(crate) fn cost_qual_eval_exprs(st: &PlannerState, quals: &[BoundExpr]) -> Qu
     QualCost { startup: 0.0, per_tuple }
 }
 
+/// Parameters describing the aggregation node for [`cost_agg`].
+pub(crate) struct AggCostParams<'a> {
+    pub strategy: AggStrategy,
+    pub mixed: bool,
+    pub aggcosts: Option<&'a AggClauseCosts>,
+    pub num_group_cols: usize,
+    pub num_groups: f64,
+    pub num_trans: usize,
+    pub quals: &'a [BoundExpr],
+}
+
+/// Input stream cost metrics shared by [`cost_agg`] and `cost_serial_grouping`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AggInputCost {
+    pub disabled_nodes: u32,
+    pub cost: Cost,
+    pub tuples: f64,
+    pub width: f64,
+}
+
 /// PG `cost_agg` (src/backend/optimizer/path/costsize.c).
 ///
 /// Determines the cost of performing an Agg plan node, including the cost of its input.
-/// When `mixed` is true, behaves as `AGG_MIXED` (grouped sets mixing sorted and hashed).
-#[allow(clippy::too_many_arguments)]
+/// When `params.mixed` is true, behaves as `AGG_MIXED` (grouped sets mixing sorted and hashed).
 pub(crate) fn cost_agg(
     st: &PlannerState,
-    aggstrategy: AggStrategy,
-    mixed: bool,
-    aggcosts: Option<&AggClauseCosts>,
-    num_group_cols: usize,
-    num_groups: f64,
-    num_trans: usize,
-    quals: &[BoundExpr],
-    mut disabled_nodes: u32,
-    input_cost: Cost,
-    input_tuples: f64,
-    input_width: f64,
+    params: &AggCostParams<'_>,
+    input: AggInputCost,
 ) -> Result<UpperCost> {
+    let AggCostParams {
+        strategy: aggstrategy,
+        mixed,
+        aggcosts,
+        num_group_cols,
+        num_groups,
+        num_trans,
+        quals,
+    } = *params;
+    let AggInputCost {
+        mut disabled_nodes,
+        cost: input_cost,
+        tuples: input_tuples,
+        width: input_width,
+    } = input;
     let dummy = AggClauseCosts::default();
     let aggcosts = aggcosts.unwrap_or(&dummy);
     let enable_hashagg = st.ctx.options.enable_hashagg;
@@ -364,7 +389,6 @@ pub(crate) fn cost_agg(
 }
 
 /// PG `get_windowclause_startup_tuples` (src/backend/optimizer/path/costsize.c).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn get_windowclause_startup_tuples(
     st: &PlannerState,
     lp: &crate::logical::LogicalPlan,
@@ -419,20 +443,25 @@ pub(crate) fn get_windowclause_startup_tuples(
     Ok(clamp_rows(return_tuples))
 }
 
+/// Window clause specification for [`cost_windowagg`].
+pub(crate) struct WindowCostSpec<'a> {
+    pub lp: &'a crate::logical::LogicalPlan,
+    pub funcs: &'a [BoundExpr],
+    pub partition_by: &'a [BoundExpr],
+    pub order_by: &'a [SortKeySpec],
+    pub units: FrameUnits,
+    pub end: &'a FrameBound,
+}
+
 /// PG `cost_windowagg` (src/backend/optimizer/path/costsize.c).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cost_windowagg(
     st: &PlannerState,
-    lp: &crate::logical::LogicalPlan,
-    window_funcs: &[BoundExpr],
-    partition_by: &[BoundExpr],
-    order_by: &[SortKeySpec],
-    units: FrameUnits,
-    end: &FrameBound,
+    spec: &WindowCostSpec<'_>,
     input_disabled_nodes: u32,
     input_cost: Cost,
     input_tuples: f64,
 ) -> Result<UpperCost> {
+    let WindowCostSpec { lp, funcs: window_funcs, partition_by, order_by, units, end } = *spec;
     let mut startup_cost = input_cost.startup;
     let mut total_cost = input_cost.total;
     for f in window_funcs {

@@ -79,7 +79,11 @@ fn template_costs_follow_leaf_rows_and_full_parallel_append_uses_max_child() -> 
         .into_iter()
         .map(|(rows, total)| std::rc::Rc::new(Path::new(&st, Cost { startup: 0.0, total }, rows, 13.0, move |_| Ok(mk_leaf(rows, total)))))
         .collect();
-    let pw_cost = estimate_full_parallel_append(&st, &parts, 1200.0, 400.0, 3, 2.0, 29.0, 2);
+    let pw_cost = estimate_full_parallel_append(
+        &st,
+        &parts,
+        ParallelAppendEstimate { groups: 1200.0, output_rows: 400.0, keys: 3, work: 2.0, width: 29.0, workers: 2 },
+    );
     assert!(pw_cost.total < 900.0, "expected parallel append cost below serial sum, got {pw_cost:?}");
     Ok(())
 }

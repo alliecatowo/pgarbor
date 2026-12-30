@@ -348,6 +348,38 @@ pub(crate) fn calc_non_nestloop_required_outer(outer_path: &Path, inner_path: &P
     outer_path.required_outer.or(inner_path.required_outer)
 }
 
+/// Optional inputs to [`PlannerInfo::create_append_path`].
+#[derive(Default)]
+pub(crate) struct AppendPathSpec {
+    pub subpaths: Vec<Rc<Path>>,
+    pub partial_subpaths: Vec<Rc<Path>>,
+    pub pathkeys: Vec<PathKey>,
+    pub required_outer: Relids,
+    pub parallel_workers: u32,
+    pub parallel_aware: bool,
+    pub rows: Option<f64>,
+}
+
+/// Shared join metadata for `create_{nestloop,mergejoin,hashjoin}_path`.
+pub(crate) struct JoinBuildCtx<'a, 'b> {
+    pub joinrel: RelId,
+    pub jointype: JoinType,
+    pub workspace: &'a JoinCostWorkspace,
+    pub extra: &'a JoinPathExtraData<'b>,
+    pub outer: &'a Rc<Path>,
+    pub inner: &'a Rc<Path>,
+    pub required_outer: Relids,
+}
+
+/// Key and clause inputs for [`PlannerInfo::create_mergejoin_path`].
+pub(crate) struct MergeJoinKeys {
+    pub outersortkeys: Vec<PathKey>,
+    pub outer_presorted_keys: usize,
+    pub innersortkeys: Vec<PathKey>,
+    pub pathkeys: Vec<PathKey>,
+    pub mergeclauses: Vec<usize>,
+}
+
 impl PlannerInfo {
     /// A path of `rel` with the costs and rows of nothing, to be filled in.
     pub(crate) fn blank_path(&self, rel: RelId, node: PathNode) -> Path {
@@ -376,18 +408,8 @@ impl PlannerInfo {
     }
 
     /// PG `create_append_path`. Without `rows`, those that the inputs give.
-    pub(crate) fn create_append_path(
-        &mut self,
-        st: &PlannerState,
-        rel: RelId,
-        mut subpaths: Vec<Rc<Path>>,
-        mut partial_subpaths: Vec<Rc<Path>>,
-        pathkeys: Vec<PathKey>,
-        required_outer: Relids,
-        parallel_workers: u32,
-        parallel_aware: bool,
-        rows: Option<f64>,
-    ) -> Path {
+    pub(crate) fn create_append_path(&mut self, st: &PlannerState, rel: RelId, spec: AppendPathSpec) -> Path {
+        let AppendPathSpec { mut subpaths, mut partial_subpaths, pathkeys, required_outer, parallel_workers, parallel_aware, rows } = spec;
         if parallel_aware {
             // The dearest ones first, so that the workers do not wait for one of them at the end.
             subpaths.sort_by(|a, b| compare_path_costs(b, a, CostSelector::Total));
@@ -599,18 +621,8 @@ impl PlannerInfo {
     }
 
     /// PG `create_nestloop_path`.
-    pub(crate) fn create_nestloop_path(
-        &mut self,
-        st: &PlannerState,
-        joinrel: RelId,
-        jointype: JoinType,
-        workspace: &JoinCostWorkspace,
-        extra: &JoinPathExtraData,
-        outer: &Rc<Path>,
-        inner: &Rc<Path>,
-        pathkeys: Vec<PathKey>,
-        required_outer: Relids,
-    ) -> Result<Path> {
+    pub(crate) fn create_nestloop_path(&mut self, st: &PlannerState, ctx: JoinBuildCtx<'_, '_>, pathkeys: Vec<PathKey>) -> Result<Path> {
+        let JoinBuildCtx { joinrel, jointype, workspace, extra, outer, inner, required_outer } = ctx;
         let mut restrict_clauses = extra.restrictlist.to_vec();
         if inner.required_outer.meets(outer.relids) {
             // PG 18.7 `create_nestloop_path` (`pathnode.c:2706`) / `get_param_path_clause_serials`
@@ -618,7 +630,8 @@ impl PlannerInfo {
             let enforced = self.param_path_clause_serials(inner);
             restrict_clauses.retain(|c| !enforced.contains(&self.p.clauses[*c].serial));
         }
-        let (joinrestrictinfo, rows) = self.get_joinrel_parampathinfo(st, joinrel, outer, inner, extra.sjinfo, required_outer, restrict_clauses)?;
+        let info = super::relnode::JoinParamInfo { joinrel, outer_path: outer, inner_path: inner, sjinfo: extra.sjinfo, required_outer, restrict_clauses };
+        let (joinrestrictinfo, rows) = self.get_joinrel_parampathinfo(st, info)?;
         let node = PathNode::NestLoop(JoinPath { jointype, inner_unique: extra.inner_unique, outer: Rc::clone(outer), inner: Rc::clone(inner), joinrestrictinfo });
         let mut path = self.join_path(joinrel, node, required_outer, pathkeys);
         path.rows = rows;
@@ -628,20 +641,11 @@ impl PlannerInfo {
     }
 
     /// PG `create_mergejoin_path`.
-    pub(crate) fn create_mergejoin_path(
-        &mut self,
-        st: &PlannerState,
-        joinrel: RelId,
-        jointype: JoinType,
-        workspace: &JoinCostWorkspace,
-        extra: &JoinPathExtraData,
-        (outer, outersortkeys, outer_presorted_keys): (&Rc<Path>, Vec<PathKey>, usize),
-        (inner, innersortkeys): (&Rc<Path>, Vec<PathKey>),
-        pathkeys: Vec<PathKey>,
-        required_outer: Relids,
-        mergeclauses: Vec<usize>,
-    ) -> Result<Path> {
-        let (joinrestrictinfo, rows) = self.get_joinrel_parampathinfo(st, joinrel, outer, inner, extra.sjinfo, required_outer, extra.restrictlist.to_vec())?;
+    pub(crate) fn create_mergejoin_path(&mut self, st: &PlannerState, ctx: JoinBuildCtx<'_, '_>, keys: MergeJoinKeys) -> Result<Path> {
+        let JoinBuildCtx { joinrel, jointype, workspace, extra, outer, inner, required_outer } = ctx;
+        let MergeJoinKeys { outersortkeys, outer_presorted_keys, innersortkeys, pathkeys, mergeclauses } = keys;
+        let info = super::relnode::JoinParamInfo { joinrel, outer_path: outer, inner_path: inner, sjinfo: extra.sjinfo, required_outer, restrict_clauses: extra.restrictlist.to_vec() };
+        let (joinrestrictinfo, rows) = self.get_joinrel_parampathinfo(st, info)?;
         let join = JoinPath { jointype, inner_unique: extra.inner_unique, outer: Rc::clone(outer), inner: Rc::clone(inner), joinrestrictinfo };
         let node = PathNode::MergeJoin(MergePath { join, mergeclauses, outersortkeys, innersortkeys, outer_presorted_keys, skip_mark_restore: false, materialize_inner: false });
         let mut path = self.join_path(joinrel, node, required_outer, pathkeys);
@@ -702,20 +706,10 @@ impl PlannerInfo {
     }
 
     /// PG `create_hashjoin_path`.
-    pub(crate) fn create_hashjoin_path(
-        &mut self,
-        st: &PlannerState,
-        joinrel: RelId,
-        jointype: JoinType,
-        workspace: &JoinCostWorkspace,
-        extra: &JoinPathExtraData,
-        outer: &Rc<Path>,
-        inner: &Rc<Path>,
-        parallel_hash: bool,
-        required_outer: Relids,
-        hashclauses: Vec<usize>,
-    ) -> Result<Path> {
-        let (joinrestrictinfo, rows) = self.get_joinrel_parampathinfo(st, joinrel, outer, inner, extra.sjinfo, required_outer, extra.restrictlist.to_vec())?;
+    pub(crate) fn create_hashjoin_path(&mut self, st: &PlannerState, ctx: JoinBuildCtx<'_, '_>, parallel_hash: bool, hashclauses: Vec<usize>) -> Result<Path> {
+        let JoinBuildCtx { joinrel, jointype, workspace, extra, outer, inner, required_outer } = ctx;
+        let info = super::relnode::JoinParamInfo { joinrel, outer_path: outer, inner_path: inner, sjinfo: extra.sjinfo, required_outer, restrict_clauses: extra.restrictlist.to_vec() };
+        let (joinrestrictinfo, rows) = self.get_joinrel_parampathinfo(st, info)?;
         let join = JoinPath { jointype, inner_unique: extra.inner_unique, outer: Rc::clone(outer), inner: Rc::clone(inner), joinrestrictinfo };
         let node = PathNode::HashJoin(HashPath { join, hashclauses });
         let mut path = self.join_path(joinrel, node, required_outer, Vec::new());

@@ -16,7 +16,7 @@ use super::fk_check::{
 };
 use super::{as_owner, col_type, col_types, missing_col, set_col};
 use crate::dml_delete::apply_delete;
-use crate::dml_inherit::update_or_move;
+use crate::dml_inherit::{update_or_move, MemberUpdateCols};
 use crate::error::row_lock_not_available;
 use crate::eval::eval;
 use crate::fk_probe::Probe;
@@ -364,7 +364,6 @@ pub(super) fn change_referencing(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
 fn change_referencing_rows(
     ex: &mut Executor,
     declared: &TableDesc,
@@ -403,12 +402,12 @@ fn change_referencing_rows(
         return Err(e.with_context_line(referencing_action_sql(ex, declared, fk_td, fk, action, &set_cols, new_key.is_some())?));
     }
     let mode = if new_key.is_some() { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
+    let act = RefAction { fk, action, probe: &probe, new_fk_vals: new_fk_vals.as_deref(), set_cols: &set_cols, mode };
     for rowid in find_referencing(ex, fk_td, fk, &probe, usize::MAX, LockMode::RowExclusive)? {
-        let new_vals = new_fk_vals.as_deref();
-        if let Err(e) = change_referencing_row(ex, declared, fk_td, fk, action, rowid, mode, &probe, new_vals, &set_cols) {
+        if let Err(e) = change_referencing_row(ex, declared, fk_td, &act, rowid) {
             // PG runs these actions as SPI statements, so an error of the referencing row's constraints
             // or triggers is reported with the statement as its CONTEXT (`ri_triggers.c`).
-            let sql = referencing_action_sql(ex, declared, fk_td, fk, action, &set_cols, new_vals.is_some())?;
+            let sql = referencing_action_sql(ex, declared, fk_td, fk, action, &set_cols, act.new_fk_vals.is_some())?;
             return Err(e.with_context_line(sql));
         }
     }
@@ -445,20 +444,24 @@ fn unassignable_key(
     Ok(None)
 }
 
+struct RefAction<'a> {
+    fk: &'a FkDesc,
+    action: FkAction,
+    probe: &'a Probe,
+    new_fk_vals: Option<&'a [Datum]>,
+    set_cols: &'a [i16],
+    mode: LockMode,
+}
+
 /// Apply the action to one referencing row, unless it stopped referencing the old key.
-#[allow(clippy::too_many_arguments)]
 fn change_referencing_row(
     ex: &mut Executor,
     declared: &TableDesc,
     fk_td: &TableDesc,
-    fk: &FkDesc,
-    action: FkAction,
+    act: &RefAction<'_>,
     rowid: u64,
-    mode: LockMode,
-    probe: &Probe,
-    new_fk_vals: Option<&[Datum]>,
-    set_cols: &[i16],
 ) -> Result<()> {
+    let RefAction { fk, action, probe, new_fk_vals, set_cols, mode } = *act;
     // Only the table's own BEFORE triggers, fired for an earlier row, can have written this one.
     // PostgreSQL notices while fetching the row for them and says "updated" for a DELETE as well.
     rowstore::check_not_self_modified(ex, fk_td.oid, rowid, "updated")?;
@@ -493,7 +496,8 @@ fn change_referencing_row(
             return Err(PgError::internal("unexpected referential action in cascade"));
         }
     };
-    if let Some((moved_to, stored)) = update_or_move(ex, declared, fk_td, rowid, &img, row, changed, changed)? {
+    let cols = MemberUpdateCols { modified: changed, computed: changed };
+    if let Some((moved_to, stored)) = update_or_move(ex, declared, fk_td, rowid, &img, row, cols)? {
         let old = crate::partition::convert_row(fk_td, declared, &img);
         let new = crate::partition::convert_row(moved_to.as_deref().unwrap_or(fk_td), declared, &stored);
         crate::triggers::record_change(ex.cx, declared, TriggerEvent::Update, Some(&old), Some(&new));

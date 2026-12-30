@@ -1,6 +1,6 @@
 //! Objects of the `tsm_system_rows` extension (`tsm_system_rows--1.0.sql`).
 
-use super::super::contrib::{f, Script};
+use super::super::contrib::{f, Script, FnAttrs};
 
 pub(crate) static SCRIPTS: &[Script] = &[Script {
     versions: (0, 0),
@@ -9,13 +9,7 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
         "system_rows",
         &[("internal", "", b'i')],
         "tsm_handler",
-        false,
-        "tsm_system_rows_handler",
-        false,
-        b'v',
-        true,
-        b'u',
-    )],
+        "tsm_system_rows_handler", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b'u' })],
     aggregates: &[],
     operators: &[],
     casts: &[],

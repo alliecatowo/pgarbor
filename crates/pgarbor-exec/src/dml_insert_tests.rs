@@ -9,7 +9,7 @@ use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::TypeId;
 
-use super::encode::{assemble_rows_with_seqs, build_slot_sources, try_encode_plain_vals, BulkDefault};
+use super::encode::{assemble_rows_with_seqs, build_slot_sources, try_encode_plain_vals, BulkDefault, BulkSources};
 use super::*;
 use crate::context::{ExecContext, NoGuc, NoServices, SessionEnv};
 use crate::memtxn::MemTxn;
@@ -128,8 +128,9 @@ fn plain_vals_encoder_matches_encode_row_and_tuple_len() {
     let mut hdr = Vec::new();
     RowHeader::new(7, 1, 1).encode_with(1, &[], &mut hdr);
     with_executor(|ex| {
+        let bulk = BulkSources { sources: &sources, defaults: &defaults, seq_batches: &seq_batches };
         let (sizes, offsets, vals) =
-            try_encode_plain_vals(ex, &td, &sources, &defaults, &seq_batches, &inputs, &hdr, 1)
+            try_encode_plain_vals(ex, &td, &bulk, &inputs, &hdr, 1)
                 .unwrap()
                 .expect("plain vals should apply");
         let assembled = assemble_rows_with_seqs(&td, &[1], &defaults, &seq_batches, inputs).unwrap();
@@ -249,8 +250,9 @@ fn int4_text_vals_encoder_matches_encode_row_and_tuple_len() {
     let mut hdr = Vec::new();
     RowHeader::new(9, 1, 1).encode_with(1, &[], &mut hdr);
     with_executor(|ex| {
+        let bulk = BulkSources { sources: &sources, defaults: &[], seq_batches: &[] };
         let (sizes, offsets, vals) =
-            try_encode_plain_vals(ex, &td, &sources, &[], &[], &inputs, &hdr, 2)
+            try_encode_plain_vals(ex, &td, &bulk, &inputs, &hdr, 2)
                 .unwrap()
                 .expect("int4+text fast encoder should apply");
         for (i, row) in inputs.iter().enumerate() {

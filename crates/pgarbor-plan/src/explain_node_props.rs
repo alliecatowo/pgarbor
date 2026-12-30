@@ -10,7 +10,7 @@ use super::expr::{
     sort_key_text, under_grouping_sets, under_setop_append, window_text, Given, Known, Scope, WindowText,
 };
 use super::labels::table_function_name;
-use super::node_props_output::push_verbose_output_prop;
+use super::node_props_output::{push_verbose_output_prop, VerboseOutputCtx};
 use super::output::{indexed_expression, outer_join_filter_scope};
 use super::props::{
     agg_key_props, all_of, exprs_contain_grouping, is_constant, is_of_this_level, multi_relation, prop_list,
@@ -45,7 +45,7 @@ pub(super) fn node_props(
     let sc_keys = Scope { below: &input.under, reads: input.reads, ..sc_up };
     let mut props: Vec<Prop> = Vec::new();
     if verbose {
-        push_verbose_output_prop(st, node, pend, level, sc_up, sc_keys, windows, &mut props)?;
+        push_verbose_output_prop(st, node, pend, &VerboseOutputCtx { level, sc_up, sc_keys, windows }, &mut props)?;
     }
     let pend_all = &pend.filters;
     let (pend_const, pend_var): (Vec<_>, Vec<_>) = pend_all.iter().cloned().partition(|(e, _)| match &node.kind {
@@ -102,7 +102,7 @@ fn push_node_kind_props(
 ) -> Result<()> {
     let NodePropCtx {
         level,
-        below,
+        below: _,
         input,
         windows,
         sc_scan,
@@ -140,7 +140,7 @@ fn push_node_kind_props(
             }
             push_filter(st, props, "Filter", s.filter.as_ref(), pend_all, sc_scan)?;
         }
-        NodeKind::IndexScan(s) => push_index_scan_props(st, node, s, pend, level, below, sc_scan, pend_all, props)?,
+        NodeKind::IndexScan(s) => push_index_scan_props(st, node, s, pend, ctx, props)?,
         NodeKind::BitmapHeapScan(s) => {
             if !s.recheck.is_empty() {
                 let text = render_one(st, &BoundExpr::and_all(s.recheck.clone()), sc_scan)?;
@@ -301,12 +301,10 @@ fn push_index_scan_props(
     node: &PlanNode,
     s: &IndexScan,
     pend: &Pending,
-    level: u32,
-    below: &[Known],
-    sc_scan: Scope<'_>,
-    pend_all: &[(BoundExpr, u32)],
+    ctx: &NodePropCtx<'_>,
     props: &mut Vec<Prop>,
 ) -> Result<()> {
+    let NodePropCtx { level, below, sc_scan, pend_all, .. } = *ctx;
     // An Index Only Scan reads an indexed expression from the index, which PG shows as a column of the index
     // that is not a `Var`: in parentheses.
     let mut read = below.to_vec();

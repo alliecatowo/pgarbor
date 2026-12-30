@@ -4,7 +4,7 @@
 //! Exposes the core PG 18.7 page inspection functions with exact signatures, OUT column names,
 //! types, volatility, strictness, parallel safety, and superuser-only grants.
 
-use super::super::contrib::{f, Script};
+use super::super::contrib::{f, Script, FnAttrs};
 
 const PAGE_HEADER_ARGS: &[(&str, &str, u8)] = &[
     ("bytea", "page", b'i'),
@@ -121,27 +121,21 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
     versions: (0, 0),
     types: &[],
     functions: &[
-        f("get_raw_page", &[("text", "", b'i'), ("int8", "", b'i')], "bytea", false, "get_raw_page_1_9", false, b'v', true, b'r'),
+        f("get_raw_page", &[("text", "", b'i'), ("int8", "", b'i')], "bytea", "get_raw_page_1_9", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b'r' }),
         f(
             "get_raw_page",
             &[("text", "", b'i'), ("text", "", b'i'), ("int8", "", b'i')],
             "bytea",
-            false,
-            "get_raw_page_fork_1_9",
-            false,
-            b'v',
-            true,
-            b'r',
-        ),
-        f("page_header", PAGE_HEADER_ARGS, "record", false, "page_header", false, b'v', true, b's'),
-        f("heap_page_items", HEAP_PAGE_ITEMS_ARGS, "record", true, "heap_page_items", false, b'v', true, b's'),
-        f("bt_metap", BT_METAP_ARGS, "record", false, "bt_metap", false, b'v', true, b'r'),
-        f("bt_page_stats", BT_PAGE_STATS_ARGS, "record", false, "bt_page_stats_1_9", false, b'v', true, b'r'),
-        f("bt_page_items", BT_PAGE_ITEMS_ARGS, "record", true, "bt_page_items_1_9", false, b'v', true, b'r'),
-        f("fsm_page_contents", &[("bytea", "page", b'i')], "text", false, "fsm_page_contents", false, b'v', true, b's'),
-        f("brin_metapage_info", BRIN_METAPAGE_INFO_ARGS, "record", false, "brin_metapage_info", false, b'v', true, b's'),
-        f("hash_metapage_info", HASH_METAPAGE_INFO_ARGS, "record", false, "hash_metapage_info", false, b'v', true, b's'),
-        f("gist_page_opaque_info", GIST_PAGE_OPAQUE_INFO_ARGS, "record", false, "gist_page_opaque_info", false, b'v', true, b's'),
+            "get_raw_page_fork_1_9", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b'r' }),
+        f("page_header", PAGE_HEADER_ARGS, "record", "page_header", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b's' }),
+        f("heap_page_items", HEAP_PAGE_ITEMS_ARGS, "record", "heap_page_items", FnAttrs { retset: true, internal: false, volatility: b'v', strict: true, parallel: b's' }),
+        f("bt_metap", BT_METAP_ARGS, "record", "bt_metap", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b'r' }),
+        f("bt_page_stats", BT_PAGE_STATS_ARGS, "record", "bt_page_stats_1_9", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b'r' }),
+        f("bt_page_items", BT_PAGE_ITEMS_ARGS, "record", "bt_page_items_1_9", FnAttrs { retset: true, internal: false, volatility: b'v', strict: true, parallel: b'r' }),
+        f("fsm_page_contents", &[("bytea", "page", b'i')], "text", "fsm_page_contents", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b's' }),
+        f("brin_metapage_info", BRIN_METAPAGE_INFO_ARGS, "record", "brin_metapage_info", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b's' }),
+        f("hash_metapage_info", HASH_METAPAGE_INFO_ARGS, "record", "hash_metapage_info", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b's' }),
+        f("gist_page_opaque_info", GIST_PAGE_OPAQUE_INFO_ARGS, "record", "gist_page_opaque_info", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b's' }),
     ],
     aggregates: &[],
     operators: &[],

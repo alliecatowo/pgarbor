@@ -122,7 +122,16 @@ impl<'a> CatalogTxn<'a> {
                 naming::choose_index_name(snap, rel.namespace, &rel.name, &cols, false, false, &[])?
             }
         };
-        let oid = self.write_index(&rel, spec, name, keys, n_key, None, false, true, options, tablespace)?;
+        let oid = self.write_index(&rel, spec, IndexWrite {
+            name,
+            keys,
+            n_key,
+            constraint: None,
+            primary: false,
+            immediate: true,
+            options,
+            tablespace,
+        })?;
         self.record_created(ObjectAddress::relation(oid));
         if rel.kind == RelKind::PartitionedTable && spec.only {
             self.leave_index_unpropagated(oid)?;
@@ -322,7 +331,16 @@ impl<'a> CatalogTxn<'a> {
         if env.snapshot().class_in_namespace(rel.namespace, &name).is_some() {
             return Err(errors::relation_already_exists(&name));
         }
-        self.write_index(&rel, spec, name, keys, n_key, constraint, primary, immediate, options, tablespace)
+        self.write_index(&rel, spec, IndexWrite {
+            name,
+            keys,
+            n_key,
+            constraint,
+            primary,
+            immediate,
+            options,
+            tablespace,
+        })
     }
 
     /// ALTER INDEX `index` RENAME TO `new_name` (module docs).
@@ -474,20 +492,8 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Writes the `Index` object (`pg_class` relkind 'i' + `pg_index`) and returns its OID.
-    #[allow(clippy::too_many_arguments)]
-    fn write_index(
-        &mut self,
-        rel: &Relation,
-        spec: &IndexSpec,
-        name: String,
-        keys: Vec<IndexKey>,
-        n_key: u16,
-        constraint: Option<Oid>,
-        primary: bool,
-        immediate: bool,
-        options: Vec<String>,
-        tablespace: Oid,
-    ) -> Result<Oid> {
+    fn write_index(&mut self, rel: &Relation, spec: &IndexSpec, write: IndexWrite) -> Result<Oid> {
+        let IndexWrite { name, keys, n_key, constraint, primary, immediate, options, tablespace } = write;
         let env = self.env()?;
         for (k, attno) in keys.iter().take(usize::from(n_key)).zip(1..) {
             index_am::check_support_procs(&env, k.opclass, spec.method, attno, &name)?;
@@ -542,6 +548,17 @@ impl<'a> CatalogTxn<'a> {
         self.put(CatalogObject::Index(index))?;
         Ok(oid)
     }
+}
+
+struct IndexWrite {
+    name: String,
+    keys: Vec<IndexKey>,
+    n_key: u16,
+    constraint: Option<Oid>,
+    primary: bool,
+    immediate: bool,
+    options: Vec<String>,
+    tablespace: Oid,
 }
 
 #[path = "index_keys.rs"]

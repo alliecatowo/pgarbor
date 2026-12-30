@@ -197,14 +197,16 @@ impl<'a> CatalogTxn<'a> {
             };
             let seq = self.create_column_sequence_as(
                 seq_oid,
-                ns,
-                &p.name,
-                spec.owner,
-                spec.persistence,
-                p.type_oid,
-                &p.options,
-                (table_oid, attnum),
-                p.identity.is_some(),
+                &crate::ddl::sequence::ColumnSequenceSpec {
+                    namespace: ns,
+                    name: &p.name,
+                    owner: spec.owner,
+                    persistence: spec.persistence,
+                    type_oid: p.type_oid,
+                    options: &p.options,
+                    owned_by: (table_oid, attnum),
+                    identity: p.identity.is_some(),
+                },
             )?;
             sequences.push(seq);
             let idx = p.idx;

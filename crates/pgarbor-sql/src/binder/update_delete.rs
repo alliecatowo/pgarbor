@@ -146,7 +146,14 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
         match &a.target {
             AssignmentTarget::ColumnName(name) if is_indirected_target(b, name, target) => {
                 let at = subscripted.len();
-                super::subscript_assign::bind(b, name, &a.value, target, target_rt, &mut seen, &mut subscripted, &mut out)?;
+                let mut st = super::subscript_assign::AssignState {
+                    target,
+                    target_rt,
+                    seen: &mut seen,
+                    subscripted: &mut subscripted,
+                    out: &mut out,
+                };
+                super::subscript_assign::bind(b, name, &a.value, &mut st)?;
                 if let Some(&(attnum, _)) = subscripted.get(at) {
                     mark_update(b, target_rt, attnum)?;
                 }
@@ -167,7 +174,14 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
                 if names.iter().any(|n| is_indirected_target(b, n, target) || matches!(super::insert_target::written_entry(n), Ok(Some(_)))) =>
             {
                 let (before, at) = (out.len(), seen.len());
-                super::subscript_assign::bind_tuple(b, names, a, target, target_rt, &mut seen, &mut subscripted, &mut out)?;
+                let mut st = super::subscript_assign::AssignState {
+                    target,
+                    target_rt,
+                    seen: &mut seen,
+                    subscripted: &mut subscripted,
+                    out: &mut out,
+                };
+                super::subscript_assign::bind_tuple(b, names, a, &mut st)?;
                 let mut assigned: Vec<i16> = seen.get(at..).unwrap_or_default().to_vec();
                 assigned.extend(out.iter().skip(before).flat_map(|a| a.targets.iter().map(|t| t.attnum)));
                 for attnum in assigned {
