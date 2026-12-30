@@ -277,7 +277,8 @@ pub fn queue_row_events(
     let start = ex.cx.stmt.after.len();
     queue_rechecks(ex, td, rowid, rechecks);
     let slots = ex.rt.versions.changed_slots(td.oid, old.is_some(), new.is_some());
-    crate::triggers::queue_after_row(ex.cx, td, old, new, updated, slots)?;
+    let headers = ex.rt.versions.changed_headers(td.oid, old.is_some(), new.is_some());
+    crate::triggers::queue_after_row(ex.cx, td, old, new, updated, slots, headers)?;
     fk::queue_events(ex, td, rowid, old, new)?;
     let snap = ex.cx.se.env.snapshot();
     // Only sort this row's events, leaving earlier rows and statements ordered.

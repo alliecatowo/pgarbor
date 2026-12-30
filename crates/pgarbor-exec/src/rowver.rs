@@ -12,6 +12,7 @@ pub const XMIN: i16 = -2;
 pub const CMIN: i16 = -3;
 pub const XMAX: i16 = -4;
 pub const CMAX: i16 = -5;
+pub const TABLEOID: i16 = -6;
 
 /// What one plan's execution remembers about row versions.
 #[derive(Debug, Default)]
@@ -34,6 +35,12 @@ impl StatementVersions {
     pub(crate) fn changed_slots(&self, relid: Oid, old: bool, new: bool) -> [Option<u64>; 2] {
         let slot = |version: &Option<(Oid, RowHeader)>| version.filter(|(table, _)| *table == relid).map(|(_, v)| v.slot);
         [slot(&self.old).filter(|_| old), slot(&self.new).filter(|_| new)]
+    }
+
+    /// The headers of the versions of a row of `relid` that the change just made ended (`old`) and wrote.
+    pub(crate) fn changed_headers(&self, relid: Oid, old: bool, new: bool) -> [Option<RowHeader>; 2] {
+        let header = |version: &Option<(Oid, RowHeader)>| version.filter(|(table, _)| *table == relid).map(|(_, v)| v);
+        [header(&self.old).filter(|_| old), header(&self.new).filter(|_| new)]
     }
 
     pub(crate) fn locked(&mut self, relid: Oid, rowid: u64, version: RowHeader) {
@@ -91,26 +98,7 @@ impl Executor<'_, '_, '_> {
 
     /// Append the system columns `attrs` of a stored row version to `row`.
     pub(crate) fn push_system_columns(&self, row: &mut Row, relid: Oid, version: &RowHeader, attrs: &[i16]) -> Result<()> {
-        if attrs.is_empty() {
-            return Ok(());
-        }
-        // Only these depend on what running transactions did to the row.
-        let (xmax, cid) = match attrs.iter().any(|a| matches!(*a, CMIN | XMAX | CMAX)) {
-            true => self.cx.txn.version_state(relid, version),
-            false => (0, 0),
-        };
-        for attr in attrs {
-            row.push(match *attr {
-                CTID => tid::from_rowid(version.slot)?,
-                XMIN => xid(version.xmin),
-                XMAX => xid(xmax),
-                CMIN | CMAX => Datum::Oid(cid),
-                // Filled in by `toast::add_stored_forms`, which reads the whole row.
-                crate::toast::STORED_FORMS => Datum::Null,
-                _ => Datum::Oid(relid),
-            });
-        }
-        Ok(())
+        push_sys_cols_from_header(&*self.cx.txn, row, relid, version, attrs)
     }
 
     /// Bring the system columns in `slots` (input slot, `attnum`) of a row up to date with the version
@@ -145,6 +133,36 @@ impl Executor<'_, '_, '_> {
             }
         }
     }
+}
+
+/// Append the system columns `attrs` of a stored row version to `row` using `txn` for live state.
+pub(crate) fn push_sys_cols_from_header(
+    txn: &dyn ExecTxn,
+    row: &mut Row,
+    relid: Oid,
+    version: &RowHeader,
+    attrs: &[i16],
+) -> Result<()> {
+    if attrs.is_empty() {
+        return Ok(());
+    }
+    // Only these depend on what running transactions did to the row.
+    let (xmax, cid) = match attrs.iter().any(|a| matches!(*a, CMIN | XMAX | CMAX)) {
+        true => txn.version_state(relid, version),
+        false => (0, 0),
+    };
+    for attr in attrs {
+        row.push(match *attr {
+            CTID => tid::from_rowid(version.slot)?,
+            XMIN => xid(version.xmin),
+            XMAX => xid(xmax),
+            CMIN | CMAX => Datum::Oid(cid),
+            // Filled in by `toast::add_stored_forms`, which reads the whole row.
+            crate::toast::STORED_FORMS => Datum::Null,
+            _ => Datum::Oid(relid),
+        });
+    }
+    Ok(())
 }
 
 /// The `xid` value of a 64-bit transaction id: its low half, as PG shows it.
