@@ -132,8 +132,9 @@ pub fn run_meta(
     } else {
         arg
     };
-    // The `S` modifier (system objects too) follows the kind letters: `\dtS`, `\dS`.
-    let system = command.len() >= 2 && command.len() <= 4 && command.starts_with('d') && command.ends_with('S');
+    // The `S` modifier (system objects too) follows the kind letters: `\dtS`, `\dS`, `\zS`.
+    let system = (command.len() >= 2 && command.len() <= 4 && command.starts_with('d') && command.ends_with('S'))
+        || command == "zS";
     let command = if system { command[..command.len() - 1].to_owned() } else { command };
     if matches!(command.as_str(), "if" | "elif" | "else" | "endif") {
         conditional(ctx, settings, &command, &interpolate(arg, &settings.variables));
@@ -277,7 +278,7 @@ pub fn run_meta(
         "branch" => run_branch_meta(ctx, session, settings, arg),
         "l" | "dn" | "dt" | "di" | "dv" | "ds" | "d" => {
             use crate::cmd::shell_describe::{describe_relation, run_listing, Listing};
-            if command == "d" && !arg.is_empty() {
+            if command == "d" && !arg.is_empty() && !(system && arg.contains(['*', '?', '['])) {
                 describe_relation(ctx, session, arg, plus)?;
                 return Ok(MetaOutcome::Continue);
             }

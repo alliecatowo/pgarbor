@@ -35,7 +35,7 @@ mod alter;
 mod obj;
 
 use crate::diag;
-use crate::extra_stmt::{ExtraStatement, RoutineKind, RoutineSetting};
+use crate::extra_stmt::{ExtraStatement, RoutineKind};
 use crate::nesting;
 use crate::source::SourceMap;
 use crate::syntax_error::location_from_message;

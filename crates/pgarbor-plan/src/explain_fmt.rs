@@ -67,7 +67,7 @@
 use pgarbor_common::iocounts::IoCounts;
 use pgarbor_common::memcount::MemoryUse;
 use pgarbor_common::Result;
-use pgarbor_sql::ir::{ExplainFormat, ExplainOptions, ExplainSerialize};
+use pgarbor_sql::ir::{ExplainFormat, ExplainOptions};
 
 use crate::context::PlanOptions;
 use crate::plan::{CteBodyPlan, Estimate, Plan, PlanNode, Prop, PropValue};

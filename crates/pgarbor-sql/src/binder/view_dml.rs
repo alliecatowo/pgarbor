@@ -503,7 +503,7 @@ fn subst(e: BoundExpr, from_rt: u32, inner: Option<&[Option<BoundExpr>]>) -> Res
                         }
                         super::scope::shift_levels(r, depth)?
                     }
-                    None => return Err(PgError::unimplemented("SQL-25", "this column of a nested view in a DML statement")),
+                    None => return Err(nested_view_col_err()),
                 }
             }
         };
@@ -843,40 +843,43 @@ fn arbitration(ins: &BoundInsert) -> Option<Arbitration> {
     }
 }
 
-/// Spell out every whole-row reference to range entry `rt`, a row of the view, as a row of the view's
-/// columns (PG `ReplaceVarFromTargetList`), for [`substitute_view_columns`] to map one by one.
+fn nested_view_col_err() -> PgError { PgError::unimplemented("SQL-25", "this column of a nested view in a DML statement") }
+
+/// Expand whole-row refs to `rt` into a `Row` of the view's columns for [`substitute_view_columns`].
 fn expand_whole_rows(info: &ViewInfo, cols: &[pgarbor_catalog::model::Column], expr: &mut BoundExpr, rt: u32) -> Result<()> {
     super::rule_walk::walk_expr(expr, 0, &mut |e: &mut BoundExpr, depth: u32| -> Result<bool> {
         if !matches!(&e.kind, ExprKind::Column(c) if c.levels_up == depth && c.rt_index == rt && c.attnum == 0) {
             return Ok(false);
         }
-        let args = info.col_exprs.iter().enumerate().map(|(i, col)| match col {
-            Some(c) => BoundExpr::column(depth, rt, (i + 1) as i16, c.ty),
-            None => BoundExpr::null(cols.get(i).map_or(pgarbor_types::TypeId::TEXT, |c| c.type_id)),
-        }).collect();
-        let names = cols.iter().map(|c| c.name.clone()).collect();
+        let mut args = Vec::with_capacity(info.col_exprs.len());
+        let mut names = Vec::with_capacity(cols.len());
+        for (i, (col_expr, col)) in info.col_exprs.iter().zip(cols).enumerate() {
+            names.push(col.name.clone());
+            match col_expr {
+                Some(c) => args.push(BoundExpr::column(depth, rt, (i + 1) as i16, c.ty)),
+                None if col.dropped => args.push(BoundExpr::null(col.type_id)),
+                None => return Err(nested_view_col_err()),
+            }
+        }
         let row = RowExpr { args, names, explicit_cast: false, join_alias: None, version: None };
         *e = BoundExpr::new(ExprKind::Row(Box::new(row)), e.ty);
-        // The new references are still to be substituted, by the caller's next pass.
         Ok(true)
     })
 }
 
-/// Replace every reference to a view column of range entry `rt`, at any sub-query depth, by the
-/// base-table expression behind that column.
-fn substitute_view_columns(info: &ViewInfo, expr: &mut BoundExpr, rt: u32) -> Result<()> {
+/// Replace refs to view columns of `rt` at any depth with the underlying base-table expressions.
+fn substitute_view_columns(info: &ViewInfo, cols: &[pgarbor_catalog::model::Column], expr: &mut BoundExpr, rt: u32) -> Result<()> {
     super::rule_walk::walk_expr(expr, 0, &mut |e: &mut BoundExpr, depth: u32| -> Result<bool> {
-        let attnum = match &e.kind {
-            ExprKind::Column(c) if c.levels_up == depth && c.rt_index == rt && c.attnum >= 1 => c.attnum,
-            _ => return Ok(false),
-        };
-        let Some(mut column) = (attnum as usize).checked_sub(1).and_then(|i| info.col_exprs.get(i).cloned().flatten()) else {
-            *e = BoundExpr::null(e.ty);
-            return Ok(true);
+        let ExprKind::Column(c) = &e.kind else { return Ok(false) };
+        if c.levels_up != depth || c.rt_index != rt || c.attnum < 1 { return Ok(false); }
+        let idx = (c.attnum as usize).checked_sub(1);
+        let Some(mut column) = idx.and_then(|i| info.col_exprs.get(i).cloned().flatten()) else {
+            if idx.and_then(|i| cols.get(i)).is_some_and(|c| c.dropped) { *e = BoundExpr::null(e.ty); return Ok(true); }
+            return Err(nested_view_col_err());
         };
         super::rule_walk::walk_expr(&mut column, 0, &mut |inner: &mut BoundExpr, sub_depth: u32| -> Result<bool> {
             if let ExprKind::Column(c) = &mut inner.kind && c.levels_up >= sub_depth {
-                if c.levels_up == sub_depth { c.rt_index = rt; }
+                if c.levels_up == sub_depth && c.rt_index == 1 { c.rt_index = rt; }
                 c.levels_up += depth;
             }
             Ok(false)
@@ -902,7 +905,7 @@ fn rewrite_on_conflict(
         let mut attnums: Vec<i16> = Vec::with_capacity(elements.len());
         let mut exprs: Vec<BoundExpr> = Vec::new();
         for element in elements.iter_mut() {
-            substitute_view_columns(info, element, 1)?;
+            substitute_view_columns(info, view_columns, element, 1)?;
             match &element.kind {
                 ExprKind::Column(c) if c.levels_up == 0 && c.attnum >= 1 => {
                     if !attnums.contains(&c.attnum) {
@@ -917,7 +920,7 @@ fn rewrite_on_conflict(
             }
         }
         if let Some(predicate) = predicate.as_mut() {
-            substitute_view_columns(info, predicate, 1)?;
+            substitute_view_columns(info, view_columns, predicate, 1)?;
         }
         attnums.sort_unstable();
         oc.arbiter.indexes = super::on_conflict::match_arbiters(b, base, &attnums, &exprs, predicate.as_ref(), (elements, quals))?;
@@ -926,7 +929,7 @@ fn rewrite_on_conflict(
     let ConflictAction::DoUpdate { assignments, where_ } = &mut oc.action else { return Ok(()) };
     let to_base = |mut e: BoundExpr| -> Result<BoundExpr> {
         expand_whole_rows(info, view_columns, &mut e, excluded_rt)?;
-        substitute_view_columns(info, &mut e, excluded_rt)?;
+        substitute_view_columns(info, view_columns, &mut e, excluded_rt)?;
         Ok(e)
     };
     for a in assignments.iter_mut() {

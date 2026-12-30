@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::env::CatalogEnv;
@@ -381,7 +380,6 @@ mod tests {
     }
 }
 
-#[cfg(test)]
 mod check_heap_option_tests {
     use super::check_heap_option;
 

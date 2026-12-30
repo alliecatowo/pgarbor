@@ -220,7 +220,7 @@ fn take_quoted(s: &str) -> Option<(&str, &str)> {
 
 fn take_token(s: &str) -> (&str, &str) {
     let end = s
-        .find(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '[' | '>'))
+        .find([' ', '\t', '\n', '\r', '[', '>'])
         .unwrap_or(s.len());
     (&s[..end], &s[end..])
 }
@@ -286,7 +286,12 @@ fn format_doctype(out: &mut String, raw: &str) {
         rest = skip_ws(tail);
     }
     let Some(mut s) = rest.strip_prefix('[') else {
-        out.push_str(raw);
+        if rest == ">" {
+            out.push_str(&header);
+            out.push('>');
+        } else {
+            out.push_str(raw);
+        }
         return;
     };
     let mut items: Vec<(&str, bool)> = Vec::new();

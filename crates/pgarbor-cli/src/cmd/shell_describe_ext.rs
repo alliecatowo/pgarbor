@@ -10,7 +10,7 @@ use crate::ctx::{CliError, Ctx};
 fn accepts_system(command: &str) -> bool {
     matches!(
         command,
-        "d" | "dt" | "dv" | "di" | "ds" | "dm" | "dE" | "dn" | "du" | "dg" | "dT" | "dD" | "df" | "dp"
+        "d" | "dt" | "dv" | "di" | "ds" | "dm" | "dE" | "dn" | "du" | "dg" | "dT" | "dD" | "df" | "dp" | "z"
     )
 }
 
@@ -322,8 +322,11 @@ pub(crate) fn format_with_linenumbers(text: &str, is_func: bool) -> String {
     for line in text.lines() {
         if in_header
             && (line.starts_with("AS ")
+                || line == "AS"
                 || line.starts_with("BEGIN ")
-                || line.starts_with("RETURN "))
+                || line == "BEGIN"
+                || line.starts_with("RETURN ")
+                || line == "RETURN")
         {
             in_header = false;
         }
@@ -454,10 +457,18 @@ mod tests {
         assert!(!failed, "\\duS stderr: {err}");
         assert!(out.contains("pg_"), "\\duS: {out}");
 
-        // \dS pg_class describes pg_class cleanly.
+        // \dS pg_class describes pg_class cleanly; \dS pg_c* lists matching system catalogs.
         let (failed, out, err) = run(&mut s, &mut settings, "\\dS pg_class");
         assert!(!failed, "\\dS pg_class stderr: {err}");
         assert!(out.contains("Table \"pg_catalog.pg_class\""), "\\dS pg_class: {out}");
+        let (failed, out, err) = run(&mut s, &mut settings, "\\dS pg_c*");
+        assert!(!failed, "\\dS pg_c* stderr: {err}");
+        assert!(out.contains("pg_class"), "\\dS pg_c*: {out}");
+
+        // \zS lists system relation privileges.
+        let (failed, out, err) = run(&mut s, &mut settings, "\\zS");
+        assert!(!failed, "\\zS stderr: {err}");
+        assert!(out.contains("pg_catalog"), "\\zS: {out}");
 
         // \dT+ and \dTS.
         let (failed, out, err) = run(&mut s, &mut settings, "\\dT+");

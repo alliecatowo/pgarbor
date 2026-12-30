@@ -547,8 +547,6 @@ pub(crate) fn plan_rows(st: &mut PlannerState, lp: &LogicalPlan, fraction: f64) 
     Ok(node)
 }
 
-/// Leaf scans (module docs, `Scan`).
-
 #[cfg(test)]
 #[path = "planner_tests.rs"]
 mod tests;

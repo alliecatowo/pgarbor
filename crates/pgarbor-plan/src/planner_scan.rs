@@ -25,6 +25,7 @@ use crate::scan_cost::Cost;
 use crate::wanted::Equal;
 use crate::{cost, narrow, qual_order, simplify, subplan, window};
 
+/// Leaf scans (module docs, `Scan`).
 pub(super) fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Result<PlanNode> {
     let wanted = st.wanted.take().unwrap_or_default();
     let processed;

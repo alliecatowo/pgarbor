@@ -1,6 +1,9 @@
 //! End-to-end tests for Wave 72 closures (`SQL-01` `ON CONFLICT` opclass parameters,
 //! `SQL-14` mixed `ALTER [FOREIGN] TABLE` with `OPTIONS` and other actions).
 
+#[path = "session_utility_wave73_tests.rs"]
+mod wave73_tests;
+
 use super::{scalar_text, Database, Result, SessionOptions};
 
 #[test]

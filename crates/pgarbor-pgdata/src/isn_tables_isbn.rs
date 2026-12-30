@@ -1,7 +1,5 @@
 //! ISBN hyphenation range table for `isn`, split from `isn_tables.rs`.
 
-#![allow(non_upper_case_globals)]
-
 pub const ISBN_range: &[(&str, &str)] = &[
     ("0-00", "0-19"), ("0-200", "0-699"), ("0-7000", "0-8499"),
     ("0-85000", "0-89999"), ("0-900000", "0-949999"), ("0-9500000", "0-9999999"),

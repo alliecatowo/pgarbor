@@ -3,6 +3,7 @@ use super::*;
 use crate::plan::{AggSplit, AggStrategy, NodeKind, PlanKind, SeqScan, TableRef};
 use pgarbor_catalog::invalidation::PlanDeps;
 use pgarbor_catalog::persist::CatalogVersion;
+use pgarbor_sql::ir::ExplainSerialize;
 
 fn opts(costs: bool) -> ExplainOptions {
     ExplainOptions { costs, ..ExplainOptions::default() }

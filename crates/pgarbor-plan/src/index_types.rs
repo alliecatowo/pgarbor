@@ -6,6 +6,7 @@ use pgarbor_types::TypeId;
 
 use crate::plan::IndexBounds;
 
+/// PG `DEFAULT_EQ_SEL`.
 pub(super) const DEFAULT_EQ_SEL: f64 = 0.005;
 
 /// Comparison of a qual against one key column, normalized to `key OP value`.
