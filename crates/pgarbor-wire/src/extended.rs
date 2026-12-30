@@ -163,6 +163,10 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
                         ctx.skipping_until_sync = false;
                         return Err(WireError::Pg(e));
                     }
+                    if crate::session_loop::exit_on_error(session) {
+                        ctx.skipping_until_sync = false;
+                        return Err(WireError::Pg(e.with_severity(Severity::Fatal)));
+                    }
                     if let Some(m) = &ctx.shared.config.metrics {
                         m.inc_errors();
                     }
@@ -234,8 +238,10 @@ fn report_error(ctx: &mut SessionCtx<'_>, session: &mut Session, err: PgError) -
     if let Some(copy) = &ctx.copy {
         copy.finish_statement(false, &ctx.io)?;
     }
+    let fatal = matches!(err.severity, Severity::Fatal | Severity::Panic)
+        || crate::session_loop::exit_on_error(session);
     if let Some(m) = &ctx.shared.config.metrics
-        && !matches!(err.severity, Severity::Fatal | Severity::Panic)
+        && !fatal
     {
         m.inc_errors();
     }
@@ -243,9 +249,13 @@ fn report_error(ctx: &mut SessionCtx<'_>, session: &mut Session, err: PgError) -
     let mut io = ctx.io.borrow_mut();
     io.codec = session.text_codec()?;
     let notices = session.take_client_notices();
-    if err.severity == Severity::Fatal || err.severity == Severity::Panic {
+    if fatal {
         result_encode::send_notices(&mut io, &notices)?;
-        return Err(WireError::Pg(err));
+        return Err(WireError::Pg(if matches!(err.severity, Severity::Fatal | Severity::Panic) {
+            err
+        } else {
+            err.with_severity(Severity::Fatal)
+        }));
     }
     result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &notices, &err, &session.take_reported_changes())?;
     match &ctx.copy {

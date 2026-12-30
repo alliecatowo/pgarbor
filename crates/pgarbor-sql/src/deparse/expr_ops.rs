@@ -8,7 +8,6 @@ use pgarbor_types::catalog_data;
 use pgarbor_types::names;
 use pgarbor_types::resolve::func::{resolve_function, FuncCall};
 use pgarbor_types::resolve::oper::resolve_operator;
-use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::TypeId;
 
 use super::{coercion, expr, is_two_step, DeparseCtx};
@@ -23,7 +22,7 @@ pub(super) fn function_display_name(
     args: &[BoundExpr],
     variadic: bool,
 ) -> Result<String> {
-    let quoted = quote_identifier(name)?;
+    let quoted = ctx.quote_ident(name)?;
     if !ctx.opts.qualify_non_visible || calls_by_bare_name(ctx, func, name, args, variadic)? {
         return Ok(quoted);
     }
@@ -38,7 +37,7 @@ pub(super) fn function_display_name(
         Some(n) => ctx.catalog.namespace_name_or_temp(ns, &n.name),
         None => return Err(pgarbor_catalog::errors::cache_lookup_failed("namespace", ns)),
     };
-    Ok(format!("{}.{}", quote_identifier(&ns_name)?, quoted))
+    Ok(format!("{}.{}", ctx.quote_ident(&ns_name)?, quoted))
 }
 
 fn calls_by_bare_name(ctx: &DeparseCtx, func: Oid, name: &str, args: &[BoundExpr], variadic: bool) -> Result<bool> {
@@ -89,7 +88,7 @@ pub(super) fn op_name(ctx: &DeparseCtx, op: &OpRef, left: Option<Oid>, right: Oi
     let Some(ns) = ctx.catalog.snapshot().namespace(info.namespace).map(|n| ctx.catalog.namespace_name_or_temp(info.namespace, &n.name)) else {
         return Err(pgarbor_catalog::errors::cache_lookup_failed("namespace", info.namespace));
     };
-    Ok(format!("OPERATOR({}.{})", quote_identifier(&ns)?, info.name))
+    Ok(format!("OPERATOR({}.{})", ctx.quote_ident(&ns)?, info.name))
 }
 
 /// The type a comparison with a sub-select tests first.
@@ -142,7 +141,7 @@ pub(super) fn named_args(
             out.push_str("VARIADIC ");
         }
         if let Some(name) = name {
-            out.push_str(&pgarbor_types::text::format::quote_identifier(name)?);
+            out.push_str(&ctx.quote_ident(name)?);
             out.push_str(" => ");
         }
         let arg = args.get(at).ok_or_else(|| PgError::internal("named argument without a parameter"))?;

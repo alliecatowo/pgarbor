@@ -242,3 +242,95 @@ fn wait_for_transaction_race_leaves_no_leaked_grant() {
         assert!(mgr.snapshot().unwrap().is_empty(), "leaked lock on iteration {i}");
     }
 }
+
+#[test]
+fn log_lock_failures_silent_by_default() {
+    let mgr = LockManager::new();
+    let rel = tag(16384);
+    let s1 = make_session(1);
+    let s2 = make_session(2);
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&logs);
+    s2.interrupts.set_lock_wait_logger(Some(Arc::new(move |msg| {
+        sink.lock().unwrap().push(msg.to_owned());
+    })));
+    let limits = WaitLimits {
+        deadlock_timeout_ms: 500,
+        lock_timeout_ms: 20,
+        statement_deadline: None,
+    };
+    assert_eq!(
+        mgr.acquire(&s1, txn_scope(10, 0), &rel, LockMode::RowExclusive, WaitPolicy::Block, &limits)
+            .unwrap(),
+        AcquireResult::Acquired { newly: true }
+    );
+    assert_eq!(
+        mgr.acquire(&s2, txn_scope(20, 0), &rel, LockMode::AccessExclusive, WaitPolicy::NoWait, &limits)
+            .unwrap(),
+        AcquireResult::NotAvailable
+    );
+    let err = mgr
+        .acquire(&s2, txn_scope(20, 0), &rel, LockMode::AccessExclusive, WaitPolicy::Block, &limits)
+        .unwrap_err();
+    assert_eq!(err.sqlstate, pgarbor_common::SqlState::LOCK_NOT_AVAILABLE);
+    assert!(logs.lock().unwrap().is_empty(), "expected no logs by default");
+    mgr.release_txn(s1.id, TxnId(10)).unwrap();
+}
+
+#[test]
+fn log_lock_failures_emits_on_nowait_and_lock_timeout() {
+    let mgr = LockManager::new();
+    let rel = tag(16384);
+    let s1 = make_session(1);
+    let s2 = make_session(2);
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&logs);
+    s2.interrupts.set_lock_wait_logger(Some(Arc::new(move |msg| {
+        sink.lock().unwrap().push(msg.to_owned());
+    })));
+    s2.interrupts.set_log_lock_failures(true);
+    let limits = WaitLimits {
+        deadlock_timeout_ms: 500,
+        lock_timeout_ms: 20,
+        statement_deadline: None,
+    };
+    assert_eq!(
+        mgr.acquire(&s1, txn_scope(10, 0), &rel, LockMode::Share, WaitPolicy::Block, &limits)
+            .unwrap(),
+        AcquireResult::Acquired { newly: true }
+    );
+    // Weak lock conflict hits Layer 2 (Join::Wait) on NOWAIT.
+    assert_eq!(
+        mgr.acquire(&s2, txn_scope(20, 0), &rel, LockMode::RowExclusive, WaitPolicy::NoWait, &limits)
+            .unwrap(),
+        AcquireResult::NotAvailable
+    );
+    // Strong lock conflict hits Layer 3 on NOWAIT.
+    assert_eq!(
+        mgr.acquire(&s2, txn_scope(20, 0), &rel, LockMode::AccessExclusive, WaitPolicy::NoWait, &limits)
+            .unwrap(),
+        AcquireResult::NotAvailable
+    );
+    // SKIP LOCKED must NOT log a lock failure.
+    assert_eq!(
+        mgr.acquire(&s2, txn_scope(20, 0), &rel, LockMode::AccessExclusive, WaitPolicy::SkipLocked, &limits)
+            .unwrap(),
+        AcquireResult::NotAvailable
+    );
+    // lock_timeout logs a lock failure.
+    let err = mgr
+        .acquire(&s2, txn_scope(20, 0), &rel, LockMode::AccessExclusive, WaitPolicy::Block, &limits)
+        .unwrap_err();
+    assert_eq!(err.sqlstate, pgarbor_common::SqlState::LOCK_NOT_AVAILABLE);
+
+    let out = logs.lock().unwrap().clone();
+    assert_eq!(
+        out,
+        vec![
+            "LOG:  process 2 could not obtain RowExclusiveLock on relation 16384 of database 5",
+            "LOG:  process 2 could not obtain AccessExclusiveLock on relation 16384 of database 5",
+            "LOG:  process 2 could not obtain AccessExclusiveLock on relation 16384 of database 5",
+        ]
+    );
+    mgr.release_txn(s1.id, TxnId(10)).unwrap();
+}

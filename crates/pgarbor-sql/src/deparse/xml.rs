@@ -1,7 +1,6 @@
 //! Deparse of the SQL/XML constructs (PG `get_rule_expr`, `T_XmlExpr`).
 use pgarbor_common::{PgError, Result};
 use pgarbor_types::datum::TypeId;
-use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::xml::{unmap_name, Standalone};
 
 use super::expr::{expr, expr_showing_cast, operand, own_paren, type_display_name, Parent};
@@ -16,7 +15,7 @@ fn list(ctx: &DeparseCtx, args: &[BoundExpr], labels: &[String], out: &mut Strin
         expr(ctx, a, out)?;
         if let Some(label) = labels.get(i) {
             out.push_str(" AS ");
-            out.push_str(&pgarbor_types::text::format::quote_identifier(label)?);
+            out.push_str(&ctx.quote_ident(label)?);
         }
     }
     Ok(())
@@ -40,7 +39,7 @@ fn table(ctx: &DeparseCtx, namespaces: &[String], columns: &[XmlColumn], args: &
         out.push_str(if i == 0 { "XMLNAMESPACES (" } else { ", " });
         next(out)?;
         out.push_str(" AS ");
-        out.push_str(&quote_identifier(name)?);
+        out.push_str(&ctx.quote_ident(name)?);
     }
     if !namespaces.is_empty() {
         out.push_str("), ");
@@ -54,7 +53,7 @@ fn table(ctx: &DeparseCtx, namespaces: &[String], columns: &[XmlColumn], args: &
         if i > 0 {
             out.push_str(", ");
         }
-        out.push_str(&quote_identifier(&column.name)?);
+        out.push_str(&ctx.quote_ident(&column.name)?);
         if column.ordinality {
             out.push_str(" FOR ORDINALITY");
             continue;
@@ -88,7 +87,7 @@ pub(super) fn construct(ctx: &DeparseCtx, x: &XmlExpr, ty: TypeId, out: &mut Str
     match &x.op {
         XmlOp::Element { name, attributes } => {
             out.push_str("XMLELEMENT(NAME ");
-            out.push_str(&pgarbor_types::text::format::quote_identifier(&unmap_name(name))?);
+            out.push_str(&ctx.quote_ident(&unmap_name(name))?);
             let (values, content) = x.args.split_at(attributes.len().min(x.args.len()));
             if !values.is_empty() {
                 out.push_str(", XMLATTRIBUTES(");
@@ -110,7 +109,7 @@ pub(super) fn construct(ctx: &DeparseCtx, x: &XmlExpr, ty: TypeId, out: &mut Str
         }
         XmlOp::Pi { target } => {
             out.push_str("XMLPI(NAME ");
-            out.push_str(&pgarbor_types::text::format::quote_identifier(target)?);
+            out.push_str(&ctx.quote_ident(target)?);
             if !x.args.is_empty() {
                 out.push_str(", ");
                 list(ctx, &x.args, &[], out)?;

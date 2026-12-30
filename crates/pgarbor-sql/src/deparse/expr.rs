@@ -66,7 +66,6 @@
 //! `PgError::unimplemented("SQL-43", "deparse of <variant>")` — never a silent fallback.
 use pgarbor_common::{PgError, Result};
 use pgarbor_types::cast::CastStep;
-use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::{io, oids, Datum, IoCtx, TypeId};
 
 use super::{query, ColumnNamer, DeparseCtx};
@@ -267,7 +266,7 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         ExprKind::CurrentOf(args) => {
             out.push_str("CURRENT OF ");
             match args.first().map(|a| &a.kind) {
-                Some(ExprKind::Const(pgarbor_types::Datum::Text(name))) => out.push_str(&quote_identifier(name)?),
+                Some(ExprKind::Const(pgarbor_types::Datum::Text(name))) => out.push_str(&ctx.quote_ident(name)?),
                 Some(_) => expr(ctx, &args[0], out)?,
                 None => {}
             }

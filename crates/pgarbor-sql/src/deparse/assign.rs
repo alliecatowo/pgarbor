@@ -3,7 +3,6 @@
 //! the new values of the fields as `ROW(...)`, and an element as `col[1].f := value`.
 
 use pgarbor_common::{PgError, Result};
-use pgarbor_types::text::format::quote_identifier;
 
 use super::expr::expr;
 use super::DeparseCtx;
@@ -56,7 +55,7 @@ pub(super) fn element_store(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -
         match &stripped(value).kind {
             ExprKind::FieldAssign(f) => {
                 out.push('.');
-                out.push_str(&quote_identifier(&f.field_name)?);
+                out.push_str(&ctx.quote_ident(&f.field_name)?);
                 (nested, value) = (f.nested, &f.value);
             }
             ExprKind::SubscriptAssign(s) => {

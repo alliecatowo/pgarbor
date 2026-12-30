@@ -1,6 +1,6 @@
 //! format(): port of varlena.c text_format (PG 18).
 
-use super::{quote_identifier, quote_literal, text_of, value_str, PERCENT_HINT};
+use super::{quote_identifier_with, quote_literal, text_of, value_str, PERCENT_HINT};
 use crate::context::FuncCtx;
 use crate::datum::Datum;
 use pgarbor_common::{PgError, Result, SqlState};
@@ -289,7 +289,7 @@ fn format_into(fmt: &str, args: &[Datum], ctx: &FuncCtx, mut out: StrSink) -> Re
         } else {
             let s = value_str(&ioc, ty, d)?;
             match conv {
-                b'I' => Cow::Owned(quote_identifier(&s)?),
+                b'I' => Cow::Owned(quote_identifier_with(&s, ctx.io.quote_all_identifiers)?),
                 b'L' => Cow::Owned(quote_literal(&s)?),
                 _ => s,
             }

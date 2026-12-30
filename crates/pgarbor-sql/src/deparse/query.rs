@@ -140,7 +140,6 @@ use pgarbor_types::{names, oids};
 use pgarbor_common::{Oid, PgError, Result};
 use crate::ir::ColumnMark;
 use pgarbor_types::cast::CastPlan;
-use pgarbor_types::text::format::quote_identifier;
 
 use pgarbor_types::{IoConfig, TypeEnv, TypeId};
 

@@ -15,6 +15,7 @@
 //!
 //! ## Options
 //! `DeparseOptions` mirror the ruleutils flags the tests exercise.
+use pgarbor_common::Result;
 use pgarbor_types::{IoConfig, TypeEnv};
 
 use crate::ir::{ColumnRef, OuterRef};
@@ -139,6 +140,12 @@ pub struct DeparseCtx<'a> {
     pub opts: DeparseOptions,
     /// Session output settings (DateStyle, IntervalStyle, TimeZone, ...) that constants are printed with.
     pub io: &'a IoConfig,
+}
+
+impl DeparseCtx<'_> {
+    pub(super) fn quote_ident(&self, s: &str) -> Result<String> {
+        pgarbor_types::text::format::quote_identifier_with(s, self.io.quote_all_identifiers)
+    }
 }
 
 /// PG `get_variable`: system columns print by their names.

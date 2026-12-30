@@ -43,12 +43,13 @@ pub type LockWaitLogFn = Arc<dyn Fn(&str) + Send + Sync>;
 #[derive(Default)]
 struct LockWaitLog {
     enabled: AtomicBool,
+    failures_enabled: AtomicBool,
     sink: Mutex<Option<LockWaitLogFn>>,
 }
 
 impl std::fmt::Debug for LockWaitLog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LockWaitLog").field("enabled", &self.enabled.load(Ordering::Relaxed)).finish()
+        f.debug_struct("LockWaitLog").field("enabled", &self.enabled.load(Ordering::Relaxed)).field("failures_enabled", &self.failures_enabled.load(Ordering::Relaxed)).finish()
     }
 }
 
@@ -77,12 +78,10 @@ impl Interrupts {
     pub fn set_lock_wait_logger(&self, sink: Option<LockWaitLogFn>) {
         *self.lock_wait_log.sink.lock().unwrap_or_else(|e| e.into_inner()) = sink;
     }
-    pub fn set_log_lock_waits(&self, enabled: bool) {
-        self.lock_wait_log.enabled.store(enabled, Ordering::Relaxed);
-    }
-    pub fn log_lock_waits(&self) -> bool {
-        self.lock_wait_log.enabled.load(Ordering::Relaxed)
-    }
+    pub fn set_log_lock_waits(&self, enabled: bool) { self.lock_wait_log.enabled.store(enabled, Ordering::Relaxed); }
+    pub fn log_lock_waits(&self) -> bool { self.lock_wait_log.enabled.load(Ordering::Relaxed) }
+    pub fn set_log_lock_failures(&self, enabled: bool) { self.lock_wait_log.failures_enabled.store(enabled, Ordering::Relaxed); }
+    pub fn log_lock_failures(&self) -> bool { self.lock_wait_log.failures_enabled.load(Ordering::Relaxed) }
     pub fn emit_lock_wait(&self, message: &str) {
         let sink = self.lock_wait_log.sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(sink) = sink {

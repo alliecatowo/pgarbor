@@ -259,6 +259,26 @@ fn log_disconnection(
     ));
 }
 
+pub(crate) fn log_replication_command(shared: &Shared, session: &pgarbor::Session, cmd: &str) {
+    let enabled = session
+        .setting("log_replication_commands")
+        .ok()
+        .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten())
+        .or_else(|| {
+            shared
+                .db
+                .server_setting("log_replication_commands")
+                .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten())
+        })
+        .unwrap_or(false);
+    if enabled {
+        shared.db.server_log(&format!(
+            "LOG:  received replication command: {}",
+            escape_log_controls(cmd)
+        ));
+    }
+}
+
 fn run_replication_session(
     shared_io: &std::rc::Rc<std::cell::RefCell<ConnIo>>,
     shared: &Shared,

@@ -160,7 +160,7 @@ impl<'e> Printer<'e> {
                 let shown = scope.cols.get(i).map(|c| c.as_slice()).unwrap_or(&[]);
                 let renamed = shown.len() == query.output.len() && shown.iter().zip(&query.output).any(|(c, o)| *c != o.name);
                 if renamed {
-                    let names = shown.iter().map(|c| quote_identifier(c)).collect::<Result<Vec<_>>>()?;
+                    let names = shown.iter().map(|c| self.quote_ident(c)).collect::<Result<Vec<_>>>()?;
                     self.buf.push_str(&format!("({})", names.join(", ")));
                 }
             }
@@ -201,7 +201,7 @@ impl<'e> Printer<'e> {
                     .get(*cte_index as usize)
                     .cloned()
                     .ok_or_else(|| PgError::internal("CTE reference to a missing WITH item"))?;
-                let q = quote_identifier(&cte_name)?;
+                let q = self.quote_ident(&cte_name)?;
                 self.buf.push_str(&q);
                 // PG `get_column_alias_list`: a reference that renames columns keeps its list.
                 let renamed = entry.columns.iter().any(|c| c.mark == ColumnMark::Aliased);
@@ -215,7 +215,7 @@ impl<'e> Printer<'e> {
             }
             RangeKind::Computed { .. } => return Err(PgError::internal("a stored query with a planned range entry")),
             RangeKind::Transition { name, .. } => {
-                self.buf.push_str(&quote_identifier(name)?);
+                self.buf.push_str(&self.quote_ident(name)?);
                 if refname != *name {
                     self.push_alias(&refname)?;
                 }
@@ -268,11 +268,11 @@ impl<'e> Printer<'e> {
             let names: Vec<String> = j
                 .using
                 .iter()
-                .map(|(name, _)| quote_identifier(&using_name(j, name, &sel.range_table, &scope.cols)))
+                .map(|(name, _)| self.quote_ident(&using_name(j, name, &sel.range_table, &scope.cols)))
                 .collect::<Result<_>>()?;
             self.buf.push_str(&format!(" USING ({})", names.join(", ")));
             if let Some(alias) = &j.using_alias {
-                self.buf.push_str(&format!(" AS {}", quote_identifier(alias)?));
+                self.buf.push_str(&format!(" AS {}", self.quote_ident(alias)?));
             }
         } else if let Some(q) = &j.quals {
             self.buf.push_str(" ON ");
@@ -293,9 +293,9 @@ impl<'e> Printer<'e> {
         scope.inside.replace(outer_inside);
         if let Some(named) = named {
             self.buf.push(' ');
-            self.buf.push_str(&quote_identifier(&named.refname)?);
+            self.buf.push_str(&self.quote_ident(&named.refname)?);
             if let Some(columns) = &named.printed {
-                let quoted: Vec<String> = columns.iter().map(|c| quote_identifier(c)).collect::<Result<_>>()?;
+                let quoted: Vec<String> = columns.iter().map(|c| self.quote_ident(c)).collect::<Result<_>>()?;
                 self.buf.push_str(&format!("({})", quoted.join(", ")));
             }
         }

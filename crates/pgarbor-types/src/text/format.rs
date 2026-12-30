@@ -208,14 +208,15 @@ const QUOTED_KEYWORDS: &[&str] = &[
 
 const PERCENT_HINT: &str = "For a single \"%\" use \"%%\".";
 
-/// PG `quote_identifier` (also used by reg* output and catalog DDL rendering downstream).
+/// PG `quote_identifier` with explicit `quote_all_identifiers` setting.
 // CONTRACT
-pub fn quote_identifier(ident: &str) -> Result<String> {
+pub fn quote_identifier_with(ident: &str, quote_all: bool) -> Result<String> {
     // ruleutils.c: safe = [a-z_] first, then [a-z0-9_] only. Note that `$` is NOT in the safe set
     // in PG 18 (the module doc above is looser); PG's source is followed here.
     let bytes = ident.as_bytes();
     let first = bytes.first().copied();
-    let mut safe = matches!(first, Some(b'a'..=b'z') | Some(b'_'))
+    let mut safe = !quote_all
+        && matches!(first, Some(b'a'..=b'z') | Some(b'_'))
         && bytes.iter().all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_');
     if safe && QUOTED_KEYWORDS.binary_search(&ident).is_ok() {
         safe = false;
@@ -232,7 +233,14 @@ pub fn quote_identifier(ident: &str) -> Result<String> {
         out.push(ch);
     }
     out.push('"');
+    super::size_limit::quote_ident_check(out.len(), ident.len())?;
     Ok(out)
+}
+
+/// PG `quote_identifier` (also used by reg* output and catalog DDL rendering downstream).
+// CONTRACT
+pub fn quote_identifier(ident: &str) -> Result<String> {
+    quote_identifier_with(ident, false)
 }
 
 /// PG `quote_literal` text form.
@@ -325,9 +333,9 @@ fn value_str<'a>(ioc: &IoCtx, ty: TypeId, d: &'a Datum) -> Result<Cow<'a, str>> 
 // quote_ident / quote_literal / quote_nullable
 // ---------------------------------------------------------------------------------------------
 
-fn quote_ident_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn quote_ident_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let s = text_of(first(args)?)?;
-    let quoted = quote_identifier(s)?;
+    let quoted = quote_identifier_with(s, ctx.io.quote_all_identifiers)?;
     super::size_limit::quote_ident_check(quoted.len(), s.len())?;
     Ok(Datum::Text(quoted))
 }

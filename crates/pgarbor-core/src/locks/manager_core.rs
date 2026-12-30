@@ -397,6 +397,11 @@ impl LockManager {
                     return Ok(AcquireResult::Acquired { newly });
                 }
                 Join::Wait(_) if policy != WaitPolicy::Block => {
+                    drop(strong_guard);
+                    drop(st);
+                    if policy == WaitPolicy::NoWait && session.interrupts.log_lock_failures() {
+                        log_lock_failure_event(session, sid, mode, tag);
+                    }
                     return Ok(AcquireResult::NotAvailable);
                 }
                 _ => {
@@ -436,7 +441,15 @@ impl LockManager {
                     }
                     return Ok(AcquireResult::Acquired { newly });
                 }
-                _ if policy != WaitPolicy::Block => return Ok(AcquireResult::NotAvailable),
+                _ if policy != WaitPolicy::Block => {
+                    drop(strong_guard);
+                    drop(st);
+                    drop(aux);
+                    if policy == WaitPolicy::NoWait && session.interrupts.log_lock_failures() {
+                        log_lock_failure_event(session, sid, mode, tag);
+                    }
+                    return Ok(AcquireResult::NotAvailable);
+                }
                 Join::Deadlock(i) => {
                     let other = st.entries.get(tag).and_then(|e| e.waiters.get(i));
                     let other = other.ok_or_else(|| {
@@ -531,6 +544,11 @@ impl LockManager {
                 Step::Fail(e) => {
                     drop(guard);
                     let _ = self.cancel_wait(sid, scope, tag, mode, slot);
+                    if e.sqlstate == pgarbor_common::SqlState::LOCK_NOT_AVAILABLE
+                        && session.interrupts.log_lock_failures()
+                    {
+                        log_lock_failure_event(session, sid, mode, tag);
+                    }
                     return Err(e);
                 }
                 Step::Deadlock => {
@@ -662,6 +680,20 @@ fn log_lock_wait_event(
     let desc = tag.describe().unwrap_or_default();
     session.interrupts.emit_lock_wait(&format!(
         "LOG:  process {} {verb} {mode_name} on {desc} after {elapsed_ms:.3} ms",
+        sid.0
+    ));
+}
+
+fn log_lock_failure_event(
+    session: &SessionShared,
+    sid: SessionId,
+    mode: LockMode,
+    tag: &LockTag,
+) {
+    let mode_name = mode.pg_name().unwrap_or("lock");
+    let desc = tag.describe().unwrap_or_default();
+    session.interrupts.emit_lock_wait(&format!(
+        "LOG:  process {} could not obtain {mode_name} on {desc}",
         sid.0
     ));
 }

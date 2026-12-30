@@ -310,6 +310,10 @@ pub struct IoConfig {
     pub max_stack_depth_kb: u32,
     /// `composite_type_mismatch`.
     pub composite_mismatch: CompositeMismatch,
+    /// `array_nulls`: when true (default), unquoted `NULL` in array input is SQL NULL.
+    pub array_nulls: bool,
+    /// `quote_all_identifiers`: when true, generated SQL identifiers are always double-quoted.
+    pub quote_all_identifiers: bool,
 }
 
 /// What reading a composite value altered after its creation does.
@@ -335,6 +339,8 @@ impl Default for IoConfig {
             client_encoding: crate::text::encoding::UTF8,
             max_stack_depth_kb: 2048,
             composite_mismatch: CompositeMismatch::Error,
+            array_nulls: true,
+            quote_all_identifiers: false,
         }
     }
 }

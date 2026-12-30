@@ -231,7 +231,10 @@ pub(super) fn read_until_ready(s: &mut impl Read) -> Vec<(u8, Vec<u8>)> {
     }
 }
 
-pub(super) fn read_until_ready_or_error(s: &mut impl Read) -> Result<Vec<(u8, Vec<u8>)>, (Option<String>, Option<String>)> {
+type WireFrame = (u8, Vec<u8>);
+type ErrorFields = (Option<String>, Option<String>);
+
+pub(super) fn read_until_ready_or_error(s: &mut impl Read) -> Result<Vec<WireFrame>, ErrorFields> {
     let mut frames = Vec::new();
     loop {
         let (tag, body) = read_frame(s);

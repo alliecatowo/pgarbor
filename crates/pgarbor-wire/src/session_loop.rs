@@ -268,6 +268,15 @@ fn classify(msg: &Frontend, skipping: bool) -> Action {
     }
 }
 
+/// Returns `true` when `exit_on_error` is enabled on `session`.
+pub(crate) fn exit_on_error(session: &Session) -> bool {
+    session
+        .setting("exit_on_error")
+        .ok()
+        .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten())
+        .unwrap_or(false)
+}
+
 fn send_fatal(io: &mut ConnIo, reporter: &mut ParamReporter, error: &PgError) -> WireResult<()> {
     match result_encode::send_error_cycle(io, reporter, &[], error, &[]) {
         Ok(()) => io.flush(),
@@ -327,11 +336,14 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                 if matches!(error.severity, Severity::Fatal | Severity::Panic) {
                     return Err(WireError::Pg(error));
                 }
+                let error = if ctx.skipping_until_sync { error } else { session.reject_message(error) };
+                if exit_on_error(session) {
+                    return Err(WireError::Pg(error.with_severity(Severity::Fatal)));
+                }
                 if let Some(m) = &ctx.shared.config.metrics {
                     m.inc_errors();
                 }
                 let extended = ctx.skipping_until_sync || ctx.io.borrow().extended;
-                let error = if ctx.skipping_until_sync { error } else { session.reject_message(error) };
                 // The failed message can have set parameters back.
                 let changed = session.take_reported_changes();
                 {

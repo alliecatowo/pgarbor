@@ -42,7 +42,8 @@ fn piped_shell_output_has_no_escapes_and_is_the_same_with_every_extra_switched()
     assert_eq!(code, Some(0));
     assert!(!plain.contains(&0x1b), "an escape sequence reached a pipe: {:?}", String::from_utf8_lossy(&plain));
     assert!(!errors.contains(&0x1b));
-    let variants: [(&[(&str, &str)], &[&str]); 6] = [
+    type Variant<'a> = (&'a [(&'a str, &'a str)], &'a [&'a str]);
+    let variants: [Variant<'_>; 6] = [
         (&[("PGARBOR_EXTRAS", "0")], &[]),
         (&[("PGARBOR_EXTRAS", "1")], &[]),
         (&[("NO_COLOR", "1")], &[]),

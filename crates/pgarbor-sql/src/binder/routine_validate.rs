@@ -91,7 +91,7 @@ pub fn validate_stored_sql_function(ctx: &BindContext<'_>, f: &Function, check_b
     let res = if !check_bodies { validate_sql(&mut b, f, None, None) } else if let Some(stored) = &f.sql_body {
         let (_n, _c) = (b.env.enter_stored(&stored.sql, &stored.depends_on), b.env.enter_stored_casts(stored));
         crate::parser::parse_routine_body_form(TypeEnv::database_text(b.env).encoding, &stored.sql).and_then(|(form, rsrc)| {
-            let written = match &form { RoutineBody::Return(s) => std::slice::from_ref(s), RoutineBody::Atomic(s) => s.as_slice() };
+            let written = match &form { RoutineBody::Return(s) => std::slice::from_ref(s.as_ref()), RoutineBody::Atomic(s) => s.as_slice() };
             let analyzed = written.iter().map(|w| bind_body_statement(&mut b, f, &w.to_raw(&rsrc), false)).collect::<Result<Vec<_>>>()?;
             validate_sql(&mut b, f, None, Some(analyzed))
         })
@@ -353,7 +353,7 @@ fn coerce_anonymous_row_result(b: &mut Binder<'_>, f: &Function, stmt: &mut Boun
 pub(crate) fn reprint_body(b: &mut Binder<'_>, new: &CatalogEnv, f: &Function, body: &StoredExpr, io: &pgarbor_types::IoConfig) -> Result<String> {
     let (form, source) = crate::parser::parse_routine_body_form(TypeEnv::database_text(b.env).encoding, &body.sql)?;
     let (atomic, written) = match &form {
-        RoutineBody::Return(stmt) => (false, std::slice::from_ref(stmt)),
+        RoutineBody::Return(stmt) => (false, std::slice::from_ref(stmt.as_ref())),
         RoutineBody::Atomic(stmts) => (true, stmts.as_slice()),
     };
     let mut stmts = Vec::with_capacity(written.len());
@@ -390,7 +390,7 @@ pub(super) fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &Routine
         return Err(invalid_fn_def("SQL function with unquoted function body cannot have polymorphic arguments"));
     }
     let (atomic, written) = match body {
-        RoutineBody::Return(stmt) => (false, std::slice::from_ref(stmt)),
+        RoutineBody::Return(stmt) => (false, std::slice::from_ref(stmt.as_ref())),
         RoutineBody::Atomic(stmts) => (true, stmts.as_slice()),
     };
     let source = Arc::new(SourceMap::new(b.src.text()));

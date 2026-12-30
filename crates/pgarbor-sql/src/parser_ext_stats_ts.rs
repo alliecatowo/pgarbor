@@ -65,7 +65,7 @@ fn stats_param(cx: &mut Cx<'_>) -> Result<StatsKeyAst> {
     if cx.token(&Token::LParen) {
         let e = cx.expr()?;
         cx.expect_token(&Token::RParen)?;
-        return Ok(StatsKeyAst::Expr(e));
+        return Ok(StatsKeyAst::Expr(Box::new(e)));
     }
     // A (qualified) name followed by `(` is a function call; `a.b` alone is not in the grammar.
     let mut n = 1;
@@ -74,7 +74,7 @@ fn stats_param(cx: &mut Cx<'_>) -> Result<StatsKeyAst> {
     }
     if cx.p.peek_nth_token(n).token == Token::LParen {
         let r = cx.p.parse_prefix();
-        return Ok(StatsKeyAst::Expr(cx.lift(r)?));
+        return Ok(StatsKeyAst::Expr(Box::new(cx.lift(r)?)));
     }
     if n > 1 {
         for _ in 0..n {

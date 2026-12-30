@@ -101,6 +101,7 @@ impl Session {
         let limits = crate::guc_derive::wait_limits(&self.guc, pgarbor_common::time::Instant::now())?;
         self.handle.shared().interrupts.begin_statement(limits.statement_deadline);
         self.handle.shared().interrupts.set_log_lock_waits(crate::guc_derive::log_lock_waits(&self.guc)?);
+        self.handle.shared().interrupts.set_log_lock_failures(self.guc.show("log_lock_failures").ok().and_then(|v| crate::guc_value::parse_bool(&v).ok().flatten()).unwrap_or(false));
         let run = self.read_within(limits, f);
         self.handle.shared().interrupts.end_statement();
         let (out, side) = run?;
