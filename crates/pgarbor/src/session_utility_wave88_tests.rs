@@ -56,15 +56,34 @@ fn wave88_gucs_end_to_end() -> Result<()> {
         "expected 22023 for log_timezone, got {tz_err:?}"
     );
 
-    // 2. log_checkpoints defaults to on and emits PG 18.7 8-hex-digit LSNs; off is silent.
+    // 2. log_checkpoints defaults to on (SIGHUP: 55P02 on SET) and emits PG 18.7 8-hex-digit LSNs; off is silent.
     s.simple_query("CHECKPOINT;")?;
     let cp_on = take_logs(&logs);
     assert!(cp_on.iter().any(|l| l == "LOG:  checkpoint starting: immediate force wait"), "{cp_on:?}");
     assert!(cp_on.iter().any(|l| l.contains("lsn=0/00000000, redo lsn=0/00000000")), "{cp_on:?}");
 
-    s.simple_query("SET log_checkpoints = off;")?;
-    s.simple_query("CHECKPOINT;")?;
-    assert!(take_logs(&logs).is_empty());
+    let cp_set_err = s.simple_query("SET log_checkpoints = off;").err();
+    assert!(
+        cp_set_err.as_ref().is_some_and(|e| e.sqlstate.code() == "55P02"),
+        "expected 55P02 for SET log_checkpoints, got {cp_set_err:?}"
+    );
+    let db_quiet = Database::create(
+        "memory.pga",
+        OpenOptions {
+            settings: vec![("log_checkpoints".to_string(), "off".to_string())],
+            ..OpenOptions::in_memory()
+        },
+    )?;
+    let quiet_logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let qsink = Arc::clone(&quiet_logs);
+    db_quiet.on_server_log(move |msg| {
+        if let Ok(mut guard) = qsink.lock() {
+            guard.push(msg.to_owned());
+        }
+    });
+    let mut sq = db_quiet.session("main", SessionOptions::default())?;
+    sq.simple_query("CHECKPOINT;")?;
+    assert!(take_logs(&quiet_logs).is_empty());
 
     // 3. trace_sort off is silent; on logs begin and ended.
     s.simple_query("CREATE TABLE w88_t (id int); INSERT INTO w88_t VALUES (3), (1), (2);")?;
