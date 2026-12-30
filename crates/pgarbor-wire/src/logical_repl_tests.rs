@@ -479,3 +479,117 @@ fn walsender_registers_transitions_updates_lsns_and_unregisters_on_drop() {
     let _ = sql_client.terminate();
     srv.shutdown().expect("shutdown");
 }
+
+#[test]
+fn wal_sender_timeout_and_keepalive_helpers() {
+    assert_eq!(wal_sender_keepalive_interval(Duration::ZERO), None);
+    assert_eq!(
+        wal_sender_keepalive_interval(Duration::from_millis(40)),
+        Some(Duration::from_millis(50))
+    );
+    assert_eq!(
+        wal_sender_keepalive_interval(Duration::from_millis(400)),
+        Some(Duration::from_millis(200))
+    );
+    assert_eq!(
+        wal_sender_keepalive_interval(Duration::from_secs(60)),
+        Some(KEEPALIVE_INTERVAL)
+    );
+
+    let default_db = Database::in_memory().expect("default db");
+    let default_shared = crate::shared::Shared::new(default_db, ServerConfig::loopback("main"));
+    assert_eq!(resolve_wal_sender_timeout(&default_shared), DEFAULT_WAL_SENDER_TIMEOUT);
+
+    let disabled_db = Database::create(
+        "memory.pga",
+        pgarbor::OpenOptions {
+            settings: vec![("wal_sender_timeout".into(), "0".into())],
+            ..pgarbor::OpenOptions::in_memory()
+        },
+    )
+    .expect("disabled db");
+    let disabled_shared = crate::shared::Shared::new(disabled_db, ServerConfig::loopback("main"));
+    assert_eq!(resolve_wal_sender_timeout(&disabled_shared), Duration::ZERO);
+
+    let short_db = Database::create(
+        "memory.pga",
+        pgarbor::OpenOptions {
+            settings: vec![("wal_sender_timeout".into(), "250ms".into())],
+            ..pgarbor::OpenOptions::in_memory()
+        },
+    )
+    .expect("short db");
+    let short_shared = crate::shared::Shared::new(short_db, ServerConfig::loopback("main"));
+    assert_eq!(resolve_wal_sender_timeout(&short_shared), Duration::from_millis(250));
+}
+
+#[test]
+fn walsender_sends_keepalive_reply_requested_and_times_out() {
+    let db = Database::create(
+        "memory.pga",
+        pgarbor::OpenOptions {
+            settings: vec![
+                ("wal_level".into(), "logical".into()),
+                ("wal_sender_timeout".into(), "200ms".into()),
+            ],
+            ..pgarbor::OpenOptions::in_memory()
+        },
+    )
+    .expect("db");
+    let mut cfg = ServerConfig::loopback("main");
+    cfg.command_line_gucs.push(("wal_level".into(), "logical".into()));
+    let branch_id = db.engine().branches().get(&BranchRef::name("main")).expect("main branch").id;
+    let srv = Server::start(db.clone(), cfg).expect("start");
+    let addr = srv.tcp_addr().expect("addr");
+
+    let mut repl = connect_plain_repl(addr, "database");
+    repl.set_read_timeout(Some(Duration::from_secs(3))).expect("timeout");
+    let _ = read_until_ready(&mut repl);
+
+    write_query(&mut repl, "CREATE_REPLICATION_SLOT ws_to_slot LOGICAL pgoutput");
+    let slot_msgs = read_until_ready(&mut repl);
+    assert!(!slot_msgs.iter().any(|(t, _)| *t == b'E'), "create slot err: {slot_msgs:?}");
+
+    write_query(
+        &mut repl,
+        "START_REPLICATION SLOT ws_to_slot LOGICAL 0/0 (proto_version '1')",
+    );
+    let (cb_tag, _) = read_msg(&mut repl);
+    assert_eq!(cb_tag, b'W');
+
+    let mut saw_reply_requested = false;
+    let mut closed = false;
+    let mut hdr = [0u8; 5];
+    let deadline = pgarbor_common::time::Instant::now() + Duration::from_secs(3);
+    while pgarbor_common::time::Instant::now() < deadline {
+        match repl.read_exact(&mut hdr) {
+            Ok(()) => {
+                let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut body = vec![0u8; len - 4];
+                if !body.is_empty() {
+                    repl.read_exact(&mut body).expect("body");
+                }
+                if hdr[0] == b'd'
+                    && let Ok(CopyBothMessage::PrimaryKeepalive { reply_requested: true, .. }) =
+                        decode_copy_both_message(&body)
+                {
+                    saw_reply_requested = true;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof || e.kind() == std::io::ErrorKind::ConnectionReset => {
+                closed = true;
+                break;
+            }
+            Err(e) => panic!("unexpected read error: {e}"),
+        }
+    }
+    assert!(saw_reply_requested, "expected PrimaryKeepalive with reply_requested=true");
+    assert!(closed, "expected walsender to terminate on wal_sender_timeout");
+
+    let unregister_deadline = pgarbor_common::time::Instant::now() + Duration::from_secs(2);
+    while !db.engine().walsenders().snapshot_for_branch(branch_id).is_empty() {
+        assert!(pgarbor_common::time::Instant::now() < unregister_deadline, "walsender remained registered");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    srv.shutdown().expect("shutdown");
+}

@@ -374,3 +374,66 @@ fn malformed_non_extended_frame_routes_through_finish_command_cycle() {
     assert!(frames.iter().any(|(t, _)| *t == b'E'), "expected error response: {frames:?}");
     assert_eq!(frames.last().map(|(t, b)| (*t, b.as_slice())), Some((b'Z', &b"I"[..])));
 }
+
+#[test]
+fn peer_disconnected_detects_closed_tcp_and_respects_buffered_data() {
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+
+    let cfg = crate::ServerConfig::loopback("main");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    // Live idle peer is not disconnected; closing it flips the check to true.
+    let client = TcpStream::connect(addr).expect("connect");
+    let (server, _) = listener.accept().expect("accept");
+    let io = ConnIo::new(crate::transport::Stream::Tcp(server), 1, &cfg).expect("io");
+    assert!(!io.check_peer_disconnected());
+    drop(client);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !io.check_peer_disconnected() {
+        assert!(Instant::now() < deadline, "expected peer disconnect to be detected");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Buffered partial bytes suppress disconnect reporting so poll surfaces UnexpectedEof.
+    let mut client2 = TcpStream::connect(addr).expect("connect2");
+    let (server2, _) = listener.accept().expect("accept2");
+    let mut io2 = ConnIo::new(crate::transport::Stream::Tcp(server2), 2, &cfg).expect("io2");
+    client2.write_all(b"Q\0\0").expect("write partial");
+    assert_eq!(io2.poll(Some(Duration::from_millis(20))).expect("poll"), Polled::TimedOut);
+    assert!(io2.has_buffered_input());
+    drop(client2);
+    assert!(!io2.check_peer_disconnected());
+}
+
+#[test]
+fn client_connection_check_interval_exits_on_peer_disconnect() {
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+
+    let db = pgarbor::Database::in_memory().expect("db");
+    let shared = Arc::new(crate::shared::Shared::new(db, crate::ServerConfig::loopback("main")));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let client = TcpStream::connect(addr).expect("connect");
+    let (server, _) = listener.accept().expect("accept");
+    let mut io = ConnIo::new(crate::transport::Stream::Tcp(server), 1, &shared.config).expect("io");
+    let mut session = shared.db.session_on(&shared.config.branch_ref(), pgarbor::SessionOptions::default()).expect("session");
+    assert_eq!(client_connection_check_interval(&session), Duration::ZERO);
+    session.simple_query("SET client_connection_check_interval = '20ms'").expect("set check interval");
+    assert_eq!(client_connection_check_interval(&session), Duration::from_millis(20));
+
+    io.codec = session.text_codec().expect("codec");
+    let initial = session.startup_param_status().expect("startup params");
+    let shared_io = Rc::new(RefCell::new(io));
+    let mut ctx = SessionCtx::new(Rc::clone(&shared_io), &shared, &initial);
+
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(40));
+        drop(client);
+    });
+    run(&mut ctx, &mut session).expect("run should exit cleanly on disconnect");
+    closer.join().expect("join closer");
+    session.close();
+}
