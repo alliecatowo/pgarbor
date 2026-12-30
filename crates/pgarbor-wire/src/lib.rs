@@ -45,7 +45,6 @@
 //!   before every blocking read when the output buffer is non-empty, after CopyInResponse, and after
 //!   every authentication request. Forgetting a flush before a blocking read hangs the client.
 //! * `TCP_NODELAY` on every accepted TCP stream.
-#![allow(clippy::too_many_arguments)]
 
 pub mod audit_log;
 pub mod auth;
