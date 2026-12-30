@@ -261,8 +261,27 @@ impl Database {
             .unwrap_or_default()
     }
 
+    pub(crate) fn log_min_messages(&self) -> crate::stmt_log::LogMessageLevel {
+        self.server_setting("log_min_messages")
+            .map(|v| crate::stmt_log::LogMessageLevel::parse(&v))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn server_log_at(&self, level: crate::stmt_log::LogMessageLevel, message: &str) {
+        if level >= self.log_min_messages() {
+            emit_server_log(&self.inner, message);
+        }
+    }
+
     pub fn server_log(&self, message: &str) {
-        emit_server_log(&self.inner, message);
+        self.server_log_at(crate::stmt_log::LogMessageLevel::from_prefix(message), message);
+    }
+
+    /// Server version as an integer (`server_version_num`, `180007` for PostgreSQL 18.7).
+    pub fn server_version_num(&self) -> i32 {
+        self.server_setting("server_version_num")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(180007)
     }
 
     /// Weak-referenced logger closure for core subsystems (avoids `DbInner` -> `Engine` -> `DbInner` cycles).
