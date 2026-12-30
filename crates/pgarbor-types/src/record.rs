@@ -894,121 +894,49 @@ fn btrecordimagecmp(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 // hash_record / hash_record_extended (rowtypes.c: result = (result << 5) - result + element_hash)
 // ---------------------------------------------------------------------------------------------
 
-/// Type of an anonymous record's field, read from its value (None = no known type).
+/// Type of an anonymous record's field, read from its value (None = NULL / unknown type).
 fn value_type(d: &Datum) -> Option<TypeId> {
     let oid = match d {
+        Datum::Null => return None,
         Datum::Bool(_) => oids::BOOL,
         Datum::Int2(_) => oids::INT2,
         Datum::Int4(_) => oids::INT4,
         Datum::Int8(_) => oids::INT8,
+        Datum::Float4(_) => oids::FLOAT4,
+        Datum::Float8(_) => oids::FLOAT8,
+        Datum::Numeric(_) => oids::NUMERIC,
         Datum::Text(_) => oids::TEXT,
         Datum::Bytea(_) => oids::BYTEA,
+        Datum::Bits(_) => oids::VARBIT,
         Datum::Uuid(_) => oids::UUID,
         Datum::Date(_) => oids::DATE,
         Datum::Time(_) => oids::TIME,
+        Datum::TimeTz(..) => oids::TIMETZ,
         Datum::Timestamp(_) => oids::TIMESTAMP,
         Datum::TimestampTz(_) => oids::TIMESTAMPTZ,
+        Datum::Interval(_) => oids::INTERVAL,
+        Datum::Json(_) => oids::JSON,
+        Datum::Jsonb(_) => oids::JSONB,
+        // `hash_element_ctx` takes the element type from the array value itself.
+        Datum::Array(_) => oids::ANYARRAY,
         Datum::Oid(_) => oids::OID,
         Datum::Char(_) => oids::CHAR,
         Datum::Record(_) => oids::RECORD,
-        // `hash_one` takes the element type from the array value itself.
-        Datum::Array(_) => oids::ANYARRAY,
+        Datum::TsVector(_) => oids::TSVECTOR,
+        Datum::TsQuery(_) => oids::TSQUERY,
         Datum::Range(r) => r.type_oid,
         Datum::Multirange(m) => m.type_oid,
-        _ => return None,
+        Datum::Geo(g) => g.type_oid(),
+        Datum::Inet(_) => oids::INET,
+        Datum::MacAddr(_) => oids::MACADDR,
+        Datum::MacAddr8(_) => oids::MACADDR8,
     };
     Some(TypeId::of(oid))
 }
 
-/// `hash_uint32` (or `hash_uint32_extended` with a seed).
-fn hash_u32_s(v: u32, seed: Option<u64>) -> Result<u64> {
-    match seed {
-        None => Ok(u64::from(compare::pg_hash_uint32(v)?)),
-        Some(s) => compare::pg_hash_uint32_extended(v, s),
-    }
-}
-
-/// `hashint8` / `hashint8extended`.
-fn hash_i64_s(v: i64, seed: Option<u64>) -> Result<u64> {
-    let hi = (v >> 32) as u32;
-    let mut lo = v as u32;
-    lo ^= if v >= 0 { hi } else { !hi };
-    hash_u32_s(lo, seed)
-}
-
-/// `hash_bytes` / `hash_bytes_extended` (`hash_any`).
-fn hash_bytes_s(b: &[u8], seed: Option<u64>) -> Result<u64> {
-    match seed {
-        None => Ok(u64::from(compare::pg_hash_bytes(b)?)),
-        Some(s) => compare::pg_hash_bytes_extended(b, s),
-    }
-}
-
-/// Hash of one non-NULL column value of type `ty` (PG's per-type hash support function).
-fn hash_one(ctx: &FuncCtx, ty: TypeId, v: &Datum, seed: Option<u64>) -> Result<u64> {
-    if let Datum::Record(vals) = v {
-        return hash_record_value(ctx, ty, vals, seed);
-    }
-    if let Datum::Array(a) = v {
-        // PG names the array type when its elements cannot be hashed; anonymous `record[]` cannot.
-        let unhashable = || {
-            PgError::new(
-                SqlState::UNDEFINED_FUNCTION,
-                crate::array::funcs::missing_hash_function(
-                    &format!("{}[]", names::display_name(ctx.env, a.elem)),
-                    seed.is_some(),
-                ),
-            )
-        };
-        if a.elem == oids::RECORD {
-            return Err(unhashable());
-        }
-        return crate::array::funcs::hash_array_value(ctx.env, a, seed).map_err(|e| {
-            if e.sqlstate == SqlState::UNDEFINED_FUNCTION {
-                unhashable()
-            } else {
-                e
-            }
-        });
-    }
-    let oid = ty.oid;
-    match (oid, v) {
-        (oids::BOOL, Datum::Bool(b)) => hash_u32_s(u32::from(*b), seed),
-        (oids::CHAR, Datum::Char(c)) => hash_u32_s((*c as i8) as i32 as u32, seed),
-        (oids::INT2, Datum::Int2(x)) => hash_u32_s((*x as i32) as u32, seed),
-        (oids::INT4, Datum::Int4(x)) | (oids::DATE, Datum::Date(x)) => hash_u32_s(*x as u32, seed),
-        (oids::INT8, Datum::Int8(x)) => hash_i64_s(*x, seed),
-        (oids::TIME, Datum::Time(x))
-        | (oids::TIMESTAMP, Datum::Timestamp(x))
-        | (oids::TIMESTAMPTZ, Datum::TimestampTz(x)) => hash_i64_s(*x, seed),
-        (_, Datum::Oid(x)) => hash_u32_s(*x, seed),
-        (_, Datum::Text(s)) if ctx.env.enum_labels(oid).is_some() => {
-            // hashenum hashes the label's pg_enum OID.
-            let labels = ctx.env.enum_labels(oid).ok_or_else(|| PgError::internal("enum labels vanished"))?;
-            let label = labels
-                .iter()
-                .find(|l| l.label == *s)
-                .ok_or_else(|| PgError::internal(format!("invalid enum label \"{s}\" for type {oid}")))?;
-            hash_u32_s(label.oid, seed)
-        }
-        (oids::TEXT | oids::VARCHAR | oids::NAME, Datum::Text(s)) => hash_bytes_s(&ctx.server_bytes(s), seed),
-        (oids::BPCHAR, Datum::Text(s)) => hash_bytes_s(&ctx.server_bytes(s.trim_end_matches(' ')), seed),
-        (oids::BYTEA, Datum::Bytea(b)) => hash_bytes_s(b.as_slice(), seed),
-        (oids::UUID, Datum::Uuid(u)) => hash_bytes_s(&u[..], seed),
-        (_, _) if crate::array::funcs::lacks_hash_opclass(oid) => Err(PgError::new(
-            SqlState::UNDEFINED_FUNCTION,
-            crate::array::funcs::missing_hash_function(&names::display_name(ctx.env, oid), seed.is_some()),
-        )),
-        _ => Err(PgError::unimplemented(
-            "TYP-40",
-            format!("hash of a {} value in a record column of type {}", v.variant_name(), names::display_name(ctx.env, oid)),
-        )),
-    }
-}
-
 /// `hash_record` body. `ty` is the composite type (or anonymous `record`). Without a seed the
 /// accumulation is uint32 and the result is returned zero-extended.
-fn hash_record_value(ctx: &FuncCtx, ty: TypeId, vals: &Record, seed: Option<u64>) -> Result<u64> {
+pub(crate) fn hash_record_value(ctx: &FuncCtx, ty: TypeId, vals: &Record, seed: Option<u64>) -> Result<u64> {
     let ty = own_type(ty, vals);
     let vals = &*record_version::readable(ctx.env, ctx.io.composite_mismatch, ty.oid, vals)?;
     let anonymous = ty.oid == oids::RECORD;
@@ -1020,16 +948,10 @@ fn hash_record_value(ctx: &FuncCtx, ty: TypeId, vals: &Record, seed: Option<u64>
             for v in vals {
                 match value_type(v) {
                     Some(t) => out.push((t, v)),
-                    None if v.is_null() => {
+                    None => {
                         return Err(PgError::new(
                             SqlState::UNDEFINED_FUNCTION,
-                            crate::array::funcs::missing_hash_function("unknown", seed.is_some()),
-                        ))
-                    }
-                    None => {
-                        return Err(PgError::unimplemented(
-                            "TYP-40",
-                            format!("hash of a {} value in an anonymous record", v.variant_name()),
+                            crate::hash_builtin::missing_hash_function("unknown", seed.is_some()),
                         ))
                     }
                 }
@@ -1043,13 +965,14 @@ fn hash_record_value(ctx: &FuncCtx, ty: TypeId, vals: &Record, seed: Option<u64>
     let mut r64: u64 = 0;
     for (tid, v) in pairs {
         // PG `hash_record`: look up the column's hash function before checking for NULL.
-        if tid.oid == oids::UNKNOWN || crate::array::funcs::lacks_hash_opclass(tid.oid) {
+        let base = crate::registry::base_type(ctx.env, tid.oid);
+        if tid.oid == oids::UNKNOWN || crate::hash_builtin::lacks_hash_opclass(base) {
             return Err(PgError::new(
                 SqlState::UNDEFINED_FUNCTION,
-                crate::array::funcs::missing_hash_function(&names::display_name(ctx.env, tid.oid), seed.is_some()),
+                crate::hash_builtin::missing_hash_function(&names::display_name(ctx.env, tid.oid), seed.is_some()),
             ));
         }
-        let eh: u64 = if v.is_null() { 0 } else { hash_one(ctx, tid, v, seed)? };
+        let eh: u64 = if v.is_null() { 0 } else { crate::hash_builtin::hash_element_ctx(ctx, tid.oid, v, seed)? };
         match seed {
             None => {
                 let e = eh as u32;

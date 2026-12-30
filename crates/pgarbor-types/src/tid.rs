@@ -144,7 +144,7 @@ pub(crate) fn send(d: &Datum) -> Result<Vec<u8>> {
 }
 
 /// The six bytes PG hashes: the block's high and low halves, then the offset, each little-endian.
-fn hash_image(d: &Datum) -> Result<[u8; 6]> {
+pub(crate) fn hash_image(d: &Datum) -> Result<[u8; 6]> {
     let (block, offset) = unpack(d)?;
     let (hi, lo, off) = (((block >> 16) as u16).to_le_bytes(), (block as u16).to_le_bytes(), offset.to_le_bytes());
     Ok([hi[0], hi[1], lo[0], lo[1], off[0], off[1]])

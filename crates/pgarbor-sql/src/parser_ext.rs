@@ -105,7 +105,7 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     }
     if at(0, "COMMENT") && at(1, "ON") {
         return ["OPERATOR", "AGGREGATE", "CAST", "CONVERSION", "COLLATION", "EXTENSION", "STATISTICS", "POLICY", "TEXT", "ACCESS",
-            "SERVER", "FOREIGN", "LANGUAGE", "PROCEDURAL", "TABLESPACE"].iter().any(|w| at(2, w));
+            "SERVER", "FOREIGN", "LANGUAGE", "PROCEDURAL", "TABLESPACE", "TRANSFORM"].iter().any(|w| at(2, w));
     }
     false
 }
@@ -1917,8 +1917,9 @@ fn parse_alter_extension(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         cx.expect_word("DROP")?;
         false
     };
-    let object = object_ref(cx)?;
-    Ok(ExtStmt::AlterExtensionMember { name, add, object })
+    let t = cx.peek();
+    if is_word(&t, "POLICY") { return Err(cx.fail_at(&t)); }
+    Ok(ExtStmt::AlterExtensionMember { name, add, object: object_ref(cx)? })
 }
 
 /// The object designator of ALTER EXTENSION ADD/DROP and COMMENT ON.
@@ -2023,14 +2024,13 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
                 return Err(cx.fail_here());
             }
         }
-        "TRANSFORM"
-        | "DATABASE" | "ROLE" => {
-            // Consume the rest of the designator loosely; the binder reports 0A000 for these kinds.
-            while !is_eof(&cx.peek()) && !is_word(&cx.peek(), "IS") {
-                cx.p.next_token();
-            }
-            ObjectRef::Other { keyword: kw }
+        "TRANSFORM" => {
+            cx.expect_word("FOR")?;
+            let for_type = cx.data_type()?;
+            cx.expect_word("LANGUAGE")?;
+            ObjectRef::Transform { for_type, language: cx.ident()? }
         }
+        "DATABASE" | "ROLE" => ObjectRef::Named { keyword: kw, name: ObjectName::from(vec![cx.ident()?]) },
         _ => return Err(cx.fail_at(&t)),
     })
 }

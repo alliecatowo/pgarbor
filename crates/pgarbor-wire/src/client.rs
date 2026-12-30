@@ -58,13 +58,19 @@ pub struct QueryResponse {
     pub status: u8,
 }
 
+pub(crate) enum CancelTarget {
+    Tcp(SocketAddr),
+    #[cfg(unix)]
+    Unix(std::path::PathBuf),
+}
+
 /// The test client (module docs).
 pub struct WireClient {
     pub(crate) stream: Stream,
     pub(crate) params: Vec<(String, String)>,
     pub(crate) key: Option<(i32, Vec<u8>)>,
     pub(crate) status: u8,
-    pub(crate) peer: Option<SocketAddr>,
+    pub(crate) peer: CancelTarget,
 }
 
 impl WireClient {
@@ -72,13 +78,13 @@ impl WireClient {
     #[allow(unused_variables)]
     pub fn connect_tcp(addr: SocketAddr, user: &str, database: &str, password: Option<&str>) -> Result<WireClient> {
         let stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(client_io)?;
-        Self::startup(Stream::Tcp(stream), Some(addr), user, database, password)
+        Self::startup(Stream::Tcp(stream), CancelTarget::Tcp(addr), user, database, password)
     }
 
     /// Connect to a Unix socket file and complete the startup.
     #[allow(unused_variables)]
     pub fn connect_unix(path: &Path, user: &str, database: &str, password: Option<&str>) -> Result<WireClient> {
-        #[cfg(unix)] { let stream = std::os::unix::net::UnixStream::connect(path).map_err(client_io)?; Self::startup(Stream::Unix(stream), None, user, database, password) }
+        #[cfg(unix)] { let stream = std::os::unix::net::UnixStream::connect(path).map_err(client_io)?; Self::startup(Stream::Unix(stream), CancelTarget::Unix(path.to_path_buf()), user, database, password) }
         #[cfg(not(unix))] { Err(PgError::unimplemented("WIR-21", "Unix sockets on this platform")) }
     }
 
@@ -113,10 +119,23 @@ impl WireClient {
 
     /// Send CancelRequest for this connection's key on a NEW connection to the same address.
     pub fn cancel(&self) -> Result<()> {
-        let addr = self.peer.ok_or_else(|| PgError::unimplemented("WIR-21", "cancel over Unix socket"))?;
         let (pid, key) = self.backend_key().ok_or_else(|| protocol("no backend key"))?;
-        let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(client_io)?;
-        let mut data = Vec::new(); data.extend_from_slice(&((12 + key.len()) as u32).to_be_bytes()); data.extend_from_slice(&80_877_102u32.to_be_bytes()); data.extend_from_slice(&pid.to_be_bytes()); data.extend_from_slice(key); stream.write_all(&data).map_err(client_io)
+        let mut data = Vec::new();
+        data.extend_from_slice(&((12 + key.len()) as u32).to_be_bytes());
+        data.extend_from_slice(&80_877_102u32.to_be_bytes());
+        data.extend_from_slice(&pid.to_be_bytes());
+        data.extend_from_slice(key);
+        match &self.peer {
+            CancelTarget::Tcp(addr) => {
+                let mut stream = std::net::TcpStream::connect_timeout(addr, Duration::from_secs(10)).map_err(client_io)?;
+                stream.write_all(&data).map_err(client_io)
+            }
+            #[cfg(unix)]
+            CancelTarget::Unix(path) => {
+                let mut stream = std::os::unix::net::UnixStream::connect(path).map_err(client_io)?;
+                stream.write_all(&data).map_err(client_io)
+            }
+        }
     }
 
     #[allow(unused_variables)]
@@ -161,7 +180,7 @@ fn read_error(r: &mut MsgReader<'_>) -> Result<ErrorFields> {
     r.finish()?; Ok(ErrorFields { fields })
 }
 impl WireClient {
-    fn startup(stream: Stream, peer: Option<SocketAddr>, user: &str, database: &str, password: Option<&str>) -> Result<Self> {
+    fn startup(stream: Stream, peer: CancelTarget, user: &str, database: &str, password: Option<&str>) -> Result<Self> {
         if user.contains('\0') || database.contains('\0') { return Err(protocol("invalid startup parameter")); }
         let mut client = Self { stream, params: Vec::new(), key: None, status: b'I', peer };
         client.set_timeout(Some(Duration::from_secs(10)))?;
@@ -221,5 +240,48 @@ mod safety_tests {
         for len in [0u32,3,268_435_457,u32::MAX] { let mut bytes=vec![b'D'];bytes.extend_from_slice(&len.to_be_bytes());assert_eq!(read_frame(&mut &bytes[..]).unwrap_err().sqlstate.code(),"08P01"); }
         assert!(read_frame(&mut &b""[..]).unwrap().is_none());
         assert!(read_frame(&mut &b"D\0\0"[..]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_over_unix_socket_sends_cancel_request_frame() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pg.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind unix");
+        let expected_pid = 4242i32;
+        let expected_key = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept startup");
+            let mut len_buf = [0u8; 4];
+            conn.read_exact(&mut len_buf).expect("startup len");
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len - 4];
+            conn.read_exact(&mut body).expect("startup body");
+            conn.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]).expect("auth ok");
+            let mut k = vec![b'K'];
+            k.extend_from_slice(&((8 + expected_key.len()) as u32).to_be_bytes());
+            k.extend_from_slice(&expected_pid.to_be_bytes());
+            k.extend_from_slice(&expected_key);
+            conn.write_all(&k).expect("key data");
+            conn.write_all(&[b'Z', 0, 0, 0, 5, b'I']).expect("rfq");
+            conn.flush().expect("flush");
+
+            let (mut cancel_conn, _) = listener.accept().expect("accept cancel");
+            let mut frame = Vec::new();
+            cancel_conn.read_to_end(&mut frame).expect("read cancel");
+            frame
+        });
+
+        let client = WireClient::connect_unix(&path, "postgres", "postgres", None).expect("connect_unix");
+        assert_eq!(client.backend_key(), Some((expected_pid, &expected_key[..])));
+        client.cancel().expect("cancel over unix");
+        let frame = server.join().expect("server thread");
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&((12 + expected_key.len()) as u32).to_be_bytes());
+        expected.extend_from_slice(&80_877_102u32.to_be_bytes());
+        expected.extend_from_slice(&expected_pid.to_be_bytes());
+        expected.extend_from_slice(&expected_key);
+        assert_eq!(frame, expected);
     }
 }

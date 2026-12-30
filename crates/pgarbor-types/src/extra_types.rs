@@ -58,7 +58,7 @@ const MONEY_NSYMBOL: &[u8] = b"-";
 const MONEY_GROUP: i64 = 3;
 
 /// `aclitem` privilege letters in bit order (`ACL_ALL_RIGHTS_STR`).
-const ACL_ALL_RIGHTS: &[u8] = b"arwdDxtXUCTcsAm";
+pub(crate) const ACL_ALL_RIGHTS: &[u8] = b"arwdDxtXUCTcsAm";
 /// `NAMEDATALEN - 1`: the longest identifier `getid` accepts.
 const ACL_NAME_MAX: usize = 63;
 
@@ -912,7 +912,7 @@ pub(crate) fn is_acl_value(value: &str) -> bool {
 }
 
 /// Split an `aclitem` value into grantee, privileges and grantor.
-fn acl_value_parts(value: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn acl_value_parts(value: &str) -> Option<(&str, &str, &str)> {
     // A quoted name may hold either separator.
     let sep = |s: &str, sep: char| {
         let mut quoted = false;

@@ -454,18 +454,47 @@ impl<'a> CatalogTxn<'a> {
         self.put(CatalogObject::Relation(r))
     }
 
-    /// Change the ACLs of a relation, persisted or built in (`apply` must touch nothing else).
+    /// Change the ACLs of a relation, persisted, TOAST, or built in (`apply` must touch nothing else).
     pub fn update_relation_acl(&mut self, oid: Oid, apply: impl FnOnce(&mut Relation) -> Result<()>) -> Result<()> {
-        let Some(builtin) = crate::builtin::builtin_relation(oid) else { return self.update_relation(oid, apply) };
-        let mut r = builtin.clone();
-        if let Some(crate::model::ExtObject::BuiltinRelationAcl(a)) = self.data.ext.get(&oid) {
-            a.apply_to(&mut r);
+        if let Some(builtin) = crate::builtin::builtin_relation(oid)
+            .or_else(|| crate::builtin::system_toasts::system_toast_table(oid))
+        {
+            let mut r = builtin.clone();
+            if let Some(crate::model::ExtObject::BuiltinRelationAcl(a)) = self.data.ext.get(&oid) {
+                a.apply_to(&mut r);
+            }
+            apply(&mut r)?;
+            let columns = r.column_acls().map(|(attnum, acl)| (attnum, acl.clone())).collect();
+            let tablespace = Some(r.tablespace).filter(|space| *space != builtin.tablespace);
+            let stored = crate::model::BuiltinRelationAcl { oid, acl: r.acl, columns, tablespace };
+            return self.put(CatalogObject::Ext(crate::model::ExtObject::BuiltinRelationAcl(stored)));
         }
-        apply(&mut r)?;
-        let columns = r.column_acls().map(|(attnum, acl)| (attnum, acl.clone())).collect();
-        let tablespace = Some(r.tablespace).filter(|space| *space != builtin.tablespace);
-        let stored = crate::model::BuiltinRelationAcl { oid, acl: r.acl, columns, tablespace };
-        self.put(CatalogObject::Ext(crate::model::ExtObject::BuiltinRelationAcl(stored)))
+        if self.data.relations.contains_key(&oid) {
+            return self.update_relation(oid, apply);
+        }
+        let owner_oid = self
+            .data
+            .relations
+            .iter()
+            .find(|(_, r)| r.toast.as_ref().is_some_and(|t| t.table == oid))
+            .map(|(o, _)| *o)
+            .ok_or_else(|| crate::errors::cache_lookup_failed("relation", oid))?;
+        let (mut toast_rel, _) = self
+            .data
+            .relations
+            .get(&owner_oid)
+            .and_then(Relation::toast_objects)
+            .ok_or_else(|| crate::errors::cache_lookup_failed("relation", oid))?;
+        apply(&mut toast_rel)?;
+        let acl = toast_rel.acl.clone();
+        let column_acls = toast_rel.column_acls().map(|(attnum, a)| (attnum, a.clone())).collect();
+        self.update_relation(owner_oid, |owner| {
+            if let Some(toast) = &mut owner.toast {
+                toast.acl = acl;
+                toast.column_acls = column_acls;
+            }
+            Ok(())
+        })
     }
 
     /// Modify a persisted index.

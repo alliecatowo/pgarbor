@@ -142,6 +142,8 @@ pub enum ObjectRef {
     Policy { name: Ident, table: ObjectName },
     /// ACCESS METHOD, SERVER, FOREIGN DATA WRAPPER, TEXT SEARCH DICTIONARY / CONFIGURATION (keyword upper-case).
     Named { keyword: String, name: ObjectName },
+    /// TRANSFORM FOR type LANGUAGE lang.
+    Transform { for_type: DataType, language: Ident },
     /// Other keywords we recognize but do not support as members (`LANGUAGE x`, `SERVER x`, ...).
     Other { keyword: String },
 }

@@ -37,6 +37,7 @@ pub mod formatting;
 pub mod func;
 pub mod geometry;
 mod guc_flags;
+pub(crate) mod hash_builtin;
 pub mod io;
 pub mod join_key;
 pub mod json;

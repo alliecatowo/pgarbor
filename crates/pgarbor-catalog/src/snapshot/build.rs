@@ -361,7 +361,9 @@ impl CatalogSnapshot {
         }
         for object in data.ext.values() {
             let crate::model::ExtObject::BuiltinRelationAcl(a) = object else { continue };
-            if let Some(mut rel) = crate::builtin::builtin_relation(a.oid).cloned() {
+            let base = crate::builtin::builtin_relation(a.oid)
+                .or_else(|| crate::builtin::system_toasts::system_toast_table(a.oid));
+            if let Some(mut rel) = base.cloned() {
                 a.apply_to(&mut rel);
                 idx.regranted.insert(a.oid, rel);
             }
