@@ -63,15 +63,24 @@ impl Write for DeadlineStream {
     }
 }
 
+pub(crate) struct HttpRequest<'a> {
+    pub(crate) method: &'a str,
+    pub(crate) target: &'a str,
+    pub(crate) headers: &'a [(String, String)],
+    pub(crate) body: &'a [u8],
+}
+
 pub(crate) fn send_http_once_deadline(
     ep: &ParsedEndpoint, method: &str, target: &str, headers: &[(String, String)], body: &[u8], deadline: Instant, max_body: usize,
 ) -> std::result::Result<HttpResponse, (PgError, bool)> {
-    send_http_once_deadline_for(ep, "S3", method, target, headers, body, deadline, max_body)
+    let req = HttpRequest { method, target, headers, body };
+    send_http_once_deadline_for(ep, "S3", &req, deadline, max_body)
 }
 
 pub(crate) fn send_http_once_deadline_for(
-    ep: &ParsedEndpoint, service: &'static str, method: &str, target: &str, headers: &[(String, String)], body: &[u8], deadline: Instant, max_body: usize,
+    ep: &ParsedEndpoint, service: &'static str, req: &HttpRequest<'_>, deadline: Instant, max_body: usize,
 ) -> std::result::Result<HttpResponse, (PgError, bool)> {
+    let HttpRequest { method, target, headers, body } = *req;
     let addrs = resolve_with_deadline(&ep.host, ep.port, deadline)
         .map_err(|e| io_err(&format!("resolve {service} {}", ep.host), &e))?;
     let (mut stream, mut last_err, mut saw_non_retryable) = (None, None, false);

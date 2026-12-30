@@ -175,7 +175,13 @@ impl Session {
         if let (Some(t0), Ok(o)) = (pgss_t0, &outcome) {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let qid = query_id.unwrap_or_else(|| crate::query_id::query_id(sql));
-            pgss.record_exec(self.user_oid, self.database_oid, qid, true, sql, elapsed_ms, o.result.rows().len() as i64);
+            let key = crate::pg_stat_statements::PgssKey {
+                userid: self.user_oid,
+                dbid: self.database_oid,
+                queryid: qid,
+                toplevel: true,
+            };
+            pgss.record_exec(key, sql, elapsed_ms, o.result.rows().len() as i64);
         }
         let finished = now_unix_us() / 1000;
         let state = match &outcome {
@@ -329,7 +335,13 @@ impl Session {
         if let (Some(t0), Ok(o)) = (pgss_t0, &outcome) {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let qid = crate::query_id::query_id(sql);
-            pgss.record_exec(self.user_oid, self.database_oid, qid, true, sql, elapsed_ms, o.result.rows().len() as i64);
+            let key = crate::pg_stat_statements::PgssKey {
+                userid: self.user_oid,
+                dbid: self.database_oid,
+                queryid: qid,
+                toplevel: true,
+            };
+            pgss.record_exec(key, sql, elapsed_ms, o.result.rows().len() as i64);
         }
         let finished = now_unix_us() / 1000;
         let state = match &outcome {

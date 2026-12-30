@@ -19,7 +19,8 @@ use pgarbor_types::{Datum, TypeId};
 use super::{
     apply_env_gucs, cached_io_config, cached_plan_options, cached_plpgsql_extra_checks,
     cached_search_path, cached_static_env, cached_track_counts, cached_transform_null_equals,
-    columns_to_infos, now_pg_us, plpgsql_evaluator, ExecSideEffects, PG_EPOCH_OFFSET_US,
+    columns_to_infos, now_pg_us, plpgsql_evaluator, ExecSideEffects, PlpgsqlEvalEnv,
+    PG_EPOCH_OFFSET_US,
 };
 #[cfg(test)]
 use super::{cached_txn_defaults, derive_static_env};
@@ -325,16 +326,16 @@ impl Session {
                     .filter(|&ts| ts >= txn_ts)
                     .or_else(|| now_pg_us().ok())
                     .unwrap_or(txn_ts);
-                let eval = plpgsql_evaluator(
-                    self.db.clone(),
-                    self.handle.shared().clone(),
-                    self.database_name().to_string(),
-                    env.clone(),
+                let eval = plpgsql_evaluator(PlpgsqlEvalEnv {
+                    db: self.db.clone(),
+                    shared: self.handle.shared().clone(),
+                    database_name: self.database_name().to_string(),
+                    env: env.clone(),
                     io,
-                    self.rng.get(),
+                    rng: self.rng.get(),
                     statement_ts,
                     txn_ts,
-                );
+                });
                 let _plpgsql_guard = pgarbor_plan::context::install_plpgsql_evaluator(eval);
                 Some(Box::new(move |table| {
                     let _keep = &_plpgsql_guard;
@@ -429,16 +430,16 @@ impl Session {
             kv.set_no_key_update(false);
 
             let plpgsql_guard = (command == "EXPLAIN").then(|| {
-                let eval = plpgsql_evaluator(
-                    db.clone(),
-                    handle.shared().clone(),
-                    database_name.clone(),
-                    env.clone(),
-                    io.clone(),
-                    rng.get(),
+                let eval = plpgsql_evaluator(PlpgsqlEvalEnv {
+                    db: db.clone(),
+                    shared: handle.shared().clone(),
+                    database_name: database_name.clone(),
+                    env: env.clone(),
+                    io: io.clone(),
+                    rng: rng.get(),
                     statement_ts,
                     txn_ts,
-                );
+                });
                 pgarbor_plan::context::install_plpgsql_evaluator(eval)
             });
             let services = SessionServices {

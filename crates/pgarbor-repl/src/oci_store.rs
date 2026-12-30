@@ -19,7 +19,7 @@ use crate::object_store::{ObjectStore, MANIFEST_KEY};
 use crate::object_store_codec::{hex32, sha256_bytes, validate_key, MAX_MANIFEST_BYTES};
 use crate::s3_store::{
     compute_deadline, parse_http_endpoint, reject_ctrl, reject_ctrl_or_space,
-    send_http_once_deadline_for, sleep_backoff, HttpResponse, ParsedEndpoint,
+    send_http_once_deadline_for, sleep_backoff, HttpRequest, HttpResponse, ParsedEndpoint,
 };
 
 /// OCI image manifest media type.
@@ -152,7 +152,8 @@ impl OciObjectStore {
         let hdrs = self.base_headers(content_type, accept);
         let mut last_err = None;
         for attempt in 0..=self.cfg.max_retries {
-            match send_http_once_deadline_for(&self.ep, "OCI", method, target, &hdrs, body, deadline, self.cfg.max_response_bytes) {
+            let req = HttpRequest { method, target, headers: &hdrs, body };
+            match send_http_once_deadline_for(&self.ep, "OCI", &req, deadline, self.cfg.max_response_bytes) {
                 Ok(resp) if (500..=599).contains(&resp.status) && attempt < self.cfg.max_retries => {
                     let err = io_status(format!("OCI HTTP {} on {method} {target}", resp.status));
                     if !sleep_backoff(deadline, attempt) { return Err(err); }
@@ -192,7 +193,8 @@ impl OciObjectStore {
         let mut last_err = None;
         for attempt in 0..=self.cfg.max_retries {
             let can_retry = attempt < self.cfg.max_retries;
-            let post_resp = match send_http_once_deadline_for(&self.ep, "OCI", "POST", &uploads, &post_hdrs, &[], deadline, self.cfg.max_response_bytes) {
+            let post_req = HttpRequest { method: "POST", target: &uploads, headers: &post_hdrs, body: &[] };
+            let post_resp = match send_http_once_deadline_for(&self.ep, "OCI", &post_req, deadline, self.cfg.max_response_bytes) {
                 Ok(r) if (500..=599).contains(&r.status) && can_retry => {
                     let err = io_status(format!("OCI POST upload HTTP {}", r.status));
                     if !sleep_backoff(deadline, attempt) { return Err(err); }
@@ -213,7 +215,8 @@ impl OciObjectStore {
             let loc = post_resp.header("location")
                 .ok_or_else(|| io_status("OCI POST upload 202 response missing Location header"))?;
             let put_target = resolve_upload_location(loc, &self.ep, &uploads, hex)?;
-            match send_http_once_deadline_for(&self.ep, "OCI", "PUT", &put_target, &put_hdrs, data, deadline, self.cfg.max_response_bytes) {
+            let put_req = HttpRequest { method: "PUT", target: &put_target, headers: &put_hdrs, body: data };
+            match send_http_once_deadline_for(&self.ep, "OCI", &put_req, deadline, self.cfg.max_response_bytes) {
                 Ok(r) if matches!(r.status, 200 | 201) => {
                     return verify_response_digest(&r.headers, hex, "PUT blob", true);
                 }

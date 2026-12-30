@@ -148,7 +148,13 @@ impl Session {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let qid = query_id.unwrap_or_else(|| crate::query_id::query_id(text));
             let rows = out.result.rows().len() as i64;
-            pgss.record_exec(self.user_oid, self.database_oid, qid, true, text, elapsed_ms, rows);
+            let key = crate::pg_stat_statements::PgssKey {
+                userid: self.user_oid,
+                dbid: self.database_oid,
+                queryid: qid,
+                toplevel: true,
+            };
+            pgss.record_exec(key, text, elapsed_ms, rows);
         }
 
         shared.interrupts.end_statement();

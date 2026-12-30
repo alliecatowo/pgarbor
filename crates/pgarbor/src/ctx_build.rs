@@ -647,7 +647,7 @@ impl pgarbor_exec::txn::ExecTxn for PlanTimeKv {
     fn subxact_rollback(&mut self, _token: usize) -> Result<()> { Err(plan_time_err()) }
 }
 
-fn plpgsql_evaluator(
+struct PlpgsqlEvalEnv {
     db: crate::database::Database,
     shared: Arc<pgarbor_core::SessionShared>,
     database_name: String,
@@ -656,7 +656,19 @@ fn plpgsql_evaluator(
     rng: u128,
     statement_ts: i64,
     txn_ts: i64,
-) -> pgarbor_plan::context::EvalPlpgsqlFn {
+}
+
+fn plpgsql_evaluator(eval_env: PlpgsqlEvalEnv) -> pgarbor_plan::context::EvalPlpgsqlFn {
+    let PlpgsqlEvalEnv {
+        db,
+        shared,
+        database_name,
+        env,
+        io,
+        rng,
+        statement_ts,
+        txn_ts,
+    } = eval_env;
     std::rc::Rc::new(move |func_oid, args, arg_types, result_ty, collation| {
         let f = env.snapshot().function(func_oid)?.clone();
         if f.language != pgarbor_catalog::builtin::LANG_PLPGSQL

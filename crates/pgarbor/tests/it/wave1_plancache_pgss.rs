@@ -2,7 +2,7 @@
 //! - Part 1A: Protocol `Execute` on portals created by SQL `DECLARE`
 //! - Part 1B: `plancache.rs` dependency-based plan invalidation & PL/pgSQL folded constant stamps
 //! - Part 2: `pg_stat_statements` in-process stats collector
-use pgarbor::pg_stat_statements::{PgssStore, DEFAULT_MAX_ENTRIES};
+use pgarbor::pg_stat_statements::{PgssKey, PgssStore, DEFAULT_MAX_ENTRIES};
 use pgarbor::types::PortalStatus;
 
 use crate::support::open_main as connect;
@@ -159,9 +159,9 @@ fn plpgsql_debug_discard_caches_forces_replan() {
 fn pg_stat_statements_store_tracks_plan_and_exec_and_resets() {
     let store = PgssStore::new(DEFAULT_MAX_ENTRIES);
     store.record_plan(10, 5, 1234, true, "SELECT * FROM t WHERE a = 1", 0.5);
-    store.record_exec(10, 5, 1234, true, "SELECT * FROM t WHERE a = 1", 1.5, 4);
-    store.record_exec(10, 5, 1234, true, "SELECT * FROM t WHERE a = 2", 3.5, 6);
-    store.record_exec(10, 5, 1234, false, "SELECT * FROM t WHERE a = 3", 0.25, 1);
+    store.record_exec(PgssKey { userid: 10, dbid: 5, queryid: 1234, toplevel: true }, "SELECT * FROM t WHERE a = 1", 1.5, 4);
+    store.record_exec(PgssKey { userid: 10, dbid: 5, queryid: 1234, toplevel: true }, "SELECT * FROM t WHERE a = 2", 3.5, 6);
+    store.record_exec(PgssKey { userid: 10, dbid: 5, queryid: 1234, toplevel: false }, "SELECT * FROM t WHERE a = 3", 0.25, 1);
 
     let rows = store.entries(true, 10, true);
     assert_eq!(rows.len(), 2);
