@@ -218,9 +218,6 @@ pub fn indent(value: &str, document: bool) -> Result<String> {
         }
     })?;
     let doc = &parsed.doc;
-    if doc.has_internal_subset {
-        return Err(PgError::unimplemented("TYP-42", "XMLSERIALIZE INDENT of XML with an internal DTD subset"));
-    }
     let style = serialize::Style { format: true, ascii_text: true, ascii_attr: false };
     let mut out = String::new();
     if parsed.as_document {
@@ -505,5 +502,97 @@ mod tests {
         let err = indent("<a>", true).expect_err("rejected");
         assert_eq!(err.message, "not an XML document");
         assert_eq!(err.sqlstate, SqlState(*b"2200L"));
+    }
+
+    #[test]
+    fn indent_internal_subset_decls_comments_and_pis() {
+        assert_eq!(
+            indent("<!DOCTYPE a [<!ELEMENT a (#PCDATA)>]><a>hi</a>", true).unwrap(),
+            "<!DOCTYPE a [\n<!ELEMENT a (#PCDATA)>\n]>\n<a>hi</a>"
+        );
+        assert_eq!(
+            indent("<!DOCTYPE a [<!ELEMENT a (b)><!ELEMENT b (#PCDATA)><!ATTLIST a id ID #IMPLIED><!ENTITY x \"hello\"><!NOTATION gif SYSTEM \"image/gif\"><?pi data?><!-- c1 --><!-- c2 --><!ENTITY y \"world\">]><a><b>&x;</b></a>", true).unwrap(),
+            "<!DOCTYPE a [\n<!ELEMENT a (b)>\n<!ELEMENT b (#PCDATA)>\n<!ATTLIST a id ID #IMPLIED>\n<!ENTITY x \"hello\">\n<!NOTATION gif SYSTEM \"image/gif\">\n<?pi data?><!-- c1 --><!-- c2 --><!ENTITY y \"world\">\n]>\n<a>\n  <b>&x;</b>\n</a>"
+        );
+        assert_eq!(
+            indent("<!DOCTYPE a [<!-- c --><!ELEMENT a (#PCDATA)>]><a>hi</a>", true).unwrap(),
+            "<!DOCTYPE a [\n<!-- c --><!ELEMENT a (#PCDATA)>\n]>\n<a>hi</a>"
+        );
+        assert_eq!(
+            indent("<!DOCTYPE a [<!ELEMENT a EMPTY><!-- c -->]><a/>", true).unwrap(),
+            "<!DOCTYPE a [\n<!ELEMENT a EMPTY>\n<!-- c -->]>\n<a/>"
+        );
+        assert_eq!(
+            indent("<!DOCTYPE a [<!ELEMENT a (b*)><!ELEMENT b (#PCDATA)>]><a><b/></a>", true).unwrap(),
+            "<!DOCTYPE a [\n<!ELEMENT a (b*)>\n<!ELEMENT b (#PCDATA)>\n]>\n<a>\n  <b/>\n</a>"
+        );
+        // PI before/between decls matches libxml2 `xmlDtdDumpOutput` (no trailing newline).
+        assert_eq!(
+            indent("<!DOCTYPE a [<!ELEMENT a (#PCDATA)><?pi x?><!ELEMENT b (#PCDATA)>]><a>hi</a>", true).unwrap(),
+            "<!DOCTYPE a [\n<!ELEMENT a (#PCDATA)>\n<?pi x?><!ELEMENT b (#PCDATA)>\n]>\n<a>hi</a>"
+        );
+    }
+
+    #[test]
+    fn indent_internal_subset_empty_and_external() {
+        assert_eq!(indent("<!DOCTYPE a []><a>hi</a>", true).unwrap(), "<!DOCTYPE a>\n<a>hi</a>");
+        assert_eq!(indent("<!DOCTYPE a [   ]><a>hi</a>", true).unwrap(), "<!DOCTYPE a>\n<a>hi</a>");
+        assert_eq!(indent("<!DOCTYPE a [<!-- c -->]><a>hi</a>", true).unwrap(), "<!DOCTYPE a>\n<a>hi</a>");
+        assert_eq!(indent("<!DOCTYPE a [<?pi x?>]><a>hi</a>", true).unwrap(), "<!DOCTYPE a>\n<a>hi</a>");
+        assert_eq!(
+            indent("<!DOCTYPE a SYSTEM 'foo.dtd' [<!ELEMENT a (#PCDATA)>]><a>hi</a>", true).unwrap(),
+            "<!DOCTYPE a SYSTEM \"foo.dtd\" [\n<!ELEMENT a (#PCDATA)>\n]>\n<a>hi</a>"
+        );
+        assert_eq!(
+            indent("<!DOCTYPE a SYSTEM 'foo\"[bar.dtd' [<!ELEMENT a (#PCDATA)>]><a>hi</a>", true).unwrap(),
+            "<!DOCTYPE a SYSTEM 'foo\"[bar.dtd' [\n<!ELEMENT a (#PCDATA)>\n]>\n<a>hi</a>"
+        );
+        assert_eq!(
+            indent("<!DOCTYPE a PUBLIC \"-//W3C//DTD X//EN\" 'foo.dtd' [<!ELEMENT a (#PCDATA)>]><a>hi</a>", true).unwrap(),
+            "<!DOCTYPE a PUBLIC \"-//W3C//DTD X//EN\" \"foo.dtd\" [\n<!ELEMENT a (#PCDATA)>\n]>\n<a>hi</a>"
+        );
+        assert_eq!(
+            indent("<!DOCTYPE a SYSTEM \"foo.dtd\" []><a>hi</a>", true).unwrap(),
+            "<!DOCTYPE a SYSTEM \"foo.dtd\">\n<a>hi</a>"
+        );
+    }
+
+    #[test]
+    fn indent_internal_subset_quoted_delimiters_and_eol() {
+        let src = "<!DOCTYPE a [<!ENTITY x \"a>b]c--d\"><!ATTLIST a attr CDATA '1>2]3'><!-- x>y]z --><?pi p>q]r?>]><a>&x;</a>";
+        assert_eq!(
+            indent(src, true).unwrap(),
+            "<!DOCTYPE a [\n<!ENTITY x \"a>b]c--d\">\n<!ATTLIST a attr CDATA '1>2]3'>\n<!-- x>y]z --><?pi p>q]r?>]>\n<a>&x;</a>"
+        );
+        assert_eq!(
+            indent("<!DOCTYPE a [\r\n<!ELEMENT a (#PCDATA)>\r\n]><a>hi\r\nthere</a>", true).unwrap(),
+            "<!DOCTYPE a [\n<!ELEMENT a (#PCDATA)>\n]>\n<a>hi\nthere</a>"
+        );
+    }
+
+    #[test]
+    fn indent_internal_subset_entity_ref_content_mode_decl_and_no_indent() {
+        // Entity ref as mixed sibling suppresses inner indentation.
+        assert_eq!(
+            indent("<!DOCTYPE a [<!ENTITY x \"hello\">]><a>&x;<b/></a>", true).unwrap(),
+            "<!DOCTYPE a [\n<!ENTITY x \"hello\">\n]>\n<a>&x;<b/></a>"
+        );
+        // CONTENT mode treats a leading DOCTYPE as a document and keeps the trailing newline.
+        assert_eq!(
+            indent("<!DOCTYPE a [<!ENTITY x \"hi\">]><a>&x;</a>", false).unwrap(),
+            "<!DOCTYPE a [\n<!ENTITY x \"hi\">\n]>\n<a>&x;</a>\n"
+        );
+        // XML declaration emits UTF-8 header; non-ASCII stays literal in DTD and is escaped in text.
+        assert_eq!(
+            indent("<?xml version=\"1.0\" standalone=\"yes\"?><!DOCTYPE a [<!ENTITY x \"café\">]><a>café &x;</a>", true).unwrap(),
+            "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n<!DOCTYPE a [\n<!ENTITY x \"café\">\n]>\n<a>caf&#xE9; &x;</a>"
+        );
+        // NO INDENT (format: false) preserves the exact original DOCTYPE text.
+        let raw = "<!DOCTYPE a [<!ELEMENT a (#PCDATA)><!ENTITY x \"hi\">]><a>&x;</a>";
+        let parsed = parse_value(raw, true, false).unwrap();
+        let mut out = String::new();
+        let style = serialize::Style { format: false, ascii_text: false, ascii_attr: false };
+        serialize::node(&mut out, &parsed.doc, 0, style, &[]);
+        assert_eq!(out, "<!DOCTYPE a [<!ELEMENT a (#PCDATA)><!ENTITY x \"hi\">]>\n<a>&x;</a>\n");
     }
 }

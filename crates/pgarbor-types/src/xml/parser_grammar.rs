@@ -344,8 +344,8 @@ impl<'a> Parser<'a> {
             self.halted = true;
             return;
         }
-        let raw = self.s.get(start..self.pos).unwrap_or("").to_string();
-        self.leaf(Kind::Doctype, "", &raw);
+        let raw = self.s.get(start..self.pos).unwrap_or("");
+        self.leaf(Kind::Doctype, "", &normalize_eol(raw));
     }
 
     fn internal_subset(&mut self) {
