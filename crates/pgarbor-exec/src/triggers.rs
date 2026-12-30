@@ -269,7 +269,7 @@ fn call_function(
     let contrib = cx.se.env.snapshot().function(trigger.function).filter(|f| crate::contrib_triggers::is_contrib(f)).cloned();
     if let Some(function) = contrib {
         return crate::stat_counts::call(cx, trigger.function, true, |cx| {
-            crate::contrib_triggers::call(cx, &function, trigger, td, event, old, new, updated)
+            crate::contrib_triggers::call(cx, &function, crate::contrib_triggers::Event { trigger, table: td, event, old, new }, updated)
         });
     }
     crate::stat_counts::call(cx, trigger.function, true, |cx| {

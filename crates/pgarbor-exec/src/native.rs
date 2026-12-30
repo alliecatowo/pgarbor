@@ -48,17 +48,19 @@ pub fn function(file: &str, symbol: &str) -> Result<NativeFunction> {
         .ok_or_else(|| PgError::internal(format!("\"{symbol}\" of \"{file}\" is not a function")))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn call(
-    cx: &mut ExecContext,
-    file: &str,
-    symbol: &str,
-    args: &[Datum],
-    arg_types: &[TypeId],
-    result_type: TypeId,
-    want_set: bool,
-    collation: Oid,
-) -> Result<CallOutput> {
+/// Arguments for a single native `LANGUAGE c` function call.
+pub(crate) struct NativeCallSpec<'a> {
+    pub(crate) file: &'a str,
+    pub(crate) symbol: &'a str,
+    pub(crate) args: &'a [Datum],
+    pub(crate) arg_types: &'a [TypeId],
+    pub(crate) result_type: TypeId,
+    pub(crate) want_set: bool,
+    pub(crate) collation: Oid,
+}
+
+pub(crate) fn call(cx: &mut ExecContext, spec: NativeCallSpec<'_>) -> Result<CallOutput> {
+    let NativeCallSpec { file, symbol, args, arg_types, result_type, want_set, collation } = spec;
     let value = match function(file, symbol)? {
         NativeFunction::Value(f) => f(&mut NativeCall { cx, args, arg_types, result_type, collation })?,
         NativeFunction::Trigger(_) => return Err(PgError::internal(format!("{symbol}: not fired by trigger manager"))),

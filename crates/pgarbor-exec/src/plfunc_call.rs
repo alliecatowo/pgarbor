@@ -13,7 +13,7 @@ use pgarbor_types::context::TypeEnv;
 use pgarbor_types::resolve::coerce::can_coerce_type;
 use pgarbor_types::{oids, Datum, TypeId};
 
-use super::{CallOutput, SqlFnHook, FIRST_USER_OID};
+use super::{CallOutput, CallShape, SqlFnHook, FIRST_USER_OID};
 use crate::context::ExecContext;
 use crate::spi;
 
@@ -175,11 +175,9 @@ pub fn call_sql_function(
     f: &Function,
     args: &[Datum],
     arg_types: &[TypeId],
-    result_type: TypeId,
-    collation: Oid,
-    want_set: bool,
-    const_args: bool,
+    shape: CallShape,
 ) -> Result<CallOutput> {
+    let CallShape { result_type, collation, want_set, const_args } = shape;
     // Taken before any statement of the body runs, which may call other functions.
     let record_desc = cx.stmt.record_desc.take();
     let stmts = match &f.sql_body {
@@ -349,8 +347,6 @@ pub fn call_sql_function(
     }
     let fields = initial_fields.or_else(|| result_fields(cx, f, result_type, arg_types));
     let col_types: Vec<TypeId> = last.columns.iter().map(|c| c.type_id).collect();
-    // A scan of the function gives the columns it expects.
-    let as_returned = record_desc.is_some();
     // A `record` function takes its row shape from the caller's column definition list.
     let fields = match fields {
         None if result_type.oid == oids::RECORD => match record_desc {
@@ -366,18 +362,15 @@ pub fn call_sql_function(
     };
     let mut out = Vec::new();
     let take = if f.retset || want_set { last.rows.len() } else { last.rows.len().min(1) };
+    let row_shape = ResultShape {
+        col_types: &col_types,
+        result_type,
+        fields: fields.as_deref(),
+        initial_layout: initial_layout.as_ref(),
+        inline,
+    };
     for row in last.rows.into_iter().take(take) {
-        let shaped = shape_result_row(
-            cx,
-            f,
-            row,
-            &col_types,
-            result_type,
-            fields.as_deref(),
-            initial_layout.as_ref(),
-            inline,
-            as_returned,
-        );
+        let shaped = shape_result_row(cx, f, row, &row_shape);
         out.push(shaped.map_err(|e| {
             // A shape mismatch is found where PG checks the body: while inlining it, else in the statement.
             if e.sqlstate.code() != "42P13" || e.context.is_some() {
@@ -428,21 +421,22 @@ fn check_record_columns(cx: &ExecContext, f: &Function, stmt: usize, actual: &[T
 /// CALL of a SQL procedure: `result_type` is `record` when it has OUT / INOUT parameters (their
 /// values come from the final statement's first row), else `void`.
 pub fn call_sql_function_for_call(cx: &mut ExecContext, f: &Function, args: &[Datum], arg_types: &[TypeId], result_type: TypeId) -> Result<Datum> {
-    Ok(call_sql_function(cx, f, args, arg_types, result_type, 0, false, false)?.into_scalar())
+    let shape = CallShape { result_type, collation: 0, want_set: false, const_args: false };
+    Ok(call_sql_function(cx, f, args, arg_types, shape)?.into_scalar())
+}
+
+/// Target return shape computed once before shaping each row of the final statement.
+struct ResultShape<'a> {
+    col_types: &'a [TypeId],
+    result_type: TypeId,
+    fields: Option<&'a [(String, TypeId)]>,
+    initial_layout: Option<&'a crate::record_check::RowLayout>,
+    inline: bool,
 }
 
 /// Turn one row of the final statement into the function's result value (PG `check_sql_fn_retval`).
-fn shape_result_row(
-    cx: &mut ExecContext,
-    f: &Function,
-    mut row: Vec<Datum>,
-    col_types: &[TypeId],
-    result_type: TypeId,
-    fields: Option<&[(String, TypeId)]>,
-    initial_layout: Option<&crate::record_check::RowLayout>,
-    inline: bool,
-    _as_returned: bool,
-) -> Result<Datum> {
+fn shape_result_row(cx: &mut ExecContext, f: &Function, mut row: Vec<Datum>, shape: &ResultShape<'_>) -> Result<Datum> {
+    let ResultShape { col_types, result_type, fields, initial_layout, inline } = *shape;
     let mismatch = |cx: &ExecContext, actual: TypeId| {
         let e = PgError::new(
             SqlState(*b"42P13"),

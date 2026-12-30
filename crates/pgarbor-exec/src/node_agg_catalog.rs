@@ -49,10 +49,9 @@ impl SupportFunction {
 
     pub(super) fn call(&self, ex: &mut Executor, args: Vec<Datum>, types: &[TypeId], result: TypeId, collation: Oid) -> Result<Datum> {
         if let Some(function) = &self.user_function {
-            return crate::plfunc::call_checked_function(
-                &mut *ex.cx, function.as_ref().clone(), args, types.to_vec(), result, false, false, collation,
-            )
-            .map(|output| output.into_scalar());
+            let shape = crate::plfunc::CallShape { result_type: result, collation, want_set: false, const_args: false };
+            return crate::plfunc::call_checked_function(&mut *ex.cx, function.as_ref().clone(), args, types.to_vec(), shape)
+                .map(|output| output.into_scalar());
         }
         let handle = resolve_support_handle(ex, self.oid)?;
         call_collated(ex, &handle, &args, types, result, collation)

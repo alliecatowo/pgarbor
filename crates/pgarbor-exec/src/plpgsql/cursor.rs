@@ -226,7 +226,7 @@ impl Interp {
                 Ok(read.next())
             };
             cx.stmt.writable_loops += u32::from(writes.get());
-            let flow = self.loop_over(cx, label, targets, &types, &names, &mut next, body);
+            let flow = self.loop_over(cx, super::stmt::LoopSpec { label, targets, types: &types, names: &names, body }, &mut next);
             cx.stmt.writable_loops -= u32::from(writes.get());
             flow
         });
@@ -395,7 +395,7 @@ impl Interp {
                 Ok(fetch_plpgsql(cx, &name, Direction::Forward, 1, true)?.0.pop())
             };
             cx.stmt.writable_loops += u32::from(writes.get());
-            let flow = self.loop_over(cx, label, &[t], &types, &names, &mut next, body);
+            let flow = self.loop_over(cx, super::stmt::LoopSpec { label, targets: &[t], types: &types, names: &names, body }, &mut next);
             cx.stmt.writable_loops -= u32::from(writes.get());
             flow
         })();

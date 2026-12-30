@@ -18,19 +18,33 @@ use crate::spi::SpiResult;
 /// Evaluated `USING` arguments for a dynamic PL/pgSQL query.
 pub(in crate::plpgsql) type PlQueryArgs = Vec<(Datum, TypeId)>;
 
+/// Target variables, column metadata, and body for [`Interp::loop_over`].
+pub struct LoopSpec<'a> {
+    pub label: &'a Option<String>,
+    pub targets: &'a [PlTarget],
+    pub types: &'a [TypeId],
+    pub names: &'a [String],
+    pub body: &'a [PlStmt],
+}
+
+/// Options for storing a query result into `INTO` targets.
+struct IntoSpec<'a> {
+    strict: bool,
+    targets: &'a [PlTarget],
+    is_dml: bool,
+    dynamic: bool,
+    params: &'a [(String, TypeId, Datum)],
+}
+
 impl Interp {
     /// Run `body` for each row `next` gives, assigned to `targets`.
-    #[allow(clippy::too_many_arguments)]
     pub fn loop_over(
         &mut self,
         cx: &mut ExecContext,
-        label: &Option<String>,
-        targets: &[PlTarget],
-        types: &[TypeId],
-        names: &[String],
+        spec: LoopSpec<'_>,
         next: &mut dyn FnMut(&mut ExecContext) -> Result<Option<Vec<Datum>>>,
-        body: &[PlStmt],
     ) -> Result<Flow> {
+        let LoopSpec { label, targets, types, names, body } = spec;
         let mut found = false;
         self.push_scope(label.clone());
         let mut out = Ok(Flow::Normal);
@@ -344,7 +358,8 @@ impl Interp {
     }
 
     /// INTO handling shared by SQL statements and EXECUTE.
-    fn store_into(&mut self, cx: &mut ExecContext, r: SpiResult, strict: bool, targets: &[PlTarget], is_dml: bool, dynamic: bool, params: &[(String, TypeId, Datum)]) -> Result<()> {
+    fn store_into(&mut self, cx: &mut ExecContext, r: SpiResult, spec: IntoSpec<'_>) -> Result<()> {
+        let IntoSpec { strict, targets, is_dml, dynamic, params } = spec;
         let types: Vec<TypeId> = r.columns.iter().map(|c| c.type_id).collect();
         let names: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
         let n = r.rows.len();
@@ -421,7 +436,7 @@ impl Interp {
                 }
                 let any = !r.rows.is_empty();
                 let params = std::mem::take(&mut self.last_refs);
-                self.store_into(cx, r, *strict, targets, is_dml, false, &params)?;
+                self.store_into(cx, r, IntoSpec { strict: *strict, targets, is_dml, dynamic: false, params: &params })?;
                 self.set_found(any);
             }
             None => {
@@ -462,7 +477,7 @@ impl Interp {
             } else {
                 Vec::new()
             };
-            self.store_into(cx, r, *strict, targets, false, true, &params)?;
+            self.store_into(cx, r, IntoSpec { strict: *strict, targets, is_dml: false, dynamic: true, params: &params })?;
         }
         Ok(Flow::Normal)
     }
