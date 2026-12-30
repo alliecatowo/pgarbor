@@ -414,7 +414,11 @@ pub(super) fn resolve_with(
 /// `pg_catalog.<name>(args)` through [`resolve_and_build_call`].
 pub(super) fn pg_call(b: &mut Binder, name: &str, args: Vec<BoundArg>, pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     let n = args.len();
-    resolve_and_build_call(b, Some(PG_CATALOG), name, args, vec![None; n], false, pos, ec)
+    resolve_and_build_call(
+        b,
+        super::CallSpec { schema: Some(PG_CATALOG), name, args, arg_names: vec![None; n], variadic_kw: false, pos },
+        ec,
+    )
 }
 
 /// PG `ParseFuncOrColumn`: an undefined aggregate call with more than one ORDER BY item is a

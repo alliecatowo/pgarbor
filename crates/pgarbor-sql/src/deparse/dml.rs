@@ -94,6 +94,15 @@ fn not_a_query(stmt: &BoundStatement) -> PgError {
     PgError::internal(format!("cannot print a {} statement as part of a definition", stmt.tag()))
 }
 
+struct DmlScope<'a> {
+    range_table: &'a [RangeEntry],
+    from: &'a [FromItem],
+    ctes: &'a [BoundCte],
+    outer: Option<&'a dyn ColumnNamer>,
+    enclosing: &'a [String],
+    merge_action_rt: u32,
+}
+
 impl<'e> Printer<'e> {
     /// `get_query_def` for any query-like statement, starting at the current indent level.
     pub(super) fn statement(
@@ -104,17 +113,22 @@ impl<'e> Printer<'e> {
     ) -> Result<()> {
         match stmt {
             BoundStatement::Query(q) => self.query_def(q, outer, enclosing, true, None, false),
-            BoundStatement::Insert(i) => {
-                self.dml(&i.range_table, &[], &i.ctes, outer, enclosing, 0, |p, scope, enc| p.insert_def(i, scope, enc))
-            }
-            BoundStatement::Update(u) => {
-                self.dml(&u.range_table, &u.from, &u.ctes, outer, enclosing, 0, |p, scope, enc| p.update_def(u, scope, enc))
-            }
-            BoundStatement::Delete(d) => {
-                self.dml(&d.range_table, &d.using, &d.ctes, outer, enclosing, 0, |p, scope, enc| p.delete_def(d, scope, enc))
-            }
-            BoundStatement::Merge(m) => self
-                .dml(&m.range_table, std::slice::from_ref(&m.source), &m.ctes, outer, enclosing, m.action_rt, |p, scope, enc| p.merge_def(m, scope, enc)),
+            BoundStatement::Insert(i) => self.dml(
+                DmlScope { range_table: &i.range_table, from: &[], ctes: &i.ctes, outer, enclosing, merge_action_rt: 0 },
+                |p, scope, enc| p.insert_def(i, scope, enc),
+            ),
+            BoundStatement::Update(u) => self.dml(
+                DmlScope { range_table: &u.range_table, from: &u.from, ctes: &u.ctes, outer, enclosing, merge_action_rt: 0 },
+                |p, scope, enc| p.update_def(u, scope, enc),
+            ),
+            BoundStatement::Delete(d) => self.dml(
+                DmlScope { range_table: &d.range_table, from: &d.using, ctes: &d.ctes, outer, enclosing, merge_action_rt: 0 },
+                |p, scope, enc| p.delete_def(d, scope, enc),
+            ),
+            BoundStatement::Merge(m) => self.dml(
+                DmlScope { range_table: &m.range_table, from: std::slice::from_ref(&m.source), ctes: &m.ctes, outer, enclosing, merge_action_rt: m.action_rt },
+                |p, scope, enc| p.merge_def(m, scope, enc),
+            ),
             BoundStatement::Notify { channel, payload } => {
                 // `get_utility_query_def`
                 self.keyword("", 0, PRETTYINDENT_STD, 1);
@@ -133,14 +147,10 @@ impl<'e> Printer<'e> {
     /// The common frame of a DML statement: its names, its WITH clause and the indent of its first line.
     fn dml(
         &mut self,
-        range_table: &[RangeEntry],
-        from: &[FromItem],
-        ctes: &[BoundCte],
-        outer: Option<&dyn ColumnNamer>,
-        enclosing: &[String],
-        merge_action_rt: u32,
+        ctx: DmlScope<'_>,
         body: impl FnOnce(&mut Self, &ScopeNamer<'_>, &[String]) -> Result<()>,
     ) -> Result<()> {
+        let DmlScope { range_table, from, ctes, outer, enclosing, merge_action_rt } = ctx;
         let saved_level = self.level;
         let cols: Vec<Vec<String>> = range_table.iter().map(|e| entry_cols(self.env, e)).collect();
         let mut joins = join_names(from, range_table, &cols);

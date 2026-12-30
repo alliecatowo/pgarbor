@@ -148,10 +148,20 @@ pub fn bind_in_subquery(b: &mut Binder, e: &Expr, q: &Query, negated: bool, op_p
     Ok(if negated { BoundExpr::not(link) } else { link })
 }
 
+/// Parameters for [`bind_any_all_subquery`].
+pub struct QuantifiedSubquery<'a> {
+    pub left: &'a Expr,
+    pub op: &'a BinaryOperator,
+    pub marked: Option<&'a str>,
+    pub query: &'a Query,
+    pub is_all: bool,
+    pub op_pos: Option<u32>,
+}
+
 /// `AnyOp`/`AllOp` whose right side is `Expr::Subquery`.
 /// `marked` is the operator the parser carries beside the sub-query, when sqlparser cannot quantify it.
-#[allow(clippy::too_many_arguments)]
-pub fn bind_any_all_subquery(b: &mut Binder, left: &Expr, op: &BinaryOperator, marked: Option<&str>, q: &Query, is_all: bool, op_pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
+pub fn bind_any_all_subquery(b: &mut Binder, sub: QuantifiedSubquery<'_>, ec: ExprCtx) -> Result<BoundExpr> {
+    let QuantifiedSubquery { left, op, marked, query: q, is_all, op_pos } = sub;
     check_sublinks_allowed(ec, op_pos)?;
     let op_name = match marked {
         Some(name) => name.to_string(),

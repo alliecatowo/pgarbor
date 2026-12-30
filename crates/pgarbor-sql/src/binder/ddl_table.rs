@@ -300,7 +300,11 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
             list.written.push(list.columns.len());
             list.columns.push(column);
         }
-        transform_column(b, def, written, ct, spec.extra.of_type.is_some(), &table, &mut list, i)?;
+        transform_column(
+            b,
+            ColumnTransform { def, written, ct, typed: spec.extra.of_type.is_some(), table: &table, entry: i },
+            &mut list,
+        )?;
     }
     for like in layout.likes.iter().filter(|l| l.columns_before >= ct.columns.len()) {
         likes.push(add_like(b, like, ct.partition_by.is_some(), &mut list, &mut comments)?);
@@ -569,7 +573,7 @@ pub(super) use ddl_table_cols::{
 };
 use ddl_table_cols::{
     bind_column_exprs, bind_key_constraints, check_unique_keys_cover_partition_key,
-    pending_constraints, transform_column,
+    pending_constraints, transform_column, ColumnTransform,
 };
 pub use ddl_table_ctas::{
     bind_create_table_as, bind_create_table_as_execute, bind_select_into, ctas_columns,

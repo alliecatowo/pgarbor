@@ -22,7 +22,7 @@ use super::super::expr::bind_expr;
 use super::super::inline_volatility::inlined_volatility;
 use super::super::stored::{
     bind_alter_generated_expr, bind_ddl_column_default, bind_stored_expr, reject_regrole_constants,
-    store_again,
+    store_again, DdlDefaultTarget,
 };
 use super::super::types::{custom_type_pos, is_pseudo_type, resolve_data_type};
 use super::perm::{int_literal, option_value_text, seq_options};
@@ -322,11 +322,9 @@ pub(super) fn cmd_alter_column(
                     b,
                     value,
                     ty,
-                    Some(oid),
-                    &col,
+                    DdlDefaultTarget { table: Some(oid), column: &col, strip_pos: true },
                     &mut Vec::new(),
                     &no_names,
-                    true,
                 )
             })?;
             reject_regrole_constants(&bound)?;

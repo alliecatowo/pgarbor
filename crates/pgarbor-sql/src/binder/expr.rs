@@ -141,7 +141,18 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
                 // gram.y makes `SYSTEM_USER` a call of `pg_catalog.system_user()`.
                 if id.value.eq_ignore_ascii_case("system_user") {
                     let name = "system_user";
-                    return expr_func::resolve_and_build_call(b, None, name, Vec::new(), Vec::new(), false, p, ec);
+                    return expr_func::resolve_and_build_call(
+                        b,
+                        expr_func::CallSpec {
+                            schema: None,
+                            name,
+                            args: Vec::new(),
+                            arg_names: Vec::new(),
+                            variadic_kw: false,
+                            pos: p,
+                        },
+                        ec,
+                    );
                 }
             }
             if id.quote_style.is_none() && RESERVED_BARE_WORDS.contains(&id.value.to_ascii_lowercase().as_str()) {

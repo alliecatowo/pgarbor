@@ -238,17 +238,22 @@ fn default_location(b: &Binder, src: &Expr) -> Option<u32> {
     }
 }
 
+struct BehaviorCtx<'a> {
+    op: SqlJsonOp,
+    column: Option<&'a str>,
+    returning: TypeId,
+}
+
 /// Read `empty` / `error` and check that the function (or column kind) allows them.
 fn behavior(
     b: &mut Binder,
     call: &Call,
     spec: &Jsonb,
     target: &str,
-    op: SqlJsonOp,
-    column: Option<&str>,
-    returning: TypeId,
+    ctx: BehaviorCtx<'_>,
     ec: ExprCtx,
 ) -> Result<Option<JsonBehavior>> {
+    let BehaviorCtx { op, column, returning } = ctx;
     let Some(item) = spec.get_key(target) else { return Ok(None) };
     let pos = number(item, "at");
     let kind = text(item, "b").ok_or_else(broken)?;
@@ -394,8 +399,8 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Opt
             SqlJsonOp::Value => oids::TEXT,
         }),
     };
-    let on_empty = behavior(b, &call, spec, "empty", op, None, returning, ec)?;
-    let on_error = behavior(b, &call, spec, "error", op, None, returning, ec)?;
+    let on_empty = behavior(b, &call, spec, "empty", BehaviorCtx { op, column: None, returning }, ec)?;
+    let on_error = behavior(b, &call, spec, "error", BehaviorCtx { op, column: None, returning }, ec)?;
     let (coerce_from, coercion) = coercion(b, returning)?;
     let expr = SqlJsonExpr {
         op,
@@ -553,8 +558,8 @@ fn level(
             None => jsonpath::canonicalize(&format!("$.{}", pgarbor_types::json::parse::escape_json(&name)))?,
         };
         let ec = ExprCtx::function_in_from();
-        let on_empty = behavior(b, call, column, "empty", op, Some(&name), ty, ec)?;
-        let on_error = behavior(b, call, column, "error", op, Some(&name), ty, ec)?;
+        let on_empty = behavior(b, call, column, "empty", BehaviorCtx { op, column: Some(&name), returning: ty }, ec)?;
+        let on_error = behavior(b, call, column, "error", BehaviorCtx { op, column: Some(&name), returning: ty }, ec)?;
         let (coerce_from, coercion) = coercion(b, ty)?;
         let expr = SqlJsonExpr {
             op,

@@ -178,7 +178,11 @@ pub(super) fn bind_any_all(
     };
     if let Expr::Subquery(q) = operand {
         let name = marked.map(|(name, ..)| name);
-        return expr_sublink::bind_any_all_subquery(b, left, op, name, q, is_all, op_pos, ec);
+        return expr_sublink::bind_any_all_subquery(
+            b,
+            expr_sublink::QuantifiedSubquery { left, op, marked: name, query: q, is_all, op_pos },
+            ec,
+        );
     }
     expr_ops::bind_any_all_array(b, left, op, right, is_all, op_pos, ec)
 }

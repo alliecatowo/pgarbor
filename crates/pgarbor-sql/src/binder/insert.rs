@@ -225,7 +225,8 @@ fn bind_insert_in_scope(b: &mut Binder, ins: &Insert) -> Result<BoundInsert> {
                     implicit_cols.as_slice()
                 }
             };
-            bind_source(b, query, &target, target_rt, cols, explicit.is_some(), overriding, &mut written_rows)?
+            let dst = InsertTargets { target: &target, target_rt, cols, explicit: explicit.is_some(), overriding };
+            bind_source(b, query, dst, &mut written_rows)?
         }
     };
 
@@ -297,20 +298,24 @@ pub(super) fn implicit_column_list(target: &TargetTable) -> Vec<i16> {
     target.live_columns().map(|c| c.attnum).collect()
 }
 
+struct InsertTargets<'a> {
+    target: &'a TargetTable,
+    target_rt: u32,
+    cols: &'a [InsertCol],
+    explicit: bool,
+    overriding: Option<Overriding>,
+}
+
 /// Bind the row source. Returns the source and the target attnums it fills, in source order.
 /// With an implicit column list and fewer expressions than columns, only the leading columns are
 /// filled and the rest take their defaults (PG `transformInsertRow` allows this without a list).
-#[allow(clippy::too_many_arguments)]
 fn bind_source(
     b: &mut Binder,
     query: &Query,
-    target: &TargetTable,
-    target_rt: u32,
-    cols: &[InsertCol],
-    explicit: bool,
-    overriding: Option<Overriding>,
+    dst: InsertTargets<'_>,
     written_rows: &mut Vec<Vec<BoundExpr>>,
 ) -> Result<(InsertSource, Vec<i16>, bool)> {
+    let InsertTargets { target, target_rt, cols, explicit, overriding } = dst;
     let plain = query.with.is_none()
         && query.order_by.is_none()
         && query.limit_clause.is_none()

@@ -35,19 +35,17 @@ fn field_access(id: &Ident) -> AccessExpr {
     AccessExpr::Dot(Expr::Identifier(id.clone()))
 }
 
+pub(super) struct AssignState<'a> {
+    pub target: &'a TargetTable,
+    pub target_rt: u32,
+    pub seen: &'a mut Vec<i16>,
+    pub subscripted: &'a mut Vec<(i16, usize)>,
+    pub out: &'a mut Vec<Assignment>,
+}
+
 /// Bind one indirected target. `name` is either the marked form (`col.<marker>`, with the path and
 /// value in `call`) or a plain `col.field..` whose value is `call` itself.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn bind(
-    b: &mut Binder,
-    name: &ObjectName,
-    call: &Expr,
-    target: &TargetTable,
-    target_rt: u32,
-    seen: &mut Vec<i16>,
-    subscripted: &mut Vec<(i16, usize)>,
-    out: &mut Vec<Assignment>,
-) -> Result<()> {
+pub(super) fn bind(b: &mut Binder, name: &ObjectName, call: &Expr, st: &mut AssignState<'_>) -> Result<()> {
     let pos = b.pos(name);
     let marked = is_subscript_target(name);
     let (root, chain, value): (Ident, Vec<AccessExpr>, &Expr) = if marked {
@@ -66,8 +64,8 @@ pub(super) fn bind(
         let first = ids.next().ok_or_else(|| diag::syntax("syntax error", pos))?;
         (first.clone(), ids.map(field_access).collect(), call)
     };
-    let col = resolve_root(b, target, target_rt, &root, &chain)?;
-    let entry = insert_target::bind_path(b, target, root, chain.into_iter(), pos, true)?;
+    let col = resolve_root(b, st.target, st.target_rt, &root, &chain)?;
+    let entry = insert_target::bind_path(b, st.target, root, chain.into_iter(), pos, true)?;
 
     if is_default_keyword(value) {
         return Err(insert_target::default_error(&entry));
@@ -76,7 +74,7 @@ pub(super) fn bind(
     let kind = entry.indirect().ok_or_else(|| PgError::internal("indirected SET target without indirection"))?;
     let arg = bind_arg(b, value, ExprCtx::update_set())?;
     let value = insert_target::coerce_indirect(b, &arg, &col.name, required, &kind)?;
-    place(b, &col, &entry, value, target_rt, pos, seen, subscripted, out)
+    place(b, &col, &entry, value, pos, st)
 }
 
 /// The column of an indirected target. It is checked first: a name that is no column takes no indirection.
@@ -93,21 +91,17 @@ fn resolve_root(b: &mut Binder, target: &TargetTable, target_rt: u32, root: &Ide
 }
 
 /// Put `value` at `entry`'s path into the value that column `col` already has in this statement.
-#[allow(clippy::too_many_arguments)]
 fn place(
     b: &mut Binder,
     col: &SetCol,
     entry: &InsertCol,
     value: BoundExpr,
-    target_rt: u32,
     pos: Option<u32>,
-    seen: &mut Vec<i16>,
-    subscripted: &mut Vec<(i16, usize)>,
-    out: &mut Vec<Assignment>,
+    st: &mut AssignState<'_>,
 ) -> Result<()> {
-    let previous = subscripted.iter().find(|(attnum, _)| *attnum == col.attnum).map(|&(_, at)| at);
+    let previous = st.subscripted.iter().find(|(attnum, _)| *attnum == col.attnum).map(|&(_, at)| at);
     let existing = previous.and_then(|at| {
-        let a = out.get(at)?;
+        let a = st.out.get(at)?;
         let n = a.targets.iter().position(|t| t.attnum == col.attnum)?;
         match &a.value.kind {
             ExprKind::Row(row) if a.targets.len() > 1 => row.args.get(n).map(|v| (at, n, v.clone())),
@@ -118,17 +112,17 @@ fn place(
         Some((_, _, value)) => value.clone(),
         None => {
             if !b.storing_definition {
-                claim(seen, col)?;
+                claim(st.seen, col)?;
             }
             check_default_only(col, false)?;
             let base = registry::base_type(b.env, col.ty.oid);
-            container_column(b, col, base, target_rt, pos)?
+            container_column(b, col, base, st.target_rt, pos)?
         }
     };
     let value = insert_target::compose(b, container, &entry.path, value)?;
     match existing {
         Some((at, n, _)) => {
-            if let Some(a) = out.get_mut(at) {
+            if let Some(a) = st.out.get_mut(at) {
                 match &mut a.value.kind {
                     ExprKind::Row(row) if a.targets.len() > 1 => {
                         if let Some(slot) = row.args.get_mut(n) {
@@ -140,8 +134,8 @@ fn place(
             }
         }
         None => {
-            subscripted.push((col.attnum, out.len()));
-            out.push(Assignment { targets: vec![col.assign_target()], value });
+            st.subscripted.push((col.attnum, st.out.len()));
+            st.out.push(Assignment { targets: vec![col.assign_target()], value });
         }
     }
     Ok(())
@@ -175,19 +169,14 @@ fn item(b: &mut Binder, name: &ObjectName, target: &TargetTable, target_rt: u32)
 /// `SET (a[1], b, c.f) = source` (PG `transformMultiAssignRef` under `transformAssignmentIndirection`).
 /// A row source becomes one assignment for each target. A sub-SELECT stays one item: its value is a
 /// `Row` of the new column values, each of which selects its field of the one sub-SELECT.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn bind_tuple(
     b: &mut Binder,
     names: &[ObjectName],
     a: &sqlparser::ast::Assignment,
-    target: &TargetTable,
-    target_rt: u32,
-    seen: &mut Vec<i16>,
-    subscripted: &mut Vec<(i16, usize)>,
-    out: &mut Vec<Assignment>,
+    st: &mut AssignState<'_>,
 ) -> Result<()> {
     let pos = b.pos(&a.value);
-    let items = names.iter().map(|n| item(b, n, target, target_rt)).collect::<Result<Vec<Item>>>()?;
+    let items = names.iter().map(|n| item(b, n, st.target, st.target_rt)).collect::<Result<Vec<Item>>>()?;
     if let Some(values) = row_source_items(b, a, items.len())? {
         if values.len() != items.len() {
             return Err(diag::syntax("number of columns does not match number of values", pos));
@@ -195,12 +184,12 @@ pub(super) fn bind_tuple(
         for (it, value) in items.iter().zip(&values) {
             let Some(entry) = &it.entry else {
                 if !b.storing_definition {
-                    claim(seen, &it.col)?;
+                    claim(st.seen, &it.col)?;
                 }
                 let is_default = is_default_keyword(value);
                 let bound = bind_set_value(b, value, &it.col)?;
                 check_default_only(&it.col, is_default)?;
-                out.push(Assignment { targets: vec![it.col.assign_target()], value: bound });
+                st.out.push(Assignment { targets: vec![it.col.assign_target()], value: bound });
                 continue;
             };
             if is_default_keyword(value) {
@@ -209,7 +198,7 @@ pub(super) fn bind_tuple(
             let kind = entry.indirect().ok_or_else(|| PgError::internal("indirected SET target without indirection"))?;
             let arg = bind_arg(b, value, ExprCtx::update_set())?;
             let bound = insert_target::coerce_indirect(b, &arg, &it.col.name, entry.value_ty(it.col.ty), &kind)?;
-            place(b, &it.col, entry, bound, target_rt, pos, seen, subscripted, out)?;
+            place(b, &it.col, entry, bound, pos, st)?;
         }
         return Ok(());
     }
@@ -236,7 +225,7 @@ pub(super) fn bind_tuple(
         let at = targets.iter().position(|c| c.attnum == it.col.attnum);
         let Some(entry) = &it.entry else {
             if !b.storing_definition {
-                claim(seen, &it.col)?;
+                claim(st.seen, &it.col)?;
             }
             targets.push(it.col.clone());
             values.push(selected);
@@ -245,17 +234,17 @@ pub(super) fn bind_tuple(
         let container = match at.and_then(|at| values.get(at)) {
             Some(value) => value.clone(),
             // An earlier item of the list assigned into the column: this one goes on top of what it made.
-            None => match take_previous(out, subscripted, it.col.attnum) {
+            None => match take_previous(st.out, st.subscripted, it.col.attnum) {
                 Some(value) => value,
                 None => {
                     if !b.storing_definition {
-                        claim(seen, &it.col)?;
+                        claim(st.seen, &it.col)?;
                     }
                     let base = registry::base_type(b.env, it.col.ty.oid);
                     if base != it.col.ty.oid {
                         return Err(diag::unsupported_construct("a sub-SELECT assigned into part of a domain column", pos));
                     }
-                    container_column(b, &it.col, base, target_rt, pos)?
+                    container_column(b, &it.col, base, st.target_rt, pos)?
                 }
             },
         };
@@ -278,11 +267,11 @@ pub(super) fn bind_tuple(
     };
     // A later item that assigns into one of these columns goes on top of it.
     for (it, _) in items.iter().zip(&fields).filter(|(it, _)| it.entry.is_some()) {
-        if !subscripted.iter().any(|(attnum, _)| *attnum == it.col.attnum) {
-            subscripted.push((it.col.attnum, out.len()));
+        if !st.subscripted.iter().any(|(attnum, _)| *attnum == it.col.attnum) {
+            st.subscripted.push((it.col.attnum, st.out.len()));
         }
     }
-    out.push(Assignment { targets: targets.iter().map(SetCol::assign_target).collect(), value });
+    st.out.push(Assignment { targets: targets.iter().map(SetCol::assign_target).collect(), value });
     Ok(())
 }
 

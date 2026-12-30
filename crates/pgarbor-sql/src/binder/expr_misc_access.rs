@@ -367,7 +367,15 @@ fn bind_dot(b: &mut Binder, cur: BoundArg, field_expr: &Expr, ec: ExprCtx) -> Re
                     // function the column error stands.
                     let name = b.ident(id);
                     let args = vec![BoundArg::new(cur.expr, cur.pos)];
-                    match super::super::expr_func::resolve_and_build_call(b, None, &name, args, vec![None], false, pos, ec) {
+                    let call = super::super::expr_func::CallSpec {
+                        schema: None,
+                        name: &name,
+                        args,
+                        arg_names: vec![None],
+                        variadic_kw: false,
+                        pos,
+                    };
+                    match super::super::expr_func::resolve_and_build_call(b, call, ec) {
                         Ok(call) => call,
                         Err(e) if e.sqlstate == SqlState::UNDEFINED_FUNCTION => return Err(missing),
                         Err(e) => return Err(e),

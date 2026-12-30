@@ -27,6 +27,7 @@ pub(crate) fn mask(sql: &str, src: &SourceMap, warn: bool, warnings: &mut Vec<Pg
     let b = sql.as_bytes();
     let mut out = b.to_vec();
     let mut values = HashMap::new();
+    let mut state = LiteralMask { warnings, out: &mut out, values: &mut values };
     let mut i = 0;
     while i < b.len() {
         match b[i] {
@@ -34,7 +35,7 @@ pub(crate) fn mask(sql: &str, src: &SourceMap, warn: bool, warnings: &mut Vec<Pg
             b'/' if b.get(i + 1) == Some(&b'*') => i = block_comment_end(b, i),
             b'"' => i = plain_end(b, i),
             b'$' => i = dollar_end(b, i),
-            b'\'' => i = literal(sql, src, i, i, true, warn, warnings, &mut out, &mut values)?,
+            b'\'' => i = literal(sql, src, i, i, warn, &mut state)?,
             c if is_word_start(c) => {
                 let start = i;
                 while i < b.len() && (is_word_start(b[i]) || b[i].is_ascii_digit() || b[i] == b'$') {
@@ -60,10 +61,10 @@ pub(crate) fn mask(sql: &str, src: &SourceMap, warn: bool, warnings: &mut Vec<Pg
                     // Continuations of an `E''` string keep its escape rules.
                     while let Some(next) = continuation(b, i) {
                         i = escape_string_end(b, next);
-                        mask_pairs(b, next, i.saturating_sub(1), &mut out);
+                        mask_pairs(b, next, i.saturating_sub(1), state.out);
                     }
                 } else if word.eq_ignore_ascii_case(b"n") {
-                    i = literal(sql, src, start, i, true, warn, warnings, &mut out, &mut values)?;
+                    i = literal(sql, src, start, i, warn, &mut state)?;
                 } else if word.eq_ignore_ascii_case(b"b") || word.eq_ignore_ascii_case(b"x") {
                     i = plain_end(b, i);
                 }
@@ -129,20 +130,23 @@ fn checked_escape_end(b: &[u8], src: &SourceMap, start: usize, mut open: usize) 
     }
 }
 
+struct LiteralMask<'a> {
+    warnings: &'a mut Vec<PgError>,
+    out: &'a mut [u8],
+    values: &'a mut HashMap<usize, String>,
+}
+
 /// One plain literal whose opening quote is at `quote`, with its continuations. Returns the byte
 /// after it.
-#[allow(clippy::too_many_arguments)]
 fn literal(
     sql: &str,
     src: &SourceMap,
     token: usize,
     quote: usize,
-    mut first: bool,
     warn: bool,
-    warnings: &mut Vec<PgError>,
-    out: &mut [u8],
-    values: &mut HashMap<usize, String>,
+    state: &mut LiteralMask<'_>,
 ) -> Result<usize> {
+    let mut first = true;
     let b = sql.as_bytes();
     let position = src.pos_of_byte(quote);
     let (mut quote, mut token) = (quote, token);
@@ -158,10 +162,10 @@ fn literal(
         let body = &sql[quote + 1..body_end];
         if let Some(slash) = body.find('\\') {
             if warn && first {
-                warnings.push(warning(body.as_bytes().get(slash + 1).copied(), position));
+                state.warnings.push(warning(body.as_bytes().get(slash + 1).copied(), position));
                 first = false;
             }
-            mask_pairs(b, quote, body_end, out);
+            mask_pairs(b, quote, body_end, state.out);
         }
         if closed {
             tokens.push(token);
@@ -175,7 +179,7 @@ fn literal(
                 if escaped {
                     let mut value = escaped_text(&std::mem::take(&mut bytes), src.encoding())?;
                     for token in tokens {
-                        values.insert(token, std::mem::take(&mut value));
+                        state.values.insert(token, std::mem::take(&mut value));
                     }
                 }
                 return Ok(end);
