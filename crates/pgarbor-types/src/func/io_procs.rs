@@ -50,6 +50,9 @@ fn typmod_routine(prosrc: &str) -> Option<ScalarFn> {
 
 /// Matches a proc that is the typinput, typoutput, typsend or typmod routine of a type.
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
+    if proc.prosrc == "domain_in" && proc.nargs == 3 {
+        return Some(FuncImpl::External);
+    }
     let first = *proc.arg_types.first()?;
     let f: ScalarFn = if proc.nargs == 1 && proc.ret == BYTEA
         // The array, range and record routines serve a pseudo-type argument.
@@ -63,8 +66,6 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         output
     } else if proc.prosrc == "array_in" && proc.nargs == 3 && first == CSTRING {
         array_input
-    } else if proc.prosrc == "domain_in" && proc.nargs == 3 {
-        domain_input
     } else if first == CSTRING
         && matches!(proc.nargs, 1 | 3)
         // A routine shared by many types (`array_in`, `enum_in`, ...) does not name its result type.
@@ -165,18 +166,6 @@ fn named_type(ctx: &FuncCtx, oid: Oid) -> Result<crate::registry::TypeInfo> {
     })
 }
 
-/// `domain_in(cstring, domainType oid, typmod int4)`. The argument checks follow PG's `domain_in`;
-/// the input of a real domain (base type input plus its constraints) is not implemented yet.
-fn domain_input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
-    let Some(Datum::Oid(domain)) = args.get(1) else { return Ok(Datum::Null) };
-    let info = named_type(ctx, *domain)?;
-    if info.typtype != b'd' {
-        let shown = crate::names::format_type(ctx.io_ctx().env, *domain, -1)?;
-        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, format!("type {shown} is not a domain")));
-    }
-    Err(PgError::unimplemented("TYP-42", format!("domain_in for domain {}", info.name)))
-}
-
 fn typmod_input<const OID: Oid>(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let array = match args.first() {
         Some(Datum::Array(array)) => array,
@@ -226,5 +215,8 @@ mod tests {
         assert!(!found("float8recv"));
         // `array_in` names its result type from its element-type argument (`array_input`), so it resolves.
         assert!(found("array_in"));
+        // `domain_in` dispatches to the executor so it can evaluate CHECK constraints.
+        let domain_in = PROCS.iter().find(|p| p.prosrc == "domain_in").expect("domain_in proc");
+        assert!(matches!(lookup(domain_in), Some(FuncImpl::External)));
     }
 }

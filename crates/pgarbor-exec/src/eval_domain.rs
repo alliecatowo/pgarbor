@@ -63,6 +63,49 @@ pub(crate) fn check_domain_input(ex: &mut Executor, ty: TypeId, value: &Datum) -
     check_value_domains(ex, ty.oid, value)
 }
 
+/// `domain_in(cstring, domainType oid, typmod int4)` (PG `src/backend/utils/adt/domains.c`).
+/// The `typmod` argument is ignored because `getBaseTypeAndTypmod` reads `typtypmod` from the
+/// domain chain itself.
+pub(crate) fn eval_domain_in(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
+    let domain = match args.get(1) {
+        None | Some(Datum::Null) => return Ok(Datum::Null),
+        Some(Datum::Oid(oid)) => *oid,
+        Some(_) => return Err(PgError::internal("domain_in expected an oid argument")),
+    };
+    let info = ex.se().env.type_info(domain).ok_or_else(|| {
+        PgError::new(SqlState::UNDEFINED_OBJECT, format!("type with OID {domain} does not exist"))
+    })?;
+    if info.typtype != b'd' {
+        let shown = pgarbor_types::names::format_type(&ex.se().env, domain, -1)?;
+        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, format!("type {shown} is not a domain")));
+    }
+    let mut cur = domain;
+    let mut base_typmod = -1;
+    for _ in 0..MAX_DOMAIN_DEPTH {
+        match ex.se().env.type_info(cur) {
+            Some(t) if t.typtype == b'd' && t.basetype != cur => {
+                if base_typmod == -1 {
+                    base_typmod = t.typmod;
+                }
+                cur = t.basetype;
+            }
+            _ => break,
+        }
+    }
+    match args.first() {
+        None | Some(Datum::Null) => {
+            check_domain_input(ex, TypeId::of(domain), &Datum::Null).map_err(PgError::from)?;
+            Ok(Datum::Null)
+        }
+        Some(Datum::Text(s)) => {
+            let val = pgarbor_types::io::input(&ex.se().io_ctx(), TypeId { oid: cur, typmod: base_typmod }, s)?;
+            check_domain_input(ex, TypeId::of(domain), &val).map_err(PgError::from)?;
+            Ok(val)
+        }
+        Some(_) => Err(PgError::internal("domain_in expected a cstring argument")),
+    }
+}
+
 /// Whether a value of type `ty` is, or can hold, a value of a domain.
 pub fn holds_domain(env: &dyn TypeEnv, ty: Oid) -> bool {
     let Some(info) = env.type_info(ty) else { return false };
@@ -294,4 +337,133 @@ fn bind_domain_check(se: &SessionEnv, base: TypeId, stored: &StoredExpr) -> Resu
     let bound = bind_expr(&mut b, &parsed, ExprCtx::check())?;
     b.scopes.pop();
     columns_to_input_refs(bound)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::context::{NoGuc, NoServices, SessionEnv};
+    use crate::memtxn::MemTxn;
+    use crate::runtime::Runtime;
+    use pgarbor_catalog::ddl::spec::{CreateDomainSpec, DomainConstraintSpec};
+    use pgarbor_catalog::model::StoredExpr;
+    use pgarbor_catalog::testing;
+    use pgarbor_types::context::IoConfig;
+    use pgarbor_types::oids;
+
+    const PUBLIC_NS: Oid = 2200;
+    const SUPERUSER: Oid = 10;
+
+    fn with_exec<T>(env: pgarbor_catalog::env::CatalogEnv, f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
+        let mut txn = MemTxn::new();
+        let guc = NoGuc;
+        let services = NoServices;
+        let rng = Cell::new(1u128);
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut cx);
+        f(&mut ex)
+    }
+
+    fn domain_spec(name: &str, base: TypeId, not_null: bool, check_sql: Option<(&str, &str)>) -> CreateDomainSpec {
+        let checks = check_sql
+            .into_iter()
+            .map(|(cname, sql)| DomainConstraintSpec {
+                name: Some(cname.to_string()),
+                expr: StoredExpr::new(sql),
+                not_valid: false,
+            })
+            .collect();
+        CreateDomainSpec {
+            namespace: PUBLIC_NS,
+            name: name.to_string(),
+            owner: SUPERUSER,
+            base,
+            collation: None,
+            default: None,
+            not_null: not_null.then_some(None),
+            checks,
+            ndims: 0,
+        }
+    }
+
+    #[test]
+    fn domain_in_valid_check_and_not_null() {
+        let (mut kv, env) = testing::bootstrapped().expect("bootstrap");
+        let mut pos_int = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            pos_int = t.create_domain(&domain_spec("pos_int", TypeId::INT4, true, Some(("pos_chk", "VALUE > 0"))))?;
+            Ok(())
+        })
+        .expect("create pos_int");
+
+        let ok = with_exec(env.clone(), |ex| {
+            eval_domain_in(ex, &[Datum::text("42"), Datum::Oid(pos_int), Datum::Int4(-1)])
+        })
+        .expect("valid input");
+        assert_eq!(ok, Datum::Int4(42));
+
+        let chk_err = with_exec(env.clone(), |ex| {
+            eval_domain_in(ex, &[Datum::text("0"), Datum::Oid(pos_int), Datum::Int4(-1)])
+        })
+        .err()
+        .expect("check violation");
+        assert_eq!(chk_err.sqlstate, SqlState::CHECK_VIOLATION);
+
+        let nn_err = with_exec(env, |ex| {
+            eval_domain_in(ex, &[Datum::Null, Datum::Oid(pos_int), Datum::Int4(-1)])
+        })
+        .err()
+        .expect("not null violation");
+        assert_eq!(nn_err.sqlstate, SqlState::NOT_NULL_VIOLATION);
+    }
+
+    #[test]
+    fn domain_in_nested_typmod_and_error_cases() {
+        let (mut kv, env) = testing::bootstrapped().expect("bootstrap");
+        let mut outer = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            // varchar(5) -> typmod = 5 + VARHDRSZ (4) = 9
+            let inner = t.create_domain(&domain_spec("short_str", TypeId::new(oids::VARCHAR, 9), false, None))?;
+            outer = t.create_domain(&domain_spec("outer_str", TypeId::of(inner), false, None))?;
+            Ok(())
+        })
+        .expect("create nested domain");
+
+        let ok = with_exec(env.clone(), |ex| {
+            eval_domain_in(ex, &[Datum::text("hello"), Datum::Oid(outer), Datum::Int4(-1)])
+        })
+        .expect("fits varchar(5)");
+        assert_eq!(ok, Datum::text("hello"));
+
+        let too_long = with_exec(env.clone(), |ex| {
+            eval_domain_in(ex, &[Datum::text("toolong"), Datum::Oid(outer), Datum::Int4(-1)])
+        })
+        .err()
+        .expect("exceeds varchar(5)");
+        assert_eq!(too_long.sqlstate, SqlState::STRING_DATA_RIGHT_TRUNCATION);
+
+        let not_domain = with_exec(env.clone(), |ex| {
+            eval_domain_in(ex, &[Datum::text("1"), Datum::Oid(oids::INT4), Datum::Int4(-1)])
+        })
+        .err()
+        .expect("non-domain must fail");
+        assert_eq!(not_domain.sqlstate, SqlState::DATATYPE_MISMATCH);
+
+        let missing = with_exec(env.clone(), |ex| {
+            eval_domain_in(ex, &[Datum::text("1"), Datum::Oid(0), Datum::Int4(-1)])
+        })
+        .err()
+        .expect("oid 0 must fail");
+        assert_eq!(missing.sqlstate, SqlState::UNDEFINED_OBJECT);
+
+        let null_oid = with_exec(env, |ex| {
+            eval_domain_in(ex, &[Datum::text("1"), Datum::Null, Datum::Int4(-1)])
+        })
+        .expect("null domain oid");
+        assert_eq!(null_oid, Datum::Null);
+    }
 }
