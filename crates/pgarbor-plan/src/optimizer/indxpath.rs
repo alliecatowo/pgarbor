@@ -701,7 +701,7 @@ impl PlannerInfo {
                     }
                     subpaths.push(spath);
                 }
-                let path = self.create_append_path(st, rel, subpaths, Vec::new(), path.pathkeys.clone(), required_outer, path.parallel_workers, path.parallel_aware, None);
+                let path = self.create_append_path(st, rel, super::pathnode::AppendPathSpec { subpaths, pathkeys: path.pathkeys.clone(), required_outer, parallel_workers: path.parallel_workers, parallel_aware: path.parallel_aware, ..Default::default() });
                 Ok(Some(Rc::new(path)))
             }
             PathNode::Material(subpath) => {

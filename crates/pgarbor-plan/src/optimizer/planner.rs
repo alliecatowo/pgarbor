@@ -15,7 +15,7 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::Datum;
 
 use super::costsize::{gather_merge_cost, get_parallel_divisor};
-pub(crate) use super::costsize::cost_windowagg;
+pub(crate) use super::costsize::{cost_windowagg, AggInputCost, WindowCostSpec};
 use super::pathnodes::{PlannerInfo, RelId};
 use crate::context::PlannerState;
 use crate::cost::cpu_operator_cost;
@@ -30,7 +30,8 @@ use crate::wanted::{RowCount, Share};
 #[path = "planner_agg.rs"]
 mod planner_agg;
 pub(crate) use planner_agg::{
-    add_partial_grouping_paths, cost_serial_grouping, is_degenerate_grouping, PartialAggPlan,
+    add_partial_grouping_paths, cost_serial_grouping, is_degenerate_grouping, GroupingTarget, PartialAggPlan,
+    SerialGroupingSpec,
 };
 
 #[path = "planner_distinct.rs"]
@@ -227,7 +228,6 @@ fn logical_blocks_parallel(st: &PlannerState, lp: &LogicalPlan) -> bool {
 /// applying the target and `partial_pathlist` is cleared (`consider_parallel = false`).
 /// Otherwise both `pathlist` and `partial_pathlist` are projected first and
 /// `generate_useful_gather_paths` runs afterwards so workers compute the target in parallel.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_scanjoin_target_to_paths(
     root: &mut PlannerInfo,
     st: &PlannerState,

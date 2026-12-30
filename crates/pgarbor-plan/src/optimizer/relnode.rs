@@ -101,6 +101,16 @@ pub(crate) fn equal(a: &BoundExpr, b: &BoundExpr) -> bool {
     }
 }
 
+/// Inputs to [`PlannerInfo::get_joinrel_parampathinfo`].
+pub(crate) struct JoinParamInfo<'a> {
+    pub joinrel: RelId,
+    pub outer_path: &'a Path,
+    pub inner_path: &'a Path,
+    pub sjinfo: &'a Special,
+    pub required_outer: Relids,
+    pub restrict_clauses: Vec<usize>,
+}
+
 impl PlannerInfo {
     /// Look at member rel `rel` from now on. Gives what was looked at before, for [`PlannerInfo::leave`].
     pub(crate) fn enter(&mut self, rel: RelId) -> Option<(RelId, Rc<ChildRel>)> {
@@ -328,16 +338,8 @@ impl PlannerInfo {
 
     /// PG `get_joinrel_parampathinfo`: the conditions of a join path, in front of its own those with the outer rows of
     /// `required_outer` that it has to check, and its rows.
-    pub(crate) fn get_joinrel_parampathinfo(
-        &mut self,
-        st: &PlannerState,
-        joinrel: RelId,
-        outer_path: &Path,
-        inner_path: &Path,
-        sjinfo: &Special,
-        required_outer: Relids,
-        restrict_clauses: Vec<usize>,
-    ) -> Result<(Vec<usize>, f64)> {
+    pub(crate) fn get_joinrel_parampathinfo(&mut self, st: &PlannerState, info: JoinParamInfo<'_>) -> Result<(Vec<usize>, f64)> {
+        let JoinParamInfo { joinrel, outer_path, inner_path, sjinfo, required_outer, restrict_clauses } = info;
         if required_outer.is_empty() {
             return Ok((restrict_clauses, self.rels[joinrel].rows));
         }

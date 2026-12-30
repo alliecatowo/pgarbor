@@ -417,11 +417,11 @@ impl PlannerInfo {
             }
         }
         if subpaths_valid {
-            let path = self.create_append_path(st, rel, subpaths, Vec::new(), Vec::new(), Relids::EMPTY, 0, false, None);
+            let path = self.create_append_path(st, rel, super::pathnode::AppendPathSpec { subpaths, ..Default::default() });
             add_path(&mut self.rels[rel], path);
         }
         if startup_subpaths_valid {
-            let path = self.create_append_path(st, rel, startup_subpaths, Vec::new(), Vec::new(), Relids::EMPTY, 0, false, None);
+            let path = self.create_append_path(st, rel, super::pathnode::AppendPathSpec { subpaths: startup_subpaths, ..Default::default() });
             add_path(&mut self.rels[rel], path);
         }
         let most = st.ctx.options.parallel.workers_per_gather;
@@ -433,13 +433,13 @@ impl PlannerInfo {
             if enable_parallel_append {
                 parallel_workers = parallel_workers.max(for_children).min(most);
             }
-            let path = self.create_append_path(st, rel, Vec::new(), partial_subpaths, Vec::new(), Relids::EMPTY, parallel_workers, enable_parallel_append, None);
+            let path = self.create_append_path(st, rel, super::pathnode::AppendPathSpec { partial_subpaths, parallel_workers, parallel_aware: enable_parallel_append, ..Default::default() });
             partial_rows = Some(path.rows);
             add_partial_path(&mut self.rels[rel], path);
         }
         if pa_subpaths_valid && !pa_nonpartial_subpaths.is_empty() {
             let parallel_workers = pa_partial_subpaths.iter().map(|p| p.parallel_workers).max().unwrap_or(0).max(for_children).min(most);
-            let path = self.create_append_path(st, rel, pa_nonpartial_subpaths, pa_partial_subpaths, Vec::new(), Relids::EMPTY, parallel_workers, true, partial_rows);
+            let path = self.create_append_path(st, rel, super::pathnode::AppendPathSpec { subpaths: pa_nonpartial_subpaths, partial_subpaths: pa_partial_subpaths, parallel_workers, parallel_aware: true, rows: partial_rows, ..Default::default() });
             add_partial_path(&mut self.rels[rel], path);
         }
         if subpaths_valid {
@@ -458,14 +458,14 @@ impl PlannerInfo {
                 }
             }
             if valid {
-                let path = self.create_append_path(st, rel, subpaths, Vec::new(), Vec::new(), required_outer, 0, false, None);
+                let path = self.create_append_path(st, rel, super::pathnode::AppendPathSpec { subpaths, required_outer, ..Default::default() });
                 add_path(&mut self.rels[rel], path);
             }
         }
         if let [childrel] = live_childrels {
             for path in self.rels[*childrel].partial_pathlist.iter().skip(1).filter(|p| !p.pathkeys.is_empty()).cloned().collect::<Vec<_>>() {
                 let parallel_workers = path.parallel_workers;
-                let path = self.create_append_path(st, rel, Vec::new(), vec![path], Vec::new(), Relids::EMPTY, parallel_workers, true, partial_rows);
+                let path = self.create_append_path(st, rel, super::pathnode::AppendPathSpec { partial_subpaths: vec![path], parallel_workers, parallel_aware: true, rows: partial_rows, ..Default::default() });
                 add_partial_path(&mut self.rels[rel], path);
             }
         }
@@ -568,7 +568,7 @@ impl PlannerInfo {
             }
             for subpaths in all {
                 let path = if match_partition_order {
-                    self.create_append_path(st, rel, subpaths, Vec::new(), pathkeys.clone(), Relids::EMPTY, 0, false, None)
+                    self.create_append_path(st, rel, super::pathnode::AppendPathSpec { subpaths, pathkeys: pathkeys.clone(), ..Default::default() })
                 } else {
                     self.create_merge_append_path(st, rel, subpaths, pathkeys.clone())
                 };

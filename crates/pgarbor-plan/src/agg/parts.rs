@@ -306,13 +306,9 @@ pub(super) fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: 
             candidates.add(Path::new(st, cost, rows, f64::from(width), move |_| Ok(serial_node.clone())));
             crate::optimizer::planner::add_partial_grouping_paths(
                 st,
-                a,
                 &rel,
                 &mut candidates,
-                &[],
-                1.0,
-                f64::from(width),
-                work,
+                &crate::optimizer::planner::GroupingTarget { a, keys: &[], groups: 1.0, width: f64::from(width), work },
                 |below, cost, rows, disabled, order, plan| {
                     let parts = Rc::new(parts.clone());
                     let child = below.clone();

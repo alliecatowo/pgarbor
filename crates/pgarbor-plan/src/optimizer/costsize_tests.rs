@@ -35,12 +35,49 @@ fn cost_agg_matches_sorted_vs_hashed_startup_and_total() -> Result<()> {
     let st = PlannerState::new(&ctx);
     let input = Cost { startup: 1.0, total: 10.0 };
     let agg = AggClauseCosts { trans_cost: QualCost { startup: 0.0, per_tuple: cpu_operator_cost() }, ..Default::default() };
-    let sorted = cost_agg(&st, AggStrategy::Sorted, false, Some(&agg), 2, 10.0, 1, &[], 0, input, 100.0, 8.0)?;
-    let hashed = cost_agg(&st, AggStrategy::Hashed, false, Some(&agg), 2, 10.0, 1, &[], 0, input, 100.0, 8.0)?;
+    let in_cost = AggInputCost { disabled_nodes: 0, cost: input, tuples: 100.0, width: 8.0 };
+    let sorted = cost_agg(
+        &st,
+        &AggCostParams {
+            strategy: AggStrategy::Sorted,
+            mixed: false,
+            aggcosts: Some(&agg),
+            num_group_cols: 2,
+            num_groups: 10.0,
+            num_trans: 1,
+            quals: &[],
+        },
+        in_cost,
+    )?;
+    let hashed = cost_agg(
+        &st,
+        &AggCostParams {
+            strategy: AggStrategy::Hashed,
+            mixed: false,
+            aggcosts: Some(&agg),
+            num_group_cols: 2,
+            num_groups: 10.0,
+            num_trans: 1,
+            quals: &[],
+        },
+        in_cost,
+    )?;
     assert!((sorted.cost.total - hashed.cost.total).abs() < 1e-12);
     assert!(sorted.cost.startup < hashed.cost.startup);
     assert_eq!(sorted.rows, 10.0);
-    let plain = cost_agg(&st, AggStrategy::Plain, false, Some(&agg), 0, 1.0, 1, &[], 0, input, 100.0, 8.0)?;
+    let plain = cost_agg(
+        &st,
+        &AggCostParams {
+            strategy: AggStrategy::Plain,
+            mixed: false,
+            aggcosts: Some(&agg),
+            num_group_cols: 0,
+            num_groups: 1.0,
+            num_trans: 1,
+            quals: &[],
+        },
+        in_cost,
+    )?;
     assert_eq!(plain.rows, 1.0);
     assert_eq!(plain.cost.total, plain.cost.startup + cpu_tuple_cost());
     Ok(())
