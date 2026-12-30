@@ -23,7 +23,7 @@ use costsize_hashjoin::{has_indexed_join_quals, is_subquery_scan};
 pub(crate) use costsize_hashjoin::{compute_parallel_worker, cost_agg, cost_group, cost_windowagg, gather_merge_cost, UpperCost};
 
 /// PG `DEFAULT_INEQ_SEL` (selfuncs.c).
-pub(super) const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;
+const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;
 
 /// PG `QualCost`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -40,18 +40,18 @@ pub(crate) struct AggClauseCosts {
     pub transition_space: f64,
 }
 
-pub(super) const BLCKSZ: f64 = 8192.0;
+const BLCKSZ: f64 = 8192.0;
 /// `APPEND_CPU_COST_MULTIPLIER`.
 const APPEND_CPU_COST_MULTIPLIER: f64 = 0.5;
 /// `disable_cost`.
-pub(super) const DISABLE_COST: f64 = 1.0e10;
+const DISABLE_COST: f64 = 1.0e10;
 
 /// PG `rint`.
-pub(super) fn rint(x: f64) -> f64 {
+fn rint(x: f64) -> f64 {
     x.round_ties_even()
 }
 
-pub(super) fn maxalign(bytes: f64) -> f64 {
+fn maxalign(bytes: f64) -> f64 {
     (bytes / 8.0).ceil() * 8.0
 }
 
@@ -61,7 +61,7 @@ pub(crate) fn relation_byte_size(tuples: f64, width: f64) -> f64 {
 }
 
 /// PG `page_size`.
-pub(super) fn page_size(tuples: f64, width: f64) -> f64 {
+fn page_size(tuples: f64, width: f64) -> f64 {
     (relation_byte_size(tuples, width) / BLCKSZ).ceil()
 }
 
@@ -365,7 +365,7 @@ impl PlannerInfo {
     }
 
     /// The rows of a join path that all participants have, as those of one of them.
-    pub(super) fn rows_of_participant(&self, st: &PlannerState, path: &mut Path) {
+    fn rows_of_participant(&self, st: &PlannerState, path: &mut Path) {
         if path.parallel_workers > 0 {
             path.rows = clamp_rows(path.rows / get_parallel_divisor(st, path.parallel_workers));
         }
@@ -501,7 +501,7 @@ impl PlannerInfo {
 }
 
 /// Whether the histogram/MCV value ranges of `left` and `right` are strictly disjoint (`high2 < low1` or `high1 < low2`).
-pub(super) fn ranges_disjoint(left: &join_size::Values<'_>, right: &join_size::Values<'_>) -> bool {
+fn ranges_disjoint(left: &join_size::Values<'_>, right: &join_size::Values<'_>) -> bool {
     use pgarbor_catalog::model::stats::{KIND_HISTOGRAM, KIND_MCV};
     use std::cmp::Ordering;
 
@@ -532,7 +532,7 @@ pub(super) fn ranges_disjoint(left: &join_size::Values<'_>, right: &join_size::V
 }
 
     /// PG `approx_tuple_count`.
-    pub(super) fn approx_tuple_count(&self, st: &PlannerState, outer_rows: f64, inner_rows: f64, quals: &[usize]) -> Result<f64> {
+    fn approx_tuple_count(&self, st: &PlannerState, outer_rows: f64, inner_rows: f64, quals: &[usize]) -> Result<f64> {
         // The share first, as PostgreSQL multiplies: it decides how a half is rounded.
         Ok(clamp_rows(self.p.share(st, quals, None)? * outer_rows * inner_rows))
     }

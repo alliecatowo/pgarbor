@@ -79,9 +79,9 @@ pub fn get(src: &dyn PageSource, root: PageId, key: &[u8]) -> Result<Option<Vec<
 }
 
 /// Maximum root-to-leaf depth accepted before the tree is declared cyclic.
-pub(super) const MAX_DEPTH: usize = 64;
+const MAX_DEPTH: usize = 64;
 
-pub(super) fn too_deep(id: PageId) -> PgError {
+fn too_deep(id: PageId) -> PgError {
     error::invalid_page(id, "b-tree too deep, possible cycle")
 }
 
@@ -444,7 +444,7 @@ fn visit_range_rec(
 }
 
 /// A parsed b-tree node page.
-pub(super) enum Loaded {
+enum Loaded {
     Internal { page: PageRef, level: u16, first_child: PageId, spans: Arc<Vec<InternalSpan>> },
     Leaf { page: PageRef, spans: Arc<Vec<LeafSpan>> },
 }
@@ -486,7 +486,7 @@ fn parse_node(page: &PageRef, id: PageId) -> Result<Parsed> {
 }
 
 /// Read and parse page `id`, checking its kind and (when `expected` is given) its level.
-pub(super) fn load_node(src: &dyn PageSource, id: PageId, expected: Option<u16>) -> Result<Loaded> {
+fn load_node(src: &dyn PageSource, id: PageId, expected: Option<u16>) -> Result<Loaded> {
     let page = src.read_page(id)?;
     if !matches!(page.kind, PageKind::Leaf | PageKind::Internal) {
         return Err(error::invalid_page(id, format!("expected a b-tree node, found {} page", page.kind.name())));
@@ -511,11 +511,11 @@ pub(super) fn load_node(src: &dyn PageSource, id: PageId, expected: Option<u16>)
 }
 
 /// Index of the child covering `key`: number of separators `<= key`.
-pub(super) fn child_index(page: &PageRef, spans: &[InternalSpan], key: &[u8]) -> usize {
+fn child_index(page: &PageRef, spans: &[InternalSpan], key: &[u8]) -> usize {
     spans.partition_point(|s| internal_span_key(&page.payload, s) <= key)
 }
 
-pub(super) fn child_of(first_child: PageId, spans: &[InternalSpan], i: usize) -> PageId {
+fn child_of(first_child: PageId, spans: &[InternalSpan], i: usize) -> PageId {
     if i == 0 {
         first_child
     } else {
@@ -535,7 +535,7 @@ pub(crate) enum Frame {
 /// Descend from `start` (expected level `expected`) to a leaf, pushing a frame per level. At each
 /// internal node `choose` picks the child; the pushed frame has `next_child = chosen + 1`. The
 /// leaf frame is pushed with `next = 0`.
-pub(super) fn descend(
+fn descend(
     src: &dyn PageSource,
     stack: &mut Vec<Frame>,
     start: PageId,
@@ -562,7 +562,7 @@ pub(super) fn descend(
     }
 }
 
-pub(super) fn beyond_upper(upper: &Bound<Vec<u8>>, key: &[u8]) -> bool {
+fn beyond_upper(upper: &Bound<Vec<u8>>, key: &[u8]) -> bool {
     match upper {
         Bound::Unbounded => false,
         Bound::Included(u) => key > u.as_slice(),

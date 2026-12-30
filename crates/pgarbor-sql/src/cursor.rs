@@ -1013,9 +1013,9 @@ impl Header<'_> {
             Some(PgError::new(pgarbor_common::SqlState(*b"42P11"), "cannot specify both SCROLL and NO SCROLL"))
         } else if nested_dml {
             Some(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "WITH clause containing a data-modifying statement must be at the top level"))
-        } else if modifying_query(ast) {
+        } else if let Some(span) = select_into_span(ast) {
             // Only `SELECT ... INTO` is left: PG rejects it while analyzing the cursor query.
-            Some(PgError::syntax("SELECT ... INTO is not allowed here", into_target(ast).and_then(|e| self.src.pos_of_span(sqlparser::ast::Spanned::span(e)))))
+            Some(PgError::syntax("SELECT ... INTO is not allowed here", span.and_then(|sp| self.src.pos_of_span(sp))))
         } else if top_dml {
             Some(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "DECLARE CURSOR must not contain data-modifying statements in WITH"))
         } else {
@@ -1040,23 +1040,27 @@ impl Header<'_> {
     }
 }
 
-fn modifying_query(query: &sqlparser::ast::Query) -> bool {
-    modifying_body(&query.body) || query.with.as_ref().is_some_and(|w| w.cte_tables.iter().any(|c| modifying_query(&c.query)))
-}
-
-/// The actual SELECT INTO target, including in a set-operation operand or CTE.
-fn into_target(query: &sqlparser::ast::Query) -> Option<&sqlparser::ast::Expr> {
-    fn in_body(body: &sqlparser::ast::SetExpr) -> Option<&sqlparser::ast::Expr> {
-        use sqlparser::ast::SetExpr;
+/// Span of the first `SELECT ... INTO` target anywhere in `query` (including CTEs, set ops, and subqueries).
+fn select_into_span(query: &sqlparser::ast::Query) -> Option<Option<sqlparser::tokenizer::Span>> {
+    use sqlparser::ast::{SetExpr, Spanned, Visit};
+    fn in_body(body: &SetExpr) -> Option<Option<sqlparser::tokenizer::Span>> {
         match body {
-            SetExpr::Select(s) => s.into.as_ref()?.targets.first(),
-            SetExpr::Query(q) => into_target(q),
+            SetExpr::Select(s) => s.into.as_ref().map(|i| i.targets.first().map(Spanned::span)),
             SetExpr::SetOperation { left, right, .. } => in_body(left).or_else(|| in_body(right)),
             _ => None,
         }
     }
-    query.with.as_ref().and_then(|w| w.cte_tables.iter().find_map(|c| into_target(&c.query)))
-        .or_else(|| in_body(&query.body))
+    struct Finder;
+    impl sqlparser::ast::Visitor for Finder {
+        type Break = Option<sqlparser::tokenizer::Span>;
+        fn pre_visit_query(&mut self, q: &sqlparser::ast::Query) -> std::ops::ControlFlow<Self::Break> {
+            match in_body(&q.body) {
+                Some(sp) => std::ops::ControlFlow::Break(sp),
+                None => std::ops::ControlFlow::Continue(()),
+            }
+        }
+    }
+    match query.visit(&mut Finder) { std::ops::ControlFlow::Break(sp) => Some(sp), std::ops::ControlFlow::Continue(()) => None }
 }
 
 /// Returns `(nested_dml_cte, top_level_dml_cte)` for `query` (PG 18.7).
@@ -1077,16 +1081,6 @@ fn has_dml(query: &sqlparser::ast::Query) -> (bool, bool) {
         }
     }
     (query.visit(&mut Nested { top, cte_dml: &cte_dml }).is_break(), cte_dml(top))
-}
-
-fn modifying_body(body: &sqlparser::ast::SetExpr) -> bool {
-    use sqlparser::ast::SetExpr;
-    match body {
-        SetExpr::Select(select) => select.into.is_some(),
-        SetExpr::Query(query) => modifying_query(query),
-        SetExpr::SetOperation { left, right, .. } => modifying_body(left) || modifying_body(right),
-        _ => false,
-    }
 }
 
 fn lock_error(lock: &str, hold: bool, insensitive: bool) -> PgError {
@@ -1149,6 +1143,9 @@ mod tests {
             ("DECLARE c CURSOR FOR WITH d AS (DELETE FROM t RETURNING 1) SELECT 1 INTO t2", "42601", "SELECT ... INTO is not allowed here"),
             ("DECLARE c CURSOR FOR SELECT 1 INTO t2 FROM (WITH d AS (DELETE FROM t RETURNING 1) SELECT 1 FROM d) s", "0A000", "WITH clause containing a data-modifying statement must be at the top level"),
             ("DECLARE c CURSOR FOR WITH s AS (WITH d AS (DELETE FROM t RETURNING 1) SELECT 1 FROM d) SELECT 1 INTO t2 FROM s", "0A000", "WITH clause containing a data-modifying statement must be at the top level"),
+            ("DECLARE c CURSOR FOR SELECT * FROM (WITH d AS (DELETE FROM t RETURNING 1) SELECT 1 INTO t2) s", "0A000", "WITH clause containing a data-modifying statement must be at the top level"),
+            ("DECLARE c CURSOR FOR WITH d AS (DELETE FROM t RETURNING 1) (SELECT 1 INTO t2) UNION SELECT 2", "42601", "SELECT ... INTO is not allowed here"),
+            ("DECLARE c CURSOR FOR SELECT * FROM (SELECT 1 INTO t2) s", "42601", "SELECT ... INTO is not allowed here"),
         ] {
             let e = parse_simple(sql).err().expect(sql);
             assert_eq!((e.sqlstate.code(), e.message.as_str()), (code, msg), "{sql}");

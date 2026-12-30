@@ -46,17 +46,17 @@ fn src(rows: Vec<Row>) -> Box<dyn RowSource> {
 }
 
 /// `(key int4, payload int4)`; a NULL key when `k` is None.
-pub(super) fn int_row(k: Option<i32>, payload: i32) -> Row {
+fn int_row(k: Option<i32>, payload: i32) -> Row {
     vec![k.map_or(Datum::Null, Datum::Int4), Datum::Int4(payload)]
 }
 
 /// `(key int4, flag bool)`.
-pub(super) fn flag_row(k: Option<i32>, flag: bool) -> Row {
+fn flag_row(k: Option<i32>, flag: bool) -> Row {
     vec![k.map_or(Datum::Null, Datum::Int4), Datum::Bool(flag)]
 }
 
 /// Run `f` with an executor over an empty in-memory transaction.
-pub(super) fn with_executor<T>(f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
+fn with_executor<T>(f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
     let mut txn = MemTxn::new();
     let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
     let guc = NoGuc;
@@ -69,7 +69,7 @@ pub(super) fn with_executor<T>(f: impl FnOnce(&mut Executor) -> Result<T>) -> Re
     f(&mut ex)
 }
 
-pub(super) fn drain(op: &mut HashJoinOp, ex: &mut Executor) -> Result<Vec<Row>> {
+fn drain(op: &mut HashJoinOp, ex: &mut Executor) -> Result<Vec<Row>> {
     let mut out = Vec::new();
     while let Some(r) = op.next(ex)? {
         out.push(r);
@@ -78,7 +78,7 @@ pub(super) fn drain(op: &mut HashJoinOp, ex: &mut Executor) -> Result<Vec<Row>> 
 }
 
 /// Hash join over column 0 of both sides (INT4 keys), two-column rows.
-pub(super) fn join(join_type: JoinType, outer: Vec<Row>, inner: Vec<Row>, qual: Option<BoundExpr>) -> Result<HashJoinOp> {
+fn join(join_type: JoinType, outer: Vec<Row>, inner: Vec<Row>, qual: Option<BoundExpr>) -> Result<HashJoinOp> {
     HashJoinOp::new(
         join_type,
         src(outer),

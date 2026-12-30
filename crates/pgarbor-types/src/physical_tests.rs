@@ -145,4 +145,19 @@ fn anonymous_record_sizes_match_postgres() {
         tuple_size(env, &[unk_ty], &[rec(vec![Datum::Int4(1), Datum::text("abc")])]).expect("tuple with unknown"),
         24 + 29,
     );
+    // Unregistered anonymous records covering arrays, tsquery, geo, timetz, macaddr/macaddr8, and 126/127-byte text.
+    let cfg = IoConfig::default();
+    let parse = |ty: Oid, text: &str| io::input(&IoCtx::new(env, &cfg), TypeId::of(ty), text).expect(text);
+    for (label, datum, want) in [
+        ("int4[]", parse(oids::INT4_ARRAY, "{1,2,3}"), 57),
+        ("tsquery", parse(oids::TSQUERY, "a"), 46),
+        ("point", parse(oids::POINT, "(1,2)"), 40),
+        ("timetz", parse(oids::TIMETZ, "01:02:03+00"), 36),
+        ("macaddr", parse(oids::MACADDR, "08:00:2b:01:02:03"), 30),
+        ("macaddr8", parse(oids::MACADDR8, "08:00:2b:01:02:03:04:05"), 32),
+        ("text126", Datum::text("a".repeat(126)), 151),
+        ("text127", Datum::text("a".repeat(127)), 155),
+    ] {
+        assert_eq!(value_size(env, oids::RECORD, &rec(vec![datum])).expect(label), want, "{label}");
+    }
 }

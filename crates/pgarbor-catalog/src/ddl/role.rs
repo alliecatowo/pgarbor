@@ -195,7 +195,7 @@ pub(crate) fn memberships(d: &CatalogData) -> Vec<RoleMembership> {
     let mut v: Vec<RoleMembership> =
         builtin_memberships().into_iter().filter(|b| !d.memberships.contains_key(&b.oid)).collect();
     v.extend(d.memberships.values().cloned());
-    v
+    v.sort_by_key(|m| m.oid); v
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

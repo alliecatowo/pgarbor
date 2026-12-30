@@ -231,6 +231,47 @@ pub fn has_key_shape(env: &dyn TypeEnv, ty: TypeId) -> bool {
     }
 }
 
+/// Infer a datum's PostgreSQL type when a record lacks a declared field type (e.g. `unknown`
+/// literal or an unregistered anonymous `Datum::Record`).
+pub(crate) fn infer_field_type(env: &dyn TypeEnv, d: &crate::Datum) -> TypeId {
+    use crate::Datum;
+    let oid = match d {
+        Datum::Bool(_) => oids::BOOL,
+        Datum::Char(_) => oids::CHAR,
+        Datum::Int2(_) => oids::INT2,
+        Datum::Int4(_) => oids::INT4,
+        Datum::Int8(_) => oids::INT8,
+        Datum::Float4(_) => oids::FLOAT4,
+        Datum::Float8(_) => oids::FLOAT8,
+        Datum::Text(_) => oids::TEXT,
+        Datum::Bytea(_) => oids::BYTEA,
+        Datum::Oid(_) => oids::OID,
+        Datum::Date(_) => oids::DATE,
+        Datum::Time(_) => oids::TIME,
+        Datum::TimeTz(_, _) => oids::TIMETZ,
+        Datum::Timestamp(_) => oids::TIMESTAMP,
+        Datum::TimestampTz(_) => oids::TIMESTAMPTZ,
+        Datum::Interval(_) => oids::INTERVAL,
+        Datum::Uuid(_) => oids::UUID,
+        Datum::Numeric(_) => oids::NUMERIC,
+        Datum::Json(_) => oids::JSON,
+        Datum::Jsonb(_) => oids::JSONB,
+        Datum::Bits(_) => oids::VARBIT,
+        Datum::TsVector(_) => oids::TSVECTOR,
+        Datum::TsQuery(_) => oids::TSQUERY,
+        Datum::Range(r) => r.type_oid,
+        Datum::Multirange(m) => m.type_oid,
+        Datum::Geo(g) => g.type_oid(),
+        Datum::Inet(_) => oids::INET,
+        Datum::MacAddr(_) => oids::MACADDR,
+        Datum::MacAddr8(_) => oids::MACADDR8,
+        Datum::Record(_) => oids::RECORD,
+        Datum::Array(a) => crate::registry::array_type_of(env, a.elem).unwrap_or(oids::ANYARRAY),
+        Datum::Null => oids::TEXT,
+    };
+    TypeId::of(oid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

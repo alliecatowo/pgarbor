@@ -429,7 +429,7 @@ fn record_column_size(ctx: &FuncCtx, ty: crate::TypeId, fields: &[Datum]) -> Res
             .as_ref()
             .and_then(|ts| ts.get(i).copied())
             .filter(|t| t.oid != oids::UNKNOWN)
-            .unwrap_or_else(|| infer_field_type(field));
+            .unwrap_or_else(|| crate::anon_record::infer_field_type(ctx.env, field));
         let info = ctx.env.type_info(fty.oid);
         let align = match info.as_ref().map(|t| t.align).unwrap_or(b'i') {
             b'c' => 1,
@@ -481,35 +481,6 @@ fn record_column_size(ctx: &FuncCtx, ty: crate::TypeId, fields: &[Datum]) -> Res
         data_len = if packed { data_len } else { crate::physical::align_up(data_len, align) } + size;
     }
     Ok(header + data_len)
-}
-
-/// Infer a datum's PostgreSQL type when a record lacks a declared field type (e.g. `unknown` literal).
-pub(crate) fn infer_field_type(d: &Datum) -> crate::TypeId {
-    let oid = match d {
-        Datum::Bool(_) => oids::BOOL,
-        Datum::Char(_) => oids::CHAR,
-        Datum::Int2(_) => oids::INT2,
-        Datum::Int4(_) => oids::INT4,
-        Datum::Int8(_) => oids::INT8,
-        Datum::Float4(_) => oids::FLOAT4,
-        Datum::Float8(_) => oids::FLOAT8,
-        Datum::Text(_) => oids::TEXT,
-        Datum::Bytea(_) => oids::BYTEA,
-        Datum::Oid(_) => oids::OID,
-        Datum::Date(_) => oids::DATE,
-        Datum::Time(_) => oids::TIME,
-        Datum::Timestamp(_) => oids::TIMESTAMP,
-        Datum::TimestampTz(_) => oids::TIMESTAMPTZ,
-        Datum::Interval(_) => oids::INTERVAL,
-        Datum::Uuid(_) => oids::UUID,
-        Datum::Numeric(_) => oids::NUMERIC,
-        Datum::Json(_) => oids::JSON,
-        Datum::Jsonb(_) => oids::JSONB,
-        Datum::Record(_) => oids::RECORD,
-        Datum::Array(a) => a.elem,
-        _ => oids::TEXT,
-    };
-    crate::TypeId::of(oid)
 }
 
 /// `pg_column_compression(any)`: PGArbor never compresses values out of line, so NULL.

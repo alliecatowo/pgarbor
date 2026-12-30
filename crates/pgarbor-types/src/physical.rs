@@ -17,7 +17,7 @@ use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::oids;
 use crate::range::Range;
-use crate::system_funcs::infer_field_type;
+use crate::anon_record::infer_field_type;
 use crate::tsearch::query::Node;
 use crate::varlena::{self, Compression};
 use pgarbor_common::{Oid, PgError, Result};
@@ -120,9 +120,9 @@ fn payload(env: &dyn TypeEnv, ty: TypeId, d: &Datum) -> Result<usize> {
                 Some(ts) => fields
                     .iter()
                     .enumerate()
-                    .map(|(i, f)| ts.get(i).copied().filter(|t| t.oid != oids::UNKNOWN).unwrap_or_else(|| infer_field_type(f)))
+                    .map(|(i, f)| ts.get(i).copied().filter(|t| t.oid != oids::UNKNOWN).unwrap_or_else(|| infer_field_type(env, f)))
                     .collect(),
-                None => fields.iter().map(infer_field_type).collect(),
+                None => fields.iter().map(|f| infer_field_type(env, f)).collect(),
             };
             tuple_size_untoasted(env, &types, fields)? - 4
         }
