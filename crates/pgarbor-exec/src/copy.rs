@@ -80,8 +80,7 @@ use pgarbor_types::{Datum, TypeId};
 use crate::build::open_plan;
 use crate::context::{reaches_client, ExecContext, SessionEnv};
 use crate::dml_insert;
-use crate::eval;
-use crate::after;
+use crate::{after, eval};
 use crate::eval_cast;
 use crate::perm;
 use crate::result::ExecResult;
@@ -1240,9 +1239,10 @@ fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut Si
 
 /// Rewrite `COPY FROM WHERE`: user cols -> `InputRef`, `ctid` -> const, keep other system cols.
 fn prepare_copy_where(expr: BoundExpr, _table_oid: Oid) -> Result<BoundExpr> {
+    const CTID_ATTNUM: i16 = -1;
     expr.transform(&mut |n: BoundExpr| match n.kind {
         ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum >= 1 => Ok(BoundExpr::input_ref((c.attnum - 1) as u32, n.ty)),
-        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum == -1 => Ok(BoundExpr::new(ExprKind::Const(Datum::Int8(((u32::MAX as u64) << 16) as i64)), TypeId::TID)),
+        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum == CTID_ATTNUM => Ok(BoundExpr::new(ExprKind::Const(Datum::Int8(((u32::MAX as u64) << 16) as i64)), TypeId::TID)),
         ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum < 0 => Ok(BoundExpr { kind: ExprKind::Column(c), ty: n.ty, collation: n.collation }),
         ExprKind::Column(_) => Err(PgError::internal("could not bind stored expression: unexpected column reference")),
         ExprKind::OuterRef(_) | ExprKind::SubLink(_) | ExprKind::SubPlan(_) => Err(PgError::internal("could not bind stored expression: unexpected sub-query or outer reference")),
