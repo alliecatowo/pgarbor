@@ -509,7 +509,7 @@ pub struct ShellArgs {
     /// Set a printing option, as \pset does (psql -P VAR[=ARG]).
     #[arg(short = 'P', long = "pset", value_name = "VAR[=ARG]", action = ArgAction::Append)]
     pub pset: Vec<String>,
-    /// HTML table output (psql -H). Not supported yet.
+    /// HTML table output (psql -H).
     #[arg(short = 'H', long = "html")]
     pub html: bool,
     /// HTML table attributes (psql -T). Used only with -H.

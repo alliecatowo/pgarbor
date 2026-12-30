@@ -13,6 +13,7 @@ enum OpclassParam {
 }
 
 const SIGLEN_PARAMS: &[(&str, OpclassParam)] = &[("siglen", OpclassParam::Int(1, 2024))];
+const LTREE_SIGLEN_PARAMS: &[(&str, OpclassParam)] = &[("siglen", OpclassParam::Int(4, 2024))];
 const NUMRANGES_PARAMS: &[(&str, OpclassParam)] = &[("numranges", OpclassParam::Int(1, 252))];
 
 /// The parameters the operator classes of a rule declare.
@@ -40,9 +41,8 @@ fn opclass_params_for(env: &CatalogEnv, opclass: Oid) -> &'static [(&'static str
         && c.method == IndexMethod::Gist.am_oid()
     {
         return match c.name.as_str() {
-            "gist_trgm_ops" | "gist_hstore_ops" | "gist_ltree_ops" | "gist__ltree_ops" | "gist__intbig_ops" => {
-                SIGLEN_PARAMS
-            }
+            "gist_ltree_ops" => LTREE_SIGLEN_PARAMS,
+            "gist_trgm_ops" | "gist_hstore_ops" | "gist__ltree_ops" | "gist__intbig_ops" => SIGLEN_PARAMS,
             "gist__int_ops" => NUMRANGES_PARAMS,
             _ => &[],
         };
@@ -93,6 +93,12 @@ pub fn validate_opclass_options(env: &CatalogEnv, opclass: Oid, raw: &[(String, 
                     .ok_or_else(|| invalid(format!("invalid value for integer option \"{name}\": {value}")))?;
                 if !(min..=max).contains(&i64::from(v)) {
                     return Err(out_of_bounds(min.to_string(), max.to_string()));
+                }
+                if name == "siglen"
+                    && v % 4 != 0
+                    && env.snapshot().user_opclass(opclass).is_some_and(|c| c.name == "gist_ltree_ops")
+                {
+                    return Err(invalid("siglen value must be a multiple of 4".to_string()));
                 }
             }
             OpclassParam::Real(min, max) => {
@@ -157,7 +163,7 @@ mod tests {
         let (oids, env) = env_with_gist_opclasses()?;
         let pair = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
 
-        for name in ["gist_trgm_ops", "gist_hstore_ops", "gist_ltree_ops", "gist__ltree_ops", "gist__intbig_ops"] {
+        for name in ["gist_trgm_ops", "gist_hstore_ops", "gist__ltree_ops", "gist__intbig_ops"] {
             let oid = oid_of(&oids, name);
             assert_eq!(validate_opclass_options(&env, oid, &pair("siglen", "1"))?, pair("siglen", "1"));
             assert_eq!(validate_opclass_options(&env, oid, &pair("siglen", "2024"))?, pair("siglen", "2024"));
@@ -175,6 +181,16 @@ mod tests {
             let e = validate_opclass_options(&env, oid, &dup).unwrap_err();
             assert_eq!(e.message, "parameter \"siglen\" specified more than once");
         }
+
+        // PG 18.7 gist_ltree_ops enforces 4..=2024 and multiple-of-4 alignment.
+        let ltree_oid = oid_of(&oids, "gist_ltree_ops");
+        assert_eq!(validate_opclass_options(&env, ltree_oid, &pair("siglen", "4"))?, pair("siglen", "4"));
+        assert_eq!(validate_opclass_options(&env, ltree_oid, &pair("siglen", "2024"))?, pair("siglen", "2024"));
+        let e = validate_opclass_options(&env, ltree_oid, &pair("siglen", "3")).unwrap_err();
+        assert_eq!(e.message, "value 3 out of bounds for option \"siglen\"");
+        assert_eq!(e.detail.as_deref(), Some("Valid values are between \"4\" and \"2024\"."));
+        let e = validate_opclass_options(&env, ltree_oid, &pair("siglen", "6")).unwrap_err();
+        assert_eq!(e.message, "siglen value must be a multiple of 4");
 
         let int_oid = oid_of(&oids, "gist__int_ops");
         assert_eq!(validate_opclass_options(&env, int_oid, &pair("numranges", "1"))?, pair("numranges", "1"));

@@ -243,8 +243,7 @@ pub(super) fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexS
     for ks in &spec.keys {
         let mut key = resolve_key(env, rel, ks, am)?;
         index_am::require_key_rule(env, key.opclass, key.type_id)?;
-        // The parser checks the parameters of the other methods' classes as it takes them out of the text.
-        if spec.method == IndexMethod::Brin {
+        if matches!(spec.method, IndexMethod::Brin | IndexMethod::Gist) {
             key.opclass_options = index_am::validate_opclass_options(env, key.opclass, &ks.opclass_options)?;
         }
         // An access method without an order has no use for ASC/DESC or NULLS FIRST/LAST, even when they

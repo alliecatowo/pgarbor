@@ -482,7 +482,7 @@ pub(crate) fn internal_child_direct(id: PageId, payload: &[u8], key: &[u8]) -> R
     Ok((level, route))
 }
 
-pub(crate) fn internal_spans_into(
+fn internal_spans_into(
     id: PageId,
     payload: &[u8],
     spans: &mut Vec<InternalSpan>,

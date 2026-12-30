@@ -1,6 +1,9 @@
 //! End-to-end tests for Wave 70 closures (`TYP-53` anonymous record coercion, `SQL-28` trigger
 //! `WHEN` system columns).
 
+#[path = "session_utility_wave71_tests.rs"]
+mod wave71_tests;
+
 use super::{scalar_text, Database, Result, SessionOptions};
 
 #[test]

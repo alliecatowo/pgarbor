@@ -73,6 +73,9 @@ pub fn settings_for(args: &ShellArgs, quiet: bool) -> CliResult<ShellSettings> {
     if args.record_separator_zero {
         settings.display.style.record_sep = Separator { text: String::new(), zero: true };
     }
+    if let Some(attr) = &args.table_attr {
+        settings.display.style.table_attr = Some(attr.clone());
+    }
     for item in &args.variables {
         // `-v NAME` without a value unsets the variable, as psql does.
         match item.split_once('=') {

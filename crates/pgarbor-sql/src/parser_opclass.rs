@@ -143,7 +143,8 @@ pub(crate) fn validate_gist_ext_options(
     let raw = opclass_option_list(toks, sig, src)?;
     let (param, min, max) = match opclass_upper {
         "GIST__INT_OPS" => ("numranges", 1i64, 252i64),
-        "GIST__INTBIG_OPS" | "GIST_TRGM_OPS" | "GIST_LTREE_OPS" | "GIST__LTREE_OPS" | "GIST_HSTORE_OPS" => {
+        "GIST_LTREE_OPS" => ("siglen", 4i64, 2024i64),
+        "GIST__INTBIG_OPS" | "GIST_TRGM_OPS" | "GIST__LTREE_OPS" | "GIST_HSTORE_OPS" => {
             ("siglen", 1i64, 2024i64)
         }
         _ => return Ok(raw),
@@ -176,6 +177,12 @@ pub(crate) fn validate_gist_ext_options(
                 format!("value {value} out of bounds for option \"{name}\""),
             )
             .with_detail(format!("Valid values are between \"{min}\" and \"{max}\".")));
+        }
+        if opclass_upper == "GIST_LTREE_OPS" && v % 4 != 0 {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "siglen value must be a multiple of 4",
+            ));
         }
         out.push((name, trimmed.to_string()));
     }

@@ -806,7 +806,8 @@ fn gist_siglen_strip(toks: Vec<TokenWithSpan>, src: &SourceMap, opts: &mut Vec<I
     let Some(lp) = (on + 1..sig.len()).find(|&k| matches!(toks[sig[k]].token, Token::LParen)) else {
         return Ok(toks);
     };
-    let gist = (on + 1..lp).any(|k| word(k).as_deref() == Some("GIST"));
+    let using = (on + 1..lp).find(|&m| word(m).as_deref() == Some("USING")).and_then(|m| word(m + 1));
+    let gist = using.as_deref() == Some("GIST");
     let mut remove = vec![false; toks.len()];
     let mut depth = 0usize;
     let mut k = lp;
@@ -841,7 +842,6 @@ fn gist_siglen_strip(toks: Vec<TokenWithSpan>, src: &SourceMap, opts: &mut Vec<I
                         }
                     }
                     let Some(end) = end else { return Ok(toks) };
-                    let using = (on + 1..lp).find(|&m| word(m).as_deref() == Some("USING")).and_then(|m| word(m + 1));
                     let opclass_word = word(k - 1);
                     let tsvector_gist = gist && opclass_word.as_deref() == Some("TSVECTOR_OPS");
                     let ext_gist = gist && opclass_word.as_deref().is_some_and(crate::parser_opclass::is_gist_ext_opclass);

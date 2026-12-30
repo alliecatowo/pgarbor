@@ -106,8 +106,9 @@ fn join_alias_with_search_and_cycle() -> Result<()> {
 #[test]
 fn join_alias_collision_with_search_column_is_ambiguous() -> Result<()> {
     let env = setup_env()?;
-    // Renaming a user column to `seq` leaves the hidden `seq` untouched, so referencing `j.seq`
-    // is ambiguous (42702), matching PG 18.7 when the hidden column is not overwritten by the alias.
+    // Known limitation: PGArbor rewrites SEARCH/CYCLE references by SQL name rather than post-analysis
+    // `makeVar` (PG 18.7 `rewriteSearchCycle.c`), so renaming a user column to `seq` leaves the hidden
+    // `seq` untouched and raises 42702 ambiguous.
     let sql = "WITH RECURSIVE t(x, y) AS (SELECT 1, 2 UNION ALL SELECT j.seq, j.y FROM (v JOIN t ON true) AS j(c, seq, y) WHERE false) SEARCH DEPTH FIRST BY x SET seq SELECT * FROM t";
     let err = bind_cols(&env, sql).expect_err(sql);
     assert_eq!(err.sqlstate.code(), "42702", "{sql}: {err:?}");

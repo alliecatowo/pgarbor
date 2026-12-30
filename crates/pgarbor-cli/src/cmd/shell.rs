@@ -604,6 +604,7 @@ fn interactive_turns(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellS
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
     let mut splitter = ScriptSplitter::new();
+    splitter.set_single_line(settings.single_line);
     if run_startup(ctx, session, settings, branch)? { return Ok(Exit::OK); }
     sync_standard_conforming_strings(session, &mut splitter);
     let mut line = String::new();
@@ -652,6 +653,7 @@ fn edit_turns(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings
         let _ = editor.load_history(path);
     }
     let mut splitter = ScriptSplitter::new();
+    splitter.set_single_line(settings.single_line);
     if run_startup(ctx, session, settings, branch)? { return Ok(Exit::OK); }
     sync_standard_conforming_strings(session, &mut splitter);
     let mut names = line_edit::Names::default();
@@ -676,6 +678,7 @@ fn edit_turns(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings
             Ok(line) => line,
             Err(ReadlineError::Interrupted) => {
                 splitter = ScriptSplitter::new();
+                splitter.set_single_line(settings.single_line);
                 sync_standard_conforming_strings(session, &mut splitter);
                 entry.clear();
                 continue;

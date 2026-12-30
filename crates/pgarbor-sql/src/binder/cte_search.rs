@@ -261,7 +261,13 @@ fn self_reference(b: &mut Binder, factor: &TableFactor, name: &str) -> Result<Op
             match alias {
                 Some(a) => Ok(found.map(|(_, columns, inner_join)| {
                     let from_join = is_join || inner_join;
-                    let renamed = if from_join { Vec::new() } else { columns };
+                    let renamed = if from_join {
+                        Vec::new()
+                    } else if !a.columns.is_empty() {
+                        a.columns.iter().map(|c| b.ident(&c.name)).collect()
+                    } else {
+                        columns
+                    };
                     (b.ident(&a.name), renamed, from_join)
                 })),
                 None => Ok(found.map(|(n, columns, inner_join)| (n, columns, is_join || inner_join))),

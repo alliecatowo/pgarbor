@@ -60,6 +60,10 @@ pub fn echo_hidden_on(settings: &ShellSettings) -> bool {
 /// Initialize session logging (`-L`) and `echo_hidden` (`-E` / `ECHO_HIDDEN`) on `ctx`.
 pub fn init_ctx(ctx: &mut Ctx, args: &ShellArgs, settings: &ShellSettings) -> CliResult<()> {
     ctx.echo_hidden = echo_hidden_on(settings);
+    ctx.echo_hidden_noexec = settings
+        .variables
+        .get("ECHO_HIDDEN")
+        .is_some_and(|v| v.eq_ignore_ascii_case("noexec"));
     if let Some(path) = &args.log_file {
         ctx.session_log = Some(SessionLog::open(path)?);
     }
@@ -67,17 +71,17 @@ pub fn init_ctx(ctx: &mut Ctx, args: &ShellArgs, settings: &ShellSettings) -> Cl
 }
 
 /// Print PostgreSQL 18.7's hidden-query banner to stdout (and the session log, if active) when
-/// `echo_hidden` is enabled.
-pub fn print_hidden_query(ctx: &mut Ctx, sql: &str) {
-    if !ctx.echo_hidden {
-        return;
+/// `echo_hidden` is enabled. Returns `true` when `ECHO_HIDDEN=noexec` suppresses execution.
+pub fn print_hidden_query(ctx: &mut Ctx, sql: &str) -> bool {
+    if ctx.echo_hidden {
+        let banner = format_query_banner(sql);
+        let _ = ctx.out.write_all(banner.as_bytes());
+        let _ = ctx.out.flush();
+        if let Some(log) = &mut ctx.session_log {
+            let _ = log.write_all(banner.as_bytes());
+        }
     }
-    let banner = format_query_banner(sql);
-    let _ = ctx.out.write_all(banner.as_bytes());
-    let _ = ctx.out.flush();
-    if let Some(log) = &mut ctx.session_log {
-        let _ = log.write_all(banner.as_bytes());
-    }
+    ctx.echo_hidden_noexec
 }
 
 /// Shared capture buffer used while teeing one query's rendered output to the session log.

@@ -79,11 +79,11 @@ pub(super) fn analyze_foreign(
         extended.into_iter().for_each(|e| s.put_extended(e));
     })?;
     if let Some(database) = &v.verbose {
-        let noun = match handler {
-            Handler::File => "file",
-            Handler::Postgres => "table",
+        let (noun, sep) = match handler {
+            Handler::File => ("file", ';'),
+            Handler::Postgres => ("table", ','),
         };
-        info(cx, format!("\"{}\": {noun} contains {total} rows; {sample_len} rows in sample", rel.name));
+        info(cx, format!("\"{}\": {noun} contains {total} rows{sep} {sample_len} rows in sample", rel.name));
         let elapsed = started.elapsed().as_secs_f64();
         info(
             cx,
@@ -118,8 +118,11 @@ pub(super) fn analyze_foreign(
 
 /// Estimate relation pages from sampled row byte widths (`0` when empty, `>= 1` when non-empty).
 fn estimate_pages(env: &dyn TypeEnv, td: &TableDesc, rows: &[Vec<Datum>], total: usize) -> Result<u32> {
-    if total == 0 || rows.is_empty() {
+    if total == 0 {
         return Ok(0);
+    }
+    if rows.is_empty() {
+        return Ok(1);
     }
     let mut bytes = 0u64;
     for row in rows {
