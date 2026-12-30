@@ -17,6 +17,7 @@ use crate::json::Jsonb;
 use crate::numeric::Numeric;
 use crate::oids;
 use crate::range::Range;
+use crate::system_funcs::infer_field_type;
 use crate::tsearch::query::Node;
 use crate::varlena::{self, Compression};
 use pgarbor_common::{Oid, PgError, Result};
@@ -79,7 +80,7 @@ fn shape(env: &dyn TypeEnv, oid: Oid) -> Result<Shape> {
 }
 
 /// Bytes of a varlena value without its length header.
-fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
+fn payload(env: &dyn TypeEnv, ty: TypeId, d: &Datum) -> Result<usize> {
     Ok(match d {
         Datum::Null => 0,
         Datum::Text(s) | Datum::Json(s) => s.len(),
@@ -103,19 +104,27 @@ fn payload(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
         }
         Datum::Record(fields) => {
             // A domain over a composite type has the fields of that type.
-            let mut base = ty;
+            let mut base = ty.oid;
             while let Some(info) = env.type_info(base).filter(|i| i.basetype != 0) {
                 base = info.basetype;
             }
-            let types: Vec<TypeId> = match env.composite_fields(base) {
-                Some(f) => f.iter().map(|c| c.type_id).collect(),
-                None => Vec::new(),
+            let declared = if base == oids::RECORD {
+                crate::anon_record::field_types(env, ty).map(|ts| ts.to_vec())
+            } else {
+                env.composite_fields(base).map(|f| f.iter().map(|c| c.type_id).collect())
             };
-            // A value stored before ALTER TYPE .. ADD ATTRIBUTE has fewer fields than its type.
-            let Some(types) = types.get(..fields.len()) else {
-                return Err(PgError::unimplemented("TYP-60", "physical size of an anonymous record"));
+            // A value stored before ALTER TYPE .. ADD ATTRIBUTE has fewer fields than its type;
+            // anonymous records without a descriptor infer each field's type from its datum.
+            let types: Vec<TypeId> = match declared {
+                Some(ts) if ts.len() >= fields.len() && base != oids::RECORD => ts[..fields.len()].to_vec(),
+                Some(ts) => fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| ts.get(i).copied().filter(|t| t.oid != oids::UNKNOWN).unwrap_or_else(|| infer_field_type(f)))
+                    .collect(),
+                None => fields.iter().map(infer_field_type).collect(),
             };
-            tuple_size_untoasted(env, types, fields)? - 4
+            tuple_size_untoasted(env, &types, fields)? - 4
         }
         // RangeType: length word, range type, the finite bounds, one flag byte.
         Datum::Range(r) => {
@@ -194,15 +203,19 @@ pub fn value_size(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
         n if n > 0 => Ok(n as usize),
         // cstring: the text and its terminator.
         -2 => Ok(d.as_str().map_or(0, str::len) + 1),
-        _ => Ok(4 + payload(env, ty, d)?),
+        _ => Ok(4 + payload(env, TypeId::of(ty), d)?),
     }
 }
 
 /// Size of a value inside a stored row (`VARSIZE_ANY`): short varlenas have a 1-byte header.
 pub fn stored_size(env: &dyn TypeEnv, ty: Oid, d: &Datum) -> Result<usize> {
-    let s = shape(env, ty)?;
+    stored_size_of(env, TypeId::of(ty), d)
+}
+
+fn stored_size_of(env: &dyn TypeEnv, ty: TypeId, d: &Datum) -> Result<usize> {
+    let s = shape(env, ty.oid)?;
     if s.len >= 0 || s.len == -2 {
-        return value_size(env, ty, d);
+        return value_size(env, ty.oid, d);
     }
     let n = payload(env, ty, d)?;
     Ok(if n <= MAX_SHORT && s.storage != b'p' { n + 1 } else { n + 4 })
@@ -353,7 +366,7 @@ fn measure(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &
                 return Ok(None);
             }
             let mut shape = shape(env, ty.oid)?;
-            let size = stored_size(env, ty.oid, d)?;
+            let size = stored_size_of(env, ty, d)?;
             // The header follows the type: a query forms the row before it knows the column.
             let packed = shape.len == -1 && size <= MAX_SHORT + 1 && shape.storage != b'p';
             shape.storage = storage.unwrap_or(shape.storage);

@@ -122,3 +122,27 @@ fn rows_fill_pages_like_postgres() {
     assert_eq!(btree_pages(0, 8), 1);
     assert_eq!(btree_pages(50, 8), 2);
 }
+
+/// PostgreSQL 18.7 `pg_column_size` of anonymous `ROW(...)` records (`TYP-60`).
+#[test]
+fn anonymous_record_sizes_match_postgres() {
+    let env = builtin_env();
+    let rec = |fields: Vec<Datum>| Datum::Record(fields.into());
+    assert_eq!(value_size(env, oids::RECORD, &rec(vec![Datum::Int4(1), Datum::text("abc")])).expect("row(1,'abc')"), 32);
+    assert_eq!(value_size(env, oids::RECORD, &rec(vec![Datum::Int4(1), Datum::text("a")])).expect("row(1,'a')"), 30);
+    assert_eq!(value_size(env, oids::RECORD, &rec(vec![Datum::Null, Datum::Null])).expect("row(null,null)"), 24);
+    assert_eq!(value_size(env, oids::RECORD, &rec(vec![])).expect("row()"), 24);
+    // Nested anonymous record: inner ROW(2, 'a') is 30 bytes (27 packed inside outer tuple).
+    let nested = rec(vec![Datum::Int4(1), rec(vec![Datum::Int4(2), Datum::text("a")])]);
+    assert_eq!(value_size(env, oids::RECORD, &nested).expect("nested row"), 55);
+    assert_eq!(stored_size(env, oids::RECORD, &nested).expect("nested stored"), 52);
+    // With a registered anon_record descriptor (including UNKNOWN fallback and nested shape).
+    let inner_ty = crate::anon_record::record_type(env, [TypeId::INT4, TypeId::TEXT]).expect("inner shape");
+    let outer_ty = crate::anon_record::record_type(env, [TypeId::INT4, inner_ty]).expect("outer shape");
+    assert_eq!(tuple_size(env, &[outer_ty], &[nested]).expect("tuple with anon shape"), 24 + 52);
+    let unk_ty = crate::anon_record::record_type(env, [TypeId::INT4, TypeId::of(oids::UNKNOWN)]).expect("unknown shape");
+    assert_eq!(
+        tuple_size(env, &[unk_ty], &[rec(vec![Datum::Int4(1), Datum::text("abc")])]).expect("tuple with unknown"),
+        24 + 29,
+    );
+}

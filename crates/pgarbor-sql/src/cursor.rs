@@ -1008,13 +1008,16 @@ impl Header<'_> {
         let query = stage_statement(self.src, self.tokens, start, self.end)?;
         let Parsed::Ast(stmt) = &query.parsed else { return Err(self.error()) };
         let Statement::Query(ast) = stmt.as_ref() else { return Err(self.error()) };
+        let (nested_dml, top_dml) = has_dml(ast);
         let unsupported = if conflicting_scroll {
             Some(PgError::new(pgarbor_common::SqlState(*b"42P11"), "cannot specify both SCROLL and NO SCROLL"))
-        } else if let Some(msg) = has_dml(ast) {
-            Some(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, msg))
+        } else if nested_dml {
+            Some(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "WITH clause containing a data-modifying statement must be at the top level"))
         } else if modifying_query(ast) {
             // Only `SELECT ... INTO` is left: PG rejects it while analyzing the cursor query.
             Some(PgError::syntax("SELECT ... INTO is not allowed here", into_target(ast).and_then(|e| self.src.pos_of_span(sqlparser::ast::Spanned::span(e)))))
+        } else if top_dml {
+            Some(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "DECLARE CURSOR must not contain data-modifying statements in WITH"))
         } else {
             lock.filter(|_| hold || insensitive || scroll == Some(true)).map(|l| lock_error(l, hold, insensitive))
         };
@@ -1038,10 +1041,7 @@ impl Header<'_> {
 }
 
 fn modifying_query(query: &sqlparser::ast::Query) -> bool {
-    modifying_body(&query.body)
-        || query.with.as_ref().is_some_and(|with| {
-            with.cte_tables.iter().any(|cte| modifying_query(&cte.query))
-        })
+    modifying_body(&query.body) || query.with.as_ref().is_some_and(|w| w.cte_tables.iter().any(|c| modifying_query(&c.query)))
 }
 
 /// The actual SELECT INTO target, including in a set-operation operand or CTE.
@@ -1059,31 +1059,24 @@ fn into_target(query: &sqlparser::ast::Query) -> Option<&sqlparser::ast::Expr> {
         .or_else(|| in_body(&query.body))
 }
 
-/// Error message when `query` (top-level or any nested subquery) has DML in WITH (PG 18.7).
-fn has_dml(query: &sqlparser::ast::Query) -> Option<&'static str> {
+/// Returns `(nested_dml_cte, top_level_dml_cte)` for `query` (PG 18.7).
+fn has_dml(query: &sqlparser::ast::Query) -> (bool, bool) {
     use sqlparser::ast::{SetExpr, Visit};
-    fn is_dml(body: &SetExpr) -> bool {
-        matches!(body, SetExpr::Insert(_) | SetExpr::Delete(_) | SetExpr::Merge(_) | SetExpr::Update(_))
-            || matches!(body, SetExpr::Query(q) if is_dml(&q.body))
+    fn is_dml(b: &SetExpr) -> bool {
+        matches!(b, SetExpr::Insert(_) | SetExpr::Delete(_) | SetExpr::Merge(_) | SetExpr::Update(_))
+            || matches!(b, SetExpr::Query(q) if is_dml(&q.body))
     }
-    let has_cte_dml = |q: &sqlparser::ast::Query| q.with.as_ref().is_some_and(|w| w.cte_tables.iter().any(|c| is_dml(&c.query.body)));
+    let cte_dml = |q: &sqlparser::ast::Query| q.with.as_ref().is_some_and(|w| w.cte_tables.iter().any(|c| is_dml(&c.query.body)));
     let mut top = query;
-    while top.with.is_none() {
-        match &*top.body { SetExpr::Query(inner) => top = inner, _ => break }
-    }
-    struct NestedDml { top: *const sqlparser::ast::Query }
-    impl sqlparser::ast::Visitor for NestedDml {
+    while top.with.is_none() { match &*top.body { SetExpr::Query(inner) => top = inner, _ => break } }
+    struct Nested<'a> { top: *const sqlparser::ast::Query, cte_dml: &'a dyn Fn(&sqlparser::ast::Query) -> bool }
+    impl sqlparser::ast::Visitor for Nested<'_> {
         type Break = ();
         fn pre_visit_query(&mut self, q: &sqlparser::ast::Query) -> std::ops::ControlFlow<()> {
-            if std::ptr::eq(q, self.top) { return std::ops::ControlFlow::Continue(()); }
-            let dml = q.with.as_ref().is_some_and(|w| w.cte_tables.iter().any(|c| is_dml(&c.query.body)));
-            if dml { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+            if !std::ptr::eq(q, self.top) && (self.cte_dml)(q) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
         }
     }
-    if query.visit(&mut NestedDml { top }).is_break() {
-        return Some("WITH clause containing a data-modifying statement must be at the top level");
-    }
-    has_cte_dml(top).then_some("DECLARE CURSOR must not contain data-modifying statements in WITH")
+    (query.visit(&mut Nested { top, cte_dml: &cte_dml }).is_break(), cte_dml(top))
 }
 
 fn modifying_body(body: &sqlparser::ast::SetExpr) -> bool {
@@ -1122,10 +1115,8 @@ mod tests {
         ] {
             assert!(parse_simple(sql).is_ok(), "{sql}");
         }
-        let err = parse_simple("DECLARE c CURSOR FOR WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d")
-            .err().expect("modifying cursor query");
-        assert_eq!(err.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
-        assert_eq!(err.message, "DECLARE CURSOR must not contain data-modifying statements in WITH");
+        let err = parse_simple("DECLARE c CURSOR FOR WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d").err().expect("modifying cursor query");
+        assert_eq!((err.sqlstate, err.message.as_str()), (pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "DECLARE CURSOR must not contain data-modifying statements in WITH"));
         // PG 18.7: nested DML CTEs anywhere below top level are rejected as non-top-level.
         for sql in [
             "DECLARE c CURSOR FOR (WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d)",
@@ -1133,8 +1124,7 @@ mod tests {
             "DECLARE c CURSOR FOR WITH d AS (UPDATE t SET a = 1 RETURNING 1) (SELECT * FROM d) UNION SELECT 2",
         ] {
             let e = parse_simple(sql).err().expect(sql);
-            assert_eq!(e.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "{sql}");
-            assert_eq!(e.message, "DECLARE CURSOR must not contain data-modifying statements in WITH", "{sql}");
+            assert_eq!((e.sqlstate, e.message.as_str()), (pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "DECLARE CURSOR must not contain data-modifying statements in WITH"), "{sql}");
         }
         for sql in [
             "DECLARE c CURSOR FOR SELECT * FROM (WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d) s",
@@ -1145,15 +1135,24 @@ mod tests {
             "DECLARE c CURSOR FOR WITH s AS (WITH d AS (DELETE FROM t RETURNING 1) SELECT * FROM d) SELECT * FROM s",
         ] {
             let e = parse_simple(sql).err().expect(sql);
-            assert_eq!(e.sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "{sql}");
-            assert_eq!(e.message, "WITH clause containing a data-modifying statement must be at the top level", "{sql}");
+            assert_eq!((e.sqlstate, e.message.as_str()), (pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "WITH clause containing a data-modifying statement must be at the top level"), "{sql}");
         }
         assert!(parse_simple("DECLARE c CURSOR FOR SELECT * FROM (WITH s AS (SELECT 1 AS delete) SELECT delete FROM s) sub").is_ok());
         // PG: SELECT ... INTO inside a cursor is 42601 at the INTO target name.
         let err = parse_simple("DECLARE c CURSOR FOR SELECT 1 INTO t").err().expect("select into in cursor");
-        assert_eq!(err.sqlstate.code(), "42601");
-        assert_eq!(err.message, "SELECT ... INTO is not allowed here");
-        assert_eq!(err.position, Some(36));
+        assert_eq!((err.sqlstate.code(), err.message.as_str(), err.position), ("42601", "SELECT ... INTO is not allowed here", Some(36)));
+    }
+
+    #[test]
+    fn cursor_dml_cte_and_select_into_precedence() {
+        for (sql, code, msg) in [
+            ("DECLARE c CURSOR FOR WITH d AS (DELETE FROM t RETURNING 1) SELECT 1 INTO t2", "42601", "SELECT ... INTO is not allowed here"),
+            ("DECLARE c CURSOR FOR SELECT 1 INTO t2 FROM (WITH d AS (DELETE FROM t RETURNING 1) SELECT 1 FROM d) s", "0A000", "WITH clause containing a data-modifying statement must be at the top level"),
+            ("DECLARE c CURSOR FOR WITH s AS (WITH d AS (DELETE FROM t RETURNING 1) SELECT 1 FROM d) SELECT 1 INTO t2 FROM s", "0A000", "WITH clause containing a data-modifying statement must be at the top level"),
+        ] {
+            let e = parse_simple(sql).err().expect(sql);
+            assert_eq!((e.sqlstate.code(), e.message.as_str()), (code, msg), "{sql}");
+        }
     }
 
     #[test]

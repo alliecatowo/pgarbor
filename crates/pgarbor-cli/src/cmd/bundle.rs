@@ -381,7 +381,11 @@ fn write_bundle_file(
         }
         dst.sync_all()
             .map_err(|e| CliError::io("could not sync bundle file", &e))?;
-        Ok(BUNDLE_MAGIC.len() as u64 + 4 + manifest_bytes.len() as u64 + copied)
+        (BUNDLE_MAGIC.len() as u64)
+            .checked_add(4)
+            .and_then(|n| n.checked_add(manifest_bytes.len() as u64))
+            .and_then(|n| n.checked_add(copied))
+            .ok_or_else(|| CliError::new(Exit::CORRUPT, "bundle size overflow"))
     })();
     drop(staged_payload);
     let _ = std::fs::remove_file(&tmp_payload);

@@ -686,7 +686,7 @@ impl RoleGraph {
 
     fn of(snapshot: &CatalogSnapshot, database: Oid) -> RoleGraph {
         let mut edges: HashMap<Oid, Vec<(Oid, bool, bool)>> = HashMap::new();
-        for m in snapshot.data().memberships.values() {
+        for m in crate::ddl::role::memberships(snapshot.data()) {
             edges.entry(m.member).or_default().push((m.role, m.inherit_option, m.set_option));
         }
         let superusers: BTreeSet<Oid> =
