@@ -20,7 +20,6 @@
 //! ```
 //! Slot 0 is at file offset 0, slot 1 at 4096. A commit always writes the slot that does NOT
 //! hold the current superblock, with `commit_seq + 1` (ARCHITECTURE §5).
-#[allow(unused_imports)]
 use crate::error;
 use crate::format::consts::*;
 use pgarbor_common::{CommitSeq, DatabaseUuid, PageId, PgError, Result};

@@ -13,7 +13,6 @@
 //!  28   4 payload_len  (<= page_size - 32)
 //!  32   . payload (payload_len bytes), then zero padding to page_size (padding not checksummed)
 //! ```
-#[allow(unused_imports)]
 use crate::error;
 use crate::format::consts::*;
 use pgarbor_common::{CommitSeq, PageId, PgError, Result};

@@ -36,10 +36,8 @@ use crate::btree;
 use crate::btree::long_key::{self, KeyIter};
 use crate::container::handle::{ContainerInner, WriterState};
 use crate::container::tree_writer::TreeWriter;
-#[allow(unused_imports)]
 use crate::error;
 use crate::format::consts::{PageKind, FEATURE_ROW_PLACEMENT};
-#[allow(unused_imports)]
 use crate::format::page::{encode_page, Page, PageRef};
 use crate::format::consts::max_page_count;
 use crate::format::superblock::Superblock;
