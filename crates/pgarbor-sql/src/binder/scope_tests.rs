@@ -202,3 +202,222 @@ fn expand_star_allows_same_db_and_formats_cross_db_with_star() {
         assert_eq!(err.message, "cross-database references are not implemented: otherdb.s.t.*");
     });
 }
+
+#[test]
+fn shift_levels_respects_sublink_depth_and_node_kinds() {
+    use crate::ir::{
+        Aggref, BoundQuery, BoundSelect, GroupingExpr, QueryBody, SqlValueOp, SubLink, SubLinkKind, TargetEntry,
+    };
+    use pgarbor_types::catalog_data::AggKind;
+    use std::sync::Arc;
+
+    let inner_col = BoundExpr::column(0, 1, 1, TypeId::INT4);
+    let outer_col = BoundExpr::column(1, 2, 3, TypeId::INT4);
+    let lost_inner = BoundExpr::new(
+        ExprKind::SqlValue(SqlValueOp::LostColumn {
+            rt_index: 1,
+            levels_up: 0,
+            attnum: 2,
+            has: None,
+            expected: TypeId::INT4.oid,
+        }),
+        TypeId::INT4,
+    );
+    let lost_outer = BoundExpr::new(
+        ExprKind::SqlValue(SqlValueOp::LostColumn {
+            rt_index: 2,
+            levels_up: 1,
+            attnum: 2,
+            has: None,
+            expected: TypeId::INT4.oid,
+        }),
+        TypeId::INT4,
+    );
+    let agg_inner = BoundExpr::new(
+        ExprKind::Aggref(Box::new(Aggref {
+            agg: 0,
+            name: "count".to_string(),
+            args: Vec::new(),
+            direct_args: Vec::new(),
+            kind: AggKind::Normal,
+            distinct: false,
+            filter: None,
+            order_by: Vec::new(),
+            star: true,
+            variadic: false,
+            levels_up: 0,
+        })),
+        TypeId::INT8,
+    );
+    let agg_outer = BoundExpr::new(
+        ExprKind::Aggref(Box::new(Aggref {
+            agg: 0,
+            name: "count".to_string(),
+            args: Vec::new(),
+            direct_args: Vec::new(),
+            kind: AggKind::Normal,
+            distinct: false,
+            filter: None,
+            order_by: Vec::new(),
+            star: true,
+            variadic: false,
+            levels_up: 1,
+        })),
+        TypeId::INT8,
+    );
+    let grp_inner = BoundExpr::new(
+        ExprKind::Grouping(Box::new(GroupingExpr {
+            args: Vec::new(),
+            exprs: Vec::new(),
+            mask_slot: None,
+            levels_up: 0,
+        })),
+        TypeId::INT4,
+    );
+    let grp_outer = BoundExpr::new(
+        ExprKind::Grouping(Box::new(GroupingExpr {
+            args: Vec::new(),
+            exprs: Vec::new(),
+            mask_slot: None,
+            levels_up: 1,
+        })),
+        TypeId::INT4,
+    );
+
+    let mut sel = BoundSelect::empty();
+    sel.target_list = vec![inner_col, outer_col, lost_inner, lost_outer, agg_inner, agg_outer, grp_inner, grp_outer]
+        .into_iter()
+        .map(|expr| TargetEntry { expr, name: "c".to_string(), junk: false, origin: None })
+        .collect();
+    let sub = BoundQuery {
+        ctes: Vec::new(),
+        body: QueryBody::Select(Box::new(sel)),
+        output: Vec::new(),
+        order_by: Vec::new(),
+        limit: None,
+        offset: None,
+        limit_with_ties: false,
+        limit_all: false,
+        locking: Vec::new(),
+    };
+    let expr = BoundExpr::new(
+        ExprKind::SubLink(Box::new(SubLink {
+            kind: SubLinkKind::Exists,
+            test: Some(Box::new(BoundExpr::column(0, 9, 4, TypeId::INT4))),
+            ops: Vec::new(),
+            eq_ops: Vec::new(),
+            subquery: Arc::new(sub),
+        })),
+        TypeId::BOOL,
+    );
+
+    assert_eq!(shift_levels(expr.clone(), 0).unwrap(), expr);
+
+    let shifted = shift_levels(expr, 2).unwrap();
+    let ExprKind::SubLink(link) = shifted.kind else { panic!("expected sublink") };
+    let test = link.test.expect("expected test expr");
+    let ExprKind::Column(tc) = test.kind else { panic!("expected column in testexpr") };
+    assert_eq!(tc.levels_up, 2);
+
+    let QueryBody::Select(sel) = &link.subquery.body else { panic!("expected select") };
+    let cols: Vec<_> = sel.target_list.iter().map(|t| &t.expr.kind).collect();
+    assert!(matches!(cols[0], ExprKind::Column(c) if c.levels_up == 0));
+    assert!(matches!(cols[1], ExprKind::Column(c) if c.levels_up == 3));
+    assert!(matches!(cols[2], ExprKind::SqlValue(SqlValueOp::LostColumn { levels_up: 0, .. })));
+    assert!(matches!(cols[3], ExprKind::SqlValue(SqlValueOp::LostColumn { levels_up: 3, .. })));
+    assert!(matches!(cols[4], ExprKind::Aggref(a) if a.levels_up == 0));
+    assert!(matches!(cols[5], ExprKind::Aggref(a) if a.levels_up == 3));
+    assert!(matches!(cols[6], ExprKind::Grouping(g) if g.levels_up == 0));
+    assert!(matches!(cols[7], ExprKind::Grouping(g) if g.levels_up == 3));
+}
+
+#[test]
+fn nested_updatable_view_dml_with_inner_subquery_col_shifts_levels() {
+    use crate::binder::dispatch::bind_statement;
+    use crate::ir::BoundStatement;
+    use pgarbor_catalog::builtin;
+    use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec, ViewSpec};
+    use pgarbor_catalog::model::{Persistence, RelKind, StoredExpr};
+
+    let stored = |sql: &str| StoredExpr {
+        sql: sql.into(),
+        depends_on: Vec::new(),
+        generated_aliases: Vec::new(),
+        bound: None,
+        casts: Vec::new(),
+        xml_names: Vec::new(),
+        shapes: Vec::new(),
+        null_const: false,
+    };
+    let table_spec = |name: &str, cols: Vec<ColumnSpec>| CreateTableSpec {
+        namespace: builtin::PUBLIC_NAMESPACE,
+        name: name.into(),
+        owner: 10,
+        kind: RelKind::Table,
+        persistence: Persistence::Permanent,
+        columns: cols,
+        constraints: Vec::new(),
+        options: Vec::new(),
+        if_not_exists: false,
+        inherits: Vec::new(),
+        extra: Default::default(),
+    };
+    let view_spec = |name: &str, sql: &str, cols: Vec<ColumnSpec>| ViewSpec {
+        namespace: builtin::PUBLIC_NAMESPACE,
+        name: name.into(),
+        owner: 10,
+        columns: cols,
+        query: stored(sql),
+        or_replace: false,
+        materialized: false,
+        access_method: None,
+        tablespace: None,
+        populated: true,
+        options: Vec::new(),
+        check_option: None,
+        if_not_exists: false,
+    };
+
+    let (mut kv, env) = testing::bootstrapped().expect("bootstrap");
+    let (_, env) = testing::run(&mut kv, &env, |txn| {
+        txn.create_table(&table_spec("t", vec![ColumnSpec::new("id", TypeId::INT4), ColumnSpec::new("x", TypeId::INT4)]))?;
+        txn.create_table(&table_spec("u", vec![ColumnSpec::new("k", TypeId::INT4)]))?;
+        txn.create_view(&view_spec(
+            "v1",
+            "SELECT id, (SELECT u.k FROM public.u WHERE u.k = t.x) AS s FROM public.t",
+            vec![ColumnSpec::new("id", TypeId::INT4), ColumnSpec::new("s", TypeId::INT4)],
+        ))?;
+        txn.create_view(&view_spec(
+            "v2",
+            "SELECT id FROM public.v1 WHERE EXISTS (SELECT 1 FROM public.u WHERE u.k = v1.s)",
+            vec![ColumnSpec::new("id", TypeId::INT4)],
+        ))?;
+        Ok(())
+    })
+    .expect("setup");
+
+    let sql = "DELETE FROM public.v2 WHERE id = 1";
+    let stmt = crate::parser::parse_one(sql).expect("parse");
+    let ctx = BindContext {
+        env: &env,
+        session: BindSession { database: "postgres".to_string() },
+        io_config: IoConfig::default(),
+        statement_timestamp: 0,
+        declared_params: Vec::new(),
+        transform_null_equals: false,
+    };
+    let bound = bind_statement(&stmt, &ctx).expect("nested view with inner subquery column must bind").statement;
+    let BoundStatement::Delete(del) = bound else { panic!("expected DELETE") };
+    let mut col_levels = Vec::new();
+    let mut qual = del.where_.expect("view qual must be merged into DELETE WHERE");
+    crate::binder::rule_walk::walk_expr(&mut qual, 0, &mut |e, d| {
+        if let ExprKind::Column(c) = &e.kind {
+            col_levels.push((d, c.levels_up, c.rt_index, c.attnum));
+        }
+        Ok(false)
+    })
+    .expect("walk");
+    // Inside the inner scalar subquery (depth 2): u.k stays local (levels_up=0), t.x shifts to levels_up=2.
+    assert!(col_levels.contains(&(2, 0, 1, 1)), "inner u.k must stay local: {col_levels:?}");
+    assert!(col_levels.contains(&(2, 2, 1, 2)), "outer t.x must shift to depth 2: {col_levels:?}");
+}

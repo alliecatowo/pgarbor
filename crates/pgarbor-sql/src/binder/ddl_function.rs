@@ -210,10 +210,13 @@ fn has_out_params(env: &CatalogEnv, c: &FuncCandidate) -> bool {
     env.snapshot().function(c.oid).is_some_and(|f| f.args.iter().any(|a| a.mode == ArgMode::Out))
 }
 
-fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Result<BoundStatement> {
-    let env: &CatalogEnv = b.env;
-    let qn = b.qual(&func.name)?;
-    let name_pos = b.pos(&func.name);
+/// Bind the argument list of a `CALL` statement, returning bound args, optional names, and whether
+/// the `VARIADIC` keyword appeared.
+fn bind_call_args(
+    b: &mut Binder<'_>,
+    func: &sqlparser::ast::Function,
+    name_pos: Option<u32>,
+) -> Result<(Vec<BoundArg>, Vec<Option<String>>, bool)> {
     let list: &[FunctionArg] = match &func.args {
         FunctionArguments::List(l) => l.args.as_slice(),
         FunctionArguments::None => {
@@ -274,8 +277,20 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
             _ => return Err(unsupported("this CALL argument form")),
         }
     }
+    Ok((args, names, variadic_kw))
+}
+
+/// Resolve the target procedure of a `CALL`, preferring candidates without OUT parameters and then
+/// retrying with OUT-parameter placeholders dropped.
+fn resolve_call_procedure(
+    env: &CatalogEnv,
+    qn: &crate::names::QualName,
+    name_pos: Option<u32>,
+    names: &[Option<String>],
+    arg_oids: &[Oid],
+    variadic_kw: bool,
+) -> Result<(ResolvedFunc, Vec<bool>)> {
     let named = names.iter().any(|n| n.is_some());
-    let arg_oids: Vec<Oid> = args.iter().map(|a| a.ty().oid).collect();
     // PG `func_signature_string` keeps the written qualifier: `procedure s1.p(integer) does not exist`.
     let sig = if named {
         // PG `func_signature_string`: named arguments print as `name => type`.
@@ -292,12 +307,12 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
             .collect();
         format!("{}({})", qn.display(), parts.join(", "))
     } else {
-        signature_string(env, &qn.display(), &arg_oids)?
+        signature_string(env, &qn.display(), arg_oids)?
     };
     let call = FuncCall {
         name: qn.name.clone(),
-        arg_types: arg_oids.clone(),
-        arg_names: names.clone(),
+        arg_types: arg_oids.to_vec(),
+        arg_names: names.to_vec(),
         variadic_keyword: variadic_kw,
     };
     let all = env.function_candidates(qn.schema.as_deref(), &qn.name).map_err(|e| at(e, name_pos))?;
@@ -306,7 +321,7 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
     let procs: Vec<FuncCandidate> = all_procs.iter().filter(|c| !has_out_params(env, c)).cloned().collect();
 
     // Procedures first; then procedures with OUT placeholders dropped (positional calls only).
-    let no_drop = vec![false; args.len()];
+    let no_drop = vec![false; arg_oids.len()];
     let mut plan: Option<(ResolvedFunc, Vec<bool>)> = None;
     let mut first_err: Option<PgError> = None;
     match resolve_function(env, &call, &procs) {
@@ -317,8 +332,8 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
         // An OUT-parameter overload with the same full argument list as the match is equally good.
         let chosen = all_arg_types(env, r.oid);
         for c in all_procs.iter().filter(|c| c.oid != r.oid) {
-            let Some(drop) = out_placeholders(env, c, &names) else { continue };
-            if out_args_coercible(env, c, &names, &arg_oids, &drop) && all_arg_types(env, c.oid) == chosen {
+            let Some(drop) = out_placeholders(env, c, names) else { continue };
+            if out_args_coercible(env, c, names, arg_oids, &drop) && all_arg_types(env, c.oid) == chosen {
                 return Err(at(
                     PgError::new(SqlState::AMBIGUOUS_FUNCTION, format!("procedure {sig} is not unique"))
                         .with_hint("Could not choose a best candidate procedure. You might need to add explicit type casts."),
@@ -329,10 +344,10 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
     }
     if plan.is_none() {
         for c in all_procs.iter() {
-            let Some(drop) = out_placeholders(env, c, &names) else {
+            let Some(drop) = out_placeholders(env, c, names) else {
                 continue;
             };
-            if !out_args_coercible(env, c, &names, &arg_oids, &drop) {
+            if !out_args_coercible(env, c, names, arg_oids, &drop) {
                 continue;
             }
             let kept_types: Vec<Oid> =
@@ -341,7 +356,7 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
                 names.iter().zip(drop.iter()).filter(|(_, d)| !**d).map(|(n, _)| n.clone()).collect();
             let sc = FuncCall {
                 name: qn.name.clone(),
-                arg_types: kept_types.clone(),
+                arg_types: kept_types,
                 arg_names: kept_names,
                 variadic_keyword: false,
             };
@@ -351,18 +366,19 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
             }
         }
     }
-    let (resolved, drop) = match plan {
-        Some(p) => p,
+    match plan {
+        Some(p) => Ok(p),
         None => {
             // A function (not a procedure) matches: PG reports the kind first.
             if let Ok(r) = resolve_function(env, &call, &all)
-                && !matches!(r.kind, ProcKind::Procedure) {
-                    return Err(at(
-                        PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{sig} is not a procedure"))
-                            .with_hint("To call a function, use SELECT."),
-                        name_pos,
-                    ));
-                }
+                && !matches!(r.kind, ProcKind::Procedure)
+            {
+                return Err(at(
+                    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{sig} is not a procedure"))
+                        .with_hint("To call a function, use SELECT."),
+                    name_pos,
+                ));
+            }
             if let Some(e) = first_err {
                 if e.sqlstate != SqlState::UNDEFINED_FUNCTION && e.sqlstate != SqlState::AMBIGUOUS_FUNCTION {
                     return Err(at(e, name_pos));
@@ -375,14 +391,23 @@ fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Re
                     ));
                 }
             }
-            return Err(at(
+            Err(at(
                 PgError::new(SqlState::UNDEFINED_FUNCTION, format!("procedure {sig} does not exist")).with_hint(
                     "No procedure matches the given name and argument types. You might need to add explicit type casts.",
                 ),
                 name_pos,
-            ));
+            ))
         }
-    };
+    }
+}
+
+fn bind_call_function(b: &mut Binder<'_>, func: &sqlparser::ast::Function) -> Result<BoundStatement> {
+    let env: &CatalogEnv = b.env;
+    let qn = b.qual(&func.name)?;
+    let name_pos = b.pos(&func.name);
+    let (args, names, variadic_kw) = bind_call_args(b, func, name_pos)?;
+    let arg_oids: Vec<Oid> = args.iter().map(|a| a.ty().oid).collect();
+    let (resolved, drop) = resolve_call_procedure(env, &qn, name_pos, &names, &arg_oids, variadic_kw)?;
     let target = env
         .snapshot()
         .function(resolved.oid)

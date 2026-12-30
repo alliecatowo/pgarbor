@@ -193,7 +193,12 @@ pub fn method_of(env: &CatalogEnv, am: Oid) -> Option<IndexMethod> {
     let user = env.snapshot().user_access_methods().into_iter().find(|a| a.oid == am && a.index)?;
     let sym = env
         .internal_symbol(user.handler)
-        .or_else(|| env.snapshot().function(user.handler).map(|f| f.body.as_str()))?;
+        .or_else(|| {
+            env.snapshot()
+                .function(user.handler)
+                .filter(|f| matches!(f.language, builtin::LANG_INTERNAL | builtin::LANG_C))
+                .map(|f| f.body.as_str())
+        })?;
     Some(match sym {
         "bthandler" => IndexMethod::Btree,
         "hashhandler" => IndexMethod::Hash,
@@ -215,7 +220,12 @@ pub fn is_bloom_am(env: &CatalogEnv, am: Oid) -> bool {
         return false;
     };
     env.internal_symbol(user.handler)
-        .or_else(|| env.snapshot().function(user.handler).map(|f| f.body.as_str()))
+        .or_else(|| {
+            env.snapshot()
+                .function(user.handler)
+                .filter(|f| matches!(f.language, builtin::LANG_INTERNAL | builtin::LANG_C))
+                .map(|f| f.body.as_str())
+        })
         == Some("blhandler")
 }
 
@@ -639,5 +649,32 @@ mod tests {
         assert_eq!(ivf(&["lists=0"]).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
         assert_eq!(ivf(&["lists=32769"]).unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
         assert_eq!(ivf(&["m=16"]).unwrap_err().message, "unrecognized parameter \"m\"");
+    }
+
+    #[test]
+    fn sql_language_handler_cannot_spoof_index_am() {
+        let mut data = crate::data::CatalogData::default();
+        data.insert(crate::model::CatalogObject::Namespace(crate::model::Namespace { oid: 2200, name: "public".into(), owner: 10, acl: None }));
+        for (oid, name, body) in [(50001, "fake_bt", "bthandler"), (50002, "fake_bl", "blhandler")] {
+            data.insert(crate::model::CatalogObject::Function(crate::model::Function {
+                probin: None, oid, name: name.into(), namespace: 2200, owner: 10,
+                kind: crate::model::FuncKind::Function, language: builtin::LANG_SQL,
+                args: Vec::new(), ret: 2278, retset: false,
+                volatility: crate::model::FuncVolatility::Volatile,
+                strict: false, security_definer: false, leakproof: false, parallel: b'u',
+                cost: 100.0, rows: 0.0, body: body.into(), sql_body: None,
+                extensions: Vec::new(), config: Vec::new(), acl: None,
+                depends_on: Vec::new(), support: 0,
+            }));
+        }
+        for (oid, name, handler) in [(50010, "spoof_bt", 50001), (50011, "spoof_bl", 50002)] {
+            data.ext.insert(oid, crate::model::ExtObject::AccessMethod(crate::model::AccessMethod {
+                oid, name: name.into(), index: true, handler,
+            }));
+        }
+        let snap = crate::snapshot::CatalogSnapshot::build(crate::persist::CatalogVersion::ZERO, data).unwrap();
+        let env = crate::env::CatalogEnv::with_default_path(snap);
+        assert_eq!(method_of(&env, 50010), None);
+        assert!(!is_bloom_am(&env, 50011));
     }
 }

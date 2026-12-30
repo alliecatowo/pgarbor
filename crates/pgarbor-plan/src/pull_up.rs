@@ -530,48 +530,15 @@ pub(crate) fn pull_up_merge(st: &mut PlannerState, m: &BoundMerge) -> Result<Opt
     out.range_table = pulled.range_table;
     Ok(Some(out))
 }
+#[path = "pull_up_merge.rs"]
+mod merge_helpers;
+
 /// Put `part` in the place of a range entry of `sel`.
 fn merge(ctx: &crate::context::PlanContext, sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -> Result<()> {
     let rt = place.rt;
     let Part { sel: mut sub, mut outputs, same_level } = part;
     if !same_level {
-        let added = sel.range_table.len() as u32;
-        for entry in &mut sub.range_table {
-            entry.lateral |= reads_outside(entry)?;
-            if let RangeKind::Computed { members, .. } = &mut entry.kind {
-                members.iter_mut().for_each(|m| *m += added);
-            }
-        }
-        let mut moved = |e: &mut BoundExpr, depth: u32| {
-            match &mut e.kind {
-                ExprKind::Column(c) => {
-                    if c.levels_up == depth {
-                        c.rt_index += added;
-                    } else if c.levels_up > depth {
-                        c.levels_up -= 1;
-                    }
-                }
-                ExprKind::SqlValue(pgarbor_sql::ir::SqlValueOp::LostColumn { rt_index, levels_up, .. }) => {
-                    if *levels_up == depth {
-                        *rt_index += added;
-                    } else if *levels_up > depth {
-                        *levels_up -= 1;
-                    }
-                }
-                _ => {}
-            }
-            Ok(false)
-        };
-        walk_range(&mut sub.range_table, 0, &mut moved)?;
-        for item in &mut sub.from {
-            walk_from(item, 0, &mut moved)?;
-            shift_ranges(item, added);
-        }
-        for e in outputs.iter_mut().chain(&mut sub.where_) {
-            walk_expr(e, 0, &mut moved)?;
-        }
-        sel.range_table.append(&mut sub.range_table);
-        sel.has_sublinks |= sub.has_sublinks;
+        merge_helpers::absorb_subquery_level(sel, &mut sub, &mut outputs)?;
     }
     let mut members = members_of(&sub.from);
     let entry = sel.range_table.get_mut(rt as usize - 1).ok_or_else(|| PgError::internal("FROM item without a range table entry"))?;
@@ -670,36 +637,7 @@ fn merge(ctx: &crate::context::PlanContext, sel: &mut BoundSelect, part: Part, p
     };
     References { rt, f: &mut replace, cast_f: Some(&mut cast_replace) }.select(sel)?;
     if !cast_computed.is_empty() {
-        // Place coerced constant PHVs (e.g. `USING` casting `int4` const to `'1'::bigint` /
-        // `'123'::bigint`) at the innermost enclosing join that preserves `rt`, matching PG
-        // `join:3770, 5761`.
-        let join_members = enclosing_preserved_join_members(&sel.from, rt).unwrap_or_else(|| vec![rt]);
-        let fresh_rt = sel.range_table.len() as u32 + 1;
-        sel.range_table.push(RangeEntry {
-            alias: "*PHV*".into(),
-            written_alias: false,
-            visible: false,
-            kind: RangeKind::Computed { exprs: cast_computed, members: join_members },
-            columns: Vec::new(),
-            lateral: false,
-            access: pgarbor_sql::ir::AccessNeeded::default(),
-        });
-        let att_start = i16::try_from(outputs.len()).unwrap_or(i16::MAX);
-        let mut rebind = |e: &mut BoundExpr, depth: u32| {
-            if let ExprKind::Column(c) = &mut e.kind
-                && c.levels_up == depth
-                && c.rt_index == rt
-                && c.attnum > att_start
-            {
-                c.rt_index = fresh_rt;
-            }
-            Ok(false)
-        };
-        for item in &mut sel.from {
-            walk_from(item, 0, &mut rebind)?;
-        }
-        walk_range(&mut sel.range_table, 0, &mut rebind)?;
-        walk_select(sel, 0, &mut rebind)?;
+        merge_helpers::install_cast_phvs(sel, rt, outputs.len(), cast_computed)?;
     }
     let mut conditions = sub.where_.map(split_conjuncts).unwrap_or_default();
     // A sub-query without FROM has one row, which stands by itself only where a join or a value needs it.

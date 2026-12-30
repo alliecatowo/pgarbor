@@ -1272,8 +1272,8 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
 /// A row compared with a sub-select (PG `ROWCOMPARE_SUBLINK`): the binder's `test` is the comparison of each
 /// column with a field of the sub-select's row, and what is printed is the row, the operator and the sub-select.
 fn row_comparison_sublink(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
-    let unsupported = || PgError::unimplemented("SQL-43", "row sub-select deparse");
-    let Some(test) = s.test.as_deref() else { return Err(unsupported()) };
+    let malformed = || PgError::internal("deparse: malformed ROWCOMPARE_SUBLINK test expression");
+    let Some(test) = s.test.as_deref() else { return Err(malformed()) };
     let (left, name): (Vec<&BoundExpr>, String) = match &test.kind {
         ExprKind::RowCompare(compare) => {
             let name = match compare.kind {
@@ -1292,8 +1292,8 @@ fn row_comparison_sublink(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Re
             let mut left = Vec::with_capacity(columns.len());
             let mut name = String::new();
             for column in columns {
-                let ExprKind::Op(o) = &column.kind else { return Err(unsupported()) };
-                let [own, selected] = o.args.as_slice() else { return Err(unsupported()) };
+                let ExprKind::Op(o) = &column.kind else { return Err(malformed()) };
+                let [own, selected] = o.args.as_slice() else { return Err(malformed()) };
                 left.push(own);
                 name = op_name(ctx, &o.op, Some(tested_type(own)), selected.ty.oid)?.to_string();
             }

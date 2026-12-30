@@ -850,6 +850,9 @@ fn range_default_type(range: i32) -> Ty {
     }
 }
 
+#[path = "interval_decode.rs"]
+mod decode_helpers;
+
 /// PG `DecodeInterval`.
 fn decode_interval(fields: &[Field], range: i32, style: IntervalStyle) -> DtResult<(Dtype, ItmIn)> {
     let nf = fields.len();
@@ -958,83 +961,7 @@ fn decode_interval(fields: &[Field], range: i32, style: IntervalStyle) -> DtResu
                         }
                     }
 
-                    let ovf = DtErr::FieldOverflow;
-                    match ty {
-                        Ty::Micro => {
-                            if !adjust_micro(val, fval, 1, &mut itm) {
-                                return Err(ovf);
-                            }
-                            tmask = M_MICRO;
-                        }
-                        Ty::Milli => {
-                            if !adjust_micro(val, fval, 1000, &mut itm) {
-                                return Err(ovf);
-                            }
-                            tmask = M_MILLI;
-                        }
-                        Ty::Second => {
-                            if !adjust_micro(val, fval, USECS_PER_SEC, &mut itm) {
-                                return Err(ovf);
-                            }
-                            tmask = if fval == 0.0 { M_SECOND } else { M_ALL_SECS };
-                        }
-                        Ty::Minute => {
-                            if !adjust_micro(val, fval, USECS_PER_MINUTE, &mut itm) {
-                                return Err(ovf);
-                            }
-                            tmask = M_MINUTE;
-                        }
-                        Ty::Hour => {
-                            if !adjust_micro(val, fval, USECS_PER_HOUR, &mut itm) {
-                                return Err(ovf);
-                            }
-                            tmask = M_HOUR;
-                            ty = Ty::Day;
-                        }
-                        Ty::Day => {
-                            if !adjust_days(val, 1, &mut itm) || !adjust_fract_micro(fval, USECS_PER_DAY, &mut itm) {
-                                return Err(ovf);
-                            }
-                            tmask = M_DAY;
-                        }
-                        Ty::Week => {
-                            if !adjust_days(val, 7, &mut itm) || !adjust_fract_days(fval, 7, &mut itm) {
-                                return Err(ovf);
-                            }
-                            tmask = M_WEEK;
-                        }
-                        Ty::Month => {
-                            if !adjust_months(val, &mut itm) || !adjust_fract_days(fval, DAYS_PER_MONTH, &mut itm) {
-                                return Err(ovf);
-                            }
-                            tmask = M_MONTH;
-                        }
-                        Ty::Year => {
-                            if !adjust_years(val, 1, &mut itm) || !adjust_fract_years(fval, 1, &mut itm) {
-                                return Err(ovf);
-                            }
-                            tmask = M_YEAR;
-                        }
-                        Ty::Decade => {
-                            if !adjust_years(val, 10, &mut itm) || !adjust_fract_years(fval, 10, &mut itm) {
-                                return Err(ovf);
-                            }
-                            tmask = M_DECADE;
-                        }
-                        Ty::Century => {
-                            if !adjust_years(val, 100, &mut itm) || !adjust_fract_years(fval, 100, &mut itm) {
-                                return Err(ovf);
-                            }
-                            tmask = M_CENTURY;
-                        }
-                        Ty::Millennium => {
-                            if !adjust_years(val, 1000, &mut itm) || !adjust_fract_years(fval, 1000, &mut itm) {
-                                return Err(ovf);
-                            }
-                            tmask = M_MILLENNIUM;
-                        }
-                        Ty::Ignore | Ty::Other => return Err(DtErr::BadFormat),
-                    }
+                    tmask = decode_helpers::apply_unit_value(val, fval, &mut ty, &mut itm)?;
                     parsing_unit_val = false;
                 }
             }
