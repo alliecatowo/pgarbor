@@ -178,7 +178,7 @@ fn index_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
         let Some(sys_idx) = pgarbor_catalog::system_objects::index(oid) else {
             return Ok(0);
         };
-        let pages = catalog_pages(ex, sys_idx.table, Indexes::One(oid))?;
+        let pages = catalog_pages(ex, sys_idx.table, Indexes::One(oid), false)?;
         return Ok(pages.indexes.iter().find_map(|(i, p)| (*i == oid).then_some(*p)).unwrap_or(0));
     };
     if !valid {
@@ -234,7 +234,7 @@ pub(crate) fn heap_pages(ex: &mut Executor, oid: Oid) -> Result<u32> {
 
 fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
     if builtin::system_rel(oid).is_some() {
-        return catalog_pages(ex, oid, indexes);
+        return catalog_pages(ex, oid, indexes, true);
     }
     let td = tabledesc::build_table_desc(ex.se(), oid)?;
     let columns = stored_columns(&td);
@@ -499,26 +499,40 @@ pub(crate) fn produced_rows(ex: &mut Executor, oid: Oid) -> Result<Vec<vrel::Row
 }
 
 /// A system catalog, whose rows are produced on demand. One that PGArbor has no rows for is empty.
-fn catalog_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
+fn catalog_pages(ex: &mut Executor, oid: Oid, indexes: Indexes, include_heap: bool) -> Result<Pages> {
     let Some(rel) = builtin::system_rel(oid).filter(|_| vrel::lookup(oid).is_some()) else {
         return Ok(Pages::default());
     };
-    let types: Vec<TypeId> = rel.columns.iter().map(|c| TypeId::of(c.type_oid)).collect();
     let rows = produced_rows(ex, oid)?;
-    let env: &CatalogEnv = &ex.se().env;
-    let mut layout = HeapLayout::new(100);
-    for row in &rows {
-        layout.place(tuple_size(env, &types, row)?);
-    }
+    catalog_pages_from_rows(&ex.se().env, rel, &rows, indexes, include_heap)
+}
+
+fn catalog_pages_from_rows(
+    env: &CatalogEnv,
+    rel: &builtin::SystemRel,
+    rows: &[vrel::Row],
+    indexes: Indexes,
+    include_heap: bool,
+) -> Result<Pages> {
+    let heap = if include_heap {
+        let types: Vec<TypeId> = rel.columns.iter().map(|c| TypeId::of(c.type_oid)).collect();
+        let mut layout = HeapLayout::new(100);
+        for row in rows {
+            layout.place(tuple_size(env, &types, row)?);
+        }
+        layout.pages()
+    } else {
+        0
+    };
     let mut idx_pages = Vec::new();
     if !matches!(indexes, Indexes::None) {
         let entries = rows.len() as u64;
-        for idx in pgarbor_catalog::system_objects::indexes().iter().filter(|i| i.table == oid) {
+        for idx in pgarbor_catalog::system_objects::indexes().iter().filter(|i| i.table == rel.oid) {
             if matches!(indexes, Indexes::One(target) if target != idx.oid) {
                 continue;
             }
             let mut total_bytes = 0u64;
-            for row in &rows {
+            for row in rows {
                 for key in &idx.keys {
                     if let Some(attnum) = key.column
                         && let Ok(col) = usize::try_from(attnum - 1)
@@ -533,7 +547,7 @@ fn catalog_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages>
             idx_pages.push((idx.oid, btree_pages(entries, avg)));
         }
     }
-    Ok(Pages { heap: layout.pages(), indexes: idx_pages, ..Pages::default() })
+    Ok(Pages { heap, indexes: idx_pages, ..Pages::default() })
 }
 
 /// `pg_tablespace_size(name | oid)`: `pg_global` holds the shared catalogs, any other tablespace the relations that
@@ -664,4 +678,27 @@ fn database_pages(ex: &mut Executor, snap: &CatalogSnapshot) -> Result<u64> {
         total += toast_init_fork(ex, oid)? + indexes_init_forks(&ex.cx.se.env, oid);
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_index_sizing_skips_heap_layout_with_same_index_pages() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let sys_idx = pgarbor_catalog::system_objects::indexes()
+            .iter()
+            .find(|i| builtin::system_rel(i.table).is_some())
+            .ok_or_else(|| PgError::internal("no system index found"))?;
+        let rel = builtin::system_rel(sys_idx.table).ok_or_else(|| PgError::internal("missing system rel"))?;
+        let row: vrel::Row = (0..rel.columns.len()).map(|_| Datum::Null).collect();
+        let rows = vec![row];
+        let full = catalog_pages_from_rows(&env, rel, &rows, Indexes::One(sys_idx.oid), true)?;
+        let idx_only = catalog_pages_from_rows(&env, rel, &rows, Indexes::One(sys_idx.oid), false)?;
+        assert!(full.heap >= 1);
+        assert_eq!(idx_only.heap, 0);
+        assert_eq!(idx_only.indexes, full.indexes);
+        Ok(())
+    }
 }

@@ -154,6 +154,7 @@ fn membership_rows(ctx: &ScanContext) -> Result<Vec<Row>> {
     let snap = ctx.env.snapshot();
     let ioctx = ctx.io_ctx();
     let persisted = &snap.data().memberships;
+    let ext = &snap.data().ext;
     let mut rows: Vec<Row> = Vec::with_capacity(builtin::AUTH_MEMBERS.rows.len() + persisted.len());
     for cells in builtin::AUTH_MEMBERS.rows {
         if cells.len() != schema.columns.len() {
@@ -163,7 +164,9 @@ fn membership_rows(ctx: &ScanContext) -> Result<Vec<Row>> {
                 schema.columns.len()
             )));
         }
-        if cells.first().copied().flatten().and_then(|s| s.parse::<Oid>().ok()).is_some_and(|oid| persisted.contains_key(&oid)) {
+        if cells.first().copied().flatten().and_then(|s| s.parse::<Oid>().ok()).is_some_and(|oid| {
+            persisted.contains_key(&oid) || matches!(ext.get(&oid), Some(crate::model::ext::ExtObject::DroppedBuiltin(_)))
+        }) {
             continue;
         }
         let mut row: Row = Vec::with_capacity(cells.len());

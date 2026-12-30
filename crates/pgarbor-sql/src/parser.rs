@@ -9005,15 +9005,10 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
             }
         }
         while flags[3] != Some(true) && j < sig.len() {
-            let not = word(j).as_deref() == Some("NOT");
-            let at = j + usize::from(not || word(j).as_deref() == Some("NO"));
-            if word(j).as_deref() == Some("NO") && word(at).as_deref() != Some("INHERIT") {
-                // gram.y takes `NO` only in `NO INHERIT`: `NO DEFERRABLE` fails at the word after `NO`.
-                let msg = match sig.get(at).map(|&i| toks[i].token.to_string()) {
-                    Some(written) => format!("syntax error at or near \"{written}\""),
-                    None => "syntax error at end of input".to_owned(),
-                };
-                return Err(PgError::syntax(msg, pos(at)));
+            let (not, no) = (word(j).as_deref() == Some("NOT"), word(j).as_deref() == Some("NO"));
+            let at = j + usize::from(not || no);
+            if no && word(at).as_deref() != Some("INHERIT") {
+                break;
             }
             if not && word(at).as_deref() == Some("VALID") {
                 let err = PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "constraints cannot be altered to be NOT VALID");
@@ -9023,7 +9018,7 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
                 });
             }
             let (slot, value, end) = match word(at).as_deref() {
-                Some("INHERIT") if word(j).as_deref() == Some("NO") => (3, false, at),
+                Some("INHERIT") if no => (3, false, at),
                 Some("DEFERRABLE") => (0, !not, at),
                 Some("ENFORCED") => (2, !not, at),
                 Some("INITIALLY") if !not => match word(at + 1).as_deref() {
@@ -9044,11 +9039,13 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
             j = end + 1;
         }
         if !matches!(sig.get(j).map(|&i| &toks[i].token), None | Some(Token::Comma | Token::SemiColon)) {
-            let err = PgError::unimplemented("SQL-01", "this form of ALTER TABLE ALTER CONSTRAINT");
-            return Err(match pos(k + 1) {
-                Some(p) => err.with_position(p),
-                None => err,
-            });
+            // gram.y parses `NOT`, `INITIALLY`, and `NO` as two-token clauses, so the error lands on the next token.
+            let at = j + usize::from(matches!(word(j).as_deref(), Some("NOT" | "INITIALLY" | "NO")));
+            let msg = match sig.get(at).map(|&i| toks[i].token.to_string()) {
+                Some(written) => format!("syntax error at or near \"{written}\""),
+                None => "syntax error at end of input".to_owned(),
+            };
+            return Err(PgError::syntax(msg, pos(at)));
         }
         let flag = |f: Option<bool>| match f {
             Some(true) => 'y',

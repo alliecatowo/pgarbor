@@ -28,7 +28,7 @@
 //!   set true, inherit = member's `inherit`).
 //! - `MembershipSpec::grantor` 0, or equal to the current user, means "not specified" (PG infers the
 //!   grantor: the bootstrap superuser for superusers, else the best admin of the role).
-//! - The three builtin `pg_auth_members` rows are read-only edges in the membership closure.
+//! - Builtin `pg_auth_members` rows can be overridden by OID or tombstoned with `DroppedBuiltin`.
 //! - DROP ROLE of a pinned role (OID below 16384) after the permission checks: 2BP01 `cannot drop role
 //!   pg_x because it is required by the database system` (PG `checkSharedDependencies`).
 use crate::acl::RoleGraph;
@@ -190,10 +190,11 @@ fn builtin_memberships() -> Vec<RoleMembership> {
     out
 }
 
-/// All effective memberships: builtin rows overlaid by persisted rows of the same OID, in OID order.
+/// All effective memberships: builtin rows (excluding overridden/dropped OIDs) plus persisted rows, in OID order.
 pub(crate) fn memberships(d: &CatalogData) -> Vec<RoleMembership> {
-    let mut v: Vec<RoleMembership> =
-        builtin_memberships().into_iter().filter(|b| !d.memberships.contains_key(&b.oid)).collect();
+    let mut v: Vec<RoleMembership> = builtin_memberships().into_iter()
+        .filter(|b| !d.memberships.contains_key(&b.oid) && !matches!(d.ext.get(&b.oid), Some(ExtObject::DroppedBuiltin(_))))
+        .collect();
     v.extend(d.memberships.values().cloned());
     v.sort_by_key(|m| m.oid); v
 }
@@ -474,7 +475,8 @@ fn add_role_mems(
         }
     }
 
-    let builtin = builtin_memberships();
+    let builtin: Vec<RoleMembership> = builtin_memberships().into_iter()
+        .filter(|b| !matches!(txn.data.ext.get(&b.oid), Some(ExtObject::DroppedBuiltin(_)))).collect();
     for &m in members {
         let existing = txn
             .data
@@ -1166,18 +1168,16 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
-        // Builtin memberships cannot be deleted (deleting a materialized override would resurrect
-        // the default row); option revokes upsert the row by OID instead.
+        // Tombstone deleted builtins (including materialized overrides) so defaults never resurrect.
         let builtin = builtin_memberships();
-        for (i, a) in actions.iter().enumerate() {
-            if *a == RevokeAction::DeleteGrant && builtin.iter().any(|b| b.oid == mem[i].oid) {
-                return Err(PgError::unimplemented("CAT-10", "revoking a builtin role membership"));
-            }
-        }
         for (i, a) in actions.iter().enumerate() {
             match a {
                 RevokeAction::Noop => {}
-                RevokeAction::DeleteGrant => self.remove(ObjKind::RoleMembership, mem[i].oid)?,
+                RevokeAction::DeleteGrant => {
+                    let oid = mem[i].oid;
+                    if self.data.memberships.contains_key(&oid) { self.remove(ObjKind::RoleMembership, oid)?; }
+                    if builtin.iter().any(|b| b.oid == oid) { self.put_ext(ExtObject::DroppedBuiltin(oid))?; }
+                }
                 RevokeAction::RemoveAdmin | RevokeAction::RemoveInherit | RevokeAction::RemoveSet => {
                     let mut m = mem[i].clone();
                     match a {

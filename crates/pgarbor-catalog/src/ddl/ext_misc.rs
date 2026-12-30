@@ -691,9 +691,7 @@ impl<'a> CatalogTxn<'a> {
             Some(ExtObject::Collation(c)) => c,
             None if oid < FIRST_NORMAL_OID => {
                 let Some(i) = self.env()?.collation_info(oid) else { return Ok(false) };
-                Collation { oid: i.oid, name: i.name, namespace: i.namespace, owner: i.owner, provider: i.provider,
-                    deterministic: i.deterministic, encoding: i.encoding, collate: i.collate, ctype: i.ctype,
-                    locale: i.locale, icu_rules: i.icu_rules, version: i.version }
+                super::ext_opclass::collation_from_info(i)
             }
             _ => return Ok(false),
         };

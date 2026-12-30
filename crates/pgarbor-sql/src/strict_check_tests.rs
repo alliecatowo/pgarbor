@@ -188,3 +188,41 @@ fn numeric_literal_trailing_junk_is_syntax_error() {
     assert!(parse("SELECT 1 AS abc, 1.5e3, 0 AS b, 1 abc").is_ok());
     assert!(parse("SELECT X'1F', 0x1F").is_ok());
 }
+
+/// PostgreSQL 18.7: invalid trailing tokens after ALTER CONSTRAINT report 42601 at the offending token.
+#[test]
+fn alter_constraint_trailing_tokens_match_postgres() {
+    for (sql, msg, pos) in [
+        ("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO DEFERRABLE", "syntax error at or near \"DEFERRABLE\"", Some(42)),
+        ("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO", "syntax error at end of input", None),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c FOO", "syntax error at or near \"FOO\"", Some(37)),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c NOT FOO", "syntax error at or near \"FOO\"", Some(41)),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c NOT", "syntax error at end of input", None),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c NOT;", "syntax error at or near \";\"", Some(40)),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c NOT NOT DEFERRABLE", "syntax error at or near \"NOT\"", Some(41)),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c INITIALLY BOGUS", "syntax error at or near \"BOGUS\"", Some(47)),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c INITIALLY", "syntax error at end of input", None),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c INITIALLY ,", "syntax error at or near \",\"", Some(47)),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c INITIALLY NOT DEFERRED", "syntax error at or near \"NOT\"", Some(47)),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c NO FOO", "syntax error at or near \"FOO\"", Some(40)),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c INHERIT FOO", "syntax error at or near \"FOO\"", Some(45)),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c DEFERRABLE FOO", "syntax error at or near \"FOO\"", Some(48)),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c DEFERRABLE NOT FOO", "syntax error at or near \"FOO\"", Some(52)),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c DEFERRABLE INITIALLY BOGUS", "syntax error at or near \"BOGUS\"", Some(58)),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c VALID", "syntax error at or near \"VALID\"", Some(37)),
+        ("ALTER TABLE ac_t ALTER CONSTRAINT c DEFERRABLE, ALTER CONSTRAINT d FOO", "syntax error at or near \"FOO\"", Some(68)),
+    ] {
+        assert_eq!(reject(sql), (msg.into(), pos), "{sql}");
+    }
+    for sql in [
+        "ALTER TABLE ac_t ALTER CONSTRAINT c INHERIT",
+        "ALTER TABLE ac_t ALTER CONSTRAINT c DEFERRABLE",
+        "ALTER TABLE ac_t ALTER CONSTRAINT c NOT DEFERRABLE",
+        "ALTER TABLE ac_t ALTER CONSTRAINT c ENFORCED",
+        "ALTER TABLE ac_t ALTER CONSTRAINT c NOT ENFORCED",
+        "ALTER TABLE ac_t ALTER CONSTRAINT c INITIALLY DEFERRED",
+        "ALTER TABLE ac_t ALTER CONSTRAINT c INITIALLY IMMEDIATE",
+    ] {
+        assert!(parse(sql).is_ok(), "{sql}");
+    }
+}

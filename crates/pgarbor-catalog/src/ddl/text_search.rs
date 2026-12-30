@@ -159,27 +159,24 @@ impl CatalogEnv {
 
     /// Builtin and transaction-visible configurations, with their ordered mapping chains.
     pub fn ts_configs(&self) -> impl Iterator<Item = TsConfig> + '_ {
-        builtin_configs().chain(self.user_ts_configs().cloned())
+        let ext = &self.snapshot().data().ext;
+        builtin_configs()
+            .filter(|c| !matches!(ext.get(&c.oid), Some(ExtObject::TsConfig(_))))
+            .chain(self.user_ts_configs().cloned())
     }
 
     pub fn ts_config_by_oid(&self, oid: Oid) -> Option<TsConfig> {
+        if let Some(ExtObject::TsConfig(c)) = self.snapshot().data().ext.get(&oid) {
+            return Some(c.clone());
+        }
         if oid < pgarbor_common::FIRST_NORMAL_OID {
             return builtin_configs().find(|c| c.oid == oid);
         }
-        match self.snapshot().data().ext.get(&oid) {
-            Some(ExtObject::TsConfig(c)) => Some(c.clone()),
-            _ => None,
-        }
+        None
     }
 
     pub(crate) fn ts_config_in_namespace(&self, ns: Oid, name: &str) -> Option<TsConfig> {
-        if ns == PG_CATALOG_NAMESPACE
-            && let Some(builtin) = builtin_configs().find(|c| c.name == name) {
-                return Some(builtin);
-            }
-        self.user_ts_configs()
-            .find(|c| c.namespace == ns && c.name == name)
-            .cloned()
+        self.ts_configs().find(|c| c.namespace == ns && c.name == name)
     }
 
     /// The text search object an unqualified `name` means in the stored text being re-bound.
@@ -222,20 +219,23 @@ impl CatalogEnv {
 
     /// Builtin and transaction-visible dictionaries.
     pub fn ts_dicts(&self) -> impl Iterator<Item = TsDict> + '_ {
-        builtin_dictionaries().chain(self.snapshot().data().ext.values().filter_map(|obj| match obj {
-            ExtObject::TsDict(d) => Some(d.clone()),
-            _ => None,
-        }))
+        let ext = &self.snapshot().data().ext;
+        builtin_dictionaries()
+            .filter(|d| !matches!(ext.get(&d.oid), Some(ExtObject::TsDict(_))))
+            .chain(ext.values().filter_map(|obj| match obj {
+                ExtObject::TsDict(d) => Some(d.clone()),
+                _ => None,
+            }))
     }
 
     pub fn ts_dict_by_oid(&self, oid: Oid) -> Option<TsDict> {
+        if let Some(ExtObject::TsDict(d)) = self.snapshot().data().ext.get(&oid) {
+            return Some(d.clone());
+        }
         if oid < pgarbor_common::FIRST_NORMAL_OID {
             return builtin_dictionaries().find(|d| d.oid == oid);
         }
-        match self.snapshot().data().ext.get(&oid) {
-            Some(ExtObject::TsDict(d)) => Some(d.clone()),
-            _ => None,
-        }
+        None
     }
 
     pub(crate) fn ts_dict_in_namespace(&self, ns: Oid, name: &str) -> Option<TsDict> {
@@ -367,17 +367,33 @@ impl CatalogEnv {
 
     /// The built-in parser and the transaction-visible ones.
     pub fn ts_parsers(&self) -> impl Iterator<Item = TsParser> + '_ {
+        let ext = &self.snapshot().data().ext;
         let (oid, name, [start, token, end, headline, lextype]) = DEFAULT_PARSER_ROW;
         let namespace = PG_CATALOG_NAMESPACE;
         let builtin = TsParser { oid, name: name.into(), namespace, start, token, end, lextype, headline };
-        std::iter::once(builtin).chain(self.snapshot().data().ext.values().filter_map(|obj| match obj {
-            ExtObject::TsParser(p) => Some(p.clone()),
-            _ => None,
-        }))
+        std::iter::once(builtin)
+            .filter(|p| !matches!(ext.get(&p.oid), Some(ExtObject::TsParser(_))))
+            .chain(ext.values().filter_map(|obj| match obj {
+                ExtObject::TsParser(p) => Some(p.clone()),
+                _ => None,
+            }))
     }
 
     pub fn ts_parser_by_oid(&self, oid: Oid) -> Option<TsParser> {
-        self.ts_parsers().find(|p| p.oid == oid)
+        if let Some(ExtObject::TsParser(p)) = self.snapshot().data().ext.get(&oid) {
+            return Some(p.clone());
+        }
+        let (b_oid, name, [start, token, end, headline, lextype]) = DEFAULT_PARSER_ROW;
+        (oid == b_oid).then(|| TsParser {
+            oid,
+            name: name.into(),
+            namespace: PG_CATALOG_NAMESPACE,
+            start,
+            token,
+            end,
+            lextype,
+            headline,
+        })
     }
 
     pub(crate) fn ts_parser_in_namespace(&self, ns: Oid, name: &str) -> Option<TsParser> {
@@ -401,6 +417,7 @@ impl CatalogEnv {
 
     /// The built-in templates and the transaction-visible ones.
     pub fn ts_templates(&self) -> impl Iterator<Item = TsTemplate> + '_ {
+        let ext = &self.snapshot().data().ext;
         let builtin = TEMPLATES.iter().map(|&(oid, name, _, init, lexize)| TsTemplate {
             oid,
             name: name.into(),
@@ -408,14 +425,25 @@ impl CatalogEnv {
             init,
             lexize,
         });
-        builtin.chain(self.snapshot().data().ext.values().filter_map(|obj| match obj {
-            ExtObject::TsTemplate(t) => Some(t.clone()),
-            _ => None,
-        }))
+        builtin
+            .filter(|t| !matches!(ext.get(&t.oid), Some(ExtObject::TsTemplate(_))))
+            .chain(ext.values().filter_map(|obj| match obj {
+                ExtObject::TsTemplate(t) => Some(t.clone()),
+                _ => None,
+            }))
     }
 
     pub fn ts_template_by_oid(&self, oid: Oid) -> Option<TsTemplate> {
-        self.ts_templates().find(|t| t.oid == oid)
+        if let Some(ExtObject::TsTemplate(t)) = self.snapshot().data().ext.get(&oid) {
+            return Some(t.clone());
+        }
+        TEMPLATES.iter().find(|t| t.0 == oid).map(|&(oid, name, _, init, lexize)| TsTemplate {
+            oid,
+            name: name.into(),
+            namespace: PG_CATALOG_NAMESPACE,
+            init,
+            lexize,
+        })
     }
 
     pub(crate) fn ts_template_in_namespace(&self, ns: Oid, name: &str) -> Option<TsTemplate> {
