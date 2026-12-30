@@ -35,14 +35,11 @@ use crate::compare;
 use crate::catalog_data::BuiltinProc;
 use crate::context::{FuncCtx, TypeEnv};
 use crate::datum::{type_mismatch, Datum, TypeId};
-use crate::enum_type;
 use crate::func::{FuncImpl, SetIter};
 use crate::io;
 use crate::names::display_name;
-use crate::numeric;
 use crate::text::collate::{nondeterministic, TextCollation};
 use crate::oids;
-use crate::range;
 use crate::registry;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::cmp::Ordering;
@@ -494,256 +491,27 @@ fn arraycontained_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 // Hashing (hash_array, hash_array_extended)
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Clone, Copy)]
-enum HashKind {
-    Bool,
-    Char,
-    Int2,
-    Int4,
-    Int8,
-    Oid,
-    Float4,
-    Float8,
-    Text,
-    Bpchar,
-    Bytea,
-    Uuid,
-    /// Carries the enum type: values are label text, `hashenum` hashes the label's pg_enum OID.
-    Enum(Oid),
-    Numeric,
-    Array,
-    Range,
-}
-
-/// The type under any stack of domains: a domain hashes like its base type.
-fn hash_base_type(env: &dyn TypeEnv, mut oid: Oid) -> Oid {
-    while let Some(info) = env.type_info(oid).filter(|i| i.typtype == b'd') {
-        oid = info.basetype;
-    }
-    oid
-}
-
-/// Built-in types with no hash operator class in PostgreSQL 18 (`hash_array` and `hash_record` raise
-/// 42883 `could not identify a hash function for type ...` for them, as the `json` type does).
-pub(crate) fn lacks_hash_opclass(oid: Oid) -> bool {
-    matches!(
-        oid,
-        oids::JSON
-            | oids::XML
-            | oids::BIT
-            | oids::VARBIT
-            | oids::MONEY
-            | oids::POINT
-            | oids::LSEG
-            | oids::PATH
-            | oids::BOX
-            | oids::POLYGON
-            | oids::LINE
-            | oids::CIRCLE
-            | oids::TSVECTOR
-            | oids::TSQUERY
-            | oids::TXID_SNAPSHOT
-    )
-}
-
-/// PG's 42883 text, which names the extended support function separately.
-pub(crate) fn missing_hash_function(ty: &str, extended: bool) -> String {
-    let kind = if extended { "an extended hash" } else { "a hash" };
-    format!("could not identify {kind} function for type {ty}")
-}
-
-/// Element hash support. Errors are raised before any element is hashed, as PG does at lookup time.
-fn hash_kind(env: &dyn TypeEnv, elem: Oid, extended: bool) -> Result<HashKind> {
-    let base = hash_base_type(env, elem);
-    Ok(match base {
-        oids::BOOL => HashKind::Bool,
-        oids::CHAR => HashKind::Char,
-        oids::INT2 => HashKind::Int2,
-        oids::INT4 | oids::DATE => HashKind::Int4,
-        oids::INT8 | oids::TIME | oids::TIMESTAMP | oids::TIMESTAMPTZ => HashKind::Int8,
-        oids::OID
-        | oids::REGPROC
-        | oids::REGPROCEDURE
-        | oids::REGOPER
-        | oids::REGOPERATOR
-        | oids::REGCLASS
-        | oids::REGTYPE
-        | oids::REGROLE
-        | oids::REGNAMESPACE
-        | oids::REGCOLLATION
-        | oids::REGCONFIG
-        | oids::REGDICTIONARY => HashKind::Oid,
-        oids::FLOAT4 => HashKind::Float4,
-        oids::FLOAT8 => HashKind::Float8,
-        oids::TEXT | oids::VARCHAR | oids::NAME => HashKind::Text,
-        oids::BPCHAR => HashKind::Bpchar,
-        oids::BYTEA => HashKind::Bytea,
-        oids::UUID => HashKind::Uuid,
-        oids::NUMERIC => HashKind::Numeric,
-        _ if lacks_hash_opclass(base) => {
-            return Err(PgError::new(
-                SqlState::UNDEFINED_FUNCTION,
-                missing_hash_function(&display_name(env, elem), extended),
-            ))
-        }
-        _ if env.enum_labels(base).is_some() => HashKind::Enum(base),
-        _ if env.type_info(base).is_some_and(|t| t.is_range() || t.is_multirange()) => HashKind::Range,
-        _ if registry::is_array_type(env, base) => HashKind::Array,
-        _ => {
-            return Err(PgError::unimplemented(
-                "TYP-38",
-                format!("hash_array of element type {}", display_name(env, elem)),
-            ))
-        }
-    })
-}
-
-/// `hashint8` fold of a 64-bit value to 32 bits (also used for timestamps, times and dates).
-fn fold_int8(v: i64) -> u32 {
-    let lo = v as u32;
-    let hi = (v >> 32) as u32;
-    lo ^ if v >= 0 { hi } else { !hi }
-}
-
-/// `hashfloat8` / `hashfloat4`: zero hashes to 0, NaN is canonicalised, then `hash_any` of the 8 bytes.
-fn hash_float(v: f64) -> Result<u32> {
-    if v == 0.0 {
-        return Ok(0);
-    }
-    let key = if v.is_nan() { f64::NAN } else { v };
-    compare::pg_hash_bytes(&key.to_ne_bytes())
-}
-
-/// `hashfloat8extended` / `hashfloat4extended`: zero hashes to the seed.
-fn hash_float_extended(v: f64, seed: u64) -> Result<u64> {
-    if v == 0.0 {
-        return Ok(seed);
-    }
-    let key = if v.is_nan() { f64::NAN } else { v };
-    compare::pg_hash_bytes_extended(&key.to_ne_bytes(), seed)
-}
-
-fn hash32(env: &dyn TypeEnv, kind: HashKind, d: &Datum) -> Result<u32> {
-    match (kind, d) {
-        (HashKind::Enum(ty), Datum::Text(s)) => compare::pg_hash_uint32(enum_type::label_oid(env, ty, s)?),
-        (HashKind::Bool, Datum::Bool(b)) => compare::pg_hash_uint32((*b as i32) as u32),
-        (HashKind::Char, Datum::Char(c)) => compare::pg_hash_uint32((*c as i8 as i32) as u32),
-        (HashKind::Int2, Datum::Int2(v)) => compare::pg_hash_uint32((*v as i32) as u32),
-        (HashKind::Int4, Datum::Int4(v)) | (HashKind::Int4, Datum::Date(v)) => compare::pg_hash_uint32(*v as u32),
-        (HashKind::Int8, Datum::Int8(v))
-        | (HashKind::Int8, Datum::Time(v))
-        | (HashKind::Int8, Datum::Timestamp(v))
-        | (HashKind::Int8, Datum::TimestampTz(v)) => compare::pg_hash_uint32(fold_int8(*v)),
-        (HashKind::Oid, Datum::Oid(v)) => compare::pg_hash_uint32(*v),
-        (HashKind::Float4, Datum::Float4(f)) => hash_float(*f as f64),
-        (HashKind::Float8, Datum::Float8(f)) => hash_float(*f),
-        (HashKind::Text, Datum::Text(s)) => compare::pg_hash_bytes(&crate::text::collate::hash_input(env, s)?),
-        (HashKind::Bpchar, Datum::Text(s)) => compare::pg_hash_bytes(&crate::text::collate::hash_input(env, s.trim_end_matches(' '))?),
-        (HashKind::Bytea, Datum::Bytea(b)) => compare::pg_hash_bytes(b),
-        (HashKind::Uuid, Datum::Uuid(u)) => compare::pg_hash_bytes(u),
-        (HashKind::Numeric, Datum::Numeric(n)) => Ok(numeric::funcs::hash_value(n, None)? as u32),
-        (HashKind::Array, Datum::Array(a)) => Ok(hash_array_value(env, a, None)? as u32),
-        (HashKind::Range, d) => Ok(range::funcs::hash(env, d, None)? as u32),
-        (_, other) => Err(type_mismatch("hashable array element", other)),
-    }
-}
-
-fn hash64(env: &dyn TypeEnv, kind: HashKind, d: &Datum, seed: u64) -> Result<u64> {
-    match (kind, d) {
-        (HashKind::Enum(ty), Datum::Text(s)) => {
-            compare::pg_hash_uint32_extended(enum_type::label_oid(env, ty, s)?, seed)
-        }
-        (HashKind::Bool, Datum::Bool(b)) => compare::pg_hash_uint32_extended((*b as i32) as u32, seed),
-        (HashKind::Char, Datum::Char(c)) => compare::pg_hash_uint32_extended((*c as i8 as i32) as u32, seed),
-        (HashKind::Int2, Datum::Int2(v)) => compare::pg_hash_uint32_extended((*v as i32) as u32, seed),
-        (HashKind::Int4, Datum::Int4(v)) | (HashKind::Int4, Datum::Date(v)) => {
-            compare::pg_hash_uint32_extended(*v as u32, seed)
-        }
-        (HashKind::Int8, Datum::Int8(v))
-        | (HashKind::Int8, Datum::Time(v))
-        | (HashKind::Int8, Datum::Timestamp(v))
-        | (HashKind::Int8, Datum::TimestampTz(v)) => compare::pg_hash_uint32_extended(fold_int8(*v), seed),
-        (HashKind::Oid, Datum::Oid(v)) => compare::pg_hash_uint32_extended(*v, seed),
-        (HashKind::Float4, Datum::Float4(f)) => hash_float_extended(*f as f64, seed),
-        (HashKind::Float8, Datum::Float8(f)) => hash_float_extended(*f, seed),
-        (HashKind::Text, Datum::Text(s)) => compare::pg_hash_bytes_extended(&crate::text::collate::hash_input(env, s)?, seed),
-        (HashKind::Bpchar, Datum::Text(s)) => {
-            compare::pg_hash_bytes_extended(&crate::text::collate::hash_input(env, s.trim_end_matches(' '))?, seed)
-        }
-        (HashKind::Bytea, Datum::Bytea(b)) => compare::pg_hash_bytes_extended(b, seed),
-        (HashKind::Uuid, Datum::Uuid(u)) => compare::pg_hash_bytes_extended(u, seed),
-        (HashKind::Numeric, Datum::Numeric(n)) => numeric::funcs::hash_value(n, Some(seed)),
-        (HashKind::Array, Datum::Array(a)) => hash_array_value(env, a, Some(seed)),
-        (HashKind::Range, d) => range::funcs::hash(env, d, Some(seed)),
-        (_, other) => Err(type_mismatch("hashable array element", other)),
-    }
-}
+pub(crate) use crate::hash_builtin::{lacks_hash_opclass, missing_hash_function};
 
 /// PostgreSQL's default hash of one non-NULL value of type `ty` (32-bit, or 64-bit when seeded).
 pub(crate) fn hash_element(env: &dyn TypeEnv, ty: Oid, d: &Datum, seed: Option<u64>) -> Result<u64> {
-    let kind = hash_kind(env, ty, seed.is_some())?;
-    match seed {
-        None => Ok(u64::from(hash32(env, kind, d)?)),
-        Some(seed) => hash64(env, kind, d, seed),
-    }
+    crate::hash_builtin::hash_element_env(env, ty, d, seed)
 }
 
 /// `hash_array` body, or `hash_array_extended` when `seed` is given (the result is then 64-bit).
 pub(crate) fn hash_array_value(env: &dyn TypeEnv, a: &Array, seed: Option<u64>) -> Result<u64> {
-    let kind = hash_kind(env, a.elem, seed.is_some())?;
-    let mut result: u64 = 1;
-    for item in &a.items {
-        let h = match seed {
-            _ if item.is_null() => 0,
-            None => u64::from(hash32(env, kind, item)?),
-            Some(seed) => hash64(env, kind, item, seed)?,
-        };
-        result = (result << 5).wrapping_sub(result).wrapping_add(h);
-    }
-    // Without a seed PG accumulates in uint32; the low half of the 64-bit fold is that value.
-    Ok(if seed.is_some() { result } else { result & u64::from(u32::MAX) })
-}
-
-/// `hash_array` over jsonb, whose element hash needs the call context (`jsonb_hash`).
-fn hash_jsonb_array(a: &Array, seed: Option<i64>, ctx: &FuncCtx) -> Result<Datum> {
-    const JSONB_HASH: Oid = 4045;
-    const JSONB_HASH_EXTENDED: Oid = 3416;
-    let mut result: u64 = 1;
-    for item in &a.items {
-        let hash = match seed {
-            _ if item.is_null() => 0,
-            None => match crate::func::call(JSONB_HASH, std::slice::from_ref(item), ctx)? {
-                Datum::Int4(h) => u64::from(h as u32),
-                other => return Err(type_mismatch("int4", &other)),
-            },
-            Some(seed) => match crate::func::call(JSONB_HASH_EXTENDED, &[item.clone(), Datum::Int8(seed)], ctx)? {
-                Datum::Int8(h) => h as u64,
-                other => return Err(type_mismatch("int8", &other)),
-            },
-        };
-        result = (result << 5).wrapping_sub(result).wrapping_add(hash);
-    }
-    Ok(match seed {
-        None => Datum::Int4(result as u32 as i32),
-        Some(_) => Datum::Int8(result as i64),
-    })
+    crate::hash_builtin::hash_array_value_env(env, a, seed)
 }
 
 fn hash_array_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let a = array_arg(arg(args, 0)?)?;
-    if registry::base_type(ctx.env, a.elem) == oids::JSONB {
-        return hash_jsonb_array(a, None, ctx);
-    }
-    Ok(Datum::Int4(hash_array_value(ctx.env, a, None)? as u32 as i32))
+    Ok(Datum::Int4(crate::hash_builtin::hash_array_value_ctx(ctx, a, None)? as u32 as i32))
 }
 
 fn hash_array_extended_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let a = array_arg(arg(args, 0)?)?;
-    if registry::base_type(ctx.env, a.elem) == oids::JSONB {
-        return hash_jsonb_array(a, Some(int8_of(arg(args, 1)?)?), ctx);
-    }
     let seed = int8_of(arg(args, 1)?)? as u64;
-    Ok(Datum::Int8(hash_array_value(ctx.env, a, Some(seed))? as i64))
+    Ok(Datum::Int8(crate::hash_builtin::hash_array_value_ctx(ctx, a, Some(seed))? as i64))
 }
 
 // ---------------------------------------------------------------------------------------------

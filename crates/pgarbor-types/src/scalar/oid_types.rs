@@ -407,7 +407,7 @@ pub(crate) fn hash_int8_ext(v: i64, seed: u64) -> u64 {
 }
 
 /// Bytes of an oidvector's values as they sit in memory (little-endian, 4 bytes each).
-fn oidvector_bytes(a: &Array) -> Result<Vec<u8>> {
+pub(crate) fn oidvector_bytes(a: &Array) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(a.items.len() * 4);
     for d in &a.items {
         out.extend_from_slice(&oid_of(d)?.to_le_bytes());

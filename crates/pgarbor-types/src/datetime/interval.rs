@@ -1548,7 +1548,7 @@ fn f_smaller(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 }
 
 /// Low 64 bits of the comparison span, as PG hashes.
-fn hash_input(iv: &Interval) -> i64 {
+pub(crate) fn hash_input(iv: &Interval) -> i64 {
     iv.cmp_span() as i64
 }
 
