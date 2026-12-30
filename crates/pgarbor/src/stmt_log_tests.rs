@@ -121,8 +121,11 @@ fn guc_table_accepts_all_log_statement_and_duration_values() {
             transaction_sample_rate: 0.25,
             parameter_max_length: 128,
             error_verbosity: LogErrorVerbosity::Verbose,
+            ..StmtLogConfig::default()
         }
     );
+    assert!(StmtLogConfig::default().debug_pretty_print);
+    assert!(!StmtLogConfig::default().any_debug_or_stats());
 }
 
 #[test]
@@ -435,4 +438,104 @@ fn log_min_messages_fatal_suppresses_log_and_error() {
 fn server_version_num_defaults_to_180007() {
     let db = Database::in_memory().expect("db");
     assert_eq!(db.server_version_num(), 180007);
+}
+
+#[test]
+fn debug_print_trees_respect_pretty_print() {
+    let (db, logs) = captured_db();
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    assert!(!s.stmt_log_config().is_active());
+    assert!(s.stmt_log_config().debug_pretty_print);
+
+    s.simple_query("SET debug_print_parse = on; SET debug_print_rewritten = on; SET debug_print_plan = on;")
+        .expect("set debug flags");
+    assert!(s.stmt_log_config().is_active());
+    logs.lock().expect("lock").clear();
+    s.simple_query("SELECT 1").expect("select pretty");
+    let pretty = std::mem::take(&mut *logs.lock().expect("lock"));
+    for header in ["LOG:  parse tree:\nDETAIL:  ", "LOG:  rewritten parse tree:\nDETAIL:  ", "LOG:  plan:\nDETAIL:  "] {
+        let entry = pretty.iter().find(|l| l.starts_with(header));
+        assert!(
+            entry.is_some_and(|e| e.matches('\n').count() > 1),
+            "expected multi-line pretty tree for {header:?} in {pretty:?}"
+        );
+    }
+
+    s.simple_query("SET debug_pretty_print = off").expect("set pretty off");
+    logs.lock().expect("lock").clear();
+    s.simple_query("SELECT 1").expect("select compact");
+    let compact = std::mem::take(&mut *logs.lock().expect("lock"));
+    for header in ["LOG:  parse tree:\nDETAIL:  ", "LOG:  rewritten parse tree:\nDETAIL:  ", "LOG:  plan:\nDETAIL:  "] {
+        let entry = compact.iter().find(|l| l.starts_with(header));
+        assert!(
+            entry.is_some_and(|e| e.matches('\n').count() == 1),
+            "expected single-line compact tree for {header:?} in {compact:?}"
+        );
+    }
+}
+
+#[test]
+fn log_stats_emit_headers_and_stay_silent_at_defaults() {
+    let (db, logs) = captured_db();
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("SELECT 1").expect("default select");
+    assert!(logs.lock().expect("lock").is_empty());
+
+    s.simple_query("SET log_parser_stats = on; SET log_planner_stats = on; SET log_executor_stats = on;")
+        .expect("set phase stats");
+    logs.lock().expect("lock").clear();
+    s.simple_query("SELECT 42").expect("select with phase stats");
+    let phase = std::mem::take(&mut *logs.lock().expect("lock"));
+    for title in [
+        "LOG:  PARSER STATISTICS\nDETAIL:  ! system usage stats:\n!       ",
+        "LOG:  PARSE ANALYSIS STATISTICS\nDETAIL:  ! system usage stats:\n!       ",
+        "LOG:  PLANNER STATISTICS\nDETAIL:  ! system usage stats:\n!       ",
+        "LOG:  EXECUTOR STATISTICS\nDETAIL:  ! system usage stats:\n!       ",
+    ] {
+        assert!(
+            phase.iter().any(|l| l.starts_with(title) && l.ends_with(" s elapsed")),
+            "missing {title:?} in {phase:?}"
+        );
+    }
+
+    s.simple_query(
+        "SET log_parser_stats = off; SET log_planner_stats = off; SET log_executor_stats = off; SET log_statement_stats = on;",
+    )
+    .expect("switch to statement stats");
+    logs.lock().expect("lock").clear();
+    s.simple_query("SELECT 99").expect("select with statement stats");
+    let stmt = logs.lock().expect("lock").clone();
+    assert!(
+        stmt.iter().any(|l| {
+            l.starts_with("LOG:  QUERY STATISTICS\nDETAIL:  ! system usage stats:\n!       ")
+                && l.ends_with(" s elapsed")
+        }),
+        "missing QUERY STATISTICS in {stmt:?}"
+    );
+}
+
+#[test]
+fn check_log_stats_enforces_mutual_exclusion() {
+    let (db, _logs) = captured_db();
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+
+    s.simple_query("SET log_parser_stats = on").expect("enable parser stats");
+    let err = s.simple_query_raw("SET log_statement_stats = on").error.expect("expected 22023");
+    assert_eq!(err.sqlstate, pgarbor_common::SqlState::INVALID_PARAMETER_VALUE);
+    assert_eq!(
+        err.detail.as_deref(),
+        Some("Cannot enable \"log_statement_stats\" when \"log_parser_stats\", \"log_planner_stats\", or \"log_executor_stats\" is true.")
+    );
+
+    s.simple_query("SET log_parser_stats = off").expect("disable parser stats");
+    s.simple_query("SET log_statement_stats = on").expect("enable statement stats");
+    let err = s.simple_query_raw("SET log_planner_stats = on").error.expect("expected 22023");
+    assert_eq!(err.sqlstate, pgarbor_common::SqlState::INVALID_PARAMETER_VALUE);
+    assert_eq!(
+        err.detail.as_deref(),
+        Some("Cannot enable parameter when \"log_statement_stats\" is true.")
+    );
+
+    s.simple_query("RESET log_statement_stats").expect("reset statement stats");
+    s.simple_query("SET log_planner_stats = on").expect("enable planner stats after reset");
 }
