@@ -166,7 +166,9 @@ fn read_frame(s: &mut impl Read) -> (u8, Vec<u8>) {
     (hdr[0], body)
 }
 
-fn read_until_ready_or_error(s: &mut impl Read) -> Result<Vec<(u8, Vec<u8>)>, (u8, Vec<u8>)> {
+type WireFrame = (u8, Vec<u8>);
+
+fn read_until_ready_or_error(s: &mut impl Read) -> Result<Vec<WireFrame>, WireFrame> {
     let mut frames = Vec::new();
     loop {
         let (tag, body) = read_frame(s);

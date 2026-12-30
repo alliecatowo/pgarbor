@@ -4,9 +4,12 @@ use crate::support::{execute, rows, session};
 use pgarbor_types::Datum;
 use std::time::Duration;
 
+type TripleCase<'a> = (&'a str, &'a [(i32, i32, i32)]);
+type PartnerCase<'a> = (&'a str, &'a str, &'a [(i32, i32, i32)], i32);
+
 #[test]
 fn a_new_version_is_tested_against_the_partner_the_row_had() {
-    let cases: [(&str, &[(i32, i32, i32)]); 4] = [
+    let cases: [TripleCase<'_>; 4] = [
         // Row 1 had no partner with its new key: the recheck does not look for another one.
         ("UPDATE t SET v = v + 1 WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.k)", &[(1, 5, 0), (2, 2, 1), (3, 3, 0)]),
         ("DELETE FROM t WHERE k IN (SELECT k FROM s)", &[(1, 5, 0), (3, 3, 0)]),
@@ -78,7 +81,7 @@ fn triples(values: &[(i32, i32, i32)]) -> Vec<Vec<Datum>> {
 fn the_partner_is_found_as_it_was_before_the_statement_wrote_it() {
     let setup = ["CREATE TABLE t (id int PRIMARY KEY, k int, v int)", "INSERT INTO t VALUES (1, 1, 10), (2, 1, 10), (3, 1, 10)"];
     let updated: &[(i32, i32, i32)] = &[(1, 1, 11), (2, 1, 11), (3, 1, 51)];
-    let cases: [(&str, &[(i32, i32, i32)]); 4] = [
+    let cases: [TripleCase<'_>; 4] = [
         ("UPDATE t SET v = v + 1 WHERE k IN (SELECT id FROM t WHERE v = 10)", updated),
         ("UPDATE t SET v = v + 1 WHERE EXISTS (SELECT 1 FROM t o WHERE o.id = t.k AND o.v = 10)", updated),
         ("DELETE FROM t WHERE EXISTS (SELECT 1 FROM t o WHERE o.id = t.k)", &[]),
@@ -95,7 +98,7 @@ fn the_partner_is_found_as_it_was_before_the_statement_wrote_it() {
 fn of_several_partners_the_recheck_takes_the_one_the_join_met() {
     let update = "UPDATE t SET v = v + 1 WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.k AND s.x < t.v) RETURNING *";
     let lock = "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.k AND s.x < t.v) FOR UPDATE";
-    let cases: [(&str, &str, &[(i32, i32, i32)], i32); 4] = [
+    let cases: [PartnerCase<'_>; 4] = [
         ("(1, 1), (1, 5)", update, &[], 3),
         ("(1, 1), (1, 5)", lock, &[], 3),
         ("(1, 5), (1, 1)", update, &[(1, 1, 4)], 4),

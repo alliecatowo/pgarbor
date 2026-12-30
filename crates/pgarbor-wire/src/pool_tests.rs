@@ -218,5 +218,5 @@ fn fast_path_does_not_starve_parked_waiter() {
     let w_guard = waiter.join().expect("join waiter").expect("waiter gets slot");
     assert_eq!(w_guard.id, 0);
     drop(w_guard);
-    std::mem::forget(guard);
+    let _ = std::mem::ManuallyDrop::new(guard);
 }

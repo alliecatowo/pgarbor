@@ -347,7 +347,8 @@ fn scram_sha256_plus_channel_binding_algorithms_and_mismatch_rejection() {
     let ed25519_cert = write_pem(dir.path(), "ed25519.crt", &ed25519.pem, false);
     let ed25519_key = write_pem(dir.path(), "ed25519.key", &ed25519.key_pem, true);
 
-    let cases: [(&str, &Path, &Path, &str, &[u8], usize); 5] = [
+    type CertCase<'a> = (&'a str, &'a Path, &'a Path, &'a str, &'a [u8], usize);
+    let cases: [CertCase<'_>; 5] = [
         ("ecdsa-sha256", &ecdsa256_cert, &ecdsa256_key, &ecdsa256.pem, &ecdsa256.der, 32),
         ("ecdsa-sha384", &ecdsa384_cert, &ecdsa384_key, &ecdsa384.pem, &ecdsa384.der, 48),
         ("rsa-sha256", &rsa256_cert, &rsa256_key, &rsa256_pem, &rsa256_der, 32),
