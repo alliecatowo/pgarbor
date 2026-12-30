@@ -452,7 +452,21 @@ pub fn abbrevs_for_set_at(set: TzAbbrevSet, utc_ts: i64) -> Result<Vec<ZoneListi
             out.push(resolve(ov)?);
         }
     }
+    out.sort_by(|a, b| fold_cmp(&a.abbrev, &b.abbrev));
     Ok(out)
+}
+
+/// Resolve `word` strictly against the configured `timezone_abbreviations` table (used before
+/// `decode_special` in `decode::classify` to match PG 18.7 `datetime.c:1323-1329`).
+pub(super) fn classify_abbrev(set: TzAbbrevSet, word: &str) -> Result<Option<ZoneSpec>> {
+    let Some((abbrev, secs_east, _dst, zone)) = find_abbrev_in(set, word) else {
+        return Ok(None);
+    };
+    if zone.is_empty() {
+        Ok(Some(ZoneSpec::Fixed { secs_east, abbrev: Some(abbrev.to_string()) }))
+    } else {
+        Ok(Some(ZoneSpec::Region(abbrev.to_ascii_uppercase())))
+    }
 }
 
 /// The `timezone_abbreviations` set, with the meaning at `utc_ts` of those that follow a zone.

@@ -78,15 +78,17 @@ impl Session {
             self.log_memory_contexts();
         }
         let query_id = guc_snap.identifies_queries.then_some(entry.query_id).flatten();
+        let max_query_bytes = self.stmt_log_config().track_activity_query_size;
+        let activity_sql = crate::stmt_log::truncate_utf8_bytes(sql, max_query_bytes);
         shared.update_activity(|a| {
             if begins {
                 a.xact_start_us = Some(started);
             }
             a.query_id = query_id;
             a.state = BackendState::Active;
-            if a.query != sql {
+            if a.query != activity_sql {
                 a.query.clear();
-                a.query.push_str(sql);
+                a.query.push_str(activity_sql);
             }
             a.query_start_us = Some(started);
             a.state_change_ms = started / 1000;

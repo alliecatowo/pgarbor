@@ -138,14 +138,16 @@ impl Session {
             .duration_since(pgarbor_common::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
         let query_id = guc_snap.identifies_queries.then_some(portal.query_id).flatten();
+        let max_query_bytes = self.stmt_log_config().track_activity_query_size;
+        let activity_text = crate::stmt_log::truncate_utf8_bytes(&portal.text, max_query_bytes);
         {
             let shared = self.handle.shared();
             shared.update_activity(|a| {
                 a.query_id = query_id;
                 a.state = pgarbor_core::BackendState::Active;
-                if a.query != portal.text {
+                if a.query != activity_text {
                     a.query.clear();
-                    a.query.push_str(&portal.text);
+                    a.query.push_str(activity_text);
                 }
                 a.query_start_us = Some(started);
                 a.state_change_ms = started / 1000;

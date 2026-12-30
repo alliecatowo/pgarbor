@@ -545,7 +545,10 @@ pub fn cancel(session: Handle) -> std::result::Result<(), FfiError> {
 
 #[path = "ffi_branch.rs"]
 mod ffi_branch;
-pub use ffi_branch::*;
+pub use ffi_branch::{
+    branch_create, branch_delete, branch_diff_json, branch_directory_json, branch_from_snapshot,
+    branch_list, branch_reset, branch_undo, compact, snapshot_create, version,
+};
 
 #[cfg(test)]
 #[path = "ffi_tests.rs"]

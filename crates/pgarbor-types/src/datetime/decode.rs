@@ -11,7 +11,7 @@
 //!   `now`, `today`, `tomorrow`, `yesterday` (`IoCtx::now` supplies the transaction timestamp; if `None`
 //!   these four → 0A000 via `PgError::unimplemented("TYP-23", ...)`), `z`/`zulu`/`utc`/`gmt` zones,
 //!   numeric zones `+hh`, `+hhmm`, `+hh:mm`, `+hh:mm:ss` (|offset| > 15:59:59 → `DtErr::TzDispOverflow`),
-//!   zone abbreviations and names via `tz::lookup_zone` (unknown alpha zone → `DtErr::BadTimezone(name)`).
+//!   zone abbreviations and names via `tz::lookup_zone_in_set` (unknown alpha zone → `DtErr::BadTimezone(name)`).
 //! - Range validation: month 1..12, day valid for month (`2020-13-01` → `MdFieldOverflow` when the
 //!   ambiguity hint applies, as PG; `2023-02-29` → FieldOverflow), hour 0..24 (24 only with 0 min/sec),
 //!   minute 0..59, second 0..60 (60 is a leap second that rolls over, PG accepts `23:59:60`).
@@ -211,9 +211,16 @@ pub(super) fn decode_special(tok: &str) -> Option<Kw> {
     }
 }
 
-/// Keyword table first (no keyword collides with a PG Default zone abbreviation), then zone
-/// names/abbreviations. A word that is neither is `Kw::Unknown` (PG: `pg_tzset` failed -> BAD_FORMAT).
+/// Timezone abbreviations take precedence over built-in tokens (PG 18.7 `datetime.c:1323-1329`,
+/// e.g. `SAT` is `+09:30` under `Australia` rather than Saturday), then `decode_special`, then full
+/// zone/POSIX lookup. A word that is neither is `Kw::Unknown` (PG: `pg_tzset` failed -> BAD_FORMAT).
 pub(super) fn classify(setting: &TimeZoneSetting, abbrev_set: TzAbbrevSet, text: &str) -> R<Kw> {
+    if let Some(spec) = super::tz::classify_abbrev(abbrev_set, text)? {
+        return Ok(match spec {
+            ZoneSpec::Fixed { secs_east, .. } => Kw::Tz(secs_east),
+            ZoneSpec::Region(n) => Kw::Region(n),
+        });
+    }
     if let Some(k) = decode_special(text) {
         return Ok(k);
     }

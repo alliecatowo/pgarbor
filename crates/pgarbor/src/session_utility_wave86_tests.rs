@@ -130,3 +130,6 @@ fn wave86_tcop_debug_stats_gin_fuzzy_and_vacuum_parallel_e2e() -> Result<()> {
     assert!(sys_err.is_some_and(|e| e.sqlstate.code() == "22023"), "expected 22023 from file_value");
     Ok(())
 }
+
+#[path = "session_utility_wave87_tests.rs"]
+mod session_utility_wave87_tests;

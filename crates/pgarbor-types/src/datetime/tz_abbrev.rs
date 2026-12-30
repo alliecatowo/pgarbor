@@ -240,7 +240,7 @@ pub(super) const INDIA_OVERRIDES: &[AbbrevDef] = &[
     ("IST", 19800, false, ""),
 ];
 
-/// PG 18.6 "Default" abbreviation set (`src/timezone/tznames/Default`), sorted case-insensitively.
+/// PG 18.7 "Default" abbreviation set (`src/timezone/tznames/Default`), sorted case-insensitively.
 /// Fields: abbreviation, seconds EAST of UTC, daylight flag, zone reference (non-empty = the abbreviation
 /// maps through that IANA zone's history, which PGArbor cannot evaluate: 0A000).
 pub(super) const DEFAULT_ABBREVS: &[AbbrevDef] = &[

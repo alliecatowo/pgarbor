@@ -129,20 +129,21 @@ impl Session {
         }
         let identified = self.identifies_queries();
         let query_id = identified.then(|| crate::query_id::query_id(text));
+        let stmt_log = self.stmt_log_config();
+        let activity_text = crate::stmt_log::truncate_utf8_bytes(text, stmt_log.track_activity_query_size);
         shared.update_activity(|a| {
             a.query_id = query_id;
             a.state = BackendState::Active;
             if (update_query || a.query_start_us != Some(started))
-                && a.query != text {
+                && a.query != activity_text {
                     a.query.clear();
-                    a.query.push_str(text);
+                    a.query.push_str(activity_text);
                 }
             a.query_start_us = Some(started);
             a.state_change_ms = started / 1000;
         });
 
         let pgss = crate::pg_stat_statements::global();
-        let stmt_log = self.stmt_log_config();
         let txn_sampled = self.txn_sampled.get();
         let logged_stmt = stmt_log.log_before(&self.db, raw, text);
         let pgss_t0 = ((pgss.is_enabled() && !text.is_empty()) || stmt_log.needs_timer() || txn_sampled).then(Instant::now);

@@ -286,7 +286,11 @@ impl Database {
 
     /// Log a standby recovery conflict wait when `log_recovery_conflict_waits` is `on`.
     pub fn log_recovery_conflict_wait(&self, reason: &str, elapsed_ms: f64) {
-        if self.server_setting("log_recovery_conflict_waits").is_some_and(|v| v == "on") {
+        let enabled = self
+            .server_setting("log_recovery_conflict_waits")
+            .and_then(|v| crate::guc_value::parse_bool(&v).ok().flatten())
+            .unwrap_or(false);
+        if enabled {
             self.server_log(&format!("LOG:  recovery still waiting after {elapsed_ms:.3} ms: {reason}"));
         }
     }
