@@ -395,7 +395,10 @@ pub fn record_field_casts(
 
 /// Plan the field cast for one value of an unshaped anonymous record.
 fn anon_field_cast(env: &dyn TypeEnv, sv: Datum, tf: TypeId, context: CastContext) -> Result<(CastPlan, Datum)> {
-    let sf = crate::record::value_type(&sv).unwrap_or(tf);
+    let sf = match &sv {
+        Datum::Array(a) => crate::registry::array_type_of(env, a.elem).map(TypeId::of).unwrap_or(tf),
+        _ => crate::record::value_type(&sv).unwrap_or(tf),
+    };
     Ok((plan_cast(env, sf, tf, context)?, sv))
 }
 

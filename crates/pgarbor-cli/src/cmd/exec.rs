@@ -112,6 +112,9 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
         format: (args.format != FormatArg::Table).then_some(args.format),
         ..ShellSettings::default()
     };
+    if !args.continue_on_error {
+        send_settings.variables.insert("ON_ERROR_STOP".into(), "on".into());
+    }
     for item in items {
         match &item.kind {
             ItemKind::Meta => match restricted.command(&item.text) {
@@ -130,7 +133,23 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                     if !args.continue_on_error { break; }
                 }
             },
-            ItemKind::Sent { command } if command.as_str() != "\\g" => {
+            ItemKind::Sent { command } if command.trim() != "\\g" => {
+                if let Err(message) = restricted.command(command) {
+                    failed = true;
+                    if ctx.json {
+                        let error = PgError::new(SqlState::SYNTAX_ERROR, message);
+                        report.statements.push(ExecStatementJson {
+                            index: report.statements.len() + 1,
+                            sql: item.text.clone(), tag: None, earlier: Vec::new(), columns: None, rows: None, notices: Vec::new(), copy_data: None,
+                            error: Some(ErrorJson::from(&error)),
+                        });
+                    } else { let _ = writeln!(ctx.err, "{message}"); }
+                    if !args.continue_on_error { break; }
+                    continue;
+                }
+                if ctx.json {
+                    return Err(CliError::usage(format!("{command} cannot be used with --json")));
+                }
                 let prev_failed = ctx.failed;
                 ctx.failed = false;
                 let sent_res = shell_send::run_sent(ctx, session, &mut send_settings, branch, item, command);
@@ -139,19 +158,14 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                 sent_res?;
                 if item_failed {
                     failed = true;
-                    if ctx.json {
-                        let error = PgError::new(SqlState::SYNTAX_ERROR, format!("{command} failed"));
-                        report.statements.push(ExecStatementJson {
-                            index: report.statements.len() + 1,
-                            sql: item.text.clone(), tag: None, earlier: Vec::new(), columns: None, rows: None, notices: Vec::new(), copy_data: None,
-                            error: Some(ErrorJson::from(&error)),
-                        });
-                    }
                     if !args.continue_on_error { break; }
                 }
             }
             ItemKind::CopyFromStdin { .. } | ItemKind::Statement | ItemKind::Sent { .. } => {
-                send_settings.previous_query = Some(crate::sql_script::sent_query_text(&item.text));
+                let query_text = crate::sql_script::sent_query_text(&item.text);
+                if !query_text.is_empty() {
+                    send_settings.previous_query = Some(query_text);
+                }
                 let copy = crate::copy_io::install(session, item);
                 // Under --watch the loop owns Ctrl-C, so a Ctrl-C cancels the run in progress.
                 let mut output = if args.watch.is_some() {

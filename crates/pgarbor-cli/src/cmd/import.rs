@@ -86,6 +86,9 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
     let mut script_controls_transaction = false;
     let mut restricted = RestrictedMode::default();
     let mut send_settings = ShellSettings { display: Display::plain(), ..ShellSettings::default() };
+    if !args.continue_on_error {
+        send_settings.variables.insert("ON_ERROR_STOP".into(), "on".into());
+    }
     let mut process = |item: ScriptItem, session: &mut pgarbor::Session, ctx: &mut Ctx,
                        statements_run: &mut u64, copy_rows: &mut u64, errors: &mut Vec<ScriptErrorJson>,
                        failed: &mut bool| -> CliResult<bool> {
@@ -108,7 +111,17 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
                     }
                 }
             }
-            ItemKind::Sent { ref command } if command.as_str() != "\\g" => {
+            ItemKind::Sent { ref command } if command.trim() != "\\g" => {
+                if let Err(message) = restricted.command(command) {
+                    if !ctx.json { let _ = writeln!(ctx.err, "{message}"); }
+                    errors.push(ScriptErrorJson { statement: item.index, line: item.line,
+                        sqlstate: pgarbor::SqlState::SYNTAX_ERROR.code().to_string(), message, context: None });
+                    *failed = true;
+                    return Ok(args.continue_on_error);
+                }
+                if ctx.json {
+                    return Err(CliError::usage(format!("{command} cannot be used with --json")));
+                }
                 let prev_failed = ctx.failed;
                 ctx.failed = false;
                 let command_text = command.clone();
@@ -131,7 +144,10 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
                 }
             }
             ItemKind::CopyFromStdin { .. } | ItemKind::Statement | ItemKind::Sent { .. } => {
-                send_settings.previous_query = Some(crate::sql_script::sent_query_text(&item.text));
+                let query_text = crate::sql_script::sent_query_text(&item.text);
+                if !query_text.is_empty() {
+                    send_settings.previous_query = Some(query_text);
+                }
                 let copy = crate::copy_io::install(session, &item);
                 let out = session.simple_query_raw(&item.text);
                 session.set_copy_channel(None);

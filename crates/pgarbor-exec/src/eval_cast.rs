@@ -229,6 +229,19 @@ fn check_cast_domains(ex: &mut Executor, steps: &[CastStep], value: &Datum) -> R
                     }
                 }
             }
+            CastStep::RecordCoerce { to } => {
+                if let Datum::Record(fields) = value {
+                    if to.oid == pgarbor_types::oids::RECORD {
+                        if let Some(types) = pgarbor_types::anon_record::field_types(&ex.se().env, *to) {
+                            for (ty, field) in types.iter().zip(fields.iter()) {
+                                check_value_domains(ex, ty.oid, field)?;
+                            }
+                        }
+                    } else {
+                        check_container_parts(ex, to.oid, value)?;
+                    }
+                }
+            }
             _ => {}
         }
     }

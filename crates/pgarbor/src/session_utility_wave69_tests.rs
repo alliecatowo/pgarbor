@@ -4,6 +4,9 @@
 use super::{scalar_text, Database, Result, SessionOptions};
 use crate::OpenOptions;
 
+#[path = "session_utility_wave70_tests.rs"]
+mod session_utility_wave70_tests;
+
 #[test]
 fn wave69_hash_toast_acl_and_ext_comment_closures() -> Result<()> {
     let dir = tempfile::tempdir().expect("tempdir");
