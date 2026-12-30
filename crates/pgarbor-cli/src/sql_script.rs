@@ -100,6 +100,8 @@ pub struct ScriptSplitter {
     /// True when the session has `standard_conforming_strings = off`, so ordinary `'...'` literals
     /// treat `\` as an escape character. Defaults to `false` (standard `on`).
     backslash_escapes: bool,
+    /// True when `psql -S` (single-line mode) is active: a newline ends a complete statement.
+    single_line: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,6 +279,11 @@ impl ScriptSplitter {
         self.backslash_escapes = !on;
     }
 
+    /// Enable or disable `psql -S` single-line mode (newline ends a complete statement).
+    pub fn set_single_line(&mut self, on: bool) {
+        self.single_line = on;
+    }
+
     pub fn push_line(&mut self, line: &str) -> Result<Vec<ScriptItem>, CliError> {
         self.line_no = self.line_no.saturating_add(1);
         if let Some(data) = &mut self.copy_data {
@@ -287,9 +294,19 @@ impl ScriptSplitter {
                 self.item_no += 1;
                 let mut items = vec![ScriptItem { kind: ItemKind::CopyFromStdin { data: bytes }, text, line: self.start_line, index: self.item_no }];
                 if let Some((tail, tail_line)) = self.copy_tail.take() {
-                    self.buf = tail;
                     self.start_line = tail_line;
-                    items.extend(self.drain_statements());
+                    let saved_line = self.line_no;
+                    self.line_no = tail_line;
+                    let replayed = if let Some(at) = self.send_command_at(&tail) {
+                        self.end_with_send(&tail[..at], &tail[at..])?
+                    } else {
+                        self.buf = tail;
+                        let mut drained = self.drain_statements();
+                        self.flush_single_line(&mut drained);
+                        drained
+                    };
+                    self.line_no = saved_line;
+                    items.extend(replayed);
                 }
                 return Ok(items);
             }
@@ -317,7 +334,26 @@ impl ScriptSplitter {
         }
         if self.buf.is_empty() { self.start_line = self.line_no; }
         self.buf.push_str(line);
-        Ok(self.drain_statements())
+        let mut items = self.drain_statements();
+        self.flush_single_line(&mut items);
+        Ok(items)
+    }
+
+    fn flush_single_line(&mut self, items: &mut Vec<ScriptItem>) {
+        if !self.single_line || self.copy_data.is_some() || self.buf.trim().is_empty() { return; }
+        let (_, state, _, meaningful) = lex(&self.buf, self.backslash_escapes);
+        if state != LexState::Normal || !meaningful { return; }
+        let sql = self.buf.trim_end_matches(['\n', '\r']).trim_start().to_owned();
+        if copy_from_stdin(&sql, self.backslash_escapes) {
+            self.copy_sql = Some(sql);
+            self.copy_tail = None;
+            self.buf.clear();
+            self.copy_data = Some(Vec::new());
+        } else {
+            self.buf.clear();
+            self.item_no += 1;
+            items.push(ScriptItem { kind: ItemKind::Statement, text: sql, line: self.start_line, index: self.item_no });
+        }
     }
 
     /// Byte offset in `line` of a `\g`-family command that ends the statement being typed. Only a
@@ -338,7 +374,11 @@ impl ScriptSplitter {
         self.buf.push_str(head);
         let mut items = self.drain_statements();
         if self.copy_data.is_some() {
-            return Err(CliError::from(pgarbor_common::PgError::unimplemented("PSQL-SEND-COPY", "a \\g command after COPY FROM stdin on the same line")));
+            match &mut self.copy_tail {
+                Some((tail, _)) => tail.push_str(command),
+                None => self.copy_tail = Some((command.to_owned(), self.line_no)),
+            }
+            return Ok(items);
         }
         let text = std::mem::take(&mut self.buf);
         self.item_no += 1;
@@ -743,3 +783,7 @@ mod atomic_body_tests {
         assert_eq!(items[1].text, "BEGIN");
     }
 }
+
+#[cfg(test)]
+#[path = "sql_script_tests.rs"]
+mod wave71_tests;

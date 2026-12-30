@@ -101,6 +101,7 @@ fn run_mode(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, branch: &str
         return Ok(run_command(ctx, session, "\\l", branch));
     }
     let mut settings = shell_options::settings_for(args, ctx.quiet)?;
+    crate::cmd::shell_log::init_ctx(ctx, args, &settings)?;
     if !args.no_psqlrc {
         run_psqlrc(ctx, session, &mut settings, branch);
     }
@@ -339,6 +340,7 @@ fn sync_standard_conforming_strings(session: &Session, splitter: &mut ScriptSpli
 
 fn run_input(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, text: &str, file: Option<&str>) -> CliResult<Flow> {
     let mut splitter = ScriptSplitter::new();
+    splitter.set_single_line(settings.single_line);
     sync_standard_conforming_strings(session, &mut splitter);
     let outer = std::mem::take(&mut ctx.at);
     let mut lines = text.split_inclusive('\n');
@@ -551,16 +553,16 @@ pub(crate) fn print_query(ctx: &mut Ctx, session: &mut Session, settings: &mut S
     session.set_copy_channel(None);
     crate::copy_io::hide_stdout_tags(text, &mut out);
     if user { set_result_variables(settings, &out); }
-    ctx.out.write_all(&copy.take()).map_err(|e| CliError::io("could not write COPY data", &e))?;
     let format = settings.format.unwrap_or(crate::cli::FormatArg::Table);
-    for statement in &out.statements {
-        // psql -q prints no command tag (`INSERT 0 1`); rows and notices still print.
-        let tag_only = matches!(statement.result, pgarbor::StatementResult::Command { .. } | pgarbor::StatementResult::Empty);
-        if settings.quiet && tag_only && statement.earlier.is_empty() && statement.notices.is_empty() {
-            continue;
+    crate::cmd::shell_log::with_query_log(ctx, text, |ctx| {
+        ctx.out.write_all(&copy.take()).map_err(|e| CliError::io("could not write COPY data", &e))?;
+        for statement in &out.statements {
+            let tag_only = matches!(statement.result, pgarbor::StatementResult::Command { .. } | pgarbor::StatementResult::Empty);
+            if settings.quiet && tag_only && statement.earlier.is_empty() && statement.notices.is_empty() { continue; }
+            render::print_result_with(ctx, session, statement, format, &settings.display)?;
         }
-        render::print_result_with(ctx, session, statement, format, &settings.display)?;
-    }
+        Ok(())
+    })?;
     if matches!(item.kind, ItemKind::Statement | ItemKind::Sent { .. }) {
         shell_tools::remember(settings, &item.text, out.statements);
     }

@@ -42,6 +42,10 @@ pub struct Ctx {
     pub progress: bool,
     /// When the progress line was last drawn, and whether one is on screen now.
     progress_at: Option<std::time::Instant>,
+    /// Optional session log file (`psql -L`), opened in append mode.
+    pub session_log: Option<crate::cmd::shell_log::SessionLog>,
+    /// Mirror `echo_hidden` (`psql -E` or `ECHO_HIDDEN`) for describe helpers.
+    pub echo_hidden: bool,
 }
 
 impl Ctx {
@@ -52,11 +56,11 @@ impl Ctx {
         let color_out = enabled(when, Stream::Stdout);
         let color_err = enabled(when, Stream::Stderr);
         let progress = crate::style::ansi_terminal(Stream::Stderr) && !quiet && !json;
-        Ctx { json, quiet, verbose, out: Box::new(std::io::stdout()), err: Box::new(std::io::stderr()), color_out, color_err, progress, progress_at: None, saved_out: None, pipe: None, terminal, at: String::new(), failed: false }
+        Ctx { json, quiet, verbose, out: Box::new(std::io::stdout()), err: Box::new(std::io::stderr()), color_out, color_err, progress, progress_at: None, saved_out: None, pipe: None, terminal, at: String::new(), failed: false, session_log: None, echo_hidden: false }
     }
     /// Sinks supplied by a test. Never a terminal, so extras stay off.
     pub fn with_sinks(json: bool, out: Box<dyn Write>, err: Box<dyn Write>) -> Ctx {
-        Ctx { json, quiet: false, verbose: 0, out, err, saved_out: None, pipe: None, terminal: false, color_out: false, color_err: false, progress: false, progress_at: None, at: String::new(), failed: false }
+        Ctx { json, quiet: false, verbose: 0, out, err, saved_out: None, pipe: None, terminal: false, color_out: false, color_err: false, progress: false, progress_at: None, at: String::new(), failed: false, session_log: None, echo_hidden: false }
     }
     /// A suggested next command, printed on stdout only on a terminal (never with `--json` or
     /// `--quiet`). Pipes and files get nothing extra.

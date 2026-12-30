@@ -57,16 +57,16 @@ pub struct ShellSettings {
     pub last_result: Option<pgarbor::StatementResult>,
     /// psql `-q`: the messages of `\pset` and the other settings are not printed.
     pub quiet: bool,
-    /// psql `-e`: each query is printed before it is sent.
+    /// psql `-e` / `-E` / `-a` / `-b`: echo queries, hidden queries, input lines, failed commands.
     pub echo_queries: bool,
-    /// psql `-a`: each input line is printed as it is read.
+    pub echo_hidden: bool,
     pub echo_all: bool,
-    /// psql `-b`: a failed command is printed after its error.
     pub echo_errors: bool,
     /// `\setenv` values: `Some` sets the variable, `None` unsets it, for `\getenv` and `\!`.
     pub env: BTreeMap<String, Option<String>>,
-    /// psql `-s`: each query waits for a line on standard input before it is sent.
+    /// psql `-s` (single step) and `-S` (newline ends a statement).
     pub single_step: bool,
+    pub single_line: bool,
     /// The query most recently sent, as psql keeps it: a send command with no statement before it
     /// sends this again.
     pub previous_query: Option<String>,
@@ -142,7 +142,7 @@ pub fn run_meta(
     if settings.skipping() {
         return Ok(MetaOutcome::Continue);
     }
-    // The `+` modifier (extra columns) is only implemented for `\du` and `\dg`; elsewhere it is refused.
+    ctx.echo_hidden = crate::cmd::shell_log::echo_hidden_on(settings);
     if system && (!matches!(command.as_str(), "dt" | "dv" | "di" | "ds" | "dm" | "d") || (command == "d" && !arg.is_empty())) {
         return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", "the S modifier on this command")));
     }
