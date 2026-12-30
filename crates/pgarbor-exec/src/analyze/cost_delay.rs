@@ -91,7 +91,9 @@ impl VacuumCostPolicy {
 pub(super) struct VacuumCostBalance {
     policy: VacuumCostPolicy,
     balance: i64,
+    #[cfg(test)]
     total_delay_ms: f64,
+    #[cfg(test)]
     sleep_count: u64,
 }
 
@@ -100,7 +102,9 @@ impl VacuumCostBalance {
         Self {
             policy,
             balance: 0,
+            #[cfg(test)]
             total_delay_ms: 0.0,
+            #[cfg(test)]
             sleep_count: 0,
         }
     }
@@ -118,6 +122,7 @@ impl VacuumCostBalance {
         self.charge(self.policy.page_hit, pages);
     }
 
+    #[cfg(test)]
     pub fn charge_miss(&mut self, pages: u64) {
         self.charge(self.policy.page_miss, pages);
     }
@@ -126,10 +131,12 @@ impl VacuumCostBalance {
         self.charge(self.policy.page_dirty, pages);
     }
 
+    #[cfg(test)]
     pub fn total_delay_ms(&self) -> f64 {
         self.total_delay_ms
     }
 
+    #[cfg(test)]
     pub fn sleep_count(&self) -> u64 {
         self.sleep_count
     }
@@ -160,15 +167,21 @@ impl VacuumCostBalance {
                     check_interrupts()?;
                     remaining = remaining.saturating_sub(slice);
                 }
-                self.total_delay_ms += msec;
-                self.sleep_count = self.sleep_count.saturating_add(1);
+                #[cfg(test)]
+                {
+                    self.total_delay_ms += msec;
+                    self.sleep_count = self.sleep_count.saturating_add(1);
+                }
             }
         }
         #[cfg(target_arch = "wasm32")]
         {
             check_interrupts()?;
-            self.total_delay_ms += msec;
-            self.sleep_count = self.sleep_count.saturating_add(1);
+            #[cfg(test)]
+            {
+                self.total_delay_ms += msec;
+                self.sleep_count = self.sleep_count.saturating_add(1);
+            }
         }
         Ok(())
     }
