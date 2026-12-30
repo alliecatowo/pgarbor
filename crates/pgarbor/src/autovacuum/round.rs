@@ -114,7 +114,8 @@ pub(super) fn run(shared: &Arc<Shared>, db: &Weak<DbInner>) {
         // What fails is left as it was, logged, and looked at again after the next nap.
         let db = Database::background(inner);
         if let Err(e) = pgarbor_common::stack::deep(|| round(shared, &db)) {
-            db.server_log(&format!("ERROR:  {}\nCONTEXT:  autovacuum", e.message));
+            let logged = e.with_context_line("autovacuum");
+            db.server_log(&crate::stmt_log::format_server_error(&logged, db.log_error_verbosity()));
         }
     }
 }
@@ -139,7 +140,8 @@ fn round(shared: &Arc<Shared>, db: &Database) -> Result<()> {
             let gone = e.sqlstate == SqlState::INVALID_CATALOG_NAME
                 || db.list_branches(false).is_ok_and(|all| all.iter().all(|b| b.id != branch.to_string()));
             if !gone && !shared.stopping() {
-                db.server_log(&format!("ERROR:  {}\nCONTEXT:  autovacuum of database {database}", e.message));
+                let logged = e.with_context_line(format!("autovacuum of database {database}"));
+                db.server_log(&crate::stmt_log::format_server_error(&logged, db.log_error_verbosity()));
             }
         }
     }
@@ -236,7 +238,8 @@ fn one_database(
                             && e.sqlstate != SqlState::INVALID_CATALOG_NAME
                             && !shared_too.stopping()
                         {
-                            db.server_log(&format!("ERROR:  {}\nCONTEXT:  autovacuum of database {database}", e.message));
+                            let logged = e.with_context_line(format!("autovacuum of database {database}"));
+                            db.server_log(&crate::stmt_log::format_server_error(&logged, db.log_error_verbosity()));
                         }
                     }
                     shared_too.state().apart.remove(&key);

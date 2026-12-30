@@ -362,14 +362,15 @@ impl Session {
             }
             _ => {
                 let pgss = crate::pg_stat_statements::global();
-                let stmt_log = crate::stmt_log::StmtLogConfig::from_guc(&self.guc);
-                let text = if pgss.is_enabled() || stmt_log.is_active() {
+                let stmt_log = self.stmt_log_config();
+                let txn_sampled = self.txn_sampled.get();
+                let text = if pgss.is_enabled() || stmt_log.is_active() || txn_sampled {
                     self.handle.shared().activity.lock().map(|a| a.query.clone()).unwrap_or_default()
                 } else {
                     String::new()
                 };
-                let logged_stmt = stmt_log.log_before_text(&self.db, &text);
-                let t0 = (pgss.is_enabled() || stmt_log.needs_timer()).then(pgarbor_common::time::Instant::now);
+                let logged_stmt = stmt_log.log_before_text_with_params(&self.db, &text, None);
+                let t0 = (pgss.is_enabled() || stmt_log.needs_timer() || txn_sampled).then(pgarbor_common::time::Instant::now);
                 let out = self.run_cursor(raw);
                 if let (Some(t0), Ok(o)) = (t0, &out) {
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -383,7 +384,14 @@ impl Session {
                         };
                         pgss.record_exec(key, &text, elapsed_ms, o.result.rows().len() as i64);
                     }
-                    stmt_log.log_after(&self.db, elapsed_ms, &text, logged_stmt);
+                    let event = crate::stmt_log::StmtLogEvent {
+                        elapsed_ms,
+                        sql: &text,
+                        already_logged: logged_stmt,
+                        txn_sampled,
+                        params_detail: None,
+                    };
+                    stmt_log.log_after(&self.db, event, &self.log_rng);
                 }
                 out
             }

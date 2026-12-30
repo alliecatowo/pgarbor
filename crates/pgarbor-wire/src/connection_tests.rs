@@ -560,4 +560,45 @@ mod duplex_e2e {
         assert!(!out.iter().any(|l| l.starts_with("LOG:  connection ready: ")), "got: {out:?}");
         assert!(!out.iter().any(|l| l.starts_with("LOG:  disconnection: ")), "got: {out:?}");
     }
+
+    #[test]
+    fn log_hostname_off_uses_raw_ip_and_on_handles_loopback_cleanly() {
+        let local = crate::transport::PeerInfo { addr: None, is_unix: true };
+        assert_eq!(format_peer_host(&local, false), "host=[local]");
+        assert_eq!(format_peer_host(&local, true), "host=[local]");
+
+        let v4 = crate::transport::PeerInfo {
+            addr: Some("127.0.0.1:5432".parse().expect("addr")),
+            is_unix: false,
+        };
+        assert_eq!(format_peer_host(&v4, false), "host=127.0.0.1 port=5432");
+        let v4_on = format_peer_host(&v4, true);
+        assert!(v4_on.starts_with("host=") && v4_on.ends_with(" port=5432"), "got: {v4_on}");
+
+        let v6 = crate::transport::PeerInfo {
+            addr: Some("[::1]:5433".parse().expect("addr")),
+            is_unix: false,
+        };
+        assert_eq!(format_peer_host(&v6, false), "host=::1 port=5433");
+        let v6_on = format_peer_host(&v6, true);
+        assert!(v6_on.starts_with("host=") && v6_on.ends_with(" port=5433"), "got: {v6_on}");
+
+        let sample_hosts = "# comment\n127.0.0.1\tlocalhost.localdomain localhost\n::1 ip6-localhost\n";
+        assert_eq!(
+            lookup_hosts_content(sample_hosts, "127.0.0.1".parse().expect("ip")),
+            Some("localhost.localdomain".to_owned())
+        );
+        assert_eq!(
+            lookup_hosts_content(sample_hosts, "::ffff:127.0.0.1".parse().expect("ip")),
+            Some("localhost.localdomain".to_owned())
+        );
+        assert_eq!(
+            lookup_hosts_content(sample_hosts, "::1".parse().expect("ip")),
+            Some("ip6-localhost".to_owned())
+        );
+        assert_eq!(
+            lookup_hosts_content(sample_hosts, "192.0.2.99".parse().expect("ip")),
+            None
+        );
+    }
 }

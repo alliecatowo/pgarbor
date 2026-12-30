@@ -195,6 +195,8 @@ impl Session {
         let txn = self.db.engine().begin(&self.handle, &opts)?;
         // If this fails the new transaction is dropped (its locks are released by `Drop`).
         self.guc.at_txn_start()?;
+        let sample_rate = self.stmt_log_config().transaction_sample_rate;
+        self.txn_sampled.set(crate::stmt_log::sample_rate(&self.log_rng, sample_rate));
         self.txn = Some(txn);
         self.block = BlockState::Started;
         Ok(())
@@ -390,6 +392,7 @@ impl Session {
 
     /// Per-end cleanup shared by every transaction end (module docs).
     fn finish_transaction(&mut self, committed: bool, wrote: bool) -> Result<()> {
+        self.txn_sampled.set(false);
         self.portals.clear();
         // The next transaction compares against its own committed catalog; until it reads one, the
         // cached env must not treat labels this transaction added as uncommitted.
@@ -448,6 +451,8 @@ impl Session {
             self.handle.shared().update_activity(|a| a.xact_start_us = Some(ts));
         }
         self.guc.at_txn_start()?;
+        let sample_rate = self.stmt_log_config().transaction_sample_rate;
+        self.txn_sampled.set(crate::stmt_log::sample_rate(&self.log_rng, sample_rate));
         self.txn = Some(txn);
         self.block = BlockState::InBlock;
         Ok(())

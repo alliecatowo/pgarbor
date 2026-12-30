@@ -31,7 +31,8 @@ impl Session {
         if guc_snap.discard_caches > 0
             || guc_snap.force_custom_plan
             || self.guc.auto_explain_config().is_some()
-            || crate::stmt_log::StmtLogConfig::from_guc(&self.guc).is_active()
+            || self.stmt_log_config().is_active()
+            || self.txn_sampled.get()
             || entry.planner_guc_epoch != guc_snap.planner_guc_epoch
             || entry.search_path_raw != guc_snap.search_path_raw
             || entry.current_user != self.user_oid
@@ -237,7 +238,8 @@ impl Session {
         if guc_snap.discard_caches > 0
             || guc_snap.force_custom_plan
             || self.guc.auto_explain_config().is_some()
-            || crate::stmt_log::StmtLogConfig::from_guc(&self.guc).is_active()
+            || self.stmt_log_config().is_active()
+            || self.txn_sampled.get()
         {
             return None;
         }

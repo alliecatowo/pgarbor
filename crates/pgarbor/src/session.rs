@@ -86,6 +86,12 @@ pub struct Session {
     pub(crate) rule_results: Option<Vec<crate::types::StatementResult>>,
     /// Session PRNG state for `random()` (seeded from OS entropy at startup; `setseed` rewrites it).
     pub(crate) rng: Cell<u128>,
+    /// Separate PRNG state for statement/transaction log sampling (never disturbs SQL `random()`).
+    pub(crate) log_rng: Cell<u64>,
+    /// Zero-allocation cache of [`crate::stmt_log::StmtLogConfig`] keyed by `self.guc.generation()`.
+    pub(crate) stmt_log_cache: Cell<(u64, crate::stmt_log::StmtLogConfig)>,
+    /// Whether the current transaction was selected by `log_transaction_sample_rate`.
+    pub(crate) txn_sampled: Cell<bool>,
     /// Notices raised outside statement execution (parse, transaction control) awaiting attachment
     /// to the next output.
     pub(crate) pending_notices: Vec<PgError>,
@@ -303,6 +309,7 @@ impl Session {
         }
         self.db.engine().clear_session_synchronous_commit(self.handle.id());
         self.block = BlockState::Idle;
+        self.txn_sampled.set(false);
         self.handle.shared().interrupts.begin_exit();
         // Release session advisory locks before dropping temporary objects so another session's
         // open schema change asking for the same advisory lock does not block temp cleanup.
@@ -339,6 +346,20 @@ impl Session {
         let key = self.plan_cache_key();
         let _ = SESSION_PLAN_CACHES.try_with(|c| { c.borrow_mut().remove(&key); });
     }
+    /// Current [`crate::stmt_log::StmtLogConfig`], cached by `self.guc.generation()`.
+    /// When the GUC generation is unchanged, this is a single `u64` compare with zero allocations.
+    #[inline]
+    pub(crate) fn stmt_log_config(&self) -> crate::stmt_log::StmtLogConfig {
+        let generation = self.guc.generation();
+        let (cached_gen, cached) = self.stmt_log_cache.get();
+        if cached_gen == generation {
+            return cached;
+        }
+        let cfg = crate::stmt_log::StmtLogConfig::from_guc(&self.guc);
+        self.stmt_log_cache.set((generation, cfg));
+        cfg
+    }
+
     pub(crate) fn plan_cache_guc_snapshot(&self) -> PlanCacheGucSnapshot {
         let key = self.plan_cache_key();
         SESSION_PLAN_CACHES.with(|c| c.borrow_mut().entry(key).or_default().guc_snapshot(&self.guc))

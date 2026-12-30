@@ -1,8 +1,14 @@
-//! Statement logging for `log_statement`, `log_min_duration_statement`, and `log_duration`
-//! (PG `tcop/postgres.c`: `check_log_statement`, `check_log_duration`).
+//! Statement and server-error logging for `log_statement`, `log_min_duration_statement`,
+//! `log_duration`, `log_min_duration_sample`, `log_statement_sample_rate`,
+//! `log_transaction_sample_rate`, `log_parameter_max_length`, and `log_error_verbosity`
+//! (PG `tcop/postgres.c`: `check_log_statement`, `check_log_duration`, `utils/error/elog.c`).
 //!
-//! All three GUCs default to off/disabled (`none`, `-1`, `off`). When all three are inactive,
-//! [`StmtLogConfig::is_active`] returns `false` and callers skip timing and allocation completely.
+//! All statement-logging GUCs default to off/disabled (`none`, `-1`, `off`, `-1`, `1.0`, `0.0`).
+//! When all are inactive, [`StmtLogConfig::is_active`] returns `false` and callers skip timing
+//! and allocation completely.
+use std::cell::Cell;
+
+use pgarbor_common::PgError;
 use pgarbor_sql::classify::{classify_parsed, StmtClass, StmtFamily};
 use pgarbor_sql::RawStatement;
 
@@ -29,11 +35,113 @@ impl LogStatement {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Verbosity for server-logged errors (`log_error_verbosity`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum LogErrorVerbosity {
+    Terse,
+    #[default]
+    Default,
+    Verbose,
+}
+
+impl LogErrorVerbosity {
+    pub(crate) fn parse(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "terse" => Self::Terse,
+            "verbose" => Self::Verbose,
+            _ => Self::Default,
+        }
+    }
+}
+
+/// Format a [`PgError`] for the server log according to `log_error_verbosity`.
+/// - `default`: `"{severity}:  {message}"` plus any `DETAIL:`, `HINT:`, and `CONTEXT:` lines.
+/// - `terse`: `"{severity}:  {message}"` only (strips `DETAIL:`, `HINT:`, and `CONTEXT:`).
+/// - `verbose`: `"{severity}:  {sqlstate}: {message}"` plus `DETAIL:`, `HINT:`, and `CONTEXT:`.
+pub(crate) fn format_server_error(error: &PgError, verbosity: LogErrorVerbosity) -> String {
+    let sev = error.severity.as_str();
+    let mut out = match verbosity {
+        LogErrorVerbosity::Verbose => format!("{sev}:  {}: {}", error.sqlstate.code(), error.message),
+        LogErrorVerbosity::Terse | LogErrorVerbosity::Default => format!("{sev}:  {}", error.message),
+    };
+    if verbosity != LogErrorVerbosity::Terse {
+        if let Some(detail) = &error.detail {
+            out.push_str("\nDETAIL:  ");
+            out.push_str(detail);
+        }
+        if let Some(hint) = &error.hint {
+            out.push_str("\nHINT:  ");
+            out.push_str(hint);
+        }
+        if let Some(context) = &error.context {
+            out.push_str("\nCONTEXT:  ");
+            out.push_str(context);
+        }
+    }
+    out
+}
+
+/// Fast SplitMix64 step in `[0.0, 1.0)` for log sampling without disturbing SQL `random()`.
+pub(crate) fn sample_rate(state: &Cell<u64>, rate: f64) -> bool {
+    if !rate.is_finite() || rate <= 0.0 {
+        return false;
+    }
+    if rate >= 1.0 {
+        return true;
+    }
+    let next = state.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
+    state.set(next);
+    let mut z = next;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let unit = (z >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
+    unit < rate
+}
+
+/// Event metadata passed to [`StmtLogConfig::log_after`].
+pub(crate) struct StmtLogEvent<'a> {
+    pub(crate) elapsed_ms: f64,
+    pub(crate) sql: &'a str,
+    pub(crate) already_logged: bool,
+    pub(crate) txn_sampled: bool,
+    pub(crate) params_detail: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StmtLogConfig {
     pub(crate) statement: LogStatement,
     pub(crate) min_duration_ms: i64,
     pub(crate) duration: bool,
+    pub(crate) min_duration_sample_ms: i64,
+    pub(crate) statement_sample_rate: f64,
+    pub(crate) transaction_sample_rate: f64,
+    pub(crate) parameter_max_length: i64,
+    pub(crate) error_verbosity: LogErrorVerbosity,
+}
+
+impl Default for StmtLogConfig {
+    fn default() -> Self {
+        Self {
+            statement: LogStatement::None,
+            min_duration_ms: -1,
+            duration: false,
+            min_duration_sample_ms: -1,
+            statement_sample_rate: 1.0,
+            transaction_sample_rate: 0.0,
+            parameter_max_length: -1,
+            error_verbosity: LogErrorVerbosity::Default,
+        }
+    }
+}
+
+fn parse_rate(g: &GucTable, name: &str, default: f64) -> f64 {
+    g.show(name)
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 1.0))
+        .unwrap_or(default)
 }
 
 impl StmtLogConfig {
@@ -41,17 +149,49 @@ impl StmtLogConfig {
         let statement = g.show("log_statement").map(|v| LogStatement::parse(&v)).unwrap_or(LogStatement::None);
         let min_duration_ms = guc_derive::int_setting(g, "log_min_duration_statement").unwrap_or(-1);
         let duration = g.show("log_duration").is_ok_and(|v| v == "on");
-        Self { statement, min_duration_ms, duration }
+        let min_duration_sample_ms = guc_derive::int_setting(g, "log_min_duration_sample").unwrap_or(-1);
+        let statement_sample_rate = parse_rate(g, "log_statement_sample_rate", 1.0);
+        let transaction_sample_rate = parse_rate(g, "log_transaction_sample_rate", 0.0);
+        let parameter_max_length = guc_derive::int_setting(g, "log_parameter_max_length").unwrap_or(-1);
+        let error_verbosity = g
+            .show("log_error_verbosity")
+            .map(|v| LogErrorVerbosity::parse(&v))
+            .unwrap_or_default();
+        Self {
+            statement,
+            min_duration_ms,
+            duration,
+            min_duration_sample_ms,
+            statement_sample_rate,
+            transaction_sample_rate,
+            parameter_max_length,
+            error_verbosity,
+        }
     }
 
     #[inline]
     pub(crate) fn is_active(self) -> bool {
-        self.statement != LogStatement::None || self.min_duration_ms >= 0 || self.duration
+        self.statement != LogStatement::None
+            || self.min_duration_ms >= 0
+            || self.duration
+            || (self.min_duration_sample_ms >= 0 && self.statement_sample_rate > 0.0)
+            || self.transaction_sample_rate > 0.0
     }
 
     #[inline]
     pub(crate) fn needs_timer(self) -> bool {
-        self.min_duration_ms >= 0 || self.duration
+        self.min_duration_ms >= 0
+            || self.duration
+            || (self.min_duration_sample_ms >= 0 && self.statement_sample_rate > 0.0)
+            || self.transaction_sample_rate > 0.0
+    }
+
+    #[inline]
+    pub(crate) fn might_log_statement(self, txn_sampled: bool) -> bool {
+        txn_sampled
+            || self.statement != LogStatement::None
+            || self.min_duration_ms >= 0
+            || (self.min_duration_sample_ms >= 0 && self.statement_sample_rate > 0.0)
     }
 
     /// Log the statement text before execution if `log_statement` matches `raw`.
@@ -70,28 +210,57 @@ impl StmtLogConfig {
 
     /// Log the statement text before execution when only SQL text is available (cursors / extended Execute).
     /// Returns `true` if a `LOG:  statement: ...` line was emitted.
+    #[cfg(test)]
     pub(crate) fn log_before_text(self, db: &Database, sql: &str) -> bool {
+        self.log_before_text_with_params(db, sql, None)
+    }
+
+    /// Like [`Self::log_before_text`], appending `DETAIL:  parameters: ...` when `params_detail` is `Some`.
+    pub(crate) fn log_before_text_with_params(
+        self,
+        db: &Database,
+        sql: &str,
+        params_detail: Option<&str>,
+    ) -> bool {
         if self.statement == LogStatement::None || sql.is_empty() {
             return false;
         }
         if should_log_text(self.statement, sql) {
-            db.server_log(&format!("LOG:  statement: {sql}"));
+            match params_detail {
+                Some(p) => db.server_log(&format!("LOG:  statement: {sql}\nDETAIL:  parameters: {p}")),
+                None => db.server_log(&format!("LOG:  statement: {sql}")),
+            }
             true
         } else {
             false
         }
     }
 
-    /// Log duration (and statement text if not already logged) after completion.
-    pub(crate) fn log_after(self, db: &Database, elapsed_ms: f64, sql: &str, already_logged: bool) {
-        if self.min_duration_ms >= 0 && elapsed_ms >= self.min_duration_ms as f64 {
-            if already_logged || sql.is_empty() {
-                db.server_log(&format!("LOG:  duration: {elapsed_ms:.3} ms"));
+    /// Log duration (and statement text + parameters if not already logged) after completion.
+    pub(crate) fn log_after(self, db: &Database, event: StmtLogEvent<'_>, rng: &Cell<u64>) {
+        let over_min = self.min_duration_ms >= 0 && event.elapsed_ms >= self.min_duration_ms as f64;
+        let over_sample = !over_min
+            && !event.txn_sampled
+            && self.min_duration_sample_ms >= 0
+            && event.elapsed_ms >= self.min_duration_sample_ms as f64
+            && sample_rate(rng, self.statement_sample_rate);
+        if over_min || event.txn_sampled || over_sample {
+            if event.already_logged || event.sql.is_empty() {
+                db.server_log(&format!("LOG:  duration: {:.3} ms", event.elapsed_ms));
             } else {
-                db.server_log(&format!("LOG:  duration: {elapsed_ms:.3} ms  statement: {sql}"));
+                match event.params_detail {
+                    Some(p) => db.server_log(&format!(
+                        "LOG:  duration: {:.3} ms  statement: {}\nDETAIL:  parameters: {p}",
+                        event.elapsed_ms, event.sql
+                    )),
+                    None => db.server_log(&format!(
+                        "LOG:  duration: {:.3} ms  statement: {}",
+                        event.elapsed_ms, event.sql
+                    )),
+                }
             }
         } else if self.duration {
-            db.server_log(&format!("LOG:  duration: {elapsed_ms:.3} ms"));
+            db.server_log(&format!("LOG:  duration: {:.3} ms", event.elapsed_ms));
         }
     }
 }
@@ -359,10 +528,22 @@ mod tests {
     #[test]
     fn log_statement_and_min_duration_do_not_duplicate_text() {
         let (db, logs) = captured_db();
-        let cfg = StmtLogConfig { statement: LogStatement::All, min_duration_ms: 0, duration: false };
+        let cfg = StmtLogConfig {
+            statement: LogStatement::All,
+            min_duration_ms: 0,
+            ..StmtLogConfig::default()
+        };
         let logged = cfg.log_before_text(&db, "SELECT 99");
         assert!(logged);
-        cfg.log_after(&db, 1.25, "SELECT 99", logged);
+        let rng = Cell::new(1);
+        let event = StmtLogEvent {
+            elapsed_ms: 1.25,
+            sql: "SELECT 99",
+            already_logged: logged,
+            txn_sampled: false,
+            params_detail: None,
+        };
+        cfg.log_after(&db, event, &rng);
         let out = logs.lock().expect("lock").clone();
         assert_eq!(out, vec!["LOG:  statement: SELECT 99", "LOG:  duration: 1.250 ms"]);
     }
@@ -370,16 +551,28 @@ mod tests {
     #[test]
     fn guc_table_accepts_all_log_statement_and_duration_values() {
         let g = GucTable::new(true);
-        assert_eq!(
-            StmtLogConfig::from_guc(&g),
-            StmtLogConfig { statement: LogStatement::None, min_duration_ms: -1, duration: false }
-        );
+        assert_eq!(StmtLogConfig::from_guc(&g), StmtLogConfig::default());
+        assert!(!StmtLogConfig::from_guc(&g).is_active());
         g.set("log_statement", &["mod".to_string()], GucScope::Session).expect("set");
         g.set("log_min_duration_statement", &["50ms".to_string()], GucScope::Session).expect("set");
         g.set("log_duration", &["on".to_string()], GucScope::Session).expect("set");
+        g.set("log_min_duration_sample", &["25ms".to_string()], GucScope::Session).expect("set");
+        g.set("log_statement_sample_rate", &["0.5".to_string()], GucScope::Session).expect("set");
+        g.set("log_transaction_sample_rate", &["0.25".to_string()], GucScope::Session).expect("set");
+        g.set("log_parameter_max_length", &["128B".to_string()], GucScope::Session).expect("set");
+        g.set("log_error_verbosity", &["verbose".to_string()], GucScope::Session).expect("set");
         assert_eq!(
             StmtLogConfig::from_guc(&g),
-            StmtLogConfig { statement: LogStatement::Mod, min_duration_ms: 50, duration: true }
+            StmtLogConfig {
+                statement: LogStatement::Mod,
+                min_duration_ms: 50,
+                duration: true,
+                min_duration_sample_ms: 25,
+                statement_sample_rate: 0.5,
+                transaction_sample_rate: 0.25,
+                parameter_max_length: 128,
+                error_verbosity: LogErrorVerbosity::Verbose,
+            }
         );
     }
 
@@ -394,7 +587,10 @@ mod tests {
         let _ = s.execute("", 0).expect("exec");
         let _ = s.sync().expect("sync");
         let out = logs.lock().expect("lock").clone();
-        assert!(out.iter().any(|l| l == "LOG:  statement: SELECT $1::int"), "got: {out:?}");
+        assert!(
+            out.iter().any(|l| l == "LOG:  statement: SELECT $1::int\nDETAIL:  parameters: $1 = '5'"),
+            "got: {out:?}"
+        );
     }
 
     #[test]
@@ -455,5 +651,141 @@ mod tests {
         assert!(!is_copy_from("COPY \"from\" TO '/tmp/out'"));
         assert!(is_copy_from("COPY t(a)FROM '/tmp/in'"));
         assert!(is_copy_from("COPY t(a, /* to */ b) FROM STDIN"));
+    }
+
+    #[test]
+    fn stmt_log_config_cache_tracks_generation_set_reset_and_rollback() {
+        let (db, _logs) = captured_db();
+        let mut s = db.session("main", SessionOptions::default()).expect("session");
+        assert_eq!(s.stmt_log_cache.get().0, 0);
+        let c1 = s.stmt_log_config();
+        let g1 = s.stmt_log_cache.get().0;
+        assert_eq!(c1.statement, LogStatement::None);
+        assert_eq!(g1, s.guc.generation());
+        assert_eq!(s.stmt_log_config(), c1);
+        assert_eq!(s.stmt_log_cache.get().0, g1);
+
+        s.simple_query("SET log_statement = 'all'").expect("set");
+        let c2 = s.stmt_log_config();
+        assert_ne!(s.stmt_log_cache.get().0, g1);
+        assert_eq!(c2.statement, LogStatement::All);
+
+        s.simple_query("RESET log_statement").expect("reset");
+        let c3 = s.stmt_log_config();
+        assert_eq!(c3.statement, LogStatement::None);
+
+        s.simple_query("BEGIN; SET LOCAL log_min_duration_sample = 0;").expect("begin");
+        assert_eq!(s.stmt_log_config().min_duration_sample_ms, 0);
+        s.simple_query("ROLLBACK").expect("rollback");
+        assert_eq!(s.stmt_log_config().min_duration_sample_ms, -1);
+    }
+
+    #[test]
+    fn log_min_duration_sample_respects_statement_sample_rate() {
+        let (db, logs) = captured_db();
+        let mut s = db.session("main", SessionOptions::default()).expect("session");
+        s.simple_query("SET log_statement_sample_rate = 0.0; SET log_min_duration_sample = 0;").expect("set 0");
+        assert!(!s.stmt_log_config().is_active());
+        logs.lock().expect("lock").clear();
+        s.simple_query("SELECT 1").expect("select");
+        assert!(logs.lock().expect("lock").is_empty());
+
+        s.simple_query("SET log_statement_sample_rate = 1.0;").expect("set 1");
+        logs.lock().expect("lock").clear();
+        s.simple_query("SELECT 2").expect("select");
+        let out = logs.lock().expect("lock").clone();
+        assert!(out.iter().any(|l| l.contains("duration:") && l.contains("statement: SELECT 2")), "got: {out:?}");
+
+        let rng = Cell::new(42);
+        let hits = (0..100).filter(|_| sample_rate(&rng, 0.5)).count();
+        assert!(hits > 20 && hits < 80, "expected ~50% sample, got {hits}/100");
+    }
+
+    #[test]
+    fn log_transaction_sample_rate_logs_and_resets_on_commit_and_rollback() {
+        let (db, logs) = captured_db();
+        let mut s = db.session("main", SessionOptions::default()).expect("session");
+        s.simple_query("SET log_transaction_sample_rate = 1.0;").expect("set");
+        logs.lock().expect("lock").clear();
+
+        s.simple_query("BEGIN").expect("begin");
+        assert!(s.txn_sampled.get());
+        s.simple_query("SELECT 10").expect("s1");
+        s.simple_query("SELECT 20").expect("s2");
+        s.simple_query("COMMIT").expect("commit");
+        assert!(!s.txn_sampled.get());
+        let tx_logs = std::mem::take(&mut *logs.lock().expect("lock"));
+        assert!(tx_logs.iter().any(|l| l.contains("statement: SELECT 10")), "got: {tx_logs:?}");
+        assert!(tx_logs.iter().any(|l| l.contains("statement: SELECT 20")), "got: {tx_logs:?}");
+
+        s.simple_query("BEGIN").expect("begin");
+        assert!(s.txn_sampled.get());
+        s.simple_query("SELECT 30").expect("s3");
+        s.simple_query("ROLLBACK").expect("rollback");
+        assert!(!s.txn_sampled.get());
+        logs.lock().expect("lock").clear();
+
+        s.simple_query("SET log_transaction_sample_rate = 0.0;").expect("set 0");
+        logs.lock().expect("lock").clear();
+        s.simple_query("BEGIN; SELECT 40; COMMIT;").expect("tx2");
+        assert!(!s.txn_sampled.get());
+        assert!(logs.lock().expect("lock").is_empty());
+
+        // No duplication when log_statement = 'all' already logged text.
+        s.simple_query("SET log_statement = 'all'; SET log_transaction_sample_rate = 1.0;").expect("set both");
+        logs.lock().expect("lock").clear();
+        s.simple_query("SELECT 50").expect("s50");
+        let both = logs.lock().expect("lock").clone();
+        assert_eq!(both.len(), 2, "got: {both:?}");
+        assert_eq!(both[0], "LOG:  statement: SELECT 50");
+        assert!(both[1].starts_with("LOG:  duration: ") && !both[1].contains("statement:"), "got: {both:?}");
+    }
+
+    #[test]
+    fn log_parameter_max_length_formats_extended_params() {
+        let (db, logs) = captured_db();
+        let mut s = db.session("main", SessionOptions::default()).expect("session");
+        s.simple_query("SET log_statement = 'all';").expect("set");
+        let run = |s: &mut crate::Session, logs: &Arc<Mutex<Vec<String>>>| {
+            logs.lock().expect("lock").clear();
+            s.parse("p", "SELECT $1::text, $2::int", &[]).expect("parse");
+            s.bind("", "p", &[], &[Some(b"hello world".to_vec()), None], &[]).expect("bind");
+            let _ = s.execute("", 0).expect("exec");
+            let _ = s.sync().expect("sync");
+            s.close_statement("p").expect("close");
+            logs.lock().expect("lock").clone()
+        };
+        let full = run(&mut s, &logs);
+        assert!(full.iter().any(|l| l.contains("DETAIL:  parameters: $1 = 'hello world', $2 = NULL")), "got: {full:?}");
+        s.simple_query("SET log_parameter_max_length = 5;").expect("set 5");
+        let cut = run(&mut s, &logs);
+        assert!(cut.iter().any(|l| l.contains("DETAIL:  parameters: $1 = 'hello...', $2 = NULL")), "got: {cut:?}");
+        s.simple_query("SET log_parameter_max_length = 0;").expect("set 0");
+        let zero = run(&mut s, &logs);
+        assert!(zero.iter().any(|l| l.contains("DETAIL:  parameters: $1 = '...', $2 = NULL")), "got: {zero:?}");
+
+        s.simple_query("SET log_statement = 'none'; SET log_min_duration_statement = 0; SET log_parameter_max_length = -1;").expect("set dur");
+        let dur = run(&mut s, &logs);
+        assert!(dur.iter().any(|l| l.contains("duration:") && l.contains("statement:") && l.contains("DETAIL:  parameters: $1 = 'hello world', $2 = NULL")), "got: {dur:?}");
+    }
+
+    #[test]
+    fn format_server_error_respects_log_error_verbosity() {
+        let err = PgError::new(pgarbor_common::SqlState::DIVISION_BY_ZERO, "division by zero")
+            .with_detail("divisor was 0")
+            .with_hint("check denominator")
+            .with_context_line("autovacuum");
+        assert_eq!(format_server_error(&err, LogErrorVerbosity::Terse), "ERROR:  division by zero");
+        assert_eq!(
+            format_server_error(&err, LogErrorVerbosity::Default),
+            "ERROR:  division by zero\nDETAIL:  divisor was 0\nHINT:  check denominator\nCONTEXT:  autovacuum"
+        );
+        assert_eq!(
+            format_server_error(&err, LogErrorVerbosity::Verbose),
+            "ERROR:  22012: division by zero\nDETAIL:  divisor was 0\nHINT:  check denominator\nCONTEXT:  autovacuum"
+        );
+        assert_eq!(LogErrorVerbosity::parse("terse"), LogErrorVerbosity::Terse);
+        assert_eq!(LogErrorVerbosity::parse("verbose"), LogErrorVerbosity::Verbose);
+        assert_eq!(LogErrorVerbosity::parse("default"), LogErrorVerbosity::Default);
     }
 }

@@ -142,9 +142,10 @@ impl Session {
         });
 
         let pgss = crate::pg_stat_statements::global();
-        let stmt_log = crate::stmt_log::StmtLogConfig::from_guc(&self.guc);
+        let stmt_log = self.stmt_log_config();
+        let txn_sampled = self.txn_sampled.get();
         let logged_stmt = stmt_log.log_before(&self.db, raw, text);
-        let pgss_t0 = ((pgss.is_enabled() && !text.is_empty()) || stmt_log.needs_timer()).then(Instant::now);
+        let pgss_t0 = ((pgss.is_enabled() && !text.is_empty()) || stmt_log.needs_timer() || txn_sampled).then(Instant::now);
         let outcome = self.run_statement_inner(raw, params, identified);
         if let Some(t0) = pgss_t0 {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -160,7 +161,14 @@ impl Session {
                     };
                     pgss.record_exec(key, text, elapsed_ms, rows);
                 }
-                stmt_log.log_after(&self.db, elapsed_ms, text, logged_stmt);
+                let event = crate::stmt_log::StmtLogEvent {
+                    elapsed_ms,
+                    sql: text,
+                    already_logged: logged_stmt,
+                    txn_sampled,
+                    params_detail: None,
+                };
+                stmt_log.log_after(&self.db, event, &self.log_rng);
             }
         }
 

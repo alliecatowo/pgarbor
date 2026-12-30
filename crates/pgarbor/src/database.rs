@@ -244,8 +244,16 @@ impl Database {
         let Some((origin, remote)) = done.filter(|_| committed) else { return };
         let local = self.inner.engine.container().commit_position();
         if let Err(e) = self.inner.engine.branches().set_replication_progress(origin, Some((remote, local))) {
-            self.server_log(&format!("ERROR:  could not store replication progress: {}", e.message));
+            let err = PgError::new(e.sqlstate, format!("could not store replication progress: {}", e.message))
+                .with_severity(e.severity);
+            self.server_log(&crate::stmt_log::format_server_error(&err, self.log_error_verbosity()));
         }
+    }
+
+    pub(crate) fn log_error_verbosity(&self) -> crate::stmt_log::LogErrorVerbosity {
+        self.server_setting("log_error_verbosity")
+            .map(|v| crate::stmt_log::LogErrorVerbosity::parse(&v))
+            .unwrap_or_default()
     }
 
     pub fn server_log(&self, message: &str) {
