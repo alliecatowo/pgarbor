@@ -351,7 +351,7 @@ enum ZoneRef<'a> {
     /// Fixed offset in seconds EAST of UTC.
     Fixed(i32),
     /// A zone word whose offset depends on the instant ([`ZoneSpec::Region`]).
-    Region(&'a str),
+    Region(&'a str, crate::context::TzAbbrevSet),
 }
 
 impl ZoneRef<'_> {
@@ -359,14 +359,14 @@ impl ZoneRef<'_> {
         match self {
             ZoneRef::Session(s) => tz::offset_at_utc(s, ts),
             ZoneRef::Fixed(e) => Ok(*e),
-            ZoneRef::Region(word) => tz::region_offset_at_utc(word, ts),
+            ZoneRef::Region(word, set) => tz::region_offset_at_utc_in(*set, word, ts),
         }
     }
     fn east_at_local(&self, local: i64) -> Result<i32> {
         match self {
             ZoneRef::Session(s) => tz::offset_at_local(s, local),
             ZoneRef::Fixed(e) => Ok(*e),
-            ZoneRef::Region(word) => tz::region_offset_at_local(word, local),
+            ZoneRef::Region(word, set) => tz::region_offset_at_local_in(*set, word, local),
         }
     }
 }

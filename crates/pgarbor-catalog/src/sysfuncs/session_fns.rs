@@ -321,7 +321,7 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
             Ok(abbrevs.iter().map(|z| zone_record(None, z)).collect())
         }
         "pg_timezone_abbrevs_abbrevs" => {
-            let abbrevs = tz::default_abbrevs_at(timezone_clock(ctx.session)?)?;
+            let abbrevs = tz::abbrevs_for_set_at(ctx.io_config.timezone_abbreviations, timezone_clock(ctx.session)?)?;
             Ok(abbrevs.iter().map(|z| zone_record(None, z)).collect())
         }
         "pg_get_replication_slots" => Ok(ctx.session.replication_slots()?.into_iter().map(replication_slot_record).collect()),

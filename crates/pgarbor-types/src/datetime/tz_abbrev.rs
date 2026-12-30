@@ -1,6 +1,6 @@
 //! Time zone abbreviation table, POSIX/interval/numeric offset helpers, and `TimeZone` error builders.
-use super::{lookup_zone, region_offset_at_local, ZoneSpec};
-use crate::context::{IoConfig, IoCtx, TimeZoneSetting};
+use super::{lookup_zone_with, region_offset_at_local_in, ZoneSpec};
+use crate::context::{IoConfig, IoCtx, TimeZoneSetting, TzAbbrevSet};
 use crate::datetime::interval::parse_interval;
 use crate::datetime::{DtErr, TZDISP_LIMIT};
 use pgarbor_common::{PgError, Result, SqlState};
@@ -25,21 +25,43 @@ pub(super) fn fold_cmp(a: &str, b: &str) -> Ordering {
     a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
 }
 
-pub(super) fn find_abbrev(name: &str) -> Option<AbbrevDef> {
+pub(super) fn set_overrides(set: TzAbbrevSet) -> &'static [AbbrevDef] {
+    match set {
+        TzAbbrevSet::Default => &[],
+        TzAbbrevSet::Australia => AUSTRALIA_OVERRIDES,
+        TzAbbrevSet::India => INDIA_OVERRIDES,
+    }
+}
+
+pub(super) fn find_abbrev_in(set: TzAbbrevSet, name: &str) -> Option<AbbrevDef> {
+    let overrides = set_overrides(set);
+    if let Ok(i) = overrides.binary_search_by(|e| fold_cmp(e.0, name)) {
+        return Some(overrides[i]);
+    }
     DEFAULT_ABBREVS.binary_search_by(|e| fold_cmp(e.0, name)).ok().map(|i| DEFAULT_ABBREVS[i])
 }
 
-/// Seconds east for a time zone abbreviation (not a zone name). One tied to a zone's history
-/// needs the local timestamp it applies to.
-pub(crate) fn abbrev_offset(word: &str, local_ts: Option<i64>) -> Option<i32> {
-    let (_, secs_east, _, zone) = find_abbrev(word)?;
+#[cfg(test)]
+pub(super) fn find_abbrev(name: &str) -> Option<AbbrevDef> {
+    find_abbrev_in(TzAbbrevSet::Default, name)
+}
+
+/// Seconds east for a time zone abbreviation in `set` (not a zone name). One tied to a zone's
+/// history needs the local timestamp it applies to.
+pub(crate) fn abbrev_offset_with(set: TzAbbrevSet, word: &str, local_ts: Option<i64>) -> Option<i32> {
+    let (_, secs_east, _, zone) = find_abbrev_in(set, word)?;
     if zone.is_empty() {
         return Some(secs_east);
     }
-    match lookup_zone(word).ok()?.ok()? {
+    match lookup_zone_with(set, word).ok()?.ok()? {
         ZoneSpec::Fixed { secs_east, .. } => Some(secs_east),
-        ZoneSpec::Region(region) => region_offset_at_local(&region, local_ts?).ok(),
+        ZoneSpec::Region(region) => region_offset_at_local_in(set, &region, local_ts?).ok(),
     }
+}
+
+#[cfg(test)]
+pub(crate) fn abbrev_offset(word: &str, local_ts: Option<i64>) -> Option<i32> {
+    abbrev_offset_with(TzAbbrevSet::Default, word, local_ts)
 }
 
 /// `Etc/GMT+3` is UTC-3, so the sign is inverted. Returns seconds east for the `Etc/GMT±n` zones.
@@ -202,6 +224,21 @@ fn posix_bracket_name(secs_east: i64) -> String {
 pub(super) fn abbrev_text(secs_east: i64) -> String {
     format!("{}{}", east_sign(secs_east), hms_text(secs_east.unsigned_abs()))
 }
+
+/// PG 18.7 `src/timezone/tznames/Australia` overrides (sorted case-insensitively by `fold_cmp`).
+pub(super) const AUSTRALIA_OVERRIDES: &[AbbrevDef] = &[
+    ("CST", 34200, false, ""),
+    ("EAST", 36000, false, ""),
+    ("EST", 36000, false, ""),
+    ("SAST", 34200, false, ""),
+    ("SAT", 34200, false, ""),
+    ("WST", 28800, false, ""),
+];
+
+/// PG 18.7 `src/timezone/tznames/India` overrides (sorted case-insensitively by `fold_cmp`).
+pub(super) const INDIA_OVERRIDES: &[AbbrevDef] = &[
+    ("IST", 19800, false, ""),
+];
 
 /// PG 18.6 "Default" abbreviation set (`src/timezone/tznames/Default`), sorted case-insensitively.
 /// Fields: abbreviation, seconds EAST of UTC, daylight flag, zone reference (non-empty = the abbreviation

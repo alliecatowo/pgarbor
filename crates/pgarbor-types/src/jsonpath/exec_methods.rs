@@ -291,10 +291,11 @@ impl<'v, 'a> Walker<'v, 'a> {
                     soft(b"22031", format!("jsonpath item method .{name}() can only be applied to a string"))
                 })?;
                 if let Some(template) = template {
-                    let dt = Dt::parse_template(s, template).map_err(Fail::Soft)?;
+                    let dt = Dt::parse_template_in(s, template, self.zone.io.timezone_abbreviations)
+                        .map_err(Fail::Soft)?;
                     return Ok(vec![Item::Datetime(dt)]);
                 }
-                let dt = Dt::parse(s).ok_or_else(|| {
+                let dt = Dt::parse_in(s, self.zone.io.timezone_abbreviations).ok_or_else(|| {
                     Fail::Soft(
                         PgError::new(SqlState(*b"22007"), format!("datetime format is not recognized: \"{s}\""))
                             .with_hint("Use a datetime template argument to specify the input data format."),
@@ -315,7 +316,7 @@ impl<'v, 'a> Walker<'v, 'a> {
                     soft(b"22031", format!("jsonpath item method .{name}() can only be applied to a string"))
                 })?;
                 let unrecognized = || soft(b"22031", format!("{name} format is not recognized: \"{s}\""));
-                let parsed = Dt::parse(s).ok_or_else(unrecognized)?;
+                let parsed = Dt::parse_in(s, self.zone.io.timezone_abbreviations).ok_or_else(unrecognized)?;
                 let dt = parsed.cast(kind, &self.zone)?.ok_or_else(unrecognized)?;
                 let Some(precision) = precision else { return Ok(vec![Item::Datetime(dt)]) };
                 let precision = nfuncs::to_i32(precision).map_err(|_| {

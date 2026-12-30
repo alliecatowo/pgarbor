@@ -18,7 +18,7 @@
 //! - `LOCAL` / `DEFAULT` → the configured default (UTC).
 use super::zone::{self, Zone};
 use super::{DtErr, TZDISP_LIMIT};
-use crate::context::TimeZoneSetting;
+use crate::context::{TimeZoneSetting, TzAbbrevSet};
 use pgarbor_common::{PgError, Result, SqlState};
 use std::sync::{Mutex, PoisonError};
 
@@ -91,11 +91,11 @@ pub fn fixed_offset_setting(secs_east: i32) -> Result<TimeZoneSetting> {
     fixed_setting_checked(i64::from(secs_east), &secs_east.to_string())
 }
 
-/// Resolve a zone word appearing in datetime input or `AT TIME ZONE` (already lower-cased).
+/// Resolve a zone word appearing in datetime input or `AT TIME ZONE` (already lower-cased) using
+/// the configured `timezone_abbreviations` set.
 /// Inner `Err`: `DtErr::BadTimezone(name)` / `DtErr::UnsupportedTimezone(name)`.
-// CONTRACT
-pub fn lookup_zone(name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
-    if let Some((abbrev, secs_east, _dst, zone)) = find_abbrev(name) {
+pub fn lookup_zone_with(set: TzAbbrevSet, name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
+    if let Some((abbrev, secs_east, _dst, zone)) = find_abbrev_in(set, name) {
         if zone.is_empty() {
             return Ok(Ok(ZoneSpec::Fixed { secs_east, abbrev: Some(abbrev.to_string()) }));
         }
@@ -121,6 +121,13 @@ pub fn lookup_zone(name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
     Ok(Err(DtErr::BadTimezone(name.to_string())))
 }
 
+/// Resolve a zone word appearing in datetime input or `AT TIME ZONE` (already lower-cased).
+/// Inner `Err`: `DtErr::BadTimezone(name)` / `DtErr::UnsupportedTimezone(name)`.
+// CONTRACT
+pub fn lookup_zone(name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
+    lookup_zone_with(TzAbbrevSet::Default, name)
+}
+
 /// Parse a numeric zone `+hh`, `+hhmm`, `+hh:mm`, `+hh:mm:ss`, `-h` (ISO sign) → seconds EAST.
 /// Inner `Err(DtErr::TzDispOverflow)` when |offset| >= `TZDISP_LIMIT`, `BadFormat` when malformed.
 // CONTRACT
@@ -128,9 +135,13 @@ pub fn parse_numeric_offset(s: &str) -> Result<std::result::Result<i32, DtErr>> 
     Ok(numeric_offset(s))
 }
 
-/// Like [`lookup_zone`], but an abbreviation used by the session's zone takes that zone's meaning
-/// first (PostgreSQL 18).
-pub fn lookup_zone_in(setting: &TimeZoneSetting, name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
+/// Like [`lookup_zone_with`], but an abbreviation used by the session's zone takes that zone's
+/// meaning first (PostgreSQL 18).
+pub fn lookup_zone_in_set(
+    setting: &TimeZoneSetting,
+    set: TzAbbrevSet,
+    name: &str,
+) -> Result<std::result::Result<ZoneSpec, DtErr>> {
     if let TimeZoneSetting::Named(zone_name) = setting {
         let alphabetic = name.bytes().all(|c| c.is_ascii_alphabetic());
         if alphabetic && session_zone(zone_name)?.knows_abbrev(name) {
@@ -141,13 +152,23 @@ pub fn lookup_zone_in(setting: &TimeZoneSetting, name: &str) -> Result<std::resu
         && !name.is_empty() && fixed_abbrev(zone_name, *secs_east).eq_ignore_ascii_case(name) {
             return Ok(Ok(ZoneSpec::Fixed { secs_east: *secs_east, abbrev: Some(name.to_ascii_uppercase()) }));
         }
-    lookup_zone(name)
+    lookup_zone_with(set, name)
 }
 
-/// Like [`lookup_zone_in`] for a word with digits or punctuation, which PostgreSQL hands to `pg_tzset`:
+/// Like [`lookup_zone`], but an abbreviation used by the session's zone takes that zone's meaning
+/// first (PostgreSQL 18).
+pub fn lookup_zone_in(setting: &TimeZoneSetting, name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
+    lookup_zone_in_set(setting, TzAbbrevSet::Default, name)
+}
+
+/// Like [`lookup_zone_in_set`] for a word with digits or punctuation, which PostgreSQL hands to `pg_tzset`:
 /// a POSIX TZ string such as `e3` also names a zone.
-pub(crate) fn lookup_tzset_in(setting: &TimeZoneSetting, name: &str) -> Result<std::result::Result<ZoneSpec, DtErr>> {
-    Ok(match lookup_zone_in(setting, name)? {
+pub(crate) fn lookup_tzset_in_set(
+    setting: &TimeZoneSetting,
+    set: TzAbbrevSet,
+    name: &str,
+) -> Result<std::result::Result<ZoneSpec, DtErr>> {
+    Ok(match lookup_zone_in_set(setting, set, name)? {
         Err(_) if Zone::posix(name).is_some() => Ok(ZoneSpec::Region(name.to_string())),
         found => found,
     })
@@ -186,45 +207,66 @@ fn session_zone(name: &str) -> Result<&'static Zone> {
 const MAX_CUSTOM_ZONES: usize = 1024;
 
 /// The zone and, for an abbreviation, the abbreviation a [`ZoneSpec::Region`] word stands for.
-fn region(word: &str) -> Result<(&'static Zone, Option<&str>)> {
+fn region_in(set: TzAbbrevSet, word: &str) -> Result<(&'static Zone, Option<&str>)> {
     if let Some((zone_name, abbrev)) = word.split_once(ABBREV_SEPARATOR) {
         return Ok((session_zone(zone_name)?, Some(abbrev)));
     }
-    if let Some((_, _, _, reference)) = find_abbrev(word)
+    if let Some((_, _, _, reference)) = find_abbrev_in(set, word)
         && !reference.is_empty() {
             return Ok((session_zone(reference)?, Some(word)));
         }
     Ok((session_zone(word)?, None))
 }
 
-/// The zone a region word stands for: the word itself when it names a zone, else the zone whose
-/// history gives the abbreviation its meaning (PG `lookup_timezone`).
-pub fn region_zone_name(word: &str) -> &str {
+/// The zone a region word stands for under `set`: the word itself when it names a zone, else the
+/// zone whose history gives the abbreviation its meaning (PG `lookup_timezone`).
+pub fn region_zone_name_in(set: TzAbbrevSet, word: &str) -> &str {
     if let Some((zone_name, _)) = word.split_once(ABBREV_SEPARATOR) {
         return zone_name;
     }
-    match find_abbrev(word) {
+    match find_abbrev_in(set, word) {
         Some((_, _, _, reference)) if !reference.is_empty() => reference,
         _ => word,
     }
 }
 
-/// Whether a region word names a zone (rather than an abbreviation).
-pub fn region_is_zone(word: &str) -> bool {
-    !word.contains(ABBREV_SEPARATOR) && find_abbrev(word).is_none_or(|(_, _, _, reference)| reference.is_empty())
+/// The zone a region word stands for: the word itself when it names a zone, else the zone whose
+/// history gives the abbreviation its meaning (PG `lookup_timezone`).
+pub fn region_zone_name(word: &str) -> &str {
+    region_zone_name_in(TzAbbrevSet::Default, word)
 }
 
-/// Offset (seconds EAST) of a region word at a UTC instant.
-pub fn region_offset_at_utc(word: &str, utc_ts: i64) -> Result<i32> {
-    let (rules, abbrev) = region(word)?;
+/// Whether a region word names a zone (rather than an abbreviation) under `set`.
+pub fn region_is_zone_in(set: TzAbbrevSet, word: &str) -> bool {
+    !word.contains(ABBREV_SEPARATOR) && find_abbrev_in(set, word).is_none_or(|(_, _, _, reference)| reference.is_empty())
+}
+
+/// Whether a region word names a zone (rather than an abbreviation).
+pub fn region_is_zone(word: &str) -> bool {
+    region_is_zone_in(TzAbbrevSet::Default, word)
+}
+
+/// Offset (seconds EAST) of a region word at a UTC instant under `set`.
+pub fn region_offset_at_utc_in(set: TzAbbrevSet, word: &str, utc_ts: i64) -> Result<i32> {
+    let (rules, abbrev) = region_in(set, word)?;
     let t = unix_seconds(utc_ts);
     Ok(abbrev.and_then(|a| rules.abbrev_at(a, t)).unwrap_or_else(|| rules.at(t)).east)
 }
 
+/// Offset (seconds EAST) of a region word at a UTC instant.
+pub fn region_offset_at_utc(word: &str, utc_ts: i64) -> Result<i32> {
+    region_offset_at_utc_in(TzAbbrevSet::Default, word, utc_ts)
+}
+
+/// Offset (seconds EAST) of a region word for a local wall-clock time under `set`.
+pub fn region_offset_at_local_in(set: TzAbbrevSet, word: &str, local_ts: i64) -> Result<i32> {
+    let (rules, abbrev) = region_in(set, word)?;
+    Ok(zone_abbrev_east_at_local(rules, abbrev, unix_seconds(local_ts)))
+}
+
 /// Offset (seconds EAST) of a region word for a local wall-clock time.
 pub fn region_offset_at_local(word: &str, local_ts: i64) -> Result<i32> {
-    let (rules, abbrev) = region(word)?;
-    Ok(zone_abbrev_east_at_local(rules, abbrev, unix_seconds(local_ts)))
+    region_offset_at_local_in(TzAbbrevSet::Default, word, local_ts)
 }
 
 /// PG `DetermineTimeZoneAbbrevOffset`: the zone's offset (seconds east) for a local time, or, when the
@@ -274,25 +316,43 @@ pub fn session_abbrev(setting: &TimeZoneSetting, word: &str) -> Result<SessionAb
     })
 }
 
-/// Offset (seconds EAST) of a dynamic abbreviation `word` for a LOCAL wall-clock time. With `session`, the
-/// zone is the session zone; otherwise the zone the abbreviation belongs to (PG `DetermineTimeZoneAbbrevOffset`).
-pub fn dyn_abbrev_offset_at_local(setting: &TimeZoneSetting, word: &str, session: bool, local_ts: i64) -> Result<i32> {
+/// Offset (seconds EAST) of a dynamic abbreviation `word` for a LOCAL wall-clock time under `set`.
+/// With `session`, the zone is the session zone; otherwise the zone the abbreviation belongs to
+/// (PG `DetermineTimeZoneAbbrevOffset`).
+pub fn dyn_abbrev_offset_at_local_in(
+    setting: &TimeZoneSetting,
+    set: TzAbbrevSet,
+    word: &str,
+    session: bool,
+    local_ts: i64,
+) -> Result<i32> {
     let local = unix_seconds(local_ts);
     if !session {
-        let (rules, abbrev) = region(word)?;
+        let (rules, abbrev) = region_in(set, word)?;
         return Ok(zone_abbrev_east_at_local(rules, abbrev, local));
     }
     let rules = session_rules(setting)?.ok_or_else(|| PgError::internal("a fixed offset session has no abbreviation history"))?;
     Ok(zone_abbrev_east_at_local(rules, Some(word), local))
 }
 
-/// The offset of a region word that has only ever had one (PG `pg_get_timezone_offset`).
-pub fn region_fixed_offset(word: &str) -> Result<Option<i32>> {
-    let (rules, abbrev) = region(word)?;
+/// Offset (seconds EAST) of a dynamic abbreviation `word` for a LOCAL wall-clock time. With `session`, the
+/// zone is the session zone; otherwise the zone the abbreviation belongs to (PG `DetermineTimeZoneAbbrevOffset`).
+pub fn dyn_abbrev_offset_at_local(setting: &TimeZoneSetting, word: &str, session: bool, local_ts: i64) -> Result<i32> {
+    dyn_abbrev_offset_at_local_in(setting, TzAbbrevSet::Default, word, session, local_ts)
+}
+
+/// The offset of a region word that has only ever had one under `set` (PG `pg_get_timezone_offset`).
+pub fn region_fixed_offset_in(set: TzAbbrevSet, word: &str) -> Result<Option<i32>> {
+    let (rules, abbrev) = region_in(set, word)?;
     Ok(match abbrev {
         Some(_) => None,
         None => rules.fixed_east(),
     })
+}
+
+/// The offset of a region word that has only ever had one (PG `pg_get_timezone_offset`).
+pub fn region_fixed_offset(word: &str) -> Result<Option<i32>> {
+    region_fixed_offset_in(TzAbbrevSet::Default, word)
 }
 
 /// [`region_fixed_offset`] of the session zone.
@@ -368,19 +428,36 @@ pub fn session_abbrevs_at(setting: &TimeZoneSetting, utc_ts: i64) -> Result<Vec<
         .collect())
 }
 
+/// The configured `timezone_abbreviations` set, with `set` overrides applied over `Default` and
+/// the meaning at `utc_ts` of those that follow a zone.
+pub fn abbrevs_for_set_at(set: TzAbbrevSet, utc_ts: i64) -> Result<Vec<ZoneListing>> {
+    let t = unix_seconds(utc_ts);
+    let overrides = set_overrides(set);
+    let resolve = |&(abbrev, secs_east, is_dst, reference): &(&'static str, i32, bool, &'static str)| -> Result<ZoneListing> {
+        if reference.is_empty() {
+            return Ok(ZoneListing { name: "", abbrev: abbrev.to_string(), secs_east, is_dst });
+        }
+        let rules = session_zone(reference)?;
+        Ok(ZoneListing::new("", abbrev, rules.abbrev_at(abbrev, t).unwrap_or_else(|| rules.at(t))))
+    };
+    let mut out = Vec::with_capacity(DEFAULT_ABBREVS.len() + overrides.len());
+    for def in DEFAULT_ABBREVS {
+        let effective = overrides
+            .binary_search_by(|e| fold_cmp(e.0, def.0))
+            .map_or(def, |i| &overrides[i]);
+        out.push(resolve(effective)?);
+    }
+    for ov in overrides {
+        if DEFAULT_ABBREVS.binary_search_by(|e| fold_cmp(e.0, ov.0)).is_err() {
+            out.push(resolve(ov)?);
+        }
+    }
+    Ok(out)
+}
+
 /// The `timezone_abbreviations` set, with the meaning at `utc_ts` of those that follow a zone.
 pub fn default_abbrevs_at(utc_ts: i64) -> Result<Vec<ZoneListing>> {
-    let t = unix_seconds(utc_ts);
-    DEFAULT_ABBREVS
-        .iter()
-        .map(|&(abbrev, secs_east, is_dst, reference)| {
-            if reference.is_empty() {
-                return Ok(ZoneListing { name: "", abbrev: abbrev.to_string(), secs_east, is_dst });
-            }
-            let rules = session_zone(reference)?;
-            Ok(ZoneListing::new("", abbrev, rules.abbrev_at(abbrev, t).unwrap_or_else(|| rules.at(t))))
-        })
-        .collect()
+    abbrevs_for_set_at(TzAbbrevSet::Default, utc_ts)
 }
 
 /// Zone abbreviation printed by non-ISO DateStyles.
@@ -415,14 +492,14 @@ pub fn setting_display(setting: &TimeZoneSetting) -> String {
 #[path = "tz_abbrev.rs"]
 mod abbrev;
 
-pub(crate) use abbrev::abbrev_offset;
+pub(crate) use abbrev::abbrev_offset_with;
 use abbrev::{
-    abbrev_text, etc_gmt_offset, find_abbrev, fixed_setting_checked, interval_setting,
-    is_zero_offset_word, numeric_offset, posix_east_seconds, strtod_hours, tz_invalid,
-    tz_range_error, DEFAULT_ABBREVS,
+    abbrev_text, etc_gmt_offset, find_abbrev_in, fixed_setting_checked, fold_cmp, interval_setting,
+    is_zero_offset_word, numeric_offset, posix_east_seconds, set_overrides, strtod_hours,
+    tz_invalid, tz_range_error, DEFAULT_ABBREVS,
 };
 #[cfg(test)]
-use abbrev::fold_cmp;
+use abbrev::{abbrev_offset, find_abbrev, AUSTRALIA_OVERRIDES, INDIA_OVERRIDES};
 
 #[cfg(test)]
 #[path = "tz_tests.rs"]

@@ -154,7 +154,66 @@ fn numeric_offsets() {
 
 #[test]
 fn tables_are_sorted_and_unique() {
-    assert!(DEFAULT_ABBREVS.windows(2).all(|w| fold_cmp(w[0].0, w[1].0) == Ordering::Less));
+    for table in [DEFAULT_ABBREVS, super::AUSTRALIA_OVERRIDES, super::INDIA_OVERRIDES] {
+        assert!(table.windows(2).all(|w| fold_cmp(w[0].0, w[1].0) == Ordering::Less));
+    }
+}
+
+#[test]
+fn timezone_abbreviation_sets() {
+    use crate::context::TzAbbrevSet;
+
+    assert_eq!(TzAbbrevSet::parse("default"), Some(TzAbbrevSet::Default));
+    assert_eq!(TzAbbrevSet::parse("AUSTRALIA"), Some(TzAbbrevSet::Australia));
+    assert_eq!(TzAbbrevSet::parse("InDiA"), Some(TzAbbrevSet::India));
+    assert_eq!(TzAbbrevSet::parse("Default "), None);
+    assert_eq!(TzAbbrevSet::parse("unknown"), None);
+    assert_eq!(TzAbbrevSet::Default.canonical_name(), "Default");
+    assert_eq!(TzAbbrevSet::Australia.canonical_name(), "Australia");
+    assert_eq!(TzAbbrevSet::India.canonical_name(), "India");
+
+    // Default meanings (PG 18.7 src/timezone/tznames/Default).
+    assert_eq!(super::find_abbrev("est").map(|e| e.1), Some(-18_000));
+    assert_eq!(super::abbrev_offset("cst", None), Some(-21_600));
+    assert_eq!(super::abbrev_offset("ist", None), Some(7_200));
+
+    // Australia overrides (PG 18.7 src/timezone/tznames/Australia).
+    for (word, east) in [
+        ("CST", 34_200),
+        ("EAST", 36_000),
+        ("EST", 36_000),
+        ("SAST", 34_200),
+        ("SAT", 34_200),
+        ("WST", 28_800),
+    ] {
+        assert_eq!(super::abbrev_offset_with(TzAbbrevSet::Australia, word, None), Some(east), "{word}");
+    }
+    assert_eq!(super::abbrev_offset_with(TzAbbrevSet::Australia, "PST", None), Some(-28_800));
+    assert_eq!(
+        super::lookup_zone_with(TzAbbrevSet::Australia, "est").expect("lookup"),
+        Ok(ZoneSpec::Fixed { secs_east: 36_000, abbrev: Some("EST".to_string()) })
+    );
+
+    // India overrides (PG 18.7 src/timezone/tznames/India).
+    assert_eq!(super::abbrev_offset_with(TzAbbrevSet::India, "IST", None), Some(19_800));
+    assert_eq!(super::abbrev_offset_with(TzAbbrevSet::India, "EST", None), Some(-18_000));
+    assert_eq!(
+        super::lookup_zone_with(TzAbbrevSet::India, "ist").expect("lookup"),
+        Ok(ZoneSpec::Fixed { secs_east: 19_800, abbrev: Some("IST".to_string()) })
+    );
+
+    // Listing overrides apply in place and append new entries (SAT in Australia).
+    let au = super::abbrevs_for_set_at(TzAbbrevSet::Australia, 0).expect("australia listing");
+    let find = |list: &[super::ZoneListing], name: &str| list.iter().find(|z| z.abbrev == name);
+    assert_eq!(find(&au, "EST").map(|z| z.secs_east), Some(36_000));
+    assert_eq!(find(&au, "CST").map(|z| z.secs_east), Some(34_200));
+    assert_eq!(find(&au, "EAST").map(|z| z.secs_east), Some(36_000));
+    assert_eq!(find(&au, "WST").map(|z| z.secs_east), Some(28_800));
+    assert_eq!(find(&au, "SAT").map(|z| z.secs_east), Some(34_200));
+
+    let india = super::abbrevs_for_set_at(TzAbbrevSet::India, 0).expect("india listing");
+    assert_eq!(find(&india, "IST").map(|z| z.secs_east), Some(19_800));
+    assert_eq!(find(&india, "EST").map(|z| z.secs_east), Some(-18_000));
 }
 
 #[cfg(test)]

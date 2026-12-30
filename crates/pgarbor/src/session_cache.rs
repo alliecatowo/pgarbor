@@ -139,6 +139,7 @@ impl TrackedGucState {
                     | "composite_type_mismatch"
                     | "array_nulls"
                     | "quote_all_identifiers"
+                    | "timezone_abbreviations"
                     | "plan_cache_mode"
                     | "debug_discard_caches"
                     | "search_path"

@@ -28,9 +28,10 @@ use pgarbor_common::{PgError, Result, Severity, SqlState};
 use pgarbor_core::{IsolationLevel, TxnKind, TxnOptions, WaitLimits};
 use pgarbor_plan::context::ConstraintExclusion;
 use pgarbor_plan::PlanOptions;
-use pgarbor_types::context::{ByteaOutput, DateOrder, DateStyle, IntervalStyle, TimeZoneSetting};
+use pgarbor_types::context::{
+    ByteaOutput, CompositeMismatch, DateOrder, DateStyle, IntervalStyle, TimeZoneSetting, TzAbbrevSet,
+};
 use pgarbor_types::datetime::tz::parse_timezone_setting;
-use pgarbor_types::context::CompositeMismatch;
 use pgarbor_types::IoConfig;
 
 use crate::guc::GucTable;
@@ -44,6 +45,7 @@ pub fn io_config(g: &GucTable) -> Result<IoConfig> {
     let extra_float_digits = int_to_i32("extra_float_digits", int_setting(g, "extra_float_digits")?)?;
     let bytea_output = parse_bytea_output(&g.show("bytea_output")?)?;
     let time_zone = time_zone_setting(&g.show("TimeZone")?);
+    let timezone_abbreviations = parse_tz_abbrev_set(&g.show("timezone_abbreviations")?)?;
     let xml_option_document = g.show("xmloption")?.eq_ignore_ascii_case("document");
     let xml_binary_hex = g.show("xmlbinary")?.eq_ignore_ascii_case("hex");
     Ok(IoConfig {
@@ -64,6 +66,7 @@ pub fn io_config(g: &GucTable) -> Result<IoConfig> {
         },
         array_nulls: bool_setting(g, "array_nulls")?,
         quote_all_identifiers: bool_setting(g, "quote_all_identifiers")?,
+        timezone_abbreviations,
     })
 }
 
@@ -401,6 +404,11 @@ fn time_zone_setting(text: &str) -> TimeZoneSetting {
     parse_timezone_setting(text).unwrap_or(TimeZoneSetting::Utc)
 }
 
+/// `timezone_abbreviations` SHOW form (`Default`, `Australia`, `India`).
+fn parse_tz_abbrev_set(text: &str) -> Result<TzAbbrevSet> {
+    TzAbbrevSet::parse(text).ok_or_else(|| stored_error("timezone_abbreviations", text))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -458,6 +466,23 @@ mod tests {
         let cfg = io_config(&g).unwrap();
         assert!(!cfg.array_nulls);
         assert!(cfg.quote_all_identifiers);
+    }
+
+    #[test]
+    fn timezone_abbreviations_wires_into_io_config() {
+        let g = GucTable::new(true);
+        assert_eq!(io_config(&g).unwrap().timezone_abbreviations, TzAbbrevSet::Default);
+        g.set("timezone_abbreviations", &["india".to_string()], crate::guc::GucScope::Session).unwrap();
+        assert_eq!(g.show("timezone_abbreviations").unwrap(), "India");
+        assert_eq!(io_config(&g).unwrap().timezone_abbreviations, TzAbbrevSet::India);
+        g.set("timezone_abbreviations", &["australia".to_string()], crate::guc::GucScope::Session).unwrap();
+        assert_eq!(g.show("timezone_abbreviations").unwrap(), "Australia");
+        assert_eq!(io_config(&g).unwrap().timezone_abbreviations, TzAbbrevSet::Australia);
+        let err = g
+            .set("timezone_abbreviations", &["Mars".to_string()], crate::guc::GucScope::Session)
+            .unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+        assert_eq!(err.message, "invalid value for parameter \"timezone_abbreviations\": \"Mars\"");
     }
 
     #[test]
