@@ -205,7 +205,10 @@ fn bind_table_copy(b: &mut Binder, stmt: &CopyStmt, name: &ObjectName, columns: 
         }
         CopyRelation::Relation(rel) => rel,
     };
-    let table = if is_from && matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable) {
+    let instead_of_view = is_from
+        && rel.kind == RelKind::View
+        && super::rule_rewrite::has_instead_of_trigger(b, rel.oid, DmlKind::Copy);
+    let table = if is_from && (matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable) || instead_of_view) {
         // Only FROM reaches the DML target path; its own name notices replace ours.
         target_table::open_target_table(b, name, None, DmlKind::Copy, true).map_err(without_position)?.0
     } else {
@@ -230,8 +233,7 @@ fn bind_table_copy(b: &mut Binder, stmt: &CopyStmt, name: &ObjectName, columns: 
     let resolved = resolve_options(&stmt.options, is_from)?;
     // Under RLS a query is copied, which takes a partitioned table too.
     if !rls {
-        let instead = is_from && rel.kind == RelKind::View && super::rule_rewrite::has_instead_of_trigger(b, rel.oid, DmlKind::Copy);
-        check_copy_relation_kind(rel, is_from, instead)?;
+        check_copy_relation_kind(rel, is_from, instead_of_view)?;
     }
     let names: Vec<String> = columns.iter().map(|id| b.ident(id)).collect();
     let specs: Vec<ColSpec<'_>> = table
