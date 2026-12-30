@@ -84,3 +84,7 @@ fn wave81_integer_unsigned_abs_and_abs_diff_smoke() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "session_utility_wave82_tests.rs"]
+mod session_utility_wave82_tests;

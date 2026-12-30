@@ -12,19 +12,17 @@
   "large_fn_loc_limit": 250,
   "new_file_loc_limit": 800,
   "ratchets": {
-    "allow_attrs": 116,
+    "allow_attrs": 85,
     "allow_attrs_by_lint": {
       "clippy::approx_constant": 1,
       "clippy::eq_op": 1,
       "clippy::large_enum_variant": 7,
       "clippy::module_inception": 1,
       "clippy::should_implement_trait": 1,
-      "clippy::too_many_arguments": 89,
+      "clippy::too_many_arguments": 69,
       "dead_code": 2,
       "non_camel_case_types": 2,
-      "non_upper_case_globals": 1,
-      "unreachable_code": 7,
-      "unused_mut": 4
+      "non_upper_case_globals": 1
     },
     "contrib_controls_overlap": 0,
     "large_files": {
