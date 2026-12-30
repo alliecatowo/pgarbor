@@ -210,7 +210,7 @@ fn bind_table_copy(b: &mut Binder, stmt: &CopyStmt, name: &ObjectName, columns: 
         target_table::open_target_table(b, name, None, DmlKind::Copy, true).map_err(without_position)?.0
     } else {
         b.notices.append(&mut notices);
-        target_table::build_target_table(b, rel, false)?
+        target_table::build_target_table(b, rel, is_from)?
     };
     // `DoCopy` transforms WHERE before it looks at the options or the kind of the relation.
     let where_ = match &stmt.where_ {
@@ -286,9 +286,6 @@ fn bind_where(b: &mut Binder, e: &Expr, table: &TargetTable) -> Result<BoundExpr
             "generated columns are not supported in COPY FROM WHERE conditions",
         )
         .with_detail(format!("Column \"{}\" is a generated column.", c.name)));
-    }
-    if used.iter().any(|a| *a < 0 && *a != super::scope::TABLEOID_ATTNUM) {
-        return Err(PgError::unimplemented("SQL-42", "system columns in COPY FROM WHERE conditions"));
     }
     Ok(bound)
 }
@@ -493,3 +490,125 @@ use options::{not_supported, resolve_options};
 #[cfg(test)]
 #[path = "copy_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod copy_from_tests {
+    use super::*;
+    use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec, ViewSpec};
+    use pgarbor_catalog::ddl::trigger::TriggerSpec;
+    use pgarbor_catalog::model::{Persistence, StoredExpr, Trigger, TriggerEnabled, TriggerEvent, TriggerTiming};
+    use pgarbor_catalog::testing;
+    use pgarbor_types::context::IoConfig;
+    use pgarbor_types::TypeId;
+
+    fn stored(sql: &str) -> StoredExpr {
+        StoredExpr {
+            sql: sql.into(), depends_on: Vec::new(), generated_aliases: Vec::new(),
+            bound: None, casts: Vec::new(), xml_names: Vec::new(), shapes: Vec::new(), null_const: false,
+        }
+    }
+
+    #[test]
+    fn copy_where_binds_system_cols_and_view_binds_defaults() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (_, env) = testing::run(&mut kv, &env, |txn| {
+            let cols = vec![ColumnSpec::new("a", TypeId::INT4), ColumnSpec::new("b", TypeId::INT4)];
+            txn.create_table(&CreateTableSpec {
+                namespace: pgarbor_catalog::builtin::PUBLIC_NAMESPACE, name: "t".into(), owner: 10,
+                kind: RelKind::Table, persistence: Persistence::Permanent, columns: cols.clone(),
+                constraints: Vec::new(), options: Vec::new(), if_not_exists: false,
+                inherits: Vec::new(), extra: Default::default(),
+            })?;
+            let view = txn.create_view(&ViewSpec {
+                namespace: pgarbor_catalog::builtin::PUBLIC_NAMESPACE, name: "v".into(), owner: 10,
+                columns: cols, query: stored("SELECT a, b FROM public.t"), or_replace: false,
+                materialized: false, access_method: None, tablespace: None, populated: true,
+                options: Vec::new(), check_option: None, if_not_exists: false,
+            })?.expect("view oid");
+            txn.set_column_default(view, "b", Some(stored("42")))?;
+            txn.create_trigger(&TriggerSpec {
+                trigger: Trigger {
+                    oid: 0, relation: view, function: 0, name: "tr_ins".into(),
+                    events: vec![TriggerEvent::Insert], timing: TriggerTiming::InsteadOf, row: true,
+                    columns: Vec::new(), args: Vec::new(), when: None, old_table: None, new_table: None,
+                    constraint: 0, constraint_relation: 0, deferrable: false, initially_deferred: false,
+                    enabled: TriggerEnabled::Origin, parent: 0,
+                },
+                columns: Vec::new(), constraint_trigger: false, or_replace: false,
+            })?;
+            Ok(())
+        })?;
+        let ctx = crate::binder::BindContext {
+            env: &env, session: crate::binder::BindSession { database: "postgres".into() },
+            io_config: IoConfig::default(), statement_timestamp: 0,
+            declared_params: Vec::new(), transform_null_equals: false,
+        };
+        for sql in [
+            "COPY t FROM STDIN WHERE ctid = '(4294967295,0)'",
+            "COPY t FROM STDIN WHERE xmin = 1",
+        ] {
+            let bound = crate::bind(&crate::parse_one(sql)?, &ctx)?;
+            assert!(matches!(bound.statement, BoundStatement::Copy(_)), "{sql}");
+        }
+        let bound = crate::bind(&crate::parse_one("COPY v(a) FROM STDIN")?, &ctx)?;
+        let BoundStatement::Copy(cp) = bound.statement else { panic!("expected Copy") };
+        let CopyTarget::Table { table, .. } = cp.target else { panic!("expected Table target") };
+        assert!(table.columns.iter().find(|c| c.name == "b").expect("col b").default.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn open_target_table_allows_copy_to_instead_of_view_only() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (_, env) = testing::run(&mut kv, &env, |txn| {
+            let cols = vec![ColumnSpec::new("a", TypeId::INT4)];
+            txn.create_table(&CreateTableSpec {
+                namespace: pgarbor_catalog::builtin::PUBLIC_NAMESPACE, name: "tb".into(), owner: 10,
+                kind: RelKind::Table, persistence: Persistence::Permanent, columns: cols.clone(),
+                constraints: Vec::new(), options: Vec::new(), if_not_exists: false,
+                inherits: Vec::new(), extra: Default::default(),
+            })?;
+            let mk = |n: &str| ViewSpec {
+                namespace: pgarbor_catalog::builtin::PUBLIC_NAMESPACE, name: n.into(), owner: 10,
+                columns: cols.clone(), query: stored("SELECT a FROM public.tb"), or_replace: false,
+                materialized: false, access_method: None, tablespace: None, populated: true,
+                options: Vec::new(), check_option: None, if_not_exists: false,
+            };
+            txn.create_view(&mk("v_plain"))?;
+            let vt = txn.create_view(&mk("v_trig"))?.expect("v_trig");
+            txn.set_column_default(vt, "a", Some(stored("7")))?;
+            txn.create_trigger(&TriggerSpec {
+                trigger: Trigger {
+                    oid: 0, relation: vt, function: 0, name: "tr_i".into(),
+                    events: vec![TriggerEvent::Insert], timing: TriggerTiming::InsteadOf, row: true,
+                    columns: Vec::new(), args: Vec::new(), when: None, old_table: None, new_table: None,
+                    constraint: 0, constraint_relation: 0, deferrable: false, initially_deferred: false,
+                    enabled: TriggerEnabled::Origin, parent: 0,
+                },
+                columns: Vec::new(), constraint_trigger: false, or_replace: false,
+            })?;
+            Ok(())
+        })?;
+        let ctx = crate::binder::BindContext {
+            env: &env, session: crate::binder::BindSession { database: "postgres".into() },
+            io_config: IoConfig::default(), statement_timestamp: 0,
+            declared_params: Vec::new(), transform_null_equals: false,
+        };
+        let open = |name: &str| {
+            let parsed = crate::parse_one(&format!("COPY {name} FROM STDIN"))?;
+            let crate::parser::Parsed::Extra(crate::extra_stmt::ExtraStatement::Copy(c)) = parsed.parsed else {
+                panic!("expected Copy");
+            };
+            let CopySourceAst::Table { name, .. } = c.source else { panic!("expected Table") };
+            let mut b = Binder::new(&ctx, &parsed.source);
+            b.scopes.push(crate::binder::scope::QueryScope::new(crate::binder::scope::ScopeKind::TableExpr));
+            target_table::open_target_table(&mut b, &name, None, DmlKind::Copy, true)
+        };
+        let (tt, _) = open("v_trig")?;
+        assert!(tt.columns[0].default.is_some());
+        let err = open("v_plain").expect_err("plain view must fail");
+        assert_eq!(err.sqlstate, SqlState::WRONG_OBJECT_TYPE);
+        assert_eq!(err.message, "cannot copy to view \"v_plain\"");
+        Ok(())
+    }
+}

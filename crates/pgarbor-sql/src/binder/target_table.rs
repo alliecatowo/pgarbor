@@ -151,22 +151,17 @@ pub fn open_target_table(
                         && t.timing == pgarbor_catalog::model::TriggerTiming::InsteadOf
                         && t.events.contains(&pgarbor_catalog::model::TriggerEvent::Insert)
                 });
-                if has_instead_of {
-                    return Err(with_position(
-                        PgError::unimplemented("SQL-25", "COPY into a view with an INSTEAD OF INSERT trigger"),
-                        pos,
-                    ));
+                if !has_instead_of {
+                    return Err(
+                        PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot copy to view \"{}\"", rel.name))
+                            .with_hint("To enable copying to a view, provide an INSTEAD OF INSERT trigger."),
+                    );
                 }
-                return Err(
-                    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot copy to view \"{}\"", rel.name))
-                        .with_hint("To enable copying to a view, provide an INSTEAD OF INSERT trigger."),
-                );
-            }
             // A view with an unconditional INSTEAD rule is a plain target: `rule_rewrite` replaces the
             // statement.
             // Auto-updatable views (amendment pgarbor-sql-rewrite-rls-merge): the statement binds against the base
             // table; `view_dml::rewrite_*` finishes the rewrite after the statement is bound.
-            if !super::rule_rewrite::takes_view_as_written(b, rel, kind) {
+            } else if !super::rule_rewrite::takes_view_as_written(b, rel, kind) {
                 // PG refuses a MERGE into a relation with rules before any view-updatability check.
                 if b.merge_kinds.is_some() {
                     super::rule_rewrite::reject_merge(b, rel.oid)?;

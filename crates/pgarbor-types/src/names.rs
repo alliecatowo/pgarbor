@@ -67,10 +67,10 @@ pub struct TypeName {
 }
 
 /// The non-integer type modifier kinds PG's `typenameTypeMod` tells apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeferredTypmod {
     /// A bare or quoted identifier: PG hands its text to the type's typmodin.
-    Identifier,
+    Identifier(String),
     /// Any other expression: PG refuses it (42601).
     Expression,
 }
@@ -202,22 +202,6 @@ pub fn resolve_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
     Ok(ty)
 }
 
-/// PG `typenameTypeMod` for a modifier that is not an integer: a type without typmodin refuses any
-/// modifier (42601); otherwise an expression is refused (42601) and an identifier would reach the
-/// typmodin, which this engine does not run for identifiers yet.
-fn deferred_typmod_error(oid: Oid, kind: DeferredTypmod, tn: &TypeName) -> PgError {
-    if !has_typmodin(oid) {
-        return syntax_err(format!("type modifier is not allowed for type \"{}\"", written_name(tn)));
-    }
-    match kind {
-        DeferredTypmod::Expression => syntax_err("type modifiers must be simple constants or identifiers"),
-        DeferredTypmod::Identifier => PgError::unimplemented(
-            "TYPE-TYPMOD-IDENT",
-            "type modifiers that are identifiers are not supported yet",
-        ),
-    }
-}
-
 /// 42704 for using a shell type.
 pub fn only_a_shell(name: &str) -> PgError {
     PgError::new(SqlState::UNDEFINED_OBJECT, format!("type \"{name}\" is only a shell"))
@@ -278,17 +262,17 @@ pub fn lookup_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
         .type_info(oid)
         .map(|t| t.input)
         .filter(|i| crate::contrib::vector::is_vector_input(i));
-    if let Some(kind) = tn.deferred_typmod {
-        if vector_input.is_some() {
-            return Err(match kind {
-                DeferredTypmod::Expression => syntax_err("type modifiers must be simple constants or identifiers"),
-                DeferredTypmod::Identifier => PgError::unimplemented(
-                    "TYPE-TYPMOD-IDENT",
-                    "type modifiers that are identifiers are not supported yet",
-                ),
-            });
+    if let Some(kind) = tn.deferred_typmod.as_ref() {
+        if !has_typmodin(oid) && vector_input.is_none() {
+            return Err(syntax_err(format!("type modifier is not allowed for type \"{}\"", written_name(tn))));
         }
-        return Err(deferred_typmod_error(oid, kind, tn));
+        return Err(match kind {
+            DeferredTypmod::Expression => syntax_err("type modifiers must be simple constants or identifiers"),
+            DeferredTypmod::Identifier(ident) => PgError::new(
+                SqlState::INVALID_TEXT_REPRESENTATION,
+                format!("invalid input syntax for type integer: \"{ident}\""),
+            ),
+        });
     }
     let typmod_v = if oid == oids::INTERVAL {
         interval_typmod(tn.interval_range, mods)?
@@ -525,8 +509,11 @@ impl Parser {
             match &self.toks[start..self.pos] {
                 [] => return Err(self.err_here()),
                 [Tok::Int(i)] => v.push(*i),
-                [Tok::Word(_)] | [Tok::Quoted(_)] => {
-                    deferred.get_or_insert(DeferredTypmod::Identifier);
+                [Tok::Word(w)] => {
+                    deferred.get_or_insert(DeferredTypmod::Identifier(w.to_ascii_lowercase()));
+                }
+                [Tok::Quoted(q)] => {
+                    deferred.get_or_insert(DeferredTypmod::Identifier(q.clone()));
                 }
                 _ => {
                     deferred = Some(DeferredTypmod::Expression);
@@ -583,7 +570,7 @@ const RESERVED_KEYWORDS: &[&str] = &[
 /// Keyword type names whose PG grammar takes only integer type modifiers (`Iconst`) or none at all:
 /// their modifiers are read as integers, while every other name takes expression modifiers.
 const INT_TYPMOD_ONLY_NAMES: &[&str] = &[
-    "char", "character", "character varying", "varchar", "nchar", "national character", "bit", "bit varying",
+    "char", "character", "character varying", "varchar", "nchar", "national character", "bit varying",
     "float", "time", "timestamp", "interval", "int", "integer", "smallint", "bigint", "real", "double precision",
     "boolean",
 ];
@@ -1053,14 +1040,27 @@ mod tests {
         assert_eq!(err.message, "type \"nosuchtype\" does not exist");
         // a generic name's identifier modifier is read, and the unknown type is reported first
         let mut foo = tn("foo", &[]);
-        foo.deferred_typmod = Some(DeferredTypmod::Identifier);
+        foo.deferred_typmod = Some(DeferredTypmod::Identifier("a".into()));
         assert_eq!(resolve_type_name(e, &foo).unwrap_err().message, "type \"foo\" does not exist");
         let mut int4 = tn("int4", &[]);
-        int4.deferred_typmod = Some(DeferredTypmod::Identifier);
+        int4.deferred_typmod = Some(DeferredTypmod::Identifier("a".into()));
         let err = resolve_type_name(e, &int4).unwrap_err();
         assert_eq!(err.sqlstate.code(), "42601");
         assert_eq!(err.message, "type modifier is not allowed for type \"int4\"");
-        assert_eq!(parse_type_string(e, "foo(A)").unwrap_err().message, "type \"foo\" does not exist");
+        for (spec, code, msg) in [
+            ("bpchar(foo)", "22P02", "invalid input syntax for type integer: \"foo\""),
+            ("numeric(10, foo)", "22P02", "invalid input syntax for type integer: \"foo\""),
+            ("bit(foo)", "22P02", "invalid input syntax for type integer: \"foo\""),
+            ("timetz(foo)", "22P02", "invalid input syntax for type integer: \"foo\""),
+            ("timestamptz(foo)", "22P02", "invalid input syntax for type integer: \"foo\""),
+            ("pg_catalog.varchar(foo)", "22P02", "invalid input syntax for type integer: \"foo\""),
+            ("bpchar(\"Foo\")", "22P02", "invalid input syntax for type integer: \"Foo\""),
+            ("int4(foo)", "42601", "type modifier is not allowed for type \"int4\""),
+            ("foo(A)", "42704", "type \"foo\" does not exist"),
+        ] {
+            let err = parse_type_string(e, spec).unwrap_err();
+            assert_eq!((err.sqlstate.code(), err.message.as_str()), (code, msg), "{spec}");
+        }
         let err = resolve_type_name(e, &tn("text", &[5])).unwrap_err();
         assert_eq!(err.sqlstate.code(), "42601");
         assert_eq!(err.message, "type modifier is not allowed for type \"text\"");

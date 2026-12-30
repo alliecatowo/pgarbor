@@ -423,7 +423,7 @@ impl<'a> CatalogTxn<'a> {
             .data()
             .memberships
             .values()
-            .filter(|m| roles.contains(&m.grantor))
+            .filter(|m| m.oid >= pgarbor_common::FIRST_NORMAL_OID && roles.contains(&m.grantor))
             .map(|m| m.oid)
             .collect();
         for oid in memberships {

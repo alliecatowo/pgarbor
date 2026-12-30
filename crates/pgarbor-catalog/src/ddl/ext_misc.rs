@@ -705,24 +705,33 @@ impl<'a> CatalogTxn<'a> {
     /// must still be in the extension's schema.
     pub fn alter_extension_schema(&mut self, name: &str, schema: &str, rewriter: &dyn ExprRewriter) -> Result<()> {
         let env = self.env()?;
-        let found = env.extension_oid(name).and_then(|oid| env.snapshot().user_extension(oid).cloned());
-        // Errors and the built-in plpgsql are the general path's.
-        let Some(mut extension) = found else { return self.check_extension_schema(name, schema) };
+        let Some(oid) = env.extension_oid(name) else {
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
+        };
         // PG `LookupCreationNamespace` checks CREATE on the destination before ownership, and even
         // when no member has to move or the extension already is there.
         let target = env.namespace_oid(schema)?;
         self.require_schema_create(target)?;
-        if self.require_owner(&ObjectAddress::new(ObjClass::Extension, extension.oid)).is_err() {
+        if self.require_owner(&ObjectAddress::new(ObjClass::Extension, oid)).is_err() {
             return Err(errors::must_be_owner("extension", name));
         }
-        let source = extension.namespace;
+        let (source, relocatable, maybe_user_ext) = match env.snapshot().user_extension(oid).cloned() {
+            Some(e) => (e.namespace, e.relocatable, Some(e)),
+            None => match env.snapshot().builtin_extensions().find(|e| e.oid == oid) {
+                Some(e) => (e.namespace, e.relocatable, None),
+                None => return Err(errors::cache_lookup_failed("extension", oid)),
+            },
+        };
         if target == source {
             return Ok(());
         }
         let refused = || PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("extension \"{name}\" does not support SET SCHEMA"));
-        if !extension.relocatable {
+        if !relocatable {
             return Err(refused());
         }
+        let Some(mut extension) = maybe_user_ext else {
+            return Err(refused());
+        };
         if extension.members.contains(&ObjectAddress::new(ObjClass::Namespace, target)) {
             return Err(PgError::new(
                 SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -918,35 +927,6 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         self.put_ext(ExtObject::Extension(ext))
-    }
-
-    /// The checks of ALTER EXTENSION name SET SCHEMA for an extension without members to move.
-    pub fn check_extension_schema(&mut self, name: &str, schema: &str) -> Result<()> {
-        let env = self.env()?;
-        let Some(oid) = env.extension_oid(name) else {
-            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
-        };
-        let addr = ObjectAddress::new(ObjClass::Extension, oid);
-        if self.require_owner(&addr).is_err() {
-            return Err(errors::must_be_owner("extension", name));
-        }
-        let (namespace, relocatable) = match env.snapshot().user_extension(oid) {
-            Some(e) => (e.namespace, e.relocatable),
-            None => match env.snapshot().builtin_extensions().find(|e| e.oid == oid) {
-                Some(e) => (e.namespace, e.relocatable),
-                None => return Err(errors::cache_lookup_failed("extension", oid)),
-            },
-        };
-        if env.namespace_oid(schema)? == namespace {
-            return Ok(());
-        }
-        if !relocatable {
-            return Err(PgError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                format!("extension \"{name}\" does not support SET SCHEMA"),
-            ));
-        }
-        Err(PgError::unimplemented("CAT-EXT-07", "ALTER EXTENSION SET SCHEMA without an expression rewriter"))
     }
 }
 

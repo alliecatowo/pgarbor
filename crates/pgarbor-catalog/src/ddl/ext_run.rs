@@ -114,7 +114,7 @@ impl<'a> CatalogTxn<'a> {
             // The SQL statements of an extension's script need the executor (`ddl_ext::create_extension`).
             CreateExtension { .. } => Err(PgError::internal("CREATE EXTENSION reached the catalog without the executor")),
             AlterExtensionUpdate { .. } => Err(PgError::internal("ALTER EXTENSION UPDATE reached the catalog without the executor")),
-            AlterExtensionSchema { name, schema } => self.check_extension_schema(name, schema),
+            AlterExtensionSchema { .. } => Err(PgError::internal("ALTER EXTENSION SET SCHEMA reached the catalog without the executor")),
             AlterExtensionMember { name, add, object } => self.alter_extension_member(name, *add, object),
             DependsOnExtension { object, no, extension, .. } => self.alter_depends_on_extension(object, *no, extension),
             DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
