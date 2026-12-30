@@ -83,3 +83,79 @@ use sqlparser::ast::{Expr, UnaryOperator, Value, ValueWithSpan};
             assert_eq!(out.notices[0].message, "INTERVAL(40000) precision reduced to maximum allowed, 6", "{sql}");
         }
     }
+
+    #[test]
+    fn alter_schema_rejects_non_pg_operations_with_42601() {
+        use crate::binder::context::{BindContext, BindSession, Binder};
+        use crate::source::SourceMap;
+        use pgarbor_types::context::IoConfig;
+        use sqlparser::ast::{AlterSchema, AlterSchemaOperation, Ident, ObjectName, ObjectNamePart, Statement, Value, ValueWithSpan};
+
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let src = SourceMap::new("");
+        let schema_name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new("public"))]);
+        let new_name = ObjectName(vec![ObjectNamePart::Identifier(Ident::new("renamed"))]);
+
+        let cases = [
+            (
+                "SET DEFAULT COLLATE",
+                vec![AlterSchemaOperation::SetDefaultCollate {
+                    collate: Expr::Value(ValueWithSpan::from(Value::SingleQuotedString("C".to_string()))),
+                }],
+                "syntax error at or near \"SET\"",
+            ),
+            (
+                "ADD REPLICA",
+                vec![AlterSchemaOperation::AddReplica { replica: Ident::new("r1"), options: None }],
+                "syntax error at or near \"ADD\"",
+            ),
+            (
+                "DROP REPLICA",
+                vec![AlterSchemaOperation::DropReplica { replica: Ident::new("r1") }],
+                "syntax error at or near \"DROP\"",
+            ),
+            (
+                "SET OPTIONS",
+                vec![AlterSchemaOperation::SetOptionsParens { options: Vec::new() }],
+                "syntax error at or near \"SET\"",
+            ),
+            (
+                "multi-action",
+                vec![
+                    AlterSchemaOperation::Rename { name: new_name.clone() },
+                    AlterSchemaOperation::Rename { name: new_name },
+                ],
+                "syntax error at or near \"RENAME\"",
+            ),
+        ];
+
+        for (label, operations, want_msg) in cases {
+            let stmt = Statement::AlterSchema(AlterSchema {
+                name: schema_name.clone(),
+                if_exists: false,
+                operations,
+            });
+            let mut binder = Binder::new(&ctx, &src);
+            let err = super::bind_alter_schema(&mut binder, &stmt).expect_err(label);
+            assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR, "{label}: {err:?}");
+            assert_eq!(err.message, want_msg, "{label}: {err:?}");
+        }
+
+        for sql in [
+            "ALTER SCHEMA public SET DEFAULT COLLATE 'C'",
+            "ALTER SCHEMA public ADD REPLICA r1",
+            "ALTER SCHEMA public DROP REPLICA r1",
+            "ALTER SCHEMA public SET OPTIONS (a = 1)",
+        ] {
+            let err = crate::parse_one(sql).expect_err(sql);
+            assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR, "{sql}: {err:?}");
+        }
+    }

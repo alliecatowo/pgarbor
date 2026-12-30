@@ -7,15 +7,14 @@ use std::borrow::Cow;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::TypeId;
 use sqlparser::ast::{With,
-    BinaryOperator, Cte, Distinct, Expr, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor,
+    BinaryOperator, Cte, Distinct, Expr, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, Statement,
+    TableAlias, TableFactor,
 };
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
 
 use super::context::{Binder, ExprCtx};
 use super::{coerce, expr, order};
 use crate::ir::{BoundExpr, CycleClause, ExprKind, QueryBody, RangeEntry, RangeKind, SearchClause, SearchCycle};
-use crate::parser::{unescape_marker_field, CTE_SEARCH_CYCLE_MARKER, QUANTIFIED_OPERATOR_MARKER};
+use crate::parser::{unescape_marker_field, Parsed, CTE_SEARCH_CYCLE_MARKER, QUANTIFIED_OPERATOR_MARKER};
 
 /// Internal field name PG `rewriteSearchCycle.c` assigns to the depth counter of `SEARCH BREADTH FIRST`.
 pub(super) const DEPTH_FIELD_NAME: &str = "*DEPTH*";
@@ -221,9 +220,13 @@ fn quote(name: &str) -> String {
 }
 
 fn parse_query(sql: &str) -> Result<Query> {
-    let dialect = PostgreSqlDialect {};
-    let parsed = Parser::new(&dialect).try_with_sql(sql).and_then(|mut p| p.parse_query());
-    parsed.map(|q| *q).map_err(|_| PgError::unimplemented("SQL-01", "this form of SEARCH or CYCLE"))
+    match crate::parser::parse_one(sql)?.parsed {
+        Parsed::Ast(stmt) => match *stmt {
+            Statement::Query(q) => Ok(*q),
+            _ => Err(malformed()),
+        },
+        Parsed::Extra(_) => Err(malformed()),
+    }
 }
 
 fn select_of(query: &mut Query) -> Result<&mut Select> {

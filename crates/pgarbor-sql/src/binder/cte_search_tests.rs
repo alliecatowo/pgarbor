@@ -121,3 +121,15 @@ fn join_alias_collision_with_search_column_is_ambiguous() -> Result<()> {
     assert!(err.message.contains("ambiguous"), "{sql}: {err:?}");
     Ok(())
 }
+
+#[test]
+fn cycle_escape_string_marks_bind_and_bad_mark_returns_42601() -> Result<()> {
+    let env = setup_env()?;
+    let ok = "WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t WHERE x < 2) CYCLE x SET is_cycle TO E'y' DEFAULT E'n' USING path SELECT * FROM t";
+    assert_eq!(bind_cols(&env, ok)?, vec!["x", "is_cycle", "path"]);
+
+    let bad = "WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t WHERE x < 2) CYCLE x SET is_cycle TO 'y' + USING path SELECT * FROM t";
+    let err = bind_cols(&env, bad).expect_err(bad);
+    assert_eq!(err.sqlstate.code(), "42601", "{bad}: {err:?}");
+    Ok(())
+}
