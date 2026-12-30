@@ -53,7 +53,7 @@ pub(crate) fn call(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum]) -> Res
         .se
         .guc
         .get("check_function_bodies")
-        .is_none_or(|v| !matches!(v.as_str(), "off" | "false" | "0" | "no"));
+        .is_none_or(|v| !matches!(v.to_ascii_lowercase().as_str(), "off" | "false" | "0" | "no" | "f" | "n" | "of"));
 
     let Some(f) = user.as_ref() else {
         return Ok(Datum::Null);
@@ -98,22 +98,26 @@ fn validate_c(f: &Function) -> Result<Datum> {
 }
 
 /// `fmgr_sql_validator`: pseudotype checks run unconditionally; body checks only when `bodies_on`.
+/// Runs under the caller's GUCs (PG 18.7 `ProcedureCreate` applies `proconfig`, not the validator).
 fn validate_sql(cx: &mut ExecContext, f: &Function, bodies_on: bool) -> Result<Datum> {
-    let run = |cx: &mut ExecContext| {
-        let env = cx.se.env.clone().with_check_function_bodies(bodies_on);
-        let ctx = crate::spi::bind_context(cx, &env, &[], crate::spi::transform_null_equals(cx));
-        pgarbor_sql::binder::routine::validate_stored_sql_function(&ctx, f, bodies_on)
-    };
-    if bodies_on {
-        crate::plfunc::with_proconfig(cx, f, run)?;
-    } else {
-        run(cx)?;
+    let lex = crate::spi::lexing(cx);
+    let env = cx
+        .se
+        .env
+        .clone()
+        .with_check_function_bodies(bodies_on)
+        .with_standard_strings(lex.standard_conforming_strings)
+        .with_escape_string_warning(lex.escape_string_warning);
+    let ctx = crate::spi::bind_context(cx, &env, &[], crate::spi::transform_null_equals(cx));
+    for notice in pgarbor_sql::binder::routine::validate_stored_sql_function(&ctx, f, bodies_on)? {
+        cx.se.notice(notice);
     }
     Ok(Datum::Null)
 }
 
 /// `plpgsql_validator`: shell/pseudotype checks run unconditionally; body compilation and trigger
 /// declared-arg checks run when `bodies_on` (matching PG 18.7 `pl_handler.c`).
+/// Runs under the caller's GUCs (PG 18.7 `ProcedureCreate` applies `proconfig`, not the validator).
 fn validate_plpgsql(cx: &mut ExecContext, f: &Function, bodies_on: bool) -> Result<Datum> {
     let is_pseudo = |oid: Oid| -> bool {
         cx.se.env.type_info(oid).is_some_and(|t| t.is_shell() || t.typtype == b'p')
@@ -159,33 +163,30 @@ fn validate_plpgsql(cx: &mut ExecContext, f: &Function, bodies_on: bool) -> Resu
         )
         .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", f.name)));
     }
-    crate::plfunc::with_proconfig(cx, f, |cx| {
-        crate::plpgsql::load_library(cx);
-        let lex = crate::spi::lexing(cx);
-        let env = cx
-            .se
-            .env
-            .clone()
-            .with_standard_strings(lex.standard_conforming_strings)
-            .with_escape_string_warning(lex.escape_string_warning);
-        let routine = Routine::validated(f);
-        let warning = |w: PlParseError, cx: &ExecContext| {
-            cx.se.notice(w.report(&f.body, &routine.name, None).with_severity(Severity::Warning));
-        };
-        match compile_body(&f.body, &Compile { env: &env, routine: &routine, check_syntax: true }) {
-            Ok(compiled) => {
-                for w in compiled.warnings {
-                    warning(w, cx);
-                }
-                Ok(())
+    crate::plpgsql::load_library(cx);
+    let lex = crate::spi::lexing(cx);
+    let env = cx
+        .se
+        .env
+        .clone()
+        .with_standard_strings(lex.standard_conforming_strings)
+        .with_escape_string_warning(lex.escape_string_warning);
+    let routine = Routine::validated(f);
+    let warning = |w: PlParseError, cx: &ExecContext| {
+        cx.se.notice(w.report(&f.body, &routine.name, None).with_severity(Severity::Warning));
+    };
+    match compile_body(&f.body, &Compile { env: &env, routine: &routine, check_syntax: true }) {
+        Ok(compiled) => {
+            for w in compiled.warnings {
+                warning(w, cx);
             }
-            Err(mut e) => {
-                for w in std::mem::take(&mut e.earlier) {
-                    warning(w, cx);
-                }
-                Err(e.report(&f.body, &routine.name, None))
-            }
+            Ok(Datum::Null)
         }
-    })?;
-    Ok(Datum::Null)
+        Err(mut e) => {
+            for w in std::mem::take(&mut e.earlier) {
+                warning(w, cx);
+            }
+            Err(e.report(&f.body, &routine.name, None))
+        }
+    }
 }

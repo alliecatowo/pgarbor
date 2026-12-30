@@ -8,7 +8,7 @@ fn a_join_in_parentheses_is_not_the_lone_recursive_reference() {
     let query = "WITH RECURSIVE r(n) AS (VALUES (1) UNION ALL SELECT * FROM (r CROSS JOIN (VALUES (0)) AS v(x)) \
                  WHERE n < 2) SEARCH DEPTH FIRST BY n SET o SELECT n FROM r";
     // PostgreSQL: each UNION query must have the same number of columns. The join's columns must not be lost.
-    assert!(seen(&mut s, query).starts_with("0A000"), "{}", seen(&mut s, query));
+    assert_eq!(seen(&mut s, query), "42601 each UNION query must have the same number of columns");
     let lone = "WITH RECURSIVE r(n) AS (VALUES (1) UNION ALL SELECT * FROM r WHERE n < 1) \
                 SEARCH DEPTH FIRST BY n SET o SELECT n FROM r";
     assert_eq!(seen(&mut s, lone), "1");

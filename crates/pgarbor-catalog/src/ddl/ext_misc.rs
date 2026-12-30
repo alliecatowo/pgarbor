@@ -876,8 +876,8 @@ impl<'a> CatalogTxn<'a> {
             return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
         };
         let ext_addr = ObjectAddress::new(ObjClass::Extension, oid);
-        if self.require_owner(&ext_addr).is_err() {
-            return Err(errors::must_be_owner("extension", name));
+        if let Err(e) = self.require_owner(&ext_addr) {
+            return Err(if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE { errors::must_be_owner("extension", name) } else { e });
         }
         let addr = match resolve_ext_object(&env, object, false)? {
             Some(a) => a,

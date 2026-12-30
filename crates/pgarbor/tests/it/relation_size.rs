@@ -359,18 +359,22 @@ fn an_unknown_fork_name_of_a_missing_relation_is_null() {
 }
 
 #[test]
-fn a_size_that_counts_the_indexes_of_a_system_catalog_is_unsupported() {
+fn system_catalog_index_and_total_sizes_are_positive() {
     let (_db, mut s) = crate::support::open_main();
-    // PostgreSQL counts these indexes, which are not stored here: no number rather than a short one.
+    // CAT-49: system catalog indexes now return B-tree estimates instead of 0A000.
     for rel in ["pg_catalog.pg_class", "pg_catalog.pg_aggregate"] {
-        for function in ["pg_indexes_size", "pg_total_relation_size"] {
-            let sql = format!("SELECT {function}('{rel}')");
-            let refused = s.simple_query(&sql).expect_err(&sql);
-            assert_eq!(refused.sqlstate.code(), "0A000", "{sql}: {}", refused.message);
-        }
-        let heap = format!("SELECT pg_relation_size('{rel}') > 0, pg_table_size('{rel}') > 0");
-        assert_eq!(rows(&mut s, &heap), [[Datum::Bool(true), Datum::Bool(true)]], "{rel}");
+        let q = format!(
+            "SELECT pg_relation_size('{rel}') > 0, pg_table_size('{rel}') > 0, \
+             pg_indexes_size('{rel}') > 0, \
+             pg_total_relation_size('{rel}') = pg_table_size('{rel}') + pg_indexes_size('{rel}')"
+        );
+        assert_eq!(
+            rows(&mut s, &q),
+            [[Datum::Bool(true), Datum::Bool(true), Datum::Bool(true), Datum::Bool(true)]],
+            "{rel}"
+        );
     }
+    assert_eq!(rows(&mut s, "SELECT pg_relation_size('pg_class_oid_index') > 0"), [[Datum::Bool(true)]]);
     // A view has no index.
     assert_eq!(
         rows(&mut s, "SELECT pg_indexes_size('pg_tables'), pg_total_relation_size('pg_tables')"),

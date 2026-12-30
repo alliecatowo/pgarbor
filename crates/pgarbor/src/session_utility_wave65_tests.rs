@@ -3,6 +3,9 @@
 use super::{scalar_text, Database, Result, SessionOptions};
 use crate::{MemChannel, Session};
 
+#[path = "session_utility_wave66_tests.rs"]
+mod session_utility_wave66_tests;
+
 fn copy_in(s: &mut Session, sql: &str, data: &[u8]) -> Result<String> {
     s.set_copy_channel(Some(Box::new(MemChannel { input: Some(data.to_vec()), output: Vec::new() })));
     let res = s.simple_query(sql);
