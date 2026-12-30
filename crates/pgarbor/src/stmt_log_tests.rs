@@ -657,3 +657,151 @@ fn log_startup_progress_respects_interval_and_zero_disables() {
     db_zero.log_startup_progress("syncing data directory", 99_999.0);
     assert!(logs_zero.lock().expect("lock").is_empty());
 }
+
+#[test]
+fn log_timezone_validation_and_canonical_storage() {
+    let opts_ny = OpenOptions {
+        settings: vec![("log_timezone".to_string(), "America/New_York".to_string())],
+        ..OpenOptions::in_memory()
+    };
+    let db_ny = Database::create("memory.pga", opts_ny).expect("db ny");
+    assert_eq!(db_ny.log_timezone_setting(), "America/New_York");
+
+    let opts_utc = OpenOptions {
+        settings: vec![("log_timezone".to_string(), "etc/utc".to_string())],
+        ..OpenOptions::in_memory()
+    };
+    let db_utc = Database::create("memory.pga", opts_utc).expect("db utc");
+    assert_eq!(db_utc.log_timezone_setting(), "UTC");
+
+    let opts_bad = OpenOptions {
+        settings: vec![("log_timezone".to_string(), "No/Such_Zone".to_string())],
+        ..OpenOptions::in_memory()
+    };
+    let err = Database::create("memory.pga", opts_bad).expect_err("bad log_timezone");
+    assert_eq!(err.sqlstate.code(), "22023");
+    assert!(err.message.contains("\"log_timezone\""), "got: {}", err.message);
+    assert!(!err.message.contains("\"TimeZone\""), "got: {}", err.message);
+
+    let g = GucTable::new(true);
+    g.apply_command_line("log_timezone", "utc+5").expect("posix tz");
+    assert_eq!(g.show("log_timezone").expect("show"), "UTC+5");
+}
+
+#[test]
+fn log_line_prefix_formats_stderr_without_changing_sink() {
+    let (db_default, _logs_default) = captured_db();
+    assert_eq!(db_default.log_line_prefix_template(), "%m [%p] ");
+    assert_eq!(db_default.log_timezone_setting(), "UTC");
+
+    let opts = OpenOptions {
+        settings: vec![
+            ("log_line_prefix".to_string(), "[%p] %q%u@%d ".to_string()),
+            ("log_timezone".to_string(), "UTC".to_string()),
+        ],
+        ..OpenOptions::in_memory()
+    };
+    let db = Database::create("memory.pga", opts).expect("db");
+    let pid = pgarbor_common::time::process_id();
+    assert_eq!(
+        db.format_stderr_log_line("ERROR:  boom\nDETAIL:  why"),
+        format!("[{pid}] ERROR:  boom\n\tDETAIL:  why")
+    );
+
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&logs);
+    db.on_server_log(move |msg| {
+        sink.lock().expect("lock").push(msg.to_owned());
+    });
+    db.server_log("ERROR:  raw");
+    assert_eq!(logs.lock().expect("lock").clone(), vec!["ERROR:  raw"]);
+}
+
+#[test]
+fn log_min_error_statement_filters_and_formats() {
+    assert_eq!(StmtLogConfig::default().log_min_error_statement, LogMessageLevel::Error);
+    assert_eq!(LogMessageLevel::from_severity(pgarbor_common::Severity::Debug), LogMessageLevel::Debug1);
+    assert_eq!(LogMessageLevel::from_severity(pgarbor_common::Severity::Info), LogMessageLevel::Info);
+    assert_eq!(LogMessageLevel::from_severity(pgarbor_common::Severity::Notice), LogMessageLevel::Notice);
+    assert_eq!(LogMessageLevel::from_severity(pgarbor_common::Severity::Warning), LogMessageLevel::Warning);
+    assert_eq!(LogMessageLevel::from_severity(pgarbor_common::Severity::Error), LogMessageLevel::Error);
+    assert_eq!(LogMessageLevel::from_severity(pgarbor_common::Severity::Log), LogMessageLevel::Log);
+    assert_eq!(LogMessageLevel::from_severity(pgarbor_common::Severity::Fatal), LogMessageLevel::Fatal);
+    assert_eq!(LogMessageLevel::from_severity(pgarbor_common::Severity::Panic), LogMessageLevel::Panic);
+
+    let (db, logs) = captured_db();
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let err = PgError::new(pgarbor_common::SqlState::DIVISION_BY_ZERO, "division by zero");
+
+    // Default: Error >= Error -> includes STATEMENT and DETAIL: parameters.
+    s.log_error_statement(&err, "SELECT 1/$1", Some("$1 = '0'"));
+    assert_eq!(
+        std::mem::take(&mut *logs.lock().expect("lock")),
+        vec!["ERROR:  division by zero\nSTATEMENT:  SELECT 1/$1\nDETAIL:  parameters: $1 = '0'"]
+    );
+
+    // Empty SQL omits STATEMENT line.
+    s.log_error_statement(&err, "", Some("$1 = '0'"));
+    assert_eq!(
+        std::mem::take(&mut *logs.lock().expect("lock")),
+        vec!["ERROR:  division by zero"]
+    );
+
+    // Raising log_min_error_statement to fatal omits STATEMENT but still logs ERROR.
+    s.simple_query("SET log_min_error_statement = 'fatal'").expect("set fatal");
+    s.log_error_statement(&err, "SELECT 1/0", None);
+    assert_eq!(
+        std::mem::take(&mut *logs.lock().expect("lock")),
+        vec!["ERROR:  division by zero"]
+    );
+
+    // Raising log_min_messages to fatal suppresses ERROR altogether.
+    s.simple_query("SET log_min_messages = 'fatal'").expect("set min fatal");
+    s.log_error_statement(&err, "SELECT 1/0", None);
+    assert!(logs.lock().expect("lock").is_empty());
+
+    // Lowering both to warning logs warnings with STATEMENT; verbose includes SQLSTATE.
+    s.simple_query(
+        "SET log_min_messages = 'warning'; SET log_min_error_statement = 'warning'; SET log_error_verbosity = 'verbose';",
+    )
+    .expect("set warning verbose");
+    let warn = PgError::new(pgarbor_common::SqlState::WARNING, "heads up")
+        .with_severity(pgarbor_common::Severity::Warning);
+    s.log_error_statement(&warn, "SELECT warn()", None);
+    assert_eq!(
+        std::mem::take(&mut *logs.lock().expect("lock")),
+        vec!["WARNING:  01000: heads up\nSTATEMENT:  SELECT warn()"]
+    );
+}
+
+#[test]
+fn trace_notify_emits_only_when_enabled() {
+    let (db, logs) = captured_db();
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let pid = s.pid();
+
+    s.simple_query("LISTEN ch; NOTIFY ch, 'hi'; UNLISTEN ch; UNLISTEN *;").expect("default off");
+    assert!(logs.lock().expect("lock").is_empty());
+
+    s.simple_query("SET trace_notify = on").expect("enable trace_notify");
+    logs.lock().expect("lock").clear();
+    s.simple_query("LISTEN ch").expect("listen");
+    s.simple_query("NOTIFY ch, 'hi'").expect("notify");
+    s.simple_query("UNLISTEN ch").expect("unlisten");
+    s.simple_query("UNLISTEN *").expect("unlisten all");
+    assert_eq!(
+        std::mem::take(&mut *logs.lock().expect("lock")),
+        vec![
+            format!("LOG:  {pid}: Async_Listen(\"ch\")"),
+            format!("LOG:  {pid}: Async_Notify(\"ch\")"),
+            format!("LOG:  {pid}: AtCommit_Notify: committed 1 notification(s)"),
+            format!("LOG:  {pid}: Async_Unlisten(\"ch\")"),
+            format!("LOG:  {pid}: Async_UnlistenAll"),
+        ]
+    );
+
+    // Aborted transaction emits Async_Notify but not AtCommit_Notify.
+    s.simple_query("BEGIN; NOTIFY ch, 'aborted'; ROLLBACK;").expect("rollback notify");
+    let rolled_back = std::mem::take(&mut *logs.lock().expect("lock"));
+    assert_eq!(rolled_back, vec![format!("LOG:  {pid}: Async_Notify(\"ch\")")]);
+}

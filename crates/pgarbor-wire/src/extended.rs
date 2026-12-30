@@ -51,13 +51,31 @@ use crate::session_loop::SessionCtx;
 pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) -> WireResult<()> {
     match msg {
         Frontend::Parse { name, query, param_oids } => {
-            if let Err(e) = session.parse(&name, &query, &param_oids) { return report_error(ctx, session, e); }
+            if let Err(e) = session.parse(&name, &query, &param_oids) {
+                session.log_error_statement(&e, &query, None);
+                return report_error(ctx, session, e);
+            }
             send(ctx, Backend::ParseComplete)
         }
         Frontend::Bind { portal, statement, param_formats, params, result_formats } => {
-            let pf = match SmallFormats::from_raw(&param_formats) { Ok(v) => v, Err(e) => return report_error(ctx, session, e) };
-            let rf = match SmallFormats::from_raw(&result_formats) { Ok(v) => v, Err(e) => return report_error(ctx, session, e) };
-            if let Err(e) = session.bind(&portal, &statement, pf.as_slice(), &params, rf.as_slice()) { return report_error(ctx, session, e); }
+            let pf = match SmallFormats::from_raw(&param_formats) {
+                Ok(v) => v,
+                Err(e) => {
+                    log_prepared_error(session, &statement, &e);
+                    return report_error(ctx, session, e);
+                }
+            };
+            let rf = match SmallFormats::from_raw(&result_formats) {
+                Ok(v) => v,
+                Err(e) => {
+                    log_prepared_error(session, &statement, &e);
+                    return report_error(ctx, session, e);
+                }
+            };
+            if let Err(e) = session.bind(&portal, &statement, pf.as_slice(), &params, rf.as_slice()) {
+                log_prepared_error(session, &statement, &e);
+                return report_error(ctx, session, e);
+            }
             if rf.is_empty() {
                 if !ctx.portal_formats.is_empty() {
                     ctx.portal_formats.remove(&portal);
@@ -71,7 +89,13 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
             send(ctx, Backend::BindComplete)
         }
         Frontend::Describe { kind: TargetKind::Statement, name } => {
-            let desc = match session.describe_statement(&name) { Ok(v) => v, Err(e) => return report_error(ctx, session, e) };
+            let desc = match session.describe_statement(&name) {
+                Ok(v) => v,
+                Err(e) => {
+                    log_prepared_error(session, &name, &e);
+                    return report_error(ctx, session, e);
+                }
+            };
             let mut io = ctx.io.borrow_mut();
             io.send(&Backend::ParameterDescription(desc.param_oids))?;
             match desc.columns {
@@ -80,7 +104,17 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
             }
         }
         Frontend::Describe { kind: TargetKind::Portal, name } => {
-            let cols = match session.describe_portal(&name) { Ok(v) => v, Err(e) => return report_error(ctx, session, e) };
+            let portal_sql = session.portal_sql(&name).map(str::to_owned);
+            let cols = match session.describe_portal(&name) {
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(sql) = portal_sql.as_deref() {
+                        let params_detail = session.portal_params_detail(&name);
+                        session.log_error_statement(&e, sql, params_detail.as_deref());
+                    }
+                    return report_error(ctx, session, e);
+                }
+            };
             let mut io = ctx.io.borrow_mut();
             match cols {
                 Some(cols) => {
@@ -93,6 +127,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
         Frontend::Execute { portal, max_rows } => {
             let before_head = crate::logical_repl::capture_before_head(ctx.shared, session);
             let started = ctx.shared.config.metrics.as_ref().map(|_| std::time::Instant::now());
+            let exec_sql = session.portal_sql(&portal).map(str::to_owned);
             let exec_result = session.execute(&portal, if max_rows <= 0 { 0 } else { max_rows as u32 });
             if let Some(m) = &ctx.shared.config.metrics {
                 m.inc_queries();
@@ -101,7 +136,14 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
                 }
             }
             let output = match exec_result {
-                Ok(v) => v, Err(e) => return report_error(ctx, session, e),
+                Ok(v) => v,
+                Err(e) => {
+                    if let Some(sql) = exec_sql.as_deref() {
+                        let params_detail = session.portal_params_detail(&portal);
+                        session.log_error_statement(&e, sql, params_detail.as_deref());
+                    }
+                    return report_error(ctx, session, e);
+                }
             };
             crate::logical_repl::after_sql_statement(ctx.shared, session, before_head, "");
             let codec = session.text_codec()?;
@@ -226,6 +268,12 @@ impl SmallFormats {
 
 fn formats(raw: &[i16]) -> Result<Vec<FormatCode>, PgError> {
     raw.iter().copied().map(FormatCode::from_i16).collect()
+}
+
+fn log_prepared_error(session: &Session, name: &str, err: &PgError) {
+    if let Some(sql) = session.prepared_statement_sql(name) {
+        session.log_error_statement(err, sql, None);
+    }
 }
 
 fn send(ctx: &mut SessionCtx<'_>, msg: Backend) -> WireResult<()> {

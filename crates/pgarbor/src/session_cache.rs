@@ -143,6 +143,7 @@ impl TrackedGucState {
                     | "plan_cache_mode"
                     | "debug_discard_caches"
                     | "search_path"
+                    | "log_min_error_statement"
             )
     }
 

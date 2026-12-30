@@ -57,6 +57,7 @@ mod table_at;
 mod session_load;
 pub mod session_utility;
 pub mod simple_query;
+pub(crate) mod log_prefix;
 mod stmt_log;
 pub mod txn_block;
 pub mod types;

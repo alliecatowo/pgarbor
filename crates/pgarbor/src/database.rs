@@ -79,14 +79,65 @@ type ServerLog = Arc<dyn Fn(&str) + Send + Sync>;
 /// Called after a branch was renamed; returns whether to stay registered.
 pub(crate) type BranchRenameHook = Box<dyn Fn() -> bool + Send + Sync>;
 
-fn emit_server_log(inner: &DbInner, message: &str) {
+fn server_setting_inner(inner: &DbInner, name: &str) -> Option<String> {
+    if let Some((_, v)) = inner.opts.settings.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+        return Some(v.clone());
+    }
+    let loaded = inner.server.current();
+    loaded.entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+}
+
+fn format_stderr_log_line_with(tz: &str, template: &str, message: &str) -> String {
+    let unix_ms = pgarbor_common::time::SystemTime::now()
+        .duration_since(pgarbor_common::time::UNIX_EPOCH)
+        .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+        .unwrap_or(0);
+    let ctx = crate::log_prefix::LogPrefixContext {
+        unix_ms,
+        tz,
+        pid: pgarbor_common::time::process_id(),
+        user: "",
+        database: "",
+        app_name: "",
+        remote_host: "",
+        remote_host_port: "",
+        sqlstate: "",
+        backend_type: "",
+        is_session: false,
+    };
+    let prefix = crate::log_prefix::format_log_line_prefix(template, &ctx);
+    if !message.contains('\n') {
+        return format!("{prefix}{message}");
+    }
+    let mut out = String::with_capacity(prefix.len() + message.len() + 8);
+    let mut lines = message.split('\n');
+    if let Some(first) = lines.next() {
+        out.push_str(&prefix);
+        out.push_str(first);
+    }
+    for line in lines {
+        out.push('\n');
+        out.push('\t');
+        out.push_str(line);
+    }
+    out
+}
+
+fn format_stderr_log_line_inner(inner: &DbInner, message: &str) -> String {
+    let tz = server_setting_inner(inner, "log_timezone").unwrap_or_else(|| "UTC".to_string());
+    let template = server_setting_inner(inner, "log_line_prefix").unwrap_or_else(|| "%m [%p] ".to_string());
+    format_stderr_log_line_with(&tz, &template, message)
+}
+
+pub(crate) fn emit_server_log(inner: &DbInner, message: &str) {
     let sink = inner.log_sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
     match sink {
         Some(sink) => sink(message),
         // A closed standard error loses the message, no more.
         None => {
             use std::io::Write as _;
-            let _ = writeln!(std::io::stderr(), "{message}");
+            let line = format_stderr_log_line_inner(inner, message);
+            let _ = writeln!(std::io::stderr(), "{line}");
         }
     }
 }
@@ -267,6 +318,20 @@ impl Database {
             .unwrap_or_default()
     }
 
+    pub(crate) fn log_timezone_setting(&self) -> String {
+        self.server_setting("log_timezone").unwrap_or_else(|| "UTC".to_string())
+    }
+
+    pub(crate) fn log_line_prefix_template(&self) -> String {
+        self.server_setting("log_line_prefix").unwrap_or_else(|| "%m [%p] ".to_string())
+    }
+
+    /// Format a server log message with `log_line_prefix` and `log_timezone` for stderr output.
+    /// Continuation lines after `\n` are prefixed with `\t` per PostgreSQL `elog.c`.
+    pub fn format_stderr_log_line(&self, message: &str) -> String {
+        format_stderr_log_line_with(&self.log_timezone_setting(), &self.log_line_prefix_template(), message)
+    }
+
     pub(crate) fn server_log_at(&self, level: crate::stmt_log::LogMessageLevel, message: &str) {
         if level >= self.log_min_messages() {
             emit_server_log(&self.inner, message);
@@ -328,11 +393,7 @@ impl Database {
     /// Effective server-level value of a GUC from startup `-c` settings or `ALTER SYSTEM` / reload
     /// state (used before a `Session` exists, e.g. for `log_connections`).
     pub fn server_setting(&self, name: &str) -> Option<String> {
-        if let Some((_, v)) = self.inner.opts.settings.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
-            return Some(v.clone());
-        }
-        let loaded = self.inner.server.current();
-        loaded.entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+        server_setting_inner(&self.inner, name)
     }
 
     /// The core engine (advanced use: wire server, tooling).

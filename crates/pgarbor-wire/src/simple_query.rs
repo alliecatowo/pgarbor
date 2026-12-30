@@ -366,6 +366,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
         }
     }
     if let Some(err) = &out.error {
+        session.log_error_statement(err, sql, None);
         if matches!(err.severity, Severity::Fatal | Severity::Panic) {
             crate::result_encode::send_notices(&mut io_ref, &out.error_notices)?;
             return Err(WireError::Pg(err.clone()));

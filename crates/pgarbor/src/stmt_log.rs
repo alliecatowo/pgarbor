@@ -113,6 +113,19 @@ impl LogMessageLevel {
             _ => Self::Log,
         }
     }
+
+    pub(crate) fn from_severity(severity: pgarbor_common::Severity) -> Self {
+        match severity {
+            pgarbor_common::Severity::Debug => Self::Debug1,
+            pgarbor_common::Severity::Info => Self::Info,
+            pgarbor_common::Severity::Notice => Self::Notice,
+            pgarbor_common::Severity::Warning => Self::Warning,
+            pgarbor_common::Severity::Error => Self::Error,
+            pgarbor_common::Severity::Log => Self::Log,
+            pgarbor_common::Severity::Fatal => Self::Fatal,
+            pgarbor_common::Severity::Panic => Self::Panic,
+        }
+    }
 }
 
 /// Format a [`PgError`] for the server log according to `log_error_verbosity`.
@@ -197,6 +210,7 @@ pub(crate) struct StmtLogConfig {
     pub(crate) log_executor_stats: bool,
     pub(crate) log_statement_stats: bool,
     pub(crate) log_min_messages: LogMessageLevel,
+    pub(crate) log_min_error_statement: LogMessageLevel,
     pub(crate) track_activity_query_size: usize,
     pub(crate) track_cost_delay_timing: bool,
     pub(crate) track_wal_io_timing: bool,
@@ -223,6 +237,7 @@ impl Default for StmtLogConfig {
             log_executor_stats: false,
             log_statement_stats: false,
             log_min_messages: LogMessageLevel::Warning,
+            log_min_error_statement: LogMessageLevel::Error,
             track_activity_query_size: 1024,
             track_cost_delay_timing: false,
             track_wal_io_timing: false,
@@ -265,6 +280,10 @@ impl StmtLogConfig {
             .show("log_min_messages")
             .map(|v| LogMessageLevel::parse(&v))
             .unwrap_or_default();
+        let log_min_error_statement = g
+            .show("log_min_error_statement")
+            .map(|v| LogMessageLevel::parse(&v))
+            .unwrap_or(LogMessageLevel::Error);
         let track_activity_query_size = guc_derive::int_setting(g, "track_activity_query_size")
             .unwrap_or(1024)
             .clamp(100, 1_048_576) as usize;
@@ -289,6 +308,7 @@ impl StmtLogConfig {
             log_executor_stats,
             log_statement_stats,
             log_min_messages,
+            log_min_error_statement,
             track_activity_query_size,
             track_cost_delay_timing,
             track_wal_io_timing,
@@ -426,6 +446,30 @@ impl StmtLogConfig {
         } else if self.duration {
             db.server_log(&format!("LOG:  duration: {:.3} ms", event.elapsed_ms));
         }
+    }
+
+    /// Format a server-logged error according to `log_min_messages`, `log_error_verbosity`,
+    /// and `log_min_error_statement`. Returns `None` if below `log_min_messages`.
+    pub(crate) fn format_error_statement(
+        self,
+        err: &PgError,
+        sql: &str,
+        params_detail: Option<&str>,
+    ) -> Option<(LogMessageLevel, String)> {
+        let lvl = LogMessageLevel::from_severity(err.severity);
+        if lvl < self.log_min_messages {
+            return None;
+        }
+        let mut out = format_server_error(err, self.error_verbosity);
+        if lvl >= self.log_min_error_statement && !sql.is_empty() {
+            out.push_str("\nSTATEMENT:  ");
+            out.push_str(sql);
+            if let Some(p) = params_detail {
+                out.push_str("\nDETAIL:  parameters: ");
+                out.push_str(p);
+            }
+        }
+        Some((lvl, out))
     }
 }
 
