@@ -32,6 +32,7 @@
 //!    and drop `entries` before waking members and handing leadership to the next queued waiter.
 //! 9. Each member thread finishes its own post-durability hooks (SSI finish, slot counters, version
 //!    cleanup, storage change publication, lock release, activity clear) with its exact outcome.
+#[cfg(not(target_arch = "wasm32"))]
 use crate::engine::Engine;
 use crate::txn::Txn;
 use crate::types::CommitOutcome;
@@ -58,7 +59,6 @@ mod native;
 #[path = "group_commit_tests.rs"]
 mod tests;
 
-#[cfg(any(not(target_arch = "wasm32"), test))]
 use batch::execute_batch;
 
 /// Pre-encoded `pgarbor_common::stats_keys::own_stats_stamp_key()` (space 3 + `cat:stats:own`).

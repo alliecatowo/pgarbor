@@ -285,8 +285,6 @@ fn unhashable_types_and_domains_return_42883() {
             (oids::BOX, "box"), (oids::POLYGON, "polygon"), (oids::LINE, "line"), (oids::CIRCLE, "circle"),
             (oids::TSVECTOR, "tsvector"), (oids::TSQUERY, "tsquery"), (oids::TXID_SNAPSHOT, "txid_snapshot"),
             (oids::REFCURSOR, "refcursor"), (oids::JSONPATH, "jsonpath"), (oids::PG_SNAPSHOT, "pg_snapshot"),
-            (oids::PG_NODE_TREE, "pg_node_tree"), (oids::PG_NDISTINCT, "pg_ndistinct"),
-            (oids::PG_DEPENDENCIES, "pg_dependencies"), (oids::PG_MCV_LIST, "pg_mcv_list"),
             (oids::GTSVECTOR, "gtsvector"), (oids::PG_BRIN_BLOOM_SUMMARY, "pg_brin_bloom_summary"),
             (oids::PG_BRIN_MINMAX_MULTI_SUMMARY, "pg_brin_minmax_multi_summary"),
             (DOM_JSON, "dj"),

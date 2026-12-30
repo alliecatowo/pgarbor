@@ -313,29 +313,37 @@ pub fn bind_alter_role_setting(
 fn alter_user(b: &mut Binder, au: &AlterUser) -> Result<BoundStatement> {
     let env = b.env;
     let uname = b.ident(&au.name);
+    // Match sqlparser 0.63 `parse_alter_user` clause order (parser/alter.rs:155-295).
     let non_pg = if au.reset_password {
         Some("RESET")
     } else if au.abort_all_queries {
         Some("ABORT")
+    } else if au.add_role_delegation.is_some() {
+        Some("ADD")
+    } else if au.remove_role_delegation.is_some() {
+        Some("REMOVE")
     } else if au.enroll_mfa {
         Some("ENROLL")
-    } else if au.add_role_delegation.is_some() || au.add_mfa_method_otp.is_some() {
-        Some("ADD")
-    } else if au.remove_role_delegation.is_some() || au.remove_mfa_method.is_some() {
-        Some("REMOVE")
-    } else if au.set_default_mfa_method.is_some()
-        || au.set_policy.is_some()
-        || !au.set_tag.options.is_empty()
-        || !au.set_props.options.is_empty()
-    {
+    } else if au.set_default_mfa_method.is_some() {
         Some("SET")
-    } else if au.unset_policy.is_some()
-        || !au.unset_tag.is_empty()
-        || !au.unset_props.is_empty()
-    {
-        Some("UNSET")
+    } else if au.remove_mfa_method.is_some() {
+        Some("REMOVE")
     } else if au.modify_mfa_method.is_some() {
         Some("MODIFY")
+    } else if au.add_mfa_method_otp.is_some() {
+        Some("ADD")
+    } else if au.set_policy.is_some() {
+        Some("SET")
+    } else if au.unset_policy.is_some() {
+        Some("UNSET")
+    } else if !au.set_tag.options.is_empty() {
+        Some("SET")
+    } else if !au.unset_tag.is_empty() {
+        Some("UNSET")
+    } else if !au.set_props.options.is_empty() {
+        Some("SET")
+    } else if !au.unset_props.is_empty() {
+        Some("UNSET")
     } else {
         None
     };

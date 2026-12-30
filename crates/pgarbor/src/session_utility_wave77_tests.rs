@@ -66,3 +66,7 @@ fn wave77_sql34_alter_schema_and_sql01_cte_search_cycle() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "session_utility_wave78_tests.rs"]
+mod session_utility_wave78_tests;
