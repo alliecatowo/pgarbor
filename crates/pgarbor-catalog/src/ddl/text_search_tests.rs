@@ -242,3 +242,191 @@ fn alter_builtin_ts_parser_and_template_privileges_and_rollback() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn non_owner_alter_ts_config_and_dict_set_schema_ordering() -> Result<()> {
+    let (mut kv, env) = testing::bootstrapped()?;
+    let (non_super, _, _, env) = setup_roles_and_schemas(&mut kv, &env)?;
+    let user_env = env.with_current_user(non_super, &SearchPath::default())?;
+    let english = QName::new(Some("pg_catalog".into()), "english");
+    let simple = QName::new(Some("pg_catalog".into()), "simple");
+    let saved = kv.clone();
+
+    // PG 18.7 order for SET SCHEMA: missing schema (3F000) -> no CREATE (42501) -> must be owner (42501).
+    let cases = [
+        (true, &english, "text search configuration english"),
+        (false, &simple, "text search dictionary simple"),
+    ];
+    for (is_config, qname, desc) in cases {
+        let mut txn = CatalogTxn::begin(&mut kv, &user_env)?;
+        let e = if is_config {
+            txn.alter_ts_config(qname, &AlterExt::SetSchema("no_such_schema".into()))
+        } else {
+            txn.alter_ts_dict(qname, &AlterExt::SetSchema("no_such_schema".into()))
+        }
+        .expect_err("missing schema");
+        assert_eq!((e.sqlstate, e.message.as_str()), (SqlState::INVALID_SCHEMA_NAME, "schema \"no_such_schema\" does not exist"));
+        drop(txn);
+
+        let mut txn = CatalogTxn::begin(&mut kv, &user_env)?;
+        let e = if is_config {
+            txn.alter_ts_config(qname, &AlterExt::SetSchema("ts_no_create".into()))
+        } else {
+            txn.alter_ts_dict(qname, &AlterExt::SetSchema("ts_no_create".into()))
+        }
+        .expect_err("no CREATE");
+        assert_eq!((e.sqlstate, e.message.as_str()), (SqlState::INSUFFICIENT_PRIVILEGE, "permission denied for schema ts_no_create"));
+        drop(txn);
+
+        let mut txn = CatalogTxn::begin(&mut kv, &user_env)?;
+        let e = if is_config {
+            txn.alter_ts_config(qname, &AlterExt::SetSchema("ts_with_create".into()))
+        } else {
+            txn.alter_ts_dict(qname, &AlterExt::SetSchema("ts_with_create".into()))
+        }
+        .expect_err("must be owner set schema");
+        assert_eq!(
+            (e.sqlstate, e.message.as_str()),
+            (SqlState::INSUFFICIENT_PRIVILEGE, format!("must be owner of {desc}").as_str())
+        );
+        drop(txn);
+
+        // RENAME and OWNER still reject non-owners with must be owner.
+        let mut txn = CatalogTxn::begin(&mut kv, &user_env)?;
+        let e = if is_config {
+            txn.alter_ts_config(qname, &AlterExt::Rename("renamed_x".into()))
+        } else {
+            txn.alter_ts_dict(qname, &AlterExt::Rename("renamed_x".into()))
+        }
+        .expect_err("must be owner rename");
+        assert_eq!(
+            (e.sqlstate, e.message.as_str()),
+            (SqlState::INSUFFICIENT_PRIVILEGE, format!("must be owner of {desc}").as_str())
+        );
+        drop(txn);
+
+        let mut txn = CatalogTxn::begin(&mut kv, &user_env)?;
+        let e = if is_config {
+            txn.alter_ts_config(qname, &AlterExt::Owner(non_super))
+        } else {
+            txn.alter_ts_dict(qname, &AlterExt::Owner(non_super))
+        }
+        .expect_err("must be owner owner");
+        assert_eq!(
+            (e.sqlstate, e.message.as_str()),
+            (SqlState::INSUFFICIENT_PRIVILEGE, format!("must be owner of {desc}").as_str())
+        );
+        drop(txn);
+    }
+    assert_eq!(kv.map, saved.map);
+
+    // Same ordering applies to user-created config/dict owned by someone else,
+    // including OWNER TO same_owner staying rejected with 42501.
+    let (_, env) = testing::run(&mut kv, &env, |t| {
+        t.create_ts_config(
+            &QName::new(Some("ts_with_create".into()), "owned_cfg"),
+            &[("copy".into(), TsOptionValue::Name(english.clone()))],
+        )?;
+        t.create_ts_dict(
+            &QName::new(Some("ts_with_create".into()), "owned_dict"),
+            &[("template".into(), Some(TsArg::Name(simple.clone())))],
+        )
+    })?;
+    let user_env = env.with_current_user(non_super, &SearchPath::default())?;
+    let owned_cfg = QName::new(Some("ts_with_create".into()), "owned_cfg");
+    let owned_dict = QName::new(Some("ts_with_create".into()), "owned_dict");
+    let saved_user = kv.clone();
+    for (is_config, qname, desc) in [
+        (true, &owned_cfg, "text search configuration owned_cfg"),
+        (false, &owned_dict, "text search dictionary owned_dict"),
+    ] {
+        let mut txn = CatalogTxn::begin(&mut kv, &user_env)?;
+        let e = if is_config {
+            txn.alter_ts_config(qname, &AlterExt::SetSchema("ts_no_create".into()))
+        } else {
+            txn.alter_ts_dict(qname, &AlterExt::SetSchema("ts_no_create".into()))
+        }
+        .expect_err("user obj no CREATE");
+        assert_eq!((e.sqlstate, e.message.as_str()), (SqlState::INSUFFICIENT_PRIVILEGE, "permission denied for schema ts_no_create"));
+        drop(txn);
+
+        let mut txn = CatalogTxn::begin(&mut kv, &user_env)?;
+        let e = if is_config {
+            txn.alter_ts_config(qname, &AlterExt::Owner(BOOTSTRAP_SUPERUSER))
+        } else {
+            txn.alter_ts_dict(qname, &AlterExt::Owner(BOOTSTRAP_SUPERUSER))
+        }
+        .expect_err("user obj owner to same owner");
+        assert_eq!(
+            (e.sqlstate, e.message.as_str()),
+            (SqlState::INSUFFICIENT_PRIVILEGE, format!("must be owner of {desc}").as_str())
+        );
+        drop(txn);
+    }
+    assert_eq!(kv.map, saved_user.map);
+    Ok(())
+}
+
+#[test]
+fn drop_moved_builtin_ts_parser_and_template_uses_describe() -> Result<()> {
+    let (mut kv, env) = testing::bootstrapped()?;
+    let (_, env) = testing::run(&mut kv, &env, |t| {
+        t.create_schema("s_other", BOOTSTRAP_SUPERUSER, false)?;
+        t.alter_ts_support(false, &QName::new(Some("pg_catalog".into()), "default"), &AlterExt::SetSchema("s_other".into()))?;
+        t.alter_ts_support(true, &QName::new(Some("pg_catalog".into()), "simple"), &AlterExt::SetSchema("s_other".into()))
+    })?;
+
+    // Off search_path: describe qualifies schema and quotes reserved name `"default"`.
+    let moved_parser = QName::new(Some("s_other".into()), "default");
+    let moved_template = QName::new(Some("s_other".into()), "simple");
+    let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+    let e = txn.drop_ts_parsers(false, &[moved_parser.clone()], false, false).expect_err("drop moved parser");
+    assert_eq!(
+        (e.sqlstate, e.message.as_str()),
+        (
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop text search parser s_other.\"default\" because it is required by the database system",
+        )
+    );
+    drop(txn);
+
+    let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+    let e = txn.drop_ts_parsers(true, &[moved_template.clone()], false, false).expect_err("drop moved template");
+    assert_eq!(
+        (e.sqlstate, e.message.as_str()),
+        (
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop text search template s_other.simple because it is required by the database system",
+        )
+    );
+    drop(txn);
+
+    // On search_path: describe omits schema name even when DROP was written qualified.
+    let path = SearchPath::parse("s_other, pg_catalog")?;
+    let on_path = CatalogEnv::new(env.snapshot().clone(), &path, env.current_user())?;
+    for q in [QName::new(None, "default"), moved_parser] {
+        let mut txn = CatalogTxn::begin(&mut kv, &on_path)?;
+        let e = txn.drop_ts_parsers(false, &[q], false, false).expect_err("drop parser on path");
+        assert_eq!(
+            (e.sqlstate, e.message.as_str()),
+            (
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop text search parser \"default\" because it is required by the database system",
+            )
+        );
+        drop(txn);
+    }
+    for q in [QName::new(None, "simple"), moved_template] {
+        let mut txn = CatalogTxn::begin(&mut kv, &on_path)?;
+        let e = txn.drop_ts_parsers(true, &[q], false, false).expect_err("drop template on path");
+        assert_eq!(
+            (e.sqlstate, e.message.as_str()),
+            (
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop text search template simple because it is required by the database system",
+            )
+        );
+        drop(txn);
+    }
+    Ok(())
+}
