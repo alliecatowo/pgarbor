@@ -21,6 +21,9 @@ use crate::plan::{
 };
 use crate::pushdown::is_volatile;
 
+type NodeLayout = (Vec<BoundExpr>, Vec<OutCol>);
+type SwitchedJoinClauses = (Vec<BoundExpr>, Vec<BoundExpr>, Vec<OpRef>);
+
 impl PlannerInfo {
     /// PG `create_unique_plan`.
     pub(super) fn create_unique_plan(&mut self, st: &mut PlannerState, mut input: PlanNode, by: &UniqueBy, how: UniqueMethod, best_path: &Path) -> Result<PlanNode> {
@@ -259,7 +262,7 @@ impl PlannerInfo {
 
     /// The columns an antijoin made of a left join gives as NULL above it: those of the side that has no partner. An
     /// antijoin written as `NOT EXISTS` has none that are read.
-    fn padding(&self, join: &JoinPath, joinrel: Relids, outer: &PlanNode, inner: &PlanNode) -> Option<(Vec<BoundExpr>, Vec<OutCol>)> {
+    fn padding(&self, join: &JoinPath, joinrel: Relids, outer: &PlanNode, inner: &PlanNode) -> Option<NodeLayout> {
         let (kept, gone, node) = match join.jointype {
             JoinType::Anti => (&join.outer, &join.inner, inner),
             JoinType::RightAnti => (&join.inner, &join.outer, outer),
@@ -268,15 +271,13 @@ impl PlannerInfo {
         self.p.is_left_join_anti(joinrel, kept.relids, gone.relids).then(|| (node.vars.clone(), node.out.clone()))
     }
 
-    #[allow(clippy::type_complexity)]
-    fn finish(&self, st: &PlannerState, kind: NodeKind, layout: (Vec<BoundExpr>, Vec<OutCol>), padding: Option<(Vec<BoundExpr>, Vec<OutCol>)>, above: Vec<BoundExpr>, best_path: &Path) -> PlanNode {
+    fn finish(&self, st: &PlannerState, kind: NodeKind, layout: NodeLayout, padding: Option<NodeLayout>, above: Vec<BoundExpr>, best_path: &Path) -> PlanNode {
         let mut node = st.new_node(kind, layout.1);
         (node.vars, node.est) = (layout.0, estimate(best_path));
         self.finish_node(st, node, padding, above)
     }
 
-    #[allow(clippy::type_complexity)]
-    fn finish_node(&self, st: &PlannerState, mut node: PlanNode, padding: Option<(Vec<BoundExpr>, Vec<OutCol>)>, above: Vec<BoundExpr>) -> PlanNode {
+    fn finish_node(&self, st: &PlannerState, mut node: PlanNode, padding: Option<NodeLayout>, above: Vec<BoundExpr>) -> PlanNode {
         if let Some((vars, out)) = padding {
             let mut exprs: Vec<BoundExpr> = node.out.iter().enumerate().map(|(i, c)| BoundExpr::input_ref(i as u32, c.ty)).collect();
             exprs.extend(out.iter().map(|c| BoundExpr::null(c.ty)));
@@ -433,8 +434,7 @@ impl PlannerInfo {
     }
 
     /// PG `get_switched_clauses`: the operands of the keys, those of the outer side first, with the operator for this order.
-    #[allow(clippy::type_complexity)]
-    fn get_switched_clauses(&mut self, st: &PlannerState, join: &JoinPath, keys: &[usize], wrap_collate: bool) -> Result<(Vec<BoundExpr>, Vec<BoundExpr>, Vec<OpRef>)> {
+    fn get_switched_clauses(&mut self, st: &PlannerState, join: &JoinPath, keys: &[usize], wrap_collate: bool) -> Result<SwitchedJoinClauses> {
         let (mut outer, mut inner, mut ops) = (Vec::new(), Vec::new(), Vec::new());
         for c in keys {
             let clause = self.p.clauses[*c].clone();

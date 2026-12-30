@@ -15,6 +15,9 @@ use crate::context::ExecContext;
 use crate::plfunc;
 use crate::spi::SpiResult;
 
+/// Evaluated `USING` arguments for a dynamic PL/pgSQL query.
+pub(in crate::plpgsql) type PlQueryArgs = Vec<(Datum, TypeId)>;
+
 impl Interp {
     /// Run `body` for each row `next` gives, assigned to `targets`.
     #[allow(clippy::too_many_arguments)]
@@ -171,8 +174,7 @@ impl Interp {
     }
 
     /// The text of the query, and the arguments of EXECUTE.
-    #[allow(clippy::type_complexity)]
-    pub(in crate::plpgsql) fn query_text(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<(String, Vec<(Datum, TypeId)>)> {
+    pub(in crate::plpgsql) fn query_text(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<(String, PlQueryArgs)> {
         Ok(match q {
             PlQuery::Static(sql) => (sql.text.clone(), Vec::new()),
             PlQuery::Execute { query, using } => (self.eval_query_string(cx, query)?, self.eval_using(cx, using)?),

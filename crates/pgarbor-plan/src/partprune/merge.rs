@@ -37,6 +37,9 @@ struct Part {
     places: Vec<Option<usize>>,
 }
 
+/// A merged partition side and the paired partition indices from the two input sides.
+pub(crate) type MergedPartPairs = (Side, Vec<(Option<usize>, Option<usize>)>);
+
 /// One side of a join, divided into partitions.
 #[derive(Clone)]
 pub(crate) struct Side {
@@ -212,8 +215,7 @@ impl PartitionBounds {
 
     /// The two rels `a` and `b` as one (PG `partition_bounds_merge`), and the places of the partitions of each that are
     /// joined with each other, in the order of their keys. `None` if they cannot be joined part by part.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fn merge_pair(&self, env: &CatalogEnv, a: &Side, b: &Side, keep_a: bool, keep_b: bool) -> Result<Option<(Side, Vec<(Option<usize>, Option<usize>)>)>> {
+    pub(crate) fn merge_pair(&self, env: &CatalogEnv, a: &Side, b: &Side, keep_a: bool, keep_b: bool) -> Result<Option<MergedPartPairs>> {
         let Some(merged) = self.merge_sides(env, a.one_of_two(0), b.one_of_two(1), keep_a, keep_b)? else { return Ok(None) };
         let named = merged.named.clone();
         let parts = merged.in_order(env, self)?;

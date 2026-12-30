@@ -114,7 +114,8 @@ fn gone_with_storage(ex: &mut Executor, mtd: &TableDesc, e: &PgError) -> bool {
 /// Lock and read a member row; `None` when it is gone or, changed meanwhile, no longer meets the statement's
 /// conditions. The second value is the input row over again for a changed row ([`changed_input`]).
 /// `before_wait` runs first when another transaction is in the way, waiting or committed.
-#[allow(clippy::type_complexity)]
+type LockedMember = (Vec<Datum>, Option<Vec<Datum>>);
+
 fn lock_member(
     ex: &mut Executor,
     td: &TableDesc,
@@ -124,7 +125,7 @@ fn lock_member(
     rowid: u64,
     mode: LockMode,
     before_wait: impl FnOnce(&mut Executor) -> Result<()>,
-) -> Result<Option<(Vec<Datum>, Option<Vec<Datum>>)>> {
+) -> Result<Option<LockedMember>> {
     ex.txn().write_xid();
     let mut lock = match rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::SkipLocked) {
         Err(e) if gone_with_storage(ex, mtd, &e) => return Ok(None),
