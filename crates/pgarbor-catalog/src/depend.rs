@@ -289,6 +289,12 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             for (attnum, acl) in r.column_acls() {
                 note(ObjectAddress::column(r.oid, attnum), None, Some(acl));
             }
+            if let Some(toast) = &r.toast {
+                note(ObjectAddress::relation(toast.table), None, toast.acl.as_ref());
+                for (attnum, acl) in &toast.column_acls {
+                    note(ObjectAddress::column(toast.table, *attnum), None, Some(acl));
+                }
+            }
         }
     }
     // Indexes get no shared dependency: PG creates them with heap_create, which skips

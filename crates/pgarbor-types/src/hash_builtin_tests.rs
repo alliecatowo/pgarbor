@@ -214,10 +214,10 @@ fn hash_record_and_array_match_pg187_oracle() {
         let anon_vals = vec![f4, parse(ctx, oids::INTERVAL, "1 day"), jb];
         assert_eq!(record::hash_record_value(ctx, TypeId::RECORD, &anon_vals.into(), None).unwrap() as u32 as i32, -1555326320);
 
-        // &dyn TypeEnv entry points stay usable for range/caller reuse without FuncCtx.
+        // Context-based entry points handle intervals and empty oidvector consistently.
         let env_iv = arr(oids::INTERVAL, vec![parse(ctx, oids::INTERVAL, "1 day"), parse(ctx, oids::INTERVAL, "2 hours")]);
-        assert_eq!(crate::array::funcs::hash_array_value(ctx.env, &env_iv, None).unwrap() as u32 as i32, -1280557289);
-        assert_eq!(crate::array::funcs::hash_element(ctx.env, oids::OIDVECTOR, &parse(ctx, oids::OIDVECTOR, ""), None).unwrap() as u32 as i32, -1477818771);
+        assert_eq!(hash_array_value_ctx(ctx, &env_iv, None).unwrap() as u32 as i32, -1280557289);
+        assert_eq!(hash_element_ctx(ctx, oids::OIDVECTOR, &parse(ctx, oids::OIDVECTOR, ""), None).unwrap() as u32 as i32, -1477818771);
     });
 }
 

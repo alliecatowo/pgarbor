@@ -669,7 +669,6 @@ pub fn bind_sequence_options(b: &mut Binder, options: &[AstSequenceOption], data
     })
 }
 
-
 #[path = "ddl_objects_more.rs"]
 mod ddl_objects_more;
 pub use self::ddl_objects_more::{

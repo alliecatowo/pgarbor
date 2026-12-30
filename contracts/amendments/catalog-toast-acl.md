@@ -13,8 +13,9 @@
 
 - System catalogs' TOAST tables (`builtin::system_toasts::system_toast_table`) are persisted via
   `ExtObject::BuiltinRelationAcl`, alongside built-in relations. `snapshot::build` applies those
-  rows to system TOAST tables in `idx.regranted`, and `CatalogSnapshot::toast_tables` overlays
-  `idx.regranted` so `pg_class` and `pg_attribute` reflect the updated ACLs.
+  rows to system TOAST tables in `idx.regranted`, and both `CatalogSnapshot::relation` and
+  `CatalogSnapshot::toast_tables` overlay `idx.regranted` so `pg_class`, `pg_attribute`,
+  `has_table_privilege`, `has_column_privilege`, and `grant_resolve` reflect the updated ACLs.
 - User tables' TOAST tables are mutated through a synthesized `owner.toast_objects().0` and the
   resulting `acl` and `column_acls` are written back onto `owner.toast`.
 

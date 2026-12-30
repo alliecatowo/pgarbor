@@ -493,16 +493,6 @@ fn arraycontained_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 
 pub(crate) use crate::hash_builtin::{lacks_hash_opclass, missing_hash_function};
 
-/// PostgreSQL's default hash of one non-NULL value of type `ty` (32-bit, or 64-bit when seeded).
-pub(crate) fn hash_element(env: &dyn TypeEnv, ty: Oid, d: &Datum, seed: Option<u64>) -> Result<u64> {
-    crate::hash_builtin::hash_element_env(env, ty, d, seed)
-}
-
-/// `hash_array` body, or `hash_array_extended` when `seed` is given (the result is then 64-bit).
-pub(crate) fn hash_array_value(env: &dyn TypeEnv, a: &Array, seed: Option<u64>) -> Result<u64> {
-    crate::hash_builtin::hash_array_value_env(env, a, seed)
-}
-
 fn hash_array_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let a = array_arg(arg(args, 0)?)?;
     Ok(Datum::Int4(crate::hash_builtin::hash_array_value_ctx(ctx, a, None)? as u32 as i32))

@@ -6,7 +6,7 @@ use super::{
     cmp_multirange, cmp_range, make_multirange, make_range, multirange_arg, range_arg, range_info, range_of_multirange,
     Multirange, Range, RangeBound, Subtype,
 };
-use crate::array::funcs::hash_element;
+use crate::hash_builtin::hash_element_ctx;
 use crate::catalog_data::BuiltinProc;
 use crate::compare::{pg_hash_uint32, pg_hash_uint32_extended};
 use crate::context::{FuncCtx, TypeEnv};
@@ -52,9 +52,9 @@ pub fn lookup_prosrc(prosrc: &str) -> Option<FuncImpl> {
         "range_gt" | "multirange_gt" => |a, c| ordered(a, c, Ordering::is_gt),
         "range_ge" | "multirange_ge" => |a, c| ordered(a, c, Ordering::is_ge),
         "range_cmp" | "multirange_cmp" => |a, c| Ok(Datum::Int4(order(a, c)? as i32)),
-        "hash_range" | "hash_multirange" => |a, c| Ok(Datum::Int4(hash(c.env, &a[0], None)? as u32 as i32)),
+        "hash_range" | "hash_multirange" => |a, c| Ok(Datum::Int4(hash(c, &a[0], None)? as u32 as i32)),
         "hash_range_extended" | "hash_multirange_extended" => |a, c| match &a[1] {
-            Datum::Int8(seed) => Ok(Datum::Int8(hash(c.env, &a[0], Some(*seed as u64))? as i64)),
+            Datum::Int8(seed) => Ok(Datum::Int8(hash(c, &a[0], Some(*seed as u64))? as i64)),
             other => Err(type_mismatch("int8", other)),
         },
 
@@ -417,13 +417,13 @@ fn numeric_to_f64_no_overflow(d: &Numeric) -> Result<f64> {
 }
 
 /// PostgreSQL's hash value (`hash_range`, `hash_multirange`), or the seeded 64-bit variant.
-pub(crate) fn hash(env: &dyn TypeEnv, d: &Datum, seed: Option<u64>) -> Result<u64> {
+pub(crate) fn hash(ctx: &FuncCtx<'_>, d: &Datum, seed: Option<u64>) -> Result<u64> {
     match d {
-        Datum::Range(r) => hash_one(env, r, seed),
+        Datum::Range(r) => hash_one(ctx, r, seed),
         Datum::Multirange(m) => {
             let mut result: u64 = 1;
             for r in &m.ranges {
-                result = (result << 5).wrapping_sub(result).wrapping_add(hash_one(env, r, seed)?);
+                result = (result << 5).wrapping_sub(result).wrapping_add(hash_one(ctx, r, seed)?);
             }
             Ok(if seed.is_some() { result } else { result & u64::from(u32::MAX) })
         }
@@ -431,10 +431,10 @@ pub(crate) fn hash(env: &dyn TypeEnv, d: &Datum, seed: Option<u64>) -> Result<u6
     }
 }
 
-fn hash_one(env: &dyn TypeEnv, r: &Range, seed: Option<u64>) -> Result<u64> {
-    let subtype = range_info(env, r.type_oid)?.subtype;
+fn hash_one(ctx: &FuncCtx<'_>, r: &Range, seed: Option<u64>) -> Result<u64> {
+    let subtype = range_info(ctx.env, r.type_oid)?.subtype;
     let bound = |b: Option<&RangeBound>| match b.and_then(|b| b.value.as_ref()) {
-        Some(v) => hash_element(env, subtype, v, seed),
+        Some(v) => hash_element_ctx(ctx, subtype, v, seed),
         None => Ok(0),
     };
     let flags = u32::from(r.flags());

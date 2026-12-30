@@ -136,7 +136,7 @@ fn hash_kind(env: &dyn TypeEnv, elem: Oid, extended: bool) -> Result<HashKind> {
         _ => {
             return Err(PgError::unimplemented(
                 "TYP-38",
-                format!("hash_array of element type {}", display_name(env, elem)),
+                format!("hash of element type {}", display_name(env, elem)),
             ))
         }
     })
@@ -188,7 +188,11 @@ fn hash_aclitem(env: &dyn TypeEnv, value: &str, seed: Option<u64>) -> Result<u64
         if let Some(rest) = role.strip_prefix(extra_types::ACL_ROLE_OID) {
             return rest.parse::<u32>().map_err(|_| PgError::internal("malformed aclitem role OID"));
         }
-        let quoted = format!("\"{}\"", role.replace('"', "\"\""));
+        let quoted = if role.starts_with('"') && role.ends_with('"') && role.len() >= 2 {
+            role.to_owned()
+        } else {
+            format!("\"{}\"", role.replace('"', "\"\""))
+        };
         env.reg_lookup(RegKind::Role, &quoted)?
             .ok_or_else(|| PgError::internal(format!("unknown role \"{role}\" in aclitem hash")))
     };
@@ -227,17 +231,13 @@ fn hash_jsonb(ctx: &FuncCtx, d: &Datum, seed: Option<u64>) -> Result<u64> {
     }
 }
 
-fn require_ctx<'a>(ctx: Option<&'a FuncCtx<'a>>, what: &str) -> Result<&'a FuncCtx<'a>> {
-    ctx.ok_or_else(|| PgError::unimplemented("TYP-38", format!("hash of {what} without call context")))
-}
-
 fn hash_with_kind(
-    env: &dyn TypeEnv,
-    ctx: Option<&FuncCtx<'_>>,
+    ctx: &FuncCtx<'_>,
     kind: HashKind,
     d: &Datum,
     seed: Option<u64>,
 ) -> Result<u64> {
+    let env = ctx.env;
     match (kind, d) {
         (HashKind::Bool, Datum::Bool(b)) => hash_u32(u32::from(*b), seed),
         (HashKind::Char, Datum::Char(c)) => hash_u32((*c as i8 as i32) as u32, seed),
@@ -269,24 +269,15 @@ fn hash_with_kind(
         (HashKind::MacAddr8, Datum::MacAddr8(b)) => hash_bytes(b, seed),
         (HashKind::AclItem, Datum::Text(s)) => hash_aclitem(env, s, seed),
         (HashKind::OidVector, Datum::Array(a)) => hash_bytes(&scalar::oid_types::oidvector_bytes(a)?, seed),
-        (HashKind::Jsonb, Datum::Jsonb(_)) => hash_jsonb(require_ctx(ctx, "jsonb")?, d, seed),
+        (HashKind::Jsonb, Datum::Jsonb(_)) => hash_jsonb(ctx, d, seed),
         (HashKind::Enum(ty), Datum::Text(s)) => hash_u32(enum_type::label_oid(env, ty, s)?, seed),
-        (HashKind::Range, d) => range::funcs::hash(env, d, seed),
-        (HashKind::Array, Datum::Array(a)) => match ctx {
-            Some(c) => hash_array_value_ctx(c, a, seed),
-            None => crate::array::funcs::hash_array_value(env, a, seed),
-        },
+        (HashKind::Range, d) => range::funcs::hash(ctx, d, seed),
+        (HashKind::Array, Datum::Array(a)) => hash_array_value_ctx(ctx, a, seed),
         (HashKind::Composite(ty), Datum::Record(vals)) => {
-            record::hash_record_value(require_ctx(ctx, "composite")?, TypeId::of(ty), vals, seed)
+            record::hash_record_value(ctx, TypeId::of(ty), vals, seed)
         }
         (_, other) => Err(type_mismatch("hashable value", other)),
     }
-}
-
-/// PostgreSQL's default hash of one non-NULL value using only a `TypeEnv` (32-bit, or 64-bit seeded).
-pub(crate) fn hash_element_env(env: &dyn TypeEnv, ty: Oid, d: &Datum, seed: Option<u64>) -> Result<u64> {
-    let kind = hash_kind(env, ty, seed.is_some())?;
-    hash_with_kind(env, None, kind, d, seed)
 }
 
 /// PostgreSQL's default hash of one non-NULL record field with full `FuncCtx` support (covers `jsonb`,
@@ -317,33 +308,19 @@ pub(crate) fn hash_element_ctx(ctx: &FuncCtx<'_>, ty: Oid, d: &Datum, seed: Opti
         });
     }
     let kind = hash_kind(ctx.env, ty, seed.is_some())?;
-    hash_with_kind(ctx.env, Some(ctx), kind, d, seed)
-}
-
-fn hash_array_value_inner(
-    env: &dyn TypeEnv,
-    ctx: Option<&FuncCtx<'_>>,
-    a: &Array,
-    seed: Option<u64>,
-) -> Result<u64> {
-    let kind = hash_kind(env, a.elem, seed.is_some())?;
-    let mut result: u64 = 1;
-    for item in &a.items {
-        let h = if item.is_null() { 0 } else { hash_with_kind(env, ctx, kind, item, seed)? };
-        result = (result << 5).wrapping_sub(result).wrapping_add(h);
-    }
-    // Without a seed PG accumulates in uint32; the low half of the 64-bit fold is that value.
-    Ok(if seed.is_some() { result } else { result & u64::from(u32::MAX) })
-}
-
-/// `hash_array` / `hash_array_extended` body using only a `TypeEnv`.
-pub(crate) fn hash_array_value_env(env: &dyn TypeEnv, a: &Array, seed: Option<u64>) -> Result<u64> {
-    hash_array_value_inner(env, None, a, seed)
+    hash_with_kind(ctx, kind, d, seed)
 }
 
 /// `hash_array` / `hash_array_extended` body with full `FuncCtx` support.
 pub(crate) fn hash_array_value_ctx(ctx: &FuncCtx<'_>, a: &Array, seed: Option<u64>) -> Result<u64> {
-    hash_array_value_inner(ctx.env, Some(ctx), a, seed)
+    let kind = hash_kind(ctx.env, a.elem, seed.is_some())?;
+    let mut result: u64 = 1;
+    for item in &a.items {
+        let h = if item.is_null() { 0 } else { hash_with_kind(ctx, kind, item, seed)? };
+        result = (result << 5).wrapping_sub(result).wrapping_add(h);
+    }
+    // Without a seed PG accumulates in uint32; the low half of the 64-bit fold is that value.
+    Ok(if seed.is_some() { result } else { result & u64::from(u32::MAX) })
 }
 
 #[cfg(test)]
