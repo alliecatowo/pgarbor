@@ -84,7 +84,7 @@ fn read_regular_file_bounded(
     Ok(buf)
 }
 
-pub(crate) fn parse_oidc_from(
+pub(super) fn parse_oidc_from(
     lookup: impl Fn(&str) -> CliResult<Option<String>>,
 ) -> CliResult<Option<pgarbor_wire::auth::oidc::OidcAuth>> {
     use pgarbor_wire::auth::oidc::{
@@ -246,7 +246,7 @@ fn parse_mask_string_array(item: &toml_edit::Item, key: &str, idx: usize) -> Cli
     Ok(out)
 }
 
-pub(crate) fn parse_masking_config_toml(text: &str) -> CliResult<pgarbor_wire::config::ServerMasking> {
+pub(super) fn parse_masking_config_toml(text: &str) -> CliResult<pgarbor_wire::config::ServerMasking> {
     let doc: toml_edit::DocumentMut = text
         .parse()
         .map_err(|e| CliError::refused(format!("invalid masking config TOML: {e}")))?;
@@ -349,7 +349,7 @@ pub(crate) fn parse_masking_config_toml(text: &str) -> CliResult<pgarbor_wire::c
     })
 }
 
-pub(crate) fn load_masking_config_from(
+pub(super) fn load_masking_config_from(
     cli_path: Option<&Path>,
     lookup: impl Fn(&str) -> CliResult<Option<String>>,
 ) -> CliResult<Option<pgarbor_wire::config::ServerMasking>> {

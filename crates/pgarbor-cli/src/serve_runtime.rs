@@ -349,7 +349,7 @@ pub(crate) use config::{
     stop_runtime_workers, ReloadHookOpts,
 };
 #[cfg(test)]
-pub(crate) use config::{load_masking_config_from, parse_masking_config_toml, parse_oidc_from};
+use config::{load_masking_config_from, parse_masking_config_toml, parse_oidc_from};
 
 #[cfg(test)]
 mod tests {
