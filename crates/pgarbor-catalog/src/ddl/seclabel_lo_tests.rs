@@ -74,6 +74,18 @@ fn seclabel_large_object_lifecycle_and_unlink_clears_labels() -> Result<()> {
     assert_eq!(key.target.classoid, lo::CLASS_ID);
     assert_eq!(env.snapshot().data().seclabels.get(&key).map(String::as_str), Some("two"));
 
+    // Auditor C P1-2: pg_seclabels view exposes large object labels (objtype="large object", objname="12345").
+    let session = crate::NullSessionInfo;
+    let cfg = pgarbor_types::IoConfig::default();
+    let ctx = crate::vrel::ScanContext { env: &env, session: &session, io_config: &cfg };
+    let view_rows = crate::vrel::scan(&ctx, crate::builtin::relid::PG_SECLABELS, &crate::vrel::ScanRequest::all())?;
+    assert!(view_rows.iter().any(|r| {
+        matches!(r.first(), Some(pgarbor_types::Datum::Oid(o)) if *o == lo_oid)
+            && matches!(r.get(1), Some(pgarbor_types::Datum::Oid(c)) if *c == lo::CLASS_ID)
+            && matches!(r.get(3), Some(pgarbor_types::Datum::Text(t)) if t == "large object")
+            && matches!(r.get(5), Some(pgarbor_types::Datum::Text(n)) if n == "12345")
+    }), "missing LO row in pg_seclabels: {view_rows:?}");
+
     let vetoed = testing::run(&mut kv, &env, |t| {
         t.security_label(&ObjectAddress::new(ObjClass::LargeObject, lo_oid), &p, Some("reject-me"))
     })

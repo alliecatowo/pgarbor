@@ -25,8 +25,6 @@ mod allpaths_join;
 use self::allpaths_join::{accumulate_append_subpath, get_singleton_append_subpath, needs_limit, splits};
 pub(super) use self::allpaths_join::simplify_never_null_gates;
 pub(crate) use self::allpaths_join::{conjuncts, get_cheapest_fractional_path};
-#[allow(unused_imports)]
-pub(crate) use self::allpaths_join::returns_nothing;
 
 impl PlannerInfo {
     // -----------------------------------------------------------------------------------------

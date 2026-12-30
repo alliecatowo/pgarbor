@@ -10,7 +10,7 @@ use crate::partition::{self, PartitionBound, ResolvedBound, RowChange};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
-pub(super) const FINALIZE_HINT: &str =
+const FINALIZE_HINT: &str =
     "Use ALTER TABLE ... DETACH PARTITION ... FINALIZE to complete the pending detach operation.";
 
 std::thread_local! {
@@ -454,7 +454,7 @@ impl<'a> CatalogTxn<'a> {
 
     /// Queue the reference check for every foreign key pointing at `parent` or above it, and for the
     /// keys of partitioned tables that point at `child` itself. They run in the order of the keys.
-    pub(super) fn check_partition_removal(&mut self, parent: Oid, child: Oid, child_name: &str) -> Result<()> {
+    fn check_partition_removal(&mut self, parent: Oid, child: Oid, child_name: &str) -> Result<()> {
         let snap = self.snapshot()?;
         let mut tables = vec![parent];
         tables.extend(snap.partition_ancestors(parent));
@@ -522,7 +522,7 @@ impl<'a> CatalogTxn<'a> {
     /// Take the parent's identity off `column` throughout a departing subtree. PG
     /// `ATExecDropIdentity` recurses depth first and fails on a table that does not have it, as one
     /// does that already existed below `top` when `top` was attached.
-    pub(super) fn drop_partition_identity(&mut self, top: Oid, column: &str) -> Result<()> {
+    fn drop_partition_identity(&mut self, top: Oid, column: &str) -> Result<()> {
         let snap = self.snapshot()?;
         let mut pending = vec![top];
         while let Some(oid) = pending.pop() {

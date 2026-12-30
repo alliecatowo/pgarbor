@@ -615,7 +615,7 @@ pub(in crate::optimizer) fn simplify_never_null_gates(p: &super::super::initspla
 }
 
 /// PG `is_dummy_rel`: a `Result` that never runs, also with set-returning functions computed over it.
-pub(crate) fn returns_nothing(node: &PlanNode) -> bool {
+fn returns_nothing(node: &PlanNode) -> bool {
     use crate::plan::NodeKind;
     match &node.kind {
         NodeKind::Result(r) => r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const),

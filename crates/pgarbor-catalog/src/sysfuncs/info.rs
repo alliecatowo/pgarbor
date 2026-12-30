@@ -173,7 +173,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
                 None => Datum::Null,
             })
         }
-        // Large objects and role memberships are no `ObjClass`; neither has an object with OID 0.
+        // Role memberships are no `ObjClass`; neither large objects nor role memberships have an object with OID 0.
         "pg_describe_object" | "pg_identify_object" | "pg_identify_object_as_address"
             if matches!(arg_oid(args, 0), Some(crate::large_object::CLASS_ID | PG_AUTH_MEMBERS))
                 && arg_oid(args, 1) == Some(0) =>
@@ -1145,7 +1145,7 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
             name.map(|name| simple_ident(None, &name)).transpose()
         }
         ObjClass::Tablespace => snap.tablespace(addr.oid).map(|t| simple_ident(None, &t.name)).transpose(),
-        ObjClass::LargeObject => simple_ident(None, &addr.oid.to_string()).map(Some),
+        ObjClass::LargeObject => Ok(Some({ let oid = addr.oid.to_string(); Ident { schema: None, name: None, identity: oid.clone(), names: vec![oid], args: Vec::new() } })),
         ObjClass::OpFamily => opfamily_ident(env, addr.oid),
         ObjClass::OpClass => {
             let Some(class) = env.opclass_info(addr.oid) else { return Ok(None) };

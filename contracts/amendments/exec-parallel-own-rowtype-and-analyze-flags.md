@@ -29,7 +29,8 @@ Amends [`catalog-parallel-ddl.md`](catalog-parallel-ddl.md) for two parallel-gro
      `ForShare` on `cat:version`. Because statistics row keys are excluded from `note_catalog_write` and
      `own_stats_stamp_key` lives in `SpaceId::BRANCH_META` (not `SpaceId::CATALOG`),
      `catalog_written_this_statement()` remains false after `store::store`, so `lock_catalog_version`
-     returns `catalog_retry()` instead of leaving flags stale. Under `READ COMMITTED`, retrying the
-     statement renews the snapshot and clears the flags. `lock_catalog_version` is intentionally left
+     returns `catalog_retry()` instead of leaving flags stale. Inside `BEGIN;` blocks, `run_stmt.rs:426`
+     retries under all isolation levels (calling `renew_catalog()` under `REPEATABLE READ`/`SERIALIZABLE`)
+     and clears the flags; outside `BEGIN;`, `vacuum_in_own_transactions` retries under `READ COMMITTED`. `lock_catalog_version` is intentionally left
      unchanged so general parallel DDL in multi-statement transactions still restarts on concurrent
      catalog commits.

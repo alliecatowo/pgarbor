@@ -287,6 +287,8 @@ fn seclabels_view_rows(env: &CatalogEnv, req: &ScanRequest, schema: &'static Sys
                 format!("{}.{name}", pgarbor_types::text::format::quote_identifier(&namespace.name)?)
             };
             (if ty.is_domain() { "domain" } else { "type" }, Some(ty.namespace), objname)
+        } else if t.classoid == class_oid::PG_LARGEOBJECT {
+            ("large object", None, t.objoid.to_string())
         } else {
             continue;
         };
