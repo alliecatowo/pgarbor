@@ -929,14 +929,13 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     if (v.analyze || v.process_main) && !cx.txn.wait_for_inplace_update(&object_key(ObjKind::Relation, oid))? {
         return Ok(());
     }
-    // Last, so that the lock of the schema is held only until the commit. It is not waited for; when
-    // the lock is taken, the flags stay for the next run.
-    if (v.analyze || v.process_main)
-        && cx.se.env.snapshot().has_stale_class_flags(oid)
-        && cx.txn.try_lock_ddl(false)?
-        && !cx.txn.catalog_moved_on()?
-    {
-        crate::ddl_driver::run_ddl(cx, move |d| d.clear_sticky_flags(oid))?;
+    // Last, so the schema lock is held only until commit; parallel DDL shares it (`ForShare`).
+    if (v.analyze || v.process_main) && cx.se.env.snapshot().has_stale_class_flags(oid) {
+        let own = crate::ddl_driver::own_relation(cx, oid)?;
+        crate::ddl_driver::with_parallel_ddl(cx, true, |cx| {
+            if own || (cx.txn.try_lock_ddl(false)? && !cx.txn.catalog_moved_on()?) { crate::ddl_driver::run_ddl(cx, move |d| d.clear_sticky_flags(oid))?; }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -1202,6 +1201,7 @@ fn summarize_brin(cx: &mut ExecContext, table: Oid) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)] mod analyze_parallel_tests;
 #[cfg(test)]
 mod tests {
     use super::Sampler;
