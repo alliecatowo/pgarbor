@@ -83,3 +83,7 @@ fn wave80_parser_explain_and_vector_index_smoke() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "session_utility_wave81_tests.rs"]
+mod session_utility_wave81_tests;

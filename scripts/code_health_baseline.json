@@ -12,7 +12,7 @@
   "large_fn_loc_limit": 250,
   "new_file_loc_limit": 800,
   "ratchets": {
-    "allow_attrs": 246,
+    "allow_attrs": 116,
     "allow_attrs_by_lint": {
       "clippy::approx_constant": 1,
       "clippy::eq_op": 1,
@@ -20,15 +20,11 @@
       "clippy::module_inception": 1,
       "clippy::should_implement_trait": 1,
       "clippy::too_many_arguments": 89,
-      "clippy::type_complexity": 6,
       "dead_code": 2,
       "non_camel_case_types": 2,
-      "non_snake_case": 1,
       "non_upper_case_globals": 1,
       "unreachable_code": 7,
-      "unused_imports": 15,
-      "unused_mut": 4,
-      "unused_variables": 108
+      "unused_mut": 4
     },
     "contrib_controls_overlap": 0,
     "large_files": {
@@ -38,28 +34,19 @@
       "crates/pgarbor-pgdata/src/builtin/system_rels.rs": 3590,
       "crates/pgarbor-pgdata/src/catalog_data/operators.rs": 807,
       "crates/pgarbor-pgdata/src/catalog_data/procs.rs": 3515,
-      "crates/pgarbor-sql/src/parser_tests.rs": 1494,
-      "crates/pgarbor-wire/tests/it/tls_enterprise.rs": 2339,
-      "crates/pgarbor/src/guc_table.rs": 5605,
-      "crates/pgarbor/tests/it/pgvector.rs": 2214,
-      "crates/pgarbor/tests/it/wave21_perf.rs": 1233,
-      "crates/pgarbor/tests/it/wave23_contrib_parity.rs": 1788
+      "crates/pgarbor/src/guc_table.rs": 5605
     },
     "large_functions": {},
     "packaging_version_drift": [],
     "parser_nul_markers": 89,
     "parser_rs_loc": 561,
-    "unchecked_abs_count": 31,
+    "unchecked_abs_count": 24,
     "unchecked_abs_files": [
-      "crates/pgarbor-catalog/src/deparse.rs",
       "crates/pgarbor-exec/src/vector_index_hnsw_mem.rs",
       "crates/pgarbor-exec/src/vector_index_simd.rs",
-      "crates/pgarbor-exec/src/window_funcs.rs",
       "crates/pgarbor-types/src/contrib/btree_gist.rs",
       "crates/pgarbor-types/src/contrib/cube.rs",
       "crates/pgarbor-types/src/contrib/earthdistance.rs",
-      "crates/pgarbor-types/src/datetime/funcs.rs",
-      "crates/pgarbor-types/src/datetime/time.rs",
       "crates/pgarbor-types/src/formatting_num_funcs.rs",
       "crates/pgarbor-types/src/geometry/math.rs",
       "crates/pgarbor-types/src/geometry/ops.rs",

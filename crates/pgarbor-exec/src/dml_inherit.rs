@@ -111,11 +111,11 @@ fn gone_with_storage(ex: &mut Executor, mtd: &TableDesc, e: &PgError) -> bool {
         || crate::utility::latest_catalog(ex.cx).is_ok_and(|now| now.relation(mtd.oid).is_none())
 }
 
+type LockedMember = (Vec<Datum>, Option<Vec<Datum>>);
+
 /// Lock and read a member row; `None` when it is gone or, changed meanwhile, no longer meets the statement's
 /// conditions. The second value is the input row over again for a changed row ([`changed_input`]).
 /// `before_wait` runs first when another transaction is in the way, waiting or committed.
-type LockedMember = (Vec<Datum>, Option<Vec<Datum>>);
-
 fn lock_member(
     ex: &mut Executor,
     td: &TableDesc,
