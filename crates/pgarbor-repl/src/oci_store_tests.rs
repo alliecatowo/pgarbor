@@ -510,6 +510,44 @@ fn manifest_json_parser_hardening() {
     assert_eq!(parse_manifest_layer_descriptor(&too_big, MAX_MANIFEST_BYTES).unwrap_err().sqlstate, SqlState::DATA_CORRUPTED);
 }
 
+fn read_http_request(s: &mut std::net::TcpStream) {
+    let mut req = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    let hdr_end = loop {
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                req.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos;
+                }
+            }
+        }
+    };
+    let headers = String::from_utf8_lossy(&req[..hdr_end]);
+    let content_length = headers.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("content-length") {
+            v.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+    if let Some(cl) = content_length {
+        let mut have = req.len().saturating_sub(hdr_end + 4);
+        while have < cl {
+            let need = (cl - have).min(chunk.len());
+            match s.read(&mut chunk[..need]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => have += n,
+            }
+        }
+    } else if s.set_nonblocking(true).is_ok() {
+        while matches!(s.read(&mut chunk), Ok(n) if n > 0) {}
+        let _ = s.set_nonblocking(false);
+    }
+}
+
 #[test]
 fn put_status_restricted_and_digest_verified() {
     let data = b"oci-put-test-payload";
@@ -520,17 +558,19 @@ fn put_status_restricted_and_digest_verified() {
         std::thread::spawn(move || {
             // 1: POST upload -> 202
             if let Ok((mut s, _)) = listener.accept() {
-                let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf);
+                read_http_request(&mut s);
                 let _ = s.write_all(
                     b"HTTP/1.1 202 Accepted\r\nLocation: /v2/pgarbor/db/blobs/uploads/1\r\nContent-Length: 0\r\n\r\n",
                 );
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Write);
             }
             // 2: PUT upload -> scripted response
             if let Ok((mut s, _)) = listener.accept() {
-                let mut buf = [0u8; 2048];
-                let _ = s.read(&mut buf);
+                read_http_request(&mut s);
                 let _ = s.write_all(put_resp.as_bytes());
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Write);
             }
         });
         format!("http://{addr}")
@@ -584,16 +624,18 @@ fn put_status_restricted_and_digest_verified() {
             for _ in 0..2 {
                 // HEAD empty config + HEAD manifest blob -> 200 present
                 if let Ok((mut s, _)) = listener.accept() {
-                    let mut buf = [0u8; 1024];
-                    let _ = s.read(&mut buf);
+                    read_http_request(&mut s);
                     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    let _ = s.flush();
+                    let _ = s.shutdown(std::net::Shutdown::Write);
                 }
             }
             // PUT manifest -> scripted response
             if let Ok((mut s, _)) = listener.accept() {
-                let mut buf = [0u8; 2048];
-                let _ = s.read(&mut buf);
+                read_http_request(&mut s);
                 let _ = s.write_all(put_resp.as_bytes());
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Write);
             }
         });
         format!("http://{addr}")
