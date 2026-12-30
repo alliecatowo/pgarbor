@@ -1,4 +1,12 @@
 use super::*;
+use crate::extra_stmt::{
+    AlterDatabaseAction, AlterDefaultPrivileges, AlterDomainAction, AlterMatViewAction,
+    AlterSequenceAction, ColumnAttrAction, DatabaseOption, DatabaseOptionValue, DefaultAclObject,
+    GrantedRole, MaintenanceTarget, MatViewCmd, ReindexKind, RelOptionAction, RoleOptionAst,
+    RoleStmtKind, SequenceOptionAst, TxnCommandKind,
+};
+use pgarbor_catalog::ddl::spec::IndexColumnSpec;
+use pgarbor_catalog::ddl::tablespace::MovedKind;
 use sqlparser::tokenizer::{Location, Span, Tokenizer};
 
 /// Tokenize a chunk and terminate it with EOF, as `parser::parse` does.
