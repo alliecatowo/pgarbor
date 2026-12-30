@@ -215,17 +215,22 @@ fn append_sort_subplan_args(
     Ok(())
 }
 
+struct WrapOutputCtx<'a> {
+    exprs: &'a [BoundExpr],
+    mask: &'a BoundExpr,
+    scope: Scope<'a>,
+    sc_up: Scope<'a>,
+    sc_keys: Scope<'a>,
+}
+
 fn wrap_output_items(
     st: &PlannerState<'_>,
     node: &PlanNode,
     pend: &Pending,
-    exprs: &[BoundExpr],
-    mask: &BoundExpr,
-    scope: Scope<'_>,
-    sc_up: Scope<'_>,
-    sc_keys: Scope<'_>,
+    ctx: &WrapOutputCtx<'_>,
     items: &mut [String],
 ) {
+    let WrapOutputCtx { exprs, mask, scope, sc_up, sc_keys } = *ctx;
     let wrap_merge_on_self = matches!(&node.kind, NodeKind::Sort(_)) && !pend.merge_sort_exprs.is_empty();
     let from_setop_result = matches!(&node.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result) && under_setop_append(&p.input));
     let merge_append_result_keys: Vec<BoundExpr> = match &node.kind {
@@ -332,16 +337,21 @@ fn insert_attr_extras(
     Ok(())
 }
 
+pub(super) struct VerboseOutputCtx<'a> {
+    pub level: u32,
+    pub sc_up: Scope<'a>,
+    pub sc_keys: Scope<'a>,
+    pub windows: &'a [(BoundExpr, WindowText)],
+}
+
 pub(super) fn push_verbose_output_prop(
     st: &PlannerState<'_>,
     node: &PlanNode,
     pend: &Pending,
-    level: u32,
-    sc_up: Scope<'_>,
-    sc_keys: Scope<'_>,
-    windows: &[(BoundExpr, WindowText)],
+    ctx: &VerboseOutputCtx<'_>,
     props: &mut Vec<Prop>,
 ) -> Result<()> {
+    let VerboseOutputCtx { level, sc_up, sc_keys, windows } = *ctx;
     let Some(src) = select_output_src(st, node, pend, level) else {
         if pend.dml_cols.is_none() && pend.merge_cols.is_none() && !pend.row_change {
             let (attr_extras, join_order) = attr_needed_extras(st, node, level, &[], sc_up.outer, pend.has_parent);
@@ -434,7 +444,7 @@ pub(super) fn push_verbose_output_prop(
         }
         append_seq_scan_extras(st, node, pend, exprs, scope, windows, &mut items)?;
         append_sort_subplan_args(st, node, exprs, &mask, scope, windows, &mut items)?;
-        wrap_output_items(st, node, pend, exprs, &mask, scope, sc_up, sc_keys, &mut items);
+        wrap_output_items(st, node, pend, &WrapOutputCtx { exprs, mask: &mask, scope, sc_up, sc_keys }, &mut items);
         let (attr_extras, join_order) = if pend.dml_cols.is_none() && pend.merge_cols.is_none() && !pend.row_change {
             attr_needed_extras(st, node, lvl, exprs, scope.outer, pend.has_parent)
         } else {

@@ -487,7 +487,12 @@ pub(crate) fn scan_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logical
         crate::partition_agg::note_scan(st, lp.level, scan.rt_index, parent.oid, &tree)?;
     }
     let mut prune = if inputs.len() > 1 { prune_tree_of(st, scan.rt_index, parent, &quals, &tree)? } else { None };
-    let partition_order = partition_order_of(st, scan.rt_index, parent, &tree, &vars, &quals, goal, &equal)?;
+    let partition_order = partition_order_of(
+        st,
+        PartitionOrderInput { rt: scan.rt_index, parent, tree: &tree, vars: &vars, quals: &quals },
+        goal,
+        &equal,
+    )?;
     let (inputs, partition_order) = match partition_order {
         Some(order) => {
             let shape = Shape { vars: vars.clone(), out: out.clone(), rels: vec![scan.rt_index], ..Shape::default() };
@@ -619,18 +624,22 @@ pub(crate) fn fixes_boolean(q: &BoundExpr, key: &BoundExpr) -> bool {
     key.ty == TypeId::BOOL && crate::partitionwise::same(q, key)
 }
 
+struct PartitionOrderInput<'a> {
+    rt: u32,
+    parent: &'a TableRef,
+    tree: &'a [Member],
+    vars: &'a [BoundExpr],
+    quals: &'a [BoundExpr],
+}
+
 /// The order in which the partitions `tree` follow each other, if their bounds do not interleave.
-#[allow(clippy::too_many_arguments)]
 fn partition_order_of(
     st: &mut PlannerState,
-    rt: u32,
-    parent: &TableRef,
-    tree: &[Member],
-    vars: &[BoundExpr],
-    quals: &[BoundExpr],
+    input: PartitionOrderInput<'_>,
     goal: &Goal,
     equal: &Rc<Equal>,
 ) -> Result<Option<PartitionOrder>> {
+    let PartitionOrderInput { rt, parent, tree, vars, quals } = input;
     let snap = st.ctx.env.snapshot().clone();
     if goal.order.is_empty() {
         return Ok(None);

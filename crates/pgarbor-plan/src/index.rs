@@ -73,7 +73,7 @@ pub(crate) use index_candidates::{
     allowed, candidates, catalog_choices, choices, index_only, is_unread, mark_unread, name_unread,
     unread_attnum, Candidate, Choice, Pick,
 };
-use index_candidates::{best_way, bitmap_candidates, direct_cost, direct_scans, tids, Way};
+use index_candidates::{best_way, bitmap_candidates, direct_cost, direct_scans, tids, Way, WayCandidates};
 use index_classify::collect_infos;
 use index_match::fix_indexqual_operand;
 use index_types::{Cmp, KeyIdentity, DEFAULT_EQ_SEL};
@@ -298,12 +298,8 @@ pub(crate) fn index_ref(idx: &Index) -> IndexRef {
     }
 }
 
-/// Index scan node over `idx` with the chosen match (or none: an ordered full index scan).
-fn index_scan_node(
-    st: &PlannerState,
-    scan: &LogicalScan,
-    table: &TableRef,
-    idx: &Index,
+struct IndexScanSpec<'c> {
+    idx: &'c Index,
     m: Option<IndexMatch>,
     direction: ScanDirection,
     ordering: Vec<SortKeySpec>,
@@ -311,7 +307,16 @@ fn index_scan_node(
     out: Vec<OutCol>,
     vars: Vec<BoundExpr>,
     base: f64,
+}
+
+/// Index scan node over `idx` with the chosen match (or none: an ordered full index scan).
+fn index_scan_node(
+    st: &PlannerState,
+    scan: &LogicalScan,
+    table: &TableRef,
+    spec: IndexScanSpec<'_>,
 ) -> PlanNode {
+    let IndexScanSpec { idx, m, direction, ordering, index_only, out, vars, base } = spec;
     let ncols = out.len();
     let width = cost::output_width(&out);
     let index = index_ref(idx);
@@ -343,16 +348,21 @@ fn index_scan_node(
     n
 }
 
-fn direct_scan_node(
-    st: &PlannerState,
-    scan: &LogicalScan,
-    table: &TableRef,
-    d: Direct,
+struct DirectScanSpec<'c> {
+    d: Direct<'c>,
     ordering: Vec<SortKeySpec>,
     index_only: Option<IndexOnly>,
     out: Vec<OutCol>,
     vars: Vec<BoundExpr>,
+}
+
+fn direct_scan_node(
+    st: &PlannerState,
+    scan: &LogicalScan,
+    table: &TableRef,
+    spec: DirectScanSpec<'_>,
 ) -> PlanNode {
+    let DirectScanSpec { d, ordering, index_only, out, vars } = spec;
     let width = cost::output_width(&out);
     // Rows that will be locked or changed keep the conditions of a partial predicate, since they are checked again
     // against newer row versions.
@@ -478,7 +488,15 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
             match &wanted.pick {
                 None => {
                     let bitmap = bitmap()?;
-                    best_way(st.ctx.env, options, &st.subplans, scan, wanted, rel, &all, &direct, bitmap, tids)
+                    best_way(
+                        st.ctx.env,
+                        options,
+                        &st.subplans,
+                        scan,
+                        wanted,
+                        rel,
+                        WayCandidates { all: &all, direct: &direct, bitmap, tids },
+                    )
                 }
                 Some(Pick::Seq) => Some(Way::Seq),
                 Some(Pick::Index(oid, dir)) => all.iter().position(|c| c.idx.oid == *oid && c.dir == *dir).map(Way::Index),
@@ -497,7 +515,12 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
             let cost = direct_cost(rel, &d, only.is_some());
             let rows = cost::estimate_scan_rows(st, scan)?;
             let ordering = if d.search.order_by.is_empty() { Vec::new() } else { wanted.keys.clone() };
-            let mut n = direct_scan_node(st, scan, table, d, ordering, only, out, vars);
+            let mut n = direct_scan_node(
+                st,
+                scan,
+                table,
+                DirectScanSpec { d, ordering, index_only: only, out, vars },
+            );
             n.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: n.est.width };
             return Ok(Some(n));
         }
@@ -520,7 +543,12 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
             None => scan.quals.retain(|q| !implied(st.ctx.env, &predicate, q)),
         }
     }
-    let mut n = index_scan_node(st, &scan, table, idx, m, dir, ordering, only, out, vars, base);
+    let mut n = index_scan_node(
+        st,
+        &scan,
+        table,
+        IndexScanSpec { idx, m, direction: dir, ordering, index_only: only, out, vars, base },
+    );
     if let Some(c) = cost {
         n.est = Estimate { startup_cost: c.startup, total_cost: c.total, rows, width: n.est.width };
     }
@@ -562,7 +590,15 @@ fn catalog_index_scan(
             if all.is_empty() && bitmap.is_none() {
                 return Ok(None);
             }
-            match best_way(st.ctx.env, &st.ctx.options, &st.subplans, scan, wanted, &rel, &all, &[], bitmap, Vec::new()) {
+            match best_way(
+                st.ctx.env,
+                &st.ctx.options,
+                &st.subplans,
+                scan,
+                wanted,
+                &rel,
+                WayCandidates { all: &all, direct: &[], bitmap, tids: Vec::new() },
+            ) {
                 Some(Way::Index(i)) => i,
                 Some(Way::Bitmap(path)) => return Ok(Some(path.heap_scan(st, scan, table, out.to_vec(), vars.to_vec(), &rel))),
                 _ => return Ok(None),
@@ -577,7 +613,21 @@ fn catalog_index_scan(
     let cost = scan_cost::index_scan(&rel, &search, c.left(st.ctx.env, &scan.quals), c.only.is_some());
     let rows = rel.rows(&scan.quals);
     let Candidate { idx, m, dir, ordering, only, .. } = c;
-    let mut n = index_scan_node(st, scan, table, idx, m, dir, ordering, only, out.to_vec(), vars.to_vec(), rows);
+    let mut n = index_scan_node(
+        st,
+        scan,
+        table,
+        IndexScanSpec {
+            idx,
+            m,
+            direction: dir,
+            ordering,
+            index_only: only,
+            out: out.to_vec(),
+            vars: vars.to_vec(),
+            base: rows,
+        },
+    );
     n.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: n.est.width };
     Ok(Some(n))
 }

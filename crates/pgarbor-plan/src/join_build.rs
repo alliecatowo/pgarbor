@@ -362,17 +362,22 @@ pub(super) fn finish_join(st: &PlannerState, j: &LogicalJoin, node: PlanNode, sw
     Ok(p)
 }
 
+pub(super) struct NestedLoopSpec {
+    pub qual: Option<BoundExpr>,
+    pub inner_params: Vec<BoundExpr>,
+    pub nkeys: usize,
+    pub nother: usize,
+}
+
 /// Build a NestedLoop node over physical inputs (layout and estimate filled in).
 pub(super) fn build_nested_loop(
     st: &PlannerState,
     jt: JoinType,
     outer: PlanNode,
     inner: PlanNode,
-    qual: Option<BoundExpr>,
-    inner_params: Vec<BoundExpr>,
-    nkeys: usize,
-    nother: usize,
+    spec: NestedLoopSpec,
 ) -> Result<PlanNode> {
+    let NestedLoopSpec { qual, inner_params, nkeys, nother } = spec;
     let est = join_estimate("nestloop", &outer, &inner, jt, nkeys, nother)?;
     let (vars, out) = join_layout(&outer, &inner, jt);
     let ordering = outer.ordering.clone();

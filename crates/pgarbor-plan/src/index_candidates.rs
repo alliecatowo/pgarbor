@@ -7,7 +7,7 @@ use pgarbor_sql::ir::{BoolOp, BoundExpr, ColumnRef, ExprKind};
 use pgarbor_types::TypeId;
 
 use super::index_classify::collect_infos;
-use super::index_match::{build_match, index_ordering, index_usable};
+use super::index_match::{build_match, index_ordering, index_usable, IndexOrderSpec};
 use super::index_types::IndexMatch;
 use crate::bitmap::{self, Direct};
 use crate::bitmap_paths::{self, Path};
@@ -97,8 +97,16 @@ pub(crate) fn candidates<'c>(
             })
         };
         let fixed = idx.key_columns().iter().take(fixed).position(sorted_by).unwrap_or(fixed);
-        let ordering =
-            |dir| index_ordering(env, idx.key_columns(), &usable.exprs, fixed, rt, dir, table, &wanted.keys, &simplified);
+        let order_spec = IndexOrderSpec {
+            keys: idx.key_columns(),
+            exprs: &usable.exprs,
+            skip: fixed,
+            rt,
+            table,
+            wanted: &wanted.keys,
+            simplified: &simplified,
+        };
+        let ordering = |dir| index_ordering(env, &order_spec, dir);
         let only = index_only(st, scan, idx, &usable.predicate);
         let forward = ordering(ScanDirection::Forward);
         let mut found = Vec::with_capacity(2);
@@ -348,6 +356,14 @@ pub(super) fn bitmap_by(quals: &[BoundExpr], uses: Vec<BoundExpr>) -> Vec<BoundE
     out
 }
 
+/// Candidate access paths compared by [`best_way`].
+pub(super) struct WayCandidates<'a, 'c> {
+    pub all: &'a [Candidate<'c>],
+    pub direct: &'a [(Direct<'c>, Option<IndexOnly>)],
+    pub bitmap: Option<Path<'c>>,
+    pub tids: Vec<TidSearch>,
+}
+
 /// The cheapest way to read the table for what is `wanted` of its rows, `None` if there is none.
 pub(super) fn best_way<'c>(
     env: &CatalogEnv,
@@ -356,11 +372,9 @@ pub(super) fn best_way<'c>(
     scan: &LogicalScan,
     wanted: &Wanted,
     rel: &RelEstimate,
-    all: &[Candidate],
-    direct: &[(Direct, Option<IndexOnly>)],
-    bitmap: Option<Path<'c>>,
-    tids: Vec<TidSearch>,
+    candidates: WayCandidates<'_, 'c>,
 ) -> Option<Way<'c>> {
+    let WayCandidates { all, direct, bitmap, tids } = candidates;
     let quals = &scan.quals;
     let rows = rel.rows(quals);
     let mut best: Option<(u32, Cost, Way<'c>)> = None;

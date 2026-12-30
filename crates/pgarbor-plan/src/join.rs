@@ -51,7 +51,7 @@ use pgarbor_types::{oids, TypeId};
 use crate::context::PlannerState;
 use crate::cost;
 use crate::explain_fmt::is_disabled;
-use crate::join_cost::{hash_table, hashed, keeps_rows, merged, nested, remembered, InnerRows, Input, Pairs, Remembered};
+use crate::join_cost::{hash_table, hashed, keeps_rows, merged, nested, remembered, InnerRows, Input, MergeCostParams, Pairs, Remembered};
 use crate::join_size;
 use crate::relstats::clamp_rows;
 use crate::scan_cost::Cost;
@@ -329,7 +329,8 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, fraction: f64) -> Resul
             (jt, _) => jt,
         };
         let allow_keyless_full = if swapped { !forward_ok && reverse_ok } else { forward_ok };
-        join_ways(st, seen, outer, inner, &quals, &residual, swapped, allow_keyless_full, &mut offer)?;
+        let way_ctx = JoinWayContext { join: seen, quals: &quals, residual: &residual, swapped, allow_keyless_full };
+        join_ways(st, &way_ctx, outer, inner, &mut offer)?;
     }
     let Some(way) = best else { return Err(PgError::internal("no way to join two inputs")) };
 
@@ -348,7 +349,7 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, fraction: f64) -> Resul
             if kept && !unread {
                 inner = materialized(st, inner)?;
             }
-            build_nested_loop(st, seen, outer, inner, qual, Vec::new(), 0, nother)?
+            build_nested_loop(st, seen, outer, inner, NestedLoopSpec { qual, inner_params: Vec::new(), nkeys: 0, nother })?
         }
         Method::Search { lookup, remembered } => {
             let Lookup { mut inner, params, rest } = *lookup;
@@ -357,7 +358,7 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, fraction: f64) -> Resul
             }
             let nother = rest.len();
             let qual = crate::qual_order::filter(st, rest);
-            build_nested_loop(st, seen, outer, inner, qual, params, 0, nother)?
+            build_nested_loop(st, seen, outer, inner, NestedLoopSpec { qual, inner_params: params, nkeys: 0, nother })?
         }
         Method::Merge { sorted, kept } => {
             let [first, second] = *sorted;
@@ -393,18 +394,23 @@ struct JoinSide<'a> {
     ops: &'a [OpRef],
 }
 
+struct JoinWayContext<'a> {
+    join: JoinType,
+    quals: &'a [BoundExpr],
+    residual: &'a [BoundExpr],
+    swapped: bool,
+    allow_keyless_full: bool,
+}
+
 /// Offer every way to join with `outer` as the outer side (PG `add_paths_to_joinrel`).
 fn join_ways(
     st: &mut PlannerState,
-    join: JoinType,
+    ctx: &JoinWayContext<'_>,
     outer: &JoinSide<'_>,
     inner: &JoinSide<'_>,
-    quals: &[BoundExpr],
-    residual: &[BoundExpr],
-    swapped: bool,
-    allow_keyless_full: bool,
     offer: &mut dyn FnMut(JoinWay),
 ) -> Result<()> {
+    let JoinWayContext { join, quals, residual, swapped, allow_keyless_full } = *ctx;
     let options = &st.ctx.options;
     let (work_mem, hash_mem) = (options.work_mem, options.hash_mem);
     let (keep, remember) = (options.enable_material, options.enable_memoize);
@@ -456,7 +462,7 @@ fn join_ways(
                     once: first_only.is_some() && residual.is_empty(),
                     may_keep: keep,
                 };
-                let merge = merged(*left, *right, spans, pairs, nkeys, filter, how, work_mem);
+                let merge = merged(*left, *right, pairs, MergeCostParams { spans, keys: nkeys, filter, how, memory: work_mem });
                 let sorted = [(sorts_left, 0), (sorts_right, 1)].map(|(sorts, side)| if *sorts { None } else { presorted[side].clone() });
                 let method = Method::Merge { sorted: Box::new(sorted), kept: merge.kept };
                 offer(JoinWay { swapped, unique, method, cost: merge.cost, disabled: left_off + right_off + merge_off });
@@ -568,7 +574,7 @@ pub(crate) use join_lateral::rewrite_nestloop_params;
 use join_build::{
     build_nested_loop, connected, equi_candidate, finish_join, has_filter, hashable, is_equality,
     item_is_dependent, item_rows, look_up, make_join, memoized, operators, ordering_matches,
-    plan_hash_join, plan_merge_join, sort_spec, take_item, two_types_in, Lookup,
+    plan_hash_join, plan_merge_join, sort_spec, take_item, two_types_in, Lookup, NestedLoopSpec,
 };
 use join_lateral::{map_exprs_in_node, plan_lateral_join};
 #[cfg(test)]

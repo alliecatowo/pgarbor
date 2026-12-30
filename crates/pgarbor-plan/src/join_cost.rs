@@ -206,8 +206,19 @@ pub(crate) struct InnerRows {
     pub may_keep: bool,
 }
 
-/// A merge join on `keys` keys of the sorted inputs.
-pub(crate) fn merged(outer: Input, inner: Input, spans: [Span; 2], pairs: Pairs, keys: usize, filter: f64, how: InnerRows, memory: f64) -> Merged {
+/// Cost parameters for a merge join beyond the two inputs and pair cardinality.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MergeCostParams {
+    pub spans: [Span; 2],
+    pub keys: usize,
+    pub filter: f64,
+    pub how: InnerRows,
+    pub memory: f64,
+}
+
+/// A merge join on `params.keys` keys of the sorted inputs.
+pub(crate) fn merged(outer: Input, inner: Input, pairs: Pairs, params: MergeCostParams) -> Merged {
+    let MergeCostParams { spans, keys, filter, how, memory } = params;
     let [outer_span, inner_span] = spans;
     let skipped = [(outer.rows * outer_span.start).round_ties_even(), (inner.rows * inner_span.start).round_ties_even()];
     let read = [clamp_rows(outer.rows * outer_span.end), clamp_rows(inner.rows * inner_span.end)];
