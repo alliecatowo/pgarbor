@@ -594,8 +594,8 @@ impl<'a> CatalogTxn<'a> {
                     return Err(PgError::new(SqlState::INTERNAL_ERROR, "cannot refresh version of default collation")
                         .with_hint("Use ALTER DATABASE ... REFRESH COLLATION VERSION instead."));
                 }
-                if self.require_owner(&addr).is_err() {
-                    return Err(errors::must_be_owner("collation", &name.display()));
+                if let Err(e) = self.require_owner(&addr) {
+                    return Err(if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE { errors::must_be_owner("collation", &name.display()) } else { e });
                 }
                 // The version of a builtin collation is the actual one.
                 let Some(ExtObject::Collation(mut c)) = self.ext_object(oid) else {
@@ -687,12 +687,15 @@ impl<'a> CatalogTxn<'a> {
 
     /// A superuser's `UPDATE pg_collation SET collversion`. `false` when the collation is gone.
     pub fn set_collation_version(&mut self, oid: Oid, version: Option<String>) -> Result<bool> {
-        let Some(ExtObject::Collation(mut c)) = self.ext_object(oid) else {
-            // Built-in collations are compiled in and have no stored row to change.
-            if oid < FIRST_NORMAL_OID {
-                return Err(PgError::unimplemented("CAT-35", "updating a built-in collation"));
+        let mut c = match self.ext_object(oid) {
+            Some(ExtObject::Collation(c)) => c,
+            None if oid < FIRST_NORMAL_OID => {
+                let Some(i) = self.env()?.collation_info(oid) else { return Ok(false) };
+                Collation { oid: i.oid, name: i.name, namespace: i.namespace, owner: i.owner, provider: i.provider,
+                    deterministic: i.deterministic, encoding: i.encoding, collate: i.collate, ctype: i.ctype,
+                    locale: i.locale, icu_rules: i.icu_rules, version: i.version }
             }
-            return Ok(false);
+            _ => return Ok(false),
         };
         c.version = version;
         self.put_ext(ExtObject::Collation(c))?;
@@ -712,8 +715,8 @@ impl<'a> CatalogTxn<'a> {
         // when no member has to move or the extension already is there.
         let target = env.namespace_oid(schema)?;
         self.require_schema_create(target)?;
-        if self.require_owner(&ObjectAddress::new(ObjClass::Extension, oid)).is_err() {
-            return Err(errors::must_be_owner("extension", name));
+        if let Err(e) = self.require_owner(&ObjectAddress::new(ObjClass::Extension, oid)) {
+            return Err(if e.sqlstate == SqlState::INSUFFICIENT_PRIVILEGE { errors::must_be_owner("extension", name) } else { e });
         }
         let (source, relocatable, maybe_user_ext) = match env.snapshot().user_extension(oid).cloned() {
             Some(e) => (e.namespace, e.relocatable, Some(e)),
@@ -722,22 +725,19 @@ impl<'a> CatalogTxn<'a> {
                 None => return Err(errors::cache_lookup_failed("extension", oid)),
             },
         };
-        if target == source {
-            return Ok(());
-        }
-        let refused = || PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("extension \"{name}\" does not support SET SCHEMA"));
-        if !relocatable {
-            return Err(refused());
-        }
-        let Some(mut extension) = maybe_user_ext else {
-            return Err(refused());
-        };
-        if extension.members.contains(&ObjectAddress::new(ObjClass::Namespace, target)) {
+        if maybe_user_ext.as_ref().is_some_and(|e| e.members.contains(&ObjectAddress::new(ObjClass::Namespace, target))) {
             return Err(PgError::new(
                 SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
                 format!("cannot move extension \"{name}\" into schema \"{schema}\" because the extension contains the schema"),
             ));
         }
+        if target == source {
+            return Ok(());
+        }
+        let refused = || PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("extension \"{name}\" does not support SET SCHEMA"));
+        let Some(mut extension) = maybe_user_ext.filter(|_| relocatable) else {
+            return Err(refused());
+        };
         for member in extension.members.clone() {
             let env = self.env()?;
             let snap = env.snapshot();
