@@ -599,7 +599,13 @@ impl Session {
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let qid = crate::query_id::query_id(&query_text);
                 let rows = output.rows.len() as i64;
-                pgss.record_exec(s.user_oid, s.database_oid, qid, true, &query_text, elapsed_ms, rows);
+                let key = crate::pg_stat_statements::PgssKey {
+                    userid: s.user_oid,
+                    dbid: s.database_oid,
+                    queryid: qid,
+                    toplevel: true,
+                };
+                pgss.record_exec(key, &query_text, elapsed_ms, rows);
             }
             s.filter_client_notices(&mut output.notices);
             // PG pipelining: after the first Execute the implicit transaction lasts until Sync.

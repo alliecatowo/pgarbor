@@ -93,7 +93,7 @@ impl Mpi {
 mod key_math;
 use key_math::{
     elgamal_decrypt_blinded, limbs_to_be_fixed, power, rsa_decrypt_blinded, sample_blind,
-    sample_rsa_blind,
+    sample_rsa_blind, ElGamalKey,
 };
 #[cfg(test)]
 use key_math::mod_inv;
@@ -365,7 +365,13 @@ impl Key {
                 let x = self.secret.first().ok_or(Fault::Math)?.number();
                 let s = sample_blind(&p)?;
                 let b = sample_blind(&p)?;
-                let plain = elgamal_decrypt_blinded(&c1, &c2, &p, &g, &y, &x, &s, &b)?;
+                let plain = elgamal_decrypt_blinded(
+                    &c1,
+                    &c2,
+                    &ElGamalKey { p: &p, g: &g, y: &y, x: &x },
+                    &s,
+                    &b,
+                )?;
                 (p_mpi.data.len(), plain)
             }
             RSA | RSA_ENCRYPT => {

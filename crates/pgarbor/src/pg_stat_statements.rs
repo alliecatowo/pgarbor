@@ -262,21 +262,11 @@ impl PgssStore {
         self.enabled.store(enabled, Ordering::Relaxed);
     }
 
-    /// Record one statement execution sample. Entries with `queryid == 0` are ignored.
-    pub fn record_exec(
-        &self,
-        userid: Oid,
-        dbid: Oid,
-        queryid: i64,
-        toplevel: bool,
-        query: &str,
-        exec_time_ms: f64,
-        rows: i64,
-    ) {
-        if queryid == 0 {
+    /// Record one statement execution sample. Entries with `key.queryid == 0` are ignored.
+    pub fn record_exec(&self, key: PgssKey, query: &str, exec_time_ms: f64, rows: i64) {
+        if key.queryid == 0 {
             return;
         }
-        let key = PgssKey { userid, dbid, queryid, toplevel };
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.store(key, query, StoreKind::Exec, exec_time_ms.max(0.0), rows);
     }
@@ -434,13 +424,13 @@ mod tests {
         let qid = crate::query_id::query_id(q1);
         assert_eq!(qid, crate::query_id::query_id(q2));
 
-        store.record_exec(10, 5, qid, true, q1, 2.0, 1);
-        store.record_exec(10, 5, qid, true, q2, 4.0, 3);
-        store.record_exec(10, 5, qid, true, q1, 6.0, 2);
+        store.record_exec(PgssKey { userid: 10, dbid: 5, queryid: qid, toplevel: true }, q1, 2.0, 1);
+        store.record_exec(PgssKey { userid: 10, dbid: 5, queryid: qid, toplevel: true }, q2, 4.0, 3);
+        store.record_exec(PgssKey { userid: 10, dbid: 5, queryid: qid, toplevel: true }, q1, 6.0, 2);
         // Nested execution gets a distinct entry because `toplevel` is part of the key.
-        store.record_exec(10, 5, qid, false, q1, 1.0, 1);
+        store.record_exec(PgssKey { userid: 10, dbid: 5, queryid: qid, toplevel: false }, q1, 1.0, 1);
         // queryid == 0 is ignored.
-        store.record_exec(10, 5, 0, true, "SELECT 1", 9.0, 1);
+        store.record_exec(PgssKey { userid: 10, dbid: 5, queryid: 0, toplevel: true }, "SELECT 1", 9.0, 1);
 
         let rows = store.entries(true, 10, false);
         assert_eq!(rows.len(), 2);
@@ -469,18 +459,18 @@ mod tests {
     fn reset_minmax_wildcard_and_eviction() {
         let store = PgssStore::new(20);
         for i in 1..=25_i64 {
-            store.record_exec(10, 5, i, true, "SELECT 1", i as f64, 1);
+            store.record_exec(PgssKey { userid: 10, dbid: 5, queryid: i, toplevel: true }, "SELECT 1", i as f64, 1);
         }
         assert!(store.info().dealloc >= 1);
 
-        store.record_exec(10, 5, 100, true, "SELECT 42", 10.0, 2);
+        store.record_exec(PgssKey { userid: 10, dbid: 5, queryid: 100, toplevel: true }, "SELECT 42", 10.0, 2);
         store.reset(10, 5, 100, true);
         let row = store.entries(true, 10, true).into_iter().find(|r| r.queryid == Some(100)).expect("row 100");
         assert_eq!(row.calls, 1);
         assert_eq!(row.min_exec_time, 0.0);
         assert_eq!(row.max_exec_time, 0.0);
         // Next sample re-seeds min/max after minmax reset.
-        store.record_exec(10, 5, 100, true, "SELECT 42", 7.5, 1);
+        store.record_exec(PgssKey { userid: 10, dbid: 5, queryid: 100, toplevel: true }, "SELECT 42", 7.5, 1);
         let row = store.entries(true, 10, true).into_iter().find(|r| r.queryid == Some(100)).expect("row 100");
         assert_eq!(row.calls, 2);
         assert_eq!(row.min_exec_time, 7.5);

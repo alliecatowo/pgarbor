@@ -362,7 +362,8 @@ pub use node_read::{internal_spans, leaf_spans};
 pub(crate) use node_read::{
     internal_cell_at, internal_child_for_header, internal_child_from, internal_header,
     leaf_cell_at, leaf_get_direct, leaf_header, leaf_replace_same_size_inline,
-    leaf_spans_into, patch_internal_child_at, InternalRoute, LeafInPlaceOutcome,
+    leaf_spans_into, patch_internal_child_at, InternalNodeSlice, InternalRoute,
+    InternalSearchStart, LeafInPlaceOutcome,
 };
 #[cfg(test)]
 pub(crate) use node_read::{internal_child_direct, patch_internal_child};

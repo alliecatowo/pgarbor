@@ -186,19 +186,31 @@ fn drop_subtree(sink: &mut dyn PageSink, page: PageId, depth: usize, removed: &m
     }
 }
 
+/// Inclusive/exclusive key bounds for a range delete traversal.
+#[derive(Clone, Copy)]
+pub(super) struct KeyRange<'a> {
+    pub(super) lower: Bound<&'a [u8]>,
+    pub(super) upper: Bound<&'a [u8]>,
+}
+
+/// Per-node routing bounds and depth for `del_range_rec`.
+pub(super) struct DelNodeCtx<'a> {
+    pub(super) page: PageId,
+    pub(super) lower_key: Vec<u8>,
+    pub(super) node_lo: Option<&'a [u8]>,
+    pub(super) node_hi: Option<&'a [u8]>,
+    pub(super) depth: usize,
+}
+
 /// Single-pass subtree-dropping recursive range delete.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn del_range_rec(
     sink: &mut dyn PageSink,
-    page: PageId,
-    lower_key: Vec<u8>,
-    node_lo: Option<&[u8]>,
-    node_hi: Option<&[u8]>,
-    lower: Bound<&[u8]>,
-    upper: Bound<&[u8]>,
-    depth: usize,
+    ctx: DelNodeCtx<'_>,
+    range: KeyRange<'_>,
     removed: &mut u64,
 ) -> Result<Option<DelOutcome>> {
+    let DelNodeCtx { page, lower_key, node_lo, node_hi, depth } = ctx;
+    let KeyRange { lower, upper } = range;
     if range_disjoint(node_lo, node_hi, lower, upper) {
         return Ok(None);
     }
@@ -268,7 +280,18 @@ pub(super) fn del_range_rec(
             None
         } else {
             let _ = child_level;
-            del_range_rec(sink, child_id, child_lower.clone(), clo, chi, lower, upper, depth + 1, removed)?
+            del_range_rec(
+                sink,
+                DelNodeCtx {
+                    page: child_id,
+                    lower_key: child_lower.clone(),
+                    node_lo: clo,
+                    node_hi: chi,
+                    depth: depth + 1,
+                },
+                range,
+                removed,
+            )?
         };
         match out {
             None => slots.push(DelSlot::Kept((child_lower, child_id))),

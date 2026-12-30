@@ -129,7 +129,12 @@ pub fn delete_range(
         return Ok(RangeDeleteResult { root, deleted: 0 });
     }
     let mut removed = 0u64;
-    let Some(out) = del_range_rec(sink, root, Vec::new(), None, None, lower, upper, 0, &mut removed)? else {
+    let Some(out) = del_range_rec(
+        sink,
+        DelNodeCtx { page: root, lower_key: Vec::new(), node_lo: None, node_hi: None, depth: 0 },
+        KeyRange { lower, upper },
+        &mut removed,
+    )? else {
         return Ok(RangeDeleteResult { root, deleted: 0 });
     };
     let root = finalize_root(sink, out)?;
@@ -670,7 +675,7 @@ fn join_del(sink: &mut dyn PageSink, mut a: DelContent, mut b: DelContent) -> Re
 
 #[path = "delete_range.rs"]
 mod delete_range;
-use delete_range::{del_range_rec, rebalance, write_del_content};
+use delete_range::{del_range_rec, rebalance, write_del_content, DelNodeCtx, KeyRange};
 pub(crate) use delete_range::pick_split;
 
 #[cfg(test)]

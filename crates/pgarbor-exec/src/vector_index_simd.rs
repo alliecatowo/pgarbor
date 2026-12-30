@@ -2,6 +2,7 @@
 
 use pgarbor_catalog::index_am::VectorMetric;
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 #[inline]
 pub(super) fn fast_dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut s0 = 0.0f32;
@@ -31,6 +32,7 @@ pub(super) fn fast_dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7)) + rem
 }
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 #[inline]
 pub(super) fn fast_l2_sq_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut s0 = 0.0f32;
@@ -57,6 +59,7 @@ pub(super) fn fast_l2_sq_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     (s0 + s1) + (s2 + s3) + rem
 }
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 #[inline]
 pub(super) fn fast_l1_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     let mut s0 = 0.0f32;
@@ -377,55 +380,55 @@ pub(super) type F32DistFn = fn(&[f32], &[f32]) -> f32;
 pub(super) fn resolve_dot_fn() -> F32DistFn {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        return dot_f32_neon_safe;
+        dot_f32_neon_safe
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             return |a, b| {
                 // SAFETY: Feature check above verified AVX2+FMA before returning this closure.
                 unsafe { fast_dot_f32_avx2(a, b) }
             };
         }
+        fast_dot_f32_scalar
     }
-    #[allow(unreachable_code)]
-    fast_dot_f32_scalar
 }
 
 pub(super) fn resolve_l2_sq_fn() -> F32DistFn {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        return l2_sq_f32_neon_safe;
+        l2_sq_f32_neon_safe
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             return |a, b| {
                 // SAFETY: Feature check above verified AVX2+FMA before returning this closure.
                 unsafe { fast_l2_sq_f32_avx2(a, b) }
             };
         }
+        fast_l2_sq_f32_scalar
     }
-    #[allow(unreachable_code)]
-    fast_l2_sq_f32_scalar
 }
 
 pub(super) fn resolve_l1_fn() -> F32DistFn {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
-        return l1_f32_neon_safe;
+        l1_f32_neon_safe
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             return |a, b| {
                 // SAFETY: Feature check above verified AVX2+FMA before returning this closure.
                 unsafe { fast_l1_f32_avx2(a, b) }
             };
         }
+        fast_l1_f32_scalar
     }
-    #[allow(unreachable_code)]
-    fast_l1_f32_scalar
 }
 
 /// Resolve the flat `f32` metric distance function pointer once per `MemVecStore`,

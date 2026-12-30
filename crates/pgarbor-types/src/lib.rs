@@ -15,7 +15,6 @@
 //! - storage encodings: [`keycodec`] (memcomparable index keys), [`tuple`] (row encoding)
 //!
 //! The engine is synchronous; nothing here allocates threads or does I/O.
-#![allow(clippy::too_many_arguments)]
 
 pub mod agg;
 pub mod anon_record;

@@ -4,6 +4,7 @@
 // Distance math (dense & sparse) — NEON / AVX2+FMA f64 SIMD with safe scalar fallback
 // ---------------------------------------------------------------------------------------------
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 #[inline]
 pub(super) fn dense_l2_squared_scalar(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
@@ -32,6 +33,7 @@ pub(super) fn dense_l2_squared_scalar(a: &[f32], b: &[f32]) -> f64 {
     (s0 + s1) + (s2 + s3) + rem
 }
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 #[inline]
 pub(super) fn dense_dot_scalar(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
@@ -65,6 +67,7 @@ pub(super) fn finalize_cosine(dot: f64, na: f64, nb: f64) -> f64 {
     1.0 - sim
 }
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 #[inline]
 pub(super) fn dense_cosine_parts_scalar(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
     let n = a.len().min(b.len());
@@ -101,6 +104,7 @@ pub(super) fn dense_cosine_distance_scalar(a: &[f32], b: &[f32]) -> f64 {
     finalize_cosine(dot, na, nb)
 }
 
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
 #[inline]
 pub(super) fn dense_l1_scalar(a: &[f32], b: &[f32]) -> f64 {
     let n = a.len().min(b.len());
@@ -554,17 +558,17 @@ pub fn dense_l2_squared(a: &[f32], b: &[f32]) -> f64 {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
-        return unsafe { dense_l2_squared_neon(a, b) };
+        unsafe { dense_l2_squared_neon(a, b) }
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
             return unsafe { dense_l2_squared_avx2(a, b) };
         }
+        dense_l2_squared_scalar(a, b)
     }
-    #[allow(unreachable_code)]
-    dense_l2_squared_scalar(a, b)
 }
 
 pub fn dense_l2(a: &[f32], b: &[f32]) -> f64 {
@@ -575,17 +579,17 @@ pub fn dense_dot(a: &[f32], b: &[f32]) -> f64 {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
-        return unsafe { dense_dot_neon(a, b) };
+        unsafe { dense_dot_neon(a, b) }
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
             return unsafe { dense_dot_avx2(a, b) };
         }
+        dense_dot_scalar(a, b)
     }
-    #[allow(unreachable_code)]
-    dense_dot_scalar(a, b)
 }
 
 /// Every `f32` widens cleanly into `f64` without overflow/underflow when squared
@@ -600,17 +604,17 @@ pub(super) fn dense_cosine_parts(a: &[f32], b: &[f32]) -> (f64, f64, f64) {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
-        return unsafe { dense_cosine_parts_neon(a, b) };
+        unsafe { dense_cosine_parts_neon(a, b) }
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
             return unsafe { dense_cosine_parts_avx2(a, b) };
         }
+        dense_cosine_parts_scalar(a, b)
     }
-    #[allow(unreachable_code)]
-    dense_cosine_parts_scalar(a, b)
 }
 
 pub fn dense_cosine_distance(a: &[f32], b: &[f32]) -> f64 {
@@ -622,15 +626,15 @@ pub fn dense_l1(a: &[f32], b: &[f32]) -> f64 {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: NEON target feature is statically enabled; callee bounds all loads to `min(len)`.
-        return unsafe { dense_l1_neon(a, b) };
+        unsafe { dense_l1_neon(a, b) }
     }
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
             // SAFETY: AVX2+FMA verified at runtime; callee bounds all loads to `min(len)`.
             return unsafe { dense_l1_avx2(a, b) };
         }
+        dense_l1_scalar(a, b)
     }
-    #[allow(unreachable_code)]
-    dense_l1_scalar(a, b)
 }

@@ -8,9 +8,17 @@ use super::{
     Style, Table, TextFormat, XHeaderWidth, BOTTOM, DATA, MIDDLE, TOP,
 };
 
+struct VerticalRule {
+    record: usize,
+    hwidth: usize,
+    dwidth: usize,
+    output_columns: usize,
+    pos: usize,
+}
+
 /// psql `print_aligned_vertical_line`: one rule or record-name line of the expanded layout.
-#[allow(clippy::too_many_arguments)]
-fn vertical_line(out: &mut String, style: &Style, format: &TextFormat, record: usize, hwidth: usize, dwidth: usize, output_columns: usize, pos: usize) {
+fn vertical_line(out: &mut String, style: &Style, format: &TextFormat, rule: VerticalRule) {
+    let VerticalRule { record, hwidth, dwidth, output_columns, pos } = rule;
     let lformat = &format.rules[pos];
     let border = border_value(style);
     let xcol = style.xheader_width == XHeaderWidth::Column;
@@ -198,9 +206,9 @@ pub fn aligned_vertical(t: &Table, style: &Style, output_columns: usize) -> Stri
             }
             if !tuples_only {
                 record += 1;
-                vertical_line(&mut out, style, &format, record, lhwidth, dwidth, output_columns, pos);
+                vertical_line(&mut out, style, &format, VerticalRule { record, hwidth: lhwidth, dwidth, output_columns, pos });
             } else if i != 0 || border == 2 {
-                vertical_line(&mut out, style, &format, 0, lhwidth, dwidth, output_columns, pos);
+                vertical_line(&mut out, style, &format, VerticalRule { record: 0, hwidth: lhwidth, dwidth, output_columns, pos });
             }
         }
         let hl = &header_lines[col];
@@ -307,7 +315,7 @@ pub fn aligned_vertical(t: &Table, style: &Style, output_columns: usize) -> Stri
         }
     }
     if border == 2 {
-        vertical_line(&mut out, style, &format, 0, hwidth, dwidth, output_columns, BOTTOM);
+        vertical_line(&mut out, style, &format, VerticalRule { record: 0, hwidth, dwidth, output_columns, pos: BOTTOM });
     }
     // psql prints only explicit footers in the expanded layout: the row count is not printed.
     out.push('\n');

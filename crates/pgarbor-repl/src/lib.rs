@@ -18,7 +18,6 @@
 //! - `Mpromoted_from`: audit record of the writer replaced by `promote`.
 //! - `H<branch_id><commit_seq BE>`: canonical commit history entries (traced and remapped by
 //!   `pgarbor_branches::BranchRootResolver` during `compact()` and `reclaim_punch()`).
-#![allow(clippy::too_many_arguments)]
 
 use pgarbor_common::{PgError, Result, SqlState};
 

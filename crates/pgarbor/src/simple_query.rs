@@ -369,7 +369,13 @@ impl Session {
                     let text = self.handle.shared().activity.lock().map(|a| a.query.clone()).unwrap_or_default();
                     if !text.is_empty() {
                         let qid = crate::query_id::query_id(&text);
-                        pgss.record_exec(self.user_oid, self.database_oid, qid, true, &text, elapsed_ms, o.result.rows().len() as i64);
+                        let key = crate::pg_stat_statements::PgssKey {
+                            userid: self.user_oid,
+                            dbid: self.database_oid,
+                            queryid: qid,
+                            toplevel: true,
+                        };
+                        pgss.record_exec(key, &text, elapsed_ms, o.result.rows().len() as i64);
                     }
                 }
                 out

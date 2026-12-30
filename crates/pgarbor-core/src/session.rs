@@ -534,7 +534,6 @@ impl SessionRegistry {
     /// - activity: state Idle, empty query, `state_change_ms = backend_start_ms = now`;
     /// - waits while the database is closed by a drop or a copy. The caller then checks that it still
     ///   exists.
-    #[allow(clippy::too_many_arguments)]
     pub fn register(
         &self,
         branch: BranchId,

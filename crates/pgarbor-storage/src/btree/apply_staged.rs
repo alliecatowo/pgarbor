@@ -155,15 +155,16 @@ pub(super) fn try_apply_fast(
                 // writes zero pages to `sink`.
                 let staged = try_apply_staged_internal(
                     sink,
-                    page,
-                    &page_ref.payload,
-                    level,
-                    nkeys,
-                    slots_end,
-                    route,
+                    StagedInternalNode {
+                        page,
+                        payload: &page_ref.payload,
+                        level,
+                        nkeys,
+                        slots_end,
+                        route,
+                    },
                     ops,
-                    rightmost,
-                    depth,
+                    StagedPos { rightmost, depth },
                     scratch,
                 )?;
                 drop(page_ref);
@@ -235,15 +236,16 @@ fn try_apply_staged(
             )?;
             try_apply_staged_internal(
                 src,
-                page,
-                &page_ref.payload,
-                level,
-                nkeys,
-                slots_end,
-                route,
+                StagedInternalNode {
+                    page,
+                    payload: &page_ref.payload,
+                    level,
+                    nkeys,
+                    slots_end,
+                    route,
+                },
                 ops,
-                rightmost,
-                depth,
+                StagedPos { rightmost, depth },
                 scratch,
             )
         }
@@ -251,20 +253,30 @@ fn try_apply_staged(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn try_apply_staged_internal(
-    src: &dyn crate::pager::PageSource,
+struct StagedInternalNode<'a> {
     page: PageId,
-    payload: &[u8],
+    payload: &'a [u8],
     level: u16,
     nkeys: usize,
     slots_end: usize,
-    mut route: crate::btree::node::InternalRoute,
-    mut rest: &[Op],
+    route: crate::btree::node::InternalRoute,
+}
+
+#[derive(Clone, Copy)]
+struct StagedPos {
     rightmost: bool,
     depth: usize,
+}
+
+fn try_apply_staged_internal(
+    src: &dyn crate::pager::PageSource,
+    node: StagedInternalNode<'_>,
+    mut rest: &[Op],
+    pos: StagedPos,
     scratch: &mut ApplyScratch,
 ) -> Result<StagedOutcome> {
+    let StagedInternalNode { page, payload, level, nkeys, slots_end, mut route } = node;
+    let StagedPos { rightmost, depth } = pos;
     let child_level = level
         .checked_sub(1)
         .ok_or_else(|| error::invalid_page(page, "internal node with level 0"))?;
@@ -312,7 +324,11 @@ fn try_apply_staged_internal(
             break;
         };
         prev_sep = Some(lo_sep);
-        route = internal_child_from(page, payload, start_idx, nkeys, slots_end, lo_child, lo_off, Some(lo_sep), rest[0].0)?;
+        route = internal_child_from(
+            InternalNodeSlice { id: page, payload, nkeys, slots_end },
+            InternalSearchStart { start_idx, child: lo_child, child_off: lo_off, lo_key: Some(lo_sep) },
+            rest[0].0,
+        )?;
     }
 
     if patches.is_empty() {

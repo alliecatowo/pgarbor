@@ -529,7 +529,7 @@ pub(crate) fn resolve_with_deadline(host: &str, port: u16, deadline: Instant) ->
 #[path = "s3_http.rs"]
 mod http;
 
-pub(crate) use http::{send_http_once_deadline, send_http_once_deadline_for};
+pub(crate) use http::{send_http_once_deadline, send_http_once_deadline_for, HttpRequest};
 #[cfg(test)]
 use http::{read_chunked, read_http_response_from};
 

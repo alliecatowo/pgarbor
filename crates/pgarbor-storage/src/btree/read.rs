@@ -264,6 +264,13 @@ fn internal_bound_pos(
 type RangeVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<bool>;
 type ParsedSlot = Option<(Weak<Page>, Parsed)>;
 
+struct VisitRangeCtx<'b, 'f> {
+    lower: Bound<&'b [u8]>,
+    upper: Bound<&'b [u8]>,
+    overflow_buf: Vec<u8>,
+    f: RangeVisitor<'f>,
+}
+
 pub fn visit_range(
     src: &dyn PageSource,
     root: PageId,
@@ -274,23 +281,19 @@ pub fn visit_range(
     if root.is_none() || bounds_are_empty(lower, upper) {
         return Ok(());
     }
-    let mut overflow_buf = Vec::new();
     let all_inside = matches!((lower, upper), (Bound::Unbounded, Bound::Unbounded));
-    let _ = visit_range_rec(src, root, None, all_inside, lower, upper, 0, &mut overflow_buf, f)?;
+    let mut ctx = VisitRangeCtx { lower, upper, overflow_buf: Vec::new(), f };
+    let _ = visit_range_rec(src, root, None, all_inside, 0, &mut ctx)?;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn visit_range_rec(
     src: &dyn PageSource,
     id: PageId,
     expected: Option<u16>,
     all_inside: bool,
-    lower: Bound<&[u8]>,
-    upper: Bound<&[u8]>,
     depth: usize,
-    overflow_buf: &mut Vec<u8>,
-    f: RangeVisitor<'_>,
+    ctx: &mut VisitRangeCtx<'_, '_>,
 ) -> Result<bool> {
     if depth >= MAX_DEPTH {
         return Err(too_deep(id));
@@ -317,12 +320,12 @@ fn visit_range_rec(
             let (lo, hi) = if all_inside {
                 (0, nkeys)
             } else {
-                let lo = match lower {
+                let lo = match ctx.lower {
                     Bound::Unbounded => 0,
                     Bound::Included(k) => leaf_bound_pos(payload, id, nkeys, k, false)?,
                     Bound::Excluded(k) => leaf_bound_pos(payload, id, nkeys, k, true)?,
                 };
-                let hi = match upper {
+                let hi = match ctx.upper {
                     Bound::Unbounded => nkeys,
                     Bound::Included(k) => leaf_bound_pos(payload, id, nkeys, k, true)?,
                     Bound::Excluded(k) => leaf_bound_pos(payload, id, nkeys, k, false)?,
@@ -359,7 +362,7 @@ fn visit_range_rec(
                         }
                         return Err(error::invalid_page(id, format!("cell {idx} out of bounds")));
                     }
-                    if !f(&payload[kstart..kend], &payload[kend..vend])? {
+                    if !(ctx.f)(&payload[kstart..kend], &payload[kend..vend])? {
                         return Ok(false);
                     }
                 } else if vtag == VTAG_OVERFLOW {
@@ -377,8 +380,8 @@ fn visit_range_rec(
                     if first.is_none() {
                         return Err(error::invalid_page(id, format!("cell {idx} has null overflow pointer")));
                     }
-                    read_overflow_into(src, first, vlen, overflow_buf)?;
-                    if !f(&payload[kstart..kend], overflow_buf.as_slice())? {
+                    read_overflow_into(src, first, vlen, &mut ctx.overflow_buf)?;
+                    if !(ctx.f)(&payload[kstart..kend], ctx.overflow_buf.as_slice())? {
                         return Ok(false);
                     }
                 } else {
@@ -398,13 +401,13 @@ fn visit_range_rec(
             let (lo_child, hi_child) = if all_inside {
                 (0, nkeys)
             } else {
-                let lo = match lower {
+                let lo = match ctx.lower {
                     Bound::Unbounded => 0,
                     Bound::Included(k) | Bound::Excluded(k) => {
                         internal_bound_pos(payload, id, nkeys, slots_end, k, false)?
                     }
                 };
-                let hi = match upper {
+                let hi = match ctx.upper {
                     Bound::Unbounded => nkeys,
                     Bound::Included(k) => internal_bound_pos(payload, id, nkeys, slots_end, k, false)?,
                     Bound::Excluded(k) => internal_bound_pos(payload, id, nkeys, slots_end, k, true)?,
@@ -420,20 +423,10 @@ fn visit_range_rec(
                 } else {
                     internal_cell_at(payload, id, nkeys, slots_end, i - 1)?.1
                 };
-                let lower_ok = all_inside || matches!(lower, Bound::Unbounded) || i > lo_child;
-                let upper_ok = all_inside || matches!(upper, Bound::Unbounded) || i < hi_child;
+                let lower_ok = all_inside || matches!(ctx.lower, Bound::Unbounded) || i > lo_child;
+                let upper_ok = all_inside || matches!(ctx.upper, Bound::Unbounded) || i < hi_child;
                 let child_inside = lower_ok && upper_ok;
-                if !visit_range_rec(
-                    src,
-                    child,
-                    Some(level - 1),
-                    child_inside,
-                    lower,
-                    upper,
-                    depth + 1,
-                    overflow_buf,
-                    f,
-                )? {
+                if !visit_range_rec(src, child, Some(level - 1), child_inside, depth + 1, ctx)? {
                     return Ok(false);
                 }
             }

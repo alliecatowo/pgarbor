@@ -314,12 +314,10 @@ fn expand_inner(
                 expand_file(
                     &target,
                     directive == "include_if_exists",
-                    label,
                     depth + 1,
-                    stack,
-                    out,
                     &file_display,
                     line_no,
+                    &mut IncludeCtx { label, stack, out },
                 )?;
             }
             continue;
@@ -337,47 +335,51 @@ fn resolve_include_path(base_dir: &Path, target: &Path) -> PathBuf {
     }
 }
 
+struct IncludeCtx<'a> {
+    label: &'a str,
+    stack: &'a mut Vec<PathBuf>,
+    out: &'a mut Vec<ConfLine>,
+}
+
 fn expand_file(
     target: &Path,
     if_exists: bool,
-    label: &str,
     depth: usize,
-    stack: &mut Vec<PathBuf>,
-    out: &mut Vec<ConfLine>,
     caller_file: &str,
     caller_line: usize,
+    ctx: &mut IncludeCtx<'_>,
 ) -> Result<()> {
     if !target.exists() {
         if if_exists {
             return Ok(());
         }
         return Err(line_error(
-            label,
+            ctx.label,
             caller_file,
             caller_line,
             &format!("cannot open include file \"{}\"", target.display()),
         ));
     }
     let canon = std::fs::canonicalize(target).map_err(|_| {
-        line_error(label, caller_file, caller_line, &format!("cannot resolve include file \"{}\"", target.display()))
+        line_error(ctx.label, caller_file, caller_line, &format!("cannot resolve include file \"{}\"", target.display()))
     })?;
-    if stack.contains(&canon) {
+    if ctx.stack.contains(&canon) {
         return Err(line_error(
-            label,
+            ctx.label,
             caller_file,
             caller_line,
             &format!("include cycle detected for \"{}\"", target.display()),
         ));
     }
     let mut file = std::fs::File::open(&canon).map_err(|_| {
-        line_error(label, caller_file, caller_line, &format!("cannot open include file \"{}\"", target.display()))
+        line_error(ctx.label, caller_file, caller_line, &format!("cannot open include file \"{}\"", target.display()))
     })?;
     let meta = file.metadata().map_err(|_| {
-        line_error(label, caller_file, caller_line, &format!("cannot inspect include file \"{}\"", target.display()))
+        line_error(ctx.label, caller_file, caller_line, &format!("cannot inspect include file \"{}\"", target.display()))
     })?;
     if !meta.is_file() {
         return Err(line_error(
-            label,
+            ctx.label,
             caller_file,
             caller_line,
             &format!("include file \"{}\" is not a regular file", target.display()),
@@ -385,11 +387,11 @@ fn expand_file(
     }
     let mut contents = String::new();
     std::io::Read::read_to_string(&mut file, &mut contents).map_err(|_| {
-        line_error(label, caller_file, caller_line, &format!("cannot read UTF-8 include file \"{}\"", target.display()))
+        line_error(ctx.label, caller_file, caller_line, &format!("cannot read UTF-8 include file \"{}\"", target.display()))
     })?;
-    stack.push(canon);
-    let res = expand_inner(target, &contents, label, depth, stack, out);
-    stack.pop();
+    ctx.stack.push(canon);
+    let res = expand_inner(target, &contents, ctx.label, depth, ctx.stack, ctx.out);
+    ctx.stack.pop();
     res
 }
 
@@ -424,7 +426,7 @@ fn expand_dir(
     }
     files.sort_by(|(a, _), (b, _)| a.as_bytes().cmp(b.as_bytes()));
     for (_, file_path) in files {
-        expand_file(&file_path, false, label, depth, stack, out, caller_file, caller_line)?;
+        expand_file(&file_path, false, depth, caller_file, caller_line, &mut IncludeCtx { label, stack, out })?;
     }
     Ok(())
 }

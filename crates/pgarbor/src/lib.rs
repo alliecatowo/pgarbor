@@ -22,7 +22,6 @@
 //! | session | [`session`], [`txn_block`], [`simple_query`], [`run_stmt`], [`ctx_build`], [`extended`], [`prepared`], [`portal`], [`session_utility`], [`engine_info`], [`notify`] |
 //! | configuration | [`guc_def`], [`guc_table`] (generated), [`guc_value`], [`guc`], [`guc_derive`] |
 //! | bindings seam | [`ffi`] |
-#![allow(clippy::too_many_arguments)]
 
 pub mod apply;
 mod autovacuum;

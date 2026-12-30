@@ -171,7 +171,8 @@ impl std::fmt::Debug for ServerMasking {
 impl Drop for ServerMasking {
     fn drop(&mut self) {
         for byte in &mut self.salt {
-            // Volatile write + fence prevents the optimizer from eliding zeroization on drop.
+            // SAFETY: `byte` is a valid, aligned, uniquely borrowed element of `self.salt`; the
+            // volatile write plus compiler fence prevents the optimizer from eliding zeroization on drop.
             unsafe { std::ptr::write_volatile(byte, 0) };
         }
         std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
