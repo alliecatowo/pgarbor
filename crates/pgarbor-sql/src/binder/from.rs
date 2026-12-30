@@ -519,14 +519,9 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
 
     if qn.schema.is_none() && qn.catalog.is_none()
         && let Some(cr) = cte::find_cte(b, &qn.name, pos)? {
+            let kind = RangeKind::Cte { cte_index: cr.cte_index, levels_up: cr.levels_up, recursive_self: cr.recursive_self, collations: cr.collations, frame: cr.frame };
             let mut entry = RangeEntry {
-                kind: RangeKind::Cte {
-                    cte_index: cr.cte_index,
-                    levels_up: cr.levels_up,
-                    recursive_self: cr.recursive_self,
-                    collations: cr.collations,
-                    frame: cr.frame,
-                },
+                kind,
                 alias: alias_name.clone().unwrap_or_else(|| qn.name.clone()),
                 columns: range_columns(&cr.columns),
                 lateral: false,
@@ -535,15 +530,16 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                 access: AccessNeeded::default(),
             };
             if let Some(a) = alias {
+                super::cte_search::check_self_aliases(b, cr.frame, cr.cte_index, cr.recursive_self, &entry.alias, a)?;
                 apply_column_aliases(b, &mut entry, a)?;
             }
             let item = register_entry(b, entry)?;
-            // PG markTargetListOrigin RTE_CTE: everything but a self reference.
-            if !cr.recursive_self {
-                let origins = cr.columns.iter().map(|c| c.origin).collect();
-                if let FromItem::Range(rt) = &item {
-                    let rt = *rt;
-                    b.scope_mut()?.cte_origins.push((rt, origins));
+            if let FromItem::Range(rt) = &item {
+                if cr.recursive_self {
+                    super::cte_search::apply_hidden_star(b, cr.frame, cr.cte_index, *rt);
+                } else {
+                    // PG markTargetListOrigin RTE_CTE: everything but a self reference.
+                    b.scope_mut()?.cte_origins.push((*rt, cr.columns.iter().map(|c| c.origin).collect()));
                 }
             }
             return Ok(item);
@@ -797,6 +793,7 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
         access: AccessNeeded::default(),
     };
     if let Some(a) = alias {
+        super::cte_search::check_wrapper_columns(b, &entry.alias, entry.columns.len(), a.columns.len())?;
         apply_column_aliases(b, &mut entry, a)?;
     }
     register_derived(b, entry, alias.is_some())

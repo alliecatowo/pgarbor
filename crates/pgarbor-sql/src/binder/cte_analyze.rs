@@ -283,7 +283,9 @@ fn analyze_recursive_union(
 
     // SEARCH / CYCLE add columns to both terms; the self reference then carries them.
     let (mut lq, mut right) = (lq, right.clone());
+    let mut orig_col_count = None;
     if let Some(c) = &clauses {
+        orig_col_count = Some(nr.output.len());
         let columns: Vec<String> = nr.output.iter().map(|o| o.name.clone()).collect();
         let (l, r) = c.rewrite(b, name, &columns, &lq, &right)?;
         (lq, right) = (l, r);
@@ -298,16 +300,23 @@ fn analyze_recursive_union(
     let saved = scratch_get(b, KEY_DEF_POS);
     scratch_set_num(b, KEY_DEF_POS, def_pos.map(|p| p as usize));
     let rq = sub_query(&cte.query, right);
-    set_state(b, i, true, true, nr.output.clone())?;
-    let mut rt = select::bind_subselect(b, &rq, &[])?;
-    if drop_unstable_shapes(&mut nr.output, &rt.output) {
-        // The self reference was bound with shapes that later rows need not have.
-        b.notices.truncate(rec_notices_mark);
+    let saved_hidden = orig_col_count.map(|len| cte_search::push_hidden_star(b, b.cte_frames.len() - 1, i as u32, len));
+    let rec_res = (|| -> Result<(BoundQuery, u32)> {
         set_state(b, i, true, true, nr.output.clone())?;
-        rt = select::bind_subselect(b, &rq, &[])?;
+        let mut rt = select::bind_subselect(b, &rq, &[])?;
+        if drop_unstable_shapes(&mut nr.output, &rt.output) {
+            // The self reference was bound with shapes that later rows need not have.
+            b.notices.truncate(rec_notices_mark);
+            set_state(b, i, true, true, nr.output.clone())?;
+            rt = select::bind_subselect(b, &rq, &[])?;
+        }
+        Ok((rt, self_ref_count(b, i)?))
+    })();
+    if let Some(prev) = saved_hidden {
+        cte_search::restore_hidden_star(b, prev);
     }
-    let selfrefs = self_ref_count(b, i)?;
     scratch_restore(b, KEY_DEF_POS, saved);
+    let (rt, selfrefs) = rec_res?;
 
     if selfrefs == 0 {
         if let Some(c) = &clauses {
