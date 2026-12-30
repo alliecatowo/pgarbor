@@ -102,14 +102,14 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         (info.name.to_string(), info.kind)
     } else {
         let Some(func) = snapshot.function(resolved.oid) else {
-            return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}")));
+            return Err(PgError::internal(format!("cache lookup failed for aggregate {}", resolved.oid)));
         };
         let Some(def) = snapshot.aggregate_def(resolved.oid).filter(|_| {
             func.args
                 .iter()
                 .all(|a| matches!(a.mode, pgarbor_catalog::model::ArgMode::In | pgarbor_catalog::model::ArgMode::Variadic))
         }) else {
-            return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}")));
+            return Err(PgError::internal(format!("cache lookup failed for aggregate {}", resolved.oid)));
         };
         let kind = match def.kind {
             b'o' => AggKind::OrderedSet,
@@ -504,7 +504,7 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
     if is_agg && agg_info.is_none() {
         match b.env.snapshot().aggregate_def(resolved.oid) {
             Some(def) => ordered_set = def.kind != b'n',
-            None => return Err(PgError::unimplemented("SQL-13", format!("user-defined aggregate {call_name}"))),
+            None => return Err(PgError::internal(format!("cache lookup failed for aggregate {}", resolved.oid))),
         }
     }
     let clauses = call_clauses(f, pos)?;
