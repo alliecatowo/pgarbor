@@ -1,17 +1,29 @@
 #[test]
 fn pattern_prefixes_and_their_bounds() {
-    let prefix = |op, pattern| super::pattern_prefix(op, pattern);
+    let prefix = |op, pattern| pattern_prefix(op, pattern);
     assert_eq!(prefix("~~", "ab%"), Some(("ab".to_string(), false)));
     assert_eq!(prefix("~~", "a\\%b"), Some(("a%b".to_string(), true)));
     assert_eq!(prefix("~~", "%ab"), None);
     assert_eq!(prefix("~", "^abc*"), Some(("ab".to_string(), false)));
     assert_eq!(prefix("~", "^ab$"), Some(("ab".to_string(), true)));
     assert_eq!(prefix("~", "^ab|cd"), None);
-    assert_eq!(super::prefix_upper_bound("ab"), Some("ac".to_string()));
-    assert_eq!(super::prefix_upper_bound("a\u{10FFFF}"), Some("b".to_string()));
+    assert_eq!(prefix_upper_bound("ab"), Some("ac".to_string()));
+    assert_eq!(prefix_upper_bound("a\u{10FFFF}"), Some("b".to_string()));
 }
 
 use super::*;
+use super::index_candidates::bitmap_by;
+use super::index_classify::{classify, pattern_prefix, prefix_upper_bound, scan_column};
+use super::index_match::resized_array;
+use super::index_types::KeyIdentity;
+use crate::paths;
+use crate::plan::{KeyEq, RangeEnd};
+use crate::relstats::RelEstimate;
+use pgarbor_catalog::model::IndexMethod;
+use pgarbor_sql::ir::{ArrayExpr, BoolExpr, BoolOp, ScalarArrayOp, SubLinkKind};
+use pgarbor_types::array::subscript::construct;
+use pgarbor_types::catalog_data::Volatility;
+use pgarbor_types::{oids, Datum};
 use crate::context::PlanContext;
 use crate::context::PlanOptions;
 use crate::plan::SortKeySpec;
