@@ -30,6 +30,7 @@
 //!   `DtErr::UnsupportedTimezone` at the point where PG would compute the offset.
 //! - Numeric zones are decoded by a private port of `DecodeTimezone` (same result as
 //!   `tz::parse_numeric_offset`, but sign-flipped to PG's "seconds west" and tolerant of the
+//!   `hhmmss-zz` run-together form PG supports).
 use super::calendar::{date2j, j2date, timestamp2tm, tm2timestamp_unchecked};
 use super::lexer::{parse_datetime, Field, FieldKind};
 use super::tz::{lookup_tzset_in, lookup_zone_in, offset_at_utc, region_offset_at_local, ZoneSpec};
@@ -73,7 +74,7 @@ const M_HOUR: u32 = 1 << 10;
 const M_MINUTE: u32 = 1 << 11;
 const M_ALL_SECS: u32 = (1 << 12) | (1 << 13) | (1 << 14);
 pub(super) const M_DOY: u32 = 1 << 15;
-pub(super) const M_DOW: u32 = 1 << 16;
+const M_DOW: u32 = 1 << 16;
 pub(super) const M_ADBC: u32 = 1 << 18;
 pub(super) const M_DTZMOD: u32 = 1 << 28;
 pub(super) const DATE_M: u32 = M_YEAR | M_MONTH | M_DAY;

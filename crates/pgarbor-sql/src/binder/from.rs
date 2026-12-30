@@ -90,6 +90,10 @@ pub(super) use from_table::bind_view_query;
 use from_func::{bind_function_factor, bind_table_function};
 use from_table::{bind_derived, bind_named_table, bind_tablesample, tablesample_hints};
 
+/// Bind the whole FROM clause, returning the top-level (implicitly cross-joined) items.
+///
+/// The namespace index where this FROM list starts is kept in `QueryScope::from_depth`; items at
+/// or after it were added by this list, and only LATERAL items (and implicitly lateral function
 /// calls) may reference them. The previous value is restored on exit.
 pub fn bind_from_clause(b: &mut Binder, from: &[TableWithJoins]) -> Result<Vec<FromItem>> {
     if from.is_empty() {

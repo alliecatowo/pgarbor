@@ -3,6 +3,9 @@
 use super::{scalar_text, Database, Result, SessionOptions};
 use crate::OpenOptions;
 
+#[path = "session_utility_wave75_tests.rs"]
+mod wave75_tests;
+
 #[test]
 fn wave74_domain_in_end_to_end() -> Result<()> {
     let db = Database::in_memory()?;

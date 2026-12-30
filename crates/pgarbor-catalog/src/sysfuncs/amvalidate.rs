@@ -425,9 +425,7 @@ impl Validator<'_> {
 
     /// Validator for a bloom opclass (PG 18.7 `contrib/bloom/blvalidate.c`).
     fn bloom(&mut self) -> Result<()> {
-        const BLOOM_HASH_PROC: i16 = 1;
-        const BLOOM_OPTIONS_PROC: i16 = 2;
-        const BLOOM_NSTRATEGIES: i16 = 1;
+        use pgarbor_types::contrib::bloom::{BLOOM_HASH_PROC, BLOOM_NSTRATEGIES, BLOOM_OPTIONS_PROC};
         let (input, key) = (self.class.input_type, self.key_type());
         for p in self.procs.clone() {
             self.check_same_types(&p);

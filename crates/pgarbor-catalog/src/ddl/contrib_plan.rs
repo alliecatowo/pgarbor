@@ -86,12 +86,12 @@ pub(crate) struct OperatorSpec {
     pub(super) left: &'static str,
     pub(super) right: &'static str,
     pub(super) function: &'static str,
-    pub(super) commutator: &'static str,
-    pub(super) negator: &'static str,
-    pub(super) restrict: &'static str,
-    pub(super) join: &'static str,
-    pub(super) hashes: bool,
-    pub(super) merges: bool,
+    commutator: &'static str,
+    negator: &'static str,
+    restrict: &'static str,
+    join: &'static str,
+    hashes: bool,
+    merges: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
