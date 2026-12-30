@@ -8618,7 +8618,7 @@ fn mark_cte_search_cycle(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Vec<Token
         }
     };
     let text = |from: usize, to: usize| -> String {
-        let written: String = sig[from..to].iter().map(|&i| format!("{} ", toks[i].token)).collect();
+        let written: String = sig[from..to].iter().map(|&i| match &toks[i].token { Token::EscapedStringLiteral(_) | Token::SingleQuotedString(_) => match (src.byte_offset(toks[i].span.start), src.byte_offset(toks[i].span.end)) { (Some(s), Some(e)) => format!("{} ", src.slice(s, e)), _ => format!("{} ", toks[i].token) }, t => format!("{t} ") }).collect();
         escape_marker_field(&written)
     };
     let search = |k: usize| -> Option<(String, usize)> {

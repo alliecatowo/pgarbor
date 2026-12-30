@@ -128,8 +128,23 @@ fn cycle_escape_string_marks_bind_and_bad_mark_returns_42601() -> Result<()> {
     let ok = "WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t WHERE x < 2) CYCLE x SET is_cycle TO E'y' DEFAULT E'n' USING path SELECT * FROM t";
     assert_eq!(bind_cols(&env, ok)?, vec!["x", "is_cycle", "path"]);
 
+    // Escaped backslashes, escaped quotes, and doubled quotes must not be double-decoded.
+    for (to_lit, def_lit) in [
+        ("E'\\\\'", "E'\\''"),
+        ("E'\\\\n'", "E'a\\\\b'"),
+        ("'a''b'", "'c''d'"),
+    ] {
+        let q = format!(
+            "WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t WHERE x < 2) \
+             CYCLE x SET is_cycle TO {to_lit} DEFAULT {def_lit} USING path SELECT * FROM t"
+        );
+        assert_eq!(bind_cols(&env, &q)?, vec!["x", "is_cycle", "path"], "{q}");
+    }
+
     let bad = "WITH RECURSIVE t(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM t WHERE x < 2) CYCLE x SET is_cycle TO 'y' + USING path SELECT * FROM t";
     let err = bind_cols(&env, bad).expect_err(bad);
     assert_eq!(err.sqlstate.code(), "42601", "{bad}: {err:?}");
+    assert_eq!(err.message, "syntax error at or near \"+\"", "{bad}: {err:?}");
+    assert_eq!(err.position, Some(105), "exact position of '+': {err:?}");
     Ok(())
 }

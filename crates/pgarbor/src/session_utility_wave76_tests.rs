@@ -86,3 +86,6 @@ fn wave76_sql13_sql25_sql28_sql43() -> Result<()> {
     }
     Ok(())
 }
+
+#[path = "session_utility_wave77_tests.rs"]
+mod wave77_tests;

@@ -220,7 +220,8 @@ fn quote(name: &str) -> String {
 }
 
 fn parse_query(sql: &str) -> Result<Query> {
-    match crate::parser::parse_one(sql)?.parsed {
+    let parsed = crate::parser::parse_one(sql).map_err(|mut e| { e.position = None; e })?;
+    match parsed.parsed {
         Parsed::Ast(stmt) => match *stmt {
             Statement::Query(q) => Ok(*q),
             _ => Err(malformed()),
