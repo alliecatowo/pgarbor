@@ -1,6 +1,6 @@
 //! Objects of the `pgjwt` extension (`pgjwt--0.2.0.sql`).
 
-use super::super::contrib::{f, f_defaults, Script};
+use super::super::contrib::{f, f_defaults, Script, FnAttrs};
 
 /// Version index 0 = `"0.2.0"`.
 pub(crate) static SCRIPTS: &[Script] = &[Script {
@@ -11,47 +11,23 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
             "url_encode",
             &[("bytea", "data", b'i')],
             "text",
-            false,
-            "pgjwt_url_encode",
-            false,
-            b'i',
-            true,
-            b's',
-        ),
+            "pgjwt_url_encode", FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: b's' }),
         f(
             "url_decode",
             &[("text", "data", b'i')],
             "bytea",
-            false,
-            "pgjwt_url_decode",
-            false,
-            b'i',
-            true,
-            b's',
-        ),
+            "pgjwt_url_decode", FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: b's' }),
         f(
             "algorithm_sign",
             &[("text", "signables", b'i'), ("text", "secret", b'i'), ("text", "algorithm", b'i')],
             "text",
-            false,
-            "pgjwt_algorithm_sign",
-            false,
-            b'i',
-            true,
-            b's',
-        ),
+            "pgjwt_algorithm_sign", FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: b's' }),
         f_defaults(
             "sign",
             &[("json", "payload", b'i'), ("text", "secret", b'i'), ("text", "algorithm", b'i')],
             &["'HS256'"],
             "text",
-            false,
-            "pgjwt_sign",
-            false,
-            b'i',
-            true,
-            b's',
-        ),
+            "pgjwt_sign", FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: b's' }),
         f_defaults(
             "verify",
             &[
@@ -64,13 +40,7 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
             ],
             &["'HS256'"],
             "record",
-            true,
-            "pgjwt_verify",
-            false,
-            b'i',
-            true,
-            b's',
-        ),
+            "pgjwt_verify", FnAttrs { retset: true, internal: false, volatility: b'i', strict: true, parallel: b's' }),
     ],
     aggregates: &[],
     operators: &[],

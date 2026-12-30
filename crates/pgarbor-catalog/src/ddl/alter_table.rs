@@ -217,20 +217,25 @@ fn dropped_flags(rel: &Relation) -> Vec<bool> {
     cols.iter().map(|c| c.dropped).collect()
 }
 
+/// New column definition passed to [`CatalogTxn::alter_column_type`].
+pub struct AlterColumnTypeSpec {
+    pub new_type: TypeId,
+    pub new_collation: Option<Oid>,
+    pub new_ndims: i32,
+    pub new_default: Option<Option<StoredExpr>>,
+    pub needs_rewrite: bool,
+}
+
 impl<'a> CatalogTxn<'a> {
     /// ALTER TABLE ALTER COLUMN TYPE (module docs).
     // CONTRACT
-    #[allow(clippy::too_many_arguments)]
     pub fn alter_column_type(
         &mut self,
         table: Oid,
         column: &str,
-        new_type: TypeId,
-        new_collation: Option<Oid>,
-        new_ndims: i32,
-        new_default: Option<Option<StoredExpr>>,
-        needs_rewrite: bool,
+        spec: AlterColumnTypeSpec,
     ) -> Result<()> {
+        let AlterColumnTypeSpec { new_type, new_collation, new_ndims, new_default, needs_rewrite } = spec;
         let rel = self.alterable_relation(table, "ALTER COLUMN TYPE")?;
         let attnum = match rel.column_by_name(column) {
             Some(c) => c.attnum,

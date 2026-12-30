@@ -136,10 +136,17 @@ fn drop_and_rename_column() -> Result<()> {
 fn alter_type_int4_to_int8() -> Result<()> {
     let (mut kv, env) = testing::bootstrapped()?;
     let (t, env) = create(&mut kv, &env, "t", vec![ColumnSpec::new("a", TypeId::INT4)])?;
-    let (res, env) = testing::run(&mut kv, &env, |x| x.alter_column_type(t, "a", TypeId::INT8, None, 0, None, true))?;
+    let spec = || AlterColumnTypeSpec {
+        new_type: TypeId::INT8,
+        new_collation: None,
+        new_ndims: 0,
+        new_default: None,
+        needs_rewrite: true,
+    };
+    let (res, env) = testing::run(&mut kv, &env, |x| x.alter_column_type(t, "a", spec()))?;
     assert_eq!(res.snapshot.relation(t).unwrap().column(1).unwrap().type_id, TypeId::INT8);
     assert!(res.outcome.follow_ups.contains(&FollowUp::RewriteTable { table: t }));
-    let err = testing::run(&mut kv, &env, |x| x.alter_column_type(t, "xmin", TypeId::INT8, None, 0, None, true))
+    let err = testing::run(&mut kv, &env, |x| x.alter_column_type(t, "xmin", spec()))
         .unwrap_err();
     assert_eq!(err.message, "cannot alter system column \"xmin\"");
     Ok(())

@@ -517,29 +517,29 @@ fn exec_grant(req: &AclRequest, is_grant: bool, column_of: Option<(&str, &Acl)>)
     Ok(AclChange { acl: stored.then_some(acl), warnings })
 }
 
-/// The ACL that `ALTER DEFAULT PRIVILEGES` leaves in the entry of `role` after one GRANT or REVOKE
-/// on `old` (PG `merge_acl_with_grant` with `role` as grantor and owner).
-#[allow(clippy::too_many_arguments)]
-pub fn merge_default_acl(
-    graph: &RoleGraph,
-    old: Acl,
-    role: Oid,
-    privileges: u32,
-    grantees: &[Oid],
-    is_grant: bool,
-    grant_option: bool,
-    cascade: bool,
-) -> Result<Acl> {
-    let chg = if is_grant { ModeChg::Add } else { ModeChg::Del };
+/// Inputs for [`merge_default_acl`] (PG `merge_acl_with_grant` with `role` as grantor and owner).
+pub struct DefaultAclChange<'a> {
+    pub role: Oid,
+    pub privileges: u32,
+    pub grantees: &'a [Oid],
+    pub is_grant: bool,
+    pub grant_option: bool,
+    pub cascade: bool,
+}
+
+/// The ACL that `ALTER DEFAULT PRIVILEGES` leaves in the entry of `change.role` after one GRANT or
+/// REVOKE on `old` (PG `merge_acl_with_grant` with `role` as grantor and owner).
+pub fn merge_default_acl(graph: &RoleGraph, old: Acl, change: &DefaultAclChange<'_>) -> Result<Acl> {
+    let chg = if change.is_grant { ModeChg::Add } else { ModeChg::Del };
     let mut acl = old;
-    for &grantee in grantees {
+    for &grantee in change.grantees {
         let m = AclItem {
             grantee,
-            grantor: role,
-            privileges: if is_grant || !grant_option { privileges } else { 0 },
-            grant_options: if !is_grant || grant_option { privileges } else { 0 },
+            grantor: change.role,
+            privileges: if change.is_grant || !change.grant_option { change.privileges } else { 0 },
+            grant_options: if !change.is_grant || change.grant_option { change.privileges } else { 0 },
         };
-        acl = aclupdate(graph, &acl, &m, chg, role, cascade)?;
+        acl = aclupdate(graph, &acl, &m, chg, change.role, change.cascade)?;
     }
     sort_items(&mut acl);
     Ok(acl)

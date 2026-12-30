@@ -1,6 +1,6 @@
 //! Objects of the `btree_gist` extension.
 
-use super::super::contrib::{f, op, FunctionSpec, OpClassSpec, OperatorSpec, Script, TypeSpec};
+use super::super::contrib::{f, op, FunctionSpec, OpClassSpec, OperatorSpec, Script, TypeSpec, FnAttrs, OpMeta};
 
 const fn key_type(name: &'static str, len: i16, storage: u8) -> TypeSpec {
     let (in_fn, out_fn) = match len {
@@ -15,52 +15,52 @@ const fn key_type(name: &'static str, len: i16, storage: u8) -> TypeSpec {
 }
 
 const fn key_in(name: &'static str, ret: &'static str) -> FunctionSpec {
-    f(name, &[("cstring", "", b'i')], ret, false, "gbtreekey_in", false, b'i', true, b's')
+    f(name, &[("cstring", "", b'i')], ret, "gbtreekey_in", FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: b's' })
 }
 
 macro_rules! key_out {
     ($name:expr, $arg:expr) => {
-        f($name, &[($arg, "", b'i')], "cstring", false, "gbtreekey_out", false, b'i', true, b's')
+        f($name, &[($arg, "", b'i')], "cstring", "gbtreekey_out", FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: b's' })
     };
 }
 
 macro_rules! dist_fn {
     ($name:expr, $ty:expr, $ret:expr) => {
-        f($name, &[($ty, "", b'i'), ($ty, "", b'i')], $ret, false, $name, false, b'i', true, b's')
+        f($name, &[($ty, "", b'i'), ($ty, "", b'i')], $ret, $name, FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: b's' })
     };
 }
 
 const fn dist_op(ty: &'static str, func: &'static str) -> OperatorSpec {
-    op("<->", ty, ty, func, "<->", "", "", "", false, false)
+    op("<->", ty, ty, func, OpMeta { commutator: "<->", negator: "", restrict: "", join: "", hashes: false, merges: false })
 }
 
 const fn fn_1(name: &'static str, ret: &'static str, parallel: u8) -> FunctionSpec {
-    f(name, &[("internal", "", b'i')], ret, false, name, false, b'i', true, parallel)
+    f(name, &[("internal", "", b'i')], ret, name, FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel })
 }
 
 const fn fn_2(name: &'static str, ret: &'static str, parallel: u8) -> FunctionSpec {
-    f(name, &[("internal", "", b'i'), ("internal", "", b'i')], ret, false, name, false, b'i', true, parallel)
+    f(name, &[("internal", "", b'i'), ("internal", "", b'i')], ret, name, FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel })
 }
 
 const fn fn_3(name: &'static str, ret: &'static str, parallel: u8) -> FunctionSpec {
-    f(name, &[("internal", "", b'i'), ("internal", "", b'i'), ("internal", "", b'i')], ret, false, name, false, b'i', true, parallel)
+    f(name, &[("internal", "", b'i'), ("internal", "", b'i'), ("internal", "", b'i')], ret, name, FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel })
 }
 
 macro_rules! fn_same {
     ($name:expr, $key:expr, $par:expr) => {
-        f($name, &[($key, "", b'i'), ($key, "", b'i'), ("internal", "", b'i')], "internal", false, $name, false, b'i', true, $par)
+        f($name, &[($key, "", b'i'), ($key, "", b'i'), ("internal", "", b'i')], "internal", $name, FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: $par })
     };
 }
 
 macro_rules! fn_consistent {
     ($name:expr, $ty:expr, $par:expr) => {
-        f($name, &[("internal", "", b'i'), ($ty, "", b'i'), ("int2", "", b'i'), ("oid", "", b'i'), ("internal", "", b'i')], "bool", false, $name, false, b'i', true, $par)
+        f($name, &[("internal", "", b'i'), ($ty, "", b'i'), ("int2", "", b'i'), ("oid", "", b'i'), ("internal", "", b'i')], "bool", $name, FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: $par })
     };
 }
 
 macro_rules! fn_distance {
     ($name:expr, $ty:expr) => {
-        f($name, &[("internal", "", b'i'), ($ty, "", b'i'), ("int2", "", b'i'), ("oid", "", b'i'), ("internal", "", b'i')], "float8", false, $name, false, b'i', true, b's')
+        f($name, &[("internal", "", b'i'), ($ty, "", b'i'), ("int2", "", b'i'), ("oid", "", b'i'), ("internal", "", b'i')], "float8", $name, FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: b's' })
     };
 }
 
@@ -544,7 +544,7 @@ pub(crate) static SCRIPTS: &[Script] = &[
             fn_sortsupport("gbt_time_sortsupport"),
             fn_sortsupport("gbt_ts_sortsupport"),
             fn_sortsupport("gbt_uuid_sortsupport"),
-            f("gist_translate_cmptype_btree", &[("int4", "", b'i')], "int2", false, "gist_translate_cmptype_btree", false, b'i', true, b's'),
+            f("gist_translate_cmptype_btree", &[("int4", "", b'i')], "int2", "gist_translate_cmptype_btree", FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: b's' }),
         ],
         aggregates: &[],
         operators: &[],

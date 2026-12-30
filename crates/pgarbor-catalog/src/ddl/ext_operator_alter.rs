@@ -78,12 +78,14 @@ impl<'a> CatalogTxn<'a> {
             info.left,
             info.right,
             info.result,
-            commutator_oid != 0,
-            negator_oid != 0,
-            restrict_oid != 0,
-            join_oid != 0,
-            merges.unwrap_or(false),
-            hashes.unwrap_or(false),
+            OperatorFlags {
+                commutator: commutator_oid != 0,
+                negator: negator_oid != 0,
+                restrict: restrict_oid != 0,
+                join: join_oid != 0,
+                merges: merges.unwrap_or(false),
+                hashes: hashes.unwrap_or(false),
+            },
         )?;
         let Some(mut op) = self.snapshot()?.user_operator(oid).cloned() else {
             return Err(PgError::new(

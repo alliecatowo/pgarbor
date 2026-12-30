@@ -109,24 +109,36 @@ fn relkind_plural(kind: RelKind) -> &'static str {
     }
 }
 
-/// Assemble the stored definition from resolved values.
-#[allow(clippy::too_many_arguments)]
-fn build_sequence(
-    oid: Oid,
-    name: &str,
+/// Target metadata for [`build_sequence`].
+struct SequenceTarget<'a> {
     namespace: Oid,
+    name: &'a str,
     owner: Oid,
     persistence: Persistence,
-    r: &ResolvedSequence,
     owned_by: Option<(Oid, i16)>,
     identity: bool,
-) -> Sequence {
+}
+
+/// Parameters for creating an implicit serial or identity column sequence.
+pub(crate) struct ColumnSequenceSpec<'a> {
+    pub namespace: Oid,
+    pub name: &'a str,
+    pub owner: Oid,
+    pub persistence: Persistence,
+    pub type_oid: Oid,
+    pub options: &'a SequenceOptions,
+    pub owned_by: (Oid, i16),
+    pub identity: bool,
+}
+
+/// Assemble the stored definition from resolved values.
+fn build_sequence(oid: Oid, target: &SequenceTarget<'_>, r: &ResolvedSequence) -> Sequence {
     Sequence {
         oid,
-        name: name.to_string(),
-        namespace,
-        owner,
-        persistence,
+        name: target.name.to_string(),
+        namespace: target.namespace,
+        owner: target.owner,
+        persistence: target.persistence,
         type_oid: r.type_oid,
         start: r.start,
         increment: r.increment,
@@ -134,8 +146,8 @@ fn build_sequence(
         max: r.max,
         cache: r.cache,
         cycle: r.cycle,
-        owned_by,
-        identity,
+        owned_by: target.owned_by,
+        identity: target.identity,
         acl: None,
         column_acls: Default::default(),
     }
@@ -291,16 +303,15 @@ impl<'a> CatalogTxn<'a> {
             self.check_owned_by_target(spec.owner, spec.namespace, table)?;
         }
         let oid = self.new_oid()?;
-        let seq = build_sequence(
-            oid,
-            &spec.name,
-            spec.namespace,
-            spec.owner,
-            spec.persistence,
-            &resolved,
-            spec.owned_by,
-            false,
-        );
+        let target = SequenceTarget {
+            namespace: spec.namespace,
+            name: &spec.name,
+            owner: spec.owner,
+            persistence: spec.persistence,
+            owned_by: spec.owned_by,
+            identity: false,
+        };
+        let seq = build_sequence(oid, &target, &resolved);
         self.put(CatalogObject::Sequence(seq))?;
         self.record_created(ObjectAddress::relation(oid));
         self.follow_up(FollowUp::CreateSequenceState { sequence: oid });
@@ -411,42 +422,29 @@ impl<'a> CatalogTxn<'a> {
     /// (no privilege or IF NOT EXISTS handling; the name is already chosen). Returns the OID and
     /// queues `CreateSequenceState`.
     // CONTRACT
-    pub(crate) fn create_column_sequence(
-        &mut self,
-        namespace: Oid,
-        name: &str,
-        owner: Oid,
-        persistence: Persistence,
-        type_oid: Oid,
-        options: &SequenceOptions,
-        owned_by: (Oid, i16),
-        identity: bool,
-    ) -> Result<Oid> {
+    pub(crate) fn create_column_sequence(&mut self, spec: &ColumnSequenceSpec<'_>) -> Result<Oid> {
         let oid = self.new_oid()?;
-        self.create_column_sequence_as(oid, namespace, name, owner, persistence, type_oid, options, owned_by, identity)
+        self.create_column_sequence_as(oid, spec)
     }
 
     /// `create_column_sequence` with an OID reserved earlier: CREATE TABLE reserves the sequences' OIDs
     /// ahead of the table's, since PG creates them first (their pg_class rows come before the table's).
-    pub(crate) fn create_column_sequence_as(
-        &mut self,
-        oid: Oid,
-        namespace: Oid,
-        name: &str,
-        owner: Oid,
-        persistence: Persistence,
-        type_oid: Oid,
-        options: &SequenceOptions,
-        owned_by: (Oid, i16),
-        identity: bool,
-    ) -> Result<Oid> {
-        let resolved = resolve_sequence_options(options, None, Some(type_oid))?;
-        let persistence = match options.logged {
-            Some(true) if persistence != Persistence::Temp => Persistence::Permanent,
-            Some(false) if persistence != Persistence::Temp => Persistence::Unlogged,
-            _ => persistence,
+    pub(crate) fn create_column_sequence_as(&mut self, oid: Oid, spec: &ColumnSequenceSpec<'_>) -> Result<Oid> {
+        let resolved = resolve_sequence_options(spec.options, None, Some(spec.type_oid))?;
+        let persistence = match spec.options.logged {
+            Some(true) if spec.persistence != Persistence::Temp => Persistence::Permanent,
+            Some(false) if spec.persistence != Persistence::Temp => Persistence::Unlogged,
+            _ => spec.persistence,
         };
-        let seq = build_sequence(oid, name, namespace, owner, persistence, &resolved, Some(owned_by), identity);
+        let target = SequenceTarget {
+            namespace: spec.namespace,
+            name: spec.name,
+            owner: spec.owner,
+            persistence,
+            owned_by: Some(spec.owned_by),
+            identity: spec.identity,
+        };
+        let seq = build_sequence(oid, &target, &resolved);
         self.put(CatalogObject::Sequence(seq))?;
         self.record_created(ObjectAddress::relation(oid));
         self.follow_up(FollowUp::CreateSequenceState { sequence: oid });

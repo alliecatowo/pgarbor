@@ -1,7 +1,7 @@
 //! Objects of the `bloom` extension as PostgreSQL 18.7 catalogs record them
 //! (`contrib/bloom/bloom--1.0.sql`).
 
-use super::super::contrib::{f, Script};
+use super::super::contrib::{f, Script, FnAttrs};
 
 /// Version index 0 = `"1.0"` (default version of PostgreSQL 18.7).
 pub(crate) static SCRIPTS: &[Script] = &[Script {
@@ -11,13 +11,7 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
         "blhandler",
         &[("internal", "", b'i')],
         "index_am_handler",
-        false,
-        "blhandler",
-        false,
-        b'v',
-        false,
-        b'u',
-    )],
+        "blhandler", FnAttrs { retset: false, internal: false, volatility: b'v', strict: false, parallel: b'u' })],
     aggregates: &[],
     operators: &[],
     casts: &[],

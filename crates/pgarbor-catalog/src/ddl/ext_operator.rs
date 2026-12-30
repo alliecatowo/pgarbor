@@ -223,47 +223,54 @@ pub fn lookup_oper_with_args(env: &CatalogEnv, op: &OperRef, missing_ok: bool) -
     }
 }
 
-/// `OperatorValidateParams`.
-fn validate_params(
+struct OperatorRef<'a> {
+    name: &'a str,
+    ns: Oid,
     left: Oid,
     right: Oid,
-    result: Oid,
-    commutator: bool,
-    negator: bool,
-    restrict: bool,
-    join: bool,
-    merges: bool,
-    hashes: bool,
-) -> Result<()> {
+}
+
+/// Boolean operator attributes validated by [`validate_params`].
+pub(super) struct OperatorFlags {
+    pub commutator: bool,
+    pub negator: bool,
+    pub restrict: bool,
+    pub join: bool,
+    pub merges: bool,
+    pub hashes: bool,
+}
+
+/// `OperatorValidateParams`.
+pub(super) fn validate_params(left: Oid, right: Oid, result: Oid, flags: OperatorFlags) -> Result<()> {
     let e = |m: &str| Err(PgError::new(INVALID_FUNCTION_DEFINITION, m));
     if !(left != 0 && right != 0) {
-        if commutator {
+        if flags.commutator {
             return e("only binary operators can have commutators");
         }
-        if join {
+        if flags.join {
             return e("only binary operators can have join selectivity");
         }
-        if merges {
+        if flags.merges {
             return e("only binary operators can merge join");
         }
-        if hashes {
+        if flags.hashes {
             return e("only binary operators can hash");
         }
     }
     if result != oids::BOOL {
-        if negator {
+        if flags.negator {
             return e("only boolean operators can have negators");
         }
-        if restrict {
+        if flags.restrict {
             return e("only boolean operators can have restriction selectivity");
         }
-        if join {
+        if flags.join {
             return e("only boolean operators can have join selectivity");
         }
-        if merges {
+        if flags.merges {
             return e("only boolean operators can merge join");
         }
-        if hashes {
+        if flags.hashes {
             return e("only boolean operators can hash");
         }
     }
@@ -439,10 +446,11 @@ impl<'a> CatalogTxn<'a> {
             None => self.new_oid()?,
         };
 
+        let base = OperatorRef { name: &name.name, ns, left, right };
         let mut self_commutator = false;
         let commutator_oid = match &commutator {
             Some(c) => {
-                let o = self.other_operator(c, right, left, &name.name, ns, left, right)?;
+                let o = self.other_operator(c, (right, left), &base)?;
                 if o != 0 {
                     let shown = c.display();
                     self.require_operator_owner(o, &shown)?;
@@ -455,7 +463,7 @@ impl<'a> CatalogTxn<'a> {
         };
         let negator_oid = match &negator {
             Some(n) => {
-                let o = self.other_operator(n, left, right, &name.name, ns, left, right)?;
+                let o = self.other_operator(n, (left, right), &base)?;
                 if o != 0 {
                     let shown = n.display();
                     self.require_operator_owner(o, &shown)?;
@@ -486,12 +494,14 @@ impl<'a> CatalogTxn<'a> {
             left,
             right,
             result,
-            commutator_oid != 0,
-            negator_oid != 0,
-            restrict_oid != 0,
-            join_oid != 0,
-            can_merge,
-            can_hash,
+            OperatorFlags {
+                commutator: commutator_oid != 0,
+                negator: negator_oid != 0,
+                restrict: restrict_oid != 0,
+                join: join_oid != 0,
+                merges: can_merge,
+                hashes: can_hash,
+            },
         )?;
         let op = Operator {
             oid,
@@ -521,22 +531,14 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// `get_other_operator`: an existing operator, 0 for a self-link, or a new shell.
-    fn other_operator(
-        &mut self,
-        other: &QName,
-        other_left: Oid,
-        other_right: Oid,
-        op_name: &str,
-        op_ns: Oid,
-        left: Oid,
-        right: Oid,
-    ) -> Result<Oid> {
+    fn other_operator(&mut self, other: &QName, other_types: (Oid, Oid), base: &OperatorRef<'_>) -> Result<Oid> {
+        let (other_left, other_right) = other_types;
         let env = self.env()?;
         if let Some(o) = env.lookup_operator(other.schema.as_deref(), &other.name, other_left, other_right)? {
             return Ok(o);
         }
         let other_ns = env.object_creation_namespace_for(other.schema.as_deref(), &other.name)?;
-        if other.name == op_name && other_ns == op_ns && other_left == left && other_right == right {
+        if other.name == base.name && other_ns == base.ns && other_left == base.left && other_right == base.right {
             return Ok(0);
         }
         let cur = self.current_user();

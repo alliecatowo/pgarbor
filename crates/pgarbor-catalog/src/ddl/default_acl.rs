@@ -63,16 +63,15 @@ impl<'a> CatalogTxn<'a> {
                 let base = if namespace == 0 { acl::acldefault(spec.kind, role)? } else { Vec::new() };
                 let existing = find(&snap, role, namespace, objtype).cloned();
                 let old = existing.as_ref().map_or_else(|| base.clone(), |d| d.acl.clone());
-                let new = acl::merge_default_acl(
-                    &graph,
-                    old,
+                let change = acl::DefaultAclChange {
                     role,
                     privileges,
-                    &spec.grantees,
-                    spec.is_grant,
-                    spec.grant_option,
-                    spec.cascade,
-                )?;
+                    grantees: &spec.grantees,
+                    is_grant: spec.is_grant,
+                    grant_option: spec.grant_option,
+                    cascade: spec.cascade,
+                };
+                let new = acl::merge_default_acl(&graph, old, &change)?;
                 if acl::same_items(&new, &base) {
                     if let Some(d) = existing {
                         self.remove(ObjKind::Ext, d.oid)?;

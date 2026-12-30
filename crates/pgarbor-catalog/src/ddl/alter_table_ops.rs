@@ -127,16 +127,16 @@ impl<'a> CatalogTxn<'a> {
                 let snap = self.snapshot()?;
                 let seq_name =
                     naming::choose_relation_name(&snap, rel.namespace, &rel.name, Some(&column.name), "seq", &[])?;
-                let seq = self.create_column_sequence(
-                    rel.namespace,
-                    &seq_name,
-                    rel.owner,
-                    rel.persistence,
-                    kind.type_oid(),
-                    &SequenceOptions::default(),
-                    (table, attnum),
-                    false,
-                )?;
+                let seq = self.create_column_sequence(&crate::ddl::sequence::ColumnSequenceSpec {
+                    namespace: rel.namespace,
+                    name: &seq_name,
+                    owner: rel.owner,
+                    persistence: rel.persistence,
+                    type_oid: kind.type_oid(),
+                    options: &SequenceOptions::default(),
+                    owned_by: (table, attnum),
+                    identity: false,
+                })?;
                 self.record_sequence_created(seq);
                 let expr = self.nextval_default(seq)?;
                 let oid = self.new_oid()?;
@@ -158,16 +158,16 @@ impl<'a> CatalogTxn<'a> {
                     &[],
                 )?;
                 let seq_type = idn.options.type_oid.unwrap_or(column.type_id.oid);
-                let seq = self.create_column_sequence(
-                    rel.namespace,
-                    &seq_name,
-                    rel.owner,
-                    rel.persistence,
-                    seq_type,
-                    &idn.options,
-                    (table, attnum),
-                    true,
-                )?;
+                let seq = self.create_column_sequence(&crate::ddl::sequence::ColumnSequenceSpec {
+                    namespace: rel.namespace,
+                    name: &seq_name,
+                    owner: rel.owner,
+                    persistence: rel.persistence,
+                    type_oid: seq_type,
+                    options: &idn.options,
+                    owned_by: (table, attnum),
+                    identity: true,
+                })?;
                 self.record_sequence_created(seq);
                 let kind = idn.kind;
                 self.update_relation(table, move |r| {

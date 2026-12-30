@@ -1,6 +1,6 @@
 //! Objects of the `pg_cron` extension (`pg_cron--1.6.sql`).
 
-use super::super::contrib::{f, Script};
+use super::super::contrib::{f, Script, FnAttrs};
 
 /// Version index 0 = `"1.6"`.
 pub(crate) static SCRIPTS: &[Script] = &[Script {
@@ -10,13 +10,7 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
         "pg_cron_validate_schedule",
         &[("text", "schedule", b'i')],
         "text",
-        false,
-        "pg_cron_validate_schedule",
-        false,
-        b'i',
-        true,
-        b's',
-    )],
+        "pg_cron_validate_schedule", FnAttrs { retset: false, internal: false, volatility: b'i', strict: true, parallel: b's' })],
     aggregates: &[],
     operators: &[],
     casts: &[],

@@ -41,35 +41,57 @@ pub(crate) struct FunctionSpec {
     pub(super) parallel: u8,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Execution flags for [`f`] and [`f_defaults`].
+#[derive(Clone, Copy)]
+pub(crate) struct FnAttrs {
+    pub retset: bool,
+    pub internal: bool,
+    pub volatility: u8,
+    pub strict: bool,
+    pub parallel: u8,
+}
+
 pub(crate) const fn f(
     name: &'static str,
     args: &'static [(&'static str, &'static str, u8)],
     ret: &'static str,
-    retset: bool,
     symbol: &'static str,
-    internal: bool,
-    volatility: u8,
-    strict: bool,
-    parallel: u8,
+    attrs: FnAttrs,
 ) -> FunctionSpec {
-    FunctionSpec { name, args, defaults: &[], ret, retset, symbol, internal, volatility, strict, parallel }
+    FunctionSpec {
+        name,
+        args,
+        defaults: &[],
+        ret,
+        retset: attrs.retset,
+        symbol,
+        internal: attrs.internal,
+        volatility: attrs.volatility,
+        strict: attrs.strict,
+        parallel: attrs.parallel,
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) const fn f_defaults(
     name: &'static str,
     args: &'static [(&'static str, &'static str, u8)],
     defaults: &'static [&'static str],
     ret: &'static str,
-    retset: bool,
     symbol: &'static str,
-    internal: bool,
-    volatility: u8,
-    strict: bool,
-    parallel: u8,
+    attrs: FnAttrs,
 ) -> FunctionSpec {
-    FunctionSpec { name, args, defaults, ret, retset, symbol, internal, volatility, strict, parallel }
+    FunctionSpec {
+        name,
+        args,
+        defaults,
+        ret,
+        retset: attrs.retset,
+        symbol,
+        internal: attrs.internal,
+        volatility: attrs.volatility,
+        strict: attrs.strict,
+        parallel: attrs.parallel,
+    }
 }
 
 #[derive(PartialEq)]
@@ -94,20 +116,36 @@ pub(crate) struct OperatorSpec {
     merges: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Algebraic and planner metadata for [`op`].
+#[derive(Clone, Copy)]
+pub(crate) struct OpMeta {
+    pub commutator: &'static str,
+    pub negator: &'static str,
+    pub restrict: &'static str,
+    pub join: &'static str,
+    pub hashes: bool,
+    pub merges: bool,
+}
+
 pub(crate) const fn op(
     name: &'static str,
     left: &'static str,
     right: &'static str,
     function: &'static str,
-    commutator: &'static str,
-    negator: &'static str,
-    restrict: &'static str,
-    join: &'static str,
-    hashes: bool,
-    merges: bool,
+    meta: OpMeta,
 ) -> OperatorSpec {
-    OperatorSpec { name, left, right, function, commutator, negator, restrict, join, hashes, merges }
+    OperatorSpec {
+        name,
+        left,
+        right,
+        function,
+        commutator: meta.commutator,
+        negator: meta.negator,
+        restrict: meta.restrict,
+        join: meta.join,
+        hashes: meta.hashes,
+        merges: meta.merges,
+    }
 }
 
 #[derive(PartialEq)]

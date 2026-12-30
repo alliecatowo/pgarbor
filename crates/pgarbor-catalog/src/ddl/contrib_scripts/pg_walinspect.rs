@@ -5,7 +5,7 @@
 //! parallel safety, and `pg_read_server_files` execute grants. Returns honest empty sets for
 //! PGArbor's WAL-less CoW engine after validating input LSNs.
 
-use super::super::contrib::{f, f_defaults, Script};
+use super::super::contrib::{f, f_defaults, Script, FnAttrs};
 
 const WAL_RECORD_INFO_ARGS: &[(&str, &str, u8)] = &[
     ("pg_lsn", "in_lsn", b'i'),
@@ -113,33 +113,21 @@ pub(crate) static SCRIPTS: &[Script] = &[Script {
     versions: (0, 0),
     types: &[],
     functions: &[
-        f("pg_get_wal_record_info", WAL_RECORD_INFO_ARGS, "record", false, "pg_get_wal_record_info", false, b'v', true, b's'),
-        f("pg_get_wal_records_info", WAL_RECORDS_INFO_ARGS, "record", true, "pg_get_wal_records_info", false, b'v', true, b's'),
+        f("pg_get_wal_record_info", WAL_RECORD_INFO_ARGS, "record", "pg_get_wal_record_info", FnAttrs { retset: false, internal: false, volatility: b'v', strict: true, parallel: b's' }),
+        f("pg_get_wal_records_info", WAL_RECORDS_INFO_ARGS, "record", "pg_get_wal_records_info", FnAttrs { retset: true, internal: false, volatility: b'v', strict: true, parallel: b's' }),
         f(
             "pg_get_wal_records_info_till_end_of_wal",
             WAL_RECORDS_TILL_END_ARGS,
             "record",
-            true,
-            "pg_get_wal_records_info_till_end_of_wal",
-            false,
-            b'v',
-            true,
-            b's',
-        ),
-        f_defaults("pg_get_wal_stats", WAL_STATS_ARGS, &["false"], "record", true, "pg_get_wal_stats", false, b'v', true, b's'),
+            "pg_get_wal_records_info_till_end_of_wal", FnAttrs { retset: true, internal: false, volatility: b'v', strict: true, parallel: b's' }),
+        f_defaults("pg_get_wal_stats", WAL_STATS_ARGS, &["false"], "record", "pg_get_wal_stats", FnAttrs { retset: true, internal: false, volatility: b'v', strict: true, parallel: b's' }),
         f_defaults(
             "pg_get_wal_stats_till_end_of_wal",
             WAL_STATS_TILL_END_ARGS,
             &["false"],
             "record",
-            true,
-            "pg_get_wal_stats_till_end_of_wal",
-            false,
-            b'v',
-            true,
-            b's',
-        ),
-        f_defaults("pg_get_wal_block_info", WAL_BLOCK_INFO_ARGS, &["true"], "record", true, "pg_get_wal_block_info", false, b'v', true, b's'),
+            "pg_get_wal_stats_till_end_of_wal", FnAttrs { retset: true, internal: false, volatility: b'v', strict: true, parallel: b's' }),
+        f_defaults("pg_get_wal_block_info", WAL_BLOCK_INFO_ARGS, &["true"], "record", "pg_get_wal_block_info", FnAttrs { retset: true, internal: false, volatility: b'v', strict: true, parallel: b's' }),
     ],
     aggregates: &[],
     operators: &[],

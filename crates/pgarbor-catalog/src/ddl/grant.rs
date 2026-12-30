@@ -129,6 +129,20 @@ fn sequence_column_name(attnum: i16) -> Option<&'static str> {
     crate::ddl::seclabel::SEQUENCE_COLUMNS.get(idx).copied()
 }
 
+struct AclTarget<'a> {
+    kind: AclObject,
+    name: &'a str,
+    owner: Oid,
+    current: Option<&'a Acl>,
+    privileges: u32,
+}
+
+struct ColumnAclTarget<'a> {
+    name: &'a str,
+    current: Option<&'a Acl>,
+    privileges: u32,
+}
+
 /// A target object resolved for a privilege change (owned copy of the stored object).
 enum Found {
     Relation(Box<Relation>),
@@ -323,20 +337,19 @@ impl<'a> CatalogTxn<'a> {
         }
         match found {
             Found::LargeObject(oid, owner) => {
-                let all = AclObject::LargeObject.all_privileges();
-                let bits = requested_bits(spec.privileges, all, all, "large object")?;
+                let kind = AclObject::LargeObject;
+                let privileges = requested_bits(spec.privileges, kind.all_privileges(), kind.all_privileges(), "large object")?;
                 let current = large_object::get_acl(&*self.store, oid)?;
                 let name = format!("large object {oid}");
-                let kind = AclObject::LargeObject;
-                let acl = self.grant_plain(snap, kind, &name, owner, current.as_ref(), bits, spec, revoke)?;
+                let target = AclTarget { kind, name: &name, owner, current: current.as_ref(), privileges };
+                let acl = self.grant_plain(snap, target, spec, revoke)?;
                 large_object::put_acl(&mut *self.store, oid, acl.as_ref())
             }
             Found::Parameter(name, row) => {
                 let kind = AclObject::Parameter;
-                let bits = requested_bits(spec.privileges, kind.all_privileges(), kind.all_privileges(), "parameter")?;
-                let owner = builtin::BOOTSTRAP_SUPERUSER;
-                let current = row.as_ref().map(|r| &r.acl);
-                let acl = self.grant_plain(snap, kind, &name, owner, current, bits, spec, revoke)?;
+                let privileges = requested_bits(spec.privileges, kind.all_privileges(), kind.all_privileges(), "parameter")?;
+                let target = AclTarget { kind, name: &name, owner: builtin::BOOTSTRAP_SUPERUSER, current: row.as_ref().map(|r| &r.acl), privileges };
+                let acl = self.grant_plain(snap, target, spec, revoke)?;
                 self.store_parameter_acl(row.map(|r| r.oid), name, acl)
             }
             Found::Relation(rel) => self.grant_relation(snap, *rel, spec, revoke),
@@ -345,16 +358,8 @@ impl<'a> CatalogTxn<'a> {
             }
             Found::Sequence(seq) => {
                 let bits = requested_bits(spec.privileges, acl_mode::ALL_SEQUENCE, acl_mode::ALL_SEQUENCE, "sequence")?;
-                let acl = self.grant_plain(
-                    snap,
-                    AclObject::Sequence,
-                    &seq.name,
-                    seq.owner,
-                    seq.acl.as_ref(),
-                    bits,
-                    spec,
-                    revoke,
-                )?;
+                let target = AclTarget { kind: AclObject::Sequence, name: &seq.name, owner: seq.owner, current: seq.acl.as_ref(), privileges: bits };
+                let acl = self.grant_plain(snap, target, spec, revoke)?;
                 let mut col_acls: Vec<(i16, Option<Acl>)> = Vec::new();
                 if revoke && (bits & acl_mode::SELECT) != 0 && !seq.column_acls.is_empty() {
                     let base_acl = acl::effective_acl(AclObject::Sequence, seq.owner, seq.acl.as_ref())?;
@@ -362,14 +367,7 @@ impl<'a> CatalogTxn<'a> {
                         if sequence_column_name(attnum).is_none() {
                             return Err(missing_column(attnum, &seq.name));
                         }
-                        let ch = self.seq_column_acl_change(
-                            snap,
-                            &seq,
-                            &base_acl,
-                            attnum,
-                            spec,
-                            true,
-                        )?;
+                        let ch = self.seq_column_acl_change(snap, &seq, &base_acl, attnum, spec, true)?;
                         col_acls.push((attnum, self.take_change(ch)));
                     }
                 }
@@ -382,117 +380,75 @@ impl<'a> CatalogTxn<'a> {
                 })
             }
             Found::Type(oid, name, owner, current) => {
-                let bits = requested_bits(spec.privileges, acl_mode::ALL_TYPE, acl_mode::ALL_TYPE, "type")?;
-                let acl = self.grant_plain(snap, AclObject::Type, &name, owner, current.as_ref(), bits, spec, revoke)?;
+                let privileges = requested_bits(spec.privileges, acl_mode::ALL_TYPE, acl_mode::ALL_TYPE, "type")?;
+                let target = AclTarget { kind: AclObject::Type, name: &name, owner, current: current.as_ref(), privileges };
+                let acl = self.grant_plain(snap, target, spec, revoke)?;
                 self.store_type_acl(oid, acl)
             }
             Found::Namespace(n) => {
-                let bits = requested_bits(spec.privileges, acl_mode::ALL_SCHEMA, acl_mode::ALL_SCHEMA, "schema")?;
-                let acl = self.grant_plain(
-                    snap,
-                    AclObject::Schema,
-                    &n.name,
-                    n.owner,
-                    n.acl.as_ref(),
-                    bits,
-                    spec,
-                    revoke,
-                )?;
+                let privileges = requested_bits(spec.privileges, acl_mode::ALL_SCHEMA, acl_mode::ALL_SCHEMA, "schema")?;
+                let target = AclTarget { kind: AclObject::Schema, name: &n.name, owner: n.owner, current: n.acl.as_ref(), privileges };
+                let acl = self.grant_plain(snap, target, spec, revoke)?;
                 self.update_namespace(n.oid, |x| {
                     x.acl = acl;
                     Ok(())
                 })
             }
             Found::BuiltinSchema(n) => {
-                let bits = requested_bits(spec.privileges, acl_mode::ALL_SCHEMA, acl_mode::ALL_SCHEMA, "schema")?;
-                let kind = AclObject::Schema;
-                let acl = self.grant_plain(snap, kind, &n.name, n.owner, n.acl.as_ref(), bits, spec, revoke)?;
+                let privileges = requested_bits(spec.privileges, acl_mode::ALL_SCHEMA, acl_mode::ALL_SCHEMA, "schema")?;
+                let target = AclTarget { kind: AclObject::Schema, name: &n.name, owner: n.owner, current: n.acl.as_ref(), privileges };
+                let acl = self.grant_plain(snap, target, spec, revoke)?;
                 self.store_builtin_schema_acl(n.oid, n.owner, acl)
             }
             Found::Function(f) => {
                 let word = if matches!(f.kind, FuncKind::Procedure) { "procedure" } else { "function" };
-                let bits = requested_bits(spec.privileges, acl_mode::ALL_FUNCTION, acl_mode::ALL_FUNCTION, word)?;
-                let acl = self.grant_plain(
-                    snap,
-                    AclObject::Function,
-                    &f.name,
-                    f.owner,
-                    f.acl.as_ref(),
-                    bits,
-                    spec,
-                    revoke,
-                )?;
+                let privileges = requested_bits(spec.privileges, acl_mode::ALL_FUNCTION, acl_mode::ALL_FUNCTION, word)?;
+                let target = AclTarget { kind: AclObject::Function, name: &f.name, owner: f.owner, current: f.acl.as_ref(), privileges };
+                let acl = self.grant_plain(snap, target, spec, revoke)?;
                 self.update_function(f.oid, |x| {
                     x.acl = acl;
                     Ok(())
                 })
             }
             Found::Language(mut l) => {
-                let bits =
-                    requested_bits(spec.privileges, acl_mode::ALL_LANGUAGE, acl_mode::ALL_LANGUAGE, "language")?;
-                l.acl = self.grant_plain(
-                    snap,
-                    AclObject::Language,
-                    &l.name,
-                    l.owner,
-                    l.acl.as_ref(),
-                    bits,
-                    spec,
-                    revoke,
-                )?;
+                let privileges = requested_bits(spec.privileges, acl_mode::ALL_LANGUAGE, acl_mode::ALL_LANGUAGE, "language")?;
+                let target = AclTarget { kind: AclObject::Language, name: &l.name, owner: l.owner, current: l.acl.as_ref(), privileges };
+                l.acl = self.grant_plain(snap, target, spec, revoke)?;
                 self.put_ext(ExtObject::Language(l))
             }
             Found::BuiltinLanguage(l) => {
-                let bits =
-                    requested_bits(spec.privileges, acl_mode::ALL_LANGUAGE, acl_mode::ALL_LANGUAGE, "language")?;
-                let kind = AclObject::Language;
-                let acl = self.grant_plain(snap, kind, &l.name, l.owner, l.acl.as_ref(), bits, spec, revoke)?;
+                let privileges = requested_bits(spec.privileges, acl_mode::ALL_LANGUAGE, acl_mode::ALL_LANGUAGE, "language")?;
+                let target = AclTarget { kind: AclObject::Language, name: &l.name, owner: l.owner, current: l.acl.as_ref(), privileges };
+                let acl = self.grant_plain(snap, target, spec, revoke)?;
                 self.store_builtin_object_acl(ObjClass::Language, l.oid, acl)
             }
             Found::ForeignDataWrapper(mut w) => {
-                let bits = requested_bits(spec.privileges, acl_mode::USAGE, acl_mode::USAGE, "foreign-data wrapper")?;
-                let kind = AclObject::ForeignDataWrapper;
-                w.acl = self.grant_plain(snap, kind, &w.name, w.owner, w.acl.as_ref(), bits, spec, revoke)?;
+                let privileges = requested_bits(spec.privileges, acl_mode::USAGE, acl_mode::USAGE, "foreign-data wrapper")?;
+                let target = AclTarget { kind: AclObject::ForeignDataWrapper, name: &w.name, owner: w.owner, current: w.acl.as_ref(), privileges };
+                w.acl = self.grant_plain(snap, target, spec, revoke)?;
                 self.put_ext(ExtObject::ForeignDataWrapper(w))
             }
             Found::ForeignServer(mut s) => {
-                let bits = requested_bits(spec.privileges, acl_mode::USAGE, acl_mode::USAGE, "foreign server")?;
-                let kind = AclObject::ForeignServer;
-                s.acl = self.grant_plain(snap, kind, &s.name, s.owner, s.acl.as_ref(), bits, spec, revoke)?;
+                let privileges = requested_bits(spec.privileges, acl_mode::USAGE, acl_mode::USAGE, "foreign server")?;
+                let target = AclTarget { kind: AclObject::ForeignServer, name: &s.name, owner: s.owner, current: s.acl.as_ref(), privileges };
+                s.acl = self.grant_plain(snap, target, spec, revoke)?;
                 self.put_ext(ExtObject::ForeignServer(s))
             }
             Found::BuiltinRoutine(p) => {
                 let word = if p.kind == ProcKind::Procedure { "procedure" } else { "function" };
-                let bits = requested_bits(spec.privileges, acl_mode::ALL_FUNCTION, acl_mode::ALL_FUNCTION, word)?;
+                let privileges = requested_bits(spec.privileges, acl_mode::ALL_FUNCTION, acl_mode::ALL_FUNCTION, word)?;
                 let current = snap.builtin_routine_acl(p.oid);
-                let acl = self.grant_plain(
-                    snap,
-                    AclObject::Function,
-                    p.name,
-                    builtin::BOOTSTRAP_SUPERUSER,
-                    current.as_ref(),
-                    bits,
-                    spec,
-                    revoke,
-                )?;
+                let target = AclTarget { kind: AclObject::Function, name: p.name, owner: builtin::BOOTSTRAP_SUPERUSER, current: current.as_ref(), privileges };
+                let acl = self.grant_plain(snap, target, spec, revoke)?;
                 if acl == current {
                     return Ok(());
                 }
                 self.put_ext(ExtObject::BuiltinRoutineAcl(BuiltinRoutineAcl { oid: p.oid, acl }))
             }
             Found::Database(d) => {
-                let bits =
-                    requested_bits(spec.privileges, acl_mode::ALL_DATABASE, acl_mode::ALL_DATABASE, "database")?;
-                let acl = self.grant_plain(
-                    snap,
-                    AclObject::Database,
-                    &d.name,
-                    d.owner,
-                    d.acl.as_ref(),
-                    bits,
-                    spec,
-                    revoke,
-                )?;
+                let privileges = requested_bits(spec.privileges, acl_mode::ALL_DATABASE, acl_mode::ALL_DATABASE, "database")?;
+                let target = AclTarget { kind: AclObject::Database, name: &d.name, owner: d.owner, current: d.acl.as_ref(), privileges };
+                let acl = self.grant_plain(snap, target, spec, revoke)?;
                 self.update_database(d.oid, |x| {
                     x.acl = acl;
                     Ok(())
@@ -500,8 +456,9 @@ impl<'a> CatalogTxn<'a> {
             }
             Found::Tablespace(t) => {
                 let kind = AclObject::Tablespace;
-                let bits = requested_bits(spec.privileges, kind.all_privileges(), kind.all_privileges(), "tablespace")?;
-                let acl = self.grant_plain(snap, kind, &t.name, t.owner, t.acl.as_ref(), bits, spec, revoke)?;
+                let privileges = requested_bits(spec.privileges, kind.all_privileges(), kind.all_privileges(), "tablespace")?;
+                let target = AclTarget { kind, name: &t.name, owner: t.owner, current: t.acl.as_ref(), privileges };
+                let acl = self.grant_plain(snap, target, spec, revoke)?;
                 self.update_tablespace(t.oid, |x| {
                     x.acl = acl;
                     Ok(())
@@ -564,7 +521,8 @@ impl<'a> CatalogTxn<'a> {
             return self.grant_relation_columns(snap, rel, spec, revoke);
         }
         let bits = relation_bits(spec.privileges)?;
-        let change = self.acl_change(snap, AclObject::Table, &rel.name, rel.owner, rel.acl.as_ref(), bits, spec, revoke)?;
+        let target = AclTarget { kind: AclObject::Table, name: &rel.name, owner: rel.owner, current: rel.acl.as_ref(), privileges: bits };
+        let change = self.acl_change(snap, target, spec, revoke)?;
         let table_acl = self.take_change(change);
         let mut col_acls: Vec<(i16, Option<Acl>)> = Vec::new();
         // A table-level REVOKE also revokes from every column, system columns included, and warns
@@ -573,7 +531,7 @@ impl<'a> CatalogTxn<'a> {
             let system = crate::model::SYSTEM_COLUMNS.iter().map(|(attnum, _)| *attnum);
             for attnum in system.chain(rel.columns.iter().map(|c| c.attnum)) {
                 let Some((name, current)) = rel.column_acl(attnum) else { continue };
-                let ch = self.column_acl_change(snap, &rel, name, current, bits & acl_mode::ALL_COLUMN, spec, true)?;
+                let ch = self.column_acl_change(snap, &rel, ColumnAclTarget { name, current, privileges: bits & acl_mode::ALL_COLUMN }, spec, true)?;
                 let acl = self.take_change(ch);
                 if current.is_some() {
                     col_acls.push((attnum, acl));
@@ -606,7 +564,7 @@ impl<'a> CatalogTxn<'a> {
         for attnum in attnums {
             // Dropped columns are invisible to name lookup, so an attnum naming one is unknown here.
             let Some((name, current)) = rel.column_acl(attnum) else { return Err(missing_column(attnum, &rel.name)) };
-            let change = self.column_acl_change(snap, &rel, name, current, bits, spec, revoke)?;
+            let change = self.column_acl_change(snap, &rel, ColumnAclTarget { name, current, privileges: bits }, spec, revoke)?;
             let acl = self.take_change(change);
             col_acls.push((attnum, acl));
         }
@@ -694,78 +652,42 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Non-relation objects: one ACL change, returning the new stored ACL.
-    #[allow(clippy::too_many_arguments)]
-    fn grant_plain(
-        &mut self,
-        snap: &CatalogSnapshot,
-        kind: AclObject,
-        name: &str,
-        owner: Oid,
-        current: Option<&Acl>,
-        privileges: u32,
-        spec: &GrantSpec,
-        revoke: bool,
-    ) -> Result<Option<Acl>> {
-        let change = self.acl_change(snap, kind, name, owner, current, privileges, spec, revoke)?;
+    fn grant_plain(&mut self, snap: &CatalogSnapshot, target: AclTarget<'_>, spec: &GrantSpec, revoke: bool) -> Result<Option<Acl>> {
+        let change = self.acl_change(snap, target, spec, revoke)?;
         Ok(self.take_change(change))
     }
 
     /// Run `acl::grant_privileges` / `acl::revoke_privileges` for one object.
-    #[allow(clippy::too_many_arguments)]
-    fn acl_change(
-        &self,
-        snap: &CatalogSnapshot,
-        kind: AclObject,
-        name: &str,
-        owner: Oid,
-        current: Option<&Acl>,
-        privileges: u32,
-        spec: &GrantSpec,
-        revoke: bool,
-    ) -> Result<AclChange> {
+    fn acl_change(&self, snap: &CatalogSnapshot, target: AclTarget<'_>, spec: &GrantSpec, revoke: bool) -> Result<AclChange> {
         let req = AclRequest {
             snapshot: snap,
-            kind,
-            object_name: name,
-            owner,
-            current,
+            kind: target.kind,
+            object_name: target.name,
+            owner: target.owner,
+            current: target.current,
             caller: self.current_user(),
             grantor: spec.grantor,
-            privileges,
+            privileges: target.privileges,
             all: spec.privileges == PrivilegeSet::All,
             grantees: &spec.grantees,
             grant_option: spec.grant_option,
             cascade: spec.cascade,
         };
-        if revoke {
-            acl::revoke_privileges(&req)
-        } else {
-            acl::grant_privileges(&req)
-        }
+        if revoke { acl::revoke_privileges(&req) } else { acl::grant_privileges(&req) }
     }
 
     /// [`Self::acl_change`] for one column of `rel`.
-    #[allow(clippy::too_many_arguments)]
-    fn column_acl_change(
-        &self,
-        snap: &CatalogSnapshot,
-        rel: &Relation,
-        column: &str,
-        current: Option<&Acl>,
-        privileges: u32,
-        spec: &GrantSpec,
-        revoke: bool,
-    ) -> Result<AclChange> {
+    fn column_acl_change(&self, snap: &CatalogSnapshot, rel: &Relation, target: ColumnAclTarget<'_>, spec: &GrantSpec, revoke: bool) -> Result<AclChange> {
         let table_acl = acl::effective_acl(AclObject::Table, rel.owner, rel.acl.as_ref())?;
         let req = AclRequest {
             snapshot: snap,
             kind: AclObject::Column,
-            object_name: column,
+            object_name: target.name,
             owner: rel.owner,
-            current,
+            current: target.current,
             caller: self.current_user(),
             grantor: spec.grantor,
-            privileges,
+            privileges: target.privileges,
             all: spec.privileges == PrivilegeSet::All,
             grantees: &spec.grantees,
             grant_option: spec.grant_option,
