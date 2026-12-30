@@ -8,31 +8,79 @@ use super::cache::{f32_to_ord_key, MaxDistF32, MinDistF32};
 use super::codec::{node_key_stack, Elem};
 use super::hnsw_mem::{
     metric_dist_f32, row_slice, search_layer0_f32, search_upper_greedy_f32,
-    search_upper_layer_f32, select_neighbors_forward_f32,
+    search_upper_layer_f32, select_neighbors_forward_f32, BeamScratchF32, FlatL0Graph,
+    FlatUpperGraph, FlatVecs, LayerEntryF32, SelectScratchF32,
 };
 use super::meta::{metric_from_u8, random_level, save_hnsw_meta, HnswMeta};
 use super::{index_key, Executor, TAG_META};
 
+/// Mutable flat layer-0 adjacency state updated by [`add_reverse_edge_l0_f32`].
+pub(super) struct L0AdjMut<'a> {
+    pub(super) edges: &'a mut [u32],
+    pub(super) dists: &'a mut [f32],
+    pub(super) len: &'a mut [u8],
+    pub(super) sel_mask: &'a mut [u128],
+    pub(super) tested_mask: &'a mut [u128],
+    pub(super) m0: usize,
+}
+
+/// Candidate reverse edge to insert into `nb_id`'s layer-0 list.
+#[derive(Clone, Copy)]
+pub(super) struct ReverseEdgeF32 {
+    pub(super) nb_id: u32,
+    pub(super) new_id: u32,
+    pub(super) d_new: f32,
+}
+
+/// Reusable scratch buffers for [`add_reverse_edge_l0_f32`].
+pub(super) struct ReverseEdgeScratch<'a> {
+    pub(super) selected: &'a mut Vec<u32>,
+    pub(super) discarded: &'a mut Vec<usize>,
+    pub(super) merged_ids: &'a mut Vec<u32>,
+    pub(super) merged_dists: &'a mut Vec<f32>,
+}
+
+/// Input buffers for [`hnsw_build_dense_f32`].
+pub(super) struct DenseBuildInput<'a> {
+    pub(super) rowids: &'a [u64],
+    pub(super) elems: &'a [Elem],
+    pub(super) flat: &'a [f32],
+    pub(super) dim: usize,
+    pub(super) is_fresh: bool,
+}
+
+/// Built flat HNSW graph buffers for [`flush_hnsw_flat`].
+pub(super) struct FlatHnswGraph<'a> {
+    rowids: &'a [u64],
+    elems: &'a [Elem],
+    levels: &'a [u32],
+    l0_edges: &'a [u32],
+    l0_len: &'a [u8],
+    m0: usize,
+    upper_slot: &'a [u32],
+    upper_nodes: &'a [Vec<Vec<u32>>],
+    is_fresh: bool,
+}
+
 /// Insert `(d_new, new_id)` into neighbor `nb`'s layer-0 adjacency list in exact ascending
 /// `(dist, id)` order, applying mathematically exact incremental Algorithm 4 pruning when full.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn add_reverse_edge_l0_f32<const M: u8>(
-    flat: &[f32],
-    dim: usize,
-    l0_edges: &mut [u32],
-    l0_dists: &mut [f32],
-    l0_len: &mut [u8],
-    l0_sel_mask: &mut [u128],
-    l0_tested_mask: &mut [u128],
-    m0: usize,
-    nb_id: u32,
-    new_id: u32,
-    d_new: f32,
-    selected: &mut Vec<u32>,
-    discarded: &mut Vec<usize>,
-    merged_ids: &mut Vec<u32>,
-    merged_dists: &mut Vec<f32>,
+    vecs: FlatVecs<'_>,
+    l0: L0AdjMut<'_>,
+    edge: ReverseEdgeF32,
+    scratch: ReverseEdgeScratch<'_>,
 ) {
+    let FlatVecs { flat, dim } = vecs;
+    let L0AdjMut {
+        edges: l0_edges,
+        dists: l0_dists,
+        len: l0_len,
+        sel_mask: l0_sel_mask,
+        tested_mask: l0_tested_mask,
+        m0,
+    } = l0;
+    let ReverseEdgeF32 { nb_id, new_id, d_new } = edge;
+    let ReverseEdgeScratch { selected, discarded, merged_ids, merged_dists } = scratch;
     let nb = nb_id as usize;
     let base = nb * m0;
     let len = l0_len[nb] as usize;
@@ -212,12 +260,10 @@ pub(super) fn hnsw_build_dense_f32<const M: u8>(
     ex: &mut Executor,
     idx_oid: Oid,
     meta: &mut HnswMeta,
-    rowids: &[u64],
-    elems: &[Elem],
-    flat: &[f32],
-    dim: usize,
-    is_fresh: bool,
+    input: DenseBuildInput<'_>,
 ) -> Result<u64> {
+    let DenseBuildInput { rowids, elems, flat, dim, is_fresh } = input;
+    let vecs = FlatVecs { flat, dim };
     let n = rowids.len();
     let m = meta.m as usize;
     let m0 = m.saturating_mul(2);
@@ -276,13 +322,9 @@ pub(super) fn hnsw_build_dense_f32<const M: u8>(
         // Phase 1: greedy descent on upper layers strictly above `level`.
         if meta.max_level > level {
             let (next_id, next_dist) = search_upper_greedy_f32::<M>(
-                flat,
-                dim,
-                &upper_slot,
-                &upper_nodes,
-                idx,
-                cur_id,
-                cur_dist,
+                vecs,
+                FlatUpperGraph { slot: &upper_slot, nodes: &upper_nodes },
+                LayerEntryF32 { query_idx: idx, entry_id: cur_id, entry_dist: cur_dist },
                 meta.max_level as usize,
                 (level + 1) as usize,
             );
@@ -296,30 +338,29 @@ pub(super) fn hnsw_build_dense_f32<const M: u8>(
             for lc in (1..=top_connect).rev() {
                 let layer = lc as usize;
                 search_upper_layer_f32::<M>(
-                    flat,
-                    dim,
-                    &upper_slot,
-                    &upper_nodes,
-                    idx,
-                    cur_id,
-                    cur_dist,
+                    vecs,
+                    FlatUpperGraph { slot: &upper_slot, nodes: &upper_nodes },
+                    LayerEntryF32 { query_idx: idx, entry_id: cur_id, entry_dist: cur_dist },
                     ef_c,
                     layer,
-                    &mut visited,
-                    &mut visit_gen,
-                    &mut candidates,
-                    &mut results,
-                    &mut cands_buf,
+                    BeamScratchF32 {
+                        visited: &mut visited,
+                        visit_gen: &mut visit_gen,
+                        candidates: &mut candidates,
+                        results: &mut results,
+                        out_cands: &mut cands_buf,
+                    },
                 );
                 let _ = select_neighbors_forward_f32::<M>(
-                    flat,
-                    dim,
+                    vecs,
                     &mut cands_buf,
                     m,
-                    &mut selected_buf,
-                    &mut discarded_buf,
-                    &mut keep_flags_buf,
-                    &mut chosen_buf,
+                    SelectScratchF32 {
+                        selected: &mut selected_buf,
+                        discarded: &mut discarded_buf,
+                        keep_flags: &mut keep_flags_buf,
+                        out_pairs: &mut chosen_buf,
+                    },
                 );
                 if let Some(&(d, id)) = cands_buf.first() {
                     cur_id = id;
@@ -344,14 +385,15 @@ pub(super) fn hnsw_build_dense_f32<const M: u8>(
                             upper_scored.push((d, other_id));
                         }
                         let _ = select_neighbors_forward_f32::<M>(
-                            flat,
-                            dim,
+                            vecs,
                             &mut upper_scored,
                             m,
-                            &mut selected_buf,
-                            &mut discarded_buf,
-                            &mut keep_flags_buf,
-                            &mut upper_out_tmp,
+                            SelectScratchF32 {
+                                selected: &mut selected_buf,
+                                discarded: &mut discarded_buf,
+                                keep_flags: &mut keep_flags_buf,
+                                out_pairs: &mut upper_out_tmp,
+                            },
                         );
                         nb_list.clear();
                         nb_list.extend(upper_out_tmp.iter().map(|&(_, id)| id));
@@ -362,30 +404,28 @@ pub(super) fn hnsw_build_dense_f32<const M: u8>(
 
         // Phase 3: layer 0 beam search + flat contiguous adjacency + exact incremental prune.
         search_layer0_f32::<M>(
-            flat,
-            dim,
-            &l0_edges,
-            &l0_len,
-            m0,
-            idx,
-            cur_id,
-            cur_dist,
+            vecs,
+            FlatL0Graph { edges: &l0_edges, len: &l0_len, m0 },
+            LayerEntryF32 { query_idx: idx, entry_id: cur_id, entry_dist: cur_dist },
             ef_c,
-            &mut visited,
-            &mut visit_gen,
-            &mut candidates,
-            &mut results,
-            &mut cands_buf,
+            BeamScratchF32 {
+                visited: &mut visited,
+                visit_gen: &mut visit_gen,
+                candidates: &mut candidates,
+                results: &mut results,
+                out_cands: &mut cands_buf,
+            },
         );
         let (sel_mask, tested_mask) = select_neighbors_forward_f32::<M>(
-            flat,
-            dim,
+            vecs,
             &mut cands_buf,
             m0,
-            &mut selected_buf,
-            &mut discarded_buf,
-            &mut keep_flags_buf,
-            &mut chosen_buf,
+            SelectScratchF32 {
+                selected: &mut selected_buf,
+                discarded: &mut discarded_buf,
+                keep_flags: &mut keep_flags_buf,
+                out_pairs: &mut chosen_buf,
+            },
         );
         let my_base = idx_usize * m0;
         for (j, &(d, nb_id)) in chosen_buf.iter().enumerate() {
@@ -402,21 +442,22 @@ pub(super) fn hnsw_build_dense_f32<const M: u8>(
         let tested_slice: &mut [u128] = &mut l0_tested_mask;
         for &(d_nb, nb_id) in &chosen_buf {
             add_reverse_edge_l0_f32::<M>(
-                flat,
-                dim,
-                &mut l0_edges,
-                &mut l0_dists,
-                &mut l0_len,
-                sel_slice,
-                tested_slice,
-                m0,
-                nb_id,
-                idx,
-                d_nb,
-                &mut selected_buf,
-                &mut discarded_buf,
-                &mut merged_ids,
-                &mut merged_dists,
+                vecs,
+                L0AdjMut {
+                    edges: &mut l0_edges,
+                    dists: &mut l0_dists,
+                    len: &mut l0_len,
+                    sel_mask: sel_slice,
+                    tested_mask: tested_slice,
+                    m0,
+                },
+                ReverseEdgeF32 { nb_id, new_id: idx, d_new: d_nb },
+                ReverseEdgeScratch {
+                    selected: &mut selected_buf,
+                    discarded: &mut discarded_buf,
+                    merged_ids: &mut merged_ids,
+                    merged_dists: &mut merged_dists,
+                },
             );
         }
 
@@ -432,19 +473,20 @@ pub(super) fn hnsw_build_dense_f32<const M: u8>(
         ex,
         idx_oid,
         meta,
-        rowids,
-        elems,
-        &levels,
-        &l0_edges,
-        &l0_len,
-        m0,
-        &upper_slot,
-        &upper_nodes,
-        is_fresh,
+        &FlatHnswGraph {
+            rowids,
+            elems,
+            levels: &levels,
+            l0_edges: &l0_edges,
+            l0_len: &l0_len,
+            m0,
+            upper_slot: &upper_slot,
+            upper_nodes: &upper_nodes,
+            is_fresh,
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn encode_hnsw_node_flat_into(
     buf: &mut Vec<u8>,
     level: u32,
@@ -482,21 +524,23 @@ pub(super) fn push_u32_offset(offsets: &mut Vec<u32>, len: usize, what: &str) ->
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn flush_hnsw_flat(
     ex: &mut Executor,
     idx_oid: Oid,
     meta: &HnswMeta,
-    rowids: &[u64],
-    elems: &[Elem],
-    levels: &[u32],
-    l0_edges: &[u32],
-    l0_len: &[u8],
-    m0: usize,
-    upper_slot: &[u32],
-    upper_nodes: &[Vec<Vec<u32>>],
-    is_fresh: bool,
+    graph: &FlatHnswGraph<'_>,
 ) -> Result<u64> {
+    let &FlatHnswGraph {
+        rowids,
+        elems,
+        levels,
+        l0_edges,
+        l0_len,
+        m0,
+        upper_slot,
+        upper_nodes,
+        is_fresh,
+    } = graph;
     let n = rowids.len();
     let mut ticks = 0u32;
     let avg_node_bytes = elems.first().map_or(64, Elem::encoded_len) + 12 + m0 * 8;

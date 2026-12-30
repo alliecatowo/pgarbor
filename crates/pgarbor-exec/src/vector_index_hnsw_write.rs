@@ -8,14 +8,16 @@ use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{Oid, Result};
 
 use super::codec::{elem_distance, node_key, node_key_stack, node_prefix, Elem};
-use super::hnsw_build::{hnsw_build_dense_f32, push_u32_offset};
+use super::hnsw_build::{hnsw_build_dense_f32, push_u32_offset, DenseBuildInput};
 use super::hnsw_mem::{
     hnsw_search_layer_greedy_idx, hnsw_search_layer_idx, select_neighbors_heuristic_idx,
-    MaxDistIdx, MemVecStore, MinDistIdx, METRIC_COSINE, METRIC_IP, METRIC_L1, METRIC_L2,
+    BeamScratchIdx, LayerEntryIdx, MaxDistIdx, MemVecStore, MinDistIdx, METRIC_COSINE, METRIC_IP,
+    METRIC_L1, METRIC_L2,
 };
 use super::meta::{
     hnsw_search_layer, hnsw_search_layer_greedy, load_hnsw_meta, load_hnsw_node, random_level,
     save_hnsw_meta, save_hnsw_node, select_neighbors_heuristic, HnswMeta, HnswNode,
+    LayerEntryElem,
 };
 use super::{index_key, kv_scan_vec, Executor, VectorIndexInfo, TAG_META};
 
@@ -88,26 +90,25 @@ pub(super) fn hnsw_build_from_rows(
         };
     }
     if store.safe_f32 && n <= u32::MAX as usize {
+        let input = DenseBuildInput {
+            rowids: &rowids,
+            elems: &store.elems,
+            flat: &store.flat_f32,
+            dim: store.flat_dim,
+            is_fresh,
+        };
         match info.metric {
             VectorMetric::L2 => {
-                return hnsw_build_dense_f32::<METRIC_L2>(
-                    ex, idx_oid, &mut meta, &rowids, &store.elems, &store.flat_f32, store.flat_dim, is_fresh,
-                );
+                return hnsw_build_dense_f32::<METRIC_L2>(ex, idx_oid, &mut meta, input);
             }
             VectorMetric::Cosine => {
-                return hnsw_build_dense_f32::<METRIC_COSINE>(
-                    ex, idx_oid, &mut meta, &rowids, &store.elems, &store.flat_f32, store.flat_dim, is_fresh,
-                );
+                return hnsw_build_dense_f32::<METRIC_COSINE>(ex, idx_oid, &mut meta, input);
             }
             VectorMetric::InnerProduct => {
-                return hnsw_build_dense_f32::<METRIC_IP>(
-                    ex, idx_oid, &mut meta, &rowids, &store.elems, &store.flat_f32, store.flat_dim, is_fresh,
-                );
+                return hnsw_build_dense_f32::<METRIC_IP>(ex, idx_oid, &mut meta, input);
             }
             VectorMetric::L1 => {
-                return hnsw_build_dense_f32::<METRIC_L1>(
-                    ex, idx_oid, &mut meta, &rowids, &store.elems, &store.flat_f32, store.flat_dim, is_fresh,
-                );
+                return hnsw_build_dense_f32::<METRIC_L1>(ex, idx_oid, &mut meta, input);
             }
             VectorMetric::Hamming | VectorMetric::Jaccard => {}
         }
@@ -166,16 +167,16 @@ pub(super) fn hnsw_build_from_rows(
             hnsw_search_layer_idx(
                 &store,
                 &neighbors,
-                idx,
-                cur_id,
-                cur_dist,
+                LayerEntryIdx { query_idx: idx, entry_id: cur_id, entry_dist: cur_dist },
                 ef_c,
                 layer,
-                &mut visited,
-                &mut visit_gen,
-                &mut candidates,
-                &mut results,
-                &mut cands_buf,
+                BeamScratchIdx {
+                    visited: &mut visited,
+                    visit_gen: &mut visit_gen,
+                    candidates: &mut candidates,
+                    results: &mut results,
+                    out_cands: &mut cands_buf,
+                },
             );
             select_neighbors_heuristic_idx(
                 &store,
@@ -411,9 +412,7 @@ pub(super) fn hnsw_insert_elem(
                 idx_oid,
                 info.metric,
                 &elem,
-                cur_id,
-                cur_dist,
-                cur_elem,
+                LayerEntryElem { id: cur_id, dist: cur_dist, elem: cur_elem },
                 lc as usize,
             )?;
             cur_id = next_id;
@@ -433,9 +432,7 @@ pub(super) fn hnsw_insert_elem(
             idx_oid,
             info.metric,
             &elem,
-            cur_id,
-            cur_dist,
-            cur_elem.clone(),
+            LayerEntryElem { id: cur_id, dist: cur_dist, elem: cur_elem.clone() },
             ef_c,
             layer,
         )?;

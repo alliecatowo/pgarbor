@@ -58,17 +58,23 @@ use ivfflat::{ivfflat_build_from_rows, ivfflat_delete_id, ivfflat_insert_elem};
 use meta::{clear_prefix, extract_row_elem};
 
 #[cfg(test)]
-use cache::{f32_to_ord_key, search_cached_flat_f32, CachedHnswGraph, MaxDistF32, MinDistF32};
+use cache::{
+    f32_to_ord_key, search_cached_flat_f32, CachedFlatQuery, CachedHnswGraph, MaxDistF32,
+    MinDistF32,
+};
 #[cfg(test)]
 use codec::{meta_key, node_key, rand_unit_f64};
 #[cfg(test)]
-use hnsw_build::{add_reverse_edge_l0_f32, push_u32_offset};
+use hnsw_build::{
+    add_reverse_edge_l0_f32, push_u32_offset, L0AdjMut, ReverseEdgeF32, ReverseEdgeScratch,
+};
 #[cfg(test)]
 use hnsw_mem::{
     hnsw_search_layer_greedy_idx, hnsw_search_layer_idx, metric_dist_f32, row_slice,
     search_layer0_f32, search_upper_greedy_f32, search_upper_layer_f32,
-    select_neighbors_forward_f32, select_neighbors_heuristic_idx, MemVecStore, METRIC_COSINE,
-    METRIC_IP, METRIC_L1, METRIC_L2,
+    select_neighbors_forward_f32, select_neighbors_heuristic_idx, BeamScratchF32, BeamScratchIdx,
+    FlatL0Graph, FlatUpperGraph, FlatVecs, LayerEntryF32, LayerEntryIdx, MemVecStore,
+    SelectScratchF32, METRIC_COSINE, METRIC_IP, METRIC_L1, METRIC_L2,
 };
 #[cfg(test)]
 use hnsw_write::encode_hnsw_node_into;

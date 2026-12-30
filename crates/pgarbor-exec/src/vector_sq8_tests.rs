@@ -57,7 +57,10 @@ fn sq8_plus_rerank_recall_at_10_ge_095() {
                 .map(|(i, v)| (exact_f32_distance(metric, q, v), i as u64)).collect();
             truth.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
             let truth_top: HashSet<u64> = truth.into_iter().take(k).map(|(_, id)| id).collect();
-            let cands = beam_search_quantized(&Sq8Quantizer, 16500, metric, 0, 0, q, k * 4, &mut cache, |rowid| {
+            let params = QuantizedSearchParams {
+                idx_oid: 16500, metric, entry_point: 0, max_level: 0, query_vec: q, ef: k * 4,
+            };
+            let cands = beam_search_quantized(&Sq8Quantizer, params, &mut cache, |rowid| {
                 let i = rowid as usize;
                 Ok(Some((qbytes[i].clone(), graph[i].clone())))
             }).expect("beam search");

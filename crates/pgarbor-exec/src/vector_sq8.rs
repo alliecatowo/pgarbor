@@ -573,18 +573,24 @@ pub fn load_sq8_bytes<K: KvRead + ?Sized>(kv: &K, idx_oid: Oid, rowid: u64) -> R
 
 type NodePayload = (Vec<u8>, Vec<Vec<u64>>);
 
+/// Search parameters for [`beam_search_quantized`].
+#[derive(Clone, Copy, Debug)]
+pub struct QuantizedSearchParams<'a> {
+    pub idx_oid: Oid,
+    pub metric: VectorMetric,
+    pub entry_point: u64,
+    pub max_level: u32,
+    pub query_vec: &'a [f32],
+    pub ef: usize,
+}
+
 /// Run disk-backed greedy descent + layer-0 beam search using quantized distance scoring.
 ///
 /// `load_node` returns `(quantized_bytes, neighbor_layers)` for a rowid under the caller's MVCC
 /// snapshot; results are cached in `cache` within its byte budget.
 pub fn beam_search_quantized<Q, F>(
     quantizer: &Q,
-    idx_oid: Oid,
-    metric: VectorMetric,
-    entry_point: u64,
-    max_level: u32,
-    query_vec: &[f32],
-    ef: usize,
+    params: QuantizedSearchParams<'_>,
     cache: &mut DiskHnswNodeCache,
     mut load_node: F,
 ) -> Result<Vec<(f64, u64)>>
@@ -592,6 +598,7 @@ where
     Q: Quantizer,
     F: FnMut(u64) -> Result<Option<NodePayload>>,
 {
+    let QuantizedSearchParams { idx_oid, metric, entry_point, max_level, query_vec, ef } = params;
     let q_query = quantizer.encode(query_vec);
     let mut fetch_node = |rowid: u64| -> Result<Option<NodePayload>> {
         if let Some(hit) = cache.get(idx_oid, rowid) {
