@@ -281,7 +281,7 @@ pub(crate) fn update_or_move(
     computed: &[i16],
 ) -> Result<Option<MoveOutcome>> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
-    let new = crate::triggers::before_row_computing(ex.cx, mtd, event, Some(old), new, modified)?;
+    let new = crate::triggers::before_row_computing(ex.cx, mtd, event, Some(old), new, modified, Some(rowid))?;
     let Some(new) = new else { return Ok(None) };
     if partition::is_partition(&*ex.cx, mtd.oid)? && !partition::check_partition_constraint(ex, mtd, &new)? {
         // PG `ExecUpdateAct` leaves the UPDATE policies to the insert at the destination, whose

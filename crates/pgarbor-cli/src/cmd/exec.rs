@@ -7,9 +7,10 @@ use std::path::Path;
 
 use pgarbor::{PgError, Session, SessionOptions, SqlState};
 
-use crate::cli::{ExecArgs};
-use crate::cmd::shell_tools;
+use crate::cli::{ExecArgs, FormatArg};
+use crate::cmd::{shell_meta::ShellSettings, shell_send, shell_tools};
 use crate::ctx::{CliError, CliResult, Ctx};
+use crate::display::Display;
 use crate::exit::Exit;
 use crate::open::{open_database, OpenSpec};
 use crate::paths::{bind_branch, resolve_target};
@@ -106,6 +107,11 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
     let mut report = ExecReport { branch: branch.to_string(), statements: Vec::new(), ok: true };
     let mut failed = false;
     let mut restricted = RestrictedMode::default();
+    let mut send_settings = ShellSettings {
+        display: Display::plain(),
+        format: (args.format != FormatArg::Table).then_some(args.format),
+        ..ShellSettings::default()
+    };
     for item in items {
         match &item.kind {
             ItemKind::Meta => match restricted.command(&item.text) {
@@ -125,9 +131,27 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                 }
             },
             ItemKind::Sent { command } if command.as_str() != "\\g" => {
-                return Err(crate::ctx::CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", format!("{command} in exec"))));
+                let prev_failed = ctx.failed;
+                ctx.failed = false;
+                let sent_res = shell_send::run_sent(ctx, session, &mut send_settings, branch, item, command);
+                let item_failed = ctx.failed || sent_res.is_err();
+                ctx.failed = prev_failed;
+                sent_res?;
+                if item_failed {
+                    failed = true;
+                    if ctx.json {
+                        let error = PgError::new(SqlState::SYNTAX_ERROR, format!("{command} failed"));
+                        report.statements.push(ExecStatementJson {
+                            index: report.statements.len() + 1,
+                            sql: item.text.clone(), tag: None, earlier: Vec::new(), columns: None, rows: None, notices: Vec::new(), copy_data: None,
+                            error: Some(ErrorJson::from(&error)),
+                        });
+                    }
+                    if !args.continue_on_error { break; }
+                }
             }
             ItemKind::CopyFromStdin { .. } | ItemKind::Statement | ItemKind::Sent { .. } => {
+                send_settings.previous_query = Some(crate::sql_script::sent_query_text(&item.text));
                 let copy = crate::copy_io::install(session, item);
                 // Under --watch the loop owns Ctrl-C, so a Ctrl-C cancels the run in progress.
                 let mut output = if args.watch.is_some() {
@@ -223,5 +247,44 @@ mod tests {
         assert_eq!(error.as_ref().map(|e| e.exit), Some(Exit::USAGE));
         let message = error.map(|e| e.message).unwrap_or_default();
         assert!(message.contains("--single-transaction") && message.contains("--continue-on-error"), "{message}");
+    }
+
+    #[test]
+    fn dispatches_non_plain_g_commands() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let text = |b: &Buf| String::from_utf8_lossy(&b.0.lock().expect("lock")).into_owned();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = pgarbor::Database::create(dir.path().join("exec.pga"), pgarbor::OpenOptions::default()).expect("db");
+        let mut session = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+        let args = ExecArgs { command_stdin: false, file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: None, script: None, continue_on_error: false, single_transaction: false, format: FormatArg::Table, read_only: false, watch: None };
+
+        let items = split_script("SELECT 1 AS a, 2 AS b \\gx\nSELECT 1 AS a, 2 AS b \\g (format=csv)\nSELECT 1 AS a \\gdesc\n").expect("split");
+        let (out, err) = (Buf::default(), Buf::default());
+        let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+        let exit = execute_items(&mut ctx, &args, &mut session, "main", &items).expect("execute_items");
+        assert_eq!(exit, Exit::OK, "stderr: {}", text(&err));
+        let stdout = text(&out);
+        assert!(stdout.contains("-[ RECORD 1 ]"), "expected expanded output: {stdout}");
+        assert!(stdout.contains("a,b\n1,2\n"), "expected csv output: {stdout}");
+        assert!(stdout.contains("Column") && stdout.contains("integer"), "expected gdesc output: {stdout}");
+
+        // Unknown send command still returns 0A000 (CLI-09).
+        let bad_items = split_script("SELECT 1 \\crosstabview\n").expect("split");
+        let mut ctx = Ctx::with_sinks(false, Box::new(Buf::default()), Box::new(Buf::default()));
+        let err = execute_items(&mut ctx, &args, &mut session, "main", &bad_items).expect_err("crosstabview");
+        assert!(err.message.contains("crosstabview"), "unexpected error: {}", err.message);
+
+        session.close();
+        db.close().expect("close");
     }
 }

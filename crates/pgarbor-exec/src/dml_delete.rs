@@ -156,7 +156,7 @@ fn check_before_delete_cached(ex: &Executor, td: &TableDesc, rowid: u64, change:
 pub fn apply_delete(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Datum], change: &str) -> Result<bool> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Delete;
     check_before_delete(ex, td, rowid, change)?;
-    if crate::triggers::before_row(ex.cx, td, event, Some(old_row), Vec::new(), &[])?.is_none() {
+    if crate::triggers::before_row(ex.cx, td, event, Some(old_row), Vec::new(), &[], Some(rowid))?.is_none() {
         return Ok(false);
     }
     rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
@@ -184,7 +184,7 @@ fn apply_delete_cached(
     let known_header = if cache.has_before {
         let event = pgarbor_catalog::model::object::TriggerEvent::Delete;
         check_before_delete_cached(ex, td, rowid, change, true)?;
-        if crate::triggers::before_row(ex.cx, td, event, Some(old_row), Vec::new(), &[])?.is_none() {
+        if crate::triggers::before_row(ex.cx, td, event, Some(old_row), Vec::new(), &[], Some(rowid))?.is_none() {
             return Ok(false);
         }
         rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;

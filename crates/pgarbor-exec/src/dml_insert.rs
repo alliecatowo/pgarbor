@@ -202,13 +202,13 @@ pub(crate) fn before_insert(ex: &mut Executor, td: &TableDesc, row: Vec<Datum>) 
     if !crate::triggers::has_row_before(ex.cx, td.oid, TriggerEvent::Insert) {
         return Ok(Some(row));
     }
-    crate::triggers::before_row_computing(ex.cx, td, TriggerEvent::Insert, None, row, &[])
+    crate::triggers::before_row_computing(ex.cx, td, TriggerEvent::Insert, None, row, &[], None)
 }
 
 /// The BEFORE ROW INSERT triggers of the partition a row was routed to, then its stored generated columns,
 /// by the partition's own expressions. A row they moved fails the partition constraint when it is stored.
 pub(crate) fn before_routed_insert(ex: &mut Executor, leaf: &TableDesc, row: Vec<Datum>) -> Result<Option<Vec<Datum>>> {
-    let row = crate::triggers::before_row_computing(ex.cx, leaf, TriggerEvent::Insert, None, row, &[])?;
+    let row = crate::triggers::before_row_computing(ex.cx, leaf, TriggerEvent::Insert, None, row, &[], None)?;
     let Some(row) = row else { return Ok(None) };
     Ok(Some(row))
 }
@@ -2073,7 +2073,7 @@ pub fn insert_input_row(
             let rowid = insert_row_ref(ex, td, input, WcoKind::RlsInsert)?;
             return Ok(Some(InsertedRow { table: td.oid, rowid, old: None, row: input.to_vec() }));
         }
-        let Some(row) = crate::triggers::before_row_computing(ex.cx, td, TriggerEvent::Insert, None, input.to_vec(), &[])? else {
+        let Some(row) = crate::triggers::before_row_computing(ex.cx, td, TriggerEvent::Insert, None, input.to_vec(), &[], None)? else {
             return Ok(None);
         };
         let rowid = insert_row_ref(ex, td, &row, WcoKind::RlsInsert)?;

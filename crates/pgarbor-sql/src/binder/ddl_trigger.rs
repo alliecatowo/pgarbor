@@ -14,7 +14,7 @@ use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{errors, CatalogEnv, ObjClass, ObjectAddress, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::text::format::quote_identifier;
-use pgarbor_types::{oids, Datum, TypeId};
+use pgarbor_types::Datum;
 use sqlparser::ast::{Expr, Ident, ObjectName};
 
 use super::coerce::coerce_to_boolean;
@@ -24,7 +24,6 @@ use super::expr::{bind_arg, bind_expr};
 use super::stored::{
     collect_dependencies, store_expr_as, virtual_generation_exprs, with_transition_scope, NEW_ROW, OLD_ROW,
 };
-use super::scope::{system_attnum, NsColumn};
 use super::types::check_database;
 use crate::deparse::expr::deparse_expr;
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
@@ -365,17 +364,12 @@ fn when_context() -> ExprCtx {
     }
 }
 
+/// System column attnums appended after the OLD and NEW user columns when evaluating a trigger
+/// `WHEN` condition: `[OLD sys cols..., NEW sys cols...]`.
+pub const TRIGGER_SYS_COLS: [i16; 6] = [-1, -2, -3, -4, -5, -6];
+
 fn bind_when(b: &mut Binder, rel: &Relation, t: &CreateTrigger, condition: &Expr) -> Result<StoredExpr> {
     let bound = with_transition_scope(b, rel, None, |b| {
-        // They resolve here so that `check_when_variable` can tell which ones the trigger may use.
-        for item in b.scope_mut()?.namespace.iter_mut() {
-            let Some(rt) = item.rt_index else { continue };
-            for (name, ty) in [("ctid", oids::TID), ("xmin", oids::XID), ("cmin", oids::CID), ("xmax", oids::XID), ("cmax", oids::CID)] {
-                let Some(attnum) = system_attnum(name) else { continue };
-                let expr = BoundExpr::column(0, rt, attnum, TypeId::of(ty));
-                item.columns.push(NsColumn { name: name.to_string(), expr, dropped: false, hidden_from_star: true });
-            }
-        }
         let arg = bind_arg(b, condition, when_context())?;
         coerce_to_boolean(b, &arg, "WHEN")
     })?;
@@ -390,15 +384,6 @@ fn bind_when(b: &mut Binder, rel: &Relation, t: &CreateTrigger, condition: &Expr
     store_condition(b, rel, &bound, &column_names(rel))
 }
 
-/// PG 18.7 `trigger.c:626` allows system columns on `OLD` and non-`BEFORE` `NEW` rows;
-/// `bind_trigger_condition` only exposes `tableoid`, so the other heap system columns return SQL-28.
-fn check_system_column(c: &ColumnRef) -> Result<()> {
-    match ["ctid", "xmin", "cmin", "xmax", "cmax"].iter().find(|n| system_attnum(n) == Some(c.attnum)) {
-        Some(name) => Err(PgError::unimplemented("SQL-28", format!("system column \"{name}\" in a trigger's WHEN condition"))),
-        None => Ok(()),
-    }
-}
-
 /// Checks a `WHEN` variable against PG 18.7 `commands/trigger.c:616-663`.
 fn check_when_variable(rel: &Relation, t: &CreateTrigger, c: &ColumnRef) -> Result<()> {
     let invalid = |m: &str| Err(PgError::new(INVALID_DEFINITION, m));
@@ -409,13 +394,13 @@ fn check_when_variable(rel: &Relation, t: &CreateTrigger, c: &ColumnRef) -> Resu
         if t.events.contains(&TriggerEvent::Insert) {
             return invalid("INSERT trigger's WHEN condition cannot reference OLD values");
         }
-        return check_system_column(c);
+        return Ok(());
     }
     if t.events.contains(&TriggerEvent::Delete) {
         return invalid("DELETE trigger's WHEN condition cannot reference NEW values");
     }
     if t.timing != TriggerTiming::Before {
-        return check_system_column(c);
+        return Ok(());
     }
     // PG 18.7 `trigger.c:639-643` raises 0A000 here.
     if c.attnum < 0 {
@@ -495,7 +480,8 @@ pub(crate) fn reprint_condition(
 }
 
 /// Bind stored WHEN text for evaluation. The result reads one input row: the columns of the old row,
-/// then those of the new row, both in attnum order.
+/// then those of the new row, both in attnum order, followed by the old and new rows' system columns
+/// in [`TRIGGER_SYS_COLS`] order.
 pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid) -> Result<BoundExpr> {
     let env = b.env;
     let rel = relation(env, rel_oid)?;
@@ -509,6 +495,14 @@ pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid)
     // Triggers get no value for a VIRTUAL column, so a condition computes it from the row.
     let generated = virtual_generation_exprs(b, rel_oid, OLD_ROW)?;
     let slot = |row: u32, column: usize| if row == NEW_ROW { width + column } else { column };
+    let sys_slot = |row: u32, attnum: i16| -> Result<u32> {
+        let idx = TRIGGER_SYS_COLS
+            .iter()
+            .position(|&a| a == attnum)
+            .ok_or_else(|| PgError::internal(format!("unknown trigger system column {attnum}")))?;
+        let base = 2 * width + if row == NEW_ROW { TRIGGER_SYS_COLS.len() } else { 0 };
+        Ok((base + idx) as u32)
+    };
     let read = |row: u32, column: usize| -> Result<BoundExpr> {
         if let Some((_, e)) = generated.iter().find(|(at, _)| *at == column) {
             return e.clone().transform(&mut |e: BoundExpr| match &e.kind {
@@ -530,7 +524,7 @@ pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid)
                 Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names: column_names(rel), explicit_cast: false, join_alias: None, version: None })), e.ty))
             }
             n if n > 0 => read(c.rt_index, n as usize - 1),
-            _ => Ok(BoundExpr::constant(Datum::Oid(rel_oid), e.ty)),
+            n => Ok(BoundExpr::input_ref(sys_slot(c.rt_index, n)?, e.ty)),
         }
     })
 }
@@ -538,8 +532,14 @@ pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pgarbor_catalog::ddl::spec::OnCommitAction;
-    use pgarbor_catalog::model::{Persistence, ReplicaIdentity};
+    use super::super::context::{BindContext, BindSession};
+    use super::super::scope::system_attnum;
+    use pgarbor_catalog::builtin::PUBLIC_NAMESPACE;
+    use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec, OnCommitAction};
+    use pgarbor_catalog::model::{Persistence, ReplicaIdentity, SYSTEM_COLUMNS};
+    use pgarbor_catalog::testing;
+    use pgarbor_types::{IoConfig, TypeId};
+    use crate::source::SourceMap;
 
     fn dummy_rel() -> Relation {
         Relation {
@@ -623,15 +623,89 @@ mod tests {
         assert_eq!(err.message, "DELETE trigger's WHEN condition cannot reference NEW values");
 
         // PG 18.7 trigger.c:626 allows system columns on OLD and non-BEFORE NEW rows.
-        assert!(check_when_variable(&rel, &trigger(TriggerTiming::Before, vec![TriggerEvent::Update], true), &col(OLD_ROW, tableoid)).is_ok());
-        assert!(check_when_variable(&rel, &trigger(TriggerTiming::After, vec![TriggerEvent::Insert], true), &col(NEW_ROW, tableoid)).is_ok());
+        for name in ["ctid", "xmin", "cmin", "xmax", "cmax", "tableoid"] {
+            let attnum = system_attnum(name).unwrap();
+            assert!(check_when_variable(&rel, &trigger(TriggerTiming::Before, vec![TriggerEvent::Update], true), &col(OLD_ROW, attnum)).is_ok());
+            assert!(check_when_variable(&rel, &trigger(TriggerTiming::After, vec![TriggerEvent::Delete], true), &col(OLD_ROW, attnum)).is_ok());
+            assert!(check_when_variable(&rel, &trigger(TriggerTiming::After, vec![TriggerEvent::Insert], true), &col(NEW_ROW, attnum)).is_ok());
+            assert!(check_when_variable(&rel, &trigger(TriggerTiming::After, vec![TriggerEvent::Update], true), &col(NEW_ROW, attnum)).is_ok());
+            let err = check_when_variable(&rel, &trigger(TriggerTiming::Before, vec![TriggerEvent::Update], true), &col(NEW_ROW, attnum)).unwrap_err();
+            assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+            assert_eq!(err.message, "BEFORE trigger's WHEN condition cannot reference NEW system columns");
+        }
+    }
 
-        let err = check_when_variable(&rel, &trigger(TriggerTiming::Before, vec![TriggerEvent::Update], true), &col(OLD_ROW, ctid)).unwrap_err();
-        assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
-        assert!(err.message.contains("system column \"ctid\""));
+    #[test]
+    fn trigger_sys_cols_matches_catalog_system_columns() {
+        assert_eq!(TRIGGER_SYS_COLS.len(), SYSTEM_COLUMNS.len());
+        for attnum in TRIGGER_SYS_COLS {
+            assert!(SYSTEM_COLUMNS.iter().any(|(a, _)| *a == attnum), "missing attnum {attnum}");
+        }
+    }
 
-        let err = check_when_variable(&rel, &trigger(TriggerTiming::After, vec![TriggerEvent::Insert], true), &col(NEW_ROW, ctid)).unwrap_err();
+    #[test]
+    fn bind_trigger_condition_and_reprint_system_columns() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut table_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let spec = CreateTableSpec {
+                namespace: PUBLIC_NAMESPACE,
+                name: "tr_sys_t".to_string(),
+                owner: 10,
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("a", TypeId::INT4), ColumnSpec::new("b", TypeId::INT4)],
+                constraints: Vec::new(),
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: Default::default(),
+            };
+            table_oid = t.create_table(&spec)?.unwrap().table;
+            Ok(())
+        })?;
+        let rel = env.snapshot().relation(table_oid).unwrap().clone();
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let width = rel.columns.len() as u32;
+        for (idx, name) in ["ctid", "xmin", "cmin", "xmax", "cmax", "tableoid"].iter().enumerate() {
+            for (prefix, base) in [("old", 2 * width), ("new", 2 * width + TRIGGER_SYS_COLS.len() as u32)] {
+                let sql = format!("{prefix}.{name}");
+                let src = SourceMap::new(&sql);
+                let mut binder = Binder::new(&ctx, &src);
+                let stored = StoredExpr {
+                    sql: sql.clone(),
+                    bound: None,
+                    depends_on: Vec::new(),
+                    casts: Vec::new(),
+                    xml_names: Vec::new(),
+                    shapes: Vec::new(),
+                    generated_aliases: Vec::new(),
+                    null_const: false,
+                };
+                let bound = bind_trigger_condition(&mut binder, &stored, table_oid)?;
+                assert!(matches!(bound.kind, ExprKind::InputRef(slot) if slot == base + idx as u32), "{sql} -> {:?}", bound.kind);
+                let reprinted = reprint_condition(&mut binder, &env, &sql, &rel, None, DeparseOptions::default())?;
+                assert_eq!(reprinted, sql);
+            }
+        }
+        // Full bind_when acceptance for OLD / AFTER NEW and 0A000 rejection for BEFORE NEW.
+        let parse = |sql: &str| parse_expr_text(sql).unwrap();
+        let src = SourceMap::new("");
+        let mut binder = Binder::new(&ctx, &src);
+        let stored = bind_when(&mut binder, &rel, &trigger(TriggerTiming::After, vec![TriggerEvent::Update], true), &parse("old.ctid <> new.ctid"))?;
+        assert_eq!(stored.sql, "(old.ctid <> new.ctid)");
+        let stored_xmin = bind_when(&mut binder, &rel, &trigger(TriggerTiming::Before, vec![TriggerEvent::Update], true), &parse("old.xmin = '1'::xid"))?;
+        assert!(stored_xmin.sql.contains("old.xmin"));
+        let err = bind_when(&mut binder, &rel, &trigger(TriggerTiming::Before, vec![TriggerEvent::Insert], true), &parse("new.ctid IS NULL")).unwrap_err();
         assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
-        assert!(err.message.contains("system column \"ctid\""));
+        assert_eq!(err.message, "BEFORE trigger's WHEN condition cannot reference NEW system columns");
+        Ok(())
     }
 }

@@ -6,7 +6,9 @@ use std::path::Path;
 use pgarbor::{SessionOptions, StatementResult};
 
 use crate::cli::ImportArgs;
+use crate::cmd::{shell_meta::ShellSettings, shell_send};
 use crate::ctx::{CliError, CliResult, Ctx};
+use crate::display::Display;
 use crate::exit::Exit;
 use crate::open::{self, OpenSpec};
 use crate::paths;
@@ -83,6 +85,7 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
 
     let mut script_controls_transaction = false;
     let mut restricted = RestrictedMode::default();
+    let mut send_settings = ShellSettings { display: Display::plain(), ..ShellSettings::default() };
     let mut process = |item: ScriptItem, session: &mut pgarbor::Session, ctx: &mut Ctx,
                        statements_run: &mut u64, copy_rows: &mut u64, errors: &mut Vec<ScriptErrorJson>,
                        failed: &mut bool| -> CliResult<bool> {
@@ -105,10 +108,30 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
                     }
                 }
             }
-            ItemKind::Sent { command } if command.as_str() != "\\g" => {
-                Err(crate::ctx::CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", format!("{command} in import"))))
+            ItemKind::Sent { ref command } if command.as_str() != "\\g" => {
+                let prev_failed = ctx.failed;
+                ctx.failed = false;
+                let command_text = command.clone();
+                let sent_res = shell_send::run_sent(ctx, session, &mut send_settings, branch, &item, &command_text);
+                let item_failed = ctx.failed || sent_res.is_err();
+                ctx.failed = prev_failed;
+                sent_res?;
+                if (session.txn_status().byte() == b'I') == args.single_transaction {
+                    script_controls_transaction = true;
+                }
+                if item_failed {
+                    errors.push(ScriptErrorJson { statement: item.index, line: item.line,
+                        sqlstate: pgarbor::SqlState::SYNTAX_ERROR.code().to_string(),
+                        message: format!("{command_text} failed"), context: None });
+                    *failed = true;
+                    Ok(args.continue_on_error)
+                } else {
+                    *statements_run += 1;
+                    Ok(true)
+                }
             }
             ItemKind::CopyFromStdin { .. } | ItemKind::Statement | ItemKind::Sent { .. } => {
+                send_settings.previous_query = Some(crate::sql_script::sent_query_text(&item.text));
                 let copy = crate::copy_io::install(session, &item);
                 let out = session.simple_query_raw(&item.text);
                 session.set_copy_channel(None);
@@ -199,4 +222,61 @@ fn import_items(ctx: &mut Ctx, args: &ImportArgs, session: &mut pgarbor::Session
                               plural(statements_run, "statement"), plural(copy_rows, "row")));
     }
     Ok(if failed { Exit::FAILURE } else { Exit::OK })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::TargetFlags;
+    use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl Write for Buf {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    #[test]
+    fn dispatches_non_plain_g_commands() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = pgarbor::Database::create(dir.path().join("import.pga"), pgarbor::OpenOptions::default()).expect("db");
+        let mut session = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+        let args = ImportArgs { target: TargetFlags::default(), input: Path::new("-").to_path_buf(), create: false, single_transaction: false, continue_on_error: false };
+        let script = "SELECT 1 AS a, 2 AS b \\gx\nSELECT 1 AS a, 2 AS b \\g (format=csv)\nSELECT 1 AS a \\gdesc\n";
+        let (out, err) = (Buf::default(), Buf::default());
+        let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+        let exit = import_items(&mut ctx, &args, &mut session, "main", Box::new(Cursor::new(script.as_bytes()))).expect("import_items");
+        let stdout = String::from_utf8_lossy(&out.0.lock().expect("lock")).into_owned();
+        let stderr = String::from_utf8_lossy(&err.0.lock().expect("lock")).into_owned();
+        assert_eq!(exit, Exit::OK, "stderr: {stderr}");
+        assert!(stdout.contains("-[ RECORD 1 ]"), "expected expanded output: {stdout}");
+        assert!(stdout.contains("a,b\n1,2\n"), "expected csv output: {stdout}");
+        assert!(stdout.contains("Column") && stdout.contains("integer"), "expected gdesc output: {stdout}");
+        assert!(stdout.contains("imported 3 statements"), "expected count: {stdout}");
+
+        // Continue-on-error keeps running after a bad \g option.
+        let coe = ImportArgs { target: TargetFlags::default(), input: Path::new("-").to_path_buf(), create: false, single_transaction: false, continue_on_error: true };
+        let bad_script = "SELECT 1 \\g (bogus=1)\nSELECT 2 AS ok \\g (format=csv)\n";
+        let (out, err) = (Buf::default(), Buf::default());
+        let mut ctx = Ctx::with_sinks(false, Box::new(out.clone()), Box::new(err.clone()));
+        let exit = import_items(&mut ctx, &coe, &mut session, "main", Box::new(Cursor::new(bad_script.as_bytes()))).expect("import_items");
+        let stdout = String::from_utf8_lossy(&out.0.lock().expect("lock")).into_owned();
+        let stderr = String::from_utf8_lossy(&err.0.lock().expect("lock")).into_owned();
+        assert_eq!(exit, Exit::FAILURE);
+        assert!(stderr.contains("unknown option: bogus"), "stderr: {stderr}");
+        assert!(stdout.contains("ok\n2\n"), "expected second query to run: {stdout}");
+
+        // Unknown send command still returns 0A000 (CLI-09).
+        let mut ctx = Ctx::with_sinks(false, Box::new(Buf::default()), Box::new(Buf::default()));
+        let err = import_items(&mut ctx, &args, &mut session, "main", Box::new(Cursor::new("SELECT 1 \\crosstabview\n".as_bytes()))).expect_err("crosstabview");
+        assert!(err.message.contains("crosstabview"), "unexpected error: {}", err.message);
+
+        session.close();
+        db.close().expect("close");
+    }
 }

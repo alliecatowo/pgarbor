@@ -21,7 +21,7 @@
 use super::lookup::{plan_cast, CastPlan, CastStep};
 use crate::array::Array;
 use crate::catalog_data::CastContext;
-use crate::context::{CompositeField, FuncCtx};
+use crate::context::{CompositeField, FuncCtx, TypeEnv};
 use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::func;
 use crate::io;
@@ -233,71 +233,47 @@ pub fn record_field_casts(
     let Datum::Record(values) = value else { return Err(type_mismatch("Record", &value)) };
     let from = crate::record_version::own_type(plan.from.oid, &values);
     let values = crate::record_version::readable(ctx.env, ctx.io.composite_mismatch, from, &values)?.into_owned();
+    let from_anon_types = |values: &crate::composite::Record| {
+        let value_ty = values.shape().map(|typmod| TypeId::new(oids::RECORD, typmod));
+        value_ty
+            .and_then(|ty| crate::anon_record::field_types(ctx.env, ty))
+            .or_else(|| crate::anon_record::field_types(ctx.env, plan.from))
+    };
     if to.oid == oids::RECORD {
-        let from_anon_types = |values: &crate::composite::Record| {
-            let value_ty = values.shape().map(|typmod| TypeId::new(oids::RECORD, typmod));
-            value_ty
-                .and_then(|ty| crate::anon_record::field_types(ctx.env, ty))
-                .or_else(|| crate::anon_record::field_types(ctx.env, plan.from))
-        };
         if let Some(to_types) = crate::anon_record::field_types(ctx.env, to) {
             if let Some(fields) = ctx.env.composite_fields(from) {
-                if values.len() != fields.len() {
-                    return Err(PgError::corruption(format!(
-                        "record value has {} fields but type {} has {} attributes",
-                        values.len(),
-                        from,
-                        fields.len()
-                    )));
-                }
+                check_field_len(values.len(), fields.len(), from)?;
                 let live: Vec<(&CompositeField, Datum)> =
                     fields.iter().zip(values).filter(|(f, _)| !f.dropped).collect();
                 check_record_column_count(ctx, TypeId::of(from), to, live.len(), to_types.len())?;
                 return live
                     .into_iter()
                     .zip(to_types.iter())
-                    .map(|((sf, sv), tf)| {
-                        Ok(Some((plan_cast(ctx.env, sf.type_id, *tf, plan.context)?, sv)))
-                    })
+                    .map(|((sf, sv), tf)| Ok(Some((plan_cast(ctx.env, sf.type_id, *tf, plan.context)?, sv))))
                     .collect();
             }
             if from == oids::RECORD {
                 if let Some(from_types) = from_anon_types(&values) {
-                    if values.len() != from_types.len() {
-                        return Err(PgError::corruption(format!(
-                            "record value has {} fields but type {} has {} attributes",
-                            values.len(),
-                            from,
-                            from_types.len()
-                        )));
-                    }
+                    check_field_len(values.len(), from_types.len(), from)?;
                     check_record_column_count(ctx, plan.from, to, from_types.len(), to_types.len())?;
                     return from_types
                         .iter()
                         .zip(to_types.iter())
                         .zip(values)
-                        .map(|((sf, tf), sv)| {
-                            Ok(Some((plan_cast(ctx.env, *sf, *tf, plan.context)?, sv)))
-                        })
+                        .map(|((sf, tf), sv)| Ok(Some((plan_cast(ctx.env, *sf, *tf, plan.context)?, sv))))
                         .collect();
                 }
                 check_record_column_count(ctx, plan.from, to, values.len(), to_types.len())?;
-                return Err(PgError::unimplemented(
-                    "TYP-53",
-                    "coercion from an unshaped anonymous record to a typed record",
-                ));
+                return values
+                    .into_iter()
+                    .zip(to_types.iter())
+                    .map(|(sv, tf)| Ok(Some(anon_field_cast(ctx.env, sv, *tf, plan.context)?)))
+                    .collect();
             }
             return Err(PgError::internal(format!("composite fields unknown for type {from}")));
         }
         if let Some(fields) = ctx.env.composite_fields(from) {
-            if values.len() != fields.len() {
-                return Err(PgError::corruption(format!(
-                    "record value has {} fields but type {} has {} attributes",
-                    values.len(),
-                    from,
-                    fields.len()
-                )));
-            }
+            check_field_len(values.len(), fields.len(), from)?;
             return Ok(fields
                 .iter()
                 .zip(values)
@@ -305,48 +281,26 @@ pub fn record_field_casts(
                     if f.dropped {
                         None
                     } else {
-                        Some((
-                            CastPlan {
-                                from: f.type_id,
-                                to: f.type_id,
-                                context: plan.context,
-                                steps: vec![CastStep::Relabel],
-                            },
-                            v,
-                        ))
+                        Some((relabel_plan(f.type_id, plan.context), v))
                     }
                 })
                 .collect());
         }
         if from == oids::RECORD {
             let Some(from_types) = from_anon_types(&values) else {
-                return Err(PgError::unimplemented(
-                    "TYP-53",
-                    "coercion from an anonymous record without a tuple descriptor",
-                ));
+                return Ok(values
+                    .into_iter()
+                    .map(|v| {
+                        let ft = crate::record::value_type(&v).unwrap_or(TypeId::UNKNOWN);
+                        Some((relabel_plan(ft, plan.context), v))
+                    })
+                    .collect());
             };
-            if values.len() != from_types.len() {
-                return Err(PgError::corruption(format!(
-                    "record value has {} fields but type {} has {} attributes",
-                    values.len(),
-                    from,
-                    from_types.len()
-                )));
-            }
+            check_field_len(values.len(), from_types.len(), from)?;
             return Ok(from_types
                 .iter()
                 .zip(values)
-                .map(|(ft, v)| {
-                    Some((
-                        CastPlan {
-                            from: *ft,
-                            to: *ft,
-                            context: plan.context,
-                            steps: vec![CastStep::Relabel],
-                        },
-                        v,
-                    ))
-                })
+                .map(|(ft, v)| Some((relabel_plan(*ft, plan.context), v)))
                 .collect());
         }
         return Err(PgError::internal(format!("composite fields unknown for type {from}")));
@@ -363,26 +317,34 @@ pub fn record_field_casts(
             &named
         }
         None if plan.from.oid == oids::RECORD => {
-            let Some(types) = crate::anon_record::field_types(ctx.env, plan.from) else {
-                return Err(PgError::unimplemented("TYP-53", "record coercion from an anonymous record value"));
-            };
-            shape = types
-                .iter()
-                .enumerate()
-                .map(|(i, t)| CompositeField { name: format!("f{}", i + 1), type_id: *t, dropped: false, collation: 0 })
-                .collect();
-            &shape
+            if let Some(types) = from_anon_types(&values) {
+                shape = types
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| CompositeField { name: format!("f{}", i + 1), type_id: *t, dropped: false, collation: 0 })
+                    .collect();
+                &shape
+            } else {
+                let target_live = to_fields.iter().filter(|f| !f.dropped).count();
+                check_record_column_count(ctx, plan.from, to, values.len(), target_live)?;
+                let mut live_values = values.into_iter();
+                let mut out = Vec::with_capacity(to_fields.len());
+                for tf in to_fields.iter() {
+                    if tf.dropped {
+                        out.push(None);
+                        continue;
+                    }
+                    let sv = live_values.next().ok_or_else(|| {
+                        PgError::internal("record field count changed during coercion")
+                    })?;
+                    out.push(Some(anon_field_cast(ctx.env, sv, tf.type_id, plan.context)?));
+                }
+                return Ok(out);
+            }
         }
         None => return Err(PgError::internal(format!("composite fields unknown for type {}", plan.from.oid))),
     };
-    if values.len() != from_fields.len() {
-        return Err(PgError::corruption(format!(
-            "record value has {} fields but type {} has {} attributes",
-            values.len(),
-            plan.from.oid,
-            from_fields.len()
-        )));
-    }
+    check_field_len(values.len(), from_fields.len(), plan.from.oid)?;
 
     // An inheriting table's row converts by column name (PG `ConvertRowtypeExpr`): the child may
     // have more columns than the parent, in another order.
@@ -429,6 +391,25 @@ pub fn record_field_casts(
         out.push(Some((field_plan, sv)));
     }
     Ok(out)
+}
+
+/// Plan the field cast for one value of an unshaped anonymous record.
+fn anon_field_cast(env: &dyn TypeEnv, sv: Datum, tf: TypeId, context: CastContext) -> Result<(CastPlan, Datum)> {
+    let sf = crate::record::value_type(&sv).unwrap_or(tf);
+    Ok((plan_cast(env, sf, tf, context)?, sv))
+}
+
+fn relabel_plan(ty: TypeId, context: CastContext) -> CastPlan {
+    CastPlan { from: ty, to: ty, context, steps: vec![CastStep::Relabel] }
+}
+
+fn check_field_len(len: usize, expected: usize, ty: Oid) -> Result<()> {
+    if len != expected {
+        return Err(PgError::corruption(format!(
+            "record value has {len} fields but type {ty} has {expected} attributes"
+        )));
+    }
+    Ok(())
 }
 
 /// Column-count check returning 42846 with PG's DETAIL when counts differ.
@@ -756,16 +737,16 @@ mod tests {
             assert_eq!(err.sqlstate, SqlState::CANNOT_COERCE);
             assert_eq!(err.detail.as_deref(), Some("Input has too many columns."));
 
-            // Unshaped anonymous record -> shapeless record returns 0A000 instead of internal error.
+            // Unshaped anonymous record -> shapeless record keeps values with inferred types.
             let unshaped_plan = CastPlan {
                 from: TypeId::RECORD,
                 to: TypeId::RECORD,
                 context: CastContext::Explicit,
                 steps: vec![CastStep::RecordCoerce { to: TypeId::RECORD }],
             };
-            let err = apply_cast(&unshaped_plan, Datum::Record(vec![Datum::Int4(1)].into()), ctx)
-                .expect_err("unshaped record");
-            assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+            let out = apply_cast(&unshaped_plan, Datum::Record(vec![Datum::Int4(1)].into()), ctx)
+                .expect("unshaped record");
+            assert_eq!(out, Datum::Record(vec![Datum::Int4(1)].into()));
 
             // Unshaped anonymous record with wrong column count -> 42846.
             let unshaped_to_shaped = CastPlan {
@@ -781,3 +762,7 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "apply_anon_tests.rs"]
+mod anon_tests;

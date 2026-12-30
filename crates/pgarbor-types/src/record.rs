@@ -895,7 +895,7 @@ fn btrecordimagecmp(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 // ---------------------------------------------------------------------------------------------
 
 /// Type of an anonymous record's field, read from its value (None = NULL / unknown type).
-fn value_type(d: &Datum) -> Option<TypeId> {
+pub(crate) fn value_type(d: &Datum) -> Option<TypeId> {
     let oid = match d {
         Datum::Null => return None,
         Datum::Bool(_) => oids::BOOL,

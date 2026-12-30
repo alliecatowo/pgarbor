@@ -393,7 +393,7 @@ fn cipher_stats(suite: rustls::CipherSuite) -> Result<(&'static str, i32)> {
         TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => ("ECDHE-ECDSA-AES128-GCM-SHA256", 128),
         TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => ("ECDHE-ECDSA-AES256-GCM-SHA384", 256),
         TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => ("ECDHE-ECDSA-CHACHA20-POLY1305", 256),
-        _ => return Err(PgError::unimplemented("WIRE-17", "TLS cipher statistics")),
+        _ => return Err(PgError::internal(format!("unmapped negotiated TLS cipher suite {suite:?}"))),
     })
 }
 
@@ -790,3 +790,6 @@ mod tests {
         assert_eq!(Arc::as_ptr(&reloadable.current_config()), before_err_ptr);
     }
 }
+#[cfg(test)]
+#[path = "tls_cipher_tests.rs"]
+mod cipher_tests;

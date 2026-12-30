@@ -499,7 +499,7 @@ fn update_in_place_with(
     let new_row = if !has_trigger && td.stored_generated.is_empty() {
         new_row
     } else {
-        let Some(r) = crate::triggers::before_row_computing(ex.cx, td, event, Some(old_row), new_row, updated)? else {
+        let Some(r) = crate::triggers::before_row_computing(ex.cx, td, event, Some(old_row), new_row, updated, Some(rowid))? else {
             return Ok(None);
         };
         r

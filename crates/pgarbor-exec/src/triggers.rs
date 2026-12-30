@@ -5,9 +5,9 @@ use std::sync::Arc;
 use pgarbor_common::time::Instant;
 
 use pgarbor_catalog::model::{GeneratedKind, ObjClass, Trigger, TriggerEvent, TriggerTiming};
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, RowHeader, SqlState};
 use pgarbor_sql::binder::context::{BindContext, BindSession, Binder};
-use pgarbor_sql::binder::ddl_trigger::bind_trigger_condition;
+use pgarbor_sql::binder::ddl_trigger::{bind_trigger_condition, TRIGGER_SYS_COLS};
 use pgarbor_sql::ir::TransitionTable;
 use pgarbor_sql::source::SourceMap;
 use pgarbor_types::Datum;
@@ -156,13 +156,14 @@ fn expanded_update_columns(cx: &ExecContext, relation: Oid, updated: &[i16]) -> 
     all
 }
 
-/// Evaluate the WHEN condition over the OLD row followed by the NEW row.
+/// Evaluate the WHEN condition over the OLD row followed by the NEW row, and each row's system columns.
 fn condition_holds(
     cx: &mut ExecContext,
     trigger: &Trigger,
     width: usize,
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
+    headers: [Option<RowHeader>; 2],
 ) -> Result<bool> {
     let Some(stored) = &trigger.when else { return Ok(true) };
     let condition = {
@@ -179,11 +180,21 @@ fn condition_holds(
         let mut binder = Binder::new(&ctx, &src);
         bind_trigger_condition(&mut binder, stored, trigger.relation)?
     };
-    let mut input = Vec::with_capacity(width * 2);
+    let mut input = Vec::with_capacity(width * 2 + TRIGGER_SYS_COLS.len() * 2);
     for image in [old, new] {
         match image {
             Some(row) => input.extend_from_slice(row),
             None => input.resize(input.len() + width, Datum::Null),
+        }
+    }
+    for header in headers {
+        match header {
+            Some(h) => crate::rowver::push_sys_cols_from_header(&*cx.txn, &mut input, trigger.relation, &h, &TRIGGER_SYS_COLS)?,
+            None => {
+                for attr in TRIGGER_SYS_COLS {
+                    input.push(if attr == crate::rowver::TABLEOID { Datum::Oid(trigger.relation) } else { Datum::Null });
+                }
+            }
         }
     }
     let mut rt = Runtime::default();
@@ -318,8 +329,9 @@ pub(crate) fn before_row(
     old: Option<&[Datum]>,
     row: Vec<Datum>,
     updated: &[i16],
+    old_rowid: Option<u64>,
 ) -> Result<Option<Vec<Datum>>> {
-    let Some((mut row, ran)) = run_before_row(cx, td, event, old, row, updated)? else { return Ok(None) };
+    let Some((mut row, ran)) = run_before_row(cx, td, event, old, row, updated, old_rowid)? else { return Ok(None) };
     if ran && event != TriggerEvent::Delete {
         recompute_stored(cx, td, &mut row)?;
     }
@@ -335,8 +347,9 @@ pub(crate) fn before_row_computing(
     old: Option<&[Datum]>,
     row: Vec<Datum>,
     updated: &[i16],
+    old_rowid: Option<u64>,
 ) -> Result<Option<Vec<Datum>>> {
-    let Some((mut row, _)) = run_before_row(cx, td, event, old, row, updated)? else { return Ok(None) };
+    let Some((mut row, _)) = run_before_row(cx, td, event, old, row, updated, old_rowid)? else { return Ok(None) };
     recompute_stored(cx, td, &mut row)?;
     Ok(Some(row))
 }
@@ -349,18 +362,27 @@ fn run_before_row(
     old: Option<&[Datum]>,
     mut row: Vec<Datum>,
     updated: &[i16],
+    old_rowid: Option<u64>,
 ) -> Result<Option<(Vec<Datum>, bool)>> {
     let triggers = select(cx, td.oid, TriggerTiming::Before, true, event, updated);
     if triggers.is_empty() {
         return Ok(Some((row, false)));
     }
+    let old_header = match (old_rowid, triggers.iter().any(|t| t.when.is_some())) {
+        (Some(rid), true) => cx
+            .txn
+            .get(&crate::rowstore::row_key(td.oid, rid))?
+            .map(|v| RowHeader::split(rid, &v).map(|(h, _)| h))
+            .transpose()?,
+        _ => None,
+    };
     let updated = &expanded_update_columns(cx, td.oid, updated);
     if event != TriggerEvent::Delete {
         clear_generated(td, &mut row);
     }
     for trigger in &triggers {
         let new = (event != TriggerEvent::Delete).then_some(row.as_slice());
-        if !condition_holds(cx, trigger, td.ncols(), old, new)? {
+        if !condition_holds(cx, trigger, td.ncols(), old, new, [old_header, None])? {
             continue;
         }
         match run_trigger(cx, trigger, td, event, old, new, updated, TransitionTables::default())? {
@@ -452,7 +474,7 @@ pub(crate) fn before_statement(cx: &mut ExecContext, relation: Oid, event: Trigg
     }
     let td = table_desc(cx, relation)?;
     for trigger in &triggers {
-        if !condition_holds(cx, trigger, td.ncols(), None, None)? {
+        if !condition_holds(cx, trigger, td.ncols(), None, None, [None, None])? {
             continue;
         }
         if run_trigger(cx, trigger, &td, event, None, None, &[], TransitionTables::default())?.is_some() {
@@ -490,7 +512,7 @@ pub(crate) fn queue_after_statement(cx: &mut ExecContext, relation: Oid, event: 
     let triggers = select(cx, relation, TriggerTiming::After, false, event, updated);
     for trigger in triggers {
         let width = table_desc(cx, relation)?.ncols();
-        if condition_holds(cx, &trigger, width, None, None)? {
+        if condition_holds(cx, &trigger, width, None, None, [None, None])? {
             let tables = Some(entry);
             let role = cx.se.env.current_user();
             cx.stmt.after.push(AfterEvent::Trigger {
@@ -521,6 +543,7 @@ pub(crate) fn queue_after_row(
     new: Option<&[Datum]>,
     updated: &[i16],
     slots: [Option<u64>; 2],
+    headers: [Option<RowHeader>; 2],
 ) -> Result<()> {
     let event = match (old, new) {
         (None, _) => TriggerEvent::Insert,
@@ -528,7 +551,7 @@ pub(crate) fn queue_after_row(
         _ => TriggerEvent::Update,
     };
     for trigger in select(cx, td.oid, TriggerTiming::After, true, event, updated) {
-        if condition_holds(cx, &trigger, td.ncols(), old, new)? {
+        if condition_holds(cx, &trigger, td.ncols(), old, new, headers)? {
             let tables = has_transition_tables(&trigger).then(|| change_entry(cx, td.oid, event));
             cx.stmt.after.push(AfterEvent::Trigger {
                 trigger: trigger.oid,
@@ -572,3 +595,7 @@ pub(crate) fn fire_after(
     run_trigger(cx, &trigger, &td, event, old, new, updated, readable)?;
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "triggers_when_tests.rs"]
+mod when_tests;
