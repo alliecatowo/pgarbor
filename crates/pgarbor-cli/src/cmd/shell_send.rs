@@ -39,25 +39,155 @@ pub(crate) fn run_sent(ctx: &mut Ctx, session: &mut Session, settings: &mut Shel
     }
 }
 
-/// `\g [FILE | |COMMAND]` and `\gx`: the result is printed where the argument says.
-fn send_result(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, sql: &str, expanded: bool, arg: &str) -> CliResult<()> {
-    if arg.starts_with('(') {
-        return Err(CliError::from(PgError::unimplemented("CLI-09", "\\g with (options)")));
+struct ParsedGOptions<'a> {
+    options: Vec<(String, Option<String>)>,
+    rest: &'a str,
+}
+
+/// Parse psql `\g (opt=val ...) [FILE | |COMMAND]` options and return the options and remaining target.
+fn parse_g_options(arg: &str) -> Result<ParsedGOptions<'_>, String> {
+    let mut chars = arg.char_indices().peekable();
+    if chars.next().map(|(_, c)| c) != Some('(') {
+        return Ok(ParsedGOptions { options: Vec::new(), rest: arg });
     }
-    let saved_expanded = settings.display.style.expanded;
-    let saved_pager = settings.display.pager;
+    let mut options = Vec::new();
+    loop {
+        while chars.peek().is_some_and(|(_, c)| c.is_whitespace()) {
+            chars.next();
+        }
+        let Some(&(pos, ch)) = chars.peek() else {
+            return Err("\\g: missing closing ')'".to_string());
+        };
+        if ch == ')' {
+            chars.next();
+            let rest = chars.peek().map_or("", |&(end, _)| &arg[end..]).trim();
+            return Ok(ParsedGOptions { options, rest });
+        }
+        let mut key = String::new();
+        while let Some(&(_, c)) = chars.peek() {
+            if c.is_whitespace() || matches!(c, '=' | ')') {
+                break;
+            }
+            key.push(c);
+            chars.next();
+        }
+        if key.is_empty() {
+            return Err(format!("\\g: missing option name near \"{}\"", &arg[pos..]));
+        }
+        let value = if chars.peek().is_some_and(|(_, c)| *c == '=') {
+            chars.next();
+            Some(parse_g_value(&mut chars)?)
+        } else {
+            None
+        };
+        options.push((key, value));
+    }
+}
+
+fn parse_g_value(chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>) -> Result<String, String> {
+    let mut val = String::new();
+    while let Some(&(_, c)) = chars.peek() {
+        if c.is_whitespace() || c == ')' {
+            break;
+        }
+        match c {
+            '\'' => {
+                chars.next();
+                let mut closed = false;
+                while let Some((_, ch)) = chars.next() {
+                    if ch == '\'' {
+                        if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                            chars.next();
+                            val.push('\'');
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        val.push(ch);
+                    }
+                }
+                if !closed {
+                    return Err("\\g: unterminated quoted string".to_string());
+                }
+            }
+            '"' => {
+                chars.next();
+                let mut closed = false;
+                while let Some((_, ch)) = chars.next() {
+                    match ch {
+                        '"' => { closed = true; break; }
+                        '\\' => {
+                            let Some((_, esc)) = chars.next() else {
+                                return Err("\\g: unterminated quoted string".to_string());
+                            };
+                            match esc {
+                                'n' => val.push('\n'),
+                                't' => val.push('\t'),
+                                'r' => val.push('\r'),
+                                '\\' => val.push('\\'),
+                                '"' => val.push('"'),
+                                other => { val.push('\\'); val.push(other); }
+                            }
+                        }
+                        other => val.push(other),
+                    }
+                }
+                if !closed {
+                    return Err("\\g: unterminated quoted string".to_string());
+                }
+            }
+            _ => {
+                val.push(c);
+                chars.next();
+            }
+        }
+    }
+    Ok(val)
+}
+
+/// `\g [(options)] [FILE | |COMMAND]` and `\gx`: the result is printed where the argument says.
+fn send_result(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, sql: &str, expanded: bool, arg: &str) -> CliResult<()> {
+    let saved_display = settings.display.clone();
+    let saved_format = settings.format;
     if expanded { settings.display.style.expanded = Expanded::On; }
-    let result = if arg.is_empty() {
+    let target = if arg.starts_with('(') {
+        match parse_g_options(arg) {
+            Ok(ParsedGOptions { options, rest }) => {
+                for (key, value) in options {
+                    if let Err(msg) = crate::pset::run(&mut settings.display, &key, value.as_deref()) {
+                        settings.display = saved_display;
+                        settings.format = saved_format;
+                        shell_meta::write_diagnostic(ctx, &msg);
+                        return Ok(());
+                    }
+                    if key == "format" && value.is_some() {
+                        settings.format = None;
+                    }
+                }
+                rest
+            }
+            Err(msg) => {
+                settings.display = saved_display;
+                settings.format = saved_format;
+                shell_meta::write_diagnostic(ctx, &msg);
+                return Ok(());
+            }
+        }
+    } else {
+        arg
+    };
+    let result = if target.is_empty() {
         shell::print_query(ctx, session, settings, item, sql, true)
     } else {
         settings.display.pager = PagerMode::Off;
-        match arg.strip_prefix('|') {
+        match target.strip_prefix('|') {
             Some(command) => pipe_result(ctx, session, settings, item, sql, command.trim()),
-            None => file_result(ctx, session, settings, item, sql, shell_meta::unquote_argument(arg)),
+            None => file_result(ctx, session, settings, item, sql, shell_meta::unquote_argument(target)),
         }
     };
-    settings.display.style.expanded = saved_expanded;
-    settings.display.pager = saved_pager;
+    settings.display = saved_display;
+    settings.format = saved_format;
     result
 }
 
@@ -202,3 +332,7 @@ fn gexec(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, ite
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "shell_send_tests.rs"]
+mod tests;
