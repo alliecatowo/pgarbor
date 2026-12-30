@@ -1239,16 +1239,16 @@ fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut Si
 // COPY FROM
 // ---------------------------------------------------------------------------------------------
 
-/// Replace references to `tableoid` (`Column{levels_up: 0, rt_index: 1, attnum: -6}`) anywhere in
-/// a `COPY FROM ... WHERE` expression with the target table's OID constant.
-fn substitute_tableoid(expr: BoundExpr, table_oid: Oid) -> Result<BoundExpr> {
-    expr.transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
-        if matches!(&node.kind, ExprKind::Column(c)
-            if c.levels_up == 0 && c.rt_index == 1 && c.attnum == TABLEOID_ATTNUM)
-        {
-            return Ok(BoundExpr::new(ExprKind::Const(Datum::Oid(table_oid)), TypeId::OID));
-        }
-        Ok(node)
+/// Rewrite `COPY FROM WHERE`: user cols -> `InputRef`, `tableoid`/`ctid` -> const, keep other system cols.
+fn prepare_copy_where(expr: BoundExpr, table_oid: Oid) -> Result<BoundExpr> {
+    expr.transform(&mut |n: BoundExpr| match n.kind {
+        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum >= 1 => Ok(BoundExpr::input_ref((c.attnum - 1) as u32, n.ty)),
+        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum == TABLEOID_ATTNUM => Ok(BoundExpr::new(ExprKind::Const(Datum::Oid(table_oid)), TypeId::OID)),
+        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum == -1 => Ok(BoundExpr::new(ExprKind::Const(Datum::Int8(((u32::MAX as u64) << 16) as i64)), TypeId::TID)),
+        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum < 0 => Ok(BoundExpr { kind: ExprKind::Column(c), ty: n.ty, collation: n.collation }),
+        ExprKind::Column(_) => Err(PgError::internal("could not bind stored expression: unexpected column reference")),
+        ExprKind::OuterRef(_) | ExprKind::SubLink(_) | ExprKind::SubPlan(_) => Err(PgError::internal("could not bind stored expression: unexpected sub-query or outer reference")),
+        kind => Ok(BoundExpr { kind, ty: n.ty, collation: n.collation }),
     })
 }
 
@@ -1292,8 +1292,7 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
         Some(w) => {
             let columns = table.columns.iter().map(|c| (c.name.as_str(), c.ty, c.dropped));
             let expanded = spell_out_row(w.clone(), table.oid, columns)?;
-            let substituted = substitute_tableoid(expanded, table.oid)?;
-            Some(columns_to_input_refs(substituted)?)
+            Some(prepare_copy_where(expanded, table.oid)?)
         }
         None => None,
     };

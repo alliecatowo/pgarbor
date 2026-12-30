@@ -467,7 +467,6 @@ fn reject_stored_system_column(ec: ExprCtx, e: BoundExpr, pos: Option<u32>) -> R
         | ExprClause::IndexExpression
         | ExprClause::IndexPredicate
         | ExprClause::StatisticsExpression
-        | ExprClause::CopyWhere
         | ExprClause::ConflictTarget
         | ExprClause::AlterColumnType => PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,

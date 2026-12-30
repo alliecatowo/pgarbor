@@ -285,8 +285,7 @@ fn copy_where_allows_tableoid_but_rejects_other_system_columns() -> Result<()> {
     };
     let bound = crate::bind(&crate::parse_one("COPY copy_sys_t FROM STDIN WHERE tableoid = 1234")?, &ctx)?;
     assert!(matches!(bound.statement, crate::ir::BoundStatement::Copy(_)));
-    let err = crate::bind(&crate::parse_one("COPY copy_sys_t FROM STDIN WHERE ctid = '(0,1)'")?, &ctx)
-        .expect_err("ctid still unimplemented");
-    assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+    let bound = crate::bind(&crate::parse_one("COPY copy_sys_t FROM STDIN WHERE ctid = '(0,1)'")?, &ctx)?;
+    assert!(matches!(bound.statement, crate::ir::BoundStatement::Copy(_)));
     Ok(())
 }
