@@ -137,47 +137,32 @@ fn choose_hash_buckets(rows: f64, width: usize, base_allowed: usize, skew: bool)
 
 pub(super) type OuterEntry = (Row, Option<Vec<u8>>, usize);
 
+/// Construction parameters for [`HashJoinOp`].
+pub(super) struct HashJoinSpec {
+    pub(super) join_type: JoinType,
+    pub(super) outer: Box<dyn RowSource>,
+    pub(super) inner: Box<dyn RowSource>,
+    pub(super) outer_keys: Vec<BoundExpr>,
+    pub(super) inner_keys: Vec<BoundExpr>,
+    pub(super) qual: Option<BoundExpr>,
+    pub(super) outer_width: usize,
+    pub(super) inner_width: usize,
+}
+
 impl HashJoinOp {
     /// Validate the key lists and build the operator. Key types are compared by type OID: keycodec
     /// encodes values by OID only, so a typmod difference (`numeric(10,2)` vs `numeric(12,2)`) cannot
     /// change the key bytes. Callers pass `outer_keys`/`inner_keys` in matching order.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn new(
-        join_type: JoinType,
-        outer: Box<dyn RowSource>,
-        inner: Box<dyn RowSource>,
-        outer_keys: Vec<BoundExpr>,
-        inner_keys: Vec<BoundExpr>,
-        qual: Option<BoundExpr>,
-        outer_width: usize,
-        inner_width: usize,
-    ) -> Result<HashJoinOp> {
-        Self::new_with_key_types(
-            join_type,
-            outer,
-            inner,
-            outer_keys,
-            inner_keys,
-            qual,
-            outer_width,
-            inner_width,
-            |o, i| join_key_type(o, i),
-        )
+    pub(super) fn new(spec: HashJoinSpec) -> Result<HashJoinOp> {
+        Self::new_with_key_types(spec, join_key_type)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn new_with_key_types(
-        join_type: JoinType,
-        outer: Box<dyn RowSource>,
-        inner: Box<dyn RowSource>,
-        outer_keys: Vec<BoundExpr>,
-        inner_keys: Vec<BoundExpr>,
-        qual: Option<BoundExpr>,
-        outer_width: usize,
-        inner_width: usize,
+        spec: HashJoinSpec,
         mut key_type: impl FnMut(TypeId, TypeId) -> Option<TypeId>,
     ) -> Result<HashJoinOp> {
+        let HashJoinSpec { join_type, outer, inner, outer_keys, inner_keys, qual, outer_width, inner_width } = spec;
         if outer_keys.len() != inner_keys.len() {
             return Err(PgError::internal("hash join key count differs"));
         }
@@ -624,14 +609,16 @@ pub fn build_hash_join(node: &PlanNode, n: &HashJoinNode, b: &mut BuildCtx) -> R
     let inner = b.child(&n.inner)?;
     let mut idx = 0;
     let mut op = HashJoinOp::new_with_key_types(
-        n.join_type,
-        outer,
-        inner,
-        n.outer_keys.clone(),
-        n.inner_keys.clone(),
-        n.qual.clone(),
-        n.outer.width(),
-        n.inner.width(),
+        HashJoinSpec {
+            join_type: n.join_type,
+            outer,
+            inner,
+            outer_keys: n.outer_keys.clone(),
+            inner_keys: n.inner_keys.clone(),
+            qual: n.qual.clone(),
+            outer_width: n.outer.width(),
+            inner_width: n.inner.width(),
+        },
         |o, i| {
             let eq = n.eq_ops.get(idx);
             idx += 1;

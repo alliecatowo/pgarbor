@@ -21,6 +21,18 @@ const BUCKET: usize = 8;
 /// `MaxAllocSize`.
 const LARGEST_ALLOC: usize = 0x3fff_ffff;
 
+/// Inputs describing a hash join build for [`Size::choose`].
+#[derive(Clone, Copy)]
+struct SizeRequest {
+    rows: f64,
+    width: usize,
+    base_allowed: usize,
+    skew: bool,
+    parallel: bool,
+    nparticipants: usize,
+    parallel_workers: usize,
+}
+
 /// The table the planner's estimate of the rows asks for (PG `ExecChooseHashTableSize`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Size {
@@ -52,36 +64,35 @@ impl Size {
             }
             let rows_total = node.inner.est.rows * divisor.max(1.0);
             // PG `ExecHashTableCreate` disables skew optimization for Parallel Hash and tries combined hash_mem first.
-            return Size::choose(rows_total, node.inner.est.width as usize, base_allowed, false, true, nparticipants, workers);
+            return Size::choose(SizeRequest {
+                rows: rows_total,
+                width: node.inner.est.width as usize,
+                base_allowed,
+                skew: false,
+                parallel: true,
+                nparticipants,
+                parallel_workers: workers,
+            });
         }
         // The most common values of one column can get buckets of their own.
         let skew = matches!(node.outer_keys.as_slice(), [key] if matches!(key.kind, ExprKind::InputRef(_)));
-        Size::choose(node.inner.est.rows, node.inner.est.width as usize, base_allowed, skew, false, 1, 0)
+        Size::choose(SizeRequest {
+            rows: node.inner.est.rows,
+            width: node.inner.est.width as usize,
+            base_allowed,
+            skew,
+            parallel: false,
+            nparticipants: 1,
+            parallel_workers: 0,
+        })
     }
 
-    fn choose(
-        rows: f64,
-        width: usize,
-        base_allowed: usize,
-        skew: bool,
-        parallel: bool,
-        nparticipants: usize,
-        parallel_workers: usize,
-    ) -> Size {
-        Self::choose_inner(rows, width, base_allowed, skew, parallel, parallel, nparticipants, parallel_workers)
+    fn choose(req: SizeRequest) -> Size {
+        Self::choose_inner(req, req.parallel)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn choose_inner(
-        rows: f64,
-        width: usize,
-        base_allowed: usize,
-        skew: bool,
-        parallel: bool,
-        try_combined: bool,
-        nparticipants: usize,
-        parallel_workers: usize,
-    ) -> Size {
+    fn choose_inner(req: SizeRequest, try_combined: bool) -> Size {
+        let SizeRequest { rows, width, base_allowed, skew, parallel, nparticipants, parallel_workers } = req;
         let rows = if rows <= 0.0 { 1000.0 } else { rows };
         let tuple = TUPLE_OVERHEAD + 16 + max_align(width);
         let bytes = rows * tuple as f64;
@@ -100,7 +111,7 @@ impl Size {
         let mut batches = 1;
         if bytes + (buckets * BUCKET) as f64 > table as f64 {
             if try_combined {
-                return Self::choose_inner(rows, width, base_allowed, skew, parallel, false, nparticipants, parallel_workers);
+                return Self::choose_inner(req, false);
             }
             let row = tuple + BUCKET;
             buckets = if table <= row { 1 } else { (table / row).next_power_of_two() }.min(most).next_power_of_two();
@@ -294,7 +305,15 @@ mod tests {
     #[test]
     fn size_follows_the_estimate() {
         let size = |rows, width, memory| {
-            let s = Size::choose(rows, width, memory, true, false, 1, 0);
+            let s = Size::choose(SizeRequest {
+                rows,
+                width,
+                base_allowed: memory,
+                skew: true,
+                parallel: false,
+                nparticipants: 1,
+                parallel_workers: 0,
+            });
             (s.buckets, s.batches)
         };
         assert_eq!(size(5.0, 36, 8 << 20), (1024, 1));

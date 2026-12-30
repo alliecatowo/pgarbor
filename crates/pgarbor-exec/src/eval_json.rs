@@ -515,8 +515,9 @@ pub fn json_table_rows(ex: &mut Executor, t: &JsonTableExpr, row: &[Datum]) -> R
     };
     let raise = matches!(t.error_on_error, Some(JsonBehavior::Error));
     let mut out = Vec::new();
+    let ctx = JsonTableCtx { vars: &vars, raise, row };
     for (i, item) in path_items(ex, &t.root, &context, &vars, raise)?.iter().enumerate() {
-        level_rows(ex, &t.root, item, i, &vars, raise, row, &mut out)?;
+        level_rows(ex, &t.root, item, i, &ctx, &mut out)?;
     }
     Ok(out)
 }
@@ -541,19 +542,24 @@ fn width(level: &JsonTableLevel) -> usize {
     level.columns.iter().map(|c| if let JsonTableColumn::Nested(n) = c { width(n) } else { 1 }).sum()
 }
 
+/// Invariant evaluation context shared across recursive `JSON_TABLE` level calls.
+struct JsonTableCtx<'a> {
+    vars: &'a Passing,
+    raise: bool,
+    row: &'a [Datum],
+}
+
 /// The rows one item of `level` produces: its own columns joined (outer) with the union of the
 /// rows of its nested paths.
-#[allow(clippy::too_many_arguments)]
 fn level_rows(
     ex: &mut Executor,
     level: &JsonTableLevel,
     item: &Jsonb,
     ordinal: usize,
-    vars: &Passing,
-    raise: bool,
-    row: &[Datum],
+    ctx: &JsonTableCtx<'_>,
     out: &mut Vec<Vec<Datum>>,
 ) -> Result<()> {
+    let JsonTableCtx { vars, raise, row } = *ctx;
     let total = width(level);
     let mut own = vec![Datum::Null; total];
     let mut nested = Vec::new();
@@ -581,7 +587,7 @@ fn level_rows(
     for (offset, n) in nested {
         for (i, child) in path_items(ex, n, item, vars, raise)?.iter().enumerate() {
             let mut rows = Vec::new();
-            level_rows(ex, n, child, i, vars, raise, row, &mut rows)?;
+            level_rows(ex, n, child, i, ctx, &mut rows)?;
             for r in rows {
                 let mut full = own.clone();
                 for (k, v) in r.into_iter().enumerate() {

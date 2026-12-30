@@ -61,18 +61,24 @@ pub(super) fn check_sorted_scalar_dups<K: Copy + Ord>(
     }
 }
 
-fn emit_scalar_entries<K: Copy + Ord>(
-    ex: &mut Executor,
-    td: &TableDesc,
-    idx: &IndexDesc,
+/// Collected key entries and encoding options for [`emit_scalar_entries`].
+struct ScalarEmitInput<K> {
     entries: Vec<(K, u64)>,
     nulls: Vec<u64>,
     already_sorted_strict: bool,
     check: bool,
     key_body_len: usize,
+}
+
+fn emit_scalar_entries<K: Copy + Ord>(
+    ex: &mut Executor,
+    td: &TableDesc,
+    idx: &IndexDesc,
+    input: ScalarEmitInput<K>,
     encode_body: impl Fn(K, bool, &mut [u8]),
     to_datum: impl Fn(K) -> Datum,
 ) -> Result<Option<BulkBuildStats>> {
+    let ScalarEmitInput { entries, nulls, already_sorted_strict, check, key_body_len } = input;
     let kc = idx.key_cols[0];
     let desc = kc.desc;
     let null_tag = if kc.nulls_first { 0x00u8 } else { 0xFFu8 };
@@ -452,11 +458,13 @@ pub(super) fn try_build_scalar_int_index(
             ex,
             td,
             idx,
-            collected.entries,
-            collected.nulls,
-            collected.already_sorted,
-            check,
-            4,
+            ScalarEmitInput {
+                entries: collected.entries,
+                nulls: collected.nulls,
+                already_sorted_strict: collected.already_sorted,
+                check,
+                key_body_len: 4,
+            },
             |v, _d, out| out.copy_from_slice(&v.to_be_bytes()),
             |k| {
                 let raw = (k ^ flip32) ^ sign32;
@@ -481,11 +489,13 @@ pub(super) fn try_build_scalar_int_index(
         ex,
         td,
         idx,
-        collected.entries,
-        collected.nulls,
-        collected.already_sorted,
-        check,
-        8,
+        ScalarEmitInput {
+            entries: collected.entries,
+            nulls: collected.nulls,
+            already_sorted_strict: collected.already_sorted,
+            check,
+            key_body_len: 8,
+        },
         |v, _d, out| out.copy_from_slice(&v.to_be_bytes()),
         |k| Datum::Int8(((k ^ flip64) ^ 0x8000_0000_0000_0000) as i64),
     )?;

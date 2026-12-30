@@ -530,26 +530,32 @@ pub(crate) fn has_any_records(ex: &mut Executor, relation: Oid) -> Result<bool> 
     Ok(!kv_scan_vec(&*ex.txn(), Bound::Included(start.as_slice()), end.as_ref().map(Vec::as_slice), 1)?.is_empty())
 }
 
+/// Precomputed table metadata reused across rows by [`deleted_with_cache`].
+pub(crate) struct DeleteMeta<'a> {
+    pub(crate) cols: &'a [StoredColumn],
+    pub(crate) has_entries: bool,
+    pub(crate) has_toast: bool,
+    pub(crate) assume_absent: bool,
+}
+
 /// The row was deleted; `old` is its last stored image.
 pub(crate) fn deleted(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datum]) -> Result<()> {
     let cols = stored_columns(td);
-    deleted_with_cache(ex, td, &cols, has_entries(td), true, false, rowid, old)
+    let meta = DeleteMeta { cols: &cols, has_entries: has_entries(td), has_toast: true, assume_absent: false };
+    deleted_with_cache(ex, td, meta, rowid, old)
 }
 
 /// Fast path for bulk `DELETE`: reuses precomputed `cols`, `has_entries`, `has_toast`, and skips
 /// the per-row `DeadRow` point lookup when `assume_absent` proved no `spc:` records existed for
 /// `td.oid` at statement start.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn deleted_with_cache(
     ex: &mut Executor,
     td: &TableDesc,
-    cols: &[StoredColumn],
-    entry: bool,
-    has_toast: bool,
-    assume_absent: bool,
+    meta: DeleteMeta<'_>,
     rowid: u64,
     old: &[Datum],
 ) -> Result<()> {
+    let DeleteMeta { cols, has_entries: entry, has_toast, assume_absent } = meta;
     let (size, values) = stored_values(&ex.se().env, cols, old)?;
     let key = dead_key_buf(td.oid, rowid);
     let xid = ex.txn().request_xid();

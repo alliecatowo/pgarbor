@@ -220,7 +220,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     if let Some(database) = &v.verbose
         && v.analyze && !partitioned {
             let schema = snap.namespace(rel.namespace).map(|n| n.name.as_str()).unwrap_or_default();
-            analyze_report(cx, database, schema, &rel.name, f64::from(rows), dead_rows, pages, started);
+            analyze_report(cx, AnalyzeReport { database, schema, name: &rel.name, rows: f64::from(rows), dead_rows, pages, started });
         }
     if let Some(stats) = cx.txn.stats() {
         let elapsed = i64::try_from(started.elapsed().as_micros()).unwrap_or(i64::MAX);
@@ -315,19 +315,21 @@ fn rewrite(cx: &mut ExecContext, oid: Oid) -> Result<()> {
     done
 }
 
-/// The INFO lines that end PG `ANALYZE VERBOSE` of one table (analyze.c `acquire_sample_rows` and
-/// `do_analyze_rel`). Every page is read, and there are no shared buffers or WAL records to count.
-#[allow(clippy::too_many_arguments)]
-fn analyze_report(
-    cx: &mut ExecContext,
-    database: &str,
-    schema: &str,
-    name: &str,
+/// Parameters for [`analyze_report`].
+struct AnalyzeReport<'a> {
+    database: &'a str,
+    schema: &'a str,
+    name: &'a str,
     rows: f64,
     dead_rows: u64,
     pages: i32,
     started: std::time::Instant,
-) {
+}
+
+/// The INFO lines that end PG `ANALYZE VERBOSE` of one table (analyze.c `acquire_sample_rows` and
+/// `do_analyze_rel`). Every page is read, and there are no shared buffers or WAL records to count.
+fn analyze_report(cx: &mut ExecContext, report: AnalyzeReport<'_>) {
+    let AnalyzeReport { database, schema, name, rows, dead_rows, pages, started } = report;
     let target = cx.se.guc.get("default_statistics_target").and_then(|v| v.parse::<u32>().ok()).unwrap_or(100);
     let sampled = rows.min(f64::from(target) * 300.0);
     info(

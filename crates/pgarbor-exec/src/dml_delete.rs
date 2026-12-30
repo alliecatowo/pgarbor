@@ -200,10 +200,12 @@ fn apply_delete_cached(
     crate::heap_space::deleted_with_cache(
         ex,
         td,
-        &cache.stored_cols,
-        cache.has_entries,
-        cache.has_toast,
-        cache.assume_space_absent,
+        crate::heap_space::DeleteMeta {
+            cols: &cache.stored_cols,
+            has_entries: cache.has_entries,
+            has_toast: cache.has_toast,
+            assume_absent: cache.assume_space_absent,
+        },
         rowid,
         old_row,
     )?;

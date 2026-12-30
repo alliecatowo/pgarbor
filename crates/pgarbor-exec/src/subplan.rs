@@ -90,8 +90,22 @@ pub fn eval_subplan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result
         SubLinkKind::Scalar => eval_scalar(ex, idx, args, cacheable),
         SubLinkKind::Row => eval_row(ex, idx, args, cacheable),
         SubLinkKind::Array => eval_array(ex, idx, args, cacheable),
-        SubLinkKind::Any => eval_quantified(ex, sp, idx, row, args, cacheable, is_initplan, false),
-        SubLinkKind::All => eval_quantified(ex, sp, idx, row, args, cacheable, is_initplan, true),
+        SubLinkKind::Any => eval_quantified(
+            ex,
+            sp,
+            idx,
+            row,
+            args,
+            QuantifiedFlags { cacheable, once: is_initplan, is_all: false },
+        ),
+        SubLinkKind::All => eval_quantified(
+            ex,
+            sp,
+            idx,
+            row,
+            args,
+            QuantifiedFlags { cacheable, once: is_initplan, is_all: true },
+        ),
     }
 }
 
@@ -480,6 +494,13 @@ fn may_equal(a: &EncodedRow, b: &EncodedRow) -> bool {
     a.iter().zip(b).all(|(x, y)| x.is_none() || y.is_none() || x == y)
 }
 
+/// Evaluation flags for [`eval_quantified`].
+struct QuantifiedFlags {
+    cacheable: bool,
+    once: bool,
+    is_all: bool,
+}
+
 /// `test op ANY (subquery)` and `test op ALL (subquery)` (`is_all`).
 fn eval_quantified(
     ex: &mut Executor,
@@ -487,10 +508,9 @@ fn eval_quantified(
     idx: usize,
     row: &[Datum],
     args: Vec<Datum>,
-    cacheable: bool,
-    once: bool,
-    is_all: bool,
+    flags: QuantifiedFlags,
 ) -> Result<Datum> {
+    let QuantifiedFlags { cacheable, once, is_all } = flags;
     let test_expr = sp
         .test
         .as_deref()

@@ -312,6 +312,15 @@ pub struct HeapCursor {
     pub(super) share: Option<crate::node_gather::Share>,
 }
 
+/// Projection and fetch hints for [`HeapCursor::next_row_fast_into`].
+#[derive(Clone, Copy)]
+pub(crate) struct FastScanOpts<'a> {
+    pub(crate) needed: Option<&'a [bool]>,
+    pub(crate) need_version: bool,
+    pub(crate) need_tuple: bool,
+    pub(crate) single_col: Option<usize>,
+}
+
 impl HeapCursor {
     pub fn new(relid: Oid) -> HeapCursor {
         HeapCursor {
@@ -515,12 +524,10 @@ impl HeapCursor {
         &mut self,
         ex: &mut Executor,
         td: &TableDesc,
-        needed: Option<&[bool]>,
-        need_version: bool,
-        need_tuple: bool,
-        single_col: Option<usize>,
+        opts: FastScanOpts<'_>,
         out: &mut Vec<Datum>,
     ) -> Result<Option<u64>> {
+        let FastScanOpts { needed, need_version, need_tuple, single_col } = opts;
         if td.oid != self.relid {
             return Err(PgError::internal(format!(
                 "heap cursor over relation {} used with table descriptor of relation {}",
@@ -551,7 +558,7 @@ impl HeapCursor {
             && let Some(moved) = &mut self.moved
                 && moved.peek(ex, self.relid, self.query)?.is_none() {
                     self.no_moved = true;
-                    return self.next_row_fast_into(ex, td, needed, need_version, need_tuple, single_col, out);
+                    return self.next_row_fast_into(ex, td, opts, out);
                 }
         let Some(row) = self.next_stored(ex)? else { return Ok(None) };
         decode_tuple_into(td, Some(&row.version), row.tuple(), needed, out)?;
