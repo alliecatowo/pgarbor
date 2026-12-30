@@ -263,8 +263,7 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
 /// Set-returning dispatch: this file has no set-returning procs ([`SET_NAMES`] is empty), so any
 /// call is an internal error.
 // CONTRACT
-#[allow(unused_variables)]
-pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Vec<Datum>> {
+pub fn call_set(_ctx: &CatalogCallCtx, proc: &BuiltinProc, _args: &[Datum]) -> Result<Vec<Datum>> {
     Err(PgError::internal(format!("function {} is not a set-returning definition function", proc.name)))
 }
 

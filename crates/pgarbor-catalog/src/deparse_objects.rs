@@ -252,7 +252,6 @@ pub fn indexdef(env: &CatalogEnv, index: Oid, column: Option<usize>, pretty: boo
 
 /// `pg_get_constraintdef`. `Ok(None)` for an unknown OID.
 // CONTRACT
-#[allow(unused_variables)]
 pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<Option<String>> {
     let snap = env.snapshot();
     let Some(c) = snap.constraint(constraint).or_else(|| system_objects::system_constraint(constraint)) else {
@@ -427,7 +426,6 @@ pub(crate) fn trigger_action_statement(env: &CatalogEnv, t: &crate::model::objec
 
 /// `pg_get_viewdef(oid)`.
 // CONTRACT
-#[allow(unused_variables)]
 pub fn viewdef(env: &CatalogEnv, rel: Oid, style: PrintStyle) -> Result<Option<String>> {
     let snap = env.snapshot();
     if let Some(r) = snap.relation(rel) {

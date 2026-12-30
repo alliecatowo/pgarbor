@@ -68,7 +68,6 @@ pub struct HandleOrigin {
 }
 
 /// Database path only (module docs order 1-5).
-#[allow(unused_variables)]
 pub fn resolve_db(file: Option<&Path>, db: Option<&Path>) -> CliResult<PathBuf> {
     if let (Some(a), Some(b)) = (file, db)
         && a != b { return Err(CliError::usage("both FILE and --db were given and differ")); }
@@ -82,7 +81,6 @@ pub fn resolve_db(file: Option<&Path>, db: Option<&Path>) -> CliResult<PathBuf> 
 }
 
 /// Database + branch intent for commands with `[FILE] --db --branch --handle`.
-#[allow(unused_variables)]
 pub fn resolve_target(file: Option<&Path>, flags: &TargetFlags) -> CliResult<Target> {
     let explicit = file.or(flags.db.as_deref());
     if file.is_some() && flags.db.is_some() { resolve_db(file, flags.db.as_deref())?; }
@@ -104,13 +102,11 @@ pub fn resolve_target(file: Option<&Path>, flags: &TargetFlags) -> CliResult<Tar
 }
 
 /// Database + branch intent for commands whose branch is a positional argument (`branch exec`, ...).
-#[allow(unused_variables)]
 pub fn resolve_branch_target(branch: Option<&str>, t: &BranchTarget) -> CliResult<Target> {
     resolve_target(None, &TargetFlags { db: t.db.clone(), branch: branch.map(str::to_owned), handle: t.handle.clone() })
 }
 
 /// Nearest handle file at or above `start` (module docs). `Ok(None)` = none found.
-#[allow(unused_variables)]
 pub fn find_handle_upwards(start: &Path) -> CliResult<Option<PathBuf>> {
     for dir in start.ancestors() {
         let exact = dir.join(HANDLE_FILE_NAME);
