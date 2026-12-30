@@ -302,7 +302,7 @@ impl UsingNames<'_> {
             let columns: Vec<(usize, usize)> = leaves
                 .iter()
                 .filter_map(|idx| (*idx as usize).checked_sub(1))
-                .flat_map(|i| {
+                .filter_map(|i| {
                     let entry = self.rt.get(i);
                     let found = entry.and_then(|e| e.columns.iter().position(|c| merges(c, name)));
                     found.map(|j| (i, j))
