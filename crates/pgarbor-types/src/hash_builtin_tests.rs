@@ -33,9 +33,17 @@ impl Default for HashTestEnv {
     }
 }
 
-fn type_info_stub(
-    oid: Oid, name: &'static str, typtype: u8, category: u8, relid: Oid, elem: Oid, array: Oid, basetype: Oid,
-) -> TypeInfo {
+struct TypeStub {
+    typtype: u8,
+    category: u8,
+    relid: Oid,
+    elem: Oid,
+    array: Oid,
+    basetype: Oid,
+}
+
+fn type_info_stub(oid: Oid, name: &'static str, stub: TypeStub) -> TypeInfo {
+    let TypeStub { typtype, category, relid, elem, array, basetype } = stub;
     let (input, output, receive, send) = match typtype {
         b'c' => ("record_in", "record_out", "record_recv", "record_send"),
         b'd' => ("domain_in", "textout", "domain_recv", "textsend"),
@@ -51,12 +59,12 @@ fn type_info_stub(
 impl TypeEnv for HashTestEnv {
     fn type_info(&self, oid: Oid) -> Option<TypeInfo> {
         match oid {
-            COMP_H => Some(type_info_stub(COMP_H, "comp_h", b'c', b'C', COMP_H, 0, COMP_H_ARR, 0)),
-            COMP_H_ARR => Some(type_info_stub(COMP_H_ARR, "_comp_h", b'b', b'A', 0, COMP_H, 0, 0)),
-            COMP_J => Some(type_info_stub(COMP_J, "comp_j", b'c', b'C', COMP_J, 0, COMP_J_ARR, 0)),
-            COMP_J_ARR => Some(type_info_stub(COMP_J_ARR, "_comp_j", b'b', b'A', 0, COMP_J, 0, 0)),
-            DOM_JSON => Some(type_info_stub(DOM_JSON, "dj", b'd', b'U', 0, 0, 0, oids::JSON)),
-            DOM_INTERVAL => Some(type_info_stub(DOM_INTERVAL, "di", b'd', b'U', 0, 0, 0, oids::INTERVAL)),
+            COMP_H => Some(type_info_stub(COMP_H, "comp_h", TypeStub { typtype: b'c', category: b'C', relid: COMP_H, elem: 0, array: COMP_H_ARR, basetype: 0 })),
+            COMP_H_ARR => Some(type_info_stub(COMP_H_ARR, "_comp_h", TypeStub { typtype: b'b', category: b'A', relid: 0, elem: COMP_H, array: 0, basetype: 0 })),
+            COMP_J => Some(type_info_stub(COMP_J, "comp_j", TypeStub { typtype: b'c', category: b'C', relid: COMP_J, elem: 0, array: COMP_J_ARR, basetype: 0 })),
+            COMP_J_ARR => Some(type_info_stub(COMP_J_ARR, "_comp_j", TypeStub { typtype: b'b', category: b'A', relid: 0, elem: COMP_J, array: 0, basetype: 0 })),
+            DOM_JSON => Some(type_info_stub(DOM_JSON, "dj", TypeStub { typtype: b'd', category: b'U', relid: 0, elem: 0, array: 0, basetype: oids::JSON })),
+            DOM_INTERVAL => Some(type_info_stub(DOM_INTERVAL, "di", TypeStub { typtype: b'd', category: b'U', relid: 0, elem: 0, array: 0, basetype: oids::INTERVAL })),
             _ => builtin_env().type_info(oid),
         }
     }

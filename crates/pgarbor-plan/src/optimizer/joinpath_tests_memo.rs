@@ -133,7 +133,7 @@ fn get_memoize_path_tightens_rescan_using_nullable_base_rel_rows() -> Result<()>
         param_source_rels: Relids::EMPTY,
     };
     let mpath = info
-        .get_memoize_path(&st, JoinRelPair { joinrel: 0, outerrel: outer_rel, innerrel: r2, jointype: JoinType::Inner }, &inner_path, &outer_path, &extra)?
+        .get_memoize_path(&st, MemoizeJoinPair { outerrel: outer_rel, innerrel: r2, jointype: JoinType::Inner }, &inner_path, &outer_path, &extra)?
         .expect("expected Memoize path");
     assert!(mpath.rescan.total < inner_path.cost.total, "expected rel_cap to lower rescan cost: {:?}", mpath.rescan);
     Ok(())
@@ -263,7 +263,7 @@ fn get_memoize_path_does_not_tighten_large_unanalyzed_rel_when_guess_true() -> R
         param_source_rels: Relids::EMPTY,
     };
     let mpath = info
-        .get_memoize_path(&st, JoinRelPair { joinrel: 0, outerrel: outer_rel, innerrel: r2, jointype: JoinType::Inner }, &inner_path, &outer_path, &extra)?
+        .get_memoize_path(&st, MemoizeJoinPair { outerrel: outer_rel, innerrel: r2, jointype: JoinType::Inner }, &inner_path, &outer_path, &extra)?
         .expect("expected Memoize path");
     assert!(
         mpath.rescan.total >= inner_path.cost.total,
@@ -507,7 +507,7 @@ fn recorded_distinct_rounds_negative_stadistinct_and_caps_computed_subplan() -> 
         param_source_rels: Relids::EMPTY,
     };
     let mpath = info
-        .get_memoize_path(&st, JoinRelPair { joinrel: 0, outerrel: r1, innerrel: r2, jointype: JoinType::Inner }, &inner_path, &outer_path, &extra)?
+        .get_memoize_path(&st, MemoizeJoinPair { outerrel: r1, innerrel: r2, jointype: JoinType::Inner }, &inner_path, &outer_path, &extra)?
         .expect("expected Memoize path");
     // `-(-0.6666667_f32 as f64) * 3.0 = 2.0000000596...` must round to `2.0`, yielding a cache hit
     // and lowering `rescan` strictly below `4.01` (matching PG 18.7 `join.out` 8173).

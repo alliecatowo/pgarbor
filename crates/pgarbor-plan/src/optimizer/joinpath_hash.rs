@@ -5,7 +5,7 @@ use pgarbor_common::Result;
 use pgarbor_sql::ir::ExprKind;
 use crate::optimizer::createplan;
 
-use super::{shares_hash_table, user_alias_hashable, JoinRelPair, JoinStep, MergeJoinOpts};
+use super::{shares_hash_table, user_alias_hashable, JoinRelPair, JoinStep, MemoizeJoinPair, MergeJoinOpts};
 use crate::context::PlannerState;
 use crate::logical::{LogicalNode, LogicalPlan};
 use crate::optimizer::pathkeys::{get_cheapest_parallel_safe_total_inner, get_cheapest_path_for_pathkeys, pathkeys_contained_in};
@@ -163,7 +163,8 @@ impl PlannerInfo {
             } else if nestjoin_ok {
                 for innerpath in self.rels[innerrel].cheapest_parameterized_paths.clone() {
                     self.try_nestloop_path(st, step, &outerpath, &innerpath, &merge_pathkeys)?;
-                    if let Some(mpath) = self.get_memoize_path(st, rels, &innerpath, &outerpath, extra)? {
+                    let memo_rels = MemoizeJoinPair { outerrel, innerrel, jointype };
+                    if let Some(mpath) = self.get_memoize_path(st, memo_rels, &innerpath, &outerpath, extra)? {
                         self.try_nestloop_path(st, step, &outerpath, &mpath, &merge_pathkeys)?;
                     }
                 }
@@ -231,9 +232,9 @@ impl PlannerInfo {
                     innerpath = unique;
                 }
                 let step = JoinStep { joinrel, jointype, extra };
-                let rels = JoinRelPair { joinrel, outerrel, innerrel, jointype };
+                let memo_rels = MemoizeJoinPair { outerrel, innerrel, jointype };
                 self.try_partial_nestloop_path(st, step, &outerpath, &innerpath, &pathkeys)?;
-                if let Some(mpath) = self.get_memoize_path(st, rels, &innerpath, &outerpath, extra)? {
+                if let Some(mpath) = self.get_memoize_path(st, memo_rels, &innerpath, &outerpath, extra)? {
                     self.try_partial_nestloop_path(st, step, &outerpath, &mpath, &pathkeys)?;
                 }
             }
