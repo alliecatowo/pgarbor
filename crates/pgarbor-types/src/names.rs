@@ -59,7 +59,7 @@ pub struct TypeName {
     pub typmods: Vec<i32>,
     /// A type modifier that is not an integer (`foo(A)`). PG reads it as an expression and refuses
     /// it only after the type name is found, so an unknown type still reports 42704 first.
-    pub deferred_typmod: Option<DeferredTypmod>,
+    pub deferred_typmod: Option<Box<DeferredTypmod>>,
     /// Number of `[]` suffixes (0 = not an array).
     pub array_dims: u32,
     /// Interval field restriction as `datetime::interval_fields` range bits (None = full range).
@@ -262,16 +262,16 @@ pub fn lookup_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
         .type_info(oid)
         .map(|t| t.input)
         .filter(|i| crate::contrib::vector::is_vector_input(i));
-    if let Some(kind) = tn.deferred_typmod.as_ref() {
-        if !has_typmodin(oid) && vector_input.is_none() {
+    if let Some(kind) = tn.deferred_typmod.as_deref() {
+        if env.type_info(oid).is_some_and(|t| t.input == "shell_in") {
+            return Err(syntax_err(format!("type modifier cannot be specified for shell type \"{}\"", written_name(tn))));
+        }
+        if !has_typmodin(env.typmod_like(oid)) && vector_input.is_none() {
             return Err(syntax_err(format!("type modifier is not allowed for type \"{}\"", written_name(tn))));
         }
         return Err(match kind {
             DeferredTypmod::Expression => syntax_err("type modifiers must be simple constants or identifiers"),
-            DeferredTypmod::Identifier(ident) => PgError::new(
-                SqlState::INVALID_TEXT_REPRESENTATION,
-                format!("invalid input syntax for type integer: \"{ident}\""),
-            ),
+            DeferredTypmod::Identifier(ident) => PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, format!("invalid input syntax for type integer: \"{ident}\"")),
         });
     }
     let typmod_v = if oid == oids::INTERVAL {
@@ -485,7 +485,7 @@ impl Parser {
     }
     /// Type modifiers of a generic type name (PG `opt_type_modifiers`, an `expr_list`): integers are
     /// kept; an identifier or any other expression is reported as deferred, not as a syntax error.
-    fn mods_generic(&mut self) -> Result<(Vec<i32>, Option<DeferredTypmod>)> {
+    fn mods_generic(&mut self) -> Result<(Vec<i32>, Option<Box<DeferredTypmod>>)> {
         let mut v = Vec::new();
         let mut deferred = None;
         if self.peek() != Some(&Tok::LParen) {
@@ -509,15 +509,9 @@ impl Parser {
             match &self.toks[start..self.pos] {
                 [] => return Err(self.err_here()),
                 [Tok::Int(i)] => v.push(*i),
-                [Tok::Word(w)] => {
-                    deferred.get_or_insert(DeferredTypmod::Identifier(w.to_ascii_lowercase()));
-                }
-                [Tok::Quoted(q)] => {
-                    deferred.get_or_insert(DeferredTypmod::Identifier(q.clone()));
-                }
-                _ => {
-                    deferred = Some(DeferredTypmod::Expression);
-                }
+                [Tok::Word(w)] => { deferred.get_or_insert(Box::new(DeferredTypmod::Identifier(w.clone()))); }
+                [Tok::Quoted(q)] => { deferred.get_or_insert(Box::new(DeferredTypmod::Identifier(q.clone()))); }
+                _ => deferred = Some(Box::new(DeferredTypmod::Expression)),
             }
             match self.peek() {
                 Some(Tok::Comma) => self.pos += 1,
@@ -570,7 +564,7 @@ const RESERVED_KEYWORDS: &[&str] = &[
 /// Keyword type names whose PG grammar takes only integer type modifiers (`Iconst`) or none at all:
 /// their modifiers are read as integers, while every other name takes expression modifiers.
 const INT_TYPMOD_ONLY_NAMES: &[&str] = &[
-    "char", "character", "character varying", "varchar", "nchar", "national character", "bit varying",
+    "char", "character", "character varying", "varchar", "nchar", "national character",
     "float", "time", "timestamp", "interval", "int", "integer", "smallint", "bigint", "real", "double precision",
     "boolean",
 ];
@@ -1040,17 +1034,20 @@ mod tests {
         assert_eq!(err.message, "type \"nosuchtype\" does not exist");
         // a generic name's identifier modifier is read, and the unknown type is reported first
         let mut foo = tn("foo", &[]);
-        foo.deferred_typmod = Some(DeferredTypmod::Identifier("a".into()));
+        foo.deferred_typmod = Some(Box::new(DeferredTypmod::Identifier("a".into())));
         assert_eq!(resolve_type_name(e, &foo).unwrap_err().message, "type \"foo\" does not exist");
         let mut int4 = tn("int4", &[]);
-        int4.deferred_typmod = Some(DeferredTypmod::Identifier("a".into()));
+        int4.deferred_typmod = Some(Box::new(DeferredTypmod::Identifier("a".into())));
         let err = resolve_type_name(e, &int4).unwrap_err();
-        assert_eq!(err.sqlstate.code(), "42601");
-        assert_eq!(err.message, "type modifier is not allowed for type \"int4\"");
+        assert_eq!((err.sqlstate.code(), err.message.as_str()), ("42601", "type modifier is not allowed for type \"int4\""));
         for (spec, code, msg) in [
             ("bpchar(foo)", "22P02", "invalid input syntax for type integer: \"foo\""),
             ("numeric(10, foo)", "22P02", "invalid input syntax for type integer: \"foo\""),
             ("bit(foo)", "22P02", "invalid input syntax for type integer: \"foo\""),
+            ("bit varying(foo)", "22P02", "invalid input syntax for type integer: \"foo\""),
+            ("bit(1+1)", "42601", "type modifiers must be simple constants or identifiers"),
+            ("bit varying(1+1)", "42601", "type modifiers must be simple constants or identifiers"),
+            ("numeric(foo, 1+1)", "42601", "type modifiers must be simple constants or identifiers"),
             ("timetz(foo)", "22P02", "invalid input syntax for type integer: \"foo\""),
             ("timestamptz(foo)", "22P02", "invalid input syntax for type integer: \"foo\""),
             ("pg_catalog.varchar(foo)", "22P02", "invalid input syntax for type integer: \"foo\""),

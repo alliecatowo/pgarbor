@@ -379,6 +379,8 @@ pub struct Runtime {
     pub case_stack: Vec<Datum>,
     /// A domain's CHECK expression raised an error of its own, which no `ON ERROR` handles.
     pub(crate) domain_check_raised: bool,
+    /// True while evaluating a `COPY FROM ... WHERE` predicate (isolates lazy system-column `0A000`).
+    pub(crate) in_copy_where: bool,
     /// `(relation, rowid)` of every row the statement's UPDATE / DELETE operators have modified: a
     /// later operator of the same statement skips them (PG `TM_SelfModified`).
     pub modified_rows: std::collections::HashMap<(pgarbor_common::Oid, u64), Option<Vec<u8>>>,

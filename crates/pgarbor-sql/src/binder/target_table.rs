@@ -147,7 +147,6 @@ pub fn open_target_table(
             if kind == DmlKind::Copy {
                 let has_instead_of = b.env.snapshot().triggers_of(rel.oid).any(|t| {
                     t.row
-                        && t.enabled != pgarbor_catalog::model::TriggerEnabled::Disabled
                         && t.timing == pgarbor_catalog::model::TriggerTiming::InsteadOf
                         && t.events.contains(&pgarbor_catalog::model::TriggerEvent::Insert)
                 });

@@ -88,7 +88,6 @@ use crate::result::ExecResult;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
 use pgarbor_sql::binder::stored::spell_out_row;
-use pgarbor_sql::TABLEOID_ATTNUM;
 use crate::tabledesc::{columns_to_input_refs, table_desc, ColDesc, TableDesc};
 
 /// Byte channel between COPY and the client (module docs).
@@ -1239,11 +1238,10 @@ fn copy_to_query_rows(cx: &mut ExecContext, plan: &Plan, fmt: &Fmt, out: &mut Si
 // COPY FROM
 // ---------------------------------------------------------------------------------------------
 
-/// Rewrite `COPY FROM WHERE`: user cols -> `InputRef`, `tableoid`/`ctid` -> const, keep other system cols.
-fn prepare_copy_where(expr: BoundExpr, table_oid: Oid) -> Result<BoundExpr> {
+/// Rewrite `COPY FROM WHERE`: user cols -> `InputRef`, `ctid` -> const, keep other system cols.
+fn prepare_copy_where(expr: BoundExpr, _table_oid: Oid) -> Result<BoundExpr> {
     expr.transform(&mut |n: BoundExpr| match n.kind {
         ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum >= 1 => Ok(BoundExpr::input_ref((c.attnum - 1) as u32, n.ty)),
-        ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum == TABLEOID_ATTNUM => Ok(BoundExpr::new(ExprKind::Const(Datum::Oid(table_oid)), TypeId::OID)),
         ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum == -1 => Ok(BoundExpr::new(ExprKind::Const(Datum::Int8(((u32::MAX as u64) << 16) as i64)), TypeId::TID)),
         ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum < 0 => Ok(BoundExpr { kind: ExprKind::Column(c), ty: n.ty, collation: n.collation }),
         ExprKind::Column(_) => Err(PgError::internal("could not bind stored expression: unexpected column reference")),
@@ -1727,7 +1725,8 @@ impl CopyFrom<'_> {
         let volatile = |e: &BoundExpr| {
             e.volatility_with(&mut |f| (f.func == NEXTVAL_PROC_OID).then_some(Volatility::Immutable)) == Volatility::Volatile
         };
-        crate::triggers::has_row_before(cx, self.td.oid, pgarbor_catalog::model::TriggerEvent::Insert)
+        self.td.kind == pgarbor_catalog::model::RelKind::View
+            || crate::triggers::has_row_before(cx, self.td.oid, pgarbor_catalog::model::TriggerEvent::Insert)
             || self.spec.defaults.iter().any(|(_, e)| volatile(e))
             || self.marker_defaults.iter().flatten().any(volatile)
             || self.where_expr.is_some_and(|w| w.volatility() == Volatility::Volatile)
@@ -1744,11 +1743,12 @@ impl CopyFrom<'_> {
             return Ok(false);
         };
         let row = dml_insert::assemble_row(ex, self.td, self.spec, &values)?;
-        if let Some(w) = self.where_expr
-            && !eval::eval_qual(ex, w, &row)? {
-                self.excluded += 1;
-                return Ok(false);
-            }
+        if let Some(w) = self.where_expr {
+            let prev = std::mem::replace(&mut ex.rt.in_copy_where, true);
+            let ok = eval::eval_qual(ex, w, &row);
+            ex.rt.in_copy_where = prev;
+            if !ok? { self.excluded += 1; return Ok(false); }
+        }
         let event = pgarbor_catalog::model::object::TriggerEvent::Insert;
         if self.td.kind == pgarbor_catalog::model::RelKind::View {
             // PG `CopyFrom`: a view's row goes to its INSTEAD OF INSERT row triggers, which store it.

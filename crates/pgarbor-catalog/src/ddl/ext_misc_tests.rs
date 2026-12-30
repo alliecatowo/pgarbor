@@ -152,7 +152,6 @@ fn alter_extension_plpgsql_set_schema_error_precedence() -> Result<()> {
     assert!(materialized.snapshot().user_extension(builtin::EXTENSION_PLPGSQL).is_some());
     assert_eq!(plpgsql_rows(&materialized)?.len(), 1);
     check_all(&mut kv, &materialized, "materialized")?;
-    let _ = no_create_ns;
     Ok(())
 }
 

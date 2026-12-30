@@ -515,6 +515,7 @@ fn read_http_request(s: &mut std::net::TcpStream) {
     let mut chunk = [0u8; 1024];
     let hdr_end = loop {
         match s.read(&mut chunk) {
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Ok(0) | Err(_) => return,
             Ok(n) => {
                 req.extend_from_slice(&chunk[..n]);
@@ -538,12 +539,19 @@ fn read_http_request(s: &mut std::net::TcpStream) {
         while have < cl {
             let need = (cl - have).min(chunk.len());
             match s.read(&mut chunk[..need]) {
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Ok(0) | Err(_) => break,
                 Ok(n) => have += n,
             }
         }
     } else if s.set_nonblocking(true).is_ok() {
-        while matches!(s.read(&mut chunk), Ok(n) if n > 0) {}
+        loop {
+            match s.read(&mut chunk) {
+                Ok(n) if n > 0 => {}
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                _ => break,
+            }
+        }
         let _ = s.set_nonblocking(false);
     }
 }

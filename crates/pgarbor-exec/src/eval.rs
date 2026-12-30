@@ -75,7 +75,7 @@ pub fn eval(ex: &mut Executor, e: &BoundExpr, row: &[Datum]) -> Result<Datum> {
             .cloned()
             .ok_or_else(|| PgError::internal(format!("input reference {i} out of range"))),
         ExprKind::OuterRef(o) => ex.outer_value(o.levels_up, o.index),
-        ExprKind::Column(c) if c.attnum < 0 => Err(PgError::new(
+        ExprKind::Column(c) if c.attnum < 0 && ex.rt.in_copy_where => Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
             "cannot retrieve a system column in this context",
         )),
