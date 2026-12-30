@@ -2,6 +2,7 @@
 //! record the statistics in the catalog.
 mod column;
 mod extended;
+mod foreign;
 mod freeze;
 mod heap_count;
 pub(crate) mod sizes;
@@ -40,12 +41,12 @@ use crate::{error, eval, perm, relsize, ExecResult};
 
 /// One relation to process.
 pub struct VacuumWork {
-    relation: Oid,
+    pub(super) relation: Oid,
     /// The name the statement gave it. `None` for one found by another way (a partition, a child, every table of
     /// the database): nothing is said when that one is locked or gone by the time it is processed.
     named: Option<String>,
     /// Column names (empty = all).
-    columns: Vec<String>,
+    pub(super) columns: Vec<String>,
     /// Also collect the statistics of the whole inheritance tree.
     inherited: bool,
     /// VACUUM of this TOAST table, whose owner is `relation`.
@@ -81,11 +82,11 @@ pub fn finish_vacuum(cx: &mut ExecContext, v: &BoundVacuum) -> Result<()> {
     freeze::finish(cx, v)
 }
 
-fn info(cx: &mut ExecContext, message: String) {
+pub(super) fn info(cx: &mut ExecContext, message: String) {
     cx.notice(PgError::notice(message).with_severity(Severity::Info));
 }
 
-fn warning(cx: &mut ExecContext, sqlstate: SqlState, message: String) {
+pub(super) fn warning(cx: &mut ExecContext, sqlstate: SqlState, message: String) {
     cx.notice(PgError::new(sqlstate, message).with_severity(Severity::Warning));
 }
 
@@ -194,7 +195,7 @@ pub fn vacuum_work_list(cx: &mut ExecContext, v: &BoundVacuum) -> Result<Vec<Vac
     Ok(out)
 }
 
-fn check_columns(table: &str, rel: &Relation, columns: &[String]) -> Result<()> {
+pub(super) fn check_columns(table: &str, rel: &Relation, columns: &[String]) -> Result<()> {
     let mut seen = HashSet::new();
     for name in columns {
         if !rel.columns.iter().any(|c| !c.dropped && &c.name == name) {
@@ -214,17 +215,17 @@ fn check_columns(table: &str, rel: &Relation, columns: &[String]) -> Result<()> 
 }
 
 /// The sampled rows and physical totals of one heap or an inheritance tree.
-struct Rows {
-    rows: Vec<Vec<Datum>>,
-    total: usize,
-    pages: u32,
-    dead_rows: u64,
+pub(super) struct Rows {
+    pub(super) rows: Vec<Vec<Datum>>,
+    pub(super) total: usize,
+    pub(super) pages: u32,
+    pub(super) dead_rows: u64,
     /// Where they are, for one heap.
-    space: Option<HeapSpace>,
+    pub(super) space: Option<HeapSpace>,
 }
 
 /// Reservoir sampling keeps at most `want` rows, uniformly selected without replacement.
-struct Sampler {
+pub(super) struct Sampler {
     want: usize,
     total: usize,
     /// Tables sampled so far.
@@ -236,11 +237,11 @@ struct Sampler {
 
 impl Sampler {
     /// `seed` makes the choice repeatable: the same rows give the same statistics, and plans.
-    fn new(want: usize, seed: u64) -> Self {
+    pub(super) fn new(want: usize, seed: u64) -> Self {
         Self { want, total: 0, tables: 0, rows: Vec::new(), rng: StdRng::seed_from_u64(seed) }
     }
 
-    fn push(&mut self, slot: u64, row: Vec<Datum>, map: Option<&[Option<usize>]>) {
+    pub(super) fn push(&mut self, slot: u64, row: Vec<Datum>, map: Option<&[Option<usize>]>) {
         let position = self.total;
         self.total += 1;
         if self.want == 0 {
@@ -263,7 +264,7 @@ impl Sampler {
     }
 
     /// The sampled rows and the number of all rows.
-    fn finish(mut self) -> (Vec<Vec<Datum>>, usize) {
+    pub(super) fn finish(mut self) -> (Vec<Vec<Datum>>, usize) {
         // Correlation statistics need the sampled rows in physical order.
         self.rows.sort_unstable_by_key(|(position, _)| *position);
         (self.rows.into_iter().map(|(_, row)| row).collect(), self.total)
@@ -336,7 +337,7 @@ fn default_statistics_target(cx: &ExecContext) -> usize {
 }
 
 /// Which columns are analyzed, with their specifications.
-fn column_specs(cx: &ExecContext, td: &TableDesc, columns: &[String], inherited: bool) -> Result<Vec<ColumnSpec>> {
+pub(super) fn column_specs(cx: &ExecContext, td: &TableDesc, columns: &[String], inherited: bool) -> Result<Vec<ColumnSpec>> {
     let default_target = default_statistics_target(cx);
     let rel = cx.se.env.snapshot().relation(td.oid).ok_or_else(|| error::relation_vanished(td.oid))?;
     Ok(rel
@@ -375,7 +376,7 @@ fn effective_object_target(object: &StatisticExt, specs: &[ColumnSpec], default:
     }
 }
 
-fn sample_size(cx: &ExecContext, td: &TableDesc, specs: &[ColumnSpec], index_target: Option<usize>) -> usize {
+pub(super) fn sample_size(cx: &ExecContext, td: &TableDesc, specs: &[ColumnSpec], index_target: Option<usize>) -> usize {
     let default = default_statistics_target(cx);
     let snap = cx.se.env.snapshot();
     specs.iter().map(|s| s.target)
@@ -386,7 +387,7 @@ fn sample_size(cx: &ExecContext, td: &TableDesc, specs: &[ColumnSpec], index_tar
 }
 
 /// Statistics of the columns and of the extended statistics objects over `data`.
-fn analyze_rows(
+pub(super) fn analyze_rows(
     cx: &mut ExecContext,
     td: &TableDesc,
     specs: &[ColumnSpec],
@@ -753,10 +754,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         return Ok(());
     }
     if kind == RelKind::ForeignTable && !v.vacuum {
-        if pgarbor_catalog::ddl::foreign::table_handler(&snap, oid).is_some() {
-            return Err(PgError::unimplemented("FDW-1", "ANALYZE of a foreign table"));
-        }
-        return Err(pgarbor_catalog::ddl::foreign::no_access(&snap, oid));
+        return foreign::analyze_foreign(cx, v, work, &snap);
     }
     let table = snap.relation(oid).filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable));
     let Some(rel) = table else {

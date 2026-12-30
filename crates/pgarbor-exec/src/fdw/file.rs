@@ -112,6 +112,32 @@ pub(super) struct FileRows {
     open: Option<(Box<dyn CopyChannel>, CopyRows)>,
 }
 
+/// Whether a `file_fdw` foreign table uses the `program` option (PG `fileAnalyzeForeignTable` skips these).
+pub(crate) fn is_program(cx: &ExecContext, oid: Oid) -> bool {
+    cx.se
+        .env
+        .snapshot()
+        .relation(oid)
+        .and_then(|r| r.foreign.as_ref())
+        .is_some_and(|f| f.options.iter().any(|(n, _)| n == "program"))
+}
+
+/// Number of 8 KiB pages occupied by a `file_fdw` table's `filename`, or `0` on `program` or metadata error.
+pub(crate) fn file_pages(cx: &ExecContext, oid: Oid) -> u32 {
+    let snap = cx.se.env.snapshot();
+    let Some(path) = snap
+        .relation(oid)
+        .and_then(|r| r.foreign.as_ref())
+        .and_then(|f| f.options.iter().find_map(|(n, v)| (n == "filename").then_some(v.as_str())))
+    else {
+        return 0;
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return 0;
+    };
+    u32::try_from(meta.len().saturating_add(8191) / 8192).unwrap_or(u32::MAX)
+}
+
 /// PG `fileGetOptions` and what `fileBeginForeignScan` makes of them.
 pub(super) fn scan(cx: &ExecContext, table: Oid) -> Result<FileRows> {
     let snap = cx.se.env.snapshot();
