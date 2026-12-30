@@ -21,11 +21,13 @@
 //!    with `\n`, PG `do_text_output_oneline`); JSON: ONE row whose value is
 //!    `Datum::Json(lines.join("\n"))` with column type `json`; XML: one row, column type `xml`.
 //!    Tag `EXPLAIN`.
+use std::collections::{BTreeMap, BTreeSet};
+
 use pgarbor_common::time::Instant;
 
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_plan::explain_fmt::{render_analyze, ActualStats, ExplainSession, NodeActual, PlanningUsage, Serialization, TriggerReport};
-use pgarbor_plan::plan::{ColumnDesc, Plan};
+use pgarbor_plan::plan::{ColumnDesc, CteBodyPlan, NodeKind, Plan, PlanNode, PropValue};
 use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::ir::{BoundExplain, BoundStatement, ExplainFormat, ExplainOptions, ExplainSerialize};
@@ -348,136 +350,130 @@ fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
 
-/// Renumber `base_<n>` scan aliases when `part_prune::at_start` removes children from an `Append`
-/// (matching PG 18.7 running `ExplainPreScanNode` / `select_rtable_names_for_explain` after
-/// `ExecutorStart`, e.g. `partition_prune:3601,3621`).
-fn renumber_after_start_prune(before: &Plan, after: &mut Plan) {
-    use pgarbor_plan::plan::{NodeKind, PlanNode, PropValue};
-    use std::collections::{BTreeMap, BTreeSet};
+/// Scan aliases, `ModifyTable` anchors, and `alias.col` property references collected from a plan.
+#[derive(Default)]
+struct PruneAliases {
+    leaves: BTreeSet<String>,
+    modify_keep: BTreeSet<String>,
+    fixed_refs: BTreeSet<String>,
+    all_refs: BTreeSet<String>,
+}
 
-    fn total_removed(node: &PlanNode) -> usize {
-        let own = match &node.kind {
-            NodeKind::Append(a) => a.removed,
-            _ => 0,
-        };
-        own + node.children().into_iter().map(total_removed).sum::<usize>()
-    }
-    fn tree_removed(p: &Plan) -> usize {
-        total_removed(&p.root)
-            + p.subplans.iter().map(|s| total_removed(&s.plan)).sum::<usize>()
-            + p.ctes.iter().map(|c| match &c.body {
-                pgarbor_plan::plan::CteBodyPlan::Query(n) | pgarbor_plan::plan::CteBodyPlan::Modify(n) => total_removed(n),
-                pgarbor_plan::plan::CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
-                    total_removed(non_recursive) + total_removed(recursive)
-                }
-            }).sum::<usize>()
-    }
-    if tree_removed(after) <= tree_removed(before) {
-        return;
-    }
-
-    fn split_numbered_alias(alias: &str) -> Option<(&str, u32)> {
-        let (base, num_str) = alias.rsplit_once('_')?;
-        if base.is_empty() || num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        let n = num_str.parse::<u32>().ok()?;
-        (n >= 1).then_some((base, n))
-    }
-
-    fn collect_aliases(
-        node: &PlanNode,
-        leaves: &mut BTreeSet<String>,
-        modify_keep: &mut BTreeSet<String>,
-        fixed_prop_refs: &mut BTreeSet<String>,
-        all_prop_refs: &mut BTreeSet<String>,
-    ) {
-        match &node.kind {
-            NodeKind::SeqScan(s) => {
-                leaves.insert(s.table.alias.clone());
-            }
-            NodeKind::IndexScan(s) => {
-                leaves.insert(s.table.alias.clone());
-            }
-            NodeKind::BitmapHeapScan(s) => {
-                leaves.insert(s.table.alias.clone());
-            }
-            NodeKind::ForeignScan(s) => {
-                leaves.insert(s.table.alias.clone());
-            }
-            NodeKind::VirtualScan(s) => {
-                leaves.insert(s.table.alias.clone());
-            }
-            NodeKind::ModifyTable(m) => {
-                modify_keep.insert(m.target.table.alias.clone());
-                if !m.returning.is_empty()
-                    && let Some(first) = m.target.members.first()
-                {
-                    modify_keep.insert(first.table.alias.clone());
-                }
-            }
-            _ => {}
-        }
-        let is_merge_append = matches!(&node.kind, NodeKind::Append(a) if !a.merge.is_empty());
-        for prop in &node.props {
-            let texts: Vec<&str> = match &prop.value {
-                PropValue::Text(t) => vec![t.as_str()],
-                PropValue::List(items) => items.iter().map(String::as_str).collect(),
-                _ => Vec::new(),
-            };
-            let merge_sort_key = is_merge_append && prop.key == "Sort Key";
-            for text in texts {
-                let bytes = text.as_bytes();
-                for (dot, ch) in text.char_indices() {
-                    if ch != '.' || dot == 0 {
-                        continue;
-                    }
-                    let mut start = dot;
-                    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_' || bytes[start - 1] == b'$') {
-                        start -= 1;
-                    }
-                    if start < dot {
-                        let ident = &text[start..dot];
-                        all_prop_refs.insert(ident.to_string());
-                        if !merge_sort_key {
-                            fixed_prop_refs.insert(ident.to_string());
-                        }
-                    }
-                }
-            }
-        }
-        for child in node.children() {
-            collect_aliases(child, leaves, modify_keep, fixed_prop_refs, all_prop_refs);
-        }
-    }
-
-    let collect_plan = |p: &Plan| {
-        let (mut leaves, mut modify_keep, mut fixed_refs, mut all_refs) =
-            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
-        collect_aliases(&p.root, &mut leaves, &mut modify_keep, &mut fixed_refs, &mut all_refs);
-        for s in &p.subplans {
-            collect_aliases(&s.plan, &mut leaves, &mut modify_keep, &mut fixed_refs, &mut all_refs);
-        }
-        for c in &p.ctes {
-            match &c.body {
-                pgarbor_plan::plan::CteBodyPlan::Query(n) | pgarbor_plan::plan::CteBodyPlan::Modify(n) => {
-                    collect_aliases(n, &mut leaves, &mut modify_keep, &mut fixed_refs, &mut all_refs);
-                }
-                pgarbor_plan::plan::CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
-                    collect_aliases(non_recursive, &mut leaves, &mut modify_keep, &mut fixed_refs, &mut all_refs);
-                    collect_aliases(recursive, &mut leaves, &mut modify_keep, &mut fixed_refs, &mut all_refs);
-                }
-            }
-        }
-        (leaves, modify_keep, fixed_refs, all_refs)
+fn node_removed_appends(node: &PlanNode) -> usize {
+    let own = match &node.kind {
+        NodeKind::Append(a) => a.removed,
+        _ => 0,
     };
+    own + node.children().into_iter().map(node_removed_appends).sum::<usize>()
+}
 
-    let (before_leaves, _, _, _) = collect_plan(before);
-    let (after_leaves, modify_keep, fixed_refs, all_refs) = collect_plan(after);
+fn plan_removed_appends(p: &Plan) -> usize {
+    node_removed_appends(&p.root)
+        + p.subplans.iter().map(|s| node_removed_appends(&s.plan)).sum::<usize>()
+        + p.ctes.iter().map(|c| match &c.body {
+            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => node_removed_appends(n),
+            CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
+                node_removed_appends(non_recursive) + node_removed_appends(recursive)
+            }
+        }).sum::<usize>()
+}
+
+fn split_numbered_alias(alias: &str) -> Option<(&str, u32)> {
+    let (base, num_str) = alias.rsplit_once('_')?;
+    if base.is_empty() || num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = num_str.parse::<u32>().ok()?;
+    (n >= 1).then_some((base, n))
+}
+
+fn collect_node_aliases(node: &PlanNode, out: &mut PruneAliases) {
+    match &node.kind {
+        NodeKind::SeqScan(s) => {
+            out.leaves.insert(s.table.alias.clone());
+        }
+        NodeKind::IndexScan(s) => {
+            out.leaves.insert(s.table.alias.clone());
+        }
+        NodeKind::BitmapHeapScan(s) => {
+            out.leaves.insert(s.table.alias.clone());
+        }
+        NodeKind::ForeignScan(s) => {
+            out.leaves.insert(s.table.alias.clone());
+        }
+        NodeKind::VirtualScan(s) => {
+            out.leaves.insert(s.table.alias.clone());
+        }
+        NodeKind::ModifyTable(m) => {
+            out.modify_keep.insert(m.target.table.alias.clone());
+            if !m.returning.is_empty()
+                && let Some(first) = m.target.members.first()
+            {
+                out.modify_keep.insert(first.table.alias.clone());
+            }
+        }
+        _ => {}
+    }
+    let is_merge_append = matches!(&node.kind, NodeKind::Append(a) if !a.merge.is_empty());
+    for prop in &node.props {
+        let texts: Vec<&str> = match &prop.value {
+            PropValue::Text(t) => vec![t.as_str()],
+            PropValue::List(items) => items.iter().map(String::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let merge_sort_key = is_merge_append && prop.key == "Sort Key";
+        for text in texts {
+            let bytes = text.as_bytes();
+            for (dot, ch) in text.char_indices() {
+                if ch != '.' || dot == 0 {
+                    continue;
+                }
+                let mut start = dot;
+                while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_' || bytes[start - 1] == b'$') {
+                    start -= 1;
+                }
+                if start < dot {
+                    let ident = &text[start..dot];
+                    out.all_refs.insert(ident.to_string());
+                    if !merge_sort_key {
+                        out.fixed_refs.insert(ident.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for child in node.children() {
+        collect_node_aliases(child, out);
+    }
+}
+
+fn collect_plan_aliases(p: &Plan) -> PruneAliases {
+    let mut out = PruneAliases::default();
+    collect_node_aliases(&p.root, &mut out);
+    for s in &p.subplans {
+        collect_node_aliases(&s.plan, &mut out);
+    }
+    for c in &p.ctes {
+        match &c.body {
+            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => collect_node_aliases(n, &mut out),
+            CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
+                collect_node_aliases(non_recursive, &mut out);
+                collect_node_aliases(recursive, &mut out);
+            }
+        }
+    }
+    out
+}
+
+/// Build the simultaneous numeric shift map (`new_n = n - |{r < n}|`) for each pruned base family.
+fn compute_prune_renames(
+    before_leaves: &BTreeSet<String>,
+    after: &PruneAliases,
+) -> (BTreeMap<String, String>, BTreeSet<String>) {
     let mut removed_by_base: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     let mut removed_aliases: BTreeSet<String> = BTreeSet::new();
-    for alias in before_leaves.difference(&after_leaves) {
-        if modify_keep.contains(alias) || fixed_refs.contains(alias) {
+    for alias in before_leaves.difference(&after.leaves) {
+        if after.modify_keep.contains(alias) || after.fixed_refs.contains(alias) {
             continue;
         }
         if let Some((base, n)) = split_numbered_alias(alias) {
@@ -485,16 +481,14 @@ fn renumber_after_start_prune(before: &Plan, after: &mut Plan) {
             removed_aliases.insert(alias.clone());
         }
     }
-    if removed_by_base.is_empty() {
-        return;
-    }
-
-    // Build a simultaneous numeric shift map for each affected base family: `new_n = n - |{r < n}|`.
     let mut renames: BTreeMap<String, String> = BTreeMap::new();
+    if removed_by_base.is_empty() {
+        return (renames, BTreeSet::new());
+    }
     for (base, removed_nums) in &removed_by_base {
         let mut candidates: BTreeSet<u32> = BTreeSet::new();
-        for alias in after_leaves.iter().chain(all_refs.iter()) {
-            if removed_aliases.contains(alias) || modify_keep.contains(alias) {
+        for alias in after.leaves.iter().chain(after.all_refs.iter()) {
+            if removed_aliases.contains(alias) || after.modify_keep.contains(alias) {
                 continue;
             }
             if let Some((b, n)) = split_numbered_alias(alias)
@@ -507,111 +501,123 @@ fn renumber_after_start_prune(before: &Plan, after: &mut Plan) {
             let shift = removed_nums.iter().filter(|&&r| r < n).count() as u32;
             if shift > 0 {
                 let target = format!("{base}_{}", n - shift);
-                if !modify_keep.contains(&target) {
+                if !after.modify_keep.contains(&target) {
                     renames.insert(format!("{base}_{n}"), target);
                 }
             }
         }
     }
-    if renames.is_empty() && removed_aliases.is_empty() {
-        return;
-    }
+    (renames, removed_aliases)
+}
 
-    fn rewrite_single_pass(s: &str, renames: &BTreeMap<String, String>, strip_removed: &BTreeSet<String>) -> String {
-        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-        let bytes = s.as_bytes();
-        let mut out = String::with_capacity(s.len());
-        let mut i = 0;
-        while i < bytes.len() {
-            if is_ident(bytes[i]) && (i == 0 || !is_ident(bytes[i - 1])) {
-                let start = i;
-                while i < bytes.len() && is_ident(bytes[i]) {
+fn rewrite_single_pass(s: &str, renames: &BTreeMap<String, String>, strip_removed: &BTreeSet<String>) -> String {
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if is_ident(bytes[i]) && (i == 0 || !is_ident(bytes[i - 1])) {
+            let start = i;
+            while i < bytes.len() && is_ident(bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                let ident = &s[start..i];
+                if strip_removed.contains(ident) {
                     i += 1;
+                    continue;
                 }
-                if i < bytes.len() && bytes[i] == b'.' {
-                    let ident = &s[start..i];
-                    if strip_removed.contains(ident) {
-                        i += 1;
-                        continue;
-                    }
-                    if let Some(new_ident) = renames.get(ident) {
-                        out.push_str(new_ident);
-                        out.push('.');
-                        i += 1;
-                        continue;
-                    }
+                if let Some(new_ident) = renames.get(ident) {
+                    out.push_str(new_ident);
+                    out.push('.');
+                    i += 1;
+                    continue;
                 }
-                out.push_str(&s[start..i]);
-            } else if let Some(ch) = s[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
+            }
+            out.push_str(&s[start..i]);
+        } else if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn apply_prune_renames(node: &mut PlanNode, renames: &BTreeMap<String, String>, removed_aliases: &BTreeSet<String>) {
+    match &mut node.kind {
+        NodeKind::SeqScan(s) => {
+            if let Some(new_a) = renames.get(&s.table.alias) {
+                s.table.alias.clone_from(new_a);
             }
         }
-        out
+        NodeKind::IndexScan(s) => {
+            if let Some(new_a) = renames.get(&s.table.alias) {
+                s.table.alias.clone_from(new_a);
+            }
+        }
+        NodeKind::BitmapHeapScan(s) => {
+            if let Some(new_a) = renames.get(&s.table.alias) {
+                s.table.alias.clone_from(new_a);
+            }
+        }
+        NodeKind::ForeignScan(s) => {
+            if let Some(new_a) = renames.get(&s.table.alias) {
+                s.table.alias.clone_from(new_a);
+            }
+        }
+        NodeKind::VirtualScan(s) => {
+            if let Some(new_a) = renames.get(&s.table.alias) {
+                s.table.alias.clone_from(new_a);
+            }
+        }
+        _ => {}
     }
-
-    fn apply_renames(node: &mut PlanNode, renames: &BTreeMap<String, String>, removed_aliases: &BTreeSet<String>) {
-        match &mut node.kind {
-            NodeKind::SeqScan(s) => {
-                if let Some(new_a) = renames.get(&s.table.alias) {
-                    s.table.alias.clone_from(new_a);
-                }
-            }
-            NodeKind::IndexScan(s) => {
-                if let Some(new_a) = renames.get(&s.table.alias) {
-                    s.table.alias.clone_from(new_a);
-                }
-            }
-            NodeKind::BitmapHeapScan(s) => {
-                if let Some(new_a) = renames.get(&s.table.alias) {
-                    s.table.alias.clone_from(new_a);
-                }
-            }
-            NodeKind::ForeignScan(s) => {
-                if let Some(new_a) = renames.get(&s.table.alias) {
-                    s.table.alias.clone_from(new_a);
-                }
-            }
-            NodeKind::VirtualScan(s) => {
-                if let Some(new_a) = renames.get(&s.table.alias) {
-                    s.table.alias.clone_from(new_a);
+    let is_merge_append = matches!(&node.kind, NodeKind::Append(a) if !a.merge.is_empty());
+    let empty = BTreeSet::new();
+    for prop in &mut node.props {
+        let strip = if is_merge_append && prop.key == "Sort Key" { removed_aliases } else { &empty };
+        match &mut prop.value {
+            PropValue::Text(t) => *t = rewrite_single_pass(t, renames, strip),
+            PropValue::List(items) => {
+                for t in items {
+                    *t = rewrite_single_pass(t, renames, strip);
                 }
             }
             _ => {}
         }
-        let is_merge_append = matches!(&node.kind, NodeKind::Append(a) if !a.merge.is_empty());
-        let empty = BTreeSet::new();
-        for prop in &mut node.props {
-            let strip = if is_merge_append && prop.key == "Sort Key" { removed_aliases } else { &empty };
-            match &mut prop.value {
-                PropValue::Text(t) => *t = rewrite_single_pass(t, renames, strip),
-                PropValue::List(items) => {
-                    for t in items {
-                        *t = rewrite_single_pass(t, renames, strip);
-                    }
-                }
-                _ => {}
-            }
-        }
-        for child in node.children_mut() {
-            apply_renames(child, renames, removed_aliases);
-        }
     }
+    for child in node.children_mut() {
+        apply_prune_renames(child, renames, removed_aliases);
+    }
+}
 
-    apply_renames(&mut after.root, &renames, &removed_aliases);
+/// Renumber `base_<n>` scan aliases when `part_prune::at_start` removes children from an `Append`
+/// (matching PG 18.7 running `ExplainPreScanNode` / `select_rtable_names_for_explain` after
+/// `ExecutorStart`, e.g. `partition_prune:3601,3621`).
+fn renumber_after_start_prune(before: &Plan, after: &mut Plan) {
+    if plan_removed_appends(after) <= plan_removed_appends(before) {
+        return;
+    }
+    let before_aliases = collect_plan_aliases(before);
+    let after_aliases = collect_plan_aliases(after);
+    let (renames, removed_aliases) = compute_prune_renames(&before_aliases.leaves, &after_aliases);
+    if renames.is_empty() && removed_aliases.is_empty() {
+        return;
+    }
+    apply_prune_renames(&mut after.root, &renames, &removed_aliases);
     for s in &mut after.subplans {
-        apply_renames(&mut s.plan, &renames, &removed_aliases);
+        apply_prune_renames(&mut s.plan, &renames, &removed_aliases);
     }
     for c in &mut after.ctes {
         match &mut c.body {
-            pgarbor_plan::plan::CteBodyPlan::Query(n) | pgarbor_plan::plan::CteBodyPlan::Modify(n) => {
-                apply_renames(n, &renames, &removed_aliases);
+            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => {
+                apply_prune_renames(n, &renames, &removed_aliases);
             }
-            pgarbor_plan::plan::CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
-                apply_renames(non_recursive, &renames, &removed_aliases);
-                apply_renames(recursive, &renames, &removed_aliases);
+            CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
+                apply_prune_renames(non_recursive, &renames, &removed_aliases);
+                apply_prune_renames(recursive, &renames, &removed_aliases);
             }
         }
     }
