@@ -376,13 +376,22 @@ fn comment_address(b: &mut Binder, o: &ObjectRef) -> Result<ObjectAddress> {
     }
 }
 
+fn is_non_extension_member(o: &ObjectRef) -> bool {
+    matches!(o, ObjectRef::Extension(_) | ObjectRef::Publication(_) | ObjectRef::Subscription(_) | ObjectRef::Statistics(_))
+        || matches!(o, ObjectRef::Relation { keyword, .. } if keyword == "INDEX")
+        || matches!(o, ObjectRef::Named { keyword, .. } if matches!(keyword.as_str(), "DATABASE" | "ROLE" | "TABLESPACE"))
+}
+
 fn alter_extension_member_ref(b: &mut Binder, o: &ObjectRef) -> Result<ExtObjRef> {
     if let Some(r) = ext_obj_ref(b, o)? {
         return Ok(r);
     }
+    if matches!(o, ObjectRef::Named { keyword, .. } if matches!(keyword.as_str(), "ACCESS METHOD" | "TEXT SEARCH DICTIONARY" | "TEXT SEARCH CONFIGURATION" | "TEXT SEARCH PARSER" | "TEXT SEARCH TEMPLATE" | "LANGUAGE" | "FOREIGN DATA WRAPPER" | "SERVER")) {
+        return Ok(ExtObjRef::Address(comment_address(b, o)?));
+    }
     match extension_member_object(b, o)? {
         Some(addr) => Ok(ExtObjRef::Address(addr)),
-        None => Err(PgError::unimplemented("SQL-EXT-01", "ALTER EXTENSION ADD/DROP of this object kind")),
+        None => Err(PgError::internal("alter_extension_member_ref: unexpected object kind")),
     }
 }
 
@@ -401,6 +410,7 @@ fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
         ObjectRef::Collation(n) => ExtObjRef::Collation(qname(b, n)?),
         ObjectRef::Extension(n) => ExtObjRef::Extension(b.ident(n)),
         ObjectRef::Statistics(n) => ExtObjRef::Statistic(qname(b, n)?),
+        ObjectRef::Transform { for_type, language } => ExtObjRef::Transform { for_type: tn(b, for_type)?, language: b.ident(language) },
         _ => return Ok(None),
     }))
 }
@@ -952,9 +962,9 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             Ok(ext(ExtDdl::AlterExtensionSchema { name: b.ident(name), schema: b.ident(schema) }))
         }
         ExtStmt::AlterExtensionMember { name, add, object } => {
-            // The member is looked up only after the extension and its ownership are checked, so a
-            // failed lookup travels to the catalog, which reports it at that point. PG resolves the member
-            // with `get_object_address`, which has no parse state: its errors carry no position.
+            if is_non_extension_member(object) {
+                return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, "cannot add an object of this type to an extension"));
+            }
             let object = alter_extension_member_ref(b, object).unwrap_or_else(|e| ExtObjRef::Unresolved(Box::new(unpositioned(e))));
             Ok(ext(ExtDdl::AlterExtensionMember { name: b.ident(name), add: *add, object }))
         }
@@ -1041,25 +1051,12 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                         (Some(_), Err(e)) => ExtObjRef::Unresolved(Box::new(e)),
                     }
                 }
-                // PG `SecLabelSupportsObjectType` (`seclabel.c:37-82,157`): these object types do not
-                // accept security labels. Checked after provider lookup via `ExtObjRef::Unresolved`.
-                o if matches!(
-                    o,
-                    ObjectRef::Collation(_)
-                        | ObjectRef::Conversion(_)
-                        | ObjectRef::Extension(_)
-                ) || matches!(o, ObjectRef::Relation { keyword, .. } if keyword == "INDEX")
+                // PG `SecLabelSupportsObjectType` (`seclabel.c:37-82,157`): reject unsupported kinds after provider lookup.
+                o if matches!(o, ObjectRef::Collation(_) | ObjectRef::Conversion(_) | ObjectRef::Extension(_))
+                    || matches!(o, ObjectRef::Relation { keyword, .. } if keyword == "INDEX")
                     || matches!(o, ObjectRef::Named { keyword, .. } if keyword == "FOREIGN DATA WRAPPER")
-                    || matches!(
-                        o,
-                        ObjectRef::Other { keyword }
-                            if matches!(keyword.as_str(), "TEXT SEARCH" | "STATISTICS" | "ACCESS METHOD" | "SERVER")
-                    ) =>
-                {
-                    ExtObjRef::Unresolved(Box::new(PgError::new(
-                        SqlState::WRONG_OBJECT_TYPE,
-                        "security labels are not supported for this type of object",
-                    )))
+                    || matches!(o, ObjectRef::Other { keyword } if matches!(keyword.as_str(), "TEXT SEARCH" | "STATISTICS" | "ACCESS METHOD" | "SERVER")) => {
+                    ExtObjRef::Unresolved(Box::new(PgError::new(SqlState::WRONG_OBJECT_TYPE, "security labels are not supported for this type of object")))
                 }
                 ObjectRef::LargeObject(oid) => super::ddl_alter_other::parse_oid(oid).map_or_else(|e| ExtObjRef::Unresolved(Box::new(e)), ExtObjRef::LargeObject),
                 _ => return Err(PgError::internal("SECURITY LABEL: unexpected object kind")),
@@ -1071,10 +1068,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             }))
         }
         ExtStmt::Comment { object, text } => {
-            let text = match text {
-                Some(s) if !s.is_empty() => Some(s.clone()),
-                _ => None,
-            };
+            let text = text.as_deref().filter(|s| !s.is_empty()).map(str::to_owned);
             let resolved = match object {
                 ObjectRef::Relation { keyword, name } if keyword == "FOREIGN TABLE" => {
                     return super::ddl_drop::comment_foreign_table(b, name, text);
@@ -1088,13 +1082,13 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                     }
                     Some(ExtObjRef::Address(addr))
                 }
-                // PostgreSQL reports no cursor position for the objects COMMENT ON looks up.
-                _ => ext_obj_ref(b, object).map_err(super::ddl_drop::drop_comment_position)?,
+                _ => ext_obj_ref(b, object).and_then(|o| match o {
+                    Some(o) => Ok(Some(o)),
+                    None => Ok(extension_member_object(b, object)?.map(ExtObjRef::Address)),
+                }).map_err(super::ddl_drop::drop_comment_position)?,
             };
-            match resolved {
-                Some(o) => Ok(ext(ExtDdl::Comment { object: o, text })),
-                None => Err(PgError::unimplemented("SQL-EXT-02", "COMMENT ON this object kind")),
-            }
+            let Some(o) = resolved else { return Err(PgError::internal("COMMENT ON: unexpected object kind")); };
+            Ok(ext(ExtDdl::Comment { object: o, text }))
         }
     }
 }
@@ -1103,6 +1097,10 @@ fn unpositioned(mut e: PgError) -> PgError {
     e.position = None;
     e
 }
+
+#[cfg(test)]
+#[path = "ddl_ext_wave69_tests.rs"]
+mod wave69_tests;
 
 #[cfg(test)]
 mod tests {
