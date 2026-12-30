@@ -135,12 +135,6 @@ fn yes_no(b: bool) -> Datum {
     d::text(if b { "YES" } else { "NO" })
 }
 
-/// Parse a builtin text cell holding an OID (malformed builtin data is a bug, reported as XX000).
-fn text_oid(v: Option<&str>) -> Result<Oid> {
-    v.and_then(|s| s.parse::<Oid>().ok())
-        .ok_or_else(|| PgError::internal("malformed builtin pg_auth_members row"))
-}
-
 /// Effective table ACL of a relation. User relations use their stored ACL or the default. System
 /// relations have no stored ACL in the compiled-in tables, so they are modelled as readable by
 /// PUBLIC (SELECT) and owned by the bootstrap superuser: an approximation of PG's per-relation

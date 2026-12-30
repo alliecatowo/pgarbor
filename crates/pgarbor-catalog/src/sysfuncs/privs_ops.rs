@@ -2,7 +2,6 @@
 use super::*;
 use crate::model::AclItem;
 use pgarbor_types::context::RegKind;
-use std::collections::BTreeSet;
 
 // ------------------------------------------------------------------------------------------------
 // Object privilege functions
@@ -298,31 +297,9 @@ pub(super) fn has_parameter(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datu
 /// PG `is_admin_of_role`: superusers; otherwise some role that `member` belongs to (any membership
 /// edge, transitively, including `member`) holds the membership of `role` WITH ADMIN OPTION. A role
 /// has no admin option on itself.
-fn is_admin_of(snap: &CatalogSnapshot, graph: &RoleGraph, member: Oid, role: Oid) -> bool {
-    if graph.is_superuser(member) {
-        return true;
-    }
-    if member == role {
-        return false;
-    }
-    let memberships = &snap.data().memberships;
-    let mut seen: BTreeSet<Oid> = BTreeSet::new();
-    seen.insert(member);
-    let mut stack = vec![member];
-    while let Some(cur) = stack.pop() {
-        for m in memberships.values() {
-            if m.member == cur && seen.insert(m.role) {
-                stack.push(m.role);
-            }
-        }
-    }
-    memberships.values().any(|m| m.role == role && m.admin_option && seen.contains(&m.member))
-}
-
-/// PG `pg_role_aclcheck`: any requested bit suffices.
 fn role_check(snap: &CatalogSnapshot, graph: &RoleGraph, member: Oid, role: Oid, mask: PrivMask) -> Result<bool> {
     let superuser = graph.is_superuser(member);
-    if mask.grant != 0 && is_admin_of(snap, graph, member, role) {
+    if mask.grant != 0 && (superuser || crate::ddl::role::is_admin_of_role(snap.data(), member, role)) {
         return Ok(true);
     }
     if (mask.plain & acl_mode::CREATE) != 0 && (member == role || superuser || graph.is_member_of_role(member, role)?) {

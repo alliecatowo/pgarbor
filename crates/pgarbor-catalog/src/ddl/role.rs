@@ -190,9 +190,10 @@ fn builtin_memberships() -> Vec<RoleMembership> {
     out
 }
 
-/// All effective memberships: builtin first, then persisted in OID order.
-fn memberships(d: &CatalogData) -> Vec<RoleMembership> {
-    let mut v = builtin_memberships();
+/// All effective memberships: builtin rows overlaid by persisted rows of the same OID, in OID order.
+pub(crate) fn memberships(d: &CatalogData) -> Vec<RoleMembership> {
+    let mut v: Vec<RoleMembership> =
+        builtin_memberships().into_iter().filter(|b| !d.memberships.contains_key(&b.oid)).collect();
     v.extend(d.memberships.values().cloned());
     v
 }
@@ -480,6 +481,7 @@ fn add_role_mems(
             .memberships
             .values()
             .find(|e| e.role == roleid && e.member == m && e.grantor == grantor)
+            .or_else(|| builtin.iter().find(|e| e.role == roleid && e.member == m && e.grantor == grantor))
             .cloned();
         if let Some(mut e) = existing {
             let mut changed = false;
@@ -504,17 +506,6 @@ fn add_role_mems(
                 continue;
             }
             txn.put(CatalogObject::RoleMembership(e))?;
-            continue;
-        }
-        if let Some(b) = builtin.iter().find(|e| e.role == roleid && e.member == m && e.grantor == grantor) {
-            let differs = opts.admin.is_some_and(|a| a != b.admin_option)
-                || opts.inherit.is_some_and(|i| i != b.inherit_option)
-                || opts.set.is_some_and(|s| s != b.set_option);
-            if differs {
-                return Err(PgError::unimplemented("CAT-10", "changing options of a builtin role membership"));
-            }
-            let n = already_granted_notice(&txn.data, m, &rolename, grantor);
-            txn.notice(n);
             continue;
         }
         let member_inherit =
@@ -1175,9 +1166,11 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
-        // Builtin memberships are not persisted and cannot be changed.
+        // Builtin memberships cannot be deleted (deleting a materialized override would resurrect
+        // the default row); option revokes upsert the row by OID instead.
+        let builtin = builtin_memberships();
         for (i, a) in actions.iter().enumerate() {
-            if *a != RevokeAction::Noop && !self.data.memberships.contains_key(&mem[i].oid) {
+            if *a == RevokeAction::DeleteGrant && builtin.iter().any(|b| b.oid == mem[i].oid) {
                 return Err(PgError::unimplemented("CAT-10", "revoking a builtin role membership"));
             }
         }
@@ -1413,3 +1406,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "role_builtin_tests.rs"]
+mod builtin_membership_tests;

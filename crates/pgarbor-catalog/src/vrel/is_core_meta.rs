@@ -79,14 +79,8 @@ impl<'a> Session<'a> {
     /// `pg_database_owner` membership of the database owner (PG UNION in `applicable_roles`).
     fn membership_edges(&self) -> Result<BTreeSet<(Oid, Oid, bool)>> {
         let mut edges = BTreeSet::new();
-        for m in self.snap.data().memberships.values() {
+        for m in crate::ddl::role::memberships(self.snap.data()) {
             edges.insert((m.member, m.role, m.admin_option));
-        }
-        for row in builtin::AUTH_MEMBERS.rows.iter() {
-            let col = |i: usize| row.get(i).copied().flatten();
-            let roleid = text_oid(col(1))?;
-            let member = text_oid(col(2))?;
-            edges.insert((member, roleid, col(4) == Some("t")));
         }
         edges.insert((self.db_owner, PG_DATABASE_OWNER, false));
         Ok(edges)

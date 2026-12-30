@@ -153,7 +153,8 @@ fn membership_rows(ctx: &ScanContext) -> Result<Vec<Row>> {
     let schema = schema_of(relid::PG_AUTH_MEMBERS)?;
     let snap = ctx.env.snapshot();
     let ioctx = ctx.io_ctx();
-    let mut rows: Vec<Row> = Vec::with_capacity(builtin::AUTH_MEMBERS.rows.len() + snap.data().memberships.len());
+    let persisted = &snap.data().memberships;
+    let mut rows: Vec<Row> = Vec::with_capacity(builtin::AUTH_MEMBERS.rows.len() + persisted.len());
     for cells in builtin::AUTH_MEMBERS.rows {
         if cells.len() != schema.columns.len() {
             return Err(PgError::internal(format!(
@@ -161,6 +162,9 @@ fn membership_rows(ctx: &ScanContext) -> Result<Vec<Row>> {
                 cells.len(),
                 schema.columns.len()
             )));
+        }
+        if cells.first().copied().flatten().and_then(|s| s.parse::<Oid>().ok()).is_some_and(|oid| persisted.contains_key(&oid)) {
+            continue;
         }
         let mut row: Row = Vec::with_capacity(cells.len());
         for (col, cell) in schema.columns.iter().zip(cells.iter()) {
@@ -171,7 +175,7 @@ fn membership_rows(ctx: &ScanContext) -> Result<Vec<Row>> {
         }
         rows.push(row);
     }
-    for m in snap.data().memberships.values() {
+    for m in persisted.values() {
         let mut b = RowBuilder::new(schema);
         b.set("oid", d::oid(m.oid))
             .set("roleid", d::oid(m.role))
@@ -418,7 +422,13 @@ mod tests {
     fn pg_auth_members_includes_builtin_grants() {
         let (_kv, env) = testing::bootstrapped().unwrap();
         let rows = scan_rel(&env, relid::PG_AUTH_MEMBERS, &ScanRequest::all());
-        assert_eq!(rows.len(), builtin::AUTH_MEMBERS.rows.len() + env.snapshot().data().memberships.len());
+        let mut oids: std::collections::BTreeSet<Oid> = builtin::AUTH_MEMBERS
+            .rows
+            .iter()
+            .filter_map(|r| r.first().copied().flatten().and_then(|s| s.parse::<Oid>().ok()))
+            .collect();
+        oids.extend(env.snapshot().data().memberships.keys().copied());
+        assert_eq!(rows.len(), oids.len());
         assert!(matches!(rows[0][0], Datum::Oid(10308)));
         assert!(matches!(rows[0][1], Datum::Oid(3374)));
         assert!(matches!(rows[0][2], Datum::Oid(3373)));

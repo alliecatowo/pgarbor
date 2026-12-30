@@ -788,6 +788,22 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// Load a stored extension or materialize a built-in one (`pg_extension` keeps the built-in row).
+    fn load_or_materialize_extension(&mut self, oid: Oid) -> Result<Extension> {
+        if let Some(e) = self.snapshot()?.user_extension(oid) {
+            return Ok(e.clone());
+        }
+        let b = crate::builtin::EXTENSIONS
+            .iter()
+            .find(|e| e.oid == oid)
+            .ok_or_else(|| crate::errors::cache_lookup_failed("extension", oid))?;
+        Ok(Extension {
+            oid, name: b.name.to_string(), owner: b.owner, namespace: b.namespace,
+            relocatable: b.relocatable, version: b.version.to_string(),
+            members: Vec::new(), auto_dependents: Vec::new(), requires: Vec::new(),
+        })
+    }
+
     /// ALTER ... [NO] DEPENDS ON EXTENSION: dropping the extension then drops the object.
     pub fn alter_depends_on_extension(&mut self, object: &ExtObjRef, no: bool, name: &str) -> Result<()> {
         let env = self.env()?;
@@ -807,28 +823,7 @@ impl<'a> CatalogTxn<'a> {
         let Some(oid) = env.extension_oid(name) else {
             return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist")));
         };
-        let mut extension = match self.snapshot()?.user_extension(oid) {
-            Some(e) => e.clone(),
-            // A built-in extension gets a stored record to hold its dependents; `pg_extension` keeps
-            // showing the built-in row.
-            None => {
-                let builtin = crate::builtin::EXTENSIONS
-                    .iter()
-                    .find(|e| e.oid == oid)
-                    .ok_or_else(|| crate::errors::cache_lookup_failed("extension", oid))?;
-                Extension {
-                    oid,
-                    name: builtin.name.to_string(),
-                    owner: builtin.owner,
-                    namespace: builtin.namespace,
-                    relocatable: builtin.relocatable,
-                    version: builtin.version.to_string(),
-                    members: Vec::new(),
-                    auto_dependents: Vec::new(),
-                    requires: Vec::new(),
-                }
-            }
-        };
+        let mut extension = self.load_or_materialize_extension(oid)?;
         extension.auto_dependents.retain(|m| *m != target);
         if !no {
             extension.auto_dependents.push(target);
@@ -866,7 +861,6 @@ impl<'a> CatalogTxn<'a> {
 
     /// ALTER EXTENSION name ADD|DROP object (PG `ExecAlterExtensionContentsStmt`): the caller must own
     /// the extension; membership is the extension's `members` list (the `pg_depend` deptype `e` rows).
-    /// Only user extensions keep a member list, so a built-in extension has no member changes here.
     pub fn alter_extension_member(&mut self, name: &str, add: bool, object: &ExtObjRef) -> Result<()> {
         let env = self.env()?;
         let Some(oid) = env.extension_oid(name) else {
@@ -880,9 +874,7 @@ impl<'a> CatalogTxn<'a> {
             Some(a) => a,
             None => return Err(PgError::internal("ALTER EXTENSION member target not resolved")),
         };
-        let Some(mut ext) = env.snapshot().user_extension(oid).cloned() else {
-            return Err(PgError::unimplemented("CAT-EXT-08", "ALTER EXTENSION ADD/DROP on a built-in extension"));
-        };
+        let mut ext = self.load_or_materialize_extension(oid)?;
         match addr.class {
             ObjClass::Cast => {
                 let cast = env.cast_info(addr.oid).ok_or_else(|| errors::cache_lookup_failed("cast", addr.oid))?;
@@ -1174,3 +1166,7 @@ mod ownership_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "ext_misc_tests.rs"]
+mod builtin_ext_tests;
