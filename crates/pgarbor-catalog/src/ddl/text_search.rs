@@ -289,19 +289,11 @@ impl CatalogEnv {
         let dict = self.ts_dict_by_oid(oid).ok_or_else(|| {
             PgError::new(SqlState::INTERNAL_ERROR, format!("cache lookup failed for text search dictionary {oid}"))
         })?;
-        let options = match &dict.options {
-            Some(text) => tslex::deserialize_options(text)?,
-            None => Vec::new(),
-        };
-        self.build_ts_dictionary(dict.template, &options)
+        let mut visited = Vec::new();
+        self.build_ts_dictionary_rec(&dict, &mut visited)
     }
 
-    /// Run a template's init function. Initialized dictionaries depend only on their options
-    /// (and the embedded files), so they are shared; a thesaurus also depends on what its
-    /// subdictionary's name resolves to and is built each time.
-    fn build_ts_dictionary(&self, template: Oid, options: &[DictOption]) -> Result<Arc<Dictionary>> {
-        static CACHE: Mutex<Option<HashMap<String, Arc<Dictionary>>>> = Mutex::new(None);
-        const MAX_CACHED: usize = 256;
+    fn ts_template_for_options(&self, template: Oid, options: &[DictOption]) -> Result<Template> {
         let kind = self.ts_template_kind(template)?;
         if !options.is_empty()
             && let Some(row) = self.ts_template_by_oid(template).filter(|t| t.init == 0) {
@@ -310,23 +302,48 @@ impl CatalogEnv {
                     format!("text search template \"{}\" does not accept options", row.name),
                 ));
             }
-        let key = format!("{kind:?} {options:?}");
-        let ctype = TypeEnv::database_text(self).ctype;
-        if let Some(found) = CACHE.lock().ok().and_then(|cache| cache.as_ref()?.get(&key).cloned()) {
-            return Ok(found);
+        Ok(kind)
+    }
+
+    /// Run a template's init function. Initialized dictionaries depend only on their options
+    /// (and the embedded files), so they are shared; a thesaurus also depends on what its
+    /// subdictionary's name resolves to and is built each time.
+    fn build_ts_dictionary(&self, template: Oid, options: &[DictOption]) -> Result<Arc<Dictionary>> {
+        let mut visited = Vec::new();
+        self.build_ts_dictionary_cached(template, options, &mut visited)
+    }
+
+    /// Recursively build a `pg_ts_dict` row while guarding against thesaurus cycles and
+    /// excessive nesting depth (`54001 stack depth limit exceeded`).
+    fn build_ts_dictionary_rec(&self, dict: &TsDict, visited: &mut Vec<Oid>) -> Result<Arc<Dictionary>> {
+        if visited.contains(&dict.oid) || visited.len() >= 64 {
+            return Err(PgError::new(SqlState(*b"54001"), "stack depth limit exceeded"));
         }
-        let built = Arc::new(Dictionary::build(ctype, kind, options, &|name| {
-            let dict = self.resolve_ts_dict(&self.qualified_name(name)?)?;
-            let kind = self.ts_template_kind(dict.template)?;
-            if kind == Template::Thesaurus {
-                return Err(PgError::unimplemented("CAT-EXT-TS", "a thesaurus as subdictionary of a thesaurus"));
+        let options = match &dict.options {
+            Some(text) => tslex::deserialize_options(text)?,
+            None => Vec::new(),
+        };
+        visited.push(dict.oid);
+        let res = self.build_ts_dictionary_cached(dict.template, &options, visited);
+        visited.pop();
+        res
+    }
+
+    fn build_ts_dictionary_cached(
+        &self,
+        template: Oid,
+        options: &[DictOption],
+        visited: &mut Vec<Oid>,
+    ) -> Result<Arc<Dictionary>> {
+        static CACHE: Mutex<Option<HashMap<String, Arc<Dictionary>>>> = Mutex::new(None);
+        const MAX_CACHED: usize = 256;
+        let kind = self.ts_template_for_options(template, options)?;
+        let key = format!("{kind:?} {options:?}");
+        if kind != Template::Thesaurus
+            && let Some(found) = CACHE.lock().ok().and_then(|cache| cache.as_ref()?.get(&key).cloned()) {
+                return Ok(found);
             }
-            let options = match &dict.options {
-                Some(text) => tslex::deserialize_options(text)?,
-                None => Vec::new(),
-            };
-            Dictionary::build(ctype, kind, &options, &|_| Err(PgError::internal("unexpected subdictionary")))
-        })?);
+        let built = Arc::new(self.build_ts_dictionary_raw(kind, options, visited)?);
         if kind != Template::Thesaurus
             && let Ok(mut cache) = CACHE.lock() {
                 let cache = cache.get_or_insert_with(HashMap::new);
@@ -335,6 +352,32 @@ impl CatalogEnv {
                 }
             }
         Ok(built)
+    }
+
+    fn build_ts_dictionary_raw(
+        &self,
+        kind: Template,
+        options: &[DictOption],
+        visited: &mut Vec<Oid>,
+    ) -> Result<Dictionary> {
+        let ctype = TypeEnv::database_text(self).ctype;
+        let visited = std::cell::RefCell::new(visited);
+        Dictionary::build(ctype, kind, options, &|name| {
+            let dict = self.resolve_ts_dict(&self.qualified_name(name)?)?;
+            let mut visited = visited.borrow_mut();
+            if visited.contains(&dict.oid) || visited.len() >= 64 {
+                return Err(PgError::new(SqlState(*b"54001"), "stack depth limit exceeded"));
+            }
+            let options = match &dict.options {
+                Some(text) => tslex::deserialize_options(text)?,
+                None => Vec::new(),
+            };
+            let kind = self.ts_template_for_options(dict.template, &options)?;
+            visited.push(dict.oid);
+            let res = self.build_ts_dictionary_raw(kind, &options, &mut visited);
+            visited.pop();
+            res
+        })
     }
 
     /// The lexeme pipeline of a configuration.
