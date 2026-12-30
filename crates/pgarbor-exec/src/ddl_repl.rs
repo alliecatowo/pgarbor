@@ -120,31 +120,36 @@ pub fn allowed_output_plugins(guc: &dyn GucAccess) -> Vec<String> {
     }
 }
 
+/// Arguments for [`create_logical_replication_slot`].
+pub struct CreateLogicalSlotArgs<'a> {
+    pub slots: &'a LogicalSlotManager,
+    pub change_log: &'a LogicalChangeLog,
+    pub engine: &'a Arc<Engine>,
+    pub session: &'a SessionHandle,
+    pub name: &'a str,
+    pub plugin: &'a str,
+    pub temporary: bool,
+    pub two_phase: bool,
+    pub timeout: Option<Duration>,
+}
+
 /// Execute SQL `pg_create_logical_replication_slot(name, plugin, temporary, two_phase)`.
 pub fn create_logical_replication_slot(
     cx: &ExecContext,
-    slots: &LogicalSlotManager,
-    change_log: &LogicalChangeLog,
-    engine: &Arc<Engine>,
-    session: &SessionHandle,
-    name: &str,
-    plugin: &str,
-    temporary: bool,
-    two_phase: bool,
-    timeout: Option<Duration>,
+    args: CreateLogicalSlotArgs<'_>,
 ) -> Result<CreateSlotResult> {
     let wal_level = current_wal_level(cx.se.guc)?;
     let opts = CreateSlotOptions {
-        name: name.to_owned(),
-        plugin: plugin.to_owned(),
-        temporary,
-        two_phase,
+        name: args.name.to_owned(),
+        plugin: args.plugin.to_owned(),
+        temporary: args.temporary,
+        two_phase: args.two_phase,
         failover: false,
         export_snapshot: false,
         wal_level,
         allowed_plugins: allowed_output_plugins(cx.se.guc),
     };
-    slots.create_slot(engine, session, &opts, change_log, timeout)
+    args.slots.create_slot(args.engine, args.session, &opts, args.change_log, args.timeout)
 }
 
 /// Reject SQL `pg_create_physical_replication_slot(...)` with `0A000`.

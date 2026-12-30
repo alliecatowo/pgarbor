@@ -222,20 +222,26 @@ thread_local! {
         std::cell::RefCell::new(HnswSearchScratch::default());
 }
 
+/// Query parameters for [`search_cached_flat_f32`].
+#[derive(Clone, Copy)]
+pub(super) struct CachedFlatQuery<'a> {
+    pub(super) q: &'a [f32],
+    pub(super) query_is_zero: bool,
+    pub(super) ef: usize,
+}
+
 /// Hoisted monomorphized flat `f32` search over a cached CSR HNSW graph: validates query
 /// dimension and zero-vector flag once outside the neighbor loop, tracks `worst_key`/`res_len`
 /// without redundant heap peeks, and reuses `out_keys` to return a single output `Vec<u64>`.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn search_cached_flat_f32<const M: u8>(
     graph: &CachedHnswGraph,
-    q: &[f32],
-    query_is_zero: bool,
-    ef: usize,
+    query: CachedFlatQuery<'_>,
     vis: &mut [u64],
     cands_f32: &mut BinaryHeap<MinDistF32>,
     results_f32: &mut BinaryHeap<MaxDistF32>,
     out_keys: &mut Vec<(u32, u64)>,
 ) -> Vec<u64> {
+    let CachedFlatQuery { q, query_is_zero, ef } = query;
     let dim = graph.flat_dim;
     let dim_ok = q.len() == dim;
     let has_zero_mask = M == METRIC_COSINE;

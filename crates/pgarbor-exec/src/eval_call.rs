@@ -368,8 +368,8 @@ pub(crate) fn call_support_proc(
     }
     let f = ex.cx.se.env.snapshot().function(proc).cloned();
     let f = f.ok_or_else(|| PgError::internal(format!("cache lookup failed for function {proc}")))?;
-    crate::plfunc::call_checked_function(&mut *ex.cx, f, args.to_vec(), arg_types.to_vec(), result_type, false, false, collation)
-        .map(|o| o.into_scalar())
+    let shape = crate::plfunc::CallShape { result_type, collation, want_set: false, const_args: false };
+    crate::plfunc::call_checked_function(&mut *ex.cx, f, args.to_vec(), arg_types.to_vec(), shape).map(|o| o.into_scalar())
 }
 
 /// An argument PG would have folded to a constant at plan time: a literal, possibly cast, or an
@@ -388,8 +388,8 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
     if f.func >= FIRST_USER_OID {
         let (args, arg_types) = eval_args(ex, &f.args, row)?;
         let const_args = f.args.iter().all(is_constant_arg);
-        return crate::plfunc::call_user_function_shaped(&mut *ex.cx, f.func, args, arg_types, result_type, false, const_args, f.input_collation)
-            .map(|o| o.into_scalar());
+        let shape = crate::plfunc::CallShape { result_type, collation: f.input_collation, want_set: false, const_args };
+        return crate::plfunc::call_user_function_shaped(&mut *ex.cx, f.func, args, arg_types, shape).map(|o| o.into_scalar());
     }
     if f.func == crate::partition::SATISFIES_HASH_PARTITION {
         let (args, arg_types) = eval_args(ex, &f.args, row)?;

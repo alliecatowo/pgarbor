@@ -33,7 +33,8 @@ fn call_user_support(
         .cloned()
         .ok_or_else(|| PgError::internal(format!("cache lookup failed for function {proc}")))?;
     let (arg_vals, arg_types): (Vec<Datum>, Vec<TypeId>) = args.into_iter().unzip();
-    call_checked_function(cx, f, arg_vals, arg_types, result, false, false, collation).map(|o| o.into_scalar())
+    let shape = crate::plfunc::CallShape { result_type: result, collation, want_set: false, const_args: false };
+    call_checked_function(cx, f, arg_vals, arg_types, shape).map(|o| o.into_scalar())
 }
 
 /// Steps run before the operators exist.

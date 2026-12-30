@@ -225,22 +225,34 @@ pub(super) fn hnsw_search_layer_greedy_idx(
     (cur_id, cur_dist)
 }
 
+/// Entry point for in-memory `f64` layer search.
+#[derive(Clone, Copy)]
+pub(super) struct LayerEntryIdx {
+    pub(super) query_idx: usize,
+    pub(super) entry_id: usize,
+    pub(super) entry_dist: f64,
+}
+
+/// Reusable scratch buffers for [`hnsw_search_layer_idx`].
+pub(super) struct BeamScratchIdx<'a> {
+    pub(super) visited: &'a mut [u32],
+    pub(super) visit_gen: &'a mut u32,
+    pub(super) candidates: &'a mut BinaryHeap<MinDistIdx>,
+    pub(super) results: &'a mut BinaryHeap<MaxDistIdx>,
+    pub(super) out_cands: &'a mut Vec<(f64, usize)>,
+}
+
 /// In-memory beam search at `layer` using generation-stamped `visited` array (O(1), zero hashing).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn hnsw_search_layer_idx(
     store: &MemVecStore,
     neighbors: &[Vec<Vec<usize>>],
-    query_idx: usize,
-    entry_id: usize,
-    entry_dist: f64,
+    entry: LayerEntryIdx,
     ef: usize,
     layer: usize,
-    visited: &mut [u32],
-    visit_gen: &mut u32,
-    candidates: &mut BinaryHeap<MinDistIdx>,
-    results: &mut BinaryHeap<MaxDistIdx>,
-    out_cands: &mut Vec<(f64, usize)>,
+    scratch: BeamScratchIdx<'_>,
 ) {
+    let LayerEntryIdx { query_idx, entry_id, entry_dist } = entry;
+    let BeamScratchIdx { visited, visit_gen, candidates, results, out_cands } = scratch;
     let ef = ef.max(1);
     *visit_gen = visit_gen.wrapping_add(1);
     if *visit_gen == 0 {
@@ -308,19 +320,65 @@ pub(super) fn row_slice(flat: &[f32], dim: usize, idx: u32) -> &[f32] {
     &flat[start..start + dim]
 }
 
+/// Flat row-major `f32` vector storage view.
+#[derive(Clone, Copy)]
+pub(super) struct FlatVecs<'a> {
+    pub(super) flat: &'a [f32],
+    pub(super) dim: usize,
+}
+
+/// Read-only view of upper HNSW layers (`layer >= 1`).
+#[derive(Clone, Copy)]
+pub(super) struct FlatUpperGraph<'a> {
+    pub(super) slot: &'a [u32],
+    pub(super) nodes: &'a [Vec<Vec<u32>>],
+}
+
+/// Read-only view of flat layer-0 adjacency storage.
+#[derive(Clone, Copy)]
+pub(super) struct FlatL0Graph<'a> {
+    pub(super) edges: &'a [u32],
+    pub(super) len: &'a [u8],
+    pub(super) m0: usize,
+}
+
+/// Entry point for flat `f32` HNSW layer search.
+#[derive(Clone, Copy)]
+pub(super) struct LayerEntryF32 {
+    pub(super) query_idx: u32,
+    pub(super) entry_id: u32,
+    pub(super) entry_dist: f32,
+}
+
+/// Reusable scratch buffers for flat `f32` beam searches.
+pub(super) struct BeamScratchF32<'a> {
+    pub(super) visited: &'a mut [u32],
+    pub(super) visit_gen: &'a mut u32,
+    pub(super) candidates: &'a mut BinaryHeap<MinDistF32>,
+    pub(super) results: &'a mut BinaryHeap<MaxDistF32>,
+    pub(super) out_cands: &'a mut Vec<(f32, u32)>,
+}
+
+/// Reusable scratch buffers for [`select_neighbors_forward_f32`].
+pub(super) struct SelectScratchF32<'a> {
+    pub(super) selected: &'a mut Vec<u32>,
+    pub(super) discarded: &'a mut Vec<usize>,
+    pub(super) keep_flags: &'a mut Vec<u8>,
+    pub(super) out_pairs: &'a mut Vec<(f32, u32)>,
+}
+
 /// Layer-0 greedy descent on flat `f32` vectors and flat CSR/fixed-stride `u32` upper layers.
 #[inline]
 pub(super) fn search_upper_greedy_f32<const M: u8>(
-    flat: &[f32],
-    dim: usize,
-    upper_slot: &[u32],
-    upper_nodes: &[Vec<Vec<u32>>],
-    query_idx: u32,
-    mut cur_id: u32,
-    mut cur_dist: f32,
+    vecs: FlatVecs<'_>,
+    upper: FlatUpperGraph<'_>,
+    entry: LayerEntryF32,
     top_layer: usize,
     bottom_layer: usize,
 ) -> (u32, f32) {
+    let FlatVecs { flat, dim } = vecs;
+    let FlatUpperGraph { slot: upper_slot, nodes: upper_nodes } = upper;
+    let LayerEntryF32 { query_idx, entry_id: mut cur_id, entry_dist: mut cur_dist } = entry;
     let q = row_slice(flat, dim, query_idx);
     for layer in (bottom_layer..=top_layer).rev() {
         loop {
@@ -350,23 +408,17 @@ pub(super) fn search_upper_greedy_f32<const M: u8>(
 
 /// Zero-alloc layer-0 beam search using flat contiguous `l0_edges`, `u32` node IDs,
 /// generation-stamped `visited`, and `f32` pre-normalized distances.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn search_layer0_f32<const M: u8>(
-    flat: &[f32],
-    dim: usize,
-    l0_edges: &[u32],
-    l0_len: &[u8],
-    m0: usize,
-    query_idx: u32,
-    entry_id: u32,
-    entry_dist: f32,
+    vecs: FlatVecs<'_>,
+    l0: FlatL0Graph<'_>,
+    entry: LayerEntryF32,
     ef: usize,
-    visited: &mut [u32],
-    visit_gen: &mut u32,
-    candidates: &mut BinaryHeap<MinDistF32>,
-    results: &mut BinaryHeap<MaxDistF32>,
-    out_cands: &mut Vec<(f32, u32)>,
+    scratch: BeamScratchF32<'_>,
 ) {
+    let FlatVecs { flat, dim } = vecs;
+    let FlatL0Graph { edges: l0_edges, len: l0_len, m0 } = l0;
+    let LayerEntryF32 { query_idx, entry_id, entry_dist } = entry;
+    let BeamScratchF32 { visited, visit_gen, candidates, results, out_cands } = scratch;
     let ef = ef.max(1);
     *visit_gen = visit_gen.wrapping_add(1);
     if *visit_gen == 0 {
@@ -423,23 +475,18 @@ pub(super) fn ord_key_to_f32(key: u32) -> f32 {
     f32::from_bits(bits)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn search_upper_layer_f32<const M: u8>(
-    flat: &[f32],
-    dim: usize,
-    upper_slot: &[u32],
-    upper_nodes: &[Vec<Vec<u32>>],
-    query_idx: u32,
-    entry_id: u32,
-    entry_dist: f32,
+    vecs: FlatVecs<'_>,
+    upper: FlatUpperGraph<'_>,
+    entry: LayerEntryF32,
     ef: usize,
     layer: usize,
-    visited: &mut [u32],
-    visit_gen: &mut u32,
-    candidates: &mut BinaryHeap<MinDistF32>,
-    results: &mut BinaryHeap<MaxDistF32>,
-    out_cands: &mut Vec<(f32, u32)>,
+    scratch: BeamScratchF32<'_>,
 ) {
+    let FlatVecs { flat, dim } = vecs;
+    let FlatUpperGraph { slot: upper_slot, nodes: upper_nodes } = upper;
+    let LayerEntryF32 { query_idx, entry_id, entry_dist } = entry;
+    let BeamScratchF32 { visited, visit_gen, candidates, results, out_cands } = scratch;
     let ef = ef.max(1);
     *visit_gen = visit_gen.wrapping_add(1);
     if *visit_gen == 0 {
@@ -501,17 +548,14 @@ pub(super) fn cmp_dist_id_f32(a: &(f32, u32), b: &(f32, u32)) -> Ordering {
 
 /// Forward-pass Algorithm 4 heuristic over `f32` candidates. Returns survivors in ascending
 /// `(dist, id)` order alongside exact `(sel_mask, tested_mask)` bitmasks (valid when `max_m <= 126`).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn select_neighbors_forward_f32<const M: u8>(
-    flat: &[f32],
-    dim: usize,
+    vecs: FlatVecs<'_>,
     candidates: &mut [(f32, u32)],
     max_m: usize,
-    selected: &mut Vec<u32>,
-    discarded: &mut Vec<usize>,
-    keep_flags: &mut Vec<u8>,
-    out_pairs: &mut Vec<(f32, u32)>,
+    scratch: SelectScratchF32<'_>,
 ) -> (u128, u128) {
+    let FlatVecs { flat, dim } = vecs;
+    let SelectScratchF32 { selected, discarded, keep_flags, out_pairs } = scratch;
     out_pairs.clear();
     if max_m == 0 || candidates.is_empty() {
         return (0, 0);

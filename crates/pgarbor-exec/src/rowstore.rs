@@ -605,14 +605,14 @@ pub use self::scan::{
     check_not_moved, delete_relation_data, lock_row, lock_row_for_select, newest_version, wait_context,
     wait_context_at, HeapCursor, RowLock,
 };
-pub(crate) use self::scan::lock_row_with_header;
+pub(crate) use self::scan::{lock_row_with_header, FastScanOpts};
 pub use self::write::{
     delete_heap, get_row, get_row_for_query, insert_heap, insert_heap_batch, mark_locked, move_row, renumber_rows,
     rewrite_row, start_storage, store_version, write_row,
 };
 pub(crate) use self::write::{
     check_not_self_modified, delete_heap_fast, get_row_for_query_into, get_stored, insert_heap_allocated,
-    version_at_open, write_row_locked, written_since_query_start, Placement,
+    version_at_open, write_row_locked, written_since_query_start, Placement, WriteRowOpts,
 };
 
 #[cfg(test)]

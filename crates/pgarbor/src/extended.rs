@@ -572,8 +572,10 @@ impl Session {
         self.message(|s: &mut Session| {
             let pgss = crate::pg_stat_statements::global();
             let pgss_enabled = pgss.is_enabled();
-            let stmt_log = crate::stmt_log::StmtLogConfig::from_guc(&s.guc);
-            let need_text = pgss_enabled || stmt_log.is_active();
+            let stmt_log = s.stmt_log_config();
+            let txn_sampled = s.txn_sampled.get();
+            let log_active = stmt_log.is_active() || txn_sampled;
+            let need_text = pgss_enabled || log_active;
             let query_text = match s.portals.get(portal) {
                 Some(bound) => {
                     // PG `exec_execute_message`: a failed block runs only the statements that leave it.
@@ -594,8 +596,13 @@ impl Session {
                 }
                 None => return Err(no_portal(portal)),
             };
-            let logged_stmt = stmt_log.log_before_text(&s.db, &query_text);
-            let track = (pgss_enabled && !query_text.is_empty()) || stmt_log.needs_timer();
+            let params_detail = if log_active && stmt_log.might_log_statement(txn_sampled) {
+                s.portals.get(portal).and_then(|p| s.format_portal_params(p, stmt_log.parameter_max_length))
+            } else {
+                None
+            };
+            let logged_stmt = stmt_log.log_before_text_with_params(&s.db, &query_text, params_detail.as_deref());
+            let track = (pgss_enabled && !query_text.is_empty()) || stmt_log.needs_timer() || txn_sampled;
             let started = track.then(pgarbor_common::time::Instant::now);
             let mut output = s.run_portal(portal, max_rows)?;
             if let Some(t0) = started {
@@ -611,7 +618,14 @@ impl Session {
                     };
                     pgss.record_exec(key, &query_text, elapsed_ms, rows);
                 }
-                stmt_log.log_after(&s.db, elapsed_ms, &query_text, logged_stmt);
+                let event = crate::stmt_log::StmtLogEvent {
+                    elapsed_ms,
+                    sql: &query_text,
+                    already_logged: logged_stmt,
+                    txn_sampled,
+                    params_detail: params_detail.as_deref(),
+                };
+                stmt_log.log_after(&s.db, event, &s.log_rng);
             }
             s.filter_client_notices(&mut output.notices);
             // PG pipelining: after the first Execute the implicit transaction lasts until Sync.
@@ -665,6 +679,32 @@ impl Session {
         Ok(self.txn_status())
     }
 
+    /// Format bound portal parameters for statement logging (`DETAIL:  parameters: $1 = ...`),
+    /// respecting `log_parameter_max_length` (-1 = full, 0 = '...'). Returns `None` when empty.
+    fn format_portal_params(&self, portal: &crate::portal::Portal, limit: i64) -> Option<String> {
+        if portal.params.values.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(portal.params.values.len());
+        for (i, (ty, val)) in portal.params.types.iter().zip(portal.params.values.iter()).enumerate() {
+            let formatted = if val.is_null() {
+                "NULL".to_string()
+            } else {
+                let text = self
+                    .encode_value(*ty, val, FormatCode::Text)
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| self.text_codec().ok()?.decode(&bytes).ok().map(std::borrow::Cow::into_owned));
+                match text {
+                    Some(s) => quoted_parameter(&s, limit),
+                    None => "...".to_string(),
+                }
+            };
+            parts.push(format!("${} = {formatted}", i + 1));
+        }
+        Some(parts.join(", "))
+    }
+
     /// True after an error until the next `sync` (the wire layer skips messages meanwhile).
     pub fn in_error_state(&self) -> bool {
         self.error_since_sync
@@ -673,7 +713,7 @@ impl Session {
 
 /// `appendStringInfoStringQuoted`: single quotes doubled, "..." after a value cut at `limit` bytes.
 /// `None` or a negative limit keeps the whole value.
-fn quoted_parameter(value: &str, limit: i64) -> String {
+pub(crate) fn quoted_parameter(value: &str, limit: i64) -> String {
     // A negative limit (-1) means the whole value.
     let limit = usize::try_from(limit).unwrap_or(value.len());
     let mut end = limit.min(value.len());

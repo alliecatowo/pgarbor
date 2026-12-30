@@ -134,9 +134,11 @@ fn build_test_hnsw_graph<const M: u8>(
             row_slice(&flat, dim, idx),
             row_slice(&flat, dim, entry_idx),
         );
+        let vecs = FlatVecs { flat: &flat, dim };
         if max_level > level {
             (cur_id, cur_dist) = search_upper_greedy_f32::<M>(
-                &flat, dim, &upper_slot, &upper_nodes, idx, cur_id, cur_dist,
+                vecs, FlatUpperGraph { slot: &upper_slot, nodes: &upper_nodes },
+                LayerEntryF32 { query_idx: idx, entry_id: cur_id, entry_dist: cur_dist },
                 max_level as usize, (level + 1) as usize,
             );
         }
@@ -144,12 +146,14 @@ fn build_test_hnsw_graph<const M: u8>(
         for lc in (1..=top_connect).rev() {
             let layer = lc as usize;
             search_upper_layer_f32::<M>(
-                &flat, dim, &upper_slot, &upper_nodes, idx, cur_id, cur_dist, ef_c, layer,
-                &mut visited, &mut visit_gen, &mut candidates, &mut results, &mut cands_buf,
+                vecs, FlatUpperGraph { slot: &upper_slot, nodes: &upper_nodes },
+                LayerEntryF32 { query_idx: idx, entry_id: cur_id, entry_dist: cur_dist },
+                ef_c, layer,
+                BeamScratchF32 { visited: &mut visited, visit_gen: &mut visit_gen, candidates: &mut candidates, results: &mut results, out_cands: &mut cands_buf },
             );
             let _ = select_neighbors_forward_f32::<M>(
-                &flat, dim, &mut cands_buf, m,
-                &mut selected_buf, &mut discarded_buf, &mut keep_flags_buf, &mut chosen_buf,
+                vecs, &mut cands_buf, m,
+                SelectScratchF32 { selected: &mut selected_buf, discarded: &mut discarded_buf, keep_flags: &mut keep_flags_buf, out_pairs: &mut chosen_buf },
             );
             if let Some(&(d, id)) = cands_buf.first() {
                 cur_id = id;
@@ -173,8 +177,8 @@ fn build_test_hnsw_graph<const M: u8>(
                         upper_scored.push((d, other_id));
                     }
                     let _ = select_neighbors_forward_f32::<M>(
-                        &flat, dim, &mut upper_scored, m,
-                        &mut selected_buf, &mut discarded_buf, &mut keep_flags_buf, &mut upper_out_tmp,
+                        vecs, &mut upper_scored, m,
+                        SelectScratchF32 { selected: &mut selected_buf, discarded: &mut discarded_buf, keep_flags: &mut keep_flags_buf, out_pairs: &mut upper_out_tmp },
                     );
                     nb_list.clear();
                     nb_list.extend(upper_out_tmp.iter().map(|&(_, id)| id));
@@ -182,12 +186,14 @@ fn build_test_hnsw_graph<const M: u8>(
             }
         }
         search_layer0_f32::<M>(
-            &flat, dim, &l0_edges, &l0_len, m0, idx, cur_id, cur_dist, ef_c,
-            &mut visited, &mut visit_gen, &mut candidates, &mut results, &mut cands_buf,
+            vecs, FlatL0Graph { edges: &l0_edges, len: &l0_len, m0 },
+            LayerEntryF32 { query_idx: idx, entry_id: cur_id, entry_dist: cur_dist },
+            ef_c,
+            BeamScratchF32 { visited: &mut visited, visit_gen: &mut visit_gen, candidates: &mut candidates, results: &mut results, out_cands: &mut cands_buf },
         );
         let (sel_mask, tested_mask) = select_neighbors_forward_f32::<M>(
-            &flat, dim, &mut cands_buf, m0,
-            &mut selected_buf, &mut discarded_buf, &mut keep_flags_buf, &mut chosen_buf,
+            vecs, &mut cands_buf, m0,
+            SelectScratchF32 { selected: &mut selected_buf, discarded: &mut discarded_buf, keep_flags: &mut keep_flags_buf, out_pairs: &mut chosen_buf },
         );
         let my_base = idx_usize * m0;
         for (j, &(d, nb_id)) in chosen_buf.iter().enumerate() {
@@ -199,9 +205,10 @@ fn build_test_hnsw_graph<const M: u8>(
         l0_tested_mask[idx_usize] = tested_mask;
         for &(d_nb, nb_id) in &chosen_buf {
             add_reverse_edge_l0_f32::<M>(
-                &flat, dim, &mut l0_edges, &mut l0_dists, &mut l0_len,
-                &mut l0_sel_mask, &mut l0_tested_mask, m0, nb_id, idx, d_nb,
-                &mut selected_buf, &mut discarded_buf, &mut merged_ids, &mut merged_dists,
+                vecs,
+                L0AdjMut { edges: &mut l0_edges, dists: &mut l0_dists, len: &mut l0_len, sel_mask: &mut l0_sel_mask, tested_mask: &mut l0_tested_mask, m0 },
+                ReverseEdgeF32 { nb_id, new_id: idx, d_new: d_nb },
+                ReverseEdgeScratch { selected: &mut selected_buf, discarded: &mut discarded_buf, merged_ids: &mut merged_ids, merged_dists: &mut merged_dists },
             );
         }
         if level > max_level {
@@ -297,19 +304,19 @@ fn vector_hnsw_cached_search_recall_at_10_is_exact() {
 
             let approx = match m_tag {
                 METRIC_L2 => search_cached_flat_f32::<METRIC_L2>(
-                    &graph, q, false, 128, &mut vis, &mut cands, &mut results, &mut out_keys,
+                    &graph, CachedFlatQuery { q, query_is_zero: false, ef: 128 }, &mut vis, &mut cands, &mut results, &mut out_keys,
                 ),
                 METRIC_COSINE => {
                     let unit = normalize_f32(q.clone());
                     search_cached_flat_f32::<METRIC_COSINE>(
-                        &graph, &unit, false, 128, &mut vis, &mut cands, &mut results, &mut out_keys,
+                        &graph, CachedFlatQuery { q: &unit, query_is_zero: false, ef: 128 }, &mut vis, &mut cands, &mut results, &mut out_keys,
                     )
                 }
                 METRIC_IP => search_cached_flat_f32::<METRIC_IP>(
-                    &graph, q, false, 128, &mut vis, &mut cands, &mut results, &mut out_keys,
+                    &graph, CachedFlatQuery { q, query_is_zero: false, ef: 128 }, &mut vis, &mut cands, &mut results, &mut out_keys,
                 ),
                 _ => search_cached_flat_f32::<METRIC_L1>(
-                    &graph, q, false, 128, &mut vis, &mut cands, &mut results, &mut out_keys,
+                    &graph, CachedFlatQuery { q, query_is_zero: false, ef: 128 }, &mut vis, &mut cands, &mut results, &mut out_keys,
                 ),
             };
             for id in &truth {
@@ -379,7 +386,7 @@ fn vector_hnsw_clustered_recall_and_distance_ordering() {
             let truth: Vec<u64> = exact.iter().take(k).map(|&(_, id)| id).collect();
 
             let approx = search_cached_flat_f32::<METRIC_COSINE>(
-                &graph, q, false, ef_s, &mut vis, &mut cands, &mut results, &mut out_keys,
+                &graph, CachedFlatQuery { q, query_is_zero: false, ef: ef_s }, &mut vis, &mut cands, &mut results, &mut out_keys,
             );
             assert!(approx.len() >= k, "ef_s={ef_s}: returned fewer than {k} results");
             let mut prev_d = f64::NEG_INFINITY;
@@ -436,13 +443,16 @@ fn vector_hnsw_add_reverse_edge_exact_fuzz() {
             let cur_len = l0_len[0] as usize;
             let mut expected_cands: Vec<(f32, u32)> = (0..cur_len).map(|j| (l0_dists[j], l0_edges[j])).collect();
             expected_cands.push((d_new, new_id));
+            let vecs = FlatVecs { flat: &flat, dim };
             let (exp_sel, exp_tested) = select_neighbors_forward_f32::<METRIC_COSINE>(
-                &flat, dim, &mut expected_cands, m0, &mut sel, &mut disc, &mut flags, &mut out_pairs,
+                vecs, &mut expected_cands, m0,
+                SelectScratchF32 { selected: &mut sel, discarded: &mut disc, keep_flags: &mut flags, out_pairs: &mut out_pairs },
             );
             add_reverse_edge_l0_f32::<METRIC_COSINE>(
-                &flat, dim, &mut l0_edges, &mut l0_dists, &mut l0_len,
-                &mut l0_sel_mask, &mut l0_tested_mask, m0, 0, new_id, d_new,
-                &mut sel, &mut disc, &mut merged_ids, &mut merged_dists,
+                vecs,
+                L0AdjMut { edges: &mut l0_edges, dists: &mut l0_dists, len: &mut l0_len, sel_mask: &mut l0_sel_mask, tested_mask: &mut l0_tested_mask, m0 },
+                ReverseEdgeF32 { nb_id: 0, new_id, d_new },
+                ReverseEdgeScratch { selected: &mut sel, discarded: &mut disc, merged_ids: &mut merged_ids, merged_dists: &mut merged_dists },
             );
             let got_len = l0_len[0] as usize;
             let got_pairs: Vec<(f32, u32)> = (0..got_len).map(|j| (l0_dists[j], l0_edges[j])).collect();
@@ -526,9 +536,11 @@ fn vector_hnsw_incremental_prune_matches_naive_algorithm_4() {
         let mut cur_dist = metric_dist_f32::<METRIC_COSINE>(row_slice(flat, dim, idx), row_slice(flat, dim, cur_id));
         let mut r_cur = ep;
         let mut r_dist = store.dist(idx_usize, r_cur);
+        let vecs = FlatVecs { flat, dim };
         if max_level > level {
             (cur_id, cur_dist) = search_upper_greedy_f32::<METRIC_COSINE>(
-                flat, dim, &upper_slot, &upper_nodes, idx, cur_id, cur_dist,
+                vecs, FlatUpperGraph { slot: &upper_slot, nodes: &upper_nodes },
+                LayerEntryF32 { query_idx: idx, entry_id: cur_id, entry_dist: cur_dist },
                 max_level as usize, (level + 1) as usize,
             );
             for lc in ((level + 1)..=max_level).rev() {
@@ -540,12 +552,14 @@ fn vector_hnsw_incremental_prune_matches_naive_algorithm_4() {
         for lc in (1..=level.min(max_level)).rev() {
             let layer = lc as usize;
             search_upper_layer_f32::<METRIC_COSINE>(
-                flat, dim, &upper_slot, &upper_nodes, idx, cur_id, cur_dist, ef_c, layer,
-                &mut visited, &mut visit_gen, &mut candidates, &mut results, &mut cands_buf,
+                vecs, FlatUpperGraph { slot: &upper_slot, nodes: &upper_nodes },
+                LayerEntryF32 { query_idx: idx, entry_id: cur_id, entry_dist: cur_dist },
+                ef_c, layer,
+                BeamScratchF32 { visited: &mut visited, visit_gen: &mut visit_gen, candidates: &mut candidates, results: &mut results, out_cands: &mut cands_buf },
             );
             let _ = select_neighbors_forward_f32::<METRIC_COSINE>(
-                flat, dim, &mut cands_buf, m,
-                &mut selected_buf, &mut discarded_buf, &mut keep_flags_buf, &mut chosen_buf,
+                vecs, &mut cands_buf, m,
+                SelectScratchF32 { selected: &mut selected_buf, discarded: &mut discarded_buf, keep_flags: &mut keep_flags_buf, out_pairs: &mut chosen_buf },
             );
             if let Some(&(d, id)) = cands_buf.first() {
                 cur_id = id;
@@ -565,16 +579,17 @@ fn vector_hnsw_incremental_prune_matches_naive_algorithm_4() {
                         upper_scored.push((d, other_id));
                     }
                     let _ = select_neighbors_forward_f32::<METRIC_COSINE>(
-                        flat, dim, &mut upper_scored, m,
-                        &mut selected_buf, &mut discarded_buf, &mut keep_flags_buf, &mut upper_out_tmp,
+                        vecs, &mut upper_scored, m,
+                        SelectScratchF32 { selected: &mut selected_buf, discarded: &mut discarded_buf, keep_flags: &mut keep_flags_buf, out_pairs: &mut upper_out_tmp },
                     );
                     nb_list.clear();
                     nb_list.extend(upper_out_tmp.iter().map(|&(_, id)| id));
                 }
             }
             hnsw_search_layer_idx(
-                &store, &ref_neighbors, idx_usize, r_cur, r_dist, ef_c, layer,
-                &mut ref_visited, &mut ref_gen, &mut ref_cands_heap, &mut ref_results_heap, &mut ref_cands,
+                &store, &ref_neighbors, LayerEntryIdx { query_idx: idx_usize, entry_id: r_cur, entry_dist: r_dist },
+                ef_c, layer,
+                BeamScratchIdx { visited: &mut ref_visited, visit_gen: &mut ref_gen, candidates: &mut ref_cands_heap, results: &mut ref_results_heap, out_cands: &mut ref_cands },
             );
             select_neighbors_heuristic_idx(
                 &store, &mut ref_cands, m, &mut ref_discarded, &mut ref_selected, &mut ref_chosen,
@@ -603,12 +618,14 @@ fn vector_hnsw_incremental_prune_matches_naive_algorithm_4() {
             }
         }
         search_layer0_f32::<METRIC_COSINE>(
-            flat, dim, &l0_edges, &l0_len, m0, idx, cur_id, cur_dist, ef_c,
-            &mut visited, &mut visit_gen, &mut candidates, &mut results, &mut cands_buf,
+            vecs, FlatL0Graph { edges: &l0_edges, len: &l0_len, m0 },
+            LayerEntryF32 { query_idx: idx, entry_id: cur_id, entry_dist: cur_dist },
+            ef_c,
+            BeamScratchF32 { visited: &mut visited, visit_gen: &mut visit_gen, candidates: &mut candidates, results: &mut results, out_cands: &mut cands_buf },
         );
         let (sel_mask, tested_mask) = select_neighbors_forward_f32::<METRIC_COSINE>(
-            flat, dim, &mut cands_buf, m0,
-            &mut selected_buf, &mut discarded_buf, &mut keep_flags_buf, &mut chosen_buf,
+            vecs, &mut cands_buf, m0,
+            SelectScratchF32 { selected: &mut selected_buf, discarded: &mut discarded_buf, keep_flags: &mut keep_flags_buf, out_pairs: &mut chosen_buf },
         );
         let my_base = idx_usize * m0;
         for (j, &(d, nb_id)) in chosen_buf.iter().enumerate() {
@@ -620,14 +637,16 @@ fn vector_hnsw_incremental_prune_matches_naive_algorithm_4() {
         l0_tested_mask[idx_usize] = tested_mask;
         for &(d_nb, nb_id) in &chosen_buf {
             add_reverse_edge_l0_f32::<METRIC_COSINE>(
-                flat, dim, &mut l0_edges, &mut l0_dists, &mut l0_len,
-                &mut l0_sel_mask, &mut l0_tested_mask, m0, nb_id, idx, d_nb,
-                &mut selected_buf, &mut discarded_buf, &mut merged_ids, &mut merged_dists,
+                vecs,
+                L0AdjMut { edges: &mut l0_edges, dists: &mut l0_dists, len: &mut l0_len, sel_mask: &mut l0_sel_mask, tested_mask: &mut l0_tested_mask, m0 },
+                ReverseEdgeF32 { nb_id, new_id: idx, d_new: d_nb },
+                ReverseEdgeScratch { selected: &mut selected_buf, discarded: &mut discarded_buf, merged_ids: &mut merged_ids, merged_dists: &mut merged_dists },
             );
         }
         hnsw_search_layer_idx(
-            &store, &ref_neighbors, idx_usize, r_cur, r_dist, ef_c, 0,
-            &mut ref_visited, &mut ref_gen, &mut ref_cands_heap, &mut ref_results_heap, &mut ref_cands,
+            &store, &ref_neighbors, LayerEntryIdx { query_idx: idx_usize, entry_id: r_cur, entry_dist: r_dist },
+            ef_c, 0,
+            BeamScratchIdx { visited: &mut ref_visited, visit_gen: &mut ref_gen, candidates: &mut ref_cands_heap, results: &mut ref_results_heap, out_cands: &mut ref_cands },
         );
         select_neighbors_heuristic_idx(
             &store, &mut ref_cands, m0, &mut ref_discarded, &mut ref_selected, &mut ref_chosen,
@@ -743,7 +762,7 @@ fn vector_micro_bench_simd_vs_scalar_and_hnsw() {
     for i in 0..100usize {
         vis.fill(0);
         let res = search_cached_flat_f32::<METRIC_L2>(
-            &graph, &vecs[i], false, 40, &mut vis, &mut cands, &mut results, &mut out_keys,
+            &graph, CachedFlatQuery { q: &vecs[i], query_is_zero: false, ef: 40 }, &mut vis, &mut cands, &mut results, &mut out_keys,
         );
         sink ^= res.first().copied().unwrap_or(0);
     }

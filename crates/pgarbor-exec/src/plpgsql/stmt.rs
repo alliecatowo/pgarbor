@@ -6,6 +6,7 @@ mod stmt_emit;
 
 pub use self::stmt_emit::resolve_type_name;
 pub(crate) use self::stmt_emit::stmt_returns_rows;
+pub use self::stmt_flow::LoopSpec;
 
 use std::rc::Rc;
 
@@ -364,7 +365,7 @@ impl Interp {
                 }
             }
             PlStmtKind::ForInt { label, var, reverse, lower, upper, step, body } => {
-                self.exec_fori(cx, label, var, *reverse, lower, upper, step.as_ref(), body)
+                self.exec_fori(cx, ForIntSpec { label, var, reverse: *reverse, lower, upper, step: step.as_ref(), body })
             }
             PlStmtKind::ForQuery { label, targets, query, body } => {
                 self.exec_for_query(cx, label, targets, query, body)
@@ -497,17 +498,8 @@ impl Interp {
         }
     }
 
-    fn exec_fori(
-        &mut self,
-        cx: &mut ExecContext,
-        label: &Option<String>,
-        var: &str,
-        reverse: bool,
-        lower: &PlSql,
-        upper: &PlSql,
-        step: Option<&PlSql>,
-        body: &[PlStmt],
-    ) -> Result<Flow> {
+    fn exec_fori(&mut self, cx: &mut ExecContext, spec: ForIntSpec<'_>) -> Result<Flow> {
+        let ForIntSpec { label, var, reverse, lower, upper, step, body } = spec;
         let (lv, lt) = self.eval_expr(cx, lower, None)?;
         let lv = plfunc::coerce_value(cx, lv, lt, TypeId::INT4)?;
         let lo = match lv {
@@ -566,6 +558,17 @@ impl Interp {
         self.set_found(found);
         Ok(r)
     }
+}
+
+/// Specification of a `FOR i IN [REVERSE] lower..upper [BY step] LOOP`.
+struct ForIntSpec<'a> {
+    label: &'a Option<String>,
+    var: &'a str,
+    reverse: bool,
+    lower: &'a PlSql,
+    upper: &'a PlSql,
+    step: Option<&'a PlSql>,
+    body: &'a [PlStmt],
 }
 
 enum LoopCtl {

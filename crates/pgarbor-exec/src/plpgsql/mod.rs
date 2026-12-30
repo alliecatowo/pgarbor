@@ -253,21 +253,28 @@ pub(crate) fn call_trigger(
     crate::ddl_objects::validate_trigger_function(f)?;
     let _depth = plfunc::DepthGuard::enter(plfunc::TRIGGER_FRAME)?;
     cx.check_interrupts()?;
-    plfunc::with_function_context(cx, f, |cx| run_trigger_function(cx, f, trigger, td, rowtype, event, old, new, tables))
+    let inv = TriggerInvocation { trigger, td, rowtype, event, old, new };
+    plfunc::with_function_context(cx, f, |cx| run_trigger_function(cx, f, inv, tables))
+}
+
+/// Trigger event metadata and row images passed to [`run_trigger_function`].
+struct TriggerInvocation<'a> {
+    trigger: &'a Trigger,
+    td: &'a TableDesc,
+    rowtype: TypeId,
+    event: TriggerEvent,
+    old: Option<&'a [Datum]>,
+    new: Option<&'a [Datum]>,
 }
 
 /// The body of [`call_trigger`], inside the function's `SECURITY DEFINER` / `SET` context.
 fn run_trigger_function(
     cx: &mut ExecContext,
     f: &Function,
-    trigger: &Trigger,
-    td: &TableDesc,
-    rowtype: TypeId,
-    event: TriggerEvent,
-    old: Option<&[Datum]>,
-    new: Option<&[Datum]>,
+    inv: TriggerInvocation<'_>,
     tables: TransitionTables,
 ) -> Result<Option<Vec<Datum>>> {
+    let TriggerInvocation { trigger, td, rowtype, event, old, new } = inv;
     let ast = compile(cx, &f.body, &Routine::called(f, &[], f.ret))?;
     let mut interp = Interp::new(plfunc::signature(cx, f), f.name.clone(), f.oid, ast.options);
     interp.transition_tables = Rc::new(tables);

@@ -79,16 +79,16 @@ fn drain(op: &mut HashJoinOp, ex: &mut Executor) -> Result<Vec<Row>> {
 
 /// Hash join over column 0 of both sides (INT4 keys), two-column rows.
 fn join(join_type: JoinType, outer: Vec<Row>, inner: Vec<Row>, qual: Option<BoundExpr>) -> Result<HashJoinOp> {
-    HashJoinOp::new(
+    HashJoinOp::new(HashJoinSpec {
         join_type,
-        src(outer),
-        src(inner),
-        vec![BoundExpr::input_ref(0, TypeId::INT4)],
-        vec![BoundExpr::input_ref(0, TypeId::INT4)],
+        outer: src(outer),
+        inner: src(inner),
+        outer_keys: vec![BoundExpr::input_ref(0, TypeId::INT4)],
+        inner_keys: vec![BoundExpr::input_ref(0, TypeId::INT4)],
         qual,
-        2,
-        2,
-    )
+        outer_width: 2,
+        inner_width: 2,
+    })
 }
 
 fn run(join_type: JoinType, outer: Vec<Row>, inner: Vec<Row>, qual: Option<BoundExpr>) -> Result<Vec<Row>> {
@@ -102,31 +102,31 @@ fn cat(a: Row, b: Row) -> Row {
 
 #[test]
 fn mismatched_key_types_are_rejected() {
-    let r = HashJoinOp::new(
-        JoinType::Inner,
-        src(Vec::new()),
-        src(Vec::new()),
-        vec![BoundExpr::input_ref(0, TypeId::INT4)],
-        vec![BoundExpr::input_ref(0, TypeId::TEXT)],
-        None,
-        2,
-        2,
-    );
+    let r = HashJoinOp::new(HashJoinSpec {
+        join_type: JoinType::Inner,
+        outer: src(Vec::new()),
+        inner: src(Vec::new()),
+        outer_keys: vec![BoundExpr::input_ref(0, TypeId::INT4)],
+        inner_keys: vec![BoundExpr::input_ref(0, TypeId::TEXT)],
+        qual: None,
+        outer_width: 2,
+        inner_width: 2,
+    });
     assert!(r.is_err());
 }
 
 #[test]
 fn key_count_mismatch_is_rejected() {
-    let r = HashJoinOp::new(
-        JoinType::Inner,
-        src(Vec::new()),
-        src(Vec::new()),
-        vec![BoundExpr::input_ref(0, TypeId::INT4)],
-        Vec::new(),
-        None,
-        2,
-        2,
-    );
+    let r = HashJoinOp::new(HashJoinSpec {
+        join_type: JoinType::Inner,
+        outer: src(Vec::new()),
+        inner: src(Vec::new()),
+        outer_keys: vec![BoundExpr::input_ref(0, TypeId::INT4)],
+        inner_keys: Vec::new(),
+        qual: None,
+        outer_width: 2,
+        inner_width: 2,
+    });
     assert!(r.is_err());
 }
 
@@ -257,16 +257,16 @@ fn keyless_full_join_matches_pg_merge_full_join_order() -> Result<()> {
     let outer = vec![int_row(Some(1), 10), int_row(Some(2), 11)];
     let inner = vec![int_row(Some(3), 20), int_row(Some(4), 21)];
     for q in [BoundExpr::bool_const(false), BoundExpr::null(TypeId::BOOL)] {
-        let mut op = HashJoinOp::new(
-            JoinType::Full,
-            src(outer.clone()),
-            src(inner.clone()),
-            Vec::new(),
-            Vec::new(),
-            Some(q),
-            2,
-            2,
-        )?;
+        let mut op = HashJoinOp::new(HashJoinSpec {
+            join_type: JoinType::Full,
+            outer: src(outer.clone()),
+            inner: src(inner.clone()),
+            outer_keys: Vec::new(),
+            inner_keys: Vec::new(),
+            qual: Some(q),
+            outer_width: 2,
+            inner_width: 2,
+        })?;
         let want = vec![
             cat(nulls(), int_row(Some(3), 20)),
             cat(nulls(), int_row(Some(4), 21)),
@@ -283,45 +283,45 @@ fn keyless_full_join_matches_pg_merge_full_join_order() -> Result<()> {
         })?;
     }
     // Empty outer and empty inner edge cases with ON FALSE.
-    let mut empty_outer = HashJoinOp::new(
-        JoinType::Full,
-        src(Vec::new()),
-        src(inner.clone()),
-        Vec::new(),
-        Vec::new(),
-        Some(BoundExpr::bool_const(false)),
-        2,
-        2,
-    )?;
+    let mut empty_outer = HashJoinOp::new(HashJoinSpec {
+        join_type: JoinType::Full,
+        outer: src(Vec::new()),
+        inner: src(inner.clone()),
+        outer_keys: Vec::new(),
+        inner_keys: Vec::new(),
+        qual: Some(BoundExpr::bool_const(false)),
+        outer_width: 2,
+        inner_width: 2,
+    })?;
     assert_eq!(
         with_executor(|ex| drain(&mut empty_outer, ex))?,
         vec![cat(nulls(), int_row(Some(3), 20)), cat(nulls(), int_row(Some(4), 21))]
     );
-    let mut empty_inner = HashJoinOp::new(
-        JoinType::Full,
-        src(outer.clone()),
-        src(Vec::new()),
-        Vec::new(),
-        Vec::new(),
-        Some(BoundExpr::bool_const(false)),
-        2,
-        2,
-    )?;
+    let mut empty_inner = HashJoinOp::new(HashJoinSpec {
+        join_type: JoinType::Full,
+        outer: src(outer.clone()),
+        inner: src(Vec::new()),
+        outer_keys: Vec::new(),
+        inner_keys: Vec::new(),
+        qual: Some(BoundExpr::bool_const(false)),
+        outer_width: 2,
+        inner_width: 2,
+    })?;
     assert_eq!(
         with_executor(|ex| drain(&mut empty_inner, ex))?,
         vec![cat(int_row(Some(1), 10), nulls()), cat(int_row(Some(2), 11), nulls())]
     );
     // ON TRUE walks the inner bucket in scan order.
-    let mut on_true = HashJoinOp::new(
-        JoinType::Full,
-        src(outer),
-        src(inner),
-        Vec::new(),
-        Vec::new(),
-        None,
-        2,
-        2,
-    )?;
+    let mut on_true = HashJoinOp::new(HashJoinSpec {
+        join_type: JoinType::Full,
+        outer: src(outer),
+        inner: src(inner),
+        outer_keys: Vec::new(),
+        inner_keys: Vec::new(),
+        qual: None,
+        outer_width: 2,
+        inner_width: 2,
+    })?;
     assert_eq!(
         with_executor(|ex| drain(&mut on_true, ex))?,
         vec![

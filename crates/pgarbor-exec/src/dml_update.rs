@@ -604,7 +604,13 @@ fn store_update_with_mode(
             (LockMode::ForUpdate, _) | (LockMode::ForNoKeyUpdate, LockMode::ForNoKeyUpdate)
         )
     });
-    rowstore::write_row_locked(ex, td, rowid, &new_row, mode, update.placement(), computed, known_header, lock_held)?;
+    rowstore::write_row_locked(
+        ex,
+        td,
+        rowid,
+        &new_row,
+        rowstore::WriteRowOpts { mode, placement: update.placement(), computed, known_header, lock_held },
+    )?;
     let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
     crate::heap_space::updated(ex, td, rowid, old_row, &update)?;
     crate::stat_counts::changed(ex, td, [0, 1, 0]);

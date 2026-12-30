@@ -26,7 +26,6 @@
 //! ## North-star slice (create .pga -> CREATE TABLE -> INSERT -> SELECT -> COMMIT -> reopen)
 //! `ddl_driver` + `ddl_table` + `tabledesc` + `rowstore` + `index_key/index_maint` + `dml_insert` + `modify` +
 //! `node_scan` + `node_basic` + `eval*` + `constraints`.
-#![allow(clippy::too_many_arguments)]
 
 mod analyze;
 mod cursor_commands;

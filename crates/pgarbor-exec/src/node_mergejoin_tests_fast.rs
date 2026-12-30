@@ -10,10 +10,7 @@ use super::super::{FastIntKey, FastState, MergeJoinOp, ProjSlot};
 use super::{drain, flag_row, int_row, src, with_executor};
 use crate::runtime::{Row, RowSource};
 
-fn custom_merge_op(
-    join: JoinType,
-    left: Vec<Row>,
-    right: Vec<Row>,
+struct MergeTestOpts {
     l_ty: TypeId,
     r_ty: TypeId,
     descending: bool,
@@ -21,7 +18,24 @@ fn custom_merge_op(
     qual: Option<BoundExpr>,
     use_fast: bool,
     proj: Option<Vec<ProjSlot>>,
-) -> MergeJoinOp {
+}
+
+impl MergeTestOpts {
+    fn int4(use_fast: bool) -> Self {
+        Self {
+            l_ty: TypeId::INT4,
+            r_ty: TypeId::INT4,
+            descending: false,
+            nulls_first: false,
+            qual: None,
+            use_fast,
+            proj: None,
+        }
+    }
+}
+
+fn custom_merge_op(join: JoinType, left: Vec<Row>, right: Vec<Row>, opts: MergeTestOpts) -> MergeJoinOp {
+    let MergeTestOpts { l_ty, r_ty, descending, nulls_first, qual, use_fast, proj } = opts;
     let lk = vec![MergeKey { expr: BoundExpr::input_ref(0, l_ty), descending, nulls_first }];
     let rk = vec![MergeKey { expr: BoundExpr::input_ref(0, r_ty), descending, nulls_first }];
     let fast_int = if use_fast { FastIntKey::compile(&lk, &rk) } else { None };
@@ -133,10 +147,16 @@ fn fast_int_merge_matches_reference_all_joins_directions_and_nulls() -> Result<(
                     let right = sort_key_rows(base_right.clone(), desc, nf);
                     for qual in &qual_opts {
                         let mut ref_op = custom_merge_op(
-                            jt, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, desc, nf, qual.clone(), false, None,
+                            jt,
+                            left.clone(),
+                            right.clone(),
+                            MergeTestOpts { descending: desc, nulls_first: nf, qual: qual.clone(), ..MergeTestOpts::int4(false) },
                         );
                         let mut fast_op = custom_merge_op(
-                            jt, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, desc, nf, qual.clone(), true, None,
+                            jt,
+                            left.clone(),
+                            right.clone(),
+                            MergeTestOpts { descending: desc, nulls_first: nf, qual: qual.clone(), ..MergeTestOpts::int4(true) },
                         );
                         assert!(fast_op.fast_int.is_some());
                         let want = drain(&mut ref_op, ex)?;
@@ -158,8 +178,8 @@ fn fast_int_merge_matches_reference_all_joins_directions_and_nulls() -> Result<(
             (Vec::new(), Vec::new()),
         ] {
             for &jt in &join_types {
-                let mut ref_op = custom_merge_op(jt, l.clone(), r.clone(), TypeId::INT4, TypeId::INT4, false, false, None, false, None);
-                let mut fast_op = custom_merge_op(jt, l.clone(), r.clone(), TypeId::INT4, TypeId::INT4, false, false, None, true, None);
+                let mut ref_op = custom_merge_op(jt, l.clone(), r.clone(), MergeTestOpts::int4(false));
+                let mut fast_op = custom_merge_op(jt, l.clone(), r.clone(), MergeTestOpts::int4(true));
                 assert_eq!(drain(&mut fast_op, ex)?, drain(&mut ref_op, ex)?, "empty edge jt={jt:?}");
             }
         }
@@ -185,10 +205,16 @@ fn fast_int_merge_cross_type_int2_int4_int8_and_rescan() -> Result<()> {
     ];
     with_executor(|ex| {
         let mut ref_op = custom_merge_op(
-            JoinType::Full, l_int2.clone(), r_int8.clone(), TypeId::INT2, TypeId::INT8, false, false, None, false, None,
+            JoinType::Full,
+            l_int2.clone(),
+            r_int8.clone(),
+            MergeTestOpts { l_ty: TypeId::INT2, r_ty: TypeId::INT8, ..MergeTestOpts::int4(false) },
         );
         let mut fast_op = custom_merge_op(
-            JoinType::Full, l_int2, r_int8, TypeId::INT2, TypeId::INT8, false, false, None, true, None,
+            JoinType::Full,
+            l_int2,
+            r_int8,
+            MergeTestOpts { l_ty: TypeId::INT2, r_ty: TypeId::INT8, ..MergeTestOpts::int4(true) },
         );
         let want = drain(&mut ref_op, ex)?;
         let got1 = drain(&mut fast_op, ex)?;
@@ -216,29 +242,29 @@ fn fast_int_merge_direct_projection_all_join_types() -> Result<()> {
 
     with_executor(|ex| {
         for jt in [JoinType::Inner, JoinType::Left, JoinType::Right, JoinType::Full] {
-            let mut ref_op = custom_merge_op(jt, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, false, None);
+            let mut ref_op = custom_merge_op(jt, left.clone(), right.clone(), MergeTestOpts::int4(false));
             let want: Vec<Row> = drain(&mut ref_op, ex)?.into_iter().map(|r| vec![r[3].clone(), r[1].clone()]).collect();
             let mut fast_op = custom_merge_op(
-                jt, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, true, Some(proj_both.clone()),
+                jt, left.clone(), right.clone(), MergeTestOpts { proj: Some(proj_both.clone()), ..MergeTestOpts::int4(true) },
             );
             assert_eq!(drain(&mut fast_op, ex)?, want, "proj mismatch {jt:?}");
         }
         let proj_outer = ProjSlot::compile(&[BoundExpr::input_ref(1, TypeId::INT4)], 2, 2).expect("proj_outer");
         for jt in [JoinType::Semi, JoinType::Anti] {
-            let mut ref_op = custom_merge_op(jt, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, false, None);
+            let mut ref_op = custom_merge_op(jt, left.clone(), right.clone(), MergeTestOpts::int4(false));
             let want: Vec<Row> = drain(&mut ref_op, ex)?.into_iter().map(|r| vec![r[1].clone()]).collect();
             let mut fast_op = custom_merge_op(
-                jt, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, true, Some(proj_outer.clone()),
+                jt, left.clone(), right.clone(), MergeTestOpts { proj: Some(proj_outer.clone()), ..MergeTestOpts::int4(true) },
             );
             assert_eq!(drain(&mut fast_op, ex)?, want, "proj mismatch {jt:?}");
         }
         let proj_inner = ProjSlot::compile(&[BoundExpr::input_ref(3, TypeId::INT4)], 2, 2).expect("proj_inner");
         let mut ref_ra = custom_merge_op(
-            JoinType::RightAnti, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, false, None,
+            JoinType::RightAnti, left.clone(), right.clone(), MergeTestOpts::int4(false),
         );
         let want_ra: Vec<Row> = drain(&mut ref_ra, ex)?.into_iter().map(|r| vec![r[1].clone()]).collect();
         let mut fast_ra = custom_merge_op(
-            JoinType::RightAnti, left, right, TypeId::INT4, TypeId::INT4, false, false, None, true, Some(proj_inner),
+            JoinType::RightAnti, left, right, MergeTestOpts { proj: Some(proj_inner), ..MergeTestOpts::int4(true) },
         );
         assert_eq!(drain(&mut fast_ra, ex)?, want_ra, "proj mismatch RightAnti");
         Ok(())
@@ -267,10 +293,10 @@ fn right_semi_merge_join_fast_and_general_paths() -> Result<()> {
     let want = vec![int_row(Some(1), 101), int_row(Some(1), 102), int_row(Some(5), 104)];
     with_executor(|ex| {
         let mut fast_op = custom_merge_op(
-            JoinType::RightSemi, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, true, None,
+            JoinType::RightSemi, left.clone(), right.clone(), MergeTestOpts::int4(true),
         );
         let mut gen_op = custom_merge_op(
-            JoinType::RightSemi, left.clone(), right.clone(), TypeId::INT4, TypeId::INT4, false, false, None, false, None,
+            JoinType::RightSemi, left.clone(), right.clone(), MergeTestOpts::int4(false),
         );
         assert_eq!(drain(&mut fast_op, ex)?, want);
         assert_eq!(drain(&mut gen_op, ex)?, want);
@@ -294,10 +320,10 @@ fn right_semi_merge_join_fast_and_general_paths() -> Result<()> {
         let q_right = vec![flag_row(Some(1), false), flag_row(Some(1), true), flag_row(Some(1), true), flag_row(Some(2), false)];
         let want_q = vec![flag_row(Some(1), true), flag_row(Some(1), true)];
         let mut fast_q = custom_merge_op(
-            JoinType::RightSemi, q_left.clone(), q_right.clone(), TypeId::INT4, TypeId::INT4, false, false, Some(qual.clone()), true, None,
+            JoinType::RightSemi, q_left.clone(), q_right.clone(), MergeTestOpts { qual: Some(qual.clone()), ..MergeTestOpts::int4(true) },
         );
         let mut gen_q = custom_merge_op(
-            JoinType::RightSemi, q_left, q_right, TypeId::INT4, TypeId::INT4, false, false, Some(qual), false, None,
+            JoinType::RightSemi, q_left, q_right, MergeTestOpts { qual: Some(qual), ..MergeTestOpts::int4(false) },
         );
         assert_eq!(drain(&mut fast_q, ex)?, want_q);
         assert_eq!(drain(&mut gen_q, ex)?, want_q);
@@ -305,7 +331,7 @@ fn right_semi_merge_join_fast_and_general_paths() -> Result<()> {
         // Direct projection for RightSemi emits projected inner row only.
         let proj_inner = ProjSlot::compile(&[BoundExpr::input_ref(3, TypeId::INT4)], 2, 2).expect("proj_inner");
         let mut fast_p = custom_merge_op(
-            JoinType::RightSemi, left, right, TypeId::INT4, TypeId::INT4, false, false, None, true, Some(proj_inner),
+            JoinType::RightSemi, left, right, MergeTestOpts { proj: Some(proj_inner), ..MergeTestOpts::int4(true) },
         );
         assert_eq!(
             drain(&mut fast_p, ex)?,
@@ -319,12 +345,8 @@ fn right_semi_merge_join_fast_and_general_paths() -> Result<()> {
             (sample, Vec::new()),
             (Vec::new(), Vec::new()),
         ] {
-            let mut f = custom_merge_op(
-                JoinType::RightSemi, l.clone(), r.clone(), TypeId::INT4, TypeId::INT4, false, false, None, true, None,
-            );
-            let mut g = custom_merge_op(
-                JoinType::RightSemi, l, r, TypeId::INT4, TypeId::INT4, false, false, None, false, None,
-            );
+            let mut f = custom_merge_op(JoinType::RightSemi, l.clone(), r.clone(), MergeTestOpts::int4(true));
+            let mut g = custom_merge_op(JoinType::RightSemi, l, r, MergeTestOpts::int4(false));
             assert!(drain(&mut f, ex)?.is_empty());
             assert!(drain(&mut g, ex)?.is_empty());
         }

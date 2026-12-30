@@ -3,7 +3,7 @@
 use pgarbor_catalog::index_am::VectorMetric;
 use pgarbor_common::Result;
 
-use super::cache::{search_cached_flat_f32, HnswSearchScratch, HNSW_SCRATCH};
+use super::cache::{search_cached_flat_f32, CachedFlatQuery, HnswSearchScratch, HNSW_SCRATCH};
 use super::codec::node_key_stack;
 use super::hnsw_mem::{MaxDistIdx, MinDistIdx, METRIC_COSINE, METRIC_IP, METRIC_L1, METRIC_L2};
 use super::hnsw_search::HnswSearch;
@@ -144,27 +144,27 @@ impl HnswSearch {
                     match (graph.metric, query) {
                         (VectorMetric::Cosine, PreparedQuery::CosineUnit { unit, is_zero, .. }) => {
                             search_cached_flat_f32::<METRIC_COSINE>(
-                                graph, unit, *is_zero, ef, vis, cands_f32, results_f32, out_keys_f32,
+                                graph, CachedFlatQuery { q: unit, query_is_zero: *is_zero, ef }, vis, cands_f32, results_f32, out_keys_f32,
                             )
                         }
                         (VectorMetric::L2, PreparedQuery::Dense(q)) => {
                             search_cached_flat_f32::<METRIC_L2>(
-                                graph, q, false, ef, vis, cands_f32, results_f32, out_keys_f32,
+                                graph, CachedFlatQuery { q, query_is_zero: false, ef }, vis, cands_f32, results_f32, out_keys_f32,
                             )
                         }
                         (VectorMetric::InnerProduct, PreparedQuery::Dense(q)) => {
                             search_cached_flat_f32::<METRIC_IP>(
-                                graph, q, false, ef, vis, cands_f32, results_f32, out_keys_f32,
+                                graph, CachedFlatQuery { q, query_is_zero: false, ef }, vis, cands_f32, results_f32, out_keys_f32,
                             )
                         }
                         (VectorMetric::L1, PreparedQuery::Dense(q)) => {
                             search_cached_flat_f32::<METRIC_L1>(
-                                graph, q, false, ef, vis, cands_f32, results_f32, out_keys_f32,
+                                graph, CachedFlatQuery { q, query_is_zero: false, ef }, vis, cands_f32, results_f32, out_keys_f32,
                             )
                         }
                         _ => {
                             search_cached_flat_f32::<METRIC_L2>(
-                                graph, &[], true, ef, vis, cands_f32, results_f32, out_keys_f32,
+                                graph, CachedFlatQuery { q: &[], query_is_zero: true, ef }, vis, cands_f32, results_f32, out_keys_f32,
                             )
                         }
                     }

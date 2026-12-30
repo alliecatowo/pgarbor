@@ -96,6 +96,8 @@ dbg_macro = "deny"
 result_large_err = "deny"
 undocumented_unsafe_blocks = "deny"
 missing_safety_doc = "deny"
+too_many_arguments = "deny"
+allow_attributes_without_reason = "deny"
 
 [profile.dev]
 debug = 0

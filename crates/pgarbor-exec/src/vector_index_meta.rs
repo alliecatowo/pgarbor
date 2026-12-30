@@ -319,17 +319,23 @@ pub(super) fn random_level(m: usize, rng: &mut u64) -> u32 {
     (-u.ln() * m_l).floor().min(16.0) as u32
 }
 
+/// Entry point for disk-backed HNSW layer search.
+pub(super) struct LayerEntryElem {
+    pub(super) id: u64,
+    pub(super) dist: f64,
+    pub(super) elem: Elem,
+}
+
 /// Greedy search for the single nearest neighbor at `layer`.
 pub(super) fn hnsw_search_layer_greedy(
     ex: &mut Executor,
     idx_oid: Oid,
     metric: VectorMetric,
     query: &Elem,
-    mut cur_id: u64,
-    mut cur_dist: f64,
-    mut cur_elem: Elem,
+    entry: LayerEntryElem,
     layer: usize,
 ) -> Result<(u64, f64, Elem)> {
+    let LayerEntryElem { id: mut cur_id, dist: mut cur_dist, elem: mut cur_elem } = entry;
     let is_bit = metric.is_bit();
     while let Some(cur_node) = load_hnsw_node(ex, idx_oid, cur_id, is_bit)? {
         let Some(neighbors) = cur_node.neighbors.get(layer) else {
@@ -364,12 +370,11 @@ pub(super) fn hnsw_search_layer(
     idx_oid: Oid,
     metric: VectorMetric,
     query: &Elem,
-    entry_id: u64,
-    entry_dist: f64,
-    entry_elem: Elem,
+    entry: LayerEntryElem,
     ef: usize,
     layer: usize,
 ) -> Result<LayerSearchResult> {
+    let LayerEntryElem { id: entry_id, dist: entry_dist, elem: entry_elem } = entry;
     let is_bit = metric.is_bit();
     let ef = ef.max(1);
     let mut visited = FastU64Set::with_capacity(ef.saturating_mul(4).max(64));

@@ -37,25 +37,20 @@ pub(crate) fn called_directly(symbol: &str) -> PgError {
 }
 
 /// One firing. Rows have every column of the table, dropped ones included.
-struct Event<'a> {
-    trigger: &'a Trigger,
-    table: &'a TableDesc,
-    event: TriggerEvent,
-    old: Option<&'a [Datum]>,
-    new: Option<&'a [Datum]>,
+pub(crate) struct Event<'a> {
+    pub(crate) trigger: &'a Trigger,
+    pub(crate) table: &'a TableDesc,
+    pub(crate) event: TriggerEvent,
+    pub(crate) old: Option<&'a [Datum]>,
+    pub(crate) new: Option<&'a [Datum]>,
 }
 
 pub(crate) fn call(
     cx: &mut ExecContext,
     function: &Function,
-    trigger: &Trigger,
-    table: &TableDesc,
-    event: TriggerEvent,
-    old: Option<&[Datum]>,
-    new: Option<&[Datum]>,
+    firing: Event<'_>,
     updated: &[i16],
 ) -> Result<Option<Vec<Datum>>> {
-    let firing = Event { trigger, table, event, old, new };
     let _depth = crate::plfunc::DepthGuard::enter(crate::plfunc::TRIGGER_FRAME)?;
     cx.check_interrupts()?;
     let row = crate::plfunc::with_function_context(cx, function, |cx| {
@@ -74,7 +69,7 @@ pub(crate) fn call(
         out
     })?;
     // Like every trigger result, the row has the live columns only.
-    Ok(row.map(|row| table.cols.iter().zip(row).filter(|(c, _)| !c.dropped).map(|(_, v)| v).collect()))
+    Ok(row.map(|row| firing.table.cols.iter().zip(row).filter(|(c, _)| !c.dropped).map(|(_, v)| v).collect()))
 }
 
 /// C's `elog(ERROR)`.

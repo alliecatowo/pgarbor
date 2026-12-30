@@ -142,14 +142,61 @@ fn server_log_connections(shared: &Shared) -> pgarbor::guc_derive::LogConnection
         .unwrap_or_default()
 }
 
-fn format_peer_host(peer: &crate::transport::PeerInfo) -> String {
+fn server_log_hostname(shared: &Shared) -> bool {
+    shared
+        .db
+        .server_setting("log_hostname")
+        .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten())
+        .unwrap_or(false)
+}
+
+fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
+        other => other,
+    }
+}
+
+/// Safe, non-blocking hosts-file lookup for `log_hostname = on` (avoids `unsafe` FFI and DNS hangs).
+fn lookup_hosts_content(contents: &str, ip: std::net::IpAddr) -> Option<String> {
+    let target = canonical_ip(ip);
+    for raw in contents.lines() {
+        let line = raw.split('#').next().unwrap_or("");
+        let mut parts = line.split_whitespace();
+        let Some(addr_str) = parts.next() else { continue };
+        let Ok(entry_ip) = addr_str.parse::<std::net::IpAddr>() else { continue };
+        if canonical_ip(entry_ip) == target
+            && let Some(name) = parts.next().filter(|h| !h.is_empty())
+        {
+            return Some(name.to_owned());
+        }
+    }
+    None
+}
+
+fn reverse_dns(ip: std::net::IpAddr) -> Option<String> {
+    #[cfg(unix)]
+    let path = "/etc/hosts";
+    #[cfg(windows)]
+    let path = r"C:\Windows\System32\drivers\etc\hosts";
+    #[cfg(not(any(unix, windows)))]
+    return None;
+    let contents = std::fs::read_to_string(path).ok()?;
+    lookup_hosts_content(&contents, ip)
+}
+
+fn format_peer_host(peer: &crate::transport::PeerInfo, log_hostname: bool) -> String {
     if peer.is_unix {
         "host=[local]".to_owned()
-    } else if let Some(addr) = peer.client_addr() {
-        match peer.client_port() {
-            Some(port) => format!("host={addr} port={port}"),
-            None => format!("host={addr}"),
-        }
+    } else if let Some(sock_addr) = peer.addr {
+        let label = if log_hostname {
+            reverse_dns(sock_addr.ip())
+                .map(|h| escape_log_controls(&h))
+                .unwrap_or_else(|| sock_addr.ip().to_string())
+        } else {
+            sock_addr.ip().to_string()
+        };
+        format!("host={label} port={}", sock_addr.port())
     } else {
         "host=[local]".to_owned()
     }
@@ -194,7 +241,8 @@ fn log_disconnection(
     let rem = ms % 1_000;
     let user = escape_log_controls(session.user_name());
     let db = escape_log_controls(session.database_name());
-    let host = format_peer_host(peer);
+    let log_hostname = session.setting("log_hostname").ok().as_deref() == Some("on");
+    let host = format_peer_host(peer, log_hostname);
     session.database().server_log(&format!(
         "LOG:  disconnection: session time: {h}:{m:02}:{s:02}.{rem:03} user={user} database={db} {host}"
     ));
@@ -307,7 +355,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     let mut io = ConnIo::new(accepted.stream, conn_id, &shared.config)?;
     io.reader.prepend(&accepted.prefetched);
     if conn_log.receipt {
-        let host = format_peer_host(io.peer());
+        let host = format_peer_host(io.peer(), server_log_hostname(shared));
         shared.db.server_log(&format!("LOG:  connection received: {host}"));
     }
     let startup = match crate::startup_flow::negotiate_with_gss(&mut io, shared, deadline, accepted.saw_gss) {

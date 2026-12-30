@@ -133,6 +133,14 @@ pub(crate) struct JoinRelPair {
     pub jointype: JoinType,
 }
 
+/// Relation pair and join type for [`PlannerInfo::get_memoize_path`].
+#[derive(Clone, Copy)]
+struct MemoizeJoinPair {
+    outerrel: RelId,
+    innerrel: RelId,
+    jointype: JoinType,
+}
+
 /// Shared join target, type, and extra metadata for path-trial helpers.
 #[derive(Clone, Copy)]
 struct JoinStep<'a, 'b> {
@@ -295,8 +303,8 @@ impl PlannerInfo {
     }
 
     /// PG `get_memoize_path`.
-    fn get_memoize_path(&self, st: &PlannerState, rels: JoinRelPair, inner_path: &Rc<Path>, outer_path: &Path, extra: &JoinPathExtraData) -> Result<Option<Rc<Path>>> {
-        let JoinRelPair { outerrel, innerrel, jointype, .. } = rels;
+    fn get_memoize_path(&self, st: &PlannerState, rels: MemoizeJoinPair, inner_path: &Rc<Path>, outer_path: &Path, extra: &JoinPathExtraData) -> Result<Option<Rc<Path>>> {
+        let MemoizeJoinPair { outerrel, innerrel, jointype } = rels;
         if !st.ctx.options.enable_memoize || self.rels[outer_path.parent].rows < 2.0 {
             return Ok(None);
         }

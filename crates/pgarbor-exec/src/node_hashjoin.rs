@@ -660,6 +660,8 @@ mod probe;
 
 pub use self::build::build_hash_join;
 use self::build::{eval_key, HashJoinOp, OuterEntry};
+#[cfg(test)]
+use self::build::HashJoinSpec;
 use self::probe::{Phase, Probe};
 #[cfg(test)]
 use pgarbor_plan::plan::JoinType;

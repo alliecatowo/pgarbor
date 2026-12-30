@@ -114,6 +114,15 @@ pub fn lookup(cx: &ExecContext, oid: Oid) -> Result<Function> {
         .ok_or_else(|| PgError::internal(format!("cache lookup failed for function {oid}")))
 }
 
+/// Call-site result shape, collation, and evaluation flags shared by routine dispatchers.
+#[derive(Clone, Copy, Debug)]
+pub struct CallShape {
+    pub result_type: TypeId,
+    pub collation: Oid,
+    pub want_set: bool,
+    pub const_args: bool,
+}
+
 /// Call user function `oid` (module docs). `arg_types` are the static types of the evaluated
 /// arguments (resolved polymorphic types), `result_type` the call's resolved result type and
 /// `collation` its input collation (0 = the database default).
@@ -126,10 +135,11 @@ pub fn call_user_function(
     want_set: bool,
     collation: Oid,
 ) -> Result<CallOutput> {
-    call_user_function_shaped(cx, oid, args, arg_types, result_type, want_set, false, collation)
+    let shape = CallShape { result_type, collation, want_set, const_args: false };
+    call_user_function_shaped(cx, oid, args, arg_types, shape)
 }
 
-/// Like `call_user_function`; `const_args` says the call's argument expressions are all constants at the
+/// Like `call_user_function`; `shape.const_args` says the call's argument expressions are all constants at the
 /// call site, which is when PG evaluates the call at plan time (IMMUTABLE) or inlines it with the constants
 /// folded (other volatilities). See `call_sql_function`.
 pub fn call_user_function_shaped(
@@ -137,14 +147,11 @@ pub fn call_user_function_shaped(
     oid: Oid,
     args: Vec<Datum>,
     arg_types: Vec<TypeId>,
-    result_type: TypeId,
-    want_set: bool,
-    const_args: bool,
-    collation: Oid,
+    shape: CallShape,
 ) -> Result<CallOutput> {
     let f = lookup(cx, oid)?;
     crate::perm::require_call(cx, &f)?;
-    call_checked_function(cx, f, args, arg_types, result_type, want_set, const_args, collation)
+    call_checked_function(cx, f, args, arg_types, shape)
 }
 
 /// Call the language validator `validator`, a user function, for the new routine `func` (the end of PG
@@ -157,7 +164,8 @@ pub(crate) fn validate_function(cx: &mut ExecContext, validator: Oid, func: Oid)
     let null_is_void = checker.ret == pgarbor_types::oids::VOID && checker.language != pgarbor_catalog::builtin::LANG_SQL;
     let ret = TypeId::of(checker.ret);
     let oid_type = vec![TypeId::of(pgarbor_types::oids::OID)];
-    let call = |cx: &mut ExecContext| call_checked_function(cx, checker, vec![Datum::Oid(func)], oid_type, ret, false, false, 0);
+    let shape = CallShape { result_type: ret, collation: 0, want_set: false, const_args: false };
+    let call = |cx: &mut ExecContext| call_checked_function(cx, checker, vec![Datum::Oid(func)], oid_type, shape);
     let out = if cx.se.env.check_function_bodies() { with_proconfig(cx, &routine, call)? } else { call(cx)? };
     if out.into_scalar().is_null() && !null_is_void {
         return Err(PgError::internal(format!("function {validator} returned NULL")));
@@ -187,7 +195,8 @@ pub(crate) fn validate_options(cx: &mut ExecContext, check: &pgarbor_catalog::dd
     let ret = TypeId::of(f.ret);
     let args = vec![pgarbor_catalog::vrel::rowbuild::d::text_array(&check.options), Datum::Oid(check.catalog)];
     let types = vec![TypeId::TEXT_ARRAY, TypeId::of(pgarbor_types::oids::OID)];
-    let out = call_checked_function(cx, f, args, types, ret, false, false, 0)?;
+    let shape = CallShape { result_type: ret, collation: 0, want_set: false, const_args: false };
+    let out = call_checked_function(cx, f, args, types, shape)?;
     if out.into_scalar().is_null() && !null_is_void {
         return Err(PgError::internal(format!("function {} returned NULL", check.validator)));
     }
@@ -200,11 +209,9 @@ pub(crate) fn call_checked_function(
     f: Function,
     args: Vec<Datum>,
     arg_types: Vec<TypeId>,
-    result_type: TypeId,
-    want_set: bool,
-    const_args: bool,
-    collation: Oid,
+    shape: CallShape,
 ) -> Result<CallOutput> {
+    let CallShape { result_type, collation, want_set, const_args: _ } = shape;
     if f.strict && args.iter().any(|a| a.is_null()) {
         return Ok(if want_set || f.retset { CallOutput::Set(Vec::new()) } else { CallOutput::Scalar(Datum::Null) });
     }
@@ -223,7 +230,8 @@ pub(crate) fn call_checked_function(
         let engine = cx.se.env.snapshot().language(f.language).map(|l| l.engine());
         let out = match engine {
             Some(LanguageEngine::Sql) => crate::stat_counts::call(cx, f.oid, false, |cx| {
-                call_sql_function(cx, &f, &args, &arg_types, result_type, body_collation(collation), want_set, const_args)
+                let sql_shape = CallShape { collation: body_collation(collation), ..shape };
+                call_sql_function(cx, &f, &args, &arg_types, sql_shape)
             }),
             Some(LanguageEngine::PlPgSql) => crate::stat_counts::call(cx, f.oid, true, |cx| {
                 crate::plpgsql::call_function(cx, &f, args, arg_types, result_type, body_collation(collation))
@@ -233,7 +241,15 @@ pub(crate) fn call_checked_function(
             }
             Some(LanguageEngine::C) => match &f.probin {
                 Some(file) if pgarbor_catalog::native::bundled(file).is_none() => {
-                    crate::native::call(cx, file, &f.body, &args, &arg_types, result_type, want_set, collation)
+                    crate::native::call(cx, crate::native::NativeCallSpec {
+                        file,
+                        symbol: &f.body,
+                        args: &args,
+                        arg_types: &arg_types,
+                        result_type,
+                        want_set,
+                        collation,
+                    })
                 }
                 _ => crate::internal_fn::call_extension(cx, &f, &args, want_set, collation),
             },

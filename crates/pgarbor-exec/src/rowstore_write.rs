@@ -63,19 +63,25 @@ pub(super) fn encode_plain_row_to_buf(td: &TableDesc, row: &[Datum], out: &mut V
     Some(size as u32)
 }
 
+/// Pre-allocated placement metadata for [`put_plain_heap`].
+struct AllocatedRow {
+    rowid: u64,
+    slot: u64,
+    moved: bool,
+    cid: u32,
+}
+
 /// Write a pre-encoded plain tuple stored at `scratch.0[HEADER_RESERVE..tuple_end]` (no TOAST,
 /// no stamps) by encoding the `RowHeader` directly in front of it with zero extra allocation or
 /// tuple copy.
 fn put_plain_heap(
     ex: &mut Executor,
     td: &TableDesc,
-    rowid: u64,
-    slot: u64,
-    moved: bool,
-    cid: u32,
+    alloc: AllocatedRow,
     scratch: &mut Vec<u8>,
     tuple_end: usize,
 ) -> Result<()> {
+    let AllocatedRow { rowid, slot, moved, cid } = alloc;
     let header = RowHeader { moved, ..RowHeader::new(ex.txn().write_xid(), cid, slot) };
     header.encode_with(rowid, &[], scratch);
     let hdr_len = scratch.len() - tuple_end;
@@ -112,7 +118,7 @@ pub fn insert_heap(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u
         let cid = ex.output_command()?;
         let new = ex.txn().alloc_rows(td.oid, &[size], td.fill_reserve)?;
         let &(rowid, slot, moved) = new.rows.first().ok_or_else(|| PgError::internal("no row id was allocated"))?;
-        put_plain_heap(ex, td, rowid, slot, moved, cid, &mut scratch.0, tuple_end)?;
+        put_plain_heap(ex, td, AllocatedRow { rowid, slot, moved, cid }, &mut scratch.0, tuple_end)?;
         return Ok(rowid);
     }
     drop(scratch);
@@ -149,7 +155,7 @@ pub(crate) fn insert_heap_allocated(
     if encode_plain_row_to_buf(td, row, &mut scratch.0).is_some() {
         let tuple_end = scratch.0.len();
         let cid = ex.output_command()?;
-        return put_plain_heap(ex, td, rowid, slot, moved, cid, &mut scratch.0, tuple_end);
+        return put_plain_heap(ex, td, AllocatedRow { rowid, slot, moved, cid }, &mut scratch.0, tuple_end);
     }
     drop(scratch);
     let tuple = encode_for_storage(ex, td, row)?;
@@ -289,7 +295,13 @@ pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, cha
 /// (takes the key lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
     let anywhere = Placement { heap_only: false };
-    write_row_locked(ex, td, rowid, row, LockMode::ForUpdate, anywhere, &[], None, false)
+    write_row_locked(
+        ex,
+        td,
+        rowid,
+        row,
+        WriteRowOpts { mode: LockMode::ForUpdate, placement: anywhere, computed: &[], known_header: None, lock_held: false },
+    )
 }
 
 /// Where an UPDATE may put the new version.
@@ -307,23 +319,29 @@ impl Placement {
     }
 }
 
+/// Options controlling locking and placement for [`write_row_locked`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WriteRowOpts<'a> {
+    pub(crate) mode: LockMode,
+    pub(crate) placement: Placement,
+    pub(crate) computed: &'a [i16],
+    pub(crate) known_header: Option<RowHeader>,
+    pub(crate) lock_held: bool,
+}
+
 /// Store a row using the mode selected by the current UPDATE: `ForNoKeyUpdate` if the key stays, which the
 /// replaced version tells others. When the caller already locked `rowid` and read its header, pass
 /// `known_header` to skip the redundant `current_version` lookup; pass `lock_held = true` only when
 /// the caller already holds a lock on `row_key(td.oid, rowid)` at least as strong as `mode` and no
 /// nested command can have modified the row since locking.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_row_locked(
     ex: &mut Executor,
     td: &TableDesc,
     rowid: u64,
     row: &[Datum],
-    mode: LockMode,
-    placement: Placement,
-    computed: &[i16],
-    known_header: Option<RowHeader>,
-    lock_held: bool,
+    opts: WriteRowOpts<'_>,
 ) -> Result<()> {
+    let WriteRowOpts { mode, placement, computed, known_header, lock_held } = opts;
     let tuple = encode_for_storage(ex, td, row)?;
     let old = match known_header {
         Some(header) => Some(header),

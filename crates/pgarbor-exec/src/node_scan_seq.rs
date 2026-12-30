@@ -323,10 +323,12 @@ impl RowSource for SeqScanSource {
                 let item = self.cursor.next_row_fast_into(
                     ex,
                     &self.td,
-                    self.needed.as_deref(),
-                    self.need_version,
-                    self.need_tuple,
-                    self.single_col,
+                    rowstore::FastScanOpts {
+                        needed: self.needed.as_deref(),
+                        need_version: self.need_version,
+                        need_tuple: self.need_tuple,
+                        single_col: self.single_col,
+                    },
                     out,
                 )?;
                 pages.count(&self.reads, Some(&self.td));
