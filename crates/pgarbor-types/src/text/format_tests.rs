@@ -46,6 +46,7 @@ fn quote_ident_rules() {
     assert_eq!(quote_identifier("1abc").unwrap(), "\"1abc\"");
     assert_eq!(quote_identifier_with("abc", true).unwrap(), "\"abc\"");
     assert_eq!(quote_identifier_with("_x1", true).unwrap(), "\"_x1\"");
+    assert_eq!(quote_identifier_with("", true).unwrap(), "\"\"");
     assert_eq!(quote_identifier_with("a\"b", true).unwrap(), "\"a\"\"b\"");
 }
 

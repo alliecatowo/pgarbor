@@ -169,6 +169,8 @@ pub struct TableColumns {
     pub names: Vec<String>,
     /// The table's name, for its whole row (`t.*`).
     pub table: String,
+    /// Mirrors `IoConfig::quote_all_identifiers`.
+    pub quote_all: bool,
 }
 
 impl ColumnNamer for TableColumns {
@@ -180,9 +182,13 @@ impl ColumnNamer for TableColumns {
             return system_column_name(col.attnum).map(str::to_string);
         }
         if col.attnum == 0 {
-            return pgarbor_types::text::format::quote_identifier(&self.table).ok().map(|table| format!("{table}.*"));
+            return pgarbor_types::text::format::quote_identifier_with(&self.table, self.quote_all)
+                .ok()
+                .map(|table| format!("{table}.*"));
         }
-        self.names.get(col.attnum as usize - 1).and_then(|n| pgarbor_types::text::format::quote_identifier(n).ok())
+        self.names
+            .get(col.attnum as usize - 1)
+            .and_then(|n| pgarbor_types::text::format::quote_identifier_with(n, self.quote_all).ok())
     }
     fn input_ref(&self, _index: u32) -> Option<String> {
         None
@@ -200,6 +206,8 @@ pub struct RangeColumns {
     /// `scopes[len-1-levels_up]` is the range table of that level: (alias, column names by attnum).
     pub scopes: Vec<Vec<(String, Vec<String>)>>,
     pub qualify: bool,
+    /// Mirrors `IoConfig::quote_all_identifiers`.
+    pub quote_all: bool,
 }
 
 impl RangeColumns {
@@ -219,7 +227,7 @@ impl RangeColumns {
     fn whole_row(&self, col: &ColumnRef) -> Option<String> {
         let level = self.scopes.len().checked_sub(1 + col.levels_up as usize)?;
         let (alias, _) = self.scopes.get(level)?.get((col.rt_index as usize).checked_sub(1)?)?;
-        Some(format!("{}.*", pgarbor_types::text::format::quote_identifier(alias).ok()?))
+        Some(format!("{}.*", pgarbor_types::text::format::quote_identifier_with(alias, self.quote_all).ok()?))
     }
 }
 
@@ -228,15 +236,15 @@ impl ColumnNamer for RangeColumns {
         if self.qualify || col.attnum == 0 {
             return self.outer_column(col);
         }
-        pgarbor_types::text::format::quote_identifier(self.entry(col)?.1).ok()
+        pgarbor_types::text::format::quote_identifier_with(self.entry(col)?.1, self.quote_all).ok()
     }
     fn outer_column(&self, col: &ColumnRef) -> Option<String> {
-        use pgarbor_types::text::format::quote_identifier;
+        use pgarbor_types::text::format::quote_identifier_with;
         if col.attnum == 0 {
             return self.whole_row(col);
         }
         let (alias, name) = self.entry(col)?;
-        Some(format!("{}.{}", quote_identifier(alias).ok()?, quote_identifier(name).ok()?))
+        Some(format!("{}.{}", quote_identifier_with(alias, self.quote_all).ok()?, quote_identifier_with(name, self.quote_all).ok()?))
     }
     fn column_name(&self, col: &ColumnRef) -> Option<String> {
         self.entry(col).map(|(_, name)| name.to_string())

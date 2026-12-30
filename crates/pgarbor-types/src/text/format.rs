@@ -335,9 +335,7 @@ fn value_str<'a>(ioc: &IoCtx, ty: TypeId, d: &'a Datum) -> Result<Cow<'a, str>> 
 
 fn quote_ident_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let s = text_of(first(args)?)?;
-    let quoted = quote_identifier_with(s, ctx.io.quote_all_identifiers)?;
-    super::size_limit::quote_ident_check(quoted.len(), s.len())?;
-    Ok(Datum::Text(quoted))
+    Ok(Datum::Text(quote_identifier_with(s, ctx.io.quote_all_identifiers)?))
 }
 
 fn quote_literal_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {

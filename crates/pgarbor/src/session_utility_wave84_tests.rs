@@ -80,3 +80,6 @@ fn wave84_hnsw_plpgsql_hash_subplan_and_obs_gucs_smoke() -> Result<()> {
     assert!(logs.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
     Ok(())
 }
+
+#[path = "session_utility_wave85_tests.rs"]
+mod session_utility_wave85_tests;

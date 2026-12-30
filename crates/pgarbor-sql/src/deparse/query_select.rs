@@ -259,7 +259,7 @@ impl<'e> Printer<'e> {
                 return Ok(format!("{}.{}", self.quote_ident(&ns.name)?, self.quote_ident(now)?));
             }
         }
-        self.env.qualified_class_name(oid)
+        self.env.qualified_class_name_with(oid, self.io.quote_all_identifiers)
     }
 
     fn query_body(

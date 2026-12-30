@@ -358,7 +358,7 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
         b.scopes.pop();
         bound
     })?;
-    let namer = TableColumns { names: post_names, table: owner_name };
+    let namer = TableColumns { names: post_names, table: owner_name, quote_all: false };
     let dctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default(), io: &IoConfig::default() };
     deparse_expr(&dctx, &bound)
 }

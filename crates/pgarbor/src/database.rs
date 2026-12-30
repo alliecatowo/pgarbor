@@ -289,7 +289,8 @@ impl Database {
         let weak = Arc::downgrade(&self.inner);
         Arc::new(move |message| {
             if let Some(inner) = weak.upgrade() {
-                emit_server_log(&inner, message);
+                let db = Database::background(inner);
+                db.server_log_at(crate::stmt_log::LogMessageLevel::from_prefix(message), message);
             }
         })
     }

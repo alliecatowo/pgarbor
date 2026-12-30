@@ -137,6 +137,8 @@ impl TrackedGucState {
                     | "client_encoding"
                     | "max_stack_depth"
                     | "composite_type_mismatch"
+                    | "array_nulls"
+                    | "quote_all_identifiers"
                     | "plan_cache_mode"
                     | "debug_discard_caches"
                     | "search_path"

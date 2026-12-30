@@ -384,6 +384,7 @@ pub fn deparse_rule_action(
     let outer = RangeColumns {
         scopes: vec![vec![("old".to_string(), rule_rows.to_vec()), ("new".to_string(), rule_rows.to_vec())]],
         qualify: true,
+        quote_all: io.quote_all_identifiers,
     };
     let mut p = Printer::new(env, io, opts, true);
     match stmt {

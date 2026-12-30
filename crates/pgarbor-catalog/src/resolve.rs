@@ -619,9 +619,14 @@ impl CatalogEnv {
     /// Unknown OID → XX000 `cache lookup failed for relation <oid>`.
     // CONTRACT
     pub fn qualified_class_name(&self, oid: Oid) -> Result<String> {
+        self.qualified_class_name_with(oid, false)
+    }
+
+    /// Like [`Self::qualified_class_name`], honoring `quote_all_identifiers` when `quote_all` is true.
+    pub fn qualified_class_name_with(&self, oid: Oid, quote_all: bool) -> Result<String> {
         let (ns, name, _) =
             self.snapshot().class_identity(oid).ok_or_else(|| crate::errors::cache_lookup_failed("relation", oid))?;
-        let quoted = pgarbor_types::text::format::quote_identifier(name)?;
+        let quoted = pgarbor_types::text::format::quote_identifier_with(name, quote_all)?;
         if self.relation_is_visible(oid)? {
             return Ok(quoted);
         }
@@ -630,7 +635,7 @@ impl CatalogEnv {
             .namespace(ns)
             .map(|n| n.name.as_str())
             .ok_or_else(|| crate::errors::cache_lookup_failed("namespace", ns))?;
-        Ok(format!("{}.{}", pgarbor_types::text::format::quote_identifier(ns_name)?, quoted))
+        Ok(format!("{}.{}", pgarbor_types::text::format::quote_identifier_with(ns_name, quote_all)?, quoted))
     }
 
     /// Schema-qualified-if-invisible name of a namespace object for messages and descriptions:

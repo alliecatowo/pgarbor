@@ -405,6 +405,7 @@ fn deparse_qual(
     let namer = RangeColumns {
         scopes: vec![vec![("old".to_string(), rows.to_vec()), ("new".to_string(), rows.to_vec())]],
         qualify: true,
+        quote_all: false,
     };
     let ctx = DeparseCtx { env, catalog: env, namer: &namer, opts, io: &pgarbor_types::IoConfig::default() };
     nesting::readable(deparse_expr_avoiding(&ctx, qual, &taken, crate::deparse::query::PRETTYINDENT_STD)?, parse_expr_text)

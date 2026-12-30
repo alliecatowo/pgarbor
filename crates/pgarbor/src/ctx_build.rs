@@ -60,7 +60,7 @@ const TXN_GUC_NAMES: [&str; 3] = [
     "default_transaction_deferrable",
 ];
 
-const IO_GUC_NAMES: [&str; 11] = [
+const IO_GUC_NAMES: [&str; 13] = [
     "DateStyle",
     "IntervalStyle",
     "extra_float_digits",
@@ -72,6 +72,8 @@ const IO_GUC_NAMES: [&str; 11] = [
     "server_encoding",
     "max_stack_depth",
     "composite_type_mismatch",
+    "array_nulls",
+    "quote_all_identifiers",
 ];
 
 const ENV_GUC_NAMES: [&str; 7] = [
@@ -140,8 +142,8 @@ struct GucDerivedDefaults {
     txn_slots: [usize; 3],
     txn_raw: [String; 3],
     txn_val: TxnOptions,
-    io_slots: [usize; 11],
-    io_raw: [String; 11],
+    io_slots: [usize; 13],
+    io_raw: [String; 13],
     io_val: IoConfig,
     env_slots: [usize; 7],
     env_raw: [String; 7],
@@ -257,7 +259,7 @@ fn guc_defaults() -> Option<&'static GucDerivedDefaults> {
 struct DerivedGucCache {
     owner: Weak<SessionShared>,
     txn: Option<([String; 3], TxnOptions)>,
-    io: Option<([String; 11], IoConfig)>,
+    io: Option<([String; 13], IoConfig)>,
     env: Option<([String; 7], StaticEnvGucs)>,
     plan: Option<([String; 43], PlanOptions)>,
     search_path: Option<(String, SearchPath)>,
@@ -327,7 +329,7 @@ pub(crate) fn cached_txn_defaults(handle: &SessionHandle, guc: &GucTable) -> Res
     Ok(val)
 }
 
-/// Cached `guc_derive::io_config`, checking the 11 raw slot strings directly with a
+/// Cached `guc_derive::io_config`, checking the 13 raw slot strings directly with a
 /// zero-allocation boot-default fast path.
 pub(crate) fn cached_io_config(handle: &SessionHandle, guc: &GucTable) -> Result<IoConfig> {
     let Some(d) = guc_defaults() else {
