@@ -68,6 +68,14 @@ fn wave87_timezone_abbreviations_activity_truncation_and_obs_e2e() -> Result<()>
     assert!(bad.is_some_and(|e| e.sqlstate.code() == "22023"), "expected 22023 for invalid tz abbrev set");
     s.simple_query("RESET timezone_abbreviations;")?;
 
+    // Session zone abbreviation (America/Montevideo MMT) takes precedence over DEFAULT_ABBREVS (PG 18.7 timestamptz.sql).
+    s.simple_query("SET timezone = 'America/Montevideo';")?;
+    assert_eq!(
+        scalar_text(&mut s, "SELECT ('1912-01-01 00:00 MMT'::timestamptz AT TIME ZONE 'UTC')::text")?,
+        "1912-01-01 03:44:51"
+    );
+    s.simple_query("RESET timezone;")?;
+
     // 4. Vacuum cutoff GUCs & timing flags smoke.
     s.simple_query("CREATE TABLE w87_v(id int); INSERT INTO w87_v VALUES (1);")?;
     s.simple_query("SET vacuum_failsafe_age = 1600000000; SET vacuum_freeze_table_age = 150000000;")?;

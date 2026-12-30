@@ -456,16 +456,28 @@ pub fn abbrevs_for_set_at(set: TzAbbrevSet, utc_ts: i64) -> Result<Vec<ZoneListi
     Ok(out)
 }
 
-/// Resolve `word` strictly against the configured `timezone_abbreviations` table (used before
-/// `decode_special` in `decode::classify` to match PG 18.7 `datetime.c:1323-1329`).
-pub(super) fn classify_abbrev(set: TzAbbrevSet, word: &str) -> Result<Option<ZoneSpec>> {
+/// Resolve `word` strictly against the session timezone's abbreviations and then the configured
+/// `timezone_abbreviations` table (used before `decode_special` in `decode::classify` to match
+/// PG 18.7 `datetime.c:1323-1329` `DecodeTimezoneAbbrev`).
+pub(super) fn classify_abbrev(setting: &TimeZoneSetting, set: TzAbbrevSet, word: &str) -> Result<Option<ZoneSpec>> {
+    if let TimeZoneSetting::Named(zone_name) = setting {
+        let alphabetic = word.bytes().all(|c| c.is_ascii_alphabetic());
+        if alphabetic && session_zone(zone_name)?.knows_abbrev(word) {
+            return Ok(Some(ZoneSpec::Region(format!("{zone_name}{ABBREV_SEPARATOR}{word}"))));
+        }
+    }
+    if let TimeZoneSetting::Fixed { name: zone_name, secs_east } = setting
+        && !word.is_empty() && fixed_abbrev(zone_name, *secs_east).eq_ignore_ascii_case(word)
+    {
+        return Ok(Some(ZoneSpec::Fixed { secs_east: *secs_east, abbrev: Some(word.to_ascii_uppercase()) }));
+    }
     let Some((abbrev, secs_east, _dst, zone)) = find_abbrev_in(set, word) else {
         return Ok(None);
     };
     if zone.is_empty() {
         Ok(Some(ZoneSpec::Fixed { secs_east, abbrev: Some(abbrev.to_string()) }))
     } else {
-        Ok(Some(ZoneSpec::Region(abbrev.to_ascii_uppercase())))
+        Ok(Some(ZoneSpec::Region(word.to_string())))
     }
 }
 

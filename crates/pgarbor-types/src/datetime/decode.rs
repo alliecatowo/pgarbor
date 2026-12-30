@@ -215,7 +215,7 @@ pub(super) fn decode_special(tok: &str) -> Option<Kw> {
 /// e.g. `SAT` is `+09:30` under `Australia` rather than Saturday), then `decode_special`, then full
 /// zone/POSIX lookup. A word that is neither is `Kw::Unknown` (PG: `pg_tzset` failed -> BAD_FORMAT).
 pub(super) fn classify(setting: &TimeZoneSetting, abbrev_set: TzAbbrevSet, text: &str) -> R<Kw> {
-    if let Some(spec) = super::tz::classify_abbrev(abbrev_set, text)? {
+    if let Some(spec) = super::tz::classify_abbrev(setting, abbrev_set, text)? {
         return Ok(match spec {
             ZoneSpec::Fixed { secs_east, .. } => Kw::Tz(secs_east),
             ZoneSpec::Region(n) => Kw::Region(n),
