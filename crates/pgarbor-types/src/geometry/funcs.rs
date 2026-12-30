@@ -159,8 +159,21 @@ fn circle_polygon_distance(c: Circle, points: &[Point]) -> Result<Datum> {
 }
 
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
-    let function: ScalarFn = match proc.prosrc {
-        // Points.
+    let function: ScalarFn = lookup_point(proc.prosrc)
+        .or_else(|| lookup_line(proc.prosrc))
+        .or_else(|| lookup_lseg(proc.prosrc))
+        .or_else(|| lookup_close_dist(proc.prosrc))
+        .or_else(|| lookup_on_inter(proc))
+        .or_else(|| lookup_box(proc.prosrc))
+        .or_else(|| lookup_path(proc.prosrc))
+        .or_else(|| lookup_poly(proc.prosrc))
+        .or_else(|| lookup_circle(proc))?;
+    Some(FuncImpl::Scalar(function))
+}
+
+fn lookup_point(prosrc: &str) -> Option<ScalarFn> {
+    // Points.
+    let function: ScalarFn = match prosrc {
         "point_add" => |a, _| out_point(ops::point_add(point(a, 0)?, point(a, 1)?)?),
         "point_sub" => |a, _| out_point(ops::point_sub(point(a, 0)?, point(a, 1)?)?),
         "point_mul" => |a, _| out_point(ops::point_mul(point(a, 0)?, point(a, 1)?)?),
@@ -178,8 +191,14 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "construct_point" => |a, _| out_point(pt(float(a, 0)?, float(a, 1)?)),
         "points_box" => |a, _| out_box(box_from(point(a, 0)?, point(a, 1)?)),
         "point_box" => |a, _| out_box(box_from(point(a, 0)?, point(a, 0)?)),
+        _ => return None,
+    };
+    Some(function)
+}
 
-        // Lines.
+fn lookup_line(prosrc: &str) -> Option<ScalarFn> {
+    // Lines.
+    let function: ScalarFn = match prosrc {
         "line_construct_pp" => |a, _| {
             let (p, q) = (point(a, 0)?, point(a, 1)?);
             if ops::point_eq(p, q) {
@@ -198,8 +217,14 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "line_eq" => |a, _| out_bool(ops::line_eq(line(a, 0)?, line(a, 1)?)?),
         "line_distance" => |a, _| out_float(ops::line_distance(line(a, 0)?, line(a, 1)?)?),
         "line_interpt" => |a, _| out_maybe_point(ops::line_intersection(line(a, 0)?, line(a, 1)?)?),
+        _ => return None,
+    };
+    Some(function)
+}
 
-        // Segments.
+fn lookup_lseg(prosrc: &str) -> Option<ScalarFn> {
+    // Segments.
+    let function: ScalarFn = match prosrc {
         "lseg_construct" => |a, _| out_lseg(point(a, 0)?, point(a, 1)?),
         "lseg_length" => |a, _| out_float(ops::seg_length(lseg(a, 0)?)?),
         "lseg_center" => |a, _| {
@@ -231,7 +256,13 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "lseg_gt" => |a, _| segs(a, fgt),
         "lseg_ge" => |a, _| segs(a, fge),
         "lseg_distance" => |a, _| out_float(ops::closest_seg_to_seg(lseg(a, 0)?, lseg(a, 1)?)?.1),
+        _ => return None,
+    };
+    Some(function)
+}
 
+fn lookup_close_dist(prosrc: &str) -> Option<ScalarFn> {
+    let function: ScalarFn = match prosrc {
         // Closest points.
         "close_pl" => |a, _| {
             let (p, distance) = ops::closest_on_line(line(a, 1)?, point(a, 0)?)?;
@@ -275,8 +306,14 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "dist_polyp" => |a, _| out_float(ops::polygon_distance_to_point(polygon(a, 0)?, point(a, 1)?)?),
         "dist_cpoly" => |a, _| circle_polygon_distance(circle(a, 0)?, polygon(a, 1)?),
         "dist_polyc" => |a, _| circle_polygon_distance(circle(a, 1)?, polygon(a, 0)?),
+        _ => return None,
+    };
+    Some(function)
+}
 
-        // Containment and intersection across types.
+fn lookup_on_inter(proc: &BuiltinProc) -> Option<ScalarFn> {
+    // Containment and intersection across types.
+    let function: ScalarFn = match proc.prosrc {
         "on_pl" => |a, _| out_bool(ops::line_contains(line(a, 1)?, point(a, 0)?)?),
         "on_ps" => |a, _| out_bool(ops::seg_contains(lseg(a, 1)?, point(a, 0)?)?),
         "on_pb" => |a, _| out_bool(ops::box_contains_point(boxv(a, 1)?, point(a, 0)?)),
@@ -300,8 +337,14 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "inter_sl" => |a, _| out_bool(ops::seg_line_intersection(lseg(a, 0)?, line(a, 1)?)?.is_some()),
         "inter_sb" => |a, _| out_bool(ops::box_meets_seg(boxv(a, 1)?, lseg(a, 0)?)?),
         "inter_lb" => |a, _| out_bool(ops::box_meets_line(boxv(a, 1)?, line(a, 0)?)?),
+        _ => return None,
+    };
+    Some(function)
+}
 
-        // Boxes.
+fn lookup_box(prosrc: &str) -> Option<ScalarFn> {
+    // Boxes.
+    let function: ScalarFn = match prosrc {
         "box_same" => |a, _| boxes(a, |p, q| ops::point_eq(p.high, q.high) && ops::point_eq(p.low, q.low)),
         "box_overlap" => |a, _| boxes(a, ops::box_overlap),
         "box_contain" => |a, _| boxes(a, ops::box_contains),
@@ -360,8 +403,14 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
             let center = ops::box_center(b)?;
             out_circle(center, ops::distance(center, b.high)?)
         },
+        _ => return None,
+    };
+    Some(function)
+}
 
-        // Paths.
+fn lookup_path(prosrc: &str) -> Option<ScalarFn> {
+    // Paths.
+    let function: ScalarFn = match prosrc {
         "path_area" => |a, _| {
             let (points, closed) = path(a, 0)?;
             out_maybe_float(if closed { Some(ops::shoelace_area(points)?) } else { None })
@@ -410,8 +459,14 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
             }
             Ok(value(Geo::Polygon(points.to_vec())))
         },
+        _ => return None,
+    };
+    Some(function)
+}
 
-        // Polygons.
+fn lookup_poly(prosrc: &str) -> Option<ScalarFn> {
+    // Polygons.
+    let function: ScalarFn = match prosrc {
         "poly_path" => |a, _| out_path(true, polygon(a, 0)?.to_vec()),
         "poly_npoints" => |a, _| out_count(polygon(a, 0)?.len()),
         "poly_box" | "spg_poly_quad_compress" => |a, _| out_box(ops::bounding_box(polygon(a, 0)?)),
@@ -441,8 +496,14 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
             }
             out_maybe_float(ops::outlines_distance(p, true, q, true)?)
         },
+        _ => return None,
+    };
+    Some(function)
+}
 
-        // Circles.
+fn lookup_circle(proc: &BuiltinProc) -> Option<ScalarFn> {
+    // Circles.
+    let function: ScalarFn = match proc.prosrc {
         "cr_circle" => |a, _| out_circle(point(a, 0)?, float(a, 1)?),
         "circle_center" => |a, _| out_point(circle(a, 0)?.center),
         "circle_radius" => |a, _| out_float(circle(a, 0)?.radius),
@@ -518,5 +579,5 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "" if proc.oid == 1544 => |a, _| Ok(value(Geo::Polygon(ops::circle_polygon(12, circle(a, 0)?)?))),
         _ => return None,
     };
-    Some(FuncImpl::Scalar(function))
+    Some(function)
 }
