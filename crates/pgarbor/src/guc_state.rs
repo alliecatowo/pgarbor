@@ -208,7 +208,7 @@ pub(super) fn assign(inner: &mut GucInner, idx: usize, value: String, source: Gu
 }
 
 /// Save the prior value for rollback. A local assignment outside a transaction is a no-op.
-pub(super) fn record_assignment(saved: &mut Vec<GucSaved>, level: usize, name: String, prior: (String, GucSource), scope: GucScope) -> bool {
+fn record_assignment(saved: &mut Vec<GucSaved>, level: usize, name: String, prior: (String, GucSource), scope: GucScope) -> bool {
     if level > 0 {
         let found = saved.iter().position(|e| e.level == level && e.name == name);
         match (found, scope) {

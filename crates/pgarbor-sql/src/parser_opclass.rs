@@ -225,7 +225,10 @@ pub(crate) fn consume_conflict_opclass_params(
                         return Err(syntax_error::token_problem(&num, src));
                     }
                 }
-                Token::Number(_, _) | Token::SingleQuotedString(_) => {}
+                Token::Number(_, _)
+                | Token::SingleQuotedString(_)
+                | Token::EscapedStringLiteral(_)
+                | Token::DollarQuotedString(_) => {}
                 Token::Word(w) if !w.value.is_empty() => {}
                 _ => return Err(syntax_error::token_problem(&val, src)),
             }

@@ -40,4 +40,22 @@ impl<'a> CatalogTxn<'a> {
         })?;
         Ok(checks)
     }
+
+    /// Return the FDW validator check for a single newly added foreign column's `OPTIONS`.
+    /// Built-in validators run immediately; PL/SQL validators return `Some(OptionCheck)`.
+    pub fn check_added_column_options(&mut self, table: Oid, column: &str) -> Result<Option<OptionCheck>> {
+        let env = self.env()?;
+        let snap = self.snapshot()?;
+        let Some(rel) = snap.relation(table) else { return Ok(None) };
+        let Some(foreign) = rel.foreign.as_ref() else { return Ok(None) };
+        let Some(attnum) = rel.columns.iter().find(|c| !c.dropped && c.name == column).map(|c| c.attnum) else {
+            return Ok(None);
+        };
+        let Some(options) = foreign.columns.get(&attnum) else { return Ok(None) };
+        let validator = snap
+            .foreign_server(foreign.server)
+            .and_then(|s| snap.foreign_wrapper(s.wrapper))
+            .map_or(0, |w| w.validator);
+        super::foreign::check_options(&env, validator, options, crate::model::class_oid::PG_ATTRIBUTE)
+    }
 }

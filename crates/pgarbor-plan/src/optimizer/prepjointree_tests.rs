@@ -1,4 +1,6 @@
 use super::prepjointree_helpers::{collect_anti_ids, null_unread_in_tableless};
+use crate::plan::PlanNode;
+use pgarbor_sql::ir::{NullTest, SubLinkKind};
 
 use super::*;
 use pgarbor_types::Datum;

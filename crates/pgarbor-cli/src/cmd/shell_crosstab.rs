@@ -189,18 +189,28 @@ fn parse_args(input: &str) -> Vec<CtvArg> {
         while let Some(&c) = chars.peek() {
             if c.is_whitespace() { break; }
             match c {
-                q @ ('\'' | '"') => {
+                '"' => {
                     had_quote = true;
                     chars.next();
                     while let Some(ch) = chars.next() {
-                        if ch == q {
-                            if chars.peek() == Some(&q) { chars.next(); raw.push(q); } else { break; }
+                        if ch == '"' {
+                            if chars.peek() == Some(&'"') { chars.next(); raw.push('"'); } else { break; }
                         } else {
                             raw.push(ch);
                         }
                     }
                 }
-                '\\' => { chars.next(); if let Some(esc) = chars.next() { raw.push(esc); } }
+                '\'' => {
+                    chars.next();
+                    while let Some(ch) = chars.next() {
+                        if ch == '\'' {
+                            if chars.peek() == Some(&'\'') { chars.next(); raw.push('\''); } else { break; }
+                        } else {
+                            raw.push(ch);
+                        }
+                    }
+                }
+                '\\' => break,
                 other => { chars.next(); raw.push(other.to_ascii_lowercase()); }
             }
         }

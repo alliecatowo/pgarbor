@@ -240,6 +240,16 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
                 ddl.alter_relation_tablespace(table, name)?;
             } else if let AlterTableCmd::ForeignOptions { column, changes } = cmd {
                 foreign_checks.extend(ddl.apply_foreign_options(table, column.as_deref(), changes)?);
+            } else if let AlterTableCmd::AddColumn { spec, .. } = cmd
+                && !spec.fdw_options.is_empty()
+            {
+                let existed = ddl.snapshot()?.relation(table).is_some_and(|r| r.column_by_name(&spec.name).is_some());
+                apply_command(ddl, table, cmd, alter.only, &mut rewrites)?;
+                if !existed
+                    && let Some(check) = ddl.check_added_column_options(table, &spec.name)?
+                {
+                    foreign_checks.push(check);
+                }
             } else {
                 apply_command(ddl, table, cmd, alter.only, &mut rewrites)?;
             }
@@ -260,11 +270,6 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
     recollate_index_expressions(cx, &commands)?;
     for check in foreign_checks {
         crate::plfunc::validate_options(cx, &check)?;
-    }
-    for (table, cmd) in &commands {
-        if matches!(cmd, AlterTableCmd::AddColumn { spec, .. } if !spec.fdw_options.is_empty()) {
-            crate::ddl_ext::validate_foreign_table(cx, *table)?;
-        }
     }
     let retyped = commands.iter().any(|(_, cmd)| matches!(cmd, AlterTableCmd::AlterColumnType { .. }));
     let composite = |t: &Oid| {

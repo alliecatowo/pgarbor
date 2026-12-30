@@ -210,10 +210,15 @@ fn parse_header(tokens: &[TokenWithSpan], sig: &[usize], foreign: bool, first: u
     if if_exists {
         k += 2;
     }
-    if k < first && is_kw(&tokens[sig[k]], "ONLY") {
+    let saw_only = k < first && is_kw(&tokens[sig[k]], "ONLY");
+    if saw_only {
         k += 1;
     }
-    if k < first && tokens[sig[k]].token == Token::LParen {
+    let saw_lparen = k < first && tokens[sig[k]].token == Token::LParen;
+    if saw_lparen {
+        if !saw_only {
+            return Err(fail_at_token(&tokens[sig[k]], src));
+        }
         k += 1;
     }
     let mut parts = Vec::new();
@@ -231,6 +236,16 @@ fn parse_header(tokens: &[TokenWithSpan], sig: &[usize], foreign: bool, first: u
     if parts.is_empty() {
         let err_tok = sig.get(k).map_or(&tokens[tokens.len() - 1], |&i| &tokens[i]);
         return Err(fail_at_token(err_tok, src));
+    }
+    if saw_lparen {
+        if k >= first || tokens[sig[k]].token != Token::RParen {
+            let err_tok = sig.get(k).map_or(&tokens[tokens.len() - 1], |&i| &tokens[i]);
+            return Err(fail_at_token(err_tok, src));
+        }
+        k += 1;
+    }
+    if k < first && tokens[sig[k]].token == Token::Mul && saw_only {
+        return Err(fail_at_token(&tokens[sig[k]], src));
     }
     Ok((if_exists, ObjectName(parts)))
 }
@@ -263,7 +278,10 @@ pub(crate) fn alter_table_options(tokens: &[TokenWithSpan], src: &SourceMap, for
         return Ok(ForeignStmt::TableOptions { foreign, if_exists, table, actions });
     }
     let header_start = if foreign { 3 } else { 2 };
-    let header_slice = slice_text(src, &tokens[sig[header_start]], &tokens[sig[first - 1]])?;
+    let (Some(&h0), Some(&h1)) = (sig.get(header_start), first.checked_sub(1).and_then(|i| sig.get(i))) else {
+        return Err(fail_at_token(eof, src));
+    };
+    let header_slice = slice_text(src, &tokens[h0], &tokens[h1])?;
     let synth = format!("ALTER TABLE {header_slice} {}", non_opt_slices.join(", "));
     let dialect = PostgreSqlDialect {};
     if let Ok(synth_toks) = Tokenizer::new(&dialect, &synth).tokenize_with_location()

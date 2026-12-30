@@ -372,5 +372,4 @@ impl pgarbor_exec::GucAccess for GucTable {
         validate_value(inner, idx, &text)?;
         Ok(())
     }
-
 }

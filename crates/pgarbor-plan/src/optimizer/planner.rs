@@ -30,16 +30,12 @@ use crate::wanted::{RowCount, Share};
 #[path = "planner_agg.rs"]
 mod planner_agg;
 pub(crate) use planner_agg::{
-    add_partial_grouping_paths, can_partial_agg, cost_serial_grouping,
-    gather_grouping_paths, is_degenerate_grouping, PartialAggPlan,
+    add_partial_grouping_paths, cost_serial_grouping, is_degenerate_grouping, PartialAggPlan,
 };
 
 #[path = "planner_distinct.rs"]
 mod planner_distinct;
-pub(crate) use planner_distinct::{
-    create_distinct_paths, create_ordered_paths, create_partial_distinct_paths,
-    PartialDistinctArgs,
-};
+pub(crate) use planner_distinct::{create_distinct_paths, create_ordered_paths};
 
 /// Scratch flag key ensuring `parallelModeOK` is evaluated once at the statement root.
 const PARALLEL_MODE_CHECKED: &str = "optimizer.parallel_mode_checked";

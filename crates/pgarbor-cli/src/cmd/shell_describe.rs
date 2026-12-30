@@ -402,6 +402,9 @@ fn describe_index(ctx: &mut Ctx, session: &mut Session, relation: &Relation, plu
         shell_describe_verbose::describe_children(ctx, session, oid, true, plus)?;
     }
     if plus {
+        if relation.kind == "I" {
+            shell_describe_verbose::access_method_footer(ctx, session, oid)?;
+        }
         shell_describe_verbose::options_footer(ctx, session, oid)?;
     }
     Ok(())

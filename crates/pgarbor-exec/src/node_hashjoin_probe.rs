@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use pgarbor_common::{PgError, Result};
 use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::JoinType;
+#[cfg(test)]
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::Datum;
 

@@ -6,9 +6,7 @@ use std::rc::Rc;
 use pgarbor_catalog::index_am::opclass_family;
 use pgarbor_catalog::model::{acl_mode, IndexKey, RelKind};
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
-use pgarbor_sql::ir::{
-    BoolOp, BoundExpr, ExprKind, NullTest, RulePrivilege, SubLinkKind,
-};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, RulePrivilege};
 use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::TypeId;
 
@@ -20,7 +18,7 @@ use crate::context::PlannerState;
 use crate::join::{collations_agree, equality_families};
 use crate::logical::{LogicalFilter, LogicalNode, LogicalPlan, ScanSource};
 use crate::paths::Goal;
-use crate::plan::{PlanNode, TableRef};
+use crate::plan::TableRef;
 use crate::pushdown::is_volatile;
 use crate::relstats::clamp_rows;
 use crate::subplan;

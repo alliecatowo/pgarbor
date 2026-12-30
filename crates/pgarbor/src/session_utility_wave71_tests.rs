@@ -1,6 +1,9 @@
 //! End-to-end tests for Wave 71 closures (`CAT-EXT-05` GiST extension opclass options,
 //! `SQL-01` join alias lists with `SEARCH`/`CYCLE`, `FDW-1` `ANALYZE` on foreign tables).
 
+#[path = "session_utility_wave72_tests.rs"]
+mod wave72_tests;
+
 use super::{scalar_text, Database, Result, SessionOptions};
 
 #[test]

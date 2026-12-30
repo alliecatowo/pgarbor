@@ -172,7 +172,7 @@ pub(crate) fn options_footer(ctx: &mut Ctx, session: &mut Session, oid: &str) ->
 /// tables) and the view definition (views and materialized views), both only with `+`.
 pub(crate) fn footers_before_triggers(ctx: &mut Ctx, session: &mut Session, relation: &Relation) -> Result<(), CliError> {
     let oid = relation.oid.as_str();
-    if matches!(relation.kind.as_str(), "r" | "p") {
+    if matches!(relation.kind.as_str(), "r" | "m" | "f" | "p" | "I" | "t") {
         let sql = format!(
             "SELECT c.conname, a.attname, c.connoinherit::text, c.conislocal::text, (c.coninhcount <> 0)::text, \
              c.convalidated::text FROM pg_catalog.pg_constraint c \
@@ -230,6 +230,13 @@ pub(crate) fn footers_after_partitions(ctx: &mut Ctx, session: &mut Session, rel
             ctx.out_line(&format!("Replica Identity: {text}"));
         }
     }
+    access_method_footer(ctx, session, oid)?;
+    options_footer(ctx, session, oid)?;
+    Ok(())
+}
+
+/// The `Access method:` footer line printed by `\d+` when the relation has an access method.
+pub(crate) fn access_method_footer(ctx: &mut Ctx, session: &mut Session, oid: &str) -> Result<(), CliError> {
     let access = format!(
         "SELECT am.amname FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_am am ON am.oid = c.relam \
          WHERE c.oid = {oid}::oid"
@@ -239,7 +246,6 @@ pub(crate) fn footers_after_partitions(ctx: &mut Ctx, session: &mut Session, rel
             ctx.out_line(&format!("Access method: {}", cell(&row, 0)));
         }
     }
-    options_footer(ctx, session, oid)?;
     Ok(())
 }
 
@@ -364,20 +370,19 @@ mod tests {
         assert!(out.contains("Composite type \"public.pair\""), "pair title: {out}");
         assert!(out.contains("Storage") && out.contains("Description") && !out.contains("Compression") && !out.contains("Stats target"), "pair cols: {out}");
 
-        // Foreign table (f) with column and table FDW options (if FDW is available)
+        // Foreign table (f) with column and table FDW options.
         let fdw_setup = s.simple_query_raw(
             "CREATE FOREIGN DATA WRAPPER myfdw; CREATE SERVER mysrv FOREIGN DATA WRAPPER myfdw; \
              CREATE FOREIGN TABLE ft (a int OPTIONS (col_opt 'v1')) SERVER mysrv OPTIONS (tbl_opt 'v2')"
         );
-        if fdw_setup.error.is_none() {
-            let (out, err) = run_describe(&mut s, "ft", true);
-            assert!(err.is_empty(), "ft stderr: {err}");
-            assert!(out.contains("Foreign table \"public.ft\""), "ft title: {out}");
-            assert!(out.contains("FDW options") && out.contains("col_opt 'v1'"), "ft col opts: {out}");
-            assert!(out.contains("Storage") && out.contains("Stats target") && out.contains("Description"), "ft cols: {out}");
-            assert!(out.contains("Server: mysrv"), "ft server: {out}");
-            assert!(out.contains("FDW options: (tbl_opt 'v2')"), "ft tbl opts: {out}");
-        }
+        assert!(fdw_setup.error.is_none(), "fdw setup failed: {:?}", fdw_setup.error);
+        let (out, err) = run_describe(&mut s, "ft", true);
+        assert!(err.is_empty(), "ft stderr: {err}");
+        assert!(out.contains("Foreign table \"public.ft\""), "ft title: {out}");
+        assert!(out.contains("FDW options") && out.contains("col_opt 'v1'"), "ft col opts: {out}");
+        assert!(out.contains("Storage") && out.contains("Stats target") && out.contains("Description"), "ft cols: {out}");
+        assert!(out.contains("Server: mysrv"), "ft server: {out}");
+        assert!(out.contains("FDW options: (tbl_opt 'v2')"), "ft tbl opts: {out}");
 
         s.close();
         db.close().expect("close");
