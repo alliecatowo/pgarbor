@@ -297,6 +297,11 @@ fn resolve_coerce(
     Ok((resolved, args))
 }
 
+/// Resolve a binary operator name to its OID for the given operands (PG `compatible_oper_opid`).
+pub(super) fn resolve_binary_op(b: &mut Binder, name: &str, left: BoundArg, right: BoundArg, pos: Option<u32>) -> Result<Oid> {
+    resolve_coerce(b, name, Some(left), right, pos).map(|(resolved, _)| resolved.oid)
+}
+
 /// Resolve an operator for a pair of operand types (no expressions needed).
 fn resolve_full(
     b: &Binder,
