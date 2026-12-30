@@ -484,7 +484,7 @@ fn record_column_size(ctx: &FuncCtx, ty: crate::TypeId, fields: &[Datum]) -> Res
 }
 
 /// Infer a datum's PostgreSQL type when a record lacks a declared field type (e.g. `unknown` literal).
-fn infer_field_type(d: &Datum) -> crate::TypeId {
+pub(crate) fn infer_field_type(d: &Datum) -> crate::TypeId {
     let oid = match d {
         Datum::Bool(_) => oids::BOOL,
         Datum::Char(_) => oids::CHAR,
