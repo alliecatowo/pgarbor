@@ -47,6 +47,7 @@ pub mod shell_describe;
 pub mod shell_describe_verbose;
 pub mod shell_echo;
 pub mod shell_display;
+pub mod shell_log;
 pub mod shell_meta;
 pub mod shell_options;
 pub mod shell_send;

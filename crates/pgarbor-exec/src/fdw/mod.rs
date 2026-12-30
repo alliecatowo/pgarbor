@@ -5,7 +5,7 @@
 pub(crate) mod connect;
 pub(crate) mod dblink;
 mod dblink_sql;
-mod file;
+pub(crate) mod file;
 pub mod postgres_fdw;
 pub(crate) mod pq;
 mod program;
@@ -83,21 +83,30 @@ impl RowSource for ForeignScanSource {
 /// PG `TableOidAttributeNumber`.
 const TABLE_OID_ATTNUM: i16 = -6;
 
+/// Open the handler scan for foreign table `oid`, returning the row iterator and any residual filter.
+pub(crate) fn open_scan(
+    cx: &ExecContext,
+    oid: pgarbor_common::Oid,
+    filter: Option<&BoundExpr>,
+) -> Result<(Box<dyn ForeignRows>, Option<BoundExpr>)> {
+    require_host()?;
+    let snap = cx.se.env.snapshot();
+    match pgarbor_catalog::ddl::foreign::table_handler(snap, oid) {
+        Some(Handler::File) => Ok((Box::new(file::scan(cx, oid)?), filter.cloned())),
+        Some(Handler::Postgres) => {
+            let info = postgres_fdw::table_info(cx, oid)?;
+            let (pushed, residual) = postgres_fdw::split_filter(&info, filter)?;
+            Ok((Box::new(postgres_fdw::scan(cx, oid, pushed.as_deref())?), residual))
+        }
+        None => Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid)),
+    }
+}
+
 pub(crate) fn build_scan(n: &ForeignScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     require_host()?;
     crate::perm::require_scan_select(&b.cx.se, &n.table)?;
-    let snap = b.cx.se.env.snapshot();
     let oid = n.table.oid;
-    let (rows, filter): (Box<dyn ForeignRows>, Option<BoundExpr>) =
-        match pgarbor_catalog::ddl::foreign::table_handler(snap, oid) {
-            Some(Handler::File) => (Box::new(file::scan(b.cx, oid)?), n.filter.clone()),
-            Some(Handler::Postgres) => {
-                let info = postgres_fdw::table_info(b.cx, oid)?;
-                let (pushed, residual) = postgres_fdw::split_filter(&info, n.filter.as_ref())?;
-                (Box::new(postgres_fdw::scan(b.cx, oid, pushed.as_deref())?), residual)
-            }
-            None => return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid)),
-        };
+    let (rows, filter) = open_scan(b.cx, oid, n.filter.as_ref())?;
     Ok(Box::new(ForeignScanSource { rows, table: oid, with_rowid: n.with_rowid, system: n.system.clone(), filter, removed: 0 }))
 }
 

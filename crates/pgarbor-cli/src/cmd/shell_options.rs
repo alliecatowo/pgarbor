@@ -4,7 +4,6 @@
 use std::path::PathBuf;
 
 use clap::ArgMatches;
-use pgarbor::PgError;
 
 use crate::cli::{ShellArgs, ShellSource};
 use crate::cmd::shell_display;
@@ -28,7 +27,8 @@ pub fn sources_in_order(matches: &ArgMatches) -> Vec<ShellSource> {
 }
 
 /// The settings a run starts with. The flags are applied as psql applies them at startup: the
-/// output flags as the `\pset` they stand for (without messages), then `-P`, then `-v`.
+/// output flags as the `\pset` they stand for (without messages), then `-P`, then `-F`/`-z`,
+/// then `-R`/`-0`, then `-v`.
 pub fn settings_for(args: &ShellArgs, quiet: bool) -> CliResult<ShellSettings> {
     // psql keeps one echo mode, and the last of -a, -b and -e given wins. The flags do not keep
     // their order, so here -a beats -b and -b beats -e.
@@ -39,22 +39,20 @@ pub fn settings_for(args: &ShellArgs, quiet: bool) -> CliResult<ShellSettings> {
     } else {
         (false, false, args.echo_queries)
     };
-    let mut settings = ShellSettings { quiet, echo_queries, echo_all, echo_errors, single_step: args.single_step, ..crate::cmd::shell::startup_settings() };
-    // Flags whose meaning PGArbor does not implement yet are refused, not ignored.
-    let refused = [
-        (args.html, "-H (HTML output)"),
-        (args.echo_hidden, "-E (echo the queries of internal commands)"),
-        (args.single_line, "-S (a newline ends a statement)"),
-        (args.log_file.is_some(), "-L (session log file)"),
-        (args.record_separator.is_some(), "-R (record separator)"),
-        (args.record_separator_zero, "-0 (zero record separator)"),
-    ];
-    if let Some((_, flag)) = refused.iter().find(|(given, _)| *given) {
-        return Err(CliError::from(PgError::unimplemented("CLI-29", flag.to_string())));
-    }
+    let mut settings = ShellSettings {
+        quiet,
+        echo_queries,
+        echo_hidden: args.echo_hidden,
+        echo_all,
+        echo_errors,
+        single_step: args.single_step,
+        single_line: args.single_line,
+        ..crate::cmd::shell::startup_settings()
+    };
     let mut apply = |text: &str| shell_display::pset(&mut settings, text).map(drop).map_err(CliError::usage);
     if args.no_align { apply("format unaligned")?; }
     if args.csv { apply("format csv")?; }
+    if args.html { apply("format html")?; }
     if args.tuples_only { apply("tuples_only on")?; }
     if args.expanded { apply("expanded on")?; }
     for option in &args.pset {
@@ -68,6 +66,12 @@ pub fn settings_for(args: &ShellArgs, quiet: bool) -> CliResult<ShellSettings> {
     }
     if args.field_separator_zero {
         settings.display.style.field_sep = Separator { text: String::new(), zero: true };
+    }
+    if let Some(separator) = &args.record_separator {
+        settings.display.style.record_sep = Separator { text: separator.clone(), zero: false };
+    }
+    if args.record_separator_zero {
+        settings.display.style.record_sep = Separator { text: String::new(), zero: true };
     }
     for item in &args.variables {
         // `-v NAME` without a value unsets the variable, as psql does.
@@ -112,3 +116,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "shell_options_wave71_tests.rs"]
+mod wave71_tests;

@@ -178,6 +178,7 @@ pub fn listing_title(listing: Listing) -> &'static str {
 /// foreign table list prints psql's "Did not find" message instead of a table.
 pub fn run_listing(ctx: &mut Ctx, session: &mut Session, settings: &ShellSettings, listing: Listing, plus: bool, system: bool, pattern: &str) -> Result<(), CliError> {
     let sql = listing_sql_with(listing, plus, system, pattern);
+    crate::cmd::shell_log::print_hidden_query(ctx, &sql);
     let output = session.simple_query_raw(&sql);
     if let Some(error) = output.error {
         return render::print_error(ctx, &sql, &error);
@@ -238,6 +239,7 @@ pub fn print_titled(ctx: &mut Ctx, title: &str, table_text: &str) {
 
 /// Runs a query for the describe commands. A failing query is printed and gives `None`.
 fn fetch(ctx: &mut Ctx, session: &mut Session, sql: &str) -> Result<Option<Table>, CliError> {
+    crate::cmd::shell_log::print_hidden_query(ctx, sql);
     let output = session.simple_query_raw(sql);
     if let Some(error) = &output.error {
         render::print_error(ctx, sql, error)?;
@@ -647,6 +649,7 @@ pub fn show_definition(ctx: &mut Ctx, session: &mut Session, definition: Definit
              FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = ({literal}::regclass)::oid"
         ),
     };
+    crate::cmd::shell_log::print_hidden_query(ctx, &sql);
     let output = session.simple_query_raw(&sql);
     if let Some(error) = output.error {
         return render::print_error(ctx, &sql, &error);

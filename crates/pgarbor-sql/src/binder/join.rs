@@ -210,7 +210,13 @@ pub(super) fn apply_join_alias(b: &mut Binder, base: usize, alias: &TableAlias, 
     if let Some(dt) = alias.columns.iter().find_map(|c| c.data_type.as_ref()) {
         return Err(syntax_error_at(&dt.to_string()));
     }
-    let slots = alias_slots(item, &b.scope()?.range_table);
+    let slots: Vec<_> = {
+        let rt = &b.scope()?.range_table;
+        alias_slots(item, rt)
+            .into_iter()
+            .filter(|ids| !ids.iter().all(|&(r, a)| super::cte_search::is_hidden_col_id(b, rt, r, a)))
+            .collect()
+    };
     let keep: Vec<bool> = {
         let sc = b.scope()?;
         let cols = sc.namespace.last().map(|t| t.columns.as_slice()).unwrap_or_default();

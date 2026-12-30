@@ -42,6 +42,7 @@ pub mod parser;
 pub mod parser_extra;
 mod parser_from_expr;
 pub mod parser_hier;
+mod parser_opclass;
 pub mod parser_returning;
 pub mod parser_sqljson;
 pub mod parser_xml;

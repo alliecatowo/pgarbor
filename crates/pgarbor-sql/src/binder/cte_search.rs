@@ -97,15 +97,20 @@ pub(super) fn check_wrapper_columns(b: &Binder<'_>, alias: &str, got: usize, exp
     Ok(())
 }
 
+pub(super) fn is_hidden_col_id(b: &Binder<'_>, rt: &[RangeEntry], rt_index: u32, attnum: u32) -> bool {
+    let Some(entry) = rt.get((rt_index as usize).wrapping_sub(1)) else { return false };
+    let RangeKind::Cte { frame, cte_index, recursive_self: true, .. } = entry.kind else { return false };
+    let Some(orig_len) = hidden_star_orig_len(b, frame, cte_index) else { return false };
+    usize::try_from(attnum).ok().and_then(|a| a.checked_sub(1)).is_some_and(|i| i >= orig_len)
+}
+
 pub(super) fn is_hidden_col_expr(b: &Binder<'_>, rt: &[RangeEntry], value: &BoundExpr) -> bool {
     let ExprKind::Column(var) = &value.kind else { return false };
     if var.levels_up != 0 {
         return false;
     }
-    let Some(entry) = rt.get((var.rt_index as usize).wrapping_sub(1)) else { return false };
-    let RangeKind::Cte { frame, cte_index, recursive_self: true, .. } = entry.kind else { return false };
-    let Some(orig_len) = hidden_star_orig_len(b, frame, cte_index) else { return false };
-    usize::try_from(var.attnum).ok().and_then(|a| a.checked_sub(1)).is_some_and(|i| i >= orig_len)
+    let Ok(attnum) = u32::try_from(var.attnum) else { return false };
+    is_hidden_col_id(b, rt, var.rt_index, attnum)
 }
 
 fn record_depth_field(b: &mut Binder, cte_name: &str, prev_col: &str) {
@@ -231,8 +236,9 @@ fn select_of(query: &mut Query) -> Result<&mut Select> {
 /// The name under which `factor` exposes the columns of the WITH item `name`, if it holds a reference
 /// to it at this query level: in parentheses too (PG `rewriteSearchCycle` searches the level's range
 /// table), but not in a sub-query. An alias of a join hides the names inside it.
-/// The alias the recursive term knows the item by, and the names its column alias list gives the columns.
-fn self_reference(b: &mut Binder, factor: &TableFactor, name: &str) -> Result<Option<(String, Vec<String>)>> {
+/// The alias the recursive term knows the item by, the names its column alias list gives the columns,
+/// and whether the reference traversed a join (in which case wildcards rely on `hidden_from_star`).
+fn self_reference(b: &mut Binder, factor: &TableFactor, name: &str) -> Result<Option<(String, Vec<String>, bool)>> {
     match factor {
         TableFactor::Table { name: table, alias, .. } => {
             let [part] = table.0.as_slice() else { return Ok(None) };
@@ -240,8 +246,8 @@ fn self_reference(b: &mut Binder, factor: &TableFactor, name: &str) -> Result<Op
                 return Ok(None);
             }
             Ok(Some(match alias {
-                Some(a) => (b.ident(&a.name), a.columns.iter().map(|c| b.ident(&c.name)).collect()),
-                None => (name.to_string(), Vec::new()),
+                Some(a) => (b.ident(&a.name), a.columns.iter().map(|c| b.ident(&c.name)).collect(), false),
+                None => (name.to_string(), Vec::new(), false),
             }))
         }
         TableFactor::NestedJoin { table_with_joins: twj, alias } => {
@@ -251,14 +257,14 @@ fn self_reference(b: &mut Binder, factor: &TableFactor, name: &str) -> Result<Op
                     found = Some(inner);
                 }
             }
+            let is_join = !twj.joins.is_empty();
             match alias {
-                // A column list would also rename the columns this rewrite adds to the reference.
-                Some(a) if found.is_some() && !a.columns.is_empty() => Err(PgError::unimplemented(
-                    "SQL-01",
-                    "a column alias list on a join holding the recursive reference with SEARCH or CYCLE",
-                )),
-                Some(a) => Ok(found.map(|(_, columns)| (b.ident(&a.name), columns))),
-                None => Ok(found),
+                Some(a) => Ok(found.map(|(_, columns, inner_join)| {
+                    let from_join = is_join || inner_join;
+                    let renamed = if from_join { Vec::new() } else { columns };
+                    (b.ident(&a.name), renamed, from_join)
+                })),
+                None => Ok(found.map(|(n, columns, inner_join)| (n, columns, is_join || inner_join))),
             }
         }
         _ => Ok(None),
@@ -466,9 +472,10 @@ impl Clauses {
                 }
             }
         }
-        let Some((alias, renamed)) = alias else { return Err(not_at_top()) };
+        let Some((alias, renamed, from_join)) = alias else { return Err(not_at_top()) };
         // A wildcard over the self reference would also expand the added columns, so it is expanded
-        // to the item's own columns first.
+        // to the item's own columns first. When `from_join` is true, `alias.*` covers all joined
+        // tables and `hidden_from_star` already excludes the hidden SEARCH/CYCLE columns.
         let self_columns = || -> Result<Vec<SelectItem>> {
             let visible = renamed.iter().chain(columns.iter().skip(renamed.len()));
             let list = visible.map(|c| format!("{}.{}", quote(&alias), quote(c))).collect::<Vec<_>>();
@@ -482,7 +489,7 @@ impl Clauses {
                 SelectItem::Wildcard(_) if single_self => projection.extend(self_columns()?),
                 SelectItem::Wildcard(_) => projection.push(item),
                 SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _)
-                    if n.0.last().and_then(|p| p.as_ident()).is_some_and(|i| b.ident(i) == alias) =>
+                    if !from_join && n.0.last().and_then(|p| p.as_ident()).is_some_and(|i| b.ident(i) == alias) =>
                 {
                     projection.extend(self_columns()?)
                 }
@@ -590,6 +597,10 @@ impl Clauses {
         Ok((new_left, *new_right.body))
     }
 }
+
+#[cfg(test)]
+#[path = "cte_search_tests.rs"]
+mod extra_tests;
 
 #[cfg(test)]
 mod tests {

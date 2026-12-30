@@ -5,7 +5,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pgarbor::{CopyChannel, Session};
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::Result;
 
 use crate::cmd::shell_meta::write_diagnostic;
 use crate::ctx::{CliError, Ctx};
@@ -153,6 +153,12 @@ pub fn parse_meta_copy(arg: &str) -> std::result::Result<MetaCopy, String> {
 /// between the file and the server through the client, so no server-side file access is needed.
 /// Problems with the file are printed and the shell goes on, as for `\i`.
 pub fn meta_copy(ctx: &mut Ctx, session: &mut Session, arg: &str) -> std::result::Result<(), CliError> {
+    let stdin = std::io::stdin();
+    meta_copy_with_stdin(ctx, session, arg, stdin.lock())
+}
+
+/// Like [`meta_copy`], reading `\copy ... FROM stdin` payloads from `reader`.
+pub fn meta_copy_with_stdin<R: std::io::BufRead>(ctx: &mut Ctx, session: &mut Session, arg: &str, mut reader: R) -> std::result::Result<(), CliError> {
     let meta = match parse_meta_copy(arg) {
         Ok(meta) => meta,
         Err(message) => {
@@ -160,19 +166,34 @@ pub fn meta_copy(ctx: &mut Ctx, session: &mut Session, arg: &str) -> std::result
             return Ok(());
         }
     };
-    if meta.stdio && !meta.to {
-        return Err(CliError::from(PgError::unimplemented("CLI-09", "\\copy FROM stdin")));
-    }
     let options = if meta.options.is_empty() { String::new() } else { format!(" {}", meta.options) };
     let sql = format!("COPY {} {}{options}", meta.target, if meta.to { "TO STDOUT" } else { "FROM STDIN" });
-    let input = match (&meta.file, meta.to) {
-        (Some(path), false) => match std::fs::read(path) {
+    let input = match (&meta.file, meta.to, meta.stdio) {
+        (Some(path), false, _) => match std::fs::read(path) {
             Ok(data) => Some(data),
             Err(error) => {
                 write_diagnostic(ctx, &format!("{path}: {}", io_reason(&error)));
                 return Ok(());
             }
         },
+        (None, false, true) => {
+            let mut bytes = Vec::new();
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let read = reader.read_until(b'\n', &mut line).map_err(|error| CliError::io("could not read COPY input", &error))?;
+                if read == 0 {
+                    break;
+                }
+                let trimmed = line.strip_suffix(b"\n").unwrap_or(&line);
+                let trimmed = trimmed.strip_suffix(b"\r").unwrap_or(trimmed);
+                if trimmed == b"\\." {
+                    break;
+                }
+                bytes.extend_from_slice(&line);
+            }
+            Some(bytes)
+        }
         _ => None,
     };
     let (data, mut output) = run_copy(session, &sql, input);

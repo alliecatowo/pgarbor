@@ -27,6 +27,10 @@ use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::IndexMethod;
 
+#[path = "index_am_options.rs"]
+mod index_am_options;
+pub use self::index_am_options::{opclass_real, validate_opclass_options};
+
 impl IndexMethod {
     /// `amcanunique`.
     pub fn can_unique(self) -> bool {
@@ -615,82 +619,6 @@ fn holds_split_ties(env: &CatalogEnv, collation: Oid, oid: Oid) -> bool {
         }),
         _ => range::range_subtype_of(env, base).is_some_and(|sub| holds_split_ties(env, collation, sub)),
     }
-}
-
-/// A parameter of an operator class (its `options` support function).
-enum OpclassParam {
-    Int(i64, i64),
-    Real(f64, f64),
-}
-
-/// The parameters the operator classes of a rule declare.
-fn opclass_params(rule: Option<KeyRule>) -> &'static [(&'static str, OpclassParam)] {
-    match rule {
-        Some(KeyRule::MinMaxMulti) => &[("values_per_range", OpclassParam::Int(8, 256))],
-        Some(KeyRule::Bloom) => &[
-            ("n_distinct_per_range", OpclassParam::Real(-1.0, 2147483647.0)),
-            ("false_positive_rate", OpclassParam::Real(0.0001, 0.25)),
-        ],
-        _ => &[],
-    }
-}
-
-/// The value of parameter `name` among stored `name=value` options.
-pub fn opclass_real(options: &[String], name: &str) -> Option<f64> {
-    options.iter().find_map(|o| match split_option(o) {
-        (n, Some(v)) if n == name => v.trim().parse().ok(),
-        _ => None,
-    })
-}
-
-/// Check `name=value` parameters given to operator class `opclass` (PG `index_opclass_options`); returns
-/// them as they are stored.
-pub fn validate_opclass_options(env: &CatalogEnv, opclass: Oid, raw: &[(String, String)]) -> Result<Vec<(String, String)>> {
-    if raw.is_empty() {
-        return Ok(Vec::new());
-    }
-    let invalid = |m: String| PgError::new(SqlState::INVALID_PARAMETER_VALUE, m);
-    let params = opclass_params(builtin_opclass(opclass).and_then(builtin_key_rule));
-    if params.is_empty() {
-        let name = builtin_opclass(opclass)
-            .map(|r| r.name.to_string())
-            .or_else(|| env.snapshot().user_opclass(opclass).map(|c| c.name.clone()))
-            .ok_or_else(|| PgError::internal(format!("cache lookup failed for opclass {opclass}")))?;
-        return Err(invalid(format!("operator class {name} has no options")));
-    }
-    let mut seen: Vec<&str> = Vec::new();
-    for option in raw {
-        let (name, value) = (option.0.as_str(), option.1.as_str());
-        let Some((_, param)) = params.iter().find(|(n, _)| *n == name) else {
-            return Err(invalid(format!("unrecognized parameter \"{name}\"")));
-        };
-        if seen.contains(&name) {
-            return Err(invalid(format!("parameter \"{name}\" specified more than once")));
-        }
-        seen.push(name);
-        let out_of_bounds = |min: String, max: String| {
-            invalid(format!("value {value} out of bounds for option \"{name}\""))
-                .with_detail(format!("Valid values are between \"{min}\" and \"{max}\"."))
-        };
-        match *param {
-            OpclassParam::Int(min, max) => {
-                let v = parse_reloption_int(value)
-                    .ok_or_else(|| invalid(format!("invalid value for integer option \"{name}\": {value}")))?;
-                if !(min..=max).contains(&i64::from(v)) {
-                    return Err(out_of_bounds(min.to_string(), max.to_string()));
-                }
-            }
-            OpclassParam::Real(min, max) => {
-                let v: f64 = value.trim().parse().ok().filter(|v: &f64| !v.is_nan()).ok_or_else(|| {
-                    invalid(format!("invalid value for floating point option \"{name}\": {value}"))
-                })?;
-                if v < min || v > max {
-                    return Err(out_of_bounds(format!("{min:.6}"), format!("{max:.6}")));
-                }
-            }
-        }
-    }
-    Ok(raw.to_vec())
 }
 
 /// The rule for a new index key of type `ty`, or 0A000 when the operator class or the key type has
