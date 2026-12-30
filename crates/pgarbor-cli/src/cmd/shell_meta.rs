@@ -133,7 +133,7 @@ pub fn run_meta(
         arg
     };
     // The `S` modifier (system objects too) follows the kind letters: `\dtS`, `\dS`.
-    let system = command.len() >= 2 && command.len() <= 3 && command.starts_with('d') && command.ends_with('S');
+    let system = command.len() >= 2 && command.len() <= 4 && command.starts_with('d') && command.ends_with('S');
     let command = if system { command[..command.len() - 1].to_owned() } else { command };
     if matches!(command.as_str(), "if" | "elif" | "else" | "endif") {
         conditional(ctx, settings, &command, &interpolate(arg, &settings.variables));
@@ -143,11 +143,8 @@ pub fn run_meta(
         return Ok(MetaOutcome::Continue);
     }
     ctx.echo_hidden = crate::cmd::shell_log::echo_hidden_on(settings);
-    if system && (!matches!(command.as_str(), "dt" | "dv" | "di" | "ds" | "dm" | "d") || (command == "d" && !arg.is_empty())) {
-        return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", "the S modifier on this command")));
-    }
-    if plus && !matches!(command.as_str(), "du" | "dg" | "d" | "dt" | "dv" | "di" | "ds" | "dm" | "dn" | "dy") {
-        return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", format!("\\{command}+"))));
+    if !crate::cmd::shell_describe_ext::validate_modifiers(ctx, &command, plus, system) {
+        return Ok(MetaOutcome::Continue);
     }
     if settings.disconnected && reads_the_database(&command) {
         // psql's words: its definition commands fail inside libpq, the others check first.
@@ -256,7 +253,7 @@ pub fn run_meta(
                 write_diagnostic(ctx, &format!("\\{command}: missing required argument"));
             } else {
                 let definition = if command == "sf" { Definition::Function } else { Definition::View };
-                show_definition(ctx, session, definition, arg)?;
+                show_definition(ctx, session, definition, arg, plus)?;
             }
             Ok(MetaOutcome::Continue)
         }
