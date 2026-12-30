@@ -189,9 +189,69 @@ pub(crate) fn validate_gist_ext_options(
     Ok(out)
 }
 
+/// Consume optional PostgreSQL `reloptions` on an `ON CONFLICT` operator class
+/// (`gram.y`: `index_elem_options: opt_collate any_name reloptions opt_asc_desc opt_nulls_order`).
+///
+/// Parses a non-empty comma-separated list of `ColLabel ['.' ColLabel] ['=' def_arg]` inside
+/// `(...)`, where `def_arg` is a word/keyword, optional `+`/`-` number, or single-quoted string.
+/// Returns `Ok(false)` if no `(` follows the operator class name.
+pub(crate) fn consume_conflict_opclass_params(
+    parser: &mut sqlparser::parser::Parser,
+    src: &SourceMap,
+) -> Result<bool> {
+    if !matches!(parser.peek_token().token, Token::LParen) {
+        return Ok(false);
+    }
+    parser.next_token(); // '('
+    loop {
+        let key = parser.next_token();
+        if !matches!(&key.token, Token::Word(w) if !w.value.is_empty()) {
+            return Err(syntax_error::token_problem(&key, src));
+        }
+        if matches!(parser.peek_token().token, Token::Period) {
+            parser.next_token(); // '.'
+            let sub = parser.next_token();
+            if !matches!(&sub.token, Token::Word(w) if !w.value.is_empty()) {
+                return Err(syntax_error::token_problem(&sub, src));
+            }
+        }
+        if matches!(parser.peek_token().token, Token::Eq) {
+            parser.next_token(); // '='
+            let val = parser.next_token();
+            match &val.token {
+                Token::Plus | Token::Minus => {
+                    let num = parser.next_token();
+                    if !matches!(num.token, Token::Number(_, _)) {
+                        return Err(syntax_error::token_problem(&num, src));
+                    }
+                }
+                Token::Number(_, _) | Token::SingleQuotedString(_) => {}
+                Token::Word(w) if !w.value.is_empty() => {}
+                _ => return Err(syntax_error::token_problem(&val, src)),
+            }
+        }
+        if matches!(parser.peek_token().token, Token::Comma) {
+            parser.next_token(); // ','
+            continue;
+        }
+        break;
+    }
+    let close = parser.next_token();
+    if !matches!(close.token, Token::RParen) {
+        return Err(syntax_error::token_problem(&close, src));
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::parser::{parse, IndexOpclassOpts};
+    use super::consume_conflict_opclass_params;
+    use crate::parser::{parse, IndexOpclassOpts, Parsed, CONFLICT_EXPR_MARKER, CONFLICT_TARGET_MARKER};
+    use crate::source::SourceMap;
+    use sqlparser::ast::{ConflictTarget, OnInsert, Statement};
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+    use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Tokenizer};
 
     #[test]
     fn gist_extension_opclass_options_parse_and_record() {
@@ -247,5 +307,113 @@ mod tests {
         let e = err("CREATE INDEX i ON d USING GIN (c gist_trgm_ops (siglen = 64))");
         assert_eq!(e.sqlstate.code(), "22023");
         assert_eq!(e.message, "operator class gist_trgm_ops has no options");
+    }
+
+    fn conflict_marker_of(sql: &str) -> String {
+        let stmts = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        match &stmts[0].parsed {
+            Parsed::Ast(stmt) => match stmt.as_ref() {
+                Statement::Insert(ins) => match ins.on.as_ref() {
+                    Some(OnInsert::OnConflict(oc)) => match oc.conflict_target.as_ref() {
+                        Some(ConflictTarget::Columns(cols)) => {
+                            let col = cols
+                                .iter()
+                                .find(|c| !c.value.starts_with(CONFLICT_TARGET_MARKER))
+                                .unwrap_or_else(|| panic!("expected conflict element in {sql}: {cols:?}"));
+                            col.value
+                                .strip_prefix(CONFLICT_EXPR_MARKER)
+                                .unwrap_or_else(|| panic!("expected conflict marker in {sql}: {col:?}"))
+                                .to_string()
+                        }
+                        other => panic!("unexpected conflict target for {sql}: {other:?}"),
+                    },
+                    other => panic!("unexpected ON clause for {sql}: {other:?}"),
+                },
+                other => panic!("unexpected statement for {sql}: {other:?}"),
+            },
+            other => panic!("unexpected parsed variant for {sql}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn on_conflict_opclass_params_parse() {
+        assert_eq!(
+            conflict_marker_of("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (foo=1)) DO NOTHING"),
+            "a\0int4_ops\0"
+        );
+        assert_eq!(
+            conflict_marker_of(
+                "INSERT INTO t VALUES (1, 'a') ON CONFLICT (a pg_catalog.int4_ops (foo = 1, bar = 'x', baz = true, ns.k = -2, bare) ASC NULLS LAST) DO UPDATE SET b = excluded.b"
+            ),
+            "a\0pg_catalog.int4_ops\0ASC/DESC"
+        );
+        assert_eq!(
+            conflict_marker_of("INSERT INTO t VALUES (1, 'a') ON CONFLICT ((lower(b)) text_ops (opt)) DO NOTHING"),
+            "(lower(b))\0text_ops\0"
+        );
+        assert_eq!(
+            conflict_marker_of("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (ns.opt = +1.5) DESC) DO NOTHING"),
+            "a\0int4_ops\0ASC/DESC"
+        );
+        assert_eq!(
+            conflict_marker_of("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a COLLATE \"C\" int4_ops (foo = 1)) DO NOTHING"),
+            "a COLLATE \"C\"\0int4_ops\0"
+        );
+    }
+
+    #[test]
+    fn on_conflict_opclass_params_reject_invalid() {
+        let err = |sql: &str| parse(sql).err().unwrap_or_else(|| panic!("expected 42601: {sql}"));
+        for sql in [
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops ()) DO NOTHING",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT ((a) (foo=1)) DO NOTHING",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT (lower(b) (foo=1)) DO NOTHING",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT (a COLLATE \"C\" (foo=1)) DO NOTHING",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (foo=1) NULLS LAST garbage) DO NOTHING",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (foo=1) DO NOTHING",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (foo=1,)) DO NOTHING",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (foo=)) DO NOTHING",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (ns. = 1)) DO NOTHING",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (foo = -)) DO NOTHING",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (foo=1) NULLS) DO NOTHING",
+            "INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (foo=1) (bar=2)) DO NOTHING",
+        ] {
+            let e = err(sql);
+            assert_eq!(e.sqlstate.code(), "42601", "{sql}: {e:?}");
+        }
+
+        // In PG 18.7 gram.y, `a (foo=1)` parses as `func_expr_windowless` (call `a(foo = 1)`), not opclass params.
+        assert_eq!(
+            conflict_marker_of("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a (foo=1)) DO NOTHING"),
+            "a (foo=1)"
+        );
+
+        let e = err("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops ()) DO NOTHING");
+        assert_eq!(e.message, "syntax error at or near \")\"");
+        let e = err("INSERT INTO t VALUES (1, 'a') ON CONFLICT ((a) (foo=1)) DO NOTHING");
+        assert_eq!(e.message, "syntax error at or near \"(\"");
+        let e = err("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a COLLATE \"C\" (foo=1)) DO NOTHING");
+        assert_eq!(e.message, "syntax error at or near \"(\"");
+        let e = err("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (foo=1) NULLS LAST garbage) DO NOTHING");
+        assert_eq!(e.message, "syntax error at or near \"garbage\"");
+        let e = err("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (foo=1,)) DO NOTHING");
+        assert_eq!(e.message, "syntax error at or near \")\"");
+        let e = err("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (foo=)) DO NOTHING");
+        assert_eq!(e.message, "syntax error at or near \")\"");
+
+        // Direct helper check for unclosed '(' and no '('.
+        let src = SourceMap::new("(foo=1");
+        let mut toks = Tokenizer::new(&PostgreSqlDialect {}, "(foo=1").tokenize_with_location().unwrap();
+        let end = toks.last().unwrap().span.end;
+        toks.push(TokenWithSpan::new(Token::EOF, Span::new(end, end)));
+        let mut p = Parser::new(&PostgreSqlDialect {}).with_tokens_with_locations(toks);
+        let e = consume_conflict_opclass_params(&mut p, &src).unwrap_err();
+        assert_eq!(e.sqlstate.code(), "42601");
+        assert_eq!(e.message, "syntax error at end of input");
+
+        let src_none = SourceMap::new("ASC");
+        let toks_none = Tokenizer::new(&PostgreSqlDialect {}, "ASC").tokenize_with_location().unwrap();
+        let mut p_none = Parser::new(&PostgreSqlDialect {}).with_tokens_with_locations(toks_none);
+        assert_eq!(consume_conflict_opclass_params(&mut p_none, &src_none).unwrap(), false);
     }
 }
