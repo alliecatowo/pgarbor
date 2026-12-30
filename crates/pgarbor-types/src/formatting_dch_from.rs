@@ -9,7 +9,7 @@ use super::{
     MONTHS_ABBR, MONTHS_FULL, RM_MONTHS_LOWER, S_FM, bytes_at, c_isspace, fmt_err,
     is_separator_char, lossy, mblen,
 };
-use crate::context::TimeZoneSetting;
+use crate::context::{TimeZoneSetting, TzAbbrevSet};
 use pgarbor_common::{PgError, Result, SqlState};
 
 struct DchFromCtx<'a> {
@@ -19,6 +19,7 @@ struct DchFromCtx<'a> {
     extra_skip: i32,
     fx_mode: bool,
     setting: &'a TimeZoneSetting,
+    abbrev_set: TzAbbrevSet,
 }
 
 impl<'a> DchFromCtx<'a> {
@@ -112,7 +113,7 @@ impl<'a> DchFromCtx<'a> {
                 let mut handled = false;
                 if matches!(kwd.id, Dch::tz | Dch::TZ) {
                     let rest = &self.input[self.s.min(self.input.len())..];
-                    match decode_tz_abbrev_prefix(rest, self.setting)? {
+                    match decode_tz_abbrev_prefix(rest, self.setting, self.abbrev_set)? {
                         Some((tzlen, abbrev)) => {
                             self.out.has_tz = true;
                             self.out.tzsign = 0;
@@ -317,6 +318,7 @@ pub(super) fn dch_from_char(
     input: &[u8],
     std: bool,
     setting: &TimeZoneSetting,
+    abbrev_set: TzAbbrevSet,
 ) -> Result<FromChar> {
     let mut cx = DchFromCtx {
         out: FromChar::default(),
@@ -325,6 +327,7 @@ pub(super) fn dch_from_char(
         extra_skip: 0,
         fx_mode: std,
         setting,
+        abbrev_set,
     };
     let mut ni = 0usize;
     while ni < nodes.len() && bytes_at(cx.input, cx.s) != 0 {

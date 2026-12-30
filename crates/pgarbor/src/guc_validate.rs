@@ -423,6 +423,9 @@ pub(super) fn validate_value(inner: &GucInner, idx: usize, text: &str) -> Result
     if name.eq_ignore_ascii_case("TimeZone") {
         return timezone_value(text);
     }
+    if name.eq_ignore_ascii_case("timezone_abbreviations") {
+        return timezone_abbreviations_value(text);
+    }
     if name.eq_ignore_ascii_case("client_encoding") {
         return client_encoding_value(text, encoding_setting(inner, "server_encoding")?);
     }
@@ -481,6 +484,18 @@ fn check_key_words(def: &GucDef, text: &str, words: &[&str]) -> Result<()> {
 fn timezone_value(text: &str) -> Result<String> {
     let setting = parse_timezone_setting(text)?;
     Ok(setting_display(&setting))
+}
+
+/// `timezone_abbreviations` hook: accept the built-in PG 18.7 sets and store the canonical name.
+fn timezone_abbreviations_value(text: &str) -> Result<String> {
+    pgarbor_types::context::TzAbbrevSet::parse(text)
+        .map(|set| set.canonical_name().to_string())
+        .ok_or_else(|| {
+            PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("invalid value for parameter \"timezone_abbreviations\": \"{text}\""),
+            )
+        })
 }
 
 /// `client_encoding` hook (PG `check_client_encoding`): the canonical name of an encoding that the server can

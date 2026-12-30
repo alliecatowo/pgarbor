@@ -11,7 +11,7 @@ use pgarbor_common::xid_horizon::FIRST_NORMAL_XID;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::BoundVacuum;
 
-use crate::context::ExecContext;
+use crate::context::{ExecContext, GucAccess};
 use crate::heap_space;
 use crate::utility::PG_MAINTAIN_ROLE;
 use crate::rowstore::HeapCursor;
@@ -25,16 +25,55 @@ pub(super) struct Frozen {
     pub freeze_limit: u64,
 }
 
-/// The age a row has to have to be frozen.
-fn freeze_min_age(cx: &ExecContext, v: &BoundVacuum) -> u64 {
-    if v.freeze {
-        return 0;
-    }
-    let setting = cx.se.guc.get("vacuum_freeze_min_age").and_then(|t| t.parse::<u64>().ok());
-    let max_age = cx.se.guc.get("autovacuum_freeze_max_age").and_then(|t| t.parse::<u64>().ok());
+/// PG 18.7 vacuum cutoff settings (`vacuum_get_cutoffs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct VacuumCutoffs {
+    pub freeze_min_age: u64,
+    pub freeze_table_age: u64,
+    pub failsafe_age: u64,
+    pub multixact_freeze_min_age: u64,
+    pub multixact_freeze_table_age: u64,
+    pub multixact_failsafe_age: u64,
+}
+
+/// Compute PG 18.7 vacuum cutoffs from session GUCs, capped against the autovacuum max ages.
+fn compute_cutoffs(guc: &dyn GucAccess, force_freeze: bool) -> VacuumCutoffs {
+    let guc_u64 = |name: &str| guc.get(name).and_then(|t| t.parse::<u64>().ok());
+    let av_freeze_max = guc_u64("autovacuum_freeze_max_age").unwrap_or(200_000_000);
+    let av_mx_freeze_max = guc_u64("autovacuum_multixact_freeze_max_age").unwrap_or(400_000_000);
     // PG `vacuum_get_cutoffs`: half of `autovacuum_freeze_max_age` at the most, or a vacuum forced by a
     // table's age would not make it young enough.
-    setting.unwrap_or(50_000_000).min(max_age.unwrap_or(200_000_000) / 2)
+    let freeze_min_age = if force_freeze {
+        0
+    } else {
+        guc_u64("vacuum_freeze_min_age").unwrap_or(50_000_000).min(av_freeze_max / 2)
+    };
+    let freeze_table_age =
+        guc_u64("vacuum_freeze_table_age").unwrap_or(150_000_000).min(av_freeze_max.saturating_mul(95) / 100);
+    let failsafe_age = guc_u64("vacuum_failsafe_age").unwrap_or(1_600_000_000);
+    let multixact_freeze_min_age =
+        guc_u64("vacuum_multixact_freeze_min_age").unwrap_or(5_000_000).min(av_mx_freeze_max / 2);
+    let multixact_freeze_table_age = guc_u64("vacuum_multixact_freeze_table_age")
+        .unwrap_or(150_000_000)
+        .min(av_mx_freeze_max.saturating_mul(95) / 100);
+    let multixact_failsafe_age = guc_u64("vacuum_multixact_failsafe_age").unwrap_or(1_600_000_000);
+    VacuumCutoffs {
+        freeze_min_age,
+        freeze_table_age,
+        failsafe_age,
+        multixact_freeze_min_age,
+        multixact_freeze_table_age,
+        multixact_failsafe_age,
+    }
+}
+
+/// Apply the wraparound failsafe: when `rel_age` exceeds a positive `failsafe_age`, freeze aggressively.
+fn effective_freeze_min_age(cutoffs: VacuumCutoffs, rel_age: u64) -> u64 {
+    if cutoffs.failsafe_age > 0 && rel_age > cutoffs.failsafe_age {
+        0
+    } else {
+        cutoffs.freeze_min_age
+    }
 }
 
 /// What VACUUM records for the table `td` whose rows it has just read.
@@ -42,8 +81,24 @@ pub(super) fn table(cx: &mut ExecContext, v: &BoundVacuum, td: &TableDesc) -> Re
     // PG `OldestXmin`: nothing is frozen at or past the oldest transaction a session, a prepared one
     // included, still counts as running.
     let oldest_running = heap_space::removable_before(cx, td.oid);
-    let limit = cx.txn.next_txn_id().saturating_sub(freeze_min_age(cx, v)).max(FIRST_NORMAL_XID).min(oldest_running);
+    let next_xid = cx.txn.next_txn_id();
+    let oldest = cx.txn.oldest_xid();
     let snap = cx.se.env.snapshot().clone();
+    let before = snap.relation(td.oid).map_or(oldest, |r| snap.relfrozenxid(r, oldest));
+    let cutoffs = compute_cutoffs(cx.se.guc, v.freeze);
+    // PGArbor has no visibility-map skipping or multixact wraparound tracker yet; these cutoffs
+    // are computed from the PG 18.7 GUCs so future eager-freeze and multixact passes share them.
+    let _ = (
+        cutoffs.freeze_table_age,
+        cutoffs.multixact_freeze_min_age,
+        cutoffs.multixact_freeze_table_age,
+        cutoffs.multixact_failsafe_age,
+    );
+    let rel_age = next_xid.saturating_sub(before);
+    let limit = next_xid
+        .saturating_sub(effective_freeze_min_age(cutoffs, rel_age))
+        .max(FIRST_NORMAL_XID)
+        .min(oldest_running);
     let freeze_limit = snap.relation_stats(td.oid).map_or(0, |s| s.freeze_limit).max(limit);
     let mut oldest_unfrozen = oldest_running;
     // With every finished transaction below the limit no row needs a look.
@@ -59,8 +114,6 @@ pub(super) fn table(cx: &mut ExecContext, v: &BoundVacuum, td: &TableDesc) -> Re
             }
         }
     }
-    let oldest = cx.txn.oldest_xid();
-    let before = snap.relation(td.oid).map_or(oldest, |r| snap.relfrozenxid(r, oldest));
     Ok(Frozen { frozen_xid: oldest_unfrozen.max(before), freeze_limit })
 }
 
@@ -82,7 +135,7 @@ pub(crate) fn finish(cx: &mut ExecContext, v: &BoundVacuum) -> Result<()> {
     }
     let oldest = cx.txn.oldest_xid();
     let oldest_running = cx.txn.removable_before(false);
-    let mut whole = v.targets.is_empty() && !v.only_database_stats && freeze_min_age(cx, v) == 0;
+    let mut whole = v.targets.is_empty() && !v.only_database_stats && compute_cutoffs(cx.se.guc, v.freeze).freeze_min_age == 0;
     let snap = cx.se.env.snapshot();
     // The catalogs are frozen only by a role that may vacuum all of them, the shared ones included
     // (PG `vacuum_is_permitted_for_relation`).
@@ -103,4 +156,118 @@ pub(crate) fn finish(cx: &mut ExecContext, v: &BoundVacuum) -> Result<()> {
         crate::ddl_driver::run_ddl(cx, move |d| d.set_database_frozen_xids(database, catalogs, all))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::NoGuc;
+    use pgarbor_catalog::session::SettingRow;
+
+    struct TestGuc(&'static [(&'static str, &'static str)]);
+
+    impl GucAccess for TestGuc {
+        fn get(&self, name: &str) -> Option<String> {
+            self.0.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| (*v).to_string())
+        }
+        fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String> {
+            NoGuc.set(name, value, is_local)
+        }
+        fn check_setting(&self, name: &str, value: &str) -> Result<()> {
+            NoGuc.check_setting(name, value)
+        }
+        fn check_reset(&self, name: &str) -> Result<()> {
+            NoGuc.check_reset(name)
+        }
+        fn check_parameter_name(&self, name: &str) -> Result<()> {
+            NoGuc.check_parameter_name(name)
+        }
+        fn settings(&self) -> Result<Vec<SettingRow>> {
+            NoGuc.settings()
+        }
+    }
+
+    #[test]
+    fn defaults_and_force_freeze() {
+        assert_eq!(
+            compute_cutoffs(&NoGuc, false),
+            VacuumCutoffs {
+                freeze_min_age: 50_000_000,
+                freeze_table_age: 150_000_000,
+                failsafe_age: 1_600_000_000,
+                multixact_freeze_min_age: 5_000_000,
+                multixact_freeze_table_age: 150_000_000,
+                multixact_failsafe_age: 1_600_000_000,
+            }
+        );
+        let forced = compute_cutoffs(&NoGuc, true);
+        assert_eq!(forced.freeze_min_age, 0);
+        assert_eq!(forced.freeze_table_age, 150_000_000);
+        assert_eq!(forced.failsafe_age, 1_600_000_000);
+    }
+
+    #[test]
+    fn autovacuum_freeze_max_age_caps_and_fallback() {
+        let guc = TestGuc(&[
+            ("autovacuum_freeze_max_age", "100000000"),
+            ("vacuum_freeze_min_age", "80000000"),
+            ("vacuum_freeze_table_age", "120000000"),
+            ("vacuum_failsafe_age", "not_a_number"),
+        ]);
+        let cutoffs = compute_cutoffs(&guc, false);
+        assert_eq!(cutoffs.freeze_min_age, 50_000_000);
+        assert_eq!(cutoffs.freeze_table_age, 95_000_000);
+        assert_eq!(cutoffs.failsafe_age, 1_600_000_000);
+
+        let uncapped = TestGuc(&[
+            ("VACUUM_FREEZE_MIN_AGE", "10000000"),
+            ("vacuum_freeze_table_age", "80000000"),
+            ("autovacuum_freeze_max_age", "200000000"),
+        ]);
+        let c = compute_cutoffs(&uncapped, false);
+        assert_eq!(c.freeze_min_age, 10_000_000);
+        assert_eq!(c.freeze_table_age, 80_000_000);
+    }
+
+    #[test]
+    fn multixact_cutoffs_and_capping() {
+        let capped = TestGuc(&[
+            ("autovacuum_multixact_freeze_max_age", "20000000"),
+            ("vacuum_multixact_freeze_min_age", "15000000"),
+            ("vacuum_multixact_freeze_table_age", "50000000"),
+            ("vacuum_multixact_failsafe_age", "900000000"),
+        ]);
+        let c = compute_cutoffs(&capped, false);
+        assert_eq!(c.multixact_freeze_min_age, 10_000_000);
+        assert_eq!(c.multixact_freeze_table_age, 19_000_000);
+        assert_eq!(c.multixact_failsafe_age, 900_000_000);
+
+        let uncapped = TestGuc(&[
+            ("vacuum_multixact_freeze_min_age", "2000000"),
+            ("vacuum_multixact_freeze_table_age", "100000000"),
+            ("autovacuum_multixact_freeze_max_age", "400000000"),
+        ]);
+        let c = compute_cutoffs(&uncapped, false);
+        assert_eq!(c.multixact_freeze_min_age, 2_000_000);
+        assert_eq!(c.multixact_freeze_table_age, 100_000_000);
+    }
+
+    #[test]
+    fn failsafe_triggers_when_rel_age_exceeds_threshold() {
+        let guc = TestGuc(&[
+            ("vacuum_freeze_min_age", "50000000"),
+            ("vacuum_failsafe_age", "1000000000"),
+        ]);
+        let c = compute_cutoffs(&guc, false);
+        assert_eq!(effective_freeze_min_age(c, 999_999_999), 50_000_000);
+        assert_eq!(effective_freeze_min_age(c, 1_000_000_000), 50_000_000);
+        assert_eq!(effective_freeze_min_age(c, 1_000_000_001), 0);
+
+        let disabled = TestGuc(&[
+            ("vacuum_freeze_min_age", "50000000"),
+            ("vacuum_failsafe_age", "0"),
+        ]);
+        let cd = compute_cutoffs(&disabled, false);
+        assert_eq!(effective_freeze_min_age(cd, u64::MAX), 50_000_000);
+    }
 }

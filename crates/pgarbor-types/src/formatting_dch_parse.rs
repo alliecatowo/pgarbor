@@ -1,6 +1,6 @@
 use super::keywords::{DCH_KEYWORDS, DateMode, Node};
 use super::{TOKMAXLEN, bytes_at, c_isspace, fmt_err, lossy, mblen, s_th};
-use crate::context::TimeZoneSetting;
+use crate::context::{TimeZoneSetting, TzAbbrevSet};
 use crate::datetime::tz::{self, ZoneSpec};
 use pgarbor_common::{PgError, Result, SqlState};
 
@@ -286,7 +286,11 @@ pub(super) enum TzAbbrev {
 
 /// `DecodeTimezoneAbbrevPrefix`: (length, abbreviation) of a recognised abbreviation at the start of `rest`.
 /// The session zone is consulted first, then the abbreviation tables.
-pub(super) fn decode_tz_abbrev_prefix(rest: &[u8], setting: &TimeZoneSetting) -> Result<Option<(usize, TzAbbrev)>> {
+pub(super) fn decode_tz_abbrev_prefix(
+    rest: &[u8],
+    setting: &TimeZoneSetting,
+    abbrev_set: TzAbbrevSet,
+) -> Result<Option<(usize, TzAbbrev)>> {
     let mut len = 0usize;
     while len < TOKMAXLEN && len < rest.len() && rest[len].is_ascii_alphabetic() {
         len += 1;
@@ -299,9 +303,9 @@ pub(super) fn decode_tz_abbrev_prefix(rest: &[u8], setting: &TimeZoneSetting) ->
             tz::SessionAbbrev::Fixed(east) => return Ok(Some((len, TzAbbrev::Fixed(east)))),
             tz::SessionAbbrev::Dynamic => return Ok(Some((len, TzAbbrev::Dynamic { word, session: true }))),
         }
-        match tz::lookup_zone(&word)? {
+        match tz::lookup_zone_with(abbrev_set, &word)? {
             Ok(ZoneSpec::Fixed { secs_east, .. }) => return Ok(Some((len, TzAbbrev::Fixed(secs_east)))),
-            Ok(ZoneSpec::Region(_)) if !tz::region_is_zone(&word) => {
+            Ok(ZoneSpec::Region(_)) if !tz::region_is_zone_in(abbrev_set, &word) => {
                 return Ok(Some((len, TzAbbrev::Dynamic { word, session: false })));
             }
             _ => {}

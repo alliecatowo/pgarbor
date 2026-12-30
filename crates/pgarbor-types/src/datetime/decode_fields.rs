@@ -1,7 +1,9 @@
 //! Field decoders and `DecodeTimeOnly` for `datetime::decode`.
 use super::super::calendar::{date2j, days_in_month};
 use super::super::lexer::{Field, FieldKind};
-use super::super::tz::{lookup_tzset_in, region_fixed_offset, region_is_zone, region_offset_at_local, ZoneSpec};
+use super::super::tz::{
+    lookup_tzset_in_set, region_fixed_offset_in, region_is_zone_in, region_offset_at_local_in, ZoneSpec,
+};
 use super::super::{DateTimeKind, DtErr, Tm, USECS_PER_DAY};
 use super::{
     at, atoi, bad_format, classify, decode_special, dt2time, field_overflow, finish, local_micros,
@@ -510,7 +512,7 @@ fn decode_time_only_inner(fields: &[Field], ctx: &IoCtx) -> R<Decoded> {
                     let m = decode_number_field(&text[..cp], fmask | DATE_M, &mut tm, &mut fsec, &mut is2digits)?;
                     tmask = m | M_TZ;
                 } else {
-                    match lookup_tzset_in(&ctx.config.time_zone, text)? {
+                    match lookup_tzset_in_set(&ctx.config.time_zone, ctx.config.timezone_abbreviations, text)? {
                         Ok(ZoneSpec::Fixed { secs_east, .. }) => tzv = -secs_east,
                         Ok(ZoneSpec::Region(n)) => region = Some(n),
                         Err(e) => return Err(e.into()),
@@ -562,7 +564,7 @@ fn decode_time_only_inner(fields: &[Field], ctx: &IoCtx) -> R<Decoded> {
             }
             FieldKind::String | FieldKind::Special => {
                 let tm_: u32;
-                match classify(&ctx.config.time_zone, text)? {
+                match classify(&ctx.config.time_zone, ctx.config.timezone_abbreviations, text)? {
                     Kw::Ignore => continue,
                     Kw::Reserv(Resv::Now) => {
                         let (n, _) = local_now(ctx)?;
@@ -639,15 +641,16 @@ fn decode_time_only_inner(fields: &[Field], ctx: &IoCtx) -> R<Decoded> {
         if fmask & M_DTZMOD != 0 {
             return bad_format();
         }
-        tzv = match region_fixed_offset(word)? {
+        let abbrev_set = ctx.config.timezone_abbreviations;
+        tzv = match region_fixed_offset_in(abbrev_set, word)? {
             Some(east) => -east,
             // A zone with a history needs the date to say which offset applies.
-            None if fmask & DATE_M == DATE_M => -region_offset_at_local(word, local_micros(&tm)?)?,
+            None if fmask & DATE_M == DATE_M => -region_offset_at_local_in(abbrev_set, word, local_micros(&tm)?)?,
             // An abbreviation, unlike a zone name, means today's date when none is given.
-            None if fmask & DATE_M == 0 && !region_is_zone(word) => {
+            None if fmask & DATE_M == 0 && !region_is_zone_in(abbrev_set, word) => {
                 let (mut today, _) = local_now(ctx)?;
                 (today.hour, today.min, today.sec) = (tm.hour, tm.min, tm.sec);
-                -region_offset_at_local(word, local_micros(&today)?)?
+                -region_offset_at_local_in(abbrev_set, word, local_micros(&today)?)?
             }
             None => return bad_format(),
         };

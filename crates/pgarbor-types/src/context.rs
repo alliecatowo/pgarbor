@@ -288,6 +288,40 @@ pub enum TimeZoneSetting {
     Named(String),
 }
 
+/// Built-in PostgreSQL 18.7 `timezone_abbreviations` sets.
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TzAbbrevSet {
+    #[default]
+    Default,
+    Australia,
+    India,
+}
+
+impl TzAbbrevSet {
+    /// Parse a built-in `timezone_abbreviations` setting name (ASCII case-insensitive).
+    pub fn parse(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("default") {
+            Some(Self::Default)
+        } else if s.eq_ignore_ascii_case("australia") {
+            Some(Self::Australia)
+        } else if s.eq_ignore_ascii_case("india") {
+            Some(Self::India)
+        } else {
+            None
+        }
+    }
+
+    /// Canonical PostgreSQL display name for this set.
+    pub fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Australia => "Australia",
+            Self::India => "India",
+        }
+    }
+}
+
 /// GUC-derived I/O configuration. `Default` = pinned oracle settings:
 /// `DateStyle=ISO, MDY`, `IntervalStyle=postgres`, `TimeZone=UTC`, `extra_float_digits=1`, `bytea_output=hex`.
 // CONTRACT
@@ -314,6 +348,8 @@ pub struct IoConfig {
     pub array_nulls: bool,
     /// `quote_all_identifiers`: when true, generated SQL identifiers are always double-quoted.
     pub quote_all_identifiers: bool,
+    /// `timezone_abbreviations`: built-in abbreviation override set (`Default`, `Australia`, `India`).
+    pub timezone_abbreviations: TzAbbrevSet,
 }
 
 /// What reading a composite value altered after its creation does.
@@ -341,6 +377,7 @@ impl Default for IoConfig {
             composite_mismatch: CompositeMismatch::Error,
             array_nulls: true,
             quote_all_identifiers: false,
+            timezone_abbreviations: TzAbbrevSet::Default,
         }
     }
 }

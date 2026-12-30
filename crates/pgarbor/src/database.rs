@@ -284,6 +284,32 @@ impl Database {
             .unwrap_or(180007)
     }
 
+    /// Log a standby recovery conflict wait when `log_recovery_conflict_waits` is `on`.
+    pub fn log_recovery_conflict_wait(&self, reason: &str, elapsed_ms: f64) {
+        if self.server_setting("log_recovery_conflict_waits").is_some_and(|v| v == "on") {
+            self.server_log(&format!("LOG:  recovery still waiting after {elapsed_ms:.3} ms: {reason}"));
+        }
+    }
+
+    /// Configured `log_startup_progress_interval` in milliseconds (default `10_000`; `0` disables).
+    pub fn startup_progress_interval_ms(&self) -> i64 {
+        self.server_setting("log_startup_progress_interval")
+            .and_then(|v| {
+                let def = crate::guc_def::find_def("log_startup_progress_interval")?;
+                crate::guc_value::parse_int(def, &v).ok()
+            })
+            .unwrap_or(10_000)
+    }
+
+    /// Log a startup progress update when `log_startup_progress_interval` is enabled and reached.
+    pub fn log_startup_progress(&self, phase: &str, elapsed_ms: f64) {
+        let interval = self.startup_progress_interval_ms();
+        if interval > 0 && elapsed_ms >= interval as f64 {
+            let secs = elapsed_ms / 1000.0;
+            self.server_log(&format!("LOG:  {phase}, elapsed time: {secs:.2} s"));
+        }
+    }
+
     /// Weak-referenced logger closure for core subsystems (avoids `DbInner` -> `Engine` -> `DbInner` cycles).
     pub(crate) fn lock_wait_logger(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
         let weak = Arc::downgrade(&self.inner);

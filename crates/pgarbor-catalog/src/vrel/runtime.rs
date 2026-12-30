@@ -401,7 +401,7 @@ define_vrel!(
         let schema = self.schema()?;
         let now = timezone_clock(ctx.session)?;
         let mut listed = tz::session_abbrevs_at(&ctx.io_config.time_zone, now)?;
-        let mut configured = tz::default_abbrevs_at(now)?;
+        let mut configured = tz::abbrevs_for_set_at(ctx.io_config.timezone_abbreviations, now)?;
         configured.retain(|c| listed.iter().all(|z| z.abbrev != c.abbrev));
         listed.extend(configured);
         listed.sort_by(|a, b| a.abbrev.cmp(&b.abbrev));

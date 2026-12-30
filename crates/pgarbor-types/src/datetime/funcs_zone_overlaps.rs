@@ -3,7 +3,7 @@ use super::{
     arg, dt2local, interval_arg, is_inf_ts, local_to_utc_session, text_arg, timetz_arg, ts_arg,
     ZoneRef,
 };
-use crate::context::{FuncCtx, TimeZoneSetting};
+use crate::context::{FuncCtx, TimeZoneSetting, TzAbbrevSet};
 use crate::datetime::timestamp::{timestamp_add_interval, tz_add_interval};
 use crate::datetime::tz::{self, ZoneSpec};
 use crate::datetime::{interval, USECS_PER_DAY, USECS_PER_SEC};
@@ -22,14 +22,14 @@ pub(super) fn bad_zone(name: &str) -> PgError {
 pub(super) enum NamedZone {
     /// Fixed offset in seconds EAST of UTC.
     Fixed(i32),
-    Region(String),
+    Region(String, TzAbbrevSet),
 }
 
 impl NamedZone {
     pub(super) fn as_ref(&self) -> ZoneRef<'_> {
         match self {
             NamedZone::Fixed(east) => ZoneRef::Fixed(*east),
-            NamedZone::Region(word) => ZoneRef::Region(word),
+            NamedZone::Region(word, set) => ZoneRef::Region(word, *set),
         }
     }
 }
@@ -37,14 +37,15 @@ impl NamedZone {
 /// Resolve a zone name / abbreviation / POSIX spec.
 pub(super) fn resolve_zone_name(name: &str, ctx: &FuncCtx) -> Result<NamedZone> {
     let lower = name.to_ascii_lowercase();
-    match tz::lookup_zone_in(&ctx.io.time_zone, &lower)? {
+    let set = ctx.io.timezone_abbreviations;
+    match tz::lookup_zone_in_set(&ctx.io.time_zone, set, &lower)? {
         Ok(ZoneSpec::Fixed { secs_east, .. }) => Ok(NamedZone::Fixed(secs_east)),
-        Ok(ZoneSpec::Region(word)) => Ok(NamedZone::Region(word)),
+        Ok(ZoneSpec::Region(word)) => Ok(NamedZone::Region(word, set)),
         // Abbreviations and zone names match in any case. A POSIX rule is looked up as written once
         // no name matches it; its J and M markers are read in either case.
-        Err(_) => match tz::lookup_zone_in(&ctx.io.time_zone, name)? {
+        Err(_) => match tz::lookup_zone_in_set(&ctx.io.time_zone, set, name)? {
             Ok(ZoneSpec::Fixed { secs_east, .. }) => Ok(NamedZone::Fixed(secs_east)),
-            Ok(ZoneSpec::Region(word)) => Ok(NamedZone::Region(word)),
+            Ok(ZoneSpec::Region(word)) => Ok(NamedZone::Region(word, set)),
             Err(_) => Err(bad_zone(name)),
         },
     }
@@ -157,7 +158,7 @@ pub(crate) fn interval_zone(name: &str, ctx: &FuncCtx) -> Result<TimeZoneSetting
     Ok(match resolve_zone_name(name, ctx)? {
         NamedZone::Fixed(secs_east) => TimeZoneSetting::Fixed { name: name.to_string(), secs_east },
         // Interval arithmetic follows the zone behind an abbreviation, not the abbreviation.
-        NamedZone::Region(word) => TimeZoneSetting::Named(tz::region_zone_name(&word).to_string()),
+        NamedZone::Region(word, set) => TimeZoneSetting::Named(tz::region_zone_name_in(set, &word).to_string()),
     })
 }
 

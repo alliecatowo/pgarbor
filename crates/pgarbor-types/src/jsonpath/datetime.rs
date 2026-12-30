@@ -1,7 +1,7 @@
 //! SQL/JSON datetime items: the ISO formats PG's `executeDateTimeMethod` recognizes, casts between
 //! them and comparison.
 use crate::text::locale::Ctype;
-use crate::context::IoConfig;
+use crate::context::{IoConfig, TzAbbrevSet};
 use crate::datum::{Datum, TypeId};
 use crate::datetime::{calendar, tz, Tm, END_TIMESTAMP, POSTGRES_EPOCH_JDATE};
 use crate::json::build::{push_date, push_xsd_zone, xsd_tm};
@@ -124,8 +124,13 @@ impl Dt {
 
     /// `.datetime(template)`: the template's fields pick the type.
     pub fn parse_template(input: &str, template: &str) -> Result<Dt> {
+        Self::parse_template_in(input, template, TzAbbrevSet::Default)
+    }
+
+    /// `.datetime(template)` using `abbrev_set` for time zone abbreviation lookup.
+    pub fn parse_template_in(input: &str, template: &str, abbrev_set: TzAbbrevSet) -> Result<Dt> {
         // The jsonpath walker carries no session zone, so only the UTC zone is consulted for TZ names here.
-        let p = crate::formatting::parse_templated(input, template, &crate::context::TimeZoneSetting::Utc)?;
+        let p = crate::formatting::parse_templated(input, template, &crate::context::TimeZoneSetting::Utc, abbrev_set)?;
         let (year, mon, mday) = p.date;
         let (hour, min, sec, fsec) = p.time;
         let tm = Tm { year, mon, mday, hour, min, sec, fsec, ..Tm::default() };
@@ -279,6 +284,12 @@ impl Dt {
 
     /// Recognize `yyyy-mm-dd`, `hh:mi:ss[.us][tz]` and their combination with ` ` or `T`.
     pub fn parse(s: &str) -> Option<Dt> {
+        Self::parse_in(s, TzAbbrevSet::Default)
+    }
+
+    /// Recognize `yyyy-mm-dd`, `hh:mi:ss[.us][tz]` and their combination with ` ` or `T` using
+    /// `abbrev_set` for time zone abbreviation lookup.
+    pub fn parse_in(s: &str, abbrev_set: TzAbbrevSet) -> Option<Dt> {
         fn number(b: &[u8], at: &mut usize, max: usize) -> Option<i64> {
             let start = *at;
             let mut v = 0i64;
@@ -374,7 +385,7 @@ impl Dt {
                     Some(d) => Some(i64::from(d).checked_mul(USECS_PER_DAY)?.checked_add(t)?),
                     None => None,
                 };
-                let east = crate::datetime::tz::abbrev_offset(word, local)?;
+                let east = crate::datetime::tz::abbrev_offset_with(abbrev_set, word, local)?;
                 at = b.len();
                 Some(-east)
             }

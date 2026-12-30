@@ -230,7 +230,7 @@ pub fn build_bind_ctes(n: &BindCtesNode, b: &mut BuildCtx) -> Result<Box<dyn Row
 /// The bodies that are running inside that of CTE `idx` depend on its working table. Those around it only read what
 /// the whole recursion returns.
 fn read_working_table(ex: &mut Executor, idx: usize) {
-    let rt = &mut ex.rt;
+    let rt = &mut *ex.rt;
     let Some(own) = rt.running_ctes.iter().position(|&running| running == idx) else { return };
     for &reader in rt.running_ctes.iter().skip(own + 1) {
         if let Some(cte) = rt.ctes.get_mut(reader).filter(|c| !c.reads.contains(&idx)) {

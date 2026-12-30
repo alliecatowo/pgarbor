@@ -33,9 +33,9 @@
 //!   `hhmmss-zz` run-together form PG supports).
 use super::calendar::{date2j, j2date, timestamp2tm, tm2timestamp_unchecked};
 use super::lexer::{parse_datetime, Field, FieldKind};
-use super::tz::{lookup_tzset_in, lookup_zone_in, offset_at_utc, region_offset_at_local, ZoneSpec};
+use super::tz::{lookup_tzset_in_set, lookup_zone_in_set, offset_at_utc, region_offset_at_local_in, ZoneSpec};
 use super::{dt_parse_error, DateTimeKind, DtErr, Tm, USECS_PER_DAY, USECS_PER_HOUR, USECS_PER_MINUTE, USECS_PER_SEC};
-use crate::context::{IoCtx, TimeZoneSetting};
+use crate::context::{IoCtx, TimeZoneSetting, TzAbbrevSet};
 use pgarbor_common::{PgError, Result};
 
 #[path = "decode_fields.rs"]
@@ -213,11 +213,11 @@ pub(super) fn decode_special(tok: &str) -> Option<Kw> {
 
 /// Keyword table first (no keyword collides with a PG Default zone abbreviation), then zone
 /// names/abbreviations. A word that is neither is `Kw::Unknown` (PG: `pg_tzset` failed -> BAD_FORMAT).
-pub(super) fn classify(setting: &TimeZoneSetting, text: &str) -> R<Kw> {
+pub(super) fn classify(setting: &TimeZoneSetting, abbrev_set: TzAbbrevSet, text: &str) -> R<Kw> {
     if let Some(k) = decode_special(text) {
         return Ok(k);
     }
-    match lookup_zone_in(setting, text)? {
+    match lookup_zone_in_set(setting, abbrev_set, text)? {
         Ok(ZoneSpec::Fixed { secs_east, .. }) => Ok(Kw::Tz(secs_east)),
         Ok(ZoneSpec::Region(n)) => Ok(Kw::Region(n)),
         Err(_) => Ok(Kw::Unknown),
@@ -420,7 +420,7 @@ fn decode_date_time_inner(fields: &[Field], ctx: &IoCtx) -> R<Decoded> {
                         let m = decode_number_field(&text[..cp], fmask, &mut tm, &mut fsec, &mut is2digits)?;
                         tmask = m | M_TZ;
                     } else {
-                        match lookup_tzset_in(&ctx.config.time_zone, text)? {
+                        match lookup_tzset_in_set(&ctx.config.time_zone, ctx.config.timezone_abbreviations, text)? {
                             Ok(ZoneSpec::Fixed { secs_east, .. }) => tzv = -secs_east,
                             Ok(ZoneSpec::Region(n)) => region = Some(n),
                             Err(e) => return Err(e.into()),
@@ -471,7 +471,7 @@ fn decode_date_time_inner(fields: &[Field], ctx: &IoCtx) -> R<Decoded> {
             }
             FieldKind::String | FieldKind::Special => {
                 let mut tm_: u32;
-                match classify(&ctx.config.time_zone, text)? {
+                match classify(&ctx.config.time_zone, ctx.config.timezone_abbreviations, text)? {
                     Kw::Ignore => continue,
                     Kw::Reserv(r) => match r {
                         Resv::Now => {
@@ -602,7 +602,7 @@ fn decode_date_time_inner(fields: &[Field], ctx: &IoCtx) -> R<Decoded> {
             if fmask & M_DTZMOD != 0 {
                 return bad_format();
             }
-            tzv = -region_offset_at_local(word, local_micros(&tm)?)?;
+            tzv = -region_offset_at_local_in(ctx.config.timezone_abbreviations, word, local_micros(&tm)?)?;
         }
         if fmask & M_TZ == 0 && fmask & M_DTZMOD != 0 {
             return bad_format();
