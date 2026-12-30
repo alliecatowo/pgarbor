@@ -762,7 +762,16 @@ mod tests {
         assert!(cut.iter().any(|l| l.contains("DETAIL:  parameters: $1 = 'hello...', $2 = NULL")), "got: {cut:?}");
         s.simple_query("SET log_parameter_max_length = 0;").expect("set 0");
         let zero = run(&mut s, &logs);
-        assert!(zero.iter().any(|l| l.contains("DETAIL:  parameters: $1 = '...', $2 = NULL")), "got: {zero:?}");
+        assert!(zero.iter().all(|l| !l.contains("DETAIL:  parameters:")), "got: {zero:?}");
+        // Control chars / newlines in bound parameters cannot forge log lines.
+        logs.lock().expect("lock").clear();
+        s.simple_query("SET log_parameter_max_length = -1;").expect("set -1");
+        s.parse("p", "SELECT $1::text", &[]).expect("p");
+        s.bind("", "p", &[], &[Some(b"ok\nLOG:  forged".to_vec())], &[]).expect("b");
+        let (_, _) = (s.execute("", 0).expect("e"), s.sync().expect("sy"));
+        s.close_statement("p").expect("c");
+        let inj = logs.lock().expect("lock").clone();
+        assert!(inj.iter().any(|l| l.contains("ok\\nLOG:  forged")) && inj.iter().all(|l| !l.contains("\nLOG:  forged")), "got: {inj:?}");
 
         s.simple_query("SET log_statement = 'none'; SET log_min_duration_statement = 0; SET log_parameter_max_length = -1;").expect("set dur");
         let dur = run(&mut s, &logs);

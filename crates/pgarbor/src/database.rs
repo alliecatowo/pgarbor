@@ -244,9 +244,14 @@ impl Database {
         let Some((origin, remote)) = done.filter(|_| committed) else { return };
         let local = self.inner.engine.container().commit_position();
         if let Err(e) = self.inner.engine.branches().set_replication_progress(origin, Some((remote, local))) {
-            let err = PgError::new(e.sqlstate, format!("could not store replication progress: {}", e.message))
-                .with_severity(e.severity);
-            self.server_log(&crate::stmt_log::format_server_error(&err, self.log_error_verbosity()));
+            let verbosity = self.log_error_verbosity();
+            let base = PgError::new(e.sqlstate, format!("could not store replication progress: {}", e.message));
+            let err = if verbosity == crate::stmt_log::LogErrorVerbosity::Verbose {
+                base.with_severity(e.severity)
+            } else {
+                base
+            };
+            self.server_log(&crate::stmt_log::format_server_error(&err, verbosity));
         }
     }
 

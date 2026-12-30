@@ -680,9 +680,9 @@ impl Session {
     }
 
     /// Format bound portal parameters for statement logging (`DETAIL:  parameters: $1 = ...`),
-    /// respecting `log_parameter_max_length` (-1 = full, 0 = '...'). Returns `None` when empty.
+    /// respecting `log_parameter_max_length` (-1 = full, 0 = omit line per PG `BuildParamLogString`).
     fn format_portal_params(&self, portal: &crate::portal::Portal, limit: i64) -> Option<String> {
-        if portal.params.values.is_empty() {
+        if portal.params.values.is_empty() || limit == 0 {
             return None;
         }
         let mut parts = Vec::with_capacity(portal.params.values.len());
@@ -696,7 +696,7 @@ impl Session {
                     .flatten()
                     .and_then(|bytes| self.text_codec().ok()?.decode(&bytes).ok().map(std::borrow::Cow::into_owned));
                 match text {
-                    Some(s) => quoted_parameter(&s, limit),
+                    Some(s) => sanitize_log_controls(&quoted_parameter(&s, limit)),
                     None => "...".to_string(),
                 }
             };
@@ -709,6 +709,27 @@ impl Session {
     pub fn in_error_state(&self) -> bool {
         self.error_since_sync
     }
+}
+
+/// Replace ASCII control characters, bidi/format overrides, and line breaks so bound parameters
+/// cannot forge server log lines when emitted under `DETAIL:  parameters:`.
+fn sanitize_log_controls(s: &str) -> String {
+    if !s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') => {
+                out.push('?');
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// `appendStringInfoStringQuoted`: single quotes doubled, "..." after a value cut at `limit` bytes.

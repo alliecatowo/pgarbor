@@ -183,7 +183,7 @@ impl Problem {
 
     /// The entries of `rel` that are on the right side of a semijoin done in it. Their columns are not in its rows, so
     /// no condition above can read them: the semijoin's own condition made them equal to ones that are.
-    pub(crate) fn not_passed_on(&self, rel: Relids) -> Relids {
+    pub(in crate::optimizer) fn not_passed_on(&self, rel: Relids) -> Relids {
         let done = self.specials.iter().filter(|s| {
             s.kind == Kind::Semi && s.min_left.within(rel) && s.min_right.within(rel) && !rel.within(s.right)
         });
@@ -254,7 +254,7 @@ impl Problem {
 
     /// If the kept side of an outer join condition is a constant, so is the other side as far as the join looks at it
     /// (PG `reconsider_outer_join_clauses`).
-    pub(crate) fn reconsider_waiting(&mut self, st: &PlannerState) -> Result<()> {
+    pub(in crate::optimizer) fn reconsider_waiting(&mut self, st: &PlannerState) -> Result<()> {
         loop {
             let mut found = false;
             for side in 0..3 {

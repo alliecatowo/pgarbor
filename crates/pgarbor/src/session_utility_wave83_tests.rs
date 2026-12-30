@@ -87,3 +87,6 @@ fn wave83_obs_gucs_alter_merge_cte_grant_and_partagg_smoke() -> Result<()> {
     assert!(dur_logs.iter().any(|l| l.contains("duration:") && l.contains("SELECT 3")));
     Ok(())
 }
+
+#[path = "session_utility_wave84_tests.rs"]
+mod session_utility_wave84_tests;

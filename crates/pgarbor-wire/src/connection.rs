@@ -175,13 +175,20 @@ fn lookup_hosts_content(contents: &str, ip: std::net::IpAddr) -> Option<String> 
 }
 
 fn reverse_dns(ip: std::net::IpAddr) -> Option<String> {
+    use std::io::Read as _;
+    const MAX_HOSTS_BYTES: u64 = 1024 * 1024;
     #[cfg(unix)]
     let path = "/etc/hosts";
     #[cfg(windows)]
     let path = r"C:\Windows\System32\drivers\etc\hosts";
     #[cfg(not(any(unix, windows)))]
     return None;
-    let contents = std::fs::read_to_string(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut contents = String::new();
+    file.take(MAX_HOSTS_BYTES).read_to_string(&mut contents).ok()?;
     lookup_hosts_content(&contents, ip)
 }
 
@@ -241,7 +248,11 @@ fn log_disconnection(
     let rem = ms % 1_000;
     let user = escape_log_controls(session.user_name());
     let db = escape_log_controls(session.database_name());
-    let log_hostname = session.setting("log_hostname").ok().as_deref() == Some("on");
+    let log_hostname = session
+        .setting("log_hostname")
+        .ok()
+        .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten())
+        .unwrap_or(false);
     let host = format_peer_host(peer, log_hostname);
     session.database().server_log(&format!(
         "LOG:  disconnection: session time: {h}:{m:02}:{s:02}.{rem:03} user={user} database={db} {host}"

@@ -114,8 +114,13 @@ pub(super) fn run(shared: &Arc<Shared>, db: &Weak<DbInner>) {
         // What fails is left as it was, logged, and looked at again after the next nap.
         let db = Database::background(inner);
         if let Err(e) = pgarbor_common::stack::deep(|| round(shared, &db)) {
-            let logged = e.with_context_line("autovacuum");
-            db.server_log(&crate::stmt_log::format_server_error(&logged, db.log_error_verbosity()));
+            let verbosity = db.log_error_verbosity();
+            let logged = if verbosity == crate::stmt_log::LogErrorVerbosity::Verbose {
+                e.with_context_line("autovacuum")
+            } else {
+                pgarbor_common::PgError::new(e.sqlstate, e.message.clone()).with_context_line("autovacuum")
+            };
+            db.server_log(&crate::stmt_log::format_server_error(&logged, verbosity));
         }
     }
 }
@@ -140,8 +145,14 @@ fn round(shared: &Arc<Shared>, db: &Database) -> Result<()> {
             let gone = e.sqlstate == SqlState::INVALID_CATALOG_NAME
                 || db.list_branches(false).is_ok_and(|all| all.iter().all(|b| b.id != branch.to_string()));
             if !gone && !shared.stopping() {
-                let logged = e.with_context_line(format!("autovacuum of database {database}"));
-                db.server_log(&crate::stmt_log::format_server_error(&logged, db.log_error_verbosity()));
+                let verbosity = db.log_error_verbosity();
+                let ctx = format!("autovacuum of database {database}");
+                let logged = if verbosity == crate::stmt_log::LogErrorVerbosity::Verbose {
+                    e.with_context_line(ctx)
+                } else {
+                    pgarbor_common::PgError::new(e.sqlstate, e.message.clone()).with_context_line(ctx)
+                };
+                db.server_log(&crate::stmt_log::format_server_error(&logged, verbosity));
             }
         }
     }
@@ -238,8 +249,14 @@ fn one_database(
                             && e.sqlstate != SqlState::INVALID_CATALOG_NAME
                             && !shared_too.stopping()
                         {
-                            let logged = e.with_context_line(format!("autovacuum of database {database}"));
-                            db.server_log(&crate::stmt_log::format_server_error(&logged, db.log_error_verbosity()));
+                            let verbosity = db.log_error_verbosity();
+                            let ctx = format!("autovacuum of database {database}");
+                            let logged = if verbosity == crate::stmt_log::LogErrorVerbosity::Verbose {
+                                e.with_context_line(ctx)
+                            } else {
+                                pgarbor_common::PgError::new(e.sqlstate, e.message.clone()).with_context_line(ctx)
+                            };
+                            db.server_log(&crate::stmt_log::format_server_error(&logged, verbosity));
                         }
                     }
                     shared_too.state().apart.remove(&key);
