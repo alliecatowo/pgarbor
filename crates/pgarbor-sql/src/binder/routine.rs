@@ -895,25 +895,29 @@ fn body_env(env: &CatalogEnv, config: &[ConfigChange], standard_body: bool) -> R
 }
 
 /// [`validate`] under `env` instead of the statement's environment.
-fn validate_in(
-    b: &mut Binder<'_>,
-    env: &CatalogEnv,
-    f: &Function,
-    lang: &Language,
-    source: Option<&BodySource>,
-) -> Result<()> {
-    let ctx = BindContext {
-        env,
-        session: b.ctx.session.clone(),
-        io_config: b.ctx.io_config.clone(),
-        statement_timestamp: b.ctx.statement_timestamp,
-        declared_params: Vec::new(),
-        transform_null_equals: b.ctx.transform_null_equals,
-    };
+fn validate_in(b: &mut Binder<'_>, env: &CatalogEnv, f: &Function, lang: &Language, source: Option<&BodySource>) -> Result<()> {
+    let ctx = BindContext { env, session: b.ctx.session.clone(), io_config: b.ctx.io_config.clone(), statement_timestamp: b.ctx.statement_timestamp, declared_params: Vec::new(), transform_null_equals: b.ctx.transform_null_equals };
     let mut inner = Binder::new(&ctx, b.src);
     let checked = validate(&mut inner, f, lang, source, None);
     b.notices.append(&mut inner.notices);
     checked
+}
+
+/// Run `fmgr_sql_validator` on an existing catalog function (PG `pg_proc.c:890-980`).
+pub fn validate_stored_sql_function(ctx: &BindContext<'_>, f: &Function, check_bodies: bool) -> Result<()> {
+    let env = ctx.env.clone().with_check_function_bodies(check_bodies);
+    let inner = BindContext { env: &env, session: ctx.session.clone(), io_config: ctx.io_config.clone(), statement_timestamp: ctx.statement_timestamp, declared_params: Vec::new(), transform_null_equals: ctx.transform_null_equals };
+    let src = SourceMap::new(&f.body);
+    let mut b = Binder::new(&inner, &src);
+    if !check_bodies { return validate_sql(&mut b, f, None, None); }
+    let Some(stored) = &f.sql_body else {
+        return validate_sql(&mut b, f, Some(&BodySource { text: f.body.clone(), first: None, quoted: false }), None);
+    };
+    let (_n, _c) = (b.env.enter_stored(&stored.sql, &stored.depends_on), b.env.enter_stored_casts(stored));
+    let (form, rsrc) = crate::parser::parse_routine_body_form(TypeEnv::database_text(b.env).encoding, &stored.sql)?;
+    let written = match &form { RoutineBody::Return(s) => std::slice::from_ref(s), RoutineBody::Atomic(s) => s.as_slice() };
+    let analyzed = written.iter().map(|w| bind_body_statement(&mut b, f, &w.to_raw(&rsrc), false)).collect::<Result<Vec<_>>>()?;
+    validate_sql(&mut b, f, None, Some(analyzed))
 }
 
 /// What `pg_language.lanvalidator` names. PostgreSQL calls that function whatever the handler is.
@@ -1015,12 +1019,7 @@ fn is_pseudo(b: &Binder<'_>, ty: Oid) -> Result<bool> {
     Ok(pgarbor_types::registry::type_info(b.env, ty)?.typtype == b'p')
 }
 
-fn validate_sql(
-    b: &mut Binder<'_>,
-    f: &Function,
-    source: Option<&BodySource>,
-    analyzed: Option<Vec<BoundStatement>>,
-) -> Result<()> {
+fn validate_sql(b: &mut Binder<'_>, f: &Function, source: Option<&BodySource>, analyzed: Option<Vec<BoundStatement>>) -> Result<()> {
     if !matches!(f.ret, oids::RECORD | oids::VOID) && !is_polymorphic(f.ret) && is_pseudo(b, f.ret)? {
         return Err(invalid_fn_def(format!("SQL functions cannot return type {}", b.type_name(TypeId::of(f.ret)))));
     }

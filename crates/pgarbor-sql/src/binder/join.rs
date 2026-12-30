@@ -211,6 +211,11 @@ pub(super) fn apply_join_alias(b: &mut Binder, base: usize, alias: &TableAlias, 
         return Err(syntax_error_at(&dt.to_string()));
     }
     let slots = alias_slots(item, &b.scope()?.range_table);
+    let keep: Vec<bool> = {
+        let sc = b.scope()?;
+        let cols = sc.namespace.last().map(|t| t.columns.as_slice()).unwrap_or_default();
+        cols.iter().map(|c| !c.dropped && (!c.hidden_from_star || super::cte_search::is_hidden_col_expr(b, &sc.range_table, &c.expr))).collect()
+    };
     let namespace = &mut b.scope_mut()?.namespace;
     if namespace[..base.min(namespace.len())]
         .iter()
@@ -225,7 +230,8 @@ pub(super) fn apply_join_alias(b: &mut Binder, base: usize, alias: &TableAlias, 
         item.rel_visible = false;
         item.cols_visible = false;
     }
-    top.columns.retain(|c| !c.hidden_from_star && !c.dropped);
+    let mut keep = keep.into_iter();
+    top.columns.retain(|_| keep.next().unwrap_or(false));
     if columns.len() > slots.len() {
         return Err(PgError::new(
             SqlState::INVALID_COLUMN_REFERENCE,
@@ -532,23 +538,19 @@ fn bind_using(
         let lc = coerced
             .pop()
             .ok_or_else(|| PgError::internal("binder: JOIN/USING lost a coerced argument"))?;
-        let value = match kind {
+        let (sl, sr, lh, rh) = (lc == lexpr, rc == rexpr, left.get(li).is_some_and(|c| c.hidden_from_star), right.get(ri).is_some_and(|c| c.hidden_from_star));
+        let (value, hidden_from_star) = match kind {
             // PG `buildMergedJoinVar`: an inner join reads whichever side needs no coercion.
-            JoinKind::Inner if lc != lexpr && rc == rexpr => rc,
-            JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti => lc,
-            JoinKind::Right => rc,
-            JoinKind::Full => BoundExpr::new(ExprKind::Coalesce(vec![lc, rc]), common),
+            JoinKind::Inner if !sl && sr => (rc, rh),
+            JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti => (lc, sl && lh),
+            JoinKind::Right => (rc, sr && rh),
+            JoinKind::Full => (BoundExpr::new(ExprKind::Coalesce(vec![lc, rc]), common), false),
         };
 
         mark_used(&mut outcome.left_used, li);
         mark_used(&mut outcome.right_used, ri);
         outcome.quals.push(qual);
-        outcome.merged.push(NsColumn {
-            name: name.clone(),
-            expr: value,
-            dropped: false,
-            hidden_from_star: false,
-        });
+        outcome.merged.push(NsColumn { name: name.clone(), expr: value, dropped: false, hidden_from_star });
     }
     Ok(outcome)
 }

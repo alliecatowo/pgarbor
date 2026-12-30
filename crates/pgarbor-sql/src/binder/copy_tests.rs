@@ -251,7 +251,7 @@ fn forced_columns_must_be_copied() {
 }
 
 #[test]
-fn copy_where_allows_tableoid_but_rejects_other_system_columns() -> Result<()> {
+fn copy_where_allows_tableoid_and_ctid_and_rejects_other_system_columns() -> Result<()> {
     use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
     use pgarbor_catalog::model::{Persistence, RelKind};
     use pgarbor_catalog::testing;

@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::TypeId;
 use sqlparser::ast::{With,
-    BinaryOperator, Cte, Distinct, Expr, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableFactor,
+    BinaryOperator, Cte, Distinct, Expr, Query, Select, SelectItem, SelectItemQualifiedWildcardKind, SetExpr, TableAlias, TableFactor,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -20,6 +20,93 @@ use crate::parser::{unescape_marker_field, CTE_SEARCH_CYCLE_MARKER, QUANTIFIED_O
 /// Internal field name PG `rewriteSearchCycle.c` assigns to the depth counter of `SEARCH BREADTH FIRST`.
 pub(super) const DEPTH_FIELD_NAME: &str = "*DEPTH*";
 const DEPTH_SCRATCH_KEY: &str = "cte_search.depth_fields";
+const HIDDEN_STAR_SCRATCH_KEY: &str = "cte_search.hidden_star";
+
+pub(super) fn push_hidden_star(b: &mut Binder<'_>, frame: usize, cte_index: u32, orig_len: usize) -> Option<String> {
+    let saved = b.scratch.get(HIDDEN_STAR_SCRATCH_KEY).cloned();
+    let slot = b.scratch.entry(HIDDEN_STAR_SCRATCH_KEY).or_default();
+    if !slot.is_empty() {
+        slot.push('\x1e');
+    }
+    slot.push_str(&format!("{frame}:{cte_index}:{orig_len}:{}", b.scopes.len()));
+    saved
+}
+
+pub(super) fn restore_hidden_star(b: &mut Binder<'_>, saved: Option<String>) {
+    match saved {
+        Some(v) => {
+            b.scratch.insert(HIDDEN_STAR_SCRATCH_KEY, v);
+        }
+        None => {
+            b.scratch.remove(HIDDEN_STAR_SCRATCH_KEY);
+        }
+    }
+}
+
+fn hidden_star_orig_len(b: &Binder<'_>, frame: usize, cte_index: u32) -> Option<usize> {
+    let raw = b.scratch.get(HIDDEN_STAR_SCRATCH_KEY)?;
+    for entry in raw.split('\x1e').rev() {
+        let mut parts = entry.split(':');
+        let f = parts.next()?.parse::<usize>().ok()?;
+        let i = parts.next()?.parse::<u32>().ok()?;
+        let len = parts.next()?.parse::<usize>().ok()?;
+        if f == frame && i == cte_index {
+            return Some(len);
+        }
+    }
+    None
+}
+
+pub(super) fn apply_hidden_star(b: &mut Binder<'_>, frame: usize, cte_index: u32, rt: u32) {
+    let Some(orig_len) = hidden_star_orig_len(b, frame, cte_index) else { return };
+    let Ok(sc) = b.scope_mut() else { return };
+    let Some(item) = sc.namespace.iter_mut().rev().find(|ns| ns.rt_index == Some(rt)) else { return };
+    for col in item.columns.iter_mut().skip(orig_len) {
+        col.hidden_from_star = true;
+    }
+}
+
+pub(super) fn check_self_aliases(
+    b: &Binder<'_>,
+    frame: usize,
+    cte_index: u32,
+    recursive_self: bool,
+    entry_alias: &str,
+    alias: &TableAlias,
+) -> Result<()> {
+    if !recursive_self || alias.columns.is_empty() || alias.columns.iter().any(|c| c.data_type.is_some()) {
+        return Ok(());
+    }
+    let Some(orig_len) = hidden_star_orig_len(b, frame, cte_index) else { return Ok(()) };
+    if alias.columns.len() > orig_len {
+        return Err(crate::diag::too_many_column_aliases(entry_alias, orig_len, alias.columns.len(), None));
+    }
+    Ok(())
+}
+
+pub(super) fn check_wrapper_columns(b: &Binder<'_>, alias: &str, got: usize, expected: usize) -> Result<()> {
+    if alias != "*w*" || got == expected {
+        return Ok(());
+    }
+    let Some(raw) = b.scratch.get(HIDDEN_STAR_SCRATCH_KEY) else { return Ok(()) };
+    let depth = b.scopes.len();
+    let active = raw.split('\x1e').any(|e| e.rsplit(':').next().and_then(|d| d.parse::<usize>().ok()) == Some(depth.saturating_sub(1)));
+    if active {
+        return Err(error(SqlState::SYNTAX_ERROR, "each UNION query must have the same number of columns".to_string(), 0));
+    }
+    Ok(())
+}
+
+pub(super) fn is_hidden_col_expr(b: &Binder<'_>, rt: &[RangeEntry], value: &BoundExpr) -> bool {
+    let ExprKind::Column(var) = &value.kind else { return false };
+    if var.levels_up != 0 {
+        return false;
+    }
+    let Some(entry) = rt.get((var.rt_index as usize).wrapping_sub(1)) else { return false };
+    let RangeKind::Cte { frame, cte_index, recursive_self: true, .. } = entry.kind else { return false };
+    let Some(orig_len) = hidden_star_orig_len(b, frame, cte_index) else { return false };
+    usize::try_from(var.attnum).ok().and_then(|a| a.checked_sub(1)).is_some_and(|i| i >= orig_len)
+}
 
 fn record_depth_field(b: &mut Binder, cte_name: &str, prev_col: &str) {
     let entry = format!("{}:{}:{}{}", prev_col.len(), cte_name.len(), prev_col, cte_name);
@@ -393,9 +480,7 @@ impl Clauses {
         for item in std::mem::take(&mut select.projection) {
             match &item {
                 SelectItem::Wildcard(_) if single_self => projection.extend(self_columns()?),
-                SelectItem::Wildcard(_) => {
-                    return Err(PgError::unimplemented("SQL-01", "SELECT * over a join with SEARCH or CYCLE"));
-                }
+                SelectItem::Wildcard(_) => projection.push(item),
                 SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _)
                     if n.0.last().and_then(|p| p.as_ident()).is_some_and(|i| b.ident(i) == alias) =>
                 {
@@ -573,6 +658,83 @@ mod tests {
             "with recursive test as (select 1 as x union all select x + 1 from test) search breadth first by x set y select (y).\"*DEPTH*\" from test",
         )?;
         assert!(crate::bind(&bad, &ctx).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn select_star_over_join_with_search_and_cycle() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use pgarbor_catalog::model::{Persistence, RelKind};
+        use pgarbor_catalog::testing;
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (_, env) = testing::run(&mut kv, &env, |txn| {
+            let mk = |name: &str, cols: Vec<ColumnSpec>| CreateTableSpec {
+                namespace: pgarbor_catalog::builtin::PUBLIC_NAMESPACE,
+                name: name.into(), owner: 10, kind: RelKind::Table, persistence: Persistence::Permanent,
+                columns: cols, constraints: Vec::new(), options: Vec::new(), if_not_exists: false,
+                inherits: Vec::new(), extra: Default::default(),
+            };
+            txn.create_table(&mk("g0", vec![]))?;
+            txn.create_table(&mk("g2", vec![ColumnSpec::new("x", TypeId::INT4), ColumnSpec::new("k", TypeId::INT4)]))?;
+            txn.create_table(&mk("gseq", vec![
+                ColumnSpec::new("x", TypeId::INT4), ColumnSpec::new("y", TypeId::INT4),
+                ColumnSpec::new("seq", TypeId::of(pgarbor_types::oids::INT4_ARRAY)),
+            ]))?;
+            Ok(())
+        })?;
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let bind_cols = |sql: &str| -> Result<Vec<String>> {
+            let raw = crate::parse_one(sql)?;
+            let BoundStatement::Query(q) = crate::bind(&raw, &ctx)?.statement else { panic!("expected query") };
+            Ok(q.output.into_iter().map(|c| c.name).collect())
+        };
+        let assert_err = |sql: &str, code: &str, needle: &str| {
+            let err = bind_cols(sql).expect_err(sql);
+            assert_eq!(err.sqlstate.code(), code, "{sql}: {err:?}");
+            assert!(err.message.contains(needle), "{sql}: got {:?}", err.message);
+        };
+        let search = "SEARCH DEPTH FIRST BY x SET seq SELECT * FROM t";
+        let cycle = "CYCLE x SET is_cycle USING path SELECT * FROM t";
+        for (clause, expected) in [
+            (search, vec!["x", "y", "seq"]),
+            (cycle, vec!["x", "y", "is_cycle", "path"]),
+        ] {
+            for body in [
+                "SELECT 1, 2 UNION ALL SELECT * FROM t CROSS JOIN g0",
+                "SELECT 1, 2 UNION ALL SELECT * FROM (t CROSS JOIN g0) AS j",
+                "SELECT 1, 2 UNION ALL SELECT * FROM t AS t2(a, b) CROSS JOIN g0",
+                "SELECT 1, 2 UNION ALL SELECT * FROM (SELECT 1 AS x, 2 AS y) s NATURAL JOIN t WHERE false",
+            ] {
+                assert_eq!(bind_cols(&format!("WITH RECURSIVE t(x, y) AS ({body}) {clause}"))?, expected, "{body} / {clause}");
+            }
+            for body in [
+                "SELECT 1, 10 UNION ALL SELECT * FROM t JOIN g2 USING (x, k) WHERE false",
+                "SELECT 1, 10 UNION ALL SELECT * FROM t NATURAL JOIN g2 WHERE false",
+            ] {
+                let mut exp = expected.clone();
+                exp[1] = "k";
+                assert_eq!(bind_cols(&format!("WITH RECURSIVE t(x, k) AS ({body}) {clause}"))?, exp, "{body} / {clause}");
+            }
+            assert_err(&format!("WITH RECURSIVE t(x, y) AS (SELECT 1, 2 UNION ALL SELECT * FROM t AS t2(a, b, c) CROSS JOIN g0) {clause}"), "42P10", "table \"t2\" has 2 columns available but 3 columns specified");
+            assert_err(&format!("WITH RECURSIVE t(x, y) AS (SELECT 1, 2 UNION ALL SELECT * FROM t JOIN g2 ON t.x = g2.x) {clause}"), "42601", "each UNION query must have the same number of columns");
+            assert_err(&format!("WITH RECURSIVE t(x, y) AS (SELECT 1, 2 UNION ALL SELECT *, 3 FROM t CROSS JOIN g0) {clause}"), "42601", "each UNION query must have the same number of columns");
+        }
+        // Aliased join preserves explicit j.seq / j.is_cycle lookup while hiding it from *.
+        assert_eq!(bind_cols("WITH RECURSIVE t(x, y) AS (SELECT 1, 2 UNION ALL SELECT j.x, j.y FROM (t CROSS JOIN g0) AS j WHERE j.seq IS NOT NULL) SEARCH DEPTH FIRST BY x SET seq SELECT * FROM t")?, vec!["x", "y", "seq"]);
+        // NATURAL/USING collision semantics match PG 18.7: added columns participate, merged keeps chosen side's hidden flag (if uncoerced).
+        assert_eq!(bind_cols("WITH RECURSIVE t(x, y) AS (SELECT 1, 2 UNION ALL SELECT * FROM t NATURAL JOIN (SELECT false AS is_cycle, 1 AS x, 2 AS y) s WHERE false) CYCLE x SET is_cycle USING path SELECT * FROM t")?, vec!["x", "y", "is_cycle", "path"]);
+        assert_err("WITH RECURSIVE t(x, y) AS (SELECT 1, 2 UNION ALL SELECT * FROM (SELECT 1 AS x, 2 AS y, false AS is_cycle) s NATURAL JOIN t WHERE false) CYCLE x SET is_cycle USING path SELECT * FROM t", "42601", "each UNION query must have the same number of columns");
+        assert_err("WITH RECURSIVE t(x, y) AS (SELECT 1, 2 UNION ALL SELECT * FROM t NATURAL JOIN gseq WHERE false) SEARCH DEPTH FIRST BY x SET seq SELECT * FROM t", "42883", "operator does not exist");
+        assert_err("WITH RECURSIVE t(x, y) AS (SELECT 1, 2 UNION ALL SELECT x, y FROM t CROSS JOIN (SELECT 1 AS seq) s WHERE seq = 1) SEARCH DEPTH FIRST BY x SET seq SELECT * FROM t", "42702", "ambiguous");
+        assert_err("WITH RECURSIVE t(x, y) AS (SELECT 1, 2 UNION ALL SELECT * FROM t INNER JOIN (SELECT 1 AS x, 2 AS y, 0::bigint AS is_cycle) s USING (x, y, is_cycle) WHERE false) CYCLE x SET is_cycle TO 1 DEFAULT 0 USING path SELECT * FROM t", "42601", "each UNION query must have the same number of columns");
+        assert_eq!(bind_cols("WITH RECURSIVE t(x, y) AS (SELECT 1, 2 UNION ALL SELECT * FROM (SELECT 1 AS x, 2 AS y, false AS is_cycle) s RIGHT JOIN t USING (x, y, is_cycle) WHERE false) CYCLE x SET is_cycle USING path SELECT * FROM t")?, vec!["x", "y", "is_cycle", "path"]);
         Ok(())
     }
 }

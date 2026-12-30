@@ -165,6 +165,7 @@ pub mod tablespace;
 pub mod tabledesc;
 pub mod txn;
 pub mod utility;
+mod validator;
 pub mod vector_index;
 pub mod vector_sq8;
 mod visible;

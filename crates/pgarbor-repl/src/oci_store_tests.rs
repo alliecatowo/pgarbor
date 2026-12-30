@@ -415,13 +415,7 @@ fn strict_status_200_head_digest_and_bare_cr_rejected() {
     let spawn_once = |raw: &'static [u8]| -> String {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
-        std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
-                let _ = stream.write_all(raw);
-            }
-        });
+        std::thread::spawn(move || serve_one(&listener, raw));
         format!("http://{addr}")
     };
     let hex = "b".repeat(64);
@@ -510,49 +504,117 @@ fn manifest_json_parser_hardening() {
     assert_eq!(parse_manifest_layer_descriptor(&too_big, MAX_MANIFEST_BYTES).unwrap_err().sqlstate, SqlState::DATA_CORRUPTED);
 }
 
-fn read_http_request(s: &mut std::net::TcpStream) {
+fn parse_content_length_header(raw_headers: &[u8]) -> std::result::Result<Option<usize>, String> {
+    let text = std::str::from_utf8(raw_headers).map_err(|_| "invalid UTF-8 in HTTP headers".to_string())?;
+    let mut lines = text.split("\r\n");
+    let req_line = lines.next().unwrap_or("");
+    if req_line.is_empty() || req_line.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Err("malformed HTTP request line".to_string());
+    }
+    let mut content_length = None;
+    for line in lines {
+        if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+            return Err("bare CR/LF in HTTP header".to_string());
+        }
+        let (name, value) = line.split_once(':').ok_or_else(|| "malformed HTTP header line".to_string())?;
+        let valid_name = !name.is_empty()
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b));
+        if !valid_name {
+            return Err("invalid HTTP header name".to_string());
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            let trimmed = value.trim_matches(|c| c == ' ' || c == '\t');
+            if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("invalid Content-Length value".to_string());
+            }
+            let parsed = trimmed.parse::<usize>().map_err(|_| "Content-Length overflow".to_string())?;
+            if content_length.replace(parsed).is_some() {
+                return Err("duplicate Content-Length header".to_string());
+            }
+        }
+    }
+    Ok(content_length)
+}
+
+fn read_http_request(s: &mut std::net::TcpStream) -> std::result::Result<bool, String> {
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
     let mut req = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     let hdr_end = loop {
         match s.read(&mut chunk) {
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Ok(0) | Err(_) => return,
+            Ok(0) if req.is_empty() => return Ok(false),
+            Ok(0) => return Err("unexpected EOF before end of HTTP headers".to_string()),
+            Err(e) => return Err(format!("read HTTP headers: {e}")),
             Ok(n) => {
                 req.extend_from_slice(&chunk[..n]);
                 if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
                     break pos;
                 }
+                if req.len() > MAX_HEADER_BYTES {
+                    return Err("HTTP headers exceed maximum size".to_string());
+                }
             }
         }
     };
-    let headers = String::from_utf8_lossy(&req[..hdr_end]);
-    let content_length = headers.lines().skip(1).find_map(|line| {
-        let (k, v) = line.split_once(':')?;
-        if k.trim().eq_ignore_ascii_case("content-length") {
-            v.trim().parse::<usize>().ok()
-        } else {
-            None
-        }
-    });
+    let content_length = parse_content_length_header(&req[..hdr_end])?;
     if let Some(cl) = content_length {
         let mut have = req.len().saturating_sub(hdr_end + 4);
         while have < cl {
             let need = (cl - have).min(chunk.len());
             match s.read(&mut chunk[..need]) {
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Ok(0) | Err(_) => break,
+                Ok(0) => return Err("unexpected EOF in HTTP request body".to_string()),
+                Err(e) => return Err(format!("read HTTP request body: {e}")),
                 Ok(n) => have += n,
             }
         }
-    } else if s.set_nonblocking(true).is_ok() {
-        loop {
+    } else {
+        s.set_nonblocking(true).map_err(|e| format!("set_nonblocking(true): {e}"))?;
+        let drain_res = loop {
             match s.read(&mut chunk) {
-                Ok(n) if n > 0 => {}
+                Ok(0) => break Ok(()),
+                Ok(_) => continue,
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                _ => break,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break Ok(()),
+                Err(e) => break Err(format!("drain HTTP request body: {e}")),
             }
-        }
-        let _ = s.set_nonblocking(false);
+        };
+        let restore_res = s.set_nonblocking(false).map_err(|e| format!("set_nonblocking(false): {e}"));
+        restore_res?;
+        drain_res?;
+    }
+    Ok(true)
+}
+
+fn serve_one(listener: &TcpListener, raw: &[u8]) {
+    if let Ok((mut s, _)) = listener.accept() {
+        let resp = match read_http_request(&mut s) {
+            Ok(true) => raw,
+            Ok(false) => return,
+            Err(_) => b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        };
+        let _ = s.write_all(resp);
+        let _ = s.flush();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+#[test]
+fn mock_http_header_parser_rejects_malformed_lines() {
+    assert_eq!(parse_content_length_header(b"PUT /x HTTP/1.1\r\ncOnTeNt-LeNgTh:\t 12 \r\nHost: h").unwrap(), Some(12));
+    assert_eq!(parse_content_length_header(b"GET /x HTTP/1.1\r\nHost: h").unwrap(), None);
+    for bad in [
+        b"PUT /x HTTP/1.1\r\nContent-Length : 5".as_slice(),
+        b"PUT /x HTTP/1.1\r\n Content-Length: 5",
+        b"PUT /x HTTP/1.1\r\nNoColonHeader",
+        b"PUT /x HTTP/1.1\r\nX-A: b\rX-C: d",
+        b"PUT /x HTTP/1.1\r\nX-A: b\nX-C: d",
+        b"PUT /x HTTP/1.1\r\nContent-Length: +5",
+        b"PUT /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 5",
+        b"PUT /x HTTP/1.1\r\nX-Bad: \xff",
+    ] {
+        assert!(parse_content_length_header(bad).is_err(), "accepted {bad:?}");
     }
 }
 
@@ -564,22 +626,8 @@ fn put_status_restricted_and_digest_verified() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let addr = listener.local_addr().expect("addr");
         std::thread::spawn(move || {
-            // 1: POST upload -> 202
-            if let Ok((mut s, _)) = listener.accept() {
-                read_http_request(&mut s);
-                let _ = s.write_all(
-                    b"HTTP/1.1 202 Accepted\r\nLocation: /v2/pgarbor/db/blobs/uploads/1\r\nContent-Length: 0\r\n\r\n",
-                );
-                let _ = s.flush();
-                let _ = s.shutdown(std::net::Shutdown::Write);
-            }
-            // 2: PUT upload -> scripted response
-            if let Ok((mut s, _)) = listener.accept() {
-                read_http_request(&mut s);
-                let _ = s.write_all(put_resp.as_bytes());
-                let _ = s.flush();
-                let _ = s.shutdown(std::net::Shutdown::Write);
-            }
+            serve_one(&listener, b"HTTP/1.1 202 Accepted\r\nLocation: /v2/pgarbor/db/blobs/uploads/1\r\nContent-Length: 0\r\n\r\n");
+            serve_one(&listener, put_resp.as_bytes());
         });
         format!("http://{addr}")
     };
@@ -631,20 +679,10 @@ fn put_status_restricted_and_digest_verified() {
         std::thread::spawn(move || {
             for _ in 0..2 {
                 // HEAD empty config + HEAD manifest blob -> 200 present
-                if let Ok((mut s, _)) = listener.accept() {
-                    read_http_request(&mut s);
-                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-                    let _ = s.flush();
-                    let _ = s.shutdown(std::net::Shutdown::Write);
-                }
+                serve_one(&listener, b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
             }
             // PUT manifest -> scripted response
-            if let Ok((mut s, _)) = listener.accept() {
-                read_http_request(&mut s);
-                let _ = s.write_all(put_resp.as_bytes());
-                let _ = s.flush();
-                let _ = s.shutdown(std::net::Shutdown::Write);
-            }
+            serve_one(&listener, put_resp.as_bytes());
         });
         format!("http://{addr}")
     };

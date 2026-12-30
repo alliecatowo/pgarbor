@@ -241,3 +241,113 @@ fn alter_extension_plpgsql_add_drop_view_and_function() -> Result<()> {
     assert!(plpgsql_rows(&dropped)?.is_empty());
     Ok(())
 }
+
+fn set_ver(kv: &mut pgarbor_common::MemKv, env: &CatalogEnv, oid: Oid, ver: Option<&str>) -> Result<(bool, CatalogEnv)> {
+    let mut ok = false;
+    let (_, env) = testing::run(kv, env, |t| {
+        ok = t.set_collation_version(oid, ver.map(Into::into))?;
+        Ok(())
+    })?;
+    Ok((ok, env))
+}
+
+#[test]
+fn set_collation_version_builtin_default_c_and_missing() -> Result<()> {
+    let (mut kv, env) = testing::bootstrapped()?;
+    // Non-existent built-in and user OIDs return Ok(false).
+    assert!(!set_ver(&mut kv, &env, FIRST_NORMAL_OID - 1, Some("1"))?.0);
+    assert!(!set_ver(&mut kv, &env, FIRST_NORMAL_OID + 999, Some("1"))?.0);
+
+    // Built-in `default` (100): materialize on first write, update in place on second write.
+    let (ok, env) = set_ver(&mut kv, &env, 100, Some("9.9"))?;
+    assert!(ok);
+    let reloaded = env.with_snapshot(CatalogSnapshot::load(&kv)?);
+    assert_eq!(reloaded.collation_info(100).expect("default").version.as_deref(), Some("9.9"));
+    assert_eq!(reloaded.snapshot().all_collations().iter().filter(|c| c.oid == 100).count(), 1);
+    let (ok, env) = set_ver(&mut kv, &reloaded, 100, None)?;
+    assert!(ok);
+    assert_eq!(env.collation_info(100).expect("default").version, None);
+
+    // Built-in `C` (950): setting a version causes REFRESH VERSION to fail with XX000.
+    let (ok, env) = set_ver(&mut kv, &env, 950, Some("1.0"))?;
+    assert!(ok);
+    let reloaded = env.with_snapshot(CatalogSnapshot::load(&kv)?);
+    assert_eq!(reloaded.collation_info(950).expect("C").version.as_deref(), Some("1.0"));
+    let mut txn = CatalogTxn::begin(&mut kv, &reloaded)?;
+    let err = txn.alter_collation(&QName::new(None, "C"), None).expect_err("C refresh version");
+    assert_eq!(err.sqlstate.code(), "XX000");
+    assert_eq!(err.message, "invalid collation version change");
+    Ok(())
+}
+
+#[test]
+fn set_collation_version_builtin_icu_and_refresh() -> Result<()> {
+    let (mut kv, env) = testing::bootstrapped()?;
+    let oid = env.collation_oid(None, "en-x-icu")?;
+    let info = env.collation_info(oid).expect("en-x-icu");
+    let actual = locale::actual_collation_version(info.provider, info.collate.as_deref(), info.locale.as_deref());
+    assert!(actual.is_some(), "expected actual ICU collation version");
+
+    let (ok, env) = set_ver(&mut kv, &env, oid, Some("0.0"))?;
+    assert!(ok);
+    let reloaded = env.with_snapshot(CatalogSnapshot::load(&kv)?);
+    assert_eq!(reloaded.collation_info(oid).expect("en-x-icu").version.as_deref(), Some("0.0"));
+    assert_eq!(reloaded.snapshot().all_collations().iter().filter(|c| c.oid == oid).count(), 1);
+
+    let (_, env) = testing::run(&mut kv, &reloaded, |t| t.alter_collation(&QName::new(None, "en-x-icu"), None))?;
+    assert_eq!(env.collation_info(oid).expect("en-x-icu").version, actual);
+    assert_eq!(env.snapshot().all_collations().iter().filter(|c| c.oid == oid).count(), 1);
+    Ok(())
+}
+
+#[test]
+fn alter_extension_schema_contains_target_precedes_noop_and_nonrelocatable() -> Result<()> {
+    let (mut kv, env) = testing::bootstrapped()?;
+    let (mut self_ns, mut ext_oid) = (0, 0);
+    let (_, env) = testing::run(&mut kv, &env, |t| {
+        self_ns = t.create_schema("ext_self_ns", builtin::BOOTSTRAP_SUPERUSER, false)?.expect("schema");
+        ext_oid = t.new_oid()?;
+        t.put_ext(ExtObject::Extension(Extension {
+            oid: ext_oid,
+            name: "ext_contains_ns".into(),
+            owner: builtin::BOOTSTRAP_SUPERUSER,
+            namespace: self_ns,
+            relocatable: false,
+            version: "1.0".into(),
+            members: vec![ObjectAddress::new(ObjClass::Namespace, self_ns)],
+            auto_dependents: Vec::new(),
+            requires: Vec::new(),
+        }))
+    })?;
+    // Both target == source AND !relocatable: 55000 must win over Ok(()) and 0A000.
+    let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+    let err = txn.alter_extension_schema("ext_contains_ns", "ext_self_ns", &NoRewrite).expect_err("self schema");
+    assert_eq!(err.sqlstate.code(), "55000");
+    assert!(err.message.contains("because the extension contains the schema"), "got {}", err.message);
+    drop(txn);
+
+    // Different source schema with !relocatable: 55000 must win over 0A000.
+    let (_, env) = testing::run(&mut kv, &env, |t| {
+        let mut ext = t.snapshot()?.user_extension(ext_oid).cloned().expect("ext");
+        ext.namespace = builtin::PUBLIC_NAMESPACE;
+        t.put_ext(ExtObject::Extension(ext))
+    })?;
+    let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+    let err = txn.alter_extension_schema("ext_contains_ns", "ext_self_ns", &NoRewrite).expect_err("contains schema");
+    assert_eq!(err.sqlstate.code(), "55000");
+    assert!(err.message.contains("because the extension contains the schema"), "got {}", err.message);
+    drop(txn);
+
+    // Same source schema with relocatable == true: 55000 must still win over Ok(()).
+    let (_, env) = testing::run(&mut kv, &env, |t| {
+        let mut ext = t.snapshot()?.user_extension(ext_oid).cloned().expect("ext");
+        ext.namespace = self_ns;
+        ext.relocatable = true;
+        t.put_ext(ExtObject::Extension(ext))
+    })?;
+    let mut txn = CatalogTxn::begin(&mut kv, &env)?;
+    let err = txn.alter_extension_schema("ext_contains_ns", "ext_self_ns", &NoRewrite).expect_err("relocatable self");
+    assert_eq!(err.sqlstate.code(), "55000");
+    assert!(err.message.contains("because the extension contains the schema"), "got {}", err.message);
+    Ok(())
+}
