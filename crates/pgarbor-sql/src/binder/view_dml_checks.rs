@@ -165,11 +165,10 @@ pub(super) fn and_all(mut parts: Vec<BoundExpr>) -> Option<BoundExpr> {
 
 /// Base `TargetTable` with the column defaults of every view on the way moved onto the base columns.
 pub(super) fn base_target(b: &mut Binder, info: &ViewInfo, view_tt: &TargetTable, bind_defaults: bool, skip_id: bool) -> Result<TargetTable> {
-    // A view with no base table is not automatically updatable; modifying MERGE actions are rejected
-    // with 55000 in `rewrite_merge` before reaching here. In PG 18.7 (`rewriteHandler.c:2581-2585,3219`),
-    // a DO NOTHING-only MERGE skips `rewriteTargetView` and succeeds, which needs a non-triggered view
-    // target that PGArbor's planner (`build_merge.rs`) cannot read yet.
-    let base_oid = info.base.ok_or_else(|| PgError::unimplemented("SQL-25", "a MERGE into a view that has no base table"))?;
+    // Every caller of `base_target` runs `check_updatable` first (which rejects every `stmt_detail.is_some()`
+    // view), and `binder/merge.rs` routes DO NOTHING-only MERGE into non-updatable views through
+    // `rule_rewrite::read_view` before `rewrite_merge` is called.
+    let base_oid = info.base.ok_or_else(|| PgError::internal("view DML: updatable view chain has no base relation"))?;
     let env = b.env;
     let base = env.snapshot().relation(base_oid).ok_or_else(|| PgError::internal("view base table vanished"))?;
     let mut tt = build_target_table(b, base, bind_defaults)?;

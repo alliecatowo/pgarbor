@@ -284,12 +284,30 @@ fn unhashable_types_and_domains_return_42883() {
             (oids::MONEY, "money"), (oids::POINT, "point"), (oids::LSEG, "lseg"), (oids::PATH, "path"),
             (oids::BOX, "box"), (oids::POLYGON, "polygon"), (oids::LINE, "line"), (oids::CIRCLE, "circle"),
             (oids::TSVECTOR, "tsvector"), (oids::TSQUERY, "tsquery"), (oids::TXID_SNAPSHOT, "txid_snapshot"),
+            (oids::REFCURSOR, "refcursor"), (oids::JSONPATH, "jsonpath"), (oids::PG_SNAPSHOT, "pg_snapshot"),
+            (oids::PG_NODE_TREE, "pg_node_tree"), (oids::PG_NDISTINCT, "pg_ndistinct"),
+            (oids::PG_DEPENDENCIES, "pg_dependencies"), (oids::PG_MCV_LIST, "pg_mcv_list"),
+            (oids::GTSVECTOR, "gtsvector"), (oids::PG_BRIN_BLOOM_SUMMARY, "pg_brin_bloom_summary"),
+            (oids::PG_BRIN_MINMAX_MULTI_SUMMARY, "pg_brin_minmax_multi_summary"),
             (DOM_JSON, "dj"),
         ] {
             let err = hash_rec(ctx, vec![(oid, Datum::Null)], None).unwrap_err();
             assert_eq!(err.sqlstate, SqlState::UNDEFINED_FUNCTION, "{name}");
             assert_eq!(err.message, format!("could not identify a hash function for type {name}"));
             let err = hash_rec(ctx, vec![(oid, Datum::Null)], Some(0)).unwrap_err();
+            assert_eq!(err.sqlstate, SqlState::UNDEFINED_FUNCTION, "{name} ext");
+            assert_eq!(err.message, format!("could not identify an extended hash function for type {name}"));
+        }
+        for (arr_oid, elem_oid, name) in [
+            (oids::JSONPATH_ARRAY, oids::JSONPATH, "jsonpath[]"),
+            (oids::PG_SNAPSHOT_ARRAY, oids::PG_SNAPSHOT, "pg_snapshot[]"),
+            (oids::REFCURSOR_ARRAY, oids::REFCURSOR, "refcursor[]"),
+        ] {
+            let empty_arr = Datum::array(arr(elem_oid, vec![]));
+            let err = hash_rec(ctx, vec![(arr_oid, empty_arr.clone())], None).unwrap_err();
+            assert_eq!(err.sqlstate, SqlState::UNDEFINED_FUNCTION, "{name}");
+            assert_eq!(err.message, format!("could not identify a hash function for type {name}"));
+            let err = hash_rec(ctx, vec![(arr_oid, empty_arr)], Some(0)).unwrap_err();
             assert_eq!(err.sqlstate, SqlState::UNDEFINED_FUNCTION, "{name} ext");
             assert_eq!(err.message, format!("could not identify an extended hash function for type {name}"));
         }

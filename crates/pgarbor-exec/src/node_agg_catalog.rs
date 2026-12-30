@@ -31,14 +31,14 @@ impl SupportFunction {
     fn resolve(cx: &ExecContext, oid: Oid, owner: Oid) -> Result<Self> {
         if let Some(p) = builtin_proc(oid) {
             if p.kind != ProcKind::Function || p.retset {
-                return Err(PgError::unimplemented("EXE-19", "non-scalar aggregate support function"));
+                return Err(PgError::internal("aggregate support function must be a non-SRF scalar function"));
             }
             crate::perm::require_builtin_privilege_as(&cx.se, oid, owner)?;
             return Ok(Self { oid, strict: p.strict, user_function: None });
         }
         let f = crate::plfunc::lookup(cx, oid)?;
         if f.kind != FuncKind::Function || f.retset {
-            return Err(PgError::unimplemented("EXE-19", "non-scalar aggregate support function"));
+            return Err(PgError::internal("aggregate support function must be a non-SRF scalar function"));
         }
         // nodeAgg.c checks support-function EXECUTE as the aggregate owner. When the support
         // function is SECURITY DEFINER, `call_checked_function` -> `with_function_context`

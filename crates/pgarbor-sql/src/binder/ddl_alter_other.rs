@@ -477,11 +477,6 @@ fn internal_wrong_stmt(fname: &str) -> PgError {
     PgError::internal(format!("{fname}: unexpected statement variant"))
 }
 
-/// Explicit "not supported by PGArbor yet" (0A000) for syntax this binder does not implement.
-fn unsupported(what: &str) -> PgError {
-    PgError::unimplemented("SQL-34", what)
-}
-
 /// Keyword reported in `syntax error at or near "..."` for non-PG `ALTER SCHEMA` operations.
 fn alter_schema_op_keyword(op: &AlterSchemaOperation) -> &'static str {
     match op {

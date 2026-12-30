@@ -159,3 +159,117 @@ use sqlparser::ast::{Expr, UnaryOperator, Value, ValueWithSpan};
             assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR, "{sql}: {err:?}");
         }
     }
+
+    #[test]
+    fn alter_role_and_user_reject_non_pg_clauses_with_42601() {
+        use crate::binder::context::{BindContext, BindSession, Binder};
+        use crate::source::SourceMap;
+        use pgarbor_types::context::IoConfig;
+        use sqlparser::ast::helpers::key_value_options::{KeyValueOptions, KeyValueOptionsDelimiter};
+        use sqlparser::ast::{
+            AlterRoleOperation, AlterUser, AlterUserAddRoleDelegation, AlterUserModifyMfaMethod,
+            AlterUserPassword, AlterUserRemoveRoleDelegation, Ident, MfaMethodKind, Statement,
+            UserPolicyKind,
+        };
+
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let ctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".to_string() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let src = SourceMap::new("");
+
+        let role_cases = [
+            (
+                "ADD MEMBER",
+                AlterRoleOperation::AddMember { member_name: Ident::new("postgres") },
+                "syntax error at or near \"ADD\"",
+            ),
+            (
+                "DROP MEMBER",
+                AlterRoleOperation::DropMember { member_name: Ident::new("postgres") },
+                "syntax error at or near \"DROP\"",
+            ),
+        ];
+        for (label, operation, want_msg) in role_cases {
+            let stmt = Statement::AlterRole { name: Ident::new("postgres"), operation };
+            let mut binder = Binder::new(&ctx, &src);
+            let err = super::bind_alter_role(&mut binder, &stmt).expect_err(label);
+            assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR, "{label}: {err:?}");
+            assert_eq!(err.message, want_msg, "{label}: {err:?}");
+        }
+
+        let base_au = || AlterUser {
+            name: Ident::new("postgres"),
+            if_exists: false,
+            rename_to: None,
+            password: None,
+            reset_password: false,
+            abort_all_queries: false,
+            enroll_mfa: false,
+            add_role_delegation: None,
+            remove_role_delegation: None,
+            set_default_mfa_method: None,
+            remove_mfa_method: None,
+            modify_mfa_method: None,
+            add_mfa_method_otp: None,
+            set_policy: None,
+            unset_policy: None,
+            set_tag: KeyValueOptions { options: Vec::new(), delimiter: KeyValueOptionsDelimiter::Comma },
+            unset_tag: Vec::new(),
+            set_props: KeyValueOptions { options: Vec::new(), delimiter: KeyValueOptionsDelimiter::Comma },
+            unset_props: Vec::new(),
+        };
+
+        let mut rename_pw = base_au();
+        rename_pw.rename_to = Some(Ident::new("other"));
+        rename_pw.password = Some(AlterUserPassword { encrypted: false, password: Some("x".to_string()) });
+        let mut reset_pw = base_au();
+        reset_pw.reset_password = true;
+        let mut abort = base_au();
+        abort.abort_all_queries = true;
+        let mut enroll = base_au();
+        enroll.enroll_mfa = true;
+        let mut add_del = base_au();
+        add_del.add_role_delegation = Some(AlterUserAddRoleDelegation {
+            role: Ident::new("r1"),
+            integration: Ident::new("i1"),
+        });
+        let mut rem_del = base_au();
+        rem_del.remove_role_delegation = Some(AlterUserRemoveRoleDelegation {
+            role: Some(Ident::new("r1")),
+            integration: Ident::new("i1"),
+        });
+        let mut set_mfa = base_au();
+        set_mfa.set_default_mfa_method = Some(MfaMethodKind::PassKey);
+        let mut unset_pol = base_au();
+        unset_pol.unset_policy = Some(UserPolicyKind::Password);
+        let mut mod_mfa = base_au();
+        mod_mfa.modify_mfa_method = Some(AlterUserModifyMfaMethod {
+            method: MfaMethodKind::Totp,
+            comment: "c".to_string(),
+        });
+
+        let user_cases = [
+            ("RENAME TO + PASSWORD", rename_pw, "syntax error at or near \"PASSWORD\""),
+            ("RESET PASSWORD", reset_pw, "syntax error at or near \"RESET\""),
+            ("ABORT ALL QUERIES", abort, "syntax error at or near \"ABORT\""),
+            ("ENROLL MFA", enroll, "syntax error at or near \"ENROLL\""),
+            ("ADD ROLE DELEGATION", add_del, "syntax error at or near \"ADD\""),
+            ("REMOVE ROLE DELEGATION", rem_del, "syntax error at or near \"REMOVE\""),
+            ("SET DEFAULT MFA METHOD", set_mfa, "syntax error at or near \"SET\""),
+            ("UNSET POLICY", unset_pol, "syntax error at or near \"UNSET\""),
+            ("MODIFY MFA METHOD", mod_mfa, "syntax error at or near \"MODIFY\""),
+        ];
+        for (label, au, want_msg) in user_cases {
+            let stmt = Statement::AlterUser(au);
+            let mut binder = Binder::new(&ctx, &src);
+            let err = super::bind_alter_role(&mut binder, &stmt).expect_err(label);
+            assert_eq!(err.sqlstate, SqlState::SYNTAX_ERROR, "{label}: {err:?}");
+            assert_eq!(err.message, want_msg, "{label}: {err:?}");
+        }
+    }
