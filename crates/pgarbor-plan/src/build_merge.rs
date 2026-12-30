@@ -197,79 +197,22 @@ fn input_extras(m: &BoundMerge, source_rowid_rt: Option<u32>) -> Result<build::S
     Ok(extras)
 }
 
-fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
-    let target = &m.target;
-    let ncols = target.columns.len() as u32;
-    st.note_relation(target.oid)?;
+struct MergeInputPlan<'a> {
+    target_lp: LogicalPlan,
+    source_lp: LogicalPlan,
+    by_source: bool,
+    by_target: bool,
+    source_rowid_rt: Option<u32>,
+    marker: &'a BoundExpr,
+    level: u32,
+}
 
-    let by_source = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedBySource);
-    let by_target = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedByTarget);
-
-    // Target scan (with rowid) and the source (using `src.ctid` as presence marker when possible,
-    // otherwise wrapped with a synthetic `true` marker column).
-    let source_rowid_rt = plain_source_table(st, m)
-        .or_else(|| (!by_source && !by_target).then(|| inner_source_marker_rt(st, m)).flatten());
-    let extras = input_extras(m, source_rowid_rt)?;
-    let mut scan = build::build_range_scan(st, &m.range_table, m.target_rt, &extras)?;
-    if is_triggered_view(&m.range_table, m.target_rt) {
-        let quals = m.target_quals.iter().cloned().flat_map(crate::simplify::split_conjuncts).collect();
-        scan.quals.extend(crate::simplify::simplify_quals(st, quals)?);
-    } else if !m.target_quals.is_empty() {
-        scan.policies = crate::qual_order::policies(st, m.target_quals.clone())?;
-    }
-    // The rows of a system catalog have no rowid either: the executor finds them by OID.
-    let catalog = matches!(scan.source, crate::logical::ScanSource::Table { is_virtual: true, .. });
-    scan.with_rowid &= !catalog;
-    let mut target_lp = build::scan_to_plan(st, &m.range_table, scan)?;
-    build::add_table_identity(&mut target_lp, &extras.identity, by_target);
-    // The rows of a view or a catalog have no rowid: a marker of their own tells whether a target row joined.
-    let target_marker = (catalog || is_triggered_view(&m.range_table, m.target_rt)).then(|| BoundExpr::bool_const(false));
-    if let Some(marker) = &target_marker {
-        target_lp = with_marker(st, target_lp, marker.clone(), "?merge_target?");
-    }
-    let mut source_lp = build::build_from_item(st, &m.range_table, &m.source, &extras)?;
-    build::add_table_identity(&mut source_lp, &extras.identity, by_source);
-    // Drop useless one-row placeholders from pulled-up FROM-less source subqueries (e.g.
-    // `(SELECT stable_one() + 1 AS pid) q JOIN part_abc_2 pt2 ON q.pid = pt2.a`) before
-    // `with_marker` wraps `source_lp` in a `Project` that `one_row::drop_one_rows` won't enter.
-    if st.has_one_rows {
-        source_lp = crate::one_row::drop_one_rows(st, source_lp)?;
-        source_lp = pushdown::push_down_quals(st, source_lp, Vec::new())?;
-    }
-    // Evaluate any PlaceHolderVars from a pulled-up nullable source before wrapping it with the marker
-    // projection, so they stay below the LEFT/FULL join instead of lifting above it.
-    if let Some(with_phv) = crate::placeholder::in_projections(st, &source_lp)? {
-        source_lp = with_phv;
-    }
-    let marker = BoundExpr::bool_const(true);
-    let level = st.current_level();
-    // Only use `src.ctid` as the source presence marker when the source scan stays unwrapped and
-    // carries no computed/virtual/system/identity columns that drop `ROWID_ATTNUM`.
-    let source_rowid_rt = source_rowid_rt.filter(|src_rt| {
-        let ok_shape = if !by_source && !by_target && matches!(&source_lp.node, LogicalNode::Join(_)) {
-            let mut cur = &source_lp;
-            fn all_inner_scans(lp: &LogicalPlan, level: u32, st: &PlannerState) -> bool {
-                match &lp.node {
-                    LogicalNode::Join(j) => {
-                        j.join_type == JoinType::Inner
-                            && !j.lateral
-                            && all_inner_scans(&j.left, level, st)
-                            && all_inner_scans(&j.right, level, st)
-                    }
-                    LogicalNode::Scan(_) => !lp.rels.iter().any(|rt| st.computed.contains_key(&(level, *rt))),
-                    _ => false,
-                }
-            }
-            let _ = &mut cur;
-            all_inner_scans(&source_lp, level, st)
-        } else {
-            matches!(&source_lp.node, LogicalNode::Scan(s) if s.with_rowid)
-                && !source_lp.rels.iter().any(|rt| st.computed.contains_key(&(level, *rt)))
-        };
-        ok_shape
-            && !extras.identity.iter().any(|(rt, _)| rt == src_rt)
-            && !extras.system.iter().any(|(rt, _)| rt == src_rt)
-    });
+fn build_merge_input(
+    st: &mut PlannerState,
+    m: &BoundMerge,
+    plan: MergeInputPlan<'_>,
+) -> Result<(PlanNode, Vec<BoundExpr>, bool)> {
+    let MergeInputPlan { target_lp, source_lp, by_source, by_target, source_rowid_rt, marker, level } = plan;
     // Process sub-links in the ON condition once before planning the join so `MergeSpec::on_condition`
     // reuses the same `SubPlan` IDs as the join instead of creating duplicate sub-plans.
     let join_quals = {
@@ -369,6 +312,176 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         let joined = pushdown::push_down_quals(st, joined, Vec::new())?;
         planner::plan_logical(st, &joined)?
     };
+    Ok((input, join_quals, bare_one_row))
+}
+
+fn lower_merge_actions(
+    st: &mut PlannerState,
+    m: &BoundMerge,
+    rows: &WholeRows<'_>,
+    input_map: &impl Fn(&ColumnRef) -> Result<u32>,
+) -> Result<Vec<MergePlanAction>> {
+    let target = &m.target;
+    let row_sources = last_row_sources(m);
+    let mut planned_rows: Vec<Option<BoundExpr>> = vec![None; row_sources.len()];
+    let mut actions: Vec<MergePlanAction> = Vec::with_capacity(m.whens.len());
+    for w in &m.whens {
+        // PG `planner.c:981-988` preprocesses `action->targetList` before `action->qual`.
+        let kind = match &w.action {
+            MergeActionKind::DoNothing => MergePlanActionKind::DoNothing,
+            MergeActionKind::Delete => MergePlanActionKind::Delete,
+            MergeActionKind::Update { assignments } => {
+                check_update_targets(target, assignments)?;
+                let mut pairs = Vec::new();
+                let mut number = 0;
+                for a in assignments {
+                    if row_source(a).is_none() {
+                        pairs.extend(lower_assignment(st, target, a)?);
+                        continue;
+                    }
+                    let last = row_sources.get(number).copied().unwrap_or(a);
+                    // PG plans every item's sub-select, also one whose row another item replaces.
+                    let own = if std::ptr::eq(a, last) { None } else { Some(plan_row_source(st, a)?) };
+                    let row = match planned_rows.get(number).cloned().flatten() {
+                        Some(row) => row,
+                        None => plan_row_source(st, last)?,
+                    };
+                    if let Some(slot) = planned_rows.get_mut(number) {
+                        *slot = Some(row.clone());
+                    }
+                    number += 1;
+                    let whole = if reads_last_row(a, last, &row, number)? { &row } else { own.as_ref().unwrap_or(&row) };
+                    pairs.extend(assign_fields(st, target, a, whole)?);
+                }
+                let mut mapped = Vec::with_capacity(pairs.len());
+                for (attnum, e) in pairs {
+                    mapped.push((attnum, remap_columns(rows.spell_out(e)?, input_map)?));
+                }
+                let generated = generated_exprs(st, target)?;
+                MergePlanActionKind::Update(UpdateSpec { assignments: mapped, generated, carried: Vec::new() })
+            }
+            MergeActionKind::Insert { columns, values, overriding } => {
+                let mut kept_cols: Vec<i16> = Vec::with_capacity(columns.len());
+                let mut kept_vals: Vec<BoundExpr> = Vec::with_capacity(columns.len());
+                for (attnum, v) in columns.iter().zip(values.iter()) {
+                    let col = column_of(target, *attnum)?;
+                    if *overriding == Some(Overriding::User) && col.identity.is_some() {
+                        continue;
+                    }
+                    let e = lower_value(st, v.clone(), target, *attnum)?;
+                    kept_vals.push(remap_columns(rows.spell_out(e)?, input_map)?);
+                    kept_cols.push(*attnum);
+                }
+                let mut defaults = Vec::new();
+                for col in target.columns.iter() {
+                    if col.dropped || kept_cols.contains(&col.attnum) {
+                        continue;
+                    }
+                    if matches!(col.generated, Some((GeneratedKind::Stored, _))) {
+                        continue;
+                    }
+                    let e = default_expr(st, target, col.attnum)?;
+                    let e = simplify::simplify_expr(st, e)?;
+                    defaults.push((col.attnum, e));
+                }
+                let generated = generated_exprs(st, target)?;
+                MergePlanActionKind::Insert {
+                    values: kept_vals,
+                    spec: InsertSpec { columns: kept_cols, defaults, supplied_checks: Vec::new(), generated, on_conflict: None },
+                }
+            }
+        };
+        let condition = match &w.condition {
+            Some(c) => {
+                let c = simplify::simplify_expr(st, c.clone())?;
+                let c = subplan::process_sublinks(st, c)?;
+                Some(remap_columns(rows.spell_out(c)?, input_map)?)
+            }
+            None => None,
+        };
+        actions.push(MergePlanAction { match_kind: w.match_kind, condition, kind });
+    }
+    Ok(actions)
+}
+
+fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
+    let target = &m.target;
+    let ncols = target.columns.len() as u32;
+    st.note_relation(target.oid)?;
+
+    let by_source = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedBySource);
+    let by_target = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedByTarget);
+
+    // Target scan (with rowid) and the source (using `src.ctid` as presence marker when possible,
+    // otherwise wrapped with a synthetic `true` marker column).
+    let source_rowid_rt = plain_source_table(st, m)
+        .or_else(|| (!by_source && !by_target).then(|| inner_source_marker_rt(st, m)).flatten());
+    let extras = input_extras(m, source_rowid_rt)?;
+    let mut scan = build::build_range_scan(st, &m.range_table, m.target_rt, &extras)?;
+    if is_triggered_view(&m.range_table, m.target_rt) {
+        let quals = m.target_quals.iter().cloned().flat_map(crate::simplify::split_conjuncts).collect();
+        scan.quals.extend(crate::simplify::simplify_quals(st, quals)?);
+    } else if !m.target_quals.is_empty() {
+        scan.policies = crate::qual_order::policies(st, m.target_quals.clone())?;
+    }
+    // The rows of a system catalog have no rowid either: the executor finds them by OID.
+    let catalog = matches!(scan.source, crate::logical::ScanSource::Table { is_virtual: true, .. });
+    scan.with_rowid &= !catalog;
+    let mut target_lp = build::scan_to_plan(st, &m.range_table, scan)?;
+    build::add_table_identity(&mut target_lp, &extras.identity, by_target);
+    // The rows of a view or a catalog have no rowid: a marker of their own tells whether a target row joined.
+    let target_marker = (catalog || is_triggered_view(&m.range_table, m.target_rt)).then(|| BoundExpr::bool_const(false));
+    if let Some(marker) = &target_marker {
+        target_lp = with_marker(st, target_lp, marker.clone(), "?merge_target?");
+    }
+    let mut source_lp = build::build_from_item(st, &m.range_table, &m.source, &extras)?;
+    build::add_table_identity(&mut source_lp, &extras.identity, by_source);
+    // Drop useless one-row placeholders from pulled-up FROM-less source subqueries (e.g.
+    // `(SELECT stable_one() + 1 AS pid) q JOIN part_abc_2 pt2 ON q.pid = pt2.a`) before
+    // `with_marker` wraps `source_lp` in a `Project` that `one_row::drop_one_rows` won't enter.
+    if st.has_one_rows {
+        source_lp = crate::one_row::drop_one_rows(st, source_lp)?;
+        source_lp = pushdown::push_down_quals(st, source_lp, Vec::new())?;
+    }
+    // Evaluate any PlaceHolderVars from a pulled-up nullable source before wrapping it with the marker
+    // projection, so they stay below the LEFT/FULL join instead of lifting above it.
+    if let Some(with_phv) = crate::placeholder::in_projections(st, &source_lp)? {
+        source_lp = with_phv;
+    }
+    let marker = BoundExpr::bool_const(true);
+    let level = st.current_level();
+    // Only use `src.ctid` as the source presence marker when the source scan stays unwrapped and
+    // carries no computed/virtual/system/identity columns that drop `ROWID_ATTNUM`.
+    let source_rowid_rt = source_rowid_rt.filter(|src_rt| {
+        let ok_shape = if !by_source && !by_target && matches!(&source_lp.node, LogicalNode::Join(_)) {
+            let mut cur = &source_lp;
+            fn all_inner_scans(lp: &LogicalPlan, level: u32, st: &PlannerState) -> bool {
+                match &lp.node {
+                    LogicalNode::Join(j) => {
+                        j.join_type == JoinType::Inner
+                            && !j.lateral
+                            && all_inner_scans(&j.left, level, st)
+                            && all_inner_scans(&j.right, level, st)
+                    }
+                    LogicalNode::Scan(_) => !lp.rels.iter().any(|rt| st.computed.contains_key(&(level, *rt))),
+                    _ => false,
+                }
+            }
+            let _ = &mut cur;
+            all_inner_scans(&source_lp, level, st)
+        } else {
+            matches!(&source_lp.node, LogicalNode::Scan(s) if s.with_rowid)
+                && !source_lp.rels.iter().any(|rt| st.computed.contains_key(&(level, *rt)))
+        };
+        ok_shape
+            && !extras.identity.iter().any(|(rt, _)| rt == src_rt)
+            && !extras.system.iter().any(|(rt, _)| rt == src_rt)
+    });
+    let (input, join_quals, bare_one_row) = build_merge_input(
+        st,
+        m,
+        MergeInputPlan { target_lp, source_lp, by_source, by_target, source_rowid_rt, marker: &marker, level },
+    )?;
 
     // Slots of the physical join output.
     let in_vars: Vec<BoundExpr> = input.vars.clone();
@@ -426,85 +539,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
             Some(remap_columns(rows.spell_out(c)?, &input_map)?)
         }
     };
-    let row_sources = last_row_sources(m);
-    let mut planned_rows: Vec<Option<BoundExpr>> = vec![None; row_sources.len()];
-    let mut actions: Vec<MergePlanAction> = Vec::with_capacity(m.whens.len());
-    for w in &m.whens {
-        // PG `planner.c:981-988` preprocesses `action->targetList` before `action->qual`.
-        let kind = match &w.action {
-            MergeActionKind::DoNothing => MergePlanActionKind::DoNothing,
-            MergeActionKind::Delete => MergePlanActionKind::Delete,
-            MergeActionKind::Update { assignments } => {
-                check_update_targets(target, assignments)?;
-                let mut pairs = Vec::new();
-                let mut number = 0;
-                for a in assignments {
-                    if row_source(a).is_none() {
-                        pairs.extend(lower_assignment(st, target, a)?);
-                        continue;
-                    }
-                    let last = row_sources.get(number).copied().unwrap_or(a);
-                    // PG plans every item's sub-select, also one whose row another item replaces.
-                    let own = if std::ptr::eq(a, last) { None } else { Some(plan_row_source(st, a)?) };
-                    let row = match planned_rows.get(number).cloned().flatten() {
-                        Some(row) => row,
-                        None => plan_row_source(st, last)?,
-                    };
-                    if let Some(slot) = planned_rows.get_mut(number) {
-                        *slot = Some(row.clone());
-                    }
-                    number += 1;
-                    let whole = if reads_last_row(a, last, &row, number)? { &row } else { own.as_ref().unwrap_or(&row) };
-                    pairs.extend(assign_fields(st, target, a, whole)?);
-                }
-                let mut mapped = Vec::with_capacity(pairs.len());
-                for (attnum, e) in pairs {
-                    mapped.push((attnum, remap_columns(rows.spell_out(e)?, &input_map)?));
-                }
-                let generated = generated_exprs(st, target)?;
-                MergePlanActionKind::Update(UpdateSpec { assignments: mapped, generated, carried: Vec::new() })
-            }
-            MergeActionKind::Insert { columns, values, overriding } => {
-                let mut kept_cols: Vec<i16> = Vec::with_capacity(columns.len());
-                let mut kept_vals: Vec<BoundExpr> = Vec::with_capacity(columns.len());
-                for (attnum, v) in columns.iter().zip(values.iter()) {
-                    let col = column_of(target, *attnum)?;
-                    if *overriding == Some(Overriding::User) && col.identity.is_some() {
-                        continue;
-                    }
-                    let e = lower_value(st, v.clone(), target, *attnum)?;
-                    kept_vals.push(remap_columns(rows.spell_out(e)?, &input_map)?);
-                    kept_cols.push(*attnum);
-                }
-                let mut defaults = Vec::new();
-                for col in target.columns.iter() {
-                    if col.dropped || kept_cols.contains(&col.attnum) {
-                        continue;
-                    }
-                    if matches!(col.generated, Some((GeneratedKind::Stored, _))) {
-                        continue;
-                    }
-                    let e = default_expr(st, target, col.attnum)?;
-                    let e = simplify::simplify_expr(st, e)?;
-                    defaults.push((col.attnum, e));
-                }
-                let generated = generated_exprs(st, target)?;
-                MergePlanActionKind::Insert {
-                    values: kept_vals,
-                    spec: InsertSpec { columns: kept_cols, defaults, supplied_checks: Vec::new(), generated, on_conflict: None },
-                }
-            }
-        };
-        let condition = match &w.condition {
-            Some(c) => {
-                let c = simplify::simplify_expr(st, c.clone())?;
-                let c = subplan::process_sublinks(st, c)?;
-                Some(remap_columns(rows.spell_out(c)?, &input_map)?)
-            }
-            None => None,
-        };
-        actions.push(MergePlanAction { match_kind: w.match_kind, condition, kind });
-    }
+    let actions = lower_merge_actions(st, m, &rows, &input_map)?;
 
     let (target_rt, old_rt, new_rt, action_rt) = (m.target_rt, m.old_rt, m.new_rt, m.action_rt);
     let mut system = returning_system(&m.returning, &[target_rt, old_rt, new_rt])?;
