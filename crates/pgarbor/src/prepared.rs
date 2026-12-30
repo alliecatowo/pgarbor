@@ -351,12 +351,24 @@ impl Session {
         if let Some(command) = command? {
             return self.prepare_cursor_command(name, text, command, declared, from_sql);
         }
+        let stmt_log = self.stmt_log_config();
+        let parse_t0 = stmt_log.log_parser_stats.then(pgarbor_common::time::Instant::now);
         let raw = parse_prepared_text(text, self.lexing(), &mut warnings);
+        if let Some(t0) = parse_t0
+            && raw.is_ok()
+        {
+            stmt_log.log_phase_stats(&self.db, "PARSER STATISTICS", t0.elapsed().as_secs_f64() * 1000.0);
+        }
         // SQL PREPARE's text was already lexed, and warned about, with its query string.
         if !from_sql {
             self.pending_notices.append(&mut warnings);
         }
         let raw = raw?;
+        if stmt_log.debug_print_parse
+            && let Some(r) = raw.as_ref()
+        {
+            stmt_log.log_debug_tree(&self.db, "parse tree", &r.parsed);
+        }
         if self.block == BlockState::Failed {
             // PG checks the failed block before analysis: only the exit statements get through.
             if !self.failed_block_accepts(raw.as_ref(), declared)? {
@@ -381,13 +393,22 @@ impl Session {
             let env = env?;
             let Some(r) = raw.as_ref() else { break (env, None, Vec::new(), None, Vec::new(), None, Vec::new()) };
             let mut lost = Vec::new();
+            let bind_t0 = stmt_log.log_parser_stats.then(pgarbor_common::time::Instant::now);
             let bound = self.bind_context(&env, declared.to_vec()).and_then(|ctx| pgarbor_sql::bind_keeping_notices(r, &ctx, &mut lost));
+            if let Some(t0) = bind_t0
+                && bound.is_ok()
+            {
+                stmt_log.log_phase_stats(&self.db, "PARSE ANALYSIS STATISTICS", t0.elapsed().as_secs_f64() * 1000.0);
+            }
             self.pending_notices.append(&mut lost);
             if bound.is_err() {
                 self.check_lock_table_block(r)?;
                 self.check_refresh_read_only(r)?;
             }
             let out = bound?;
+            if stmt_log.debug_print_rewritten {
+                stmt_log.log_debug_tree(&self.db, "rewritten parse tree", &out.statement);
+            }
             match self.lock_prepared(&out.statement) {
                 Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) => continue,
                 locked => locked?,

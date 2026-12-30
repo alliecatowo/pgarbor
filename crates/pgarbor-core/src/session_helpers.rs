@@ -1,7 +1,10 @@
+//! Session activity mirror, lock-wait logger, and interrupt state, split from `session.rs`.
+
 use super::SessionShared;
 use crate::error;
 use pgarbor_common::time::Instant;
 use pgarbor_common::Result;
+
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, Weak};

@@ -228,7 +228,9 @@ impl Session {
             Ok(sql) => parse_simple_client(sql, self.lexing(), &mut lexed),
             Err(error) => Err(error.clone()),
         };
-        if let Some(t0) = parse_t0 {
+        if let Some(t0) = parse_t0
+            && parsed.is_ok()
+        {
             stmt_log.log_phase_stats(&self.db, "PARSER STATISTICS", t0.elapsed().as_secs_f64() * 1000.0);
         }
         self.filter_client_notices(&mut lexed);

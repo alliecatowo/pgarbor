@@ -90,7 +90,9 @@ impl Session {
         let cfg = self.stmt_log_config();
         let stmt_stats_t0 = cfg.log_statement_stats.then(Instant::now);
         let result = self.run_attempt_body(raw, params, identified, notices, cfg);
-        if let Some(t0) = stmt_stats_t0 {
+        if let Some(t0) = stmt_stats_t0
+            && result.is_ok()
+        {
             cfg.log_phase_stats(
                 &self.db,
                 "QUERY STATISTICS",
@@ -114,7 +116,9 @@ impl Session {
         // Step 2 (failed block) and steps 3-4 (snapshot, catalog refresh, bind).
         let bind_t0 = cfg.log_parser_stats.then(Instant::now);
         let bound = self.bind_attempt(raw, params);
-        if let Some(t0) = bind_t0 {
+        if let Some(t0) = bind_t0
+            && bound.is_ok()
+        {
             cfg.log_phase_stats(
                 &self.db,
                 "PARSE ANALYSIS STATISTICS",
@@ -190,20 +194,9 @@ impl Session {
         // A generic plan (EXPLAIN EXECUTE under force_generic_plan) shows `$n`, not the supplied values.
         let plan_values: &[Datum] = if generic_explain.is_some() { &[] } else { &values };
         let pgss = crate::pg_stat_statements::global();
-        let plan_t0 = (pgss.is_enabled()
-            || self.guc.auto_explain_config().is_some()
-            || cfg.log_planner_stats)
-            .then(Instant::now);
+        let plan_t0 = (pgss.is_enabled() || self.guc.auto_explain_config().is_some()).then(Instant::now);
         let plan = self.plan_statement(&statement, &types, plan_values)?;
         let plan_ms = plan_t0.map(|t0| t0.elapsed().as_secs_f64() * 1000.0);
-        if cfg.log_planner_stats
-            && let Some(ms) = plan_ms {
-                cfg.log_phase_stats(&self.db, "PLANNER STATISTICS", ms);
-            }
-        if cfg.debug_print_plan
-            && let Some(p) = plan.as_ref() {
-                cfg.log_debug_tree(&self.db, "plan", p);
-            }
         if let (Some(ms), Some(_)) = (plan_ms, plan.as_ref())
             && pgss.is_enabled() {
                 let text = raw.source.text();
@@ -294,7 +287,9 @@ impl Session {
             result
         });
         let auto_elapsed_ms = auto_t0.map(|t0| t0.elapsed().as_secs_f64() * 1000.0);
-        if let Some(t0) = exec_stats_t0 {
+        if let Some(t0) = exec_stats_t0
+            && executed.is_ok()
+        {
             cfg.log_phase_stats(
                 &self.db,
                 "EXECUTOR STATISTICS",
@@ -607,7 +602,15 @@ impl Session {
             .ok_or_else(|| PgError::internal("statement planned without a catalog environment"))?;
         let param_values = if values.is_empty() { None } else { Some(values.to_vec()) };
         let ctx = self.plan_context(env, types.to_vec(), param_values, false)?;
+        let stmt_log = self.stmt_log_config();
+        let plan_stats_t0 = stmt_log.log_planner_stats.then(Instant::now);
         let plan = pgarbor_plan::plan(to_plan, &ctx)?;
+        if let Some(t0) = plan_stats_t0 {
+            stmt_log.log_phase_stats(&self.db, "PLANNER STATISTICS", t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        if stmt_log.debug_print_plan {
+            stmt_log.log_debug_tree(&self.db, "plan", &plan);
+        }
         let notices = ctx.notices.take();
         drop(ctx);
         self.pending_notices.extend(notices);

@@ -348,6 +348,7 @@ pub(super) fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, so
     let def = inner.slots[idx].def;
     check_settable_as(def, true, rights)?;
     let text = validate_value(inner, idx, value)?;
+    check_log_stats(inner, idx, &text)?;
     let slot = &mut inner.slots[idx];
     slot.value = text.clone();
     slot.reset_val = text;

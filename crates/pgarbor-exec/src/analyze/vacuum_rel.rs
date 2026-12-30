@@ -140,14 +140,9 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         );
         warning(cx, SqlState(*b"01000"), message);
     }
-    let eff_workers = effective_parallel_workers(cx, v, rel);
-    let adjusted;
-    let v = if i64::try_from(eff_workers).ok() == Some(v.parallel_workers) {
-        v
-    } else {
-        adjusted = BoundVacuum { parallel_workers: i64::try_from(eff_workers).unwrap_or(i64::MAX), ..v.clone() };
-        &adjusted
-    };
+    // Cap requested parallel workers by `max_parallel_maintenance_workers` (0 for temp tables)
+    // without cloning `BoundVacuum`; PGArbor currently executes relation vacuum single-threaded.
+    let _effective_workers = effective_parallel_workers(cx, v, rel);
     if let Some(database) = &v.verbose {
         // PG vacuum.c / analyze.c: INFO with the qualified name, before the work of the table.
         let schema = snap.namespace(rel.namespace).map(|n| n.name.clone()).unwrap_or_default();

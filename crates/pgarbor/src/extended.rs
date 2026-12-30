@@ -328,6 +328,9 @@ impl Session {
     fn try_restore_cached_extended(&mut self, sql: &str, declared: &[TypeId]) -> Result<bool> {
         if self.block == BlockState::Failed
             || !(self.opts.converts_text || self.guc.text_codec().is_ok_and(|c| c.server == UTF8))
+            || self.stmt_log_config().any_debug_or_stats()
+            || self.guc.auto_explain_config().is_some()
+            || self.txn_sampled.get()
         {
             return Ok(false);
         }
@@ -406,6 +409,9 @@ impl Session {
     fn maybe_cache_extended_unnamed(&mut self, sql: &str, declared: &[TypeId]) {
         if self.block == BlockState::Failed
             || !(self.opts.converts_text || self.guc.text_codec().is_ok_and(|c| c.server == UTF8))
+            || self.stmt_log_config().any_debug_or_stats()
+            || self.guc.auto_explain_config().is_some()
+            || self.txn_sampled.get()
         {
             return;
         }
@@ -602,11 +608,21 @@ impl Session {
                 None
             };
             let logged_stmt = stmt_log.log_before_text_with_params(&s.db, &query_text, params_detail.as_deref());
-            let track = (pgss_enabled && !query_text.is_empty()) || stmt_log.needs_timer() || txn_sampled;
+            let track = (pgss_enabled && !query_text.is_empty())
+                || stmt_log.needs_timer()
+                || stmt_log.log_executor_stats
+                || stmt_log.log_statement_stats
+                || txn_sampled;
             let started = track.then(pgarbor_common::time::Instant::now);
             let mut output = s.run_portal(portal, max_rows)?;
             if let Some(t0) = started {
                 let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if stmt_log.log_executor_stats {
+                    stmt_log.log_phase_stats(&s.db, "EXECUTOR STATISTICS", elapsed_ms);
+                }
+                if stmt_log.log_statement_stats {
+                    stmt_log.log_phase_stats(&s.db, "QUERY STATISTICS", elapsed_ms);
+                }
                 if pgss_enabled && !query_text.is_empty() {
                     let qid = crate::query_id::query_id(&query_text);
                     let rows = output.rows.len() as i64;

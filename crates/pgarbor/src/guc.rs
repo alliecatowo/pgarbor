@@ -318,6 +318,7 @@ impl GucTable {
         }
         let idx = lookup(inner, name)?;
         let text = validate_value(inner, idx, value)?;
+        check_log_stats(inner, idx, &text)?;
         let slot = &mut inner.slots[idx];
         slot.value = text.clone();
         slot.reset_val = text;
@@ -336,7 +337,9 @@ impl GucTable {
         let inner = self.inner.borrow();
         let idx = lookup(&inner, name)?;
         let text = guc_value::join_set_values(inner.slots[idx].def, values)?;
-        validate_value(&inner, idx, &text)
+        let value = validate_value(&inner, idx, &text)?;
+        check_log_stats(&inner, idx, &value)?;
+        Ok(value)
     }
 
     /// 42704 unless `name` is a parameter or a well-formed custom one.
@@ -372,6 +375,9 @@ impl GucTable {
                 None => (GucTable::new(true).show(name)?, GucSource::Default),
             };
             let follows = inner.slots[idx].source == inner.slots[idx].reset_source;
+            if follows {
+                check_log_stats(inner, idx, &text)?;
+            }
             let slot = &mut inner.slots[idx];
             slot.reset_val = text.clone();
             slot.reset_source = source;
@@ -514,6 +520,7 @@ impl GucTable {
         check_settable(inner, def, false)?;
         let value = inner.slots[idx].reset_val.clone();
         let source = inner.slots[idx].reset_source;
+        check_log_stats(inner, idx, &value)?;
         assign(inner, idx, value.clone(), source, scope);
         Ok(value)
     }

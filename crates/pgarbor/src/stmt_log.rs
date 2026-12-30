@@ -187,6 +187,7 @@ pub(crate) struct StmtLogConfig {
     pub(crate) log_planner_stats: bool,
     pub(crate) log_executor_stats: bool,
     pub(crate) log_statement_stats: bool,
+    pub(crate) log_min_messages: LogMessageLevel,
 }
 
 impl Default for StmtLogConfig {
@@ -208,6 +209,7 @@ impl Default for StmtLogConfig {
             log_planner_stats: false,
             log_executor_stats: false,
             log_statement_stats: false,
+            log_min_messages: LogMessageLevel::Warning,
         }
     }
 }
@@ -242,6 +244,10 @@ impl StmtLogConfig {
         let log_planner_stats = g.show("log_planner_stats").is_ok_and(|v| v == "on");
         let log_executor_stats = g.show("log_executor_stats").is_ok_and(|v| v == "on");
         let log_statement_stats = g.show("log_statement_stats").is_ok_and(|v| v == "on");
+        let log_min_messages = g
+            .show("log_min_messages")
+            .map(|v| LogMessageLevel::parse(&v))
+            .unwrap_or_default();
         Self {
             statement,
             min_duration_ms,
@@ -259,6 +265,7 @@ impl StmtLogConfig {
             log_planner_stats,
             log_executor_stats,
             log_statement_stats,
+            log_min_messages,
         }
     }
 
@@ -285,17 +292,23 @@ impl StmtLogConfig {
 
     /// Emit a PG-style debug tree (`LOG:  {label}:\nDETAIL:  ...`) to the server log.
     pub(crate) fn log_debug_tree(self, db: &Database, label: &str, tree: &impl std::fmt::Debug) {
+        if self.log_min_messages > LogMessageLevel::Log {
+            return;
+        }
         let raw = if self.debug_pretty_print {
             format!("{tree:#?}")
         } else {
             format!("{tree:?}")
         };
-        let formatted = sanitize_debug_tree(&raw);
+        let formatted = sanitize_debug_tree(raw, self.debug_pretty_print);
         db.server_log(&format!("LOG:  {label}:\nDETAIL:  {formatted}"));
     }
 
     /// Emit a PG-style phase timing block to the server log.
     pub(crate) fn log_phase_stats(self, db: &Database, title: &str, elapsed_ms: f64) {
+        if self.log_min_messages > LogMessageLevel::Log {
+            return;
+        }
         let secs = elapsed_ms / 1000.0;
         db.server_log(&format!(
             "LOG:  {title}\nDETAIL:  ! system usage stats:\n!       {secs:.6} s elapsed"
@@ -389,13 +402,63 @@ impl StmtLogConfig {
     }
 }
 
-fn sanitize_debug_tree(raw: &str) -> String {
-    if !raw.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
-        return raw.to_owned();
+fn is_bidi_or_line_sep(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+pub(crate) fn sanitize_debug_tree(raw: String, pretty: bool) -> String {
+    let needs_clean = raw.chars().any(|c| {
+        is_bidi_or_line_sep(c)
+            || (c.is_control() && (!pretty || (c != '\n' && c != '\t')))
+    });
+    if !needs_clean {
+        return raw;
     }
-    raw.chars()
-        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
-        .collect()
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                // ANSI CSI: ESC [ ... <final byte 0x40..=0x7E>
+                Some('[') => {
+                    let _ = chars.next();
+                    for n in chars.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                // ANSI OSC: ESC ] ... (BEL or ESC \)
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' {
+                            break;
+                        }
+                        if n == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if is_bidi_or_line_sep(c) {
+            continue;
+        }
+        if c.is_control() {
+            if pretty && (c == '\n' || c == '\t') {
+                out.push(c);
+            } else if !pretty && matches!(c, '\n' | '\t') {
+                out.push(' ');
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn should_log_raw(level: LogStatement, raw: &RawStatement, sql: &str) -> bool {

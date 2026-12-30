@@ -73,3 +73,6 @@ fn wave85_gucs_boxing_and_deparse_smoke() -> Result<()> {
     assert_eq!(captured, vec!["FATAL:  kept".to_string()]);
     Ok(())
 }
+
+#[path = "session_utility_wave86_tests.rs"]
+mod session_utility_wave86_tests;
