@@ -842,22 +842,17 @@ fn gist_siglen_strip(toks: Vec<TokenWithSpan>, src: &SourceMap, opts: &mut Vec<I
                     }
                     let Some(end) = end else { return Ok(toks) };
                     let using = (on + 1..lp).find(|&m| word(m).as_deref() == Some("USING")).and_then(|m| word(m + 1));
-                    let tsvector_gist = gist && word(k - 1).as_deref() == Some("TSVECTOR_OPS");
-                    // Only the GiST tsvector_ops class has an options support procedure among the
-                    // built-in classes; btree, hash and GIN classes have none, and neither does
-                    // the GiST tsquery_ops class.
+                    let opclass_word = word(k - 1);
+                    let tsvector_gist = gist && opclass_word.as_deref() == Some("TSVECTOR_OPS");
+                    let ext_gist = gist && opclass_word.as_deref().is_some_and(crate::parser_opclass::is_gist_ext_opclass);
+                    // Only the GiST tsvector_ops class (and the 6 GiST extension classes) accept
+                    // options among GiST classes; btree, hash and GIN classes have none, and
+                    // neither does the GiST tsquery_ops class.
                     let no_opt_am = match using.as_deref() {
                         None | Some("BTREE") | Some("HASH") | Some("GIN") => true,
-                        Some("GIST") => !tsvector_gist,
+                        Some("GIST") => !(tsvector_gist || ext_gist),
                         _ => false,
                     };
-                    // Extension classes with options, which PGArbor does not implement.
-                    let extension_options = word(k - 1).is_some_and(|w| {
-                        matches!(w.as_str(), "GIST__INT_OPS" | "GIST__INTBIG_OPS" | "GIST_TRGM_OPS" | "GIST_LTREE_OPS" | "GIST__LTREE_OPS" | "GIST_HSTORE_OPS")
-                    });
-                    if extension_options && end > k + 1 {
-                        return Err(PgError::unimplemented("CAT-EXT-05", "options of an extension's operator class"));
-                    }
                     if no_opt_am && end > k + 1 {
                         // index_opclass_options: the access method's opclass has no options support procedure.
                         if let Token::Word(w) = &toks[sig[k - 1]].token {
@@ -871,14 +866,22 @@ fn gist_siglen_strip(toks: Vec<TokenWithSpan>, src: &SourceMap, opts: &mut Vec<I
                         }
                     }
                     if using.as_deref() == Some("BRIN") && end > k + 1 {
-                        let options = opclass_option_list(&toks, &sig[k + 1..end], src)?;
+                        let options = crate::parser_opclass::opclass_option_list(&toks, &sig[k + 1..end], src)?;
                         opts.push(IndexOpclassOpts { key: key_no, options });
                         for r in remove[sig[k]..=sig[end]].iter_mut() {
                             *r = true;
                         }
                     }
-                    if gist && word(k - 1).as_deref() == Some("TSVECTOR_OPS") {
-                        let options = validate_tsvector_gist_options(&toks, &sig[k + 1..end], src)?;
+                    if ext_gist && end > k + 1 {
+                        let name = opclass_word.as_deref().unwrap_or_default();
+                        let options = crate::parser_opclass::validate_gist_ext_options(name, &toks, &sig[k + 1..end], src)?;
+                        opts.push(IndexOpclassOpts { key: key_no, options });
+                        for r in remove[sig[k]..=sig[end]].iter_mut() {
+                            *r = true;
+                        }
+                    }
+                    if tsvector_gist {
+                        let options = crate::parser_opclass::validate_tsvector_gist_options(&toks, &sig[k + 1..end], src)?;
                         opts.push(IndexOpclassOpts { key: key_no, options });
                         for r in remove[sig[k]..=sig[end]].iter_mut() {
                             *r = true;
@@ -907,118 +910,6 @@ fn gist_siglen_strip(toks: Vec<TokenWithSpan>, src: &SourceMap, opts: &mut Vec<I
         return Ok(toks);
     }
     Ok(toks.into_iter().enumerate().filter(|(i, _)| !remove[*i]).map(|(_, t)| t).collect())
-}
-
-/// The `name = value` list of an operator class (`sig` holds the token indexes between the parentheses),
-/// as `(name, value)` pairs. The catalog checks names and values against the class.
-fn opclass_option_list(toks: &[TokenWithSpan], sig: &[usize], src: &SourceMap) -> Result<Vec<(String, String)>> {
-    let bad = |m: usize| match sig.get(m) {
-        Some(&i) => syntax_error::token_problem(&toks[i], src),
-        None => diag::syntax_error_near(")", None),
-    };
-    let token = |m: usize| sig.get(m).map(|&i| &toks[i].token);
-    let mut out = Vec::new();
-    let mut m = 0;
-    while m < sig.len() {
-        let name = match token(m) {
-            Some(Token::Word(w)) if w.quote_style.is_none() => w.value.to_ascii_lowercase(),
-            Some(Token::Word(w)) => w.value.clone(),
-            _ => return Err(bad(m)),
-        };
-        m += 1;
-        let mut value = String::from("true");
-        if matches!(token(m), Some(Token::Eq)) {
-            m += 1;
-            value.clear();
-            if matches!(token(m), Some(Token::Minus)) {
-                value.push('-');
-                m += 1;
-            }
-            match token(m) {
-                Some(Token::Number(n, _)) => value.push_str(n),
-                Some(Token::SingleQuotedString(v)) => value.push_str(v),
-                Some(Token::Word(w)) => value.push_str(&w.value),
-                _ => return Err(bad(m)),
-            }
-            m += 1;
-        }
-        out.push((name, value));
-        if m < sig.len() {
-            if !matches!(token(m), Some(Token::Comma)) {
-                return Err(bad(m));
-            }
-            m += 1;
-        }
-    }
-    Ok(out)
-}
-
-/// The `name = value` list of a GiST `tsvector_ops` class (`sig` holds the token indexes between the
-/// parentheses): only `siglen`, an integer in 1..=2024.
-fn validate_tsvector_gist_options(toks: &[TokenWithSpan], sig: &[usize], src: &SourceMap) -> Result<Vec<(String, String)>> {
-    let bad = |m: usize| match sig.get(m) {
-        Some(&i) => syntax_error::token_problem(&toks[i], src),
-        None => diag::syntax_error_near(")", None),
-    };
-    let mut m = 0;
-    let mut given = false;
-    let mut out = Vec::new();
-    while m < sig.len() {
-        let key = match &toks[sig[m]].token {
-            Token::Word(w) => w.value.clone(),
-            _ => return Err(bad(m)),
-        };
-        if !matches!(sig.get(m + 1).map(|&i| &toks[i].token), Some(Token::Eq)) {
-            return Err(bad(m + 1));
-        }
-        m += 2;
-        let mut text = String::new();
-        if matches!(sig.get(m).map(|&i| &toks[i].token), Some(Token::Minus)) {
-            text.push('-');
-            m += 1;
-        }
-        match sig.get(m).map(|&i| &toks[i].token) {
-            Some(Token::Number(n, _)) => text.push_str(n),
-            Some(Token::SingleQuotedString(v)) => text.push_str(v),
-            Some(Token::Word(w)) => text.push_str(&w.value),
-            _ => return Err(bad(m)),
-        }
-        m += 1;
-        if key.eq_ignore_ascii_case("siglen") {
-            if std::mem::replace(&mut given, true) {
-                return Err(PgError::new(
-                    pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
-                    "parameter \"siglen\" specified more than once",
-                ));
-            }
-            let Ok(v) = text.trim().parse::<i64>() else {
-                return Err(PgError::new(
-                    pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
-                    format!("invalid value for integer option \"siglen\": {text}"),
-                ));
-            };
-            if !(1..=2024).contains(&v) {
-                return Err(PgError::new(
-                    pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
-                    format!("value {text} out of bounds for option \"siglen\""),
-                )
-                .with_detail("Valid values are between \"1\" and \"2024\"."));
-            }
-            out.push(("siglen".to_string(), text.trim().to_string()));
-        } else {
-            return Err(PgError::new(
-                pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
-                format!("unrecognized parameter \"{key}\""),
-            ));
-        }
-        if m < sig.len() {
-            if !matches!(toks[sig[m]].token, Token::Comma) {
-                return Err(bad(m));
-            }
-            m += 1;
-        }
-    }
-    Ok(out)
 }
 
 /// Index of the `)` matching the `(` at `open` in `s`.
