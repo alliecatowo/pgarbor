@@ -2,6 +2,9 @@
 
 use super::{scalar_text, Database, Result, SessionOptions};
 
+#[path = "session_utility_wave64_tests.rs"]
+mod wave64_tests;
+
 #[test]
 fn wave63_cat09_sql26_and_nested_cursor_dml() -> Result<()> {
     let db = Database::in_memory()?;
