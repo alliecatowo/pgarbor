@@ -479,10 +479,13 @@ impl Session {
     }
 
     fn set_activity_at(&self, state: BackendState, query: Option<&str>, now: u64) {
+        let truncated = query.map(|text| {
+            crate::stmt_log::truncate_utf8_bytes(text, self.stmt_log_config().track_activity_query_size)
+        });
         self.handle.shared().update_activity(|a| {
             a.state = state;
             a.state_change_ms = now / 1000;
-            if let Some(text) = query {
+            if let Some(text) = truncated {
                 if a.query != text {
                     a.query.clear();
                     a.query.push_str(text);

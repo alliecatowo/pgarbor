@@ -169,6 +169,15 @@ pub(crate) struct StmtLogEvent<'a> {
     pub(crate) params_detail: Option<&'a str>,
 }
 
+/// Truncate `s` to at most `max_bytes` bytes without splitting a UTF-8 code point.
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    let mut end = max_bytes.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StmtLogConfig {
     pub(crate) statement: LogStatement,
@@ -188,6 +197,10 @@ pub(crate) struct StmtLogConfig {
     pub(crate) log_executor_stats: bool,
     pub(crate) log_statement_stats: bool,
     pub(crate) log_min_messages: LogMessageLevel,
+    pub(crate) track_activity_query_size: usize,
+    pub(crate) track_cost_delay_timing: bool,
+    pub(crate) track_wal_io_timing: bool,
+    pub(crate) log_recovery_conflict_waits: bool,
 }
 
 impl Default for StmtLogConfig {
@@ -210,6 +223,10 @@ impl Default for StmtLogConfig {
             log_executor_stats: false,
             log_statement_stats: false,
             log_min_messages: LogMessageLevel::Warning,
+            track_activity_query_size: 1024,
+            track_cost_delay_timing: false,
+            track_wal_io_timing: false,
+            log_recovery_conflict_waits: false,
         }
     }
 }
@@ -248,6 +265,12 @@ impl StmtLogConfig {
             .show("log_min_messages")
             .map(|v| LogMessageLevel::parse(&v))
             .unwrap_or_default();
+        let track_activity_query_size = guc_derive::int_setting(g, "track_activity_query_size")
+            .unwrap_or(1024)
+            .clamp(100, 1_048_576) as usize;
+        let track_cost_delay_timing = g.show("track_cost_delay_timing").is_ok_and(|v| v == "on");
+        let track_wal_io_timing = g.show("track_wal_io_timing").is_ok_and(|v| v == "on");
+        let log_recovery_conflict_waits = g.show("log_recovery_conflict_waits").is_ok_and(|v| v == "on");
         Self {
             statement,
             min_duration_ms,
@@ -266,6 +289,10 @@ impl StmtLogConfig {
             log_executor_stats,
             log_statement_stats,
             log_min_messages,
+            track_activity_query_size,
+            track_cost_delay_timing,
+            track_wal_io_timing,
+            log_recovery_conflict_waits,
         }
     }
 
