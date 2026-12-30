@@ -34,9 +34,12 @@
 //! * Output `out`: names `group key` / aggregate names; estimates: groups = min(input rows,
 //!   `cost::estimate_groups`).
 //! * `ordering`: `Sorted` -> the group keys; `Hashed` -> none.
+mod outer_agg;
 mod presorted;
 mod rollup;
 mod useless;
+
+pub use outer_agg::lift_outer_aggregates;
 
 use std::rc::Rc;
 
@@ -49,7 +52,7 @@ use pgarbor_types::anon_record::has_key_shape;
 use pgarbor_types::{compare, oids, registry::base_type, TypeEnv, TypeId};
 
 use crate::context::{PlannerState, FIXED_KEY_RT, OUTER_AGG_RT};
-use crate::cte::{calls_volatile, declares_ctes};
+use crate::cte::calls_volatile;
 use crate::cost;
 use crate::join_size;
 use crate::logical::{LogicalAggregate, LogicalFilter, LogicalNode, LogicalPlan};
@@ -58,7 +61,7 @@ use crate::pushdown;
 use crate::relstats::clamp_rows;
 use crate::scan_cost::Cost;
 use crate::wanted::Equal;
-use crate::simplify::{simplify_expr, split_conjuncts};
+use crate::simplify::split_conjuncts;
 use crate::subplan;
 
 /// Distinct `Aggref` (level 0) expressions found in `exprs`, in first-appearance order.
@@ -79,83 +82,6 @@ pub fn collect_aggrefs(exprs: &[&BoundExpr]) -> Result<Vec<BoundExpr>> {
         });
     }
     Ok(found)
-}
-
-/// Take the aggregates that `sel` evaluates but that are written inside its sub-selects (PG
-/// `SS_replace_correlation_vars` on an `Aggref` with `agglevelsup > 0`). Each call becomes a reference
-/// to a column of this level ([`OUTER_AGG_RT`]), so it reaches the sub-plan as a parameter like any
-/// correlated column; the returned calls, in this level's terms, belong on the level's Aggregate node.
-pub fn lift_outer_aggregates(st: &mut PlannerState, sel: &mut BoundSelect) -> Result<Vec<BoundExpr>> {
-    let mut lifted: Vec<(u32, BoundExpr)> = Vec::new();
-    let mut with_inside = false;
-    let mut visit = |e: &mut BoundExpr, depth: u32| -> Result<bool> {
-        match &e.kind {
-            ExprKind::SubLink(link) if depth == 0 => with_inside = declares_ctes(&link.subquery),
-            ExprKind::Aggref(a) if depth > 0 && a.levels_up == depth => {
-                let ty = e.ty;
-                let call = std::mem::replace(e, BoundExpr::null(ty));
-                let call = simplify_expr(st, move_out(call, depth, with_inside)?)?;
-                let index = match lifted.iter().find(|(_, known)| *known == call) {
-                    Some((index, _)) => *index,
-                    None => {
-                        let index = u32::try_from(st.outer_aggs.len())
-                            .map_err(|_| PgError::internal("too many aggregates of enclosing queries"))?;
-                        st.outer_aggs.push(call.clone());
-                        lifted.push((index, call));
-                        index
-                    }
-                };
-                *e = BoundExpr::column(depth, OUTER_AGG_RT + index, 1, ty);
-                return Ok(true);
-            }
-            ExprKind::Grouping(g) if depth > 0 && g.levels_up == depth => {
-                // Its arguments are positions in this level's GROUP BY, so only the level changes.
-                let call = BoundExpr::new(ExprKind::Grouping(Box::new(GroupingExpr { levels_up: 0, ..(**g).clone() })), e.ty);
-                let index = u32::try_from(st.outer_aggs.len())
-                    .map_err(|_| PgError::internal("too many aggregates of enclosing queries"))?;
-                st.outer_aggs.push(call);
-                *e = BoundExpr::column(depth, OUTER_AGG_RT + index, 1, e.ty);
-                return Ok(true);
-            }
-            _ => {}
-        }
-        Ok(false)
-    };
-    for t in &mut sel.target_list {
-        walk_expr(&mut t.expr, 0, &mut visit)?;
-    }
-    if let Some(h) = &mut sel.having {
-        walk_expr(h, 0, &mut visit)?;
-    }
-    for w in &mut sel.windows {
-        for e in &mut w.partition_by {
-            walk_expr(e, 0, &mut visit)?;
-        }
-        for k in &mut w.order_by {
-            walk_expr(&mut k.expr, 0, &mut visit)?;
-        }
-    }
-    Ok(lifted.into_iter().map(|(_, call)| call).collect())
-}
-
-/// Rewrite an aggregate call for the level `by` levels out, where all its outside references point.
-fn move_out(mut call: BoundExpr, by: u32, with_inside: bool) -> Result<BoundExpr> {
-    walk_expr(&mut call, 0, &mut |n: &mut BoundExpr, inner: u32| {
-        match &mut n.kind {
-            ExprKind::Column(c) if c.levels_up >= inner + by => c.levels_up -= by,
-            ExprKind::Aggref(a) if a.levels_up >= inner + by => a.levels_up -= by,
-            // A reference to a WITH query counts the WITH clauses in between, which the move may cross.
-            ExprKind::SubLink(_) if with_inside => {
-                return Err(PgError::unimplemented(
-                    "SQL-13",
-                    "sub-select in the arguments of an outer query's aggregate below a WITH clause",
-                ));
-            }
-            _ => {}
-        }
-        Ok(false)
-    })?;
-    Ok(call)
 }
 
 /// Grouping sets leave a key NULL in the groups that do not have it. PG does that to the columns inside

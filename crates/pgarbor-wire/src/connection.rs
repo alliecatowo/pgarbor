@@ -170,6 +170,54 @@ fn run_replication_session(
     if let Ok(mut io) = shared_io.try_borrow_mut() { io.shutdown(); }
 }
 
+fn resolve_masking_branch(
+    shared: &Shared,
+    conn_id: u64,
+    resolved_branch_id: Option<pgarbor_common::BranchId>,
+    requested_branch: Option<&str>,
+) -> Result<String, PgError> {
+    match resolved_branch_id {
+        Some(id) => match shared.db.branch_name_by_id(id) {
+            Ok(Some(name)) => Ok(name),
+            Ok(None) => Err(fatal_state(
+                SqlState::UNDEFINED_OBJECT,
+                "cannot resolve branch name for masking",
+            )),
+            Err(error) => Err(sanitize_masking_branch_error(conn_id, id, &error)),
+        },
+        None => Ok(requested_branch
+            .map(str::to_owned)
+            .unwrap_or_else(|| shared.config.branch.clone())),
+    }
+}
+
+fn finish_session_outcome(
+    shared: &Shared,
+    shared_io: &std::rc::Rc<std::cell::RefCell<ConnIo>>,
+    conn_id: u64,
+    outcome: std::thread::Result<WireResult<()>>,
+) {
+    match outcome {
+        Ok(Ok(())) | Ok(Err(WireError::Closed | WireError::Io(_))) => {}
+        Ok(Err(WireError::Shutdown)) => {
+            let error = fatal_state(SqlState(*b"57P01"), "terminating connection due to administrator command");
+            if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
+        }
+        Ok(Err(WireError::Pg(error))) => {
+            inc_error(shared);
+            if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
+        }
+        Err(payload) => {
+            inc_error(shared);
+            let message = payload.downcast_ref::<String>().map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&'static str>().copied()).unwrap_or("non-string panic payload");
+            eprintln!("pgarbor-wire: connection {conn_id} panicked: {message}");
+            let error = fatal_state(SqlState(*b"XX000"), "internal error");
+            if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
+        }
+    }
+}
+
 /// The fallible body of [`serve_connection`] (steps 1-10).
 pub fn run_connection(shared: &Arc<Shared>, stream: Stream) -> WireResult<()> {
     let conn_id = shared.next_conn_id();
@@ -298,31 +346,20 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     };
     register_session_branch(shared, conn_id, &branch, resolved_branch_id);
     if let Some(masking) = &shared.config.masking {
-        let branch_name = match resolved_branch_id {
-            Some(id) => match shared.db.branch_name_by_id(id) {
-                Ok(Some(name)) => name,
-                Ok(None) => {
-                    inc_error(shared);
-                    send_fatal(
-                        &mut io,
-                        fatal_state(
-                            SqlState::UNDEFINED_OBJECT,
-                            "cannot resolve branch name for masking",
-                        ),
-                    );
-                    session.close();
-                    io.shutdown();
-                    return Ok(());
-                }
-                Err(error) => {
-                    inc_error(shared);
-                    send_fatal(&mut io, sanitize_masking_branch_error(conn_id, id, &error));
-                    session.close();
-                    io.shutdown();
-                    return Ok(());
-                }
-            },
-            None => startup.requested_branch.clone().unwrap_or_else(|| shared.config.branch.clone()),
+        let branch_name = match resolve_masking_branch(
+            shared,
+            conn_id,
+            resolved_branch_id,
+            startup.requested_branch.as_deref(),
+        ) {
+            Ok(name) => name,
+            Err(error) => {
+                inc_error(shared);
+                send_fatal(&mut io, error);
+                session.close();
+                io.shutdown();
+                return Ok(());
+            }
         };
         session.set_masking(Some(pgarbor::MaskConfig {
             registry: (*masking.registry).clone(),
@@ -404,25 +441,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         ctx.pool_state = Some(crate::pool::ClientPoolState::new(pool.clone()));
     }
     let outcome = catch_unwind(AssertUnwindSafe(|| crate::session_loop::run(&mut ctx, &mut session)));
-    match outcome {
-        Ok(Ok(())) | Ok(Err(WireError::Closed | WireError::Io(_))) => {}
-        Ok(Err(WireError::Shutdown)) => {
-            let error = fatal_state(SqlState(*b"57P01"), "terminating connection due to administrator command");
-            if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
-        }
-        Ok(Err(WireError::Pg(error))) => {
-            inc_error(shared);
-            if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
-        }
-        Err(payload) => {
-            inc_error(shared);
-            let message = payload.downcast_ref::<String>().map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&'static str>().copied()).unwrap_or("non-string panic payload");
-            eprintln!("pgarbor-wire: connection {conn_id} panicked: {message}");
-            let error = fatal_state(SqlState(*b"XX000"), "internal error");
-            if let Ok(mut io) = shared_io.try_borrow_mut() { send_fatal(&mut io, error); }
-        }
-    }
+    finish_session_outcome(shared, &shared_io, conn_id, outcome);
     session.close();
     if let Ok(mut io) = shared_io.try_borrow_mut() { io.shutdown(); }
     Ok(())
