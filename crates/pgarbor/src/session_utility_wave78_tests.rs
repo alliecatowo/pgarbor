@@ -82,3 +82,7 @@ fn wave78_sql34_sql25_exe19_and_hash_builtin() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "session_utility_wave79_tests.rs"]
+mod session_utility_wave79_tests;
