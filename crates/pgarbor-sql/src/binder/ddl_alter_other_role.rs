@@ -13,7 +13,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 use sqlparser::ast::{AlterRoleOperation, AlterUser, Ident, Statement};
 
 use super::super::context::Binder;
-use super::{alter, ident_role, internal_wrong_stmt, noop, unsupported};
+use super::{alter, ident_role, internal_wrong_stmt, noop};
 use crate::diag;
 
 /// `Statement::AlterRole` / `AlterUser`.
@@ -26,11 +26,16 @@ pub fn bind_alter_role(b: &mut Binder, stmt: &Statement) -> Result<BoundStatemen
                     let new_name = b.ident(new_id);
                     rename_role_action(role, new_name)
                 }
-                AlterRoleOperation::AddMember { .. } | AlterRoleOperation::DropMember { .. } => {
-                    Err(unsupported("ALTER ROLE ... ADD MEMBER / DROP MEMBER"))
+                AlterRoleOperation::AddMember { .. } => {
+                    Err(diag::syntax_error_near("ADD", None))
                 }
-                // The option-list form is parsed by `parser_extra` (`ExtraStatement::AlterRole`).
-                AlterRoleOperation::WithOptions { .. } => Err(unsupported("ALTER ROLE ... WITH options")),
+                AlterRoleOperation::DropMember { .. } => {
+                    Err(diag::syntax_error_near("DROP", None))
+                }
+                // Unreachable: `parser_extra_alter.rs` routes all non-RENAME ALTER ROLE/USER to `ExtraStatement::AlterRole`.
+                AlterRoleOperation::WithOptions { .. } => {
+                    Err(internal_wrong_stmt("bind_alter_role"))
+                }
                 // Parsed by `parser_extra` (`ExtraStatement::AlterRoleSetting`).
                 AlterRoleOperation::Set { .. } | AlterRoleOperation::Reset { .. } => {
                     Err(internal_wrong_stmt("bind_alter_role"))
@@ -304,27 +309,38 @@ pub fn bind_alter_role_setting(
 }
 
 /// ALTER USER (sqlparser `AlterUser`): the PostgreSQL subset (rename, password) is bound; the
-/// Snowflake/MFA/policy/tag clauses are not PostgreSQL and are reported as unsupported.
+/// Snowflake/MFA/policy/tag clauses are not PostgreSQL syntax and return 42601.
 fn alter_user(b: &mut Binder, au: &AlterUser) -> Result<BoundStatement> {
     let env = b.env;
     let uname = b.ident(&au.name);
-    if au.reset_password
-        || au.abort_all_queries
-        || au.enroll_mfa
-        || au.add_role_delegation.is_some()
-        || au.remove_role_delegation.is_some()
-        || au.set_default_mfa_method.is_some()
-        || au.remove_mfa_method.is_some()
-        || au.modify_mfa_method.is_some()
-        || au.add_mfa_method_otp.is_some()
+    let non_pg = if au.reset_password {
+        Some("RESET")
+    } else if au.abort_all_queries {
+        Some("ABORT")
+    } else if au.enroll_mfa {
+        Some("ENROLL")
+    } else if au.add_role_delegation.is_some() || au.add_mfa_method_otp.is_some() {
+        Some("ADD")
+    } else if au.remove_role_delegation.is_some() || au.remove_mfa_method.is_some() {
+        Some("REMOVE")
+    } else if au.set_default_mfa_method.is_some()
         || au.set_policy.is_some()
-        || au.unset_policy.is_some()
         || !au.set_tag.options.is_empty()
-        || !au.unset_tag.is_empty()
         || !au.set_props.options.is_empty()
+    {
+        Some("SET")
+    } else if au.unset_policy.is_some()
+        || !au.unset_tag.is_empty()
         || !au.unset_props.is_empty()
     {
-        return Err(unsupported("ALTER USER with this clause"));
+        Some("UNSET")
+    } else if au.modify_mfa_method.is_some() {
+        Some("MODIFY")
+    } else {
+        None
+    };
+    if let Some(keyword) = non_pg {
+        return Err(diag::syntax_error_near(keyword, None));
     }
     if env.snapshot().role_by_name(&uname).is_none() {
         if au.if_exists {
@@ -335,7 +351,7 @@ fn alter_user(b: &mut Binder, au: &AlterUser) -> Result<BoundStatement> {
     let role = env.role_oid(&uname)?;
     if let Some(new_id) = &au.rename_to {
         if au.password.is_some() {
-            return Err(unsupported("ALTER USER ... RENAME TO combined with PASSWORD"));
+            return Err(diag::syntax_error_near("PASSWORD", None));
         }
         let new_name = b.ident(new_id);
         return rename_role_action(role, new_name);

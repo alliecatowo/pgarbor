@@ -15,7 +15,7 @@ use super::super::context::Binder;
 use super::super::ddl_objects::bind_sequence_options;
 use super::super::rights::require_owner;
 use super::super::types::resolve_data_type;
-use super::{bind_name, ident_role, noop, rel_kind_plural, unsupported, alter};
+use super::{bind_name, ident_role, noop, rel_kind_plural, alter};
 use crate::extra_stmt::{AlterMatViewAction, AlterSequenceAction, ColumnAttrAction, MatViewCmd, RelOptionAction, SequenceOptionAst};
 use crate::ir::{AlterAction, AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundStatement};
 
@@ -488,9 +488,9 @@ fn alter_sequence_options(
                 note_option(&mut seen, "owned_by")?;
                 owned_opt = Some(v.clone());
             }
-            // Produced only for CREATE SEQUENCE; the ALTER parser reports these as unsupported.
+            // Unreachable: `parser_extra_obj.rs` rejects these when `!for_create`.
             SequenceOptionAst::Logged(_) | SequenceOptionAst::SequenceName => {
-                return Err(unsupported("ALTER SEQUENCE ... LOGGED / UNLOGGED / SEQUENCE NAME"));
+                return Err(PgError::internal("bind_alter_sequence: CREATE-only sequence option"));
             }
         }
     }
