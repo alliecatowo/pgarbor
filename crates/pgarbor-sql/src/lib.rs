@@ -57,6 +57,7 @@ pub mod strict_check;
 pub mod syntax_error;
 pub mod lex;
 pub mod trigger_stmt;
+mod foreign_alter;
 pub mod foreign_table;
 pub mod table_layout;
 pub mod temporal_keys;

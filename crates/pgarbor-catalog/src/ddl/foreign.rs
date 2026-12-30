@@ -880,7 +880,7 @@ impl<'a> CatalogTxn<'a> {
 /// `ATExecAlterColumnGenericOptions`, each action validates the one list it produces, even an empty one, and no
 /// other. Returns the calls of a user-defined validator for the actions that applied, and the error of the first
 /// one that did not; nothing after it is looked at.
-fn change_table_options(
+pub(super) fn change_table_options(
     env: &CatalogEnv,
     snap: &CatalogSnapshot,
     table: Oid,

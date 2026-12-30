@@ -138,7 +138,6 @@ fn alter_ext(b: &mut Binder, a: &AlterAct) -> Result<AlterExt> {
         AlterAct::SetSchema(s) => AlterExt::SetSchema(b.ident(s)),
     })
 }
-
 pub(super) fn option_changes(b: &mut Binder, options: &[OptionElem]) -> Vec<OptionChange> {
     options.iter().map(|o| OptionChange { action: o.action, name: b.ident(&o.name), value: o.value.clone() }).collect()
 }
@@ -223,6 +222,7 @@ fn foreign(b: &mut Binder, stmt: &ForeignStmt) -> Result<ForeignDdl> {
             table: qname(b, table)?,
             changes: actions.iter().map(|(c, o)| (c.as_ref().map(|c| b.ident(c)), option_changes(b, o))).collect(),
         },
+        ForeignStmt::TableMixed { .. } => return Err(PgError::internal("mixed ALTER TABLE routed by dispatch")),
         ForeignStmt::Drop { server, if_exists, names, cascade } => ForeignDdl::Drop {
             kind: kind(*server),
             if_exists: *if_exists,

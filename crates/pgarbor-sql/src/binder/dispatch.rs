@@ -260,6 +260,11 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
 pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<BoundStatement> {
     match stmt {
         ExtraStatement::Copy(c) => copy::bind_copy(b, c),
+        ExtraStatement::Ext(crate::ext_stmt::ExtStmt::Foreign(crate::ext_stmt::ForeignStmt::TableMixed {
+            foreign,
+            alter,
+            slots,
+        })) => super::ddl_foreign_alter::bind_mixed(b, *foreign, alter, slots),
         ExtraStatement::Ext(s) => super::ddl_ext::bind_ext(b, s),
         ExtraStatement::Trigger(s) => super::ddl_trigger::bind_trigger_statement(b, s),
         ExtraStatement::Rule(r) => super::rule_ddl::bind_rule(b, r),

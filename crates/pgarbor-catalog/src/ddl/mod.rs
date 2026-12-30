@@ -56,6 +56,7 @@ mod contrib_sql;
 pub mod ext_aggregate;
 pub mod ext_am;
 pub mod foreign;
+mod foreign_alter;
 pub mod ext_language;
 pub mod ext_misc;
 pub mod ext_opclass;
