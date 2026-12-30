@@ -25,6 +25,7 @@ pub mod class_oid {
     pub const PG_CAST: Oid = 2605;
     pub const PG_CONSTRAINT: Oid = 2606;
     pub const PG_LANGUAGE: Oid = 2612;
+    pub const PG_LARGEOBJECT: Oid = 2613;
     pub const PG_NAMESPACE: Oid = 2615;
     pub const PG_OPCLASS: Oid = 2616;
     pub const PG_OPERATOR: Oid = 2617;
@@ -115,6 +116,8 @@ pub enum ObjClass {
     PublicationNamespace,
     /// pg_subscription (CREATE SUBSCRIPTION).
     Subscription,
+    /// pg_largeobject (large object OID, classid 2613).
+    LargeObject,
 }
 
 impl ObjClass {
@@ -161,6 +164,7 @@ impl ObjClass {
             ObjClass::UserMapping => PG_USER_MAPPING,
             ObjClass::ParameterAcl => PG_PARAMETER_ACL,
             ObjClass::DefaultAcl => crate::builtin::relid::PG_DEFAULT_ACL,
+            ObjClass::LargeObject => PG_LARGEOBJECT,
         }
     }
 
@@ -207,6 +211,7 @@ impl ObjClass {
             PG_USER_MAPPING => ObjClass::UserMapping,
             PG_PARAMETER_ACL => ObjClass::ParameterAcl,
             crate::builtin::relid::PG_DEFAULT_ACL => ObjClass::DefaultAcl,
+            PG_LARGEOBJECT => ObjClass::LargeObject,
             _ => return None,
         })
     }

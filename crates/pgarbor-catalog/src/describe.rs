@@ -92,6 +92,7 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
             None => Ok(None),
         },
         ObjClass::Role => Ok(snap.role(addr.oid).map(|r| format!("role {}", r.name))),
+        ObjClass::LargeObject => Ok(Some(format!("large object {}", addr.oid))),
         ObjClass::Database => Ok(snap.database(addr.oid).map(|d| format!("database {}", d.name))),
         ObjClass::ParameterAcl => {
             Ok(snap.data().parameter_acls.get(&addr.oid).map(|p| format!("parameter {}", p.name)))
@@ -225,6 +226,7 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         ObjClass::DefaultAcl => snap.default_acls().find(|d| d.oid == addr.oid).map(|_| "default acl"),
         ObjClass::Policy => user_policy(snap, addr.oid).map(|_| "policy"),
         ObjClass::Tablespace => snap.tablespace(addr.oid).map(|_| "tablespace"),
+        ObjClass::LargeObject => Some("large object"),
     };
     Ok(word)
 }

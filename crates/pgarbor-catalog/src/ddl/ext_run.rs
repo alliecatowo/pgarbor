@@ -336,6 +336,7 @@ pub fn resolve_ext_object(env: &CatalogEnv, r: &ExtObjRef, missing_ok: bool) -> 
             None if missing_ok => Ok(None),
             None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("extension \"{name}\" does not exist"))),
         },
+        ExtObjRef::LargeObject(oid) => Ok(Some(ObjectAddress::new(ObjClass::LargeObject, *oid))),
     }
 }
 
