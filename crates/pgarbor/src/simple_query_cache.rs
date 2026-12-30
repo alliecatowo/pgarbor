@@ -31,6 +31,7 @@ impl Session {
         if guc_snap.discard_caches > 0
             || guc_snap.force_custom_plan
             || self.guc.auto_explain_config().is_some()
+            || crate::stmt_log::StmtLogConfig::from_guc(&self.guc).is_active()
             || entry.planner_guc_epoch != guc_snap.planner_guc_epoch
             || entry.search_path_raw != guc_snap.search_path_raw
             || entry.current_user != self.user_oid
@@ -96,6 +97,7 @@ impl Session {
             self.follow_server_settings()?;
             let limits = guc_snap.wait_limits();
             shared.interrupts.begin_statement(limits.statement_deadline);
+            shared.interrupts.set_log_lock_waits(guc_derive::log_lock_waits(&self.guc).unwrap_or(false));
             if let Some(txn) = self.txn.as_mut() {
                 txn.set_limits(limits);
             }
@@ -235,6 +237,7 @@ impl Session {
         if guc_snap.discard_caches > 0
             || guc_snap.force_custom_plan
             || self.guc.auto_explain_config().is_some()
+            || crate::stmt_log::StmtLogConfig::from_guc(&self.guc).is_active()
         {
             return None;
         }
@@ -262,6 +265,7 @@ impl Session {
             self.follow_server_settings()?;
             let limits = guc_derive::wait_limits(&self.guc, pgarbor_common::time::Instant::now())?;
             shared.interrupts.begin_statement(limits.statement_deadline);
+            shared.interrupts.set_log_lock_waits(guc_derive::log_lock_waits(&self.guc)?);
             if let Some(txn) = self.txn.as_mut() {
                 txn.set_limits(limits);
             }

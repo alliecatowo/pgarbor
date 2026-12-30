@@ -151,6 +151,7 @@ impl Session {
                 a.state_change_ms = started / 1000;
             });
             shared.interrupts.begin_statement(limits.statement_deadline);
+            shared.interrupts.set_log_lock_waits(guc_derive::log_lock_waits(&self.guc).unwrap_or(false));
         }
         if let Some(txn) = self.txn.as_mut() {
             txn.set_limits(limits);

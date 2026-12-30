@@ -401,6 +401,9 @@ pub(super) fn validate_value(inner: &GucInner, idx: usize, text: &str) -> Result
     if name.eq_ignore_ascii_case("output_plugin_libraries") {
         check_list_syntax(def, text)?;
     }
+    if name.eq_ignore_ascii_case("log_connections") {
+        let _ = crate::guc_derive::parse_log_connections(text)?;
+    }
     let value = guc_value::normalize(def, text)?;
     // PG `check_default_with_oids`: tables cannot be declared WITH OIDS, so only `off` is accepted.
     if name.eq_ignore_ascii_case("default_with_oids") && value == "on" {

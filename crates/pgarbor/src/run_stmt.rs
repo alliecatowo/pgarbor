@@ -142,19 +142,26 @@ impl Session {
         });
 
         let pgss = crate::pg_stat_statements::global();
-        let pgss_t0 = (pgss.is_enabled() && !text.is_empty()).then(Instant::now);
+        let stmt_log = crate::stmt_log::StmtLogConfig::from_guc(&self.guc);
+        let logged_stmt = stmt_log.log_before(&self.db, raw, text);
+        let pgss_t0 = ((pgss.is_enabled() && !text.is_empty()) || stmt_log.needs_timer()).then(Instant::now);
         let outcome = self.run_statement_inner(raw, params, identified);
-        if let (Some(t0), Ok(out)) = (pgss_t0, &outcome) {
+        if let Some(t0) = pgss_t0 {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let qid = query_id.unwrap_or_else(|| crate::query_id::query_id(text));
-            let rows = out.result.rows().len() as i64;
-            let key = crate::pg_stat_statements::PgssKey {
-                userid: self.user_oid,
-                dbid: self.database_oid,
-                queryid: qid,
-                toplevel: true,
-            };
-            pgss.record_exec(key, text, elapsed_ms, rows);
+            if let Ok(out) = &outcome {
+                if pgss.is_enabled() && !text.is_empty() {
+                    let qid = query_id.unwrap_or_else(|| crate::query_id::query_id(text));
+                    let rows = out.result.rows().len() as i64;
+                    let key = crate::pg_stat_statements::PgssKey {
+                        userid: self.user_oid,
+                        dbid: self.database_oid,
+                        queryid: qid,
+                        toplevel: true,
+                    };
+                    pgss.record_exec(key, text, elapsed_ms, rows);
+                }
+                stmt_log.log_after(&self.db, elapsed_ms, text, logged_stmt);
+            }
         }
 
         shared.interrupts.end_statement();
@@ -330,6 +337,7 @@ impl Session {
         self.follow_server_settings()?;
         let limits = guc_derive::wait_limits(&self.guc, Instant::now())?;
         self.handle.shared().interrupts.begin_statement(limits.statement_deadline);
+        self.handle.shared().interrupts.set_log_lock_waits(guc_derive::log_lock_waits(&self.guc)?);
         if let Some(txn) = self.txn.as_mut() {
             txn.set_limits(limits);
         }

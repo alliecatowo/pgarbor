@@ -132,7 +132,7 @@ fn command_line_value_is_what_reset_returns_to() {
 
 #[test]
 fn show_hooks_match_postgres_display() {
-    // Expectations recorded from PostgreSQL 18.6: SHOW and pg_settings.setting.
+    // Expectations recorded from PostgreSQL 18.7: SHOW and pg_settings.setting.
     let table = GucTable::new(true);
     assert_eq!(table.show("autovacuum_vacuum_cost_delay").expect("known"), "2ms");
     assert_eq!(table.show("data_directory_mode").expect("known"), "0700");

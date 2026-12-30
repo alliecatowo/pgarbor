@@ -100,6 +100,7 @@ impl Session {
     fn read_on<R>(&mut self, f: impl FnOnce(&mut pgarbor_exec::ExecContext) -> Result<R>) -> Result<R> {
         let limits = crate::guc_derive::wait_limits(&self.guc, pgarbor_common::time::Instant::now())?;
         self.handle.shared().interrupts.begin_statement(limits.statement_deadline);
+        self.handle.shared().interrupts.set_log_lock_waits(crate::guc_derive::log_lock_waits(&self.guc)?);
         let run = self.read_within(limits, f);
         self.handle.shared().interrupts.end_statement();
         let (out, side) = run?;

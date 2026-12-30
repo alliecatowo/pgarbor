@@ -334,6 +334,8 @@ fn build_session(
     let sync_commit_str = guc.show("synchronous_commit").map_err(fatal)?;
     let sync_commit = pgarbor_core::durability::SynchronousCommit::parse(&sync_commit_str).map_err(fatal)?;
     db.inner.engine.set_session_synchronous_commit(handle.id(), sync_commit);
+    handle.shared().interrupts.set_lock_wait_logger(Some(db.lock_wait_logger()));
+    handle.shared().interrupts.set_log_lock_waits(crate::guc_derive::log_lock_waits(&guc).unwrap_or(false));
     let seed = rng_seed()?;
     let session = Session {
         kept_members: Default::default(),

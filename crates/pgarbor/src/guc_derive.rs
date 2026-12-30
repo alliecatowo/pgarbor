@@ -202,6 +202,96 @@ pub fn idle_in_transaction_timeout_ms(g: &GucTable) -> Result<u64> {
     Ok(non_negative_ms(int_setting(g, "idle_in_transaction_session_timeout")?))
 }
 
+/// `log_lock_waits`: whether lock waits exceeding `deadlock_timeout` are logged.
+pub fn log_lock_waits(g: &GucTable) -> Result<bool> {
+    bool_setting(g, "log_lock_waits")
+}
+
+/// `log_disconnections`: whether end of session (with duration) is logged.
+pub fn log_disconnections(g: &GucTable) -> Result<bool> {
+    bool_setting(g, "log_disconnections")
+}
+
+/// Parsed PostgreSQL 18 `log_connections` option flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogConnections {
+    pub receipt: bool,
+    pub authentication: bool,
+    pub authorization: bool,
+    pub setup_durations: bool,
+}
+
+impl LogConnections {
+    pub const NONE: Self = Self {
+        receipt: false,
+        authentication: false,
+        authorization: false,
+        setup_durations: false,
+    };
+
+    pub const ALL: Self = Self {
+        receipt: true,
+        authentication: true,
+        authorization: true,
+        setup_durations: true,
+    };
+
+    pub fn is_empty(self) -> bool {
+        !self.receipt && !self.authentication && !self.authorization && !self.setup_durations
+    }
+}
+
+/// Parse PG 18 `log_connections` value (comma-separated stages, `all`, empty string, or legacy bool).
+pub fn parse_log_connections(text: &str) -> Result<LogConnections> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(LogConnections::NONE);
+    }
+    let tokens: Vec<&str> = trimmed.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+    if tokens.is_empty() {
+        return Ok(LogConnections::NONE);
+    }
+    if tokens.len() == 1
+        && let Ok(Some(b)) = guc_value::parse_bool(tokens[0])
+    {
+        return Ok(if b {
+            LogConnections {
+                receipt: true,
+                authentication: true,
+                authorization: true,
+                setup_durations: false,
+            }
+        } else {
+            LogConnections::NONE
+        });
+    }
+    let mut cfg = LogConnections::NONE;
+    for tok in tokens {
+        match tok.to_ascii_lowercase().as_str() {
+            "all" => cfg = LogConnections::ALL,
+            "receipt" => cfg.receipt = true,
+            "authentication" => cfg.authentication = true,
+            "authorization" => cfg.authorization = true,
+            "setup_durations" => cfg.setup_durations = true,
+            _ => {
+                return Err(PgError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    format!("invalid value for parameter \"log_connections\": \"{text}\""),
+                )
+                .with_detail(
+                    "Valid options are \"all\", \"receipt\", \"authentication\", \"authorization\", \"setup_durations\", or a boolean value.",
+                ));
+            }
+        }
+    }
+    Ok(cfg)
+}
+
+/// Effective `log_connections` flags from a `GucTable`.
+pub fn log_connections(g: &GucTable) -> Result<LogConnections> {
+    parse_log_connections(&g.show("log_connections")?)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Helpers
 
@@ -417,5 +507,29 @@ mod tests {
         assert_eq!(po.cost.cpu_tuple_cost, 0.02);
         assert_eq!(po.cost.cpu_index_tuple_cost, 0.009);
         assert_eq!(po.cost.cpu_operator_cost, 0.004);
+    }
+
+    #[test]
+    fn parse_log_connections_matches_pg18() {
+        assert_eq!(parse_log_connections("").unwrap(), LogConnections::NONE);
+        assert!(parse_log_connections("  ").unwrap().is_empty());
+        assert_eq!(parse_log_connections("all").unwrap(), LogConnections::ALL);
+        assert_eq!(
+            parse_log_connections("on").unwrap(),
+            LogConnections { receipt: true, authentication: true, authorization: true, setup_durations: false }
+        );
+        assert_eq!(parse_log_connections("off").unwrap(), LogConnections::NONE);
+        assert_eq!(
+            parse_log_connections("receipt, authorization").unwrap(),
+            LogConnections { receipt: true, authentication: false, authorization: true, setup_durations: false }
+        );
+        assert_eq!(
+            parse_log_connections("setup_durations").unwrap(),
+            LogConnections { receipt: false, authentication: false, authorization: false, setup_durations: true }
+        );
+        let err = parse_log_connections("bogus").unwrap_err();
+        assert_eq!(err.sqlstate.code(), "22023");
+        let mix = parse_log_connections("on, receipt").unwrap_err();
+        assert_eq!(mix.sqlstate.code(), "22023");
     }
 }

@@ -79,6 +79,17 @@ type ServerLog = Box<dyn Fn(&str) + Send + Sync>;
 /// Called after a branch was renamed; returns whether to stay registered.
 pub(crate) type BranchRenameHook = Box<dyn Fn() -> bool + Send + Sync>;
 
+fn emit_server_log(inner: &DbInner, message: &str) {
+    match inner.log_sink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        Some(sink) => sink(message),
+        // A closed standard error loses the message, no more.
+        None => {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "{message}");
+        }
+    }
+}
+
 /// Called when `pg_reload_conf()` reloads server configuration.
 type ConfigReloadHook = Box<dyn Fn() -> Result<()> + Send + Sync>;
 
@@ -236,15 +247,28 @@ impl Database {
         }
     }
 
-    pub(crate) fn server_log(&self, message: &str) {
-        match self.inner.log_sink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            Some(sink) => sink(message),
-            // A closed standard error loses the message, no more.
-            None => {
-                use std::io::Write as _;
-                let _ = writeln!(std::io::stderr(), "{message}");
+    pub fn server_log(&self, message: &str) {
+        emit_server_log(&self.inner, message);
+    }
+
+    /// Weak-referenced logger closure for core subsystems (avoids `DbInner` -> `Engine` -> `DbInner` cycles).
+    pub(crate) fn lock_wait_logger(&self) -> Arc<dyn Fn(&str) + Send + Sync> {
+        let weak = Arc::downgrade(&self.inner);
+        Arc::new(move |message| {
+            if let Some(inner) = weak.upgrade() {
+                emit_server_log(&inner, message);
             }
+        })
+    }
+
+    /// Effective server-level value of a GUC from startup `-c` settings or `ALTER SYSTEM` / reload
+    /// state (used before a `Session` exists, e.g. for `log_connections`).
+    pub fn server_setting(&self, name: &str) -> Option<String> {
+        if let Some((_, v)) = self.inner.opts.settings.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)) {
+            return Some(v.clone());
         }
+        let loaded = self.inner.server.current();
+        loaded.entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
     }
 
     /// The core engine (advanced use: wire server, tooling).
