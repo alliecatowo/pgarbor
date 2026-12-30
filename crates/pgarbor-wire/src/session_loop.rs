@@ -285,9 +285,20 @@ fn send_fatal(io: &mut ConnIo, reporter: &mut ParamReporter, error: &PgError) ->
     }
 }
 
+/// Returns the configured `client_connection_check_interval` (`Duration::ZERO` when disabled).
+fn client_connection_check_interval(session: &Session) -> Duration {
+    let ms = session
+        .setting("client_connection_check_interval")
+        .ok()
+        .and_then(|v| parse_pg_duration_ms(&v).ok())
+        .unwrap_or(0);
+    Duration::from_millis(ms)
+}
+
 /// The command loop (module docs).
 pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
     let mut idle_since = Instant::now();
+    let mut last_conn_check = Instant::now();
     let mut partial_timeout = false;
     loop {
         if ctx.shared.is_stopping() {
@@ -301,15 +312,27 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
         let polled = {
             let mut io = ctx.io.borrow_mut();
             let has_buffered = io.has_buffered_input();
+            let check_interval = client_connection_check_interval(session);
+            if !has_buffered && !check_interval.is_zero() && last_conn_check.elapsed() >= check_interval {
+                last_conn_check = Instant::now();
+                if io.check_peer_disconnected() {
+                    return Ok(());
+                }
+            }
             // Skip mid-pipeline notification checks/flushes and NotifyHub locks while pipelined
             // frames are already buffered; Sync queues notifications before ReadyForQuery.
             if !has_buffered && !ctx.skipping_until_sync && session.txn_status() == TxnStatus::Idle {
                 notify_out::deliver(&mut io, session)?;
             }
-            let timeout = if has_buffered && !partial_timeout {
+            let base_timeout = if has_buffered && !partial_timeout {
                 ctx.shared.config.idle_poll.max(Duration::from_millis(1))
             } else {
                 notify_out::poll_interval(ctx.shared, session)
+            };
+            let timeout = if !has_buffered && !check_interval.is_zero() {
+                base_timeout.min(check_interval)
+            } else {
+                base_timeout
             };
             io.poll(Some(timeout))
         };

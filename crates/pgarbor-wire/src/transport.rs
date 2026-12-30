@@ -96,6 +96,42 @@ impl Stream {
             Stream::Unix(s) => s.shutdown(Shutdown::Both),
         }
     }
+    /// Best-effort check whether the TCP peer has disconnected without consuming buffered bytes.
+    ///
+    /// Only call this on blocking session sockets: it temporarily switches the socket to
+    /// non-blocking mode for a single-byte peek and restores blocking mode before returning.
+    pub fn is_peer_disconnected(&self) -> bool {
+        struct RestoreBlocking<'a>(&'a TcpStream);
+        impl Drop for RestoreBlocking<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.set_nonblocking(false);
+            }
+        }
+        match self {
+            #[cfg(test)]
+            Stream::Memory { .. } => false,
+            Stream::Tcp(s) | Stream::Tls { socket: s, .. } => {
+                if s.set_nonblocking(true).is_err() {
+                    return false;
+                }
+                let _guard = RestoreBlocking(s);
+                let mut byte = [0u8; 1];
+                match s.peek(&mut byte) {
+                    Ok(0) => true,
+                    Ok(_) => false,
+                    Err(e) => matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                            | std::io::ErrorKind::NotConnected
+                    ),
+                }
+            }
+            #[cfg(unix)]
+            Stream::Unix(_) => false,
+        }
+    }
     /// The server side of a TCP connection (`inet_server_addr()`); None for Unix sockets.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         match self {

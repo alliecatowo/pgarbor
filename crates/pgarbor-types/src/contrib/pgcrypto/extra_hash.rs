@@ -152,7 +152,7 @@ fn blake2b_compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
 
 pub(super) fn blake2b512(data: &[u8]) -> Vec<u8> {
     let mut h = BLAKE2B_IV;
-    h[0] ^= 0x0101_0000 ^ 64;
+    h[0] ^= 0x0101_0000 | 0x40;
     let mut t: u128 = 0;
     let mut off = 0;
     while data.len() - off > 128 {
@@ -219,7 +219,7 @@ fn blake2s_compress(h: &mut [u32; 8], block: &[u8; 64], t: u64, last: bool) {
 
 pub(super) fn blake2s256(data: &[u8]) -> Vec<u8> {
     let mut h = BLAKE2S_IV;
-    h[0] ^= 0x0101_0000 ^ 32;
+    h[0] ^= 0x0101_0000 | 0x20;
     let mut t: u64 = 0;
     let mut off = 0;
     while data.len() - off > 64 {

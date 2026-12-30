@@ -282,6 +282,13 @@ impl ConnIo {
         self.reader.has_buffered_data()
     }
 
+    /// True when no unread bytes are buffered and the underlying peer socket has disconnected.
+    ///
+    /// Only call this on blocking session sockets.
+    pub fn check_peer_disconnected(&self) -> bool {
+        !self.reader.has_buffered_data() && self.reader.stream().is_peer_disconnected()
+    }
+
     /// Bytes waiting to be flushed.
     pub fn pending_output(&self) -> usize {
         self.writer.pending()

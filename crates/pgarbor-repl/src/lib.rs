@@ -31,6 +31,10 @@ pub const MAX_REPL_FRAME_LEN: usize = 64 * 1024 * 1024;
 pub const MAX_WRITER_HISTORY: usize = 256;
 /// Default grace period before standby reclaim punches unmarked pages (10 minutes).
 pub const DEFAULT_RECLAIM_GRACE_SECS: u64 = 600;
+/// Default `wal_receiver_timeout` (PostgreSQL 18.7 default: 60000 ms; 0 disables).
+pub const DEFAULT_WAL_RECEIVER_TIMEOUT_MS: u64 = 60_000;
+/// Default `wal_receiver_status_interval` (PostgreSQL 18.7 default: 10 s = 10000 ms; 0 disables).
+pub const DEFAULT_WAL_RECEIVER_STATUS_INTERVAL_MS: u64 = 10_000;
 
 /// Directory metadata keys (forward-compatible `M*` namespace).
 pub const META_WRITER_ID: &[u8] = b"Mwriter_id";
@@ -137,6 +141,10 @@ pub struct StandbyConfig {
     pub reclaim_report_only: bool,
     pub reconnect_interval: std::time::Duration,
     pub io_timeout: std::time::Duration,
+    /// Maximum wait time to receive data from the sending server (`Duration::ZERO` disables).
+    pub wal_receiver_timeout: std::time::Duration,
+    /// Interval between periodic status `Ack` reports while idle (`Duration::ZERO` disables).
+    pub wal_receiver_status_interval: std::time::Duration,
     /// Strictly `false` by default so diverged sources fail loudly.
     pub allow_full_copy: bool,
     /// Optional fixed standby id (generated randomly and persisted otherwise).
@@ -163,6 +171,8 @@ impl std::fmt::Debug for StandbyConfig {
             .field("reclaim_report_only", &self.reclaim_report_only)
             .field("reconnect_interval", &self.reconnect_interval)
             .field("io_timeout", &self.io_timeout)
+            .field("wal_receiver_timeout", &self.wal_receiver_timeout)
+            .field("wal_receiver_status_interval", &self.wal_receiver_status_interval)
             .field("allow_full_copy", &self.allow_full_copy)
             .field("standby_id", &self.standby_id)
             .field("auth_token", &self.auth_token.as_ref().map(|_| "[REDACTED]"))
@@ -185,12 +195,63 @@ impl StandbyConfig {
             reclaim_report_only: false,
             reconnect_interval: std::time::Duration::from_millis(250),
             io_timeout: std::time::Duration::from_secs(30),
+            wal_receiver_timeout: std::time::Duration::from_millis(DEFAULT_WAL_RECEIVER_TIMEOUT_MS),
+            wal_receiver_status_interval: std::time::Duration::from_millis(
+                DEFAULT_WAL_RECEIVER_STATUS_INTERVAL_MS,
+            ),
             allow_full_copy: false,
             standby_id: None,
             auth_token: None,
             #[cfg(not(target_arch = "wasm32"))]
             before_ack: None,
         }
+    }
+
+    /// Apply `wal_receiver_timeout` and `wal_receiver_status_interval` from `db`'s server GUCs.
+    pub fn with_database_gucs(mut self, db: &pgarbor::Database) -> Self {
+        if let Some(raw) = db.server_setting("wal_receiver_timeout") {
+            self.wal_receiver_timeout = parse_guc_duration_ms(&raw, self.wal_receiver_timeout);
+        }
+        if let Some(raw) = db.server_setting("wal_receiver_status_interval") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(secs) = trimmed.parse::<u64>()
+                    && let Some(ms) = secs.checked_mul(1_000)
+                {
+                    self.wal_receiver_status_interval = std::time::Duration::from_millis(ms);
+                }
+            } else {
+                self.wal_receiver_status_interval =
+                    parse_guc_duration_ms(&raw, self.wal_receiver_status_interval);
+            }
+        }
+        self
+    }
+}
+
+/// Parse a PG duration GUC value (`"0"`, plain integer ms, or integer with `ms|s|min|h|d` unit)
+/// into a [`std::time::Duration`], returning `default` for unparsable or overflowing input.
+pub fn parse_guc_duration_ms(raw: &str, default: std::time::Duration) -> std::time::Duration {
+    let trimmed = raw.trim();
+    let split = trimmed.find(|c: char| !c.is_ascii_digit()).unwrap_or(trimmed.len());
+    if split == 0 {
+        return default;
+    }
+    let Ok(number) = trimmed[..split].parse::<u64>() else {
+        return default;
+    };
+    let unit = trimmed[split..].trim();
+    let multiplier: u64 = match unit {
+        "" | "ms" => 1,
+        "s" => 1_000,
+        "min" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        _ => return default,
+    };
+    match number.checked_mul(multiplier) {
+        Some(ms) => std::time::Duration::from_millis(ms),
+        None => default,
     }
 }
 

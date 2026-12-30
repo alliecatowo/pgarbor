@@ -216,7 +216,7 @@ fn read_http_response_from_for(reader: &mut impl BufRead, service: &str, is_head
     else if let Some(cl) = content_len {
         if cl > max_body { return Err((PgError::new(SqlState::IO_ERROR, format!("{service} body {cl} exceeds cap {max_body}")), false)); }
         let mut buf = Vec::with_capacity(cl.min(READ_CHUNK_BYTES));
-        let (mut scratch, mut rem) = ([0u8; READ_CHUNK_BYTES], cl);
+        let (mut scratch, mut rem) = (vec![0u8; READ_CHUNK_BYTES], cl);
         while rem > 0 {
             let want = rem.min(READ_CHUNK_BYTES);
             let n = reader.read(&mut scratch[..want]).map_err(|e| io_err(&format!("read {service} body"), &e))?;
@@ -249,7 +249,7 @@ pub(super) fn read_chunked(r: &mut impl BufRead, max_body: usize) -> std::result
 
 fn read_chunked_for(r: &mut impl BufRead, service: &str, max_body: usize) -> std::result::Result<Vec<u8>, (PgError, bool)> {
     let mut out = Vec::new();
-    let mut scratch = [0u8; READ_CHUNK_BYTES];
+    let mut scratch = vec![0u8; READ_CHUNK_BYTES];
     loop {
         let mut sz_line = String::new();
         if read_bounded_for(r, service, &mut sz_line, 4096)? == 0 { return Err((PgError::new(SqlState::IO_ERROR, format!("truncated {service} chunk")), true)); }

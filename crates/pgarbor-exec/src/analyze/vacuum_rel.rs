@@ -170,6 +170,17 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     })?;
     let Collected { stats, toast, dead_rows, space } = stats;
     let (rows, pages) = (stats.tuples.max(0.0), stats.pages);
+    if v.vacuum && !partitioned {
+        let mut cost_balance =
+            super::cost_delay::VacuumCostBalance::new(super::cost_delay::VacuumCostPolicy::from_guc(cx.se.guc));
+        if cost_balance.is_active() {
+            cost_balance.charge_hit(u64::try_from(pages).unwrap_or(0));
+            cost_balance.charge_miss(0);
+            cost_balance.charge_dirty(dead_rows);
+            cost_balance.delay_point(|| cx.check_interrupts())?;
+            let _ = (cost_balance.total_delay_ms(), cost_balance.sleep_count());
+        }
+    }
     // VACUUM FULL froze the table when it rewrote it.
     let frozen = if v.vacuum && !v.full && v.process_main && !partitioned {
         let td = tabledesc::build_table_desc(&cx.se, oid)?;

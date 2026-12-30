@@ -46,9 +46,20 @@ pub fn exec_maintenance(
         }
         MaintenanceKind::Checkpoint => {
             require_checkpoint_privilege(cx)?;
+            let log_cp = cx.se.guc.get("log_checkpoints").as_deref() == Some("on");
+            let t0 = log_cp.then(pgarbor_common::time::Instant::now);
+            if log_cp {
+                cx.se.services.server_log("LOG:  checkpoint starting: immediate force wait");
+            }
             // Every commit is durable already: the checkpoint that was asked for is complete.
             if let Some(stats) = cx.txn.stats() {
                 stats.server().checkpoint();
+            }
+            if let Some(t0) = t0 {
+                let secs = t0.elapsed().as_secs_f64();
+                cx.se.services.server_log(&format!(
+                    "LOG:  checkpoint complete: wrote 0 buffers (0.0%), wrote 0 SLRU buffers; 0 WAL file(s) added, 0 removed, 0 recycled; write={secs:.3} s, sync=0.000 s, total={secs:.3} s; sync files=0, longest=0.000 s, average=0.000 s; distance=0 kB, estimate=0 kB; lsn=0/0, redo lsn=0/0"
+                ));
             }
             Ok(ExecResult::command("CHECKPOINT"))
         }
@@ -492,4 +503,85 @@ fn require_checkpoint_privilege(cx: &ExecContext) -> Result<()> {
     }
     Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to execute CHECKPOINT command")
         .with_detail("Only roles with privileges of the \"pg_checkpoint\" role may execute this command."))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use pgarbor_catalog::session::SettingRow;
+    use pgarbor_types::context::IoConfig;
+
+    use super::*;
+    use crate::context::{EngineServices, GucAccess, NoGuc, SessionEnv};
+    use crate::memtxn::MemTxn;
+
+    struct CpGuc(Option<&'static str>);
+
+    impl GucAccess for CpGuc {
+        fn get(&self, name: &str) -> Option<String> {
+            if name.eq_ignore_ascii_case("log_checkpoints") {
+                self.0.map(str::to_string)
+            } else {
+                None
+            }
+        }
+        fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String> {
+            NoGuc.set(name, value, is_local)
+        }
+        fn check_setting(&self, name: &str, value: &str) -> Result<()> {
+            NoGuc.check_setting(name, value)
+        }
+        fn check_reset(&self, name: &str) -> Result<()> {
+            NoGuc.check_reset(name)
+        }
+        fn check_parameter_name(&self, name: &str) -> Result<()> {
+            NoGuc.check_parameter_name(name)
+        }
+        fn settings(&self) -> Result<Vec<SettingRow>> {
+            NoGuc.settings()
+        }
+    }
+
+    struct LogCapture(Rc<RefCell<Vec<String>>>);
+
+    impl EngineServices for LogCapture {
+        fn server_log(&self, message: &str) {
+            self.0.borrow_mut().push(message.to_string());
+        }
+    }
+
+    fn run_checkpoint(setting: Option<&'static str>) -> Vec<String> {
+        let mut txn = MemTxn::new();
+        let cell = Cell::new(1u128);
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().unwrap();
+        let guc = CpGuc(setting);
+        let logs = Rc::new(RefCell::new(Vec::new()));
+        let services = LogCapture(Rc::clone(&logs));
+        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &cell, 0, 0);
+        let mut cx = ExecContext::new(&mut txn, se);
+        let res = exec_maintenance(&mut cx, MaintenanceKind::Checkpoint, &[], None).unwrap();
+        assert_eq!(res.tag(), "CHECKPOINT");
+        logs.borrow().clone()
+    }
+
+    #[test]
+    fn log_checkpoints_silent_when_unset_or_off() {
+        assert!(run_checkpoint(None).is_empty());
+        assert!(run_checkpoint(Some("off")).is_empty());
+    }
+
+    #[test]
+    fn log_checkpoints_emits_start_and_complete_when_on() {
+        let logs = run_checkpoint(Some("on"));
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0], "LOG:  checkpoint starting: immediate force wait");
+        assert!(logs[1].starts_with(
+            "LOG:  checkpoint complete: wrote 0 buffers (0.0%), wrote 0 SLRU buffers; 0 WAL file(s) added, 0 removed, 0 recycled; write="
+        ));
+        assert!(logs[1].ends_with(
+            "sync files=0, longest=0.000 s, average=0.000 s; distance=0 kB, estimate=0 kB; lsn=0/0, redo lsn=0/0"
+        ));
+    }
 }

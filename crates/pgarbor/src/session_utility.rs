@@ -700,6 +700,10 @@ impl Session {
         self.reject_if_failed()?;
         self.ensure_txn()?;
         self.listen.borrow_mut().queue_op(ListenOp::Listen(channel.to_string()));
+        if self.guc.show("trace_notify").is_ok_and(|v| v == "on") {
+            let pid = self.pid();
+            self.db.server_log(&format!("LOG:  {pid}: Async_Listen(\"{channel}\")"));
+        }
         Ok(command("LISTEN"))
     }
 
@@ -712,6 +716,13 @@ impl Session {
             None => ListenOp::UnlistenAll,
         };
         self.listen.borrow_mut().queue_op(op);
+        if self.guc.show("trace_notify").is_ok_and(|v| v == "on") {
+            let pid = self.pid();
+            match channel {
+                Some(c) => self.db.server_log(&format!("LOG:  {pid}: Async_Unlisten(\"{c}\")")),
+                None => self.db.server_log(&format!("LOG:  {pid}: Async_UnlistenAll")),
+            }
+        }
         Ok(command("UNLISTEN"))
     }
 
@@ -720,6 +731,10 @@ impl Session {
         self.reject_if_failed()?;
         self.ensure_txn()?;
         self.listen.borrow_mut().queue_notify(channel, payload.unwrap_or(""))?;
+        if self.guc.show("trace_notify").is_ok_and(|v| v == "on") {
+            let pid = self.pid();
+            self.db.server_log(&format!("LOG:  {pid}: Async_Notify(\"{channel}\")"));
+        }
         Ok(command("NOTIFY"))
     }
 

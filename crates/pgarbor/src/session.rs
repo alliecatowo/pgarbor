@@ -360,6 +360,53 @@ impl Session {
         cfg
     }
 
+    /// Log a statement error to the server log according to `log_min_messages`,
+    /// `log_error_verbosity`, and `log_min_error_statement`.
+    pub fn log_error_statement(&self, err: &PgError, sql: &str, params_detail: Option<&str>) {
+        let cfg = self.stmt_log_config();
+        if let Some((_lvl, message)) = cfg.format_error_statement(err, sql, params_detail) {
+            crate::database::emit_server_log(&self.db.inner, &message);
+        }
+    }
+
+    /// Statement text of a prepared statement (for wire-layer error logging).
+    pub fn prepared_statement_sql(&self, name: &str) -> Option<&str> {
+        self.prepared.get(name).map(|ps| ps.text.as_str())
+    }
+
+    /// Statement text of a live portal (for wire-layer error logging).
+    pub fn portal_sql(&self, name: &str) -> Option<&str> {
+        self.portals.get(name).map(|p| p.text.as_str())
+    }
+
+    /// Formatted parameter list (`$1 = ...`) for a live portal, respecting
+    /// `log_parameter_max_length` (for wire-layer error logging).
+    pub fn portal_params_detail(&self, name: &str) -> Option<String> {
+        let portal = self.portals.get(name)?;
+        let limit = self.stmt_log_config().parameter_max_length;
+        if portal.params.values.is_empty() || limit == 0 {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(portal.params.values.len());
+        for (i, (ty, val)) in portal.params.types.iter().zip(portal.params.values.iter()).enumerate() {
+            let formatted = if val.is_null() {
+                "NULL".to_string()
+            } else {
+                let text = self
+                    .encode_value(*ty, val, crate::types::FormatCode::Text)
+                    .ok()
+                    .flatten()
+                    .and_then(|bytes| self.text_codec().ok()?.decode(&bytes).ok().map(Cow::into_owned));
+                match text {
+                    Some(s) => escape_param_controls(&crate::extended::quoted_parameter(&s, limit)),
+                    None => "...".to_string(),
+                }
+            };
+            parts.push(format!("${} = {formatted}", i + 1));
+        }
+        Some(parts.join(", "))
+    }
+
     pub(crate) fn plan_cache_guc_snapshot(&self) -> PlanCacheGucSnapshot {
         let key = self.plan_cache_key();
         SESSION_PLAN_CACHES.with(|c| c.borrow_mut().entry(key).or_default().guc_snapshot(&self.guc))
@@ -618,4 +665,29 @@ impl Session {
                     }
         });
     }
+}
+
+/// Escape control, bidi, and line-separator characters in logged portal parameters.
+fn escape_param_controls(s: &str) -> String {
+    if !s.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+    }) {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') =>
+            {
+                out.push('?');
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }

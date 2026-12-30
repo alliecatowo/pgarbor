@@ -53,8 +53,26 @@ const TEXT_OID: u32 = 25;
 const INT4_OID: u32 = 23;
 /// Keepalive idle interval during `START_REPLICATION`.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// Default `wal_sender_timeout` (PostgreSQL 18.7 default: 60000 ms; 0 disables).
+const DEFAULT_WAL_SENDER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Wait interval between checking for new committed logical changes.
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+fn resolve_wal_sender_timeout(shared: &Shared) -> Duration {
+    shared
+        .db
+        .server_setting("wal_sender_timeout")
+        .and_then(|v| crate::session_loop::parse_pg_duration_ms(&v).ok())
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_WAL_SENDER_TIMEOUT)
+}
+
+fn wal_sender_keepalive_interval(timeout: Duration) -> Option<Duration> {
+    if timeout.is_zero() {
+        return None;
+    }
+    Some((timeout / 2).max(Duration::from_millis(50)).min(KEEPALIVE_INTERVAL))
+}
 
 fn now_pg_us() -> i64 {
     let unix_ms = SystemTime::now()
@@ -538,7 +556,10 @@ fn stream_copy_both_loop(
 
     send_commits(ctx, &mut encoder, &pub_filter, backlog, &mut cursor_lsn)?;
 
+    let timeout = resolve_wal_sender_timeout(ctx.shared);
+    let keepalive_interval = wal_sender_keepalive_interval(timeout);
     let mut last_keepalive = pgarbor_common::time::Instant::now();
+    let mut last_activity = last_keepalive;
     let engine = ctx.shared.db.engine();
     while !ctx.shared.is_stopping() {
         let wake_seq = engine.logical_wake_seq();
@@ -547,11 +568,18 @@ fn stream_copy_both_loop(
             send_commits(ctx, &mut encoder, &pub_filter, next_commits, &mut cursor_lsn)?;
         }
 
+        if !timeout.is_zero() && last_activity.elapsed() >= timeout {
+            ctx.shared.db.server_log("LOG:  terminating walsender process due to replication timeout");
+            return Err(WireError::Closed);
+        }
+
         // Poll client for StandbyStatusUpdate ('r'), HotStandbyFeedback ('h'), CopyDone ('c'), Terminate ('X').
-        let polled = ctx.shared_io.borrow_mut().poll(Some(STREAM_POLL_INTERVAL))?;
+        let poll_timeout = keepalive_interval.map_or(STREAM_POLL_INTERVAL, |k| STREAM_POLL_INTERVAL.min(k));
+        let polled = ctx.shared_io.borrow_mut().poll(Some(poll_timeout))?;
         match polled {
             Polled::Ready(Frontend::CopyData(data)) => match decode_copy_both_message(&data) {
                 Ok(CopyBothMessage::StandbyStatusUpdate { write_lsn, flush_lsn, apply_lsn, reply_requested, .. }) => {
+                    last_activity = pgarbor_common::time::Instant::now();
                     ctx.walsender.update_lsns(write_lsn, flush_lsn, apply_lsn, Some(now_pg_us()));
                     if flush_lsn > 0 {
                         let _ = engine.logical_slots().advance_confirmed_flush(&slot.name, flush_lsn, Some(flush_lsn));
@@ -561,7 +589,10 @@ fn stream_copy_both_loop(
                         last_keepalive = pgarbor_common::time::Instant::now();
                     }
                 }
-                Ok(CopyBothMessage::HotStandbyFeedback { .. }) | Ok(_) => {}
+                Ok(CopyBothMessage::HotStandbyFeedback { .. }) => {
+                    last_activity = pgarbor_common::time::Instant::now();
+                }
+                Ok(_) => {}
                 Err(err) => return Err(WireError::Pg(err)),
             },
             Polled::Ready(Frontend::CopyDone) => {
@@ -575,11 +606,18 @@ fn stream_copy_both_loop(
             Polled::Ready(Frontend::Terminate) | Polled::Eof => return Ok(()),
             Polled::Ready(_) => {}
             Polled::TimedOut => {
-                if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
-                    send_keepalive(ctx.shared_io, ctx.shared, cursor_lsn, false)?;
+                if !timeout.is_zero() && last_activity.elapsed() >= timeout {
+                    ctx.shared.db.server_log("LOG:  terminating walsender process due to replication timeout");
+                    return Err(WireError::Closed);
+                }
+                if let Some(interval) = keepalive_interval
+                    && last_keepalive.elapsed() >= interval
+                {
+                    let reply_requested = !timeout.is_zero() && last_activity.elapsed() >= timeout / 2;
+                    send_keepalive(ctx.shared_io, ctx.shared, cursor_lsn, reply_requested)?;
                     last_keepalive = pgarbor_common::time::Instant::now();
                 } else {
-                    let _ = engine.wait_for_logical_event(wake_seq, STREAM_POLL_INTERVAL);
+                    let _ = engine.wait_for_logical_event(wake_seq, poll_timeout);
                 }
             }
         }

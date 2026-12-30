@@ -423,6 +423,9 @@ pub(super) fn validate_value(inner: &GucInner, idx: usize, text: &str) -> Result
     if name.eq_ignore_ascii_case("TimeZone") {
         return timezone_value(text);
     }
+    if name.eq_ignore_ascii_case("log_timezone") {
+        return log_timezone_value(text);
+    }
     if name.eq_ignore_ascii_case("timezone_abbreviations") {
         return timezone_abbreviations_value(text);
     }
@@ -483,6 +486,17 @@ fn check_key_words(def: &GucDef, text: &str, words: &[&str]) -> Result<()> {
 /// `LOCAL` and `DEFAULT` never get here; the same words as strings are zone names.
 fn timezone_value(text: &str) -> Result<String> {
     let setting = parse_timezone_setting(text)?;
+    Ok(setting_display(&setting))
+}
+
+/// `log_timezone` hook (PG `check_log_timezone`): same validation as `TimeZone`, reporting
+/// parameter name `"log_timezone"` with SQLSTATE `22023`.
+fn log_timezone_value(text: &str) -> Result<String> {
+    let setting = parse_timezone_setting(text).map_err(|mut e| {
+        e.sqlstate = SqlState::INVALID_PARAMETER_VALUE;
+        e.message = e.message.replace("\"TimeZone\"", "\"log_timezone\"");
+        e
+    })?;
     Ok(setting_display(&setting))
 }
 

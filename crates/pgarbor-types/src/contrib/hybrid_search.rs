@@ -79,7 +79,7 @@ pub fn bm25_score(
     let idf = if doc_count > 0 {
         let n = doc_count as f64;
         let df = (doc_freq as f64).min(n);
-        let raw = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+        let raw = ((n - df + 0.5) / (df + 0.5)).ln_1p();
         if raw.is_finite() && raw > 0.0 { raw } else { 0.0 }
     } else {
         1.0

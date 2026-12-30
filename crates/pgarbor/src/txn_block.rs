@@ -401,14 +401,20 @@ impl Session {
         large_object::end_transaction(pid);
         cursors::end_transaction(self.session_key());
         self.db.end_replayed_transaction(pid, committed);
-        {
+        let committed_notifies = {
             let mut listen = self.listen.borrow_mut();
             if committed {
+                let count = listen.notifies.len();
                 self.db.inner.engine.stats().server().notify_queued(listen.notify_lengths());
                 listen.at_commit(self.db.notify_hub(), pid);
+                count
             } else {
                 listen.at_abort();
+                0
             }
+        };
+        if committed_notifies > 0 && self.guc.show("trace_notify").is_ok_and(|v| v == "on") {
+            self.db.server_log(&format!("LOG:  {pid}: AtCommit_Notify: committed {committed_notifies} notification(s)"));
         }
         self.revert_identity_with(!committed && wrote, |guc| guc.at_txn_end(committed))
     }

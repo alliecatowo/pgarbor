@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -18,10 +18,14 @@ use sha2::{Digest, Sha256};
 use crate::error;
 use crate::io::{parent_dir, sibling_path, FileIo};
 
-const TAR_BLOCK: usize = 512;
-const MAX_USTAR_NAME: usize = 100;
-const MAX_USTAR_PREFIX: usize = 155;
-const MAX_USTAR_SIZE: u64 = 0o777_7777_7777; // 8 GiB - 1
+#[path = "pg_bridge_tar.rs"]
+mod tar;
+use self::tar::{
+    format_lsn, format_pg_timestamp, format_wal_filename, hex_lower, parse_ustar_header,
+    read_exact_or_eof, read_header_or_eof, validate_member_name, TarWriter, MAX_USTAR_SIZE,
+    TAR_BLOCK,
+};
+
 const MAX_METADATA_MEMBER: u64 = 16 * 1024 * 1024;
 const MANIFEST_VERSION: u32 = 2;
 const CHECKSUM_ALGO_SHA256: &str = "SHA256";
@@ -30,7 +34,6 @@ const MEMBER_DATA: &str = "pgarbor_data.pga";
 const MEMBER_PG_VERSION: &str = "PG_VERSION";
 const MEMBER_BACKUP_LABEL: &str = "backup_label";
 const MEMBER_BACKUP_MANIFEST: &str = "backup_manifest";
-const WAL_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempTarCleanup {
@@ -230,7 +233,7 @@ pub fn verify_pg_backup_tar(tar_path: &Path) -> Result<BridgeVerifyReport> {
         if capture && size > MAX_METADATA_MEMBER {
             return Err(error::corrupt(format!("tar metadata member \"{name}\" exceeds limit ({size} bytes)")));
         }
-        let (mut hasher, mut captured, mut remaining, mut buf) = (Sha256::new(), Vec::new(), size, [0u8; 32 * 1024]);
+        let (mut hasher, mut captured, mut remaining, mut buf) = (Sha256::new(), Vec::new(), size, vec![0u8; 32 * 1024]);
         while remaining > 0 {
             let want = (remaining as usize).min(buf.len());
             reader.read_exact(&mut buf[..want]).map_err(|e| error::read_failed(tar_path, &e))?;
@@ -431,186 +434,6 @@ fn parse_strict_manifest_obj(text: &str) -> Result<(serde_json::Map<String, serd
     Ok((map, start, end))
 }
 
-struct TarWriter<W: Write> { out: W, mtime: u64 }
-
-impl<W: Write> TarWriter<W> {
-    fn write_bytes(&mut self, name: &str, data: &[u8], out_path: &Path) -> Result<String> {
-        let header = build_ustar_header(name, data.len() as u64, self.mtime)?;
-        self.out.write_all(&header).map_err(|e| error::write_failed(out_path, &e))?;
-        self.out.write_all(data).map_err(|e| error::write_failed(out_path, &e))?;
-        self.write_padding(data.len() as u64, out_path)?;
-        Ok(hex_lower(&Sha256::digest(data)))
-    }
-    fn write_reader<R: Read>(&mut self, name: &str, mut reader: R, size: u64, src_path: &Path, out_path: &Path) -> Result<String> {
-        let header = build_ustar_header(name, size, self.mtime)?;
-        self.out.write_all(&header).map_err(|e| error::write_failed(out_path, &e))?;
-        let (mut hasher, mut written, mut buf) = (Sha256::new(), 0u64, [0u8; 32 * 1024]);
-        loop {
-            let n = reader.read(&mut buf).map_err(|e| error::read_failed(src_path, &e))?;
-            if n == 0 { break; }
-            written = written.saturating_add(n as u64);
-            if written > size {
-                return Err(error::corrupt(format!("source file \"{name}\" grew during tar export")));
-            }
-            hasher.update(&buf[..n]);
-            self.out.write_all(&buf[..n]).map_err(|e| error::write_failed(out_path, &e))?;
-        }
-        if written != size {
-            return Err(error::corrupt(format!("source file \"{name}\" shrank during tar export")));
-        }
-        self.write_padding(size, out_path)?;
-        Ok(hex_lower(&hasher.finalize()))
-    }
-    fn write_padding(&mut self, size: u64, out_path: &Path) -> Result<()> {
-        let pad = (TAR_BLOCK - ((size as usize) % TAR_BLOCK)) % TAR_BLOCK;
-        if pad > 0 {
-            self.out.write_all(&[0u8; TAR_BLOCK][..pad]).map_err(|e| error::write_failed(out_path, &e))?;
-        }
-        Ok(())
-    }
-    fn finish(mut self, out_path: &Path) -> Result<W> {
-        self.out.write_all(&[0u8; TAR_BLOCK * 2]).map_err(|e| error::write_failed(out_path, &e))?;
-        self.out.flush().map_err(|e| error::write_failed(out_path, &e))?;
-        Ok(self.out)
-    }
-}
-
-fn validate_member_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.starts_with('/') || name.contains(['\0', '\\'])
-        || name.split('/').any(|p| p.is_empty() || p == "." || p == "..")
-    {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("unsafe tar member path \"{name}\"")));
-    }
-    Ok(())
-}
-
-fn split_ustar_name(name: &str) -> Result<(&str, &str)> {
-    validate_member_name(name)?;
-    if name.len() <= MAX_USTAR_NAME { return Ok(("", name)); }
-    for (idx, b) in name.bytes().enumerate().rev() {
-        if b == b'/' {
-            let (prefix, tail) = (&name[..idx], &name[idx + 1..]);
-            if prefix.len() <= MAX_USTAR_PREFIX && tail.len() <= MAX_USTAR_NAME && !tail.is_empty() {
-                return Ok((prefix, tail));
-            }
-        }
-    }
-    Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, format!("tar member path \"{name}\" exceeds POSIX ustar name limit")))
-}
-
-fn build_ustar_header(name: &str, size: u64, mtime: u64) -> Result<[u8; TAR_BLOCK]> {
-    if size > MAX_USTAR_SIZE {
-        return Err(PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, format!("tar member \"{name}\" exceeds ustar size limit")));
-    }
-    let (prefix, short_name) = split_ustar_name(name)?;
-    let mut hdr = [0u8; TAR_BLOCK];
-    hdr[..short_name.len()].copy_from_slice(short_name.as_bytes());
-    write_octal(&mut hdr[100..108], 0o644);
-    write_octal(&mut hdr[108..116], 0);
-    write_octal(&mut hdr[116..124], 0);
-    write_octal(&mut hdr[124..136], size);
-    write_octal(&mut hdr[136..148], mtime);
-    hdr[148..156].fill(b' ');
-    hdr[156] = b'0';
-    hdr[257..263].copy_from_slice(b"ustar\0");
-    hdr[263..265].copy_from_slice(b"00");
-    hdr[265..273].copy_from_slice(b"postgres");
-    hdr[297..305].copy_from_slice(b"postgres");
-    write_octal(&mut hdr[329..337], 0);
-    write_octal(&mut hdr[337..345], 0);
-    if !prefix.is_empty() { hdr[345..345 + prefix.len()].copy_from_slice(prefix.as_bytes()); }
-    let chksum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
-    hdr[148..156].copy_from_slice(format!("{chksum:06o}\0 ").as_bytes());
-    Ok(hdr)
-}
-
-fn write_octal(field: &mut [u8], value: u64) {
-    let digits = field.len().saturating_sub(1);
-    let text = format!("{value:0digits$o}");
-    let bytes = text.as_bytes();
-    let copy_len = bytes.len().min(digits);
-    field[..copy_len].copy_from_slice(&bytes[bytes.len() - copy_len..]);
-    if let Some(last) = field.last_mut() { *last = 0; }
-}
-
-fn parse_ustar_header(hdr: &[u8; TAR_BLOCK]) -> Result<(String, u64)> {
-    let stored = parse_octal(&hdr[148..156], "checksum")?;
-    let calc: u64 = hdr.iter().enumerate()
-        .map(|(i, &b)| if (148..156).contains(&i) { u64::from(b' ') } else { u64::from(b) }).sum();
-    if stored != calc {
-        return Err(error::corrupt(format!("tar header checksum mismatch (expected {calc:06o}, got {stored:06o})")));
-    }
-    if &hdr[257..263] != b"ustar\0" && &hdr[257..263] != b"ustar " {
-        return Err(error::corrupt("invalid POSIX ustar magic in tar header"));
-    }
-    if !matches!(hdr[156], b'0' | 0) {
-        return Err(error::corrupt(format!("unsupported tar header typeflag 0x{:02x}", hdr[156])));
-    }
-    let short_name = parse_cstr(&hdr[..100], "name")?;
-    let prefix = parse_cstr(&hdr[345..500], "prefix")?;
-    let full_name = if prefix.is_empty() { short_name } else { format!("{prefix}/{short_name}") };
-    validate_member_name(&full_name)?;
-    Ok((full_name, parse_octal(&hdr[124..136], "size")?))
-}
-
-fn parse_cstr(field: &[u8], label: &str) -> Result<String> {
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    std::str::from_utf8(&field[..end]).map(str::to_string)
-        .map_err(|_| error::corrupt(format!("invalid UTF-8 in tar header {label}")))
-}
-
-fn parse_octal(field: &[u8], label: &str) -> Result<u64> {
-    let mut rest = field;
-    while let Some(&b' ') = rest.first() { rest = &rest[1..]; }
-    let digits_len = rest.iter().take_while(|&&b| (b'0'..=b'7').contains(&b)).count();
-    let (digits, tail) = rest.split_at(digits_len);
-    if tail.iter().any(|&b| b != 0 && b != b' ') {
-        return Err(error::corrupt(format!("invalid octal digit in {label}")));
-    }
-    if digits.is_empty() { return Ok(0); }
-    let s = std::str::from_utf8(digits).map_err(|_| error::corrupt(format!("invalid octal in {label}")))?;
-    u64::from_str_radix(s, 8).map_err(|_| error::corrupt(format!("invalid octal \"{s}\" in {label}")))
-}
-
-fn read_header_or_eof<R: Read>(reader: &mut R, buf: &mut [u8; TAR_BLOCK], path: &Path) -> Result<bool> {
-    let got = read_exact_or_eof(reader, buf, path)?;
-    if got == 0 { return Ok(false); }
-    if got != TAR_BLOCK { return Err(error::corrupt("truncated tar header block")); }
-    Ok(true)
-}
-
-fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8], path: &Path) -> Result<usize> {
-    let mut total = 0usize;
-    while total < buf.len() {
-        let n = reader.read(&mut buf[total..]).map_err(|e| error::read_failed(path, &e))?;
-        if n == 0 { break; }
-        total += n;
-    }
-    Ok(total)
-}
-
-fn format_lsn(lsn: u64) -> String { format!("{:X}/{:X}", lsn >> 32, lsn & 0xFFFF_FFFF) }
-
-fn format_wal_filename(timeline: u32, lsn: u64) -> String {
-    let seg_no = lsn / WAL_SEGMENT_BYTES;
-    format!("{timeline:08X}{:08X}{:08X}", (seg_no >> 8) as u32, (seg_no & 0xFF) as u32)
-}
-
-fn format_pg_timestamp(unix_secs: u64, tz: &str) -> String {
-    let (days, rem) = ((unix_secs / 86_400) as i64, unix_secs % 86_400);
-    let (hour, min, sec) = (rem / 3_600, (rem % 3_600) / 60, rem % 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = (yoe as i64) + era * 400 + i64::from(m <= 2);
-    format!("{year:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02} {tz}")
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 fn current_unix_secs() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -618,169 +441,6 @@ fn current_unix_secs() -> u64 {
 #[cfg(target_arch = "wasm32")]
 fn current_unix_secs() -> u64 { 0 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn write_sample_pga(dir: &Path) -> std::path::PathBuf {
-        let pga = dir.join("sample.pga");
-        let bytes: Vec<u8> = (0..12_345u32).map(|i| i.wrapping_mul(31).wrapping_add(7) as u8).collect();
-        std::fs::write(&pga, bytes).unwrap();
-        pga
-    }
-
-    fn locate_member_data(tar: &[u8], target: &str) -> (usize, usize) {
-        let mut off = 0usize;
-        while off + TAR_BLOCK <= tar.len() {
-            let hdr: [u8; TAR_BLOCK] = tar[off..off + TAR_BLOCK].try_into().unwrap();
-            if hdr.iter().all(|&b| b == 0) { break; }
-            let (name, size) = parse_ustar_header(&hdr).unwrap();
-            let (data_start, data_len) = (off + TAR_BLOCK, size as usize);
-            if name == target { return (data_start, data_len); }
-            off = data_start + data_len.div_ceil(TAR_BLOCK) * TAR_BLOCK;
-        }
-        panic!("member {target} not found in tar");
-    }
-
-    #[test]
-    fn export_and_verify_pg_backup_tar_roundtrip() {
-        let dir = tempfile::tempdir().unwrap();
-        let (pga, tar_path) = (write_sample_pga(dir.path()), dir.path().join("backup.tar"));
-        let manifest = export_pg_backup_tar(&pga, &tar_path, 0x0000_0001_0200_0028, 3).unwrap();
-        assert_eq!((manifest.version, manifest.files.len(), manifest.manifest_checksum.len()), (2, 3, 64));
-        assert_eq!((manifest.wal_ranges[0].timeline, manifest.wal_ranges[0].start_lsn.as_str()), (3, "1/2000028"));
-
-        let tar_bytes = std::fs::read(&tar_path).unwrap();
-        assert_eq!(tar_bytes.len() % TAR_BLOCK, 0);
-        assert!(tar_bytes[tar_bytes.len() - TAR_BLOCK * 2..].iter().all(|&b| b == 0));
-
-        let (lbl_off, lbl_len) = locate_member_data(&tar_bytes, MEMBER_BACKUP_LABEL);
-        let label = std::str::from_utf8(&tar_bytes[lbl_off..lbl_off + lbl_len]).unwrap();
-        assert!(label.contains("START WAL LOCATION: 1/2000028") && label.contains("CHECKPOINT LOCATION: 1/2000028"));
-        assert!(label.contains("START TIME:") && label.contains("LABEL:"));
-
-        let report = verify_pg_backup_tar(&tar_path).unwrap();
-        assert_eq!(report.manifest_version, 2);
-        assert!(report.manifest_checksum_ok && report.members_verified == 3);
-        assert_eq!((report.pg_version.as_str(), report.lsn.as_str(), report.timeline), ("18", "1/2000028", 3));
-        assert_eq!(report.files, vec!["pgarbor_data.pga", "PG_VERSION", "backup_label"]);
-    }
-
-    #[test]
-    fn verify_detects_tampered_member_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let (pga, tar_path) = (write_sample_pga(dir.path()), dir.path().join("backup.tar"));
-        export_pg_backup_tar(&pga, &tar_path, 0x0100_0000, 1).unwrap();
-        let mut bytes = std::fs::read(&tar_path).unwrap();
-        let (data_off, _) = locate_member_data(&bytes, MEMBER_DATA);
-        bytes[data_off + 17] ^= 0xFF;
-        std::fs::write(&tar_path, &bytes).unwrap();
-        assert!(verify_pg_backup_tar(&tar_path).unwrap_err().message.contains("SHA-256 mismatch"));
-    }
-
-    #[test]
-    fn verify_detects_tampered_manifest_body_and_checksum() {
-        let dir = tempfile::tempdir().unwrap();
-        let (pga, tar_path) = (write_sample_pga(dir.path()), dir.path().join("backup.tar"));
-        export_pg_backup_tar(&pga, &tar_path, 0x0100_0000, 1).unwrap();
-        let orig = std::fs::read(&tar_path).unwrap();
-        let (man_off, man_len) = locate_member_data(&orig, MEMBER_BACKUP_MANIFEST);
-
-        // Tamper manifest body field.
-        let mut body_tampered = orig.clone();
-        let needle = b"\"0/1000000\"";
-        let pos = body_tampered[man_off..man_off + man_len].windows(needle.len()).position(|w| w == needle).unwrap();
-        body_tampered[man_off + pos + 3] = b'2';
-        std::fs::write(&tar_path, &body_tampered).unwrap();
-        assert!(verify_pg_backup_tar(&tar_path).unwrap_err().message.contains("Manifest-Checksum mismatch"));
-
-        // Tamper Manifest-Checksum hex directly.
-        let mut csum_tampered = orig;
-        let last_hex = csum_tampered[man_off..man_off + man_len].windows(4).rposition(|w| w == b"\" }\n").unwrap() - 1;
-        let ch = csum_tampered[man_off + last_hex];
-        csum_tampered[man_off + last_hex] = if ch == b'0' { b'1' } else { b'0' };
-        std::fs::write(&tar_path, &csum_tampered).unwrap();
-        assert!(verify_pg_backup_tar(&tar_path).unwrap_err().message.contains("Manifest-Checksum mismatch"));
-    }
-
-    #[test]
-    fn long_and_unsafe_tar_filenames_are_checked() {
-        assert!(build_ustar_header("../escape.pga", 0, 0).is_err());
-        assert!(build_ustar_header("/abs/path.pga", 0, 0).is_err());
-        assert!(build_ustar_header(&"a".repeat(260), 0, 0).is_err());
-        let splittable = format!("{}/file.bin", "dir".repeat(40));
-        let (parsed, size) = parse_ustar_header(&build_ustar_header(&splittable, 12, 0).unwrap()).unwrap();
-        assert_eq!((parsed, size), (splittable, 12));
-    }
-
-    #[test]
-    fn timestamp_and_lsn_formatting() {
-        assert_eq!(format_pg_timestamp(0, "GMT"), "1970-01-01 00:00:00 GMT");
-        assert_eq!(format_pg_timestamp(1_709_164_800, "UTC"), "2024-02-29 00:00:00 UTC");
-        assert_eq!(format_lsn(0x0000_0000_0100_0000), "0/1000000");
-        assert_eq!(format_wal_filename(1, 0x0100_0000), "000000010000000000000001");
-    }
-
-    #[test]
-    fn strict_manifest_and_tar_validation() {
-        let f = BridgeManifestFile {
-            path: "a".into(), size: 1, last_modified: "1970-01-01 00:00:00 GMT".into(),
-            checksum_algorithm: CHECKSUM_ALGO_SHA256.into(), checksum: "0".repeat(64),
-        };
-        let (good, csum) = encode_backup_manifest_v2(std::slice::from_ref(&f), &[]).unwrap();
-        assert!(verify_and_parse_manifest(&good).is_ok());
-
-        // Reject duplicate manifest.files paths.
-        let (dup_files, _) = encode_backup_manifest_v2(&[f.clone(), f], &[]).unwrap();
-        assert!(verify_and_parse_manifest(&dup_files).unwrap_err().message.contains("duplicate manifest file"));
-
-        // Reject trailing key/token after Manifest-Checksum.
-        let trailing = String::from_utf8(good.clone()).unwrap()
-            .replace(&format!("\"Manifest-Checksum\": \"{csum}\" }}\n"), &format!("\"Manifest-Checksum\": \"{csum}\", \"Extra\": 1 }}\n"));
-        assert!(verify_and_parse_manifest(trailing.as_bytes()).unwrap_err().message.contains("unexpected tokens"));
-
-        // Reject duplicate JSON key.
-        let dup_key = String::from_utf8(good).unwrap()
-            .replace("\"WAL-Ranges\":", "\"WAL-Ranges\": [], \"WAL-Ranges\":");
-        assert!(verify_and_parse_manifest(dup_key.as_bytes()).unwrap_err().message.contains("duplicate JSON key"));
-
-        // Reject bad octal digits and non-regular typeflag.
-        assert!(parse_octal(b"00008\0", "size").is_err());
-        assert!(parse_octal(b"0012a\0", "size").is_err());
-        assert!(parse_octal(b"0012\0x", "size").is_err());
-        assert_eq!(parse_octal(b"0012\0 ", "size").unwrap(), 0o12);
-        let mut hdr = build_ustar_header("ok.pga", 0, 0).unwrap();
-        hdr[156] = b'2'; // symlink
-        let sum: u64 = hdr.iter().enumerate().map(|(i, &b)| if (148..156).contains(&i) { u64::from(b' ') } else { u64::from(b) }).sum();
-        hdr[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
-        assert!(parse_ustar_header(&hdr).unwrap_err().message.contains("typeflag"));
-
-        // Source read error is attributed to src_path, not out_path.
-        struct FailRead;
-        impl Read for FailRead { fn read(&mut self, _: &mut [u8]) -> io::Result<usize> { Err(io::Error::other("boom")) } }
-        let mut tw = TarWriter { out: Vec::new(), mtime: 0 };
-        let err = tw.write_reader("m", FailRead, 4, Path::new("/src.pga"), Path::new("/out.tar")).unwrap_err();
-        assert!(err.message.contains("/src.pga") && !err.message.contains("/out.tar"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn export_creates_0600_tar_and_cleans_temp() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let (pga, tar_path) = (write_sample_pga(dir.path()), dir.path().join("secure.tar"));
-        export_pg_backup_tar(&pga, &tar_path, 0, 1).unwrap();
-        let mode = fs::metadata(&tar_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode & 0o077, 0, "exported tar must be owner-only, got {mode:o}");
-    }
-}
+#[path = "pg_bridge_tests.rs"]
+mod tests;
