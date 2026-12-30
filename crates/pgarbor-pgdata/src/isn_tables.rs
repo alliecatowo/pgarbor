@@ -1,6 +1,6 @@
 //! Hyphenation range tables for `isn`, generated from PostgreSQL 18.7 `contrib/isn/*.h`.
 
-#![allow(non_upper_case_globals)]
+#![allow(non_upper_case_globals, reason = "Generated table names match PostgreSQL 18.7 contrib/isn/*.h C identifiers")]
 
 pub const EAN13_index: [(usize, usize); 10] = [
     (0, 6), (6, 1), (7, 1), (8, 5), (13, 20), (33, 15), (48, 19), (67, 23), (90, 17), (107, 12),

@@ -54,9 +54,7 @@ impl PartialEq for BoundExpr {
             return false;
         }
         match (&self.kind, &other.kind) {
-            // PG `equal()` compares constants by their image: a NaN, alone or inside a point or an
-            // array, equals itself.
-            #[allow(clippy::eq_op)]
+            #[allow(clippy::eq_op, reason = "PG equal() compares constants by image so NaN (alone or nested) equals itself via a != a")]
             (ExprKind::Const(a), ExprKind::Const(b)) if a != a => format!("{a:?}") == format!("{b:?}"),
             (a, b) => a == b,
         }
@@ -576,7 +574,7 @@ impl BoundExpr {
         }
     }
     /// `NOT arg`.
-    #[allow(clippy::should_implement_trait)] // public API called as `BoundExpr::not(expr)` across crates
+    #[allow(clippy::should_implement_trait, reason = "public API called as `BoundExpr::not(expr)` across crates")]
     pub fn not(arg: BoundExpr) -> BoundExpr {
         BoundExpr {
             kind: ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::Not, args: vec![arg] })),

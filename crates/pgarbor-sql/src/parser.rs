@@ -82,7 +82,7 @@ use crate::view_trailer_opts::{self, ViewTrailer};
 
 /// A parsed statement: a `sqlparser` AST or one of the hand-parsed extras.
 // CONTRACT
-#[allow(clippy::large_enum_variant)] // CONTRACT enum; boxing ExtraStatement would break downstream crates
+#[allow(clippy::large_enum_variant, reason = "Public CONTRACT enum Parsed; boxing ExtraStatement would break downstream crates.")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Parsed {
     Ast(Box<Statement>),

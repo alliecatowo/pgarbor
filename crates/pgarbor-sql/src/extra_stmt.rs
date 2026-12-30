@@ -673,7 +673,7 @@ pub struct RoutineStmt {
 }
 
 /// gram.y `opt_routine_body`.
-#[allow(clippy::large_enum_variant)] // public AST enum; boxing RoutineStmt would break downstream callers
+#[allow(clippy::large_enum_variant, reason = "Public AST enum RoutineBody; boxing RoutineStmt would break downstream callers.")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum RoutineBody {
     /// `RETURN expr`.

@@ -416,8 +416,8 @@ impl PlanNode {
 }
 
 /// Node variants (module docs for the row layout of each).
-// CONTRACT: public enum layout is shared across workspace crates; boxing variants is a cross-crate breaking change.
-#[allow(clippy::large_enum_variant)]
+// CONTRACT
+#[allow(clippy::large_enum_variant, reason = "Public CONTRACT enum NodeKind shared across workspace crates; boxing variants is a cross-crate breaking change.")]
 #[derive(Clone, Debug, PartialEq)]
 pub enum NodeKind {
     /// One row of constant-ish expressions, no input (`SELECT 1`, `INSERT ... VALUES` single row

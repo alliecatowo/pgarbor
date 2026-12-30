@@ -1,4 +1,4 @@
-#![allow(dead_code)]
+#![allow(dead_code, reason = "Shared CLI integration test helpers; each test binary uses a subset of this module")]
 pub mod pty;
 use std::{io::Write, path::{Path, PathBuf}, process::{Command, Output, Stdio}};
 use serde_json::Value;

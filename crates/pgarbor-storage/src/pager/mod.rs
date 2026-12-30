@@ -1,7 +1,7 @@
 //! Page access: the [`PageSource`]/[`PageSink`] traits the B+tree is written against, the shared
 //! [`PageCache`], and the file-backed [`Pager`].
 pub mod cache;
-#[allow(clippy::module_inception)]
+#[allow(clippy::module_inception, reason = "pager::pager houses the file-backed Pager alongside sibling cache and source submodules")]
 pub mod pager;
 pub mod source;
 

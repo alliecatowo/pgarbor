@@ -7,7 +7,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 // Keyword tables
 // ---------------------------------------------------------------------------------------------
 
-#[allow(non_camel_case_types)]
+#[allow(non_camel_case_types, reason = "Dch variants mirror PostgreSQL date/time format keyword casing and underscores (e.g. A_D/ad and PM/pm)")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Dch {
     A_D,
@@ -226,7 +226,7 @@ pub(super) static DCH_KEYWORDS: &[DchKw] = &[
     kw("y", Dch::Y, true, MG),
 ];
 
-#[allow(non_camel_case_types)]
+#[allow(non_camel_case_types, reason = "NumId variants preserve PostgreSQL number format keyword casing (RN/TH vs rn/th)")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum NumId {
     Comma,
