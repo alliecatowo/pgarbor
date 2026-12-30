@@ -568,7 +568,15 @@ pub(super) fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Re
             None => rows,
         });
     }
-    Ok(found.unwrap_or_default())
+    let mut bitmap = found.unwrap_or_default();
+    if idx.method == IndexMethod::Gin
+        && let Some(limit) = ex.cx.se.guc.get("gin_fuzzy_search_limit").and_then(|v| v.parse::<i64>().ok())
+        && limit > 0
+        && let Ok(cap) = usize::try_from(limit)
+    {
+        bitmap.truncate_rows(cap);
+    }
+    Ok(bitmap)
 }
 
 /// `test` with each value replaced by its hash ([`hashed_by`]).

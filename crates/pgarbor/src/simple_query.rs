@@ -222,10 +222,15 @@ impl Session {
 
         // The whole string is lexed under the settings in force when it arrives.
         let mut lexed = Vec::new();
+        let stmt_log = self.stmt_log_config();
+        let parse_t0 = (stmt_log.log_parser_stats && text.is_ok()).then(pgarbor_common::time::Instant::now);
         let parsed = match &text {
             Ok(sql) => parse_simple_client(sql, self.lexing(), &mut lexed),
             Err(error) => Err(error.clone()),
         };
+        if let Some(t0) = parse_t0 {
+            stmt_log.log_phase_stats(&self.db, "PARSER STATISTICS", t0.elapsed().as_secs_f64() * 1000.0);
+        }
         self.filter_client_notices(&mut lexed);
         if parsed.as_ref().map_or(true, Vec::is_empty) {
             // Lexer warnings precede a syntax error, or the empty query's response.

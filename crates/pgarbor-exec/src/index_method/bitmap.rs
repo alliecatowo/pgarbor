@@ -36,6 +36,32 @@ impl Bitmap {
         self.spans.is_empty()
     }
 
+    /// Retain at most the first `max_rows` rowids across spans, preserving `recheck` flags and
+    /// sorted, disjoint invariants.
+    pub fn truncate_rows(&mut self, max_rows: usize) {
+        if max_rows == 0 {
+            self.spans.clear();
+            return;
+        }
+        let mut remaining = u64::try_from(max_rows).unwrap_or(u64::MAX);
+        let mut keep = 0usize;
+        for span in &mut self.spans {
+            if remaining == 0 {
+                break;
+            }
+            let diff = span.hi.saturating_sub(span.lo);
+            if diff < remaining {
+                remaining -= diff + 1;
+                keep += 1;
+            } else {
+                span.hi = span.lo + (remaining - 1);
+                keep += 1;
+                break;
+            }
+        }
+        self.spans.truncate(keep);
+    }
+
     /// Append a span that starts at or after the start of the last one. Overlap with the last span is
     /// trimmed, adjacent spans of the same kind are joined.
     pub fn push(&mut self, mut s: Span) {
@@ -144,5 +170,46 @@ mod tests {
             assert!(m.spans().windows(2).all(|w| w[0].hi < w[1].lo));
         }
         assert!(Bitmap::default().union(&Bitmap::default()).is_empty());
+    }
+
+    #[test]
+    fn truncate_rows_handles_boundaries_recheck_and_u64_max() {
+        let base = bm(&[s(1, 3, false), s(10, 12, true), s(20, 25, false)]);
+
+        let mut zero = base.clone();
+        zero.truncate_rows(0);
+        assert!(zero.is_empty());
+
+        let mut empty = Bitmap::default();
+        empty.truncate_rows(5);
+        assert!(empty.is_empty());
+
+        let mut exact = base.clone();
+        exact.truncate_rows(3);
+        assert_eq!(exact.spans(), &[s(1, 3, false)]);
+
+        let mut partial = base.clone();
+        partial.truncate_rows(5);
+        assert_eq!(partial.spans(), &[s(1, 3, false), s(10, 11, true)]);
+        assert!(partial.spans().windows(2).all(|w| w[0].hi < w[1].lo));
+
+        let mut all = base.clone();
+        all.truncate_rows(12);
+        assert_eq!(all, base);
+        let mut over = base.clone();
+        over.truncate_rows(100);
+        assert_eq!(over, base);
+
+        let mut full = bm(&[s(0, u64::MAX, true)]);
+        full.truncate_rows(1);
+        assert_eq!(full.spans(), &[s(0, 0, true)]);
+
+        let mut wide = bm(&[s(0, u64::MAX, true)]);
+        wide.truncate_rows(usize::MAX);
+        assert_eq!(wide.spans(), &[s(0, u64::MAX - 1, true)]);
+
+        let mut top = bm(&[s(u64::MAX, u64::MAX, false)]);
+        top.truncate_rows(1);
+        assert_eq!(top.spans(), &[s(u64::MAX, u64::MAX, false)]);
     }
 }

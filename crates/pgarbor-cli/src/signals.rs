@@ -50,7 +50,7 @@ extern "C" fn on_front_signal(sig: i32) {
 #[cfg(unix)]
 fn install_handler(sig: i32, handler: extern "C" fn(i32)) -> std::io::Result<usize> {
     // SAFETY: `signal` is the C library function; only private async-signal-safe atomic-only handlers are passed.
-    let prev = unsafe { signal(sig, handler as usize) };
+    let prev = unsafe { signal(sig, handler as *const () as usize) };
     if prev == usize::MAX {
         return Err(std::io::Error::last_os_error());
     }

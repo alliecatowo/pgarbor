@@ -179,6 +179,14 @@ pub(crate) struct StmtLogConfig {
     pub(crate) transaction_sample_rate: f64,
     pub(crate) parameter_max_length: i64,
     pub(crate) error_verbosity: LogErrorVerbosity,
+    pub(crate) debug_print_parse: bool,
+    pub(crate) debug_print_rewritten: bool,
+    pub(crate) debug_print_plan: bool,
+    pub(crate) debug_pretty_print: bool,
+    pub(crate) log_parser_stats: bool,
+    pub(crate) log_planner_stats: bool,
+    pub(crate) log_executor_stats: bool,
+    pub(crate) log_statement_stats: bool,
 }
 
 impl Default for StmtLogConfig {
@@ -192,6 +200,14 @@ impl Default for StmtLogConfig {
             transaction_sample_rate: 0.0,
             parameter_max_length: -1,
             error_verbosity: LogErrorVerbosity::Default,
+            debug_print_parse: false,
+            debug_print_rewritten: false,
+            debug_print_plan: false,
+            debug_pretty_print: true,
+            log_parser_stats: false,
+            log_planner_stats: false,
+            log_executor_stats: false,
+            log_statement_stats: false,
         }
     }
 }
@@ -218,6 +234,14 @@ impl StmtLogConfig {
             .show("log_error_verbosity")
             .map(|v| LogErrorVerbosity::parse(&v))
             .unwrap_or_default();
+        let debug_print_parse = g.show("debug_print_parse").is_ok_and(|v| v == "on");
+        let debug_print_rewritten = g.show("debug_print_rewritten").is_ok_and(|v| v == "on");
+        let debug_print_plan = g.show("debug_print_plan").is_ok_and(|v| v == "on");
+        let debug_pretty_print = g.show("debug_pretty_print").map_or(true, |v| v == "on");
+        let log_parser_stats = g.show("log_parser_stats").is_ok_and(|v| v == "on");
+        let log_planner_stats = g.show("log_planner_stats").is_ok_and(|v| v == "on");
+        let log_executor_stats = g.show("log_executor_stats").is_ok_and(|v| v == "on");
+        let log_statement_stats = g.show("log_statement_stats").is_ok_and(|v| v == "on");
         Self {
             statement,
             min_duration_ms,
@@ -227,7 +251,26 @@ impl StmtLogConfig {
             transaction_sample_rate,
             parameter_max_length,
             error_verbosity,
+            debug_print_parse,
+            debug_print_rewritten,
+            debug_print_plan,
+            debug_pretty_print,
+            log_parser_stats,
+            log_planner_stats,
+            log_executor_stats,
+            log_statement_stats,
         }
+    }
+
+    #[inline]
+    pub(crate) fn any_debug_or_stats(self) -> bool {
+        self.debug_print_parse
+            || self.debug_print_rewritten
+            || self.debug_print_plan
+            || self.log_parser_stats
+            || self.log_planner_stats
+            || self.log_executor_stats
+            || self.log_statement_stats
     }
 
     #[inline]
@@ -237,6 +280,26 @@ impl StmtLogConfig {
             || self.duration
             || (self.min_duration_sample_ms >= 0 && self.statement_sample_rate > 0.0)
             || self.transaction_sample_rate > 0.0
+            || self.any_debug_or_stats()
+    }
+
+    /// Emit a PG-style debug tree (`LOG:  {label}:\nDETAIL:  ...`) to the server log.
+    pub(crate) fn log_debug_tree(self, db: &Database, label: &str, tree: &impl std::fmt::Debug) {
+        let raw = if self.debug_pretty_print {
+            format!("{tree:#?}")
+        } else {
+            format!("{tree:?}")
+        };
+        let formatted = sanitize_debug_tree(&raw);
+        db.server_log(&format!("LOG:  {label}:\nDETAIL:  {formatted}"));
+    }
+
+    /// Emit a PG-style phase timing block to the server log.
+    pub(crate) fn log_phase_stats(self, db: &Database, title: &str, elapsed_ms: f64) {
+        let secs = elapsed_ms / 1000.0;
+        db.server_log(&format!(
+            "LOG:  {title}\nDETAIL:  ! system usage stats:\n!       {secs:.6} s elapsed"
+        ));
     }
 
     #[inline]
@@ -324,6 +387,15 @@ impl StmtLogConfig {
             db.server_log(&format!("LOG:  duration: {:.3} ms", event.elapsed_ms));
         }
     }
+}
+
+fn sanitize_debug_tree(raw: &str) -> String {
+    if !raw.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return raw.to_owned();
+    }
+    raw.chars()
+        .filter(|&c| !c.is_control() || c == '\n' || c == '\t')
+        .collect()
 }
 
 fn should_log_raw(level: LogStatement, raw: &RawStatement, sql: &str) -> bool {

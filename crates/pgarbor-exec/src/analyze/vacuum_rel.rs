@@ -140,6 +140,14 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         );
         warning(cx, SqlState(*b"01000"), message);
     }
+    let eff_workers = effective_parallel_workers(cx, v, rel);
+    let adjusted;
+    let v = if i64::try_from(eff_workers).ok() == Some(v.parallel_workers) {
+        v
+    } else {
+        adjusted = BoundVacuum { parallel_workers: i64::try_from(eff_workers).unwrap_or(i64::MAX), ..v.clone() };
+        &adjusted
+    };
     if let Some(database) = &v.verbose {
         // PG vacuum.c / analyze.c: INFO with the qualified name, before the work of the table.
         let schema = snap.namespace(rel.namespace).map(|n| n.name.clone()).unwrap_or_default();
@@ -551,6 +559,31 @@ fn collect(
     Ok(Collected { stats, toast, dead_rows, space: change })
 }
 
+/// Effective parallel worker count for `VACUUM`, capped by `max_parallel_maintenance_workers`
+/// (PG `vacuum_rel` / `parallel_vacuum_init`). Temporary tables always run single-threaded.
+fn effective_parallel_workers(
+    cx: &ExecContext,
+    v: &BoundVacuum,
+    rel: &pgarbor_catalog::model::Relation,
+) -> usize {
+    clamp_parallel_workers(cx.se.guc, v.parallel_workers, rel.persistence)
+}
+
+fn clamp_parallel_workers(
+    guc: &dyn crate::context::GucAccess,
+    requested: i64,
+    persistence: pgarbor_catalog::model::Persistence,
+) -> usize {
+    if persistence == pgarbor_catalog::model::Persistence::Temp || requested <= 0 {
+        return 0;
+    }
+    let max_maint = guc
+        .get("max_parallel_maintenance_workers")
+        .and_then(|s| s.parse::<i64>().ok())
+        .map_or(2, |n| usize::try_from(n).unwrap_or(0));
+    usize::try_from(requested).unwrap_or(usize::MAX).min(max_maint)
+}
+
 /// `brinvacuumcleanup`: summarizing the ranges of BRIN indexes that need it.
 fn summarize_brin(cx: &mut ExecContext, table: Oid) -> Result<()> {
     let brin_index = |i: &&pgarbor_catalog::model::Index| i.method == IndexMethod::Brin && i.valid;
@@ -564,4 +597,53 @@ fn summarize_brin(cx: &mut ExecContext, table: Oid) -> Result<()> {
         brin::summarize(&mut ex, &td, idx, brin::Ranges::Stale)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{GucAccess, NoGuc};
+    use pgarbor_catalog::session::SettingRow;
+    use pgarbor_catalog::model::Persistence;
+
+    struct MaintGuc(Option<&'static str>);
+
+    impl GucAccess for MaintGuc {
+        fn get(&self, name: &str) -> Option<String> {
+            if name.eq_ignore_ascii_case("max_parallel_maintenance_workers") {
+                self.0.map(str::to_string)
+            } else {
+                None
+            }
+        }
+        fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String> {
+            NoGuc.set(name, value, is_local)
+        }
+        fn check_setting(&self, name: &str, value: &str) -> Result<()> {
+            NoGuc.check_setting(name, value)
+        }
+        fn check_reset(&self, name: &str) -> Result<()> {
+            NoGuc.check_reset(name)
+        }
+        fn check_parameter_name(&self, name: &str) -> Result<()> {
+            NoGuc.check_parameter_name(name)
+        }
+        fn settings(&self) -> Result<Vec<SettingRow>> {
+            NoGuc.settings()
+        }
+    }
+
+    #[test]
+    fn parallel_workers_respect_guc_and_temp_tables() {
+        assert_eq!(clamp_parallel_workers(&MaintGuc(Some("0")), 4, Persistence::Permanent), 0);
+        assert_eq!(clamp_parallel_workers(&MaintGuc(Some("2")), 4, Persistence::Permanent), 2);
+        assert_eq!(clamp_parallel_workers(&MaintGuc(Some("4")), 4, Persistence::Permanent), 4);
+        assert_eq!(clamp_parallel_workers(&MaintGuc(Some("4")), 2, Persistence::Permanent), 2);
+        assert_eq!(clamp_parallel_workers(&MaintGuc(None), 4, Persistence::Permanent), 2);
+        assert_eq!(clamp_parallel_workers(&MaintGuc(Some("4")), 0, Persistence::Permanent), 0);
+        assert_eq!(clamp_parallel_workers(&MaintGuc(Some("4")), 4, Persistence::Temp), 0);
+        assert_eq!(clamp_parallel_workers(&MaintGuc(Some("-1")), 4, Persistence::Permanent), 0);
+        assert_eq!(clamp_parallel_workers(&MaintGuc(Some("2")), -3, Persistence::Permanent), 0);
+        assert_eq!(clamp_parallel_workers(&MaintGuc(Some("2")), 3, Persistence::Unlogged), 2);
+    }
 }

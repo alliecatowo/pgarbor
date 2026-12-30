@@ -87,9 +87,44 @@ impl Session {
         identified: bool,
         notices: &mut Vec<PgError>,
     ) -> Result<StatementResult> {
+        let cfg = self.stmt_log_config();
+        let stmt_stats_t0 = cfg.log_statement_stats.then(Instant::now);
+        let result = self.run_attempt_body(raw, params, identified, notices, cfg);
+        if let Some(t0) = stmt_stats_t0 {
+            cfg.log_phase_stats(
+                &self.db,
+                "QUERY STATISTICS",
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        result
+    }
+
+    fn run_attempt_body(
+        &mut self,
+        raw: &RawStatement,
+        params: &ParamValues,
+        identified: bool,
+        notices: &mut Vec<PgError>,
+        cfg: crate::stmt_log::StmtLogConfig,
+    ) -> Result<StatementResult> {
+        if cfg.debug_print_parse {
+            cfg.log_debug_tree(&self.db, "parse tree", &raw.parsed);
+        }
         // Step 2 (failed block) and steps 3-4 (snapshot, catalog refresh, bind).
-        let bound = self.bind_attempt(raw, params)?;
-        let BindOutput { mut statement, param_types, notices: bind_notices, views, .. } = bound;
+        let bind_t0 = cfg.log_parser_stats.then(Instant::now);
+        let bound = self.bind_attempt(raw, params);
+        if let Some(t0) = bind_t0 {
+            cfg.log_phase_stats(
+                &self.db,
+                "PARSE ANALYSIS STATISTICS",
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
+        let BindOutput { mut statement, param_types, notices: bind_notices, views, .. } = bound?;
+        if cfg.debug_print_rewritten {
+            cfg.log_debug_tree(&self.db, "rewritten parse tree", &statement);
+        }
         notices.extend(bind_notices);
         // What the analysis of a plannable statement shares with equal ones replaces the hash of its text.
         if identified
@@ -155,9 +190,20 @@ impl Session {
         // A generic plan (EXPLAIN EXECUTE under force_generic_plan) shows `$n`, not the supplied values.
         let plan_values: &[Datum] = if generic_explain.is_some() { &[] } else { &values };
         let pgss = crate::pg_stat_statements::global();
-        let plan_t0 = (pgss.is_enabled() || self.guc.auto_explain_config().is_some()).then(Instant::now);
+        let plan_t0 = (pgss.is_enabled()
+            || self.guc.auto_explain_config().is_some()
+            || cfg.log_planner_stats)
+            .then(Instant::now);
         let plan = self.plan_statement(&statement, &types, plan_values)?;
         let plan_ms = plan_t0.map(|t0| t0.elapsed().as_secs_f64() * 1000.0);
+        if cfg.log_planner_stats
+            && let Some(ms) = plan_ms {
+                cfg.log_phase_stats(&self.db, "PLANNER STATISTICS", ms);
+            }
+        if cfg.debug_print_plan
+            && let Some(p) = plan.as_ref() {
+                cfg.log_debug_tree(&self.db, "plan", p);
+            }
         if let (Some(ms), Some(_)) = (plan_ms, plan.as_ref())
             && pgss.is_enabled() {
                 let text = raw.source.text();
@@ -209,6 +255,7 @@ impl Session {
             );
         let mut auto_actuals: Option<Vec<pgarbor_plan::explain_fmt::NodeActual>> = None;
         let auto_t0 = auto_cfg.map(|_| Instant::now());
+        let exec_stats_t0 = cfg.log_executor_stats.then(Instant::now);
         let executed = self.with_exec(command, &env, values, types.clone(), |cx| {
             cx.stmt.for_cursor = for_cursor;
             cx.stmt.rule_rows = rule_rows.take();
@@ -247,6 +294,13 @@ impl Session {
             result
         });
         let auto_elapsed_ms = auto_t0.map(|t0| t0.elapsed().as_secs_f64() * 1000.0);
+        if let Some(t0) = exec_stats_t0 {
+            cfg.log_phase_stats(
+                &self.db,
+                "EXECUTOR STATISTICS",
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+        }
         // Put the COPY channel back on success and on error alike.
         self.copy_channel = channel;
         self.rows_left |= outlet.as_ref().is_some_and(|o| o.borrow().sent);

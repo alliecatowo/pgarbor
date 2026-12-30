@@ -59,6 +59,42 @@ pub(super) fn check_temp_buffers(inner: &GucInner, idx: usize, value: &str) -> R
         .with_detail("\"temp_buffers\" cannot be changed after any temporary tables have been accessed in the session."))
 }
 
+/// `check_log_stats` / `check_individual_log_stats` (`tcop/postgres.c:3573-3597`):
+/// `log_statement_stats` is mutually exclusive with `log_parser_stats`,
+/// `log_planner_stats`, and `log_executor_stats`.
+pub(super) fn check_log_stats(inner: &GucInner, idx: usize, value: &str) -> Result<()> {
+    if value != "on" {
+        return Ok(());
+    }
+    let name = inner.slots[idx].def.name;
+    let is_on = |other: &str| {
+        lookup_opt(other)
+            .and_then(|i| inner.slots.get(i))
+            .is_some_and(|s| s.value == "on")
+    };
+    if name == "log_statement_stats"
+        && (is_on("log_parser_stats") || is_on("log_planner_stats") || is_on("log_executor_stats"))
+    {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("invalid value for parameter \"log_statement_stats\": \"{value}\""),
+        )
+        .with_detail(
+            "Cannot enable \"log_statement_stats\" when \"log_parser_stats\", \"log_planner_stats\", or \"log_executor_stats\" is true.",
+        ));
+    }
+    if matches!(name, "log_parser_stats" | "log_planner_stats" | "log_executor_stats")
+        && is_on("log_statement_stats")
+    {
+        return Err(PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("invalid value for parameter \"{name}\": \"{value}\""),
+        )
+        .with_detail("Cannot enable parameter when \"log_statement_stats\" is true."));
+    }
+    Ok(())
+}
+
 const AUTO_EXPLAIN_FORMATS: &[&str] = &["text", "xml", "json", "yaml"];
 const AUTO_EXPLAIN_LEVELS: &[&str] = &[
     "debug5", "debug4", "debug3", "debug2", "debug1", "info", "notice", "warning", "log",

@@ -434,6 +434,7 @@ impl GucTable {
         let text = guc_value::join_set_values(def, values)?;
         let value = validate_value(inner, idx, &text)?;
         check_temp_buffers(inner, idx, &value)?;
+        check_log_stats(inner, idx, &value)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
         Ok(value)
     }
@@ -456,6 +457,7 @@ impl GucTable {
         check_settable(inner, def, false)?;
         let value = validate_value(inner, idx, text)?;
         check_temp_buffers(inner, idx, &value)?;
+        check_log_stats(inner, idx, &value)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
         Ok(if def.name == "seed" { inner.slots[idx].value.clone() } else { value })
     }
