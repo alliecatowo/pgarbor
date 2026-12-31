@@ -650,7 +650,7 @@ Open [project health](http://127.0.0.1:3002/d/pgarbor-cloud) as **admin** with t
 
 ### Send metrics to Datadog
 
-Run a dedicated OpenTelemetry Collector on a machine you control. Once per minute it reads your hosted metrics and forwards up to 24 gauges to the [Datadog US1 OTLP intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). It runs independently of Grafana. Check your Datadog plan for custom metrics charges before enabling it.
+Run a dedicated OpenTelemetry Collector on a machine you control. Once per minute it reads your hosted metrics and forwards up to 25 gauges to the [Datadog US1 OTLP intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). It runs independently of Grafana. Check your Datadog plan for custom metrics charges before enabling it.
 
 The [relay configuration](https://github.com/alliecatowo/pgarbor/blob/main/console/ops/hosted/datadog.yaml) allows project health, backup and token timing, storage, and account usage. It strips metric labels and sets the service name to `pgarbor-cloud`. Pick a unique, opaque alias for each project. Avoid customer names and personal data. SQL, row values, branch names and repository names stay out of this feed.
 
