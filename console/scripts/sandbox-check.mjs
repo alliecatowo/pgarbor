@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
+import { paymentFixture } from "./sandbox-payment-fixture.mjs";
 import Stripe from "stripe";
 import { compareBinding } from "./sandbox-reconcile.mjs";
 import { spawnSync } from "node:child_process";
@@ -181,6 +182,16 @@ export async function exerciseBilling(request, origin, other, config, admin) {
       cli,
       `#!/bin/sh
 [ -z "$PGARBOR_TENANTS$STRIPE_API_KEY" ] || exit 3
+for i in 0 1; do
+  if [ "$*" = "invoice_payments list --invoice in_example$i --limit 2 --expand data.payment.payment_intent.latest_charge --color off --stripe-version 2026-12-16.endive" ]; then
+    cat "$HOME/payment$i"
+    exit $?
+  fi
+  if [ "$*" = "refunds list --charge ch_example$i --limit 1 --color off --stripe-version 2026-12-16.endive" ]; then
+    echo '{"object":"list","has_more":false,"data":[]}'
+    exit 0
+  fi
+done
 if [ "$*" = "invoices list --customer cus_pgarborTest --subscription sub_pgarborTest --limit 100 --color off --stripe-version 2026-12-16.endive" ]; then
   cat "$HOME/history"
   exit $?
@@ -197,11 +208,13 @@ cat "$HOME/reply"
         process.execPath,
         [
           "scripts/sandbox-reconcile.mjs",
-          ...(invoices === "cycles"
-            ? ["reconcile-cycles"]
-            : invoices
-              ? ["reconcile-invoices"]
-              : []),
+          ...(invoices === "payments"
+            ? ["reconcile-payments"]
+            : invoices === "cycles"
+              ? ["reconcile-cycles"]
+              : invoices
+                ? ["reconcile-invoices"]
+                : []),
         ],
         {
           env: {
@@ -308,7 +321,7 @@ cat "$HOME/reply"
         ],
       },
     }));
-    const checkCycle = (data, code) => {
+    const checkCycle = (data, code, mode = "cycles") => {
       writeFileSync(
         join(dir, "history"),
         JSON.stringify({ object: "list", has_more: false, data }),
@@ -329,10 +342,23 @@ cat "$HOME/reply"
           latest_invoice: cycles[0],
         }),
         code,
-        "cycles",
+        mode,
       );
     };
     assert.equal(checkCycle(cycles, 0).totalCents, 58000);
+    for (const i of [0, 1])
+      writeFileSync(
+        join(dir, "payment" + i),
+        JSON.stringify(
+          paymentFixture("in_example" + i, binding.customer, 29000),
+        ),
+      );
+    assert.equal(checkCycle(cycles, 0, "payments").checkedCharges, 2);
+    const reversed = paymentFixture("in_example0", binding.customer, 29000);
+    reversed.data[0].payment.payment_intent.latest_charge.amount_refunded = 100;
+    writeFileSync(join(dir, "payment0"), JSON.stringify(reversed));
+    assert.equal(checkCycle(cycles, 1, "payments").result, "refunded_charge");
+    console.log("Scoped sandbox charge and refund lookups passed");
     assert.equal(
       checkCycle(
         [
