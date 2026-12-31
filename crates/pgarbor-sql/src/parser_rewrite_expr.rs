@@ -212,7 +212,10 @@ pub(super) fn is_alias_prone_type(name: &str) -> bool {
 /// Parse one chunk (tokens end with EOF) with sqlparser; the whole chunk must be one statement. A chunk that
 /// fails as written is retried with its typed literals rewritten ([`typed_literal_as_cast`]); the retry is used
 /// only when it parses, otherwise the original error is returned.
-pub(super) fn parse_ast_chunk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<(Statement, Vec<crate::table_layout::AlterOpEntry>)> {
+pub(super) fn parse_ast_chunk(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+) -> Result<(Statement, Vec<crate::table_layout::AlterOpEntry>, Vec<crate::table_layout::SyntaxMarkerEntry>)> {
     let err = match parse_ast_tokens_with_alter(toks, src) {
         Ok(parsed) => return Ok(parsed),
         Err(err) => err,
@@ -440,10 +443,13 @@ pub(super) fn rewrite_expr_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Re
 
 /// The sqlparser parse of one chunk (see [`parse_ast_chunk`]).
 pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
-    parse_ast_tokens_with_alter(toks, src).map(|(stmt, _)| stmt)
+    parse_ast_tokens_with_alter(toks, src).map(|(stmt, _, _)| stmt)
 }
 
-pub(super) fn parse_ast_tokens_with_alter(toks: &[TokenWithSpan], src: &SourceMap) -> Result<(Statement, Vec<crate::table_layout::AlterOpEntry>)> {
+pub(super) fn parse_ast_tokens_with_alter(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+) -> Result<(Statement, Vec<crate::table_layout::AlterOpEntry>, Vec<crate::table_layout::SyntaxMarkerEntry>)> {
     if let Some(at) = ctas_as_after_element_list(toks) {
         // The element form is read first, so its own errors come before the `AS` that cannot follow it.
         let mut head = toks[..at].to_vec();
@@ -462,13 +468,14 @@ pub(super) fn parse_ast_tokens_with_alter(toks: &[TokenWithSpan], src: &SourceMa
         }
         None => (toks.to_vec(), None),
     };
+    let mut syntax_markers = Vec::new();
     let toks = reset_time_zone(&toks);
     let toks = signed_connection_limit(&toks);
-    let toks = mark_subscript_targets(&toks, src)?;
-    let toks = mark_conflict_expressions(&toks, src)?;
-    let toks = mark_conflict_target_positions(&toks);
-    let toks = mark_conflict_without_target(&toks);
-    let toks = mark_conflict_where(&toks, src)?;
+    let toks = mark_subscript_targets(&toks, src, &mut syntax_markers)?;
+    let toks = mark_conflict_expressions(&toks, src, &mut syntax_markers)?;
+    let toks = mark_conflict_target_positions(&toks, &mut syntax_markers);
+    let toks = mark_conflict_without_target(&toks, &mut syntax_markers);
+    let toks = mark_conflict_where(&toks, src, &mut syntax_markers)?;
     let toks = end_select_list_before_on_conflict(toks);
     // Run before `rewrite_expr_tokens` so `mark_variadic_args` does not rewrite `VARIADIC` inside
     // a GRANT/REVOKE function signature.
@@ -587,7 +594,7 @@ pub(super) fn parse_ast_tokens_with_alter(toks: &[TokenWithSpan], src: &SourceMa
     }
     restore_virtual_generated(&mut stmt, &virtual_flags)?;
     restore_column_unique_nulls(&mut stmt, &unique_nulls)?;
-    Ok((stmt, alter_ops))
+    Ok((stmt, alter_ops, syntax_markers))
 }
 
 /// Whether `toks` parse as one statement with nothing after it (the statement path's own rule).

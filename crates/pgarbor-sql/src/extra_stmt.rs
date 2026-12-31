@@ -287,6 +287,7 @@ pub enum CopySourceAst {
         statement: Box<sqlparser::ast::Statement>,
         overriding: Option<crate::ir::stmt::Overriding>,
         cte_overriding: crate::parser::CteOverriding,
+        table_layout: Option<Box<crate::table_layout::TableLayout>>,
     },
 }
 
@@ -667,6 +668,8 @@ pub struct RoutineStmt {
     pub overriding: Option<Overriding>,
     /// The clause of the `INSERT`s that are CTE bodies.
     pub(crate) cte_overriding: crate::parser::CteOverriding,
+    /// Side-table layout and exact-`Span` syntax markers for this statement.
+    pub table_layout: Option<crate::table_layout::TableLayout>,
     /// Source text, and where it starts in the submitted string (bytes).
     pub text: String,
     pub byte_start: usize,

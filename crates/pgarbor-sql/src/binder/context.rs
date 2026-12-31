@@ -366,6 +366,10 @@ impl<'a> Binder<'a> {
     pub fn pos_span(&self, span: Span) -> Option<u32> {
         self.src.pos_of_span(span)
     }
+    /// Look up the typed syntax rewrite marker attached to the placeholder token at `span`.
+    pub(crate) fn syntax_marker(&self, span: Span) -> Option<&crate::table_layout::SyntaxMarker> {
+        self.table_layout.as_ref()?.syntax_marker(span)
+    }
     /// Record a NOTICE.
     pub fn notice(&mut self, n: PgError) {
         self.notices.push(n);

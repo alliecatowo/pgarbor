@@ -120,3 +120,116 @@ fn alter_op_markers_do_not_collide_with_user_sql_or_leak() {
     // Second statement must not inherit any markers from the first.
     assert!(stmts[1].table_layout.as_ref().is_none_or(|l| l.alter_ops.is_empty()));
 }
+
+#[test]
+fn syntax_markers_do_not_collide_with_user_sql_or_leak() {
+    use sqlparser::ast::{ConflictTarget, Expr, GroupByExpr, OnInsert, SetExpr, Statement, TableFactor};
+
+    let stmts = crate::parser::parse(
+        "SELECT * FROM t TABLESAMPLE SYSTEM(10) REPEATABLE(5) \
+         GROUP BY DISTINCT a ORDER BY a FETCH FIRST (1 + 1) ROWS WITH TIES; \
+         SELECT \"pgarbor_group_distinct\" FROM t WITH (\"pgarbor_tablesample\".sys(1), \"pgarbor_repeatable\"(2)) \
+         GROUP BY \"pgarbor_group_distinct\" ORDER BY 1 LIMIT \"pgarbor_fetch_with_ties\"(1); \
+         INSERT INTO t (k, b[1:2]) VALUES (1, '{}') ON CONFLICT (lower(a)) WHERE ok DO UPDATE SET b[1] = 2; \
+         INSERT INTO t (\"pgarbor_insert_target\") VALUES (1) \
+         ON CONFLICT (\"pgarbor_conflict_target\", \"pgarbor_conflict_expr\", \"pgarbor_conflict_where\", \"pgarbor_conflict_no_target\") \
+         DO UPDATE SET c.\"pgarbor_subscript_target\" = \"pgarbor_subscript_assign\"(c, 2); \
+         INSERT INTO t VALUES (1) ON CONFLICT DO UPDATE SET a = 1; \
+         COPY (SELECT * FROM t TABLESAMPLE BERNOULLI(25)) TO STDOUT;",
+    )
+    .expect("parses");
+    assert_eq!(stmts.len(), 6);
+
+    // Stmt 0: real TABLESAMPLE, REPEATABLE, GROUP BY DISTINCT, FETCH WITH TIES.
+    let l0 = stmts[0].table_layout.as_ref().expect("stmt 0 layout");
+    let crate::parser::Parsed::Ast(s0) = &stmts[0].parsed else { panic!("expected AST") };
+    let Statement::Query(q0) = s0.as_ref() else { panic!("expected Query") };
+    let SetExpr::Select(sel0) = q0.body.as_ref() else { panic!("expected Select") };
+    let TableFactor::Table { with_hints, .. } = &sel0.from[0].relation else { panic!("expected Table") };
+    let Expr::Function(ts_fn) = &with_hints[0] else { panic!("expected tablesample fn") };
+    let Expr::Function(rp_fn) = &with_hints[1] else { panic!("expected repeatable fn") };
+    assert_eq!(l0.syntax_marker(ts_fn.name.0[0].as_ident().expect("id").span), Some(&SyntaxMarker::Tablesample));
+    assert_eq!(l0.syntax_marker(rp_fn.name.0[0].as_ident().expect("id").span), Some(&SyntaxMarker::Repeatable));
+    let GroupByExpr::Expressions(g0, _) = &sel0.group_by else { panic!("expected group by") };
+    let Expr::Identifier(gd0) = &g0[0] else { panic!("expected gd ident") };
+    assert_eq!(l0.syntax_marker(gd0.span), Some(&SyntaxMarker::GroupDistinct));
+    let Some(sqlparser::ast::LimitClause::LimitOffset { limit: Some(Expr::Function(ft0)), .. }) = &q0.limit_clause else {
+        panic!("expected fetch with ties fn")
+    };
+    assert_eq!(l0.syntax_marker(ft0.name.0[0].as_ident().expect("id").span), Some(&SyntaxMarker::FetchWithTies));
+
+    // Stmt 1: user SQL spelling the exact same placeholder names must NOT match any marker.
+    assert!(stmts[1].table_layout.as_ref().is_none_or(|l| l.syntax_markers.is_empty()));
+
+    // Stmt 2: real InsertTarget, ConflictTarget, ConflictExpr, ConflictWhere, SubscriptTarget, SubscriptAssign.
+    let l2 = stmts[2].table_layout.as_ref().expect("stmt 2 layout");
+    let crate::parser::Parsed::Ast(s2) = &stmts[2].parsed else { panic!("expected AST") };
+    let Statement::Insert(ins2) = s2.as_ref() else { panic!("expected Insert") };
+    let ins_col = ins2.columns[1].0[0].as_ident().expect("id");
+    assert_eq!(l2.syntax_marker(ins_col.span), Some(&SyntaxMarker::InsertTarget("b[1:2]".to_string())));
+    let Some(OnInsert::OnConflict(oc2)) = &ins2.on else { panic!("expected OnConflict") };
+    let Some(ConflictTarget::Columns(cols2)) = &oc2.conflict_target else { panic!("expected Columns") };
+    assert_eq!(l2.syntax_marker(cols2[0].span), Some(&SyntaxMarker::ConflictTarget));
+    assert_eq!(
+        l2.syntax_marker(cols2[1].span),
+        Some(&SyntaxMarker::ConflictExpr { expr: "lower(a)".to_string(), opclass: String::new(), order: "" })
+    );
+    assert_eq!(l2.syntax_marker(cols2[2].span), Some(&SyntaxMarker::ConflictWhere("ok".to_string())));
+    let sqlparser::ast::OnConflictAction::DoUpdate(du2) = &oc2.action else { panic!("expected DoUpdate") };
+    let sqlparser::ast::AssignmentTarget::ColumnName(t2) = &du2.assignments[0].target else { panic!("expected col") };
+    assert_eq!(l2.syntax_marker(t2.0.last().and_then(|p| p.as_ident()).expect("id").span), Some(&SyntaxMarker::SubscriptTarget));
+    let Expr::Function(sa2) = &du2.assignments[0].value else { panic!("expected subscript assign call") };
+    assert_eq!(l2.syntax_marker(sa2.name.0[0].as_ident().expect("id").span), Some(&SyntaxMarker::SubscriptAssign));
+
+    // Stmt 3: user SQL spelling conflict/subscript placeholder names only produces the real ConflictTarget for `(`.
+    let l3 = stmts[3].table_layout.as_ref().expect("stmt 3 layout");
+    let crate::parser::Parsed::Ast(s3) = &stmts[3].parsed else { panic!("expected AST") };
+    let Statement::Insert(ins3) = s3.as_ref() else { panic!("expected Insert") };
+    assert_eq!(l3.syntax_marker(ins3.columns[0].0[0].as_ident().expect("id").span), None);
+    let Some(OnInsert::OnConflict(oc3)) = &ins3.on else { panic!("expected OnConflict") };
+    let Some(ConflictTarget::Columns(cols3)) = &oc3.conflict_target else { panic!("expected Columns") };
+    assert_eq!(l3.syntax_marker(cols3[0].span), Some(&SyntaxMarker::ConflictTarget));
+    for user_col in &cols3[1..] {
+        assert_eq!(l3.syntax_marker(user_col.span), None, "user column {} collided", user_col.value);
+    }
+    let sqlparser::ast::OnConflictAction::DoUpdate(du3) = &oc3.action else { panic!("expected DoUpdate") };
+    let sqlparser::ast::AssignmentTarget::ColumnName(t3) = &du3.assignments[0].target else { panic!("expected col") };
+    assert_eq!(l3.syntax_marker(t3.0.last().and_then(|p| p.as_ident()).expect("id").span), None);
+    let Expr::Function(sa3) = &du3.assignments[0].value else { panic!("expected user fn") };
+    assert_eq!(l3.syntax_marker(sa3.name.0[0].as_ident().expect("id").span), None);
+
+    // Stmt 4: bare ON CONFLICT DO UPDATE gets ConflictNoTarget keyed by ON keyword span.
+    let l4 = stmts[4].table_layout.as_ref().expect("stmt 4 layout");
+    let crate::parser::Parsed::Ast(s4) = &stmts[4].parsed else { panic!("expected AST") };
+    let Statement::Insert(ins4) = s4.as_ref() else { panic!("expected Insert") };
+    let Some(OnInsert::OnConflict(oc4)) = &ins4.on else { panic!("expected OnConflict") };
+    let Some(ConflictTarget::Columns(cols4)) = &oc4.conflict_target else { panic!("expected Columns") };
+    assert_eq!(l4.syntax_marker(cols4[0].span), Some(&SyntaxMarker::ConflictNoTarget));
+
+    // Stmt 5: COPY (query) TO retains its inner query's syntax markers.
+    let crate::parser::Parsed::Extra(crate::extra_stmt::ExtraStatement::Copy(copy)) = &stmts[5].parsed else {
+        panic!("expected Copy")
+    };
+    let crate::extra_stmt::CopySourceAst::Query { table_layout, .. } = &copy.source else {
+        panic!("expected Copy query")
+    };
+    let l5 = table_layout.as_ref().expect("copy query layout");
+    assert_eq!(l5.syntax_markers.len(), 1);
+    assert_eq!(l5.syntax_markers[0].marker, SyntaxMarker::Tablesample);
+}
+
+#[test]
+fn syntax_markers_are_isolated_across_create_schema_elements() {
+    let stmts = crate::parser::parse(
+        "CREATE SCHEMA s \
+         CREATE VIEW v1 AS SELECT * FROM t TABLESAMPLE SYSTEM(10) \
+         CREATE VIEW v2 AS SELECT * FROM t WITH (\"pgarbor_tablesample\".sys(10));",
+    )
+    .expect("parses");
+    assert_eq!(stmts.len(), 1);
+    assert_eq!(stmts[0].schema_elements.len(), 2);
+    let e0 = stmts[0].schema_elements[0].table_layout.as_ref().expect("v1 layout");
+    assert_eq!(e0.syntax_markers.len(), 1);
+    assert_eq!(e0.syntax_markers[0].marker, SyntaxMarker::Tablesample);
+    assert!(stmts[0].schema_elements[1].table_layout.as_ref().is_none_or(|l| l.syntax_markers.is_empty()));
+}

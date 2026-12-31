@@ -52,16 +52,17 @@ impl SetCol {
     }
 }
 
-pub(in crate::binder) fn is_subscript_target(name: &ObjectName) -> bool {
+pub(in crate::binder) fn is_subscript_target(b: &Binder, name: &ObjectName) -> bool {
     matches!(
         name.0.last(),
-        Some(ObjectNamePart::Identifier(id)) if id.value == crate::parser::SUBSCRIPT_TARGET_MARKER
+        Some(ObjectNamePart::Identifier(id))
+            if b.syntax_marker(id.span) == Some(&crate::table_layout::SyntaxMarker::SubscriptTarget)
     )
 }
 
 /// A marked subscripted target, or `SET col.field = ..` on a column of the target.
 pub(in crate::binder) fn is_indirected_target(b: &mut Binder, name: &ObjectName, target: &TargetTable) -> bool {
-    is_subscript_target(name)
+    is_subscript_target(b, name)
         || (name.0.len() > 1
             && name.0.first().and_then(ObjectNamePart::as_ident).is_some_and(|first| {
                 let col = b.ident(first);

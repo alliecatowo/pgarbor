@@ -20,7 +20,8 @@ use crate::ir::{
     BoundExpr, CoercionForm, ExprKind, FieldAssignExpr, SubscriptAssignExpr, SubscriptExpr, SubscriptItem,
     TargetColumn, TargetStep, TargetTable, WrittenTarget,
 };
-use crate::parser::{parse_expr_text, INSERT_TARGET_MARKER};
+use crate::parser::parse_expr_text;
+use crate::table_layout::SyntaxMarker;
 
 /// One indirection step of an INSERT column target. `ty` is the type the step reads or writes: the
 /// field's type, the element type, or the array type itself for a slice.
@@ -98,7 +99,7 @@ enum Piece {
 /// carries its source text (`name`, then `.field` and `[subs]` accesses).
 pub(super) fn bind_entry(b: &mut Binder, target: &TargetTable, obj: &ObjectName) -> Result<InsertCol> {
     let pos = b.pos(obj);
-    match written_entry(obj)? {
+    match written_entry(b, obj)? {
         Some((root, chain)) => bind_path(b, target, root, chain.into_iter(), pos, false),
         None => match obj.0.as_slice() {
             [ObjectNamePart::Identifier(id)] => bind_path(b, target, id.clone(), std::iter::empty(), pos, false),
@@ -107,11 +108,11 @@ pub(super) fn bind_entry(b: &mut Binder, target: &TargetTable, obj: &ObjectName)
     }
 }
 
-/// The column and indirection path of a target that the parser handed over as its text
-/// ([`INSERT_TARGET_MARKER`]); `None` for an ordinary name.
-pub(super) fn written_entry(obj: &ObjectName) -> Result<Option<(Ident, Vec<AccessExpr>)>> {
+/// The column and indirection path of a target that the parser handed over via a typed
+/// [`SyntaxMarker::InsertTarget`] entry; `None` for an ordinary name.
+pub(super) fn written_entry(b: &Binder, obj: &ObjectName) -> Result<Option<(Ident, Vec<AccessExpr>)>> {
     let [ObjectNamePart::Identifier(id)] = obj.0.as_slice() else { return Ok(None) };
-    let Some(text) = id.value.strip_prefix(INSERT_TARGET_MARKER) else { return Ok(None) };
+    let Some(SyntaxMarker::InsertTarget(text)) = b.syntax_marker(id.span) else { return Ok(None) };
     let fields = |ids: std::vec::IntoIter<Ident>| ids.map(|id| AccessExpr::Dot(Expr::Identifier(id)));
     let split = |ids: Vec<Ident>| -> Result<(Ident, Vec<AccessExpr>)> {
         let mut it = ids.into_iter();

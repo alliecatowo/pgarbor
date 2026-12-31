@@ -203,6 +203,10 @@ pub enum AlterOpMarker {
     SetTablespace(String),
 }
 
+#[path = "table_layout_markers.rs"]
+mod markers;
+pub use markers::*;
+
 /// A typed `ALTER TABLE` subcommand payload paired with its synthetic placeholder token span.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlterOpEntry {
@@ -225,6 +229,8 @@ pub struct TableLayout {
     pub domain_qualifiers: Vec<DomainQualifier>,
     /// Typed payloads for `ALTER TABLE` subcommands that `sqlparser` cannot represent directly.
     pub alter_ops: Vec<AlterOpEntry>,
+    /// Typed payloads for query/DML rewrite placeholders keyed by exact token `Span`.
+    pub syntax_markers: Vec<SyntaxMarkerEntry>,
 }
 
 impl TableLayout {
@@ -241,6 +247,11 @@ impl TableLayout {
     /// Look up the typed `ALTER TABLE` marker attached to the placeholder token at `span`.
     pub fn alter_op(&self, span: sqlparser::tokenizer::Span) -> Option<&AlterOpMarker> {
         self.alter_ops.iter().find(|e| e.span == span).map(|e| &e.marker)
+    }
+
+    /// Look up the typed syntax rewrite marker attached to the placeholder token at `span`.
+    pub fn syntax_marker(&self, span: sqlparser::tokenizer::Span) -> Option<&SyntaxMarker> {
+        self.syntax_markers.iter().find(|e| e.span == span).map(|e| &e.marker)
     }
 }
 

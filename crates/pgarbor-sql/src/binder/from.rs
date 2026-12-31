@@ -161,7 +161,7 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             if sample.is_some() {
                 return Err(diag::syntax_error_near("TABLESAMPLE", pos));
             }
-            let clause = tablesample_hints(with_hints);
+            let clause = tablesample_hints(b, with_hints);
             if !with_hints.is_empty() && clause.is_none() {
                 return Err(diag::syntax_error_near("WITH", pos));
             }

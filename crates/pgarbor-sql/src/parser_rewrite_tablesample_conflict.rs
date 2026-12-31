@@ -1,6 +1,7 @@
 //! EXTERNAL SECURITY, ROWS FROM, TABLESAMPLE, and ON CONFLICT markers/detection.
 
 use super::*;
+use crate::table_layout::{REPEATABLE_PLACEHOLDER, SyntaxMarker, SyntaxMarkerEntry, TABLESAMPLE_PLACEHOLDER};
 
 /// `EXTERNAL SECURITY DEFINER|INVOKER` (gram.y `opt_external`, SQL-standard noise word in function
 /// attributes) means `SECURITY DEFINER|INVOKER`; sqlparser only knows the latter, so `EXTERNAL` is dropped
@@ -203,16 +204,16 @@ pub(super) fn at_local(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     out
 }
 
-/// Marker qualifiers for the table hints that carry a `TABLESAMPLE` clause to the binder. They contain a
-/// NUL, so user SQL cannot spell them.
-pub const TABLESAMPLE_MARKER: &str = "\0pgarbor tablesample";
-pub const REPEATABLE_MARKER: &str = "\0pgarbor repeatable";
-
 /// sqlparser knows only fixed method names, one argument and a literal seed, so `relation [alias]
 /// TABLESAMPLE method(args) [REPEATABLE (seed)]` becomes the table hint
-/// `WITH ("<TABLESAMPLE_MARKER>".method(args) [, "<REPEATABLE_MARKER>"(seed)])`, which sits in the same
-/// place. A clause after a subquery or function call is PostgreSQL's syntax error.
-pub(super) fn mark_tablesample(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+/// `WITH ("pgarbor_tablesample".method(args) [, "pgarbor_repeatable"(seed)])`, backed by exact-`Span`
+/// [`SyntaxMarker`] entries in `syntax_markers`. A clause after a subquery or function call is
+/// PostgreSQL's syntax error.
+pub(super) fn mark_tablesample(
+    toks: Vec<TokenWithSpan>,
+    src: &SourceMap,
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
@@ -237,7 +238,8 @@ pub(super) fn mark_tablesample(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Res
         let punct = |t: Token| TokenWithSpan::new(t, span);
         out.push(TokenWithSpan::new(Token::make_keyword("WITH"), span));
         out.push(punct(Token::LParen));
-        out.push(marker_word(TABLESAMPLE_MARKER, span));
+        syntax_markers.push(SyntaxMarkerEntry { span, marker: SyntaxMarker::Tablesample });
+        out.push(marker_word(TABLESAMPLE_PLACEHOLDER, span));
         out.push(punct(Token::Period));
         out.extend(toks[i + 1..=close].iter().cloned());
         i = close + 1;
@@ -246,8 +248,10 @@ pub(super) fn mark_tablesample(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Res
             let o = next_significant(&toks, kw + 1).filter(|&p| matches!(toks[p].token, Token::LParen))?;
             Some((kw, o, closing_paren(&toks, o)?))
         }) {
+            let kw_span = toks[kw].span;
             out.push(punct(Token::Comma));
-            out.push(marker_word(REPEATABLE_MARKER, toks[kw].span));
+            syntax_markers.push(SyntaxMarkerEntry { span: kw_span, marker: SyntaxMarker::Repeatable });
+            out.push(marker_word(REPEATABLE_PLACEHOLDER, kw_span));
             out.extend(toks[arg_open..=arg_close].iter().cloned());
             i = arg_close + 1;
         }
@@ -381,25 +385,6 @@ pub(super) fn next_significant(toks: &[TokenWithSpan], from: usize) -> Option<us
     (from..toks.len()).find(|&j| !matches!(toks[j].token, Token::Whitespace(_)))
 }
 
-/// Name of the marker identifier that stands for the indirection (subscript or field) of a column in an
-/// UPDATE `SET` target (`SET a[2] = ..`, `SET c.f = ..`) or an INSERT column list (`INSERT INTO t
-/// (b[1:3], c.x)`). sqlparser 0.63 parses neither form there, so [`mark_subscript_targets`] rewrites
-/// them: in a `SET` target the indirection becomes `.<marker>` (a qualified name the binder rejects
-/// with 0A000 SQL-14), and in an INSERT column list the whole entry becomes one quoted identifier that
-/// `update_delete`/`insert` reject with 0A000. Like the other markers it holds a NUL, which PostgreSQL
-/// identifiers cannot contain.
-pub const SUBSCRIPT_TARGET_MARKER: &str = "\0pgarbor subscript target";
-
-/// Prefix of the identifier that stands for one indirected INSERT column-list entry (`INSERT INTO t
-/// (b[1:3], c.x)`). The identifier is this prefix followed by the entry's source text, which
-/// `binder::insert` parses with [`parse_expr_text`] into the column name and its subscripts and fields.
-/// It extends [`SUBSCRIPT_TARGET_MARKER`], so a check for that prefix finds both forms.
-pub const INSERT_TARGET_MARKER: &str = "\0pgarbor subscript target\0insert: ";
-
-/// Function name that carries a subscripted SET assignment. `SET p[1] = v` is rewritten to
-/// `p."<marker>" = "<this>"(p[1], v)` so that the subscripts and the value keep their source positions.
-pub const SUBSCRIPT_ASSIGN_MARKER: &str = "\0pgarbor subscript assign";
-
 /// One indirected target found by [`scan_target_list`]: (name token index, first suffix token index,
 /// last suffix token index, INSERT column list (the whole entry is replaced)).
 pub(super) type IndirectedTarget = (usize, usize, usize, bool);
@@ -516,21 +501,6 @@ pub(super) fn follows_select_list(toks: &[TokenWithSpan]) -> bool {
     false
 }
 
-/// Name of the marker identifier that stands for one expression element of an `INSERT .. ON CONFLICT
-/// (elem, ..)` inference list (PG `index_elem` with an expression, `gram.y`). sqlparser 0.63's
-/// `ConflictTarget::Columns` takes identifiers only, so [`mark_conflict_expressions`] replaces such an
-/// element with one quoted identifier: this prefix followed by the element's source text, which
-/// `binder::on_conflict` parses and binds. Like the other markers it holds a NUL.
-pub const CONFLICT_EXPR_MARKER: &str = "\0pgarbor conflict expr\0";
-
-/// Marker identifier standing for the missing inference specification of `ON CONFLICT DO UPDATE`
-/// (PG `transformOnConflictArbiter`). Its span is the `ON` keyword, so the binder can position the
-/// 42601 error there. Like the other markers it holds a NUL.
-pub const CONFLICT_NO_TARGET_MARKER: &str = "\0pgarbor conflict no-target\0";
-
-/// Insert a [`CONFLICT_NO_TARGET_MARKER`] inference list into every `ON CONFLICT DO UPDATE` of an INSERT
-/// that has none, so that `ON CONFLICT (marker) DO UPDATE` parses and the binder can report the error at
-/// the `ON` keyword. `ON CONFLICT DO NOTHING` and other statements are unchanged.
 /// A column-level `PRIMARY KEY` or `UNIQUE` followed by `ENFORCED` or `NOT ENFORCED`: PG's
 /// `transformConstraintAttrs` allows enforceability only after a CHECK or FOREIGN KEY, so the attribute is
 /// misplaced (42601, at the attribute). A table constraint `UNIQUE (cols) NOT ENFORCED` is left alone.

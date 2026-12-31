@@ -128,7 +128,9 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQue
     b.env.check_view_access(rel.oid, &rel.name)?;
     b.expanding_views.push(rel.oid);
     let check_as = (!super::ddl_view::is_security_invoker(rel)).then_some(rel.owner);
+    let outer_layout = std::mem::replace(&mut b.table_layout, raw.table_layout.clone());
     let bound = b.with_check_as(check_as, |b| b.in_stored_text(|b| select::bind_subselect(b, &query, &names)));
+    b.table_layout = outer_layout;
     b.expanding_views.pop();
     // A bare `LIMIT ALL` is not in the parse tree: the binder looks for it in the running statement's
     // text, which here is not the view's.

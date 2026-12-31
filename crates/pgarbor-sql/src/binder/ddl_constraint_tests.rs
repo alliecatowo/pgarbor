@@ -1,4 +1,7 @@
+use super::fk_check::{fk_action, fk_match};
 use super::*;
+use pgarbor_catalog::model::{FkAction, FkMatch};
+use sqlparser::ast::{ConstraintReferenceMatchKind, ReferentialAction};
 use sqlparser::ast::{ConstraintCharacteristics, DeferrableInitial};
 
 fn ch(deferrable: Option<bool>, initially: Option<DeferrableInitial>, enforced: Option<bool>) -> ConstraintCharacteristics {

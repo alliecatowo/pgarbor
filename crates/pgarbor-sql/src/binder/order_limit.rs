@@ -38,7 +38,7 @@ pub fn bind_limit_clause(
                     offset = bind_count_expr(b, &off.value, ctx, "OFFSET")?;
                 }
                 if let Some(e) = limit_expr {
-                    let tied = fetch_ties_count(e);
+                    let tied = fetch_ties_count(b, e);
                     if tied.is_some_and(is_null_literal) {
                         return Err(with_ties_null_error());
                     }
@@ -68,10 +68,10 @@ pub fn bind_limit_clause(
 }
 
 /// The count inside the parser's marker for `FETCH FIRST (..) ROWS WITH TIES`.
-fn fetch_ties_count(e: &Expr) -> Option<&Expr> {
+fn fetch_ties_count<'a>(b: &Binder, e: &'a Expr) -> Option<&'a Expr> {
     let Expr::Function(call) = e else { return None };
     let marked = matches!(call.name.0.as_slice(),
-        [ObjectNamePart::Identifier(name)] if name.value == crate::parser::FETCH_TIES_MARKER);
+        [ObjectNamePart::Identifier(name)] if b.syntax_marker(name.span) == Some(&crate::table_layout::SyntaxMarker::FetchWithTies));
     let FunctionArguments::List(list) = &call.args else { return None };
     match list.args.as_slice() {
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(count))] if marked => Some(count),

@@ -49,7 +49,7 @@
 //! grouped (single group) and ungrouped columns in HAVING/targets are errors. For grouping sets, an
 //! expression grouped in only some sets is still "grouped" for this check.
 //! Windows on grouped queries: window PARTITION/ORDER BY expressions follow the same rule.
-use crate::parser::GROUP_DISTINCT_MARKER;
+use crate::table_layout::SyntaxMarker;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::TypeId;
@@ -97,7 +97,7 @@ pub fn bind_group_by(b: &mut Binder, group_by: &GroupByExpr, target_list: &mut V
         }
     };
     let (distinct, items) = match items.split_first() {
-        Some((Expr::Identifier(first), rest)) if first.value == GROUP_DISTINCT_MARKER => (true, rest),
+        Some((Expr::Identifier(first), rest)) if b.syntax_marker(first.span) == Some(&SyntaxMarker::GroupDistinct) => (true, rest),
         _ => (false, items.as_slice()),
     };
 

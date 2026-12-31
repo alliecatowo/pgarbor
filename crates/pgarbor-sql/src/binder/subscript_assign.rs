@@ -1,6 +1,7 @@
 //! `UPDATE .. SET col[i] = value` and `SET col.field = value` (PG `transformAssignmentIndirection`).
-//! For a subscripted target the parser hands the target and value over as one marker call (see
-//! [`crate::parser::SUBSCRIPT_ASSIGN_MARKER`]); a field-only target is an ordinary qualified name.
+//! For a subscripted target the parser hands the target and value over as one exact-`Span` marker
+//! call ([`crate::table_layout::SyntaxMarker::SubscriptAssign`]); a field-only target is an ordinary
+//! qualified name.
 //! The path is bound as for an INSERT column entry, and several assignments to one column nest, so
 //! each reads the old row and keeps the others' results.
 use pgarbor_common::{PgError, Result};
@@ -20,8 +21,16 @@ use crate::diag;
 use crate::ir::{Assignment, BoundExpr, CoercionForm, ExprKind, FieldSelect, RowExpr, TargetTable};
 
 /// The `(target, value)` arguments of the marker call.
-fn parts(call: &Expr) -> Option<(&Expr, &[AccessExpr], &Expr)> {
+fn parts<'a>(b: &Binder, call: &'a Expr) -> Option<(&'a Expr, &'a [AccessExpr], &'a Expr)> {
     let Expr::Function(f) = call else { return None };
+    let marked = matches!(
+        f.name.0.as_slice(),
+        [ObjectNamePart::Identifier(id)]
+            if b.syntax_marker(id.span) == Some(&crate::table_layout::SyntaxMarker::SubscriptAssign)
+    );
+    if !marked {
+        return None;
+    }
     let FunctionArguments::List(list) = &f.args else { return None };
     match list.args.as_slice() {
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::CompoundFieldAccess { root, access_chain })), FunctionArg::Unnamed(FunctionArgExpr::Expr(value))] => {
@@ -47,10 +56,10 @@ pub(super) struct AssignState<'a> {
 /// value in `call`) or a plain `col.field..` whose value is `call` itself.
 pub(super) fn bind(b: &mut Binder, name: &ObjectName, call: &Expr, st: &mut AssignState<'_>) -> Result<()> {
     let pos = b.pos(name);
-    let marked = is_subscript_target(name);
+    let marked = is_subscript_target(b, name);
     let (root, chain, value): (Ident, Vec<AccessExpr>, &Expr) = if marked {
         let unsupported = || diag::unsupported_construct("this form of subscripted assignment in SET", pos);
-        let (root, chain, value) = parts(call).ok_or_else(unsupported)?;
+        let (root, chain, value) = parts(b, call).ok_or_else(unsupported)?;
         match root {
             Expr::Identifier(id) => (id.clone(), chain.to_vec(), value),
             Expr::CompoundIdentifier(ids) => {
@@ -149,7 +158,7 @@ struct Item {
 
 fn item(b: &mut Binder, name: &ObjectName, target: &TargetTable, target_rt: u32) -> Result<Item> {
     let pos = b.pos(name);
-    let written = match insert_target::written_entry(name)? {
+    let written = match insert_target::written_entry(b, name)? {
         Some(written) => Some(written),
         None if is_indirected_target(b, name, target) => {
             let mut ids = name.0.iter().filter_map(ObjectNamePart::as_ident);

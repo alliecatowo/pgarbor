@@ -89,7 +89,9 @@ pub fn check_alter_view_check_option(b: &mut Binder, view: pgarbor_common::Oid, 
     let _names = env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = env.enter_stored_casts(&stored);
     let mark = b.deps.len();
+    let outer_layout = std::mem::replace(&mut b.table_layout, parsed.table_layout.clone());
     let bound = b.in_stored_text(|b| bind_subselect(b, query, &[]));
+    b.table_layout = outer_layout;
     b.deps.truncate(mark);
     let bq = bound?;
     match auto_updatable_error(&bq) {

@@ -243,9 +243,11 @@ pub(in crate::binder) fn bind_view_query(b: &mut Binder, rel: &Relation, pos: Op
     let depth = std::mem::take(&mut b.depth);
     let stored = std::sync::Arc::new(crate::source::SourceMap::new(&view.query.sql));
     let outer_src = b.stored_src.replace(stored);
+    let outer_layout = std::mem::replace(&mut b.table_layout, raw.table_layout.clone());
     let bound = b
         .with_check_as(check_as, |b| b.in_stored_text(|b| select::bind_subselect(b, query, &names)))
         .map_err(stored_text_error);
+    b.table_layout = outer_layout;
     b.depth = depth;
     b.stored_src = outer_src;
     b.expanding_views.pop();
@@ -332,13 +334,16 @@ pub(super) struct SampleClause<'a> {
     repeatable: Option<&'a Function>,
 }
 
-pub(super) fn tablesample_hints(hints: &[Expr]) -> Option<SampleClause<'_>> {
-    let marked = |e: &Expr, marker: &str| matches!(e, Expr::Function(f) if f.name.0.first().and_then(|p| p.as_ident()).is_some_and(|i| i.value == marker));
+pub(super) fn tablesample_hints<'a>(b: &Binder, hints: &'a [Expr]) -> Option<SampleClause<'a>> {
+    use crate::table_layout::SyntaxMarker;
+    let marked = |e: &Expr, want: SyntaxMarker| {
+        matches!(e, Expr::Function(f) if f.name.0.first().and_then(|p| p.as_ident()).is_some_and(|i| b.syntax_marker(i.span) == Some(&want)))
+    };
     match hints {
-        [m @ Expr::Function(method), rest @ ..] if marked(m, parser::TABLESAMPLE_MARKER) => {
+        [m @ Expr::Function(method), rest @ ..] if marked(m, SyntaxMarker::Tablesample) => {
             let repeatable = match rest {
                 [] => None,
-                [r @ Expr::Function(f)] if marked(r, parser::REPEATABLE_MARKER) => Some(f),
+                [r @ Expr::Function(f)] if marked(r, SyntaxMarker::Repeatable) => Some(f),
                 _ => return None,
             };
             Some(SampleClause { method, repeatable })
