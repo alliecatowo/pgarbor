@@ -234,7 +234,7 @@ impl Database {
             .map(|d| d.as_micros() as i64)
             .unwrap_or(0);
         let default_wal_sync_method = engine.wal_sync_method();
-        Database {
+        let db = Database {
             inner: Arc::new(DbInner {
                 engine,
                 catalog_cache: CatalogCache::default().with_upgrade(qualify_stored_definitions),
@@ -254,7 +254,9 @@ impl Database {
                 origin_sessions: Mutex::default(),
             }),
             autovacuum: Some(Arc::default()),
-        }
+        };
+        db.inner.engine.set_checkpointer_log_sink(Some(db.lock_wait_logger()));
+        db
     }
 
     /// The handle of the autovacuum thread.
@@ -453,6 +455,7 @@ impl Database {
             server_config::check_start_settings(&opts.settings)?;
             let engine = Engine::create(&path, &opts.try_to_engine_options()?)?;
             let db = Database::from_engine(engine, opts, path);
+            crate::guc_system::apply_initial_server_settings(&db)?;
             let initial = db.inner.opts.initial_branch.clone();
             bootstrap::bootstrap_branch(&db, &BranchRef::name(initial))?;
             Ok(db)
@@ -469,6 +472,7 @@ impl Database {
             let engine = Engine::open(&path, &opts.try_to_engine_options()?)?;
             let db = Database::from_engine(engine, opts, path);
             db.inner.server.load(&db.inner.engine)?;
+            crate::guc_system::apply_initial_server_settings(&db)?;
             if !db.inner.opts.read_only {
                 bootstrap_initial_branch_if_needed(&db)?;
             }

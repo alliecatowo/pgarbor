@@ -405,3 +405,54 @@ fn concurrent_reloads_keep_work_mem_and_wal_sync_method_coherent() {
         "expected both pair_a and pair_b to be observed during reload race (saw_a={saw_a}, saw_b={saw_b})"
     );
 }
+
+#[test]
+fn alter_system_checkpointer_and_pred_lock_gucs_reload_live() {
+    use pgarbor_core::checkpointer_config::CheckpointerSettings;
+
+    let db = Database::in_memory().expect("in_memory db");
+    assert_eq!(db.engine().checkpointer_settings(), CheckpointerSettings::default());
+    assert_eq!(db.engine().ssi().pred_lock_limits(), (-2, 2));
+
+    let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");
+    for stmt in [
+        "ALTER SYSTEM SET checkpoint_timeout = '10min'",
+        "ALTER SYSTEM SET checkpoint_warning = '45s'",
+        "ALTER SYSTEM SET checkpoint_completion_target = 0.7",
+        "ALTER SYSTEM SET wal_writer_delay = '50ms'",
+        "ALTER SYSTEM SET bgwriter_delay = '120ms'",
+        "ALTER SYSTEM SET max_wal_size = '2GB'",
+        "ALTER SYSTEM SET min_wal_size = '160MB'",
+        "ALTER SYSTEM SET max_pred_locks_per_relation = 16",
+        "ALTER SYSTEM SET max_pred_locks_per_page = 8",
+    ] {
+        s.simple_query(stmt).expect(stmt);
+    }
+    s.simple_query("SELECT pg_reload_conf()").expect("reload");
+
+    let cfg = db.engine().checkpointer_settings();
+    assert_eq!(cfg.checkpoint_timeout_s, 600);
+    assert_eq!(cfg.checkpoint_warning_s, 45);
+    assert!((cfg.checkpoint_completion_target - 0.7).abs() < 1e-9);
+    assert_eq!(cfg.wal_writer_delay_ms, 50);
+    assert_eq!(cfg.bgwriter_delay_ms, 120);
+    assert_eq!(cfg.max_wal_size_mb, 2048);
+    assert_eq!(cfg.min_wal_size_mb, 160);
+    assert_eq!(db.engine().ssi().pred_lock_limits(), (16, 8));
+    assert_eq!(db.engine().ssi().hull_collapse_limit(), 16);
+
+    // Invalid entry in stored auto_conf rejects reload without mutating live settings.
+    db.engine()
+        .branches()
+        .alter_auto_conf(|entries| entries.push(("checkpoint_timeout".into(), "5s".into())))
+        .expect("poison auto_conf");
+    let err = reload_server_settings_atomic(&db).expect_err("out-of-range checkpoint_timeout");
+    assert_eq!(err.sqlstate.code(), "22023");
+    assert_eq!(db.engine().checkpointer_settings().checkpoint_timeout_s, 600);
+
+    // RESET ALL restores PG defaults.
+    s.simple_query("ALTER SYSTEM RESET ALL").expect("reset all");
+    s.simple_query("SELECT pg_reload_conf()").expect("reload reset");
+    assert_eq!(db.engine().checkpointer_settings(), CheckpointerSettings::default());
+    assert_eq!(db.engine().ssi().pred_lock_limits(), (-2, 2));
+}

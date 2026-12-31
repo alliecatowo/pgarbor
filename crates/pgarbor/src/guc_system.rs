@@ -533,34 +533,95 @@ pub fn alter_system_in_db(db: &Database, auto_conf_path: Option<&Path>, op: Alte
     Ok(())
 }
 
-/// Validate any `wal_sync_method` entry in `entries` without mutating live config or engine state.
-fn validate_wal_sync_method_entries(
+/// Validated engine-level SIGHUP settings ready to apply atomically.
+struct EngineSighupSettings {
+    wal_sync_method: pgarbor_storage::WalSyncMethod,
+    checkpointer: pgarbor_core::checkpointer_config::CheckpointerSettings,
+    pred_lock_per_rel: i64,
+    pred_lock_per_page: i64,
+}
+
+fn parse_sighup_int(name: &str, value: &str) -> Result<i64> {
+    let def = find_def(name)
+        .ok_or_else(|| PgError::internal(format!("missing GUC definition for \"{name}\"")))?;
+    crate::guc_value::parse_int(def, value)
+}
+
+fn parse_sighup_real(name: &str, value: &str) -> Result<f64> {
+    let def = find_def(name)
+        .ok_or_else(|| PgError::internal(format!("missing GUC definition for \"{name}\"")))?;
+    crate::guc_value::parse_real(def, value)
+}
+
+/// Validate all engine-level SIGHUP settings in `entries` without mutating live state.
+fn parse_engine_sighup_settings(
     entries: &[(String, String)],
-) -> Result<Option<pgarbor_storage::WalSyncMethod>> {
-    if let Some((_, value)) = entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case("wal_sync_method")) {
-        let decision = pgarbor_core::durability::validate_wal_sync_method(value)?;
-        Ok(Some(decision.method))
-    } else {
-        Ok(None)
+    default_wal_sync_method: pgarbor_storage::WalSyncMethod,
+) -> Result<EngineSighupSettings> {
+    let mut wal_sync_method = default_wal_sync_method;
+    let mut checkpointer = pgarbor_core::checkpointer_config::CheckpointerSettings::default();
+    let mut pred_lock_per_rel: i64 = -2;
+    let mut pred_lock_per_page: i64 = 2;
+    for (k, v) in entries {
+        if k.eq_ignore_ascii_case("wal_sync_method") {
+            wal_sync_method = pgarbor_core::durability::validate_wal_sync_method(v)?.method;
+        } else if k.eq_ignore_ascii_case("checkpoint_timeout") {
+            checkpointer.checkpoint_timeout_s = parse_sighup_int("checkpoint_timeout", v)?.max(30) as u64;
+        } else if k.eq_ignore_ascii_case("checkpoint_warning") {
+            checkpointer.checkpoint_warning_s = parse_sighup_int("checkpoint_warning", v)?.max(0) as u64;
+        } else if k.eq_ignore_ascii_case("checkpoint_completion_target") {
+            checkpointer.checkpoint_completion_target = parse_sighup_real("checkpoint_completion_target", v)?;
+        } else if k.eq_ignore_ascii_case("wal_writer_delay") {
+            checkpointer.wal_writer_delay_ms = parse_sighup_int("wal_writer_delay", v)?.max(1) as u64;
+        } else if k.eq_ignore_ascii_case("bgwriter_delay") {
+            checkpointer.bgwriter_delay_ms = parse_sighup_int("bgwriter_delay", v)?.max(10) as u64;
+        } else if k.eq_ignore_ascii_case("max_wal_size") {
+            checkpointer.max_wal_size_mb = parse_sighup_int("max_wal_size", v)?.max(2) as u64;
+        } else if k.eq_ignore_ascii_case("min_wal_size") {
+            checkpointer.min_wal_size_mb = parse_sighup_int("min_wal_size", v)?.max(2) as u64;
+        } else if k.eq_ignore_ascii_case("max_pred_locks_per_relation") {
+            pred_lock_per_rel = parse_sighup_int("max_pred_locks_per_relation", v)?;
+        } else if k.eq_ignore_ascii_case("max_pred_locks_per_page") {
+            pred_lock_per_page = parse_sighup_int("max_pred_locks_per_page", v)?;
+        }
     }
+    Ok(EngineSighupSettings { wal_sync_method, checkpointer, pred_lock_per_rel, pred_lock_per_page })
+}
+
+fn apply_engine_sighup_settings(engine: &pgarbor_core::Engine, parsed: &EngineSighupSettings) {
+    engine.set_wal_sync_method(parsed.wal_sync_method);
+    engine.set_checkpointer_settings(parsed.checkpointer);
+    engine.ssi().set_pred_lock_limits(parsed.pred_lock_per_rel, parsed.pred_lock_per_page);
+}
+
+/// Apply persisted `auto_conf` + startup `-c` SIGHUP settings when opening/creating a database.
+pub(crate) fn apply_initial_server_settings(db: &Database) -> Result<()> {
+    let loaded = db.inner.server.current();
+    let mut combined: Vec<(String, String)> = loaded.entries.as_ref().clone();
+    combined.extend(db.inner.opts.settings.iter().cloned());
+    if combined.is_empty() {
+        return Ok(());
+    }
+    let parsed = parse_engine_sighup_settings(&combined, db.inner.default_wal_sync_method)?;
+    apply_engine_sighup_settings(&db.inner.engine, &parsed);
+    Ok(())
 }
 
 /// Inner body of [`reload_server_settings_atomic`]. Caller must already hold
 /// `db.inner.server`'s `reload_lock`.
 fn reload_server_settings_locked(db: &Database) -> Result<()> {
     let entries = db.engine().branches().auto_conf()?;
-    let effective = validate_wal_sync_method_entries(&entries)?
-        .unwrap_or(db.inner.default_wal_sync_method);
+    let parsed = parse_engine_sighup_settings(&entries, db.inner.default_wal_sync_method)?;
     db.inner.server.install_with(entries, || {
-        db.inner.engine.set_wal_sync_method(effective);
+        apply_engine_sighup_settings(&db.inner.engine, &parsed);
     });
     Ok(())
 }
 
-/// Read `auto_conf()` once, validate `wal_sync_method`, then atomically install both
-/// `ServerSettings` and the effective `wal_sync_method` (falling back to the open-time default
-/// when `wal_sync_method` has been reset/removed). Serialized under `ServerSettings::reload_lock`
-/// so concurrent reloads cannot overwrite newer consistent state with older consistent state.
+/// Read `auto_conf()` once, validate SIGHUP engine settings, then atomically install both
+/// `ServerSettings` and the effective engine settings (falling back to defaults when reset).
+/// Serialized under `ServerSettings::reload_lock` so concurrent reloads cannot overwrite newer
+/// consistent state with older consistent state.
 pub(crate) fn reload_server_settings_atomic(db: &Database) -> Result<()> {
     db.inner.server.with_reload_lock(|| reload_server_settings_locked(db))
 }
@@ -580,7 +641,7 @@ pub fn reload_database_config(
         if let Some(path) = auto_conf_path
             && let Some(file_entries) = read_auto_conf_file_if_present(path)?
         {
-            validate_wal_sync_method_entries(&file_entries)?;
+            parse_engine_sighup_settings(&file_entries, db.inner.default_wal_sync_method)?;
             db.engine().branches().alter_auto_conf(|settings| {
                 *settings = file_entries;
             })?;

@@ -90,6 +90,12 @@ struct TrackedGucState {
     lock_timeout_ms: u64,
     deadlock_timeout_ms: u64,
     statement_timeout_ms: u64,
+    commit_delay_idx: Option<usize>,
+    commit_siblings_idx: Option<usize>,
+    commit_delay_raw: String,
+    commit_siblings_raw: String,
+    commit_delay_us: u32,
+    commit_siblings: u32,
     /// `(slot_index, last_seen_value)` for every planner, binder, lexing, and I/O GUC that can
     /// change parsing, binding, or planning decisions.
     watched: Vec<(usize, String)>,
@@ -166,6 +172,10 @@ impl TrackedGucState {
         let mut lock_timeout_raw = String::new();
         let mut deadlock_timeout_raw = String::new();
         let mut statement_timeout_raw = String::new();
+        let mut commit_delay_idx = None;
+        let mut commit_siblings_idx = None;
+        let mut commit_delay_raw = String::new();
+        let mut commit_siblings_raw = String::new();
         let mut watched = Vec::new();
         for (idx, slot) in inner.slots.iter().enumerate() {
             let name = slot.def.name;
@@ -193,6 +203,12 @@ impl TrackedGucState {
             } else if name == "statement_timeout" {
                 statement_timeout_idx = Some(idx);
                 statement_timeout_raw = slot.value.clone();
+            } else if name == "commit_delay" {
+                commit_delay_idx = Some(idx);
+                commit_delay_raw = slot.value.clone();
+            } else if name == "commit_siblings" {
+                commit_siblings_idx = Some(idx);
+                commit_siblings_raw = slot.value.clone();
             }
             if Self::is_watched_guc(name) {
                 watched.push((idx, slot.value.clone()));
@@ -202,6 +218,8 @@ impl TrackedGucState {
         let lock_timeout_ms = crate::guc_derive::int_setting(guc, "lock_timeout").unwrap_or(0).max(0) as u64;
         let deadlock_timeout_ms = crate::guc_derive::int_setting(guc, "deadlock_timeout").unwrap_or(0).max(0) as u64;
         let statement_timeout_ms = crate::guc_derive::int_setting(guc, "statement_timeout").unwrap_or(0).max(0) as u64;
+        let commit_delay_us = crate::guc_derive::int_setting(guc, "commit_delay").unwrap_or(0).clamp(0, 100_000) as u32;
+        let commit_siblings = crate::guc_derive::int_setting(guc, "commit_siblings").unwrap_or(5).clamp(0, 1_000) as u32;
         let identifies_queries =
             matches!(compute_qid_val.as_str(), "on" | "regress") && track_act_val != "off";
         let last_generation = guc.generation();
@@ -216,6 +234,8 @@ impl TrackedGucState {
             lock_timeout_ms,
             deadlock_timeout_ms,
             statement_timeout_ms,
+            commit_delay_us,
+            commit_siblings,
         };
         Self {
             epoch: 1,
@@ -240,6 +260,12 @@ impl TrackedGucState {
             lock_timeout_ms,
             deadlock_timeout_ms,
             statement_timeout_ms,
+            commit_delay_idx,
+            commit_siblings_idx,
+            commit_delay_raw,
+            commit_siblings_raw,
+            commit_delay_us,
+            commit_siblings,
             watched,
         }
     }
@@ -251,6 +277,7 @@ impl TrackedGucState {
             return self.last_snapshot.clone();
         }
         let mut timeout_changed = false;
+        let mut commit_tuning_changed = false;
         let (qid_on, act_on) = {
             let inner = guc.inner.borrow();
             let mut changed = false;
@@ -294,6 +321,18 @@ impl TrackedGucState {
                         self.statement_timeout_raw.clone_from(&slot.value);
                         timeout_changed = true;
                     }
+            if let Some(idx) = self.commit_delay_idx
+                && let Some(slot) = inner.slots.get(idx)
+                    && slot.value != self.commit_delay_raw {
+                        self.commit_delay_raw.clone_from(&slot.value);
+                        commit_tuning_changed = true;
+                    }
+            if let Some(idx) = self.commit_siblings_idx
+                && let Some(slot) = inner.slots.get(idx)
+                    && slot.value != self.commit_siblings_raw {
+                        self.commit_siblings_raw.clone_from(&slot.value);
+                        commit_tuning_changed = true;
+                    }
             let qid_on = self
                 .compute_query_id_idx
                 .and_then(|i| inner.slots.get(i))
@@ -309,6 +348,10 @@ impl TrackedGucState {
             self.deadlock_timeout_ms = crate::guc_derive::int_setting(guc, "deadlock_timeout").unwrap_or(0).max(0) as u64;
             self.statement_timeout_ms = crate::guc_derive::int_setting(guc, "statement_timeout").unwrap_or(0).max(0) as u64;
         }
+        if commit_tuning_changed {
+            self.commit_delay_us = crate::guc_derive::int_setting(guc, "commit_delay").unwrap_or(0).clamp(0, 100_000) as u32;
+            self.commit_siblings = crate::guc_derive::int_setting(guc, "commit_siblings").unwrap_or(5).clamp(0, 1_000) as u32;
+        }
         self.identifies_queries = qid_on && act_on;
         self.last_generation = generation;
         self.last_has_placeholders = has_placeholders;
@@ -322,6 +365,8 @@ impl TrackedGucState {
             lock_timeout_ms: self.lock_timeout_ms,
             deadlock_timeout_ms: self.deadlock_timeout_ms,
             statement_timeout_ms: self.statement_timeout_ms,
+            commit_delay_us: self.commit_delay_us,
+            commit_siblings: self.commit_siblings,
         };
         self.last_snapshot.clone()
     }
@@ -338,9 +383,17 @@ pub(crate) struct PlanCacheGucSnapshot {
     pub(crate) lock_timeout_ms: u64,
     pub(crate) deadlock_timeout_ms: u64,
     pub(crate) statement_timeout_ms: u64,
+    pub(crate) commit_delay_us: u32,
+    pub(crate) commit_siblings: u32,
 }
 
 impl PlanCacheGucSnapshot {
+    pub(crate) fn commit_tuning(&self) -> pgarbor_core::group_commit::CommitTuning {
+        pgarbor_core::group_commit::CommitTuning {
+            delay_us: self.commit_delay_us,
+            siblings: self.commit_siblings,
+        }
+    }
     pub(crate) fn plan_cache_mode(&self) -> &'static str {
         if self.force_generic_plan {
             "force_generic_plan"

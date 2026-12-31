@@ -67,15 +67,6 @@ use std::sync::Arc;
 /// (amendment pgarbor-common-row-versions).
 pub const FIRST_TXN_ID: u64 = 3;
 
-/// Background checkpointer wakeup interval for flushing unlogged deferred commits (`synchronous_commit=off`).
-#[cfg(not(target_arch = "wasm32"))]
-const CHECKPOINTER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
-
-/// Maximum age before the background checkpointer checkpoints a micro-WAL on timeout (keeps
-/// APFS `F_FULLFSYNC` bursts off hot single-client WAL workloads).
-#[cfg(not(target_arch = "wasm32"))]
-const WAL_CHECKPOINT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// Reserved backend PID for the real background checkpointer thread (distinct from
 /// autovacuum launcher at `FIRST_PID - 1` and client backends starting at `FIRST_PID`).
 #[cfg(not(target_arch = "wasm32"))]
@@ -83,13 +74,25 @@ const CHECKPOINTER_PID: i32 = crate::session::FIRST_PID - 2;
 
 /// Real background checkpointer thread state owned by [`Engine`].
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug)]
 struct Checkpointer {
     running: AtomicBool,
     start_ms: AtomicU64,
     wake: Arc<AtomicBool>,
+    config: Arc<crate::checkpointer_config::AtomicCheckpointerConfig>,
+    log_sink: Arc<std::sync::Mutex<Option<crate::checkpointer_config::CheckpointerLogSink>>>,
     stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for Checkpointer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Checkpointer")
+            .field("running", &self.running.load(Ordering::Acquire))
+            .field("start_ms", &self.start_ms.load(Ordering::Acquire))
+            .field("config", &self.config.load())
+            .finish()
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -99,9 +102,26 @@ impl Checkpointer {
             running: AtomicBool::new(false),
             start_ms: AtomicU64::new(0),
             wake: Arc::new(AtomicBool::new(false)),
+            config: Arc::new(crate::checkpointer_config::AtomicCheckpointerConfig::default()),
+            log_sink: Arc::new(std::sync::Mutex::new(None)),
             stop: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
             thread: std::sync::Mutex::new(None),
         }
+    }
+
+    fn set_settings(&self, settings: crate::checkpointer_config::CheckpointerSettings) {
+        self.config.store(settings);
+        let (lock, cv) = &*self.stop;
+        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cv.notify_one();
+    }
+
+    fn settings(&self) -> crate::checkpointer_config::CheckpointerSettings {
+        self.config.load()
+    }
+
+    fn set_log_sink(&self, sink: Option<crate::checkpointer_config::CheckpointerLogSink>) {
+        *self.log_sink.lock().unwrap_or_else(|e| e.into_inner()) = sink;
     }
 
     fn start(&self, container: Container) {
@@ -114,6 +134,8 @@ impl Checkpointer {
         }
         let stop = Arc::clone(&self.stop);
         let wake = Arc::clone(&self.wake);
+        let config = Arc::clone(&self.config);
+        let log_sink = Arc::clone(&self.log_sink);
         let waker_stop = Arc::clone(&self.stop);
         let waker_flag = Arc::clone(&self.wake);
         container.set_flush_waker(Arc::new(move || {
@@ -127,6 +149,7 @@ impl Checkpointer {
             .name("pgarbor-checkpointer".into())
             .spawn(move || {
                 let mut last_checkpoint = std::time::Instant::now();
+                let mut last_forced_checkpoint: Option<std::time::Instant> = None;
                 loop {
                     let (lock, cv) = &*stop;
                     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -135,8 +158,9 @@ impl Checkpointer {
                     }
                     let mut explicit_wake = wake.swap(false, Ordering::AcqRel);
                     if !explicit_wake {
+                        let interval = config.wakeup_interval();
                         let (next_guard, _) = cv
-                            .wait_timeout(guard, CHECKPOINTER_INTERVAL)
+                            .wait_timeout(guard, interval)
                             .unwrap_or_else(|e| e.into_inner());
                         guard = next_guard;
                         if *guard {
@@ -148,11 +172,30 @@ impl Checkpointer {
                     if container.is_poisoned() {
                         break;
                     }
+                    let timeout = config.checkpoint_timeout();
+                    let forced_checkpoint = explicit_wake && container.has_pending_durable();
                     let should_flush = container.has_unlogged_deferred()
-                        || (explicit_wake && container.has_pending_durable())
-                        || (container.has_pending_durable()
-                            && last_checkpoint.elapsed() >= WAL_CHECKPOINT_TIMEOUT);
+                        || forced_checkpoint
+                        || (container.has_pending_durable() && last_checkpoint.elapsed() >= timeout);
                     if should_flush {
+                        if forced_checkpoint {
+                            let now = std::time::Instant::now();
+                            if let Some(prev) = last_forced_checkpoint {
+                                let elapsed_secs = now.saturating_duration_since(prev).as_secs();
+                                let warning_secs = config.checkpoint_warning_secs();
+                                if let Some(msg) =
+                                    crate::checkpointer_config::should_warn_frequent_checkpoint(
+                                        elapsed_secs,
+                                        warning_secs,
+                                    )
+                                    && let Some(sink) =
+                                        log_sink.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                                {
+                                    sink(&msg);
+                                }
+                            }
+                            last_forced_checkpoint = Some(now);
+                        }
                         let _ = container.flush_durable();
                         last_checkpoint = std::time::Instant::now();
                     }
@@ -191,13 +234,22 @@ impl Checkpointer {
 
 #[cfg(target_arch = "wasm32")]
 #[derive(Debug)]
-struct Checkpointer;
+struct Checkpointer {
+    config: crate::checkpointer_config::AtomicCheckpointerConfig,
+}
 
 #[cfg(target_arch = "wasm32")]
 impl Checkpointer {
     fn new() -> Self {
-        Self
+        Self { config: crate::checkpointer_config::AtomicCheckpointerConfig::default() }
     }
+    fn set_settings(&self, settings: crate::checkpointer_config::CheckpointerSettings) {
+        self.config.store(settings);
+    }
+    fn settings(&self) -> crate::checkpointer_config::CheckpointerSettings {
+        self.config.load()
+    }
+    fn set_log_sink(&self, _sink: Option<crate::checkpointer_config::CheckpointerLogSink>) {}
     fn start(&self, _container: Container) {}
     fn stop(&self) {}
     fn info(&self) -> Option<(i32, u64)> {
@@ -341,6 +393,9 @@ pub struct Engine {
     /// Per-session `synchronous_commit` mode (defaults to `On` when absent).
     has_session_sync_override: AtomicBool,
     session_sync_commit: std::sync::RwLock<std::collections::HashMap<SessionId, crate::durability::SynchronousCommit>>,
+    /// Per-session `commit_delay` / `commit_siblings` tuning (defaults when absent).
+    has_session_commit_tuning: AtomicBool,
+    session_commit_tuning: std::sync::RwLock<std::collections::HashMap<SessionId, crate::group_commit::CommitTuning>>,
     /// Single-entry cache of the last loaded `BranchRecord` keyed by `(CommitSeq, BranchId)`.
     /// Populated via `try_write` so concurrent readers never block each other.
     branch_cache: std::sync::RwLock<Option<(pgarbor_common::CommitSeq, BranchRecord)>>,

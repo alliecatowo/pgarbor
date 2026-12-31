@@ -93,6 +93,19 @@ const RECENT_SYNC_WINDOW: Duration = Duration::from_millis(25);
 /// `COMMIT_DELAY` (PG `commit_siblings` heuristic).
 pub const COMMIT_SIBLINGS: usize = 1;
 
+/// Per-session `commit_delay` and `commit_siblings` tuning (PG 18.7 `xlog.c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitTuning {
+    pub delay_us: u32,
+    pub siblings: u32,
+}
+
+impl Default for CommitTuning {
+    fn default() -> Self {
+        Self { delay_us: 0, siblings: 5 }
+    }
+}
+
 /// Snapshot of group-commit counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GroupCommitStats {

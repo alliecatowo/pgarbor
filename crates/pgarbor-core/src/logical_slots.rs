@@ -25,7 +25,7 @@ use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
 #[path = "logical_slots_store.rs"]
 mod logical_slots_store;
 use logical_slots_store::{
-    build_logical_slot, ensure_slot_absent, validate_create_opts, NewSlotParams,
+    build_logical_slot, ensure_slot_absent, now_unix_ms, validate_create_opts, NewSlotParams,
 };
 pub use logical_slots_store::{
     decode_slots, encode_slots, inspect_branch_origin, validate_slot_name, BranchOriginStatus,
@@ -82,6 +82,19 @@ fn ensure_temp_session_active(engine: &Engine, session: &Arc<SessionShared>, tem
             SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "cannot create temporary replication slot for an inactive session",
         ));
+    }
+    Ok(())
+}
+
+fn ensure_slot_capacity(slots: &BTreeMap<String, LogicalSlot>, max_slots: Option<usize>) -> Result<()> {
+    if let Some(limit) = max_slots
+        && slots.len() >= limit
+    {
+        return Err(PgError::new(
+            SqlState(*b"53400"),
+            "all replication slots are in use",
+        )
+        .with_hint("Free one or increase max_replication_slots."));
     }
     Ok(())
 }
@@ -195,22 +208,25 @@ impl LogicalSlotManager {
         }
     }
 
-    /// Create a logical replication slot after waiting for in-flight write transactions.
-    ///
-    /// When `opts.export_snapshot` is true, returns a read-only REPEATABLE READ `Txn` holding the
-    /// exported snapshot alive in [`CreateSlotWithSnapshot::snapshot_owner`].
-    pub fn create_slot_with_snapshot(
+    /// Create a logical replication slot after waiting for in-flight write transactions, enforcing
+    /// an optional `max_replication_slots` ceiling (`53400`).
+    pub fn create_slot_with_snapshot_and_limit(
         &self,
         engine: &Arc<Engine>,
         session: &SessionHandle,
         opts: &CreateSlotOptions,
         change_log: &LogicalChangeLog,
         timeout: Option<Duration>,
+        max_slots: Option<usize>,
     ) -> Result<CreateSlotWithSnapshot> {
         validate_create_opts(opts)?;
 
-        // Reject duplicates early before waiting on writers.
-        ensure_slot_absent(&self.lock(), &opts.name)?;
+        // Reject duplicates and capacity overflow early before waiting on writers.
+        {
+            let slots = self.lock();
+            ensure_slot_absent(&slots, &opts.name)?;
+            ensure_slot_capacity(&slots, max_slots)?;
+        }
 
         let shared = session.shared();
         let branch = shared.branch;
@@ -267,15 +283,47 @@ impl LogicalSlotManager {
             exported_snapshot: snapshot_name.clone(),
         });
 
-        // Re-check uniqueness under the slot map lock in case another caller raced during the wait.
+        // Re-check uniqueness and capacity under the slot map lock in case another caller raced.
         let mut slots = self.lock();
         ensure_slot_absent(&slots, &opts.name)?;
+        ensure_slot_capacity(&slots, max_slots)?;
         slots.insert(opts.name.clone(), slot.clone());
         self.slot_count.store(slots.len(), Ordering::Release);
         Ok(CreateSlotWithSnapshot {
             result: CreateSlotResult { slot, consistent_point_lsn, snapshot_name },
             snapshot_owner,
         })
+    }
+
+    /// Create a logical replication slot after waiting for in-flight write transactions.
+    pub fn create_slot_with_snapshot(
+        &self,
+        engine: &Arc<Engine>,
+        session: &SessionHandle,
+        opts: &CreateSlotOptions,
+        change_log: &LogicalChangeLog,
+        timeout: Option<Duration>,
+    ) -> Result<CreateSlotWithSnapshot> {
+        self.create_slot_with_snapshot_and_limit(engine, session, opts, change_log, timeout, None)
+    }
+
+    /// Create a logical replication slot without returning a snapshot-owner `Txn`, enforcing an
+    /// optional `max_replication_slots` ceiling (`53400`).
+    pub fn create_slot_with_limit(
+        &self,
+        engine: &Arc<Engine>,
+        session: &SessionHandle,
+        opts: &CreateSlotOptions,
+        change_log: &LogicalChangeLog,
+        timeout: Option<Duration>,
+        max_slots: Option<usize>,
+    ) -> Result<CreateSlotResult> {
+        let mut created =
+            self.create_slot_with_snapshot_and_limit(engine, session, opts, change_log, timeout, max_slots)?;
+        if let Some(txn) = created.snapshot_owner.take() {
+            let _ = txn.rollback();
+        }
+        Ok(created.result)
     }
 
     /// Create a logical replication slot without returning a long-lived snapshot-owner `Txn`.
@@ -287,22 +335,19 @@ impl LogicalSlotManager {
         change_log: &LogicalChangeLog,
         timeout: Option<Duration>,
     ) -> Result<CreateSlotResult> {
-        let mut created = self.create_slot_with_snapshot(engine, session, opts, change_log, timeout)?;
-        if let Some(txn) = created.snapshot_owner.take() {
-            let _ = txn.rollback();
-        }
-        Ok(created.result)
+        self.create_slot_with_limit(engine, session, opts, change_log, timeout, None)
     }
 
-    /// Create a logical replication slot owned directly by an existing `SessionShared` without
-    /// registering an ephemeral internal `SessionHandle` (SQL `pg_create_logical_replication_slot`).
-    pub fn create_slot_for_session(
+    /// Create a logical replication slot owned directly by an existing `SessionShared`, enforcing
+    /// an optional `max_replication_slots` ceiling (`53400`).
+    pub fn create_slot_for_session_with_limit(
         &self,
         engine: &Arc<Engine>,
         session: &Arc<SessionShared>,
         opts: &CreateSlotOptions,
         change_log: &LogicalChangeLog,
         timeout: Option<Duration>,
+        max_slots: Option<usize>,
     ) -> Result<CreateSlotResult> {
         if opts.failover {
             return Err(PgError::unimplemented(
@@ -318,7 +363,11 @@ impl LogicalSlotManager {
         }
         ensure_no_write_xid(session)?;
         validate_create_opts(opts)?;
-        ensure_slot_absent(&self.lock(), &opts.name)?;
+        {
+            let slots = self.lock();
+            ensure_slot_absent(&slots, &opts.name)?;
+            ensure_slot_capacity(&slots, max_slots)?;
+        }
         ensure_temp_session_active(engine, session, opts.temporary)?;
         let branch = session.branch;
         let database = session.database_oid;
@@ -345,9 +394,23 @@ impl LogicalSlotManager {
         ensure_no_write_xid(session)?;
         ensure_temp_session_active(engine, session, opts.temporary)?;
         ensure_slot_absent(&slots, &opts.name)?;
+        ensure_slot_capacity(&slots, max_slots)?;
         slots.insert(opts.name.clone(), slot.clone());
         self.slot_count.store(slots.len(), Ordering::Release);
         Ok(CreateSlotResult { slot, consistent_point_lsn, snapshot_name: None })
+    }
+
+    /// Create a logical replication slot owned directly by an existing `SessionShared` without
+    /// registering an ephemeral internal `SessionHandle` (SQL `pg_create_logical_replication_slot`).
+    pub fn create_slot_for_session(
+        &self,
+        engine: &Arc<Engine>,
+        session: &Arc<SessionShared>,
+        opts: &CreateSlotOptions,
+        change_log: &LogicalChangeLog,
+        timeout: Option<Duration>,
+    ) -> Result<CreateSlotResult> {
+        self.create_slot_for_session_with_limit(engine, session, opts, change_log, timeout, None)
     }
 
     /// Drop a logical replication slot (`DROP_REPLICATION_SLOT`), optionally scoped to `branch`.
@@ -404,9 +467,13 @@ impl LogicalSlotManager {
             slots.remove(name);
         }
         self.slot_count.store(slots.len(), Ordering::Release);
+        let now = now_unix_ms();
         for slot in slots.values_mut() {
             if slot.active_pid == Some(session_id.0) {
                 slot.active_pid = None;
+                if !slot.is_invalidated() {
+                    slot.inactive_since_ms = Some(now);
+                }
             }
         }
         to_drop
@@ -440,6 +507,9 @@ impl LogicalSlotManager {
                     SlotInvalidationCause::BranchDeleted => {
                         "This slot has been invalidated because its branch was deleted."
                     }
+                    SlotInvalidationCause::IdleTimeout => {
+                        "This slot has been invalidated because it remained idle for too long."
+                    }
                 };
                 return Err(PgError::new(
                     SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -456,6 +526,7 @@ impl LogicalSlotManager {
                 ));
             }
             slot.active_pid = Some(opts.session_id.0);
+            slot.inactive_since_ms = None;
             slot.clone()
         };
 
@@ -484,6 +555,9 @@ impl LogicalSlotManager {
         };
         if slot.active_pid == Some(session_id.0) {
             slot.active_pid = None;
+            if !slot.is_invalidated() {
+                slot.inactive_since_ms = Some(now_unix_ms());
+            }
         }
         Ok(())
     }
@@ -550,6 +624,7 @@ impl LogicalSlotManager {
                 slot.wal_status = SlotWalStatus::Lost;
                 slot.exported_snapshot = None;
                 slot.active_pid = None;
+                slot.inactive_since_ms = None;
                 invalidated.push((slot.name.clone(), SlotInvalidationCause::WalRemoved));
             } else if retained == limit {
                 slot.wal_status = SlotWalStatus::Extended;
@@ -558,6 +633,34 @@ impl LogicalSlotManager {
             }
         }
         invalidated
+    }
+
+    /// Invalidate inactive non-invalidated slots idle for at least `timeout_secs` seconds.
+    ///
+    /// No-op when `timeout_secs == 0`. Returns the number of slots newly invalidated with
+    /// [`SlotInvalidationCause::IdleTimeout`].
+    pub fn invalidate_idle_slots(&self, now_ms: u64, timeout_secs: u64) -> usize {
+        if timeout_secs == 0 {
+            return 0;
+        }
+        let timeout_ms = timeout_secs.saturating_mul(1000);
+        let mut count = 0usize;
+        let mut slots = self.lock();
+        for slot in slots.values_mut() {
+            if slot.is_invalidated() || slot.is_active() {
+                continue;
+            }
+            if let Some(since_ms) = slot.inactive_since_ms
+                && now_ms.saturating_sub(since_ms) >= timeout_ms
+            {
+                slot.invalidation = Some(SlotInvalidationCause::IdleTimeout);
+                slot.wal_status = SlotWalStatus::Lost;
+                slot.exported_snapshot = None;
+                slot.inactive_since_ms = None;
+                count = count.saturating_add(1);
+            }
+        }
+        count
     }
 
     /// Invalidate all logical slots on `branch` (called on branch reset or deletion) and clear
@@ -577,6 +680,7 @@ impl LogicalSlotManager {
                     slot.wal_status = SlotWalStatus::Lost;
                     slot.exported_snapshot = None;
                     slot.active_pid = None;
+                    slot.inactive_since_ms = None;
                     invalidated.push(slot.name.clone());
                 }
             }
@@ -604,6 +708,7 @@ impl LogicalSlotManager {
                     slot.wal_status = SlotWalStatus::Lost;
                     slot.exported_snapshot = None;
                     slot.active_pid = None;
+                    slot.inactive_since_ms = None;
                     stale.push(slot.name.clone());
                 }
             }

@@ -94,6 +94,18 @@ impl pgarbor_exec::replication_origin::ReplicationOrigins for SessionServices<'_
             s.1 = remote;
         }
     }
+    fn max_active(&self) -> usize {
+        self.db
+            .server_setting("max_active_replication_origins")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(10)
+    }
+    fn active_count(&self) -> usize {
+        let mut all = self.origin_sessions();
+        all.retain(|pid, _| *pid == self.shared.id.0 || self.db.engine().has_session(SessionId(*pid)));
+        let distinct: std::collections::HashSet<Oid> = all.values().map(|s| s.0).collect();
+        distinct.len()
+    }
 }
 
 impl SessionServices<'_> {
@@ -570,5 +582,53 @@ mod tests {
         assert_eq!(rows.iter().filter(|r| r.pid == svc.backend_pid()).count(), 1);
         svc.notify("ch", "hi").expect("notify");
         assert_eq!(s.listen.borrow().notifies, vec![("ch".to_string(), "hi".to_string())]);
+    }
+
+    #[test]
+    fn replication_origin_session_setup_enforces_max_active_replication_origins() {
+        let db_zero = Database::create(
+            "memory.pga",
+            crate::OpenOptions {
+                settings: vec![("max_active_replication_origins".into(), "0".into())],
+                ..crate::OpenOptions::in_memory()
+            },
+        )
+        .expect("db zero");
+        let mut s = db_zero.session("main", SessionOptions::default()).expect("session");
+        s.simple_query("SELECT pg_replication_origin_create('o1')").expect("create");
+        let err = s
+            .simple_query("SELECT pg_replication_origin_session_setup('o1')")
+            .expect_err("max_active=0 must reject setup");
+        assert_eq!(err.sqlstate.code(), "55000");
+        assert_eq!(
+            err.message,
+            "cannot query or manipulate replication origin when max_active_replication_origins is 0"
+        );
+
+        let db_one = Database::create(
+            "memory.pga",
+            crate::OpenOptions {
+                settings: vec![("max_active_replication_origins".into(), "1".into())],
+                ..crate::OpenOptions::in_memory()
+            },
+        )
+        .expect("db one");
+        let mut s1 = db_one.session("main", SessionOptions::default()).expect("s1");
+        let mut s2 = db_one.session("main", SessionOptions::default()).expect("s2");
+        s1.simple_query("SELECT pg_replication_origin_create('a')").expect("create a");
+        s1.simple_query("SELECT pg_replication_origin_create('b')").expect("create b");
+        s1.simple_query("SELECT pg_replication_origin_session_setup('a')").expect("setup a");
+        let err = s2
+            .simple_query("SELECT pg_replication_origin_session_setup('b')")
+            .expect_err("limit exceeded must reject setup");
+        assert_eq!(err.sqlstate.code(), "53400");
+        assert_eq!(
+            err.message,
+            "could not find free replication state slot for replication origin with ID 2"
+        );
+        assert_eq!(
+            err.hint.as_deref(),
+            Some("Increase \"max_active_replication_origins\" and try again.")
+        );
     }
 }

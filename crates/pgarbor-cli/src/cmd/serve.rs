@@ -109,6 +109,9 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         ));
     }
     cfg.max_connections = resolved.max_connections;
+    cfg.reserved_connections = resolved.reserved_connections;
+    cfg.superuser_reserved_connections = resolved.superuser_reserved_connections;
+    cfg.startup_timeout = resolved.startup_timeout;
     cfg.allow_nonloopback = opts.allow_nonloopback;
     cfg.branch_routing = opts.branch_routing || opts.auto_branch;
     cfg.auto_branch = opts.auto_branch;
@@ -267,9 +270,12 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
 
 /// Server-level settings that serve applies itself (`command_line_settings`, `run_serve`).
 const SERVED_SERVER_SETTINGS: &[&str] = &[
+    "authentication_timeout",
     "fsync",
     "max_connections",
     "max_prepared_transactions",
+    "reserved_connections",
+    "superuser_reserved_connections",
     "listen_addresses",
     "wal_level",
     "pgarbor.branch_ports",

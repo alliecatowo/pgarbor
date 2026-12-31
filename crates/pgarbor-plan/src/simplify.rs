@@ -129,7 +129,7 @@ fn simplify_quals_inner(st: &mut PlannerState, quals: Vec<BoundExpr>, keep_null:
 /// A condition without the arms of its OR that are never TRUE, `None` if that is all of them. FALSE and NULL do the
 /// same in a condition (PG `canonicalize_qual`).
 fn without_unmet_arms(mut q: BoundExpr) -> Option<BoundExpr> {
-    use pgarbor_sql::ir::{BoolOp, ExprKind};
+    use pgarbor_sql::ir::ExprKind;
     if let ExprKind::Bool(b) = &mut q.kind
         && b.op == BoolOp::Or {
             b.args.retain(|a| !a.is_false_const() && !a.is_null_const());

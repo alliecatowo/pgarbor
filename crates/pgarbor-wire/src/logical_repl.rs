@@ -22,8 +22,8 @@ use pgarbor_catalog::snapshot::CatalogSnapshot;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 use pgarbor_common::{BranchId, Oid, PgError, RelId, Result, Severity, SqlState};
 use pgarbor_core::logical_changes::{
-    commit_lsn_for_seq, unix_ms_to_pg_us, LogicalChangeKind, LogicalCommitRecord, LogicalRelation,
-    LogicalTuple, LogicalColumnValue, OriginFilter, WalLevel,
+    commit_lsn_for_seq, unix_ms_to_pg_us, LogicalChangeKind, LogicalChangeLog, LogicalCommitRecord,
+    LogicalColumnValue, LogicalRelation, LogicalTuple, OriginFilter, WalLevel,
 };
 use pgarbor_core::logical_slots::{CreateSlotOptions, LogicalSlot, StartReplicationOptions};
 use pgarbor_core::{SessionId, SessionRequest, WalsenderGuard, WalsenderState};
@@ -80,13 +80,19 @@ fn wal_sender_keepalive_interval(timeout: Duration) -> Option<Duration> {
     Some((timeout / 2).max(Duration::from_millis(50)).min(KEEPALIVE_INTERVAL))
 }
 
-fn now_pg_us() -> i64 {
-    let unix_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    unix_ms_to_pg_us(unix_ms)
+fn now_unix_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
+fn now_pg_us() -> i64 { unix_ms_to_pg_us(now_unix_ms()) }
+fn server_int_guc(shared: &Shared, name: &str, default: i64) -> i64 {
+    let Some(raw) = shared.db.server_setting(name) else { return default };
+    pgarbor::guc_def::find_def(name).and_then(|d| pgarbor::guc_value::parse_int(d, &raw).ok()).unwrap_or(default)
+}
+fn max_wal_senders_limit(shared: &Shared) -> usize { server_int_guc(shared, "max_wal_senders", 10).max(0) as usize }
+fn max_replication_slots_limit(shared: &Shared) -> usize { server_int_guc(shared, "max_replication_slots", 10).max(0) as usize }
+fn idle_slot_timeout_secs(shared: &Shared) -> u64 { server_int_guc(shared, "idle_replication_slot_timeout", 0).max(0) as u64 }
+fn wal_keep_size_bytes(shared: &Shared) -> u64 { (server_int_guc(shared, "wal_keep_size", 0).max(0) as u64).saturating_mul(1024 * 1024) }
+fn logical_decoding_work_mem_bytes(shared: &Shared) -> usize { (server_int_guc(shared, "logical_decoding_work_mem", 65_536).max(64) as usize).saturating_mul(1024) }
 
 /// Shutdown wakeup bridge for [`crate::shared::Shared`].
 ///
@@ -331,29 +337,17 @@ fn run_walsender_loop(
     let initial_params = session.startup_param_status().unwrap_or_default();
     let mut sql_ctx = crate::session_loop::SessionCtx::new(std::rc::Rc::clone(shared_io), shared, &initial_params);
     let peer = shared_io.borrow().peer().clone();
-    let walsender = shared.db.engine().walsenders().register(WalsenderState {
-        pid: session_id,
-        branch: branch_id,
-        usesysid: Some(session.current_user_oid()),
-        usename: Some(session.user_name().to_owned()),
-        application_name: session.setting("application_name").unwrap_or_default(),
-        client_addr: peer.client_addr(),
-        client_hostname: None,
-        client_port: peer.client_port().or_else(|| peer.is_unix.then_some(-1)),
-        backend_start: now_pg_us(),
-        backend_xmin: None,
-        state: "startup".to_owned(),
-        sent_lsn: None,
-        write_lsn: None,
-        flush_lsn: None,
-        replay_lsn: None,
-        write_lag: None,
-        flush_lag: None,
-        replay_lag: None,
-        sync_priority: 0,
-        sync_state: "async".to_owned(),
-        reply_time: None,
-    });
+    let walsender = shared.db.engine().walsenders().try_register(
+        WalsenderState {
+            pid: session_id, branch: branch_id, usesysid: Some(session.current_user_oid()),
+            usename: Some(session.user_name().to_owned()), application_name: session.setting("application_name").unwrap_or_default(),
+            client_addr: peer.client_addr(), client_hostname: None, client_port: peer.client_port().or_else(|| peer.is_unix.then_some(-1)),
+            backend_start: now_pg_us(), backend_xmin: None, state: "startup".to_owned(),
+            sent_lsn: None, write_lsn: None, flush_lsn: None, replay_lsn: None,
+            write_lag: None, flush_lag: None, replay_lag: None, sync_priority: 0, sync_state: "async".to_owned(), reply_time: None,
+        },
+        max_wal_senders_limit(shared),
+    ).map_err(|e| WireError::Pg(e.with_severity(Severity::Fatal)))?;
     // Drop order: temporary slots must be torn down before the walsender guard unregisters.
     let _temp_slots = TempSlotGuard { shared, session_id };
     loop {
@@ -489,23 +483,16 @@ fn create_logical_slot(
         autovacuum: false,
     };
     let engine = shared.db.engine();
+    engine.logical_slots().invalidate_idle_slots(now_unix_ms(), idle_slot_timeout_secs(shared));
     let handle = engine.attach_session(&req)?;
     let opts = CreateSlotOptions {
-        name: args.name,
-        plugin: args.plugin,
-        temporary: args.temporary,
-        two_phase: args.two_phase,
-        failover: args.failover,
-        export_snapshot: args.export_snapshot,
-        wal_level,
-        ..CreateSlotOptions::new("", "")
+        name: args.name, plugin: args.plugin, temporary: args.temporary,
+        two_phase: args.two_phase, failover: args.failover, export_snapshot: args.export_snapshot,
+        wal_level, ..CreateSlotOptions::new("", "")
     };
-    let created = engine.logical_slots().create_slot(
-        engine,
-        &handle,
-        &opts,
-        engine.logical_change_log(),
-        Some(Duration::from_secs(5)),
+    let created = engine.logical_slots().create_slot_with_limit(
+        engine, &handle, &opts, engine.logical_change_log(),
+        Some(Duration::from_secs(5)), Some(max_replication_slots_limit(shared)),
     );
     drop(handle);
     created
@@ -530,6 +517,7 @@ fn stream_logical_slot(
         slot_name: slot_name.to_owned(), start_lsn, origin_filter, session_id, plugin_options: plugin_options.to_vec(),
     };
     let engine = ctx.shared.db.engine();
+    engine.logical_slots().invalidate_idle_slots(now_unix_ms(), idle_slot_timeout_secs(ctx.shared));
     let (slot, backlog) = match engine.logical_slots().start_replication(&start_opts, engine.logical_change_log()) {
         Ok(pair) => pair,
         Err(err) => return send_cmd_error(&mut ctx.shared_io.borrow_mut(), &err),
@@ -589,6 +577,9 @@ fn stream_copy_both_loop(
                     ctx.walsender.update_lsns(write_lsn, flush_lsn, apply_lsn, Some(now_pg_us()));
                     if flush_lsn > 0 {
                         let _ = engine.logical_slots().advance_confirmed_flush(&slot.name, flush_lsn, Some(flush_lsn));
+                        if let Some(min_lsn) = engine.logical_slots().min_restart_lsn(ctx.branch_id, ctx.db_oid) {
+                            engine.logical_change_log().truncate_before_with_keep_bytes(ctx.branch_id, ctx.db_oid, min_lsn, wal_keep_size_bytes(ctx.shared));
+                        }
                     }
                     if reply_requested {
                         send_keepalive(ctx.shared_io, ctx.shared, cursor_lsn, false)?;
@@ -668,9 +659,15 @@ fn send_commits(
     let cat_snap = ctx.shared.db.engine().branch_head(&ctx.branch_id, ctx.db_oid).ok()
         .and_then(|head| CatalogSnapshot::load(&head).ok());
 
+    let work_mem = logical_decoding_work_mem_bytes(ctx.shared);
     let mut io = ctx.shared_io.borrow_mut();
     let mut sent_any = false;
     for rec in commits {
+        if LogicalChangeLog::exceeds_work_mem(&rec, work_mem) {
+            ctx.shared.db.server_log(&format!(
+                "LOG:  logical decoding commit exceeds logical_decoding_work_mem ({} bytes > {work_mem} bytes)", rec.encoded_bytes
+            ));
+        }
         let mut pending_rels: HashMap<RelId, PgOutputRelation> = HashMap::new();
         let mut frames: Vec<Vec<u8>> = Vec::new();
         let xid = u32::try_from(rec.xid).unwrap_or(u32::MAX);

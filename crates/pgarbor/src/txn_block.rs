@@ -370,6 +370,10 @@ impl Session {
     }
 
     fn end_core_transaction(&mut self, commit: bool, merges: &[pgarbor_core::sequence::SequenceMerge]) -> Result<(CommitOutcome, u64)> {
+        if commit {
+            let tuning = self.plan_cache_guc_snapshot().commit_tuning();
+            self.db.engine().set_session_commit_tuning(self.handle.id(), tuning);
+        }
         self.block = BlockState::Idle;
         self.deferred = Default::default();
         let wrote = self.txn.as_ref().is_some_and(|t| t.has_written());

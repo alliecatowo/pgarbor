@@ -28,6 +28,8 @@ pub enum SlotInvalidationCause {
     BranchReset,
     /// The slot's branch was deleted or purged.
     BranchDeleted,
+    /// The slot remained inactive longer than `idle_replication_slot_timeout`.
+    IdleTimeout,
 }
 
 impl SlotInvalidationCause {
@@ -36,6 +38,7 @@ impl SlotInvalidationCause {
             SlotInvalidationCause::WalRemoved => "wal_removed",
             SlotInvalidationCause::BranchReset => "branch_reset",
             SlotInvalidationCause::BranchDeleted => "branch_deleted",
+            SlotInvalidationCause::IdleTimeout => "idle_timeout",
         }
     }
 }
@@ -88,6 +91,9 @@ pub struct LogicalSlot {
     pub invalidation: Option<SlotInvalidationCause>,
     pub wal_status: SlotWalStatus,
     pub created_unix_ms: u64,
+    /// Unix timestamp (ms) when the slot became inactive, or `None` while active / invalidated.
+    #[serde(default)]
+    pub inactive_since_ms: Option<u64>,
 }
 
 impl LogicalSlot {
@@ -175,6 +181,7 @@ pub(crate) struct NewSlotParams<'a> {
 }
 
 pub(crate) fn build_logical_slot(p: NewSlotParams<'_>) -> LogicalSlot {
+    let now = now_unix_ms();
     LogicalSlot {
         name: p.opts.name.clone(),
         plugin: p.opts.plugin.clone(),
@@ -193,7 +200,8 @@ pub(crate) fn build_logical_slot(p: NewSlotParams<'_>) -> LogicalSlot {
         exported_snapshot: p.exported_snapshot,
         invalidation: None,
         wal_status: SlotWalStatus::Reserved,
-        created_unix_ms: now_unix_ms(),
+        created_unix_ms: now,
+        inactive_since_ms: Some(now),
     }
 }
 

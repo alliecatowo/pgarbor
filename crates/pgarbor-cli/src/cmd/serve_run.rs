@@ -15,6 +15,9 @@ use crate::ctx::{CliError, CliResult, Ctx};
 pub(super) struct ResolvedServeOpts {
     pub(super) host: String,
     pub(super) max_connections: usize,
+    pub(super) reserved_connections: usize,
+    pub(super) superuser_reserved_connections: usize,
+    pub(super) startup_timeout: std::time::Duration,
     pub(super) max_prepared_transactions: usize,
     pub(super) replication_listen: Option<String>,
     pub(super) branch_port_range: Option<BranchPortRange>,
@@ -26,6 +29,9 @@ pub(super) fn resolve_serve_opts(
 ) -> CliResult<ResolvedServeOpts> {
     let mut host = opts.host.clone();
     let mut max_connections = opts.max_connections;
+    let mut reserved_connections: usize = 0;
+    let mut explicit_superuser_reserved: Option<usize> = None;
+    let mut startup_timeout = std::time::Duration::from_secs(60);
     let mut max_prepared_transactions = opts.max_prepared_transactions;
     let mut replication_listen = opts.replication_listen.clone();
     let branch_port_range = super::branch_port_range(settings)?;
@@ -33,6 +39,22 @@ pub(super) fn resolve_serve_opts(
         match name.to_ascii_lowercase().as_str() {
             "max_connections" => {
                 max_connections = value.parse().map_err(|_| CliError::internal("max_connections out of range"))?;
+            }
+            "reserved_connections" => {
+                reserved_connections =
+                    value.parse().map_err(|_| CliError::internal("reserved_connections out of range"))?;
+            }
+            "superuser_reserved_connections" => {
+                let parsed: usize = value
+                    .parse()
+                    .map_err(|_| CliError::internal("superuser_reserved_connections out of range"))?;
+                explicit_superuser_reserved = Some(parsed);
+            }
+            "authentication_timeout" => {
+                let def = pgarbor::guc_def::find_def("authentication_timeout")
+                    .ok_or_else(|| CliError::internal("missing authentication_timeout GUC definition"))?;
+                let secs = pgarbor::guc_value::parse_int(def, value).map_err(CliError::from)?;
+                startup_timeout = std::time::Duration::from_secs(secs.max(1) as u64);
             }
             "max_prepared_transactions" => {
                 max_prepared_transactions =
@@ -47,9 +69,17 @@ pub(super) fn resolve_serve_opts(
             _ => {}
         }
     }
+    let superuser_reserved_connections = match explicit_superuser_reserved {
+        Some(v) => v,
+        None if max_connections > 3usize.saturating_add(reserved_connections) => 3,
+        None => 0,
+    };
     Ok(ResolvedServeOpts {
         host,
         max_connections,
+        reserved_connections,
+        superuser_reserved_connections,
+        startup_timeout,
         max_prepared_transactions,
         replication_listen,
         branch_port_range,
@@ -377,4 +407,60 @@ pub(super) fn wait_for_shutdown(
         stop
     });
     (waited.map_err(CliError::from), closing.get())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_timeout_and_reserved_connections_resolve_and_clamp() {
+        use std::time::Duration;
+        let opts = ServeOpts {
+            host: "127.0.0.1".into(),
+            port: 0,
+            max_connections: 100,
+            max_prepared_transactions: 0,
+            socket_dir: None,
+            auth: AuthArg::Trust,
+            clientcert: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ca: None,
+            allow_nonloopback: false,
+            read_only: false,
+            branch_routing: false,
+            auto_branch: false,
+            statement_timeout: None,
+            transcript: None,
+            no_registry: true,
+            replication_listen: None,
+            replication_sync: None,
+            replication_sync_timeout_ms: 5000,
+            masking_config: None,
+            settings: Vec::new(),
+        };
+        let r = resolve_serve_opts(&opts, &[("authentication_timeout".into(), "15s".into())]).expect("resolve");
+        assert_eq!(r.startup_timeout, Duration::from_secs(15));
+        assert_eq!(r.reserved_connections, 0);
+        assert_eq!(r.superuser_reserved_connections, 3);
+
+        // max_connections=1 without explicit superuser_reserved_connections clamps default to 0.
+        let r1 = resolve_serve_opts(&opts, &[("max_connections".into(), "1".into())]).expect("resolve 1");
+        assert_eq!(r1.max_connections, 1);
+        assert_eq!(r1.superuser_reserved_connections, 0);
+
+        // Explicit superuser_reserved_connections passes through verbatim for validate() to reject.
+        let re = resolve_serve_opts(
+            &opts,
+            &[
+                ("max_connections".into(), "4".into()),
+                ("reserved_connections".into(), "2".into()),
+                ("superuser_reserved_connections".into(), "2".into()),
+            ],
+        )
+        .expect("resolve explicit");
+        assert_eq!(re.reserved_connections, 2);
+        assert_eq!(re.superuser_reserved_connections, 2);
+    }
 }

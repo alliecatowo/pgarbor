@@ -308,6 +308,7 @@ impl Session {
             let _ = t.rollback();
         }
         self.db.engine().clear_session_synchronous_commit(self.handle.id());
+        self.db.engine().clear_session_commit_tuning(self.handle.id());
         self.block = BlockState::Idle;
         self.txn_sampled.set(false);
         self.handle.shared().interrupts.begin_exit();

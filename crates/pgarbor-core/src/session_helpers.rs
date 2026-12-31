@@ -121,7 +121,7 @@ impl Interrupts {
             let mut seen = HashSet::from([self as *const Interrupts]);
             let mut ancestors = Vec::new();
             while let Some(shared) = parent {
-                if !seen.insert(&shared.interrupts as *const Interrupts) {
+                if !seen.insert(&raw const shared.interrupts) {
                     break;
                 }
                 parent = shared.interrupts.parent.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(Weak::upgrade);

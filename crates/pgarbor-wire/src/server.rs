@@ -82,6 +82,10 @@ impl ServerHandle {
     pub fn reload_hba(&self) -> Result<()> {
         self.shared.config.reload_hba_file()
     }
+    /// Atomically update `authentication_timeout` for subsequent connections.
+    pub fn set_startup_timeout(&self, timeout: Duration) {
+        self.shared.set_startup_timeout(timeout);
+    }
     /// Atomically reload the attached TLS certificate/key/CA/CRL material.
     pub fn reload_tls(&self) -> Result<()> {
         let Some(identity) = &self.shared.config.tls_identity else {
@@ -167,6 +171,10 @@ impl Server {
     /// Atomically reload the attached `pg_hba.conf` snapshot without disrupting active sessions.
     pub fn reload_hba(&self) -> Result<()> {
         self.shared.config.reload_hba_file()
+    }
+    /// Atomically update `authentication_timeout` for subsequent connections.
+    pub fn set_startup_timeout(&self, timeout: Duration) {
+        self.shared.set_startup_timeout(timeout);
     }
     /// Atomically reload the attached TLS certificate/key/CA/CRL material.
     pub fn reload_tls(&self) -> Result<()> {

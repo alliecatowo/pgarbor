@@ -580,7 +580,6 @@ pub fn row_security_applies(
     rel: &crate::model::Relation,
     user: Oid,
 ) -> Result<bool> {
-    use crate::model::RelKind;
     let secured = rel.oid >= pgarbor_common::FIRST_NORMAL_OID
         && rel.row_security
         && matches!(rel.kind, RelKind::Table | RelKind::PartitionedTable);

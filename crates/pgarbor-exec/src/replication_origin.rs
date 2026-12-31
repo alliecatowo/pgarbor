@@ -19,6 +19,14 @@ pub trait ReplicationOrigins {
     fn holder(&self, origin: Oid) -> Option<i32>;
     /// The remote position this transaction's commit brings the session's origin to.
     fn set_commit_position(&self, remote: Option<u64>);
+    /// Effective `max_active_replication_origins` limit.
+    fn max_active(&self) -> usize {
+        10
+    }
+    /// Number of distinct replication origins currently active in sessions.
+    fn active_count(&self) -> usize {
+        0
+    }
 }
 
 const LAST_ID: Oid = 0xfffe;
@@ -106,6 +114,13 @@ pub(crate) fn call(ex: &mut Executor, proc: &str, args: &[Datum]) -> Result<Datu
         }
         "pg_replication_origin_oid" => Ok(find(ex, name_of(args)?).map_or(Datum::Null, Datum::Oid)),
         "pg_replication_origin_session_setup" => {
+            let max_active = origins.max_active();
+            if max_active == 0 {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "cannot query or manipulate replication origin when max_active_replication_origins is 0",
+                ));
+            }
             let id = existing(ex, name_of(args)?)?;
             if origins.session().is_some() {
                 return Err(PgError::new(
@@ -118,6 +133,13 @@ pub(crate) fn call(ex: &mut Executor, proc: &str, args: &[Datum]) -> Result<Datu
                     SqlState::OBJECT_IN_USE,
                     format!("replication origin with ID {id} is already active for PID {pid}"),
                 ));
+            }
+            if origins.active_count() >= max_active {
+                return Err(PgError::new(
+                    SqlState(*b"53400"),
+                    format!("could not find free replication state slot for replication origin with ID {id}"),
+                )
+                .with_hint("Increase \"max_active_replication_origins\" and try again."));
             }
             origins.set_session(Some(id));
             Ok(Datum::Null)

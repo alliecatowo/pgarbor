@@ -109,6 +109,11 @@ pub struct ServerConfig {
     /// Maximum simultaneously established sessions (PG `max_connections`). Further connections get
     /// FATAL `53300 sorry, too many clients already`. Default 100.
     pub max_connections: usize,
+    /// Slots reserved for roles with privileges of `pg_use_reserved_connections`. Default 0.
+    pub reserved_connections: usize,
+    /// Slots reserved for roles with the `SUPERUSER` attribute. Default 0 for programmatic
+    /// configs (CLI `serve` defaults to PG's 3 when `max_connections > 3 + reserved_connections`).
+    pub superuser_reserved_connections: usize,
     /// Time allowed for startup + authentication (PG `authentication_timeout`, 60 s): on expiry the
     /// connection is closed after FATAL `57014 canceling authentication due to timeout`.
     pub startup_timeout: Duration,
@@ -190,6 +195,8 @@ impl std::fmt::Debug for ServerConfig {
             .field("tls", &self.tls)
             .field("tls_identity", &self.tls_identity)
             .field("max_connections", &self.max_connections)
+            .field("reserved_connections", &self.reserved_connections)
+            .field("superuser_reserved_connections", &self.superuser_reserved_connections)
             .field("startup_timeout", &self.startup_timeout)
             .field("idle_poll", &self.idle_poll)
             .field("max_frame_bytes", &self.max_frame_bytes)
@@ -225,6 +232,8 @@ impl ServerConfig {
             tls: TlsPolicy::Disabled,
             tls_identity: None,
             max_connections: 100,
+            reserved_connections: 0,
+            superuser_reserved_connections: 0,
             startup_timeout: Duration::from_secs(60),
             idle_poll: Duration::from_millis(DEFAULT_IDLE_POLL_MS),
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
@@ -363,6 +372,12 @@ impl ServerConfig {
         if self.max_connections == 0 {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "max_connections must be positive"));
         }
+        if self.reserved_connections.saturating_add(self.superuser_reserved_connections) >= self.max_connections {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "superuser_reserved_connections plus reserved_connections must be less than max_connections",
+            ));
+        }
         if matches!(self.tls, TlsPolicy::Required | TlsPolicy::Optional) != self.tls_identity.is_some() {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "configure TLS with require_tls"));
         }
@@ -461,6 +476,23 @@ mod tests {
         assert!(c.validate().is_err());
         c.auth = AuthPolicy::ScramSha256;
         assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn reserved_connections_validate_enforces_strict_sum() {
+        let mut c = ServerConfig::loopback("main");
+        c.max_connections = 5;
+        c.reserved_connections = 2;
+        c.superuser_reserved_connections = 2;
+        assert!(c.validate().is_ok());
+
+        c.superuser_reserved_connections = 3;
+        let err = c.validate().unwrap_err();
+        assert_eq!(err.sqlstate.code(), "22023");
+        assert_eq!(
+            err.message,
+            "superuser_reserved_connections plus reserved_connections must be less than max_connections"
+        );
     }
 
     #[test]

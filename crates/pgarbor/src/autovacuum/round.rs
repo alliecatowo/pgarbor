@@ -29,6 +29,7 @@ struct Settings {
     thresholds: Thresholds,
     log_min_duration_ms: i64,
     max_workers: usize,
+    work_mem_kb: i64,
 }
 
 /// The server's settings as they are now.
@@ -42,10 +43,14 @@ fn settings(db: &Database) -> Result<Settings> {
     let int = |name: &str| parse_int(def(name)?, &guc.show(name)?);
     let real = |name: &str| parse_real(def(name)?, &guc.show(name)?);
     let number = |name: &str| int(name).map(|v| v as f64);
+    let worker_slots = int("autovacuum_worker_slots")?.max(1) as usize;
+    let max_workers = (int("autovacuum_max_workers")?.max(1) as usize).min(worker_slots);
+    let work_mem_kb = int("autovacuum_work_mem")?;
     Ok(Settings {
         enabled: guc.show("autovacuum")? == "on" && guc.show("track_counts")? == "on",
         log_min_duration_ms: int("log_autovacuum_min_duration")?,
-        max_workers: int("autovacuum_max_workers")?.max(1) as usize,
+        max_workers,
+        work_mem_kb,
         naptime: {
             let override_ms = db.inner.autovacuum_naptime_override_ms.load(Ordering::Relaxed);
             if override_ms > 0 {
@@ -208,15 +213,7 @@ fn one_database(
     }
     tables.sort_unstable_by_key(|t| t.oid);
     let Some(database_name) = snapshot.database(database).map(|d| d.name.clone()) else { return Ok(()) };
-    let mut options = SessionOptions { database: database_name.clone(), ..SessionOptions::default() };
-    for (name, value) in [
-        ("statement_timeout", "0"),
-        ("transaction_timeout", "0"),
-        ("default_transaction_isolation", "read committed"),
-        ("default_transaction_read_only", "off"),
-    ] {
-        options.startup_gucs.push((name.to_string(), value.to_string()));
-    }
+    let options = worker_session_options(&database_name, settings.work_mem_kb);
     let mut session = bootstrap::connect_autovacuum(db, branch, options.clone())?;
     let branch_id = session.handle.shared().branch;
     for table in tables {
@@ -272,6 +269,22 @@ fn one_database(
         work_on(shared, db, &mut session, &database_name, &table, false);
     }
     Ok(())
+}
+
+fn worker_session_options(database_name: &str, work_mem_kb: i64) -> SessionOptions {
+    let mut options = SessionOptions { database: database_name.to_string(), ..SessionOptions::default() };
+    for (name, value) in [
+        ("statement_timeout", "0"),
+        ("transaction_timeout", "0"),
+        ("default_transaction_isolation", "read committed"),
+        ("default_transaction_read_only", "off"),
+    ] {
+        options.startup_gucs.push((name.to_string(), value.to_string()));
+    }
+    if work_mem_kb > 0 {
+        options.startup_gucs.push(("maintenance_work_mem".to_string(), format!("{work_mem_kb}kB")));
+    }
+    options
 }
 
 fn quoted(name: &str) -> String {
@@ -333,3 +346,7 @@ fn work_on(shared: &Shared, db: &Database, session: &mut Session, database: &str
     engine.locks().set_yielding(&worker, false);
     engine.stats().set_autovacuum_backend(pid, false);
 }
+
+#[cfg(test)]
+#[path = "round_tests.rs"]
+mod tests;
