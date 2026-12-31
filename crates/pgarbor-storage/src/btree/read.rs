@@ -438,8 +438,8 @@ fn visit_range_rec(
 
 /// A parsed b-tree node page.
 enum Loaded {
-    Internal { page: PageRef, level: u16, first_child: PageId, spans: Arc<Vec<InternalSpan>> },
-    Leaf { page: PageRef, spans: Arc<Vec<LeafSpan>> },
+    Internal { page: PageRef, level: u16, first_child: PageId, spans: Arc<[InternalSpan]> },
+    Leaf { page: PageRef, spans: Arc<[LeafSpan]> },
 }
 
 /// Parsed spans of recently used nodes. Parsing checks every cell, which dominates repeated
@@ -448,8 +448,8 @@ const PARSED_SLOTS: usize = 64;
 
 #[derive(Clone)]
 enum Parsed {
-    Internal(u16, PageId, Arc<Vec<InternalSpan>>),
-    Leaf(Arc<Vec<LeafSpan>>),
+    Internal(u16, PageId, Arc<[InternalSpan]>),
+    Leaf(Arc<[LeafSpan]>),
 }
 
 thread_local! {
@@ -469,10 +469,10 @@ fn parse_node(page: &PageRef, id: PageId) -> Result<Parsed> {
         return Ok(parsed);
     }
     let parsed = if page.kind == PageKind::Leaf {
-        Parsed::Leaf(Arc::new(leaf_spans(id, &page.payload)?))
+        Parsed::Leaf(Arc::from(leaf_spans(id, &page.payload)?))
     } else {
         let (level, first_child, spans) = internal_spans(id, &page.payload)?;
-        Parsed::Internal(level, first_child, Arc::new(spans))
+        Parsed::Internal(level, first_child, Arc::from(spans))
     };
     PARSED.with_borrow_mut(|c| c[slot] = Some((Arc::downgrade(page), parsed.clone())));
     Ok(parsed)
@@ -520,9 +520,9 @@ fn child_of(first_child: PageId, spans: &[InternalSpan], i: usize) -> PageId {
 #[derive(Debug)]
 pub(crate) enum Frame {
     /// Internal node: children not yet visited are `next_child..=spans.len()`.
-    Internal { level: u16, first_child: PageId, spans: Arc<Vec<InternalSpan>>, next_child: usize },
+    Internal { level: u16, first_child: PageId, spans: Arc<[InternalSpan]>, next_child: usize },
     /// Leaf: entries not yet yielded are `next..spans.len()`.
-    Leaf { page: PageRef, spans: Arc<Vec<LeafSpan>>, next: usize },
+    Leaf { page: PageRef, spans: Arc<[LeafSpan]>, next: usize },
 }
 
 /// Descend from `start` (expected level `expected`) to a leaf, pushing a frame per level. At each

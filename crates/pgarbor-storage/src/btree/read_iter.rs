@@ -154,9 +154,9 @@ impl Iterator for RangeIter<'_> {
 #[derive(Debug)]
 enum RevFrame {
     /// Internal node: children not yet visited are `0..next_child` (walked right-to-left).
-    Internal { level: u16, first_child: PageId, spans: Arc<Vec<InternalSpan>>, next_child: usize },
+    Internal { level: u16, first_child: PageId, spans: Arc<[InternalSpan]>, next_child: usize },
     /// Leaf: entries not yet yielded are `0..next` (walked right-to-left).
-    Leaf { page: PageRef, spans: Arc<Vec<LeafSpan>>, next: usize },
+    Leaf { page: PageRef, spans: Arc<[LeafSpan]>, next: usize },
 }
 
 /// Descend from `start` (expected level `expected`) to a leaf, pushing a frame per level. At each

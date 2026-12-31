@@ -124,7 +124,7 @@ fn to_pgoutput_relation(rel: &LogicalRelation) -> PgOutputRelation {
             .iter()
             .filter(|c| !c.dropped)
             .map(|c| PgOutputColumn {
-                flags: if c.is_key { 0x01 } else { 0x00 },
+                flags: u8::from(c.is_key),
                 name: c.name.clone(),
                 type_oid: c.type_oid,
                 type_mod: c.type_mod,

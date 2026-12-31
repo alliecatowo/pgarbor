@@ -183,6 +183,7 @@ impl CopyParser<'_> {
                 statement,
                 overriding: staged.overriding,
                 cte_overriding: staged.cte_overriding,
+                table_layout: staged.table_layout.map(Box::new),
             }),
             Parsed::Extra(ExtraStatement::Unsupported { feature }) => Err(diag::unsupported_construct(&feature, None)),
             Parsed::Extra(_) => Err(PgError::internal("COPY query parsed as a utility statement")),

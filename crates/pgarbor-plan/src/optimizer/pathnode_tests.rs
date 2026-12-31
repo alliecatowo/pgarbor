@@ -2,7 +2,9 @@ use super::*;
 use crate::context::{PlanContext, PlanOptions};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
 use crate::optimizer::initsplan::{Clause, Problem};
-use crate::optimizer::pathnodes::{RelOptInfo, RelOptKind};
+use crate::optimizer::pathnodes::{AppendPath, JoinPath, PathNode, PlannerInfo, RelOptInfo, RelOptKind};
+use pgarbor_common::Result;
+use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::TypeId;
 
 fn mk_clause(serial: usize) -> Clause {

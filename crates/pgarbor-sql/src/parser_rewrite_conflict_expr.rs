@@ -1,6 +1,10 @@
 //! Constraint ordering, ON CONFLICT targets/expressions/WHERE, and qualified function names.
 
 use super::*;
+use crate::table_layout::{
+    SyntaxMarker, SyntaxMarkerEntry, CONFLICT_EXPR_PLACEHOLDER, CONFLICT_NO_TARGET_PLACEHOLDER,
+    CONFLICT_TARGET_PLACEHOLDER, CONFLICT_WHERE_PLACEHOLDER,
+};
 
 /// gram.y `ConstraintAttributeSpec` takes `NOT VALID` among the other attributes in any order, but sqlparser
 /// reads `NOT VALID` only after a whole table constraint. In an ALTER TABLE action, a `NOT VALID` that is
@@ -119,7 +123,12 @@ pub(super) fn not_valid_last(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     out
 }
 
-pub(super) fn mark_conflict_without_target(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// Insert a [`SyntaxMarker::ConflictNoTarget`] placeholder inference list into every `ON CONFLICT DO UPDATE`
+/// of an INSERT that has none, keyed by the `ON` keyword's exact `Span`.
+pub(super) fn mark_conflict_without_target(
+    toks: &[TokenWithSpan],
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let is_insert = has_insert(toks);
     if !is_insert {
         return toks.to_vec();
@@ -151,7 +160,8 @@ pub(super) fn mark_conflict_without_target(toks: &[TokenWithSpan]) -> Vec<TokenW
     for (conflict, on_span) in sites {
         out.extend_from_slice(&toks[at..=conflict]);
         out.push(TokenWithSpan::new(Token::LParen, on_span));
-        out.push(TokenWithSpan::new(Token::make_word(CONFLICT_NO_TARGET_MARKER, Some('"')), on_span));
+        syntax_markers.push(SyntaxMarkerEntry { span: on_span, marker: SyntaxMarker::ConflictNoTarget });
+        out.push(TokenWithSpan::new(Token::make_word(CONFLICT_NO_TARGET_PLACEHOLDER, Some('"')), on_span));
         out.push(TokenWithSpan::new(Token::RParen, on_span));
         at = conflict + 1;
     }
@@ -159,10 +169,11 @@ pub(super) fn mark_conflict_without_target(toks: &[TokenWithSpan]) -> Vec<TokenW
     out
 }
 
-/// Marks the opening of a nonempty inference list. sqlparser has no span for ConflictTarget.
-pub const CONFLICT_TARGET_MARKER: &str = "\0pgarbor conflict target\0";
-
-pub(super) fn mark_conflict_target_positions(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// Marks the opening `(` span of a nonempty inference list. sqlparser has no span for ConflictTarget.
+pub(super) fn mark_conflict_target_positions(
+    toks: &[TokenWithSpan],
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let mut sites = Vec::new();
     for on in 0..toks.len() {
         if bare_word(&toks[on].token).as_deref() != Some("ON") {
@@ -184,7 +195,8 @@ pub(super) fn mark_conflict_target_positions(toks: &[TokenWithSpan]) -> Vec<Toke
     for open in sites {
         let span = toks[open].span;
         out.extend_from_slice(&toks[at..=open]);
-        out.push(TokenWithSpan::new(Token::make_word(CONFLICT_TARGET_MARKER, Some('"')), span));
+        syntax_markers.push(SyntaxMarkerEntry { span, marker: SyntaxMarker::ConflictTarget });
+        out.push(TokenWithSpan::new(Token::make_word(CONFLICT_TARGET_PLACEHOLDER, Some('"')), span));
         out.push(TokenWithSpan::new(Token::Comma, span));
         at = open + 1;
     }
@@ -193,10 +205,14 @@ pub(super) fn mark_conflict_target_positions(toks: &[TokenWithSpan]) -> Vec<Toke
 }
 
 /// Rewrite the expression elements of the `ON CONFLICT (elem, ..)` inference lists of an INSERT into
-/// [`CONFLICT_EXPR_MARKER`] identifiers. A plain identifier element is left alone, and so is an element
-/// sqlparser does not read as one expression (its syntax error is reported as before). An element with
-/// trailing index options (operator class, ordering) is 0A000 SQL-27. Other statements are unchanged.
-pub(super) fn mark_conflict_expressions(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+/// exact-`Span` [`SyntaxMarker::ConflictExpr`] placeholders. A plain identifier element is left alone,
+/// and so is an element sqlparser does not read as one expression (its syntax error is reported as
+/// before). Other statements are unchanged.
+pub(super) fn mark_conflict_expressions(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let is_insert = has_insert(toks);
     if !is_insert {
         return Ok(toks.to_vec());
@@ -213,7 +229,7 @@ pub(super) fn mark_conflict_expressions(toks: &[TokenWithSpan], src: &SourceMap)
         }
         let Some(open) = next_significant(toks, conflict + 1) else { continue };
         if matches!(toks[open].token, Token::LParen) {
-            scan_conflict_elements(toks, open, src, &mut found)?;
+            scan_conflict_elements(toks, open, src, syntax_markers, &mut found)?;
         }
     }
     if found.is_empty() {
@@ -303,15 +319,14 @@ pub(super) fn substring_similar_args(toks: &[TokenWithSpan]) -> Vec<TokenWithSpa
     out
 }
 
-/// Name prefix of the marker identifier that stands for the `WHERE index_predicate` of an `ON CONFLICT
-/// (cols) WHERE pred` inference clause. sqlparser 0.63 has no field for it, so [`mark_conflict_where`]
-/// removes the predicate and appends this prefix plus the predicate's source text as one more element
-/// of the inference list; `binder::on_conflict` parses and binds it.
-pub const CONFLICT_WHERE_MARKER: &str = "\0pgarbor conflict where\0";
-
-/// Move the `WHERE index_predicate` that follows an `ON CONFLICT (..)` inference list into the list as a
-/// [`CONFLICT_WHERE_MARKER`] element. Other statements, and clauses without a predicate, are unchanged.
-pub(super) fn mark_conflict_where(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+/// Move the `WHERE index_predicate` that follows an `ON CONFLICT (..)` inference list into the list as an
+/// exact-`Span` [`SyntaxMarker::ConflictWhere`] placeholder. Other statements, and clauses without a
+/// predicate, are unchanged.
+pub(super) fn mark_conflict_where(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let is_insert = has_insert(toks);
     if !is_insert {
         return Ok(toks.to_vec());
@@ -380,9 +395,12 @@ pub(super) fn mark_conflict_where(toks: &[TokenWithSpan], src: &SourceMap) -> Re
         }
         let (start, _) = token_bytes(src, &toks[first].span)?;
         let (_, stop) = token_bytes(src, &toks[last].span)?;
-        let marker = format!("{CONFLICT_WHERE_MARKER}{}", src.slice(start, stop));
         let span = Span::new(toks[first].span.start, toks[last].span.end);
-        found.push((close, last, TokenWithSpan::new(Token::make_word(&marker, Some('"')), span)));
+        syntax_markers.push(SyntaxMarkerEntry {
+            span,
+            marker: SyntaxMarker::ConflictWhere(src.slice(start, stop).to_string()),
+        });
+        found.push((close, last, TokenWithSpan::new(Token::make_word(CONFLICT_WHERE_PLACEHOLDER, Some('"')), span)));
     }
     if found.is_empty() {
         return Ok(toks.to_vec());
@@ -408,6 +426,7 @@ pub(super) fn scan_conflict_elements(
     toks: &[TokenWithSpan],
     open: usize,
     src: &SourceMap,
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
     found: &mut Vec<(usize, usize, TokenWithSpan)>,
 ) -> Result<()> {
     let mut elem: Option<(usize, usize)> = None;
@@ -421,7 +440,7 @@ pub(super) fn scan_conflict_elements(
         }
         if depth == 0 && matches!(t, Token::RParen | Token::Comma) {
             if let Some((first, last)) = elem.take() {
-                conflict_element(toks, first, last, src, found)?;
+                conflict_element(toks, first, last, src, syntax_markers, found)?;
             }
             if matches!(t, Token::RParen) {
                 break;
@@ -470,12 +489,13 @@ pub(super) fn check_conflict_element_form(toks: &[TokenWithSpan], src: &SourceMa
 }
 
 /// One inference element spanning tokens `first..=last`: a plain identifier is kept; anything else must
-/// parse as one expression and is recorded for replacement by a [`CONFLICT_EXPR_MARKER`] identifier.
+/// parse as one expression and is recorded as a [`SyntaxMarker::ConflictExpr`] placeholder.
 pub(super) fn conflict_element(
     toks: &[TokenWithSpan],
     first: usize,
     last: usize,
     src: &SourceMap,
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
     found: &mut Vec<(usize, usize, TokenWithSpan)>,
 ) -> Result<()> {
     if first == last && matches!(toks[first].token, Token::Word(_)) {
@@ -522,15 +542,16 @@ pub(super) fn conflict_element(
     }
     let (start, _) = token_bytes(src, &toks[first].span)?;
     let (_, end) = token_bytes(src, &toks[last].span)?;
-    let marker = if opclass.is_empty() && order.is_empty() {
-        format!("{CONFLICT_EXPR_MARKER}{}", src.slice(start, end))
+    let expr = if opclass.is_empty() && order.is_empty() {
+        src.slice(start, end).to_string()
     } else {
         let expr_last = toks[..expr_end].iter().rposition(|t| !matches!(t.token, Token::Whitespace(_))).unwrap_or(first);
         let (_, expr_stop) = token_bytes(src, &toks[expr_last].span)?;
-        format!("{CONFLICT_EXPR_MARKER}{}\0{opclass}\0{order}", src.slice(start, expr_stop))
+        src.slice(start, expr_stop).to_string()
     };
     let span = Span::new(toks[first].span.start, toks[last].span.end);
-    found.push((first, last, TokenWithSpan::new(Token::make_word(&marker, Some('"')), span)));
+    syntax_markers.push(SyntaxMarkerEntry { span, marker: SyntaxMarker::ConflictExpr { expr, opclass, order } });
+    found.push((first, last, TokenWithSpan::new(Token::make_word(CONFLICT_EXPR_PLACEHOLDER, Some('"')), span)));
     Ok(())
 }
 

@@ -143,11 +143,12 @@ fn insert_column_entry_carries_its_source_text() {
     let sql = "insert into t (k, b[1:3], c . x, d) values (1, '{}', 5, 6)";
     let dialect = PostgreSqlDialect {};
     let toks = Tokenizer::new(&dialect, sql).tokenize_with_location().expect("tokenizes");
-    let marked = mark_subscript_targets(&toks, &SourceMap::new(sql)).expect("marks");
+    let mut markers = Vec::new();
+    let marked = mark_subscript_targets(&toks, &SourceMap::new(sql), &mut markers).expect("marks");
     let texts: Vec<String> = marked
         .iter()
-        .filter_map(|t| match &t.token {
-            Token::Word(w) => w.value.strip_prefix(INSERT_TARGET_MARKER).map(str::to_string),
+        .filter_map(|t| match markers.iter().find(|m| m.span == t.span).map(|m| &m.marker) {
+            Some(crate::table_layout::SyntaxMarker::InsertTarget(s)) => Some(s.clone()),
             _ => None,
         })
         .collect();
@@ -160,10 +161,19 @@ fn subscripted_targets_are_marked_only_in_target_lists() {
     let marked = |sql: &str| -> bool {
         let dialect = PostgreSqlDialect {};
         let toks = Tokenizer::new(&dialect, sql).tokenize_with_location().expect("tokenizes");
-        mark_subscript_targets(&toks, &SourceMap::new(sql))
+        let mut markers = Vec::new();
+        mark_subscript_targets(&toks, &SourceMap::new(sql), &mut markers)
             .expect("marks")
             .iter()
-            .any(|t| matches!(&t.token, Token::Word(w) if w.value.starts_with(SUBSCRIPT_TARGET_MARKER)))
+            .any(|t| {
+                matches!(
+                    markers.iter().find(|m| m.span == t.span).map(|m| &m.marker),
+                    Some(
+                        crate::table_layout::SyntaxMarker::SubscriptTarget
+                            | crate::table_layout::SyntaxMarker::InsertTarget(_)
+                    )
+                )
+            })
     };
     assert!(marked("update t set a[2] = 1, b[1:2][3] = 4 where k = 1"));
     assert!(marked("insert into t (k, b[1:3][1:3]) values (1, '{}')"));
@@ -393,8 +403,9 @@ mod tablesample_tests {
         ] {
             let toks = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().unwrap_or_default();
             assert!(!toks.is_empty());
-            let marked = mark_tablesample(toks.clone(), &SourceMap::new(sql));
-            assert!(marked.is_ok_and(|out| out == toks), "{sql}");
+            let mut markers = Vec::new();
+            let marked = mark_tablesample(toks.clone(), &SourceMap::new(sql), &mut markers);
+            assert!(marked.is_ok_and(|out| out == toks) && markers.is_empty(), "{sql}");
         }
     }
 

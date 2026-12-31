@@ -439,7 +439,7 @@ use self::rewrite_markers::*;
 use self::rewrite_constraints_expr::*;
 use self::rewrite_expr::*;
 
-pub use self::rewrite_storage::{IndexOpclassOpts, GROUP_DISTINCT_MARKER, FETCH_TIES_MARKER};
+pub use self::rewrite_storage::IndexOpclassOpts;
 pub use self::rewrite_ddl_fn::{FN_ATTR_COST, FN_ATTR_ROWS, FN_ATTR_LEAKPROOF, PCT_TYPE_MARKER, ALTER_TYPE_COLLATE_MARKER};
 pub use self::rewrite_lex::{VARIADIC_MARKER, SYMMETRIC_MARKER, UNNAMED_PARAM_MARKER, is_create_procedure_text};
 pub use self::rewrite_grant_routine::{
@@ -462,16 +462,6 @@ pub use self::rewrite_domain_ctas::{
     JSON_UNIQUE_KEYS_MARKER,
 };
 pub use self::rewrite_from_view::{ROWS_FROM_MARKER, ROWS_FROM_COLDEF_MARKER, STAR_MARKER, FORCE_QUOTE_ALL_MARKER};
-pub use self::rewrite_tablesample_conflict::{
-    TABLESAMPLE_MARKER,
-    REPEATABLE_MARKER,
-    SUBSCRIPT_TARGET_MARKER,
-    INSERT_TARGET_MARKER,
-    SUBSCRIPT_ASSIGN_MARKER,
-    CONFLICT_EXPR_MARKER,
-    CONFLICT_NO_TARGET_MARKER,
-};
-pub use self::rewrite_conflict_expr::{CONFLICT_TARGET_MARKER, CONFLICT_WHERE_MARKER};
 pub use self::rewrite_markers::{CURRENT_OF_MARKER, CTE_SEARCH_CYCLE_MARKER};
 pub use self::rewrite_constraints_expr::TABLE_NOT_NULL_MARKER;
 

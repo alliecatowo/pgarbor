@@ -1,6 +1,7 @@
 //! Storage parameter, GiST siglen, grouping-set, OID, fetch, and window-frame rewrites.
 
 use super::*;
+use crate::table_layout::{SyntaxMarker, SyntaxMarkerEntry, FETCH_TIES_PLACEHOLDER, GROUP_DISTINCT_PLACEHOLDER};
 
 /// The storage parameters of `WITH (..)` in CREATE TABLE, INDEX and VIEW, and of ALTER TABLE's `SET (..)` and
 /// `RESET (..)` actions (not of a parenthesis after those words in a query or an expression), in the form sqlparser 0.63
@@ -493,12 +494,9 @@ pub(super) fn create_table_oids(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Re
     Ok(out)
 }
 
-/// Marker identifier that leads the items of a `GROUP BY DISTINCT` clause.
-pub const GROUP_DISTINCT_MARKER: &str = "\0pgarbor group distinct\0";
-
-/// gram.y `group_clause`: `GROUP BY set_quantifier group_by_list`, which sqlparser does not read.
-/// `ALL` is the default and is dropped; `DISTINCT` becomes a leading marker item for the binder.
-pub(super) fn mark_group_quantifier(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// gram.y `group_clause`: `GROUP BY set_quantifier group_by_list`; `ALL` is dropped and `DISTINCT`
+/// becomes a leading exact-`Span` marker item.
+pub(super) fn mark_group_quantifier(toks: Vec<TokenWithSpan>, syntax_markers: &mut Vec<SyntaxMarkerEntry>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     let mut found: Vec<(usize, bool)> = Vec::new();
@@ -522,7 +520,8 @@ pub(super) fn mark_group_quantifier(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSp
     for (i, t) in toks.into_iter().enumerate() {
         match found.iter().find(|(at, _)| *at == i) {
             Some((_, true)) => {
-                out.push(TokenWithSpan::new(Token::make_word(GROUP_DISTINCT_MARKER, Some('"')), t.span));
+                syntax_markers.push(SyntaxMarkerEntry { span: t.span, marker: SyntaxMarker::GroupDistinct });
+                out.push(TokenWithSpan::new(Token::make_word(GROUP_DISTINCT_PLACEHOLDER, Some('"')), t.span));
                 out.push(TokenWithSpan::new(Token::Comma, t.span));
             }
             Some((_, false)) => {}
@@ -532,13 +531,9 @@ pub(super) fn mark_group_quantifier(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSp
     out
 }
 
-/// Name of the marker call that stands for the count of `FETCH FIRST (c_expr) ROWS WITH TIES`.
-pub const FETCH_TIES_MARKER: &str = "\0pgarbor fetch with ties\0";
-
-/// gram.y `select_fetch_first_value` is any `c_expr`, sqlparser reads only a literal. The
-/// parenthesized spelling (which view definitions print) becomes `LIMIT (..)`, the count of a
-/// `WITH TIES` clause inside a marker call.
-pub(super) fn rewrite_fetch_expression(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// gram.y `select_fetch_first_value` becomes `LIMIT (..)` (wrapped in an exact-`Span` marker call for
+/// `WITH TIES`), because sqlparser reads only a literal.
+pub(super) fn rewrite_fetch_expression(toks: Vec<TokenWithSpan>, syntax_markers: &mut Vec<SyntaxMarkerEntry>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     // (FETCH, FIRST, open paren, close paren, last token of the clause, with ties)
@@ -583,7 +578,8 @@ pub(super) fn rewrite_fetch_expression(toks: Vec<TokenWithSpan>) -> Vec<TokenWit
                     out.push(word_token("LIMIT", Keyword::LIMIT));
                 } else if i >= open && i <= close {
                     if i == open && ties {
-                        out.push(TokenWithSpan::new(Token::make_word(FETCH_TIES_MARKER, Some('"')), span));
+                        syntax_markers.push(SyntaxMarkerEntry { span, marker: SyntaxMarker::FetchWithTies });
+                        out.push(TokenWithSpan::new(Token::make_word(FETCH_TIES_PLACEHOLDER, Some('"')), span));
                     }
                     out.push(t);
                 } else if matches!(t.token, Token::Whitespace(_)) {

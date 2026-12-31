@@ -168,7 +168,7 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
                 out.push(BoundAssignment { targets: vec![col.assign_target()], value });
             }
             AssignmentTarget::Tuple(names)
-                if names.iter().any(|n| is_indirected_target(b, n, target) || matches!(super::insert_target::written_entry(n), Ok(Some(_)))) =>
+                if names.iter().any(|n| is_indirected_target(b, n, target) || matches!(super::insert_target::written_entry(b, n), Ok(Some(_)))) =>
             {
                 let (before, at) = (out.len(), seen.len());
                 let mut st = super::subscript_assign::AssignState {

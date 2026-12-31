@@ -449,7 +449,7 @@ impl RoutineStmt {
             fk_set_groups: Vec::new(),
             view_trailer: None,
             index_opclass_opts: Vec::new(),
-            table_layout: None,
+            table_layout: self.table_layout.clone(),
             schema_elements: Vec::new(),
             explained_cursor: None,
             overriding: self.overriding,

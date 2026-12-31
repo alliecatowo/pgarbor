@@ -92,12 +92,15 @@ pub fn bind_copy(b: &mut Binder, stmt: &CopyStmt) -> Result<BoundStatement> {
             b.scopes.pop();
             result?
         }
-        CopySourceAst::Query { statement, overriding, cte_overriding } => {
+        CopySourceAst::Query { statement, overriding, cte_overriding, table_layout } => {
             b.cte_overriding = cte_overriding.clone();
             // `DoCopy` reads the options only after the relation checks; a query has none, and
             // `BeginCopyTo` reads them before it analyzes the query.
             let resolved = resolve_options(&stmt.options, false)?;
-            let (bound, rule_requires) = bind_copy_query(b, statement, *overriding)?;
+            let outer_layout = std::mem::replace(&mut b.table_layout, table_layout.as_deref().cloned());
+            let copy_res = bind_copy_query(b, statement, *overriding);
+            b.table_layout = outer_layout;
+            let (bound, rule_requires) = copy_res?;
             requires = rule_requires;
             let output = bound
                 .result_columns()

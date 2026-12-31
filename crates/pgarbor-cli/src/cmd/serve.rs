@@ -333,6 +333,15 @@ const SERVED_SERVER_SETTINGS: &[&str] = &[
     "lc_monetary",
     "lc_numeric",
     "lc_time",
+    "hot_standby_feedback",
+    "primary_slot_name",
+    "log_connections",
+    "log_hostname",
+    "log_line_prefix",
+    "log_timezone",
+    "log_recovery_conflict_waits",
+    "log_startup_progress_interval",
+    "max_active_replication_origins",
 ];
 
 /// Extract the configured `--branch-ports START-END` range from `-c pgarbor.branch_ports=...`.
@@ -384,4 +393,35 @@ fn command_line_settings(raw: &[String]) -> CliResult<Vec<(String, String)>> {
         out.push((name.to_string(), table.show(name)?));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn served_server_settings_accepts_runtime_honored_gucs_and_rejects_unserved() {
+        let valid = [
+            "hot_standby_feedback=on",
+            "primary_slot_name=slot_1",
+            "log_connections=all",
+            "log_hostname=on",
+            "log_line_prefix=%m [%p] ",
+            "log_timezone=UTC",
+            "log_recovery_conflict_waits=on",
+            "log_startup_progress_interval=5s",
+            "max_active_replication_origins=4",
+        ];
+        for pair in valid {
+            let parsed = command_line_settings(&[pair.to_string()])
+                .unwrap_or_else(|e| panic!("expected {pair} to be accepted, got {e:?}"));
+            assert_eq!(parsed.len(), 1, "{pair}");
+        }
+        let err = command_line_settings(&["max_active_replication_origins=-1".to_string()])
+            .expect_err("negative max_active_replication_origins must be rejected");
+        assert!(err.message.contains("max_active_replication_origins"), "{}", err.message);
+        let unserved = command_line_settings(&["shared_buffers=256MB".to_string()])
+            .expect_err("unserved server setting must remain fail-closed");
+        assert_eq!(unserved.sqlstate.as_deref(), Some("0A000"), "{unserved:?}");
+    }
 }

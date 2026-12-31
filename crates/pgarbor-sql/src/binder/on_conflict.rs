@@ -8,11 +8,12 @@
 //!   keys EXACTLY match the inferred expressions (PG `infer_arbiter_indexes`), non-partial, immediate,
 //!   valid (use `env.snapshot().indexes_of(table)`); none -> 42P10 `there is no unique or
 //!   exclusion constraint matching the ON CONFLICT specification`. An expression element
-//!   (`ON CONFLICT (lower(a))`) reaches this module as a [`CONFLICT_EXPR_MARKER`] identifier carrying its
-//!   source text (the parser rewrites it, sqlparser 0.63 takes identifiers only); it is parsed, bound in
-//!   the target's scope and compared with the stored key expressions. A COLLATE element is 0A000 SQL-27.
+//!   (`ON CONFLICT (lower(a))`) reaches this module as an exact-`Span`
+//!   [`SyntaxMarker::ConflictExpr`] entry carrying its source text (the parser rewrites it,
+//!   sqlparser 0.63 takes identifiers only); it is parsed, bound in the target's scope and compared
+//!   with the stored key expressions. A COLLATE element is 0A000 SQL-27.
 //!   `WHERE index_predicate` (not representable in sqlparser 0.63's `ConflictTarget::Columns`) reaches
-//!   this module as a trailing [`CONFLICT_WHERE_MARKER`] identifier; a partial index qualifies only when
+//!   this module as a trailing [`SyntaxMarker::ConflictWhere`] entry; a partial index qualifies only when
 //!   the written predicate implies its predicate. `ConflictTarget::OnConstraint(name)` ->
 //!   the named unique/PK constraint's backing index (42704 `constraint "x" for table "t" does not
 //!   exist`, oracle; a CHECK constraint name: 42809 `constraint in ON CONFLICT clause has no associated
@@ -48,7 +49,8 @@ use super::scope::{add_namespace_for_range, add_namespace_item, add_range_entry,
 use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::ir::{AccessNeeded, Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, InferenceQual, PseudoRelation, RangeKind, TargetTable};
-use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_TARGET_MARKER, CONFLICT_WHERE_MARKER};
+use crate::parser::parse_expr_text;
+use crate::table_layout::SyntaxMarker;
 
 #[path = "on_conflict_eval.rs"]
 mod eval;
@@ -73,11 +75,13 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
         OnConflictAction::DoUpdate(du) => {
             // PG transformOnConflictArbiter (parse_clause.c): DO UPDATE needs an inference
             // specification or a constraint name. The clause position is not carried by sqlparser 0.63.
-            // The parser marks a missing inference list with CONFLICT_NO_TARGET_MARKER, whose span is
-            // the ON keyword.
+            // The parser marks a missing inference list with SyntaxMarker::ConflictNoTarget, whose
+            // span is the ON keyword.
             let marker = match &oc.conflict_target {
                 None => None,
-                Some(ConflictTarget::Columns(cols)) if cols.len() == 1 && cols[0].value.starts_with(CONFLICT_NO_TARGET_MARKER) => {
+                Some(ConflictTarget::Columns(cols))
+                    if cols.len() == 1 && b.syntax_marker(cols[0].span) == Some(&SyntaxMarker::ConflictNoTarget) =>
+                {
                     Some(b.pos_span(cols[0].span))
                 }
                 Some(_) => None,
@@ -135,19 +139,20 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
     let mut elements: Vec<BoundExpr> = Vec::with_capacity(idents.len());
     let mut quals: Vec<InferenceQual> = Vec::new();
     let (pos, idents) = match idents.split_first() {
-        Some((marker, rest)) if marker.value == CONFLICT_TARGET_MARKER => (b.pos_span(marker.span), rest),
+        Some((marker, rest)) if b.syntax_marker(marker.span) == Some(&SyntaxMarker::ConflictTarget) => {
+            (b.pos_span(marker.span), rest)
+        }
         _ => (None, idents),
     };
     for id in idents {
-        if let Some(text) = id.value.strip_prefix(CONFLICT_WHERE_MARKER) {
+        if let Some(SyntaxMarker::ConflictWhere(text)) = b.syntax_marker(id.span) {
+            let text = text.clone();
             // The predicate is bound as written: only an element's COLLATE says which index to match.
-            predicate = Some(bind_inference_text(b, parse_expr_text(text)?, id, target)?);
+            predicate = Some(bind_inference_text(b, parse_expr_text(&text)?, id, target)?);
             continue;
         }
-        if let Some(element) = id.value.strip_prefix(CONFLICT_EXPR_MARKER) {
-            let mut parts = element.split('\0');
-            let text = parts.next().unwrap_or_default();
-            let (opclass, order) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+        if let Some(SyntaxMarker::ConflictExpr { expr, opclass, order }) = b.syntax_marker(id.span) {
+            let (text, opclass, order) = (expr.clone(), opclass.clone(), *order);
             if !order.is_empty() {
                 let msg = format!("{order} is not allowed in ON CONFLICT clause");
                 let err = PgError::new(SqlState::INVALID_COLUMN_REFERENCE, msg);
@@ -156,8 +161,8 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
                     None => err,
                 });
             }
-            let (bound, collation) = bind_inference_expr(b, text, id, target)?;
-            let opclass = if opclass.is_empty() { 0 } else { resolve_inference_opclass(b, opclass)? };
+            let (bound, collation) = bind_inference_expr(b, &text, id, target)?;
+            let opclass = if opclass.is_empty() { 0 } else { resolve_inference_opclass(b, &opclass)? };
             if opclass != 0 || collation != 0 {
                 quals.push(InferenceQual { element: elements.len(), opclass, collation });
             }
@@ -394,7 +399,7 @@ fn resolve_inference_opclass(b: &mut Binder, text: &str) -> Result<Oid> {
 }
 
 /// Bind one expression element of an inference list. `text` is its source (see
-/// [`CONFLICT_EXPR_MARKER`]). Returns the expression and the collation written on it (0 = none). Errors
+/// [`SyntaxMarker::ConflictExpr`]). Returns the expression and the collation written on it (0 = none). Errors
 /// are positioned in the query, see [`rebase_position`].
 fn bind_inference_expr(b: &mut Binder, text: &str, id: &Ident, target: &TargetTable) -> Result<(BoundExpr, Oid)> {
     let (ast, collation) = match parse_expr_text(text)? {

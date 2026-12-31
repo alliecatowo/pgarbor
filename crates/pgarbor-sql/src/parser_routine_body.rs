@@ -303,7 +303,15 @@ fn at_next(e: PgError, next: Option<&TokenWithSpan>, src: &SourceMap) -> PgError
 
 fn body_stmt(stmt: &[TokenWithSpan], next: Option<&TokenWithSpan>, src: &SourceMap) -> Result<RoutineStmt> {
     let staged = stage_statement(src, stmt, 0, stmt.len()).map_err(|e| at_next(e, next, src))?;
-    Ok(RoutineStmt { is_return: false, parsed: staged.parsed, overriding: staged.overriding, cte_overriding: staged.cte_overriding, text: staged.text, byte_start: staged.byte_start })
+    Ok(RoutineStmt {
+        is_return: false,
+        parsed: staged.parsed,
+        overriding: staged.overriding,
+        cte_overriding: staged.cte_overriding,
+        table_layout: staged.table_layout,
+        text: staged.text,
+        byte_start: staged.byte_start,
+    })
 }
 
 /// `RETURN a_expr`: parsed as `SELECT a_expr`, then checked to be nothing more than that.
@@ -315,7 +323,7 @@ fn return_stmt(stmt: &[TokenWithSpan], next: Option<&TokenWithSpan>, src: &Sourc
             None => diag::syntax_error_eof(src.end_pos()),
         });
     }
-    let query = staged_select(expr, Some(keyword.span), next, src)?;
+    let (query, table_layout) = staged_select_with_layout(expr, Some(keyword.span), next, src)?;
     sole_expr(&query, expr, src)?;
     let last = stmt.last().unwrap_or(keyword);
     let (Some(byte_start), Some(byte_end)) = (src.byte_offset(keyword.span.start), src.byte_offset(last.span.end)) else {
@@ -326,6 +334,7 @@ fn return_stmt(stmt: &[TokenWithSpan], next: Option<&TokenWithSpan>, src: &Sourc
         parsed: Parsed::Ast(Box::new(Statement::Query(query))),
         overriding: None,
         cte_overriding: Vec::new(),
+        table_layout,
         text: src.slice(byte_start, byte_end).to_string(),
         byte_start,
     })
@@ -338,6 +347,15 @@ pub(super) fn staged_select(
     next: Option<&TokenWithSpan>,
     src: &SourceMap,
 ) -> Result<Box<Query>> {
+    staged_select_with_layout(expr, at, next, src).map(|(q, _)| q)
+}
+
+fn staged_select_with_layout(
+    expr: &[TokenWithSpan],
+    at: Option<Span>,
+    next: Option<&TokenWithSpan>,
+    src: &SourceMap,
+) -> Result<(Box<Query>, Option<crate::table_layout::TableLayout>)> {
     let first = expr.first().ok_or_else(|| PgError::internal("empty expression"))?;
     let span = at.unwrap_or_else(|| Span::new(first.span.start, first.span.start));
     let select = Word { value: "SELECT".to_string(), quote_style: None, keyword: Keyword::SELECT };
@@ -347,7 +365,7 @@ pub(super) fn staged_select(
     let staged = stage_statement(src, &toks, 0, toks.len()).map_err(|e| at_next(e, next, src))?;
     match staged.parsed {
         Parsed::Ast(stmt) => match *stmt {
-            Statement::Query(q) => Ok(q),
+            Statement::Query(q) => Ok((q, staged.table_layout)),
             _ => Err(fail_at_token(first, src)),
         },
         Parsed::Extra(_) => Err(fail_at_token(first, src)),

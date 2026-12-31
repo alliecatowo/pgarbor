@@ -249,7 +249,8 @@ pub(crate) fn consume_conflict_opclass_params(
 #[cfg(test)]
 mod tests {
     use super::consume_conflict_opclass_params;
-    use crate::parser::{parse, IndexOpclassOpts, Parsed, CONFLICT_EXPR_MARKER, CONFLICT_TARGET_MARKER};
+    use crate::parser::{parse, IndexOpclassOpts, Parsed};
+    use crate::table_layout::SyntaxMarker;
     use crate::source::SourceMap;
     use sqlparser::ast::{ConflictTarget, OnInsert, Statement};
     use sqlparser::dialect::PostgreSqlDialect;
@@ -312,8 +313,9 @@ mod tests {
         assert_eq!(e.message, "operator class gist_trgm_ops has no options");
     }
 
-    fn conflict_marker_of(sql: &str) -> String {
+    fn conflict_marker_of(sql: &str) -> (String, String, &'static str) {
         let stmts = parse(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let layout = stmts[0].table_layout.as_ref().unwrap_or_else(|| panic!("expected table_layout for {sql}"));
         match &stmts[0].parsed {
             Parsed::Ast(stmt) => match stmt.as_ref() {
                 Statement::Insert(ins) => match ins.on.as_ref() {
@@ -321,12 +323,14 @@ mod tests {
                         Some(ConflictTarget::Columns(cols)) => {
                             let col = cols
                                 .iter()
-                                .find(|c| !c.value.starts_with(CONFLICT_TARGET_MARKER))
+                                .find(|c| layout.syntax_marker(c.span) != Some(&SyntaxMarker::ConflictTarget))
                                 .unwrap_or_else(|| panic!("expected conflict element in {sql}: {cols:?}"));
-                            col.value
-                                .strip_prefix(CONFLICT_EXPR_MARKER)
-                                .unwrap_or_else(|| panic!("expected conflict marker in {sql}: {col:?}"))
-                                .to_string()
+                            match layout.syntax_marker(col.span) {
+                                Some(SyntaxMarker::ConflictExpr { expr, opclass, order }) => {
+                                    (expr.clone(), opclass.clone(), *order)
+                                }
+                                other => panic!("expected ConflictExpr marker for {sql}: {other:?}"),
+                            }
                         }
                         other => panic!("unexpected conflict target for {sql}: {other:?}"),
                     },
@@ -342,25 +346,25 @@ mod tests {
     fn on_conflict_opclass_params_parse() {
         assert_eq!(
             conflict_marker_of("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (foo=1)) DO NOTHING"),
-            "a\0int4_ops\0"
+            ("a".to_string(), "int4_ops".to_string(), "")
         );
         assert_eq!(
             conflict_marker_of(
                 "INSERT INTO t VALUES (1, 'a') ON CONFLICT (a pg_catalog.int4_ops (foo = 1, bar = 'x', baz = true, ns.k = -2, bare) ASC NULLS LAST) DO UPDATE SET b = excluded.b"
             ),
-            "a\0pg_catalog.int4_ops\0ASC/DESC"
+            ("a".to_string(), "pg_catalog.int4_ops".to_string(), "ASC/DESC")
         );
         assert_eq!(
             conflict_marker_of("INSERT INTO t VALUES (1, 'a') ON CONFLICT ((lower(b)) text_ops (opt)) DO NOTHING"),
-            "(lower(b))\0text_ops\0"
+            ("(lower(b))".to_string(), "text_ops".to_string(), "")
         );
         assert_eq!(
             conflict_marker_of("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops (ns.opt = +1.5) DESC) DO NOTHING"),
-            "a\0int4_ops\0ASC/DESC"
+            ("a".to_string(), "int4_ops".to_string(), "ASC/DESC")
         );
         assert_eq!(
             conflict_marker_of("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a COLLATE \"C\" int4_ops (foo = 1)) DO NOTHING"),
-            "a COLLATE \"C\"\0int4_ops\0"
+            ("a COLLATE \"C\"".to_string(), "int4_ops".to_string(), "")
         );
     }
 
@@ -388,7 +392,7 @@ mod tests {
         // In PG 18.7 gram.y, `a (foo=1)` parses as `func_expr_windowless` (call `a(foo = 1)`), not opclass params.
         assert_eq!(
             conflict_marker_of("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a (foo=1)) DO NOTHING"),
-            "a (foo=1)"
+            ("a (foo=1)".to_string(), String::new(), "")
         );
 
         let e = err("INSERT INTO t VALUES (1, 'a') ON CONFLICT (a int4_ops ()) DO NOTHING");

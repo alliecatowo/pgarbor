@@ -75,7 +75,8 @@ pub(super) fn stage_tokens(
     let toks = spell_operator_runs(toks, src)?;
     let toks = prefix_qualified_operators(toks, src);
     let toks = parenthesize_operator_subscripts(toks);
-    let toks = mark_tablesample(toks, src)?;
+    let mut syntax_markers = Vec::new();
+    let toks = mark_tablesample(toks, src, &mut syntax_markers)?;
     let toks = at_local(toks);
     let toks = drop_group_as_role(toks);
     let toks = set_role_as_parameter(toks);
@@ -135,7 +136,7 @@ pub(super) fn stage_tokens(
         let toks = strip_legacy_operator_options(toks);
         let toks = interval_precision_literals(toks);
         let toks = function_cost_attrs(toks);
-        let toks = strip_frame_exclusion(prepare_frame_offsets(mark_group_quantifier(rewrite_fetch_expression(toks))));
+        let toks = strip_frame_exclusion(prepare_frame_offsets(mark_group_quantifier(rewrite_fetch_expression(toks, &mut syntax_markers), &mut syntax_markers)));
         let toks = create_table_oids(toks, src)?;
         let toks = crate::temporal_keys::mark(toks, src)?;
         let toks = flatten_nested_grouping_sets(grouping_elements_in_parens(toks));
@@ -175,9 +176,13 @@ pub(super) fn stage_tokens(
         }
         let (ast_toks, set_groups) = fk_set_opts::extract(&ast_toks);
         fk_set_groups = set_groups;
-        let (stmt, alter_ops) = parse_ast_chunk(&ast_toks, src)?;
+        let (stmt, alter_ops, ast_markers) = parse_ast_chunk(&ast_toks, src)?;
         if !alter_ops.is_empty() {
             table_layout.get_or_insert_with(TableLayout::default).alter_ops = alter_ops;
+        }
+        syntax_markers.extend(ast_markers);
+        if !syntax_markers.is_empty() {
+            table_layout.get_or_insert_with(TableLayout::default).syntax_markers = syntax_markers;
         }
         Parsed::Ast(Box::new(stmt))
     };
@@ -258,7 +263,7 @@ pub(crate) struct Staged {
     index_opclass_opts: Vec<IndexOpclassOpts>,
     pub(crate) overriding: Option<crate::ir::stmt::Overriding>,
     pub(crate) cte_overriding: CteOverriding,
-    table_layout: Option<TableLayout>,
+    pub(crate) table_layout: Option<TableLayout>,
     schema_elements: Vec<Staged>,
     pub(super) explained_cursor: Option<crate::ir::stmt::CursorPlan>,
     pub(crate) text: String,

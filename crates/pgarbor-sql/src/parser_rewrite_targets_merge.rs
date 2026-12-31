@@ -1,6 +1,10 @@
 //! Data-modifying targets, subscript assignments, POLICY options, and MERGE/CTE OVERRIDING.
 
 use super::*;
+use crate::table_layout::{
+    SyntaxMarker, SyntaxMarkerEntry, INSERT_TARGET_PLACEHOLDER, SUBSCRIPT_ASSIGN_PLACEHOLDER,
+    SUBSCRIPT_TARGET_PLACEHOLDER,
+};
 
 /// The data-modifying statements a command holds, as (keyword, end): the command itself, also below
 /// `PREPARE .. AS` and `EXPLAIN`, and those of a `WITH` list, main statement and bodies alike.
@@ -50,10 +54,13 @@ pub(super) fn data_modifying_statements(toks: &[TokenWithSpan]) -> Vec<(usize, u
 }
 
 /// Rewrite the indirected column targets of UPDATE `SET` lists, of INSERT column lists and of the
-/// `ON CONFLICT .. DO UPDATE SET` list of an INSERT, so that sqlparser accepts them (see
-/// [`SUBSCRIPT_TARGET_MARKER`]). Every other token is unchanged, so a statement without such a target
-/// is returned as it is.
-pub(super) fn mark_subscript_targets(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+/// `ON CONFLICT .. DO UPDATE SET` list of an INSERT into exact-`Span` [`SyntaxMarker`] placeholders.
+/// Every other token is unchanged, so a statement without such a target is returned as it is.
+pub(super) fn mark_subscript_targets(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let mut found: Vec<IndirectedTarget> = Vec::new();
     for (head, end) in data_modifying_statements(toks) {
         scan_statement_targets(&toks[..end], head, &mut found);
@@ -70,17 +77,24 @@ pub(super) fn mark_subscript_targets(toks: &[TokenWithSpan], src: &SourceMap) ->
         if whole_entry {
             let (start, _) = token_bytes(src, &toks[name].span)?;
             let (_, end) = token_bytes(src, &toks[last].span)?;
-            let marker = format!("{INSERT_TARGET_MARKER}{}", src.slice(start, end));
+            let span = toks[name].span;
+            syntax_markers.push(SyntaxMarkerEntry {
+                span,
+                marker: SyntaxMarker::InsertTarget(src.slice(start, end).to_string()),
+            });
             out.extend_from_slice(&toks[at..name]);
-            out.push(TokenWithSpan::new(Token::make_word(&marker, Some('"')), toks[name].span));
+            out.push(TokenWithSpan::new(Token::make_word(INSERT_TARGET_PLACEHOLDER, Some('"')), span));
         } else {
+            let target_span = toks[first].span;
+            syntax_markers.push(SyntaxMarkerEntry { span: target_span, marker: SyntaxMarker::SubscriptTarget });
             out.extend_from_slice(&toks[at..first]);
-            out.push(TokenWithSpan::new(Token::Period, toks[first].span));
-            out.push(TokenWithSpan::new(Token::make_word(SUBSCRIPT_TARGET_MARKER, Some('"')), toks[first].span));
+            out.push(TokenWithSpan::new(Token::Period, target_span));
+            out.push(TokenWithSpan::new(Token::make_word(SUBSCRIPT_TARGET_PLACEHOLDER, Some('"')), target_span));
             if let Some((eq, end)) = assigned_value_extent(toks, last) {
                 let span = toks[eq].span;
+                syntax_markers.push(SyntaxMarkerEntry { span, marker: SyntaxMarker::SubscriptAssign });
                 out.extend_from_slice(&toks[last + 1..=eq]);
-                out.push(TokenWithSpan::new(Token::make_word(SUBSCRIPT_ASSIGN_MARKER, Some('"')), span));
+                out.push(TokenWithSpan::new(Token::make_word(SUBSCRIPT_ASSIGN_PLACEHOLDER, Some('"')), span));
                 out.push(TokenWithSpan::new(Token::LParen, span));
                 out.extend_from_slice(&toks[name..=last]);
                 out.push(TokenWithSpan::new(Token::Comma, span));

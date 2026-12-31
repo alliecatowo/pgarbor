@@ -167,6 +167,7 @@ pub(super) fn bind_action(ctx: &BindContext, rel: &Relation, text: &str, storing
     let mut b = Binder::new(ctx, &raw.source);
     b.identity_groups = raw.identity_groups.iter().cloned().collect();
     b.overriding = raw.overriding;
+    b.table_layout = raw.table_layout.clone();
     b.check_as = Some(rel.owner);
     b.storing_definition = storing;
     let ast = match &raw.parsed {
@@ -665,6 +666,7 @@ fn bind_select_rule(
     }
     let mark = b.deps.len();
     let mut sub = Binder::new(b.ctx, &raw.source);
+    sub.table_layout = raw.table_layout.clone();
     let mut bq = bind_subselect(&mut sub, &query, &[])?;
     b.notices.append(&mut sub.notices);
     check_result_list(b, rel, bq.output.iter().map(|c| (c.name.as_str(), c.ty)), true)?;
