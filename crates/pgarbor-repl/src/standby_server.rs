@@ -159,7 +159,8 @@ impl StandbyReadServer {
             s.request_stop();
             s.registry.terminate_all();
         }
-        if let Some(h) = self.accept_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let accept_thread = self.accept_thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = accept_thread {
             let _ = h.join();
         }
         for s in &all {

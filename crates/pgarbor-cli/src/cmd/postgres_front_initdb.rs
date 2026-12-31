@@ -100,7 +100,7 @@ pub fn run_initdb_d_scripts(
     let mut count = 0usize;
     for path in paths {
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.ends_with(".sql") {
+        if path.extension().is_some_and(|e| e == "sql") {
             log(&format!("LOG:  running init script {}", path.display()));
             let sql = std::fs::read_to_string(&path)
                 .map_err(|e| CliError::io(&format!("could not read \"{}\"", path.display()), &e))?;
@@ -128,7 +128,7 @@ pub fn run_initdb_d_scripts(
                 "INITDB-COMPRESSED",
                 format!("compressed init script \"{name}\" in {}", initdb_d.display()),
             )));
-        } else if name.ends_with(".sh") {
+        } else if path.extension().is_some_and(|e| e == "sh") {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -183,7 +183,7 @@ fn has_shell_init_scripts(initdb_d: &Path) -> bool {
     };
     entries.flatten().any(|e| {
         let p = e.path();
-        p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.ends_with(".sh"))
+        p.is_file() && p.extension().is_some_and(|e| e == "sh")
     })
 }
 

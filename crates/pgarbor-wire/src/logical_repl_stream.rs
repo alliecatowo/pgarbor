@@ -29,7 +29,7 @@ use super::{now_pg_us, now_unix_ms, send_cmd_error, server_int_guc};
 /// Keepalive idle interval during `START_REPLICATION`.
 pub(super) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 /// Default `wal_sender_timeout` (PostgreSQL 18.7 default: 60000 ms; 0 disables).
-pub(super) const DEFAULT_WAL_SENDER_TIMEOUT: Duration = Duration::from_secs(60);
+pub(super) const DEFAULT_WAL_SENDER_TIMEOUT: Duration = Duration::from_mins(1);
 /// Wait interval between checking for new committed logical changes.
 const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(25);
 

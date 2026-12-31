@@ -51,7 +51,7 @@ pub(super) fn load_sql_arg(arg: &str) -> CliResult<String> {
         return std::fs::read_to_string(p)
             .map_err(|e| CliError::io(&format!("could not read {}", p.display()), &e));
     }
-    if arg.ends_with(".sql") && !arg.chars().any(char::is_whitespace) {
+    if p.extension().is_some_and(|e| e == "sql") && !arg.chars().any(char::is_whitespace) {
         return Err(CliError::not_found(format!("SQL file \"{arg}\" does not exist")));
     }
     Ok(arg.to_string())

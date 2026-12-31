@@ -259,8 +259,8 @@ pub(crate) fn spawn_branch_sweep(
     let sweep_db = db.clone();
     let sweep_interval = quota
         .idle_ttl
-        .map(|ttl| ttl.clamp(Duration::from_secs(1), Duration::from_secs(60)))
-        .unwrap_or(Duration::from_secs(60));
+        .map(|ttl| ttl.clamp(Duration::from_secs(1), Duration::from_mins(1)))
+        .unwrap_or(Duration::from_mins(1));
     std::thread::Builder::new()
         .name("pgarbor-branch-sweep".into())
         .spawn(move || {

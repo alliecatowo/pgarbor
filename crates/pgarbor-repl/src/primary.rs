@@ -242,7 +242,8 @@ impl ReplicationServer {
     pub fn shutdown(&self) -> Result<()> {
         self.stop.store(true, Ordering::Release);
         self.hub.request_stop();
-        if let Some(h) = self.accept_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let accept_thread = self.accept_thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(h) = accept_thread {
             let _ = h.join();
         }
         let handles = std::mem::take(&mut *self.workers.lock().unwrap_or_else(|e| e.into_inner()));

@@ -262,7 +262,7 @@ fn missing_file(path: &Path) -> CliError {
 /// The `.pga` file in the directory of `path` whose name is closest to the name of `path`.
 fn nearby_database(path: &Path) -> Option<std::path::PathBuf> {
     let name = path.file_name()?.to_str()?;
-    let typed = if name.ends_with(".pga") { name.to_string() } else { format!("{name}.pga") };
+    let typed = if path.extension().is_some_and(|e| e == "pga") { name.to_string() } else { format!("{name}.pga") };
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -270,7 +270,7 @@ fn nearby_database(path: &Path) -> Option<std::path::PathBuf> {
     let names: Vec<String> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|candidate| candidate.ends_with(".pga"))
+        .filter(|candidate| Path::new(candidate).extension().is_some_and(|e| e == "pga"))
         .collect();
     // The name without its `.pga` suffix, typed alone, is the file that exists.
     if names.contains(&typed) {

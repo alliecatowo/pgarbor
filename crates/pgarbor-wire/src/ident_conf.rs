@@ -375,7 +375,7 @@ fn expand_dir(
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else { continue };
         // PG 18.7 ignores dotfiles and files not ending in `.conf`.
-        if name_str.starts_with('.') || !name_str.ends_with(".conf") {
+        if name_str.starts_with('.') || !Path::new(name_str).extension().is_some_and(|e| e == "conf") {
             continue;
         }
         let path = entry.path();
