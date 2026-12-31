@@ -14,14 +14,14 @@ type Levels<'a> = Vec<&'a [RangeEntry]>;
 
 /// The fields of `value`, an expression of the query being bound.
 pub(super) fn fields_of(b: &Binder<'_>, value: &BoundExpr) -> Option<Fields> {
-    let levels: Levels<'_> = b.scopes.iter().map(|s| &s.range_table[..]).collect();
+    let levels: Levels<'_> = b.scopes.iter().map(|s| s.range_table.as_slice()).collect();
     expand(b, &levels, value).or_else(|| super::cte_search::depth_record_fields(b, &levels, value))
 }
 
 /// The fields of each `record` output column of a WITH query, by column position.
 pub(super) fn of_outputs(b: &Binder<'_>, query: &BoundQuery) -> Vec<(usize, Fields)> {
     let QueryBody::Select(select) = &query.body else { return Vec::new() };
-    let mut levels: Levels<'_> = b.scopes.iter().map(|s| &s.range_table[..]).collect();
+    let mut levels: Levels<'_> = b.scopes.iter().map(|s| s.range_table.as_slice()).collect();
     levels.push(&select.range_table);
     let outputs = select.target_list.iter().filter(|t| !t.junk);
     outputs

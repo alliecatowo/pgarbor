@@ -358,7 +358,7 @@ pub(super) fn level_column_names(env: &pgarbor_catalog::CatalogEnv, from: &[From
                 if let Some(given) = using.assigned.get(&(i, j)) {
                     *name = given.clone();
                 } else if !name.is_empty() {
-                    let above = using.above.get(i).map_or(&[][..], |a| &a[..]);
+                    let above = using.above.get(i).map_or(&[][..], Vec::as_slice);
                     *name = unique_name(name, |n| {
                         taken.iter().chain(above).chain(&using.level).any(|t| t == n)
                     });

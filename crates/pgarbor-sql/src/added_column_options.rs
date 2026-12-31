@@ -1,14 +1,13 @@
 //! `ALTER TABLE .. ADD COLUMN name type OPTIONS (..)`: sqlparser has no `OPTIONS` there, so the clause
-//! travels to the binder as a `CHECK` that calls [`MARKER`] with the names and values in turn.
+//! travels to the binder as a `CHECK` that calls [`ADDED_COLUMN_OPTIONS_PLACEHOLDER`] with the names and
+//! values in turn, backed by [`SyntaxMarker::AddedColumnOptions`] at the placeholder's exact span.
 
 use sqlparser::tokenizer::{Token, TokenWithSpan};
 
 use pgarbor_common::Result;
 
 use crate::SourceMap;
-
-/// The function name that stands for the options; it holds a NUL, which no identifier can.
-pub const MARKER: &str = "\0pgarbor column options";
+use crate::table_layout::{ADDED_COLUMN_OPTIONS_PLACEHOLDER, SyntaxMarker, SyntaxMarkerEntry};
 
 /// Words that start the column constraints, which the options come before.
 const CONSTRAINT_WORDS: [&str; 10] =
@@ -22,7 +21,11 @@ fn word(t: &TokenWithSpan) -> Option<String> {
 }
 
 /// Rewrite the clause in every `ADD [COLUMN]` action of an `ALTER TABLE`.
-pub(crate) fn mark(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+pub(crate) fn mark(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let significant: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let is = |k: usize, w: &str| significant.get(k).is_some_and(|&i| word(&toks[i]).as_deref() == Some(w));
     let token = |k: usize| significant.get(k).map(|&i| &toks[i].token);
@@ -72,7 +75,8 @@ pub(crate) fn mark(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenW
                 out.extend_from_slice(&toks[copied..first]);
                 push(&mut out, Token::make_keyword("CHECK"));
                 push(&mut out, Token::LParen);
-                push(&mut out, Token::make_word(MARKER, Some('"')));
+                push(&mut out, Token::make_word(ADDED_COLUMN_OPTIONS_PLACEHOLDER, Some('"')));
+                syntax_markers.push(SyntaxMarkerEntry { span, marker: SyntaxMarker::AddedColumnOptions });
                 push(&mut out, Token::LParen);
                 for (n, option) in options.into_iter().enumerate() {
                     if n > 0 {

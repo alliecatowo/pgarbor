@@ -157,7 +157,7 @@ impl Reader {
             && self.stack.last().is_some_and(|parent| parent.name == "ArrayExpr");
         if node.name != "Const" {
             // Whether the list held constants or parameters, and how many, does not count.
-            let values = if squashed { &[][..] } else { &node.values[..] };
+            let values = if squashed { &[][..] } else { node.values.as_slice() };
             for (field, value) in values {
                 hash = hash_bytes(hash, field.as_deref().unwrap_or("").as_bytes());
                 hash = hash_bytes(hash, &value.to_le_bytes());

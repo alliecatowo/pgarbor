@@ -193,7 +193,7 @@ pub(super) fn bind_select_in_scope(
     if let Err(e) = group::check_grouping(b, &group_by, &target_list, having.as_ref(), &windows, has_aggs) {
         // PG checks the locking clauses of the query before its aggregates.
         if let Some(lock) = locks.first() {
-            let clause = locking::decode(lock)?.0.clause();
+            let clause = locking::decode(b.table_layout.as_ref(), lock)?.0.clause();
             check_lockable(&distinct, &group_by, having.is_some(), has_aggs, false, false, clause)?;
         }
         return Err(e);
@@ -274,15 +274,18 @@ fn mark_locked(entry: &mut RangeEntry) {
 }
 
 /// PG refuses a locking clause on a set operation, or on one of its arms, before it looks at the rest.
-pub(in crate::binder) fn refuse_locks_in_set_operation(locks: &[LockClause]) -> Result<()> {
+pub(in crate::binder) fn refuse_locks_in_set_operation(
+    layout: Option<&crate::table_layout::TableLayout>,
+    locks: &[LockClause],
+) -> Result<()> {
     let Some(lock) = locks.first() else { return Ok(()) };
-    Err(diag::locking_not_allowed(locking::decode(lock)?.0.clause(), "UNION/INTERSECT/EXCEPT", None))
+    Err(diag::locking_not_allowed(locking::decode(layout, lock)?.0.clause(), "UNION/INTERSECT/EXCEPT", None))
 }
 
 pub(super) fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Result<Vec<LockingClause>> {
     let mut out: Vec<LockingClause> = Vec::with_capacity(locks.len());
     for lock in locks {
-        let (strength, names) = locking::decode(lock)?;
+        let (strength, names) = locking::decode(b.table_layout.as_ref(), lock)?;
         let clause = strength.clause();
         match &site {
             LockSite::Values => {
@@ -299,7 +302,7 @@ pub(super) fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<
         let mut of: Vec<u32> = Vec::with_capacity(names.len());
         if let LockSite::Select(s, join_aliases) = &site {
             for id in names {
-                if locking::is_qualified(id) {
+                if locking::is_qualified(b.table_layout.as_ref(), id) {
                     let message = format!("{clause} must specify unqualified relation names");
                     return Err(diag::syntax(message, b.pos_span(id.span)));
                 }

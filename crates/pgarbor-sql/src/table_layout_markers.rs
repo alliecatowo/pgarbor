@@ -54,6 +54,10 @@ pub const STAR_PLACEHOLDER: &str = "pgarbor_star";
 pub const XML_PLACEHOLDER: &str = "pgarbor_xml";
 pub const IS_DOCUMENT_PLACEHOLDER: &str = "pgarbor_is_document";
 pub const FROM_EXPR_PLACEHOLDER: &str = "pgarbor_from_expr";
+pub const ADDED_COLUMN_OPTIONS_PLACEHOLDER: &str = "pgarbor_column_options";
+pub const WITHOUT_OVERLAPS_PLACEHOLDER: &str = "pgarbor_without_overlaps";
+pub const LOCK_PLACEHOLDER: &str = "pgarbor_lock";
+pub const LOCK_QUALIFIED_PLACEHOLDER: &str = "pgarbor_lock_qualified";
 
 /// Typed payload of a parser rewrite placeholder keyed by its exact token [`Span`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -163,6 +167,16 @@ pub enum SyntaxMarker {
     },
     /// Wrapper function standing for a `func_expr_common_subexpr` written as a FROM item.
     FromExpr,
+    /// Synthetic `CHECK (<placeholder>(name, value, ...))` carrying `ADD COLUMN ... OPTIONS (...)`.
+    AddedColumnOptions,
+    /// Operator class placeholder marking `WITHOUT OVERLAPS` on a primary/unique key column.
+    WithoutOverlaps,
+    /// Marks the final column identifier of a foreign key preceded by `PERIOD`.
+    PeriodColumn,
+    /// Leading qualifier part carrying the lock strength of a rewritten `FOR ...` clause.
+    LockStrength(crate::ir::LockStrength),
+    /// Listed relation name in `FOR ... OF` that included a schema qualifier.
+    LockQualified,
 }
 
 /// A typed syntax rewrite marker paired with its synthetic placeholder token span.

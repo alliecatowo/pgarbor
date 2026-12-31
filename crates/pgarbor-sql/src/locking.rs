@@ -19,14 +19,11 @@ use crate::source::SourceMap;
 use crate::names::fold_ident;
 use crate::strict_check::colid;
 use crate::syntax_error::token_problem;
-
-const MARKER: &str = "\0pgarbor lock ";
-/// Stands for a listed name with a schema. PostgreSQL refuses it only after the checks of the query.
-const QUALIFIED: &str = "\0pgarbor qualified";
+use crate::table_layout::{LOCK_PLACEHOLDER, LOCK_QUALIFIED_PLACEHOLDER, SyntaxMarker, SyntaxMarkerEntry, TableLayout};
 
 /// Whether the clause lists this name with a schema.
-pub(crate) fn is_qualified(name: &Ident) -> bool {
-    name.value == QUALIFIED
+pub(crate) fn is_qualified(layout: Option<&TableLayout>, name: &Ident) -> bool {
+    layout.and_then(|l| l.syntax_marker(name.span)) == Some(&SyntaxMarker::LockQualified)
 }
 
 /// The rest of a `qualified_name` from the period at `sig[i]` on. Returns the index after it; more than three
@@ -83,7 +80,13 @@ struct Item {
 }
 
 /// The locking item that starts with the `FOR` at `at`.
-fn item_at(sig: &[&TokenWithSpan], words: &[String], at: usize, src: &SourceMap) -> Result<Option<Item>> {
+fn item_at(
+    sig: &[&TokenWithSpan],
+    words: &[String],
+    at: usize,
+    src: &SourceMap,
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Result<Option<Item>> {
     if words.get(at).is_none_or(|w| w != "FOR") {
         return Ok(None);
     }
@@ -99,8 +102,13 @@ fn item_at(sig: &[&TokenWithSpan], words: &[String], at: usize, src: &SourceMap)
             if sig.get(end).is_some_and(|t| t.token == Token::Period) {
                 end = qualified_rest(sig, name, src)?;
                 qualified = true;
-                let marker = Word { value: QUALIFIED.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword };
+                let marker = Word {
+                    value: LOCK_QUALIFIED_PLACEHOLDER.to_string(),
+                    quote_style: Some('"'),
+                    keyword: Keyword::NoKeyword,
+                };
                 names.push(TokenWithSpan::new(Token::Word(marker), sig[name].span));
+                syntax_markers.push(SyntaxMarkerEntry { span: sig[name].span, marker: SyntaxMarker::LockQualified });
             } else {
                 names.push(sig[name].clone());
             }
@@ -178,7 +186,11 @@ fn limit_end(sig: &[&TokenWithSpan], words: &[String], at: usize) -> usize {
 }
 
 /// Rewrite the clauses sqlparser cannot read (module docs); everything else is unchanged.
-pub(crate) fn rewrite(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+pub(crate) fn rewrite(
+    toks: Vec<TokenWithSpan>,
+    src: &SourceMap,
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let index: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let sig: Vec<&TokenWithSpan> = index.iter().map(|&i| &toks[i]).collect();
     let words: Vec<String> = sig
@@ -199,7 +211,7 @@ pub(crate) fn rewrite(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
             TokenWithSpan::new(Token::Word(Word { value: value.to_string(), quote_style, keyword }), span)
         };
         let mut clause: Vec<TokenWithSpan> = Vec::new();
-        while let Some(item) = item_at(&sig, &words, i, src)? {
+        while let Some(item) = item_at(&sig, &words, i, src, syntax_markers)? {
             let plain = matches!(item.strength, LockStrength::Update | LockStrength::Share);
             if plain && !item.qualified && item.names.len() <= 1 {
                 clause.extend(toks[place(i)..place(item.end)].iter().cloned());
@@ -211,7 +223,8 @@ pub(crate) fn rewrite(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
                     LockStrength::Share | LockStrength::KeyShare => word("SHARE", None, Keyword::SHARE, at),
                 });
                 clause.push(word("OF", None, Keyword::OF, at));
-                clause.push(word(&format!("{MARKER}{}", item.strength.clause()), Some('"'), Keyword::NoKeyword, at));
+                clause.push(word(LOCK_PLACEHOLDER, Some('"'), Keyword::NoKeyword, at));
+                syntax_markers.push(SyntaxMarkerEntry { span: at, marker: SyntaxMarker::LockStrength(item.strength) });
                 for name in item.names {
                     clause.push(TokenWithSpan::new(Token::Period, name.span));
                     clause.push(name);
@@ -263,7 +276,7 @@ pub(crate) fn rewrite(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
 }
 
 /// Strength and `OF` names of a parsed clause.
-pub(crate) fn decode(lock: &LockClause) -> Result<(LockStrength, Vec<&Ident>)> {
+pub(crate) fn decode<'a>(layout: Option<&TableLayout>, lock: &'a LockClause) -> Result<(LockStrength, Vec<&'a Ident>)> {
     let plain = match lock.lock_type {
         LockType::Update => LockStrength::Update,
         LockType::Share => LockStrength::Share,
@@ -275,13 +288,11 @@ pub(crate) fn decode(lock: &LockClause) -> Result<(LockStrength, Vec<&Ident>)> {
             ObjectNamePart::Function(_) => return Err(PgError::internal("locking clause names a function")),
         }
     }
-    let Some(marked) = names.first().and_then(|id| id.value.strip_prefix(MARKER)) else {
+    let Some(SyntaxMarker::LockStrength(strength)) =
+        names.first().and_then(|id| layout.and_then(|l| l.syntax_marker(id.span)))
+    else {
         return Ok((plain, names));
     };
-    let strength = [LockStrength::Update, LockStrength::NoKeyUpdate, LockStrength::Share, LockStrength::KeyShare]
-        .into_iter()
-        .find(|s| s.clause() == marked)
-        .ok_or_else(|| PgError::internal("unknown locking clause marker"))?;
     names.remove(0);
-    Ok((strength, names))
+    Ok((*strength, names))
 }

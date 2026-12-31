@@ -12,16 +12,11 @@ use super::super::stored;
 use super::{column_name_of, ident_list, key_deferrability, ConstraintTableCtx};
 use crate::diag;
 use crate::ir::ColumnRef;
-use crate::temporal_keys::PERIOD;
+use crate::table_layout::SyntaxMarker;
 
-/// The names of a foreign key's columns, and whether the last one was written with `PERIOD`.
-fn period_columns(mut columns: Vec<String>) -> (Vec<String>, bool) {
-    let name = columns.last().and_then(|c| c.strip_prefix(PERIOD)).map(str::to_string);
-    let period = name.is_some();
-    if let (Some(name), Some(last)) = (name, columns.last_mut()) {
-        *last = name;
-    }
-    (columns, period)
+/// Whether the last column in a foreign key column list was written with `PERIOD`.
+fn has_period_column(b: &Binder, cols: &[sqlparser::ast::Ident]) -> bool {
+    cols.last().is_some_and(|id| b.syntax_marker(id.span) == Some(&SyntaxMarker::PeriodColumn))
 }
 
 /// `ON DELETE` / `ON UPDATE` action (absent = NO ACTION).
@@ -95,8 +90,9 @@ pub(super) fn fk_spec(
         b.env.resolve_relation(qn.schema.as_deref(), &qn.name)?.oid
     };
 
-    let (columns, period) = period_columns(columns);
-    let (ref_columns, ref_period) = period_columns(ident_list(b, &fk.referred_columns));
+    let period = has_period_column(b, &fk.columns);
+    let ref_columns = ident_list(b, &fk.referred_columns);
+    let ref_period = has_period_column(b, &fk.referred_columns);
     let one_sided = match (period, ref_period) {
         (false, true) => Some("foreign key uses PERIOD on the referenced table but not the referencing table"),
         (true, false) if !ref_columns.is_empty() => {

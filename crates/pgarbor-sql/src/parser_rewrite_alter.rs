@@ -169,12 +169,16 @@ pub(super) fn inherit_alter_at(toks: &[TokenWithSpan], i: usize) -> Option<(usiz
 
 /// Rewrite the expression subcommands of `ALTER TABLE` into placeholder tokens backed by typed
 /// [`AlterOpEntry`] records. Every other statement is unchanged.
-pub(super) fn mark_expression_alters(toks: &[TokenWithSpan], src: &SourceMap) -> Result<(Vec<TokenWithSpan>, Vec<AlterOpEntry>)> {
+pub(super) fn mark_expression_alters(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Result<(Vec<TokenWithSpan>, Vec<AlterOpEntry>)> {
     let head: Vec<String> = toks.iter().filter_map(|t| bare_word(&t.token)).take(2).collect();
     if !matches!(head.as_slice(), [a, b] if a == "ALTER" && b == "TABLE") {
         return Ok((toks.to_vec(), Vec::new()));
     }
-    let toks = &crate::added_column_options::mark(toks, src)?;
+    let toks = &crate::added_column_options::mark(toks, src, syntax_markers)?;
     let mut out = Vec::with_capacity(toks.len());
     let mut entries = Vec::new();
     let mut i = 0;
