@@ -16,7 +16,7 @@ type Files = { current: ArrayBuffer; previous: ArrayBuffer };
 type Report = { directory: Branch[]; inspection: Inspection };
 type Pair = { before: Report; after: Report };
 
-function Scope({ before, after }: Pair) {
+function Scope({ before, after, preview }: Pair & { preview: boolean }) {
   const names = (r: Report) => new Set(r.directory.map((b) => b.name));
   const snapshots = (r: Report) =>
     new Set(
@@ -59,7 +59,7 @@ function Scope({ before, after }: Pair) {
             .filter((v) => !from.has(v))
             .map((v) => (
               <p key={v} className="break-all text-emerald-700">
-                Restored · {display(v)}
+                {preview ? "Added" : "Restored"} · {display(v)}
               </p>
             ))}
         </div>
@@ -107,7 +107,8 @@ export function InspectionDiff({
   );
 }
 
-function Comparison({
+export function Comparison({
+  preview,
   current,
   previous,
   branch,
@@ -115,6 +116,13 @@ function Comparison({
   children,
 }: Files & {
   children?: React.ReactNode;
+  preview?: {
+    name: string;
+    id: string;
+    revision: number;
+    baseline: number;
+    source: number;
+  };
   branch: string;
   select: (name: string) => void;
 }) {
@@ -168,7 +176,7 @@ function Comparison({
     return (
       <p role="alert">
         Could not inspect this branch. Close the comparison and check both files
-        before restoring.
+        before continuing.
       </p>
     );
   if (!pair) return <p role="status">Comparing both saves locally…</p>;
@@ -179,7 +187,7 @@ function Comparison({
 
   return (
     <>
-      <Scope {...pair} />
+      <Scope {...pair} preview={!!preview} />
       <label className="grid min-w-0 gap-1 text-xs font-medium">
         Compare a shared branch
         <select
@@ -195,6 +203,34 @@ function Comparison({
         </select>
       </label>
       <InspectionDiff before={before.inspection} after={after.inspection} />
+      {preview && (
+        <button
+          type="button"
+          className="text-sm font-medium underline"
+          onClick={() => {
+            const report = {
+              format: "pgarbor-preview-review-v1",
+              preview,
+              branch,
+              projectBranches: before.directory.map((b) => b.name),
+              previewBranches: after.directory.map((b) => b.name),
+              changes: changes(before.inspection, after.inspection),
+              rowImpact: after.inspection.impact,
+            };
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(
+              new Blob([JSON.stringify(report, null, 2)], {
+                type: "application/json",
+              }),
+            );
+            a.download = "preview-review.json";
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+          }}
+        >
+          Download comparison
+        </button>
+      )}
       {children}
     </>
   );

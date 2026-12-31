@@ -386,6 +386,10 @@ Try a migration or recover missing records on a private copy of your current or 
 3. Choose **Projects → Download** to keep the full file. Open it locally with the [dashboard](/docs/dashboard/). Check the branch before running queries.
 4. Delete the preview when finished. You can keep two at once. Access ends after 24 hours or on project deletion. There is no automatic merge back into the source.
 
+**Compare with project.** As the owner, open **Database previews → Compare with project**. The left side is the selected project revision. The right side is the saved preview. The original save is selected when retained. For an uploaded backup or an expired source, the comparison starts from the project revision displayed in Projects. Differences can include later edits to the project.
+
+Select a shared branch to inspect public columns, indexes, constraints and row counts. **Download comparison** exports revision identifiers, branch names, definition changes and row impact as JSON. Definitions may contain sensitive values. This report cannot restore a database. Use **Download** for the complete saved preview. Comparison reads both files into disposable browser workers. Reopen and refresh to check newer saves. Unsaved edits and staged migrations are excluded.
+
 **Before deleting a preview.** Use the trash button to check the saved revision, app credentials and team review decisions. The console also flags staged migrations, imported SQL and unused Vercel audience reservations. **Download saved database** keeps the saved branches and snapshots. Export the migration receipt and preserve review notes separately. Staged changes are outside the download.
 
 Choose **Delete preview** to permanently remove this copy and end its grants. The source project, repository connection and pull request stay in place. A GitHub check pinned to the removed copy will fail. If the preview or its access changes while the dialog is open, choose **Review again**. For a newer saved revision, cancel and refresh the preview list. Expiration and automated cleanup still run on their own schedule.
