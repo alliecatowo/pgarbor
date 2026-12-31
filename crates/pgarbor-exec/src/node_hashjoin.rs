@@ -473,6 +473,8 @@ impl TableData {
 
 #[path = "node_hashjoin_build.rs"]
 mod build;
+#[path = "node_hashjoin_build_int.rs"]
+mod build_int;
 #[path = "node_hashjoin_probe.rs"]
 mod probe;
 

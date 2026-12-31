@@ -6,7 +6,7 @@ use std::ops::Bound;
 
 use pgarbor_catalog::index_am::VectorMetric;
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::Datum;
 
 use super::codec::{
@@ -108,9 +108,15 @@ impl HnswNode {
         let mut buf = Vec::with_capacity(4 + payload.len() + 4 + self.neighbors.len() * 16);
         buf.extend_from_slice(&self.level.to_le_bytes());
         buf.extend_from_slice(&payload);
-        buf.extend_from_slice(&(self.neighbors.len() as u32).to_le_bytes());
+        let n_layers = u32::try_from(self.neighbors.len()).map_err(|_| {
+            PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "HNSW node layer count exceeds u32 limit")
+        })?;
+        buf.extend_from_slice(&n_layers.to_le_bytes());
         for layer in &self.neighbors {
-            buf.extend_from_slice(&(layer.len() as u32).to_le_bytes());
+            let n_edges = u32::try_from(layer.len()).map_err(|_| {
+                PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "HNSW node neighbor count exceeds u32 limit")
+            })?;
+            buf.extend_from_slice(&n_edges.to_le_bytes());
             for &id in layer {
                 buf.extend_from_slice(&id.to_le_bytes());
             }

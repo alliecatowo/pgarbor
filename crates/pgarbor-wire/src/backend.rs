@@ -293,7 +293,9 @@ pub fn encode_backend(msg: &Backend, codec: TextCodec, out: &mut Vec<u8>) -> Res
             }
             Backend::ReadyForQuery(status) => w.put_u8(status.byte()),
             Backend::RowDescription(fields) => {
-                w.put_i16(fields.len() as i16);
+                let n = i16::try_from(fields.len())
+                    .map_err(|_| limit("too many columns for wire format"))?;
+                w.put_i16(n);
                 for field in fields {
                     w.put_text(codec, &field.name)?;
                     w.put_u32(field.table_oid);
@@ -305,11 +307,15 @@ pub fn encode_backend(msg: &Backend, codec: TextCodec, out: &mut Vec<u8>) -> Res
                 }
             }
             Backend::DataRow(values) => {
-                w.put_i16(values.len() as i16);
+                let n = i16::try_from(values.len())
+                    .map_err(|_| limit("too many columns for wire format"))?;
+                w.put_i16(n);
                 for value in values {
                     match value {
                         Some(bytes) => {
-                            w.put_i32(bytes.len() as i32);
+                            let len = i32::try_from(bytes.len())
+                                .map_err(|_| limit("value too long for wire format"))?;
+                            w.put_i32(len);
                             w.put_bytes(bytes);
                         }
                         None => w.put_i32(-1),
@@ -345,7 +351,9 @@ pub fn encode_backend(msg: &Backend, codec: TextCodec, out: &mut Vec<u8>) -> Res
                 w.put_text(codec, payload)?;
             }
             Backend::ParameterDescription(params) => {
-                w.put_i16(params.len() as u16 as i16);
+                let n = u16::try_from(params.len())
+                    .map_err(|_| limit("too many parameters for wire format"))? as i16;
+                w.put_i16(n);
                 for oid in params {
                     w.put_u32(*oid);
                 }
@@ -354,7 +362,9 @@ pub fn encode_backend(msg: &Backend, codec: TextCodec, out: &mut Vec<u8>) -> Res
             | Backend::CopyOutResponse(response)
             | Backend::CopyBothResponse(response) => {
                 w.put_u8(response.overall_format);
-                w.put_i16(response.column_formats.len() as i16);
+                let n = i16::try_from(response.column_formats.len())
+                    .map_err(|_| limit("too many COPY columns for wire format"))?;
+                w.put_i16(n);
                 for format in &response.column_formats {
                     w.put_i16(*format);
                 }
@@ -362,7 +372,9 @@ pub fn encode_backend(msg: &Backend, codec: TextCodec, out: &mut Vec<u8>) -> Res
             Backend::CopyData(data) => w.put_bytes(data),
             Backend::NegotiateProtocolVersion { newest_minor, unrecognized } => {
                 w.put_u32(*newest_minor);
-                w.put_u32(unrecognized.len() as u32);
+                let n = u32::try_from(unrecognized.len())
+                    .map_err(|_| limit("too many unrecognized protocol options"))?;
+                w.put_u32(n);
                 for option in unrecognized {
                     w.put_cstr(option);
                 }
@@ -445,5 +457,61 @@ mod tests {
             .err();
         assert_eq!(err.map(|e| e.into_inner().message), Some("too many parameters".into()));
         assert_eq!(out, vec![7, 8, 9]);
+    }
+
+    #[test]
+    fn wire_format_count_limits_enforced() {
+        let mut out = vec![1, 2];
+        let field = RowField {
+            name: "c".into(), table_oid: 0, column_attnum: 0, type_oid: 23,
+            type_len: 4, type_mod: -1, format: 0,
+        };
+        let err = encode_backend(
+            &Backend::RowDescription(vec![field; 32_768]),
+            TextCodec::default(),
+            &mut out,
+        )
+        .err();
+        assert_eq!(err.as_ref().map(|e| e.sqlstate.code()), Some("54000"));
+        assert_eq!(out, vec![1, 2]);
+
+        let err = encode_backend(
+            &Backend::DataRow(vec![None; 32_768]),
+            TextCodec::default(),
+            &mut out,
+        )
+        .err();
+        assert_eq!(err.as_ref().map(|e| e.sqlstate.code()), Some("54000"));
+        assert_eq!(out, vec![1, 2]);
+
+        let mut param_out = Vec::new();
+        assert!(encode_backend(
+            &Backend::ParameterDescription(vec![23; 65_535]),
+            TextCodec::default(),
+            &mut param_out,
+        )
+        .is_ok());
+        assert_eq!(u16::from_be_bytes([param_out[5], param_out[6]]), 65_535);
+
+        let err = encode_backend(
+            &Backend::ParameterDescription(vec![23; 65_536]),
+            TextCodec::default(),
+            &mut out,
+        )
+        .err();
+        assert_eq!(err.as_ref().map(|e| e.sqlstate.code()), Some("54000"));
+        assert_eq!(out, vec![1, 2]);
+
+        let err = encode_backend(
+            &Backend::CopyOutResponse(CopyResponse {
+                overall_format: 0,
+                column_formats: vec![0; 32_768],
+            }),
+            TextCodec::default(),
+            &mut out,
+        )
+        .err();
+        assert_eq!(err.as_ref().map(|e| e.sqlstate.code()), Some("54000"));
+        assert_eq!(out, vec![1, 2]);
     }
 }

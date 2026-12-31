@@ -21,7 +21,7 @@ use crate::rowver::Version;
 use crate::runtime::{Executor, Row, RowSource};
 use crate::tabledesc::TableDesc;
 
-use super::exec::{check_moved_system, check_routed_system, mark_modified};
+use super::helpers::{check_moved_system, check_routed_system, mark_modified};
 
 /// 21000 for a MERGE that updates or deletes the same target row twice (PG `ExecMergeMatched`).
 pub(crate) fn merge_twice() -> PgError {

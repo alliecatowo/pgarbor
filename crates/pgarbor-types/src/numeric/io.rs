@@ -429,10 +429,16 @@ pub fn to_binary(n: &Numeric) -> Result<Vec<u8>> {
         weight = 0;
     }
     let sign = if neg && !groups.is_empty() { SIGN_NEG } else { SIGN_POS };
+    let nd = u16::try_from(groups.len()).map_err(|_| {
+        PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "numeric value exceeds binary digit group limit")
+    })?;
+    let w = i16::try_from(weight).map_err(|_| {
+        PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "numeric weight exceeds binary format range")
+    })?;
     let dscale = scale.min(NUMERIC_MAX_DSCALE) as u16;
     let mut out = Vec::with_capacity(8 + groups.len() * 2);
-    out.extend_from_slice(&(groups.len() as u16).to_be_bytes());
-    out.extend_from_slice(&(weight as i16).to_be_bytes());
+    out.extend_from_slice(&nd.to_be_bytes());
+    out.extend_from_slice(&w.to_be_bytes());
     out.extend_from_slice(&sign.to_be_bytes());
     out.extend_from_slice(&dscale.to_be_bytes());
     for g in groups {
@@ -626,6 +632,30 @@ mod tests {
         assert_eq!(e.message, "invalid digit in external \"numeric\" value");
         let e = from_binary(&[0, 0, 0, 0, 0, 0, 0x40, 0]).unwrap_err();
         assert_eq!(e.message, "invalid scale in external \"numeric\" value");
+    }
+
+    #[test]
+    fn binary_weight_overflow() {
+        // 1e131072 has weight 32768 (> i16::MAX)
+        let too_large = Numeric::Finite(BigDecimal::new(BigInt::from(1), -131_072));
+        let e = to_binary(&too_large).unwrap_err();
+        assert_eq!(e.sqlstate, SqlState::NUMERIC_VALUE_OUT_OF_RANGE);
+        assert_eq!(e.message, "numeric weight exceeds binary format range");
+
+        // 1e-131076 has weight -32769 (< i16::MIN)
+        let too_small = Numeric::Finite(BigDecimal::new(BigInt::from(1), 131_076));
+        let e = to_binary(&too_small).unwrap_err();
+        assert_eq!(e.sqlstate, SqlState::NUMERIC_VALUE_OUT_OF_RANGE);
+        assert_eq!(e.message, "numeric weight exceeds binary format range");
+
+        // Boundary values remain encodable with exact i16 weights.
+        let max_w = Numeric::Finite(BigDecimal::new(BigInt::from(1), -131_068));
+        let enc_max = to_binary(&max_w).unwrap();
+        assert_eq!(&enc_max[2..4], &i16::MAX.to_be_bytes());
+
+        let min_w = Numeric::Finite(BigDecimal::new(BigInt::from(1), 131_072));
+        let enc_min = to_binary(&min_w).unwrap();
+        assert_eq!(&enc_min[2..4], &i16::MIN.to_be_bytes());
     }
 
     #[test]

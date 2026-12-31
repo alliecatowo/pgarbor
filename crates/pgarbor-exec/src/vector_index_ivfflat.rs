@@ -5,7 +5,7 @@ use std::ops::Bound;
 
 use pgarbor_catalog::index_am::VectorMetric;
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::contrib::vector::Sparsevec;
 
 use super::codec::{
@@ -29,17 +29,19 @@ pub(super) fn load_ivfflat_meta(ex: &mut Executor, idx_oid: Oid) -> Result<Optio
     }
 }
 
-pub(super) fn nearest_centroid(metric: VectorMetric, centroids: &[Elem], elem: &Elem) -> u32 {
+pub(super) fn nearest_centroid(metric: VectorMetric, centroids: &[Elem], elem: &Elem) -> Result<u32> {
     let mut best_id = 0u32;
     let mut best_dist = f64::INFINITY;
     for (i, c) in centroids.iter().enumerate() {
         let d = elem_distance(metric, elem, c);
         if d < best_dist {
             best_dist = d;
-            best_id = i as u32;
+            best_id = u32::try_from(i).map_err(|_| {
+                PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "IVFFlat centroid index exceeds u32 limit")
+            })?;
         }
     }
-    best_id
+    Ok(best_id)
 }
 
 pub(super) fn load_centroids(ex: &mut Executor, idx_oid: Oid, n_lists: u32, is_bit: bool) -> Result<Vec<Elem>> {
@@ -63,9 +65,12 @@ pub(super) fn ivfflat_insert_elem(
     // Idempotent replace if already indexed.
     ivfflat_delete_id(ex, idx_oid, rowid)?;
     let encoded = elem.encode_bytes()?;
+    let lists = u32::try_from(info.lists).map_err(|_| {
+        PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "IVFFlat list count exceeds u32 limit")
+    })?;
     let Some(mut meta) = load_ivfflat_meta(ex, idx_oid)? else {
         let meta = IvfflatMeta {
-            lists: info.lists as u32,
+            lists,
             metric: metric_to_u8(info.metric),
             n_lists: 1,
             count: 1,
@@ -82,7 +87,7 @@ pub(super) fn ivfflat_insert_elem(
         meta.n_lists = 1;
         0
     } else {
-        nearest_centroid(info.metric, &centroids, &elem)
+        nearest_centroid(info.metric, &centroids, &elem)?
     };
     ex.txn().put(&list_entry_key(idx_oid, list_id, rowid), &encoded)?;
     ex.txn().put(&rev_key(idx_oid, rowid), &list_id.to_be_bytes())?;
@@ -113,9 +118,12 @@ pub(super) fn ivfflat_build_from_rows(
     info: VectorIndexInfo,
     rows: &[(u64, Elem)],
 ) -> Result<u64> {
+    let lists = u32::try_from(info.lists).map_err(|_| {
+        PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "IVFFlat list count exceeds u32 limit")
+    })?;
     if rows.is_empty() {
         let meta = IvfflatMeta {
-            lists: info.lists as u32,
+            lists,
             metric: metric_to_u8(info.metric),
             n_lists: 0,
             count: 0,
@@ -176,7 +184,7 @@ pub(super) fn ivfflat_build_from_rows(
                     if v.len() != dim {
                         continue;
                     }
-                    let cid = nearest_centroid(info.metric, &centroids, el);
+                    let cid = nearest_centroid(info.metric, &centroids, el)?;
                     if assign[i] != cid {
                         assign[i] = cid;
                         changed = true;
@@ -212,7 +220,7 @@ pub(super) fn ivfflat_build_from_rows(
                     if sp.dim != dim {
                         continue;
                     }
-                    let cid = nearest_centroid(info.metric, &centroids, el);
+                    let cid = nearest_centroid(info.metric, &centroids, el)?;
                     if assign[i] != cid {
                         assign[i] = cid;
                         changed = true;
@@ -255,7 +263,7 @@ pub(super) fn ivfflat_build_from_rows(
                     if *rl != blen || bytes.len() < nbytes {
                         continue;
                     }
-                    let cid = nearest_centroid(info.metric, &centroids, el);
+                    let cid = nearest_centroid(info.metric, &centroids, el)?;
                     if assign[i] != cid {
                         assign[i] = cid;
                         changed = true;
@@ -289,17 +297,23 @@ pub(super) fn ivfflat_build_from_rows(
     }
 
     for (i, c) in centroids.iter().enumerate() {
-        ex.txn().put(&centroid_key(idx_oid, i as u32), &c.encode_bytes()?)?;
+        let list_id = u32::try_from(i).map_err(|_| {
+            PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "IVFFlat centroid index exceeds u32 limit")
+        })?;
+        ex.txn().put(&centroid_key(idx_oid, list_id), &c.encode_bytes()?)?;
     }
     for (i, &(rowid, ref v)) in rows.iter().enumerate() {
         let list_id = assign[i];
         ex.txn().put(&list_entry_key(idx_oid, list_id, rowid), &v.encode_bytes()?)?;
         ex.txn().put(&rev_key(idx_oid, rowid), &list_id.to_be_bytes())?;
     }
+    let n_lists = u32::try_from(k).map_err(|_| {
+        PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "IVFFlat list count exceeds u32 limit")
+    })?;
     let meta = IvfflatMeta {
-        lists: info.lists as u32,
+        lists,
         metric: metric_to_u8(info.metric),
-        n_lists: k as u32,
+        n_lists,
         count: rows.len() as u64,
     };
     ex.txn().put(&meta_key(idx_oid), &meta.encode())?;
@@ -393,11 +407,13 @@ impl IvfflatSearch {
         };
 
         let centroids = load_centroids(ex, self.idx_oid, meta.n_lists, is_bit)?;
-        let mut ranked: Vec<(f64, u32)> = centroids
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (elem_distance(self.metric, &self.q_elem, c), i as u32))
-            .collect();
+        let mut ranked: Vec<(f64, u32)> = Vec::with_capacity(centroids.len());
+        for (i, c) in centroids.iter().enumerate() {
+            let list_id = u32::try_from(i).map_err(|_| {
+                PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "IVFFlat centroid index exceeds u32 limit")
+            })?;
+            ranked.push((elem_distance(self.metric, &self.q_elem, c), list_id));
+        }
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         self.ranked_lists = ranked.into_iter().map(|(_, id)| id).collect();
         if self.ranked_lists.is_empty() {
