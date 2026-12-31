@@ -16,7 +16,7 @@ fn clause(expr: BoundExpr) -> Clause {
         left: Relids::EMPTY,
         right: Relids::EMPTY,
         joins: false,
-        families: Rc::new(Vec::new()),
+        families: Rc::from([]),
         hashes: false,
         left_class: None,
         right_class: None,

@@ -22,7 +22,7 @@ fn mk_clause(serial: usize) -> Clause {
         left: Relids::one(1),
         right: Relids::one(2),
         joins: true,
-        families: Rc::new(Vec::new()),
+        families: Rc::from([]),
         hashes: false,
         left_class: None,
         right_class: None,

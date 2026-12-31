@@ -131,7 +131,7 @@ fn reads_dropped_semijoin_col_drops_non_key_and_keeps_key() -> Result<()> {
         left: Relids::EMPTY,
         right: Relids::EMPTY,
         joins: true,
-        families: Rc::new(Vec::new()),
+        families: Rc::from([]),
         hashes: true,
         left_class: None,
         right_class: None,

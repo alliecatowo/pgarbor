@@ -285,7 +285,7 @@ impl PlannerInfo {
     /// PG `create_seqscan_plan`, `create_indexscan_plan`, `create_bitmap_scan_plan`, `create_tidscan_plan`: the table read
     /// as [`crate::index::choices`] says.
     fn create_scan_plan(&mut self, st: &mut PlannerState, best_path: &Path, scan: &ScanPath) -> Result<PlanNode> {
-        let wanted = Wanted { keys: scan.names.as_ref().clone(), loops: scan.loops, pick: Some(scan.pick.clone()), ..Wanted::default() };
+        let wanted = Wanted { keys: scan.names.to_vec(), loops: scan.loops, pick: Some(scan.pick.clone()), ..Wanted::default() };
         let mut node = match &scan.of {
             Scanned::Table(plan) => {
                 st.wanted = Some(wanted);

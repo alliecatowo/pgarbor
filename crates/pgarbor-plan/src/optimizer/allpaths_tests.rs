@@ -92,7 +92,7 @@ fn mixed_partial_and_nonpartial_append_builds_parallel_append() -> Result<()> {
             parallel_safe: true,
             parallel_workers: 0,
             parallel_aware: false,
-            ..root.blank_path(cid, PathNode::Scan(ScanPath { of: Scanned::Table(Rc::clone(&lp)), names: Rc::new(Vec::new()), loops: None, pick: Pick::Seq, searches: false }))
+            ..root.blank_path(cid, PathNode::Scan(ScanPath { of: Scanned::Table(Rc::clone(&lp)), names: Rc::from([]), loops: None, pick: Pick::Seq, searches: false }))
         };
         add_path(&mut root.rels[cid], seq);
         if let Some(w) = workers {
@@ -104,7 +104,7 @@ fn mixed_partial_and_nonpartial_append_builds_parallel_append() -> Result<()> {
                 parallel_safe: true,
                 parallel_workers: w,
                 parallel_aware: true,
-                ..root.blank_path(cid, PathNode::Scan(ScanPath { of: Scanned::Table(Rc::clone(&lp)), names: Rc::new(Vec::new()), loops: None, pick: Pick::Seq, searches: false }))
+                ..root.blank_path(cid, PathNode::Scan(ScanPath { of: Scanned::Table(Rc::clone(&lp)), names: Rc::from([]), loops: None, pick: Pick::Seq, searches: false }))
             };
             add_partial_path(&mut root.rels[cid], pseq);
         }

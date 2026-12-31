@@ -164,7 +164,7 @@ pub(crate) struct Clause {
     /// An operator between two disjoint sets of members.
     pub joins: bool,
     /// Btree families in which the operator is the equality. Empty if a merge join cannot use it.
-    pub families: Rc<Vec<pgarbor_common::Oid>>,
+    pub families: Rc<[pgarbor_common::Oid]>,
     pub hashes: bool,
     pub left_class: Option<usize>,
     pub right_class: Option<usize>,

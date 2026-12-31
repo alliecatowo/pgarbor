@@ -294,7 +294,7 @@ pub(crate) enum PathNode {
 pub(crate) struct ScanPath {
     pub of: Scanned,
     /// What [`crate::index::choices`] was asked with, and its answer.
-    pub names: Rc<Vec<SortKeySpec>>,
+    pub names: Rc<[SortKeySpec]>,
     pub loops: Option<f64>,
     pub pick: Pick,
     /// An index finds the partners of an outer row by all conditions with it.

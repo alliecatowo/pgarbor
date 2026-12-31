@@ -32,7 +32,7 @@ mod indxpath_join;
 struct Reading {
     scan: LogicalScan,
     of: Scanned,
-    names: Rc<Vec<SortKeySpec>>,
+    names: Rc<[SortKeySpec]>,
     loops: Option<f64>,
     rows: f64,
     required_outer: Relids,
@@ -54,7 +54,7 @@ impl PlannerInfo {
             r.pathlist = vec![Rc::new(path)];
             return Ok(());
         }
-        let names = Rc::new(self.names(rel, id)?);
+        let names = Rc::from(self.names(rel, id)?);
         let lateral = self.rels[rel].lateral_relids;
         let catalog = crate::system_index::scans_by_index(&scan, &table);
         let mut current = false;

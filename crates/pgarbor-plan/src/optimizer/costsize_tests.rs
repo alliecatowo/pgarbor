@@ -281,7 +281,7 @@ fn hash_bucket_stats_uses_simple_rel_filtered_rows() -> Result<()> {
         joins: true,
         filters: false,
         constant: false,
-        families: Rc::new(vec![1976]),
+        families: Rc::from([1976]),
         hashes: true,
         security: 0,
         left_class: None,

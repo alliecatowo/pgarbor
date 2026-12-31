@@ -442,7 +442,7 @@ fn recorded_distinct_rounds_negative_stadistinct_and_caps_computed_subplan() -> 
         left: Relids::one(1),
         right: Relids::one(2),
         joins: true,
-        families: Rc::new(Vec::new()),
+        families: Rc::from([]),
         hashes: true,
         left_class: None,
         right_class: None,

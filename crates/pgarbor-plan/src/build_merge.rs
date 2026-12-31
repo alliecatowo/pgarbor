@@ -140,7 +140,7 @@ fn inner_source_marker_rt(st: &PlannerState, m: &BoundMerge) -> Option<u32> {
                 let _ = first_plain_leaf(st, m, &j.right)?;
                 Some(left)
             }
-            _ => None,
+            pgarbor_sql::ir::FromItem::Join(_) => None,
         }
     }
     match &m.source {

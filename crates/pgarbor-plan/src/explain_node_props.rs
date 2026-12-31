@@ -102,7 +102,6 @@ fn push_node_kind_props(
 ) -> Result<()> {
     let NodePropCtx {
         level,
-        below: _,
         input,
         windows,
         sc_scan,
@@ -112,6 +111,7 @@ fn push_node_kind_props(
         pend_const,
         pend_var,
         verbose,
+        ..
     } = *ctx;
     match &node.kind {
         NodeKind::Filter(f) if f.gate => {
