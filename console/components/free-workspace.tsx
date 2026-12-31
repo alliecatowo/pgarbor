@@ -24,6 +24,7 @@ import { RequestEmail } from "./email-login";
 import { WorkplaceLogin } from "./workplace-login";
 import { githubLogin } from "./github-login";
 import { RecoverPassword } from "./account-recovery";
+import { AccountRemoval } from "./account-removal";
 import { AccountSecurity } from "./account-security";
 import { reviewTarget, ReviewLanding } from "./review-link";
 import { CloudTeams, type SharedProject } from "./cloud-teams";
@@ -1318,50 +1319,17 @@ export default function FreeWorkspace() {
                   Delete work profile
                 </Button>
               ) : (
-                <details className="text-sm">
-                  <summary>Delete account</summary>
-                  <form
-                    className="mt-3 grid gap-3"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      const password = new FormData(event.currentTarget).get(
-                        "password",
-                      );
-                      if (
-                        !confirm(
-                          "Delete this account, your organization, its work profiles, memberships and every cloud branch? Existing teammate copies remain.",
-                        )
-                      )
-                        return;
-                      void perform(async () => {
-                        const response = await fetch(api + "/delete-user", {
-                          method: "POST",
-                          headers: { "content-type": "application/json" },
-                          body: JSON.stringify({ password }),
-                        });
-                        if (!response.ok)
-                          throw Error(
-                            "Could not delete this account. Check your password.",
-                          );
-                        setUser(null);
-                        register(true);
-                      });
-                    }}
-                  >
-                    <label>
-                      Confirm password
-                      <Input
-                        required
-                        type="password"
-                        autoComplete="current-password"
-                        name="password"
-                      />
-                    </label>
-                    <Button variant="destructive" type="submit" disabled={busy}>
-                      Delete account permanently
-                    </Button>
-                  </form>
-                </details>
+                <AccountRemoval
+                  key={user.owner}
+                  owner={user.owner}
+                  username={user.username}
+                  busy={busy}
+                  perform={perform}
+                  deleted={() => {
+                    setUser(null);
+                    register(true);
+                  }}
+                />
               )}
             </div>
           </div>

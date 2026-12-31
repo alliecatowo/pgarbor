@@ -22,6 +22,12 @@ Apply migration 0029 before deploying the gateway and console. The personal sess
 
 Run `mise exec -- node console/scripts/saved-queries-check.mjs` for quota, isolation, stale revisions, two writers and cascading cleanup. The Cloud onboarding browser test covers the editor, including a canceled replacement and a SQL download.
 
+## Account removal review
+
+Deploy the gateway before the console. Older tabs must reload before deleting an account. See the [review protocol](../../contracts/amendments/cloud-account-removal.md) for the owner, password and concurrency checks. The review includes the project revision and retained resources even when an organization has no active project.
+
+Run `mise exec -- node console/scripts/account-recovery-check.mjs` and `mise exec -- node console/scripts/security-history-check.mjs` for isolated owner and stale review checks. The browser flow in `free-check.mjs` also exercises a second session changing the reviewed project.
+
 ## Personal security history
 
 Apply migration 0028 before deploying the gateway and console. Database triggers record changes in the source transaction and retain 200 rows per personal owner. The account owns the history across project deletion. The session-scoped GET at `/api/free/security/events` also requires the workspace owner header. Its public projection omits global sequence numbers and owner IDs. Keep action labels fixed. Never copy credential values, names or untrusted content into them.

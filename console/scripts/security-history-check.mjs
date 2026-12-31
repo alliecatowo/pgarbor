@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { browser, db } from "./email-login-fixture.mjs";
+import { browser, db, env } from "./email-login-fixture.mjs";
 
 const alice = browser(),
   bob = browser(),
@@ -174,7 +174,53 @@ assert(
       e.action === (i % 2 ? "Recovery code added" : "Recovery code removed"),
   ),
 );
-assert.equal((await alice("delete-user", { password })).status, 200);
+const review = async () =>
+  (await alice("security/removal", null, owner)).json();
+const initial = await review();
+run(
+  "INSERT INTO workspace(owner,name,revision,image) VALUES(?,'Orders',7,x'01')",
+  owner,
+);
+run(
+  "INSERT INTO saved_query(id,owner,title,statement) VALUES(?,?,'secret title','private sql')",
+  randomUUID(),
+  owner,
+);
+const scoped = await review();
+assert.equal(scoped.organization, "classified");
+assert.equal(scoped.project.revision, 7);
+assert.equal(scoped.queries, 1);
+assert(!JSON.stringify(scoped).includes("secret title"));
+assert(!JSON.stringify(scoped).includes("private sql"));
+assert.equal(scoped.teams, 1);
+assert.equal(scoped.members, 1);
+assert(!JSON.stringify(scoped).includes(other));
+const remove = async (guard) =>
+  (await alice("delete-user", { password, guard }, owner)).status;
+assert.equal(await remove(initial.guard), 409);
+run("UPDATE team_member SET id=? WHERE id=?", randomUUID(), member);
+assert.equal(await remove(scoped.guard), 409);
+// Simulate an edit after the password check and before the guarded write.
+const prepare = env.DB.prepare;
+let raced = false;
+try {
+  env.DB.prepare = (sql) => {
+    if (sql.startsWith("DELETE FROM user AS u")) {
+      raced = true;
+      run("UPDATE saved_query SET version=version+1 WHERE owner=?", owner);
+    }
+    return prepare(sql);
+  };
+  assert.equal(await remove((await review()).guard), 409);
+  assert(raced);
+} finally {
+  env.DB.prepare = prepare;
+}
+assert.equal(await remove((await review()).guard), 200);
+assert.equal(
+  db.prepare("SELECT count(*) AS n FROM cloud_org WHERE owner=?").get(owner).n,
+  0,
+);
 assert.equal(
   db.prepare("SELECT count(*) n FROM security_event WHERE owner=?").get(owner)
     .n,

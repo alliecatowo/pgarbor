@@ -869,6 +869,14 @@ History shares storage with your project. Keep a separate local backup for longe
 
 **Account security.** Return to **Projects** after saving. Open **Account security** to add or remove a passkey, review session start and expiry times, or sign out other sessions. Choose **Refresh sessions**, then **Sign out device** to end one login and keep the rest connected. New sessions show the browser and operating system when available. These labels come from the browser and can be inaccurate. If you cannot identify a lost device, choose **Sign out other sessions**. Changing your password requires the current password and signs out other sessions. Registered passkeys still work after a password change. Remove any you no longer control. Signing out cannot erase a database already loaded in another browser.
 
+## Review account deletion
+
+From **Projects → Account settings → Delete account**, choose **Review deletion**. The review shows the current project and revision, earlier saves, protected checkpoint, stored previews, saved queries and any organization you own. It includes team memberships and invitations. A person on two teams counts twice. Stored previews can include expired copies awaiting cleanup.
+
+Verify the username and every affected group. If you own an organization, closing your personal account removes the organization, its teams and the associated work profiles. Other personal accounts remain. To remove only the database, use **Delete cloud copy** instead. [Back up and verify the data first](/trust/deletion/).
+
+Enter your PGArbor password and confirm the permanent deletion. If another tab changed accounts or the reviewed resources changed, refresh Projects and review again. After an interrupted request check your sign-in before retrying.
+
 **Data and deletion.** Requests pass through Vercel to a Cloudflare Worker. Cloudflare D1 stores account details, password hashes, passkey registrations, session information, team memberships, invitations, sharing permissions and the saved database. Do not upload sensitive or production data. **Delete cloud copy** removes the active database and its save history. **Delete account** requires your password and removes the account, associated project, memberships and any organization you own. Provider backups and logs can outlive deletion. Previously downloaded copies remain on your devices.
 
 ## One change, four environments

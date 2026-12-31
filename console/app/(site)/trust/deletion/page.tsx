@@ -137,8 +137,14 @@ export default function Deletion() {
               If you joined through GitHub, sign in again and add a password in{" "}
               <strong>Account security</strong> within ten minutes. In{" "}
               <strong>Account settings</strong>, expand{" "}
-              <strong>Delete account</strong>, enter your PGArbor password,
-              choose <strong>Delete account permanently</strong> and confirm.
+              <strong>Delete account</strong> and choose{" "}
+              <strong>Review deletion</strong>. Check the project revision,
+              saved queries, organization, team memberships and work profiles.
+              If anything looks unfamiliar, stop and refresh Projects.
+            </p>
+            <p>
+              To continue, enter your PGArbor password, choose{" "}
+              <strong>Delete account permanently</strong> and confirm.
             </p>
             <Link href="/docs/platform/#recover-a-forgotten-password">
               Recover a password →
