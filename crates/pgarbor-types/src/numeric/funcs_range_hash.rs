@@ -110,7 +110,7 @@ pub(super) fn in_range(val: &Numeric, base: &Numeric, offset: &Numeric, sub: boo
         return Ok(less);
     }
     // Infinite offset (necessarily +Inf here).
-    if let Numeric::PosInf = offset {
+    if matches!(offset, Numeric::PosInf) {
         let base_hit = if sub {
             matches!(base, Numeric::PosInf)
         } else {

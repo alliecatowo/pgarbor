@@ -56,7 +56,7 @@ fn round_cents(result: f64, inputs_infinite: bool, zero_is_underflow: bool) -> R
     }
     let rounded = result.round_ties_even();
     // [-2^63, 2^63): NaN fails both comparisons.
-    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&rounded) {
+    if !(-9_223_372_036_854_776_000.0..9_223_372_036_854_776_000.0).contains(&rounded) {
         return Err(out_of_range());
     }
     Ok(Datum::Int8(rounded as i64))

@@ -235,7 +235,7 @@ fn fits_i32(x: f64) -> bool {
 }
 
 fn fits_i64(x: f64) -> bool {
-    (-9223372036854775808.0..9223372036854775808.0).contains(&x)
+    (-9_223_372_036_854_776_000.0..9_223_372_036_854_776_000.0).contains(&x)
 }
 
 fn finite_result(months: Option<i32>, days: Option<i32>, micros: Option<i64>) -> Result<Interval> {

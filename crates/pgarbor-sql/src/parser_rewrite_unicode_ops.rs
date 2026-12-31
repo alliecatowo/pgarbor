@@ -514,7 +514,7 @@ pub(super) fn follows_operand(out: &[TokenWithSpan]) -> bool {
     // `t.*` (a qualified star, PG `columnref` with `.*` indirection) is an operand: its `*` follows
     // a period and is not a multiplication, so an operator after it is binary.
     let mut tail = out.iter().rev().map(|t| &t.token).filter(|t| !matches!(t, Token::Whitespace(_)));
-    if let (Some(Token::Mul), Some(Token::Period)) = (tail.next(), tail.next()) {
+    if matches!((tail.next(), tail.next()), (Some(Token::Mul), Some(Token::Period))) {
         return true;
     }
     match last_significant(out) {

@@ -170,7 +170,7 @@ fn is_safe_xdg_runtime_parent(dir: &Path, uid: u32) -> bool {
     use std::os::unix::fs::MetadataExt as _;
     let Some(parent) = dir.parent() else { return false };
     match std::fs::symlink_metadata(parent) {
-        Ok(meta) => meta.file_type().is_dir() && meta.uid() == uid && (meta.mode() & 0o077 == 0),
+        Ok(meta) => meta.file_type().is_dir() && meta.uid() == uid && meta.mode().trailing_zeros() >= 6,
         Err(_) => false,
     }
 }

@@ -387,7 +387,7 @@ fn fetch_varlena<'a>(data: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
     } else {
         let word = u32::from_le_bytes(data.get(*at..*at + 4)?.try_into().ok()?);
         // The other tag says compressed.
-        (4, if word & 3 == 0 { usize::try_from(word >> 2).ok()? } else { return None })
+        (4, if word.trailing_zeros() >= 2 { usize::try_from(word >> 2).ok()? } else { return None })
     };
     // `total` below `header` marks an external pointer or garbage.
     let bytes = data.get(*at + header..(*at).checked_add(total)?)?;

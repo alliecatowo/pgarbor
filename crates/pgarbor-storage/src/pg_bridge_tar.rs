@@ -144,7 +144,7 @@ fn parse_cstr(field: &[u8], label: &str) -> Result<String> {
 
 pub(super) fn parse_octal(field: &[u8], label: &str) -> Result<u64> {
     let mut rest = field;
-    while let Some(&b' ') = rest.first() { rest = &rest[1..]; }
+    while rest.first() == Some(&b' ') { rest = &rest[1..]; }
     let digits_len = rest.iter().take_while(|&&b| (b'0'..=b'7').contains(&b)).count();
     let (digits, tail) = rest.split_at(digits_len);
     if tail.iter().any(|&b| b != 0 && b != b' ') {

@@ -563,7 +563,7 @@ pub fn parse_enum(def: &GucDef, text: &str) -> Result<&'static str> {
 /// Validate `text` for `def` and return the canonical SHOW-form string to store: bool -> `on`/`off`,
 /// int -> `format_int(parse_int(..))`, real -> `format_real`, enum -> canonical label, string -> `text`.
 pub fn normalize(def: &GucDef, text: &str) -> Result<String> {
-    if let Some(ShowHook::Octal) = show_hook(def) {
+    if show_hook(def) == Some(ShowHook::Octal) {
         return Ok(format!("{:04o}", parse_int(def, text)?));
     }
     match def.vartype {
