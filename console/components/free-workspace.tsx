@@ -35,6 +35,7 @@ import TokenAccess from "./token-access";
 import CloudBackup, { type Check } from "./cloud-backup";
 import { digest } from "./review-origin";
 import CloudUsage from "./cloud-usage";
+import { AccessReview } from "./access-review";
 import { CloudIntegrations } from "./cloud-integrations";
 import CloudActivity from "./cloud-activity";
 import { Button } from "./ui/button";
@@ -766,6 +767,11 @@ export default function FreeWorkspace() {
                 />
                 <CloudActivity
                   revision={saved.revision}
+                  owner={user.owner}
+                  disabled={busy}
+                />
+                <AccessReview
+                  key={user.owner}
                   owner={user.owner}
                   disabled={busy}
                 />

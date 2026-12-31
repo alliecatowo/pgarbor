@@ -225,6 +225,36 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   );
   expect((await call(write)).status).toBe(401);
   expect((await inspect(write)).status).toBe(401);
+  await page.keyboard.press("Escape");
+  await click("Access review");
+  const access = page.getByRole("dialog", { name: "Access review" });
+  const entries = access.getByRole("list", { name: "Project access" });
+  await expect(entries).toContainText("Discard only");
+  await expect(entries).not.toContainText("Can save");
+  await click("Apps");
+  await expect(entries.locator("li")).toHaveCount(1);
+  await click("Within 24h");
+  await expect(entries.locator("li")).toHaveCount(1);
+  await click("Save grants");
+  await expect(access).toContainText("No matching entries");
+  const exportReview = page.waitForEvent("download");
+  await click("Export full review");
+  const file = await exportReview;
+  const report = JSON.parse(await readFile(await file.path(), "utf8"));
+  expect(report.grants.length).toBe(1);
+  expect(report.grants[0].access).toBe("Discard only");
+  expect(JSON.stringify(report).includes(read)).toBe(false);
+  await click("All");
+  await access.getByLabel("Search access").fill("sql token");
+  await expect(entries.locator("li")).toHaveCount(1);
+  expect(
+    await access.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+  ).toBe(true);
+  await click("Refresh review");
+  await expect(entries).toContainText("All branches");
+  console.log(
+    "Mobile access filters, refresh and full export after revocation passed",
+  );
   await page.reload();
   await click("Database previews");
   await page.getByLabel("Preview name").fill("staging");
