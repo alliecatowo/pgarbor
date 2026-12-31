@@ -46,7 +46,7 @@ pub fn with_dynamic_values(shell: ShellName, script: &str) -> String {
 }
 
 /// Helpers for bash, defined after clap's functions (they run only when a completion is asked).
-const BASH_HELPERS: &str = r##"
+const BASH_HELPERS: &str = r#"
 # Added by pgarbor: values that come from the database or the folder, via `pgarbor complete-values`.
 _pgarbor_branch_names() {
     local i db=()
@@ -64,7 +64,7 @@ _pgarbor_complete_files() {
     COMPREPLY=()
     while IFS= read -r line; do COMPREPLY+=("$line"); done < <(command pgarbor complete-values files "$1" 2>/dev/null)
 }
-"##;
+"#;
 
 /// Replace the bash value arms that clap generated for branch and `--db` options. clap writes the
 /// branch arm for the long name only, so the short `-b` joins it.
@@ -107,7 +107,7 @@ fn bash(script: &str) -> String {
 
 /// Helpers for zsh, defined before clap's dispatch block (which runs the completion when the
 /// script is autoloaded, so the helpers must already exist).
-const ZSH_HELPERS: &str = r##"# Added by pgarbor: values that come from the database or the folder, via `pgarbor complete-values`.
+const ZSH_HELPERS: &str = r#"# Added by pgarbor: values that come from the database or the folder, via `pgarbor complete-values`.
 _pgarbor_branches() {
     local -a db_args names
     local i
@@ -127,7 +127,7 @@ _pgarbor_files() {
     compadd -- $files
 }
 
-"##;
+"#;
 
 /// Point the zsh value arguments at the helpers above.
 fn zsh(script: &str) -> String {
@@ -162,7 +162,7 @@ fn zsh(script: &str) -> String {
 }
 
 /// Fish completes by adding candidates to clap's options; fish merges the completions.
-const FISH_HELPERS: &str = r##"
+const FISH_HELPERS: &str = r#"
 # Added by pgarbor: values that come from the database or the folder, via `pgarbor complete-values`.
 function __pgarbor_db_args
     set -l words (commandline -opc)
@@ -198,7 +198,7 @@ complete -c pgarbor -l to-branch -r -f -a '(command pgarbor complete-values bran
 complete -c pgarbor -l against -r -f -a '(command pgarbor complete-values branches (__pgarbor_db_args) 2>/dev/null)'
 complete -c pgarbor -n "__fish_pgarbor_using_subcommand branch; and __fish_seen_subcommand_from diff reset delete; and __pgarbor_wants_branch_arg" -f -a '(command pgarbor complete-values branches (__pgarbor_db_args) 2>/dev/null)'
 complete -c pgarbor -l db -r -f -a '(command pgarbor complete-values files (commandline -ct) 2>/dev/null)'
-"##;
+"#;
 
 fn fish(script: &str) -> String {
     let mut out = script.to_string();
@@ -210,7 +210,7 @@ fn fish(script: &str) -> String {
 /// script block that the new registration calls for every value it does not complete itself.
 const POWERSHELL_STATIC_START: &str = "Register-ArgumentCompleter -Native -CommandName 'pgarbor' -ScriptBlock {";
 
-const POWERSHELL_HELPERS: &str = r##"
+const POWERSHELL_HELPERS: &str = r"
 # Added by pgarbor: values that come from the database or the folder, via `pgarbor complete-values`.
 Register-ArgumentCompleter -Native -CommandName 'pgarbor' -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
@@ -245,7 +245,7 @@ Register-ArgumentCompleter -Native -CommandName 'pgarbor' -ScriptBlock {
         if ($value) { [System.Management.Automation.CompletionResult]::new($value, $value, 'ParameterValue', $value) }
     }
 }
-"##;
+";
 
 fn powershell(script: &str) -> String {
     let mut out = String::with_capacity(script.len() + POWERSHELL_HELPERS.len());

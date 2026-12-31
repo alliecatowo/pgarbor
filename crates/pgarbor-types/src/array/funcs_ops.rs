@@ -640,7 +640,7 @@ pub(super) fn width_bucket_array_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Dat
         let mut left = 0usize;
         let mut right = n;
         while left < right {
-            let mid = (left + right) / 2;
+            let mid = left.midpoint(right);
             let t = match &th.items[mid] {
                 Datum::Float8(f) => *f,
                 other => return Err(type_mismatch("float8", other)),
@@ -663,7 +663,7 @@ pub(super) fn width_bucket_array_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Dat
     let mut left = 0usize;
     let mut right = n;
     while left < right {
-        let mid = (left + right) / 2;
+        let mid = left.midpoint(right);
         if compare::cmp_datums(ctx.env, elem, operand, &th.items[mid])? == Ordering::Less {
             right = mid;
         } else {

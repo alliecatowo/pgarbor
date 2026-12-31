@@ -151,7 +151,7 @@ fn compute_enum_slot(labels: &[EnumLabelDef], position: &EnumPosition) -> Result
     }
     let other_order = labels[other].sort_order;
     // The midpoint is computed (and rounded) in f32, exactly like PG's volatile float4.
-    let midpoint: f32 = (nbr + other_order) / 2.0;
+    let midpoint: f32 = nbr.midpoint(other_order);
     if midpoint == nbr || midpoint == other_order {
         Ok(EnumSlot::Renumber)
     } else {

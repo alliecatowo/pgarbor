@@ -233,11 +233,13 @@ fn exp_dec(arg: &BigDecimal, rscale: i64) -> Result<BigDecimal> {
     let dweight = (val * LOG10_E) as i64;
     let mut ndiv2: i64 = 0;
     if val.abs() > 0.01 {
-        ndiv2 = 1;
-        val /= 2.0;
-        while val.abs() > 0.01 {
+        // `val` is finite here (checked against `MAX_RESULT_SCALE * 3.0` above) and non-NaN.
+        loop {
             ndiv2 += 1;
             val /= 2.0;
+            if val.abs() <= 0.01 {
+                break;
+            }
         }
     }
     // Working precision: absolute error 10^-w on a value of magnitude 10^dweight, with the

@@ -152,8 +152,12 @@ pub(crate) fn exec_choose_hash_table_size(ntuples: f64, tupwidth: f64, try_combi
         nbatch = nextpower2(dbatch.max(2.0));
     }
     // Many batches would need more memory for their buffers than a larger table.
-    while nbatch > 1.0 {
-        if nbuckets > (MAX_ALLOC / POINTER / 2.0).floor() || nbatch < (space_allowed / BLCKSZ).floor() {
+    loop {
+        if nbatch.is_nan()
+            || nbatch <= 1.0
+            || nbuckets > (MAX_ALLOC / POINTER / 2.0).floor()
+            || nbatch < (space_allowed / BLCKSZ).floor()
+        {
             break;
         }
         nbuckets *= 2.0;
