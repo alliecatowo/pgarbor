@@ -21,6 +21,8 @@ pub(super) struct ResolvedServeOpts {
     pub(super) max_prepared_transactions: usize,
     pub(super) replication_listen: Option<String>,
     pub(super) branch_port_range: Option<BranchPortRange>,
+    pub(super) external_pid_file: Option<String>,
+    pub(super) cluster_name: Option<String>,
 }
 
 pub(super) fn resolve_serve_opts(
@@ -34,6 +36,8 @@ pub(super) fn resolve_serve_opts(
     let mut startup_timeout = std::time::Duration::from_secs(60);
     let mut max_prepared_transactions = opts.max_prepared_transactions;
     let mut replication_listen = opts.replication_listen.clone();
+    let mut external_pid_file: Option<String> = None;
+    let mut cluster_name: Option<String> = None;
     let branch_port_range = super::branch_port_range(settings)?;
     for (name, value) in settings {
         match name.to_ascii_lowercase().as_str() {
@@ -66,6 +70,12 @@ pub(super) fn resolve_serve_opts(
             "listen_addresses" => {
                 host = value.clone();
             }
+            "external_pid_file" => {
+                external_pid_file = Some(value.clone());
+            }
+            "cluster_name" => {
+                cluster_name = Some(value.clone());
+            }
             _ => {}
         }
     }
@@ -83,6 +93,8 @@ pub(super) fn resolve_serve_opts(
         max_prepared_transactions,
         replication_listen,
         branch_port_range,
+        external_pid_file,
+        cluster_name,
     })
 }
 
@@ -170,6 +182,17 @@ pub(super) fn configure_hba_and_tls(
         let key = Path::new(setting("ssl_key_file").unwrap_or("server.key"));
         let minimum = setting("ssl_min_protocol_version").unwrap_or("TLSv1.2");
         let crl = setting("ssl_crl_file").map(Path::new);
+        if let Some(v) = setting("ssl_ciphers") {
+            cfg.cipher_policy.ssl_ciphers = v.to_owned();
+        }
+        if let Some(v) = setting("ssl_tls13_ciphers") {
+            cfg.cipher_policy.ssl_tls13_ciphers = v.to_owned();
+        }
+        if let Some(v) = setting("ssl_prefer_server_ciphers")
+            && let Some(b) = pgarbor::guc_value::parse_bool(v).map_err(CliError::from)?
+        {
+            cfg.cipher_policy.prefer_server_ciphers = b;
+        }
         if crl.is_some() && policy.is_none() && !hba_certs {
             return Err(CliError::refused("ssl_crl_file requires --clientcert or --auth cert"));
         }
@@ -184,7 +207,16 @@ pub(super) fn configure_hba_and_tls(
             (None, Some(_)) => return Err(CliError::refused("ssl_ca_file requires --clientcert or --auth cert")),
             (None, None) => cfg.require_tls(cert, key, minimum),
         }.map_err(|e| CliError::refused(e.into_inner().message))?;
-    } else if hba_certs || policy.is_some() || ["ssl_cert_file", "ssl_key_file", "ssl_min_protocol_version", "ssl_ca_file", "ssl_crl_file"]
+    } else if hba_certs || policy.is_some() || [
+        "ssl_cert_file",
+        "ssl_key_file",
+        "ssl_min_protocol_version",
+        "ssl_ca_file",
+        "ssl_crl_file",
+        "ssl_ciphers",
+        "ssl_tls13_ciphers",
+        "ssl_prefer_server_ciphers",
+    ]
         .iter().any(|n| setting(n).is_some()) {
         return Err(CliError::refused("TLS settings require -c ssl=on"));
     }
@@ -457,10 +489,52 @@ mod tests {
                 ("max_connections".into(), "4".into()),
                 ("reserved_connections".into(), "2".into()),
                 ("superuser_reserved_connections".into(), "2".into()),
+                ("external_pid_file".into(), "/tmp/pgarbor-test.pid".into()),
+                ("cluster_name".into(), "primary-a".into()),
             ],
         )
         .expect("resolve explicit");
         assert_eq!(re.reserved_connections, 2);
         assert_eq!(re.superuser_reserved_connections, 2);
+        assert_eq!(re.external_pid_file.as_deref(), Some("/tmp/pgarbor-test.pid"));
+        assert_eq!(re.cluster_name.as_deref(), Some("primary-a"));
+    }
+
+    #[test]
+    fn ssl_cipher_settings_require_ssl_on() {
+        let opts = ServeOpts {
+            host: "127.0.0.1".into(),
+            port: 0,
+            max_connections: 100,
+            max_prepared_transactions: 0,
+            socket_dir: None,
+            auth: AuthArg::Trust,
+            clientcert: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ca: None,
+            allow_nonloopback: false,
+            read_only: false,
+            branch_routing: false,
+            auto_branch: false,
+            statement_timeout: None,
+            transcript: None,
+            no_registry: true,
+            replication_listen: None,
+            replication_sync: None,
+            replication_sync_timeout_ms: 5000,
+            masking_config: None,
+            settings: Vec::new(),
+        };
+        for (name, val) in [
+            ("ssl_ciphers", "HIGH:!CHACHA20"),
+            ("ssl_tls13_ciphers", "TLS_AES_256_GCM_SHA384"),
+            ("ssl_prefer_server_ciphers", "off"),
+        ] {
+            let mut cfg = pgarbor_wire::ServerConfig::loopback("main");
+            let err = configure_hba_and_tls(&opts, &[(name.into(), val.into())], &mut cfg)
+                .expect_err("must require ssl=on");
+            assert!(err.message.contains("TLS settings require -c ssl=on"), "{name}: {}", err.message);
+        }
     }
 }

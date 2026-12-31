@@ -106,6 +106,8 @@ pub struct ServerConfig {
     pub hba: Option<Arc<RwLock<crate::hba::Rules>>>,
     pub tls: TlsPolicy,
     pub tls_identity: Option<crate::tls::Identity>,
+    /// Cipher suite selection and server-preference policy applied when building TLS configs.
+    pub cipher_policy: crate::tls::TlsCipherPolicy,
     /// Maximum simultaneously established sessions (PG `max_connections`). Further connections get
     /// FATAL `53300 sorry, too many clients already`. Default 100.
     pub max_connections: usize,
@@ -194,6 +196,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("hba", &self.hba)
             .field("tls", &self.tls)
             .field("tls_identity", &self.tls_identity)
+            .field("cipher_policy", &self.cipher_policy)
             .field("max_connections", &self.max_connections)
             .field("reserved_connections", &self.reserved_connections)
             .field("superuser_reserved_connections", &self.superuser_reserved_connections)
@@ -231,6 +234,7 @@ impl ServerConfig {
             hba: None,
             tls: TlsPolicy::Disabled,
             tls_identity: None,
+            cipher_policy: crate::tls::TlsCipherPolicy::default(),
             max_connections: 100,
             reserved_connections: 0,
             superuser_reserved_connections: 0,

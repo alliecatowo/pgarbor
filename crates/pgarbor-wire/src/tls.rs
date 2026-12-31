@@ -16,6 +16,10 @@ use crate::config::{ServerConfig, TlsPolicy};
 use crate::consts::{GSSENC_REQUEST_CODE, SSL_REQUEST_CODE};
 use crate::transport::Stream;
 
+#[path = "tls_ciphers.rs"]
+mod tls_ciphers;
+pub use tls_ciphers::{DEFAULT_SSL_CIPHERS, TlsCipherPolicy, filter_cipher_suites};
+
 /// All configured client certificate policies require a trusted TLS client chain.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientCert {
@@ -38,6 +42,7 @@ struct TlsPaths {
     minimum: String,
     client: Option<(ClientMode, PathBuf)>,
     crl: Option<PathBuf>,
+    cipher_policy: TlsCipherPolicy,
 }
 
 #[derive(Clone)]
@@ -82,8 +87,13 @@ impl ReloadableTlsConfig {
             ca: ca.as_path(),
             crl: self.paths.crl.as_deref(),
         });
-        let (config, endpoint) =
-            build_server_config(&self.paths.cert, &self.paths.key, &self.paths.minimum, client.as_ref())?;
+        let (config, endpoint) = build_server_config(
+            &self.paths.cert,
+            &self.paths.key,
+            &self.paths.minimum,
+            client.as_ref(),
+            &self.paths.cipher_policy,
+        )?;
         let mut guard = self.active.write().unwrap_or_else(|e| e.into_inner());
         *guard = TlsSnapshot { config: Arc::new(config), endpoint };
         Ok(())
@@ -107,6 +117,7 @@ pub struct Identity {
     minimum: String,
     client: Option<(ClientMode, String)>,
     crl: Option<String>,
+    cipher_policy: TlsCipherPolicy,
 }
 
 // RFC 5929 §4. Hash the complete DER leaf using its signature digest.
@@ -179,7 +190,7 @@ impl Identity {
         matches!(self.client, Some((ClientMode::PerRule, _)))
     }
 
-    pub(crate) fn settings(&self) -> [(String, String); 7] {
+    pub(crate) fn settings(&self) -> [(String, String); 10] {
         [
             ("ssl".into(), "on".into()),
             ("ssl_cert_file".into(), self.cert.clone()),
@@ -187,6 +198,9 @@ impl Identity {
             ("ssl_min_protocol_version".into(), self.minimum.clone()),
             ("ssl_ca_file".into(), self.client.as_ref().map(|(_, path)| path.clone()).unwrap_or_default()),
             ("ssl_crl_file".into(), self.crl.clone().unwrap_or_default()),
+            ("ssl_ciphers".into(), self.cipher_policy.ssl_ciphers.clone()),
+            ("ssl_tls13_ciphers".into(), self.cipher_policy.ssl_tls13_ciphers.clone()),
+            ("ssl_prefer_server_ciphers".into(), if self.cipher_policy.prefer_server_ciphers { "on" } else { "off" }.into()),
             ("ssl_library".into(), "rustls".into()),
         ]
     }
@@ -232,7 +246,7 @@ fn revocation_lists(path: &Path) -> Result<Vec<CertificateRevocationListDer<'sta
 }
 
 fn build_server_config(
-    cert: &Path, key: &Path, minimum: &str, client: Option<&ClientTrust<'_>>,
+    cert: &Path, key: &Path, minimum: &str, client: Option<&ClientTrust<'_>>, cipher_policy: &TlsCipherPolicy,
 ) -> Result<(rustls::ServerConfig, Option<Vec<u8>>)> {
     let versions = match minimum {
         "TLSv1.3" => &[&rustls::version::TLS13][..],
@@ -257,7 +271,9 @@ fn build_server_config(
     }
     let private_key = PrivateKeyDer::from_pem_reader(BufReader::new(file))
         .map_err(|_| invalid("expected an unencrypted PEM key in ssl_key_file"))?;
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let default_provider = rustls::crypto::aws_lc_rs::default_provider();
+    let cipher_suites = filter_cipher_suites(&default_provider.cipher_suites, cipher_policy)?;
+    let provider = Arc::new(rustls::crypto::CryptoProvider { cipher_suites, ..default_provider });
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)
         .map_err(|_| invalid("unsupported TLS version"))?;
@@ -291,6 +307,7 @@ fn build_server_config(
         config.send_tls13_tickets = 0;
     }
     config.alpn_protocols = vec![b"postgresql".to_vec()];
+    config.ignore_client_order = cipher_policy.prefer_server_ciphers;
     Ok((config, endpoint))
 }
 
@@ -351,7 +368,8 @@ impl ServerConfig {
     fn configure_tls_with_policy(
         &mut self, policy: TlsPolicy, cert: &Path, key: &Path, minimum: &str, client: Option<ClientTrust<'_>>,
     ) -> Result<()> {
-        let (config, endpoint) = build_server_config(cert, key, minimum, client.as_ref())?;
+        let cipher_policy = self.cipher_policy.clone();
+        let (config, endpoint) = build_server_config(cert, key, minimum, client.as_ref(), &cipher_policy)?;
         let crl = client.as_ref().and_then(|trust| trust.crl);
         let paths = TlsPaths {
             cert: cert.to_path_buf(),
@@ -359,6 +377,7 @@ impl ServerConfig {
             minimum: minimum.to_owned(),
             client: client.as_ref().map(|trust| (trust.policy, trust.ca.to_path_buf())),
             crl: crl.map(Path::to_path_buf),
+            cipher_policy: cipher_policy.clone(),
         };
         let reloadable = ReloadableTlsConfig {
             active: Arc::new(RwLock::new(TlsSnapshot { config: Arc::new(config), endpoint })),
@@ -373,6 +392,7 @@ impl ServerConfig {
             minimum: minimum.to_owned(),
             client: client.map(|trust| (trust.policy, trust.ca.to_string_lossy().into_owned())),
             crl: crl.map(|path| path.to_string_lossy().into_owned()),
+            cipher_policy,
         };
         self.tls = policy;
         self.tls_identity = Some(identity);

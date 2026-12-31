@@ -186,7 +186,7 @@ fn parse_c_setting(raw: &str) -> CliResult<(String, String)> {
 pub fn split_initdb_args(raw: &str) -> CliResult<Vec<String>> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let mut chars = raw.chars().peekable();
+    let mut chars = raw.chars();
     let mut in_token = false;
     while let Some(ch) = chars.next() {
         match ch {
@@ -214,18 +214,10 @@ pub fn split_initdb_args(raw: &str) -> CliResult<Vec<String>> {
                 in_token = true;
                 let mut closed = false;
                 while let Some(qc) = chars.next() {
-                    if qc == '"' {
-                        closed = true;
-                        break;
-                    } else if qc == '\\' {
-                        if let Some(esc) = chars.next() {
-                            cur.push(esc);
-                        } else {
-                            return Err(CliError::usage("unterminated escape in POSTGRES_INITDB_ARGS"));
-                        }
-                    } else {
-                        cur.push(qc);
-                    }
+                    if qc == '"' { closed = true; break; }
+                    if qc == '\\' {
+                        cur.push(chars.next().ok_or_else(|| CliError::usage("unterminated escape in POSTGRES_INITDB_ARGS"))?);
+                    } else { cur.push(qc); }
                 }
                 if !closed {
                     return Err(CliError::usage("unterminated double quote in POSTGRES_INITDB_ARGS"));
@@ -455,6 +447,11 @@ fn configure_optional_tls(
     let ca_path = loaded.get("ssl_ca_file").filter(|s| !s.is_empty()).map(resolve);
     let crl_path = loaded.get("ssl_crl_file").filter(|s| !s.trim().is_empty()).map(resolve);
     let minimum = loaded.get("ssl_min_protocol_version").unwrap_or("TLSv1.2");
+    if let Some(v) = loaded.get("ssl_ciphers") { cfg.cipher_policy.ssl_ciphers = v.to_owned(); }
+    if let Some(v) = loaded.get("ssl_tls13_ciphers") { cfg.cipher_policy.ssl_tls13_ciphers = v.to_owned(); }
+    if let Some(v) = loaded.get("ssl_prefer_server_ciphers") {
+        cfg.cipher_policy.prefer_server_ciphers = parse_pg_bool_opt("ssl_prefer_server_ciphers", v)?;
+    }
     cfg.enable_optional_tls_with_crl(&cert_path, &key_path, minimum, ca_path.as_deref(), crl_path.as_deref())
         .map_err(|e| CliError::refused(e.into_inner().message))
 }
@@ -623,24 +620,12 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     cfg.listen = listen_hosts.iter().map(|h| pgarbor_wire::ListenAddr::Tcp { host: h.clone(), port }).collect();
     if let Some(dir) = &socket_dir { cfg.listen.push(pgarbor_wire::ListenAddr::Unix { dir: dir.clone(), port }); }
     cfg.max_connections = max_connections;
-    if let Some(raw) = loaded.get("reserved_connections")
-        && let Ok(v) = raw.parse::<usize>()
-    {
-        cfg.reserved_connections = v;
-    }
-    if let Some(raw) = loaded.get("superuser_reserved_connections")
-        && let Ok(v) = raw.parse::<usize>()
-    {
-        cfg.superuser_reserved_connections = v;
-    } else if max_connections > 3usize.saturating_add(cfg.reserved_connections) {
-        cfg.superuser_reserved_connections = 3;
-    }
+    if let Some(raw) = loaded.get("reserved_connections") && let Ok(v) = raw.parse::<usize>() { cfg.reserved_connections = v; }
+    if let Some(raw) = loaded.get("superuser_reserved_connections") && let Ok(v) = raw.parse::<usize>() { cfg.superuser_reserved_connections = v; }
+    else if max_connections > 3usize.saturating_add(cfg.reserved_connections) { cfg.superuser_reserved_connections = 3; }
     if let Some(raw) = loaded.get("authentication_timeout")
-        && let Some(def) = pgarbor::guc_def::find_def("authentication_timeout")
-        && let Ok(secs) = pgarbor::guc_value::parse_int(def, raw)
-    {
-        cfg.startup_timeout = std::time::Duration::from_secs(secs.max(1) as u64);
-    }
+        && let Some(secs) = pgarbor::guc_def::find_def("authentication_timeout").and_then(|d| pgarbor::guc_value::parse_int(d, raw).ok())
+    { cfg.startup_timeout = std::time::Duration::from_secs(secs.max(1) as u64); }
     cfg.allow_nonloopback = allow_nonloopback;
     cfg.command_line_gucs = cli_overrides.clone();
     apply_branch_routing(&mut cfg, &cli, &loaded)?;
@@ -659,6 +644,8 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     cfg.validate().map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
     let listening = |p| crate::pid_file::Listening { port: p, socket_dir: socket_dir.as_deref().and_then(|d| d.to_str()), host: &primary_host };
     let pid_file = crate::pid_file::PidFileGuard::create(&db_path, &listening(port))?;
+    let external_pid = loaded.get("external_pid_file").filter(|s| !s.is_empty()).map(crate::pid_file::ExternalPidFileGuard::create).transpose()?;
+    if let Some(name) = loaded.get("cluster_name").filter(|s| !s.is_empty()) { eprintln!("LOG:  cluster name: {name}"); }
     let server = pgarbor_wire::Server::start(db.clone(), cfg.clone())?;
     let metrics_server = match start_front_metrics(metrics_port, metrics_reg.as_ref()) {
         Ok(ms) => ms, Err(e) => { let _ = server.shutdown(); return Err(e); }
@@ -704,6 +691,7 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     if let Some(ms) = metrics_server { ms.shutdown(); }
     crate::serve_runtime::audit_reload(&audit_log, &branch, &listen_label, "server_stop", "ok");
     pid_file.remove()?;
+    if let Some(ep) = external_pid { ep.remove()?; }
     db.close()?;
     eprintln!("LOG:  database system is shut down");
     Ok(Exit::OK)
