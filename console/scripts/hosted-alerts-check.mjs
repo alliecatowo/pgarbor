@@ -28,8 +28,10 @@ const env = {
   ),
   GF_SECURITY_ADMIN_PASSWORD: "unused",
 };
-async function check(slack, backup = false, sentry = false) {
-  const alert = backup ? "PGArborBackupMissing" : "PGArborRepeatedFailures";
+async function check(slack, backup = false, sentry = false, scenario) {
+  const alert =
+    scenario?.alert ??
+    (backup ? "PGArborBackupMissing" : "PGArborRepeatedFailures");
   const name = "pgarbor-alert-" + randomBytes(6).toString("hex");
   const files = sentry
     ? ["compose", "sentry", "test", "sentry-test"]
@@ -46,7 +48,7 @@ async function check(slack, backup = false, sentry = false) {
       ],
       {
         cwd,
-        env: { ...env, BACKUP_TEST: backup ? "1" : "0" },
+        env: { ...env, ALERT_SCENARIO: scenario?.name ?? (backup ? "1" : "0") },
         encoding: "utf8",
         stdio: "pipe",
       },
@@ -99,7 +101,10 @@ async function check(slack, backup = false, sentry = false) {
         for (const { body } of entries) {
           assert.deepEqual(body.fingerprint, ["pgarbor-cloud", alert]);
           assert.deepEqual(body.tags, { rule: alert });
-          assert.match(body.message, backup ? /Backup upload/ : /SQL failures/);
+          assert.match(
+            body.message,
+            scenario?.message ?? (backup ? /Backup upload/ : /SQL failures/),
+          );
           assert.deepEqual(Object.keys(body).sort(), [
             "event_id",
             "fingerprint",
@@ -129,7 +134,10 @@ async function check(slack, backup = false, sentry = false) {
             card.title,
             "PGArbor · " + status.toUpperCase() + " · " + alert,
           );
-          assert.match(card.text, backup ? /Backup upload/ : /Five or more/);
+          assert.match(
+            card.text,
+            scenario?.message ?? (backup ? /Backup upload/ : /Five or more/),
+          );
           assert.equal(card.title_link, "https://pgarbor.vercel.app/console");
         } else {
           assert.equal(body.groupLabels.alertname, alert);
@@ -196,16 +204,39 @@ try {
     dir + "/alerts.yml",
     readFileSync(cwd + "alerts.yml", "utf8").replaceAll("for: 1m", "for: 2s"),
   );
-  await Promise.allSettled([
-    check(false, false, true),
-    check(false, true, true),
-    check(true),
-    check(false),
-    check(true, true),
-    check(false, true),
-  ]).then((results) => {
+  // Each stack needs three or four isolated networks. Bound parallelism
+  // to stay within Docker's default address pool on a shared runner.
+  const checks = [
+    () => check(false, false, true),
+    () => check(false, true, true),
+    () =>
+      check(false, false, true, {
+        name: "slow",
+        alert: "PGArborSlowCompute",
+        message: /Compute p95/,
+      }),
+    () =>
+      check(true, false, false, {
+        name: "conflict",
+        alert: "PGArborWriteConflicts",
+        message: /conflicts/,
+      }),
+    () =>
+      check(false, false, false, {
+        name: "capacity",
+        alert: "PGArborFileCapacity",
+      }),
+    () => check(true),
+    () => check(false),
+    () => check(true, true),
+    () => check(false, true),
+  ];
+  while (checks.length) {
+    const results = await Promise.allSettled(
+      checks.splice(0, 4).map((run) => run()),
+    );
     for (const r of results) if (r.status === "rejected") throw r.reason;
-  });
+  }
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

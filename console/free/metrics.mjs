@@ -118,6 +118,11 @@ function render(info, events) {
     "One if the 15 minute window reached the 240 event retention cap.",
     Number(events.length === 240),
   );
+  gauge(
+    "timed_15m",
+    "Retained requests with compute timings in the last 15 minutes.",
+    timings.length,
+  );
   if (timings.length)
     gauge(
       "compute_p95_seconds",

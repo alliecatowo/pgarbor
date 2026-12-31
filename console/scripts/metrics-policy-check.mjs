@@ -57,6 +57,7 @@ for (const [key, value] of Object.entries({
   backup_overdue: 0,
   backup_stalled: 0,
   requests_15m: 21,
+  timed_15m: 20,
   failed_15m: 0,
   unconfirmed_15m: 1,
   requests_today: 42,
@@ -126,6 +127,23 @@ const healthy = body.replace("unconfirmed_15m 1", "unconfirmed_15m 0");
 const alarm = (sample, options) =>
   checkHealth(sample, { ...options, alarm: true });
 checkHealth(healthy);
+const slow = healthy.replace(
+  "compute_p95_seconds 1.9",
+  "compute_p95_seconds 2.001",
+);
+checkHealth(
+  healthy.replace("compute_p95_seconds 1.9", "compute_p95_seconds 2"),
+);
+checkHealth(slow.replace("timed_15m 20", "timed_15m 4"));
+assert.match(alarm(slow.replace("timed_15m 20", "timed_15m 5")), /Compute p95/);
+assert.match(
+  alarm(slow.replace("timed_15m 20", "timed_15m 22")),
+  /Could not verify/,
+);
+assert.match(
+  alarm(healthy.replace("conflict_15m 0", "conflict_15m 3")),
+  /concurrent writers/,
+);
 assert.match(alarm(body), /interrupted/);
 assert.match(alarm(full), /Five or more/);
 assert.match(alarm(healthy, { required: "true" }), /No backup schedule/);

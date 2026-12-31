@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
-import { incidentReport, summarize, trends } from "../lib/activity-trends.ts";
+import {
+  healthSignals,
+  inCondition,
+  incidentReport,
+  summarize,
+  trends,
+} from "../lib/activity-trends.ts";
 const midnight = Date.UTC(2028, 2, 1) / 1000;
 const event = (offset, outcome = "ok", elapsed = 0, cpuMs = null) => ({
   started: midnight + offset,
@@ -78,3 +84,21 @@ assert.deepEqual(incidentReport(midnight, [privateEvent]), {
     },
   ],
 });
+
+const signals = (items) =>
+  healthSignals(items, midnight).map((x) => x.condition);
+assert.deepEqual(
+  signals([
+    event(-60, "pending"),
+    event(-900, "unavailable"),
+    event(-1, "conflict"),
+  ]),
+  [],
+);
+assert.deepEqual(signals([event(-61, "pending")]), ["interrupted"]);
+assert.deepEqual(signals(Array(3).fill(event(-1, "conflict"))), ["conflict"]);
+assert.deepEqual(signals(Array(5).fill(event(-1, "failed"))), ["failed"]);
+assert.deepEqual(signals(Array(4).fill(event(-1, "ok", 2001))), []);
+assert.deepEqual(signals(Array(5).fill(event(-1, "ok", 2000))), []);
+assert.deepEqual(signals(Array(5).fill(event(-1, "ok", 2001))), ["slow"]);
+assert.equal(inCondition(event(-900, "failed"), midnight, "failed"), false);

@@ -321,6 +321,17 @@
             "type": "prometheus",
             "uid": "pgarbor"
           }
+        },
+        {
+          "refId": "F",
+          "legendFormat": "Timed requests",
+          "expr": "pgarbor_cloud_timed_15m{job=\"pgarbor-cloud\"}",
+          "instant": false,
+          "range": true,
+          "datasource": {
+            "type": "prometheus",
+            "uid": "pgarbor"
+          }
         }
       ],
       "fieldConfig": {

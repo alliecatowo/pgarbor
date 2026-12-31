@@ -86,3 +86,52 @@ export function incidentReport(
     })),
   };
 }
+
+export const conditions = {
+  failed: "Failed requests",
+  conflict: "Write conflicts",
+  interrupted: "Interrupted requests",
+  slow: "Slow compute",
+};
+export type Condition = keyof typeof conditions;
+export function inCondition(
+  event: Measurement,
+  now: number,
+  condition: Condition,
+) {
+  if (event.started <= now - 900 || event.started > now) return false;
+  if (condition === "slow")
+    return event.elapsed != null && event.elapsed > 2000;
+  if (condition === "interrupted")
+    return (
+      event.outcome === "unavailable" ||
+      (event.outcome === "pending" && now - event.started > 60)
+    );
+  return event.outcome === condition;
+}
+export function healthSignals(events: Measurement[], now: number) {
+  const stats = summarize(
+    events.filter((e) => e.started > now - 900 && e.started <= now),
+  );
+  return (Object.keys(conditions) as Condition[]).flatMap((condition) => {
+    const count = events.filter((e) => inCondition(e, now, condition)).length;
+    const active =
+      condition === "slow"
+        ? stats.timed >= 5 && (stats.p95 ?? 0) > 2000
+        : count >= { failed: 5, conflict: 3, interrupted: 1 }[condition];
+    if (!active) return [];
+    const message = {
+      failed: count + " failed requests. Inspect the outcomes before retrying.",
+      conflict: count + " conflicts. Check for concurrent writers.",
+      interrupted:
+        count + " interrupted or unconfirmed. Verify saves before retrying.",
+      slow:
+        "Compute p95 " +
+        stats.p95 +
+        " ms across " +
+        stats.timed +
+        " timed requests.",
+    }[condition];
+    return [{ condition, message }];
+  });
+}

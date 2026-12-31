@@ -19,6 +19,12 @@ const rules = new Map([
     "Check the current save before retrying a write",
   ],
   ["PGArborRepeatedFailures", "Five or more SQL failures in 15 minutes"],
+  [
+    "PGArborSlowCompute",
+    "Compute p95 above two seconds in the last 15 minutes",
+  ],
+  ["PGArborWriteConflicts", "Three or more conflicts in 15 minutes"],
+  ["PGArborFileCapacity", "The project file is at least 90% full"],
   ["PGArborBackupMissing", "Backup upload is unconfirmed"],
   ["PGArborBackupAccessExpiring", "Renew backup access"],
 ]);
