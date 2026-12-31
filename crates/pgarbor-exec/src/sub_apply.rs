@@ -17,6 +17,7 @@ use pgarbor_core::logical_changes::{
 };
 use pgarbor_core::logical_slots::BranchOriginStatus;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+pub use pgarbor_common::sync_standby_syntax::DebugLogicalReplStreaming;
 use pgarbor_types::compare::not_distinct;
 use pgarbor_types::{io, Datum};
 
@@ -32,6 +33,7 @@ pub struct SubscriptionWorkerLimits {
     pub max_logical_replication_workers: usize,
     pub max_sync_workers_per_subscription: usize,
     pub max_parallel_apply_workers_per_subscription: usize,
+    pub debug_logical_replication_streaming: DebugLogicalReplStreaming,
 }
 
 impl Default for SubscriptionWorkerLimits {
@@ -40,6 +42,7 @@ impl Default for SubscriptionWorkerLimits {
             max_logical_replication_workers: 4,
             max_sync_workers_per_subscription: 2,
             max_parallel_apply_workers_per_subscription: 2,
+            debug_logical_replication_streaming: DebugLogicalReplStreaming::Buffered,
         }
     }
 }
@@ -57,7 +60,15 @@ impl SubscriptionWorkerLimits {
         if let Some(v) = lookup("max_parallel_apply_workers_per_subscription").and_then(|s| s.trim().parse::<usize>().ok()) {
             limits.max_parallel_apply_workers_per_subscription = v.min(1_024);
         }
+        if let Some(v) = lookup("debug_logical_replication_streaming").and_then(|s| DebugLogicalReplStreaming::parse(&s).ok()) {
+            limits.debug_logical_replication_streaming = v;
+        }
         limits
+    }
+
+    /// True when `debug_logical_replication_streaming` is set to `immediate`.
+    pub const fn should_stream_immediately(&self) -> bool {
+        self.debug_logical_replication_streaming.is_immediate()
     }
 
     /// Effective concurrent table sync workers for `table_count` tables.

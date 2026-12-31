@@ -348,7 +348,13 @@ pub(crate) fn sign_v4_authorization(p: &SigV4Params<'_>) -> String {
     for (k, v) in p.headers {
         norm.insert(k.trim().to_ascii_lowercase(), v.split_whitespace().collect::<Vec<_>>().join(" "));
     }
-    let canonical_headers: String = norm.iter().map(|(k, v)| format!("{k}:{v}\n")).collect();
+    let mut canonical_headers = String::new();
+    for (k, v) in &norm {
+        canonical_headers.push_str(k);
+        canonical_headers.push(':');
+        canonical_headers.push_str(v);
+        canonical_headers.push('\n');
+    }
     let signed_headers: String = norm.keys().map(String::as_str).collect::<Vec<_>>().join(";");
     let creq = format!("{}\n{}\n{}\n{canonical_headers}\n{signed_headers}\n{}", p.method, p.canonical_uri, p.canonical_query, p.payload_sha256);
     let scope = format!("{date}/{}/{}/aws4_request", p.region, p.service);
