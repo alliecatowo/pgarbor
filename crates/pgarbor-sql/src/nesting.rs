@@ -165,7 +165,8 @@ fn spell_table_queries(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             Token::Word(Word { value: value.to_string(), quote_style: None, keyword })
         };
         tokens[i] = TokenWithSpan { token: word("SELECT", Keyword::SELECT), span };
-        tokens.splice(i + 1..i + 1, [
+        let at = i + 1;
+        tokens.splice(at..at, [
             TokenWithSpan { token: Token::Mul, span },
             TokenWithSpan { token: word("FROM", Keyword::FROM), span },
         ]);

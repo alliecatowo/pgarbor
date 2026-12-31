@@ -142,7 +142,7 @@ fn apply_uninstall(existing: &str) -> Option<String> {
     }
     // Strip the separator blank line inserted immediately before the block.
     if let Some(rest) = prefix.strip_suffix("\n\n") {
-        prefix = &prefix[..rest.len() + 1];
+        prefix = &prefix[..=rest.len()];
     } else if let Some(rest) = prefix.strip_suffix("\r\n\r\n") {
         prefix = &prefix[..rest.len() + 2];
     }

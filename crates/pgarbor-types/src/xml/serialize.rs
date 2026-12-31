@@ -331,7 +331,7 @@ fn format_doctype(out: &mut String, raw: &str) {
                 return;
             };
             has_decl = true;
-            items.push((&s[..end + 1], true));
+            items.push((&s[..=end], true));
             s = &s[end + 1..];
         } else {
             out.push_str(raw);

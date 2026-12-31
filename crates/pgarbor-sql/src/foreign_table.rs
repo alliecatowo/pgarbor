@@ -185,7 +185,7 @@ fn scan_elements(
                         }
                         close += 1;
                     }
-                    let options = parse_option_list(toks[sig[k]..sig[close - 1] + 1].to_vec(), src)?;
+                    let options = parse_option_list(toks[sig[k]..=sig[close - 1]].to_vec(), src)?;
                     if let Token::Word(w) = &toks[sig[start]].token {
                         clause.columns.push((Ident { value: w.value.clone(), quote_style: w.quote_style, span: toks[sig[start]].span }, options));
                     }

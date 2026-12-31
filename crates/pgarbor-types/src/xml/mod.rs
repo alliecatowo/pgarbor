@@ -442,7 +442,7 @@ fn xsd_datetime(iso: &str, zoned: bool) -> String {
     let mut out = iso.to_string();
     if let Some(at) = out.find(' ')
         && out.as_bytes().get(at + 1).is_some_and(u8::is_ascii_digit) {
-            out.replace_range(at..at + 1, "T");
+            out.replace_range(at..=at, "T");
         }
     if zoned {
         let era = if out.ends_with(" BC") { out.split_off(out.len() - 3) } else { String::new() };

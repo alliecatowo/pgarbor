@@ -71,16 +71,16 @@ pub fn relation_already_exists_skipping(name: &str) -> PgError {
 /// Oracle: `"zz_i" is not a table` HINT `Use DROP INDEX to remove an index.`;
 /// `"zz_c" is not a table` HINT `Use DROP TYPE to remove a type.`
 pub fn wrong_object_type_for_drop(name: &str, expected_word: &str, actual: crate::model::RelKind) -> PgError {
-    use crate::model::RelKind::*;
+    use crate::model::RelKind;
     let (cmd, what) = match actual {
-        Table | PartitionedTable => ("DROP TABLE", "a table"),
-        View => ("DROP VIEW", "a view"),
-        MatView => ("DROP MATERIALIZED VIEW", "a materialized view"),
-        Index | PartitionedIndex => ("DROP INDEX", "an index"),
-        Sequence => ("DROP SEQUENCE", "a sequence"),
-        CompositeType => ("DROP TYPE", "a type"),
-        ForeignTable => ("DROP FOREIGN TABLE", "a foreign table"),
-        Toast => ("DROP TABLE", "a table"),
+        RelKind::Table | RelKind::PartitionedTable => ("DROP TABLE", "a table"),
+        RelKind::View => ("DROP VIEW", "a view"),
+        RelKind::MatView => ("DROP MATERIALIZED VIEW", "a materialized view"),
+        RelKind::Index | RelKind::PartitionedIndex => ("DROP INDEX", "an index"),
+        RelKind::Sequence => ("DROP SEQUENCE", "a sequence"),
+        RelKind::CompositeType => ("DROP TYPE", "a type"),
+        RelKind::ForeignTable => ("DROP FOREIGN TABLE", "a foreign table"),
+        RelKind::Toast => ("DROP TABLE", "a table"),
     };
     let article_word = if expected_word.starts_with(['a', 'e', 'i', 'o', 'u']) { "an" } else { "a" };
     PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{name}\" is not {article_word} {expected_word}"))

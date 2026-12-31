@@ -226,7 +226,7 @@ fn entry_of(snapshot: &CatalogSnapshot, row: &DependRow) -> Option<DepEntry> {
 
 /// The `DepType` of a `deptype` character.
 pub(crate) fn dep_type(c: u8) -> Option<DepType> {
-    use DepType::*;
+    use DepType::{Auto, AutoExtension, Extension, Internal, Normal, PartitionPri, PartitionSec};
     [Normal, Auto, Internal, PartitionPri, PartitionSec, Extension, AutoExtension].into_iter().find(|t| t.as_char() == c)
 }
 

@@ -16,40 +16,39 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 impl<'a> CatalogTxn<'a> {
     /// Execute one extensibility statement.
     pub fn run_ext(&mut self, stmt: &ExtDdl) -> Result<()> {
-        use ExtDdl::*;
         match stmt {
-            CreateStatistics(spec) => self.create_statistics(spec),
-            AlterStatistics { name, action } => self.alter_statistics(name, action),
-            SetStatisticsTarget { name, if_exists, target } => self.set_statistics_target(name, *if_exists, *target),
-            DropStatistics { names, if_exists, cascade } => self.drop_statistics(names, *if_exists, *cascade),
-            CreateTsConfig { name, defs } => self.create_ts_config(name, defs),
-            CreateType { name, definition } => match definition {
+            ExtDdl::CreateStatistics(spec) => self.create_statistics(spec),
+            ExtDdl::AlterStatistics { name, action } => self.alter_statistics(name, action),
+            ExtDdl::SetStatisticsTarget { name, if_exists, target } => self.set_statistics_target(name, *if_exists, *target),
+            ExtDdl::DropStatistics { names, if_exists, cascade } => self.drop_statistics(names, *if_exists, *cascade),
+            ExtDdl::CreateTsConfig { name, defs } => self.create_ts_config(name, defs),
+            ExtDdl::CreateType { name, definition } => match definition {
                 TypeDefinition::Shell => self.create_shell_type(name).map(|_| ()),
                 TypeDefinition::Base(defs) => self.create_base_type(name, defs).map(|_| ()),
                 TypeDefinition::Range(defs) => self.create_range_type(name, defs).map(|_| ()),
             },
-            AlterTypeSet { ty, defs } => self.alter_base_type(*ty, defs),
-            AlterTsConfig { name, action } => self.alter_ts_config(name, action),
-            MapTsConfig { name, tokens, action } => self.map_ts_config(name, tokens, action),
-            DropTsConfig { names, if_exists, cascade } => self.drop_ts_configs(names, *if_exists, *cascade),
-            CreateTsDictionary { name, defs } => self.create_ts_dict(name, defs),
-            AlterTsDictionaryOptions { name, defs } => self.alter_ts_dict_options(name, defs),
-            AlterTsDictionary { name, action } => self.alter_ts_dict(name, action),
-            DropTsDictionaries { names, if_exists, cascade } => self.drop_ts_dicts(names, *if_exists, *cascade),
-            CreateTsSupport { template, name, defs } => self.create_ts_support(*template, name, defs),
-            AlterTsSupport { template, name, action } => self.alter_ts_support(*template, name, action),
-            DropTsParsers { template, names, if_exists, cascade } => {
+            ExtDdl::AlterTypeSet { ty, defs } => self.alter_base_type(*ty, defs),
+            ExtDdl::AlterTsConfig { name, action } => self.alter_ts_config(name, action),
+            ExtDdl::MapTsConfig { name, tokens, action } => self.map_ts_config(name, tokens, action),
+            ExtDdl::DropTsConfig { names, if_exists, cascade } => self.drop_ts_configs(names, *if_exists, *cascade),
+            ExtDdl::CreateTsDictionary { name, defs } => self.create_ts_dict(name, defs),
+            ExtDdl::AlterTsDictionaryOptions { name, defs } => self.alter_ts_dict_options(name, defs),
+            ExtDdl::AlterTsDictionary { name, action } => self.alter_ts_dict(name, action),
+            ExtDdl::DropTsDictionaries { names, if_exists, cascade } => self.drop_ts_dicts(names, *if_exists, *cascade),
+            ExtDdl::CreateTsSupport { template, name, defs } => self.create_ts_support(*template, name, defs),
+            ExtDdl::AlterTsSupport { template, name, action } => self.alter_ts_support(*template, name, action),
+            ExtDdl::DropTsParsers { template, names, if_exists, cascade } => {
                 self.drop_ts_parsers(*template, names, *if_exists, *cascade)
             }
-            CreateOperator { name, defs } => self.create_operator(name, defs).map(|_| ()),
-            AlterOperatorSet { op, defs } => self.alter_operator_set(op, defs),
-            AlterOperatorOwner { op, owner } => self.alter_operator_owner(op, *owner),
-            AlterOperatorSchema { op, schema } => self.alter_operator_schema(op, schema),
-            DropOperators { if_exists, ops, cascade } => self.drop_operators(*if_exists, ops, *cascade),
-            CreateAggregate { or_replace, name, args, defs } => {
+            ExtDdl::CreateOperator { name, defs } => self.create_operator(name, defs).map(|_| ()),
+            ExtDdl::AlterOperatorSet { op, defs } => self.alter_operator_set(op, defs),
+            ExtDdl::AlterOperatorOwner { op, owner } => self.alter_operator_owner(op, *owner),
+            ExtDdl::AlterOperatorSchema { op, schema } => self.alter_operator_schema(op, schema),
+            ExtDdl::DropOperators { if_exists, ops, cascade } => self.drop_operators(*if_exists, ops, *cascade),
+            ExtDdl::CreateAggregate { or_replace, name, args, defs } => {
                 self.create_aggregate(*or_replace, name, args.as_ref(), defs).map(|_| ())
             }
-            Comment { object, text } => {
+            ExtDdl::Comment { object, text } => {
                 let env = self.env()?;
                 let addr = resolve_ext_object(&env, object, false)?
                     .ok_or_else(|| PgError::internal("COMMENT target not resolved"))?;
@@ -57,83 +56,83 @@ impl<'a> CatalogTxn<'a> {
                 let written = written.as_ref().map(|(word, name)| Written { word: *word, name });
                 self.comment_on_ext(&addr, written, text.as_deref())
             }
-            CreateOpFamily { name, method } => self.create_opfamily(name, method).map(|_| ()),
-            AlterOpFamilyAdd { name, method, items } => self.alter_opfamily_add(name, method, items),
-            AlterOpFamilyDrop { name, method, items } => self.alter_opfamily_drop(name, method, items),
-            AlterOpFamily { name, method, action } => self.alter_opclass_generic(true, name, method, action),
-            DropOpFamilies { if_exists, names, method, cascade } => {
+            ExtDdl::CreateOpFamily { name, method } => self.create_opfamily(name, method).map(|_| ()),
+            ExtDdl::AlterOpFamilyAdd { name, method, items } => self.alter_opfamily_add(name, method, items),
+            ExtDdl::AlterOpFamilyDrop { name, method, items } => self.alter_opfamily_drop(name, method, items),
+            ExtDdl::AlterOpFamily { name, method, action } => self.alter_opclass_generic(true, name, method, action),
+            ExtDdl::DropOpFamilies { if_exists, names, method, cascade } => {
                 self.drop_opclasses(true, *if_exists, names, method, *cascade)
             }
-            CreateOpClass { name, is_default, for_type, method, family, items } => self
+            ExtDdl::CreateOpClass { name, is_default, for_type, method, family, items } => self
                 .create_opclass(name, *is_default, for_type, method, family.as_ref(), items)
                 .map(|_| ()),
-            AlterOpClass { name, method, action } => self.alter_opclass_generic(false, name, method, action),
-            DropOpClasses { if_exists, names, method, cascade } => {
+            ExtDdl::AlterOpClass { name, method, action } => self.alter_opclass_generic(false, name, method, action),
+            ExtDdl::DropOpClasses { if_exists, names, method, cascade } => {
                 self.drop_opclasses(false, *if_exists, names, method, *cascade)
             }
-            CreateEventTrigger { name, event, filters, function } => {
+            ExtDdl::CreateEventTrigger { name, event, filters, function } => {
                 self.create_event_trigger(name, event, filters, function)
             }
-            AlterEventTrigger { name, enabled, action } => self.alter_event_trigger(name, *enabled, action.as_ref()),
-            DropEventTriggers { if_exists, names, cascade } => self.drop_event_triggers(*if_exists, names, *cascade),
-            CreatePublication { name, all_tables, defs, tables, schemas } => {
+            ExtDdl::AlterEventTrigger { name, enabled, action } => self.alter_event_trigger(name, *enabled, action.as_ref()),
+            ExtDdl::DropEventTriggers { if_exists, names, cascade } => self.drop_event_triggers(*if_exists, names, *cascade),
+            ExtDdl::CreatePublication { name, all_tables, defs, tables, schemas } => {
                 self.create_publication(name, *all_tables, defs, tables, schemas).map(|_| ())
             }
-            DropPublications { if_exists, names, cascade } => self.drop_publications(*if_exists, names, *cascade),
-            AlterPublicationOptions { name, defs } => self.alter_publication_options(name, defs),
-            AlterPublication { name, action } => self.alter_publication(name, action),
-            CreateSubscription { name, conninfo, publications, defs } => {
+            ExtDdl::DropPublications { if_exists, names, cascade } => self.drop_publications(*if_exists, names, *cascade),
+            ExtDdl::AlterPublicationOptions { name, defs } => self.alter_publication_options(name, defs),
+            ExtDdl::AlterPublication { name, action } => self.alter_publication(name, action),
+            ExtDdl::CreateSubscription { name, conninfo, publications, defs } => {
                 self.create_subscription(name, conninfo, publications, defs)
             }
-            AlterSubscription { name, change } => self.alter_subscription(name, change),
-            DropSubscription { name, if_exists } => self.drop_subscription(name, *if_exists),
-            AlterPublicationMembers { name, op, tables, schemas } => {
+            ExtDdl::AlterSubscription { name, change } => self.alter_subscription(name, change),
+            ExtDdl::DropSubscription { name, if_exists } => self.drop_subscription(name, *if_exists),
+            ExtDdl::AlterPublicationMembers { name, op, tables, schemas } => {
                 self.alter_publication_members(name, *op, tables, schemas)
             }
-            CreateCast { source, target, func, inout, context } => {
+            ExtDdl::CreateCast { source, target, func, inout, context } => {
                 self.create_cast(source, target, func.as_ref(), *inout, *context).map(|_| ())
             }
-            DropCast { if_exists, source, target, cascade } => self.drop_cast(*if_exists, source, target, *cascade),
-            CreateConversion { is_default, name, for_encoding, to_encoding, func } => {
+            ExtDdl::DropCast { if_exists, source, target, cascade } => self.drop_cast(*if_exists, source, target, *cascade),
+            ExtDdl::CreateConversion { is_default, name, for_encoding, to_encoding, func } => {
                 self.create_conversion(*is_default, name, for_encoding, to_encoding, func).map(|_| ())
             }
-            AlterConversion { name, action } => {
+            ExtDdl::AlterConversion { name, action } => {
                 let addr = self.conversion_addr(name)?;
                 self.alter_ext_generic(&addr, action)
             }
-            DropConversions { if_exists, names, cascade } => {
+            ExtDdl::DropConversions { if_exists, names, cascade } => {
                 self.drop_named_ext(ObjClass::Conversion, "conversion", *if_exists, names, *cascade)
             }
-            CreateCollation { if_not_exists, name, from, defs } => {
+            ExtDdl::CreateCollation { if_not_exists, name, from, defs } => {
                 self.create_collation(*if_not_exists, name, from.as_ref(), defs).map(|_| ())
             }
-            AlterCollation { name, action } => self.alter_collation(name, action.as_ref()),
-            DropCollations { if_exists, names, cascade } => {
+            ExtDdl::AlterCollation { name, action } => self.alter_collation(name, action.as_ref()),
+            ExtDdl::DropCollations { if_exists, names, cascade } => {
                 self.drop_named_ext(ObjClass::Collation, "collation", *if_exists, names, *cascade)
             }
             // The SQL statements of an extension's script need the executor (`ddl_ext::create_extension`).
-            CreateExtension { .. } => Err(PgError::internal("CREATE EXTENSION reached the catalog without the executor")),
-            AlterExtensionUpdate { .. } => Err(PgError::internal("ALTER EXTENSION UPDATE reached the catalog without the executor")),
-            AlterExtensionSchema { .. } => Err(PgError::internal("ALTER EXTENSION SET SCHEMA reached the catalog without the executor")),
-            AlterExtensionMember { name, add, object } => self.alter_extension_member(name, *add, object),
-            DependsOnExtension { object, no, extension, .. } => self.alter_depends_on_extension(object, *no, extension),
-            DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
-            CreateAccessMethod { name, index, handler } => self.create_access_method(name, *index, handler).map(|_| ()),
-            DropAccessMethod { if_exists, names, cascade } => self.drop_access_methods(*if_exists, names, *cascade),
+            ExtDdl::CreateExtension { .. } => Err(PgError::internal("CREATE EXTENSION reached the catalog without the executor")),
+            ExtDdl::AlterExtensionUpdate { .. } => Err(PgError::internal("ALTER EXTENSION UPDATE reached the catalog without the executor")),
+            ExtDdl::AlterExtensionSchema { .. } => Err(PgError::internal("ALTER EXTENSION SET SCHEMA reached the catalog without the executor")),
+            ExtDdl::AlterExtensionMember { name, add, object } => self.alter_extension_member(name, *add, object),
+            ExtDdl::DependsOnExtension { object, no, extension, .. } => self.alter_depends_on_extension(object, *no, extension),
+            ExtDdl::DropExtensions { if_exists, names, cascade } => self.drop_extensions(*if_exists, names, *cascade),
+            ExtDdl::CreateAccessMethod { name, index, handler } => self.create_access_method(name, *index, handler).map(|_| ()),
+            ExtDdl::DropAccessMethod { if_exists, names, cascade } => self.drop_access_methods(*if_exists, names, *cascade),
             // Option validators need it too (`run_foreign`).
-            Foreign(_) => Err(PgError::internal("a foreign object statement reached the catalog without the executor")),
-            CreateLanguage { or_replace, trusted, name, handler, inline, validator } => self
+            ExtDdl::Foreign(_) => Err(PgError::internal("a foreign object statement reached the catalog without the executor")),
+            ExtDdl::CreateLanguage { or_replace, trusted, name, handler, inline, validator } => self
                 .create_language(*or_replace, *trusted, name, handler, inline.as_ref(), validator.as_ref())
                 .map(|_| ()),
-            AlterLanguage { name, action } => self.alter_language(name, action),
-            DropLanguages { if_exists, names, cascade } => self.drop_languages(*if_exists, names, *cascade),
-            CreateTransform { or_replace, for_type, language, from_sql, to_sql } => self
+            ExtDdl::AlterLanguage { name, action } => self.alter_language(name, action),
+            ExtDdl::DropLanguages { if_exists, names, cascade } => self.drop_languages(*if_exists, names, *cascade),
+            ExtDdl::CreateTransform { or_replace, for_type, language, from_sql, to_sql } => self
                 .create_transform(*or_replace, for_type, language, from_sql.as_ref(), to_sql.as_ref())
                 .map(|_| ()),
-            DropTransform { if_exists, for_type, language, cascade } => {
+            ExtDdl::DropTransform { if_exists, for_type, language, cascade } => {
                 self.drop_transform(*if_exists, for_type, language, *cascade)
             }
-            SecurityLabel { provider, object, label } => {
+            ExtDdl::SecurityLabel { provider, object, label } => {
                 let provider = crate::seclabel::find_provider(provider.as_deref())?;
                 let env = self.env()?;
                 let addr = resolve_ext_object(&env, object, false)?
@@ -375,7 +374,7 @@ fn resolve_column_member(env: &CatalogEnv, table: &QName, column: &str) -> Resul
 }
 
 fn resolve_relation_member(env: &CatalogEnv, keyword: &str, name: &QName) -> Result<ObjectAddress> {
-    use RelKind::*;
+    use RelKind::{ForeignTable, Index, MatView, PartitionedIndex, PartitionedTable, Sequence, Table, View};
     let wanted: &[RelKind] = match keyword.to_ascii_lowercase().as_str() {
         "table" => &[Table, PartitionedTable],
         "view" => &[View],

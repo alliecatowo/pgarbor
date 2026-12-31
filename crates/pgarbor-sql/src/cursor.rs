@@ -322,7 +322,7 @@ impl Header<'_> {
     }
 
     fn direction(&mut self) -> Result<Direction> {
-        use Direction::*;
+        use Direction::{Absolute, Relative, Scan};
         if self.eat("NEXT") { return Ok(Scan(1)); }
         if self.eat("PRIOR") { return Ok(Scan(-1)); }
         if self.eat("FIRST") { return Ok(Absolute(1)); }

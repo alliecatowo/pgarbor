@@ -76,7 +76,7 @@ pub(super) fn encode(data: &[u8], headers: &[(String, String)]) -> Vec<u8> {
 fn base64(out: &mut Vec<u8>, data: &[u8]) {
     for group in data.chunks(3) {
         let mut word = [0u8; 4];
-        word[1..1 + group.len()].copy_from_slice(group);
+        word[1..=group.len()].copy_from_slice(group);
         let word = u32::from_be_bytes(word);
         for i in 0..4 {
             out.push(if i <= group.len() { BASE64[((word >> (18 - 6 * i)) & 63) as usize] } else { b'=' });

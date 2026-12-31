@@ -79,7 +79,8 @@ pub(super) fn storage_parameters(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan>
         let span = Span::new(out[first].span.start, out[end].span.end);
         if sets && item.len() == last + 1 {
             let value = [Token::Eq, Token::make_keyword("TRUE")];
-            out.splice(end + 1..end + 1, value.map(|token| TokenWithSpan::new(token, span)));
+            let at = end + 1;
+            out.splice(at..at, value.map(|token| TokenWithSpan::new(token, span)));
         }
         if let Some(merged) = merged {
             out.splice(first..=end, [TokenWithSpan::new(Token::make_word(&merged, Some('"')), span)]);

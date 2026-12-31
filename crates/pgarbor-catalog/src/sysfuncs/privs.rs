@@ -239,7 +239,7 @@ fn split_args(args: &[Datum], nobj: usize) -> Result<Parts<'_>> {
     if n == nobj + 1 {
         Ok(Parts { user: None, objs: &args[..nobj], priv_arg: &args[nobj] })
     } else if n == nobj + 2 {
-        Ok(Parts { user: Some(&args[0]), objs: &args[1..1 + nobj], priv_arg: &args[n - 1] })
+        Ok(Parts { user: Some(&args[0]), objs: &args[1..=nobj], priv_arg: &args[n - 1] })
     } else {
         Err(PgError::internal(format!("privilege function called with {n} arguments")))
     }

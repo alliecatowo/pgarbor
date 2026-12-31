@@ -39,49 +39,48 @@ fn is_tls13(suite: CipherSuite) -> bool {
 }
 
 fn suite_names(suite: CipherSuite) -> Option<(&'static str, &'static str, &'static [&'static str])> {
-    use CipherSuite::*;
     Some(match suite {
-        TLS13_AES_128_GCM_SHA256 => (
+        CipherSuite::TLS13_AES_128_GCM_SHA256 => (
             "TLS_AES_128_GCM_SHA256",
             "TLS_AES_128_GCM_SHA256",
             &["ALL", "HIGH", "DEFAULT", "AES", "AES128", "AESGCM", "GCM", "SHA256"],
         ),
-        TLS13_AES_256_GCM_SHA384 => (
+        CipherSuite::TLS13_AES_256_GCM_SHA384 => (
             "TLS_AES_256_GCM_SHA384",
             "TLS_AES_256_GCM_SHA384",
             &["ALL", "HIGH", "DEFAULT", "AES", "AES256", "AESGCM", "GCM", "SHA384"],
         ),
-        TLS13_CHACHA20_POLY1305_SHA256 => (
+        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256 => (
             "TLS_CHACHA20_POLY1305_SHA256",
             "TLS_CHACHA20_POLY1305_SHA256",
             &["ALL", "HIGH", "DEFAULT", "CHACHA20", "CHACHA20-POLY1305", "POLY1305", "SHA256"],
         ),
-        TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => (
+        CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => (
             "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
             "ECDHE-RSA-AES128-GCM-SHA256",
             &["ALL", "HIGH", "DEFAULT", "ECDHE", "ECDHE-RSA", "RSA", "AES", "AES128", "AESGCM", "GCM", "SHA256"],
         ),
-        TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => (
+        CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => (
             "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
             "ECDHE-RSA-AES256-GCM-SHA384",
             &["ALL", "HIGH", "DEFAULT", "ECDHE", "ECDHE-RSA", "RSA", "AES", "AES256", "AESGCM", "GCM", "SHA384"],
         ),
-        TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => (
+        CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => (
             "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
             "ECDHE-RSA-CHACHA20-POLY1305",
             &["ALL", "HIGH", "DEFAULT", "ECDHE", "ECDHE-RSA", "RSA", "CHACHA20", "CHACHA20-POLY1305", "POLY1305", "SHA256"],
         ),
-        TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => (
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => (
             "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
             "ECDHE-ECDSA-AES128-GCM-SHA256",
             &["ALL", "HIGH", "DEFAULT", "ECDHE", "ECDHE-ECDSA", "ECDSA", "AES", "AES128", "AESGCM", "GCM", "SHA256"],
         ),
-        TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => (
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => (
             "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
             "ECDHE-ECDSA-AES256-GCM-SHA384",
             &["ALL", "HIGH", "DEFAULT", "ECDHE", "ECDHE-ECDSA", "ECDSA", "AES", "AES256", "AESGCM", "GCM", "SHA384"],
         ),
-        TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => (
+        CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => (
             "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
             "ECDHE-ECDSA-CHACHA20-POLY1305",
             &["ALL", "HIGH", "DEFAULT", "ECDHE", "ECDHE-ECDSA", "ECDSA", "CHACHA20", "CHACHA20-POLY1305", "POLY1305", "SHA256"],
