@@ -63,7 +63,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
           <Link href="/docs/cloud-sdks/">Cloud SDKs</Link>
           <Link href="/migration-check/">Migration checker</Link>
           <Link href="/compatibility">Compatibility</Link>
-          <Link href="/roadmap/">Roadmap</Link>
+          <Link href="/contribute/">Contribute</Link>
           <Link href="/changelog/">Changelog</Link>
           <a href={repo + "/releases"}>Releases ↗</a>
         </div>
@@ -76,6 +76,13 @@ export function Frame({ children }: { children: React.ReactNode }) {
           <Link href="/support/">Support</Link>
           <a href={repo + "/blob/main/LICENSING.md"}>License</a>
           <a href={repo + "/issues"}>Issues</a>
+          <Link href="/faq/">FAQ</Link>
+        </div>
+        <div>
+          <b>Project</b>
+          <Link href="/about/">About PGArbor</Link>
+          <Link href="/brand/">Press kit</Link>
+          <Link href="/roadmap/">Roadmap</Link>
           <a href={repo}>GitHub ↗</a>
         </div>
       </footer>

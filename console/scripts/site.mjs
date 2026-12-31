@@ -76,6 +76,10 @@ try {
       "trust/deletion",
       "status",
       "support",
+      "about",
+      "contribute",
+      "brand",
+      "faq",
       "migration-check",
       "why",
       "roadmap",
@@ -90,6 +94,24 @@ try {
         checkGuide(href);
       }
       if (path === "migration-check") await checkMigrationLab(page, layout);
+      if (path === "faq") {
+        for (const question of await page.locator("main summary").all())
+          await question.click();
+        await expect(page.locator("main details[open]")).toHaveCount(8);
+        await layout();
+      }
+      if (path === "brand") {
+        for (const link of await page.locator("main a[download]").all()) {
+          const [file] = await Promise.all([
+            page.waitForEvent("download"),
+            link.click(),
+          ]);
+          expect(file.suggestedFilename()).toBe(
+            await link.getAttribute("download"),
+          );
+          expect(await file.failure()).toBeNull();
+        }
+      }
       if (path === "why") {
         const panel = page.locator(".choice-panel");
         for (const [name, href] of [
