@@ -73,9 +73,9 @@ impl Evaluator<'_> {
                 for step in steps {
                     let mut next = Vec::new();
                     for &n in &nodes {
-                        let mut found = self.axis(step.axis, n);
+                        let found = self.axis(step.axis, n);
                         let mut kept = Vec::with_capacity(found.len());
-                        for c in found.drain(..) {
+                        for c in found {
                             if self.matches(step, c)? {
                                 kept.push(c);
                             }

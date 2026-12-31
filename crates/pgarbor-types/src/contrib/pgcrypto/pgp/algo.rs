@@ -121,7 +121,7 @@ impl Cfb {
             for (i, &b) in data[at..at + n].iter().enumerate() {
                 out.push(b ^ stream[i]);
             }
-            let cipher_text = if decrypt { &data[..at + n] } else { &out[..] };
+            let cipher_text = if decrypt { &data[..at + n] } else { out.as_slice() };
             if n == size || (resync && block == 1 && n == 2) {
                 register[..size].copy_from_slice(&cipher_text[at + n - size..]);
             }
