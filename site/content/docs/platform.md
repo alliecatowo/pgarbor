@@ -12,6 +12,13 @@ weight = 18
 3. Select **Save to cloud** before leaving. This uploads one database file with all branches, snapshots and historical pages. SQL runs locally in this tab. The editor buffer, query history and open transaction are outside the saved project.
 4. Open **Projects**, sign out and sign back in. Choose a saved branch next to the project name, then select **Open database** or **Cloud SQL**. If another tab saved first, download your edits before reopening. A stale tab cannot replace the newer version.
 
+### If registration stalls
+
+- **Username unavailable.** Choose another name, or select **Already registered? Sign in** if the account is yours.
+- **Too many attempts.** Wait for the timer to finish before submitting again. The console never resends your password automatically.
+- **Interrupted signup.** Select **Check my session** to look for an active session without resubmitting the form. If the account was created but the session is missing, enable cookies and sign in with the same username. Check [service status](/status/) if the console remains unavailable.
+- **Free preview full.** Existing accounts can still sign in. Choose the playground link to try your selected starter in the browser. Download your work before closing the tab.
+
 ### Try a starter in Cloud SQL
 
 Pick [Subscriptions, Deployments or Fulfillment](/templates/) and choose **Create free cloud project**. Confirm the name, starter and editor, then choose **Create project**. An existing personal project stays in place. You can always open a separate playground instead.

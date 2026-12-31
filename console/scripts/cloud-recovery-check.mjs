@@ -44,7 +44,7 @@ try {
       headers: origin,
       data: { username: "sql" + randomBytes(7).toString("hex"), password },
     });
-    expect(signup.ok()).toBe(true);
+    expect(signup.ok(), "Signup HTTP " + signup.status()).toBe(true);
     clients.push(ctx);
     const { owner } = await (await api.get("/api/free/me")).json();
     const headers = {

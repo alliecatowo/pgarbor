@@ -74,7 +74,10 @@ function keys() {
   });
 }
 async function me(): Promise<Account | null> {
-  const res = await fetch(api + "/me", { cache: "no-store" });
+  const res = await fetch(api + "/me", {
+    cache: "no-store",
+    signal: AbortSignal.timeout(20000),
+  });
   if (res.status === 401) return null;
   if (!res.ok) throw Error("Could not load your account. Try again.");
   return res.json();
@@ -201,6 +204,20 @@ export default function FreeWorkspace() {
   const [github, enableGithub] = useState(false);
   const [resetMode, setResetMode] = useState<"off" | "reset" | "done">("off");
   const [signUp, register] = useState(true);
+  const [checkSession, offerCheck] = useState(false);
+  const [cooldown, waitUntil] = useState({ signup: 0, signin: 0 });
+  const [now, tick] = useState(0);
+  const deadline = signUp ? cooldown.signup : cooldown.signin;
+  const seconds = Math.max(0, Math.ceil((deadline - now) / 1000));
+  useEffect(() => {
+    if (!deadline) return;
+    const timer = window.setInterval(() => {
+      const current = Date.now();
+      tick(current);
+      if (current >= deadline) window.clearInterval(timer);
+    }, 500);
+    return () => window.clearInterval(timer);
+  }, [deadline]);
   const [workspace, open] = useState<Cloud | null>(null);
 
   useEffect(() => {
@@ -217,13 +234,16 @@ export default function FreeWorkspace() {
         }
       })
       .catch(() => {});
+    function restoreDestination(signedIn: boolean) {
+      const target = reviewTarget(signedIn);
+      targetReview(target);
+      if (target) register(false);
+      else requestStarter(requestedStarter());
+    }
     me()
       .then((data) => {
         if (alive) {
-          const target = reviewTarget(!!data);
-          targetReview(target);
-          if (target) register(false);
-          if (!target) requestStarter(requestedStarter());
+          restoreDestination(!!data);
           setUser(data);
           if (new URLSearchParams(location.search).get("login") === "sso")
             fail(
@@ -237,7 +257,13 @@ export default function FreeWorkspace() {
         }
       })
       .catch(() => {
-        if (alive) fail("Could not load your account. Refresh to retry.");
+        if (alive) {
+          restoreDestination(false);
+          offerCheck(true);
+          fail(
+            "Could not load your account. Check your session before signing up.",
+          );
+        }
       })
       .finally(() => {
         if (alive) setBusy(false);
@@ -523,6 +549,42 @@ export default function FreeWorkspace() {
               {error}
             </p>
           )}
+          {checkSession && resetMode === "off" && (
+            <div className="grid gap-2 rounded-lg border bg-muted/40 p-3 text-sm">
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() =>
+                  perform(async () => {
+                    const account = await me().catch(() => {
+                      throw Error(
+                        "Still unable to reach your account. Check service status and retry.",
+                      );
+                    });
+                    if (!account) {
+                      register(false);
+                      offerCheck(false);
+                      throw Error(
+                        "No active session. Enable cookies and sign in with your existing username and password.",
+                      );
+                    }
+                    offerCheck(false);
+                    setUser(account);
+                  })
+                }
+              >
+                Check my session
+              </Button>
+              <a
+                className="underline text-center"
+                href="/status/"
+                target="_blank"
+                rel="noreferrer"
+              >
+                Check service status ↗
+              </a>
+            </div>
+          )}
           {requested && resetMode === "off" && (
             <p className="text-sm text-emerald-800">
               Selected starter · {requested.name}. You’ll confirm before
@@ -553,8 +615,10 @@ export default function FreeWorkspace() {
                 className="grid gap-4"
                 onSubmit={(e) => {
                   e.preventDefault();
+                  if (seconds > 0) return;
                   const data = new FormData(e.currentTarget);
                   void perform(async () => {
+                    offerCheck(false);
                     const res = await fetch(
                       api + (signUp ? "/sign-up/email" : "/sign-in/email"),
                       {
@@ -564,19 +628,62 @@ export default function FreeWorkspace() {
                           username: String(data.get("username")).toLowerCase(),
                           password: data.get("password"),
                         }),
+                        signal: AbortSignal.timeout(20000),
                       },
-                    );
+                    ).catch(() => null);
+                    if (res?.status === 429) {
+                      const delay = Number(res.headers.get("retry-after"));
+                      const start = Date.now();
+                      tick(start);
+                      waitUntil((current) => ({
+                        ...current,
+                        [signUp ? "signup" : "signin"]:
+                          start +
+                          1000 *
+                            (Number.isSafeInteger(delay) &&
+                            delay > 0 &&
+                            delay <= 60
+                              ? delay
+                              : 60),
+                      }));
+                      return;
+                    }
+                    if (signUp && res && !res.ok) {
+                      const issue = await res.json().catch(() => null);
+                      if (issue?.code === "pilot_full")
+                        throw Error(
+                          "The free preview is full. Existing accounts can sign in. You can still use the playground without an account.",
+                        );
+                      if (issue?.code === "username_unavailable")
+                        throw Error(
+                          "That username is unavailable. Choose another or sign in if it’s yours.",
+                        );
+                    }
+                    if (!res || res.status >= 500) {
+                      offerCheck(true);
+                      if (signUp) register(false);
+                      throw Error(
+                        signUp
+                          ? "We couldn’t confirm registration. Check your session before creating another account."
+                          : "We couldn’t confirm sign-in. Check your session or try signing in again.",
+                      );
+                    }
                     if (!res.ok)
                       throw Error(
-                        res.status === 429
-                          ? "Too many attempts. Wait a minute."
-                          : signUp
-                            ? "Could not register. Try another username or try again later."
-                            : "Check your username and password.",
+                        signUp
+                          ? "Check your username and use a password of 15–128 characters."
+                          : "Check your username and password.",
                       );
-                    const account = await me();
-                    if (!account)
-                      throw Error("Enable cookies and try signing in.");
+                    const account = await me().catch(() => null);
+                    if (!account) {
+                      offerCheck(true);
+                      register(false);
+                      throw Error(
+                        signUp
+                          ? "Account created. Check your session or enable cookies and sign in."
+                          : "Sign-in succeeded. Check your session or enable cookies and sign in again.",
+                      );
+                    }
                     setUser(account);
                   });
                 }}
@@ -648,7 +755,14 @@ export default function FreeWorkspace() {
                     save a recovery code in Account security.
                   </small>
                 )}
-                <Button disabled={busy} type="submit" size="lg">
+                {seconds > 0 && (
+                  <p role="status" className="text-sm text-amber-900">
+                    Too many attempts. Try again in {seconds}{" "}
+                    {seconds === 1 ? "second" : "seconds"}. Nothing will be
+                    submitted automatically.
+                  </p>
+                )}
+                <Button disabled={busy || seconds > 0} type="submit" size="lg">
                   {signUp ? "Create free account" : "Sign in"}
                   <ArrowRight />
                 </Button>
@@ -671,8 +785,11 @@ export default function FreeWorkspace() {
                 <Button
                   type="button"
                   variant="link"
+                  disabled={busy}
                   onClick={() => {
                     fail("");
+                    offerCheck(false);
+                    tick(Date.now());
                     setResetMode("off");
                     register(!signUp);
                   }}
@@ -697,8 +814,13 @@ export default function FreeWorkspace() {
           <a className="text-center text-xs underline" href="/console/recovery">
             Check a backup without signing in
           </a>
-          <a className="text-center text-xs underline" href="/demo">
-            Try the playground without an account
+          <a
+            className="text-center text-xs underline"
+            href={requested ? "/demo?template=" + requested.id : "/demo"}
+          >
+            {requested
+              ? "Open " + requested.name + " without an account"
+              : "Try the playground without an account"}
           </a>
         </section>
       </main>

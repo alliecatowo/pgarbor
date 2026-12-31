@@ -208,6 +208,44 @@ async function handle(request, env, attribute, ctx) {
         body,
       }),
     );
+    if (!response.ok && path.endsWith("/email")) {
+      // Keep provider diagnostics out of the public response. A full pilot
+      // and a duplicate username both produce 422 in Better Auth.
+      if (response.status === 429) {
+        const delay = Number(
+          response.headers.get("retry-after") ??
+            response.headers.get("x-retry-after"),
+        );
+        return new Response(null, {
+          status: 429,
+          headers: {
+            "retry-after": String(
+              Number.isSafeInteger(delay) && delay > 0 && delay <= 60
+                ? delay
+                : 60,
+            ),
+          },
+        });
+      }
+      if (path === "/sign-up/email" && response.status === 422) {
+        const issue = await response.json().catch(() => null);
+        if (issue?.code === "USER_ALREADY_EXISTS_USE_ANOTHER_EMAIL")
+          return Response.json(
+            { code: "username_unavailable" },
+            { status: 422 },
+          );
+        if (issue?.code === "FAILED_TO_CREATE_USER") {
+          const capacity = await env.DB.prepare(
+            "SELECT count(*) >= ? AS full FROM user",
+          )
+            .bind(100)
+            .first();
+          if (capacity?.full)
+            return Response.json({ code: "pilot_full" }, { status: 503 });
+        }
+      }
+      return reject(response.status);
+    }
     if (
       response.ok &&
       (security ||
