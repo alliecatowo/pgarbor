@@ -162,7 +162,13 @@ fn write_direct_rows(
 ) -> pgarbor_common::Result<()> {
     out.clear();
     let mut rd = MsgWriter::begin(out, B_ROW_DESCRIPTION);
-    rd.put_i16(columns.len() as i16);
+    let col_count = i16::try_from(columns.len()).map_err(|_| {
+        PgError::new(
+            pgarbor_common::SqlState::PROGRAM_LIMIT_EXCEEDED,
+            "too many columns for wire format",
+        )
+    })?;
+    rd.put_i16(col_count);
     for c in columns {
         rd.put_cstr(&c.name);
         rd.put_u32(c.table_oid);
@@ -177,7 +183,13 @@ fn write_direct_rows(
     let mut num_buf = [0u8; 24];
     for row in rows {
         let mut dr = MsgWriter::begin(out, B_DATA_ROW);
-        dr.put_i16(row.len() as i16);
+        let row_cols = i16::try_from(row.len()).map_err(|_| {
+            PgError::new(
+                pgarbor_common::SqlState::PROGRAM_LIMIT_EXCEEDED,
+                "too many columns for wire format",
+            )
+        })?;
+        dr.put_i16(row_cols);
         for d in row {
             match d {
                 Datum::Null => dr.put_i32(-1),
@@ -201,7 +213,13 @@ fn write_direct_rows(
                     dr.put_bytes(s);
                 }
                 Datum::Text(s) => {
-                    dr.put_i32(s.len() as i32);
+                    let len = i32::try_from(s.len()).map_err(|_| {
+                        PgError::new(
+                            pgarbor_common::SqlState::PROGRAM_LIMIT_EXCEEDED,
+                            "value too long for wire format",
+                        )
+                    })?;
+                    dr.put_i32(len);
                     dr.put_bytes(s.as_bytes());
                 }
                 _ => {}

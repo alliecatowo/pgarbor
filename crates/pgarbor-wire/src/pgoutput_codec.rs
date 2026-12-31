@@ -179,7 +179,9 @@ pub fn encode_message(msg: &PgOutputMessage, proto_version: u32) -> Result<Vec<u
             put_cstr(&mut out, &relation.namespace)?;
             put_cstr(&mut out, &relation.name)?;
             put_u8(&mut out, relation.replica_identity);
-            put_i16(&mut out, relation.columns.len() as i16);
+            let ncols = i16::try_from(relation.columns.len())
+                .map_err(|_| pv("relation column count overflow"))?;
+            put_i16(&mut out, ncols);
             for col in &relation.columns {
                 put_u8(&mut out, col.flags);
                 put_cstr(&mut out, &col.name)?;

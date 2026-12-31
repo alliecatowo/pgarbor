@@ -117,10 +117,36 @@ fn read_sidecar(data_path: &Path) -> Result<Option<StandbySidecar>> {
     }))
 }
 
-fn append_history_file(data_path: &Path, entries: &[HistoryEntry]) -> Result<()> {
+fn encode_history_records_with<F>(
+    entries: &[HistoryEntry],
+    encode: F,
+) -> Result<Vec<(u32, Vec<u8>, u32)>>
+where
+    F: Fn(&HistoryEntry) -> Result<Vec<u8>>,
+{
+    let mut records = Vec::with_capacity(entries.len());
+    for e in entries {
+        let enc = encode(e)?;
+        let enc_len = u32::try_from(enc.len()).map_err(|_| {
+            PgError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                "encoded standby history entry exceeds u32::MAX",
+            )
+        })?;
+        let csum = crc32c(&enc);
+        records.push((enc_len, enc, csum));
+    }
+    Ok(records)
+}
+
+fn append_history_file_with<F>(data_path: &Path, entries: &[HistoryEntry], encode: F) -> Result<()>
+where
+    F: Fn(&HistoryEntry) -> Result<Vec<u8>>,
+{
     if entries.is_empty() {
         return Ok(());
     }
+    let records = encode_history_records_with(entries, encode)?;
     let path = sibling_path(data_path, STANDBY_HISTORY_SUFFIX);
     let mut file = FsOpenOptions::new()
         .create(true)
@@ -131,23 +157,19 @@ fn append_history_file(data_path: &Path, entries: &[HistoryEntry]) -> Result<()>
     if need_magic {
         file.write_all(&HISTORY_FILE_MAGIC).map_err(|e| PgError::io("standby history write", &e))?;
     }
-    for e in entries {
-        let enc = encode_history_entry(e)?;
-        let enc_len = u32::try_from(enc.len()).map_err(|_| {
-            PgError::new(
-                SqlState::PROGRAM_LIMIT_EXCEEDED,
-                "encoded standby history entry exceeds u32::MAX",
-            )
-        })?;
-        let csum = crc32c(&enc);
+    for (enc_len, enc, csum) in &records {
         file.write_all(&enc_len.to_le_bytes())
             .map_err(|err| PgError::io("standby history write", &err))?;
-        file.write_all(&enc).map_err(|err| PgError::io("standby history write", &err))?;
+        file.write_all(enc).map_err(|err| PgError::io("standby history write", &err))?;
         file.write_all(&csum.to_le_bytes())
             .map_err(|err| PgError::io("standby history write", &err))?;
     }
     file.sync_data().map_err(|e| PgError::io("standby history sync", &e))?;
     Ok(())
+}
+
+fn append_history_file(data_path: &Path, entries: &[HistoryEntry]) -> Result<()> {
+    append_history_file_with(data_path, entries, encode_history_entry)
 }
 
 fn read_history_file(data_path: &Path) -> Result<Vec<HistoryEntry>> {
@@ -614,4 +636,52 @@ pub(crate) fn promote_database_with_history(db: &Database, pending_history: &[Hi
         commit_seq: committed_seq.0,
         history_entries_imported: imported,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_entry(commit_seq: u64) -> HistoryEntry {
+        HistoryEntry {
+            branch_id: [1u8; 16],
+            commit_seq,
+            unix_us: 1000,
+            data_root: 10,
+            directory_root: 20,
+            extra_databases: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn append_history_file_is_atomic_when_later_entry_fails_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("standby.pga");
+        let hist_path = sibling_path(&data_path, STANDBY_HISTORY_SUFFIX);
+
+        let entries = vec![sample_entry(1), sample_entry(2)];
+        let fail_second = |e: &HistoryEntry| {
+            if e.commit_seq == 2 {
+                Err(PgError::new(
+                    SqlState::PROGRAM_LIMIT_EXCEEDED,
+                    "encoded standby history entry exceeds u32::MAX",
+                ))
+            } else {
+                encode_history_entry(e)
+            }
+        };
+
+        let err = append_history_file_with(&data_path, &entries, fail_second).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
+        assert!(!hist_path.exists());
+
+        append_history_file(&data_path, &[sample_entry(10)]).unwrap();
+        let before = std::fs::read(&hist_path).unwrap();
+
+        let err = append_history_file_with(&data_path, &entries, fail_second).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
+        let after = std::fs::read(&hist_path).unwrap();
+        assert_eq!(after, before);
+        assert_eq!(read_history_file(&data_path).unwrap().len(), 1);
+    }
 }
