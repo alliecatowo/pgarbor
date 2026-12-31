@@ -88,7 +88,12 @@ fn check_arcs(insts: &[Inst]) -> PResult<()> {
     for (from, inst) in insts.iter().enumerate() {
         match inst {
             Inst::One(_) => todo.push(from + 1),
-            Inst::Rep { max, .. } => todo.extend([from + 1].into_iter().chain((*max > 1).then_some(from))),
+            Inst::Rep { max, .. } => {
+                todo.push(from + 1);
+                if *max > 1 {
+                    todo.push(from);
+                }
+            }
             _ => continue,
         }
         while let Some(pc) = todo.pop() {

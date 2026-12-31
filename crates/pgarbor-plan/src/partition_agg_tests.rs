@@ -1,6 +1,6 @@
 use super::*;
 use crate::context::{PlanContext, PlanOptions};
-use crate::plan::{OutCol, ProjectNode, ResultNode, SortNode};
+use crate::plan::{AggSplit, OutCol, ProjectNode, ResultNode, SortNode};
 use pgarbor_catalog::testing;
 use pgarbor_types::TypeId;
 
