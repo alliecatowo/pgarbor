@@ -29,7 +29,7 @@ The second command checks the grant again, then spends one SQL request on `SELEC
 
 ### Check the grant in your app
 
-With SDK alpha.3 or later, inspect the credential at startup. Compare the full grant ID against the one in your downloaded check file. Keep that expected ID in deployment configuration separate from the credential. Two different projects can both have a branch called `main` at revision 1.
+With SDK alpha.3 or later, inspect the credential at startup. Compare the full grant ID against **Grant ID** under **Verify connection**. Keep that expected ID in deployment configuration separate from the credential. Two different projects can both have a branch called `main` at revision 1.
 
 | Client | Inspect access | Read only if the revision matches |
 | --- | --- | --- |

@@ -108,6 +108,10 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
       .locator("..")
       .locator("details");
     await panel.locator("summary").click();
+    await expect(panel.getByLabel("Grant ID")).toHaveValue(grant.id);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBeLessThanOrEqual(320);
     const download = page.waitForEvent("download");
     await panel.getByRole("button", { name: "Download check.mjs" }).click();
     const file = await download;
