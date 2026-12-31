@@ -464,10 +464,6 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let mut tables = vec![parent];
         tables.extend(snap.partition_ancestors(parent));
-        // PostgreSQL names the key's row for a partition after the row for the partition above it,
-        // numbered among its siblings: `fk_2`, then `fk_2_1` below that.
-        let mut suffix = String::new();
-        let mut below = child;
         let mut checks: Vec<(Oid, Oid, Oid, String, String)> = Vec::new();
         // A partitioned table's key on `child` is copied to its partitions, and PostgreSQL checks the
         // rows of each copy, naming that partition. A plain table's key is not checked.
@@ -490,11 +486,6 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         for table in tables {
-            let mut siblings: Vec<Oid> = partition::all_partitions_of(&snap, table)?.into_iter().map(|(c, _)| c).collect();
-            siblings.sort_unstable();
-            let n = siblings.iter().position(|t| *t == below).map_or(1, |i| i + 1);
-            suffix.insert_str(0, &format!("_{n}"));
-            below = table;
             for key in snap.foreign_keys_referencing(table) {
                 if key.kind != ConstraintKind::ForeignKey || !key.enforced || key.parent != 0 {
                     continue;

@@ -443,8 +443,7 @@ pub(super) fn sm3(data: &[u8]) -> Vec<u8> {
         for j in 0..64 {
             wp[j] = w[j] ^ w[j + 4];
         }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) =
-            (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = v;
         for j in 0..64 {
             let tj = if j < 16 { 0x79cc_4519u32 } else { 0x7a87_9d8au32 };
             let ss1 = a

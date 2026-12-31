@@ -356,7 +356,7 @@ fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Resu
             found.push((relid::PG_DEFAULT_ACL, default.oid, 0, class_oid::PG_AUTHID, role, b'a'));
         }
     }
-    found.sort();
+    found.sort_unstable();
     found.dedup();
 
     // Objects of the shared catalogs belong to no database.

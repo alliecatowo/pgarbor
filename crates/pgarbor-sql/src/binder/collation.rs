@@ -116,8 +116,8 @@ impl Assign<'_, '_> {
                 State::None
             }
             ExprKind::RowCompare(r) => {
-                for (i, (left, right)) in r.left.iter_mut().zip(&mut r.right).enumerate() {
-                    let inputs = self.all([left, right])?;
+                for (i, pair) in r.left.iter_mut().zip(&mut r.right).enumerate() {
+                    let inputs = self.all(<[_; 2]>::from(pair))?;
                     for op in [r.ops.get_mut(i), r.eq_ops.get_mut(i)].into_iter().flatten() {
                         self.operator(op, inputs)?;
                     }
