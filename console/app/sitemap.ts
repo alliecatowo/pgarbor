@@ -7,6 +7,7 @@ export default function sitemap() {
     "/cloud/",
     "/previews/",
     "/teams/",
+    "/enterprise/",
     "/templates/",
     "/use-cases/",
     "/integrations/",

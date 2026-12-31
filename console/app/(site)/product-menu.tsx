@@ -4,6 +4,7 @@ import Link from "next/link";
 import {
   ChevronDown,
   Cloud,
+  Building2,
   GitPullRequest,
   Users,
   Trees,
@@ -35,6 +36,7 @@ export function ProductMenu() {
             [Cloud, "Cloud", "cloud"],
             [GitPullRequest, "Database previews", "previews"],
             [Users, "Teams", "teams"],
+            [Building2, "Enterprise", "enterprise"],
             [Database, "Starter databases", "templates"],
             [Workflow, "Use cases", "use-cases"],
             [Cable, "Integrations", "integrations"],

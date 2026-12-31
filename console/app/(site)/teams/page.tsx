@@ -139,6 +139,9 @@ export default function Teams() {
             </Link>
           </div>
         </section>
+        <div className="actions">
+          <Link href="/enterprise/">Plan an enterprise evaluation →</Link>
+        </div>
       </div>
     </Frame>
   );

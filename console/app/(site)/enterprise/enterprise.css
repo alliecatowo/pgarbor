@@ -1,0 +1,113 @@
+/* SPDX-License-Identifier: PolyForm-Small-Business-1.0.0 */
+.enterprise-plan {
+  display: grid;
+  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
+  align-items: start;
+  gap: 24px 6%;
+  margin: 48px 0;
+}
+.enterprise-plan fieldset {
+  min-width: 0;
+}
+.enterprise-plan legend,
+.enterprise-plan .model-title {
+  font-size: clamp(22px, 2.3vw, 30px);
+  font-weight: 600;
+  letter-spacing: -0.04em;
+  margin: 0 0 14px;
+  line-height: 1.16;
+  color: inherit;
+}
+.enterprise-plan fieldset label {
+  display: grid;
+  grid-template-columns: 19px 1fr auto;
+  gap: 10px;
+  align-items: center;
+  border-bottom: 1px solid #d9e6dc;
+  padding: 14px 0;
+  cursor: pointer;
+  font-weight: 540;
+}
+.enterprise-plan fieldset input {
+  width: 18px;
+  height: 18px;
+  accent-color: #147349;
+}
+.enterprise-plan small {
+  border-radius: 15px;
+  padding: 3px 9px;
+  color: #71480d;
+  background: #fff4d9;
+}
+.enterprise-plan small[data-level="Try now"] {
+  background: #e3f8ed;
+  color: #145635;
+}
+.enterprise-plan small[data-level="Blocked"] {
+  background: #ffede7;
+  color: #92291c;
+}
+.enterprise-plan .price-model .estimate-input {
+  display: grid;
+  gap: 8px;
+}
+.enterprise-plan .estimate-input input {
+  font-size: 13px;
+  color: #d5eadd;
+}
+.enterprise-plan input::file-selector-button {
+  padding: 7px 11px;
+  background: #c0ffda;
+  color: #123c2e;
+  border-radius: 6px;
+  margin-right: 8px;
+  cursor: pointer;
+}
+.enterprise-plan .model-row {
+  color: #f0fff2;
+}
+.enterprise-plan .enterprise-estimate {
+  margin-top: 16px;
+  overflow-wrap: anywhere;
+}
+.enterprise-estimate p {
+  margin: 4px 0;
+}
+.enterprise-steps {
+  grid-column: 1/-1;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 20px;
+}
+.enterprise-steps article {
+  border-left: 2px solid #b2d8c6;
+  padding-left: 16px;
+}
+.enterprise-steps p {
+  margin: 8px 0;
+  color: #415d4e;
+  line-height: 1.55;
+}
+.enterprise-steps a {
+  color: #197549;
+  font-weight: 560;
+}
+@media (max-width: 850px) {
+  .enterprise-plan,
+  .enterprise-steps {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .enterprise-plan {
+    margin-top: 30px;
+  }
+}
+@media (max-width: 460px) {
+  .enterprise-plan fieldset label {
+    font-size: 14px;
+    gap: 6px;
+  }
+  .enterprise-plan small {
+    font-size: 11px;
+    padding: 3px 6px;
+  }
+}

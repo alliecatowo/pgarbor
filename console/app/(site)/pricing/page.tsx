@@ -54,6 +54,16 @@ export default async function Pricing() {
           </section>
         )}
         <Plans />
+        <section className="local">
+          <div>
+            <b>Planning a wider rollout?</b>
+            <p>
+              Download your estimate above. Load it into the evaluation planner
+              to check capacity and prepare a brief for your team.
+            </p>
+          </div>
+          <Link href="/enterprise/#evaluation">Plan an evaluation →</Link>
+        </section>
         <div className="prose">
           <h2>What happens at the limit?</h2>
           <p>
@@ -69,7 +79,10 @@ export default async function Pricing() {
             <a href="https://github.com/alliecatowo/pgarbor/blob/main/LICENSING.md">
               licensing guide
             </a>
-            . Contact the maintainers for separate terms if needed.
+            .{" "}
+            <Link href="/enterprise/#licensing">
+              Review enterprise requirements →
+            </Link>
           </p>
         </div>
       </div>
