@@ -488,7 +488,6 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = alter_column_type_collation(toks);
     let toks = drop_domain_list_as_type(&toks);
     let toks = domain_optional_as(&toks);
-    let toks = domain_null_constraints(&toks);
     if let Some(at) = begin_atomic_body(&toks) {
         let err = PgError::unimplemented("SQL-01", "BEGIN ATOMIC function and procedure bodies");
         return Err(match src.char_pos(toks[at].span.start) {

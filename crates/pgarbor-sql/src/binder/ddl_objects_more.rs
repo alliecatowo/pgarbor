@@ -109,29 +109,29 @@ fn bind_domain_default(b: &mut Binder, e: &Expr, base: TypeId) -> Result<Option<
     Ok((!stored_expr.null_const).then_some(stored_expr))
 }
 
-/// The error `DefineDomain` raises for a qualifier that a domain cannot have, by its parser marker.
-fn refused_domain_qualifier(marker: &str) -> Option<(SqlState, &'static str)> {
-    use crate::parser as p;
-    Some(match marker {
-        p::DOMAIN_NOT_NULL_NO_INHERIT_MARKER => {
+/// The error `DefineDomain` raises for a qualifier that a domain cannot have.
+fn refused_domain_qualifier(kind: crate::table_layout::DomainQualifierKind) -> Option<(SqlState, &'static str)> {
+    use crate::table_layout::DomainQualifierKind as K;
+    Some(match kind {
+        K::NotNull | K::Null => return None,
+        K::NotNullNoInherit => {
             (SqlState::INVALID_OBJECT_DEFINITION, "not-null constraints for domains cannot be marked NO INHERIT")
         }
-        p::DOMAIN_CHECK_NO_INHERIT_MARKER => {
+        K::CheckNoInherit => {
             (SqlState::INVALID_OBJECT_DEFINITION, "check constraints for domains cannot be marked NO INHERIT")
         }
-        p::DOMAIN_UNIQUE_MARKER => (SqlState::SYNTAX_ERROR, "unique constraints not possible for domains"),
-        p::DOMAIN_PRIMARY_MARKER => (SqlState::SYNTAX_ERROR, "primary key constraints not possible for domains"),
-        p::DOMAIN_FOREIGN_MARKER => (SqlState::SYNTAX_ERROR, "foreign key constraints not possible for domains"),
-        p::DOMAIN_EXCLUSION_MARKER => (SqlState::SYNTAX_ERROR, "exclusion constraints not possible for domains"),
-        p::DOMAIN_DEFERRABILITY_MARKER => {
+        K::Unique => (SqlState::SYNTAX_ERROR, "unique constraints not possible for domains"),
+        K::PrimaryKey => (SqlState::SYNTAX_ERROR, "primary key constraints not possible for domains"),
+        K::ForeignKey => (SqlState::SYNTAX_ERROR, "foreign key constraints not possible for domains"),
+        K::Exclusion => (SqlState::SYNTAX_ERROR, "exclusion constraints not possible for domains"),
+        K::Deferrability => {
             (SqlState::FEATURE_NOT_SUPPORTED, "specifying constraint deferrability not supported for domains")
         }
-        p::DOMAIN_GENERATED_MARKER => (SqlState::FEATURE_NOT_SUPPORTED, "specifying GENERATED not supported for domains"),
-        p::DOMAIN_ENFORCEABILITY_MARKER => {
+        K::Generated => (SqlState::FEATURE_NOT_SUPPORTED, "specifying GENERATED not supported for domains"),
+        K::Enforceability => {
             (SqlState::INVALID_OBJECT_DEFINITION, "specifying constraint enforceability not supported for domains")
         }
-        p::DOMAIN_SECOND_DEFAULT_MARKER => (SqlState::SYNTAX_ERROR, "multiple default expressions"),
-        _ => return None,
+        K::SecondDefault => (SqlState::SYNTAX_ERROR, "multiple default expressions"),
     })
 }
 
@@ -182,53 +182,46 @@ pub fn bind_create_domain(b: &mut Binder, stmt: &Statement) -> Result<BoundState
         None => None,
     };
     let mut checks: Vec<DomainConstraintSpec> = Vec::new();
-    // PG DefineDomain: `nullDefined` / `typNotNull` over the NULL and NOT NULL constraints (the parser
-    // encodes them as `CHECK (marker)`).
+    // PG DefineDomain: `nullDefined` / `typNotNull` over the NULL and NOT NULL constraints, extracted
+    // into `TableLayout::domain_qualifiers` by the parser.
     let mut deferred_checks = Vec::new();
     let mut null_defined = false;
     let mut not_null: Option<Option<String>> = None;
+    let qualifiers = b.table_layout.take().map(|l| l.domain_qualifiers).unwrap_or_default();
+    for q in qualifiers {
+        if let Some((state, message)) = refused_domain_qualifier(q.kind) {
+            let mut e = PgError::new(state, message);
+            e.position = q.pos;
+            return Err(e);
+        }
+        match q.kind {
+            crate::table_layout::DomainQualifierKind::NotNull => {
+                if null_defined {
+                    return Err(if not_null.is_none() {
+                        PgError::syntax("conflicting NULL/NOT NULL constraints", q.pos)
+                    } else {
+                        let mut e = PgError::new(
+                            SqlState::INVALID_OBJECT_DEFINITION,
+                            "redundant NOT NULL constraint definition",
+                        );
+                        e.position = q.pos;
+                        e
+                    });
+                }
+                not_null = Some(q.name.as_ref().map(|id| b.ident(id)));
+            }
+            crate::table_layout::DomainQualifierKind::Null => {
+                if null_defined && not_null.is_some() {
+                    return Err(PgError::syntax("conflicting NULL/NOT NULL constraints", q.pos));
+                }
+                not_null = None;
+            }
+            _ => {}
+        }
+        null_defined = true;
+    }
     for constraint in &dom.constraints {
         match constraint {
-            TableConstraint::Check(check)
-                if matches!(&*check.expr, Expr::Identifier(id) if refused_domain_qualifier(&id.value).is_some()) =>
-            {
-                if let Expr::Identifier(id) = &*check.expr
-                    && let Some((state, message)) = refused_domain_qualifier(&id.value) {
-                        let mut e = PgError::new(state, message);
-                        e.position = b.pos_span(id.span);
-                        return Err(e);
-                    }
-            }
-            TableConstraint::Check(check)
-                if matches!(&*check.expr, Expr::Identifier(id)
-                    if id.value == DOMAIN_NOT_NULL_MARKER || id.value == DOMAIN_NULL_MARKER) =>
-            {
-                let (is_not_null, mpos) = match &*check.expr {
-                    Expr::Identifier(id) => (id.value == DOMAIN_NOT_NULL_MARKER, b.pos_span(id.span)),
-                    _ => (false, pos),
-                };
-                if is_not_null {
-                    if null_defined {
-                        return Err(if not_null.is_none() {
-                            PgError::syntax("conflicting NULL/NOT NULL constraints", mpos)
-                        } else {
-                            let mut e = PgError::new(
-                                SqlState::INVALID_OBJECT_DEFINITION,
-                                "redundant NOT NULL constraint definition",
-                            );
-                            e.position = mpos;
-                            e
-                        });
-                    }
-                    not_null = Some(check.name.as_ref().map(|id| b.ident(id)));
-                } else {
-                    if null_defined && not_null.is_some() {
-                        return Err(PgError::syntax("conflicting NULL/NOT NULL constraints", mpos));
-                    }
-                    not_null = None;
-                }
-                null_defined = true;
-            }
             TableConstraint::Check(check) => deferred_checks.push(check),
             _ => return Err(PgError::syntax("syntax error", pos)),
         }
