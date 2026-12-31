@@ -116,8 +116,7 @@ impl Session {
         }
         if entry.planner_guc_epoch != guc_snap.planner_guc_epoch
             || entry.search_path_raw != guc_snap.search_path_raw
-            || entry.current_user != self.user_oid
-            || entry.session_user != self.session_user_oid
+            || (entry.current_user, entry.session_user) != (self.user_oid, self.session_user_oid)
         {
             self.remove_extended_plan(sql, declared);
             return Ok(false);

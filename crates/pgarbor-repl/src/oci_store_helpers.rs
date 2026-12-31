@@ -120,16 +120,10 @@ pub(super) fn has_encoded_traversal_or_sep(s: &str) -> bool {
         w[0] == b'%'
             && matches!(
                 (w[1].to_ascii_lowercase(), w[2].to_ascii_lowercase()),
-                (b'2', b'e')
-                    | (b'2', b'f')
+                (b'2', b'e' | b'f' | b'5' | b'3')
                     | (b'5', b'c')
-                    | (b'3', b'b')
-                    | (b'2', b'5')
-                    | (b'3', b'f')
-                    | (b'2', b'3')
-                    | (b'0', b'0')
-                    | (b'0', b'a')
-                    | (b'0', b'd')
+                    | (b'3', b'b' | b'f')
+                    | (b'0', b'0' | b'a' | b'd')
             )
     })
 }

@@ -223,8 +223,7 @@ fn validate_commit_batch(
     let mut prev_hseq = 0u64;
     for h in &batch.history_entries {
         if h.commit_seq > batch.commit_seq
-            || h.data_root > batch.page_count
-            || h.directory_root > batch.page_count
+            || h.data_root.max(h.directory_root) > batch.page_count
         {
             return Err(PgError::corruption("history entry references out-of-range commit or root"));
         }

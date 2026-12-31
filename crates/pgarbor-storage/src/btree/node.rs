@@ -231,9 +231,9 @@ impl InternalNode {
     /// Replace child pointer `i`.
     pub fn set_child(&mut self, i: usize, id: PageId) {
         if i == 0 {
-            self.first_child = id
+            self.first_child = id;
         } else {
-            self.entries[i - 1].child = id
+            self.entries[i - 1].child = id;
         }
     }
     pub fn children(&self) -> Vec<PageId> {

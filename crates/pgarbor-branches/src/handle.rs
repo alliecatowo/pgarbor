@@ -292,7 +292,7 @@ fn lexical_normalize(path: &Path) -> PathBuf {
             Component::ParentDir => {
                 let last = match out.components().next_back() {
                     Some(Component::Normal(_)) => 0u8,
-                    Some(Component::RootDir) | Some(Component::Prefix(_)) => 1u8,
+                    Some(Component::RootDir | Component::Prefix(_)) => 1u8,
                     _ => 2u8,
                 };
                 match last {

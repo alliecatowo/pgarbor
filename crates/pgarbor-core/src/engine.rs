@@ -435,6 +435,8 @@ const _: fn() = || {
 
 #[path = "engine_txn.rs"]
 mod engine_txn;
+#[path = "engine_logical.rs"]
+mod engine_logical;
 #[path = "engine_maint.rs"]
 mod engine_maint;
 

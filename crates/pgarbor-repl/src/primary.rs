@@ -465,8 +465,8 @@ fn serve_standby_stream(
                             );
                         }
                     }
-                    Ok(Some(Some(ReplFrame::Ping))) | Ok(Some(None)) => {}
-                    Ok(Some(Some(ReplFrame::Bye))) | Ok(None) => {
+                    Ok(Some(Some(ReplFrame::Ping) | None)) => {}
+                    Ok(Some(Some(ReplFrame::Bye)) | None) => {
                         r_closed.store(true, Ordering::Release);
                         break;
                     }

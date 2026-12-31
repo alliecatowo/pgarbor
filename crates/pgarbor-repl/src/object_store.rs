@@ -585,10 +585,16 @@ fn validate_chain_step(prev: Option<&SegmentMeta>, cur: &SegmentMeta, page_gener
     match prev {
         None if cur.kind != SegmentKind::Base => Err(PgError::corruption("expected base segment")),
         Some(_) if cur.kind != SegmentKind::Incremental => Err(PgError::corruption("expected incremental segment")),
-        Some(p) if cur.base_commit_seq != p.commit_seq || cur.commit_seq <= p.commit_seq => {
+        Some(p) if cur.base_commit_seq != p.commit_seq => {
             Err(PgError::corruption(format!("segment \"{}\" commit chain broken", cur.key)))
         }
-        Some(p) if cur.from_page_count != p.to_page_count || cur.to_page_count < cur.from_page_count => {
+        Some(p) if cur.commit_seq <= p.commit_seq => {
+            Err(PgError::corruption(format!("segment \"{}\" commit chain broken", cur.key)))
+        }
+        Some(p) if cur.from_page_count != p.to_page_count => {
+            Err(PgError::corruption(format!("segment \"{}\" page range broken", cur.key)))
+        }
+        Some(_) if cur.to_page_count < cur.from_page_count => {
             Err(PgError::corruption(format!("segment \"{}\" page range broken", cur.key)))
         }
         _ => Ok(()),

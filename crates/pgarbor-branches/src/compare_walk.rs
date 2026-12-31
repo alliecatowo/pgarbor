@@ -122,7 +122,7 @@ impl<'a> Cursor<'a> {
     /// Step past the pending item (a leaf entry, or a whole subtree without reading it).
     fn advance(&mut self) {
         match self.stack.last_mut() {
-            Some(Frame::Internal { next, .. }) | Some(Frame::Leaf { next, .. }) => *next += 1,
+            Some(Frame::Internal { next, .. } | Frame::Leaf { next, .. }) => *next += 1,
             None => {}
         }
     }

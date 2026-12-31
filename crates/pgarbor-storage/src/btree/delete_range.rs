@@ -111,7 +111,7 @@ fn fully_covered(
     };
     let hi_ok = match (upper, node_hi) {
         (Bound::Unbounded, _) => true,
-        (Bound::Included(u), Some(nhi)) | (Bound::Excluded(u), Some(nhi)) => nhi <= u,
+        (Bound::Included(u) | Bound::Excluded(u), Some(nhi)) => nhi <= u,
         (_, None) => false,
     };
     lo_ok && hi_ok
@@ -125,7 +125,7 @@ fn range_disjoint(
     upper: Bound<&[u8]>,
 ) -> bool {
     let below = match (lower, node_hi) {
-        (Bound::Included(l), Some(nhi)) | (Bound::Excluded(l), Some(nhi)) => nhi <= l,
+        (Bound::Included(l) | Bound::Excluded(l), Some(nhi)) => nhi <= l,
         _ => false,
     };
     let above = match (upper, node_lo) {
