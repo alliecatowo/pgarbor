@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { readFile } from "node:fs/promises";
 import "./branch-compare-check.mjs";
 import { expect } from "@playwright/test";
 import {
@@ -95,6 +96,45 @@ export async function checkHistory({ page, api, headers }) {
   );
   expect(await query("SELECT id FROM cloud_test")).toEqual([["77"]]);
   expect((await read()).equals(current)).toBe(true);
+  const inspect = () =>
+    page.getByRole("button", { name: "Compare with project" }).click();
+  const comparison = page.getByRole("dialog", { name: "Compare with project" });
+  await inspect();
+  await expect(comparison.getByRole("alert")).toContainText("could not load", {
+    ignoreCase: true,
+  });
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await inspect();
+  await expect(comparison.getByLabel("Project baseline")).toHaveValue(
+    String(source),
+  );
+  await comparison
+    .getByLabel("Compare a shared branch")
+    .selectOption("review", { timeout: 30000 });
+  await expect(comparison.getByText("−1 removed")).toBeVisible();
+  const download = page.waitForEvent("download");
+  await comparison.getByRole("button", { name: "Download comparison" }).click();
+  const report = JSON.parse(
+    await readFile(await (await download).path(), "utf8"),
+  );
+  expect(report).toMatchObject({
+    branch: "review",
+    preview: { id, baseline: source, revision: 2 },
+  });
+  expect(report.rowImpact.tables).toContainEqual(
+    expect.objectContaining({ table: "cloud_test", removed: 1, added: 1 }),
+  );
+  await comparison
+    .getByLabel("Project baseline")
+    .selectOption(headers["x-revision"]);
+  await expect(comparison.getByText("Removed · newer")).toBeVisible();
+  await expect(comparison.getByText("Column · cloud_test.note")).toBeVisible();
+  expect(
+    await comparison.evaluate((el) => el.scrollWidth <= el.clientWidth),
+  ).toBe(true);
+  await page.keyboard.press("Escape");
+  expect((await read()).equals(current)).toBe(true);
   const stale = { ...headers };
   ok(exec("INSERT INTO cloud_test(id) VALUES (99)"));
   const newer = await put();
@@ -116,6 +156,13 @@ export async function checkHistory({ page, api, headers }) {
   const click = (name) =>
     page.getByRole("button", { name, exact: true }).click();
   await click("Database previews");
+  await inspect();
+  await expect(comparison).toContainText("no longer in history");
+  await expect(comparison.getByLabel("Project baseline")).toHaveValue(
+    headers["x-revision"],
+  );
+  await expect(comparison.getByText("Removed · newer")).toBeVisible();
+  await page.keyboard.press("Escape");
   await click("Open preview");
   const catalog = page.getByRole("complementary", { name: "Public schema" });
   await expect(

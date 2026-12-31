@@ -9,6 +9,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "./ui/dialog";
+import { PreviewComparison } from "./preview-comparison";
 import { RemovePreview } from "./remove-preview";
 import { MigrationReceipt, type Receipt } from "./migration-receipt";
 import TokenAccess from "./token-access";
@@ -256,6 +257,15 @@ export function CloudPreviews({
                 >
                   Open preview
                 </Button>
+                <PreviewComparison
+                  key={p.revision}
+                  item={p}
+                  label={previewLabel(p)}
+                  owner={owner}
+                  head={revision}
+                  saves={saves}
+                  disabled={busy}
+                />
                 <Button
                   size="sm"
                   variant="outline"
