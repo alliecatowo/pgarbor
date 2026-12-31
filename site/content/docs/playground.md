@@ -12,6 +12,30 @@ weight = 12
 3. Choose **Compare**, keep **main** as the reference, select **shows** and press **Compare rows**. Each changed row appears twice, once for the old price and once for the new price.
 4. Choose **Examples → Sales by stage** and run it. Canopy now projects 81,550. Switch to **main** and run the same calculation to see the original 72,675.
 
+## Import your own CSV
+
+Choose **Files → Import CSV**. Pick a UTF-8, comma-separated file with a header, up to 256 KiB, 1,000 data rows and 32 columns. For example, save these lines as `orders.csv`.
+
+```csv
+Order ID,City,Units
+001,London,4
+002,"Portland, OR",2
+003,London,7
+```
+
+Review the first five rows. Beneath each header you’ll see its SQL name, such as `order_id` for **Order ID**. Use unique names after conversion. Source headers can be up to 256 UTF-8 bytes and converted names can be up to 63 characters. Blank lines are skipped.
+
+Choose a new table and branch, then **Import on new branch**. The editor shows up to 100 rows and saves your previous draft in Activity. Every column stores text so codes keep leading zeros. Empty fields become empty strings. With the default table name, run this query to total the units by city.
+
+```sql
+SELECT city, sum(CAST(units AS integer)) AS units_sold
+FROM imported_data
+GROUP BY city
+ORDER BY units_sold DESC;
+```
+
+The import runs in this tab. Canceling or encountering an error leaves the original workspace intact. Finish any open transaction first. The database including the new branch must fit within 16 MiB. A later **Save .pga copy** or **Save online** includes all branches, even after you switch back to the original. Cloud saves have separate size limits.
+
 ## Explore the branch tree
 
 Open **Branches** or choose **Manage branches** in the branch picker. The green marker shows where the next query runs. Search for a branch name or a snapshot label. Parent branches stay visible so you can trace a match back to its source.

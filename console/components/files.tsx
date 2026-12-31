@@ -4,7 +4,12 @@ import type { ReviewOrigin } from "./review-origin";
 import type { Branch } from "./snapshots";
 import { WorkspaceLink } from "./reviews";
 import { useEffect, useRef, useState } from "react";
-import { Download, FolderOpen, LoaderCircle } from "lucide-react";
+import {
+  Download,
+  FileSpreadsheet,
+  FolderOpen,
+  LoaderCircle,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -24,11 +29,13 @@ export type Opened = {
 const limit = 16 * 1024 * 1024;
 
 export default function Files({
+  importCsv,
   pilot,
   disabled,
   save,
   replace,
 }: {
+  importCsv: () => void;
   pilot: boolean;
   disabled: boolean;
   save: () => void;
@@ -208,6 +215,17 @@ export default function Files({
             >
               <Download />
               Save .pga copy
+            </Button>
+            <Button
+              variant="outline"
+              disabled={disabled || loading}
+              onClick={() => {
+                close();
+                importCsv();
+              }}
+            >
+              <FileSpreadsheet />
+              Import CSV
             </Button>
           </div>
           <div className="grid gap-3 border-t pt-4">

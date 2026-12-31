@@ -25,6 +25,7 @@
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
     "codemirror": "^6.0.2",
+    "csv-parse": "^7.0.3",
     "geist": "^1.10.0",
     "hast-util-to-string": "3.0.1",
     "highlight.js": "11.11.1",

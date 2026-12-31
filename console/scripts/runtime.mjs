@@ -60,6 +60,13 @@ highlight.registerLanguage("pgshell", (hljs) => {
   });
   return shell;
 });
+highlight.registerLanguage("csv", () => ({
+  contains: [
+    { scope: "string", match: /"(?:[^"]|"")*"/ },
+    { scope: "number", match: /(?:^|(?<=,))-?\d+(?:\.\d+)?(?=,|$)/ },
+    { scope: "punctuation", match: /,/ },
+  ],
+}));
 function annotate(body) {
   const headings = [],
     snippets = [];

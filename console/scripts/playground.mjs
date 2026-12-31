@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { checkCsv } from "./import-csv.mjs";
 import "./result-data-check.mjs";
 import { readFile } from "node:fs/promises";
 import { chromium, expect } from "@playwright/test";
@@ -352,6 +353,7 @@ try {
         "Site snapshot, CLI prices and editor branch comparison passed",
       );
     }
+    await checkCsv(page, url, width);
     await page.close();
     console.log(
       width,
