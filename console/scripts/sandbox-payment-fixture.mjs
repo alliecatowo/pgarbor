@@ -15,6 +15,7 @@ export function paymentFixture(invoice, customer, amount) {
     latest_charge: {
       ...shared,
       object: "charge",
+      balance_transaction: "txn_" + invoice.slice(3),
       id: "ch_" + invoice.slice(3),
       payment_intent: "pi_" + invoice.slice(3),
       amount_captured: amount,
@@ -40,5 +41,20 @@ export function paymentFixture(invoice, customer, amount) {
         payment: { type: "payment_intent", payment_intent: intent },
       },
     ],
+  };
+}
+
+export function balanceFixture(id, amount) {
+  return {
+    id,
+    object: "balance_transaction",
+    source: "ch_" + id.slice(4),
+    currency: "usd",
+    type: "charge",
+    amount,
+    fee: 75,
+    net: amount - 75,
+    available_on: 1800000000,
+    status: "available",
   };
 }

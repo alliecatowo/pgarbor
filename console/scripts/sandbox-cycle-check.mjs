@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
-import { paymentFixture } from "./sandbox-payment-fixture.mjs";
+import { paymentFixture, balanceFixture } from "./sandbox-payment-fixture.mjs";
 import { checkPayments } from "./sandbox-payments.mjs";
 import assert from "node:assert/strict";
 import { cycleCheck } from "./sandbox-invoice.mjs";
@@ -108,7 +108,7 @@ for (const [term, amount, dates] of [
     [1, 2, 3],
   );
   assert.ok(!JSON.stringify(paid).includes("_example"));
-  const verify = (mutate = () => {}, refunds = []) =>
+  const verify = (mutate = () => {}, refunds = [], balance) =>
     checkPayments(
       sub.customer,
       { data },
@@ -124,7 +124,52 @@ for (const [term, amount, dates] of [
         return list;
       },
       () => ({ object: "list", has_more: false, data: refunds }),
+      balance,
     );
+  const settle = (patch = {}, mutate) =>
+    verify(mutate, [], (id) => ({
+      ...balanceFixture(id, amount),
+      ...(id === "txn_example1" ? patch : {}),
+    }));
+  const settled = await settle();
+  assert.equal(settled.result, "match");
+  assert.equal(settled.balance.availableNetCents, 3 * amount - 225);
+  assert.equal(settled.balance.feeCents, 225);
+  assert.equal(settled.balance.pendingNetCents, 0);
+  assert.ok(!JSON.stringify(settled).includes("_example"));
+  const pending = await settle({ status: "pending" });
+  assert.equal(pending.result, "balance_pending");
+  assert.equal(pending.balance.pendingNetCents, amount - 75);
+  assert.equal(pending.balance.availableNetCents, 2 * (amount - 75));
+  for (const patch of [
+    { fee: -1 },
+    { fee: 1.5 },
+    { id: "txn_other" },
+    { amount: 0 },
+    { currency: "eur" },
+    { net: 0 },
+    { source: "ch_other" },
+    { status: "unknown" },
+    { available_on: null },
+    { type: "refund" },
+  ]) {
+    assert.deepEqual(await settle(patch), {
+      result: "review_balance",
+      period: 2,
+    });
+  }
+  assert.deepEqual(await settle({}, (c) => (c.balance_transaction = null)), {
+    result: "balance_pending",
+    period: 2,
+  });
+  assert.deepEqual(
+    await settle({}, (c) => (c.balance_transaction = "txn_example0")),
+    { result: "review_balance", period: 2 },
+  );
+  assert.equal(
+    (await settle({}, (c) => (c.disputed = true))).result,
+    "disputed_charge",
+  );
   const complete = await verify();
   assert.equal(complete.checkedCharges, 3);
   assert.ok(!JSON.stringify(complete).includes("_example"));
@@ -170,5 +215,5 @@ for (const [term, amount, dates] of [
   );
 }
 console.log(
-  "Calendar periods, scope, retries, continuity, redaction and incomplete invoice history passed",
+  "Calendar periods, scope, retries, continuity, redaction, pending balances, fees and incomplete invoice history passed",
 );
