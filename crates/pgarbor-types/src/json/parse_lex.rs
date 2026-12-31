@@ -363,30 +363,28 @@ impl<'a> Scanner<'a> {
                             None => return Err(self.context(low_surrogate_error(), s + 1, true)),
                         }
                     }
-                    s += 1;
-                } else if decode {
-                    if hi.is_some() {
-                        return Err(self.context(low_surrogate_error(), self.char_end(s), true));
-                    }
-                    let chr = match e {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{08}',
-                        b'f' => '\u{0C}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        _ => return Err(self.escape_invalid(s)),
-                    };
-                    out.push(chr);
-                    s += 1;
                 } else {
-                    if !matches!(e, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                    if decode {
+                        if hi.is_some() {
+                            return Err(self.context(low_surrogate_error(), self.char_end(s), true));
+                        }
+                        let chr = match e {
+                            b'"' => '"',
+                            b'\\' => '\\',
+                            b'/' => '/',
+                            b'b' => '\u{08}',
+                            b'f' => '\u{0C}',
+                            b'n' => '\n',
+                            b'r' => '\r',
+                            b't' => '\t',
+                            _ => return Err(self.escape_invalid(s)),
+                        };
+                        out.push(chr);
+                    } else if !matches!(e, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
                         return Err(self.escape_invalid(s));
                     }
-                    s += 1;
                 }
+                s += 1;
             } else {
                 // A run of ordinary characters up to the next quote or backslash.
                 if hi.is_some() {

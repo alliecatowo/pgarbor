@@ -12,7 +12,6 @@ use super::{Error, Fault};
 use crate::contrib::random;
 use num_bigint::BigUint;
 use sha1::{Digest, Sha1};
-use std::sync::atomic::{compiler_fence, Ordering};
 
 const RSA: u8 = 1;
 const RSA_ENCRYPT: u8 = 2;
@@ -26,21 +25,13 @@ const MAX_BITS: u64 = 16384;
 /// Overwrite secret bytes using volatile writes so clearing cannot be optimized away.
 #[inline(never)]
 fn zeroize_u8(buf: &mut [u8]) {
-    for b in buf {
-        // SAFETY: `b` is a valid, uniquely borrowed writable reference.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
+    pgarbor_common::zeroize_bytes(buf);
 }
 
 /// Overwrite secret `u64` limbs using volatile writes so clearing cannot be optimized away.
 #[inline(never)]
 fn zeroize_u64(buf: &mut [u64]) {
-    for w in buf {
-        // SAFETY: `w` is a valid, uniquely borrowed writable reference.
-        unsafe { std::ptr::write_volatile(w, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
+    pgarbor_common::zeroize_slice(buf, 0u64);
 }
 
 /// RAII wrapper that wipes a secret byte buffer on drop (including early error returns).

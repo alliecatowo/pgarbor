@@ -436,8 +436,8 @@ pub(super) fn ann(
                     below: &given.under,
                     reads: given.reads,
                 };
-                given.out = if merged {
-                    let mut out = Vec::new();
+                let mut out = Vec::new();
+                if merged {
                     for v in &node.vars {
                         if let Some(known) = given.out.iter().find(|k| k.level == within && k.expr == *v) {
                             out.push(known.clone());
@@ -453,9 +453,7 @@ pub(super) fn ann(
                             });
                         }
                     }
-                    out
                 } else {
-                    let mut out = Vec::new();
                     for (v, e) in named {
                         let (bare, qualified) = both_texts(st, &e, scope, &given.windows)?;
                         let texts = if matches!(e.kind, ExprKind::Column(_)) { (bare, qualified) } else { (format!("({bare})"), format!("({qualified})")) };
@@ -466,8 +464,8 @@ pub(super) fn ann(
                         out.push(Known { level: within, expr: v, bare: format!("({bare})"), qualified: format!("({qualified})") });
                     }
                     out.extend(values_of(st, &node.vars, &given.out, scope, &given.windows, &|_| true)?);
-                    out
-                };
+                }
+                given.out = out;
                 given
             }
         }
