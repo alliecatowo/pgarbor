@@ -473,7 +473,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = param_name_before_mode(&toks);
     let toks = unnamed_procedure_params(&toks);
     let toks = bare_view_options(&toks);
-    let (toks, no_targets) = select_into_targets(toks);
+    let (toks, no_targets_span) = select_into_targets(toks);
     alter_function_parallel_value(&toks)?;
     let toks = alter_procedure_as_function(&toks);
     let toks = drop_routine_as_function(&toks);
@@ -578,8 +578,8 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     if let Some(names) = ctas_names {
         attach_ctas_column_names(&mut stmt, names);
     }
-    if no_targets {
-        drop_no_targets_marker(&mut stmt);
+    if let Some(span) = no_targets_span {
+        drop_no_targets_marker(&mut stmt, span);
     }
     restore_virtual_generated(&mut stmt, &virtual_flags)?;
     restore_column_unique_nulls(&mut stmt, &unique_nulls)?;

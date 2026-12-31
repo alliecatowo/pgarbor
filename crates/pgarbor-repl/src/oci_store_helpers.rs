@@ -282,10 +282,18 @@ impl DeadlineTlsStream {
     }
 }
 
+impl DeadlineTlsStream {
+    fn apply_timeout(&mut self) -> io::Result<()> {
+        let rem = self.remaining()?;
+        self.inner.set_read_timeout(Some(rem))?;
+        self.inner.set_write_timeout(Some(rem))
+    }
+}
+
 impl Read for DeadlineTlsStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
-            self.inner.set_read_timeout(Some(self.remaining()?))?;
+            self.apply_timeout()?;
             match self.inner.read(buf) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 other => return other,
@@ -297,7 +305,7 @@ impl Read for DeadlineTlsStream {
 impl Write for DeadlineTlsStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         loop {
-            self.inner.set_write_timeout(Some(self.remaining()?))?;
+            self.apply_timeout()?;
             match self.inner.write(buf) {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 other => return other,
@@ -306,7 +314,7 @@ impl Write for DeadlineTlsStream {
     }
     fn flush(&mut self) -> io::Result<()> {
         loop {
-            self.inner.set_write_timeout(Some(self.remaining()?))?;
+            self.apply_timeout()?;
             match self.inner.flush() {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 other => return other,

@@ -289,41 +289,55 @@ pub(super) fn ctas_as_after_element_list(toks: &[TokenWithSpan]) -> Option<usize
 }
 
 /// Put a temporary placeholder item between `SELECT` and an `INTO` that follows it, outside parentheses.
-/// The flag says whether the projection was empty; [`drop_no_targets_marker`] then clears it.
-pub(super) fn select_into_targets(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, bool) {
+/// Returns the placeholder's span when the projection was empty; [`drop_no_targets_marker`] verifies and clears it.
+pub(super) fn select_into_targets(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Option<sqlparser::tokenizer::Span>) {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if !matches!(word(0).as_deref(), Some("SELECT" | "WITH" | "EXPLAIN")) {
-        return (toks, false);
+        return (toks, None);
     }
     let mut depth = 0usize;
     for (k, &i) in sig.iter().enumerate() {
         match &toks[i].token {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
+            Token::Word(_) if depth == 0 && matches!(word(k).as_deref(), Some("UNION" | "INTERSECT" | "EXCEPT")) => {
+                break;
+            }
             Token::Word(_) if depth == 0 && word(k).as_deref() == Some("SELECT") && word(k + 1).as_deref() == Some("INTO") => {
-                let placeholder = TokenWithSpan::new(Token::make_word("x", None), toks[i].span);
+                let span = toks[i].span;
+                let placeholder = TokenWithSpan::new(Token::make_word("x", None), span);
                 let mut out = toks;
                 out.insert(i + 1, placeholder);
-                return (out, true);
+                return (out, Some(span));
             }
             _ => {}
         }
     }
-    (toks, false)
+    (toks, None)
 }
 
-pub(super) fn drop_no_targets_marker(stmt: &mut Statement) {
+pub(super) fn drop_no_targets_marker(stmt: &mut Statement, span: sqlparser::tokenizer::Span) {
     let query = match stmt {
         Statement::Query(q) => q,
-        Statement::Explain { statement, .. } => return drop_no_targets_marker(statement),
+        Statement::Insert(ins) => match ins.source.as_mut() {
+            Some(q) => q,
+            None => return,
+        },
+        Statement::Explain { statement, .. } => return drop_no_targets_marker(statement, span),
         _ => return,
     };
     let mut body = &mut *query.body;
     while let sqlparser::ast::SetExpr::SetOperation { left, .. } = body {
         body = left;
     }
-    if let sqlparser::ast::SetExpr::Select(select) = body {
+    if let sqlparser::ast::SetExpr::Select(select) = body
+        && matches!(
+            select.projection.as_slice(),
+            [sqlparser::ast::SelectItem::UnnamedExpr(sqlparser::ast::Expr::Identifier(id))]
+                if id.value == "x" && id.span == span
+        )
+    {
         select.projection.clear();
     }
 }
@@ -614,4 +628,50 @@ pub(super) fn domain_null_constraints(
     moved.extend_from_slice(&out[fc..ds]);
     moved.extend_from_slice(&out[de..]);
     (moved, qualifiers)
+}
+
+#[cfg(test)]
+mod select_into_tests {
+    use super::*;
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::parser::Parser;
+    use sqlparser::tokenizer::Tokenizer;
+
+    fn tokenize(sql: &str) -> Vec<TokenWithSpan> {
+        Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("tokenize")
+    }
+
+    #[test]
+    fn select_into_targets_skips_set_op_right_branch() {
+        let sql = "SELECT a FROM s UNION SELECT INTO t FROM s";
+        let (toks, span) = select_into_targets(tokenize(sql));
+        assert!(span.is_none(), "must not inject placeholder into UNION right branch");
+        assert_eq!(toks.len(), tokenize(sql).len());
+    }
+
+    #[test]
+    fn drop_no_targets_marker_handles_insert_source_and_checks_span() {
+        let (toks, span) = select_into_targets(tokenize("WITH c AS (SELECT 1) INSERT INTO t SELECT INTO u FROM c"));
+        let span = span.expect("placeholder span");
+        let mut p = Parser::new(&PostgreSqlDialect {}).with_tokens_with_locations(toks);
+        let mut stmt = p.parse_statement().expect("parse rewritten insert");
+        let wrong_span = sqlparser::tokenizer::Span::new(
+            sqlparser::tokenizer::Location::new(99, 99),
+            sqlparser::tokenizer::Location::new(99, 100),
+        );
+        drop_no_targets_marker(&mut stmt, wrong_span);
+        if let Statement::Insert(i) = &stmt {
+            let src = i.source.as_ref().expect("source");
+            if let sqlparser::ast::SetExpr::Select(sel) = &*src.body {
+                assert_eq!(sel.projection.len(), 1, "mismatched span must not clear projection");
+            }
+        }
+        drop_no_targets_marker(&mut stmt, span);
+        if let Statement::Insert(i) = &stmt {
+            let src = i.source.as_ref().expect("source");
+            if let sqlparser::ast::SetExpr::Select(sel) = &*src.body {
+                assert!(sel.projection.is_empty(), "matching span must clear placeholder");
+            }
+        }
+    }
 }

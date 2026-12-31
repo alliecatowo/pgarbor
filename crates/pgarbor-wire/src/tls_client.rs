@@ -193,9 +193,24 @@ pub fn connect_tls_tcp(
     let clean_host = strip_ipv6_brackets(host);
     let config = build_client_config(root_cert, verify_hostname, verify_ca, b"http/1.1")?;
     let server_name = parse_server_name(clean_host, verify_hostname)?;
-    let (tcp, _addr) = connect_tcp_with_timeout(clean_host, port, timeout)?;
+    let deadline = Instant::now().checked_add(if timeout.is_zero() { DEFAULT_TIMEOUT } else { timeout });
+    let remaining = || -> Result<Duration> {
+        match deadline {
+            Some(dl) => dl
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| {
+                    PgError::io(
+                        &format!("TLS connect {clean_host}:{port}"),
+                        &io::Error::new(io::ErrorKind::TimedOut, "TLS connect deadline exceeded"),
+                    )
+                }),
+            None => Ok(timeout),
+        }
+    };
+    let (tcp, _addr) = connect_tcp_with_timeout(clean_host, port, remaining()?)?;
     let _ = tcp.set_nodelay(true);
-    perform_handshake(tcp, config, server_name, timeout)
+    perform_handshake(tcp, config, server_name, remaining()?)
 }
 
 /// Upgrades an already-connected TCP stream to TLS (e.g. after PostgreSQL `SSLRequest` returns `b'S'`).

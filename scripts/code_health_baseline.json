@@ -35,8 +35,8 @@
     },
     "large_functions": {},
     "packaging_version_drift": [],
-    "parser_nul_markers": 89,
-    "parser_rs_loc": 561,
+    "parser_nul_markers": 75,
+    "parser_rs_loc": 549,
     "unchecked_abs_count": 24,
     "unchecked_abs_files": [
       "crates/pgarbor-exec/src/vector_index_hnsw_mem.rs",
@@ -49,10 +49,11 @@
       "crates/pgarbor-types/src/geometry/ops.rs",
       "crates/pgarbor-types/src/numeric/funcs.rs",
       "crates/pgarbor-types/src/numeric/transcendental.rs",
+      "crates/pgarbor-types/src/numeric/transcendental_power.rs",
       "crates/pgarbor-types/src/scalar/float_ops.rs",
       "crates/pgarbor-types/src/xml/xpath.rs"
     ],
-    "unimplemented_sites": 243,
+    "unimplemented_sites": 240,
     "unsafe_sites": 214
   },
   "schema_version": 1
