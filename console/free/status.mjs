@@ -12,7 +12,7 @@ export async function sampleServices(env, request = fetch) {
   const now = Math.floor(Date.now() / 1000);
   const get = async (path) => {
     const result = await request(env.ORIGIN + path, {
-      redirect: "error",
+      redirect: "manual",
       cache: "no-store",
       signal: AbortSignal.timeout(8000),
     });
