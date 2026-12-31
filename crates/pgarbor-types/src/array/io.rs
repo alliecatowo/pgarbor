@@ -594,7 +594,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
         dims.push((len, lb));
     }
     // ArrayGetNItems
-    let mut nitems: i64 = if ndim == 0 { 0 } else { 1 };
+    let mut nitems: i64 = i64::from(ndim != 0);
     for (len, _) in &dims {
         if *len < 0 {
             return Err(size_error());

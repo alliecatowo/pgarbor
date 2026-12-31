@@ -316,7 +316,7 @@ fn read_array_header(r: &mut Reader<'_>) -> Result<ArrayHeader> {
         return Err(bad("too many array dimensions"));
     }
     let mut dims = Vec::with_capacity(ndims);
-    let mut product: u64 = if ndims == 0 { 0 } else { 1 };
+    let mut product: u64 = u64::from(ndims != 0);
     for _ in 0..ndims {
         let (len, lb) = (r.i32()?, r.i32()?);
         if len < 0 {

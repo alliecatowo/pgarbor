@@ -193,13 +193,13 @@ fn given_back(ctx: &FuncCtx, i: usize, value: &Datum) -> Result<Datum> {
 
 pub(super) fn record_larger(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    let i = if record_ord_value(ctx, a, b)? == Ordering::Greater { 0 } else { 1 };
+    let i = usize::from(record_ord_value(ctx, a, b)? != Ordering::Greater);
     given_back(ctx, i, if i == 0 { a } else { b })
 }
 
 pub(super) fn record_smaller(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    let i = if record_ord_value(ctx, a, b)? == Ordering::Less { 0 } else { 1 };
+    let i = usize::from(record_ord_value(ctx, a, b)? != Ordering::Less);
     given_back(ctx, i, if i == 0 { a } else { b })
 }
 
