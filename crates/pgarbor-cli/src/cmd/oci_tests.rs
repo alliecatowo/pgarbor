@@ -129,7 +129,10 @@ fn uri_parser_accepts_valid_and_rejects_bad_refs() {
     assert_eq!((r.endpoint.as_str(), r.repository.as_str(), r.tag.as_str()), ("http://127.0.0.1:5000", "pgarbor/app", "v1"));
     let r2 = OciRef::parse("oci+http://[::1]:5050/org/db").expect("ipv6 default tag");
     assert_eq!((r2.endpoint.as_str(), r2.tag.as_str()), ("http://[::1]:5050", "latest"));
-    assert_eq!(OciRef::parse("oci+https://ghcr.io/org/db:latest").expect_err("https").sqlstate.as_deref(), Some("0A000"));
+    let r3 = OciRef::parse("oci+https://ghcr.io/org/db:latest").expect("https");
+    assert_eq!((r3.endpoint.as_str(), r3.repository.as_str(), r3.tag.as_str()), ("https://ghcr.io", "org/db", "latest"));
+    let r4 = OciRef::parse("oci+https://[::1]:8443/org/db").expect("https ipv6");
+    assert_eq!((r4.endpoint.as_str(), r4.repository.as_str(), r4.tag.as_str()), ("https://[::1]:8443", "org/db", "latest"));
     for bad in ["http://127.0.0.1:5000/org/db", "oci://u:p@127.0.0.1:5000/org/db:v1", "oci://127.0.0.1:5000/org/db@sha256:0000", "oci://127.0.0.1:5000/org/db:", "oci://127.0.0.1:5000", "oci://127.0.0.1:5000/org/db?x=1"] {
         assert!(OciRef::parse(bad).is_err(), "expected error for {bad}");
     }

@@ -77,12 +77,31 @@ impl WireClient {
     /// Connect over TCP and complete the startup (module docs).
     pub fn connect_tcp(addr: SocketAddr, user: &str, database: &str, password: Option<&str>) -> Result<WireClient> {
         let stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(client_io)?;
-        Self::startup(Stream::Tcp(stream), CancelTarget::Tcp(addr), user, database, password)
+        Self::startup_with_timeout(Stream::Tcp(stream), CancelTarget::Tcp(addr), user, database, password, Duration::from_secs(10))
+    }
+
+    /// Connect to `host:port` over TCP with configurable PostgreSQL TLS (`sslmode`) negotiation.
+    pub fn connect_host_tls(
+        host: &str,
+        port: u16,
+        user: &str,
+        database: &str,
+        password: Option<&str>,
+        opts: &crate::tls_client::TlsClientOptions,
+    ) -> Result<WireClient> {
+        let (tcp, addr) = crate::tls_client::connect_tcp_with_timeout(host, port, opts.timeout)?;
+        let stream = crate::tls_client::negotiate_pg_ssl(tcp, host, opts)?;
+        Self::startup_with_timeout(stream, CancelTarget::Tcp(addr), user, database, password, opts.timeout)
+    }
+
+    /// Returns `true` if this client connection is encrypted with TLS.
+    pub fn is_tls(&self) -> bool {
+        matches!(self.stream, Stream::TlsClient(_) | Stream::Tls { .. })
     }
 
     /// Connect to a Unix socket file and complete the startup.
     pub fn connect_unix(path: &Path, user: &str, database: &str, password: Option<&str>) -> Result<WireClient> {
-        #[cfg(unix)] { let stream = std::os::unix::net::UnixStream::connect(path).map_err(client_io)?; Self::startup(Stream::Unix(stream), CancelTarget::Unix(path.to_path_buf()), user, database, password) }
+        #[cfg(unix)] { let stream = std::os::unix::net::UnixStream::connect(path).map_err(client_io)?; Self::startup_with_timeout(Stream::Unix(stream), CancelTarget::Unix(path.to_path_buf()), user, database, password, Duration::from_secs(10)) }
         #[cfg(not(unix))] { let _ = (path, user, database, password); Err(PgError::unimplemented("WIR-21", "Unix sockets on this platform")) }
     }
 
@@ -174,10 +193,13 @@ fn read_error(r: &mut MsgReader<'_>) -> Result<ErrorFields> {
     r.finish()?; Ok(ErrorFields { fields })
 }
 impl WireClient {
-    fn startup(stream: Stream, peer: CancelTarget, user: &str, database: &str, password: Option<&str>) -> Result<Self> {
+    fn startup_with_timeout(
+        stream: Stream, peer: CancelTarget, user: &str, database: &str, password: Option<&str>, timeout: Duration,
+    ) -> Result<Self> {
         if user.contains('\0') || database.contains('\0') { return Err(protocol("invalid startup parameter")); }
         let mut client = Self { stream, params: Vec::new(), key: None, status: b'I', peer };
-        client.set_timeout(Some(Duration::from_secs(10)))?;
+        let effective = if timeout.is_zero() { None } else { Some(timeout) };
+        client.set_timeout(effective)?;
         let mut data = Vec::from(196_608u32.to_be_bytes());
         for (key, value) in [("user",user),("database",database),("client_encoding","UTF8")] { data.extend_from_slice(key.as_bytes()); data.push(0); data.extend_from_slice(value.as_bytes()); data.push(0); }
         data.push(0); let length = u32::try_from(data.len() + 4).map_err(|_| protocol("startup packet too large"))?;

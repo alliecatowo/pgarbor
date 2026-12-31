@@ -122,6 +122,33 @@ pub struct PartitionItem {
     pub opclass: Option<ObjectName>,
 }
 
+/// Kind of a `CREATE DOMAIN` qualifier that `sqlparser` cannot represent directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DomainQualifierKind {
+    NotNull,
+    Null,
+    NotNullNoInherit,
+    CheckNoInherit,
+    Unique,
+    PrimaryKey,
+    ForeignKey,
+    Exclusion,
+    Deferrability,
+    Generated,
+    Enforceability,
+    SecondDefault,
+}
+
+/// One extracted `CREATE DOMAIN` qualifier (in source order).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DomainQualifier {
+    pub kind: DomainQualifierKind,
+    /// Optional `CONSTRAINT name` attached to this qualifier.
+    pub name: Option<Ident>,
+    /// 1-based char position of the qualifier (or its `CONSTRAINT` keyword when named).
+    pub pos: Option<u32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TableLayout {
     /// Columns and constraints in written order, LIKE clauses left out.
@@ -133,6 +160,8 @@ pub struct TableLayout {
     pub partition_items: Vec<PartitionItem>,
     /// The clauses of CREATE FOREIGN TABLE.
     pub foreign: Option<crate::foreign_table::ForeignClause>,
+    /// Non-CHECK qualifiers of `CREATE DOMAIN` (in source order).
+    pub domain_qualifiers: Vec<DomainQualifier>,
 }
 
 impl TableLayout {

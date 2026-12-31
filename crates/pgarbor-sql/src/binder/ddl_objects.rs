@@ -54,8 +54,6 @@ use sqlparser::ast::{
     TableConstraint, UnaryOperator, UserDefinedTypeRepresentation, Value,
 };
 
-use crate::parser::{DOMAIN_NOT_NULL_MARKER, DOMAIN_NULL_MARKER};
-
 use super::context::{Binder, ExprCtx};
 use super::stored;
 use super::types;

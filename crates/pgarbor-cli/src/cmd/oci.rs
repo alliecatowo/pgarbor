@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use pgarbor::{Database, OpenOptions, Session, SessionOptions};
-use pgarbor_common::PgError;
 use pgarbor_repl::object_store::{restore_to, sync_database, verify_store, ObjStoreVerifyReport, SegmentKind};
 use pgarbor_repl::oci_store::{OciAuth, OciConfig, OciObjectStore};
 use serde::Serialize;
@@ -35,17 +34,15 @@ pub fn is_oci_uri(raw: &str) -> bool {
 }
 
 impl OciRef {
-    /// Parse `oci://<host>[:<port>]/<repo>[:<tag>]` (`oci+http://` alias; `oci+https://` fails closed with `0A000` `OCI-TLS`).
+    /// Parse `oci://<host>[:<port>]/<repo>[:<tag>]` (`oci+http://` and `oci+https://` aliases).
     pub fn parse(raw: &str) -> CliResult<Self> {
         let lower = raw.to_ascii_lowercase();
-        let rest = if lower.starts_with("oci+https://") {
-            return Err(CliError::from(PgError::unimplemented(
-                "OCI-TLS", "oci+https:// is not supported because no TLS client stream is linked",
-            )));
+        let (scheme, rest) = if lower.starts_with("oci+https://") {
+            ("https", &raw["oci+https://".len()..])
         } else if lower.starts_with("oci+http://") {
-            &raw["oci+http://".len()..]
+            ("http", &raw["oci+http://".len()..])
         } else if lower.starts_with("oci://") {
-            &raw["oci://".len()..]
+            ("http", &raw["oci://".len()..])
         } else {
             return Err(CliError::usage("invalid OCI reference: expected oci://<host>[:<port>]/<repo>[:<tag>]"));
         };
@@ -61,7 +58,7 @@ impl OciRef {
         if repo_part.contains('@') {
             return Err(CliError::usage("OCI digest references (@sha256:...) are not supported; use a tag"));
         }
-        let endpoint = format_http_authority(authority)?;
+        let endpoint = format_scheme_authority(scheme, authority)?;
         if repo_part.is_empty() || repo_part.starts_with('/') || repo_part.ends_with('/') {
             return Err(CliError::usage("invalid OCI reference: empty or malformed repository path"));
         }
@@ -79,20 +76,20 @@ impl OciRef {
     }
 }
 
-fn format_http_authority(authority: &str) -> CliResult<String> {
+fn format_scheme_authority(scheme: &str, authority: &str) -> CliResult<String> {
     if authority.is_empty() { return Err(CliError::usage("invalid OCI reference: missing host")); }
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, after) = rest.split_once(']').ok_or_else(|| CliError::usage("invalid OCI reference: unterminated IPv6 host"))?;
         if host.is_empty() { return Err(CliError::usage("invalid OCI reference: empty IPv6 host")); }
-        if after.is_empty() { return Ok(format!("http://[{host}]")); }
+        if after.is_empty() { return Ok(format!("{scheme}://[{host}]")); }
         let port = parse_port(after.strip_prefix(':').ok_or_else(|| CliError::usage("invalid OCI reference: expected ':PORT' after IPv6 host"))?)?;
-        return Ok(format!("http://[{host}]:{port}"));
+        return Ok(format!("{scheme}://[{host}]:{port}"));
     }
     if let Some((host, port_str)) = authority.rsplit_once(':') {
         if host.is_empty() { return Err(CliError::usage("invalid OCI reference: missing host")); }
-        return Ok(format!("http://{host}:{}", parse_port(port_str)?));
+        return Ok(format!("{scheme}://{host}:{}", parse_port(port_str)?));
     }
-    Ok(format!("http://{authority}"))
+    Ok(format!("{scheme}://{authority}"))
 }
 
 fn parse_port(raw: &str) -> CliResult<u16> {
@@ -141,6 +138,7 @@ fn build_store(
     parsed.endpoint = resolve_endpoint(&parsed, endpoint_override)?;
     let mut cfg = OciConfig::new(parsed.endpoint.clone(), parsed.repository.clone(), parsed.tag.clone());
     cfg.auth = resolve_oci_auth_from(read_optional_env_utf8)?;
+    cfg.sslrootcert = read_optional_env_utf8("PGARBOR_OCI_CA_CERT")?.filter(|s| !s.is_empty()).map(PathBuf::from);
     if let Some(secs) = timeout_secs {
         if secs == 0 { return Err(CliError::usage("--timeout-secs must be greater than 0")); }
         cfg.timeout = Duration::from_secs(secs);

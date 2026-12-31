@@ -1,12 +1,18 @@
 //! Pure validation, URL/digest, base64, and OCI manifest JSON helpers for `oci_store`.
 
 use std::collections::BTreeMap;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use pgarbor_common::{PgError, Result, SqlState};
 
 use crate::object_store::MANIFEST_KEY;
 use crate::object_store_codec::validate_key;
-use crate::s3_store::{parse_http_endpoint, reject_ctrl, reject_ctrl_or_space, ParsedEndpoint};
+use crate::s3_store::{
+    parse_port, reject_ctrl, reject_ctrl_or_space, send_http_once_deadline_for, HttpRequest,
+    HttpResponse, ParsedEndpoint,
+};
 
 use super::{
     OciAuth, OCI_ARTIFACT_TYPE, OCI_EMPTY_CONFIG_MEDIA_TYPE, OCI_MANIFEST_LAYER_MEDIA_TYPE,
@@ -221,24 +227,274 @@ pub(super) fn verify_response_digest(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct OciEndpoint {
+    pub(super) inner: ParsedEndpoint,
+    pub(super) is_tls: bool,
+}
+
+/// Parse an `http://` (default port 80) or `https://` (default port 443) OCI registry endpoint.
+pub(super) fn parse_oci_endpoint(raw: &str) -> Result<OciEndpoint> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (is_tls, default_port, rest) = if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        (true, 443u16, &trimmed[8..])
+    } else if trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        (false, 80u16, &trimmed[7..])
+    } else {
+        return Err(bad_param(format!("expected http:// or https:// OCI endpoint, got {raw:?}")));
+    };
+    let (authority, base_path) = rest.find('/').map_or((rest, String::new()), |i| (&rest[..i], rest[i..].to_string()));
+    if authority.is_empty() || authority.contains(['@', '?', '#']) {
+        return Err(bad_param(format!("invalid authority in {raw:?}")));
+    }
+    if base_path.contains(['?', '#']) {
+        return Err(bad_param(format!("invalid OCI endpoint path in {raw:?}")));
+    }
+    reject_ctrl_or_space(&base_path, "OCI endpoint path")?;
+    let (host, port, explicit_port) = if let Some(inner) = authority.strip_prefix('[') {
+        let (h, after) = inner.split_once(']').ok_or_else(|| bad_param("unclosed IPv6"))?;
+        if let Some(p_s) = after.strip_prefix(':') { (h.to_string(), parse_port(p_s, raw)?, true) }
+        else if after.is_empty() { (h.to_string(), default_port, false) }
+        else { return Err(bad_param(format!("invalid IPv6 authority in {raw:?}"))); }
+    } else if let Some((h, p_s)) = authority.rsplit_once(':') {
+        (h.to_string(), parse_port(p_s, raw)?, true)
+    } else {
+        (authority.to_string(), default_port, false)
+    };
+    if host.is_empty() { return Err(bad_param(format!("missing host in {raw:?}"))); }
+    reject_ctrl(&host, "host")?;
+    let host_header = match (host.contains(':'), explicit_port) {
+        (true, true) => format!("[{host}]:{port}"), (true, false) => format!("[{host}]"),
+        (false, true) => format!("{host}:{port}"), (false, false) => host.clone(),
+    };
+    Ok(OciEndpoint { inner: ParsedEndpoint { host, port, host_header, base_path }, is_tls })
+}
+
+struct DeadlineTlsStream { inner: pgarbor_wire::tls_client::TlsStream, deadline: Instant }
+
+impl DeadlineTlsStream {
+    fn remaining(&self) -> io::Result<Duration> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "OCI request deadline exceeded"));
+        }
+        Ok(self.deadline - now)
+    }
+}
+
+impl Read for DeadlineTlsStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            self.inner.set_read_timeout(Some(self.remaining()?))?;
+            match self.inner.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+}
+
+impl Write for DeadlineTlsStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        loop {
+            self.inner.set_write_timeout(Some(self.remaining()?))?;
+            match self.inner.write(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        loop {
+            self.inner.set_write_timeout(Some(self.remaining()?))?;
+            match self.inner.flush() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => return other,
+            }
+        }
+    }
+}
+
+fn tls_io_err(ctx: &str, e: &io::Error) -> (PgError, bool) {
+    let retryable = matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof);
+    (PgError::io(ctx, e), retryable)
+}
+
+/// Send one HTTP/1.1 or HTTPS/1.1 request to `ep`. HTTPS always enforces full CA + hostname verification.
+pub(super) fn send_oci_http_once(
+    ep: &OciEndpoint,
+    root_cert: Option<&Path>,
+    req: &HttpRequest<'_>,
+    deadline: Instant,
+    max_body: usize,
+) -> std::result::Result<HttpResponse, (PgError, bool)> {
+    if !ep.is_tls {
+        return send_http_once_deadline_for(&ep.inner, "OCI", req, deadline, max_body);
+    }
+    let rem = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())
+        .ok_or_else(|| (io_status("OCI request deadline exceeded"), true))?;
+    let tls = pgarbor_wire::tls_client::connect_tls_tcp(&ep.inner.host, ep.inner.port, rem, root_cert, true, true)
+        .map_err(|e| (e, false))?;
+    let mut stream = DeadlineTlsStream { inner: tls, deadline };
+    let mut head = format!("{} {} HTTP/1.1\r\n", req.method, req.target);
+    for (k, v) in req.headers { head.push_str(&format!("{k}: {v}\r\n")); }
+    if !req.body.is_empty() || matches!(req.method, "PUT" | "POST") {
+        head.push_str(&format!("content-length: {}\r\n", req.body.len()));
+    }
+    head.push_str("connection: close\r\n\r\n");
+    stream.write_all(head.as_bytes()).map_err(|e| tls_io_err("write OCI headers", &e))?;
+    if !req.body.is_empty() { stream.write_all(req.body).map_err(|e| tls_io_err("write OCI body", &e))?; }
+    stream.flush().map_err(|e| tls_io_err("flush OCI", &e))?;
+    let mut reader = BufReader::new(stream);
+    read_oci_http_response(&mut reader, req.method == "HEAD", max_body)
+}
+
+const MAX_HTTP_HDR: usize = 64 * 1024;
+const HTTP_CHUNK: usize = 64 * 1024;
+
+fn is_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn bad_ctl(s: &str) -> bool { s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) }
+
+fn read_line_cap(r: &mut impl BufRead, out: &mut String, cap: usize) -> std::result::Result<usize, (PgError, bool)> {
+    let mut raw = Vec::new();
+    let n = r.by_ref().take((cap as u64).saturating_add(1)).read_until(b'\n', &mut raw).map_err(|e| tls_io_err("read OCI line", &e))?;
+    if n > cap { return Err((io_status("OCI headers exceed cap"), false)); }
+    out.push_str(std::str::from_utf8(&raw).map_err(|_| (io_status("bad OCI header UTF-8"), false))?);
+    Ok(n)
+}
+
+fn read_oci_http_response(reader: &mut impl BufRead, is_head: bool, max_body: usize) -> std::result::Result<HttpResponse, (PgError, bool)> {
+    let mut interim = 0usize;
+    let (status, chunked, content_len, headers) = loop {
+        let mut line = String::new();
+        let mut used = read_line_cap(reader, &mut line, MAX_HTTP_HDR)?;
+        if used == 0 { return Err((io_status("empty OCI HTTP response"), true)); }
+        let Some(st_line) = line.strip_suffix("\r\n").filter(|s| !s.contains('\r') && !bad_ctl(s)) else {
+            return Err((io_status("malformed OCI status line"), false));
+        };
+        let (ver, rest) = st_line.split_once(' ').unwrap_or((st_line, ""));
+        let code_s = rest.split_once(' ').map_or(rest, |(c, _)| c);
+        let status = (matches!(ver, "HTTP/1.0" | "HTTP/1.1") && code_s.len() == 3 && code_s.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| code_s.parse::<u16>().ok()).flatten()
+            .ok_or_else(|| (io_status(format!("bad OCI status line: {line:?}")), false))?;
+        let (mut chunked, mut content_len, mut headers) = (false, None::<usize>, Vec::new());
+        loop {
+            let mut h = String::new();
+            let hlen = read_line_cap(reader, &mut h, MAX_HTTP_HDR - used)?;
+            if hlen == 0 { return Err((io_status("truncated OCI headers"), true)); }
+            used += hlen;
+            let Some(t) = h.strip_suffix("\r\n").filter(|s| !s.contains('\r')) else {
+                return Err((io_status("malformed OCI header"), false));
+            };
+            if t.is_empty() { break; }
+            let (k, v) = t.split_once(':').ok_or_else(|| (io_status("malformed OCI header"), false))?;
+            if k.is_empty() || !k.bytes().all(is_tchar) || bad_ctl(v) {
+                return Err((io_status("invalid OCI header"), false));
+            }
+            let val = v.trim_matches(|c| matches!(c, ' ' | '\t'));
+            if k.eq_ignore_ascii_case("transfer-encoding") {
+                if chunked || !val.eq_ignore_ascii_case("chunked") { return Err((io_status("unsupported Transfer-Encoding"), false)); }
+                chunked = true;
+            } else if k.eq_ignore_ascii_case("content-length") {
+                if content_len.is_some() || val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err((io_status("duplicate or bad Content-Length"), false));
+                }
+                content_len = Some(val.parse::<usize>().map_err(|_| (io_status("bad Content-Length"), false))?);
+            }
+            headers.push((k.to_ascii_lowercase(), val.to_string()));
+        }
+        if chunked && content_len.is_some() { return Err((io_status("conflicting Transfer-Encoding and Content-Length"), false)); }
+        if (100..200).contains(&status) && status != 101 {
+            interim += 1;
+            if interim > 8 { return Err((io_status("too many 1xx interim OCI responses"), false)); }
+            continue;
+        }
+        if status == 101 { return Err((io_status("unexpected HTTP 101 Switching Protocols"), false)); }
+        break (status, chunked, content_len, headers);
+    };
+    let body = if is_head || matches!(status, 204 | 304) { Vec::new() }
+    else if chunked { read_oci_chunked(reader, max_body)? }
+    else if let Some(cl) = content_len {
+        if cl > max_body { return Err((io_status(format!("OCI body {cl} exceeds cap {max_body}")), false)); }
+        let (mut buf, mut scratch, mut rem) = (Vec::with_capacity(cl.min(HTTP_CHUNK)), vec![0u8; HTTP_CHUNK], cl);
+        while rem > 0 {
+            let n = reader.read(&mut scratch[..rem.min(HTTP_CHUNK)]).map_err(|e| tls_io_err("read OCI body", &e))?;
+            if n == 0 { return Err((io_status("truncated OCI body"), true)); }
+            buf.extend_from_slice(&scratch[..n]);
+            rem -= n;
+        }
+        buf
+    } else {
+        let mut buf = Vec::new();
+        reader.take((max_body as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|e| tls_io_err("read OCI body", &e))?;
+        if buf.len() > max_body { return Err((io_status("OCI body exceeds cap"), false)); }
+        buf
+    };
+    Ok(HttpResponse { status, headers, body })
+}
+
+fn read_oci_chunked(r: &mut impl BufRead, max_body: usize) -> std::result::Result<Vec<u8>, (PgError, bool)> {
+    let (mut out, mut scratch) = (Vec::new(), vec![0u8; HTTP_CHUNK]);
+    loop {
+        let mut sz_line = String::new();
+        if read_line_cap(r, &mut sz_line, 4096)? == 0 { return Err((io_status("truncated OCI chunk"), true)); }
+        let Some(sz_body) = sz_line.strip_suffix("\r\n").filter(|s| !s.contains('\r') && !bad_ctl(s)) else {
+            return Err((io_status("malformed OCI chunk size"), false));
+        };
+        let hex = sz_body.split_once(';').map_or(sz_body, |(raw, _)| raw.trim_end_matches([' ', '\t']));
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return Err((io_status("bad OCI chunk size"), false)); }
+        let sz = usize::from_str_radix(hex, 16).map_err(|_| (io_status("bad OCI chunk size"), false))?;
+        if sz == 0 {
+            let mut used = 0usize;
+            loop {
+                let mut tr = String::new();
+                let n = read_line_cap(r, &mut tr, MAX_HTTP_HDR - used)?;
+                if n == 0 { return Err((io_status("truncated OCI chunk trailer"), true)); }
+                let Some(t) = tr.strip_suffix("\r\n").filter(|s| !s.contains('\r')) else { return Err((io_status("malformed OCI trailer"), false)); };
+                used += n;
+                if t.is_empty() { break; }
+                let (k, v) = t.split_once(':').ok_or_else(|| (io_status("malformed OCI trailer"), false))?;
+                if k.is_empty() || !k.bytes().all(is_tchar) || bad_ctl(v) { return Err((io_status("invalid OCI trailer"), false)); }
+            }
+            break;
+        }
+        if out.len().checked_add(sz).is_none_or(|t| t > max_body) { return Err((io_status("OCI chunked body exceeds cap"), false)); }
+        let mut rem = sz;
+        while rem > 0 {
+            let n = r.read(&mut scratch[..rem.min(HTTP_CHUNK)]).map_err(|e| tls_io_err("read OCI chunk", &e))?;
+            if n == 0 { return Err((io_status("truncated OCI chunk data"), true)); }
+            out.extend_from_slice(&scratch[..n]);
+            rem -= n;
+        }
+        let mut crlf = [0u8; 2];
+        r.read_exact(&mut crlf).map_err(|e| tls_io_err("read OCI CRLF", &e))?;
+        if crlf != *b"\r\n" { return Err((io_status("missing CRLF after OCI chunk"), false)); }
+    }
+    Ok(out)
+}
+
 /// Validate and resolve an OCI `POST 202` upload `Location` header.
-/// Fails closed on `https://` (`OCI-TLS`), cross-origin redirects, scheme-relative `//` URLs,
-/// backslashes, `;` separators, percent-encoded traversal/separators, fragments, path traversal,
-/// paths outside `uploads_prefix`, and existing `digest=` params.
-pub(super) fn resolve_upload_location(location: &str, ep: &ParsedEndpoint, uploads_prefix: &str, hex: &str) -> Result<String> {
+/// Fails closed on cross-origin redirects (including scheme changes/downgrades between `http://`
+/// and `https://`), scheme-relative `//` URLs, backslashes, `;` separators, percent-encoded
+/// traversal/separators, fragments, path traversal, paths outside `uploads_prefix`, and `digest=`.
+pub(super) fn resolve_upload_location(location: &str, ep: &OciEndpoint, uploads_prefix: &str, hex: &str) -> Result<String> {
     reject_ctrl_or_space(location, "OCI upload Location")?;
     if location.contains('#') { return Err(io_status("OCI upload Location must not contain fragment")); }
     if location.contains('\\') { return Err(io_status("OCI upload Location must not contain backslash")); }
     if location.contains(';') { return Err(io_status("OCI upload Location must not contain semicolon")); }
     if location.starts_with("//") { return Err(io_status("OCI upload Location must not be scheme-relative")); }
-    let pq = if location.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
-        return Err(PgError::unimplemented("OCI-TLS", "OCI upload Location redirected to https://, which requires a TLS client stream"));
-    } else if location.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
-        let rest = &location[7..];
+    let pq = if let Some((scheme, rest)) = location.get(..8)
+        .filter(|p| p.eq_ignore_ascii_case("https://"))
+        .map(|_| ("https", &location[8..]))
+        .or_else(|| location.get(..7).filter(|p| p.eq_ignore_ascii_case("http://")).map(|_| ("http", &location[7..])))
+    {
         let (authority, pq) = rest.find(['/', '?']).map_or((rest, "/"), |i| (&rest[..i], &rest[i..]));
         if authority.is_empty() { return Err(io_status("invalid OCI upload Location authority")); }
-        let loc_ep = parse_http_endpoint(&format!("http://{authority}"), "OCI", "OCI-TLS")?;
-        if !loc_ep.host.eq_ignore_ascii_case(&ep.host) || loc_ep.port != ep.port {
+        let loc_ep = parse_oci_endpoint(&format!("{scheme}://{authority}"))?;
+        if loc_ep.is_tls != ep.is_tls || !loc_ep.inner.host.eq_ignore_ascii_case(&ep.inner.host) || loc_ep.inner.port != ep.inner.port {
             return Err(io_status("OCI upload Location redirected to a different origin"));
         }
         pq

@@ -288,11 +288,8 @@ pub(super) fn ctas_as_after_element_list(toks: &[TokenWithSpan]) -> Option<usize
     None
 }
 
-/// Stands for the empty target list of `SELECT INTO t FROM ..`, which sqlparser 0.63 reads only before FROM.
-pub(super) const NO_TARGETS_MARKER: &str = "\0pgarbor no targets\0";
-
-/// Put [`NO_TARGETS_MARKER`] between `SELECT` and an `INTO` that follows it, outside parentheses. The flag says
-/// whether there was one; [`drop_no_targets_marker`] then takes it out of the parsed statement.
+/// Put a temporary placeholder item between `SELECT` and an `INTO` that follows it, outside parentheses.
+/// The flag says whether the projection was empty; [`drop_no_targets_marker`] then clears it.
 pub(super) fn select_into_targets(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, bool) {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
@@ -305,9 +302,9 @@ pub(super) fn select_into_targets(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpa
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
             Token::Word(_) if depth == 0 && word(k).as_deref() == Some("SELECT") && word(k + 1).as_deref() == Some("INTO") => {
-                let marker = TokenWithSpan::new(Token::make_word(NO_TARGETS_MARKER, Some('"')), toks[i].span);
+                let placeholder = TokenWithSpan::new(Token::make_word("x", None), toks[i].span);
                 let mut out = toks;
-                out.insert(i + 1, marker);
+                out.insert(i + 1, placeholder);
                 return (out, true);
             }
             _ => {}
@@ -327,8 +324,7 @@ pub(super) fn drop_no_targets_marker(stmt: &mut Statement) {
         body = left;
     }
     if let sqlparser::ast::SetExpr::Select(select) = body {
-        let is_marker = |item: &sqlparser::ast::SelectItem| matches!(item, sqlparser::ast::SelectItem::UnnamedExpr(Expr::Identifier(id)) if id.value == NO_TARGETS_MARKER);
-        select.projection.retain(|item| !is_marker(item));
+        select.projection.clear();
     }
 }
 
@@ -405,36 +401,22 @@ pub(super) fn domain_optional_as(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
-/// Marker identifier standing for a domain `NOT NULL` constraint inside `CHECK (marker)` (sqlparser's
-/// `CREATE DOMAIN` constraint list is table constraints only). Inserted by [`domain_null_constraints`];
-/// the binder (`ddl_objects::bind_create_domain`) maps it back. It contains a NUL, so SQL cannot spell it.
-pub const DOMAIN_NOT_NULL_MARKER: &str = "\0pgarbor domain not null";
-
-/// Marker identifier standing for a domain `NULL` constraint (see [`DOMAIN_NOT_NULL_MARKER`]).
-pub const DOMAIN_NULL_MARKER: &str = "\0pgarbor domain null";
-
-/// Markers for the qualifiers `DefineDomain` refuses.
-pub const DOMAIN_NOT_NULL_NO_INHERIT_MARKER: &str = "\0pgarbor domain not null no inherit";
-pub const DOMAIN_CHECK_NO_INHERIT_MARKER: &str = "\0pgarbor domain check no inherit";
-pub const DOMAIN_UNIQUE_MARKER: &str = "\0pgarbor domain unique";
-pub const DOMAIN_PRIMARY_MARKER: &str = "\0pgarbor domain primary key";
-pub const DOMAIN_FOREIGN_MARKER: &str = "\0pgarbor domain foreign key";
-pub const DOMAIN_EXCLUSION_MARKER: &str = "\0pgarbor domain exclusion";
-pub const DOMAIN_DEFERRABILITY_MARKER: &str = "\0pgarbor domain deferrability";
-pub const DOMAIN_GENERATED_MARKER: &str = "\0pgarbor domain generated";
-pub const DOMAIN_ENFORCEABILITY_MARKER: &str = "\0pgarbor domain enforceability";
-pub const DOMAIN_SECOND_DEFAULT_MARKER: &str = "\0pgarbor domain second default";
-
 /// `CREATE DOMAIN` accepts `[CONSTRAINT n] NOT NULL`, `NULL`, and `DEFAULT` after the constraints (gram.y
-/// `ColQualList`), while sqlparser parses only `DEFAULT` then table constraints. Rewrites
-/// `NOT NULL` / `NULL` into `CHECK (marker)` and moves the `DEFAULT` clause before the first constraint.
-pub(super) fn domain_null_constraints(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// `ColQualList`), while sqlparser parses only `DEFAULT` then table constraints. Strips `NOT NULL`, `NULL`,
+/// and qualifiers `DefineDomain` refuses into a [`crate::table_layout::DomainQualifier`] list, and moves a
+/// trailing `DEFAULT` clause before the first constraint.
+pub(super) fn domain_null_constraints(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+) -> (Vec<TokenWithSpan>, Vec<crate::table_layout::DomainQualifier>) {
+    use crate::table_layout::{DomainQualifier, DomainQualifierKind};
+
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let is = |k: usize, w: &str| sig.get(k).is_some_and(|&i| bare_word(&toks[i].token).as_deref() == Some(w));
     if !(is(0, "CREATE") && is(1, "DOMAIN")) {
-        return toks.to_vec();
+        return (toks.to_vec(), Vec::new());
     }
-    // Pass 1: replace by CHECK (marker) every depth-0 qualifier that sqlparser cannot read: NOT NULL,
+    // Pass 1: extract every depth-0 qualifier that sqlparser cannot read: NOT NULL,
     // NULL, and those that `DefineDomain` refuses.
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     // A word after a period is a field of a qualified name (`public.generated()`), never a qualifier.
@@ -463,9 +445,8 @@ pub(super) fn domain_null_constraints(toks: &[TokenWithSpan]) -> Vec<TokenWithSp
         }
         k
     };
-    // (first token idx, last token idx, marker, token whose position is reported)
-    let mut repl: Vec<(usize, usize, &'static str, usize)> = Vec::new();
-    let mut inserts: Vec<(usize, &'static str, usize)> = Vec::new(); // (after token idx, marker, position)
+    let mut removed: Vec<(usize, usize)> = Vec::new();
+    let mut qualifiers: Vec<DomainQualifier> = Vec::new();
     let mut depth = 0usize;
     // The name and the base type are no qualifiers, whatever unreserved words they are.
     let after_name = |mut k: usize| {
@@ -482,7 +463,17 @@ pub(super) fn domain_null_constraints(toks: &[TokenWithSpan]) -> Vec<TokenWithSp
     while k < sig.len() {
         let i = sig[k];
         // A named constraint is reported at its CONSTRAINT keyword.
-        let at = if word(k.wrapping_sub(2)).as_deref() == Some("CONSTRAINT") { sig[k - 2] } else { i };
+        let named = k >= 2 && word(k - 2).as_deref() == Some("CONSTRAINT");
+        let at = if named { sig[k - 2] } else { i };
+        let name_tok = named.then(|| &toks[sig[k - 1]]);
+        let cname = || match name_tok.map(|tok| (tok, &tok.token)) {
+            Some((tok, Token::Word(w))) => Some(sqlparser::ast::Ident {
+                value: w.value.clone(),
+                quote_style: w.quote_style,
+                span: tok.span,
+            }),
+            _ => None,
+        };
         match &toks[i].token {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
@@ -490,43 +481,47 @@ pub(super) fn domain_null_constraints(toks: &[TokenWithSpan]) -> Vec<TokenWithSp
             _ => {
                 let prev = Some(&toks[sig[k - 1]].token);
                 let prev_word = prev.and_then(bare_word);
-                let fixed = |len: usize, marker| (sig[k + len - 1], marker, len);
+                let fixed = |len: usize, kind| (sig[k + len - 1], kind, len);
                 let refused = match (word(k).as_deref(), word(k + 1).as_deref()) {
                     _ if after_dot(k) => None,
                     (Some("NOT"), Some("NULL")) if prev_word.as_deref() != Some("IS") => {
                         if word(k + 2).as_deref() == Some("NO") && word(k + 3).as_deref() == Some("INHERIT") {
-                            Some(fixed(4, DOMAIN_NOT_NULL_NO_INHERIT_MARKER))
+                            Some(fixed(4, DomainQualifierKind::NotNullNoInherit))
                         } else {
-                            Some(fixed(2, DOMAIN_NOT_NULL_MARKER))
+                            Some(fixed(2, DomainQualifierKind::NotNull))
                         }
                     }
-                    (Some("NOT"), Some("DEFERRABLE")) => Some(fixed(2, DOMAIN_DEFERRABILITY_MARKER)),
-                    (Some("NOT"), Some("ENFORCED")) => Some(fixed(2, DOMAIN_ENFORCEABILITY_MARKER)),
-                    (Some("DEFERRABLE"), _) => Some(fixed(1, DOMAIN_DEFERRABILITY_MARKER)),
-                    (Some("INITIALLY"), Some("DEFERRED" | "IMMEDIATE")) => Some(fixed(2, DOMAIN_DEFERRABILITY_MARKER)),
-                    (Some("ENFORCED"), _) => Some(fixed(1, DOMAIN_ENFORCEABILITY_MARKER)),
+                    (Some("NOT"), Some("DEFERRABLE")) => Some(fixed(2, DomainQualifierKind::Deferrability)),
+                    (Some("NOT"), Some("ENFORCED")) => Some(fixed(2, DomainQualifierKind::Enforceability)),
+                    (Some("DEFERRABLE"), _) => Some(fixed(1, DomainQualifierKind::Deferrability)),
+                    (Some("INITIALLY"), Some("DEFERRED" | "IMMEDIATE")) => Some(fixed(2, DomainQualifierKind::Deferrability)),
+                    (Some("ENFORCED"), _) => Some(fixed(1, DomainQualifierKind::Enforceability)),
                     (Some("NO"), Some("INHERIT")) => {
                         if let Some(start) = check_start {
-                            inserts.push((sig[k + 1], DOMAIN_CHECK_NO_INHERIT_MARKER, start));
-                            repl.push((i, sig[k + 1], "", i));
+                            qualifiers.push(DomainQualifier {
+                                kind: DomainQualifierKind::CheckNoInherit,
+                                name: None,
+                                pos: src.pos_of_span(toks[start].span),
+                            });
+                            removed.push((i, sig[k + 1]));
                             k += 1;
                         }
                         None
                     }
                     (Some(w @ ("UNIQUE" | "PRIMARY" | "REFERENCES" | "EXCLUDE" | "GENERATED")), _) => {
-                        let marker = match w {
-                            "UNIQUE" => DOMAIN_UNIQUE_MARKER,
-                            "PRIMARY" => DOMAIN_PRIMARY_MARKER,
-                            "REFERENCES" => DOMAIN_FOREIGN_MARKER,
-                            "EXCLUDE" => DOMAIN_EXCLUSION_MARKER,
-                            _ => DOMAIN_GENERATED_MARKER,
+                        let kind = match w {
+                            "UNIQUE" => DomainQualifierKind::Unique,
+                            "PRIMARY" => DomainQualifierKind::PrimaryKey,
+                            "REFERENCES" => DomainQualifierKind::ForeignKey,
+                            "EXCLUDE" => DomainQualifierKind::Exclusion,
+                            _ => DomainQualifierKind::Generated,
                         };
                         let end = next_qualifier(k);
-                        Some((sig[end - 1], marker, end - k))
+                        Some((sig[end - 1], kind, end - k))
                     }
                     (Some("DEFAULT"), _) if seen_default && starts_qualifier(k) => {
                         let end = next_qualifier(k);
-                        Some((sig[end - 1], DOMAIN_SECOND_DEFAULT_MARKER, end - k))
+                        Some((sig[end - 1], DomainQualifierKind::SecondDefault, end - k))
                     }
                     (Some("DEFAULT"), _) => {
                         seen_default = true;
@@ -548,37 +543,28 @@ pub(super) fn domain_null_constraints(toks: &[TokenWithSpan]) -> Vec<TokenWithSp
                             Some(Token::RParen | Token::RBracket | Token::Number(..) | Token::SingleQuotedString(_)) => true,
                             _ => false,
                         };
-                        operand_end.then(|| fixed(1, DOMAIN_NULL_MARKER))
+                        operand_end.then(|| fixed(1, DomainQualifierKind::Null))
                     }
                     _ => None,
                 };
-                if let Some((last, marker, len)) = refused {
-                    repl.push((i, last, marker, at));
+                if let Some((last, kind, len)) = refused {
+                    let first = if named { sig[k - 2] } else { i };
+                    qualifiers.push(DomainQualifier {
+                        kind,
+                        name: cname(),
+                        pos: src.pos_of_span(toks[at].span),
+                    });
+                    removed.push((first, last));
                     k += len - 1;
                 }
             }
         }
         k += 1;
     }
-    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + repl.len() * 3);
-    let push_marker = |out: &mut Vec<TokenWithSpan>, marker: &str, at: usize| {
-        let span = toks[at].span;
-        let word = Word { value: marker.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword };
-        out.push(TokenWithSpan::new(Token::make_keyword("CHECK"), span));
-        out.push(TokenWithSpan::new(Token::LParen, span));
-        out.push(TokenWithSpan::new(Token::Word(word), span));
-        out.push(TokenWithSpan::new(Token::RParen, span));
-    };
+    let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
-        if let Some(&(first, last, marker, at)) = repl.iter().find(|r| r.0 == i) {
-            if !marker.is_empty() {
-                push_marker(&mut out, marker, at);
-            }
-            for &(after, marker, at) in inserts.iter().filter(|x| x.0 >= first && x.0 <= last) {
-                debug_assert_eq!(after, last);
-                push_marker(&mut out, marker, at);
-            }
+        if let Some(&(_, last)) = removed.iter().find(|r| r.0 == i) {
             i = last + 1;
         } else {
             out.push(toks[i].clone());
@@ -616,10 +602,10 @@ pub(super) fn domain_null_constraints(toks: &[TokenWithSpan]) -> Vec<TokenWithSp
         }
     }
     let (Some(fc), Some(ds)) = (first_constraint, default_at) else {
-        return out;
+        return (out, qualifiers);
     };
     if ds < fc {
-        return out;
+        return (out, qualifiers);
     }
     let de = default_end.unwrap_or(out.len());
     let mut moved: Vec<TokenWithSpan> = Vec::with_capacity(out.len());
@@ -627,5 +613,5 @@ pub(super) fn domain_null_constraints(toks: &[TokenWithSpan]) -> Vec<TokenWithSp
     moved.extend_from_slice(&out[ds..de]);
     moved.extend_from_slice(&out[fc..ds]);
     moved.extend_from_slice(&out[de..]);
-    moved
+    (moved, qualifiers)
 }

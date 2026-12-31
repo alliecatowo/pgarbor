@@ -1,45 +1,65 @@
 # PGArbor Status
 
-**Current baseline:** `origin/main` @ `b74e9cd63` (Wave 34, PR `#460`, 2026-12-28)
+**Current baseline:** `parity/integration` @ `edcc0e29b` (Wave 92; 38 consecutive 0/0 waves)
 **License:** `PolyForm-Small-Business-1.0.0` (see [`LICENSE`](../LICENSE) and [`LICENSING.md`](../LICENSING.md) for earlier MIT/Apache grants)
-**Roadmap:** [`docs/COMPLETE_ROADMAP.md`](COMPLETE_ROADMAP.md) · **Deep audit:** [`docs/audits/2026-12-wave34-deep-audit.md`](audits/2026-12-wave34-deep-audit.md)
+**Roadmap:** [`docs/COMPLETE_ROADMAP.md`](COMPLETE_ROADMAP.md) · **Architecture:** [`contracts/ARCHITECTURE.md`](../contracts/ARCHITECTURE.md)
 
-## Verified Parity & Suite Numbers
+## Verified PG 18.7 Parity & Suite Numbers (Wave 92)
 
 | Suite | Result | Notes |
 |---|---|---|
-| PG 18.7 `isolation` | **130 / 130** (`0` diff lines) | PG 18.7 itself passes 128/130 in the same container setup |
-| PG 18.7 `regress` | **234 / 235** (`16` diff lines) | `--features regress-library`; only `misc_functions` (single-file `pg_ls_waldir`/`pg_ls_dir` boundary) |
-| `./check` recorded corpus | **5,826 / 5,837** | macOS arm64; 9 oracle-unrecordable, 2 macOS last-digit math diffs, 0 regressions |
-| Differential fuzz (3,000 queries) | **0 real wrong rows** | vs pinned PG 18.7 |
-| Bundled extensions | **52** | `CREATE EXTENSION bloom` P0 fix tracked in `#462` (Wave 35) |
-| Live `SIGKILL` crash torture | **5 / 5 rounds PASS** | `1,292` committed / `0` lost, `521` rolled-back / `0` ghosts, `doctor` rc=0 |
-| Drop-in / ORM matrices | **PASS** | Supabase 48/48, ORM+MCP 13/13, multi-ORM 27/27, `sqlx` 16/16, `Dockerfile.postgres-dropin` E2E |
+| PG 18.7 `isolation` | **130 / 130** (`0` diff lines) | Matches pinned PostgreSQL 18.7 oracle |
+| PG 18.7 `regress` | **234 / 235** (`16` diff lines) | `misc_functions` only (single-file `pg_ls_waldir`/`pg_ls_dir` boundary) |
+| `./check` recorded corpus | **5,826 / 5,837** (`14.49s`) | 9 oracle-unrecordable + 2 macOS float last-digit diffs; 0 regressions |
+| Bundled extensions | **52 / 52** | All bundled extension suites passing |
+| Drop-in / compatibility matrix | **49 / 49** | End-to-end drop-in checks passing |
+| Rust workspace (`nextest`) | **8,600 run / 12 ignored** | `8,612` total tests |
+| SDK / editor suites | **8 / 8 PASS** | Node unit `6/6`, Go `-race`, Python `19/19`, TC-Node `7/7`, TC-Python `9/9`, WASM `28/28`, VS Code `10/10`, Swift build OK |
 
-## Wave 34 Shipped (`b74e9cd63`, PR `#460`)
+## `pgbench` Performance (Wave 92)
 
-- Closed 8 GitHub issues: `#42`, `#78`, `#151`, `#160`, `#186`, `#210`, `#218`, `#235`.
-- Fixed `#160` remaining items (branch history fork-point, gate summary, deferred unique recheck, SQL/JSON pre-pass, multirange binary count, `app-fixtures.sh`, thesaurus ties, partial reads).
-- True non-blocking 2-phase `CREATE INDEX CONCURRENTLY` & `REINDEX CONCURRENTLY` (`#186`).
-- Zero-dep NEON/AVX2+FMA SIMD `pgvector` distance kernels (2.22× L2 / 2.03× dot arm64 NEON).
-- Persistent wire Go SDK & standard `database/sql` driver (79.8× speedup over subprocess).
-- Moved dashboard assets into `crates/pgarbor-cli/assets/dashboard/` to unblock `crates.io` `cargo package`.
-- CLI DX additions: `pgarbor advisor`, `pgarbor guard`, `pgarbor git-hook`, `pgarbor doctor --fix`.
+> **Durability disclosure:** PGArbor non-durable numbers use `fsync=off, synchronous_commit=off` (comparable to an `fsync=off, synchronous_commit=off` PostgreSQL 18.7 configuration). The durable row uses `fsync=on, synchronous_commit=on` and is **not** apples-to-apples against non-fsync PG 18.7.
 
-## Active Wave — Wave 35
+| Workload / Mode | Durability Setting | TPS |
+|---|---|---|
+| TPC-B (default) | `fsync=off, synchronous_commit=off` | **2,435.4** |
+| Select-only | `fsync=off, synchronous_commit=off` | **26,680.0** |
+| `-M simple` | `fsync=off, synchronous_commit=off` | **1,652.6** |
+| `-M extended` | `fsync=off, synchronous_commit=off` | **2,290.8** |
+| `-M prepared` | `fsync=off, synchronous_commit=off` | **3,124.1** |
+| TPC-B (durable) | `fsync=on, synchronous_commit=on` | **194.5** |
 
-Wave 35 burns down the 25 P0 findings and DevEx/lint overhaul filed from the Wave 34 5-auditor deep audit:
+## Code Health Ratchets (`scripts/code_health_baseline.json`)
 
-- **`#461`**: Storage, Core, Branches, Fault & Replication (12 P0 — ChaCha20 nonce reuse, `reflink_detach`/backup/repl encrypted & deferred commits, split-brain history `Mhist:`/`Mrepl_h:`, 2PC `range_deletes`, lock/group-commit deadlocks, `has_history_reclaim` pin, standby reclaim, repl auth/32-conn cap, SSI scope, CDC drop race).
-- **`#462`**: Types, Catalog, SQL & Extensions (3 P0 — `SET TIME ZONE '-1e30'`, `sparsevec_l2_normalize`, `CREATE EXTENSION bloom`).
-- **`#463`**: Plan, Exec, Parallelism, Spill, FDW & C11 Host (5 P0 — parallel `Gather` deadlock, C11 host UB & ABI/magic, `LockRows` EPQ bypass, `dblink` cursor SQL injection).
-- **`#464`**: Wire Protocol, CLI, MCP, VS Code & Packaging (5 P0 — pre-auth branch routing, MCP protected-branch bypass, replication role/HBA enforcement, `send_signal(u32::MAX)`, VS Code workspace trust).
-- **`#465`**: DevEx, `mise.toml`, `.cargo/config.toml`, `lefthook.yml`, dead-script removal & doc consolidation.
-- **`#466`**: Deterministic code-health & clippy ratchet gate (`scripts/check_code_health.py`, removing `-A warnings` from CI, fixing `ci-affected.py` blind spots).
+| Metric | Value | Notes |
+|---|---|---|
+| `Cargo.toml` denies | **242** | `19` rustc + `223` clippy; 0 warnings across 18 native crates + `wasm32` |
+| `guc_wired` | **333 / 400** (`83.3%`) | 50 non-applicable + 17 optional remaining |
+| `large_files` | **7** | Generated/data tables (`pgarbor-pgdata`, `guc_table.rs`) |
+| `large_fns` | **0** | Limit: `250` LOC |
+| `allow_attrs` | **14** (`14/14` reasoned) | Across `8` distinct lints (`allow_lints=8`) |
+| `unsafe_sites` | **214** | Ratcheted |
+| `unimplemented_sites` | **243** (`238` prod) | Fail-closed `0A000` |
+| `parser_rs_loc` / `parser_nul_markers` | **561** / **89** | Native parser cleanup tracked under `#236` |
+| `unchecked_abs` | **24** | Across 12 files |
+| `contrib_overlap` | **0** | No overlap between contrib and bundled controls |
+| `ffi_syms` | **34 / 34** | C ABI surface intact |
+| `version_drift` | **0** | Canonical `0.1.0-pre-alpha.5` |
+
+## Open Priority Items (Wave 93+)
+
+See [`docs/COMPLETE_ROADMAP.md`](COMPLETE_ROADMAP.md) for the full issue-by-issue tracker. Active Wave 93 focus areas:
+
+- **TLS for pull/OCI:** `PULL-TLS` / `OCI-TLS`
+- **`unimplemented_sites` closures:** genuine `0A000` burn-down (keeping format/protocol boundaries fail-closed)
+- **Hot-file modularization:** split remaining files `>= 700` LOC across engine crates
+- **Native PG 18 parser (`#236`):** reduce `parser_nul_markers` (`89`)
+- **Non-blocking DDL (`#186`):** `CREATE INDEX CONCURRENTLY` follow-ups
+- **External physical tools (`#196`):** PG physical WAL / backup interoperability
 
 ## Key References
 
 - Historical parity logs: [`docs/PARITY.md`](PARITY.md)
-- Master plan & open issues: [`docs/COMPLETE_ROADMAP.md`](COMPLETE_ROADMAP.md) · [`docs/MASTER_PLAN_WAVES_34_40.md`](MASTER_PLAN_WAVES_34_40.md)
+- Complete roadmap & open issues: [`docs/COMPLETE_ROADMAP.md`](COMPLETE_ROADMAP.md)
 - Architecture & crate contracts: [`contracts/ARCHITECTURE.md`](../contracts/ARCHITECTURE.md)
 - Upgrading & format compatibility: [`docs/upgrading.md`](upgrading.md)

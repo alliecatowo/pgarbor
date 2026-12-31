@@ -114,6 +114,10 @@ pub(super) fn stage_tokens(
         if foreign.is_some() {
             table_layout.get_or_insert_with(TableLayout::default).foreign = foreign;
         }
+        let (toks, domain_quals) = domain_null_constraints(&toks, src);
+        if !domain_quals.is_empty() {
+            table_layout.get_or_insert_with(TableLayout::default).domain_qualifiers = domain_quals;
+        }
         strict_check::check(&toks, src)?;
         misplaced_key_enforced(&toks, src)?;
         index_if_not_exists_needs_name(&toks, src)?;
