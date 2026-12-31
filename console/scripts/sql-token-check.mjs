@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
 import { db, env } from "./cloud-test-db.mjs";
-import { manageTokens, appQuery } from "../free/tokens.mjs";
+import { manageTokens, appQuery, appConnection } from "../free/tokens.mjs";
 import { cloudQuery } from "../free/query.mjs";
 import { scrape } from "../free/metrics.mjs";
 db.exec(
@@ -32,6 +32,36 @@ const two = await (await issue(true)).json();
 assert.equal((await issue(true)).status, 409);
 assert.equal((await manage("DELETE", { id: two.id }, "bob")).status, 404);
 assert(!JSON.stringify(await (await manage("GET")).json()).includes("pgas_"));
+const inspect = (token, headers = {}, suffix = "", method = "GET") =>
+  appConnection(
+    new Request(url + "/connection" + suffix, {
+      method,
+      headers: { authorization: "Bearer " + token, ...headers },
+    }),
+    env,
+  );
+const response = await inspect(one.token);
+assert.match(response.headers.get("cache-control"), /no-store/);
+assert.deepEqual(await response.json(), {
+  id: one.id,
+  target: "project",
+  branch: null,
+  writable: false,
+  revision: 1,
+  expires: one.keys[0].expires,
+});
+assert.equal(
+  db.prepare("SELECT last_read FROM sql_key WHERE id=?").get(one.id).last_read,
+  null,
+);
+assert.equal((await inspect(one.token, { cookie: "a=b" })).status, 403);
+assert.equal(
+  (await inspect(one.token, { origin: "https://example.invalid" })).status,
+  403,
+);
+assert.equal((await inspect(one.token, {}, "?branch=main")).status, 403);
+assert.equal((await inspect(one.token, {}, "", "POST")).status, 403);
+assert.equal((await inspect(one.token.replace("pgas_", "pgam_"))).status, 401);
 const read = { sql: "SELECT 1" };
 const save = { ...read, save: true, revision: 1 };
 const query = (token, body = read) =>
@@ -81,7 +111,11 @@ db.prepare("UPDATE sql_key SET expires=unixepoch() WHERE id=?").run(one.id);
 assert.equal((await query(one.token)).status, 401);
 const pause = () =>
   db.exec("INSERT INTO integration_pause(owner,id) VALUES('eve','hold')");
+assert.equal((await inspect(one.token)).status, 401);
 const resume = () => db.exec("DELETE FROM integration_pause WHERE owner='eve'");
+pause();
+assert.equal((await inspect(two.token)).status, 401);
+resume();
 env.COMPUTE = {
   query: async () => {
     pause();
@@ -370,6 +404,8 @@ console.log(
       );
     assert.equal((await query(await sign(grant.id, "preview"))).status, 401);
     const jwt = await sign(grant.id, "production");
+    assert.equal((await inspect(await sign(grant.id, "preview"))).status, 401);
+    assert.equal((await (await inspect(jwt)).json()).id, grant.id);
     assert.equal((await query(jwt, save)).status, 403);
     assert.equal((await query(jwt, { ...read, branch: "review" })).status, 403);
     env.COMPUTE.query = async (bytes) => {
