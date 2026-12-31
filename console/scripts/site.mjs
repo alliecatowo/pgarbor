@@ -2,6 +2,7 @@
 import { checkMigrationLab } from "./migration-lab.mjs";
 import { checkReference } from "./reference-check.mjs";
 import { checkStarters } from "./starters.mjs";
+import { checkArchitecture } from "./architecture-check.mjs";
 import { chromium, expect } from "@playwright/test";
 import { readFileSync } from "node:fs";
 const base = new URL(process.argv[2] || "http://127.0.0.1:8149");
@@ -62,6 +63,7 @@ try {
       timeout: 15000,
     });
     await checkStarters(page);
+    await checkArchitecture(page);
     for (const path of [
       "cloud",
       "previews",
