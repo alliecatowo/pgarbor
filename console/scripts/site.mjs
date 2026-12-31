@@ -58,6 +58,7 @@ try {
       "use-cases",
       "integrations",
       "trust",
+      "status",
       "support",
       "changelog",
     ]) {
@@ -94,6 +95,41 @@ try {
           await expect(panel).toContainText("unprotected branches");
         if (path === "previews")
           await expect(panel.locator('a[href$=".yml"]')).toHaveCount(3);
+      }
+      if (path === "status") {
+        const endpoint = "**/api/free/status";
+        const now = 1800000000;
+        let age = 0;
+        await page.route(endpoint, (route) =>
+          route.fulfill({
+            json: {
+              now: now + age,
+              samples: [
+                { checked: now, console: 1, gateway: 0, compute: 1 },
+                { checked: now - 7200, console: 0, gateway: 1, compute: 1 },
+              ],
+            },
+          }),
+        );
+        await page.reload();
+        await expect(page.locator(".service-title b")).toHaveText([
+          "Passed",
+          "Failed",
+          "Passed",
+        ]);
+        await layout();
+        await page.locator(".service-bars button").nth(22).click();
+        await expect(
+          page.locator(".service-list").getByText(/No samples/),
+        ).toHaveCount(3);
+        age = 901;
+        await page.reload();
+        await expect(page.locator(".service-title b")).toHaveText([
+          "Unknown",
+          "Unknown",
+          "Unknown",
+        ]);
+        await page.unroute(endpoint);
       }
       if (path === "integrations") {
         await page

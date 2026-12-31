@@ -770,6 +770,7 @@ jobs:
           pnpm lint
           node scripts/runtime-check.mjs
           node scripts/cloud-history-check.mjs
+          node scripts/service-status-check.mjs
           node scripts/github-cloud-check.mjs
           node scripts/github-login-check.mjs
           node scripts/email-login-check.mjs

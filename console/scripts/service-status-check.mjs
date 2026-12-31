@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import assert from "node:assert/strict";
+import { db, env } from "./cloud-test-db.mjs";
+import { sampleServices, serviceStatus } from "../free/status.mjs";
+import { validate, summarize } from "../lib/service-status.ts";
+import worker from "../free/worker.mjs";
+const gateway = {
+  ...env,
+  GATEWAY: "test",
+  AUTH_SECRET: "test",
+  ORIGIN: "https://example.invalid",
+  COMPUTE: { probe: () => true },
+};
+const get = (headers = {}) =>
+  worker.fetch(
+    new Request(gateway.ORIGIN + "/api/free/status", { headers }),
+    gateway,
+  );
+assert.equal((await get()).status, 404);
+const read = async () =>
+  validate(await (await get({ "x-pgarbor-gateway": "test" })).json());
+assert.equal(summarize(await read(), "console").state, "Unknown");
+db.exec("INSERT INTO service_check VALUES(0,1,1,1)");
+await sampleServices(gateway, async (url, options) => {
+  assert.equal(options.headers, undefined);
+  assert.equal(options.redirect, "error");
+  return url.endsWith("/console")
+    ? new Response("<title>Console · PGArbor</title>")
+    : Response.json({ github: false });
+});
+const healthy = await read();
+assert.equal(healthy.samples.length, 1);
+assert.equal(summarize(healthy, "gateway").state, "Passed");
+assert.equal(
+  summarize({ ...healthy, now: healthy.now + 901 }, "gateway").state,
+  "Unknown",
+);
+assert.equal(db.prepare("SELECT COUNT(*) n FROM service_check").get().n, 1);
+db.exec("UPDATE service_check SET checked=checked-7200");
+await sampleServices(
+  {
+    ...gateway,
+    COMPUTE: {
+      probe() {
+        throw Error("private");
+      },
+    },
+  },
+  async (url) => {
+    if (url.endsWith("/console")) return new Response("wrong content");
+    return new Response("private", { status: 503 });
+  },
+);
+const report = await (await serviceStatus(env.DB)).json();
+assert(!JSON.stringify(report).includes("private"));
+for (const key of ["console", "gateway", "compute"]) {
+  const data = summarize(validate(report), key);
+  assert.equal(data.state, "Failed");
+  assert.equal(data.hours[23].failed, 1);
+  assert.equal(data.hours[22].count, 0);
+  assert.equal(data.failures.length, 1);
+}
+assert.throws(() =>
+  validate({ ...report, samples: [{ checked: report.now }] }),
+);
+console.log(
+  "Status sampling, gateway boundary, pruning, stale and failed checks passed",
+);

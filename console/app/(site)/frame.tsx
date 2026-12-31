@@ -65,6 +65,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
         <div>
           <b>Resources</b>
           <Link href="/trust/">Trust center</Link>
+          <Link href="/status/">Service status</Link>
           <Link href="/support/">Support</Link>
           <a href={repo + "/blob/main/LICENSING.md"}>License</a>
           <a href={repo + "/issues"}>Issues</a>

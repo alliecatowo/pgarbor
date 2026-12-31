@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { WorkerEntrypoint } from "cloudflare:workers";
 import module from "../.wrangler/engine/engine.wasm";
-import { run } from "./run.mjs";
+import { probe, run } from "./run.mjs";
 
 // Emit just one opaque marker before execution, even if the engine fails.
 // Only the gateway supplies the correlation value.
@@ -12,6 +12,9 @@ function mark(trace) {
 
 // Private service binding only. No credentials, database binding or HTTP route.
 export default class Compute extends WorkerEntrypoint {
+  probe() {
+    return probe(module);
+  }
   fetch() {
     return new Response(null, { status: 404 });
   }

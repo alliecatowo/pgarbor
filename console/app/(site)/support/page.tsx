@@ -20,6 +20,9 @@ export default function Support() {
           GitHub issues are public. Keep account details, database files and
           credentials private.
         </p>
+        <div className="actions">
+          <Link href="/status/">Check service status →</Link>
+        </div>
         <section className="chapter-copy">
           <h2>Common questions</h2>
           <div>

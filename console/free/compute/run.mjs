@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { instance } from "../.wrangler/engine/instance.mjs";
+export function probe(module) {
+  const result = JSON.parse(instance(module).exec("SELECT 6 * 7"));
+  return result.ok && result.results[0].rows[0][0] === "42";
+}
 // Opening the editor should still work if the catalog is too large or
 // unsupported. Never inspect a different branch as a fallback.
 function readCatalog(db, branch) {

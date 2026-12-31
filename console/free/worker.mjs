@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { sampleServices, serviceStatus } from "./status.mjs";
 import {
   registry,
   workplacePlugin,
@@ -79,6 +80,8 @@ async function handle(request, env, attribute, ctx) {
   const ip = headers.get("x-pgarbor-client") || "unknown";
   if (env.REQUESTS && !(await env.REQUESTS.limit({ key: ip })).success)
     return reject(429);
+  if (path === "/status" && request.method === "GET")
+    return serviceStatus(env.DB);
   if (path === "/metrics") return scrape(request, env.DB, attribute);
   if (path === "/sql") return appQuery(request, env, cloudQuery, attribute);
   if (path === "/github/backup") return exportBackup(request, env, attribute);
@@ -575,7 +578,8 @@ async function handle(request, env, attribute, ctx) {
     : reject(409);
 }
 const worker = {
-  async scheduled(_event, env) {
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(sampleServices(env));
     await sweep(env.DB);
     await sampleUsage(env.DB);
     await clearExpiredMail(env.DB);
