@@ -101,7 +101,7 @@ fn is_empty_match_alias(upper: &str) -> bool {
 
 fn matches_token(suite: CipherSuite, upper: &str) -> bool {
     let Some((iana, openssl, tags)) = suite_names(suite) else { return false };
-    iana == upper || openssl == upper || tags.iter().any(|t| *t == upper)
+    iana == upper || openssl == upper || tags.contains(&upper)
 }
 
 fn is_known_token(pool: &[rustls::SupportedCipherSuite], upper: &str, allow_empty_alias: bool) -> bool {
@@ -120,6 +120,7 @@ fn apply_spec(
     }
     let has_positive = tokens.iter().any(|t| !t.starts_with('!'));
     let mut selected: Vec<rustls::SupportedCipherSuite> = if has_positive { Vec::new() } else { pool.to_vec() };
+    let mut excluded: Vec<String> = Vec::new();
     for raw in tokens {
         let (negate, rest) = match raw.strip_prefix('!') {
             Some(r) => (true, r.trim()),
@@ -130,7 +131,7 @@ fn apply_spec(
             return Err(invalid_param(format!("invalid cipher \"{raw}\" in {guc_name}")));
         }
         if negate {
-            selected.retain(|s| !matches_token(s.suite(), &upper));
+            excluded.push(upper);
         } else {
             for candidate in pool {
                 if matches_token(candidate.suite(), &upper)
@@ -140,6 +141,9 @@ fn apply_spec(
                 }
             }
         }
+    }
+    for upper in &excluded {
+        selected.retain(|s| !matches_token(s.suite(), upper));
     }
     if selected.is_empty() {
         return Err(invalid_param(format!("{guc_name} matched no supported cipher suites")));

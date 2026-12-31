@@ -350,7 +350,7 @@ fn stored_setting(cx: &ExecContext, change: &ConfigChange, has_settings: bool) -
 }
 
 /// One catalog statement that returns nothing, followed by its data-level follow-ups.
-pub(super) fn run_plain<F>(cx: &mut ExecContext, f: F) -> Result<()>
+fn run_plain<F>(cx: &mut ExecContext, f: F) -> Result<()>
 where
     F: FnOnce(&mut CatalogTxn) -> Result<()>,
 {

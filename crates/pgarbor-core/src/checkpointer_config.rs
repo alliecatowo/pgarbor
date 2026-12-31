@@ -77,7 +77,12 @@ impl AtomicCheckpointerConfig {
             checkpoint_timeout_s: AtomicU64::new(settings.checkpoint_timeout_s),
             checkpoint_warning_s: AtomicU64::new(settings.checkpoint_warning_s),
             checkpoint_completion_target_bits: AtomicU64::new(
-                settings.checkpoint_completion_target.clamp(0.0, 1.0).to_bits(),
+                if settings.checkpoint_completion_target.is_finite() {
+                    settings.checkpoint_completion_target.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+                .to_bits(),
             ),
             checkpoint_flush_after_blocks: AtomicU64::new(settings.checkpoint_flush_after_blocks),
             wal_writer_delay_ms: AtomicU64::new(settings.wal_writer_delay_ms),
@@ -86,7 +91,12 @@ impl AtomicCheckpointerConfig {
             bgwriter_flush_after_blocks: AtomicU64::new(settings.bgwriter_flush_after_blocks),
             bgwriter_lru_maxpages: AtomicU64::new(settings.bgwriter_lru_maxpages),
             bgwriter_lru_multiplier_bits: AtomicU64::new(
-                settings.bgwriter_lru_multiplier.clamp(0.0, 10.0).to_bits(),
+                if settings.bgwriter_lru_multiplier.is_finite() {
+                    settings.bgwriter_lru_multiplier.clamp(0.0, 10.0)
+                } else {
+                    0.0
+                }
+                .to_bits(),
             ),
             max_wal_size_mb: AtomicU64::new(settings.max_wal_size_mb),
             min_wal_size_mb: AtomicU64::new(settings.min_wal_size_mb),
@@ -98,7 +108,12 @@ impl AtomicCheckpointerConfig {
         self.checkpoint_timeout_s.store(settings.checkpoint_timeout_s, Ordering::Release);
         self.checkpoint_warning_s.store(settings.checkpoint_warning_s, Ordering::Release);
         self.checkpoint_completion_target_bits.store(
-            settings.checkpoint_completion_target.clamp(0.0, 1.0).to_bits(),
+            if settings.checkpoint_completion_target.is_finite() {
+                settings.checkpoint_completion_target.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+            .to_bits(),
             Ordering::Release,
         );
         self.checkpoint_flush_after_blocks
@@ -111,7 +126,12 @@ impl AtomicCheckpointerConfig {
             .store(settings.bgwriter_flush_after_blocks, Ordering::Release);
         self.bgwriter_lru_maxpages.store(settings.bgwriter_lru_maxpages, Ordering::Release);
         self.bgwriter_lru_multiplier_bits.store(
-            settings.bgwriter_lru_multiplier.clamp(0.0, 10.0).to_bits(),
+            if settings.bgwriter_lru_multiplier.is_finite() {
+                settings.bgwriter_lru_multiplier.clamp(0.0, 10.0)
+            } else {
+                0.0
+            }
+            .to_bits(),
             Ordering::Release,
         );
         self.max_wal_size_mb.store(settings.max_wal_size_mb, Ordering::Release);
@@ -148,11 +168,11 @@ impl AtomicCheckpointerConfig {
         if max_pages == 0 || !recent_allocs.is_finite() || recent_allocs <= 0.0 {
             return 0;
         }
-        let mult =
-            f64::from_bits(self.bgwriter_lru_multiplier_bits.load(Ordering::Acquire)).clamp(0.0, 10.0);
-        if mult <= 0.0 {
+        let mult = f64::from_bits(self.bgwriter_lru_multiplier_bits.load(Ordering::Acquire));
+        if !mult.is_finite() || mult <= 0.0 {
             return 0;
         }
+        let mult = mult.clamp(0.0, 10.0);
         let target = (recent_allocs * mult).ceil();
         if !target.is_finite() || target >= max_pages as f64 {
             max_pages

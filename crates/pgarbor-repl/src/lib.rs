@@ -544,7 +544,7 @@ fn parse_primary_url_inner(raw: &str, default_port: Option<u16>) -> Result<Strin
     } else {
         trimmed
     };
-    let authority = without_scheme.split(['/', '?']).next().unwrap_or("");
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or("");
     if host_port.is_empty() {
         return Err(bad(format!("missing host:port in primary URL \"{trimmed}\"")));
@@ -565,7 +565,8 @@ fn parse_primary_url_inner(raw: &str, default_port: Option<u16>) -> Result<Strin
     if host.is_empty() || host == "[]" {
         return Err(bad(format!("missing host in primary URL \"{trimmed}\"")));
     }
-    let port: u16 = match (port_str.filter(|p| !p.is_empty()), default_port) {
+    let port: u16 = match (port_str, default_port) {
+        (Some(""), _) => return Err(bad(format!("invalid empty port in primary URL \"{trimmed}\""))),
         (Some(p), _) => p.parse().map_err(|_| bad(format!("invalid port \"{p}\" in primary URL \"{trimmed}\"")))?,
         (None, Some(d)) => d,
         (None, None) => return Err(bad(format!("missing port in primary URL \"{trimmed}\""))),

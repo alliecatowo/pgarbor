@@ -470,7 +470,13 @@ fn copy_published_tables(
     };
     let worker_limits =
         crate::sub_apply::SubscriptionWorkerLimits::from_guc_lookup(|name| cx.se.guc.get(name));
-    let _sync_workers = worker_limits.effective_sync_workers(table_rows.len());
+    let sync_workers = worker_limits.effective_sync_workers(table_rows.len());
+    if !table_rows.is_empty() && sync_workers == 0 {
+        return Err(PgError::new(
+            SqlState(*b"53400"),
+            "cannot synchronize subscription tables when max_sync_workers_per_subscription or max_logical_replication_workers is 0",
+        ));
+    }
     let mut seen_tables = HashSet::new();
     for trow in table_rows {
         let Some(schema) = trow.first().and_then(|v| v.as_deref()) else { continue };
