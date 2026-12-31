@@ -514,7 +514,7 @@ pub(crate) fn find_equal_once(
     counts: CountFn<'_>,
 ) -> Result<Look> {
     let found = look_that(ex, idx, own, row, counts)?;
-    if let Look::Clear = found {
+    if matches!(found, Look::Clear) {
         // Before the lock goes: the next check must see these keys.
         if let Some(rowid) = own {
             publish(ex, idx, rowid, adds)?;

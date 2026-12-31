@@ -67,6 +67,7 @@ mod function_call;
 pub mod frontend;
 pub mod limits;
 pub mod listener;
+pub mod locale_config;
 pub mod logical_repl;
 pub mod metrics;
 pub mod notify_out;

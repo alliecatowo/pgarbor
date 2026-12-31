@@ -271,7 +271,7 @@ pub fn f32_to_f16(v: f32) -> Result<u16> {
         0
     };
     // Normalize -0.0 to +0.0
-    Ok(if (result & 0x7FFF) == 0 { 0 } else { result })
+    Ok(if result.trailing_zeros() >= 15 { 0 } else { result })
 }
 
 /// Convert `f32` to `u16` half-precision checking for NaN/Inf.
@@ -284,7 +284,7 @@ fn f32_to_f16_bits_checked(bits: u16) -> Result<u16> {
         }
         return Err(syntax_err("infinite value not allowed in halfvec"));
     }
-    Ok(if (bits & 0x7FFF) == 0 { 0 } else { bits })
+    Ok(if bits.trailing_zeros() >= 15 { 0 } else { bits })
 }
 
 /// Parse a bracketed list of floats `[1,2,3]` shared by `vector` and `halfvec`.

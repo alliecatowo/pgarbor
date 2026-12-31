@@ -39,6 +39,10 @@ pub(super) fn resolve_serve_opts(
     let mut external_pid_file: Option<String> = None;
     let mut cluster_name: Option<String> = None;
     let branch_port_range = super::branch_port_range(settings)?;
+    let _locale = pgarbor_wire::locale_config::LocaleConfig::from_settings(
+        settings.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    )
+    .map_err(|e| CliError::refused(e.into_inner().message))?;
     for (name, value) in settings {
         match name.to_ascii_lowercase().as_str() {
             "max_connections" => {
@@ -545,6 +549,78 @@ mod tests {
             let err = configure_hba_and_tls(&opts, &[(name.into(), val.into())], &mut cfg)
                 .expect_err("must require ssl=on");
             assert!(err.message.contains("TLS settings require -c ssl=on"), "{name}: {}", err.message);
+        }
+    }
+
+    #[test]
+    fn validates_locale_gucs_and_lists_wave92_served_settings() {
+        let opts = ServeOpts {
+            host: "127.0.0.1".into(),
+            port: 0,
+            max_connections: 100,
+            max_prepared_transactions: 0,
+            socket_dir: None,
+            auth: AuthArg::Trust,
+            clientcert: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssl_ca: None,
+            allow_nonloopback: false,
+            read_only: false,
+            branch_routing: false,
+            auto_branch: false,
+            statement_timeout: None,
+            transcript: None,
+            no_registry: true,
+            replication_listen: None,
+            replication_sync: None,
+            replication_sync_timeout_ms: 5000,
+            masking_config: None,
+            settings: Vec::new(),
+        };
+        resolve_serve_opts(
+            &opts,
+            &[
+                ("lc_messages".into(), "".into()),
+                ("lc_monetary".into(), "en_US.UTF-8".into()),
+                ("lc_numeric".into(), "C.UTF-8".into()),
+                ("lc_time".into(), "POSIX".into()),
+            ],
+        )
+        .expect("valid locale GUCs");
+        let err = resolve_serve_opts(&opts, &[("lc_messages".into(), "en_US\0bad".into())])
+            .err()
+            .expect("must reject control char");
+        assert!(err.message.contains("lc_messages"), "{}", err.message);
+
+        for name in [
+            "synchronous_standby_names",
+            "synchronized_standby_slots",
+            "sync_replication_slots",
+            "archive_timeout",
+            "io_combine_limit",
+            "io_max_combine_limit",
+            "io_method",
+            "io_max_concurrency",
+            "io_workers",
+            "extension_control_path",
+            "synchronize_seqscans",
+            "ignore_system_indexes",
+            "backtrace_functions",
+            "debug_logical_replication_streaming",
+            "lc_messages",
+            "lc_monetary",
+            "lc_numeric",
+            "lc_time",
+        ] {
+            assert!(
+                super::super::SERVED_SERVER_SETTINGS.contains(&name),
+                "missing {name} in SERVED_SERVER_SETTINGS"
+            );
+            assert!(
+                pgarbor::guc_def::find_def(name).is_some(),
+                "missing {name} in guc_table"
+            );
         }
     }
 }

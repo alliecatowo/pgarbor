@@ -1,6 +1,6 @@
 //! State-transition rule tables for the `default` text-search parser.
 use super::*;
-use Do::*;
+use Do::{Commit, Emit, EmitClear, EmitCommit, Merge, Next, Pop, Push, Rerun, RerunClear};
 use When::{Alnum, Alpha, Any, Ascii, Blank, Digit, Eof, Mark, UrlChar, XDigit, C};
 
 const RULES_BASE: &[Rule] = &[

@@ -21,6 +21,7 @@ pub mod serverstats;
 pub mod shared_keys;
 pub mod stats_keys;
 pub mod stack;
+pub mod sync_standby_syntax;
 pub mod xid_horizon;
 
 pub use error::{PgError, Result, Severity, SqlState};

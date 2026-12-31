@@ -276,7 +276,7 @@ pub(super) fn validate_array(
             return Err(invalid_schema("JSON Schema \"maxItems\" must be a non-negative integer"));
         }
     }
-    if let Some(Jsonb::Bool(true)) = obj_get(pairs, "uniqueItems") {
+    if matches!(obj_get(pairs, "uniqueItems"), Some(Jsonb::Bool(true))) {
         for i in 0..items.len() {
             check_interrupts()?;
             for j in (i + 1)..items.len() {

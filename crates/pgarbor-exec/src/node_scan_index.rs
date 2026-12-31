@@ -268,7 +268,7 @@ impl IndexScanSource {
                 match &tail_posting {
                     Some(prefix) if index_key::posting(&entry.0, &entry.1) == Some(prefix.as_slice()) => {
                         checked = checked.wrapping_add(1);
-                        if checked & 1023 == 0 {
+                        if checked.trailing_zeros() >= 10 {
                             txn.check_interrupts()?;
                         }
                     }

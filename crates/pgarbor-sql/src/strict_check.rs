@@ -163,7 +163,7 @@ fn param_junk(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             let near: String = src.slice(start, usize::MAX).chars().take_while(|&c| is_ident_cont(c)).collect();
             return Err(diag::syntax(format!("trailing junk after parameter at or near \"{near}\""), src.char_pos(t.span.start)));
         }
-        if text[1..1 + digits].parse::<i32>().is_err() {
+        if text[1..=digits].parse::<i32>().is_err() {
             return Err(diag::syntax(format!("parameter number too large at or near \"{text}\""), src.char_pos(t.span.start)));
         }
     }

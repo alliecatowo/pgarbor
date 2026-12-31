@@ -270,7 +270,7 @@ fn scan(src: &str, out: &mut Vec<Tok>, standard_strings: bool) -> Result<()> {
         let two = src.get(i..i + 2).unwrap_or("");
         let single = |t: &str| t.to_string();
         let (text, len) = match c {
-            b';' | b',' | b'(' | b')' | b'[' | b']' => (single(&src[i..i + 1]), 1),
+            b';' | b',' | b'(' | b')' | b'[' | b']' => (single(&src[i..=i]), 1),
             b'.' if two == ".." => ("..".to_string(), 2),
             b'.' => (".".to_string(), 1),
             b':' if two == ":=" => (":=".to_string(), 2),

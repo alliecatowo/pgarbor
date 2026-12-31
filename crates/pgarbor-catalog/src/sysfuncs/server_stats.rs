@@ -355,7 +355,7 @@ pub(crate) fn database_value(db: &DbStats, name: &str) -> Option<Datum> {
 }
 
 fn reset_shared(ctx: &CatalogCallCtx, target: Option<&Datum>) -> Result<()> {
-    use Shared::*;
+    use Shared::{Archiver, Bgwriter, Checkpointer, Io, RecoveryPrefetch, Slru, Wal};
     let server = collected(ctx)?.server();
     let what: &[Shared] = match target {
         Some(Datum::Text(name)) => match name.as_ref() {

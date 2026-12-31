@@ -252,3 +252,59 @@ fn standby_sync_replication_slots_and_audit_tightenings() {
     bad.sync_replication_slots = true;
     assert!(StandbyNode::start(bad).is_err());
 }
+
+#[test]
+fn sync_ack_hub_unregister_and_first_timeout_count() {
+    let hub = SyncAckHub::new();
+    let id_a = [10u8; 16];
+    let id_b = [11u8; 16];
+    hub.register_standby_name(id_a, "a");
+    hub.register_standby_name(id_b, "b");
+    hub.record_ack(id_a, 1, 1, 10);
+    hub.record_ack(id_b, 1, 1, 42);
+
+    // FIRST 1 (a, b): `a` is top priority and still at 10 < 42, so timeout reports 0/1 (not 1/1).
+    let first1 = SyncStandbyNames::parse("FIRST 1 (a, b)").expect("first1");
+    let err = hub
+        .wait_for_sync_standby_ack(42, &first1, Duration::from_millis(40))
+        .expect_err("a has not acked 42");
+    assert_eq!(err.sqlstate, SqlState::QUERY_CANCELED);
+    assert!(err.message.contains("(acked 0/1)"), "expected acked 0/1, got: {}", err.message);
+
+    // Disconnecting `a` unregisters it from both maps and wakes the waiter so `b` promotes to sync.
+    let h = Arc::clone(&hub);
+    let waiter = std::thread::spawn(move || {
+        h.wait_for_sync_standby_ack(42, &first1, Duration::from_secs(2))
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    hub.unregister_standby(id_a);
+    let res = waiter.join().expect("join").expect("b satisfies FIRST 1 after a disconnects");
+    assert_eq!(res.commit_seq, 42);
+    assert_eq!(res.acked_standbys, 1);
+    assert_eq!(hub.standby_positions(), vec![(id_b, 42)]);
+}
+
+#[test]
+fn debug_logical_replication_streaming_parse_and_config_wiring() {
+    assert_eq!(DebugLogicalReplStreaming::default(), DebugLogicalReplStreaming::Buffered);
+    assert_eq!(DebugLogicalReplStreaming::parse("buffered").expect("buffered"), DebugLogicalReplStreaming::Buffered);
+    assert_eq!(DebugLogicalReplStreaming::parse(" IMMEDIATE ").expect("immediate"), DebugLogicalReplStreaming::Immediate);
+    assert!(DebugLogicalReplStreaming::Immediate.is_immediate());
+    assert!(!DebugLogicalReplStreaming::Buffered.is_immediate());
+    assert_eq!(
+        DebugLogicalReplStreaming::parse("bogus").unwrap_err().sqlstate,
+        SqlState::INVALID_PARAMETER_VALUE
+    );
+
+    let cfg = ReplicationServerConfig::from_guc_lookup(|k| match k {
+        "debug_logical_replication_streaming" => Some("immediate".into()),
+        _ => None,
+    })
+    .expect("valid cfg");
+    assert_eq!(cfg.debug_logical_replication_streaming, DebugLogicalReplStreaming::Immediate);
+    assert!(ReplicationServerConfig::from_guc_lookup(|k| match k {
+        "debug_logical_replication_streaming" => Some("invalid".into()),
+        _ => None,
+    })
+    .is_err());
+}

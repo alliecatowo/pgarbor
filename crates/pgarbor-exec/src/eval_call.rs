@@ -191,7 +191,7 @@ fn invoke_collated(
         }
         return rewrite.finish();
     }
-    if let FuncImpl::External = handle.imp {
+    if matches!(handle.imp, FuncImpl::External) {
         if proc.prosrc == "domain_in" && proc.nargs == 3 {
             return crate::eval_cast::eval_domain_in(ex, args);
         }

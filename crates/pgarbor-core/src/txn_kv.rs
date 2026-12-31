@@ -252,7 +252,7 @@ impl<'t> TxnKv<'t> {
             end,
             &mut |k, v| {
                 ticks = ticks.wrapping_add(1);
-                if ticks & 1023 == 0 {
+                if ticks.trailing_zeros() >= 10 {
                     self.txn.check_interrupts()?;
                 }
                 f(k, v)

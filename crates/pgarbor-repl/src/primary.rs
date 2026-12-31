@@ -134,6 +134,14 @@ impl SyncAckHub {
         self.cv.notify_all();
     }
 
+    /// Remove a disconnected standby from both flush tracking and name registration.
+    pub fn unregister_standby(&self, standby_id: [u8; 16]) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let r1 = st.standby_flushed.remove(&standby_id).is_some();
+        let r2 = st.standby_names.remove(&standby_id).is_some();
+        if r1 || r2 { self.cv.notify_all(); }
+    }
+
     /// Wait until `sync_names` (PG 18.7 `synchronous_standby_names`) is satisfied for `commit_seq`.
     /// Never acquires the primary's writer mutex.
     pub fn wait_for_sync_standby_ack(
@@ -154,10 +162,7 @@ impl SyncAckHub {
                 .iter()
                 .map(|(id, &seq)| (guard.standby_names.get(id).map_or("", String::as_str), seq))
                 .collect();
-            let acked = standbys
-                .iter()
-                .filter(|&&(name, seq)| seq >= commit_seq && sync_names.matches(name))
-                .count();
+            let acked = sync_names.acked_standbys_for_commit(commit_seq, &standbys);
             if sync_names.is_commit_satisfied(commit_seq, &standbys) {
                 return Ok(SyncAckResult { commit_seq, acked_standbys: acked, waited: start.elapsed() });
             }
@@ -753,5 +758,6 @@ fn serve_standby_stream(
     if let Some(rh) = reader_handle {
         let _ = rh.join();
     }
+    hub.unregister_standby(bound_standby_id);
     result
 }

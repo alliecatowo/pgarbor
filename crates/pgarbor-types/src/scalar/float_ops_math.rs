@@ -103,7 +103,7 @@ fn to_i32(x: f64) -> Result<i32> {
 /// PG `FLOAT8_FITS_IN_INT64` after `rint`.
 fn to_i64(x: f64) -> Result<i64> {
     let r = x.round_ties_even();
-    if !(-9223372036854775808.0..9223372036854775808.0).contains(&r) {
+    if !(-9_223_372_036_854_776_000.0..9_223_372_036_854_776_000.0).contains(&r) {
         return Err(err(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "bigint out of range"));
     }
     Ok(r as i64)

@@ -460,7 +460,7 @@ fn has_zero_octet_escape(literal: &str) -> bool {
             value = value * radix + digit;
         }
         // PostgreSQL casts octal and hex values to a byte before validation.
-        if value & 0xff == 0 {
+        if value.trailing_zeros() >= 8 {
             sanitized.get_or_insert_with(|| bytes[..end].to_vec())[last] = b'1';
         }
     }

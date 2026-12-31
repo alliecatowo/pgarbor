@@ -343,7 +343,7 @@ fn tokenize_batch(sql: &str, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let patch = |places: &[usize]| {
         let mut text = sql.to_owned();
         for &at in places {
-            text.replace_range(at..at + 1, "^");
+            text.replace_range(at..=at, "^");
         }
         text
     };
