@@ -298,7 +298,7 @@ fn run_walsender_loop(
                             Err(err) => send_cmd_error(&mut shared_io.borrow_mut(), &err)?,
                         }
                     }
-                    ReplCommand::DropSlot { name, wait: _ } => {
+                    ReplCommand::DropSlot { name, .. } => {
                         match shared.db.engine().logical_slots().drop_slot(&name, Some(session_id)) {
                             Ok(_) => {
                                 let mut io = shared_io.borrow_mut();

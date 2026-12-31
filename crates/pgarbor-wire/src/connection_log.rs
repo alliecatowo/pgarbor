@@ -80,7 +80,7 @@ pub(super) fn server_log_hostname(shared: &Shared) -> bool {
 fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
     match ip {
         std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
-        other => other,
+        other @ std::net::IpAddr::V4(_) => other,
     }
 }
 

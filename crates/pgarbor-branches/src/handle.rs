@@ -146,7 +146,7 @@ impl HandleFile {
             Some(id) if id.to_hyphenated() == json.branch_id => id,
             _ => return Err(error::handle_invalid(path, "invalid branch_id")),
         };
-        let HandleJson { format, db_uuid: _, branch_id: _, branch_name_hint, db_path_hint, created_unix_ms, crc32c: stored_crc } =
+        let HandleJson { format, branch_name_hint, db_path_hint, created_unix_ms, crc32c: stored_crc, .. } =
             json;
         // Recompute the checksum over the compact body exactly as `to_bytes` produced it.
         let body = HandleBody {

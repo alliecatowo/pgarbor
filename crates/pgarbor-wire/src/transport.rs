@@ -162,7 +162,10 @@ impl Stream {
         match self {
             Stream::Tcp(s) | Stream::Tls { socket: s, .. } => s.local_addr().ok(),
             Stream::TlsClient(s) => s.local_addr().ok(),
-            _ => None,
+            #[cfg(test)]
+            Stream::Memory { .. } => None,
+            #[cfg(unix)]
+            Stream::Unix(_) => None,
         }
     }
     pub fn peer_info(&self) -> PeerInfo {

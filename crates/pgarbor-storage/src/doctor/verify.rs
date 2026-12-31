@@ -351,7 +351,7 @@ fn verify_full(snap: &Snapshot, resolver: &dyn RootResolver, report: &mut Doctor
         }
     };
     // collect_roots lists the directory first; it was verified above.
-    let skip = if dir.is_none() { 0 } else { 1 };
+    let skip = usize::from(!dir.is_none());
     for r in roots.iter().skip(skip) {
         let stats = tree_checked(snap, r.root, &r.label, &mut seen, &mut seen_meta, &mut report.issues)?;
         checked += stats.pages;
