@@ -23,7 +23,7 @@ assert.equal(summarize(await read(), "console").state, "Unknown");
 db.exec("INSERT INTO service_check VALUES(0,1,1,1)");
 await sampleServices(gateway, async (url, options) => {
   assert.equal(options.headers, undefined);
-  assert.equal(options.redirect, "error");
+  assert.equal(options.redirect, "manual");
   return url.endsWith("/console")
     ? new Response("<title>Console · PGArbor</title>")
     : Response.json({ github: false });
@@ -66,3 +66,16 @@ assert.throws(() =>
 console.log(
   "Status sampling, gateway boundary, pruning, stale and failed checks passed",
 );
+db.exec("DELETE FROM service_check");
+await sampleServices(
+  gateway,
+  async () =>
+    new Response("<title>Console · PGArbor</title>", {
+      status: 302,
+      headers: { location: "https://example.invalid/console" },
+    }),
+);
+const redirected = await read();
+assert.equal(redirected.samples[0].console, 0);
+assert.equal(redirected.samples[0].gateway, 0);
+assert.equal(redirected.samples[0].compute, 1);
