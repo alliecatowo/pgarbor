@@ -313,3 +313,44 @@
     font-size: 38px;
   }
 }
+
+.product .choice-panel h2 {
+  color: #f0fff2;
+  font-size: 23px;
+  line-height: 1.25;
+  letter-spacing: -0.03em;
+  margin: 0 0 18px;
+}
+.choice-panel [role="group"] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin-bottom: 22px;
+}
+.choice-panel button {
+  border: 1px solid #ffffff59;
+  border-radius: 22px;
+  padding: 9px 13px;
+  font-size: 14px;
+  cursor: pointer;
+}
+.choice-panel button:hover {
+  border-color: #bdfcd1;
+}
+.choice-panel button[aria-pressed="true"] {
+  background: #bdfcd1;
+  color: #0e3227;
+}
+.choice-panel code {
+  font: 14px/1.65 var(--font-geist-mono);
+  overflow-wrap: anywhere;
+}
+.choice-panel a {
+  display: flex;
+  width: fit-content;
+  margin-top: 12px;
+  overflow-wrap: anywhere;
+}
+.choice-panel a:hover {
+  text-decoration: underline;
+}
