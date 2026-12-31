@@ -215,7 +215,8 @@ fn scalar(
         let products: f64 = sorted.iter().enumerate().map(|(i, (_, at))| i as f64 * *at as f64).sum();
         let sum = (n - 1.0) * n / 2.0;
         let squares = (n - 1.0) * n * (2.0 * n - 1.0) / 6.0;
-        let r = (n * products - sum * sum) / (n * squares - sum * sum);
+        let sum_sq = sum * sum;
+        let r = (n * products - sum_sq) / (n * squares - sum_sq);
         out.slots.push(StatSlot {
             kind: KIND_CORRELATION,
             op: lt,
@@ -249,7 +250,8 @@ fn significant_values(counts: &[usize], distinct: f64, sample: &Sample) -> usize
         }
         // Two standard deviations (hypergeometric) above what an unlisted value would show.
         let expected = total * last / n;
-        let variance = n * expected * (total - expected) * (total - n) / (total * total * (total - 1.0));
+        let pop_sq = total * total;
+        let variance = (n * expected * (total - expected) * (total - n)) / (pop_sq * (total - 1.0));
         if last > selectivity * n + 2.0 * variance.sqrt() + 0.5 {
             break;
         }

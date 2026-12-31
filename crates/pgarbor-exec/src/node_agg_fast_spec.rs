@@ -218,7 +218,8 @@ impl FastAggSpec {
                     let mut next_sxx = *sxx;
                     if *n > 0 {
                         let tmp = v * next_n - next_sx;
-                        next_sxx += tmp * tmp / (next_n * prev_n);
+                        let tmp_sq = tmp * tmp;
+                        next_sxx += tmp_sq / (next_n * prev_n);
                         if next_sx.is_infinite() || next_sxx.is_infinite() {
                             if !sx.is_infinite() && !v.is_infinite() {
                                 return Err(PgError::new(
@@ -386,7 +387,8 @@ impl FastAggSpec {
                     let mut next_sxx = *sxx;
                     if *n > 0 {
                         let tmp = v * next_n - next_sx;
-                        next_sxx += tmp * tmp / (next_n * prev_n);
+                        let tmp_sq = tmp * tmp;
+                        next_sxx += tmp_sq / (next_n * prev_n);
                         if next_sx.is_infinite() || next_sxx.is_infinite() {
                             if !sx.is_infinite() && !v.is_infinite() {
                                 return Err(PgError::new(

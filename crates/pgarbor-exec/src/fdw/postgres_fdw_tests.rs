@@ -1,6 +1,7 @@
 use super::*;
-use pgarbor_sql::ir::{BoolExpr, ColumnRef, NullTest, OpExpr, OpRef};
+use pgarbor_sql::ir::{BoolExpr, BoolOp, BoundExpr, ColumnRef, ExprKind, NullTest, OpExpr, OpRef};
 use pgarbor_types::catalog_data::Volatility;
+use pgarbor_types::oids;
 
 fn sample_info() -> RemoteTableInfo {
     RemoteTableInfo {

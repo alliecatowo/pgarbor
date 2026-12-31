@@ -82,7 +82,7 @@ impl ExecTxn for TxnKv<'_> {
     read_methods!();
 
     fn set_named_before_restart(&mut self, named: Option<(String, u32)>) {
-        self.txn_mut().set_named_before_restart(named)
+        self.txn_mut().set_named_before_restart(named);
     }
 
     fn take_named_before_restart(&mut self) -> Option<(String, u32)> {
@@ -277,11 +277,11 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().begin_latest_read()
     }
     fn end_latest_read(&mut self, prior: TxnSnapshot) {
-        self.txn_mut().end_latest_read(prior)
+        self.txn_mut().end_latest_read(prior);
     }
 
     fn announce(&mut self, key: &[u8], item: u64, value: Vec<u8>) {
-        self.txn_mut().announce(key, item, value)
+        self.txn_mut().announce(key, item, value);
     }
 
     fn release_key(&mut self, key: &[u8]) -> Result<()> {
@@ -289,7 +289,7 @@ impl ExecTxn for TxnKv<'_> {
     }
 
     fn move_row_away(&mut self, relid: RelId, rowid: u64) {
-        self.txn_mut().move_row_away(relid, rowid)
+        self.txn_mut().move_row_away(relid, rowid);
     }
 
     fn wait_for_key(&mut self, key: &[u8], policy: WaitPolicy) -> Result<bool> {
@@ -309,7 +309,7 @@ impl ExecTxn for TxnKv<'_> {
     }
 
     fn speculative_row(&mut self, key: &[u8], rowid: u64, row: Vec<u8>) {
-        self.txn_mut().speculative_row(key, rowid, row)
+        self.txn_mut().speculative_row(key, rowid, row);
     }
 
     fn wait_for_speculative(&mut self, key: &[u8]) -> Result<bool> {
@@ -354,7 +354,7 @@ impl ExecTxn for TxnKv<'_> {
     }
 
     fn note_schema_lock(&mut self, relid: RelId, mode: LockMode) {
-        self.txn_mut().note_schema_lock(relid, mode)
+        self.txn_mut().note_schema_lock(relid, mode);
     }
 
     fn lock_relation_session(&mut self, relid: RelId, mode: LockMode) -> Result<()> {

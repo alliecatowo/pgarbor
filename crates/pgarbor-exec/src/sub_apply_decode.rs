@@ -124,8 +124,9 @@ pub(super) fn resolve_local_table(cx: &ExecContext, remote: &IncomingRelation) -
                 format!("logical replication target relation \"{ns_name}.{}\" does not exist", remote.name),
             )
         })?;
+        let ns_oid = ns.oid;
         snap.user_relations()
-            .find(|r| r.namespace == ns.oid && r.name == remote.name)
+            .find(|r| r.namespace == ns_oid && r.name == remote.name)
             .map(|r| r.oid)
             .ok_or_else(|| {
                 PgError::new(
