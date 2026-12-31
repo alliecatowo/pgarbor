@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Probe the public service or drill encrypted recovery using a disposable project"
+set -euo pipefail
+case "${1:-check}" in
+  check) exec node console/scripts/public-health.mjs ;;
+  recovery) exec node console/scripts/public-recovery-drill.mjs https://pgarbor.vercel.app ;;
+  *) echo "Use mise run public-health [check|recovery]" >&2; exit 2 ;;
+esac

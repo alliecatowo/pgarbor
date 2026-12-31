@@ -79,3 +79,37 @@ const redirected = await read();
 assert.equal(redirected.samples[0].console, 0);
 assert.equal(redirected.samples[0].gateway, 0);
 assert.equal(redirected.samples[0].compute, 1);
+
+const { inspect } = await import("./public-health.mjs");
+const probe = async (data, clock = data.now) => {
+  const checks = await inspect(async (url, options) => {
+    assert.equal(options.redirect, "manual");
+    if (url.endsWith("/console"))
+      return new Response("<title>Console · PGArbor</title>");
+    if (url.endsWith("/providers")) return Response.json({ github: false });
+    if (url.endsWith("/free/status")) return Response.json(data);
+    return new Response("Reading the checks");
+  }, clock);
+  return checks.map((r) => r.reason).filter(Boolean);
+};
+assert.deepEqual(await probe(healthy), []);
+assert.deepEqual(await probe(healthy, healthy.now + 3600), [
+  "report clock differs by over two minutes",
+]);
+assert.match(
+  (await probe({ ...healthy, now: healthy.now + 920 }))[0],
+  /compute unknown/,
+);
+assert.match((await probe(redirected))[0], /gateway failed/);
+assert.deepEqual(await probe({ ...healthy, samples: [] }), ["missing sample"]);
+assert.equal(
+  (
+    await inspect(async () => {
+      throw Error("private");
+    })
+  ).filter((r) => r.reason === "request failed").length,
+  4,
+);
+console.log(
+  "External checks reject frozen clocks, stale or failed checks and unavailable endpoints",
+);
