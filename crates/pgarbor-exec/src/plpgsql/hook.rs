@@ -24,19 +24,19 @@ use crate::spi;
 use crate::triggers::TransitionTables;
 
 thread_local! {
-    static PARSE_CACHE: RefCell<HashMap<String, Rc<Vec<RawStatement>>>> = RefCell::new(HashMap::new());
+    static PARSE_CACHE: RefCell<HashMap<String, Rc<[RawStatement]>>> = RefCell::new(HashMap::new());
 }
 
 /// Parse SQL text with a small per-thread cache (parsing is pure under standard strings; with
 /// `standard_conforming_strings` off the text is lexed, and warns, each time).
-pub fn parse_cached(cx: &ExecContext, text: &str) -> Result<Rc<Vec<RawStatement>>> {
+pub fn parse_cached(cx: &ExecContext, text: &str) -> Result<Rc<[RawStatement]>> {
     if !spi::lexing(cx).standard_conforming_strings {
-        return Ok(Rc::new(spi::parse_in_session(cx, text)?));
+        return Ok(Rc::from(spi::parse_in_session(cx, text)?));
     }
     if let Some(p) = PARSE_CACHE.with(|c| c.borrow().get(text).cloned()) {
         return Ok(p);
     }
-    let parsed = Rc::new(spi::parse(text)?);
+    let parsed: Rc<[RawStatement]> = Rc::from(spi::parse(text)?);
     PARSE_CACHE.with(|c| {
         let mut m = c.borrow_mut();
         if m.len() > 4096 {
@@ -117,7 +117,7 @@ fn merge_views(mut deps: PlanDeps, views: &[Oid]) -> PlanDeps {
     deps
 }
 
-type ParsedLegacyMap = HashMap<(u64, usize, String), Rc<Vec<RawStatement>>>;
+type ParsedLegacyMap = HashMap<(u64, usize, String), Rc<[RawStatement]>>;
 type BoundEntry = (Rc<BindOutput>, Rc<VarHook>, Option<Rc<KeptStatement>>);
 
 /// The bound statements of one function by their place in its body and text.

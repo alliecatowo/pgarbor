@@ -215,7 +215,7 @@ fn fetch(cx: &mut ExecContext, links: &mut Links, args: &[Datum]) -> Result<Call
         Outcome::Command(_) => {
             Err(PgError::new(SqlState(*b"34000"), format!("cursor \"{cursor}\" does not exist")))
         }
-        rows => Ok(CallOutput::Set(typed_rows(cx, rows, &link.conn.styles)?)),
+        rows @ Outcome::Rows { .. } => Ok(CallOutput::Set(typed_rows(cx, rows, &link.conn.styles)?)),
     }
 }
 

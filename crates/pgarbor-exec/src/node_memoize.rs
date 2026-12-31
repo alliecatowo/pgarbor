@@ -30,9 +30,20 @@ const ENTRY_BYTES: usize = 24 + 24;
 /// `sizeof(MemoizeTuple)`.
 const TUPLE_BYTES: usize = 16;
 
+enum EntryRows {
+    Filling(Vec<Row>),
+    Ready(Rc<[Row]>),
+}
+
+impl Default for EntryRows {
+    fn default() -> Self {
+        Self::Filling(Vec::new())
+    }
+}
+
 #[derive(Default)]
 struct Entry {
-    rows: Rc<Vec<Row>>,
+    rows: EntryRows,
     /// The input had no more rows for the key.
     complete: bool,
     bytes: usize,
@@ -44,7 +55,7 @@ struct Entry {
 enum Pass {
     /// Nothing was asked for yet.
     New,
-    Cached { rows: Rc<Vec<Row>>, next: usize },
+    Cached { rows: Rc<[Row]>, next: usize },
     /// From the input, and into the entry of this key.
     Filling(Vec<u8>),
     /// From the input alone.
@@ -114,15 +125,17 @@ impl MemoizeOp {
             self.by_use.remove(&entry.used);
             entry.used = now;
             self.by_use.insert(now, key.clone());
-            if entry.complete {
+            if entry.complete
+                && let EntryRows::Ready(rows) = &entry.rows
+            {
                 self.report.hits += 1;
-                self.pass = Pass::Cached { rows: Rc::clone(&entry.rows), next: 0 };
+                self.pass = Pass::Cached { rows: Rc::clone(rows), next: 0 };
                 return Ok(());
             }
             // The last pass did not read all its rows.
             self.bytes = self.bytes.saturating_sub(entry.bytes.saturating_sub(size));
             entry.bytes = size;
-            entry.rows = Rc::default();
+            entry.rows = EntryRows::default();
         } else {
             self.entries.insert(key.clone(), Entry { bytes: size, used: now, ..Entry::default() });
             self.by_use.insert(now, key.clone());
@@ -144,7 +157,9 @@ impl MemoizeOp {
     fn keep(&mut self, ex: &Executor, key: &[u8], row: &Row) -> bool {
         let size = TUPLE_BYTES + minimal_tuple(ex.cx, &self.row_types, row).unwrap_or_default();
         if let Some(entry) = self.entries.get_mut(key) {
-            Rc::make_mut(&mut entry.rows).push(row.clone());
+            if let EntryRows::Filling(rows) = &mut entry.rows {
+                rows.push(row.clone());
+            }
             entry.bytes += size;
             self.bytes += size;
         }
@@ -177,6 +192,9 @@ impl RowSource for MemoizeOp {
                 }
                 None => {
                     if let Some(entry) = self.entries.get_mut(&key) {
+                        if let EntryRows::Filling(rows) = std::mem::take(&mut entry.rows) {
+                            entry.rows = EntryRows::Ready(Rc::from(rows));
+                        }
                         entry.complete = true;
                     }
                     Ok(None)

@@ -106,7 +106,7 @@ struct NestLoop {
     /// The outer row being joined (`None` between outer rows).
     outer_row: Option<Row>,
     /// Parameters the inner side currently sees as `OuterRef{0, i}`.
-    params: Rc<Vec<Datum>>,
+    params: Rc<[Datum]>,
     /// The epoch of that frame.
     epoch: u64,
     /// The current outer row has matched at least one inner row.
@@ -136,7 +136,7 @@ impl NestLoop {
             inner_params,
             inner_width,
             outer_row: None,
-            params: Rc::new(Vec::new()),
+            params: Rc::from([]),
             epoch: 0,
             matched: false,
             done: false,
@@ -160,12 +160,12 @@ impl NestLoop {
         } else {
             eval_exprs(ex, &self.inner_params, &o)?
         };
-        let params = Rc::new(params);
+        let params: Rc<[Datum]> = Rc::from(params);
         let inner = &mut self.inner;
         let frame = Rc::clone(&params);
         // Without parameters the inner side is the same for every outer row, and can keep what it has buffered.
         self.epoch = if self.inner_params.is_empty() { ex.epoch() } else { ex.new_epoch() };
-        ex.with_frame(Rc::clone(&params), self.epoch, |ex| inner.rescan(ex, frame.as_slice()))?;
+        ex.with_frame(Rc::clone(&params), self.epoch, |ex| inner.rescan(ex, frame.as_ref()))?;
         self.params = params;
         self.outer_row = Some(o);
         self.matched = false;

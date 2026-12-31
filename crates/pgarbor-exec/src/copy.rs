@@ -472,7 +472,7 @@ impl Reader {
                     // first, so the error carries no line data).
                     let text = fmt.codec.decode(raw)?;
                     let newline = if self.eol == Some(Eol::Cr) { b'\r' } else { b'\n' };
-                    self.line += raw.iter().filter(|b| **b == newline).count() as u64;
+                    self.line += raw.iter().fold(0u64, |n, &b| n + u64::from(b == newline));
                     let converted = server_bytes(fmt.codec.server, &text);
                     if *converted != *raw {
                         // Escapes in the fields stand for bytes of the database's encoding.

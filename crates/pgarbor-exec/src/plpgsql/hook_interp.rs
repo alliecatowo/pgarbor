@@ -223,7 +223,7 @@ impl Interp {
     }
 
     /// The parse of one statement of the body.
-    fn parsed(&self, cx: &ExecContext, text: &str, site: usize) -> Result<Rc<Vec<RawStatement>>> {
+    fn parsed(&self, cx: &ExecContext, text: &str, site: usize) -> Result<Rc<[RawStatement]>> {
         if spi::lexing(cx).standard_conforming_strings {
             return parse_cached(cx, text);
         }
@@ -547,7 +547,7 @@ impl Interp {
             err.with_context_line(format!("SQL statement \"{}\"", qt))
         };
         let raws = parse_cached(cx, text).map_err(&decorate)?;
-        let [raw] = raws.as_slice() else {
+        let [raw] = raws.as_ref() else {
             return Err(decorate(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement")));
         };
         let (ptypes, _) = self.param_values();

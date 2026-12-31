@@ -343,7 +343,7 @@ mod unix {
                         check_frame_id(frame_id, reply_id).inspect_err(|_| self.poisoned = true)?;
                         return Err(reply_to_pg_error(&sqlstate, message, detail, hint));
                     }
-                    other => {
+                    other @ HostReply::Loaded { .. } => {
                         self.poisoned = true;
                         return Err(unexpected_reply("Value/Error/SpiExecute/Notice", &other));
                     }

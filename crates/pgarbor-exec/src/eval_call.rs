@@ -466,7 +466,7 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
     }
     let out = invoke_collated(ex, &handle, f.strict, &args, &arg_types, result_type, f.input_collation)?;
     if matches!(handle.proc.name, "json_populate_record" | "jsonb_populate_record") {
-        let site = f as *const FuncCallExpr as usize;
+        let site = std::ptr::from_ref::<FuncCallExpr>(f) as usize;
         let cached = ex.rt.populate_layouts.get(&site).cloned();
         if let Some(layout) = cached {
             if let Datum::Record(r) = out {

@@ -406,7 +406,7 @@ impl Interp {
                     pgarbor_types::context::CompositeMismatch::Warn => {
                         cx.se.env.record_shapes().warn(err.with_severity(pgarbor_common::Severity::Warning));
                     }
-                    _ => return Err(err),
+                    pgarbor_types::context::CompositeMismatch::Error => return Err(err),
                 }
             }
         let layout = RowLayout::of_value(cx, &value);

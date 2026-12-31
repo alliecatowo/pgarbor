@@ -189,7 +189,7 @@ impl BindCtesOp {
         for bind in &self.binds {
             let values = bind.params.iter().map(|p| eval(ex, p, &[])).collect::<Result<Vec<Datum>>>()?;
             let idx = cte_index(ex, bind.cte_id)?;
-            ex.rt.ctes[idx].params = Some(Rc::new(values));
+            ex.rt.ctes[idx].params = Some(Rc::from(values));
         }
         for id in &self.subplans {
             let plan = ex.rt.subplans.get_mut(*id as usize);

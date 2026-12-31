@@ -146,11 +146,11 @@ where
         Some(op) => op,
         None => return Err(PgError::internal("sub-plan operator is unavailable (re-entrant probe?)")),
     };
-    let frame = Rc::new(args);
+    let frame: Rc<[Datum]> = Rc::from(args);
     // The rows of the sub-plan are not the row around it: what was read for that one stays outside.
     let reads = ex.rt.row_reads.take();
     let r = ex.with_outer(Rc::clone(&frame), |ex| {
-        op.rescan(ex, frame.as_slice())?;
+        op.rescan(ex, frame.as_ref())?;
         while let Some(row) = op.next(ex)? {
             if !visit(ex, row)? {
                 break;
@@ -399,7 +399,7 @@ fn quant_result(st: &QState, is_all: bool) -> Datum {
 }
 
 /// Rows of an uncorrelated ANY/ALL sub-plan, executed once and cached.
-fn cached_rows(ex: &mut Executor, idx: usize, args: Vec<Datum>) -> Result<Rc<Vec<Row>>> {
+fn cached_rows(ex: &mut Executor, idx: usize, args: Vec<Datum>) -> Result<Rc<[Row]>> {
     if let Some(SubPlanCache::Rows(rows)) = get_cache(ex, idx) {
         return Ok(Rc::clone(rows));
     }
@@ -408,7 +408,7 @@ fn cached_rows(ex: &mut Executor, idx: usize, args: Vec<Datum>) -> Result<Rc<Vec
         rows.push(r);
         Ok(true)
     })?;
-    let rc = Rc::new(rows);
+    let rc: Rc<[Row]> = Rc::from(rows);
     set_cache(ex, idx, SubPlanCache::Rows(Rc::clone(&rc)));
     Ok(rc)
 }

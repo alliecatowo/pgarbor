@@ -491,7 +491,7 @@ impl Join {
             (Some(params), _) => {
                 let outer = outer.as_deref().unwrap_or(left);
                 let params = params.iter().map(|p| eval(ex, p, outer)).collect::<Result<Row>>()?;
-                ex.with_outer(Rc::new(params), |ex| self.inner.run(ex, right, was_right))?
+                ex.with_outer(Rc::from(params), |ex| self.inner.run(ex, right, was_right))?
             }
             (None, _) => self.inner.run(ex, right, was_right)?,
         };
@@ -556,7 +556,7 @@ impl Join {
         match &self.params {
             Some(params) => {
                 let params = params.iter().map(|p| eval(ex, p, outer)).collect::<Result<Row>>()?;
-                ex.with_outer(Rc::new(params), |ex| self.inner.run(ex, row, was))
+                ex.with_outer(Rc::from(params), |ex| self.inner.run(ex, row, was))
             }
             None => self.inner.run(ex, row, was),
         }
@@ -594,7 +594,7 @@ impl Join {
             Ok(partner)
         };
         match &self.params {
-            Some(_) if !lookup.outer => ex.with_outer(Rc::new(params.clone()), search),
+            Some(_) if !lookup.outer => ex.with_outer(Rc::from(params.clone()), search),
             _ => search(ex),
         }
     }

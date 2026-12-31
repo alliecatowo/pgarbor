@@ -66,7 +66,7 @@ pub struct PartCache {
     choices: HashMap<Oid, Rc<PartInfo>>,
     /// (partitioned table, row relation) -> key item expressions over the row relation's full row
     /// (`None` for plain column keys, which are mapped by slot).
-    keys: HashMap<(Oid, Oid), Rc<Vec<KeyItem>>>,
+    keys: HashMap<(Oid, Oid), Rc<[KeyItem]>>,
 }
 
 impl PartCache {
@@ -178,7 +178,7 @@ fn part_info_unchecked(cx: &ExecContext, oid: Oid) -> Result<Rc<PartInfo>> {
 /// Key items of partitioned table `keyrel` computed over rows of `row_rel` (cached). A `Slot` is a
 /// position in `row_rel`'s layout. An `Expr` reads a row of `keyrel` itself: it is bound to that table,
 /// whose name and row type a whole-row reference takes (PG `FormPartitionKeyDatum`).
-fn key_items(cx: &ExecContext, keyrel: Oid, row_rel: Oid) -> Result<Rc<Vec<KeyItem>>> {
+fn key_items(cx: &ExecContext, keyrel: Oid, row_rel: Oid) -> Result<Rc<[KeyItem]>> {
     if let Some(hit) = cx.stmt.partitions.borrow().keys.get(&(keyrel, row_rel)) {
         return Ok(Rc::clone(hit));
     }
@@ -203,7 +203,7 @@ fn key_items(cx: &ExecContext, keyrel: Oid, row_rel: Oid) -> Result<Rc<Vec<KeyIt
             items.push(KeyItem::Expr(bound));
         }
     }
-    let items = Rc::new(items);
+    let items: Rc<[KeyItem]> = Rc::from(items);
     cx.stmt.partitions.borrow_mut().keys.insert((keyrel, row_rel), Rc::clone(&items));
     Ok(items)
 }

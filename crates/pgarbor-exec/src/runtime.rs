@@ -216,7 +216,7 @@ pub enum SubPlanCache {
     /// Scalar / Array / Row result.
     Value(Datum),
     /// Rows of an ANY/ALL sub-plan (first column(s)), for NULL-aware three-valued evaluation.
-    Rows(Rc<Vec<Row>>),
+    Rows(Rc<[Row]>),
     /// The encoded sub-plan rows of a hashed ANY sub-plan (PG `hashtable` and `hashnulls`).
     Hashed(Rc<HashedRows>),
 }
@@ -306,7 +306,7 @@ pub struct CteRt {
     /// [`Runtime::epoch`] as the operators of the body see it.
     pub epoch: u64,
     /// The outer columns the body reads, as its `OuterRef { levels_up: 0, .. }` (`BindCtes` sets them).
-    pub params: Option<Rc<Vec<Datum>>>,
+    pub params: Option<Rc<[Datum]>>,
     /// The operators of the body are to be started again before the next row is read.
     pub restart: bool,
     /// With statistics: the store PostgreSQL's scans of it share.
@@ -342,7 +342,7 @@ pub struct Runtime {
     /// Compression methods of values of the row being written.
     pub(crate) carried: Vec<crate::carried::Carried>,
     /// Parameter frames for `OuterRef` (module docs), innermost last.
-    pub outer: Vec<Rc<Vec<Datum>>>,
+    pub outer: Vec<Rc<[Datum]>>,
     /// The epoch of each frame of `outer`.
     pub(crate) outer_epochs: Vec<u64>,
     /// Tells the parameter frames apart: every `with_outer` has a new one, and the one before is back after it. Buffering
@@ -440,7 +440,7 @@ impl<'r, 'c, 'a> Executor<'r, 'c, 'a> {
     /// popped even when `f` fails.
     pub fn with_outer<T>(
         &mut self,
-        params: Rc<Vec<Datum>>,
+        params: Rc<[Datum]>,
         f: impl FnOnce(&mut Executor<'r, 'c, 'a>) -> Result<T>,
     ) -> Result<T> {
         let epoch = self.new_epoch();
@@ -450,7 +450,7 @@ impl<'r, 'c, 'a> Executor<'r, 'c, 'a> {
     /// [`Executor::with_outer`] for more work with a frame that had this epoch before: what was buffered then is still good.
     pub fn with_frame<T>(
         &mut self,
-        params: Rc<Vec<Datum>>,
+        params: Rc<[Datum]>,
         epoch: u64,
         f: impl FnOnce(&mut Executor<'r, 'c, 'a>) -> Result<T>,
     ) -> Result<T> {
