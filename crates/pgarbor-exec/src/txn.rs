@@ -48,6 +48,9 @@ pub use txn_kv::catalog_change_concerns;
 pub use txn_reader::kv_scan_vec;
 pub(crate) use txn_reader::Reader;
 
+/// The transaction as the executor sees it (module docs). Object-safe; `KvWrite` is a supertrait so
+/// `&mut dyn ExecTxn` can be passed wherever `&mut dyn KvWrite` is expected (catalog code).
+// CONTRACT
 pub trait ExecTxn: KvWrite {
     /// The transaction, if other threads can read through it: what parallel workers need. `None` runs a parallel
     /// plan in the leader alone.

@@ -3,6 +3,7 @@ use crate::binder::context::{BindContext, BindSession};
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use crate::ir::{BoundStatement, CteBody, QueryBody};
 use pgarbor_types::context::IoConfig;
+use pgarbor_types::TypeId;
 
 struct DummyNamer;
 impl ColumnNamer for DummyNamer {

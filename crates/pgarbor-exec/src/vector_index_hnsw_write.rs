@@ -355,7 +355,7 @@ pub(super) fn encode_hnsw_node_into(
     };
     buf.reserve(4 + elem.encoded_len() + 4 + layers.len() * 16);
     buf.extend_from_slice(&level.to_le_bytes());
-    elem.encode_into(buf);
+    elem.encode_into(buf)?;
     buf.extend_from_slice(&len_u32(layers.len(), "layer count")?.to_le_bytes());
     for layer in layers {
         buf.extend_from_slice(&len_u32(layer.len(), "edge count")?.to_le_bytes());

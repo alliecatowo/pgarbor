@@ -242,7 +242,8 @@ pub(crate) fn leaf_apply_ops_raw(
     // Pass 2: copy contiguous runs of untouched raw cells in single memcpys and emit only changed
     // inline cells into one exact allocation.
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&(new_count as u16).to_le_bytes());
+    let new_count_u16 = u16::try_from(new_count).ok()?;
+    out.extend_from_slice(&new_count_u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.resize(new_slots_end, 0);
 
@@ -256,19 +257,24 @@ pub(crate) fn leaf_apply_ops_raw(
             out.extend_from_slice(&payload[rs..run_end]);
         }
     };
-    let write_slot = |out: &mut Vec<u8>, slot_idx: &mut usize, off: usize| {
+    let write_slot = |out: &mut Vec<u8>, slot_idx: &mut usize, off: usize| -> Option<()> {
         let slot_at = LEAF_HEADER_LEN + *slot_idx * SLOT_LEN;
-        out[slot_at..slot_at + SLOT_LEN].copy_from_slice(&(off as u16).to_le_bytes());
+        let off_u16 = u16::try_from(off).ok()?;
+        out[slot_at..slot_at + SLOT_LEN].copy_from_slice(&off_u16.to_le_bytes());
         *slot_idx += 1;
+        Some(())
     };
-    let write_inline = |out: &mut Vec<u8>, slot_idx: &mut usize, k: &[u8], v: &[u8]| {
+    let write_inline = |out: &mut Vec<u8>, slot_idx: &mut usize, k: &[u8], v: &[u8]| -> Option<()> {
         let off = out.len();
-        write_slot(out, slot_idx, off);
-        out.extend_from_slice(&(k.len() as u16).to_le_bytes());
+        let klen_u16 = u16::try_from(k.len()).ok()?;
+        let vlen_u32 = u32::try_from(v.len()).ok()?;
+        write_slot(out, slot_idx, off)?;
+        out.extend_from_slice(&klen_u16.to_le_bytes());
         out.push(VTAG_INLINE);
-        out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        out.extend_from_slice(&vlen_u32.to_le_bytes());
         out.extend_from_slice(k);
         out.extend_from_slice(v);
+        Some(())
     };
     // Current logical write cursor in `out` (accounting for an un-flushed untouched run).
     let mut out_cursor = new_slots_end;
@@ -283,7 +289,7 @@ pub(crate) fn leaf_apply_ops_raw(
             let (op_k, op_v) = ops[op_idx];
             if let Some(val) = op_v {
                 flush_run(&mut out, &mut run_start, run_end);
-                write_inline(&mut out, &mut out_slot, op_k, val);
+                write_inline(&mut out, &mut out_slot, op_k, val)?;
                 out_cursor = out.len();
             }
             op_idx += 1;
@@ -294,7 +300,7 @@ pub(crate) fn leaf_apply_ops_raw(
             if let Some(val) = op_v {
                 let old_val = &payload[s.val_start as usize..s.val_start as usize + s.vlen as usize];
                 if old_val == val {
-                    write_slot(&mut out, &mut out_slot, out_cursor);
+                    write_slot(&mut out, &mut out_slot, out_cursor)?;
                     if run_start.is_none() {
                         run_start = Some(cell_start);
                     }
@@ -302,7 +308,7 @@ pub(crate) fn leaf_apply_ops_raw(
                     out_cursor += cell_end - cell_start;
                 } else {
                     flush_run(&mut out, &mut run_start, run_end);
-                    write_inline(&mut out, &mut out_slot, op_k, val);
+                    write_inline(&mut out, &mut out_slot, op_k, val)?;
                     out_cursor = out.len();
                 }
             } else {
@@ -310,7 +316,7 @@ pub(crate) fn leaf_apply_ops_raw(
                 out_cursor = out.len();
             }
         } else {
-            write_slot(&mut out, &mut out_slot, out_cursor);
+            write_slot(&mut out, &mut out_slot, out_cursor)?;
             if run_start.is_none() {
                 run_start = Some(cell_start);
             }
@@ -322,7 +328,7 @@ pub(crate) fn leaf_apply_ops_raw(
     while op_idx < ops.len() {
         let (op_k, op_v) = ops[op_idx];
         if let Some(val) = op_v {
-            write_inline(&mut out, &mut out_slot, op_k, val);
+            write_inline(&mut out, &mut out_slot, op_k, val)?;
         }
         op_idx += 1;
     }

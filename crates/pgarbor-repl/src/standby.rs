@@ -132,9 +132,15 @@ fn append_history_file(data_path: &Path, entries: &[HistoryEntry]) -> Result<()>
         file.write_all(&HISTORY_FILE_MAGIC).map_err(|e| PgError::io("standby history write", &e))?;
     }
     for e in entries {
-        let enc = encode_history_entry(e);
+        let enc = encode_history_entry(e)?;
+        let enc_len = u32::try_from(enc.len()).map_err(|_| {
+            PgError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                "encoded standby history entry exceeds u32::MAX",
+            )
+        })?;
         let csum = crc32c(&enc);
-        file.write_all(&(enc.len() as u32).to_le_bytes())
+        file.write_all(&enc_len.to_le_bytes())
             .map_err(|err| PgError::io("standby history write", &err))?;
         file.write_all(&enc).map_err(|err| PgError::io("standby history write", &err))?;
         file.write_all(&csum.to_le_bytes())

@@ -438,7 +438,12 @@ pub(super) fn hnsw_build_dense_f32<const M: u8>(
             l0_edges[my_base + j] = nb_id;
             l0_dists[my_base + j] = d;
         }
-        l0_len[idx_usize] = chosen_buf.len() as u8;
+        l0_len[idx_usize] = u8::try_from(chosen_buf.len()).map_err(|_| {
+            PgError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                "HNSW layer-0 neighbor count exceeds u8 limit",
+            )
+        })?;
         if m0 <= 126 {
             l0_sel_mask[idx_usize] = sel_mask;
             l0_tested_mask[idx_usize] = tested_mask;
@@ -511,7 +516,7 @@ pub(super) fn encode_hnsw_node_flat_into(
     };
     let n_layers = 1 + upper_layers.map_or(0, <[Vec<u32>]>::len);
     buf.extend_from_slice(&level.to_le_bytes());
-    elem.encode_into(buf);
+    elem.encode_into(buf)?;
     buf.extend_from_slice(&len_u32(n_layers, "layer count")?.to_le_bytes());
     buf.extend_from_slice(&len_u32(l0_nbs.len(), "layer-0 edge count")?.to_le_bytes());
     for &nb_idx in l0_nbs {

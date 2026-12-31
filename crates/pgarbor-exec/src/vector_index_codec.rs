@@ -49,25 +49,35 @@ pub enum Elem {
 }
 
 impl Elem {
-    pub(super) fn encode_bytes(&self) -> Vec<u8> {
+    pub(super) fn encode_bytes(&self) -> Result<Vec<u8>> {
         match self {
-            Elem::Dense(v) => encode_f32_bytes(v),
+            Elem::Dense(v) => Ok(encode_f32_bytes(v)),
             Elem::Sparse(sp) => encode_sparse_bytes(sp),
-            Elem::Bits { bit_len, bytes } => encode_bit_bytes(*bit_len, bytes),
+            Elem::Bits { bit_len, bytes } => Ok(encode_bit_bytes(*bit_len, bytes)),
         }
     }
 
-    pub(super) fn encode_into(&self, out: &mut Vec<u8>) {
+    pub(super) fn encode_into(&self, out: &mut Vec<u8>) -> Result<()> {
         match self {
             Elem::Dense(v) => {
+                let dim = u32::try_from(v.len()).map_err(|_| {
+                    PgError::new(
+                        SqlState::PROGRAM_LIMIT_EXCEEDED,
+                        "dense vector dimension exceeds u32 limit",
+                    )
+                })?;
                 out.reserve(4 + v.len() * 4);
-                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                out.extend_from_slice(&dim.to_le_bytes());
                 for &x in v {
                     out.extend_from_slice(&x.to_le_bytes());
                 }
+                Ok(())
             }
             Elem::Sparse(sp) => encode_sparse_into(sp, out),
-            Elem::Bits { bit_len, bytes } => encode_bit_into(*bit_len, bytes, out),
+            Elem::Bits { bit_len, bytes } => {
+                encode_bit_into(*bit_len, bytes, out);
+                Ok(())
+            }
         }
     }
 
@@ -91,23 +101,30 @@ impl Elem {
     }
 }
 
-pub(super) fn encode_sparse_bytes(sp: &Sparsevec) -> Vec<u8> {
+pub(super) fn encode_sparse_bytes(sp: &Sparsevec) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(12 + sp.indices.len() * 8);
-    encode_sparse_into(sp, &mut out);
-    out
+    encode_sparse_into(sp, &mut out)?;
+    Ok(out)
 }
 
-pub(super) fn encode_sparse_into(sp: &Sparsevec, out: &mut Vec<u8>) {
+pub(super) fn encode_sparse_into(sp: &Sparsevec, out: &mut Vec<u8>) -> Result<()> {
+    let nnz = u32::try_from(sp.indices.len()).map_err(|_| {
+        PgError::new(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            "sparse vector entry count exceeds u32 limit",
+        )
+    })?;
     out.reserve(12 + sp.indices.len() * 8);
     out.extend_from_slice(&SPARSE_ELEM_TAG.to_le_bytes());
     out.extend_from_slice(&sp.dim.to_le_bytes());
-    out.extend_from_slice(&(sp.indices.len() as u32).to_le_bytes());
+    out.extend_from_slice(&nnz.to_le_bytes());
     for &idx in &sp.indices {
         out.extend_from_slice(&idx.to_le_bytes());
     }
     for &v in &sp.values {
         out.extend_from_slice(&v.to_le_bytes());
     }
+    Ok(())
 }
 
 pub(super) fn decode_sparse_bytes(buf: &[u8]) -> Result<Sparsevec> {

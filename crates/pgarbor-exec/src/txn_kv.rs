@@ -1,9 +1,8 @@
 use std::ops::Range;
 
 use pgarbor_catalog::model::stats::RowsWritten;
-use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::rowver::PageRoom;
-use pgarbor_common::{KvRead, Oid, PgError, RelId, Result, RowHeader, TxnId};
+use pgarbor_common::{KvRead, Oid, RelId, Result, RowHeader, TxnId};
 use pgarbor_core::attempt::AttemptMark;
 use pgarbor_core::later::StorageChange;
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
@@ -12,71 +11,14 @@ use pgarbor_core::sequence::{store as seqstore, SequenceParams, SequenceState};
 use pgarbor_core::ssi::{IndexItem, IndexItems};
 use pgarbor_core::txn::{DatabaseSource, OuterSnapshot, TxnSnapshot};
 use pgarbor_core::versions::NewRows;
-use pgarbor_core::{FrozenView, IsolationLevel, LockOutcome, Replaced, TxnKv, WaitPolicy};
+use pgarbor_core::{FrozenView, IsolationLevel, Replaced, TxnKv, WaitPolicy};
 
+#[path = "txn_kv_locks.rs"]
+mod locks;
+
+pub use self::locks::catalog_change_concerns;
 use super::txn_reader::Inner;
 use super::{ExecTxn, FreeSlots, LatestRead};
-
-/// ROW EXCLUSIVE on a sequence being advanced (PG `init_sequence`), so ALTER SEQUENCE and DROP wait.
-/// After a wait the caller's sequence parameters may be stale: the statement starts again. Unlike DML
-/// this does not look at the catalog otherwise: `nextval` keeps working in an older snapshot.
-fn lock_sequence(kv: &mut TxnKv<'_>, relid: RelId) -> Result<()> {
-    kv.txn().check_not_failed()?;
-    let mode = LockMode::RowExclusive;
-    if kv.txn_mut().lock_relation(relid, mode, WaitPolicy::NoWait)? != pgarbor_core::AcquireResult::NotAvailable {
-        return Ok(());
-    }
-    kv.txn_mut().lock_relation(relid, mode, WaitPolicy::Block)?;
-    if kv.txn().isolation().uses_statement_snapshot() && !kv.txn().output_left() && !kv.txn().snapshot_matches_head(None)? {
-        return Err(crate::error::catalog_retry());
-    }
-    Ok(())
-}
-
-/// Whether catalog changes committed since the statement was bound matter to writing `relid`. Other sessions
-/// creating and dropping what the statement does not use must not start it again.
-pub fn catalog_change_concerns(kv: &TxnKv<'_>, relid: RelId) -> Result<bool> {
-    let (local, shared) = (pgarbor_catalog::ddl_lock_key(), pgarbor_catalog::shared_ddl_lock_key());
-    if kv.txn().catalog_matches_head(&[&local, &shared])? {
-        return Ok(false);
-    }
-    if !kv.txn().storage_matches_head(relid) {
-        return Ok(true);
-    }
-    // With catalog changes of its own the transaction holds the lock: nobody else commits any.
-    let basis = kv.txn().statement_basis().filter(|_| !kv.txn().holds_key(&local));
-    let Some(bound) = basis.as_ref().and_then(|b| b.0.downcast_ref::<CatalogSnapshot>()) else { return Ok(true) };
-    let head = pgarbor_catalog::persist::load_data(&crate::ddl_driver::LatestCatalog { txn: kv })?;
-    Ok(pgarbor_catalog::invalidation::writes_differ(bound.data(), &head, relid))
-}
-
-/// Move the statement snapshot to the latest commit. If the catalog the statement was bound against
-/// changed since, the statement starts again. False when the snapshot had to stay.
-fn renew_snapshot(kv: &mut TxnKv<'_>) -> Result<bool> {
-    if kv.txn().snapshot_matches_head(None)? {
-        return Ok(true);
-    }
-    let (local, shared) = (pgarbor_catalog::ddl_lock_key(), pgarbor_catalog::shared_ddl_lock_key());
-    if kv.txn().snapshot_matches_head(Some(&[&local, &shared]))? {
-        kv.txn_mut().renew_statement_snapshot()?;
-        return Ok(true);
-    }
-    // With the lock on this database's catalog the statement may have written rows, which a restart
-    // would not undo. Only the shared catalogs can have changed then.
-    if kv.txn().catalog_written_this_statement() || kv.txn().output_left() { Ok(false) } else { Err(crate::error::catalog_retry()) }
-}
-
-/// Lock a catalog version key for the rest of the transaction; a version committed after this
-/// statement's snapshot makes the statement start again, unless it has already written catalog rows. Parallel DDL shares the lock, everything else takes it alone.
-fn lock_catalog_version(kv: &mut TxnKv<'_>, key: &[u8], mode: LockMode) -> Result<()> {
-    let written = kv.txn().catalog_written_this_statement();
-    match kv.txn_mut().lock_key(key, mode, WaitPolicy::Block)? {
-        LockOutcome::Unchanged => Ok(()),
-        LockOutcome::Changed(_) if written => Ok(()),
-        LockOutcome::Changed(_) => Err(crate::error::catalog_retry()),
-        LockOutcome::NotAvailable => Err(PgError::internal("DDL lock reported NotAvailable under Block policy")),
-    }
-}
 
 impl ExecTxn for TxnKv<'_> {
     read_methods!();
@@ -321,20 +263,7 @@ impl ExecTxn for TxnKv<'_> {
     }
 
     fn lock_current(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
-        self.txn().check_not_failed()?;
-        let outcome = self.txn_mut().lock_key(key, mode, policy)?;
-        let latest = match outcome {
-            LockOutcome::NotAvailable => return Ok(LatestRead::NotAvailable),
-            LockOutcome::Unchanged => {
-                let value = TxnKv::get_untracked(self, key)?;
-                return Ok(LatestRead::Locked { value, changed: false });
-            }
-            LockOutcome::Changed(latest) => latest,
-        };
-        Ok(match self.txn().overlay().get(key) {
-            Some(mine) => LatestRead::Locked { value: mine.map(|v| v.to_vec()), changed: false },
-            None => LatestRead::Locked { value: latest, changed: true },
-        })
+        locks::lock_current(self, key, mode, policy)
     }
 
     fn set_untracked_reads(&mut self, on: bool) -> bool {
@@ -367,11 +296,7 @@ impl ExecTxn for TxnKv<'_> {
     }
 
     fn lock_more(&mut self, relid: RelId, mode: LockMode) -> Result<bool> {
-        if self.txn_mut().lock_relation(relid, mode, WaitPolicy::NoWait)? != pgarbor_core::AcquireResult::NotAvailable {
-            return Ok(false);
-        }
-        self.txn_mut().lock_relation(relid, mode, WaitPolicy::Block)?;
-        Ok(self.txn().isolation().uses_statement_snapshot() && !self.txn().snapshot_matches_head(None)?)
+        locks::lock_more(self, relid, mode)
     }
 
     fn lock_named_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {
@@ -380,49 +305,7 @@ impl ExecTxn for TxnKv<'_> {
     }
 
     fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<bool> {
-        self.txn().check_not_failed()?;
-        // Ask without waiting first: what a statement must redo depends on whether it waited.
-        let mut waited = false;
-        let mut res = self.txn_mut().lock_relation(relid, mode, WaitPolicy::NoWait)?;
-        if res == pgarbor_core::AcquireResult::NotAvailable && policy == WaitPolicy::Block {
-            res = self.txn_mut().lock_relation(relid, mode, policy)?;
-            waited = true;
-        }
-        if res == pgarbor_core::AcquireResult::NotAvailable {
-            return Ok(false);
-        }
-        // PG takes a statement snapshot after its table locks. A READ COMMITTED statement that
-        // waited for one starts again so it sees what the lock holder committed (DDL, TRUNCATE).
-        // Transaction snapshots keep their view of the rows, but not of the catalog.
-        // (Other modes belong to utility statements, whose snapshot PG takes before they lock.)
-        let stale_reader = waited
-            && matches!(mode, LockMode::AccessShare | LockMode::RowShare | LockMode::RowExclusive)
-            && self.txn().isolation().uses_statement_snapshot()
-            && !self.txn().snapshot_matches_head(None)?;
-        let keeps_snapshot = !self.txn().isolation().uses_statement_snapshot();
-        // After a wait the holder's own changes are what a transaction snapshot must be bound against again.
-        let stale_writer = if waited && keeps_snapshot {
-            !self.txn().catalog_matches_head(&[&pgarbor_catalog::ddl_lock_key(), &pgarbor_catalog::shared_ddl_lock_key()])?
-        } else {
-            mode == LockMode::RowExclusive && catalog_change_concerns(self, relid)?
-        };
-        // The attempt is undone, so what it wrote, the catalog too, does not keep it from being run again.
-        // Only output that has left does.
-        if (stale_reader || stale_writer) && !self.txn().output_left() {
-            return Err(crate::error::catalog_retry());
-        }
-        let utility = matches!(
-            mode,
-            LockMode::ShareUpdateExclusive
-                | LockMode::Share
-                | LockMode::ShareRowExclusive
-                | LockMode::Exclusive
-                | LockMode::AccessExclusive
-        );
-        if utility && policy != WaitPolicy::SkipLocked && self.txn().may_renew_snapshot() {
-            renew_snapshot(self)?;
-        }
-        Ok(true)
+        locks::lock_relation(self, relid, mode, policy)
     }
 
 
@@ -458,33 +341,11 @@ impl ExecTxn for TxnKv<'_> {
     }
 
     fn ensure_rewrite_snapshot(&mut self, tables: &[RelId]) -> Result<()> {
-        if self.txn().may_renew_snapshot() && renew_snapshot(self)? {
-            return Ok(());
-        }
-        for table in tables {
-            if !self.txn().relation_matches_head(*table)? {
-                // A restart would not undo what the statement has written to the catalog.
-                return Err(match self.txn().catalog_written_this_statement() {
-                    true => PgError::new(pgarbor_common::SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"),
-                    false => crate::error::catalog_retry(),
-                });
-            }
-        }
-        Ok(())
+        locks::ensure_rewrite_snapshot(self, tables)
     }
 
     fn begin_table_read(&mut self, tables: &[RelId]) -> Result<Option<TxnSnapshot>> {
-        if self.txn().may_renew_snapshot() && renew_snapshot(self)? {
-            return Ok(None);
-        }
-        let mut stale = false;
-        for table in tables {
-            if !self.txn().relation_matches_head(*table)? {
-                self.txn_mut().note_indexed_later(*table);
-                stale = true;
-            }
-        }
-        if stale { self.txn_mut().begin_latest_read() } else { Ok(None) }
+        locks::begin_table_read(self, tables)
     }
 
     fn refresh_snapshot(&mut self) -> Result<()> {
@@ -531,67 +392,19 @@ impl ExecTxn for TxnKv<'_> {
     }
 
     fn lock_object_name(&mut self, namespace: Oid, name: &str) -> Result<()> {
-        self.txn().check_not_failed()?;
-        let mut key = b"cat:name:".to_vec();
-        key.extend_from_slice(&namespace.to_be_bytes());
-        key.extend_from_slice(name.as_bytes());
-        self.txn_mut().lock_key(&key, LockMode::ForUpdate, WaitPolicy::Block)?;
-        Ok(())
+        locks::lock_object_name(self, namespace, name)
     }
 
     fn lock_ddl(&mut self) -> Result<()> {
-        self.txn().check_not_failed()?;
-        let mode = if self.txn().parallel_ddl() { LockMode::ForShare } else { LockMode::ForUpdate };
-        let key = pgarbor_catalog::ddl_lock_key();
-        // The holder of the catalog lock may go on to lock a table this statement has locked. Sleeping
-        // with the table lock would deadlock the two, where PostgreSQL, without a catalog lock, has
-        // neither wait for the other.
-        if !self.txn().holds_key(&key) && self.txn().can_yield_schema_locks() {
-            let written = self.txn().catalog_written_this_statement();
-            match self.txn_mut().lock_key(&key, mode, WaitPolicy::SkipLocked)? {
-                LockOutcome::Unchanged => return Ok(()),
-                LockOutcome::Changed(_) if written => return Ok(()),
-                LockOutcome::Changed(_) => return Err(crate::error::catalog_retry()),
-                LockOutcome::NotAvailable => {
-                    self.txn_mut().yield_schema_locks()?;
-                    // In `mode`, not just until no writer is left: parallel DDL shares the lock.
-                    self.txn_mut().lock_key(&key, mode, WaitPolicy::Block)?;
-                    self.txn_mut().release_key(&key)?;
-                    return Err(crate::error::catalog_retry());
-                }
-            }
-        }
-        lock_catalog_version(self, &key, mode)
+        locks::lock_ddl(self)
     }
 
     fn lock_ddl_if_free(&mut self) -> Result<bool> {
-        self.txn().check_not_failed()?;
-        let written = self.txn().catalog_written_this_statement();
-        let mode = if self.txn().parallel_ddl() { LockMode::ForShare } else { LockMode::ForUpdate };
-        match self.txn_mut().lock_key(&pgarbor_catalog::ddl_lock_key(), mode, WaitPolicy::SkipLocked)? {
-            LockOutcome::Unchanged => Ok(true),
-            LockOutcome::Changed(_) if written => Ok(true),
-            LockOutcome::Changed(_) => Err(crate::error::catalog_retry()),
-            LockOutcome::NotAvailable => Ok(false),
-        }
+        locks::lock_ddl_if_free(self)
     }
 
     fn try_lock_ddl(&mut self, shared_catalogs: bool) -> Result<bool> {
-        self.txn().check_not_failed()?;
-        // A transaction that will not write keeps nobody's schema change waiting.
-        if self.catalog_moved_on()? {
-            return Ok(false);
-        }
-        let mode = if self.txn().parallel_ddl() { LockMode::ForShare } else { LockMode::ForUpdate };
-        let key = pgarbor_catalog::ddl_lock_key();
-        if self.txn_mut().lock_key(&key, mode, WaitPolicy::SkipLocked)? != LockOutcome::Unchanged {
-            return Ok(false);
-        }
-        if !shared_catalogs {
-            return Ok(true);
-        }
-        let key = pgarbor_catalog::shared_ddl_lock_key();
-        Ok(self.txn_mut().lock_key(&key, LockMode::ForUpdate, WaitPolicy::SkipLocked)? == LockOutcome::Unchanged)
+        locks::try_lock_ddl(self, shared_catalogs)
     }
 
     fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()> {
@@ -603,8 +416,7 @@ impl ExecTxn for TxnKv<'_> {
     }
 
     fn lock_shared_ddl(&mut self) -> Result<()> {
-        self.txn().check_not_failed()?;
-        lock_catalog_version(self, &pgarbor_catalog::shared_ddl_lock_key(), LockMode::ForUpdate)
+        locks::lock_shared_ddl(self)
     }
 
     fn advisory_lock(&mut self, key: AdvisoryKey, mode: AdvisoryMode, scope: AdvisoryScope, wait: bool) -> Result<bool> {
@@ -624,11 +436,11 @@ impl ExecTxn for TxnKv<'_> {
         self.txn().engine().next_attribute_version(above)
     }
     fn seq_nextval(&mut self, relid: RelId, params: &SequenceParams) -> Result<i64> {
-        lock_sequence(self, relid)?;
+        locks::lock_sequence(self, relid)?;
         seqstore::nextval(self.txn_mut(), relid, params)
     }
     fn seq_setval(&mut self, relid: RelId, params: &SequenceParams, value: i64, is_called: bool) -> Result<i64> {
-        lock_sequence(self, relid)?;
+        locks::lock_sequence(self, relid)?;
         seqstore::setval(self.txn_mut(), relid, params, value, is_called)
     }
     fn seq_create(&mut self, relid: RelId, params: &SequenceParams) -> Result<()> {

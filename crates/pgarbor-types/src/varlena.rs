@@ -80,25 +80,26 @@ pub fn content(env: &dyn TypeEnv, d: &Datum) -> Result<Option<Vec<u8>>> {
         Datum::Jsonb(j) => {
             // Positions count from the start of the value, header included.
             out.extend_from_slice(&[0; 4]);
-            match j {
+            let entry = match j {
                 Jsonb::Array(_) | Jsonb::Object(_) => jsonb(j, &mut out),
                 scalar => {
                     out.extend_from_slice(&(JB_ARRAY | JB_SCALAR | 1).to_le_bytes());
                     out.extend_from_slice(&[0; 4]);
-                    let entry = jsonb(scalar, &mut out);
-                    put_u32(&mut out, 8, entry | JENTRY_HAS_OFF);
-                    0
+                    jsonb(scalar, &mut out).inspect(|&entry| put_u32(&mut out, 8, entry | JENTRY_HAS_OFF))
                 }
             };
+            let Some(_) = entry else { return Ok(None); };
             out.drain(..4);
         }
         Datum::Array(a) => {
             let elem = Shape::of(env, a.elem)?;
             let bitmap = if a.items.iter().any(Datum::is_null) { a.items.len().div_ceil(8) } else { 0 };
             let start = max_align(16 + 8 * a.dims.len() + bitmap);
+            let Ok(ndims) = i32::try_from(a.dims.len()) else { return Ok(None); };
+            let Ok(start_i32) = i32::try_from(start) else { return Ok(None); };
             out.extend_from_slice(&[0; 4]);
-            out.extend_from_slice(&(a.dims.len() as i32).to_le_bytes());
-            out.extend_from_slice(&(if bitmap > 0 { start as i32 } else { 0 }).to_le_bytes());
+            out.extend_from_slice(&ndims.to_le_bytes());
+            out.extend_from_slice(&(if bitmap > 0 { start_i32 } else { 0 }).to_le_bytes());
             out.extend_from_slice(&a.elem.to_le_bytes());
             a.dims.iter().for_each(|(length, _)| out.extend_from_slice(&length.to_le_bytes()));
             a.dims.iter().for_each(|(_, lower)| out.extend_from_slice(&lower.to_le_bytes()));
@@ -115,7 +116,10 @@ pub fn content(env: &dyn TypeEnv, d: &Datum) -> Result<Option<Vec<u8>>> {
             for item in a.items.iter().filter(|i| !i.is_null()) {
                 if elem.len == -1 {
                     let Some(value) = content(env, item)? else { return Ok(None) };
-                    out.extend_from_slice(&((value.len() as u32 + 4) << 2).to_le_bytes());
+                    let Some(len) = u32::try_from(value.len()).ok().and_then(|n| n.checked_add(4)).filter(|&n| n < (1 << 30)) else {
+                        return Ok(None);
+                    };
+                    out.extend_from_slice(&(len << 2).to_le_bytes());
                     out.extend_from_slice(&value);
                 } else {
                     let Some(value) = fixed(a.elem, item).filter(|v| i16::try_from(v.len()) == Ok(elem.len)) else {
@@ -128,15 +132,19 @@ pub fn content(env: &dyn TypeEnv, d: &Datum) -> Result<Option<Vec<u8>>> {
             out.drain(..4);
         }
         Datum::TsVector(v) => {
-            out.extend_from_slice(&(v.lexemes().len() as i32).to_le_bytes());
+            let Ok(nlex) = i32::try_from(v.lexemes().len()) else { return Ok(None); };
+            out.extend_from_slice(&nlex.to_le_bytes());
             let mut words: Vec<u8> = Vec::new();
             for l in v.lexemes() {
-                let entry = u32::from(!l.positions.is_empty()) | ((l.word.len() as u32) << 1) | ((words.len() as u32) << 12);
+                let Some(word_len) = u32::try_from(l.word.len()).ok().filter(|&n| n < (1 << 11)) else { return Ok(None); };
+                let Some(word_pos) = u32::try_from(words.len()).ok().filter(|&n| n < (1 << 20)) else { return Ok(None); };
+                let entry = u32::from(!l.positions.is_empty()) | (word_len << 1) | (word_pos << 12);
                 out.extend_from_slice(&entry.to_le_bytes());
                 words.extend_from_slice(l.word.as_bytes());
                 if !l.positions.is_empty() {
+                    let Ok(npos) = u16::try_from(l.positions.len()) else { return Ok(None); };
                     words.resize(align_up(words.len(), 2), 0);
-                    words.extend_from_slice(&(l.positions.len() as u16).to_le_bytes());
+                    words.extend_from_slice(&npos.to_le_bytes());
                     l.positions.iter().for_each(|p| words.extend_from_slice(&p.to_le_bytes()));
                 }
             }
@@ -149,14 +157,16 @@ pub fn content(env: &dyn TypeEnv, d: &Datum) -> Result<Option<Vec<u8>>> {
             };
             match g.as_ref() {
                 Geo::Path { closed, points } => {
+                    let Ok(npts) = i32::try_from(points.len()) else { return Ok(None); };
                     points.iter().for_each(&mut point);
-                    let head = [points.len() as i32, i32::from(*closed), 0];
+                    let head = [npts, i32::from(*closed), 0];
                     out.splice(..0, head.iter().flat_map(|n| n.to_le_bytes()));
                 }
                 Geo::Polygon(points) => {
+                    let Ok(npts) = i32::try_from(points.len()) else { return Ok(None); };
                     let bounds = bounding_box(points);
                     [&bounds.high, &bounds.low].into_iter().chain(points).for_each(&mut point);
-                    out.splice(..0, (points.len() as i32).to_le_bytes());
+                    out.splice(..0, npts.to_le_bytes());
                 }
                 _ => return Ok(None),
             }
@@ -238,48 +248,56 @@ fn put_u32(out: &mut [u8], at: usize, value: u32) {
     }
 }
 
+fn jentry_len(n: usize) -> Option<u32> {
+    u32::try_from(n).ok().filter(|&v| v < (1 << 28))
+}
+
 /// Appends `j` and returns the `JEntry` that describes it: its kind and length, padding included.
-fn jsonb(j: &Jsonb, out: &mut Vec<u8>) -> u32 {
+fn jsonb(j: &Jsonb, out: &mut Vec<u8>) -> Option<u32> {
     let start = out.len();
-    match j {
+    Some(match j {
         Jsonb::Null => JENTRY_NULL,
         Jsonb::Bool(false) => JENTRY_FALSE,
         Jsonb::Bool(true) => JENTRY_TRUE,
         Jsonb::String(s) => {
+            let len = jentry_len(s.len())?;
             out.extend_from_slice(s.as_bytes());
-            s.len() as u32
+            len
         }
         Jsonb::Number(n) => {
             let header = align_up(start, 4);
             out.resize(header + 4, 0);
             numeric(n, out);
-            let size = (out.len() - header) as u32;
+            let size = jentry_len(out.len() - header)?;
             put_u32(out, header, size << 2);
-            JENTRY_NUMERIC | (out.len() - start) as u32
+            JENTRY_NUMERIC | jentry_len(out.len() - start)?
         }
         Jsonb::Array(items) => {
-            let entries = container(JB_ARRAY | items.len() as u32, items.len(), out);
+            let count = jentry_len(items.len())?;
+            let entries = container(JB_ARRAY | count, items.len(), out);
             let mut end = 0;
             for (i, item) in items.iter().enumerate() {
-                let entry = jsonb(item, out);
+                let entry = jsonb(item, out)?;
                 child(entry, i, &mut end, entries, out);
             }
-            JENTRY_CONTAINER | (out.len() - start) as u32
+            JENTRY_CONTAINER | jentry_len(out.len() - start)?
         }
         Jsonb::Object(pairs) => {
-            let entries = container(JB_OBJECT | pairs.len() as u32, 2 * pairs.len(), out);
+            let count = jentry_len(pairs.len())?;
+            let entries = container(JB_OBJECT | count, 2 * pairs.len(), out);
             let mut end = 0;
             for (i, (key, _)) in pairs.iter().enumerate() {
+                let key_len = jentry_len(key.len())?;
                 out.extend_from_slice(key.as_bytes());
-                child(key.len() as u32, i, &mut end, entries, out);
+                child(key_len, i, &mut end, entries, out);
             }
             for (i, (_, value)) in pairs.iter().enumerate() {
-                let entry = jsonb(value, out);
+                let entry = jsonb(value, out)?;
                 child(entry, pairs.len() + i, &mut end, entries, out);
             }
-            JENTRY_CONTAINER | (out.len() - start) as u32
+            JENTRY_CONTAINER | jentry_len(out.len() - start)?
         }
-    }
+    })
 }
 
 /// Starts a container: its header and room for `children` entries. Returns where the entries are.
@@ -512,4 +530,88 @@ fn lz4_literals(literals: &[u8], out: &mut Vec<u8>) -> usize {
 fn lz4_length(rest: usize, out: &mut Vec<u8>) {
     out.resize(out.len() + rest / 255, 255);
     out.push((rest % 255) as u8);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::array::Array;
+    use crate::json::parse::parse_jsonb;
+    use crate::registry::builtin_env;
+    use crate::tsearch::vector::{entry, Lexeme, TsVector};
+
+    #[test]
+    fn content_encodes_valid_array_tsvector_geo_and_jsonb() {
+        let env = builtin_env();
+
+        let int_arr = Array::from_vec(oids::INT4, vec![Datum::Int4(1), Datum::Null, Datum::Int4(3)]);
+        let bytes = content(env, &Datum::Array(Box::new(int_arr))).unwrap().unwrap();
+        assert_eq!(&bytes[..4], &1i32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &32i32.to_le_bytes());
+        assert_eq!(&bytes[8..12], &oids::INT4.to_le_bytes());
+        assert_eq!(&bytes[12..16], &3i32.to_le_bytes());
+        assert_eq!(&bytes[16..20], &1i32.to_le_bytes());
+        assert_eq!(bytes[20], 0b101);
+        assert_eq!(&bytes[28..32], &1i32.to_le_bytes());
+        assert_eq!(&bytes[32..36], &3i32.to_le_bytes());
+
+        let text_arr = Array::from_vec(oids::TEXT, vec![Datum::Text("hi".to_string())]);
+        let bytes = content(env, &Datum::Array(Box::new(text_arr))).unwrap().unwrap();
+        assert_eq!(&bytes[..4], &1i32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &0i32.to_le_bytes());
+        assert_eq!(&bytes[20..24], &((6u32 << 2).to_le_bytes()));
+        assert_eq!(&bytes[24..26], b"hi");
+
+        let tsv = TsVector::from_lexemes(vec![Lexeme { word: "a".to_string(), positions: vec![entry(1, 0)] }]).unwrap();
+        let bytes = content(env, &Datum::TsVector(Box::new(tsv))).unwrap().unwrap();
+        assert_eq!(bytes, vec![1, 0, 0, 0, 3, 0, 0, 0, b'a', 0, 1, 0, 1, 0]);
+
+        let path = Geo::Path { closed: true, points: vec![Point { x: 1.0, y: 2.0 }] };
+        let bytes = content(env, &Datum::Geo(Box::new(path))).unwrap().unwrap();
+        assert_eq!(&bytes[..4], &1i32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &1i32.to_le_bytes());
+        assert_eq!(&bytes[8..12], &0i32.to_le_bytes());
+        assert_eq!(&bytes[12..20], &1.0f64.to_le_bytes());
+        assert_eq!(&bytes[20..28], &2.0f64.to_le_bytes());
+
+        let poly = Geo::Polygon(vec![Point { x: 1.0, y: 2.0 }, Point { x: 3.0, y: 4.0 }]);
+        let bytes = content(env, &Datum::Geo(Box::new(poly))).unwrap().unwrap();
+        assert_eq!(bytes.len(), 68);
+        assert_eq!(&bytes[..4], &2i32.to_le_bytes());
+        assert_eq!(&bytes[4..12], &3.0f64.to_le_bytes());
+        assert_eq!(&bytes[12..20], &4.0f64.to_le_bytes());
+        assert_eq!(&bytes[20..28], &1.0f64.to_le_bytes());
+        assert_eq!(&bytes[28..36], &2.0f64.to_le_bytes());
+
+        let scalar = parse_jsonb("\"ok\"").unwrap();
+        let bytes = content(env, &Datum::Jsonb(scalar)).unwrap().unwrap();
+        assert_eq!(&bytes[..4], &(JB_ARRAY | JB_SCALAR | 1).to_le_bytes());
+        assert_eq!(&bytes[4..8], &(JENTRY_HAS_OFF | 2).to_le_bytes());
+        assert_eq!(&bytes[8..10], b"ok");
+
+        let obj = parse_jsonb("{\"a\":1}").unwrap();
+        let bytes = content(env, &Datum::Jsonb(obj)).unwrap().unwrap();
+        assert_eq!(&bytes[..4], &(JB_OBJECT | 1).to_le_bytes());
+        assert_eq!(&bytes[4..8], &(JENTRY_HAS_OFF | 1).to_le_bytes());
+        assert_eq!(&bytes[12..13], b"a");
+
+        let arr = parse_jsonb("[true]").unwrap();
+        let bytes = content(env, &Datum::Jsonb(arr)).unwrap().unwrap();
+        assert_eq!(&bytes[..4], &(JB_ARRAY | 1).to_le_bytes());
+        assert_eq!(&bytes[4..8], &(JENTRY_HAS_OFF | JENTRY_TRUE).to_le_bytes());
+    }
+
+    #[test]
+    fn oversized_tsvector_and_jentry_len_return_none() {
+        let env = builtin_env();
+
+        let long_word = TsVector::from_raw_for_test(vec![Lexeme { word: "a".repeat(2048), positions: Vec::new() }]);
+        assert_eq!(content(env, &Datum::TsVector(Box::new(long_word))).unwrap(), None);
+
+        let too_many_pos = TsVector::from_raw_for_test(vec![Lexeme { word: "a".to_string(), positions: vec![1; 65536] }]);
+        assert_eq!(content(env, &Datum::TsVector(Box::new(too_many_pos))).unwrap(), None);
+
+        assert_eq!(jentry_len((1 << 28) - 1), Some((1 << 28) - 1));
+        assert_eq!(jentry_len(1 << 28), None);
+    }
 }

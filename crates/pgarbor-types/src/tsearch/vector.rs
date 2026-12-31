@@ -99,6 +99,11 @@ impl TsVector {
         Ok(TsVector { lexemes: out })
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_raw_for_test(lexemes: Vec<Lexeme>) -> TsVector {
+        TsVector { lexemes }
+    }
+
     pub fn lexemes(&self) -> &[Lexeme] {
         &self.lexemes
     }
