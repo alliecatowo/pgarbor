@@ -1,7 +1,9 @@
 //! Live checkpointer and background writer tuning parameters (PG 18.7 GUCs).
 //!
 //! Covers `checkpoint_timeout`, `checkpoint_warning`, `checkpoint_completion_target`,
-//! `wal_writer_delay`, `bgwriter_delay`, `max_wal_size`, and `min_wal_size`.
+//! `checkpoint_flush_after`, `wal_writer_delay`, `wal_writer_flush_after`,
+//! `bgwriter_delay`, `bgwriter_flush_after`, `bgwriter_lru_maxpages`,
+//! `bgwriter_lru_multiplier`, `max_wal_size`, and `min_wal_size`.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,8 +17,13 @@ pub struct CheckpointerSettings {
     pub checkpoint_timeout_s: u64,
     pub checkpoint_warning_s: u64,
     pub checkpoint_completion_target: f64,
+    pub checkpoint_flush_after_blocks: u64,
     pub wal_writer_delay_ms: u64,
+    pub wal_writer_flush_after_blocks: u64,
     pub bgwriter_delay_ms: u64,
+    pub bgwriter_flush_after_blocks: u64,
+    pub bgwriter_lru_maxpages: u64,
+    pub bgwriter_lru_multiplier: f64,
     pub max_wal_size_mb: u64,
     pub min_wal_size_mb: u64,
 }
@@ -27,8 +34,13 @@ impl Default for CheckpointerSettings {
             checkpoint_timeout_s: 300,
             checkpoint_warning_s: 30,
             checkpoint_completion_target: 0.9,
+            checkpoint_flush_after_blocks: 32,
             wal_writer_delay_ms: 200,
+            wal_writer_flush_after_blocks: 128,
             bgwriter_delay_ms: 200,
+            bgwriter_flush_after_blocks: 64,
+            bgwriter_lru_maxpages: 100,
+            bgwriter_lru_multiplier: 2.0,
             max_wal_size_mb: 1024,
             min_wal_size_mb: 80,
         }
@@ -41,8 +53,13 @@ pub struct AtomicCheckpointerConfig {
     checkpoint_timeout_s: AtomicU64,
     checkpoint_warning_s: AtomicU64,
     checkpoint_completion_target_bits: AtomicU64,
+    checkpoint_flush_after_blocks: AtomicU64,
     wal_writer_delay_ms: AtomicU64,
+    wal_writer_flush_after_blocks: AtomicU64,
     bgwriter_delay_ms: AtomicU64,
+    bgwriter_flush_after_blocks: AtomicU64,
+    bgwriter_lru_maxpages: AtomicU64,
+    bgwriter_lru_multiplier_bits: AtomicU64,
     max_wal_size_mb: AtomicU64,
     min_wal_size_mb: AtomicU64,
 }
@@ -62,8 +79,15 @@ impl AtomicCheckpointerConfig {
             checkpoint_completion_target_bits: AtomicU64::new(
                 settings.checkpoint_completion_target.clamp(0.0, 1.0).to_bits(),
             ),
+            checkpoint_flush_after_blocks: AtomicU64::new(settings.checkpoint_flush_after_blocks),
             wal_writer_delay_ms: AtomicU64::new(settings.wal_writer_delay_ms),
+            wal_writer_flush_after_blocks: AtomicU64::new(settings.wal_writer_flush_after_blocks),
             bgwriter_delay_ms: AtomicU64::new(settings.bgwriter_delay_ms),
+            bgwriter_flush_after_blocks: AtomicU64::new(settings.bgwriter_flush_after_blocks),
+            bgwriter_lru_maxpages: AtomicU64::new(settings.bgwriter_lru_maxpages),
+            bgwriter_lru_multiplier_bits: AtomicU64::new(
+                settings.bgwriter_lru_multiplier.clamp(0.0, 10.0).to_bits(),
+            ),
             max_wal_size_mb: AtomicU64::new(settings.max_wal_size_mb),
             min_wal_size_mb: AtomicU64::new(settings.min_wal_size_mb),
         }
@@ -77,8 +101,19 @@ impl AtomicCheckpointerConfig {
             settings.checkpoint_completion_target.clamp(0.0, 1.0).to_bits(),
             Ordering::Release,
         );
+        self.checkpoint_flush_after_blocks
+            .store(settings.checkpoint_flush_after_blocks, Ordering::Release);
         self.wal_writer_delay_ms.store(settings.wal_writer_delay_ms, Ordering::Release);
+        self.wal_writer_flush_after_blocks
+            .store(settings.wal_writer_flush_after_blocks, Ordering::Release);
         self.bgwriter_delay_ms.store(settings.bgwriter_delay_ms, Ordering::Release);
+        self.bgwriter_flush_after_blocks
+            .store(settings.bgwriter_flush_after_blocks, Ordering::Release);
+        self.bgwriter_lru_maxpages.store(settings.bgwriter_lru_maxpages, Ordering::Release);
+        self.bgwriter_lru_multiplier_bits.store(
+            settings.bgwriter_lru_multiplier.clamp(0.0, 10.0).to_bits(),
+            Ordering::Release,
+        );
         self.max_wal_size_mb.store(settings.max_wal_size_mb, Ordering::Release);
         self.min_wal_size_mb.store(settings.min_wal_size_mb, Ordering::Release);
     }
@@ -91,10 +126,38 @@ impl AtomicCheckpointerConfig {
             checkpoint_completion_target: f64::from_bits(
                 self.checkpoint_completion_target_bits.load(Ordering::Acquire),
             ),
+            checkpoint_flush_after_blocks: self.checkpoint_flush_after_blocks.load(Ordering::Acquire),
             wal_writer_delay_ms: self.wal_writer_delay_ms.load(Ordering::Acquire),
+            wal_writer_flush_after_blocks: self.wal_writer_flush_after_blocks.load(Ordering::Acquire),
             bgwriter_delay_ms: self.bgwriter_delay_ms.load(Ordering::Acquire),
+            bgwriter_flush_after_blocks: self.bgwriter_flush_after_blocks.load(Ordering::Acquire),
+            bgwriter_lru_maxpages: self.bgwriter_lru_maxpages.load(Ordering::Acquire),
+            bgwriter_lru_multiplier: f64::from_bits(
+                self.bgwriter_lru_multiplier_bits.load(Ordering::Acquire),
+            ),
             max_wal_size_mb: self.max_wal_size_mb.load(Ordering::Acquire),
             min_wal_size_mb: self.min_wal_size_mb.load(Ordering::Acquire),
+        }
+    }
+
+    /// Effective background writer LRU page budget for one round given `recent_allocs`.
+    /// Returns `0` when `bgwriter_lru_maxpages == 0`, `bgwriter_lru_multiplier <= 0`, or
+    /// `recent_allocs <= 0`/non-finite.
+    pub fn bgwriter_scan_budget(&self, recent_allocs: f64) -> u64 {
+        let max_pages = self.bgwriter_lru_maxpages.load(Ordering::Acquire);
+        if max_pages == 0 || !recent_allocs.is_finite() || recent_allocs <= 0.0 {
+            return 0;
+        }
+        let mult =
+            f64::from_bits(self.bgwriter_lru_multiplier_bits.load(Ordering::Acquire)).clamp(0.0, 10.0);
+        if mult <= 0.0 {
+            return 0;
+        }
+        let target = (recent_allocs * mult).ceil();
+        if !target.is_finite() || target >= max_pages as f64 {
+            max_pages
+        } else {
+            (target as u64).min(max_pages)
         }
     }
 
@@ -116,6 +179,11 @@ impl AtomicCheckpointerConfig {
     pub fn checkpoint_warning_secs(&self) -> u64 {
         self.checkpoint_warning_s.load(Ordering::Acquire)
     }
+}
+
+/// Convert a `*_flush_after` block count (in 8kB pages) to bytes (`0` disables forced writeback).
+pub fn flush_after_bytes(blocks_8kb: u64) -> u64 {
+    blocks_8kb.saturating_mul(8192)
 }
 
 /// Format PG 18.7's frequent-checkpoint warning when `warning_secs > 0` and
@@ -147,8 +215,13 @@ mod tests {
             checkpoint_timeout_s: 600,
             checkpoint_warning_s: 45,
             checkpoint_completion_target: 0.75,
+            checkpoint_flush_after_blocks: 16,
             wal_writer_delay_ms: 50,
+            wal_writer_flush_after_blocks: 256,
             bgwriter_delay_ms: 150,
+            bgwriter_flush_after_blocks: 8,
+            bgwriter_lru_maxpages: 200,
+            bgwriter_lru_multiplier: 3.5,
             max_wal_size_mb: 2048,
             min_wal_size_mb: 160,
         };
@@ -157,6 +230,39 @@ mod tests {
         assert_eq!(cfg.wakeup_interval(), Duration::from_millis(50));
         assert_eq!(cfg.checkpoint_timeout(), Duration::from_secs(600));
         assert_eq!(cfg.checkpoint_warning_secs(), 45);
+    }
+
+    #[test]
+    fn bgwriter_scan_budget_and_flush_after_bytes() {
+        let cfg = AtomicCheckpointerConfig::default();
+        assert_eq!(cfg.bgwriter_scan_budget(12.2), 25);
+        assert_eq!(cfg.bgwriter_scan_budget(100.0), 100);
+        assert_eq!(cfg.bgwriter_scan_budget(0.0), 0);
+        assert_eq!(cfg.bgwriter_scan_budget(-5.0), 0);
+        assert_eq!(cfg.bgwriter_scan_budget(f64::NAN), 0);
+        assert_eq!(cfg.bgwriter_scan_budget(f64::INFINITY), 0);
+
+        cfg.store(CheckpointerSettings {
+            bgwriter_lru_maxpages: 0,
+            bgwriter_lru_multiplier: 5.0,
+            ..Default::default()
+        });
+        assert_eq!(cfg.bgwriter_scan_budget(10.0), 0);
+
+        cfg.store(CheckpointerSettings {
+            bgwriter_lru_maxpages: 50,
+            bgwriter_lru_multiplier: 99.0,
+            ..Default::default()
+        });
+        assert_eq!(cfg.load().bgwriter_lru_multiplier, 10.0);
+        assert_eq!(cfg.bgwriter_scan_budget(2.0), 20);
+        assert_eq!(cfg.bgwriter_scan_budget(10.0), 50);
+
+        assert_eq!(flush_after_bytes(0), 0);
+        assert_eq!(flush_after_bytes(32), 262_144);
+        assert_eq!(flush_after_bytes(64), 524_288);
+        assert_eq!(flush_after_bytes(128), 1_048_576);
+        assert_eq!(flush_after_bytes(u64::MAX), u64::MAX);
     }
 
     #[test]

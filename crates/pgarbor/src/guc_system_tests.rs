@@ -456,3 +456,106 @@ fn alter_system_checkpointer_and_pred_lock_gucs_reload_live() {
     assert_eq!(db.engine().checkpointer_settings(), CheckpointerSettings::default());
     assert_eq!(db.engine().ssi().pred_lock_limits(), (-2, 2));
 }
+
+#[test]
+fn alter_system_flush_after_and_bgwriter_lru_gucs_reload_live() {
+    use pgarbor_core::checkpointer_config::CheckpointerSettings;
+
+    let db = Database::in_memory().expect("in_memory db");
+    let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");
+    for stmt in [
+        "ALTER SYSTEM SET bgwriter_flush_after = '128kB'",
+        "ALTER SYSTEM SET bgwriter_lru_maxpages = 250",
+        "ALTER SYSTEM SET bgwriter_lru_multiplier = 3.5",
+        "ALTER SYSTEM SET checkpoint_flush_after = '64kB'",
+        "ALTER SYSTEM SET wal_writer_flush_after = '2MB'",
+    ] {
+        s.simple_query(stmt).expect(stmt);
+    }
+    s.simple_query("SELECT pg_reload_conf()").expect("reload");
+
+    let cfg = db.engine().checkpointer_settings();
+    assert_eq!(cfg.bgwriter_flush_after_blocks, 16);
+    assert_eq!(cfg.bgwriter_lru_maxpages, 250);
+    assert!((cfg.bgwriter_lru_multiplier - 3.5).abs() < 1e-9);
+    assert_eq!(cfg.checkpoint_flush_after_blocks, 8);
+    assert_eq!(cfg.wal_writer_flush_after_blocks, 256);
+
+    db.engine()
+        .branches()
+        .alter_auto_conf(|entries| entries.push(("bgwriter_flush_after".into(), "4MB".into())))
+        .expect("poison bgwriter_flush_after");
+    let err = reload_server_settings_atomic(&db).expect_err("out-of-range bgwriter_flush_after");
+    assert_eq!(err.sqlstate.code(), "22023");
+    assert_eq!(db.engine().checkpointer_settings().bgwriter_flush_after_blocks, 16);
+
+    s.simple_query("ALTER SYSTEM RESET ALL").expect("reset all");
+    s.simple_query("SELECT pg_reload_conf()").expect("reload reset");
+    assert_eq!(db.engine().checkpointer_settings(), CheckpointerSettings::default());
+}
+
+#[test]
+fn postmaster_lock_and_notify_gucs_apply_only_at_startup() {
+    use std::sync::Arc;
+    use crate::types::{MemVfs, OpenOptions, SyncMode, Vfs};
+
+    let vfs: Arc<dyn Vfs> = Arc::new(MemVfs::new());
+    let opts = OpenOptions {
+        vfs: Some(vfs),
+        sync: SyncMode::Off,
+        settings: vec![
+            ("max_pred_locks_per_transaction".into(), "128".into()),
+            ("max_locks_per_transaction".into(), "96".into()),
+            ("max_notify_queue_pages".into(), "512".into()),
+        ],
+        ..OpenOptions::default()
+    };
+    let db = Database::create("/t/wave90c.pga", opts).expect("create db");
+    assert_eq!(db.engine().ssi().max_pred_locks_per_transaction(), 128);
+    assert_eq!(db.engine().locks().max_locks_per_transaction(), 96);
+    assert_eq!(db.notify_hub().max_queue_pages(), 512);
+
+    let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");
+    db.engine()
+        .branches()
+        .alter_auto_conf(|entries| {
+            entries.push(("max_pred_locks_per_transaction".into(), "256".into()));
+            entries.push(("max_locks_per_transaction".into(), "160".into()));
+            entries.push(("max_notify_queue_pages".into(), "1024".into()));
+        })
+        .expect("seed auto_conf");
+    s.simple_query("SELECT pg_reload_conf()").expect("reload");
+
+    // Postmaster GUCs stay at startup values across SIGHUP reload.
+    assert_eq!(db.engine().ssi().max_pred_locks_per_transaction(), 128);
+    assert_eq!(db.engine().locks().max_locks_per_transaction(), 96);
+    assert_eq!(db.notify_hub().max_queue_pages(), 512);
+    let vfs_reopen = db.options().vfs.clone();
+    drop(s);
+    db.close().expect("close");
+    drop(db);
+    let db2 = Database::open(
+        "/t/wave90c.pga",
+        OpenOptions { vfs: vfs_reopen, sync: SyncMode::Off, ..OpenOptions::default() },
+    )
+    .expect("reopen db");
+    assert_eq!(db2.engine().ssi().max_pred_locks_per_transaction(), 256);
+    assert_eq!(db2.engine().locks().max_locks_per_transaction(), 160);
+    assert_eq!(db2.notify_hub().max_queue_pages(), 1024);
+}
+
+#[test]
+fn engine_preset_gucs_match_oracle_and_reject_alter_system() {
+    use crate::guc::EnginePresetGucs;
+
+    let table = GucTable::new(true);
+    let presets = table.engine_presets().expect("engine presets");
+    assert_eq!(
+        presets,
+        EnginePresetGucs { block_size: 8192, max_function_args: 100, debug_assertions: false }
+    );
+    assert_eq!(table.show("debug_assertions").expect("show"), "off");
+    for name in ["block_size", "debug_assertions", "max_function_args"] {
+        assert_eq!(validate_alter_system_param(name).unwrap_err().sqlstate.code(), "55P02");
+    }
+}

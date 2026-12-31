@@ -604,6 +604,35 @@ impl GucTable {
         Ok(rows)
     }
 
+    /// Read and validate the engine's compiled-in PG 18.7 preset options
+    /// (`block_size`, `max_function_args`, `debug_assertions`).
+    pub fn engine_presets(&self) -> Result<EnginePresetGucs> {
+        let block_size = self.show("block_size")?.parse::<usize>().map_err(|_| {
+            PgError::new(SqlState::INTERNAL_ERROR, "invalid preset value for \"block_size\"")
+        })?;
+        let expected_block_size = pgarbor_storage::format::consts::DEFAULT_PAGE_SIZE as usize;
+        if block_size != expected_block_size {
+            return Err(PgError::new(
+                SqlState::INTERNAL_ERROR,
+                format!("preset \"block_size\" ({block_size}) does not match engine page size ({expected_block_size})"),
+            ));
+        }
+        let max_function_args = self.show("max_function_args")?.parse::<usize>().map_err(|_| {
+            PgError::new(SqlState::INTERNAL_ERROR, "invalid preset value for \"max_function_args\"")
+        })?;
+        if max_function_args != 100 {
+            return Err(PgError::new(
+                SqlState::INTERNAL_ERROR,
+                format!("preset \"max_function_args\" ({max_function_args}) does not match expected value (100)"),
+            ));
+        }
+        let debug_raw = self.show("debug_assertions")?;
+        let debug_assertions = guc_value::parse_bool(&debug_raw)?.ok_or_else(|| {
+            PgError::new(SqlState::INTERNAL_ERROR, "invalid preset value for \"debug_assertions\"")
+        })?;
+        Ok(EnginePresetGucs { block_size, max_function_args, debug_assertions })
+    }
+
     /// Return the active `auto_explain` configuration when loaded and enabled (`log_min_duration >= 0`
     /// and `sample_rate > 0`). Returns `None` immediately when not loaded or disabled.
     pub(crate) fn auto_explain_config(&self) -> Option<AutoExplainConfig> {
@@ -650,6 +679,14 @@ impl GucTable {
             log_level,
         })
     }
+}
+
+/// Compiled-in PG 18.7 preset options (`block_size`, `max_function_args`, `debug_assertions`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnginePresetGucs {
+    pub block_size: usize,
+    pub max_function_args: usize,
+    pub debug_assertions: bool,
 }
 
 /// Active `auto_explain` runtime settings read by `Session::run_statement`.

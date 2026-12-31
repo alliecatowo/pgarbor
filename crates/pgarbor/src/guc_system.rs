@@ -571,10 +571,20 @@ fn parse_engine_sighup_settings(
             checkpointer.checkpoint_warning_s = parse_sighup_int("checkpoint_warning", v)?.max(0) as u64;
         } else if k.eq_ignore_ascii_case("checkpoint_completion_target") {
             checkpointer.checkpoint_completion_target = parse_sighup_real("checkpoint_completion_target", v)?;
+        } else if k.eq_ignore_ascii_case("checkpoint_flush_after") {
+            checkpointer.checkpoint_flush_after_blocks = parse_sighup_int("checkpoint_flush_after", v)?.max(0) as u64;
         } else if k.eq_ignore_ascii_case("wal_writer_delay") {
             checkpointer.wal_writer_delay_ms = parse_sighup_int("wal_writer_delay", v)?.max(1) as u64;
+        } else if k.eq_ignore_ascii_case("wal_writer_flush_after") {
+            checkpointer.wal_writer_flush_after_blocks = parse_sighup_int("wal_writer_flush_after", v)?.max(0) as u64;
         } else if k.eq_ignore_ascii_case("bgwriter_delay") {
             checkpointer.bgwriter_delay_ms = parse_sighup_int("bgwriter_delay", v)?.max(10) as u64;
+        } else if k.eq_ignore_ascii_case("bgwriter_flush_after") {
+            checkpointer.bgwriter_flush_after_blocks = parse_sighup_int("bgwriter_flush_after", v)?.max(0) as u64;
+        } else if k.eq_ignore_ascii_case("bgwriter_lru_maxpages") {
+            checkpointer.bgwriter_lru_maxpages = parse_sighup_int("bgwriter_lru_maxpages", v)?.max(0) as u64;
+        } else if k.eq_ignore_ascii_case("bgwriter_lru_multiplier") {
+            checkpointer.bgwriter_lru_multiplier = parse_sighup_real("bgwriter_lru_multiplier", v)?;
         } else if k.eq_ignore_ascii_case("max_wal_size") {
             checkpointer.max_wal_size_mb = parse_sighup_int("max_wal_size", v)?.max(2) as u64;
         } else if k.eq_ignore_ascii_case("min_wal_size") {
@@ -603,7 +613,28 @@ pub(crate) fn apply_initial_server_settings(db: &Database) -> Result<()> {
         return Ok(());
     }
     let parsed = parse_engine_sighup_settings(&combined, db.inner.default_wal_sync_method)?;
+    let mut pred_locks_per_xact: Option<i64> = None;
+    let mut locks_per_xact: Option<usize> = None;
+    let mut notify_queue_pages: Option<u64> = None;
+    for (k, v) in &combined {
+        if k.eq_ignore_ascii_case("max_pred_locks_per_transaction") {
+            pred_locks_per_xact = Some(parse_sighup_int("max_pred_locks_per_transaction", v)?);
+        } else if k.eq_ignore_ascii_case("max_locks_per_transaction") {
+            locks_per_xact = Some(parse_sighup_int("max_locks_per_transaction", v)?.max(10) as usize);
+        } else if k.eq_ignore_ascii_case("max_notify_queue_pages") {
+            notify_queue_pages = Some(parse_sighup_int("max_notify_queue_pages", v)?.max(64) as u64);
+        }
+    }
     apply_engine_sighup_settings(&db.inner.engine, &parsed);
+    if let Some(v) = pred_locks_per_xact {
+        db.inner.engine.ssi().set_max_pred_locks_per_transaction(v);
+    }
+    if let Some(v) = locks_per_xact {
+        db.inner.engine.locks().set_max_locks_per_transaction(v);
+    }
+    if let Some(v) = notify_queue_pages {
+        db.inner.notify.set_max_queue_pages(v);
+    }
     Ok(())
 }
 

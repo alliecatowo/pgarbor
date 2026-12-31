@@ -256,6 +256,12 @@ impl Database {
             autovacuum: Some(Arc::default()),
         };
         db.inner.engine.set_checkpointer_log_sink(Some(db.lock_wait_logger()));
+        if let Some(raw) = db.server_setting("max_notify_queue_pages")
+            && let Some(def) = crate::guc_def::find_def("max_notify_queue_pages")
+            && let Ok(pages) = crate::guc_value::parse_int(def, &raw)
+        {
+            db.inner.notify.set_max_queue_pages(pages.max(64) as u64);
+        }
         db
     }
 

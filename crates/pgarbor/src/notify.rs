@@ -14,8 +14,11 @@
 //! * channel names are identifiers (case folded by the binder); payload max 7999 bytes (PG:
 //!   `payload string too long`, 22023).
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+const DEFAULT_MAX_NOTIFY_QUEUE_PAGES: u64 = 1_048_576;
+const NOTIFY_PAGE_SIZE: u64 = 8192;
 
 use pgarbor_common::{PgError, Result, SqlState};
 
@@ -37,13 +40,25 @@ struct Mailbox {
 }
 
 /// Process-wide (per `Database`) notification hub.
-#[derive(Default)]
 pub struct NotifyHub {
     boxes: Mutex<HashMap<i32, Mailbox>>,
     /// True whenever at least one mailbox listens on at least one channel.
     has_listeners: AtomicBool,
     /// True whenever at least one mailbox has at least one queued notification.
     has_pending: AtomicBool,
+    /// Configured `max_notify_queue_pages` Postmaster GUC (PG default `1_048_576`).
+    max_queue_pages: AtomicU64,
+}
+
+impl Default for NotifyHub {
+    fn default() -> Self {
+        Self {
+            boxes: Mutex::new(HashMap::new()),
+            has_listeners: AtomicBool::new(false),
+            has_pending: AtomicBool::new(false),
+            max_queue_pages: AtomicU64::new(DEFAULT_MAX_NOTIFY_QUEUE_PAGES),
+        }
+    }
 }
 
 impl std::fmt::Debug for NotifyHub {
@@ -152,15 +167,31 @@ impl NotifyHub {
         }
     }
 
+    /// Set `max_notify_queue_pages` (minimum `64`, PG default `1_048_576`).
+    pub fn set_max_queue_pages(&self, pages: u64) {
+        self.max_queue_pages.store(pages.max(64), Ordering::Release);
+    }
+
+    /// Current `max_notify_queue_pages` limit.
+    pub fn max_queue_pages(&self) -> u64 {
+        self.max_queue_pages.load(Ordering::Acquire)
+    }
+
+    /// Total notification queue capacity in bytes (`max_queue_pages * 8192`).
+    pub fn queue_capacity_bytes(&self) -> u64 {
+        self.max_queue_pages().saturating_mul(NOTIFY_PAGE_SIZE)
+    }
+
     /// The part of PostgreSQL's notification queue in use: the whole pages the slowest listener has
-    /// yet to read, of `max_notify_queue_pages` (its default).
+    /// yet to read, divided by `max_notify_queue_pages`.
     pub fn queue_usage(&self) -> f64 {
         if !self.has_pending.load(Ordering::Acquire) {
             return 0.0;
         }
         let entry = |n: &Notification| (16 + n.channel.len() + n.payload.len() + 2).next_multiple_of(4);
         let backlog = self.lock().values().map(|b| b.queue.iter().map(entry).sum::<usize>()).max().unwrap_or(0);
-        (backlog / 8192) as f64 / 1_048_576.0
+        let max_pages = self.max_queue_pages.load(Ordering::Acquire).max(1);
+        (backlog / NOTIFY_PAGE_SIZE as usize) as f64 / max_pages as f64
     }
 
     /// Drain `pid`'s mailbox.
@@ -385,5 +416,28 @@ mod tests {
         assert!(hub.has_listeners.load(Ordering::Acquire));
         hub.unlisten(1, None);
         assert!(!hub.has_listeners.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn max_queue_pages_controls_capacity_and_usage() {
+        let hub = NotifyHub::new();
+        assert_eq!(hub.max_queue_pages(), 1_048_576);
+        assert_eq!(hub.queue_capacity_bytes(), 1_048_576 * 8192);
+
+        hub.set_max_queue_pages(10);
+        assert_eq!(hub.max_queue_pages(), 64);
+        assert_eq!(hub.queue_capacity_bytes(), 64 * 8192);
+
+        hub.register(1, (BranchId([3; 16]), 5), None);
+        hub.listen(1, "q");
+        let payload = "p".repeat(7999);
+        // Each entry is ceil((16 + 1 + 7999 + 2)/4)*4 = 8020 bytes => 3 entries = 24060 bytes = 2 pages.
+        hub.post(1, "q", &payload);
+        hub.post(1, "q", &payload);
+        hub.post(1, "q", &payload);
+        assert!((hub.queue_usage() - (2.0 / 64.0)).abs() < 1e-12);
+
+        hub.set_max_queue_pages(128);
+        assert!((hub.queue_usage() - (2.0 / 128.0)).abs() < 1e-12);
     }
 }
