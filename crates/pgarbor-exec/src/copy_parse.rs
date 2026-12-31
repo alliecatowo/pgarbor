@@ -438,7 +438,8 @@ pub(super) fn write_trailer(buf: &mut Vec<u8>, fmt: &Fmt) {
 /// One row out (module docs). `row` holds the full row; `cols` select the slots.
 pub(super) fn format_row(ctx: &IoCtx<'_>, fmt: &Fmt, cols: &[OutCol], row: &[Datum], out: &mut Vec<u8>) -> Result<()> {
     if fmt.format == CopyFormat::Binary {
-        out.extend_from_slice(&(cols.len() as i16).to_be_bytes());
+        let ncols = i16::try_from(cols.len()).map_err(|_| PgError::new(SqlState(*b"54000"), "too many columns for binary COPY"))?;
+        out.extend_from_slice(&ncols.to_be_bytes());
         for col in cols {
             let v = row.get(col.idx).ok_or_else(|| PgError::internal("COPY output row is too short"))?;
             if v.is_null() {

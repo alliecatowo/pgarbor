@@ -62,11 +62,13 @@ use crate::tabledesc::TableDesc;
 mod epq;
 #[path = "modify_exec.rs"]
 mod exec;
+#[path = "modify_helpers.rs"]
+mod helpers;
 #[path = "modify_merge.rs"]
 mod merge;
 
 pub use epq::epq_policy;
-pub(crate) use exec::{check_routed_system, push_version, returning_input, written_by_statement};
+pub(crate) use helpers::{check_routed_system, push_version, returning_input, written_by_statement};
 pub(crate) use merge::merge_twice;
 
 /// Runtime state of one `ModifyTable` operator (module docs). Owns copies of everything it needs.

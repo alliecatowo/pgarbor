@@ -16,6 +16,8 @@ mod codec;
 mod hnsw_batch;
 #[path = "vector_index_hnsw_build.rs"]
 mod hnsw_build;
+#[path = "vector_index_hnsw_prune.rs"]
+mod hnsw_prune;
 #[path = "vector_index_hnsw_mem.rs"]
 mod hnsw_mem;
 #[path = "vector_index_hnsw_search.rs"]
