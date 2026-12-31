@@ -39,6 +39,23 @@ pub(super) struct FlatHnswGraph<'a> {
     is_fresh: bool,
 }
 
+/// Validate layer-0 neighbor capacity and node count bounds before dense HNSW build.
+fn validate_dense_build_bounds(m0: usize, n: usize) -> Result<()> {
+    if u8::try_from(m0).is_err() {
+        return Err(PgError::new(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            "HNSW layer-0 neighbor capacity exceeds u8 limit",
+        ));
+    }
+    if n >= u32::MAX as usize {
+        return Err(PgError::new(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            "HNSW node count exceeds u32 limit",
+        ));
+    }
+    Ok(())
+}
+
 /// Dense `f32` monomorphized HNSW bulk builder: flat contiguous vectors, flat `u32` layer-0
 /// adjacency + distances, exact incremental Algorithm 4 reverse pruning, and generation-stamped
 /// `visited` array.
@@ -53,18 +70,7 @@ pub(super) fn hnsw_build_dense_f32<const M: u8>(
     let n = rowids.len();
     let m = meta.m as usize;
     let m0 = m.saturating_mul(2);
-    if u8::try_from(m0).is_err() {
-        return Err(PgError::new(
-            SqlState::PROGRAM_LIMIT_EXCEEDED,
-            "HNSW layer-0 neighbor capacity exceeds u8 limit",
-        ));
-    }
-    if n >= u32::MAX as usize {
-        return Err(PgError::new(
-            SqlState::PROGRAM_LIMIT_EXCEEDED,
-            "HNSW node count exceeds u32 limit",
-        ));
-    }
+    validate_dense_build_bounds(m0, n)?;
     let ef_c = meta.ef_construction as usize;
 
     let mut levels: Vec<u32> = Vec::with_capacity(n);
