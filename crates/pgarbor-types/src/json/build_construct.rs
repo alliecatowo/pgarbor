@@ -52,16 +52,23 @@ pub(super) fn array_to_json_pretty_fn(args: &[Datum], ctx: &FuncCtx) -> Result<D
 // SQL/JSON constructors (JSON_OBJECT, JSON_ARRAY)
 // ---------------------------------------------------------------------------------------------
 
+/// Options for [`sql_json_constructor`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JsonCtorOptions {
+    pub object: bool,
+    pub absent: bool,
+    pub unique: bool,
+    pub jsonb: bool,
+}
+
 /// `JSON_OBJECT(k : v, ..)` (`object`, `args` alternate keys and values) or `JSON_ARRAY(v, ..)`.
 /// `absent` drops NULL values; `unique` rejects duplicate keys, including those of dropped values.
 pub fn sql_json_constructor(
     args: &[Datum],
     ctx: &FuncCtx,
-    object: bool,
-    absent: bool,
-    unique: bool,
-    jsonb: bool,
+    opts: JsonCtorOptions,
 ) -> Result<Datum> {
+    let JsonCtorOptions { object, absent, unique, jsonb } = opts;
     let mut kept = Vec::with_capacity(args.len());
     let mut types = Vec::with_capacity(args.len());
     if object {

@@ -585,7 +585,7 @@ fn check_even(n: usize, func: &str) -> Result<()> {
 
 #[path = "build_construct.rs"]
 mod build_construct;
-pub use self::build_construct::sql_json_constructor;
+pub use self::build_construct::{JsonCtorOptions, sql_json_constructor};
 use self::build_construct::{
     array_to_json_fn, array_to_json_pretty_fn, json_build_array_fn, json_build_array_noargs_fn,
     json_build_object_fn, json_build_object_noargs_fn, json_object_fn, json_object_two_arg_fn,

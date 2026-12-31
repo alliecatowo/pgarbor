@@ -221,7 +221,13 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
     let jsonb = ty.oid == oids::JSONB;
     with_func_ctx(&*ex.cx, &types, ty, |f| {
         let object = e.kind == JsonCtorKind::Object;
-        pgarbor_types::json::build::sql_json_constructor(&args, f, object, e.absent_on_null, e.unique_keys, jsonb)
+        let opts = pgarbor_types::json::build::JsonCtorOptions {
+            object,
+            absent: e.absent_on_null,
+            unique: e.unique_keys,
+            jsonb,
+        };
+        pgarbor_types::json::build::sql_json_constructor(&args, f, opts)
     })
 }
 

@@ -27,7 +27,11 @@ fn text(s: &str) -> Datum {
 fn absent_on_null_drops_a_null_keyed_pair_only_for_plain_json() {
     let call = |unique, jsonb| {
         with_ctx(&[TypeId::TEXT, TypeId::TEXT], |ctx| {
-            sql_json_constructor(&[Datum::Null, Datum::Null], ctx, true, true, unique, jsonb)
+            sql_json_constructor(
+                &[Datum::Null, Datum::Null],
+                ctx,
+                JsonCtorOptions { object: true, absent: true, unique, jsonb },
+            )
         })
     };
     assert_eq!(call(false, false).expect("dropped pair"), Datum::Json("{}".to_string()));
