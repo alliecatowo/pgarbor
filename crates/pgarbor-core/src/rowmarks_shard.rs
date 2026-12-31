@@ -121,7 +121,7 @@ pub(super) struct RunningSet {
 
 impl Default for RunningSet {
     fn default() -> Self {
-        let shards: Vec<RunningShard> = (0..SHARDS).map(|_| RunningShard::default()).collect();
+        let shards: Vec<RunningShard> = std::iter::repeat_with(RunningShard::default).take(SHARDS).collect();
         RunningSet { shards: shards.into_boxed_slice() }
     }
 }

@@ -120,8 +120,8 @@ impl Pager {
             path,
             page_size,
             cache: PageCache::new(cache_pages),
-            deferred: (0..DEFERRED_SHARDS).map(|_| RwLock::new(DeferredShardMap::default())).collect(),
-            in_flight: (0..DEFERRED_SHARDS).map(|_| RwLock::new(DeferredShardMap::default())).collect(),
+            deferred: std::iter::repeat_with(|| RwLock::new(DeferredShardMap::default())).take(DEFERRED_SHARDS).collect(),
+            in_flight: std::iter::repeat_with(|| RwLock::new(DeferredShardMap::default())).take(DEFERRED_SHARDS).collect(),
             write_mu: Mutex::new(()),
             deferred_count: AtomicUsize::new(0),
             deferred_bytes: AtomicU64::new(0),
@@ -151,13 +151,13 @@ impl Pager {
         }
         // Check `deferred` BEFORE `in_flight` to pair with the writer moving pages under
         // `in_flight[s].write() -> deferred[s].write()`.
-        if let Some(hit) = self
+        let hit = self
             .deferred_shard(id)
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&id.0)
-            .cloned()
-        {
+            .cloned();
+        if let Some(hit) = hit {
             return Some(hit);
         }
         if self.in_flight_count.load(Ordering::Acquire) != 0 {

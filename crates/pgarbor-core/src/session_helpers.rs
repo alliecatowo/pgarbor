@@ -41,7 +41,7 @@ struct LockWaitLog {
 
 impl std::fmt::Debug for LockWaitLog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LockWaitLog").field("enabled", &self.enabled.load(Ordering::Relaxed)).field("failures_enabled", &self.failures_enabled.load(Ordering::Relaxed)).finish()
+        f.debug_struct("LockWaitLog").field("enabled", &self.enabled.load(Ordering::Relaxed)).field("failures_enabled", &self.failures_enabled.load(Ordering::Relaxed)).finish_non_exhaustive()
     }
 }
 

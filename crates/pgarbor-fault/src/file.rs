@@ -44,7 +44,7 @@ pub struct FaultFile {
 
 impl std::fmt::Debug for FaultFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FaultFile").field("path", &self.path).field("writable", &self.writable).finish()
+        f.debug_struct("FaultFile").field("path", &self.path).field("writable", &self.writable).finish_non_exhaustive()
     }
 }
 

@@ -520,10 +520,10 @@ type WokenWaiter = (SessionId, Arc<WaitSlot>);
 
 impl LockManager {
     pub fn new() -> LockManager {
-        let shards: Vec<LockShard> = (0..LOCK_SHARDS).map(|_| LockShard::default()).collect();
-        let fp: Vec<FastPathBucket> = (0..FP_BUCKETS).map(|_| FastPathBucket::default()).collect();
+        let shards: Vec<LockShard> = std::iter::repeat_with(LockShard::default).take(LOCK_SHARDS).collect();
+        let fp: Vec<FastPathBucket> = std::iter::repeat_with(FastPathBucket::default).take(FP_BUCKETS).collect();
         let strong_rel_refs: Vec<AlignedAtomicU32> =
-            (0..STRONG_REL_BUCKETS).map(|_| AlignedAtomicU32::default()).collect();
+            std::iter::repeat_with(AlignedAtomicU32::default).take(STRONG_REL_BUCKETS).collect();
         LockManager {
             shards: shards.into_boxed_slice(),
             fp: fp.into_boxed_slice(),

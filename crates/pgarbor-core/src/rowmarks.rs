@@ -107,7 +107,7 @@ pub struct RowMarks {
 
 impl Default for RowMarks {
     fn default() -> Self {
-        let shards: Vec<RowShard> = (0..SHARDS).map(|_| RowShard::default()).collect();
+        let shards: Vec<RowShard> = std::iter::repeat_with(RowShard::default).take(SHARDS).collect();
         RowMarks {
             shards: shards.into_boxed_slice(),
             running: RunningSet::default(),

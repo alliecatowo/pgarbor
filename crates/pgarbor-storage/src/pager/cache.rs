@@ -196,11 +196,11 @@ impl PageCache {
         PageCache {
             cache_id: NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed),
             epoch: AtomicU64::new(0),
-            shards: (0..SHARDS)
-                .map(|_| AlignedShard(RwLock::new(Shard { capacity: per, ..Shard::default() })))
+            shards: std::iter::repeat_with(|| AlignedShard(RwLock::new(Shard { capacity: per, ..Shard::default() })))
+                .take(SHARDS)
                 .collect(),
             capacity: capacity_pages,
-            stripes: (0..SHARDS).map(|_| StatStripe::default()).collect(),
+            stripes: std::iter::repeat_with(StatStripe::default).take(SHARDS).collect(),
             inserts: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
         }
