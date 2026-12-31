@@ -148,9 +148,7 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
                 continue;
             }
             if let Some(count) = names.get(name).copied() {
-                let next = (count + 1..)
-                    .find(|n| !names.contains_key(&unique_rtable_name(name, *n)))
-                    .unwrap_or(count);
+                let next = next_rtable_counter(&names, name, count, count);
                 let modname = unique_rtable_name(name, next);
                 names.insert(name.clone(), next);
                 *name = modname;
@@ -174,9 +172,7 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
             if has_subquery_scan_for(&m.input, level, m.target.rt) && !m.target.table.alias.is_empty() {
                 let base = m.target.table.alias.clone();
                 let count = names.get(&base).copied().unwrap_or(0);
-                let next = (count + 1..)
-                    .find(|n| !names.contains_key(&unique_rtable_name(&base, *n)))
-                    .unwrap_or(count + 1);
+                let next = next_rtable_counter(&names, &base, count, count.saturating_add(1));
                 let modname = unique_rtable_name(&base, next);
                 names.insert(base, next);
                 names.insert(modname.clone(), 0);
@@ -201,9 +197,7 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
         );
         if is_table_scan && let Some(alias) = scan_alias(node) && !alias.is_empty() {
             if let Some(count) = names.get(alias.as_str()).copied() {
-                let next = (count + 1..)
-                    .find(|n| !names.contains_key(&unique_rtable_name(alias, *n)))
-                    .unwrap_or(count);
+                let next = next_rtable_counter(&names, alias, count, count);
                 let modname = unique_rtable_name(alias, next);
                 names.insert(alias.clone(), next);
                 *alias = modname;
@@ -246,6 +240,13 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
             *name = "*SELECT* 1_1".to_string();
         }
     }
+}
+
+fn next_rtable_counter(names: &HashMap<String, u32>, base: &str, count: u32, fallback: u32) -> u32 {
+    count
+        .checked_add(1)
+        .and_then(|start| (start..=u32::MAX).find(|n| !names.contains_key(&unique_rtable_name(base, *n))))
+        .unwrap_or(fallback)
 }
 
 fn contains_window_agg(node: &PlanNode) -> bool {

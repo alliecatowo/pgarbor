@@ -70,11 +70,10 @@ define_vrel!(
         Ok(rows)
 } scan_stream(self, ctx, req, emit) {
         let schema = self.schema()?;
-        let mut out = Vec::new();
         for oid in candidate_relids(ctx.env.snapshot(), req.oid_eq_on(0)) {
-            out.clear();
+            let mut out = Vec::new();
             push_attribute_rows(ctx, schema, oid, &mut out)?;
-            for row in out.drain(..) {
+            for row in out {
                 if emit(row)?.is_break() {
                     return Ok(());
                 }
@@ -95,12 +94,12 @@ define_vrel!(
 } scan_stream(self, ctx, req, emit) {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
-        let mut out = Vec::new();
         match req.oid_eq_on(1) {
             Some(adrelid) => {
                 if let Some(rel) = snap.relation(adrelid) {
+                    let mut out = Vec::new();
                     push_attrdef_rows(ctx.env, schema, rel, &mut out)?;
-                    for row in out.drain(..) {
+                    for row in out {
                         if emit(row)?.is_break() {
                             return Ok(());
                         }
@@ -109,9 +108,9 @@ define_vrel!(
             }
             None => {
                 for rel in snap.user_relations() {
-                    out.clear();
+                    let mut out = Vec::new();
                     push_attrdef_rows(ctx.env, schema, rel, &mut out)?;
-                    for row in out.drain(..) {
+                    for row in out {
                         if emit(row)?.is_break() {
                             return Ok(());
                         }
