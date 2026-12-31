@@ -32,3 +32,17 @@ groups:
         expr: pgarbor_cloud_backup_expiry_seconds{job="pgarbor-cloud"} - time() < 259200
         annotations:
           summary: Backup access has expired or expires within three days. Reconnect and update PGARBOR_BACKUP.
+      - alert: PGArborSlowCompute
+        expr: pgarbor_cloud_compute_p95_seconds{job="pgarbor-cloud"} > 2 and pgarbor_cloud_timed_15m{job="pgarbor-cloud"} >= 5
+        for: 1m
+        annotations:
+          summary: Compute p95 above two seconds. Check the slowest requests in Activity.
+      - alert: PGArborWriteConflicts
+        expr: pgarbor_cloud_conflict_15m{job="pgarbor-cloud"} >= 3
+        for: 1m
+        annotations:
+          summary: Three or more conflicts in 15 minutes. Refresh the project and check concurrent writers.
+      - alert: PGArborFileCapacity
+        expr: pgarbor_cloud_file_bytes{job="pgarbor-cloud"} / pgarbor_cloud_file_limit_bytes >= 0.9
+        annotations:
+          summary: The project file is at least 90% full. Download a backup before saving more data.

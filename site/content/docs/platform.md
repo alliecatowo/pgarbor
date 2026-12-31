@@ -610,6 +610,8 @@ Choose **Chart metric** to plot request volume, error rate, compute p95 or total
 
 Select a bar or choose **Inspect peak** to list the requests from that interval. Ties select the most recent peak. **Errors only** shows failed commands, conflicting writes and unavailable compute. **Refresh** fetches the latest data. **Export JSON** downloads all retained events, including those hidden by your filters. Times in the export are Unix seconds and elapsed durations are milliseconds.
 
+**Project warnings** checks the last 15 minutes of retained events when you open or refresh Activity. Select a warning to isolate failed, conflicting, interrupted or slow requests. The slow request list includes calls above two seconds. Warnings use the full project sample even when you filter the chart. To receive notifications while the editor is closed, [install the health workflow](#monitor-with-github-actions) or [run Alertmanager](#send-alerts-to-slack-or-a-webhook).
+
 The log keeps up to 240 events for the current project, starting when activity tracking was enabled. It records operation type, outcome, timing and result row count. For GitHub checks and PR previews it includes the repository name. Preview names remain in activity after the copy expires. For team edits and preview reviews it also records the username, team and source branch. SQL text, returned values and error messages are excluded. A request that started but has no recorded outcome after one minute appears as **Unconfirmed**. Check your saved state before repeating a write. Early rejections such as invalid requests or an already stale revision do not consume compute and stay out of the log. Deleting the project clears its activity.
 
 #### Investigate a slow or failed request
@@ -648,7 +650,7 @@ Open [project health](http://127.0.0.1:3002/d/pgarbor-cloud) as **admin** with t
 
 ### Send metrics to Datadog
 
-Run a dedicated OpenTelemetry Collector on a machine you control. Once per minute it reads your hosted metrics and forwards up to 24 gauges to the [Datadog US1 OTLP intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). It runs independently of Grafana. Check your Datadog plan for custom metrics charges before enabling it.
+Run a dedicated OpenTelemetry Collector on a machine you control. Once per minute it reads your hosted metrics and forwards up to 25 gauges to the [Datadog US1 OTLP intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). It runs independently of Grafana. Check your Datadog plan for custom metrics charges before enabling it.
 
 The [relay configuration](https://github.com/alliecatowo/pgarbor/blob/main/console/ops/hosted/datadog.yaml) allows project health, backup and token timing, storage, and account usage. It strips metric labels and sets the service name to `pgarbor-cloud`. Pick a unique, opaque alias for each project. Avoid customer names and personal data. SQL, row values, branch names and repository names stay out of this feed.
 
@@ -686,13 +688,13 @@ Check PGArbor without running a collector. The workflow fails when it cannot ver
 4. Enable [GitHub Actions failure notifications](https://docs.github.com/en/actions/concepts/workflows-and-actions/notifications-for-workflow-runs). Run again with **Fail deliberately** selected. The drill fails without requesting metrics. Confirm you receive the notification. Scheduled notifications go to the workflow creator or the last person who changed the cron schedule. The manual drill tests your own notification settings.
 5. Set repository variable `PGARBOR_HEALTH_ENABLED` to `true` to request a run every ten minutes, up to 144 runs per day. Check your Actions allowance first. Verify a scheduled run actually finishes. GitHub can delay or skip runs, and a missing run cannot report its own failure.
 
-The check flags unconfirmed or overdue backups, credentials with less than three days left, file or daily SQL usage at 90%, interrupted compute and five or more failed requests in the last 15 minutes. One sample is enough to fail a run. Short incidents can fall between samples. Repeated failures can generate repeated notifications. For sustained alerts and recovery notices use [Alertmanager](#send-alerts-to-slack-or-a-webhook).
+The check flags unconfirmed or overdue backups, credentials with less than three days left, file or daily SQL usage at 90%, interrupted compute, five failures, three conflicts or compute p95 above two seconds across at least five timed calls in 15 minutes. The minimum sample applies to latency only. Update previously installed workflows from the console to get the new checks. One sample is enough to fail a run. Short incidents can fall between samples. Repeated failures can generate repeated notifications. For sustained alerts and recovery notices use [Alertmanager](#send-alerts-to-slack-or-a-webhook).
 
 To rotate, replace the secret with a new token and verify a successful read before revoking the old token. To stop, disable the workflow in Actions, revoke the token in PGArbor and delete the secret.
 
 ### Send alerts to Slack or a webhook
 
-The local monitor evaluates seven rules. Delivery is off by default. Run the monitor on a machine that stays online. For a production on-call rotation, monitor that machine independently.
+The local monitor evaluates ten rules. Delivery is off by default. Run the monitor on a machine that stays online. For a production on-call rotation, monitor that machine independently.
 
 | Alert | When it fires | First check |
 |---|---|---|
@@ -701,6 +703,9 @@ The local monitor evaluates seven rules. Delivery is off by default. Run the mon
 | Daily budget | At least 90% used | Check **Usage** before launching more jobs. |
 | Compute interrupted | An unavailable or unconfirmed request in the last 15 minutes persists in the metrics for a minute | Check the latest save before retrying a write. |
 | Repeated failures | At least five failed requests in 15 minutes for a full minute | Open **Activity → Errors only** and inspect recent changes. |
+| Slow compute | Compute p95 above two seconds across at least five timed calls in 15 minutes, sustained for a minute | Inspect slow requests in **Activity**. Timings cover compute only. |
+| Write conflicts | At least three conflicts in 15 minutes for a full minute | Refresh the saved revision and check concurrent writers. |
+| File capacity | Current project file at least 90% full | Download a backup before saving more data. |
 | Backup missing | An attempt has gone 15 minutes without confirmation, or a configured schedule has gone 36 hours without a confirmed upload | Check the [workflow](#schedule-daily-backups), download the artifact if present and test a restore. Check for a failed confirmation step before retrying. |
 | Backup access expiring | The backup grant has expired or has fewer than three days left | Reauthorize in **Back up & verify** and replace the repository variable. |
 

@@ -248,7 +248,50 @@ try {
   if (process.argv.includes("--stack")) {
     expect(baseURL).toBe("https://pgarbor.vercel.app");
     await (await import("./metrics-stack.mjs")).check(rotated);
-  } else expect((await read(rotated)).status).toBe(200);
+  } else {
+    // Generate real failed calls on the disposable project. No writes.
+    for (let i = 0; i < 5; i++) {
+      const result = await api.post("/api/free/workspace/query", {
+        headers,
+        data: {
+          branch: "main",
+          sql: "SELECT * FROM absent_fixture",
+          save: false,
+        },
+      });
+      expect(result.status()).toBe(422);
+    }
+    const sample = await read(rotated);
+    expect(sample.status).toBe(200);
+    const text = await sample.text();
+    expect(text).toContain("pgarbor_cloud_timed_15m 5\n");
+    expect(checkHealth(text, { alarm: true })).toContain(
+      "Five or more failures",
+    );
+    await page.reload();
+    await click("Activity");
+    const warnings = page.getByRole("region", { name: "Project warnings" });
+    await expect(warnings).toContainText("5 failed requests");
+    await click("Inspect failed requests");
+    const report = page.getByRole("dialog");
+    await expect(
+      report.locator('[aria-label="Request list"] code'),
+    ).toHaveCount(5);
+    await expect(report.getByLabel("UTC intervals")).toHaveValue("hour");
+    await expect(
+      report.getByText(/Failed requests · last 15 minutes/),
+    ).toBeVisible();
+    expect(
+      await report.evaluate((d) => d.scrollWidth <= d.clientWidth + 1),
+    ).toBe(true);
+    await click("Reset filters");
+    await expect(
+      report.getByText(/Failed requests · last 15 minutes/),
+    ).toHaveCount(0);
+    console.log(
+      "Project warnings, workflow sample and filtered request IDs passed",
+    );
+  }
   expect((await api.delete("/api/free/workspace", { headers })).status()).toBe(
     204,
   );

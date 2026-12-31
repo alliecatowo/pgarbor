@@ -87,6 +87,11 @@ jobs:
             check(read("file_bytes") >= capacity * 0.9, "The project file is at least 90% full.");
             check(read("unavailable_15m") + read("unconfirmed_15m") > 0,
               "Cloud SQL interrupted. Check the latest save before retrying writes.");
+            check(read("conflict_15m") >= 3, "Three or more conflicts in 15 minutes. Check concurrent writers.");
+            const timed = read("timed_15m", read("requests_15m", 240));
+            const latency = values.get("compute_p95_seconds");
+            if (timed ? !Number.isFinite(latency) || latency < 0 : latency !== undefined) throw Error();
+            check(timed >= 5 && latency > 2, "Compute p95 above two seconds. Check the slowest requests in Activity.");
             check(read("failed_15m") >= 5, "Five or more failures in 15 minutes. Check Activity.");
           }
           try { await inspect(); } catch {

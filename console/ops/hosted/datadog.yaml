@@ -16,7 +16,7 @@ receivers:
             - targets: [pgarbor.vercel.app]
           metric_relabel_configs:
             - source_labels: [__name__]
-              regex: pgarbor_cloud_(backup_configured|backup_overdue|backup_stalled|backup_expiry_seconds|backup_confirmed_seconds|response_bytes_today|file_bytes|retained_image_bytes|preview_bytes|staged_bytes|file_limit_bytes|requests_today|daily_limit|restore_points|protected_checkpoint|active_editors|token_expiry_seconds|requests_15m|failed_15m|conflict_15m|unavailable_15m|unconfirmed_15m|window_full|compute_p95_seconds)
+              regex: pgarbor_cloud_(backup_configured|backup_overdue|backup_stalled|backup_expiry_seconds|backup_confirmed_seconds|response_bytes_today|file_bytes|retained_image_bytes|preview_bytes|staged_bytes|file_limit_bytes|requests_today|daily_limit|restore_points|protected_checkpoint|active_editors|token_expiry_seconds|requests_15m|failed_15m|conflict_15m|unavailable_15m|unconfirmed_15m|window_full|timed_15m|compute_p95_seconds)
               action: keep
             - regex: __name__|job|instance
               action: labelkeep

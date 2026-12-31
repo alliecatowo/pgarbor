@@ -3,6 +3,10 @@
 import { ActivityChart } from "./activity-chart";
 import {
   incidentReport,
+  conditions,
+  healthSignals,
+  inCondition,
+  type Condition,
   issue,
   trends,
   summarize,
@@ -82,7 +86,9 @@ export default function CloudActivity({
   const [metric, changeMetric] = useState<Metric>("requests");
   const [period, changePeriod] = useState<Period>("day");
   const [operation, chooseOperation] = useState("");
+  const [signal, setSignal] = useState<Condition>();
   function reset() {
+    setSignal(undefined);
     changeMetric("requests");
     changePeriod("day");
     chooseOperation("");
@@ -112,8 +118,10 @@ export default function CloudActivity({
   const events = usage?.events ?? [];
 
   const prefix = search.trim().toLowerCase();
+  const signals = healthSignals(events, usage?.now ?? 0);
   const matching = events.filter(
     (e) =>
+      (!signal || inCondition(e, usage?.now ?? 0, signal)) &&
       (!operation || e.operation === operation) &&
       (!source || (e.editor || e.reviewer ? "team" : e.source) === source) &&
       (!prefix || e.requestId?.startsWith(prefix)),
@@ -129,6 +137,7 @@ export default function CloudActivity({
     visible.sort((a, b) => (b[order] ?? -1) - (a[order] ?? -1));
   const stats = summarize(visible);
   const filtered = !!(
+    signal ||
     operation ||
     metric !== "requests" ||
     period !== "day" ||
@@ -203,6 +212,57 @@ export default function CloudActivity({
                   </div>
                 </div>
               </div>
+              {(signals.length > 0 || usage.bytes >= 1048576 * 0.9) && (
+                <section
+                  className="grid gap-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-950"
+                  aria-label="Project warnings"
+                >
+                  <strong>Project warnings · last 15 minutes</strong>
+                  {usage.bytes >= 1048576 * 0.9 && (
+                    <p>
+                      Project file at least 90% full. Download a backup before
+                      saving more data.
+                    </p>
+                  )}
+                  {signals.map(({ condition, message }) => (
+                    <div
+                      key={condition}
+                      className="flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <p className="min-w-0 flex-1 basis-56">{message}</p>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => {
+                          reset();
+                          setSignal(condition);
+                          changePeriod("hour");
+                          if (condition === "slow") {
+                            changeMetric("p95");
+                            sortBy("elapsed");
+                          }
+                        }}
+                      >
+                        Inspect {conditions[condition].toLowerCase()}
+                      </Button>
+                    </div>
+                  ))}
+                  <a
+                    className="underline"
+                    target="_blank"
+                    rel="noopener"
+                    href="/docs/platform/#send-alerts-to-slack-or-a-webhook"
+                  >
+                    Set up background notifications ↗
+                  </a>
+                </section>
+              )}
+              {signal && (
+                <p className="text-sm font-semibold">
+                  {conditions[signal]} · last 15 minutes{" "}
+                  {signal === "slow" && "· above 2 s"}
+                </p>
+              )}
               {usage.used >= 108 && (
                 <p
                   role="status"
@@ -348,6 +408,7 @@ export default function CloudActivity({
               </dl>
               <div
                 key={JSON.stringify([
+                  signal,
                   operation,
                   order,
                   source,
