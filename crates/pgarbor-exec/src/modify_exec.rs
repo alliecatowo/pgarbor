@@ -119,6 +119,17 @@ impl ModifyTableOp {
         if ex.txn().has_other_key_locks_with_prefixes(&prefix_refs) {
             return Ok(None);
         }
+        let Some(next_td) = td.oid.checked_add(1) else {
+            return Ok(None);
+        };
+        let Some(idx_ranges) = td
+            .indexes
+            .iter()
+            .map(|idx| Some((idx.oid.to_be_bytes(), idx.oid.checked_add(1)?.to_be_bytes())))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
         // Upgrade table lock to Exclusive (NoWait) so no concurrent writer can slip in between
         // count_prefix_range and delete_range or modify rows covered by RangeDelete without seeing
         // per-row locks; concurrent SELECT (AccessShare) readers remain unblocked.
@@ -127,7 +138,7 @@ impl ModifyTableOp {
         }
 
         let heap_start = td.oid.to_be_bytes();
-        let heap_end = (td.oid + 1).to_be_bytes();
+        let heap_end = next_td.to_be_bytes();
         let count = ex.txn().count_prefix_range(&heap_start, &heap_end)?;
         if count == 0 {
             ex.txn().unlock_relation(td.oid, LockMode::Exclusive)?;
@@ -137,16 +148,14 @@ impl ModifyTableOp {
         } else {
             ex.txn().write_xid();
             ex.txn().delete_range(&heap_start, &heap_end)?;
-            for idx in &td.indexes {
-                let s = idx.oid.to_be_bytes();
-                let e = (idx.oid + 1).to_be_bytes();
-                ex.txn().delete_range(&s, &e)?;
+            for (s, e) in &idx_ranges {
+                ex.txn().delete_range(s, e)?;
             }
             let pos_lo = pgarbor_common::rowver::positions_key(td.oid);
-            let pos_hi = pgarbor_common::rowver::positions_key(td.oid + 1);
+            let pos_hi = pgarbor_common::rowver::positions_key(next_td);
             ex.txn().delete_range(&pos_lo, &pos_hi)?;
             let gap_lo = pgarbor_common::rowver::vacated_key(td.oid, 0);
-            let gap_hi = pgarbor_common::rowver::vacated_key(td.oid + 1, 0);
+            let gap_hi = pgarbor_common::rowver::vacated_key(next_td, 0);
             ex.txn().delete_range(&gap_lo[..12], &gap_hi[..12])?;
             let (spc_lo, spc_hi) = crate::heap_space::record_range(td.oid);
             if let std::ops::Bound::Excluded(hi) = spc_hi {

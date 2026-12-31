@@ -176,22 +176,20 @@ pub fn generate(spec: &WorkloadSpec) -> Result<Vec<WorkOp>> {
                     };
                     roots.insert(name.clone());
                     ops.push(WorkOp::CreateRoot { name, from });
-                    in_txn = true;
                 } else {
                     ops.push(gen_put(&mut rng, spec, &roots)?);
-                    in_txn = true;
                 }
+                in_txn = true;
             }
             Kind::DropRoot => {
                 if roots.len() > 1 {
                     let name = pick_root(&mut rng, &roots)?;
                     roots.remove(&name);
                     ops.push(WorkOp::DropRoot { name });
-                    in_txn = true;
                 } else {
                     ops.push(gen_put(&mut rng, spec, &roots)?);
-                    in_txn = true;
                 }
+                in_txn = true;
             }
             Kind::Compact | Kind::Reopen => {
                 if in_txn {

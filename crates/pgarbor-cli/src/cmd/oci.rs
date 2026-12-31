@@ -359,7 +359,6 @@ fn mask_database_to_temp(src_path: &Path, dst_path: &Path, rules: &MaskRules, sa
 fn finalize_output(src: &Path, dst: &Path, force: bool) -> CliResult<()> {
     if force {
         fs::rename(src, dst).map_err(|e| CliError::io(&format!("could not move restored database to \"{}\"", dst.display()), &e))?;
-        remove_wal_sidecars(dst);
     } else {
         fs::hard_link(src, dst).map_err(|e| {
             if e.kind() == std::io::ErrorKind::AlreadyExists {
@@ -368,8 +367,8 @@ fn finalize_output(src: &Path, dst: &Path, force: bool) -> CliResult<()> {
                 CliError::io(&format!("could not place restored database at \"{}\"", dst.display()), &e)
             }
         })?;
-        remove_wal_sidecars(dst);
     }
+    remove_wal_sidecars(dst);
     Ok(())
 }
 

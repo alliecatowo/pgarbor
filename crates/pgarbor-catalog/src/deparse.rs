@@ -331,15 +331,13 @@ fn column_name(env: &CatalogEnv, table: Oid, attnum: i16) -> Result<String> {
 fn decompile_columns(env: &CatalogEnv, table: Oid, cols: &[i16], with_period: bool, out: &mut String) -> Result<()> {
     for (j, a) in cols.iter().enumerate() {
         let name = quote_identifier(&column_name(env, table, *a)?)?;
-        if j == 0 {
-            out.push_str(&name);
-        } else {
+        if j > 0 {
             out.push_str(", ");
             if with_period && j == cols.len() - 1 {
                 out.push_str("PERIOD ");
             }
-            out.push_str(&name);
         }
+        out.push_str(&name);
     }
     Ok(())
 }

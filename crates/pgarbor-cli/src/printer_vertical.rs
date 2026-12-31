@@ -301,17 +301,12 @@ pub fn aligned_vertical(t: &Table, style: &Style, output_columns: usize) -> Stri
                 if border == 2 {
                     out.push_str(&dformat.right);
                 }
-                out.push('\n');
-            } else {
-                if border < 2 {
-                    out.push('\n');
-                } else {
-                    pad(&mut out, dwidth);
-                    out.push(' ');
-                    out.push_str(&dformat.right);
-                    out.push('\n');
-                }
+            } else if border >= 2 {
+                pad(&mut out, dwidth);
+                out.push(' ');
+                out.push_str(&dformat.right);
             }
+            out.push('\n');
         }
     }
     if border == 2 {

@@ -312,12 +312,6 @@ pub(super) fn write_general_bulk_rows(
 
     if use_packed {
         ex.txn().put_sorted_packed(key_offsets, val_offsets, keys, vals)?;
-        for &(rowid, slot, moved) in new_rows {
-            if moved {
-                let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
-                crate::row_order::place(ex.cx, td.oid, rowid, &header)?;
-            }
-        }
     } else {
         let mut heap_entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(n);
         for (i, row) in rows.iter().enumerate() {
@@ -342,11 +336,11 @@ pub(super) fn write_general_bulk_rows(
             ex.txn().note_composite_versions();
         }
         ex.txn().put_sorted_fresh(heap_entries)?;
-        for &(rowid, slot, moved) in new_rows {
-            if moved {
-                let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
-                crate::row_order::place(ex.cx, td.oid, rowid, &header)?;
-            }
+    }
+    for &(rowid, slot, moved) in new_rows {
+        if moved {
+            let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
+            crate::row_order::place(ex.cx, td.oid, rowid, &header)?;
         }
     }
     Ok(())

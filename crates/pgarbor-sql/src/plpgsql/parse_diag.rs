@@ -105,8 +105,8 @@ impl<'a> Parser<'a> {
         }
         let t = self.peek().cloned().ok_or_else(|| self.msg_here("unexpected end of function definition"))?;
         let mut term_is_using = false;
+        self.pos += 1;
         if t.kind == TokKind::Str {
-            self.pos += 1;
             let format = t.text.clone();
             let mut args = Vec::new();
             let mut tok = self.next().ok_or_else(|| self.syntax_here())?;
@@ -141,10 +141,8 @@ impl<'a> Parser<'a> {
             }
             what = RaiseWhat::Format { format, args };
         } else if t.is_word("using") {
-            self.pos += 1;
             term_is_using = true;
         } else {
-            self.pos += 1;
             if t.is_word("sqlstate") {
                 let s = self.next().ok_or_else(|| self.syntax_here())?;
                 if s.kind != TokKind::Str {

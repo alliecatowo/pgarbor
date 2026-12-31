@@ -247,18 +247,12 @@ pub(super) fn decode_number(
             }
         }
         YM_M => {
-            if have_text_month {
-                if flen >= 3 && *is2digits {
-                    tmask = M_DAY;
-                    tm.mday = tm.year;
-                    tm.year = val;
-                    *is2digits = false;
-                } else {
-                    tmask = M_DAY;
-                    tm.mday = val;
-                }
+            tmask = M_DAY;
+            if have_text_month && flen >= 3 && *is2digits {
+                tm.mday = tm.year;
+                tm.year = val;
+                *is2digits = false;
             } else {
-                tmask = M_DAY;
                 tm.mday = val;
             }
         }

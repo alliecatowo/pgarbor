@@ -368,7 +368,6 @@ pub(super) fn try_apply_run_single_leaf(sink: &mut dyn PageSink, root: PageId, r
             drop(parent_page);
             let new_parent = sink.cow_write(parent_id, PageKind::Internal, patched)?;
             cur_pieces[0].1 = new_parent;
-            last_child_id = parent_id;
         } else {
             cur_pieces = crate::btree::apply::splice_internal_child(
                 sink,
@@ -377,8 +376,8 @@ pub(super) fn try_apply_run_single_leaf(sink: &mut dyn PageSink, root: PageId, r
                 cur_pieces,
                 cur_append,
             )?;
-            last_child_id = parent_id;
         }
+        last_child_id = parent_id;
     }
     if cur_pieces.len() == 1 {
         return Ok(Some(cur_pieces[0].1));

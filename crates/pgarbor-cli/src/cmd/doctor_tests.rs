@@ -59,14 +59,10 @@ fn fix_cleans_unlocked_leftovers_and_skips_locked_files() {
 
     #[cfg(unix)]
     {
-        use std::os::unix::io::AsRawFd;
         let locked_tmp = dir.join("fix.pga.compact-tmp");
         fs::write(&locked_tmp, b"active").expect("write active tmp");
         let file = OpenOptions::new().read(true).write(true).open(&locked_tmp).expect("open tmp");
-        // SAFETY: `file` is an open `File` kept alive until `drop(file)` below, so `as_raw_fd()`
-        // yields a valid descriptor; `flock` takes integer arguments and touches no user memory.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        assert_eq!(rc, 0, "flock failed");
+        file.try_lock().expect("try_lock failed");
         let mut actions2 = Vec::new();
         cleanup_leftovers(&db, &mut actions2);
         assert!(locked_tmp.exists(), "locked temp file must not be deleted");

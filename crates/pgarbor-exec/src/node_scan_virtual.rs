@@ -228,10 +228,10 @@ impl VirtualScanSource {
                 } else {
                     let filter_expr = self.filter.clone();
                     let pure = filter_expr.as_ref().and_then(|f| compile_pure_qual(ex, f));
+                    let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
+                    let env = ex.cx.se.env.as_of_snapshot();
+                    let ctx = ScanContext { env: &env, session: &info, io_config: &ex.cx.se.io };
                     if let Some(pure) = pure {
-                        let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
-                        let env = ex.cx.se.env.as_of_snapshot();
-                        let ctx = ScanContext { env: &env, session: &info, io_config: &ex.cx.se.io };
                         let width = self.width;
                         let mut matched = Vec::with_capacity(limit.min(64));
                         let mut stream_err: Option<PgError> = None;
@@ -266,9 +266,6 @@ impl VirtualScanSource {
                         self.filter_applied = true;
                         matched
                     } else {
-                        let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
-                        let env = ex.cx.se.env.as_of_snapshot();
-                        let ctx = ScanContext { env: &env, session: &info, io_config: &ex.cx.se.io };
                         vrel_scan_limit(&ctx, self.oid, &ScanRequest { eq }, None)?
                     }
                 }

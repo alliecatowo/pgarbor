@@ -469,13 +469,10 @@ impl<'e> Printer<'e> {
             sep = ", ";
             if self.pretty && target.starts_with('\n') {
                 self.strip_trailing_spaces();
-                self.buf.push_str(&target);
-            } else {
-                if self.pretty && colno > 1 && (last_multiline || self.overflows(&target)) {
-                    self.keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
-                }
-                self.buf.push_str(&target);
+            } else if self.pretty && colno > 1 && (last_multiline || self.overflows(&target)) {
+                self.keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
             }
+            self.buf.push_str(&target);
             last_multiline = target.contains('\n');
         }
         Ok(())

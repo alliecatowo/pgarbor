@@ -153,12 +153,11 @@ impl QueryInt {
             let (left, right) = children[i];
             if item == Item::Not {
                 out.push('!');
-                steps.push(Step::Node(left, Some(item)));
             } else {
                 steps.push(Step::Node(right, Some(item)));
                 steps.push(Step::Text(if item == Item::And { " & " } else { " | " }));
-                steps.push(Step::Node(left, Some(item)));
             }
+            steps.push(Step::Node(left, Some(item)));
         }
         out
     }

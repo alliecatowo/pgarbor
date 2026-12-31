@@ -306,9 +306,8 @@ impl HnswSearch {
                 batch.push((cur.dist, cur.id));
                 self.scanned += 1;
             }
-            let neighbors = if let Some(cached) = self.node_l0_cache.remove(&cur.id) {
+            if let Some(cached) = self.node_l0_cache.remove(&cur.id) {
                 l0_scratch = cached;
-                l0_scratch.as_slice()
             } else {
                 let Some(bytes) = ex.txn().get(&node_key_stack(self.idx_oid, cur.id))? else {
                     continue;
@@ -318,8 +317,8 @@ impl HnswSearch {
                     continue;
                 };
                 decode_neighbor_ids(raw_l0, &mut l0_scratch);
-                l0_scratch.as_slice()
-            };
+            }
+            let neighbors = l0_scratch.as_slice();
             for &nb_id in neighbors {
                 if !self.visited.insert(nb_id) {
                     continue;

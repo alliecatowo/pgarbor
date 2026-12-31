@@ -110,22 +110,21 @@ impl<'a> Cursor<'a> {
     /// A zone name: `<...>`, or any run of bytes up to a digit, sign or comma. It may be empty
     /// (`123` is 123 hours west), as in PostgreSQL's copy of the tz code.
     fn name(&mut self) -> Option<String> {
-        let start;
-        let end;
-        if self.eat(b'<') {
-            start = self.at;
+        let quoted = self.eat(b'<');
+        let start = self.at;
+        let end = if quoted {
             while self.peek()? != b'>' {
                 self.at += 1;
             }
-            end = self.at;
+            let end = self.at;
             self.at += 1;
+            end
         } else {
-            start = self.at;
             while self.peek().is_some_and(|c| !(c.is_ascii_digit() || matches!(c, b',' | b'+' | b'-'))) {
                 self.at += 1;
             }
-            end = self.at;
-        }
+            self.at
+        };
         Some(String::from_utf8_lossy(&self.bytes[start..end]).into_owned())
     }
     fn rule_day(&mut self) -> Option<(RuleDay, i64)> {

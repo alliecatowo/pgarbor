@@ -191,11 +191,10 @@ pub(crate) fn leaf_apply_ops_raw(
             match (s.vtag, op_v) {
                 (VTAG_INLINE, Some(val)) if val.len() <= max_inline => {
                     let old_val = &payload[s.val_start as usize..s.val_start as usize + s.vlen as usize];
+                    new_count += 1;
                     if old_val == val {
-                        new_count += 1;
                         new_cell_bytes += cell_end - cell_start;
                     } else {
-                        new_count += 1;
                         new_cell_bytes += LEAF_CELL_OVERHEAD + op_k.len() + val.len();
                         changed = true;
                     }

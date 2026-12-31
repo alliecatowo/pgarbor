@@ -373,17 +373,14 @@ impl RowSource for SeqScanSource {
             } else {
                 let before_io = pgarbor_common::iocounts::current();
                 let before_pages = before_io.hits + before_io.local_hits + before_io.reads + before_io.local_reads;
-                let item = if let Some(sample) = self.sample.as_mut().filter(|s| s.uses_block_sampling()) {
-                    let pages = crate::stat_counts::mark_pages();
-                    let next = sample.next_block_row(ex, &self.td)?.map(|(rowid, version, row)| {
+                let pages = crate::stat_counts::mark_pages();
+                let next = if let Some(sample) = self.sample.as_mut().filter(|s| s.uses_block_sampling()) {
+                    sample.next_block_row(ex, &self.td)?.map(|(rowid, version, row)| {
                         *out = row;
                         (rowid, version)
-                    });
-                    pages.count(&self.reads, Some(&self.td));
-                    next
+                    })
                 } else {
-                    let pages = crate::stat_counts::mark_pages();
-                    let next = match &mut self.found {
+                    match &mut self.found {
                         Some(found) => match found.pop_front() {
                             Some(rowid) => match rowstore::get_row_for_query_into(ex, &self.td, rowid, out)? {
                                 Some(version) => Some((rowid, version)),
@@ -392,10 +389,10 @@ impl RowSource for SeqScanSource {
                             None => None,
                         },
                         None => self.cursor.next_for_scan_into(ex, &self.td, self.needed.as_deref(), out)?,
-                    };
-                    pages.count(&self.reads, Some(&self.td));
-                    next
+                    }
                 };
+                pages.count(&self.reads, Some(&self.td));
+                let item = next;
                 let after_io = pgarbor_common::iocounts::current();
                 let after_pages = after_io.hits + after_io.local_hits + after_io.reads + after_io.local_reads;
                 self.pages_counted = self.pages_counted.saturating_add(after_pages.saturating_sub(before_pages));
