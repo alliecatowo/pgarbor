@@ -425,6 +425,18 @@ impl Engine {
     pub fn set_wal_sync_method(&self, method: pgarbor_storage::WalSyncMethod) {
         self.container.set_wal_sync_method(method);
     }
+    /// Snapshot of WAL, file-descriptor, and page-integrity GUC settings.
+    pub fn wal_settings(&self) -> pgarbor_storage::WalSettings {
+        self.container.wal_settings()
+    }
+    /// Apply startup-only (`Postmaster`) WAL and file-handle limits.
+    pub fn set_wal_postmaster_settings(&self, settings: pgarbor_storage::WalPostmasterSettings) {
+        self.container.set_wal_postmaster_settings(settings);
+    }
+    /// Apply reloadable (`Superuser`) WAL and page-integrity settings.
+    pub fn set_wal_superuser_settings(&self, settings: pgarbor_storage::WalSuperuserSettings) {
+        self.container.set_wal_superuser_settings(settings);
+    }
     pub fn branches(&self) -> &BranchManager {
         &self.branches
     }

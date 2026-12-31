@@ -18,6 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const DEFAULT_MAX_NOTIFY_QUEUE_PAGES: u64 = 1_048_576;
+const DEFAULT_NOTIFY_BUFFERS: u64 = 16;
+const MIN_NOTIFY_BUFFERS: u64 = 16;
+const MAX_NOTIFY_BUFFERS: u64 = 131_072;
 const NOTIFY_PAGE_SIZE: u64 = 8192;
 
 use pgarbor_common::{PgError, Result, SqlState};
@@ -48,6 +51,8 @@ pub struct NotifyHub {
     has_pending: AtomicBool,
     /// Configured `max_notify_queue_pages` Postmaster GUC (PG default `1_048_576`).
     max_queue_pages: AtomicU64,
+    /// Configured `notify_buffers` Postmaster GUC in 8 KiB pages (PG default `16`, range `16..=131_072`).
+    notify_buffers: AtomicU64,
 }
 
 impl Default for NotifyHub {
@@ -57,6 +62,7 @@ impl Default for NotifyHub {
             has_listeners: AtomicBool::new(false),
             has_pending: AtomicBool::new(false),
             max_queue_pages: AtomicU64::new(DEFAULT_MAX_NOTIFY_QUEUE_PAGES),
+            notify_buffers: AtomicU64::new(DEFAULT_NOTIFY_BUFFERS),
         }
     }
 }
@@ -180,6 +186,21 @@ impl NotifyHub {
     /// Total notification queue capacity in bytes (`max_queue_pages * 8192`).
     pub fn queue_capacity_bytes(&self) -> u64 {
         self.max_queue_pages().saturating_mul(NOTIFY_PAGE_SIZE)
+    }
+
+    /// Set `notify_buffers` in 8 KiB pages (PG Postmaster GUC, default `16`, range `16..=131_072`).
+    pub fn set_notify_buffers(&self, pages: u64) {
+        self.notify_buffers.store(pages.clamp(MIN_NOTIFY_BUFFERS, MAX_NOTIFY_BUFFERS), Ordering::Release);
+    }
+
+    /// Current `notify_buffers` setting in 8 KiB pages.
+    pub fn notify_buffers(&self) -> u64 {
+        self.notify_buffers.load(Ordering::Acquire)
+    }
+
+    /// Total `notify_buffers` pool size in bytes.
+    pub fn notify_buffer_bytes(&self) -> u64 {
+        self.notify_buffers().saturating_mul(NOTIFY_PAGE_SIZE)
     }
 
     /// The part of PostgreSQL's notification queue in use: the whole pages the slowest listener has
@@ -439,5 +460,19 @@ mod tests {
 
         hub.set_max_queue_pages(128);
         assert!((hub.queue_usage() - (2.0 / 128.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn notify_buffers_clamps_and_reports_bytes() {
+        let hub = NotifyHub::new();
+        assert_eq!(hub.notify_buffers(), 16);
+        assert_eq!(hub.notify_buffer_bytes(), 16 * 8192);
+        hub.set_notify_buffers(2);
+        assert_eq!(hub.notify_buffers(), 16);
+        hub.set_notify_buffers(48);
+        assert_eq!(hub.notify_buffers(), 48);
+        assert_eq!(hub.notify_buffer_bytes(), 48 * 8192);
+        hub.set_notify_buffers(500_000);
+        assert_eq!(hub.notify_buffers(), 131_072);
     }
 }

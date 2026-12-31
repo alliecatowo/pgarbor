@@ -47,6 +47,7 @@ pub mod pager;
 pub mod pg_bridge;
 pub mod roots;
 pub mod wal;
+pub mod wal_config;
 
 pub use batch::WriteBatch;
 pub use btree::{DeleteResult, PutResult, RangeIter};
@@ -70,3 +71,6 @@ pub use io::{
 pub use io::{OsFile, OsVfs};
 pub use pager::{Page, PageCache, PageRef, PageSink, PageSource, Pager};
 pub use roots::{NamedRoot, NoNestedRoots, PrefixU64Roots, RootResolver};
+pub use wal_config::{
+    AtomicWalSettings, WalCompression, WalPostmasterSettings, WalSettings, WalSuperuserSettings,
+};

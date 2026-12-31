@@ -533,10 +533,11 @@ pub fn alter_system_in_db(db: &Database, auto_conf_path: Option<&Path>, op: Alte
     Ok(())
 }
 
-/// Validated engine-level SIGHUP settings ready to apply atomically.
+/// Validated engine-level SIGHUP/superuser/user settings ready to apply atomically.
 struct EngineSighupSettings {
     wal_sync_method: pgarbor_storage::WalSyncMethod,
     checkpointer: pgarbor_core::checkpointer_config::CheckpointerSettings,
+    wal_superuser: pgarbor_storage::WalSuperuserSettings,
     pred_lock_per_rel: i64,
     pred_lock_per_page: i64,
 }
@@ -545,6 +546,15 @@ fn parse_sighup_int(name: &str, value: &str) -> Result<i64> {
     let def = find_def(name)
         .ok_or_else(|| PgError::internal(format!("missing GUC definition for \"{name}\"")))?;
     crate::guc_value::parse_int(def, value)
+}
+
+fn parse_sighup_bool(name: &str, value: &str) -> Result<bool> {
+    crate::guc_value::parse_bool(value)?.ok_or_else(|| {
+        PgError::new(
+            SqlState::INVALID_PARAMETER_VALUE,
+            format!("parameter \"{name}\" requires a Boolean value"),
+        )
+    })
 }
 
 fn parse_sighup_real(name: &str, value: &str) -> Result<f64> {
@@ -560,6 +570,7 @@ fn parse_engine_sighup_settings(
 ) -> Result<EngineSighupSettings> {
     let mut wal_sync_method = default_wal_sync_method;
     let mut checkpointer = pgarbor_core::checkpointer_config::CheckpointerSettings::default();
+    let mut wal_superuser = pgarbor_storage::WalSuperuserSettings::default();
     let mut pred_lock_per_rel: i64 = -2;
     let mut pred_lock_per_page: i64 = 2;
     for (k, v) in entries {
@@ -573,6 +584,18 @@ fn parse_engine_sighup_settings(
             checkpointer.checkpoint_completion_target = parse_sighup_real("checkpoint_completion_target", v)?;
         } else if k.eq_ignore_ascii_case("checkpoint_flush_after") {
             checkpointer.checkpoint_flush_after_blocks = parse_sighup_int("checkpoint_flush_after", v)?.max(0) as u64;
+        } else if k.eq_ignore_ascii_case("backend_flush_after") {
+            checkpointer.backend_flush_after_blocks = parse_sighup_int("backend_flush_after", v)?.max(0) as u64;
+        } else if k.eq_ignore_ascii_case("wal_init_zero") {
+            wal_superuser.wal_init_zero = parse_sighup_bool("wal_init_zero", v)?;
+        } else if k.eq_ignore_ascii_case("wal_compression") {
+            wal_superuser.wal_compression = pgarbor_storage::WalCompression::parse(v)?;
+        } else if k.eq_ignore_ascii_case("wal_recycle") {
+            wal_superuser.wal_recycle = parse_sighup_bool("wal_recycle", v)?;
+        } else if k.eq_ignore_ascii_case("ignore_checksum_failure") {
+            wal_superuser.ignore_checksum_failure = parse_sighup_bool("ignore_checksum_failure", v)?;
+        } else if k.eq_ignore_ascii_case("zero_damaged_pages") {
+            wal_superuser.zero_damaged_pages = parse_sighup_bool("zero_damaged_pages", v)?;
         } else if k.eq_ignore_ascii_case("wal_writer_delay") {
             checkpointer.wal_writer_delay_ms = parse_sighup_int("wal_writer_delay", v)?.max(1) as u64;
         } else if k.eq_ignore_ascii_case("wal_writer_flush_after") {
@@ -595,12 +618,13 @@ fn parse_engine_sighup_settings(
             pred_lock_per_page = parse_sighup_int("max_pred_locks_per_page", v)?;
         }
     }
-    Ok(EngineSighupSettings { wal_sync_method, checkpointer, pred_lock_per_rel, pred_lock_per_page })
+    Ok(EngineSighupSettings { wal_sync_method, checkpointer, wal_superuser, pred_lock_per_rel, pred_lock_per_page })
 }
 
 fn apply_engine_sighup_settings(engine: &pgarbor_core::Engine, parsed: &EngineSighupSettings) {
     engine.set_wal_sync_method(parsed.wal_sync_method);
     engine.set_checkpointer_settings(parsed.checkpointer);
+    engine.set_wal_superuser_settings(parsed.wal_superuser);
     engine.ssi().set_pred_lock_limits(parsed.pred_lock_per_rel, parsed.pred_lock_per_page);
 }
 
@@ -616,6 +640,10 @@ pub(crate) fn apply_initial_server_settings(db: &Database) -> Result<()> {
     let mut pred_locks_per_xact: Option<i64> = None;
     let mut locks_per_xact: Option<usize> = None;
     let mut notify_queue_pages: Option<u64> = None;
+    let mut notify_buffers: Option<u64> = None;
+    let mut serializable_buffers: Option<u64> = None;
+    let mut wal_pm = pgarbor_storage::WalPostmasterSettings::default();
+    let mut wal_pm_set = false;
     for (k, v) in &combined {
         if k.eq_ignore_ascii_case("max_pred_locks_per_transaction") {
             pred_locks_per_xact = Some(parse_sighup_int("max_pred_locks_per_transaction", v)?);
@@ -623,6 +651,19 @@ pub(crate) fn apply_initial_server_settings(db: &Database) -> Result<()> {
             locks_per_xact = Some(parse_sighup_int("max_locks_per_transaction", v)?.max(10) as usize);
         } else if k.eq_ignore_ascii_case("max_notify_queue_pages") {
             notify_queue_pages = Some(parse_sighup_int("max_notify_queue_pages", v)?.max(64) as u64);
+        } else if k.eq_ignore_ascii_case("notify_buffers") {
+            notify_buffers = Some(parse_sighup_int("notify_buffers", v)?.max(16) as u64);
+        } else if k.eq_ignore_ascii_case("serializable_buffers") {
+            serializable_buffers = Some(parse_sighup_int("serializable_buffers", v)?.max(16) as u64);
+        } else if k.eq_ignore_ascii_case("wal_buffers") {
+            wal_pm.wal_buffers_blocks = parse_sighup_int("wal_buffers", v)?;
+            wal_pm_set = true;
+        } else if k.eq_ignore_ascii_case("wal_decode_buffer_size") {
+            wal_pm.wal_decode_buffer_size_bytes = parse_sighup_int("wal_decode_buffer_size", v)?.max(65_536) as u64;
+            wal_pm_set = true;
+        } else if k.eq_ignore_ascii_case("max_files_per_process") {
+            wal_pm.max_files_per_process = parse_sighup_int("max_files_per_process", v)?.max(64) as u64;
+            wal_pm_set = true;
         }
     }
     apply_engine_sighup_settings(&db.inner.engine, &parsed);
@@ -634,6 +675,15 @@ pub(crate) fn apply_initial_server_settings(db: &Database) -> Result<()> {
     }
     if let Some(v) = notify_queue_pages {
         db.inner.notify.set_max_queue_pages(v);
+    }
+    if let Some(v) = notify_buffers {
+        db.inner.notify.set_notify_buffers(v);
+    }
+    if let Some(v) = serializable_buffers {
+        db.inner.engine.ssi().set_serializable_buffers(v);
+    }
+    if wal_pm_set {
+        db.inner.engine.set_wal_postmaster_settings(wal_pm);
     }
     Ok(())
 }

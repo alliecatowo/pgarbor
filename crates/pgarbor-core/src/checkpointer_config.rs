@@ -1,7 +1,7 @@
 //! Live checkpointer and background writer tuning parameters (PG 18.7 GUCs).
 //!
 //! Covers `checkpoint_timeout`, `checkpoint_warning`, `checkpoint_completion_target`,
-//! `checkpoint_flush_after`, `wal_writer_delay`, `wal_writer_flush_after`,
+//! `checkpoint_flush_after`, `backend_flush_after`, `wal_writer_delay`, `wal_writer_flush_after`,
 //! `bgwriter_delay`, `bgwriter_flush_after`, `bgwriter_lru_maxpages`,
 //! `bgwriter_lru_multiplier`, `max_wal_size`, and `min_wal_size`.
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +18,7 @@ pub struct CheckpointerSettings {
     pub checkpoint_warning_s: u64,
     pub checkpoint_completion_target: f64,
     pub checkpoint_flush_after_blocks: u64,
+    pub backend_flush_after_blocks: u64,
     pub wal_writer_delay_ms: u64,
     pub wal_writer_flush_after_blocks: u64,
     pub bgwriter_delay_ms: u64,
@@ -35,6 +36,7 @@ impl Default for CheckpointerSettings {
             checkpoint_warning_s: 30,
             checkpoint_completion_target: 0.9,
             checkpoint_flush_after_blocks: 32,
+            backend_flush_after_blocks: 0,
             wal_writer_delay_ms: 200,
             wal_writer_flush_after_blocks: 128,
             bgwriter_delay_ms: 200,
@@ -54,6 +56,7 @@ pub struct AtomicCheckpointerConfig {
     checkpoint_warning_s: AtomicU64,
     checkpoint_completion_target_bits: AtomicU64,
     checkpoint_flush_after_blocks: AtomicU64,
+    backend_flush_after_blocks: AtomicU64,
     wal_writer_delay_ms: AtomicU64,
     wal_writer_flush_after_blocks: AtomicU64,
     bgwriter_delay_ms: AtomicU64,
@@ -85,6 +88,7 @@ impl AtomicCheckpointerConfig {
                 .to_bits(),
             ),
             checkpoint_flush_after_blocks: AtomicU64::new(settings.checkpoint_flush_after_blocks),
+            backend_flush_after_blocks: AtomicU64::new(settings.backend_flush_after_blocks),
             wal_writer_delay_ms: AtomicU64::new(settings.wal_writer_delay_ms),
             wal_writer_flush_after_blocks: AtomicU64::new(settings.wal_writer_flush_after_blocks),
             bgwriter_delay_ms: AtomicU64::new(settings.bgwriter_delay_ms),
@@ -118,6 +122,8 @@ impl AtomicCheckpointerConfig {
         );
         self.checkpoint_flush_after_blocks
             .store(settings.checkpoint_flush_after_blocks, Ordering::Release);
+        self.backend_flush_after_blocks
+            .store(settings.backend_flush_after_blocks, Ordering::Release);
         self.wal_writer_delay_ms.store(settings.wal_writer_delay_ms, Ordering::Release);
         self.wal_writer_flush_after_blocks
             .store(settings.wal_writer_flush_after_blocks, Ordering::Release);
@@ -147,6 +153,7 @@ impl AtomicCheckpointerConfig {
                 self.checkpoint_completion_target_bits.load(Ordering::Acquire),
             ),
             checkpoint_flush_after_blocks: self.checkpoint_flush_after_blocks.load(Ordering::Acquire),
+            backend_flush_after_blocks: self.backend_flush_after_blocks.load(Ordering::Acquire),
             wal_writer_delay_ms: self.wal_writer_delay_ms.load(Ordering::Acquire),
             wal_writer_flush_after_blocks: self.wal_writer_flush_after_blocks.load(Ordering::Acquire),
             bgwriter_delay_ms: self.bgwriter_delay_ms.load(Ordering::Acquire),
@@ -199,6 +206,11 @@ impl AtomicCheckpointerConfig {
     pub fn checkpoint_warning_secs(&self) -> u64 {
         self.checkpoint_warning_s.load(Ordering::Acquire)
     }
+
+    /// Effective `backend_flush_after` threshold in bytes (`0` disables forced writeback).
+    pub fn backend_flush_after_bytes(&self) -> u64 {
+        flush_after_bytes(self.backend_flush_after_blocks.load(Ordering::Acquire))
+    }
 }
 
 /// Convert a `*_flush_after` block count (in 8kB pages) to bytes (`0` disables forced writeback).
@@ -236,6 +248,7 @@ mod tests {
             checkpoint_warning_s: 45,
             checkpoint_completion_target: 0.75,
             checkpoint_flush_after_blocks: 16,
+            backend_flush_after_blocks: 32,
             wal_writer_delay_ms: 50,
             wal_writer_flush_after_blocks: 256,
             bgwriter_delay_ms: 150,
@@ -250,6 +263,7 @@ mod tests {
         assert_eq!(cfg.wakeup_interval(), Duration::from_millis(50));
         assert_eq!(cfg.checkpoint_timeout(), Duration::from_secs(600));
         assert_eq!(cfg.checkpoint_warning_secs(), 45);
+        assert_eq!(cfg.backend_flush_after_bytes(), 32 * 8192);
     }
 
     #[test]

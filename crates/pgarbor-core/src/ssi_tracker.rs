@@ -12,7 +12,7 @@ use pgarbor_common::{BranchId, PgError, SqlState};
 use pgarbor_common::{Oid, Result, TxnId, FIRST_NORMAL_OID};
 use std::collections::HashSet;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 #[cfg(test)]
 use std::sync::Arc;
 use std::sync::{Condvar, Mutex};
@@ -30,7 +30,14 @@ pub struct SsiTracker {
     max_pred_locks_per_page: AtomicI64,
     /// `max_pred_locks_per_transaction` Postmaster GUC (PG default `64`).
     max_pred_locks_per_transaction: AtomicI64,
+    /// `serializable_buffers` Postmaster GUC in 8 KiB pages (PG default `32`, range `16..=131_072`).
+    serializable_buffers: AtomicU64,
 }
+
+const DEFAULT_SERIALIZABLE_BUFFERS: u64 = 32;
+const SERIALIZABLE_PAGE_SIZE: u64 = 8192;
+const MIN_SERIALIZABLE_BUFFERS: u64 = 16;
+const MAX_SERIALIZABLE_BUFFERS: u64 = 131_072;
 
 impl Default for SsiTracker {
     fn default() -> Self {
@@ -40,6 +47,7 @@ impl Default for SsiTracker {
             max_pred_locks_per_relation: AtomicI64::new(-2),
             max_pred_locks_per_page: AtomicI64::new(2),
             max_pred_locks_per_transaction: AtomicI64::new(64),
+            serializable_buffers: AtomicU64::new(DEFAULT_SERIALIZABLE_BUFFERS),
         }
     }
 }
@@ -71,6 +79,24 @@ impl SsiTracker {
     /// Current `max_pred_locks_per_transaction` setting.
     pub fn max_pred_locks_per_transaction(&self) -> i64 {
         self.max_pred_locks_per_transaction.load(Ordering::Acquire)
+    }
+
+    /// Set `serializable_buffers` in 8 KiB pages (PG Postmaster GUC, default `32`, range `16..=131_072`).
+    pub fn set_serializable_buffers(&self, pages: u64) {
+        self.serializable_buffers.store(
+            pages.clamp(MIN_SERIALIZABLE_BUFFERS, MAX_SERIALIZABLE_BUFFERS),
+            Ordering::Release,
+        );
+    }
+
+    /// Current `serializable_buffers` setting in 8 KiB pages.
+    pub fn serializable_buffers(&self) -> u64 {
+        self.serializable_buffers.load(Ordering::Acquire)
+    }
+
+    /// Total `serializable_buffers` pool size in bytes.
+    pub fn serializable_buffer_bytes(&self) -> u64 {
+        self.serializable_buffers().saturating_mul(SERIALIZABLE_PAGE_SIZE)
     }
 
     /// Effective per-relation read-range hull-collapse threshold.
@@ -689,5 +715,20 @@ mod siread_holder_tests {
         assert_eq!(tracker.hull_collapse_limit(), MAX_READ_RANGES);
         tracker.set_pred_lock_limits(7, 2);
         assert_eq!(tracker.hull_collapse_limit(), 7);
+    }
+
+    #[test]
+    fn serializable_buffers_clamps_and_reports_bytes() {
+        let tracker = SsiTracker::new();
+        assert_eq!(tracker.serializable_buffers(), 32);
+        assert_eq!(tracker.serializable_buffer_bytes(), 32 * 8192);
+        tracker.set_serializable_buffers(4);
+        assert_eq!(tracker.serializable_buffers(), 16);
+        assert_eq!(tracker.serializable_buffer_bytes(), 16 * 8192);
+        tracker.set_serializable_buffers(64);
+        assert_eq!(tracker.serializable_buffers(), 64);
+        assert_eq!(tracker.serializable_buffer_bytes(), 64 * 8192);
+        tracker.set_serializable_buffers(500_000);
+        assert_eq!(tracker.serializable_buffers(), 131_072);
     }
 }
