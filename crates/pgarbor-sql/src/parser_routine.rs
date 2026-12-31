@@ -6,8 +6,11 @@
 //! Expressions (`DEFAULT`, `RETURN`) and the statements of a `BEGIN ATOMIC` body go back through
 //! [`stage_statement`], so they get every rewriting pass and keep positions in the submitted text.
 use pgarbor_catalog::model::FuncVolatility;
+use pgarbor_common::{PgError, SqlState};
+use sqlparser::ast::{DataType, Expr};
 
 use super::*;
+use crate::diag;
 use crate::extra_stmt::{
     AlterRoutine, AlterRoutineAction, CreateRoutine, RoutineOption, RoutineOptionKind, RoutineParam,
     RoutineParamMode, RoutineReturns, RoutineString,

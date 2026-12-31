@@ -5,7 +5,16 @@ use std::ops::Bound;
 
 use pgarbor_catalog::index_am::VectorMetric;
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
+
+fn len_u32(len: usize, what: &str) -> Result<u32> {
+    u32::try_from(len).map_err(|_| {
+        PgError::new(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            format!("HNSW cache {what} exceeds u32 limit"),
+        )
+    })
+}
 
 use super::cache::{CachedHnswGraph, HNSW_CACHE_MAX_NODES};
 use super::codec::{meta_key, node_prefix, Elem, SPARSE_ELEM_TAG};
@@ -156,7 +165,7 @@ impl RawNodeAccum {
         if n_layers > 0 {
             decode_raw_edge_list(layers_buf, &mut pos, &mut self.l0_raw_edges)?;
         }
-        self.l0_offsets.push(self.l0_raw_edges.len() as u32);
+        self.l0_offsets.push(len_u32(self.l0_raw_edges.len(), "layer-0 edge count")?);
 
         if n_layers > 1 {
             let mut u_layers = Vec::with_capacity(n_layers - 1);
@@ -165,7 +174,14 @@ impl RawNodeAccum {
                 decode_raw_edge_list(layers_buf, &mut pos, &mut mapped)?;
                 u_layers.push(mapped);
             }
-            self.upper_slot.push(self.upper_raw.len() as u32);
+            let slot = len_u32(self.upper_raw.len(), "upper node slot")?;
+            if slot == u32::MAX {
+                return Err(PgError::new(
+                    SqlState::PROGRAM_LIMIT_EXCEEDED,
+                    "HNSW cache upper node slot exceeds u32 limit",
+                ));
+            }
+            self.upper_slot.push(slot);
             self.upper_raw.push(u_layers);
         } else {
             self.upper_slot.push(u32::MAX);
@@ -182,7 +198,7 @@ impl RawNodeAccum {
         }
         let rowid = u64::from_be_bytes([k[5], k[6], k[7], k[8], k[9], k[10], k[11], k[12]]);
         let (payload, layers_buf) = split_hnsw_node_raw(v, self.is_bit)?;
-        let idx = self.rowids.len() as u32;
+        let idx = len_u32(self.rowids.len(), "node count")?;
         if !self.push_payload(payload)? {
             return Ok(false);
         }
@@ -192,17 +208,19 @@ impl RawNodeAccum {
         Ok(true)
     }
 
-    fn finalize(self, max_level: u32, ep_rowid: u64) -> Option<CachedHnswGraph> {
-        let &entry_idx_u32 = self.rowid_to_idx.get(&ep_rowid)?;
+    fn finalize(self, max_level: u32, ep_rowid: u64) -> Result<Option<CachedHnswGraph>> {
+        let Some(&entry_idx_u32) = self.rowid_to_idx.get(&ep_rowid) else {
+            return Ok(None);
+        };
         let (new_offsets, l0_edges, upper_nodes) = remap_csr_edges(
             self.rowids.len(),
             &self.rowid_to_idx,
             &self.l0_offsets,
             &self.l0_raw_edges,
             &self.upper_raw,
-        );
+        )?;
         let approx_bytes = self.estimate_bytes(&new_offsets, &l0_edges, &upper_nodes);
-        Some(CachedHnswGraph {
+        Ok(Some(CachedHnswGraph {
             metric: self.metric,
             entry_idx: entry_idx_u32 as usize,
             max_level,
@@ -216,7 +234,7 @@ impl RawNodeAccum {
             upper_slot: self.upper_slot,
             upper_nodes,
             approx_bytes,
-        })
+        }))
     }
 
     fn estimate_bytes(
@@ -252,13 +270,15 @@ impl RawNodeAccum {
     }
 }
 
+type RemappedCsr = (Vec<u32>, Vec<u32>, Vec<Vec<Vec<u32>>>);
+
 fn remap_csr_edges(
     n: usize,
     rowid_to_idx: &HashMap<u64, u32>,
     l0_offsets: &[u32],
     l0_raw_edges: &[u64],
     upper_raw: &[Vec<Vec<u64>>],
-) -> (Vec<u32>, Vec<u32>, Vec<Vec<Vec<u32>>>) {
+) -> Result<RemappedCsr> {
     // Remap raw rowid adjacency lists to dense u32 indices in CSR form.
     let mut l0_edges = Vec::with_capacity(l0_raw_edges.len());
     let mut new_offsets = Vec::with_capacity(n + 1);
@@ -271,7 +291,7 @@ fn remap_csr_edges(
                 l0_edges.push(nb_idx);
             }
         }
-        new_offsets.push(l0_edges.len() as u32);
+        new_offsets.push(len_u32(l0_edges.len(), "layer-0 CSR edge offset")?);
     }
     let mut upper_nodes = Vec::with_capacity(upper_raw.len());
     for layers in upper_raw {
@@ -287,7 +307,7 @@ fn remap_csr_edges(
         }
         upper_nodes.push(u_layers);
     }
-    (new_offsets, l0_edges, upper_nodes)
+    Ok((new_offsets, l0_edges, upper_nodes))
 }
 
 
@@ -361,6 +381,6 @@ impl CachedHnswGraph {
         if too_large || accum.rowids.is_empty() {
             return Ok(None);
         }
-        Ok(accum.finalize(meta.max_level, ep_rowid))
+        accum.finalize(meta.max_level, ep_rowid)
     }
 }

@@ -53,7 +53,7 @@ fn sq8_iterative_scan_retains_reranked_overflow_and_drops_vanished_nodes() {
         for (rowid, v) in &vecs {
             let nbs: Vec<Vec<usize>> = vec![(0..vecs.len()).filter(|&j| vecs[j].0 != *rowid).collect()];
             let mut buf = Vec::new();
-            encode_hnsw_node_into(&mut buf, 0, &Elem::Dense(v.clone()), &nbs, &rowids);
+            encode_hnsw_node_into(&mut buf, 0, &Elem::Dense(v.clone()), &nbs, &rowids)?;
             ex.txn().put(&node_key(idx_oid, *rowid), &buf)?;
             let qb = crate::vector_sq8::encode_sq8_if_supported(metric, v).expect("sq8");
             ex.txn().put(&crate::vector_sq8::sq8_key(idx_oid, *rowid), &qb)?;
@@ -103,7 +103,7 @@ fn sq8_init_falls_back_cleanly_when_entry_point_lacks_sq8() {
         meta.count = 1;
         ex.txn().put(&meta_key(idx_oid), &meta.encode())?;
         let mut buf = Vec::new();
-        encode_hnsw_node_into(&mut buf, 0, &Elem::Dense(vec![1.0, 2.0]), &[vec![]], &[1]);
+        encode_hnsw_node_into(&mut buf, 0, &Elem::Dense(vec![1.0, 2.0]), &[vec![]], &[1])?;
         ex.txn().put(&node_key(idx_oid, 1), &buf)?;
         // Intentionally omit TAG_SQ8 for entry point.
 
@@ -157,7 +157,7 @@ fn seed_sq8_graph(
         let nbs: Vec<Vec<usize>> =
             vec![(0..vecs.len()).filter(|&j| vecs[j].0 != *rowid).collect()];
         let mut buf = Vec::new();
-        encode_hnsw_node_into(&mut buf, 0, &Elem::Dense(v.clone()), &nbs, &rowids);
+        encode_hnsw_node_into(&mut buf, 0, &Elem::Dense(v.clone()), &nbs, &rowids)?;
         ex.txn().put(&node_key(idx_oid, *rowid), &buf)?;
         let qb = crate::vector_sq8::encode_sq8_if_supported(metric, v).expect("sq8");
         ex.txn().put(&crate::vector_sq8::sq8_key(idx_oid, *rowid), &qb)?;
@@ -368,7 +368,7 @@ fn sq8_strict_order_no_rerank_refreshes_past_first_expansion() {
         let adj: [&[usize]; 4] = [&[1], &[2], &[3], &[]];
         for (idx, (rowid, v)) in vecs.iter().enumerate() {
             let mut buf = Vec::new();
-            encode_hnsw_node_into(&mut buf, 0, &Elem::Dense(v.clone()), &[adj[idx].to_vec()], &rowids);
+            encode_hnsw_node_into(&mut buf, 0, &Elem::Dense(v.clone()), &[adj[idx].to_vec()], &rowids)?;
             ex.txn().put(&node_key(idx_oid, *rowid), &buf)?;
             let qb = crate::vector_sq8::encode_sq8_if_supported(metric, v).expect("sq8");
             ex.txn().put(&crate::vector_sq8::sq8_key(idx_oid, *rowid), &qb)?;
@@ -414,12 +414,12 @@ fn sq8_upper_layer_missing_sq8_encodes_and_caches() {
         ex.txn().put(&meta_key(idx_oid), &meta.encode())?;
         let rowids = vec![1u64, 2u64];
         let mut buf1 = Vec::new();
-        encode_hnsw_node_into(&mut buf1, 1, &Elem::Dense(vec![10.0, 0.0]), &[vec![1], vec![1]], &rowids);
+        encode_hnsw_node_into(&mut buf1, 1, &Elem::Dense(vec![10.0, 0.0]), &[vec![1], vec![1]], &rowids)?;
         ex.txn().put(&node_key(idx_oid, 1), &buf1)?;
         let qb1 = crate::vector_sq8::encode_sq8_if_supported(metric, &[10.0, 0.0]).expect("sq8");
         ex.txn().put(&crate::vector_sq8::sq8_key(idx_oid, 1), &qb1)?;
         let mut buf2 = Vec::new();
-        encode_hnsw_node_into(&mut buf2, 1, &Elem::Dense(vec![0.0, 0.0]), &[vec![0], vec![0]], &rowids);
+        encode_hnsw_node_into(&mut buf2, 1, &Elem::Dense(vec![0.0, 0.0]), &[vec![0], vec![0]], &rowids)?;
         ex.txn().put(&node_key(idx_oid, 2), &buf2)?;
         // Intentionally omit TAG_SQ8 for upper-layer neighbor 2.
 
@@ -596,7 +596,7 @@ fn sq8_vanished_nodes_bounded_by_expand_budget() {
         let zero_idx = 77714u32;
         let zero_info = seed_sq8_graph(ex, zero_idx, &live_vecs, false, 1)?;
         let mut zero_buf = Vec::new();
-        encode_hnsw_node_into(&mut zero_buf, 0, &Elem::Dense(vec![0.3f32, 0.0]), &[], &[]);
+        encode_hnsw_node_into(&mut zero_buf, 0, &Elem::Dense(vec![0.3f32, 0.0]), &[], &[])?;
         ex.txn().put(&node_key(zero_idx, 3), &zero_buf)?;
         let zero_qb =
             crate::vector_sq8::encode_sq8_if_supported(VectorMetric::L2, &[0.3f32, 0.0]).expect("sq8");

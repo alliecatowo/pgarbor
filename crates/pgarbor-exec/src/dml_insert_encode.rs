@@ -1,5 +1,5 @@
 //! Row encoding and assembly helpers for bulk INSERT fast paths.
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::physical::{max_align, TUPLE_HEADER};
 use pgarbor_types::{oids, Datum, TypeId};
 
@@ -297,6 +297,16 @@ fn try_encode_int4_text_vals(
             let [d0, d1] = input.as_slice() else {
                 return Ok(None);
             };
+            let push_off = |offsets: &mut Vec<u32>, len: usize| -> Result<()> {
+                let off = u32::try_from(len).map_err(|_| {
+                    PgError::new(
+                        SqlState::PROGRAM_LIMIT_EXCEEDED,
+                        "bulk INSERT row buffer exceeds u32 offset limit",
+                    )
+                })?;
+                offsets.push(off);
+                Ok(())
+            };
             match (d0, d1) {
                 (Datum::Int4(v), Datum::Text(s)) if s.len() <= 126 => {
                     let slen = s.len();
@@ -308,7 +318,7 @@ fn try_encode_int4_text_vals(
                     row_buf[p + 7..p + 7 + slen].copy_from_slice(s.as_bytes());
                     vals.extend_from_slice(&row_buf[..p + 7 + slen]);
                     sizes.push(size_no_null_base + slen as u32);
-                    offsets.push(vals.len() as u32);
+                    push_off(&mut offsets, vals.len())?;
                 }
                 (Datum::Int4(v), Datum::Null) => {
                     let p = prefix_len;
@@ -317,7 +327,7 @@ fn try_encode_int4_text_vals(
                     row_buf[p + 5] = 0x00;
                     vals.extend_from_slice(&row_buf[..p + 6]);
                     sizes.push(size_int4_null);
-                    offsets.push(vals.len() as u32);
+                    push_off(&mut offsets, vals.len())?;
                 }
                 (Datum::Null, Datum::Text(s)) if s.len() <= 126 => {
                     let slen = s.len();
@@ -328,7 +338,7 @@ fn try_encode_int4_text_vals(
                     row_buf[p + 3..p + 3 + slen].copy_from_slice(s.as_bytes());
                     vals.extend_from_slice(&row_buf[..p + 3 + slen]);
                     sizes.push(size_null_text_base + slen as u32);
-                    offsets.push(vals.len() as u32);
+                    push_off(&mut offsets, vals.len())?;
                 }
                 (Datum::Null, Datum::Null) => {
                     let p = prefix_len;
@@ -336,7 +346,7 @@ fn try_encode_int4_text_vals(
                     row_buf[p + 1] = 0x00;
                     vals.extend_from_slice(&row_buf[..p + 2]);
                     sizes.push(size_both_null);
-                    offsets.push(vals.len() as u32);
+                    push_off(&mut offsets, vals.len())?;
                 }
                 _ => return Ok(None),
             }
