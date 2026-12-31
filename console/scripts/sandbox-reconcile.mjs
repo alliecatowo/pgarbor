@@ -68,6 +68,17 @@ function refundList(id) {
     "2026-12-16.endive",
   ]);
 }
+function balanceTransaction(id) {
+  return stripe([
+    "balance_transactions",
+    "retrieve",
+    id,
+    "--color",
+    "off",
+    "--stripe-version",
+    "2026-12-16.endive",
+  ]);
+}
 function stripe(args) {
   const { HOME, PATH } = process.env;
   return JSON.parse(
@@ -120,16 +131,18 @@ export async function compareBinding(
   let checked;
   if (invoices && !differences.length) {
     try {
-      if (invoices === "cycles" || invoices === "payments") {
+      const payments = invoices === "payments" || invoices === "balances";
+      if (invoices === "cycles" || payments) {
         const history = await list(binding);
         checked = cycleCheck(subscription, remote, history);
-        if (invoices === "payments" && checked.result === "match") {
+        if (payments && checked.result === "match") {
           checked = await checkPayments(
             binding.customer,
             history,
             checked,
             paymentList,
             refundList,
+            invoices === "balances" ? balanceTransaction : undefined,
           );
         }
       } else checked = invoiceCheck(subscription, remote);
@@ -172,6 +185,23 @@ export async function reconcile(tenants, read = retrieve, invoices = false) {
   };
 }
 
+export function modeFor(command) {
+  switch (command) {
+    case "reconcile-sandbox":
+      return false;
+    case "reconcile-invoices":
+      return true;
+    case "reconcile-cycles":
+      return "cycles";
+    case "reconcile-payments":
+      return "payments";
+    case "reconcile-balances":
+      return "balances";
+    default:
+      throw Error("Unknown reconciliation mode");
+  }
+}
+
 export async function report(tenants, invoices = false) {
   const result = await reconcile(tenants, retrieve, invoices);
   console.log(JSON.stringify(result));
@@ -182,12 +212,7 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   try {
-    const invoices =
-      process.argv[2] === "reconcile-payments"
-        ? "payments"
-        : process.argv[2] === "reconcile-cycles"
-          ? "cycles"
-          : process.argv[2] === "reconcile-invoices";
+    const invoices = modeFor(process.argv[2] ?? "reconcile-sandbox");
     if (process.argv.length !== (invoices ? 3 : 2)) throw Error();
     await report(directoryForHosts(process.env.PGARBOR_TENANTS), invoices);
   } catch {

@@ -210,6 +210,7 @@ try {
       "reconcile-invoices",
       "reconcile-cycles",
       "reconcile-payments",
+      "reconcile-balances",
     ]) {
       const check = spawnSync(process.execPath, [script, command], {
         env: { ...env, HOME: dir },

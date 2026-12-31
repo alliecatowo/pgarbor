@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
-import { paymentFixture } from "./sandbox-payment-fixture.mjs";
+import { paymentFixture, balanceFixture } from "./sandbox-payment-fixture.mjs";
 import Stripe from "stripe";
 import { compareBinding } from "./sandbox-reconcile.mjs";
 import { spawnSync } from "node:child_process";
@@ -183,6 +183,10 @@ export async function exerciseBilling(request, origin, other, config, admin) {
       `#!/bin/sh
 [ -z "$PGARBOR_TENANTS$STRIPE_API_KEY" ] || exit 3
 for i in 0 1; do
+  if [ "$*" = "balance_transactions retrieve txn_example$i --color off --stripe-version 2026-12-16.endive" ]; then
+    cat "$HOME/balance$i"
+    exit $?
+  fi
   if [ "$*" = "invoice_payments list --invoice in_example$i --limit 2 --expand data.payment.payment_intent.latest_charge --color off --stripe-version 2026-12-16.endive" ]; then
     cat "$HOME/payment$i"
     exit $?
@@ -208,13 +212,11 @@ cat "$HOME/reply"
         process.execPath,
         [
           "scripts/sandbox-reconcile.mjs",
-          ...(invoices === "payments"
-            ? ["reconcile-payments"]
-            : invoices === "cycles"
-              ? ["reconcile-cycles"]
-              : invoices
-                ? ["reconcile-invoices"]
-                : []),
+          ...(typeof invoices === "string"
+            ? ["reconcile-" + invoices]
+            : invoices
+              ? ["reconcile-invoices"]
+              : []),
         ],
         {
           env: {
@@ -354,6 +356,25 @@ cat "$HOME/reply"
         ),
       );
     assert.equal(checkCycle(cycles, 0, "payments").checkedCharges, 2);
+    for (const i of [0, 1])
+      writeFileSync(
+        join(dir, "balance" + i),
+        JSON.stringify(balanceFixture("txn_example" + i, 29000)),
+      );
+    const balanced = checkCycle(cycles, 0, "balances");
+    assert.equal(balanced.balance.availableNetCents, 57850);
+    assert.equal(balanced.balance.feeCents, 150);
+    writeFileSync(
+      join(dir, "balance1"),
+      JSON.stringify({
+        ...balanceFixture("txn_example1", 29000),
+        status: "pending",
+      }),
+    );
+    const pendingBalance = checkCycle(cycles, 1, "balances");
+    assert.equal(pendingBalance.result, "balance_pending");
+    assert.equal(pendingBalance.balance.pendingNetCents, 28925);
+    console.log("Scoped sandbox balance fees and pending net checks passed");
     const reversed = paymentFixture("in_example0", binding.customer, 29000);
     reversed.data[0].payment.payment_intent.latest_charge.amount_refunded = 100;
     writeFileSync(join(dir, "payment0"), JSON.stringify(reversed));

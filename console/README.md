@@ -415,6 +415,16 @@ Only one paid PaymentIntent with one successful, fully captured USD charge at th
 
 This is a point-in-time observation. A reversal can arrive later. Compare provider balance transactions, fees and payouts separately before settling a month. Exercise successful and reversed cases with dedicated test records before relying on the integration. Keep checkout disabled.
 
+### Check sandbox charge balances
+
+Run `mise run platform reconcile-balances` or `mise run stack reconcile-balances` with the same bindings. The command adds one [balance transaction lookup](https://docs.stripe.com/api/balance_transactions/retrieve) per verified test charge. It follows the transaction ID on that charge. It never lists the shared account balance.
+
+- **Match** requires every period to have a distinct available USD charge entry. Check the charge source, gross amount and the relationship between [fee and net](https://docs.stripe.com/api/balance_transactions/object). Compare `totalCents` against the sum of `balance.feeCents`, `balance.availableNetCents` and `balance.pendingNetCents`.
+- **`balance_pending`** means a charge has no balance entry yet or funds are pending. If the entry is missing, the report stops at that period without totals. Otherwise, inspect `balance.entries` for the period, status and `availableOn` Unix timestamp. Retry after availability.
+- **`review_balance`** flags an invalid or reused entry, a source mismatch, unexpected currency, incorrect amounts or an unknown status. Inspect the provider records privately. Foreign currency and non-charge entries require a separate review.
+
+For example, two synthetic $12 charges with $0.75 fees each and one pending charge yield $1.50 fees, $11.25 available and $11.25 pending. The command exits nonzero until both are available. These sample fees are illustrative. Compare payouts, separate billing fees, reversals and actual bank deposits independently. Sandbox availability cannot prove cash receipt.
+
 ### Monthly usage
 
 An organization owner can open **Teams → Monthly usage** for this month or last month. Project activity covers **only enabled teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.

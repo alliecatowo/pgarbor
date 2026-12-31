@@ -101,6 +101,13 @@ async function main() {
     )
       throw Error();
   const mode = process.argv[2];
+  const reconciliation = [
+    "reconcile-sandbox",
+    "reconcile-invoices",
+    "reconcile-cycles",
+    "reconcile-payments",
+    "reconcile-balances",
+  ];
   if (
     ![
       "export-only",
@@ -111,10 +118,7 @@ async function main() {
       "backup",
       "backup-status",
       "record-restore",
-      "reconcile-sandbox",
-      "reconcile-invoices",
-      "reconcile-cycles",
-      "reconcile-payments",
+      ...reconciliation,
     ].includes(mode)
   )
     throw Error();
@@ -148,15 +152,7 @@ async function main() {
   const sandboxPath = file("stripe-sandbox.json");
   let sandbox;
   if (
-    [
-      "start",
-      "resume",
-      "export-only",
-      "reconcile-sandbox",
-      "reconcile-invoices",
-      "reconcile-cycles",
-      "reconcile-payments",
-    ].includes(mode) &&
+    ["start", "resume", "export-only", ...reconciliation].includes(mode) &&
     existsSync(sandboxPath)
   ) {
     privatePath(sandboxPath);
@@ -178,15 +174,7 @@ async function main() {
     ]);
   const hosts = directoryForHosts(tenants());
   if (
-    [
-      "capacity",
-      "organization",
-      "backup",
-      "reconcile-sandbox",
-      "reconcile-invoices",
-      "reconcile-cycles",
-      "reconcile-payments",
-    ].includes(mode)
+    ["capacity", "organization", "backup", ...reconciliation].includes(mode)
   ) {
     stage = "locate running stack on configured database port";
     privatePath(data, true);
@@ -194,24 +182,12 @@ async function main() {
     if (pid[3] !== dbPort || pid[7]?.trim() !== "ready") throw Error();
     process.kill(Number(pid[0]), 0);
   }
-  if (
-    mode === "reconcile-sandbox" ||
-    mode === "reconcile-invoices" ||
-    mode === "reconcile-cycles" ||
-    mode === "reconcile-payments"
-  ) {
+  if (reconciliation.includes(mode)) {
     stage =
       "reconcile test subscriptions (check stripe-sandbox.json and migration 018)";
     if (process.argv.length !== 3) throw Error();
-    const { report } = await import("./sandbox-reconcile.mjs");
-    await report(
-      hosts,
-      mode === "reconcile-payments"
-        ? "payments"
-        : mode === "reconcile-cycles"
-          ? "cycles"
-          : mode === "reconcile-invoices",
-    );
+    const { report, modeFor } = await import("./sandbox-reconcile.mjs");
+    await report(hosts, modeFor(mode));
     return;
   }
   if (

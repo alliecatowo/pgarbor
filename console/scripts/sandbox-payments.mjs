@@ -16,8 +16,10 @@ export async function checkPayments(
   cycle,
   payments,
   refunds,
+  balance,
 ) {
   const seen = new Set();
+  const entries = [];
   let period = 0;
   for (const invoice of [...history.data].reverse()) {
     const amount = cycle.periods[period++].expectedCents;
@@ -80,6 +82,60 @@ export async function checkPayments(
     // Also catch pending or failed refund attempts with a zero refunded total.
     if (!complete(await refunds(charge.id), 0))
       return { result: "review_refunds", period };
+    if (balance) {
+      const id = charge.balance_transaction;
+      if (id === null) return { result: "balance_pending", period };
+      if (
+        typeof id !== "string" ||
+        !/^txn_[A-Za-z0-9]+$/.test(id) ||
+        seen.has(id)
+      )
+        return { result: "review_balance", period };
+      seen.add(id);
+      const txn = await balance(id);
+      if (
+        txn?.object !== "balance_transaction" ||
+        txn.id !== id ||
+        txn.source !== charge.id ||
+        txn.type !== "charge" ||
+        txn.currency !== "usd" ||
+        txn.amount !== amount ||
+        !Number.isSafeInteger(txn.fee) ||
+        txn.fee < 0 ||
+        txn.fee > amount ||
+        txn.net !== amount - txn.fee ||
+        !Number.isSafeInteger(txn.available_on) ||
+        txn.available_on <= 0 ||
+        !["pending", "available"].includes(txn.status)
+      )
+        return { result: "review_balance", period };
+      entries.push({
+        period,
+        status: txn.status,
+        availableOn: txn.available_on,
+        grossCents: amount,
+        feeCents: txn.fee,
+        netCents: txn.net,
+      });
+    }
   }
-  return { ...cycle, checkedCharges: period };
+  const report = { ...cycle, checkedCharges: period };
+  if (!balance) return report;
+  const total = (field, status) =>
+    entries.reduce(
+      (sum, row) => sum + (!status || row.status === status ? row[field] : 0),
+      0,
+    );
+  return {
+    ...report,
+    result: entries.some((row) => row.status === "pending")
+      ? "balance_pending"
+      : "match",
+    balance: {
+      entries,
+      feeCents: total("feeCents"),
+      availableNetCents: total("netCents", "available"),
+      pendingNetCents: total("netCents", "pending"),
+    },
+  };
 }
