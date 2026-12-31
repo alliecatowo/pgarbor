@@ -287,7 +287,7 @@ fn wait_readable(fd: std::os::unix::io::RawFd, timeout_ms: i32) {
     };
     // SAFETY: `pfd` is a single initialized stack `pollfd` valid for the duration of `poll`.
     unsafe {
-        let _ = libc::poll(&mut pfd, 1, timeout_ms);
+        let _ = libc::poll(&raw mut pfd, 1, timeout_ms);
     }
 }
 

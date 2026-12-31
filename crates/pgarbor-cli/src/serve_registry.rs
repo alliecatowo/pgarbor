@@ -117,7 +117,7 @@ pub fn peer_uid_matches_self(stream: &std::os::unix::net::UnixStream) -> bool {
         let mut euid: libc::uid_t = u32::MAX;
         let mut egid: libc::gid_t = u32::MAX;
         // SAFETY: `fd` is a valid connected Unix socket and `euid`/`egid` point to writable locals.
-        let rc = unsafe { libc::getpeereid(fd, &mut euid, &mut egid) };
+        let rc = unsafe { libc::getpeereid(fd, &raw mut euid, &raw mut egid) };
         rc == 0 && euid == self_uid
     }
     #[cfg(not(any(

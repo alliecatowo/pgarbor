@@ -149,9 +149,12 @@ impl VacuumCostBalance {
         if !self.policy.is_active() || self.balance < self.policy.limit {
             return Ok(());
         }
-        let limit = self.policy.limit.max(1) as f64;
-        let msec = (self.policy.delay_ms * (self.balance as f64) / limit)
-            .min(self.policy.delay_ms * 4.0);
+        #[cfg(any(not(target_arch = "wasm32"), test))]
+        let msec = {
+            let limit = self.policy.limit.max(1) as f64;
+            (self.policy.delay_ms * (self.balance as f64) / limit)
+                .min(self.policy.delay_ms * 4.0)
+        };
         self.balance = 0;
 
         #[cfg(not(target_arch = "wasm32"))]

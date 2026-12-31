@@ -361,8 +361,8 @@ fn now_text() -> String {
     unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut local: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&now, &mut local);
-        let n = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), c"%c".as_ptr(), &local);
+        libc::localtime_r(&raw const now, &raw mut local);
+        let n = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), c"%c".as_ptr(), &raw const local);
         String::from_utf8_lossy(&buf[..n]).into_owned()
     }
 }

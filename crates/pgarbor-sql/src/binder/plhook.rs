@@ -112,7 +112,7 @@ impl Drop for Guard {
 pub fn bind_with_hook(stmt: &RawStatement, ctx: &BindContext, hook: Rc<dyn PlVarHook>) -> Result<BindOutput> {
     let hook = is_analyzed(&stmt.parsed).then_some(hook);
     // `src` is only compared by address, never dereferenced.
-    ACTIVE.with(|a| a.borrow_mut().push(Active { src: &*stmt.source as *const SourceMap, hook }));
+    ACTIVE.with(|a| a.borrow_mut().push(Active { src: &raw const *stmt.source, hook }));
     let _guard = Guard;
     super::dispatch::bind_statement(stmt, ctx)
 }
