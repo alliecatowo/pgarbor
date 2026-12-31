@@ -50,8 +50,9 @@ export default function DataFlow() {
                     <strong>Browser tab → memory</strong>
                     <p>
                       Your browser downloads the engine and runs SQL locally.
-                      Download the database before closing the tab. A shared
-                      query link includes readable SQL in the URL fragment.
+                      Download the file or use Save online to upload the whole
+                      database after confirmation. A shared query link includes
+                      readable SQL in the URL fragment.
                     </p>
                     <Link href="/docs/playground/">
                       Explore the playground →

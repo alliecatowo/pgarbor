@@ -38,8 +38,13 @@ export default function Trust() {
             </p>
             <p>
               <strong>In the playground.</strong> SQL runs in your browser.
-              Download a copy before refreshing. A shared query link contains
-              the SQL in the URL fragment, so anyone with the link can read it.
+              Download a copy before refreshing, or use{" "}
+              <Link href="/docs/playground/#save-a-cloud-copy">
+                Save online
+              </Link>{" "}
+              to confirm an upload of the whole database. A shared query link
+              contains the SQL in the URL fragment, so anyone with the link can
+              read it.
             </p>
             <p>
               <strong>In the free cloud preview.</strong> Requests pass through

@@ -96,6 +96,7 @@ try {
     ["cloud-onboarding.mjs"],
     ["cloud-starters.mjs"],
     ["signup-check.mjs"],
+    ["playground-copy-check.mjs"],
     ["public-recovery-drill.mjs"],
   ]) {
     const drill = spawn(
