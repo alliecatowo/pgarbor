@@ -3,6 +3,7 @@ export default function sitemap() {
   return [
     "/",
     "/what-is-pgarbor/",
+    "/why/",
     "/features/",
     "/cloud/",
     "/previews/",
@@ -15,6 +16,7 @@ export default function sitemap() {
     "/trust/data/",
     "/trust/deletion/",
     "/changelog/",
+    "/roadmap/",
     "/reference/",
     "/status/",
     "/support/",

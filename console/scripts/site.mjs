@@ -75,6 +75,8 @@ try {
       "trust/deletion",
       "status",
       "support",
+      "why",
+      "roadmap",
       "changelog",
     ]) {
       const response = await page.goto("/" + path);
@@ -84,6 +86,25 @@ try {
         .locator('main a[href^="/docs/"]')
         .evaluateAll((nodes) => nodes.map((n) => n.getAttribute("href")))) {
         checkGuide(href);
+      }
+      if (path === "why") {
+        const panel = page.locator(".choice-panel");
+        for (const [name, href] of [
+          ["Stay offline", "/install"],
+          ["Share a PR preview", "/docs/branching"],
+          ["Stay offline", "/previews"],
+          ["Match PostgreSQL exactly", "/compatibility"],
+          ["Serve production traffic", "/trust"],
+        ]) {
+          await panel.getByRole("button", { name }).click();
+          await expect(panel.getByRole("link")).toHaveAttribute("href", href);
+          await layout();
+        }
+      }
+      if (path === "roadmap") {
+        await expect(page.locator("main h3")).toHaveCount(8);
+        await page.getByRole("link", { name: "Suggest a feature" }).click();
+        await expect(page.locator("#feedback")).toBeInViewport();
       }
       if (path.startsWith("trust/")) {
         const panel = page.locator(".choice-panel");
