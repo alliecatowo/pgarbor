@@ -208,6 +208,35 @@ function recoverRows({table, columns, rows, fork}) {
   postMessage({image:image.buffer, active, sql, result}, [image.buffer])
 }
 
+// Only used in a disposable copy. The UI adopts this worker after verification.
+function importCsv({table, columns, rows, branch}) {
+  const valid = name => /^[a-z][a-z0-9_]{0,62}$/.test(name)
+  if (!valid(table) || !columns.length || columns.length > 32 || !columns.every(valid) ||
+      new Set(columns).size !== columns.length || !rows.length || rows.length > 1000 ||
+      rows.some(row => row.length !== columns.length) || !/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,31}$/.test(branch))
+    throw Error('Invalid CSV import settings.')
+  const then = performance.now()
+  check(fork_branch(branch, active))
+  connect(branch)
+  const target = 'public."' + table + '"'
+  check(exec('CREATE TABLE ' + target + ' (' + columns.map(c => '"' + c + '" text').join(', ') + ')'))
+  const size = Math.floor(128 / columns.length)
+  for (let offset = 0; offset < rows.length; offset += size) {
+    const batch = rows.slice(offset, offset + size)
+    let index = 0
+    const values = batch.map(row => '(' + row.map(() => '$' + (++index)).join(', ') + ')').join(', ')
+    const [result] = check(exec_params('INSERT INTO ' + target + ' VALUES ' + values + ' RETURNING *', batch.flat()))
+    if (JSON.stringify(result.rows) !== JSON.stringify(batch)) throw Error('Imported values did not match the CSV.')
+  }
+  if (transaction_status() !== 'I' || save_image().byteLength > 16 * 1024 * 1024)
+    throw Error('Could not save the import within the 16 MiB workspace limit.')
+  const sql = 'SELECT * FROM ' + target + ' LIMIT 100;'
+  const results = check(exec(sql))
+  results[0].total = results[0].rows.length
+  const schema = check(exec(catalog))[0].rows
+  postMessage({directory:directory(), active, schema, results, sql, imported:rows.length, ms:(performance.now()-then).toFixed(1)})
+}
+
 self.onmessage = async ({data}) => {
   try {
     // API reference runs in a new worker for each batch, without a project image.
@@ -229,6 +258,7 @@ self.onmessage = async ({data}) => {
       await startEngine(data.modulePort)
       const branches = open_image(new Uint8Array(data.image))
       if (data.branch && data.branch !== active) connect(data.branch)
+      if (data.csv) return importCsv(data.csv)
       if (data.compareSnapshot) {
         // Only a disposable worker receives this request. Never export its image or rows.
         const { label, sequence } = data.compareSnapshot

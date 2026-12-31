@@ -57,6 +57,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Toaster, toast } from "sonner";
 import { ShareSql } from "./share-sql";
+import CsvImport from "./csv-import";
 import Migration, { type Preview } from "./migration";
 import Snapshots, { type Branch } from "./snapshots";
 import Files, { type Opened } from "./files";
@@ -100,6 +101,7 @@ type Job = {
   cloudCopy?: boolean;
   save?: boolean;
   preview?: boolean;
+  csv?: boolean;
   sql?: string;
   start?: boolean;
   template?: Starter;
@@ -164,6 +166,7 @@ function Workspace({
       ? "Teams"
       : "SQL editor");
   const [copy, prepareCopy] = useState<ArrayBuffer>();
+  const [csv, importing] = useState(false);
   const [preview, stage] = useState<ArrayBuffer | null>(null);
   const [template, setTemplate] = useState<Starter | undefined>(
     cloud?.template,
@@ -267,7 +270,10 @@ function Workspace({
         if (d.image && task.preview) {
           if (d.image.byteLength > 16 * 1024 * 1024)
             toast.error("Preview supports databases up to 16 MiB.");
-          else stage(d.image);
+          else {
+            importing(!!task.csv);
+            stage(d.image);
+          }
           return;
         }
         if (d.image) {
@@ -668,6 +674,7 @@ function Workspace({
               </>
             ) : (
               <Files
+                importCsv={() => run({ save: true, preview: true, csv: true })}
                 pilot={!!identity && pilot && !preview}
                 disabled={branchLocked}
                 save={() => run({ save: true })}
@@ -942,7 +949,21 @@ function Workspace({
             ))}
         </div>
       </main>
-      {preview && (
+      {preview && csv && (
+        <CsvImport
+          image={preview}
+          base={active}
+          tables={tables}
+          branches={branches.map((b) => b.name)}
+          cancel={() => stage(null)}
+          keep={(w, data, sql) => {
+            if (text.trim() && text !== sql)
+              record({ kind: "Draft", text, branch: active });
+            keep(w, data, sql);
+          }}
+        />
+      )}
+      {preview && !csv && (
         <Migration
           origin={origin}
           image={preview}
