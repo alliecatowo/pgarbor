@@ -94,7 +94,7 @@ fn nap(shared: &Shared, db: &Weak<DbInner>) -> bool {
     loop {
         // The handle is not kept while asleep.
         let naptime = match db.upgrade() {
-            Some(inner) => settings(&Database::background(inner)).map_or(Duration::from_secs(60), |s| s.naptime),
+            Some(inner) => settings(&Database::background(inner)).map_or(Duration::from_mins(1), |s| s.naptime),
             None => return false,
         };
         let mut state = shared.state();

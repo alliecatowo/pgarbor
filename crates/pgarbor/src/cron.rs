@@ -179,7 +179,8 @@ impl CronScheduler {
             *stopped = true;
         }
         cv.notify_all();
-        if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
     }
