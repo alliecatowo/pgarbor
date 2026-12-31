@@ -494,6 +494,5 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
 ];
 
 #[cfg(test)]
-#[cfg(test)]
 #[path = "is_constraints_tests.rs"]
 mod tests;

@@ -275,7 +275,7 @@ pub(crate) fn lock_new_name(cx: &mut ExecContext, namespace: Oid, name: &str) ->
 /// Before a parallel `CREATE TYPE` (enum or composite) writes anything: lock the type name (which
 /// also covers the relation name for composites) and its canonical array type name `_<name>` in
 /// sorted order.
-pub(crate) fn lock_new_type_names(cx: &mut ExecContext, namespace: Oid, name: &str) -> Result<()> {
+fn lock_new_type_names(cx: &mut ExecContext, namespace: Oid, name: &str) -> Result<()> {
     let array = pgarbor_catalog::naming::array_type_name(name);
     let mut names = [name, array.as_str()];
     names.sort_unstable();

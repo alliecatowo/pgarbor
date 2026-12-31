@@ -447,17 +447,7 @@ use self::rewrite_expr_cast::*;
 
 pub use self::rewrite_storage::IndexOpclassOpts;
 pub use self::rewrite_lex::is_create_procedure_text;
-pub use self::rewrite_grant_routine::{
-    is_alter_procedure_text,
-    is_alter_routine_text,
-    is_drop_routine_text,
-    is_drop_domain_text,
-    is_foreign_table_text,
-    NO_ARGUMENTS_TYPE,
-    COLLATION_QUALIFIER,
-    grant_routine_text,
-    grant_further_routines,
-};
+pub use self::rewrite_grant_routine::{is_alter_procedure_text, is_alter_routine_text, is_drop_routine_text, is_drop_domain_text, is_foreign_table_text, NO_ARGUMENTS_TYPE, COLLATION_QUALIFIER, grant_routine_text, grant_further_routines};
 
 pub(crate) use self::rewrite_stage::{stage_statement, Staged};
 pub(crate) use self::rewrite_ddl_fn::pct_type_refs;
