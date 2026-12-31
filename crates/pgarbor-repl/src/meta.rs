@@ -71,7 +71,13 @@ pub(crate) fn decode_writer_history(bytes: &[u8]) -> Result<Vec<WriterHistoryEnt
     Ok(out)
 }
 
-pub(crate) fn encode_history_entry(e: &HistoryEntry) -> Vec<u8> {
+pub(crate) fn encode_history_entry(e: &HistoryEntry) -> Result<Vec<u8>> {
+    let extra_len = u32::try_from(e.extra_databases.len()).map_err(|_| {
+        PgError::new(
+            SqlState::PROGRAM_LIMIT_EXCEEDED,
+            "replication history entry extra_databases count exceeds u32::MAX",
+        )
+    })?;
     let mut out = Vec::with_capacity(1 + 16 + 8 + 8 + 8 + 8 + 4 + e.extra_databases.len() * 12);
     out.push(1);
     out.extend_from_slice(&e.branch_id);
@@ -79,12 +85,12 @@ pub(crate) fn encode_history_entry(e: &HistoryEntry) -> Vec<u8> {
     out.extend_from_slice(&e.unix_us.to_be_bytes());
     out.extend_from_slice(&e.data_root.to_le_bytes());
     out.extend_from_slice(&e.directory_root.to_le_bytes());
-    out.extend_from_slice(&(e.extra_databases.len() as u32).to_le_bytes());
+    out.extend_from_slice(&extra_len.to_le_bytes());
     for &(oid, root) in &e.extra_databases {
         out.extend_from_slice(&oid.to_le_bytes());
         out.extend_from_slice(&root.to_le_bytes());
     }
-    out
+    Ok(out)
 }
 
 pub(crate) fn decode_history_entry(bytes: &[u8]) -> Result<HistoryEntry> {

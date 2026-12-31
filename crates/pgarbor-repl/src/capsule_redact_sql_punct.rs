@@ -71,7 +71,7 @@ impl RedactState {
         }
     }
 
-    pub(crate) fn scan_punct(&mut self, sql: &str, bytes: &[u8], active: bool) -> bool {
+    pub(in super::super) fn scan_punct(&mut self, sql: &str, bytes: &[u8], active: bool) -> bool {
         let b = bytes[self.i];
         if b == b'|' && bytes.get(self.i + 1) == Some(&b'|') {
             self.pending_set_cfg = false; self.pending_kv_fn = false; self.pending_wrap_fn = false;

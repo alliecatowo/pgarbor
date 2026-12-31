@@ -1,6 +1,7 @@
 use super::*;
 use crate::container::options::CreateOptions;
-use crate::format::consts::page_offset;
+use crate::format::consts::{page_offset, PageKind};
+use crate::format::page::PageRef;
 use crate::io::MemVfs;
 use crate::roots::NoNestedRoots;
 use pgarbor_common::KvWrite;

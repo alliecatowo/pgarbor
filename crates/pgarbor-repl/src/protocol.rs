@@ -262,12 +262,30 @@ pub(crate) fn send_repl_frame(stream: &mut impl Write, frame: &ReplFrame) -> Res
             p.extend_from_slice(&b.writer_epoch.to_be_bytes());
             p.extend_from_slice(&b.page_generation.to_be_bytes());
             p.extend_from_slice(&b.pages_sent.to_be_bytes());
-            p.extend_from_slice(&(b.superblock_image.len() as u32).to_be_bytes());
+            let sb_len = u32::try_from(b.superblock_image.len()).map_err(|_| {
+                PgError::new(
+                    SqlState::PROGRAM_LIMIT_EXCEEDED,
+                    "commit batch superblock_image exceeds u32::MAX",
+                )
+            })?;
+            let hist_len = u32::try_from(b.history_entries.len()).map_err(|_| {
+                PgError::new(
+                    SqlState::PROGRAM_LIMIT_EXCEEDED,
+                    "commit batch history_entries count exceeds u32::MAX",
+                )
+            })?;
+            p.extend_from_slice(&sb_len.to_be_bytes());
             p.extend_from_slice(&b.superblock_image);
-            p.extend_from_slice(&(b.history_entries.len() as u32).to_be_bytes());
+            p.extend_from_slice(&hist_len.to_be_bytes());
             for h in &b.history_entries {
-                let enc = encode_history_entry(h);
-                p.extend_from_slice(&(enc.len() as u32).to_be_bytes());
+                let enc = encode_history_entry(h)?;
+                let enc_len = u32::try_from(enc.len()).map_err(|_| {
+                    PgError::new(
+                        SqlState::PROGRAM_LIMIT_EXCEEDED,
+                        "encoded replication history entry exceeds u32::MAX",
+                    )
+                })?;
+                p.extend_from_slice(&enc_len.to_be_bytes());
                 p.extend_from_slice(&enc);
             }
             write_frame(stream, TAG_COMMIT_BATCH, &p)
