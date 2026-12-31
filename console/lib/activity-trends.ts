@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+export type Measurement = {
+  started: number;
+  elapsed: number | null;
+  cpuMs?: number | null;
+  outcome: "ok" | "failed" | "conflict" | "unavailable" | "pending";
+};
+export const metrics = {
+  requests: "Requests",
+  rate: "Error rate",
+  p95: "Compute p95",
+  cpu: "Total CPU",
+};
+export type Metric = keyof typeof metrics;
+export const periods = {
+  hour: { step: 300, count: 12, label: "12 × 5 minutes" },
+  day: { step: 3600, count: 24, label: "24 hours" },
+  week: { step: 86400, count: 7, label: "7 days" },
+};
+export type Period = keyof typeof periods;
+export const issue = (event: Measurement) =>
+  event.outcome !== "ok" && event.outcome !== "pending";
+export function summarize(items: Measurement[]) {
+  const completed = items.filter((e) => e.outcome !== "pending").length;
+  const failed = items.filter(issue).length;
+  const times = items
+    .flatMap((e) => (e.elapsed == null ? [] : [e.elapsed]))
+    .sort((a, b) => a - b);
+  const cpu = items.flatMap((e) => (e.cpuMs == null ? [] : [e.cpuMs]));
+  return {
+    requests: items.length,
+    completed,
+    failed,
+    rate: completed ? (100 * failed) / completed : null,
+    timed: times.length,
+    p95: times[Math.ceil(times.length * 0.95) - 1] ?? null,
+    measured: cpu.length,
+    cpu: cpu.length ? cpu.reduce((a, b) => a + b, 0) : null,
+  };
+}
+export function trends(
+  events: Measurement[],
+  now: number,
+  period: Period,
+  metric: Metric,
+) {
+  const { step, count } = periods[period];
+  const end = Math.floor(now / step) * step;
+  const start = end - (count - 1) * step;
+  const groups = Array.from({ length: count }, () => [] as Measurement[]);
+  for (const e of events)
+    groups[Math.floor((e.started - start) / step)]?.push(e);
+  const buckets = groups.map((items, i) => {
+    const stats = summarize(items);
+    return { ...stats, time: start + i * step, value: stats[metric] };
+  });
+  // Prefer the most recent interval on ties. Empty buckets have no peak.
+  const peak = buckets
+    .filter((b) => b.requests && b.value !== null)
+    .sort((a, b) => (b.value ?? 0) - (a.value ?? 0) || b.time - a.time)[0];
+  return { buckets, peak, start, end, step };
+}
+
+// Explicit allowlist. Never inherit new workspace or identity fields from the log.
+export function incidentReport(
+  now: number,
+  items: (Measurement & {
+    requestId?: string | null;
+    operation: string;
+    source: string;
+    editor?: string;
+    reviewer?: string;
+  })[],
+) {
+  return {
+    format: "pgarbor-incident-v1",
+    observedAt: new Date(now * 1000).toISOString(),
+    events: items.map((e) => ({
+      requestId: e.requestId ?? null,
+      startedAt: new Date(e.started * 1000).toISOString(),
+      source: e.editor || e.reviewer ? "team" : e.source,
+      operation: e.operation,
+      outcome: e.outcome,
+      elapsedMs: e.elapsed,
+      cpuMs: e.cpuMs ?? null,
+    })),
+  };
+}

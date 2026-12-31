@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import "./activity-trends-check.mjs";
 import { sdkSource } from "../lib/sdk-source.ts";
 import { chromium, expect } from "@playwright/test";
 import { pasteRepository, checkPatch } from "./repository-setup-check.mjs";
@@ -384,6 +385,51 @@ try {
   expect(await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth)).toBe(
     true,
   );
+  const metric = dialog.getByLabel("Chart metric");
+  const period = dialog.getByLabel("UTC intervals");
+  const operation = dialog.getByRole("combobox", {
+    name: "Operation",
+    exact: true,
+  });
+  await period.selectOption("hour");
+  const chart = dialog.getByRole("region", { name: "Activity trends" });
+  await expect(chart.getByRole("group").getByRole("button")).toHaveCount(12);
+  await operation.selectOption("fork");
+  await metric.selectOption("p95");
+  const forkEvent = summary.events.find((e) => e.operation === "fork");
+  await chart
+    .getByRole("button", {
+      name: "Inspect peak · " + forkEvent.elapsed + " ms",
+      exact: true,
+    })
+    .click();
+  await expect(
+    dialog.getByText(forkEvent.requestId, { exact: true }),
+  ).toBeVisible();
+  await expect(dialog.locator('[aria-label="Request list"] code')).toHaveCount(
+    1,
+  );
+  await period.selectOption("week");
+  await expect(chart.getByRole("group").getByRole("button")).toHaveCount(7);
+  await expect(dialog.getByText("All intervals")).toHaveCount(0);
+  await metric.selectOption("cpu");
+  await expect(
+    chart.getByRole("group", { name: "Total CPU by UTC interval" }),
+  ).toBeVisible();
+  await operation.selectOption("");
+  await metric.selectOption("rate");
+  await expect(
+    chart.getByRole("button", { name: /Inspect peak/ }),
+  ).toBeVisible();
+  expect(await dialog.evaluate((d) => d.scrollWidth <= d.clientWidth + 1)).toBe(
+    true,
+  );
+  await click("Reset filters");
+  await expect(metric).toHaveValue("requests");
+  await expect(period).toHaveValue("day");
+  console.log(
+    "Activity peak, request drilldown, metric and operation filters passed",
+  );
   const lookup = discard.headers()["x-pgarbor-request-id"];
   expect(lookup).toMatch(/^[0-9a-f]{32}$/);
   const input = dialog.getByLabel("Request ID", { exact: true });
@@ -419,6 +465,27 @@ try {
   await click("Errors only");
   await expect(dialog.getByText("Failed", { exact: true })).toHaveCount(2);
   await expect(dialog.getByText("Success", { exact: true })).toHaveCount(0);
+  const [report] = await Promise.all([
+    page.waitForEvent("download"),
+    click("Download report"),
+  ]);
+  const incident = JSON.parse(readFileSync(await report.path(), "utf8"));
+  expect(incident.events).toHaveLength(2);
+  expect(incident.events.map((e) => e.requestId).sort()).toEqual(
+    summary.events
+      .filter((e) => e.outcome === "failed")
+      .map((e) => e.requestId)
+      .sort(),
+  );
+  expect(Object.keys(incident.events[0]).sort()).toEqual([
+    "cpuMs",
+    "elapsedMs",
+    "operation",
+    "outcome",
+    "requestId",
+    "source",
+    "startedAt",
+  ]);
   const download = page.waitForEvent("download");
   await click("Export JSON");
   const exported = JSON.parse(
