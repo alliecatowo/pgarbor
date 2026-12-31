@@ -443,7 +443,7 @@ fn exec_grant(req: &AclRequest, is_grant: bool, column_of: Option<(&str, &Acl)>)
 
     let mut held = old_acl.clone();
     if let Some((_, table_acl)) = column_of {
-        held.extend(table_acl.iter().cloned());
+        held.extend(table_acl.iter().copied());
     }
     let (grantor, avail_goptions) = select_best_grantor(&graph, req.caller, req.privileges, &held, req.owner);
 

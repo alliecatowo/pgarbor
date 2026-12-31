@@ -248,7 +248,8 @@ fn language_tag(locale: &str) -> Option<String> {
             tag.extend(["-", value]);
         }
     }
-    Some(tag + &private)
+    tag.push_str(&private);
+    Some(tag)
 }
 
 impl CatalogTxn<'_> {

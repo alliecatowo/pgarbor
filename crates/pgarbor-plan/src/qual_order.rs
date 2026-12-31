@@ -34,7 +34,7 @@ pub(crate) fn function_leakproof(env: &CatalogEnv, proc: Oid) -> bool {
 pub(crate) fn per_row(env: &CatalogEnv, subplans: &[SubPlanDef], e: &BoundExpr) -> f64 {
     let mut total = 0.0;
     e.walk(&mut |n| {
-        total += match &n.kind {
+        let delta = match &n.kind {
             ExprKind::FuncCall(f) => function_cost(env, f.func),
             ExprKind::Op(o) => function_cost(env, o.op.proc),
             ExprKind::DistinctFrom(d) => function_cost(env, d.eq.proc),
@@ -82,6 +82,7 @@ pub(crate) fn per_row(env: &CatalogEnv, subplans: &[SubPlanDef], e: &BoundExpr) 
             ExprKind::Aggref(_) | ExprKind::WindowFunc(_) => return false,
             _ => 0.0,
         };
+        total += delta;
         true
     });
     total

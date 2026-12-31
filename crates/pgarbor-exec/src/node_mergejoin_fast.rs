@@ -152,11 +152,10 @@ impl MergeJoinOp {
                     // NULL < non-NULL: skip/emit unmatched right NULL and continue.
                     self.fast_emit_unmatched_right(rrow);
                     continue;
-                } else {
-                    // non-NULL < NULL: hold trailing NULL as lookahead.
-                    self.fast_right_next = Some((rrow, None));
-                    return Ok(());
                 }
+                // non-NULL < NULL: hold trailing NULL as lookahead.
+                self.fast_right_next = Some((rrow, None));
+                return Ok(());
             };
             match cmp_i64_dir(lkey, rk, fk.descending) {
                 Ordering::Less => {
@@ -272,45 +271,44 @@ impl MergeJoinOp {
                                     return Ok(Some(combined));
                                 }
                             }
-                        } else {
-                            matched = true;
-                            if self.fast_track_matched {
-                                self.fast_group_matched[pos] = true;
+                        }
+                        matched = true;
+                        if self.fast_track_matched {
+                            self.fast_group_matched[pos] = true;
+                        }
+                        let next_pos = pos + 1;
+                        match self.join {
+                            JoinType::Semi => {
+                                #[cfg(test)]
+                                if let Some(plan) = &self.proj {
+                                    return Ok(Some(ProjSlot::project_outer_only(plan, &lrow)));
+                                }
+                                return Ok(Some(lrow));
                             }
-                            let next_pos = pos + 1;
-                            match self.join {
-                                JoinType::Semi => {
-                                    #[cfg(test)]
-                                    if let Some(plan) = &self.proj {
-                                        return Ok(Some(ProjSlot::project_outer_only(plan, &lrow)));
-                                    }
-                                    return Ok(Some(lrow));
-                                }
-                                JoinType::Anti => {
-                                    break;
-                                }
-                                JoinType::RightSemi | JoinType::RightAnti => {
-                                    pos = next_pos;
-                                    continue;
-                                }
-                                _ => {
-                                    #[cfg(test)]
-                                    if let Some(plan) = &self.proj {
-                                        let row = ProjSlot::project_match(plan, &lrow, &self.fast_group[pos]);
-                                        self.fast_state = FastState::EmitGroup { lrow, pos: next_pos, matched };
-                                        return Ok(Some(row));
-                                    }
-                                    if next_pos == group_len {
-                                        lrow.extend_from_slice(&self.fast_group[pos]);
-                                        return Ok(Some(lrow));
-                                    }
-                                    let rrow = &self.fast_group[pos];
-                                    let mut row = Vec::with_capacity(lrow.len() + rrow.len());
-                                    row.extend_from_slice(&lrow);
-                                    row.extend_from_slice(rrow);
+                            JoinType::Anti => {
+                                break;
+                            }
+                            JoinType::RightSemi | JoinType::RightAnti => {
+                                pos = next_pos;
+                                continue;
+                            }
+                            _ => {
+                                #[cfg(test)]
+                                if let Some(plan) = &self.proj {
+                                    let row = ProjSlot::project_match(plan, &lrow, &self.fast_group[pos]);
                                     self.fast_state = FastState::EmitGroup { lrow, pos: next_pos, matched };
                                     return Ok(Some(row));
                                 }
+                                if next_pos == group_len {
+                                    lrow.extend_from_slice(&self.fast_group[pos]);
+                                    return Ok(Some(lrow));
+                                }
+                                let rrow = &self.fast_group[pos];
+                                let mut row = Vec::with_capacity(lrow.len() + rrow.len());
+                                row.extend_from_slice(&lrow);
+                                row.extend_from_slice(rrow);
+                                self.fast_state = FastState::EmitGroup { lrow, pos: next_pos, matched };
+                                return Ok(Some(row));
                             }
                         }
                     }

@@ -338,6 +338,8 @@ pub struct LockManager {
     aux_active: AtomicUsize,
     /// Mirror of `aux.advisory.len()` so `advisory_*` fast-skip `aux` on every normal commit/query.
     advisory_active: AtomicUsize,
+    /// `max_locks_per_transaction` Postmaster GUC (PG default `64`).
+    max_locks_per_transaction: AtomicUsize,
     pub(crate) yielding: crate::autovacuum::Yielding,
 }
 
@@ -529,8 +531,24 @@ impl LockManager {
             aux: Mutex::new(AuxTable::default()),
             aux_active: AtomicUsize::new(0),
             advisory_active: AtomicUsize::new(0),
+            max_locks_per_transaction: AtomicUsize::new(64),
             yielding: crate::autovacuum::Yielding::default(),
         }
+    }
+
+    /// Set `max_locks_per_transaction` (PG Postmaster GUC, default `64`, minimum `10`).
+    pub fn set_max_locks_per_transaction(&self, limit: usize) {
+        self.max_locks_per_transaction.store(limit.max(10), Ordering::Release);
+    }
+
+    /// Current `max_locks_per_transaction` setting.
+    pub fn max_locks_per_transaction(&self) -> usize {
+        self.max_locks_per_transaction.load(Ordering::Acquire)
+    }
+
+    /// Sizing hint for the shared lock table: `max_locks_per_transaction * (max_conns + max_prepared)`.
+    pub fn lock_table_capacity(&self, max_conns: usize, max_prepared: usize) -> usize {
+        self.max_locks_per_transaction().saturating_mul(max_conns.saturating_add(max_prepared))
     }
 
     #[inline]
@@ -594,3 +612,24 @@ mod manager_query;
 #[cfg(test)]
 #[path = "manager_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn max_locks_per_transaction_and_capacity_hint() {
+        let mgr = LockManager::new();
+        assert_eq!(mgr.max_locks_per_transaction(), 64);
+        assert_eq!(mgr.lock_table_capacity(100, 0), 6_400);
+        assert_eq!(mgr.lock_table_capacity(100, 25), 8_000);
+
+        mgr.set_max_locks_per_transaction(1);
+        assert_eq!(mgr.max_locks_per_transaction(), 10);
+        assert_eq!(mgr.lock_table_capacity(50, 10), 600);
+
+        mgr.set_max_locks_per_transaction(128);
+        assert_eq!(mgr.max_locks_per_transaction(), 128);
+        assert_eq!(mgr.lock_table_capacity(usize::MAX, 1), usize::MAX);
+    }
+}

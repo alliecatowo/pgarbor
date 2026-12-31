@@ -143,7 +143,7 @@ fn without_unmet_arms(mut q: BoundExpr) -> Option<BoundExpr> {
 /// Split an expression into its top-level AND conjuncts (`a AND (b AND c)` -> `[a, b, c]`; any other
 /// expression -> one element). Fully implemented.
 pub fn split_conjuncts(e: BoundExpr) -> Vec<BoundExpr> {
-    use pgarbor_sql::ir::{BoolOp, ExprKind};
+    use pgarbor_sql::ir::ExprKind;
     match e.kind {
         ExprKind::Bool(b) if b.op == BoolOp::And => {
             let mut out = Vec::new();

@@ -113,6 +113,52 @@ impl Drop for PidFileGuard {
     }
 }
 
+/// RAII guard for PostgreSQL `external_pid_file`, writing `"{pid}\n"` (mode `0o600` on Unix)
+/// and removing the file on drop or explicit [`Self::remove`].
+pub struct ExternalPidFileGuard(Option<PathBuf>);
+
+impl ExternalPidFileGuard {
+    pub fn create(path: impl Into<PathBuf>) -> Result<Self, CliError> {
+        let path = path.into();
+        if path.as_os_str().is_empty() {
+            return Err(CliError::refused("external_pid_file must not be empty"));
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let text = format!("{}\n", std::process::id());
+        options
+            .open(&path)
+            .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+            .map_err(|e| {
+                CliError::refused(format!("could not write external_pid_file \"{}\": {e}", path.display()))
+            })?;
+        Ok(Self(Some(path)))
+    }
+
+    pub fn remove(mut self) -> Result<(), CliError> {
+        match self.0.take() {
+            Some(path) => match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(CliError::refused(format!(
+                    "could not remove external_pid_file \"{}\": {e}",
+                    path.display()
+                ))),
+                _ => Ok(()),
+            },
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for ExternalPidFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// `CreateLockFile` on an existing file: it may be replaced unless it names another live process.
 fn check_stale(path: &Path, old: &str) -> Result<(), CliError> {
     let shown = path.display();
@@ -160,5 +206,30 @@ mod tests {
             std::fs::write(path(&db), bad).expect("write");
             assert!(PidFile::create(&db, &here).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn external_pid_file_guard_writes_pid_and_removes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let pid_path = dir.path().join("external.pid");
+        let guard = ExternalPidFileGuard::create(&pid_path).expect("create");
+        let text = std::fs::read_to_string(&pid_path).expect("read");
+        assert_eq!(text, format!("{}\n", std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&pid_path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        guard.remove().expect("remove");
+        assert!(!pid_path.exists());
+
+        let pid_path2 = dir.path().join("external-drop.pid");
+        {
+            let _guard = ExternalPidFileGuard::create(&pid_path2).expect("create2");
+            assert!(pid_path2.exists());
+        }
+        assert!(!pid_path2.exists());
+        assert!(ExternalPidFileGuard::create("").is_err());
     }
 }

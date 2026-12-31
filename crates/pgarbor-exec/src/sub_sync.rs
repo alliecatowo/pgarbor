@@ -468,6 +468,9 @@ fn copy_published_tables(
         }
         Outcome::Command(_) => Vec::new(),
     };
+    let worker_limits =
+        crate::sub_apply::SubscriptionWorkerLimits::from_guc_lookup(|name| cx.se.guc.get(name));
+    let _sync_workers = worker_limits.effective_sync_workers(table_rows.len());
     let mut seen_tables = HashSet::new();
     for trow in table_rows {
         let Some(schema) = trow.first().and_then(|v| v.as_deref()) else { continue };
@@ -666,3 +669,49 @@ pub(crate) fn exec_subscription(cx: &mut ExecContext, stmt: &ExtDdl) -> Result<E
 #[cfg(test)]
 #[path = "sub_sync_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod worker_limit_tests {
+    use crate::sub_apply::SubscriptionWorkerLimits;
+
+    #[test]
+    fn subscription_worker_limits_defaults_parsing_and_bounds() {
+        let def = SubscriptionWorkerLimits::default();
+        assert_eq!(def.max_logical_replication_workers, 4);
+        assert_eq!(def.max_sync_workers_per_subscription, 2);
+        assert_eq!(def.max_parallel_apply_workers_per_subscription, 2);
+        assert_eq!(def.effective_sync_workers(0), 0);
+        assert_eq!(def.effective_sync_workers(1), 1);
+        assert_eq!(def.effective_sync_workers(5), 2);
+        assert_eq!(def.effective_parallel_apply_workers(false), 0);
+        assert_eq!(def.effective_parallel_apply_workers(true), 2);
+
+        let parsed = SubscriptionWorkerLimits::from_guc_lookup(|k| match k {
+            "max_logical_replication_workers" => Some("3".into()),
+            "max_sync_workers_per_subscription" => Some("999999".into()),
+            "max_parallel_apply_workers_per_subscription" => Some("5000".into()),
+            _ => None,
+        });
+        assert_eq!(parsed.max_logical_replication_workers, 3);
+        assert_eq!(parsed.max_sync_workers_per_subscription, 262_143);
+        assert_eq!(parsed.max_parallel_apply_workers_per_subscription, 1_024);
+        assert_eq!(parsed.effective_sync_workers(10), 3);
+        assert_eq!(parsed.effective_parallel_apply_workers(true), 3);
+
+        let zero = SubscriptionWorkerLimits::from_guc_lookup(|k| match k {
+            "max_logical_replication_workers" => Some("0".into()),
+            "max_sync_workers_per_subscription" => Some("2".into()),
+            "max_parallel_apply_workers_per_subscription" => Some("2".into()),
+            _ => None,
+        });
+        assert_eq!(zero.effective_sync_workers(4), 0);
+        assert_eq!(zero.effective_parallel_apply_workers(true), 0);
+
+        let invalid = SubscriptionWorkerLimits::from_guc_lookup(|k| match k {
+            "max_logical_replication_workers" => Some("-5".into()),
+            "max_sync_workers_per_subscription" => Some("abc".into()),
+            _ => None,
+        });
+        assert_eq!(invalid, SubscriptionWorkerLimits::default());
+    }
+}

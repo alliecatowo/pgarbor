@@ -28,6 +28,8 @@ pub struct SsiTracker {
     max_pred_locks_per_relation: AtomicI64,
     /// `max_pred_locks_per_page` SIGHUP GUC (PG default `2`).
     max_pred_locks_per_page: AtomicI64,
+    /// `max_pred_locks_per_transaction` Postmaster GUC (PG default `64`).
+    max_pred_locks_per_transaction: AtomicI64,
 }
 
 impl Default for SsiTracker {
@@ -37,6 +39,7 @@ impl Default for SsiTracker {
             finished_cv: Condvar::new(),
             max_pred_locks_per_relation: AtomicI64::new(-2),
             max_pred_locks_per_page: AtomicI64::new(2),
+            max_pred_locks_per_transaction: AtomicI64::new(64),
         }
     }
 }
@@ -60,16 +63,34 @@ impl SsiTracker {
         )
     }
 
+    /// Set `max_pred_locks_per_transaction` (PG Postmaster GUC, default `64`, minimum `10`).
+    pub fn set_max_pred_locks_per_transaction(&self, limit: i64) {
+        self.max_pred_locks_per_transaction.store(limit.max(10), Ordering::Release);
+    }
+
+    /// Current `max_pred_locks_per_transaction` setting.
+    pub fn max_pred_locks_per_transaction(&self) -> i64 {
+        self.max_pred_locks_per_transaction.load(Ordering::Acquire)
+    }
+
     /// Effective per-relation read-range hull-collapse threshold.
-    /// Positive values clamp to `1..=MAX_READ_RANGES`; non-positive values (including default `-2`)
-    /// preserve `MAX_READ_RANGES`.
+    /// Positive `max_pred_locks_per_relation` clamps to `1..=MAX_READ_RANGES`.
+    /// Negative `max_pred_locks_per_relation` derives `per_xact / (-per_rel)` when
+    /// `max_pred_locks_per_transaction != 64`; default `(-2, 64)` and `0` preserve `MAX_READ_RANGES`.
     pub fn hull_collapse_limit(&self) -> usize {
         let per_rel = self.max_pred_locks_per_relation.load(Ordering::Acquire);
         if per_rel > 0 {
-            usize::try_from(per_rel).unwrap_or(MAX_READ_RANGES).clamp(1, MAX_READ_RANGES)
-        } else {
-            MAX_READ_RANGES
+            return usize::try_from(per_rel).unwrap_or(MAX_READ_RANGES).clamp(1, MAX_READ_RANGES);
         }
+        let per_xact = self.max_pred_locks_per_transaction.load(Ordering::Acquire);
+        if per_rel < 0 && per_xact != 64 {
+            return per_rel
+                .checked_neg()
+                .and_then(|denom| per_xact.checked_div(denom))
+                .unwrap_or(MAX_READ_RANGES as i64)
+                .clamp(1, MAX_READ_RANGES as i64) as usize;
+        }
+        MAX_READ_RANGES
     }
 
     /// True: all hooks are implemented (module docs). The hooks are no-ops for non-SERIALIZABLE
@@ -638,5 +659,35 @@ mod siread_holder_tests {
         assert_eq!(tracker.hull_collapse_limit(), MAX_READ_RANGES);
         tracker.set_pred_lock_limits(10_000, 2);
         assert_eq!(tracker.hull_collapse_limit(), MAX_READ_RANGES);
+    }
+
+    #[test]
+    fn max_pred_locks_per_transaction_scales_negative_per_rel_limit() {
+        let tracker = SsiTracker::new();
+        assert_eq!(tracker.max_pred_locks_per_transaction(), 64);
+        assert_eq!(tracker.hull_collapse_limit(), MAX_READ_RANGES);
+
+        tracker.set_max_pred_locks_per_transaction(1);
+        assert_eq!(tracker.max_pred_locks_per_transaction(), 10);
+        // per_rel == -2, per_xact == 10 => 10 / 2 == 5
+        assert_eq!(tracker.hull_collapse_limit(), 5);
+
+        tracker.set_max_pred_locks_per_transaction(128);
+        assert_eq!(tracker.max_pred_locks_per_transaction(), 128);
+        assert_eq!(tracker.hull_collapse_limit(), 64);
+
+        // per_rel == -100 clamps to 1
+        tracker.set_pred_lock_limits(-100, 2);
+        assert_eq!(tracker.hull_collapse_limit(), 1);
+
+        // per_rel == i64::MIN does not overflow
+        tracker.set_pred_lock_limits(i64::MIN, 2);
+        assert_eq!(tracker.hull_collapse_limit(), MAX_READ_RANGES);
+
+        // per_rel == 0 ignores per_xact; positive per_rel takes precedence
+        tracker.set_pred_lock_limits(0, 2);
+        assert_eq!(tracker.hull_collapse_limit(), MAX_READ_RANGES);
+        tracker.set_pred_lock_limits(7, 2);
+        assert_eq!(tracker.hull_collapse_limit(), 7);
     }
 }

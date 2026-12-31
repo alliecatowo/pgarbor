@@ -87,22 +87,13 @@ fn fatal_state(state: SqlState, message: impl Into<String>) -> PgError {
 fn escape_log_controls(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
-        if crate::auth::oidc::is_forbidden_kid_char(ch) {
-            out.extend(ch.escape_default());
-        } else {
-            out.push(ch);
-        }
+        if crate::auth::oidc::is_forbidden_kid_char(ch) { out.extend(ch.escape_default()); } else { out.push(ch); }
     }
     out
 }
 
-fn format_masking_branch_error_log(
-    conn_id: u64,
-    id: pgarbor_common::BranchId,
-    error: &PgError,
-) -> String {
-    let escaped = escape_log_controls(&error.to_string());
-    format!("pgarbor-wire: connection {conn_id} failed to resolve branch {id} for masking: {escaped}")
+fn format_masking_branch_error_log(conn_id: u64, id: pgarbor_common::BranchId, error: &PgError) -> String {
+    format!("pgarbor-wire: connection {conn_id} failed to resolve branch {id} for masking: {}", escape_log_controls(&error.to_string()))
 }
 
 fn sanitize_masking_branch_error(
@@ -441,15 +432,31 @@ pub fn run_connection(shared: &Arc<Shared>, stream: Stream) -> WireResult<()> {
     run_connection_inner(shared, stream, conn_id)
 }
 
+fn trace_negotiation(shared: &Shared, phase: &str) {
+    let on = shared.db.server_setting("trace_connection_negotiation")
+        .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten()).unwrap_or(false);
+    if on { shared.db.server_log(&format!("LOG:  connection negotiation: {phase}")); }
+}
+
+fn apply_auth_delay(shared: &Shared, guc_name: &str) {
+    let Some(secs) = shared.db.server_setting(guc_name)
+        .and_then(|v| pgarbor::guc_def::find_def(guc_name).and_then(|d| pgarbor::guc_value::parse_int(d, &v).ok()))
+        .filter(|&s| s > 0) else { return };
+    let cap = if guc_name == "pre_auth_delay" { 60 } else { 2147 };
+    let until = Instant::now() + std::time::Duration::from_secs((secs as u64).min(cap));
+    while !shared.is_stopping() {
+        let Some(rem) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { break };
+        std::thread::sleep(rem.min(std::time::Duration::from_millis(50)));
+    }
+}
+
 fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> WireResult<()> {
     let conn_start = Instant::now();
     let conn_log = server_log_connections(shared);
-    let socket = match stream.try_clone() {
-        Ok(socket) => socket,
-        Err(error) => return Err(WireError::Io(error)),
-    };
+    let socket = stream.try_clone().map_err(WireError::Io)?;
     let _registry_guard = shared.registry.register(conn_id, socket);
     let deadline = Instant::now() + shared.startup_timeout();
+    trace_negotiation(shared, "tls");
     let accepted = crate::tls::accept(stream, &shared.config, deadline)?;
     let mut io = ConnIo::new(accepted.stream, conn_id, &shared.config)?;
     io.reader.prepend(&accepted.prefetched);
@@ -457,6 +464,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         let host = format_peer_host(io.peer(), server_log_hostname(shared));
         shared.db.server_log(&format!("LOG:  connection received: {host}"));
     }
+    trace_negotiation(shared, "startup");
     let startup = match crate::startup_flow::negotiate_with_gss(&mut io, shared, deadline, accepted.saw_gss) {
         Ok(crate::startup_flow::Outcome::Proceed(info)) => info,
         Ok(crate::startup_flow::Outcome::CancelHandled | crate::startup_flow::Outcome::Dropped) => {
@@ -488,6 +496,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     let peer = io.peer().clone();
     let audit_branch = startup.requested_branch.as_deref().unwrap_or(&shared.config.branch);
     let auth_start = Instant::now();
+    apply_auth_delay(shared, "pre_auth_delay");
     if let Err(error) = crate::auth::authenticate(&mut io, shared, &startup, deadline) {
         // Authentication reports its own errors before returning.
         if let Some(m) = &shared.config.metrics {
@@ -498,6 +507,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         io.shutdown();
         return Err(error);
     }
+    apply_auth_delay(shared, "post_auth_delay");
     let auth_elapsed = auth_start.elapsed();
     if conn_log.authentication {
         let u = escape_log_controls(&startup.user);
@@ -632,11 +642,8 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         return Err(error);
     }
     if session_conn_log.setup_durations {
-        let total_ms = conn_start.elapsed().as_secs_f64() * 1000.0;
-        let auth_ms = auth_elapsed.as_secs_f64() * 1000.0;
-        shared.db.server_log(&format!(
-            "LOG:  connection ready: setup time: total={total_ms:.3} ms, fork=0.000 ms, authentication={auth_ms:.3} ms"
-        ));
+        let (total_ms, auth_ms) = (conn_start.elapsed().as_secs_f64() * 1000.0, auth_elapsed.as_secs_f64() * 1000.0);
+        shared.db.server_log(&format!("LOG:  connection ready: setup time: total={total_ms:.3} ms, fork=0.000 ms, authentication={auth_ms:.3} ms"));
     }
     shared.registry.set_session(conn_id, session.cancel_token(), &user);
     if let Err(error) = io.writer.end_on_terminate(session.cancel_token()) {
@@ -743,5 +750,16 @@ mod masking_error_tests {
             assert!(!escaped.contains(ch), "raw forbidden char {ch:?} leaked into {escaped:?}");
             assert!(escaped.contains(&ch.escape_default().to_string()), "missing escape for {ch:?} in {escaped:?}");
         }
+    }
+
+    #[test]
+    fn trace_negotiation_and_auth_delays_are_zero_cost_by_default() {
+        let db = pgarbor::Database::in_memory().expect("db");
+        let shared = crate::shared::Shared::new(db, crate::ServerConfig::loopback("main"));
+        let start = Instant::now();
+        trace_negotiation(&shared, "tls");
+        apply_auth_delay(&shared, "pre_auth_delay");
+        apply_auth_delay(&shared, "post_auth_delay");
+        assert!(start.elapsed() < std::time::Duration::from_millis(200));
     }
 }

@@ -67,8 +67,9 @@ pub(super) fn mark_rows_from(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len() + 8);
     let mut i = 0;
     while i < toks.len() {
-        let Some((open, close)) = rows_from_at(toks, i) else {
-            out.push(toks[i].clone());
+        let cur = i;
+        let Some((open, close)) = rows_from_at(toks, cur) else {
+            out.push(toks[cur].clone());
             i += 1;
             continue;
         };
@@ -223,8 +224,9 @@ pub(super) fn mark_tablesample(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Res
         if let Some(close) = empty_tablesample_at(&toks, i) {
             return Err(error_at(&toks[close], ")"));
         }
-        let Some((open, close)) = tablesample_at(&toks, i) else {
-            out.push(toks[i].clone());
+        let cur = i;
+        let Some((open, close)) = tablesample_at(&toks, cur) else {
+            out.push(toks[cur].clone());
             i += 1;
             continue;
         };

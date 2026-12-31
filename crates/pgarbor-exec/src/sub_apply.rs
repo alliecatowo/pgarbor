@@ -26,6 +26,57 @@ use crate::rowstore::{self, HeapCursor};
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, TableDesc};
 
+/// Logical replication worker concurrency limits (PostgreSQL 18.7 defaults).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubscriptionWorkerLimits {
+    pub max_logical_replication_workers: usize,
+    pub max_sync_workers_per_subscription: usize,
+    pub max_parallel_apply_workers_per_subscription: usize,
+}
+
+impl Default for SubscriptionWorkerLimits {
+    fn default() -> Self {
+        Self {
+            max_logical_replication_workers: 4,
+            max_sync_workers_per_subscription: 2,
+            max_parallel_apply_workers_per_subscription: 2,
+        }
+    }
+}
+
+impl SubscriptionWorkerLimits {
+    /// Parse worker limits from a GUC lookup function (PostgreSQL 18.7 bounds and defaults).
+    pub fn from_guc_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let mut limits = Self::default();
+        if let Some(v) = lookup("max_logical_replication_workers").and_then(|s| s.trim().parse::<usize>().ok()) {
+            limits.max_logical_replication_workers = v.min(262_143);
+        }
+        if let Some(v) = lookup("max_sync_workers_per_subscription").and_then(|s| s.trim().parse::<usize>().ok()) {
+            limits.max_sync_workers_per_subscription = v.min(262_143);
+        }
+        if let Some(v) = lookup("max_parallel_apply_workers_per_subscription").and_then(|s| s.trim().parse::<usize>().ok()) {
+            limits.max_parallel_apply_workers_per_subscription = v.min(1_024);
+        }
+        limits
+    }
+
+    /// Effective concurrent table sync workers for `table_count` tables.
+    pub fn effective_sync_workers(&self, table_count: usize) -> usize {
+        if table_count == 0 || self.max_logical_replication_workers == 0 || self.max_sync_workers_per_subscription == 0 {
+            return 0;
+        }
+        self.max_sync_workers_per_subscription.min(self.max_logical_replication_workers).min(table_count)
+    }
+
+    /// Effective parallel apply workers when `parallel_streaming` is enabled.
+    pub fn effective_parallel_apply_workers(&self, parallel_streaming: bool) -> usize {
+        if !parallel_streaming || self.max_logical_replication_workers == 0 || self.max_parallel_apply_workers_per_subscription == 0 {
+            return 0;
+        }
+        self.max_parallel_apply_workers_per_subscription.min(self.max_logical_replication_workers)
+    }
+}
+
 /// Why a subscription apply worker was automatically disabled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisableReason {

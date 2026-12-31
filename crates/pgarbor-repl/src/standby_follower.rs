@@ -23,9 +23,52 @@ use crate::reclaim::{decode_superblock_slot, read_active_slot_from_file};
 use crate::{StandbyConfig, REPL_MAGIC, REPL_PROTOCOL_VERSION};
 
 use super::{
-    append_history_file, write_sidecar, StandbyNode, StandbyShared, StandbySidecar,
-    MAX_STANDBY_HISTORY_IN_MEM,
+    append_history_file, write_sidecar, StandbyNode, StandbyReadServer, StandbyShared,
+    StandbySidecar, MAX_STANDBY_HISTORY_IN_MEM,
 };
+use pgarbor_wire::ServerConfig;
+
+impl StandbyNode {
+    /// Open or refresh the read-only SQL server unless `hot_standby` is `off`.
+    pub(super) fn open_or_refresh_read_server(
+        shared: &Arc<StandbyShared>,
+        cfg: &StandbyConfig,
+    ) -> Result<()> {
+        if !cfg.hot_standby {
+            return Ok(());
+        }
+        let open_opts = OpenOptions {
+            read_only: true,
+            verify: VerifyLevel::Roots,
+            ..OpenOptions::default()
+        };
+        let db = Database::open(&shared.data_path, open_opts)?;
+        if (db.engine().container().superblock().feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
+            return Err(PgError::unimplemented(
+                "REPL-ENC",
+                "streaming replication is unsupported on encrypted databases",
+            ));
+        }
+        let mut slot = shared.read_server.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(srv) = slot.as_ref() {
+            srv.swap_db(db)?;
+        } else {
+            let branch = db
+                .engine()
+                .branches()
+                .default_branch()?
+                .map(|r| r.name)
+                .unwrap_or_else(|| "main".to_string());
+            let mut scfg = ServerConfig::loopback(&branch).with_tcp(&cfg.read_host, cfg.read_port);
+            scfg.auth = cfg.auth;
+            scfg.max_connections = cfg.max_connections;
+            scfg.allow_nonloopback = cfg.allow_nonloopback;
+            let srv = StandbyReadServer::start(db, scfg)?;
+            *slot = Some(srv);
+        }
+        Ok(())
+    }
+}
 
 const REPL_TEMP_SUFFIX: &str = ".repl-tmp";
 const MAX_PENDING_BATCH_PAGES: usize = 65_536;

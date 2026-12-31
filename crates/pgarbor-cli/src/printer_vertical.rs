@@ -599,48 +599,47 @@ pub fn asciidoc(t: &Table, style: &Style) -> String {
         out.push_str("|====\n");
         // The expanded layout prints no footer block: psql has only explicit footers there.
         return out;
-    } else {
-        out.push_str(if tuples_only { "[cols=\"" } else { "[options=\"header\",cols=\"" });
+    }
+    out.push_str(if tuples_only { "[cols=\"" } else { "[options=\"header\",cols=\"" });
+    for i in 0..ncol {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(if right_aligned(t, i) { ">l" } else { "<l" });
+    }
+    out.push('"');
+    out.push_str(asciidoc_frame(style.border));
+    out.push_str("]\n|====\n");
+    if !tuples_only {
+        for (i, header) in t.headers.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push_str("^l|");
+            asciidoc_escape(&mut out, header);
+        }
+        out.push('\n');
+    }
+    for row in &t.rows {
         for i in 0..ncol {
             if i > 0 {
-                out.push(',');
+                out.push(' ');
             }
-            out.push_str(if right_aligned(t, i) { ">l" } else { "<l" });
-        }
-        out.push('"');
-        out.push_str(asciidoc_frame(style.border));
-        out.push_str("]\n|====\n");
-        if !tuples_only {
-            for (i, header) in t.headers.iter().enumerate() {
-                if i > 0 {
+            out.push('|');
+            let value = cell_text(row, i, null);
+            if value.chars().all(|c| c == ' ' || c == '\t') {
+                if i + 1 != ncol {
                     out.push(' ');
                 }
-                out.push_str("^l|");
-                asciidoc_escape(&mut out, header);
+            } else {
+                asciidoc_escape(&mut out, value);
             }
-            out.push('\n');
-        }
-        for row in &t.rows {
-            for i in 0..ncol {
-                if i > 0 {
-                    out.push(' ');
-                }
-                out.push('|');
-                let value = cell_text(row, i, null);
-                if value.chars().all(|c| c == ' ' || c == '\t') {
-                    if i + 1 != ncol {
-                        out.push(' ');
-                    }
-                } else {
-                    asciidoc_escape(&mut out, value);
-                }
-                if i + 1 == ncol {
-                    out.push('\n');
-                }
+            if i + 1 == ncol {
+                out.push('\n');
             }
         }
-        out.push_str("|====\n");
     }
+    out.push_str("|====\n");
     if let Some(footer) = footer_line(t.rows.len(), style).filter(|_| !tuples_only) {
         out.push_str("\n....\n");
         out.push_str(&footer);

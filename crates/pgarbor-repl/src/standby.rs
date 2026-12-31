@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use crc32c::crc32c;
 use pgarbor::{Database, OpenOptions, VerifyLevel};
 use pgarbor_common::{KvWrite, PgError, Result, SqlState};
-use pgarbor_storage::format::consts::{FEATURE_ENCRYPTED_PAGES, FEATURE_HISTORY_RECLAIM};
+use pgarbor_storage::format::consts::FEATURE_HISTORY_RECLAIM;
 use pgarbor_storage::io::{parent_dir, sibling_path, OpenMode, OsVfs, Vfs};
 use pgarbor_wire::shared::Shared;
 use pgarbor_wire::{ListenAddr, ServerConfig};
@@ -479,38 +479,7 @@ impl StandbyNode {
         })
     }
 
-    fn open_or_refresh_read_server(shared: &Arc<StandbyShared>, cfg: &StandbyConfig) -> Result<()> {
-        let open_opts = OpenOptions {
-            read_only: true,
-            verify: VerifyLevel::Roots,
-            ..OpenOptions::default()
-        };
-        let db = Database::open(&shared.data_path, open_opts)?;
-        if (db.engine().container().superblock().feature_flags & FEATURE_ENCRYPTED_PAGES) != 0 {
-            return Err(PgError::unimplemented(
-                "REPL-ENC",
-                "streaming replication is unsupported on encrypted databases",
-            ));
-        }
-        let mut slot = shared.read_server.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(srv) = slot.as_ref() {
-            srv.swap_db(db)?;
-        } else {
-            let branch = db
-                .engine()
-                .branches()
-                .default_branch()?
-                .map(|r| r.name)
-                .unwrap_or_else(|| "main".to_string());
-            let mut scfg = ServerConfig::loopback(&branch).with_tcp(&cfg.read_host, cfg.read_port);
-            scfg.auth = cfg.auth;
-            scfg.max_connections = cfg.max_connections;
-            scfg.allow_nonloopback = cfg.allow_nonloopback;
-            let srv = StandbyReadServer::start(db, scfg)?;
-            *slot = Some(srv);
-        }
-        Ok(())
-    }
+
 
     /// Wait until the initial snapshot is applied (or a fatal divergence error occurs).
     pub fn wait_ready(&self, timeout: Duration) -> Result<()> {
@@ -621,6 +590,26 @@ impl StandbyNode {
     /// Configured `max_standby_streaming_delay` (`None` means unlimited/`-1`).
     pub fn max_standby_streaming_delay(&self) -> Option<Duration> {
         self.shared.max_standby_streaming_delay
+    }
+
+    /// Configured `max_standby_archive_delay` (`None` means unlimited/`-1`).
+    pub fn max_standby_archive_delay(&self) -> Option<Duration> {
+        self.cfg.max_standby_archive_delay
+    }
+
+    /// Configured `wal_receiver_create_temp_slot`.
+    pub fn wal_receiver_create_temp_slot(&self) -> bool {
+        self.cfg.wal_receiver_create_temp_slot
+    }
+
+    /// Configured `hot_standby`.
+    pub fn hot_standby(&self) -> bool {
+        self.cfg.hot_standby
+    }
+
+    /// Configured `hot_standby_feedback`.
+    pub fn hot_standby_feedback(&self) -> bool {
+        self.cfg.hot_standby_feedback
     }
 
     pub fn shutdown(&self) {

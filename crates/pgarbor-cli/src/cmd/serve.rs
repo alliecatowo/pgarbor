@@ -145,6 +145,15 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
     let listening = |port| crate::pid_file::Listening { port, socket_dir: opts.socket_dir.as_deref().and_then(|p| p.to_str()), host: &primary_host };
     let pid_file = crate::pid_file::PidFileGuard::create(&params.target.db_path, &listening(opts.port))?;
+    let external_pid = resolved
+        .external_pid_file
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(crate::pid_file::ExternalPidFileGuard::create)
+        .transpose()?;
+    if let Some(name) = resolved.cluster_name.as_deref().filter(|s| !s.is_empty()) {
+        ctx.info(&format!("pgarbor: cluster_name: {name}"));
+    }
     let metrics_port = crate::serve_runtime::parse_metrics_port_env()?;
     let audit_log = crate::serve_runtime::open_audit_log_env()?;
     let limits = crate::serve_runtime::parse_pool_and_quota_env(resolved.max_connections)?;
@@ -256,6 +265,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     }
     if !opts.no_registry { crate::serve_registry::remove_info(&params.target.db_path)?; }
     pid_file.remove()?;
+    if let Some(ep) = external_pid { ep.remove()?; }
     db.close()?;
     waited?;
     if ctx.json {
@@ -288,6 +298,14 @@ const SERVED_SERVER_SETTINGS: &[&str] = &[
     "ssl_min_protocol_version",
     "ssl_ca_file",
     "ssl_crl_file",
+    "ssl_ciphers",
+    "ssl_tls13_ciphers",
+    "ssl_prefer_server_ciphers",
+    "trace_connection_negotiation",
+    "pre_auth_delay",
+    "post_auth_delay",
+    "external_pid_file",
+    "cluster_name",
 ];
 
 /// Extract the configured `--branch-ports START-END` range from `-c pgarbor.branch_ports=...`.
