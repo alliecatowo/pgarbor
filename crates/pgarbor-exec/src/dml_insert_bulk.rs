@@ -124,7 +124,7 @@ fn validate_bulk_not_null(
     } else {
         supplied_heap.resize(ncols, false);
         seq_heap.resize(ncols, false);
-        (&mut supplied_heap[..], &mut seq_heap[..])
+        (&mut supplied_heap, &mut seq_heap)
     };
     for &slot in col_slots {
         supplied_mask[slot] = true;
@@ -245,9 +245,9 @@ fn reserve_bulk_seq_batches(
                 return Ok(SeqBatchOutcome::Done(None));
             }
             let owned_inputs = std::mem::take(input_rows);
-            let mut rows = assemble_rows_with_seqs(td, col_slots, defaults, &seq_batches, owned_inputs)?;
+            let rows = assemble_rows_with_seqs(td, col_slots, defaults, &seq_batches, owned_inputs)?;
             let mut done = 0u64;
-            for row in rows.drain(..) {
+            for row in rows {
                 let _ = insert_row_ref(ex, td, &row, WcoKind::RlsInsert)?;
                 done += 1;
             }

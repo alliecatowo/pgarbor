@@ -156,7 +156,7 @@ fn radix_build_rec(
     kv: &mut dyn KvWrite,
     index_oid: Oid,
     col: u8,
-    mut entries: Vec<(Vec<u8>, u64)>,
+    entries: Vec<(Vec<u8>, u64)>,
     next_id: &mut u64,
     depth: usize,
 ) -> Result<u64> {
@@ -170,7 +170,7 @@ fn radix_build_rec(
     let prefix = entries[0].0[..lcp].to_vec();
     let mut exact = Vec::new();
     let mut groups: std::collections::BTreeMap<u8, Vec<(Vec<u8>, u64)>> = std::collections::BTreeMap::new();
-    for (k, r) in entries.drain(..) {
+    for (k, r) in entries {
         if k.len() == lcp {
             exact.push(r);
         } else {

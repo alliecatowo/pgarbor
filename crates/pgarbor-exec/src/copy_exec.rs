@@ -46,7 +46,7 @@ impl Sink<'_> {
             pass_notices(se, self.out)?;
         }
         if !buf.is_empty() && (self.per_row || buf.len() >= FLUSH_AT) {
-            self.out.write_chunk(&buf[..])?;
+            self.out.write_chunk(buf)?;
             buf.clear();
         }
         Ok(())
@@ -58,7 +58,7 @@ impl Sink<'_> {
             pass_notices(se, self.out)?;
         }
         if !buf.is_empty() {
-            self.out.write_chunk(&buf[..])?;
+            self.out.write_chunk(buf)?;
             buf.clear();
         }
         Ok(())

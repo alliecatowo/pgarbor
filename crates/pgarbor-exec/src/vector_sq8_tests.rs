@@ -1,4 +1,6 @@
-use pgarbor_common::KvWrite;
+use std::sync::PoisonError;
+
+use pgarbor_common::{BranchId, KvWrite};
 
 use super::*;
 use crate::memtxn::MemTxn;

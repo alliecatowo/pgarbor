@@ -274,7 +274,7 @@ fn put_owner(ex: &mut Executor, probe: &[u8], key: &[u8], value: &[u8]) -> Resul
     if !ex.txn().isolation().uses_statement_snapshot()
         && let Some(seen) = ex.txn().snapshot_get(probe)? {
             let rowid = index_key::rowid_of_entry_value(&seen)?;
-            if ex.txn().get_untracked(probe)?.as_deref() == Some(&seen[..]) {
+            if ex.txn().get_untracked(probe)?.as_deref() == Some(seen.as_slice()) {
                 ex.txn().put_private(&index_key::with_rowid(probe, rowid), &seen)?;
             }
         }

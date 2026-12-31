@@ -103,7 +103,9 @@ impl MergeJoinOp {
         if self.fast_track_matched {
             let mut group = std::mem::take(&mut self.fast_group);
             let mut flags = std::mem::take(&mut self.fast_group_matched);
-            for (rrow, matched) in group.drain(..).zip(flags.drain(..)) {
+            let n = group.len().min(flags.len());
+            for (rrow, matched) in group[..n].iter_mut().zip(flags[..n].iter().copied()) {
+                let rrow = std::mem::take(rrow);
                 if self.join == JoinType::RightSemi {
                     if matched {
                         self.queue.push_back(self.fast_format_right_only(rrow));
@@ -112,6 +114,8 @@ impl MergeJoinOp {
                     self.fast_emit_unmatched_right(rrow);
                 }
             }
+            group.clear();
+            flags.clear();
             self.fast_group = group;
             self.fast_group_matched = flags;
         } else {
