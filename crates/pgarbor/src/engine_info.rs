@@ -465,6 +465,7 @@ impl EngineServices for SessionServices<'_> {
     }
     fn reload_config(&self) -> Result<()> {
         crate::guc_system::reload_server_settings_atomic(self.db)?;
+        validate_replication_config_on_reload(self.db);
         if let Some(autovacuum) = &self.db.autovacuum {
             autovacuum.reloaded();
         }
@@ -552,6 +553,44 @@ impl EngineServices for SessionServices<'_> {
         ensure_pgss_registered();
         self.database_name.clone()
     }
+}
+
+fn validate_replication_config_on_reload(db: &Database) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let bool_on = |n| db.server_setting(n).is_some_and(|v| crate::guc_value::parse_bool(&v).ok().flatten() == Some(true));
+    if let (Some(raw), Some(def)) = (db.server_setting("archive_timeout"), crate::guc_def::find_def("archive_timeout"))
+        && let Err(e) = crate::guc_value::parse_int(def, &raw)
+    {
+        warnings.push(format!("WARNING: invalid value for parameter \"archive_timeout\": {}", e.message));
+    }
+    if let Some(raw) = db.server_setting("synchronized_standby_slots").filter(|s| !s.trim().is_empty())
+        && raw.split(',').any(|p| {
+            let s = p.trim();
+            let s = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')).unwrap_or(s);
+            s.is_empty() || s.len() > 63 || !s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+    {
+        warnings.push("WARNING: invalid value for parameter \"synchronized_standby_slots\"".into());
+    }
+    if let Some(raw) = db.server_setting("synchronous_standby_names").filter(|s| !s.trim().is_empty()) {
+        let (mut d, mut q) = (0i32, false);
+        for c in raw.chars() {
+            if c == '"' { q = !q; } else if !q && c == '(' { d += 1; } else if !q && c == ')' { d -= 1; if d < 0 { break; } }
+        }
+        if q || d != 0 {
+            warnings.push("WARNING: invalid value for parameter \"synchronous_standby_names\"".into());
+        }
+    }
+    if bool_on("sync_replication_slots") {
+        if !bool_on("hot_standby_feedback") {
+            warnings.push("WARNING: bad configuration for slot synchronization: \"sync_replication_slots\" requires \"hot_standby_feedback\" to be enabled.".into());
+        }
+        if db.server_setting("primary_slot_name").is_none_or(|s| s.trim().is_empty()) {
+            warnings.push("WARNING: bad configuration for slot synchronization: \"sync_replication_slots\" requires \"primary_slot_name\" to be specified.".into());
+        }
+    }
+    for w in &warnings { db.server_log(w); }
+    warnings
 }
 
 #[cfg(test)]
@@ -708,5 +747,18 @@ mod tests {
         assert_eq!(ok_count, 1, "exactly one racer must win: r1={r1:?}, r2={r2:?}");
         let err = r1.err().or_else(|| r2.err()).expect("one error");
         assert_eq!(err.sqlstate.code(), "53400");
+    }
+
+    #[test]
+    fn reload_config_warns_on_invalid_replication_gucs() {
+        let settings = [
+            ("sync_replication_slots", "on"), ("hot_standby_feedback", "off"),
+            ("synchronized_standby_slots", "BadSlot"), ("synchronous_standby_names", "FIRST 1 (a"),
+        ].into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        let db = Database::create("memory.pga", crate::OpenOptions { settings, ..crate::OpenOptions::in_memory() }).expect("db");
+        let logs = validate_replication_config_on_reload(&db);
+        for pat in ["hot_standby_feedback", "primary_slot_name", "synchronized_standby_slots", "synchronous_standby_names"] {
+            assert!(logs.iter().any(|l| l.contains(pat)), "missing warning for {pat}: {logs:?}");
+        }
     }
 }

@@ -362,6 +362,7 @@ pub struct StandbyNode {
 
 impl StandbyNode {
     pub fn start(cfg: StandbyConfig) -> Result<Self> {
+        cfg.validate()?;
         let primary_src = if cfg.primary_url.trim().is_empty() {
             parse_primary_conninfo_addr(&cfg.primary_conninfo).unwrap_or_default()
         } else {
@@ -610,6 +611,14 @@ impl StandbyNode {
     /// Configured `hot_standby_feedback`.
     pub fn hot_standby_feedback(&self) -> bool {
         self.cfg.hot_standby_feedback
+    }
+    /// Configured `sync_replication_slots`.
+    pub fn sync_replication_slots(&self) -> bool {
+        self.cfg.sync_replication_slots
+    }
+    /// True when `wal_receiver_create_temp_slot` applies (no permanent `primary_slot_name`).
+    pub fn uses_temp_slot(&self) -> bool {
+        self.cfg.uses_temp_slot()
     }
 
     pub fn shutdown(&self) {
