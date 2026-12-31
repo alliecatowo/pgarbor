@@ -73,7 +73,42 @@ try {
       )
         unexpected++;
     });
-    await input.setInputFiles(file("project.pga.age", encrypted));
+    const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+    const artifact = file("project.pga.age", encrypted);
+    const manifest = (props = {}) =>
+      file(
+        "manifest.json",
+        Buffer.from(
+          JSON.stringify({
+            version: 1,
+            revision: "52",
+            received: new Date().toISOString(),
+            file: artifact.name,
+            sha256: hash(encrypted),
+            ...props,
+          }),
+        ),
+      );
+    await input.setInputFiles([artifact, manifest({ version: 2 })]);
+    await expect(page.locator("main").getByRole("alert")).toContainText(
+      "Invalid backup manifest",
+    );
+    await input.setInputFiles([
+      artifact,
+      file("manifest.json", Buffer.alloc(4097)),
+    ]);
+    await expect(page.locator("main").getByRole("alert")).toContainText(
+      "4 KiB",
+    );
+    await input.setInputFiles([artifact, manifest({ sha256: "0".repeat(64) })]);
+    await expect(page.locator("main").getByRole("alert")).toContainText(
+      "checksum differs",
+    );
+    await expect(page.getByLabel(/Recovery key for/)).toHaveCount(0);
+    await input.setInputFiles([manifest(), artifact]);
+    await expect(
+      page.getByText("File matches manifest · Revision 52"),
+    ).toBeVisible();
     const identity = page.getByLabel(/Recovery key for/);
     await identity.setInputFiles(
       file("wrong.key", Buffer.from(await generateIdentity())),
@@ -82,7 +117,7 @@ try {
     await identity.setInputFiles(file("recovery.key", Buffer.from(key)));
     await expect(page.getByText("Opened locally")).toBeVisible();
     await expect(page.getByText("Upload and restore")).toHaveCount(0);
-    const hash = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
     await expect(
       page.getByText("Database SHA-256 " + hash(image)),
     ).toBeVisible();
@@ -104,7 +139,10 @@ try {
     await editor.fill("SELECT id FROM missing_table;");
     await run.click();
     await expect(
-      page.getByRole("alert").filter({ hasText: "missing_table" }),
+      page
+        .locator("main")
+        .getByRole("alert")
+        .filter({ hasText: "missing_table" }),
     ).toBeVisible();
     await expect(cell).toHaveCount(0);
     await editor.fill("SELECT id FROM recovery_test;");
@@ -123,6 +161,7 @@ try {
     await input.setInputFiles(file("backup.pga", image));
     await expect(page.getByText("Opened locally")).toBeVisible();
     await expect(page.getByText("Export decrypted database")).toHaveCount(0);
+    await expect(page.getByText(/File matches manifest/)).toHaveCount(0);
     expect(errors).toEqual([]);
     expect(unexpected).toBe(0);
     expect(downloads, "one engine load for both files and all queries").toBe(1);
