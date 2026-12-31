@@ -21,6 +21,7 @@ export default function sitemap() {
     "/status/",
     "/support/",
     "/install/",
+    "/migration-check/",
     "/compatibility",
     "/pricing/",
     "/demo/",

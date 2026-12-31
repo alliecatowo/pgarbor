@@ -5,6 +5,12 @@ weight = 50
 
 PGArbor targets PostgreSQL 18.7. It is pre-alpha. Queries that execute successfully can still return different results. Use disposable data and test the statements your application relies on.
 
+## Check a migration locally
+
+Open the [migration checker](/migration-check/). Enter trusted SQL with disposable rows in **Baseline** or leave it empty for a new schema. Paste the full change in **Migration**. Both editors accept plain UTF-8 SQL up to 256 KiB each. Choose **Check migration** to build a fresh database and fork a separate branch. Editing either script cancels the run and clears the report.
+
+Inspect public columns, constraints, indexes and row impact. **Save report** downloads the changes and checksums. Definitions can include literal values. **Save database** downloads both branches with history. Keep both files private. Verify application behavior on PostgreSQL separately.
+
 ## Recorded cases
 
 [Explore individual cases](/compatibility) or [inspect the open cases](/compatibility?mode=open). Filter by a SQL feature or a test name. Every case links to the exact revision tested.

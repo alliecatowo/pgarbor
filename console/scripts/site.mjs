@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { checkMigrationLab } from "./migration-lab.mjs";
 import { checkReference } from "./reference-check.mjs";
 import { checkStarters } from "./starters.mjs";
 import { chromium, expect } from "@playwright/test";
@@ -75,6 +76,7 @@ try {
       "trust/deletion",
       "status",
       "support",
+      "migration-check",
       "why",
       "roadmap",
       "changelog",
@@ -87,6 +89,7 @@ try {
         .evaluateAll((nodes) => nodes.map((n) => n.getAttribute("href")))) {
         checkGuide(href);
       }
+      if (path === "migration-check") await checkMigrationLab(page, layout);
       if (path === "why") {
         const panel = page.locator(".choice-panel");
         for (const [name, href] of [
