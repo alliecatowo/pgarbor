@@ -13,7 +13,7 @@ use pgarbor_common::{PgError, Severity, SqlState};
 use crate::backend::Backend;
 use crate::conn_io::ConnIo;
 use crate::error::{WireError, WireResult};
-use crate::limits::ConnGuard;
+use crate::limits::{ConnGuard, ConnReject, ConnTier};
 use crate::shared::Shared;
 use crate::transport::Stream;
 
@@ -367,6 +367,52 @@ fn finish_session_outcome(
     }
 }
 
+fn resolve_conn_tier(shared: &Shared, branch: &pgarbor::BranchRef, user: &str) -> ConnTier {
+    if shared.config.reserved_connections == 0 && shared.config.superuser_reserved_connections == 0 {
+        return ConnTier::Regular;
+    }
+    const POSTGRES_DB_OID: pgarbor_common::Oid = 5;
+    let engine = shared.db.engine();
+    let Some(branch_id) = (match branch {
+        pgarbor::BranchRef::Id(id) => Some(*id),
+        pgarbor::BranchRef::Name(_) => engine.branches().get(branch).ok().map(|r| r.id),
+    }) else {
+        return ConnTier::Regular;
+    };
+    let Ok(head) = engine.branch_head(&branch_id, POSTGRES_DB_OID) else {
+        return ConnTier::Regular;
+    };
+    let Ok(snap) = pgarbor_catalog::snapshot::CatalogSnapshot::load(&head) else {
+        return ConnTier::Regular;
+    };
+    let Some(role) = snap.role_by_name(user) else {
+        return ConnTier::Regular;
+    };
+    if role.superuser {
+        return ConnTier::Superuser;
+    }
+    if let Some(reserved_role) = snap.role_by_name("pg_use_reserved_connections")
+        && let Ok(graph) = pgarbor_catalog::acl::RoleGraph::build(&snap, POSTGRES_DB_OID)
+        && graph.has_privs_of_role(role.oid, reserved_role.oid).unwrap_or(false)
+    {
+        return ConnTier::Reserved;
+    }
+    ConnTier::Regular
+}
+
+fn conn_reject_error(reject: ConnReject) -> PgError {
+    let msg = match reject {
+        ConnReject::Full => "sorry, too many clients already",
+        ConnReject::SuperuserOnly => {
+            "remaining connection slots are reserved for roles with the SUPERUSER attribute"
+        }
+        ConnReject::ReservedOnly => {
+            "remaining connection slots are reserved for roles with privileges of the \"pg_use_reserved_connections\" role"
+        }
+    };
+    fatal_state(SqlState(*b"53300"), msg)
+}
+
 /// The fallible body of [`serve_connection`] (steps 1-10).
 pub fn run_connection(shared: &Arc<Shared>, stream: Stream) -> WireResult<()> {
     let conn_id = shared.next_conn_id();
@@ -381,7 +427,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         Err(error) => return Err(WireError::Io(error)),
     };
     let _registry_guard = shared.registry.register(conn_id, socket);
-    let deadline = Instant::now() + shared.config.startup_timeout;
+    let deadline = Instant::now() + shared.startup_timeout();
     let accepted = crate::tls::accept(stream, &shared.config, deadline)?;
     let mut io = ConnIo::new(accepted.stream, conn_id, &shared.config)?;
     io.reader.prepend(&accepted.prefetched);
@@ -409,15 +455,12 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         io.shutdown();
         return Ok(());
     }
-    let _session_permit = match shared.sessions.try_acquire() {
-        Some(permit) => permit,
-        None => {
-            inc_error(shared);
-            send_fatal(&mut io, fatal_state(SqlState(*b"53300"), "sorry, too many clients already"));
-            io.shutdown();
-            return Ok(());
-        }
-    };
+    if shared.sessions.active() >= shared.sessions.capacity() {
+        inc_error(shared);
+        send_fatal(&mut io, conn_reject_error(ConnReject::Full));
+        io.shutdown();
+        return Ok(());
+    }
     let _active_metric = ActiveConnGuard::new(shared.config.metrics.as_deref());
 
     let peer = io.peer().clone();
@@ -467,6 +510,20 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
             }
         },
         None => (shared.config.branch_ref(), shared.config.branch_id),
+    };
+    let tier = resolve_conn_tier(shared, &branch, &user);
+    let _session_permit = match shared.sessions.try_acquire_with_tier(
+        shared.config.reserved_connections,
+        shared.config.superuser_reserved_connections,
+        tier,
+    ) {
+        Ok(permit) => permit,
+        Err(reject) => {
+            inc_error(shared);
+            send_fatal(&mut io, conn_reject_error(reject));
+            io.shutdown();
+            return Ok(());
+        }
     };
     if let (Some(check), Some(id)) = (&shared.config.branch_session_check, resolved_branch_id.as_ref())
         && let Err(error) = check(id)

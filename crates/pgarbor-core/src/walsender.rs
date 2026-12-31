@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::SessionId;
-use pgarbor_common::{BranchId, Oid};
+use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
 
 /// Snapshot of one active logical/streaming replication walsender.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +135,30 @@ impl WalsenderRegistry {
         WalsenderGuard { registry: self.clone(), pid, token }
     }
 
+    /// Atomically register a walsender only if active count is below `max_wal_senders`.
+    ///
+    /// Returns PG 18.7 exact `53300` (`too_many_connections`) when the limit is reached.
+    pub fn try_register(
+        &self,
+        mut state: WalsenderState,
+        max_wal_senders: usize,
+    ) -> Result<WalsenderGuard> {
+        let pid = state.pid;
+        if state.state.is_empty() {
+            state.state = "startup".to_string();
+        }
+        let mut map = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= max_wal_senders && !map.contains_key(&pid) {
+            return Err(PgError::new(
+                SqlState::TOO_MANY_CONNECTIONS,
+                format!("number of requested standby connections exceeds max_wal_senders (currently {max_wal_senders})"),
+            ));
+        }
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        map.insert(pid, WalsenderEntry { token, state });
+        Ok(WalsenderGuard { registry: self.clone(), pid, token })
+    }
+
     pub fn unregister(&self, pid: SessionId) {
         self.inner
             .lock()
@@ -251,6 +275,28 @@ mod tests {
             sync_state: "async".to_string(),
             reply_time: None,
         }
+    }
+
+    #[test]
+    fn try_register_enforces_max_wal_senders_53300() {
+        let reg = WalsenderRegistry::new();
+        let err0 = reg.try_register(sample_state(1, "startup"), 0).unwrap_err();
+        assert_eq!(err0.sqlstate.code(), "53300");
+        assert_eq!(err0.message, "number of requested standby connections exceeds max_wal_senders (currently 0)");
+
+        let g1 = reg.try_register(sample_state(1, "streaming"), 2).expect("slot 1");
+        let _g2 = reg.try_register(sample_state(2, "streaming"), 2).expect("slot 2");
+        let err2 = reg.try_register(sample_state(3, "startup"), 2).unwrap_err();
+        assert_eq!(err2.sqlstate.code(), "53300");
+        assert_eq!(err2.message, "number of requested standby connections exceeds max_wal_senders (currently 2)");
+
+        // Same PID may replace its own slot without exceeding max_wal_senders.
+        let _g1_new = reg.try_register(sample_state(1, "catchup"), 2).expect("reuse pid 1");
+        drop(g1);
+        assert_eq!(reg.snapshot_for_branch(BranchId([0; 16])).len(), 2);
+
+        drop(_g1_new);
+        let _g3 = reg.try_register(sample_state(3, "startup"), 2).expect("slot freed");
     }
 
     #[test]

@@ -202,6 +202,11 @@ impl LogicalChangeRecorder {
         &self.events
     }
 
+    /// Estimated encoded byte footprint of this transaction's buffered logical changes.
+    pub fn estimated_bytes(&self) -> usize {
+        LogicalCommitRecord::compute_encoded_bytes(self.origin.as_ref(), &self.events)
+    }
+
     fn push(&mut self, kind: LogicalChangeKind) {
         let seq_in_txn = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
@@ -353,6 +358,62 @@ impl LogicalChangeLog {
         keep_idx
     }
 
+    /// Drop retained commits strictly before `min_restart_lsn` while keeping enough trailing
+    /// commit records so total retained encoded bytes remain at least `keep_bytes` (`wal_keep_size`).
+    ///
+    /// When `keep_bytes == 0`, behaves identically to [`Self::truncate_before`].
+    pub fn truncate_before_with_keep_bytes(
+        &self,
+        branch: BranchId,
+        database: Oid,
+        min_restart_lsn: u64,
+        keep_bytes: u64,
+    ) -> usize {
+        if keep_bytes == 0 {
+            return self.truncate_before(branch, database, min_restart_lsn);
+        }
+        let mut state = self.lock();
+        let Some(scope) = state.scopes.get_mut(&(branch, database)) else {
+            return 0;
+        };
+        let eligible_end = scope.commits.partition_point(|rec| rec.end_lsn <= min_restart_lsn);
+        if eligible_end == 0 {
+            return 0;
+        }
+        let mut retained = 0u64;
+        let mut min_keep_idx = scope.commits.len();
+        for (idx, rec) in scope.commits.iter().enumerate().rev() {
+            retained = retained.saturating_add(rec.encoded_bytes as u64);
+            min_keep_idx = idx;
+            if retained >= keep_bytes {
+                break;
+            }
+        }
+        let evict_end = eligible_end.min(min_keep_idx);
+        if evict_end == 0 {
+            return 0;
+        }
+        for rec in scope.commits.drain(..evict_end) {
+            scope.evicted_bytes = scope.evicted_bytes.saturating_add(rec.encoded_bytes as u64);
+        }
+        evict_end
+    }
+
+    /// True if `record` exceeds `work_mem_bytes` (`logical_decoding_work_mem` spill threshold).
+    pub fn exceeds_work_mem(record: &LogicalCommitRecord, work_mem_bytes: usize) -> bool {
+        let bytes = if record.encoded_bytes > 0 {
+            record.encoded_bytes
+        } else {
+            LogicalCommitRecord::compute_encoded_bytes(record.origin.as_ref(), &record.changes)
+        };
+        bytes > work_mem_bytes
+    }
+
+    /// True if `recorder`'s buffered changes exceed `work_mem_bytes` and should spill.
+    pub fn should_spill_reorder_buffer(recorder: &LogicalChangeRecorder, work_mem_bytes: usize) -> bool {
+        recorder.estimated_bytes() > work_mem_bytes
+    }
+
     /// Clear all retained records for `branch` (called on branch reset or deletion).
     pub fn invalidate_branch(&self, branch: BranchId) -> usize {
         let mut state = self.lock();
@@ -459,4 +520,63 @@ pub fn load_commit_records(kv: &dyn KvRead, branch: BranchId, database: Oid) -> 
         out.push(decode_commit_record(&val)?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logical_changes::LogicalColumnValue;
+
+    fn sample_commit(seq: u64, encoded_bytes: usize) -> LogicalCommitRecord {
+        let lsn = seq * COMMIT_POSITION_STRIDE;
+        LogicalCommitRecord {
+            branch: BranchId([0; 16]),
+            database: 5,
+            commit_seq: CommitSeq(seq),
+            lsn,
+            end_lsn: lsn + COMMIT_POSITION_STRIDE,
+            xid: seq,
+            commit_time_us: seq as i64,
+            origin: None,
+            changes: Vec::new(),
+            encoded_bytes,
+        }
+    }
+
+    #[test]
+    fn truncate_before_with_keep_bytes_enforces_retention_floor() {
+        let log = LogicalChangeLog::new();
+        let b = BranchId([0; 16]);
+        for seq in 1..=3 {
+            log.append(sample_commit(seq, 100)).unwrap();
+        }
+        // Keep floor 150 retains commits 2 and 3 (200 bytes >= 150) and evicts commit 1.
+        let evicted = log.truncate_before_with_keep_bytes(b, 5, 10 * COMMIT_POSITION_STRIDE, 150);
+        assert_eq!(evicted, 1);
+        assert_eq!(log.commit_count(b, 5), 2);
+        assert_eq!(log.earliest_lsn(b, 5), Some(2 * COMMIT_POSITION_STRIDE));
+
+        // Keep floor 500 > total retained (200) evicts nothing.
+        assert_eq!(log.truncate_before_with_keep_bytes(b, 5, 10 * COMMIT_POSITION_STRIDE, 500), 0);
+        assert_eq!(log.commit_count(b, 5), 2);
+
+        // Keep floor 0 matches truncate_before and evicts remaining commits.
+        assert_eq!(log.truncate_before_with_keep_bytes(b, 5, 10 * COMMIT_POSITION_STRIDE, 0), 2);
+        assert_eq!(log.commit_count(b, 5), 0);
+    }
+
+    #[test]
+    fn logical_decoding_work_mem_thresholds() {
+        let mut rec = LogicalChangeRecorder::new(WalLevel::Logical, BranchId([0; 16]), 5, 42);
+        assert_eq!(rec.estimated_bytes(), 47);
+        rec.record_insert(None, 16384, LogicalTuple::new(vec![LogicalColumnValue::Text("a".repeat(200))]));
+        let est = rec.estimated_bytes();
+        assert!(est > 200);
+        assert!(LogicalChangeLog::should_spill_reorder_buffer(&rec, est - 1));
+        assert!(!LogicalChangeLog::should_spill_reorder_buffer(&rec, est));
+
+        let sealed = rec.finish_commit(CommitSeq(1), 100).unwrap();
+        assert!(LogicalChangeLog::exceeds_work_mem(&sealed, sealed.encoded_bytes - 1));
+        assert!(!LogicalChangeLog::exceeds_work_mem(&sealed, sealed.encoded_bytes));
+    }
 }

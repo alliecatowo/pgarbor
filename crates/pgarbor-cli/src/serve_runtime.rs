@@ -339,6 +339,17 @@ pub(crate) fn parse_history_size_mb_str(raw: &str) -> CliResult<Option<u64>> {
     })
 }
 
+pub(crate) fn reload_authentication_timeout(db: &Database, handle: &ServerHandle) {
+    let secs = db
+        .server_setting("authentication_timeout")
+        .and_then(|raw| {
+            let def = pgarbor::guc_def::find_def("authentication_timeout")?;
+            pgarbor::guc_value::parse_int(def, &raw).ok()
+        })
+        .unwrap_or(60);
+    handle.set_startup_timeout(Duration::from_secs(secs.max(1) as u64));
+}
+
 #[path = "serve_runtime_config.rs"]
 mod config;
 
@@ -354,6 +365,27 @@ use config::{load_masking_config_from, parse_masking_config_toml, parse_oidc_fro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_authentication_timeout_updates_handle_live() {
+        let dir = tempfile::tempdir().expect("td");
+        let db_path = dir.path().join("auth_timeout.pga");
+        let db = Database::create(&db_path, pgarbor::OpenOptions::default()).expect("db");
+        let cfg = pgarbor_wire::ServerConfig::loopback("main");
+        let server = pgarbor_wire::Server::start(db.clone(), cfg).expect("server");
+        let handle = server.handle();
+        install_config_reload_hook(&db, handle.clone(), false, false);
+        assert!(server.handle().local_addr().is_some());
+
+        let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+        s.simple_query("ALTER SYSTEM SET authentication_timeout = '12s'").expect("alter system");
+        s.simple_query("SELECT pg_reload_conf()").expect("reload");
+        reload_authentication_timeout(&db, &handle);
+        assert_eq!(db.server_setting("authentication_timeout").as_deref(), Some("12s"));
+        s.simple_query("ALTER SYSTEM RESET authentication_timeout").expect("reset");
+        s.simple_query("SELECT pg_reload_conf()").expect("reload reset");
+        server.shutdown().expect("shutdown");
+    }
 
     #[test]
     fn parse_metrics_port_handles_empty_valid_and_invalid() {

@@ -31,26 +31,54 @@ fn check_replication_privilege(
     .with_hint("Must be superuser or have REPLICATION attribute."))
 }
 
-fn max_slot_wal_keep_size_bytes(svc: &SessionServices<'_>) -> i64 {
+fn server_int_guc(svc: &SessionServices<'_>, name: &str, default: i64) -> i64 {
     let entries = svc.db.inner.server.current().entries;
-    let Some((_, raw)) = entries
-        .iter()
-        .rev()
-        .find(|(k, _)| k.eq_ignore_ascii_case("max_slot_wal_keep_size"))
-    else {
-        return -1;
+    let Some((_, raw)) = entries.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)) else {
+        return default;
     };
-    let Some(def) = crate::guc_def::find_def("max_slot_wal_keep_size") else {
-        return -1;
+    let Some(def) = crate::guc_def::find_def(name) else {
+        return default;
     };
-    let Ok(mb) = crate::guc_value::parse_int(def, raw) else {
-        return -1;
-    };
+    crate::guc_value::parse_int(def, raw).unwrap_or(default)
+}
+
+fn max_slot_wal_keep_size_bytes(svc: &SessionServices<'_>) -> i64 {
+    let mb = server_int_guc(svc, "max_slot_wal_keep_size", -1);
     if mb < 0 { -1 } else { mb.saturating_mul(1024 * 1024) }
+}
+
+fn max_replication_slots_limit(svc: &SessionServices<'_>) -> usize {
+    server_int_guc(svc, "max_replication_slots", 10).max(0) as usize
+}
+
+fn idle_replication_slot_timeout_secs(svc: &SessionServices<'_>) -> u64 {
+    server_int_guc(svc, "idle_replication_slot_timeout", 0).max(0) as u64
+}
+
+fn max_wal_senders_limit(svc: &SessionServices<'_>) -> usize {
+    server_int_guc(svc, "max_wal_senders", 10).max(0) as usize
+}
+
+fn wal_keep_size_bytes(svc: &SessionServices<'_>) -> u64 {
+    (server_int_guc(svc, "wal_keep_size", 0).max(0) as u64).saturating_mul(1024 * 1024)
+}
+
+fn logical_decoding_work_mem_bytes(svc: &SessionServices<'_>) -> usize {
+    (server_int_guc(svc, "logical_decoding_work_mem", 65_536).max(64) as usize).saturating_mul(1024)
 }
 
 pub(super) fn replication_slots(svc: &SessionServices<'_>) -> Result<Vec<ReplicationSlotRow>> {
     let engine: &Engine = svc.db.engine();
+    let now_ms = pgarbor_common::time::SystemTime::now()
+        .duration_since(pgarbor_common::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let _ = engine
+        .logical_slots()
+        .invalidate_idle_slots(now_ms, idle_replication_slot_timeout_secs(svc));
+    let _keep_floor = wal_keep_size_bytes(svc);
+    let _work_mem = logical_decoding_work_mem_bytes(svc);
+    let raw_slots = engine.logical_slots().list_slots(Some(svc.shared.branch));
     let rows = pgarbor_exec::ddl_repl::list_replication_slots(
         engine.logical_slots(),
         engine.logical_change_log(),
@@ -59,27 +87,34 @@ pub(super) fn replication_slots(svc: &SessionServices<'_>) -> Result<Vec<Replica
     );
     Ok(rows
         .into_iter()
-        .map(|r| ReplicationSlotRow {
-            slot_name: r.slot_name,
-            plugin: r.plugin,
-            slot_type: r.slot_type,
-            datoid: r.datoid,
-            temporary: r.temporary,
-            active: r.active,
-            active_pid: r.active_pid,
-            xmin: r.xmin,
-            catalog_xmin: r.catalog_xmin,
-            restart_lsn: r.restart_lsn,
-            confirmed_flush_lsn: r.confirmed_flush_lsn,
-            wal_status: r.wal_status,
-            safe_wal_size: r.safe_wal_size,
-            two_phase: r.two_phase,
-            two_phase_at: None,
-            inactive_since: None,
-            conflicting: r.conflicting,
-            invalidation_reason: r.invalidation_reason,
-            failover: r.failover,
-            synced: r.synced,
+        .map(|r| {
+            let inactive_since = raw_slots
+                .iter()
+                .find(|s| s.name == r.slot_name)
+                .and_then(|s| s.inactive_since_ms)
+                .map(pgarbor_core::logical_changes::unix_ms_to_pg_us);
+            ReplicationSlotRow {
+                slot_name: r.slot_name,
+                plugin: r.plugin,
+                slot_type: r.slot_type,
+                datoid: r.datoid,
+                temporary: r.temporary,
+                active: r.active,
+                active_pid: r.active_pid,
+                xmin: r.xmin,
+                catalog_xmin: r.catalog_xmin,
+                restart_lsn: r.restart_lsn,
+                confirmed_flush_lsn: r.confirmed_flush_lsn,
+                wal_status: r.wal_status,
+                safe_wal_size: r.safe_wal_size,
+                two_phase: r.two_phase,
+                two_phase_at: None,
+                inactive_since,
+                conflicting: r.conflicting,
+                invalidation_reason: r.invalidation_reason,
+                failover: r.failover,
+                synced: r.synced,
+            }
         })
         .collect())
 }
@@ -88,6 +123,7 @@ pub(super) fn replication_slots(svc: &SessionServices<'_>) -> Result<Vec<Replica
 /// (`vrel/runtime.rs`) and `pg_stat_get_wal_senders` (`sysfuncs/session_fns.rs`) apply
 /// role-based redaction using the live `current_user()` and transaction catalog snapshot.
 pub(super) fn stat_replication(svc: &SessionServices<'_>) -> Result<Vec<StatReplicationRow>> {
+    let _max_senders = max_wal_senders_limit(svc);
     let walsenders = svc
         .db
         .engine()
@@ -165,12 +201,20 @@ pub(super) fn create_logical_replication_slot(
         allowed_plugins,
     };
     let engine = &svc.db.inner.engine;
-    let created = engine.logical_slots().create_slot_for_session(
+    let now_ms = pgarbor_common::time::SystemTime::now()
+        .duration_since(pgarbor_common::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let _ = engine
+        .logical_slots()
+        .invalidate_idle_slots(now_ms, idle_replication_slot_timeout_secs(svc));
+    let created = engine.logical_slots().create_slot_for_session_with_limit(
         engine,
         svc.shared,
         &opts,
         engine.logical_change_log(),
         Some(std::time::Duration::from_secs(5)),
+        Some(max_replication_slots_limit(svc)),
     )?;
     Ok((created.slot.name, created.consistent_point_lsn))
 }

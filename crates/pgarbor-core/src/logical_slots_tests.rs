@@ -249,3 +249,63 @@ fn session_drop_unregisters_before_dropping_temp_slots() {
     assert_eq!(err.sqlstate.code(), "55000");
     assert!(e.logical_slots().get_slot("post_unregister_tmp").is_none());
 }
+
+#[test]
+fn max_replication_slots_enforces_53400() {
+    let e = test_engine();
+    let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+    let err0 = e
+        .logical_slots()
+        .create_slot_with_limit(&e, &s, &slot_opts("s0", false), e.logical_change_log(), Some(Duration::from_millis(50)), Some(0))
+        .unwrap_err();
+    assert_eq!(err0.sqlstate.code(), "53400");
+    assert_eq!(err0.message, "all replication slots are in use");
+    assert_eq!(err0.hint.as_deref(), Some("Free one or increase max_replication_slots."));
+
+    e.logical_slots()
+        .create_slot_with_limit(&e, &s, &slot_opts("s1", false), e.logical_change_log(), Some(Duration::from_millis(50)), Some(1))
+        .unwrap();
+    let err1 = e
+        .logical_slots()
+        .create_slot_for_session_with_limit(&e, s.shared(), &slot_opts("s2", false), e.logical_change_log(), Some(Duration::from_millis(50)), Some(1))
+        .unwrap_err();
+    assert_eq!(err1.sqlstate.code(), "53400");
+    assert_eq!(err1.message, "all replication slots are in use");
+}
+
+#[test]
+fn idle_replication_slot_timeout_invalidates_only_expired_inactive_slots() {
+    let e = test_engine();
+    let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+    let created = e
+        .logical_slots()
+        .create_slot(&e, &s, &slot_opts("idle_s", false), e.logical_change_log(), Some(Duration::from_millis(50)))
+        .unwrap();
+    let since = created.slot.inactive_since_ms.expect("inactive_since_ms set on create");
+    assert_eq!(e.logical_slots().invalidate_idle_slots(since + 60_000, 0), 0);
+    assert_eq!(e.logical_slots().invalidate_idle_slots(since + 4_999, 5), 0);
+    assert_eq!(e.logical_slots().invalidate_idle_slots(since + 5_000, 5), 1);
+
+    let inv = e.logical_slots().get_slot("idle_s").unwrap();
+    assert_eq!(inv.invalidation, Some(SlotInvalidationCause::IdleTimeout));
+    assert_eq!(inv.invalidation.unwrap().as_pg_str(), "idle_timeout");
+    assert_eq!(inv.wal_status, SlotWalStatus::Lost);
+    assert_eq!(inv.inactive_since_ms, None);
+
+    // Active slot clears inactive_since_ms and is not invalidated by idle timeout.
+    e.logical_slots()
+        .create_slot(&e, &s, &slot_opts("active_s", false), e.logical_change_log(), Some(Duration::from_millis(50)))
+        .unwrap();
+    let start_opts = StartReplicationOptions {
+        slot_name: "active_s".into(),
+        start_lsn: 0,
+        origin_filter: crate::logical_changes::OriginFilter::Any,
+        session_id: s.id(),
+        plugin_options: Vec::new(),
+    };
+    let (active, _) = e.logical_slots().start_replication(&start_opts, e.logical_change_log()).unwrap();
+    assert_eq!(active.inactive_since_ms, None);
+    assert_eq!(e.logical_slots().invalidate_idle_slots(since + 100_000, 5), 0);
+    e.logical_slots().stop_replication("active_s", s.id()).unwrap();
+    assert!(e.logical_slots().get_slot("active_s").unwrap().inactive_since_ms.is_some());
+}
