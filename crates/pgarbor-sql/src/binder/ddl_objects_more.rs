@@ -187,7 +187,7 @@ pub fn bind_create_domain(b: &mut Binder, stmt: &Statement) -> Result<BoundState
     let mut deferred_checks = Vec::new();
     let mut null_defined = false;
     let mut not_null: Option<Option<String>> = None;
-    let qualifiers = b.table_layout.take().map(|l| l.domain_qualifiers).unwrap_or_default();
+    let qualifiers = b.table_layout.as_mut().map(|l| std::mem::take(&mut l.domain_qualifiers)).unwrap_or_default();
     for q in qualifiers {
         if let Some((state, message)) = refused_domain_qualifier(q.kind) {
             let mut e = PgError::new(state, message);

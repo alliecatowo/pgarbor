@@ -225,6 +225,12 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
     let pos = b.pos(&ct.name);
     reject_unsupported_table(ct, pos)?;
     let mut layout = b.table_layout.take().unwrap_or_default();
+    if !layout.syntax_markers.is_empty() {
+        b.table_layout = Some(crate::table_layout::TableLayout {
+            syntax_markers: layout.syntax_markers.clone(),
+            ..Default::default()
+        });
+    }
     let foreign = layout.foreign.take();
     if foreign.is_some() {
         // PostgreSQL ignores what a foreign table cannot have.

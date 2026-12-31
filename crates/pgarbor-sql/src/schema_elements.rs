@@ -151,10 +151,24 @@ fn rank(stmt: &RawStatement) -> u8 {
 pub fn arrange(elements: &[RawStatement], schema: &str) -> Result<Vec<RawStatement>> {
     let mut out = elements.to_vec();
     for stmt in &mut out {
+        let markers = stmt.table_layout.as_ref().map(|l| l.syntax_markers.clone()).unwrap_or_default();
         let Some(name) = target_name(stmt) else { continue };
-        // The parser puts clauses that the AST lacks in front of the name, as parts that begin with a NUL.
+        // The parser puts clauses that the AST lacks in front of the name, as placeholder parts
+        // backed by typed syntax markers (or legacy NUL-prefixed parts).
+        let is_marker = |i: &Ident| {
+            i.value.starts_with('\0')
+                || markers.iter().any(|e| {
+                    e.span == i.span
+                        && matches!(
+                            e.marker,
+                            crate::table_layout::SyntaxMarker::Tablespace(_)
+                                | crate::table_layout::SyntaxMarker::TableAm(_)
+                                | crate::table_layout::SyntaxMarker::Only
+                        )
+                })
+        };
         let own = name.0.len().saturating_sub(1);
-        let mut written = name.0.iter().take(own).filter_map(|p| p.as_ident()).filter(|i| !i.value.starts_with('\0'));
+        let mut written = name.0.iter().take(own).filter_map(|p| p.as_ident()).filter(|i| !is_marker(i));
         let written = written.next_back().map(fold_ident);
         match written {
             Some(s) if s != schema => {
