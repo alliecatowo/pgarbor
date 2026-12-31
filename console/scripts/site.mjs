@@ -275,6 +275,74 @@ try {
     await expect(
       page.getByText(/PGArbor Cloud · Paid plans coming soon/),
     ).toBeVisible();
+    const plans = page.getByRole("region", { name: "Plan comparison" });
+    const days = plans.getByLabel("Backup days required");
+    const workload = plans.getByRole("checkbox", {
+      name: "Add a PR preview workload",
+    });
+    const status = plans.getByRole("status");
+    const estimate = plans.getByRole("button", { name: "Download estimate" });
+    await days.fill("3");
+    await expect(status).toContainText("Builder fits");
+    await days.fill("4");
+    await expect(status).toContainText("Team fits");
+    await expect(plans).toContainText("Above Builder limits · Backup days");
+    await days.fill("8");
+    await expect(status).toContainText("more capacity");
+    const readEstimate = async () => {
+      const [file] = await Promise.all([
+        page.waitForEvent("download"),
+        estimate.click(),
+      ]);
+      const report = JSON.parse(readFileSync(await file.path(), "utf8"));
+      await file.delete();
+      return report;
+    };
+    expect(await readEstimate()).toMatchObject({
+      recommended: null,
+      twelveMonthCents: null,
+    });
+    await days.fill("1");
+    await workload.check();
+    await expect(plans).toContainText(
+      "Above Builder limits · Concurrent previews",
+    );
+    await expect(plans).toContainText("$348 for 12 months");
+    await plans.getByRole("button", { name: "Yearly" }).click();
+    expect(await readEstimate()).toMatchObject({
+      proposed: true,
+      term: "year",
+      recommended: "team",
+      twelveMonthCents: 29000,
+      baseline: { previews: 3 },
+      additionalPreviews: {
+        totals: {
+          runs: 180,
+          compute_hours: 6,
+          storage_gb: 0.3,
+          egress_gb: 0.36,
+        },
+      },
+      requirements: {
+        previews: 6,
+        compute_hours: 18,
+        storage_gb: 1.3,
+        egress_gb: 1.36,
+        retention_days: 1,
+      },
+    });
+    await layout();
+    await plans.getByLabel("Extra previews at peak").fill("61");
+    await expect(estimate).toHaveCount(0);
+    await plans.getByLabel("Extra previews at peak").fill("2");
+    await expect(status).toContainText("Builder fits");
+    await plans.getByRole("button", { name: "Reset example" }).click();
+    await expect(workload).not.toBeChecked();
+    await expect(plans).toContainText("$144 for 12 months");
+    console.log(
+      width,
+      "Retention, peak concurrency, projected usage, annual estimate export and reset passed",
+    );
     await layout();
     await page.getByRole("link", { name: "Console", exact: true }).click();
     const cloud = await page
