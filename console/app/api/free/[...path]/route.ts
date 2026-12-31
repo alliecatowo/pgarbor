@@ -101,7 +101,11 @@ async function handle(request: Request) {
   if (cookies?.length) headers.set("cookie", cookies.join("; "));
   let body;
   if (request.body) {
-    const limit = request.method === "PUT" ? 1048576 : 32768;
+    const limit =
+      request.method === "PUT" ||
+      (request.method === "POST" && url.pathname === "/api/free/saved-queries")
+        ? 1048576
+        : 32768;
     const reader = request.body.getReader();
     const parts: Uint8Array[] = [];
     let size = 0;

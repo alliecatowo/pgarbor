@@ -1,11 +1,37 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { validQuery, validLibrary } from "../lib/query-library.mjs";
+
 const empty = (status) => new Response(null, { status });
-const validText = (s, max) =>
-  typeof s === "string" &&
-  s.trim() !== "" &&
-  s.length <= max &&
-  s.isWellFormed() &&
-  !s.includes("\0");
+
+// Use one statement so concurrent changes cannot split a restore. At most
+// 20 rows use 60 bound values plus the owner, revision and incoming count.
+async function restore(db, owner, head, queries) {
+  if (!validLibrary(queries)) return empty(400);
+  const values = queries.map(() => "(?,?,?)").join(",");
+  const { meta } = await db
+    .prepare(
+      `WITH incoming(id,title,statement) AS (VALUES ${values}),
+  destination AS MATERIALIZED (
+    SELECT owner FROM workspace WHERE owner=? AND revision=?
+      AND (SELECT count(*) FROM saved_query WHERE owner=workspace.owner)+? <= 20
+      AND NOT EXISTS(SELECT 1 FROM saved_query q JOIN incoming i ON q.title=i.title WHERE q.owner=workspace.owner)
+  )
+  INSERT INTO saved_query(id,owner,title,statement)
+  SELECT i.id,d.owner,i.title,i.statement FROM destination d CROSS JOIN incoming i`,
+    )
+    .bind(
+      ...queries.flatMap(({ title, statement }) => [
+        crypto.randomUUID(),
+        title.trim(),
+        statement,
+      ]),
+      owner,
+      head,
+      queries.length,
+    )
+    .run();
+  return empty(meta.changes === queries.length ? 204 : 409);
+}
 export async function savedQueries(request, db, owner) {
   const head = Number(request.headers.get("x-revision"));
   if (!Number.isSafeInteger(head) || head <= 0) return empty(400);
@@ -31,6 +57,7 @@ export async function savedQueries(request, db, owner) {
   if (request.headers.get("content-type") !== "application/json")
     return empty(415);
   const body = await request.json().catch(() => null);
+  if (body?.action === "restore") return restore(db, owner, head, body.queries);
   const { action, id, version, title, statement } = body ?? {};
   if (!["create", "update", "delete"].includes(action)) return empty(400);
   if (
@@ -41,13 +68,7 @@ export async function savedQueries(request, db, owner) {
       version < 1)
   )
     return empty(400);
-  if (
-    action !== "delete" &&
-    (!validText(title, 64) ||
-      /[\p{Cc}\p{Cf}]/u.test(title) ||
-      !validText(statement, 8192))
-  )
-    return empty(400);
+  if (action !== "delete" && !validQuery(body)) return empty(400);
   // Guard the project revision and the independent query version in the write.
   const result = await (
     action === "delete"

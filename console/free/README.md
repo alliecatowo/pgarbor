@@ -20,7 +20,7 @@ Usernames are mapped to internal addresses under users.pgarbor.invalid. Never de
 
 Apply migration 0029 before deploying the gateway and console. The personal session and project revision scope the library to the current owner. Updates and deletes additionally require a matching query version. SQL execution, preview grants, activity and database exports stay independent. Explicit saves can contain sensitive SQL. Treat the D1 rows as private project data. See [Save and reuse SQL](../../site/content/docs/platform.md#save-and-reuse-sql).
 
-Run `mise exec -- node console/scripts/saved-queries-check.mjs` for quota, isolation, stale revisions, two writers and cascading cleanup. The Cloud onboarding browser test covers the editor, including a canceled replacement and a SQL download.
+Run `mise exec -- node console/scripts/saved-queries-check.mjs` for quota, isolation, stale revisions, two writers and cascading cleanup. The Cloud onboarding browser test covers the editor, including a canceled replacement and a SQL download. See the [encrypted archive contract](../../contracts/amendments/cloud-query-library-restore.md) for owner-only bulk restore. The mobile test also checks local decryption, title conflicts and selective uploads.
 
 ## Account removal review
 

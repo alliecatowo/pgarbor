@@ -214,9 +214,20 @@ In your own project’s **Cloud SQL** editor, choose **Saved queries**, enter a 
 - **Update a query.** Edit the SQL in the main editor, then open **Saved queries** and select the original. Compare the saved text and current draft, edit the title if needed and confirm **Replace saved query**. Choose **New query** to save a separate copy instead. If another tab changed the query, refresh the list before replacing it.
 - **Remove a query.** Select it and choose **Delete query**. Download any SQL you need first. There is no query recycle bin.
 
-The library holds 20 named queries per project, each up to 8,192 characters. It is private to the owner and available across the project’s branches. Team editors, preview reviewers and app tokens have no access. Library actions consume no SQL requests. Only an explicit query save or replacement stores editor text in the library.
+The library holds 20 named queries per project, each up to 8,192 characters. It is private to the owner and available across the project’s branches. Team editors, preview reviewers and app tokens have no access. Library actions consume no SQL requests. Only an explicit query save, replacement or restore stores SQL in the library.
 
 Saved queries live separately from the database. Database exports, backups, previews and shared copies exclude them. Restoring a database save leaves the current library intact. Deleting the project or account deletes the library.
+
+#### Back up and restore saved queries
+
+Before deleting a project or closing an account, make a separate copy of the queries you need. A library backup contains every saved title and SQL statement, including literals and comments. It excludes unsaved drafts, database contents, project identifiers and query version history.
+
+1. Open **Cloud SQL → Saved queries → Back up or restore queries**. Use **Download new library key** to create a new age identity or paste an existing public `age1…` recipient. Keep the private key file in a separate safe location. A lost key cannot be recovered.
+2. Choose **Back up all queries**. The browser fetches the latest saved library, including entries hidden by search, encrypts it locally and downloads `pgarbor-queries.json.age`.
+3. Test the backup before deleting anything. Select the archive and the matching key under **Restore saved queries**, then choose **Preview queries locally**. Inspect the SQL. Check the titles against the current library. Choose **Discard preview** to finish without uploading anything.
+4. To restore into a project, open its own library and repeat the preview. Existing titles start unchecked. Rename a conflicting entry and check its box to add a separate copy. Choose **Add selected queries** to send only the selected titles and SQL to the cloud.
+
+Imports create new entries together. Existing queries, editor text and database rows stay unchanged. Nothing runs. If another tab changes the project, fills the library or uses the same title, refresh the list and review again. After a connection error, check the list before retrying. Review the active database and branch before running any restored SQL.
 
 #### Compare two branches
 

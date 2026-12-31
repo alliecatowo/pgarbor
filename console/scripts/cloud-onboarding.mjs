@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import "./capacity-check.mjs";
+import { checkArchive } from "./query-archive-check.mjs";
 import { chromium, expect } from "@playwright/test";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
@@ -98,6 +99,8 @@ try {
   page.once("dialog", (d) => d.accept());
   await click("Replace saved query");
   await expect(library.getByText(/Query saved/)).toBeVisible();
+  await page.keyboard.press("Escape");
+  await checkArchive(page, click, editor);
   await click("Ticket changes");
   await expect(library.locator("pre").first()).toHaveText("SELECT 42");
   page.once("dialog", (d) => d.accept());
