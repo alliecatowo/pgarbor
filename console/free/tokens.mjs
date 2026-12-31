@@ -192,9 +192,9 @@ export async function manageTokens(request, env, owner, auth, kind) {
   );
 }
 
-export async function appQuery(request, env, query, attribute) {
+function credentials(request, env, method) {
   if (
-    request.method !== "POST" ||
+    request.method !== method ||
     request.headers.has("cookie") ||
     request.headers.has("origin") ||
     new URL(request.url).search
@@ -208,6 +208,55 @@ export async function appQuery(request, env, query, attribute) {
     ? hash(token)
     : lookupVercel(token, env.ORIGIN);
   if (!digest) return empty(401);
+  return { token, digest };
+}
+
+async function resolveGrant(env, { token, digest }) {
+  const key = await env.DB.prepare(
+    `SELECT id,owner,writable,revision,preview,vercel,branch_name FROM authorized_sql_key WHERE digest=?`,
+  )
+    .bind(digest)
+    .first();
+  if (
+    !key ||
+    (digest.startsWith("vercel:") &&
+      !(await verifyVercel(token, env.ORIGIN, key)))
+  )
+    return null;
+  return key;
+}
+
+export async function appConnection(request, env) {
+  const auth = credentials(request, env, "GET");
+  if (auth instanceof Response) return auth;
+  const key = await resolveGrant(env, auth);
+  if (!key) return empty(401);
+  // Recheck active access after any network wait for identity verification.
+  const grant = await env.DB.prepare(
+    `SELECT a.revision, k.expires FROM authorized_sql_key a
+    JOIN ${key.preview ? "preview_sql_key" : "sql_key"} k ON k.id=a.id AND k.digest=a.digest
+    WHERE a.digest=? AND a.id=?`,
+  )
+    .bind(auth.digest, key.id)
+    .first();
+  if (!grant) return empty(401);
+  return Response.json(
+    {
+      id: key.id,
+      target: key.preview ? "preview" : "project",
+      branch: key.branch_name,
+      writable: Boolean(key.writable),
+      revision: grant.revision,
+      expires: grant.expires,
+    },
+    { headers: { "cache-control": "private, no-store" } },
+  );
+}
+
+export async function appQuery(request, env, query, attribute) {
+  const auth = credentials(request, env, "POST");
+  if (auth instanceof Response) return auth;
+  const { digest } = auth;
   if (
     request.headers.get("content-type")?.split(";")[0].trim() !==
     "application/json"
@@ -230,17 +279,8 @@ export async function appQuery(request, env, query, attribute) {
     )
   )
     return empty(400);
-  const key = await env.DB.prepare(
-    `SELECT id,owner,writable,revision,preview,vercel,branch_name FROM authorized_sql_key WHERE digest=?`,
-  )
-    .bind(digest)
-    .first();
-  if (
-    !key ||
-    (digest.startsWith("vercel:") &&
-      !(await verifyVercel(token, env.ORIGIN, key)))
-  )
-    return empty(401);
+  const key = await resolveGrant(env, auth);
+  if (!key) return empty(401);
   const branch = input.branch ?? "main";
   if (key.branch_name !== null && key.branch_name !== branch) return empty(403);
   if (input.save && !key.writable) return empty(403);

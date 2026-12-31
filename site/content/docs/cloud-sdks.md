@@ -9,6 +9,24 @@ Try the [interactive API reference](/reference/) to run a parameterized query on
 
 Using Vercel? Skip token setup and [use workload identity](#vercel-identity) after installing your SDK.
 
+## Verify a connection
+
+In [Projects](/console), open **Connect an app** or **Connect preview app**. Expand **Verify connection** under the intended grant. Download `check.mjs` to a trusted server with Node 22 or later. It contains the expected grant ID and scope. Keep your [SQL token](#get-a-token) in the server environment as `PGARBOR_SQL_TOKEN`. For [Vercel identity](#vercel-identity), provide a fresh token issued for the exact grant audience in the checking process as `PGARBOR_CHECK_OIDC`. A default team audience will fail.
+
+```bash
+node check.mjs
+node check.mjs --query
+```
+
+The first command checks the ID, project or preview target, branch restriction and save permission. It prints the current revision and grant expiry. It makes one rate-limited [connection request](/reference/#connection) without executing SQL or updating the last SQL request time. For all-branch access, the API returns `branch: null`. A writable grant still respects project branch protection.
+
+The second command checks the grant again, then spends one SQL request on `SELECT $1::int + 1 AS answer` with 41 as input. It pins the revision, expects 42 and discards changes. It checks the restricted branch or `main` for all-branch grants. It never tests a write. A mismatch stops the check before SQL runs.
+
+- **Wrong grant or scope** — check which secret the server loaded. After rotating access, download the new grant’s check.
+- **401** — check expiry, paused integrations, preview lifetime and identity audience.
+- **409** — review the current revision before running the check again.
+- **429** — wait before retrying and review your usage.
+
 ## Generate code from Cloud SQL
 
 Open a project or database preview you own in [Cloud SQL](/console). Select the branch your app will use and paste this query into a tab.

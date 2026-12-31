@@ -24,7 +24,7 @@ import { savedQueries } from "./saved-queries.mjs";
 import { protection } from "./protection.mjs";
 import { teams } from "./teams.mjs";
 import { configured, loginOptions, login } from "./login.mjs";
-import { appQuery, manageTokens } from "./tokens.mjs";
+import { appConnection, appQuery, manageTokens } from "./tokens.mjs";
 import { exportBackup, manageBackup } from "./backup.mjs";
 import { job, manage } from "./github.mjs";
 import { activity } from "./activity.mjs";
@@ -84,6 +84,7 @@ async function handle(request, env, attribute, ctx) {
   if (path === "/status" && request.method === "GET")
     return serviceStatus(env.DB);
   if (path === "/metrics") return scrape(request, env.DB, attribute);
+  if (path === "/sql/connection") return appConnection(request, env);
   if (path === "/sql") return appQuery(request, env, cloudQuery, attribute);
   if (path === "/github/backup") return exportBackup(request, env, attribute);
   if (workflow) return job(request, env, cloudQuery, attribute);

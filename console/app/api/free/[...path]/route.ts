@@ -17,10 +17,11 @@ async function handle(request: Request) {
     url.pathname === "/api/free/github/backup" ||
     url.pathname === "/api/free/github/check" ||
     url.pathname === "/api/free/github/preview";
+  const connection = url.pathname === "/api/free/sql/connection";
   const metrics = url.pathname === "/api/free/metrics";
   if (
-    (job || metrics) &&
-    (request.method !== (metrics ? "GET" : "POST") ||
+    (job || metrics || connection) &&
+    (request.method !== (metrics || connection ? "GET" : "POST") ||
       request.headers.has("cookie") ||
       request.headers.has("origin") ||
       url.search)
@@ -81,7 +82,7 @@ async function handle(request: Request) {
     const value = request.headers.get(name);
     if (value) headers.set(name, value);
   }
-  if (job || metrics) {
+  if (job || metrics || connection) {
     const bearer = request.headers.get("authorization");
     if (metrics && !/^Bearer pgam_[a-f0-9]{64}$/.test(bearer ?? ""))
       return empty(401);

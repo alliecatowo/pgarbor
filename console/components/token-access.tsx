@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import { connectionCheck } from "@/lib/connection-check";
 import { startWorker } from "@/lib/browser-engine";
 import { useState } from "react";
 import Link from "next/link";
@@ -343,6 +344,64 @@ export default function TokenAccess({
                       />
                     </label>
                   </>
+                )}
+                {app && (
+                  <details className="text-sm break-normal">
+                    <summary className="cursor-pointer font-medium">
+                      Verify connection
+                    </summary>
+                    <div className="grid gap-2 py-2">
+                      <p>
+                        Set{" "}
+                        <code>
+                          {k.vercel
+                            ? "PGARBOR_CHECK_OIDC"
+                            : "PGARBOR_SQL_TOKEN"}
+                        </code>{" "}
+                        on your server. Run <code>node check.mjs</code> with
+                        Node 22+ to match this grant. The file contains no
+                        secret.
+                      </p>
+                      <p>
+                        Add <code>--query</code> to test{" "}
+                        <b>{k.branch_name ?? "main"}</b> with one SQL request.
+                        Changes are discarded.
+                      </p>
+                      <button
+                        type="button"
+                        className="justify-self-start underline"
+                        onClick={() => {
+                          const code = connectionCheck(
+                            k.id,
+                            Boolean(preview),
+                            k.branch_name ?? null,
+                            Boolean(k.writable),
+                            Boolean(k.vercel),
+                          );
+                          const link = document.createElement("a");
+                          link.href = URL.createObjectURL(
+                            new Blob([code], { type: "text/javascript" }),
+                          );
+                          link.download = "check.mjs";
+                          link.click();
+                          setTimeout(
+                            () => URL.revokeObjectURL(link.href),
+                            1000,
+                          );
+                        }}
+                      >
+                        Download check.mjs
+                      </button>
+                      <a
+                        className="underline"
+                        href="/docs/cloud-sdks/#verify-a-connection"
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        Troubleshooting ↗
+                      </a>
+                    </div>
+                  </details>
                 )}
                 <small>Expires {date(k.expires)}</small>
                 <small>

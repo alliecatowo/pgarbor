@@ -26,6 +26,7 @@ export default function Reference() {
         <nav aria-label="API sections">
           <a href="#query">Try SQL</a>
           <a href="#fields">Fields and errors</a>
+          <a href="#connection">Connection</a>
           <a href="#metrics">Metrics</a>
           <a href="#status">Status</a>
           <a href="/openapi.json" download>
@@ -45,19 +46,29 @@ export default function Reference() {
           </p>
         </section>
         <Fields />
-        {(["/api/free/metrics", "/api/free/status"] as const).map((path) => {
+        {(
+          [
+            "/api/free/sql/connection",
+            "/api/free/metrics",
+            "/api/free/status",
+          ] as const
+        ).map((path) => {
           const operation = spec.paths[path].get;
+          const connection = path.endsWith("connection");
           const metrics = path.endsWith("metrics");
           return (
-            <section key={path} id={metrics ? "metrics" : "status"}>
+            <section
+              key={path}
+              id={connection ? "connection" : metrics ? "metrics" : "status"}
+            >
               <h2>
                 <code>GET {path}</code>
               </h2>
               <p>{operation.description}</p>
               <pre>
                 <code>
-                  {(metrics
-                    ? `printf 'Authorization: Bearer %s\\n' "$PGARBOR_METRICS_TOKEN" | curl -H @- `
+                  {(metrics || connection
+                    ? `printf 'Authorization: Bearer %s\\n' "$${connection ? "PGARBOR_SQL_TOKEN" : "PGARBOR_METRICS_TOKEN"}" | curl -H @- `
                     : "curl ") +
                     spec.servers[0].url +
                     path}
@@ -71,7 +82,11 @@ export default function Reference() {
                   </div>
                 ))}
               </dl>
-              {metrics ? (
+              {connection ? (
+                <Link href="/docs/cloud-sdks/#verify-a-connection">
+                  Run a connection check →
+                </Link>
+              ) : metrics ? (
                 <Link href="/docs/platform/#connect-monitoring">
                   Configure monitoring →
                 </Link>

@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { readFile } from "node:fs/promises";
+import { promisify } from "node:util";
+import { execFile } from "node:child_process";
+import { connectionCheck } from "../lib/connection-check.ts";
 import { expect } from "@playwright/test";
 export async function checkApp({ page, api, headers, password, baseURL }) {
   const click = (text) =>
@@ -81,6 +85,64 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
       body: JSON.stringify(body),
     });
   const revision = Number(headers["x-revision"]);
+  const inspect = (token, extra = {}) =>
+    fetch(url + "/connection", {
+      redirect: "error",
+      headers: { authorization: "Bearer " + token, ...extra },
+    });
+  const checkDownload = async (token, other, target, expectedRevision) => {
+    const res = await inspect(token);
+    expect(res.status).toBe(200);
+    expect(res.headers.get("cache-control")).toContain("no-store");
+    const grant = await res.json();
+    expect(grant).toEqual({
+      id: expect.any(String),
+      target,
+      branch: "review",
+      writable: true,
+      revision: expectedRevision,
+      expires: expect.any(Number),
+    });
+    const panel = page
+      .getByText("Can save changes", { exact: true })
+      .locator("..")
+      .locator("details");
+    await panel.locator("summary").click();
+    const download = page.waitForEvent("download");
+    await panel.getByRole("button", { name: "Download check.mjs" }).click();
+    const file = await download;
+    expect(file.suggestedFilename()).toBe("check.mjs");
+    const expected = connectionCheck(
+      grant.id,
+      target === "preview",
+      "review",
+      true,
+      false,
+    );
+    expect((await readFile(await file.path(), "utf8")) === expected).toBe(true);
+    await panel.locator("summary").click();
+    // Execute only the locally generated source, never downloaded JavaScript.
+    const source = expected.replace(
+      "https://pgarbor.vercel.app/api/free/sql",
+      url,
+    );
+    const run = (credential) =>
+      promisify(execFile)(
+        process.execPath,
+        ["--input-type=module", "-e", source, "--", "check.mjs", "--query"],
+        { env: { PGARBOR_SQL_TOKEN: credential }, timeout: 50000 },
+      );
+    await expect(run(other)).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.stringContaining("Wrong grant or scope"),
+    });
+    const { stdout } = await run(token);
+    expect(stdout.includes(token)).toBe(false);
+    expect(stdout).toContain("Query passed on review");
+  };
+  expect((await inspect(read, { origin: baseURL })).status).toBe(403);
+  expect((await inspect(read, { cookie: "x=y" })).status).toBe(403);
+  expect((await (await inspect(read)).json()).branch).toBeNull();
   const change = {
     sql: "UPDATE cloud_test SET id=$1::int RETURNING id",
     params: ["76"],
@@ -148,6 +210,7 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   expect(list.keys.every((k) => k.last_read && !k.token && !k.digest)).toBe(
     true,
   );
+  await checkDownload(write, read, "project", saved.revision);
   await page
     .getByText("Can save changes", { exact: true })
     .locator("../..")
@@ -157,6 +220,7 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
     0,
   );
   expect((await call(write)).status).toBe(401);
+  expect((await inspect(write)).status).toBe(401);
   await page.reload();
   await click("Database previews");
   await page.getByLabel("Preview name").fill("staging");
@@ -188,6 +252,7 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   ).toHaveLength(2);
   const usage = await (await api.get("/api/free/usage", { headers })).json();
   expect(usage.requests.find((r) => r.scope === "preview")?.requests).toBe(2);
+  await checkDownload(staging, temporary, "preview", 2);
   await click("Refresh");
   await expect(page.getByText("2 active app connections")).toBeVisible();
   await click("Delete staging");
@@ -225,6 +290,10 @@ export async function checkApp({ page, api, headers, password, baseURL }) {
   await expect(page.getByText("0 of 2 active")).toBeVisible();
   expect((await call(temporary)).status).toBe(401);
   expect((await call(staging)).status).toBe(401);
+  expect((await inspect(staging)).status).toBe(401);
+  console.log(
+    "Verified server checks for project, preview, wrong credential, SQL and revocation",
+  );
   console.log(
     "Branch picker, main default, explicit wildcard, project and preview scope denial before quota passed",
   );

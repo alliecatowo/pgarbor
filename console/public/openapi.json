@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "PGArbor Cloud SQL",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "Development preview for trusted server apps. The token selects a project or a single preview, with access to one exact branch name or all branches. Preview tokens expire with the preview. Keep credentials out of client-side code."
   },
   "externalDocs": {
@@ -11,6 +11,64 @@
   "servers": [{ "url": "https://pgarbor.vercel.app" }],
   "security": [{ "projectToken": [] }],
   "paths": {
+    "/api/free/sql/connection": {
+      "get": {
+        "operationId": "checkConnection",
+        "summary": "Verify a SQL grant",
+        "description": "Send your SQL bearer credential from a server without cookies, Origin or query parameters. Returns grant scope without running SQL. Branch existence, protection and quota are checked separately when you run a query.",
+        "responses": {
+          "200": {
+            "description": "Grant ID, project or preview, branch scope, save permission, current revision and grant expiry in Unix seconds.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "id",
+                    "target",
+                    "branch",
+                    "writable",
+                    "revision",
+                    "expires"
+                  ],
+                  "properties": {
+                    "id": {
+                      "type": "string",
+                      "format": "uuid",
+                      "description": "Grant ID, not a secret."
+                    },
+                    "target": {
+                      "type": "string",
+                      "enum": ["project", "preview"]
+                    },
+                    "branch": {
+                      "type": ["string", "null"],
+                      "description": "Exact branch restriction. Null allows all branches."
+                    },
+                    "writable": {
+                      "type": "boolean",
+                      "description": "Grant allows saves. Branch protection and revision checks still apply."
+                    },
+                    "revision": { "type": "integer", "minimum": 1 },
+                    "expires": {
+                      "type": "integer",
+                      "description": "Grant expiration in Unix seconds. Identity tokens can expire sooner."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unknown, expired, paused or revoked grant, or invalid workload identity."
+          },
+          "403": {
+            "description": "Missing bearer header or disallowed request context."
+          },
+          "429": { "description": "Request rate exceeded." }
+        }
+      }
+    },
     "/api/free/metrics": {
       "get": {
         "operationId": "scrapeMetrics",
@@ -95,7 +153,11 @@
         },
         "responses": {
           "200": {
-            "headers": { "X-PGArbor-Request-ID": { "$ref": "#/components/headers/RequestId" } },
+            "headers": {
+              "X-PGArbor-Request-ID": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
             "description": "Executed successfully",
             "content": {
               "application/json": {
@@ -105,21 +167,37 @@
           },
           "400": { "description": "Invalid fields or missing save revision" },
           "401": {
-            "headers": { "X-PGArbor-Request-ID": { "$ref": "#/components/headers/RequestId" } },
+            "headers": {
+              "X-PGArbor-Request-ID": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
             "description": "Invalid, expired or revoked credential"
           },
           "403": {
-            "headers": { "X-PGArbor-Request-ID": { "$ref": "#/components/headers/RequestId" } },
+            "headers": {
+              "X-PGArbor-Request-ID": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
             "description": "Disallowed request, branch outside grant scope, owner-only branch saves or insufficient save privileges"
           },
           "409": {
-            "headers": { "X-PGArbor-Request-ID": { "$ref": "#/components/headers/RequestId" } },
+            "headers": {
+              "X-PGArbor-Request-ID": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
             "description": "Project or access changed. Reconcile before retrying."
           },
           "413": { "description": "Request body too large" },
           "415": { "description": "Expected application/json" },
           "422": {
-            "headers": { "X-PGArbor-Request-ID": { "$ref": "#/components/headers/RequestId" } },
+            "headers": {
+              "X-PGArbor-Request-ID": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
             "description": "Execution failed. No save.",
             "content": {
               "application/json": {
@@ -136,7 +214,11 @@
           },
           "429": { "description": "Rate or daily limit reached" },
           "5XX": {
-            "headers": { "X-PGArbor-Request-ID": { "$ref": "#/components/headers/RequestId" } },
+            "headers": {
+              "X-PGArbor-Request-ID": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            },
             "description": "Service error. Check Activity before retrying a write."
           }
         }
@@ -151,7 +233,11 @@
       }
     },
     "securitySchemes": {
-      "monitoringToken": {"type":"http","scheme":"bearer","description":"Dedicated project monitoring credential. SQL tokens cannot scrape metrics."},
+      "monitoringToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Dedicated project monitoring credential. SQL tokens cannot scrape metrics."
+      },
       "projectToken": {
         "type": "http",
         "scheme": "bearer",
@@ -161,10 +247,7 @@
     "schemas": {
       "ServiceReport": {
         "type": "object",
-        "required": [
-          "now",
-          "samples"
-        ],
+        "required": ["now", "samples"],
         "properties": {
           "now": {
             "type": "integer"
@@ -173,36 +256,22 @@
             "type": "array",
             "items": {
               "type": "object",
-              "required": [
-                "checked",
-                "console",
-                "gateway",
-                "compute"
-              ],
+              "required": ["checked", "console", "gateway", "compute"],
               "properties": {
                 "checked": {
                   "type": "integer"
                 },
                 "console": {
                   "type": "integer",
-                  "enum": [
-                    0,
-                    1
-                  ]
+                  "enum": [0, 1]
                 },
                 "gateway": {
                   "type": "integer",
-                  "enum": [
-                    0,
-                    1
-                  ]
+                  "enum": [0, 1]
                 },
                 "compute": {
                   "type": "integer",
-                  "enum": [
-                    0,
-                    1
-                  ]
+                  "enum": [0, 1]
                 }
               }
             }
@@ -232,7 +301,11 @@
             "description": "Case-sensitive branch. A single-branch grant requires this name to match. Omitted requests target main.",
             "default": "main"
           },
-          "save": { "type": "boolean", "default": false, "description": "Persist the batch with a writable grant. Defaults to false." },
+          "save": {
+            "type": "boolean",
+            "default": false,
+            "description": "Persist the batch with a writable grant. Defaults to false."
+          },
           "revision": {
             "type": "integer",
             "format": "int64",
