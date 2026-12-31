@@ -38,6 +38,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { QueryHistory, type Entry } from "./query-history";
 import { BranchMap } from "./branch-map";
 import ResultView, { type Result } from "./result-view";
 import {
@@ -192,9 +193,12 @@ function Workspace({
     return () => window.removeEventListener("beforeunload", warn);
   }, [cloud, dirty]);
   const [results, show] = useState<Result[]>([]);
-  const [history, log] = useState<
-    { job: Job; branch: string; ms: string; error?: string }[]
-  >([]);
+  const [history, log] = useState<Entry[]>([]);
+  const [elapsed, setElapsed] = useState<string>();
+  function record(entry: Omit<Entry, "time">) {
+    const time = Date.now();
+    log((previous) => [{ ...entry, time }, ...previous].slice(0, 50));
+  }
   const [reference, setReference] = useState("");
   function compareWith(name?: string) {
     const parent = branches.find((b) => b.name === active)?.from;
@@ -297,12 +301,26 @@ function Workspace({
       if (d.directory) setBranches(d.directory);
       if (task.fork && !d.error && !task.start)
         toast.success("Switched to " + d.active);
-      log((h) =>
-        [{ job: task, branch: d.active, ms: d.ms, error: d.error }, ...h].slice(
-          0,
-          50,
-        ),
-      );
+      record({
+        branch: d.active,
+        kind: task.sql ? "SQL" : "Database",
+        ms: d.ms,
+        error: d.error,
+        text:
+          task.sql ||
+          (task.snapshot
+            ? "Snapshot · " + task.snapshot
+            : task.restore
+              ? "Recovery · " + task.restore.branch + " / " + task.restore.label
+              : task.compare
+                ? "Compared " + task.table + " with " + task.compare
+                : task.fork
+                  ? "Branch · " + task.fork
+                  : task.image
+                    ? "Opened database"
+                    : "Switch · " + task.branch),
+      });
+      if (!task.snapshot) setElapsed(d.ms);
       if (task.snapshot) {
         if (d.error) toast.error(d.error);
         else toast.success("Saved " + task.snapshot + " on " + d.active);
@@ -392,9 +410,8 @@ function Workspace({
     setSchema(data.schema);
     edit(sql);
     show(data.results);
-    log((h) =>
-      [{ job: { sql }, branch: data.active, ms: data.ms }, ...h].slice(0, 50),
-    );
+    record({ kind: "SQL", text: sql, branch: data.active, ms: data.ms });
+    setElapsed(data.ms);
     select(Math.max(0, data.results.length - 1));
     setError("");
     expand("");
@@ -856,7 +873,7 @@ function Workspace({
                       </span>
                       <span className="muted">
                         <Clock3 />
-                        {history.find((entry) => !entry.job.snapshot)?.ms} ms
+                        {elapsed} ms
                       </span>
                     </>
                   )}
@@ -897,45 +914,21 @@ function Workspace({
             </>
           )}
           {page === "Activity" && (
-            <div className="panel">
-              {history.map(({ job, branch, ms, error }, i) => (
-                <div className="record" key={i}>
-                  <Activity />
-                  <div className="min-w-0">
-                    <small>
-                      {branch} · {error ? "Failed" : ms + " ms"}
-                    </small>
-                    <code className="truncate block">
-                      {job.sql ||
-                        (job.snapshot
-                          ? "Saved snapshot " + job.snapshot
-                          : job.restore
-                            ? "Recovered " +
-                              job.restore.branch +
-                              " / " +
-                              job.restore.label
-                            : job.compare
-                              ? "Compared " + job.table
-                              : job.fork
-                                ? "Created branch"
-                                : "Switched branch")}
-                    </code>
-                  </div>
-                  <div className="grow" />
-                  {job.sql && (
-                    <Button
-                      variant="outline"
-                      onClick={() => {
-                        edit(job.sql!);
-                        go("SQL editor");
-                      }}
-                    >
-                      Open SQL
-                    </Button>
-                  )}
-                </div>
-              ))}
-            </div>
+            <QueryHistory
+              entries={history}
+              active={active}
+              disabled={locked}
+              clear={() => log([])}
+              load={(sql) => {
+                if (text.trim() && text !== sql)
+                  record({ kind: "Draft", text, branch: active });
+                edit(sql);
+                show([]);
+                select(0);
+                setError("");
+                go("SQL editor");
+              }}
+            />
           )}
           {page === "Teams" &&
             (identity ? (

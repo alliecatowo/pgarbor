@@ -18,6 +18,14 @@ Open **Branches** or choose **Manage branches** in the branch picker. The green 
 
 Choose **Switch** to change the active branch. To stay on the current branch, choose **Compare** beside another branch and select a table. The reference rows are marked with a minus and the current rows with a plus. **Compare** in the SQL editor starts with the current branch’s parent when available. The comparison uses the parent’s present data, which may have changed since the fork. Commit or roll back an open transaction before switching or comparing.
 
+## Recover SQL from Activity
+
+**Activity** keeps the latest 50 entries in this tab, including failed statements, branch changes, comparisons, snapshots and drafts displaced by **Open SQL**. Search the SQL or error message, filter by branch and choose **Failed** to investigate an error. Expand an entry to read the full statement. When you ran a selection, the entry contains only the selected SQL.
+
+**Open SQL** loads the text without running it. It clears old results and keeps the current branch, even if the statement originally ran elsewhere. To recover the previous nonempty editor text, return to **Activity** and choose **Draft**. Loading another entry can evict the oldest one.
+
+**Download SQL** saves one statement or draft, including comments and literal values. Review it before sharing. **Clear history** removes the activity list and retained drafts. Your database and current editor stay open. Refreshing the page or replacing the workspace also drops the list.
+
 ## Preserve a version
 
 Choose **Branches → New snapshot** to name the current committed state of the `postgres` database. After another change, choose **Restore as branch** beside that snapshot and give the recovered branch a new name. Both versions remain available for comparison. [Try a complete recovery with ticket prices](/docs/team-sql/).
