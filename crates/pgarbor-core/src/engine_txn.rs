@@ -36,6 +36,8 @@ impl Engine {
             pre_reclaim_cutoff: AtomicU64::new(if has_history_reclaim { 0 } else { u64::MAX }),
             has_session_sync_override: AtomicBool::new(false),
             session_sync_commit: std::sync::RwLock::new(std::collections::HashMap::new()),
+            has_session_commit_tuning: AtomicBool::new(false),
+            session_commit_tuning: std::sync::RwLock::new(std::collections::HashMap::new()),
             branch_cache: std::sync::RwLock::new(None),
             last_flushed_checkpoint: AtomicU64::new(0),
             database_users_wait_ms: AtomicU64::new(crate::txn::DATABASE_USERS_WAIT.as_millis() as u64),
@@ -196,6 +198,60 @@ impl Engine {
         let mut map = self.session_sync_commit.write().unwrap_or_else(|e| e.into_inner());
         map.remove(&id);
         self.has_session_sync_override.store(!map.is_empty(), Ordering::Release);
+    }
+
+    /// Current session-level `commit_delay` / `commit_siblings` tuning (PG defaults when absent).
+    pub fn session_commit_tuning(&self, id: SessionId) -> crate::group_commit::CommitTuning {
+        if !self.has_session_commit_tuning.load(Ordering::Acquire) {
+            return crate::group_commit::CommitTuning::default();
+        }
+        self.session_commit_tuning
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Update the session-level `commit_delay` / `commit_siblings` tuning.
+    pub fn set_session_commit_tuning(&self, id: SessionId, tuning: crate::group_commit::CommitTuning) {
+        if tuning == crate::group_commit::CommitTuning::default() {
+            if !self.has_session_commit_tuning.load(Ordering::Acquire) {
+                return;
+            }
+            let mut map = self.session_commit_tuning.write().unwrap_or_else(|e| e.into_inner());
+            map.remove(&id);
+            self.has_session_commit_tuning.store(!map.is_empty(), Ordering::Release);
+            return;
+        }
+        let mut map = self.session_commit_tuning.write().unwrap_or_else(|e| e.into_inner());
+        map.insert(id, tuning);
+        self.has_session_commit_tuning.store(true, Ordering::Release);
+    }
+
+    /// Remove any tracked `commit_delay` / `commit_siblings` override when a session ends.
+    pub fn clear_session_commit_tuning(&self, id: SessionId) {
+        if !self.has_session_commit_tuning.load(Ordering::Acquire) {
+            return;
+        }
+        let mut map = self.session_commit_tuning.write().unwrap_or_else(|e| e.into_inner());
+        map.remove(&id);
+        self.has_session_commit_tuning.store(!map.is_empty(), Ordering::Release);
+    }
+
+    /// Update live checkpointer / WAL-writer / bgwriter SIGHUP settings.
+    pub fn set_checkpointer_settings(&self, settings: crate::checkpointer_config::CheckpointerSettings) {
+        self.checkpointer.set_settings(settings);
+    }
+
+    /// Current live checkpointer / WAL-writer / bgwriter SIGHUP settings.
+    pub fn checkpointer_settings(&self) -> crate::checkpointer_config::CheckpointerSettings {
+        self.checkpointer.settings()
+    }
+
+    /// Install or clear the server log sink used by the background checkpointer.
+    pub fn set_checkpointer_log_sink(&self, sink: Option<crate::checkpointer_config::CheckpointerLogSink>) {
+        self.checkpointer.set_log_sink(sink);
     }
 
     /// Override the `CountOtherDBBackends` busy-wait timeout (tests only; production keeps PG's 5s default).

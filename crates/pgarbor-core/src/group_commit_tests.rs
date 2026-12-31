@@ -451,3 +451,51 @@ fn leader_guard_drop_wakes_queued_follower_with_taken_request() {
     let err = gc.test_leader_guard_panic_wakes_taken_follower(t1);
     assert!(err.is_err());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn commit_delay_and_commit_siblings_gate_coalesce_wait() {
+    let (engine, _, _) = setup_engine(Duration::ZERO);
+    let writer = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+    let sibling = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+
+    // Default fast path leaves the tuning map empty (zero lock overhead).
+    assert_eq!(engine.session_commit_tuning(writer.id()), CommitTuning::default());
+
+    // Open a write transaction on `sibling` so `minimum_active_backends(..., 1)` is true
+    // while `minimum_active_backends(..., 2)` is false.
+    let mut sib_txn = engine.begin(&sibling, &TxnOptions::default()).unwrap();
+    sib_txn.begin_statement().unwrap();
+    sib_txn.kv("INSERT").put(&row_key(1, 1), b"sib").unwrap();
+
+    // Below sibling threshold (delay=25ms, siblings=2): flush immediately (<15ms).
+    engine.set_session_commit_tuning(writer.id(), CommitTuning { delay_us: 25_000, siblings: 2 });
+    let mut t_fast = engine.begin(&writer, &TxnOptions::default()).unwrap();
+    t_fast.begin_statement().unwrap();
+    t_fast.kv("INSERT").put(&row_key(0, 1), b"fast").unwrap();
+    let t0 = Instant::now();
+    assert!(matches!(t_fast.commit().unwrap(), CommitOutcome::Committed { seq: Some(_) }));
+    assert!(
+        t0.elapsed() < Duration::from_millis(15),
+        "expected immediate flush below commit_siblings, took {:?}",
+        t0.elapsed()
+    );
+
+    // At/above sibling threshold (delay=25ms, siblings=1): wait measurably for delay_us.
+    engine.set_session_commit_tuning(writer.id(), CommitTuning { delay_us: 25_000, siblings: 1 });
+    let mut t_delayed = engine.begin(&writer, &TxnOptions::default()).unwrap();
+    t_delayed.begin_statement().unwrap();
+    t_delayed.kv("INSERT").put(&row_key(0, 2), b"delayed").unwrap();
+    let t1 = Instant::now();
+    assert!(matches!(t_delayed.commit().unwrap(), CommitOutcome::Committed { seq: Some(_) }));
+    assert!(
+        t1.elapsed() >= Duration::from_millis(18),
+        "expected commit_delay coalesce wait >=18ms, took {:?}",
+        t1.elapsed()
+    );
+
+    // Clearing restores PG defaults.
+    engine.clear_session_commit_tuning(writer.id());
+    assert_eq!(engine.session_commit_tuning(writer.id()), CommitTuning::default());
+    sib_txn.rollback().unwrap();
+}

@@ -267,12 +267,12 @@ impl Xact {
         self.concurrent_with(snap) || (self.writes.is_empty() && self.commit_hi == snap)
     }
 
-    fn add_read(&mut self, range: KeyRange) {
+    fn add_read(&mut self, range: KeyRange, limit: usize) {
         if self.reads.iter().any(|r| r.covers(&range)) {
             return;
         }
         self.reads.push(range);
-        if self.reads.len() > MAX_READ_RANGES {
+        if self.reads.len() > limit {
             self.collapse_reads();
         }
     }
@@ -410,7 +410,12 @@ impl Inner {
 
     /// `seen`: commit sequence the data was read at. The query of a foreign key reads newer data than the
     /// transaction's snapshot, and what it sees of another transaction is no conflict.
+    #[cfg(test)]
     fn read(&mut self, id: TxnId, range: KeyRange, seen: u64) -> Result<()> {
+        self.read_with_limit(id, range, seen, MAX_READ_RANGES)
+    }
+
+    fn read_with_limit(&mut self, id: TxnId, range: KeyRange, seen: u64, limit: usize) -> Result<()> {
         let (scope, snap) = match self.xacts.get(&id) {
             Some(x) => (x.scope, x.snap_seq.max(seen)),
             None => return Ok(()),
@@ -426,7 +431,7 @@ impl Inner {
             .map(|(oid, _)| *oid)
             .collect();
         if let Some(me) = self.xacts.get_mut(&id) {
-            me.add_read(range);
+            me.add_read(range, limit);
         }
         targets.into_iter().try_for_each(|w| self.add_edge(id, w, id, Phase::Read))
     }

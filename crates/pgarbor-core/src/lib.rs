@@ -24,6 +24,7 @@
 mod announce;
 mod speculative;
 pub mod alloc;
+pub mod checkpointer_config;
 pub mod commit;
 pub mod diag;
 pub mod durability;

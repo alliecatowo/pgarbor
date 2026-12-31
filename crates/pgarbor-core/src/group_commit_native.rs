@@ -417,8 +417,14 @@ impl GroupCommit {
             state.last_batch_size = batch.len();
             return;
         }
+        let tuning = engine.session_commit_tuning(batch[0].txn.session.id);
+        let explicit_delay = (tuning.delay_us > 0).then(|| Duration::from_micros(u64::from(tuning.delay_us)));
         let wait_for_siblings = |state: &mut QueueState, batch_len: usize, sessions: &[SessionId], now: Instant| {
             let target = state.sync_target(now);
+            if explicit_delay.is_some() {
+                let needed = tuning.siblings as usize;
+                return target > needed || minimum_active_backends(engine, sessions, needed);
+            }
             if target > 1 {
                 return batch_len < target;
             }
@@ -428,13 +434,13 @@ impl GroupCommit {
             state.last_batch_size = batch.len();
             return;
         }
-        let hard_deadline = start + COMMIT_DELAY_MAX;
-        let mut gap_deadline = start + COMMIT_GAP;
+        let hard_deadline = start + explicit_delay.unwrap_or(COMMIT_DELAY_MAX);
+        let mut gap_deadline = start + explicit_delay.unwrap_or(COMMIT_GAP);
         loop {
             let before = batch.len();
             let now = Instant::now();
             Self::drain_queue(&mut state, followers, batch, batch_sessions, now);
-            if batch.len() > before {
+            if batch.len() > before && explicit_delay.is_none() {
                 gap_deadline = now + COMMIT_GAP;
             }
             if batch.len() >= MAX_BATCH_SIZE

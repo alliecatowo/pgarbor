@@ -1,10 +1,10 @@
 //! Public [`SsiTracker`] API, [`finish_txn`], and SSI unit tests extracted from `ssi.rs`.
 use super::{
     own, IndexItem, IndexItems, Inner, KeyRange, Phase, PreparedReads, Scope,
-    SireadHolder, Status, Waiter,
+    SireadHolder, Status, Waiter, MAX_READ_RANGES,
 };
 #[cfg(test)]
-use super::{MAX_READ_RANGES, MESSAGE};
+use super::MESSAGE;
 use crate::txn::{Txn, TxnSnapshot};
 use crate::types::{IsolationLevel, SessionId};
 #[cfg(test)]
@@ -12,22 +12,64 @@ use pgarbor_common::{BranchId, PgError, SqlState};
 use pgarbor_common::{Oid, Result, TxnId, FIRST_NORMAL_OID};
 use std::collections::HashSet;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicI64, Ordering};
 #[cfg(test)]
 use std::sync::Arc;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 // CONTRACT
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SsiTracker {
     inner: Mutex<Inner>,
     /// Signalled when a transaction a DEFERRABLE one may be waiting for finishes.
     finished_cv: Condvar,
+    /// `max_pred_locks_per_relation` SIGHUP GUC (PG default `-2`).
+    max_pred_locks_per_relation: AtomicI64,
+    /// `max_pred_locks_per_page` SIGHUP GUC (PG default `2`).
+    max_pred_locks_per_page: AtomicI64,
+}
+
+impl Default for SsiTracker {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::default(),
+            finished_cv: Condvar::new(),
+            max_pred_locks_per_relation: AtomicI64::new(-2),
+            max_pred_locks_per_page: AtomicI64::new(2),
+        }
+    }
 }
 
 impl SsiTracker {
     pub fn new() -> SsiTracker {
         SsiTracker::default()
+    }
+
+    /// Update predicate-lock limits (`max_pred_locks_per_relation`, `max_pred_locks_per_page`).
+    pub fn set_pred_lock_limits(&self, per_rel: i64, per_page: i64) {
+        self.max_pred_locks_per_relation.store(per_rel, Ordering::Release);
+        self.max_pred_locks_per_page.store(per_page, Ordering::Release);
+    }
+
+    /// Current `(max_pred_locks_per_relation, max_pred_locks_per_page)` limits.
+    pub fn pred_lock_limits(&self) -> (i64, i64) {
+        (
+            self.max_pred_locks_per_relation.load(Ordering::Acquire),
+            self.max_pred_locks_per_page.load(Ordering::Acquire),
+        )
+    }
+
+    /// Effective per-relation read-range hull-collapse threshold.
+    /// Positive values clamp to `1..=MAX_READ_RANGES`; non-positive values (including default `-2`)
+    /// preserve `MAX_READ_RANGES`.
+    pub fn hull_collapse_limit(&self) -> usize {
+        let per_rel = self.max_pred_locks_per_relation.load(Ordering::Acquire);
+        if per_rel > 0 {
+            usize::try_from(per_rel).unwrap_or(MAX_READ_RANGES).clamp(1, MAX_READ_RANGES)
+        } else {
+            MAX_READ_RANGES
+        }
     }
 
     /// True: all hooks are implemented (module docs). The hooks are no-ops for non-SERIALIZABLE
@@ -121,7 +163,8 @@ impl SsiTracker {
             return Ok(());
         }
         let seen = txn.snapshot().map_or(0, |s| s.commit_seq.0);
-        self.lock().read(txn.id(), KeyRange { lo: own(lower), hi: own(upper) }, seen)
+        let limit = self.hull_collapse_limit();
+        self.lock().read_with_limit(txn.id(), KeyRange { lo: own(lower), hi: own(upper) }, seen, limit)
     }
 
     /// Record a write and create rw-conflict edges.
@@ -562,5 +605,38 @@ mod siread_holder_tests {
         inner.write(TxnId(3), &key).unwrap();
         assert!(inner.xacts[&TxnId(1)].outs.contains(&TxnId(3)));
         assert!(inner.xacts[&TxnId(3)].ins.contains(&TxnId(1)));
+    }
+
+    #[test]
+    fn max_pred_locks_per_relation_controls_hull_collapse() {
+        let tracker = SsiTracker::new();
+        assert_eq!(tracker.pred_lock_limits(), (-2, 2));
+        assert_eq!(tracker.hull_collapse_limit(), MAX_READ_RANGES);
+
+        // Positive setting lowers the hull-collapse threshold.
+        tracker.set_pred_lock_limits(3, 4);
+        assert_eq!(tracker.pred_lock_limits(), (3, 4));
+        assert_eq!(tracker.hull_collapse_limit(), 3);
+
+        let limit = tracker.hull_collapse_limit();
+        let mut inner = tracker.lock();
+        inner.register(TxnId(1), SC, 0, false, SessionId(1));
+        for n in 0..4u64 {
+            let k = row_key(16384, n * 10);
+            inner
+                .read_with_limit(TxnId(1), KeyRange { lo: Bound::Included(k.clone()), hi: Bound::Included(k) }, 0, limit)
+                .unwrap();
+        }
+        assert_eq!(inner.xacts[&TxnId(1)].reads.len(), 1);
+        assert!(inner.xacts[&TxnId(1)].reads[0].contains(&row_key(16384, 15)));
+        drop(inner);
+
+        // Non-positive values preserve MAX_READ_RANGES (default -2 or 0).
+        tracker.set_pred_lock_limits(0, 2);
+        assert_eq!(tracker.hull_collapse_limit(), MAX_READ_RANGES);
+        tracker.set_pred_lock_limits(-2, 2);
+        assert_eq!(tracker.hull_collapse_limit(), MAX_READ_RANGES);
+        tracker.set_pred_lock_limits(10_000, 2);
+        assert_eq!(tracker.hull_collapse_limit(), MAX_READ_RANGES);
     }
 }
