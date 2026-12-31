@@ -63,7 +63,7 @@ Use [monthly usage](../console/README.md#monthly-usage) to check prepared export
 
 Use the [organization ledger](../console/README.md#organization-ledger) for operator reconciliation across membership changes. It captures snapshot sizes, prepared exports and worker attempts including failed retries. Each attempt is keyed by project, job and attempt number. Check reconstructed history separately. Before a shadow invoice, account for interrupted builds, idle reservations, backup overhead, actual transfer and deletion. Reconcile with provider statements and freeze each closed month. Investigate any unexplained variance before enabling checkout.
 
-Use the [sandbox invoice check](../console/README.md#check-the-latest-sandbox-invoice) to compare one ordinary renewal before and after a test payment retry. Record outstanding discrepancies separately from the usage ledger. A matching latest invoice covers only that period. Keep the full-cycle and reversal checks as launch gates.
+Use the [sandbox invoice check](../console/README.md#check-the-latest-sandbox-invoice) to compare one ordinary renewal before and after a test payment retry. Record outstanding discrepancies separately from the usage ledger. A matching latest invoice covers only that period. Run the [sandbox renewal cycle check](../console/README.md#check-a-sandbox-renewal-cycle) to compare the initial invoice and every renewal on the same plan. A successful retry must leave no earlier period unsettled. Keep reversals, provider settlement and the full design-partner invoice cycle as launch gates.
 
 ### Monthly margin review
 

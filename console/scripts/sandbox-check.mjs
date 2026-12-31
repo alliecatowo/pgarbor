@@ -180,9 +180,13 @@ export async function exerciseBilling(request, origin, other, config, admin) {
     writeFileSync(
       cli,
       `#!/bin/sh
+[ -z "$PGARBOR_TENANTS$STRIPE_API_KEY" ] || exit 3
+if [ "$*" = "invoices list --customer cus_pgarborTest --subscription sub_pgarborTest --limit 100 --color off --stripe-version 2026-12-16.endive" ]; then
+  cat "$HOME/history"
+  exit $?
+fi
 [ "$*" = "subscriptions retrieve sub_pgarborTest --color off" ] ||
 [ "$*" = "subscriptions retrieve sub_pgarborTest --color off --expand latest_invoice --stripe-version 2026-12-16.endive" ] || exit 2
-[ -z "$PGARBOR_TENANTS$STRIPE_API_KEY" ] || exit 3
 cat "$HOME/reply"
 `,
       { mode: 0o700 },
@@ -193,7 +197,11 @@ cat "$HOME/reply"
         process.execPath,
         [
           "scripts/sandbox-reconcile.mjs",
-          ...(invoices ? ["reconcile-invoices"] : []),
+          ...(invoices === "cycles"
+            ? ["reconcile-cycles"]
+            : invoices
+              ? ["reconcile-invoices"]
+              : []),
         ],
         {
           env: {
@@ -286,6 +294,60 @@ cat "$HOME/reply"
         code,
         true,
       );
+    const boundaries = [2024, 2025, 2026].map(
+      (year) => Date.UTC(year, 0, 1) / 1000,
+    );
+    const cycles = [1, 0].map((i) => ({
+      ...invoice,
+      id: "in_example" + i,
+      billing_reason: i ? "subscription_cycle" : "subscription_create",
+      lines: {
+        has_more: false,
+        data: [
+          { ...line, period: { start: boundaries[i], end: boundaries[i + 1] } },
+        ],
+      },
+    }));
+    const checkCycle = (data, code) => {
+      writeFileSync(
+        join(dir, "history"),
+        JSON.stringify({ object: "list", has_more: false, data }),
+      );
+      return run(
+        JSON.stringify({
+          ...canceled,
+          items: {
+            has_more: false,
+            data: [
+              {
+                ...item,
+                current_period_start: boundaries[1],
+                current_period_end: boundaries[2],
+              },
+            ],
+          },
+          latest_invoice: cycles[0],
+        }),
+        code,
+        "cycles",
+      );
+    };
+    assert.equal(checkCycle(cycles, 0).totalCents, 58000);
+    assert.equal(
+      checkCycle(
+        [
+          cycles[0],
+          {
+            ...cycles[1],
+            status: "uncollectible",
+            amount_paid: 0,
+            amount_remaining: 29000,
+          },
+        ],
+        1,
+      ).result,
+      "invoice_unsettled",
+    );
     const paid = check(invoice, 0);
     assert.equal(paid.result, "match");
     assert.deepEqual(paid.invoice, {

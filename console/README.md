@@ -386,6 +386,19 @@ Use a full-price Builder or Team subscription with a single recurring item. Afte
 
 Exit zero requires every subscription to match and its latest invoice to show the full catalog amount paid for the current item period. A canceled subscription can still have a paid invoice. Keep entitlement decisions separate. Check refunds, disputes, out-of-band payments, earlier invoices and provider settlement independently before closing a month.
 
+### Check a sandbox renewal cycle
+
+Run `mise run platform reconcile-cycles` for managed tenants or `mise run stack reconcile-cycles` for the private stack. Use the same signed-event setup and sandbox CLI profile as for the latest invoice. Each lookup filters [Stripe invoices](https://docs.stripe.com/api/invoices/list) by both the configured customer and subscription. Keep reports private. These commands make no writes to Stripe and never grant access.
+
+1. Start with a dedicated, full-price test subscription and a matching signed event. Before the first renewal, expect `missing_renewal`.
+2. After a simulated payment failure, check for `invoice_unsettled`. A changed subscription status can also require a fresh signed event before invoice checks resume.
+3. Repeat after payment succeeds. Check the attempt counts in `periods` from oldest to newest. Verify the period boundaries in UTC and compare `totalCents` to the expected sum across the initial purchase and all observed renewals. The total is cumulative, even for annual plans.
+4. Keep the failed and successful reports alongside independent provider records. A zero exit requires all configured subscriptions to pass.
+
+The check supports an initial purchase and up to 99 renewals at a single price, product and cadence. Each period starts at the original UTC day and time, clipped to the last day of shorter months. A gap, overlap, unexpected billing reason or duplicate invoice needs manual review. A numbered `period` starts at one for the initial purchase. `incomplete_history` includes pagination. `history_changed` means the list and expanded latest invoice disagree. Refresh the signed events and rerun. Review plan changes, trials, custom anchors and prorations separately.
+
+A match establishes consistency of the observed invoice fields only. Verify refunds, disputes, out-of-band payments and settlement independently. Do not use the lifetime total as recognized monthly revenue.
+
 ### Monthly usage
 
 An organization owner can open **Teams → Monthly usage** for this month or last month. Project activity covers **only enabled teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.

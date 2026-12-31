@@ -113,6 +113,7 @@ async function main() {
       "record-restore",
       "reconcile-sandbox",
       "reconcile-invoices",
+      "reconcile-cycles",
     ].includes(mode)
   )
     throw Error();
@@ -152,6 +153,7 @@ async function main() {
       "export-only",
       "reconcile-sandbox",
       "reconcile-invoices",
+      "reconcile-cycles",
     ].includes(mode) &&
     existsSync(sandboxPath)
   ) {
@@ -180,6 +182,7 @@ async function main() {
       "backup",
       "reconcile-sandbox",
       "reconcile-invoices",
+      "reconcile-cycles",
     ].includes(mode)
   ) {
     stage = "locate running stack on configured database port";
@@ -188,12 +191,19 @@ async function main() {
     if (pid[3] !== dbPort || pid[7]?.trim() !== "ready") throw Error();
     process.kill(Number(pid[0]), 0);
   }
-  if (mode === "reconcile-sandbox" || mode === "reconcile-invoices") {
+  if (
+    mode === "reconcile-sandbox" ||
+    mode === "reconcile-invoices" ||
+    mode === "reconcile-cycles"
+  ) {
     stage =
       "reconcile test subscriptions (check stripe-sandbox.json and migration 018)";
     if (process.argv.length !== 3) throw Error();
     const { report } = await import("./sandbox-reconcile.mjs");
-    await report(hosts, mode === "reconcile-invoices");
+    await report(
+      hosts,
+      mode === "reconcile-cycles" ? "cycles" : mode === "reconcile-invoices",
+    );
     return;
   }
   if (

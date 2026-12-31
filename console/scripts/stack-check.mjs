@@ -205,7 +205,11 @@ try {
     mode: 0o600,
   });
   try {
-    for (const command of ["reconcile-sandbox", "reconcile-invoices"]) {
+    for (const command of [
+      "reconcile-sandbox",
+      "reconcile-invoices",
+      "reconcile-cycles",
+    ]) {
       const check = spawnSync(process.execPath, [script, command], {
         env: { ...env, HOME: dir },
         encoding: "utf8",
