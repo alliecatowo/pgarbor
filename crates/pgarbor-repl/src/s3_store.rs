@@ -1,14 +1,15 @@
 //! Pure-Rust S3-compatible [`ObjectStore`] with zero-dependency AWS SigV4 signing (`#190`).
 //!
-//! Speaks HTTP/1.1 path-style S3 (`PUT`, `GET`, `HEAD`, `ListObjectsV2`) for MinIO, R2,
-//! LocalStack, and HTTP proxies. Reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+//! Speaks HTTP/1.1 and HTTPS/1.1 (via `pgarbor_wire::tls_client::connect_tls_tcp` with mandatory
+//! CA + hostname verification) path-style S3 (`PUT`, `GET`, `HEAD`, `ListObjectsV2`) for AWS S3,
+//! MinIO, R2, LocalStack, and proxies. Reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
 //! `AWS_SESSION_TOKEN`, `AWS_REGION`, `AWS_DEFAULT_REGION`, and `AWS_ENDPOINT_URL`.
-//! `https://` fails closed with SQLSTATE `0A000` (`REPL-S3-TLS`) because no TLS client is linked.
 use std::collections::BTreeMap;
 use std::fmt;
 #[cfg(test)]
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::ToSocketAddrs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -74,6 +75,8 @@ pub struct S3Config {
     pub access_key_id: Option<String>,
     pub secret_access_key: Option<String>,
     pub session_token: Option<String>,
+    /// Optional PEM CA certificate bundle for `https://` endpoints.
+    pub sslrootcert: Option<PathBuf>,
     pub timeout: Duration,
     pub max_retries: usize,
     pub max_response_bytes: usize,
@@ -87,6 +90,7 @@ impl fmt::Debug for S3Config {
             .field("access_key_id", &self.access_key_id)
             .field("secret_access_key", &self.secret_access_key.as_ref().map(|_| "[REDACTED]"))
             .field("session_token", &self.session_token.as_ref().map(|_| "[REDACTED]"))
+            .field("sslrootcert", &self.sslrootcert)
             .field("timeout", &self.timeout).field("max_retries", &self.max_retries)
             .field("max_response_bytes", &self.max_response_bytes).finish()
     }
@@ -107,6 +111,7 @@ impl S3Config {
             access_key_id: non_empty_env("AWS_ACCESS_KEY_ID"),
             secret_access_key: non_empty_env("AWS_SECRET_ACCESS_KEY"),
             session_token: non_empty_env("AWS_SESSION_TOKEN"),
+            sslrootcert: None,
             timeout: DEFAULT_TIMEOUT, max_retries: DEFAULT_MAX_RETRIES, max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
         })
     }
@@ -115,7 +120,7 @@ impl S3Config {
 fn non_empty_env(name: &str) -> Option<String> { std::env::var(name).ok().filter(|v| !v.is_empty()) }
 
 #[derive(Clone, Debug)]
-pub(crate) struct ParsedEndpoint { pub(crate) host: String, pub(crate) port: u16, pub(crate) host_header: String, pub(crate) base_path: String }
+pub(crate) struct ParsedEndpoint { pub(crate) host: String, pub(crate) port: u16, pub(crate) host_header: String, pub(crate) base_path: String, pub(crate) is_tls: bool }
 pub(crate) struct HttpResponse { pub(crate) status: u16, pub(crate) headers: Vec<(String, String)>, pub(crate) body: Vec<u8> }
 
 impl HttpResponse {
@@ -229,7 +234,8 @@ impl S3ObjectStore {
                 });
                 hdrs.push(("authorization".into(), auth));
             }
-            match send_http_once_deadline(&self.ep, method, &target, &hdrs, body, deadline, self.cfg.max_response_bytes) {
+            let req = HttpRequest { method, target: &target, headers: &hdrs, body };
+            match send_http_once_deadline_for(&self.ep, "S3", self.cfg.sslrootcert.as_deref(), &req, deadline, self.cfg.max_response_bytes) {
                 Ok(resp) if (500..=599).contains(&resp.status) && attempt < self.cfg.max_retries => {
                     let err = PgError::new(SqlState::IO_ERROR, format!("S3 HTTP {} on {method} {target}", resp.status));
                     if !sleep_backoff(deadline, attempt) { return Err(err); }
@@ -445,21 +451,19 @@ fn unescape_xml(s: &str) -> Result<String> {
 }
 
 fn parse_endpoint(raw: &str) -> Result<ParsedEndpoint> {
-    parse_http_endpoint(raw, "S3", "REPL-S3-TLS")
+    parse_http_endpoint(raw, "S3")
 }
 
-pub(crate) fn parse_http_endpoint(raw: &str, service: &str, tls_feature_id: &str) -> Result<ParsedEndpoint> {
+/// Parse an `http://` (default port 80) or `https://` (default port 443) endpoint URL.
+pub(crate) fn parse_http_endpoint(raw: &str, service: &str) -> Result<ParsedEndpoint> {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
-        return Err(PgError::unimplemented(
-            tls_feature_id,
-            format!("{service} HTTPS endpoints require a TLS client stream, which is not available in this build; use an http:// endpoint or a local TLS proxy"),
-        ));
-    }
-    if !trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("expected http:// {service} endpoint, got {raw:?}")));
-    }
-    let rest = &trimmed[7..];
+    let (is_tls, default_port, rest) = if trimmed.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        (true, 443u16, &trimmed[8..])
+    } else if trimmed.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        (false, 80u16, &trimmed[7..])
+    } else {
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("expected http:// or https:// {service} endpoint, got {raw:?}")));
+    };
     let (authority, base_path) = rest.find('/').map_or((rest, String::new()), |i| (&rest[..i], rest[i..].to_string()));
     if authority.is_empty() || authority.contains(['@', '?', '#']) {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid authority in {raw:?}")));
@@ -470,19 +474,19 @@ pub(crate) fn parse_http_endpoint(raw: &str, service: &str, tls_feature_id: &str
     reject_ctrl_or_space(&base_path, &format!("{service} endpoint path"))?;
     let (host, port, explicit_port) = if let Some(inner) = authority.strip_prefix('[') {
         let (h, after) = inner.split_once(']').ok_or_else(|| PgError::new(SqlState::INVALID_PARAMETER_VALUE, "unclosed IPv6"))?;
-        if let Some(p_s) = after.strip_prefix(':') { (h.to_string(), parse_port(p_s, raw)?, true) } else if after.is_empty() { (h.to_string(), 80, false) } else {
+        if let Some(p_s) = after.strip_prefix(':') { (h.to_string(), parse_port(p_s, raw)?, true) } else if after.is_empty() { (h.to_string(), default_port, false) } else {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid IPv6 authority in {raw:?}")));
         }
     } else if let Some((h, p_s)) = authority.rsplit_once(':') {
         (h.to_string(), parse_port(p_s, raw)?, true)
-    } else { (authority.to_string(), 80, false) };
+    } else { (authority.to_string(), default_port, false) };
     if host.is_empty() { return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("missing host in {raw:?}"))); }
     reject_ctrl(&host, "host")?;
     let host_header = match (host.contains(':'), explicit_port) {
         (true, true) => format!("[{host}]:{port}"), (true, false) => format!("[{host}]"),
         (false, true) => format!("{host}:{port}"), (false, false) => host.clone(),
     };
-    Ok(ParsedEndpoint { host, port, host_header, base_path })
+    Ok(ParsedEndpoint { host, port, host_header, base_path, is_tls })
 }
 
 pub(crate) fn parse_port(s: &str, raw: &str) -> Result<u16> {
@@ -535,7 +539,7 @@ pub(crate) fn resolve_with_deadline(host: &str, port: u16, deadline: Instant) ->
 #[path = "s3_http.rs"]
 mod http;
 
-pub(crate) use http::{send_http_once_deadline, send_http_once_deadline_for, HttpRequest};
+pub(crate) use http::{send_http_once_deadline_for, HttpRequest};
 #[cfg(test)]
 use http::{read_chunked, read_http_response_from};
 

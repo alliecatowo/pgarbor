@@ -17,7 +17,7 @@ use pgarbor_repl::object_store::{
     read_manifest, restore_to, sync_snapshot, verify_store, LocalObjectStore, ObjStoreManifest,
     ObjStoreSyncReport, ObjectStore, SegmentKind,
 };
-use pgarbor_repl::s3_store::{is_s3_uri, S3ObjectStore};
+use pgarbor_repl::s3_store::{is_s3_uri, S3Config, S3ObjectStore};
 use pgarbor_storage::container::recovery::read_slots;
 use pgarbor_storage::format::consts::FEATURE_ENCRYPTED_PAGES;
 use pgarbor_storage::io::{OpenMode, Vfs};
@@ -222,8 +222,12 @@ impl ObjectStore for StoreBackend {
 
 fn open_store(target: &str, s3: &S3TargetFlags) -> CliResult<StoreBackend> {
     if is_s3_uri(target) {
-        let store = S3ObjectStore::from_uri_and_env(target, s3.endpoint.as_deref(), s3.region.as_deref())
+        let mut cfg = S3Config::from_uri_and_env(target, s3.endpoint.as_deref(), s3.region.as_deref())
             .map_err(CliError::from)?;
+        cfg.sslrootcert = std::env::var_os("PGARBOR_S3_CA_CERT")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let store = S3ObjectStore::new(cfg).map_err(CliError::from)?;
         return Ok(StoreBackend::S3(Box::new(store)));
     }
     if s3.endpoint.is_some() || s3.region.is_some() {

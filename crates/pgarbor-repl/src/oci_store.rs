@@ -19,15 +19,18 @@ use pgarbor_common::{PgError, Result};
 
 use crate::object_store::ObjectStore;
 use crate::object_store_codec::{hex32, sha256_bytes, MAX_MANIFEST_BYTES};
-use crate::s3_store::{compute_deadline, reject_ctrl_or_space, sleep_backoff, HttpRequest, HttpResponse};
+use crate::s3_store::{
+    compute_deadline, reject_ctrl_or_space, send_http_once_deadline_for, sleep_backoff,
+    HttpRequest, HttpResponse, ParsedEndpoint,
+};
 
 #[path = "oci_store_helpers.rs"]
 mod oci_store_helpers;
 use self::oci_store_helpers::{
     bad_param, build_auth_header, encode_oci_manifest, has_encoded_traversal_or_sep,
     has_malformed_percent, io_status, parse_key_target, parse_manifest_layer_descriptor,
-    parse_oci_endpoint, resolve_upload_location, send_oci_http_once, validate_repository,
-    validate_tag, verify_response_digest, KeyTarget, OciEndpoint, EMPTY_CONFIG_BYTES,
+    parse_oci_endpoint, resolve_upload_location, validate_repository, validate_tag,
+    verify_response_digest, KeyTarget, EMPTY_CONFIG_BYTES,
 };
 #[cfg(test)]
 use self::oci_store_helpers::OCI_TITLE_ANNOTATION;
@@ -110,7 +113,7 @@ impl OciConfig {
 #[derive(Debug)]
 pub struct OciObjectStore {
     cfg: OciConfig,
-    ep: OciEndpoint,
+    ep: ParsedEndpoint,
     auth_header: Option<String>,
 }
 
@@ -118,16 +121,16 @@ impl OciObjectStore {
     /// Validate configuration and construct a new OCI registry-backed [`ObjectStore`].
     pub fn new(cfg: OciConfig) -> Result<Self> {
         let ep = parse_oci_endpoint(&cfg.endpoint)?;
-        reject_ctrl_or_space(&ep.inner.host, "OCI host")?;
-        if !ep.inner.base_path.is_empty()
-            && (ep.inner.base_path.contains('\\')
-                || ep.inner.base_path.contains(';')
-                || ep.inner.base_path.contains("//")
-                || has_malformed_percent(&ep.inner.base_path)
-                || has_encoded_traversal_or_sep(&ep.inner.base_path)
-                || ep.inner.base_path.split('/').skip(1).any(|seg| seg.is_empty() || seg == "." || seg == ".."))
+        reject_ctrl_or_space(&ep.host, "OCI host")?;
+        if !ep.base_path.is_empty()
+            && (ep.base_path.contains('\\')
+                || ep.base_path.contains(';')
+                || ep.base_path.contains("//")
+                || has_malformed_percent(&ep.base_path)
+                || has_encoded_traversal_or_sep(&ep.base_path)
+                || ep.base_path.split('/').skip(1).any(|seg| seg.is_empty() || seg == "." || seg == ".."))
         {
-            return Err(bad_param(format!("invalid OCI endpoint path {:?}", ep.inner.base_path)));
+            return Err(bad_param(format!("invalid OCI endpoint path {:?}", ep.base_path)));
         }
         validate_repository(&cfg.repository)?;
         validate_tag(&cfg.tag)?;
@@ -141,13 +144,13 @@ impl OciObjectStore {
     pub fn repository(&self) -> &str { &self.cfg.repository }
     pub fn tag(&self) -> &str { &self.cfg.tag }
 
-    fn v2_repo_path(&self) -> String { format!("{}/v2/{}", self.ep.inner.base_path.trim_end_matches('/'), self.cfg.repository) }
+    fn v2_repo_path(&self) -> String { format!("{}/v2/{}", self.ep.base_path.trim_end_matches('/'), self.cfg.repository) }
     fn blob_path(&self, hex: &str) -> String { format!("{}/blobs/sha256:{hex}", self.v2_repo_path()) }
     fn uploads_path(&self) -> String { format!("{}/blobs/uploads/", self.v2_repo_path()) }
     fn manifest_path(&self) -> String { format!("{}/manifests/{}", self.v2_repo_path(), self.cfg.tag) }
 
     fn base_headers(&self, content_type: Option<&str>, accept: Option<&str>) -> Vec<(String, String)> {
-        let mut hdrs = vec![("host".into(), self.ep.inner.host_header.clone())];
+        let mut hdrs = vec![("host".into(), self.ep.host_header.clone())];
         if let Some(auth) = self.auth_header.as_deref() { hdrs.push(("authorization".into(), auth.to_string())); }
         if let Some(ct) = content_type { hdrs.push(("content-type".into(), ct.to_string())); }
         if let Some(ac) = accept { hdrs.push(("accept".into(), ac.to_string())); }
@@ -162,7 +165,7 @@ impl OciObjectStore {
         let mut last_err = None;
         for attempt in 0..=self.cfg.max_retries {
             let req = HttpRequest { method, target, headers: &hdrs, body };
-            match send_oci_http_once(&self.ep, self.cfg.sslrootcert.as_deref(), &req, deadline, self.cfg.max_response_bytes) {
+            match send_http_once_deadline_for(&self.ep, "OCI", self.cfg.sslrootcert.as_deref(), &req, deadline, self.cfg.max_response_bytes) {
                 Ok(resp) if (500..=599).contains(&resp.status) && attempt < self.cfg.max_retries => {
                     let err = io_status(format!("OCI HTTP {} on {method} {target}", resp.status));
                     if !sleep_backoff(deadline, attempt) { return Err(err); }
@@ -203,7 +206,7 @@ impl OciObjectStore {
         for attempt in 0..=self.cfg.max_retries {
             let can_retry = attempt < self.cfg.max_retries;
             let post_req = HttpRequest { method: "POST", target: &uploads, headers: &post_hdrs, body: &[] };
-            let post_resp = match send_oci_http_once(&self.ep, self.cfg.sslrootcert.as_deref(), &post_req, deadline, self.cfg.max_response_bytes) {
+            let post_resp = match send_http_once_deadline_for(&self.ep, "OCI", self.cfg.sslrootcert.as_deref(), &post_req, deadline, self.cfg.max_response_bytes) {
                 Ok(r) if (500..=599).contains(&r.status) && can_retry => {
                     let err = io_status(format!("OCI POST upload HTTP {}", r.status));
                     if !sleep_backoff(deadline, attempt) { return Err(err); }
@@ -225,7 +228,7 @@ impl OciObjectStore {
                 .ok_or_else(|| io_status("OCI POST upload 202 response missing Location header"))?;
             let put_target = resolve_upload_location(loc, &self.ep, &uploads, hex)?;
             let put_req = HttpRequest { method: "PUT", target: &put_target, headers: &put_hdrs, body: data };
-            match send_oci_http_once(&self.ep, self.cfg.sslrootcert.as_deref(), &put_req, deadline, self.cfg.max_response_bytes) {
+            match send_http_once_deadline_for(&self.ep, "OCI", self.cfg.sslrootcert.as_deref(), &put_req, deadline, self.cfg.max_response_bytes) {
                 Ok(r) if matches!(r.status, 200 | 201) => {
                     return verify_response_digest(&r.headers, hex, "PUT blob", true);
                 }

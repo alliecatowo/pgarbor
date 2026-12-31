@@ -25,7 +25,7 @@ fn aws_sigv4_official_test_vectors() {
 }
 
 #[test]
-fn uri_validation_tls_fail_closed_and_debug_redaction() {
+fn uri_validation_https_endpoint_and_debug_redaction() {
     assert_eq!(parse_s3_uri("s3://my-bucket/a/b/").expect("ok"), S3Uri { bucket: "my-bucket".into(), prefix: "a/b".into() });
     assert!(parse_s3_uri("https://bad").is_err() && parse_s3_uri("s3://bucket/../escape").is_err());
     let mut cfg = S3Config::from_uri_and_env("s3://b/p", Some("https://s3.example.com"), Some("us-west-2")).expect("cfg");
@@ -34,13 +34,17 @@ fn uri_validation_tls_fail_closed_and_debug_redaction() {
     cfg.session_token = Some("TOK123".into());
     let dbg = format!("{cfg:?}");
     assert!(!dbg.contains("SUPERSECRET") && !dbg.contains("TOK123") && dbg.contains("[REDACTED]"));
-    let err = S3ObjectStore::new(cfg).unwrap_err();
-    assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
-    assert!(err.detail.as_deref().unwrap_or("").contains("REPL-S3-TLS"));
-    let upper = S3Config::from_uri_and_env("s3://b/p", Some("HTTPS://s3.example.com"), Some("us-west-2")).expect("cfg");
-    let err = S3ObjectStore::new(upper).unwrap_err();
-    assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
-    assert!(err.detail.as_deref().unwrap_or("").contains("REPL-S3-TLS"));
+    let https_store = S3ObjectStore::new(cfg).expect("https accepted");
+    assert!(https_store.ep.is_tls);
+    assert_eq!(https_store.ep.port, 443);
+    assert_eq!(https_store.ep.host_header, "s3.example.com");
+    let upper = S3Config::from_uri_and_env("s3://b/p", Some("HTTPS://[::1]:8443/prefix"), Some("us-west-2")).expect("cfg");
+    let upper_store = S3ObjectStore::new(upper).expect("HTTPS accepted");
+    assert!(upper_store.ep.is_tls);
+    assert_eq!(upper_store.ep.port, 8443);
+    assert_eq!(upper_store.ep.host_header, "[::1]:8443");
+    assert_eq!(upper_store.ep.base_path, "/prefix");
+    assert_eq!(parse_endpoint("ftp://s3.example.com").unwrap_err().sqlstate, SqlState::INVALID_PARAMETER_VALUE);
     assert!(parse_endpoint("http://user:pw@127.0.0.1:9000").is_err());
     assert!(parse_endpoint("http://127.0.0.1:9000?x=1").is_err());
     assert!(parse_endpoint("http://127.0.0.1:9000#frag").is_err());
@@ -162,7 +166,7 @@ fn end_to_end_sync_verify_list_restore_over_mock_s3() {
     let store = S3ObjectStore::new(S3Config {
         bucket: "pgarbor-test".into(), prefix: "db1".into(), endpoint, region: "us-east-1".into(),
         access_key_id: Some("AKIDTEST".into()), secret_access_key: Some("SECRETTEST".into()),
-        session_token: Some("SESSIONTOK".into()), timeout: Duration::from_secs(5),
+        session_token: Some("SESSIONTOK".into()), sslrootcert: None, timeout: Duration::from_secs(5),
         max_retries: 2, max_response_bytes: 16 * 1024 * 1024,
     }).expect("store");
     let dir = tempfile::tempdir().expect("tempdir");
@@ -295,4 +299,190 @@ fn chunked_strict_rfc9112_size_and_trailers() {
         read_chunked(&mut std::io::Cursor::new(b"5 \t;ext=val\r\nhello\r\n0;x=1\r\nX-Digest: abc\r\n\r\n".as_slice()), 64).unwrap(),
         b"hello"
     );
+}
+
+struct ChildGuard(std::process::Child);
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn run_openssl(args: &[&str]) {
+    let out = std::process::Command::new("openssl").args(args).output().expect("run openssl");
+    assert!(out.status.success(), "openssl {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+fn generate_s3_test_pki(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+    let ca_key = dir.join("ca.key");
+    let ca_cert = dir.join("ca.pem");
+    let wrong_ca_key = dir.join("wrong-ca.key");
+    let wrong_ca_cert = dir.join("wrong-ca.pem");
+    let leaf_key = dir.join("leaf.key");
+    let leaf_csr = dir.join("leaf.csr");
+    let leaf_cert = dir.join("leaf.crt");
+    let leaf_ext = dir.join("leaf.ext");
+    let bad_host_key = dir.join("bad-host.key");
+    let bad_host_csr = dir.join("bad-host.csr");
+    let bad_host_cert = dir.join("bad-host.crt");
+    let bad_host_ext = dir.join("bad-host.ext");
+
+    fn p(x: &std::path::Path) -> &str { x.to_str().expect("utf8 path") }
+    run_openssl(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", p(&ca_key)]);
+    run_openssl(&[
+        "req", "-x509", "-new", "-key", p(&ca_key), "-sha256", "-days", "2",
+        "-subj", "/CN=pgarbor-s3-test-ca",
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "-out", p(&ca_cert),
+    ]);
+    run_openssl(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", p(&wrong_ca_key)]);
+    run_openssl(&[
+        "req", "-x509", "-new", "-key", p(&wrong_ca_key), "-sha256", "-days", "2",
+        "-subj", "/CN=pgarbor-s3-wrong-ca",
+        "-addext", "basicConstraints=critical,CA:TRUE",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+        "-out", p(&wrong_ca_cert),
+    ]);
+    for (key, csr, cert, ext, san) in [
+        (&leaf_key, &leaf_csr, &leaf_cert, &leaf_ext, "subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"),
+        (&bad_host_key, &bad_host_csr, &bad_host_cert, &bad_host_ext, "subjectAltName=DNS:wrong.example.invalid\nbasicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"),
+    ] {
+        std::fs::write(ext, san).expect("write ext");
+        run_openssl(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", p(key)]);
+        run_openssl(&["req", "-new", "-key", p(key), "-subj", "/CN=s3-test", "-out", p(csr)]);
+        run_openssl(&[
+            "x509", "-req", "-in", p(csr), "-CA", p(&ca_cert), "-CAkey", p(&ca_key),
+            "-CAcreateserial", "-days", "2", "-sha256", "-extfile", p(ext), "-out", p(cert),
+        ]);
+    }
+    (ca_cert, wrong_ca_cert, leaf_cert, leaf_key, bad_host_cert, bad_host_key)
+}
+
+fn spawn_https_mock_s3(cert: &std::path::Path, key: &std::path::Path, count_file: &std::path::Path) -> (String, ChildGuard) {
+    let script = r#"
+import socket, ssl, sys, threading
+cert, key, count_file = sys.argv[1], sys.argv[2], sys.argv[3]
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", 0))
+srv.listen(16)
+port = srv.getsockname()[1]
+print(port, flush=True)
+objs = {}
+lock = threading.Lock()
+conns = 0
+
+def handle(raw):
+    global conns
+    with lock:
+        conns += 1
+        with open(count_file, "w") as f:
+            f.write(str(conns))
+    try:
+        conn = ctx.wrap_socket(raw, server_side=True)
+    except Exception:
+        raw.close()
+        return
+    try:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            data += chunk
+        hdr, body = data.split(b"\r\n\r\n", 1)
+        lines = hdr.decode("latin1").split("\r\n")
+        method, target, _ = lines[0].split(" ", 2)
+        cl = 0
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                if k.strip().lower() == "content-length":
+                    cl = int(v.strip())
+        while len(body) < cl:
+            chunk = conn.recv(4096)
+            if not chunk:
+                break
+            body += chunk
+        body = body[:cl]
+        path = target.split("?", 1)[0]
+        if method == "PUT":
+            with lock:
+                objs[path] = body
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        elif method in ("GET", "HEAD"):
+            with lock:
+                val = objs.get(path)
+            if val is None:
+                conn.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            else:
+                conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(val)}\r\nConnection: close\r\n\r\n".encode())
+                if method == "GET":
+                    conn.sendall(val)
+    finally:
+        conn.close()
+
+while True:
+    raw, _ = srv.accept()
+    threading.Thread(target=handle, args=(raw,), daemon=True).start()
+"#;
+    let mut child = std::process::Command::new("python3")
+        .args(["-c", script, cert.to_str().expect("u"), key.to_str().expect("u"), count_file.to_str().expect("u")])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn python3 https mock");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut port_line = String::new();
+    stdout.read_line(&mut port_line).expect("read port");
+    let port: u16 = port_line.trim().parse().expect("parse port");
+    (format!("https://127.0.0.1:{port}"), ChildGuard(child))
+}
+
+#[test]
+fn s3_https_loopback_tls_verification_and_non_retryable_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (ca, wrong_ca, leaf_cert, leaf_key, bad_host_cert, bad_host_key) = generate_s3_test_pki(dir.path());
+    let ok_counts = dir.path().join("ok.counts");
+    let (ok_ep, _ok_srv) = spawn_https_mock_s3(&leaf_cert, &leaf_key, &ok_counts);
+
+    let make_store = |ep: &str, root_cert: PathBuf| -> S3ObjectStore {
+        S3ObjectStore::new(S3Config {
+            bucket: "tls-test".into(), prefix: "p".into(), endpoint: ep.into(), region: "us-east-1".into(),
+            access_key_id: Some("AKID".into()), secret_access_key: Some("SECRET".into()),
+            session_token: None, sslrootcert: Some(root_cert),
+            timeout: Duration::from_secs(5), max_retries: 2, max_response_bytes: 16 * 1024 * 1024,
+        }).expect("store")
+    };
+
+    // 1. Valid CA + matching IP SAN succeeds end-to-end over real HTTPS.
+    let valid = make_store(&ok_ep, ca.clone());
+    valid.put("k1", b"hello-tls").expect("https put");
+    assert!(valid.exists("k1").expect("https head"));
+    assert_eq!(valid.get("k1").expect("https get"), Some(b"hello-tls".to_vec()));
+    assert_eq!(valid.get("missing").expect("https 404"), None);
+
+    // 2. Wrong CA fails closed and is NOT retried (exactly 1 new TLS attempt).
+    let before: usize = std::fs::read_to_string(&ok_counts).unwrap_or_else(|_| "0".into()).trim().parse().unwrap_or(0);
+    let wrong_ca_store = make_store(&ok_ep, wrong_ca);
+    assert!(wrong_ca_store.exists("k1").is_err());
+    let after: usize = std::fs::read_to_string(&ok_counts).unwrap_or_else(|_| "0".into()).trim().parse().unwrap_or(0);
+    assert_eq!(after - before, 1, "wrong CA must not be retried");
+
+    // 3. Wrong hostname (valid CA, SAN=wrong.example.invalid) fails closed and is NOT retried.
+    let bad_host_counts = dir.path().join("bad-host.counts");
+    let (bad_host_ep, _bad_host_srv) = spawn_https_mock_s3(&bad_host_cert, &bad_host_key, &bad_host_counts);
+    let bad_host_store = make_store(&bad_host_ep, ca);
+    assert!(bad_host_store.exists("k1").is_err());
+    let host_attempts: usize = std::fs::read_to_string(&bad_host_counts).unwrap_or_else(|_| "0".into()).trim().parse().unwrap_or(0);
+    assert_eq!(host_attempts, 1, "hostname mismatch must not be retried");
+
+    // 4. Missing CA file fails closed non-retryably with INVALID_PARAMETER_VALUE.
+    let missing_ca_store = make_store(&ok_ep, PathBuf::from("/nonexistent/pgarbor-s3-missing-ca.pem"));
+    let err = missing_ca_store.exists("k1").unwrap_err();
+    assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
 }

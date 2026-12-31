@@ -328,9 +328,11 @@ fn replicate_s3_uri_wiring_and_https_fail_closed() {
     assert_eq!(e, Exit::OK, "err={err} out={out}");
     let (e, _, err) = run_cli(&["pgarbor", "--json", "replicate", "restore", "--target", target, "--endpoint", &ep, "--to", out_s]);
     assert_eq!(e, Exit::OK, "err={err}");
-    let (e, _, err) = run_cli(&["pgarbor", "--json", "replicate", "status", "--target", target, "--endpoint", "https://s3.example.com"]);
-    assert_eq!(e, Exit::UNSUPPORTED, "err={err}");
-    assert!(err.contains("REPL-S3-TLS"), "err={err}");
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0").expect("bind").local_addr().expect("addr").port();
+    let closed_https = format!("https://127.0.0.1:{closed_port}");
+    let (e, _, err) = run_cli(&["pgarbor", "--json", "replicate", "status", "--target", target, "--endpoint", &closed_https]);
+    assert_ne!(e, Exit::UNSUPPORTED, "err={err}");
+    assert!(!err.contains("0A000"), "err={err}");
     let (e, _, err) = run_cli(&["pgarbor", "replicate", "status", "--target", out_s, "--endpoint", &ep]);
     assert_eq!(e, Exit::USAGE, "err={err}");
 }
