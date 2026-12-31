@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+#MISE description="Extract an encrypted saved query library to a new private folder"
+set -euo pipefail
+exec node console/scripts/recover-queries.mjs "$@"

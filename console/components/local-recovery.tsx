@@ -1,15 +1,25 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
 import { useState } from "react";
+import LocalLibrary from "./local-library";
+import type { Entry } from "@/lib/query-archive";
 import CloudBackup from "./cloud-backup";
 export default function Recovery() {
+  const [session, reset] = useState(0);
+  return <RecoverySession key={session} clear={() => reset((n) => n + 1)} />;
+}
+
+// Remount the entire session so an in-flight unlock cannot repopulate a
+// cleared editor with a selection from the previous library.
+function RecoverySession({ clear }: { clear: () => void }) {
+  const [query, choose] = useState<Entry>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const [session, reset] = useState(0);
   return (
     <section className="min-w-0">
+      <LocalLibrary choose={choose} disabled={busy} />
       <CloudBackup
-        key={session}
+        query={query}
         source={null}
         disabled={busy}
         perform={async (action) => {
@@ -35,10 +45,7 @@ export default function Recovery() {
         type="button"
         className="mt-3 text-xs underline"
         disabled={busy}
-        onClick={() => {
-          setError("");
-          reset(session + 1);
-        }}
+        onClick={clear}
       >
         Clear backup and results
       </button>

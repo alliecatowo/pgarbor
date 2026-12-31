@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import type { Entry } from "@/lib/query-archive";
 import { startWorker } from "@/lib/browser-engine";
 
 import { useEffect, useRef, useState } from "react";
@@ -23,8 +24,10 @@ function sample(branch: BackupBranch) {
 
 export default function BackupQuery({
   image,
+  query,
   branches,
 }: {
+  query?: Entry;
   image: ArrayBuffer;
   branches: BackupBranch[];
 }) {
@@ -108,6 +111,34 @@ export default function BackupQuery({
           ))}
         </select>
       </label>
+      {query && (
+        <div className="my-3 grid min-w-0 gap-2 rounded-md bg-muted p-3">
+          <small className="break-all">
+            Selected from library · <b>{query.title}</b>
+          </small>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={busy}
+            onClick={() => {
+              if (
+                sql.trim() &&
+                sql !== sample(branch) &&
+                sql !== query.statement &&
+                !confirm(
+                  "Replace your local SQL draft with the selected query?",
+                )
+              )
+                return;
+              show(undefined);
+              fail("");
+              edit(query.statement);
+            }}
+          >
+            Load selected query
+          </Button>
+        </div>
+      )}
       <div className="my-3 overflow-hidden rounded-md border">
         <Editor
           label="Backup SQL"

@@ -108,6 +108,11 @@ export default function Deletion() {
               private previews and older versions for changes you still want. A
               project backup excludes those separate copies.
             </p>
+            <p>
+              <Link href="/docs/platform/#recover-saved-sql-without-signing-in">
+                Recover saved SQL without signing in →
+              </Link>
+            </p>
             <Link href="/docs/platform/#restore-from-a-downloaded-backup">
               Follow the backup guide →
             </Link>

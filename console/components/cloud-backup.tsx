@@ -6,6 +6,7 @@ import {
   type Confirmation,
 } from "@/lib/backup-manifest";
 import { download, unlock, newKey, encryptor } from "@/lib/age-files";
+import type { Entry } from "@/lib/query-archive";
 import { startWorker } from "@/lib/browser-engine";
 import { useState } from "react";
 import { LockKeyhole, Download, HardDrive, Upload } from "lucide-react";
@@ -98,7 +99,11 @@ type Props = {
       openPreview: (item: Preview) => Promise<void>;
       replace: (backup: Check) => Promise<void>;
     }
-  | { source: null; restore?: (name: string, backup: Check) => Promise<void> }
+  | {
+      source: null;
+      query?: Entry;
+      restore?: (name: string, backup: Check) => Promise<void>;
+    }
 );
 export default function CloudBackup(props: Props) {
   const restore = props.source === null ? props.restore : undefined;
@@ -411,7 +416,11 @@ export default function CloudBackup(props: Props) {
                 </small>
               </details>
             )}
-            <BackupQuery image={checked.image} branches={checked.branches} />
+            <BackupQuery
+              query={props.source === null ? props.query : undefined}
+              image={checked.image}
+              branches={checked.branches}
+            />
             {props.source !== null && (
               <BackupPreview key={checked.hash} backup={checked} {...props} />
             )}
