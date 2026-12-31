@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::ops::{Bound, Range};
 
-use pgarbor_common::{KvIter, KvRead, KvWrite, MemKv, Oid, PgError, RelId, Result};
+use pgarbor_common::{KvIter, KvRead, KvWrite, MemKv, Oid, PgError, RelId, Result, SqlState};
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
 use pgarbor_core::sequence::state as seqstate;
 use pgarbor_core::sequence::{SequenceParams, SequenceState};
@@ -123,12 +123,14 @@ impl ExecTxn for MemTxn {
         if n == 0 {
             return Ok(0..0);
         }
+        let exhausted = || PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, format!("row id space of relation {relid} is exhausted"));
         let start = match self.next_rowid.get(&relid) {
             Some(v) => *v,
-            None => self.max_rowid(relid)? + 1,
+            None => self.max_rowid(relid)?.checked_add(1).ok_or_else(exhausted)?,
         };
-        self.next_rowid.insert(relid, start + n);
-        Ok(start..start + n)
+        let end = start.checked_add(n).ok_or_else(exhausted)?;
+        self.next_rowid.insert(relid, end);
+        Ok(start..end)
     }
     fn alloc_rows(&mut self, relid: RelId, sizes: &[u32], _reserve: u32) -> Result<NewRows> {
         let n = sizes.len() as u64;
@@ -143,12 +145,14 @@ impl ExecTxn for MemTxn {
         Ok(self.next_slot.contains_key(&relid))
     }
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
+        let exhausted = || PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, format!("row id space of relation {relid} is exhausted"));
         let start = match (self.next_slot.get(&relid), self.next_rowid.get(&relid)) {
             (Some(v), _) | (None, Some(v)) => *v,
-            (None, None) => self.max_rowid(relid)? + 1,
+            (None, None) => self.max_rowid(relid)?.checked_add(1).ok_or_else(exhausted)?,
         };
-        self.next_slot.insert(relid, start + n);
-        Ok(start..start + n)
+        let end = start.checked_add(n).ok_or_else(exhausted)?;
+        self.next_slot.insert(relid, end);
+        Ok(start..end)
     }
     fn new_storage(&mut self, relid: RelId) {
         self.next_slot.insert(relid, 1);
@@ -336,5 +340,19 @@ mod tests {
         let mut t = MemTxn::new();
         t.read_only = true;
         assert_eq!(t.put(b"k", b"v").unwrap_err().sqlstate.code(), "25006");
+    }
+
+    #[test]
+    fn rowid_and_slot_exhaustion_returns_54000() {
+        let mut t = MemTxn::new();
+        t.put(&pgarbor_core::alloc::row_key(16400, u64::MAX), b"x").unwrap();
+        assert_eq!(t.alloc_rowids(16400, 1).unwrap_err().sqlstate.code(), "54000");
+        assert_eq!(t.alloc_slots(16400, 1).unwrap_err().sqlstate.code(), "54000");
+
+        let mut t2 = MemTxn::new();
+        t2.next_rowid.insert(16401, u64::MAX);
+        assert_eq!(t2.alloc_rowids(16401, 2).unwrap_err().sqlstate.code(), "54000");
+        t2.next_slot.insert(16402, u64::MAX);
+        assert_eq!(t2.alloc_slots(16402, 2).unwrap_err().sqlstate.code(), "54000");
     }
 }

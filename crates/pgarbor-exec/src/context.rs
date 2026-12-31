@@ -495,11 +495,7 @@ impl std::fmt::Debug for MaskConfig {
 
 impl Drop for MaskConfig {
     fn drop(&mut self) {
-        for b in &mut self.salt {
-            // SAFETY: `b` is a valid, exclusively borrowed mutable reference to initialized memory.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        pgarbor_common::zeroize_bytes(&mut self.salt);
     }
 }
 

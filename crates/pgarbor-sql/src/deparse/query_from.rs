@@ -346,7 +346,6 @@ impl<'e> Printer<'e> {
                         }
                     }
                 }
-                self.buf.push(')');
             } else {
                 self.buf.push_str("ROWS FROM(");
                 for (n, f) in funcs.iter().enumerate() {
@@ -360,8 +359,8 @@ impl<'e> Printer<'e> {
                         self.push_coldefs(&f.columns)?;
                     }
                 }
-                self.buf.push(')');
             }
+            self.buf.push(')');
         }
         if with_ordinality {
             self.buf.push_str(" WITH ORDINALITY");

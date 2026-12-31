@@ -235,14 +235,12 @@ fn find_existing_candidate(base: &Path, suffix: &str) -> std::result::Result<Pat
     let already_suffixed = base
         .to_str()
         .is_some_and(|s| !suffix.is_empty() && s.ends_with(suffix));
-    if already_suffixed {
-        candidates.push(base.to_path_buf());
-    } else {
+    if !already_suffixed {
         let mut with_suffix = base.as_os_str().to_os_string();
         with_suffix.push(suffix);
         candidates.push(PathBuf::from(with_suffix));
-        candidates.push(base.to_path_buf());
     }
+    candidates.push(base.to_path_buf());
 
     for candidate in candidates {
         match std::fs::metadata(&candidate) {

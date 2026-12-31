@@ -158,23 +158,18 @@ pub(super) fn parse_csv(buf: &[u8], eof: bool, fmt: &Fmt, embeds: Option<i32>) -
         }
         if in_quote {
             if c == fmt.escape && fmt.escape != fmt.quote {
-                if i + 1 >= n {
-                    if !eof {
-                        return Ok(None);
-                    }
-                    cur.push(c);
-                    i += 1;
-                } else if Fmt::character(embeds, &buf[i + 1..]).is_some() {
+                if i + 1 >= n && !eof {
+                    return Ok(None);
+                }
+                if i + 1 >= n || Fmt::character(embeds, &buf[i + 1..]).is_some() {
                     cur.push(c);
                     i += 1;
                 } else {
                     let d = buf[i + 1];
-                    if d == fmt.quote || d == fmt.escape {
-                        cur.push(d);
-                    } else {
+                    if d != fmt.quote && d != fmt.escape {
                         cur.push(c);
-                        cur.push(d);
                     }
+                    cur.push(d);
                     i += 2;
                 }
             } else if c == fmt.quote {

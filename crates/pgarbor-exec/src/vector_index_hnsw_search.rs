@@ -426,9 +426,8 @@ impl HnswSearch {
             // Lazily load TAG_NODE neighbor list only when cur.id is popped for expansion.
             // Skip vanished nodes before adding to raw_batch so rerank=false never emits ghosts
             // and vanished nodes do not consume beam_ef budget.
-            let neighbors = if let Some(cached_l0) = self.sq8_cache_get_l0(cur.id) {
+            if let Some(cached_l0) = self.sq8_cache_get_l0(cur.id) {
                 l0_scratch = cached_l0;
-                l0_scratch.as_slice()
             } else {
                 let Some(bytes) = ex.txn().get(&node_key_stack(self.idx_oid, cur.id))? else {
                     skipped_pops += 1;
@@ -446,8 +445,8 @@ impl HnswSearch {
                 };
                 decode_neighbor_ids(raw_l0, &mut l0_scratch);
                 self.sq8_cache_put_l0(cur.id, l0_scratch.clone());
-                l0_scratch.as_slice()
-            };
+            }
+            let neighbors = l0_scratch.as_slice();
             if !self.emitted.contains(cur.id) {
                 raw_batch.push((cur.dist, cur.id));
             } else {

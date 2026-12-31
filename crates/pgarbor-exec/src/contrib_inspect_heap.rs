@@ -168,8 +168,9 @@ fn synthesize_index_page(
     match method {
         IndexMethod::Btree => {
             let special = (PG_BLCKSZ - BTREE_OPAQUE_SIZE) as u16;
+            let (root, level) = btree_shape(nblocks);
+            let opaque = PG_BLCKSZ - BTREE_OPAQUE_SIZE;
             if blkno == 0 {
-                let (root, level) = btree_shape(nblocks);
                 write_page_header(page, lsn, 0, (PAGE_HEADER_SIZE + 48) as u16, special, special);
                 write_u32_le(page, PAGE_HEADER_SIZE, BTREE_MAGIC);
                 write_u32_le(page, PAGE_HEADER_SIZE + 4, BTREE_VERSION);
@@ -182,27 +183,23 @@ fn synthesize_index_page(
                 if let Some(b) = page.get_mut(PAGE_HEADER_SIZE + 40) {
                     *b = 1; // btm_allequalimage
                 }
-                let opaque = PG_BLCKSZ - BTREE_OPAQUE_SIZE;
                 write_u32_le(page, opaque, P_NONE);
                 write_u32_le(page, opaque + 4, P_NONE);
                 write_u32_le(page, opaque + 8, 0);
                 write_u16_le(page, opaque + 12, BTP_META);
-                write_u16_le(page, opaque + 14, 0);
             } else {
-                let (root, level) = btree_shape(nblocks);
                 let is_root = blkno == root;
                 let btpo_level = if is_root { level } else { 0 };
                 let flags = (if btpo_level == 0 { BTP_LEAF } else { 0 }) | (if is_root { BTP_ROOT } else { 0 });
                 let prev = if blkno > 1 && btpo_level == 0 { blkno - 1 } else { P_NONE };
                 let next = if u64::from(blkno) + 1 < nblocks && btpo_level == 0 { blkno + 1 } else { P_NONE };
                 write_page_header(page, lsn, 0, PAGE_HEADER_SIZE as u16, special, special);
-                let opaque = PG_BLCKSZ - BTREE_OPAQUE_SIZE;
                 write_u32_le(page, opaque, prev);
                 write_u32_le(page, opaque + 4, next);
                 write_u32_le(page, opaque + 8, btpo_level);
                 write_u16_le(page, opaque + 12, flags);
-                write_u16_le(page, opaque + 14, 0);
             }
+            write_u16_le(page, opaque + 14, 0);
         }
         IndexMethod::Brin => {
             let special = (PG_BLCKSZ - BRIN_SPECIAL_SIZE) as u16;
