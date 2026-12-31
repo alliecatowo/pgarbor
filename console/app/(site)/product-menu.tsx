@@ -3,6 +3,9 @@
 import Link from "next/link";
 import {
   ChevronDown,
+  Cloud,
+  GitPullRequest,
+  Users,
   Trees,
   Layers,
   Database,
@@ -29,6 +32,9 @@ export function ProductMenu() {
           [
             [Trees, "What is PGArbor?", "what-is-pgarbor"],
             [Layers, "Features", "features"],
+            [Cloud, "Cloud", "cloud"],
+            [GitPullRequest, "Database previews", "previews"],
+            [Users, "Teams", "teams"],
             [Database, "Starter databases", "templates"],
             [Workflow, "Use cases", "use-cases"],
             [Cable, "Integrations", "integrations"],

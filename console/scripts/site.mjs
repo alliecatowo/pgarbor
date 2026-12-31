@@ -51,6 +51,9 @@ try {
     });
     await checkStarters(page);
     for (const path of [
+      "cloud",
+      "previews",
+      "teams",
       "features",
       "use-cases",
       "integrations",
@@ -72,6 +75,25 @@ try {
             guide.headings.some((h) => h.id === anchor),
             href,
           ).toBe(true);
+      }
+      if (["cloud", "previews", "teams"].includes(path)) {
+        const panel = page.locator(".choice-panel");
+        const buttons = panel.getByRole("button");
+        await expect(buttons).toHaveCount(3);
+        for (const button of await buttons.all()) {
+          await button.click();
+          await expect(button).toHaveAttribute("aria-pressed", "true");
+          await layout();
+        }
+        if (path === "cloud")
+          await expect(panel.getByRole("link").first()).toHaveAttribute(
+            "href",
+            "/console?template=fulfillment",
+          );
+        if (path === "teams")
+          await expect(panel).toContainText("unprotected branches");
+        if (path === "previews")
+          await expect(panel.locator('a[href$=".yml"]')).toHaveCount(3);
       }
       if (path === "integrations") {
         await page
