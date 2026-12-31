@@ -140,7 +140,7 @@ fn copy_table_data(session: &mut Session, target: &str, columns: &str, out: &mut
         return Ok(0);
     }
     // Text format escapes every newline inside a value, so each line is one row.
-    let rows = data.iter().filter(|b| **b == b'\n').count() as u64;
+    let rows = data.iter().fold(0u64, |n, &b| n + u64::from(b == b'\n'));
     for part in [format!("COPY {target} ({columns}) FROM stdin;\n").as_bytes(), &data, b"\\.\n"] {
         out.write_all(part).map_err(|e| CliError::io("write dump data", &e))?;
     }

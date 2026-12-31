@@ -241,7 +241,7 @@ impl<'a> LspServer<'a> {
             "initialize" => vec![rpc_result(id, initialize_result())],
             "initialized" => Vec::new(),
             "shutdown" => { self.shutdown_requested = true; vec![rpc_result(id, Value::Null)] }
-            "exit" => { self.exited = true; self.exit_code = if self.shutdown_requested { 0 } else { 1 }; Vec::new() }
+            "exit" => { self.exited = true; self.exit_code = u8::from(!self.shutdown_requested); Vec::new() }
             "textDocument/didOpen" => self.on_did_open(&params),
             "textDocument/didChange" => self.on_did_change(&params),
             "textDocument/didClose" => self.on_did_close(&params),
