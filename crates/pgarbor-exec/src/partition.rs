@@ -346,7 +346,7 @@ pub(crate) fn satisfies_hash_partition(ex: &mut Executor, args: &[Datum], arg_ty
                 "column {column} of the partition key has type \"{wanted}\", but supplied value is of type \"{given}\""
             )));
         }
-        array.items.to_vec()
+        array.items.clone()
     } else {
         if values.len() != info.key_types.len() {
             return Err(wrong_count(values.len()));

@@ -421,7 +421,7 @@ fn attribute_stats(ex: &mut Executor, args: &Args) -> Result<bool> {
     // Reading the values can run a domain's check, which must not alter the table (PG keeps it open).
     let _open = crate::in_use::InUse::new(ex.cx.se.services.session_key(), vec![target.table]);
     let attname = match args.name("attname") {
-        Datum::Text(s) => Some(s.to_string()),
+        Datum::Text(s) => Some(s.clone()),
         _ => None,
     };
     let attnum = match args.name("attnum") {

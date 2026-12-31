@@ -592,7 +592,7 @@ pub(super) fn mark_modified(ex: &mut Executor, table: pgarbor_common::Oid, rowid
 }
 
 fn row_image(ex: &Executor, table: pgarbor_common::Oid, rowid: u64) -> Result<Option<Vec<u8>>> {
-    Ok(ex.cx.txn.get(&crate::rowstore::row_key(table, rowid))?.map(|v| v.to_vec()))
+    ex.cx.txn.get(&crate::rowstore::row_key(table, rowid))
 }
 
 /// Whether another part of this query wrote the row, which is then left alone. PG `TM_SelfModified`:
