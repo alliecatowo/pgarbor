@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
-import { invoiceCheck } from "./sandbox-invoice.mjs";
+import { invoiceCheck, cycleCheck } from "./sandbox-invoice.mjs";
 import { execFileSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import { pathToFileURL } from "node:url";
@@ -10,32 +10,42 @@ import { scope, subscriptionState } from "../lib/sandbox-events.ts";
 // Never enumerate a shared account. Use the signed-in test profile only.
 // Keep database credentials, webhook secrets, CLI output and errors private.
 function retrieve(id, invoices) {
+  return stripe([
+    "subscriptions",
+    "retrieve",
+    id,
+    "--color",
+    "off",
+    ...(invoices
+      ? ["--expand", "latest_invoice", "--stripe-version", "2026-12-16.endive"]
+      : []),
+  ]);
+}
+function listInvoices(binding) {
+  return stripe([
+    "invoices",
+    "list",
+    "--customer",
+    binding.customer,
+    "--subscription",
+    binding.subscription,
+    "--limit",
+    "100",
+    "--color",
+    "off",
+    "--stripe-version",
+    "2026-12-16.endive",
+  ]);
+}
+function stripe(args) {
   const { HOME, PATH } = process.env;
   return JSON.parse(
-    execFileSync(
-      "stripe",
-      [
-        "subscriptions",
-        "retrieve",
-        id,
-        "--color",
-        "off",
-        ...(invoices
-          ? [
-              "--expand",
-              "latest_invoice",
-              "--stripe-version",
-              "2026-12-16.endive",
-            ]
-          : []),
-      ],
-      {
-        env: { HOME, PATH },
-        stdio: ["ignore", "pipe", "pipe"],
-        encoding: "utf8",
-        timeout: 20000,
-      },
-    ),
+    execFileSync("stripe", args, {
+      env: { HOME, PATH },
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: 20000,
+    }),
   );
 }
 
@@ -58,6 +68,7 @@ export async function compareBinding(
   binding,
   read = retrieve,
   invoices = false,
+  list = listInvoices,
 ) {
   const rows = await latest(db, binding);
   if (!rows.length) return { result: "no_event" };
@@ -71,16 +82,26 @@ export async function compareBinding(
     return { result: "lookup_failed" };
   }
   if (!remote) return { result: "invalid_subscription" };
-  if (!isDeepStrictEqual(rows, await latest(db, binding)))
-    return { result: "changed_during_check" };
+
   const differences = ["plan", "term", "status", "ending"].filter(
     (key) => local[key] !== remote[key],
   );
+  let checked;
+  if (invoices && !differences.length) {
+    try {
+      checked =
+        invoices === "cycles"
+          ? cycleCheck(subscription, remote, await list(binding))
+          : invoiceCheck(subscription, remote);
+    } catch {
+      return { result: "lookup_failed" };
+    }
+  }
+  if (!isDeepStrictEqual(rows, await latest(db, binding)))
+    return { result: "changed_during_check" };
   return {
     result: differences.length ? "drift" : "match",
-    ...(invoices && !differences.length
-      ? invoiceCheck(subscription, remote)
-      : {}),
+    ...checked,
     eventCreated: local.created_at,
     differences,
   };
@@ -121,7 +142,10 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   try {
-    const invoices = process.argv[2] === "reconcile-invoices";
+    const invoices =
+      process.argv[2] === "reconcile-cycles"
+        ? "cycles"
+        : process.argv[2] === "reconcile-invoices";
     if (process.argv.length !== (invoices ? 3 : 2)) throw Error();
     await report(directoryForHosts(process.env.PGARBOR_TENANTS), invoices);
   } catch {

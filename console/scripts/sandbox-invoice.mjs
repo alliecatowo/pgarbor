@@ -83,3 +83,75 @@ export function invoiceCheck(subscription, state) {
     return { result: "invoice_unsettled", invoice: invoiceSummary };
   return { result: "match", invoice: invoiceSummary };
 }
+
+// Only accept full calendar terms anchored to the first invoice. Compute each
+// boundary from the original day so Jan 31 → Feb 28 → Mar 31 stays aligned.
+function boundary(start, months) {
+  const date = new Date(start * 1000);
+  const day = date.getUTCDate();
+  date.setUTCMonth(date.getUTCMonth() + months + 1, 0);
+  date.setUTCDate(Math.min(day, date.getUTCDate()));
+  return date.getTime() / 1000;
+}
+
+export function cycleCheck(subscription, state, list) {
+  const latest = invoiceCheck(subscription, state);
+  if (latest.result !== "match") return latest;
+  if (
+    list?.object !== "list" ||
+    list.has_more !== false ||
+    !Array.isArray(list.data) ||
+    list.data.length > 100
+  )
+    return { result: "incomplete_history" };
+  if (list.data.length < 2) return { result: "missing_renewal" };
+  const ids = new Set();
+  const periods = [];
+  const item = subscription.items.data[0];
+  let first;
+  for (const [index, invoice] of [...list.data].reverse().entries()) {
+    const period = invoice?.lines?.data?.[0]?.period;
+    if (
+      !Number.isSafeInteger(period?.start) ||
+      period.start <= 0 ||
+      typeof invoice.id !== "string" ||
+      !/^in_[a-zA-Z0-9]+$/.test(invoice.id) ||
+      ids.has(invoice.id) ||
+      invoice.billing_reason !==
+        (index ? "subscription_cycle" : "subscription_create")
+    )
+      return { result: "review_history", period: index + 1 };
+    ids.add(invoice.id);
+    first ??= period.start;
+    const months = state.term === "year" ? 12 : 1;
+    const expectedItem = {
+      ...item,
+      current_period_start: boundary(first, months * index),
+      current_period_end: boundary(first, months * (index + 1)),
+    };
+    const checked = invoiceCheck(
+      {
+        ...subscription,
+        latest_invoice: invoice,
+        items: { data: [expectedItem] },
+      },
+      state,
+    );
+    if (checked.result !== "match") return { ...checked, period: index + 1 };
+    periods.push(checked.invoice);
+  }
+  const newest = list.data[0];
+  if (
+    newest.id !== subscription.latest_invoice.id ||
+    newest.billing_reason !== subscription.latest_invoice.billing_reason ||
+    periods.at(-1).start !== latest.invoice.start ||
+    periods.at(-1).end !== latest.invoice.end ||
+    periods.at(-1).attempts !== latest.invoice.attempts
+  )
+    return { result: "history_changed" };
+  return {
+    result: "match",
+    periods,
+    totalCents: periods.length * latest.invoice.expectedCents,
+  };
+}
