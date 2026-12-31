@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+name: PGArbor external checks
+on:
+  schedule:
+    - cron: '17 * * * *'
+    - cron: '43 6 * * *'
+  workflow_dispatch:
+    inputs:
+      recovery:
+        description: Also test encrypted restore on a disposable account
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: pgarbor-public-health
+  cancel-in-progress: false
+jobs:
+  health:
+    if: github.repository == 'alliecatowo/pgarbor' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          sparse-checkout: |
+            .mise/tasks
+            console/lib
+            console/scripts
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28
+        with:
+          version: 2026.11.2
+          install_args: node
+          cache: false
+      - run: mise run public-health
+  recovery:
+    if: github.repository == 'alliecatowo/pgarbor' && github.ref == 'refs/heads/main' &&
+        (github.event.schedule == '43 6 * * *' || inputs.recovery)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          sparse-checkout: |
+            .mise/tasks
+            console
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28
+        with:
+          version: 2026.11.2
+          install_args: node pnpm
+          cache: false
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+        working-directory: console
+      - run: mise run public-health recovery

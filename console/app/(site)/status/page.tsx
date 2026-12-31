@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
-import { Frame } from "../frame";
+import { Frame, repo } from "../frame";
 import Link from "next/link";
 import { Status } from "./status";
 import "./status.css";
@@ -22,6 +22,29 @@ export default function StatusPage() {
           All times are UTC.
         </p>
         <Status />
+        <section className="chapter-copy">
+          <h2>Checks from outside PGArbor</h2>
+          <div>
+            <p>
+              GitHub Actions checks the public console, sign-in options and
+              status page hourly. It also compares the report timestamp with the
+              runner’s clock to catch stale results.
+            </p>
+            <p>
+              Once a day, a separate browser drill creates a disposable account,
+              saves a change on one branch and downloads an encrypted backup. It
+              removes the test project, restores it and compares the full file
+              and SQL results on both branches before deleting the account.
+            </p>
+            <p>
+              These checks run separately from the charts above. Schedules can
+              slip. Check the run time and open the recovery job for its result.
+            </p>
+            <a href={repo + "/actions/workflows/public-health.yml"}>
+              View external checks on GitHub ↗
+            </a>
+          </div>
+        </section>
         <section className="chapter-copy">
           <h2>Reading the checks</h2>
           <div>
