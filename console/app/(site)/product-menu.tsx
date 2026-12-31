@@ -2,6 +2,8 @@
 "use client";
 import Link from "next/link";
 import {
+  Compass,
+  Map,
   ChevronDown,
   CodeXml,
   Cloud,
@@ -33,6 +35,7 @@ export function ProductMenu() {
         {(
           [
             [Trees, "What is PGArbor?", "what-is-pgarbor"],
+            [Compass, "Why PGArbor?", "why"],
             [Layers, "Features", "features"],
             [Cloud, "Cloud", "cloud"],
             [GitPullRequest, "Database previews", "previews"],
@@ -44,6 +47,7 @@ export function ProductMenu() {
             [CodeXml, "API reference", "reference"],
             [ShieldCheck, "Trust center", "trust"],
             [History, "Changelog", "changelog"],
+            [Map, "Roadmap", "roadmap"],
             [LifeBuoy, "Support", "support"],
           ] as const
         ).map(([Icon, title, slug]) => (

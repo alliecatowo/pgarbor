@@ -44,6 +44,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
         </div>
         <div>
           <b>Product</b>
+          <Link href="/why/">Why PGArbor?</Link>
           <Link href="/what-is-pgarbor/">What is PGArbor?</Link>
           <Link href="/features/">Features</Link>
           <Link href="/cloud/">Cloud</Link>
@@ -61,6 +62,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
           <Link href="/reference/">API reference</Link>
           <Link href="/docs/cloud-sdks/">Cloud SDKs</Link>
           <Link href="/compatibility">Compatibility</Link>
+          <Link href="/roadmap/">Roadmap</Link>
           <Link href="/changelog/">Changelog</Link>
           <a href={repo + "/releases"}>Releases ↗</a>
         </div>

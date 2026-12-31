@@ -99,7 +99,9 @@ export default function Support() {
           </div>
         </section>
         <section className="chapter-copy">
-          <h2>Suggest a feature</h2>
+          <h2 id="feedback" className="scroll-mt-24">
+            Suggest a feature
+          </h2>
           <div>
             <p>
               Describe the job you are trying to do, where you get stuck and how
