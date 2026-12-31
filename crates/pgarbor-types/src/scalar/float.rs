@@ -81,7 +81,7 @@ fn classify_hex(t: &str, neg: bool) -> Option<HexLit> {
         } else if let Some(d) = (c as char).to_digit(16) {
             digits += 1;
             if lit.mantissa >> 60 == 0 {
-                lit.mantissa = lit.mantissa << 4 | u64::from(d);
+                lit.mantissa = (lit.mantissa << 4) | u64::from(d);
                 lit.exp -= if point { 4 } else { 0 };
             } else {
                 lit.sticky |= d != 0;
@@ -341,7 +341,7 @@ fn parts(bits: u64, mantissa_bits: u32, exponent_mask: u64, bias: i32) -> (u64, 
     let fraction = bits & ((1 << mantissa_bits) - 1);
     let biased = (bits >> mantissa_bits) & exponent_mask;
     let exponent = biased.max(1) as i32 - bias - mantissa_bits as i32;
-    let mantissa = if biased == 0 { fraction } else { fraction | 1 << mantissa_bits };
+    let mantissa = if biased == 0 { fraction } else { fraction | (1 << mantissa_bits) };
     (mantissa, exponent, fraction == 0 && biased > 1)
 }
 

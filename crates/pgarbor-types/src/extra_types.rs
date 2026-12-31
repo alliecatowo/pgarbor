@@ -565,7 +565,7 @@ fn bit_from_int(args: &[Datum]) -> Result<Datum> {
     }
     // Every bit above the low 64 repeats the sign.
     for i in len.saturating_sub(64)..len {
-        result.set(i, value >> (len - i - 1).min(63) & 1 != 0);
+        result.set(i, (value >> (len - i - 1).min(63)) & 1 != 0);
     }
     Ok(Datum::Bits(result))
 }
