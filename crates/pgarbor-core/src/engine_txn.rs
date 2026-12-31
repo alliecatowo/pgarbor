@@ -437,6 +437,18 @@ impl Engine {
     pub fn set_wal_superuser_settings(&self, settings: pgarbor_storage::WalSuperuserSettings) {
         self.container.set_wal_superuser_settings(settings);
     }
+    /// Snapshot of async I/O, extension path, scan, and diagnostic GUC settings.
+    pub fn io_settings(&self) -> pgarbor_storage::IoSettings {
+        self.container.io_settings()
+    }
+    /// Apply startup-only (`Postmaster` / `Backend`) I/O and catalog-lookup settings.
+    pub fn set_io_postmaster_settings(&self, settings: pgarbor_storage::IoPostmasterSettings) {
+        self.container.set_io_postmaster_settings(settings);
+    }
+    /// Apply reloadable (`Sighup` / `Superuser` / `User`) I/O, scan, and diagnostic settings.
+    pub fn set_io_reloadable_settings(&self, settings: pgarbor_storage::IoReloadableSettings) {
+        self.container.set_io_reloadable_settings(settings);
+    }
     pub fn branches(&self) -> &BranchManager {
         &self.branches
     }

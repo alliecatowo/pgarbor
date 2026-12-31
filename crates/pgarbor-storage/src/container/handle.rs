@@ -134,6 +134,8 @@ pub(crate) struct ContainerInner {
     pub(crate) wal_sync_method: std::sync::atomic::AtomicU8,
     /// Validated WAL, file-descriptor, and page-integrity GUC snapshot.
     pub(crate) wal_settings: crate::wal_config::AtomicWalSettings,
+    /// Validated async I/O, extension path, scan, and diagnostic GUC snapshot.
+    pub(crate) io_settings: crate::io_config::AtomicIoSettings,
     /// Pre-allocated ring capacity in bytes for `PGAWAL02`.
     pub(crate) wal_ring_bytes: u64,
     /// `page_generation` stamped in the attached micro-WAL header.
@@ -358,6 +360,7 @@ impl Container {
                 wal_group: crate::wal::WalGroupCommit::new(),
                 wal_sync_method: std::sync::atomic::AtomicU8::new(opts.wal_sync_method.to_u8()),
                 wal_settings: crate::wal_config::AtomicWalSettings::default(),
+                io_settings: crate::io_config::AtomicIoSettings::default(),
                 wal_ring_bytes: opts.wal_ring_bytes,
                 wal_page_generation: std::sync::atomic::AtomicU64::new(0),
                 unlogged_deferred: AtomicBool::new(false), flush_waker: OnceLock::new(),
@@ -394,6 +397,21 @@ impl Container {
     /// Apply reloadable (`Superuser`) WAL and page-integrity settings.
     pub fn set_wal_superuser_settings(&self, settings: crate::wal_config::WalSuperuserSettings) {
         self.inner.wal_settings.store_superuser(settings);
+    }
+
+    /// Snapshot of async I/O, extension path, scan, and diagnostic GUC settings.
+    pub fn io_settings(&self) -> crate::io_config::IoSettings {
+        self.inner.io_settings.load()
+    }
+
+    /// Apply startup-only (`Postmaster` / `Backend`) I/O and catalog-lookup settings.
+    pub fn set_io_postmaster_settings(&self, settings: crate::io_config::IoPostmasterSettings) {
+        self.inner.io_settings.store_postmaster(settings);
+    }
+
+    /// Apply reloadable (`Sighup` / `Superuser` / `User`) I/O, scan, and diagnostic settings.
+    pub fn set_io_reloadable_settings(&self, settings: crate::io_config::IoReloadableSettings) {
+        self.inner.io_settings.store_reloadable(settings);
     }
 
     /// Open through any `Vfs`. Steps: `recovery::recover(vfs, path, opts)`; Pager over the file;
@@ -447,6 +465,7 @@ impl Container {
                 wal_group: crate::wal::WalGroupCommit::new(),
                 wal_sync_method: std::sync::atomic::AtomicU8::new(opts.wal_sync_method.to_u8()),
                 wal_settings: crate::wal_config::AtomicWalSettings::default(),
+                io_settings: crate::io_config::AtomicIoSettings::default(),
                 wal_ring_bytes: opts.wal_ring_bytes,
                 wal_page_generation: std::sync::atomic::AtomicU64::new(0),
                 unlogged_deferred: AtomicBool::new(false), flush_waker: OnceLock::new(),

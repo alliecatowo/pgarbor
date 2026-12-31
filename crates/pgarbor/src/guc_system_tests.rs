@@ -688,3 +688,80 @@ fn postmaster_buffer_and_wal_gucs_apply_only_at_startup() {
     assert_eq!(w2.wal_decode_buffer_size_bytes, 2_097_152);
     assert_eq!(w2.max_files_per_process, 4096);
 }
+
+#[test]
+fn alter_system_io_and_developer_gucs_reload_live() {
+    use pgarbor_storage::IoSettings;
+    let db = Database::in_memory().expect("in_memory db");
+    assert_eq!(db.engine().io_settings(), IoSettings::default());
+    let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");
+    for stmt in [
+        "ALTER SYSTEM SET io_combine_limit = '256kB'",
+        "ALTER SYSTEM SET io_workers = 8",
+        "ALTER SYSTEM SET extension_control_path = '/opt/ext:$system'",
+        "ALTER SYSTEM SET synchronize_seqscans = off",
+        "ALTER SYSTEM SET backtrace_functions = 'my_fn,other_fn'",
+    ] { s.simple_query(stmt).expect(stmt); }
+    s.simple_query("SELECT pg_reload_conf()").expect("reload");
+    let io = db.engine().io_settings();
+    assert_eq!(io.io_combine_limit_blocks, 32);
+    assert_eq!(io.effective_io_combine_limit_blocks(), 16); // clamped by default io_max_combine_limit
+    assert_eq!(io.effective_io_combine_limit_bytes(), 16 * 8192);
+    assert_eq!(io.io_workers, 8);
+    assert_eq!(io.extension_control_path, "/opt/ext:$system");
+    assert!(!io.synchronize_seqscans);
+    assert_eq!(io.backtrace_functions, "my_fn,other_fn");
+    for (k, v) in [("io_combine_limit", "2MB"), ("io_workers", "64"), ("synchronize_seqscans", "maybe")] {
+        db.engine().branches().alter_auto_conf(|e| e.push((k.into(), v.into()))).expect("poison");
+        assert_eq!(reload_server_settings_atomic(&db).expect_err(k).sqlstate.code(), "22023");
+        assert_eq!(db.engine().io_settings(), io);
+        db.engine().branches().alter_auto_conf(|e| e.retain(|(ek, ev)| !(ek == k && ev == v))).expect("clean");
+    }
+    s.simple_query("ALTER SYSTEM RESET ALL").expect("reset all");
+    s.simple_query("SELECT pg_reload_conf()").expect("reload reset");
+    assert_eq!(db.engine().io_settings(), IoSettings::default());
+}
+
+#[test]
+fn postmaster_io_and_backend_gucs_apply_only_at_startup() {
+    use std::sync::Arc;
+    use pgarbor_storage::IoMethod;
+    use crate::types::{MemVfs, OpenOptions, SyncMode, Vfs};
+    let vfs: Arc<dyn Vfs> = Arc::new(MemVfs::new());
+    let opts = OpenOptions {
+        vfs: Some(vfs), sync: SyncMode::Off,
+        settings: vec![
+            ("io_max_combine_limit".into(), "64kB".into()),
+            ("io_combine_limit".into(), "256kB".into()),
+            ("io_method".into(), "sync".into()),
+            ("io_max_concurrency".into(), "128".into()),
+            ("ignore_system_indexes".into(), "on".into()),
+        ],
+        ..OpenOptions::default()
+    };
+    let db = Database::create("/t/wave92c.pga", opts).expect("create db");
+    let io = db.engine().io_settings();
+    assert_eq!((io.io_max_combine_limit_blocks, io.io_combine_limit_blocks, io.effective_io_combine_limit_blocks()), (8, 32, 8));
+    assert_eq!(io.io_method, IoMethod::Sync);
+    assert_eq!(io.io_max_concurrency, 128);
+    assert!(io.ignore_system_indexes);
+    let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");
+    db.engine().branches().alter_auto_conf(|e| {
+        for (k, v) in [("io_max_combine_limit", "512kB"), ("io_combine_limit", "32kB"), ("io_method", "io_uring"), ("io_max_concurrency", "-1"), ("ignore_system_indexes", "off")] {
+            e.push((k.into(), v.into()));
+        }
+    }).expect("seed auto_conf");
+    s.simple_query("SELECT pg_reload_conf()").expect("reload");
+    let io_after = db.engine().io_settings();
+    // CLI -c io_combine_limit=256kB beats auto_conf, still clamped by startup io_max_combine_limit=8.
+    assert_eq!((io_after.io_max_combine_limit_blocks, io_after.io_combine_limit_blocks, io_after.effective_io_combine_limit_blocks()), (8, 32, 8));
+    assert_eq!((io_after.io_method, io_after.io_max_concurrency, io_after.ignore_system_indexes), (IoMethod::Sync, 128, true));
+    let vfs_reopen = db.options().vfs.clone();
+    drop(s);
+    db.close().expect("close");
+    drop(db);
+    let db2 = Database::open("/t/wave92c.pga", OpenOptions { vfs: vfs_reopen, sync: SyncMode::Off, ..OpenOptions::default() }).expect("reopen");
+    let io2 = db2.engine().io_settings();
+    assert_eq!((io2.io_max_combine_limit_blocks, io2.io_combine_limit_blocks, io2.effective_io_combine_limit_blocks()), (64, 4, 4));
+    assert_eq!((io2.io_method, io2.io_max_concurrency, io2.ignore_system_indexes), (IoMethod::IoUring, -1, false));
+}

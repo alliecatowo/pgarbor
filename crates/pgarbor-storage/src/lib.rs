@@ -43,6 +43,7 @@ pub mod export;
 pub mod format;
 pub mod gc;
 pub mod io;
+pub mod io_config;
 pub mod pager;
 pub mod pg_bridge;
 pub mod roots;
@@ -69,6 +70,9 @@ pub use io::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use io::{OsFile, OsVfs};
+pub use io_config::{
+    AtomicIoSettings, IoMethod, IoPostmasterSettings, IoReloadableSettings, IoSettings,
+};
 pub use pager::{Page, PageCache, PageRef, PageSink, PageSource, Pager};
 pub use roots::{NamedRoot, NoNestedRoots, PrefixU64Roots, RootResolver};
 pub use wal_config::{
