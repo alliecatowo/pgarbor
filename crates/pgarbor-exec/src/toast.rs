@@ -332,7 +332,7 @@ impl ToastScan {
                 let (block, offset) = self.layout.place(size);
                 for attr in &self.system {
                     out.push(match *attr {
-                        CTID => Datum::Int8(i64::from(block) << 16 | i64::from(offset)),
+                        CTID => Datum::Int8((i64::from(block) << 16) | i64::from(offset)),
                         _ => Datum::Oid(0),
                     });
                 }

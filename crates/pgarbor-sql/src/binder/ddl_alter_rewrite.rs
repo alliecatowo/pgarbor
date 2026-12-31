@@ -60,7 +60,7 @@ fn modifier_admits_all(from: TypeId, to: TypeId) -> bool {
         oids::NUMERIC => {
             let parts = |modifier: i32| {
                 let bits = modifier - NUMERIC_TYPMOD_BASE;
-                (bits >> 16 & 0xffff, bits & 0x7ff)
+                ((bits >> 16) & 0xffff, bits & 0x7ff)
             };
             old >= NUMERIC_TYPMOD_BASE && parts(old).1 == parts(new).1 && parts(old).0 <= parts(new).0
         }
@@ -80,8 +80,8 @@ fn modifier_admits_all(from: TypeId, to: TypeId) -> bool {
 fn least_field(modifier: i32) -> i32 {
     /// Bits of the range of an interval modifier, from the smallest field up.
     const FIELD_BITS: [u32; 6] = [12, 11, 10, 3, 1, 2];
-    let range = modifier >> 16 & 0x7fff;
-    (0..).zip(FIELD_BITS).find(|(_, bit)| range >> bit & 1 == 1).map_or(0, |(field, _)| field)
+    let range = (modifier >> 16) & 0x7fff;
+    (0..).zip(FIELD_BITS).find(|(_, bit)| ((range >> bit) & 1) == 1).map_or(0, |(field, _)| field)
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 //! SP-GiST radix prefix trie (`text_ops`), split from `spgist_tree.rs`.
-use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result};
+use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result, SqlState};
 
 use super::{decode_meta, encode_meta, SpGistStats, META_VERSION};
 
@@ -26,35 +26,43 @@ enum RadixNode {
 }
 
 impl RadixNode {
-    fn encode(&self) -> Vec<u8> {
+    fn encode(&self) -> Result<Vec<u8>> {
+        let len_u32 = |n: usize, what: &str| {
+            u32::try_from(n).map_err(|_| {
+                PgError::new(
+                    SqlState::PROGRAM_LIMIT_EXCEEDED,
+                    format!("SP-GiST radix {what} length exceeds u32 limit"),
+                )
+            })
+        };
         let mut out = Vec::new();
         out.push(META_VERSION);
         match self {
             RadixNode::Leaf { entries } => {
                 out.push(0);
-                out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+                out.extend_from_slice(&len_u32(entries.len(), "leaf entry count")?.to_le_bytes());
                 for (k, rowid) in entries {
-                    out.extend_from_slice(&(k.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&len_u32(k.len(), "key")?.to_le_bytes());
                     out.extend_from_slice(k);
                     out.extend_from_slice(&rowid.to_le_bytes());
                 }
             }
             RadixNode::Inner { prefix, exact, edges } => {
                 out.push(1);
-                out.extend_from_slice(&(prefix.len() as u32).to_le_bytes());
+                out.extend_from_slice(&len_u32(prefix.len(), "prefix")?.to_le_bytes());
                 out.extend_from_slice(prefix);
-                out.extend_from_slice(&(exact.len() as u32).to_le_bytes());
+                out.extend_from_slice(&len_u32(exact.len(), "exact list")?.to_le_bytes());
                 for &r in exact {
                     out.extend_from_slice(&r.to_le_bytes());
                 }
-                out.extend_from_slice(&(edges.len() as u32).to_le_bytes());
+                out.extend_from_slice(&len_u32(edges.len(), "edge list")?.to_le_bytes());
                 for &(b, c) in edges {
                     out.push(b);
                     out.extend_from_slice(&c.to_le_bytes());
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     fn decode(bytes: &[u8]) -> Result<RadixNode> {
@@ -163,7 +171,7 @@ fn radix_build_rec(
     let id = *next_id;
     *next_id += 1;
     if entries.len() <= RADIX_BUCKET_CAP || depth >= 64 {
-        kv.put(&radix_node_key(index_oid, col, id), &RadixNode::Leaf { entries }.encode())?;
+        kv.put(&radix_node_key(index_oid, col, id), &RadixNode::Leaf { entries }.encode()?)?;
         return Ok(id);
     }
     let lcp = common_prefix_len(&entries);
@@ -184,7 +192,7 @@ fn radix_build_rec(
         let child = radix_build_rec(kv, index_oid, col, sub, next_id, depth + 1)?;
         edges.push((label, child));
     }
-    kv.put(&radix_node_key(index_oid, col, id), &RadixNode::Inner { prefix, exact, edges }.encode())?;
+    kv.put(&radix_node_key(index_oid, col, id), &RadixNode::Inner { prefix, exact, edges }.encode()?)?;
     Ok(id)
 }
 

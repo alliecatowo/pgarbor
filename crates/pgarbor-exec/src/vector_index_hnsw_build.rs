@@ -301,7 +301,13 @@ pub(super) fn hnsw_build_dense_f32<const M: u8>(
         let level = random_level(m, &mut meta.rng_state);
         levels.push(level);
         if level > 0 {
-            upper_slot[idx_usize] = upper_nodes.len() as u32;
+            let slot = u32::try_from(upper_nodes.len()).ok().filter(|&v| v != u32::MAX).ok_or_else(|| {
+                PgError::new(
+                    SqlState::PROGRAM_LIMIT_EXCEEDED,
+                    "HNSW upper-layer node slot exceeds u32 limit",
+                )
+            })?;
+            upper_slot[idx_usize] = slot;
             upper_nodes.push(vec![Vec::new(); level as usize]);
         }
 
@@ -494,23 +500,32 @@ pub(super) fn encode_hnsw_node_flat_into(
     l0_nbs: &[u32],
     upper_layers: Option<&[Vec<u32>]>,
     rowids: &[u64],
-) {
+) -> Result<()> {
+    let len_u32 = |len: usize, what: &str| {
+        u32::try_from(len).map_err(|_| {
+            PgError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                format!("HNSW node {what} exceeds u32 limit"),
+            )
+        })
+    };
     let n_layers = 1 + upper_layers.map_or(0, <[Vec<u32>]>::len);
     buf.extend_from_slice(&level.to_le_bytes());
     elem.encode_into(buf);
-    buf.extend_from_slice(&(n_layers as u32).to_le_bytes());
-    buf.extend_from_slice(&(l0_nbs.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&len_u32(n_layers, "layer count")?.to_le_bytes());
+    buf.extend_from_slice(&len_u32(l0_nbs.len(), "layer-0 edge count")?.to_le_bytes());
     for &nb_idx in l0_nbs {
         buf.extend_from_slice(&rowids[nb_idx as usize].to_le_bytes());
     }
     if let Some(layers) = upper_layers {
         for layer in layers {
-            buf.extend_from_slice(&(layer.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&len_u32(layer.len(), "upper-layer edge count")?.to_le_bytes());
             for &nb_idx in layer {
                 buf.extend_from_slice(&rowids[nb_idx as usize].to_le_bytes());
             }
         }
     }
+    Ok(())
 }
 
 pub(super) fn push_u32_offset(offsets: &mut Vec<u32>, len: usize, what: &str) -> Result<()> {
@@ -590,7 +605,7 @@ pub(super) fn flush_hnsw_flat(
                 &l0_edges[base..base + deg],
                 u_layers,
                 rowids,
-            );
+            )?;
             push_u32_offset(&mut key_offsets, keys.len(), "key")?;
             push_u32_offset(&mut val_offsets, vals.len(), "value")?;
         }
@@ -630,7 +645,7 @@ pub(super) fn flush_hnsw_flat(
             &l0_edges[base..base + deg],
             u_layers,
             rowids,
-        );
+        )?;
         ex.txn().put(&node_key_stack(idx_oid, rowids[i]), &encode_buf)?;
         if let (Some(metric), Elem::Dense(v)) = (sq8_metric, &elems[i])
             && let Some(qb) = crate::vector_sq8::encode_sq8_if_supported(metric, v)

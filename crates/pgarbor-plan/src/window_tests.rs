@@ -5,7 +5,7 @@ use pgarbor_types::TypeId;
 use super::*;
 use crate::context::{PlanContext, PlanOptions};
 use crate::logical::{LogicalScan, ScanSource};
-use crate::plan::TableRef;
+use crate::plan::{NodeKind, TableRef};
 
 fn required_keys_of(partition_by: &[BoundExpr], order_by: &[SortKeySpec]) -> Vec<SortKeySpec> {
     required_keys(partition_by, order_by, &Equal::of(&[])).0

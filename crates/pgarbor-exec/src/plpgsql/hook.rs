@@ -272,7 +272,13 @@ impl VarHook {
         }
         extra.push((ty, value));
         refs.push((r.clone(), pos));
-        Ok(Some(BoundExpr::param(self.base + extra.len() as u32, ty)))
+        let extra_len = u32::try_from(extra.len()).map_err(|_| {
+            PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "PL/pgSQL statement has too many variable references")
+        })?;
+        let param_no = self.base.checked_add(extra_len).ok_or_else(|| {
+            PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "PL/pgSQL statement has too many parameters")
+        })?;
+        Ok(Some(BoundExpr::param(param_no, ty)))
     }
 }
 

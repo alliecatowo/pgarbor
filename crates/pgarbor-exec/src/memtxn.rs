@@ -145,6 +145,9 @@ impl ExecTxn for MemTxn {
         Ok(self.next_slot.contains_key(&relid))
     }
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
+        if n == 0 {
+            return Ok(0..0);
+        }
         let exhausted = || PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, format!("row id space of relation {relid} is exhausted"));
         let start = match (self.next_slot.get(&relid), self.next_rowid.get(&relid)) {
             (Some(v), _) | (None, Some(v)) => *v,
@@ -346,6 +349,7 @@ mod tests {
     fn rowid_and_slot_exhaustion_returns_54000() {
         let mut t = MemTxn::new();
         t.put(&pgarbor_core::alloc::row_key(16400, u64::MAX), b"x").unwrap();
+        assert_eq!(t.alloc_slots(16400, 0).unwrap(), 0..0);
         assert_eq!(t.alloc_rowids(16400, 1).unwrap_err().sqlstate.code(), "54000");
         assert_eq!(t.alloc_slots(16400, 1).unwrap_err().sqlstate.code(), "54000");
 

@@ -21,7 +21,7 @@ use pgarbor_common::rowver::PageRoom;
 use std::ops::Range;
 
 use pgarbor_catalog::model::stats::RowsWritten;
-use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result, RowHeader, TxnId};
+use pgarbor_common::{KvRead, KvWrite, Oid, PgError, RelId, Result, RowHeader, TxnId};
 use pgarbor_core::attempt::AttemptMark;
 use pgarbor_core::later::StorageChange;
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
@@ -39,37 +39,14 @@ mod txn_catalog;
 mod txn_reader;
 #[path = "txn_kv.rs"]
 mod txn_kv;
+#[path = "txn_defaults.rs"]
+mod txn_defaults;
 
 pub use txn_catalog::ExecCatalogStore;
+pub use txn_defaults::{FreeSlots, LatestRead, RawVisitor};
 pub use txn_kv::catalog_change_concerns;
 pub use txn_reader::kv_scan_vec;
 pub(crate) use txn_reader::Reader;
-
-/// Answer of [`ExecTxn::lock_and_read_latest`].
-// CONTRACT
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LatestRead {
-    /// The key is locked by this transaction now. `value` is the LATEST COMMITTED value merged with
-    /// this transaction's own pending write (own write wins); `None` = the key does not exist.
-    /// `changed` = the latest committed value differs from what this statement's snapshot sees (a
-    /// concurrent transaction committed a change to this key): READ COMMITTED callers re-evaluate
-    /// against `value` (EvalPlanQual), REPEATABLE READ / SERIALIZABLE never get `changed = true`
-    /// (the call fails with 40001 `could not serialize access due to concurrent update`/`delete`),
-    /// except with `ForKeyShare`: whether the change matters depends on the row's key.
-    Locked { value: Option<Vec<u8>>, changed: bool },
-    /// `WaitPolicy::NoWait` / `SkipLocked` and another transaction holds the lock.
-    NotAvailable,
-}
-
-/// The first slot no version has had, the slots known to be empty, and those of versions of running
-/// transactions with their bytes (core `Txn::begin_free_slots`).
-pub type FreeSlots = (u64, Vec<Range<u64>>, Vec<(Range<u64>, u32)>);
-
-/// The transaction as the executor sees it (module docs). Object-safe; `KvWrite` is a supertrait so
-/// `&mut dyn ExecTxn` can be passed wherever `&mut dyn KvWrite` is expected (catalog code).
-// CONTRACT
-/// Callback for zero-allocation raw key/value range visitors.
-pub type RawVisitor<'a> = &'a mut dyn FnMut(&[u8], &[u8]) -> Result<bool>;
 
 pub trait ExecTxn: KvWrite {
     /// The transaction, if other threads can read through it: what parallel workers need. `None` runs a parallel
@@ -141,10 +118,7 @@ pub trait ExecTxn: KvWrite {
     fn alloc_rowids(&mut self, relid: RelId, n: u64) -> Result<Range<u64>>;
     /// Row ids and slots (`ctid`) of `n` new rows (amendment pgarbor-common-row-versions). The defaults
     /// of the version methods describe a view without other transactions.
-    fn alloc_rows(&mut self, relid: RelId, sizes: &[u32], _reserve: u32) -> Result<NewRows> {
-        let rowids = self.alloc_rowids(relid, sizes.len() as u64)?;
-        Ok(NewRows { rows: rowids.map(|r| (r, r, false)).collect() })
-    }
+    fn alloc_rows(&mut self, relid: RelId, sizes: &[u32], _reserve: u32) -> Result<NewRows> { txn_defaults::alloc_rows(self, relid, sizes) }
     /// Slots in the table's new storage for the versions of `sizes` bytes that are rewritten into it
     /// (core `Txn::alloc_placed_slots`).
     fn alloc_placed_slots(&mut self, relid: RelId, sizes: &[u32], _reserve: u32) -> Result<Vec<u64>> { Ok(self.alloc_slots(relid, sizes.len() as u64)?.collect()) }
@@ -221,45 +195,13 @@ pub trait ExecTxn: KvWrite {
     fn delete_range(&mut self, _start: &[u8], _end: &[u8]) -> Result<()> { Err(PgError::internal("delete_range unsupported in this transaction view")) }
 
     /// Store a strictly ascending run of fresh `(key, value)` entries on the overlay.
-    fn put_sorted_fresh(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
-        for (k, v) in entries {
-            self.put_fresh(&k, &v)?;
-        }
-        Ok(())
-    }
+    fn put_sorted_fresh(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> { txn_defaults::put_sorted_fresh(self, entries) }
 
     /// Store a packed fixed-width strictly ascending run of fresh entries on the overlay.
-    fn put_sorted_fixed(&mut self, key_len: usize, val_len: usize, bytes: Vec<u8>) -> Result<()> {
-        let Some(stride) = key_len.checked_add(val_len) else {
-            return Err(PgError::internal("fixed sorted run stride overflow"));
-        };
-        if stride == 0 || !bytes.len().is_multiple_of(stride) {
-            return Err(PgError::internal("invalid fixed sorted run buffer"));
-        }
-        for chunk in bytes.chunks_exact(stride) {
-            self.put_fresh(&chunk[..key_len], &chunk[key_len..])?;
-        }
-        Ok(())
-    }
+    fn put_sorted_fixed(&mut self, key_len: usize, val_len: usize, bytes: Vec<u8>) -> Result<()> { txn_defaults::put_sorted_fixed(self, key_len, val_len, bytes) }
 
     /// Store a packed variable-width strictly ascending run of fresh entries on the overlay.
-    fn put_sorted_packed(
-        &mut self,
-        key_offsets: Vec<u32>,
-        val_offsets: Vec<u32>,
-        keys: Vec<u8>,
-        vals: Vec<u8>,
-    ) -> Result<()> {
-        if key_offsets.len() != val_offsets.len() {
-            return Err(PgError::internal("invalid packed sorted run offsets"));
-        }
-        for i in 0..key_offsets.len().saturating_sub(1) {
-            let k = &keys[key_offsets[i] as usize..key_offsets[i + 1] as usize];
-            let v = &vals[val_offsets[i] as usize..val_offsets[i + 1] as usize];
-            self.put_fresh(k, v)?;
-        }
-        Ok(())
-    }
+    fn put_sorted_packed(&mut self, key_offsets: Vec<u32>, val_offsets: Vec<u32>, keys: Vec<u8>, vals: Vec<u8>) -> Result<()> { txn_defaults::put_sorted_packed(self, key_offsets, val_offsets, keys, vals) }
 
     /// Zero-allocation raw leaf scan over half-open `[start, end)`. Returns `Ok(false)` when the
     /// adapter cannot serve the range directly (caller falls back to `scan`).
@@ -276,48 +218,10 @@ pub trait ExecTxn: KvWrite {
     /// `None`), visiting up to `limit` `(key, value)` pairs in ascending bytewise order without
     /// forcing per-entry heap allocations. Callback returns `Ok(true)` to continue or `Ok(false)`
     /// to stop early.
-    fn visit_range_in_view(
-        &self,
-        view: Option<&ReadView>,
-        lower: std::ops::Bound<&[u8]>,
-        upper: std::ops::Bound<&[u8]>,
-        limit: usize,
-        f: RawVisitor<'_>,
-    ) -> Result<()> {
-        if limit == 0 {
-            return Ok(());
-        }
-        match view {
-            Some(view) => {
-                for (k, v) in self.view_scan_vec(view, lower, upper, limit)? {
-                    if !f(&k, &v)? {
-                        break;
-                    }
-                }
-                Ok(())
-            }
-            None => {
-                let mut seen = 0usize;
-                self.visit_range(lower, upper, &mut |k, v| {
-                    seen += 1;
-                    if !f(k, v)? {
-                        return Ok(false);
-                    }
-                    Ok(seen < limit)
-                })
-            }
-        }
-    }
+    fn visit_range_in_view(&self, view: Option<&ReadView>, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>, limit: usize, f: RawVisitor<'_>) -> Result<()> { txn_defaults::visit_range_in_view(self, view, lower, upper, limit, f) }
 
     /// Count live keys in half-open `[start, end)` without decoding tuples.
-    fn count_prefix_range(&self, start: &[u8], end: &[u8]) -> Result<u64> {
-        let mut count = 0u64;
-        for item in self.scan(std::ops::Bound::Included(start), std::ops::Bound::Excluded(end))? {
-            let _ = item?;
-            count += 1;
-        }
-        Ok(count)
-    }
+    fn count_prefix_range(&self, start: &[u8], end: &[u8]) -> Result<u64> { txn_defaults::count_prefix_range(self, start, end) }
 
     /// Reserve a batch of `count` values from a non-cycling, positive-increment `CACHE 1` sequence
     /// in a single mutex lock acquisition. `Ok(None)` = fall back to per-row `seq_nextval`.
@@ -346,28 +250,10 @@ pub trait ExecTxn: KvWrite {
     /// constraint checks and row locks must keep reading the latest version.
     fn view_get(&self, _view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> { self.get(key) }
     /// [`kv_scan_vec`] under the same rule as [`ExecTxn::view_get`].
-    fn view_scan_vec(
-        &self,
-        _view: &ReadView,
-        lower: std::ops::Bound<&[u8]>,
-        upper: std::ops::Bound<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let it: KvIter<'_> = self.scan(lower, upper)?;
-        it.take(limit).collect()
-    }
+    fn view_scan_vec(&self, _view: &ReadView, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> { txn_defaults::scan_limit(self, lower, upper, limit) }
     /// Descending [`ExecTxn::view_scan_vec`]: up to `limit` pairs under `view` in reverse bytewise
     /// order.
-    fn view_scan_rev_vec(
-        &self,
-        _view: &ReadView,
-        lower: std::ops::Bound<&[u8]>,
-        upper: std::ops::Bound<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let it: KvIter<'_> = self.scan_rev(lower, upper)?;
-        it.take(limit).collect()
-    }
+    fn view_scan_rev_vec(&self, _view: &ReadView, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> { txn_defaults::scan_rev_limit(self, lower, upper, limit) }
     /// A snapshot that outlives the statement (amendment exec-statement-snapshot), or `None` when
     /// the adapter has none (its `scan_frozen` then sees the latest writes).
     fn freeze(&mut self) -> Result<Option<FrozenView>> { Ok(None) }
@@ -389,15 +275,7 @@ pub trait ExecTxn: KvWrite {
 
     /// Entries as of the latest commit, merged with this transaction's writes. For constraint checks
     /// that hold a lock excluding concurrent writers of what they read.
-    fn latest_scan_vec(
-        &self,
-        lower: std::ops::Bound<&[u8]>,
-        upper: std::ops::Bound<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let it: KvIter<'_> = self.scan(lower, upper)?;
-        it.take(limit).collect()
-    }
+    fn latest_scan_vec(&self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>, limit: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> { txn_defaults::scan_limit(self, lower, upper, limit) }
 
     /// Read the latest committed data (plus own writes) until [`ExecTxn::end_latest_read`]; see
     /// `Txn::begin_latest_read` (amendment exec-latest-read). `None` when the adapter's reads
@@ -416,19 +294,7 @@ pub trait ExecTxn: KvWrite {
     fn lock_current(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead>;
     /// [`ExecTxn::lock_current`] that fails with 40001 under REPEATABLE READ / SERIALIZABLE when the value
     /// was changed after the transaction's snapshot.
-    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
-        let read = self.lock_current(key, mode, policy)?;
-        match &read {
-            LatestRead::Locked { value, changed: true } if !self.isolation().uses_statement_snapshot() => {
-                Err(if value.is_some() {
-                    pgarbor_core::error::serialization_concurrent_update()
-                } else {
-                    pgarbor_core::error::serialization_concurrent_delete()
-                })
-            }
-            _ => Ok(read),
-        }
-    }
+    fn lock_and_read_latest(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> { txn_defaults::lock_and_read_latest(self, key, mode, policy) }
     /// Whether another transaction that is still running deleted or replaced the row version `v`. A
     /// transaction that only locked it does not count.
     fn ended_by_other(&self, _relid: RelId, _v: &RowHeader) -> bool { false }
@@ -483,13 +349,7 @@ pub trait ExecTxn: KvWrite {
     /// back. A single-session implementation never has to.
     fn speculative_begin(&mut self) -> Result<()> { Ok(()) }
     /// Confirm the speculative insertion (`keep`), or take back its writes and key locks.
-    fn speculative_end(&mut self, keep: bool) -> Result<()> {
-        if keep {
-            Ok(())
-        } else {
-            Err(PgError::internal("this transaction cannot take back a speculative insertion"))
-        }
-    }
+    fn speculative_end(&mut self, keep: bool) -> Result<()> { txn_defaults::speculative_end(keep) }
     /// Show the encoded row behind the unique key `key` of the speculative insertion.
     fn speculative_row(&mut self, _key: &[u8], _rowid: u64, _row: Vec<u8>) {}
     /// Wait out another transaction's speculative insertion of `key`. False when there is none.
@@ -592,12 +452,7 @@ pub trait ExecTxn: KvWrite {
     /// The keys in `[lower, upper)` whose committed value now is not the one in `since`.
     fn changed_keys(&self, _since: &TxnSnapshot, _lower: &[u8], _upper: Option<&[u8]>) -> Result<Vec<Vec<u8>>> { Ok(Vec::new()) }
     /// See `Txn::write_if_unchanged`.
-    fn write_if_unchanged(&mut self, key: &[u8], value: Option<&[u8]>, _unchanged: &[&[u8]]) -> Result<()> {
-        match value {
-            Some(value) => self.put(key, value),
-            None => self.delete(key).map(drop),
-        }
-    }
+    fn write_if_unchanged(&mut self, key: &[u8], value: Option<&[u8]>, _unchanged: &[&[u8]]) -> Result<()> { txn_defaults::write_if_unchanged(self, key, value) }
     /// 55006 when another session is connected to database `oid`, called `name`.
     fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()>;
     /// The latest committed rows of another database, `None` for one that stores none.

@@ -1,4 +1,6 @@
 use super::*;
+use pgarbor_common::{PgError, SqlState};
+use sqlparser::ast::{Expr, ObjectName};
 use crate::extra_stmt::{
     AlterDatabaseAction, AlterDomainAction, AlterMatViewAction,
     AlterSequenceAction, ColumnAttrAction, DatabaseOption, DatabaseOptionValue, DefaultAclObject,

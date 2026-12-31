@@ -342,7 +342,7 @@ fn store(data: &mut Vec<u8>, value: &Datum) -> Option<()> {
 /// A short header where the value fits one, else an aligned four-byte header.
 fn varlena(data: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
     if bytes.len() < 127 {
-        data.push(u8::try_from((bytes.len() + 1) << 1 | 1).ok()?);
+        data.push(u8::try_from(((bytes.len() + 1) << 1) | 1).ok()?);
     } else {
         data.resize(data.len().next_multiple_of(4), 0);
         data.extend_from_slice(&u32::try_from((bytes.len() + 4) << 2).ok()?.to_le_bytes());

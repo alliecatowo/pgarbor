@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result};
+use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result, SqlState};
 
 const META_VERSION: u8 = 1;
 const QUAD_BUCKET_CAP: usize = 16;
@@ -144,19 +144,25 @@ enum QuadNode {
 }
 
 impl QuadNode {
-    fn encode(&self) -> Vec<u8> {
+    fn encode(&self) -> Result<Vec<u8>> {
         match self {
             QuadNode::Leaf(pts) => {
+                let count = u32::try_from(pts.len()).map_err(|_| {
+                    PgError::new(
+                        SqlState::PROGRAM_LIMIT_EXCEEDED,
+                        "SP-GiST quadtree leaf entry count exceeds u32 limit",
+                    )
+                })?;
                 let mut out = Vec::with_capacity(6 + pts.len() * 24);
                 out.push(META_VERSION);
                 out.push(0);
-                out.extend_from_slice(&(pts.len() as u32).to_le_bytes());
+                out.extend_from_slice(&count.to_le_bytes());
                 for &(x, y, rowid) in pts {
                     out.extend_from_slice(&x.to_le_bytes());
                     out.extend_from_slice(&y.to_le_bytes());
                     out.extend_from_slice(&rowid.to_le_bytes());
                 }
-                out
+                Ok(out)
             }
             QuadNode::Inner { px, py, children } => {
                 let mut out = Vec::with_capacity(50);
@@ -167,7 +173,7 @@ impl QuadNode {
                 for &c in children {
                     out.extend_from_slice(&c.to_le_bytes());
                 }
-                out
+                Ok(out)
             }
         }
     }
@@ -243,7 +249,7 @@ fn quad_build_rec(
     let id = *next_id;
     *next_id += 1;
     if pts.len() <= QUAD_BUCKET_CAP || depth >= 32 {
-        kv.put(&quad_node_key(index_oid, col, id), &QuadNode::Leaf(pts).encode())?;
+        kv.put(&quad_node_key(index_oid, col, id), &QuadNode::Leaf(pts).encode()?)?;
         return Ok(id);
     }
     let mut xs: Vec<TotalF64> = pts.iter().map(|p| TotalF64(p.0)).collect();
@@ -259,7 +265,7 @@ fn quad_build_rec(
     // Avoid infinite recursion when all points coincide.
     if buckets.iter().filter(|b| !b.is_empty()).count() <= 1 {
         let all = buckets.into_iter().find(|b| !b.is_empty()).unwrap_or_default();
-        kv.put(&quad_node_key(index_oid, col, id), &QuadNode::Leaf(all).encode())?;
+        kv.put(&quad_node_key(index_oid, col, id), &QuadNode::Leaf(all).encode()?)?;
         return Ok(id);
     }
     let mut children = [0u64; 4];
@@ -268,7 +274,7 @@ fn quad_build_rec(
             children[q] = quad_build_rec(kv, index_oid, col, b, next_id, depth + 1)?;
         }
     }
-    kv.put(&quad_node_key(index_oid, col, id), &QuadNode::Inner { px, py, children }.encode())?;
+    kv.put(&quad_node_key(index_oid, col, id), &QuadNode::Inner { px, py, children }.encode()?)?;
     Ok(id)
 }
 

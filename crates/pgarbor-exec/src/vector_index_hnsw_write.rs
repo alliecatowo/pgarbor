@@ -5,7 +5,7 @@ use std::ops::Bound;
 
 use pgarbor_catalog::index_am::VectorMetric;
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 use super::codec::{elem_distance, node_key, node_key_stack, node_prefix, Elem};
 use super::hnsw_build::{hnsw_build_dense_f32, push_u32_offset, DenseBuildInput};
@@ -77,16 +77,21 @@ pub(super) fn hnsw_build_from_rows(
     let store = MemVecStore::new(info.metric, elems);
     if meta.quant_mode == crate::vector_sq8::QUANT_SQ8 {
         meta.dim = if store.flat_dim > 0 {
-            store.flat_dim as u32
+            u32::try_from(store.flat_dim).map_err(|_| {
+                PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "vector dimension exceeds u32 limit")
+            })?
         } else {
-            store
+            let dim = store
                 .elems
                 .iter()
                 .find_map(|e| match e {
-                    Elem::Dense(v) if !v.is_empty() => Some(v.len() as u32),
+                    Elem::Dense(v) if !v.is_empty() => Some(v.len()),
                     _ => None,
                 })
-                .unwrap_or(0)
+                .unwrap_or(0);
+            u32::try_from(dim).map_err(|_| {
+                PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "vector dimension exceeds u32 limit")
+            })?
         };
     }
     if store.safe_f32 && u32::try_from(n).is_ok() {
@@ -290,7 +295,7 @@ pub(super) fn flush_hnsw_generic(
         for i in 0..n {
             ex.tick(ticks)?;
             keys.extend_from_slice(&node_key_stack(idx_oid, rowids[i]));
-            encode_hnsw_node_into(&mut vals, levels[i], &store.elems[i], &neighbors[i], rowids);
+            encode_hnsw_node_into(&mut vals, levels[i], &store.elems[i], &neighbors[i], rowids)?;
             push_u32_offset(&mut key_offsets, keys.len(), "key")?;
             push_u32_offset(&mut val_offsets, vals.len(), "value")?;
         }
@@ -320,7 +325,7 @@ pub(super) fn flush_hnsw_generic(
             &store.elems[i],
             &neighbors[i],
             rowids,
-        );
+        )?;
         ex.txn().put(&node_key_stack(idx_oid, rowids[i]), &encode_buf)?;
         if meta.quant_mode == crate::vector_sq8::QUANT_SQ8
             && let Elem::Dense(v) = &store.elems[i]
@@ -339,17 +344,26 @@ pub(super) fn encode_hnsw_node_into(
     elem: &Elem,
     layers: &[Vec<usize>],
     rowids: &[u64],
-) {
+) -> Result<()> {
+    let len_u32 = |len: usize, what: &str| {
+        u32::try_from(len).map_err(|_| {
+            PgError::new(
+                SqlState::PROGRAM_LIMIT_EXCEEDED,
+                format!("HNSW node {what} exceeds u32 limit"),
+            )
+        })
+    };
     buf.reserve(4 + elem.encoded_len() + 4 + layers.len() * 16);
     buf.extend_from_slice(&level.to_le_bytes());
     elem.encode_into(buf);
-    buf.extend_from_slice(&(layers.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&len_u32(layers.len(), "layer count")?.to_le_bytes());
     for layer in layers {
-        buf.extend_from_slice(&(layer.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&len_u32(layer.len(), "edge count")?.to_le_bytes());
         for &nb_idx in layer {
             buf.extend_from_slice(&rowids[nb_idx].to_le_bytes());
         }
     }
+    Ok(())
 }
 
 pub(super) fn hnsw_insert_elem(
@@ -371,7 +385,9 @@ pub(super) fn hnsw_insert_elem(
     {
         meta.quant_mode = crate::vector_sq8::QUANT_SQ8;
         if meta.dim == 0 {
-            meta.dim = v.len() as u32;
+            meta.dim = u32::try_from(v.len()).map_err(|_| {
+                PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "vector dimension exceeds u32 limit")
+            })?;
         }
         ex.txn().put(&crate::vector_sq8::sq8_key(idx_oid, rowid), &qb)?;
     }

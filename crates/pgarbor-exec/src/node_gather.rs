@@ -70,7 +70,7 @@ impl Share {
         let (cursor, batches) = &mut *state;
         let taken = cursor.hand_over(ex, buf, BATCH)?;
         if taken {
-            self.place.store(self.scan.ordinal << 48 | *batches, Ordering::Relaxed);
+            self.place.store((self.scan.ordinal << 48) | *batches, Ordering::Relaxed);
             *batches += 1;
         }
         Ok(taken)
@@ -99,7 +99,7 @@ impl Claim {
         }
         let mine = self.claimed == Some(batch);
         if mine {
-            self.share.place.store(self.share.scan.ordinal << 48 | batch, Ordering::Relaxed);
+            self.share.place.store((self.share.scan.ordinal << 48) | batch, Ordering::Relaxed);
         }
         mine
     }

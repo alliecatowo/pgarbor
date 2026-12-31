@@ -59,7 +59,7 @@ impl Compression {
             return None;
         }
         let mut out = Vec::with_capacity(data.len() + 4);
-        out.extend_from_slice(&(length | method << 30).to_le_bytes());
+        out.extend_from_slice(&(length | (method << 30)).to_le_bytes());
         out.extend_from_slice(&data);
         Some(out)
     }
@@ -131,7 +131,7 @@ pub fn content(env: &dyn TypeEnv, d: &Datum) -> Result<Option<Vec<u8>>> {
             out.extend_from_slice(&(v.lexemes().len() as i32).to_le_bytes());
             let mut words: Vec<u8> = Vec::new();
             for l in v.lexemes() {
-                let entry = u32::from(!l.positions.is_empty()) | (l.word.len() as u32) << 1 | (words.len() as u32) << 12;
+                let entry = u32::from(!l.positions.is_empty()) | ((l.word.len() as u32) << 1) | ((words.len() as u32) << 12);
                 out.extend_from_slice(&entry.to_le_bytes());
                 words.extend_from_slice(l.word.as_bytes());
                 if !l.positions.is_empty() {
@@ -211,7 +211,7 @@ fn numeric(n: &Numeric, out: &mut Vec<u8>) {
     if scale <= 63 && (-64..=63).contains(&weight) {
         let sign = if negative { 0x2000 } else { 0 };
         let below = if weight < 0 { 0x40 } else { 0 };
-        out.extend_from_slice(&(0x8000 | sign | scale << 7 | below | (weight as u16 & 0x3F)).to_le_bytes());
+        out.extend_from_slice(&(0x8000 | sign | (scale << 7) | below | (weight as u16 & 0x3F)).to_le_bytes());
     } else {
         out.extend_from_slice(&((if negative { 0x4000 } else { 0 }) | (scale & 0x3FFF)).to_le_bytes());
         out.extend_from_slice(&(weight as i16).to_le_bytes());
@@ -316,7 +316,7 @@ pub fn pglz_compress(data: &[u8], always: bool) -> Option<Vec<u8>> {
     };
     let hash = |p: usize| {
         let byte = |i: usize| usize::from(data[p + i]);
-        let n = if data.len() - p >= 4 { byte(0) << 6 ^ byte(1) << 4 ^ byte(2) << 2 ^ byte(3) } else { byte(0) };
+        let n = if data.len() - p >= 4 { (byte(0) << 6) ^ (byte(1) << 4) ^ (byte(2) << 2) ^ byte(3) } else { byte(0) };
         n & (buckets - 1)
     };
     // The positions with the same hash, newest first. Those out of reach of an offset are never followed.
@@ -397,7 +397,7 @@ pub fn pglz_decompress(data: &[u8], size: usize, complete: bool) -> Option<Vec<u
                 let (first, second) = (*data.get(at)?, *data.get(at + 1)?);
                 at += 2;
                 let mut length = usize::from(first & 0x0f) + 3;
-                let offset = usize::from(first & 0xf0) << 4 | usize::from(second);
+                let offset = (usize::from(first & 0xf0) << 4) | usize::from(second);
                 if length == 18 {
                     length += usize::from(*data.get(at)?);
                     at += 1;
@@ -431,7 +431,7 @@ fn lz4(data: &[u8]) -> Vec<u8> {
         if short {
             (word(p).wrapping_mul(2_654_435_761) >> 19) as usize
         } else {
-            let five = u64::from(word(p)) | u64::from(data.get(p + 4).copied().unwrap_or(0)) << 32;
+            let five = u64::from(word(p)) | (u64::from(data.get(p + 4).copied().unwrap_or(0)) << 32);
             ((five << 24).wrapping_mul(889_523_592_379) >> 52) as usize
         }
     };

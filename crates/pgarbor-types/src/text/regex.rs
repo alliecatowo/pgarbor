@@ -204,16 +204,16 @@ pub fn parse_flags(flags: &str) -> Result<RegexFlags> {
 
 fn flag_bits(f: &RegexFlags) -> u16 {
     (f.case_insensitive as u16)
-        | (f.global as u16) << 1
-        | (f.newline_sensitive as u16) << 2
-        | (f.partial_newline as u16) << 3
-        | (f.inverse_partial_newline as u16) << 4
-        | (f.expanded as u16) << 5
-        | (f.literal as u16) << 6
-        | (f.basic as u16) << 7
-        | (f.ctype as u16) << 8
+        | ((f.global as u16) << 1)
+        | ((f.newline_sensitive as u16) << 2)
+        | ((f.partial_newline as u16) << 3)
+        | ((f.inverse_partial_newline as u16) << 4)
+        | ((f.expanded as u16) << 5)
+        | ((f.literal as u16) << 6)
+        | ((f.basic as u16) << 7)
+        | ((f.ctype as u16) << 8)
         // Encodings are numbered below 64.
-        | (f.byte_order.map_or(0, |e| e as u16 + 1)) << 10
+        | ((f.byte_order.map_or(0, |e| e as u16 + 1)) << 10)
 }
 
 // ---------------------------------------------------------------------------------------------

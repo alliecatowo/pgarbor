@@ -15,7 +15,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result};
+use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result, SqlState};
 
 #[path = "gist_bounds.rs"]
 mod bounds;
@@ -49,11 +49,14 @@ impl GistNode {
         self.entries.iter().map(|e| e.bounds).reduce(Bounds2D::union)
     }
 
-    fn encode(&self) -> Vec<u8> {
+    fn encode(&self) -> Result<Vec<u8>> {
+        let count = u32::try_from(self.entries.len()).map_err(|_| {
+            PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "GiST node entry count exceeds u32 limit")
+        })?;
         let mut out = Vec::with_capacity(6 + self.entries.len() * 40);
         out.push(META_VERSION);
         out.push(if self.is_leaf { NODE_LEAF } else { NODE_INTERNAL });
-        out.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
         for e in &self.entries {
             out.extend_from_slice(&e.bounds.min_x.to_le_bytes());
             out.extend_from_slice(&e.bounds.min_y.to_le_bytes());
@@ -61,7 +64,7 @@ impl GistNode {
             out.extend_from_slice(&e.bounds.max_y.to_le_bytes());
             out.extend_from_slice(&e.ptr.to_le_bytes());
         }
-        out
+        Ok(out)
     }
 
     fn decode(bytes: &[u8]) -> Result<GistNode> {
@@ -167,7 +170,7 @@ fn read_node(kv: &dyn KvRead, index_oid: Oid, col: u8, node_id: u64) -> Result<G
 }
 
 fn write_node(kv: &mut dyn KvWrite, index_oid: Oid, col: u8, node_id: u64, node: &GistNode) -> Result<()> {
-    kv.put(&node_key(index_oid, col, node_id), &node.encode())
+    kv.put(&node_key(index_oid, col, node_id), &node.encode()?)
 }
 
 /// Bulk-build a balanced R-tree via Sort-Tile-Recursive (STR) packing for minimal MBR overlap.

@@ -165,7 +165,7 @@ pub fn ts_stat(types: &[u32], rows: &[Vec<Datum>], weights: Option<&str>) -> TsR
         return Err(invalid("ts_stat query must return one tsvector column"));
     }
     let mask = weights.map(|w| {
-        w.bytes().filter_map(|c| weight_code(c).ok()).fold(0u8, |m, w| m | 1 << w)
+        w.bytes().filter_map(|c| weight_code(c).ok()).fold(0u8, |m, w| m | (1 << w))
     });
     let mut stats: BTreeMap<String, (i32, i32)> = BTreeMap::new();
     for row in rows {

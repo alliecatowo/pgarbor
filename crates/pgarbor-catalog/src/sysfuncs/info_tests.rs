@@ -1,7 +1,8 @@
 use super::*;
+use super::info_def::split_top_level_commas;
 use crate::session::NullSessionInfo;
 use crate::testing;
-use pgarbor_types::IoConfig;
+use pgarbor_types::{catalog_data, IoConfig};
 
 fn run(name: &str, args: &[Datum]) -> Result<Datum> {
     let (_kv, env) = testing::bootstrapped()?;
