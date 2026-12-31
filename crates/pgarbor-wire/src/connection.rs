@@ -17,6 +17,18 @@ use crate::limits::{ConnGuard, ConnReject, ConnTier};
 use crate::shared::Shared;
 use crate::transport::Stream;
 
+#[path = "connection_log.rs"]
+mod connection_log;
+
+pub(crate) use connection_log::log_replication_command;
+use connection_log::{
+    apply_auth_delay, audit_auth, escape_log_controls, fatal_state, format_peer_host,
+    log_connection_authorized, log_disconnection, sanitize_masking_branch_error,
+    server_log_connections, server_log_hostname, trace_negotiation,
+};
+#[cfg(test)]
+use connection_log::{format_masking_branch_error_log, lookup_hosts_content};
+
 /// Run one connection to completion. `_threads_permit` is released on every return or unwind.
 pub fn serve_connection(shared: Arc<Shared>, stream: Stream, _threads_permit: ConnGuard) {
     let conn_id = shared.next_conn_id();
@@ -61,48 +73,10 @@ fn inc_error(shared: &Shared) {
     if let Some(m) = &shared.config.metrics { m.inc_errors(); }
 }
 
-fn audit_auth(shared: &Shared, event: &str, user: &str, database: &str, branch: &str, peer: &crate::transport::PeerInfo, detail: &str) {
-    let Some(audit) = &shared.config.audit_log else { return };
-    let client = peer.addr.map_or_else(|| "local".to_owned(), |a| a.to_string());
-    let _ = audit.append(crate::audit_log::AuditEvent {
-        event: event.to_owned(),
-        user: user.to_owned(),
-        database: database.to_owned(),
-        branch: branch.to_owned(),
-        client,
-        detail: detail.to_owned(),
-    });
-}
-
 fn send_fatal(io: &mut ConnIo, error: PgError) {
     let fatal = error.with_severity(Severity::Fatal);
     let _ = io.send(&crate::error_fields::error_message(&fatal));
     let _ = io.flush();
-}
-
-fn fatal_state(state: SqlState, message: impl Into<String>) -> PgError {
-    PgError::new(state, message).with_severity(Severity::Fatal)
-}
-
-fn escape_log_controls(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        if crate::auth::oidc::is_forbidden_kid_char(ch) { out.extend(ch.escape_default()); } else { out.push(ch); }
-    }
-    out
-}
-
-fn format_masking_branch_error_log(conn_id: u64, id: pgarbor_common::BranchId, error: &PgError) -> String {
-    format!("pgarbor-wire: connection {conn_id} failed to resolve branch {id} for masking: {}", escape_log_controls(&error.to_string()))
-}
-
-fn sanitize_masking_branch_error(
-    conn_id: u64,
-    id: pgarbor_common::BranchId,
-    error: &PgError,
-) -> PgError {
-    eprintln!("{}", format_masking_branch_error_log(conn_id, id, error));
-    fatal_state(SqlState::INTERNAL_ERROR, "cannot resolve branch name for masking")
 }
 
 fn register_session_branch(
@@ -123,148 +97,6 @@ fn register_session_branch(
     };
     let reg_branch_id = resolved_branch_id.map(|id| id.to_hyphenated());
     shared.registry.set_session_branch(conn_id, &reg_branch_name, reg_branch_id.as_deref());
-}
-
-fn server_log_connections(shared: &Shared) -> pgarbor::guc_derive::LogConnections {
-    shared
-        .server_setting("log_connections")
-        .and_then(|v| pgarbor::guc_derive::parse_log_connections(&v).ok())
-        .unwrap_or_default()
-}
-
-fn server_log_hostname(shared: &Shared) -> bool {
-    shared
-        .server_setting("log_hostname")
-        .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten())
-        .unwrap_or(false)
-}
-
-fn canonical_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
-    match ip {
-        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, std::net::IpAddr::V4),
-        other => other,
-    }
-}
-
-/// Safe, non-blocking hosts-file lookup for `log_hostname = on` (avoids `unsafe` FFI and DNS hangs).
-fn lookup_hosts_content(contents: &str, ip: std::net::IpAddr) -> Option<String> {
-    let target = canonical_ip(ip);
-    for raw in contents.lines() {
-        let line = raw.split('#').next().unwrap_or("");
-        let mut parts = line.split_whitespace();
-        let Some(addr_str) = parts.next() else { continue };
-        let Ok(entry_ip) = addr_str.parse::<std::net::IpAddr>() else { continue };
-        if canonical_ip(entry_ip) == target
-            && let Some(name) = parts.next().filter(|h| !h.is_empty())
-        {
-            return Some(name.to_owned());
-        }
-    }
-    None
-}
-
-fn reverse_dns(ip: std::net::IpAddr) -> Option<String> {
-    use std::io::Read as _;
-    const MAX_HOSTS_BYTES: u64 = 1024 * 1024;
-    #[cfg(unix)]
-    let path = "/etc/hosts";
-    #[cfg(windows)]
-    let path = r"C:\Windows\System32\drivers\etc\hosts";
-    #[cfg(not(any(unix, windows)))]
-    return None;
-    let file = std::fs::File::open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    let mut contents = String::new();
-    file.take(MAX_HOSTS_BYTES).read_to_string(&mut contents).ok()?;
-    lookup_hosts_content(&contents, ip)
-}
-
-fn format_peer_host(peer: &crate::transport::PeerInfo, log_hostname: bool) -> String {
-    if peer.is_unix {
-        "host=[local]".to_owned()
-    } else if let Some(sock_addr) = peer.addr {
-        let label = if log_hostname {
-            reverse_dns(sock_addr.ip())
-                .map(|h| escape_log_controls(&h))
-                .unwrap_or_else(|| sock_addr.ip().to_string())
-        } else {
-            sock_addr.ip().to_string()
-        };
-        format!("host={label} port={}", sock_addr.port())
-    } else {
-        "host=[local]".to_owned()
-    }
-}
-
-fn log_connection_authorized(
-    shared: &Shared,
-    session: &pgarbor::Session,
-    fallback: pgarbor::guc_derive::LogConnections,
-) -> pgarbor::guc_derive::LogConnections {
-    let cfg = session
-        .setting("log_connections")
-        .ok()
-        .and_then(|v| pgarbor::guc_derive::parse_log_connections(&v).ok())
-        .unwrap_or(fallback);
-    if cfg.authorization {
-        let u = escape_log_controls(session.user_name());
-        let d = escape_log_controls(session.database_name());
-        let app = session.setting("application_name").unwrap_or_default();
-        if app.is_empty() {
-            shared.db.server_log(&format!("LOG:  connection authorized: user={u} database={d}"));
-        } else {
-            let a = escape_log_controls(&app);
-            shared.db.server_log(&format!("LOG:  connection authorized: user={u} database={d} application_name={a}"));
-        }
-    }
-    cfg
-}
-
-fn log_disconnection(
-    session: &pgarbor::Session,
-    peer: &crate::transport::PeerInfo,
-    conn_start: Instant,
-) {
-    if session.setting("log_disconnections").ok().as_deref() != Some("on") {
-        return;
-    }
-    let ms = conn_start.elapsed().as_millis();
-    let h = ms / 3_600_000;
-    let m = (ms / 60_000) % 60;
-    let s = (ms / 1_000) % 60;
-    let rem = ms % 1_000;
-    let user = escape_log_controls(session.user_name());
-    let db = escape_log_controls(session.database_name());
-    let log_hostname = session
-        .setting("log_hostname")
-        .ok()
-        .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten())
-        .unwrap_or(false);
-    let host = format_peer_host(peer, log_hostname);
-    session.database().server_log(&format!(
-        "LOG:  disconnection: session time: {h}:{m:02}:{s:02}.{rem:03} user={user} database={db} {host}"
-    ));
-}
-
-pub(crate) fn log_replication_command(shared: &Shared, session: &pgarbor::Session, cmd: &str) {
-    let enabled = session
-        .setting("log_replication_commands")
-        .ok()
-        .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten())
-        .or_else(|| {
-            shared
-                .server_setting("log_replication_commands")
-                .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten())
-        })
-        .unwrap_or(false);
-    if enabled {
-        shared.db.server_log(&format!(
-            "LOG:  received replication command: {}",
-            escape_log_controls(cmd)
-        ));
-    }
 }
 
 fn run_replication_session(
@@ -427,24 +259,6 @@ fn acquire_session_slot(
 pub fn run_connection(shared: &Arc<Shared>, stream: Stream) -> WireResult<()> {
     let conn_id = shared.next_conn_id();
     run_connection_inner(shared, stream, conn_id)
-}
-
-fn trace_negotiation(shared: &Shared, phase: &str) {
-    let on = shared.server_setting("trace_connection_negotiation")
-        .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten()).unwrap_or(false);
-    if on { shared.db.server_log(&format!("LOG:  connection negotiation: {phase}")); }
-}
-
-fn apply_auth_delay(shared: &Shared, guc_name: &str) {
-    let Some(secs) = shared.server_setting(guc_name)
-        .and_then(|v| pgarbor::guc_def::find_def(guc_name).and_then(|d| pgarbor::guc_value::parse_int(d, &v).ok()))
-        .filter(|&s| s > 0) else { return };
-    let cap = if guc_name == "pre_auth_delay" { 60 } else { 2147 };
-    let until = Instant::now() + std::time::Duration::from_secs((secs as u64).min(cap));
-    while !shared.is_stopping() {
-        let Some(rem) = until.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { break };
-        std::thread::sleep(rem.min(std::time::Duration::from_millis(50)));
-    }
 }
 
 fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> WireResult<()> {
