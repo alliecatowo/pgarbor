@@ -289,9 +289,9 @@ fn level_events(ctx: &BindContext, chain: &ViewChain, i: usize, include_triggers
         let inner = match mapped {
             Some(mapped) => level_events(ctx, chain, i + 1, include_triggers, Some(mapped)),
             None => {
-                let columns = level.col_map.iter().copied().filter(Option::is_some);
+                let columns = level.col_map.iter().copied().flatten();
                 let none = level_events(ctx, chain, i + 1, include_triggers, Some(None));
-                columns.fold(none, |all, c| all | level_events(ctx, chain, i + 1, include_triggers, Some(c)))
+                columns.fold(none, |all, c| all | level_events(ctx, chain, i + 1, include_triggers, Some(Some(c))))
             }
         };
         events |= auto & inner;
