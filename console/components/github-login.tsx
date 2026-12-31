@@ -71,7 +71,13 @@ export function LoginMethods({
           }, "Password saved. You can now sign in with your PGArbor username.");
         }}
       >
-        <h2 className="font-semibold">Add a password</h2>
+        <h2
+          id="initial-password"
+          tabIndex={-1}
+          className="font-semibold scroll-mt-24"
+        >
+          Add a password
+        </h2>
         <small>
           Set a password of at least 15 characters for account recovery,
           workflow connections and account deletion.

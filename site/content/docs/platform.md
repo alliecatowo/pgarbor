@@ -41,7 +41,9 @@ The pilot accepts up to 100 accounts. Each account can store one project of up t
 
 ### Recover a forgotten password
 
-**Save a recovery code before you need it.** In [Projects](/console), open **Account security → Password recovery**. Confirm your current password and choose **Create recovery code**. Save the code and your username somewhere private, separate from your password. Anyone with both can take over your account. Select **I saved my code** to hide it. PGArbor shows the code once.
+**Check your sign-in options.** In **Account security**, review the registered passkey count, GitHub connection and recovery code expiry. Choose **Review sessions** to check active browsers. Before adding a passkey, choose a label such as **Password manager** or **Backup key**. A label is a reminder, not proof of which device holds a key. Synced keys may work on several devices.
+
+**Save a recovery code before you need it.** In [Projects](/console), open **Account security → Review recovery**. Confirm your current password and choose **Create recovery code**. Save the code and your username somewhere private, separate from your password. Anyone with both can take over your account. Select **I saved my code** to hide it. PGArbor shows the code once.
 
 - You can have one active code. It works once and expires after 180 days. Check its expiry in Account security.
 - **Replace recovery code** invalidates the previous one immediately. **Revoke code** removes it without issuing a replacement. Changing your password invalidates the code too.

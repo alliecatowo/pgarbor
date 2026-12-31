@@ -32,6 +32,12 @@ try {
   await click("Create free account");
   await click("Account security");
   created = true;
+  const summary = page.getByRole("region", { name: "Sign-in and recovery" });
+  await expect(summary).toContainText("0 registered");
+  await click("Review sessions");
+  await expect(page.locator("#security-sessions")).toBeFocused();
+  await click("Review recovery");
+  await expect(page.locator("#password-recovery")).toBeFocused();
   await fill("Confirm password for recovery", password);
   const issued = page.waitForResponse((r) =>
     r.url().endsWith("/api/free/security/recovery"),
@@ -45,6 +51,7 @@ try {
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
     320,
   );
+  await expect(summary).toContainText("Expires");
   await click("I saved my code");
   await click("Sign out");
   await click("Forgot password?");
@@ -65,6 +72,7 @@ try {
   await click("Sign in");
   await click("Account security");
   await page.getByText(/No active code/).waitFor();
+  await expect(summary).toContainText("None");
   await click("Security history");
   const history = page.getByRole("dialog");
   await expect(
@@ -106,6 +114,42 @@ try {
     "Review security history",
   );
   await guide.close();
+  await page.keyboard.press("Escape");
+  const cdp = await ctx.newCDPSession(page);
+  await cdp.send("WebAuthn.enable");
+  await cdp.send("WebAuthn.addVirtualAuthenticator", {
+    options: {
+      protocol: "ctap2",
+      transport: "internal",
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      automaticPresenceSimulation: true,
+    },
+  });
+  await page.getByLabel("Passkey label (optional)").selectOption("Backup key");
+  await click("Add a passkey");
+  await expect(summary).toContainText("1 registered", { timeout: 20000 });
+  await click("Sign out");
+  await click("Sign in with passkey");
+  await click("Account security");
+  await expect(summary).toContainText("1 registered");
+  const key = page
+    .getByText("Backup key", { exact: true })
+    .filter({ visible: true });
+  await expect(key).toBeVisible();
+  let prompt = "";
+  page.once("dialog", async (d) => {
+    prompt = d.message();
+    await d.accept();
+  });
+  await click("Remove");
+  await expect(summary).toContainText("0 registered");
+  expect(prompt).toContain("Backup key");
+  await expect(key).toHaveCount(0);
+  console.log(
+    "Named passkey enrollment, sign-in, removal and recovery summary passed",
+  );
   console.log(
     "Mobile recovery, fresh sign-in, filtered security history and private export passed",
   );

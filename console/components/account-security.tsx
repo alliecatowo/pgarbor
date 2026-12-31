@@ -34,8 +34,9 @@ export function AccountSecurity({
   owner: string;
   busy: boolean;
   perform: (action: () => Promise<void>) => Promise<void>;
-  add: () => Promise<void>;
+  add: (name?: string) => Promise<void>;
 }) {
+  const [label, setLabel] = useState("");
   const [passwordVersion, rotate] = useState(0);
   const [info, setInfo] = useState<Security | null>(null);
   const [message, setMessage] = useState("");
@@ -105,6 +106,82 @@ export function AccountSecurity({
               {message}
             </p>
           )}
+          <section
+            aria-label="Sign-in and recovery"
+            className="grid gap-3 rounded-xl border bg-emerald-50/50 p-3"
+          >
+            <h2 className="font-semibold">Sign-in and recovery</h2>
+            <dl className="grid gap-2 text-xs">
+              {[
+                ["Password", info.password ? "Set" : "Not set"],
+                ["Passkeys", String(info.passkeys.length) + " registered"],
+                [
+                  "GitHub",
+                  info.linked
+                    ? info.github
+                      ? "Linked"
+                      : "Linked · unavailable"
+                    : "Not linked",
+                ],
+                ...(info.email
+                  ? [
+                      [
+                        "Email address",
+                        info.email.address ? "Verified" : "Not verified",
+                      ],
+                    ]
+                  : []),
+                [
+                  "Recovery code",
+                  info.recoveryExpires
+                    ? "Expires " +
+                      new Date(info.recoveryExpires * 1000).toLocaleDateString()
+                    : "None",
+                ],
+              ].map(([title, detail]) => (
+                <div
+                  key={title}
+                  className="flex flex-wrap justify-between gap-1"
+                >
+                  <dt>{title}</dt>
+                  <dd className="font-medium">{detail}</dd>
+                </div>
+              ))}
+            </dl>
+            <p className="text-xs">
+              {!info.password
+                ? "Set a password within ten minutes of signing in to enable password recovery."
+                : !info.recoveryExpires
+                  ? "Save a one-time code while you know your password. A passkey can sign you in, but it cannot reset a forgotten password."
+                  : "Keep your username and code separate from your password. A password change invalidates the code."}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() =>
+                  document
+                    .getElementById(
+                      info.password ? "password-recovery" : "initial-password",
+                    )
+                    ?.focus()
+                }
+              >
+                {info.password ? "Review recovery" : "Go to password setup"}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={() =>
+                  document.getElementById("security-sessions")?.focus()
+                }
+              >
+                Review sessions
+              </Button>
+            </div>
+          </section>
           <SecurityHistory owner={owner} disabled={busy} />
           <div className="grid gap-2">
             <h2 className="font-semibold">Passkeys</h2>
@@ -114,7 +191,7 @@ export function AccountSecurity({
                 key={key.id}
               >
                 <div className="min-w-0 break-all">
-                  {key.name || "Passkey " + (i + 1)}
+                  <span>{key.name || "Passkey " + (i + 1)}</span>
                   {key.createdAt && (
                     <div className="text-xs text-muted-foreground">
                       Added {new Date(key.createdAt).toLocaleString()}
@@ -128,7 +205,9 @@ export function AccountSecurity({
                   onClick={() => {
                     if (
                       confirm(
-                        "Remove this passkey? Make sure you have another way to sign in.",
+                        "Remove " +
+                          (key.name || "Passkey " + (i + 1)) +
+                          "? Make sure you have another way to sign in.",
                       )
                     )
                       update(
@@ -141,17 +220,52 @@ export function AccountSecurity({
                 </Button>
               </div>
             ))}
+            <label className="grid gap-1 text-xs">
+              Passkey label (optional)
+              <select
+                className="w-full rounded-md border bg-background p-2 text-sm"
+                value={label}
+                disabled={busy}
+                onChange={(e) => setLabel(e.target.value)}
+              >
+                <option value="">Automatic</option>
+                {[
+                  "Phone",
+                  "Tablet",
+                  "Laptop",
+                  "Desktop",
+                  "Password manager",
+                  "Security key",
+                  "Backup key",
+                ].map((name) => (
+                  <option key={name}>{name}</option>
+                ))}
+              </select>
+            </label>
+            <p className="text-xs text-muted-foreground">
+              Choose a label you’ll recognize later. A passkey may sync across
+              devices.
+            </p>
             <Button
               variant="outline"
               disabled={busy}
-              onClick={() => update(add, "Passkey added")}
+              onClick={() =>
+                update(async () => {
+                  await add(label || undefined);
+                  setLabel("");
+                }, "Passkey added")
+              }
             >
               <Fingerprint />
               Add a passkey
             </Button>
           </div>
           <div className="grid gap-2 border-t pt-3">
-            <h2 className="font-semibold">
+            <h2
+              id="security-sessions"
+              tabIndex={-1}
+              className="font-semibold scroll-mt-24"
+            >
               Active sessions ({info.sessions.length})
             </h2>
             <p className="text-xs text-muted-foreground">
