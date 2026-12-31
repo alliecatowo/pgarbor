@@ -49,6 +49,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
           <Link href="/cloud/">Cloud</Link>
           <Link href="/previews/">Database previews</Link>
           <Link href="/teams/">Teams</Link>
+          <Link href="/enterprise/">Enterprise</Link>
           <Link href="/templates/">Starter databases</Link>
           <Link href="/use-cases/">Use cases</Link>
           <Link href="/integrations/">Integrations</Link>

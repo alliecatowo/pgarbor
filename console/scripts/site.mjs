@@ -54,6 +54,7 @@ try {
       "cloud",
       "previews",
       "teams",
+      "enterprise",
       "features",
       "use-cases",
       "integrations",
@@ -356,7 +357,8 @@ try {
       await file.delete();
       return report;
     };
-    expect(await readEstimate()).toMatchObject({
+    const overCapacity = await readEstimate();
+    expect(overCapacity).toMatchObject({
       recommended: null,
       twelveMonthCents: null,
     });
@@ -367,7 +369,8 @@ try {
     );
     await expect(plans).toContainText("$348 for 12 months");
     await plans.getByRole("button", { name: "Yearly" }).click();
-    expect(await readEstimate()).toMatchObject({
+    const annualEstimate = await readEstimate();
+    expect(annualEstimate).toMatchObject({
       proposed: true,
       term: "year",
       recommended: "team",
@@ -397,6 +400,60 @@ try {
     await plans.getByRole("button", { name: "Reset example" }).click();
     await expect(workload).not.toBeChecked();
     await expect(plans).toContainText("$144 for 12 months");
+    await page.getByRole("link", { name: "Plan an evaluation →" }).click();
+    const planner = page.getByRole("region", { name: "Evaluation planner" });
+    const upload = (value) =>
+      planner
+        .getByLabel("Load estimate JSON")
+        .setInputFiles({
+          name: "pgarbor-estimate.json",
+          mimeType: "application/json",
+          buffer: Buffer.from(JSON.stringify(value)),
+        });
+    await upload({
+      ...annualEstimate,
+      recommended: "builder",
+      twelveMonthCents: 1,
+      notes: "private-canary",
+    });
+    await expect(planner).toContainText("Team proposal · $290 for 12 months");
+    await planner.getByLabel("Organization SSO").check();
+    await expect(planner.getByRole("status")).toHaveText(
+      "Resolve open questions",
+    );
+    await planner.getByLabel("Production workloads").check();
+    await expect(planner.getByRole("status")).toHaveText("Hold rollout");
+    await layout();
+    const [brief] = await Promise.all([
+      page.waitForEvent("download"),
+      planner.getByRole("button", { name: "Download brief" }).click(),
+    ]);
+    const content = readFileSync(await brief.path(), "utf8");
+    await brief.delete();
+    expect(content).toContain("Organization SSO · Needs setup");
+    expect(content).toContain("Production workloads · Blocked");
+    expect(content).toContain("Team proposal · $290");
+    expect(content).not.toContain("private-canary");
+    await upload(overCapacity);
+    await expect(planner).toContainText(
+      "Backup days · 8 requested, 7 proposed",
+    );
+    await upload({
+      ...annualEstimate,
+      requirements: { ...annualEstimate.requirements, members: -1 },
+    });
+    await expect(planner.getByRole("alert")).toContainText(
+      "valid PGArbor estimate",
+    );
+    await expect(planner).not.toContainText("Backup days · 8");
+    await planner.getByRole("button", { name: "Reset" }).click();
+    await expect(planner.getByRole("status")).toHaveText(
+      "Plan a development trial",
+    );
+    console.log(
+      width,
+      "Enterprise requirements, capacity recalculation, malformed import and private brief passed",
+    );
     console.log(
       width,
       "Retention, peak concurrency, projected usage, annual estimate export and reset passed",
