@@ -177,11 +177,16 @@ pub(super) fn configure_hba_and_tls(
         (_, Some(ClientCertArg::VerifyCa)) => Some(ClientCert::VerifyCa),
         (_, None) => None,
     };
+    cfg.tcp_keepalive = pgarbor_wire::tcp_keepalive::TcpKeepaliveConfig::from_settings(
+        settings.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    )
+    .map_err(|e| CliError::refused(e.into_inner().message))?;
     if setting("ssl") == Some("on") {
         let cert = Path::new(setting("ssl_cert_file").unwrap_or("server.crt"));
         let key = Path::new(setting("ssl_key_file").unwrap_or("server.key"));
         let minimum = setting("ssl_min_protocol_version").unwrap_or("TLSv1.2");
-        let crl = setting("ssl_crl_file").map(Path::new);
+        let crl = setting("ssl_crl_file").filter(|s| !s.trim().is_empty()).map(Path::new);
+        let crl_dir = setting("ssl_crl_dir").filter(|s| !s.trim().is_empty()).map(Path::new);
         if let Some(v) = setting("ssl_ciphers") {
             cfg.cipher_policy.ssl_ciphers = v.to_owned();
         }
@@ -193,16 +198,19 @@ pub(super) fn configure_hba_and_tls(
         {
             cfg.cipher_policy.prefer_server_ciphers = b;
         }
-        if crl.is_some() && policy.is_none() && !hba_certs {
-            return Err(CliError::refused("ssl_crl_file requires --clientcert or --auth cert"));
+        if (crl.is_some() || crl_dir.is_some()) && policy.is_none() && !hba_certs {
+            let msg = if crl_dir.is_some() && crl.is_none() {
+                "ssl_crl_dir requires --clientcert or --auth cert"
+            } else {
+                "ssl_crl_file requires --clientcert or --auth cert"
+            };
+            return Err(CliError::refused(msg));
         }
+        let crls = pgarbor_wire::tls::CrlSources { file: crl, dir: crl_dir };
         match (policy, setting("ssl_ca_file")) {
-            (None, Some(ca)) if hba_certs => cfg.require_hba_tls(cert, key, minimum, Path::new(ca), crl),
+            (None, Some(ca)) if hba_certs => cfg.require_hba_tls_with_crls(cert, key, minimum, Path::new(ca), crls),
             (None, None) if hba_certs => return Err(CliError::refused("hba_file certificate rules require -c ssl_ca_file=FILE")),
-            (Some(mode), Some(ca)) => match crl {
-                Some(file) => cfg.require_mutual_tls_with_crl(cert, key, minimum, Path::new(ca), mode, file),
-                None => cfg.require_mutual_tls(cert, key, minimum, Path::new(ca), mode),
-            },
+            (Some(mode), Some(ca)) => cfg.require_mutual_tls_with_crls(cert, key, minimum, Path::new(ca), mode, crls),
             (Some(_), None) => return Err(CliError::refused("client certificates require -c ssl_ca_file=FILE")),
             (None, Some(_)) => return Err(CliError::refused("ssl_ca_file requires --clientcert or --auth cert")),
             (None, None) => cfg.require_tls(cert, key, minimum),
@@ -213,6 +221,7 @@ pub(super) fn configure_hba_and_tls(
         "ssl_min_protocol_version",
         "ssl_ca_file",
         "ssl_crl_file",
+        "ssl_crl_dir",
         "ssl_ciphers",
         "ssl_tls13_ciphers",
         "ssl_prefer_server_ciphers",
@@ -530,6 +539,7 @@ mod tests {
             ("ssl_ciphers", "HIGH:!CHACHA20"),
             ("ssl_tls13_ciphers", "TLS_AES_256_GCM_SHA384"),
             ("ssl_prefer_server_ciphers", "off"),
+            ("ssl_crl_dir", "/tmp/crls"),
         ] {
             let mut cfg = pgarbor_wire::ServerConfig::loopback("main");
             let err = configure_hba_and_tls(&opts, &[(name.into(), val.into())], &mut cfg)

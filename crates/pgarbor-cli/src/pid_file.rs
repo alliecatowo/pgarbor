@@ -117,20 +117,67 @@ impl Drop for PidFileGuard {
 /// and removing the file on drop or explicit [`Self::remove`].
 pub struct ExternalPidFileGuard(Option<PathBuf>);
 
+fn normalize_pid_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(path)).unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canonical) = std::fs::canonicalize(&abs) {
+        return canonical;
+    }
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    abs
+}
+
 impl ExternalPidFileGuard {
     pub fn create(path: impl Into<PathBuf>) -> Result<Self, CliError> {
-        let path = path.into();
+        Self::create_inner(path.into(), None)
+    }
+
+    /// Create an `external_pid_file` guard after verifying it does not resolve to the same path
+    /// as `postmaster_pid`.
+    pub fn create_with_conflict_check(
+        path: impl Into<PathBuf>,
+        postmaster_pid: &Path,
+    ) -> Result<Self, CliError> {
+        Self::create_inner(path.into(), Some(postmaster_pid))
+    }
+
+    fn create_inner(path: PathBuf, postmaster_pid: Option<&Path>) -> Result<Self, CliError> {
         if path.as_os_str().is_empty() {
             return Err(CliError::refused("external_pid_file must not be empty"));
         }
+        if let Some(pm) = postmaster_pid
+            && normalize_pid_path(&path) == normalize_pid_path(pm)
+        {
+            return Err(CliError::refused(format!(
+                "external_pid_file \"{}\" conflicts with lock file \"{}\"",
+                path.display(),
+                pm.display()
+            )));
+        }
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        // Do not truncate before tightening permissions on a pre-existing file.
+        options.write(true).create(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let text = format!("{}\n", std::process::id());
         options
             .open(&path)
-            .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
+            .and_then(|mut f| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                }
+                f.set_len(0)?;
+                f.write_all(text.as_bytes()).and_then(|()| f.sync_all())
+            })
             .map_err(|e| {
                 CliError::refused(format!("could not write external_pid_file \"{}\": {e}", path.display()))
             })?;
@@ -231,5 +278,44 @@ mod tests {
         }
         assert!(!pid_path2.exists());
         assert!(ExternalPidFileGuard::create("").is_err());
+    }
+
+    #[test]
+    fn external_pid_file_refuses_postmaster_conflict_and_tightens_existing_mode() {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = dir.path().join("a.pga");
+        let pm = path(&db);
+        std::fs::write(&pm, "12345\n").expect("write pm");
+
+        let err = ExternalPidFileGuard::create_with_conflict_check(&pm, &pm)
+            .err()
+            .expect("direct conflict must fail");
+        assert!(err.message.contains("conflicts with lock file"), "{}", err.message);
+
+        // Non-normalized relative path through `..` still resolves to postmaster.pid.
+        let nested = dir.path().join("sub");
+        std::fs::create_dir(&nested).expect("mkdir");
+        let via_dotdot = nested.join("..").join(pm.file_name().expect("file name"));
+        let err = ExternalPidFileGuard::create_with_conflict_check(&via_dotdot, &pm)
+            .err()
+            .expect("dotdot conflict must fail");
+        assert!(err.message.contains("conflicts with lock file"), "{}", err.message);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let link = dir.path().join("pm-link.pid");
+            std::os::unix::fs::symlink(&pm, &link).expect("symlink");
+            assert!(ExternalPidFileGuard::create_with_conflict_check(&link, &pm).is_err());
+
+            let ext = dir.path().join("existing.pid");
+            std::fs::write(&ext, "stale-content-longer-than-pid\n").expect("write existing");
+            std::fs::set_permissions(&ext, std::fs::Permissions::from_mode(0o644)).expect("chmod 644");
+            let guard = ExternalPidFileGuard::create_with_conflict_check(&ext, &pm).expect("create");
+            let mode = std::fs::metadata(&ext).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            assert_eq!(std::fs::read_to_string(&ext).expect("read"), format!("{}\n", std::process::id()));
+            guard.remove().expect("remove");
+        }
     }
 }

@@ -342,11 +342,11 @@ fn row_matches(ex: &mut Executor, sp: &SubPlanRef, tys: &[(TypeId, TypeId)], tes
 
 /// `l op r` for one column. A NULL on either side gives NULL (the comparison operators are strict) and
 /// the operator is not called for it.
-fn column_matches(ex: &mut Executor, op: &OpRef, (lty, rty): (TypeId, TypeId), l: &Datum, r: &Datum) -> Result<Option<bool>> {
+fn column_matches(ex: &mut Executor, op: &OpRef, tys: (TypeId, TypeId), l: &Datum, r: &Datum) -> Result<Option<bool>> {
     if l.is_null() || r.is_null() {
         return Ok(None);
     }
-    let d = eval_call::call_operator(ex, op, &[l.clone(), r.clone()], &[lty, rty], TypeId::BOOL)?;
+    let d = eval_call::call_operator(ex, op, &[l.clone(), r.clone()], &<[TypeId; 2]>::from(tys), TypeId::BOOL)?;
     to_tv(&d)
 }
 

@@ -85,6 +85,7 @@ pub mod shared;
 pub mod simple_query;
 pub mod startup_flow;
 pub mod startup_packet;
+pub mod tcp_keepalive;
 pub mod tls;
 pub mod transcript;
 pub mod transport;

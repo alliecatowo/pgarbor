@@ -559,3 +559,132 @@ fn engine_preset_gucs_match_oracle_and_reject_alter_system() {
         assert_eq!(validate_alter_system_param(name).unwrap_err().sqlstate.code(), "55P02");
     }
 }
+
+#[test]
+fn alter_system_wal_integrity_and_backend_flush_gucs_reload_live() {
+    use pgarbor_storage::{WalCompression, WalSettings};
+
+    let db = Database::in_memory().expect("in_memory db");
+    assert_eq!(db.engine().checkpointer_settings().backend_flush_after_blocks, 0);
+    assert_eq!(db.engine().wal_settings(), WalSettings::default());
+    assert!(db.engine().wal_settings().is_strict_integrity());
+
+    let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");
+    for stmt in [
+        "ALTER SYSTEM SET backend_flush_after = '64kB'",
+        "ALTER SYSTEM SET wal_init_zero = off",
+        "ALTER SYSTEM SET wal_compression = 'on'",
+        "ALTER SYSTEM SET wal_recycle = off",
+        "ALTER SYSTEM SET ignore_checksum_failure = on",
+        "ALTER SYSTEM SET zero_damaged_pages = on",
+    ] {
+        s.simple_query(stmt).expect(stmt);
+    }
+    s.simple_query("SELECT pg_reload_conf()").expect("reload");
+
+    assert_eq!(db.engine().checkpointer_settings().backend_flush_after_blocks, 8);
+    let w = db.engine().wal_settings();
+    assert!(!w.wal_init_zero);
+    assert_eq!(w.wal_compression, WalCompression::Pglz);
+    assert!(!w.wal_recycle);
+    assert!(w.ignore_checksum_failure);
+    assert!(w.zero_damaged_pages);
+    assert!(!w.is_strict_integrity());
+
+    s.simple_query("ALTER SYSTEM SET wal_compression = 'zstd'").expect("zstd");
+    s.simple_query("SELECT pg_reload_conf()").expect("reload zstd");
+    assert_eq!(db.engine().wal_settings().wal_compression, WalCompression::Zstd);
+
+    // Invalid value in auto_conf rejects reload without mutating live settings.
+    for (k, v) in [
+        ("wal_compression", "gzip"),
+        ("backend_flush_after", "4MB"),
+        ("ignore_checksum_failure", "maybe"),
+    ] {
+        db.engine()
+            .branches()
+            .alter_auto_conf(|entries| entries.push((k.into(), v.into())))
+            .expect("poison auto_conf");
+        let err = reload_server_settings_atomic(&db).expect_err(k);
+        assert_eq!(err.sqlstate.code(), "22023");
+        assert_eq!(db.engine().wal_settings().wal_compression, WalCompression::Zstd);
+        assert_eq!(db.engine().checkpointer_settings().backend_flush_after_blocks, 8);
+        assert!(db.engine().wal_settings().ignore_checksum_failure);
+        db.engine()
+            .branches()
+            .alter_auto_conf(|entries| entries.retain(|(ek, ev)| !(ek == k && ev == v)))
+            .expect("clean auto_conf");
+    }
+
+    s.simple_query("ALTER SYSTEM RESET ALL").expect("reset all");
+    s.simple_query("SELECT pg_reload_conf()").expect("reload reset");
+    assert_eq!(db.engine().checkpointer_settings().backend_flush_after_blocks, 0);
+    assert_eq!(db.engine().wal_settings(), WalSettings::default());
+    assert!(db.engine().wal_settings().is_strict_integrity());
+}
+
+#[test]
+fn postmaster_buffer_and_wal_gucs_apply_only_at_startup() {
+    use std::sync::Arc;
+    use crate::types::{MemVfs, OpenOptions, SyncMode, Vfs};
+
+    let vfs: Arc<dyn Vfs> = Arc::new(MemVfs::new());
+    let opts = OpenOptions {
+        vfs: Some(vfs),
+        sync: SyncMode::Off,
+        settings: vec![
+            ("notify_buffers".into(), "32".into()),
+            ("serializable_buffers".into(), "64".into()),
+            ("wal_buffers".into(), "256".into()),
+            ("wal_decode_buffer_size".into(), "1MB".into()),
+            ("max_files_per_process".into(), "2048".into()),
+        ],
+        ..OpenOptions::default()
+    };
+    let db = Database::create("/t/wave91c.pga", opts).expect("create db");
+    assert_eq!(db.notify_hub().notify_buffers(), 32);
+    assert_eq!(db.notify_hub().notify_buffer_bytes(), 32 * 8192);
+    assert_eq!(db.engine().ssi().serializable_buffers(), 64);
+    assert_eq!(db.engine().ssi().serializable_buffer_bytes(), 64 * 8192);
+    let w = db.engine().wal_settings();
+    assert_eq!(w.wal_buffers_blocks, 256);
+    assert_eq!(w.wal_decode_buffer_size_bytes, 1_048_576);
+    assert_eq!(w.max_files_per_process, 2048);
+
+    let mut s = db.session("main", crate::types::SessionOptions::default()).expect("session");
+    db.engine()
+        .branches()
+        .alter_auto_conf(|entries| {
+            entries.push(("notify_buffers".into(), "64".into()));
+            entries.push(("serializable_buffers".into(), "128".into()));
+            entries.push(("wal_buffers".into(), "-1".into()));
+            entries.push(("wal_decode_buffer_size".into(), "2MB".into()));
+            entries.push(("max_files_per_process".into(), "4096".into()));
+        })
+        .expect("seed auto_conf");
+    s.simple_query("SELECT pg_reload_conf()").expect("reload");
+
+    // Postmaster GUCs stay at startup values across SIGHUP reload.
+    assert_eq!(db.notify_hub().notify_buffers(), 32);
+    assert_eq!(db.engine().ssi().serializable_buffers(), 64);
+    assert_eq!(db.engine().wal_settings().wal_buffers_blocks, 256);
+    assert_eq!(db.engine().wal_settings().wal_decode_buffer_size_bytes, 1_048_576);
+    assert_eq!(db.engine().wal_settings().max_files_per_process, 2048);
+
+    let vfs_reopen = db.options().vfs.clone();
+    drop(s);
+    db.close().expect("close");
+    drop(db);
+    let db2 = Database::open(
+        "/t/wave91c.pga",
+        OpenOptions { vfs: vfs_reopen, sync: SyncMode::Off, ..OpenOptions::default() },
+    )
+    .expect("reopen db");
+    assert_eq!(db2.notify_hub().notify_buffers(), 64);
+    assert_eq!(db2.engine().ssi().serializable_buffers(), 128);
+    let w2 = db2.engine().wal_settings();
+    assert_eq!(w2.wal_buffers_blocks, -1);
+    assert_eq!(w2.effective_wal_buffers_blocks(16_384), 512);
+    assert_eq!(w2.wal_decode_buffer_size_bytes, 2_097_152);
+    assert_eq!(w2.max_files_per_process, 4096);
+}

@@ -87,42 +87,14 @@ pub fn parse_postgres_args(args: &[String]) -> CliResult<PostgresAction> {
             "--version" | "-V" => return Ok(PostgresAction::Version),
             "--branch-routing" => opts.branch_routing = true,
             "--auto-branch" => { opts.auto_branch = true; opts.branch_routing = true; }
-            "-D" => {
-                i += 1;
-                opts.data_dir = Some(args.get(i).ok_or_else(|| CliError::usage("option -D requires an argument"))?.clone());
-            }
-            "-c" => {
-                i += 1;
-                let (k, val) = parse_c_setting(args.get(i).ok_or_else(|| CliError::usage("option -c requires name=value"))?)?;
-                apply_cli_setting(&mut opts, k, val)?;
-            }
-            "-h" => {
-                i += 1;
-                opts.listen_addresses = Some(args.get(i).ok_or_else(|| CliError::usage("option -h requires a host"))?.clone());
-            }
-            "-p" => {
-                i += 1;
-                let v = args.get(i).ok_or_else(|| CliError::usage("option -p requires a port"))?;
-                opts.port = Some(v.parse().map_err(|_| CliError::usage(format!("invalid port \"{v}\"")))?);
-            }
-            "-k" => {
-                i += 1;
-                opts.socket_dir = Some(args.get(i).ok_or_else(|| CliError::usage("option -k requires a socket directory"))?.clone());
-            }
-            "-N" => {
-                i += 1;
-                let v = args.get(i).ok_or_else(|| CliError::usage("option -N requires a number"))?;
-                opts.max_connections = Some(v.parse().map_err(|_| CliError::usage(format!("invalid max_connections \"{v}\"")))?);
-            }
-            "-B" => {
-                i += 1;
-                let v = args.get(i).ok_or_else(|| CliError::usage("option -B requires a buffer count"))?;
-                opts.settings.push(("shared_buffers".to_string(), v.clone()));
-            }
-            "-C" => {
-                i += 1;
-                show_param = Some(args.get(i).ok_or_else(|| CliError::usage("option -C requires a parameter name"))?.clone());
-            }
+            "-D" => { i += 1; opts.data_dir = Some(args.get(i).ok_or_else(|| CliError::usage("option -D requires an argument"))?.clone()); }
+            "-c" => { i += 1; let (k, val) = parse_c_setting(args.get(i).ok_or_else(|| CliError::usage("option -c requires name=value"))?)?; apply_cli_setting(&mut opts, k, val)?; }
+            "-h" => { i += 1; opts.listen_addresses = Some(args.get(i).ok_or_else(|| CliError::usage("option -h requires a host"))?.clone()); }
+            "-p" => { i += 1; let v = args.get(i).ok_or_else(|| CliError::usage("option -p requires a port"))?; opts.port = Some(v.parse().map_err(|_| CliError::usage(format!("invalid port \"{v}\"")))?); }
+            "-k" => { i += 1; opts.socket_dir = Some(args.get(i).ok_or_else(|| CliError::usage("option -k requires a socket directory"))?.clone()); }
+            "-N" => { i += 1; let v = args.get(i).ok_or_else(|| CliError::usage("option -N requires a number"))?; opts.max_connections = Some(v.parse().map_err(|_| CliError::usage(format!("invalid max_connections \"{v}\"")))?); }
+            "-B" => { i += 1; let v = args.get(i).ok_or_else(|| CliError::usage("option -B requires a buffer count"))?; opts.settings.push(("shared_buffers".to_string(), v.clone())); }
+            "-C" => { i += 1; show_param = Some(args.get(i).ok_or_else(|| CliError::usage("option -C requires a parameter name"))?.clone()); }
             s if s.starts_with("--config-file=") => opts.config_file = Some(s["--config-file=".len()..].to_string()),
             s if s.starts_with("--hba-file=") => opts.hba_file = Some(s["--hba-file=".len()..].to_string()),
             s if s.starts_with("--") && s.contains('=') => {
@@ -446,14 +418,31 @@ fn configure_optional_tls(
     let key_path = loaded.get("ssl_key_file").filter(|s| !s.is_empty()).map(resolve).unwrap_or_else(|| data_dir.join("server.key"));
     let ca_path = loaded.get("ssl_ca_file").filter(|s| !s.is_empty()).map(resolve);
     let crl_path = loaded.get("ssl_crl_file").filter(|s| !s.trim().is_empty()).map(resolve);
+    let crl_dir_path = loaded.get("ssl_crl_dir").filter(|s| !s.trim().is_empty()).map(resolve);
     let minimum = loaded.get("ssl_min_protocol_version").unwrap_or("TLSv1.2");
     if let Some(v) = loaded.get("ssl_ciphers") { cfg.cipher_policy.ssl_ciphers = v.to_owned(); }
     if let Some(v) = loaded.get("ssl_tls13_ciphers") { cfg.cipher_policy.ssl_tls13_ciphers = v.to_owned(); }
     if let Some(v) = loaded.get("ssl_prefer_server_ciphers") {
         cfg.cipher_policy.prefer_server_ciphers = parse_pg_bool_opt("ssl_prefer_server_ciphers", v)?;
     }
-    cfg.enable_optional_tls_with_crl(&cert_path, &key_path, minimum, ca_path.as_deref(), crl_path.as_deref())
+    let crls = pgarbor_wire::tls::CrlSources { file: crl_path.as_deref(), dir: crl_dir_path.as_deref() };
+    cfg.enable_optional_tls_with_crls(&cert_path, &key_path, minimum, ca_path.as_deref(), crls)
         .map_err(|e| CliError::refused(e.into_inner().message))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn open_settings_for_dropin(loaded: &crate::config_file::LoadedConfig, cli: &[(String, String)]) -> Vec<(String, String)> {
+    let cli_keys: std::collections::BTreeSet<String> = cli.iter().map(|(k, _)| k.to_ascii_lowercase()).collect();
+    let mut out: Vec<(String, String)> = loaded.effective.values()
+        .filter(|e| !cli_keys.contains(&e.name.to_ascii_lowercase()) && crate::config_file::is_postmaster_param(&e.name))
+        .map(|e| (e.name.clone(), e.value.clone())).collect();
+    out.extend(cli.iter().cloned());
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn main_conf_pairs(loaded: &crate::config_file::LoadedConfig) -> Vec<(String, String)> {
+    loaded.main_entries.iter().map(|e| (e.name.clone(), e.value.clone())).collect()
 }
 
 /// Entry point for the drop-in `postgres` front-end.
@@ -462,20 +451,23 @@ pub fn run_postgres(args: &[String]) -> CliResult<Exit> {
     let action = parse_postgres_args(args)?;
     match action {
         PostgresAction::Help => {
-            println!("postgres is the PGArbor PostgreSQL {}-compatible server.", crate::cmd::initdb::PG_COMPAT_VERSION);
-            println!("Usage: postgres [OPTION]...");
-            println!("  -D DATADIR                 database directory");
-            println!("  -c NAME=VALUE              set run-time parameter");
-            println!("  -h HOSTNAME                host name or IP address to listen on");
-            println!("  -p PORT                    port number to listen on");
-            println!("  -k DIR                     Unix-domain socket directory");
-            println!("  -N MAX-CONNECT             maximum number of allowed connections");
-            println!("  -C NAME                    print value of run-time parameter, then exit");
-            println!("  --config-file=FILE         main configuration file");
-            println!("  --hba-file=FILE            host-based authentication file");
-            println!("  --branch-routing           enable database@branch connection routing");
-            println!("  --auto-branch              auto-create missing branches (implies --branch-routing)");
-            println!("  -V, --version              output version information, then exit");
+            print!(
+                "postgres is the PGArbor PostgreSQL {}-compatible server.\n\
+                 Usage: postgres [OPTION]...\n\
+                 \x20 -D DATADIR                 database directory\n\
+                 \x20 -c NAME=VALUE              set run-time parameter\n\
+                 \x20 -h HOSTNAME                host name or IP address to listen on\n\
+                 \x20 -p PORT                    port number to listen on\n\
+                 \x20 -k DIR                     Unix-domain socket directory\n\
+                 \x20 -N MAX-CONNECT             maximum number of allowed connections\n\
+                 \x20 -C NAME                    print value of run-time parameter, then exit\n\
+                 \x20 --config-file=FILE         main configuration file\n\
+                 \x20 --hba-file=FILE            host-based authentication file\n\
+                 \x20 --branch-routing           enable database@branch connection routing\n\
+                 \x20 --auto-branch              auto-create missing branches (implies --branch-routing)\n\
+                 \x20 -V, --version              output version information, then exit\n",
+                crate::cmd::initdb::PG_COMPAT_VERSION
+            );
             Ok(Exit::OK)
         }
         PostgresAction::Version => {
@@ -597,9 +589,13 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     let max_connections: usize = loaded.get("max_connections").and_then(|s| s.parse().ok()).unwrap_or(100);
     let max_prepared_transactions: usize = loaded.get("max_prepared_transactions").and_then(|s| s.parse().ok()).unwrap_or(0);
     let socket_dir = loaded.get("unix_socket_directories").filter(|s| !s.is_empty()).map(PathBuf::from);
+    let guc_check = pgarbor::GucTable::new(true);
+    for (k, v) in loaded.as_pairs() { guc_check.apply_command_line(&k, &v)?; }
     let db = crate::open::open_database(&db_path, &crate::open::OpenSpec {
-        max_prepared_transactions, settings: loaded.as_pairs(), ..crate::open::OpenSpec::existing()
+        max_prepared_transactions, settings: open_settings_for_dropin(&loaded, &cli_overrides), ..crate::open::OpenSpec::existing()
     })?;
+    let auto_conf_path = data_dir.join("postgresql.auto.conf");
+    if auto_conf_path.is_file() { pgarbor::guc_system::reload_database_config(&db, Some(&auto_conf_path))?; }
     let branch = db.engine().branches().default_branch()?.map(|b| b.name).unwrap_or_else(|| "main".to_string());
     let branch_id = db.engine().branches().get(&pgarbor::BranchRef::name(branch.as_str()))?.id;
     if first_start {
@@ -628,6 +624,10 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     { cfg.startup_timeout = std::time::Duration::from_secs(secs.max(1) as u64); }
     cfg.allow_nonloopback = allow_nonloopback;
     cfg.command_line_gucs = cli_overrides.clone();
+    cfg.main_conf_gucs = main_conf_pairs(&loaded);
+    cfg.tcp_keepalive = pgarbor_wire::tcp_keepalive::TcpKeepaliveConfig::from_settings(
+        loaded.as_pairs().iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    ).map_err(|e| CliError::refused(e.into_inner().message))?;
     apply_branch_routing(&mut cfg, &cli, &loaded)?;
     if let Some(ssl_raw) = loaded.get("ssl") && parse_pg_bool_opt("ssl", ssl_raw)? {
         configure_optional_tls(&mut cfg, &loaded, &data_dir)?;
@@ -644,7 +644,9 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     cfg.validate().map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
     let listening = |p| crate::pid_file::Listening { port: p, socket_dir: socket_dir.as_deref().and_then(|d| d.to_str()), host: &primary_host };
     let pid_file = crate::pid_file::PidFileGuard::create(&db_path, &listening(port))?;
-    let external_pid = loaded.get("external_pid_file").filter(|s| !s.is_empty()).map(crate::pid_file::ExternalPidFileGuard::create).transpose()?;
+    let pm_pid = crate::pid_file::path(&db_path);
+    let external_pid = loaded.get("external_pid_file").filter(|s| !s.is_empty())
+        .map(|p| crate::pid_file::ExternalPidFileGuard::create_with_conflict_check(p, &pm_pid)).transpose()?;
     if let Some(name) = loaded.get("cluster_name").filter(|s| !s.is_empty()) { eprintln!("LOG:  cluster name: {name}"); }
     let server = pgarbor_wire::Server::start(db.clone(), cfg.clone())?;
     let metrics_server = match start_front_metrics(metrics_port, metrics_reg.as_ref()) {
@@ -671,9 +673,10 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     }
     if let Some(dir) = &socket_dir { eprintln!("LOG:  listening on Unix socket \"{}/.s.PGSQL.{real_port}\"", dir.display()); }
     eprintln!("LOG:  {READY_LOG_LINE}");
+    let server_handle = server.handle();
     let reload_ctx = ReloadCtx {
         data_dir: &data_dir, config_override, cli_overrides: &cli_overrides, hba_path: &hba_path,
-        cfg: &cfg, in_sighup_reload: &in_sighup_reload, audit_log: &audit_log, branch: &branch, listen_label: &listen_label,
+        cfg: &cfg, server_handle: &server_handle, in_sighup_reload: &in_sighup_reload, audit_log: &audit_log, branch: &branch, listen_label: &listen_label,
     };
     while !shutdown_requested() {
         if take_reload_request() {
@@ -723,17 +726,22 @@ fn apply_branch_routing(cfg: &mut pgarbor_wire::ServerConfig, cli: &PostgresCliO
 #[cfg(not(target_arch = "wasm32"))]
 struct ReloadCtx<'a> {
     data_dir: &'a Path, config_override: Option<&'a Path>, cli_overrides: &'a [(String, String)],
-    hba_path: &'a Path, cfg: &'a pgarbor_wire::ServerConfig, in_sighup_reload: &'a AtomicBool,
-    audit_log: &'a Option<std::sync::Arc<pgarbor_wire::audit_log::AuditLog>>, branch: &'a str, listen_label: &'a str,
+    hba_path: &'a Path, cfg: &'a pgarbor_wire::ServerConfig, server_handle: &'a pgarbor_wire::ServerHandle,
+    in_sighup_reload: &'a AtomicBool, audit_log: &'a Option<std::sync::Arc<pgarbor_wire::audit_log::AuditLog>>,
+    branch: &'a str, listen_label: &'a str,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn reload_all(db: &pgarbor::Database, ctx: &ReloadCtx<'_>, prev: &crate::config_file::LoadedConfig) -> CliResult<crate::config_file::LoadedConfig> {
-    let ReloadCtx { data_dir, config_override, cli_overrides, hba_path, cfg, in_sighup_reload, audit_log, branch, listen_label } = *ctx;
+    let ReloadCtx { data_dir, config_override, cli_overrides, hba_path, cfg, server_handle, in_sighup_reload, audit_log, branch, listen_label } = *ctx;
     let next = crate::config_file::load_data_dir(data_dir, config_override, cli_overrides)?;
+    let _ = pgarbor_wire::tcp_keepalive::TcpKeepaliveConfig::from_settings(
+        next.as_pairs().iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    ).map_err(|e| CliError::refused(e.into_inner().message))?;
     let diff = prev.diff(&next);
     let ident_path = crate::serve_runtime::resolve_optional_path(data_dir, next.get("ident_file"));
     crate::serve_runtime::reload_front_hba_and_tls(hba_path, ident_path.as_deref(), cfg, audit_log, branch, listen_label)?;
+    server_handle.set_main_conf_settings(main_conf_pairs(&next));
     let auto_pairs: Vec<(String, String)> = next.auto_entries.iter().map(|e| (e.name.clone(), e.value.clone())).collect();
     db.engine().branches().alter_auto_conf(|settings| { *settings = auto_pairs; })?;
     if let Ok(mut s) = db.connect(None, pgarbor::SessionOptions::default()) {

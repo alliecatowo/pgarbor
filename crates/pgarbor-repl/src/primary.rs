@@ -23,14 +23,15 @@ use crate::protocol::{
 };
 use crate::reclaim::trace_reachable_from_roots;
 use crate::{
-    ReplicationIdentity, ReplicationServerConfig, SyncAckResult, SyncReplMode, REPL_MAGIC,
-    REPL_PROTOCOL_VERSION,
+    ReplicationIdentity, ReplicationServerConfig, SyncAckResult, SyncReplMode, SyncStandbyNames,
+    REPL_MAGIC, REPL_PROTOCOL_VERSION,
 };
 
 #[derive(Debug, Default)]
 struct SyncAckState {
     latest_commit_seq: u64,
     standby_flushed: HashMap<[u8; 16], u64>,
+    standby_names: HashMap<[u8; 16], String>,
     stop: bool,
 }
 
@@ -126,6 +127,61 @@ impl SyncAckHub {
         }
     }
 
+    /// Record the `application_name` associated with a connected standby id.
+    pub fn register_standby_name(&self, standby_id: [u8; 16], application_name: impl Into<String>) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.standby_names.insert(standby_id, application_name.into());
+        self.cv.notify_all();
+    }
+
+    /// Wait until `sync_names` (PG 18.7 `synchronous_standby_names`) is satisfied for `commit_seq`.
+    /// Never acquires the primary's writer mutex.
+    pub fn wait_for_sync_standby_ack(
+        &self,
+        commit_seq: u64,
+        sync_names: &SyncStandbyNames,
+        timeout: Duration,
+    ) -> Result<SyncAckResult> {
+        if !sync_names.is_enabled() {
+            return Ok(SyncAckResult { commit_seq, acked_standbys: 0, waited: Duration::ZERO });
+        }
+        let start = Instant::now();
+        let deadline = start + timeout;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let standbys: Vec<(&str, u64)> = guard
+                .standby_flushed
+                .iter()
+                .map(|(id, &seq)| (guard.standby_names.get(id).map_or("", String::as_str), seq))
+                .collect();
+            let acked = standbys
+                .iter()
+                .filter(|&&(name, seq)| seq >= commit_seq && sync_names.matches(name))
+                .count();
+            if sync_names.is_commit_satisfied(commit_seq, &standbys) {
+                return Ok(SyncAckResult { commit_seq, acked_standbys: acked, waited: start.elapsed() });
+            }
+            if guard.stop {
+                return Err(PgError::new(
+                    SqlState::ADMIN_SHUTDOWN,
+                    format!("server shutting down while waiting for synchronous standby acknowledgment of commit {commit_seq}"),
+                ));
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(PgError::new(
+                    SqlState::QUERY_CANCELED,
+                    format!(
+                        "timed out waiting for synchronous standby acknowledgment of commit {commit_seq} (acked {acked}/{})",
+                        sync_names.required_standbys()
+                    ),
+                ));
+            }
+            let (next, _) = self.cv.wait_timeout(guard, deadline - now).unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+
     pub fn standby_positions(&self) -> Vec<([u8; 16], u64)> {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<_> = st.standby_flushed.iter().map(|(&k, &v)| (k, v)).collect();
@@ -200,6 +256,7 @@ fn ensure_primary_unencrypted(db: &Database) -> Result<()> {
 impl ReplicationServer {
     pub fn start(db: Database, cfg: ReplicationServerConfig) -> Result<Self> {
         ensure_primary_unencrypted(&db)?;
+        cfg.validate()?;
         let bind_host = if cfg.host.eq_ignore_ascii_case("localhost") {
             "127.0.0.1"
         } else {
@@ -335,6 +392,21 @@ impl ReplicationServer {
 
     pub fn latest_commit_seq(&self) -> u64 {
         self.db.engine().container().commit_seq().0
+    }
+
+    /// Configured `synchronous_standby_names` specification.
+    pub fn synchronous_standby_names(&self) -> &SyncStandbyNames {
+        &self.cfg.synchronous_standby_names
+    }
+
+    /// Configured `synchronized_standby_slots` list.
+    pub fn synchronized_standby_slots(&self) -> &[String] {
+        &self.cfg.synchronized_standby_slots
+    }
+
+    /// Configured `archive_timeout` (`Duration::ZERO` disables).
+    pub fn archive_timeout(&self) -> Duration {
+        self.cfg.archive_timeout
     }
 
     pub fn shutdown(&self) -> Result<()> {

@@ -183,9 +183,9 @@ pub(crate) fn add_path(parent_rel: &mut RelOptInfo, new_path: Path) {
                         }
                         _ => match outercmp {
                             Comparison::Equal => {
-                                if new_path.parallel_safe & !old_path.parallel_safe {
+                                if new_path.parallel_safe && !old_path.parallel_safe {
                                     remove_old = true;
-                                } else if !new_path.parallel_safe & old_path.parallel_safe {
+                                } else if !new_path.parallel_safe && old_path.parallel_safe {
                                     accept_new = false;
                                 } else if new_path.rows < old_path.rows {
                                     remove_old = true;

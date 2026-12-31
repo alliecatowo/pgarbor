@@ -470,7 +470,7 @@ pub(super) fn handle_resource_read(
             return rpc_error(
                 req_id,
                 INVALID_PARAMS,
-                "table resource URI must match pgarbor://table/{branch}/{table}",
+                "table resource URI must match pgarbor://table/<branch>/<table>",
             );
         };
         let branch = match decode_uri_segment(raw_branch) {

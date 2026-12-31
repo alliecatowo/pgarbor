@@ -506,7 +506,7 @@ fn search_ranges(ranges: &[(u16, u16)], code: u16) -> Option<u16> {
         if low > high {
             return None;
         }
-        let mid = (low + high) / 2;
+        let mid = low.midpoint(high);
         let &(first, peer) = ranges.get(mid)?;
         if first > code {
             high = mid.checked_sub(1)?;

@@ -127,7 +127,6 @@ fn register_session_branch(
 
 fn server_log_connections(shared: &Shared) -> pgarbor::guc_derive::LogConnections {
     shared
-        .db
         .server_setting("log_connections")
         .and_then(|v| pgarbor::guc_derive::parse_log_connections(&v).ok())
         .unwrap_or_default()
@@ -135,7 +134,6 @@ fn server_log_connections(shared: &Shared) -> pgarbor::guc_derive::LogConnection
 
 fn server_log_hostname(shared: &Shared) -> bool {
     shared
-        .db
         .server_setting("log_hostname")
         .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten())
         .unwrap_or(false)
@@ -257,7 +255,6 @@ pub(crate) fn log_replication_command(shared: &Shared, session: &pgarbor::Sessio
         .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten())
         .or_else(|| {
             shared
-                .db
                 .server_setting("log_replication_commands")
                 .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten())
         })
@@ -433,13 +430,13 @@ pub fn run_connection(shared: &Arc<Shared>, stream: Stream) -> WireResult<()> {
 }
 
 fn trace_negotiation(shared: &Shared, phase: &str) {
-    let on = shared.db.server_setting("trace_connection_negotiation")
+    let on = shared.server_setting("trace_connection_negotiation")
         .and_then(|v| pgarbor::guc_value::parse_bool(&v).ok().flatten()).unwrap_or(false);
     if on { shared.db.server_log(&format!("LOG:  connection negotiation: {phase}")); }
 }
 
 fn apply_auth_delay(shared: &Shared, guc_name: &str) {
-    let Some(secs) = shared.db.server_setting(guc_name)
+    let Some(secs) = shared.server_setting(guc_name)
         .and_then(|v| pgarbor::guc_def::find_def(guc_name).and_then(|d| pgarbor::guc_value::parse_int(d, &v).ok()))
         .filter(|&s| s > 0) else { return };
     let cap = if guc_name == "pre_auth_delay" { 60 } else { 2147 };

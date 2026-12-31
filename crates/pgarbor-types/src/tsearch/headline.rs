@@ -1,5 +1,5 @@
 //! `ts_headline`: the excerpt of a document that shows the query matches.
-use crate::tslex::{self, parser as p};
+use crate::tslex::parser as p;
 use super::build::{analyzer, oversized};
 use super::config::ConfigDef;
 use super::matching::{evaluate, phrase, Matches, Source, Tri};
@@ -174,7 +174,7 @@ fn document<'a>(
             skip: false,
         };
         if analyzer.maps(token.kind) {
-            mapped.push(tslex::Token { kind: token.kind, text: token.text });
+            mapped.push(token);
             places.push(out.len());
         }
         out.push(word);

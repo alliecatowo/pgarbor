@@ -60,7 +60,6 @@ const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 fn resolve_wal_sender_timeout(shared: &Shared) -> Duration {
     shared
-        .db
         .server_setting("wal_sender_timeout")
         .and_then(|v| {
             let trimmed = v.trim();
@@ -85,7 +84,7 @@ fn now_unix_ms() -> u64 {
 }
 fn now_pg_us() -> i64 { unix_ms_to_pg_us(now_unix_ms()) }
 fn server_int_guc(shared: &Shared, name: &str, default: i64) -> i64 {
-    let Some(raw) = shared.db.server_setting(name) else { return default };
+    let Some(raw) = shared.server_setting(name) else { return default };
     pgarbor::guc_def::find_def(name).and_then(|d| pgarbor::guc_value::parse_int(d, &raw).ok()).unwrap_or(default)
 }
 fn max_wal_senders_limit(shared: &Shared) -> usize { server_int_guc(shared, "max_wal_senders", 10).max(0) as usize }

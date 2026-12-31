@@ -137,6 +137,12 @@ pub struct ServerConfig {
     /// Allow binding non-loopback TCP addresses (opt-in, needs a password policy).
     pub allow_nonloopback: bool,
     pub tcp_nodelay: bool,
+    /// TCP keepalive settings (`tcp_keepalives_idle`, `tcp_keepalives_interval`,
+    /// `tcp_keepalives_count`; `0` = OS default).
+    pub tcp_keepalive: crate::tcp_keepalive::TcpKeepaliveConfig,
+    /// Reloadable `postgresql.conf` server settings (lowest precedence: overridden by
+    /// `postgresql.auto.conf` / `ALTER SYSTEM` and `-c` CLI overrides).
+    pub main_conf_gucs: Vec<(String, String)>,
     /// Route connections to branches via `database@branch` or `-c pgarbor.branch=NAME`.
     pub branch_routing: bool,
     /// When routing is enabled, auto-create missing branches from the server's default branch.
@@ -210,6 +216,8 @@ impl std::fmt::Debug for ServerConfig {
             .field("shutdown_grace", &self.shutdown_grace)
             .field("allow_nonloopback", &self.allow_nonloopback)
             .field("tcp_nodelay", &self.tcp_nodelay)
+            .field("tcp_keepalive", &self.tcp_keepalive)
+            .field("main_conf_gucs", &self.main_conf_gucs)
             .field("branch_routing", &self.branch_routing)
             .field("auto_branch", &self.auto_branch)
             .field("on_commit", &self.on_commit.is_some())
@@ -248,6 +256,8 @@ impl ServerConfig {
             shutdown_grace: Duration::from_secs(5),
             allow_nonloopback: false,
             tcp_nodelay: true,
+            tcp_keepalive: crate::tcp_keepalive::TcpKeepaliveConfig::default(),
+            main_conf_gucs: Vec::new(),
             branch_routing: false,
             auto_branch: false,
             on_commit: None,

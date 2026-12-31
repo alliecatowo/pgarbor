@@ -329,7 +329,7 @@ fn sleep_for(ex: &Executor, total: Duration) -> Result<()> {
         if elapsed >= total {
             return Ok(());
         }
-        std::thread::sleep((total - elapsed).min(SLEEP_SLICE));
+        std::thread::sleep(total.saturating_sub(elapsed).min(SLEEP_SLICE));
     }
 }
 

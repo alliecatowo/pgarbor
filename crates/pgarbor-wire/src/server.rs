@@ -86,6 +86,10 @@ impl ServerHandle {
     pub fn set_startup_timeout(&self, timeout: Duration) {
         self.shared.set_startup_timeout(timeout);
     }
+    /// Atomically replace the reloadable `postgresql.conf` fallback settings (on `SIGHUP`).
+    pub fn set_main_conf_settings(&self, settings: Vec<(String, String)>) {
+        self.shared.set_main_conf_settings(settings);
+    }
     /// Atomically reload the attached TLS certificate/key/CA/CRL material.
     pub fn reload_tls(&self) -> Result<()> {
         let Some(identity) = &self.shared.config.tls_identity else {
@@ -175,6 +179,10 @@ impl Server {
     /// Atomically update `authentication_timeout` for subsequent connections.
     pub fn set_startup_timeout(&self, timeout: Duration) {
         self.shared.set_startup_timeout(timeout);
+    }
+    /// Atomically replace the reloadable `postgresql.conf` fallback settings (on `SIGHUP`).
+    pub fn set_main_conf_settings(&self, settings: Vec<(String, String)>) {
+        self.shared.set_main_conf_settings(settings);
     }
     /// Atomically reload the attached TLS certificate/key/CA/CRL material.
     pub fn reload_tls(&self) -> Result<()> {

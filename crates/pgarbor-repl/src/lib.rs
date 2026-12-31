@@ -114,6 +114,12 @@ pub struct ReplicationServerConfig {
     pub io_timeout: std::time::Duration,
     pub max_standbys: usize,
     pub allow_full_copy_fallback: bool,
+    /// Parsed `synchronous_standby_names` specification (PG 18.7 grammar).
+    pub synchronous_standby_names: SyncStandbyNames,
+    /// Validated physical standby slot names from `synchronized_standby_slots`.
+    pub synchronized_standby_slots: Vec<String>,
+    /// Configured `archive_timeout` (`Duration::ZERO` disables).
+    pub archive_timeout: std::time::Duration,
     /// Optional shared authentication token required from connecting standbys before `Hello`.
     pub auth_token: Option<String>,
     /// Allow binding to non-loopback addresses without an `auth_token` (discouraged).
@@ -130,6 +136,9 @@ impl Default for ReplicationServerConfig {
             io_timeout: std::time::Duration::from_secs(30),
             max_standbys: 32,
             allow_full_copy_fallback: false,
+            synchronous_standby_names: SyncStandbyNames::Disabled,
+            synchronized_standby_slots: Vec::new(),
+            archive_timeout: std::time::Duration::from_secs(DEFAULT_ARCHIVE_TIMEOUT_SECS),
             auth_token: None,
             allow_nonloopback: false,
         }
@@ -169,6 +178,8 @@ pub struct StandbyConfig {
     pub hot_standby: bool,
     /// Send standby query xmin feedback to the primary (`hot_standby_feedback`).
     pub hot_standby_feedback: bool,
+    /// Synchronize logical failover replication slots from the primary (`sync_replication_slots`).
+    pub sync_replication_slots: bool,
     /// Connection string used to connect to the sending primary (`primary_conninfo`).
     pub primary_conninfo: String,
     /// Replication slot name configured on the sending primary (`primary_slot_name`).
@@ -208,6 +219,7 @@ impl std::fmt::Debug for StandbyConfig {
             .field("wal_receiver_create_temp_slot", &self.wal_receiver_create_temp_slot)
             .field("hot_standby", &self.hot_standby)
             .field("hot_standby_feedback", &self.hot_standby_feedback)
+            .field("sync_replication_slots", &self.sync_replication_slots)
             .field("primary_conninfo", &if !self.primary_conninfo.is_empty() { "[SET]" } else { "" })
             .field("primary_slot_name", &self.primary_slot_name)
             .field("allow_full_copy", &self.allow_full_copy)
@@ -241,6 +253,7 @@ impl StandbyConfig {
             wal_receiver_create_temp_slot: false,
             hot_standby: true,
             hot_standby_feedback: false,
+            sync_replication_slots: false,
             primary_conninfo: String::new(),
             primary_slot_name: String::new(),
             allow_full_copy: false,
@@ -308,6 +321,9 @@ impl StandbyConfig {
         if let Some(raw) = lookup("hot_standby_feedback") {
             self.hot_standby_feedback = parse_guc_bool(&raw, self.hot_standby_feedback);
         }
+        if let Some(raw) = lookup("sync_replication_slots") {
+            self.sync_replication_slots = parse_guc_bool(&raw, self.sync_replication_slots);
+        }
         if let Some(raw) = lookup("primary_conninfo") {
             self.primary_conninfo = raw;
             if self.primary_url.trim().is_empty()
@@ -348,7 +364,7 @@ fn parse_optional_guc_duration_ms(
     }
     let sentinel = std::time::Duration::MAX;
     let parsed = parse_guc_duration_ms(trimmed, sentinel);
-    if parsed == sentinel { default } else { Some(parsed) }
+    if parsed == sentinel || parsed.as_millis() > i32::MAX as u128 { default } else { Some(parsed) }
 }
 
 /// Extract `host:port` from a `primary_conninfo` string in either URL form
@@ -633,6 +649,12 @@ fn parse_primary_url_or_zero(trimmed: &str) -> Result<(String, u16)> {
 
 pub mod capsule;
 pub mod shadow;
+pub mod sync_standby;
+pub use sync_standby::{
+    parse_archive_timeout, parse_synchronized_standby_slots, validate_slot_name,
+    SyncStandbyMember, SyncStandbyMethod, SyncStandbyNames, SyncStandbyState,
+    DEFAULT_ARCHIVE_TIMEOUT_SECS, MAX_ARCHIVE_TIMEOUT_SECS,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub mod meta;
 #[cfg(not(target_arch = "wasm32"))]

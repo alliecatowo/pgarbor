@@ -137,6 +137,92 @@ fn wires_ssl_crl_file_to_optional_tls_config() {
 }
 
 #[test]
+fn wires_ssl_crl_dir_to_optional_tls_config() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("postgresql.conf"), "ssl_crl_dir = 'crls'\n").expect("write");
+    let loaded = crate::config_file::load_data_dir(dir.path(), None, &[]).expect("load");
+    let mut cfg = pgarbor_wire::ServerConfig::loopback("main");
+    let err = configure_optional_tls(&mut cfg, &loaded, dir.path()).expect_err("crl_dir without ca");
+    assert_ne!(err.sqlstate.as_deref(), Some("0A000"));
+    assert!(err.message.contains("ssl_crl_dir requires ssl_ca_file"), "got: {}", err.message);
+}
+
+#[test]
+fn dropin_open_settings_do_not_shadow_sighup_or_alter_system_reloads() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("postgresql.conf"),
+        "max_locks_per_transaction = 128\npre_auth_delay = 1\npost_auth_delay = 2\n",
+    )
+    .expect("write conf");
+    std::fs::write(
+        dir.path().join("postgresql.auto.conf"),
+        "post_auth_delay = 3\n",
+    )
+    .expect("write auto");
+
+    // 1. Without `-c`, reloadable settings are excluded from OpenSpec.settings so ALTER SYSTEM /
+    //    SIGHUP reloads are never shadowed by stale postgresql.conf startup pairs.
+    let loaded = crate::config_file::load_data_dir(dir.path(), None, &[]).expect("load");
+    let open_pairs = open_settings_for_dropin(&loaded, &[]);
+    assert!(open_pairs.iter().any(|(k, v)| k == "max_locks_per_transaction" && v == "128"));
+    assert!(!open_pairs.iter().any(|(k, _)| k == "pre_auth_delay"));
+    assert!(!open_pairs.iter().any(|(k, _)| k == "post_auth_delay"));
+
+    let db_path = dir.path().join("test.pga");
+    let db = crate::open::open_database(
+        &db_path,
+        &crate::open::OpenSpec { create: true, settings: open_pairs, ..crate::open::OpenSpec::existing() },
+    )
+    .expect("open db");
+    let auto_conf = dir.path().join("postgresql.auto.conf");
+    pgarbor::guc_system::reload_database_config(&db, Some(&auto_conf)).expect("initial auto load");
+
+    let mut cfg = pgarbor_wire::ServerConfig::loopback("main");
+    cfg.main_conf_gucs = main_conf_pairs(&loaded);
+    let shared = pgarbor_wire::shared::Shared::new(db.clone(), cfg);
+    assert_eq!(shared.server_setting("pre_auth_delay").as_deref(), Some("1"));
+    assert_eq!(shared.server_setting("post_auth_delay").as_deref(), Some("3"));
+
+    // Live ALTER SYSTEM SET overrides postgresql.conf.
+    let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+    s.simple_query("ALTER SYSTEM SET pre_auth_delay = 5").expect("alter set");
+    s.simple_query("SELECT pg_reload_conf()").expect("reload");
+    assert_eq!(shared.server_setting("pre_auth_delay").as_deref(), Some("5s"));
+
+    // Live ALTER SYSTEM RESET falls back to postgresql.conf.
+    s.simple_query("ALTER SYSTEM RESET pre_auth_delay").expect("alter reset");
+    s.simple_query("SELECT pg_reload_conf()").expect("reload");
+    assert_eq!(shared.server_setting("pre_auth_delay").as_deref(), Some("1"));
+    s.close();
+
+    // Live SIGHUP update of postgresql.conf updates main_conf_settings.
+    shared.set_main_conf_settings(vec![("pre_auth_delay".into(), "4".into())]);
+    assert_eq!(shared.server_setting("pre_auth_delay").as_deref(), Some("4"));
+    db.close().expect("close");
+
+    // 2. Explicit `-c` override still wins over both postgresql.conf and ALTER SYSTEM.
+    let cli = vec![("pre_auth_delay".into(), "9".into())];
+    let loaded_cli = crate::config_file::load_data_dir(dir.path(), None, &cli).expect("load cli");
+    let open_cli = open_settings_for_dropin(&loaded_cli, &cli);
+    let db_cli_path = dir.path().join("cli.pga");
+    let db_cli = crate::open::open_database(
+        &db_cli_path,
+        &crate::open::OpenSpec { create: true, settings: open_cli, ..crate::open::OpenSpec::existing() },
+    )
+    .expect("open cli db");
+    let mut s2 = db_cli.session("main", pgarbor::SessionOptions::default()).expect("session2");
+    s2.simple_query("ALTER SYSTEM SET pre_auth_delay = 2").expect("alter set cli");
+    s2.simple_query("SELECT pg_reload_conf()").expect("reload cli");
+    s2.close();
+    let mut cfg_cli = pgarbor_wire::ServerConfig::loopback("main");
+    cfg_cli.main_conf_gucs = main_conf_pairs(&loaded_cli);
+    let shared_cli = pgarbor_wire::shared::Shared::new(db_cli.clone(), cfg_cli);
+    assert_eq!(shared_cli.server_setting("pre_auth_delay").as_deref(), Some("9"));
+    db_cli.close().expect("close cli");
+}
+
+#[test]
 fn wires_runtime_metrics_audit_and_pool() {
     let dir = tempfile::tempdir().expect("tempdir");
     let audit_path = dir.path().join("audit.jsonl");

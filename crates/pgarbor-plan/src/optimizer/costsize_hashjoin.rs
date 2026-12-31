@@ -228,7 +228,10 @@ pub(crate) fn compute_parallel_worker(st: &PlannerState, rel: &RelOptInfo, heap_
     }
     let by_size = |pages: f64, least: f64| {
         let (mut workers, mut threshold) = (1u32, least.max(1.0));
-        while pages >= threshold * 3.0 {
+        loop {
+            if pages.is_nan() || pages < threshold * 3.0 {
+                break;
+            }
             workers += 1;
             threshold *= 3.0;
             if threshold > 2_147_483_647.0 / 3.0 {

@@ -132,6 +132,8 @@ pub(crate) struct ContainerInner {
     pub(crate) wal_group: crate::wal::WalGroupCommit,
     /// `wal_sync_method` used for micro-WAL durability barriers (updated live on `SIGHUP`).
     pub(crate) wal_sync_method: std::sync::atomic::AtomicU8,
+    /// Validated WAL, file-descriptor, and page-integrity GUC snapshot.
+    pub(crate) wal_settings: crate::wal_config::AtomicWalSettings,
     /// Pre-allocated ring capacity in bytes for `PGAWAL02`.
     pub(crate) wal_ring_bytes: u64,
     /// `page_generation` stamped in the attached micro-WAL header.
@@ -355,6 +357,7 @@ impl Container {
                 flush_requested: AtomicBool::new(false), wal: Mutex::new(None),
                 wal_group: crate::wal::WalGroupCommit::new(),
                 wal_sync_method: std::sync::atomic::AtomicU8::new(opts.wal_sync_method.to_u8()),
+                wal_settings: crate::wal_config::AtomicWalSettings::default(),
                 wal_ring_bytes: opts.wal_ring_bytes,
                 wal_page_generation: std::sync::atomic::AtomicU64::new(0),
                 unlogged_deferred: AtomicBool::new(false), flush_waker: OnceLock::new(),
@@ -376,6 +379,21 @@ impl Container {
         if let Some(crate::wal::WalBackend::V2(ring)) = wal.as_mut() {
             ring.set_sync_method(method);
         }
+    }
+
+    /// Snapshot of WAL, file-descriptor, and page-integrity GUC settings.
+    pub fn wal_settings(&self) -> crate::wal_config::WalSettings {
+        self.inner.wal_settings.load()
+    }
+
+    /// Apply startup-only (`Postmaster`) WAL and file-handle limits.
+    pub fn set_wal_postmaster_settings(&self, settings: crate::wal_config::WalPostmasterSettings) {
+        self.inner.wal_settings.store_postmaster(settings);
+    }
+
+    /// Apply reloadable (`Superuser`) WAL and page-integrity settings.
+    pub fn set_wal_superuser_settings(&self, settings: crate::wal_config::WalSuperuserSettings) {
+        self.inner.wal_settings.store_superuser(settings);
     }
 
     /// Open through any `Vfs`. Steps: `recovery::recover(vfs, path, opts)`; Pager over the file;
@@ -428,6 +446,7 @@ impl Container {
                 flush_requested: AtomicBool::new(false), wal: Mutex::new(None),
                 wal_group: crate::wal::WalGroupCommit::new(),
                 wal_sync_method: std::sync::atomic::AtomicU8::new(opts.wal_sync_method.to_u8()),
+                wal_settings: crate::wal_config::AtomicWalSettings::default(),
                 wal_ring_bytes: opts.wal_ring_bytes,
                 wal_page_generation: std::sync::atomic::AtomicU64::new(0),
                 unlogged_deferred: AtomicBool::new(false), flush_waker: OnceLock::new(),

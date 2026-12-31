@@ -342,7 +342,7 @@ impl Cube {
                 (self.a[i] - by, self.b[i] + by)
             };
             if low > high {
-                low = (low + high) / 2.0;
+                low = low.midpoint(high);
                 high = low;
             }
             out.a.push(low);

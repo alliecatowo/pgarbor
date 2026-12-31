@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Instant;
 
 use pgarbor_common::{PgError, Result, SqlState};
-use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, pem::PemObject};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 
 use crate::config::{ServerConfig, TlsPolicy};
 use crate::consts::{GSSENC_REQUEST_CODE, SSL_REQUEST_CODE};
@@ -18,6 +18,8 @@ use crate::transport::Stream;
 
 #[path = "tls_ciphers.rs"]
 mod tls_ciphers;
+#[path = "tls_crl.rs"]
+mod tls_crl;
 pub use tls_ciphers::{DEFAULT_SSL_CIPHERS, TlsCipherPolicy, filter_cipher_suites};
 
 /// All configured client certificate policies require a trusted TLS client chain.
@@ -27,6 +29,13 @@ pub enum ClientCert {
     VerifyCa,
     /// Also require the leaf's unique subject CN to equal the database role.
     VerifyFull,
+}
+
+/// Optional `ssl_crl_file` and `ssl_crl_dir` sources for client certificate revocation checking.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CrlSources<'a> {
+    pub file: Option<&'a Path>,
+    pub dir: Option<&'a Path>,
 }
 
 #[derive(Clone, Copy)]
@@ -42,6 +51,7 @@ struct TlsPaths {
     minimum: String,
     client: Option<(ClientMode, PathBuf)>,
     crl: Option<PathBuf>,
+    crl_dir: Option<PathBuf>,
     cipher_policy: TlsCipherPolicy,
 }
 
@@ -86,6 +96,7 @@ impl ReloadableTlsConfig {
             policy: *policy,
             ca: ca.as_path(),
             crl: self.paths.crl.as_deref(),
+            crl_dir: self.paths.crl_dir.as_deref(),
         });
         let (config, endpoint) = build_server_config(
             &self.paths.cert,
@@ -117,6 +128,7 @@ pub struct Identity {
     minimum: String,
     client: Option<(ClientMode, String)>,
     crl: Option<String>,
+    crl_dir: Option<String>,
     cipher_policy: TlsCipherPolicy,
 }
 
@@ -190,7 +202,7 @@ impl Identity {
         matches!(self.client, Some((ClientMode::PerRule, _)))
     }
 
-    pub(crate) fn settings(&self) -> [(String, String); 10] {
+    pub(crate) fn settings(&self) -> [(String, String); 11] {
         [
             ("ssl".into(), "on".into()),
             ("ssl_cert_file".into(), self.cert.clone()),
@@ -198,6 +210,7 @@ impl Identity {
             ("ssl_min_protocol_version".into(), self.minimum.clone()),
             ("ssl_ca_file".into(), self.client.as_ref().map(|(_, path)| path.clone()).unwrap_or_default()),
             ("ssl_crl_file".into(), self.crl.clone().unwrap_or_default()),
+            ("ssl_crl_dir".into(), self.crl_dir.clone().unwrap_or_default()),
             ("ssl_ciphers".into(), self.cipher_policy.ssl_ciphers.clone()),
             ("ssl_tls13_ciphers".into(), self.cipher_policy.ssl_tls13_ciphers.clone()),
             ("ssl_prefer_server_ciphers".into(), if self.cipher_policy.prefer_server_ciphers { "on" } else { "off" }.into()),
@@ -220,29 +233,7 @@ struct ClientTrust<'a> {
     policy: ClientMode,
     ca: &'a Path,
     crl: Option<&'a Path>,
-}
-
-// Accept one current list per issuer. Overlapping lists could make verification
-// depend on file order. rustls checks signatures and chain coverage at handshake.
-fn revocation_lists(path: &Path) -> Result<Vec<CertificateRevocationListDer<'static>>> {
-    let mut lists = Vec::new();
-    let mut issuers = std::collections::HashSet::new();
-    let now = x509_parser::time::ASN1Time::now();
-    for item in CertificateRevocationListDer::pem_file_iter(path).map_err(|_| invalid("cannot open ssl_crl_file"))? {
-        let der = item.map_err(|_| invalid("invalid PEM in ssl_crl_file"))?;
-        let Ok(([], list)) = x509_parser::parse_x509_crl(der.as_ref()) else {
-            return Err(invalid("invalid revocation list in ssl_crl_file"));
-        };
-        if list.last_update() > now || list.next_update().is_none_or(|end| end <= now) {
-            return Err(invalid("ssl_crl_file requires current lists with a future nextUpdate"));
-        }
-        if !issuers.insert(list.issuer().as_raw().to_vec()) {
-            return Err(invalid("duplicate issuer in ssl_crl_file"));
-        }
-        lists.push(der);
-    }
-    if lists.is_empty() { return Err(invalid("ssl_crl_file requires at least one PEM revocation list")); }
-    Ok(lists)
+    crl_dir: Option<&'a Path>,
 }
 
 fn build_server_config(
@@ -277,7 +268,7 @@ fn build_server_config(
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(versions)
         .map_err(|_| invalid("unsupported TLS version"))?;
-    let crl = client.and_then(|trust| trust.crl);
+    let has_crl = client.is_some_and(|trust| trust.crl.is_some() || trust.crl_dir.is_some());
     let builder = if let Some(trust) = client {
         let mut roots = rustls::RootCertStore::empty();
         for item in CertificateDer::pem_file_iter(trust.ca).map_err(|_| invalid("cannot open ssl_ca_file"))? {
@@ -289,10 +280,11 @@ fn build_server_config(
         if matches!(trust.policy, ClientMode::PerRule) {
             verifier = verifier.allow_unauthenticated();
         }
-        if let Some(path) = crl {
-            verifier = verifier.with_crls(revocation_lists(path)?).enforce_revocation_expiration();
+        if trust.crl.is_some() || trust.crl_dir.is_some() {
+            let lists = tls_crl::load_revocation_lists(trust.crl, trust.crl_dir)?;
+            verifier = verifier.with_crls(lists).enforce_revocation_expiration();
         }
-        let verifier = verifier.build().map_err(|_| invalid("unsupported revocation list in ssl_crl_file"))?;
+        let verifier = verifier.build().map_err(|_| invalid("unsupported revocation list in ssl_crl_file/ssl_crl_dir"))?;
         builder.with_client_cert_verifier(verifier)
     } else {
         builder.with_no_client_auth()
@@ -301,7 +293,7 @@ fn build_server_config(
     let mut config = builder
         .with_single_cert(chain, private_key)
         .map_err(|err| invalid("invalid TLS certificate chain or mismatched private key").with_detail(err.to_string()))?;
-    if crl.is_some() {
+    if has_crl {
         // Resumed sessions could outlive the list used for the original handshake.
         config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
@@ -321,14 +313,22 @@ impl ServerConfig {
     pub fn require_mutual_tls(
         &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, policy: ClientCert,
     ) -> Result<()> {
-        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy: ClientMode::Listener(policy), ca, crl: None }))
+        self.require_mutual_tls_with_crls(cert, key, minimum, ca, policy, CrlSources::default())
     }
 
     /// Require a current signed revocation list for every issuer in the client chain.
     pub fn require_mutual_tls_with_crl(
         &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, policy: ClientCert, crl: &Path,
     ) -> Result<()> {
-        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy: ClientMode::Listener(policy), ca, crl: Some(crl) }))
+        self.require_mutual_tls_with_crls(cert, key, minimum, ca, policy, CrlSources { file: Some(crl), dir: None })
+    }
+
+    /// Require current signed revocation lists from `ssl_crl_file` and/or `ssl_crl_dir`.
+    pub fn require_mutual_tls_with_crls(
+        &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, policy: ClientCert, crls: CrlSources<'_>,
+    ) -> Result<()> {
+        let trust = ClientTrust { policy: ClientMode::Listener(policy), ca, crl: crls.file, crl_dir: crls.dir };
+        self.configure_tls(cert, key, minimum, Some(trust))
     }
 
     /// Request a certificate at TLS negotiation. HBA selects whether it is
@@ -336,7 +336,14 @@ impl ServerConfig {
     pub fn require_hba_tls(
         &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, crl: Option<&Path>,
     ) -> Result<()> {
-        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy: ClientMode::PerRule, ca, crl }))
+        self.require_hba_tls_with_crls(cert, key, minimum, ca, CrlSources { file: crl, dir: None })
+    }
+
+    /// Request a certificate at TLS negotiation with optional `ssl_crl_file` and `ssl_crl_dir`.
+    pub fn require_hba_tls_with_crls(
+        &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, crls: CrlSources<'_>,
+    ) -> Result<()> {
+        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy: ClientMode::PerRule, ca, crl: crls.file, crl_dir: crls.dir }))
     }
 
     /// Enable optional TLS on TCP listeners (`ssl = on` in `postgresql.conf` / `--ssl-cert` + `--ssl-key`).
@@ -344,7 +351,7 @@ impl ServerConfig {
     pub fn enable_optional_tls(
         &mut self, cert: &Path, key: &Path, minimum: &str, ca: Option<&Path>,
     ) -> Result<()> {
-        self.enable_optional_tls_with_crl(cert, key, minimum, ca, None)
+        self.enable_optional_tls_with_crls(cert, key, minimum, ca, CrlSources::default())
     }
 
     /// Enable optional TLS on TCP listeners with an optional client CA and CRL.
@@ -352,10 +359,22 @@ impl ServerConfig {
     pub fn enable_optional_tls_with_crl(
         &mut self, cert: &Path, key: &Path, minimum: &str, ca: Option<&Path>, crl: Option<&Path>,
     ) -> Result<()> {
-        if crl.is_some() && ca.is_none() {
-            return Err(invalid("ssl_crl_file requires ssl_ca_file"));
+        self.enable_optional_tls_with_crls(cert, key, minimum, ca, CrlSources { file: crl, dir: None })
+    }
+
+    /// Enable optional TLS on TCP listeners with optional client CA, `ssl_crl_file`, and `ssl_crl_dir`.
+    pub fn enable_optional_tls_with_crls(
+        &mut self, cert: &Path, key: &Path, minimum: &str, ca: Option<&Path>, crls: CrlSources<'_>,
+    ) -> Result<()> {
+        if (crls.file.is_some() || crls.dir.is_some()) && ca.is_none() {
+            let msg = if crls.dir.is_some() && crls.file.is_none() {
+                "ssl_crl_dir requires ssl_ca_file"
+            } else {
+                "ssl_crl_file requires ssl_ca_file"
+            };
+            return Err(invalid(msg));
         }
-        let trust = ca.map(|ca| ClientTrust { policy: ClientMode::PerRule, ca, crl });
+        let trust = ca.map(|ca| ClientTrust { policy: ClientMode::PerRule, ca, crl: crls.file, crl_dir: crls.dir });
         self.configure_tls_with_policy(TlsPolicy::Optional, cert, key, minimum, trust)
     }
 
@@ -371,12 +390,14 @@ impl ServerConfig {
         let cipher_policy = self.cipher_policy.clone();
         let (config, endpoint) = build_server_config(cert, key, minimum, client.as_ref(), &cipher_policy)?;
         let crl = client.as_ref().and_then(|trust| trust.crl);
+        let crl_dir = client.as_ref().and_then(|trust| trust.crl_dir);
         let paths = TlsPaths {
             cert: cert.to_path_buf(),
             key: key.to_path_buf(),
             minimum: minimum.to_owned(),
             client: client.as_ref().map(|trust| (trust.policy, trust.ca.to_path_buf())),
             crl: crl.map(Path::to_path_buf),
+            crl_dir: crl_dir.map(Path::to_path_buf),
             cipher_policy: cipher_policy.clone(),
         };
         let reloadable = ReloadableTlsConfig {
@@ -392,6 +413,7 @@ impl ServerConfig {
             minimum: minimum.to_owned(),
             client: client.map(|trust| (trust.policy, trust.ca.to_string_lossy().into_owned())),
             crl: crl.map(|path| path.to_string_lossy().into_owned()),
+            crl_dir: crl_dir.map(|path| path.to_string_lossy().into_owned()),
             cipher_policy,
         };
         self.tls = policy;
