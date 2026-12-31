@@ -113,12 +113,16 @@ impl Numeric {
         let dscale = scale as usize;
         if digits.len() <= dscale {
             let pad = dscale + 1 - digits.len();
-            digits = "0".repeat(pad) + &digits;
+            let mut padded = "0".repeat(pad);
+            padded.push_str(&digits);
+            digits = padded;
         }
         let point = digits.len() - dscale;
         let (int_part, frac_part) = digits.split_at(point);
-        let int_padded = "0".repeat((4 - int_part.len() % 4) % 4) + int_part;
-        let frac_padded = frac_part.to_string() + &"0".repeat((4 - frac_part.len() % 4) % 4);
+        let mut int_padded = "0".repeat((4 - int_part.len() % 4) % 4);
+        int_padded.push_str(int_part);
+        let mut frac_padded = frac_part.to_string();
+        frac_padded.extend(std::iter::repeat_n('0', (4 - frac_part.len() % 4) % 4));
         let mut weight = (int_padded.len() / 4) as i64 - 1;
         let mut groups: Vec<i16> = int_padded
             .as_bytes()

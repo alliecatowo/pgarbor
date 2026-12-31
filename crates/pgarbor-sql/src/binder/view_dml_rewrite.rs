@@ -150,7 +150,7 @@ pub fn rewrite_insert(b: &mut Binder, ins: &mut BoundInsert) -> Result<()> {
     }
     let mut kinds = vec![DmlKind::Insert];
     let do_update = arbitration(ins).is_some();
-    if let Some(Arbitration { assigned, .. }) = arbitration(ins) {
+    if let Some(Arbitration { assigned }) = arbitration(ins) {
         kinds.push(DmlKind::Update);
         modified.extend(assigned);
     }

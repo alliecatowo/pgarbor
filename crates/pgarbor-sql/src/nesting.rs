@@ -115,7 +115,8 @@ fn spell_table_queries(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             i += 1;
             continue;
         }
-        let Some(name) = next_significant(&tokens, i + 1) else {
+        let next_idx = i + 1;
+        let Some(name) = next_significant(&tokens, next_idx) else {
             i += 1;
             continue;
         };

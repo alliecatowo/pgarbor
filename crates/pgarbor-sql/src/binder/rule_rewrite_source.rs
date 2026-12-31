@@ -486,7 +486,7 @@ fn insert_rows(ins: &BoundInsert, sel: &mut BoundSelect) -> Result<()> {
                 })
                 .collect();
             let output = types.iter().map(|t| OutputColumn { name: "column".into(), ty: *t, origin: None }).collect();
-            Some(query_of(QueryBody::Values(BoundValues { types, rows }), output))
+            Some(query_of(QueryBody::Values(BoundValues { rows, types }), output))
         }
         InsertSource::Query(q) => Some((**q).clone()),
     };

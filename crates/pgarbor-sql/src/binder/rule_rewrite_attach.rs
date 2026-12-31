@@ -312,7 +312,7 @@ fn as_query_source(ins: &mut BoundInsert) -> Result<()> {
                 columns.push(RangeColumn { name, ty: *ty, dropped: false, mark: Default::default() });
             }
             let output = types.iter().map(|t| OutputColumn { name: "column".into(), ty: *t, origin: None }).collect();
-            let values = query_of(QueryBody::Values(BoundValues { types, rows }), output);
+            let values = query_of(QueryBody::Values(BoundValues { rows, types }), output);
             sel.range_table.push(RangeEntry {
                 kind: RangeKind::Subquery { query: Box::new(values) },
                 alias: ACTION_VALUES.to_string(),
