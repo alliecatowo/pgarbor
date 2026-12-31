@@ -54,7 +54,7 @@
       "crates/pgarbor-types/src/xml/xpath.rs"
     ],
     "unimplemented_sites": 239,
-    "unsafe_sites": 214
+    "unsafe_sites": 207
   },
   "schema_version": 1
 }
