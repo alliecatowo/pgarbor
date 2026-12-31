@@ -137,7 +137,7 @@ fn rebuild_under(
     whole: bool,
     held: &mut SessionLocks,
 ) -> Result<()> {
-    for &oid in [table].iter().chain(indexes) {
+    for &oid in std::iter::once(&table).chain(indexes) {
         held.lock(cx, oid)?;
     }
     let copies = change_catalog(cx, |ddl| {
