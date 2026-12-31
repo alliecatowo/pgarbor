@@ -209,6 +209,7 @@ try {
       "reconcile-sandbox",
       "reconcile-invoices",
       "reconcile-cycles",
+      "reconcile-payments",
     ]) {
       const check = spawnSync(process.execPath, [script, command], {
         env: { ...env, HOME: dir },

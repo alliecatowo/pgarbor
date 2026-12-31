@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { paymentFixture } from "./sandbox-payment-fixture.mjs";
+import { checkPayments } from "./sandbox-payments.mjs";
 import assert from "node:assert/strict";
 import { cycleCheck } from "./sandbox-invoice.mjs";
 
@@ -106,6 +108,66 @@ for (const [term, amount, dates] of [
     [1, 2, 3],
   );
   assert.ok(!JSON.stringify(paid).includes("_example"));
+  const verify = (mutate = () => {}, refunds = []) =>
+    checkPayments(
+      sub.customer,
+      { data },
+      paid,
+      (id) => {
+        const list = paymentFixture(id, sub.customer, amount);
+        if (id === middle.id)
+          mutate(
+            list.data[0].payment.payment_intent.latest_charge,
+            list.data[0],
+            list,
+          );
+        return list;
+      },
+      () => ({ object: "list", has_more: false, data: refunds }),
+    );
+  const complete = await verify();
+  assert.equal(complete.checkedCharges, 3);
+  assert.ok(!JSON.stringify(complete).includes("_example"));
+  for (const patch of [
+    { customer: "cus_other" },
+    { livemode: true },
+    { captured: false },
+    { amount_captured: 1 },
+    { payment_intent: "pi_other" },
+    { id: "ch_example0" },
+    { disputed: null },
+  ]) {
+    const issue = await verify((charge) => Object.assign(charge, patch));
+    assert.deepEqual(issue, { result: "review_payment", period: 2 });
+  }
+  assert.equal(
+    (await verify((c) => (c.disputed = true))).result,
+    "disputed_charge",
+  );
+  assert.equal(
+    (await verify((c) => (c.amount_refunded = 1))).result,
+    "refunded_charge",
+  );
+  assert.equal(
+    (await verify(undefined, [{ status: "pending" }])).result,
+    "review_refunds",
+  );
+  assert.equal(
+    (await verify((c, row) => (row.invoice = "in_other"))).result,
+    "review_payment",
+  );
+  assert.equal(
+    (await verify((c, row) => (row.payment.type = "payment_record"))).result,
+    "review_payment",
+  );
+  assert.equal(
+    (await verify((c, row, list) => (list.has_more = true))).result,
+    "review_payment",
+  );
+  assert.equal(
+    (await verify((c, row, list) => list.data.push(row))).result,
+    "review_payment",
+  );
 }
 console.log(
   "Calendar periods, scope, retries, continuity, redaction and incomplete invoice history passed",

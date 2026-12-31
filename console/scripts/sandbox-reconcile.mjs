@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { checkPayments } from "./sandbox-payments.mjs";
 import { invoiceCheck, cycleCheck } from "./sandbox-invoice.mjs";
 import { execFileSync } from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
@@ -31,6 +32,36 @@ function listInvoices(binding) {
     binding.subscription,
     "--limit",
     "100",
+    "--color",
+    "off",
+    "--stripe-version",
+    "2026-12-16.endive",
+  ]);
+}
+function paymentList(id) {
+  return stripe([
+    "invoice_payments",
+    "list",
+    "--invoice",
+    id,
+    "--limit",
+    "2",
+    "--expand",
+    "data.payment.payment_intent.latest_charge",
+    "--color",
+    "off",
+    "--stripe-version",
+    "2026-12-16.endive",
+  ]);
+}
+function refundList(id) {
+  return stripe([
+    "refunds",
+    "list",
+    "--charge",
+    id,
+    "--limit",
+    "1",
     "--color",
     "off",
     "--stripe-version",
@@ -89,10 +120,19 @@ export async function compareBinding(
   let checked;
   if (invoices && !differences.length) {
     try {
-      checked =
-        invoices === "cycles"
-          ? cycleCheck(subscription, remote, await list(binding))
-          : invoiceCheck(subscription, remote);
+      if (invoices === "cycles" || invoices === "payments") {
+        const history = await list(binding);
+        checked = cycleCheck(subscription, remote, history);
+        if (invoices === "payments" && checked.result === "match") {
+          checked = await checkPayments(
+            binding.customer,
+            history,
+            checked,
+            paymentList,
+            refundList,
+          );
+        }
+      } else checked = invoiceCheck(subscription, remote);
     } catch {
       return { result: "lookup_failed" };
     }
@@ -143,9 +183,11 @@ if (
 ) {
   try {
     const invoices =
-      process.argv[2] === "reconcile-cycles"
-        ? "cycles"
-        : process.argv[2] === "reconcile-invoices";
+      process.argv[2] === "reconcile-payments"
+        ? "payments"
+        : process.argv[2] === "reconcile-cycles"
+          ? "cycles"
+          : process.argv[2] === "reconcile-invoices";
     if (process.argv.length !== (invoices ? 3 : 2)) throw Error();
     await report(directoryForHosts(process.env.PGARBOR_TENANTS), invoices);
   } catch {

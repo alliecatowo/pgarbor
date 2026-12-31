@@ -114,6 +114,7 @@ async function main() {
       "reconcile-sandbox",
       "reconcile-invoices",
       "reconcile-cycles",
+      "reconcile-payments",
     ].includes(mode)
   )
     throw Error();
@@ -154,6 +155,7 @@ async function main() {
       "reconcile-sandbox",
       "reconcile-invoices",
       "reconcile-cycles",
+      "reconcile-payments",
     ].includes(mode) &&
     existsSync(sandboxPath)
   ) {
@@ -183,6 +185,7 @@ async function main() {
       "reconcile-sandbox",
       "reconcile-invoices",
       "reconcile-cycles",
+      "reconcile-payments",
     ].includes(mode)
   ) {
     stage = "locate running stack on configured database port";
@@ -194,7 +197,8 @@ async function main() {
   if (
     mode === "reconcile-sandbox" ||
     mode === "reconcile-invoices" ||
-    mode === "reconcile-cycles"
+    mode === "reconcile-cycles" ||
+    mode === "reconcile-payments"
   ) {
     stage =
       "reconcile test subscriptions (check stripe-sandbox.json and migration 018)";
@@ -202,7 +206,11 @@ async function main() {
     const { report } = await import("./sandbox-reconcile.mjs");
     await report(
       hosts,
-      mode === "reconcile-cycles" ? "cycles" : mode === "reconcile-invoices",
+      mode === "reconcile-payments"
+        ? "payments"
+        : mode === "reconcile-cycles"
+          ? "cycles"
+          : mode === "reconcile-invoices",
     );
     return;
   }

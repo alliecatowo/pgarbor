@@ -399,6 +399,22 @@ The check supports an initial purchase and up to 99 renewals at a single price, 
 
 A match establishes consistency of the observed invoice fields only. Verify refunds, disputes, out-of-band payments and settlement independently. Do not use the lifetime total as recognized monthly revenue.
 
+### Check sandbox payments and reversals
+
+Run `mise run platform reconcile-payments` or `mise run stack reconcile-payments` with the same test subscription bindings. This includes the full renewal cycle check. For each validated invoice, the operator reads its [invoice payments](https://docs.stripe.com/api/invoice-payment/list), expanding the PaymentIntent and latest [charge](https://docs.stripe.com/api/charges/object). It then checks for [refunds scoped to that charge](https://docs.stripe.com/api/refunds/list). Allow up to two extra CLI requests per period. There are no payment writes or access changes.
+
+Only one paid PaymentIntent with one successful, fully captured USD charge at the catalog price is supported per invoice. On a match, compare `checkedCharges` with the number of periods. For a failure, `period` counts from one at subscription creation. Resolve the first discrepancy and rerun.
+
+| Result | Investigation |
+| --- | --- |
+| `review_payment` | Check for split or out-of-band payments, missing expansions, mismatched customers, live objects, partial capture or a reused payment. |
+| `disputed_charge` | Inspect dispute history and outcome in the sandbox, including any refund on that charge. |
+| `refunded_charge` | Check the refunded amount in cents and confirm whether it was partial or full. |
+| `review_refunds` | Check for a refund attempt even if the refunded balance is zero. Investigate failed or pending attempts and incomplete responses. |
+| `lookup_failed` | Verify sandbox profile, connectivity, CLI version and rate limits before retrying. |
+
+This is a point-in-time observation. A reversal can arrive later. Compare provider balance transactions, fees and payouts separately before settling a month. Exercise successful and reversed cases with dedicated test records before relying on the integration. Keep checkout disabled.
+
 ### Monthly usage
 
 An organization owner can open **Teams → Monthly usage** for this month or last month. Project activity covers **only enabled teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.
