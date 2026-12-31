@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import {
+  readManifest,
+  type Manifest,
+  type Confirmation,
+} from "@/lib/backup-manifest";
 import { startWorker } from "@/lib/browser-engine";
 import { useState } from "react";
 import { LockKeyhole, Download, HardDrive, Upload } from "lucide-react";
@@ -136,32 +141,64 @@ export default function CloudBackup(props: Props) {
   const [checking, setChecking] = useState(false);
   const [recipient, setRecipient] = useState("");
   const [locked, setLocked] = useState<File>();
-  function verify(file: File, key?: File) {
+  const [artifact, setArtifact] = useState<{
+    hash: string;
+    manifest?: Manifest;
+  }>();
+  const [confirmation, setConfirmation] = useState<Confirmation>();
+  function choose(files: File[]) {
+    setLocked(undefined);
     setChecked(undefined);
     setCurrent(undefined);
+    setArtifact(undefined);
+    showPreview(false);
     void props.perform(async () => {
-      if (!key && file.name.toLowerCase().endsWith(".age")) {
-        if (!file.size || file.size > 1048576 + 8192)
+      const manifest = files.find((f) => f.name === "manifest.json");
+      const file = files.find((f) => f.name === "project.pga.age");
+      if (
+        files.length !== 1 ||
+        manifest ||
+        files[0].name.toLowerCase().endsWith(".json")
+      ) {
+        if (files.length !== 2 || !manifest || !file)
           throw Error(
-            "Choose an encrypted PGArbor backup up to 1 MiB plus the age header.",
+            "Choose one backup or select project.pga.age and manifest.json together.",
           );
-        setLocked(file);
-        return;
-      }
-      setChecking(true);
-      try {
-        const result = await inspect(key ? await unlock(file, key) : file);
-        if (key) result.encryptedHash = await digest(await file.arrayBuffer());
-        setChecked(result);
-        setLocked(undefined);
-        if (props.source !== null) {
-          const image = await props.read();
-          setCurrent({ image, hash: await digest(image) });
-        }
-      } finally {
-        setChecking(false);
-      }
+        await prepare(file, await readManifest(manifest));
+      } else if (files[0].name.toLowerCase().endsWith(".age")) {
+        await prepare(files[0]);
+      } else await verify(files[0]);
     });
+  }
+  async function prepare(file: File, manifest?: Manifest) {
+    if (!file.size || file.size > 1048576 + 8192)
+      throw Error(
+        "Choose an encrypted PGArbor backup up to 1 MiB plus the age header.",
+      );
+    const bytes = await file.arrayBuffer();
+    const hash = await digest(bytes);
+    if (manifest && manifest.sha256 !== hash)
+      throw Error(
+        "Backup checksum differs from manifest.json. Extract both files from the same run.",
+      );
+    setArtifact({ hash, manifest });
+    // Unlock the same bytes we checked even if a local file changes later.
+    setLocked(new File([bytes], file.name));
+  }
+  async function verify(file: File, key?: File) {
+    setChecking(true);
+    try {
+      const result = await inspect(key ? await unlock(file, key) : file);
+      if (key) result.encryptedHash = artifact?.hash;
+      setChecked(result);
+      setLocked(undefined);
+      if (props.source !== null) {
+        const image = await props.read();
+        setCurrent({ image, hash: await digest(image) });
+      }
+    } finally {
+      setChecking(false);
+    }
   }
   return (
     <details
@@ -245,6 +282,7 @@ export default function CloudBackup(props: Props) {
             <BackupSchedule
               owner={props.owner}
               revision={props.revision}
+              onConfirmation={setConfirmation}
               recipient={recipient}
               disabled={props.disabled}
               perform={props.perform}
@@ -274,7 +312,9 @@ export default function CloudBackup(props: Props) {
         )}
         <p className="text-xs text-muted-foreground">
           Check a trusted .pga or .pga.age file here before relying on it.
-          Backups exclude save history and access settings.
+          Backups exclude save history and access settings. For a GitHub backup,
+          extract the archive and select <code>project.pga.age</code> and{" "}
+          <code>manifest.json</code> together.
         </p>
         <label
           className={
@@ -288,18 +328,77 @@ export default function CloudBackup(props: Props) {
           <span className={checked ? "sr-only" : "block"}>
             <Input
               type="file"
-              accept=".pga,.age"
+              multiple
+              accept=".pga,.age,.json"
               disabled={props.disabled}
               onChange={(e) => {
-                const file = e.target.files?.[0];
+                const files = Array.from(e.target.files ?? []);
                 e.target.value = "";
-                setLocked(undefined);
-                setChecked(undefined);
-                if (file) verify(file);
+                if (files.length) choose(files);
               }}
             />
           </span>
         </label>
+        {artifact &&
+          (!checked || artifact.manifest || props.source !== null) && (
+            <div
+              className="grid gap-2 rounded-md border p-3 text-xs"
+              aria-live="polite"
+            >
+              {artifact.manifest && (
+                <>
+                  <strong>
+                    File matches manifest · Revision{" "}
+                    {artifact.manifest.revision}
+                  </strong>
+                  <span>
+                    Received by workflow{" "}
+                    {new Date(artifact.manifest.received).toLocaleString()}. The
+                    manifest alone cannot prove the source.
+                  </span>
+                </>
+              )}
+              {props.source !== null &&
+                (confirmation ? (
+                  <div>
+                    {confirmation.digest !== artifact.hash ? (
+                      <strong>
+                        Different from the last confirmed upload. This may be an
+                        older or manual backup.
+                      </strong>
+                    ) : artifact.manifest &&
+                      String(confirmation.revision) !==
+                        artifact.manifest.revision ? (
+                      <strong role="alert">
+                        File matches the upload but the manifest revision
+                        conflicts. Check the original GitHub run before
+                        restoring.
+                      </strong>
+                    ) : (
+                      <strong>
+                        Matches confirmed GitHub upload · Revision{" "}
+                        {confirmation.revision}
+                      </strong>
+                    )}
+                    <p>
+                      Schedule checked{" "}
+                      {new Date(confirmation.checked * 1000).toLocaleString()}.
+                      Refresh backup status for the latest confirmation.
+                    </p>
+                  </div>
+                ) : (
+                  <span>
+                    Open Daily backups with GitHub and refresh backup status to
+                    compare with a confirmed upload.
+                  </span>
+                ))}
+              {!checked && (
+                <span className="break-all font-mono">
+                  Encrypted file SHA-256 {artifact.hash}
+                </span>
+              )}
+            </div>
+          )}
         {locked && (
           <label className="break-all">
             Recovery key for {locked.name}
@@ -309,7 +408,7 @@ export default function CloudBackup(props: Props) {
               onChange={(e) => {
                 const key = e.target.files?.[0];
                 e.target.value = "";
-                if (key) verify(locked, key);
+                if (key) void props.perform(() => verify(locked, key));
               }}
             />
             <span className="text-xs text-muted-foreground">

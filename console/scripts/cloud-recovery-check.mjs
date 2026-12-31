@@ -224,7 +224,8 @@ try {
       if (baseURL !== "https://pgarbor.vercel.app")
         throw Error("Use the production origin for a GitHub delivery drill");
       const { checkArchive } = await import("./archive-delivery.mjs");
-      encrypted = await checkArchive(active.id, key, data, status);
+      const archive = await checkArchive(active.id, key, data, status);
+      encrypted = archive.bytes;
       const latest = await status();
       const issued = await api.post("/api/free/metrics/access", {
         headers,
@@ -277,10 +278,39 @@ try {
       await expect(page.getByText(/Upload confirmed/)).toBeVisible({
         timeout: 15000,
       });
+      const pair = (revision) =>
+        input.setInputFiles([
+          {
+            name: "project.pga.age",
+            mimeType: "application/octet-stream",
+            buffer: encrypted,
+          },
+          {
+            name: "manifest.json",
+            mimeType: "application/json",
+            buffer: Buffer.from(
+              JSON.stringify({ ...archive.manifest, revision }),
+            ),
+          },
+        ]);
+      await pair(String(Number(archive.manifest.revision) + 1));
+      await expect(page.getByText(/manifest revision conflicts/)).toBeVisible();
+      await pair(archive.manifest.revision);
+      await expect(
+        page.getByText(/Matches confirmed GitHub upload/),
+      ).toBeVisible();
+      await page.getByLabel(/Recovery key for/).setInputFiles(key);
+      await expect(page.getByText("Matches this cloud save")).toBeVisible();
+      console.log(
+        "GitHub artifact, manifest and confirmed revision matched in the console",
+      );
     }
     await click("Revoke backup access");
     await expect(page.getByLabel("Backup repository ID")).toBeVisible();
     expect(await status()).toBeNull();
+    await expect(page.getByText(/Matches confirmed GitHub upload/)).toHaveCount(
+      0,
+    );
     console.log("Backup-only authorization and revocation passed");
     await click("Delete cloud copy");
     const start = Date.now();

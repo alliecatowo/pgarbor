@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import type { Confirmation } from "@/lib/backup-manifest";
 import { useState } from "react";
 import { Button } from "./ui/button";
 import { RepositoryFields, WorkflowSetup } from "./repository-setup";
@@ -28,12 +29,14 @@ export function BackupSchedule({
   owner,
   revision,
   recipient,
+  onConfirmation,
   disabled,
   perform,
 }: {
   owner: string;
   revision: number;
   recipient: string;
+  onConfirmation: (confirmation?: Confirmation) => void;
   disabled: boolean;
   perform: (action: () => Promise<void>) => Promise<void>;
 }) {
@@ -42,6 +45,7 @@ export function BackupSchedule({
   function sync(method = "GET", body?: object) {
     void perform(async () => {
       mark(false);
+      onConfirmation();
       const headers = {
         "x-workspace-owner": owner,
         "x-revision": String(revision),
@@ -65,7 +69,14 @@ export function BackupSchedule({
       }
       const res = await fetch(path, { headers, cache: "no-store" });
       if (!res.ok) throw Error("Could not load backup settings.");
-      set((await res.json()).backup);
+      const backup: Schedule | null = (await res.json()).backup;
+      set(backup);
+      if (backup?.confirmed_digest && backup.confirmed_revision)
+        onConfirmation({
+          revision: backup.confirmed_revision,
+          digest: backup.confirmed_digest,
+          checked: backup.checked,
+        });
     });
   }
   return (

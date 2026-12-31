@@ -78,7 +78,7 @@ export async function checkArchive(id, key, data, status) {
     console.log(
       "Artifact revision, digest, standalone decryption and exact bytes verified",
     );
-    return bytes;
+    return { bytes, manifest };
   } finally {
     rmSync(dir, { recursive: true, force: true });
     gh("api", "--method", "DELETE", root + "/artifacts/" + item.id);
