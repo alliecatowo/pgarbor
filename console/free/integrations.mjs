@@ -44,7 +44,23 @@ export async function integrations(request, env, auth, session) {
     return empty(changed ? 204 : 409);
   } else if (request.method !== "GET") return empty(405);
   // Inventory must include paused grants. Only return descriptive fields.
-  const [state, apps, monitoring, repositories, backups] = await env.DB.batch([
+  const [state, apps, monitoring, repositories, backups] = await env.DB.batch(
+    inventory(sql, owner),
+  );
+  return Response.json({
+    pause: state.results[0] ?? null,
+    apps: apps.results.map(({ vercel, ...app }) => ({
+      ...app,
+      vercel: vercel ? JSON.parse(vercel) : null,
+    })),
+    monitoring: monitoring.results,
+    repositories: repositories.results,
+    backup: backups.results[0] ?? null,
+  });
+}
+
+function inventory(sql, owner) {
+  return [
     sql("SELECT id,started FROM integration_pause WHERE owner=?", owner),
     sql(
       `SELECT k.id,k.writable,k.branch_name,k.vercel,k.expires,k.last_read,NULL AS preview,NULL AS name,NULL AS repository FROM sql_key k WHERE owner=? AND expires>unixepoch()
@@ -64,15 +80,161 @@ export async function integrations(request, env, auth, session) {
       "SELECT repository,expires,confirmed FROM github_backup WHERE owner=? AND expires>unixepoch()",
       owner,
     ),
+  ];
+}
+
+// Collect only outgoing access. A personal account can also belong to
+// unrelated organizations, even ones with identical team or project names.
+export async function accessReview(db, owner) {
+  const sql = (text, ...args) => db.prepare(text).bind(...args);
+  const [
+    project,
+    protectedBranches,
+    people,
+    reviews,
+    state,
+    apps,
+    monitoring,
+    repositories,
+    backups,
+  ] = await db.batch([
+    sql(
+      `SELECT w.name,w.revision,unixepoch() captured,o.name organization,s.org IS NOT NULL required
+      FROM workspace w LEFT JOIN cloud_org o ON o.owner=w.owner LEFT JOIN team_sso s ON s.org=o.id WHERE w.owner=?`,
+      owner,
+    ),
+    sql(
+      "SELECT branch FROM branch_protection WHERE owner=? ORDER BY branch",
+      owner,
+    ),
+    sql(
+      `SELECT t.name team,u.name account,wp.principal IS NOT NULL work,m.accepted,
+      CASE WHEN m.accepted=1 AND m.revision=w.revision AND m.expires>unixepoch() THEN m.expires END shared,
+      e.expires editing
+      FROM cloud_org o JOIN workspace w ON w.owner=o.owner JOIN cloud_team t ON t.org=o.id
+      JOIN team_member m ON m.team=t.id JOIN user u ON u.id=m.recipient
+      LEFT JOIN workplace wp ON wp.org=o.id AND wp.principal=m.recipient
+      LEFT JOIN active_editor e ON e.member=m.id AND e.owner=o.owner
+      WHERE o.owner=? ORDER BY t.name,u.name`,
+      owner,
+    ),
+    sql(
+      `SELECT r.team,r.reviewer account,p.name,r.revision,r.expires,p.repository
+      FROM active_review r JOIN live_preview p ON p.id=r.preview AND p.owner=r.owner
+      WHERE r.owner=? ORDER BY r.team,r.reviewer,r.name`,
+      owner,
+    ),
+    ...inventory(sql, owner),
   ]);
-  return Response.json({
-    pause: state.results[0] ?? null,
-    apps: apps.results.map(({ vercel, ...app }) => ({
-      ...app,
-      vercel: vercel ? JSON.parse(vercel) : null,
-    })),
-    monitoring: monitoring.results,
-    repositories: repositories.results,
-    backup: backups.results[0] ?? null,
-  });
+  const snapshot = project.results[0];
+  if (!snapshot) return empty(404);
+  const grants = [];
+  function add(group, principal, access, scope, expires = null, save = false) {
+    grants.push({
+      group,
+      principal,
+      access,
+      scope,
+      expires,
+      save,
+      paused: group !== "People" && !!state.results.length,
+    });
+  }
+  for (const m of people.results) {
+    const name =
+      m.account +
+      " · " +
+      m.team +
+      " · " +
+      (m.work ? "Work profile" : "Personal");
+    if (m.editing)
+      add("People", name, "Editor", "All branches", m.editing, true);
+    if (m.shared)
+      add(
+        "People",
+        name,
+        "Download",
+        "All branches · r" + snapshot.revision,
+        m.shared,
+      );
+    if (!m.shared && !m.editing)
+      add(
+        "People",
+        name,
+        m.accepted ? "Member" : "Invitation",
+        "No direct project grant",
+      );
+  }
+  const preview = (row) =>
+    [row.repository, row.name].filter(Boolean).join(" · ");
+  for (const r of reviews.results)
+    add(
+      "People",
+      r.account + " · " + r.team,
+      "Preview review",
+      preview(r) + " · r" + r.revision,
+      r.expires,
+    );
+  for (const k of apps.results) {
+    const identity = k.vercel ? JSON.parse(k.vercel) : null;
+    const name = identity
+      ? "Vercel · " +
+        identity.team +
+        " · " +
+        (identity.deployment_id || identity.project_id)
+      : "SQL token";
+    const target = k.preview ? "Preview · " + preview(k) : "Project";
+    add(
+      "Apps",
+      name + " · " + k.id.slice(0, 8),
+      k.writable ? "Can save" : "Discard only",
+      target + " · " + (k.branch_name || "All branches"),
+      k.expires,
+      !!k.writable,
+    );
+  }
+  for (const row of monitoring.results)
+    add(
+      "Automation",
+      "Metrics · " + row.id.slice(0, 8),
+      "Monitor",
+      "Project metrics",
+      row.expires,
+    );
+  for (const row of repositories.results)
+    add(
+      "Automation",
+      row.repository,
+      "GitHub Actions",
+      [
+        row.queries && "SQL",
+        row.previews && "PR previews",
+        row.preview_checks && "Preview checks",
+      ]
+        .filter(Boolean)
+        .join(" · "),
+      row.expires,
+    );
+  for (const row of backups.results)
+    add(
+      "Automation",
+      row.repository,
+      "Backup",
+      "Encrypted project export",
+      row.expires,
+    );
+  return Response.json(
+    {
+      version: 1,
+      project: snapshot.name,
+      revision: snapshot.revision,
+      captured: snapshot.captured,
+      organization: snapshot.organization,
+      requireTeamSso: Boolean(snapshot.required),
+      pausedSince: state.results[0]?.started ?? null,
+      protectedBranches: protectedBranches.results.map((row) => row.branch),
+      grants,
+    },
+    { headers: { "cache-control": "private, no-store" } },
+  );
 }

@@ -17,6 +17,9 @@ const run = (text) => db.prepare(text).run(owner);
 run(
   "INSERT INTO workspace(owner,name,revision,image) VALUES(?,'Private',7,x'01')",
 );
+run(
+  "INSERT INTO sql_key(owner,id,writable,digest,expires) VALUES(?,'expired',0,'old',unixepoch()-1)",
+);
 assert.equal(await change("pause", null, 7, "wrong"), 403);
 assert.equal(await change("pause", null, 8), 409);
 assert.equal((await inspect()).pause, null);
@@ -47,6 +50,43 @@ assert.equal(current.monitoring.length, 1);
 assert.equal(current.repositories.length, 1);
 assert.equal(current.backup.repository, "studio/db");
 assert(!JSON.stringify(current).includes("private"));
+const review = () => user("security/access", null, owner);
+assert.equal((await browser()("security/access", null, owner)).status, 401);
+assert.equal((await user("security/access", null, "bob")).status, 409);
+run("INSERT INTO cloud_org VALUES('org',?,'Orchard')");
+run("INSERT INTO branch_protection VALUES(?,'main','abbacafe')");
+db.exec(`
+  INSERT INTO cloud_team VALUES('qa','org','QA');
+  INSERT INTO team_member(id,team,recipient,accepted) VALUES('bob-qa','qa','bob',1);
+  INSERT INTO preview_review(id,preview,member,recipient,revision,note) VALUES('review','preview','bob-qa','bob',1,'private feedback');
+  INSERT INTO workspace(owner,name,revision,image) VALUES('alice','Unrelated',1,x'01');
+  INSERT INTO cloud_org VALUES('other','alice','Other');
+  INSERT INTO cloud_team VALUES('secret','other','private team');
+  INSERT INTO metrics_key(owner,id,digest) VALUES('alice','private token','private digest');
+`);
+run(
+  "INSERT INTO team_member(id,team,recipient,accepted) VALUES('incoming','secret',?,1)",
+);
+run(
+  "INSERT INTO cloud_editor(id,owner,member,recipient) VALUES('edit',?,'bob-qa','bob')",
+);
+const result = await review();
+assert.match(result.headers.get("cache-control"), /no-store/);
+const report = await result.json();
+assert.equal(report.organization, "Orchard");
+assert.deepEqual(report.protectedBranches, ["main"]);
+assert.equal(report.grants.length, 7);
+assert.equal(report.grants.filter((g) => g.paused).length, 5);
+assert.equal(report.grants.filter((g) => g.save).length, 2);
+assert(report.grants.some((g) => g.access === "Editor" && !g.paused));
+assert(report.grants.some((g) => g.access === "Preview review" && !g.paused));
+assert(
+  !/private|expired|digest|recipient|Unrelated/.test(
+    JSON.stringify(report.grants),
+  ),
+);
+db.exec("DELETE FROM team_member WHERE id='bob-qa'");
+assert.equal((await (await review()).json()).grants.length, 5);
 const enabled = () =>
   db.prepare("SELECT count(*) n FROM enabled_sql_key").get().n;
 assert.equal(enabled(), 0);
@@ -57,9 +97,11 @@ assert.equal(await change("resume", last), 429);
 env.LINKS = limit;
 assert.equal(await change("resume", last), 204);
 assert.equal(enabled(), 2);
+assert((await (await review()).json()).grants.every((g) => !g.paused));
 assert.equal(await change("pause"), 204);
 assert.equal(await change("resume", last), 409);
 run("DELETE FROM workspace WHERE owner=?");
+assert.equal((await review()).status, 404);
 assert.equal((await inspect()).pause, null);
 console.log(
   "Integration grants, stale review, stale revision, throttle, replay, credential privacy and cleanup passed",

@@ -79,6 +79,17 @@ Work sessions last up to an hour. Sign out of your provider separately on shared
 
 **For owners.** Find your organization ID in **Manage → Organization SSO**. Have the operator register the provider using the [hosted SSO setup guide](https://github.com/alliecatowo/pgarbor/tree/main/console/free#hosted-organization-sso). Personal accounts can join by default. You can [require SSO for teams](#require-sso-for-teams). Directory groups and offboarding do not sync automatically. Remove a departing member from all teams immediately. Deleting an organization deletes its work profiles.
 
+### Review project access
+
+In [Projects](/console), open **Access review** as the project owner. Check the project name, revision and capture time. The report covers your outgoing memberships and grants, including those on private previews. Access you received from another owner stays in **Organizations & teams → Join & review**.
+
+1. Select **People** to check pending invitations, memberships, shared downloads, editors and preview reviewers. A member with a separate preview review can appear twice. Search by username to check every team. [Remove a departing teammate](#remove-someone-from-an-organization) across all teams.
+2. Check **Apps** for branch scope and **Automation** for repository access, monitoring and encrypted backup exports. [Pausing integrations](#pause-integrations-during-an-incident) keeps these entries visible and marked paused. It leaves team access in place.
+3. Select **Save grants** to see editors and apps with save permission. Check the protected project branches at the top. Project protections do not extend to preview copies. **Within 24h** lists entries set to expire within a day of the capture time. Access can end earlier through revocation, changed revisions or provider settings.
+4. **Refresh review** after changes. **Export full review** downloads the entire snapshot regardless of filters. It includes account, repository and branch names. Store it privately. Timestamps are Unix seconds.
+
+The export omits credentials, SQL, database files and review feedback. It describes configured grants at one point in time. Check [security history](#review-security-history) for changes and **Account security** for sessions. Copies already downloaded remain outside the project.
+
 ### Require SSO for teams
 
 Use this setting when every teammate must sign in through your organization’s identity provider. It covers all current and future teams in one organization. The owner keeps a separate personal login for administration and recovery. App tokens, workflow identities and downloaded copies have separate access controls.
@@ -985,6 +996,6 @@ The test checks that two people with the same email at different organizations o
 
 ## Bring your tools
 
-Use [workplace sign-in](https://github.com/alliecatowo/pgarbor/tree/main/console#workplace-sign-in-with-openid-connect) and [GitHub Actions workload identity](https://github.com/alliecatowo/pgarbor/tree/main/.github/actions/fixture) for people and CI. [Monitor the worker](https://github.com/alliecatowo/pgarbor/tree/main/console#monitor-the-private-pilot) with Prometheus, Grafana and OpenTelemetry. These are separate from database query instrumentation. No production integration or hosted account is offered here.
+Use [workplace sign-in](https://github.com/alliecatowo/pgarbor/tree/main/console#workplace-sign-in-with-openid-connect) and [GitHub Actions workload identity](https://github.com/alliecatowo/pgarbor/tree/main/.github/actions/fixture) for people and CI. [Monitor the worker](https://github.com/alliecatowo/pgarbor/tree/main/console#monitor-the-private-pilot) with Prometheus, Grafana and OpenTelemetry. These are separate from database query instrumentation. The [free hosted preview](#create-a-free-cloud-project) runs separately from this private stack. Both are for development data.
 
 [Compare proposed plans](/pricing/) · [Read the launch checklist](https://github.com/alliecatowo/pgarbor/blob/main/docs/COMMERCIAL.md)

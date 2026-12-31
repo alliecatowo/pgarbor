@@ -324,6 +324,13 @@ try {
       409,
     );
     await a.page.keyboard.press("Escape");
+    await a.click("Access review");
+    await a.click("People");
+    const entries = a.page.getByRole("list", { name: "Project access" });
+    await expect(entries).toContainText(b.username);
+    await expect(entries).toContainText("Preview review");
+    await expect(entries).toContainText("Invitation");
+    await a.page.keyboard.press("Escape");
     await a.click("Organizations & teams");
     await a.page.getByText("People & access (1)", { exact: true }).click();
     const person = a.page.locator("section").filter({
@@ -342,6 +349,11 @@ try {
     expect((await b.list()).members).toEqual([]);
     expect((await b.list()).reviews).toEqual([]);
     expect((await query({ review: active.id })).status()).toBe(403);
+    await a.page.keyboard.press("Escape");
+    await a.click("Access review");
+    await expect(
+      a.page.getByText("No team memberships or external grants."),
+    ).toBeVisible();
     console.log(
       "Owner removed a reviewer and pending invitation across teams, and the old SQL grant stopped working",
     );

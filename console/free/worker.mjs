@@ -31,7 +31,7 @@ import { activity } from "./activity.mjs";
 import { cloudQuery } from "./query.mjs";
 import { betterAuth } from "better-auth";
 import { passkey } from "@better-auth/passkey";
-import { integrations } from "./integrations.mjs";
+import { integrations, accessReview } from "./integrations.mjs";
 import { manageRecovery, resetPassword } from "./account-recovery.mjs";
 import { timingSafeEqual } from "node:crypto";
 
@@ -287,6 +287,8 @@ async function handle(request, env, attribute, ctx) {
   if (path === "/saved-queries") return savedQueries(request, env.DB, owner);
   if (path === "/integrations")
     return integrations(request, env, auth, session);
+  if (path === "/security/access" && request.method === "GET")
+    return accessReview(env.DB, owner);
   if (path === "/security/events" && request.method === "GET") {
     const { results } = await env.DB.prepare(
       "SELECT event,strftime('%Y-%m-%dT%H:%M:%SZ',occurred,'unixepoch') AS utc,area,action,ref FROM security_event WHERE owner=? ORDER BY seq DESC LIMIT 200",
