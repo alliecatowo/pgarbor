@@ -22,6 +22,12 @@ export default function Trust() {
           development data. Keep sensitive records and production workloads on
           an established service.
         </p>
+        <div className="actions">
+          <Link className="cta" href="/trust/data/">
+            Trace a query
+          </Link>
+          <Link href="/trust/deletion/">Export or delete your data →</Link>
+        </div>
         <section className="chapter-copy">
           <h2>Storage and execution</h2>
           <div>

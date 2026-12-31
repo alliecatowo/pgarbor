@@ -1130,6 +1130,14 @@ export default function FreeWorkspace() {
               />
             )}
 
+            <a
+              className="text-sm underline"
+              href="/trust/deletion/"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              What gets deleted and how to keep a backup ↗
+            </a>
             <div className="flex flex-wrap items-center justify-between gap-4 border-t pt-3 text-sm text-red-800">
               {saved && !user.workplace && (
                 <Button
@@ -1139,7 +1147,7 @@ export default function FreeWorkspace() {
                     perform(async () => {
                       if (
                         confirm(
-                          "Delete your cloud database, all branches, saved queries, save history and protected checkpoint? This cannot be undone.",
+                          "Delete your cloud database, all branches, previews, project grants, activity, saved queries, save history and protected checkpoint? Your account and team memberships remain. This cannot be undone.",
                         )
                       ) {
                         await project(user, "DELETE");
