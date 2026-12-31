@@ -11,7 +11,7 @@ use sqlparser::tokenizer::Span;
 
 use crate::diag::ExprClause;
 use crate::ir::BoundStatement;
-use crate::names::{ident_name, qual_name, QualName};
+use crate::names::{ident_name, QualName};
 use crate::source::SourceMap;
 
 use super::cte::CteFrame;
@@ -370,6 +370,22 @@ impl<'a> Binder<'a> {
     pub(crate) fn syntax_marker(&self, span: Span) -> Option<&crate::table_layout::SyntaxMarker> {
         self.table_layout.as_ref()?.syntax_marker(span)
     }
+    /// Run `f` with `markers` installed as the active syntax-marker table, restoring the previous
+    /// `table_layout` unconditionally before returning.
+    pub fn with_extra_markers<T>(
+        &mut self,
+        markers: Vec<crate::table_layout::SyntaxMarkerEntry>,
+        f: impl FnOnce(&mut Binder<'a>) -> Result<T>,
+    ) -> Result<T> {
+        let layout = (!markers.is_empty()).then(|| crate::table_layout::TableLayout {
+            syntax_markers: markers,
+            ..Default::default()
+        });
+        let outer = std::mem::replace(&mut self.table_layout, layout);
+        let out = f(self);
+        self.table_layout = outer;
+        out
+    }
     /// Record a NOTICE.
     pub fn notice(&mut self, n: PgError) {
         self.notices.push(n);
@@ -378,9 +394,15 @@ impl<'a> Binder<'a> {
     pub fn ident(&mut self, id: &Ident) -> String {
         ident_name(id, self.env.database_text().encoding, &mut self.notices)
     }
-    /// Qualified name conversion (`names::qual_name`), notices collected.
+    /// Qualified name conversion (`names::qual_name_with_layout`), notices collected.
     pub fn qual(&mut self, name: &ObjectName) -> Result<QualName> {
-        qual_name(name, self.src, self.env.database_text().encoding, &mut self.notices)
+        crate::names::qual_name_with_layout(
+            name,
+            self.src,
+            self.env.database_text().encoding,
+            self.table_layout.as_ref(),
+            &mut self.notices,
+        )
     }
     /// Type input/output context with the statement timestamp.
     pub fn io_ctx(&self) -> IoCtx<'a> {

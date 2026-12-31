@@ -65,11 +65,13 @@ pub(super) fn param_name_before_mode(toks: &[TokenWithSpan]) -> Vec<TokenWithSpa
     out
 }
 
-/// Insert [`UNNAMED_PARAM_MARKER`] before the type of each unnamed parameter of
-/// `CREATE [OR REPLACE] PROCEDURE name(...)`. A parameter is unnamed when the text after its optional
-/// mode (IN/OUT/INOUT) and before any `DEFAULT`/`=` is exactly one data type: `integer`,
-/// `double precision`, `t`. `x integer` and `x double precision` are named.
-pub(super) fn unnamed_procedure_params(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// Insert [`crate::table_layout::UNNAMED_PARAM_PLACEHOLDER`] before the type of each unnamed parameter
+/// of `CREATE [OR REPLACE] PROCEDURE name(...)`, backed by
+/// [`crate::table_layout::SyntaxMarker::UnnamedParam`].
+pub(super) fn unnamed_procedure_params(
+    toks: &[TokenWithSpan],
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let head: Vec<String> = sig.iter().filter_map(|&i| bare_word(&toks[i].token)).take(4).collect();
     let head_refs: Vec<&str> = head.iter().map(String::as_str).collect();
@@ -120,7 +122,15 @@ pub(super) fn unnamed_procedure_params(toks: &[TokenWithSpan]) -> Vec<TokenWithS
     let mut out = Vec::with_capacity(toks.len() + marks.len());
     for (i, t) in toks.iter().enumerate() {
         if marks.contains(&i) {
-            let word = Word { value: UNNAMED_PARAM_MARKER.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword };
+            syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+                span: t.span,
+                marker: crate::table_layout::SyntaxMarker::UnnamedParam,
+            });
+            let word = Word {
+                value: crate::table_layout::UNNAMED_PARAM_PLACEHOLDER.to_string(),
+                quote_style: Some('"'),
+                keyword: Keyword::NoKeyword,
+            };
             out.push(TokenWithSpan::new(Token::Word(word), t.span));
         }
         out.push(t.clone());
@@ -220,11 +230,13 @@ pub(super) fn bare_view_options(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
-/// Rewrite each `VARIADIC` keyword that starts a call argument (directly after `(` or `,`) into the
-/// marker argument [`VARIADIC_MARKER`]. The name of `VARIADIC name => expr` goes into the marker
-/// ([`variadic_name`]). Nothing may follow the argument (gram.y `func_application`). Only statements other than `CREATE`/`ALTER`/`DROP` are
-/// rewritten: there `VARIADIC` is an argument mode in a function signature, which sqlparser parses.
-pub(super) fn mark_variadic_args(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+/// Rewrite each `VARIADIC` keyword that starts a call argument (directly after `(` or `,`) into a
+/// synthetic named argument backed by [`crate::table_layout::SyntaxMarker::Variadic`].
+pub(super) fn mark_variadic_args(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let head: Vec<String> = toks.iter().filter_map(|t| bare_word(&t.token)).take(4).collect();
     let words: Vec<&str> = head.iter().map(String::as_str).collect();
     if is_function_header(&words) || matches!(words.as_slice(), ["ALTER" | "DROP", "FUNCTION" | "PROCEDURE" | "ROUTINE", ..]) {
@@ -253,12 +265,23 @@ pub(super) fn mark_variadic_args(toks: &[TokenWithSpan], src: &SourceMap) -> Res
             match name {
                 // The arrow follows in the text.
                 Some((n, w)) => {
-                    let quote = if w.quote_style.is_some() { '"' } else { ' ' };
-                    out.push(marker_word(&format!("{VARIADIC_MARKER}{quote}{}", w.value), toks[n].span));
+                    let span = toks[n].span;
+                    syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+                        span,
+                        marker: crate::table_layout::SyntaxMarker::Variadic {
+                            name: Some(w.value.clone()),
+                            quoted: w.quote_style.is_some(),
+                        },
+                    });
+                    out.push(marker_word(crate::table_layout::VARIADIC_PLACEHOLDER, span));
                     named = Some(n);
                 }
                 None => {
-                    out.push(marker_word(VARIADIC_MARKER, t.span));
+                    syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+                        span: t.span,
+                        marker: crate::table_layout::SyntaxMarker::Variadic { name: None, quoted: false },
+                    });
+                    out.push(marker_word(crate::table_layout::VARIADIC_PLACEHOLDER, t.span));
                     out.push(TokenWithSpan::new(Token::RArrow, t.span));
                 }
             }
@@ -292,18 +315,12 @@ pub(super) fn argument_end(toks: &[TokenWithSpan], from: usize) -> Option<usize>
     None
 }
 
-/// The parameter name in a marker of [`mark_variadic_args`], as it was written.
-pub(crate) fn variadic_name(marker: &sqlparser::ast::Ident) -> Option<sqlparser::ast::Ident> {
-    let name = marker.value.strip_prefix(VARIADIC_MARKER)?;
-    let quote_style = name.starts_with('"').then_some('"');
-    let value = name.get(1..).filter(|n| !n.is_empty())?;
-    Some(sqlparser::ast::Ident { value: value.to_string(), quote_style, span: marker.span })
-}
-
-/// Rewrite `BETWEEN SYMMETRIC low AND high` into `BETWEEN "<SYMMETRIC_MARKER>"(low) AND high`. The lower bound
-/// (a PG `b_expr`, so it holds no depth-0 `AND`) ends at the first `AND` outside brackets; when none is found
-/// the tokens are left as written and fail as a syntax error at `SYMMETRIC`.
-pub(super) fn mark_between_symmetric(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// Rewrite `BETWEEN SYMMETRIC low AND high` into `BETWEEN "<placeholder>"(low) AND high` backed by
+/// [`crate::table_layout::SyntaxMarker::Symmetric`].
+pub(super) fn mark_between_symmetric(
+    toks: &[TokenWithSpan],
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len() + 2);
     let mut i = 0;
     while i < toks.len() {
@@ -338,9 +355,13 @@ pub(super) fn mark_between_symmetric(toks: &[TokenWithSpan]) -> Vec<TokenWithSpa
             continue;
         };
         out.extend(toks[i + 1..sym].iter().cloned());
-        out.push(marker_word(SYMMETRIC_MARKER, toks[sym].span));
+        syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+            span: toks[sym].span,
+            marker: crate::table_layout::SyntaxMarker::Symmetric,
+        });
+        out.push(marker_word(crate::table_layout::SYMMETRIC_PLACEHOLDER, toks[sym].span));
         out.push(TokenWithSpan::new(Token::LParen, toks[sym].span));
-        out.extend(mark_between_symmetric(&toks[sym + 1..and_at]));
+        out.extend(mark_between_symmetric(&toks[sym + 1..and_at], syntax_markers));
         out.push(TokenWithSpan::new(Token::RParen, toks[and_at].span));
         i = and_at;
     }
@@ -417,35 +438,18 @@ pub(super) fn trim_list_forms(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     out
 }
 
-/// Name of the function that stands for `ROWS FROM (f(..), g(..))` in a FROM list. sqlparser 0.63 has
-/// no `ROWS FROM`, so [`mark_rows_from`] rewrites `ROWS FROM` into a call of this (NUL-bearing, hence
-/// impossible in a PostgreSQL identifier) table function whose arguments are the member functions;
-/// the binder (`from::bind_rows_from`) expands it into one function scan with several functions.
-pub const ROWS_FROM_MARKER: &str = "\0pgarbor rows from";
-
-/// Name of the wrapper call that carries a `ROWS FROM` member's column definition list
-/// (`f(..) AS (a int, b text)`): argument 0 is the member call, every further argument is
-/// `column => CAST(NULL AS type)`.
-pub const ROWS_FROM_COLDEF_MARKER: &str = "\0pgarbor rows from coldef";
-
-/// Name of the identifier that stands for the `*` of `(expr).*` (PG `indirection_el: '.' '*'` after a
-/// parenthesized expression). sqlparser 0.63's PostgreSQL dialect rejects the form, so [`mark_paren_star`]
-/// rewrites `).*` into `)."<marker>"`; the select-list binder turns that field access back into a star
-/// expansion of the expression.
-pub const STAR_MARKER: &str = "\0pgarbor star";
-
-/// Column name `COPY ... FORCE_QUOTE *` is rewritten to (`FORCE_QUOTE ("<marker>")`); the COPY binder turns it
-/// back into `force_quote_all`.
-pub const FORCE_QUOTE_ALL_MARKER: &str = "\0pgarbor force_quote_all";
-
 /// A quoted marker word token carrying `span`.
 pub(super) fn marker_word(name: &str, span: Span) -> TokenWithSpan {
     let word = Word { value: name.to_string(), quote_style: Some('"'), keyword: Keyword::NoKeyword };
     TokenWithSpan::new(Token::Word(word), span)
 }
 
-/// Rewrite `).*` (a star after a parenthesized expression, `(c).*`, `(f(x)).*`) into `)."<STAR_MARKER>"`.
-pub(super) fn mark_paren_star(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// Rewrite `).*` (a star after a parenthesized expression, `(c).*`, `(f(x)).*`) into
+/// `)."<placeholder>"` backed by [`crate::table_layout::SyntaxMarker::ParenStar`].
+pub(super) fn mark_paren_star(
+    toks: &[TokenWithSpan],
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {
@@ -457,7 +461,11 @@ pub(super) fn mark_paren_star(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                 .filter(|&m| matches!(toks[m].token, Token::Mul));
             if let (Some(p), Some(m)) = (period, star) {
                 out.extend(toks[i + 1..=p].iter().cloned());
-                out.push(marker_word(STAR_MARKER, toks[m].span));
+                syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+                    span: toks[m].span,
+                    marker: crate::table_layout::SyntaxMarker::ParenStar,
+                });
+                out.push(marker_word(crate::table_layout::STAR_PLACEHOLDER, toks[m].span));
                 i = m + 1;
                 continue;
             }

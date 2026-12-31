@@ -7,8 +7,11 @@ use sqlparser::tokenizer::{Token, TokenWithSpan};
 use super::{
     behavior_target, close_of, eat_format, is_clause_word, is_json, keyword, mark_cte_names,
     num_value, object, one_column_alias, quoted, split_commas, starts_clause, str_value, synth,
-    value_format, word, Args, Cursor, Rewriter, JSON_CTOR_UNIQUE_MARKER, OUTPUT_FORMAT_MARKER,
-    SQLJSON_MARKER,
+    value_format, word, Args, Cursor, Rewriter,
+};
+use crate::table_layout::{
+    SyntaxMarker, SyntaxMarkerEntry, IS_JSON_PLACEHOLDER, JSON_CTOR_UNIQUE_PLACEHOLDER,
+    OUTPUT_FORMAT_PLACEHOLDER, SQLJSON_PLACEHOLDER,
 };
 
 impl Rewriter<'_> {
@@ -60,20 +63,29 @@ impl Rewriter<'_> {
                 && let Some((marker, used)) = is_json(&toks[i..]) {
                     // Both halves are postfix, so what follows applies to the whole predicate.
                     let last = &toks[i + used - 1];
+                    self.markers.push(SyntaxMarkerEntry { span: last.span, marker });
                     out.push(t.clone());
                     out.push(keyword("NULL", t));
                     out.push(keyword("IN", t));
                     out.push(synth(Token::LParen, last));
-                    out.push(quoted(&marker, last));
+                    out.push(quoted(IS_JSON_PLACEHOLDER, last));
                     out.push(synth(Token::RParen, last));
                     i += used;
                     continue;
                 }
-            // `WITH UNIQUE KEYS` has already renamed its constructor.
-            let marked = match &t.token {
-                Token::Word(w) => w.value.strip_suffix(crate::parser::JSON_UNIQUE_KEYS_MARKER).map(str::to_ascii_uppercase),
-                _ => None,
-            };
+            // `WITH UNIQUE KEYS` has already marked its constructor token in `syntax_markers`.
+            let marked = self.markers.iter().find_map(|entry| {
+                if entry.span == t.span {
+                    match &entry.marker {
+                        SyntaxMarker::JsonOutputFormat { name, unique: true, .. } => {
+                            Some(name.to_ascii_uppercase())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            });
             let candidate = marked.as_deref().or(w.as_deref());
             let is_target = matches!(
                 candidate,
@@ -134,12 +146,24 @@ impl Rewriter<'_> {
                         let object = matches!(name, "JSON_OBJECT" | "JSON_OBJECTAGG");
                         let (args, output) = self.format_values(&inner, object)?;
                         let named = match output {
-                            Some(note) => {
-                                let base = match &t.token {
-                                    Token::Word(w) if marked.is_some() => w.value.clone(),
-                                    _ => name.to_ascii_lowercase(),
-                                };
-                                quoted(&format!("{base}{OUTPUT_FORMAT_MARKER}{note}"), t)
+                            Some((note, _)) => {
+                                if let Some(entry) = self.markers.iter_mut().find(|e| {
+                                    e.span == t.span && matches!(e.marker, SyntaxMarker::JsonOutputFormat { .. })
+                                }) {
+                                    if let SyntaxMarker::JsonOutputFormat { note: slot, .. } = &mut entry.marker {
+                                        *slot = Some(note);
+                                    }
+                                } else {
+                                    self.markers.push(SyntaxMarkerEntry {
+                                        span: t.span,
+                                        marker: SyntaxMarker::JsonOutputFormat {
+                                            name: name.to_ascii_lowercase(),
+                                            unique: false,
+                                            note: Some(note),
+                                        },
+                                    });
+                                }
+                                quoted(OUTPUT_FORMAT_PLACEHOLDER, t)
                             }
                             None => t.clone(),
                         };
@@ -162,11 +186,12 @@ impl Rewriter<'_> {
         Ok(out)
     }
 
-    /// The `"\0sqljson"('<description>', args...)` call.
-    fn call(&self, name: &TokenWithSpan, spec: Jsonb, args: Args) -> Result<Vec<TokenWithSpan>> {
+    /// The `SQLJSON_PLACEHOLDER('<description>', args...)` call.
+    fn call(&mut self, name: &TokenWithSpan, spec: Jsonb, args: Args) -> Result<Vec<TokenWithSpan>> {
         let text = pgarbor_types::json::io::format_jsonb(&spec)?;
+        self.markers.push(SyntaxMarkerEntry { span: name.span, marker: SyntaxMarker::SqlJson });
         let mut out = vec![
-            quoted(SQLJSON_MARKER, name),
+            quoted(SQLJSON_PLACEHOLDER, name),
             synth(Token::LParen, name),
             synth(Token::SingleQuotedString(text), name),
         ];
@@ -312,7 +337,7 @@ impl Rewriter<'_> {
     }
 
     /// `JSON_VALUE | JSON_QUERY | JSON_EXISTS (context, path [clauses])`
-    fn query_function(&self, func: &str, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
+    fn query_function(&mut self, func: &str, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
         let mut c = Cursor { toks: inner, at: 0 };
         let mut args = Args::default();
         let context = c.until(|c| matches!(c.peek(), Some(Token::Comma)) || (c.is(0, "FORMAT") && c.is(1, "JSON")));
@@ -346,7 +371,7 @@ impl Rewriter<'_> {
         Ok(call)
     }
 
-    fn table(&self, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
+    fn table(&mut self, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
         let mut c = Cursor { toks: inner, at: 0 };
         let mut args = Args::default();
         let context = c.until(|c| matches!(c.peek(), Some(Token::Comma)) || (c.is(0, "FORMAT") && c.is(1, "JSON")));
@@ -498,7 +523,7 @@ impl Rewriter<'_> {
     }
 
     /// `JSON_ARRAY(query [FORMAT JSON] [RETURNING type [FORMAT JSON]])`
-    fn array_query(&self, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
+    fn array_query(&mut self, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
         let mut c = Cursor { toks: inner, at: 0 };
         let query = c.until(|c| is_clause_word(c.toks, c.at, "RETURNING") || (c.is(0, "FORMAT") && c.is(1, "JSON")));
         self.format_note(&mut c)?;
@@ -517,8 +542,17 @@ impl Rewriter<'_> {
         call.extend_from_slice(clauses);
         call.push(punct(Token::RParen));
         let (args_of_call, output) = self.format_values(&call[2..call.len() - 1], false)?;
-        if let Some(note) = output {
-            call[0] = quoted(&format!("json_arrayagg{OUTPUT_FORMAT_MARKER}{note}"), name);
+        if let Some((note, fmt_tok)) = output {
+            // Use the `FORMAT` keyword token's span so it never collides with the enclosing `JSON_ARRAY` span.
+            self.markers.push(SyntaxMarkerEntry {
+                span: fmt_tok.span,
+                marker: SyntaxMarker::JsonOutputFormat {
+                    name: "json_arrayagg".to_string(),
+                    unique: false,
+                    note: Some(note),
+                },
+            });
+            call[0] = quoted(OUTPUT_FORMAT_PLACEHOLDER, &fmt_tok);
         }
         call.splice(2..call.len() - 1, args_of_call);
         let mut aggregate = vec![punct(Token::LParen), keyword("SELECT", name)];
@@ -535,7 +569,7 @@ impl Rewriter<'_> {
     }
 
     /// `JSON(x [FORMAT JSON] [WITH|WITHOUT UNIQUE [KEYS]])`; `None` leaves a plain `json(x)` alone.
-    fn constructor(&self, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Option<Vec<TokenWithSpan>>> {
+    fn constructor(&mut self, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Option<Vec<TokenWithSpan>>> {
         let mut c = Cursor { toks: inner, at: 0 };
         let clause = |c: &Cursor| (c.is(0, "FORMAT") && c.is(1, "JSON")) || (matches!(c.word(0).as_deref(), Some("WITH" | "WITHOUT")) && c.is(1, "UNIQUE"));
         let value = c.until(clause);
@@ -552,10 +586,15 @@ impl Rewriter<'_> {
         if !c.done() {
             return Err(self.near(&c, name));
         }
-        let mut out = if unique { vec![quoted(JSON_CTOR_UNIQUE_MARKER, name)] } else { vec![name.clone()] };
+        let mut out = if unique {
+            self.markers.push(SyntaxMarkerEntry { span: name.span, marker: SyntaxMarker::JsonCtorUnique });
+            vec![quoted(JSON_CTOR_UNIQUE_PLACEHOLDER, name)]
+        } else {
+            vec![name.clone()]
+        };
         out.push(synth(Token::LParen, name));
         match format {
-            Some((note, t)) => out.extend(value_format(value.to_vec(), note, &t)),
+            Some((note, t)) => out.extend(value_format(value.to_vec(), note, &t, self.markers)),
             None => out.extend_from_slice(value),
         }
         out.push(synth(Token::RParen, name));

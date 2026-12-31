@@ -109,11 +109,11 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
                 run_plain(cx, |d| d.rename_relation(rel, new_name, &rw))?;
             }
         }
-        AlterAction::SetRelationSchema { rel, new_schema, keyword: _ } => {
+        AlterAction::SetRelationSchema { rel, new_schema, .. } => {
             let (rel, new_schema) = (*rel, *new_schema);
             run_plain(cx, |d| d.set_relation_schema(rel, new_schema, &rw))?;
         }
-        AlterAction::RelationOwner { rel, new_owner, keyword: _ } => {
+        AlterAction::RelationOwner { rel, new_owner, .. } => {
             let (rel, new_owner) = (*rel, *new_owner);
             crate::after::check_not_in_use(cx, cx.se.env.snapshot(), rel, "ALTER TABLE")?;
             run_plain(cx, |d| d.alter_relation_owner(rel, new_owner))?;

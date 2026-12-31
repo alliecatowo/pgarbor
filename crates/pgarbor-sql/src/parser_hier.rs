@@ -2,19 +2,17 @@
 //!
 //! * `ONLY name` / `ONLY (name)` in a FROM list, after `JOIN`, as the UPDATE / DELETE target or in
 //!   `DELETE ... USING`: sqlparser 0.63 reads `ONLY` as a table name. The keyword is removed and the
-//!   name gets an extra leading qualifier [`ONLY_MARKER`] (a quoted identifier holding a NUL, which
-//!   PostgreSQL identifiers cannot contain). `names::qual_name` drops the marker; the binder asks
+//!   name gets an extra leading qualifier [`crate::table_layout::ONLY_PLACEHOLDER`] backed by a
+//!   typed [`crate::table_layout::SyntaxMarker::Only`] entry keyed by its source span.
+//!   `names::qual_name_with_layout` drops the marker; the binder asks
 //!   [`crate::names::is_only_marked`] to learn that inheritance children are excluded.
 //! * `name *` in the same positions (explicit "include descendants", the default): the `*` is removed.
 //! * `CREATE TABLE ... PARTITION OF parent (col [WITH OPTIONS] options, ...)`: partition column
-//!   entries have no type; [`PARTITION_COLUMN_MARKER`] is inserted as a placeholder type name, which
-//!   the CREATE TABLE binder recognizes.
+//!   entries have no type; [`crate::table_layout::PARTITION_COLUMN_PLACEHOLDER`] is inserted as a
+//!   placeholder type name.
 use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 
-/// Leading qualifier marking a relation written with `ONLY`.
-pub const ONLY_MARKER: &str = "\0pgarbor only";
-/// Placeholder type of a `PARTITION OF` column entry.
-pub const PARTITION_COLUMN_MARKER: &str = "\0pgarbor partition column";
+use crate::table_layout::{SyntaxMarker, SyntaxMarkerEntry, ONLY_PLACEHOLDER, PARTITION_COLUMN_PLACEHOLDER};
 
 fn bare(t: &Token) -> Option<String> {
     match t {
@@ -91,7 +89,7 @@ fn expand_table_commands(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 }
 
 /// `ONLY` and `name *` rewrites (module docs).
-pub fn mark_only_relations(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+pub fn mark_only_relations(toks: Vec<TokenWithSpan>, syntax_markers: &mut Vec<SyntaxMarkerEntry>) -> Vec<TokenWithSpan> {
     let toks = expand_table_commands(toks);
     let has_only = toks.iter().any(|t| bare(&t.token).as_deref() == Some("ONLY"));
     let has_star = toks.iter().any(|t| matches!(t.token, Token::Mul));
@@ -176,10 +174,13 @@ pub fn mark_only_relations(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 remove[sig[end + 1]] = true;
             }
             remove[i] = true;
-            let span = toks[sig[name_start]].span;
+            // Use the `ONLY` keyword's own span so it never collides with the relation name or
+            // TABLESPACE / USING markers attached to that name.
+            let span = toks[i].span;
+            syntax_markers.push(SyntaxMarkerEntry { span, marker: SyntaxMarker::Only });
             insert_before.push((
                 sig[name_start],
-                vec![TokenWithSpan::new(marker_word(ONLY_MARKER), span), TokenWithSpan::new(Token::Period, span)],
+                vec![TokenWithSpan::new(marker_word(ONLY_PLACEHOLDER), span), TokenWithSpan::new(Token::Period, span)],
             ));
             k = end + 1 + usize::from(paren.is_some());
             continue;
@@ -328,7 +329,7 @@ pub fn partition_column_types(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                     after += 2;
                 }
                 let at = sig.get(after).copied().unwrap_or(toks.len());
-                inserts.push((at, TokenWithSpan::new(marker_word(PARTITION_COLUMN_MARKER), toks[i].span)));
+                inserts.push((at, TokenWithSpan::new(marker_word(PARTITION_COLUMN_PLACEHOLDER), toks[i].span)));
             }
         }
         m += 1;
@@ -368,20 +369,20 @@ mod tests {
     #[test]
     fn only_becomes_marker() {
         let t = text("SELECT * FROM ONLY a JOIN ONLY (s.b) ON true, ONLY c");
-        assert_eq!(t.matches("pgarbor only").count(), 3, "{t}");
+        assert_eq!(t.matches("pgarbor_only").count(), 3, "{t}");
         assert!(!text("SELECT * FROM a*").contains('*') || text("SELECT * FROM a*").matches('*').count() == 1);
         let t = text("UPDATE ONLY t SET a = 1");
-        assert!(t.contains("pgarbor only"), "{t}");
+        assert!(t.contains("pgarbor_only"), "{t}");
         let t = text("DELETE FROM ONLY t");
-        assert!(t.contains("pgarbor only"), "{t}");
-        assert!(!text("SELECT a, only FROM t").contains("pgarbor only"));
+        assert!(t.contains("pgarbor_only"), "{t}");
+        assert!(!text("SELECT a, only FROM t").contains("pgarbor_only"));
     }
 
     #[test]
     fn tables_named_like_clause_words_keep_the_from_list_open() {
         for name in ["s.set", "s.where", "s.select", "set", "values", "update", "delete"] {
             let t = text(&format!("SELECT * FROM {name}, ONLY a, b *"));
-            assert!(t.contains("pgarbor only") && t.matches('*').count() == 1, "{name}: {t}");
+            assert!(t.contains("pgarbor_only") && t.matches('*').count() == 1, "{name}: {t}");
         }
         text("UPDATE u SET a = 1, b = c * d FROM v, w *");
         text("INSERT INTO t SELECT * FROM s ON CONFLICT (a) DO UPDATE SET a = 1, b = c * d");
@@ -395,6 +396,6 @@ mod tests {
     #[test]
     fn partition_columns_get_marker_type() {
         let t = text("CREATE TABLE p1 PARTITION OF p (a WITH OPTIONS NOT NULL, CONSTRAINT c CHECK (a > 0)) FOR VALUES IN (1)");
-        assert!(t.contains("pgarbor partition column"), "{t}");
+        assert!(t.contains("pgarbor_partition_column"), "{t}");
     }
 }

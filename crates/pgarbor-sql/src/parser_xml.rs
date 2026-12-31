@@ -1,10 +1,11 @@
 //! SQL/XML syntax sqlparser cannot read (gram.y `func_expr_common_subexpr`, `a_expr IS DOCUMENT_P`).
 //!
-//! Each construct becomes a call `"\0xml"('<spec>', args..)`, where `<spec>` is the construct name and
-//! its keywords and labels written by [`encode_spec`]; `binder::expr_xml` reads it back.
-//! `x IS [NOT] DOCUMENT` becomes `x IS NULL IN ("\0isdocument <not>")`, `XMLSERIALIZE` a cast of the
-//! call to its target type (which also gets a typed NULL argument), and `XMLEXISTS` the `xmlexists`
-//! function.
+//! Each construct becomes a call `XML_PLACEHOLDER('<spec>', args..)` backed by a typed
+//! [`crate::table_layout::SyntaxMarker::Xml`] entry keyed by its exact token `Span`, where `<spec>`
+//! is the construct name and its keywords and labels written by [`encode_spec`]; `binder::expr_xml`
+//! reads it back. `x IS [NOT] DOCUMENT` becomes `x IS NULL IN (IS_DOCUMENT_PLACEHOLDER)` backed by
+//! [`crate::table_layout::SyntaxMarker::IsDocument`], `XMLSERIALIZE` a cast of the call to its target
+//! type (which also gets a typed NULL argument), and `XMLEXISTS` the `xmlexists` function.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -15,11 +16,7 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 
 use crate::source::SourceMap;
 use crate::strict_check::is_reserved;
-
-/// Function name standing for a rewritten XML construct.
-pub const XML_MARKER: &str = "\0xml";
-/// Prefix of the identifier standing for an `IS DOCUMENT` predicate.
-pub const IS_DOCUMENT_MARKER: &str = "\0isdocument";
+use crate::table_layout::{SyntaxMarker, SyntaxMarkerEntry, IS_DOCUMENT_PLACEHOLDER, XML_PLACEHOLDER};
 /// Separates the fields of a construct's spec string.
 const LENGTH_END: char = ':';
 
@@ -45,7 +42,11 @@ const NAMES: [&str; 9] =
     ["XMLTABLE", "XMLCONCAT", "XMLELEMENT", "XMLEXISTS", "XMLFOREST", "XMLPARSE", "XMLPI", "XMLROOT", "XMLSERIALIZE"];
 
 /// Rewrite the XML syntax of a statement; `None` when it has none.
-pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<Vec<TokenWithSpan>>> {
+pub(crate) fn rewrite(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Result<Option<Vec<TokenWithSpan>>> {
     let relevant = |t: &TokenWithSpan| word(t).is_some_and(|w| w == "DOCUMENT" || NAMES.contains(&w.as_str()));
     if !toks.iter().any(relevant) {
         return Ok(None);
@@ -56,7 +57,15 @@ pub(crate) fn rewrite(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Option<
         return Ok(None);
     }
     let sig: Vec<TokenWithSpan> = toks.iter().filter(|t| !matches!(t.token, Token::Whitespace(_))).cloned().collect();
-    Rewriter { src, rewritten: RefCell::default(), searches: Cell::new(0), kept: Cell::new(0) }.expand(&sig).map(Some)
+    Rewriter {
+        src,
+        rewritten: RefCell::default(),
+        searches: Cell::new(0),
+        kept: Cell::new(0),
+        markers: RefCell::new(syntax_markers),
+    }
+    .expand(&sig)
+    .map(Some)
 }
 
 fn word(t: &TokenWithSpan) -> Option<String> {
@@ -327,6 +336,7 @@ struct Rewriter<'a> {
     searches: Cell<u32>,
     /// Tokens in `rewritten`, at most [`MAX_KEPT`].
     kept: Cell<usize>,
+    markers: RefCell<&'a mut Vec<SyntaxMarkerEntry>>,
 }
 
 /// A rewritten construct: the spec fields and the argument expressions.
@@ -365,12 +375,17 @@ impl Rewriter<'_> {
                 let at = i + 1 + usize::from(negated);
                 if let Some(document) = toks.get(at).filter(|d| word(d).as_deref() == Some("DOCUMENT")) {
                     // Both halves are postfix, so what follows applies to the whole predicate.
-                    let marker = format!("{IS_DOCUMENT_MARKER} {}", u8::from(negated));
+                    let marker = SyntaxMarker::IsDocument { negated };
+                    let mut markers = self.markers.borrow_mut();
+                    if !markers.iter().any(|e| e.span == document.span && e.marker == marker) {
+                        markers.push(SyntaxMarkerEntry { span: document.span, marker });
+                    }
+                    drop(markers);
                     out.push(t.clone());
                     out.push(keyword("NULL", t));
                     out.push(keyword("IN", t));
                     out.push(synth(Token::LParen, document));
-                    out.push(quoted(&marker, document));
+                    out.push(quoted(IS_DOCUMENT_PLACEHOLDER, document));
                     out.push(synth(Token::RParen, document));
                     i = at + 1;
                     continue;
@@ -501,7 +516,12 @@ impl Rewriter<'_> {
     }
 
     fn emit(&self, call: Call, head: &TokenWithSpan, close: &TokenWithSpan, out: &mut Vec<TokenWithSpan>) {
-        out.push(quoted(XML_MARKER, head));
+        let mut markers = self.markers.borrow_mut();
+        if !markers.iter().any(|e| e.span == head.span && e.marker == SyntaxMarker::Xml) {
+            markers.push(SyntaxMarkerEntry { span: head.span, marker: SyntaxMarker::Xml });
+        }
+        drop(markers);
+        out.push(quoted(XML_PLACEHOLDER, head));
         out.push(synth(Token::LParen, head));
         let spec = encode_spec(&call.spec);
         out.push(synth(Token::SingleQuotedString(spec), head));

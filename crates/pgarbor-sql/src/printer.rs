@@ -21,7 +21,7 @@ use crate::binder::stored::{
 };
 use crate::deparse::DeparseOptions;
 use crate::nodetree::TreeWriter;
-use crate::parser::parse_expr_text;
+use crate::parser::parse_expr_with_markers;
 use pgarbor_types::Datum;
 use crate::rewrite::{bind_view_with, with_binder};
 
@@ -145,7 +145,8 @@ fn print_as(
         b.storing_definition = true;
         match owner {
             TextOwner::Relation(oid) => {
-                let mut bound = bind_relation_expr(b, &parse_expr_text(sql)?, oid, policy_ctx())?;
+                let (ast, markers) = parse_expr_with_markers(sql)?;
+                let mut bound = b.with_extra_markers(markers, |b| bind_relation_expr(b, &ast, oid, policy_ctx()))?;
                 let rel = relation(env, oid)?;
                 // A column default that is a `ROW(...)` is printed for the column's type as it is now.
                 let column = rel.columns.iter().find(|c| c.default.as_ref().is_some_and(|d| d.expr == *stored));
@@ -164,11 +165,13 @@ fn print_as(
                 }
             }
             TextOwner::Constant => {
-                let bound = bind_expr(b, &parse_expr_text(sql)?, policy_ctx())?;
+                let (ast, markers) = parse_expr_with_markers(sql)?;
+                let bound = b.with_extra_markers(markers, |b| bind_expr(b, &ast, policy_ctx()))?;
                 print_relation_expr(env, &bound, None, opts)
             }
             TextOwner::Argument(ty) => {
-                let bound = bind_expr(b, &parse_expr_text(sql)?, policy_ctx())?;
+                let (ast, markers) = parse_expr_with_markers(sql)?;
+                let bound = b.with_extra_markers(markers, |b| bind_expr(b, &ast, policy_ctx()))?;
                 let bound = placed_row(b, bound, ty)?;
                 print_relation_expr(env, &bound, None, opts)
             }
@@ -178,7 +181,8 @@ fn print_as(
                     _ => return Err(PgError::internal(format!("type {oid} is not a domain"))),
                 };
                 table_expr_scope(b, "domain", &[("value".to_string(), base)])?;
-                let bound = parse_expr_text(sql).and_then(|ast| bind_expr(b, &ast, ExprCtx::check()));
+                let bound = parse_expr_with_markers(sql)
+                    .and_then(|(ast, markers)| b.with_extra_markers(markers, |b| bind_expr(b, &ast, ExprCtx::check())));
                 b.scopes.pop();
                 deparse_domain_check(env, &bound?, opts)
             }
@@ -213,12 +217,14 @@ fn tree_as(
         };
         match owner {
             TextOwner::Relation(oid) => {
-                let bound = bind_relation_expr(b, &parse_expr_text(sql)?, oid, policy_ctx())?;
+                let (ast, markers) = parse_expr_with_markers(sql)?;
+                let bound = b.with_extra_markers(markers, |b| bind_relation_expr(b, &ast, oid, policy_ctx()))?;
                 let bound = converted(b, bound)?;
                 TreeWriter::new(env, vec![relation(env, oid)?], false).expr(&bound)
             }
             TextOwner::Constant | TextOwner::Argument(_) => {
-                let bound = bind_expr(b, &parse_expr_text(sql)?, policy_ctx())?;
+                let (ast, markers) = parse_expr_with_markers(sql)?;
+                let bound = b.with_extra_markers(markers, |b| bind_expr(b, &ast, policy_ctx()))?;
                 let bound = converted(b, bound)?;
                 TreeWriter::new(env, Vec::new(), false).expr(&bound)
             }
@@ -228,14 +234,17 @@ fn tree_as(
                     _ => return Err(PgError::internal(format!("type {oid} is not a domain"))),
                 };
                 table_expr_scope(b, "domain", &[("value".to_string(), base)])?;
-                let bound = parse_expr_text(sql).and_then(|ast| bind_expr(b, &ast, ExprCtx::check()));
+                let bound = parse_expr_with_markers(sql)
+                    .and_then(|(ast, markers)| b.with_extra_markers(markers, |b| bind_expr(b, &ast, ExprCtx::check())));
                 b.scopes.pop();
                 TreeWriter::new(env, Vec::new(), true).expr(&bound?)
             }
             TextOwner::Trigger(oid) => {
                 let rel = relation(env, oid)?;
-                let ast = parse_expr_text(sql)?;
-                let bound = with_transition_scope(b, rel, None, |b| bind_expr(b, &ast, ExprCtx::check()))?;
+                let (ast, markers) = parse_expr_with_markers(sql)?;
+                let bound = b.with_extra_markers(markers, |b| {
+                    with_transition_scope(b, rel, None, |b| bind_expr(b, &ast, ExprCtx::check()))
+                })?;
                 TreeWriter::new(env, vec![rel, rel], false).expr(&bound)
             }
             TextOwner::Routine(_) | TextOwner::View(_) => {

@@ -534,9 +534,13 @@ pub(super) fn ident_text(t: &Token) -> Option<String> {
 
 /// The `USING access_method` and `TABLESPACE name` clauses of `CREATE TABLE [AS]` and `CREATE MATERIALIZED
 /// VIEW` (gram.y `OptAccessMethod`, `OptTableSpace`). sqlparser reads neither on these statements, so they are
-/// removed, and the names travel as leading parts of the table name. The built-in index methods are refused
-/// here: 55000 `access method "btree" is not of type TABLE`.
-pub(super) fn table_storage_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+/// removed, and the names travel as leading parts backed by typed
+/// [`crate::table_layout::SyntaxMarker`] entries keyed by their own keyword spans.
+pub(super) fn table_storage_clauses(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let words: Vec<String> = sig.iter().take(8).map(|&i| bare_word(&toks[i].token).unwrap_or_default()).collect();
     let mut k = 1;
@@ -553,8 +557,8 @@ pub(super) fn table_storage_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> 
     }
     let mut depth = 0usize;
     let mut remove: Vec<usize> = Vec::new();
-    let mut user_am: Option<String> = None;
-    let mut tablespace: Option<String> = None;
+    let mut user_am: Option<(String, Span)> = None;
+    let mut tablespace: Option<(String, Span)> = None;
     // gram.y order: `USING am`, then the options (`WITH (...)`, `ON COMMIT`), then `TABLESPACE name`, last.
     let (mut am_seen, mut options_seen, mut tablespace_seen) = (false, false, false);
     // The relation name is not a clause: `public.tablespace` names a table called tablespace, so the scan
@@ -599,10 +603,10 @@ pub(super) fn table_storage_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> 
                                 }
                                 // The catalog resolves the name, `heap` too: it overrides
                                 // `default_table_access_method` and the method of a parent.
-                                _ => user_am = Some(name.clone()),
+                                _ => user_am = Some((name.clone(), toks[i].span)),
                             }
                         } else {
-                            tablespace = Some(name);
+                            tablespace = Some((name, toks[i].span));
                         }
                         if kw == "USING" {
                             am_seen = true;
@@ -627,31 +631,44 @@ pub(super) fn table_storage_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> 
     }
     let mut out: Vec<TokenWithSpan> =
         toks.iter().enumerate().filter(|(i, _)| !remove.contains(i)).map(|(_, t)| t.clone()).collect();
-    let markers = [(TABLE_AM_MARKER, user_am), (TABLESPACE_MARKER, tablespace)];
     // `MATERIALIZED VIEW` is one word longer than `TABLE`.
     let name_at = if is_matview { k + 2 } else { k + 1 };
     let after = if words.get(name_at).map(String::as_str) == Some("IF") { name_at + 3 } else { name_at };
     if let Some(&at) = sig.get(after) {
-        // Nothing is removed before the name, so its index is unchanged.
-        for (marker, name) in markers {
-            if let Some(name) = name {
-                insert_name_part(&mut out, at, &format!("{marker}{name}"));
-            }
+        if let Some((name, kw_span)) = user_am {
+            syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+                span: kw_span,
+                marker: crate::table_layout::SyntaxMarker::TableAm(name),
+            });
+            insert_name_part_at(&mut out, at, crate::table_layout::TABLE_AM_PLACEHOLDER, kw_span);
+        }
+        if let Some((name, kw_span)) = tablespace {
+            syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+                span: kw_span,
+                marker: crate::table_layout::SyntaxMarker::Tablespace(name),
+            });
+            insert_name_part_at(&mut out, at, crate::table_layout::TABLESPACE_PLACEHOLDER, kw_span);
         }
     }
     Ok(out)
 }
 
-/// Puts `part` in front of the name that starts at token `at`.
-pub(super) fn insert_name_part(toks: &mut Vec<TokenWithSpan>, at: usize, part: &str) {
-    let Some(span) = toks.get(at).map(|t| t.span) else { return };
+/// Puts `part` with `span` in front of the name that starts at token `at`.
+pub(super) fn insert_name_part_at(toks: &mut Vec<TokenWithSpan>, at: usize, part: &str, span: Span) {
+    if toks.get(at).is_none() {
+        return;
+    }
     let part = Token::make_word(part, Some('"'));
     toks.splice(at..at, [TokenWithSpan::new(part, span), TokenWithSpan::new(Token::Period, span)]);
 }
 
-/// The `TABLESPACE name` of `CREATE INDEX`, which sqlparser does not read: removed, and carried as a part of the
-/// table name.
-pub(super) fn index_tablespace_clause(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+/// The `TABLESPACE name` of `CREATE INDEX`, which sqlparser does not read: removed, and carried as a
+/// qualifier part backed by [`crate::table_layout::SyntaxMarker::Tablespace`].
+pub(super) fn index_tablespace_clause(
+    toks: Vec<TokenWithSpan>,
+    src: &SourceMap,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     let index_at = if word(1).as_deref() == Some("UNIQUE") { 2 } else { 1 };
@@ -686,9 +703,14 @@ pub(super) fn index_tablespace_clause(toks: Vec<TokenWithSpan>, src: &SourceMap)
                         return Err(unexpected_token(&toks, after, src));
                     }
                 }
+                let kw_span = toks[sig[k]].span;
                 let mut out = toks.clone();
                 out.drain(sig[k]..=sig[k + 1]);
-                insert_name_part(&mut out, sig[table], &format!("{TABLESPACE_MARKER}{name}"));
+                syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+                    span: kw_span,
+                    marker: crate::table_layout::SyntaxMarker::Tablespace(name),
+                });
+                insert_name_part_at(&mut out, sig[table], crate::table_layout::TABLESPACE_PLACEHOLDER, kw_span);
                 return Ok(out);
             }
             _ => {}

@@ -172,10 +172,10 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
         return Err(diag::syntax_error_near("MATERIALIZED", None));
     }
     reject_unsupported_syntax(cv)?;
-    // `parser::table_storage_clauses` carries a materialized view's `USING` and `TABLESPACE` names as name parts.
+    // `parser_rewrite_grant_routine::table_storage_clauses` carries a materialized view's `USING` and `TABLESPACE` names via syntax markers.
     let mut cv = cv.clone();
-    let access_method = crate::names::take_marked(&mut cv.name, crate::parser::TABLE_AM_MARKER);
-    let tablespace = crate::names::take_marked(&mut cv.name, crate::parser::TABLESPACE_MARKER);
+    let access_method = crate::names::take_storage_marker(&mut cv.name, b.table_layout.as_ref(), true);
+    let tablespace = crate::names::take_storage_marker(&mut cv.name, b.table_layout.as_ref(), false);
     let cv = &cv;
     let qn = b.qual(&cv.name)?;
     check_catalog_qualifier(b, &qn)?;

@@ -15,11 +15,11 @@ use crate::binder::context::{Binder, ExprCtx};
 use crate::binder::{expr_func, types};
 use crate::diag;
 use crate::ir::{AccessNeeded, BoundExpr, ExprKind, FromItem, RangeColumn, RangeEntry, RangeFunction, RangeKind};
-use crate::parser;
+use crate::table_layout::SyntaxMarker;
 
-/// Is `name` the single-identifier marker `marker` (`crate::parser::ROWS_FROM_MARKER` and friends)?
-pub(super) fn is_marker_name(name: &ObjectName, marker: &str) -> bool {
-    name.0.len() == 1 && name.0[0].as_ident().is_some_and(|i| i.value == marker)
+/// Is `name` a single-identifier placeholder carrying `marker` in `b.table_layout`?
+pub(super) fn is_syntax_marker(b: &Binder, name: &ObjectName, marker: &SyntaxMarker) -> bool {
+    name.0.len() == 1 && name.0[0].as_ident().is_some_and(|i| b.syntax_marker(i.span) == Some(marker))
 }
 
 /// `unnest(a, b, ..)` with several arguments in FROM is `ROWS FROM (unnest(a), unnest(b), ..)`: the
@@ -60,9 +60,9 @@ pub(super) fn builtin_unnest_name() -> ObjectName {
     ObjectName(vec![ObjectNamePart::Identifier(Ident::new("pg_catalog")), ObjectNamePart::Identifier(Ident::new("unnest"))])
 }
 
-/// One member of `ROWS FROM (..)`: the call and its optional column definition list (the parser wraps a
-/// member with `AS (..)` in `crate::parser::ROWS_FROM_COLDEF_MARKER`).
-fn rows_from_member(arg: FunctionArg) -> Result<(Function, Vec<(Ident, DataType)>)> {
+/// One member of `ROWS FROM (..)`: the call and its optional column definition list
+/// (`SyntaxMarker::RowsFromColdef`).
+fn rows_from_member(b: &Binder, arg: FunctionArg) -> Result<(Function, Vec<(Ident, DataType)>)> {
     let bad = || diag::syntax_error_near("(", None);
     let expr = match arg {
         FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => e,
@@ -72,7 +72,7 @@ fn rows_from_member(arg: FunctionArg) -> Result<(Function, Vec<(Ident, DataType)
         Expr::Function(f) => f,
         _ => return Err(bad()),
     };
-    if !is_marker_name(&f.name, parser::ROWS_FROM_COLDEF_MARKER) {
+    if !is_syntax_marker(b, &f.name, &SyntaxMarker::RowsFromColdef) {
         return Ok((f, Vec::new()));
     }
     let list = match f.args {
@@ -120,7 +120,7 @@ pub(super) fn bind_rows_from(
     let mut parts: Vec<(BoundExpr, Vec<RangeColumn>)> = Vec::with_capacity(args.len());
     let mut members = Vec::with_capacity(args.len());
     for arg in args {
-        let (func, defs) = rows_from_member(arg)?;
+        let (func, defs) = rows_from_member(b, arg)?;
         let split = match (&func.args, defs.is_empty()) {
             (FunctionArguments::List(list), true) => multi_array_unnest_members(&func.name, &list.args),
             _ => None,
@@ -128,7 +128,7 @@ pub(super) fn bind_rows_from(
         match split {
             Some(split) => {
                 for arg in split {
-                    members.push(rows_from_member(arg)?);
+                    members.push(rows_from_member(b, arg)?);
                 }
             }
             None => members.push((func, defs)),
@@ -137,7 +137,7 @@ pub(super) fn bind_rows_from(
     let nfuncs = members.len();
     for (func, defs) in members {
         let wrapped = match &func.args {
-            FunctionArguments::List(list) if is_marker_name(&func.name, crate::parser_from_expr::FROM_EXPR_MARKER) => {
+            FunctionArguments::List(list) if is_syntax_marker(b, &func.name, &SyntaxMarker::FromExpr) => {
                 match list.args.as_slice() {
                     [FunctionArg::Unnamed(FunctionArgExpr::Expr(e))] => Some(e),
                     _ => None,

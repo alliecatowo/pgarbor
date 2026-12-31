@@ -138,7 +138,11 @@ pub(crate) fn alters_table_options(tokens: &[TokenWithSpan]) -> bool {
     ext::alters_table_options(tokens)
 }
 
-pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraStatement> {
+pub fn parse_extra(
+    tokens: Vec<TokenWithSpan>,
+    src: &SourceMap,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Result<ExtraStatement> {
     // Extensibility statements (amendment pgarbor-sql-rewrite-rls-merge): `parser_ext`; trigger
     // statements (amendment triggers-01): `parser_trigger`.
     let is_trigger = trigger::is_trigger_statement(&tokens);
@@ -146,8 +150,8 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
         // Statistics expressions and publication row filters are SQL expressions, so they take the
         // SQL/XML and SQL/JSON rewrites.
         let tokens = if head_words(&tokens).iter().any(|w| w == "STATISTICS" || w == "PUBLICATION") {
-            let tokens = crate::parser_xml::rewrite(&tokens, src)?.unwrap_or(tokens);
-            crate::parser_sqljson::rewrite(&tokens, src)?.unwrap_or(tokens)
+            let tokens = crate::parser_xml::rewrite(&tokens, src, syntax_markers)?.unwrap_or(tokens);
+            crate::parser_sqljson::rewrite(&tokens, src, syntax_markers)?.unwrap_or(tokens)
         } else {
             tokens
         };

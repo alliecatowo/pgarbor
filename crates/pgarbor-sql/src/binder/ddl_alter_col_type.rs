@@ -94,7 +94,7 @@ pub(super) fn cmd_alter_column_type(
     let new_ty = rt.id;
     // USING reads the rows as they are before the statement (PG transforms it in the preparation phase).
     let scope = Evolving::load(b.env, ev.oid, &ev.rel_name).scope_cols();
-    let (collate, using) = split_type_collation(using);
+    let (collate, using) = split_type_collation(b, using);
     let new_collation = match &collate {
         Some(name) => Some(bind_collation(b, name, new_ty)?),
         None => None,
@@ -217,13 +217,15 @@ pub(super) fn cmd_alter_column_type(
     Ok(new_ty)
 }
 
-/// Separate the `COLLATE` name the parser folded into USING (`parser::ALTER_TYPE_COLLATE_MARKER`)
-/// from the written USING expression.
-fn split_type_collation(using: Option<&Expr>) -> (Option<ObjectName>, Option<&Expr>) {
+/// Separate the `COLLATE` name the parser folded into USING
+/// (`crate::table_layout::SyntaxMarker::AlterTypeCollate`) from the written USING expression.
+fn split_type_collation<'a>(b: &Binder, using: Option<&'a Expr>) -> (Option<ObjectName>, Option<&'a Expr>) {
     use sqlparser::ast::{FunctionArgExpr, FunctionArguments};
     let Some(Expr::Function(f)) = using else { return (None, using) };
     let marked = f.name.0.len() == 1
-        && f.name.0[0].as_ident().is_some_and(|i| i.value == crate::parser::ALTER_TYPE_COLLATE_MARKER);
+        && f.name.0[0]
+            .as_ident()
+            .is_some_and(|i| b.syntax_marker(i.span) == Some(&crate::table_layout::SyntaxMarker::AlterTypeCollate));
     let FunctionArguments::List(list) = &f.args else { return (None, using) };
     if !marked {
         return (None, using);
@@ -351,7 +353,7 @@ pub(super) fn cmd_alter_column(
             }
             // Neither is a USING for a generated column, which would not hold what its expression says.
             let generated = generated_kind(b, ev.oid, &col).is_some();
-            if generated && using.as_ref().is_some_and(|e| split_type_collation(Some(e)).1.is_some()) {
+            if generated && using.as_ref().is_some_and(|e| split_type_collation(b, Some(e)).1.is_some()) {
                 return Err(diag::with_position(
                     PgError::new(SqlState::INVALID_COLUMN_DEFINITION, "cannot specify USING when altering type of generated column")
                         .with_detail(format!("Column \"{col}\" is a generated column.")),
@@ -368,7 +370,7 @@ pub(super) fn cmd_alter_column(
                     ));
                 }
             }
-            if ev.is_generated((idx + 1) as i16) && split_type_collation(using.as_ref()).1.is_some() {
+            if ev.is_generated((idx + 1) as i16) && split_type_collation(b, using.as_ref()).1.is_some() {
                 return Err(diag::with_position(
                     PgError::new(
                         SqlState::INVALID_TABLE_DEFINITION,

@@ -156,7 +156,7 @@ struct FunctionScanOp {
     /// The functions whose results outlive a rescan: PG calls a function again only if a parameter it
     /// reads changed, so a call without outer references runs once even beside lateral ones.
     keep_results: Vec<bool>,
-    results: Vec<Option<std::rc::Rc<Vec<Datum>>>>,
+    results: Vec<Option<std::rc::Rc<[Datum]>>>,
     /// The rows read so far, when the scan also goes backwards.
     trail: Option<Trail<Row>>,
 }
@@ -254,7 +254,7 @@ impl FunctionScanOp {
             };
             let it = match self.results.get_mut(i) {
                 Some(slot) if self.keep_results.get(i) == Some(&true) => {
-                    let all = std::rc::Rc::new(it.collect::<Result<Vec<Datum>>>()?);
+                    let all: std::rc::Rc<[Datum]> = std::rc::Rc::from(it.collect::<Result<Vec<Datum>>>()?);
                     *slot = Some(all.clone());
                     replay(all)
                 }
@@ -368,7 +368,7 @@ impl FunctionScanOp {
     }
 }
 
-fn replay(values: std::rc::Rc<Vec<Datum>>) -> SrfIter {
+fn replay(values: std::rc::Rc<[Datum]>) -> SrfIter {
     let mut next = 0;
     Box::new(std::iter::from_fn(move || {
         let value = values.get(next).cloned()?;

@@ -251,7 +251,7 @@ pub(super) fn collect_query<'q>(
             stack.push(&[]);
             true
         }
-        _ => false,
+        QueryBody::SetOp(_) => false,
     };
     let result = collect_query_parts(q, stack, d);
     if pushed {

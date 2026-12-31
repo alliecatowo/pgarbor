@@ -267,7 +267,7 @@ pub(in crate::text::regex) fn regexp_replace(args: &[Datum], ctx: &FuncCtx) -> R
                     ));
                 }
             let flags = RegexFlags { ctype: ctx.ctype(), byte_order: byte_order(ctx), ..parse_flags(opt)? };
-            Ok(Datum::Text(replace_core(s, p, r, flags, 0, if flags.global { 0 } else { 1 })?))
+            Ok(Datum::Text(replace_core(s, p, r, flags, 0, i32::from(!flags.global))?))
         }
         _ => {
             let start = int(&args[3])?;
@@ -281,7 +281,7 @@ pub(in crate::text::regex) fn regexp_replace(args: &[Datum], ctx: &FuncCtx) -> R
             }
             let flags = opt_flags(args.get(5), ctx)?;
             if args.len() <= 4 {
-                n = if flags.global { 0 } else { 1 };
+                n = i32::from(!flags.global);
             }
             Ok(Datum::Text(replace_core(s, p, r, flags, (start - 1) as usize, n)?))
         }

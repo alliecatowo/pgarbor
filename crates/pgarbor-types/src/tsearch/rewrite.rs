@@ -238,7 +238,7 @@ fn apply(node: Flat, rule: &Rule, budget: &mut usize) -> TsResult<Option<Flat>> 
             (Some(a), Some(b)) => Some(Flat::Phrase(Box::new(a), Box::new(b), d, own)),
             (a, b) => a.or(b),
         },
-        leaf => Some(leaf),
+        leaf @ Flat::Leaf(_) => Some(leaf),
     };
     Ok(node)
 }

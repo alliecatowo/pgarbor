@@ -213,7 +213,7 @@ fn synthesize_index_page(
                     BRIN_DEFAULT_PAGES_PER_RANGE as i64,
                 )
                 .clamp(1, i64::from(u32::MAX)) as u32;
-                let last_revmap = if nblocks > 1 { 1 } else { 0 };
+                let last_revmap = u32::from(nblocks > 1);
                 write_page_header(page, lsn, 0, (PAGE_HEADER_SIZE + 16) as u16, special, special);
                 write_u32_le(page, PAGE_HEADER_SIZE, BRIN_META_MAGIC);
                 write_u32_le(page, PAGE_HEADER_SIZE + 4, BRIN_CURRENT_VERSION);

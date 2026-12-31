@@ -138,7 +138,7 @@ fn create_unique_plan_keeps_group_key_and_projects_compound_ec_member() -> pgarb
         parallel_aware: false,
         parallel_workers: 0,
         ppi_clauses: Vec::new(),
-        node: PathNode::Scan(ScanPath { of: Scanned::Table(Rc::new(lp)), pick: Pick::Seq, names: Rc::new(Vec::new()), loops: None, searches: false }),
+        node: PathNode::Scan(ScanPath { of: Scanned::Table(Rc::new(lp)), pick: Pick::Seq, names: Rc::from([]), loops: None, searches: false }),
     };
     let table = TableRef {
         oid: oids[0],
@@ -250,7 +250,7 @@ fn sort_key_prefers_targetlist_and_computable_ec_member() -> pgarbor_common::Res
     assert!(p.equate(&st, c1, 0)?.is_none());
     let c2 = p.condition(&st, int4_eq(t1_a.clone(), coalesce_plus_zero.clone()), Relids::EMPTY);
     assert!(p.equate(&st, c2, 0)?.is_none());
-    let class = p.find_class(&t1_a, oids::INT4, &Rc::new(vec![1976]), 0).expect("equivalence class");
+    let class = p.find_class(&t1_a, oids::INT4, &Rc::from([1976]), 0).expect("equivalence class");
     let pk = super::PathKey { class, family: 1976, descending: false, nulls_first: false };
     let spec = p.sort_key(&st, &pk, relids)?;
     assert_eq!(spec.expr, coalesce_plus_zero);

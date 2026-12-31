@@ -215,7 +215,7 @@ pub(super) fn result_type(
                     if required.is_none()
                         && matches!(lang, LANG_INTERNAL | LANG_C)
                         && is_undefined_type(&e)
-                        && is_shell_candidate(data_type) =>
+                        && is_shell_candidate(b, data_type) =>
                 {
                     return shell_return_type(b, data_type, *setof);
                 }
@@ -248,9 +248,9 @@ fn is_undefined_type(e: &PgError) -> bool {
 
 /// PG 18.7 `compute_return_type` makes a shell type only for a plain name: no `%TYPE`, no `[]`, no
 /// type modifier. Any other undefined name keeps its `type "..." does not exist` error.
-fn is_shell_candidate(dt: &DataType) -> bool {
+fn is_shell_candidate(b: &Binder, dt: &DataType) -> bool {
     match dt {
-        DataType::Custom(name, mods) => mods.is_empty() && pct_type_parts(name).is_none(),
+        DataType::Custom(name, mods) => mods.is_empty() && pct_type_parts(b, name).is_none(),
         _ => false,
     }
 }

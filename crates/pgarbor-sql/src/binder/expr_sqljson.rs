@@ -20,7 +20,7 @@ use crate::ir::{
     BoundExpr, CoercionForm, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn,
     JsonTableExpr, JsonTableLevel, JsonWrapper, RangeColumn, SqlJsonExpr, SqlJsonOp,
 };
-use crate::parser_sqljson::{IS_JSON_MARKER, SQLJSON_MARKER};
+use crate::table_layout::SyntaxMarker;
 
 /// The description and arguments of a rewritten call.
 struct Call<'a> {
@@ -77,9 +77,9 @@ fn check_default_collation(b: &Binder, value: &BoundExpr, returning: TypeId, pos
 }
 
 impl<'a> Call<'a> {
-    fn of(f: &'a Function) -> Result<Option<Call<'a>>> {
+    fn of(b: &Binder, f: &'a Function) -> Result<Option<Call<'a>>> {
         let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else { return Ok(None) };
-        if id.quote_style != Some('"') || id.value != SQLJSON_MARKER {
+        if id.quote_style != Some('"') || b.syntax_marker(id.span) != Some(&SyntaxMarker::SqlJson) {
             return Ok(None);
         }
         let FunctionArguments::List(list) = &f.args else { return Err(broken()) };
@@ -354,22 +354,21 @@ fn wrapper(spec: &Jsonb) -> JsonWrapper {
 }
 
 /// The output column name of a rewritten call (PG `FigureColname`), `None` for other functions.
-pub(super) fn column_name(f: &Function) -> Option<String> {
+pub(super) fn column_name(b: &Binder, f: &Function) -> Option<String> {
     let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else { return None };
-    if id.value == crate::parser_sqljson::JSON_CTOR_UNIQUE_MARKER {
-        return Some("json".to_string());
+    match b.syntax_marker(id.span) {
+        Some(SyntaxMarker::JsonCtorUnique) => return Some("json".to_string()),
+        Some(SyntaxMarker::JsonOutputFormat { name, .. }) => return Some(name.clone()),
+        _ => {}
     }
-    if let Some((name, _)) = id.value.split_once(crate::parser_sqljson::OUTPUT_FORMAT_MARKER).filter(|(n, _)| !n.is_empty()) {
-        return Some(name.trim_end_matches(crate::parser::JSON_UNIQUE_KEYS_MARKER).to_ascii_lowercase());
-    }
-    let call = Call::of(f).ok()??;
+    let call = Call::of(b, f).ok()??;
     let name = text(&call.spec, "fn")?.to_ascii_lowercase();
     Some(name.strip_suffix("_query").filter(|n| *n == "json_array").map_or(name.clone(), str::to_string))
 }
 
 /// A rewritten SQL/JSON call in expression position, or `None` for any other function.
 pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Option<BoundExpr>> {
-    let Some(call) = Call::of(f)? else { return Ok(None) };
+    let Some(call) = Call::of(b, f)? else { return Ok(None) };
     let spec = &call.spec;
     let func = text(spec, "fn").ok_or_else(broken)?;
     let pos = number(spec, "at");
@@ -590,16 +589,15 @@ pub(super) fn bind_is_json(b: &mut Binder, left: &Expr, list: &[Expr], ec: ExprC
     if id.quote_style != Some('"') {
         return Ok(None);
     }
-    let Some(rest) = id.value.strip_prefix(IS_JSON_MARKER) else { return Ok(None) };
-    let mut words = rest.split_whitespace();
-    let negated = words.next() == Some("1");
-    let kind = match words.next() {
-        Some("SCALAR") => IsJsonKind::Scalar,
-        Some("ARRAY") => IsJsonKind::Array,
-        Some("OBJECT") => IsJsonKind::Object,
+    let Some(&SyntaxMarker::IsJson { negated, kind, unique: unique_keys }) = b.syntax_marker(id.span) else {
+        return Ok(None);
+    };
+    let kind = match kind {
+        "SCALAR" => IsJsonKind::Scalar,
+        "ARRAY" => IsJsonKind::Array,
+        "OBJECT" => IsJsonKind::Object,
         _ => IsJsonKind::Value,
     };
-    let unique_keys = words.next() == Some("1");
     let arg = bind_arg(b, left, ec)?;
     let value = coerce::resolve_unknown_output(b, &arg)?;
     let ty = value.ty;

@@ -139,7 +139,7 @@ fn run_query(cx: &mut ExecContext, sql: &str, execute: bool) -> Result<Data> {
         };
         if let Some(statement) = query.ctes.iter().find_map(|cte| match &cte.body {
             CteBody::Modify(statement) => Some(statement),
-            _ => None,
+            CteBody::Query(_) => None,
         }) {
             return Err(read_only_error(statement, sql));
         }

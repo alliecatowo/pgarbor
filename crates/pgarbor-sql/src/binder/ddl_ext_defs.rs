@@ -224,8 +224,8 @@ fn statistics_expression(b: &mut Binder, relation: Oid, e: &Expr) -> Result<Stat
 pub fn rebind_statistics_expression(b: &mut Binder, relation: Oid, stored: &pgarbor_catalog::StoredExpr) -> Result<StatisticsKey> {
     let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
     let _casts = b.env.enter_stored_casts(stored);
-    let ast = crate::parser::parse_expr_text(&stored.sql)?;
-    b.in_stored_text(|b| statistics_expression(b, relation, &ast)).map_err(|mut e| {
+    let (ast, markers) = crate::parser::parse_expr_with_markers(&stored.sql)?;
+    b.with_extra_markers(markers, |b| b.in_stored_text(|b| statistics_expression(b, relation, &ast))).map_err(|mut e| {
         e.position = None;
         e
     })

@@ -229,7 +229,7 @@ pub fn choose_constraint_name(
     others: &[String],
 ) -> Result<String> {
     // PG: an empty label starts at pass 1 (`1`, `2`, ...) instead of an empty label.
-    let first_pass = if label.is_empty() { 1 } else { 0 };
+    let first_pass = u64::from(label.is_empty());
     Ok(choose_name_loop(name1, name2, label, first_pass, others, |c| {
         constraint_name_exists(snapshot, namespace, c)
     }))

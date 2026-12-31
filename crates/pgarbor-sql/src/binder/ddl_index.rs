@@ -67,7 +67,17 @@ const FIRST_NORMAL_OID: Oid = 16384;
 /// Bind CREATE INDEX (module docs).
 pub fn bind_create_index(b: &mut Binder, ci: &CreateIndex) -> Result<BoundStatement> {
     let mut ci = ci.clone();
-    let tablespace = crate::names::take_marked(&mut ci.table_name, crate::parser::TABLESPACE_MARKER);
+    let tablespace = b.table_layout.as_ref().and_then(|l| {
+        let pos = ci.table_name.0.iter().position(|p| {
+            p.as_ident()
+                .is_some_and(|id| matches!(l.syntax_marker(id.span), Some(crate::table_layout::SyntaxMarker::Tablespace(_))))
+        })?;
+        let part = ci.table_name.0.remove(pos);
+        match l.syntax_marker(part.as_ident()?.span) {
+            Some(crate::table_layout::SyntaxMarker::Tablespace(name)) => Some(name.clone()),
+            _ => None,
+        }
+    });
     let mut spec = bind_index(b, &ci)?;
     spec.tablespace = tablespace;
     Ok(BoundStatement::CreateIndex(Box::new(spec)))
@@ -158,7 +168,7 @@ fn bind_parts(b: &mut Binder, rel: &Relation, ci: &CreateIndex, name: Option<Str
         tablespace: None,
         if_not_exists: ci.if_not_exists,
         concurrently: ci.concurrently,
-        only: crate::names::is_only_marked(&ci.table_name),
+        only: crate::names::is_only_marked(&ci.table_name, b.table_layout.as_ref()),
     })
 }
 
@@ -212,7 +222,7 @@ fn resolve_table<'a>(b: &mut Binder<'a>, n: &ObjectName) -> Result<&'a Relation>
             return Err(at(kind_error(&qn.name, RelKind::Sequence), qn.pos));
         }
         ClassRef::Index(_) => return Err(at(kind_error(&qn.name, RelKind::Index), qn.pos)),
-        _ => env.resolve_relation(qn.schema_str(), &qn.name)?,
+        ClassRef::SystemIndex(_) => env.resolve_relation(qn.schema_str(), &qn.name)?,
     };
     // PG DefineIndex: `IsSystemRelation` is the catalog OID range or a TOAST relation. A user table moved into
     // pg_catalog keeps its normal OID and stays indexable.

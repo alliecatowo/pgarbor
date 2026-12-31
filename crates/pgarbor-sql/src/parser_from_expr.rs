@@ -1,12 +1,12 @@
 //! `func_expr_common_subexpr` as a FROM item (gram.y `func_table` takes any `func_expr_windowless`).
 //!
 //! sqlparser reads a FROM item as `name(args)`, so `CAST(x AS t)`, `SUBSTRING(x FROM n)` and the like
-//! are wrapped as `"\0fromexpr"(CAST(x AS t))`; the binder binds the single argument as the item.
+//! are wrapped as `"<FROM_EXPR_PLACEHOLDER>"(CAST(x AS t))` backed by a typed
+//! [`crate::table_layout::SyntaxMarker::FromExpr`] entry keyed by its source span.
 //! The same walk over FROM lists quotes a `SET` written as an item's alias.
 use sqlparser::tokenizer::{Span, Token, TokenWithSpan, Word};
 
-/// Function name standing for an expression written as a FROM item.
-pub const FROM_EXPR_MARKER: &str = "\0fromexpr";
+use crate::table_layout::{SyntaxMarker, SyntaxMarkerEntry, FROM_EXPR_PLACEHOLDER};
 
 const FORMS: &[&str] = &[
     "CAST", "COALESCE", "EXTRACT", "GREATEST", "JSON", "JSON_ARRAY", "JSON_EXISTS", "JSON_OBJECT", "JSON_QUERY",
@@ -54,7 +54,7 @@ fn synth(token: Token, span: Span) -> TokenWithSpan {
 }
 
 /// Wrap every such FROM item; the tokens are otherwise unchanged.
-pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+pub(crate) fn mark(toks: &[TokenWithSpan], syntax_markers: &mut Vec<SyntaxMarkerEntry>) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word_at = |k: usize| sig.get(k).and_then(|&i| bare(&toks[i]));
     // Token indexes before which a wrapper opens, and after which one closes.
@@ -145,8 +145,9 @@ pub(crate) fn mark(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len() + 3 * opens.len());
     for (i, t) in toks.iter().enumerate() {
         if opens.contains(&i) {
+            syntax_markers.push(SyntaxMarkerEntry { span: t.span, marker: SyntaxMarker::FromExpr });
             let marker = Word {
-                value: FROM_EXPR_MARKER.to_string(),
+                value: FROM_EXPR_PLACEHOLDER.to_string(),
                 quote_style: Some('"'),
                 keyword: sqlparser::keywords::Keyword::NoKeyword,
             };

@@ -146,7 +146,7 @@ pub(super) fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<
             .with_detail("This operation is not supported for composite types.");
         return Err(at(e, pos));
     }
-    let only = crate::names::is_only_marked(name);
+    let only = crate::names::is_only_marked(name, b.table_layout.as_ref());
     if !only {
         b.inherited.push(rel.oid);
     }

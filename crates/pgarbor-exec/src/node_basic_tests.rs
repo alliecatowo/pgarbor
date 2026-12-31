@@ -194,7 +194,7 @@ fn materialize_refills_after_epoch_change() -> Result<()> {
         let first = drain(&mut op, ex)?;
         assert_eq!(first, vec![int_row(7)]);
         // A parameter frame is pushed: the epoch changes, so the child must be rescanned.
-        ex.with_outer(Rc::new(vec![Datum::Int4(1)]), |ex| op.rescan(ex, &[Datum::Int4(1)]))?;
+        ex.with_outer(Rc::from([Datum::Int4(1)]), |ex| op.rescan(ex, &[Datum::Int4(1)]))?;
         assert_eq!(rescans.get(), 1);
         let second = drain(&mut op, ex)?;
         assert_eq!(second, vec![int_row(7)]);

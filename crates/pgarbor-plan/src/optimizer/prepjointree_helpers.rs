@@ -282,7 +282,7 @@ pub(super) fn single_entry_rhs(tree: &Tree) -> Option<(u32, &[BoundExpr])> {
             Tree::Entry(rt) => Some((*rt, quals.as_slice())),
             _ => None,
         },
-        _ => None,
+        Tree::Join { .. } => None,
     }
 }
 

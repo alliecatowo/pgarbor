@@ -265,7 +265,7 @@ pub(super) fn push_order_by_into_union_all(sel: &BoundSelect, q: &BoundQuery) ->
                 }
                 true
             }
-            _ => false,
+            pgarbor_sql::ir::QueryBody::Values(_) => false,
         }
     }
     let pushed_exprs: Vec<BoundExpr> = to_push.iter().map(|(_, e)| e.clone()).collect();

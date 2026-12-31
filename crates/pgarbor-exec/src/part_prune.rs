@@ -85,7 +85,7 @@ pub(crate) fn at_start<'p>(cx: &mut ExecContext, plan: &'p Plan) -> Result<Cow<'
         .chain(plan.subplans.iter().map(|s| &s.plan))
         .chain(plan.ctes.iter().filter_map(|c| match &c.body {
             CteBodyPlan::Query(node) | CteBodyPlan::Modify(node) => Some(node),
-            _ => None,
+            CteBodyPlan::Recursive { .. } => None,
         }));
     if !roots.into_iter().any(has_start_steps) {
         return Ok(Cow::Borrowed(plan));

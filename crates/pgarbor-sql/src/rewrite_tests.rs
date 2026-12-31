@@ -172,6 +172,11 @@ fn stored_query_preserves_syntax_markers() {
         "SELECT id FROM t TABLESAMPLE bernoulli (10) REPEATABLE (1)",
         "SELECT id FROM t GROUP BY DISTINCT id",
         "SELECT id FROM t ORDER BY id FETCH FIRST (1) ROWS WITH TIES",
+        "SELECT id FROM ONLY t WHERE id BETWEEN SYMMETRIC 1 AND 5",
+        "SELECT id FROM t WHERE id OPERATOR(pg_catalog.=) ANY(ARRAY[1, 2])",
+        "SELECT ((SELECT 1) UNION (SELECT 2) LIMIT 1)",
+        "SELECT '{\"a\":1}' IS JSON OBJECT WITH UNIQUE KEYS",
+        "SELECT * FROM ROWS FROM (generate_series(1, 2)) AS rf(x)",
     ] {
         with_binder(&env, sql, |b| {
             let (query, layout) = stored_query(sql)?;
@@ -201,10 +206,38 @@ fn rule_where_condition_preserves_syntax_markers() {
         "EXISTS (SELECT 1 FROM t TABLESAMPLE bernoulli (10) REPEATABLE (1))",
         "EXISTS (SELECT id FROM t GROUP BY DISTINCT id)",
         "EXISTS (SELECT id FROM t ORDER BY id FETCH FIRST (1) ROWS WITH TIES)",
+        "EXISTS (SELECT id FROM ONLY t WHERE id BETWEEN SYMMETRIC 1 AND 5)",
+        "EXISTS (SELECT id FROM t WHERE id OPERATOR(pg_catalog.=) ANY(ARRAY[1, 2]))",
+        "'{\"a\":1}' IS JSON OBJECT",
     ] {
         let rule_sql = format!("CREATE RULE r AS ON INSERT TO t WHERE {cond} DO INSTEAD NOTHING");
         let raw = parse_one(&rule_sql).unwrap_or_else(|e| panic!("{cond}: {e:?}"));
         crate::binder::dispatch::bind_statement(&raw, &ctx)
             .unwrap_or_else(|e| panic!("{cond}: {e:?}"));
+    }
+}
+
+#[test]
+fn parse_expr_with_markers_roundtrips_expression_markers() {
+    let tables: &[(&str, &[(&str, Oid)])] = &[("t", &[("id", 23)])];
+    let (env, _) = pgarbor_catalog::testing::with_tables(tables).unwrap();
+    for (sql, want_oid) in [
+        ("id BETWEEN SYMMETRIC 5 AND 1", 16),
+        ("id OPERATOR(pg_catalog.=) ANY(ARRAY[1, 2])", 16),
+        ("'{\"a\":1}' IS JSON OBJECT WITH UNIQUE KEYS", 16),
+        ("'<a/>'::xml IS DOCUMENT", 16),
+        ("JSON_OBJECT('a': 1 WITH UNIQUE KEYS RETURNING jsonb FORMAT JSON)", 3802),
+    ] {
+        let (ast, markers) = crate::parser::parse_expr_with_markers(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert!(!markers.is_empty(), "expected syntax markers for {sql}");
+        with_binder(&env, sql, |b| {
+            let bound = b.with_extra_markers(markers, |b| {
+                crate::binder::stored::bind_relation_expr(b, &ast, 16384, ExprCtx::check())
+            })?;
+            assert_eq!(bound.ty.oid, want_oid, "{sql}");
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     }
 }

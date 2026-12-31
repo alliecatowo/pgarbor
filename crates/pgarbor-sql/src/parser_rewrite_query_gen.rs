@@ -200,12 +200,13 @@ pub(super) struct Level {
 }
 
 
-/// Name of the placeholder table that [`mark_empty_select_list`] adds; [`nesting::limit`] takes it away.
-pub(crate) const NO_FROM_MARKER: &str = "\0pgarbor no from";
-
 /// `SELECT` may have no target list (gram.y `opt_target_list`), but sqlparser 0.63 accepts that only
-/// before FROM. Give the other ones a placeholder FROM.
-pub(super) fn mark_empty_select_list(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+/// before FROM. Give the other ones a placeholder FROM backed by
+/// [`crate::table_layout::SyntaxMarker::NoFrom`].
+pub(super) fn mark_empty_select_list(
+    toks: Vec<TokenWithSpan>,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let word = |i: Option<usize>| i.and_then(|i| bare_word(&toks[i].token));
     let mut out = Vec::with_capacity(toks.len());
     // Whether a SELECT or RETURNING was seen at each level of parentheses: `AS SELECT` after one is a column label.
@@ -254,8 +255,12 @@ pub(super) fn mark_empty_select_list(toks: Vec<TokenWithSpan>) -> Vec<TokenWithS
         }
         previous = Some(i);
         if marked == Some(i) && ends_select_list(&toks, i + 1) {
+            syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+                span: t.span,
+                marker: crate::table_layout::SyntaxMarker::NoFrom,
+            });
             out.push(TokenWithSpan::new(Token::make_keyword("FROM"), t.span));
-            out.push(marker_word(NO_FROM_MARKER, t.span));
+            out.push(marker_word(crate::table_layout::NO_FROM_PLACEHOLDER, t.span));
         }
     }
     out
@@ -276,20 +281,25 @@ pub(super) fn ends_select_list(toks: &[TokenWithSpan], at: usize) -> bool {
     }
 }
 
-/// Name of the placeholder CTE that [`mark_parenthesized_set_operand`] adds; the binder ignores it.
-pub(crate) const PARENTHESIZED_QUERY_MARKER: &str = "\0pgarbor parenthesized query";
-
 /// `((SELECT ..) UNION ..)` in expression position is a sub-query (gram.y `select_with_parens`), but
 /// sqlparser 0.63 sees no `SELECT` or `WITH` after the first `(` and reads an expression. A placeholder
-/// WITH list after that `(` sends it to the query parser without changing the query's shape.
-pub(super) fn mark_parenthesized_set_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// WITH list backed by [`crate::table_layout::SyntaxMarker::ParenthesizedQuery`] sends it to the
+/// query parser without changing the query's shape.
+pub(super) fn mark_parenthesized_set_operand(
+    toks: &[TokenWithSpan],
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len());
     let mut prev_opens_expression = false;
     for (i, t) in toks.iter().enumerate() {
         out.push(t.clone());
         if t.token == Token::LParen && prev_opens_expression && is_compound_query_operand(toks, i) {
+            syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+                span: t.span,
+                marker: crate::table_layout::SyntaxMarker::ParenthesizedQuery,
+            });
             out.push(TokenWithSpan::new(Token::make_keyword("WITH"), t.span));
-            out.push(marker_word(PARENTHESIZED_QUERY_MARKER, t.span));
+            out.push(marker_word(crate::table_layout::PARENTHESIZED_QUERY_PLACEHOLDER, t.span));
             out.push(TokenWithSpan::new(Token::make_keyword("AS"), t.span));
             out.push(TokenWithSpan::new(Token::LParen, t.span));
             out.push(TokenWithSpan::new(Token::make_keyword("SELECT"), t.span));
@@ -357,9 +367,6 @@ pub(super) fn opens_expression(tok: &Token) -> bool {
     }
 }
 
-/// Prefix of the marker identifier; the rest of it is the operator's name, schema-qualified as written.
-pub(crate) const QUANTIFIED_OPERATOR_MARKER: &str = "\0pgarbor quantified operator\0";
-
 /// Whether `tok` is an operator that sqlparser's `op ANY (array)` parser rejects (`?`, `@>`, `&&`, `*`, ...).
 /// It takes only the comparison, regular-expression and LIKE operators.
 pub(super) fn needs_quantified_marker(tok: &Token) -> bool {
@@ -401,7 +408,11 @@ pub(super) fn quantified_qualified_operator(toks: &[TokenWithSpan], src: &Source
 /// sqlparser 0.63's quantified expression parser accepts regex operators but rejects most other operators.
 /// Use a regex token to reach that parser and carry the original operator and its location to
 /// the binder in a marked tuple, so that stored definitions keep it too.
-pub(super) fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) -> Vec<TokenWithSpan> {
+pub(super) fn mark_quantified_operator(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len());
     let mut open = Vec::new();
     let mut marked_parens: Vec<(usize, Span, String, bool)> = Vec::new();
@@ -440,9 +451,13 @@ pub(super) fn mark_quantified_operator(toks: &[TokenWithSpan], src: &SourceMap) 
                 let marker = marked_parens.iter().position(|(p, ..)| *p == i).map(|idx| marked_parens.remove(idx));
                 open.push(marker.as_ref().map_or(0, |(.., query)| 1 + usize::from(*query)));
                 if let Some((_, span, name, query)) = marker {
+                    syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+                        span,
+                        marker: crate::table_layout::SyntaxMarker::QuantifiedOperator(name),
+                    });
                     out.push(t.clone());
                     out.push(TokenWithSpan::new(Token::LParen, t.span));
-                    out.push(marker_word(&format!("{QUANTIFIED_OPERATOR_MARKER}{name}"), span));
+                    out.push(marker_word(crate::table_layout::QUANTIFIED_OPERATOR_PLACEHOLDER, span));
                     out.push(TokenWithSpan::new(Token::Comma, t.span));
                     if query {
                         out.push(TokenWithSpan::new(Token::LParen, t.span));

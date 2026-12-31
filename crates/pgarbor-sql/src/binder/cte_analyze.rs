@@ -205,7 +205,7 @@ fn finish_query(b: &mut Binder, i: usize, name: &str, bq: BoundQuery, recursive:
 fn analyze_query(b: &mut Binder, item: &CteItem<'_>, recursive_with: bool) -> Result<BoundCte> {
     let CteItem { cte, i, name, def_pos, materialized } = *item;
     let aliases = column_aliases(b, cte);
-    let clauses = cte_search::Clauses::of(cte)?;
+    let clauses = cte_search::Clauses::of(cte, b.table_layout.as_ref())?;
     if let (Some(c), true) = (&clauses, recursive_with)
         && !matches!(cte.query.body.as_ref(), SetExpr::SetOperation { op: SetOperator::Union, .. }) {
             return Err(err_at(SqlState::SYNTAX_ERROR, "WITH query is not recursive".to_string(), c.position()));

@@ -491,7 +491,7 @@ impl ScriptSplitter {
             LexState::LineComment => if meaningful { SplitState::InStatement } else { SplitState::Empty },
             LexState::Normal if depth > 0 => SplitState::InParen(depth),
             LexState::Normal if meaningful => SplitState::InStatement,
-            _ => SplitState::Empty,
+            LexState::Normal => SplitState::Empty,
         }
     }
 }

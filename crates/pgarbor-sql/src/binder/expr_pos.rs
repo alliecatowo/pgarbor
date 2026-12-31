@@ -164,10 +164,10 @@ pub(super) fn bind_any_all(
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
     let op_pos = binary_op_pos(b.src, left);
-    let marked = expr_ops::marked_quantifier(op, right);
-    let operand = match marked {
+    let marked = expr_ops::marked_quantifier(b, op, right);
+    let operand = match &marked {
         Some((_, _, [operand])) => {
-            let mut operand = operand;
+            let mut operand: &Expr = operand;
             // `ANY ((SELECT ..))` is a sub-query too.
             while let Expr::Nested(inner) = operand {
                 operand = inner;
@@ -177,7 +177,7 @@ pub(super) fn bind_any_all(
         _ => right,
     };
     if let Expr::Subquery(q) = operand {
-        let name = marked.map(|(name, ..)| name);
+        let name = marked.as_ref().map(|(name, ..)| name.as_str());
         return expr_sublink::bind_any_all_subquery(
             b,
             expr_sublink::QuantifiedSubquery { left, op, marked: name, query: q, is_all, op_pos },

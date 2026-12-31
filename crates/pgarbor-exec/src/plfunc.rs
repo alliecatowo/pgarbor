@@ -211,7 +211,7 @@ pub(crate) fn call_checked_function(
     arg_types: Vec<TypeId>,
     shape: CallShape,
 ) -> Result<CallOutput> {
-    let CallShape { result_type, collation, want_set, const_args: _ } = shape;
+    let CallShape { result_type, collation, want_set, .. } = shape;
     if f.strict && args.iter().any(|a| a.is_null()) {
         return Ok(if want_set || f.retset { CallOutput::Set(Vec::new()) } else { CallOutput::Scalar(Datum::Null) });
     }

@@ -172,7 +172,7 @@ fn apply_engine_sighup_settings(engine: &pgarbor_core::Engine, parsed: &EngineSi
 /// Apply persisted `auto_conf` + startup `-c` SIGHUP settings when opening/creating a database.
 pub(crate) fn apply_initial_server_settings(db: &Database) -> Result<()> {
     let loaded = db.inner.server.current();
-    let mut combined: Vec<(String, String)> = loaded.entries.as_ref().clone();
+    let mut combined: Vec<(String, String)> = loaded.entries.to_vec();
     combined.extend(db.inner.opts.settings.iter().cloned());
     if combined.is_empty() {
         return Ok(());
@@ -220,7 +220,7 @@ pub(crate) fn apply_initial_server_settings(db: &Database) -> Result<()> {
 fn reload_server_settings_locked(db: &Database) -> Result<()> {
     let auto_entries = db.engine().branches().auto_conf()?;
     let main_entries = db.inner.server.main_conf_snapshot();
-    let mut combined: Vec<(String, String)> = main_entries.as_ref().clone();
+    let mut combined: Vec<(String, String)> = main_entries.to_vec();
     combined.extend(auto_entries.iter().cloned());
     combined.extend(db.inner.opts.settings.iter().cloned());
     let parsed = parse_engine_sighup_settings(&combined, db.inner.default_wal_sync_method)?;

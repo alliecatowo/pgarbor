@@ -97,11 +97,11 @@ pub(super) fn stage_tokens(
     let mut cte_overriding = Vec::new();
     let mut table_layout = None;
     let parsed = if parser_extra::routine::is_create_routine(&toks) {
-        Parsed::Extra(parser_extra::routine::parse_create_routine(toks, &tokens[start..end], src)?)
+        Parsed::Extra(parser_extra::routine::parse_create_routine(toks, &tokens[start..end], src, &mut syntax_markers)?)
     } else if parser_extra::routine::is_alter_routine(&toks) {
         Parsed::Extra(parser_extra::routine::parse_alter_routine(toks, src)?)
     } else if parser_extra::is_extra_statement(&toks)? {
-        Parsed::Extra(parser_extra::parse_extra(toks, src)?)
+        Parsed::Extra(parser_extra::parse_extra(toks, src, &mut syntax_markers)?)
     } else {
         let (toks, ov) = extract_insert_overriding(toks, src)?;
         overriding = ov;
@@ -127,15 +127,15 @@ pub(super) fn stage_tokens(
         }
         // Locking clauses also occur inside CREATE VIEW / CREATE TABLE AS queries.
         let toks = crate::locking::rewrite(toks, src)?;
-        let toks = crate::parser_hier::mark_only_relations(toks);
+        let toks = crate::parser_hier::mark_only_relations(toks, &mut syntax_markers);
         let toks = crate::parser_hier::partition_column_types(toks);
-        let toks = crate::parser_returning::mark_returning_options(toks, src)?;
+        let toks = crate::parser_returning::mark_returning_options(toks, src, &mut syntax_markers)?;
         let toks = strip_drop_index_concurrently(toks)?;
         let toks = utility_dollar_text(toks);
-        let toks = pct_type_refs(toks);
+        let toks = pct_type_refs(toks, &mut syntax_markers);
         let toks = strip_legacy_operator_options(toks);
         let toks = interval_precision_literals(toks);
-        let toks = function_cost_attrs(toks);
+        let toks = function_cost_attrs(toks, &mut syntax_markers);
         let toks = strip_frame_exclusion(prepare_frame_offsets(mark_group_quantifier(rewrite_fetch_expression(toks, &mut syntax_markers), &mut syntax_markers)));
         let toks = create_table_oids(toks, src)?;
         let toks = crate::temporal_keys::mark(toks, src)?;
@@ -181,11 +181,11 @@ pub(super) fn stage_tokens(
             table_layout.get_or_insert_with(TableLayout::default).alter_ops = alter_ops;
         }
         syntax_markers.extend(ast_markers);
-        if !syntax_markers.is_empty() {
-            table_layout.get_or_insert_with(TableLayout::default).syntax_markers = syntax_markers;
-        }
         Parsed::Ast(Box::new(stmt))
     };
+    if !syntax_markers.is_empty() {
+        table_layout.get_or_insert_with(TableLayout::default).syntax_markers = syntax_markers;
+    }
 
     Ok(Staged {
         parsed,

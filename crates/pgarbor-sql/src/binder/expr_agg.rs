@@ -112,7 +112,7 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
     let star = is_star_call(f);
 
     check_agg_syntax(b, f, &clauses, ordered_set, distinct, &call_name, pos)?;
-    let variadic_kw = super::expr_func::variadic_call(f, pos)?;
+    let variadic_kw = super::expr_func::variadic_call(b, f, pos)?;
     if resolved.nvariadic > 0 && ordered_set {
         return Err(PgError::internal("ordered-set aggregate call with non-any VARIADIC packing"));
     }
@@ -256,7 +256,7 @@ fn resolve_user_agg_meta(
         _ => AggKind::Normal,
     };
     if matches!(&f.args, FunctionArguments::List(list) if list.args.iter().any(|arg| {
-        !matches!(arg, FunctionArg::Unnamed(_)) && !super::expr_func::is_variadic_marker(arg)
+        !matches!(arg, FunctionArg::Unnamed(_)) && !super::expr_func::is_variadic_marker(b, arg)
     })) {
         return Err(at(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "aggregates cannot use named arguments"), pos));
     }

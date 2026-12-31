@@ -62,9 +62,14 @@ pub(super) fn rows_from_at(toks: &[TokenWithSpan], i: usize) -> Option<(usize, u
     None
 }
 
-/// Rewrite `ROWS FROM (f(..) [AS (coldefs)], ..)` into `"<ROWS_FROM_MARKER>"(f(..), ..)`; a member with a
-/// column definition list becomes `"<ROWS_FROM_COLDEF_MARKER>"(f(..), col => CAST(NULL AS type), ..)`.
-pub(super) fn mark_rows_from(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+/// Rewrite `ROWS FROM (f(..) [AS (coldefs)], ..)` into `"<placeholder>"(f(..), ..)` backed by
+/// [`crate::table_layout::SyntaxMarker::RowsFrom`]; a member with a column definition list becomes
+/// `"<placeholder>"(f(..), col => CAST(NULL AS type), ..)` backed by
+/// [`crate::table_layout::SyntaxMarker::RowsFromColdef`].
+pub(super) fn mark_rows_from(
+    toks: &[TokenWithSpan],
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let mut out = Vec::with_capacity(toks.len() + 8);
     let mut i = 0;
     while i < toks.len() {
@@ -74,7 +79,11 @@ pub(super) fn mark_rows_from(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             i += 1;
             continue;
         };
-        out.push(marker_word(ROWS_FROM_MARKER, toks[i].span));
+        syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+            span: toks[i].span,
+            marker: crate::table_layout::SyntaxMarker::RowsFrom,
+        });
+        out.push(marker_word(crate::table_layout::ROWS_FROM_PLACEHOLDER, toks[i].span));
         out.push(toks[open].clone());
         let mut j = open + 1;
         while j <= close {
@@ -94,7 +103,7 @@ pub(super) fn mark_rows_from(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                 }
                 k += 1;
             }
-            match as_at.and_then(|a| rows_from_coldef(toks, j, a, k)) {
+            match as_at.and_then(|a| rows_from_coldef(toks, j, a, k, syntax_markers)) {
                 Some(rewritten) => out.extend(rewritten),
                 None => out.extend(toks[j..k].iter().cloned()),
             }
@@ -112,7 +121,13 @@ pub(super) fn mark_rows_from(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
 /// The wrapper call for the `ROWS FROM` member `toks[start..end]` whose `AS` is at `as_at`; `None` when the
 /// tokens after `AS` are not a parenthesized `name type, ..` list (the member is then left as written and
 /// sqlparser reports the syntax error).
-pub(super) fn rows_from_coldef(toks: &[TokenWithSpan], start: usize, as_at: usize, end: usize) -> Option<Vec<TokenWithSpan>> {
+pub(super) fn rows_from_coldef(
+    toks: &[TokenWithSpan],
+    start: usize,
+    as_at: usize,
+    end: usize,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Option<Vec<TokenWithSpan>> {
     let open = next_significant(toks, as_at + 1).filter(|&p| p < end && matches!(toks[p].token, Token::LParen))?;
     let mut close = None;
     let mut depth = 0usize;
@@ -131,7 +146,11 @@ pub(super) fn rows_from_coldef(toks: &[TokenWithSpan], start: usize, as_at: usiz
     }
     let close = close?;
     let span = toks[as_at].span;
-    let mut out = vec![marker_word(ROWS_FROM_COLDEF_MARKER, span), synth(Token::LParen, span)];
+    syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+        span,
+        marker: crate::table_layout::SyntaxMarker::RowsFromColdef,
+    });
+    let mut out = vec![marker_word(crate::table_layout::ROWS_FROM_COLDEF_PLACEHOLDER, span), synth(Token::LParen, span)];
     out.extend(toks[start..as_at].iter().cloned());
     let mut j = open + 1;
     while j < close {

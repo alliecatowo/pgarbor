@@ -483,7 +483,7 @@ fn bind_grant_input(b: &mut Binder, input: GrantInput<'_>) -> Result<BoundStatem
         Privileges::Actions(actions) => {
             let mut v = Vec::with_capacity(actions.len());
             for action in actions {
-                v.push(privilege_bits(action)?);
+                v.push(privilege_bits(b, action)?);
             }
             Some(v)
         }

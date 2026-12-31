@@ -274,13 +274,13 @@ fn prefix_op(
     Ok(bound)
 }
 
-/// The lower bound of `x BETWEEN SYMMETRIC low AND high`: `parser::mark_between_symmetric` wraps it in a call of
-/// [`crate::parser::SYMMETRIC_MARKER`] because sqlparser 0.63 has no SYMMETRIC flag. `None` for a plain bound.
-fn symmetric_low(low: &Expr) -> Option<&Expr> {
+/// The lower bound of `x BETWEEN SYMMETRIC low AND high`
+/// (`crate::table_layout::SyntaxMarker::Symmetric`). `None` for a plain bound.
+fn symmetric_low<'a>(b: &Binder, low: &'a Expr) -> Option<&'a Expr> {
     use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart};
     let Expr::Function(f) = low else { return None };
     let [ObjectNamePart::Identifier(id)] = f.name.0.as_slice() else { return None };
-    if id.quote_style != Some('"') || id.value != crate::parser::SYMMETRIC_MARKER {
+    if id.quote_style != Some('"') || b.syntax_marker(id.span) != Some(&crate::table_layout::SyntaxMarker::Symmetric) {
         return None;
     }
     let FunctionArguments::List(list) = &f.args else { return None };
@@ -301,7 +301,7 @@ pub fn bind_between(
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
     let pos = infix_pos(b, e);
-    let symmetric = symmetric_low(low);
+    let symmetric = symmetric_low(b, low);
     let x = bind_cmp_operand(b, e, ec)?;
     let lo = bind_cmp_operand(b, symmetric.unwrap_or(low), ec)?;
     let hi = bind_cmp_operand(b, high, ec)?;
@@ -518,12 +518,18 @@ pub fn bind_like(
 
 /// The operator name, its token and the right operand of `AnyOp`/`AllOp` when the parser carries an
 /// operator sqlparser cannot quantify in a marked tuple.
-pub(in crate::binder) fn marked_quantifier<'a>(compare_op: &BinaryOperator, right: &'a Expr) -> Option<(&'a str, &'a Expr, &'a [Expr])> {
+pub(in crate::binder) fn marked_quantifier<'a>(
+    b: &Binder,
+    compare_op: &BinaryOperator,
+    right: &'a Expr,
+) -> Option<(String, &'a Expr, &'a [Expr])> {
     let (BinaryOperator::PGRegexMatch, Expr::Tuple(items)) = (compare_op, right) else { return None };
     let marker = items.first()?;
     let Expr::Identifier(id) = marker else { return None };
-    let name = id.value.strip_prefix(crate::parser::QUANTIFIED_OPERATOR_MARKER)?;
-    Some((name, marker, items.get(1..)?))
+    let Some(crate::table_layout::SyntaxMarker::QuantifiedOperator(name)) = b.syntax_marker(id.span) else {
+        return None;
+    };
+    Some((name.clone(), marker, items.get(1..)?))
 }
 
 /// `AnyOp`/`AllOp` against an array expression (`compare_op`, `right`, `is_some`).
@@ -539,14 +545,15 @@ pub fn bind_any_all_array(
     op_pos: Option<u32>,
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
-    let (name, right, op_pos) = match marked_quantifier(compare_op, right) {
+    let (name, right, op_pos) = match marked_quantifier(b, compare_op, right) {
         Some((name, marker, [operand])) => (name, operand, b.pos(marker).or(op_pos)),
         Some(_) => return Err(diag::syntax_error_near(",", op_pos)),
         None => match binary_op_name(compare_op) {
-            Some(name) => (name, right, op_pos),
+            Some(name) => (name.to_string(), right, op_pos),
             None => return Err(diag::syntax_error_near(&compare_op.to_string(), op_pos)),
         },
     };
+    let name = name.as_str();
     let l = bind_operand(b, left, ec)?;
     let r = bind_operand(b, right, ec)?;
     let pos = op_pos.or(l.pos);

@@ -138,7 +138,7 @@ fn resolve_year_field(tmfc: &mut FromChar, date_str: &str) -> Result<Option<i32>
                 tm_year = tmfc
                     .cc
                     .wrapping_mul(100)
-                    .wrapping_add(if tmfc.cc >= 0 { 0 } else { 1 });
+                    .wrapping_add(i32::from(tmfc.cc < 0));
             }
         } else {
             // A 4-digit year wins over CC.

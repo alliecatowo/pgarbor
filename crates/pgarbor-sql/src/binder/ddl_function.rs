@@ -34,7 +34,6 @@ use super::expr_func::{add_arg_name, is_variadic_marker, variadic_arg_name, vari
 use crate::diag;
 use crate::ir::{BoundCall, BoundDo, BoundExpr, BoundStatement, CoercionForm, OutputColumn};
 use crate::plpgsql::{compile_body, Compile, PlParseError, Routine};
-use crate::parser::parse_expr_text;
 
 /// SQLSTATE 42P13 `invalid_function_definition`.
 pub(super) const INVALID_FUNCTION_DEFINITION: SqlState = SqlState(*b"42P13");
@@ -121,8 +120,8 @@ fn bind_stored_default(b: &mut Binder<'_>, sd: &StoredExpr, ty: Oid) -> Result<B
     let _casts = b.env.enter_stored_casts(sd);
     b.in_stored_text(|b| {
         with_empty_scope(b, |b| {
-            let e = parse_expr_text(&sd.sql)?;
-            let bound = bind_expr(b, &e, ExprCtx::column_default())?;
+            let (e, markers) = crate::parser::parse_expr_with_markers(&sd.sql)?;
+            let bound = b.with_extra_markers(markers, |b| bind_expr(b, &e, ExprCtx::column_default()))?;
             coerce_strict(b, &BoundArg::new(bound, None), TypeId::of(ty), CastContext::Assignment, CoercionForm::Implicit)
         })
     })
@@ -236,19 +235,19 @@ fn bind_call_args(
         columns_ok: true,
     };
     // `CALL p(VARIADIC arr)`: the keyword is only allowed on the last argument (PG grammar).
-    let variadic_kw = variadic_call(func, name_pos)?;
+    let variadic_kw = variadic_call(b, func, name_pos)?;
     let mut args: Vec<BoundArg> = Vec::with_capacity(list.len());
     let mut names: Vec<Option<String>> = Vec::with_capacity(list.len());
     let mut seen_named = false;
     for a in list {
-        if is_variadic_marker(a) {
+        if is_variadic_marker(b, a) {
             // The VARIADIC marker also sets the keyword flag.
             let (FunctionArg::Named { arg: FunctionArgExpr::Expr(e), .. }
             | FunctionArg::ExprNamed { arg: FunctionArgExpr::Expr(e), .. }) = a
             else {
                 return Err(unsupported("this CALL argument form"));
             };
-            let name = match variadic_arg_name(a) {
+            let name = match variadic_arg_name(b, a) {
                 Some(id) => add_arg_name(b, &names, &id)?,
                 None if seen_named => {
                     return Err(diag::syntax("positional argument cannot follow named argument", variadic_pos(b, e)));

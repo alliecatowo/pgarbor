@@ -372,13 +372,13 @@ pub(super) fn mark_using_alias(mut toks: Vec<TokenWithSpan>, src: &SourceMap) ->
     Ok(toks)
 }
 
-/// Function name standing for `CURRENT OF` in `WHERE CURRENT OF cursor`; its argument is the cursor's name.
-pub const CURRENT_OF_MARKER: &str = "\0pgarbor current of";
-
 /// Rewrite the `WHERE CURRENT OF cursor` of an UPDATE or DELETE (gram.y `where_or_current_clause`)
-/// into `WHERE "<CURRENT_OF_MARKER>"(cursor)`. It is the whole WHERE clause: anywhere else, and in
-/// front of more conditions, the words stay as they are and are a syntax error.
-pub(super) fn mark_where_current_of(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+/// into `WHERE "<placeholder>"(cursor)` backed by [`crate::table_layout::SyntaxMarker::CurrentOf`].
+pub(super) fn mark_where_current_of(
+    toks: &[TokenWithSpan],
+    src: &SourceMap,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let word = |k: usize, w: &str| bare_word(&toks[k].token).as_deref() == Some(w);
     let mut out = Vec::with_capacity(toks.len() + 2);
     // Per open parenthesis, once its statement has started: that statement takes the clause.
@@ -432,8 +432,12 @@ pub(super) fn mark_where_current_of(toks: &[TokenWithSpan], src: &SourceMap) -> 
             && !matches!(toks[after].token, Token::SemiColon | Token::RParen | Token::EOF) && !word(after, "RETURNING") {
                 return Err(unexpected_token(toks, after, src));
             }
+        syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+            span: toks[current].span,
+            marker: crate::table_layout::SyntaxMarker::CurrentOf,
+        });
         out.push(synth(Token::Whitespace(sqlparser::tokenizer::Whitespace::Space), toks[current].span));
-        out.push(marker_word(CURRENT_OF_MARKER, toks[current].span));
+        out.push(marker_word(crate::table_layout::CURRENT_OF_PLACEHOLDER, toks[current].span));
         out.push(synth(Token::LParen, toks[of].span));
         out.push(toks[name].clone());
         out.push(synth(Token::RParen, toks[name].span));
@@ -455,10 +459,6 @@ pub(crate) fn unexpected_token(toks: &[TokenWithSpan], at: usize, src: &SourceMa
     }
 }
 
-/// Prefix of the name of the placeholder item that carries the `SEARCH` / `CYCLE` clauses of the CTE
-/// before it (see [`mark_cte_search_cycle`]; folded back by `binder::cte_search`).
-pub const CTE_SEARCH_CYCLE_MARKER: &str = "\0pgarbor search cycle";
-
 /// Remove the `SEARCH` / `CYCLE` marker separators `\x1e` and `\x1f` from a field, reversibly.
 pub(super) fn escape_marker_field(field: &str) -> String {
     field.replace('\x1b', "\x1b0").replace('\x1e', "\x1b1").replace('\x1f', "\x1b2")
@@ -476,7 +476,11 @@ pub(crate) fn unescape_marker_field(field: &str) -> String {
 /// mark, path, `TO` text, `DEFAULT` text, its position, columns..), records separated by `\x1e`. Names and texts are escaped
 /// ([`escape_marker_field`]), since quoted names and literals may hold either separator. Anything else is left
 /// for the parser to reject.
-pub(super) fn mark_cte_search_cycle(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Vec<TokenWithSpan> {
+pub(super) fn mark_cte_search_cycle(
+    toks: Vec<TokenWithSpan>,
+    src: &SourceMap,
+    syntax_markers: &mut Vec<crate::table_layout::SyntaxMarkerEntry>,
+) -> Vec<TokenWithSpan> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
     let tok = |k: usize| sig.get(k).map(|&i| &toks[i].token);
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
@@ -555,10 +559,14 @@ pub(super) fn mark_cte_search_cycle(toks: Vec<TokenWithSpan>, src: &SourceMap) -
             continue;
         }
         let span = toks[sig[k]].span;
-        let marker = format!("{CTE_SEARCH_CYCLE_MARKER}\x1e{}", records.join("\x1e"));
+        let payload = records.join("\x1e");
+        syntax_markers.push(crate::table_layout::SyntaxMarkerEntry {
+            span,
+            marker: crate::table_layout::SyntaxMarker::CteSearchCycle(payload),
+        });
         out.extend_from_slice(&toks[copied..sig[k]]);
         out.push(TokenWithSpan::new(Token::Comma, span));
-        out.push(marker_word(&marker, span));
+        out.push(marker_word(crate::table_layout::CTE_SEARCH_CYCLE_PLACEHOLDER, span));
         out.push(TokenWithSpan::new(Token::make_keyword("AS"), span));
         out.push(TokenWithSpan::new(Token::LParen, span));
         out.push(TokenWithSpan::new(Token::make_keyword("SELECT"), span));

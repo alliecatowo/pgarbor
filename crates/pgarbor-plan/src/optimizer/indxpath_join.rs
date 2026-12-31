@@ -214,7 +214,7 @@ impl PlannerInfo {
     }
 
     /// PG `get_join_index_paths`: the indexes that find the rows of `rel` by the values of outer rows.
-    pub(super) fn get_join_index_paths(&mut self, st: &mut PlannerState, rel: RelId, id: u32, names: &Rc<Vec<SortKeySpec>>, required_outer: Relids) -> Result<()> {
+    pub(super) fn get_join_index_paths(&mut self, st: &mut PlannerState, rel: RelId, id: u32, names: &Rc<[SortKeySpec]>, required_outer: Relids) -> Result<()> {
         let own = Relids::one(id);
         let (lateral, rt) = (self.rels[rel].lateral_relids, self.rels[rel].relid);
         let child = self.rels[rel].member.is_some().then_some(rel);

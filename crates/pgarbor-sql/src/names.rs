@@ -84,14 +84,41 @@ pub fn take_marked(name: &mut ObjectName, prefix: &str) -> Option<String> {
     Some(value)
 }
 
-/// The relation name was written `ONLY name` (`parser_hier` marker as first part).
-pub fn is_only_marked(name: &ObjectName) -> bool {
-    matches!(name.0.first(), Some(ObjectNamePart::Identifier(i)) if i.value == crate::parser_hier::ONLY_MARKER)
+/// Take a leading `USING <access method>` or `TABLESPACE <name>` syntax-marker qualifier out of `name`.
+pub(crate) fn take_storage_marker(
+    name: &mut ObjectName,
+    layout: Option<&crate::table_layout::TableLayout>,
+    is_am: bool,
+) -> Option<String> {
+    use crate::table_layout::SyntaxMarker;
+    let layout = layout?;
+    let pos = name.0.iter().position(|p| {
+        p.as_ident().is_some_and(|id| match layout.syntax_marker(id.span) {
+            Some(SyntaxMarker::TableAm(_)) => is_am,
+            Some(SyntaxMarker::Tablespace(_)) => !is_am,
+            _ => false,
+        })
+    })?;
+    let part = name.0.remove(pos);
+    match layout.syntax_marker(part.as_ident()?.span) {
+        Some(SyntaxMarker::TableAm(s)) if is_am => Some(s.clone()),
+        Some(SyntaxMarker::Tablespace(s)) if !is_am => Some(s.clone()),
+        _ => None,
+    }
 }
 
-/// `name` without the `ONLY` marker part.
-pub fn without_only_marker(name: &ObjectName) -> ObjectName {
-    if is_only_marked(name) {
+/// Look up whether `name` carries a leading `ONLY` syntax marker in `layout`.
+pub fn is_only_marked(name: &ObjectName, layout: Option<&crate::table_layout::TableLayout>) -> bool {
+    matches!(
+        name.0.first(),
+        Some(ObjectNamePart::Identifier(i))
+            if layout.is_some_and(|l| l.syntax_marker(i.span) == Some(&crate::table_layout::SyntaxMarker::Only))
+    )
+}
+
+/// `name` without a leading `ONLY` marker part when recorded in `layout`.
+pub fn without_only_marker(name: &ObjectName, layout: Option<&crate::table_layout::TableLayout>) -> ObjectName {
+    if is_only_marked(name, layout) {
         ObjectName(name.0[1..].to_vec())
     } else {
         name.clone()
@@ -105,10 +132,23 @@ pub fn without_only_marker(name: &ObjectName) -> ObjectName {
 /// Cross-database references (3 parts whose first part is not `current_database`) are rejected by
 /// the caller (`diag::cross_database`) because only it knows the database name.
 pub fn qual_name(name: &ObjectName, src: &SourceMap, encoding: i32, notices: &mut Vec<PgError>) -> Result<QualName> {
+    qual_name_with_layout(name, src, encoding, None, notices)
+}
+
+/// Convert an `ObjectName` to a [`QualName`], ignoring a leading `ONLY` marker recorded in `layout`.
+pub fn qual_name_with_layout(
+    name: &ObjectName,
+    src: &SourceMap,
+    encoding: i32,
+    layout: Option<&crate::table_layout::TableLayout>,
+    notices: &mut Vec<PgError>,
+) -> Result<QualName> {
     let mut parts: Vec<&Ident> = Vec::with_capacity(name.0.len());
     for p in &name.0 {
         match p {
-            ObjectNamePart::Identifier(i) if parts.is_empty() && i.value == crate::parser_hier::ONLY_MARKER => {}
+            ObjectNamePart::Identifier(i)
+                if parts.is_empty()
+                    && layout.is_some_and(|l| l.syntax_marker(i.span) == Some(&crate::table_layout::SyntaxMarker::Only)) => {}
             ObjectNamePart::Identifier(i) => parts.push(i),
             ObjectNamePart::Function(f) => {
                 return Err(PgError::syntax("syntax error", src.pos_of_span(f.name.span)));

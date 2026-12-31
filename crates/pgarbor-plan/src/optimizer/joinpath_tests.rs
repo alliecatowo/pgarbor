@@ -50,7 +50,7 @@ fn paraminfo_extracts_outer_column_as_extra_binary_cache_key() -> Result<()> {
         joins: true,
         filters: false,
         constant: false,
-        families: Rc::new(vec![1976]),
+        families: Rc::from([1976]),
         hashes: true,
         security: 0,
         left_class: None,

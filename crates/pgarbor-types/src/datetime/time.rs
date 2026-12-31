@@ -484,13 +484,7 @@ time_cmp_fn!(time_ge, >=);
 fn time_cmp(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let a = arg_time(args, 0)?;
     let b = arg_time(args, 1)?;
-    let r: i32 = if a < b {
-        -1
-    } else if a > b {
-        1
-    } else {
-        0
-    };
+    let r: i32 = a.cmp(&b) as i32;
     Ok(Datum::Int4(r))
 }
 

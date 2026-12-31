@@ -1,7 +1,7 @@
 //! `RETURNING WITH (OLD AS o, NEW AS n) items` (PostgreSQL 18 gram.y `returning_with_clause`), which
 //! sqlparser 0.63 does not read. The option list becomes leading items of the RETURNING list, one
-//! `"<RETURNING_ALIAS_MARKER>".OLD.o` per option, which [`split_options`] takes off again. The marker holds a
-//! NUL, which PostgreSQL identifiers cannot contain.
+//! `"<RETURNING_ALIAS_PLACEHOLDER>".OLD.o` per option backed by a typed
+//! [`crate::table_layout::SyntaxMarker::ReturningAlias`] entry keyed by its source span.
 use pgarbor_common::Result;
 use sqlparser::ast::{Expr, Ident, SelectItem};
 use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
@@ -9,15 +9,18 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 use crate::diag;
 use crate::source::SourceMap;
 use crate::strict_check::colid;
-
-const RETURNING_ALIAS_MARKER: &str = "\0pgarbor returning alias";
+use crate::table_layout::{SyntaxMarker, SyntaxMarkerEntry, TableLayout, RETURNING_ALIAS_PLACEHOLDER};
 
 fn is_word(t: Option<&TokenWithSpan>, word: &str) -> bool {
     matches!(t.map(|t| &t.token), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(word))
 }
 
 /// Rewrite every `RETURNING WITH (...)` option list (module docs).
-pub fn mark_returning_options(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+pub fn mark_returning_options(
+    toks: Vec<TokenWithSpan>,
+    src: &SourceMap,
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let sig_toks: Vec<&TokenWithSpan> = sig.iter().map(|&i| &toks[i]).collect();
     // (first token replaced, last token replaced, replacement)
@@ -49,10 +52,11 @@ pub fn mark_returning_options(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Resu
             }
             let end = colid(&sig_toks, at + 2, src)?;
             let marker = Word {
-                value: RETURNING_ALIAS_MARKER.to_string(),
+                value: RETURNING_ALIAS_PLACEHOLDER.to_string(),
                 quote_style: Some('"'),
                 keyword: sqlparser::keywords::Keyword::NoKeyword,
             };
+            syntax_markers.push(SyntaxMarkerEntry { span: option.span, marker: SyntaxMarker::ReturningAlias });
             out.push(TokenWithSpan::new(Token::Word(marker), option.span));
             out.push(TokenWithSpan::new(Token::Period, option.span));
             out.push(option.clone());
@@ -96,12 +100,16 @@ impl ReturningOption<'_> {
 }
 
 /// Split a RETURNING list into its WITH options and the items proper.
-pub fn split_options(items: &[SelectItem]) -> (Vec<ReturningOption<'_>>, &[SelectItem]) {
-    let options: Vec<ReturningOption<'_>> = items
+pub fn split_options<'a>(items: &'a [SelectItem], layout: Option<&TableLayout>) -> (Vec<ReturningOption<'a>>, &'a [SelectItem]) {
+    let options: Vec<ReturningOption<'a>> = items
         .iter()
         .map_while(|item| match item {
             SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => match parts.as_slice() {
-                [marker, keyword, alias] if marker.value == RETURNING_ALIAS_MARKER => Some(ReturningOption { keyword, alias }),
+                [marker, keyword, alias]
+                    if layout.is_some_and(|l| l.syntax_marker(marker.span) == Some(&SyntaxMarker::ReturningAlias)) =>
+                {
+                    Some(ReturningOption { keyword, alias })
+                }
                 _ => None,
             },
             _ => None,

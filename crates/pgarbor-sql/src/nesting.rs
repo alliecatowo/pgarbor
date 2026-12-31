@@ -11,7 +11,7 @@ use std::ops::ControlFlow;
 
 use pgarbor_common::stack::{depth_error, heavy_use, scaled};
 use pgarbor_common::{Result, SqlState};
-use sqlparser::ast::{BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, Select, SetExpr, TableFactor, TableWithJoins, Value, VisitMut, VisitorMut};
+use sqlparser::ast::{BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Query, Select, SetExpr, Value, VisitMut, VisitorMut};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
@@ -467,14 +467,8 @@ impl VisitorMut for Limiter {
     }
 
     fn pre_visit_select(&mut self, s: &mut Select) -> ControlFlow<TooDeep> {
-        let placeholder = |t: &TableWithJoins| match &t.relation {
-            TableFactor::Table { name, .. } => matches!(name.0.as_slice(),
-                [ObjectNamePart::Identifier(id)] if id.value == crate::parser::NO_FROM_MARKER),
-            _ => false,
-        };
-        if s.from.first().is_some_and(placeholder) {
-            s.from.clear();
-        }
+        // Placeholder `FROM` added by `mark_empty_select_list` is cleared by `strip_no_from`.
+        let _ = s;
         ControlFlow::Continue(())
     }
 

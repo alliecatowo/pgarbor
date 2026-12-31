@@ -29,7 +29,6 @@ use crate::deparse::expr::deparse_expr;
 use crate::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use crate::diag::ExprClause;
 use crate::ir::{BoundExpr, BoundStatement, ColumnRef, ExprKind, OuterRef, RowExpr, TriggerCommand};
-use crate::parser::parse_expr_text;
 use crate::trigger_stmt::{CreateTrigger, Transition, TriggerStmt};
 
 const INVALID_DEFINITION: SqlState = SqlState::INVALID_OBJECT_DEFINITION;
@@ -472,8 +471,10 @@ pub(crate) fn reprint_condition(
     renamed: Option<(i16, &str)>,
     opts: DeparseOptions,
 ) -> Result<String> {
-    let ast = parse_expr_text(sql)?;
-    let bound = b.in_stored_text(|b| with_transition_scope(b, rel, renamed, |b| bind_expr(b, &ast, when_context())))?;
+    let (ast, markers) = crate::parser::parse_expr_with_markers(sql)?;
+    let bound = b.with_extra_markers(markers, |b| {
+        b.in_stored_text(|b| with_transition_scope(b, rel, renamed, |b| bind_expr(b, &ast, when_context())))
+    })?;
     let names = column_names(rel);
     let namer = ConditionNamer { names: &names };
     deparse_expr(&DeparseCtx { env, catalog: env, namer: &namer, opts, io: &pgarbor_types::IoConfig::default() }, &bound)
@@ -485,11 +486,13 @@ pub(crate) fn reprint_condition(
 pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid) -> Result<BoundExpr> {
     let env = b.env;
     let rel = relation(env, rel_oid)?;
-    let ast = parse_expr_text(&stored.sql)?;
+    let (ast, markers) = crate::parser::parse_expr_with_markers(&stored.sql)?;
     let bound = {
         let _names = env.enter_stored(&stored.sql, &stored.depends_on);
         let _casts = env.enter_stored_casts(stored);
-        b.in_stored_text(|b| with_transition_scope(b, rel, None, |b| bind_expr(b, &ast, when_context())))?
+        b.with_extra_markers(markers, |b| {
+            b.in_stored_text(|b| with_transition_scope(b, rel, None, |b| bind_expr(b, &ast, when_context())))
+        })?
     };
     let width = rel.columns.len();
     // Triggers get no value for a VIRTUAL column, so a condition computes it from the row.
@@ -696,7 +699,7 @@ mod tests {
             }
         }
         // Full bind_when acceptance for OLD / AFTER NEW and 0A000 rejection for BEFORE NEW.
-        let parse = |sql: &str| parse_expr_text(sql).unwrap();
+        let parse = |sql: &str| crate::parser::parse_expr_text(sql).unwrap();
         let src = SourceMap::new("");
         let mut binder = Binder::new(&ctx, &src);
         let stored = bind_when(&mut binder, &rel, &trigger(TriggerTiming::After, vec![TriggerEvent::Update], true), &parse("old.ctid <> new.ctid"))?;

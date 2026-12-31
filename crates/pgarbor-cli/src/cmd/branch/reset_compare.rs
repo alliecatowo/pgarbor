@@ -41,10 +41,10 @@ use crate::exit::Exit;
 use crate::{confirm, open, paths};
 
 fn select_reset_target(args: &BranchResetArgs) -> Result<ResetTarget, CliError> {
-    let selected = (if args.to_snapshot.is_some() { 1 } else { 0 })
-        + (if args.to_branch.is_some() { 1 } else { 0 })
-        + (if args.to_parent { 1 } else { 0 })
-        + (if args.to_fork { 1 } else { 0 });
+    let selected = i32::from(args.to_snapshot.is_some())
+        + i32::from(args.to_branch.is_some())
+        + i32::from(args.to_parent)
+        + i32::from(args.to_fork);
     if selected != 1 {
         return Err(CliError::usage(
             "specify exactly one of --to-snapshot, --to-branch, --to-parent, --to-fork",

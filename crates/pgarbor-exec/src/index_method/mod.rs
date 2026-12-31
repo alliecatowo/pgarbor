@@ -86,7 +86,7 @@ pub fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> 
     match idx.method {
         IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::insert(ex, idx, rowid, (&keys, row)),
         IndexMethod::Brin => brin::put_row(ex, idx, rowid, &keys, true),
-        _ => Err(not_here(idx)),
+        IndexMethod::Btree => Err(not_here(idx)),
     }
 }
 
@@ -99,7 +99,7 @@ pub fn delete(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum])
     match idx.method {
         IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::delete(ex, idx, rowid, &keys),
         IndexMethod::Brin => brin::remove_row(ex, idx, rowid),
-        _ => Err(not_here(idx)),
+        IndexMethod::Btree => Err(not_here(idx)),
     }
 }
 
@@ -121,7 +121,7 @@ pub fn update(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old_row: &[Datum],
             Some(keys) => brin::put_row(ex, idx, rowid, &keys, false),
             None => brin::remove_row(ex, idx, rowid),
         },
-        _ => Err(not_here(idx)),
+        IndexMethod::Btree => Err(not_here(idx)),
     }
 }
 
@@ -134,7 +134,7 @@ pub(crate) fn row_entries(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &
     match idx.method {
         IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::row_entries(ex, idx, rowid, (&keys, row)),
         IndexMethod::Brin => Ok(brin::row_entry(ex, idx, rowid, &keys)?.into_iter().collect()),
-        _ => Err(not_here(idx)),
+        IndexMethod::Btree => Err(not_here(idx)),
     }
 }
 
@@ -167,7 +167,7 @@ pub fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> 
     match idx.method {
         IndexMethod::Hash | IndexMethod::Gin | IndexMethod::Gist | IndexMethod::SpGist => entries::build(ex, td, idx),
         IndexMethod::Brin => brin::build(ex, td, idx),
-        _ => Err(not_here(idx)),
+        IndexMethod::Btree => Err(not_here(idx)),
     }
 }
 
@@ -207,7 +207,7 @@ pub fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Result<Bi
             entries::search(ex, idx, conds)
         }
         IndexMethod::Brin => brin::search(ex, idx, conds),
-        _ => Err(not_here(idx)),
+        IndexMethod::Btree => Err(not_here(idx)),
     }
 }
 

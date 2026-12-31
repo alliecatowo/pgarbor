@@ -185,7 +185,7 @@ pub fn bind_field_access(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
 /// `(composite_expr).field`.
 pub fn select_field(b: &mut Binder, arg: BoundExpr, field: &Ident, pos: Option<u32>) -> Result<BoundExpr> {
     let name = b.ident(field);
-    if name == crate::parser::STAR_MARKER {
+    if b.syntax_marker(field.span) == Some(&crate::table_layout::SyntaxMarker::ParenStar) {
         let error = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "row expansion via \"*\" is not supported here");
         return Err(diag::with_position(error, pos));
     }

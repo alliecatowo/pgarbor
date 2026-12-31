@@ -42,7 +42,7 @@ pub(crate) fn may_test_null(env: &CatalogEnv, o: &OpExpr) -> bool {
 pub(crate) struct Facts {
     pub commutator: Oid,
     /// Btree families in which it is the equality. Empty if it cannot be used for a merge join.
-    pub families: Rc<Vec<Oid>>,
+    pub families: Rc<[Oid]>,
     pub hashes: bool,
     pub left: Oid,
     pub right: Oid,
@@ -63,7 +63,7 @@ impl Operators {
         let env = st.ctx.env;
         let found = env.operator_info(op).map(|o| {
             let families = if o.can_merge { env.families_of(op, BTREE, EQUAL) } else { Vec::new() };
-            Rc::new(Facts { commutator: o.commutator, families: Rc::new(families), hashes: o.can_hash, left: o.left, right: o.right })
+            Rc::new(Facts { commutator: o.commutator, families: Rc::from(families), hashes: o.can_hash, left: o.left, right: o.right })
         });
         self.facts.insert(op, found.clone());
         found
@@ -111,7 +111,7 @@ fn match_collation(o: &OpExpr) -> Oid {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Class {
-    pub families: Rc<Vec<Oid>>,
+    pub families: Rc<[Oid]>,
     pub collation: Oid,
     /// Distinguishes non-ICU explicit collations (e.g. `C` 950 vs `POSIX` 951) whose `OpRef::collation` is normalized to 0.
     pub match_collation: Oid,
@@ -269,7 +269,7 @@ impl Problem {
     }
 
     /// The class of an expression that rows are sorted by, if there is one.
-    pub fn find_class(&self, e: &BoundExpr, ty: Oid, families: &Rc<Vec<Oid>>, collation: Oid) -> Option<usize> {
+    pub fn find_class(&self, e: &BoundExpr, ty: Oid, families: &Rc<[Oid]>, collation: Oid) -> Option<usize> {
         self.classes.each().find_map(|(id, c)| {
             let known = c.families == *families && c.match_collation == collation;
             (known && c.members.iter().any(|m| m.ty == ty && (!m.constant || m.domain == 0) && same(&m.expr, e))).then_some(id)
@@ -277,11 +277,11 @@ impl Problem {
     }
 
     /// The same; a new one if there is none (PG `get_eclass_for_sort_expr`).
-    pub fn class_of(&mut self, e: &BoundExpr, ty: Oid, families: &Rc<Vec<Oid>>, collation: Oid) -> usize {
+    pub fn class_of(&mut self, e: &BoundExpr, ty: Oid, families: &Rc<[Oid]>, collation: Oid) -> usize {
         self.class_of_with(e, ty, families, collation, collation)
     }
 
-    fn class_of_with(&mut self, e: &BoundExpr, ty: Oid, families: &Rc<Vec<Oid>>, collation: Oid, match_coll: Oid) -> usize {
+    fn class_of_with(&mut self, e: &BoundExpr, ty: Oid, families: &Rc<[Oid]>, collation: Oid, match_coll: Oid) -> usize {
         if let Some(known) = self.find_class(e, ty, families, match_coll) {
             return known;
         }

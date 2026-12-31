@@ -189,15 +189,14 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
 
 /// Rejects CREATE TABLE forms PGArbor does not implement (0A000) and syntax PostgreSQL does not have.
 /// Take the markers of `USING method` and `TABLESPACE name` off the table name, bind the statement and record
-/// both on the resulting table spec.
 pub(super) fn with_access_method(
     b: &mut Binder,
     ct: &CreateTable,
     bind: fn(&mut Binder, &CreateTable) -> Result<BoundStatement>,
 ) -> Result<BoundStatement> {
     let mut marked = ct.clone();
-    let access_method = crate::names::take_marked(&mut marked.name, crate::parser::TABLE_AM_MARKER);
-    let tablespace = crate::names::take_marked(&mut marked.name, crate::parser::TABLESPACE_MARKER);
+    let access_method = crate::names::take_storage_marker(&mut marked.name, b.table_layout.as_ref(), true);
+    let tablespace = crate::names::take_storage_marker(&mut marked.name, b.table_layout.as_ref(), false);
     if access_method.is_none() && tablespace.is_none() {
         return bind(b, ct);
     }
@@ -453,7 +452,7 @@ fn array_element(dt: &DataType) -> Option<&DataType> {
     match def {
         ArrayElemTypeDef::SquareBracket(inner, _) | ArrayElemTypeDef::Qualified(inner, _) => Some(inner.as_ref()),
         ArrayElemTypeDef::AngleBracket(inner) | ArrayElemTypeDef::Parenthesis(inner) => Some(inner.as_ref()),
-        _ => None,
+        ArrayElemTypeDef::None => None,
     }
 }
 

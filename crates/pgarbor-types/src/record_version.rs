@@ -241,7 +241,7 @@ fn report(env: &dyn TypeEnv, mode: CompositeMismatch, message: &str) -> Result<(
     match mode {
         CompositeMismatch::Disabled => {}
         CompositeMismatch::Warn => env.record_shapes().warn(error.with_severity(Severity::Warning)),
-        _ => return Err(error),
+        CompositeMismatch::Error => return Err(error),
     }
     Ok(())
 }

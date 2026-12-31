@@ -31,17 +31,17 @@ pub(crate) struct ServerSettings {
 #[derive(Clone, Default)]
 pub(crate) struct Loaded {
     generation: u64,
-    main_conf: Arc<Vec<(String, String)>>,
-    auto_conf: Arc<Vec<(String, String)>>,
-    pub(crate) entries: Arc<Vec<(String, String)>>,
+    main_conf: Arc<[(String, String)]>,
+    auto_conf: Arc<[(String, String)]>,
+    pub(crate) entries: Arc<[(String, String)]>,
 }
 
 fn merge_conf_layers(
     main_conf: &[(String, String)],
     auto_conf: &[(String, String)],
-) -> Arc<Vec<(String, String)>> {
+) -> Arc<[(String, String)]> {
     if main_conf.is_empty() {
-        return Arc::new(auto_conf.to_vec());
+        return Arc::from(auto_conf);
     }
     let mut out: Vec<(String, String)> = main_conf
         .iter()
@@ -49,7 +49,7 @@ fn merge_conf_layers(
         .cloned()
         .collect();
     out.extend(auto_conf.iter().cloned());
-    Arc::new(out)
+    Arc::from(out)
 }
 
 impl ServerSettings {
@@ -68,7 +68,7 @@ impl ServerSettings {
     where
         F: FnOnce() -> R,
     {
-        let auto_conf = Arc::new(auto_conf);
+        let auto_conf: Arc<[(String, String)]> = Arc::from(auto_conf);
         let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
         let entries = merge_conf_layers(&loaded.main_conf, &auto_conf);
         *loaded = Loaded {
@@ -82,7 +82,7 @@ impl ServerSettings {
 
     /// Replace the reloadable `postgresql.conf` fallback layer atomically (preserving `auto_conf`).
     pub(crate) fn set_main_conf(&self, main_conf: Vec<(String, String)>) {
-        let main_conf = Arc::new(main_conf);
+        let main_conf: Arc<[(String, String)]> = Arc::from(main_conf);
         let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
         let entries = merge_conf_layers(&main_conf, &loaded.auto_conf);
         *loaded = Loaded {
@@ -94,7 +94,7 @@ impl ServerSettings {
     }
 
     /// Snapshot the current reloadable `postgresql.conf` fallback layer.
-    pub(crate) fn main_conf_snapshot(&self) -> Arc<Vec<(String, String)>> {
+    pub(crate) fn main_conf_snapshot(&self) -> Arc<[(String, String)]> {
         Arc::clone(&self.loaded.lock().unwrap_or_else(|e| e.into_inner()).main_conf)
     }
 
@@ -218,7 +218,7 @@ mod tests {
         assert!(locked_during_cb);
         let loaded = settings.current();
         assert_eq!(loaded.generation, 1);
-        assert_eq!(loaded.entries.as_slice(), &[("work_mem".into(), "8MB".into())]);
+        assert_eq!(&*loaded.entries, &[("work_mem".into(), "8MB".into())]);
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -281,6 +281,6 @@ mod tests {
         });
         assert_eq!(val, 42);
         assert_eq!(settings.current().generation, 3);
-        assert_eq!(settings.current().entries.as_slice(), &[("work_mem".into(), "64MB".into())]);
+        assert_eq!(&*settings.current().entries, &[("work_mem".into(), "64MB".into())]);
     }
 }
