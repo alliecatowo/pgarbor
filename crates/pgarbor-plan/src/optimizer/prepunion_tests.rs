@@ -3,6 +3,7 @@ use super::paths::plan_union_children;
 use crate::context::{PlanContext, PlanOptions};
 use pgarbor_catalog::testing;
 use pgarbor_common::SqlState;
+use pgarbor_sql::ir::ExprKind;
 use pgarbor_types::Datum;
 
 fn tle(expr: BoundExpr, resno: i16, name: &str) -> SetOpTargetEntry {
