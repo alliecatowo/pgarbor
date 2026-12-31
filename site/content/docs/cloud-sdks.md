@@ -5,6 +5,8 @@ weight = 19
 
 Query a hosted branch from Node.js, Python, Go or Rust. These clients use [Cloud SQL over HTTPS](/docs/platform/#connect-an-app). They work without a local PGArbor engine. To embed a database file in your app, see [Embedding](/docs/embedding/).
 
+Try the [interactive API reference](/reference/) to run a parameterized query on an empty local database and generate a request for your backend. No token is needed for a local run.
+
 Using Vercel? Skip token setup and [use workload identity](#vercel-identity) after installing your SDK.
 
 ## Generate code from Cloud SQL
