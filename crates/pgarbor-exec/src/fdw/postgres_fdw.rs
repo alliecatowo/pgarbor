@@ -3,7 +3,7 @@
 //! Reuses PGArbor's existing wire client ([`super::pq::Conn`] via [`super::connect::open`]).
 //! Ports:
 //! * `option.c` — [`validate`] (`postgres_fdw_validator`), [`extract_extension_list`].
-//! * `deparse.c` — basic filter pushdown ([`is_foreign_expr`], [`split_filter`]),
+//! * `deparse.c` — basic filter pushdown (`is_foreign_expr`, [`split_filter`]),
 //!   [`deparse_select_stmt_for_rel`].
 //! * `postgres_fdw.c` — [`PgFdwRows`] implementing [`ForeignRows`], [`scan`].
 //! * `connection.c` — [`call_helper`].

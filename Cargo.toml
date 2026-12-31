@@ -350,6 +350,17 @@ while_immutable_condition = "deny"
 maybe_infinite_iter = "deny"
 iter_with_drain = "deny"
 deref_by_slicing = "deny"
+manual_option_as_slice = "deny"
+misrefactored_assign_op = "deny"
+path_ends_with_ext = "deny"
+pub_without_shorthand = "deny"
+single_char_add_str = "deny"
+unicode_not_nfc = "deny"
+error_impl_error = "deny"
+float_cmp_const = "deny"
+suspicious_operation_groupings = "deny"
+semicolon_if_nothing_returned = "deny"
+unnested_or_patterns = "deny"
 
 [profile.dev]
 debug = 0
