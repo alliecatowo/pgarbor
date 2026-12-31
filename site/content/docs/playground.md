@@ -14,7 +14,7 @@ weight = 12
 
 ## Import your own CSV
 
-Choose **Files → Import CSV**. Pick a UTF-8, comma-separated file with a header, up to 256 KiB, 1,000 data rows and 32 columns. For example, save these lines as `orders.csv`.
+Choose **Files → Import CSV**. Pick a UTF-8, comma-separated file with a header, up to 256 KiB, 1,000 data rows and 32 columns. Download the sample below as `orders.csv`.
 
 ```csv
 Order ID,City,Units
@@ -25,7 +25,7 @@ Order ID,City,Units
 
 Review the first five rows. Beneath each header you’ll see its SQL name, such as `order_id` for **Order ID**. Use unique names after conversion. Source headers can be up to 256 UTF-8 bytes and converted names can be up to 63 characters. Blank lines are skipped.
 
-Choose a new table and branch, then **Import on new branch**. The editor shows up to 100 rows and saves your previous draft in Activity. Every column stores text so codes keep leading zeros. Empty fields become empty strings. With the default table name, run this query to total the units by city.
+Choose a new table and branch, then **Import on new branch**. The editor shows up to 100 rows and saves your previous draft in Activity. Every column stores text so codes keep leading zeros. Empty fields become empty strings. With the default table name, copy this query into the same tab and run it to total the units by city.
 
 ```sql
 SELECT city, sum(CAST(units AS integer)) AS units_sold
@@ -71,7 +71,7 @@ Further changes here stay local. If verification fails, check [Projects](/consol
 
 Choose a table in **Examples** to load a query, or paste the SQL below. **Run SQL** runs the whole editor. Cmd/Ctrl + Enter runs the highlighted text, or everything when nothing is selected. **Activity** lets you reopen an earlier query. Check the active branch before running it.
 
-```sql
+```sql festival
 SELECT a.genre, SUM(t.tickets) AS sold
 FROM artists a
 JOIN shows s ON s.artist_id = a.id

@@ -547,6 +547,16 @@ try {
       0,
     );
     await page.goto("/docs/playground");
+    const [csv] = await Promise.all([
+      page.waitForEvent("download"),
+      page.getByRole("link", { name: "Download CSV" }).click(),
+    ]);
+    expect(csv.suggestedFilename()).toBe("orders.csv");
+    const example = page
+      .locator(".snippet")
+      .filter({ hasText: "FROM imported_data" });
+    await expect(example.getByRole("link")).toHaveCount(0);
+    const query = await example.locator("code").innerText();
     await page.getByRole("link", { name: "Open in playground" }).click();
     await expect(page.getByRole("dialog").locator("pre")).toContainText(
       "GROUP BY a.genre",
@@ -556,6 +566,21 @@ try {
       .click({ timeout: 60000 });
     await page.getByRole("button", { name: "Run SQL" }).click();
     await expect(page.locator(".results th").first()).toContainText("genre");
+    await page.getByRole("button", { name: "Files" }).click();
+    await page.getByRole("button", { name: "Import CSV" }).click();
+    await page.getByLabel("CSV file").setInputFiles(await csv.path());
+    await page.getByRole("button", { name: "Import on new branch" }).click();
+    await expect(
+      page.getByRole("button", { name: "Switch branch, current branch csv-1" }),
+    ).toBeEnabled({ timeout: 35000 });
+    await page.locator(".cm-content").fill(query);
+    await page.getByRole("button", { name: "Run SQL" }).click();
+    await expect(page.locator(".results td")).toHaveText([
+      "London",
+      "11",
+      "Portland, OR",
+      "2",
+    ]);
     expect(errors).toEqual([]);
     await page.close();
     console.log(

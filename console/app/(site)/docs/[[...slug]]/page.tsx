@@ -68,11 +68,7 @@ export default async function Guide(props: Props) {
                 const snippet = doc.snippets.find(
                   (s) => s.offset === node?.position?.start.offset,
                 );
-                const festival =
-                  doc.slug === "playground" &&
-                  code?.type === "element" &&
-                  Array.isArray(code.properties.className) &&
-                  code.properties.className.includes("language-sql");
+                const festival = doc.slug === "playground" && snippet?.festival;
                 return (
                   <Snippet
                     text={text}
