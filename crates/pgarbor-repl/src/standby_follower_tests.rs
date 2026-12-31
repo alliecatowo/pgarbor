@@ -256,3 +256,83 @@ fn standby_stops_promptly_during_wal_retrieve_retry_interval() {
     assert!(start.elapsed() < Duration::from_millis(500));
     let _ = std::fs::remove_file(pgarbor_storage::io::sibling_path(&data_path, ".standby.lock"));
 }
+
+#[test]
+fn parse_primary_conninfo_addr_url_default_port_and_quoted_scheme() {
+    assert_eq!(parse_primary_conninfo_addr("postgres://u:p@127.0.0.1/postgres"), Some("127.0.0.1:5432".into()));
+    assert_eq!(parse_primary_conninfo_addr("postgresql://127.0.0.1"), Some("127.0.0.1:5432".into()));
+    assert_eq!(parse_primary_conninfo_addr("pgarbor://127.0.0.1/db"), Some("127.0.0.1:5432".into()));
+    assert_eq!(parse_primary_conninfo_addr("pgarbor-repl://[::1]/db"), Some("[::1]:5432".into()));
+    assert_eq!(parse_primary_conninfo_addr("pgarbor-repl://[::1]:5444/db"), Some("[::1]:5444".into()));
+    assert_eq!(
+        parse_primary_conninfo_addr("host=127.0.0.1 port=5439 options='-c app.url=http://example.com'"),
+        Some("127.0.0.1:5439".into())
+    );
+    assert_eq!(parse_primary_conninfo_addr("http://127.0.0.1:5432"), None);
+}
+
+#[test]
+fn standby_config_parses_wave90_gucs_and_minus_one_ms() {
+    let defaults = StandbyConfig::new("pgarbor-repl://127.0.0.1:1", "s.pga");
+    assert_eq!(defaults.max_standby_archive_delay, Some(Duration::from_secs(30)));
+    assert!(!defaults.wal_receiver_create_temp_slot);
+    assert!(defaults.hot_standby);
+    assert!(!defaults.hot_standby_feedback);
+
+    let cfg = StandbyConfig::from_guc_lookup("s.pga", |k| match k {
+        "max_standby_archive_delay" => Some("-1ms".into()),
+        "max_standby_streaming_delay" => Some("-1 ms".into()),
+        "wal_receiver_create_temp_slot" => Some("on".into()),
+        "hot_standby" => Some("off".into()),
+        "hot_standby_feedback" => Some("true".into()),
+        _ => None,
+    });
+    assert_eq!(cfg.max_standby_archive_delay, None);
+    assert_eq!(cfg.max_standby_streaming_delay, None);
+    assert!(cfg.wal_receiver_create_temp_slot);
+    assert!(!cfg.hot_standby);
+    assert!(cfg.hot_standby_feedback);
+
+    let cfg2 = StandbyConfig::from_guc_lookup("s.pga", |k| match k {
+        "max_standby_archive_delay" => Some("15s".into()),
+        "max_standby_streaming_delay" => Some("-1s".into()),
+        "wal_receiver_create_temp_slot" => Some("0".into()),
+        "hot_standby" => Some("yes".into()),
+        "hot_standby_feedback" => Some("bogus".into()),
+        _ => None,
+    });
+    assert_eq!(cfg2.max_standby_archive_delay, Some(Duration::from_secs(15)));
+    assert_eq!(cfg2.max_standby_streaming_delay, Some(Duration::from_secs(30)));
+    assert!(!cfg2.wal_receiver_create_temp_slot);
+    assert!(cfg2.hot_standby);
+    assert!(!cfg2.hot_standby_feedback);
+}
+
+#[test]
+fn hot_standby_off_skips_opening_read_server_even_when_file_exists() {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    drop(listener);
+    let data_path = std::env::temp_dir().join(format!("pgarbor-hot-standby-off-{}.pga", std::process::id()));
+    let _ = std::fs::remove_file(&data_path);
+    let db = Database::create(&data_path, OpenOptions::default()).expect("create db");
+    db.close().expect("close db");
+
+    let mut cfg = StandbyConfig::new(format!("pgarbor-repl://{addr}"), &data_path);
+    cfg.hot_standby = false;
+    cfg.hot_standby_feedback = true;
+    cfg.wal_receiver_create_temp_slot = true;
+    cfg.max_standby_archive_delay = None;
+    let node = StandbyNode::start(cfg).expect("start standby");
+    assert!(!node.hot_standby());
+    assert!(node.hot_standby_feedback());
+    assert!(node.wal_receiver_create_temp_slot());
+    assert_eq!(node.max_standby_archive_delay(), None);
+    node.wait_ready(Duration::from_secs(2)).expect("ready");
+    assert!(node.read_addr().is_none(), "hot_standby = off must skip opening read server");
+    assert!(node.latest_db().is_none());
+    node.shutdown();
+
+    let _ = std::fs::remove_file(&data_path);
+    let _ = std::fs::remove_file(pgarbor_storage::io::sibling_path(&data_path, ".standby.lock"));
+}

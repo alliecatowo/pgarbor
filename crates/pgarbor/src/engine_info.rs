@@ -106,6 +106,39 @@ impl pgarbor_exec::replication_origin::ReplicationOrigins for SessionServices<'_
         let distinct: std::collections::HashSet<Oid> = all.values().map(|s| s.0).collect();
         distinct.len()
     }
+    fn try_setup_session(&self, origin: Oid) -> Result<()> {
+        let max_active = self.max_active();
+        if max_active == 0 {
+            return Err(PgError::new(
+                pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot query or manipulate replication origin when max_active_replication_origins is 0",
+            ));
+        }
+        let mut all = self.origin_sessions();
+        if all.contains_key(&self.shared.id.0) {
+            return Err(PgError::new(
+                pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot setup replication origin when one is already setup",
+            ));
+        }
+        all.retain(|pid, _| *pid == self.shared.id.0 || self.db.engine().has_session(SessionId(*pid)));
+        if let Some((pid, _)) = all.iter().find(|(_, s)| s.0 == origin) {
+            return Err(PgError::new(
+                pgarbor_common::SqlState::OBJECT_IN_USE,
+                format!("replication origin with ID {origin} is already active for PID {pid}"),
+            ));
+        }
+        let distinct: std::collections::HashSet<Oid> = all.values().map(|s| s.0).collect();
+        if distinct.len() >= max_active {
+            return Err(PgError::new(
+                pgarbor_common::SqlState(*b"53400"),
+                format!("could not find free replication state slot for replication origin with ID {origin}"),
+            )
+            .with_hint("Increase \"max_active_replication_origins\" and try again."));
+        }
+        all.insert(self.shared.id.0, (origin, None));
+        Ok(())
+    }
 }
 
 impl SessionServices<'_> {
@@ -630,5 +663,50 @@ mod tests {
             err.hint.as_deref(),
             Some("Increase \"max_active_replication_origins\" and try again.")
         );
+    }
+
+    #[test]
+    fn replication_origin_try_setup_session_is_atomic_under_race() {
+        use pgarbor_exec::replication_origin::ReplicationOrigins;
+        let db = Database::create(
+            "memory.pga",
+            crate::OpenOptions {
+                settings: vec![("max_active_replication_origins".into(), "1".into())],
+                ..crate::OpenOptions::in_memory()
+            },
+        )
+        .expect("db");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let run = |origin_oid: Oid| {
+            let db = db.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                let s = db.session("main", SessionOptions::default()).expect("session");
+                let shared = s.handle.shared().clone();
+                let svc = SessionServices {
+                    db: &db,
+                    shared: &shared,
+                    prepared: &s.prepared,
+                    listen: &s.listen,
+                    signatures: &s.signatures,
+                    database_name: "postgres".to_string(),
+                    in_block: false,
+                    read_only: false,
+                };
+                barrier.wait();
+                let res = svc.try_setup_session(origin_oid);
+                // Hold session alive until both threads have completed setup attempt.
+                barrier.wait();
+                res
+            })
+        };
+        let t1 = run(1);
+        let t2 = run(2);
+        let r1 = t1.join().expect("t1");
+        let r2 = t2.join().expect("t2");
+        let ok_count = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+        assert_eq!(ok_count, 1, "exactly one racer must win: r1={r1:?}, r2={r2:?}");
+        let err = r1.err().or_else(|| r2.err()).expect("one error");
+        assert_eq!(err.sqlstate.code(), "53400");
     }
 }
