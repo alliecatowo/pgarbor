@@ -193,10 +193,8 @@ pub(crate) fn split_selector_list(field: &str) -> std::result::Result<Vec<&str>,
                 }
                 in_quotes = false;
             }
-            i += 1;
         } else if b == b'"' {
             in_quotes = true;
-            i += 1;
         } else if b == b',' {
             let item = &field[start..i];
             if item.is_empty() {
@@ -204,10 +202,8 @@ pub(crate) fn split_selector_list(field: &str) -> std::result::Result<Vec<&str>,
             }
             items.push(item);
             start = i + 1;
-            i += 1;
-        } else {
-            i += 1;
         }
+        i += 1;
     }
     if in_quotes {
         return Err("unterminated quoted string");

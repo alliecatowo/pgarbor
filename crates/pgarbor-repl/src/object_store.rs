@@ -463,7 +463,6 @@ pub fn restore_to_with_overwrite<S: ObjectStore>(
             }
             fs::rename(&tmp, target_path)
                 .map_err(|e| PgError::io(&format!("restore to \"{}\"", target_path.display()), &e))?;
-            let _ = remove_stale_wal_sidecars(target_path)?;
         } else {
             fs::hard_link(&tmp, target_path).map_err(|e| {
                 if e.kind() == io::ErrorKind::AlreadyExists {
@@ -473,8 +472,8 @@ pub fn restore_to_with_overwrite<S: ObjectStore>(
                 }
             })?;
             let _ = fs::remove_file(&tmp);
-            let _ = remove_stale_wal_sidecars(target_path)?;
         }
+        let _ = remove_stale_wal_sidecars(target_path)?;
         sync_directory(&dir).map_err(|e| PgError::io(&format!("sync dir \"{}\"", dir.display()), &e))?;
         Ok((sb, pages_restored))
     })();

@@ -354,12 +354,10 @@ pub fn aligned(t: &Table, style: &Style, columns: usize) -> String {
     let mut out = String::new();
     if let Some(title) = style.title.as_deref().filter(|_| !tuples_only) {
         let width = title.split('\n').map(line_width).max().unwrap_or(0);
-        if width >= width_total {
-            out.push_str(title);
-        } else {
+        if width < width_total {
             pad(&mut out, (width_total - width) / 2);
-            out.push_str(title);
         }
+        out.push_str(title);
         out.push('\n');
     }
 

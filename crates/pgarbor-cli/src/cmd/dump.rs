@@ -23,8 +23,8 @@ pub fn run(ctx: &mut Ctx, args: &DumpArgs) -> CliResult<Exit> {
     session.close();
     db.close()?;
     let (text, tables, rows) = work?;
+    use std::io::Write;
     if let Some(path) = &args.output {
-        use std::io::Write;
         let mut tmp = path.as_os_str().to_os_string();
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_nanos()).unwrap_or(0);
         tmp.push(format!(".tmp-{}-{nonce}", std::process::id()));
@@ -34,7 +34,7 @@ pub fn run(ctx: &mut Ctx, args: &DumpArgs) -> CliResult<Exit> {
         if let Err(e) = published {let _=std::fs::remove_file(&tmp);return Err(CliError::io("write dump", &e));}
         if ctx.json {ctx.emit_json(&serde_json::json!({"path":path.display().to_string(),"tables":tables,"rows":rows,"bytes":text.len()}))?;}
         if ctx.progress {ctx.info(&format!("dumped {tables} tables, {rows} rows to {}", path.display()));}
-    } else {use std::io::Write;ctx.out.write_all(text.as_bytes())?;ctx.out.flush()?;}
+    } else {ctx.out.write_all(text.as_bytes())?;ctx.out.flush()?;}
     Ok(Exit::OK)
 }
 

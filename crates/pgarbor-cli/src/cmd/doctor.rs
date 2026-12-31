@@ -132,30 +132,16 @@ fn leftovers_check(path: &Path) -> DoctorCheck {
 }
 
 fn is_file_locked_by_other(path: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
-            return false;
-        };
-        // SAFETY: `file` is an open `File` live for this scope, so `as_raw_fd()` yields a valid
-        // descriptor; `flock` takes integer arguments and touches no user memory.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let err = std::io::Error::last_os_error();
-            return err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN);
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(path) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
         }
-        // SAFETY: `file` is still open and exclusively locked by this fd; `flock(LOCK_UN)` takes
-        // integer arguments and touches no user memory.
-        unsafe {
-            let _ = libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-        }
-        false
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        false
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(std::fs::TryLockError::Error(_)) => false,
     }
 }
 
