@@ -84,6 +84,38 @@ try {
     });
     expect(verifier.status()).toBe(200);
     const checkToken = (await verifier.json()).token;
+    const { sdkSource } = await import("../lib/sdk-source.ts");
+    const bound = sdkSource(
+      "node",
+      "review",
+      "SELECT id FROM cloud_test",
+      undefined,
+      {
+        id,
+        target: "project",
+        branch: "review",
+        writable: true,
+        vercel: false,
+      },
+    );
+    for (const credential of [checkToken, token]) {
+      const result = spawnSync("node", ["--input-type=module"], {
+        input: bound,
+        cwd: process.argv[4],
+        env: { PATH: process.env.PATH, PGARBOR_SQL_TOKEN: credential },
+        timeout: 90000,
+        encoding: "utf8",
+      });
+      if (credential === checkToken) {
+        expect(result.status).toBe(1);
+        expect(
+          result.stderr.includes("Error: Unexpected PGArbor connection"),
+        ).toBe(true);
+      } else {
+        expect(result.status).toBe(0);
+        expect(result.stdout.trim().split(" ")[0]).toBe(headers["x-revision"]);
+      }
+    }
     for (const [cmd, ...args] of [
       ["node", "generated.mjs"],
       [".venv/bin/python", "generated.py"],

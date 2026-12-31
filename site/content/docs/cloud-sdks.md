@@ -66,6 +66,10 @@ SELECT $1::text AS guest, $2::int IS NULL AS empty_value
 2. Choose **Test query**. Expect the guest name and a true value. Each test runs the whole draft on a disposable copy, uses one request and shows the last result (up to 100 rows). It discards changes. The test uses your console session, so it cannot verify an app's permissions.
 3. Choose Node.js, Python, Go or Rust. Copy or download the code, [install the SDK](#install-from-github) and configure a [server token](#get-a-token) for the same project or preview. For **Node.js · Vercel identity**, [configure the audience](#vercel-identity) and call `queryBranch()` from a server function.
 
+For an existing app, choose **Choose app connection**. The list shows connections to this project or preview that allow the selected branch. Prefer a read-only connection limited to that branch. Vercel connections select the Vercel example and include its audience automatically.
+
+The generated code checks the connection ID, project or preview type, branch scope and save permission before sending SQL. It reads at the revision returned by that check. A newer save can cause a conflict. Review the latest data before retrying. If you rotate credentials, refresh the list and regenerate the code for the new connection. **Use generic example** removes these checks.
+
 The example includes the selected branch, SQL and parameter values. Use sample data and check the file for secrets before sharing. PGArbor adds no credentials. Closing the dialog clears the parameters. Generating code never runs the query.
 
 Leave parameters blank for a SQL batch. An array, even `[]`, selects a single statement with up to 128 strings or SQL nulls. Send numbers as strings and cast them in SQL. The dialog accepts up to 8,192 SQL characters and reserves 32,000 bytes for the encoded query, branch and parameters.

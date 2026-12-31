@@ -247,6 +247,46 @@ try {
       true,
     );
   }
+  await click("Choose app connection");
+  await expect(sdk.getByText(/No matching connection/)).toBeVisible();
+  const grantEndpoint = "/api/free/sql/access";
+  const issue = async (branch) => {
+    const res = await api.post(grantEndpoint, {
+      headers,
+      data: { password, access: { branch, writable: false } },
+    });
+    expect(res.status()).toBe(200);
+    return res.json();
+  };
+  const allowed = await issue("main"),
+    excluded = await issue("review");
+  await click("Refresh connections");
+  const picker = sdk.getByLabel("Matching connections");
+  await expect(picker.locator("option")).toHaveCount(2);
+  await picker.selectOption(allowed.id);
+  const code = sdk.getByLabel("Server example");
+  for (const language of ["node", "python", "go", "rust"]) {
+    await sdk.getByLabel("Server SDK").selectOption(language);
+    expect((await code.innerText()).includes(allowed.token)).toBe(false);
+    await expect(code).toHaveText(
+      sdkSource(language, "main", testSql, bindings, {
+        id: allowed.id,
+        target: "project",
+        branch: "main",
+        writable: false,
+        vercel: false,
+      }),
+    );
+  }
+  for (const { id } of [allowed, excluded])
+    expect(
+      (await api.delete(grantEndpoint, { headers, data: { id } })).status(),
+    ).toBe(204);
+  await click("Refresh connections");
+  await expect(sdk.getByText(/No matching connection/)).toBeVisible();
+  await expect(code).toHaveCount(0);
+  await click("Use generic example");
+  await expect(code).toBeVisible();
   await page.keyboard.press("Escape");
   await click("Use in app");
   await expect(parameters).toHaveValue("");
