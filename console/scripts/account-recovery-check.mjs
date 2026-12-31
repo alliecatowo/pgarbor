@@ -93,3 +93,35 @@ assert.equal(db.prepare("SELECT count(*) n FROM account_recovery").get().n, 0);
 console.log(
   "Recovery issuance, expiry, rotation, throttle, simultaneous use, isolation, session invalidation, password change and deletion passed",
 );
+
+// Exercise the real provider and capacity trigger in an isolated database.
+db.exec('DELETE FROM "rateLimit"');
+const signup = () => browser()("sign-up/email", { username: "pine", password });
+const duplicate = await signup();
+assert.equal(duplicate.status, 422);
+assert.deepEqual(await duplicate.json(), { code: "username_unavailable" });
+await signup();
+await signup();
+const limited = await signup();
+assert.equal(limited.status, 429);
+assert(Number(limited.headers.get("retry-after")) > 0);
+assert.equal(await limited.text(), "");
+db.exec('DELETE FROM "rateLimit"');
+const present = db.prepare("SELECT count(*) AS n FROM user").get().n;
+for (let i = present; i < 100; i++) {
+  const id = "fixture" + i;
+  db.prepare(
+    "INSERT INTO user(id,name,email,emailVerified,createdAt,updatedAt) VALUES(?,?,?,0,0,0)",
+  ).run(id, id, id + "@example.invalid");
+}
+const full = await browser()("sign-up/email", credentials);
+assert.equal(full.status, 503);
+assert.deepEqual(await full.json(), { code: "pilot_full" });
+assert.equal(
+  (await browser()("sign-in/email", { username: "pine", password })).status,
+  200,
+);
+assert.equal(db.prepare("SELECT count(*) AS n FROM user").get().n, 100);
+console.log(
+  "Signup conflict, retry interval, capacity and existing sign-in passed",
+);
