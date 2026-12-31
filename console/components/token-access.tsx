@@ -351,6 +351,26 @@ export default function TokenAccess({
                       Verify connection
                     </summary>
                     <div className="grid gap-2 py-2">
+                      <label>
+                        Grant ID
+                        <Input
+                          readOnly
+                          value={k.id}
+                          onFocus={(e) => e.currentTarget.select()}
+                        />
+                      </label>
+                      <p>
+                        Compare this ID with the one returned by{" "}
+                        <a
+                          href="/docs/cloud-sdks/#check-the-grant-in-your-app"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="underline"
+                        >
+                          your SDK ↗
+                        </a>{" "}
+                        before sending SQL. The ID alone cannot connect.
+                      </p>
                       <p>
                         Set{" "}
                         <code>

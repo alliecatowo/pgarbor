@@ -74,10 +74,16 @@ try {
     const { spawnSync } = await import("node:child_process");
     const issued = await api.post("/api/free/sql/access", {
       headers,
-      data: { password, writable: true },
+      data: { password, access: { branch: "review", writable: true } },
     });
     expect(issued.status()).toBe(200);
-    const { token } = await issued.json();
+    const { token, id } = await issued.json();
+    const verifier = await api.post("/api/free/sql/access", {
+      headers,
+      data: { password, access: { branch: "main", writable: false } },
+    });
+    expect(verifier.status()).toBe(200);
+    const checkToken = (await verifier.json()).token;
     for (const [cmd, ...args] of [
       ["node", "generated.mjs"],
       [".venv/bin/python", "generated.py"],
@@ -86,7 +92,11 @@ try {
     ]) {
       const result = spawnSync(cmd, args, {
         cwd: process.argv[4],
-        env: { PATH: process.env.PATH, PGARBOR_SQL_TOKEN: token },
+        env: {
+          PATH: process.env.PATH,
+          PGARBOR_SQL_TOKEN: token,
+          PGARBOR_GRANT_ID: id,
+        },
         timeout: 90000,
         encoding: "utf8",
       });
@@ -104,11 +114,18 @@ try {
     ]) {
       const result = spawnSync(cmd, args, {
         cwd: process.argv[4],
-        env: { PATH: process.env.PATH, PGARBOR_SQL_TOKEN: token },
+        env: {
+          PATH: process.env.PATH,
+          PGARBOR_SQL_TOKEN: token,
+          PGARBOR_GRANT_ID: id,
+        },
         timeout: 90000,
       });
       expect(result.status, cmd + " query/save/conflict").toBe(0);
-      console.log(cmd, "bound NULL, save and stale revision passed");
+      console.log(
+        cmd,
+        "grant, pinned read, bound NULL, save and stale read/write rejection passed",
+      );
     }
     for (const [branch, id] of [
       ["main", "41"],
@@ -117,7 +134,7 @@ try {
       const res = await fetch(baseURL + "/api/free/sql", {
         method: "POST",
         headers: {
-          authorization: "Bearer " + token,
+          authorization: "Bearer " + (branch === "main" ? checkToken : token),
           "content-type": "application/json",
         },
         body: JSON.stringify({ branch, sql: "SELECT id FROM cloud_test" }),

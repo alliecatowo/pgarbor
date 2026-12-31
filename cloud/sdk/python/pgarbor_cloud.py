@@ -6,6 +6,16 @@ from collections.abc import Callable
 import json
 import os
 import re
+from typing import Literal, TypedDict
+
+
+class Connection(TypedDict):
+    id: str
+    target: Literal["project", "preview"]
+    branch: str | None
+    writable: bool
+    revision: int
+    expires: int
 
 
 class CloudError(Exception):
@@ -48,18 +58,30 @@ class Client:
         client._credential = credential
         return client
 
+    def connection(self) -> Connection:
+        """Inspect grant scope without executing SQL."""
+        return self._request(None)
+
+    @staticmethod
+    def _revision(value: int) -> int:
+        if type(value) is not int or not 1 <= value < 2**53:
+            raise ValueError("Expected a positive project revision")
+        return value
+
+    def query_at(self, sql: str, revision: int, *, branch="main", params=None) -> dict:
+        """Discard changes and reject a stale project revision."""
+        return self._execute(sql, branch, params, self._revision(revision), False)
+
     def query(self, sql: str, *, branch="main", params=None) -> dict:
         """Execute on a disposable copy of the branch."""
-        return self._execute(sql, branch, params, None)
+        return self._execute(sql, branch, params, None, False)
 
     def save(self, sql: str, revision: int, *, branch="main", params=None) -> dict:
         """Save if the whole project is still at revision."""
-        if type(revision) is not int or not 1 <= revision < 2**53:
-            raise ValueError("Expected a positive project revision")
-        return self._execute(sql, branch, params, revision)
+        return self._execute(sql, branch, params, self._revision(revision), True)
 
-    def _execute(self, sql, branch, params, revision):
-        body = {"sql": sql, "branch": branch, "save": revision is not None}
+    def _execute(self, sql, branch, params, revision, save):
+        body = {"sql": sql, "branch": branch, "save": save}
         if revision is not None:
             body["revision"] = revision
         if params is not None:
@@ -68,15 +90,18 @@ class Client:
             ):
                 raise TypeError("Expected text or null parameters")
             body["params"] = params
-        payload = json.dumps(body, ensure_ascii=False).encode()
+        return self._request(json.dumps(body, ensure_ascii=False).encode())
+
+    def _request(self, payload):
         token = self._credential()
         conn = HTTPSConnection("pgarbor.vercel.app", timeout=20)
         try:
-            conn.request(
-                "POST", "/api/free/sql", payload,
-                {"Authorization": "Bearer " + token,
-                 "Content-Type": "application/json"},
-            )
+            headers = {"Authorization": "Bearer " + token}
+            if payload is None:
+                conn.request("GET", "/api/free/sql/connection", None, headers)
+            else:
+                headers["Content-Type"] = "application/json"
+                conn.request("POST", "/api/free/sql", payload, headers)
             response = conn.getresponse()
             if response.status != 200:
                 raise CloudError(response.status)

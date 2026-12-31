@@ -45,3 +45,18 @@ class TestClient(TestCase):
         with self.assertRaisesRegex(ValueError, "identity unavailable"):
             db.query("SELECT 1")
         self.assertEqual(conn.request.call_count, 2)
+
+    @mock.patch("pgarbor_cloud.HTTPSConnection")
+    def test_connection(self, connect):
+        db = Client("pgas_" + "a" * 64)
+        conn = connect.return_value
+        conn.getresponse.return_value.status = 200
+        conn.getresponse.return_value.read.return_value = b'{"revision":8,"branch":null}'
+        grant = db.connection()
+        self.assertEqual(conn.request.call_args.args[:3], ("GET", "/api/free/sql/connection", None))
+        self.assertIsNone(grant["branch"])
+        with self.assertRaises(ValueError):
+            db.query_at("SELECT 1", None)
+        db.query_at("SELECT 1", grant["revision"])
+        self.assertEqual(json.loads(conn.request.call_args.args[2]),
+                         dict(sql="SELECT 1", revision=8, branch="main", save=False))

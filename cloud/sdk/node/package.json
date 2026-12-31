@@ -1,6 +1,6 @@
 {
   "name": "@pgarbor/cloud",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "description": "Server-side PGArbor Cloud SQL client for Node.js",
   "license": "SEE LICENSE IN LICENSE",
   "type": "module",

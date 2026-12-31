@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"regexp"
@@ -34,6 +35,25 @@ type Statement struct {
 	Rows    [][]*string `json:"rows"`
 	Tag     string      `json:"tag"`
 	Total   int         `json:"total"`
+}
+
+type Connection struct {
+	ID       string  `json:"id"`
+	Target   string  `json:"target"`
+	Branch   *string `json:"branch"` // nil allows all branches
+	Writable bool    `json:"writable"`
+	Revision uint64  `json:"revision"`
+	Expires  int64   `json:"expires"` // Unix seconds
+}
+
+// Connection reports grant scope without running SQL.
+func (c *Client) Connection(ctx context.Context) (Connection, error) {
+	var info Connection
+	err := c.request(ctx, http.MethodGet, "/connection", nil, &info)
+	if err != nil {
+		return Connection{}, err
+	}
+	return info, nil
 }
 
 type Reply struct {
@@ -94,23 +114,33 @@ func newClient(credential func(context.Context) (string, error)) *Client {
 func FromEnv() (*Client, error) { return New(os.Getenv("PGARBOR_SQL_TOKEN")) }
 
 // Query executes on an independent copy and discards changes.
-func (c *Client) Query(ctx context.Context, q Query) (Reply, error) { return c.execute(ctx, q, 0) }
+func (c *Client) Query(ctx context.Context, q Query) (Reply, error) {
+	return c.execute(ctx, q, 0, false)
+}
+
+// QueryAt discards changes and rejects stale revisions.
+func (c *Client) QueryAt(ctx context.Context, q Query, revision uint64) (Reply, error) {
+	if revision == 0 || revision >= 1<<53 {
+		return Reply{}, errors.New("expected a positive project revision")
+	}
+	return c.execute(ctx, q, revision, false)
+}
 
 // Save commits only when the project revision still matches.
 func (c *Client) Save(ctx context.Context, q Query, revision uint64) (Reply, error) {
 	if revision == 0 || revision >= 1<<53 {
 		return Reply{}, errors.New("expected a positive project revision")
 	}
-	return c.execute(ctx, q, revision)
+	return c.execute(ctx, q, revision, true)
 }
 
-func (c *Client) execute(ctx context.Context, q Query, revision uint64) (Reply, error) {
+func (c *Client) execute(ctx context.Context, q Query, revision uint64, save bool) (Reply, error) {
 	body := struct {
 		Query
 		Values   *[]*string `json:"params,omitempty"`
 		Save     bool       `json:"save"`
 		Revision uint64     `json:"revision,omitempty"`
-	}{Query: q, Save: revision != 0, Revision: revision}
+	}{Query: q, Save: save, Revision: revision}
 	if q.Params != nil {
 		body.Values = &q.Params
 	}
@@ -118,27 +148,34 @@ func (c *Client) execute(ctx context.Context, q Query, revision uint64) (Reply, 
 	if err != nil {
 		return Reply{}, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://pgarbor.vercel.app/api/free/sql", bytes.NewReader(payload))
+	var result Reply
+	err = c.request(ctx, http.MethodPost, "", bytes.NewReader(payload), &result)
 	if err != nil {
 		return Reply{}, err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	return result, nil
+}
+
+func (c *Client) request(ctx context.Context, method, path string, body io.Reader, result any) error {
+	req, err := http.NewRequestWithContext(ctx, method, "https://pgarbor.vercel.app/api/free/sql"+path, body)
+	if err != nil {
+		return err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	token, err := c.credential(ctx)
 	if err != nil {
-		return Reply{}, err
+		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	res, err := c.http.Do(req)
 	if err != nil {
-		return Reply{}, err
+		return err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		return Reply{}, &CloudError{res.StatusCode}
+		return &CloudError{res.StatusCode}
 	}
-	var result Reply
-	if err = json.NewDecoder(res.Body).Decode(&result); err != nil {
-		return Reply{}, err
-	}
-	return result, nil
+	return json.NewDecoder(res.Body).Decode(result)
 }

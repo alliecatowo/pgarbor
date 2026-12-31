@@ -69,3 +69,27 @@ for (const invalid of [
   );
 assert.throws(() => Client.vercel("https://example.invalid", () => token));
 assert.equal(requests, 2);
+
+globalThis.fetch = async (url, init) => {
+  assert.equal(init.headers.authorization, "Bearer " + token);
+  assert.equal(init.redirect, "error");
+  if (init.method === "GET") {
+    assert.equal(url, "https://pgarbor.vercel.app/api/free/sql/connection");
+    assert.equal(init.body, undefined);
+    return Response.json({ revision: 9, branch: null });
+  }
+  assert.deepEqual(JSON.parse(init.body), {
+    branch: "test",
+    sql: "SELECT 1",
+    save: false,
+    revision: 9,
+  });
+  return new Response(null, { status: 409 });
+};
+const grant = await db.connection();
+assert.equal(grant.branch, null);
+assert.throws(() => db.queryAt("SELECT 1", undefined));
+await assert.rejects(
+  db.queryAt("SELECT 1", grant.revision, { branch: "test" }),
+  (e) => e.status === 409,
+);
