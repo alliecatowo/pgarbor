@@ -1,11 +1,15 @@
 use super::*;
+use crate::builtin::SystemRel;
 use crate::data::CatalogData;
 use crate::env::CatalogEnv;
 use crate::model::common::StoredExpr;
-use crate::model::relation::{Column, Persistence, ReplicaIdentity, ViewDef};
+use crate::model::index::{Index, IndexMethod};
+use crate::model::relation::{Column, Persistence, RelKind, ReplicaIdentity, ViewDef};
+use crate::model::sequence::Sequence;
 use crate::model::{CatalogObject, IndexKey, Namespace};
 use crate::persist::CatalogVersion;
 use crate::session::NullSessionInfo;
+use crate::snapshot::CatalogSnapshot;
 use crate::testing;
 use pgarbor_types::{IoConfig, TypeId};
 
