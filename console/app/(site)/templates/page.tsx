@@ -37,8 +37,8 @@ export default function Templates() {
         </h1>
         <p className="lede">
           Open a working database in a fresh tab. Each example starts on{" "}
-          <code>preview</code> with the original rows on <code>main</code>.
-          Everything runs in your browser.
+          <code>preview</code> with the original rows on <code>main</code>. Try
+          it in the browser or create a private project with a free account.
         </p>
         <Gallery
           panels={Object.fromEntries(
@@ -65,6 +65,12 @@ export default function Templates() {
                     href={"/demo?template=" + item.id}
                   >
                     Open playground <ArrowUpRight size={17} />
+                  </a>
+                  <a
+                    className="starter-download"
+                    href={"/console?template=" + item.id}
+                  >
+                    Create free cloud project <ArrowUpRight size={16} />
                   </a>
                   <a
                     className="starter-download"

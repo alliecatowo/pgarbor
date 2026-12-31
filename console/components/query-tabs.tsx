@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import type { Starter } from "@/lib/starters";
 import { useEffect, useState, useRef } from "react";
 import { Copy, Download, Plus, X } from "lucide-react";
 import type { Result } from "./result-view";
@@ -22,13 +23,31 @@ const empty = {
 };
 const fresh = (id: number, draft: Draft) => ({ id, ...draft, ...empty });
 type Tab = ReturnType<typeof fresh>;
-function personal({ text }: Draft) {
-  return text.trim() !== "" && text !== starter;
-}
-export function useQueryTabs(branch: string) {
-  const [tabs, set] = useState(() => [fresh(1, { branch, text: starter })]);
+export function useQueryTabs(branch: string, template?: Starter) {
+  const [initial] = useState(() =>
+    template
+      ? [
+          fresh(1, { branch, text: template.query }),
+          fresh(2, { branch, text: template.change + "\n\n" + template.query }),
+          fresh(3, { branch: "main", text: template.query }),
+        ]
+      : [fresh(1, { branch, text: starter })],
+  );
+  const [tabs, set] = useState(initial);
+  const personal = ({ id, text }: Tab) =>
+    text.trim() !== "" && text !== starter && text !== initial[id - 1]?.text;
+  const showGuide =
+    !!template &&
+    initial.every((draft, i) => {
+      const tab = tabs[i];
+      return (
+        tab?.id === draft.id &&
+        tab.text === draft.text &&
+        tab.branch === draft.branch
+      );
+    });
   const [active, activate] = useState(1);
-  const next = useRef(2);
+  const next = useRef(tabs.length + 1);
   const current = tabs.find((tab) => tab.id === active) ?? tabs[0];
   const pending = tabs.some(personal);
   useEffect(() => {
@@ -91,6 +110,7 @@ export function useQueryTabs(branch: string) {
   }
   return {
     tabs,
+    showGuide,
     current,
     activate,
     add,

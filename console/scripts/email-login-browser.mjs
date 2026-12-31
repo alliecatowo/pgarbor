@@ -94,6 +94,7 @@ try {
     ["cloud-teams-check.mjs", "--sso"],
     ["cloud-metrics-check.mjs"],
     ["cloud-onboarding.mjs"],
+    ["cloud-starters.mjs"],
   ]) {
     const drill = spawn(
       process.execPath,
