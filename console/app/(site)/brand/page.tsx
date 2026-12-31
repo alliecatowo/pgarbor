@@ -42,7 +42,7 @@ export default function Page() {
         <section className="chapter-copy">
           <h2>Artwork</h2>
           <div className="press-assets">
-            <a href="/icon.svg" download="pgarbor.svg">
+            <a href="/icon.svg" download="icon.svg">
               <Image
                 src="/icon.svg"
                 alt="PGArbor tree mark"
@@ -52,7 +52,7 @@ export default function Page() {
               />
               Download logo · SVG ↓
             </a>
-            <a href="/arbor.png" download="pgarbor-artwork.png">
+            <a href="/arbor.png" download="arbor.png">
               <Image
                 src="/arbor.png"
                 alt="PGArbor homepage illustration"
