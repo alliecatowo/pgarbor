@@ -168,7 +168,7 @@ try {
     ).toBeVisible({ timeout: 20000 });
     if (width === 1370) {
       await click("Branches");
-      await click(/^Switch$/);
+      await click(/^Switch to review$/);
     }
     await expect(
       page.getByRole("button", {
