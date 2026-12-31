@@ -49,16 +49,28 @@ export class Client {
   }
 
   query(sql, options) {
-    return this.#execute(sql, options);
+    return this.#execute(sql, options, undefined, false);
+  }
+
+  connection() {
+    return this.#request();
+  }
+
+  queryAt(sql, revision, options) {
+    return this.#pinned(sql, options, revision, false);
   }
 
   save(sql, revision, options) {
-    if (!Number.isSafeInteger(revision) || revision < 1)
-      throw new TypeError("Expected a positive project revision");
-    return this.#execute(sql, options, revision);
+    return this.#pinned(sql, options, revision, true);
   }
 
-  async #execute(sql, { branch = "main", params } = {}, revision) {
+  #pinned(sql, options, revision, save) {
+    if (!Number.isSafeInteger(revision) || revision < 1)
+      throw new TypeError("Expected a positive project revision");
+    return this.#execute(sql, options, revision, save);
+  }
+
+  async #execute(sql, { branch = "main", params } = {}, revision, save) {
     if (
       params !== undefined &&
       (!Array.isArray(params) ||
@@ -69,15 +81,20 @@ export class Client {
       sql,
       branch,
       params,
-      save: revision !== undefined,
+      save,
       revision,
     });
+    return this.#request(body);
+  }
+
+  async #request(body) {
     const token = await this.#token();
-    const response = await fetch("https://pgarbor.vercel.app/api/free/sql", {
-      method: "POST",
+    const endpoint = "https://pgarbor.vercel.app/api/free/sql";
+    const response = await fetch(body ? endpoint : endpoint + "/connection", {
+      method: body ? "POST" : "GET",
       headers: {
         authorization: "Bearer " + token,
-        "content-type": "application/json",
+        ...(body ? { "content-type": "application/json" } : {}),
       },
       body,
       redirect: "error",

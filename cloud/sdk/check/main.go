@@ -6,6 +6,7 @@ import (
 	"errors"
 	cloud "github.com/alliecatowo/pgarbor/cloud/sdk/go"
 	"log"
+	"os"
 )
 
 func main() {
@@ -14,7 +15,11 @@ func main() {
 		log.Fatal(err)
 	}
 	ctx := context.Background()
-	first, err := db.Query(ctx, cloud.Query{Branch: "review", SQL: "SELECT id, $1::text FROM cloud_test", Params: []*string{nil}})
+	grant, err := db.Connection(ctx)
+	if err != nil || grant.Target != "project" || grant.Branch == nil || *grant.Branch != "review" || !grant.Writable || grant.ID != os.Getenv("PGARBOR_GRANT_ID") {
+		log.Fatal("incorrect connection", err)
+	}
+	first, err := db.QueryAt(ctx, cloud.Query{Branch: "review", SQL: "SELECT id, $1::text FROM cloud_test", Params: []*string{nil}}, grant.Revision)
 	if err != nil || first.Results[0].Rows[0][1] != nil {
 		log.Fatal("query failed", err)
 	}
@@ -23,8 +28,12 @@ func main() {
 	if err != nil || next.Revision != first.Revision+1 {
 		log.Fatal("write failed", err)
 	}
-	_, err = db.Save(ctx, write, first.Revision)
 	var conflict *cloud.CloudError
+	_, err = db.QueryAt(ctx, cloud.Query{SQL: "SELECT 1", Branch: "review"}, grant.Revision)
+	if !errors.As(err, &conflict) || conflict.Status != 409 {
+		log.Fatal("expected stale read conflict", err)
+	}
+	_, err = db.Save(ctx, write, first.Revision)
 	if !errors.As(err, &conflict) || conflict.Status != 409 {
 		log.Fatal("expected conflict", err)
 	}

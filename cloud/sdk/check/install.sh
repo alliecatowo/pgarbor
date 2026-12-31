@@ -14,7 +14,7 @@ uv pip install --no-index "$assets"/*.whl
 mkdir go
 tar xzf "$assets/pgarbor-cloud-go.tar.gz" -C go
 go mod init example.invalid/check
-go mod edit -require=github.com/alliecatowo/pgarbor/cloud/sdk/go@v0.1.0-alpha.2 -replace=github.com/alliecatowo/pgarbor/cloud/sdk/go=./go
+go mod edit -require=github.com/alliecatowo/pgarbor/cloud/sdk/go@v0.1.0-alpha.3 -replace=github.com/alliecatowo/pgarbor/cloud/sdk/go=./go
 go build -o app-go main.go
 tar xzf "$assets"/*.crate
 cat >Cargo.toml <<'TOML'
@@ -27,7 +27,7 @@ edition = "2024"
 name = "cloud-example"
 path = "main.rs"
 [dependencies]
-pgarbor-cloud = {path = "pgarbor-cloud-0.1.0-alpha.2"}
+pgarbor-cloud = {path = "pgarbor-cloud-0.1.0-alpha.3"}
 TOML
 cp pgarbor-cloud-*/Cargo.lock .
 cargo build --offline

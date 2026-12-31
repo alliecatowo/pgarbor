@@ -3,6 +3,14 @@ export interface Options {
   branch?: string;
   params?: readonly (string | null)[];
 }
+export interface Connection {
+  id: string;
+  target: "project" | "preview";
+  branch: string | null;
+  writable: boolean;
+  revision: number;
+  expires: number;
+}
 export interface Reply {
   revision: number;
   remaining: number;
@@ -23,6 +31,8 @@ export class Client {
     audience: string,
     provider: (options: { audience: string }) => Promise<string> | string,
   ): Client;
+  connection(): Promise<Connection>;
+  queryAt(sql: string, revision: number, options?: Options): Promise<Reply>;
   query(sql: string, options?: Options): Promise<Reply>;
   save(sql: string, revision: number, options?: Options): Promise<Reply>;
 }

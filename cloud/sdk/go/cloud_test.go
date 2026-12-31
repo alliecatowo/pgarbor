@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -79,5 +80,35 @@ func TestVercel(t *testing.T) {
 	}
 	if calls != 2 || issued != 4 {
 		t.Fatal("unexpected retry or stale credential")
+	}
+}
+
+func TestConnection(t *testing.T) {
+	db, err := New("pgas_" + strings.Repeat("a", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.http.Transport = transport(func(r *http.Request) (*http.Response, error) {
+		if r.Method == "GET" {
+			if r.URL.Path != "/api/free/sql/connection" || r.Body != nil {
+				t.Fatal("unexpected connection request")
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"branch":null,"revision":7}`))}, nil
+		}
+		var input map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input["save"] != false || input["revision"] != float64(7) {
+			t.Fatal("invalid pinned read", err)
+		}
+		return &http.Response{StatusCode: 409, Body: http.NoBody}, nil
+	})
+	ctx := context.Background()
+	grant, err := db.Connection(ctx)
+	if err != nil || grant.Branch != nil {
+		t.Fatal("unexpected grant", err)
+	}
+	_, err = db.QueryAt(ctx, Query{SQL: "SELECT 1"}, grant.Revision)
+	var conflict *CloudError
+	if !errors.As(err, &conflict) || conflict.Status != 409 {
+		t.Fatal("expected conflict")
 	}
 }

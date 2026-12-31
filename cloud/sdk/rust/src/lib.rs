@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
-//! Blocking PGArbor Cloud SQL client. Tokens cover all branches.
+//! Blocking PGArbor Cloud SQL client. Grants can be restricted to one branch.
 //! Run on a trusted server and check the latest save after a network failure.
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{blocking, redirect, retry};
@@ -25,6 +25,17 @@ pub struct Statement {
     pub rows: Vec<Vec<Option<String>>>,
     pub total: usize,
     pub tag: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Connection {
+    pub id: String,
+    pub target: String,
+    pub branch: Option<String>,
+    pub writable: bool,
+    pub revision: u64,
+    /// Grant expiration in Unix seconds.
+    pub expires: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,19 +135,32 @@ impl Client {
         Self::new(std::env::var("PGARBOR_SQL_TOKEN").map_err(|_| Error::Token)?)
     }
 
+    /// Inspect the current grant without running SQL.
+    pub fn connection(&self) -> Result<Connection, Error> {
+        self.send(self.http.get(format!("{ENDPOINT}/connection")))
+    }
+
+    /// Execute on a disposable copy only if the revision still matches.
+    pub fn query_at(&self, query: Query<'_>, revision: u64) -> Result<Reply, Error> {
+        self.execute(query, Some(revision), false)
+    }
+
     /// Execute on a disposable copy.
     pub fn query(&self, query: Query<'_>) -> Result<Reply, Error> {
-        self.execute(ENDPOINT, query, None)
+        self.execute(query, None, false)
     }
 
     /// Persist changes only when the project's current revision matches.
     pub fn save(&self, query: Query<'_>, revision: u64) -> Result<Reply, Error> {
-        self.execute(ENDPOINT, query, Some(revision))
+        self.execute(query, Some(revision), true)
     }
 
-    fn execute(&self, url: &str, query: Query<'_>, revision: Option<u64>) -> Result<Reply, Error> {
-        let response = self.http.post(url).bearer_auth((self.credential)()?)
-            .json(&Request { query, save: revision.is_some(), revision }).send()?;
+    fn execute(&self, query: Query<'_>, revision: Option<u64>, save: bool) -> Result<Reply, Error> {
+        self.send(self.http.post(ENDPOINT).json(&Request { query, save, revision }))
+    }
+
+    fn send<T: serde::de::DeserializeOwned>(&self, request: blocking::RequestBuilder) -> Result<T, Error> {
+        let response = request.bearer_auth((self.credential)()?).send()?;
         if response.status().as_u16() != 200 {
             return Err(Error::Http(response.status().as_u16()));
         }
@@ -164,6 +188,17 @@ mod tests {
             let query = Query { branch: "main", sql: "SELECT 1", params: None };
             assert!(matches!(client.save(query, 1), Err(Error::Token)));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn grant_and_pinned_read() -> Result<(), Box<dyn std::error::Error>> {
+        let grant: Connection = serde_json::from_str(r#"{"id":"fixture","target":"preview","branch":null,"revision":7,"expires":100,"writable":false}"#)?;
+        assert!(grant.branch.is_none());
+        let query = Query { branch: "main", sql: "SELECT 1", params: None };
+        let body = serde_json::to_value(Request { query, save: false, revision: Some(grant.revision) })?;
+        assert_eq!(body["revision"], 7);
+        assert_eq!(body["save"], false);
         Ok(())
     }
 

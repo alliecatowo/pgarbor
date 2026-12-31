@@ -27,6 +27,33 @@ The second command checks the grant again, then spends one SQL request on `SELEC
 - **409** — review the current revision before running the check again.
 - **429** — wait before retrying and review your usage.
 
+### Check the grant in your app
+
+With SDK alpha.3 or later, inspect the credential at startup. Compare the full grant ID against the one in your downloaded check file. Keep that expected ID in deployment configuration separate from the credential. Two different projects can both have a branch called `main` at revision 1.
+
+| Client | Inspect access | Read only if the revision matches |
+| --- | --- | --- |
+| Node.js | `await db.connection()` | `await db.queryAt(sql, grant.revision, options)` |
+| Python | `db.connection()` | `db.query_at(sql, grant["revision"], branch="main")` |
+| Go | `db.Connection(ctx)` | `db.QueryAt(ctx, query, grant.Revision)` |
+| Rust | `db.connection()?` | `db.query_at(query, grant.revision)?` |
+
+For example, give a reporting service a discard-only grant for the project’s `main` branch. Reject broader access and credentials intended for a preview before running SQL.
+
+```js
+import { Client } from "@pgarbor/cloud"
+
+const db = new Client()
+const grant = await db.connection()
+if (!process.env.PGARBOR_GRANT_ID || grant.id !== process.env.PGARBOR_GRANT_ID ||
+    grant.target !== "project" || grant.branch !== "main" || grant.writable !== false) {
+  throw new Error("Unexpected reporting grant")
+}
+const reply = await db.queryAt("SELECT 1", grant.revision, { branch: "main" })
+```
+
+A pinned read discards changes and rejects a stale revision with HTTP 409. It checks the entire project or preview, so a save on another branch can also cause a conflict. Review the new revision before proceeding. To read the latest state regardless of intervening saves, use the ordinary query method.
+
 ## Generate code from Cloud SQL
 
 Open a project or database preview you own in [Cloud SQL](/console). Select the branch your app will use and paste this query into a tab.
@@ -58,10 +85,10 @@ export PGARBOR_SQL_TOKEN
 
 ## Install from GitHub
 
-Download the [Cloud SDK prerelease](https://github.com/alliecatowo/pgarbor/releases/tag/cloud-v0.1.0-alpha.2) into your app directory and verify the assets before using them. The Node tarball, Python wheel, Go source and Rust crate are distributed on GitHub. Review the [PolyForm Small Business terms](https://github.com/alliecatowo/pgarbor/blob/main/LICENSING.md).
+Download the [Cloud SDK prerelease](https://github.com/alliecatowo/pgarbor/releases/tag/cloud-v0.1.0-alpha.3) into your app directory and verify the assets before using them. The Node tarball, Python wheel, Go source and Rust crate are distributed on GitHub. Review the [PolyForm Small Business terms](https://github.com/alliecatowo/pgarbor/blob/main/LICENSING.md).
 
 ```bash
-gh release download cloud-v0.1.0-alpha.2 -R alliecatowo/pgarbor -D cloud-packages
+gh release download cloud-v0.1.0-alpha.3 -R alliecatowo/pgarbor -D cloud-packages
 (cd cloud-packages && shasum -a 256 -c SHA256SUMS)
 ```
 
@@ -72,7 +99,7 @@ Each example asks the server to add one to 41 and returns the result as text. Re
 Install with Node 20 or newer. The ESM package includes TypeScript declarations.
 
 ```bash
-npm install ./cloud-packages/pgarbor-cloud-0.1.0-alpha.2.tgz
+npm install ./cloud-packages/pgarbor-cloud-0.1.0-alpha.3.tgz
 ```
 
 ```js
@@ -90,7 +117,7 @@ console.log(reply.results[0].rows[0][0], reply.revision)
 Install in a Python 3.10+ virtual environment.
 
 ```bash
-python -m pip install ./cloud-packages/pgarbor_cloud-0.1.0a2-py3-none-any.whl
+python -m pip install ./cloud-packages/pgarbor_cloud-0.1.0a3-py3-none-any.whl
 ```
 
 ```python
@@ -106,7 +133,7 @@ print(reply["results"][0]["rows"][0][0], reply["revision"])
 In a Go 1.22+ module, use the tagged module.
 
 ```bash
-go get github.com/alliecatowo/pgarbor/cloud/sdk/go@v0.1.0-alpha.2
+go get github.com/alliecatowo/pgarbor/cloud/sdk/go@v0.1.0-alpha.3
 ```
 
 ```go
@@ -136,8 +163,8 @@ func main() {
 Extract the crate and add it as a local dependency. The client uses blocking HTTP. Run it outside async runtimes.
 
 ```bash
-tar xzf cloud-packages/pgarbor-cloud-0.1.0-alpha.2.crate -C cloud-packages
-cargo add --path cloud-packages/pgarbor-cloud-0.1.0-alpha.2
+tar xzf cloud-packages/pgarbor-cloud-0.1.0-alpha.3.crate -C cloud-packages
+cargo add --path cloud-packages/pgarbor-cloud-0.1.0-alpha.3
 ```
 
 ```rust
