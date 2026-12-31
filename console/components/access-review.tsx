@@ -3,6 +3,8 @@
 import { useEffect, useState } from "react";
 import { Download, RefreshCw, ShieldCheck } from "lucide-react";
 import { Button } from "./ui/button";
+import { AccessComparison } from "./access-comparison";
+import { accountTag, type Report } from "@/lib/access-diff";
 import { Input } from "./ui/input";
 import {
   Dialog,
@@ -21,24 +23,6 @@ const groups = [
   "Within 24h",
 ] as const;
 type Filter = (typeof groups)[number];
-type Report = {
-  project: string;
-  organization: string | null;
-  requireTeamSso: boolean;
-  captured: number;
-  revision: number;
-  pausedSince: number | null;
-  protectedBranches: string[];
-  grants: {
-    group: string;
-    principal: string;
-    access: string;
-    scope: string;
-    expires: number | null;
-    save: boolean;
-    paused: boolean;
-  }[];
-};
 const date = (time: number) => new Date(time * 1000).toLocaleString();
 
 function download(report: Report) {
@@ -99,6 +83,7 @@ function Inventory({ report }: { report: Report }) {
           project branch protection. Preview copies have separate access.
         </small>
       </section>
+      <AccessComparison report={report} />
       <div
         className="flex flex-wrap gap-1"
         role="group"
@@ -156,8 +141,9 @@ function Inventory({ report }: { report: Report }) {
           Export full review
         </Button>
         <p>
-          JSON includes every entry, even filtered ones. Keep names, repository
-          details and branch scopes private. Times are Unix seconds.
+          JSON includes an account fingerprint and every entry, even filtered
+          ones. Keep names, repository details and branch scopes private. Times
+          are Unix seconds.
         </p>
         <p>
           Manage people in Organizations &amp; teams. Pause or revoke external
@@ -199,7 +185,10 @@ export function AccessReview({
           signal: abort.signal,
         });
         if (!response.ok) throw Error();
-        const data = await response.json();
+        const data = {
+          ...(await response.json()),
+          accountTag: await accountTag(owner),
+        };
         if (!abort.signal.aborted) set(data);
       } catch {
         if (!abort.signal.aborted) fail(true);

@@ -99,6 +99,17 @@ In [Projects](/console), open **Access review** as the project owner. Check the 
 
 The export omits credentials, SQL, database files and review feedback. It describes configured grants at one point in time. Check [security history](#review-security-history) for changes and **Account security** for sessions. Copies already downloaded remain outside the project.
 
+#### Compare access reviews
+
+Before a handoff, export a full review and keep it with your private change record. After making changes, open **Access review** again. Choose **Refresh review** if the panel is already open.
+
+1. Expand **Compare with an earlier review** and choose the previous JSON file (up to 512 KiB). Your browser reads the file locally. Search and filter settings do not affect the comparison.
+2. Check the capture time and revision. The project name must match. The earlier revision and timestamp must be at or before the current ones. New exports include a stable account fingerprint so the console can flag a different owner. For legacy files, confirm the owner yourself before comparing.
+3. Read **New entries** and **No longer listed** together. A change in permission, scope, expiry or pause state puts the old row on one side and the new row on the other. An expired grant can disappear without anyone revoking it. Check for changes to the organization, team SSO, integration pause and protected branches as well.
+4. For offboarding, search the current inventory for the departing username and check every team. Review independent app and workflow access. Check [security history](#review-security-history) for the actions taken. **Clear comparison** or **Refresh review** discards the imported report from the panel.
+
+Only compare files you trust. Exports are unsigned and can be edited. Reused project names, identical labels and shortened connection IDs can hide replacements. Two matching reports cannot reveal temporary access granted and removed between captures.
+
 ### Require SSO for teams
 
 Use this setting when every teammate must sign in through your organization’s identity provider. It covers all current and future teams in one organization. The owner keeps a separate personal login for administration and recovery. App tokens, workflow identities and downloaded copies have separate access controls.

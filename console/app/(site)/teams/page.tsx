@@ -134,6 +134,16 @@ export default function Teams() {
               the organization. Review independent credentials and rotate any
               they held.
             </p>
+            <p>
+              Export the access list before offboarding. Afterward, compare the
+              two reviews in your browser to see which grants disappeared and
+              which changed. The earlier file stays on your device.
+            </p>
+            <p>
+              <Link href="/docs/platform/#compare-access-reviews">
+                Compare access reviews →
+              </Link>
+            </p>
             <Link href="/docs/platform/#remove-someone-from-an-organization">
               Follow the offboarding checklist →
             </Link>
