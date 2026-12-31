@@ -53,7 +53,7 @@ use sqlparser::ast::{ConstraintUsingIndex,
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::stored;
 use crate::diag::{self, ExprClause};
-use crate::temporal_keys::WITHOUT_OVERLAPS;
+use crate::table_layout::SyntaxMarker;
 use pgarbor_types::registry::base_type;
 use pgarbor_types::TypeEnv;
 
@@ -354,7 +354,7 @@ fn key_columns(b: &mut Binder, cols: &[IndexColumn]) -> Result<(Vec<String>, boo
     let mut period = false;
     for ic in cols {
         let class = ic.operator_class.as_ref().and_then(|c| c.0.first()).and_then(|part| part.as_ident());
-        period = class.is_some_and(|c| c.value == WITHOUT_OVERLAPS);
+        period = class.is_some_and(|c| b.syntax_marker(c.span) == Some(&SyntaxMarker::WithoutOverlaps));
         out.push(key_column(b, ic, period)?);
     }
     Ok((out, period))

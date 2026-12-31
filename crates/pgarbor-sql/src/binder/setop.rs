@@ -156,7 +156,7 @@ fn bind_child(b: &mut Binder, set: &SetExpr) -> Result<BoundQuery> {
             bind_set_operation(b, op, set_quantifier, left, right, &child_ctx())
         }
         SetExpr::Query(q) => {
-            select::refuse_locks_in_set_operation(&q.locks)?;
+            select::refuse_locks_in_set_operation(b.table_layout.as_ref(), &q.locks)?;
             select::bind_query_in_parens(b, q, &child_ctx())
         }
         other => select::bind_query(b, &synth_query(other), &child_ctx()),

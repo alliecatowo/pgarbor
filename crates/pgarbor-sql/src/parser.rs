@@ -401,6 +401,8 @@ mod rewrite_lex;
 mod rewrite_unicode_ops;
 #[path = "parser_rewrite_grant_routine.rs"]
 mod rewrite_grant_routine;
+#[path = "parser_rewrite_grant_storage.rs"]
+mod rewrite_grant_storage;
 #[path = "parser_rewrite_domain_ctas.rs"]
 mod rewrite_domain_ctas;
 #[path = "parser_rewrite_from_view.rs"]
@@ -421,6 +423,8 @@ mod rewrite_markers;
 mod rewrite_constraints_expr;
 #[path = "parser_rewrite_expr.rs"]
 mod rewrite_expr;
+#[path = "parser_rewrite_expr_cast.rs"]
+mod rewrite_expr_cast;
 
 use self::rewrite_stage::*;
 use self::rewrite_storage::*;
@@ -428,6 +432,7 @@ use self::rewrite_ddl_fn::*;
 use self::rewrite_lex::*;
 use self::rewrite_unicode_ops::*;
 use self::rewrite_grant_routine::*;
+use self::rewrite_grant_storage::*;
 use self::rewrite_domain_ctas::*;
 use self::rewrite_from_view::*;
 use self::rewrite_tablesample_conflict::*;
@@ -438,6 +443,7 @@ use self::rewrite_alter::*;
 use self::rewrite_markers::*;
 use self::rewrite_constraints_expr::*;
 use self::rewrite_expr::*;
+use self::rewrite_expr_cast::*;
 
 pub use self::rewrite_storage::IndexOpclassOpts;
 pub use self::rewrite_lex::is_create_procedure_text;

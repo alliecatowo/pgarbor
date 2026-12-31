@@ -199,7 +199,7 @@ impl<'e> Printer<'e> {
     ) -> Result<()> {
         let saved_level = self.level;
         let rt: &[RangeEntry] = match &q.body {
-            QueryBody::Select(s) => &s.range_table[..],
+            QueryBody::Select(s) => s.range_table.as_slice(),
             _ => &[],
         };
         let transparent = matches!(q.body, QueryBody::SetOp(_));

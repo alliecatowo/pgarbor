@@ -126,7 +126,7 @@ pub(super) fn stage_tokens(
             crate::expr_syntax::check(&toks, src)?;
         }
         // Locking clauses also occur inside CREATE VIEW / CREATE TABLE AS queries.
-        let toks = crate::locking::rewrite(toks, src)?;
+        let toks = crate::locking::rewrite(toks, src, &mut syntax_markers)?;
         let toks = crate::parser_hier::mark_only_relations(toks, &mut syntax_markers);
         let toks = crate::parser_hier::partition_column_types(toks);
         let toks = crate::parser_returning::mark_returning_options(toks, src, &mut syntax_markers)?;
@@ -138,7 +138,7 @@ pub(super) fn stage_tokens(
         let toks = function_cost_attrs(toks, &mut syntax_markers);
         let toks = strip_frame_exclusion(prepare_frame_offsets(mark_group_quantifier(rewrite_fetch_expression(toks, &mut syntax_markers), &mut syntax_markers)));
         let toks = create_table_oids(toks, src)?;
-        let toks = crate::temporal_keys::mark(toks, src)?;
+        let toks = crate::temporal_keys::mark(toks, src, &mut syntax_markers)?;
         let toks = flatten_nested_grouping_sets(grouping_elements_in_parens(toks));
         let toks = unwrap_left_joins(toks);
         let (toks, opclass_opts) = gist_siglen_params(toks, src)?;

@@ -32,7 +32,7 @@ type Changed = BTreeMap<RelId, Change>;
 /// The key ranges `[low, high)` of a relation: its rows or entries, and where moved rows are.
 pub(crate) fn relation_ranges(relid: RelId) -> [(Vec<u8>, Vec<u8>); 2] {
     [relid.to_be_bytes().to_vec(), positions_key(relid)].map(|first| {
-        let mut end = if first.len() == 4 { [&first[..], &[0xff; 9]].concat() } else { position_key(relid, u64::MAX) };
+        let mut end = if first.len() == 4 { [first.as_slice(), &[0xff; 9]].concat() } else { position_key(relid, u64::MAX) };
         end.push(0);
         (first, end)
     })

@@ -271,3 +271,65 @@ fn migrated_markers_do_not_collide_with_user_sql_or_leak() {
     assert!(e0.syntax_markers.iter().any(|e| e.marker == SyntaxMarker::Symmetric));
     assert!(stmts[2].schema_elements[1].table_layout.as_ref().is_none_or(|l| l.syntax_markers.is_empty()));
 }
+
+#[test]
+fn wave97_markers_match_ast_spans_and_do_not_collide() {
+    use sqlparser::ast::{ColumnOption, Expr, ObjectNamePart, Statement, TableConstraint};
+
+    let stmts = crate::parser::parse(
+        "ALTER TABLE t ADD COLUMN c int OPTIONS (k 'v'); \
+         CREATE TABLE tk (id int4range, valid daterange, PRIMARY KEY (id, valid WITHOUT OVERLAPS)); \
+         ALTER TABLE tc ADD FOREIGN KEY (id, PERIOD valid) REFERENCES tk (id, PERIOD \"valid\"); \
+         SELECT 1 FOR NO KEY UPDATE OF s.t, u; \
+         SELECT \"pgarbor_lock\".\"pgarbor_lock_qualified\" FROM t FOR UPDATE OF \"pgarbor_lock\"; \
+         ALTER TABLE t ADD COLUMN d int CHECK (\"pgarbor_column_options\"('k', 'v'));",
+    )
+    .expect("parses");
+    assert_eq!(stmts.len(), 6);
+
+    // 1. AddedColumnOptions: AST function ident span matches SyntaxMarker::AddedColumnOptions.
+    let l0 = stmts[0].table_layout.as_ref().expect("stmt 0 layout");
+    let crate::parser::Parsed::Ast(s0) = &stmts[0].parsed else { panic!("expected AST") };
+    let Statement::AlterTable(at0) = s0.as_ref() else { panic!("expected AlterTable") };
+    let sqlparser::ast::AlterTableOperation::AddColumn { column_def, .. } = &at0.operations[0] else {
+        panic!("expected AddColumn")
+    };
+    let ColumnOption::Check(chk) = &column_def.options[0].option else { panic!("expected Check") };
+    let Expr::Function(call) = chk.expr.as_ref() else { panic!("expected Function") };
+    let [ObjectNamePart::Identifier(id)] = call.name.0.as_slice() else { panic!("expected ident") };
+    assert_eq!(l0.syntax_marker(id.span), Some(&SyntaxMarker::AddedColumnOptions));
+
+    // 2. WithoutOverlaps: AST operator_class ident span matches SyntaxMarker::WithoutOverlaps.
+    let l1 = stmts[1].table_layout.as_ref().expect("stmt 1 layout");
+    let crate::parser::Parsed::Ast(s1) = &stmts[1].parsed else { panic!("expected AST") };
+    let Statement::CreateTable(ct) = s1.as_ref() else { panic!("expected CreateTable") };
+    let TableConstraint::PrimaryKey(pk) = &ct.constraints[0] else { panic!("expected PK") };
+    let oc = pk.columns[1].operator_class.as_ref().expect("opclass").0[0].as_ident().expect("ident");
+    assert_eq!(l1.syntax_marker(oc.span), Some(&SyntaxMarker::WithoutOverlaps));
+
+    // 3. PeriodColumn: both referencing and referenced last FK column spans match.
+    let l2 = stmts[2].table_layout.as_ref().expect("stmt 2 layout");
+    let crate::parser::Parsed::Ast(s2) = &stmts[2].parsed else { panic!("expected AST") };
+    let Statement::AlterTable(at2) = s2.as_ref() else { panic!("expected AlterTable") };
+    let sqlparser::ast::AlterTableOperation::AddConstraint { constraint: TableConstraint::ForeignKey(fk), .. } =
+        &at2.operations[0]
+    else {
+        panic!("expected FK")
+    };
+    assert_eq!(l2.syntax_marker(fk.columns[1].span), Some(&SyntaxMarker::PeriodColumn));
+    assert_eq!(l2.syntax_marker(fk.referred_columns[1].span), Some(&SyntaxMarker::PeriodColumn));
+
+    // 4. LockStrength + LockQualified: decode() recovers NoKeyUpdate and flags qualified target.
+    let l3 = stmts[3].table_layout.as_ref();
+    let crate::parser::Parsed::Ast(s3) = &stmts[3].parsed else { panic!("expected AST") };
+    let Statement::Query(q3) = s3.as_ref() else { panic!("expected Query") };
+    let (strength, names) = crate::locking::decode(l3, &q3.locks[0]).expect("decode");
+    assert_eq!(strength, crate::ir::LockStrength::NoKeyUpdate);
+    assert_eq!(names.len(), 2);
+    assert!(crate::locking::is_qualified(l3, names[0]));
+    assert!(!crate::locking::is_qualified(l3, names[1]));
+
+    // 5. User SQL spelling placeholder identifiers verbatim produces zero markers.
+    assert!(stmts[4].table_layout.as_ref().is_none_or(|l| l.syntax_markers.is_empty()));
+    assert!(stmts[5].table_layout.as_ref().is_none_or(|l| l.syntax_markers.is_empty()));
+}

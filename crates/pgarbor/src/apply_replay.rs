@@ -237,7 +237,7 @@ pub(super) fn replay(
         }).collect();
         let mut attempts = vec![(changed, true)];
         if any_paired {
-            attempts.extend([(&paired[..], false), (&paired[..], true)]);
+            attempts.extend([(paired.as_slice(), false), (paired.as_slice(), true)]);
         }
         for (changes, deletes_last) in attempts {
             target.simple_query("ROLLBACK TO SAVEPOINT pgarbor_replay")?;

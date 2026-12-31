@@ -330,14 +330,14 @@ impl GroupCommit {
         }
         // Keep followers inside `guard` across `execute_batch` so a panic/unwind wakes every
         // waiting follower slot via `LeaderGuard::drop`.
-        let mut results = execute_batch(&engine, &self.counters, batch);
+        let results = execute_batch(&engine, &self.counters, batch);
         let mut prev_followers = std::mem::take(&mut guard.followers);
 
         // On the deferred / non-syncing fast path, drain up to MAX_DEFERRED_LEADER_DRAINS
         // consecutive deferred batches directly without waking a new leader via condvar,
         // waking the completed batch's followers while executing the next batch.
         let mut drains = 0usize;
-        let mut results_iter = results.drain(..);
+        let mut results_iter = results.into_iter();
         let leader_res = results_iter
             .next()
             .ok_or_else(|| PgError::internal("group commit batch missing leader result"))?;
@@ -364,7 +364,7 @@ impl GroupCommit {
                     None
                 }
             };
-            for (slot, res) in prev_followers.drain(..).zip(prev_results.drain(..)) {
+            for (slot, res) in std::mem::take(&mut prev_followers).into_iter().zip(std::mem::take(&mut prev_results)) {
                 slot.finish(res);
             }
             let Some((nb, nf)) = next_batch else {

@@ -237,7 +237,7 @@ fn bind_query_levels(b: &mut Binder, q: &Query, qctx: &QueryCtx, cte_base: usize
     reject_query_clauses(q)?;
     reject_ties_with_skip_locked(b, q)?;
     if matches!(&*q.body, SetExpr::SetOperation { .. }) {
-        refuse_locks_in_set_operation(&q.locks)?;
+        refuse_locks_in_set_operation(b.table_layout.as_ref(), &q.locks)?;
     }
     // The parser's placeholder WITH list on a parenthesized query is not a WITH clause.
     let with = q.with.as_ref().filter(|w| {

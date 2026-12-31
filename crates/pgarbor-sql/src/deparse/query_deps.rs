@@ -243,7 +243,7 @@ pub(super) fn collect_query<'q>(
 ) -> Result<()> {
     let pushed = match &q.body {
         QueryBody::Select(s) => {
-            stack.push(&s.range_table[..]);
+            stack.push(s.range_table.as_slice());
             true
         }
         // A VALUES query is a level of its own (PG's `*VALUES*` query), with no range table to read.

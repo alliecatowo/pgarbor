@@ -33,7 +33,7 @@ use pgarbor_catalog::model::{FuncKind, Persistence};
 use pgarbor_catalog::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_catalog::search_path::{SearchPath, SearchPathItem};
-use pgarbor_sql::ir::{BoundCreateFunction, BoundCreateView, TriggerCommand};
+use pgarbor_sql::ir::{BoundCreateFunction, BoundCreateView};
 use pgarbor_sql::RawStatement;
 
 use crate::ddl_driver::{lock_new_name, parallel_create_composite, parallel_create_enum, parallel_create_index, with_parallel_create_type, with_parallel_ddl};
@@ -50,9 +50,12 @@ use crate::spi;
 
 #[path = "ddl_objects_grants.rs"]
 mod ddl_objects_grants;
+#[path = "ddl_objects_trigger.rs"]
+mod ddl_objects_trigger;
 
 pub(crate) use ddl_objects_grants::routine_config;
 pub use ddl_objects_grants::{exec_alter_default_privileges, exec_comment, exec_create_database, exec_create_role, exec_grant, exec_grant_role, exec_parameter_grant, exec_refresh_matview, exec_revoke_role, pristine_database, TEMPLATE1_DATABASE};
+pub(crate) use ddl_objects_trigger::{exec_trigger, validate_trigger_function};
 
 /// Run one catalog statement, execute its data follow-ups, and report the command tag.
 pub(crate) fn ddl_command<T>(cx: &mut ExecContext, tag: &str, f: impl FnOnce(&mut CatalogTxn) -> Result<T>) -> Result<ExecResult> {
@@ -534,166 +537,5 @@ fn function_references(function: &pgarbor_catalog::model::Function) -> Vec<Refer
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-
-    use pgarbor_catalog::CatalogEnv;
-    use pgarbor_sql::ir::BoundCreateDatabase;
-    use pgarbor_types::context::IoConfig;
-
-    use crate::context::{NoGuc, NoServices, SessionEnv};
-    use crate::memtxn::MemTxn;
-
-    /// A transaction whose kv holds a bootstrapped catalog, plus the matching env.
-    fn setup() -> (MemTxn, CatalogEnv) {
-        let (kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap catalog");
-        let mut txn = MemTxn::new();
-        txn.kv = kv;
-        (txn, env)
-    }
-
-    #[test]
-    fn view_and_function_tags() {
-        assert_eq!(view_tag(false), "CREATE VIEW");
-        assert_eq!(view_tag(true), "CREATE MATERIALIZED VIEW");
-        assert_eq!(function_tag(&FuncKind::Procedure), "CREATE PROCEDURE");
-        assert_eq!(function_tag(&FuncKind::Function), "CREATE FUNCTION");
-        assert_eq!(function_tag(&FuncKind::Window), "CREATE FUNCTION");
-    }
-
-    #[test]
-    fn create_database_is_feature_not_supported() {
-        let (mut txn, env) = setup();
-        let guc = NoGuc;
-        let services = NoServices;
-        let rng = Cell::new(1u128);
-        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
-        let mut cx = ExecContext::new(&mut txn, se);
-        let d = BoundCreateDatabase {
-            name: "other".to_string(),
-            owner: None,
-            template: None,
-            encoding: None,
-            lc_collate: None,
-            lc_ctype: None,
-            locale: None,
-            is_builtin_locale: false,
-            is_icu_locale: false,
-            icu_rules: None,
-            locale_provider: None,
-            collation_version: None,
-            connection_limit: -1,
-            is_template: false,
-            allow_connections: true,
-            tablespace: None,
-            strategy: None,
-            oid: None,
-        };
-        match exec_create_database(&mut cx, &d) {
-            Ok(_) => panic!("an in-memory transaction has no database trees"),
-            Err(e) => assert!(e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED),
-        }
-    }
-
-    #[test]
-    fn create_schema_returns_tag() {
-        let (mut txn, env) = setup();
-        let guc = NoGuc;
-        let services = NoServices;
-        let rng = Cell::new(1u128);
-        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
-        let mut cx = ExecContext::new(&mut txn, se);
-        match exec_create_schema(&mut cx, "s1", 10, false, &[]) {
-            Ok(r) => assert_eq!(r.tag(), "CREATE SCHEMA"),
-            Err(e) => panic!("unexpected error: {}", e.message),
-        }
-    }
-
-    #[test]
-    fn create_enum_returns_tag() {
-        let (mut txn, env) = setup();
-        let guc = NoGuc;
-        let services = NoServices;
-        let rng = Cell::new(1u128);
-        let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
-        let mut cx = ExecContext::new(&mut txn, se);
-        // Oid 2200 is the `public` schema of a bootstrapped catalog; 10 is the bootstrap superuser.
-        let spec = CreateEnumSpec {
-            namespace: 2200,
-            name: "mood".to_string(),
-            owner: 10,
-            labels: vec!["sad".to_string(), "ok".to_string()],
-        };
-        match exec_create_enum(&mut cx, &spec) {
-            Ok(r) => assert_eq!(r.tag(), "CREATE TYPE"),
-            Err(e) => panic!("unexpected error: {}", e.message),
-        }
-    }
-}
-
-pub(crate) fn validate_trigger_function(f: &pgarbor_catalog::model::Function) -> Result<()> {
-    if f.kind != FuncKind::Function || f.ret != pgarbor_types::oids::TRIGGER
-        || !(f.language == crate::plfunc::LANG_PLPGSQL || f.probin.is_some() || crate::contrib_triggers::is_contrib(f)) || f.retset || !f.args.is_empty()
-    {
-        return Err(PgError::unimplemented("EXE-35", "trigger function variant"));
-    }
-    Ok(())
-}
-
-fn lock_trigger_table(cx: &mut ExecContext, relation: Oid, mode: pgarbor_core::locks::LockMode) -> Result<()> {
-    if !cx.txn.lock_relation(relation, mode, pgarbor_core::WaitPolicy::Block)? {
-        return Err(crate::error::relation_lock_not_available(&relation.to_string()));
-    }
-    Ok(())
-}
-
-/// Lock the partitions under partitioned table `relation` when its trigger `name` is a row trigger, which has a
-/// copy on each of them, or when `statement_too` (PG `renametrig` visits the partitions for every trigger).
-fn lock_trigger_clones(cx: &mut ExecContext, relation: Oid, name: &str, statement_too: bool) -> Result<()> {
-    let env = cx.se.env.clone();
-    let snapshot = env.snapshot();
-    let cloned = snapshot.is_partitioned(relation) && snapshot.triggers_of(relation).any(|t| (t.row || statement_too) && t.name == name);
-    if cloned {
-        crate::rel_locks::lock_descendants(cx, relation, pgarbor_core::locks::LockMode::AccessExclusive)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn exec_trigger(cx: &mut ExecContext, command: &TriggerCommand) -> Result<ExecResult> {
-    use pgarbor_catalog::model::DropBehavior;
-    use pgarbor_core::locks::LockMode;
-
-    let tag = command.tag();
-    match command {
-        TriggerCommand::Create(spec) => {
-            let t = &spec.trigger;
-            lock_trigger_table(cx, t.relation, LockMode::ShareRowExclusive)?;
-            // A row trigger of a partitioned table is made on every partition too (PG `CreateTriggerFiringOn`).
-            if t.row && cx.se.env.snapshot().is_partitioned(t.relation) {
-                crate::rel_locks::lock_descendants(cx, t.relation, LockMode::ShareRowExclusive)?;
-            }
-            ddl_command(cx, tag, |ddl| {
-                if let Some(f) = ddl.env()?.snapshot().function(t.function) {
-                    validate_trigger_function(f)?;
-                } else if t.function != crate::triggers::SUPPRESS_REDUNDANT_UPDATES_TRIGGER
-                    && crate::tsvector_trigger::ConfigSource::of(t.function).is_none()
-                {
-                    return Err(unsupported_trigger("built-in trigger functions"));
-                }
-                ddl.create_trigger(spec).map(drop)
-            })
-        }
-        TriggerCommand::Rename { relation, name, new_name } => {
-            lock_trigger_table(cx, *relation, LockMode::AccessExclusive)?;
-            lock_trigger_clones(cx, *relation, name, true)?;
-            ddl_command(cx, tag, |ddl| ddl.rename_trigger(*relation, name, new_name).map(drop))
-        }
-        TriggerCommand::Drop { relation, name, if_exists, cascade } => {
-            lock_trigger_table(cx, *relation, LockMode::AccessExclusive)?;
-            lock_trigger_clones(cx, *relation, name, false)?;
-            let behavior = if *cascade { DropBehavior::Cascade } else { DropBehavior::Restrict };
-            ddl_command(cx, tag, |ddl| ddl.drop_trigger(*relation, name, *if_exists, behavior))
-        }
-    }
-}
+#[path = "ddl_objects_tests.rs"]
+mod tests;

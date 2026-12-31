@@ -437,7 +437,7 @@ fn dml_input(
     let listed = crate::values_any::convert(st, where_)?;
     let where_ = listed.as_ref().or(where_);
     let joins = crate::semijoin_dml::pull_up(st, entries, target_rt, from, where_, extras)?;
-    let (entries, extras) = (&joins.sel.range_table[..], &joins.extras);
+    let (entries, extras) = (joins.sel.range_table.as_slice(), &joins.extras);
     let where_ = joins.sel.where_.as_ref();
     let mut scan = build::build_range_scan(st, entries, target_rt, extras)?;
     // PostgreSQL 18.7 loses the conditions of `security_barrier` views over a view whose triggers do the work.

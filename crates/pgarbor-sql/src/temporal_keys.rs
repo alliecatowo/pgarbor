@@ -1,18 +1,19 @@
 //! Temporal keys: `PRIMARY KEY (id, valid WITHOUT OVERLAPS)`, `UNIQUE (...)` alike, and the `PERIOD`
-//! columns of a foreign key. sqlparser 0.63 has neither, so the clause becomes part of an identifier
-//! that no statement can contain; `binder::ddl_constraint` reads it back.
+//! columns of a foreign key. sqlparser 0.63 has neither, so the clause is recorded in
+//! `TableLayout::syntax_markers` keyed by the exact source `Span` of its token; `binder::ddl_constraint`
+//! reads it back.
 use pgarbor_common::Result;
 use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 
 use crate::parser::{bare_word, unexpected_token};
 use crate::source::SourceMap;
+use crate::table_layout::{SyntaxMarker, SyntaxMarkerEntry, WITHOUT_OVERLAPS_PLACEHOLDER};
 
-/// Operator class of a key column that was followed by `WITHOUT OVERLAPS`.
-pub const WITHOUT_OVERLAPS: &str = "\0pgarbor without overlaps";
-/// Prefix of a foreign key column that was preceded by `PERIOD`.
-pub const PERIOD: &str = "\0pgarbor period ";
-
-pub(crate) fn mark(mut toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+pub(crate) fn mark(
+    mut toks: Vec<TokenWithSpan>,
+    src: &SourceMap,
+    syntax_markers: &mut Vec<SyntaxMarkerEntry>,
+) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let words: Vec<String> = sig.iter().map(|&i| bare_word(&toks[i].token).unwrap_or_default()).collect();
     if !matches!(words.first().map(String::as_str), Some("CREATE" | "ALTER"))
@@ -52,16 +53,22 @@ pub(crate) fn mark(mut toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<
                 return Err(unexpected_token(&toks, sig[at + 2], src));
             }
             toks[sig[at]].token = Token::Word(Word {
-                value: WITHOUT_OVERLAPS.to_string(),
+                value: WITHOUT_OVERLAPS_PLACEHOLDER.to_string(),
                 quote_style: Some('"'),
                 keyword: sqlparser::keywords::Keyword::NoKeyword,
+            });
+            syntax_markers.push(SyntaxMarkerEntry {
+                span: toks[sig[at]].span,
+                marker: SyntaxMarker::WithoutOverlaps,
             });
             remove[sig[at + 1]] = true;
         } else if close >= open + 5 && is(close - 2, "PERIOD") && toks[sig[close - 3]].token == Token::Comma {
             // `ColId, ..., PERIOD ColId`.
-            if let Token::Word(column) = &mut toks[sig[close - 1]].token {
-                column.value.insert_str(0, PERIOD);
-                column.keyword = sqlparser::keywords::Keyword::NoKeyword;
+            if matches!(toks[sig[close - 1]].token, Token::Word(_)) {
+                syntax_markers.push(SyntaxMarkerEntry {
+                    span: toks[sig[close - 1]].span,
+                    marker: SyntaxMarker::PeriodColumn,
+                });
                 remove[sig[close - 2]] = true;
             }
         }

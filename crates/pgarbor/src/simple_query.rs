@@ -290,11 +290,11 @@ impl Session {
                         self.run_query_statement(raw, started, implicit, index + 1 == count, check_output)
                     }
                         .map(|mut output| {
-                            output.notices.splice(0..0, lexed.drain(..));
+                            output.notices.splice(0..0, std::mem::take(&mut lexed));
                             output
                         })
                         .map_err(|mut failure| {
-                            failure.notices.splice(0..0, lexed.drain(..));
+                            failure.notices.splice(0..0, std::mem::take(&mut lexed));
                             failure
                         })
                         .and_then(|output| {

@@ -496,7 +496,9 @@ impl ExecTxn for TxnKv<'_> {
     }
 
     fn pop_statement_snapshot(&mut self, outer: OuterSnapshot) -> Result<()> {
-        let keys = [&pgarbor_catalog::ddl_lock_key()[..], &pgarbor_catalog::shared_ddl_lock_key()[..]];
+        let ddl_key = pgarbor_catalog::ddl_lock_key();
+        let shared_key = pgarbor_catalog::shared_ddl_lock_key();
+        let keys = [ddl_key.as_slice(), shared_key.as_slice()];
         self.txn_mut().pop_statement_snapshot(outer, &keys)
     }
 

@@ -8,7 +8,7 @@ use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::{
     ColumnDef, ColumnOption, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GeneratedAs,
-    GeneratedExpressionMode, Ident, MySQLColumnPosition, Value,
+    GeneratedExpressionMode, Ident, MySQLColumnPosition, ObjectNamePart, Value,
 };
 
 use super::super::context::{Binder, ExprCtx};
@@ -29,7 +29,7 @@ use super::{
     with_new_column, with_table_scope, without_position, EvCol, Evolving,
 };
 use crate::ir::AlterTableCmd;
-use crate::table_layout::ConstraintAttrs;
+use crate::table_layout::{ConstraintAttrs, SyntaxMarker};
 
 // ---------------------------------------------------------------------------------------------
 // Column definitions (ADD COLUMN): the CREATE TABLE column algorithm, copied (ddl_table is another
@@ -287,7 +287,7 @@ pub(super) fn cmd_add_column(
         cd
     };
     let mut plain = cd.clone();
-    let options = take_column_options(&mut plain);
+    let options = take_column_options(b, &mut plain);
     let BoundColDef { mut spec, constraints } = bind_column_def(b, &plain, ev)?;
     spec.fdw_options = super::super::ddl_ext::option_changes(b, &options);
     let name = spec.name.clone();
@@ -318,12 +318,15 @@ pub(super) fn cmd_add_column(
 }
 
 /// Remove the marker of `OPTIONS (..)` from the column definition and return what it carries.
-fn take_column_options(cd: &mut ColumnDef) -> Vec<crate::ext_stmt::OptionElem> {
+fn take_column_options(b: &Binder, cd: &mut ColumnDef) -> Vec<crate::ext_stmt::OptionElem> {
     let mut options = Vec::new();
     cd.options.retain(|option| {
         let ColumnOption::Check(check) = &option.option else { return true };
         let Expr::Function(call) = check.expr.as_ref() else { return true };
-        let marked = call.name.0.last().and_then(|p| p.as_ident()).is_some_and(|i| i.value == crate::added_column_options::MARKER);
+        let marked = matches!(
+            call.name.0.as_slice(),
+            [ObjectNamePart::Identifier(i)] if b.syntax_marker(i.span) == Some(&SyntaxMarker::AddedColumnOptions)
+        );
         let FunctionArguments::List(list) = &call.args else { return !marked };
         if marked {
             let values: Vec<&Expr> = list
