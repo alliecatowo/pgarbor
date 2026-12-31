@@ -88,6 +88,7 @@ function annotate(body) {
         throw Error("Unrecognized documentation language " + lang);
       snippets.push({
         offset: node.position.start.offset,
+        festival: lang === "sql" && code.data?.meta === "festival",
         lang,
         html: highlight.highlight(toString(code).trimEnd(), { language }).value,
       });

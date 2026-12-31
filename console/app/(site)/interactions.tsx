@@ -117,7 +117,16 @@ export function Snippet({
   const [label, setLabel] = useState("Copy");
   return (
     <div className="snippet">
-      {demo ? (
+      {language === "csv" ? (
+        <a
+          download="orders.csv"
+          href={
+            "data:text/csv;charset=utf-8," + encodeURIComponent(text + "\n")
+          }
+        >
+          Download CSV
+        </a>
+      ) : demo ? (
         <a href={demo}>Open in playground</a>
       ) : (
         language && (
