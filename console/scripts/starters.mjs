@@ -3,6 +3,22 @@ import { expect } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 
 export async function checkStarters(page) {
+  await page.goto("/compare/");
+  await expect(page.getByText("Try the price change")).toHaveAttribute(
+    "href",
+    "/demo?template=subscriptions",
+  );
+  const [example] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByText("Download SQL").click(),
+  ]);
+  expect(example.suggestedFilename()).toBe("compare-seats.sql");
+  const script = await readFile(await example.path(), "utf8");
+  expect(script.match(/SELECT p.name/g)).toHaveLength(2);
+  expect(script).toContain("UPDATE plans SET monthly_usd = 16");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(
+    page.viewportSize().width,
+  );
   await page.goto("/templates");
   for (const [name, action, initial, changed] of [
     [

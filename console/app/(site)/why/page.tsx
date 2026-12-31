@@ -76,6 +76,11 @@ export default function Why() {
               against the exact server you deploy. A passing local test cannot
               establish production compatibility.
             </p>
+            <p>
+              <Link href="/compare/">
+                Compare PGArbor, SQLite and PostgreSQL →
+              </Link>
+            </p>
             <Link href="/roadmap/">See what we’re working toward →</Link>
           </div>
         </section>
