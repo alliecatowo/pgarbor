@@ -1,6 +1,6 @@
 //! State shared by the listener threads and every connection thread. Fully implemented, frozen (v1).
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use pgarbor::Database;
@@ -28,9 +28,6 @@ pub struct Shared {
     pub mock_secret: [u8; 32],
     /// Live `authentication_timeout` in milliseconds (updated on `SIGHUP` / `pg_reload_conf()`).
     startup_timeout_ms: AtomicU64,
-    /// Live reloadable `postgresql.conf` server settings (lowest precedence beneath
-    /// `postgresql.auto.conf` / `ALTER SYSTEM` and CLI `-c` overrides).
-    main_conf_settings: RwLock<Vec<(String, String)>>,
 }
 
 impl Shared {
@@ -39,7 +36,9 @@ impl Shared {
         rand::fill(&mut mock_secret);
         let max = config.max_connections;
         let startup_timeout_ms = u64::try_from(config.startup_timeout.as_millis()).unwrap_or(u64::MAX);
-        let main_conf_settings = RwLock::new(config.main_conf_gucs.clone());
+        if !config.main_conf_gucs.is_empty() {
+            db.set_main_conf_settings(config.main_conf_gucs.clone());
+        }
         Arc::new(Shared {
             db,
             config,
@@ -51,22 +50,16 @@ impl Shared {
             next_conn_id: AtomicU64::new(1),
             mock_secret,
             startup_timeout_ms: AtomicU64::new(startup_timeout_ms),
-            main_conf_settings,
         })
     }
     /// Read a server-level setting with PostgreSQL precedence:
     /// `-c` CLI (`db.options().settings`) > `ALTER SYSTEM` / `postgresql.auto.conf` > `postgresql.conf`.
     pub fn server_setting(&self, name: &str) -> Option<String> {
-        if let Some(v) = self.db.server_setting(name) {
-            return Some(v);
-        }
-        let guard = self.main_conf_settings.read().unwrap_or_else(|e| e.into_inner());
-        guard.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+        self.db.server_setting(name)
     }
     /// Atomically replace the reloadable `postgresql.conf` fallback settings (on `SIGHUP`).
     pub fn set_main_conf_settings(&self, settings: Vec<(String, String)>) {
-        let mut guard = self.main_conf_settings.write().unwrap_or_else(|e| e.into_inner());
-        *guard = settings;
+        self.db.set_main_conf_settings(settings);
     }
     /// Current `authentication_timeout` duration.
     pub fn startup_timeout(&self) -> Duration {

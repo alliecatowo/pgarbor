@@ -183,22 +183,35 @@ fn dropin_open_settings_do_not_shadow_sighup_or_alter_system_reloads() {
     let shared = pgarbor_wire::shared::Shared::new(db.clone(), cfg);
     assert_eq!(shared.server_setting("pre_auth_delay").as_deref(), Some("1"));
     assert_eq!(shared.server_setting("post_auth_delay").as_deref(), Some("3"));
-
-    // Live ALTER SYSTEM SET overrides postgresql.conf.
+    let show_val = |s: &mut pgarbor::Session, name: &str| -> Option<String> {
+        match s.simple_query(&format!("SHOW {name}")).expect("show").first().map(|o| &o.result) {
+            Some(pgarbor::StatementResult::Rows { rows, .. }) => match rows.first().and_then(|r| r.first()) {
+                Some(pgarbor::Datum::Text(v)) => Some(v.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    };
     let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+    assert_eq!(show_val(&mut s, "pre_auth_delay").as_deref(), Some("1s"));
+
+    // Live ALTER SYSTEM SET overrides postgresql.conf for both server_setting and SQL SHOW.
     s.simple_query("ALTER SYSTEM SET pre_auth_delay = 5").expect("alter set");
     s.simple_query("SELECT pg_reload_conf()").expect("reload");
     assert_eq!(shared.server_setting("pre_auth_delay").as_deref(), Some("5s"));
+    assert_eq!(show_val(&mut s, "pre_auth_delay").as_deref(), Some("5s"));
 
     // Live ALTER SYSTEM RESET falls back to postgresql.conf.
     s.simple_query("ALTER SYSTEM RESET pre_auth_delay").expect("alter reset");
     s.simple_query("SELECT pg_reload_conf()").expect("reload");
     assert_eq!(shared.server_setting("pre_auth_delay").as_deref(), Some("1"));
-    s.close();
+    assert_eq!(show_val(&mut s, "pre_auth_delay").as_deref(), Some("1s"));
 
-    // Live SIGHUP update of postgresql.conf updates main_conf_settings.
+    // Live SIGHUP update of postgresql.conf updates both server_setting and SQL SHOW.
     shared.set_main_conf_settings(vec![("pre_auth_delay".into(), "4".into())]);
     assert_eq!(shared.server_setting("pre_auth_delay").as_deref(), Some("4"));
+    assert_eq!(show_val(&mut s, "pre_auth_delay").as_deref(), Some("4s"));
+    s.close();
     db.close().expect("close");
 
     // 2. Explicit `-c` override still wins over both postgresql.conf and ALTER SYSTEM.

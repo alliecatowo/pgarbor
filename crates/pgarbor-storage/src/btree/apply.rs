@@ -394,7 +394,7 @@ fn apply_leaf_ops_streaming<'a>(
     if ops_touch_overflow(target.payload, target.spans, ops) {
         return Ok(LeafMergeOutcome::Fallback);
     }
-    // Single-leaf delete/shrink safety: if the leaf is small enough that `held` could be empty and
+    // Single-leaf delete/shrink guard: if the leaf is small enough that `held` could be empty and
     // deletes might empty or underflow it, let the quick pre-check detect that before any writes.
     // Note: `merge_leaf_streaming` writes nothing when `pieces.is_empty() && held.is_empty()`.
     let mut idx = 0usize;

@@ -31,7 +31,7 @@ pub enum SyncStandbyMethod {
 pub enum SyncStandbyMember {
     /// Unquoted `*`, matching any standby `application_name`.
     Any,
-    /// Exact literal standby `application_name` match (case-sensitive, matching PG 18.7).
+    /// Literal standby `application_name` match (ASCII case-insensitive, matching PG 18.7 `pg_strcasecmp`).
     Name(String),
 }
 
@@ -40,7 +40,7 @@ impl SyncStandbyMember {
     pub fn matches(&self, application_name: &str) -> bool {
         match self {
             Self::Any => true,
-            Self::Name(expected) => expected == application_name,
+            Self::Name(expected) => expected.eq_ignore_ascii_case(application_name),
         }
     }
 }
@@ -105,7 +105,7 @@ fn is_ident_cont(ch: char) -> bool {
 }
 
 fn is_pg_space(ch: char) -> bool {
-    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c')
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }
 
 fn lex_sync_standby_names(raw: &str) -> Result<Vec<Token>> {
@@ -249,17 +249,14 @@ impl SyncStandbyNames {
         }
         let mut pos = 0usize;
         let first = tokens.first();
-        if matches!(first, Some(Token::KeywordFirst | Token::KeywordAny)) {
+        let legacy_first = matches!(first, Some(Token::Number(_)))
+            && tokens.get(1) == Some(&Token::LParen);
+        if matches!(first, Some(Token::KeywordFirst | Token::KeywordAny)) || legacy_first {
             let method = match first {
-                Some(Token::KeywordFirst) => SyncStandbyMethod::First,
                 Some(Token::KeywordAny) => SyncStandbyMethod::Any,
-                _ => {
-                    return Err(bad_param(
-                        "invalid value for parameter \"synchronous_standby_names\"",
-                    ));
-                }
+                _ => SyncStandbyMethod::First,
             };
-            pos = 1;
+            pos = usize::from(!legacy_first);
             let num_sync = match tokens.get(pos) {
                 Some(Token::Number(digits)) => {
                     let parsed = digits.parse::<i32>().map_err(|_| {

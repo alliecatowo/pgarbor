@@ -589,7 +589,10 @@ fn parse_engine_sighup_settings(
         } else if k.eq_ignore_ascii_case("wal_init_zero") {
             wal_superuser.wal_init_zero = parse_sighup_bool("wal_init_zero", v)?;
         } else if k.eq_ignore_ascii_case("wal_compression") {
-            wal_superuser.wal_compression = pgarbor_storage::WalCompression::parse(v)?;
+            let def = find_def("wal_compression")
+                .ok_or_else(|| PgError::internal("missing GUC definition for \"wal_compression\""))?;
+            wal_superuser.wal_compression =
+                pgarbor_storage::WalCompression::parse(crate::guc_value::parse_enum(def, v)?)?;
         } else if k.eq_ignore_ascii_case("wal_recycle") {
             wal_superuser.wal_recycle = parse_sighup_bool("wal_recycle", v)?;
         } else if k.eq_ignore_ascii_case("ignore_checksum_failure") {
@@ -691,11 +694,13 @@ pub(crate) fn apply_initial_server_settings(db: &Database) -> Result<()> {
 /// Inner body of [`reload_server_settings_atomic`]. Caller must already hold
 /// `db.inner.server`'s `reload_lock`.
 fn reload_server_settings_locked(db: &Database) -> Result<()> {
-    let entries = db.engine().branches().auto_conf()?;
-    let mut combined: Vec<(String, String)> = entries.clone();
+    let auto_entries = db.engine().branches().auto_conf()?;
+    let main_entries = db.inner.server.main_conf_snapshot();
+    let mut combined: Vec<(String, String)> = main_entries.as_ref().clone();
+    combined.extend(auto_entries.iter().cloned());
     combined.extend(db.inner.opts.settings.iter().cloned());
     let parsed = parse_engine_sighup_settings(&combined, db.inner.default_wal_sync_method)?;
-    db.inner.server.install_with(entries, || {
+    db.inner.server.install_with(auto_entries, || {
         apply_engine_sighup_settings(&db.inner.engine, &parsed);
     });
     Ok(())

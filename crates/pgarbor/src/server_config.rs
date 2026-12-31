@@ -26,11 +26,30 @@ pub(crate) struct ServerSettings {
     loaded: Mutex<Loaded>,
 }
 
-/// One load of the stored settings.
+/// One load of the stored settings. `entries` merges `main_conf` (`postgresql.conf`, lowest
+/// precedence) followed by `auto_conf` (`ALTER SYSTEM` / `postgresql.auto.conf`).
 #[derive(Clone, Default)]
 pub(crate) struct Loaded {
     generation: u64,
+    main_conf: Arc<Vec<(String, String)>>,
+    auto_conf: Arc<Vec<(String, String)>>,
     pub(crate) entries: Arc<Vec<(String, String)>>,
+}
+
+fn merge_conf_layers(
+    main_conf: &[(String, String)],
+    auto_conf: &[(String, String)],
+) -> Arc<Vec<(String, String)>> {
+    if main_conf.is_empty() {
+        return Arc::new(auto_conf.to_vec());
+    }
+    let mut out: Vec<(String, String)> = main_conf
+        .iter()
+        .filter(|(k, _)| !auto_conf.iter().any(|(ak, _)| ak.eq_ignore_ascii_case(k)))
+        .cloned()
+        .collect();
+    out.extend(auto_conf.iter().cloned());
+    Arc::new(out)
 }
 
 impl ServerSettings {
@@ -43,15 +62,40 @@ impl ServerSettings {
         f()
     }
 
-    /// Install already-read settings atomically while holding the mutex across `f`.
-    pub(crate) fn install_with<F, R>(&self, entries: Vec<(String, String)>, f: F) -> R
+    /// Install already-read `auto_conf` settings atomically (preserving `main_conf`) while
+    /// holding the mutex across `f`.
+    pub(crate) fn install_with<F, R>(&self, auto_conf: Vec<(String, String)>, f: F) -> R
     where
         F: FnOnce() -> R,
     {
-        let entries = Arc::new(entries);
+        let auto_conf = Arc::new(auto_conf);
         let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
-        *loaded = Loaded { generation: loaded.generation + 1, entries };
+        let entries = merge_conf_layers(&loaded.main_conf, &auto_conf);
+        *loaded = Loaded {
+            generation: loaded.generation + 1,
+            main_conf: Arc::clone(&loaded.main_conf),
+            auto_conf,
+            entries,
+        };
         f()
+    }
+
+    /// Replace the reloadable `postgresql.conf` fallback layer atomically (preserving `auto_conf`).
+    pub(crate) fn set_main_conf(&self, main_conf: Vec<(String, String)>) {
+        let main_conf = Arc::new(main_conf);
+        let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = merge_conf_layers(&main_conf, &loaded.auto_conf);
+        *loaded = Loaded {
+            generation: loaded.generation + 1,
+            main_conf,
+            auto_conf: Arc::clone(&loaded.auto_conf),
+            entries,
+        };
+    }
+
+    /// Snapshot the current reloadable `postgresql.conf` fallback layer.
+    pub(crate) fn main_conf_snapshot(&self) -> Arc<Vec<(String, String)>> {
+        Arc::clone(&self.loaded.lock().unwrap_or_else(|e| e.into_inner()).main_conf)
     }
 
     /// Install already-read settings atomically.

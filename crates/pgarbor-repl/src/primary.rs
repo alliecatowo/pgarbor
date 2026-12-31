@@ -146,7 +146,7 @@ impl SyncAckHub {
             return Ok(SyncAckResult { commit_seq, acked_standbys: 0, waited: Duration::ZERO });
         }
         let start = Instant::now();
-        let deadline = start + timeout;
+        let deadline = start.checked_add(timeout);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let standbys: Vec<(&str, u64)> = guard
@@ -168,7 +168,7 @@ impl SyncAckHub {
                 ));
             }
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|d| now >= d) {
                 return Err(PgError::new(
                     SqlState::QUERY_CANCELED,
                     format!(
@@ -177,7 +177,8 @@ impl SyncAckHub {
                     ),
                 ));
             }
-            let (next, _) = self.cv.wait_timeout(guard, deadline - now).unwrap_or_else(|e| e.into_inner());
+            let remaining = deadline.map_or(Duration::from_secs(3600), |d| d.saturating_duration_since(now));
+            let (next, _) = self.cv.wait_timeout(guard, remaining).unwrap_or_else(|e| e.into_inner());
             guard = next;
         }
     }

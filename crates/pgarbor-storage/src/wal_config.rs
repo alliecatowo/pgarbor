@@ -12,7 +12,7 @@
 //! or discarding data.
 
 use pgarbor_common::{PgError, Result, SqlState};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicU8, Ordering};
 
 /// Block unit size used by `wal_buffers` (8 KiB).
 pub const WAL_BLOCK_SIZE_BYTES: u64 = 8192;
@@ -48,11 +48,12 @@ pub enum WalCompression {
 }
 
 impl WalCompression {
-    /// Parse a PG 18.7 `wal_compression` value (case-insensitive).
+    /// Parse a PG 18.7 `wal_compression` value (case-insensitive, matching `guc_value::parse_enum`
+    /// boolean aliases because `on`/`off` are enum members).
     pub fn parse(raw: &str) -> Result<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "off" => Ok(Self::Off),
-            "on" | "pglz" => Ok(Self::Pglz),
+        match raw.to_ascii_lowercase().as_str() {
+            "off" | "false" | "no" | "0" => Ok(Self::Off),
+            "on" | "true" | "yes" | "1" | "pglz" => Ok(Self::Pglz),
             "lz4" => Ok(Self::Lz4),
             "zstd" => Ok(Self::Zstd),
             _ => Err(PgError::new(
@@ -164,11 +165,12 @@ impl Default for WalSettings {
 impl WalSettings {
     /// Effective WAL buffer count in 8 KiB blocks. When `wal_buffers_blocks == -1`, mirrors
     /// PostgreSQL's `XLOGChooseNumBuffers`: `shared_buffers / 32`, clamped to `8..=2048`.
+    /// Manual values `0..=3` clamp to PostgreSQL 18.7's `MinXLogBuffers` (`4`).
     pub fn effective_wal_buffers_blocks(&self, shared_buffers_blocks: u64) -> u64 {
         if self.wal_buffers_blocks < 0 {
             (shared_buffers_blocks / 32).clamp(8, 2048)
         } else {
-            self.wal_buffers_blocks.clamp(1, WAL_BUFFERS_MAX) as u64
+            self.wal_buffers_blocks.clamp(4, WAL_BUFFERS_MAX) as u64
         }
     }
 
@@ -182,30 +184,27 @@ impl WalSettings {
     pub fn is_strict_integrity(&self) -> bool {
         !self.ignore_checksum_failure && !self.zero_damaged_pages
     }
-
-    /// Extract the reloadable superuser portion of this snapshot.
-    pub fn superuser(&self) -> WalSuperuserSettings {
-        WalSuperuserSettings {
-            wal_init_zero: self.wal_init_zero,
-            wal_compression: self.wal_compression,
-            wal_recycle: self.wal_recycle,
-            ignore_checksum_failure: self.ignore_checksum_failure,
-            zero_damaged_pages: self.zero_damaged_pages,
-        }
-    }
 }
 
 /// Lock-free atomic container for [`WalSettings`] owned by [`crate::Container`].
+/// Reloadable superuser fields are packed into a single `AtomicU8` so readers never observe
+/// torn cross-field snapshots during `pg_reload_conf()`.
 #[derive(Debug)]
 pub struct AtomicWalSettings {
     wal_buffers_blocks: AtomicI64,
     wal_decode_buffer_size_bytes: AtomicU64,
-    wal_init_zero: AtomicBool,
-    wal_compression: AtomicU8,
-    wal_recycle: AtomicBool,
     max_files_per_process: AtomicU64,
-    ignore_checksum_failure: AtomicBool,
-    zero_damaged_pages: AtomicBool,
+    superuser_bits: AtomicU8,
+}
+
+impl AtomicWalSettings {
+    fn pack_superuser(s: WalSuperuserSettings) -> u8 {
+        (u8::from(s.wal_init_zero))
+            | (s.wal_compression.to_u8() << 1)
+            | (u8::from(s.wal_recycle) << 3)
+            | (u8::from(s.ignore_checksum_failure) << 4)
+            | (u8::from(s.zero_damaged_pages) << 5)
+    }
 }
 
 impl Default for AtomicWalSettings {
@@ -216,6 +215,13 @@ impl Default for AtomicWalSettings {
 
 impl AtomicWalSettings {
     pub fn new(settings: WalSettings) -> Self {
+        let su = WalSuperuserSettings {
+            wal_init_zero: settings.wal_init_zero,
+            wal_compression: settings.wal_compression,
+            wal_recycle: settings.wal_recycle,
+            ignore_checksum_failure: settings.ignore_checksum_failure,
+            zero_damaged_pages: settings.zero_damaged_pages,
+        };
         Self {
             wal_buffers_blocks: AtomicI64::new(
                 settings.wal_buffers_blocks.clamp(WAL_BUFFERS_MIN, WAL_BUFFERS_MAX),
@@ -225,16 +231,12 @@ impl AtomicWalSettings {
                     .wal_decode_buffer_size_bytes
                     .clamp(WAL_DECODE_BUFFER_MIN, WAL_DECODE_BUFFER_MAX),
             ),
-            wal_init_zero: AtomicBool::new(settings.wal_init_zero),
-            wal_compression: AtomicU8::new(settings.wal_compression.to_u8()),
-            wal_recycle: AtomicBool::new(settings.wal_recycle),
             max_files_per_process: AtomicU64::new(
                 settings
                     .max_files_per_process
                     .clamp(MAX_FILES_PER_PROCESS_MIN, MAX_FILES_PER_PROCESS_MAX),
             ),
-            ignore_checksum_failure: AtomicBool::new(settings.ignore_checksum_failure),
-            zero_damaged_pages: AtomicBool::new(settings.zero_damaged_pages),
+            superuser_bits: AtomicU8::new(Self::pack_superuser(su)),
         }
     }
 
@@ -258,23 +260,20 @@ impl AtomicWalSettings {
     }
 
     pub fn store_superuser(&self, settings: WalSuperuserSettings) {
-        self.wal_init_zero.store(settings.wal_init_zero, Ordering::Release);
-        self.wal_compression.store(settings.wal_compression.to_u8(), Ordering::Release);
-        self.wal_recycle.store(settings.wal_recycle, Ordering::Release);
-        self.ignore_checksum_failure.store(settings.ignore_checksum_failure, Ordering::Release);
-        self.zero_damaged_pages.store(settings.zero_damaged_pages, Ordering::Release);
+        self.superuser_bits.store(Self::pack_superuser(settings), Ordering::Release);
     }
 
     pub fn load(&self) -> WalSettings {
+        let bits = self.superuser_bits.load(Ordering::Acquire);
         WalSettings {
             wal_buffers_blocks: self.wal_buffers_blocks.load(Ordering::Acquire),
             wal_decode_buffer_size_bytes: self.wal_decode_buffer_size_bytes.load(Ordering::Acquire),
-            wal_init_zero: self.wal_init_zero.load(Ordering::Acquire),
-            wal_compression: WalCompression::from_u8(self.wal_compression.load(Ordering::Acquire)),
-            wal_recycle: self.wal_recycle.load(Ordering::Acquire),
+            wal_init_zero: (bits & 0x01) != 0,
+            wal_compression: WalCompression::from_u8((bits >> 1) & 0x03),
+            wal_recycle: (bits & 0x08) != 0,
             max_files_per_process: self.max_files_per_process.load(Ordering::Acquire),
-            ignore_checksum_failure: self.ignore_checksum_failure.load(Ordering::Acquire),
-            zero_damaged_pages: self.zero_damaged_pages.load(Ordering::Acquire),
+            ignore_checksum_failure: (bits & 0x10) != 0,
+            zero_damaged_pages: (bits & 0x20) != 0,
         }
     }
 }
@@ -301,9 +300,16 @@ mod tests {
     fn wal_compression_parse_and_roundtrip() {
         assert_eq!(WalCompression::parse("off").unwrap(), WalCompression::Off);
         assert_eq!(WalCompression::parse("ON").unwrap(), WalCompression::Pglz);
-        assert_eq!(WalCompression::parse(" pglz ").unwrap(), WalCompression::Pglz);
+        assert_eq!(WalCompression::parse("true").unwrap(), WalCompression::Pglz);
+        assert_eq!(WalCompression::parse("false").unwrap(), WalCompression::Off);
+        assert_eq!(WalCompression::parse("yes").unwrap(), WalCompression::Pglz);
+        assert_eq!(WalCompression::parse("no").unwrap(), WalCompression::Off);
+        assert_eq!(WalCompression::parse("1").unwrap(), WalCompression::Pglz);
+        assert_eq!(WalCompression::parse("0").unwrap(), WalCompression::Off);
+        assert_eq!(WalCompression::parse("pglz").unwrap(), WalCompression::Pglz);
         assert_eq!(WalCompression::parse("LZ4").unwrap(), WalCompression::Lz4);
         assert_eq!(WalCompression::parse("zstd").unwrap(), WalCompression::Zstd);
+        assert!(WalCompression::parse(" pglz ").is_err());
         for c in [
             WalCompression::Off,
             WalCompression::Pglz,
@@ -329,6 +335,10 @@ mod tests {
         cfg.wal_buffers_blocks = 256;
         assert_eq!(cfg.effective_wal_buffers_blocks(16_384), 256);
         assert_eq!(cfg.effective_wal_buffers_bytes(16_384), 256 * 8192);
+        for small in [0, 1, 2, 3] {
+            cfg.wal_buffers_blocks = small;
+            assert_eq!(cfg.effective_wal_buffers_blocks(16_384), 4);
+        }
     }
 
     #[test]

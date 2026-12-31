@@ -594,8 +594,9 @@ fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
     let db = crate::open::open_database(&db_path, &crate::open::OpenSpec {
         max_prepared_transactions, settings: open_settings_for_dropin(&loaded, &cli_overrides), ..crate::open::OpenSpec::existing()
     })?;
+    db.set_main_conf_settings(main_conf_pairs(&loaded));
     let auto_conf_path = data_dir.join("postgresql.auto.conf");
-    if auto_conf_path.is_file() { pgarbor::guc_system::reload_database_config(&db, Some(&auto_conf_path))?; }
+    pgarbor::guc_system::reload_database_config(&db, auto_conf_path.is_file().then_some(auto_conf_path.as_path()))?;
     let branch = db.engine().branches().default_branch()?.map(|b| b.name).unwrap_or_else(|| "main".to_string());
     let branch_id = db.engine().branches().get(&pgarbor::BranchRef::name(branch.as_str()))?.id;
     if first_start {
@@ -735,15 +736,17 @@ struct ReloadCtx<'a> {
 fn reload_all(db: &pgarbor::Database, ctx: &ReloadCtx<'_>, prev: &crate::config_file::LoadedConfig) -> CliResult<crate::config_file::LoadedConfig> {
     let ReloadCtx { data_dir, config_override, cli_overrides, hba_path, cfg, server_handle, in_sighup_reload, audit_log, branch, listen_label } = *ctx;
     let next = crate::config_file::load_data_dir(data_dir, config_override, cli_overrides)?;
+    let guc_check = pgarbor::GucTable::new(true);
+    for (k, v) in next.as_pairs() { guc_check.apply_command_line(&k, &v)?; }
     let _ = pgarbor_wire::tcp_keepalive::TcpKeepaliveConfig::from_settings(
         next.as_pairs().iter().map(|(k, v)| (k.as_str(), v.as_str())),
     ).map_err(|e| CliError::refused(e.into_inner().message))?;
     let diff = prev.diff(&next);
     let ident_path = crate::serve_runtime::resolve_optional_path(data_dir, next.get("ident_file"));
     crate::serve_runtime::reload_front_hba_and_tls(hba_path, ident_path.as_deref(), cfg, audit_log, branch, listen_label)?;
-    server_handle.set_main_conf_settings(main_conf_pairs(&next));
     let auto_pairs: Vec<(String, String)> = next.auto_entries.iter().map(|e| (e.name.clone(), e.value.clone())).collect();
     db.engine().branches().alter_auto_conf(|settings| { *settings = auto_pairs; })?;
+    server_handle.set_main_conf_settings(main_conf_pairs(&next));
     if let Ok(mut s) = db.connect(None, pgarbor::SessionOptions::default()) {
         struct ResetGuard<'a>(&'a AtomicBool);
         impl Drop for ResetGuard<'_> { fn drop(&mut self) { self.0.store(false, Ordering::Release); } }

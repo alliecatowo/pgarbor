@@ -33,8 +33,13 @@ fn parse_sync_standby_names_valid_grammar() {
     assert_eq!(list.priority_of("FIRST"), 5);
     assert_eq!(list.priority_of("ANY"), 6);
     assert_eq!(list.priority_of("other"), 0);
-    // Case-sensitive matching per PostgreSQL 18.7.
-    assert_eq!(list.priority_of("NODE_A"), 0);
+    // Case-insensitive matching per PostgreSQL 18.7 `pg_strcasecmp`.
+    assert_eq!(list.priority_of("NODE_A"), 1);
+
+    let legacy = SyncStandbyNames::parse("2 (s1, s2, s3)").expect("legacy NUM (list)");
+    assert_eq!(legacy.method(), Some(SyncStandbyMethod::First));
+    assert_eq!(legacy.required_standbys(), 2);
+    assert_eq!(legacy.members().len(), 3);
 
     let first = SyncStandbyNames::parse("first 2 (s1, s2, s3)").expect("first");
     assert_eq!(first.method(), Some(SyncStandbyMethod::First));

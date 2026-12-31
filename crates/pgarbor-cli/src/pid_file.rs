@@ -152,8 +152,9 @@ impl ExternalPidFileGuard {
         if path.as_os_str().is_empty() {
             return Err(CliError::refused("external_pid_file must not be empty"));
         }
+        let norm = normalize_pid_path(&path);
         if let Some(pm) = postmaster_pid
-            && normalize_pid_path(&path) == normalize_pid_path(pm)
+            && norm == normalize_pid_path(pm)
         {
             return Err(CliError::refused(format!(
                 "external_pid_file \"{}\" conflicts with lock file \"{}\"",
@@ -165,23 +166,53 @@ impl ExternalPidFileGuard {
         // Do not truncate before tightening permissions on a pre-existing file.
         options.write(true).create(true);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let existed = path.symlink_metadata().is_ok();
         let text = format!("{}\n", std::process::id());
-        options
-            .open(&path)
-            .and_then(|mut f| {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let mut f = options.open(&path).map_err(|e| {
+            CliError::refused(format!("could not write external_pid_file \"{}\": {e}", path.display()))
+        })?;
+        let write_res = (|| -> std::io::Result<()> {
+            let meta = f.metadata()?;
+            if !meta.is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "external_pid_file must be a regular file",
+                ));
+            }
+            #[cfg(unix)]
+            if let Some(pm) = postmaster_pid
+                && let Ok(pm_meta) = std::fs::metadata(pm)
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                if meta.dev() == pm_meta.dev() && meta.ino() == pm_meta.ino() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        format!("external_pid_file conflicts with lock file \"{}\"", pm.display()),
+                    ));
                 }
-                f.set_len(0)?;
-                f.write_all(text.as_bytes()).and_then(|()| f.sync_all())
-            })
-            .map_err(|e| {
-                CliError::refused(format!("could not write external_pid_file \"{}\": {e}", path.display()))
-            })?;
-        Ok(Self(Some(path)))
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            f.set_len(0)?;
+            f.write_all(text.as_bytes()).and_then(|()| f.sync_all())
+        })();
+        if let Err(e) = write_res {
+            if !existed {
+                let _ = std::fs::remove_file(&norm);
+            }
+            return Err(CliError::refused(format!(
+                "could not write external_pid_file \"{}\": {e}",
+                path.display()
+            )));
+        }
+        Ok(Self(Some(norm)))
     }
 
     pub fn remove(mut self) -> Result<(), CliError> {

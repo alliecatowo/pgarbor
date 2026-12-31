@@ -402,6 +402,12 @@ impl Database {
         server_setting_inner(&self.inner, name)
     }
 
+    /// Replace the reloadable `postgresql.conf` fallback settings layer atomically.
+    /// Precedence: `-c` CLI / `Postmaster` > `ALTER SYSTEM` / `postgresql.auto.conf` > `main_conf`.
+    pub fn set_main_conf_settings(&self, settings: Vec<(String, String)>) {
+        self.inner.server.set_main_conf(settings);
+    }
+
     /// Weak-referenced lookup for reload hooks (avoids `DbInner` -> `reload_hooks` -> `DbInner` cycles).
     pub fn server_setting_reader(&self) -> impl Fn(&str) -> Option<String> + Send + Sync + 'static {
         let weak = Arc::downgrade(&self.inner);

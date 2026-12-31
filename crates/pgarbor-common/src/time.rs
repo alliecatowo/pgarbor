@@ -42,7 +42,7 @@ mod wasm {
             SystemTime(ms(date_now()))
         }
         pub fn duration_since(&self, earlier: SystemTime) -> Result<Duration, SystemTimeError> {
-            self.0.checked_sub(earlier.0).ok_or_else(|| SystemTimeError(earlier.0 - self.0))
+            self.0.checked_sub(earlier.0).ok_or_else(|| SystemTimeError(earlier.0.saturating_sub(self.0)))
         }
     }
 
@@ -92,7 +92,7 @@ mod wasm {
     impl Sub<Duration> for Instant {
         type Output = Instant;
         fn sub(self, d: Duration) -> Instant {
-            Instant(self.0 - d)
+            Instant(self.0.saturating_sub(d))
         }
     }
 }
