@@ -604,7 +604,8 @@ export default function CloudSql({
                     key={current.id}
                     sql={text}
                     branch={branch}
-                    preview={!!preview}
+                    owner={owner}
+                    preview={preview?.id}
                     disabled={busy}
                     test={async (params) => {
                       const data = await execute(

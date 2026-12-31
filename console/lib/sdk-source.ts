@@ -45,13 +45,30 @@ function literal(text: string, language: Language) {
   );
 }
 
+export type ExpectedGrant = {
+  id: string;
+  target: "project" | "preview";
+  branch: string | null;
+  writable: boolean;
+  vercel: boolean;
+};
+
 export function sdkSource(
   language: Language,
   branch: string,
   sql: string,
   params: Bindings,
+  grant?: ExpectedGrant,
 ) {
   const quote = (text: string) => literal(text, language);
+  if (
+    grant &&
+    (!/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(grant.id) ||
+      (grant.branch !== null && grant.branch !== branch) ||
+      (language === "vercel") !== grant.vercel)
+  )
+    throw Error("Choose an app connection for this SDK and branch.");
+  const scope = grant?.branch == null ? null : quote(grant.branch);
   const target = quote(branch),
     statement = quote(sql);
   const list = (none: string, wrap = (s: string) => s) =>
@@ -61,7 +78,15 @@ export function sdkSource(
       return `from pgarbor_cloud import Client
 
 db = Client()
-reply = db.query(${statement}, branch=${target}${params ? ", params=[" + list("None") + "]" : ""})
+${
+  grant
+    ? `grant = db.connection()
+if (grant["id"] != ${quote(grant.id)} or grant["target"] != ${quote(grant.target)}
+        or grant["branch"] ${scope === null ? "is not None" : "!= " + scope} or grant["writable"] is not ${grant.writable ? "True" : "False"}):
+    raise RuntimeError("Unexpected PGArbor connection")
+`
+    : ""
+}reply = db.${grant ? "query_at" : "query"}(${statement}, ${grant ? 'grant["revision"], ' : ""}branch=${target}${params ? ", params=[" + list("None") + "]" : ""})
 print(reply["revision"], reply["remaining"])
 `;
     case "go":
@@ -77,10 +102,20 @@ import (
 func main() {
     db, err := cloud.FromEnv()
     if err != nil { log.Fatal(err) }
-    reply, err := db.Query(context.Background(), cloud.Query{
+    ${
+      grant
+        ? `grant, err := db.Connection(context.Background())
+    if err != nil { log.Fatal(err) }
+    if grant.ID != ${quote(grant.id)} || grant.Target != ${quote(grant.target)} ||
+        ${scope === null ? "grant.Branch != nil" : `grant.Branch == nil || *grant.Branch != ${scope}`} || grant.Writable != ${grant.writable} {
+        log.Fatal("Unexpected PGArbor connection")
+    }
+    `
+        : ""
+    }reply, err := db.${grant ? "QueryAt" : "Query"}(context.Background(), cloud.Query{
         Branch: ${target},
         SQL: ${statement},${params ? "\n        Params: []*string{" + list("nil", (s) => "cloud.Text(" + s + ")") + "}," : ""}
-    })
+    }${grant ? ", grant.Revision" : ""})
     if err != nil { log.Fatal(err) }
     fmt.Println(reply.Revision, reply.Remaining)
 }
@@ -88,35 +123,51 @@ func main() {
     case "rust":
       return `use pgarbor_cloud::{Client, Query};
 
-fn main() -> Result<(), pgarbor_cloud::Error> {
+fn main() -> Result<(), ${grant ? "Box<dyn std::error::Error>" : "pgarbor_cloud::Error"}> {
     let db = Client::from_env()?;
-    let reply = db.query(Query {
+    ${
+      grant
+        ? `let grant = db.connection()?;
+    if grant.id != ${quote(grant.id)} || grant.target != ${quote(grant.target)}
+        || grant.branch.as_deref() != ${scope === null ? "None" : `Some(${scope})`} || grant.writable != ${grant.writable} {
+        return Err("Unexpected PGArbor connection".into());
+    }
+    `
+        : ""
+    }let reply = db.${grant ? "query_at" : "query"}(Query {
         branch: ${target},
         sql: ${statement},
         params: ${params ? "Some(&[" + list("None", (s) => "Some(" + s + ")") + "])" : "None"},
-    })?;
+    }${grant ? ", grant.revision" : ""})?;
     println!("{} {}", reply.revision, reply.remaining);
     Ok(())
 }
 `;
     case "node":
     case "vercel":
-      const call = `db.query(${statement}, { branch: ${target}${params ? ", params: [" + list("null") + "]" : ""} })`;
+      const verify = grant
+        ? `const grant = await db.connection()
+if (grant.id !== ${quote(grant.id)} || grant.target !== ${quote(grant.target)} ||
+    grant.branch !== ${scope ?? "null"} || grant.writable !== ${grant.writable}) {
+  throw new Error("Unexpected PGArbor connection")
+}
+`
+        : "";
+      const call = `db.${grant ? "queryAt" : "query"}(${statement}, ${grant ? "grant.revision, " : ""}{ branch: ${target}${params ? ", params: [" + list("null") + "]" : ""} })`;
       return (
         'import { Client } from "@pgarbor/cloud"\n' +
         (language === "vercel"
           ? `import { getVercelOidcToken } from "@vercel/oidc"
 
 export async function queryBranch() {
-  const audience = process.env.PGARBOR_AUDIENCE
-  if (!audience) throw new Error("Set PGARBOR_AUDIENCE")
-  const db = Client.vercel(audience, getVercelOidcToken)
-  return ${call}
+  const audience = ${grant ? quote("https://pgarbor.vercel.app/api/free/sql/" + grant.id) : "process.env.PGARBOR_AUDIENCE"}
+${grant ? "" : '  if (!audience) throw new Error("Set PGARBOR_AUDIENCE")\n'}  const db = Client.vercel(audience, getVercelOidcToken)
+  ${verify.replaceAll("\n", "\n  ")}return ${call}
 }
 `
           : `
 const db = new Client()
-const reply = await ${call}
+${verify}const reply = await ${call}
 console.log(reply.revision, reply.remaining)
 `)
       );
