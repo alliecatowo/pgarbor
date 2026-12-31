@@ -143,3 +143,106 @@ fn reloadable_tls_config_reloads_and_preserves_previous_on_error() {
     assert!(reloadable.reload().is_err());
     assert_eq!(Arc::as_ptr(&reloadable.current_config()), before_err_ptr);
 }
+
+fn generate_ca_and_crl(cn: &str, serial: u64) -> (String, String) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertificateRevocationListParams, DistinguishedName,
+        DnType, IsCa, KeyPair, KeyUsagePurpose, RevocationReason, RevokedCertParams,
+        SerialNumber,
+    };
+    use std::time::{Duration, SystemTime};
+    let key = KeyPair::generate().expect("ca key");
+    let mut params = CertificateParams::default();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, cn);
+    params.distinguished_name = dn;
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let cert = params.self_signed(&key).expect("ca cert");
+    let now = SystemTime::now();
+    let crl_params = CertificateRevocationListParams {
+        this_update: (now - Duration::from_secs(60)).into(),
+        next_update: (now + Duration::from_secs(3600)).into(),
+        crl_number: SerialNumber::from(1u64),
+        issuing_distribution_point: None,
+        revoked_certs: vec![RevokedCertParams {
+            serial_number: SerialNumber::from(serial),
+            revocation_time: (now - Duration::from_secs(30)).into(),
+            reason_code: Some(RevocationReason::KeyCompromise),
+            invalidity_date: None,
+        }],
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    };
+    let crl = crl_params.signed_by(&cert, &key).expect("sign crl");
+    (cert.pem(), crl.pem().expect("crl pem"))
+}
+
+#[test]
+fn ssl_crl_dir_validates_loads_multiple_files_and_reloads_atomically() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cert_path = dir.path().join("server.crt");
+    let key_path = dir.path().join("server.key");
+    write_self_signed(&cert_path, &key_path, "localhost");
+
+    let (ca1, crl1) = generate_ca_and_crl("ca-one", 10);
+    let (ca2, crl2) = generate_ca_and_crl("ca-two", 20);
+    let ca_path = dir.path().join("ca.pem");
+    std::fs::write(&ca_path, format!("{ca1}{ca2}")).expect("write ca");
+
+    // 1. Optional TLS rejects ssl_crl_dir without ssl_ca_file.
+    let crl_dir = dir.path().join("crls");
+    std::fs::create_dir(&crl_dir).expect("mkdir crls");
+    let mut cfg = ServerConfig::loopback("main");
+    let crl_sources = CrlSources { file: None, dir: Some(&crl_dir) };
+    let err = cfg
+        .enable_optional_tls_with_crls(&cert_path, &key_path, "TLSv1.2", None, crl_sources)
+        .expect_err("crl_dir requires ca");
+    assert_eq!(err.sqlstate.code(), "22023");
+    assert!(err.message.contains("ssl_crl_dir requires ssl_ca_file"));
+
+    // 2. Empty directory, missing directory, and non-directory path fail loudly.
+    assert!(
+        cfg.require_mutual_tls_with_crls(
+            &cert_path, &key_path, "TLSv1.2", &ca_path, ClientCert::VerifyCa, crl_sources
+        )
+        .is_err()
+    );
+    let missing_dir = dir.path().join("missing");
+    assert!(
+        cfg.require_mutual_tls_with_crls(
+            &cert_path, &key_path, "TLSv1.2", &ca_path, ClientCert::VerifyCa,
+            CrlSources { file: None, dir: Some(&missing_dir) }
+        )
+        .is_err()
+    );
+    assert!(
+        cfg.require_mutual_tls_with_crls(
+            &cert_path, &key_path, "TLSv1.2", &ca_path, ClientCert::VerifyCa,
+            CrlSources { file: None, dir: Some(&ca_path) }
+        )
+        .is_err()
+    );
+
+    // 3. Valid directory with two CRL files succeeds and reports ssl_crl_dir in settings().
+    std::fs::write(crl_dir.join("01-ca1.crl"), &crl1).expect("write crl1");
+    std::fs::write(crl_dir.join("02-ca2.pem"), &crl2).expect("write crl2");
+    cfg.require_mutual_tls_with_crls(
+        &cert_path, &key_path, "TLSv1.2", &ca_path, ClientCert::VerifyCa, crl_sources,
+    )
+    .expect("valid crl_dir");
+    let id = cfg.tls_identity.as_ref().expect("identity");
+    assert!(
+        id.settings().iter().any(|(k, v)| k == "ssl_crl_dir" && v == crl_dir.to_string_lossy().as_ref())
+    );
+    let before = id.reloadable().current_config();
+
+    // 4. Duplicate issuer or corrupt file fails reload and preserves active config.
+    std::fs::write(crl_dir.join("03-dup.crl"), &crl1).expect("write dup");
+    assert!(id.reload().is_err());
+    assert_eq!(Arc::as_ptr(&id.reloadable().current_config()), Arc::as_ptr(&before));
+    std::fs::write(crl_dir.join("03-dup.crl"), "not pem").expect("write bad");
+    assert!(id.reload().is_err());
+    assert_eq!(Arc::as_ptr(&id.reloadable().current_config()), Arc::as_ptr(&before));
+    std::fs::remove_file(crl_dir.join("03-dup.crl")).expect("rm bad");
+    id.reload().expect("reload recovers");
+}

@@ -348,6 +348,13 @@ pub(crate) fn accept_with_cleanup(
         if nonblocking_result.is_err() || stream.set_nodelay(shared.config.tcp_nodelay).is_err() {
             continue;
         }
+        if let crate::transport::Stream::Tcp(ref tcp) = stream {
+            let keepalive = crate::tcp_keepalive::TcpKeepaliveConfig::resolve(
+                &shared.config.tcp_keepalive,
+                |name| shared.server_setting(name),
+            );
+            let _ = keepalive.apply_to_stream(tcp);
+        }
         let Some(permit) = shared.threads.try_acquire() else { continue };
         let id = shared.next_conn_id();
         let worker_shared = Arc::clone(&shared);

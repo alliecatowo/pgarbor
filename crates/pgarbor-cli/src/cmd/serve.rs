@@ -145,11 +145,12 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.into_inner().message) })?;
     let listening = |port| crate::pid_file::Listening { port, socket_dir: opts.socket_dir.as_deref().and_then(|p| p.to_str()), host: &primary_host };
     let pid_file = crate::pid_file::PidFileGuard::create(&params.target.db_path, &listening(opts.port))?;
+    let postmaster_pid_path = crate::pid_file::path(&params.target.db_path);
     let external_pid = resolved
         .external_pid_file
         .as_deref()
         .filter(|s| !s.is_empty())
-        .map(crate::pid_file::ExternalPidFileGuard::create)
+        .map(|p| crate::pid_file::ExternalPidFileGuard::create_with_conflict_check(p, &postmaster_pid_path))
         .transpose()?;
     if let Some(name) = resolved.cluster_name.as_deref().filter(|s| !s.is_empty()) {
         ctx.info(&format!("pgarbor: cluster_name: {name}"));
@@ -284,6 +285,10 @@ const SERVED_SERVER_SETTINGS: &[&str] = &[
     "fsync",
     "max_connections",
     "max_prepared_transactions",
+    "max_notify_queue_pages",
+    "max_pred_locks_per_transaction",
+    "max_locks_per_transaction",
+    "max_logical_replication_workers",
     "reserved_connections",
     "superuser_reserved_connections",
     "listen_addresses",
@@ -298,9 +303,13 @@ const SERVED_SERVER_SETTINGS: &[&str] = &[
     "ssl_min_protocol_version",
     "ssl_ca_file",
     "ssl_crl_file",
+    "ssl_crl_dir",
     "ssl_ciphers",
     "ssl_tls13_ciphers",
     "ssl_prefer_server_ciphers",
+    "tcp_keepalives_idle",
+    "tcp_keepalives_interval",
+    "tcp_keepalives_count",
     "trace_connection_negotiation",
     "pre_auth_delay",
     "post_auth_delay",
