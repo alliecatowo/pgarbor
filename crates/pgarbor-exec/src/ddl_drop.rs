@@ -166,7 +166,6 @@ pub fn exec_drop(cx: &mut ExecContext, d: &BoundDrop) -> Result<ExecResult> {
 /// `DROP TABLE` and `DROP INDEX` without `CASCADE` run as parallel DDL if every target's table stands
 /// alone: then the locks on the targets cover what the statement writes.
 fn parallel_drop(cx: &ExecContext, d: &BoundDrop) -> Result<bool> {
-    use pgarbor_catalog::ddl::drop_stmt::DropKind;
     if d.cascade || !matches!(d.kind, DropKind::Table | DropKind::Index) {
         return Ok(false);
     }

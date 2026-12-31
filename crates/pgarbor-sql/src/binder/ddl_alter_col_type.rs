@@ -219,7 +219,7 @@ pub(super) fn cmd_alter_column_type(
 /// Separate the `COLLATE` name the parser folded into USING (`parser::ALTER_TYPE_COLLATE_MARKER`)
 /// from the written USING expression.
 fn split_type_collation(using: Option<&Expr>) -> (Option<ObjectName>, Option<&Expr>) {
-    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+    use sqlparser::ast::{FunctionArgExpr, FunctionArguments};
     let Some(Expr::Function(f)) = using else { return (None, using) };
     let marked = f.name.0.len() == 1
         && f.name.0[0].as_ident().is_some_and(|i| i.value == crate::parser::ALTER_TYPE_COLLATE_MARKER);
