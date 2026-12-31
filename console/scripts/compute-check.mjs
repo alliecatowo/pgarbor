@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { run } from "../free/compute/run.mjs";
+import { probe, run } from "../free/compute/run.mjs";
 import init, { exec, save_image } from "../../demo/web/pkg/pgarbor_wasm.js";
 const engine = new WebAssembly.Module(
   readFileSync(
     new URL("../free/.wrangler/engine/engine.wasm", import.meta.url),
   ),
 );
+assert.equal(probe(engine), true);
 await init({ module_or_path: engine });
 assert(JSON.parse(exec("CREATE TABLE apples(id int)")).ok);
 const original = save_image();

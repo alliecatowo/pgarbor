@@ -384,3 +384,9 @@ and reviewer requests omit the trace. Missing or expired receipts return null.
 Existing activity remains readable without IDs. Keep both nullable columns on
 rollback. Run the usage check and browser suite to verify receipt isolation
 and header forwarding through Next.
+
+## Public service checks
+
+Apply migration 0036, deploy compute with the fixed arithmetic probe, then deploy the gateway and site. The existing ten-minute schedule requests the console HTML and provider flags without cookies and calls the private compute binding. No account or user database participates. One D1 batch prunes samples older than seven days and replaces a single public report row. A failed batch leaves the previous timestamp intact.
+
+Check /api/free/status after the next ten-minute boundary and compare the newest UTC timestamp with /status/. A failed check is one observation. If all samples are stale, inspect scheduled Worker executions and D1 first. If the gateway check fails, verify the public providers route through Vercel. For compute failures check the service binding and run the engine checks before redeploying. On rollback remove the gateway caller before removing the compute method. Keep the tables for recovery. Run `mise exec -- node console/scripts/service-status-check.mjs` for access, failure and retention tests.
