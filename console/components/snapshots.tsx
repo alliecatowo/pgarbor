@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import dynamic from "next/dynamic";
 import { useState } from "react";
 import { Camera, GitBranch, History } from "lucide-react";
 import { Button } from "./ui/button";
@@ -19,7 +20,10 @@ export type Branch = {
 };
 type Point = { branch: string; label: string };
 
+const SnapshotComparison = dynamic(() => import("./snapshot-comparison"));
+
 export default function Snapshots({
+  project,
   branches,
   active,
   disabled,
@@ -30,6 +34,7 @@ export default function Snapshots({
   save,
   restore,
 }: {
+  project?: { owner: string; revision: number };
   branches: Branch[];
   active: string;
   disabled: boolean;
@@ -40,6 +45,9 @@ export default function Snapshots({
   save: (label: string) => void;
   restore: (point: Point, name: string) => void;
 }) {
+  const [comparison, compare] = useState<(Point & { sequence: string }) | null>(
+    null,
+  );
   const [dialog, open] = useState<Point | "save" | null>(null);
   const [target, confirmTarget] = useState<
     (Point & { sequence: string }) | null
@@ -86,6 +94,14 @@ export default function Snapshots({
           New snapshot
         </Button>
       </div>
+      {comparison && project && (
+        <SnapshotComparison
+          key={project.owner + ":" + project.revision}
+          {...project}
+          point={comparison}
+          close={() => compare(null)}
+        />
+      )}
       {points.map((p) => (
         <div
           key={JSON.stringify([p.branch, p.label])}
@@ -97,6 +113,16 @@ export default function Snapshots({
               {p.branch} · Commit {p.sequence}
             </p>
           </div>
+          {project && (
+            <Button
+              variant="outline"
+              disabled={disabled}
+              aria-label={"Compare " + p.label + " with " + p.branch}
+              onClick={() => compare(p)}
+            >
+              Compare
+            </Button>
+          )}
           {rewind && active === p.branch && active !== "main" && (
             <Button
               variant="outline"
