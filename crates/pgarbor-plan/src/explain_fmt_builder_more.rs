@@ -250,10 +250,10 @@ impl<'a> Builder<'a> {
                 if batches > 1 {
                     line.push_str(&format!("  Disk Usage: {disk_kb}kB"));
                 }
-                hash.push(Prop { key: "Batches".to_string(), value: PropValue::Text(line) })
+                hash.push(Prop { key: "Batches".to_string(), value: PropValue::Text(line) });
             }
             Some(n) => {
-                hash.extend([int("HashAgg Batches", batches), int("Peak Memory Usage", n), int("Disk Usage", disk_kb)])
+                hash.extend([int("HashAgg Batches", batches), int("Peak Memory Usage", n), int("Disk Usage", disk_kb)]);
             }
             None => {}
         }

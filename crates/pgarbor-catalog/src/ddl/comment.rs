@@ -178,7 +178,7 @@ impl<'a> CatalogTxn<'a> {
         ensure_exists(&snap, addr)?;
         match addr.class {
             ObjClass::Relation => match snap.class(addr.oid) {
-                Some(ClassRef::Index(oid)) | Some(ClassRef::SystemIndex(oid)) => {
+                Some(ClassRef::Index(oid) | ClassRef::SystemIndex(oid)) => {
                     let name = snap
                         .class_identity(oid)
                         .map(|(_, n, _)| n.to_string())
@@ -186,7 +186,7 @@ impl<'a> CatalogTxn<'a> {
                     Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot change owner of index \"{name}\""))
                         .with_hint("Change the ownership of the index's table instead."))
                 }
-                Some(ClassRef::Relation(oid)) | Some(ClassRef::Sequence(oid)) => self.alter_relation_owner(oid, new_owner),
+                Some(ClassRef::Relation(oid) | ClassRef::Sequence(oid)) => self.alter_relation_owner(oid, new_owner),
                 None => Err(errors::cache_lookup_failed("relation", addr.oid)),
             },
             ObjClass::Type => self.alter_type_owner(addr.oid, new_owner),

@@ -123,7 +123,7 @@ pub fn selectivity(e: &BoundExpr) -> Result<f64> {
 pub(crate) fn sel_of(e: &BoundExpr) -> f64 {
     match &e.kind {
         ExprKind::Const(Datum::Bool(true)) => 1.0,
-        ExprKind::Const(Datum::Bool(false)) | ExprKind::Const(Datum::Null) => 0.0,
+        ExprKind::Const(Datum::Bool(false) | Datum::Null) => 0.0,
         ExprKind::Bool(b) => match b.op {
             BoolOp::And => conjunction_selectivity(&b.args),
             BoolOp::Or => {
@@ -435,7 +435,7 @@ fn logical_rows(st: &PlannerState, plan: &LogicalPlan) -> Result<f64> {
             let r = logical_rows(st, &s.right)?;
             match s.kind {
                 LogicalSetKind::UnionAll => Ok(l + r),
-                LogicalSetKind::Setop(SetOpCmd::Intersect) | LogicalSetKind::Setop(SetOpCmd::IntersectAll) => {
+                LogicalSetKind::Setop(SetOpCmd::Intersect | SetOpCmd::IntersectAll) => {
                     Ok(l.min(r))
                 }
                 LogicalSetKind::Setop(_) => Ok(l),

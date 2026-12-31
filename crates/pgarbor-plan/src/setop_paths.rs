@@ -293,9 +293,11 @@ pub(super) fn matched_paths(st: &mut PlannerState, s: &LogicalSetOp, cmd: SetOpC
     let swapped = loop {
         match probe.map(|p| &p.kind) {
             Some(crate::optimizer::prepunion::SetOpPathKind::SubqueryScan { rtindex, .. }) => break *rtindex == 2,
-            Some(crate::optimizer::prepunion::SetOpPathKind::Sort { subpath, .. })
-            | Some(crate::optimizer::prepunion::SetOpPathKind::IncrementalSort { subpath, .. })
-            | Some(crate::optimizer::prepunion::SetOpPathKind::Projection { subpath, .. }) => probe = Some(subpath.as_ref()),
+            Some(
+                crate::optimizer::prepunion::SetOpPathKind::Sort { subpath, .. }
+                | crate::optimizer::prepunion::SetOpPathKind::IncrementalSort { subpath, .. }
+                | crate::optimizer::prepunion::SetOpPathKind::Projection { subpath, .. },
+            ) => probe = Some(subpath.as_ref()),
             _ => break false,
         }
     };

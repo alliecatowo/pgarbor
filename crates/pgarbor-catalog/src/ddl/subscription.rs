@@ -148,7 +148,7 @@ fn parse_options(defs: &[DefItem], supported: &[&str]) -> Result<Options> {
                             format!("{name} requires a Boolean value or \"parallel\""),
                         ))
                     }
-                })
+                });
             }
             "two_phase" => o.two_phase = Some(require_bool(d)?),
             "disable_on_error" => o.disable_on_error = Some(require_bool(d)?),

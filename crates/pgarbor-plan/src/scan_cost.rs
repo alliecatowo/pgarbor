@@ -428,7 +428,7 @@ fn is_array(e: &BoundExpr) -> bool {
 fn fetched(tuples: f64, pages: f64) -> f64 {
     let pages = pages.max(1.0);
     let b = effective_cache_size();
-    if b == crate::context::CostParams::DEFAULT.effective_cache_size || pages <= b {
+    if b.to_bits() == crate::context::CostParams::DEFAULT.effective_cache_size.to_bits() || pages <= b {
         (2.0 * pages * tuples / (2.0 * pages + tuples)).min(pages).ceil()
     } else {
         // PG `costsize.c::index_pages_fetched` Mackert-Lohman formula when table exceeds cache.
@@ -484,7 +484,7 @@ pub(crate) fn index_scan<'q>(
         p if p > 0.0 => random_page_cost(),
         _ => 0.0,
     };
-    let io = scattered + search.correlation * search.correlation * (clustered - scattered);
+    let io = scattered + search.correlation.powi(2) * (clustered - scattered);
     Cost { startup: search.cost.startup, total: search.cost.total + io + search.rows * row_cost(rel, filter) }
 }
 

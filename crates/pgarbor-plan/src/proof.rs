@@ -225,7 +225,7 @@ fn operators(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, refute
         match (cs, ps) {
             (1, 3..=5) | (2, 5) => !below,
             (2, 3 | 4) => above,
-            (3, 1) | (5, 1..=3) | (4, 1) => !above,
+            (3 | 4, 1) | (5, 1..=3) => !above,
             (3, 2) | (4, 2 | 3) => below,
             (3, 3) => above || below,
             (3, 4) => above,

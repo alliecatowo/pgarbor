@@ -206,7 +206,7 @@ fn validate_type_graph(data: &CatalogData, idx: &SnapshotIndexes) -> Result<()> 
                     }
                 }
                 Some(UserTypeRef::TypeArray(element)) => oid = *element,
-                Some(UserTypeRef::RowType(_)) | Some(UserTypeRef::RowTypeArray(_)) => break,
+                Some(UserTypeRef::RowType(_) | UserTypeRef::RowTypeArray(_)) => break,
                 None => return Err(corrupt("type", start, "base type", oid)),
             }
         }
