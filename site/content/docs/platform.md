@@ -158,9 +158,11 @@ Use **Run** to test changes on a disposable copy. Select SQL and press Ctrl or C
 Use **Rewind branch** when an app needs to keep connecting to the same branch after a bad migration. A rewind restores the postgres database on that branch to a named snapshot and saves the displaced data on a new branch in the same operation. Other branches keep their current data.
 
 1. Before changing a development branch, select it in **Cloud SQL** and choose **New snapshot**. Give it a name like `before-refund`.
-2. To inspect a recovery point first, use **Restore as branch** and query the copy. This leaves the original untouched.
+2. As the owner, choose **Compare** beside the snapshot. The report shows what would change from the saved branch to that snapshot. For a queryable copy, use **Restore as branch**.
 3. As the project owner, switch back to the original branch. Pause writers and check which apps use it. Under **Snapshots**, choose **Rewind branch** beside the snapshot you want. Check the commit, type the branch name and select **Rewind and keep backup**.
-4. Run a query to verify the restored data. Use the branch picker to inspect the previous state under the new `before-rewind-…` name. Editors and apps with access to all branches can access that branch too. [Protect it](#protect-a-branch-from-app-and-team-saves) to restrict saves.
+4. Compare the snapshot again and run a query to verify the restored data. Use the branch picker to inspect the previous state under the new `before-rewind-…` name. Editors and apps with access to all branches can access that branch too. [Protect it](#protect-a-branch-from-app-and-team-saves) to restrict saves.
+
+**Compare** downloads the current project and opens the snapshot in a temporary browser worker. It uses no Cloud SQL requests and saves no branches. It checks public columns, indexes and constraints, and compares displayed row values across up to 32 ordinary public tables. Updates appear as one removal and one addition. Tables beyond 500 rows each or the 2,000-row budget per side can show counts only. Equal counts can hide changes. Reopen Cloud SQL if the revision has changed.
 
 The backup shares the project’s 1 MiB limit. The rewind uses one Cloud SQL request and may expire the oldest save. If another save wins or the backup would exceed the limit, the rewind cannot overwrite the project. If the connection drops, reopen Cloud SQL and check the branch list and Activity before retrying.
 

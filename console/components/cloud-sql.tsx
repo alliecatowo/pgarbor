@@ -701,6 +701,11 @@ export default function CloudSql({
         ) : (
           <div className="min-w-0">
             <Snapshots
+              project={
+                shared || preview
+                  ? undefined
+                  : { owner, revision: state.revision }
+              }
               rewind={
                 shared || preview
                   ? undefined

@@ -214,6 +214,22 @@ self.onmessage = async ({data}) => {
       await startEngine(data.modulePort)
       const branches = open_image(new Uint8Array(data.image))
       if (data.branch && data.branch !== active) connect(data.branch)
+      if (data.compareSnapshot) {
+        // Only a disposable worker receives this request. Never export its image or rows.
+        const { label, sequence } = data.compareSnapshot
+        const source = directory().find(b => b.name === active)
+        if (!source?.snapshots.some(p => p.label === label && p.sequence === sequence))
+          throw Error('Snapshot no longer matches this branch.')
+        const before = inspectSchema()
+        rowImpact('before')
+        const temporary = 'inspect-' + crypto.randomUUID()
+        check(fork_snapshot(temporary, active, label))
+        connect(temporary)
+        const after = inspectSchema()
+        after.impact = rowImpact('after')
+        postMessage({before, after})
+        return
+      }
       if (data.recover) return recoverRows(data.recover)
       if (data.historyPort) {
         // Each file needs its own WASM instance. Exchange bounded row data

@@ -71,6 +71,42 @@ function Scope({ before, after }: Pair) {
   );
 }
 
+export function InspectionDiff({
+  before,
+  after,
+}: {
+  before: Inspection;
+  after: Inspection;
+}) {
+  const diff = changes(before, after);
+  return (
+    <>
+      <RowReview impact={after.impact} />
+      <section className="min-w-0 rounded-lg border p-3 text-xs">
+        <h3 className="text-sm font-semibold">
+          Public schema changes · {diff.length}
+        </h3>
+        <p className="text-muted-foreground">
+          Columns, indexes and constraints on the selected branch.
+        </p>
+        {diff.map((d, i) => (
+          <div key={i} className="mt-2 grid gap-1 break-all border-t pt-2">
+            <strong>
+              {d.kind} · {d.table}.{d.name}
+            </strong>
+            {d.before !== null && (
+              <code className="text-destructive">− {d.before}</code>
+            )}
+            {d.after !== null && (
+              <code className="text-emerald-700">+ {d.after}</code>
+            )}
+          </div>
+        ))}
+      </section>
+    </>
+  );
+}
+
 function Comparison({
   current,
   previous,
@@ -140,7 +176,7 @@ function Comparison({
   const shared = before.directory.filter((b) =>
     after.directory.some((a) => a.name === b.name),
   );
-  const diff = changes(before.inspection, after.inspection);
+
   return (
     <>
       <Scope {...pair} />
@@ -158,28 +194,7 @@ function Comparison({
           ))}
         </select>
       </label>
-      <RowReview impact={after.inspection.impact} />
-      <section className="min-w-0 rounded-lg border p-3 text-xs">
-        <h3 className="text-sm font-semibold">
-          Public schema changes · {diff.length}
-        </h3>
-        <p className="text-muted-foreground">
-          Columns, indexes and constraints on the selected branch.
-        </p>
-        {diff.map((d, i) => (
-          <div key={i} className="mt-2 grid gap-1 break-all border-t pt-2">
-            <strong>
-              {d.kind} · {d.table}.{d.name}
-            </strong>
-            {d.before !== null && (
-              <code className="text-destructive">− {d.before}</code>
-            )}
-            {d.after !== null && (
-              <code className="text-emerald-700">+ {d.after}</code>
-            )}
-          </div>
-        ))}
-      </section>
+      <InspectionDiff before={before.inspection} after={after.inspection} />
       {children}
     </>
   );
