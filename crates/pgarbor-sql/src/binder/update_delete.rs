@@ -269,7 +269,7 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
     let (mut target, target_rt) = open_target_table(b, name, alias, DmlKind::Update, false)?;
     // `open_target_table` already put the target in the namespace (SET, WHERE, RETURNING); FROM items follow.
     let from = match &u.from {
-        Some(UpdateTableFromKind::BeforeSet(items)) | Some(UpdateTableFromKind::AfterSet(items)) => bind_beside_target(b, items)?,
+        Some(UpdateTableFromKind::BeforeSet(items) | UpdateTableFromKind::AfterSet(items)) => bind_beside_target(b, items)?,
         None => Vec::new(),
     };
     let assignments = bind_assignments(b, &u.assignments, &target, target_rt)?;

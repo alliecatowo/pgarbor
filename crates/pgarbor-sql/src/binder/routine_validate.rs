@@ -41,7 +41,7 @@ pub(super) fn body_env(env: &CatalogEnv, config: &[ConfigChange], standard_body:
             match change {
                 ConfigChange::Set { name, values: v } if name.eq_ignore_ascii_case(wanted) => values = Some(v),
                 ConfigChange::FromCurrent { name } | ConfigChange::Reset { name } if name.eq_ignore_ascii_case(wanted) => {
-                    values = None
+                    values = None;
                 }
                 ConfigChange::ResetAll => values = None,
                 _ => {}

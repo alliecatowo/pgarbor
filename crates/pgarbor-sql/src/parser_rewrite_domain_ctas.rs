@@ -608,7 +608,7 @@ pub(super) fn domain_null_constraints(
                 }
             }
             t => match bare_word(t).as_deref() {
-                Some("CONSTRAINT") | Some("CHECK") => {
+                Some("CONSTRAINT" | "CHECK") => {
                     if first_constraint.is_none() {
                         first_constraint = Some(i);
                     }

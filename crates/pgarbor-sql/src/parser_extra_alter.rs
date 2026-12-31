@@ -175,7 +175,7 @@ pub(super) fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
         ("INDEX", Some("ATTACH")) | ("TABLE", Some("ATTACH" | "DETACH")) if is(i + 1, "PARTITION") => {
             Some(Known::AlterPartitionCmd)
         }
-        ("VIEW", Some("SET")) | ("VIEW", Some("RESET")) if lparen => Some(Known::AlterView),
+        ("VIEW", Some("SET" | "RESET")) if lparen => Some(Known::AlterView),
         ("VIEW", Some("SET")) if is(i + 1, "TABLESPACE") => Some(Known::AlterView),
         ("VIEW", Some("ALTER")) => Some(Known::AlterViewColumnDefault),
         ("TYPE", Some("SET")) if is(i + 1, "SCHEMA") => Some(Known::AlterTypeSetSchema),

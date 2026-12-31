@@ -287,7 +287,7 @@ pub fn bind_alter_index_column_statistics(
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
     let index = match alter_target(b, &qn)? {
-        Some((oid, RelKind::Index)) | Some((oid, RelKind::PartitionedIndex)) => oid,
+        Some((oid, RelKind::Index | RelKind::PartitionedIndex)) => oid,
         Some(_) => return Err(errors::not_a(&qn.name, "index")),
         None if if_exists => {
             return Ok(BoundStatement::Noop {
@@ -311,7 +311,7 @@ pub fn bind_alter_index_options(
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
     let oid = match alter_target(b, &qn)? {
-        Some((oid, RelKind::Index)) | Some((oid, RelKind::PartitionedIndex)) => oid,
+        Some((oid, RelKind::Index | RelKind::PartitionedIndex)) => oid,
         Some(_) => return Err(errors::not_a(&qn.name, "index")),
         None if if_exists => {
             return Ok(BoundStatement::Noop {

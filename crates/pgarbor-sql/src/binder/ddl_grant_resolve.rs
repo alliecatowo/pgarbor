@@ -361,7 +361,7 @@ fn resolve_relation_target(b: &mut Binder, name: &ObjectName, want_sequence: boo
     let class = env.lookup_class(schema, &qn.name)?;
     let resolved = match class {
         None => return Err(cat_errors::relation_does_not_exist(schema, &qn.name)),
-        Some(ClassRef::Index(_)) | Some(ClassRef::SystemIndex(_)) => {
+        Some(ClassRef::Index(_) | ClassRef::SystemIndex(_)) => {
             return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is an index", qn.name)));
         }
         Some(ClassRef::Sequence(oid)) => Resolved {

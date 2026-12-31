@@ -390,7 +390,7 @@ fn resolve_owned_by(b: &mut Binder, env: &CatalogEnv, cur: &SeqCur, name: &Objec
             let r = env.snapshot().relation(o).ok_or_else(|| errors::cache_lookup_failed("relation", o))?;
             (o, r.kind)
         }
-        Some(ClassRef::Index(o)) | Some(ClassRef::SystemIndex(o)) => (o, RelKind::Index),
+        Some(ClassRef::Index(o) | ClassRef::SystemIndex(o)) => (o, RelKind::Index),
         Some(ClassRef::Sequence(o)) => (o, RelKind::Sequence),
     };
     match kind {
