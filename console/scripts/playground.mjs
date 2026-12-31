@@ -79,6 +79,61 @@ try {
     await page.keyboard.press("Control+Enter");
     await expect(result.locator("td").first()).toHaveText("287");
     await expect(editor).toContainText("SELECT 1/0;");
+    const activity = page.getByRole("region", { name: "Query history" });
+    await button("Run SQL").click();
+    await expect(result.getByRole("alert")).toContainText("division by zero");
+    await button("Activity").click();
+    await activity.getByLabel("Activity type").selectOption("Failed");
+    await activity.getByLabel("Search activity").fill("DIVISION BY ZERO");
+    await activity.locator("summary").click();
+    await expect(activity.locator("pre")).toHaveText(
+      "SELECT 1/0; " + statement,
+    );
+    await button("Branches").click();
+    await button("Switch to main").click();
+    await expect(button("Switch branch, current branch main")).toBeEnabled();
+    await editor.fill("SELECT 982 AS unsaved;");
+    await button("Activity").click();
+    await activity.getByLabel("Activity branch").selectOption("preview");
+    await activity.getByLabel("Search activity").fill("287");
+    await activity
+      .locator("summary")
+      .filter({ hasText: /^.*SQL.*287/ })
+      .last()
+      .click();
+    await expect(activity.locator("details[open] pre")).toHaveText(statement);
+    await expect(
+      activity.locator("details[open]").getByText(/editor will stay on main/),
+    ).toBeVisible();
+    const downloadSQL = page.waitForEvent("download");
+    await button("Download SQL").click();
+    expect(await readFile(await (await downloadSQL).path(), "utf8")).toBe(
+      statement,
+    );
+    await button("Open SQL").click();
+    await expect(editor).toHaveText(statement);
+    await expect(result).toContainText("Run SQL to see results on main");
+    await button("Activity").click();
+    await activity.getByLabel("Activity type").selectOption("Draft");
+    await activity.locator("summary").click();
+    await button("Open SQL").click();
+    await expect(editor).toHaveText("SELECT 982 AS unsaved;");
+    await button("Activity").click();
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(width);
+    page.once("dialog", (d) => d.accept());
+    await button("Clear history").click();
+    await expect(activity.getByRole("status")).toContainText("new history");
+    await button("SQL editor").click();
+    await expect(editor).toHaveText("SELECT 982 AS unsaved;");
+    await button("Branches").click();
+    await button("Switch to preview").click();
+    await expect(button("Switch branch, current branch preview")).toBeEnabled();
+    console.log(
+      width,
+      "Selected SQL, errors, cross-branch load, export, draft recovery and clearing passed",
+    );
     await editor.fill(
       "SELECT 10 AS sale, 'hide' AS secret, 'keep' AS tag UNION ALL SELECT 2, 'private', 'keep' UNION ALL SELECT 8, 'private', 'skip'",
     );
